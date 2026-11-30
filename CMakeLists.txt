@@ -247,14 +247,18 @@ add_custom_target(net_test_protocol DEPENDS "${NET_BUFFER_PROTOCOL_HEADER}"
 add_executable(net_buffers_test
         net_buffers_test.c
         net_shm_mock.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/buffers.c)
+        netadapter/log_capture.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/buffers.c)
 add_dependencies(net_buffers_test net_test_protocol)
 target_compile_features(net_buffers_test PRIVATE c_std_11)
 target_compile_definitions(net_buffers_test PRIVATE _POSIX_C_SOURCE=200809L)
+# testing/netadapter/log comes first, so its ddk/utils.h replaces the one of the
+# DDK and the log lines of the session core go to the log capture.
 target_include_directories(net_buffers_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/testing/netadapter/log
         ${CMAKE_SOURCE_DIR}/testing/include
         ${CMAKE_SOURCE_DIR}/services/netd
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session
         ${CMAKE_SOURCE_DIR}/librt/libos/include
         ${CMAKE_SOURCE_DIR}/librt/libgracht/include
         ${CMAKE_SOURCE_DIR}/librt/libddk/include)
@@ -262,22 +266,24 @@ target_include_directories(net_buffers_test SYSTEM PRIVATE "${NET_BUFFER_PROTOCO
 add_test(NAME net_buffers_test COMMAND net_buffers_test)
 
 add_executable(net_adapter_test
-        net_adapter_test.c net_shm_mock.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/adapter.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/rx.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/tx.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/queue.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/scheduler.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/events.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/buffers.c)
+        net_adapter_test.c net_shm_mock.c netadapter/log_capture.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/session.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/rx.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/tx.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/leases.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/batches.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/request-scheduler.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/events.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/buffers.c)
 add_dependencies(net_adapter_test net_test_protocol)
 target_compile_features(net_adapter_test PRIVATE c_std_11)
 target_compile_definitions(net_adapter_test PRIVATE _POSIX_C_SOURCE=200809L)
 target_include_directories(net_adapter_test PRIVATE
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters
+        ${CMAKE_SOURCE_DIR}/testing/netadapter/log
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session
         ${CMAKE_SOURCE_DIR}/testing/include
         ${CMAKE_SOURCE_DIR}/services/netd
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session
         ${CMAKE_SOURCE_DIR}/librt/libos/include
         ${CMAKE_SOURCE_DIR}/librt/libgracht/include
         ${CMAKE_SOURCE_DIR}/librt/libddk/include)
@@ -286,20 +292,22 @@ add_test(NAME net_adapter_test COMMAND net_adapter_test)
 
 # Same controller implementation as the guest service, driven by the real core.
 add_executable(netadapter_fake_test
-        netadapter/fake_test.c net_shm_mock.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/adapter.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/rx.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/tx.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/queue.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/scheduler.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/events.c
-        ${CMAKE_SOURCE_DIR}/services/netd/adapters/buffers.c)
+        netadapter/fake_test.c net_shm_mock.c netadapter/log_capture.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/session.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/rx.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/tx.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/leases.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/batches.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/request-scheduler.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/events.c
+        ${CMAKE_SOURCE_DIR}/services/netd/adapters/session/buffers.c)
 add_dependencies(netadapter_fake_test net_test_protocol)
 target_compile_features(netadapter_fake_test PRIVATE c_std_11)
 target_compile_definitions(netadapter_fake_test PRIVATE _POSIX_C_SOURCE=200809L)
 target_include_directories(netadapter_fake_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/testing/netadapter/log
         ${CMAKE_SOURCE_DIR}/testing ${CMAKE_SOURCE_DIR}/testing/include
-        ${CMAKE_SOURCE_DIR}/services/netd ${CMAKE_SOURCE_DIR}/services/netd/adapters
+        ${CMAKE_SOURCE_DIR}/services/netd ${CMAKE_SOURCE_DIR}/services/netd/adapters/session
         ${CMAKE_SOURCE_DIR}/librt/libos/include ${CMAKE_SOURCE_DIR}/librt/libgracht/include
         ${CMAKE_SOURCE_DIR}/librt/libddk/include)
 target_include_directories(netadapter_fake_test SYSTEM PRIVATE "${NET_BUFFER_PROTOCOL_DIR}")

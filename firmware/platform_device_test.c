@@ -523,14 +523,18 @@ __TestDriverDiagnostics(void)
     g_failSpawn = 1;
     DmDeviceRefreshDrivers();
     CHECK(g_spawns == 1 && !driver->Devices.count && DmDeviceFindLocked(deviceId)->State == DmDeviceNoDriver);
-    CHECK(driver->State == DmDriverState_LOADING && driver->Principal == 0);
+    CHECK(driver->State == DmDriverState_FAILED && driver->Principal == 0);
     snprintf(diagnostic, sizeof(diagnostic),
         "DmDriverFind: starting driver %u for device %u failed: %u",
         driver->Id, deviceId, OS_EUNKNOWN);
     CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, diagnostic));
     g_diagnosticCount = 0;
     DmDeviceRefreshDrivers();
-    CHECK(g_spawns == 1 && driver->Devices.count == 1 && driver->State == DmDriverState_LOADING);
+    CHECK(g_spawns == 1 && driver->Devices.count == 0 && driver->State == DmDriverState_FAILED);
+    CHECK(DmDeviceFindLocked(deviceId)->State == DmDeviceNoDriver);
+    snprintf(diagnostic, sizeof(diagnostic),
+        "DmDriverFind: driver %u for device %u could not be started earlier", driver->Id, deviceId);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, diagnostic));
     CHECK(driver->Process == UUID_INVALID && driver->Principal == 0);
     DmHandleNotify(0x123456780000002aULL, driver->Id, 500);
     CHECK(driver->Handle == UUID_INVALID && g_deliveries == 0);
@@ -622,7 +626,21 @@ main(
     const char* bad[] = {
         "driver:\n  compatibles: snps,dwc3\n", "driver:\n  compatibles: []\n",
         "driver:\n  compatibles: [\"\"]\n", "driver:\n  compatibles: [ok]\n  compatibles: [again]\n",
-        "driver:\n  compatibles: [\"bad\\0tail\"]\n", "driver:\n  compatibles: [broken\n"
+        "driver:\n  compatibles: [\"bad\\0tail\"]\n", "driver:\n  compatibles: [broken\n",
+        // A vendor and a resource that are still being built when parsing stops.
+        "driver:\n  vendors:\n    - 0x1af4: {}\n",
+        "driver:\n  resources:\n    - {type: 1, bogus: 2}\n"
+    };
+    // A vendor mapping without a key, with a second key or with a scalar
+    // value, and a product sequence that comes before the vendor key.
+    const struct {
+        const char* Yaml;
+        const char* Diagnostic;
+    } badVendors[] = {
+        { "driver:\n  vendors: [{}]\n", "ends without a vendor ID" },
+        { "driver:\n  vendors:\n    - {0x1af4: [0x1001], 0x10de: [0x2]}\n", "vendor 0x1af4 has a second key" },
+        { "driver:\n  vendors:\n    - 0x1af4: 0x1001\n", "vendor 0x1af4 has a second key" },
+        { "driver:\n  vendors:\n    - ? [0x1001]\n      : x\n", "comes before its vendor ID" }
     };
     struct DriverConfiguration invalid;
     struct DriverIdentification identification = { 0 };
@@ -653,12 +671,23 @@ main(
     parent->Identification.Description = strdup("RP1 parent");
     CHECK(DmDeviceCreate(parent, 0, &parentId) == OS_EOK);
     __WireValidation(parentId);
+    // Each refused manifest logs, so the diagnostics start empty for every case.
     for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        g_diagnosticCount = 0;
         if (DmDriverConfigParseYaml((const uint8_t*)bad[i], strlen(bad[i]), &invalid) == OS_EOK) {
             printf("invalid YAML accepted at case %u\n", i);
             CHECK(0);
         }
     }
+
+    // A malformed vendor mapping is refused with a line that says what is wrong.
+    for (unsigned int i = 0; i < sizeof(badVendors) / sizeof(badVendors[0]); i++) {
+        g_diagnosticCount = 0;
+        CHECK(DmDriverConfigParseYaml((const uint8_t*)badVendors[i].Yaml, strlen(badVendors[i].Yaml),
+            &invalid) != OS_EOK);
+        CHECK(__HasDiagnostic(OSSYSLOGLEVEL_ERROR, badVendors[i].Diagnostic));
+    }
+    g_diagnosticCount = 0;
     numeric = __Driver("driver:\n  type:\n    - class: 0xC0003\n    - subclass: 0x300000\n", "pci-usb", 1);
     fallback = __Driver("driver:\n  compatibles: [\"cdns,macb\"]\n", "fallback", 1);
     specific = __Driver("driver:\n  compatibles: [\"raspberrypi,rp1-gem\"]\n", "specific", 1);

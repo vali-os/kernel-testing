@@ -117,8 +117,8 @@ __Pi5Dma(struct PlatformBus* bus, struct PlatformEntry* entry)
     CHECK(description.CachePolicy == DmDmaCacheNonCoherent);
     CHECK(!memcmp(&description.Map, &map, sizeof(map)) && entry->DmaReferences == 0);
 
-    // The SoC name, the device and its physical register block restrict the
-    // exception. The board name does not: the route belongs to the SoC, so
+    // The SoC name, the bus and the device's first register block restrict
+    // the exception. The board name does not: the route belongs to the SoC, so
     // every BCM2712 board gets it, and a board name alone or another SoC
     // with the same node does not.
     root->View.PropertyCount = 0;
@@ -140,25 +140,61 @@ __Pi5Dma(struct PlatformBus* bus, struct PlatformEntry* entry)
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
     *root = savedRoot;
     property = (struct FdtProperty) { "iommus", (const uint8_t*)"", 0 };
+
+    // The route covers the whole peripheral bus, so the device compatible
+    // does not decide whether there is one. Without it the device still gets
+    // the route, with the 4 GiB limit of an ordinary device.
     device->View.PropertyCount = 0;
-    __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
+    CHECK(FdtPlatformDma(tree, device->NodeOffset, &map) == OS_EOK);
+    CHECK(map.Count == 1 && map.Ranges[0].DeviceBase == 0 && map.Ranges[0].Length == 0x28000000);
     *device = savedDevice;
+
+    // The first register block must lie wholly inside the CPU window of the
+    // bus, 0x10_0000_0000 to 0x10_7fff_ffff. Any block inside it is accepted.
     device->PhysicalBase = 0x1001100000ULL;
+    CHECK(FdtPlatformDma(tree, device->NodeOffset, &map) == OS_EOK);
+    device->PhysicalBase = 0x1000000000ULL;
+    CHECK(FdtPlatformDma(tree, device->NodeOffset, &map) == OS_EOK);
+    device->PhysicalBase = 0x1080000000ULL - device->PhysicalLength;
+    CHECK(FdtPlatformDma(tree, device->NodeOffset, &map) == OS_EOK);
+    device->PhysicalBase = 0x0ffffff000ULL;
+    __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
+    device->PhysicalBase = 0x1080000000ULL;
+    __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
+    device->PhysicalBase = 0x2000000000ULL;
+    __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
+    device->PhysicalBase = 0x1080000000ULL - device->PhysicalLength + 1;
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
     *device = savedDevice;
-    device->PhysicalLength--;
+    device->PhysicalLength = 0;
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
     *device = savedDevice;
+
+    // A register block that could not be read gives no address to match.
     device->RegisterStatus = OS_EINVALPARAMS;
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
     *device = savedDevice;
+
+    // The bus must be a simple-bus with one address cell and one size cell.
+    // The general bus check refuses a bus that is not a simple-bus before the
+    // board rule runs, so the board rule is also asked directly.
     property = (struct FdtProperty) { "compatible", (const uint8_t*)"simple-mfd", 11 };
     parent->View.Properties = &property;
     parent->View.PropertyCount = 1;
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
-    *parent = savedParent;
+    {
+        FdtDmaBusWindows_t ranges;
+
+        CHECK(FdtBoardDmaRanges(tree, device->NodeOffset, &ranges) == OS_ENOTSUPPORTED);
+        *parent = savedParent;
+        CHECK(FdtBoardDmaRanges(tree, device->NodeOffset, &ranges) == OS_EOK);
+        CHECK(ranges.State == FdtDmaPropertyIdentity && ranges.ChildLimit == 0xFFFFFFFFULL);
+    }
     property = (struct FdtProperty) { "iommus", (const uint8_t*)"", 0 };
     parent->AddressCells = 2;
+    __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
+    *parent = savedParent;
+    parent->SizeCells = 2;
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOTSUPPORTED);
     *parent = savedParent;
 
@@ -218,6 +254,20 @@ __Pi5Dma(struct PlatformBus* bus, struct PlatformEntry* entry)
     CHECK(map.Ranges[0].Length == 0x200000);
     CHECK(map.Ranges[1].PhysicalBase == 0xfffff000 && map.Ranges[1].DeviceBase == 0xfffff000);
     CHECK(map.Ranges[1].Length == 0x1000);
+
+    // The VideoCore mailbox reaches only the first 1 GiB, so the RAM above
+    // it is left out of its map.
+    property = (struct FdtProperty) { "compatible", (const uint8_t*)"brcm,bcm2835-mbox",
+        sizeof("brcm,bcm2835-mbox") };
+    device->View.Properties = &property;
+    device->View.PropertyCount = 1;
+    CHECK(FdtPlatformDma(tree, device->NodeOffset, &map) == OS_EOK);
+    CHECK(map.Count == 1);
+    CHECK(map.Ranges[0].PhysicalBase == 0x100000 && map.Ranges[0].DeviceBase == 0x100000);
+    CHECK(map.Ranges[0].Length == 0x200000);
+    *device = savedDevice;
+    property = (struct FdtProperty) { "iommus", (const uint8_t*)"", 0 };
+
     memory->Reg = memoryRanges + 32;
     memory->RegLength = 16;
     __Pi5DmaRejected(tree, device->NodeOffset, OS_ENOENT);

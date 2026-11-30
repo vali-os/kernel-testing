@@ -11,11 +11,17 @@
 #include "../interrupt_registration_test.c"
 #undef InterruptConfigure
 #undef main
-#include "../../kernel/arch/aarch64/rpi/mip.h"
 
 // Hardware mappings and barriers are modeled by this host test. The actual
 // AArch64 implementation is separately compiled by the architecture checks.
+// The AArch64 private and device headers are kept out: they include the
+// AArch64 platform header, which clashes with the host platform header above
+// on x64 hosts. mip.h only needs the GIC cell count from the private header
+// (three cells per GIC interrupt in the device tree binding).
 #define __VALI_AARCH64_PRIVATE_H__
+#define __VALI_AARCH64_DEVICE_H__
+#define ARM64_DT_GIC_CELLS 3U
+#include "../../kernel/arch/aarch64/rpi/mip.h"
 #include <ddk/io.h>
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)

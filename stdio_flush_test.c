@@ -2,6 +2,10 @@
 // flush every descriptor in the stdio table. Only descriptors opened as a
 // FILE have a stream. I/O sets, events, sockets and IPC links do not, and
 // must be skipped instead of dereferenced.
+//
+// Also exercise io_buffer_allocate: streams on files get the larger
+// FILE_STREAM_BUFFER_SIZE buffer, other streams get BUFSIZ, and unbuffered
+// streams use their one-character buffer.
 #ifndef FILE_STREAM_SOURCE
 #define FILE_STREAM_SOURCE "../librt/libc/stdio/core/file_stream.c"
 #endif
@@ -94,6 +98,21 @@ usched_mtx_trylock(struct usched_mtx* mutex)
     abort();
 }
 
+stdio_handle_t*
+stdio_handle_get(int iod)
+{
+    struct stdio_object_entry* entry;
+
+    entry = hashtable_get(&g_handles, &(struct stdio_object_entry) { .id = iod });
+    return entry != NULL ? entry->handle : NULL;
+}
+
+unsigned int
+stdio_handle_signature(stdio_handle_t* handle)
+{
+    return handle != NULL ? handle->Signature : 0;
+}
+
 static uint64_t
 __Hash(const void* element)
 {
@@ -105,6 +124,40 @@ __Compare(const void* element1, const void* element2)
 {
     return ((const struct stdio_object_entry*)element1)->id ==
            ((const struct stdio_object_entry*)element2)->id ? 0 : -1;
+}
+
+// Allocates a buffer for a fresh stream on descriptor iod and checks its size.
+static void
+test_buffer_size(int iod, uint16_t mode, int expectedSize)
+{
+    FILE stream = { .IOD = iod, .BufferMode = mode };
+
+    io_buffer_allocate(&stream);
+    CHECK(stream.BufferSize == expectedSize);
+    CHECK(stream.Current == stream.Base && stream.BytesValid == 0);
+    if (mode == _IONBF) {
+        CHECK(stream.Base == (char*)&stream._charbuf && !(stream.Flags & _IOMYBUF));
+    } else {
+        CHECK(stream.Base != NULL && (stream.Flags & _IOMYBUF));
+        free(stream.Base);
+    }
+}
+
+static void
+test_buffer_sizes(void)
+{
+    static stdio_handle_t fileHandle = { .IOD = 6, .Signature = FILE_SIGNATURE };
+    static stdio_handle_t pipeHandle = { .IOD = 7, .Signature = PIPE_SIGNATURE };
+
+    hashtable_set(&g_handles, &(struct stdio_object_entry) { .id = 6, .handle = &fileHandle });
+    hashtable_set(&g_handles, &(struct stdio_object_entry) { .id = 7, .handle = &pipeHandle });
+    CHECK(FILE_STREAM_BUFFER_SIZE > BUFSIZ);
+    test_buffer_size(6, _IOFBF, FILE_STREAM_BUFFER_SIZE);
+    test_buffer_size(6, _IOLBF, FILE_STREAM_BUFFER_SIZE);
+    test_buffer_size(7, _IOFBF, BUFSIZ);
+    test_buffer_size(8, _IOFBF, BUFSIZ);
+    test_buffer_size(-1, _IOFBF, BUFSIZ);
+    test_buffer_size(6, _IONBF, sizeof(uint32_t));
 }
 
 int
@@ -135,7 +188,10 @@ main(void)
     CHECK(g_flushCount == 2);
     CHECK((g_flushed[0] == &g_stream && g_flushed[1] == &g_cleanStream) ||
           (g_flushed[0] == &g_cleanStream && g_flushed[1] == &g_stream));
+
+    test_buffer_sizes();
     hashtable_destroy(&g_handles);
     puts("io_buffer_flush_all: streams flushed, descriptors without a stream skipped passed");
+    puts("io_buffer_allocate: file streams, other streams, strange and unbuffered streams sized passed");
     return 0;
 }

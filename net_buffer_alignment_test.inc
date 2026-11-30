@@ -4,9 +4,10 @@ static void
 __TestBufferCacheAlignment(void)
 {
     // Exercise byte-aligned hardware, larger cache lines and stricter hardware.
+    // Every stride ends up a power of two, so no slot crosses a 4 KiB page.
     const size_t lines[] = { 64, 128, 64, 128, 128 };
     const uint32_t alignments[] = { 1, 1, 1, 1, 256 };
-    const uint32_t strides[] = { 1536, 1536, 1600, 1664, 1792 };
+    const uint32_t strides[] = { 2048, 2048, 2048, 2048, 2048 };
     const size_t invalidLines[] = { 0, 3, 8192 };
     struct ctt_netadapter_info info;
     struct ctt_netadapter_pool pool;

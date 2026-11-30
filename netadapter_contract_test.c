@@ -24,7 +24,15 @@ static unsigned int Calls;
 static uint64_t RequestId;
 static const struct ctt_netadapter_session Session = {123, 456};
 static const struct ctt_netadapter_ack Ack = {4, 5};
-static const struct ctt_netadapter_progress Progress = {4, 5, 6, 49};
+static const struct ctt_netadapter_progress Progress = {4, 5, 6, 5 + LIMIT};
+
+// Serialized sizes in ABI 3. A packet descriptor is 36 bytes and a completion
+// record 50 bytes. The completion chunk is what limits a batch to LIMIT records.
+enum { PACKET_BYTES = 36, COMPLETION_BYTES = 50 };
+_Static_assert(HEADER + 60 + COMPLETION_BYTES * LIMIT <= CTT_NETADAPTER_LIMIT_FRAME_BYTES,
+    "a full completion chunk must fit one frame");
+_Static_assert(HEADER + 60 + COMPLETION_BYTES * (LIMIT + 1) > CTT_NETADAPTER_LIMIT_FRAME_BYTES,
+    "LIMIT must be the largest completion chunk that fits one frame");
 
 /* The v2 service identity and operation IDs stay stable after retiring v1. */
 _Static_assert(SERVICE_CTT_NETADAPTER_ID == 193, "service identity changed");
@@ -67,7 +75,7 @@ static void MatchSession(const struct ctt_netadapter_session* session)
 static void MatchProgress(const struct ctt_netadapter_progress* progress)
 {
     assert(progress->retired_batch_id == 4 && progress->retired_completion_sequence == 5);
-    assert(progress->consumed_batch_id == 6 && progress->highest_completion_sequence == 49);
+    assert(progress->consumed_batch_id == 6 && progress->highest_completion_sequence == 5 + LIMIT);
 }
 
 void ctt_netadapter_event_completions_invocation(gracht_client_t* client,
@@ -81,6 +89,9 @@ void ctt_netadapter_event_completions_invocation(gracht_client_t* client,
         assert(records[i].completion_sequence == 6 + i);
         assert(records[i].id.submission_sequence == 100 + i);
         assert(records[i].direction == (i % 2 ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX));
+        // The ABI 3 checksum result survives the round trip.
+        assert(records[i].flags == (i % 2 ? CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE : 0));
+        assert(records[i].checksum == (i % 2 ? 0xF00D - i : 0));
     }
     ++Calls;
 }
@@ -101,7 +112,7 @@ void ctt_netadapter_event_drain_end_invocation(gracht_client_t* client,
 {
     (void)client; assert(request_id == RequestId && status == OS_EOK);
     MatchSession(session); MatchProgress(progress);
-    assert(after_sequence == 5 && through_sequence == 49 && count == LIMIT && snapshot_highest == 49);
+    assert(after_sequence == 5 && through_sequence == 5 + LIMIT && count == LIMIT && snapshot_highest == 5 + LIMIT);
     ++Calls;
 }
 void ctt_netadapter_event_ack_progress_invocation(gracht_client_t* client,
@@ -127,12 +138,19 @@ int main(void)
     for (uint32_t i = 0; i < LIMIT; ++i) {
         packets[i].id.submission_sequence = 100 + i;
         packets[i].length = 1514;
+        packets[i].flags = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM;
+        packets[i].checksum_start = 34;
+        packets[i].checksum_offset = (uint16_t)(6 + i);
         records[i].id = admissions[i].id = packets[i].id;
         records[i].completion_sequence = 6 + i;
         records[i].direction = i % 2 ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX;
+        if (i % 2) {
+            records[i].flags = CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE;
+            records[i].checksum = (uint16_t)(0xF00D - i);
+        }
     }
     assert(ctt_netadapter_post_rx_batch(NULL, NULL, &Session, 3, 6, &Ack, packets, LIMIT) == 0);
-    gracht_buffer_t b = Payload(OP(POST_RX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 52 + 32 * LIMIT);
+    gracht_buffer_t b = Payload(OP(POST_RX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 52 + PACKET_BYTES * LIMIT);
     struct ctt_netadapter_session decoded;
     deserialize_ctt_netadapter_session(&b, &decoded); MatchSession(&decoded);
     assert(deserialize_uint64(&b) == 3 && deserialize_uint64(&b) == 6);
@@ -144,10 +162,12 @@ int main(void)
         struct ctt_netadapter_packet packet;
         deserialize_ctt_netadapter_packet(&b, &packet);
         assert(packet.id.submission_sequence == 100 + i && packet.length == 1514);
+        assert(packet.flags == CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM);
+        assert(packet.checksum_start == 34 && packet.checksum_offset == 6 + i);
     }
     assert(!b.error && b.index == b.limit);
     assert(ctt_netadapter_submit_tx_batch(NULL, NULL, &Session, 3, 6, &Ack, packets, LIMIT) == 0);
-    (void)Payload(OP(SUBMIT_TX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 52 + 32 * LIMIT);
+    (void)Payload(OP(SUBMIT_TX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 52 + PACKET_BYTES * LIMIT);
     assert(ctt_netadapter_acknowledge(NULL, NULL, &Session, &Ack) == 0);
     (void)Payload(OP(ACKNOWLEDGE), MESSAGE_FLAG_ASYNC, HEADER + 32);
     assert(ctt_netadapter_drain(NULL, NULL, &Session, 9, 5, LIMIT, &Ack) == 0);
@@ -166,7 +186,7 @@ int main(void)
     for (uint32_t request = 0; request <= 9; request += 9) {
         RequestId = request;
         assert(ctt_netadapter_event_completions_single(NULL, PEER, &Session, request, records, LIMIT, &Progress) == 0);
-        b = Payload(OP(EVENT_COMPLETIONS), MESSAGE_FLAG_EVENT, HEADER + 60 + 44 * LIMIT);
+        b = Payload(OP(EVENT_COMPLETIONS), MESSAGE_FLAG_EVENT, HEADER + 60 + COMPLETION_BYTES * LIMIT);
         __ctt_netadapter_completions_internal(NULL, &b); assert(!b.error && b.index == b.limit);
     }
     // Every payload truncation must fail before an ownership callback. No state
@@ -182,8 +202,8 @@ int main(void)
     b = (gracht_buffer_t){ .data = Wire, .index = HEADER, .limit = Length };
     __ctt_netadapter_completions_internal(NULL, &b); assert(b.error && Calls == calls);
     assert(ctt_netadapter_event_completions_single(NULL, PEER, &Session, 9, records, LIMIT + 1, &Progress) == -1);
-    assert(errno == EMSGSIZE); // 45 records would exceed the mandatory envelope
-    assert(ctt_netadapter_event_drain_end_single(NULL, PEER, &Session, 9, OS_EOK, 5, 49, LIMIT, 49, &Progress) == 0);
+    assert(errno == EMSGSIZE); // LIMIT + 1 records would exceed the mandatory envelope
+    assert(ctt_netadapter_event_drain_end_single(NULL, PEER, &Session, 9, OS_EOK, 5, 5 + LIMIT, LIMIT, 5 + LIMIT, &Progress) == 0);
     RequestId = 9;
     b = Payload(OP(EVENT_DRAIN_END), MESSAGE_FLAG_EVENT, HEADER + 88);
     __ctt_netadapter_drain_end_internal(NULL, &b); assert(!b.error && b.index == b.limit);
@@ -191,6 +211,6 @@ int main(void)
     b = Payload(OP(EVENT_ACK_PROGRESS), MESSAGE_FLAG_EVENT, HEADER + 68);
     __ctt_netadapter_ack_progress_internal(NULL, &b); assert(!b.error && b.index == b.limit);
     assert(Calls == 5);
-    puts("netadapter v2 generated contract tests passed");
+    puts("netadapter v3 generated contract tests passed");
     return 0;
 }

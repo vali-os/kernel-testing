@@ -27,6 +27,7 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #include "../../services/deviced/firmware/tree/reader.c"
 #include "../../services/deviced/firmware/tree/tree.c"
 #include "../../services/deviced/firmware/tree/shared-tree.c"
+#include "../../services/deviced/firmware/tree/node.c"
 static void* __Rp1Calloc(size_t count, size_t size);
 #define calloc __Rp1Calloc
 #include "../../services/deviced/bus/rp1/rp1.c"
@@ -36,6 +37,14 @@ static void* __Rp1Calloc(size_t count, size_t size);
 #include "../../services/deviced/bus/rp1/child.c"
 #include "../../services/deviced/bus/rp1/publish.c"
 #include "../../services/deviced/bus/rp1/child-resources.c"
+#include "../../services/deviced/dependency/owners.c"
+#include "../../services/deviced/dependency/consumer/plan.c"
+#include "../../services/deviced/dependency/consumer/prepare.c"
+#include "../../services/deviced/dependency/consumer/clock.c"
+#include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/bus/rp1/steps.c"
+#include "../../services/deviced/bus/rp1/clocks.c"
+#include "../../services/deviced/bus/rp1/pins.c"
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
@@ -115,6 +124,81 @@ static const struct PciFunctionHandler* const g_testFunctionHandlers[] = {
 static void __CheckRp1RuntimeLock(struct Rp1Bus* bus, int needsPci);
 #include "rp1_runtime_stub.inc"
 #include "tree_fixture.inc"
+
+// Finds the PCI address a device would use for a buffer in system memory, from
+// the state a Broadcom host keeps after setup. The tests use it to check that
+// a host is ready for DMA only after its inbound windows are programmed, and
+// that only the windows firmware marks as RAM count. The whole buffer must fit
+// one such window.
+static oserr_t
+__BcmDmaAddress(
+    _In_  const struct BcmPciHost* controller,
+    _In_  uint64_t                 physical,
+    _In_  uint64_t                 length,
+    _Out_ uint64_t*                address)
+{
+    const struct FdtPciWindow* window;
+    uint64_t                   offset;
+    uint32_t                   index;
+
+    // A translation needs a live host, an output location, and a non-empty
+    // physical range whose end does not wrap around.
+    if (controller == NULL || address == NULL) {
+        WARNING("__BcmDmaAddress missing controller or output");
+        return OS_EINVALPARAMS;
+    }
+
+    if (controller->State != BcmPciHostReady || !controller->InboundConfigured || length == 0) {
+        WARNING("__BcmDmaAddress controller is not ready or length is zero");
+        return OS_EINVALPARAMS;
+    }
+
+    if (length - 1 > UINT64_MAX - physical) {
+        WARNING("__BcmDmaAddress requested range wraps the physical address space");
+        return OS_EINVALPARAMS;
+    }
+
+    // The complete buffer must fit within one inbound RAM window. Special
+    // windows, such as interrupt targets, cannot be used for DMA buffers.
+    for (index = 0; index < controller->Firmware.DmaWindowCount; index++) {
+        window = &controller->Firmware.DmaWindows[index];
+        if (window->Kind != FdtDmaWindowRam) {
+            continue;
+        }
+        if (physical < window->PhysicalBase) {
+            continue;
+        }
+        
+        offset = physical - window->PhysicalBase;
+        if (offset >= window->Length || length > window->Length - offset) {
+            continue;
+        }
+        if (offset > UINT64_MAX - window->BusBase) {
+            continue;
+        }
+        if (length - 1 > UINT64_MAX - (window->BusBase + offset)) {
+            continue;
+        }
+        *address = window->BusBase + offset;
+        return OS_EOK;
+    }
+
+    TRACE("__BcmDmaAddress no RAM window contains 0x%llx+0x%llx",
+        (unsigned long long)physical, (unsigned long long)length);
+    return OS_ENOENT;
+}
+
+// Probes the BARs of a function, reports the unusable ones and registers the
+// I/O resources, in the order the PCI scan and publication do it.
+static void
+__ReadBars(PciHost_t* host, BusDevice_t* device, uint32_t headerType)
+{
+    struct PciBar bars[PCI_BAR_COUNT];
+
+    PciProbeBars(host, device, headerType, bars);
+    PciDiagnoseBars(host, device, bars);
+    PciRegisterBars(host, device, bars);
+}
 
 static int g_failPciAllocation;
 static int g_failRp1Allocation;
@@ -1786,7 +1870,7 @@ __BcmAcceptance(const struct FdtPciHost* description)
             continue;
         }
         controller.Firmware.DmaWindows[0].Kind = kind;
-        CHECK(BcmPciDmaAddress(&controller, 0x1000, 4, &address) == OS_ENOENT);
+        CHECK(__BcmDmaAddress(&controller, 0x1000, 4, &address) == OS_ENOENT);
     }
     controller.Firmware.DmaWindows[0].Kind = FdtDmaWindowRam;
     CHECK(g_delayMilliseconds >= 102);
@@ -1821,16 +1905,16 @@ __BcmAcceptance(const struct FdtPciHost* description)
     CHECK(PciRead32(&bus, 1, 0, 0, 4096) == UINT32_MAX);
     CHECK(PciRead32(&bus, 1, 0, 0, 3) == UINT32_MAX);
     CHECK(accesses == g_bcmConfigAccesses);
-    CHECK(BcmPciDmaAddress(&controller, 0x1000, sizeof(g_dmaBuffer), &address) == OS_EOK);
+    CHECK(__BcmDmaAddress(&controller, 0x1000, sizeof(g_dmaBuffer), &address) == OS_EOK);
     word = 0xA55A1234;
     __BcmDmaTransfer(address, &word, 1);
     word = 0;
     __BcmDmaTransfer(address, &word, 0);
     CHECK(word == 0xA55A1234 && g_dmaBuffer[0] == word);
-    CHECK(BcmPciDmaAddress(&controller, 0xBFFFFFFC, 4, &address) == OS_EOK);
-    CHECK(BcmPciDmaAddress(&controller, 0xBFFFFFFC, 8, &address) == OS_ENOENT);
-    CHECK(BcmPciDmaAddress(&controller, 0xC0000000, 4, &address) == OS_ENOENT);
-    CHECK(BcmPciDmaAddress(&controller, UINT64_MAX, 4, &address) == OS_EINVALPARAMS);
+    CHECK(__BcmDmaAddress(&controller, 0xBFFFFFFC, 4, &address) == OS_EOK);
+    CHECK(__BcmDmaAddress(&controller, 0xBFFFFFFC, 8, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, 0xC0000000, 4, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, UINT64_MAX, 4, &address) == OS_EINVALPARAMS);
     if (description != NULL) {
         deliveries = g_interruptDeliveries;
         for (pin = 1; pin <= 4; pin++) {
@@ -1863,7 +1947,7 @@ __BcmAcceptance(const struct FdtPciHost* description)
     g_bcmRegisters[0x4068 / 4] = 0xB0;
     firmware.DmaWindows[0].BusBase = 0x100000000ULL;
     CHECK(BcmPciInitialize(&bus, &controller, &firmware) == OS_EOK);
-    CHECK(BcmPciDmaAddress(&controller, 0x1000, 4, &address) == OS_EOK);
+    CHECK(__BcmDmaAddress(&controller, 0x1000, 4, &address) == OS_EOK);
     CHECK(address == 0x100001000ULL && g_bcmRegisters[0x4038 / 4] == 1);
     word = 0x12345678;
     __BcmDmaTransfer(address, &word, 1);
@@ -2021,10 +2105,10 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     CHECK(address == 0x1FFFFFFFFBULL);
     CHECK(__TestHostTranslate(&bus, 2, 0xFFFFFFFC, 1, &address) == OS_ENOENT);
     CHECK(__TestHostTranslate(&bus, 2, 0xFFFFFFF8, 8, &address) == OS_ENOENT);
-    CHECK(BcmPciDmaAddress(&controller, 0x1000, 4, &address) == OS_EOK);
+    CHECK(__BcmDmaAddress(&controller, 0x1000, 4, &address) == OS_EOK);
     CHECK(address == 0x1000001000ULL);
-    CHECK(BcmPciDmaAddress(&controller, 0x1F00000000ULL, 4, &address) == OS_ENOENT);
-    CHECK(BcmPciDmaAddress(&controller, 0x1000130000ULL, 4, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, 0x1F00000000ULL, 4, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, 0x1000130000ULL, 4, &address) == OS_ENOENT);
     resources = g_resources;
     warnings = g_unassignedBars;
     PciProbeBars(&bus, &device, 0, bars);
@@ -2040,7 +2124,7 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     CHECK(g_bcmRegisters[0x8014 / 4] == 0x1000000C && g_bcmRegisters[0x8018 / 4] == 4);
     CHECK(g_bcmRegisters[0x8004 / 4] == (PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER));
     warnings = g_unassignedBars;
-    PciReadBars(&bus, &device, 0);
+    __ReadBars(&bus, &device, 0);
     CHECK(g_unassignedBars == warnings + 1);
     CHECK(device.IoSpaces[0].Access.Memory.PhysicalBase == 0x1F00400000ULL);
     CHECK(device.IoSpaces[1].Access.Memory.PhysicalBase == 0x1C10000000ULL);
@@ -2062,7 +2146,7 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     g_bcmRegisters[0x8024 / 4] = 0;
     warnings = g_outsideBars;
     resources = g_resources;
-    PciReadBars(&bus, &device, 0);
+    __ReadBars(&bus, &device, 0);
     CHECK(g_outsideBars == warnings + 1 && g_resources == resources + 1);
     BcmPciDestroy(&bus, &controller);
     CHECK(controller.State != BcmPciHostReady && !controller.BridgeResetStopPending);
@@ -2325,12 +2409,12 @@ __BcmDmaWindows(void)
     } };
     uint64_t address = 0;
 
-    CHECK(BcmPciDmaAddress(&controller, 0x1100, 16, &address) == OS_EOK);
+    CHECK(__BcmDmaAddress(&controller, 0x1100, 16, &address) == OS_EOK);
     CHECK(address == 0x100000100ULL);
-    CHECK(BcmPciDmaAddress(&controller, 0x10FFF, 2, &address) == OS_ENOENT);
-    CHECK(BcmPciDmaAddress(&controller, 0, 16, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, 0x10FFF, 2, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, 0, 16, &address) == OS_ENOENT);
     controller.Firmware.DmaWindows[1].BusBase = UINT64_MAX - 0x100;
-    CHECK(BcmPciDmaAddress(&controller, 0x1100, 2, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controller, 0x1100, 2, &address) == OS_ENOENT);
     CHECK(address == 0x100000100ULL);
 }
 
@@ -2444,8 +2528,8 @@ __BcmMultipleHosts(void)
     CHECK(physical == 0x600001000ULL);
     CHECK(__TestHostTranslate(second, 2, 0xC0001000, 4, &physical) == OS_EOK);
     CHECK(physical == 0x700001000ULL);
-    CHECK(BcmPciDmaAddress(firstController, 0x1000, 4, &address) == OS_EOK && address == 0x1000);
-    CHECK(BcmPciDmaAddress(secondController, 0x1000, 4, &address) == OS_EOK && address == 0x100001000ULL);
+    CHECK(__BcmDmaAddress(firstController, 0x1000, 4, &address) == OS_EOK && address == 0x1000);
+    CHECK(__BcmDmaAddress(secondController, 0x1000, 4, &address) == OS_EOK && address == 0x100001000ULL);
     CHECK(PciDeviceAllowsDriverBinding(firstEndpoint) && PciDeviceAllowsDriverBinding(secondEndpoint));
 
     savedReset = g_bcmSecondRegisters[0x9210 / 4];
@@ -2530,6 +2614,41 @@ __BcmDependencyAcceptance(const struct FdtPciHost* description)
     CHECK(g_releases == releases + 2 && g_destroys == destroys + 2);
     CHECK(bus.Operations == NULL && bus.OpContext == NULL);
     CHECK((g_bcmRegisters[0x9210 / 4] & 3) == 3);
+    g_bcmIo = NULL;
+}
+
+// Pi 4 resets the host through its own registers. A description that names
+// a separate bridge reset controller is refused before any register write.
+static void
+__Bcm2711BridgeResetRefused(const struct FdtPciHost* description)
+{
+    struct FdtPciHost         firmware = *description;
+    struct FdtPciDependencies dependencies;
+    struct BcmPciHost         controller;
+    PciHost_t bus = { .IoSpace = {
+        .Type = DeviceIoMemoryBased, .Access.Memory.Length = 0x9310 } };
+    unsigned int writes;
+
+    CHECK(FdtResolvePciDependencies(&firmware, &dependencies) == OS_EOK);
+    CHECK(dependencies.BridgeResetController != 0);
+    firmware.Type = FdtPciHostBcm2711;
+    firmware.BusEnd = 255;
+    firmware.WindowCount = 1;
+    firmware.Windows[0] = (struct FdtPciWindow) {
+        .Space = FdtPciSpaceMemory32, .BusBase = 0xC0000000,
+        .PhysicalBase = 0x600000000ULL,
+        .Length = 0x40000000 };
+    firmware.DmaWindowCount = 1;
+    firmware.DmaWindows[0] = (struct FdtPciWindow) {
+        .Kind = FdtDmaWindowRam, .Space = FdtPciSpaceMemory32,
+        .BusBase = 0, .PhysicalBase = 0, .Length = 0xC0000000 };
+    g_bcmIo = &bus.IoSpace;
+    g_bcmRegisters[0x4068 / 4] = 0xB0;
+    g_bcmRegisters[BCM2711_SW_INIT / 4] = 0;
+    writes = g_bcmWrites;
+    CHECK(BcmPciInitialize(&bus, &controller, &firmware) == OS_ENOTSUPPORTED);
+    CHECK(g_bcmWrites == writes && g_bcmRegisters[BCM2711_SW_INIT / 4] == 0);
+    CHECK(bus.Operations == NULL && bus.OpContext == NULL);
     g_bcmIo = NULL;
 }
 
@@ -2795,6 +2914,7 @@ __ResourceDescriptions(void)
     }
     length = __ResourceFixture(&fixture, ResourceValid);
     CHECK(__EnumerateFixture(fixture.Bytes, length, __Host, NULL) == OS_EOK);
+    __Bcm2711BridgeResetRefused(&g_host);
     g_host.InterruptsLength -= 4;
     interrupt.Line = -99;
     CHECK(FdtResolvePciNamedInterrupt(&g_host, "pcie", &interrupt) == OS_EINVALPARAMS);

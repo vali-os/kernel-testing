@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """BCM2712 firmware, MMIO initialization and real interrupt-core host tests."""
 import argparse
+import os
 import pathlib
+import platform
 import struct
 import subprocess
 
@@ -98,20 +100,36 @@ def fixture(mode):
     return header + bytes(16) + data + strings
 
 
+def host_defaults():
+    # Windows hosts use the ValiCC install in the home folder and build an
+    # ARM64 MSVC executable. Other hosts use VALI_CLANG, or the standard Vali
+    # compiler install, and build for the host's own Linux ABI.
+    if os.name == 'nt':
+        return str(pathlib.Path.home() / 'ValiCC/bin/clang.exe'), 'aarch64-pc-windows-msvc'
+    return (os.environ.get('VALI_CLANG', '/usr/local/valicc/bin/clang'),
+            platform.machine() + '-linux-gnu')
+
+
 def main():
+    compiler, target = host_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', default=str(pathlib.Path.home() / 'ValiCC/bin/clang.exe'))
-    parser.add_argument('--target', default='aarch64-pc-windows-msvc')
+    parser.add_argument('--compiler', default=compiler)
+    parser.add_argument('--target', default=target)
     parser.add_argument('--asan', action='store_true')
+    parser.add_argument('--output', type=pathlib.Path, default=ROOT / 'build/interrupt-tests/mip')
     args = parser.parse_args()
-    output = ROOT / 'build/interrupt-tests/mip'
+    output = args.output
     output.mkdir(parents=True, exist_ok=True)
     binary = output / 'mip-test.exe'
-    command = [args.compiler, '--target=' + args.target, '-fuse-ld=lld', '-std=c11',
-               '-fms-extensions', '-DMOLLENOS', '-DINTERRUPT_WINDOWS_HOST_TEST',
+    command = [args.compiler, '--target=' + args.target, '-std=c11',
+               '-fms-extensions', '-DMOLLENOS',
                '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=', '-DSERVICEABI=',
                '-D__time64_t=int64_t', '-DNDEBUG', '-Wno-macro-redefined',
-               '-ffunction-sections', '-fdata-sections', '-Wl,/opt:ref', '-llegacy_stdio_definitions']
+               '-ffunction-sections', '-fdata-sections']
+    if 'windows' in args.target:
+        command += ['-DINTERRUPT_WINDOWS_HOST_TEST', '-fuse-ld=lld', '-Wl,/opt:ref', '-llegacy_stdio_definitions']
+    else:
+        command += ['-Wl,--gc-sections']
     if args.asan:
         command += ['-fsanitize=address', '-g']
     for include in ['kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',

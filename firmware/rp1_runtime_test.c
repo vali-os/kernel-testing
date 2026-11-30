@@ -709,17 +709,17 @@ main(void)
     return 0;
 }
 
-oserr_t Rp1EthernetStatus(const struct Rp1Child* child, uuid_t principal)
+// Preparation is covered by ethernet_test.c and rp1_serial_test.c. These
+// children are neither a GEM nor a UART, so they need none and hold nothing.
+oserr_t Rp1ChildRequirePrepared(const struct Rp1Child* child, uuid_t principal)
 {
     (void)principal;
     CHECK(child->Ethernet == NULL);
     return OS_EOK;
 }
 
-// UART preparation is covered by rp1_serial_test.c. These children are not UARTs.
-oserr_t Rp1SerialStatus(const struct Rp1Child* child, uuid_t principal)
+int Rp1ChildHoldsDependencies(const struct Rp1Child* child)
 {
-    (void)principal;
-    CHECK(child->Serial == NULL);
-    return OS_EOK;
+    CHECK(child->Consumer.Preparation == NULL);
+    return 0;
 }

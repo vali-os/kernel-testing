@@ -109,6 +109,9 @@ main(void)
     struct gracht_message    message = { 0 };
     uuid_t                   deviceId = UUID_INVALID;
     uuid_t                   lateId = UUID_INVALID;
+    uuid_t                   secondId = UUID_INVALID;
+    struct DmPublicationGroup second = { 0 };
+    char                     diagnostic[256];
     unsigned int             deliveries;
     unsigned int             spawns;
 
@@ -187,24 +190,49 @@ main(void)
     CHECK(DmPublicationFinish(&group) == OS_EOK);
     CHECK(DmPublicationPrepareDma(&group) == OS_EOK);
     g_failSpawn = 1;
+    g_diagnosticCount = 0;
     CHECK(DmPublicationEnableBinding(&group) == OS_EOK);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, "__SpawnDriver: driver 3 remains unavailable; spawn attempt requires cleanup"));
     spawns = g_spawns;
     deliveries = g_deliveries;
+    g_diagnosticCount = 0;
     DmDeviceRefreshDrivers();
     DmDeviceRefreshDrivers();
     __Notify(failed, GRACHT_SECURITY_KERNEL, driver->Principal, 700);
     CHECK(g_spawns == spawns && g_deliveries == deliveries);
     CHECK(failed->Process == UUID_INVALID && failed->Principal == 0);
-    CHECK(failed->State == DmDriverState_LOADING && failed->Handle == UUID_INVALID);
+    CHECK(failed->State == DmDriverState_FAILED && failed->Handle == UUID_INVALID);
+
+    // Retries of the same device are refused and leave it without a driver.
+    CHECK(failed->Devices.count == 0);
     CHECK(DmDeviceFindLocked(deviceId)->DriverPrincipal == 0);
-    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, "__SpawnDriver: driver 3 remains unavailable; spawn attempt requires cleanup"));
+    CHECK(DmDeviceFindLocked(deviceId)->State == DmDeviceNoDriver);
+    snprintf(diagnostic, sizeof(diagnostic),
+        "DmDriverFind: driver %u for device %u could not be started earlier", failed->Id, deviceId);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, diagnostic));
+
+    // A second device that matches the driver is refused too. It is not
+    // queued, no second process is started, and it stays without a driver.
+    __RegisterMatchingBus(&second, 0x1111, &secondId);
+    CHECK(DmPublicationFinish(&second) == OS_EOK);
+    CHECK(DmPublicationPrepareDma(&second) == OS_EOK);
+    g_diagnosticCount = 0;
+    CHECK(DmPublicationEnableBinding(&second) == OS_EOK);
+    CHECK(g_spawns == spawns && g_deliveries == deliveries);
+    CHECK(failed->State == DmDriverState_FAILED && failed->Devices.count == 0);
+    CHECK(DmDeviceFindLocked(secondId)->State == DmDeviceNoDriver);
+    CHECK(DmDeviceFindLocked(secondId)->DriverPrincipal == 0);
+    snprintf(diagnostic, sizeof(diagnostic),
+        "DmDriverFind: driver %u for device %u could not be started earlier", failed->Id, secondId);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, diagnostic));
+    CHECK(DmPublicationRemove(&second) == OS_EOK);
     CHECK(DmPublicationRemove(&group) == OS_EOK);
 
     while (g_drivers.head != NULL) {
         driver = g_drivers.head->value;
         CHECK(driver->Devices.count == 0);
         list_remove(&g_drivers, &driver->ListHeader);
-        __DestroyDriver(driver);
+        __DestroyTestDriver(driver);
     }
     CHECK(g_devices.count == 0 && g_depth == 0);
     puts("Driver identity: authenticated readiness, publication ordering, duplicates and lost replies passed");

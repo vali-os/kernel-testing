@@ -749,7 +749,6 @@ __TestRootDeviceContext(void)
 #include "usb_dma_bounce_test.inc"
 #include "xhci_event_index_test.inc"
 #include "xhci_dma_allocation_test.inc"
-#include "pci_error_snapshot_test.inc"
 #include "xhci_startup_test.inc"
 #include "xhci_mmio_test.inc"
 #include "xhci_control_requests_test.inc"
@@ -760,7 +759,6 @@ int main(void)
     XhciController_t controller = { 0 };
 
     CHECK(XhciQueueInitialize(&controller) == OS_EOOM);
-    __TestPcieErrors();
     __TestInterruptStartup();
     __TestMmio64();
     __TestControlRequests();

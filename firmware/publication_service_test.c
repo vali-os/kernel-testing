@@ -143,6 +143,11 @@ DmDriversInitialize(void)
 {
 }
 
+void
+DmDependencyInitialize(void)
+{
+}
+
 oserr_t
 DmDmaInitialize(void)
 {

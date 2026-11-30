@@ -1,5 +1,5 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
-#include "adapters/adapters.h"
+#include "../netadapter/registry_send.h"
 #include <ddk/utils.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -70,6 +70,20 @@ __Receive(
     }
 }
 
+// Checks the frame while the hook runs and then declines it, so the adapter
+// gives the buffer back to the driver and counts the frame in RxDropped.
+static bool
+__ReceivePacket(
+    _In_ void* context,
+    _In_ uuid_t device,
+    _In_ uint32_t port,
+    _In_ uint64_t instance,
+    _In_ const NetAdapterRxPacket_t* packet)
+{
+    __Receive(context, device, port, instance, packet->Data, packet->Length);
+    return false;
+}
+
 static void
 __Transmitted(
     _In_ void* context,
@@ -115,7 +129,7 @@ __Run(
             }
             continue;
         }
-        status = NetworkAdaptersSnapshot(device, 0, &snapshot);
+        status = NetworkAdapterRegistrySnapshot(device, 0, &snapshot);
         if (status != OS_EOK) {
             ERROR("ETHERNET HW adapter unavailable: %u", status);
             return -1;
@@ -162,7 +176,7 @@ __Run(
             frame[i] = (uint8_t)(i ^ sequence);
         }
         atomic_store(&g_expected, sequence);
-        status = NetworkAdaptersSend(device, 0, snapshot.InstanceId, frame, length, sequence);
+        status = NetTestRegistrySend(device, 0, snapshot.InstanceId, frame, length, sequence);
         if (status != OS_EOK) {
             NOTICE("ETHERNET HW send rejected: seq=%u status=%u", sequence, status);
         }
@@ -173,19 +187,19 @@ __Run(
 }
 
 void
-NetworkAdaptersRunHardwareTests(void)
+NetworkAdapterRegistryRunHardwareTests(void)
 {
-    NetworkAdapterHooks_t callbacks = {
-        .Receive = __Receive,
+    NetworkAdapterRegistryHooks_t callbacks = {
+        .ReceivePacket = __ReceivePacket,
         .Transmitted = __Transmitted,
         .Link = __Link
     };
     thrd_t thread;
 
-    NetworkAdaptersSetHooks(&callbacks);
+    NetworkAdapterRegistrySetHooks(&callbacks);
     if (thrd_create(&thread, __Run, NULL) != thrd_success) {
         ERROR("ETHERNET HW cannot start test thread");
-        NetworkAdaptersSetHooks(NULL);
+        NetworkAdapterRegistrySetHooks(NULL);
         return;
     }
     thrd_detach(thread);

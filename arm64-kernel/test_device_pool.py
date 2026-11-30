@@ -76,7 +76,14 @@ def run(args):
                      'device { status = "disabled"; }; };' + bus('bus', '')), 0x3fc00000, ok, 0),
         ('sdio-compatibility', tree(sdio + bus('bus', ''), pi5), 0xffc00000, ok, 0),
         ('sdio-other-board', tree(sdio + bus('bus', '')), 0x1ffc00000, ok, 0),
-        ('sdio-other-register', tree(sdio.replace('reg = <0x1000', 'reg = <0x1004') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+        # Any device on the BCM2712 peripheral bus gets the route, whatever its
+        # register offset. A register block outside the bus window gets none.
+        ('sdio-other-register', tree(sdio.replace('reg = <0x1000', 'reg = <0x1004') + bus('bus', ''), pi5), 0xffc00000, ok, 0),
+        ('sdio-outside-window', tree(sdio.replace('0x10 0xfff000 0x1000', '0x10 0x80000000 0x1000') + bus('bus', ''), pi5),
+         0x1ffc00000, ok, 0),
+        # The VideoCore mailbox only reaches the first 1 GiB, so an active
+        # mailbox pulls the pool below 1 GiB.
+        ('soc-mailbox', tree(sdio.replace('brcm,bcm2712-sdhci', 'brcm,bcm2835-mbox') + bus('bus', ''), pi5), 0x3fc00000, ok, 0),
         ('sdio-explicit-route', tree(sdio.replace('ranges = ', 'dma-ranges = <0 0 0 0x20000000>; ranges = '), pi5), 0x1fc00000, ok, 0),
         ('sdio-disabled', tree(sdio.replace('reg = ', 'status = "disabled"; reg = ') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
         ('sdio-inactive-children', tree(sdio.replace('reg = <0x1000 0x260>;',
@@ -138,10 +145,12 @@ def run(args):
                 command.append(reasons[name])
             subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
             cases.append((name, command))
+        # Both boards end with the pool below 1 GiB. On the Pi 4 its DMA routes
+        # only reach the first 1 GiB. On the Pi 5 the VideoCore mailbox pulls
+        # the pool there.
         for board in ('bcm2711-rpi-4-b', 'bcm2712-rpi-5-b'):
             dtb = ROOT / 'boot/rpi/firmware' / (board + '.dtb')
-            base = 0x3fc00000 if '2711' in board else 0xffc00000
-            subprocess.run([str(binary), str(dtb), hex(base), str(ok), '0'], env=environment, check=True, timeout=10)
+            subprocess.run([str(binary), str(dtb), '0x3fc00000', str(ok), '0'], env=environment, check=True, timeout=10)
         # The tree a 4 GB Raspberry Pi 4 hands over: firmware fills the memory
         # node and moves the PCIe inbound window to PCI address 0x4_00000000.
         # Mode 8 gives the matching loader memory map. Every route reaches the
@@ -166,6 +175,8 @@ def run(args):
                  'node->HasMemoryRegion', 'false', 'memory-region'),
                 ('ignore-board-pool-limit', 'kernel/arch/aarch64/devicetree/device-pool-fdt.c',
                  'if (node->LimitsPool)', 'if (node->LimitsPool && node->State != __PoolNodeBoardRoute)', 'sdio-compatibility'),
+                ('ignore-videocore-limit', 'librt/libfdt/bcm2712.c',
+                 'limit = __BCM2712_VIDEOCORE_DMA_LIMIT;', '(void)0;', 'soc-mailbox'),
                 ('ignore-loader-reachability', 'kernel/memory/memory_region.c',
                  'if (entry->Length - 1 > limit - entry->PhysicalBase)', 'if (false)', 'marked-crossing'),
                 ('restore-pci-32-bit-limit', 'librt/libfdt/dma.c',

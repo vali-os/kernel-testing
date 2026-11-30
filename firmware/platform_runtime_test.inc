@@ -37,6 +37,7 @@ oserr_t DeviceInterruptBusStatus(uuid_t allocation, uuid_t principal, uuid_t dev
 
 static oserr_t __DependencyAcquire(void* context, const struct FdtPlatformDependency* dependency, void** token)
 {
+    CHECK(__DependencyLockHeld());
     CHECK(dependency->Kind == (enum FdtPlatformDependencyKind)g_dependencyAcquires);
     g_dependencyAcquires++;
     if (g_dependencyAcquires == g_dependencyFailAcquire) {
@@ -47,6 +48,7 @@ static oserr_t __DependencyAcquire(void* context, const struct FdtPlatformDepend
 }
 static oserr_t __DependencyRelease(void* context, void* token)
 {
+    CHECK(__DependencyLockHeld());
     if (g_dependencyFailRelease) {
         return OS_EBUSY;
     }
@@ -55,7 +57,7 @@ static oserr_t __DependencyRelease(void* context, void* token)
     g_dependencyReleases++;
     return OS_EOK;
 }
-static const struct PlatformDependencyOperations g_testDependencyOperations = {
+static const struct DmDependencyOperations g_testDependencyOperations = {
     .Acquire = __DependencyAcquire, .Release = __DependencyRelease
 };
 
@@ -240,9 +242,9 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
     __NativeFirmwareFailures(bus, entry);
     // Static firmware routing is readable before clock/power preparation. It
     // must not create preparation state or an active DMA reference.
-    CHECK(!PlatformIsPrepared(entry) && entry->DmaReferences == 0);
+    CHECK(!DmConsumerIsPrepared(&entry->Consumer) && entry->DmaReferences == 0);
     CHECK(DmDeviceDescribeDma(entry->DeviceId, &staticDma) == OS_EOK);
-    CHECK(!PlatformIsPrepared(entry) && entry->DmaReferences == 0);
+    CHECK(!DmConsumerIsPrepared(&entry->Consumer) && entry->DmaReferences == 0);
     CHECK(staticDma.DeviceId == entry->DeviceId && staticDma.HostId == bus->DeviceId);
     CHECK(staticDma.AddressLimit == UINT64_MAX && staticDma.CachePolicy == DmDmaCacheNonCoherent);
     CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
@@ -303,6 +305,33 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
         &activation, sizeof(activation)) == OS_EOK);
 }
 
+// Registers a test owner the way the owners inside deviced do: under the bus
+// lock, and with the waiting devices released once the registration is done.
+static oserr_t
+__TestRegisterOwner(struct PlatformBus* bus, uint32_t node)
+{
+    oserr_t status;
+
+    __TestLock(bus);
+    status = DmDependencyRegister(node, &g_testDependencyOperations, NULL);
+    if (status == OS_EOK) {
+        PlatformWaitingRelease(bus);
+    }
+    __TestUnlock(bus);
+    return status;
+}
+
+static oserr_t
+__TestUnregisterOwner(struct PlatformBus* bus, uint32_t node)
+{
+    oserr_t status;
+
+    __TestLock(bus);
+    status = DmDependencyUnregister(node);
+    __TestUnlock(bus);
+    return status;
+}
+
 static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* entry, uint32_t provider)
 {
     enum DeviceStage activation = DevicePrepare;
@@ -316,37 +345,37 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     // Every dependency has an owner node without callbacks, so the device waits.
     CHECK(entry->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(entry->DeviceId));
     __ControllerJobsReset();
-    CHECK(PlatformDependencyRegister(bus, provider, &g_testDependencyOperations, NULL) == OS_EOK);
+    CHECK(__TestRegisterOwner(bus, provider) == OS_EOK);
     CHECK(entry->Binding == PlatformBindingAllowed && g_controllerJobCount == 1);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(entry->DeviceId));
-    CHECK(PlatformDependencyRegister(bus, provider, &g_testDependencyOperations, NULL) == OS_EEXISTS);
+    CHECK(__TestRegisterOwner(bus, provider) == OS_EEXISTS);
     for (failure = 1; failure <= 6; failure++) {
         g_dependencyAcquires = g_dependencyReleases = 0;
         g_dependencyFailAcquire = failure;
         CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
             &activation, sizeof(activation)) == OS_EUNKNOWN);
-        CHECK(entry->Preparation == NULL && g_dependencyReleases == failure - 1);
+        CHECK(entry->Consumer.Preparation == NULL && g_dependencyReleases == failure - 1);
     }
     g_dependencyAcquires = g_dependencyReleases = g_dependencyFailAcquire = 0;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
     CHECK(g_dependencyAcquires == 6);
-    CHECK(PlatformDependencyUnregister(bus, provider) == OS_EBUSY);
+    CHECK(__TestUnregisterOwner(bus, provider) == OS_EBUSY);
 
     // The owner leaves every optional operation NULL. deviced answers
     // OS_ENOTSUPPORTED for them. Plan order: power 0, supply 1, clock 2.
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformPreparedClockRate(entry, 1, 2, &rate) == OS_ENOTSUPPORTED);
-    CHECK(PlatformPreparedSupplySwitch(entry, 1, 1, 0) == OS_ENOTSUPPORTED);
-    CHECK(PlatformPreparedSupplyVoltage(entry, 1, 1, &microvolts) == OS_ENOTSUPPORTED);
-    CHECK(PlatformPreparedSupplySetVoltage(entry, 1, 1, 3300000, 3300000) == OS_ENOTSUPPORTED);
-    CHECK(PlatformPreparedSupplySetVoltage(entry, 1, 1, 2, 1) == OS_EINVALPARAMS);
-    CHECK(PlatformPreparedClockRate(entry, 1, 1, &rate) == OS_EINVALPARAMS);
-    CHECK(PlatformPreparedSupplySwitch(entry, 1, 2, 1) == OS_EINVALPARAMS);
-    CHECK(PlatformPreparedClockRate(entry, 2, 2, &rate) == OS_EPERMISSIONS);
-    CHECK(PlatformPreparedClockRate(entry, 1, 99, &rate) == OS_EINVALPARAMS);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 1, 2, &rate) == OS_ENOTSUPPORTED);
+    CHECK(DmConsumerPreparedSupplySwitch(&entry->Consumer, 1, 1, 0) == OS_ENOTSUPPORTED);
+    CHECK(DmConsumerPreparedSupplyVoltage(&entry->Consumer, 1, 1, &microvolts) == OS_ENOTSUPPORTED);
+    CHECK(DmConsumerPreparedSupplySetVoltage(&entry->Consumer, 1, 1, 3300000, 3300000) == OS_ENOTSUPPORTED);
+    CHECK(DmConsumerPreparedSupplySetVoltage(&entry->Consumer, 1, 1, 2, 1) == OS_EINVALPARAMS);
+    CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 1, 1, &rate) == OS_EINVALPARAMS);
+    CHECK(DmConsumerPreparedSupplySwitch(&entry->Consumer, 1, 2, 1) == OS_EINVALPARAMS);
+    CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 2, 2, &rate) == OS_EPERMISSIONS);
+    CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 1, 99, &rate) == OS_EINVALPARAMS);
+    __TestUnlock(bus);
     activation = DeviceStart;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
@@ -354,10 +383,10 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     g_dependencyFailRelease = 1;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EBUSY);
-    CHECK(PlatformDependencyUnregister(bus, provider) == OS_EBUSY);
+    CHECK(__TestUnregisterOwner(bus, provider) == OS_EBUSY);
     g_dependencyFailRelease = 0;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
     CHECK(g_dependencyReleases == 6);
-    CHECK(PlatformDependencyUnregister(bus, provider) == OS_EOK);
+    CHECK(__TestUnregisterOwner(bus, provider) == OS_EOK);
 }

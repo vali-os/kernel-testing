@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../modules/eth/common/netadapter-private.h"
+#include <os/convert/grants.h>
 #include <os/usched/mutex.h>
 
 static unsigned g_submissions;
@@ -24,6 +25,7 @@ static unsigned g_faults;
 static oserr_t g_responseStatus;
 static struct ctt_netadapter_session g_identity;
 static struct ctt_netadapter_link g_openLink;
+static uint64_t g_openFeatures;
 static int g_registrationFails;
 static unsigned g_registrations;
 static oserr_t g_prepareResult;
@@ -166,7 +168,7 @@ ctt_netadapter_open_response(
     _In_ uint64_t                      features,
     _In_ struct ctt_netadapter_link*    link)
 {
-    assert(features == 0);
+    g_openFeatures = features;
     g_responseStatus = status;
     g_identity = *identity;
     g_openLink = *link;
@@ -761,6 +763,503 @@ __TestJournalSelection(void)
     assert(EthernetCleanup(&device) == OS_EOK);
 }
 
+
+// Shared memory and device mappings for pool registration. An attached
+// buffer is page-aligned host memory. A slot mapping gets g_segments device
+// ranges, starting at the slot's offset plus g_deviceBase. Mappings count
+// their open transfers so the test can see what is still with the card.
+struct DMAMapping {
+    size_t            Offset;
+    size_t            Length;
+    enum DMADirection Direction;
+    bool              Open;
+    size_t            OpenOffset;
+    size_t            OpenLength;
+    uint32_t          Count;
+    struct DMASegment Segments[2];
+};
+
+#define TEST_PAGE_SIZE 4096U
+static const uint64_t g_deviceBase = 0x80000000ULL;
+static size_t         g_shmCapacity;
+static unsigned int   g_shmAccess;
+static uint32_t       g_segments = 1;
+static unsigned       g_liveMappings;
+static unsigned       g_mapCalls;
+static oserr_t        g_endResult;
+static oserr_t        g_mapResult;
+
+size_t
+MemoryPageSize(void)
+{
+    return TEST_PAGE_SIZE;
+}
+
+oserr_t
+SHMAttachToken(
+    _In_  const GrantToken_t* token,
+    _Out_ OSHandle_t*         handle)
+{
+    (void)token;
+    memset(handle, 0, sizeof(*handle));
+    handle->Payload = aligned_alloc(TEST_PAGE_SIZE, g_shmCapacity);
+    assert(handle->Payload);
+    memset(handle->Payload, 0, g_shmCapacity);
+    return OS_EOK;
+}
+
+size_t
+SHMBufferCapacity(
+    _In_ OSHandle_t* handle)
+{
+    return handle->Payload ? g_shmCapacity : 0;
+}
+
+oserr_t
+SHMMap(
+    _In_ OSHandle_t*  handle,
+    _In_ size_t       offset,
+    _In_ size_t       length,
+    _In_ unsigned int flags)
+{
+    assert(handle->Payload && offset == 0 && length == g_shmCapacity);
+    g_shmAccess = flags;
+    return OS_EOK;
+}
+
+oserr_t
+SHMGetSGTable(
+    _In_ OSHandle_t*   handle,
+    _In_ SHMSGTable_t* table,
+    _In_ int           maximum)
+{
+    (void)maximum;
+    table->Count = 1;
+    table->Entries = malloc(sizeof(SHMSG_t));
+    assert(table->Entries);
+    table->Entries[0] = (SHMSG_t){ (uintptr_t)handle->Payload, g_shmCapacity };
+    return OS_EOK;
+}
+
+oserr_t
+DMAMapSHM(
+    _In_    struct DMAContext*               context,
+    _In_    const OSHandle_t*                buffer,
+    _In_    size_t                           offset,
+    _In_    size_t                           length,
+    _In_    enum DMADirection                direction,
+    _In_    const struct DMAMapRequirements* requirements,
+    _InOut_ struct DMAMapping**              mappingOut)
+{
+    struct DMAMapping* mapping;
+
+    assert(context && buffer->Payload && !requirements && *mappingOut == NULL);
+    assert(offset + length <= g_shmCapacity);
+    g_mapCalls++;
+    if (g_mapResult != OS_EOK) {
+        return g_mapResult;
+    }
+    mapping = calloc(1, sizeof(*mapping));
+    assert(mapping);
+    *mapping = (struct DMAMapping){ .Offset = offset, .Length = length, .Direction = direction, .Count = g_segments };
+    for (uint32_t i = 0; i < g_segments; i++) {
+        mapping->Segments[i].Address = g_deviceBase + offset + i * (length / g_segments);
+        mapping->Segments[i].Length = length / g_segments;
+    }
+    g_liveMappings++;
+    *mappingOut = mapping;
+    return OS_EOK;
+}
+
+const struct DMASegment*
+DMAMappingSegments(
+    _In_  const struct DMAMapping* mapping,
+    _Out_ uint32_t*                countOut)
+{
+    *countOut = mapping->Count;
+    return mapping->Segments;
+}
+
+oserr_t
+DMABeginTransfer(
+    _In_ struct DMAMapping*   mapping,
+    _In_ size_t               offset,
+    _In_ size_t               length,
+    _In_ enum SHMWaitMode     mode,
+    _In_ const OSTimestamp_t* deadline)
+{
+    // The adapter lock is held, so the common code must never wait.
+    assert(mode == SHMWaitNonBlocking && deadline == NULL);
+    assert(length && offset + length <= mapping->Length);
+    if (mapping->Open) {
+        return OS_EBUSY;
+    }
+    mapping->Open = true;
+    mapping->OpenOffset = offset;
+    mapping->OpenLength = length;
+    return OS_EOK;
+}
+
+oserr_t
+DMAEndTransfer(
+    _In_ struct DMAMapping* mapping,
+    _In_ size_t             completedLength)
+{
+    assert(mapping->Open && completedLength <= mapping->OpenLength);
+    if (g_endResult != OS_EOK) {
+        return g_endResult;
+    }
+    mapping->Open = false;
+    return OS_EOK;
+}
+
+oserr_t
+DMAUnmap(
+    _InOut_ struct DMAMapping** mapping)
+{
+    if (*mapping == NULL) {
+        return OS_EOK;
+    }
+    if ((*mapping)->Open) {
+        return OS_EBUSY;
+    }
+    free(*mapping);
+    *mapping = NULL;
+    g_liveMappings--;
+    return OS_EOK;
+}
+
+// Build the description of a pool whose buffer covers count slots of size
+// bytes, with the given token access.
+static struct ctt_netadapter_pool
+__PoolDescription(
+    _In_ enum ctt_netadapter_direction direction,
+    _In_ uint32_t                      size,
+    _In_ uint32_t                      count,
+    _In_ uuid_t                        export,
+    _In_ unsigned int                  scope)
+{
+    struct ctt_netadapter_pool description = { .direction = direction, .slot_size = size, .slot_count = count };
+    SHMTransfer_t transfer = {
+        .Token = {
+            .Version = GRANT_TOKEN_VERSION,
+            .ExportGlobalHandleID = export,
+            .ControlHandleID = export,
+            .Options = {
+                .ResourceType = GrantTokenResourceTypeSHM,
+                .TargetType = GrantTokenTargetTypeAny,
+                .TargetGlobalHandleID = UUID_INVALID,
+                .Scope = scope,
+                .Data.SHM = { 0, ((size * count + TEST_PAGE_SIZE - 1) / TEST_PAGE_SIZE) * TEST_PAGE_SIZE }
+            }
+        },
+        .RangeMode = SHMTransferRangeFull
+    };
+
+    g_shmCapacity = transfer.Token.Options.Data.SHM.Length;
+    assert(__ToSysSHMTransfer(&transfer, &description.buffer) == OS_EOK);
+    return description;
+}
+
+// The MAC side of the DMA test: a receive slot is given to the card the way
+// GENET does it, with the status block in front of the frame.
+static oserr_t
+__SubmitWithDma(
+    _In_ EthernetDevice_t* device,
+    _In_ EthernetSlot_t*   slot)
+{
+    uint64_t address;
+
+    g_submissions++;
+    if (!EthernetPacketIsReceive(slot)) {
+        return OS_EOK;
+    }
+    return EthernetPacketBeginDma(slot, 66, 1584, &address);
+}
+
+/**
+ * Layout requirements and checksum features reach the client in get_info,
+ * open negotiates features, and admission checks packets against both.
+ */
+static void
+__TestLayoutAndChecksums(void)
+{
+    const uint64_t both = CTT_NETADAPTER_FEATURE_TX_CHECKSUM | CTT_NETADAPTER_FEATURE_RX_CHECKSUM;
+    const struct EthernetOperations operations = {
+        .Submit = __Submit, .Stop = __Stop, .Prepare = __Prepare, .Start = __Start, .Poll = __Poll
+    };
+    struct EthernetRegistrationConfig configuration = {
+        .MinRxSlots = 1, .Headroom = 66, .Tailroom = 4, .BufferAlignment = 2,
+        .Features = CTT_NETADAPTER_FEATURE_TX_CHECKSUM | CTT_NETADAPTER_FEATURE_RX_CHECKSUM
+    };
+    EthernetDevice_t          device = { .Operations = &operations };
+    struct gracht_message     message = { .client = 61 };
+    struct ctt_netadapter_ack ack = {0};
+    struct ctt_netadapter_packet tx = { .id = {0, 1, 0, 1}, .data_offset = 66, .length = 60 };
+    struct ctt_netadapter_packet rx = { .id = {0, 2, 0, 1}, .data_offset = 66, .length = ETHERNET_FRAME_SIZE };
+    struct EthernetTxChecksum checksum;
+    struct EthernetRxChecksum result = {
+        CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED | CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE,
+        0xBEEF
+    };
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 6};
+    EthernetPool_t* pools;
+    uint64_t        batch = 0;
+
+    // Bad layouts and unknown features never publish the adapter.
+    configuration.BufferAlignment = 3;
+    assert(EthernetRegister(&device, 14, mac, &configuration) == OS_EINVALPARAMS && !device.Common);
+    configuration.BufferAlignment = 2;
+    configuration.Headroom = ETHERNET_ROOM_MAX + 1;
+    assert(EthernetRegister(&device, 14, mac, &configuration) == OS_EINVALPARAMS && !device.Common);
+    configuration.Headroom = 66;
+    configuration.Features |= CTT_NETADAPTER_FEATURE_PROMISCUOUS;
+    assert(EthernetRegister(&device, 14, mac, &configuration) == OS_ENOTSUPPORTED && !device.Common);
+    configuration.Features = both;
+    assert(EthernetRegister(&device, 14, mac, &configuration) == OS_EOK);
+    ctt_netadapter_get_info_invocation(&message, 14, 0);
+    assert(g_info.min_version == 3 && g_info.max_version == 3);
+    assert(g_info.required_headroom == 66 && g_info.required_tailroom == 4 && g_info.buffer_alignment == 2);
+    assert(g_info.supported_features == both);
+
+    // Open enables only offered features. A repeat must ask for the same ones.
+    message.security.source = GRACHT_SECURITY_KERNEL;
+    message.security.principal = 42;
+    ctt_netadapter_open_invocation(&message, 14, 0, both | CTT_NETADAPTER_FEATURE_PROMISCUOUS);
+    assert(g_responseStatus == OS_ENOTSUPPORTED && !device.Common->Session.Active);
+    ctt_netadapter_open_invocation(&message, 14, 0, CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+    assert(g_responseStatus == OS_EOK && g_openFeatures == CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+    assert(EthernetFeatureEnabled(&device, CTT_NETADAPTER_FEATURE_TX_CHECKSUM));
+    assert(!EthernetFeatureEnabled(&device, CTT_NETADAPTER_FEATURE_RX_CHECKSUM));
+    ctt_netadapter_open_invocation(&message, 14, 0, both);
+    assert(g_responseStatus == OS_EINVALPARAMS && device.Common->Session.Features == CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+    ctt_netadapter_open_invocation(&message, 14, 0, CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+    assert(g_responseStatus == OS_EOK && g_openFeatures == CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+
+    // Two pools whose buffers start on a page, as netd lays them out.
+    pools = device.Common->Session.Pools;
+    for (int i = 0; i < 2; i++) {
+        pools[i].Mapped = true;
+        pools[i].Description.direction = i ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX;
+        pools[i].Description.slot_size = 2048;
+        pools[i].Description.slot_count = 2;
+        pools[i].Memory.Payload = aligned_alloc(TEST_PAGE_SIZE, 4096);
+        pools[i].Slots[0].Pool = pools[i].Slots[1].Pool = &pools[i];
+    }
+    device.Common->Session.PoolCount = 2;
+    device.Common->Session.State = ETHERNET_RUNNING;
+    device.Common->Session.Run = 1;
+    device.Common->Link.status = CTT_NETADAPTER_LINK_STATUS_UP;
+
+    // Each case gets a fresh slot sequence. The admission result is checked.
+#define ADMIT(packet, direction, expected) do {                          \
+        (packet).id.submission_sequence++;                              \
+        EthernetSubmit(&device, 1, ++batch, &ack, &(packet), 1, direction); \
+        assert(g_batchStatus == OS_EOK && g_admission == (expected));   \
+        ack.through_batch_id = batch;                                   \
+    } while (0)
+
+    // The frame must leave the MAC's headroom free and keep its alignment.
+    tx.data_offset = 64;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    tx.data_offset = 67;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    // A short frame needs room for its padding within the slot.
+    tx.data_offset = 2048 - 58;
+    tx.length = 20;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    tx.data_offset = 66;
+    tx.length = 60;
+
+    // Checksum requests need the flag, the feature and a field in the frame.
+    tx.checksum_start = 34;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    tx.flags = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM;
+    tx.checksum_start = 13;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    tx.checksum_start = 34;
+    tx.checksum_offset = 25;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    tx.checksum_offset = 6;
+    tx.flags |= 4;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EINVALPARAMS);
+    tx.flags = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM | CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM_UDP;
+    ADMIT(tx, CTT_NETADAPTER_DIRECTION_TX, OS_EOK);
+    assert(EthernetPacketTxChecksum(&pools[0].Slots[0], &checksum));
+    assert(checksum.Start == 34 && checksum.Offset == 6 && checksum.Udp);
+    assert(EthernetPacketSpace(&pools[0].Slots[0]) == 2048 - 66);
+    EthernetComplete(&device, &pools[0].Slots[0], OS_EOK, 60);
+
+    // RX descriptors carry no checksum request and need the MAC's tailroom.
+    rx.flags = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM;
+    rx.checksum_start = 34;
+    ADMIT(rx, CTT_NETADAPTER_DIRECTION_RX, OS_EINVALPARAMS);
+    rx.flags = 0;
+    rx.checksum_start = 0;
+    rx.data_offset = 2048 - ETHERNET_FRAME_SIZE - 3;
+    ADMIT(rx, CTT_NETADAPTER_DIRECTION_RX, OS_EINVALPARAMS);
+    rx.data_offset = 66;
+    ADMIT(rx, CTT_NETADAPTER_DIRECTION_RX, OS_EOK);
+    assert(!EthernetPacketTxChecksum(&pools[1].Slots[0], &checksum) && !checksum.Start);
+
+    // A checksum result is dropped when the session did not ask for one.
+    EthernetCompleteReceive(&device, &pools[1].Slots[0], 60, &result);
+    assert(!device.Common->Session.Journal[1].flags && !device.Common->Session.Journal[1].checksum);
+    assert(EthernetCleanup(&device) == OS_EOK);
+
+    // With RX_CHECKSUM the result reaches the journal. A sum without the
+    // RX_CHECKSUM_COMPLETE flag does not.
+    device = (EthernetDevice_t){ .Operations = &operations };
+    assert(EthernetRegister(&device, 14, mac, &configuration) == OS_EOK);
+    message.client++;
+    assert(EthernetOpen(&device, &message, both) == OS_EOK);
+    pools = device.Common->Session.Pools;
+    pools[1].Mapped = true;
+    pools[1].Description.direction = CTT_NETADAPTER_DIRECTION_RX;
+    pools[1].Description.slot_size = 2048;
+    pools[1].Description.slot_count = 2;
+    pools[1].Memory.Payload = aligned_alloc(TEST_PAGE_SIZE, 4096);
+    pools[1].Slots[0].Pool = pools[1].Slots[1].Pool = &pools[1];
+    device.Common->Session.PoolCount = 2;
+    device.Common->Session.State = ETHERNET_RUNNING;
+    device.Common->Session.Run = 1;
+    batch = 0;
+    ack = (struct ctt_netadapter_ack){0};
+    rx.id.submission_sequence = 0;
+    ADMIT(rx, CTT_NETADAPTER_DIRECTION_RX, OS_EOK);
+    EthernetCompleteReceive(&device, &pools[1].Slots[0], 60, &result);
+    assert(device.Common->Session.Journal[0].flags == result.Flags);
+    assert(device.Common->Session.Journal[0].checksum == 0xBEEF);
+    rx.id.slot_id = 1;
+    rx.id.submission_sequence = 0;
+    ADMIT(rx, CTT_NETADAPTER_DIRECTION_RX, OS_EOK);
+    result.Flags = CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED;
+    EthernetCompleteReceive(&device, &pools[1].Slots[1], 60, &result);
+    assert(device.Common->Session.Journal[1].flags == result.Flags);
+    assert(device.Common->Session.Journal[1].checksum == 0);
+#undef ADMIT
+    assert(EthernetCleanup(&device) == OS_EOK);
+    puts("Ethernet layout, feature and checksum tests passed");
+}
+
+/**
+ * With a DMA context, registration maps every slot for the card, refuses
+ * slots it cannot hand over as one range, and releases the mappings again.
+ */
+static void
+__TestSlotDma(void)
+{
+    const struct EthernetOperations operations = {
+        .Submit = __SubmitWithDma, .Stop = __Stop, .Prepare = __Prepare, .Poll = __Poll
+    };
+    const struct EthernetRegistrationConfig configuration = {
+        .MinRxSlots = 1, .Headroom = 66, .Tailroom = 4, .BufferAlignment = 2
+    };
+    const unsigned int readWrite = GrantTokenScopeRead | GrantTokenScopeWrite;
+    EthernetDevice_t             device = { .Operations = &operations, .Dma = (struct DMAContext*)&g_deviceBase };
+    struct gracht_message        message = { .client = 71 };
+    struct ctt_netadapter_pool   description;
+    struct ctt_netadapter_packet rx = { .id = {0, 2, 0, 1}, .data_offset = 66, .length = ETHERNET_FRAME_SIZE };
+    struct ctt_netadapter_ack    ack = {0};
+    const uint8_t                mac[6] = {2, 0, 0, 0, 0, 7};
+    EthernetSlot_t*              slot;
+    uint64_t                     address;
+    uint32_t                     id;
+    unsigned                     faults;
+
+    assert(EthernetRegister(&device, 15, mac, &configuration) == OS_EOK);
+    message.security.source = GRACHT_SECURITY_KERNEL;
+    message.security.principal = 42;
+    assert(EthernetOpen(&device, &message, 0) == OS_EOK);
+
+    // TX memory must be writable too, for the MAC's header and padding.
+    description = __PoolDescription(CTT_NETADAPTER_DIRECTION_TX, 2048, 4, 30, GrantTokenScopeRead);
+    assert(EthernetPoolRegister(&device, 1, &description, &id) == OS_EPERMISSIONS && !id);
+    description = __PoolDescription(CTT_NETADAPTER_DIRECTION_TX, 2048, 4, 31, readWrite);
+    assert(EthernetPoolRegister(&device, 2, &description, &id) == OS_EOK && id == 1);
+    assert(g_shmAccess == (SHM_ACCESS_READ | SHM_ACCESS_WRITE) && g_liveMappings == 4);
+    for (uint32_t i = 0; i < 4; i++) {
+        slot = &device.Common->Session.Pools[0].Slots[i];
+        assert(slot->DmaState == ETHERNET_SLOT_DMA_IDLE && EthernetPacketHasDma(slot));
+        assert(slot->DmaAddress == g_deviceBase + i * 2048 && slot->Mapping->Direction == DMAToDevice);
+    }
+
+    // A slot across a page boundary, or one the kernel splits, cannot be one
+    // range for the card. The slots mapped so far are released again.
+    description = __PoolDescription(CTT_NETADAPTER_DIRECTION_RX, 1600, 4, 32, readWrite);
+    assert(EthernetPoolRegister(&device, 3, &description, &id) == OS_EINVALPARAMS && g_liveMappings == 4);
+    g_segments = 2;
+    description = __PoolDescription(CTT_NETADAPTER_DIRECTION_RX, 2048, 4, 33, readWrite);
+    assert(EthernetPoolRegister(&device, 4, &description, &id) == OS_ENOTSUPPORTED && g_liveMappings == 4);
+    g_segments = 1;
+    g_mapResult = OS_EOOM;
+    g_mapCalls = 0;
+    assert(EthernetPoolRegister(&device, 5, &description, &id) == OS_EOOM && g_liveMappings == 4);
+    assert(g_mapCalls == 1);
+    g_mapResult = OS_EOK;
+    // Failed registrations do not use up a pool ID.
+    assert(EthernetPoolRegister(&device, 6, &description, &id) == OS_EOK && id == 2);
+    assert(g_liveMappings == 8 && device.Common->Session.Pools[1].Slots[0].Mapping->Direction == DMAFromDevice);
+
+    // The MAC opens a range that starts in the headroom. Completion ends it.
+    device.Common->Session.State = ETHERNET_PREPARED;
+    device.Common->Session.Run = 1;
+    rx.id.pool_id = 2;
+    EthernetSubmit(&device, 1, 1, &ack, &rx, 1, CTT_NETADAPTER_DIRECTION_RX);
+    assert(g_batchStatus == OS_EOK && g_admission == OS_EOK);
+    slot = &device.Common->Session.Pools[1].Slots[0];
+    assert(slot->DmaState == ETHERNET_SLOT_DMA_OPEN && slot->Mapping->Open);
+    assert(slot->Mapping->OpenOffset == 0 && slot->Mapping->OpenLength == 1584);
+    assert(EthernetPacketBeginDma(slot, 66, 1584, &address) == OS_EBUSY && !address);
+    assert(EthernetPacketEndDma(slot, 1585) == OS_EINVALPARAMS);
+    assert(EthernetPacketEndDma(slot, 1584) == OS_EOK && !slot->Mapping->Open);
+    assert(EthernetPacketEndDma(slot, 0) == OS_ENOENT);
+    assert(EthernetPacketBeginDma(slot, 67, 16, &address) == OS_EINVALPARAMS);
+    assert(EthernetPacketBeginDma(slot, 0, 2048 - 66 + 1, &address) == OS_EINVALPARAMS);
+    assert(EthernetPacketBeginDma(slot, 0, 2048 - 66, &address) == OS_EOK);
+    assert(address == g_deviceBase + 66 && slot->Mapping->OpenOffset == 66);
+    EthernetComplete(&device, slot, OS_EOK, 60);
+    assert(slot->DmaState == ETHERNET_SLOT_DMA_IDLE && !slot->Mapping->Open && !slot->Owned);
+
+    // If the range cannot be ended, the session faults and the slot keeps
+    // its range. Releasing the pools ends it before unmapping.
+    rx.id.submission_sequence++;
+    ack.through_batch_id = 1;
+    EthernetSubmit(&device, 1, 2, &ack, &rx, 1, CTT_NETADAPTER_DIRECTION_RX);
+    assert(g_admission == OS_EOK && slot->DmaState == ETHERNET_SLOT_DMA_OPEN);
+    faults = g_faults;
+    g_endResult = OS_EBUSY;
+    EthernetComplete(&device, slot, OS_EOK, 60);
+    assert(!slot->Owned && slot->DmaState == ETHERNET_SLOT_DMA_OPEN && device.Common->Session.Faulted);
+    assert(g_faults == faults + 1);
+    // The next admission of the slot ends the leftover range first, and
+    // refuses the slot while that still fails.
+    rx.id.submission_sequence++;
+    ack.through_batch_id = 2;
+    EthernetSubmit(&device, 1, 3, &ack, &rx, 1, CTT_NETADAPTER_DIRECTION_RX);
+    assert(g_admission == OS_EBUSY && slot->DmaState == ETHERNET_SLOT_DMA_OPEN && !slot->Owned);
+
+    // Once the range can be ended, admission goes on. The session is still
+    // faulted, so the packet itself is refused.
+    g_endResult = OS_EOK;
+    rx.id.submission_sequence++;
+    ack.through_batch_id = 3;
+    EthernetSubmit(&device, 1, 4, &ack, &rx, 1, CTT_NETADAPTER_DIRECTION_RX);
+    assert(g_admission == OS_EDEVFAULT && slot->DmaState == ETHERNET_SLOT_DMA_IDLE && !slot->Mapping->Open);
+
+    // Releasing the pools ends a range that is still open before unmapping.
+    // If that fails, the TX pool is released and the RX pool keeps its
+    // mappings for the retry.
+    assert(EthernetPacketBeginDma(slot, 66, 1584, &address) == OS_EOK);
+    g_endResult = OS_EBUSY;
+    assert(EthernetClose(&device) == OS_EBUSY && device.Common->Session.Active && g_liveMappings == 4);
+    assert(slot->Mapping && slot->DmaState == ETHERNET_SLOT_DMA_OPEN);
+    g_endResult = OS_EOK;
+    assert(EthernetClose(&device) == OS_EOK && g_liveMappings == 0);
+    assert(EthernetCleanup(&device) == OS_EOK);
+    puts("Ethernet slot DMA tests passed");
+}
+
 int
 main(void)
 {
@@ -882,6 +1381,8 @@ main(void)
     __TestJournalSelection();
     __TestCleanup();
     __TestRegistration();
+    __TestLayoutAndChecksums();
+    __TestSlotDma();
     puts("Ethernet session and recovery tests passed");
     return 0;
 }

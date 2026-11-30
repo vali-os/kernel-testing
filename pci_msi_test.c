@@ -178,7 +178,7 @@ __TestCapabilities(void)
         CHECK(PciInterruptProbe(&access, &capabilities) == OS_EOK);
         CHECK(capabilities.MsiOffset == 0 && capabilities.MsiCapacity == 0);
         CHECK(capabilities.MsixOffset == 0x40 && capabilities.MsixCapacity == count);
-        CHECK(PciMsiProbe(&access, &offset) == OS_ENOTSUPPORTED);
+        CHECK(__MsiFindCapability(&access, &offset) == OS_ENOTSUPPORTED);
         CHECK(!writes && memcmp(original, config, sizeof(config)) == 0);
     }
     setup(0);
@@ -187,7 +187,7 @@ __TestCapabilities(void)
     put(0x62, 7, 2);
     CHECK(PciInterruptProbe(&access, &capabilities) == OS_EOK);
     CHECK(capabilities.MsiCapacity == 4 && capabilities.MsixCapacity == 8);
-    CHECK(PciMsiProbe(&access, &offset) == OS_EOK && offset == 0x40);
+    CHECK(__MsiFindCapability(&access, &offset) == OS_EOK && offset == 0x40);
 
     // Do not expose partial capacities after finding malformed configuration.
     capabilities = sentinel;
@@ -271,19 +271,19 @@ int main(void)
     // Reject malformed capabilities before writing or reserving anything.
     uint16_t cap;
     setup(0); put(0x41, 0x40, 1);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EINVALPARAMS);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EINVALPARAMS);
     setup(0); put(0x34, 0x41, 1);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EINVALPARAMS);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EINVALPARAMS);
     setup(0); put(0x34, 0xfc, 1); put(0xfc, 5, 1);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EINVALPARAMS);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EINVALPARAMS);
     setup(0); put(0x41, 0x60, 1); put(0x60, 5, 1);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EINVALPARAMS);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EINVALPARAMS);
     setup(MSI_64); put(0x41, 0x48, 1); put(0x48, 9, 2);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EINVALPARAMS);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EINVALPARAMS);
     setup(0); put(0x42, 1, 2);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EBUSY);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EBUSY);
     setup(0); put(0x41, 0x60, 1); put(0x60, 0x11, 1); put(0x62, 0x8000, 2);
-    CHECK(PciMsiProbe(&access, &cap) == OS_EBUSY);
+    CHECK(__MsiFindCapability(&access, &cap) == OS_EBUSY);
     setup(0); operation(PciInterruptReserve); __SelectOperation(PciInterruptProgram);
     unsigned before = writes; request.AddressHigh = 1;
     CHECK(PciMsiControl(&access, &state, &request) == OS_ENOTSUPPORTED);

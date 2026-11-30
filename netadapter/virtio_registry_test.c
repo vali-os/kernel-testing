@@ -110,7 +110,7 @@ main(
     ELEMENT_INIT(&incomplete.Header, (void*)(uintptr_t)1, &incomplete);
     ELEMENT_INIT(&detached.Header, (void*)(uintptr_t)2, &detached);
     ELEMENT_INIT(&active.Header, (void*)(uintptr_t)3, &active);
-    incomplete.Metadata.ID = UUID_INVALID;
+    incomplete.Metadata = NULL;
     incomplete.EventDescriptor = -1;
     incomplete.Session.Active = true;
     incomplete.Session.Owner = message.client;

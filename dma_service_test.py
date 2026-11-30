@@ -37,7 +37,13 @@ def main():
                         "--service", str(ROOT / "protocols/device.gr"), "--out", directory,
                         "--lang-c", "--server"], check=True)
         shims = dict(SHIMS)
+        # ERROR must use its arguments, since some kernel error paths compute
+        # values only for the log line. The lines are not printed.
         shims["debug.h"] = "#pragma once\n" + shims["debug.h"] + """
+__attribute__((format(printf, 1, 2))) static inline void TestIgnoreError(const char* format, ...)
+{ (void)format; }
+#undef ERROR
+#define ERROR(...) TestIgnoreError(__VA_ARGS__)
 #ifdef DMA_ATTACHMENT_LOG_TEST
 void TestDmaError(const char*, ...) __attribute__((format(printf, 1, 2)));
 #undef ERROR
@@ -90,8 +96,13 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
             "librt/libds/include", "librt/libddk/include", "services/deviced", "services/deviced/include", "librt/libgracht/include",
             "librt/libfdt/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
+        # The kernel manager, binding and recovery code reach the address-space,
+        # domain and IOMMU unit checks, so those sources are linked as well.
         sources = [str(ROOT / path) for path in (
-            "testing/dma_service_test.c", "librt/libds/hashtable.c",
+            "testing/dma_service_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c",
+            "kernel/memory/dma/address.c", "kernel/memory/dma/unit.c",
+            "kernel/memory/dma/translated.c", "kernel/memory/dma/iova.c",
+            "librt/libds/hashtable.c",
             "librt/libds/queue.c", "librt/libds/list.c", "librt/libds/rbtree.c")]
         binary = output / "native"
         environment = dict(os.environ)

@@ -37,7 +37,7 @@ clang "${flags[@]}" "$root/testing/ethernet/genet_test.c" "$root/testing/etherne
 # built in too, because it is what empties the rings after an interrupt.
 clang -I "$root/testing/ethernet/include" "${flags[@]}" "$root/testing/ethernet/interrupt_test.c" \
     "$root/testing/ethernet/logging.c" "$root/modules/eth/genet/interrupt.c" \
-    "$root/modules/eth/genet/service.c" \
+    "$root/modules/eth/genet/process.c" \
     -Wl,--gc-sections -Wl,--wrap=ioctl -Wl,--wrap=close -Wl,--wrap=read -o "$temporary/interrupt"
 "$temporary/interrupt"
 clang "${flags[@]}" "$root/testing/ethernet/session_test.c" "$root/testing/ethernet/logging.c" \
@@ -55,7 +55,7 @@ clang "${flags[@]}" "$root/testing/ethernet/lifecycle_test.c" \
 # allocation.
 clang -I "$root/testing/ethernet/include" "${flags[@]}" "$root/testing/ethernet/main_test.c" \
     "$root/testing/ethernet/logging.c" "$root/modules/eth/genet/main.c" \
-    "$root/modules/eth/genet/service.c" \
+    "$root/modules/eth/genet/process.c" \
     -Wl,--gc-sections -Wl,--wrap=calloc -o "$temporary/main"
 "$temporary/main"
 clang "${flags[@]}" -I "$root/services/netd" \

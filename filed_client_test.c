@@ -68,6 +68,17 @@ static unsigned int g_openFlags;
 static GrantToken_t g_token;
 static bool g_badToken;
 static int g_errno;
+static int g_fileCloses;
+
+// Records close calls of file descriptor copies. A shared descriptor must get
+// its close method after its reference was released (the slot is cleared by
+// then), without STDIO_CLOSE_FULL.
+static void
+test_file_close(stdio_handle_t *handle, int options)
+{
+    CHECK(handle != NULL && options == 0);
+    g_fileCloses++;
+}
 
 int *
 __errno(void)
@@ -247,6 +258,7 @@ main(void)
     g_importError = OS_EOK;
     CHECK(OSOpenPath("/file", __FILE_READ_ACCESS, 0, &file) == OS_EOK);
     CHECK(file.Type == OSHANDLE_NULL && file.ID == 300);
+    g_fileOps.close = test_file_close;
     CHECK(stdio_handle_create(-1, 0, 0, FILE_SIGNATURE, NULL, &descriptor) == 0);
     descriptor->Shared = true;
     CHECK(stdio_handle_set_handle(descriptor, &file) == 0);
@@ -256,11 +268,12 @@ main(void)
     CHECK(!(stdio_handle_get(duplicate)->XTFlags & __IO_PERSISTANT));
     second = test_dup(duplicate);
     CHECK(second >= 0 && stdio_handle_get(second) != NULL);
-    CHECK(test_close(descriptor->IOD) == 0 && g_drops == 0);
-    CHECK(test_close(duplicate) == 0 && g_drops == 0);
+    CHECK(test_close(descriptor->IOD) == 0 && g_drops == 0 && g_fileCloses == 1);
+    CHECK(test_close(duplicate) == 0 && g_drops == 0 && g_fileCloses == 2);
     CHECK(OSHandlesFind(300, &found) == OS_EOK);
-    CHECK(test_close(second) == 0 && g_drops == 1);
+    CHECK(test_close(second) == 0 && g_drops == 1 && g_fileCloses == 3);
     CHECK(OSHandlesFind(300, &found) == OS_ENOENT);
+    g_fileOps.close = NULL;
 
     // A failed local reference must roll back the duplicate's IOD.
     CHECK(stdio_handle_create(-1, 0, 0, FILE_SIGNATURE, NULL, &descriptor) == 0);

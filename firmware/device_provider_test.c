@@ -49,6 +49,11 @@ static oserr_t __TestPublicationDma(uuid_t device)
 #include "../../services/deviced/bus/rp1/child.c"
 #include "../../services/deviced/bus/rp1/publish.c"
 #include "../../services/deviced/bus/rp1/child-resources.c"
+#include "../../services/deviced/dependency/owners.c"
+#include "../../services/deviced/dependency/consumer/plan.c"
+#include "../../services/deviced/dependency/consumer/prepare.c"
+#include "../../services/deviced/dependency/consumer/clock.c"
+#include "../../services/deviced/dependency/consumer/supply.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../librt/libds/list.c"
 #include <stdio.h>
@@ -870,6 +875,14 @@ main(void)
 
 // Ethernet hardware and firmware behavior is covered by ethernet_test.c.
 // These registry fixtures have neither a firmware tree nor GEM hardware.
+// Firmware node answers are covered by ethernet_test.c for the same reason.
+oserr_t FdtNodeDescriptionRead(const struct FdtTree* tree, uint32_t node, uint32_t offset,
+    uint8_t* buffer, uint32_t capacity, uint32_t* length, uint32_t* count)
+{
+    (void)tree; (void)node; (void)offset; (void)buffer; (void)capacity; (void)length; (void)count;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
 oserr_t FdtEthernetConfiguration(const struct FdtTree* tree, uint32_t node,
     struct DeviceEthernetConfiguration* config)
 {
@@ -877,56 +890,66 @@ oserr_t FdtEthernetConfiguration(const struct FdtTree* tree, uint32_t node,
     CHECK(0);
     return OS_ENOTSUPPORTED;
 }
-oserr_t Rp1EthernetControl(struct Rp1Child* child, uuid_t principal,
-    enum OSIOCtlRequest request, const void* buffer, size_t length)
-{
-    (void)child; (void)principal; (void)request; (void)buffer; (void)length;
-    CHECK(0);
-    return OS_ENOTSUPPORTED;
-}
-oserr_t Rp1EthernetRelease(struct Rp1Child* child)
-{
-    CHECK(child->Ethernet == NULL);
-    return OS_EOK;
-}
+// GEM and UART preparation are covered by ethernet_test.c and
+// rp1_serial_test.c. These registry fixtures have neither child, so their
+// children have no dependency plan and no PHY reset line.
 int Rp1EthernetIsDevice(const struct Rp1Child* child)
 {
     CHECK(child->Ethernet == NULL);
     return 0;
 }
-
-oserr_t Rp1EthernetStatus(const struct Rp1Child* child, uuid_t principal)
+oserr_t Rp1EthernetCheckPrepare(const struct Rp1Child* child)
 {
-    (void)principal;
-    CHECK(child->Ethernet == NULL);
-    return OS_EOK;
-}
-
-// UART preparation is covered by rp1_serial_test.c. These registry fixtures
-// have no UART child.
-oserr_t Rp1SerialControl(struct Rp1Child* child, uuid_t principal,
-    enum OSIOCtlRequest request, void* buffer, size_t length)
-{
-    (void)child; (void)principal; (void)request; (void)buffer; (void)length;
+    (void)child;
     CHECK(0);
     return OS_ENOTSUPPORTED;
 }
-oserr_t Rp1SerialRelease(struct Rp1Child* child)
+oserr_t Rp1EthernetResetPhy(struct Rp1Child* child)
 {
-    CHECK(child->Serial == NULL);
+    (void)child;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+int Rp1EthernetResetFailed(const struct Rp1Child* child)
+{
+    CHECK(child->Ethernet == NULL);
+    return 0;
+}
+oserr_t Rp1EthernetResetRelease(struct Rp1Child* child)
+{
+    CHECK(child->Ethernet == NULL);
     return OS_EOK;
 }
 int Rp1SerialIsDevice(const struct Rp1Child* child)
 {
-    CHECK(child->Serial == NULL);
+    (void)child;
     return 0;
 }
-oserr_t Rp1SerialStatus(const struct Rp1Child* child, uuid_t principal)
+oserr_t Rp1SerialCheckPrepare(const struct Rp1Child* child)
 {
-    (void)principal;
-    CHECK(child->Serial == NULL);
-    return OS_EOK;
+    (void)child;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
 }
+
+// The owners of the clock block and of the pin states are covered by
+// rp1_serial_test.c. These fixtures register none.
+oserr_t Rp1ClocksRegister(struct Rp1Bus* bus) { (void)bus; return OS_EOK; }
+oserr_t Rp1ClocksRemove(struct Rp1Bus* bus) { CHECK(bus->Clocks == NULL); return OS_EOK; }
+oserr_t Rp1PinsRegister(struct Rp1Bus* bus) { (void)bus; return OS_EOK; }
+oserr_t Rp1PinsRemove(struct Rp1Bus* bus) { CHECK(bus->Pins == NULL); return OS_EOK; }
+
+// No child of these fixtures has a dependency plan, so nothing is decoded.
+void FdtDecodeQuietBegin(void) { }
+void FdtDecodeQuietEnd(void) { }
+oserr_t FdtPlatformDependencies(const struct FdtTree* tree, uint32_t node, struct FdtPlatformDependencies* dependencies)
+{ (void)tree; (void)node; (void)dependencies; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t FdtPlatformLocalDependencies(const struct FdtTree* tree, uint32_t node, struct FdtPlatformDependencies* dependencies)
+{ (void)tree; (void)node; (void)dependencies; CHECK(0); return OS_ENOTSUPPORTED; }
+const struct FdtResources* FdtTreeNode(const struct FdtTree* tree, uint32_t offset)
+{ (void)tree; (void)offset; CHECK(0); return NULL; }
+oserr_t FdtFixedClockRate(const struct FdtNode* node, uint32_t* rate)
+{ (void)node; (void)rate; CHECK(0); return OS_ENOTSUPPORTED; }
 
 // These older fixtures create no manager attachments. Catch unexpected kernel
 // registration instead of pretending a real attachment was installed.

@@ -441,7 +441,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     assert(DmDevicePrepareDmaForPrincipal(2, driver->GlobalHandleID, &entry->Binding.Lease) == OS_EOK);
     assert(DMAAttachmentBind(g_dmDmaState.Manager, &request, &entry->Binding.Result) == OS_EOK);
     entry->Binding.RequestId = 1;
-    entry->Binding.OwnerSecurityID = request.Principal;
+    entry->Binding.Principal = request.Principal;
     oldGeneration = entry->Binding.Result.Generation;
     g_current = driver;
     assert(DestroyHandle(entry->Binding.Result.Handle) == OS_EOK);
@@ -589,7 +589,7 @@ static void __TestRepeatedEvent(void)
         DMARecoveryGroupRelease(&group);
     }
     kfree(native);
-    __DetachClosedManager(g_manager);
+    DMAManagerDetachClosed(g_manager);
 }
 
 int main(void)

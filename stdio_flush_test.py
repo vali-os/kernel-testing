@@ -23,15 +23,26 @@ with tempfile.TemporaryDirectory(prefix='vali-stdio-flush-') as directory:
     subprocess.run(command, check=True)
     subprocess.run([binary], check=True, timeout=30)
     if args.mutation_check:
-        # The old check read the flags of every descriptor's stream, also
-        # when the descriptor had none.
         source = (ROOT / 'librt/libc/stdio/core/file_stream.c').read_text()
-        anchor = 'if (object->Stream != NULL && (object->Stream->Flags & flags)) {'
-        assert source.count(anchor) == 1
-        mutant = Path(directory) / 'file-stream-mutant.c'
-        mutant.write_text(source.replace(anchor, 'if (object->Stream->Flags & flags) {'))
-        subprocess.run(command + ['-I' + str(ROOT / 'librt/libc/stdio/core'),
-                       f'-DFILE_STREAM_SOURCE="{mutant}"'], check=True)
-        if subprocess.run([binary], capture_output=True, timeout=30).returncode == 0:
-            raise RuntimeError('Undetected mutation: descriptor without a stream flushed')
-        print('Rejected mutation: descriptor without a stream flushed')
+        mutations = (
+            # The old check read the flags of every descriptor's stream, also
+            # when the descriptor had none.
+            ('descriptor without a stream flushed',
+             'if (object->Stream != NULL && (object->Stream->Flags & flags)) {',
+             'if (object->Stream->Flags & flags) {'),
+            ('file stream gets BUFSIZ',
+             '        return FILE_STREAM_BUFFER_SIZE;\n',
+             '        return BUFSIZ;\n'),
+            ('every stream gets the file size',
+             '    return BUFSIZ;\n}\n\nvoid io_buffer_allocate',
+             '    return FILE_STREAM_BUFFER_SIZE;\n}\n\nvoid io_buffer_allocate'),
+        )
+        for index, (name, anchor, replacement) in enumerate(mutations):
+            assert source.count(anchor) == 1, name
+            mutant = Path(directory) / f'file-stream-mutant-{index}.c'
+            mutant.write_text(source.replace(anchor, replacement))
+            subprocess.run(command + ['-I' + str(ROOT / 'librt/libc/stdio/core'),
+                           f'-DFILE_STREAM_SOURCE="{mutant}"'], check=True)
+            if subprocess.run([binary], capture_output=True, timeout=30).returncode == 0:
+                raise RuntimeError(f'Undetected mutation: {name}')
+            print(f'Rejected mutation: {name}')

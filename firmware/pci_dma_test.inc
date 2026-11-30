@@ -115,7 +115,7 @@ __PciDmaHosts(void)
     // Setup rounded 3 GiB to 4 GiB; only the original three are described.
     CHECK(g_bcmRegisters[0x4034 / 4] == 17);
     CHECK(result.Map.Ranges[0].Length == 0xc0000000);
-    CHECK(BcmPciDmaAddress(&controllers[0], 0xc0000000, 1, &address) == OS_ENOENT);
+    CHECK(__BcmDmaAddress(&controllers[0], 0xc0000000, 1, &address) == OS_ENOENT);
     CHECK(g_bcmWrites == writes);
     saved = result;
     firmware.DmaWindows[0].Length = 0x1000;
@@ -127,7 +127,7 @@ __PciDmaHosts(void)
     // record of successful inbound-window programming.
     controllers[0].InboundConfigured = 0;
     __PciDmaFailure(first, OS_EBUSY);
-    CHECK(BcmPciDmaAddress(&controllers[0], 0x1000, 4, &address) == OS_EINVALPARAMS);
+    CHECK(__BcmDmaAddress(&controllers[0], 0x1000, 4, &address) == OS_EINVALPARAMS);
     controllers[0].InboundConfigured = 1;
 
     firmware.Segment = 1;
@@ -221,7 +221,7 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     usb0 = __Rp1Find(inventory, "usb@200000");
     usb1 = __Rp1Find(inventory, "usb@300000");
     CHECK(usb0 != NULL && usb1 != NULL);
-    CHECK(FdtResolveRp1Dma(description, usb0->Firmware.NodeOffset, &described) == OS_EOK);
+    CHECK(__DescribedRp1Dma(description, usb0->Firmware.NodeOffset, &described) == OS_EOK);
     CHECK(described.Ranges[0].PhysicalBase == 0 && described.Ranges[0].Length == 0x1000000000ULL);
     writes = g_bcmWrites;
     CHECK(Rp1GetDmaDescription(&parent, usb0->Firmware.NodeOffset, &result) == OS_EOK);

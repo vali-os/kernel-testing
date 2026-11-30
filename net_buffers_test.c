@@ -24,7 +24,7 @@ static const struct ctt_netadapter_session g_session = { 10, 42 };
 static struct ctt_netadapter_info Info(void)
 {
     return (struct ctt_netadapter_info) {
-        .min_version = 2, .max_version = 2, .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
+        .min_version = 3, .max_version = 3, .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
         .max_frame_size = 1514, .buffer_alignment = 64, .required_headroom = 17,
         .required_tailroom = 7, .max_pools = 2, .max_pool_bytes = 65536,
         .max_registered_bytes = 131072, .max_slots_per_pool = 8,
@@ -36,7 +36,7 @@ static struct ctt_netadapter_info Info(void)
 
 static NetBufferConfig_t Config(void)
 {
-    return (NetBufferConfig_t) { 4, 4, 1514, 1024 * 1024 };
+    return (NetBufferConfig_t) { 4, 4, 1514, 1024 * 1024, 0 };
 }
 
 static NetBufferManager_t* Create(void)
@@ -57,8 +57,12 @@ static void Register(NetBufferManager_t* manager)
         struct ctt_netadapter_pool pool, retry;
         OK(NetBuffersBeginRegistration(manager, direction, &key, &pool));
         CHECK(key == (uint64_t)i + 1 && pool.direction == direction);
-        CHECK(pool.slot_count == 4 && pool.slot_size == 1600);
+        // 17 + 1514 + 7 bytes, rounded to 64 and then to a power of two, so
+        // each slot lies within one 4 KiB page. Both pools are writable.
+        CHECK(pool.slot_count == 4 && pool.slot_size == 2048);
         CHECK(pool.buffer.requested_length == 8192 && pool.buffer.relative_offset == 0);
+        CHECK((pool.buffer.token.scope & (GrantTokenScopeRead | GrantTokenScopeWrite)) ==
+              (GrantTokenScopeRead | GrantTokenScopeWrite));
         OK(NetBuffersBeginRegistration(manager, direction, &key, &retry));
         CHECK(retry.buffer.token.export_id == pool.buffer.token.export_id);
         OK(NetBuffersRegistered(manager, &g_session, direction, (uint32_t)i + 100));
@@ -116,6 +120,14 @@ static void TestCreation(void)
     info = Info();
     info.required_headroom = UINT32_MAX;
     CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) == OS_EOVERFLOW);
+    // A slot larger than a page cannot be one memory range for the driver.
+    info = Info();
+    info.required_headroom = 4096 - 1514;
+    CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) == OS_ENOTSUPPORTED);
+    CHECK(!manager && g_netShm.Calls == before);
+    info = Info();
+    info.min_version = info.max_version = 2;
+    CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) == OS_EINVALPARAMS);
     info = Info();
     config.TxSlots = UINT32_MAX;
     CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) != OS_EOK);
@@ -152,17 +164,61 @@ static void TestRegistrationAndLeases(void)
     NetBufferView_t view;
     OK(NetBuffersView(manager, &lease[0], &view));
     CHECK(!((uintptr_t)view.Data & 63) && view.Capacity == 1514 && !view.Completed);
-    memset(view.Data, 0xa5, view.Capacity);
     OK(NetBuffersRelease(manager, &lease[0]));
     CHECK(NetBuffersRelease(manager, &lease[0]) == OS_EINVALPARAMS);
     OK(NetBuffersAcquire(manager, TX, &extra));
     CHECK(extra.Slot == lease[0].Slot && extra.Sequence != lease[0].Sequence);
     CHECK(NetBuffersRelease(manager, &lease[0]) == OS_EINVALPARAMS);
-    OK(NetBuffersView(manager, &extra, &view));
-    for (uint32_t n = 0; n < view.Capacity; ++n) CHECK(((uint8_t*)view.Data)[n] == 0);
     OK(NetBuffersRelease(manager, &extra));
     for (int i = 1; i < 4; ++i) OK(NetBuffersRelease(manager, &lease[i]));
     CloseDestroy(&manager);
+}
+
+// Checks that all length bytes at data hold value.
+static void CheckBytes(const uint8_t* data, size_t length, uint8_t value)
+{
+    for (size_t n = 0; n < length; ++n) CHECK(data[n] == value);
+}
+
+// A pool starts zeroed. After that the manager never writes to slot memory. A
+// slot that is taken again still holds every byte of its last use: the
+// headroom, the frame area and the tailroom. The other slots are untouched.
+static void TestSlotMemoryIsKept(void)
+{
+    // Info() and Register() fix this layout: the frame starts 64 bytes into a
+    // slot of 2048 bytes.
+    enum { DATA_OFFSET = 64, SLOT_SIZE = 2048, SLOTS = 4 };
+
+    for (int pass = 0; pass < 2; ++pass) {
+        enum ctt_netadapter_direction direction = pass ? RX : TX;
+        NetBufferManager_t* manager = Create();
+        NetBufferLease_t lease[SLOTS];
+        NetBufferView_t view;
+        uint32_t dirtySlot;
+
+        Register(manager);
+        for (int i = 0; i < SLOTS; ++i) {
+            OK(NetBuffersAcquire(manager, direction, &lease[i]));
+            OK(NetBuffersView(manager, &lease[i], &view));
+            CHECK(view.Capacity == 1514);
+            CheckBytes((uint8_t*)view.Data - DATA_OFFSET, SLOT_SIZE, 0);
+        }
+
+        // Fill one whole slot, the way a frame and a driver header would.
+        dirtySlot = lease[2].Slot;
+        OK(NetBuffersView(manager, &lease[2], &view));
+        memset((uint8_t*)view.Data - DATA_OFFSET, 0xa5, SLOT_SIZE);
+        for (int i = 0; i < SLOTS; ++i) OK(NetBuffersRelease(manager, &lease[i]));
+
+        for (int i = 0; i < SLOTS; ++i) {
+            OK(NetBuffersAcquire(manager, direction, &lease[i]));
+            OK(NetBuffersView(manager, &lease[i], &view));
+            CHECK(!view.Completed && view.Length == 0);
+            CheckBytes((uint8_t*)view.Data - DATA_OFFSET, SLOT_SIZE, lease[i].Slot == dirtySlot ? 0xa5 : 0);
+        }
+        for (int i = 0; i < SLOTS; ++i) OK(NetBuffersRelease(manager, &lease[i]));
+        CloseDestroy(&manager);
+    }
 }
 
 static void TestAdmissionAndEarlyCompletion(void)
@@ -373,6 +429,87 @@ static void TestLostRegistrationAndValidation(void)
     CHECK(!g_netShm.Live);
 }
 
+// Checksum results belong to successful receives of a session that enabled
+// RX_CHECKSUM, and the sum only comes with RX_CHECKSUM_COMPLETE.
+static void TestChecksumResults(void)
+{
+    const uint32_t verified = CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED;
+    const uint32_t complete = CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE;
+    struct ctt_netadapter_info info = Info();
+    NetBufferConfig_t config = Config();
+    NetBufferManager_t* manager = NULL;
+    NetBufferLease_t tx, rx, output;
+    NetBufferView_t view;
+    bool ready;
+
+    // Without the feature, every flag is a protocol error.
+    manager = Create();
+    Register(manager);
+    struct ctt_netadapter_packet packet = Prepare(manager, RX, &rx);
+    Admit(manager, packet, false);
+    struct ctt_netadapter_completion c = Completion(packet, RX, 1);
+    c.flags = verified;
+    CHECK(NetBuffersComplete(manager, &g_session, &c, &output, &ready) == OS_EPROTOCOL);
+    c.flags = 0;
+    c.checksum = 0x1234;
+    CHECK(NetBuffersComplete(manager, &g_session, &c, &output, &ready) == OS_EPROTOCOL);
+    c.checksum = 0;
+    OK(NetBuffersComplete(manager, &g_session, &c, &output, &ready));
+    OK(NetBuffersView(manager, &rx, &view));
+    CHECK(!view.ChecksumFlags && !view.Checksum);
+    OK(NetBuffersRelease(manager, &rx));
+    CloseDestroy(&manager);
+
+    config.Features = CTT_NETADAPTER_FEATURE_RX_CHECKSUM;
+    OK(NetBuffersCreate(&g_session, &info, &config, &manager));
+    Register(manager);
+    packet = Prepare(manager, RX, &rx);
+    struct ctt_netadapter_packet sent = Prepare(manager, TX, &tx);
+    Admit(manager, packet, false);
+    Admit(manager, sent, false);
+
+    // TX completions, failures, unknown flags and a sum without
+    // RX_CHECKSUM_COMPLETE are rejected and leave the slots alone.
+    struct ctt_netadapter_completion bad = Completion(sent, TX, 1);
+    bad.flags = verified;
+    CHECK(NetBuffersComplete(manager, &g_session, &bad, &output, &ready) == OS_EPROTOCOL);
+    bad = Completion(packet, RX, 1);
+    bad.status = CTT_NETADAPTER_COMPLETION_STATUS_ERROR;
+    bad.detail = OS_EDEVFAULT;
+    bad.length = 0;
+    bad.flags = verified;
+    CHECK(NetBuffersComplete(manager, &g_session, &bad, &output, &ready) == OS_EPROTOCOL);
+    bad = Completion(packet, RX, 1);
+    bad.flags = 4;
+    CHECK(NetBuffersComplete(manager, &g_session, &bad, &output, &ready) == OS_EPROTOCOL);
+    bad.flags = verified;
+    bad.checksum = 0x1234;
+    CHECK(NetBuffersComplete(manager, &g_session, &bad, &output, &ready) == OS_EPROTOCOL);
+    CHECK(NetBuffersRelease(manager, &rx) == OS_EBUSY);
+
+    // A valid result reaches the view. While it waits behind a missing
+    // sequence, a repeat must carry the same result.
+    c = Completion(packet, RX, 2);
+    c.flags = verified | complete;
+    c.checksum = 0xBEEF;
+    OK(NetBuffersComplete(manager, &g_session, &c, &output, &ready));
+    CHECK(ready);
+    OK(NetBuffersView(manager, &rx, &view));
+    CHECK(view.ChecksumFlags == (verified | complete) && view.Checksum == 0xBEEF);
+    CHECK(NetBuffersComplete(manager, &g_session, &c, &output, &ready) == OS_EEXISTS);
+    c.checksum = 0xBEEE;
+    CHECK(NetBuffersComplete(manager, &g_session, &c, &output, &ready) == OS_EPROTOCOL);
+    OK(NetBuffersRelease(manager, &rx));
+
+    c = Completion(sent, TX, 1);
+    OK(NetBuffersComplete(manager, &g_session, &c, &output, &ready));
+    OK(NetBuffersView(manager, &tx, &view));
+    CHECK(!view.ChecksumFlags && !view.Checksum);
+    OK(NetBuffersRelease(manager, &tx));
+    CloseDestroy(&manager);
+    puts("Checksum results: feature, direction, flags and sum checks passed");
+}
+
 #include "net_buffer_alignment_test.inc"
 
 int main(void)
@@ -380,11 +517,13 @@ int main(void)
     __TestBufferCacheAlignment();
     TestCreation();
     TestRegistrationAndLeases();
+    TestSlotMemoryIsKept();
     TestAdmissionAndEarlyCompletion();
     TestReplayWindow();
     TestMalformedAndClose();
     TestCreditsAndErrors();
     TestLostRegistrationAndValidation();
+    TestChecksumResults();
     puts("net_buffers_test: all tests passed");
     return 0;
 }

@@ -180,10 +180,12 @@ main(
     unsigned int i;
     int calls;
 
-    // Creation must reject retired kinds without a syscall or output change.
+    // Creation must reject unknown kinds without a syscall or output change.
+    // Kind 0x300 was the retired device kind and is now SHM_ASYNC, so the
+    // unknown kinds start right after it.
     memset(&owner, 0xa5, sizeof(owner));
     memcpy(&found, &owner, sizeof(found));
-    for (configuration.Flags = 0x300U; configuration.Flags <= SHM_KIND_MASK;
+    for (configuration.Flags = SHM_ASYNC + 0x100U; configuration.Flags <= SHM_KIND_MASK;
          configuration.Flags += 0x100U) {
         CHECK(SHMCreate(&configuration, &owner) == OS_ENOTSUPPORTED);
         CHECK(memcmp(&owner, &found, sizeof(owner)) == 0);

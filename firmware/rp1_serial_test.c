@@ -14,10 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the RP1 UART setup in deviced (bus/rp1/serial.c), on a
- * bundled Raspberry Pi 5 tree. RP1 UART0 (serial@30000), its clock
- * controller and its GPIO block become children of a modelled RP1 bus.
- * Their register ranges are plain memory, and every write is logged.
+ * Host test for the RP1 UART setup in deviced, on a bundled Raspberry Pi 5
+ * tree: the clock owner (bus/rp1/clocks.c), the pin state owner
+ * (bus/rp1/pins.c) and the stage requests of an RP1 child that reach them
+ * through the dependency layer (bus/rp1/child-resources.c). RP1 UART0
+ * (serial@30000), its clock controller and its GPIO block become children of
+ * a modelled RP1 bus. Their register ranges are plain memory, and every write
+ * is logged.
  *
  * The cases check the clock and pin registers after DevicePrepare, the
  * order of the clock writes, the restore on DeviceStop and after a failed
@@ -38,12 +41,21 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/firmware/tree/tree.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../services/deviced/firmware/tree/shared-tree.c"
+#include "../../services/deviced/firmware/tree/node.c"
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
 #include "../../services/deviced/core/io.c"
+#include "../../services/deviced/dependency/owners.c"
+#include "../../services/deviced/dependency/consumer/plan.c"
+#include "../../services/deviced/dependency/consumer/prepare.c"
+#include "../../services/deviced/dependency/consumer/clock.c"
+#include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/bus/rp1/steps.c"
+#include "../../services/deviced/bus/rp1/clocks.c"
+#include "../../services/deviced/bus/rp1/pins.c"
 #include "../../services/deviced/bus/rp1/ethernet.c"
 #include "../../services/deviced/bus/rp1/serial.c"
 // Rp1RuntimeChildHoldsSource is the real one, so the test reaches the source
@@ -63,6 +75,16 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 // Process IDs of the driver and of another process.
 #define DRIVER 1
 #define OTHER  2
+
+// Register steps that start clk_uart, see __ClockPlanUart in clocks.c.
+#define UART_CLOCK_STEPS 4U
+
+// The lock calls of the dependency layer. The test runs on one thread. It
+// only checks that every lock is given back.
+static int g_lockDepth;
+void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+void usched_mtx_lock(struct usched_mtx* mutex) { (void)mutex; g_lockDepth++; }
+void usched_mtx_unlock(struct usched_mtx* mutex) { (void)mutex; g_lockDepth--; }
 
 // RP1 child register addresses as the device tree gives them (bits 31:0 of
 // the child address). They identify the blocks in the error messages only.
@@ -282,11 +304,41 @@ __BuildBus(
     bus->Clock.Firmware.Compatible = (const char*)nodes->Clock->Compatible;
     bus->Clock.Firmware.CompatibleLength = nodes->Clock->CompatibleLength;
     bus->Gpio.Firmware.NodeOffset = nodes->Gpio->NodeOffset;
+    bus->Gpio.Firmware.Compatible = (const char*)nodes->Gpio->Compatible;
+    bus->Gpio.Firmware.CompatibleLength = nodes->Gpio->CompatibleLength;
     bus->Clock.Firmware.RegisterCount = 1;
     bus->Clock.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 1, .Length = sizeof(g_registers[0]) };
     bus->Gpio.Firmware.RegisterCount = 3;
     bus->Gpio.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 2, .Length = sizeof(g_registers[1]) };
     bus->Gpio.Firmware.Registers[2] = (struct FdtRp1Range) { .Base = 3, .Length = sizeof(g_registers[2]) };
+}
+
+// Gives the children their dependency records and registers the two owners,
+// as Rp1BusCreate does. The plan of the UART is decoded here, so a case that
+// changes "pinctrl-0" or enables a node does so before this call.
+static void
+__StartBus(
+    _InOut_ struct __Bus* bus)
+{
+    for (struct Rp1Child* child = bus->Bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
+    }
+    CHECK(Rp1ClocksRegister(&bus->Bus) == OS_EOK && bus->Bus.Clocks != NULL);
+    CHECK(Rp1PinsRegister(&bus->Bus) == OS_EOK && bus->Bus.Pins != NULL);
+}
+
+// Ends a bus whose children have stopped: the owners go, and with them the
+// register mappings they kept. Nothing may be left afterwards.
+static void
+__EndBus(
+    _InOut_ struct __Bus* bus)
+{
+    for (struct Rp1Child* child = bus->Bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
+    }
+    CHECK(Rp1PinsRemove(&bus->Bus) == OS_EOK && bus->Bus.Pins == NULL);
+    CHECK(Rp1ClocksRemove(&bus->Bus) == OS_EOK && bus->Bus.Clocks == NULL);
+    CHECK(g_ios == 0 && g_owners == NULL && g_lockDepth == 0);
 }
 
 // Register values after the firmware reset RP1, with other bits set so the
@@ -333,11 +385,13 @@ __ClockRate(
     return status;
 }
 
+// The device is not prepared, holds nothing, and every register has the
+// value the firmware left. The owners keep their mappings until __EndBus.
 static void
 __CheckUnchanged(
     _In_ struct Rp1Child* uart)
 {
-    CHECK(uart->Serial == NULL && uart->Resources.State == Rp1ChildNotPrepared && g_ios == 0);
+    CHECK(uart->Consumer.Preparation == NULL && !DmConsumerIsPrepared(&uart->Consumer));
     CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
 }
 
@@ -351,22 +405,24 @@ __TestPrepareAndStop(
     uint32_t     pad;
 
     __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     CHECK(Rp1SerialIsDevice(&bus.Uart) && !Rp1SerialIsDevice(&bus.Clock));
 
     // No clock rate before prepare, and no prepare without a process.
     CHECK(__ClockRate(&bus.Uart, DRIVER, 0, &rate) == OS_EBUSY);
-    CHECK(Rp1SerialStatus(&bus.Uart, DRIVER) == OS_EBUSY);
+    CHECK(Rp1ChildRequirePrepared(&bus.Uart, DRIVER) == OS_EBUSY);
     CHECK(__Stage(&bus.Uart, UUID_INVALID, DevicePrepare) == OS_EPERMISSIONS);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStart) == OS_EBUSY);
     __CheckUnchanged(&bus.Uart);
+    CHECK(g_ios == 0);
 
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(bus.Uart.Resources.State == Rp1ChildPrepared && bus.Uart.Serial != NULL && g_ios == 3);
+    CHECK(DmConsumerIsPreparedBy(&bus.Uart.Consumer, DRIVER) && g_ios == 3);
 
     // clk_uart: stopped first, then switched to the crystal, then divider 1,
     // then started. Other bits stay.
-    CHECK(g_writes == RP1_SERIAL_CLOCK_STEPS + 2U * 2U);
+    CHECK(g_writes == UART_CLOCK_STEPS + 2U * 2U);
     CHECK(g_writeLog[0].Range == CLOCKS && g_writeLog[0].Offset == RP1_CLK_UART_CTRL);
     CHECK(g_writeLog[0].Value == ((1U << 5) | 0x10000U));
     CHECK(g_writeLog[1].Offset == RP1_CLK_UART_CTRL && g_writeLog[1].Value == (RP1_CLK_UART_AUXSRC_XOSC | 0x10000U));
@@ -406,10 +462,10 @@ __TestPrepareAndStop(
     CHECK(__ClockRate(&bus.Clock, DRIVER, 0, &rate) == OS_ENOTSUPPORTED);
 
     // Interrupt reservations follow the preparing process.
-    CHECK(Rp1SerialStatus(&bus.Uart, DRIVER) == OS_EOK);
-    CHECK(Rp1SerialStatus(&bus.Uart, UUID_INVALID) == OS_EOK);
-    CHECK(Rp1SerialStatus(&bus.Uart, OTHER) == OS_EPERMISSIONS);
-    CHECK(Rp1SerialStatus(&bus.Clock, OTHER) == OS_EOK);
+    CHECK(Rp1ChildRequirePrepared(&bus.Uart, DRIVER) == OS_EOK);
+    CHECK(Rp1ChildRequirePrepared(&bus.Uart, UUID_INVALID) == OS_EOK);
+    CHECK(Rp1ChildRequirePrepared(&bus.Uart, OTHER) == OS_EPERMISSIONS);
+    CHECK(Rp1ChildRequirePrepared(&bus.Clock, OTHER) == OS_EOK);
     CHECK(__Stage(&bus.Uart, OTHER, DeviceStop) == OS_EPERMISSIONS);
 
     // While the driver holds the interrupt source, stop is refused and
@@ -417,23 +473,19 @@ __TestPrepareAndStop(
     bus.Bus.Runtime = &bus.Runtime;
     bus.Runtime.Sources[25].Owner = &bus.Uart;
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EBUSY);
-    CHECK(bus.Uart.Resources.State == Rp1ChildPrepared && bus.Uart.Serial != NULL && g_writes == 8);
+    CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_writes == 8);
     bus.Runtime.Sources[25].Owner = NULL;
 
     // During removal, prepare and start are refused, stop still works.
     bus.Bus.State = Rp1BusRemoving;
-    CHECK(Rp1SerialStatus(&bus.Uart, DRIVER) == OS_EBUSY);
+    CHECK(Rp1ChildRequirePrepared(&bus.Uart, DRIVER) == OS_EBUSY);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStart) == OS_EBUSY);
 
-    // A failed unmap keeps the state for a retry. The registers are already
-    // back then.
+    // Stop puts every register back. The owners keep their mappings.
     bus.Bus.Runtime = NULL;
-    g_failRelease = 1;
-    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EBUSY);
-    CHECK(bus.Uart.Serial != NULL && bus.Uart.Resources.State == Rp1ChildNotPrepared);
-    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
     __CheckUnchanged(&bus.Uart);
+    CHECK(g_ios == 3);
 
     // Stop restored in reverse order: the pins first, the clock last, and
     // the clock control ends with the firmware's value.
@@ -442,6 +494,15 @@ __TestPrepareAndStop(
     CHECK(g_writeLog[15].Range == CLOCKS && g_writeLog[15].Offset == RP1_CLK_UART_CTRL);
     CHECK(g_writeLog[15].Value == g_original[CLOCKS][RP1_CLK_UART_CTRL / 4]);
     bus.Bus.State = Rp1BusRunning;
+
+    // A failed unmap keeps the owner's record for a retry. The owner is
+    // unregistered by then, and the second call finishes the removal.
+    g_failRelease = 1;
+    CHECK(Rp1PinsRemove(&bus.Bus) == OS_EBUSY && bus.Bus.Pins != NULL);
+    CHECK(Rp1PinsRemove(&bus.Bus) == OS_EOK && bus.Bus.Pins == NULL);
+    g_failRelease = 1;
+    CHECK(Rp1ClocksRemove(&bus.Bus) == OS_EBUSY && bus.Bus.Clocks != NULL);
+    __EndBus(&bus);
     printf("RP1 UART prepare and stop: passed\n");
 }
 
@@ -454,28 +515,35 @@ __TestFailedWrites(
 
     // A failed write at any step undoes every step before it, including the
     // failed one, and leaves no mapping behind.
-    for (failure = 1; failure <= RP1_SERIAL_CLOCK_STEPS + 4U; failure++) {
+    for (failure = 1; failure <= UART_CLOCK_STEPS + 4U; failure++) {
         __BuildBus(&bus, nodes);
+        __StartBus(&bus);
         __ResetRegisters();
         g_failWrite = failure;
         CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EUNKNOWN);
         __CheckUnchanged(&bus.Uart);
+        __EndBus(&bus);
     }
 
     // A write whose readback differs counts as failed too. The clock
     // divider write (step 3) is the one that does not land.
     __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     g_dropWrite = 3;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EUNKNOWN);
     __CheckUnchanged(&bus.Uart);
+    __EndBus(&bus);
 
     // An RP1 that is not C0 is refused before anything is mapped.
     __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     bus.Header.Revision = RP1_REVISION_C0 + 1;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
     __CheckUnchanged(&bus.Uart);
+    CHECK(g_ios == 0);
+    __EndBus(&bus);
     printf("RP1 UART failed writes: passed\n");
 }
 
@@ -490,6 +558,8 @@ __TestFirmwareVariants(
     struct FdtProperty   uartProperties[32];
     struct FdtProperty   entryProperties[32];
     struct FdtResources  rxEntry;
+    struct FdtResources* flowEntry;
+    struct FdtResources  savedFlowEntry;
     struct __Bus         bus;
     uint8_t              groups[8];
     uint32_t             length;
@@ -507,8 +577,21 @@ __TestFirmwareVariants(
     }
     savedEntry = *entry;
 
-    // Clock names in another order.
+    // Locate the first entry of the CTS/RTS group as well.
+    CHECK(nodes->FlowPins != NULL);
+    flowEntry = NULL;
+    for (uint32_t offset = nodes->FlowPins->NodeOffset + 1; flowEntry == NULL; offset++) {
+        const struct FdtResources* candidate = FdtTreeNode(nodes->Tree, offset);
+        if (candidate != NULL && FdtProperty(&candidate->View, "pins", &length) != NULL) {
+            flowEntry = (void*)candidate;
+        }
+        CHECK(offset < nodes->FlowPins->NodeOffset + 512U);
+    }
+    savedFlowEntry = *flowEntry;
+
+    // Clock names in another order. Refused before anything is mapped.
     __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     memcpy(uartProperties, uart->View.Properties, uart->View.PropertyCount * sizeof(*uartProperties));
     __SetProperty(uart, uartProperties, "clock-names", names, sizeof(names));
@@ -516,9 +599,11 @@ __TestFirmwareVariants(
     uart->ClockNamesLength = sizeof(names);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
     __CheckUnchanged(&bus.Uart);
+    CHECK(g_ios == 0);
     *uart = savedUart;
 
-    // Another function on the RX line.
+    // Another function on the RX line. The clock that was started for the
+    // device is restored when its pin state is refused.
     memcpy(entryProperties, entry->View.Properties, entry->View.PropertyCount * sizeof(*entryProperties));
     __SetProperty(entry, entryProperties, "function", "uart1", 6);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
@@ -542,10 +627,10 @@ __TestFirmwareVariants(
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
     __CheckUnchanged(&bus.Uart);
     *entry = savedEntry;
+    __EndBus(&bus);
 
     // Two groups, as the overlay names with its ctsrts option: all four
     // lines get the UART function, CTS with a pull-up.
-    CHECK(nodes->FlowPins != NULL);
     memcpy(uartProperties, uart->View.Properties, uart->View.PropertyCount * sizeof(*uartProperties));
     memcpy(groups, FdtProperty(&uart->View, "pinctrl-0", &length), 4);
     CHECK(length == 4);
@@ -554,8 +639,11 @@ __TestFirmwareVariants(
     groups[6] = (uint8_t)(nodes->FlowPins->Phandle >> 8);
     groups[7] = (uint8_t)nodes->FlowPins->Phandle;
     __SetProperty(uart, uartProperties, "pinctrl-0", groups, sizeof(groups));
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(g_writes == RP1_SERIAL_CLOCK_STEPS + 2U * 4U);
+    CHECK(g_writes == UART_CLOCK_STEPS + 2U * 4U);
     for (uint32_t pin = RP1_GPIO_UART0_FIRST; pin <= RP1_GPIO_UART0_LAST; pin++) {
         CHECK((g_registers[GPIO][RP1_GPIO_CTRL(0U, pin) / 4] & RP1_GPIO_CTRL_FUNCSEL_MASK) ==
             RP1_GPIO_CTRL_FUNCSEL_UART0);
@@ -564,11 +652,31 @@ __TestFirmwareVariants(
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
     __CheckUnchanged(&bus.Uart);
 
-    // The same group twice names every line twice.
-    memcpy(&groups[4], groups, 4);
-    __SetProperty(uart, uartProperties, "pinctrl-0", groups, sizeof(groups));
+    // A line that both groups name is refused: the second pin state cannot
+    // take a line the first one has set. The first state and the clock are
+    // given back.
+    memcpy(entryProperties, flowEntry->View.Properties,
+        flowEntry->View.PropertyCount * sizeof(*entryProperties));
+    __SetProperty(flowEntry, entryProperties, "pins", "gpio15", 7);
+    __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
     __CheckUnchanged(&bus.Uart);
+    *flowEntry = savedFlowEntry;
+    __EndBus(&bus);
+
+    // The same group twice is one pin state with two users. It is applied
+    // once and restored once.
+    memcpy(&groups[4], groups, 4);
+    __SetProperty(uart, uartProperties, "pinctrl-0", groups, sizeof(groups));
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    __ResetRegisters();
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(g_writes == UART_CLOCK_STEPS + 2U * 2U);
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    CHECK(g_writes == 2U * (UART_CLOCK_STEPS + 2U * 2U));
+    __CheckUnchanged(&bus.Uart);
+    __EndBus(&bus);
 
     // Without a pin state only the clock is set up.
     uart->View.PropertyCount = 0;
@@ -578,20 +686,25 @@ __TestFirmwareVariants(
         }
     }
     uart->View.Properties = uartProperties;
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(g_writes == RP1_SERIAL_CLOCK_STEPS && g_ios == 1);
+    CHECK(g_writes == UART_CLOCK_STEPS && g_ios == 1);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
     __CheckUnchanged(&bus.Uart);
+    __EndBus(&bus);
     *uart = savedUart;
 
-    // A GPIO block whose ranges are too short is refused after the clock
-    // block was mapped, and that mapping is released again.
+    // A GPIO block whose ranges are too short is refused after the clock was
+    // started, and the clock is restored again.
     __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     bus.Gpio.Firmware.Registers[2].Length = RP1_GPIO_UART0_PAD_MINIMUM_LENGTH - 4U;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
     __CheckUnchanged(&bus.Uart);
+    __EndBus(&bus);
     printf("RP1 UART firmware variants: passed\n");
 }
 
@@ -599,13 +712,28 @@ static void
 __TestSharedClock(
     _In_ struct __SerialNodes* nodes)
 {
-    struct __Bus    bus;
-    struct Rp1Child second;
+    struct FdtResources* secondNode = (void*)nodes->SecondUart;
+    struct FdtResources  savedSecond = *secondNode;
+    struct FdtProperty   secondProperties[32];
+    struct __Bus         bus;
+    struct Rp1Child      second;
+    uint64_t             rate = 0;
+    uint32_t             started;
 
-    // UART1 joins the bus. Both share clk_uart, so it is refused while UART0
-    // is prepared, before anything is read, mapped or written.
+    // UART1 joins the bus. The bundled trees keep it disabled and give it
+    // "pinctrl-names" without a pin state, which an overlay would add. The
+    // test enables it and takes the pin properties away, so it names
+    // clk_uart like UART0 and no pin state.
+    secondNode->Disabled = 0;
+    secondNode->View.PropertyCount = 0;
+    for (uint32_t i = 0; i < savedSecond.View.PropertyCount; i++) {
+        CHECK(secondNode->View.PropertyCount < 32);
+        if (strncmp(savedSecond.View.Properties[i].Name, "pinctrl-", 8) != 0) {
+            secondProperties[secondNode->View.PropertyCount++] = savedSecond.View.Properties[i];
+        }
+    }
+    secondNode->View.Properties = secondProperties;
     __BuildBus(&bus, nodes);
-    __ResetRegisters();
     memset(&second, 0, sizeof(second));
     second.Bus = &bus.Bus;
     second.DeviceId = 34;
@@ -613,16 +741,33 @@ __TestSharedClock(
     second.Firmware.Compatible = (const char*)nodes->SecondUart->Compatible;
     second.Firmware.CompatibleLength = nodes->SecondUart->CompatibleLength;
     bus.Gpio.Next = &second;
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(__Stage(&second, DRIVER, DevicePrepare) == OS_EBUSY);
-    CHECK(second.Serial == NULL && g_writes == RP1_SERIAL_CLOCK_STEPS + 4U && g_ios == 3);
+    __StartBus(&bus);
+    __ResetRegisters();
 
-    // Once UART0 has stopped, UART1 is no longer refused for the clock. Its
-    // own description decides then: the bundled trees keep it disabled.
+    // Both share clk_uart. The first UART starts it, and the second one
+    // only joins: nothing is written for it.
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(g_writes == UART_CLOCK_STEPS + 4U);
+    started = g_registers[CLOCKS][RP1_CLK_UART_CTRL / 4];
+    CHECK(__Stage(&second, OTHER, DevicePrepare) == OS_EOK);
+    CHECK(g_writes == UART_CLOCK_STEPS + 4U && g_ios == 3);
+    CHECK(__ClockRate(&second, OTHER, 0, &rate) == OS_EOK && rate == RP1_XOSC_RATE_HZ);
+
+    // When the first UART stops, its pins go back, and the clock keeps
+    // running for the second one.
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
-    CHECK(__Stage(&second, DRIVER, DevicePrepare) == OS_ENOENT);
+    CHECK(g_writes == UART_CLOCK_STEPS + 4U + 4U);
+    CHECK(g_registers[CLOCKS][RP1_CLK_UART_CTRL / 4] == started);
+    CHECK(g_registers[CLOCKS][RP1_CLK_UART_DIV_INT / 4] == 1);
+    CHECK(__ClockRate(&second, OTHER, 0, &rate) == OS_EOK && rate == RP1_XOSC_RATE_HZ);
+
+    // The last UART to stop restores the clock.
+    CHECK(__Stage(&second, OTHER, DeviceStop) == OS_EOK);
+    CHECK(g_writes == 2U * (UART_CLOCK_STEPS + 4U));
     __CheckUnchanged(&bus.Uart);
-    CHECK(second.Serial == NULL);
+    __CheckUnchanged(&second);
+    __EndBus(&bus);
+    *secondNode = savedSecond;
     printf("RP1 UART shared clock: passed\n");
 }
 
@@ -633,9 +778,11 @@ __TestDisabledNode(
     struct __Bus bus;
 
     __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOENT);
     __CheckUnchanged(&bus.Uart);
+    __EndBus(&bus);
     printf("RP1 UART disabled in the tree: refused\n");
 }
 

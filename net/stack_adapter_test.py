@@ -23,13 +23,13 @@ STOP_TIMEOUT_NANOSECONDS = "500000000ULL"
 STACK = {
     "types": ["netaddr"],
     "util": ["slot", "indexlist", "ring", "timer", "scheduler"],
-    "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum"],
+    "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum", "frame"],
     "tables": ["interface", "route", "address"],
     "output": ["neighbor", "output", "output-attempt", "output-select"],
     "operations": ["operation", "endpoint", "passes"],
     "link": ["ethernet"],
     "ipv4": ["arp", "ipv4", "icmp"],
-    "bridge": ["bridge", "ports", "rx", "tx", "egress", "tx-results"],
+    "bridge": ["bridge", "ports", "rx", "tx", "tx-results"],
     "core": ["command-queue", "core", "pass", "ingress", "lifecycle", "command-handlers", "modules"],
     "runtime": ["protocols"],
 }

@@ -149,9 +149,9 @@ Completion(void* context, uint64_t cookie, oserr_t status)
 {
     Fixture_t* fixture = context;
 
-    // A frame queued while the adapter was briefly stopped is refused. That is
-    // still exactly one result.
-    CHECK(status == OS_EOK || status == OS_ENOTCONNECTED);
+    // Only a frame that the adapter took reports a result, and the adapter
+    // model sends every frame it took.
+    CHECK(status == OS_EOK);
     atomic_fetch_add(&fixture->Completions, 1);
 }
 
@@ -304,16 +304,6 @@ FillConfig(
     config->LinkFrameResultContext = fixture;
 }
 
-// The frame of the fault part ends with the error of its failed submit.
-static void
-FailedSubmitCompletion(void* context, uint64_t cookie, oserr_t status)
-{
-    Fixture_t* fixture = context;
-
-    CHECK(status == OS_EBUSY);
-    atomic_fetch_add(&fixture->Completions, 1);
-}
-
 // Plays the hook side: reports a result for the submit that failed. The
 // bridge cannot tell who still uses the slot, so it faults.
 static void*
@@ -348,7 +338,6 @@ RunFaultRound(
     volatile uint32_t          turn;
 
     FillConfig(fixture, &config);
-    config.LinkFrameResult = FailedSubmitCompletion;
     CHECK_OK(NetCoreCreate(&config, &fixture->Core));
     bridge = NetCoreGetBridge(fixture->Core);
 
@@ -360,14 +349,18 @@ RunFaultRound(
     }
     CHECK_OK(NetCoreSetAdminState(fixture->Core, DEVICE, PORT, 1, true));
 
+    // The sender is told about the failed submit at once and keeps its
+    // packet. The adapter model is busy on every fourth acquire, which is
+    // refused the same way before the submit is reached, so the frame is
+    // tried until its submit has run. The record of that submit keeps the
+    // adapter slot, because the cancel fails too.
     fixture->FailSubmit = true;
     fixture->FailedCookie = 0;
     frame = MakeFrame(NetCoreGetPackets(fixture->Core));
-    CHECK_OK(NetCoreEnqueueLinkFrame(fixture->Core, &frame, &binding, NET_PACKET_CLASS_DATA, 1));
-    while (fixture->FailedCookie == 0) {
-        NetCoreRunPass(fixture->Core);
-        sched_yield();
-    }
+    do {
+        CHECK_STATUS(OS_EBUSY, NetCoreEnqueueLinkFrame(fixture->Core, &frame, &binding, NET_PACKET_CLASS_DATA, 1));
+    } while (fixture->FailedCookie == 0);
+    CHECK_OK(NetPacketRelease(NetCoreGetPackets(fixture->Core), &frame));
 
     // The stop is one step of the stack worker, and the fault is one hook call.
     atomic_store(&fixture->Ready, false);
@@ -409,7 +402,9 @@ TestFaultMeetsStop(void)
     for (round = 0; round < FAULT_ROUNDS; round++) {
         RunFaultRound(&fixture, round % FAULT_DELAY_STEPS);
     }
-    CHECK(atomic_load(&fixture.Completions) == FAULT_ROUNDS);
+    // The sender of each frame got the error of its submit. No result was
+    // reported on top of that, neither for the error nor for the fault.
+    CHECK(atomic_load(&fixture.Completions) == 0);
 }
 
 static Fixture_t g_fixture;
@@ -450,7 +445,10 @@ main(void)
             if (status == OS_EOK) {
                 enqueued++;
             } else {
-                CHECK(status == OS_EBUSY);
+                // The frame is refused at once when no record or adapter slot
+                // is free, and while the adapter is briefly stopped. It was not
+                // sent, so it is tried again on a later turn.
+                CHECK(status == OS_EBUSY || status == OS_ENOTCONNECTED);
                 CHECK_OK(NetPacketRelease(NetCoreGetPackets(fixture->Core), &frame));
             }
             busy = true;

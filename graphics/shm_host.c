@@ -257,6 +257,17 @@ OSHandleRelease(
     return status;
 }
 
+// Only SHMAdopt in libos shm.c calls this, and the graphics adapter never
+// adopts a buffer. It is here so shm.c links. Attachments are released through
+// OSHandleRelease above.
+void
+OSHandleDestroy(
+    _In_ struct OSHandle* handle)
+{
+    (void)handle;
+    assert(0 && "the graphics SHM fixture never adopts a buffer");
+}
+
 void
 usched_wait_async_until(const struct timespec* deadline)
 {

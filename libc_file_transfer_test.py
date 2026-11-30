@@ -26,12 +26,24 @@ with tempfile.TemporaryDirectory(prefix='vali-libc-file-') as directory:
     subprocess.run([binary], check=True, env=environment)
     if args.mutation_check:
         source = (ROOT / 'librt/libc/io/open.c').read_text()
-        anchor = 'if (transferred > requested) {'
-        assert anchor in source
-        mutant = Path(directory) / 'open-mutant.c'
-        mutant.write_text(source.replace(anchor, 'if (transferred < requested) {'))
-        subprocess.run(command + [f'-DFILE_IO_SOURCE="{mutant}"'], check=True)
-        result = subprocess.run([binary], env=environment, capture_output=True)
-        if result.returncode == 0:
-            raise RuntimeError('Undetected oversized-result mutation')
-        print('Rejected oversized-result mutation')
+        mutations = (
+            ('oversized-result', 'if (transferred > requested) {',
+             'if (transferred < requested) {'),
+            ('staging-reuse', 'if (staging->capacity >= capacity) {',
+             'if (staging->capacity > capacity) {'),
+            ('busy-fallback', '__FILE_STAGING_BUSY)) {',
+             '__FILE_STAGING_BUSY) && false) {'),
+            ('busy-release', 'atomic_store(&staging->state, __FILE_STAGING_IDLE);',
+             ';'),
+            ('close-release', 'status = OSHandleRelease(&staging->shm);\n        if (status != OS_EOK) {\n            WARNING(',
+             'status = OS_EOK;\n        if (status != OS_EOK) {\n            WARNING('),
+        )
+        for name, anchor, replacement in mutations:
+            assert source.count(anchor) == 1, name
+            mutant = Path(directory) / f'open-{name}.c'
+            mutant.write_text(source.replace(anchor, replacement))
+            subprocess.run(command + [f'-DFILE_IO_SOURCE="{mutant}"'], check=True)
+            result = subprocess.run([binary], env=environment, capture_output=True)
+            if result.returncode == 0:
+                raise RuntimeError(f'Undetected {name} mutation')
+            print(f'Rejected {name} mutation')

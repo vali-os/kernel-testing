@@ -1,4 +1,4 @@
-"""Test ordinary USB client storage and mapped IDE PIO transfers on a POSIX host."""
+"""Test ordinary USB client storage on a POSIX host."""
 import argparse
 import os
 import shlex
@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
     (Path(directory) / 'internal/_utils.h').write_text(
         (ROOT / 'librt/libc/include/internal/_utils.h').read_text())
     includes = ['testing/netadapter/include', 'testing/include', 'modules/storage/sata',
-                'modules/storage/ide', 'librt/libos/include', 'librt/libgracht/include',
+                'librt/libos/include', 'librt/libgracht/include',
                 'librt/libddk/include', 'librt/libds/include', 'librt/libusb/include']
     command = [os.environ.get('CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
                '-DVALI', '-DTESTING', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
@@ -37,12 +37,13 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
     subprocess.run(command, check=True)
     subprocess.run([directory + '/test'], check=True)
     if args.mutation_check:
-        source = (ROOT / 'modules/storage/ide/ide.c').read_text()
-        anchor = 'if (status != OS_EOK) {\n        WARNING("IDE transfer buffer mapping failed: %u", status);'
+        # The IDE driver was removed, so the USB pool cleanup is the mutation target.
+        source = (ROOT / 'librt/libusb/functions.c').read_text()
+        anchor = 'if (oserr != OS_EOK) {\n        OSHandleDestroy(&g_shmHandle);'
         assert anchor in source
-        mutant = Path(directory) / 'ide-mutant.c'
+        mutant = Path(directory) / 'usb-mutant.c'
         mutant.write_text(source.replace(anchor, anchor.replace('!=', '==')))
-        subprocess.run(command + [f'-DIDE_SOURCE="{mutant}"'], check=True)
+        subprocess.run(command + [f'-DUSB_SOURCE="{mutant}"'], check=True)
         if subprocess.run([directory + '/test']).returncode == 0:
-            raise RuntimeError('Undetected regression: inverted mapping cleanup')
-        print('Rejected inverted mapping-cleanup mutation', flush=True)
+            raise RuntimeError('Undetected regression: inverted pool cleanup')
+        print('Rejected inverted pool-cleanup mutation', flush=True)

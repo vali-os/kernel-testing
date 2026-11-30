@@ -11,14 +11,21 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-# I/O plus interrupts for controllers; the polled IDE driver only needs I/O.
+# I/O plus interrupts for controllers. The polled platform drivers (the GPIO
+# blocks and the firmware mailbox) only need I/O. Their DMA pages come from
+# the device's DMA context, which needs no capability.
 # USB class drivers and filesystems delegate hardware access over RPC.
 MASKS = {
     "input/ps2/ps2.yaml": 0x28,
     "virtio/blk/virtio-blk.yaml": 0x28,
     "virtio/net/virtio-net.yaml": 0x28,
     "storage/ahci/ahci.yaml": 0x28,
-    "storage/ide/ide.yaml": 0x08,
+    "storage/sdhci/sdhci.yaml": 0x28,
+    "eth/genet/genet.yaml": 0x28,
+    "eth/rp1-gem/rp1-gem.yaml": 0x28,
+    "serial/uart/pl011/pl011.yaml": 0x28,
+    "platform/brcmstb-gpio/brcmstb-gpio.yaml": 0x08,
+    "platform/rpi-firmware/rpi-firmware.yaml": 0x08,
     "serial/usb/ehci/ehci.yaml": 0x28,
     "serial/usb/ohci/ohci.yaml": 0x28,
     "serial/usb/uhci/uhci.yaml": 0x28,
@@ -31,6 +38,7 @@ MASKS = {
 }
 TEST_MASKS = {
     "edu/edu-msi.yaml": 0x28,
+    "edu-intx/edu-intx.yaml": 0x28,
     "rocker/rocker-msix.yaml": 0x28,
 }
 

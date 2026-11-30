@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """BCM2711 firmware, receiver model and production interrupt-core tests."""
 import argparse
+import os
 import pathlib
+import platform
 import struct
 import subprocess
 
@@ -84,13 +86,25 @@ def fixture(mode):
                  len(strings), len(data)) + bytes(16) + data + strings
 
 
+def host_defaults():
+    # Windows hosts use the ValiCC install in the home folder and build an
+    # ARM64 MSVC executable. Other hosts use VALI_CLANG, or the standard Vali
+    # compiler install, and build for the host's own Linux ABI.
+    if os.name == 'nt':
+        return str(pathlib.Path.home() / 'ValiCC/bin/clang.exe'), 'aarch64-pc-windows-msvc'
+    return (os.environ.get('VALI_CLANG', '/usr/local/valicc/bin/clang'),
+            platform.machine() + '-linux-gnu')
+
+
 def main():
+    compiler, target = host_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', default=str(pathlib.Path.home() / 'ValiCC/bin/clang.exe'))
-    parser.add_argument('--target', default='aarch64-pc-windows-msvc')
+    parser.add_argument('--compiler', default=compiler)
+    parser.add_argument('--target', default=target)
     parser.add_argument('--asan', action='store_true')
+    parser.add_argument('--output', type=pathlib.Path, default=ROOT / 'build/interrupt-tests/bcm2711-msi')
     args = parser.parse_args()
-    output = ROOT / 'build/interrupt-tests/bcm2711-msi'
+    output = args.output
     output.mkdir(parents=True, exist_ok=True)
     binary = output / 'bcm2711-msi-test.exe'
     command = [args.compiler, '--target=' + args.target, '-std=c11',

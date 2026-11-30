@@ -44,6 +44,28 @@ MFSAdvanceToNextBucket(
     return OS_ENOENT;
 }
 
+// The transfers stay inside the entry's data bucket, so FsSeekInFile never has
+// to walk the bucket map.
+oserr_t
+MFSBucketMapGetLengthAndLink(
+    _In_ FileSystemMFS_t* mfs,
+    _In_ bucket_t         bucket,
+    _In_ MapRecord_t*     link)
+{
+    CHECK(false);
+    return OS_ENOENT;
+}
+
+void
+MFSEntrySetDataRun(
+    _In_ MFSEntry_t* entry,
+    _In_ bucket_t    bucket,
+    _In_ uint32_t    length,
+    _In_ uint64_t    byteBoundary)
+{
+    CHECK(false);
+}
+
 static oserr_t
 __TestStorageTransfer(
     _In_  int           direction,

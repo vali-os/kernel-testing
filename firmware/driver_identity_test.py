@@ -52,13 +52,21 @@ def main():
                 ("retry uncertain spawn", "services/deviced/core/drivers.c", "DISCOVER_SOURCE",
                  "    driver->State = DmDriverState_LOADING;",
                  "    driver->State = DmDriverState_NOTLOADED;"),
+                ("retry failed spawn", "services/deviced/core/drivers.c", "DISCOVER_SOURCE",
+                 "        driver->State = DmDriverState_FAILED;",
+                 "        driver->State = DmDriverState_NOTLOADED;"),
+                ("queue device for failed driver", "services/deviced/core/drivers.c", "DISCOVER_SOURCE",
+                 "    if (selected->State == DmDriverState_FAILED) {",
+                 "    if (0) {"),
             ):
                 original = (ROOT / path).read_text()
                 assert original.count(before) >= 1
                 mutant = output / "mutant.c"
                 mutant.write_text(original.replace(before, after, 1))
-                subprocess.run(flags + [f'-D{macro}="{mutant}"', source, "-lyaml",
-                                        "-o", str(binary)], check=True)
+                # The mutant lives outside its directory, so the headers it
+                # includes with quotes need that directory on the search path.
+                subprocess.run(flags + ["-I" + str((ROOT / path).parent), f'-D{macro}="{mutant}"',
+                                        source, "-lyaml", "-o", str(binary)], check=True)
                 result = subprocess.run([str(binary)], capture_output=True, env=environment, timeout=10)
                 if result.returncode != 1 or b"line " not in result.stdout:
                     raise AssertionError(f"Mutation was not rejected by a check: {name}: {result}")

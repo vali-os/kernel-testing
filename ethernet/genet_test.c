@@ -4,13 +4,30 @@
 #include <string.h>
 #include "../../modules/eth/genet/genet.h"
 
-// Test packets implement only the MAC packet interface, without protocol state.
+// Test packets implement only the MAC packet interface, without protocol
+// state. Slot points at a 64-byte aligned slot of GENET_TEST_SLOT_SIZE bytes,
+// and Bytes at the frame inside it. The device address of a slot byte is its
+// host address, so a test can follow a descriptor back to the slot. Open and
+// the range model the common code's EthernetPacketBeginDma state, and
+// BeginStatus makes the next begin fail.
+#define GENET_TEST_SLOT_SIZE 2048U
 struct EthernetSlot {
-    uint8_t* Bytes;
-    uint32_t Length;
-    bool Receive;
-    bool Pending;
+    uint8_t*                  Slot;
+    uint8_t*                  Bytes;
+    uint32_t                  Length;
+    bool                      Receive;
+    bool                      Pending;
+    bool                      Open;
+    uint32_t                  OpenStart;
+    uint32_t                  OpenLength;
+    oserr_t                   BeginStatus;
+    bool                      HasChecksum;
+    struct EthernetTxChecksum Checksum;
 };
+
+static uint8_t g_slotMemory[8][GENET_TEST_SLOT_SIZE] __attribute__((aligned(64)));
+static struct EthernetRxChecksum g_lastChecksum;
+static oserr_t g_lastStatus;
 
 static unsigned g_receiveDrops[3];
 static uint32_t g_registers[0x10000 / 4];
@@ -206,6 +223,62 @@ EthernetPacketIsReceive(
     return slot->Receive;
 }
 
+uint32_t
+EthernetPacketSpace(
+    _In_ const EthernetSlot_t* slot)
+{
+    return GENET_TEST_SLOT_SIZE - (uint32_t)(slot->Bytes - slot->Slot);
+}
+
+bool
+EthernetPacketTxChecksum(
+    _In_  const EthernetSlot_t*      slot,
+    _Out_ struct EthernetTxChecksum* checksum)
+{
+    *checksum = slot->HasChecksum ? slot->Checksum : (struct EthernetTxChecksum){0};
+    return slot->HasChecksum;
+}
+
+bool
+EthernetPacketHasDma(
+    _In_ const EthernetSlot_t* slot)
+{
+    return slot->Slot != NULL;
+}
+
+oserr_t
+EthernetPacketBeginDma(
+    _In_  EthernetSlot_t* slot,
+    _In_  uint32_t        headroom,
+    _In_  uint32_t        length,
+    _Out_ uint64_t*       addressOut)
+{
+    uint32_t offset = (uint32_t)(slot->Bytes - slot->Slot);
+
+    // The driver must stay within the slot and open one range at a time.
+    assert(slot->Slot && !slot->Open && length && headroom <= offset);
+    assert(offset - headroom + length <= GENET_TEST_SLOT_SIZE);
+    *addressOut = 0;
+    if (slot->BeginStatus != OS_EOK) {
+        return slot->BeginStatus;
+    }
+    slot->Open = true;
+    slot->OpenStart = offset - headroom;
+    slot->OpenLength = length;
+    *addressOut = (uintptr_t)slot->Slot + slot->OpenStart;
+    return OS_EOK;
+}
+
+oserr_t
+EthernetPacketEndDma(
+    _In_ EthernetSlot_t* slot,
+    _In_ uint32_t        completed)
+{
+    assert(slot->Open && completed <= slot->OpenLength);
+    slot->Open = false;
+    return OS_EOK;
+}
+
 void
 EthernetReportReceiveDrop(
     _InOut_ EthernetDevice_t*        device,
@@ -214,6 +287,7 @@ EthernetReportReceiveDrop(
     g_receiveDrops[reason]++;
 }
 
+// Like the common code, completion ends a range the driver left open.
 void
 EthernetComplete(
     _In_ EthernetDevice_t* adapter,
@@ -222,11 +296,70 @@ EthernetComplete(
     _In_ uint32_t length)
 {
     (void)adapter;
-    assert(status == OS_EOK && slot && slot->Pending);
+    assert(slot && slot->Pending);
     slot->Pending = false;
+    slot->Open = false;
     g_completions++;
     g_lastSlot = slot;
     g_lastLength = length;
+    g_lastStatus = status;
+}
+
+void
+EthernetCompleteReceive(
+    _InOut_ EthernetDevice_t*                adapter,
+    _InOut_ EthernetSlot_t*                  slot,
+    _In_    uint32_t                         length,
+    _In_    const struct EthernetRxChecksum* checksum)
+{
+    g_lastChecksum = *checksum;
+    EthernetComplete(adapter, slot, OS_EOK, length);
+}
+
+// Point a test slot at slot memory index, with the frame after the GENET
+// headroom, as netd lays it out.
+static void
+__MakeSlot(
+    _Out_ EthernetSlot_t* slot,
+    _In_  unsigned        index,
+    _In_  bool            receive)
+{
+    *slot = (EthernetSlot_t){
+        .Slot = g_slotMemory[index],
+        .Bytes = g_slotMemory[index] + GENET_RX_PREFIX,
+        .Length = receive ? ETHERNET_FRAME_SIZE : 60,
+        .Receive = receive,
+        .Pending = true
+    };
+}
+
+// Write what the card writes for a good received frame: the status word,
+// the sum in the status block, and the frame after the prefix.
+static void
+__WriteReceived(
+    _In_ uint8_t*       buffer,
+    _In_ const uint8_t* frame,
+    _In_ uint32_t       length,
+    _In_ uint32_t       sum)
+{
+    uint32_t status = ((GENET_RX_PREFIX + length) << GENET_DESCRIPTOR_LENGTH_SHIFT) | GENET_PACKET_FLAGS;
+
+    memset(buffer, 0, GENET_RX_PREFIX);
+    memcpy(buffer, &status, sizeof(status));
+    memcpy(buffer + GENET_STATUS_RX_CHECKSUM, &sum, sizeof(sum));
+    memcpy(buffer + GENET_RX_PREFIX, frame, length);
+}
+
+// Read the buffer address of a descriptor from the register model.
+static uint64_t
+__DescriptorAddress(
+    _In_ uint32_t base,
+    _In_ uint32_t index)
+{
+    uint32_t offset = base + index * GENET_DESCRIPTOR_SIZE;
+
+    return (uint64_t)g_registers[(offset + GENET_DESCRIPTOR_ADDRESS_HIGH) / 4] << 32 |
+           g_registers[(offset + GENET_DESCRIPTOR_ADDRESS_LOW) / 4];
 }
 
 void
@@ -369,14 +502,21 @@ __FirmwareReset(void)
 }
 
 static void
+__StartController(
+    _Out_ GenetController_t* controller);
+
+static void
 __Queues(void)
 {
     GenetController_t controller = {0};
     EthernetSlot_t tx = {0};
+    EthernetSlot_t sum = {0};
     EthernetSlot_t rx = {0};
-    uint8_t frame[1514];
+    EthernetSlot_t next = {0};
+    EthernetSlot_t copy = {0};
+    uint8_t frame[60];
     uint8_t* storage;
-    uint32_t status;
+    uint32_t word;
     unsigned completions;
     struct PhyLink down = {0};
 
@@ -389,68 +529,120 @@ __Queues(void)
     assert(GenetQueuesPrepare(&controller.Adapter) == OS_EOK);
     assert(g_txFlush && g_rxFlush);
     assert(g_registers[GENET_RX_RING / 4 + 7] == 95);
-    assert(g_registers[GENET_RX_RING / 4 + 4] == ((32U << 16) | 2048));
+    assert(g_registers[GENET_RX_RING / 4 + 4] == ((32U << 16) | GENET_RX_BUFFER_SIZE));
     assert(g_registers[GENET_RX_DMA / 4] == 1U << 16);
-    assert(g_registers[(GENET_RX_DESCRIPTORS + 8) / 4] == 1);
-    assert(g_registers[(GENET_RX_DESCRIPTORS + 4) / 4] == 0x23400000);
+    assert(__DescriptorAddress(GENET_RX_DESCRIPTORS, 0) == 0x123400000ULL);
+    assert(__DescriptorAddress(GENET_RX_DESCRIPTORS, 1) == 0x123400000ULL + GENET_STORAGE_STRIDE);
     assert(g_registers[0xe50 / 4] == 0x18000 && g_registers[0xe5c / 4] == 0x200);
+    // Both status blocks are on, and the card sums received frames.
+    assert(g_registers[GENET_TBUF_CTRL / 4] == GENET_TBUF_STATUS_64B);
+    assert(g_registers[GENET_RBUF_CHECK_CTRL / 4] == (GENET_RBUF_CHECK_ENABLE | GENET_RBUF_L3_PARSE_DISABLE));
+
+    // A slot posted before start goes behind descriptor 0. The others keep
+    // their private buffers.
+    __MakeSlot(&rx, 0, true);
+    assert(GenetTransferSubmit(&controller.Adapter, &rx) == OS_EOK);
+    assert(controller.Queues.Receive.PostedSlots.Count == 1 && !rx.Open);
     assert(GenetQueuesStart(&controller.Adapter) == OS_EOK);
     assert((g_registers[GENET_COMMAND / 4] & 15) == 11);
     assert(g_registers[0x8c / 4] & 0x10);
+    assert(rx.Open && rx.OpenStart == 0 && rx.OpenLength == GENET_RX_BUFFER_SIZE);
+    assert(__DescriptorAddress(GENET_RX_DESCRIPTORS, 0) == (uintptr_t)rx.Slot);
+    assert(__DescriptorAddress(GENET_RX_DESCRIPTORS, 1) == 0x123400000ULL + GENET_STORAGE_STRIDE);
+    assert(controller.Queues.Receive.Loaded[0] == &rx && !controller.Queues.Receive.Loaded[1]);
+    assert(!controller.Queues.Receive.PostedSlots.Count);
 
+    // A short frame is padded within its slot, and the status block in front
+    // of it is cleared. The card reads both straight from the slot. The
+    // producer index wraps from 65535 to zero.
     memset(frame, 0xab, sizeof(frame));
     memcpy(frame, controller.Mac, 6);
-    tx.Bytes = frame;
+    __MakeSlot(&tx, 1, false);
+    memset(tx.Slot, 0xee, GENET_TEST_SLOT_SIZE);
+    memcpy(tx.Bytes, frame, 42);
     tx.Length = 42;
-    tx.Pending = true;
     controller.Queues.Transmit.Producer = 65535;
     controller.Queues.Transmit.Consumer = 65535;
     g_registers[(GENET_TX_RING + 8) / 4] = 65535;
     assert(GenetTransferSubmit(&controller.Adapter, &tx) == OS_EOK);
     assert(controller.Queues.Transmit.Producer == 0);
     assert(g_registers[(GENET_TX_RING + 12) / 4] == 0);
-    storage = controller.Queues.Storage.Data + (32 + 31) * 2048;
-    assert(!memcmp(storage, frame, 42));
-    for (unsigned i = 42; i < 60; i++) {
-        assert(storage[i] == 0);
-    }
+    assert(tx.Open && tx.OpenStart == GENET_RX_PREFIX - GENET_TX_STATUS_SIZE);
+    assert(tx.OpenLength == GENET_TX_STATUS_SIZE + 60);
+    assert(__DescriptorAddress(GENET_TX_DESCRIPTORS, 31) == (uintptr_t)tx.Bytes - GENET_TX_STATUS_SIZE);
     assert(g_registers[(GENET_TX_DESCRIPTORS + 31 * 12) / 4] ==
-        ((60U << 16) | 0x6000 | (63U << 7) | 0x40));
+        (((60U + GENET_TX_STATUS_SIZE) << 16) | 0x6000 | (63U << 7) | 0x40));
+    for (unsigned i = 0; i < GENET_TX_STATUS_SIZE; i++) {
+        assert(tx.Bytes[(int)i - (int)GENET_TX_STATUS_SIZE] == 0);
+    }
+    assert(!memcmp(tx.Bytes, frame, 42));
+    for (unsigned i = 42; i < 60; i++) {
+        assert(tx.Bytes[i] == 0);
+    }
+    assert(tx.Bytes[60] == 0xee && tx.Slot[0] == 0xee);
     g_registers[(GENET_TX_RING + 8) / 4] = 0;
     GenetTransferPoll(&controller.Adapter);
-    assert(g_completions == 1 && g_lastSlot == &tx && g_lastLength == 42);
+    assert(g_completions == 1 && g_lastSlot == &tx && g_lastLength == 42 && !tx.Open);
 
-    rx.Bytes = frame + 3;
-    rx.Length = sizeof(frame) - 3;
-    rx.Receive = true;
-    rx.Pending = true;
-    assert(GenetTransferSubmit(&controller.Adapter, &rx) == OS_EOK);
-    controller.Queues.Receive.DmaConsumer = 65535;
-    storage = controller.Queues.Storage.Data + 31 * 2048;
-    status = ((66U + 60U) << 16) | 0x6000;
-    memcpy(storage, &status, 4);
-    memcpy(storage + 66, frame, 60);
-    memset(frame, 0, sizeof(frame));
-    g_registers[(GENET_RX_RING + 8) / 4] = 0;
+    // A checksum request fills the checksum word of the status block and
+    // sets the checksum bit of the descriptor.
+    __MakeSlot(&sum, 2, false);
+    memcpy(sum.Bytes, frame, sizeof(frame));
+    sum.Length = 60;
+    sum.HasChecksum = true;
+    sum.Checksum = (struct EthernetTxChecksum){ .Start = 34, .Offset = 6, .Udp = true };
+    assert(GenetTransferSubmit(&controller.Adapter, &sum) == OS_EOK);
+    memcpy(&word, sum.Bytes - GENET_TX_STATUS_SIZE + GENET_STATUS_TX_CHECKSUM, sizeof(word));
+    assert(word == ((34U << 16) | 40U | GENET_TX_CHECKSUM_UDP | GENET_TX_CHECKSUM_VALID));
+    assert(g_registers[(GENET_TX_DESCRIPTORS + 0 * 12) / 4] & GENET_TX_DO_CHECKSUM);
+    g_registers[(GENET_TX_RING + 8) / 4] = 1;
     GenetTransferPoll(&controller.Adapter);
-    assert(g_completions == 2 && g_lastSlot == &rx && g_lastLength == 60);
-    assert(!memcmp(frame + 3, controller.Mac, 6));
-    assert(frame[3 + 59] == 0xab && frame[3 + 60] == 0);
-    assert(controller.Queues.Receive.DmaConsumer == 0);
+    assert(g_completions == 2 && g_lastSlot == &sum && !sum.Open);
 
-    // Malformed hardware lengths never escape the private receive buffer.
-    rx.Pending = true;
-    assert(GenetTransferSubmit(&controller.Adapter, &rx) == OS_EOK);
-    storage = controller.Queues.Storage.Data;
-    status = (4095U << 16) | 0x6000;
-    memcpy(storage, &status, 4);
+    // The card writes a frame straight into the slot behind descriptor 0.
+    // The slot completes with the sum from the status block, and the
+    // descriptor takes the next waiting slot.
+    __MakeSlot(&next, 3, true);
+    assert(GenetTransferSubmit(&controller.Adapter, &next) == OS_EOK);
+    __WriteReceived(rx.Slot, frame, 60, 0x1234);
     g_registers[(GENET_RX_RING + 8) / 4] = 1;
     GenetTransferPoll(&controller.Adapter);
-    assert(g_completions == 2 && g_receiveDrops[EthernetReceiveError] == 1);
+    assert(g_completions == 3 && g_lastSlot == &rx && g_lastLength == 60 && !rx.Open);
+    assert(!memcmp(rx.Bytes, frame, 60));
+    assert(g_lastChecksum.Flags == CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE);
+    assert(g_lastChecksum.Sum == 0x1234);
+    assert(controller.Queues.Receive.Loaded[0] == &next && next.Open);
+    assert(__DescriptorAddress(GENET_RX_DESCRIPTORS, 0) == (uintptr_t)next.Slot);
     assert(controller.Queues.Receive.DmaConsumer == 1);
-    assert(controller.Queues.Receive.PostedSlots.Head == 1);
-    assert(controller.Queues.Receive.PostedSlots.Count == 1);
-    assert(controller.Queues.Receive.PostedSlots.Slots[1] == &rx && rx.Pending);
+
+    // A frame in a private buffer is dropped while no slot waits, then
+    // copied into a slot once one does. A zero sum reports nothing.
+    storage = controller.Queues.Storage.Data + 1 * GENET_STORAGE_STRIDE;
+    __WriteReceived(storage, frame, 60, 0);
+    g_registers[(GENET_RX_RING + 8) / 4] = 2;
+    GenetTransferPoll(&controller.Adapter);
+    assert(g_completions == 3 && g_receiveDrops[EthernetReceiveNoBuffer] == 1);
+    __MakeSlot(&copy, 4, true);
+    assert(GenetTransferSubmit(&controller.Adapter, &copy) == OS_EOK);
+    storage = controller.Queues.Storage.Data + 2 * GENET_STORAGE_STRIDE;
+    __WriteReceived(storage, frame, 60, 0);
+    g_registers[(GENET_RX_RING + 8) / 4] = 3;
+    GenetTransferPoll(&controller.Adapter);
+    assert(g_completions == 4 && g_lastSlot == &copy && g_lastLength == 60 && !copy.Open);
+    assert(!memcmp(copy.Bytes, frame, 60) && !g_lastChecksum.Flags);
+    assert(!controller.Queues.Receive.Loaded[1] && !controller.Queues.Receive.Loaded[2]);
+
+    // A malformed length in a slot is dropped, and the slot is given to the
+    // card again behind the same descriptor. It never completes.
+    word = (4095U << 16) | 0x6000;
+    memcpy(next.Slot, &word, sizeof(word));
+    controller.Queues.Receive.DmaConsumer = 32;
+    g_registers[(GENET_RX_RING + 8) / 4] = 33;
+    GenetTransferPoll(&controller.Adapter);
+    assert(g_completions == 4 && g_receiveDrops[EthernetReceiveError] == 1);
+    assert(next.Pending && next.Open && controller.Queues.Receive.Loaded[0] == &next);
+    assert(controller.Queues.Receive.DmaConsumer == 33);
+
     // A down link clears only the RGMII link bit. MAC traffic stays on while
     // the queues run.
     assert(GenetLinkApply(&controller, &down) == OS_EOK);
@@ -458,36 +650,80 @@ __Queues(void)
     assert(!(g_registers[0x8c / 4] & 0x10));
 
     // Failed producer publication must keep the TX accepted until stop.
-    tx.Pending = true;
+    __MakeSlot(&tx, 1, false);
+    memcpy(tx.Bytes, frame, sizeof(frame));
+    tx.Length = 60;
     g_failOffset = GENET_TX_RING + 12;
     assert(GenetTransferSubmit(&controller.Adapter, &tx) == OS_EINPROGRESS);
     g_failOffset = 0;
     g_stopFails = 1;
     completions = g_completions;
     assert(GenetQueuesStop(&controller.Adapter) == OS_ETIMEOUT);
-    assert(controller.Queues.Transmit.Slots[0] == &tx && controller.Queues.DmaState == GENET_DMA_STATE_MAY_BE_RUNNING);
-    assert(controller.Queues.Receive.DmaConsumer == 1);
-    assert(controller.Queues.Receive.PostedSlots.Head == 1);
-    assert(controller.Queues.Receive.PostedSlots.Count == 1);
-    assert(controller.Queues.Receive.PostedSlots.Slots[1] == &rx);
+    assert(controller.Queues.Transmit.Slots[1] == &tx && controller.Queues.DmaState == GENET_DMA_STATE_MAY_BE_RUNNING);
+    assert(controller.Queues.Receive.DmaConsumer == 33);
+    assert(controller.Queues.Receive.Loaded[0] == &next);
     assert(g_completions == completions);
     g_stopFails = 0;
     assert(GenetQueuesStop(&controller.Adapter) == OS_EOK);
-    assert(controller.Queues.DmaState == GENET_DMA_STATE_STOPPED && controller.Queues.Transmit.Slots[0] == NULL);
+    assert(controller.Queues.DmaState == GENET_DMA_STATE_STOPPED && controller.Queues.Transmit.Slots[1] == NULL);
     assert(controller.Queues.Receive.DmaConsumer == 0);
-    assert(controller.Queues.Receive.PostedSlots.Head == 0);
+    assert(controller.Queues.Receive.Loaded[0] == NULL);
     assert(controller.Queues.Receive.PostedSlots.Count == 0);
-    assert(controller.Queues.Receive.PostedSlots.Slots[1] == NULL);
     assert(GenetQueuesPrepare(&controller.Adapter) == OS_EOK);
     assert(g_txFlush == 2 && g_rxFlush == 2);
     assert(g_faults == 0);
 #ifdef VALI_ETHERNET_DIAGNOSTICS
-    assert(controller.Diagnostics.Packets[GENET_EVENT_TX_QUEUED] == 1);
-    assert(controller.Diagnostics.Packets[GENET_EVENT_TX_COMPLETED] == 1);
-    assert(controller.Diagnostics.Packets[GENET_EVENT_RX_RECEIVED] == 1);
-    assert(controller.Diagnostics.Packets[GENET_EVENT_RX_DELIVERED] == 1);
+    assert(controller.Diagnostics.Packets[GENET_EVENT_TX_QUEUED] == 2);
+    assert(controller.Diagnostics.Packets[GENET_EVENT_TX_COMPLETED] == 2);
+    assert(controller.Diagnostics.Packets[GENET_EVENT_RX_RECEIVED] == 3);
+    assert(controller.Diagnostics.Packets[GENET_EVENT_RX_DELIVERED] == 2);
     assert(controller.Diagnostics.Packets[GENET_EVENT_RX_ERROR] == 1);
 #endif
+    free(controller.Queues.Storage.Data);
+}
+
+// Slots the card cannot use are refused at submit. A slot that the card
+// cannot be given when its descriptor is loaded is failed back to the client,
+// and the descriptor keeps its private buffer.
+static void
+__SlotRejections(void)
+{
+    static GenetController_t controller;
+    EthernetSlot_t           slot = {0};
+    unsigned                 completions;
+    uint32_t                 word;
+
+    __StartController(&controller);
+    __MakeSlot(&slot, 0, true);
+    slot.Bytes += 2;
+    assert(GenetTransferSubmit(&controller.Adapter, &slot) == OS_EINVALPARAMS);
+    __MakeSlot(&slot, 0, true);
+    slot.Slot = NULL;
+    assert(GenetTransferSubmit(&controller.Adapter, &slot) == OS_EINVALPARAMS);
+    __MakeSlot(&slot, 0, false);
+    slot.Bytes = slot.Slot + GENET_TEST_SLOT_SIZE - 40;
+    slot.Length = 20;
+    assert(GenetTransferSubmit(&controller.Adapter, &slot) == OS_EINVALPARAMS);
+    __MakeSlot(&slot, 0, false);
+    slot.Length = 60;
+    slot.BeginStatus = OS_EBUSY;
+    assert(GenetTransferSubmit(&controller.Adapter, &slot) == OS_EBUSY);
+    assert(controller.Queues.Transmit.Producer == 0);
+
+    // The slot is queued while the card runs, and is failed when the
+    // descriptor it was meant for comes free.
+    __MakeSlot(&slot, 0, true);
+    slot.BeginStatus = OS_EBUSY;
+    assert(GenetTransferSubmit(&controller.Adapter, &slot) == OS_EOK);
+    completions = g_completions;
+    word = (4095U << 16) | 0x6000;
+    memcpy(controller.Queues.Storage.Data, &word, sizeof(word));
+    g_registers[(GENET_RX_RING + 8) / 4] = 1;
+    GenetTransferPoll(&controller.Adapter);
+    assert(g_completions == completions + 1 && g_lastSlot == &slot && g_lastStatus == OS_EBUSY);
+    assert(!controller.Queues.Receive.Loaded[0]);
+    assert(__DescriptorAddress(GENET_RX_DESCRIPTORS, 0) == 0x123400000ULL);
+    assert(GenetQueuesStop(&controller.Adapter) == OS_EOK);
     free(controller.Queues.Storage.Data);
 }
 
@@ -755,7 +991,8 @@ __QueueTransmit(
 {
     memset(frame, 0xab, 60);
     memcpy(frame, controller->Mac, 6);
-    *slot = (EthernetSlot_t){ .Bytes = frame, .Length = 60, .Pending = true };
+    __MakeSlot(slot, 7, false);
+    memcpy(slot->Bytes, frame, 60);
     assert(GenetTransferSubmit(&controller->Adapter, slot) == OS_EOK);
 }
 
@@ -793,6 +1030,7 @@ __StopOrder(void)
     assert(g_writes[5].Offset == GENET_COMMAND && g_writes[5].Value == GENET_COMMAND_PAUSE_IGNORE);
     assert(controller.Queues.DmaState == GENET_DMA_STATE_STOPPED);
     assert(controller.Queues.Transmit.Slots[0] == NULL);
+    free(controller.Queues.Storage.Data);
 
     // A TX engine that never stops keeps the transmitter on, so a retry can
     // still drain it. The queue state stays as it was.
@@ -976,7 +1214,6 @@ __RingIndexBase(void)
     EthernetSlot_t      tx;
     EthernetSlot_t      rx = {0};
     uint8_t             frame[60];
-    uint8_t             received[1514];
     uint8_t*            storage;
     uint32_t            status;
     unsigned            faults = g_faults;
@@ -1020,7 +1257,7 @@ __RingIndexBase(void)
     }
 
     // Received frames start at descriptor 0 too. Old drops are not reported.
-    rx = (EthernetSlot_t){ .Bytes = received, .Length = sizeof(received), .Receive = true, .Pending = true };
+    __MakeSlot(&rx, 6, true);
     assert(GenetTransferSubmit(&controller.Adapter, &rx) == OS_EOK);
     storage = controller.Queues.Storage.Data;
     status = ((GENET_RX_PREFIX + 60U) << GENET_DESCRIPTOR_LENGTH_SHIFT) | GENET_PACKET_FLAGS;
@@ -1235,6 +1472,7 @@ main(void)
     __WrapperReset();
     __RegisterList();
     __Queues();
+    __SlotRejections();
     __InterruptMasking();
     __Thresholds();
     __ReceiveDiscards();

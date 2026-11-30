@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = {
     "types": ["netaddr"],
     "util": ["slot", "indexlist", "ring", "timer", "scheduler"],
-    "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum"],
+    "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum", "frame"],
     "tables": ["interface", "route", "address"],
     "output": ["neighbor", "output", "output-attempt", "output-select"],
     "operations": ["engine", "operation", "endpoint", "passes"],
@@ -32,7 +32,7 @@ LINK_SOURCES = ["services/netd/stack/link/ethernet.c"]
 # The bridge and the stack worker. Each is split over several files that share
 # a private header (bridge/bridge-private.h, core/core-private.h), so the files of
 # both are always linked together.
-BRIDGE_FILES = ["bridge", "ports", "rx", "tx", "egress", "tx-results"]
+BRIDGE_FILES = ["bridge", "ports", "rx", "tx", "tx-results"]
 WORKER_FILES = ["core", "pass", "ingress", "lifecycle", "command-handlers", "modules"]
 BRIDGE_SOURCES = ([f"services/netd/stack/bridge/{name}.c" for name in BRIDGE_FILES] +
                   [f"services/netd/stack/core/{name}.c" for name in WORKER_FILES])
@@ -62,6 +62,7 @@ TESTS = {
     "stack_lifecycle_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES,
     "packet_test": BASE_SOURCES,
     "cursor_checksum_test": BASE_SOURCES,
+    "frame_test": BASE_SOURCES,
     "ethernet_test": BASE_SOURCES + LINK_SOURCES,
     "neighbor_test": NEIGHBOR_SOURCES,
     "interface_route_test": BASE_SOURCES,

@@ -943,8 +943,10 @@ TestRefusedRequestsKeepThePayload(void)
     rig.Fake.BuildStatus = OS_EOOM;
     CHECK_STATUS(OS_EOOM, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     rig.Fake.BuildStatus = OS_EOK;
-    rig.Fake.TransmitStatus = OS_ENOTCONNECTED;
-    CHECK_STATUS(OS_ENOTCONNECTED, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    // An error of the bridge that does not say the frame never left ends the
+    // request. TestTransmitRefusalChoosesAgain covers the statuses that do.
+    rig.Fake.TransmitStatus = OS_EUNKNOWN;
+    CHECK_STATUS(OS_EUNKNOWN, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     rig.Fake.TransmitStatus = OS_EOK;
     CHECK(rig.Fake.Sent == 1 && NetPacketRefIsValid(&payload));
     NetOutputGetStats(rig.Output, &stats);
@@ -1226,6 +1228,71 @@ TestCapacityWait(void)
 // A frame is only bound to an adapter when the bridge takes it. A result that
 // says it never left voids that, and the request chooses again. A final result
 // is never answered with a second frame.
+// The bridge refuses a frame at once when its binding is gone (OS_ENOENT) or
+// cannot send (OS_ENOTCONNECTED). The frame never left, so the request is not
+// ended. It chooses again, a bounded number of times, and its payload stays
+// with the engine meanwhile.
+static void
+TestTransmitRefusalChoosesAgain(void)
+{
+    Rig_t              rig;
+    NetInterfaceRef_t  eth;
+    NetOutputRequest_t request;
+    NetPacketRef_t     payload;
+    NetOutputStats_t   stats;
+
+    NewRig(&rig, 4, 4096, 4);
+    OneInterface(&rig, &eth);
+    request = Request(&rig, V4(10, 0, 0, 9), 1);
+
+    // The first attempt is refused. The request is accepted all the same and
+    // waits to choose again. When the bridge takes the frame, it is sent.
+    rig.Fake.TransmitStatus = OS_ENOENT;
+    payload = MakePayload(&rig, 100);
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(!NetPacketRefIsValid(&payload) && rig.Fake.Sent == 0 && rig.Fake.TransmitCalls == 1);
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.Accepted == 1 && stats.FramesRefused == 1 && stats.Committed == 0 && stats.LiveRequests == 1);
+    rig.Fake.TransmitStatus = OS_EOK;
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 1 && rig.Fake.TransmitCalls == 2 && rig.Fake.Completions == 0);
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.Committed == 1 && stats.Reselections == 1 && stats.CommitsVoided == 0);
+    FinishSent(&rig, 0, OS_EOK);
+    CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedStatus[0] == OS_EOK);
+
+    // A bridge that keeps refusing ends the request once its two
+    // reselections are used up. The request then ends with the status of the
+    // last refusal, and everything it was charged is given back.
+    rig.Fake.TransmitStatus = OS_ENOTCONNECTED;
+    rig.Fake.TransmitCalls = 0;
+    request.Cookie = 2;
+    payload = MakePayload(&rig, 100);
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    Run(&rig);
+    CHECK(rig.Fake.TransmitCalls == 3 && rig.Fake.Sent == 1);
+    CHECK(rig.Fake.Completions == 2 && rig.Fake.CompletedCookie[1] == 2);
+    CHECK(rig.Fake.CompletedStatus[1] == OS_ENOTCONNECTED);
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.FramesRefused == 3 && stats.LiveRequests == 0 && stats.LiveBytes == 0);
+    rig.Fake.TransmitStatus = OS_EOK;
+
+    // A refusal and a voided commit share the reselections of a request.
+    request.Cookie = 3;
+    rig.Fake.TransmitStatus = OS_ENOENT;
+    payload = MakePayload(&rig, 100);
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    rig.Fake.TransmitStatus = OS_EOK;
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 2);
+    FinishSent(&rig, 1, OS_ENOENT);
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 3 && rig.Fake.Completions == 2);
+    FinishSent(&rig, 2, OS_ENOENT);
+    CHECK(rig.Fake.Completions == 3 && rig.Fake.CompletedStatus[2] == OS_ENOENT);
+    FreeRig(&rig);
+}
+
 static void
 TestCommitAndVoid(void)
 {
@@ -2339,6 +2406,7 @@ main(void)
     TestNeighborWait();
     TestReselectionAfterChanges();
     TestCapacityWait();
+    TestTransmitRefusalChoosesAgain();
     TestCommitAndVoid();
     TestCharges();
     TestCompletionMaySubmit();

@@ -129,12 +129,27 @@ __FixtureRp1Bus(const struct FdtPciHost* host, const struct PciBar* bars, struct
     return status == OS_EOK ? Rp1BusCreate(host, bars, bus) : status;
 }
 
+// The RAM an RP1 child can reach as firmware describes it: the DMA windows
+// of the PCI host, then RP1's own dma-ranges applied to them.
+static oserr_t
+__DescribedRp1Dma(const struct FdtPciHost* host, uint32_t node, FdtDmaMap_t* map)
+{
+    FdtDmaMap_t parent;
+    oserr_t     status;
+
+    status = FdtPciDmaMap(host, &parent);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return FdtComposeRp1Dma(host, node, &parent, map);
+}
+
 static oserr_t
 __FixtureRp1Dma(const struct FdtPciHost* host, uint32_t node, FdtDmaMap_t* map)
 {
     oserr_t status = __RefreshFixture(host->Tree);
 
-    return status == OS_EOK ? FdtResolveRp1Dma(host, node, map) : status;
+    return status == OS_EOK ? __DescribedRp1Dma(host, node, map) : status;
 }
 
 static oserr_t

@@ -205,6 +205,8 @@ FutexWaitAsync(
     return OS_ENOTSUPPORTED;
 }
 
+#endif
+
 // No test creates an asynchronous queue, so MarkHandle never signals one.
 oserr_t
 AsyncQueueSignal(
@@ -213,8 +215,6 @@ AsyncQueueSignal(
     (void)handle;
     abort();
 }
-
-#endif
 
 static oserr_t
 __CopyProviderUser(

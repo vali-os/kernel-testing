@@ -51,6 +51,15 @@ static usb_endpoint_descriptor_t      g_endpoints[2];
 static usb_device_interface_setting_t g_setting;
 static usb_device_interface_t         g_interface;
 
+// Vali's errno.h reads errno through __errno(). __GrachtAwaitCompleted reads
+// it when a request cannot be abandoned.
+int*
+__errno(void)
+{
+    static int error;
+    return &error;
+}
+
 void
 spinlock_init(
     _In_ spinlock_t* lock)

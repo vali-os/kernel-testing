@@ -30,24 +30,24 @@ main(void)
         }
         atomic_store(&g_expected, sequence);
         atomic_store(&g_received, 0);
-        __Receive(42, 0, INSTANCE, frame, length - 1);
+        __Receive(NULL, 42, 0, INSTANCE, frame, length - 1);
         assert(atomic_load(&g_received) == 0);
-        __Receive(41, 0, INSTANCE, frame, length);
+        __Receive(NULL, 41, 0, INSTANCE, frame, length);
         assert(atomic_load(&g_received) == 0);
         frame[length - 1] ^= 1;
-        __Receive(42, 0, INSTANCE, frame, length);
+        __Receive(NULL, 42, 0, INSTANCE, frame, length);
         assert(atomic_load(&g_received) == 0);
         frame[length - 1] ^= 1;
         frame[22] = 1;
-        __Receive(42, 0, INSTANCE, frame, length);
+        __Receive(NULL, 42, 0, INSTANCE, frame, length);
         assert(atomic_load(&g_received) == 0);
         frame[22] = 2;
-        __Receive(42, 0, INSTANCE, frame, length);
+        __Receive(NULL, 42, 0, INSTANCE, frame, length);
         assert(atomic_load(&g_received) == sequence);
     }
-    __Transmitted(42, 0, INSTANCE, 2, OS_ETIMEOUT);
+    __Transmitted(NULL, 42, 0, INSTANCE, 2, OS_ETIMEOUT);
     assert(atomic_load(&g_completed) == 0);
-    __Transmitted(42, 0, INSTANCE, 2, OS_EOK);
+    __Transmitted(NULL, 42, 0, INSTANCE, 2, OS_EOK);
     assert(atomic_load(&g_completed) == 2);
     puts("Ethernet hardware reply validation tests passed");
     return 0;

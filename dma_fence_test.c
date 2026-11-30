@@ -195,6 +195,19 @@ oserr_t FutexWakeOperation(atomic_int* a, int b, atomic_int* c, int d, int e, in
 { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; assert(0); return OS_ENOTSUPPORTED; }
 oserr_t UserEventCreate(unsigned int initial, unsigned int flags, uuid_t* out, atomic_int** address)
 { (void)initial; (void)flags; (void)out; (void)address; assert(0); return OS_ENOTSUPPORTED; }
+// The async queue syscalls in the same object are not used by fences either.
+oserr_t AsyncQueueCreate(uuid_t shmHandle, uuid_t* handleOut)
+{ (void)shmHandle; (void)handleOut; assert(0); return OS_ENOTSUPPORTED; }
+oserr_t AsyncQueueWait(uuid_t handle, int expectedSequence, OSTimestamp_t* deadline)
+{ (void)handle; (void)expectedSequence; (void)deadline; assert(0); return OS_ENOTSUPPORTED; }
+oserr_t AsyncQueueCancel(uuid_t handle, uint64_t cookie)
+{ (void)handle; (void)cookie; assert(0); return OS_ENOTSUPPORTED; }
+oserr_t MemorySpaceCopyFromUser(void* kernelBuffer, const void* userBuffer, size_t length)
+{ (void)kernelBuffer; (void)userBuffer; (void)length; assert(0); return OS_ENOTSUPPORTED; }
+oserr_t MemorySpaceCopyToUser(void* userBuffer, const void* kernelBuffer, size_t length)
+{ (void)userBuffer; (void)kernelBuffer; (void)length; assert(0); return OS_ENOTSUPPORTED; }
+oserr_t DestroyHandle(uuid_t handle)
+{ (void)handle; assert(0); return OS_ENOTSUPPORTED; }
 oserr_t ScFutexWait(OSAsyncContext_t*, OSFutexParameters_t*);
 oserr_t ScFutexWake(OSFutexParameters_t*);
 SCTYPE

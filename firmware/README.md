@@ -57,7 +57,7 @@ runs in reverse order. Owner callbacks run under the platform lock, may not
 re-enter platform APIs, and must implement their hardware's shared-user rules.
 Failed acquisition unwinds earlier tokens; failed release preserves that token
 and its prerequisites for retry. Unknown owners return unsupported before any
-acquisition. `PlatformDependencyRegister` is a trusted service integration API,
+acquisition. `DmDependencyRegister` is a trusted service integration API,
 not an unprivileged claim of arbitrary firmware nodes.
 
 Dependency-free devices and validated ungated fixed clocks need no additional

@@ -41,13 +41,19 @@ def main():
         subprocess.run([str(binary)], check=True, env=environment, timeout=10)
         if args.mutation_check:
             original = source.read_text()
-            create = "committedSize = contextType == THREADING_CONTEXT_LEVEL0 ? contextSize : PAGE_SIZE;"
-            fork = "committedSize = contextType == THREADING_CONTEXT_LEVEL0\n        ? contextSize : stackUsage + sizeof(Context_t);"
+            # ArchThreadContextCreate commits the full kernel stack and one user page.
+            create = ("    if (contextType == THREADING_CONTEXT_LEVEL0) {\n"
+                      "        committedSize = contextSize;\n"
+                      "    }\n")
+            # ArchThreadContextFork commits the full kernel stack, but only the copied user frames.
+            fork = ("        committedSize = contextSize;\n"
+                    "    } else {\n")
             array = "kmalloc((contextComittedSize / PAGE_SIZE) * sizeof(paddr_t))"
             assert all(original.count(text) == 1 for text in (create, fork, array))
             mutations = {
-                "one-page-kernel-stack": original.replace(create, "committedSize = PAGE_SIZE;"),
-                "copied-frames-only": original.replace(fork, "committedSize = stackUsage + sizeof(Context_t);"),
+                "one-page-kernel-stack": original.replace(create, ""),
+                "copied-frames-only": original.replace(
+                    fork, "        committedSize = stackUsage + sizeof(Context_t);\n    } else {\n"),
                 "one-address-output": original.replace(array, "kmalloc(sizeof(paddr_t))"),
                 "kernel-selection-inverted": original.replace(create, create.replace("==", "!=")),
             }

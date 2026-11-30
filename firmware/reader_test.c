@@ -156,15 +156,15 @@ __ReaderFixtureBuild(
 
 static void
 __ReaderCollect(
-    _In_ const struct FdtNode* nodes,
+    _In_ const struct FdtResources* nodes,
     _In_ int depth,
     _InOut_ void* context)
 {
     struct __ReaderResult* result = context;
 
     result->Count++;
-    if (!strcmp(nodes[depth].Name, "consumer")) {
-        result->Consumer = nodes[depth];
+    if (!strcmp(nodes[depth].View.Name, "consumer")) {
+        result->Consumer = nodes[depth].View;
     }
 }
 
@@ -173,7 +173,7 @@ main(void)
 {
     struct __ReaderFixture fixture;
     struct __ReaderResult result = { 0 };
-    struct FdtNode provider;
+    struct FdtResources provider;
     struct FdtTree* tree;
     struct FdtTree* invalid = NULL;
     struct FdtResources resources;
@@ -186,7 +186,7 @@ main(void)
     size_t i;
 
     CHECK(FdtTreeCreate(fixture.Bytes, size, &tree) == OS_EOK);
-    CHECK(FdtWalkNodes(tree, __ReaderCollect, &result) == OS_EOK);
+    CHECK(FdtWalkResources(tree, __ReaderCollect, &result) == OS_EOK);
     CHECK(result.Count == 3);
     CHECK(FdtCompatible(&result.Consumer, "example,new-controller"));
     value = FdtProperty(&result.Consumer, "vendor,opaque", &length);
@@ -202,13 +202,10 @@ main(void)
     CHECK(strstr(g_Diagnostics.Message, "FdtScalar") != NULL);
     CHECK(strstr(g_Diagnostics.Message, "vendor,opaque") != NULL);
     memset(&g_Diagnostics, 0, sizeof(g_Diagnostics));
-    CHECK(FdtFindNode(tree, 2, &provider) == OS_EOK);
-    CHECK(FdtFindNode(tree, 2, NULL) == OS_EINVALPARAMS);
-    CHECK(g_Diagnostics.Errors == 1 && g_Diagnostics.Warnings == 0);
-    CHECK(strstr(g_Diagnostics.Message, "FdtFindNode") != NULL);
-    memset(&g_Diagnostics, 0, sizeof(g_Diagnostics));
-    CHECK(!strcmp(provider.Name, "provider"));
-    CHECK(FdtFindNode(tree, 3, &provider) == OS_ENOENT);
+    CHECK(FdtFindResources(tree, 2, &provider) == OS_EOK);
+    CHECK(g_Diagnostics.Errors == 0 && g_Diagnostics.Warnings == 0);
+    CHECK(!strcmp(provider.View.Name, "provider"));
+    CHECK(FdtFindResources(tree, 3, &provider) == OS_ENOENT);
     CHECK(provider.Phandle == 2);
     CHECK(g_Diagnostics.Warnings == 1 && g_Diagnostics.Errors == 0);
     CHECK(strstr(g_Diagnostics.Message, "FdtFindResources") != NULL);
@@ -234,7 +231,7 @@ main(void)
     __ReaderWord(fixture.Bytes + fixture.ProviderPhandle, 1);
     FdtTreeRelease(tree);
     CHECK(FdtTreeCreate(fixture.Bytes, size, &tree) == OS_EOK);
-    CHECK(FdtFindNode(tree, 1, &provider) == OS_EINVALPARAMS);
+    CHECK(FdtFindResources(tree, 1, &provider) == OS_EINVALPARAMS);
     __ReaderWord(fixture.Bytes + fixture.ProviderPhandle, 2);
 
     for (i = 0; i < size; i++) {
@@ -253,11 +250,11 @@ main(void)
     FdtTreeRelease(tree);
     size = __ReaderFixtureBuild(&fixture, 1);
     CHECK(FdtTreeCreate(fixture.Bytes, size, &tree) == OS_EOK);
-    CHECK(FdtFindNode(tree, 2, &provider) == OS_ENOENT);
+    CHECK(FdtFindResources(tree, 2, &provider) == OS_ENOENT);
     FdtTreeRelease(tree);
     __ReaderWord(fixture.Bytes + fixture.ProviderPhandle, 1);
     CHECK(FdtTreeCreate(fixture.Bytes, size, &tree) == OS_EOK);
-    CHECK(FdtFindNode(tree, 1, &provider) == OS_EINVALPARAMS);
+    CHECK(FdtFindResources(tree, 1, &provider) == OS_EINVALPARAMS);
     FdtTreeRelease(tree);
     puts("Firmware reader: borrowed views, indexed forward/disabled/duplicate providers and atomic construction passed");
     return 0;

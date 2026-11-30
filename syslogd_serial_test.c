@@ -21,6 +21,9 @@
  * - The job runs on the test thread. Time only passes in the fake condition
  *   wait and the fake sleep. That is where a case delivers what would arrive
  *   from outside: a new port, a removed port or transmit_ready.
+ * - Each read of the fake kernel log follows a script. A read past the script
+ *   finds no new messages and repeats the console state of the last scripted
+ *   read.
  * - The fake lock checks that the lock is never taken twice, and the fake
  *   log checks that nothing is logged while the lock is held.
  */
@@ -59,14 +62,23 @@
 #define SERIAL_ID     ((uint8_t)(SERVICE_CTT_SERIAL_ID & 0xFF))
 
 #define MAX_READS 16
+#define MAX_ACKS  8
+#define MAX_SLEEPS 8
 #define WIRE_SIZE 8192
 
+// Ports deviced reports when it is asked for them. Port B is reported first.
+#define REPORT_PORT_A 0x1
+#define REPORT_PORT_B 0x2
+
 // One scripted answer of OSKernelLogRead. Data is 8 byte aligned like the
-// kernel's read buffer, because the records in it hold 64 bit fields.
+// kernel's read buffer, because the records in it hold 64 bit fields. The
+// zeroed reply says OSLOGCONSOLE_NONE.
 struct __ReadReply {
     _Alignas(8) uint8_t Data[1024];
     uint32_t            Length;
-    uint32_t            Flags;
+    uint32_t            ConsoleState;
+    uint32_t            ConsoleDevice;
+    uint64_t            ConsoleSequence;
     uint64_t            NextSequence;
     uint64_t            Dropped;
     oserr_t             Status;
@@ -95,6 +107,7 @@ struct __FakePort {
 enum __WaitEvent {
     WAIT_EVENT_NONE,
     WAIT_EVENT_OTHER_PROTOCOL,
+    WAIT_EVENT_PORT_A,
     WAIT_EVENT_PORT_B,
     WAIT_EVENT_REMOVE_PORT_A,
     WAIT_EVENT_REMOVE_PORT_B
@@ -104,9 +117,16 @@ static struct __ReadReply g_replies[MAX_READS];
 static int                g_replyCount;
 static int                g_readCount;
 static uint64_t           g_readSequences[MAX_READS];
+static uint32_t           g_consoleState;    // of the last scripted read
+static uint32_t           g_consoleDevice;
+static uint64_t           g_consoleSequence;
+
+static oserr_t            g_ackResult;
+static int                g_ackCount;
+static uint64_t           g_acks[MAX_ACKS];
 
 static struct __FakePort g_ports[2];
-static int               g_portAtStart;      // deviced reports port A when asked
+static int               g_portsAtStart;     // REPORT_PORT_* deviced reports when asked
 static int               g_deviceSubscribes;
 static int               g_deviceSubscribeResult;
 static int               g_portQueries;
@@ -124,6 +144,8 @@ static bool g_cancelled;
 static int  g_cancelAfterIdle;   // cancel once the job sleeps this many times
 static int  g_sleepCount;
 static int  g_yieldCount;
+static uint64_t               g_sleepUs[MAX_SLEEPS];
+static enum SerialOutputState g_sleepStates[MAX_SLEEPS];
 
 static int  g_errorCount;
 static int  g_warningCount;
@@ -167,13 +189,17 @@ OSKernelLogRead(
     CHECK(g_readCount < MAX_READS);
     g_readSequences[g_readCount] = sequence;
 
-    // Past the scripted answers the log has nothing new.
+    // Past the scripted answers the log has nothing new, and the console
+    // state stays what the last scripted read said.
     if (g_readCount >= g_replyCount) {
         g_readCount++;
-        result->NextSequence = sequence;
-        result->Dropped      = 0;
-        result->BytesRead    = 0;
-        result->Flags        = 0;
+        result->NextSequence    = sequence;
+        result->Dropped         = 0;
+        result->ConsoleSequence = g_consoleSequence;
+        result->BytesRead       = 0;
+        result->ConsoleState    = g_consoleState;
+        result->ConsoleDevice   = g_consoleDevice;
+        result->Reserved        = 0;
         return OS_EOK;
     }
 
@@ -181,12 +207,30 @@ OSKernelLogRead(
     if (reply->Status != OS_EOK) {
         return reply->Status;
     }
+    g_consoleState    = reply->ConsoleState;
+    g_consoleDevice   = reply->ConsoleDevice;
+    g_consoleSequence = reply->ConsoleSequence;
     memcpy(buffer, &reply->Data[0], reply->Length);
-    result->NextSequence = reply->NextSequence;
-    result->Dropped      = reply->Dropped;
-    result->BytesRead    = reply->Length;
-    result->Flags        = reply->Flags;
+    result->NextSequence    = reply->NextSequence;
+    result->Dropped         = reply->Dropped;
+    result->ConsoleSequence = reply->ConsoleSequence;
+    result->BytesRead       = reply->Length;
+    result->ConsoleState    = reply->ConsoleState;
+    result->ConsoleDevice   = reply->ConsoleDevice;
+    result->Reserved        = 0;
     return OS_EOK;
+}
+
+oserr_t
+OSKernelLogConsoleAcknowledge(
+    _In_ uint64_t sequence)
+{
+    // Only a driver that has the kernel's port is acknowledged.
+    CHECK(!g_locked);
+    CHECK(g_consoleState == OSLOGCONSOLE_DRIVER);
+    CHECK(g_ackCount < MAX_ACKS);
+    g_acks[g_ackCount++] = sequence;
+    return g_ackResult;
 }
 
 oserr_t
@@ -238,13 +282,16 @@ sys_device_get_devices_by_protocol(
     CHECK(protocolId == SERIAL_ID);
 
     // Ports must be asked for after the subscription, or one that registers
-    // in between is never reported.
+    // in between is never reported. The job subscribes only once.
     CHECK(g_deviceSubscribes == 1);
     g_portQueries++;
 
     // deviced answers with an event per port. The server loop would deliver
     // it later. The job does not hold the lock here, so deliver it now.
-    if (g_portAtStart) {
+    if (g_portsAtStart & REPORT_PORT_B) {
+        SerialOutputPortFound(PORT_B, PORT_B_DRIVER, SERIAL_ID);
+    }
+    if (g_portsAtStart & REPORT_PORT_A) {
         SerialOutputPortFound(PORT_A, PORT_A_DRIVER, SERIAL_ID);
     }
     return 0;
@@ -439,11 +486,53 @@ usched_deadline_after_us(
 }
 
 /**
+ * Delivers the next scripted event the way the server loop would: through
+ * the public functions, which take the lock. Returns nonzero when the event
+ * wakes a waiting job, and WAIT_EVENT_NONE in eventOut when there was none.
+ */
+static int
+__DeliverEvent(
+    _Out_ enum __WaitEvent* eventOut)
+{
+    enum __WaitEvent event = WAIT_EVENT_NONE;
+
+    if (g_waitEventCount > 0) {
+        event = g_waitEvents[0];
+        memmove(&g_waitEvents[0], &g_waitEvents[1], sizeof(g_waitEvents) - sizeof(g_waitEvents[0]));
+        g_waitEventCount--;
+    }
+    *eventOut = event;
+
+    switch (event) {
+        case WAIT_EVENT_OTHER_PROTOCOL:
+            // A device of another contract is never taken as a port. The
+            // device is port A, so a mistake shows up as writes to it.
+            SerialOutputPortFound(PORT_A, PORT_A_DRIVER, (uint8_t)(SERIAL_ID + 1));
+            return 0;
+        case WAIT_EVENT_PORT_A:
+            SerialOutputPortFound(PORT_A, PORT_A_DRIVER, SERIAL_ID);
+            return 1;
+        case WAIT_EVENT_PORT_B:
+            SerialOutputPortFound(PORT_B, PORT_B_DRIVER, SERIAL_ID);
+            return 1;
+        case WAIT_EVENT_REMOVE_PORT_A:
+            SerialOutputPortRemoved(PORT_A);
+            return 1;
+        case WAIT_EVENT_REMOVE_PORT_B:
+            // Not the port in use, so nothing changes and nothing wakes.
+            SerialOutputPortRemoved(PORT_B);
+            return 0;
+        case WAIT_EVENT_NONE:
+            return 0;
+    }
+    return 0;
+}
+
+/**
  * The wait releases the lock while time passes. The ports send their
- * transmit buffers, and the next scripted event is delivered the way the
- * server loop would: through the public functions, which take the lock. A
- * port without an events subscription gives no wake-up, so the wait times
- * out. When nothing at all happens, the job is cancelled.
+ * transmit buffers, and the next scripted event is delivered. A port without
+ * an events subscription gives no wake-up, so the wait times out. When
+ * nothing at all happens, the job is cancelled.
  */
 int
 usched_cnd_timedwait(
@@ -451,7 +540,7 @@ usched_cnd_timedwait(
     _In_ struct usched_mtx*     mutex,
     _In_ const struct timespec* until)
 {
-    enum __WaitEvent event    = WAIT_EVENT_NONE;
+    enum __WaitEvent event;
     int              woken    = 0;
     int              refilled = 0;
 
@@ -472,35 +561,11 @@ usched_cnd_timedwait(
         }
     }
 
-    if (g_waitEventCount > 0) {
-        event = g_waitEvents[0];
-        memmove(&g_waitEvents[0], &g_waitEvents[1], sizeof(g_waitEvents) - sizeof(g_waitEvents[0]));
-        g_waitEventCount--;
+    if (__DeliverEvent(&event)) {
+        woken = 1;
     }
-
-    switch (event) {
-        case WAIT_EVENT_OTHER_PROTOCOL:
-            // A device of another contract is never taken as a port. The
-            // device is port A, so a mistake shows up as writes to it.
-            SerialOutputPortFound(PORT_A, PORT_A_DRIVER, (uint8_t)(SERIAL_ID + 1));
-            break;
-        case WAIT_EVENT_PORT_B:
-            SerialOutputPortFound(PORT_B, PORT_B_DRIVER, SERIAL_ID);
-            woken = 1;
-            break;
-        case WAIT_EVENT_REMOVE_PORT_A:
-            SerialOutputPortRemoved(PORT_A);
-            woken = 1;
-            break;
-        case WAIT_EVENT_REMOVE_PORT_B:
-            // Not the port in use, so nothing changes and nothing wakes.
-            SerialOutputPortRemoved(PORT_B);
-            break;
-        case WAIT_EVENT_NONE:
-            if (!woken && !refilled) {
-                g_cancelled = true;
-            }
-            break;
+    if (event == WAIT_EVENT_NONE && !woken && !refilled) {
+        g_cancelled = true;
     }
 
     (void)mutex;
@@ -530,9 +595,17 @@ int
 usched_job_sleep_us(
     _In_ uint64_t microseconds)
 {
+    enum __WaitEvent event;
+
     CHECK(microseconds > 0);
     CHECK(!g_locked);
+    CHECK(g_sleepCount < MAX_SLEEPS);
+    g_sleepUs[g_sleepCount]     = microseconds;
+    g_sleepStates[g_sleepCount] = SerialOutputGetState();
     g_sleepCount++;
+
+    // Events also arrive while the job sleeps. Nothing waits on them here.
+    (void)__DeliverEvent(&event);
     if (g_sleepCount >= g_cancelAfterIdle) {
         g_cancelled = true;
     }
@@ -573,15 +646,20 @@ __Reset(void)
 {
     memset(&g_replies[0], 0, sizeof(g_replies));
     memset(&g_ports[0], 0, sizeof(g_ports));
-    g_replyCount = 0;
-    g_readCount  = 0;
+    g_replyCount      = 0;
+    g_readCount       = 0;
+    g_consoleState    = OSLOGCONSOLE_NONE;
+    g_consoleDevice   = UUID_INVALID;
+    g_consoleSequence = 0;
+    g_ackResult       = OS_EOK;
+    g_ackCount        = 0;
     g_ports[0].DeviceId      = PORT_A;
     g_ports[0].DriverId      = PORT_A_DRIVER;
     g_ports[0].Room          = WIRE_SIZE;
     g_ports[1].DeviceId      = PORT_B;
     g_ports[1].DriverId      = PORT_B_DRIVER;
     g_ports[1].Room          = WIRE_SIZE;
-    g_portAtStart            = 1;
+    g_portsAtStart           = REPORT_PORT_A;
     g_deviceSubscribes       = 0;
     g_deviceSubscribeResult  = 0;
     g_portQueries            = 0;
@@ -631,13 +709,17 @@ __AddRecord(
     return record;
 }
 
-// The first read of the job only looks at the flags.
+// Sets the console state that a scripted read reports.
 static void
-__AddProbe(
-    _In_ uint32_t flags)
+__SetConsole(
+    _In_ struct __ReadReply*    reply,
+    _In_ enum OSLogConsoleState state,
+    _In_ uuid_t                 device,
+    _In_ uint64_t               sequence)
 {
-    g_replies[g_replyCount].Flags = flags;
-    g_replyCount++;
+    reply->ConsoleState    = (uint32_t)state;
+    reply->ConsoleDevice   = device;
+    reply->ConsoleSequence = sequence;
 }
 
 static void
@@ -701,44 +783,57 @@ __TestFormat(void)
     CHECK(line[length - 2] == '\r' && line[length - 1] == '\n');
 }
 
+// The line the job prints for a record made by __AddRecord. Only for
+// timestamps of one digit, in milliseconds.
+#define LINE(milliseconds, text) "00000000" #milliseconds " [warn-1-2] " text "\r\n"
+
 static void
 __TestKernelConsole(void)
 {
     // The kernel prints to serial itself, so the output stays out of the
-    // way: no deviced calls and no writes. The read buffer is freed (the
-    // leak checker fails the test otherwise).
+    // way: no deviced calls and no writes. It moves past the records it reads
+    // and polls more slowly than when it prints. A port reported meanwhile is
+    // not used. The read buffer is freed (the leak checker fails the test
+    // otherwise).
     __Reset();
-    __AddProbe(OSKERNELLOG_READ_SERIAL_CONSOLE);
+    g_cancelAfterIdle = 2;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+    __AddRecord(&g_replies[0], 0, "one");
+    __AddRecord(&g_replies[0], 1, "two");
+    g_replyCount = 1;
+    __AddWaitEvent(WAIT_EVENT_PORT_A);
     SerialOutputJob(NULL, NULL);
-    CHECK(SerialOutputGetState() == SERIAL_OUTPUT_KERNEL_CONSOLE);
-    CHECK(g_readCount == 1);
+    CHECK(g_readSequences[1] == 2 && g_readSequences[2] == 2);
     CHECK(g_deviceSubscribes == 0 && g_portQueries == 0);
-    CHECK(g_ports[0].WriteCount == 0);
-    CHECK(g_errorCount == 0);
-
-    // A port reported anyway is not used.
-    SerialOutputPortFound(PORT_A, PORT_A_DRIVER, SERIAL_ID);
-    CHECK(SerialOutputGetState() == SERIAL_OUTPUT_KERNEL_CONSOLE);
+    CHECK(g_ports[0].WriteCount == 0 && g_ports[1].WriteCount == 0);
+    CHECK(g_sleepCount == 2 && g_sleepUs[0] > 25 * 1000);
+    CHECK(g_sleepStates[0] == SERIAL_OUTPUT_KERNEL_CONSOLE);
+    CHECK(g_sleepStates[1] == SERIAL_OUTPUT_KERNEL_CONSOLE);
+    CHECK(g_ackCount == 0);
+    CHECK(g_errorCount == 0 && g_warningCount == 0);
+    CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STOPPED);
 }
 
 static void
 __TestBacklog(void)
 {
-    // Messages logged before the port existed are printed from the oldest
-    // one on, and the port's events are subscribed to once.
+    // No kernel port. Messages logged before the port existed are printed
+    // from the oldest one on, and the port's events are subscribed to once.
     __Reset();
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "first");
-    __AddRecord(&g_replies[1], 1, "second");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "first");
+    __AddRecord(&g_replies[0], 1, "second");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
-    __CheckWire(&g_ports[0], "000000001 [warn-1-2] first\r\n000000002 [warn-1-2] second\r\n");
+    __CheckWire(&g_ports[0], LINE(1, "first") LINE(2, "second"));
     CHECK(g_ports[0].Subscribed);
-    CHECK(g_readSequences[0] == 0 && g_readSequences[1] == 0 && g_readSequences[2] == 2);
+    CHECK(g_readSequences[0] == 0 && g_readSequences[1] == 2);
+    CHECK(g_deviceSubscribes == 1 && g_portQueries == 1);
 
     // A printed batch lets other jobs run before the next read. The job only
-    // sleeps once the log has nothing new.
-    CHECK(g_yieldCount == 1 && g_sleepCount == 1);
+    // sleeps once the log has nothing new. Nothing is acknowledged, because
+    // no driver has the kernel's port.
+    CHECK(g_yieldCount == 1 && g_sleepCount == 1 && g_sleepUs[0] == 25 * 1000);
+    CHECK(g_ackCount == 0);
     CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STOPPED);
     CHECK(g_errorCount == 0 && g_warningCount == 0);
     CHECK(strstr(&g_lastLog[0], "printing the log on serial port 40") != NULL);
@@ -748,17 +843,18 @@ static void
 __TestLatePort(void)
 {
     // No port when deviced is asked. A device of another protocol is not
-    // taken, the serial port that shows up after it is.
+    // taken, the serial port that shows up after it is. The log is read
+    // again while the job waits.
     __Reset();
-    g_portAtStart = 0;
-    __AddProbe(0);
+    g_portsAtStart = 0;
+    __AddRecord(&g_replies[0], 0, "late");
     __AddRecord(&g_replies[1], 0, "late");
     g_replyCount = 2;
     __AddWaitEvent(WAIT_EVENT_OTHER_PROTOCOL);
     __AddWaitEvent(WAIT_EVENT_PORT_B);
     SerialOutputJob(NULL, NULL);
     CHECK(g_ports[0].WriteCount == 0);
-    __CheckWire(&g_ports[1], "000000001 [warn-1-2] late\r\n");
+    __CheckWire(&g_ports[1], LINE(1, "late"));
     CHECK(g_readSequences[1] == 0);
     CHECK(g_errorCount == 0);
 }
@@ -766,10 +862,9 @@ __TestLatePort(void)
 static void
 __TestNoPortEver(void)
 {
-    // The job waits for a port until it is cancelled, without reading.
+    // The job waits for a port until it is cancelled.
     __Reset();
-    g_portAtStart = 0;
-    __AddProbe(0);
+    g_portsAtStart = 0;
     SerialOutputJob(NULL, NULL);
     CHECK(g_readCount == 1);
     CHECK(g_waitCount == 1);
@@ -780,16 +875,15 @@ __TestNoPortEver(void)
 static void
 __TestPartialWrites(void)
 {
-    const char* expected = "000000001 [warn-1-2] a message that is longer than the room\r\n";
+    const char* expected = LINE(1, "a message that is longer than the room");
 
     // The driver takes 8 bytes at a time. The rest is written again after
     // each transmit_ready, so every byte arrives once and in order.
     __Reset();
     g_ports[0].Room          = 8;
     g_ports[0].RoomAfterWait = 8;
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "a message that is longer than the room");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "a message that is longer than the room");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
     __CheckWire(&g_ports[0], expected);
     CHECK(g_waitCount >= (int)(strlen(expected) / 8));
@@ -801,9 +895,8 @@ __TestPartialWrites(void)
     g_ports[0].Room            = 8;
     g_ports[0].RoomAfterWait   = 8;
     g_ports[0].SubscribeResult = OS_EBUSY;
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "a message that is longer than the room");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "a message that is longer than the room");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
     __CheckWire(&g_ports[0], expected);
     CHECK(!g_ports[0].Subscribed);
@@ -813,11 +906,10 @@ __TestPartialWrites(void)
     // syslogd may already be on the list of the port.
     __Reset();
     g_ports[0].SubscribeResult = OS_EEXISTS;
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "listed");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "listed");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
-    __CheckWire(&g_ports[0], "000000001 [warn-1-2] listed\r\n");
+    __CheckWire(&g_ports[0], LINE(1, "listed"));
     CHECK(g_warningCount == 0);
 }
 
@@ -826,14 +918,13 @@ __TestDropped(void)
 {
     // Messages the kernel dropped before they were read get one line first.
     __Reset();
-    __AddProbe(0);
-    g_replies[1].Dropped = 3;
-    __AddRecord(&g_replies[1], 3, "after");
-    g_replyCount = 2;
+    g_replies[0].Dropped = 3;
+    __AddRecord(&g_replies[0], 3, "after");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
     __CheckWire(&g_ports[0],
         "[syslogd] 3 messages were dropped before they were printed\r\n"
-        "000000004 [warn-1-2] after\r\n");
+        LINE(4, "after"));
 }
 
 /**
@@ -848,16 +939,15 @@ __CheckFailedWrite(
     __Reset();
     g_ports[0].FailWriteAt = 2;
     configure(&g_ports[0]);
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "one");
+    __AddRecord(&g_replies[0], 0, "one");
+    __AddRecord(&g_replies[0], 1, "two");
     __AddRecord(&g_replies[1], 1, "two");
-    __AddRecord(&g_replies[2], 1, "two");
-    g_replyCount = 3;
+    g_replyCount = 2;
     __AddWaitEvent(WAIT_EVENT_PORT_B);
     SerialOutputJob(NULL, NULL);
-    __CheckWire(&g_ports[0], "000000001 [warn-1-2] one\r\n");
-    __CheckWire(&g_ports[1], "000000002 [warn-1-2] two\r\n");
-    CHECK(g_readSequences[2] == 1);
+    __CheckWire(&g_ports[0], LINE(1, "one"));
+    __CheckWire(&g_ports[1], LINE(2, "two"));
+    CHECK(g_readSequences[1] == 1);
     CHECK(g_warningCount == 1);
     CHECK(strstr(&g_lastLog[0], "printing the log on serial port 50") != NULL);
 }
@@ -894,9 +984,8 @@ __TestFailedWrites(void)
     // An answer that never arrives is abandoned.
     __Reset();
     g_awaitResult = -1;
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "lost");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "lost");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
     CHECK(g_abandons >= 1);
     CHECK(g_warningCount >= 1);
@@ -910,16 +999,15 @@ __TestPortRemoved(void)
     // port again, and prints the whole message on port B.
     __Reset();
     g_ports[0].Room = 4;
-    __AddProbe(0);
+    __AddRecord(&g_replies[0], 0, "removed");
     __AddRecord(&g_replies[1], 0, "removed");
-    __AddRecord(&g_replies[2], 0, "removed");
-    g_replyCount = 3;
+    g_replyCount = 2;
     __AddWaitEvent(WAIT_EVENT_REMOVE_PORT_A);
     __AddWaitEvent(WAIT_EVENT_PORT_B);
     SerialOutputJob(NULL, NULL);
     __CheckWire(&g_ports[0], "0000");
-    __CheckWire(&g_ports[1], "000000001 [warn-1-2] removed\r\n");
-    CHECK(g_readSequences[2] == 0);
+    __CheckWire(&g_ports[1], LINE(1, "removed"));
+    CHECK(g_readSequences[1] == 0);
 }
 
 static void
@@ -927,12 +1015,11 @@ __TestOtherPorts(void)
 {
     // A port reported before the job waits for one is not taken.
     __Reset();
-    g_portAtStart = 0;
+    g_portsAtStart = 0;
     SerialOutputPortFound(PORT_A, PORT_A_DRIVER, SERIAL_ID);
     CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STARTING);
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "early");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "early");
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
     CHECK(g_ports[0].WriteCount == 0);
     CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STOPPED);
@@ -941,25 +1028,23 @@ __TestOtherPorts(void)
     __Reset();
     g_ports[0].Room          = 4;
     g_ports[0].RoomAfterWait = 64;
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "kept");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "kept");
+    g_replyCount = 1;
     __AddWaitEvent(WAIT_EVENT_PORT_B);
     SerialOutputJob(NULL, NULL);
     CHECK(g_ports[1].WriteCount == 0);
-    __CheckWire(&g_ports[0], "000000001 [warn-1-2] kept\r\n");
+    __CheckWire(&g_ports[0], LINE(1, "kept"));
     CHECK(strstr(&g_lastLog[0], "serial port 50 is not used") != NULL);
 
     // While port A prints, port B is removed. Port A is still used.
     __Reset();
     g_ports[0].Room          = 4;
     g_ports[0].RoomAfterWait = 64;
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "still here");
-    g_replyCount = 2;
+    __AddRecord(&g_replies[0], 0, "still here");
+    g_replyCount = 1;
     __AddWaitEvent(WAIT_EVENT_REMOVE_PORT_B);
     SerialOutputJob(NULL, NULL);
-    __CheckWire(&g_ports[0], "000000001 [warn-1-2] still here\r\n");
+    __CheckWire(&g_ports[0], LINE(1, "still here"));
     CHECK(g_warningCount == 0);
 }
 
@@ -971,15 +1056,14 @@ __TestMalformed(void)
     // A broken record ends the read with an error. The messages before it
     // are printed, and the next read starts after the broken read.
     __Reset();
-    __AddProbe(0);
-    __AddRecord(&g_replies[1], 0, "good");
-    second = __AddRecord(&g_replies[1], 1, "damaged");
+    __AddRecord(&g_replies[0], 0, "good");
+    second = __AddRecord(&g_replies[0], 1, "damaged");
     second->Length = OSKERNELLOG_MESSAGE_MAX + 1;
-    g_replyCount = 2;
+    g_replyCount = 1;
     SerialOutputJob(NULL, NULL);
-    __CheckWire(&g_ports[0], "000000001 [warn-1-2] good\r\n");
+    __CheckWire(&g_ports[0], LINE(1, "good"));
     CHECK(g_errorCount == 1);
-    CHECK(g_readSequences[2] == 2);
+    CHECK(g_readSequences[1] == 2);
 }
 
 static void
@@ -987,10 +1071,11 @@ __TestFailures(void)
 {
     // A read that fails ends the job.
     __Reset();
-    __AddProbe(0);
+    g_cancelAfterIdle = 2;
     g_replies[1].Status = OS_EPERMISSIONS;
     g_replyCount = 2;
     SerialOutputJob(NULL, NULL);
+    CHECK(g_readCount == 2);
     CHECK(g_errorCount == 1);
     CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STOPPED);
 
@@ -1006,12 +1091,196 @@ __TestFailures(void)
     // And deviced events that cannot be subscribed to.
     __Reset();
     g_deviceSubscribeResult = -1;
-    __AddProbe(0);
     SerialOutputJob(NULL, NULL);
-    CHECK(g_errorCount == 2);
+    CHECK(g_errorCount == 1);
     CHECK(g_portQueries == 0);
     CHECK(g_ports[0].WriteCount == 0);
     CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STOPPED);
+
+    // And a console state the output does not know.
+    __Reset();
+    g_replies[0].ConsoleState = 7;
+    g_replyCount = 1;
+    SerialOutputJob(NULL, NULL);
+    CHECK(g_errorCount == 1);
+    CHECK(g_deviceSubscribes == 0);
+    CHECK(SerialOutputGetState() == SERIAL_OUTPUT_STOPPED);
+}
+
+static void
+__TestDriverConsole(void)
+{
+    // The kernel prints messages 0 to 2, and the job reads past them. Then
+    // the kernel releases its port to port A, having printed message 0 only.
+    // The job goes back to message 1, asks deviced for the ports again and
+    // takes port A, not port B which deviced reports first.
+    __Reset();
+    g_portsAtStart = REPORT_PORT_A | REPORT_PORT_B;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+    __AddRecord(&g_replies[0], 0, "zero");
+    __AddRecord(&g_replies[0], 1, "one");
+    __AddRecord(&g_replies[0], 2, "two");
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_DRIVER, PORT_A, 1);
+    __AddRecord(&g_replies[1], 3, "three");
+    __SetConsole(&g_replies[2], OSLOGCONSOLE_DRIVER, PORT_A, 1);
+    __AddRecord(&g_replies[2], 1, "one");
+    __AddRecord(&g_replies[2], 2, "two");
+    __AddRecord(&g_replies[2], 3, "three");
+    g_replyCount = 3;
+    SerialOutputJob(NULL, NULL);
+    CHECK(g_readSequences[0] == 0 && g_readSequences[1] == 3);
+    CHECK(g_readSequences[2] == 1 && g_readSequences[3] == 4);
+    __CheckWire(&g_ports[0], LINE(2, "one") LINE(3, "two") LINE(4, "three"));
+    CHECK(g_ports[1].WriteCount == 0);
+    CHECK(g_deviceSubscribes == 1 && g_portQueries == 1);
+
+    // The batch the driver took is acknowledged.
+    CHECK(g_ackCount == 1 && g_acks[0] == 4);
+    CHECK(g_errorCount == 0 && g_warningCount == 0);
+}
+
+static void
+__TestDriverPortLater(void)
+{
+    // The kernel released its port to port A before the driver registered
+    // it. Port B shows up first and is not taken. Port A is, when it comes.
+    __Reset();
+    g_portsAtStart = 0;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __AddRecord(&g_replies[0], 0, "zero");
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __AddRecord(&g_replies[1], 0, "zero");
+    g_replyCount = 2;
+    __AddWaitEvent(WAIT_EVENT_PORT_B);
+    __AddWaitEvent(WAIT_EVENT_PORT_A);
+    SerialOutputJob(NULL, NULL);
+    CHECK(g_ports[1].WriteCount == 0);
+    __CheckWire(&g_ports[0], LINE(1, "zero"));
+    CHECK(g_ackCount == 1 && g_acks[0] == 1);
+    CHECK(g_readSequences[0] == 0 && g_readSequences[1] == 0 && g_readSequences[2] == 1);
+}
+
+/**
+ * @brief Runs a driver state case with two batches, where every acknowledge
+ * gives ackResult. Returns the number of warnings.
+ */
+static int
+__RunFailedAcknowledge(
+    _In_ oserr_t ackResult)
+{
+    __Reset();
+    g_ackResult = ackResult;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __AddRecord(&g_replies[0], 0, "zero");
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __AddRecord(&g_replies[1], 1, "one");
+    g_replyCount = 2;
+    SerialOutputJob(NULL, NULL);
+    __CheckWire(&g_ports[0], LINE(1, "zero") LINE(2, "one"));
+    CHECK(g_ackCount == 2 && g_acks[0] == 1 && g_acks[1] == 2);
+    CHECK(g_errorCount == 0);
+    return g_warningCount;
+}
+
+static void
+__TestFailedAcknowledge(void)
+{
+    // The kernel has its port again. The next read says so, so it is not
+    // worth a line in the log.
+    CHECK(__RunFailedAcknowledge(OS_ENOTSUPPORTED) == 0);
+
+    // Any other failure is logged once for the port, not once per batch.
+    // Printing goes on.
+    CHECK(__RunFailedAcknowledge(OS_EINVALPARAMS) == 1);
+    CHECK(strstr(&g_lastLog[0], "serial port 40 printed up to message 1 failed") != NULL);
+}
+
+static void
+__TestKernelAndDriverInTurn(void)
+{
+    // kernel -> driver -> kernel -> driver. Lines read while the kernel
+    // prints are never printed by the job, also not the ones it read when
+    // the kernel took the port back. The second release starts at the
+    // message the kernel printed up to.
+    __Reset();
+    g_cancelAfterIdle = 2;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+    __AddRecord(&g_replies[0], 0, "k0");
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_DRIVER, PORT_A, 1);
+    __AddRecord(&g_replies[1], 1, "d1");
+    __SetConsole(&g_replies[2], OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+    __AddRecord(&g_replies[2], 2, "k2");
+    __SetConsole(&g_replies[3], OSLOGCONSOLE_DRIVER, PORT_A, 5);
+    __AddRecord(&g_replies[3], 3, "k3");
+    __SetConsole(&g_replies[4], OSLOGCONSOLE_DRIVER, PORT_A, 5);
+    __AddRecord(&g_replies[4], 5, "d5");
+    g_replyCount = 5;
+    SerialOutputJob(NULL, NULL);
+    __CheckWire(&g_ports[0], LINE(2, "d1") LINE(6, "d5"));
+    CHECK(g_readSequences[0] == 0 && g_readSequences[1] == 1 && g_readSequences[2] == 2);
+    CHECK(g_readSequences[3] == 3 && g_readSequences[4] == 5 && g_readSequences[5] == 6);
+    CHECK(g_ackCount == 2 && g_acks[0] == 2 && g_acks[1] == 6);
+    CHECK(g_deviceSubscribes == 1 && g_portQueries == 2);
+    CHECK(g_errorCount == 0 && g_warningCount == 0);
+
+    // The kernel takes the port back. The output drops it and waits, and a
+    // port reported meanwhile is not taken.
+    __Reset();
+    g_cancelAfterIdle = 2;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __AddRecord(&g_replies[0], 0, "d0");
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+    g_replies[1].NextSequence = 1;
+    g_replyCount = 2;
+    __AddWaitEvent(WAIT_EVENT_PORT_B);
+    SerialOutputJob(NULL, NULL);
+    __CheckWire(&g_ports[0], LINE(1, "d0"));
+    CHECK(g_ports[1].WriteCount == 0);
+    CHECK(g_sleepCount == 2);
+    CHECK(g_sleepStates[0] == SERIAL_OUTPUT_KERNEL_CONSOLE);
+    CHECK(g_sleepStates[1] == SERIAL_OUTPUT_KERNEL_CONSOLE);
+    CHECK(strstr(&g_lastLog[0], "port 40 is not used") != NULL);
+}
+
+static void
+__TestDriverChangesDevice(void)
+{
+    // Between two reads the kernel took the port back from port A and
+    // released it to port B. That is a change: the job goes to ConsoleSequence
+    // and prints on port B only. The same happens when the device stays and
+    // only the sequence is new.
+    __Reset();
+    g_portsAtStart = REPORT_PORT_A | REPORT_PORT_B;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __AddRecord(&g_replies[0], 0, "a0");
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_DRIVER, PORT_B, 3);
+    __AddRecord(&g_replies[1], 1, "a1");
+    __SetConsole(&g_replies[2], OSLOGCONSOLE_DRIVER, PORT_B, 3);
+    __AddRecord(&g_replies[2], 3, "b3");
+    __SetConsole(&g_replies[3], OSLOGCONSOLE_DRIVER, PORT_B, 7);
+    __AddRecord(&g_replies[3], 4, "b4");
+    __SetConsole(&g_replies[4], OSLOGCONSOLE_DRIVER, PORT_B, 7);
+    __AddRecord(&g_replies[4], 7, "b7");
+    g_replyCount = 5;
+    SerialOutputJob(NULL, NULL);
+    __CheckWire(&g_ports[0], LINE(1, "a0"));
+    __CheckWire(&g_ports[1], LINE(4, "b3") LINE(8, "b7"));
+    CHECK(g_readSequences[2] == 3 && g_readSequences[4] == 7);
+    CHECK(g_ackCount == 3 && g_acks[0] == 1 && g_acks[1] == 4 && g_acks[2] == 8);
+    CHECK(g_portQueries == 3);
+
+    // A new device alone is a change too, even with the same sequence.
+    __Reset();
+    g_cancelAfterIdle = 2;
+    g_portsAtStart = REPORT_PORT_A | REPORT_PORT_B;
+    __SetConsole(&g_replies[0], OSLOGCONSOLE_DRIVER, PORT_A, 0);
+    __SetConsole(&g_replies[1], OSLOGCONSOLE_DRIVER, PORT_B, 0);
+    __AddRecord(&g_replies[1], 0, "b0");
+    g_replyCount = 2;
+    SerialOutputJob(NULL, NULL);
+    CHECK(g_ports[0].WriteCount == 0);
+    __CheckWire(&g_ports[1], LINE(1, "b0"));
+    CHECK(g_portQueries == 2);
 }
 
 int
@@ -1029,6 +1298,11 @@ main(void)
     __TestOtherPorts();
     __TestMalformed();
     __TestFailures();
+    __TestDriverConsole();
+    __TestDriverPortLater();
+    __TestFailedAcknowledge();
+    __TestKernelAndDriverInTurn();
+    __TestDriverChangesDevice();
     printf("syslogd serial output tests passed\n");
     return 0;
 }

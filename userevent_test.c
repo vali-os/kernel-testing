@@ -156,6 +156,22 @@ FutexWake(
     return OS_EOK;
 }
 
+// The handle set tries a wait record before a forked wait. No test here waits
+// on a handle set, so the record path always declines.
+oserr_t
+FutexWaitAsync(
+    _In_ OSAsyncContext_t* async,
+    _In_ _Atomic(int)*     value,
+    _In_ int               expected,
+    _In_ int               flags)
+{
+    (void)async;
+    (void)value;
+    (void)expected;
+    (void)flags;
+    return OS_ENOTSUPPORTED;
+}
+
 oserr_t
 SHMReferenceForExport(
     _In_ uuid_t                     id,

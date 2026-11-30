@@ -575,6 +575,10 @@ table cannot make a group handle identify an interrupt descriptor.
 
 Run `python testing/arm64-kernel/test_bcm2711_msi.py` on Windows with ValiCC.
 Use `--compiler <clang> --target x86_64-pc-windows-msvc --asan` for ASan.
+On Linux the runner uses `VALI_CLANG` (default `/usr/local/valicc/bin/clang`)
+and builds for the host's own Linux target. ValiCC has no Linux ASan runtime,
+so use `--compiler clang --asan` there. `--output` selects the output folder
+(default `build/interrupt-tests/bcm2711-msi`).
 The modeled receiver runs production firmware parsing, controller registration,
 interrupt dispatch and groups. Coverage includes 22 synthetic trees, both bundled
 Pi trees, all 32 payloads, both message addresses, exhausted pools, initialization
@@ -629,7 +633,11 @@ An initialization failure after hardware setup or partial publication is fatal
 and does not retract already published controllers.
 
 Run `python testing/arm64-kernel/test_mip.py` on Windows with ValiCC installed.
-Use `--compiler <clang> --target x86_64-pc-windows-msvc --asan` for ASan. The host
+Use `--compiler <clang> --target x86_64-pc-windows-msvc --asan` for ASan.
+On Linux the runner uses `VALI_CLANG` (default `/usr/local/valicc/bin/clang`)
+and builds for the host's own Linux target. ValiCC has no Linux ASan runtime,
+so use `--compiler clang --asan` there. `--output` selects the output folder
+(default `build/interrupt-tests/mip`). The host
 fixture runs the real controller registry, interrupt core and group lifecycle,
 with MMIO, GIC access and kernel services modeled. It covers 27 synthetic trees,
 the bundled Pi 4 and Pi 5 trees, and the Pi 5 tree with its external PCIe host

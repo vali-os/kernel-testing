@@ -21,6 +21,11 @@
  * Interrupt state is modelled as a nesting depth per thread. InterruptDisable
  * returns the depth before the call, and InterruptRestoreState sets it back.
  * A depth of 0 means interrupts are enabled.
+ *
+ * The serial port stub fails the test if the kernel writes it while a driver
+ * has it (OSLOGCONSOLE_DRIVER). SerialPortRelease and SerialPortResume count
+ * their calls and return a status set by the test. ArchThreadYield moves the
+ * clock forward, so a wait with a time limit ends.
  */
 
 #ifndef LOG_SOURCE
@@ -68,6 +73,26 @@ static uint8_t              g_readBuffer[READ_BUFFER_SIZE];
 // OutputState adds this message, as if another CPU logged it at that moment.
 static const char*          g_lateMessage;
 
+// Serial port handover stubs. When g_releaseMessage is set, SerialPortRelease
+// adds it, as if another CPU logged it after the release printed the waiting
+// messages.
+#define PORT_ADDRESS 0x9000000U
+#define PORT_LENGTH  0x3CU
+#define PORT_DEVICE  42U
+#define OTHER_DEVICE 7U
+#define YIELD_STEP   (100 * NSEC_PER_MSEC)
+
+static oserr_t              g_releaseStatus;
+static oserr_t              g_resumeStatus;
+static unsigned int         g_releaseCalls;
+static unsigned int         g_resumeCalls;
+static unsigned int         g_yields;
+static const char*          g_releaseMessage;
+
+// When set, ArchThreadYield gives up OutputState, as if the CPU that held it
+// stopped printing without printing the messages left to it.
+static int                  g_idleOnYield;
+
 void
 _assert_panic(
     _In_ const char* message)
@@ -90,6 +115,9 @@ SerialPutCharacter(
     // cannot be moved off the CPU while the other CPUs wait on its output.
     CHECK(g_interruptDepth > 0 || atomic_load(&g_kernelLog.Mode) == __LOG_MODE_PANIC);
 
+    // A driver has the port. The kernel must not write its registers.
+    CHECK(atomic_load(&g_kernelLog.ConsoleState) != OSLOGCONSOLE_DRIVER);
+
     // Two CPUs printing at once would mix their lines together.
     CHECK(atomic_fetch_add(&g_serialWriters, 1) == 0);
     CHECK(g_serialLength + 1 < sizeof(g_serial));
@@ -102,6 +130,64 @@ oserr_t
 SerialPortInitialize(void)
 {
     return OS_EOK;
+}
+
+oserr_t
+SerialPortGetRegisters(
+    _Out_ paddr_t* addressOut,
+    _Out_ size_t*  lengthOut)
+{
+    if (!(g_terminal.AvailableOutputs & VIDEO_UART)) {
+        return OS_ENOENT;
+    }
+    *addressOut = PORT_ADDRESS;
+    *lengthOut  = PORT_LENGTH;
+    return OS_EOK;
+}
+
+oserr_t
+SerialPortRelease(void)
+{
+    const char* message = g_releaseMessage;
+
+    // The release holds OutputState, so no other CPU is in the middle of a
+    // line, and runs with interrupts disabled, so it stays on this CPU.
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_PRINTING);
+    CHECK(g_interruptDepth > 0);
+    CHECK(atomic_load(&g_kernelLog.ConsoleState) == OSLOGCONSOLE_KERNEL);
+    g_releaseCalls++;
+
+    g_releaseMessage = NULL;
+    if (message != NULL) {
+        LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "%s", message);
+    }
+    return g_releaseStatus;
+}
+
+oserr_t
+SerialPortResume(void)
+{
+    // The port is set up again before the kernel prints on it. A resume holds
+    // OutputState with interrupts disabled. A take-back runs in panic mode.
+    CHECK(atomic_load(&g_kernelLog.ConsoleState) == OSLOGCONSOLE_DRIVER);
+    CHECK(atomic_load(&g_kernelLog.Mode) == __LOG_MODE_PANIC ||
+          (atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_PRINTING && g_interruptDepth > 0));
+    g_resumeCalls++;
+    return g_resumeStatus;
+}
+
+void
+ArchThreadYield(void)
+{
+    // A release or resume only gives up the CPU while it waits for
+    // OutputState, before it disables interrupts.
+    CHECK(g_interruptDepth == 0);
+    g_yields++;
+    g_now += YIELD_STEP;
+    if (g_idleOnYield) {
+        g_idleOnYield = 0;
+        atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_IDLE);
+    }
 }
 
 void
@@ -179,6 +265,13 @@ __ResetTest(
     g_failAllocation = 0;
     g_now            = 5 * NSEC_PER_MSEC;
     g_lateMessage    = NULL;
+    g_releaseStatus  = OS_EOK;
+    g_resumeStatus   = OS_EOK;
+    g_releaseCalls   = 0;
+    g_resumeCalls    = 0;
+    g_yields         = 0;
+    g_releaseMessage = NULL;
+    g_idleOnYield    = 0;
     LogInitialize();
 }
 
@@ -360,32 +453,69 @@ __TestReadArguments(void)
     CHECK(g_interruptDepth == 0);
 }
 
-static void
-__TestReadSerialFlag(void)
+/**
+ * Reads the log once from sequence, and checks that the console fields of the
+ * result match. Returns the result.
+ */
+static OSKernelLogReadResult_t
+__ReadConsole(
+    _In_ uint64_t               sequence,
+    _In_ size_t                 bufferSize,
+    _In_ oserr_t                expectedStatus,
+    _In_ enum OSLogConsoleState state,
+    _In_ uuid_t                 device,
+    _In_ uint64_t               consoleSequence)
 {
     OSKernelLogReadResult_t result;
 
+    memset(&result, 0xFF, sizeof(result));
+    CHECK(LogRead(sequence, &g_readBuffer[0], bufferSize, &result) == expectedStatus);
+    CHECK(result.ConsoleState == (uint32_t)state);
+    CHECK(result.ConsoleDevice == device);
+    CHECK(result.ConsoleSequence == consoleSequence);
+    CHECK(result.Reserved == 0);
+    return result;
+}
+
+/**
+ * Returns the sequence number of the first message whose text is text, or
+ * UINT64_MAX if there is none.
+ */
+static uint64_t
+__FindMessage(
+    _In_ const char* text)
+{
+    OSKernelLogReadResult_t result;
+    size_t                  offset = 0;
+
+    CHECK(LogRead(0, &g_readBuffer[0], sizeof(g_readBuffer), &result) == OS_EOK);
+    while (offset < result.BytesRead) {
+        OSKernelLogRecord_t* record = (OSKernelLogRecord_t*)&g_readBuffer[offset];
+        if (record->Length == strlen(text) &&
+            memcmp((char*)record + sizeof(OSKernelLogRecord_t), text, record->Length) == 0) {
+            return record->Sequence;
+        }
+        offset += record->Size;
+    }
+    return UINT64_MAX;
+}
+
+static void
+__TestReadConsoleState(void)
+{
     // A log that prints to the serial port says so on every read, so the
     // syslog service does not print the same lines on a port a second time.
     __ResetTest(VIDEO_UART);
     __LogNumberedMessages(0, 1);
-    memset(&result, 0xFF, sizeof(result));
-    CHECK(LogRead(0, &g_readBuffer[0], sizeof(g_readBuffer), &result) == OS_EOK);
-    CHECK(result.Flags == OSKERNELLOG_READ_SERIAL_CONSOLE);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
 
-    // Without a serial port the flag is clear, also on a read that finds
+    // Without a serial port the state is NONE, also on a read that finds
     // nothing new and on a read whose buffer is too small.
     __ResetTest(0);
     __LogNumberedMessages(0, 1);
-    memset(&result, 0xFF, sizeof(result));
-    CHECK(LogRead(0, &g_readBuffer[0], sizeof(g_readBuffer), &result) == OS_EOK);
-    CHECK(result.Flags == 0);
-    memset(&result, 0xFF, sizeof(result));
-    CHECK(LogRead(1, &g_readBuffer[0], sizeof(g_readBuffer), &result) == OS_EOK);
-    CHECK(result.Flags == 0);
-    memset(&result, 0xFF, sizeof(result));
-    CHECK(LogRead(0, &g_readBuffer[0], sizeof(OSKernelLogRecord_t), &result) == OS_EBUFFER);
-    CHECK(result.Flags == 0);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_NONE, UUID_INVALID, 0);
+    __ReadConsole(1, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_NONE, UUID_INVALID, 0);
+    __ReadConsole(0, sizeof(OSKernelLogRecord_t), OS_EBUFFER, OSLOGCONSOLE_NONE, UUID_INVALID, 0);
 }
 
 static void
@@ -553,6 +683,329 @@ __TestPanicMode(void)
     SpinlockReleaseIrq(&g_kernelLog.SyncObject);
     CHECK(g_interruptDepth == 0);
 
+    // A driver has the port. Panic mode only stores the messages, also when
+    // the ring lock is stuck. The serial stub fails on any write.
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "before panic");
+    LogEnterPanicMode();
+    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "during panic");
+    CHECK(__FindMessage("during panic") != UINT64_MAX);
+    SpinlockAcquireIrq(&g_kernelLog.SyncObject);
+    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "lock is stuck");
+    SpinlockReleaseIrq(&g_kernelLog.SyncObject);
+    CHECK(!__SerialContains("panic"));
+    CHECK(g_interruptDepth == 0);
+}
+
+/**
+ * Returns the sequence number of the first message the kernel prints again
+ * after a take-back: the oldest message that starts at most
+ * LOG_PANIC_REPLAY_SIZE bytes before the output cursor. The log must not have
+ * wrapped, so every record from the oldest one on lies next to the one before.
+ */
+static uint64_t
+__ExpectedReplayStart(void)
+{
+    OSKernelLogReadResult_t result;
+    uint64_t                position = g_kernelLog.Tail;
+    size_t                  offset = 0;
+
+    CHECK(g_kernelLog.Head <= g_kernelLog.Capacity);
+    CHECK(LogRead(0, &g_readBuffer[0], sizeof(g_readBuffer), &result) == OS_EOK);
+    while (offset < result.BytesRead) {
+        OSKernelLogRecord_t* record = (OSKernelLogRecord_t*)&g_readBuffer[offset];
+        if (position + LOG_PANIC_REPLAY_SIZE >= g_kernelLog.OutputPosition) {
+            return record->Sequence;
+        }
+        position += record->Size;
+        offset   += record->Size;
+    }
+    return g_kernelLog.HeadSequence;
+}
+
+static void
+__TestConsoleTakeBack(void)
+{
+    uint64_t replayStart;
+    char     wanted[64];
+    char*    takeBackLine;
+
+    // The kernel has the port: nothing to take back.
+    __ResetTest(VIDEO_UART);
+    __LogNumberedMessages(0, 2);
+    LogEnterPanicMode();
+    LogConsoleTakeBack();
+    CHECK(g_resumeCalls == 0);
+    CHECK(!__SerialContains("took the serial port back"));
+
+    // Fewer than LOG_PANIC_REPLAY_SIZE bytes in the log. The replay starts at
+    // the oldest message, and the error message after the release comes last.
+    __ResetTest(VIDEO_UART);
+    __LogNumberedMessages(0, 20);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    CHECK(LogConsoleAcknowledge(g_kernelLog.HeadSequence) == OS_EOK);
+    LogEnterPanicMode();
+    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "fatal error");
+    LogConsoleTakeBack();
+    CHECK(g_resumeCalls == 1);
+    takeBackLine = strstr(&g_serial[0], "[log] the kernel took the serial port back from device 42");
+    CHECK(takeBackLine != NULL);
+    CHECK(strstr(takeBackLine, "] message 0\n") != NULL);
+    CHECK(strstr(takeBackLine, "] message 0\n") < strstr(takeBackLine, "fatal error\n"));
+    CHECK(atomic_load(&g_kernelLog.ConsoleState) == OSLOGCONSOLE_KERNEL);
+    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "after take-back");
+    CHECK(__SerialContains("after take-back\n"));
+
+    // Many more bytes than LOG_PANIC_REPLAY_SIZE. Only the newest are printed
+    // again, from the first message within that many bytes of the cursor. The
+    // release line has sequence 0, so "message N" has sequence N + 1.
+    __ResetTest(VIDEO_UART);
+    LogInitializeFull();
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    __LogNumberedMessages(0, 1000);
+    CHECK(LogConsoleAcknowledge(g_kernelLog.HeadSequence) == OS_EOK);
+    replayStart = __ExpectedReplayStart();
+    CHECK(replayStart > 1 && replayStart < 1000);
+    LogEnterPanicMode();
+    LogConsoleTakeBack();
+    takeBackLine = strstr(&g_serial[0], "[log] the kernel took the serial port back from device 42");
+    CHECK(takeBackLine != NULL);
+    snprintf(&wanted[0], sizeof(wanted), "] message %llu\n", (unsigned long long)(replayStart - 1));
+    CHECK(strstr(takeBackLine, &wanted[0]) != NULL);
+    CHECK(strstr(takeBackLine, "] message ") == strstr(takeBackLine, &wanted[0]));
+    snprintf(&wanted[0], sizeof(wanted), "] message %llu\n", (unsigned long long)(replayStart - 2));
+    CHECK(strstr(takeBackLine, &wanted[0]) == NULL);
+    CHECK(__SerialContains("] message 999\n"));
+    free(g_kernelLog.Data);
+
+    // The port could not be set up. The kernel leaves it alone.
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    g_resumeStatus = OS_ENOTSUPPORTED;
+    LogEnterPanicMode();
+    LogConsoleTakeBack();
+    CHECK(atomic_load(&g_kernelLog.ConsoleState) == OSLOGCONSOLE_DRIVER);
+    CHECK(!__SerialContains("took the serial port back"));
+}
+
+static void
+__TestConsoleQuery(void)
+{
+    OSKernelLogConsoleInfo_t info;
+
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleQuery(NULL) == OS_EINVALPARAMS);
+    memset(&info, 0xFF, sizeof(info));
+    CHECK(LogConsoleQuery(&info) == OS_EOK);
+    CHECK(info.State == OSLOGCONSOLE_KERNEL && info.Device == UUID_INVALID);
+    CHECK(info.Address == PORT_ADDRESS && info.Length == PORT_LENGTH);
+
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    CHECK(LogConsoleQuery(&info) == OS_EOK);
+    CHECK(info.State == OSLOGCONSOLE_DRIVER && info.Device == PORT_DEVICE);
+    CHECK(info.Address == PORT_ADDRESS && info.Length == PORT_LENGTH);
+
+    // No port: no address either.
+    __ResetTest(0);
+    memset(&info, 0xFF, sizeof(info));
+    CHECK(LogConsoleQuery(&info) == OS_EOK);
+    CHECK(info.State == OSLOGCONSOLE_NONE && info.Device == UUID_INVALID);
+    CHECK(info.Address == 0 && info.Length == 0);
+}
+
+static void
+__TestConsoleRelease(void)
+{
+    OSKernelLogReadResult_t result;
+    size_t                  printed;
+    uint64_t                sequence;
+
+    // Everything logged before the release is printed by the kernel, including
+    // the line that names the device. After it nothing is printed.
+    __ResetTest(VIDEO_UART);
+    __LogNumberedMessages(0, 3);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    CHECK(g_releaseCalls == 1);
+    CHECK(__SerialContains("] message 2\n"));
+    CHECK(__SerialContains("releasing the serial port to device 42\n"));
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    CHECK(g_interruptDepth == 0);
+    sequence = g_kernelLog.HeadSequence;
+    result = __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, PORT_DEVICE, sequence);
+    CHECK(result.NextSequence == sequence);
+
+    printed = g_serialLength;
+    __LogNumberedMessages(sequence, 2);
+    LogFlush();
+    CHECK(g_serialLength == printed);
+
+    // A second release fails and changes nothing. It logs no line about a
+    // release that does not happen.
+    CHECK(LogConsoleRelease(OTHER_DEVICE) == OS_EBUSY);
+    CHECK(g_releaseCalls == 1);
+    CHECK(__FindMessage("LogConsoleRelease releasing the serial port to device 7") == UINT64_MAX);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, PORT_DEVICE, sequence);
+
+    // Without a serial port there is nothing to release. Only the failure is
+    // logged.
+    __ResetTest(0);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_ENOENT);
+    CHECK(__FindMessage("LogConsoleRelease releasing the serial port to device 42") == UINT64_MAX);
+    CHECK(g_kernelLog.HeadSequence == 1);
+    CHECK(g_releaseCalls == 0);
+    CHECK(g_interruptDepth == 0);
+
+    // A message that another CPU adds after the waiting messages were printed
+    // is left to the driver side. It is at the console sequence.
+    __ResetTest(VIDEO_UART);
+    g_releaseMessage = "added during release";
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    CHECK(!__SerialContains("added during release"));
+    sequence = __FindMessage("added during release");
+    CHECK(sequence != UINT64_MAX);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, PORT_DEVICE, sequence);
+
+    // Another CPU held OutputState while messages were added, and gave it up
+    // without printing them. The release waits for it and prints them before
+    // the port is released.
+    __ResetTest(VIDEO_UART);
+    atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_PRINTING);
+    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "left to the release");
+    g_idleOnYield = 1;
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    CHECK(g_yields == 1);
+    CHECK(__SerialContains("left to the release\n"));
+    CHECK(__SerialContains("releasing the serial port to device 42\n"));
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, PORT_DEVICE, g_kernelLog.HeadSequence);
+
+    // The FIFO did not drain. The kernel keeps the port and says so.
+    __ResetTest(VIDEO_UART);
+    g_releaseStatus = OS_ETIMEOUT;
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_ETIMEOUT);
+    CHECK(__SerialContains("failed to release the serial port to device 42: "));
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    CHECK(g_interruptDepth == 0);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+    __LogNumberedMessages(0, 1);
+    CHECK(__SerialContains("] message 0\n"));
+
+    // Another CPU prints for too long. The wait ends, and nothing changes.
+    __ResetTest(VIDEO_UART);
+    atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_PRINTING);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EBUSY);
+    CHECK(g_yields > 0 && g_releaseCalls == 0);
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_PRINTING);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+}
+
+static void
+__TestConsoleAcknowledge(void)
+{
+    uint64_t first;
+    uint64_t oldest;
+    char     wanted[96];
+
+    // Only valid while a driver has the port.
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleAcknowledge(0) == OS_ENOTSUPPORTED);
+    __ResetTest(0);
+    CHECK(LogConsoleAcknowledge(0) == OS_ENOTSUPPORTED);
+
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    first = g_kernelLog.HeadSequence;
+    __LogNumberedMessages(first, 5);
+
+    CHECK(LogConsoleAcknowledge(first + 6) == OS_EINVALPARAMS);
+    CHECK(LogConsoleAcknowledge(first + 2) == OS_EOK);
+    CHECK(g_kernelLog.OutputSequence == first + 2);
+    CHECK(__RecordAt(&g_kernelLog, g_kernelLog.OutputPosition)->Sequence == first + 2);
+
+    // Behind the cursor, also by one.
+    CHECK(LogConsoleAcknowledge(first + 1) == OS_EINVALPARAMS);
+    CHECK(LogConsoleAcknowledge(first + 2) == OS_EOK);
+    CHECK(LogConsoleAcknowledge(first + 5) == OS_EOK);
+    CHECK(g_kernelLog.OutputPosition == g_kernelLog.Head);
+
+    // The console sequence stays where the release left it.
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, PORT_DEVICE, first);
+
+    // Messages dropped before the syslog service handed them over are counted
+    // as dropped, and the kernel says so when it prints again.
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    first = g_kernelLog.HeadSequence;
+    __LogNumberedMessages(first, 3000);
+    CHECK(g_kernelLog.TailSequence > first + 10);
+    CHECK(LogConsoleAcknowledge(first + 10) == OS_EOK);
+    CHECK(g_kernelLog.OutputSequence == g_kernelLog.TailSequence);
+    CHECK(g_kernelLog.OutputPosition == __SkipPadding(&g_kernelLog, g_kernelLog.Tail));
+    CHECK(g_kernelLog.OutputDropped == g_kernelLog.TailSequence - (first + 10));
+    snprintf(&wanted[0], sizeof(wanted),
+             "[log] %llu messages were dropped before they were printed\n",
+             (unsigned long long)(g_kernelLog.TailSequence - (first + 10)));
+    oldest = g_kernelLog.TailSequence;
+    CHECK(LogConsoleResume(PORT_DEVICE) == OS_EOK);
+    CHECK(__SerialContains(&wanted[0]));
+    snprintf(&wanted[0], sizeof(wanted), "] message %llu\n", (unsigned long long)oldest);
+    CHECK(__SerialContains(&wanted[0]));
+}
+
+static void
+__TestConsoleResume(void)
+{
+    uint64_t consoleSequence;
+    uint64_t first;
+    size_t   printed;
+
+    // Nothing to resume. The failure is logged.
+    __ResetTest(VIDEO_UART);
+    CHECK(LogConsoleResume(PORT_DEVICE) == OS_ENOENT);
+    CHECK(g_resumeCalls == 0);
+    CHECK(__SerialContains("failed to resume the serial port from device 42: "));
+
+    // Released to another device.
+    CHECK(LogConsoleRelease(PORT_DEVICE) == OS_EOK);
+    consoleSequence = g_kernelLog.HeadSequence;
+    CHECK(LogConsoleResume(OTHER_DEVICE) == OS_EINVALPARAMS);
+    CHECK(g_resumeCalls == 0);
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    CHECK(g_interruptDepth == 0);
+
+    // The port could not be set up again. It stays with the driver. The
+    // texts "message 1" to "message 3" have the sequence numbers first to
+    // first + 2.
+    first = g_kernelLog.HeadSequence;
+    __LogNumberedMessages(1, 3);
+    printed = g_serialLength;
+    g_resumeStatus = OS_ENOTSUPPORTED;
+    CHECK(LogConsoleResume(PORT_DEVICE) == OS_ENOTSUPPORTED);
+    CHECK(g_resumeCalls == 1);
+    CHECK(g_serialLength == printed);
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    CHECK(g_interruptDepth == 0);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, PORT_DEVICE, consoleSequence);
+
+    // The kernel prints from the acknowledged message on, and only once.
+    g_resumeStatus = OS_EOK;
+    CHECK(LogConsoleAcknowledge(first + 1) == OS_EOK);
+    CHECK(LogConsoleResume(PORT_DEVICE) == OS_EOK);
+    CHECK(g_resumeCalls == 2);
+    CHECK(!__Contains(&g_serial[printed], g_serialLength - printed, "] message 1\n"));
+    CHECK(__Contains(&g_serial[printed], g_serialLength - printed, "] message 2\n"));
+    CHECK(strstr(&g_serial[printed], "] message 2\n") < strstr(&g_serial[printed], "] message 3\n"));
+    CHECK(__SerialContains("prints on the serial port again, after device 42\n"));
+    CHECK(g_kernelLog.OutputSequence == g_kernelLog.HeadSequence);
+    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    CHECK(g_interruptDepth == 0);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_KERNEL, UUID_INVALID, 0);
+
+    // The kernel prints new messages again, and can release the port again.
+    __LogNumberedMessages(4, 1);
+    CHECK(__SerialContains("] message 4\n"));
+    CHECK(LogConsoleRelease(OTHER_DEVICE) == OS_EOK);
+    __ReadConsole(0, sizeof(g_readBuffer), OS_EOK, OSLOGCONSOLE_DRIVER, OTHER_DEVICE, g_kernelLog.HeadSequence);
 }
 
 static void
@@ -637,16 +1090,21 @@ main(void)
     __TestHeldUntilOutputExists();
     __TestTruncation();
     __TestReadArguments();
-    __TestReadSerialFlag();
+    __TestReadConsoleState();
     __TestWrapAndDrop();
     __TestOutputDropped();
     __TestUpgrade();
     __TestLateMessageIsPrinted();
     __TestOtherCpuPrinting();
+    __TestConsoleQuery();
+    __TestConsoleRelease();
+    __TestConsoleAcknowledge();
+    __TestConsoleResume();
     __TestTryAcquire();
     __TestManyCpus();
-    // Panic mode cannot be left, so it runs last.
+    // Panic mode cannot be left, so these run last.
     __TestPanicMode();
+    __TestConsoleTakeBack();
     printf("kernel log tests passed\n");
     return 0;
 }

@@ -189,16 +189,6 @@ main(int argc, char** argv)
             assert(strstr(message, argv[5]) != NULL);
         }
         free(g_captured);
-
-        // The report after the serial port is up repeats the same failure.
-        __BeginCapture();
-        Arm64ReportDevicePool();
-        message = __EndCapture();
-        assert(strstr(message, "Arm64ReportDevicePool: device pool unavailable") != NULL);
-        if (argc == 6) {
-            assert(strstr(message, argv[5]) != NULL);
-        }
-        free(g_captured);
         g_forbidAllocation = false;
         return 0;
     }

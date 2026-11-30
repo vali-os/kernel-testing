@@ -3,6 +3,7 @@
 #include "../services/deviced/core/configparser.h"
 #include <ddk/utils.h>
 #include <internal/_syscalls.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +64,27 @@ OSSysLogWrite(
     va_end(arguments);
     puts("");
 }
+
+// Vali's errno.h reads errno through __errno(). The parsers call the host C
+// library's strto* functions, which set the host's errno, so return the
+// host's errno storage. Otherwise an overflow error would never be seen.
+#if defined(_WIN32)
+extern int* _errno(void);
+
+errno_t*
+__errno(void)
+{
+    return _errno();
+}
+#else
+extern int* __errno_location(void);
+
+errno_t*
+__errno(void)
+{
+    return __errno_location();
+}
+#endif
 
 static void
 __FreeDependency(

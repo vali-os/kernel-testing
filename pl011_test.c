@@ -1244,7 +1244,6 @@ __TestSetup(void)
     uint32_t     prepare;
     uint32_t     clock;
     uint32_t     enable;
-    uint32_t     start;
     uint32_t     running;
     uint32_t     destroy;
     uint32_t     stop;
@@ -1254,15 +1253,16 @@ __TestSetup(void)
     assert(port != NULL && port->State == PL011_PORT_READY);
 
     // Prepare comes before any register access, and the interrupt is only
-    // enabled with the port masked and off.
+    // enabled with the port masked and off. The PL011 never masters DMA, so
+    // it stays at DevicePrepare and never asks for DeviceStart.
     prepare = __Find(0, EventPrepare, 0, 0);
     clock = __Find(0, EventClockRate, 0, 0);
     enable = __Find(0, EventInterruptEnable, 0, 0);
-    start = __Find(0, EventStart, 0, 0);
     running = __Find(0, EventWrite, PL011_CR, CR_RUNNING);
     assert(prepare == 0 && __Find(0, EventWrite, ANY, ANY) > clock);
     assert(__Find(0, EventWrite, PL011_IMSC, 0) < enable && __Find(0, EventWrite, PL011_CR, 0) < enable);
-    assert(enable < start && start < running && running < __Find(0, EventProtocol, 0, 0));
+    assert(enable < running && running < __Find(0, EventProtocol, 0, 0));
+    assert(__Count(EventStart, ANY) == 0);
     assert(__Find(0, EventIosetAdd, 0, 0) < __Find(0, EventInterruptAllocate, 0, 0));
     assert(port->Hardware.ClockRate == CLOCK_HZ && g_uart.Ibrd == IBRD_115200);
 
@@ -1328,11 +1328,20 @@ __TestSetupFailures(void)
     assert(__Find(0, EventInterruptDestroy, 0, 0) < __Find(0, EventStop, 0, 0));
     assert(__Count(EventClose, ANY) == 1 && !g_mapped);
 
-    // A failed DeviceStart turns the port off again.
+    // A port that fails to start, with its interrupt in place, is turned off
+    // again. The IFLS write is only made when the port is started.
+    __ResetCase();
+    g_failWriteOffset = PL011_IFLS;
+    assert(__Register() == NULL);
+    assert(__Find(0, EventInterruptDestroy, 0, 0) < __Find(0, EventStop, 0, 0));
+    assert(__Count(EventStop, ANY) == 1 && !g_mapped && !g_interruptEnabled);
+
+    // A deviced that would refuse DeviceStart does not matter, because the
+    // driver never asks for it.
     __ResetCase();
     g_failStage = DeviceStart;
-    assert(__Register() == NULL);
-    assert(__Count(EventStop, ANY) == 1 && !g_mapped && !g_interruptEnabled);
+    assert(__Register() != NULL);
+    __Unregister();
     printf("PL011 setup failures: passed\n");
 }
 

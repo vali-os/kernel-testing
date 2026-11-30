@@ -60,22 +60,37 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define DEPENDENCIES_SOURCE "../../services/deviced/firmware/bindings/dependencies.c"
 #endif
 #include DEPENDENCIES_SOURCE
-#include "../../services/deviced/bus/platform/owners/dependency.c"
+#include "../../services/deviced/dependency/owners.c"
+#include "../../services/deviced/firmware/boards/bcm2712-pins.c"
+#ifndef PINS_SOURCE
+#define PINS_SOURCE "../../services/deviced/bus/platform/owners/pins.c"
+#endif
+#include PINS_SOURCE
 #ifndef PLAN_SOURCE
-#define PLAN_SOURCE "../../services/deviced/bus/platform/lifecycle/plan.c"
+#define PLAN_SOURCE "../../services/deviced/dependency/consumer/plan.c"
 #endif
 #include PLAN_SOURCE
-#ifndef PREPARE_SOURCE
-#define PREPARE_SOURCE "../../services/deviced/bus/platform/requests/prepare.c"
+#ifndef CONSUMER_PREPARE_SOURCE
+#define CONSUMER_PREPARE_SOURCE "../../services/deviced/dependency/consumer/prepare.c"
 #endif
-#include PREPARE_SOURCE
+#include CONSUMER_PREPARE_SOURCE
+#include "../../services/deviced/bus/platform/requests/prepare.c"
 #include "../../services/deviced/bus/platform/requests/ethernet.c"
 #include "../../services/deviced/bus/platform/requests/dma.c"
 #include "../../services/deviced/bus/platform/requests/interrupts.c"
 #include "../../services/deviced/bus/platform/lifecycle/managed-nodes.c"
-#include "../../services/deviced/bus/platform/lifecycle/collect.c"
-#include "../../services/deviced/bus/platform/requests/device.c"
-#include "../../services/deviced/bus/platform/lifecycle/bus.c"
+#ifndef COLLECT_SOURCE
+#define COLLECT_SOURCE "../../services/deviced/bus/platform/lifecycle/collect.c"
+#endif
+#include COLLECT_SOURCE
+#ifndef DEVICE_SOURCE
+#define DEVICE_SOURCE "../../services/deviced/bus/platform/requests/device.c"
+#endif
+#include DEVICE_SOURCE
+#ifndef BUS_SOURCE
+#define BUS_SOURCE "../../services/deviced/bus/platform/lifecycle/bus.c"
+#endif
+#include BUS_SOURCE
 #include "../../services/deviced/bus/platform/lifecycle/startup.c"
 #ifndef CONTROLLERS_SOURCE
 #define CONTROLLERS_SOURCE "../../services/deviced/firmware/bindings/controllers.c"
@@ -91,24 +106,28 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #endif
 #include REGULATORS_SOURCE
 #ifndef SUPPLY_SOURCE
-#define SUPPLY_SOURCE "../../services/deviced/bus/platform/requests/supply.c"
+#define SUPPLY_SOURCE "../../services/deviced/dependency/consumer/supply.c"
 #endif
 #include SUPPLY_SOURCE
-#include "../../services/deviced/bus/platform/requests/clock.c"
+#include "../../services/deviced/dependency/consumer/clock.c"
+#ifndef CONSUMER_WAITING_SOURCE
+#define CONSUMER_WAITING_SOURCE "../../services/deviced/dependency/consumer/waiting.c"
+#endif
+#include CONSUMER_WAITING_SOURCE
 #ifndef WAITING_SOURCE
 #define WAITING_SOURCE "../../services/deviced/bus/platform/lifecycle/waiting.c"
 #endif
 #include WAITING_SOURCE
 #ifndef CONTROLLER_SOURCE
-#define CONTROLLER_SOURCE "../../services/deviced/bus/platform/controller/controller.c"
+#define CONTROLLER_SOURCE "../../services/deviced/dependency/controller/controller.c"
 #endif
 #include CONTROLLER_SOURCE
 #ifndef CONTROLLER_CLOCK_SOURCE
-#define CONTROLLER_CLOCK_SOURCE "../../services/deviced/bus/platform/controller/clock-owner.c"
+#define CONTROLLER_CLOCK_SOURCE "../../services/deviced/dependency/controller/clock-owner.c"
 #endif
 #include CONTROLLER_CLOCK_SOURCE
 #ifndef GPIO_SOURCE
-#define GPIO_SOURCE "../../services/deviced/bus/platform/controller/gpio.c"
+#define GPIO_SOURCE "../../services/deviced/dependency/controller/gpio.c"
 #endif
 #include GPIO_SOURCE
 // The request code reads the clock and sleeps through these two names. The
@@ -118,7 +137,7 @@ int __TestJobSleep(const struct timespec* until);
 #define timespec_get __TestTimespecGet
 #define usched_job_sleep __TestJobSleep
 #ifndef CONTROLLER_CALLS_SOURCE
-#define CONTROLLER_CALLS_SOURCE "../../services/deviced/bus/platform/controller/calls.c"
+#define CONTROLLER_CALLS_SOURCE "../../services/deviced/dependency/controller/calls.c"
 #endif
 #include CONTROLLER_CALLS_SOURCE
 #ifndef REGULATOR_SOURCE
@@ -147,6 +166,10 @@ int __TestJobSleep(const struct timespec* until);
 #define CHECK(value) do { if (!(value)) { printf("line %d: %s\n", __LINE__, #value); fflush(NULL); exit(1); } } while (0)
 
 #include "platform_resources_test.inc"
+// Defined below, next to the lock stubs.
+static void __TestLock(struct PlatformBus* bus);
+static void __TestUnlock(struct PlatformBus* bus);
+static int __DependencyLockHeld(void);
 #include "platform_controller_test.inc"
 #include "platform_supply_test.inc"
 #include "firmware_node_test.inc"
@@ -359,6 +382,35 @@ usched_mtx_unlock(struct usched_mtx* mutex)
     CHECK(g_lockCount && g_locks[--g_lockCount] == mutex);
 }
 
+// The lock of the bus and the dependency lock, in the order deviced takes
+// them. The tests hold both where they call the dependency layer directly.
+static void
+__TestLock(struct PlatformBus* bus)
+{
+    usched_mtx_lock(&bus->Lock);
+    DmDependencyLock();
+}
+
+static void
+__TestUnlock(struct PlatformBus* bus)
+{
+    DmDependencyUnlock();
+    usched_mtx_unlock(&bus->Lock);
+}
+
+// Owners and controller drivers are only reached with the dependency lock
+// held. The fake owners and the fake driver check it with this.
+static int
+__DependencyLockHeld(void)
+{
+    for (unsigned int i = 0; i < g_lockCount; i++) {
+        if (g_locks[i] == &g_dependencyLock) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 struct usched_mtx g_dmDmaLock;
 void DmDriverForgetDevice(uuid_t id) { CHECK(DmDeviceFindLocked(id) == NULL); }
 
@@ -421,9 +473,10 @@ DmDriverFind(uuid_t id, struct DriverIdentification* identification)
 oserr_t
 DmDriverControllerManifest(uuid_t driverHandle, struct DriverControllerManifest* manifest)
 {
-    // deviced takes this lookup with the DMA and bus locks held. It must not
-    // need any other lock, and it is only asked about a known driver.
-    CHECK(g_lockCount == 2 && g_locks[0] == &g_dmDmaLock);
+    // deviced takes this lookup with the DMA lock, the bus lock and the
+    // dependency lock held. It must not need any other lock, and it is only
+    // asked about a known driver.
+    CHECK(g_lockCount == 3 && g_locks[0] == &g_dmDmaLock && g_locks[2] == &g_dependencyLock);
     CHECK(driverHandle != UUID_INVALID && manifest != NULL);
     g_manifestLookups++;
     if (g_manifestStatus != OS_EOK) {

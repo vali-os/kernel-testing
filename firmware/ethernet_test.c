@@ -10,12 +10,21 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/firmware/tree/tree.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../services/deviced/firmware/tree/shared-tree.c"
+#include "../../services/deviced/firmware/tree/node.c"
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
 #include "../../services/deviced/core/io.c"
+#include "../../services/deviced/dependency/owners.c"
+#include "../../services/deviced/dependency/consumer/plan.c"
+#include "../../services/deviced/dependency/consumer/prepare.c"
+#include "../../services/deviced/dependency/consumer/clock.c"
+#include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/bus/rp1/steps.c"
+#include "../../services/deviced/bus/rp1/clocks.c"
+#include "../../services/deviced/bus/rp1/pins.c"
 #include "../../services/deviced/bus/rp1/ethernet.c"
 #include "../../services/deviced/bus/rp1/serial.c"
 // Rp1RuntimeChildHoldsSource is the real one, so the test reaches the source
@@ -23,12 +32,22 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/bus/rp1/runtime-source.c"
 #include "../../services/deviced/bus/rp1/child-resources.c"
 #include "../../librt/libddk/devices/ethernet.c"
+#include "../../librt/libddk/devices/clock.c"
+#include "../../librt/libddk/devices/firmware-node.c"
+// The GEM driver decodes its AXI settings from the node deviced hands out.
+// Decoding the real Pi 5 node checks both sides together.
+#include "../../modules/eth/rp1-gem/axi.c"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 static uint32_t g_registers[3][0x10038 / 4];
 static uint32_t g_original[3][0x10038 / 4];
 static unsigned int g_ios;
+
+// The lock calls of the dependency layer. The test runs on one thread.
+void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+void usched_mtx_lock(struct usched_mtx* mutex) { (void)mutex; }
+void usched_mtx_unlock(struct usched_mtx* mutex) { (void)mutex; }
 static unsigned int g_writes;
 static unsigned int g_failWrite;
 static unsigned int g_failRelease;
@@ -315,6 +334,65 @@ __ConfigurationVariants(
     }
 }
 
+// A GEM child answers firmware node requests before DevicePrepare, and the
+// driver finds its AXI settings in the answer. The Pi 5 tree sets both
+// pipelines to 8 and asks for the AW2B fill.
+static void
+__FirmwareNodeRp1(
+    _In_ struct Rp1Child* mac)
+{
+    struct DeviceFirmwareNodeRequest request = { .Reserved = 1 };
+    DeviceFirmwareNode_t node;
+    Rp1GemAxi_t axi;
+
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_FIRMWARE_NODE, &request, sizeof(request)) == OS_EINVALPARAMS);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_FIRMWARE_NODE, &request, 4) == OS_EINVALPARAMS);
+    CHECK(DeviceFirmwareNodeRead(42, &node) == OS_EOK);
+    CHECK(DeviceFirmwareNodeProperty(&node, "phy-mode", NULL) != NULL);
+    CHECK(Rp1GemAxiDecode(&node, &axi) == OS_EOK);
+    CHECK(axi.Fields == (RP1_GEM_AXI_READ_PIPE | RP1_GEM_AXI_WRITE_PIPE | RP1_GEM_AXI_WRITE_FILL));
+    CHECK(axi.ReadPipe == 8 && axi.WritePipe == 8);
+    DeviceFirmwareNodeDestroy(&node);
+}
+
+// Checks the clock rate answers of a GEM child. Before DevicePrepare every
+// request is refused as busy. After it, pclk and hclk report clk_sys.
+static void
+__ClockRateRp1(
+    _In_ struct Rp1Child* mac,
+    _In_ int              prepared)
+{
+    struct DeviceClockRequest request = { 0 };
+    uint64_t rate = 0;
+
+    if (!prepared) {
+        CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_EBUSY);
+        CHECK(request.Rate == 0);
+        return;
+    }
+
+    for (uint32_t index = 0; index < 2; index++) {
+        request = (struct DeviceClockRequest) { .Index = index };
+        CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_EOK);
+        CHECK(request.Rate == RP1_CLK_SYS_RATE_HZ);
+    }
+    CHECK(DeviceClockGetRate(42, 0, &rate) == OS_EOK && rate == 200000000U);
+
+    request = (struct DeviceClockRequest) { .Index = 2 };
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    request = (struct DeviceClockRequest) { .Index = 3 };
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    request = (struct DeviceClockRequest) { .Index = 0, .Reserved = 1 };
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_EINVALPARAMS);
+    request = (struct DeviceClockRequest) { .Index = 0, .Rate = 1 };
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_EINVALPARAMS);
+    request = (struct DeviceClockRequest) { .Index = 0 };
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, 8) == OS_EINVALPARAMS);
+    // Only the process that prepared the MAC may ask.
+    CHECK(Rp1ChildResourceControl(mac, 2, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_EPERMISSIONS);
+    CHECK(request.Rate == 0);
+}
+
 static void
 __PrepareRp1(
     _In_ struct __EthernetNodes* nodes)
@@ -339,7 +417,11 @@ __PrepareRp1(
     mac.Firmware.Compatible = (const char*)nodes->Mac->Compatible;
     mac.Firmware.CompatibleLength = nodes->Mac->CompatibleLength;
     clock.Firmware.NodeOffset = nodes->Clock->NodeOffset;
+    clock.Firmware.Compatible = (const char*)nodes->Clock->Compatible;
+    clock.Firmware.CompatibleLength = nodes->Clock->CompatibleLength;
     gpio.Firmware.NodeOffset = nodes->Gpio->NodeOffset;
+    gpio.Firmware.Compatible = (const char*)nodes->Gpio->Compatible;
+    gpio.Firmware.CompatibleLength = nodes->Gpio->CompatibleLength;
     clock.Firmware.RegisterCount = 1;
     clock.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 1, .Length = sizeof(g_registers[0]) };
     gpio.Firmware.RegisterCount = 3;
@@ -353,6 +435,14 @@ __PrepareRp1(
     g_registers[0][0x18 / 4] = 1;
     memcpy(g_original, g_registers, sizeof(g_original));
 
+    // The children get their dependency records, and the clock block and the
+    // GPIO block their owners, as Rp1BusCreate does.
+    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
+    }
+    CHECK(Rp1ClocksRegister(&bus) == OS_EOK && bus.Clocks != NULL);
+    CHECK(Rp1PinsRegister(&bus) == OS_EOK && bus.Pins != NULL);
+
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_ETHERNET_CONFIG, &config, sizeof(config)) == OS_EOK);
     CHECK(config.Mode == DeviceEthernetRgmiiId);
     g_clientChild = &mac;
@@ -362,43 +452,48 @@ __PrepareRp1(
     CHECK(DeviceEthernetGetConfiguration(42, &config) == OS_EPROTOCOL);
     CHECK(config.Version == 1);
     g_badVersion = 0;
+    __FirmwareNodeRp1(&mac);
+    __ClockRateRp1(&mac, 0);
     stage = DevicePrepare;
     CHECK(Rp1ChildResourceControl(&mac, 0, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EPERMISSIONS);
     for (failure = 1; failure <= 4; failure++) {
         g_failWrite = failure;
         g_writes = 0;
         CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EUNKNOWN);
-        CHECK(mac.Ethernet == NULL && mac.Resources.State == Rp1ChildNotPrepared && !g_ios);
+        // The clock owner keeps the clock block mapped until it is removed.
+        CHECK(mac.Ethernet == NULL && mac.Consumer.Preparation == NULL && g_ios == 1);
         CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
     }
     g_failWrite = 0;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(mac.Resources.State == Rp1ChildPrepared && g_ios == 3);
+    CHECK(DmConsumerIsPreparedBy(&mac.Consumer, 1) && g_ios == 1);
     CHECK(g_registers[0][0x68 / 4] == 1 && (g_registers[0][0x64 / 4] & RP1_CLK_CTRL_ENABLE));
     CHECK(g_registers[0][0x138 / 4] == 1 && (g_registers[0][0x134 / 4] & RP1_CLK_CTRL_ENABLE));
     CHECK(Rp1ChildResourceControl(&mac, 2, OSIOCTLREQUEST_ETHERNET_PHY_RESET, &reserved, 4) == OS_EPERMISSIONS);
+    // The first pulse maps the control and pad registers of the reset line.
     CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
-    CHECK(g_delayUs == 5000 && (g_registers[1][0x4024 / 4] & 0xf000) == 0xf000);
-    CHECK(Rp1EthernetStatus(&mac, 2) == OS_EPERMISSIONS);
-    CHECK(Rp1EthernetStatus(&mac, 1) == OS_EOK);
+    CHECK(g_delayUs == 5000 && (g_registers[1][0x4024 / 4] & 0xf000) == 0xf000 && g_ios == 3);
+    __ClockRateRp1(&mac, 1);
+    CHECK(Rp1ChildRequirePrepared(&mac, 2) == OS_EPERMISSIONS);
+    CHECK(Rp1ChildRequirePrepared(&mac, 1) == OS_EOK);
     stage = DeviceStop;
     mac.Resources.DmaReferences = 1;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(mac.Resources.State == Rp1ChildPrepared && mac.Ethernet != NULL);
+    CHECK(DmConsumerIsPrepared(&mac.Consumer) && mac.Ethernet != NULL);
     mac.Resources.DmaReferences = 0;
     bus.Runtime = &runtime;
     runtime.Sources[6].Owner = &mac;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(mac.Resources.State == Rp1ChildPrepared && mac.Ethernet != NULL);
+    CHECK(DmConsumerIsPrepared(&mac.Consumer) && mac.Ethernet != NULL);
     runtime.Sources[6].Owner = NULL;
     bus.State = Rp1BusRemoving;
-    CHECK(Rp1EthernetStatus(&mac, 1) == OS_EBUSY);
+    CHECK(Rp1ChildRequirePrepared(&mac, 1) == OS_EBUSY);
     stage = DevicePrepare;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
     // Children other than GEM also refuse prepare and start during removal,
     // and still accept stop.
     CHECK(Rp1ChildResourceControl(&clock, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(clock.Resources.State == Rp1ChildNotPrepared);
+    CHECK(!DmConsumerIsPrepared(&clock.Consumer));
     stage = DeviceStart;
     CHECK(Rp1ChildResourceControl(&clock, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
     stage = DeviceStop;
@@ -406,16 +501,16 @@ __PrepareRp1(
     bus.State = Rp1BusRunning;
     stage = DevicePrepare;
     CHECK(Rp1ChildResourceControl(&clock, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(clock.Resources.State == Rp1ChildPrepared);
+    CHECK(DmConsumerIsPrepared(&clock.Consumer));
     stage = DeviceStop;
     CHECK(Rp1ChildResourceControl(&clock, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(clock.Resources.State == Rp1ChildNotPrepared);
+    CHECK(!DmConsumerIsPrepared(&clock.Consumer));
     bus.Runtime = NULL;
     g_failRelease = 1;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
     CHECK(mac.Ethernet != NULL);
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(!g_ios && !mac.Ethernet && mac.Resources.State == Rp1ChildNotPrepared);
+    CHECK(g_ios == 1 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
     CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
 
     for (failure = 1; failure <= 3; failure++) {
@@ -424,20 +519,44 @@ __PrepareRp1(
         g_writes = 0;
         g_failWrite = failure;
         CHECK(DeviceEthernetResetPhy(42) == OS_EUNKNOWN);
-        CHECK(mac.Resources.State == Rp1ChildNotPrepared && mac.Ethernet != NULL);
+        // A failed pulse blocks DMA and interrupts until the next prepare.
+        CHECK(Rp1EthernetResetFailed(&mac) && mac.Ethernet != NULL);
+        CHECK(Rp1ChildRequirePrepared(&mac, 1) == OS_EBUSY);
         stage = DeviceStart;
         CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
         stage = DeviceStop;
         CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-        CHECK(!g_ios && !mac.Ethernet);
+        CHECK(g_ios == 1 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
         CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
         g_failWrite = 0;
     }
     g_registers[0][0x8010 / 4] = 0x21000;
     stage = DevicePrepare;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_ENOTSUPPORTED);
-    CHECK(!g_ios && !mac.Ethernet);
+    CHECK(g_ios == 1 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
     memcpy(g_registers, g_original, sizeof(g_original));
+
+    // A prepare after a failed pulse undoes the old one first, the reset
+    // line included, and the MAC can be used again.
+    stage = DevicePrepare;
+    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
+    g_writes = 0;
+    g_failWrite = 2;
+    CHECK(DeviceEthernetResetPhy(42) == OS_EUNKNOWN && Rp1EthernetResetFailed(&mac));
+    g_failWrite = 0;
+    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
+    CHECK(!Rp1EthernetResetFailed(&mac) && Rp1ChildRequirePrepared(&mac, 1) == OS_EOK);
+    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
+    stage = DeviceStop;
+    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
+    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
+
+    // The bus ends: the owners go, and with them the last mapping.
+    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
+    }
+    CHECK(Rp1PinsRemove(&bus) == OS_EOK && Rp1ClocksRemove(&bus) == OS_EOK);
+    CHECK(g_ios == 0 && g_owners == NULL);
 }
 
 int

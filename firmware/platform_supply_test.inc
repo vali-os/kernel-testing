@@ -143,23 +143,23 @@ __StoredPlans(struct PlatformBus* bus)
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         if (entry->IsBus) {
-            CHECK(entry->Plan == NULL && entry->PlanCount == 0 && entry->PlanStatus == OS_EOK);
+            CHECK(entry->Consumer.Plan == NULL && entry->Consumer.PlanCount == 0 && entry->Consumer.PlanStatus == OS_EOK);
             continue;
         }
 
         FdtDecodeQuietBegin();
         status = FdtPlatformDependencies(bus->Tree, entry->Firmware.FirmwareNode, &plan);
         FdtDecodeQuietEnd();
-        CHECK(entry->PlanStatus == status);
+        CHECK(entry->Consumer.PlanStatus == status);
         if (status != OS_EOK) {
-            CHECK(entry->Plan == NULL && entry->PlanCount == 0);
+            CHECK(entry->Consumer.Plan == NULL && entry->Consumer.PlanCount == 0);
             broken++;
             continue;
         }
 
-        CHECK(entry->PlanCount == plan.Count && (plan.Count == 0) == (entry->Plan == NULL));
+        CHECK(entry->Consumer.PlanCount == plan.Count && (plan.Count == 0) == (entry->Consumer.Plan == NULL));
         for (uint32_t i = 0; i < plan.Count; i++) {
-            const struct FdtPlatformDependency* stored = &entry->Plan[i];
+            const struct FdtPlatformDependency* stored = &entry->Consumer.Plan[i];
             const struct FdtPlatformDependency* fresh = &plan.Entries[i];
 
             CHECK(stored->Kind == fresh->Kind && stored->NodeOffset == fresh->NodeOffset);
@@ -190,43 +190,43 @@ __SupplyLogging(struct PlatformBus* bus)
 
     // reg-select's own plan has "gpios", which no driver sets up. Collecting
     // it again decodes the plan again, keeps the error and logs nothing.
-    CHECK(broken->PlanStatus == OS_ENOTSUPPORTED && broken->Plan == NULL);
-    PlatformPlanFree(broken);
-    CHECK(broken->PlanStatus == OS_EOK);
-    CHECK(PlatformPlanCollect(broken) == OS_EOK && broken->PlanStatus == OS_ENOTSUPPORTED);
+    CHECK(broken->Consumer.PlanStatus == OS_ENOTSUPPORTED && broken->Consumer.Plan == NULL);
+    DmConsumerPlanFree(&broken->Consumer);
+    CHECK(broken->Consumer.PlanStatus == OS_EOK);
+    CHECK(DmConsumerPlanCollect(&broken->Consumer) == OS_EOK && broken->Consumer.PlanStatus == OS_ENOTSUPPORTED);
     CHECK(__LogProblems() == problems && g_logCounts[OSSYSLOGLEVEL_TRACE] == notices);
     CHECK(!FdtDecodeIsQuiet());
 
     // The waiting check reads the stored plan, and logs nothing either.
-    usched_mtx_lock(&bus->Lock);
-    CHECK(!PlatformWaitingCheck(broken, PlatformWaitingLogNotice));
+    __TestLock(bus);
+    CHECK(!DmConsumerWaitingCheck(&broken->Consumer, DmWaitingLogNotice));
     CHECK(__LogProblems() == problems && g_logCounts[OSSYSLOGLEVEL_TRACE] == notices);
     CHECK(!FdtDecodeIsQuiet());
-    usched_mtx_unlock(&bus->Lock);
+    __TestUnlock(bus);
     CHECK(__Stage(broken, DevicePrepare) == OS_ENOTSUPPORTED);
     CHECK(__LogProblems() > problems);
 
     // A request of the driver is what makes the decoder say why. A device
     // whose plan decoded gives no line at all.
     problems = __LogProblems();
-    CHECK(PlatformPlanRequire(broken) == OS_ENOTSUPPORTED);
+    CHECK(DmConsumerPlanRequire(&broken->Consumer) == OS_ENOTSUPPORTED);
     CHECK(__LogProblems() > problems);
     problems = __LogProblems();
-    CHECK(PlatformPlanRequire(stuck) == OS_EOK && stuck->PlanCount != 0);
+    CHECK(DmConsumerPlanRequire(&stuck->Consumer) == OS_EOK && stuck->Consumer.PlanCount != 0);
     CHECK(__LogProblems() == problems);
 
     // Trace lines are compiled out of this build. A NOTICE line names the
     // first missing dependency.
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformWaitingCheck(stuck, PlatformWaitingLogTrace));
+    __TestLock(bus);
+    CHECK(DmConsumerWaitingCheck(&stuck->Consumer, DmWaitingLogTrace));
     CHECK(g_logCounts[OSSYSLOGLEVEL_TRACE] == notices);
-    CHECK(PlatformWaitingCheck(stuck, PlatformWaitingLogNotice));
+    CHECK(DmConsumerWaitingCheck(&stuck->Consumer, DmWaitingLogNotice));
     CHECK(g_logCounts[OSSYSLOGLEVEL_TRACE] == notices + 1);
     CHECK(strstr(g_logLast, "stuck@5200 waits for supply reg-vin") != NULL);
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         waiting += entry->Binding == PlatformBindingWaiting && !entry->IsBus;
     }
-    usched_mtx_unlock(&bus->Lock);
+    __TestUnlock(bus);
 
     // The report names only the device a known driver matches, plus a summary.
     notices = g_logCounts[OSSYSLOGLEVEL_TRACE];
@@ -287,13 +287,13 @@ __SupplyPrepare(struct PlatformBus* bus, struct PlatformEntry* powered, struct P
     g_fakeController.Rate = 54000000;
     CHECK(__Stage(powered, DevicePrepare) == OS_EOK);
     CHECK(g_fakeController.GpioRequests == requests + 1);
-    CHECK(g_fakeController.Directions[10] == PLATFORM_GPIO_OUTPUT && g_fakeController.Lines[10] == 1);
+    CHECK(g_fakeController.Directions[10] == DM_GPIO_OUTPUT && g_fakeController.Lines[10] == 1);
     CHECK(g_fakeController.Directions[11] == 0 && g_fakeController.Directions[12] == 0);
     CHECK(g_fakeController.Directions[13] == 0);
     CHECK(__ElapsedUs(&start) == 1000);
 
     // Every regulator line counts as a GPIO user: vdd, vio twice and vlow.
-    CHECK(gpio->Controller->GpioUsers == 4);
+    CHECK(gpio->Consumer.Controller->GpioUsers == 4);
     CHECK(DeviceSupplyManage(powered->DeviceId, "vdd") == OS_EBUSY);
 
     // Clock 0 comes from the clock controller driver, clock 1 is fixed.
@@ -327,7 +327,7 @@ __SupplyVoltages(struct PlatformEntry* powered)
     // 3.3 V is state value 0, high on the wire, and waits the settling time.
     start = g_fakeNow;
     CHECK(DeviceSupplySetVoltage(powered->DeviceId, "vio", 3300000) == OS_EOK);
-    CHECK(g_fakeController.Directions[12] == PLATFORM_GPIO_OUTPUT && g_fakeController.Lines[12] == 1);
+    CHECK(g_fakeController.Directions[12] == DM_GPIO_OUTPUT && g_fakeController.Lines[12] == 1);
     CHECK(__ElapsedUs(&start) == 5000);
     CHECK(DeviceSupplyGetVoltage(powered->DeviceId, "vio", &microvolts) == OS_EOK && microvolts == 3300000);
     CHECK(DeviceSupplySetVoltage(powered->DeviceId, "vio", 2500000) == OS_ENOTSUPPORTED);
@@ -350,7 +350,7 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     // vlow is boot-on and believed on. Switching it off sets the direction of
     // its active-low line with the off level, which is high.
     CHECK(DeviceSupplySetState(powered->DeviceId, "vlow", 0) == OS_EOK);
-    CHECK(g_fakeController.Directions[11] == PLATFORM_GPIO_OUTPUT && g_fakeController.Lines[11] == 1);
+    CHECK(g_fakeController.Directions[11] == DM_GPIO_OUTPUT && g_fakeController.Lines[11] == 1);
     CHECK(DeviceSupplySetState(powered->DeviceId, "vlow", 1) == OS_EOK && g_fakeController.Lines[11] == 0);
 
     // A supply without an enable line cannot be switched off.
@@ -393,6 +393,25 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     start = g_fakeNow;
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(__ElapsedUs(&start) == 21000);
+
+    // The clock cannot be read when the start-up time of vdd begins. The
+    // reads are the off-on delay, the GPIO request and then the start-up
+    // deadline. The line was driven on, so it goes back off, and no request
+    // to have vdd on is counted.
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 0);
+    g_fakeNow.tv_sec += 1;
+    g_fakeClockFailIn = 3;
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EUNKNOWN);
+    CHECK(g_fakeClockFailIn == 0 && g_fakeController.Lines[10] == 0);
+    CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OutputState == PlatformRegulatorOutputDrivenOff);
+    CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OnRequests == 0);
+
+    // The retry waits the off-on delay from that switch-off, then the whole
+    // start-up time.
+    start = g_fakeNow;
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(__ElapsedUs(&start) == 21000);
+    CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OnRequests == 1);
 }
 
 static void
@@ -406,26 +425,26 @@ __SupplyStopping(struct PlatformBus* bus, struct PlatformEntry* powered, struct 
     CHECK(DeviceControllerDisable(gpio->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EBUSY);
     CHECK(__Stage(powered, DeviceStop) == OS_EOK);
     CHECK(g_fakeController.Lines[10] == 0 && g_fakeController.Lines[13] == 0 && g_fakeController.Lines[11] == 1);
-    CHECK(gpio->Controller->GpioUsers == 0);
+    CHECK(gpio->Consumer.Controller->GpioUsers == 0);
 
     // The opt-out is kept for the same driver. A device released without
     // DeviceStop still has its supplies switched off.
     requests = g_fakeController.GpioRequests;
     CHECK(__Stage(powered, DevicePrepare) == OS_EOK);
     CHECK(g_fakeController.GpioRequests == requests + 1 && g_fakeController.Lines[10] == 1);
-    CHECK(powered->SupplyManaged != 0);
-    usched_mtx_lock(&bus->Lock);
+    CHECK(powered->Consumer.SupplyManaged != 0);
+    __TestLock(bus);
     PlatformPreparationEnd(powered);
-    usched_mtx_unlock(&bus->Lock);
-    CHECK(powered->Preparation == NULL && powered->SupplyManaged == 0 && g_fakeController.Lines[10] == 0);
-    CHECK(gpio->Controller->GpioUsers == 0);
+    __TestUnlock(bus);
+    CHECK(powered->Consumer.Preparation == NULL && powered->Consumer.SupplyManaged == 0 && g_fakeController.Lines[10] == 0);
+    CHECK(gpio->Consumer.Controller->GpioUsers == 0);
 
     // A new driver does not inherit the opt-out of the last one.
     CHECK(DeviceSupplyManage(powered->DeviceId, "vlow") == OS_EOK);
     registered->DriverPrincipal = 2;
     CHECK(DmHandleIoctl(2, powered->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &(enum DeviceStage) { DevicePrepare }, sizeof(enum DeviceStage)) == OS_EOK);
-    CHECK(powered->SupplyManaged == 0 && g_fakeController.Lines[11] == 0);
+    CHECK(powered->Consumer.SupplyManaged == 0 && g_fakeController.Lines[11] == 0);
     CHECK(DmHandleIoctl(2, powered->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &(enum DeviceStage) { DeviceStop }, sizeof(enum DeviceStage)) == OS_EOK);
     registered->DriverPrincipal = 1;
@@ -434,12 +453,12 @@ __SupplyStopping(struct PlatformBus* bus, struct PlatformEntry* powered, struct 
     // A GPIO controller that is gone cannot switch anything off. The device
     // still stops, without a request, and the ended record is then freed.
     CHECK(__Stage(powered, DevicePrepare) == OS_EOK && g_fakeController.Lines[10] == 1);
-    usched_mtx_lock(&bus->Lock);
-    PlatformControllerEnd(gpio);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    DmControllerEnd(&gpio->Consumer);
+    __TestUnlock(bus);
     requests = g_fakeController.GpioRequests;
     CHECK(__Stage(powered, DeviceStop) == OS_EOK);
-    CHECK(g_fakeController.GpioRequests == requests && gpio->Controller == NULL);
+    CHECK(g_fakeController.GpioRequests == requests && gpio->Consumer.Controller == NULL);
     CHECK(__Stage(gpio, DeviceStop) == OS_EOK);
 }
 
@@ -461,9 +480,9 @@ __SupplySynthetic(struct PlatformBus* bus)
 
     // Regulators with lines wait for their GPIO controller. The one without a
     // line works at once. The device behind an unsupported one waits forever.
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformDependencyFindOwner(bus, &vdd) == NULL && PlatformDependencyFindOwner(bus, &vaux) != NULL);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    CHECK(DmDependencyFindOwner(&vdd) == NULL && DmDependencyFindOwner(&vaux) != NULL);
+    __TestUnlock(bus);
     CHECK(powered->Binding == PlatformBindingWaiting && shared->Binding == PlatformBindingWaiting);
     CHECK(stuck->Binding == PlatformBindingWaiting);
 
@@ -477,9 +496,9 @@ __SupplySynthetic(struct PlatformBus* bus)
     CHECK(stuck->Binding == PlatformBindingWaiting && g_controllerJobCount == 2);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(powered->DeviceId) && !DmDeviceIsBindable(stuck->DeviceId));
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformDependencyFindOwner(bus, &vdd) != NULL);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    CHECK(DmDependencyFindOwner(&vdd) != NULL);
+    __TestUnlock(bus);
 
     // Registration did not touch a single line.
     CHECK(g_fakeController.GpioRequests == 0);
@@ -553,7 +572,7 @@ __SupplyPi4(struct PlatformBus* bus)
     memset(&g_manifest, 0, sizeof(g_manifest));
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_ENABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(emmc->Binding == PlatformBindingWaiting && mailbox->Controller->ClockNodeCount == 1);
+    CHECK(emmc->Binding == PlatformBindingWaiting && mailbox->Consumer.Controller->ClockNodeCount == 1);
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_DISABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
 
@@ -568,7 +587,7 @@ __SupplyPi4(struct PlatformBus* bus)
     g_manifest.ClockRouteCount = 1;
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_ENABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(emmc->Binding == PlatformBindingAllowed && mailbox->Controller->ClockNodeCount == 2);
+    CHECK(emmc->Binding == PlatformBindingAllowed && mailbox->Consumer.Controller->ClockNodeCount == 2);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(emmc->DeviceId));
 
@@ -611,7 +630,7 @@ __SupplyPi4(struct PlatformBus* bus)
     // 3.3 V signaling drives expander line 4 low, then waits 5 ms.
     start = g_fakeNow;
     CHECK(DeviceSupplySetVoltage(emmc->DeviceId, "vqmmc", 3300000) == OS_EOK);
-    CHECK(g_fakeController.Directions[4] == PLATFORM_GPIO_OUTPUT && g_fakeController.Lines[4] == 0);
+    CHECK(g_fakeController.Directions[4] == DM_GPIO_OUTPUT && g_fakeController.Lines[4] == 0);
     CHECK(__ElapsedUs(&start) == 5000);
     CHECK(DeviceSupplyGetVoltage(emmc->DeviceId, "vqmmc", &microvolts) == OS_EOK && microvolts == 3300000);
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vqmmc", 0) == OS_ENOTSUPPORTED);
@@ -619,7 +638,7 @@ __SupplyPi4(struct PlatformBus* bus)
     // Card power: line 6 high. A power cycle has no delays in this tree.
     start = g_fakeNow;
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_EOK);
-    CHECK(g_fakeController.Directions[6] == PLATFORM_GPIO_OUTPUT && g_fakeController.Lines[6] == 1);
+    CHECK(g_fakeController.Directions[6] == DM_GPIO_OUTPUT && g_fakeController.Lines[6] == 1);
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 0) == OS_EOK && g_fakeController.Lines[6] == 0);
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_EOK && g_fakeController.Lines[6] == 1);
     CHECK(__ElapsedUs(&start) == 0);
@@ -629,9 +648,9 @@ __SupplyPi4(struct PlatformBus* bus)
     // voltage regulator is always on and keeps its selection.
     CHECK(__Stage(emmc, DeviceStop) == OS_EOK);
     CHECK(g_fakeController.Lines[6] == 0 && g_fakeController.Lines[4] == 0 && g_fakeController.Clocks[12] == 0);
-    CHECK(mailbox->Controller->GpioUsers == 0);
+    CHECK(mailbox->Consumer.Controller->GpioUsers == 0);
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_DISABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(mailbox->Controller == NULL && __Stage(mailbox, DeviceStop) == OS_EOK);
+    CHECK(mailbox->Consumer.Controller == NULL && __Stage(mailbox, DeviceStop) == OS_EOK);
     memset(&g_manifest, 0, sizeof(g_manifest));
 }

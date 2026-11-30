@@ -55,8 +55,10 @@ MUTATIONS = (
      "        (void)Pl011HardwareReceive(hardware, receive);\n        flags = __Read(hardware, PL011_FR);",
      "        (void)receive;\n        flags = __Read(hardware, PL011_FR);"),
     ("old line not restored after a failed write", "hardware.c",
-     "        __RestoreLine(hardware);\n        return status;",
-     "        (void)__RestoreLine;\n        return status;"),
+     "    status = __ProgramLine(hardware, integer, fraction, control);\n"
+     "    if (status != OS_EOK) {\n        __RestoreLine(hardware);",
+     "    status = __ProgramLine(hardware, integer, fraction, control);\n"
+     "    if (status != OS_EOK) {\n        (void)__RestoreLine;"),
     ("fast handler leaves the causes on", "interrupt.c",
      "    if (interruptTable->WriteIoSpace(registers, PL011_IMSC, 0, PL011_REGISTER_SIZE) != OS_EOK) {",
      "    if (false) {"),

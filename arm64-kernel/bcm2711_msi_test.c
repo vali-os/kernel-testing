@@ -16,17 +16,10 @@
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)
 uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
-void Arm64GicReportInterrupt(uint32_t line);
-#define BCM2711_MSI_VERBOSE_DIAGNOSTICS 1
 #include "../../kernel/arch/aarch64/rpi/bcm2711-msi.c"
 
 static uint32_t g_registers[BCM2711_MSI_REGISTER_LENGTH / 4];
 static unsigned int g_writes;
-static unsigned int g_setWrites;
-static unsigned int g_gicReports;
-static ThreadEntry_t g_diagnosticEntry;
-static void* g_diagnosticArgument;
-static tick_t g_diagnosticTime;
 
 void
 SpinlockConstruct(
@@ -35,53 +28,6 @@ SpinlockConstruct(
     memset(lock, 0, sizeof(*lock));
 }
 
-oserr_t
-ThreadCreate(
-    _In_  const char*   name,
-    _In_  ThreadEntry_t entry,
-    _In_  void*         argument,
-    _In_  unsigned int  flags,
-    _In_  uuid_t        memorySpace,
-    _In_  size_t        kernelStack,
-    _In_  size_t        userStack,
-    _Out_ uuid_t*       handle)
-{
-    CHECK(strcmp(name, "pci-irq-diagnostic") == 0 && flags == THREADING_KERNELMODE);
-    CHECK(memorySpace == UUID_INVALID && kernelStack == 0 && userStack == 0);
-    g_diagnosticEntry = entry;
-    g_diagnosticArgument = argument;
-    *handle = 1;
-    return OS_EOK;
-}
-
-void
-SystemTimerGetTimestamp(
-    _Out_ tick_t* now)
-{
-    *now = g_diagnosticTime;
-}
-
-void
-SystemTimerGetWallClockTime(
-    _Out_ OSTimestamp_t* now)
-{
-    now->Seconds = g_diagnosticTime / NSEC_PER_SEC;
-    now->Nanoseconds = 0;
-}
-oserr_t
-SchedulerSleep(
-    _In_ OSTimestamp_t* deadline)
-{
-    g_diagnosticTime = deadline->Seconds * NSEC_PER_SEC;
-    return OS_EOK;
-}
-
-void
-Arm64GicReportInterrupt(uint32_t line)
-{
-    CHECK(line == 180);
-    g_gicReports++;
-}
 static int g_failMap;
 static uint32_t g_failReadbackOffset;
 static uint32_t g_seen;
@@ -109,21 +55,15 @@ Arm64MapDevice(uint64_t physical, uint64_t length)
 void
 WriteVolatileMemory(volatile void* pointer, void* data, size_t length)
 {
-    struct __BcmMsiController* controller;
     uint32_t offset = (uint32_t)((uintptr_t)pointer - (uintptr_t)g_registers);
     uint32_t value = *(uint32_t*)data;
 
     CHECK(length == 4 && offset < sizeof(g_registers));
     g_writes++;
-    if (offset == 0x4504) {
-        controller = atomic_load(&g_diagnosticController);
-        CHECK(atomic_load(&controller->Diagnostics.InjectionLock.Current) == 1);
-        CHECK(value != 0 && (value & (value - 1)) == 0);
-        CHECK(value == atomic_load(&controller->Claimed));
-        CHECK((value & g_registers[0x450c / 4]) == 0);
-        g_setWrites++;
-        g_registers[0x4500 / 4] |= value;
-    } else if (offset == 0x4508) {
+    // Only devices raise messages. The backend never writes the set register
+    // (0x4504). The tests raise messages by setting status bits directly.
+    CHECK(offset != 0x4504);
+    if (offset == 0x4508) {
         g_registers[0x4500 / 4] &= ~value;
     } else if (offset == 0x4510) {
         g_registers[0x450c / 4] |= value;

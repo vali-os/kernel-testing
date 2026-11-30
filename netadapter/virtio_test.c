@@ -840,6 +840,9 @@ main(
     __TestDeviceDestroy();
     __TestDmaFailures();
     __TestCloseHistory();
+    // The session cases make no transmit checks, so only the full build reads
+    // the submission count.
+    (void)g_submissions;
     free(g_device.Closed);
     puts("virtio-net: failed-destroy retention/retry, 64 open/close cycles and retained endpoint retries passed");
     return 0;

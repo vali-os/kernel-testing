@@ -122,8 +122,8 @@ __FakeElapsedMs(const struct timespec* start)
 static int
 __FakeSend(uuid_t deviceId)
 {
-    // Requests are only sent with the bus lock held.
-    CHECK(g_lockCount >= 1);
+    // Requests are only sent with the dependency lock held.
+    CHECK(__DependencyLockHeld());
     g_fakeController.Requests++;
     g_fakeController.LastDevice = deviceId;
     return g_fakeController.Mode == FakeControllerSendFails ? -1 : 0;
@@ -413,7 +413,7 @@ __SupplyRelease(void* context, void* token)
     return OS_EOK;
 }
 
-static const struct PlatformDependencyOperations g_testSupplyOperations = {
+static const struct DmDependencyOperations g_testSupplyOperations = {
     .Acquire = __SupplyAcquire, .Release = __SupplyRelease
 };
 
@@ -619,7 +619,7 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
     CHECK(DmHandleIoctl(1, mailbox->DeviceId, OSIOCTLREQUEST_CONTROLLER_ENABLE, &body, sizeof(body)) == OS_EINVALPARAMS);
     CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_ENOENT);
-    CHECK(mailbox->Controller == NULL);
+    CHECK(mailbox->Consumer.Controller == NULL);
 
     // The controller rules come from the manifest of the driver the device
     // record names. A failed lookup fails the enable before anything changes.
@@ -628,7 +628,7 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
     lookups = g_manifestLookups;
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_ENOENT);
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_ENOENT);
-    CHECK(mailbox->Controller == NULL && g_manifestLookups == lookups + 2);
+    CHECK(mailbox->Consumer.Controller == NULL && g_manifestLookups == lookups + 2);
     g_manifestStatus = OS_EOK;
 
     // Only the binding job binds a waiting device. When the job cannot be
@@ -667,14 +667,14 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     CHECK(g_fakeController.SetEnabled == 1 && g_fakeController.Clocks[7] == 1);
     CHECK(g_fakeController.LastDevice == mailbox->DeviceId && g_fakeController.LastClock == 7);
     g_fakeController.Rate = 54000000;
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformPreparedClockRate(held, 1, 0, &rate) == OS_EOK && rate == 54000000);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    CHECK(DmConsumerPreparedClockRate(&held->Consumer, 1, 0, &rate) == OS_EOK && rate == 54000000);
+    __TestUnlock(bus);
 
     // Disabling fails while the clock is in use, and leaves GPIO enabled too.
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
-    CHECK(PlatformGpioIsReady(bus, __Phandle(bus, 203)));
+    CHECK(DmGpioIsReady(__Phandle(bus, 203)));
     CHECK(__Stage(held, DeviceStop) == OS_EOK);
     CHECK(g_fakeController.SetEnabled == 2 && g_fakeController.Clocks[7] == 0);
 
@@ -688,7 +688,7 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     // The driver's error reaches the device that is being prepared.
     g_fakeController.Clocks[7] = 0;
     g_fakeController.Result = OS_EDEVFAULT;
-    CHECK(__Stage(held, DevicePrepare) == OS_EDEVFAULT && held->Preparation == NULL);
+    CHECK(__Stage(held, DevicePrepare) == OS_EDEVFAULT && held->Consumer.Preparation == NULL);
     g_fakeController.Result = OS_EOK;
 
     // A driver that never answers fails the request at the deadline. The
@@ -696,16 +696,16 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     g_fakeController.Mode = FakeControllerSilent;
     g_fakeController.Abandoned = 0;
     start = g_fakeNow;
-    CHECK(__Stage(held, DevicePrepare) == OS_ETIMEOUT && held->Preparation == NULL);
-    CHECK(__FakeElapsedMs(&start) == PLATFORM_CONTROLLER_CALL_DEADLINE_MS);
-    CHECK(g_fakeController.Abandoned == 1 && mailbox->Controller != NULL);
+    CHECK(__Stage(held, DevicePrepare) == OS_ETIMEOUT && held->Consumer.Preparation == NULL);
+    CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_CALL_DEADLINE_MS);
+    CHECK(g_fakeController.Abandoned == 1 && mailbox->Consumer.Controller != NULL);
     g_fakeController.Mode = FakeControllerAnswers;
 }
 
 static void
 __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, struct PlatformEntry* held)
 {
-    struct PlatformController* controller;
+    struct DmController* controller;
     uint32_t                   clockNodes;
 
     // The registration of a clock node points into the controller record.
@@ -713,25 +713,25 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     // stay, whatever asks for them to go.
     g_fakeController.Clocks[7] = 0;
     CHECK(__Stage(held, DevicePrepare) == OS_EOK);
-    controller = mailbox->Controller;
+    controller = mailbox->Consumer.Controller;
     clockNodes = controller->ClockNodeCount;
     CHECK(clockNodes != 0);
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformControllerClocksUnregister(controller) == OS_EBUSY);
+    __TestLock(bus);
+    CHECK(DmControllerClocksUnregister(controller) == OS_EBUSY);
     CHECK(controller->ClockNodeCount == clockNodes);
     for (uint32_t i = 0; i < clockNodes; i++) {
-        CHECK(__FindNodeOwner(bus, controller->ClockNodes[i].Node) != NULL);
+        CHECK(__FindNodeOwner(controller->ClockNodes[i].Node) != NULL);
     }
     CHECK(__ControllerFree(controller) == OS_EBUSY);
-    CHECK(mailbox->Controller == controller && controller->State == PlatformControllerEnded);
+    CHECK(mailbox->Consumer.Controller == controller && controller->State == DmControllerEnded);
     CHECK(controller->ClockNodeCount == clockNodes);
-    usched_mtx_unlock(&bus->Lock);
+    __TestUnlock(bus);
 
     // The release reaches the record through the registration. Had the record
     // been freed, the address sanitizer would stop the test here. With the
     // last user gone, the ended record is freed.
     CHECK(__Stage(held, DeviceStop) == OS_EOK);
-    CHECK(mailbox->Controller == NULL);
+    CHECK(mailbox->Consumer.Controller == NULL);
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
 
     // With a clock route the controller has two clock nodes. A clock held on
@@ -741,16 +741,16 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     g_manifest.ClockRoutes[0].ControllerClock = 12;
     g_manifest.ClockRouteCount = 1;
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    controller = mailbox->Controller;
+    controller = mailbox->Consumer.Controller;
     CHECK(controller->ClockNodeCount == 2);
     CHECK(__Stage(held, DevicePrepare) == OS_EOK);
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformDependencyUsers(bus, controller->ClockNodes[0].Node) == 1);
-    CHECK(PlatformDependencyUsers(bus, controller->ClockNodes[1].Node) == 0);
-    CHECK(PlatformControllerClocksUnregister(controller) == OS_EBUSY);
+    __TestLock(bus);
+    CHECK(DmDependencyUsers(controller->ClockNodes[0].Node) == 1);
+    CHECK(DmDependencyUsers(controller->ClockNodes[1].Node) == 0);
+    CHECK(DmControllerClocksUnregister(controller) == OS_EBUSY);
     CHECK(controller->ClockNodeCount == 2);
-    CHECK(__FindNodeOwner(bus, controller->ClockNodes[1].Node) != NULL);
-    usched_mtx_unlock(&bus->Lock);
+    CHECK(__FindNodeOwner(controller->ClockNodes[1].Node) != NULL);
+    __TestUnlock(bus);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
     CHECK(__Stage(held, DeviceStop) == OS_EOK);
 
@@ -758,7 +758,7 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     memset(&g_manifest, 0, sizeof(g_manifest));
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(mailbox->Controller->ClockNodeCount == 1);
+    CHECK(mailbox->Consumer.Controller->ClockNodeCount == 1);
 }
 
 static void
@@ -767,30 +767,30 @@ __ControllerGpio(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     uint32_t expander = __Phandle(bus, 203);
     uint32_t value = 7;
 
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformGpioSetDirection(bus, expander, 4, PLATFORM_GPIO_OUTPUT, 1) == OS_EOK);
-    CHECK(g_fakeController.Directions[4] == PLATFORM_GPIO_OUTPUT && g_fakeController.Lines[4] == 1);
-    CHECK(PlatformGpioSetValue(bus, expander, 4, 0) == OS_EOK && g_fakeController.Lines[4] == 0);
-    CHECK(PlatformGpioGetValue(bus, expander, 4, &value) == OS_EOK && value == 0);
-    CHECK(PlatformGpioSetValue(bus, expander, 4, 2) == OS_EINVALPARAMS);
-    CHECK(PlatformGpioSetDirection(bus, expander, 4, PLATFORM_GPIO_INPUT, 1) == OS_EINVALPARAMS);
-    CHECK(PlatformGpioSetDirection(bus, expander, 4, 3, 0) == OS_EINVALPARAMS);
-    CHECK(PlatformGpioSetValue(bus, __Phandle(bus, 206), 1, 1) == OS_ENOENT);
+    __TestLock(bus);
+    CHECK(DmGpioSetDirection(expander, 4, DM_GPIO_OUTPUT, 1) == OS_EOK);
+    CHECK(g_fakeController.Directions[4] == DM_GPIO_OUTPUT && g_fakeController.Lines[4] == 1);
+    CHECK(DmGpioSetValue(expander, 4, 0) == OS_EOK && g_fakeController.Lines[4] == 0);
+    CHECK(DmGpioGetValue(expander, 4, &value) == OS_EOK && value == 0);
+    CHECK(DmGpioSetValue(expander, 4, 2) == OS_EINVALPARAMS);
+    CHECK(DmGpioSetDirection(expander, 4, DM_GPIO_INPUT, 1) == OS_EINVALPARAMS);
+    CHECK(DmGpioSetDirection(expander, 4, 3, 0) == OS_EINVALPARAMS);
+    CHECK(DmGpioSetValue(__Phandle(bus, 206), 1, 1) == OS_ENOENT);
     g_fakeController.Result = OS_EDEVFAULT;
-    CHECK(PlatformGpioGetValue(bus, expander, 4, &value) == OS_EDEVFAULT);
+    CHECK(DmGpioGetValue(expander, 4, &value) == OS_EDEVFAULT);
     g_fakeController.Result = OS_EOK;
-    CHECK(PlatformGpioAddUser(bus, expander) == OS_EOK);
-    usched_mtx_unlock(&bus->Lock);
+    CHECK(DmGpioAddUser(expander) == OS_EOK);
+    __TestUnlock(bus);
 
     // A GPIO user blocks disabling GPIO until it is gone.
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EBUSY);
-    usched_mtx_lock(&bus->Lock);
-    PlatformGpioRemoveUser(bus, expander);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    DmGpioRemoveUser(expander);
+    __TestUnlock(bus);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformGpioSetValue(bus, expander, 4, 1) == OS_ENOENT);
-    usched_mtx_unlock(&bus->Lock);
+    __TestLock(bus);
+    CHECK(DmGpioSetValue(expander, 4, 1) == OS_ENOENT);
+    __TestUnlock(bus);
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
 }
 
@@ -804,22 +804,22 @@ __ControllerGone(struct PlatformBus* bus, struct PlatformEntry* mailbox, struct 
     // A request that cannot be sent means the driver is gone. The controller
     // ends, and later requests fail inside deviced without being sent.
     g_fakeController.Mode = FakeControllerSendFails;
-    usched_mtx_lock(&bus->Lock);
-    CHECK(PlatformGpioGetValue(bus, expander, 4, &value) == OS_ECONNABORTED);
-    CHECK(!PlatformGpioIsReady(bus, expander));
+    __TestLock(bus);
+    CHECK(DmGpioGetValue(expander, 4, &value) == OS_ECONNABORTED);
+    CHECK(!DmGpioIsReady(expander));
     requests = g_fakeController.Requests;
-    CHECK(PlatformGpioSetValue(bus, expander, 4, 1) == OS_ENOTCONNECTED);
-    CHECK(PlatformGpioAddUser(bus, expander) == OS_ENOTCONNECTED);
+    CHECK(DmGpioSetValue(expander, 4, 1) == OS_ENOTCONNECTED);
+    CHECK(DmGpioAddUser(expander) == OS_ENOTCONNECTED);
     CHECK(g_fakeController.Requests == requests);
-    usched_mtx_unlock(&bus->Lock);
+    __TestUnlock(bus);
 
     // The ended clock owner no longer counts, and the record is freed by the
     // next request because nothing uses it.
     CHECK(__Stage(held, DevicePrepare) == OS_ENOTSUPPORTED);
-    CHECK(mailbox->Controller == NULL);
+    CHECK(mailbox->Consumer.Controller == NULL);
     g_fakeController.Mode = FakeControllerTransportError;
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(__Stage(held, DevicePrepare) == OS_ECONNABORTED && mailbox->Controller == NULL);
+    CHECK(__Stage(held, DevicePrepare) == OS_ECONNABORTED && mailbox->Consumer.Controller == NULL);
 
     // Enabling again replaces the ended record.
     g_fakeController.Mode = FakeControllerAnswers;
@@ -830,17 +830,21 @@ __ControllerGone(struct PlatformBus* bus, struct PlatformEntry* mailbox, struct 
     // without another request to the gone driver.
     g_fakeController.Clocks[7] = 0;
     CHECK(__Stage(held, DevicePrepare) == OS_EOK && g_fakeController.Clocks[7] == 1);
-    usched_mtx_lock(&bus->Lock);
-    PlatformControllerEnd(mailbox);
-    usched_mtx_unlock(&bus->Lock);
-    CHECK(mailbox->Controller != NULL);
+    __TestLock(bus);
+    DmControllerEnd(&mailbox->Consumer);
+    __TestUnlock(bus);
+    CHECK(mailbox->Consumer.Controller != NULL);
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EBUSY);
     requests = g_fakeController.Requests;
     CHECK(__Stage(held, DeviceStop) == OS_EOK);
-    CHECK(g_fakeController.Requests == requests && mailbox->Controller == NULL);
-    usched_mtx_lock(&bus->Lock);
-    PlatformControllerEnd(mailbox);
-    usched_mtx_unlock(&bus->Lock);
+    CHECK(g_fakeController.Requests == requests && mailbox->Consumer.Controller == NULL);
+
+    // The freed record has left the list of controllers too. No other device
+    // is a controller here, so the list is empty.
+    CHECK(DmControllerNext(NULL) == NULL);
+    __TestLock(bus);
+    DmControllerEnd(&mailbox->Consumer);
+    __TestUnlock(bus);
     CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
 }
 
@@ -859,5 +863,5 @@ __ControllerSynthetic(struct PlatformBus* bus)
     __ControllerKeptRecord(bus, mailbox, held);
     __ControllerGpio(bus, mailbox);
     __ControllerGone(bus, mailbox, held);
-    CHECK(mailbox->Controller == NULL && held->Preparation == NULL && mailbox->Preparation == NULL);
+    CHECK(mailbox->Consumer.Controller == NULL && held->Consumer.Preparation == NULL && mailbox->Consumer.Preparation == NULL);
 }
