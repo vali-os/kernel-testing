@@ -20,14 +20,22 @@ static USBTransfer_t g_metadata;
 static SHMTransfer_t g_buffer;
 
 // Control transfer state for UsbExecutePacket. The pool is filled with
-// STALE_BYTE on allocation, and the host double writes DEVICE_BYTE for each
-// data byte the device sent.
+// STALE_BYTE on allocation. For each data byte the device sent, the host
+// double writes the next byte of g_deviceReply, or DEVICE_BYTE when
+// g_deviceReply is NULL.
 #define STALE_BYTE  0xA5
 #define DEVICE_BYTE 0x3C
 #define CALLER_BYTE 0xCC
-static uint8_t  g_poolStorage[64];
-static size_t   g_deviceBytes;
-static unsigned g_allowedLogLines;
+static uint8_t        g_poolStorage[128];
+static const uint8_t* g_deviceReply;
+static size_t         g_deviceBytes;
+static unsigned       g_allowedLogLines;
+
+// mstr_new_u16 double. It records how many UTF-16 characters it found before
+// the terminator, and returns g_string unless g_stringAllocationFails is set.
+static mstring_t g_string;
+static size_t    g_stringLength;
+static int       g_stringAllocationFails;
 
 size_t MemoryPageSize(void) { return 4096; }
 // __GrachtAwaitCompleted logs when it cannot abandon a request. The doubles
@@ -57,6 +65,14 @@ oserr_t BufferPoolFree(BufferPool_t* pool, void* address)
 }
 uuid_t BufferPoolHandle(BufferPool_t* pool) { return 42; }
 size_t BufferPoolOffset(BufferPool_t* pool, void* address) { return 4121; }
+mstring_t* mstr_new_u16(const short* str)
+{
+    g_stringLength = 0;
+    while (str[g_stringLength] != 0) {
+        g_stringLength++;
+    }
+    return g_stringAllocationFails ? NULL : &g_string;
+}
 gracht_client_t* GetGrachtClient(void) { return (void*)1; }
 uuid_t OSProcessCurrentID(void) { return 2; }
 oserr_t OSGrantTokenCreate(uuid_t id, const GrantTokenOptions_t* options, GrantToken_t* token)
@@ -88,7 +104,11 @@ int ctt_usbhost_queue(gracht_client_t* c, struct gracht_message_context* m,
     assert(__FromUSBTransfer(transfer, &g_metadata, &g_buffer) == OS_EOK);
     if (g_metadata.Type == USBTRANSFER_TYPE_CONTROL && g_metadata.Direction == USBTRANSFER_DIRECTION_IN) {
         assert(sizeof(usb_packet_t) + g_deviceBytes <= sizeof(g_poolStorage));
-        memset(&g_poolStorage[sizeof(usb_packet_t)], DEVICE_BYTE, g_deviceBytes);
+        if (g_deviceReply != NULL) {
+            memcpy(&g_poolStorage[sizeof(usb_packet_t)], g_deviceReply, g_deviceBytes);
+        } else {
+            memset(&g_poolStorage[sizeof(usb_packet_t)], DEVICE_BYTE, g_deviceBytes);
+        }
     }
     g_sends++;
     return g_sendError;
@@ -178,6 +198,82 @@ TestExecutePacket(
     g_completed = 13;
 }
 
+/**
+ * @brief Read string 5 through UsbGetStringDescriptor. The device replies
+ * with replyBytes bytes of reply, and the reply starts with bLength.
+ */
+static enum USBTransferCode
+__GetString(
+    _In_  usb_device_context_t* device,
+    _In_  const uint8_t*        reply,
+    _In_  size_t                replyBytes,
+    _Out_ mstring_t**           stringOut)
+{
+    enum USBTransferCode result;
+
+    *stringOut = NULL;
+    g_deviceReply = reply;
+    g_deviceBytes = replyBytes;
+    g_completed = sizeof(usb_packet_t) + replyBytes;
+    g_remoteError = OS_EOK;
+    g_stringLength = (size_t)-1;
+    result = UsbGetStringDescriptor(device, USB_LANGUAGE_ENGLISH, 5, stringOut);
+    g_deviceReply = NULL;
+    assert(g_tokens == g_revokes);
+    return result;
+}
+
+static void
+TestStringDescriptor(
+    _In_ usb_device_context_t* device)
+{
+    // The request reads 64 bytes: the 2 header bytes, 60 string bytes and 2
+    // spare bytes for the terminator.
+    uint8_t    reply[64];
+    mstring_t* string;
+
+    // "ABCD" in UTF-16, followed by bytes that must not be read as text.
+    memset(reply, 'x', sizeof(reply));
+    memcpy(reply, (uint8_t[]) { 10, USB_DESCRIPTOR_STRING, 'A', 0, 'B', 0, 'C', 0, 'D', 0 }, 10);
+    assert(__GetString(device, reply, sizeof(reply), &string) == USBTRANSFERCODE_SUCCESS);
+    assert(string == &g_string && g_stringLength == 4);
+
+    // A bLength below 2 has no room for the header. It gives an empty string
+    // and a warning, and nothing is written before desc->string.
+    for (uint8_t length = 0; length < 2; length++) {
+        reply[0] = length;
+        g_allowedLogLines = 1;
+        assert(__GetString(device, reply, sizeof(reply), &string) == USBTRANSFERCODE_SUCCESS);
+        assert(string == &g_string && g_stringLength == 0 && g_allowedLogLines == 0);
+    }
+
+    // bLength 255 claims more data than was read. The string stops at the
+    // 30 characters that fit, and the terminator stays inside the allocation.
+    for (size_t i = 2; i < sizeof(reply); i += 2) {
+        reply[i] = 'A';
+        reply[i + 1] = 0;
+    }
+    reply[0] = 255;
+    assert(__GetString(device, reply, sizeof(reply), &string) == USBTRANSFERCODE_SUCCESS);
+    assert(string == &g_string && g_stringLength == 30);
+
+    // An odd bLength ends in half a character. The half is dropped, so the
+    // terminator starts on a character boundary.
+    reply[0] = 7;
+    assert(__GetString(device, reply, sizeof(reply), &string) == USBTRANSFERCODE_SUCCESS);
+    assert(string == &g_string && g_stringLength == 2);
+
+    // A string that cannot be allocated fails the request.
+    reply[0] = 10;
+    g_stringAllocationFails = 1;
+    g_allowedLogLines = 1;
+    assert(__GetString(device, reply, sizeof(reply), &string) == USBTRANSFERCODE_BUFFERERROR);
+    assert(string == NULL && g_allowedLogLines == 0);
+    g_stringAllocationFails = 0;
+
+    g_completed = 13;
+}
+
 int main(void)
 {
     usb_device_context_t device = { .controller_device_id = 4, .controller_driver_id = 5, .device_mps = 64 };
@@ -224,6 +320,7 @@ int main(void)
     }
 
     TestExecutePacket(&device);
+    TestStringDescriptor(&device);
     puts("USB clients: typed metadata, token-relative ranges, scopes, acknowledgement lifetime and RPC failures passed");
     return 0;
 }

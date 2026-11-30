@@ -86,6 +86,15 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
                 'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), bytesReceived);\n'
                 '        memset((char*)buffer + bytesReceived, 0, length - bytesReceived);',
                 'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), length);'),
+            'terminate at bLength': (
+                'descBytes[offsetof(usb_unicode_string_descriptor_t, string) + stringBytes] = 0;\n'
+                '    descBytes[offsetof(usb_unicode_string_descriptor_t, string) + stringBytes + 1] = 0;',
+                '(void)descBytes;\n'
+                '    desc->string[desc->length - 2] = 0;\n'
+                '    desc->string[desc->length - 1] = 0;'),
+            'keep half a character': (
+                'stringBytes &= ~(size_t)1;',
+                '(void)0;'),
         }
         usb_source = (ROOT / 'librt/libusb/functions.c').read_text()
         for name, (before, after) in usb_mutations.items():
