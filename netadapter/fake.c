@@ -1,4 +1,4 @@
-#include <ddk/convert/grants.h>
+#include <os/convert/grants.h>
 /**
  * Software-only v2 controller for trusted Vali test images.
  *
@@ -87,7 +87,7 @@ static bool Active(struct gracht_message* m, const struct ctt_netadapter_session
 static struct ctt_netadapter_info Info(void)
 {
     struct ctt_netadapter_info info = {
-        .port_count = 1, .min_version = 2, .max_version = 2,
+        .port_count = 1, .min_version = 3, .max_version = 3,
         .framing = CTT_NETADAPTER_FRAMING_ETHERNET, .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL,
         .min_mtu = 1500, .max_mtu = 1500, .current_mtu = 1500, .max_frame_size = 1514,
         .buffer_alignment = 1, .max_pools = POOLS, .max_pool_bytes = 128 * 1024,
@@ -152,7 +152,8 @@ static bool SamePacket(const struct ctt_netadapter_packet* a, const struct ctt_n
 {
     return a->id.queue_id == b->id.queue_id && a->id.pool_id == b->id.pool_id &&
         a->id.slot_id == b->id.slot_id && a->id.submission_sequence == b->id.submission_sequence &&
-        a->data_offset == b->data_offset && a->length == b->length && a->flags == b->flags;
+        a->data_offset == b->data_offset && a->length == b->length && a->flags == b->flags &&
+        a->checksum_start == b->checksum_start && a->checksum_offset == b->checksum_offset;
 }
 static bool SamePool(const struct ctt_netadapter_pool* a, const struct ctt_netadapter_pool* b)
 {
@@ -170,7 +171,8 @@ static oserr_t Admit(enum ctt_netadapter_direction direction, const struct ctt_n
     if (!packet->id.submission_sequence || packet->id.submission_sequence <= slot->Sequence) return OS_EINVALPARAMS;
     slot->Sequence = packet->id.submission_sequence; // rejected descriptors also consume slot sequence
     if (slot->Owned) return OS_EBUSY;
-    if (packet->flags || packet->data_offset > pool->Description.slot_size ||
+    if (packet->flags || packet->checksum_start || packet->checksum_offset ||
+        packet->data_offset > pool->Description.slot_size ||
         packet->length > pool->Description.slot_size - packet->data_offset ||
         (direction == TX && (packet->length < 14 || packet->length > 1514)) ||
         (direction == RX && packet->length < 1514)) return OS_EINVALPARAMS;

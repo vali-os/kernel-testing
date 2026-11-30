@@ -25,7 +25,7 @@ static unsigned int g_destroyAttempts[4];
 static unsigned int g_disabled;
 
 void
-SystemDebug(
+OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
     _In_ const char*        format, ...)
 {

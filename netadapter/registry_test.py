@@ -29,11 +29,11 @@ int ioset(int);
 int ioset_ctrl(int, int, int, struct ioset_event*);
 int ioset_wait(int, struct ioset_event*, int, struct timespec*);
 ''')
-    includes = ["testing/include", "testing", "services/netd/adapters",
+    includes = ["testing/include", "testing", "services/netd/adapters/session", "services/netd/adapters/registry",
                 "librt/libos/include", "librt/libgracht/include", "librt/libddk/include"]
     sources = ["testing/netadapter/registry_test.c", "testing/net_shm_mock.c"]
-    sources += [f"services/netd/adapters/{name}.c" for name in
-                ("adapter", "buffers", "queue", "rx", "tx", "scheduler", "events")]
+    sources += [f"services/netd/adapters/session/{name}.c" for name in
+                ("session", "buffers", "leases", "batches", "rx", "tx", "request-scheduler", "events")]
     command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L",
                "-DVALI", "-DTIME_MONOTONIC=2", "-DSERVICEAPI=static inline", "-DSERVICEABI=",
                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare",

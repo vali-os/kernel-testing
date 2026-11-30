@@ -1,5 +1,5 @@
 #include <internal/_shm_transfer.h>
-#include <ddk/convert/grants.h>
+#include <os/convert/grants.h>
 /** Exercise the real driver and netd session engine against a deterministic DMA
  * boundary. Generated handlers are called directly; virtio_ipc_test.c covers
  * actual IPC, PCI transport and interrupt delivery in the guest.
@@ -7,8 +7,9 @@
 #include "virtio-net.h"
 #include "fake.h"
 #include <string.h>
-#include "adapter.h"
+#include "session.h"
 #include "net_shm_mock.h"
+#include "session_send.h"
 #include "../virtio_dma_model.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,10 @@ static NetAdapterReply_t     reply;
 static NetAdapterEvent_t     events[128];
 static unsigned              eventCount, txCount, rxCount;
 static uint64_t              txSeen, now;
-static NetworkAdapter_t*     adapter;
+static NetAdapterSession_t*  adapter;
+// RX packets that ReceivePacket accepted. Pump releases them after each event.
+static NetAdapterRxPacket_t  held[VIRTIO_NET_SLOTS];
+static unsigned              heldCount;
 static struct gracht_message message = {.client = 3};
 
 static VirtioNetDevice_t g_device;
@@ -47,7 +51,7 @@ static VirtioNetDevice_t* g_retainedDevice;
 #undef VirtioNetReadConfiguration
 
 void
-SystemDebug(
+OSSysLogWrite(
         enum OSSysLogLevel level,
         const char*        format, ...)
 {
@@ -310,10 +314,16 @@ VirtioSplitQueueSubmit(
         memcpy(wire + length, __DmaPointer(buffers[i].Address), buffers[i].Length);
         length += buffers[i].Length;
     }
-    for (unsigned i = 0; i < 12; ++i) {
-        CHECK(wire[i] == 0);
-    }
     VirtioNetSlot_t* slot = context;
+    // The header is zero unless the frame asks for a checksum, which the
+    // device then fills from the start and offset in the header.
+    VirtioNetHeader_t header = {0};
+    if (slot->Packet.flags & CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM) {
+        header.Flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        header.ChecksumStart = slot->Packet.checksum_start;
+        header.ChecksumOffset = slot->Packet.checksum_offset;
+    }
+    CHECK(!memcmp(wire, &header, sizeof(header)));
     CHECK(length == 12 + (slot->Packet.length < 60 ? 60 : slot->Packet.length));
     for (unsigned i = 12 + slot->Packet.length; i < length; ++i) {
         CHECK(wire[i] == 0);
@@ -602,6 +612,9 @@ ctt_netadapter_event_ack_progress_single(
     return 0;
 }
 
+// One header and padding cell per slot of every pool.
+#define __METADATA_BYTES (VIRTIO_NET_POOLS * VIRTIO_NET_SLOTS * VIRTIO_NET_METADATA_STRIDE)
+
 static void
 __TestDeviceCreate(void)
 {
@@ -612,7 +625,7 @@ __TestDeviceCreate(void)
     CHECK(busDevice != NULL);
     device = VirtioNetDeviceCreate(busDevice);
     CHECK(device != NULL);
-    CHECK(device->MetadataSegmentCount == 2);
+    CHECK(device->MetadataSegmentCount == __METADATA_BYTES / 4096);
     CHECK(VirtioNetDeviceDestroy(device) == OS_EOK);
     CHECK(g_netShm.Live == live);
 
@@ -622,7 +635,7 @@ __TestDeviceCreate(void)
     busDevice = calloc(1, sizeof(*busDevice));
     CHECK(busDevice != NULL);
     device = VirtioNetDeviceCreate(busDevice);
-    CHECK(device != NULL && device->MetadataSegmentCount == 1);
+    CHECK(device != NULL && device->MetadataSegmentCount == __METADATA_BYTES / 8192);
     CHECK(VirtioNetDeviceDestroy(device) == OS_EOK);
 
     // A header/padding cell cannot be submitted across a device segment.
@@ -881,6 +894,147 @@ __TestMetadataPackets(void)
     CHECK(SHMRelease(&memory) == OS_EOK);
 }
 
+// Reference RFC 1071 checksum of frame[start..length), inverted.
+static uint16_t
+__ReferenceChecksum(
+        const unsigned char* frame,
+        uint32_t             start,
+        uint32_t             length)
+{
+    uint32_t sum = 0;
+    for (uint32_t i = start; i < length; ++i) {
+        sum += (i - start) % 2 ? frame[i] : (uint32_t)frame[i] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    return (uint16_t)~sum;
+}
+
+/**
+ * TX frames that ask for a checksum carry it in the Virtio header. A received
+ * frame the device checked is reported as verified, and one whose checksum
+ * still has to be filled is filled before it is completed. Checksum flags
+ * without the negotiated feature are a device error.
+ */
+static void
+__TestChecksumHeaders(void)
+{
+    const uint32_t     verified = CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED;
+    OSHandle_t         memory = {0};
+    VirtioNetPool_t    pool = {0};
+    VirtioNetSlot_t    slot = {0};
+    VirtioNetHeader_t  header;
+    unsigned char*     frame;
+    unsigned char      expected[64];
+    uint64_t           sequence;
+    struct {
+        uint8_t  Flags;
+        uint64_t Features;
+        uint32_t Session;
+        enum ctt_netadapter_completion_status Status;
+        uint32_t Reported;
+    } cases[] = {
+        { VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_F_GUEST_CSUM, CTT_NETADAPTER_FEATURE_RX_CHECKSUM,
+          CTT_NETADAPTER_COMPLETION_STATUS_SUCCESS, verified },
+        { VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_F_GUEST_CSUM, 0,
+          CTT_NETADAPTER_COMPLETION_STATUS_SUCCESS, 0 },
+        { VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_F_GUEST_CSUM, CTT_NETADAPTER_FEATURE_RX_CHECKSUM,
+          CTT_NETADAPTER_COMPLETION_STATUS_SUCCESS, verified },
+        { VIRTIO_NET_HDR_F_DATA_VALID, 0, CTT_NETADAPTER_FEATURE_RX_CHECKSUM,
+          CTT_NETADAPTER_COMPLETION_STATUS_ERROR, 0 }
+    };
+
+    CHECK(VirtioNetChecksumFeatures(VIRTIO_NET_F_CSUM) == CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+    CHECK(VirtioNetChecksumFeatures(VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_MAC) ==
+          CTT_NETADAPTER_FEATURE_RX_CHECKSUM);
+    CHECK(SHMCreate(&(SHM_t){.Flags = SHM_COMMIT | SHM_CLEAN, .Size = 4096, .Access = 3}, &memory) == OS_EOK);
+    pool.Description.slot_size = 2048;
+    CHECK(DMAMapSHM(g_device.Transport.DmaContext, &memory, 0, 2048,
+        DMABidirectional, NULL, &slot.Mapping) == OS_EOK);
+    // The pool reads frames through its own view of the same memory.
+    pool.Memory = memory;
+    slot.Pool = &pool;
+    g_device.ReceiveQueue = &g_rxQueue;
+    g_device.TransmitQueue = &g_txQueue;
+    memset(&g_txQueue, 0, sizeof(g_txQueue));
+    memset(&g_rxQueue, 0, sizeof(g_rxQueue));
+    g_rxQueue.Receive = true;
+
+    // The mock queue checks the header against the request.
+    pool.Description.direction = CTT_NETADAPTER_DIRECTION_TX;
+    slot.Packet = (struct ctt_netadapter_packet){
+        .length = 64, .flags = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM,
+        .checksum_start = 34, .checksum_offset = 16
+    };
+    CHECK(VirtioNetQueuePacket(&g_device, &slot) == OS_EOK);
+    memcpy(&header, (char*)DMABufferData(g_device.Metadata), sizeof(header));
+    CHECK(header.Flags == VIRTIO_NET_HDR_F_NEEDS_CSUM && header.ChecksumStart == 34 && header.ChecksumOffset == 16);
+    CHECK(DMAEndTransfer(slot.Mapping, 0) == OS_EOK);
+    slot.DmaActive = false;
+    memset(&g_txQueue, 0, sizeof(g_txQueue));
+
+    // Each receive goes through the poll of a running session.
+    pool.Description.direction = CTT_NETADAPTER_DIRECTION_RX;
+    g_device.Session.Active = true;
+    g_device.Session.State = VIRTIO_NET_RUNNING;
+    g_device.Session.Owner = message.client;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        g_device.Features = VIRTIO_NET_F_MAC | cases[i].Features;
+        g_device.Session.Features = cases[i].Session;
+        slot.Packet = (struct ctt_netadapter_packet){ .length = VIRTIO_NET_FRAME_SIZE };
+        slot.Owned = true;
+        g_device.Session.Outstanding[1] = 1;
+        CHECK(VirtioNetQueuePacket(&g_device, &slot) == OS_EOK);
+
+        // What the device writes, through the addresses the driver gave it:
+        // the header and a broadcast frame whose checksum field holds only a
+        // pseudo-header sum.
+        CHECK(g_rxQueue.Chains[0].Used && g_rxQueue.Chains[0].Count >= 2);
+        frame = __DmaPointer(g_rxQueue.Chains[0].Buffers[1].Address);
+        for (unsigned j = 0; j < 64; ++j) {
+            frame[j] = (unsigned char)(j * 5 + 1);
+        }
+        memset(frame, 0xff, 6);
+        frame[50] = 0x12;
+        frame[51] = 0x34;
+        memcpy(expected, frame, sizeof(expected));
+        header = (VirtioNetHeader_t){ .Flags = cases[i].Flags, .NumBuffers = 1 };
+        if (cases[i].Flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
+            header.ChecksumStart = 34;
+            header.ChecksumOffset = 16;
+            uint16_t sum = __ReferenceChecksum(expected, 34, sizeof(expected));
+            expected[50] = (unsigned char)(sum >> 8);
+            expected[51] = (unsigned char)sum;
+        }
+        memcpy(__DmaPointer(g_rxQueue.Chains[0].Buffers[0].Address), &header, sizeof(header));
+        g_rxQueue.Chains[0].Done = true;
+        g_rxQueue.Chains[0].Written = sizeof(header) + 64;
+
+        sequence = g_device.Session.Progress.highest_completion_sequence;
+        VirtioNetPoll(&g_device);
+        CHECK(g_device.Session.Progress.highest_completion_sequence == sequence + 1);
+        const struct ctt_netadapter_completion* record =
+            &g_device.Session.Journal[sequence % VIRTIO_NET_JOURNAL];
+        CHECK(record->status == cases[i].Status && record->flags == cases[i].Reported && !record->checksum);
+        if (cases[i].Status == CTT_NETADAPTER_COMPLETION_STATUS_SUCCESS) {
+            CHECK(record->length == 64 && !memcmp(SHMBuffer(&memory), expected, sizeof(expected)));
+        }
+        CHECK(!slot.Owned && !slot.DmaActive);
+    }
+
+    g_device.Session = (VirtioNetSession_t){0};
+    g_device.Features = 0;
+    eventCount = 0;
+    memset(&g_txQueue, 0, sizeof(g_txQueue));
+    memset(&g_rxQueue, 0, sizeof(g_rxQueue));
+    g_device.ReceiveQueue = NULL;
+    g_device.TransmitQueue = NULL;
+    CHECK(DMAUnmap(&slot.Mapping) == OS_EOK);
+    CHECK(SHMRelease(&memory) == OS_EOK);
+    puts("virtio-net: checksum headers, verified and filled receives passed");
+}
+
 static void
 Handle(
         const NetAdapterRequest_t* input)
@@ -958,7 +1112,7 @@ Handle(
         if (reply.Status) {
             fprintf(stderr, "operation %u status %u\n", r.Operation, reply.Status);
         }
-        oserr_t result = HandleAdapterRequest(adapter, 2, r.Serial, &reply, now);
+        oserr_t result = NetAdapterHandleRequest(adapter, 2, r.Serial, &reply, now);
         if (result) {
             fprintf(stderr, "core reply operation=%u status=%u\n", r.Operation, result);
         }
@@ -976,6 +1130,9 @@ Pump(
     VirtioNetPoll(&g_device);
     for (unsigned i = 0; i < eventCount; ++i) {
         CHECK(NetAdapterEvent(adapter, 2, &events[i], now) == OS_EOK);
+        while (heldCount) {
+            CHECK(NetAdapterRxRelease(adapter, &held[--heldCount]) == OS_EOK);
+        }
     }
     eventCount = 0;
     now += 10;
@@ -996,22 +1153,27 @@ State(
     fprintf(stderr, "state %u wanted %u error %u\n", s.State, state, s.LastError);
     CHECK(false);
 }
-static void
-Receive(
-        void*       unused,
-        const void* bytes,
-        uint32_t    length)
+// Checks the bytes and keeps the packet. It must not call into the session,
+// so Pump releases it.
+static bool
+ReceivePacket(
+        void*                       unused,
+        const NetAdapterRxPacket_t* packet)
 {
+    const unsigned char* bytes = packet->Data;
+    unsigned             payload = rxCount % 2 ? 42 : NETADAPTER_TEST_FRAME_BYTES;
     (void)unused;
-    unsigned payload = rxCount % 2 ? 42 : NETADAPTER_TEST_FRAME_BYTES;
-    CHECK(length == (payload < 60 ? 60 : payload));
+    CHECK(packet->Length == (payload < 60 ? 60 : payload));
     for (unsigned i = 6; i < payload; ++i) {
-        CHECK(((const unsigned char*)bytes)[i] == (unsigned char)(rxCount + i));
+        CHECK(bytes[i] == (unsigned char)(rxCount + i));
     }
-    for (unsigned i = payload; i < length; ++i) {
-        CHECK(((const unsigned char*)bytes)[i] == 0);
+    for (unsigned i = payload; i < packet->Length; ++i) {
+        CHECK(bytes[i] == 0);
     }
+    CHECK(heldCount < VIRTIO_NET_SLOTS);
+    held[heldCount++] = *packet;
     rxCount++;
+    return true;
 }
 static void
 Transmitted(
@@ -1034,8 +1196,8 @@ main(
 {
     __TestDeviceCreate();
     g_device.Info = (struct ctt_netadapter_info){.port_count = 1,
-                                                 .min_version = 2,
-                                                 .max_version = 2,
+                                                 .min_version = 3,
+                                                 .max_version = 3,
                                                  .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
                                                  .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL,
                                                  .min_mtu = 1500,
@@ -1046,13 +1208,13 @@ main(
                                                  .max_pools = VIRTIO_NET_POOLS,
                                                  .max_pool_bytes = VIRTIO_NET_POOL_BYTES,
                                                  .max_registered_bytes = 2 * VIRTIO_NET_POOL_BYTES,
-                                                 .max_slots_per_pool = 32,
+                                                 .max_slots_per_pool = VIRTIO_NET_SLOTS,
                                                  .max_queue_pairs = 1,
                                                  .max_segments = 1,
                                                  .max_batch_size = VIRTIO_NET_BATCH,
                                                  .max_pending_batches = VIRTIO_NET_WINDOW,
-                                                 .max_outstanding_tx = 32,
-                                                 .max_outstanding_rx = 32,
+                                                 .max_outstanding_tx = VIRTIO_NET_SLOTS,
+                                                 .max_outstanding_rx = VIRTIO_NET_SLOTS,
                                                  .max_unacked_completions = VIRTIO_NET_JOURNAL,
                                                  .min_rx_slots = 4};
     g_device.Link = (struct ctt_netadapter_link){
@@ -1062,9 +1224,10 @@ main(
         &(struct DMARequirements){.Length = 8192}, &g_device.Metadata) == OS_EOK);
     g_device.MetadataSegments = DMABufferSegments(g_device.Metadata, &g_device.MetadataSegmentCount);
     __TestMetadataPackets();
+    __TestChecksumHeaders();
     NetAdapterConfig_t config;
     NetAdapterConfigInitializeDefault(&config);
-    NetAdapterCallbacks_t callbacks = {.Receive = Receive, .Transmitted = Transmitted};
+    NetAdapterCallbacks_t callbacks = {.ReceivePacket = ReceivePacket, .Transmitted = Transmitted};
     CHECK(NetAdapterCreate(NETADAPTER_FAKE_DEVICE, 2, 0, &config, &callbacks, &adapter) == OS_EOK);
     for (unsigned run = 1; run <= 2; ++run) {
         State(NET_ADAPTER_RUNNING);
@@ -1078,7 +1241,7 @@ main(
                 frame[i] = (unsigned char)(id + i);
             }
             memset(frame, 0xff, 6);
-            CHECK(NetAdapterSend(adapter, frame, id % 2 ? 42 : sizeof(frame), id) == OS_EOK);
+            CHECK(NetTestSessionSend(adapter, frame, id % 2 ? 42 : sizeof(frame), id) == OS_EOK);
         }
         for (unsigned i = 0; i < 3000 && (txCount < run * 16 || rxCount < run * 16); ++i) {
             Pump();
@@ -1110,7 +1273,7 @@ main(
     State(NET_ADAPTER_RUNNING);
     g_failNotify = true;
     unsigned char finalFrame[42] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    CHECK(NetAdapterSend(adapter, finalFrame, sizeof(finalFrame), 32) == OS_EOK);
+    CHECK(NetTestSessionSend(adapter, finalFrame, sizeof(finalFrame), 32) == OS_EOK);
     Pump();
     CHECK(g_device.Session.Faulted &&
           g_device.Session.Outstanding[CTT_NETADAPTER_DIRECTION_TX - 1] == 1);

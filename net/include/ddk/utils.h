@@ -1,0 +1,43 @@
+/**
+ * Host-test replacement for ddk/utils.h. The production header pulls in target
+ * logging and thread-local storage that do not exist on the host. These macros
+ * keep every argument in use, so the compiler still checks the format strings,
+ * and print only when NET_TEST_VERBOSE is set in the environment.
+ */
+
+#ifndef __NET_TEST_DDK_UTILS_H__
+#define __NET_TEST_DDK_UTILS_H__
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static inline void
+NetTestLog(
+    const char* level,
+    const char* format,
+    ...) __attribute__((format(printf, 2, 3)));
+
+static inline void
+NetTestLog(
+    const char* level,
+    const char* format,
+    ...)
+{
+    va_list arguments;
+
+    if (getenv("NET_TEST_VERBOSE") == NULL) {
+        return;
+    }
+    fprintf(stderr, "[%s] ", level);
+    va_start(arguments, format);
+    vfprintf(stderr, format, arguments);
+    va_end(arguments);
+    fputc('\n', stderr);
+}
+
+#define TRACE(...)   NetTestLog("TRACE", __VA_ARGS__)
+#define WARNING(...) NetTestLog("WARN", __VA_ARGS__)
+#define ERROR(...)   NetTestLog("ERROR", __VA_ARGS__)
+
+#endif //!__NET_TEST_DDK_UTILS_H__

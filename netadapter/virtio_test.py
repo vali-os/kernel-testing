@@ -22,13 +22,13 @@ def main():
         subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
                         "--service", str(ROOT / "protocols/process.gr"),
                         "--out", directory, "--lang-c"], check=True)
-        includes = ["testing/netadapter/include", "testing/include", "testing", "services/netd/adapters",
+        includes = ["testing/netadapter/include", "testing/include", "testing", "services/netd/adapters/session",
                     "services/netd", "modules/virtio/net", "modules/virtio/common/include",
                     "librt/libos/include", "librt/libgracht/include", "librt/libddk/include", "librt/libds/include"]
         sources = ["testing/netadapter/virtio_test.c", "testing/net_shm_mock.c"]
         if not args.sessions_only:
-            sources += [f"services/netd/adapters/{name}.c" for name in
-                        ("buffers", "adapter", "queue", "rx", "tx", "scheduler", "events")]
+            sources += [f"services/netd/adapters/session/{name}.c" for name in
+                        ("buffers", "session", "leases", "batches", "rx", "tx", "request-scheduler", "events")]
         sources += [f"modules/virtio/net/{name}.c" for name in ("pools", "session", "queue", "requests")]
         command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-DVALI", "-DTESTING",
                    "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions", "-Wall", "-Wextra", "-Werror",
@@ -71,14 +71,14 @@ def main():
                                               else arg for arg in command],
             }
             if not args.sessions_only:
-                buffer_source = (ROOT / "services/netd/adapters/buffers.c").read_text()
+                buffer_source = (ROOT / "services/netd/adapters/session/buffers.c").read_text()
                 anchor = "        slotAlignment,\n        &stride"
                 assert buffer_source.count(anchor) == 1
                 buffer_mutant = Path(directory) / "buffers-mutant.c"
                 buffer_mutant.write_text(buffer_source.replace(
                     anchor, "        info->buffer_alignment,\n        &stride"))
                 mutations["adjacent RX cache lines"] = [
-                    str(buffer_mutant) if arg == str(ROOT / "services/netd/adapters/buffers.c")
+                    str(buffer_mutant) if arg == str(ROOT / "services/netd/adapters/session/buffers.c")
                     else arg for arg in command]
             if args.sessions_only:
                 mutations.pop("first-segment DMA address")

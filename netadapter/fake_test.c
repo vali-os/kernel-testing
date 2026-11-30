@@ -4,8 +4,9 @@
  */
 #define NETADAPTER_FAKE_HOST_TEST
 #include "fake.c"
-#include "adapter.h"
+#include "session.h"
 #include "net_shm_mock.h"
+#include "session_send.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -15,7 +16,10 @@ static NetAdapterReply_t reply;
 static NetAdapterEvent_t events[128];
 static unsigned eventCount, txCount, rxCount;
 static uint64_t txSeen, now;
-static NetworkAdapter_t* adapter;
+static NetAdapterSession_t* adapter;
+// RX packets that ReceivePacket accepted. Pump releases them after each event.
+static NetAdapterRxPacket_t held[32];
+static unsigned heldCount;
 static struct gracht_message message = { .client = 3 };
 
 int gracht_server_register_client(const struct gracht_message* m) { (void)m; return 0; }
@@ -108,14 +112,17 @@ static void Handle(const NetAdapterRequest_t* input)
     }
     if(NetAdapterRequestIsControl(&r)) {
         if(reply.Status) fprintf(stderr,"operation %u status %u\n",r.Operation,reply.Status);
-        CHECK(HandleAdapterRequest(adapter,2,r.Serial,&reply,now)==OS_EOK);
+        CHECK(NetAdapterHandleRequest(adapter,2,r.Serial,&reply,now)==OS_EOK);
     }
 }
 static void Pump(void)
 {
     const NetAdapterRequest_t* r;
     for(unsigned i=0;i<16 && NetAdapterNextRequest(adapter,now,&r)==OS_EOK;++i) Handle(r);
-    for(unsigned i=0;i<eventCount;++i) CHECK(NetAdapterEvent(adapter,2,&events[i],now)==OS_EOK);
+    for(unsigned i=0;i<eventCount;++i) {
+        CHECK(NetAdapterEvent(adapter,2,&events[i],now)==OS_EOK);
+        while(heldCount) CHECK(NetAdapterRxRelease(adapter,&held[--heldCount])==OS_EOK);
+    }
     eventCount=0; now+=10;
 }
 static void State(enum NetAdapterState state)
@@ -129,11 +136,14 @@ static void State(enum NetAdapterState state)
     }
     fprintf(stderr,"state %u wanted %u error %u\n",s.State,state,s.LastError); CHECK(false);
 }
-static void Receive(void* unused,const void* bytes,uint32_t length)
+// Checks the bytes and keeps the packet. It must not call into the session,
+// so Pump releases it.
+static bool ReceivePacket(void* unused,const NetAdapterRxPacket_t* packet)
 {
-    (void)unused; CHECK(length==NETADAPTER_TEST_FRAME_BYTES);
-    for(unsigned i=0;i<length;++i) CHECK(((const unsigned char*)bytes)[i]==(unsigned char)(rxCount+i));
-    rxCount++;
+    (void)unused; CHECK(packet->Length==NETADAPTER_TEST_FRAME_BYTES && heldCount<32);
+    for(unsigned i=0;i<packet->Length;++i) CHECK(((const unsigned char*)packet->Data)[i]==(unsigned char)(rxCount+i));
+    held[heldCount++]=*packet; rxCount++;
+    return true;
 }
 static void Transmitted(void* unused,uint64_t cookie,oserr_t status)
 {
@@ -145,14 +155,14 @@ int main(void)
     g_fake.Session=(struct ctt_netadapter_session){1,1};
     g_fake.Link=(struct ctt_netadapter_link){1,CTT_NETADAPTER_LINK_STATUS_UP,CTT_NETADAPTER_DUPLEX_FULL,1000000000};
     NetAdapterConfig_t config; NetAdapterConfigInitializeDefault(&config);
-    NetAdapterCallbacks_t callbacks={.Receive=Receive,.Transmitted=Transmitted};
+    NetAdapterCallbacks_t callbacks={.ReceivePacket=ReceivePacket,.Transmitted=Transmitted};
     CHECK(NetAdapterCreate(NETADAPTER_FAKE_DEVICE,2,0,&config,&callbacks,&adapter)==OS_EOK);
     for(unsigned run=1;run<=2;++run) {
         State(NET_ADAPTER_RUNNING);
         for(unsigned id=(run-1)*16;id<run*16;++id) {
             unsigned char frame[NETADAPTER_TEST_FRAME_BYTES];
             for(unsigned i=0;i<sizeof(frame);++i) frame[i]=(unsigned char)(id+i);
-            CHECK(NetAdapterSend(adapter,frame,sizeof(frame),id)==OS_EOK);
+            CHECK(NetTestSessionSend(adapter,frame,sizeof(frame),id)==OS_EOK);
         }
         for(unsigned i=0;i<3000 && (txCount<run*16 || rxCount<run*16);++i) Pump();
         CHECK(txCount==run*16 && rxCount==run*16);

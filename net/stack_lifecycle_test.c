@@ -1,0 +1,352 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ *
+ * Host test for the release list of the stack worker (lifecycle.c).
+ *
+ * The bridge has a fixed number of bindings. The binding of an adapter instance
+ * that is gone must be handed back, or the bridge runs out of them. It must not
+ * be handed back too early either: as long as the logical interface exists, a
+ * physical removal has to find the binding. The tests count how many devices
+ * fit into the bridge to see which bindings were handed back.
+ */
+
+#include "net_test.h"
+#include "bridge_hooks.h"
+#include "core/core.h"
+#include "core_access.h"
+
+// The bridge of the test has this many bindings.
+#define MAX_PORTS 4
+
+static uint64_t g_now = 100;
+
+static uint64_t
+Clock(void* context)
+{
+    (void)context;
+    return g_now++;
+}
+
+static oserr_t NoRelease(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterRxPacket_t* k) { return OS_EOK; }
+static oserr_t NoAcquire(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterTxPacket_t* k) { return OS_ENOENT; }
+static oserr_t NoSubmit(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterTxPacket_t* k, uint32_t l, uint64_t o) { return OS_ENOENT; }
+static oserr_t NoCancel(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterTxPacket_t* k) { return OS_ENOENT; }
+static void    TxDone(void* c, uint64_t k, oserr_t s) { }
+
+static NetCore_t*
+NewCore(void)
+{
+    NetCoreConfig_t config;
+    NetCore_t*      core;
+
+    memset(&config, 0, sizeof(config));
+    config.Packets = (NetPacketConfig_t) {
+        .MaxPackets = 8, .MaxExternal = 2, .MaxPacketBytes = 2048,
+        .BlockPoolCount = 1, .BlockPools = { { 256, 8 } }
+    };
+    config.Bridge.RxRecords = 4;
+    config.Bridge.TxRecords = 4;
+    config.Bridge.TxPerInterface = 4;
+    config.Bridge.MaxPorts = MAX_PORTS;
+    config.Bridge.RetryNanoseconds = 1000;
+    config.Bridge.Backend = (NetBridgeBackend_t) {
+        .RxRelease = NoRelease, .TxAcquire = NoAcquire, .TxSubmit = NoSubmit, .TxCancel = NoCancel
+    };
+    config.MaxInterfaces = MAX_PORTS;
+    config.MaxRoutes = 2;
+    config.MaxAddresses = 4;
+    config.Output = (NetOutputConfig_t) {
+        .MaxRequests = 4, .MaxBytes = 4096, .MaxReselections = 2, .WaitNanoseconds = 1000000, .RetryNanoseconds = 1000
+    };
+    config.MaxTimers = 2;
+    config.MaxCommands = 4;
+    config.SourceQuota = 8;
+    config.MaxItemsPerPass = 16;
+    config.MaxPassNanoseconds = 1000000;
+    config.Now = Clock;
+    config.LinkFrameResult = TxDone;
+    CHECK_OK(NetCoreCreate(&config, &core));
+    return core;
+}
+
+static void
+Settle(
+    NetCore_t* core)
+{
+    uint32_t pass;
+    for (pass = 0; pass < 100 && NetCoreRunPass(core); pass++) {
+    }
+}
+
+// Reports a state of an adapter instance on port 0 of a device, and lets the
+// worker apply it.
+static void
+Report(
+    NetCore_t*           core,
+    uuid_t               device,
+    uint64_t             instance,
+    enum NetAdapterState state)
+{
+    NetAdapterStatus_t status = { .State = state, .Mtu = 1500 };
+
+    NetTestOnState(NetCoreGetBridge(core), device, 0, instance, &status);
+    Settle(core);
+}
+
+static bool
+HasInterface(
+    NetCore_t* core,
+    uuid_t      device)
+{
+    NetInterfaceRef_t ref;
+    return NetInterfaceTableFind(NetCoreGetInterfaces(core), device, 0, &ref) == OS_EOK;
+}
+
+static bool
+IsAttached(
+    NetCore_t* core,
+    uuid_t      device,
+    uint64_t    instance)
+{
+    NetBindingRef_t binding;
+    return NetInterfaceTableFindBinding(NetCoreGetInterfaces(core), device, 0, instance, &binding) == OS_EOK;
+}
+
+// The number of state reports the bridge refused because it had no binding left.
+static uint64_t
+Refused(
+    NetCore_t* core)
+{
+    NetBridgeStats_t stats;
+
+    NetBridgeGetStats(NetCoreGetBridge(core), &stats);
+    return stats.LifecycleDropped;
+}
+
+static void
+RemoveDone(void* context, const NetCommand_t* command, oserr_t status)
+{
+    *(oserr_t*)context = status;
+}
+
+// Removes the interface of a device through the command queue, and returns
+// the status that the completion reported.
+static oserr_t
+Remove(
+    NetCore_t* core,
+    uuid_t      device)
+{
+    oserr_t      status = OS_EUNKNOWN;
+    NetCommand_t command = {
+        .Type = NET_COMMAND_REMOVE_INTERFACE, .Device = device, .Port = 0,
+        .Completion = RemoveDone, .CompletionContext = &status
+    };
+
+    CHECK_OK(NetCoreSubmit(core, &command));
+    Settle(core);
+    return status;
+}
+
+static void
+CheckIdle(
+    NetCore_t* core)
+{
+    CHECK_OK(NetCoreShutdown(core));
+    CHECK_OK(NetCoreDestroy(core));
+}
+
+// A closed instance keeps its binding for as long as its interface exists, so
+// the physical removal of the device still reaches the interface. The binding
+// goes back to the bridge after the removal.
+static void
+TestBindingIsKeptWhileInterfaceExists(void)
+{
+    NetCore_t* core = NewCore();
+    uuid_t     device;
+
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK(IsAttached(core, 1, 1));
+    Report(core, 1, 1, NET_ADAPTER_CLOSED);
+    CHECK(HasInterface(core, 1) && !IsAttached(core, 1, 1));
+
+    // The other devices take the bindings that are left. The bridge frees a
+    // binding that was handed back when a new device needs one, so a binding
+    // that went back too early would be lost here.
+    for (device = 2; device <= MAX_PORTS; device++) {
+        Report(core, device, device, NET_ADAPTER_RUNNING);
+        CHECK(IsAttached(core, device, device));
+    }
+    CHECK(Refused(core) == 0);
+
+    // Device 1 still holds its binding, so one more device does not fit.
+    Report(core, 9, 9, NET_ADAPTER_RUNNING);
+    CHECK(Refused(core) == 1 && !HasInterface(core, 9));
+
+    // The removal finds the binding and takes the interface away. After that
+    // the binding is free for the device that did not fit before.
+    NetTestOnRemoved(NetCoreGetBridge(core), 1, 0, 1);
+    Settle(core);
+    CHECK(!HasInterface(core, 1));
+    Report(core, 9, 9, NET_ADAPTER_RUNNING);
+    CHECK(Refused(core) == 1 && IsAttached(core, 9, 9));
+    CheckIdle(core);
+}
+
+// Removing the interface by command hands the binding of its closed instance
+// back as well.
+static void
+TestRemoveCommandHandsBindingBack(void)
+{
+    NetCore_t* core = NewCore();
+    uuid_t     device;
+
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+
+    // The interface cannot go while its adapter is attached.
+    CHECK_STATUS(OS_EBUSY, Remove(core, 1));
+    Report(core, 1, 1, NET_ADAPTER_CLOSED);
+    CHECK_OK(Remove(core, 1));
+    CHECK(!HasInterface(core, 1));
+
+    for (device = 2; device <= MAX_PORTS + 1; device++) {
+        Report(core, device, device, NET_ADAPTER_RUNNING);
+        CHECK(IsAttached(core, device, device));
+    }
+    CHECK(Refused(core) == 0);
+    CheckIdle(core);
+}
+
+// An instance that ends before it got an interface has nothing that needs its
+// binding, so the binding goes straight back. Far more of them than the bridge
+// has bindings can come and go.
+static void
+TestBindingWithoutInterfaceIsHandedBack(void)
+{
+    NetCore_t* core = NewCore();
+    uuid_t     device;
+
+    for (device = 1; device <= MAX_PORTS * 10; device++) {
+        Report(core, device, device, NET_ADAPTER_FAILED);
+        CHECK(!HasInterface(core, device));
+    }
+    CHECK(Refused(core) == 0);
+    CheckIdle(core);
+}
+
+// Every new instance on a device and port replaces what the list holds for
+// that binding. Many failed instances in a row therefore use one entry, and
+// the last one is still handed back when the interface is removed.
+static void
+TestReplacedInstancesUseOneEntry(void)
+{
+    NetCore_t* core = NewCore();
+    uint64_t   instance;
+    uuid_t     device;
+
+    // More instances than the list has entries.
+    for (instance = 1; instance <= NET_BRIDGE_MAX_PORTS * 3; instance++) {
+        Report(core, 1, instance, NET_ADAPTER_RUNNING);
+        CHECK(IsAttached(core, 1, instance));
+        Report(core, 1, instance, NET_ADAPTER_FAILED);
+        CHECK(HasInterface(core, 1) && !IsAttached(core, 1, instance));
+    }
+
+    // An instance that recovers is attached again, and its binding is no
+    // longer waiting to be handed back.
+    instance = NET_BRIDGE_MAX_PORTS * 3;
+    Report(core, 1, instance, NET_ADAPTER_RUNNING);
+    CHECK(IsAttached(core, 1, instance));
+    Report(core, 1, instance, NET_ADAPTER_CLOSED);
+
+    CHECK_OK(Remove(core, 1));
+    for (device = 2; device <= MAX_PORTS + 1; device++) {
+        Report(core, device, device, NET_ADAPTER_RUNNING);
+        CHECK(IsAttached(core, device, device));
+    }
+    CHECK(Refused(core) == 0);
+    CheckIdle(core);
+}
+
+// What a module saw of the interfaces: the kinds of the events in order, and
+// the entry and the time of the last one.
+typedef struct EventLog {
+    enum NetInterfaceEventKind Kinds[8];
+    uint32_t                   Count;
+    NetInterface_t             Last;
+    uint64_t                   LastNow;
+} EventLog_t;
+
+static void
+LogInterfaceEvent(void* context, uint64_t now, const NetInterfaceEvent_t* event)
+{
+    EventLog_t* log = context;
+
+    CHECK(log->Count < 8);
+    log->Kinds[log->Count++] = event->Kind;
+    log->Last = event->Interface;
+    log->LastNow = now;
+}
+
+// A module is told when an interface is added, gets or loses its adapter, and
+// is removed, each time with the entry as the event describes it.
+static void
+TestModulesSeeInterfaceEvents(void)
+{
+    NetCore_t*  core = NewCore();
+    EventLog_t  log = { 0 };
+    NetModule_t module = { .Name = "event log", .Context = &log, .OnInterfaceEvent = LogInterfaceEvent };
+
+    CHECK_OK(NetCoreAddModule(core, &module, NULL));
+
+    // A first adapter makes the interface and is attached to it.
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK(log.Count == 2 && log.Kinds[0] == NET_INTERFACE_EVENT_ADDED && log.Kinds[1] == NET_INTERFACE_EVENT_ATTACHED);
+    CHECK(log.Last.Config.Device == 1 && log.Last.Binding.InstanceId == 1 && log.LastNow != 0);
+
+    // A new state of the same adapter is not an event.
+    Report(core, 1, 1, NET_ADAPTER_STOPPED);
+    CHECK(log.Count == 2);
+
+    // The driver is replaced: the old adapter is detached and the new one is
+    // attached to the same interface.
+    Report(core, 1, 2, NET_ADAPTER_RUNNING);
+    CHECK(log.Count == 4 && log.Kinds[2] == NET_INTERFACE_EVENT_DETACHED && log.Kinds[3] == NET_INTERFACE_EVENT_ATTACHED);
+    CHECK(log.Last.Binding.InstanceId == 2);
+
+    // The adapter closes. The interface stays, without an adapter.
+    Report(core, 1, 2, NET_ADAPTER_CLOSED);
+    CHECK(log.Count == 5 && log.Kinds[4] == NET_INTERFACE_EVENT_DETACHED);
+    CHECK(log.Last.Config.Device == 1 && log.Last.Binding.InstanceId == 0 && HasInterface(core, 1));
+
+    // The interface is removed by command. The event still names it.
+    CHECK_OK(Remove(core, 1));
+    CHECK(log.Count == 6 && log.Kinds[5] == NET_INTERFACE_EVENT_REMOVED);
+    CHECK(log.Last.Config.Device == 1 && !HasInterface(core, 1));
+    CheckIdle(core);
+}
+
+int
+main(void)
+{
+    TestBindingIsKeptWhileInterfaceExists();
+    TestRemoveCommandHandsBindingBack();
+    TestBindingWithoutInterfaceIsHandedBack();
+    TestReplacedInstancesUseOneEntry();
+    TestModulesSeeInterfaceEvents();
+    printf("stack_lifecycle_test: ok\n");
+    return 0;
+}

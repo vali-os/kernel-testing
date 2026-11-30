@@ -3,9 +3,9 @@
  * The SHM mock is the only storage replacement. No controller or scheduler
  * implementation is reproduced here.
  */
-#include "private.h"
-#include "session.h"
+#include "session-private.h"
 #include "net_shm_mock.h"
+#include "session_send.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -20,9 +20,9 @@ static void Transmitted(void* context, uint64_t cookie, oserr_t status)
     lastStatus = status;
 }
 
-static NetworkAdapter_t* CreatePolicy(uint32_t retained, uint32_t copies, uint32_t minimum)
+static NetAdapterSession_t* CreatePolicy(uint32_t retained, uint32_t copies, uint32_t minimum)
 {
-    NetworkAdapter_t* adapter;
+    NetAdapterSession_t* adapter;
     NetAdapterConfig_t config;
     NetAdapterConfigInitializeDefault(&config);
     config.TxSlots = config.RxSlots = 4;
@@ -34,7 +34,7 @@ static NetworkAdapter_t* CreatePolicy(uint32_t retained, uint32_t copies, uint32
     adapter->Mtu = 1500;
     adapter->Window.BatchSize = 4;
     adapter->Info = (struct ctt_netadapter_info){
-        .min_version = 2, .max_version = 2, .max_frame_size = 1514, .max_batch_size = 4,
+        .min_version = 3, .max_version = 3, .max_frame_size = 1514, .max_batch_size = 4,
         .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
         .buffer_alignment = 64, .required_headroom = 17, .required_tailroom = 7,
         .max_pools = 2, .max_pool_bytes = 131072, .max_registered_bytes = 262144,
@@ -56,25 +56,25 @@ static NetworkAdapter_t* CreatePolicy(uint32_t retained, uint32_t copies, uint32
     return adapter;
 }
 
-static NetworkAdapter_t* Create(void)
+static NetAdapterSession_t* Create(void)
 {
     return CreatePolicy(8, 8, 2);
 }
 
-static void Close(NetworkAdapter_t* adapter)
+static void Close(NetAdapterSession_t* adapter)
 {
     NetAdapterClose(adapter);
     adapter->Control.Pending = true;
     adapter->Control.Request.Operation = SERVICE_CTT_NETADAPTER_CLOSE_ID;
     adapter->Control.Request.Serial = 17;
     NetAdapterReply_t reply = {.Status = OS_EOK};
-    assert(HandleAdapterRequest(adapter, 2, 17, &reply, 0) == OS_EOK);
+    assert(NetAdapterHandleRequest(adapter, 2, 17, &reply, 0) == OS_EOK);
     assert(adapter->State == NET_ADAPTER_CLOSED);
 }
 
 static void TestPublication(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t building, packet;
     assert(NetAdapterTxAcquire(adapter, &building) == OS_EOK);
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
@@ -121,7 +121,7 @@ static void TestPublication(void)
 
 static void TestCancellationAndRuns(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t packet;
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
     NetAdapterTxPacket_t stale = packet;
@@ -144,7 +144,7 @@ static void TestCancellationAndRuns(void)
 
     unsigned char copied[64];
     memset(copied, 0x33, sizeof(copied));
-    assert(NetAdapterSend(adapter, copied, sizeof(copied), 9) == OS_EOK);
+    assert(NetTestSessionSend(adapter, copied, sizeof(copied), 9) == OS_EOK);
     NetAdapterStop(adapter);
     NetAdapterCancelQueued(adapter);
     assert(callbacks == 1 && lastCookie == 9 && lastStatus == OS_ECANCELLED);
@@ -154,7 +154,7 @@ static void TestCancellationAndRuns(void)
 
 static void TestCapacityAndClose(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t packets[4], extra;
     for (unsigned i = 0; i < 4; ++i) assert(NetAdapterTxAcquire(adapter, &packets[i]) == OS_EOK);
     assert(NetAdapterTxAcquire(adapter, &extra) == OS_EBUSY && !extra.Data);
@@ -171,7 +171,7 @@ static void TestCapacityAndClose(void)
 
 static void TestQuarantine(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t packet;
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
     NetAdapterClose(adapter);
@@ -179,7 +179,7 @@ static void TestQuarantine(void)
     adapter->Control.Request.Operation = SERVICE_CTT_NETADAPTER_CLOSE_ID;
     adapter->Control.Request.Serial = 17;
     NetAdapterReply_t reply = {.Status = OS_EUNKNOWN};
-    assert(HandleAdapterRequest(adapter, 2, 17, &reply, 0) == OS_EUNKNOWN);
+    assert(NetAdapterHandleRequest(adapter, 2, 17, &reply, 0) == OS_EUNKNOWN);
     assert(adapter->State == NET_ADAPTER_QUARANTINED);
     memset(packet.Data, 0x11, packet.Capacity);
     assert(NetAdapterTxCancel(adapter, &packet) == OS_EOK);
@@ -191,8 +191,8 @@ static void TestQuarantine(void)
 
 static void TestForeignAdapter(void)
 {
-    NetworkAdapter_t* first = Create();
-    NetworkAdapter_t* second = Create(); // Intentionally identical wire session IDs.
+    NetAdapterSession_t* first = Create();
+    NetAdapterSession_t* second = Create(); // Intentionally identical wire session IDs.
     NetAdapterTxPacket_t a, b;
     assert(NetAdapterTxAcquire(first, &a) == OS_EOK);
     assert(NetAdapterTxAcquire(second, &b) == OS_EOK);
@@ -211,9 +211,9 @@ static void TestForeignAdapter(void)
  * slots and completion credits are exercised together rather than mocked.
  */
 struct RxFixture {
-    NetworkAdapter_t* Adapter;
+    NetAdapterSession_t* Adapter;
     NetAdapterRxPacket_t Held[16];
-    unsigned Accepted, Offers, Borrowed, PostedCount;
+    unsigned Accepted, Offers, PostedCount;
     bool Decline;
     uint64_t Sequence;
     struct ctt_netadapter_packet Posted[16];
@@ -227,13 +227,6 @@ static bool AcceptRx(void* context, const NetAdapterRxPacket_t* packet)
     assert(f->Accepted < 16);
     f->Held[f->Accepted++] = *packet; // Transfer one owned value from the offer.
     return true;
-}
-
-static void BorrowRx(void* context, const void* data, uint32_t length)
-{
-    struct RxFixture* f = context;
-    assert(data && length == 64);
-    ++f->Borrowed;
 }
 
 static void Repost(struct RxFixture* f)
@@ -330,7 +323,7 @@ static void TestRxRetentionAndFallback(void)
     NetAdapterSnapshot(f.Adapter, &snapshot);
     assert(snapshot.RxPoolRetained == 2 && snapshot.RxCopyRetained == 4 && snapshot.RxFallbackCopies == 4);
 
-    NetworkAdapter_t* foreign = Create();
+    NetAdapterSession_t* foreign = Create();
     assert(NetAdapterRxRelease(foreign, &f.Held[0]) == OS_ENOENT);
     assert(NetAdapterRxRelease(foreign, &f.Held[2]) == OS_ENOENT);
     Close(foreign);
@@ -368,22 +361,33 @@ static void TestRxRetentionAndFallback(void)
     assert(!g_netShm.Live && NetAdapterDestroy(&f.Adapter) == OS_EOK);
 }
 
+// A frame that no consumer takes is counted as dropped, and its pool slot is
+// posted to the driver again: the consumer declines the pool slot, declines a
+// copy, holds every copy slot, or has no ReceivePacket at all.
 static void TestRxDeclineAndCopyOnly(void)
 {
     struct RxFixture f;
+    NetAdapterSnapshot_t snapshot;
     StartRx(&f);
     f.Decline = true;
-    f.Adapter->Callbacks.Receive = BorrowRx;
     ReceiveOne(&f, 1, false);
-    assert(f.Borrowed == 1 && !f.Adapter->Rx.PoolRetained && f.PostedCount == 4);
+    assert(f.Offers == 1 && f.Adapter->Rx.Dropped == 1);
+    assert(!f.Adapter->Rx.PoolRetained && f.PostedCount == 4);
     f.Adapter->Rx.RetentionLimit = 0;
     ReceiveOne(&f, 2, false);
-    assert(f.Borrowed == 2 && !f.Adapter->Rx.Copy.Retained && f.PostedCount == 4);
+    assert(f.Offers == 2 && f.Adapter->Rx.Dropped == 2);
+    assert(!f.Adapter->Rx.Copy.Retained && f.PostedCount == 4);
     f.Decline = false;
     for (unsigned i = 0; i < 4; ++i) ReceiveOne(&f, 3, false);
-    ReceiveOne(&f, 4, false);
-    assert(f.Accepted == 4 && f.Borrowed == 3 && !f.Adapter->Rx.Dropped);
+    assert(f.Accepted == 4 && f.Adapter->Rx.Copy.Retained == 4 && f.Adapter->Rx.Dropped == 2);
+    ReceiveOne(&f, 4, false); // Every copy slot is held, so the frame is not offered.
+    assert(f.Offers == 6 && f.Accepted == 4 && f.Adapter->Rx.Dropped == 3);
     assert(!f.Adapter->Rx.PoolRetained && f.PostedCount == 4);
+    NetAdapterSetCallbacks(f.Adapter, &(NetAdapterCallbacks_t){.Transmitted = Transmitted});
+    ReceiveOne(&f, 5, false);
+    assert(f.Offers == 6 && f.Adapter->Rx.Dropped == 4 && f.PostedCount == 4);
+    NetAdapterSnapshot(f.Adapter, &snapshot);
+    assert(snapshot.RxDropped == 4 && snapshot.RxCopyRetained == 4 && !snapshot.RxPoolRetained);
     Close(f.Adapter);
     // Copies alone must pin the adapter too, even though no pool lease is held.
     assert(NetAdapterDestroy(&f.Adapter) == OS_EBUSY);
@@ -396,7 +400,7 @@ static void TestRxDeclineAndCopyOnly(void)
 
 static void TestRxPolicyAndQuarantine(void)
 {
-    NetworkAdapter_t* adapter = CreatePolicy(8, 0, 0);
+    NetAdapterSession_t* adapter = CreatePolicy(8, 0, 0);
     assert(adapter->Rx.RetentionLimit == 3); // A zero advertised minimum still reserves one slot.
     assert(!adapter->Rx.Copy.Entries && !adapter->Rx.Copy.Bytes);
     Close(adapter);
@@ -416,7 +420,7 @@ static void TestRxPolicyAndQuarantine(void)
     f.Adapter->Control.Request.Operation = SERVICE_CTT_NETADAPTER_CLOSE_ID;
     f.Adapter->Control.Request.Serial = 17;
     NetAdapterReply_t reply = {.Status = OS_EUNKNOWN};
-    assert(HandleAdapterRequest(f.Adapter, 2, 17, &reply, 0) == OS_EUNKNOWN);
+    assert(NetAdapterHandleRequest(f.Adapter, 2, 17, &reply, 0) == OS_EUNKNOWN);
     assert(f.Adapter->State == NET_ADAPTER_QUARANTINED);
     for (unsigned i = 0; i < f.Accepted; ++i) {
         assert(((const unsigned char*)f.Held[i].Data)[0] == 0x42 + i);
@@ -429,7 +433,7 @@ static void TestRxPolicyAndQuarantine(void)
 
 static void TestPacketIdentityValidation(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t packet;
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
     struct AdapterLease* entry = NetAdapterFindLease(adapter, &packet.Private.Storage.Pool);
@@ -492,7 +496,7 @@ static void TestPacketIdentityValidation(void)
 
 static void TestRxPreparationRollback(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     // Inject invalid descriptor geometry at preparation, after RX acquisition.
     // Failure must return both the pool slot and its local scheduling entry.
     adapter->Mtu = 1600;
@@ -516,7 +520,7 @@ static void TestRxPreparationRollback(void)
 
 static void TestTxCompletionStates(void)
 {
-    NetworkAdapter_t* adapter = Create();
+    NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t packet;
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
     struct AdapterLease* entry = NetAdapterFindLease(adapter, &packet.Private.Storage.Pool);

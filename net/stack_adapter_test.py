@@ -1,0 +1,90 @@
+"""Build and run the joined test of the packet stack and the production adapter code.
+
+The program compiles the adapter registry, the adapter core, the bridge, the stack
+worker and the runtime from the production sources. Only the operating system
+(mutex, job, event set, shared memory) and the driver (the controller model of
+net_adapter_test.c) are replaced. Run from anywhere. Pass --tsan to use
+ThreadSanitizer instead of ASan and UBSan.
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# The runtime gives up waiting for the adapter after this long. The test needs the
+# stop that has to keep waiting to report so quickly.
+STOP_TIMEOUT_NANOSECONDS = "500000000ULL"
+
+# The production sources of the stack, by directory.
+STACK = {
+    "types": ["netaddr"],
+    "util": ["slot", "indexlist", "ring", "timer", "scheduler"],
+    "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum"],
+    "tables": ["interface", "route", "address"],
+    "output": ["neighbor", "output", "output-attempt", "output-select"],
+    "operations": ["operation", "endpoint", "passes"],
+    "link": ["ethernet"],
+    "ipv4": ["arp", "ipv4", "icmp"],
+    "bridge": ["bridge", "ports", "rx", "tx", "egress", "tx-results"],
+    "core": ["command-queue", "core", "pass", "ingress", "lifecycle", "command-handlers", "modules"],
+    "runtime": ["protocols"],
+}
+ADAPTER_CORE = ["session", "buffers", "leases", "batches", "rx", "tx", "request-scheduler", "events"]
+
+
+def generate_headers(directory):
+    """Generate the protocol headers and the replacements of the OS headers."""
+    parser = ROOT / "librt/libgracht/generator/parser.py"
+    for side in ("--client", "--server"):
+        subprocess.run(["python3", str(parser), "--service",
+                        str(ROOT / "protocols/contracts/netadapter.gr"),
+                        "--out", str(directory), "--lang-c", side], check=True)
+    subprocess.run(["python3", str(parser), "--service", str(ROOT / "protocols/process.gr"),
+                    "--out", str(directory), "--lang-c"], check=True)
+    (directory / "io.h").write_text(
+        "int write(int, const void*, unsigned int);\n"
+        "int read(int, void*, unsigned int);\nint close(int);\n")
+    (directory / "event.h").write_text("#define EVT_RESET_EVENT 0\nint eventd(int, int);\n")
+    (directory / "ioset.h").write_text(
+        "#pragma once\n#include <time.h>\n#define IOSET_ADD 0\n#define IOSETSYN 1\n"
+        "struct ioset_event { unsigned events; union {int iod;} data; };\n"
+        "int ioset(int);\nint ioset_ctrl(int, int, int, struct ioset_event*);\n"
+        "int ioset_wait(int, struct ioset_event*, int, struct timespec*);\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tsan", action="store_true")
+    arguments = parser.parse_args()
+    sanitizers = "thread" if arguments.tsan else "address,undefined"
+
+    with tempfile.TemporaryDirectory(prefix="net-stack-adapter-test-") as name:
+        directory = Path(name)
+        generate_headers(directory)
+        includes = ["testing/net/include", "testing/include", "testing", "services/netd/stack",
+                    "services/netd/adapters/session", "services/netd/adapters/registry", "librt/libos/include", "librt/libgracht/include",
+                    "librt/libddk/include"]
+        sources = ["testing/net/stack_adapter_test.c", "testing/net_shm_mock.c"]
+        sources += [f"services/netd/stack/{directory}/{core}.c" for directory, names in STACK.items() for core in names]
+        sources += [f"services/netd/adapters/session/{core}.c" for core in ADAPTER_CORE]
+        executable = directory / "stack_adapter_test"
+        command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE",
+                   "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
+                   "-Wno-sign-compare", "-Wno-format", "-fsanitize=" + sanitizers, "-fno-sanitize-recover=all",
+                   "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections", "-DVALI", "-DTIME_MONOTONIC=2", "-DSERVICEAPI=static inline",
+                   "-DSERVICEABI=", "-DNET_CORE_TEST_HOOKS", "-D__STOP_TIMEOUT_NANOSECONDS=" + STOP_TIMEOUT_NANOSECONDS,
+                   "-I" + str(directory)]
+        command += ["-I" + str(ROOT / include) for include in includes]
+        command += [str(ROOT / source) for source in sources]
+        # The registry worker is not part of this test and needs the real scheduler.
+        command += ["-pthread", "-Wl,--gc-sections", "-o", str(executable)]
+        subprocess.run(command, check=True)
+        subprocess.run([str(executable)], check=True)
+
+
+if __name__ == "__main__":
+    main()
