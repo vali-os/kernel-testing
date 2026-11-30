@@ -31,8 +31,8 @@ static unsigned g_allowedLogLines;
 
 size_t MemoryPageSize(void) { return 4096; }
 // __GrachtAwaitCompleted logs when it cannot abandon a request. The doubles
-// below always abandon, so nothing may be logged.
-// UsbExecutePacket logs failed transfers, so a test case can allow lines.
+// below always abandon, so no log line is expected there. UsbExecutePacket
+// logs each failed transfer, so a test case sets g_allowedLogLines first.
 void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
     (void)level;
@@ -167,8 +167,8 @@ TestExecutePacket(
     assert(__ExecuteIn(device, 18, 0, 3, OS_EOK, data) == USBTRANSFERCODE_SUCCESS);
     __ExpectBytes(data, 0, 18, 0);
 
-    // An OS error from the host makes a SUCCESS code untrustworthy. The call
-    // fails, logs it, and leaves the caller buffer alone.
+    // With an OS error from the host, the SUCCESS code cannot be trusted. The
+    // call fails, logs it, and leaves the caller buffer alone.
     g_allowedLogLines = 1;
     assert(__ExecuteIn(device, 18, 18, sizeof(usb_packet_t) + 18, OS_EDEVFAULT, data) != USBTRANSFERCODE_SUCCESS);
     assert(g_allowedLogLines == 0);

@@ -83,7 +83,8 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
                 'transferStatus = USBTRANSFERCODE_INVALID;\n    }',
                 '(void)0;\n    }'),
             'copy the requested length': (
-                'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), bytesReceived);',
+                'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), bytesReceived);\n'
+                '        memset((char*)buffer + bytesReceived, 0, length - bytesReceived);',
                 'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), length);'),
         }
         usb_source = (ROOT / 'librt/libusb/functions.c').read_text()

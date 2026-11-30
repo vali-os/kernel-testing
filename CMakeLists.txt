@@ -168,7 +168,9 @@ add_test(NAME shm_device_test
 add_test(NAME shm_host_runner_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_host_runner_test.py)
 add_test(NAME file_transfer_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/file_transfer_test.py)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/file_transfer_test.py --mutation-check)
+add_test(NAME tls_host_header_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/tls_host_header_test.py --mutation-check)
 add_test(NAME socket_io_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/socket_io_test.py --mutation-check)
 add_test(NAME libc_socket_errno_test

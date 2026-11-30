@@ -737,9 +737,83 @@ TestBuildRefusals(void)
     CHECK_OK(NetPacketContextDestroy(context));
 }
 
+// The header and the message of a link frame are appended to a frame in an
+// adapter slot. The slot holds old bytes, and the frame is not filled up to
+// the shortest Ethernet frame, which the driver does when it sends.
+static void
+TestAppendHeaderAndMessage(void)
+{
+    const uint8_t        destination[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const uint8_t        source[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t              slot[64];
+    uint8_t              bytes[28];
+    NetFrame_t           frame;
+    NetFrame_t           closed = { 0 };
+    NetEthernetMessage_t message;
+    uint32_t             i;
+
+    for (i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = (uint8_t)(i + 1);
+    }
+
+    // The header alone: destination, source and the EtherType in network
+    // byte order. Nothing after it is written.
+    memset(slot, 0xCC, sizeof(slot));
+    CHECK_OK(NetFrameInit(&frame, slot, sizeof(slot), 1));
+    CHECK_OK(NetEthernetAppendHeader(&frame, destination, source, NET_ETHERTYPE_IPV4));
+    CHECK(NetFrameGetLength(&frame) == NET_ETHERNET_HEADER_SIZE);
+    CHECK(memcmp(&slot[0], destination, 6) == 0 && memcmp(&slot[6], source, 6) == 0);
+    CHECK(slot[12] == 0x08 && slot[13] == 0x00 && slot[14] == 0xCC);
+
+    // A whole link frame. An ARP message makes a frame of 42 bytes, which
+    // stays 42 bytes.
+    memset(slot, 0xCC, sizeof(slot));
+    CHECK_OK(NetFrameInit(&frame, slot, sizeof(slot), 2));
+    message = (NetEthernetMessage_t) {
+        .Destination = destination, .Source = source, .EtherType = NET_ETHERTYPE_ARP,
+        .Bytes = bytes, .Length = sizeof(bytes)
+    };
+    CHECK_OK(NetEthernetAppendMessage(&frame, &message));
+    CHECK(NetFrameGetLength(&frame) == 42 && 42 < NET_ETHERNET_MIN_FRAME_SIZE);
+    CHECK(memcmp(&slot[0], destination, 6) == 0 && memcmp(&slot[6], source, 6) == 0);
+    CHECK(slot[12] == 0x08 && slot[13] == 0x06);
+    CHECK(memcmp(&slot[14], bytes, sizeof(bytes)) == 0);
+    for (i = 42; i < sizeof(slot); i++) {
+        CHECK(slot[i] == 0xCC);
+    }
+
+    // Refusals. A missing part is refused before the frame changes.
+    CHECK_OK(NetFrameInit(&frame, slot, sizeof(slot), 3));
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendHeader(&frame, NULL, source, NET_ETHERTYPE_ARP));
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendHeader(&frame, destination, NULL, NET_ETHERTYPE_ARP));
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendHeader(&closed, destination, source, NET_ETHERTYPE_ARP));
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendMessage(&frame, NULL));
+    message.Length = 0;
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendMessage(&frame, &message));
+    message.Length = sizeof(bytes);
+    message.Bytes = NULL;
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendMessage(&frame, &message));
+    message.Bytes = bytes;
+    message.Source = NULL;
+    CHECK_STATUS(OS_EINVALPARAMS, NetEthernetAppendMessage(&frame, &message));
+    message.Source = source;
+    CHECK(NetFrameGetLength(&frame) == 0);
+
+    // A frame that is too small for the header takes nothing. One that only
+    // has room for the header keeps it when the message does not fit, which
+    // is why the caller aborts the frame on a failure.
+    CHECK_OK(NetFrameInit(&frame, slot, NET_ETHERNET_HEADER_SIZE - 1, 4));
+    CHECK_STATUS(OS_EBUFFER, NetEthernetAppendHeader(&frame, destination, source, NET_ETHERTYPE_ARP));
+    CHECK(NetFrameGetLength(&frame) == 0);
+    CHECK_OK(NetFrameInit(&frame, slot, 41, 5));
+    CHECK_STATUS(OS_EBUFFER, NetEthernetAppendMessage(&frame, &message));
+    CHECK(NetFrameGetLength(&frame) == NET_ETHERNET_HEADER_SIZE);
+}
+
 int
 main(void)
 {
+    TestAppendHeaderAndMessage();
     TestDecodeAcrossEverySplit();
     TestRejectedFrames();
     TestDispatch();
