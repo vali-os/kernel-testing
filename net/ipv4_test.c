@@ -83,6 +83,10 @@ TxAcquire(void* context, uuid_t device, uint32_t port, uint64_t instance, NetAda
     Fixture_t* fixture = context;
 
     CHECK(device == DEVICE && port == PORT && instance == INSTANCE);
+    // An adapter slot is not cleared between uses. The pattern stands in for
+    // an old frame, so a byte of it in a sent frame fails the header and
+    // checksum checks of the tests.
+    memset(fixture->TxBuffer, 0xCC, sizeof(fixture->TxBuffer));
     packet->Data = fixture->TxBuffer;
     packet->Capacity = sizeof(fixture->TxBuffer);
     return OS_EOK;
@@ -399,9 +403,11 @@ CheckArp(const SentFrame_t* sent, const uint8_t* frameDestination, uint16_t oper
          const uint8_t* senderAddress, const uint8_t* targetLink, const uint8_t* targetAddress)
 {
     const uint8_t* arp = &sent->Bytes[14];
-    uint32_t       i;
 
-    CHECK(sent->Length == 60);
+    // The frame is the Ethernet header and the 28 byte message. The stack
+    // does not fill it up to the shortest Ethernet frame. The driver of the
+    // adapter does that when it sends the frame.
+    CHECK(sent->Length == 14 + 28);
     CHECK(memcmp(&sent->Bytes[0], frameDestination, 6) == 0);
     CHECK(memcmp(&sent->Bytes[6], g_ourLink, 6) == 0);
     CHECK(sent->Bytes[12] == 0x08 && sent->Bytes[13] == 0x06);
@@ -409,10 +415,6 @@ CheckArp(const SentFrame_t* sent, const uint8_t* frameDestination, uint16_t oper
     CHECK(arp[6] == 0 && arp[7] == operation);
     CHECK(memcmp(&arp[8], g_ourLink, 6) == 0 && memcmp(&arp[14], senderAddress, 4) == 0);
     CHECK(memcmp(&arp[18], targetLink, 6) == 0 && memcmp(&arp[24], targetAddress, 4) == 0);
-    // The frame is filled up to the shortest Ethernet frame with zeros.
-    for (i = 14 + 28; i < 60; i++) {
-        CHECK(sent->Bytes[i] == 0);
-    }
 }
 
 // Checks that a sent frame is the echo reply to an echo request frame.
@@ -426,9 +428,10 @@ CheckEchoReply(const SentFrame_t* sent, const uint8_t* request, uint32_t request
     const uint8_t* message = &ip[20];
     const uint8_t* requestMessage = &requestIp[requestHeaderSize];
     uint32_t       total = 20 + messageLength;
-    uint32_t       i;
 
-    CHECK(sent->Length == (14 + total < 60 ? 60 : 14 + total));
+    // The frame ends with the IP packet. A short one is not filled up by the
+    // stack, see CheckArp.
+    CHECK(sent->Length == 14 + total);
     CHECK(memcmp(&sent->Bytes[0], g_peerLink, 6) == 0 && memcmp(&sent->Bytes[6], g_ourLink, 6) == 0);
     CHECK(sent->Bytes[12] == 0x08 && sent->Bytes[13] == 0x00);
 
@@ -444,9 +447,6 @@ CheckEchoReply(const SentFrame_t* sent, const uint8_t* request, uint32_t request
     CHECK(message[0] == 0 && message[1] == 0);
     CHECK(Checksum(message, messageLength) == 0);
     CHECK(memcmp(&message[4], &requestMessage[4], messageLength - 4) == 0);
-    for (i = 14 + total; i < sent->Length; i++) {
-        CHECK(sent->Bytes[i] == 0);
-    }
 }
 
 /**
@@ -1015,8 +1015,8 @@ CaptureModule(void* context, const NetModule_t* module, uint32_t* moduleOut)
 
 // See NetModuleServices_t.SendLinkFrame. A module on its own sends nothing.
 static oserr_t
-UnexpectedLinkFrame(void* context, NetPacketRef_t* frame, const NetBindingRef_t* binding,
-                    enum NetPacketClass packetClass)
+UnexpectedLinkFrame(void* context, const NetBindingRef_t* binding, enum NetPacketClass packetClass,
+                    const NetEthernetMessage_t* linkFrame)
 {
     CHECK(false);
     return OS_EUNKNOWN;

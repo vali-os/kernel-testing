@@ -790,6 +790,10 @@ __TestDmaFailures(void)
     CHECK(VirtioNetDeviceDestroy(device) != OS_EOK && device->Metadata);
     g_dmaFailFree = 0;
     CHECK(VirtioNetDeviceDestroy(device) == OS_EOK);
+
+    // The pool grant token holds its own reference on the memory, so it must be
+    // revoked before the memory can go away.
+    CHECK(OSGrantTokenRevoke(transfer.Token.ControlHandleID) == OS_EOK);
     CHECK(SHMRelease(&memory) == OS_EOK);
     CHECK(g_dmaLiveMappings == maps && g_dmaLiveBuffers == buffers && g_netShm.Live == live);
 }

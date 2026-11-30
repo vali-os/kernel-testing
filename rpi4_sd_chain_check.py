@@ -5,7 +5,7 @@ The boot itself is run with build/boot-tests/run_dma_2d_boot.py --arch rpi4
 checks, in order, that the firmware driver, deviced and the SDHCI driver
 worked together up to the point QEMU allows:
 
-1. The kernel reported its device pool once the serial port was up.
+1. The kernel reported an uncached device pool while it set up memory.
 2. The firmware driver bound to the mailbox, read the firmware revision,
    board model, board revision and ARM memory, and started serving.
 3. deviced accepted DeviceControllerEnable for the GPIO expander and the
@@ -38,8 +38,8 @@ import sys
 # Each step is (name, pattern). They must appear in this order in the log.
 # Device and node numbers differ between builds, so they are matched loosely.
 STEPS = (
-    ("kernel: device pool reported after the serial port came up",
-     r"Arm64ReportDevicePool: device pool 0x[0-9a-f]+, [1-9]\d* bytes, uncached"),
+    ("kernel: uncached device pool reported during memory setup",
+     r"Device pool 0x[0-9a-f]+, [1-9]\d* bytes, uncached"),
     ("firmware driver: firmware revision, board model and revision",
      r"RPI-FW (\d+): firmware revision 0x[0-9a-f]{8} \(\d+\), board model 0x[0-9a-f]{8}, board revision 0x[0-9a-f]{8}"),
     ("firmware driver: ARM memory and message page",

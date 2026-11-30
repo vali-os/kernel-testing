@@ -376,3 +376,164 @@ add_test(NAME dma_region_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_region_test.py --mutation-check)
 add_test(NAME ddk_dma_region_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ddk_dma_region_test.py)
+
+add_test(NAME acpi_cache_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_cache.py --output-dir ${CMAKE_CURRENT_BINARY_DIR}/acpi-cache)
+add_test(NAME acpi_early_init_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_early_init.py)
+add_test(NAME acpi_mapping_spcr_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_mapping_spcr.py --mutation-check)
+add_test(NAME acpi_pci_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_pci.py --mutation-check)
+add_test(NAME apic_init_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/apic_init_test.py --mutation-check)
+add_test(NAME arm64_boot_layout_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-boot/test_layout.py)
+add_test(NAME arm64_bcm2711_msi_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_bcm2711_msi.py --output ${CMAKE_CURRENT_BINARY_DIR}/bcm2711-msi)
+add_test(NAME arm64_boot_memory_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_boot_memory.py)
+add_test(NAME arm64_exceptions_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_exceptions.sh)
+add_test(NAME arm64_mip_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_mip.py --output ${CMAKE_CURRENT_BINARY_DIR}/mip)
+add_test(NAME arm64_scheduler_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_scheduler.sh)
+add_test(NAME arm64_thread_lifecycle_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_thread_lifecycle.sh)
+add_test(NAME arm64_userevent_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_userevent.sh)
+add_test(NAME arm64_math_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-runtime/test_math.py)
+add_test(NAME arm64_timer_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64_timer_test.py)
+add_test(NAME async_completion_ring_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/async_completion_ring_test.py --mutation-check)
+add_test(NAME async_queue_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/async_queue_test.py --mutation-check)
+add_test(NAME capability_manifest_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/capability_manifest_test.py --mutation-check)
+add_test(NAME client_shm_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/client_shm_test.py --mutation-check)
+add_test(NAME cpu_idle_wake_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/cpu_idle_wake_test.py --mutation-check)
+add_test(NAME devicetree_console_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/devicetree/test_console.py --mutation-check)
+add_test(NAME devicetree_tree_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/devicetree/test_tree.py)
+add_test(NAME dma_access_runtime_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_access_runtime_test.py)
+add_test(NAME dma_dispatch_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_dispatch_test.py)
+add_test(NAME dma_release_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_release_test.py)
+add_test(NAME ethernet_rp1_gem_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/ethernet/rp1-gem-test.sh)
+add_test(NAME ethernet_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/ethernet/test.sh)
+add_test(NAME ethernet_hardware_peer_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ethernet/test_hardware_peer.py)
+add_test(NAME filed_client_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/filed_client_test.py --mutation-check)
+add_test(NAME filed_handles_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/filed_handles_test.py --mutation-check)
+add_test(NAME filed_storage_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/filed_storage_test.py --mutation-check)
+add_test(NAME filed_vfs_teardown_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/filed_vfs_teardown_test.py --mutation-check)
+add_test(NAME firmware_supply_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/firmware/supply-test.sh --mutation-check)
+add_test(NAME gic_secondary_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gic/test_secondary.py --build ${CMAKE_CURRENT_BINARY_DIR}/gic-secondary)
+add_test(NAME handle_context_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/handle_context_test.py --mutation-check)
+add_test(NAME handle_grants_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/handle_grants_test.py --mutation-check)
+add_test(NAME interrupt_architecture_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/interrupt_architecture_test.sh)
+add_test(NAME interrupt_qemu_runner_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/interrupt_qemu_runner_test.py)
+add_test(NAME ipc_boundary_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_boundary_test.py)
+add_test(NAME ipc_grants_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_grants_test.py)
+add_test(NAME ipc_security_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_security_test.py)
+add_test(NAME ipc_send_length_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_send_length_test.py)
+add_test(NAME kernel_stack_cache_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_stack_cache_test.py --mutation-check)
+add_test(NAME memory_space_client_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/memory_space_client_test.py)
+add_test(NAME mfs_create_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/mfs_create_test.py --mutation-check)
+add_test(NAME ms_context_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ms_context_test.py)
+add_test(NAME msd_register_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_register_test.py --mutation-check)
+add_test(NAME pci_interrupt_program_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/pci_interrupt_program_test.sh)
+add_test(NAME pci_msi_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/pci_msi_test.sh)
+add_test(NAME rpi_loader_contract_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_contract.py)
+add_test(NAME rpi_loader_payload_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_payload.py)
+add_test(NAME rpi_loader_pe_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_pe.py)
+add_test(NAME rpi_loader_platform_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_platform.py)
+add_test(NAME rpi_loader_resources_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_resources.py)
+add_test(NAME rpi5_early_serial_config_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi5_early_serial_config_test.py)
+add_test(NAME scheduler_timeout_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_timeout_test.py --mutation-check)
+add_test(NAME sdtiming_report_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdtiming_report_test.py --mutation-check)
+add_test(NAME sdtiming_stats_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdtiming_stats_test.py --mutation-check)
+add_test(NAME sdtransfer_check_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdtransfer_check_test.py --mutation-check)
+add_test(NAME served_setup_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/served_setup_test.py --mutation-check)
+add_test(NAME shm_device_persistent_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_device_persistent_test.py)
+add_test(NAME shm_device_walk_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_device_walk_test.py)
+add_test(NAME streambuffer_rollover_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/streambuffer_rollover_test.py)
+add_test(NAME usb_controller_cleanup_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/usb_controller_cleanup_test.sh)
+add_test(NAME uthreads_async_completion_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/uthreads_async_completion_test.py --mutation-check)
+add_test(NAME virtio_dma_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/virtio_dma_test.py --mutation-check)
+add_test(NAME x86_boot_resources_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86-boot/test_resources.py)
+
+# These runners read a source tree that is not part of the repository. Give
+# its path to register them, for example -DVALI_TEST_EDK2_SOURCE=<edk2 tree>.
+# The ARM64 CPU transition probe only reads the MdePkg headers of EDK2.
+set(VALI_TEST_EDK2_SOURCE "" CACHE PATH "EDK2 source tree for arm64_boot_transition_test")
+if (VALI_TEST_EDK2_SOURCE)
+    add_test(NAME arm64_boot_transition_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-boot/test_transition.py
+                    --build ${CMAKE_CURRENT_BINARY_DIR}/arm64-transition
+                    --edk2-source ${VALI_TEST_EDK2_SOURCE})
+endif ()
+
+# The scheduler TLS test builds PE fixtures with the Vali LLVM tools and needs
+# the Vali LLVM source for the fixture mapper.
+set(VALI_TEST_LLVM_SOURCE "" CACHE PATH "Vali LLVM source tree for scheduler_tls_test")
+if (VALI_TEST_LLVM_SOURCE)
+    if (DEFINED ENV{VALICC})
+        set(VALI_TEST_LLVM_BIN "$ENV{VALICC}/bin")
+    else ()
+        set(VALI_TEST_LLVM_BIN "/usr/local/valicc/bin")
+    endif ()
+    add_test(NAME scheduler_tls_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_tls_test.py
+                    --bin ${VALI_TEST_LLVM_BIN} --llvm ${VALI_TEST_LLVM_SOURCE}
+                    --out ${CMAKE_CURRENT_BINARY_DIR}/scheduler-tls --mutation-check)
+endif ()

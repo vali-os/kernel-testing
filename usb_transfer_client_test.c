@@ -1,7 +1,11 @@
 // Exercise typed USB submission and token revocation after import acknowledgement.
+// Also checks how UsbExecutePacket copies control transfer data back to the caller.
 #include <assert.h>
 #include <stdio.h>
-#include "../librt/libusb/functions.c"
+#ifndef USB_FUNCTIONS_SOURCE
+#define USB_FUNCTIONS_SOURCE "../librt/libusb/functions.c"
+#endif
+#include USB_FUNCTIONS_SOURCE
 
 static unsigned int g_tokens;
 static unsigned int g_revokes;
@@ -15,15 +19,44 @@ static size_t g_completed = 13;
 static USBTransfer_t g_metadata;
 static SHMTransfer_t g_buffer;
 
+// Control transfer state for UsbExecutePacket. The pool is filled with
+// STALE_BYTE on allocation, and the host double writes DEVICE_BYTE for each
+// data byte the device sent.
+#define STALE_BYTE  0xA5
+#define DEVICE_BYTE 0x3C
+#define CALLER_BYTE 0xCC
+static uint8_t  g_poolStorage[64];
+static size_t   g_deviceBytes;
+static unsigned g_allowedLogLines;
+
 size_t MemoryPageSize(void) { return 4096; }
 // __GrachtAwaitCompleted logs when it cannot abandon a request. The doubles
 // below always abandon, so nothing may be logged.
+// UsbExecutePacket logs failed transfers, so a test case can allow lines.
 void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
     (void)level;
+    if (g_allowedLogLines != 0) {
+        g_allowedLogLines--;
+        return;
+    }
     fprintf(stderr, "unexpected log line: %s\n", format);
     assert(!"USB transfer test logged a line");
 }
+oserr_t BufferPoolAllocate(BufferPool_t* pool, size_t length, void** addressOut)
+{
+    assert(length <= sizeof(g_poolStorage));
+    memset(g_poolStorage, STALE_BYTE, sizeof(g_poolStorage));
+    *addressOut = g_poolStorage;
+    return OS_EOK;
+}
+oserr_t BufferPoolFree(BufferPool_t* pool, void* address)
+{
+    assert(address == g_poolStorage);
+    return OS_EOK;
+}
+uuid_t BufferPoolHandle(BufferPool_t* pool) { return 42; }
+size_t BufferPoolOffset(BufferPool_t* pool, void* address) { return 4121; }
 gracht_client_t* GetGrachtClient(void) { return (void*)1; }
 uuid_t OSProcessCurrentID(void) { return 2; }
 oserr_t OSGrantTokenCreate(uuid_t id, const GrantTokenOptions_t* options, GrantToken_t* token)
@@ -53,6 +86,10 @@ int ctt_usbhost_queue(gracht_client_t* c, struct gracht_message_context* m,
 {
     assert(g_tokens == g_revokes + 1 && process == 2 && device == 4);
     assert(__FromUSBTransfer(transfer, &g_metadata, &g_buffer) == OS_EOK);
+    if (g_metadata.Type == USBTRANSFER_TYPE_CONTROL && g_metadata.Direction == USBTRANSFER_DIRECTION_IN) {
+        assert(sizeof(usb_packet_t) + g_deviceBytes <= sizeof(g_poolStorage));
+        memset(&g_poolStorage[sizeof(usb_packet_t)], DEVICE_BYTE, g_deviceBytes);
+    }
     g_sends++;
     return g_sendError;
 }
@@ -71,9 +108,79 @@ int ctt_usbhost_queue_result(gracht_client_t* c, struct gracht_message_context* 
 int ctt_usbhost_queue_periodic_result(gracht_client_t* c, struct gracht_message_context* m, oserr_t* status)
 { g_acks = g_sends; *status = g_remoteError; return g_decodeError; }
 
+/**
+ * @brief Run one GET_DESCRIPTOR request of length bytes through UsbExecutePacket.
+ * completed is the byte count the host reports, which includes the 8 setup
+ * bytes. The caller buffer starts filled with CALLER_BYTE.
+ */
+static enum USBTransferCode
+__ExecuteIn(
+    _In_  usb_device_context_t* device,
+    _In_  uint16_t              length,
+    _In_  size_t                deviceBytes,
+    _In_  size_t                completed,
+    _In_  oserr_t               remoteError,
+    _Out_ uint8_t*              data)
+{
+    enum USBTransferCode result;
+
+    memset(data, CALLER_BYTE, length);
+    g_deviceBytes = deviceBytes;
+    g_completed = completed;
+    g_remoteError = remoteError;
+    result = UsbExecutePacket(device, USBPACKET_DIRECTION_IN, USBPACKET_TYPE_GET_DESC,
+        0, USB_DESCRIPTOR_DEVICE, 0, length, data);
+    assert(g_tokens == g_revokes);
+    assert(g_metadata.Type == USBTRANSFER_TYPE_CONTROL && g_metadata.Length == sizeof(usb_packet_t) + length);
+    return result;
+}
+
+static void
+__ExpectBytes(
+    _In_ const uint8_t* data,
+    _In_ size_t         start,
+    _In_ size_t         end,
+    _In_ uint8_t        value)
+{
+    for (size_t i = start; i < end; i++) {
+        assert(data[i] == value);
+    }
+}
+
+static void
+TestExecutePacket(
+    _In_ usb_device_context_t* device)
+{
+    uint8_t data[18];
+
+    // A full reply is copied as it is.
+    assert(__ExecuteIn(device, 18, 18, sizeof(usb_packet_t) + 18, OS_EOK, data) == USBTRANSFERCODE_SUCCESS);
+    __ExpectBytes(data, 0, 18, DEVICE_BYTE);
+
+    // A short reply copies only what the device sent. The rest is zeroed, so
+    // no stale pool bytes reach the caller.
+    assert(__ExecuteIn(device, 18, 8, sizeof(usb_packet_t) + 8, OS_EOK, data) == USBTRANSFERCODE_SUCCESS);
+    __ExpectBytes(data, 0, 8, DEVICE_BYTE);
+    __ExpectBytes(data, 8, 18, 0);
+
+    // A reply that does not even cover the setup bytes carries no data.
+    assert(__ExecuteIn(device, 18, 0, 3, OS_EOK, data) == USBTRANSFERCODE_SUCCESS);
+    __ExpectBytes(data, 0, 18, 0);
+
+    // An OS error from the host makes a SUCCESS code untrustworthy. The call
+    // fails, logs it, and leaves the caller buffer alone.
+    g_allowedLogLines = 1;
+    assert(__ExecuteIn(device, 18, 18, sizeof(usb_packet_t) + 18, OS_EDEVFAULT, data) != USBTRANSFERCODE_SUCCESS);
+    assert(g_allowedLogLines == 0);
+    __ExpectBytes(data, 0, 18, CALLER_BYTE);
+
+    g_remoteError = OS_EOK;
+    g_completed = 13;
+}
+
 int main(void)
 {
-    usb_device_context_t device = { .controller_device_id = 4, .controller_driver_id = 5 };
+    usb_device_context_t device = { .controller_device_id = 4, .controller_driver_id = 5, .device_mps = 64 };
     USBTransfer_t transfer = { .Type = USBTRANSFER_TYPE_BULK, .Direction = USBTRANSFER_DIRECTION_OUT,
         .Speed = USBSPEED_HIGH, .Address = { 1, 2, 3, 4 }, .MaxPacketSize = 64,
         .BufferHandle = 42, .BufferOffset = 4121, .Length = 129 };
@@ -115,6 +222,8 @@ int main(void)
         assert(UsbTransferQueue(&device, &transfer, &result, &completed) != OS_EOK);
         assert(completed == (failure == 4 ? 13 : 0) && g_tokens == g_revokes);
     }
+
+    TestExecutePacket(&device);
     puts("USB clients: typed metadata, token-relative ranges, scopes, acknowledgement lifetime and RPC failures passed");
     return 0;
 }

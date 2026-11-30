@@ -217,20 +217,16 @@ KeepHandler(
     CHECK_OK(NetPacketRelease(packets, packet));
 }
 
-// Builds the frame of an output request: an Ethernet header and the payload.
+// Starts the frame of an output request with an Ethernet header. The output
+// engine appends the payload after it.
 static oserr_t
-FakeOutputBuild(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
-                NetPacketRef_t* frameOut, uint32_t* linkHeaderSizeOut)
+FakeOutputBuild(void* context, uint64_t now, const NetOutputFrameInput_t* input, NetFrame_t* frame,
+                uint32_t* linkHeaderSizeOut)
 {
-    uint8_t  header[14] = { 0 };
-    uint32_t length;
+    uint8_t header[14] = { 0 };
 
     header[12] = 0x08;
-    CHECK_OK(NetPacketGetLength(packets, &input->Payload, &length));
-    CHECK_OK(NetPacketCreateWithClass(packets, input->Class, 0, frameOut));
-    CHECK_OK(NetPacketAppendCopy(packets, frameOut, header, sizeof(header)));
-    CHECK_OK(NetPacketAppendRange(packets, frameOut, &input->Payload, 0, length));
-    CHECK_OK(NetPacketSeal(packets, frameOut));
+    CHECK_OK(NetFrameAppend(frame, header, sizeof(header)));
     *linkHeaderSizeOut = sizeof(header);
     return OS_EOK;
 }

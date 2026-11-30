@@ -543,19 +543,38 @@ typedef struct Fake {
     uint32_t            BuildHeaderLength;
     uint32_t            BuildLinkHeaderSize;
     oserr_t             BuildStatus;
-    // The builder hands its input back as the frame, which it must not do.
-    bool                BuildReturnsInput;
     NetOutputChoice_t   BuiltChoice;
     NetOutputIpAttributes_t BuiltIp;
+    // What the builder was told and what it appended in its last call.
+    uint32_t            BuiltSegmentLength;
+    uint32_t            BuiltHeaderLength;
+    // The transport segment of the last frame that was committed: the bytes
+    // that follow the headers of the builder.
     uint8_t             BuiltPayload[2048];
     uint32_t            BuiltPayloadLength;
 
-    oserr_t             TransmitStatus;
-    uint32_t            TransmitCalls;
+    // The frame functions play the bridge. A frame is written into Slot,
+    // which holds 0xCC bytes when the frame begins, like an adapter slot that
+    // still has an old frame in it. BeginStatus and CommitStatus make the two
+    // calls fail, and FrameLimit replaces the 1514 bytes a frame may hold.
+    oserr_t             BeginStatus;
+    oserr_t             CommitStatus;
+    uint32_t            FrameLimit;
+    uint32_t            BeginCalls;
+    uint32_t            CommitCalls;
+    uint32_t            Aborts;
+    bool                FrameOpen;
+    uint64_t            FrameId;
+    NetBindingRef_t     OpenBinding;
+    enum NetPacketClass OpenClass;
+    uint8_t             Slot[2048];
+    uint8_t             LastFrame[2048];
+    uint32_t            LastLength;
+    NetFrameChecksum_t  LastChecksum;
     uint32_t            Sent;
     uint64_t            Cookies[MAX_TX];
     NetBindingRef_t     Bindings[MAX_TX];
-    NetPacketRef_t      Frames[MAX_TX];
+    uint32_t            Lengths[MAX_TX];
     enum NetPacketClass BlockPools[MAX_TX];
 
     uint32_t            Completions;
@@ -600,57 +619,97 @@ FakePathMtu(void* context, uint64_t now, const NetAddress_t* destination, const 
     return OS_EOK;
 }
 
+// Plays the builder of an address family: appends a header of zero bytes
+// in place of the link and IP headers.
 static oserr_t
-FakeBuild(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
-          NetPacketRef_t* frameOut, uint32_t* linkHeaderSizeOut)
+FakeBuild(void* context, uint64_t now, const NetOutputFrameInput_t* input, NetFrame_t* frame,
+          uint32_t* linkHeaderSizeOut)
 {
     Fake_t*  fake = context;
     uint8_t  header[74] = { 0 };
     uint32_t headerLength = fake->BuildHeaderLength != 0 ? fake->BuildHeaderLength : 34;
-    uint32_t length;
 
     fake->BuildCalls++;
-    if (fake->BuildReturnsInput) {
-        *frameOut = input->Payload;
-        return fake->BuildStatus;
-    }
     if (fake->BuildStatus != OS_EOK) {
         return fake->BuildStatus;
     }
     fake->BuiltChoice = *input->Choice;
     fake->BuiltIp = input->Ip;
+    fake->BuiltSegmentLength = input->SegmentLength;
 
-    // The payload is read here and stays with the engine.
-    CHECK_OK(NetPacketGetLength(packets, &input->Payload, &length));
-    CHECK(length <= sizeof(fake->BuiltPayload));
-    CHECK_OK(NetPacketCopyTo(packets, &input->Payload, 0, length, fake->BuiltPayload, sizeof(fake->BuiltPayload)));
-    fake->BuiltPayloadLength = length;
-    CHECK_OK(NetPacketCreateWithClass(packets, input->Class, 0, frameOut));
+    // The builder gets the empty frame of the attempt.
+    CHECK(fake->FrameOpen && NetFrameGetLength(frame) == 0);
     CHECK(headerLength <= sizeof(header));
-    CHECK_OK(NetPacketAppendCopy(packets, frameOut, header, headerLength));
-    CHECK_OK(NetPacketAppendRange(packets, frameOut, &input->Payload, 0, length));
-    CHECK_OK(NetPacketSeal(packets, frameOut));
+    CHECK_OK(NetFrameAppend(frame, header, headerLength));
+    fake->BuiltHeaderLength = headerLength;
     // An Ethernet II link header, unless a test asks for another size.
     *linkHeaderSizeOut = fake->BuildLinkHeaderSize != 0 ? fake->BuildLinkHeaderSize : 14;
     return OS_EOK;
 }
 
 static oserr_t
-FakeTransmit(void* context, NetPacketRef_t* frame, const NetBindingRef_t* binding, enum NetPacketClass packetClass, uint64_t cookie)
+FakeBeginFrame(void* context, const NetBindingRef_t* binding, enum NetPacketClass packetClass, NetFrame_t* frameOut)
 {
     Fake_t* fake = context;
 
-    fake->TransmitCalls++;
-    if (fake->TransmitStatus != OS_EOK) {
-        return fake->TransmitStatus;
+    memset(frameOut, 0, sizeof(*frameOut));
+    fake->BeginCalls++;
+    if (fake->BeginStatus != OS_EOK) {
+        return fake->BeginStatus;
     }
-    CHECK(fake->Sent < MAX_TX);
+
+    // One frame can be open at a time, as in the bridge. The engine must
+    // have ended the frame of the attempt before.
+    CHECK(!fake->FrameOpen);
+    fake->FrameOpen = true;
+    fake->OpenBinding = *binding;
+    fake->OpenClass = packetClass;
+    memset(fake->Slot, 0xCC, sizeof(fake->Slot));
+    CHECK_OK(NetFrameInit(frameOut, fake->Slot, fake->FrameLimit != 0 ? fake->FrameLimit : 1514, ++fake->FrameId));
+    return OS_EOK;
+}
+
+static oserr_t
+FakeCommitFrame(void* context, NetFrame_t* frame, uint64_t cookie)
+{
+    Fake_t*            fake = context;
+    NetFrameChecksum_t checksum;
+    uint32_t           length;
+
+    // The frame ends here whatever the status is, as NetBridgeTxCommit does.
+    CHECK(fake->FrameOpen && NetFrameIsOpen(frame) && frame->Record == fake->FrameId);
+    length = NetFrameGetLength(frame);
+    checksum = *NetFrameGetChecksum(frame);
+    memset(frame, 0, sizeof(*frame));
+    fake->FrameOpen = false;
+    fake->CommitCalls++;
+    if (fake->CommitStatus != OS_EOK) {
+        return fake->CommitStatus;
+    }
+
+    CHECK(fake->Sent < MAX_TX && length >= fake->BuiltHeaderLength);
     fake->Cookies[fake->Sent] = cookie;
-    fake->Bindings[fake->Sent] = *binding;
-    fake->BlockPools[fake->Sent] = packetClass;
-    fake->Frames[fake->Sent] = *frame;
+    fake->Bindings[fake->Sent] = fake->OpenBinding;
+    fake->BlockPools[fake->Sent] = fake->OpenClass;
+    fake->Lengths[fake->Sent] = length;
     fake->Sent++;
-    *frame = NET_PACKET_REF_INVALID;
+    memcpy(fake->LastFrame, fake->Slot, length);
+    fake->LastLength = length;
+    fake->LastChecksum = checksum;
+    fake->BuiltPayloadLength = length - fake->BuiltHeaderLength;
+    memcpy(fake->BuiltPayload, &fake->Slot[fake->BuiltHeaderLength], fake->BuiltPayloadLength);
+    return OS_EOK;
+}
+
+static oserr_t
+FakeAbortFrame(void* context, NetFrame_t* frame)
+{
+    Fake_t* fake = context;
+
+    CHECK(fake->FrameOpen && NetFrameIsOpen(frame) && frame->Record == fake->FrameId);
+    memset(frame, 0, sizeof(*frame));
+    fake->FrameOpen = false;
+    fake->Aborts++;
     return OS_EOK;
 }
 
@@ -707,7 +766,8 @@ NewRigWithReserve(
         .MaxRequests = maxRequests, .MaxBytes = maxBytes, .MaxPerAccount = maxPerAccount, .MaxReselections = 2,
         .ControlRequests = controlRequests, .ControlBytes = controlBytes,
         .WaitNanoseconds = 1000, .RetryNanoseconds = 100,
-        .Transmit = FakeTransmit, .TransmitContext = &rig->Fake
+        .BeginFrame = FakeBeginFrame, .CommitFrame = FakeCommitFrame, .AbortFrame = FakeAbortFrame,
+        .FrameContext = &rig->Fake
     };
     CHECK_OK(NetOutputCreate(rig->World.Interfaces, rig->World.Routes, rig->World.Addresses, rig->Fake.Packets,
                              &config, &rig->Output));
@@ -784,7 +844,6 @@ FinishSent(
     oserr_t  status)
 {
     NetOutputOnTransmitted(rig->Output, rig->Fake.Cookies[index], status, rig->Now);
-    CHECK_OK(NetPacketRelease(rig->Fake.Packets, &rig->Fake.Frames[index]));
 }
 
 static void
@@ -945,9 +1004,9 @@ TestRefusedRequestsKeepThePayload(void)
     rig.Fake.BuildStatus = OS_EOK;
     // An error of the bridge that does not say the frame never left ends the
     // request. TestTransmitRefusalChoosesAgain covers the statuses that do.
-    rig.Fake.TransmitStatus = OS_EUNKNOWN;
+    rig.Fake.BeginStatus = OS_EUNKNOWN;
     CHECK_STATUS(OS_EUNKNOWN, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     CHECK(rig.Fake.Sent == 1 && NetPacketRefIsValid(&payload));
     NetOutputGetStats(rig.Output, &stats);
     CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && rig.Fake.Completions == 1);
@@ -1164,14 +1223,15 @@ TestCapacityWait(void)
     NewRig(&rig, 4, 4096, 0);
     OneInterface(&rig, &eth);
 
-    // The bridge is full. The frame that was built is dropped, the request stays.
-    rig.Fake.TransmitStatus = OS_EBUSY;
+    // The bridge is full. No frame begins, so nothing is built, and the
+    // request stays.
+    rig.Fake.BeginStatus = OS_EBUSY;
     for (i = 0; i < 2; i++) {
         request = Request(&rig, V4(10, 0, 0, 77), i + 1);
         payload = MakePayload(&rig, 100);
         CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     }
-    CHECK(rig.Fake.Sent == 0 && rig.Fake.BuildCalls == 2 && rig.Fake.Completions == 0);
+    CHECK(rig.Fake.Sent == 0 && rig.Fake.BeginCalls == 2 && rig.Fake.BuildCalls == 0 && rig.Fake.Completions == 0);
     NetOutputGetStats(rig.Output, &stats);
     CHECK(stats.CapacityWaits == 2 && stats.LiveRequests == 2);
     CHECK(!NetTestHasWork(&rig.Work, rig.Now) && NetTestNextDeadline(&rig.Work) == 1100);
@@ -1181,13 +1241,13 @@ TestCapacityWait(void)
     rig.Now = 1100;
     CHECK(NetTestHasWork(&rig.Work, rig.Now));
     NetTestRunOne(&rig.Work, rig.Now);
-    CHECK(rig.Fake.TransmitCalls == 3);
+    CHECK(rig.Fake.BeginCalls == 3);
     NetTestRunOne(&rig.Work, rig.Now);
-    CHECK(rig.Fake.TransmitCalls == 4 && !NetTestHasWork(&rig.Work, rig.Now));
+    CHECK(rig.Fake.BeginCalls == 4 && !NetTestHasWork(&rig.Work, rig.Now));
     CHECK(NetTestNextDeadline(&rig.Work) == 1200);
 
     // Room is made: the requests go out in the order they came.
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     rig.Now = 1200;
     Run(&rig);
     CHECK(rig.Fake.Sent == 2);
@@ -1196,11 +1256,11 @@ TestCapacityWait(void)
     CHECK(rig.Fake.CompletedCookie[0] == 1 && rig.Fake.CompletedCookie[1] == 2);
 
     // A finished transmit wakes a waiting request before its retry time.
-    rig.Fake.TransmitStatus = OS_EBUSY;
+    rig.Fake.BeginStatus = OS_EBUSY;
     request = Request(&rig, V4(10, 0, 0, 77), 10);
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     request = Request(&rig, V4(10, 0, 0, 78), 11);
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
@@ -1212,7 +1272,7 @@ TestCapacityWait(void)
     FinishSent(&rig, 3, OS_EOK);
 
     // A bridge that never has room ends the request after the wait time.
-    rig.Fake.TransmitStatus = OS_EBUSY;
+    rig.Fake.BeginStatus = OS_EBUSY;
     request = Request(&rig, V4(10, 0, 0, 77), 20);
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
@@ -1247,15 +1307,15 @@ TestTransmitRefusalChoosesAgain(void)
 
     // The first attempt is refused. The request is accepted all the same and
     // waits to choose again. When the bridge takes the frame, it is sent.
-    rig.Fake.TransmitStatus = OS_ENOENT;
+    rig.Fake.BeginStatus = OS_ENOENT;
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    CHECK(!NetPacketRefIsValid(&payload) && rig.Fake.Sent == 0 && rig.Fake.TransmitCalls == 1);
+    CHECK(!NetPacketRefIsValid(&payload) && rig.Fake.Sent == 0 && rig.Fake.BeginCalls == 1);
     NetOutputGetStats(rig.Output, &stats);
     CHECK(stats.Accepted == 1 && stats.FramesRefused == 1 && stats.Committed == 0 && stats.LiveRequests == 1);
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     Run(&rig);
-    CHECK(rig.Fake.Sent == 1 && rig.Fake.TransmitCalls == 2 && rig.Fake.Completions == 0);
+    CHECK(rig.Fake.Sent == 1 && rig.Fake.BeginCalls == 2 && rig.Fake.Completions == 0);
     NetOutputGetStats(rig.Output, &stats);
     CHECK(stats.Committed == 1 && stats.Reselections == 1 && stats.CommitsVoided == 0);
     FinishSent(&rig, 0, OS_EOK);
@@ -1264,25 +1324,25 @@ TestTransmitRefusalChoosesAgain(void)
     // A bridge that keeps refusing ends the request once its two
     // reselections are used up. The request then ends with the status of the
     // last refusal, and everything it was charged is given back.
-    rig.Fake.TransmitStatus = OS_ENOTCONNECTED;
-    rig.Fake.TransmitCalls = 0;
+    rig.Fake.BeginStatus = OS_ENOTCONNECTED;
+    rig.Fake.BeginCalls = 0;
     request.Cookie = 2;
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     Run(&rig);
-    CHECK(rig.Fake.TransmitCalls == 3 && rig.Fake.Sent == 1);
+    CHECK(rig.Fake.BeginCalls == 3 && rig.Fake.Sent == 1);
     CHECK(rig.Fake.Completions == 2 && rig.Fake.CompletedCookie[1] == 2);
     CHECK(rig.Fake.CompletedStatus[1] == OS_ENOTCONNECTED);
     NetOutputGetStats(rig.Output, &stats);
     CHECK(stats.FramesRefused == 3 && stats.LiveRequests == 0 && stats.LiveBytes == 0);
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
 
     // A refusal and a voided commit share the reselections of a request.
     request.Cookie = 3;
-    rig.Fake.TransmitStatus = OS_ENOENT;
+    rig.Fake.BeginStatus = OS_ENOENT;
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     Run(&rig);
     CHECK(rig.Fake.Sent == 2);
     FinishSent(&rig, 1, OS_ENOENT);
@@ -1553,7 +1613,7 @@ TestCancellation(void)
     CHECK(NetOutputIsIdle(rig.Output));
 
     rig.Fake.ResolveStatus = OS_EOK;
-    rig.Fake.TransmitStatus = OS_EBUSY;
+    rig.Fake.BeginStatus = OS_EBUSY;
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, &ref));
     CHECK(ref.Slot == stale.Slot && ref.Generation != stale.Generation);
@@ -1563,7 +1623,7 @@ TestCancellation(void)
 
     // Cancellation after commitment waits for the bridge. Each actual result
     // reaches the caller, including a success that may have sent bytes.
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     for (i = 0; i < 3; i++) {
         payload = MakePayload(&rig, 100);
         CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, &ref));
@@ -1668,7 +1728,7 @@ TestFamilyFunctions(void)
     NetOutputConfig_t  config = {
         .MaxRequests = 4, .MaxBytes = 300, .MaxReselections = 2,
         .WaitNanoseconds = 1000, .RetryNanoseconds = 100,
-        .Transmit = FakeTransmit
+        .BeginFrame = FakeBeginFrame, .CommitFrame = FakeCommitFrame, .AbortFrame = FakeAbortFrame
     };
 
     // The rig has set every function for both families.
@@ -1694,7 +1754,7 @@ TestFamilyFunctions(void)
     CHECK_STATUS(OS_EINVALPARAMS, NetOutputSetPathMtu(NULL, NET_FAMILY_IPV4, FakePathMtu, &rig.Fake));
 
     // An engine that only has an IPv6 builder cannot send IPv4.
-    config.TransmitContext = &rig.Fake;
+    config.FrameContext = &rig.Fake;
     CHECK_OK(NetOutputCreate(rig.World.Interfaces, rig.World.Routes, rig.World.Addresses, rig.Fake.Packets,
                              &config, &bare));
     CHECK_OK(NetOutputSetBuilder(bare, NET_FAMILY_IPV6, FakeBuild, &rig.Fake));
@@ -1722,7 +1782,7 @@ TestControlReserveConfig(void)
     NetOutputConfig_t  config = {
         .MaxRequests = 4, .MaxBytes = 300,
         .WaitNanoseconds = 1000, .RetryNanoseconds = 100,
-        .Transmit = FakeTransmit
+        .BeginFrame = FakeBeginFrame, .CommitFrame = FakeCommitFrame, .AbortFrame = FakeAbortFrame
     };
 
     NewRig(&rig, 4, 300, 0);
@@ -1769,7 +1829,7 @@ TestPathMtuQuery(void)
     CHECK_OK(NetOutputQueryChoice(rig.Output, &request.Target, rig.Now, &choice));
     CHECK(choice.Path.Interface.Slot == eth0.Slot && choice.EffectiveMtu == 1000);
     CHECK(IsSame(rig.Fake.PathMtuChoice.Source, V4(10, 0, 0, 2)));
-    CHECK(rig.Fake.ResolveCalls == 0 && rig.Fake.BuildCalls == 0 && rig.Fake.TransmitCalls == 0);
+    CHECK(rig.Fake.ResolveCalls == 0 && rig.Fake.BuildCalls == 0 && rig.Fake.BeginCalls == 0);
     payload = MakePayload(&rig, 1000);
     CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
 
@@ -1784,47 +1844,66 @@ TestPathMtuQuery(void)
     FreeRig(&rig);
 }
 
-typedef struct UdpFinalize {
+// Plays UDP: writes its 8 byte header in front of the payload. Checksums
+// records the checksum of each call. With Offload set it leaves the checksum
+// to the adapter, as a transport does when it asks for the offload.
+typedef struct UdpWriter {
     uint32_t Calls;
     uint16_t Checksums[4];
-} UdpFinalize_t;
+    bool     Offload;
+} UdpWriter_t;
 
 static oserr_t
-FinalizeUdp(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
-            NetPacketRef_t* out)
+WriteUdp(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
+         NetFrame_t* frame)
 {
-    UdpFinalize_t* finalizer = context;
-    NetChecksum_t  checksum;
-    uint8_t        header[8] = { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 };
-    uint8_t        field[2];
-    uint32_t       length;
-    uint16_t       value;
+    UdpWriter_t*  writer = context;
+    NetChecksum_t checksum;
+    uint8_t       header[8] = { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 };
+    uint8_t       field[2];
+    uint32_t      start = NetFrameGetLength(frame);
+    uint32_t      length;
+    uint16_t      value;
 
-    CHECK(finalizer->Calls < 4);
+    CHECK(writer->Calls < 4);
     CHECK_OK(NetPacketGetLength(packets, &input->Payload, &length));
+    CHECK(input->SegmentLength == length + sizeof(header));
     header[4] = (uint8_t)((length + sizeof(header)) >> 8);
     header[5] = (uint8_t)(length + sizeof(header));
-    CHECK_OK(NetPacketCreateWithClass(packets, input->Class, 0, out));
-    CHECK_OK(NetPacketAppendCopy(packets, out, header, sizeof(header)));
-    CHECK_OK(NetPacketAppendRange(packets, out, &input->Payload, 0, length));
+
+    // The header goes in with a zero checksum field, and the payload follows
+    // from the packet of the request.
+    CHECK_OK(NetFrameAppend(frame, header, sizeof(header)));
     NetChecksumInit(&checksum);
     CHECK_OK(NetChecksumAddPseudoIpv4(&checksum, input->Choice->Source.Bytes, input->Destination->Bytes,
-                                    input->Protocol, length + sizeof(header)));
-    CHECK_OK(NetChecksumAddPacket(packets, out, 0, length + sizeof(header), &checksum));
-    value = NetChecksumFinish(&checksum);
-    if (value == 0) {
-        value = UINT16_MAX;
+                                      input->Protocol, length + sizeof(header)));
+    if (writer->Offload) {
+        // The field gets the folded pseudo-header sum, not inverted, and the
+        // adapter sums the segment.
+        value = (uint16_t)~NetChecksumFinish(&checksum);
+        CHECK_OK(NetFrameSetChecksum(frame, start, 6, true));
+    } else {
+        NetChecksumAddBytes(&checksum, header, sizeof(header));
+        CHECK_OK(NetChecksumAddPacket(packets, &input->Payload, 0, length, &checksum));
+        value = NetChecksumFinish(&checksum);
+        if (value == 0) {
+            value = UINT16_MAX;
+        }
     }
-    finalizer->Checksums[finalizer->Calls++] = value;
+    CHECK_OK(NetFrameAppendPacket(packets, frame, &input->Payload, 0, length));
+
+    // The checksum is only known now, so its field is replaced in the frame.
     field[0] = (uint8_t)(value >> 8);
     field[1] = (uint8_t)value;
-    CHECK_OK(NetPacketWrite(packets, out, 6, field, sizeof(field)));
-    CHECK_OK(NetPacketSeal(packets, out));
+    CHECK_OK(NetFrameWrite(frame, start + 6, field, sizeof(field)));
+    writer->Checksums[writer->Calls++] = value;
     return OS_EOK;
 }
 
+// A transport writes its header and the payload straight into the frame, for
+// the source that each attempt chose.
 static void
-TestTransportFinalization(void)
+TestTransportSegment(void)
 {
     Rig_t              rig;
     NetInterfaceRef_t  eth0;
@@ -1834,7 +1913,8 @@ TestTransportFinalization(void)
     NetPacketRef_t     payload;
     NetPacketRef_t     original;
     NetChecksum_t      checksum;
-    UdpFinalize_t      finalizer = { 0 };
+    NetOutputStats_t   stats;
+    UdpWriter_t        writer = { 0 };
     uint8_t            bytes[100];
     uint32_t           i;
 
@@ -1846,75 +1926,105 @@ TestTransportFinalization(void)
     route = Route(V4(0, 0, 0, 0), 0, &eth1, 2);
     CHECK_OK(NetRouteTableAdd(rig.World.Routes, &route));
     request = Request(&rig, V4(8, 8, 8, 8), 1);
-    request.Finalize = FinalizeUdp;
-    request.FinalizeContext = &finalizer;
+    request.WriteSegment = WriteUdp;
+    request.WriteSegmentContext = &writer;
+    request.SegmentLength = sizeof(bytes) + 8;
     request.Ip.HopLimit = 37;
     request.Ip.TrafficClass = 0xB8;
     request.Ip.Fragmentation = NET_OUTPUT_FRAGMENT_FORBID;
     payload = MakePayload(&rig, sizeof(bytes));
     original = payload;
-    rig.Fake.TransmitStatus = OS_EBUSY;
-    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    CHECK(finalizer.Calls == 1);
 
-    // Reselecting changes the UDP pseudo-header source. Each attempt rebuilds
-    // the segment from the same immutable application bytes.
+    // The first attempt writes the whole frame, and then the adapter turns
+    // out to be gone. The frame never left, so the request chooses again.
+    rig.Fake.CommitStatus = OS_ENOENT;
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(writer.Calls == 1 && rig.Fake.Sent == 0 && !rig.Fake.FrameOpen);
+
+    // Reselecting changes the UDP pseudo-header source. Each attempt writes
+    // the segment again from the same immutable application bytes.
     CHECK_OK(NetInterfaceTableSetAdminState(rig.World.Interfaces, &eth0, false));
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.CommitStatus = OS_EOK;
     Run(&rig);
-    CHECK(finalizer.Calls == 2 && finalizer.Checksums[0] != finalizer.Checksums[1]);
+    CHECK(writer.Calls == 2 && writer.Checksums[0] != writer.Checksums[1]);
     CHECK(IsSame(rig.Fake.BuiltChoice.Source, V4(192, 168, 0, 2)));
     CHECK(rig.Fake.BuiltIp.HopLimit == 37 && rig.Fake.BuiltIp.TrafficClass == 0xB8);
     CHECK(rig.Fake.BuiltIp.Fragmentation == NET_OUTPUT_FRAGMENT_FORBID);
-    CHECK(rig.Fake.BuiltPayloadLength == sizeof(bytes) + 8);
+
+    // The builder was told the length of the segment before it was written,
+    // and the frame is the 34 header bytes of the builder and that segment.
+    CHECK(rig.Fake.BuiltSegmentLength == sizeof(bytes) + 8);
+    CHECK(rig.Fake.Sent == 1 && rig.Fake.LastLength == 34 + sizeof(bytes) + 8);
+    CHECK(rig.Fake.BuiltPayloadLength == sizeof(bytes) + 8 && rig.Fake.LastChecksum.Start == 0);
     NetChecksumInit(&checksum);
     CHECK_OK(NetChecksumAddPseudoIpv4(&checksum, rig.Fake.BuiltChoice.Source.Bytes, request.Target.Destination.Bytes,
                                     request.Protocol, rig.Fake.BuiltPayloadLength));
     NetChecksumAddBytes(&checksum, rig.Fake.BuiltPayload, rig.Fake.BuiltPayloadLength);
     CHECK(NetChecksumIsValid(&checksum));
+
+    // The payload reached the slot, and the bytes after the frame are the
+    // stale ones the slot had before.
+    for (i = 0; i < sizeof(bytes); i++) {
+        CHECK(rig.Fake.BuiltPayload[8 + i] == 0x5A);
+    }
+    CHECK(rig.Fake.Slot[rig.Fake.LastLength] == 0xCC);
     CHECK_OK(NetPacketCopyTo(rig.Fake.Packets, &original, 0, sizeof(bytes), bytes, sizeof(bytes)));
     for (i = 0; i < sizeof(bytes); i++) {
         CHECK(bytes[i] == 0x5A);
     }
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.FramesRefused == 1 && stats.FramesAborted == 0 && stats.Committed == 1);
     FinishSent(&rig, 0, OS_EOK);
 
-    // The added transport header is included in the final MTU check.
+    // The transport header counts for the MTU, and the request is refused
+    // before a frame begins or a byte is written.
     rig.Fake.PathMtu = 125;
+    rig.Fake.BeginCalls = 0;
     payload = MakePayload(&rig, sizeof(bytes));
     CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    CHECK(NetPacketRefIsValid(&payload));
-    CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
+    CHECK(NetPacketRefIsValid(&payload) && writer.Calls == 2 && rig.Fake.BeginCalls == 0);
+    rig.Fake.PathMtu = 0;
+
+    // A transport that leaves the checksum to the adapter names its field,
+    // and the request reaches the bridge with the frame.
+    writer.Offload = true;
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(rig.Fake.Sent == 2 && writer.Calls == 3);
+    CHECK(rig.Fake.LastChecksum.Start == 34 && rig.Fake.LastChecksum.Offset == 6 && rig.Fake.LastChecksum.Udp);
+    CHECK(rig.Fake.BuiltPayload[6] == (uint8_t)(writer.Checksums[2] >> 8));
+    CHECK(rig.Fake.BuiltPayload[7] == (uint8_t)writer.Checksums[2]);
+    FinishSent(&rig, 1, OS_EOK);
     FreeRig(&rig);
 }
 
+// The ways a WriteSegment function can go wrong. The value at context picks
+// one: 0 fails after it wrote a part, 1 appends less than the request named,
+// 2 appends more, and 3 appends nothing.
 static oserr_t
-InvalidFinalize(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
-                NetPacketRef_t* out)
+BadWriteSegment(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
+                NetFrame_t* frame)
 {
     uint32_t mode = *(uint32_t*)context;
-    enum NetPacketClass packetClass = mode == 2 ? NET_PACKET_CLASS_DATA : input->Class;
-    uint8_t bytes[8] = { 0 };
+    uint8_t  bytes[40] = { 0 };
 
     if (mode == 0) {
-        *out = input->Payload;
-        return OS_EOK;
+        CHECK_OK(NetFrameAppend(frame, bytes, 4));
+        return OS_EOOM;
     }
-    if (mode == 4) {
-        // Fails, and leaves the payload behind as its segment.
-        *out = input->Payload;
-        return OS_EOVERFLOW;
+    if (mode == 1) {
+        CHECK_OK(NetFrameAppend(frame, bytes, input->SegmentLength - 1));
     }
-    // Mode 5 makes a segment that follows every rule.
-    CHECK_OK(NetPacketCreateWithClass(packets, packetClass, 0, out));
-    CHECK_OK(NetPacketAppendCopy(packets, out, bytes, sizeof(bytes)));
-    if (mode != 1) {
-        CHECK_OK(NetPacketSeal(packets, out));
+    if (mode == 2) {
+        CHECK_OK(NetFrameAppend(frame, bytes, input->SegmentLength + 1));
     }
-    return mode == 3 ? OS_EOOM : OS_EOK;
+    return OS_EOK;
 }
 
+// A segment that cannot be written, or that has another length than the IP
+// header was told, ends the request. The frame is aborted, so the adapter slot
+// goes back, and the payload stays with the caller.
 static void
-TestFinalizationFailures(void)
+TestSegmentFailures(void)
 {
     Rig_t              rig;
     NetInterfaceRef_t  eth;
@@ -1930,37 +2040,55 @@ TestFinalizationFailures(void)
     NewRigWithReserve(&rig, 4, 1024, 0, 2, 256);
     OneInterface(&rig, &eth);
     request = Request(&rig, V4(10, 0, 0, 77), 1);
-    request.Finalize = InvalidFinalize;
-    request.FinalizeContext = &mode;
-    // The modes of InvalidFinalize: the payload as the segment, a segment that
-    // is not sealed, a segment of the wrong class, a failure that leaves a
-    // segment behind, and a failure that leaves the payload behind. A failure
-    // of Finalize is reported with its own error. A segment that breaks a rule
-    // is a bad argument.
-    for (mode = 0; mode < 5; mode++) {
-        oserr_t expected = mode == 3 ? OS_EOOM : mode == 4 ? OS_EOVERFLOW : OS_EINVALPARAMS;
+    request.WriteSegment = BadWriteSegment;
+    request.WriteSegmentContext = &mode;
+    request.SegmentLength = 28;
+    // A failure of WriteSegment is reported with its own error. A segment of
+    // the wrong length is a bad argument.
+    for (mode = 0; mode < 4; mode++) {
+        oserr_t expected = mode == 0 ? OS_EOOM : OS_EINVALPARAMS;
 
         payload = MakeClassPayload(&rig, 20, NET_PACKET_CLASS_CONTROL);
         NetPacketGetStats(rig.Fake.Packets, &before);
         ref = (NetOutputRef_t) { 1, 99 };
         CHECK_STATUS(expected, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, &ref));
         CHECK(!NetOutputRefIsValid(&ref) && NetPacketRefIsValid(&payload));
+        CHECK(rig.Fake.Aborts == mode + 1 && !rig.Fake.FrameOpen && rig.Fake.Sent == 0);
         CHECK_OK(NetPacketCopyTo(rig.Fake.Packets, &payload, 0, 1, &byte, 1));
         CHECK(byte == 0x5A);
         NetPacketGetStats(rig.Fake.Packets, &after);
         CHECK(after.PacketsInUse == before.PacketsInUse);
         CHECK(after.InternalBlocksInUse == before.InternalBlocksInUse);
         NetOutputGetStats(rig.Output, &stats);
-        CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0);
+        CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && stats.FramesAborted == mode + 1);
         CHECK(stats.ControlLiveRequests == 0 && stats.ControlLiveBytes == 0);
         CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
     }
+
+    // A WriteSegment function appends at least a header, so a request that
+    // names no length for it is refused before anything begins.
+    rig.Fake.BeginCalls = 0;
+    request.SegmentLength = 0;
+    payload = MakePayload(&rig, 20);
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(rig.Fake.BeginCalls == 0 && rig.Fake.BuildCalls == 4);
+
+    // Without a WriteSegment function the payload is the segment. A frame
+    // that is too small for it, because the adapter slot is, is aborted too.
+    request.WriteSegment = NULL;
+    rig.Fake.FrameLimit = 34 + 19;
+    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(rig.Fake.Aborts == 5 && !rig.Fake.FrameOpen && rig.Fake.Sent == 0);
+    rig.Fake.FrameLimit = 34 + 20;
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(rig.Fake.Sent == 1 && rig.Fake.LastLength == 54 && rig.Fake.BuiltPayload[19] == 0x5A);
+    FinishSent(&rig, 0, OS_EOK);
     FreeRig(&rig);
 }
 
-// A builder that hands its input back as the frame breaks the rules of
-// NetOutputBuild_t. The input is never released for it, and a failure of the
-// builder is still reported with the error of the builder.
+// A builder that fails, and a commit that the bridge refuses for good, end
+// the request with their own error. Neither leaves a frame open, and the
+// payload stays with the caller.
 static void
 TestBuildFailures(void)
 {
@@ -1971,7 +2099,6 @@ TestBuildFailures(void)
     NetPacketStats_t   before;
     NetPacketStats_t   after;
     NetOutputStats_t   stats;
-    uint32_t           mode = 5;
     uint8_t            byte;
 
     NewRig(&rig, 4, 1024, 0);
@@ -1980,37 +2107,30 @@ TestBuildFailures(void)
     payload = MakePayload(&rig, 20);
     NetPacketGetStats(rig.Fake.Packets, &before);
 
-    // The frame is the payload, with and without a failure.
-    rig.Fake.BuildReturnsInput = true;
-    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    // The builder fails. The frame was begun for it, and is aborted.
     rig.Fake.BuildStatus = OS_EOOM;
     CHECK_STATUS(OS_EOOM, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     rig.Fake.BuildStatus = OS_EOK;
-    CHECK(rig.Fake.BuildCalls == 2 && rig.Fake.TransmitCalls == 0);
+    CHECK(rig.Fake.BuildCalls == 1 && rig.Fake.BeginCalls == 1 && rig.Fake.Aborts == 1);
+    CHECK(rig.Fake.CommitCalls == 0 && !rig.Fake.FrameOpen);
 
-    // The payload is still there and can be read.
+    // The commit fails with an error that does not say the frame never left.
+    // The commit itself ended the frame, so the engine aborts nothing.
+    rig.Fake.CommitStatus = OS_EUNKNOWN;
+    CHECK_STATUS(OS_EUNKNOWN, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    rig.Fake.CommitStatus = OS_EOK;
+    CHECK(rig.Fake.CommitCalls == 1 && rig.Fake.Aborts == 1 && !rig.Fake.FrameOpen);
+
+    // The payload is still there and can be read, and no packet was made.
     CHECK(NetPacketRefIsValid(&payload));
     CHECK_OK(NetPacketCopyTo(rig.Fake.Packets, &payload, 0, 1, &byte, 1));
     CHECK(byte == 0x5A);
     NetPacketGetStats(rig.Fake.Packets, &after);
     CHECK(after.PacketsInUse == before.PacketsInUse);
-
-    // The frame is the segment that Finalize made. That segment belongs to
-    // the attempt, which releases it exactly once. Mode 5 of InvalidFinalize
-    // makes a segment that follows every rule.
-    request.Finalize = InvalidFinalize;
-    request.FinalizeContext = &mode;
-    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    rig.Fake.BuildStatus = OS_EOOM;
-    CHECK_STATUS(OS_EOOM, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    rig.Fake.BuildStatus = OS_EOK;
-    rig.Fake.BuildReturnsInput = false;
-    NetPacketGetStats(rig.Fake.Packets, &after);
-    CHECK(after.PacketsInUse == before.PacketsInUse);
     CHECK(after.InternalBlocksInUse == before.InternalBlocksInUse);
 
     NetOutputGetStats(rig.Output, &stats);
-    CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && stats.Committed == 0);
+    CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && stats.Committed == 0 && stats.FramesAborted == 1);
     CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
     FreeRig(&rig);
 }
@@ -2094,7 +2214,9 @@ TestBuiltFrameMtu(void)
     rig.Fake.BuildHeaderLength = 50;
     payload = MakePayload(&rig, 100);
     CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
-    CHECK(NetPacketRefIsValid(&payload) && rig.Fake.TransmitCalls == 0);
+    // The frame was begun for the builder, and aborted once its header was
+    // known to be too long.
+    CHECK(NetPacketRefIsValid(&payload) && rig.Fake.Sent == 0 && rig.Fake.Aborts == 1 && !rig.Fake.FrameOpen);
     rig.Fake.BuildHeaderLength = 39;
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     CHECK(rig.Fake.Sent == 1);
@@ -2180,7 +2302,7 @@ TestQuiesce(void)
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     rig.Fake.ResolveStatus = OS_EOK;
-    rig.Fake.TransmitStatus = OS_EBUSY;
+    rig.Fake.BeginStatus = OS_EBUSY;
     request = Request(&rig, V4(10, 0, 0, 79), 3);
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
@@ -2356,7 +2478,7 @@ TestWarnings(void)
 
     // A bridge that never has room.
     rig.Fake.ResolveStatus = OS_EOK;
-    rig.Fake.TransmitStatus = OS_EBUSY;
+    rig.Fake.BeginStatus = OS_EBUSY;
     request = Request(&rig, V4(10, 0, 0, 79), 3);
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, &ref));
@@ -2372,7 +2494,7 @@ TestWarnings(void)
 
     // A committed frame that never left. The request stays and chooses again,
     // which is quiet when it works.
-    rig.Fake.TransmitStatus = OS_EOK;
+    rig.Fake.BeginStatus = OS_EOK;
     request = Request(&rig, V4(10, 0, 0, 80), 4);
     payload = MakePayload(&rig, 100);
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, &ref));
@@ -2416,8 +2538,8 @@ main(void)
     TestFamilyFunctions();
     TestControlReserveConfig();
     TestPathMtuQuery();
-    TestTransportFinalization();
-    TestFinalizationFailures();
+    TestTransportSegment();
+    TestSegmentFailures();
     TestBuildFailures();
     TestLiveUsageIsNotAStatistic();
     TestBuiltFrameMtu();

@@ -40,8 +40,8 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
                             '-o', storage_binary], check=True)
     subprocess.run([storage_binary], check=True, env=environment)
     usb_binary = str(output / 'usb')
-    subprocess.run(flags + [str(ROOT / 'testing/usb_transfer_client_test.c'),
-                            '-o', usb_binary], check=True)
+    usb_command = flags + [str(ROOT / 'testing/usb_transfer_client_test.c'), '-o', usb_binary]
+    subprocess.run(usb_command, check=True)
     subprocess.run([usb_binary], check=True, env=environment)
     view_flags = [os.environ.get('CC', 'clang'), '-std=gnu11', '-DVALI', '-DTESTING',
                   '-DMOLLENOS', '-D__time64_t=int64_t', '-DNDEBUG', '-fms-extensions',
@@ -78,6 +78,24 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
         if result.returncode == 0:
             raise RuntimeError('Undetected result-bound mutation')
         print('Rejected file result-bound mutation')
+        usb_mutations = {
+            'trust SUCCESS with an OS error': (
+                'transferStatus = USBTRANSFERCODE_INVALID;\n    }',
+                '(void)0;\n    }'),
+            'copy the requested length': (
+                'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), bytesReceived);',
+                'memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), length);'),
+        }
+        usb_source = (ROOT / 'librt/libusb/functions.c').read_text()
+        for name, (before, after) in usb_mutations.items():
+            assert usb_source.count(before) == 1, name
+            mutant = output / 'usb-functions-mutant.c'
+            mutant.write_text(usb_source.replace(before, after))
+            subprocess.run(usb_command + [f'-DUSB_FUNCTIONS_SOURCE="{mutant}"'], check=True)
+            result = subprocess.run([usb_binary], env=environment, capture_output=True)
+            if result.returncode == 0:
+                raise RuntimeError('Undetected USB mutation: ' + name)
+            print('Rejected USB mutation: ' + name)
         mutations = {
             'keep initial socket reference': (
                 'manager.c', 'SOCKET_MANAGER_SOURCE',

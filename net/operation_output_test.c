@@ -123,15 +123,14 @@ Resolve(void* context, uint64_t now, const NetInterfaceRef_t* interfaceRef, cons
 }
 
 static oserr_t
-Build(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
-      NetPacketRef_t* frameOut, uint32_t* linkHeaderSizeOut)
+Build(void* context, uint64_t now, const NetOutputFrameInput_t* input, NetFrame_t* frame,
+      uint32_t* linkHeaderSizeOut)
 {
     uint8_t header[HEADER_LENGTH] = { [12] = 0x08, [14] = 0x45 };
 
-    CHECK_OK(NetPacketCreate(packets, 0, frameOut));
-    CHECK_OK(NetPacketAppendCopy(packets, frameOut, header, sizeof(header)));
-    CHECK_OK(NetPacketAppendRange(packets, frameOut, &input->Payload, 0, PAYLOAD_LENGTH));
-    CHECK_OK(NetPacketSeal(packets, frameOut));
+    // The engine appends the payload after these headers.
+    CHECK(input->SegmentLength == PAYLOAD_LENGTH);
+    CHECK_OK(NetFrameAppend(frame, header, sizeof(header)));
     *linkHeaderSizeOut = NET_ETHERNET_HEADER_SIZE;
     return OS_EOK;
 }
