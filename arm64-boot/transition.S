@@ -1,5 +1,6 @@
 // Synthetic firmware state for testing the production UEFI trampoline. QEMU
-// enters at EL2; the debugger selects E2H/TGE in x20 before executing SeedStart.
+// enters at EL2; the debugger selects E2H/TGE in x20 before executing SeedStart,
+// and x22 != 0 hands off from EL1 instead (see SeedDropToEl1).
 .text
 .global SeedStart
 SeedStart:
@@ -83,8 +84,10 @@ SeedStart:
 4:  isb
 .global SeedReady
 SeedReady:
+    cbnz x22, SeedDropToEl1
     bl CheckFirmwareState
     cbnz x0, SeedFailed
+SeedHandoff:
     mov x0, #0x5678
     movk x0, #0x1234, lsl #16
     adr x1, KernelEntry
@@ -132,6 +135,77 @@ KernelEntry:
 .global ProbeDone
 ProbeDone:
     ret // The production trampoline supplies a safe LR halt address.
+// EL1 firmware entry (x22 != 0): firmware runs at EL1 with its MMU and
+// caches on, below an EL2 that lets EL1 use the timers, GIC system registers
+// and FP. Before the handoff it leaves hostile SCTLR_EL1 controls set: WXN,
+// alignment checks (A, SA0), EL0 cache maintenance (UCI) and a clear SPAN.
+// The trampoline must replace all of them with the kernel's baseline.
+SeedDropToEl1:
+    adr x0, SeedTable
+    msr ttbr0_el1, x0
+    mov x1, #0xff00
+    msr mair_el1, x1
+    mov x1, #0x3519         // T0SZ=25, inner-shareable write-back walks.
+    movk x1, #0x0080, lsl #16 // EPD1: no TTBR1 walks.
+    movk x1, #2, lsl #32    // IPS=40 bits.
+    msr tcr_el1, x1
+    adr x1, SeedVectors
+    msr vbar_el1, x1
+    mov x1, #0x33ff         // Non-VHE CPTR_EL2 RES1, FP not trapped.
+    msr cptr_el2, x1
+    mov x1, #3              // EL1 physical counter and timer allowed.
+    msr cnthctl_el2, x1
+    msr cntvoff_el2, xzr
+    msr cnthp_ctl_el2, xzr
+    mov x1, #0xf            // EL1 may use the GIC system registers.
+    msr icc_sre_el2, x1
+    msr ich_hcr_el2, xzr
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    mov x1, #0x1805         // M, C, I and EOS, with the RES1 bits.
+    movk x1, #0x3050, lsl #16 // SPAN[23] clear.
+    msr sctlr_el1, x1
+    mov x1, #0x3c5
+    msr spsr_el2, x1
+    adr x1, SeedEl1
+    msr elr_el2, x1
+    isb
+    eret
+
+SeedEl1:
+    ldr x0, =StackTop
+    mov sp, x0
+    bl CheckFirmwareState
+    cbnz x0, SeedFailed
+
+    // Nothing below writes memory, so the RAM block can become read-only.
+    // That lets WXN stay set without making this code non-executable.
+    adr x0, SeedTableReadOnly
+    mov x1, #0x401
+    str x1, [x0]
+    mov x1, #0x785          // As SeedTable, with AP[2] (read-only) set.
+    movk x1, #0x4000, lsl #16
+    stp x1, x1, [x0, #8]
+    dsb sy
+    msr ttbr0_el1, x0
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    mrs x1, sctlr_el1
+    mov x2, #(1 << 19)      // WXN
+    orr x2, x2, #(1 << 1)   // A
+    orr x2, x2, #(1 << 4)   // SA0
+    orr x2, x2, #(1 << 26)  // UCI
+    orr x1, x1, x2
+    msr sctlr_el1, x1
+    isb
+.global SeedEl1Hostile
+SeedEl1Hostile:
+    b SeedHandoff
+
 .global SeedFailed
 SeedFailed:
     wfe
@@ -145,6 +219,8 @@ SeedVectors:
 .bss
 .balign 4096
 SeedTable:
+    .skip 4096
+SeedTableReadOnly:
     .skip 4096
 .balign 16
     .skip 16384

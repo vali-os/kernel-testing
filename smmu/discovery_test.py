@@ -122,6 +122,8 @@ def main():
             ("RID overlap", "kernel/arch/aarch64/acpi/iort.c",
              "__Overlaps(left->InputFirst, left->InputLast, right->InputFirst, right->InputLast)",
              "false && __Overlaps(left->InputFirst, left->InputLast, right->InputFirst, right->InputLast)"),
+            ("wired interrupt SPI check", "kernel/arch/aarch64/acpi/iort.c",
+             "if (!Arm64GicIsSpiId(line)) {", "if (false) {"),
             ("cycle detection", "kernel/arch/aarch64/acpi/iort.c",
              "if (remaining == before) {\n            return OS_EINVALPARAMS;", "if (remaining == before) {\n            return OS_EOK;"),
         )

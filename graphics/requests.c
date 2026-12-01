@@ -50,6 +50,31 @@ ctt_graphics_test_describe_invocation(
         status == OS_EOK ? 1 : 0, status == OS_EOK ? GRAPHICS_TEST_MAX_TRANSFER : 0);
 }
 
+/**
+ * @brief Choose the fill's access mode the way a client would: an overwrite
+ *        when the range covers the whole buffer, otherwise a write.
+ * @return OS_EOK, or the buffer lookup error.
+ */
+static oserr_t
+__FillMode(
+    _In_    const struct GraphicsRequest*    request,
+    _In_    const struct GraphicsSessionRef* session,
+    _In_    const struct GraphicsObjectRef*  buffer,
+    _In_    uint64_t                         offset,
+    _In_    uint64_t                         length,
+    _Out_   enum GraphicsAccessMode*         modeOut)
+{
+    struct GraphicsBufferInfo info;
+    oserr_t                   status;
+
+    status = GraphicsBufferQuery(request->Service, &request->Caller, session, buffer, &info);
+    if (status != OS_EOK) {
+        return status;
+    }
+    *modeOut = offset == 0 && length == info.Size ? GraphicsAccessOverwrite : GraphicsAccessWrite;
+    return OS_EOK;
+}
+
 void
 ctt_graphics_test_fill_invocation(
     _In_    struct gracht_message*               message,
@@ -65,29 +90,102 @@ ctt_graphics_test_fill_invocation(
 {
     struct GraphicsRequest request;
     struct GraphicsSessionRef session = __GraphicsSessionFromWire(sessionRef);
+    struct GraphicsJobAccess access = { .Object = __GraphicsObjectFromWire(bufferRef) };
+    struct GraphicsObjectRef dependency = __GraphicsObjectFromWire(dependencyRef);
     struct GraphicsJobRequest submission = {
         .RequestId = requestId,
         .Context = __GraphicsObjectFromWire(contextRef),
-        .Buffer = __GraphicsObjectFromWire(bufferRef),
-        .Dependency = __GraphicsObjectFromWire(dependencyRef),
+        .Accesses = &access,
+        .AccessCount = 1,
+        .Dependencies = &dependency
+    };
+    struct GraphicsTestFill fill = {
+        .Value = value,
+        .DelayTicks = delayTicks,
         .Offset = offset,
         .Length = length
     };
-    struct GraphicsTestFill fill = { .Value = value, .DelayTicks = delayTicks };
     struct GraphicsObjectRef completion;
     struct ctt_graphicsobjectref response = { 0 };
     oserr_t status;
 
+    // A reference of all zeros means the fill has no dependency.
+    if (dependency.Slot != 0 || dependency.Generation != 0 || dependency.Type != 0) {
+        submission.DependencyCount = 1;
+    }
     status = __AuthenticateTest(message, &session, &request);
+    if (status == OS_EOK) {
+        status = __FillMode(&request, &session, &access.Object, offset, length, &access.Mode);
+    }
     if (status == OS_EOK) {
         status = GraphicsTestSubmit(request.Service, &request.Caller, &session, &submission, &fill, &completion);
     }
     if (status == OS_EOK) {
-        response.Slot = completion.Slot;
-        response.Generation = completion.Generation;
-        response.Type = completion.Type;
+        response = __GraphicsObjectToWire(&completion);
     }
     ctt_graphics_test_fill_response(message, status, &response);
+}
+
+void
+ctt_graphics_test_copy_invocation(
+    _In_    struct gracht_message*               message,
+    _In_    const struct ctt_graphicssessionref* sessionRef,
+    _In_    uint64_t                             requestId,
+    _In_    const struct ctt_graphicsobjectref*  contextRef,
+    _In_    const struct ctt_graphicstestaccess* accesses,
+    _In_    uint32_t                             accessCount,
+    _In_    const struct ctt_graphicsobjectref*  dependencies,
+    _In_    uint32_t                             dependencyCount,
+    _In_    uint64_t                             sourceOffset,
+    _In_    uint64_t                             destinationOffset,
+    _In_    uint64_t                             length,
+    _In_    uint32_t                             delayTicks)
+{
+    struct GraphicsRequest request;
+    struct GraphicsSessionRef session = __GraphicsSessionFromWire(sessionRef);
+    struct GraphicsJobAccess nativeAccesses[GRAPHICS_MAX_JOB_ACCESSES];
+    struct GraphicsObjectRef nativeDependencies[GRAPHICS_MAX_JOB_DEPENDENCIES];
+    struct GraphicsJobRequest submission = {
+        .RequestId = requestId,
+        .Context = __GraphicsObjectFromWire(contextRef),
+        .Accesses = nativeAccesses,
+        .AccessCount = accessCount,
+        .Dependencies = nativeDependencies,
+        .DependencyCount = dependencyCount
+    };
+    struct GraphicsTestCopy copy = {
+        .DelayTicks = delayTicks,
+        .SourceOffset = sourceOffset,
+        .DestinationOffset = destinationOffset,
+        .Length = length
+    };
+    struct GraphicsObjectRef completion;
+    struct ctt_graphicsobjectref response = { 0 };
+    uint32_t i;
+    oserr_t status;
+
+    status = __AuthenticateTest(message, &session, &request);
+
+    // The local arrays hold the largest lists any service may allow. The core
+    // then checks the counts against this service's own limits.
+    if (status == OS_EOK &&
+        (accessCount > GRAPHICS_MAX_JOB_ACCESSES || dependencyCount > GRAPHICS_MAX_JOB_DEPENDENCIES)) {
+        status = OS_EINVALPARAMS;
+    }
+    if (status == OS_EOK) {
+        for (i = 0; i < accessCount; i++) {
+            nativeAccesses[i].Object = __GraphicsObjectFromWire(&accesses[i].Object);
+            nativeAccesses[i].Mode = (enum GraphicsAccessMode)accesses[i].Mode;
+        }
+        for (i = 0; i < dependencyCount; i++) {
+            nativeDependencies[i] = __GraphicsObjectFromWire(&dependencies[i]);
+        }
+        status = GraphicsTestSubmitCopy(request.Service, &request.Caller, &session, &submission, &copy, &completion);
+    }
+    if (status == OS_EOK) {
+        response = __GraphicsObjectToWire(&completion);
+    }
+    ctt_graphics_test_copy_response(message, status, &response);
 }
 
 void
@@ -155,9 +253,30 @@ ctt_graphics_test_advance_invocation(
         status = OS_EINVALPARAMS;
     }
     if (status == OS_EOK) {
-        status = GraphicsTestAdvance(g_test.Backend, request.Service, ticks);
+        status = GraphicsTestProtocolAdvance(ticks);
     }
     ctt_graphics_test_advance_response(message, status);
+}
+
+oserr_t
+GraphicsTestProtocolAdvance(
+    _In_    uint32_t ticks)
+{
+    oserr_t  firstError = OS_EOK;
+    oserr_t  status;
+    uint32_t i;
+
+    if (g_test.Server == NULL) {
+        return OS_ENOENT;
+    }
+    for (i = 0; i < ticks; i++) {
+        g_test.Backend->Execution.Tick++;
+        status = GraphicsProtocolProgress(g_test.Server, g_test.Backend->Now);
+        if (firstError == OS_EOK && status != OS_EOK) {
+            firstError = status;
+        }
+    }
+    return firstError;
 }
 
 oserr_t

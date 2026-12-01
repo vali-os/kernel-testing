@@ -4,16 +4,26 @@ namespace ctt
 
 // Host acceptance protocol, version 1. Never registered by graphics-common.
 // Bounded copies are diagnostics for the software backend, not a production
-// pixel transport. Native Mesa buffers will require SHM mappings and CPU access.
+// pixel transport. Mesa reaches buffer bytes through client views instead.
+// One access of a test job. Object is a buffer or mapping reference. Mode is
+// 1 for read, 2 for write and 3 for overwrite.
+struct GraphicsTestAccess {
+    GraphicsObjectRef Object;
+    uint32 Mode;
+}
+
 service graphics_test : message {
     func describe(GraphicsSessionRef Session) : (oserr_t Status, uint32 Version, uint32 MaxTransfer) = 1;
 
-    // Byte values must fit uint8; DelayTicks is bounded to 1024. The complete
-    // buffer range is validated by common admission before backend preparation.
-    // RequestId follows common replay rules; identical retry does not fill twice.
+    // Byte values must fit uint8. DelayTicks is bounded to 1024. The job has
+    // one access. It is an overwrite when the range covers the whole buffer,
+    // otherwise a write. The fill checks its range while it is prepared, so a
+    // bad range uses no request ID. A zero Dependency means none.
+    // RequestId follows common replay rules. An identical retry does not fill twice.
     func fill(GraphicsSessionRef Session, uint64 RequestId, GraphicsObjectRef Context, GraphicsObjectRef Buffer, uint64 Offset, uint64 Length, uint32 Value, uint32 DelayTicks, GraphicsObjectRef Dependency) : (oserr_t Status, GraphicsObjectRef Completion) = 2;
 
-    // Read/write at most 256 bytes per request. Busy buffers return EBUSY.
+    // Read/write at most 256 bytes per request. Busy buffers return EBUSY,
+    // also while a client holds conflicting CPU access through its view.
     // Error replies contain no bytes, even when backend reads partially fail.
     func write(GraphicsSessionRef Session, GraphicsObjectRef Buffer, uint64 Offset, uint8[] Bytes) : (oserr_t Status) = 3;
     func read(GraphicsSessionRef Session, GraphicsObjectRef Buffer, uint64 Offset, uint32 Length) : (oserr_t Status, uint8[] Bytes) = 4;
@@ -21,4 +31,11 @@ service graphics_test : message {
     // Test-only deterministic device time, bounded to 1024 ticks per request.
     // The fixture also uses the same progress routine when clients disconnect.
     func advance(GraphicsSessionRef Session, uint32 Ticks) : (oserr_t Status) = 5;
+
+    // A delayed copy job with a list of accesses and dependencies, as described
+    // in the common job rules. Access 0 is the source and must be read. Access 1
+    // is the destination and must be write or overwrite. Further accesses are
+    // only tracked for ordering. Length is at most 4096 and DelayTicks at most
+    // 1024. The source is read before the destination is written.
+    func copy(GraphicsSessionRef Session, uint64 RequestId, GraphicsObjectRef Context, GraphicsTestAccess[] Accesses, GraphicsObjectRef[] Dependencies, uint64 SourceOffset, uint64 DestinationOffset, uint64 Length, uint32 DelayTicks) : (oserr_t Status, GraphicsObjectRef Completion) = 6;
 }

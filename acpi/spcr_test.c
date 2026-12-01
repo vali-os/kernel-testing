@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../kernel/arch/aarch64/common/private.h"
+#include "../../kernel/arch/aarch64/common/uart.h"
 #include "../../kernel/arch/aarch64/acpi/spcr.h"
 
 struct Arm64Platform g_arm64Platform;
@@ -24,7 +25,9 @@ void LogFlush(void) { g_flushes++; }
 oserr_t SerialPortInitialize(void)
 {
     assert(g_arm64Platform.Uart == g_fixture.Table.SerialPort.Address);
-    assert(g_arm64Platform.UartLength == ARM64_UART_REGION_MINIMUM);
+    // Each UART kind maps at least the registers its backend uses.
+    assert(g_arm64Platform.UartLength == (g_arm64Platform.UartKind == Arm64UartGeni ?
+        ARM64_GENI_REGION_MINIMUM : ARM64_UART_REGION_MINIMUM));
     assert(g_releases == 1); // No dangling table reference during device setup.
     g_serialCalls++;
     return g_serialStatus;
@@ -95,9 +98,47 @@ int main(void)
     __Reset(); g_fixture.Table.Header.Checksum++; __Rejected();
     __Reset(); g_fixture.Table.SerialPort.Address = 0; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.InterfaceType = 0; __Checksum(); __Rejected();
+#if defined(VALI_ARM64_GENI_CONSOLE)
+    // The Qualcomm GENI UART types (0x11 and 0x13, only the clock differs)
+    // select the GENI backend, with the GENI register region.
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ; __Checksum();
+    Arm64AcpiInitializeConsole();
+    assert(g_serialCalls == 1 && g_flushes == 1 && g_arm64Platform.UartKind == Arm64UartGeni);
+    assert(g_arm64Platform.UartLength == ARM64_GENI_REGION_MINIMUM);
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_1_8432MHZ; __Checksum();
+    Arm64AcpiInitializeConsole();
+    assert(g_serialCalls == 1 && g_arm64Platform.UartKind == Arm64UartGeni);
+    // The same access size mistake as on a Snapdragon laptop's GENI console.
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ;
+    g_fixture.Table.SerialPort.AccessWidth = 32; __Checksum();
+    Arm64AcpiInitializeConsole();
+    assert(g_serialCalls == 1 && g_arm64Platform.UartKind == Arm64UartGeni);
+    // A failed setup leaves no console and goes back to the PL011 default.
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ; __Checksum();
+    g_serialStatus = OS_ETIMEOUT;
+    Arm64AcpiInitializeConsole();
+    assert(!g_flushes && !g_arm64Platform.Uart && g_arm64Platform.UartKind == Arm64UartPl011);
+#else
+    // Without VALI_ARM64_GENI_CONSOLE the GENI types are an unsupported
+    // console: nothing is mapped, and the boot goes on without serial.
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ; __Checksum(); __Rejected();
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_1_8432MHZ; __Checksum(); __Rejected();
+#endif
+    // An interface type with no backend only leaves the boot without a
+    // serial console. It does not stop the boot.
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_16550_COMPATIBLE; __Checksum(); __Rejected();
+    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_ARM_SBSA_GENERIC; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.SpaceId = ACPI_ADR_SPACE_SYSTEM_IO; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.BitOffset = 1; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.AccessWidth = 1; __Checksum(); __Rejected();
+    // Firmware that puts the bit width (32) in the access size byte is
+    // accepted, but only together with a 32-bit register.
+    __Reset(); g_fixture.Table.SerialPort.AccessWidth = 32; __Checksum();
+    Arm64AcpiInitializeConsole();
+    assert(g_serialCalls == 1 && g_arm64Platform.Uart == 0x9000000);
+    __Reset(); g_fixture.Table.SerialPort.AccessWidth = 32; g_fixture.Table.SerialPort.BitWidth = 8; __Checksum(); __Rejected();
+    __Reset(); g_fixture.Table.SerialPort.AccessWidth = 32; g_fixture.Table.SerialPort.BitWidth = 0; __Checksum(); __Rejected();
+    __Reset(); g_fixture.Table.SerialPort.AccessWidth = 4; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.BitWidth = 8; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.Address++; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.FlowControl = 4; __Checksum(); __Rejected();

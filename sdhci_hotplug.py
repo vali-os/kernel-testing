@@ -115,9 +115,10 @@ EXPECTED_PROBLEMS = (
     # left: the sequence's failed step and the sector line, both with
     # OS_ENOENT (3). filed reads the card while it registers it, so a
     # removal at that time ends a read this way (sequence.c, sectors.c).
-    re.compile(r'SD (?:read|write): step [^:]+ failed: 3(?:,|$)'),
-    re.compile(r'SD: (?:read|write) of \d+ sectors at sector \d+ failed with \d+ sectors confirmed: 3$'),
-    re.compile(r'SD: write of \d+ sectors at sector \d+ not stored, card status 0x[0-9a-f]+, '
+    # Sector lines start with the card's kind, "SD" or "MMC".
+    re.compile(r'(?:SD|MMC) (?:read|write): step [^:]+ failed: 3(?:,|$)'),
+    re.compile(r'(?:SD|MMC): (?:read|write) of \d+ sectors at sector \d+ failed with \d+ sectors confirmed: 3$'),
+    re.compile(r'(?:SD|MMC): write of \d+ sectors at sector \d+ not stored, card status 0x[0-9a-f]+, '
                r'errors 0x[0-9a-f]+: 3$'),
     # A late interrupt under TCG, see sdhci_boot.LATE_INTERRUPT.
     sdhci_boot.LATE_INTERRUPT,
@@ -268,7 +269,8 @@ class Run:
         record['seconds'] = round(time.monotonic() - started, 3)
         text = self.guest.text()
         record['log'] = [line for line in text[self.mark:].splitlines()
-                         if re.search(r'SD slot|SD storage|SDHCI|SD (?:setup|read|write):|storage_(?:un)?register|'
+                         if re.search(r'SD slot|SD storage|SD disks|SDHCI|(?:SD|MMC) (?:setup|read|write):|'
+                                      r'storage_(?:un)?register|'
                                       r'__StorageMount|Partition-name|VFSFileSystemUnmount|teardown deferred|'
                                       r'during registration', line)]
         print(f'  {"pass" if record["pass"] else "FAIL: " + record.get("failure", "")} '
@@ -277,7 +279,8 @@ class Run:
 
 
 LOG_LEVEL = re.compile(r'^\d+ \[(\w+)-\d+-\d+\]\s*(.*)$')
-DRIVER_LINE = re.compile(r'^(SDHCI( \d+)?:|SD:|SD storage \d+:|SD slot \d+:|SD (?:setup|read|write):|RPI-FW)')
+DRIVER_LINE = re.compile(r'^(SDHCI( \d+)?:|SD:|SD storage \d+:|SD slot \d+:|SD disks:|(?:SD|MMC) (?:setup|read|write):|'
+                         r'RPI-FW)')
 
 
 def log_volume(text):
@@ -516,11 +519,14 @@ def scenario_write(run, args, cards, report):
         state['previous'], state['id'] = state['id'], int(sent.group(2))
 
     def card_b_mounted(record):
-        note(record, run.wait(sdhci_boot.FILED_REGISTER, since=0,
-                              predicate=lambda match: int(match.group(2)) == state['id']))
+        registered = note(record, run.wait(sdhci_boot.FILED_REGISTER, since=0,
+                                           predicate=lambda match: int(match.group(2)) == state['id']))
         note(record, run.wait(sdhci_boot.REGISTER_ACCEPTED, since=0,
                               predicate=lambda match: int(match.group(1)) == state['id']))
-        note(record, run.wait(PARTITION))
+        # filed can parse the partition within milliseconds of the register
+        # request, before this step starts. So look from the register line of
+        # card B, not from the step mark.
+        note(record, run.wait(PARTITION, since=registered.end()))
 
     def remove_b(record):
         # The driver must still follow the slot, whatever filed did with B.

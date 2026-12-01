@@ -1,0 +1,296 @@
+/** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef __GRAPHICS_V3D_VALI_FIXTURE_H__
+#define __GRAPHICS_V3D_VALI_FIXTURE_H__
+
+/**
+ * Host fixture for the V3D device layer of Mesa (librt/mesa/src/broadcom/vali).
+ *
+ * The test process runs the real service core with the test backend, the
+ * native SHM storage over the host kernel model, GPU mappings and client
+ * views, and listens on a Linux abstract socket. Each device that the layer
+ * opens gets its own real connection through a transport this fixture
+ * supplies (v3d_vali_device_open_transport).
+ *
+ * Everything runs on one thread. When the layer waits for a reply, the
+ * fixture's transport runs the server: it handles the requests that arrived,
+ * and when the reply is still missing it makes one progress call of the
+ * service. Device ticks and the service clock move only then. The clock is
+ * the host's monotonic clock, the one the layer reads, so deadlines that the
+ * layer computes mean the same to the service.
+ *
+ * Kernel calls run as the client's security group (its PID, the principal the
+ * host transport reports), so the layer attaches view tokens as the client.
+ * The fixture switches to the service group while it runs the server.
+ */
+#include "backend.h"
+#include <graphics/protocol.h>
+#include <gracht/client.h>
+#include <gracht/server.h>
+#include <v3d_vali_private.h>
+
+/** Whether the test device moves forward while a call waits for its reply. */
+enum V3DTestDeviceMode {
+    V3DTestDeviceStopped,
+    V3DTestDeviceRunning
+};
+
+/** What the service core of the fixture offers. */
+enum V3DTestServiceKind {
+    // GPU mappings and client views, everything the layer needs.
+    V3DTestServiceFull,
+    // A backend without memory callbacks: no GPU mappings (feature bit 1).
+    V3DTestServiceNoMappings,
+    // Storage without client view callbacks: no client views (feature bit 2).
+    V3DTestServiceNoClientViews
+};
+
+/** GPU addresses the fixture's memory callbacks hand to the core. */
+enum V3DTestAddressFault {
+    V3DTestAddressCorrect,
+    // The address of the test allocator moved past 4 GiB.
+    V3DTestAddressAbove4GiB,
+    // Address 0, which the contract says never names a mapping.
+    V3DTestAddressZero
+};
+
+/**
+ * Wrong answers of the service, written into the reply on its way to the
+ * client. The service itself works as it should. These check that the layer
+ * refuses answers that break the contract.
+ */
+enum V3DTestReplyFault {
+    V3DTestReplyCorrect,
+    // create_mapping reports a length one byte shorter than the buffer.
+    V3DTestReplyShortMapping,
+    // export_buffer_view reports a size one byte larger than the buffer.
+    V3DTestReplyWrongViewSize,
+    // export_buffer_view sends a token one byte shorter than the buffer.
+    V3DTestReplyShortView
+};
+
+/** Lifecycle of one device connection of the fixture. */
+enum V3DTestConnectionState {
+    V3DTestConnectionNone,
+    V3DTestConnectionOpen,
+    V3DTestConnectionClosed
+};
+
+/**
+ * One device opened through the layer.
+ * Fd: Device handle from the layer, or -1.
+ * Client, Endpoint: The client of the connection and its server side.
+ * Session, Context: The layer's service references, read through the
+ *                   private surface after the open.
+ * LastJobId: Last request ID of a test job on this session.
+ * State: Whether the layer has closed the transport.
+ */
+struct V3DTestDevice {
+    int                          Fd;
+    gracht_client_t*             Client;
+    gracht_conn_t                Endpoint;
+    struct ctt_graphicssessionref Session;
+    struct ctt_graphicsobjectref Context;
+    uint64_t                     LastJobId;
+    enum V3DTestConnectionState  State;
+};
+
+/**
+ * Fixture state and fault controls.
+ * Mode: See enum V3DTestDeviceMode.
+ * AddressFault, ReplyFault: See the enums. Each stays until the test resets it.
+ * SkipReplies, LoseReplies: After SkipReplies more replies, the transport
+ *                  drops the next LoseReplies replies and reports a transport
+ *                  failure, as if they were lost.
+ * IncompleteReplies: The wait of the next IncompleteReplies calls reports
+ *                  success while the reply has not arrived.
+ * FailPrepares: The next FailPrepares calls fail before they are sent.
+ * Calls: Calls the layer sent. ProgressSteps: Progress calls made while a
+ *        call waited for its reply.
+ * TransportsClosed: Transports the layer has closed.
+ */
+struct V3DTestFixture {
+    struct GraphicsTestBackend Backend;
+    struct GraphicsService*    Service;
+    gracht_server_t*           Server;
+    int                        Listener;
+    char                       Name[80];
+    gracht_conn_t              Accepted;
+    uint32_t                   Disconnects;
+    enum V3DTestDeviceMode     Mode;
+    enum V3DTestAddressFault   AddressFault;
+    enum V3DTestReplyFault     ReplyFault;
+    uint32_t                   SkipReplies;
+    uint32_t                   LoseReplies;
+    uint32_t                   FailPrepares;
+    uint32_t                   IncompleteReplies;
+    uint32_t                   Calls;
+    uint32_t                   ProgressSteps;
+    uint32_t                   TransportsClosed;
+};
+
+extern struct V3DTestFixture g_v3dTest;
+
+// Test service limits. Two sessions, each with these limits.
+#define V3D_TEST_MAX_BUFFERS      4U
+#define V3D_TEST_MAX_BUFFER_BYTES 8192U
+
+/**
+ * @brief Create the full service, listen and attach the common and test
+ * protocols. Kernel calls run as the client group afterwards. Failures abort
+ * the test.
+ * @param name Part of the socket name, unique per test program.
+ */
+void
+V3DTestStart(
+    _In_    const char* name);
+
+/**
+ * @brief V3DTestStart with a service that offers less. A test program may
+ *        stop the fixture and start it again.
+ */
+void
+V3DTestStartService(
+    _In_    const char*             name,
+    _In_    enum V3DTestServiceKind kind);
+
+/**
+ * @brief Detach, destroy the service and check that nothing is left alive.
+ * Every device must be closed and every job must have ended.
+ */
+void
+V3DTestStop(void);
+
+/**
+ * @brief Open a device through the layer over a new connection.
+ * On success the session and context references are read into device.
+ * @return The layer's result: a device handle, or -1 with errno set.
+ */
+int
+V3DTestOpen(
+    _Out_   struct V3DTestDevice* device);
+
+/** @brief Open a device and abort the test on failure. */
+void
+V3DTestOpenOrAbort(
+    _Out_   struct V3DTestDevice* device);
+
+/** @brief Close a device through the layer and check that its transport closed. */
+void
+V3DTestClose(
+    _InOut_ struct V3DTestDevice* device);
+
+/** @brief The host monotonic clock in nanoseconds, the clock the layer reads. */
+uint64_t
+V3DTestNow(void);
+
+/**
+ * @brief Run progress calls of the service with the device running, until
+ *        every job has ended. Aborts when that takes too long.
+ */
+void
+V3DTestSettle(void);
+
+/** @brief Reset the counters of the last calls: Calls and ProgressSteps. */
+void
+V3DTestResetCounts(void);
+
+/**
+ * @brief Submit a test fill of a whole layer buffer on the layer's session.
+ * The job ends after delay device ticks. Failures abort the test.
+ * @param handle Buffer handle from DRM_IOCTL_V3D_CREATE_BO.
+ * @return The completion of the job. The test holds it until it hands it to
+ *         the layer with v3d_vali_syncobj_set_completion or releases it.
+ */
+struct ctt_graphicsobjectref
+V3DTestFill(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle,
+    _In_    uint32_t              size,
+    _In_    uint8_t               value,
+    _In_    uint32_t              delay);
+
+/**
+ * @brief Read a layer buffer through the service's test read.
+ * @return The status of the read.
+ */
+oserr_t
+V3DTestRead(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle,
+    _In_    uint32_t              length,
+    _Out_   uint8_t*              bytesOut);
+
+/**
+ * @brief Ask the service about a completion without waiting.
+ * @return OS_EINPROGRESS while the job runs, OS_EOK when it has ended, or
+ *         OS_ENOENT when the completion was released.
+ */
+oserr_t
+V3DTestPoll(
+    _InOut_ struct V3DTestDevice*               device,
+    _In_    const struct ctt_graphicsobjectref* completion);
+
+/** @brief Release a completion the test holds. Failures abort the test. */
+void
+V3DTestReleaseCompletion(
+    _InOut_ struct V3DTestDevice*               device,
+    _In_    const struct ctt_graphicsobjectref* completion);
+
+/**
+ * @brief Create a buffer through DRM_IOCTL_V3D_CREATE_BO. Failures abort the test.
+ * @param offsetOut Receives the GPU address. May be NULL.
+ * @return The buffer handle.
+ */
+uint32_t
+V3DTestCreateBuffer(
+    _In_    int       fd,
+    _In_    uint32_t  size,
+    _Out_   uint32_t* offsetOut);
+
+/** @brief Close a buffer through DRM_IOCTL_GEM_CLOSE. Failures abort the test. */
+void
+V3DTestCloseBuffer(
+    _In_    int      fd,
+    _In_    uint32_t handle);
+
+/**
+ * @brief Map a buffer as the driver does: DRM_IOCTL_V3D_MMAP_BO, then
+ *        v3d_vali_mmap. Failures abort the test.
+ * @return The address of the mapping.
+ */
+uint8_t*
+V3DTestMap(
+    _In_    int      fd,
+    _In_    uint32_t handle,
+    _In_    uint32_t size);
+
+/**
+ * @brief Create a sync object that names the completion of a test fill of a
+ *        layer buffer. Failures abort the test.
+ * @param completionOut Receives the completion. May be NULL.
+ * @return The sync object handle.
+ */
+uint32_t
+V3DTestJobSyncobj(
+    _InOut_ struct V3DTestDevice*         device,
+    _In_    uint32_t                      buffer,
+    _In_    uint32_t                      size,
+    _In_    uint32_t                      delay,
+    _Out_   struct ctt_graphicsobjectref* completionOut);
+
+/**
+ * @brief Release the GPU mapping and the buffer of a layer buffer in the
+ *        service, behind the layer's back. Failures abort the test.
+ */
+void
+V3DTestReleaseBehindLayer(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle);
+
+/** @brief Read the GPU address of a layer buffer through query_mapping. */
+uint64_t
+V3DTestQueryAddress(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle);
+
+#endif

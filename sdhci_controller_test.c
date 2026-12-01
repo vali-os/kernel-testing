@@ -14,11 +14,14 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the SDHCI engine setup (controller.c), the standard variant
- * (variants/standard.c) and the PCI slot (pci.c). The fakes of every outside call are
- * in sdhci_fake_host.inc. Test hooks stand in for a slot that signals at
- * 1.8 V, a variant with a bus hook and a variant with a config window. The cases check results and the order of the
- * recorded calls and register accesses.
+ * Host test for the SDHCI engine setup and teardown (controller.c), register
+ * access (access.c), capabilities (capabilities.c), the bus and the full reset
+ * (bus.c), DMA memory (dma.c), the standard variant (variants/standard.c) and
+ * the PCI board hooks (pci.c). The fakes of every outside call are in
+ * sdhci_fake_host.inc. Test hooks stand in for board hooks that signal at
+ * 1.8 V, a variant with a bus hook and a variant with a config window. The
+ * cases check results and the order of the recorded calls and register
+ * accesses.
  */
 
 #include "sdhci_fake_host.inc"
@@ -53,10 +56,10 @@ __FirstRegisterAccess(void)
 
 static void
 __PrepareAndStart(
-    _Out_ SdhciController_t* controller)
+    _Out_ SDHCIController_t* controller)
 {
     __Prepare(controller);
-    assert(SdhciControllerStart(controller) == OS_EOK);
+    assert(SDHCIControllerStart(controller, EVENT_DESCRIPTOR) == OS_EOK);
 }
 
 // ---------------------------------------------------------------------------
@@ -66,7 +69,7 @@ __PrepareAndStart(
 static void
 __TestSetupOrder(void)
 {
-    SdhciController_t controller;
+    SDHCIController_t controller;
     int               prepare;
     int               firstAccess;
     int               resetWrite;
@@ -113,10 +116,10 @@ __TestSetupOrder(void)
     assert(controller.Host.Operations->Submit != NULL && controller.Host.Operations->Stop != NULL);
     assert(controller.Host.Operations->Schedule != NULL && controller.Host.Operations->CancelWork != NULL);
 
-    assert(SdhciControllerStart(&controller) == OS_EOK);
+    assert(SDHCIControllerStart(&controller, EVENT_DESCRIPTOR) == OS_EOK);
     start = __Find(EventStart, 0, ANY_VALUE, 0);
     assert(start > control);
-    assert(SdhciControllerStart(&controller) == OS_EINVALPARAMS);
+    assert(SDHCIControllerStart(&controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
 
     // Teardown: reset the started host, then free, close, release, stop.
     __DestroyAll(&controller);
@@ -132,7 +135,7 @@ __TestSetupOrder(void)
     assert(__Count(EventRelease) == 1 && __Count(EventStop) == 1);
 
     // A second teardown has nothing left to do.
-    assert(SdhciControllerDestroy(&controller) == OS_EOK);
+    assert(SDHCIControllerDestroy(&controller) == OS_EOK);
     assert(__Count(EventStop) == 1);
     printf("SDHCI setup order passed\n");
 }
@@ -175,10 +178,11 @@ __FailRank(
 static void
 __TestSetupFailures(void)
 {
-    SdhciController_t controller;
+    SDHCIController_t controller;
     enum FailPoint    point;
     uint32_t          i;
     int               maximumRank;
+    uint32_t          errors;
     bool              prepared;
     bool              opened;
 
@@ -190,7 +194,7 @@ __TestSetupFailures(void)
         }
 
         memset(&controller, 0, sizeof(controller));
-        assert(SdhciControllerPrepare(&controller, &g_device.Base, &g_variant, &g_slot) != OS_EOK);
+        assert(SDHCIControllerPrepare(&controller, &g_device.Base, &g_variant, &g_board) != OS_EOK);
 
         // Nothing happened after the failed step.
         maximumRank = 0;
@@ -204,8 +208,13 @@ __TestSetupFailures(void)
         if (point == FailAllocateTable || point == FailTableSegments) {
             assert(__Count(EventDmaAllocate) == 1);
         }
-        assert(controller.Failed == (point == FailResetTimeout));
-        assert(SdhciControllerStart(&controller) != OS_EOK);
+        assert(SDHCIEventHostFailed(&controller) == (point == FailResetTimeout));
+
+        // The start refuses an unprepared controller itself, before the
+        // interrupt setup is tried, so nothing is logged.
+        errors = g_logLevelLines[OSSYSLOGLEVEL_ERROR];
+        assert(SDHCIControllerStart(&controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
+        assert(g_logLevelLines[OSSYSLOGLEVEL_ERROR] == errors);
         assert(__Count(EventStart) == 0);
 
         // Teardown releases exactly what was set up, the cleanup-only
@@ -225,14 +234,14 @@ __TestSetupFailures(void)
 static void
 __TestTeardownRetry(void)
 {
-    SdhciController_t controller;
+    SDHCIController_t controller;
 
     // A failing free keeps its buffer and everything after it. The other,
     // independent buffer is still freed.
     __DefaultHost();
     __PrepareAndStart(&controller);
     g_failFrees = 1;
-    assert(SdhciControllerDestroy(&controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerDestroy(&controller) == OS_EDEVFAULT);
     assert(g_liveBuffers == 1 && controller.Dma.ControlBuffer != NULL);
     assert(controller.Dma.TableBuffer == NULL);
     assert(g_liveContexts == 1 && g_acquired && g_prepared);
@@ -245,7 +254,7 @@ __TestTeardownRetry(void)
     __DefaultHost();
     __PrepareAndStart(&controller);
     g_failCloses = 1;
-    assert(SdhciControllerDestroy(&controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerDestroy(&controller) == OS_EDEVFAULT);
     assert(g_liveBuffers == 0 && g_liveContexts == 1 && g_acquired);
     __DestroyAll(&controller);
     assert(__Count(EventDmaFree) == 2 && __Count(EventDmaClose) == 2);
@@ -254,7 +263,7 @@ __TestTeardownRetry(void)
     __DefaultHost();
     __PrepareAndStart(&controller);
     g_failReleases = 1;
-    assert(SdhciControllerDestroy(&controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerDestroy(&controller) == OS_EDEVFAULT);
     assert(g_acquired && g_prepared && g_liveContexts == 0);
     __DestroyAll(&controller);
     assert(__Count(EventDmaClose) == 1 && __Count(EventRelease) == 2 && __Count(EventStop) == 1);
@@ -263,7 +272,7 @@ __TestTeardownRetry(void)
     __DefaultHost();
     __PrepareAndStart(&controller);
     g_failStops = 1;
-    assert(SdhciControllerDestroy(&controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerDestroy(&controller) == OS_EDEVFAULT);
     assert(!g_acquired && g_prepared);
     __DestroyAll(&controller);
     assert(__Count(EventRelease) == 1 && __Count(EventStop) == 2);
@@ -274,7 +283,7 @@ __TestTeardownRetry(void)
     __DefaultHost();
     __Prepare(&controller);
     g_failStarts = 1;
-    assert(SdhciControllerStart(&controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerStart(&controller, EVENT_DESCRIPTOR) == OS_EDEVFAULT);
     __DestroyAll(&controller);
     assert(__CountWrites(SDHCI_SOFTWARE_RESET, (uint32_t)__Find(EventStart, 0, ANY_VALUE, 0)) == 0);
     printf("SDHCI teardown retry passed\n");
@@ -288,7 +297,7 @@ static oserr_t
 __PrepareHost(
     _In_  uint16_t           version,
     _In_  uint32_t           capabilities,
-    _Out_ SdhciController_t* controller)
+    _Out_ SDHCIController_t* controller)
 {
     oserr_t status;
 
@@ -296,7 +305,7 @@ __PrepareHost(
     __AddBar(0, 0x100, true);
     __SetHost(version, capabilities);
     memset(controller, 0, sizeof(*controller));
-    status = SdhciControllerPrepare(controller, &g_device.Base, &g_variant, &g_slot);
+    status = SDHCIControllerPrepare(controller, &g_device.Base, &g_variant, &g_board);
     if (status != OS_EOK) {
         // A rejected host never gets as far as DMA.
         assert(__Count(EventDmaOpen) == 0);
@@ -307,13 +316,13 @@ __PrepareHost(
 
 static oserr_t
 __RaiseMinimumClock(
-    _In_  SdhciController_t*            controller,
-    _In_  const SdhciRawCapabilities_t* raw,
-    _Out_ SdhciCapabilities_t*          capabilitiesOut)
+    _In_  SDHCIController_t*            controller,
+    _In_  const SDHCIRawCapabilities_t* raw,
+    _Out_ SDHCICapabilities_t*          capabilitiesOut)
 {
     oserr_t status;
 
-    status = SdhciStandardDecodeCapabilities(controller, raw, capabilitiesOut);
+    status = SDHCIStandardDecodeCapabilities(controller, raw, capabilitiesOut);
     capabilitiesOut->MinimumClockHz = 500000;
     return status;
 }
@@ -322,21 +331,21 @@ __RaiseMinimumClock(
 // signal is not wired reports them.
 static oserr_t
 __DescribeWithoutCardDetect(
-    _In_  SdhciController_t*         controller,
-    _In_  const SdhciCapabilities_t* capabilities,
-    _Out_ SdhciSlotValues_t*         valuesOut)
+    _In_  SDHCIController_t*         controller,
+    _In_  const SDHCICapabilities_t* capabilities,
+    _Out_ SDHCIBoardValues_t*         valuesOut)
 {
     oserr_t status;
 
-    status = g_sdhciPciSlot.DescribeSlot(controller, capabilities, valuesOut);
-    valuesOut->Flags &= ~SDHCI_SLOT_CARD_DETECT;
+    status = g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
+    valuesOut->Flags &= ~SDHCI_BOARD_CARD_DETECT;
     return status;
 }
 
 static void
 __TestCapabilities(void)
 {
-    SdhciController_t controller;
+    SDHCIController_t controller;
     uint32_t          baseCaps = SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330;
 
     // Version 2 uses a 6-bit base clock field.
@@ -344,6 +353,7 @@ __TestCapabilities(void)
     assert(controller.Capabilities.BaseClockHz == 63000000U);
     assert(controller.Host.Limits.MinimumClockHz == (63000000U + 255U) / 256U);
     assert(controller.Host.Limits.MaximumClockHz == SDHCI_DEFAULT_SPEED_CLOCK_HZ);
+    assert(controller.Host.Limits.Timings == SD_HOST_TIMING_DEFAULT);
     // Bits 15:14 are reserved before version 3.
     assert(__PrepareHost(SDHCI_SPEC_200, CAPS_BASE(0xC8) | baseCaps, &controller) == OS_ENOTSUPPORTED);
 
@@ -352,8 +362,8 @@ __TestCapabilities(void)
     assert(controller.Capabilities.BaseClockHz == 200000000U);
     assert(controller.Host.Limits.MinimumClockHz == (200000000U + 2045U) / 2046U);
     assert(controller.Host.Limits.MaximumClockHz == 200000000U);
-    assert(controller.Host.Limits.Flags ==
-        (SD_HOST_FLAG_HIGH_SPEED | SD_HOST_FLAG_REMOVABLE | SD_HOST_FLAG_WRITE_PROTECT));
+    assert(controller.Host.Limits.Flags == (SD_HOST_FLAG_REMOVABLE | SD_HOST_FLAG_WRITE_PROTECT));
+    assert(controller.Host.Limits.Timings == (SD_HOST_TIMING_DEFAULT | SD_HOST_TIMING_HIGH_SPEED));
     assert(controller.Host.Limits.BusWidths == (SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4));
     assert(controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
     assert(controller.Host.Limits.SupplyVoltages == ((1U << 20) | (1U << 21)));
@@ -372,19 +382,19 @@ __TestCapabilities(void)
     // The 64-bit capability selects the 12-byte format on version 3.
     assert(__PrepareHost(SDHCI_SPEC_300, CAPS_BASE(200) | baseCaps | SDHCI_CAPS_64BIT_V3, &controller) == OS_EOK);
     assert(controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2_64);
-    assert(controller.Dma.Format == SdhciAdmaFormat64);
+    assert(controller.Dma.Format == SDHCIAdmaFormat64);
     assert(g_openLimit == UINT64_MAX);
     assert(__Find(EventWrite, SDHCI_HOST_CONTROL1, SDHCI_HOST_CONTROL1_DMA_ADMA2_64, 0) >= 0);
     __Reset();
     __AddBar(0, 0x100, true);
     __SetHost(SDHCI_SPEC_300, CAPS_BASE(200) | baseCaps | SDHCI_CAPS_64BIT_V3);
     __Prepare(&controller);
-    assert(controller.Dma.Table.Capacity == 341 && controller.Dma.Table.Format == SdhciAdmaFormat64);
+    assert(controller.Dma.Table.Capacity == 341 && controller.Dma.Table.Format == SDHCIAdmaFormat64);
     __DestroyAll(&controller);
     __DefaultHost();
     __Prepare(&controller);
     assert(controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2);
-    assert(controller.Dma.Table.Capacity == 512 && controller.Dma.Table.Format == SdhciAdmaFormat32);
+    assert(controller.Dma.Table.Capacity == 512 && controller.Dma.Table.Format == SDHCIAdmaFormat32);
     assert(__Find(EventWrite, SDHCI_HOST_CONTROL1, SDHCI_HOST_CONTROL1_DMA_ADMA2_32, 0) >= 0);
     __DestroyAll(&controller);
 
@@ -392,14 +402,14 @@ __TestCapabilities(void)
     // without verified 64-bit support keeps the 32-bit format.
     assert(__PrepareHost(SDHCI_SPEC_200, CAPS_BASE(50) | baseCaps | SDHCI_CAPS_64BIT_V3, &controller) == OS_EOK);
     assert(controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2);
-    assert(controller.Dma.Format == SdhciAdmaFormat32 && g_openLimit == UINT32_MAX);
+    assert(controller.Dma.Format == SDHCIAdmaFormat32 && g_openLimit == UINT32_MAX);
     g_variant.Flags &= ~SDHCI_VARIANT_ADMA2_64;
     __AddBar(0, 0x100, true);
     __SetHost(SDHCI_SPEC_300, CAPS_BASE(200) | baseCaps | SDHCI_CAPS_64BIT_V3);
     memset(&controller, 0, sizeof(controller));
-    assert(SdhciControllerPrepare(&controller, &g_device.Base, &g_variant, &g_slot) == OS_EOK);
+    assert(SDHCIControllerPrepare(&controller, &g_device.Base, &g_variant, &g_board) == OS_EOK);
     assert(controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2_64);
-    assert(controller.Dma.Format == SdhciAdmaFormat32);
+    assert(controller.Dma.Format == SDHCIAdmaFormat32);
     __DestroyAll(&controller);
 
     // Version and capability combinations the driver cannot run.
@@ -432,7 +442,7 @@ __TestCapabilities(void)
     __DefaultHost();
     g_variant.InterpretCapabilities = __RaiseMinimumClock;
     memset(&controller, 0, sizeof(controller));
-    assert(SdhciControllerPrepare(&controller, &g_device.Base, &g_variant, &g_slot) == OS_ENOTSUPPORTED);
+    assert(SDHCIControllerPrepare(&controller, &g_device.Base, &g_variant, &g_board) == OS_ENOTSUPPORTED);
     __DestroyAll(&controller);
     printf("SDHCI capabilities passed\n");
 }
@@ -444,8 +454,8 @@ __TestCapabilities(void)
 static void
 __TestReset(void)
 {
-    SdhciController_t controller;
-    SdBusSettings_t   settings;
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
     uint32_t          clockHz;
     uint64_t          started;
     int               reset;
@@ -466,8 +476,8 @@ __TestReset(void)
     assert(__Find(EventWrite, SDHCI_INTERRUPT_ENABLE, 0, (uint32_t)reset) > reset);
 
     // Power, width, timing and clock come back after a reset.
-    settings = __Settings(400000, SdBusWidth4, SdBusTimingHighSpeed, SdBusPowerOn);
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __Settings(400000, SDBusWidth4, SDBusTimingHighSpeed, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     index = (int)g_eventCount;
     assert(controller.Host.Operations->Reset(&controller.Host) == OS_EOK);
     reset = __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, (uint32_t)index);
@@ -479,23 +489,23 @@ __TestReset(void)
     assert(g_registers[SDHCI_HOST_CONTROL1] == (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 |
         SDHCI_HOST_CONTROL1_4BIT | SDHCI_HOST_CONTROL1_HIGH_SPEED));
     assert((__LoadRegister(SDHCI_CLOCK_CONTROL, 2) & SDHCI_CLOCK_CARD_ENABLE) != 0);
-    assert(controller.Bus.CardClockHz == clockHz && !controller.Failed);
+    assert(controller.Bus.CardClockHz == clockHz && !SDHCIEventHostFailed(&controller));
 
     // A reset bit that never clears fails after the deadline, marks the
     // controller failed and keeps all DMA memory.
     g_resetBusyReads = FOREVER;
     started = g_nowUs;
     index = (int)g_eventCount;
-    assert(SdhciControllerReset(&controller) == OS_ETIMEOUT);
+    assert(SDHCIBusReset(&controller) == OS_ETIMEOUT);
     assert(g_nowUs - started >= SDHCI_RESET_TIMEOUT_US);
     assert(g_nowUs - started <= SDHCI_RESET_TIMEOUT_US + 2 * SDHCI_REGISTER_POLL_US);
-    assert(controller.Failed);
+    assert(SDHCIEventHostFailed(&controller));
     assert(g_liveBuffers == 2 && g_liveContexts == 1);
     assert(__Find(EventDmaFree, 0, ANY_VALUE, (uint32_t)index) < 0);
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EDEVFAULT);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EDEVFAULT);
 
     // Teardown of a host that cannot be reset keeps the memory too.
-    assert(SdhciControllerDestroy(&controller) == OS_ETIMEOUT);
+    assert(SDHCIControllerDestroy(&controller) == OS_ETIMEOUT);
     assert(g_liveBuffers == 2 && g_liveContexts == 1 && g_acquired && g_prepared);
     assert(__Count(EventDmaFree) == 0);
 
@@ -507,9 +517,9 @@ __TestReset(void)
     __DefaultHost();
     __Prepare(&controller);
     g_resetBusyReads = FOREVER;
-    assert(SdhciControllerReset(&controller) == OS_ETIMEOUT && controller.Failed);
+    assert(SDHCIBusReset(&controller) == OS_ETIMEOUT && SDHCIEventHostFailed(&controller));
     g_resetBusyReads = 0;
-    assert(SdhciControllerReset(&controller) == OS_EOK && !controller.Failed);
+    assert(SDHCIBusReset(&controller) == OS_EOK && !SDHCIEventHostFailed(&controller));
     __DestroyAll(&controller);
 
     // Version 2 has no host control 2.
@@ -579,7 +589,7 @@ __TestClockTable(void)
         52000000U, 49999999U, 100000000U, 200000000U, UINT32_MAX
     };
     static const uint8_t versions[] = { SDHCI_SPEC_200, SDHCI_SPEC_300, SDHCI_SPEC_420 };
-    SdhciClockSetting_t   setting;
+    SDHCIClockSetting_t   setting;
     uint32_t              expected;
     uint32_t              v;
     uint32_t              b;
@@ -590,7 +600,7 @@ __TestClockTable(void)
         for (b = 0; b < sizeof(bases) / sizeof(bases[0]); b++) {
             for (r = 0; r < sizeof(requests) / sizeof(requests[0]); r++) {
                 expected = __ExpectedDivisor(versions[v], bases[b], requests[r]);
-                status = SdhciClockSelect(versions[v], bases[b], requests[r], &setting);
+                status = SDHCIBusSelectClock(versions[v], bases[b], requests[r], &setting);
                 if (expected == 0) {
                     assert(status == OS_ENOTSUPPORTED);
                     continue;
@@ -609,15 +619,15 @@ __TestClockTable(void)
             }
         }
     }
-    assert(SdhciClockSelect(SDHCI_SPEC_300, 0, 400000, &setting) == OS_EINVALPARAMS);
-    assert(SdhciClockSelect(SDHCI_SPEC_300, 50000000, 0, &setting) == OS_EINVALPARAMS);
+    assert(SDHCIBusSelectClock(SDHCI_SPEC_300, 0, 400000, &setting) == OS_EINVALPARAMS);
+    assert(SDHCIBusSelectClock(SDHCI_SPEC_300, 50000000, 0, &setting) == OS_EINVALPARAMS);
 }
 
 static void
 __TestClockSequence(void)
 {
-    SdhciController_t controller;
-    SdBusSettings_t   settings;
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
     uint32_t          clockHz = 1;
     uint64_t          started;
     int               start;
@@ -628,9 +638,9 @@ __TestClockSequence(void)
 
     __DefaultHost();
     __PrepareAndStart(&controller);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __Settings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
     start = (int)g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(clockHz == 200000000U / 500U && controller.Bus.CardClockHz == clockHz);
 
     // The card clock is off before the divider changes, the internal clock is
@@ -651,7 +661,7 @@ __TestClockSequence(void)
     // Zero stops the clock and writes nothing else to clock control.
     settings.ClockHz = 0;
     start = (int)g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(clockHz == 0 && controller.Bus.CardClockHz == 0);
     assert(__CountWrites(SDHCI_CLOCK_CONTROL, (uint32_t)start) == 1);
     assert(__LoadRegister(SDHCI_CLOCK_CONTROL, 2) == 0);
@@ -659,10 +669,10 @@ __TestClockSequence(void)
     // A rate below the minimum is rejected before any register write.
     settings.ClockHz = controller.Host.Limits.MinimumClockHz - 1;
     start = (int)g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
     assert(g_eventCount == (uint32_t)start);
     settings.ClockHz = controller.Host.Limits.MinimumClockHz;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(clockHz <= settings.ClockHz && clockHz > 0);
 
     // An internal clock that never becomes stable times out after the
@@ -671,7 +681,7 @@ __TestClockSequence(void)
     settings.ClockHz = 25000000U;
     start = (int)g_eventCount;
     started = g_nowUs;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ETIMEOUT);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ETIMEOUT);
     assert(g_nowUs - started >= SDHCI_CLOCK_STABLE_TIMEOUT_US);
     assert(controller.Bus.CardClockHz == 0);
     for (card = start; card < (int)g_eventCount; card++) {
@@ -688,10 +698,36 @@ __TestClockSequence(void)
     __AddBar(0, 0x100, true);
     __SetHost(SDHCI_SPEC_200, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330);
     __Prepare(&controller);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __Settings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(clockHz == 50000000U / 128U);
     assert((__LoadRegister(SDHCI_CLOCK_CONTROL, 2) >> SDHCI_CLOCK_DIVIDER_SHIFT) == 64U);
+    __DestroyAll(&controller);
+}
+
+static void
+__TestClockAboveLimit(void)
+{
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+    uint32_t          clockHz;
+
+    // A host without high speed allows the default speed only: 25 MHz from
+    // its 200 MHz base clock. ClockHz is the highest clock the card layer
+    // allows, so a value above the host's limit is lowered to the limit, and
+    // a full reset applies the same limit again. Settings keeps the value
+    // the card layer gave.
+    __Reset();
+    __AddBar(0, 0x100, true);
+    __SetHost(SDHCI_SPEC_300, CAPS_BASE(200) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330);
+    __Prepare(&controller);
+    assert(controller.Host.Limits.MaximumClockHz == 25000000U);
+    settings = __Settings(50000000U, SDBusWidth4, SDBusTimingDefault, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(clockHz == 25000000U && controller.Bus.CardClockHz == 25000000U);
+    assert(controller.Bus.Settings.ClockHz == 50000000U);
+    assert(SDHCIBusReset(&controller) == OS_EOK);
+    assert(controller.Bus.CardClockHz == 25000000U);
     __DestroyAll(&controller);
 }
 
@@ -700,6 +736,7 @@ __TestClock(void)
 {
     __TestClockTable();
     __TestClockSequence();
+    __TestClockAboveLimit();
     printf("SDHCI clock passed\n");
 }
 
@@ -710,8 +747,8 @@ __TestClock(void)
 static void
 __TestPower(void)
 {
-    SdhciController_t controller;
-    SdBusSettings_t   settings;
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
     uint32_t          clockHz;
     int               start;
     int               hook;
@@ -725,11 +762,11 @@ __TestPower(void)
 
     // On: platform supply, then voltage select, then bus power, all after the
     // card clock was stopped.
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __Settings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
     start = (int)g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, (uint32_t)start);
-    hook = __Find(EventCardPower, 0, SdBusPowerOn, (uint32_t)start);
+    hook = __Find(EventCardPower, 0, SDBusPowerOn, (uint32_t)start);
     voltage = __Find(EventWrite, SDHCI_POWER_CONTROL, ANY_VALUE, (uint32_t)start);
     busPower = __Find(EventWrite, SDHCI_POWER_CONTROL, ANY_VALUE, (uint32_t)voltage + 1);
     assert(clockStop >= 0 && hook > clockStop && voltage > hook && busPower > voltage);
@@ -739,26 +776,26 @@ __TestPower(void)
     // Already on: nothing switches, so the bus keeps its power.
     start = (int)g_eventCount;
     settings.ClockHz = 25000000U;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(__Find(EventCardPower, 0, ANY_VALUE, (uint32_t)start) < 0);
     assert(__CountWrites(SDHCI_POWER_CONTROL, (uint32_t)start) == 0);
 
     // Off: clock stopped, bus power cleared, then the platform supply.
-    settings = __Settings(0, SdBusWidth1, SdBusTimingDefault, SdBusPowerOff);
+    settings = __Settings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff);
     start = (int)g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, (uint32_t)start);
     off = __Find(EventWrite, SDHCI_POWER_CONTROL, 0, (uint32_t)start);
-    hook = __Find(EventCardPower, 0, SdBusPowerOff, (uint32_t)start);
+    hook = __Find(EventCardPower, 0, SDBusPowerOff, (uint32_t)start);
     assert(clockStop >= 0 && off > clockStop && hook > off);
     assert(g_registers[SDHCI_POWER_CONTROL] == 0);
 
     // Off again still clears the register and calls the platform step, so a
     // power cycle works from any state.
     start = (int)g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     off = __Find(EventWrite, SDHCI_POWER_CONTROL, 0, (uint32_t)start);
-    assert(off >= 0 && __Find(EventCardPower, 0, SdBusPowerOff, (uint32_t)start) > off);
+    assert(off >= 0 && __Find(EventCardPower, 0, SDBusPowerOff, (uint32_t)start) > off);
     __DestroyAll(&controller);
     printf("SDHCI power passed\n");
 }
@@ -766,36 +803,36 @@ __TestPower(void)
 static void
 __TestWidthAndTiming(void)
 {
-    SdhciController_t controller;
-    SdBusSettings_t   settings;
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
     uint32_t          clockHz;
     uint32_t          start;
 
     __DefaultHost();
     __PrepareAndStart(&controller);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __Settings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(g_registers[SDHCI_HOST_CONTROL1] == SDHCI_HOST_CONTROL1_DMA_ADMA2_32);
-    settings.Width = SdBusWidth4;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    settings.Width = SDBusWidth4;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(g_registers[SDHCI_HOST_CONTROL1] == (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 | SDHCI_HOST_CONTROL1_4BIT));
-    settings.Timing = SdBusTimingHighSpeed;
+    settings.Timing = SDBusTimingHighSpeed;
     settings.ClockHz = 50000000U;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(clockHz == 50000000U);
     assert(g_registers[SDHCI_HOST_CONTROL1] == (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 |
         SDHCI_HOST_CONTROL1_4BIT | SDHCI_HOST_CONTROL1_HIGH_SPEED));
 
     // Eight lines are not wired on a removable slot. Nothing is written.
-    settings.Width = SdBusWidth8;
+    settings.Width = SDBusWidth8;
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
     assert(g_eventCount == start);
-    settings.Width = (enum SdBusWidth)2;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
-    settings.Width = SdBusWidth4;
-    settings.Power = (enum SdBusPower)7;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    settings.Width = (enum SDBusWidth)2;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    settings.Width = SDBusWidth4;
+    settings.Power = (enum SDBusPower)7;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
     assert(g_eventCount == start);
     __DestroyAll(&controller);
 
@@ -805,12 +842,12 @@ __TestWidthAndTiming(void)
     __SetHost(SDHCI_SPEC_300, CAPS_BASE(100) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330 |
         SDHCI_CAPS_8BIT | (1U << SDHCI_CAPS_SLOT_TYPE_SHIFT));
     __PrepareAndStart(&controller);
-    settings = __Settings(400000, SdBusWidth8, SdBusTimingDefault, SdBusPowerOn);
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __Settings(400000, SDBusWidth8, SDBusTimingDefault, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(g_registers[SDHCI_HOST_CONTROL1] == (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 | SDHCI_HOST_CONTROL1_8BIT));
-    settings.Timing = SdBusTimingHighSpeed;
+    settings.Timing = SDBusTimingHighSpeed;
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
     assert(g_eventCount == start);
     __DestroyAll(&controller);
     printf("SDHCI width and timing passed\n");
@@ -819,7 +856,7 @@ __TestWidthAndTiming(void)
 static void
 __TestCardState(void)
 {
-    SdhciController_t controller;
+    SDHCIController_t controller;
     uint32_t          state;
 
     __DefaultHost();
@@ -827,15 +864,15 @@ __TestCardState(void)
     __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_CARD_INSERTED | SDHCI_PRESENT_CARD_STABLE |
         SDHCI_PRESENT_WRITE_ENABLED);
     assert(controller.Host.Operations->GetCardState(&controller.Host, &state) == OS_EOK);
-    assert(state == SD_CARD_STATE_PRESENT);
+    assert(state == SD_SLOT_SWITCH_CARD_PRESENT);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_CARD_INSERTED | SDHCI_PRESENT_CARD_STABLE);
-    assert(SdhciControllerGetCardState(&controller, &state) == OS_EOK);
-    assert(state == (SD_CARD_STATE_PRESENT | SD_CARD_STATE_WRITE_PROTECTED));
+    assert(SDHCICardDetectGetState(&controller, &state) == OS_EOK);
+    assert(state == (SD_SLOT_SWITCH_CARD_PRESENT | SD_SLOT_SWITCH_WRITE_PROTECTED));
     __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_CARD_INSERTED);
-    assert(SdhciControllerGetCardState(&controller, &state) == OS_EOK);
+    assert(SDHCICardDetectGetState(&controller, &state) == OS_EOK);
     assert(state == 0);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_CARD_STABLE);
-    assert(SdhciControllerGetCardState(&controller, &state) == OS_EOK);
+    assert(SDHCICardDetectGetState(&controller, &state) == OS_EOK);
     assert(state == 0);
     __DestroyAll(&controller);
 
@@ -845,17 +882,17 @@ __TestCardState(void)
     __SetHost(SDHCI_SPEC_300, __DefaultCapabilities() | (1U << SDHCI_CAPS_SLOT_TYPE_SHIFT));
     __PrepareAndStart(&controller);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_CARD_INSERTED | SDHCI_PRESENT_CARD_STABLE);
-    assert(SdhciControllerGetCardState(&controller, &state) == OS_EOK);
-    assert(state == SD_CARD_STATE_PRESENT);
+    assert(SDHCICardDetectGetState(&controller, &state) == OS_EOK);
+    assert(state == SD_SLOT_SWITCH_CARD_PRESENT);
     __DestroyAll(&controller);
 
     // A slot without card detect reports that, and leaves the output alone.
     __DefaultHost();
-    g_slot.DescribeSlot = __DescribeWithoutCardDetect;
+    g_board.DescribeBoard = __DescribeWithoutCardDetect;
     __PrepareAndStart(&controller);
     assert((controller.Host.Limits.Flags & SD_HOST_FLAG_WRITE_PROTECT) == 0);
     state = 0x55;
-    assert(SdhciControllerGetCardState(&controller, &state) == OS_ENOTSUPPORTED);
+    assert(SDHCICardDetectGetState(&controller, &state) == OS_ENOTSUPPORTED);
     assert(state == 0x55);
     __DestroyAll(&controller);
     printf("SDHCI card state passed\n");
@@ -866,21 +903,27 @@ __TestCardState(void)
 // ---------------------------------------------------------------------------
 
 // What the test slot's SelectSignalVoltage hook answers.
-static enum SdhciSignalVoltage g_slotSignal;
-static oserr_t                 g_slotSignalStatus;
+static enum SDBusSignal g_boardSignal;
+static oserr_t          g_boardSignalStatus;
+// Calls of the hook, and the host limits as they were at the first call.
+static uint32_t         g_boardSignalCalls;
+static SDHostLimits_t   g_limitsAtFirstSignalCall;
 
 static oserr_t
 __SelectSignal(
-    _In_  SdhciController_t*       controller,
-    _Out_ enum SdhciSignalVoltage* voltageOut)
+    _In_  SDHCIController_t* controller,
+    _Out_ enum SDBusSignal*  signalOut)
 {
     // Recorded as a supply voltage event, with the answer as its value.
-    (void)controller;
-    __Record(EventSupplyVoltage, 0, 0, (uint32_t)g_slotSignal);
-    if (g_slotSignalStatus != OS_EOK) {
-        return g_slotSignalStatus;
+    if (g_boardSignalCalls == 0) {
+        g_limitsAtFirstSignalCall = controller->Host.Limits;
     }
-    *voltageOut = g_slotSignal;
+    g_boardSignalCalls++;
+    __Record(EventSupplyVoltage, 0, 0, (uint32_t)g_boardSignal);
+    if (g_boardSignalStatus != OS_EOK) {
+        return g_boardSignalStatus;
+    }
+    *signalOut = g_boardSignal;
     return OS_EOK;
 }
 
@@ -903,23 +946,172 @@ __DropSignalBit(
 // comes from the test hook.
 static void
 __SignalHost(
-    _In_ uint16_t                version,
-    _In_ uint32_t                capabilities,
-    _In_ enum SdhciSignalVoltage signal)
+    _In_ uint16_t         version,
+    _In_ uint32_t         capabilities,
+    _In_ enum SDBusSignal signal)
 {
     __Reset();
     __AddBar(0, 0x100, true);
     __SetHost(version, capabilities);
-    g_slot.SelectSignalVoltage = __SelectSignal;
-    g_slotSignal = signal;
-    g_slotSignalStatus = OS_EOK;
+    g_board.SelectSignalVoltage = __SelectSignal;
+    g_boardSignal = signal;
+    g_boardSignalStatus = OS_EOK;
+    g_boardSignalCalls = 0;
+    memset(&g_limitsAtFirstSignalCall, 0xFF, sizeof(g_limitsAtFirstSignalCall));
+}
+
+// Register writes of any register from event start on.
+static uint32_t
+__CountAllWrites(
+    _In_ uint32_t start)
+{
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = start; i < g_eventCount; i++) {
+        if (g_events[i].Kind == EventWrite) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// Bus settings at the given signaling voltage.
+static SDBusSettings_t
+__SettingsAt(
+    _In_ uint32_t         clockHz,
+    _In_ enum SDBusPower  power,
+    _In_ enum SDBusSignal signal)
+{
+    SDBusSettings_t settings = __Settings(clockHz, SDBusWidth1, SDBusTimingDefault, power);
+
+    settings.Signal = signal;
+    return settings;
+}
+
+// Setup asks the board hook once, before it derives the limits, and
+// publishes the one voltage it got. Host control 2 is not written for it.
+static void
+__TestSignalLimits(void)
+{
+    SDHCIController_t controller;
+    uint32_t          caps180 = __DefaultCapabilities() | SDHCI_CAPS_VOLTAGE_180;
+
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal180);
+    __PrepareAndStart(&controller);
+    assert(g_boardSignalCalls == 1);
+    assert(g_limitsAtFirstSignalCall.MaximumClockHz == 0 && g_limitsAtFirstSignalCall.SignalVoltages == 0);
+    assert(controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
+    assert(controller.Capabilities.Signal == SDBusSignal180);
+    assert(controller.Bus.Signal == SDBusSignal330);
+    assert(controller.Bus.Settings.Signal == SDBusSignal180);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
+    // The early call does not switch the card supply, so teardown has none
+    // to switch off.
+    assert(__Find(EventCardPower, 0, ANY_VALUE, 0) < 0);
+    assert((controller.Stages & SDHCI_STAGE_CARD_SUPPLY) == 0);
+    __DestroyAll(&controller);
+    assert(__Find(EventCardPower, 0, ANY_VALUE, 0) < 0);
+
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal330);
+    __PrepareAndStart(&controller);
+    assert(g_boardSignalCalls == 1);
+    assert(controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    __DestroyAll(&controller);
+
+    // The slot fails to set its supply: setup fails with that error, and the
+    // hook has logged it (board.h), so the engine adds no line.
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal180);
+    g_boardSignalStatus = OS_ETIMEOUT;
+    memset(&controller, 0, sizeof(controller));
+    g_log[0] = '\0';
+    assert(SDHCIControllerPrepare(&controller, &g_device.Base, &g_variant, &g_board) == OS_ETIMEOUT);
+    assert(strstr(g_log, "signal") == NULL);
+    assert(__Count(EventDmaOpen) == 0);
+    __DestroyAll(&controller);
+
+    // A version 2 host has no host control 2: a slot at 1.8 V is refused
+    // during setup, even with the 1.8 V bus power bit, before the card supply
+    // is ever switched.
+    __SignalHost(SDHCI_SPEC_200, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330 |
+        SDHCI_CAPS_VOLTAGE_180, SDBusSignal180);
+    memset(&controller, 0, sizeof(controller));
+    assert(SDHCIControllerPrepare(&controller, &g_device.Base, &g_variant, &g_board) == OS_ENOTSUPPORTED);
+    assert(strstr(g_log, "the pci slot signals at 1.8 V, but host version 0x01 has no host control 2") != NULL);
+    assert(__Find(EventCardPower, 0, ANY_VALUE, 0) < 0);
+    assert(__CountWrites(SDHCI_HOST_CONTROL2, 0) == 0);
+    __DestroyAll(&controller);
+
+    // The same version 2 host at 3.3 V is fine.
+    __SignalHost(SDHCI_SPEC_200, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330 |
+        SDHCI_CAPS_VOLTAGE_180, SDBusSignal330);
+    __PrepareAndStart(&controller);
+    assert(controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    __DestroyAll(&controller);
+    printf("SDHCI signaling voltage limits passed\n");
+}
+
+// SetBus refuses a voltage the limits do not list, before any register
+// write and without asking the board hook.
+static void
+__TestSignalRefused(void)
+{
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+    uint32_t          caps180 = __DefaultCapabilities() | SDHCI_CAPS_VOLTAGE_180;
+    uint32_t          clockHz = 0x55;
+    uint32_t          start;
+
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal180);
+    __PrepareAndStart(&controller);
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal330);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0);
+    assert(__Find(EventSupplyVoltage, 0, ANY_VALUE, start) < 0);
+    assert(__Find(EventCardPower, 0, ANY_VALUE, start) < 0);
+    assert(clockHz == 0x55);
+    assert(controller.Bus.Settings.Signal == SDBusSignal180 && controller.Bus.Settings.Power == SDBusPowerOff);
+    assert(strstr(g_log, "signaling voltage 0 is not supported (voltages 0x2)") != NULL);
+    // Power off at a voltage the limits do not list is refused the same way.
+    settings = __SettingsAt(0, SDBusPowerOff, SDBusSignal330);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0);
+    __DestroyAll(&controller);
+
+    // A PCI host signals at 3.3 V only, even with the 1.8 V bus power bit.
+    __Reset();
+    __AddBar(0, 0x100, true);
+    __SetHost(SDHCI_SPEC_300, caps180);
+    __PrepareAndStart(&controller);
+    assert(controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal180);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0);
+    __DestroyAll(&controller);
+
+    // A board hook that answers another voltage at power on than it gave
+    // during setup breaks the board contract. The card supply stays off.
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal180);
+    __PrepareAndStart(&controller);
+    g_boardSignal = SDBusSignal330;
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal180);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EDEVFAULT);
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, start) < 0);
+    assert(__CountWrites(SDHCI_POWER_CONTROL, start) == 0 && __CountWrites(SDHCI_HOST_CONTROL2, start) == 0);
+    assert(controller.Bus.Signal == SDBusSignal330);
+    assert(strstr(g_log, "the pci slot now signals at 3.3 V, the bus settings ask for 1.8 V") != NULL);
+    __DestroyAll(&controller);
+    printf("SDHCI signaling voltage refusals passed\n");
 }
 
 static void
 __TestSignalVoltage(void)
 {
-    SdhciController_t controller;
-    SdBusSettings_t   settings;
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
     uint32_t          caps180 = __DefaultCapabilities() | SDHCI_CAPS_VOLTAGE_180;
     uint32_t          clockHz;
     uint32_t          start;
@@ -933,31 +1125,34 @@ __TestSignalVoltage(void)
 
     // 1.8 V: the slot's voltage, the bit in host control 2 and its read
     // back, then the card supply and the power control register.
-    __SignalHost(SDHCI_SPEC_300, caps180, SdhciSignalVoltage180);
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal180);
     __PrepareAndStart(&controller);
-    assert(controller.Bus.SignalVoltage == SdhciSignalVoltage330);
-    assert(__Find(EventSupplyVoltage, 0, ANY_VALUE, 0) < 0);
+    assert(controller.Bus.Signal == SDBusSignal330);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal180);
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start);
-    signal = __Find(EventSupplyVoltage, 0, SdhciSignalVoltage180, start);
+    signal = __Find(EventSupplyVoltage, 0, SDBusSignal180, start);
     bit = __Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, start);
     readBack = __Find(EventRead, SDHCI_HOST_CONTROL2, ANY_VALUE, (uint32_t)bit);
-    supply = __Find(EventCardPower, 0, SdBusPowerOn, start);
+    supply = __Find(EventCardPower, 0, SDBusPowerOn, start);
     voltage = __Find(EventWrite, SDHCI_POWER_CONTROL, SDHCI_POWER_VOLTAGE_330, start);
     assert(clockStop >= 0 && signal > clockStop && bit > signal && readBack > bit);
     assert(supply > readBack && voltage > supply);
-    assert(g_events[bit].Width == 2 && __CountWrites(SDHCI_HOST_CONTROL2, start) == 1);
-    assert(controller.Bus.SignalVoltage == SdhciSignalVoltage180);
+    // The timing step writes the same value again, with its own read back:
+    // at 1.8 V every SetBus writes host control 2 while the clock is stopped.
+    assert(g_events[bit].Width == 2 && __CountWrites(SDHCI_HOST_CONTROL2, start) == 2);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, (uint32_t)voltage) >
+        voltage);
+    assert(controller.Bus.Signal == SDBusSignal180);
     // The card supply stays at 3.3 V: only the signaling changes.
     assert(g_registers[SDHCI_POWER_CONTROL] == (SDHCI_POWER_VOLTAGE_330 | SDHCI_POWER_BUS_ON));
 
     // A full reset clears host control 2, and the bit is the first thing
     // written back after the reset bit cleared.
     start = g_eventCount;
-    assert(SdhciControllerReset(&controller) == OS_EOK);
+    assert(SDHCIBusReset(&controller) == OS_EOK);
     reset = __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, start);
     bit = __Find(EventWrite, SDHCI_HOST_CONTROL2, ANY_VALUE, (uint32_t)reset);
     assert(reset >= 0 && bit > reset);
@@ -968,35 +1163,39 @@ __TestSignalVoltage(void)
     assert(__Find(EventSupplyVoltage, 0, ANY_VALUE, start) < 0);
 
     // A power cycle asks the slot again and keeps the bit.
-    settings = __Settings(0, SdBusWidth1, SdBusTimingDefault, SdBusPowerOff);
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __SettingsAt(0, SDBusPowerOff, SDBusSignal180);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal180);
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(__Find(EventSupplyVoltage, 0, ANY_VALUE, start) >= 0);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
 
     // A host that drops the bit after a reset fails the reset and is marked
     // failed.
     g_onWrite = __DropSignalBit;
-    assert(SdhciControllerReset(&controller) == OS_EDEVFAULT);
-    assert(controller.Failed);
+    assert(SDHCIBusReset(&controller) == OS_EDEVFAULT);
+    assert(SDHCIEventHostFailed(&controller));
     assert(strstr(g_log, "1.8 V signaling enable did not stay set") != NULL);
     g_onWrite = NULL;
     __DestroyAll(&controller);
 
     // 3.3 V: host control 2 is not written at power on, so a 3.3 V board
-    // sees the same register writes as before.
-    __SignalHost(SDHCI_SPEC_300, caps180, SdhciSignalVoltage330);
+    // sees the same register writes as before. The capability register's
+    // 1.8 V bus power bit does not change the card supply: power control
+    // gets 3.3 V.
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal330);
     __PrepareAndStart(&controller);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal330);
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
-    assert(__Find(EventSupplyVoltage, 0, SdhciSignalVoltage330, start) >= 0);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventSupplyVoltage, 0, SDBusSignal330, start) >= 0);
     assert(__CountWrites(SDHCI_HOST_CONTROL2, start) == 0);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
+    assert(__Find(EventWrite, SDHCI_POWER_CONTROL, SDHCI_POWER_VOLTAGE_330, start) >= 0);
+    assert(g_registers[SDHCI_POWER_CONTROL] == (SDHCI_POWER_VOLTAGE_330 | SDHCI_POWER_BUS_ON));
     start = g_eventCount;
-    assert(SdhciControllerReset(&controller) == OS_EOK);
+    assert(SDHCIBusReset(&controller) == OS_EOK);
     assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, 0, start) >= 0);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
     __DestroyAll(&controller);
@@ -1004,51 +1203,248 @@ __TestSignalVoltage(void)
     // A host without the 1.8 V bus power bit (capabilities bit 26) still
     // signals at 1.8 V. That bit is about the card supply, which stays at
     // 3.3 V. The read back of the enable bit is the proof.
-    __SignalHost(SDHCI_SPEC_300, __DefaultCapabilities(), SdhciSignalVoltage180);
+    __SignalHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDBusSignal180);
     __PrepareAndStart(&controller);
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal180);
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
-    assert(__Find(EventCardPower, 0, SdBusPowerOn, start) >= 0);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, start) >= 0);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
     assert(g_registers[SDHCI_POWER_CONTROL] == (SDHCI_POWER_VOLTAGE_330 | SDHCI_POWER_BUS_ON));
-    assert(controller.Bus.SignalVoltage == SdhciSignalVoltage180);
-    __DestroyAll(&controller);
-
-    // A version 2 host has no host control 2: refused before the card supply
-    // goes on, even with the 1.8 V bus power bit.
-    __SignalHost(SDHCI_SPEC_200, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330 |
-        SDHCI_CAPS_VOLTAGE_180, SdhciSignalVoltage180);
-    __PrepareAndStart(&controller);
-    start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EDEVFAULT);
-    assert(__Find(EventSupplyVoltage, 0, ANY_VALUE, start) >= 0);
-    assert(__Find(EventCardPower, 0, SdBusPowerOn, start) < 0);
-    assert(__CountWrites(SDHCI_POWER_CONTROL, start) == 0 && __CountWrites(SDHCI_HOST_CONTROL2, start) == 0);
-    assert(controller.Bus.SignalVoltage == SdhciSignalVoltage330);
-    assert(strstr(g_log, "the pci slot signals at 1.8 V, but host version 0x01 has no host control 2") != NULL);
+    assert(controller.Bus.Signal == SDBusSignal180);
     __DestroyAll(&controller);
 
     // A host that leaves the bit clear: the card supply stays off.
-    __SignalHost(SDHCI_SPEC_300, caps180, SdhciSignalVoltage180);
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal180);
     __PrepareAndStart(&controller);
     g_onWrite = __DropSignalBit;
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EDEVFAULT);
-    assert(__Find(EventCardPower, 0, SdBusPowerOn, start) < 0);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EDEVFAULT);
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, start) < 0);
     assert(__CountWrites(SDHCI_POWER_CONTROL, start) == 0);
     g_onWrite = NULL;
     __DestroyAll(&controller);
 
-    // The slot fails to set its supply: that error, and no card supply.
-    __SignalHost(SDHCI_SPEC_300, caps180, SdhciSignalVoltage330);
+    // The slot fails to set its supply at power on: that error, and no card
+    // supply. The hook logs its own failure (board.h), so the engine adds no
+    // line.
+    __SignalHost(SDHCI_SPEC_300, caps180, SDBusSignal330);
     __PrepareAndStart(&controller);
-    g_slotSignalStatus = OS_ETIMEOUT;
+    g_boardSignalStatus = OS_ETIMEOUT;
+    settings = __SettingsAt(400000, SDBusPowerOn, SDBusSignal330);
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ETIMEOUT);
-    assert(__Find(EventCardPower, 0, SdBusPowerOn, start) < 0);
-    assert(strstr(g_log, "setting the pci slot's signaling voltage failed") != NULL);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ETIMEOUT);
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, start) < 0);
+    assert(strstr(g_log, "signaling voltage failed") == NULL);
     __DestroyAll(&controller);
     printf("SDHCI signaling voltage passed\n");
+}
+
+// ---------------------------------------------------------------------------
+// MMC HS200
+// ---------------------------------------------------------------------------
+
+// Host control 2 of a slot at 1.8 V running at HS200: the enable bit and the
+// SDR104 bus speed mode.
+#define HS200_CONTROL2 (SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_SDR104)
+#define TUNING_BITS    (SDHCI_HOST_CONTROL2_EXEC_TUNING | SDHCI_HOST_CONTROL2_TUNED_CLOCK)
+
+// The PCI slot's board values, with HS200 allowed when g_boardAllowsHs200 is
+// set.
+static bool g_boardAllowsHs200;
+
+static oserr_t
+__DescribeHs200Board(
+    _In_  SDHCIController_t*         controller,
+    _In_  const SDHCICapabilities_t* capabilities,
+    _Out_ SDHCIBoardValues_t*        valuesOut)
+{
+    oserr_t status;
+
+    status = g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
+    if (g_boardAllowsHs200) {
+        valuesOut->Flags |= SDHCI_BOARD_MMC_HS200;
+    }
+    return status;
+}
+
+// A version 3.00 host whose high capabilities word is capabilities1, in a
+// slot at the given voltage, on a board that allows HS200 or not.
+static void
+__Hs200Host(
+    _In_ uint16_t         version,
+    _In_ uint32_t         capabilities1,
+    _In_ enum SDBusSignal signal,
+    _In_ bool             boardAllows)
+{
+    __SignalHost(version, __DefaultCapabilities(), signal);
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, capabilities1);
+    g_board.DescribeBoard = __DescribeHs200Board;
+    g_boardAllowsHs200 = boardAllows;
+}
+
+// Settings for an MMC device on four lines at the given clock and timing,
+// with the card powered at 1.8 V signaling.
+static SDBusSettings_t
+__MmcSettings(
+    _In_ uint32_t         clockHz,
+    _In_ enum SDBusTiming timing)
+{
+    SDBusSettings_t settings = __Settings(clockHz, SDBusWidth4, timing, SDBusPowerOn);
+
+    settings.Device = SDBusDeviceMmc;
+    settings.Signal = SDBusSignal180;
+    return settings;
+}
+
+// Prepares the host set up before and checks whether it lists HS200 and
+// which setup line it logged.
+static void
+__ExpectHs200Limit(
+    _In_ bool        listed,
+    _In_ const char* logLine)
+{
+    SDHCIController_t controller;
+
+    g_log[0] = '\0';
+    g_logLength = 0;
+    __PrepareAndStart(&controller);
+    assert(((controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0) == listed);
+    assert(strstr(g_log, logLine) != NULL);
+    __DestroyAll(&controller);
+}
+
+// HS200 is listed only when the host lists SDR104, the board allows it and
+// the slot signals at 1.8 V. Each missing condition keeps it out on its own,
+// and the setup line names the condition.
+static void
+__TestHs200Limits(void)
+{
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal180, true);
+    __ExpectHs200Limit(true, "SDHCI 7: MMC HS200 available");
+
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR50 | SDHCI_CAPS1_DDR50, SDBusSignal180, true);
+    __ExpectHs200Limit(false, "SDHCI 7: no MMC HS200, the host does not list SDR104");
+
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal180, false);
+    __ExpectHs200Limit(false, "SDHCI 7: no MMC HS200, the pci board does not allow it");
+
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal330, true);
+    __ExpectHs200Limit(false, "SDHCI 7: no MMC HS200, the slot signals at 3.3 V");
+
+    // All three missing: the board is named, as it decides first.
+    __Hs200Host(SDHCI_SPEC_300, 0, SDBusSignal330, false);
+    __ExpectHs200Limit(false, "SDHCI 7: no MMC HS200, the pci board does not allow it");
+
+    // A version 2 host has no high capabilities word, so a value at its
+    // offset means nothing.
+    __Hs200Host(SDHCI_SPEC_200, SDHCI_CAPS1_SDR104, SDBusSignal330, true);
+    __StoreRegister(SDHCI_CAPABILITIES, 4, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330);
+    __ExpectHs200Limit(false, "SDHCI 7: no MMC HS200, the host does not list SDR104");
+    printf("SDHCI HS200 limits passed\n");
+}
+
+// The writes of host control 2 from event start on.
+static uint32_t
+__HostControl2Writes(
+    _In_ uint32_t start)
+{
+    return __CountWrites(SDHCI_HOST_CONTROL2, start);
+}
+
+static void
+__TestHs200Bus(void)
+{
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+    uint32_t          clockHz;
+    uint32_t          start;
+    int               clockStop;
+    int               control1;
+    int               control2;
+    int               clockStart;
+
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal180, true);
+    __PrepareAndStart(&controller);
+    settings = __MmcSettings(400000, SDBusTimingDefault);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+
+    // HS200 at 200 MHz: host control 1 with the high speed bit, and host
+    // control 2 with the enable bit and SDR104, both while the card clock is
+    // stopped. The bus already has power, so host control 2 is written once.
+    settings = __MmcSettings(200000000, SDBusTimingMmcHs200);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(clockHz == 200000000U);
+    clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start);
+    control1 = __Find(EventWrite, SDHCI_HOST_CONTROL1, SDHCI_HOST_CONTROL1_DMA_ADMA2_32 |
+        SDHCI_HOST_CONTROL1_4BIT | SDHCI_HOST_CONTROL1_HIGH_SPEED, start);
+    control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, HS200_CONTROL2, start);
+    clockStart = __Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, (uint32_t)clockStop + 1);
+    assert(clockStop >= 0 && control1 > clockStop && control2 > clockStop);
+    assert(clockStart > control1 && clockStart > control2);
+    assert(g_events[control2].Width == 2 && __HostControl2Writes(start) == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+
+    // A tuning has set Sampling Clock Select. The next SetBus drops it, and
+    // a tuning that still ran would end too.
+    __StoreRegister(SDHCI_HOST_CONTROL2, 2, HS200_CONTROL2 | TUNING_BITS);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, HS200_CONTROL2, start) >= 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+
+    // Back to high speed: the mode goes back to zero, the enable bit stays.
+    settings = __MmcSettings(52000000, SDBusTimingHighSpeed);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+    assert((g_registers[SDHCI_HOST_CONTROL1] & SDHCI_HOST_CONTROL1_HIGH_SPEED) != 0);
+
+    // A full reset restores the mode and the enable bit of the last settings,
+    // without the tuning bits.
+    settings = __MmcSettings(200000000, SDBusTimingMmcHs200);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    __StoreRegister(SDHCI_HOST_CONTROL2, 2, HS200_CONTROL2 | SDHCI_HOST_CONTROL2_TUNED_CLOCK);
+    start = g_eventCount;
+    assert(SDHCIBusReset(&controller) == OS_EOK);
+    control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, ANY_VALUE, start);
+    assert(control2 > __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, start));
+    assert(g_events[control2].Value == HS200_CONTROL2 && __HostControl2Writes(start) == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    assert((g_registers[SDHCI_HOST_CONTROL1] & SDHCI_HOST_CONTROL1_HIGH_SPEED) != 0);
+
+    // Power off at 1.8 V writes the register too, with the timing given.
+    settings = __MmcSettings(0, SDBusTimingDefault);
+    settings.Power = SDBusPowerOff;
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, start) >= 0);
+    __DestroyAll(&controller);
+
+    // A host that does not list HS200 refuses it before any register write.
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal180, false);
+    __PrepareAndStart(&controller);
+    settings = __MmcSettings(200000000, SDBusTimingMmcHs200);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0);
+    assert(strstr(g_log, "bus timing 2 is not supported (timings 0x3)") != NULL);
+    __DestroyAll(&controller);
+
+    // At 3.3 V host control 2 is never written by SetBus, whatever the
+    // timing or power, as before HS200 existed.
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal330, true);
+    __PrepareAndStart(&controller);
+    start = g_eventCount;
+    settings = __Settings(400000, SDBusWidth4, SDBusTimingDefault, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __Settings(50000000, SDBusWidth4, SDBusTimingHighSpeed, SDBusPowerOn);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __Settings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__HostControl2Writes(start) == 0);
+    __DestroyAll(&controller);
+    printf("SDHCI HS200 bus settings passed\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,15 +1452,15 @@ __TestSignalVoltage(void)
 // ---------------------------------------------------------------------------
 
 // Calls of the test variant's ConfigureBus hook.
-static SdBusSettings_t g_busCalls[8];
+static SDBusSettings_t g_busCalls[8];
 static uint32_t        g_busCallEvents[8];
 static uint32_t        g_busCallCount;
 static oserr_t         g_busCallStatus;
 
 static oserr_t
 __RecordConfigureBus(
-    _In_ SdhciController_t*     controller,
-    _In_ const SdBusSettings_t* settings)
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
 {
     // The card clock must be stopped whenever the hook runs.
     assert(controller->Bus.CardClockHz == 0);
@@ -1078,7 +1474,7 @@ __RecordConfigureBus(
 
 static oserr_t
 __SelectSecondBar(
-    _In_  SdhciController_t*            controller,
+    _In_  SDHCIController_t*            controller,
     _In_  const struct DeviceResources* resources,
     _Out_ DeviceIo_t*                   registersOut)
 {
@@ -1100,22 +1496,22 @@ __ConfigHost(
     g_configWindowId = BAR_ID_BASE + 1;
     g_variant.Flags |= SDHCI_VARIANT_CONFIG_REGISTERS;
     g_variant.ConfigWindowSize = 0x50;
-    g_slot.SelectConfigRegisters = __SelectSecondBar;
+    g_board.SelectConfigRegisters = __SelectSecondBar;
 }
 
 static oserr_t
 __TryPrepare(
-    _Out_ SdhciController_t* controller)
+    _Out_ SDHCIController_t* controller)
 {
     memset(controller, 0, sizeof(*controller));
-    return SdhciControllerPrepare(controller, &g_device.Base, &g_variant, &g_slot);
+    return SDHCIControllerPrepare(controller, &g_device.Base, &g_variant, &g_board);
 }
 
 static void
 __TestVariantBusHook(void)
 {
-    SdhciController_t controller;
-    SdBusSettings_t   settings;
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
     uint32_t          clockHz;
     uint32_t          start;
     int               control1;
@@ -1127,49 +1523,50 @@ __TestVariantBusHook(void)
     g_busCallStatus = OS_EOK;
     __PrepareAndStart(&controller);
     // Setup restores the "everything off" settings after its reset.
-    assert(g_busCallCount == 1 && g_busCalls[0].Power == SdBusPowerOff && g_busCalls[0].ClockHz == 0);
+    assert(g_busCallCount == 1 && g_busCalls[0].Power == SDBusPowerOff && g_busCalls[0].ClockHz == 0);
 
     // SetBus: after host control 1, before the card clock starts, with the
     // settings as asked, the device kind included.
-    settings = __Settings(400000, SdBusWidth4, SdBusTimingHighSpeed, SdBusPowerOn);
-    settings.Device = SdBusDeviceMmc;
+    settings = __Settings(400000, SDBusWidth4, SDBusTimingHighSpeed, SDBusPowerOn);
+    settings.Device = SDBusDeviceMmc;
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(g_busCallCount == 2);
-    assert(g_busCalls[1].Device == SdBusDeviceMmc && g_busCalls[1].Timing == SdBusTimingHighSpeed);
-    assert(g_busCalls[1].Width == SdBusWidth4 && g_busCalls[1].ClockHz == 400000);
+    assert(g_busCalls[1].Device == SDBusDeviceMmc && g_busCalls[1].Timing == SDBusTimingHighSpeed);
+    assert(g_busCalls[1].Width == SDBusWidth4 && g_busCalls[1].ClockHz == 400000);
     control1 = __Find(EventWrite, SDHCI_HOST_CONTROL1, ANY_VALUE, start);
     card = __Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, g_busCallEvents[1]);
     assert(control1 >= 0 && (uint32_t)control1 < g_busCallEvents[1] && card >= 0);
-    assert(controller.Bus.Settings.Device == SdBusDeviceMmc);
+    assert(controller.Bus.Settings.Device == SDBusDeviceMmc);
 
     // A full reset calls it again with the kept settings, before the clock
     // starts.
     start = g_eventCount;
-    assert(SdhciControllerReset(&controller) == OS_EOK);
+    assert(SDHCIBusReset(&controller) == OS_EOK);
     assert(g_busCallCount == 3 && g_busCallEvents[2] > start);
-    assert(g_busCalls[2].Device == SdBusDeviceMmc && g_busCalls[2].Timing == SdBusTimingHighSpeed);
+    assert(g_busCalls[2].Device == SDBusDeviceMmc && g_busCalls[2].Timing == SDBusTimingHighSpeed);
     assert(__Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, g_busCallEvents[2]) >= 0);
 
     // A stopped clock still calls it.
     settings.ClockHz = 0;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EOK);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
     assert(g_busCallCount == 4 && clockHz == 0);
 
-    // A failing hook fails the bus change, and the card clock stays off.
+    // A failing hook fails the bus change, and the card clock stays off. The
+    // hook logs its own failure (variant.h), so the engine adds no line.
     g_busCallStatus = OS_EDEVFAULT;
     settings.ClockHz = 400000;
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_EDEVFAULT);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EDEVFAULT);
     assert(__Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, g_busCallEvents[4]) < 0);
     assert(controller.Bus.CardClockHz == 0);
-    assert(strstr(g_log, "the standard variant's bus configuration failed") != NULL);
+    assert(strstr(g_log, "bus configuration failed") == NULL);
     g_busCallStatus = OS_EOK;
 
     // A device kind outside the enum is refused before any register write.
-    settings.Device = (enum SdBusDevice)5;
+    settings.Device = (enum SDBusDevice)5;
     start = g_eventCount;
-    assert(SdhciControllerSetBus(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
     assert(g_eventCount == start);
     __DestroyAll(&controller);
 
@@ -1184,7 +1581,7 @@ __TestVariantBusHook(void)
 static void
 __TestConfigWindow(void)
 {
-    SdhciController_t controller;
+    SDHCIController_t controller;
     int               host;
     int               config;
     int               releaseConfig;
@@ -1227,23 +1624,25 @@ __TestConfigWindow(void)
     __ConfigHost(0x200);
     assert(__TryPrepare(&controller) == OS_EOK);
     g_failReleases = 1;
-    assert(SdhciControllerDestroy(&controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerDestroy(&controller) == OS_EDEVFAULT);
     assert(g_configAcquired && g_acquired);
     __DestroyAll(&controller);
 
     // The slot has no config range to give: the PCI slot has no hook, and a
     // hook that finds none.
     __ConfigHost(0x200);
-    g_slot.SelectConfigRegisters = NULL;
+    g_board.SelectConfigRegisters = NULL;
     assert(__TryPrepare(&controller) == OS_ENOTSUPPORTED);
     assert(strstr(g_log, "the standard variant needs a config register range and the pci slot has none") != NULL);
     assert(!g_configAcquired && __Count(EventRead) == 0);
     __DestroyAll(&controller);
     assert(__Count(EventRelease) == 1);
+    // A hook that finds none logs it itself (board.h). The engine adds no
+    // line of its own.
     __ConfigHost(0x200);
     g_barListed[1] = false;
     assert(__TryPrepare(&controller) == OS_ENOENT);
-    assert(strstr(g_log, "needs a config register range: ") != NULL);
+    assert(strstr(g_log, "needs a config register range") == NULL);
     __DestroyAll(&controller);
 
     // A window that is too short or not memory, and a failed mapping.
@@ -1279,23 +1678,23 @@ __TestConfigWindow(void)
 static oserr_t
 __PrepareSlot(
     _In_  uint8_t            slotInformation,
-    _Out_ SdhciController_t* controller)
+    _Out_ SDHCIController_t* controller)
 {
     oserr_t status;
 
     g_slotInformation = slotInformation;
     __SetHost(SDHCI_SPEC_300, __DefaultCapabilities());
     memset(controller, 0, sizeof(*controller));
-    status = SdhciControllerPrepare(controller, &g_device.Base, &g_variant, &g_slot);
+    status = SDHCIControllerPrepare(controller, &g_device.Base, &g_variant, &g_board);
     __DestroyAll(controller);
     return status;
 }
 
 static void
-__TestPciSlot(void)
+__TestPciBoard(void)
 {
     static const uint32_t bars[] = { 0, 1, 2, 3, 5 };
-    SdhciController_t     controller;
+    SDHCIController_t     controller;
     char                  expected[96];
     uint32_t              i;
     uint32_t              slots;
@@ -1346,7 +1745,36 @@ __TestPciSlot(void)
     g_device.Base.Length = sizeof(Device_t);
     assert(__PrepareSlot(0, &controller) == OS_ENOTSUPPORTED);
     assert(__Count(EventIoctl) == 0);
-    printf("SDHCI PCI slot passed\n");
+    printf("SDHCI PCI board hooks passed\n");
+}
+
+// A full reset clears the signal enable register, and with it the request
+// bits of an armed command. The armed state must follow the register, or
+// the next arm returns without writing and no request gets its interrupt.
+static void
+__TestResetDisarms(void)
+{
+    SDHCIController_t controller;
+    uint32_t          mark;
+
+    __DefaultHost();
+    __PrepareAndStart(&controller);
+    assert(SDHCIInterruptArm(&controller) == OS_EOK);
+    assert(controller.Interrupt.State == SDHCIInterruptArmed);
+    assert((__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) & SDHCI_INT_HANDLED) == SDHCI_INT_HANDLED);
+
+    assert(SDHCIBusReset(&controller) == OS_EOK);
+    assert(controller.Interrupt.State == SDHCIInterruptDisarmed);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == controller.Interrupt.Masks.SignalEnable);
+    assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == controller.Interrupt.Masks.StatusEnable);
+
+    mark = g_eventCount;
+    assert(SDHCIInterruptArm(&controller) == OS_EOK);
+    assert(__Find(EventWrite, SDHCI_INTERRUPT_SIGNAL,
+        SDHCI_INT_HANDLED | controller.Interrupt.Masks.SignalEnable, mark) >= 0);
+    assert(SDHCIInterruptDisarm(&controller) == OS_EOK);
+    __DestroyAll(&controller);
+    printf("SDHCI reset disarms passed\n");
 }
 
 int
@@ -1357,14 +1785,19 @@ main(void)
     __TestTeardownRetry();
     __TestCapabilities();
     __TestReset();
+    __TestResetDisarms();
     __TestClock();
     __TestPower();
     __TestWidthAndTiming();
     __TestCardState();
+    __TestSignalLimits();
+    __TestSignalRefused();
     __TestSignalVoltage();
+    __TestHs200Limits();
+    __TestHs200Bus();
     __TestVariantBusHook();
     __TestConfigWindow();
-    __TestPciSlot();
+    __TestPciBoard();
     printf("SDHCI controller tests passed\n");
     return 0;
 }

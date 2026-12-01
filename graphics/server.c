@@ -9,10 +9,21 @@
 #include <errno.h>
 #include <assert.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 static gracht_server_t* g_server;
 static unsigned int g_disconnected;
+
+/** Read the host's monotonic clock in nanoseconds, as a module does on Vali. */
+static uint64_t
+__MonotonicNow(void)
+{
+    struct timespec now;
+
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
 
 static void
 __Disconnected(
@@ -52,6 +63,8 @@ main(
     fflush(stdout);
     // The fixture has its own event-loop tick, so lost clients cannot be the
     // only source of progress. All callbacks still run on this single executor.
+    // Each tick goes through the module's progress entry point with the
+    // current time, so wait deadlines and late wait replies work as on Vali.
     while (g_disconnected < 2 || backend.Execution.LiveJobs != 0) {
         count = epoll_wait(gracht_server_get_aio_handle(g_server), events, 8, 10);
         if (count < 0 && errno == EINTR) {
@@ -61,7 +74,8 @@ main(
         for (i = 0; i < count; i++) {
             assert(gracht_server_handle_event(g_server, events[i].data.fd, events[i].events) == 0);
         }
-        status = GraphicsTestAdvance(&backend, service, 1);
+        backend.Now = __MonotonicNow();
+        status = GraphicsTestProtocolAdvance(1);
         assert(status == OS_EOK || status == OS_EBUSY);
     }
     GraphicsTestProtocolDetach(g_server);

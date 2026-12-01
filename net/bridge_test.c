@@ -371,9 +371,10 @@ FindInterface(
     return FindBinding(core, instance).Interface;
 }
 
-// Queues a frame for the adapter that is attached to the interface now.
+// Sends a sealed packet as a frame on the adapter that is attached to the
+// interface now. See NetTestSendPacket.
 static oserr_t
-Enqueue(
+SendPacket(
     NetCore_t*               core,
     NetPacketContext_t*      packets,
     NetPacketRef_t*          frame,
@@ -383,7 +384,7 @@ Enqueue(
 {
     NetBindingRef_t binding;
     CHECK_OK(NetInterfaceTableGetBinding(NetCoreGetInterfaces(core), interfaceRef, &binding));
-    return NetCoreEnqueueLinkFrame(core, frame, &binding, packetClass, cookie);
+    return NetTestSendPacket(core, frame, &binding, packetClass, cookie);
 }
 
 static uint8_t g_frames[64][128];
@@ -994,10 +995,10 @@ TestBusyAdapterOnlyRefusesItsOwnFrames(void)
     // with the sender, and the frame for the healthy first device goes out.
     fake.BusyDevice = 2;
     refused = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &refused, &second, NET_PACKET_CLASS_DATA, 21));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &refused, &second, NET_PACKET_CLASS_DATA, 21));
     CHECK(NetPacketRefIsValid(&refused));
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 11));
+    CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 11));
     CHECK(fake.Submitted == 1 && fake.SubmittedDevices[0] == DEVICE);
     NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, fake.InstanceId, fake.SubmittedCookies[0], OS_EOK);
     Settle(core);
@@ -1018,7 +1019,7 @@ TestBusyAdapterOnlyRefusesItsOwnFrames(void)
     // When the adapter has a slot again, the sender tries the same frame
     // again and it goes out.
     fake.BusyDevice = 0;
-    CHECK_OK(Enqueue(core, packets, &refused, &second, NET_PACKET_CLASS_DATA, 21));
+    CHECK_OK(SendPacket(core, packets, &refused, &second, NET_PACKET_CLASS_DATA, 21));
     CHECK(!NetPacketRefIsValid(&refused));
     CHECK(fake.Submitted == 2 && fake.SubmittedDevices[1] == 2);
     NetTestOnTransmitted(NetCoreGetBridge(core), 2, 0, 2, fake.SubmittedCookies[1], OS_EOK);
@@ -1065,24 +1066,24 @@ TestTransmitAdmissionLimits(void)
     // refused for that reason never asks the adapter for a slot.
     for (i = 0; i < 2; i++) {
         frame = MakeFrame(packets, 100);
-        CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, i));
+        CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, i));
     }
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 9));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 9));
     CHECK_OK(NetPacketRelease(packets, &frame));
     for (i = 0; i < 2; i++) {
         frame = MakeFrame(packets, 100);
-        CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 10 + i));
+        CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 10 + i));
     }
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 9));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 9));
     CHECK_OK(NetPacketRelease(packets, &frame));
     CHECK(fake.Submitted == 4 && fake.AcquireCalls == 4);
 
     // The second interface still admits its frames, and they are sent.
     for (i = 0; i < 2; i++) {
         frame = MakeFrame(packets, 100);
-        CHECK_OK(Enqueue(core, packets, &frame, &second, NET_PACKET_CLASS_DATA, 20 + i));
+        CHECK_OK(SendPacket(core, packets, &frame, &second, NET_PACKET_CLASS_DATA, 20 + i));
     }
     CHECK(fake.Submitted == 6 && fake.SubmittedDevices[4] == 2 && fake.SubmittedDevices[5] == 2);
 
@@ -1096,7 +1097,7 @@ TestTransmitAdmissionLimits(void)
     Settle(core);
     CHECK(fake.Completions == 6);
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 30));
+    CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 30));
     NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, fake.InstanceId, fake.SubmittedCookies[6], OS_EOK);
     Settle(core);
     CHECK(fake.Completions == 7 && fake.CompletedCookies[6] == 30);
@@ -1114,16 +1115,16 @@ TestTransmitAdmissionLimits(void)
     first = FindInterface(core, 1);
     for (i = 0; i < 6; i++) {
         frame = MakeFrame(packets, 100);
-        CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, i));
+        CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, i));
     }
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 9));
-    CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 30));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_DATA, 9));
+    CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 30));
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 31));
+    CHECK_OK(SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 31));
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 32));
-    CHECK_STATUS(OS_EINVALPARAMS, Enqueue(core, packets, &frame, &first, (enum NetPacketClass)7, 33));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &first, NET_PACKET_CLASS_CONTROL, 32));
+    CHECK_STATUS(OS_EINVALPARAMS, SendPacket(core, packets, &frame, &first, (enum NetPacketClass)7, 33));
     CHECK_OK(NetPacketRelease(packets, &frame));
 
     // All eight records are with the adapter. The shutdown waits for their
@@ -1187,7 +1188,7 @@ TestControlFrameWhileDataIsExhausted(void)
     CHECK_OK(NetPacketCreateWithClass(packets, NET_PACKET_CLASS_CONTROL, 0, &frame));
     CHECK_OK(NetPacketAppendCopy(packets, &frame, bytes, 42));
     CHECK_OK(NetPacketSeal(packets, &frame));
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_CONTROL, 77));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_CONTROL, 77));
     Settle(core);
     CHECK(fake.Submitted == 1);
     NetTestOnTransmitted(NetCoreGetBridge(core), 1, 0, DEVICE, fake.SubmittedCookies[0], OS_EOK);
@@ -1716,7 +1717,7 @@ TestInstanceIdentity(void)
 
     // A frame is on its way with the adapter, as instance 1.
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     Settle(core);
     cookie = fake.LastCookie;
 
@@ -1736,7 +1737,7 @@ TestInstanceIdentity(void)
     // The sender is told at once and keeps its packet.
     fake.InstanceId = 2;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_ENOENT, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
+    CHECK_STATUS(OS_ENOENT, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
     CHECK(NetPacketRefIsValid(&frame));
     CHECK_OK(NetPacketRelease(packets, &frame));
     Settle(core);
@@ -1772,7 +1773,7 @@ TestReplacedDriverRefusesTheOldBinding(void)
     // adapter reports that the instance is gone, and the frame is refused.
     fake.InstanceId = 2;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_ENOENT, NetCoreEnqueueLinkFrame(core, &frame, &old, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_ENOENT, NetTestSendPacket(core, &frame, &old, NET_PACKET_CLASS_DATA, 1));
     CHECK(NetPacketRefIsValid(&frame) && fake.Submitted == 0 && !fake.SlotHeld);
 
     Publish(core, 2, NET_ADAPTER_RUNNING, 1500, true);
@@ -1789,10 +1790,10 @@ TestReplacedDriverRefusesTheOldBinding(void)
     // refused before the adapter is asked, and the same frame is sent on the
     // new binding.
     acquires = fake.AcquireCalls;
-    CHECK_STATUS(OS_ENOENT, NetCoreEnqueueLinkFrame(core, &frame, &old, NET_PACKET_CLASS_DATA, 2));
+    CHECK_STATUS(OS_ENOENT, NetTestSendPacket(core, &frame, &old, NET_PACKET_CLASS_DATA, 2));
     CHECK(NetPacketRefIsValid(&frame) && fake.AcquireCalls == acquires);
     CHECK(fake.Submitted == 0 && fake.Completions == 0);
-    CHECK_OK(NetCoreEnqueueLinkFrame(core, &frame, &replacement, NET_PACKET_CLASS_DATA, 3));
+    CHECK_OK(NetTestSendPacket(core, &frame, &replacement, NET_PACKET_CLASS_DATA, 3));
     CHECK(fake.Submitted == 1);
     NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, 2, fake.LastCookie, OS_EOK);
     Settle(core);
@@ -2055,7 +2056,7 @@ TestTransmit(void)
 
     // A frame that spans two slices reaches the adapter as one contiguous copy.
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 0x1111));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 0x1111));
     CHECK(!NetPacketRefIsValid(&frame));
     Settle(core);
     CHECK(fake.Submitted == 1 && fake.LastLength == 100);
@@ -2087,7 +2088,7 @@ TestTransmit(void)
     {
         uint64_t previous = fake.LastCookie;
         frame = MakeFrame(packets, 60);
-        CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 0x2222));
+        CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 0x2222));
         Settle(core);
         CHECK(fake.LastCookie != previous);
         // The old cookie no longer matches the record.
@@ -2117,29 +2118,19 @@ TestTransmitRejections(void)
     packets = NetCoreGetPackets(core);
     interfaceRef = FindInterface(core, 1);
 
-    // Every transmit names where its result goes. A frame without a
-    // completion, or with one that has no function, stays with the caller.
     binding = FindBinding(core, 1);
-    frame = MakeFrame(packets, 64);
-    CHECK_STATUS(OS_EINVALPARAMS, NetBridgeTxEnqueue(NetCoreGetBridge(core), &frame, &binding,
-                                                     NET_PACKET_CLASS_DATA, NULL));
-    CHECK_STATUS(OS_EINVALPARAMS, NetBridgeTxEnqueue(NetCoreGetBridge(core), &frame, &binding,
-                                                     NET_PACKET_CLASS_DATA,
-                                                     &(NetBridgeTxCompletion_t) { .Cookie = 1 }));
-    CHECK(NetPacketRefIsValid(&frame));
-    CHECK_OK(NetPacketRelease(packets, &frame));
 
     // Bad packets stay with the caller.
-    CHECK_STATUS(OS_EINVALPARAMS, Enqueue(core, packets, &empty, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_EINVALPARAMS, SendPacket(core, packets, &empty, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     // A builder is refused while it is still with the caller.
     CHECK_OK(NetPacketCreate(packets, 0, &empty));
     CHECK_OK(NetPacketAppendCopy(packets, &empty, "abcd", 4));
-    CHECK_STATUS(OS_EINVALPARAMS, Enqueue(core, packets, &empty, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_EINVALPARAMS, SendPacket(core, packets, &empty, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     CHECK(NetPacketRefIsValid(&empty));
     CHECK_OK(NetPacketRelease(packets, &empty));
     CHECK_OK(NetPacketCreate(packets, 0, &empty));
     CHECK_OK(NetPacketSeal(packets, &empty));
-    CHECK_STATUS(OS_EINVALPARAMS, Enqueue(core, packets, &empty, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_EINVALPARAMS, SendPacket(core, packets, &empty, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     CHECK(NetPacketRefIsValid(&empty));
     CHECK_OK(NetPacketRelease(packets, &empty));
     // None of these asked the adapter for a slot.
@@ -2148,11 +2139,11 @@ TestTransmitRejections(void)
     // Larger than the MTU plus the Ethernet header. The frame is refused, its
     // adapter slot is given back, and the packet stays with the caller.
     frame = MakeFrame(packets, 1515);
-    CHECK_STATUS(OS_EBUFFER, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 10));
+    CHECK_STATUS(OS_EBUFFER, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 10));
     CHECK(NetPacketRefIsValid(&frame) && !fake.SlotHeld && fake.Submitted == 0);
     CHECK_OK(NetPacketRelease(packets, &frame));
     frame = MakeFrame(packets, 1514);
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 11));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 11));
     CHECK(fake.Submitted == 1 && fake.LastLength == 1514);
     NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, fake.InstanceId, fake.LastCookie, OS_EOK);
     Settle(core);
@@ -2161,7 +2152,7 @@ TestTransmitRejections(void)
     // A slot that is too small for the frame is given back.
     fake.SlotCapacity = 50;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUFFER, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 12));
+    CHECK_STATUS(OS_EBUFFER, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 12));
     CHECK(NetPacketRefIsValid(&frame) && !fake.SlotHeld);
     fake.SlotCapacity = sizeof(fake.Slot);
     NetBridgeGetStats(NetCoreGetBridge(core), &stats);
@@ -2176,12 +2167,10 @@ TestTransmitRejections(void)
     }
     Settle(core);
     fake.AcquireCalls = 0;
-    CHECK_STATUS(OS_ENOTCONNECTED, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 13));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 13));
     Publish(core, 1, NET_ADAPTER_CLOSED, 1500, false);
     Settle(core);
-    CHECK_STATUS(OS_ENOENT, NetBridgeTxEnqueue(NetCoreGetBridge(core), &frame, &binding, NET_PACKET_CLASS_DATA,
-                                               &(NetBridgeTxCompletion_t) { .Function = FakeCompletion,
-                                                                            .Context = &fake, .Cookie = 14 }));
+    CHECK_STATUS(OS_ENOENT, NetTestSendPacket(core, &frame, &binding, NET_PACKET_CLASS_DATA, 14));
     CHECK(NetPacketRefIsValid(&frame) && fake.AcquireCalls == 0);
     CHECK_OK(NetPacketRelease(packets, &frame));
 
@@ -2210,7 +2199,7 @@ TestTransmitBusyAndSaturation(void)
     // Other work still runs, and the bridge does not ask the adapter again.
     fake.AcquireBusyCount = 1;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     CHECK(NetPacketRefIsValid(&frame));
     Settle(core);
     CHECK(fake.AcquireCalls == 1 && fake.Submitted == 0 && fake.Completions == 0);
@@ -2220,7 +2209,7 @@ TestTransmitBusyAndSaturation(void)
     CHECK(NetCoreGetNextDeadline(core) == NET_TIME_NONE);
 
     // The sender tries again, and the same frame is sent.
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     CHECK(fake.AcquireCalls == 2 && fake.Submitted == 1);
     cookies[0] = fake.LastCookie;
 
@@ -2231,11 +2220,11 @@ TestTransmitBusyAndSaturation(void)
     // The results of every accepted frame arrive even while receive is saturated.
     for (i = 1; i < 4; i++) {
         frame = MakeFrame(packets, 100);
-        CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, i + 1));
+        CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, i + 1));
         cookies[i] = fake.LastCookie;
     }
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 99));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 99));
     CHECK(NetPacketRefIsValid(&frame));
     CHECK_OK(NetPacketRelease(packets, &frame));
 
@@ -2268,7 +2257,7 @@ TestTransmitFailurePaths(void)
     // the error at once, keeps its packet, and no result follows.
     fake.SubmitStatus = OS_EBUSY;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     CHECK(NetPacketRefIsValid(&frame) && !fake.SlotHeld);
     Settle(core);
     CHECK(fake.Completions == 0);
@@ -2279,7 +2268,7 @@ TestTransmitFailurePaths(void)
     fake.SubmitStatus = OS_EBUSY;
     fake.CancelStatus = OS_EBUSY;
     fake.CancelFailures = 2;
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
     CHECK(NetPacketRefIsValid(&frame) && fake.SlotHeld && fake.CancelFailures == 1);
     CHECK(!NetBridgeIsIdle(NetCoreGetBridge(core)));
     Settle(core);
@@ -2298,7 +2287,7 @@ TestTransmitFailurePaths(void)
     // side still uses the slot, so the bridge faults and nothing is guessed.
     // This is the third use of the first record, so its cookie has generation 3.
     fake.CancelFailures = 100;
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 3));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 3));
     Settle(core);
     CHECK(!NetBridgeIsFaulted(NetCoreGetBridge(core)) && fake.Completions == 0);
     NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, fake.InstanceId, (3ULL << 32) | 0, OS_EOK);
@@ -2308,7 +2297,7 @@ TestTransmitFailurePaths(void)
 
     // A faulted bridge admits nothing new, but the record is still cleaned up.
     CHECK(!Offer(&fake, 0, 64));
-    CHECK_STATUS(OS_ENOTCONNECTED, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 4));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 4));
     CHECK_OK(NetPacketRelease(packets, &frame));
     fake.CancelFailures = 0;
     fake.Now += 1000;
@@ -2338,7 +2327,7 @@ TestResultBeforeSubmitReturns(void)
     // overwritten by the state change after Submit, or delivered twice.
     fake.ResultBeforeSubmitReturns = true;
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
     Settle(core);
     CHECK(fake.Completions == 1 && fake.CompletedCookies[0] == 7 && fake.CompletedStatus[0] == OS_EOK);
     CHECK(packets->Stats.PacketsInUse == 0);
@@ -2370,7 +2359,7 @@ TestResultBeforeFailedSubmitFaults(void)
     fake.ResultBeforeFailedSubmit = true;
     fake.SubmitStatus = OS_EUNKNOWN;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EUNKNOWN, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
+    CHECK_STATUS(OS_EUNKNOWN, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
     CHECK(NetPacketRefIsValid(&frame));
     CHECK_OK(NetPacketRelease(packets, &frame));
     Settle(core);
@@ -2399,11 +2388,11 @@ TestShutdown(void)
     // and one is waiting in the queue. A frame that a busy adapter refused
     // left nothing in the bridge.
     frame = MakeFrame(packets, 100);
-    CHECK_OK(Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     cookie = fake.LastCookie;
     fake.AcquireBusyCount = 1;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EBUSY, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
+    CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
     CHECK_OK(NetPacketRelease(packets, &frame));
     fake.Keep = true;
     CHECK(Offer(&fake, 0, 64));
@@ -2418,7 +2407,7 @@ TestShutdown(void)
     CHECK(!Offer(&fake, 2, 64));
     CHECK(fake.Completions == 0);
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_ENOTCONNECTED, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 3));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 3));
     CHECK_OK(NetPacketRelease(packets, &frame));
 
     // The receive buffer of the queue was returned, the held one is not yet.
@@ -2458,7 +2447,7 @@ TestStopDoesNotHideFault(void)
     CHECK(!NetBridgeIsFaulted(bridge));
     CHECK(!Offer(&fake, 0, 64));
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_ENOTCONNECTED, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
 
     // The bridge has four receive records, so a drop of record 4 names none.
     // That faults the bridge, which was stopped before.
@@ -2469,7 +2458,7 @@ TestStopDoesNotHideFault(void)
     NetBridgeStopAdmission(bridge);
     CHECK(NetBridgeIsFaulted(bridge));
     CHECK(!Offer(&fake, 0, 64));
-    CHECK_STATUS(OS_ENOTCONNECTED, Enqueue(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
     CHECK_OK(NetPacketRelease(packets, &frame));
 
     // Nothing was taken, so the stack can still be freed.
@@ -3253,6 +3242,78 @@ TestFrameLeftOpenIsAborted(void)
     CheckIdle(core);
 }
 
+// An adapter needs a transmit slot for every frame the bridge may admit for
+// its interface at once. One that reports fewer is logged and counted each
+// time it starts running. It keeps working.
+static void
+TestAdapterShortOfTransmitSlots(void)
+{
+    Fake_t             fake;
+    NetCore_t*         core;
+    NetAdapterStatus_t status = { .Mtu = 1500, .Mac = { 2, 0, 0, 0, 0, 1 } };
+    NetCoreStats_t     stats;
+
+    // An interface may have six data frames and two control frames with its
+    // adapter, so the adapter needs eight slots.
+    g_txPerInterface = 6;
+    g_txControlReserve = 2;
+    core = NewCore(&fake, 4, 8, 4);
+    g_txPerInterface = 0;
+    g_txControlReserve = 0;
+    fake.InstanceId = 1;
+
+    // The adapter is attached when it reports its MTU. Its pools are not
+    // sized yet, so it reports no slot count and nothing is checked.
+    status.State = NET_ADAPTER_OPEN;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    NetCoreGetStats(core, &stats);
+    CHECK(stats.BindingsAttached == 1 && stats.BindingsShortOfTxSlots == 0);
+
+    // It starts running with seven slots, one too few.
+    status.State = NET_ADAPTER_RUNNING;
+    status.TxSlots = 7;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    NetCoreGetStats(core, &stats);
+    CHECK(stats.BindingsShortOfTxSlots == 1);
+
+    // A report that changes nothing about that is not counted again, and
+    // neither is the stop.
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    status.State = NET_ADAPTER_STOPPED;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    NetCoreGetStats(core, &stats);
+    CHECK(stats.BindingsShortOfTxSlots == 1);
+
+    // Each new start is checked: too few slots again, then enough of them,
+    // then an adapter that reports no count.
+    status.State = NET_ADAPTER_RUNNING;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    NetCoreGetStats(core, &stats);
+    CHECK(stats.BindingsShortOfTxSlots == 2);
+
+    status.State = NET_ADAPTER_STOPPED;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    status.State = NET_ADAPTER_RUNNING;
+    status.TxSlots = 8;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    status.State = NET_ADAPTER_STOPPED;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    status.State = NET_ADAPTER_RUNNING;
+    status.TxSlots = 0;
+    NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
+    Settle(core);
+    NetCoreGetStats(core, &stats);
+    CHECK(stats.BindingsShortOfTxSlots == 2 && stats.BindingsAttached == 1);
+    CheckIdle(core);
+}
+
 int
 main(void)
 {
@@ -3265,6 +3326,7 @@ main(void)
     TestFrameAbortAndFailedCommit();
     TestFrameBeginRefusals();
     TestFrameLeftOpenIsAborted();
+    TestAdapterShortOfTransmitSlots();
     TestLifecycle();
     TestReceiveAndRelease();
     TestAdmissionLimitsAndLifetime();

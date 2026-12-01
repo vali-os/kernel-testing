@@ -23,7 +23,7 @@ p.add_argument('--mkvafs', type=Path, required=True)
 p.add_argument('--output-dir', type=Path, required=True)
 p.add_argument('--qemu', default='qemu-system-aarch64')
 p.add_argument('--gdb', default='gdb')
-p.add_argument('--gic-version', type=int, choices=[2, 3], default=2)
+p.add_argument('--gic-version', type=int, choices=[2, 3, 4], default=2)
 p.add_argument('--cpus', type=int, default=4)
 p.add_argument('--gic-selftest', action='store_true', help='Require the opt-in native GIC test before userspace')
 a = p.parse_args()
@@ -47,7 +47,15 @@ mapping = (a.build / 'bin/kernel.map').read_text()
 def symbol(name):
     return base + int(re.search(r'^([0-9a-fA-F]+).*?\s' + re.escape(name) + r'$', mapping, re.M)[1], 16)
 
-for name, cpu, virtualization in [('el1', 'cortex-a57', 'off'), ('el2', 'max', 'on')]:
+# The kernel drives a GICv4 through its GICv3 interface, and logs interface v3
+# for it. The GICv3 driver's own log line names the hardware revision.
+# QEMU only emulates a GICv4 with virtualization=on, so firmware enters at EL2
+# and the EL1 entry case cannot run with it.
+interface = 3 if a.gic_version == 4 else a.gic_version
+cases = [('el1', 'cortex-a57', 'off'), ('el2', 'max', 'on')]
+if a.gic_version == 4:
+    cases = cases[1:]
+for name, cpu, virtualization in cases:
     serial = directory / (name + '.serial.log')
     debugger = directory / (name + '.debugger.log')
     script = directory / (name + '.gdb')
@@ -89,8 +97,8 @@ for name, cpu, virtualization in [('el1', 'cortex-a57', 'off'), ('el2', 'max', '
         f'assert read64({symbol("g_arm64Platform")} + 64) == 0x9000000',
         # QEMU virt supplies one ITS on GICv3 and none on GICv2. Check the
         # copied MADT description after ACPICA has released the source table.
-        f'assert read64({symbol("g_arm64Platform")} + 48) & 0xffffffff == {int(a.gic_version == 3)}',
-        *([] if a.gic_version == 2 else [
+        f'assert read64({symbol("g_arm64Platform")} + 48) & 0xffffffff == {int(interface == 3)}',
+        *([] if interface == 2 else [
         f'its = read64({symbol("g_arm64Platform")} + 56)',
         'assert its != 0 and read64(its) & 0xffffffff == 0',
         'assert read64(its + 8) == 0x8080000 and read64(its + 16) == 0x20000',
@@ -141,7 +149,7 @@ for name, cpu, virtualization in [('el1', 'cortex-a57', 'off'), ('el2', 'max', '
     if 'ARM64 ACPI PLATFORM PASS' not in result or 'AssertionError' in result:
         raise RuntimeError(f'{name}: inspect {debugger} and {serial}')
     text = serial.read_text(errors='replace')
-    if ('SPCR PL011 console at' not in text or f'ARM64 ACPI platform: {a.cpus} CPUs, GICv{a.gic_version}' not in text
+    if ('SPCR PL011 console at' not in text or f'ARM64 ACPI platform: {a.cpus} CPUs, GIC interface v{interface}' not in text
             or any(f'CpuCoreStart {i} is online' not in text for i in range(1, a.cpus))):
         raise RuntimeError(f'{name}: console checkpoint missing in {serial}')
     if a.gic_selftest and 'GIC SELFTEST PASS' not in text:

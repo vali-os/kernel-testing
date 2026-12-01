@@ -23,7 +23,11 @@
  *   when, and what the response registers hold.
  * - Script events latch status bits, change other registers, or start and
  *   end a fast handler call that runs "on another CPU" at a chosen time.
- * - __Run drives SdhciWorkerRunOnce the way the worker loop would: it moves
+ * - A command written while Execute Tuning is set is a tuning command. It
+ *   goes to the tuning model of sdhci_fake_host.inc instead of a plan, and
+ *   Buffer Read Ready is latched g_tuningBlockDelayUs later when its block
+ *   arrives.
+ * - __Run drives SDHCIWorkerRunOnce the way the worker loop would: it moves
  *   the fake clock to the next wake or script event, latches what is due,
  *   delivers the interrupt by calling the real fast handler with a fake
  *   function table, then runs the next step.
@@ -31,13 +35,13 @@
 
 #include "sdhci_fake_host.inc"
 
-#define EVENT_DESCRIPTOR 9
 #define BUFFER_ADDRESS   0x20000000ULL
 #define BLOCK_SIZE       512U
 #define MAX_SCRIPT       64U
 #define MAX_COMMANDS     8U
 #define MAX_READS        256U
 #define MAX_REPLIES      4U
+#define MAX_TUNING       64U
 #define RUN_LIMIT_US     10000000ULL
 
 // Present state of a slot with a stable card and every line free and high.
@@ -46,6 +50,7 @@
 
 #define CC SDHCI_INT_COMMAND_COMPLETE
 #define TC SDHCI_INT_TRANSFER_COMPLETE
+#define BRR SDHCI_INT_BUFFER_READ_READY
 // Card detect bits. The PCI slot watches CR while a card is
 // present and CI while none is.
 #define CR SDHCI_INT_CARD_REMOVAL
@@ -90,13 +95,13 @@ struct ExpectedWrite {
 };
 
 struct TestWork {
-    SdWork_t Work;
+    SDWork_t Work;
     char     Name;
     uint32_t Runs;
     uint32_t RunsBeforeStop;
 };
 
-static SdhciController_t  g_controller;
+static SDHCIController_t  g_controller;
 static struct ScriptEvent g_script[MAX_SCRIPT];
 static uint32_t           g_scriptCount;
 static struct CommandPlan g_plans[MAX_COMMANDS];
@@ -108,14 +113,23 @@ static bool               g_deliverInterrupts;
 static uint32_t           g_delayLimitHz;
 static uint64_t           g_statusReads[MAX_READS];
 static uint32_t           g_statusReadCount;
+// Tuning commands: the command word, the block size word and the time of
+// each write, and the delay of Buffer Read Ready after it.
+static uint32_t           g_tuningWords[MAX_TUNING];
+static uint32_t           g_tuningBlockWords[MAX_TUNING];
+static uint64_t           g_tuningTimes[MAX_TUNING];
+static uint32_t           g_tuningCount;
+static uint32_t           g_tuningBlockDelayUs;
 static struct DMASegment  g_segments[600];
 
 static uint32_t           g_completions;
-static SdRequest_t*       g_completed;
-static SdResult_t         g_result;
+static SDRequest_t*       g_completed;
+static SDResult_t         g_result;
 static uint64_t           g_completedAtUs;
+// Number of events recorded when the last request completed.
+static uint32_t           g_completedEvent;
 static bool               g_inSubmit;
-static void             (*g_onComplete)(SdRequest_t* request);
+static void             (*g_onComplete)(SDRequest_t* request);
 static char               g_order[32];
 static uint32_t           g_orderLength;
 // Set while the test's Complete function runs.
@@ -169,7 +183,7 @@ static void
 __ApplyEvent(
     _In_ const struct ScriptEvent* event)
 {
-    SdhciInterruptShared_t* shared = &g_controller.Interrupt.Shared;
+    SDHCIInterruptShared_t* shared = &g_controller.Interrupt.Shared;
     uint32_t                enabled;
 
     switch (event->Action) {
@@ -242,6 +256,20 @@ __OnWrite(
     // The upper half of a 32-bit write at 0x0C, or a 16-bit write at 0x0E,
     // starts a command.
     if (!(offset == SDHCI_TRANSFER_MODE_COMMAND && width == 4) && !(offset == SDHCI_COMMAND && width == 2)) {
+        return;
+    }
+
+    // A tuning command raises Buffer Read Ready when its block arrives, and
+    // nothing else (see SDHCI_INT_TUNING_BLOCK).
+    if ((__LoadRegister(SDHCI_HOST_CONTROL2, 2) & SDHCI_HOST_CONTROL2_EXEC_TUNING) != 0) {
+        assert(width == 4 && g_tuningCount < MAX_TUNING);
+        g_tuningWords[g_tuningCount] = value;
+        g_tuningBlockWords[g_tuningCount] = __LoadRegister(SDHCI_BLOCK_SIZE_COUNT, 4);
+        g_tuningTimes[g_tuningCount] = g_nowUs;
+        g_tuningCount++;
+        if (__TuningCommandWritten()) {
+            __AddStatus(g_nowUs + g_tuningBlockDelayUs, BRR);
+        }
         return;
     }
     assert(g_commandCount < MAX_COMMANDS);
@@ -363,7 +391,7 @@ static InterruptFunctionTable_t g_functionTable = {
 static irqstatus_t
 __CallFastHandler(void)
 {
-    assert(g_handlerResources.Handler == SdhciFastInterrupt);
+    assert(g_handlerResources.Handler == SDHCIFastInterrupt);
     return g_handlerResources.Handler(&g_functionTable, &g_handlerResources);
 }
 
@@ -378,7 +406,7 @@ __DeliverInterrupt(void)
         return;
     }
     if (__CallFastHandler() == IRQSTATUS_HANDLED) {
-        SdhciInterruptDeferred(&g_controller);
+        SDHCIInterruptDeferred(&g_controller);
     }
 }
 
@@ -386,14 +414,14 @@ __DeliverInterrupt(void)
 // Worker driving
 // ---------------------------------------------------------------------------
 
-static SdhciWake_t
+static SDHCIWake_t
 __Step(void)
 {
-    SdhciWake_t wake;
+    SDHCIWake_t wake;
 
     __LatchDue();
     __DeliverInterrupt();
-    SdhciWorkerRunOnce(&g_controller, &wake);
+    SDHCIWorkerRunOnce(&g_controller, &wake);
     return wake;
 }
 
@@ -402,14 +430,14 @@ __Run(void)
 {
     uint64_t    limit = g_nowUs + RUN_LIMIT_US;
     uint64_t    next;
-    SdhciWake_t wake;
+    SDHCIWake_t wake;
 
     // Like the worker loop: step, then wait for the wake or for the next
     // thing the hardware does, whichever comes first.
     for (;;) {
         wake = __Step();
         if (g_controller.Request.Active == NULL && g_controller.Worker.Work == NULL &&
-            !SdhciEventPending(&g_controller)) {
+            !SDHCIEventPending(&g_controller)) {
             return;
         }
         next = wake.AtUs;
@@ -426,7 +454,7 @@ __Run(void)
 
 static void
 __Complete(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     // Complete runs on the worker, outside Submit and outside the lock.
     assert(!g_inSubmit);
@@ -437,6 +465,7 @@ __Complete(
     g_completed = request;
     g_result = request->Result;
     g_completedAtUs = g_nowUs;
+    g_completedEvent = g_eventCount;
     if (g_onComplete != NULL) {
         g_onComplete(request);
     }
@@ -445,7 +474,7 @@ __Complete(
 
 static oserr_t
 __Submit(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     oserr_t status;
 
@@ -457,37 +486,37 @@ __Submit(
 
 static oserr_t
 __Stop(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     return g_controller.Host.Operations->Stop(&g_controller.Host, request);
 }
 
-static SdRequest_t
+static SDRequest_t
 __Command(
     _In_ uint8_t             opcode,
     _In_ uint32_t            argument,
-    _In_ enum SdResponseType responseType)
+    _In_ enum SDResponseType responseType)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     memset(&request, 0, sizeof(request));
     request.Opcode = opcode;
     request.Argument = argument;
     request.ResponseType = responseType;
     request.CommandTimeoutUs = 1000;
-    request.DataTimeoutUs = SdResponseHasBusy(responseType) ? 5000 : 0;
+    request.DataTimeoutUs = SDResponseHasBusy(responseType) ? 5000 : 0;
     request.Complete = __Complete;
     return request;
 }
 
-static SdRequest_t
+static SDRequest_t
 __Data(
     _In_ uint8_t              opcode,
-    _In_ enum SdDataDirection direction,
+    _In_ enum SDDataDirection direction,
     _In_ uint32_t             blocks,
-    _In_ enum SdStopPolicy    stopPolicy)
+    _In_ enum SDStopPolicy    stopPolicy)
 {
-    SdRequest_t request = __Command(opcode, 0x1000, SdResponseR1);
+    SDRequest_t request = __Command(opcode, 0x1000, SDResponseR1);
 
     request.Direction = direction;
     request.StopPolicy = stopPolicy;
@@ -503,7 +532,7 @@ __Data(
 
 static uint32_t
 __TestWriteDelayUs(
-    _In_ SdhciController_t* controller,
+    _In_ SDHCIController_t* controller,
     _In_ uint32_t           cardClockHz)
 {
     // Like BCM2711: a delay at or below the limit, the stopped clock included.
@@ -521,6 +550,8 @@ __ResetTest(void)
     g_deliverInterrupts = true;
     g_delayLimitHz = 0;
     g_statusReadCount = 0;
+    g_tuningCount = 0;
+    g_tuningBlockDelayUs = 20;
     g_completions = 0;
     g_completed = NULL;
     // Line resets finish at once unless a case asks otherwise, so the
@@ -536,34 +567,36 @@ __ResetTest(void)
 }
 
 // Every SDHCI_SLOT_* bit, and the bits the test slot keeps from the PCI
-// slot's board values.
-#define SLOT_FLAGS_ALL (SDHCI_SLOT_CARD_DETECT | SDHCI_SLOT_WRITE_PROTECT)
-static uint32_t g_slotFlags;
+// slot's board values. SDHCI_BOARD_MMC_HS200 in g_boardFlags is added, as
+// the PCI slot never sets it.
+#define BOARD_FLAGS_ALL (SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_WRITE_PROTECT)
+static uint32_t g_boardFlags;
 
 static oserr_t
-__DescribeTestSlot(
-    _In_  SdhciController_t*         controller,
-    _In_  const SdhciCapabilities_t* capabilities,
-    _Out_ SdhciSlotValues_t*         valuesOut)
+__DescribeTestBoard(
+    _In_  SDHCIController_t*         controller,
+    _In_  const SDHCICapabilities_t* capabilities,
+    _Out_ SDHCIBoardValues_t*         valuesOut)
 {
     oserr_t status;
 
-    status = g_sdhciPciSlot.DescribeSlot(controller, capabilities, valuesOut);
-    valuesOut->Flags &= g_slotFlags;
+    status = g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
+    valuesOut->Flags &= g_boardFlags;
+    valuesOut->Flags |= g_boardFlags & SDHCI_BOARD_MMC_HS200;
     return status;
 }
 
 static void
 __PrepareWith(
     _In_ uint32_t capabilities,
-    _In_ uint32_t slotFlags)
+    _In_ uint32_t boardFlags)
 {
     __DefaultHost();
     __SetHost(SDHCI_SPEC_300, capabilities);
     __ResetTest();
     g_variant.WriteDelayUs = __TestWriteDelayUs;
-    g_slotFlags = slotFlags;
-    g_slot.DescribeSlot = __DescribeTestSlot;
+    g_boardFlags = boardFlags;
+    g_board.DescribeBoard = __DescribeTestBoard;
     __Prepare(&g_controller);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
 }
@@ -572,14 +605,13 @@ static void
 __PrepareOnly(
     _In_ uint32_t capabilities)
 {
-    __PrepareWith(capabilities, SLOT_FLAGS_ALL);
+    __PrepareWith(capabilities, BOARD_FLAGS_ALL);
 }
 
 static void
 __StartPrepared(void)
 {
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
-    assert(SdhciControllerStart(&g_controller) == OS_EOK);
+    assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
     g_onRead = __OnRead;
     g_onWrite = __OnWrite;
     g_onLineReset = __OnLineReset;
@@ -604,7 +636,7 @@ __Setup(void)
 static void
 __SetupWithoutCardDetect(void)
 {
-    __PrepareWith(__DefaultCapabilities(), SLOT_FLAGS_ALL & ~SDHCI_SLOT_CARD_DETECT);
+    __PrepareWith(__DefaultCapabilities(), BOARD_FLAGS_ALL & ~SDHCI_BOARD_CARD_DETECT);
     __StartPrepared();
 }
 
@@ -612,7 +644,7 @@ static void
 __Teardown(void)
 {
     assert(g_controller.Request.Active == NULL);
-    assert(SdhciWorkerStop(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
     __DestroyAll(&g_controller);
 }
 
@@ -706,7 +738,7 @@ __Note(
 
 static void
 __ExpectRejected(
-    _In_ SdRequest_t* request,
+    _In_ SDRequest_t* request,
     _In_ oserr_t      expected)
 {
     uint32_t mark = g_eventCount;
@@ -721,42 +753,51 @@ __ExpectRejected(
 static void
 __TestSubmitChecks(void)
 {
-    SdRequest_t request;
-    SdRequest_t other;
+    SDRequest_t request;
+    SDRequest_t other;
     uint32_t    i;
     uint32_t    mark;
 
     __Setup();
 
     // Every field outside the contract or the limits.
-    request = __Command(13, 0, SdResponseR1); request.Complete = NULL; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(64, 0, SdResponseR1); __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, (enum SdResponseType)9); __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, SdResponseR1); request.Direction = (enum SdDataDirection)5;
+    request = __Command(13, 0, SDResponseR1); request.Complete = NULL; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(64, 0, SDResponseR1); __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(13, 0, (enum SDResponseType)9); __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(13, 0, SDResponseR1); request.Direction = (enum SDDataDirection)5;
     __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, SdResponseR1); request.StopPolicy = (enum SdStopPolicy)5;
+    request = __Command(13, 0, SDResponseR1); request.StopPolicy = (enum SDStopPolicy)5;
     __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, SdResponseR1); request.CommandTimeoutUs = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, SdResponseR1); request.BlockSize = 512; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, SdResponseR1); request.Data.Length = 512; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(13, 0, SdResponseR1); request.StopPolicy = SdStopCmd12; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Command(7, 0, SdResponseR1b); request.DataTimeoutUs = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(17, SdDataRead, 1, SdStopNone); request.DataTimeoutUs = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(17, SdDataRead, 1, SdStopNone); request.BlockSize = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(17, SdDataRead, 1, SdStopNone); request.BlockSize = 1024; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(18, SdDataRead, 1, SdStopCmd12); request.BlockCount = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(18, SdDataRead, 1, SdStopCmd12); request.BlockCount = 65536; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(17, SdDataRead, 1, SdStopNone); request.Data.Segments = NULL; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(17, SdDataRead, 1, SdStopNone); request.Data.SegmentCount = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(17, SdDataRead, 1, SdStopNone); request.Data.Length = 1024; __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(18, SdDataRead, 2, SdStopNone); __ExpectRejected(&request, OS_EINVALPARAMS);
+    // A tuning request: this host lists no timing that needs tuning, so it
+    // refuses the request by name (__TestTuningRefused has the others).
+    request = __Command(21, 0, SDResponseR1);
+    request.Direction = SDDataTuning;
+    request.BlockSize = 128;
+    request.BlockCount = 1;
+    request.DataTimeoutUs = 150000;
+    __ExpectRejected(&request, OS_EINVALPARAMS);
+    assert(strstr(g_log, "CMD21 refused: tuning request, and this host lists no timing that needs tuning") != NULL);
+    request = __Command(13, 0, SDResponseR1); request.CommandTimeoutUs = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(13, 0, SDResponseR1); request.BlockSize = 512; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(13, 0, SDResponseR1); request.Data.Length = 512; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(13, 0, SDResponseR1); request.StopPolicy = SDStopCmd12; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Command(7, 0, SDResponseR1b); request.DataTimeoutUs = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(17, SDDataRead, 1, SDStopNone); request.DataTimeoutUs = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(17, SDDataRead, 1, SDStopNone); request.BlockSize = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(17, SDDataRead, 1, SDStopNone); request.BlockSize = 1024; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(18, SDDataRead, 1, SDStopCmd12); request.BlockCount = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(18, SDDataRead, 1, SDStopCmd12); request.BlockCount = 65536; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(17, SDDataRead, 1, SDStopNone); request.Data.Segments = NULL; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(17, SDDataRead, 1, SDStopNone); request.Data.SegmentCount = 0; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(17, SDDataRead, 1, SDStopNone); request.Data.Length = 1024; __ExpectRejected(&request, OS_EINVALPARAMS);
+    request = __Data(18, SDDataRead, 2, SDStopNone); __ExpectRejected(&request, OS_EINVALPARAMS);
 
     // The ADMA build rejects a misaligned segment and more segments than
     // the table holds (513 entries in a 4 KiB 32-bit table is one too many).
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     g_segments[0].Address = BUFFER_ADDRESS + 2;
     __ExpectRejected(&request, OS_EINVALPARAMS);
-    request = __Data(18, SdDataRead, 513, SdStopCmd12);
+    request = __Data(18, SDDataRead, 513, SDStopCmd12);
     request.BlockSize = 4;
     request.Data.Length = 513 * 4;
     request.Data.SegmentCount = 513;
@@ -768,27 +809,27 @@ __TestSubmitChecks(void)
 
     // A host that needs Auto CMD12 rejects an explicit stop.
     g_controller.Host.Limits.Flags |= SD_HOST_FLAG_AUTO_CMD12_REQUIRED;
-    request = __Data(18, SdDataRead, 2, SdStopCmd12);
+    request = __Data(18, SDDataRead, 2, SDStopCmd12);
     __ExpectRejected(&request, OS_EINVALPARAMS);
     g_controller.Host.Limits.Flags &= ~SD_HOST_FLAG_AUTO_CMD12_REQUIRED;
 
     // No card in a slot with card detect.
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE & ~SDHCI_PRESENT_CARD_INSERTED);
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&request, OS_ENOENT);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
 
     // A failed controller.
-    g_controller.Failed = true;
+    g_controller.Health = SDHCIHealthFailed;
     __ExpectRejected(&request, OS_EDEVFAULT);
-    g_controller.Failed = false;
+    g_controller.Health = SDHCIHealthWorking;
 
     // An accepted request writes no register and does not complete inside
     // Submit. A second one is busy.
     mark = g_eventCount;
     assert(__Submit(&request) == OS_EOK);
     assert(__WritesSince(mark) == 0 && g_completions == 0);
-    other = __Command(13, 0, SdResponseR1);
+    other = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&other, OS_EBUSY);
     __Plan(0, 100, CC);
     __Run();
@@ -797,7 +838,7 @@ __TestSubmitChecks(void)
 
     // A controller whose interrupt is not set up.
     __PrepareOnly(__DefaultCapabilities());
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&request, OS_EINVALPARAMS);
     __Teardown();
     printf("SDHCI submit checks passed\n");
@@ -810,8 +851,8 @@ __TestSubmitChecks(void)
 static void
 __TestProgrammingOrder(void)
 {
-    SdRequest_t      request;
-    SdhciAdmaEntry_t entry;
+    SDRequest_t      request;
+    SDHCIAdmaEntry_t entry;
     uint32_t         table;
     uint32_t         mark;
 
@@ -819,7 +860,7 @@ __TestProgrammingOrder(void)
     // combined transfer mode and command write. The card removal bit stays
     // in the signal enable register the whole time.
     __Setup();
-    request = __Command(13, 0x12340000, SdResponseR1);
+    request = __Command(13, 0x12340000, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     mark = g_eventCount;
@@ -847,12 +888,12 @@ __TestProgrammingOrder(void)
     // ADMA address, timeout, block size and count, argument, command.
     __Setup();
     table = (uint32_t)g_controller.Dma.Table.DeviceAddress;
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, 100, CC);
     __Plan(0, 400, TC);
     assert(__Submit(&request) == OS_EOK);
     assert(g_controller.Dma.Table.EntryCount == 1);
-    assert(SdhciAdmaTableReadEntry(&g_controller.Dma.Table, 0, &entry) == OS_EOK);
+    assert(SDHCIAdmaTableReadEntry(&g_controller.Dma.Table, 0, &entry) == OS_EOK);
     assert(entry.Address == BUFFER_ADDRESS && entry.LengthField == BLOCK_SIZE);
     assert(entry.Attributes == (SDHCI_ADMA_ATTRIBUTE_VALID | SDHCI_ADMA_ATTRIBUTE_END | SDHCI_ADMA_ACTION_TRANSFER));
     mark = g_eventCount;
@@ -877,7 +918,7 @@ __TestProgrammingOrder(void)
     // An eight-block write with Auto CMD12: no read bit, block count and
     // multiple blocks set, Auto CMD12 selected.
     __Setup();
-    request = __Data(25, SdDataWrite, 8, SdStopAutoCmd12);
+    request = __Data(25, SDDataWrite, 8, SDStopAutoCmd12);
     __Plan(0, 100, CC);
     __Plan(0, 900, TC);
     assert(__Submit(&request) == OS_EOK);
@@ -892,8 +933,8 @@ __TestProgrammingOrder(void)
 
     // The 64-bit format writes the high address word before the low word.
     __SetupWith(__DefaultCapabilities() | SDHCI_CAPS_64BIT_V3);
-    assert(g_controller.Dma.Format == SdhciAdmaFormat64);
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    assert(g_controller.Dma.Format == SDHCIAdmaFormat64);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, 100, CC | TC);
     assert(__Submit(&request) == OS_EOK);
     mark = g_eventCount;
@@ -911,26 +952,26 @@ __TestCommandEncoding(void)
 {
     struct {
         uint8_t             Opcode;
-        enum SdResponseType Type;
+        enum SDResponseType Type;
         uint32_t            Bits;
     } cases[] = {
-        { 0,  SdResponseNone, 0x0000 },
-        { 13, SdResponseR1,   0x0D1A },
-        { 7,  SdResponseR1b,  0x071B },
-        { 2,  SdResponseR2,   0x0209 },
-        { 41, SdResponseR3,   0x2902 },
-        { 3,  SdResponseR6,   0x031A },
-        { 8,  SdResponseR7,   0x081A },
+        { 0,  SDResponseNone, 0x0000 },
+        { 13, SDResponseR1,   0x0D1A },
+        { 7,  SDResponseR1b,  0x071B },
+        { 2,  SDResponseR2,   0x0209 },
+        { 41, SDResponseR3,   0x2902 },
+        { 3,  SDResponseR6,   0x031A },
+        { 8,  SDResponseR7,   0x081A },
         // A CMD12 the card layer sends itself also gets the abort type.
-        { 12, SdResponseR1b,  0x0CDB }
+        { 12, SDResponseR1b,  0x0CDB }
     };
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    i;
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         __Setup();
         request = __Command(cases[i].Opcode, 0, cases[i].Type);
-        __Plan(0, 100, SdResponseHasBusy(cases[i].Type) ? (CC | TC) : CC);
+        __Plan(0, 100, SDResponseHasBusy(cases[i].Type) ? (CC | TC) : CC);
         assert(__Submit(&request) == OS_EOK);
         __Run();
         assert(__CommandOf(0) == cases[i].Bits && __ModeOf(0) == 0);
@@ -951,10 +992,10 @@ __RunRead(
     _In_ uint32_t second,
     _In_ uint32_t secondDelayUs)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     __Setup();
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, firstDelayUs, first);
     if (second != 0) {
         __Plan(0, secondDelayUs, second);
@@ -966,7 +1007,7 @@ __RunRead(
 static void
 __TestCompletion(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    start;
 
     // Command and transfer complete in either order and together.
@@ -992,7 +1033,7 @@ __TestCompletion(void)
     assert(g_result.ConfirmedBytes == 0);
     __Teardown();
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC | SDHCI_INT_COMMAND_CRC);
     assert(__Submit(&request) == OS_EOK);
     __Run();
@@ -1001,7 +1042,7 @@ __TestCompletion(void)
 
     // R1b waits for busy release after the response.
     __Setup();
-    request = __Command(7, 0x10000, SdResponseR1b);
+    request = __Command(7, 0x10000, SDResponseR1b);
     __Plan(0, 100, CC);
     __Plan(0, 2500, TC);
     assert(__Submit(&request) == OS_EOK);
@@ -1014,7 +1055,7 @@ __TestCompletion(void)
     // Busy that never ends: the data deadline counts from the response, and
     // DAT0 held low makes it a busy timeout.
     __Setup();
-    request = __Command(7, 0x10000, SdResponseR1b);
+    request = __Command(7, 0x10000, SDResponseR1b);
     __Plan(0, 100, CC);
     __AddPoke(g_nowUs + 100, SDHCI_PRESENT_STATE, 4, PRESENT_IDLE & ~SDHCI_PRESENT_DAT0_LEVEL);
     assert(__Submit(&request) == OS_EOK);
@@ -1026,7 +1067,7 @@ __TestCompletion(void)
 
     // The hardware data timeout on a command without data is a busy timeout.
     __Setup();
-    request = __Command(7, 0x10000, SdResponseR1b);
+    request = __Command(7, 0x10000, SDResponseR1b);
     __Plan(0, 100, CC);
     __Plan(0, 300, SDHCI_INT_DATA_TIMEOUT);
     assert(__Submit(&request) == OS_EOK);
@@ -1039,11 +1080,11 @@ __TestCompletion(void)
 static void
 __TestResponses(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     // 48-bit: response register 0 is the card status, the rest is zero.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     request.CardErrorMask = 0xFFF90008U;
     __PlanResponse(0, 0x80000900U, 0x11111111U, 0x22222222U, 0x33333333U);
     __Plan(0, 100, CC);
@@ -1057,7 +1098,7 @@ __TestResponses(void)
 
     // R3 carries the OCR. The card error mask does not apply.
     __Setup();
-    request = __Command(41, 0x40300000, SdResponseR3);
+    request = __Command(41, 0x40300000, SDResponseR3);
     request.CardErrorMask = 0xFFFFFFFFU;
     __PlanResponse(0, 0xC0FF8000U, 0, 0, 0);
     __Plan(0, 100, CC);
@@ -1069,7 +1110,7 @@ __TestResponses(void)
     // R2: the registers hold card bits 127:8 in bits 119:0. Normalized, the
     // value is shifted up by 8 and stored with bits 127:96 first.
     __Setup();
-    request = __Command(2, 0, SdResponseR2);
+    request = __Command(2, 0, SDResponseR2);
     request.CardErrorMask = 0xFFFFFFFFU;
     __PlanResponse(0, 0x11223344U, 0x55667788U, 0x99AABBCCU, 0x00DDEEFFU);
     __Plan(0, 100, CC);
@@ -1080,8 +1121,8 @@ __TestResponses(void)
     assert(g_result.Response[1] == 0xAABBCC55U);
     assert(g_result.Response[2] == 0x66778811U);
     assert(g_result.Response[3] == 0x22334400U);
-    assert(SdResponseBits(g_result.Response, 120, 8) == 0xDDU);
-    assert(SdResponseBits(g_result.Response, 8, 8) == 0x44U);
+    assert(SDResponseBits(g_result.Response, 120, 8) == 0xDDU);
+    assert(SDResponseBits(g_result.Response, 8, 8) == 0x44U);
     assert(g_result.CardErrors == 0);
     __Teardown();
     printf("SDHCI responses passed\n");
@@ -1094,12 +1135,12 @@ __TestResponses(void)
 static void
 __TestAutoCmd12(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    mark;
 
     // Its response comes from response register 3.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopAutoCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopAutoCmd12);
     request.CardErrorMask = 0x80000000U;
     __PlanResponse(0, 0x900, 0, 0, 0x80000900U);
     __Plan(0, 100, CC);
@@ -1115,7 +1156,7 @@ __TestAutoCmd12(void)
     // An Auto CMD12 timeout: stop status from the Auto CMD status register,
     // line reset, then an explicit CMD12 since the card may still send.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopAutoCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopAutoCmd12);
     __Plan(0, 100, CC);
     __AddPoke(g_nowUs + 600, SDHCI_AUTO_CMD_STATUS, 2, SDHCI_AUTO_CMD_TIMEOUT);
     __Plan(0, 600, SDHCI_INT_AUTO_CMD);
@@ -1135,7 +1176,7 @@ __TestAutoCmd12(void)
 
     // CRC, end bit, index and not executed are faults.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopAutoCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopAutoCmd12);
     __Plan(0, 100, CC);
     __AddPoke(g_nowUs + 600, SDHCI_AUTO_CMD_STATUS, 2, SDHCI_AUTO_CMD_CRC);
     __Plan(0, 600, SDHCI_INT_AUTO_CMD);
@@ -1151,12 +1192,12 @@ __TestAutoCmd12(void)
 static void
 __TestExplicitStop(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     // CMD12 after the data phase: abort type, R1b, argument 0, no transfer
     // mode, and it does not wait for data inhibit.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     request.CardErrorMask = 0x00080000U;
     __Plan(0, 100, CC);
     __Plan(0, 700, TC);
@@ -1177,7 +1218,7 @@ __TestExplicitStop(void)
     // The CMD12 fails on its own: a read keeps its confirmed bytes, because
     // transfer complete put them in memory.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     __Plan(0, 100, CC | TC);
     __Plan(1, 50, SDHCI_INT_COMMAND_TIMEOUT);
     assert(__Submit(&request) == OS_EOK);
@@ -1189,7 +1230,7 @@ __TestExplicitStop(void)
 
     // The same for a write confirms nothing: the card may not have stored it.
     __Setup();
-    request = __Data(25, SdDataWrite, 4, SdStopCmd12);
+    request = __Data(25, SDDataWrite, 4, SDStopCmd12);
     __Plan(0, 100, CC | TC);
     __Plan(1, 50, CC | SDHCI_INT_COMMAND_CRC);
     assert(__Submit(&request) == OS_EOK);
@@ -1200,7 +1241,7 @@ __TestExplicitStop(void)
 
     // A data error: the hardware sent no CMD12, so the engine does.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     __Plan(0, 100, CC);
     __Plan(0, 400, SDHCI_INT_DATA_CRC);
     __PlanResponse(1, 0x00000B00U, 0, 0, 0);
@@ -1267,17 +1308,17 @@ __TestErrorMapping(void)
         { SDHCI_INT_DATA_END_BIT, true, OS_EDEVFAULT, SD_TRANSPORT_DATA_END_BIT },
         { SDHCI_INT_ADMA, true, OS_EDEVFAULT, SD_TRANSPORT_DMA }
     };
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    i;
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         __Setup();
         if (cases[i].Data) {
-            request = __Data(17, SdDataRead, 1, SdStopNone);
+            request = __Data(17, SDDataRead, 1, SDStopNone);
             __Plan(0, 100, CC);
             __Plan(0, 300, cases[i].Bits);
         } else {
-            request = __Command(13, 0, SdResponseR1);
+            request = __Command(13, 0, SDResponseR1);
             __Plan(0, 100, cases[i].Bits);
         }
         assert(__Submit(&request) == OS_EOK);
@@ -1289,7 +1330,7 @@ __TestErrorMapping(void)
 
     // An ADMA error logs the state and the table entry at the ADMA address.
     __Setup();
-    request = __Data(18, SdDataRead, 2, SdStopCmd12);
+    request = __Data(18, SDDataRead, 2, SDStopCmd12);
     g_segments[0] = (struct DMASegment) { BUFFER_ADDRESS, BLOCK_SIZE };
     g_segments[1] = (struct DMASegment) { BUFFER_ADDRESS + 0x10000, BLOCK_SIZE };
     request.Data.SegmentCount = 2;
@@ -1313,8 +1354,8 @@ __TestErrorMapping(void)
     // 64-bit ADMA address outside the table. Each line must fit in the
     // system log.
     __SetupWith(__DefaultCapabilities() | SDHCI_CAPS_64BIT_V3);
-    assert(g_controller.Dma.Format == SdhciAdmaFormat64);
-    request = __Data(25, SdDataWrite, 2048, SdStopCmd12);
+    assert(g_controller.Dma.Format == SDHCIAdmaFormat64);
+    request = __Data(25, SDDataWrite, 2048, SDStopCmd12);
     request.Argument = 0xFFFFFFFFU;
     __Plan(0, 100, CC);
     __AddPoke(g_nowUs + 300, SDHCI_ADMA_ERROR_STATUS, 1, SDHCI_ADMA_ERROR_STATE_FETCH);
@@ -1335,7 +1376,7 @@ __TestErrorMapping(void)
 static void
 __TestRateLimit(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    i;
     const char* first;
 
@@ -1344,7 +1385,7 @@ __TestRateLimit(void)
     // count after the repeat limit.
     __Setup();
     for (i = 0; i <= SDHCI_ERROR_LOG_REPEAT_LIMIT; i++) {
-        request = __Command(8, 0x1AA, SdResponseR7);
+        request = __Command(8, 0x1AA, SDResponseR7);
         memset(g_plans, 0, sizeof(g_plans));
         g_commandCount = 0;
         __Plan(0, 100, SDHCI_INT_COMMAND_CRC);
@@ -1360,7 +1401,7 @@ __TestRateLimit(void)
     assert(strstr(first + 1, "CMD8 (argument") == NULL);
 
     // A different error ends the run and reports what was left out.
-    request = __Command(55, 0, SdResponseR1);
+    request = __Command(55, 0, SDResponseR1);
     memset(g_plans, 0, sizeof(g_plans));
     g_commandCount = 0;
     g_completions = 0;
@@ -1376,7 +1417,7 @@ __TestRateLimit(void)
 // ERROR lines it logged. A failure record is two ERROR lines.
 static uint32_t
 __ErrorLinesOf(
-    _In_ SdRequest_t* request,
+    _In_ SDRequest_t* request,
     _In_ uint32_t     bits)
 {
     uint32_t before = g_logLevelLines[OSSYSLOGLEVEL_ERROR];
@@ -1384,7 +1425,7 @@ __ErrorLinesOf(
     memset(g_plans, 0, sizeof(g_plans));
     g_commandCount = 0;
     g_completions = 0;
-    if (request->Direction != SdDataNone) {
+    if (request->Direction != SDDataNone) {
         __Plan(0, 100, CC);
         __Plan(0, 300, bits);
     } else {
@@ -1398,7 +1439,7 @@ __ErrorLinesOf(
 static void
 __TestNoAnswerTraced(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    i;
 
     // An empty slot without a card detect line is probed with CMD8 and CMD55
@@ -1407,7 +1448,7 @@ __TestNoAnswerTraced(void)
     // repeat count, so the next real error is logged with its own record.
     __Setup();
     for (i = 0; i < 4; i++) {
-        request = (i % 2) == 0 ? __Command(8, 0x1AA, SdResponseR7) : __Command(55, 0, SdResponseR1);
+        request = (i % 2) == 0 ? __Command(8, 0x1AA, SDResponseR7) : __Command(55, 0, SDResponseR1);
         assert(__ErrorLinesOf(&request, SDHCI_INT_COMMAND_TIMEOUT) == 0);
         __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_COMMAND_TIMEOUT);
         assert(g_result.HardwareStopped);
@@ -1419,7 +1460,7 @@ __TestNoAnswerTraced(void)
 
     // A read whose command got no answer moved no data, so it is the same
     // silence. sectors.c logs the failed read with its sectors.
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     memset(g_plans, 0, sizeof(g_plans));
     g_commandCount = 0;
     g_completions = 0;
@@ -1430,17 +1471,17 @@ __TestNoAnswerTraced(void)
     assert(g_logLevelLines[OSSYSLOGLEVEL_ERROR] == 0);
 
     // A timeout together with a CRC error is a conflict on the CMD line.
-    request = __Command(8, 0x1AA, SdResponseR7);
+    request = __Command(8, 0x1AA, SDResponseR7);
     assert(__ErrorLinesOf(&request, SDHCI_INT_COMMAND_TIMEOUT | SDHCI_INT_COMMAND_CRC) == 2);
     __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_COMMAND_TIMEOUT | SD_TRANSPORT_COMMAND_CRC);
 
     // A data timeout is the card failing during the transfer.
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     assert(__ErrorLinesOf(&request, SDHCI_INT_DATA_TIMEOUT) == 2);
     __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT);
 
     // A software deadline is a lost interrupt, not a silent card.
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     memset(g_plans, 0, sizeof(g_plans));
     g_completions = 0;
     i = g_logLevelLines[OSSYSLOGLEVEL_ERROR];
@@ -1451,16 +1492,18 @@ __TestNoAnswerTraced(void)
     __Teardown();
 
     // No stop proof: the silence is no longer harmless, because the host
-    // may still run. The record is two ERROR lines, next to the reset's own.
+    // may still run. The record is two ERROR lines, next to the reset's own
+    // and the one line that says the controller has failed.
     __Setup();
     g_lineResetBusyReads = FOREVER;
-    request = __Command(8, 0x1AA, SdResponseR7);
-    assert(__ErrorLinesOf(&request, SDHCI_INT_COMMAND_TIMEOUT) == 3);
+    request = __Command(8, 0x1AA, SDResponseR7);
+    assert(__ErrorLinesOf(&request, SDHCI_INT_COMMAND_TIMEOUT) == 4);
+    assert(strstr(g_log, "SDHCI 7: controller failed: the line reset did not prove the DMA stop (") != NULL);
     __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_COMMAND_TIMEOUT);
-    assert(!g_result.HardwareStopped && g_controller.Failed);
+    assert(!g_result.HardwareStopped && SDHCIEventHostFailed(&g_controller));
     assert(strstr(g_log, "CMD8 (argument 0x000001aa, no data, 0 blocks) failed") != NULL);
     g_lineResetBusyReads = 1;
-    assert(SdhciControllerReset(&g_controller) == OS_EOK);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
     __Teardown();
     printf("SDHCI no answer traced passed\n");
 }
@@ -1468,7 +1511,7 @@ __TestNoAnswerTraced(void)
 static void
 __TestStopProof(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    mark;
     int         diagnostics;
     int         reset;
@@ -1477,7 +1520,7 @@ __TestStopProof(void)
     // The proof: diagnostics read before the reset, one write with both
     // reset bits, the bits clear, then the present state shows no transfer.
     __Setup();
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, 100, CC);
     __Plan(0, 300, SDHCI_INT_DATA_TIMEOUT);
     assert(__Submit(&request) == OS_EOK);
@@ -1491,24 +1534,24 @@ __TestStopProof(void)
     assert(__Find(EventRead, SDHCI_SOFTWARE_RESET, 0, (uint32_t)reset) > reset);
     assert(__Find(EventRead, SDHCI_SOFTWARE_RESET, 0, (uint32_t)reset) < presentAfter);
     __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT);
-    assert(g_result.HardwareStopped && !g_controller.Failed);
+    assert(g_result.HardwareStopped && !SDHCIEventHostFailed(&g_controller));
     __Teardown();
 
     // A reset bit that stays set proves nothing: the buffer stays with the
     // hardware and the controller fails until a full reset.
     __Setup();
     g_lineResetBusyReads = FOREVER;
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, 100, CC);
     __Plan(0, 300, SDHCI_INT_DATA_CRC);
     assert(__Submit(&request) == OS_EOK);
     __Run();
     __ExpectResult(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC);
-    assert(!g_result.HardwareStopped && g_controller.Failed);
+    assert(!g_result.HardwareStopped && SDHCIEventHostFailed(&g_controller));
     assert(g_liveBuffers == 2);
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&request, OS_EDEVFAULT);
-    assert(SdhciControllerReset(&g_controller) == OS_EOK && !g_controller.Failed);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK && !SDHCIEventHostFailed(&g_controller));
     g_lineResetBusyReads = 1;
     __Plan(1, 100, CC);
     g_completions = 0;
@@ -1520,14 +1563,14 @@ __TestStopProof(void)
     // A transfer still active after the reset proves nothing either.
     __Setup();
     g_transferStuck = true;
-    request = __Data(25, SdDataWrite, 4, SdStopCmd12);
+    request = __Data(25, SDDataWrite, 4, SDStopCmd12);
     __Plan(0, 100, CC);
     __AddPoke(g_nowUs + 300, SDHCI_PRESENT_STATE, 4, PRESENT_IDLE | SDHCI_PRESENT_WRITE_ACTIVE);
     __Plan(0, 300, SDHCI_INT_DATA_CRC);
     assert(__Submit(&request) == OS_EOK);
     __Run();
     __ExpectResult(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC);
-    assert(!g_result.HardwareStopped && g_controller.Failed);
+    assert(!g_result.HardwareStopped && SDHCIEventHostFailed(&g_controller));
     // No CMD12 goes to a failed host.
     assert(g_commandCount == 1);
     g_transferStuck = false;
@@ -1562,7 +1605,7 @@ __OnReadWithLateSave(
 static void
 __TestDeadlineHandlerRace(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    deadline;
 
     // A handler call acknowledged CC before the deadline and saves it in
@@ -1571,7 +1614,7 @@ __TestDeadlineHandlerRace(void)
     // time the handler saved its bits, with the late interrupt wording.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     deadline = g_commandTimes[0] + request.CommandTimeoutUs;
     __AddScript(deadline - 100, ScriptHandlerEnter, 0, 0, 0);
@@ -1591,7 +1634,7 @@ __TestDeadlineHandlerRace(void)
     // at once, and only the take after the read finds the bits.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     deadline = g_commandTimes[0] + request.CommandTimeoutUs;
     g_lateSaveBits = CC;
@@ -1610,7 +1653,7 @@ __TestDeadlineHandlerRace(void)
     // interrupt line is logged, not the lost interrupt one.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     deadline = g_commandTimes[0] + request.CommandTimeoutUs;
@@ -1631,7 +1674,7 @@ __TestDeadlineHandlerRace(void)
     // crossed it with a second QEMU on the same host.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     deadline = g_commandTimes[0] + request.CommandTimeoutUs;
@@ -1644,7 +1687,7 @@ __TestDeadlineHandlerRace(void)
     assert(g_completedAtUs < deadline + SDHCI_HANDLER_DRAIN_TIMEOUT_US);
     assert(strstr(g_log, "late interrupt for status 0x00000001 of CMD13") != NULL);
     assert(strstr(g_log, "did not return within") == NULL);
-    assert(!g_controller.Failed);
+    assert(!SDHCIEventHostFailed(&g_controller));
     __Teardown();
 
     // A handler call that never returns. The wait ends after its limit, the
@@ -1652,7 +1695,7 @@ __TestDeadlineHandlerRace(void)
     // the request fails the controller, as in __TestStaleStatus.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     deadline = g_commandTimes[0] + request.CommandTimeoutUs;
     __AddScript(deadline - 100, ScriptHandlerEnter, 0, 0, 0);
@@ -1661,7 +1704,7 @@ __TestDeadlineHandlerRace(void)
     assert(g_completedAtUs >= deadline + SDHCI_HANDLER_DRAIN_TIMEOUT_US);
     assert(strstr(g_log, "waiting for the fast interrupt handler at the deadline of CMD13 failed: ") != NULL);
     assert(strstr(g_log, "late interrupt") == NULL);
-    assert(g_controller.Failed);
+    assert(SDHCIEventHostFailed(&g_controller));
     atomic_store(&g_controller.Interrupt.Shared.Running, 0);
     __Teardown();
 
@@ -1672,7 +1715,7 @@ __TestDeadlineHandlerRace(void)
     // request, so that fence succeeds and the controller stays usable.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     deadline = g_commandTimes[0] + request.CommandTimeoutUs;
     __AddScript(deadline - 100, ScriptHandlerEnter, 0, 0, 0);
@@ -1686,7 +1729,7 @@ __TestDeadlineHandlerRace(void)
     assert(strstr(g_log, "SDHCI 7: waiting for the fast interrupt handler at the deadline of CMD13 failed: 7\n") != NULL);
     assert(strstr(g_log, "late interrupt") == NULL);
     assert(strstr(g_log, "did not return") == NULL);
-    assert(!g_controller.Failed);
+    assert(!SDHCIEventHostFailed(&g_controller));
     assert(atomic_load(&g_controller.Interrupt.Shared.Running) == 0);
     __ExpectLinesFit();
     __Teardown();
@@ -1696,15 +1739,19 @@ __TestDeadlineHandlerRace(void)
 static void
 __TestDeadlines(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    start;
+    uint32_t    mark;
+    uint32_t    presentReads;
+    int         diagnostics;
+    int         i;
 
     // Command deadline, counted from the command write. The register is read
     // directly once more before the deadline counts. No handler runs and no
     // bits are saved, so the wait for handlers returns at once: the request
     // ends exactly at its deadline.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     __Run();
     __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE);
@@ -1716,7 +1763,7 @@ __TestDeadlines(void)
 
     // Data deadline, counted from the response.
     __Setup();
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     __Run();
@@ -1728,7 +1775,7 @@ __TestDeadlines(void)
     // direct read at the deadline finds them, and the request succeeds.
     __Setup();
     g_deliverInterrupts = false;
-    request = __Data(17, SdDataRead, 1, SdStopNone);
+    request = __Data(17, SDDataRead, 1, SDStopNone);
     __Plan(0, 100, CC | TC);
     assert(__Submit(&request) == OS_EOK);
     start = g_nowUs;
@@ -1743,12 +1790,42 @@ __TestDeadlines(void)
     // deadline too, and nothing is written.
     __Setup();
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE | SDHCI_PRESENT_COMMAND_INHIBIT);
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     start = g_nowUs;
     __Run();
     __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE);
     assert(g_commandCount == 0 && g_completedAtUs == start + request.CommandTimeoutUs);
+    __Teardown();
+
+    // The engine's CMD12 whose busy wait never ends. Its deadline records a
+    // stop failure, which has no use for the busy line, so the present state
+    // is read only by the diagnostics before the line reset.
+    __Setup();
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
+    __Plan(0, 100, CC | TC);
+    __Plan(1, 50, CC);
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    g_nowUs += 100;
+    (void)__Step();
+    assert(g_commandCount == 2 && g_controller.Request.Command.IsStop);
+    g_nowUs += 50;
+    (void)__Step();
+    assert(g_controller.Request.Phase == SDHCIPhaseTransfer);
+    mark = g_eventCount;
+    __Run();
+    assert(g_completions == 1 && g_result.StopStatus == OS_ETIMEOUT);
+    assert((g_result.TransportErrors & SD_TRANSPORT_STOP) != 0);
+    diagnostics = __Find(EventRead, SDHCI_AUTO_CMD_STATUS, ANY_VALUE, mark);
+    assert(diagnostics > 0);
+    presentReads = 0;
+    for (i = (int)mark; i < diagnostics; i++) {
+        if (g_events[i].Kind == EventRead && g_events[i].Offset == SDHCI_PRESENT_STATE) {
+            presentReads++;
+        }
+    }
+    assert(presentReads == 1);
     __Teardown();
     printf("SDHCI deadlines passed\n");
 }
@@ -1760,16 +1837,16 @@ __TestDeadlines(void)
 static void
 __TestStopRequest(void)
 {
-    SdRequest_t request;
-    SdRequest_t other;
+    SDRequest_t request;
+    SDRequest_t other;
 
     // While waiting for the response.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
     assert(g_commandCount == 1 && g_completions == 0);
-    other = __Command(13, 0, SdResponseR1);
+    other = __Command(13, 0, SDResponseR1);
     assert(__Stop(&other) == OS_ENOENT);
     assert(__Stop(&request) == OS_EOK);
     assert(__Stop(&request) == OS_EOK);
@@ -1783,7 +1860,7 @@ __TestStopRequest(void)
     // Before the command was written: no CMD12, nothing sent at all.
     __Setup();
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE | SDHCI_PRESENT_DATA_INHIBIT);
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
     assert(__Stop(&request) == OS_EOK);
@@ -1794,14 +1871,14 @@ __TestStopRequest(void)
 
     // During the data phase: the engine sends CMD12 and completes once.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     __Plan(0, 100, CC);
     __Plan(1, 50, CC | TC);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
     g_nowUs += 100;
     (void)__Step();
-    assert(g_controller.Request.Phase == SdhciPhaseTransfer);
+    assert(g_controller.Request.Phase == SDHCIPhaseTransfer);
     assert(__Stop(&request) == OS_EOK);
     __Run();
     __ExpectResult(OS_ECANCELLED, 0);
@@ -1812,7 +1889,7 @@ __TestStopRequest(void)
     // Once only the CMD12 is left, the request is already stopping and
     // keeps its result.
     __Setup();
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     __Plan(0, 100, CC | TC);
     __Plan(1, 100, CC | TC);
     assert(__Submit(&request) == OS_EOK);
@@ -1835,27 +1912,27 @@ __TestStopRequest(void)
 // Stale status and the fast handler
 // ---------------------------------------------------------------------------
 
-static SdRequest_t g_next;
+static SDRequest_t g_next;
 
 static void
 __SubmitNext(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     (void)request;
     g_onComplete = NULL;
-    g_next = __Command(13, 0, SdResponseR1);
+    g_next = __Command(13, 0, SDResponseR1);
     assert(g_controller.Host.Operations->Submit(&g_controller.Host, &g_next) == OS_EOK);
 }
 
 static void
 __TestStaleStatus(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     // A duplicate command complete latched after the first request ended,
     // while signals were off. The next command must not take it.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     __Run();
@@ -1874,7 +1951,7 @@ __TestStaleStatus(void)
     // and saves its bits only after that request has completed. The next
     // request, submitted from Complete, must not be credited with them.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     __AddScript(g_nowUs + 100, ScriptHandlerEnter, 0, 0, 0);
     __AddScript(g_nowUs + 130, ScriptHandlerLeave, 0, 0, CC);
@@ -1890,13 +1967,13 @@ __TestStaleStatus(void)
 
     // A handler call that never returns fails the controller.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     __AddScript(g_nowUs + 100, ScriptHandlerEnter, 0, 0, 0);
     assert(__Submit(&request) == OS_EOK);
     __Run();
     __ExpectResult(OS_EOK, 0);
-    assert(g_controller.Failed);
+    assert(SDHCIEventHostFailed(&g_controller));
     assert(strstr(g_log, "did not return") != NULL);
     atomic_store(&g_controller.Interrupt.Shared.Running, 0);
     __Teardown();
@@ -1906,7 +1983,7 @@ __TestStaleStatus(void)
     // success, the fence logs the busy wait error, and the controller is
     // marked failed. No other busy wait runs in this request.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     __AddScript(g_nowUs + 100, ScriptHandlerEnter, 0, 0, 0);
     g_failNextStall = OS_EINTERRUPTED;
@@ -1918,7 +1995,7 @@ __TestStaleStatus(void)
     assert(g_failNextStall == OS_EOK);
     assert(strstr(g_log, "SDHCI 7: the busy wait for a fast interrupt handler to return failed: 7\n") != NULL);
     assert(strstr(g_log, "did not return") == NULL);
-    assert(g_controller.Failed);
+    assert(SDHCIEventHostFailed(&g_controller));
     __ExpectLinesFit();
     atomic_store(&g_controller.Interrupt.Shared.Running, 0);
     __Teardown();
@@ -1927,7 +2004,7 @@ __TestStaleStatus(void)
     // is never written, and the request fails as a register fault. The
     // handler returns during recovery, so the fence at the end succeeds.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     atomic_fetch_add(&g_controller.Interrupt.Shared.Running, 1);
     __AddScript(g_nowUs + SDHCI_REGISTER_POLL_US + 5, ScriptHandlerLeave, 0, 0, 0);
     g_onStall = __LatchDue;
@@ -1950,11 +2027,11 @@ __CheckSignalResult(
     _In_ oserr_t  signalResult,
     _In_ uint32_t expectedFailures)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     // One handled interrupt while the fake EventSignal returns signalResult.
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
     g_signalResult = signalResult;
@@ -1966,7 +2043,7 @@ __CheckSignalResult(
 
     // The deferred path takes and reports the count, and the request still
     // completes from the saved bits.
-    SdhciInterruptDeferred(&g_controller);
+    SDHCIInterruptDeferred(&g_controller);
     assert(atomic_load(&g_controller.Interrupt.Shared.Failures) == 0);
     (void)__Step();
     __ExpectResult(OS_EOK, 0);
@@ -1976,7 +2053,7 @@ __CheckSignalResult(
 static void
 __TestFastHandler(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint32_t    mark;
     uint32_t    i;
 
@@ -1994,7 +2071,7 @@ __TestFastHandler(void)
 
     // Signals on: one 32-bit write of exactly the enabled bits that were
     // seen, then the event. A bit outside the mask stays set.
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
     assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == (SDHCI_INT_HANDLED | CR));
@@ -2012,11 +2089,11 @@ __TestFastHandler(void)
     assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == CC);
     assert(atomic_load(&g_controller.Interrupt.Shared.Running) == 0);
 
-    // The deferred path hands the bits to the worker and wakes it.
+    // The deferred path wakes the worker and leaves the bits in Pending,
+    // where the worker takes them.
     g_controller.Worker.WakeRequested = false;
-    SdhciInterruptDeferred(&g_controller);
-    assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == 0);
-    assert(atomic_load(&g_controller.Interrupt.Deferred) == CC);
+    SDHCIInterruptDeferred(&g_controller);
+    assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == CC);
     assert(g_controller.Worker.WakeRequested);
     (void)__Step();
     __ExpectResult(OS_EOK, 0);
@@ -2044,6 +2121,122 @@ __TestFastHandler(void)
 }
 
 // ---------------------------------------------------------------------------
+// Saved status bits and a request object used again
+// ---------------------------------------------------------------------------
+
+static void
+__TestSavedBitsTakenOnce(void)
+{
+    SDRequest_t request;
+
+    // The deferred call leaves the saved bits where the fast handler put
+    // them. Each take empties them in one atomic step, so a bit is taken
+    // exactly once. Card bits stay for their own take.
+    __Setup();
+    atomic_store(&g_controller.Interrupt.Shared.Pending, CC | CR);
+    SDHCIInterruptDeferred(&g_controller);
+    assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == (CC | CR));
+    assert(SDHCIInterruptTake(&g_controller) == CC);
+    assert(SDHCIInterruptTake(&g_controller) == 0);
+    assert(SDHCIInterruptTakeCardBits(&g_controller) == CR);
+    assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == 0);
+    __Teardown();
+
+    // The deferred call runs before the worker step: the request completes
+    // once, and a second deferred call has nothing left to hand on.
+    __Setup();
+    g_deliverInterrupts = false;
+    request = __Command(13, 0, SDResponseR1);
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, CC);
+    assert(__CallFastHandler() == IRQSTATUS_HANDLED);
+    SDHCIInterruptDeferred(&g_controller);
+    (void)__Step();
+    __ExpectResult(OS_EOK, 0);
+    SDHCIInterruptDeferred(&g_controller);
+    assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == 0);
+    __Teardown();
+
+    // The deferred call runs only after the worker step has taken the bit,
+    // as when the event job is slow. The next request does not get it.
+    __Setup();
+    g_deliverInterrupts = false;
+    request = __Command(13, 0, SDResponseR1);
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, CC);
+    assert(__CallFastHandler() == IRQSTATUS_HANDLED);
+    (void)__Step();
+    __ExpectResult(OS_EOK, 0);
+    SDHCIInterruptDeferred(&g_controller);
+    g_completions = 0;
+    request = __Command(13, 0, SDResponseR1);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectResult(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE);
+    __Teardown();
+    printf("SDHCI saved bits taken once passed\n");
+}
+
+static void
+__ResubmitSameObject(
+    _In_ SDRequest_t* request)
+{
+    // Like the card layer's step runner: the next command of a sequence goes
+    // into the same request object, from inside Complete.
+    g_onComplete = NULL;
+    request->Opcode = 55;
+    assert(g_controller.Host.Operations->Submit(&g_controller.Host, request) == OS_EOK);
+}
+
+static void
+__TestResubmitFromComplete(void)
+{
+    SDRequest_t request;
+    SDHCIWake_t wake;
+
+    // The step that completes the request ends with the same object accepted
+    // again. Its command is written in a step of its own, which is due at
+    // once.
+    __Setup();
+    request = __Command(13, 0, SDResponseR1);
+    __Plan(0, 100, CC);
+    __Plan(1, 100, CC);
+    g_onComplete = __ResubmitSameObject;
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    assert(g_commandCount == 1);
+    g_nowUs += 100;
+    wake = __Step();
+    assert(g_completions == 1 && g_controller.Request.Active == &request);
+    assert(g_commandCount == 1);
+    assert(wake.AtUs <= g_nowUs);
+    (void)__Step();
+    assert(g_commandCount == 2 && (__CommandOf(1) >> SDHCI_COMMAND_INDEX_SHIFT) == 55);
+    __Run();
+    assert(g_completions == 2 && g_result.Status == OS_EOK);
+    __Teardown();
+
+    // Both commands lose their interrupt, and the direct read at each
+    // deadline finds the status. The warning names each command, also the
+    // first one, whose object holds the second command by then.
+    __Setup();
+    g_deliverInterrupts = false;
+    request = __Command(13, 0, SDResponseR1);
+    __Plan(0, 100, CC);
+    __Plan(1, 100, CC);
+    g_onComplete = __ResubmitSameObject;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    assert(g_completions == 2 && g_result.Status == OS_EOK);
+    assert(strstr(g_log, "no interrupt for status 0x00000001 of CMD13, found it by reading the register") != NULL);
+    assert(strstr(g_log, "no interrupt for status 0x00000001 of CMD55, found it by reading the register") != NULL);
+    __Teardown();
+    printf("SDHCI request submitted again from Complete passed\n");
+}
+
+// ---------------------------------------------------------------------------
 // Polling
 // ---------------------------------------------------------------------------
 
@@ -2051,20 +2244,20 @@ static void
 __SetClock(
     _In_ uint32_t clockHz)
 {
-    SdBusSettings_t settings = __Settings(clockHz, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    SDBusSettings_t settings = __Settings(clockHz, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
     uint32_t        actual;
 
-    assert(SdhciControllerSetBus(&g_controller, &settings, &actual) == OS_EOK);
+    assert(SDHCIBusSet(&g_controller, &settings, &actual) == OS_EOK);
     assert(actual == clockHz);
 }
 
 static void
 __RunPolled(
-    _In_  SdRequest_t* request,
+    _In_  SDRequest_t* request,
     _Out_ bool*        stalls,
     _In_  uint32_t     maximum)
 {
-    SdhciWake_t wake;
+    SDHCIWake_t wake;
     uint32_t    count = 0;
 
     // Like __Run, but without interrupts and recording the wait kind.
@@ -2084,7 +2277,7 @@ __RunPolled(
 static void
 __TestPolling(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     bool        stalls[64];
     uint64_t    start;
     uint32_t    mark;
@@ -2097,8 +2290,8 @@ __TestPolling(void)
     __SetupWithoutCardDetect();
     g_delayLimitHz = 400000;
     __SetClock(400000);
-    assert(SdhciInterruptUsePolling(&g_controller));
-    request = __Command(13, 0, SdResponseR1);
+    assert(SDHCIInterruptNeedsPolling(&g_controller));
+    request = __Command(13, 0, SDResponseR1);
     request.CommandTimeoutUs = 10000;
     __Plan(0, 3500, CC);
     mark = g_eventCount;
@@ -2136,7 +2329,7 @@ __TestPolling(void)
 
     // The clock rises above 400 kHz: signals go on before the command.
     __SetClock(25000000);
-    assert(!SdhciInterruptUsePolling(&g_controller));
+    assert(!SDHCIInterruptNeedsPolling(&g_controller));
     g_completions = 0;
     request.CommandTimeoutUs = 1000;
     __Plan(3, 100, CC);
@@ -2157,7 +2350,7 @@ __TestPolling(void)
     }
 
     // Before a clock change, SetBus switches signals off first.
-    assert(SdhciInterruptArm(&g_controller) == OS_EOK);
+    assert(SDHCIInterruptArm(&g_controller) == OS_EOK);
     mark = g_eventCount;
     __SetClock(400000);
     assert(g_events[__Find(EventWrite, SDHCI_INTERRUPT_SIGNAL, ANY_VALUE, mark)].Value == 0);
@@ -2180,7 +2373,7 @@ __TestPolling(void)
 
 static void
 __WorkRecord(
-    _In_ SdWork_t* work)
+    _In_ SDWork_t* work)
 {
     struct TestWork* item = (struct TestWork*)work;
 
@@ -2193,7 +2386,7 @@ __WorkRecord(
 
 static void
 __WorkAgain(
-    _In_ SdWork_t* work)
+    _In_ SDWork_t* work)
 {
     struct TestWork* item = (struct TestWork*)work;
 
@@ -2204,24 +2397,24 @@ __WorkAgain(
     }
 }
 
-static SdRequest_t g_workRequest;
+static SDRequest_t g_workRequest;
 static uint32_t    g_markInWork;
 
 static void
 __WorkSubmit(
-    _In_ SdWork_t* work)
+    _In_ SDWork_t* work)
 {
     // The request of this step has already completed.
     __WorkRecord(work);
     assert(g_completions == 1);
-    g_workRequest = __Command(13, 0, SdResponseR1);
+    g_workRequest = __Command(13, 0, SDResponseR1);
     assert(g_controller.Host.Operations->Submit(&g_controller.Host, &g_workRequest) == OS_EOK);
     g_markInWork = g_eventCount;
 }
 
 static void
 __CompleteRecord(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     (void)request;
     __Note('R');
@@ -2231,7 +2424,7 @@ static void
 __InitWork(
     _Out_ struct TestWork* item,
     _In_  char             name,
-    _In_  SdWorkFn         function)
+    _In_  SDWorkFn         function)
 {
     memset(item, 0, sizeof(*item));
     item->Work.Function = function;
@@ -2250,10 +2443,10 @@ static void
 __TestScheduledWork(void)
 {
     struct TestWork a, b, c, d, s, t;
-    SdWork_t        empty;
-    SdRequest_t     request;
+    SDWork_t        empty;
+    SDRequest_t     request;
     uint64_t        start;
-    SdhciWake_t     wake;
+    SDHCIWake_t     wake;
 
     // Due order, and arrival order among equal due times.
     __Setup();
@@ -2307,7 +2500,7 @@ __TestScheduledWork(void)
     // touched again in that step.
     g_orderLength = 0;
     memset(g_order, 0, sizeof(g_order));
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     g_plans[g_commandCount].ReplyCount = 0;
     __Plan(g_commandCount, 100, CC);
     assert(__Submit(&request) == OS_EOK);
@@ -2333,9 +2526,9 @@ static void
 __StopOnUntimedWait(
     _In_ bool timed)
 {
-    // Another job calls SdhciWorkerStop while the loop waits without a time.
+    // Another job calls SDHCIWorkerStop while the loop waits without a time.
     if (!timed) {
-        g_controller.Worker.StopRequested = true;
+        g_controller.Worker.State = SDHCIWorkerStopping;
     }
 }
 
@@ -2343,13 +2536,13 @@ static void
 __TestWorkerLoop(void)
 {
     struct TestWork a, b, c;
-    SdRequest_t     request;
+    SDRequest_t     request;
     uint64_t        start;
 
     __Setup();
-    assert(SdhciWorkerStart(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStart(&g_controller) == OS_EOK);
     assert(g_jobEntry != NULL && g_jobArgument == &g_controller);
-    assert(SdhciWorkerStart(&g_controller) == OS_EBUSY);
+    assert(SDHCIWorkerStart(&g_controller) == OS_EBUSY);
 
     // The loop runs both items, sleeping until the second is due, then ends
     // once the stop request arrives.
@@ -2361,13 +2554,13 @@ __TestWorkerLoop(void)
     g_onConditionWait = __StopOnUntimedWait;
     g_jobEntry(g_jobArgument, NULL);
     assert(strcmp(g_order, "AB") == 0 && g_nowUs == start + 500);
-    assert(SdhciWorkerStop(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
     assert(g_joins == 1 && g_controller.Worker.Job == UUID_INVALID);
-    assert(SdhciWorkerStop(&g_controller) == OS_EOK && g_joins == 1);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK && g_joins == 1);
 
     // When the UTC clock cannot be read, the worker skips that one wait and
     // logs it. The next pass waits as normal, so the item still runs on time.
-    assert(SdhciWorkerStart(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStart(&g_controller) == OS_EOK);
     g_orderLength = 0;
     memset(g_order, 0, sizeof(g_order));
     __InitWork(&b, 'B', __WorkRecord);
@@ -2379,22 +2572,22 @@ __TestWorkerLoop(void)
     assert(strcmp(g_order, "B") == 0 && g_nowUs == start + 500);
     assert(g_timedWaits == 1 && !g_failNextDeadline);
     assert(strstr(g_log, "reading the UTC clock for the worker wait failed") != NULL);
-    assert(SdhciWorkerStop(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
 
     // A stop with a request accepted waits for its completion, and a work
     // item left over is removed without running.
-    assert(SdhciWorkerStart(&g_controller) == OS_EOK);
-    request = __Command(13, 0, SdResponseR1);
+    assert(SDHCIWorkerStart(&g_controller) == OS_EOK);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     __InitWork(&c, 'C', __WorkRecord);
     assert(__Schedule(&c, 1000000) == OS_EOK);
-    g_controller.Worker.StopRequested = true;
+    g_controller.Worker.State = SDHCIWorkerStopping;
     g_jobEntry(g_jobArgument, NULL);
     __ExpectResult(OS_EOK, 0);
     assert(c.Runs == 0 && !c.Work.HostScheduled && g_controller.Worker.Work == NULL);
     assert(strstr(g_log, "1 work items that did not run") != NULL);
-    assert(SdhciWorkerStop(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
     __Teardown();
     printf("SDHCI worker loop passed\n");
 }
@@ -2406,17 +2599,17 @@ __TestWorkerLoop(void)
 static void
 __TestBusyController(void)
 {
-    SdRequest_t     request;
-    SdBusSettings_t settings;
+    SDRequest_t     request;
+    SDBusSettings_t settings;
     uint32_t        clockHz;
     uint32_t        mark;
     int             reset;
 
     __Setup();
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     mark = g_eventCount;
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __Settings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
     assert(g_controller.Host.Operations->Reset(&g_controller.Host) == OS_EBUSY);
     assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EBUSY);
     assert(__WritesSince(mark) == 0);
@@ -2443,16 +2636,18 @@ static void
 __TestInterruptSetup(void)
 {
     enum InterruptCall call;
-    SdRequest_t        request;
+    SDRequest_t        request;
     int                memory;
     int                enable;
     int                enableWrite;
+    int                start;
     int                quiesce;
     int                destroy;
 
-    // Order: reserve, describe, then the status bits, then delivery.
+    // Order: reserve, describe, then the status bits, then delivery, all of
+    // it inside SDHCIControllerStart and before DeviceStart.
     __PrepareOnly(__DefaultCapabilities());
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
+    assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
     memory = -1;
     for (call = InterruptCallInitialize; call <= InterruptCallMemory; call++) {
         assert(__FindInterruptCall(call) > memory);
@@ -2462,41 +2657,49 @@ __TestInterruptSetup(void)
     enableWrite = __Find(EventWrite, SDHCI_INTERRUPT_ENABLE, SDHCI_INT_HANDLED, 0);
     assert(enableWrite > memory && enable > enableWrite);
     assert(__Find(EventWrite, SDHCI_INTERRUPT_STATUS, SDHCI_INT_HANDLED, (uint32_t)enableWrite) < enable);
-    assert(g_handlerResources.Handler == SdhciFastInterrupt);
+    assert(g_handlerResources.Handler == SDHCIFastInterrupt);
     assert(g_handlerResources.HandleResource == EVENT_DESCRIPTOR);
     assert(g_handlerResources.IoResources[0] == &g_controller.Registers);
     assert(g_handlerResources.MemoryResources[0].Address == (uintptr_t)&g_controller.Interrupt.Shared);
-    assert(g_handlerResources.MemoryResources[0].Length == sizeof(SdhciInterruptShared_t));
-    assert(g_controller.Interrupts.StatusEnable == (SDHCI_INT_HANDLED | CR));
-    assert(g_controller.Interrupts.SignalEnable == CR);
+    assert(g_handlerResources.MemoryResources[0].Length == sizeof(SDHCIInterruptShared_t));
+    assert(g_controller.Interrupt.Masks.StatusEnable == (SDHCI_INT_HANDLED | CR));
+    assert(g_controller.Interrupt.Masks.SignalEnable == CR);
     assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == (SDHCI_INT_HANDLED | CR));
     assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == CR);
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
+    start = __Find(EventStart, 0, ANY_VALUE, 0);
+    assert(start > enable);
+    assert(SDHCIInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
 
     // Teardown: the quiesce reset, then the interrupt, then the DMA memory.
-    assert(SdhciControllerStart(&g_controller) == OS_EOK);
     __Teardown();
     quiesce = __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, (uint32_t)enable);
     destroy = __FindInterruptCall(InterruptCallDestroy);
     assert(quiesce > enable && destroy > quiesce);
     assert(__Find(EventDmaFree, 0, ANY_VALUE, 0) > destroy);
 
-    // Not between prepare and start.
+    // Not before prepare, and not a second time after the start, which has
+    // registered it already.
+    __Reset();
+    memset(&g_controller, 0, sizeof(g_controller));
+    assert(SDHCIInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
     __PrepareOnly(__DefaultCapabilities());
-    assert(SdhciControllerStart(&g_controller) == OS_EOK);
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
+    assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
+    assert(SDHCIInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EINVALPARAMS);
     __Teardown();
-    assert(g_interruptDestroys == 0);
+    assert(g_interruptDestroys == 1);
 
-    // Each failing step stops the setup, leaves the request engine closed,
-    // and teardown still releases the object.
+    // Each failing step stops the setup before DeviceStart, leaves the
+    // request engine closed, and teardown still releases the object.
     for (call = InterruptCallAllocate; call <= InterruptCallEnable; call++) {
         __PrepareOnly(__DefaultCapabilities());
         g_failInterruptCall = call;
-        assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EDEVFAULT);
-        assert(!g_controller.Interrupt.Enabled);
-        request = __Command(13, 0, SdResponseR1);
+        assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EDEVFAULT);
+        assert(__Find(EventStart, 0, ANY_VALUE, 0) < 0);
+        assert(strstr(g_log, "setting up the interrupt failed") != NULL);
+        assert(g_controller.Interrupt.State == SDHCIInterruptNotSetUp);
+        request = __Command(13, 0, SDResponseR1);
         __ExpectRejected(&request, OS_EINVALPARAMS);
+        assert(strstr(g_log, "SDHCI 7: CMD13 refused, the controller is not set up") != NULL);
         g_failInterruptCall = InterruptCallNone;
         __Teardown();
         assert(g_interruptDestroys == 1);
@@ -2504,9 +2707,9 @@ __TestInterruptSetup(void)
 
     // A failed destroy keeps the DMA memory for a retry.
     __PrepareOnly(__DefaultCapabilities());
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
+    assert(SDHCIInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
     g_failInterruptCall = InterruptCallDestroy;
-    assert(SdhciControllerDestroy(&g_controller) == OS_EDEVFAULT);
+    assert(SDHCIControllerDestroy(&g_controller) == OS_EDEVFAULT);
     assert(g_liveBuffers == 2 && (g_controller.Stages & SDHCI_STAGE_INTERRUPT) != 0);
     g_failInterruptCall = InterruptCallNone;
     __Teardown();
@@ -2522,21 +2725,21 @@ __TestInterruptSetup(void)
 // card.
 #define PRESENT_EMPTY (PRESENT_IDLE & ~SDHCI_PRESENT_CARD_INSERTED)
 
-static enum SdHostEvent g_hostEvents[MAX_HOST_EVENTS];
+static enum SDHostEvent g_hostEvents[MAX_HOST_EVENTS];
 static uint64_t         g_hostEventTimes[MAX_HOST_EVENTS];
 static uint32_t         g_hostEventCount;
 // Set while a host operation the test calls, or the engine's debounce work
 // function, is on the stack.
 static bool             g_inOperation;
 static bool             g_inWork;
-static SdWorkFn         g_debounceStep;
+static SDWorkFn         g_debounceStep;
 // Arms the one-time card removals of the fence and reset cases.
 static bool             g_removalArmed;
 
 static void
 __OnHostEvent(
-    _In_ struct SdHost*   host,
-    _In_ enum SdHostEvent event,
+    _In_ struct SDHost*   host,
+    _In_ enum SDHostEvent event,
     _In_ void*            context)
 {
     // Each event is its own worker step: never inside Submit, another host
@@ -2549,12 +2752,12 @@ __OnHostEvent(
     g_hostEvents[g_hostEventCount] = event;
     g_hostEventTimes[g_hostEventCount] = g_nowUs;
     g_hostEventCount++;
-    __Note(event == SdHostEventCardInserted ? 'I' : event == SdHostEventCardRemoved ? 'X' : 'F');
+    __Note(event == SDHostEventCardInserted ? 'I' : event == SDHostEventCardRemoved ? 'X' : 'F');
 }
 
 static void
 __WrappedDebounceStep(
-    _In_ SdWork_t* work)
+    _In_ SDWork_t* work)
 {
     g_inWork = true;
     g_debounceStep(work);
@@ -2563,7 +2766,7 @@ __WrappedDebounceStep(
 
 static oserr_t
 __SetHandler(
-    _In_ SdHostEventFn handler)
+    _In_ SDHostEventFn handler)
 {
     oserr_t status;
 
@@ -2586,11 +2789,11 @@ __HostReset(void)
 
 static void
 __SetupEventsWith(
-    _In_ uint32_t slotFlags,
+    _In_ uint32_t boardFlags,
     _In_ uint32_t presentState)
 {
     // The slot state is in place before the interrupt setup reads it.
-    __PrepareWith(__DefaultCapabilities(), slotFlags);
+    __PrepareWith(__DefaultCapabilities(), boardFlags);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, presentState);
     __StartPrepared();
     g_hostEventCount = 0;
@@ -2606,7 +2809,7 @@ static void
 __SetupEvents(
     _In_ uint32_t presentState)
 {
-    __SetupEventsWith(SLOT_FLAGS_ALL, presentState);
+    __SetupEventsWith(BOARD_FLAGS_ALL, presentState);
 }
 
 static void
@@ -2624,7 +2827,7 @@ static void
 __RunUntil(
     _In_ uint64_t untilUs)
 {
-    SdhciWake_t wake;
+    SDHCIWake_t wake;
     uint64_t    next;
     uint32_t    steps = 0;
 
@@ -2656,7 +2859,7 @@ __RunUntil(
 static void
 __ExpectEvent(
     _In_ uint32_t         index,
-    _In_ enum SdHostEvent event,
+    _In_ enum SDHostEvent event,
     _In_ uint64_t         atUs)
 {
     assert(g_hostEventCount > index);
@@ -2670,26 +2873,26 @@ __ExpectWatch(
 {
     // No bit means a debounce runs. A bit follows from WatchPresent.
     if (bits == 0) {
-        assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing);
+        assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing);
     } else {
-        assert(g_controller.CardDetect.State == SdhciCardDetectWatching);
+        assert(g_controller.CardDetect.State == SDHCICardDetectWatching);
         assert(g_controller.CardDetect.WatchPresent == (bits == CR));
     }
     assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == (SDHCI_INT_HANDLED | bits));
     assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == bits);
-    assert(g_controller.Interrupts.StatusEnable == (SDHCI_INT_HANDLED | bits));
-    assert(g_controller.Interrupts.SignalEnable == bits);
+    assert(g_controller.Interrupt.Masks.StatusEnable == (SDHCI_INT_HANDLED | bits));
+    assert(g_controller.Interrupt.Masks.SignalEnable == bits);
 }
 
 static void
 __TestCardDetectIdle(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    start;
 
     // A present card: only the removal is watched, in both enable registers.
     __SetupEvents(PRESENT_IDLE);
-    assert(g_controller.CardDetect.State == SdhciCardDetectWatching && g_controller.CardDetect.Present);
+    assert(g_controller.CardDetect.State == SDHCICardDetectWatching && g_controller.CardDetect.Present);
     __ExpectWatch(CR);
 
     // Removal: card detect interrupts go off for the debounce, Submit refuses
@@ -2698,14 +2901,14 @@ __TestCardDetectIdle(void)
     __CardAt(start, false);
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_US - 1);
     assert(g_hostEventCount == 0);
-    assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing && g_controller.CardDetect.RemovalSeen);
+    assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing && g_controller.CardDetect.RemovalSeen);
     __ExpectWatch(0);
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&request, OS_ENOENT);
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 1);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
-    assert(g_controller.CardDetect.State != SdhciCardDetectDebouncing);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
+    assert(g_controller.CardDetect.State != SDHCICardDetectDebouncing);
     __ExpectWatch(CI);
 
     // Insertion: the card is in the slot, but requests wait until the card
@@ -2717,7 +2920,7 @@ __TestCardDetectIdle(void)
     __ExpectRejected(&request, OS_ENOENT);
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 2);
-    __ExpectEvent(1, SdHostEventCardInserted, start + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(1, SDHostEventCardInserted, start + SDHCI_CARD_DEBOUNCE_US);
     __ExpectWatch(CR);
 
     // Requests run again, and nothing else is reported.
@@ -2749,7 +2952,7 @@ __TestCardDetectDebounce(void)
     assert(g_hostEventCount == 0);
     __RunUntil(start + 120000 + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 1);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + 120000 + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + 120000 + SDHCI_CARD_DEBOUNCE_US);
     __RunUntil(g_nowUs + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 1);
     __Teardown();
@@ -2766,8 +2969,8 @@ __TestCardDetectDebounce(void)
     assert(g_hostEventCount == 0);
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 2);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
-    __ExpectEvent(1, SdHostEventCardInserted, start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
+    __ExpectEvent(1, SDHostEventCardInserted, start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(strstr(g_log, "not stable after") != NULL);
     __ExpectWatch(CR);
     __Teardown();
@@ -2777,7 +2980,7 @@ __TestCardDetectDebounce(void)
 static void
 __TestCardDetectPairs(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    start;
     uint32_t    state;
 
@@ -2788,12 +2991,12 @@ __TestCardDetectPairs(void)
     __CardAt(start, false);
     __AddPoke(start + 50000, SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
     __RunUntil(start + 60000);
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&request, OS_ENOENT);
     __RunUntil(start + 50000 + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 2);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + 50000 + SDHCI_CARD_DEBOUNCE_US);
-    __ExpectEvent(1, SdHostEventCardInserted, start + 50000 + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + 50000 + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(1, SDHostEventCardInserted, start + 50000 + SDHCI_CARD_DEBOUNCE_US);
     __Teardown();
 
     // The same pair while the worker is busy: the handler saves the removal,
@@ -2802,14 +3005,14 @@ __TestCardDetectPairs(void)
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_EMPTY);
     __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, CR);
     assert(__CallFastHandler() == IRQSTATUS_HANDLED);
-    SdhciInterruptDeferred(&g_controller);
+    SDHCIInterruptDeferred(&g_controller);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
     g_nowUs += 5000;
     start = g_nowUs;
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 2);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
-    __ExpectEvent(1, SdHostEventCardInserted, start + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(1, SDHostEventCardInserted, start + SDHCI_CARD_DEBOUNCE_US);
     __Teardown();
 
     // Far apart: two separate debounces.
@@ -2819,8 +3022,8 @@ __TestCardDetectPairs(void)
     __CardAt(start + 1000000, true);
     __RunUntil(start + 1000000 + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 2);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
-    __ExpectEvent(1, SdHostEventCardInserted, start + 1000000 + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(1, SDHostEventCardInserted, start + 1000000 + SDHCI_CARD_DEBOUNCE_US);
     __Teardown();
 
     // No event when the settled state equals the known one. An empty slot
@@ -2841,10 +3044,10 @@ __TestCardDetectPairs(void)
     start = g_nowUs + 1000;
     __CardAt(start, true);
     __RunUntil(start + 10000);
-    assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing);
+    assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing);
     assert(__SetHandler(__OnHostEvent) == OS_EOK);
     assert(g_controller.Host.Operations->GetCardState(&g_controller.Host, &state) == OS_EOK);
-    assert(state == SD_CARD_STATE_PRESENT);
+    assert(state == SD_SLOT_SWITCH_CARD_PRESENT);
     __RunUntil(start + 2 * SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 0);
     __ExpectWatch(CR);
@@ -2870,7 +3073,7 @@ __ExpectRemovedOnce(
     assert(g_hostEventCount == 0);
     __RunUntil(removedAtUs + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 1);
-    __ExpectEvent(0, SdHostEventCardRemoved, removedAtUs + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, removedAtUs + SDHCI_CARD_DEBOUNCE_US);
     assert(strcmp(g_order, "RX") == 0);
     __RunUntil(g_nowUs + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 1 && g_completions == 1);
@@ -2879,14 +3082,14 @@ __ExpectRemovedOnce(
 static void
 __TestCardRemovedDuringRequest(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    removedAt;
     uint32_t    mark;
 
     // During a command: the response never comes.
     __SetupEvents(PRESENT_IDLE);
     g_onComplete = __CompleteRecord;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
     assert(g_commandCount == 1);
@@ -2905,7 +3108,7 @@ __TestCardRemovedDuringRequest(void)
     // are reset once.
     __SetupEvents(PRESENT_IDLE);
     g_onComplete = __CompleteRecord;
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     (void)__Step();
@@ -2922,7 +3125,7 @@ __TestCardRemovedDuringRequest(void)
     // During the engine's CMD12: the data has arrived, the stop fails.
     __SetupEvents(PRESENT_IDLE);
     g_onComplete = __CompleteRecord;
-    request = __Data(18, SdDataRead, 4, SdStopCmd12);
+    request = __Data(18, SDDataRead, 4, SDStopCmd12);
     __Plan(0, 100, CC);
     __Plan(0, 300, TC);
     assert(__Submit(&request) == OS_EOK);
@@ -2955,7 +3158,7 @@ __OnWriteRemoveInFence(
         __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_EMPTY);
         __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, __LoadRegister(SDHCI_INTERRUPT_STATUS, 4) | CR);
         assert(__CallFastHandler() == IRQSTATUS_HANDLED);
-        SdhciInterruptDeferred(&g_controller);
+        SDHCIInterruptDeferred(&g_controller);
     }
 }
 
@@ -2980,7 +3183,7 @@ __OnReadRemoveInReset(
 static void
 __TestCardChangeInFenceAndReset(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    start;
 
     // During the fence that ends a request: the request completes as it
@@ -2989,17 +3192,17 @@ __TestCardChangeInFenceAndReset(void)
     g_onComplete = __CompleteRecord;
     g_onWrite = __OnWriteRemoveInFence;
     g_removalArmed = true;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     __RunUntil(g_nowUs + 1000);
     assert(!g_removalArmed);
     __ExpectResult(OS_EOK, 0);
     start = g_completedAtUs;
-    assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing && g_controller.CardDetect.StartUs == start);
+    assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing && g_controller.CardDetect.StartUs == start);
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 1);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
     __RunUntil(g_nowUs + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 1 && strcmp(g_order, "RX") == 0);
     __Teardown();
@@ -3011,12 +3214,12 @@ __TestCardChangeInFenceAndReset(void)
     g_removalArmed = true;
     assert(__HostReset() == OS_EOK);
     assert(!g_removalArmed);
-    assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing);
+    assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing);
     __ExpectWatch(0);
     start = g_controller.CardDetect.StartUs;
     __RunUntil(start + SDHCI_CARD_DEBOUNCE_US);
     assert(g_hostEventCount == 1);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
     __RunUntil(g_nowUs + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 1);
     __ExpectWatch(CI);
@@ -3026,32 +3229,32 @@ __TestCardChangeInFenceAndReset(void)
 
 static void
 __ResetInComplete(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     (void)request;
     __Note('R');
     g_resetBusyReads = FOREVER;
-    assert(SdhciControllerReset(&g_controller) == OS_ETIMEOUT);
+    assert(SDHCIBusReset(&g_controller) == OS_ETIMEOUT);
     assert(g_hostEventCount == 0);
 }
 
 static void
 __TestFailedEvent(void)
 {
-    SdBusSettings_t settings;
-    SdRequest_t     request;
+    SDBusSettings_t settings;
+    SDRequest_t     request;
     uint32_t        clockHz;
 
     // A reset that does not finish: one event, delivered after the call.
     __SetupEvents(PRESENT_IDLE);
     g_resetBusyReads = FOREVER;
     assert(__HostReset() == OS_ETIMEOUT);
-    assert(g_controller.Failed && g_hostEventCount == 0);
+    assert(SDHCIEventHostFailed(&g_controller) && g_hostEventCount == 0);
     __RunUntil(g_nowUs);
-    assert(g_hostEventCount == 1 && g_hostEvents[0] == SdHostEventFailed);
-    request = __Command(13, 0, SdResponseR1);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventFailed);
+    request = __Command(13, 0, SDResponseR1);
     __ExpectRejected(&request, OS_EDEVFAULT);
-    settings = __Settings(400000, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn);
+    settings = __Settings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
     assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EDEVFAULT);
 
     // The same failure again sends nothing new.
@@ -3062,11 +3265,11 @@ __TestFailedEvent(void)
     // A successful reset makes the host usable, and a new failure is
     // reported again.
     g_resetBusyReads = 3;
-    assert(__HostReset() == OS_EOK && !g_controller.Failed);
+    assert(__HostReset() == OS_EOK && !SDHCIEventHostFailed(&g_controller));
     g_resetBusyReads = FOREVER;
     assert(__HostReset() == OS_ETIMEOUT);
     __RunUntil(g_nowUs);
-    assert(g_hostEventCount == 2 && g_hostEvents[1] == SdHostEventFailed);
+    assert(g_hostEventCount == 2 && g_hostEvents[1] == SDHostEventFailed);
     g_resetBusyReads = 3;
     assert(__HostReset() == OS_EOK);
     __Teardown();
@@ -3075,21 +3278,21 @@ __TestFailedEvent(void)
     __SetupEvents(PRESENT_IDLE);
     g_onComplete = __CompleteRecord;
     g_lineResetBusyReads = FOREVER;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     assert(__Submit(&request) == OS_EOK);
     __RunUntil(g_nowUs + 2000);
     assert(g_completions == 1 && !g_result.HardwareStopped);
-    assert(g_hostEventCount == 1 && g_hostEvents[0] == SdHostEventFailed);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventFailed);
     assert(strcmp(g_order, "RF") == 0);
     g_lineResetBusyReads = 0;
-    assert(__HostReset() == OS_EOK && !g_controller.Failed);
+    assert(__HostReset() == OS_EOK && !SDHCIEventHostFailed(&g_controller));
     __Teardown();
 
     // A reset that fails inside Complete: the event waits until Complete
     // has returned.
     __SetupEvents(PRESENT_IDLE);
     g_onComplete = __ResetInComplete;
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     __Plan(0, 100, CC);
     assert(__Submit(&request) == OS_EOK);
     __RunUntil(g_nowUs + 1000);
@@ -3100,10 +3303,10 @@ __TestFailedEvent(void)
 
     // A host without card detect still reports failures, and never a card
     // change.
-    __SetupEventsWith(SLOT_FLAGS_ALL & ~SDHCI_SLOT_CARD_DETECT, PRESENT_IDLE);
-    assert(g_controller.CardDetect.State == SdhciCardDetectOff);
-    assert(g_controller.Interrupts.StatusEnable == SDHCI_INT_HANDLED);
-    assert(g_controller.Interrupts.SignalEnable == 0);
+    __SetupEventsWith(BOARD_FLAGS_ALL & ~SDHCI_BOARD_CARD_DETECT, PRESENT_IDLE);
+    assert(g_controller.CardDetect.State == SDHCICardDetectOff);
+    assert(g_controller.Interrupt.Masks.StatusEnable == SDHCI_INT_HANDLED);
+    assert(g_controller.Interrupt.Masks.SignalEnable == 0);
     assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == 0);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_EMPTY);
     __RunUntil(g_nowUs + SDHCI_CARD_DEBOUNCE_LIMIT_US);
@@ -3111,7 +3314,7 @@ __TestFailedEvent(void)
     g_resetBusyReads = FOREVER;
     assert(__HostReset() == OS_ETIMEOUT);
     __RunUntil(g_nowUs);
-    assert(g_hostEventCount == 1 && g_hostEvents[0] == SdHostEventFailed);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventFailed);
     g_resetBusyReads = 3;
     assert(__HostReset() == OS_EOK);
     __Teardown();
@@ -3141,10 +3344,10 @@ __TestCardDetectHandlerAndTeardown(void)
     assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == CR);
 
     // A request does not take the card bit, the fence does not drop it.
-    assert(SdhciInterruptTake(&g_controller) == 0);
-    assert(SdhciInterruptFence(&g_controller) == OS_EOK);
+    assert(SDHCIInterruptTake(&g_controller) == 0);
+    assert(SDHCIInterruptFence(&g_controller) == OS_EOK);
     assert(atomic_load(&g_controller.Interrupt.Shared.Pending) == CR);
-    assert(SdhciInterruptTakeCardBits(&g_controller) == CR);
+    assert(SDHCIInterruptTakeCardBits(&g_controller) == CR);
 
     // A foreign interrupt on the shared line: nothing enabled is set, so the
     // handler reads twice and writes nothing.
@@ -3162,13 +3365,13 @@ __TestCardDetectHandlerAndTeardown(void)
     start = g_nowUs + 1000;
     __CardAt(start, false);
     __RunUntil(start + 50000);
-    assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing && g_controller.CardDetect.Work.HostScheduled);
-    assert(SdhciWorkerStart(&g_controller) == OS_EOK);
-    g_controller.Worker.StopRequested = true;
+    assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing && g_controller.CardDetect.Work.HostScheduled);
+    assert(SDHCIWorkerStart(&g_controller) == OS_EOK);
+    g_controller.Worker.State = SDHCIWorkerStopping;
     g_jobEntry(g_jobArgument, NULL);
-    assert(SdhciWorkerStop(&g_controller) == OS_EOK);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
     assert(g_controller.Events.Handler == NULL && g_controller.Events.Count == 0);
-    assert(g_controller.CardDetect.State == SdhciCardDetectOff && !g_controller.CardDetect.Work.HostScheduled);
+    assert(g_controller.CardDetect.State == SDHCICardDetectOff && !g_controller.CardDetect.Work.HostScheduled);
     assert(g_controller.Worker.Work == NULL);
     assert(strstr(g_log, "work items that did not run") == NULL);
     assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == SDHCI_INT_HANDLED);
@@ -3181,7 +3384,7 @@ __TestCardDetectHandlerAndTeardown(void)
     // Card detect and a write delay are refused together.
     __PrepareOnly(__DefaultCapabilities());
     g_delayLimitHz = 400000;
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_ENOTSUPPORTED);
+    assert(SDHCIInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_ENOTSUPPORTED);
     assert(strstr(g_log, "write delay") != NULL);
     g_delayLimitHz = 0;
     __Teardown();
@@ -3191,7 +3394,7 @@ __TestCardDetectHandlerAndTeardown(void)
 static void
 __TestRemovalAtDebounceLimit(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
     uint64_t    start;
     uint32_t    i;
 
@@ -3206,10 +3409,10 @@ __TestRemovalAtDebounceLimit(void)
         __AddPoke(start + i * 100000ULL, SDHCI_PRESENT_STATE, 4, (i & 1U) != 0 ? PRESENT_EMPTY : PRESENT_IDLE);
     }
     __RunUntil(start + 900000);
-    assert(g_controller.CardDetect.State == SdhciCardDetectDebouncing);
+    assert(g_controller.CardDetect.State == SDHCICardDetectDebouncing);
     assert(__SetHandler(__OnHostEvent) == OS_EOK);
     assert(g_controller.CardDetect.Present);
-    request = __Command(13, 0, SdResponseR1);
+    request = __Command(13, 0, SDResponseR1);
     request.CommandTimeoutUs = 500000;
     assert(__Submit(&request) == OS_EOK);
 
@@ -3223,13 +3426,97 @@ __TestRemovalAtDebounceLimit(void)
     assert(g_result.HardwareStopped);
     assert(g_completedAtUs == start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 1);
-    __ExpectEvent(0, SdHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(strcmp(g_order, "RX") == 0);
     __ExpectWatch(CI);
     __RunUntil(g_nowUs + 2 * SDHCI_CARD_DEBOUNCE_LIMIT_US);
     assert(g_hostEventCount == 1 && g_completions == 1);
     __Teardown();
     printf("SDHCI removal at the debounce limit passed\n");
+}
+
+static bool g_failCardWatch;
+
+static oserr_t
+__Write32FailingCardWatch(
+    _In_ SDHCIController_t* controller,
+    _In_ uint32_t           offset,
+    _In_ uint32_t           value)
+{
+    // The signal enable write that starts watching for an insertion fails
+    // once.
+    if (g_failCardWatch && offset == SDHCI_INTERRUPT_SIGNAL && value == CI) {
+        g_failCardWatch = false;
+        return OS_EDEVFAULT;
+    }
+    return SDHCIStandardWrite32(controller, offset, value);
+}
+
+static void
+__TestCardDetectFailure(void)
+{
+    SDRequest_t request;
+    uint64_t    start;
+
+    // The debounce cannot be scheduled after a removal. Card detect fails,
+    // the removal it has seen is reported at once, and requests stay
+    // refused because the card layer now knows no card.
+    __SetupEvents(PRESENT_IDLE);
+    g_controller.CardDetect.Work.Function = NULL;
+    start = g_nowUs + 1000;
+    __CardAt(start, false);
+    __RunUntil(start);
+    assert(g_controller.CardDetect.State == SDHCICardDetectFailed);
+    assert(strstr(g_log, "scheduling the card detect debounce failed, card changes are no longer followed") != NULL);
+    assert(g_hostEventCount == 1);
+    __ExpectEvent(0, SDHostEventCardRemoved, start);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == 0);
+    assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == SDHCI_INT_HANDLED);
+    request = __Command(13, 0, SDResponseR1);
+    __ExpectRejected(&request, OS_ENOENT);
+
+    // A card that comes back is not seen. The card layer can read the state
+    // itself by setting its handler again, and then requests run.
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    __RunUntil(g_nowUs + SDHCI_CARD_DEBOUNCE_LIMIT_US);
+    assert(g_hostEventCount == 1);
+    __ExpectRejected(&request, OS_ENOENT);
+    assert(__SetHandler(__OnHostEvent) == OS_EOK);
+    __Plan(0, 100, CC);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectResult(OS_EOK, 0);
+
+    // A removal bit that still arrives is reported at once as well.
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_EMPTY);
+    atomic_fetch_or(&g_controller.Interrupt.Shared.Pending, CR);
+    start = g_nowUs;
+    __RunUntil(start);
+    assert(g_hostEventCount == 2);
+    __ExpectEvent(1, SDHostEventCardRemoved, start);
+    __Teardown();
+
+    // The watch for the next insertion cannot be enabled after a removal.
+    // The removal is reported, the state says that card detect has failed,
+    // and an inserted card is not seen.
+    __SetupEvents(PRESENT_IDLE);
+    g_variant.Write32 = __Write32FailingCardWatch;
+    g_failCardWatch = true;
+    start = g_nowUs + 1000;
+    __CardAt(start, false);
+    __RunUntil(start + SDHCI_CARD_DEBOUNCE_US);
+    assert(!g_failCardWatch);
+    assert(g_hostEventCount == 1);
+    __ExpectEvent(0, SDHostEventCardRemoved, start + SDHCI_CARD_DEBOUNCE_US);
+    assert(g_controller.CardDetect.State == SDHCICardDetectFailed);
+    assert(strstr(g_log, "enabling the card detect interrupt failed, card changes are no longer followed") != NULL);
+    assert(strstr(g_log, "card detect stopped") == NULL);
+    __CardAt(g_nowUs + 1000, true);
+    __RunUntil(g_nowUs + 2 * SDHCI_CARD_DEBOUNCE_LIMIT_US);
+    assert(g_hostEventCount == 1);
+    __ExpectRejected(&request, OS_ENOENT);
+    __Teardown();
+    printf("SDHCI card detect failure passed\n");
 }
 
 static void
@@ -3289,7 +3576,7 @@ __TestCardBitChange(void)
     __SetupEvents(PRESENT_IDLE);
     __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, CR);
     mark = g_eventCount;
-    assert(SdhciInterruptSetCardBits(&g_controller, 0, &latched) == OS_EOK);
+    assert(SDHCIInterruptSetCardBits(&g_controller, 0, &latched) == OS_EOK);
     assert(latched == CR);
     assert(__LoadRegister(SDHCI_INTERRUPT_STATUS, 4) == 0);
     __ExpectCardBitAccesses(mark, 0, CR);
@@ -3298,13 +3585,650 @@ __TestCardBitChange(void)
     // second read.
     g_onWrite = __LatchInsertionOnEnable;
     mark = g_eventCount;
-    assert(SdhciInterruptSetCardBits(&g_controller, CI, &latched) == OS_EOK);
+    assert(SDHCIInterruptSetCardBits(&g_controller, CI, &latched) == OS_EOK);
     assert(latched == CI);
     assert(__LoadRegister(SDHCI_INTERRUPT_STATUS, 4) == 0);
     __ExpectCardBitAccesses(mark, CI, CI);
     g_onWrite = __OnWrite;
     __Teardown();
     printf("SDHCI card bit change passed\n");
+}
+
+// ---------------------------------------------------------------------------
+// Tuning
+// ---------------------------------------------------------------------------
+
+// Host control 2 at HS200 on a slot at 1.8 V, before tuning.
+#define HS200_CONTROL2 (SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_SDR104)
+#define TUNING_BITS    (SDHCI_HOST_CONTROL2_EXEC_TUNING | SDHCI_HOST_CONTROL2_TUNED_CLOCK)
+// CMD21 with an R1 response and data present, and the transfer mode of one
+// read without DMA, as the engine writes them in one 32-bit word.
+#define TUNING_COMMAND ((21U << SDHCI_COMMAND_INDEX_SHIFT) | SDHCI_COMMAND_RESPONSE_48 | \
+                        SDHCI_COMMAND_CRC_CHECK | SDHCI_COMMAND_INDEX_CHECK | SDHCI_COMMAND_DATA_PRESENT)
+#define TUNING_WORD    ((TUNING_COMMAND << SDHCI_COMMAND_WORD_SHIFT) | SDHCI_TRANSFER_READ)
+// The time the card layer gives the whole tuning: 40 blocks of 50 ms.
+#define TUNING_TIME_US 2000000U
+
+static oserr_t
+__SignalAt180(
+    _In_  SDHCIController_t* controller,
+    _Out_ enum SDBusSignal*  signalOut)
+{
+    (void)controller;
+    *signalOut = SDBusSignal180;
+    return OS_EOK;
+}
+
+// A host that tunes: version 3.00 with SDR104, a board that allows HS200
+// and a slot at 1.8 V. The bus runs at HS200 and 200 MHz on four lines.
+// boardFlags says which PCI slot flags the test slot keeps.
+static void
+__SetupTuningWith(
+    _In_ uint32_t boardFlags)
+{
+    SDBusSettings_t settings = {
+        .ClockHz = 200000000U,
+        .Width = SDBusWidth4,
+        .Timing = SDBusTimingMmcHs200,
+        .Power = SDBusPowerOn,
+        .Device = SDBusDeviceMmc,
+        .Signal = SDBusSignal180
+    };
+    uint32_t        clockHz;
+
+    __DefaultHost();
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, SDHCI_CAPS1_SDR104);
+    __ResetTest();
+    g_variant.WriteDelayUs = __TestWriteDelayUs;
+    g_boardFlags = boardFlags | SDHCI_BOARD_MMC_HS200;
+    g_board.DescribeBoard = __DescribeTestBoard;
+    g_board.SelectSignalVoltage = __SignalAt180;
+    __Prepare(&g_controller);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    __StartPrepared();
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
+    assert(clockHz == 200000000U);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+}
+
+static void
+__SetupTuning(void)
+{
+    __SetupTuningWith(BOARD_FLAGS_ALL);
+}
+
+// The tuning request of host.h: CMD21, R1, one block, no buffer, no stop.
+static SDRequest_t
+__Tuning(
+    _In_ uint32_t blockSize)
+{
+    SDRequest_t request = __Command(21, 0, SDResponseR1);
+
+    request.Direction = SDDataTuning;
+    request.BlockSize = blockSize;
+    request.BlockCount = 1;
+    request.DataTimeoutUs = TUNING_TIME_US;
+    return request;
+}
+
+// Exactly the writes from event start up to event end, in this order.
+static void
+__ExpectWritesBetween(
+    _In_ uint32_t                    start,
+    _In_ uint32_t                    end,
+    _In_ const struct ExpectedWrite* expected,
+    _In_ uint32_t                    count)
+{
+    uint32_t found = 0;
+    uint32_t i;
+
+    for (i = start; i < end; i++) {
+        if (g_events[i].Kind != EventWrite) {
+            continue;
+        }
+        assert(found < count);
+        assert(g_events[i].Offset == expected[found].Offset);
+        assert(g_events[i].Width == expected[found].Width);
+        assert(g_events[i].Value == expected[found].Value);
+        found++;
+    }
+    assert(found == count);
+}
+
+// Event index of the nth write of the tuning command word from start on.
+static uint32_t
+__TuningWriteEvent(
+    _In_ uint32_t start,
+    _In_ uint32_t number)
+{
+    int index = (int)start - 1;
+    uint32_t i;
+
+    for (i = 0; i <= number; i++) {
+        index = __Find(EventWrite, SDHCI_TRANSFER_MODE_COMMAND, TUNING_WORD, (uint32_t)index + 1);
+        assert(index >= 0);
+    }
+    return (uint32_t)index;
+}
+
+// A successful tuning with interrupts: the register writes of every round,
+// then the end of tuning. start is the event count before Submit.
+static void
+__ExpectTuningWrites(
+    _In_ uint32_t start,
+    _In_ uint32_t rounds,
+    _In_ uint32_t blockSize)
+{
+    const SDHCIInterruptMasks_t* masks = &g_controller.Interrupt.Masks;
+    uint32_t                     blockWord = blockSize | (1U << SDHCI_BLOCK_COUNT_WORD_SHIFT);
+    uint32_t                     previous;
+    uint32_t                     current;
+    uint32_t                     round;
+
+    // Begin: Execute Tuning, both enables limited to Buffer Read Ready.
+    // Then the first command: the fence clears the tuning bit, the arm sets
+    // its signal, then block size, argument, and the command with data
+    // present and a read without DMA. No ADMA address, no timeout control.
+    {
+        const struct ExpectedWrite expected[] = {
+            { SDHCI_HOST_CONTROL2, 2, HS200_CONTROL2 | SDHCI_HOST_CONTROL2_EXEC_TUNING },
+            { SDHCI_INTERRUPT_SIGNAL, 4, 0 },
+            { SDHCI_INTERRUPT_ENABLE, 4, BRR },
+            { SDHCI_INTERRUPT_STATUS, 4, BRR },
+            { SDHCI_INTERRUPT_SIGNAL, 4, BRR },
+            { SDHCI_BLOCK_SIZE_COUNT, 4, blockWord },
+            { SDHCI_ARGUMENT, 4, 0 },
+            { SDHCI_TRANSFER_MODE_COMMAND, 4, TUNING_WORD }
+        };
+        current = __TuningWriteEvent(start, 0);
+        __ExpectWritesBetween(start, current + 1, expected, 8);
+    }
+
+    // Every further round: the fence switches the armed bit off and clears
+    // it, then the same writes as the first command.
+    for (round = 1; round < rounds; round++) {
+        const struct ExpectedWrite expected[] = {
+            { SDHCI_INTERRUPT_SIGNAL, 4, 0 },
+            { SDHCI_INTERRUPT_STATUS, 4, BRR },
+            { SDHCI_INTERRUPT_SIGNAL, 4, BRR },
+            { SDHCI_BLOCK_SIZE_COUNT, 4, blockWord },
+            { SDHCI_ARGUMENT, 4, 0 },
+            { SDHCI_TRANSFER_MODE_COMMAND, 4, TUNING_WORD }
+        };
+        previous = current;
+        current = __TuningWriteEvent(start, round);
+        __ExpectWritesBetween(previous + 1, current + 1, expected, 6);
+    }
+
+    // The end: the normal enables come back, then the fence of Finish. Host
+    // control 2 is not written, Sampling Clock Select stays.
+    {
+        const struct ExpectedWrite expected[] = {
+            { SDHCI_INTERRUPT_SIGNAL, 4, masks->SignalEnable },
+            { SDHCI_INTERRUPT_ENABLE, 4, masks->StatusEnable },
+            { SDHCI_INTERRUPT_STATUS, 4, SDHCI_INT_HANDLED }
+        };
+        __ExpectWritesBetween(current + 1, g_completedEvent, expected, 3);
+    }
+}
+
+// The host after a tuning: the normal enables, and the request bits off.
+static void
+__ExpectTuningEnded(void)
+{
+    assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == g_controller.Interrupt.Masks.StatusEnable);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == g_controller.Interrupt.Masks.SignalEnable);
+    assert(g_controller.Interrupt.Mode == SDHCIInterruptModeRequests);
+    assert(g_controller.Interrupt.State == SDHCIInterruptDisarmed);
+    assert(g_controller.Request.Tuning.State == SDHCITuningIdle);
+}
+
+// The fields every tuning result has: no response, no card errors, no bytes.
+static void
+__ExpectTuningResult(
+    _In_ oserr_t  status,
+    _In_ uint32_t transportErrors)
+{
+    __ExpectResult(status, transportErrors);
+    assert(g_result.Response[0] == 0 && g_result.Response[1] == 0);
+    assert(g_result.Response[2] == 0 && g_result.Response[3] == 0);
+    assert(g_result.CardErrors == 0 && g_result.ConfirmedBytes == 0);
+    assert(g_result.HardwareStopped);
+}
+
+static void
+__RunTuningOnce(
+    _In_ uint32_t rounds,
+    _In_ uint32_t blockSize)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    __SetupTuning();
+    g_tuningCommandsToEnd = rounds;
+    request = __Tuning(blockSize);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    assert(g_tuningCount == rounds && g_commandCount == 0);
+    __ExpectTuningWrites(start, rounds, blockSize);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == (HS200_CONTROL2 | SDHCI_HOST_CONTROL2_TUNED_CLOCK));
+    assert(__Find(EventWrite, SDHCI_ADMA_ADDRESS, ANY_VALUE, start) < 0);
+    assert(__Find(EventWrite, SDHCI_TIMEOUT_CONTROL, ANY_VALUE, start) < 0);
+    assert(__Find(EventWrite, SDHCI_SOFTWARE_RESET, ANY_VALUE, start) < 0);
+    __ExpectTuningEnded();
+    __Teardown();
+}
+
+static void
+__TestTuningSuccess(void)
+{
+    SDRequest_t request;
+
+    // One block, five blocks, and the most the procedure sends. The block
+    // size is what the card layer asks for: 128 bytes on eight lines and 64
+    // on four.
+    __RunTuningOnce(1, 128);
+    __RunTuningOnce(5, 64);
+    __RunTuningOnce(SDHCI_TUNING_COMMAND_LIMIT, 128);
+    assert(strstr(g_log, "SDHCI 7: tuned after 40 tuning blocks") != NULL);
+
+    // A tuning command waits for the CMD line only, as in Linux. A host that
+    // shows the DAT lines busy between tuning blocks still tunes.
+    __SetupTuning();
+    g_tuningCommandsToEnd = 2;
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE | SDHCI_PRESENT_DATA_INHIBIT);
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    assert(g_tuningCount == 2);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    __Teardown();
+    printf("SDHCI tuning success passed\n");
+}
+
+static void
+__TestTuningNoSamplingPoint(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    // The host ends tuning without Sampling Clock Select. The last block has
+    // arrived, so there is no line reset and no CMD12.
+    __SetupTuning();
+    g_tuningCommandsToEnd = 3;
+    g_tuningFindsPoint = false;
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EDEVFAULT, 0);
+    assert(g_tuningCount == 3 && g_commandCount == 0);
+    assert(__Find(EventWrite, SDHCI_SOFTWARE_RESET, ANY_VALUE, start) < 0);
+    assert((__LoadRegister(SDHCI_HOST_CONTROL2, 2) & TUNING_BITS) == 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    assert(strstr(g_log, "tuning found no sampling point after 3 tuning blocks (host control 2 0x000b)") != NULL);
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // Execute Tuning never clears: the engine stops after 40 commands and
+    // clears both bits itself.
+    __SetupTuning();
+    g_tuningCommandsToEnd = FOREVER;
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EDEVFAULT, 0);
+    assert(g_tuningCount == SDHCI_TUNING_COMMAND_LIMIT && g_commandCount == 0);
+    assert(__Find(EventWrite, SDHCI_SOFTWARE_RESET, ANY_VALUE, start) < 0);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, HS200_CONTROL2, __TuningWriteEvent(start, 39)) >= 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    assert(strstr(g_log, "tuning did not end within 40 tuning blocks (host control 2 0x004b)") != NULL);
+    __ExpectTuningEnded();
+    __Teardown();
+    printf("SDHCI tuning without a sampling point passed\n");
+}
+
+static void
+__TestTuningTimeout(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+    int         clear;
+    int         lineReset;
+    int         enables;
+    int         stop;
+
+    // The third block never arrives. After 50 ms: the tuning bits are
+    // cleared and the enables restored, then the line reset, then CMD12
+    // because the card may still be sending.
+    __SetupTuning();
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockMissingAt = 3;
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT);
+    assert(g_result.StopStatus == OS_EOK);
+    assert(g_tuningCount == 3 && g_commandCount == 1);
+    assert(((__CommandOf(0) & SDHCI_COMMAND_INDEX_MASK) >> SDHCI_COMMAND_INDEX_SHIFT) == SDHCI_STOP_OPCODE);
+    assert(g_commandTimes[0] >= g_tuningTimes[2] + SDHCI_TUNING_BLOCK_TIMEOUT_US);
+    clear = __Find(EventWrite, SDHCI_HOST_CONTROL2, HS200_CONTROL2, start);
+    enables = __Find(EventWrite, SDHCI_INTERRUPT_ENABLE, g_controller.Interrupt.Masks.StatusEnable, start);
+    lineReset = __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_COMMAND | SDHCI_RESET_DATA, start);
+    stop = __Find(EventWrite, SDHCI_TRANSFER_MODE_COMMAND, g_commandWords[0], start);
+    assert(clear >= 0 && enables > clear && lineReset > enables && stop > lineReset);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    assert(strstr(g_log, "CMD21 (argument 0x00000000, tuning, 1 blocks) failed") != NULL);
+    assert(strstr(g_log, "host control 2 0x004b, 2 tuning blocks") != NULL);
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // DataTimeoutUs runs out before the block wait: a software deadline,
+    // at the time the card layer gave.
+    __SetupTuning();
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockMissingAt = 1;
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    request = __Tuning(64);
+    request.DataTimeoutUs = 30000;
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE);
+    assert(g_tuningCount == 1 && g_commandCount == 1);
+    assert(g_commandTimes[0] >= g_tuningTimes[0] + 30000 && g_commandTimes[0] < g_tuningTimes[0] + 31000);
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // Blocks that come slowly use up DataTimeoutUs during the rounds.
+    __SetupTuning();
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockDelayUs = 10000;
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    request = __Tuning(64);
+    request.DataTimeoutUs = 35000;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE);
+    assert(g_tuningCount == 4 && g_commandCount == 1);
+    __ExpectTuningEnded();
+    __Teardown();
+    printf("SDHCI tuning timeouts passed\n");
+}
+
+static void
+__ExpectTuningRefused(
+    _In_ SDRequest_t* request,
+    _In_ const char*  reason)
+{
+    char line[160];
+
+    __ExpectRejected(request, OS_EINVALPARAMS);
+    snprintf(line, sizeof(line), "CMD21 refused: %s", reason);
+    assert(strstr(g_log, line) != NULL);
+}
+
+static void
+__TestTuningRefused(void)
+{
+    SDRequest_t     request;
+    SDBusSettings_t settings;
+    uint32_t        clockHz;
+
+    __SetupTuning();
+    request = __Tuning(128); request.ResponseType = SDResponseR1b;
+    __ExpectTuningRefused(&request, "tuning request without an R1 response");
+    request = __Tuning(128); request.BlockCount = 2;
+    __ExpectTuningRefused(&request, "tuning request with a block count other than 1");
+    request = __Tuning(0);
+    __ExpectTuningRefused(&request, "tuning block size outside the host limits");
+    request = __Tuning(1024);
+    __ExpectTuningRefused(&request, "tuning block size outside the host limits");
+    request = __Tuning(128); request.Data.Segments = g_segments; request.Data.SegmentCount = 1;
+    __ExpectTuningRefused(&request, "tuning request with a data buffer");
+    request = __Tuning(128); request.Data.Length = 128;
+    __ExpectTuningRefused(&request, "tuning request with a data buffer");
+    request = __Tuning(128); request.StopPolicy = SDStopAutoCmd12;
+    __ExpectTuningRefused(&request, "tuning request with a stop policy");
+    request = __Tuning(128); request.DataTimeoutUs = 0;
+    __ExpectTuningRefused(&request, "zero data timeout for a tuning request");
+
+    // The bus back at high speed: the host lists HS200, but does not run it.
+    settings = g_controller.Bus.Settings;
+    settings.Timing = SDBusTimingHighSpeed;
+    settings.ClockHz = 52000000U;
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
+    request = __Tuning(128);
+    __ExpectTuningRefused(&request, "tuning request, and the bus runs at a timing without tuning");
+    __Teardown();
+    printf("SDHCI tuning refusals passed\n");
+}
+
+static void
+__TestTuningPolled(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    // A write delay at 200 MHz makes the request polled. No signal enable
+    // write carries the tuning bit, and the status register is read.
+    __SetupTuningWith(BOARD_FLAGS_ALL & ~SDHCI_BOARD_CARD_DETECT);
+    g_delayLimitHz = 200000000U;
+    g_tuningCommandsToEnd = 5;
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    assert(g_controller.Request.Polled);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    assert(g_tuningCount == 5);
+    assert(__Find(EventWrite, SDHCI_INTERRUPT_SIGNAL, BRR, start) < 0);
+    assert(__Find(EventWrite, SDHCI_INTERRUPT_ENABLE, BRR, start) >= 0);
+    assert(g_signals == 0 && g_statusReadCount > 5);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == (HS200_CONTROL2 | SDHCI_HOST_CONTROL2_TUNED_CLOCK));
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // A polled block that never arrives times out the same way.
+    __SetupTuningWith(BOARD_FLAGS_ALL & ~SDHCI_BOARD_CARD_DETECT);
+    g_delayLimitHz = 200000000U;
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockMissingAt = 2;
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT);
+    assert(g_tuningCount == 2 && g_commandCount == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    __ExpectTuningEnded();
+    __Teardown();
+    printf("SDHCI polled tuning passed\n");
+}
+
+static void
+__TestTuningStop(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    // A stop while the first block is on its way: the tuning bits are
+    // cleared, the lines reset, and CMD12 ends the block the card may still
+    // send.
+    __SetupTuning();
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockDelayUs = 1000;
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    assert(g_tuningCount == 1 && g_controller.Request.Phase == SDHCIPhaseTuningBlock);
+    assert(__Stop(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ECANCELLED, 0);
+    assert(g_commandCount == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // A stop before the first command: the tuning never began, so host
+    // control 2 and the enables were never touched, and nothing is written
+    // to the card.
+    __SetupTuning();
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE | SDHCI_PRESENT_COMMAND_INHIBIT);
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    assert(__Stop(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ECANCELLED, 0);
+    assert(g_tuningCount == 0 && g_commandCount == 0);
+    assert(__CountWrites(SDHCI_HOST_CONTROL2, start) == 0 && __CountWrites(SDHCI_INTERRUPT_ENABLE, start) == 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    __ExpectTuningEnded();
+    __Teardown();
+    printf("SDHCI tuning stop passed\n");
+}
+
+static void
+__SetupTuningEvents(void)
+{
+    __SetupTuning();
+    g_hostEventCount = 0;
+    g_inOperation = false;
+    g_inWork = false;
+    g_removalArmed = false;
+    g_debounceStep = g_controller.CardDetect.Work.Function;
+    g_controller.CardDetect.Work.Function = __WrappedDebounceStep;
+    assert(__SetHandler(__OnHostEvent) == OS_EOK);
+}
+
+static void
+__TestTuningCardRemoved(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    // The card leaves during tuning. The host latches no removal, as only
+    // the tuning bit is enabled, and the block never comes. The end of
+    // tuning reads the present state and finds the slot empty: the request
+    // ends as removed, without CMD12, and the event follows it.
+    __SetupTuningEvents();
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockMissingAt = 2;
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __CardAt(g_nowUs + 500, false);
+    __Run();
+    __ExpectTuningResult(OS_ENOENT, SD_TRANSPORT_CARD_REMOVED | SD_TRANSPORT_DATA_TIMEOUT);
+    assert(g_tuningCount == 2 && g_commandCount == 0 && g_result.StopStatus == OS_EOK);
+    assert(g_completedAtUs >= g_tuningTimes[1] + SDHCI_TUNING_BLOCK_TIMEOUT_US);
+    assert(__CountWrites(SDHCI_INTERRUPT_ENABLE, start) >= 2);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventCardRemoved);
+    assert(g_hostEventTimes[0] > g_completedAtUs);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+    assert(g_controller.Interrupt.Mode == SDHCIInterruptModeRequests);
+    assert(g_controller.Request.Tuning.State == SDHCITuningIdle);
+    __Teardown();
+
+    // The card leaves after the last block, and the tuning succeeds. The
+    // end finds the slot empty all the same: removed, not tuned.
+    __SetupTuningEvents();
+    g_tuningCommandsToEnd = 3;
+    g_tuningBlockDelayUs = 1000;
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    __CardAt(g_nowUs + 2500, false);
+    __Run();
+    __ExpectTuningResult(OS_ENOENT, SD_TRANSPORT_CARD_REMOVED);
+    assert(g_tuningCount == 3 && g_commandCount == 0);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventCardRemoved);
+    assert(g_hostEventTimes[0] > g_completedAtUs);
+    __Teardown();
+
+    // A removal latched just before tuning began is kept. The limit of the
+    // enables would make the host drop it, so it is saved for card detect,
+    // and the enables keep only the tuning bit until the end.
+    __SetupTuningEvents();
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockDelayUs = 1000;
+    g_deliverInterrupts = false;
+    request = __Tuning(128);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_EMPTY);
+    __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, CR);
+    __Run();
+    __ExpectTuningResult(OS_ENOENT, SD_TRANSPORT_CARD_REMOVED);
+    assert(g_tuningCount == 1 && g_commandCount == 0);
+    assert(__Find(EventWrite, SDHCI_INTERRUPT_STATUS, CR, start) >= 0);
+    // The limit and the restore, nothing in between: card detect changed
+    // its masks while tuning ran, without writing the enables.
+    assert(__CountWrites(SDHCI_INTERRUPT_ENABLE, start) - __CountWrites(SDHCI_INTERRUPT_ENABLE, g_completedEvent)
+        == 2);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventCardRemoved);
+    __Teardown();
+    printf("SDHCI card removed during tuning passed\n");
+}
+
+static void
+__TestRequestsAfterTuning(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    // A data read after a tuning runs as always, with the normal enables and
+    // Sampling Clock Select still set.
+    __SetupTuning();
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    g_completions = 0;
+    request = __Data(17, SDDataRead, 1, SDStopNone);
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectResult(OS_EOK, 0);
+    assert(g_result.ConfirmedBytes == BLOCK_SIZE);
+    assert(__ModeOf(0) == (SDHCI_TRANSFER_DMA | SDHCI_TRANSFER_READ));
+    assert(__Find(EventWrite, SDHCI_ADMA_ADDRESS, ANY_VALUE, start) >= 0);
+    assert(__Find(EventWrite, SDHCI_INTERRUPT_SIGNAL, SDHCI_INT_HANDLED | CR, start) >= 0);
+    assert(__CountWrites(SDHCI_HOST_CONTROL2, start) == 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == (HS200_CONTROL2 | SDHCI_HOST_CONTROL2_TUNED_CLOCK));
+
+    // A failed data read resets the CMD and DAT lines only. The sampling
+    // point stays tuned, so the card layer may try again at HS200.
+    g_completions = 0;
+    request = __Data(17, SDDataRead, 1, SDStopNone);
+    __Plan(1, 100, CC);
+    __Plan(1, 300, SDHCI_INT_DATA_CRC);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectResult(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC);
+    assert(__Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_COMMAND | SDHCI_RESET_DATA, start) >= 0);
+    assert(__CountWrites(SDHCI_HOST_CONTROL2, start) == 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == (HS200_CONTROL2 | SDHCI_HOST_CONTROL2_TUNED_CLOCK));
+    __Teardown();
+    printf("SDHCI requests after tuning passed\n");
 }
 
 int
@@ -3323,6 +4247,8 @@ main(void)
     __TestStopProof();
     __TestDeadlines();
     __TestDeadlineHandlerRace();
+    __TestSavedBitsTakenOnce();
+    __TestResubmitFromComplete();
     __TestStopRequest();
     __TestStaleStatus();
     __TestFastHandler();
@@ -3340,6 +4266,15 @@ main(void)
     __TestCardDetectHandlerAndTeardown();
     __TestRemovalAtDebounceLimit();
     __TestCardBitChange();
+    __TestCardDetectFailure();
+    __TestTuningSuccess();
+    __TestTuningNoSamplingPoint();
+    __TestTuningTimeout();
+    __TestTuningRefused();
+    __TestTuningPolled();
+    __TestTuningStop();
+    __TestTuningCardRemoved();
+    __TestRequestsAfterTuning();
     printf("SDHCI request tests passed\n");
     return 0;
 }

@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for the SD card layer. The real modules/storage/sd/sequence.c,
- * registers.c and card.c run against a scripted fake host:
+ * sd_registers.c and sd_setup.c run against a scripted fake host:
  *
  * - Submit records the request and returns. The test answers it later and
  *   calls Complete from outside Submit, as the host contract requires.
@@ -41,8 +41,9 @@
 #include <ddk/dma.h>
 #include <ddk/utils.h>
 #include "sd/card.h"
-#include "sd/commands.h"
-#include "sd/registers.h"
+#include "sd/sd_commands.h"
+#include "sd/sd_registers.h"
+#include "sd/sd_setup.h"
 #include "sd/sequence.h"
 
 #define MAX_EVENTS 1024
@@ -69,8 +70,11 @@
 // Logging.
 
 static int  g_errorLogs;
+static int  g_warningLogs;
 static int  g_traceLogs;
 static char g_lastError[256];
+// The first ERROR line since the counters were cleared.
+static char g_firstError[256];
 
 void
 OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
@@ -84,6 +88,11 @@ OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_errorLogs++;
         memcpy(g_lastError, text, sizeof(text));
+        if (g_errorLogs == 1) {
+            memcpy(g_firstError, text, sizeof(text));
+        }
+    } else if (level == OSSYSLOGLEVEL_WARNING) {
+        g_warningLogs++;
     } else if (level == OSSYSLOGLEVEL_TRACE) {
         g_traceLogs++;
     }
@@ -133,19 +142,19 @@ enum EventKind {
 
 struct Event {
     enum EventKind  Kind;
-    SdBusSettings_t Bus;
+    SDBusSettings_t Bus;
     uint32_t        DelayUs;
-    SdRequest_t     Request;
+    SDRequest_t     Request;
     // Copy of the first data segment, which may not outlive the request.
     uint64_t        SegmentAddress;
     uint64_t        SegmentLength;
 };
 
-static SdHost_t     g_host;
+static SDHost_t     g_host;
 static struct Event g_events[MAX_EVENTS];
 static int          g_eventCount;
-static SdRequest_t* g_pending;
-static SdWork_t*    g_scheduled;
+static SDRequest_t* g_pending;
+static SDWork_t*    g_scheduled;
 static uint64_t     g_dueUs;
 static uint64_t     g_nowUs;
 static uint32_t     g_baseClockHz;
@@ -155,9 +164,19 @@ static oserr_t      g_submitFailStatus;
 static int          g_setBusCount;
 static int          g_setBusFailAt;
 static oserr_t      g_setBusFailStatus;
+// SetBus call that succeeds but reports a stopped clock, against the host
+// contract. Zero for none.
+static int          g_setBusZeroClockAt;
 static oserr_t      g_scheduleStatus;
+// Answers of Stop and CancelWork other than OS_EOK. OS_ENOENT: the host does
+// not hold the request or the item, which it then drops. Any other error: the
+// host keeps them, and the completion or the work function still follows.
+static oserr_t      g_stopStatus;
+static oserr_t      g_cancelWorkStatus;
 static oserr_t      g_cardStateStatus;
 static uint32_t     g_cardState;
+// Signaling voltage every SetBus call must name. __ResetHost sets 3.3 V.
+static enum SDBusSignal g_expectedSignal;
 
 static struct Event*
 __Record(
@@ -174,8 +193,8 @@ __Record(
 
 static oserr_t
 __FakeSubmit(
-    _In_ struct SdHost*    host,
-    _In_ struct SdRequest* request)
+    _In_ struct SDHost*    host,
+    _In_ struct SDRequest* request)
 {
     struct Event* event;
 
@@ -185,10 +204,10 @@ __FakeSubmit(
     assert(g_pending == NULL);
     assert(request->Complete != NULL);
     assert(request->CommandTimeoutUs != 0);
-    if (request->Direction != SdDataNone || request->ResponseType == SdResponseR1b) {
+    if (request->Direction != SDDataNone || request->ResponseType == SDResponseR1b) {
         assert(request->DataTimeoutUs != 0);
     }
-    if (request->Direction != SdDataNone) {
+    if (request->Direction != SDDataNone) {
         assert(request->Data.SegmentCount == 1);
         assert(request->Data.Length == (uint64_t)request->BlockSize * request->BlockCount);
         assert(request->Data.Segments[0].Length == request->Data.Length);
@@ -211,8 +230,8 @@ __FakeSubmit(
 
 static oserr_t
 __FakeSetBus(
-    _In_  struct SdHost*         host,
-    _In_  const SdBusSettings_t* settings,
+    _In_  struct SDHost*         host,
+    _In_  const SDBusSettings_t* settings,
     _Out_ uint32_t*              clockHzOut)
 {
     struct Event* event;
@@ -221,15 +240,19 @@ __FakeSetBus(
     assert(host == &g_host);
     assert(g_pending == NULL);
     // Every bus change names the device kind, so a host can pick its pins
-    // for an SD card.
-    assert(settings->Device == SdBusDeviceSd);
+    // for an SD card, and the signaling voltage, also at power off.
+    assert(settings->Device == SDBusDeviceSd);
+    if (settings->Signal != g_expectedSignal) {
+        fprintf(stderr, "SetBus with signaling voltage %u, expected %u\n", settings->Signal, g_expectedSignal);
+    }
+    assert(settings->Signal == g_expectedSignal);
     event = __Record(EventBus);
     event->Bus = *settings;
     g_setBusCount++;
     if (g_setBusCount == g_setBusFailAt) {
         return g_setBusFailStatus;
     }
-    if (settings->ClockHz == 0) {
+    if (settings->ClockHz == 0 || g_setBusCount == g_setBusZeroClockAt) {
         *clockHzOut = 0;
         return OS_EOK;
     }
@@ -245,18 +268,21 @@ __FakeSetBus(
 
 static oserr_t
 __FakeStop(
-    _In_ struct SdHost*    host,
-    _In_ struct SdRequest* request)
+    _In_ struct SDHost*    host,
+    _In_ struct SDRequest* request)
 {
     assert(host == &g_host);
     assert(request == g_pending);
     __Record(EventStop);
-    return OS_EOK;
+    if (g_stopStatus == OS_ENOENT) {
+        g_pending = NULL;
+    }
+    return g_stopStatus;
 }
 
 static oserr_t
 __FakeReset(
-    _In_ struct SdHost* host)
+    _In_ struct SDHost* host)
 {
     (void)host;
     assert(!"the card layer must not reset the host");
@@ -265,7 +291,7 @@ __FakeReset(
 
 static oserr_t
 __FakeGetCardState(
-    _In_  struct SdHost* host,
+    _In_  struct SDHost* host,
     _Out_ uint32_t*      stateOut)
 {
     assert(host == &g_host);
@@ -278,8 +304,8 @@ __FakeGetCardState(
 
 static oserr_t
 __FakeSchedule(
-    _In_ struct SdHost* host,
-    _In_ struct SdWork* work,
+    _In_ struct SDHost* host,
+    _In_ struct SDWork* work,
     _In_ uint32_t       delayUs)
 {
     struct Event* event;
@@ -299,19 +325,25 @@ __FakeSchedule(
 
 static oserr_t
 __FakeCancelWork(
-    _In_ struct SdHost* host,
-    _In_ struct SdWork* work)
+    _In_ struct SDHost* host,
+    _In_ struct SDWork* work)
 {
     assert(host == &g_host);
     __Record(EventCancelWork);
     if (work != g_scheduled) {
         return OS_ENOENT;
     }
+    if (g_cancelWorkStatus == OS_ENOENT) {
+        g_scheduled = NULL;
+    }
+    if (g_cancelWorkStatus != OS_EOK) {
+        return g_cancelWorkStatus;
+    }
     g_scheduled = NULL;
     return OS_EOK;
 }
 
-static const SdHostOperations_t g_operations = {
+static const SDHostOperations_t g_operations = {
     .Submit = __FakeSubmit,
     .SetBus = __FakeSetBus,
     .Stop = __FakeStop,
@@ -334,12 +366,14 @@ __ResetHost(void)
     g_host.Limits.MaximumClockHz = 50000000U;
     g_host.Limits.MinimumClockHz = 50000U;
     g_host.Limits.BusWidths = SD_HOST_BUS_WIDTH_1;
+    g_host.Limits.Timings = SD_HOST_TIMING_DEFAULT;
     g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330;
     g_host.Limits.SupplyVoltages = HOST_VOLTAGES;
     g_host.Limits.MaximumBlockSize = 512;
     g_host.Limits.MaximumBlockCount = 65535;
     g_host.Limits.Flags = SD_HOST_FLAG_REMOVABLE | SD_HOST_FLAG_WRITE_PROTECT;
     g_host.ControlBuffer = &g_controlBuffer;
+    g_expectedSignal = SDBusSignal330;
     g_controlBuffer.Segments[0].Address = CONTROL_ADDRESS;
     g_controlBuffer.Segments[0].Length = sizeof(g_controlBuffer.Memory);
     g_controlBuffer.SegmentCount = 1;
@@ -353,10 +387,14 @@ __ResetHost(void)
     g_submitFailAt = 0;
     g_setBusCount = 0;
     g_setBusFailAt = 0;
+    g_setBusZeroClockAt = 0;
     g_scheduleStatus = OS_EOK;
+    g_stopStatus = OS_EOK;
+    g_cancelWorkStatus = OS_EOK;
     g_cardStateStatus = OS_EOK;
-    g_cardState = SD_CARD_STATE_PRESENT;
+    g_cardState = SD_SLOT_SWITCH_CARD_PRESENT;
     g_errorLogs = 0;
+    g_warningLogs = 0;
     g_traceLogs = 0;
     g_lastError[0] = '\0';
 }
@@ -364,9 +402,9 @@ __ResetHost(void)
 // Delivers the result of the pending request from outside Submit.
 static void
 __Complete(
-    _In_ const SdResult_t* result)
+    _In_ const SDResult_t* result)
 {
-    SdRequest_t* request = g_pending;
+    SDRequest_t* request = g_pending;
 
     assert(request != NULL);
     g_pending = NULL;
@@ -377,7 +415,7 @@ __Complete(
 static void
 __RunScheduled(void)
 {
-    SdWork_t* work = g_scheduled;
+    SDWork_t* work = g_scheduled;
 
     assert(work != NULL);
     g_scheduled = NULL;
@@ -385,11 +423,11 @@ __RunScheduled(void)
     work->Function(work);
 }
 
-static SdResult_t
+static SDResult_t
 __Success(
     _In_ uint32_t response)
 {
-    SdResult_t result = { 0 };
+    SDResult_t result = { 0 };
 
     result.Status = OS_EOK;
     result.Response[0] = response;
@@ -404,12 +442,12 @@ struct Expect {
     enum EventKind      Kind;
     uint8_t             Opcode;
     uint32_t            Argument;
-    enum SdResponseType Type;
+    enum SDResponseType Type;
     uint32_t            DelayUs;
     uint32_t            ClockHz;
-    enum SdBusPower     Power;
-    enum SdBusWidth     Width;
-    enum SdBusTiming    Timing;
+    enum SDBusPower     Power;
+    enum SDBusWidth     Width;
+    enum SDBusTiming    Timing;
 };
 
 static struct Expect g_expected[MAX_EVENTS];
@@ -431,9 +469,9 @@ __Expect(
 static void
 __ExpectBusWith(
     _In_ uint32_t         clockHz,
-    _In_ enum SdBusWidth  width,
-    _In_ enum SdBusTiming timing,
-    _In_ enum SdBusPower  power)
+    _In_ enum SDBusWidth  width,
+    _In_ enum SDBusTiming timing,
+    _In_ enum SDBusPower  power)
 {
     struct Expect* expect = __Expect(EventBus);
 
@@ -447,9 +485,9 @@ __ExpectBusWith(
 static void
 __ExpectBus(
     _In_ uint32_t        clockHz,
-    _In_ enum SdBusPower power)
+    _In_ enum SDBusPower power)
 {
-    __ExpectBusWith(clockHz, SdBusWidth1, SdBusTimingDefault, power);
+    __ExpectBusWith(clockHz, SDBusWidth1, SDBusTimingDefault, power);
 }
 
 static void
@@ -463,7 +501,7 @@ static void
 __ExpectCommand(
     _In_ uint8_t             opcode,
     _In_ uint32_t            argument,
-    _In_ enum SdResponseType type)
+    _In_ enum SDResponseType type)
 {
     struct Expect* expect = __Expect(EventCommand);
 
@@ -479,9 +517,9 @@ __ExpectPowerCycle(
     _In_ uint32_t powerUpDelayUs)
 {
     g_expectedCount = 0;
-    __ExpectBus(0, SdBusPowerOff);
+    __ExpectBus(0, SDBusPowerOff);
     __ExpectDelay(POWER_OFF_US);
-    __ExpectBus(setupClockHz, SdBusPowerOn);
+    __ExpectBus(setupClockHz, SDBusPowerOn);
     __ExpectDelay(powerUpDelayUs);
 }
 
@@ -491,29 +529,29 @@ static void
 __CheckCommandDetails(
     _In_ const struct Event* event)
 {
-    const SdRequest_t* request = &event->Request;
-    bool               r1 = request->ResponseType == SdResponseR1 || request->ResponseType == SdResponseR1b;
+    const SDRequest_t* request = &event->Request;
+    bool               r1 = request->ResponseType == SDResponseR1 || request->ResponseType == SDResponseR1b;
 
     assert(request->CardErrorMask == (r1 ? R1_MASK : 0U));
     assert((request->CardErrorMask & (SD_R1_ILLEGAL_COMMAND | SD_R1_COM_CRC_ERROR)) == 0);
     assert(request->CommandTimeoutUs == COMMAND_TIMEOUT_US);
-    assert(request->StopPolicy == SdStopNone);
+    assert(request->StopPolicy == SDStopNone);
     // ACMD51 reads the 8-byte SCR. CMD6 and ACMD13 read 64 bytes of status
     // (ACMD6 and CMD13 share their opcodes but move no data).
-    if (request->Opcode == 51 || request->Direction != SdDataNone) {
+    if (request->Opcode == 51 || request->Direction != SDDataNone) {
         uint32_t size = request->Opcode == 51 ? 8U : 64U;
 
         assert(request->Opcode == 51 || request->Opcode == 6 || request->Opcode == 13);
-        assert(request->ResponseType == SdResponseR1);
+        assert(request->ResponseType == SDResponseR1);
         assert(request->DataTimeoutUs == READ_TIMEOUT_US);
-        assert(request->Direction == SdDataRead);
+        assert(request->Direction == SDDataRead);
         assert(request->BlockSize == size && request->BlockCount == 1);
         assert(request->Data.SegmentCount == 1 && request->Data.Length == size);
         assert(event->SegmentAddress == CONTROL_ADDRESS && event->SegmentLength == size);
         return;
     }
-    assert(request->DataTimeoutUs == (request->ResponseType == SdResponseR1b ? BUSY_TIMEOUT_US : 0U));
-    assert(request->Direction == SdDataNone);
+    assert(request->DataTimeoutUs == (request->ResponseType == SDResponseR1b ? BUSY_TIMEOUT_US : 0U));
+    assert(request->Direction == SDDataNone);
     assert(request->BlockSize == 0 && request->BlockCount == 0);
     assert(request->Data.Segments == NULL && request->Data.SegmentCount == 0 && request->Data.Length == 0);
 }
@@ -585,7 +623,7 @@ __CountCommands(
 /////////////////////////////////////////////////////////////////////////////
 // Register vectors.
 
-// Sets a field in a normalized R2 response, independently of SdResponseBits.
+// Sets a field in a normalized R2 response, independently of SDResponseBits.
 static void
 __PutBits(
     _InOut_ uint32_t     words[4],
@@ -671,7 +709,7 @@ struct CardModel {
     // ACMD6 gets no answer, like a card that does not know it.
     bool          SilentBusWidth;
     // DAT_BUS_WIDTH the SD status reports. -1 reports what ACMD6 set.
-    int           SdStatusWidth;
+    int           SsrWidth;
     // Group 1 support bits in the switch status. Bit 1 is high speed.
     uint16_t      Group1Support;
     // The switch status names the asked function even when it is not
@@ -707,7 +745,7 @@ __ModelVersion2(
     memcpy(model->Csd, g_csd32GiB, sizeof(g_csd32GiB));
     memcpy(model->Scr, g_scr, sizeof(g_scr));
     model->FinalState = SD_STATE_TRANSFER;
-    model->SdStatusWidth = -1;
+    model->SsrWidth = -1;
     model->Group1Support = 0x8003U;
     model->SwitchSelection = -1;
 }
@@ -725,7 +763,7 @@ __ModelLegacy(
 static void
 __Silent(
     _InOut_ struct CardModel* model,
-    _Out_   SdResult_t*       result)
+    _Out_   SDResult_t*       result)
 {
     result->Status = OS_ETIMEOUT;
     result->TransportErrors = SD_TRANSPORT_COMMAND_TIMEOUT;
@@ -750,8 +788,8 @@ __CardStatus(
 static void
 __AnswerOpCond(
     _InOut_ struct CardModel*  model,
-    _In_    const SdRequest_t* request,
-    _Out_   SdResult_t*        result)
+    _In_    const SDRequest_t* request,
+    _Out_   SDResult_t*        result)
 {
     bool hcs = (request->Argument & SD_OCR_HCS) != 0;
     bool busy = model->BusyAnswers != 0 || (model->HighCapacity && !hcs && !model->CcsWithoutHcs);
@@ -773,7 +811,7 @@ __AnswerOpCond(
 static void
 __AnswerAddress(
     _InOut_ struct CardModel* model,
-    _Out_   SdResult_t*       result)
+    _Out_   SDResult_t*       result)
 {
     uint32_t address = CARD_ADDRESS;
 
@@ -788,8 +826,8 @@ __AnswerAddress(
 static void
 __AnswerScr(
     _InOut_ struct CardModel*  model,
-    _In_    const SdRequest_t* request,
-    _Out_   SdResult_t*        result)
+    _In_    const SDRequest_t* request,
+    _Out_   SDResult_t*        result)
 {
     uint64_t offset = request->Data.Segments[0].Address - CONTROL_ADDRESS;
 
@@ -802,7 +840,7 @@ __AnswerScr(
 // Copies a 64-byte status block to the request's place in the control buffer.
 static void
 __PutStatusBlock(
-    _In_ const SdRequest_t* request,
+    _In_ const SDRequest_t* request,
     _In_ const uint8_t      block[64])
 {
     uint64_t offset = request->Data.Segments[0].Address - CONTROL_ADDRESS;
@@ -813,13 +851,13 @@ __PutStatusBlock(
 
 // ACMD13: the SD status. DAT_BUS_WIDTH sits in bits 511:510.
 static void
-__AnswerSdStatus(
+__AnswerSsr(
     _InOut_ struct CardModel*  model,
-    _In_    const SdRequest_t* request,
-    _Out_   SdResult_t*        result)
+    _In_    const SDRequest_t* request,
+    _Out_   SDResult_t*        result)
 {
     uint8_t  block[64] = { 0 };
-    uint32_t width = model->SdStatusWidth >= 0 ? (uint32_t)model->SdStatusWidth : model->BusWidthArgument;
+    uint32_t width = model->SsrWidth >= 0 ? (uint32_t)model->SsrWidth : model->BusWidthArgument;
 
     block[0] = (uint8_t)(width << 6);
     __PutStatusBlock(request, block);
@@ -833,8 +871,8 @@ __AnswerSdStatus(
 static void
 __AnswerSwitch(
     _InOut_ struct CardModel*  model,
-    _In_    const SdRequest_t* request,
-    _Out_   SdResult_t*        result)
+    _In_    const SDRequest_t* request,
+    _Out_   SDResult_t*        result)
 {
     uint8_t  block[64] = { 0 };
     uint32_t function = request->Argument & 0xFU;
@@ -863,9 +901,9 @@ __AnswerSwitch(
 static void
 __AnswerByOpcode(
     _InOut_ struct CardModel*  model,
-    _In_    const SdRequest_t* request,
+    _In_    const SDRequest_t* request,
     _In_    bool               appCommand,
-    _Out_   SdResult_t*        result)
+    _Out_   SDResult_t*        result)
 {
     switch (request->Opcode) {
         case 0:
@@ -924,7 +962,7 @@ __AnswerByOpcode(
             return;
         case 13:
             if (appCommand) {
-                __AnswerSdStatus(model, request, result);
+                __AnswerSsr(model, request, result);
                 return;
             }
             *result = __Success((model->FinalState << 9) | SD_R1_READY_FOR_DATA);
@@ -949,12 +987,12 @@ __AnswerByOpcode(
 
 // Answers the pending request the way the model card would, including the
 // host's own card error check for R1 and R1b.
-static SdResult_t
+static SDResult_t
 __Answer(
     _InOut_ struct CardModel*  model,
-    _In_    const SdRequest_t* request)
+    _In_    const SDRequest_t* request)
 {
-    SdResult_t result = { 0 };
+    SDResult_t result = { 0 };
     bool       appCommand = model->AppCommand;
 
     model->AppCommand = false;
@@ -975,7 +1013,7 @@ __Answer(
             model->AppCommand = false;
         }
     }
-    if (request->ResponseType == SdResponseR1 || request->ResponseType == SdResponseR1b) {
+    if (request->ResponseType == SDResponseR1 || request->ResponseType == SDResponseR1b) {
         result.CardErrors = result.Response[0] & request->CardErrorMask;
     }
     result.HardwareStopped = true;
@@ -990,7 +1028,7 @@ __RunCard(
 
     for (guard = 0; guard < 10000; guard++) {
         if (g_pending != NULL) {
-            SdResult_t result = __Answer(model, g_pending);
+            SDResult_t result = __Answer(model, g_pending);
             __Complete(&result);
             continue;
         }
@@ -1006,16 +1044,16 @@ __RunCard(
 /////////////////////////////////////////////////////////////////////////////
 // Card setup helpers.
 
-static SdCard_t               g_card;
+static SDCard_t               g_card;
 static int                    g_setupDoneCount;
-static enum SdCardSetupResult g_setupResult;
+static enum SDCardSetupResult g_setupResult;
 static oserr_t                g_setupStatus;
 static int                    g_setupContext;
 
 static void
 __SetupDone(
-    _In_ SdCard_t*              card,
-    _In_ enum SdCardSetupResult result,
+    _In_ SDCard_t*              card,
+    _In_ enum SDCardSetupResult result,
     _In_ oserr_t                status,
     _In_ void*                  context)
 {
@@ -1031,9 +1069,9 @@ static void
 __StartSetup(void)
 {
     g_setupDoneCount = 0;
-    g_setupResult = (enum SdCardSetupResult)-1;
+    g_setupResult = (enum SDCardSetupResult)-1;
     g_setupStatus = OS_EUNKNOWN;
-    assert(SdCardSetup(&g_card, &g_host, __SetupDone, &g_setupContext) == OS_EOK);
+    assert(SDCardSetup(&g_card, &g_host, __SetupDone, &g_setupContext) == OS_EOK);
 }
 
 static void
@@ -1050,13 +1088,13 @@ __Setup(
 static void
 __SetupWithOptions(
     _InOut_ struct CardModel*           model,
-    _In_    const SdCardSetupOptions_t* options)
+    _In_    const SDCardSetupOptions_t* options)
 {
     memset(&g_card, 0, sizeof(g_card));
     g_setupDoneCount = 0;
-    g_setupResult = (enum SdCardSetupResult)-1;
+    g_setupResult = (enum SDCardSetupResult)-1;
     g_setupStatus = OS_EUNKNOWN;
-    assert(SdCardSetupWithOptions(&g_card, &g_host, options, __SetupDone, &g_setupContext) == OS_EOK);
+    assert(SDCardSetupWithOptions(&g_card, &g_host, options, __SetupDone, &g_setupContext) == OS_EOK);
     __RunCard(model);
     assert(g_setupDoneCount == 1);
     assert(g_pending == NULL && g_scheduled == NULL);
@@ -1064,7 +1102,7 @@ __SetupWithOptions(
 
 static void
 __ExpectSetupResult(
-    _In_ enum SdCardSetupResult result,
+    _In_ enum SDCardSetupResult result,
     _In_ oserr_t                status,
     _In_ const char*            stepName)
 {
@@ -1073,7 +1111,11 @@ __ExpectSetupResult(
     }
     assert(g_setupResult == result);
     assert(g_setupStatus == status);
-    assert(g_card.State == SdCardStateFailed);
+    assert(g_card.State == SDCardStateFailed);
+    // The only timing an SD setup switches to is high speed.
+    if (result == SDCardSetupTimingFailed) {
+        assert(SDCardSetupFailedTiming(&g_card) == SDBusTimingHighSpeed);
+    }
     assert(g_errorLogs == 1);
     if (strstr(g_lastError, stepName) == NULL) {
         fprintf(stderr, "error log \"%s\" does not name \"%s\"\n", g_lastError, stepName);
@@ -1087,7 +1129,7 @@ __ExpectSetupFailed(
     _In_ oserr_t     status,
     _In_ const char* stepName)
 {
-    __ExpectSetupResult(SdCardSetupFailed, status, stepName);
+    __ExpectSetupResult(SDCardSetupFailed, status, stepName);
 }
 
 // The step failed in the host before its command reached the card.
@@ -1096,7 +1138,20 @@ __ExpectSetupHostFailed(
     _In_ oserr_t     status,
     _In_ const char* stepName)
 {
-    __ExpectSetupResult(SdCardSetupHostFailed, status, stepName);
+    __ExpectSetupResult(SDCardSetupHostFailed, status, stepName);
+}
+
+// A register read that the host's control buffer cannot take: one ERROR line
+// names the cause, and the runner's line names the step.
+static void
+__ExpectControlBufferRefused(
+    _In_ oserr_t     status,
+    _In_ const char* stepName,
+    _In_ const char* cause)
+{
+    assert(g_errorLogs == 2 && strstr(g_firstError, cause) != NULL);
+    g_errorLogs = 1;
+    __ExpectSetupHostFailed(status, stepName);
 }
 
 // The commands of a version 2 setup from CMD0 to ACMD41 when the card is
@@ -1106,10 +1161,10 @@ __ExpectVersion2Start(
     _In_ uint32_t opCondArgument)
 {
     __ExpectPowerCycle(400000, POWER_ON_BASE_US + 185);
-    __ExpectCommand(0, 0, SdResponseNone);
-    __ExpectCommand(8, 0x1AA, SdResponseR7);
-    __ExpectCommand(55, 0, SdResponseR1);
-    __ExpectCommand(41, opCondArgument, SdResponseR3);
+    __ExpectCommand(0, 0, SDResponseNone);
+    __ExpectCommand(8, 0x1AA, SDResponseR7);
+    __ExpectCommand(55, 0, SDResponseR1);
+    __ExpectCommand(41, opCondArgument, SDResponseR3);
 }
 
 // Everything after ACMD41 for a card at CARD_ADDRESS.
@@ -1120,18 +1175,18 @@ __ExpectIdentification(
 {
     uint32_t address = (uint32_t)CARD_ADDRESS << 16;
 
-    __ExpectCommand(2, 0, SdResponseR2);
-    __ExpectCommand(3, 0, SdResponseR6);
-    __ExpectCommand(9, address, SdResponseR2);
-    __ExpectCommand(7, address, SdResponseR1b);
+    __ExpectCommand(2, 0, SDResponseR2);
+    __ExpectCommand(3, 0, SDResponseR6);
+    __ExpectCommand(9, address, SDResponseR2);
+    __ExpectCommand(7, address, SDResponseR1b);
     if (blockLength) {
-        __ExpectCommand(16, 512, SdResponseR1);
+        __ExpectCommand(16, 512, SDResponseR1);
     }
-    __ExpectCommand(55, address, SdResponseR1);
-    __ExpectCommand(51, 0, SdResponseR1);
-    __ExpectCommand(13, address, SdResponseR1);
+    __ExpectCommand(55, address, SDResponseR1);
+    __ExpectCommand(51, 0, SDResponseR1);
+    __ExpectCommand(13, address, SDResponseR1);
     __Expect(EventCardState);
-    __ExpectBus(finalClockHz, SdBusPowerOn);
+    __ExpectBus(finalClockHz, SDBusPowerOn);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1140,9 +1195,9 @@ __ExpectIdentification(
 static void
 TestCid(void)
 {
-    SdCid_t cid;
+    SDCid_t cid;
 
-    assert(SdCidDecode(g_cid, &cid) == OS_EOK);
+    assert(SDCidDecode(g_cid, &cid) == OS_EOK);
     assert(cid.ManufacturerId == 0x03);
     assert(strcmp(cid.OemId, "SD") == 0);
     assert(strcmp(cid.ProductName, "SU04G") == 0);
@@ -1150,8 +1205,8 @@ TestCid(void)
     assert(cid.SerialNumber == 0x12345678U);
     assert(cid.ManufactureYear == 2013);
     assert(cid.ManufactureMonth == 4);
-    assert(SdCidDecode(NULL, &cid) == OS_EINVALPARAMS);
-    assert(SdCidDecode(g_cid, NULL) == OS_EINVALPARAMS);
+    assert(SDCidDecode(NULL, &cid) == OS_EINVALPARAMS);
+    assert(SDCidDecode(g_cid, NULL) == OS_EINVALPARAMS);
     printf("CID decoding passed\n");
 }
 
@@ -1159,7 +1214,7 @@ static void
 TestCsdVersion1(void)
 {
     uint32_t words[4];
-    SdCsd_t  csd;
+    SDCsd_t  csd;
 
     // The literal vector matches the fields written by the test encoder.
     memset(words, 0, sizeof(words));
@@ -1169,7 +1224,7 @@ TestCsdVersion1(void)
     __PutBits(words, 80, 4, 10);
     assert(memcmp(words, g_csd2GiB, sizeof(words)) == 0);
 
-    assert(SdCsdDecode(g_csd2GiB, &csd) == OS_EOK);
+    assert(SDCsdDecode(g_csd2GiB, &csd) == OS_EOK);
     assert(csd.Structure == SD_CSD_VERSION_1);
     assert(csd.TransferSpeed == 0x32);
     assert(csd.CommandClasses == 0x5F5);
@@ -1181,32 +1236,32 @@ TestCsdVersion1(void)
 
     // 4 GiB with 2048-byte blocks, the largest version 1 card.
     __PutBits(words, 80, 4, 11);
-    assert(SdCsdDecode(words, &csd) == OS_EOK);
+    assert(SDCsdDecode(words, &csd) == OS_EOK);
     assert(csd.SectorCount == 8388608ULL);
 
     // 512-byte blocks: C_SIZE 1000, C_SIZE_MULT 3. 1001 * 32 blocks.
     __PutBits(words, 80, 4, 9);
     __PutBits(words, 62, 12, 1000);
     __PutBits(words, 47, 3, 3);
-    assert(SdCsdDecode(words, &csd) == OS_EOK);
+    assert(SDCsdDecode(words, &csd) == OS_EOK);
     assert(csd.SectorCount == 1001ULL * 32ULL);
 
     // Block lengths below 512 bytes and the reserved values are rejected.
     memset(&csd, 0xA5, sizeof(csd));
     __PutBits(words, 80, 4, 8);
-    assert(SdCsdDecode(words, &csd) == OS_EPROTOCOL);
+    assert(SDCsdDecode(words, &csd) == OS_EPROTOCOL);
     __PutBits(words, 80, 4, 12);
-    assert(SdCsdDecode(words, &csd) == OS_EPROTOCOL);
+    assert(SDCsdDecode(words, &csd) == OS_EPROTOCOL);
     assert(csd.Structure == 0xA5);
 
     // Write protect bits.
     memcpy(words, g_csd2GiB, sizeof(words));
     __PutBits(words, 13, 1, 1);
-    assert(SdCsdDecode(words, &csd) == OS_EOK);
+    assert(SDCsdDecode(words, &csd) == OS_EOK);
     assert(csd.PermanentWriteProtect && !csd.TemporaryWriteProtect);
     __PutBits(words, 13, 1, 0);
     __PutBits(words, 12, 1, 1);
-    assert(SdCsdDecode(words, &csd) == OS_EOK);
+    assert(SDCsdDecode(words, &csd) == OS_EOK);
     assert(!csd.PermanentWriteProtect && csd.TemporaryWriteProtect);
     printf("CSD version 1 decoding passed\n");
 }
@@ -1215,11 +1270,11 @@ static void
 TestCsdVersion2(void)
 {
     uint32_t words[4];
-    SdCsd_t  csd;
+    SDCsd_t  csd;
 
     __CsdVersion2(words, 0xFFFF);
     assert(memcmp(words, g_csd32GiB, sizeof(words)) == 0);
-    assert(SdCsdDecode(g_csd32GiB, &csd) == OS_EOK);
+    assert(SDCsdDecode(g_csd32GiB, &csd) == OS_EOK);
     assert(csd.Structure == SD_CSD_VERSION_2);
     assert(csd.DeviceSize == 0xFFFF);
     assert(csd.ReadBlockLengthLog2 == 9);
@@ -1227,31 +1282,31 @@ TestCsdVersion2(void)
 
     // 64 GiB.
     __CsdVersion2(words, 0x1FFFF);
-    assert(SdCsdDecode(words, &csd) == OS_EOK);
+    assert(SDCsdDecode(words, &csd) == OS_EOK);
     assert(csd.SectorCount == 134217728ULL);
 
     // The largest C_SIZE gives 2^32 sectors, one more than 32-bit arithmetic
     // can hold.
     __CsdVersion2(words, 0x3FFFFF);
-    assert(SdCsdDecode(words, &csd) == OS_EOK);
+    assert(SDCsdDecode(words, &csd) == OS_EOK);
     assert(csd.SectorCount == 4294967296ULL);
 
     // Version 2 always has 512-byte read blocks.
     __CsdVersion2(words, 0xFFFF);
     __PutBits(words, 80, 4, 10);
-    assert(SdCsdDecode(words, &csd) == OS_EPROTOCOL);
+    assert(SDCsdDecode(words, &csd) == OS_EPROTOCOL);
 
     // Version 3 (SDUC) and the reserved value are not supported, and the
     // output stays unchanged.
     memset(&csd, 0xA5, sizeof(csd));
     __CsdVersion2(words, 0xFFFF);
     __PutBits(words, 126, 2, 2);
-    assert(SdCsdDecode(words, &csd) == OS_ENOTSUPPORTED);
+    assert(SDCsdDecode(words, &csd) == OS_ENOTSUPPORTED);
     __PutBits(words, 126, 2, 3);
-    assert(SdCsdDecode(words, &csd) == OS_ENOTSUPPORTED);
+    assert(SDCsdDecode(words, &csd) == OS_ENOTSUPPORTED);
     assert(csd.Structure == 0xA5);
-    assert(SdCsdDecode(NULL, &csd) == OS_EINVALPARAMS);
-    assert(SdCsdDecode(words, NULL) == OS_EINVALPARAMS);
+    assert(SDCsdDecode(NULL, &csd) == OS_EINVALPARAMS);
+    assert(SDCsdDecode(words, NULL) == OS_EINVALPARAMS);
     printf("CSD version 2 decoding passed\n");
 }
 
@@ -1259,9 +1314,9 @@ static void
 TestScr(void)
 {
     uint8_t data[8];
-    SdScr_t scr;
+    SDScr_t scr;
 
-    assert(SdScrDecode(g_scr, &scr) == OS_EOK);
+    assert(SDScrDecode(g_scr, &scr) == OS_EOK);
     assert(scr.Structure == 0);
     assert(scr.SpecVersion == 2);
     assert(scr.SpecVersion3 && scr.SpecVersion4);
@@ -1275,7 +1330,7 @@ TestScr(void)
     memcpy(data, g_scr, sizeof(data));
     data[2] = 0x81;
     data[3] = 0x80;
-    assert(SdScrDecode(data, &scr) == OS_EOK);
+    assert(SDScrDecode(data, &scr) == OS_EOK);
     assert(scr.SpecVersionX == 6);
     assert(!scr.SpecVersion4);
 
@@ -1283,47 +1338,47 @@ TestScr(void)
     memset(&scr, 0xA5, sizeof(scr));
     memcpy(data, g_scr, sizeof(data));
     data[0] = 0x12;
-    assert(SdScrDecode(data, &scr) == OS_ENOTSUPPORTED);
+    assert(SDScrDecode(data, &scr) == OS_ENOTSUPPORTED);
     memcpy(data, g_scr, sizeof(data));
     data[1] = 0x34;
-    assert(SdScrDecode(data, &scr) == OS_EPROTOCOL);
+    assert(SDScrDecode(data, &scr) == OS_EPROTOCOL);
     assert(scr.Structure == 0xA5);
-    assert(SdScrDecode(NULL, &scr) == OS_EINVALPARAMS);
+    assert(SDScrDecode(NULL, &scr) == OS_EINVALPARAMS);
     printf("SCR decoding passed\n");
 }
 
 static void
-TestSdStatus(void)
+TestSsr(void)
 {
-    uint8_t    data[64];
-    SdStatus_t status;
+    uint8_t data[64];
+    SDSsr_t status;
 
     // Four lines (0b10 in bits 511:510), secured mode (bit 509) and card
     // type 1 (bits 495:480, bytes 2 and 3).
     memset(data, 0, sizeof(data));
     data[0] = 0xA0;
     data[3] = 0x01;
-    assert(SdStatusDecode(data, &status) == OS_EOK);
-    assert(status.BusWidth == SD_STATUS_BUS_WIDTH_4);
+    assert(SDSsrDecode(data, &status) == OS_EOK);
+    assert(status.BusWidth == SD_SSR_BUS_WIDTH_4);
     assert(status.SecuredMode);
     assert(status.CardType == 1);
 
     // One line, nothing else set. The other bits of byte 0 do not leak in.
     data[0] = 0x1F;
     data[3] = 0x00;
-    assert(SdStatusDecode(data, &status) == OS_EOK);
-    assert(status.BusWidth == SD_STATUS_BUS_WIDTH_1);
+    assert(SDSsrDecode(data, &status) == OS_EOK);
+    assert(status.BusWidth == SD_SSR_BUS_WIDTH_1);
     assert(!status.SecuredMode && status.CardType == 0);
 
     // The reserved widths 1 and 3 are rejected, and the output stays as it was.
     memset(&status, 0xA5, sizeof(status));
     data[0] = 0x40;
-    assert(SdStatusDecode(data, &status) == OS_EPROTOCOL);
+    assert(SDSsrDecode(data, &status) == OS_EPROTOCOL);
     data[0] = 0xC0;
-    assert(SdStatusDecode(data, &status) == OS_EPROTOCOL);
+    assert(SDSsrDecode(data, &status) == OS_EPROTOCOL);
     assert(status.BusWidth == 0xA5);
-    assert(SdStatusDecode(NULL, &status) == OS_EINVALPARAMS);
-    assert(SdStatusDecode(data, NULL) == OS_EINVALPARAMS);
+    assert(SDSsrDecode(NULL, &status) == OS_EINVALPARAMS);
+    assert(SDSsrDecode(data, NULL) == OS_EINVALPARAMS);
     printf("SD status decoding passed\n");
 }
 
@@ -1331,7 +1386,7 @@ static void
 TestSwitchStatus(void)
 {
     uint8_t          data[64];
-    SdSwitchStatus_t status;
+    SDSwitchStatus_t status;
 
     // 200 mA (bits 511:496), group 1 supports functions 0, 1 and 15 (bits
     // 415:400), function 1 selected (bits 379:376), group 2 bits set around
@@ -1343,7 +1398,7 @@ TestSwitchStatus(void)
     data[13] = 0x03;
     data[16] = 0xF1;
     data[17] = 0x01;
-    assert(SdSwitchStatusDecode(data, &status) == OS_EOK);
+    assert(SDSwitchStatusDecode(data, &status) == OS_EOK);
     assert(status.MaximumCurrentMa == 200);
     assert(status.Group1Support == 0x8003);
     assert(status.Group1Selection == SD_SWITCH_ACCESS_HIGH_SPEED);
@@ -1352,7 +1407,7 @@ TestSwitchStatus(void)
     // The error value, and version 0.
     data[16] = 0x0F;
     data[17] = 0x00;
-    assert(SdSwitchStatusDecode(data, &status) == OS_EOK);
+    assert(SDSwitchStatusDecode(data, &status) == OS_EOK);
     assert(status.Group1Selection == SD_SWITCH_FUNCTION_ERROR);
     assert(status.StructureVersion == SD_SWITCH_STATUS_VERSION_0);
 
@@ -1360,13 +1415,13 @@ TestSwitchStatus(void)
     // and the output stays as it was.
     memset(&status, 0xA5, sizeof(status));
     data[17] = 0x02;
-    assert(SdSwitchStatusDecode(data, &status) == OS_ENOTSUPPORTED);
+    assert(SDSwitchStatusDecode(data, &status) == OS_ENOTSUPPORTED);
     data[17] = 0x00;
     data[13] = 0x02;
-    assert(SdSwitchStatusDecode(data, &status) == OS_EPROTOCOL);
+    assert(SDSwitchStatusDecode(data, &status) == OS_EPROTOCOL);
     assert(status.Group1Selection == 0xA5);
-    assert(SdSwitchStatusDecode(NULL, &status) == OS_EINVALPARAMS);
-    assert(SdSwitchStatusDecode(data, NULL) == OS_EINVALPARAMS);
+    assert(SDSwitchStatusDecode(NULL, &status) == OS_EINVALPARAMS);
+    assert(SDSwitchStatusDecode(data, NULL) == OS_EINVALPARAMS);
     printf("Switch status decoding passed\n");
 }
 
@@ -1377,27 +1432,29 @@ TestSwitchStatus(void)
 #define SCRIPT_VERDICTS 8
 
 struct ScriptStep {
-    SdStepStart_t   Start;
-    SdStepVerdict_t Verdicts[SCRIPT_VERDICTS];
-    int             VerdictCount;
-    int             StartCalls;
-    int             FinishCalls;
+    SDStart_t   Start;
+    SDVerdict_t Verdicts[SCRIPT_VERDICTS];
+    int         VerdictCount;
+    int         StartCalls;
+    int         FinishCalls;
 };
 
 static struct ScriptStep g_script[SCRIPT_STEPS];
-static SdSequence_t      g_sequence;
+static SDSequence_t      g_sequence;
 static int               g_runnerContext;
+// Response format of the commands the script steps send.
+static enum SDResponseType g_scriptResponseType;
 static int               g_runnerDoneCount;
 static oserr_t           g_runnerStatus;
 // Order in which the steps started, as step numbers.
 static int               g_startOrder[64];
 static int               g_startOrderCount;
 
-static SdStepStart_t
+static SDStart_t
 __ScriptStart(
     _In_ int          index,
     _In_ void*        context,
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     struct ScriptStep* step = &g_script[index];
 
@@ -1408,19 +1465,19 @@ __ScriptStart(
     step->StartCalls++;
     assert(g_startOrderCount < 64);
     g_startOrder[g_startOrderCount++] = index;
-    if (step->Start.Kind == SdStepStartKindSubmit) {
+    if (step->Start.Kind == SDStartKindSubmit) {
         request->Opcode = (uint8_t)(10 + index);
-        request->ResponseType = SdResponseR1;
+        request->ResponseType = g_scriptResponseType;
         request->CommandTimeoutUs = 1000;
     }
     return step->Start;
 }
 
-static SdStepVerdict_t
+static SDVerdict_t
 __ScriptFinish(
     _In_ int               index,
     _In_ void*             context,
-    _In_ const SdResult_t* result)
+    _In_ const SDResult_t* result)
 {
     struct ScriptStep* step = &g_script[index];
     int                verdict = step->FinishCalls;
@@ -1436,13 +1493,13 @@ __ScriptFinish(
 }
 
 #define SCRIPT_STEP_FUNCTIONS(index)                                                     \
-    static SdStepStart_t __Step##index##Start(void* context, SdRequest_t* request)        \
-    {                                                                                     \
-        return __ScriptStart(index, context, request);                                    \
-    }                                                                                     \
-    static SdStepVerdict_t __Step##index##Finish(void* context, const SdResult_t* result) \
-    {                                                                                     \
-        return __ScriptFinish(index, context, result);                                    \
+    static SDStart_t __Step##index##Start(void* context, SDRequest_t* request)           \
+    {                                                                                    \
+        return __ScriptStart(index, context, request);                                   \
+    }                                                                                    \
+    static SDVerdict_t __Step##index##Finish(void* context, const SDResult_t* result)    \
+    {                                                                                    \
+        return __ScriptFinish(index, context, result);                                   \
     }
 
 SCRIPT_STEP_FUNCTIONS(0)
@@ -1450,7 +1507,7 @@ SCRIPT_STEP_FUNCTIONS(1)
 SCRIPT_STEP_FUNCTIONS(2)
 SCRIPT_STEP_FUNCTIONS(3)
 
-static const SdStep_t g_scriptSteps[SCRIPT_STEPS] = {
+static const SDStep_t g_scriptSteps[SCRIPT_STEPS] = {
     { "first",  __Step0Start, __Step0Finish },
     { "second", __Step1Start, __Step1Finish },
     { "third",  __Step2Start, __Step2Finish },
@@ -1464,7 +1521,7 @@ __RunnerDone(
 {
     assert(context == &g_runnerContext);
     assert(g_runnerDoneCount == 0);
-    assert(g_sequence.State == SdSequenceStateIdle);
+    assert(g_sequence.State == SDSequenceStateIdle);
     g_runnerDoneCount++;
     g_runnerStatus = status;
 }
@@ -1478,11 +1535,12 @@ __ResetScript(void)
     __ResetHost();
     memset(g_script, 0, sizeof(g_script));
     for (i = 0; i < SCRIPT_STEPS; i++) {
-        g_script[i].Start = SdStartSubmit();
-        g_script[i].Verdicts[0] = SdStepNext();
+        g_script[i].Start = SDStartSubmit();
+        g_script[i].Verdicts[0] = SDVerdictNext();
         g_script[i].VerdictCount = 1;
     }
     memset(&g_sequence, 0, sizeof(g_sequence));
+    g_scriptResponseType = SDResponseR1;
     g_runnerDoneCount = 0;
     g_runnerStatus = OS_EUNKNOWN;
     g_startOrderCount = 0;
@@ -1491,7 +1549,7 @@ __ResetScript(void)
 static void
 __StartScript(void)
 {
-    assert(SdSequenceStart(
+    assert(SDSequenceStart(
         &g_sequence, &g_host, "test", g_scriptSteps, SCRIPT_STEPS, __RunnerDone, &g_runnerContext) == OS_EOK);
 }
 
@@ -1504,7 +1562,7 @@ __RunScript(void)
 
     for (guard = 0; guard < 1000 && g_runnerDoneCount == 0; guard++) {
         if (g_pending != NULL) {
-            SdResult_t result = __Success(0);
+            SDResult_t result = __Success(0);
             __Complete(&result);
         } else if (g_scheduled != NULL) {
             __RunScheduled();
@@ -1564,8 +1622,8 @@ TestRunnerGoTo(void)
 
     // Without a delay the target runs at once, and nothing is scheduled.
     __ResetScript();
-    g_script[1].Verdicts[0] = SdStepGoTo(0, 0);
-    g_script[1].Verdicts[1] = SdStepNext();
+    g_script[1].Verdicts[0] = SDVerdictGoTo(0, 0);
+    g_script[1].Verdicts[1] = SDVerdictNext();
     g_script[1].VerdictCount = 2;
     __StartScript();
     __RunScript();
@@ -1575,8 +1633,8 @@ TestRunnerGoTo(void)
 
     // With a delay the runner schedules it and runs the target afterwards.
     __ResetScript();
-    g_script[1].Verdicts[0] = SdStepGoTo(1, 500);
-    g_script[1].Verdicts[1] = SdStepNext();
+    g_script[1].Verdicts[0] = SDVerdictGoTo(1, 500);
+    g_script[1].Verdicts[1] = SDVerdictNext();
     g_script[1].VerdictCount = 2;
     __StartScript();
     __RunScript();
@@ -1588,11 +1646,14 @@ TestRunnerGoTo(void)
 
     // A target outside the table fails the step.
     __ResetScript();
-    g_script[0].Verdicts[0] = SdStepGoTo(SCRIPT_STEPS, 0);
+    g_script[0].Verdicts[0] = SDVerdictGoTo(SCRIPT_STEPS, 0);
     __StartScript();
     __RunScript();
     assert(g_runnerStatus == OS_EINVALPARAMS);
     assert(g_errorLogs == 1 && strstr(g_lastError, "first") != NULL);
+    // A table error is the driver's, never the card's.
+    assert(strstr(g_lastError, "step table error") != NULL);
+    assert(g_sequence.Failure == SDSequenceFailureHost);
     printf("Runner go to passed\n");
 }
 
@@ -1604,9 +1665,9 @@ TestRunnerStartKinds(void)
     // Done and skip go on at once, a delay goes on after the delay. Only the
     // last step sends a command, and only it gets a Finish call.
     __ResetScript();
-    g_script[0].Start = SdStartDone();
-    g_script[1].Start = SdStartSkip();
-    g_script[2].Start = SdStartDelay(300);
+    g_script[0].Start = SDStartNoCommand();
+    g_script[1].Start = SDStartSkip();
+    g_script[2].Start = SDStartDelay(300);
     __StartScript();
     assert(g_runnerDoneCount == 0);
     assert(g_eventCount == 1 && g_events[0].Kind == EventDelay && g_events[0].DelayUs == 300);
@@ -1619,17 +1680,17 @@ TestRunnerStartKinds(void)
 
     // Steps that send nothing can end the sequence before done returns.
     __ResetScript();
-    g_script[0].Start = SdStartDone();
-    g_script[1].Start = SdStartDone();
-    g_script[2].Start = SdStartSkip();
-    g_script[3].Start = SdStartDone();
+    g_script[0].Start = SDStartNoCommand();
+    g_script[1].Start = SDStartNoCommand();
+    g_script[2].Start = SDStartSkip();
+    g_script[3].Start = SDStartNoCommand();
     __StartScript();
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EOK);
     assert(g_eventCount == 0);
 
     // A delay on the last step ends the sequence once the delay is over.
     __ResetScript();
-    g_script[3].Start = SdStartDelay(40);
+    g_script[3].Start = SDStartDelay(40);
     __StartScript();
     __RunScript();
     assert(g_runnerStatus == OS_EOK);
@@ -1642,7 +1703,7 @@ TestRunnerFailures(void)
 {
     // A failed Finish stops the sequence, logs the step name and reports the error.
     __ResetScript();
-    g_script[1].Verdicts[0] = SdStepFail(OS_EDEVFAULT);
+    g_script[1].Verdicts[0] = SDVerdictFail(OS_EDEVFAULT);
     __StartScript();
     __RunScript();
     assert(g_runnerStatus == OS_EDEVFAULT);
@@ -1652,34 +1713,73 @@ TestRunnerFailures(void)
     // The line carries the command and its result, because the host engine
     // logs a command the card did not answer only as a trace.
     assert(strstr(g_lastError, "CMD11 (argument 0x00000000) ended with 0, transport 0x0000") != NULL);
-    assert(g_sequence.Failure == SdSequenceFailureCommand);
+    // The response shows why a step failed on the card's answer.
+    assert(strstr(g_lastError, "response 0x00000000") != NULL);
+    assert(g_sequence.Failure == SDSequenceFailureCommand);
+
+    // An R2 response is logged with all four words.
+    __ResetScript();
+    g_scriptResponseType = SDResponseR2;
+    g_script[0].Verdicts[0] = SDVerdictFail(OS_EPROTOCOL);
+    __StartScript();
+    {
+        SDResult_t result = __Success(0x11111111U);
+
+        result.Response[1] = 0x22222222U;
+        result.Response[2] = 0x33333333U;
+        result.Response[3] = 0x44444444U;
+        __Complete(&result);
+    }
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EPROTOCOL);
+    assert(strstr(g_lastError, "response 11111111 22222222 33333333 44444444") != NULL);
+
+    // A command without a response says so.
+    __ResetScript();
+    g_scriptResponseType = SDResponseNone;
+    g_script[0].Verdicts[0] = SDVerdictFail(OS_EPROTOCOL);
+    __StartScript();
+    __RunScript();
+    assert(strstr(g_lastError, "no response") != NULL);
 
     // A failed Start does the same, before done returns.
     __ResetScript();
-    g_script[0].Start = SdStartFail(OS_ENOTSUPPORTED);
+    g_script[0].Start = SDStartFail(OS_ENOTSUPPORTED);
     __StartScript();
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ENOTSUPPORTED);
     assert(g_eventCount == 0 && g_errorLogs == 1 && strstr(g_lastError, "first") != NULL);
-    assert(g_sequence.Failure == SdSequenceFailureHost);
+    assert(g_sequence.Failure == SDSequenceFailureHost);
 
-    // A failure without an error code still reports an error.
+    // A failure without an error code still reports an error, from Finish
+    // and from Start alike.
     __ResetScript();
-    g_script[0].Verdicts[0] = SdStepFail(OS_EOK);
+    g_script[0].Verdicts[0] = SDVerdictFail(OS_EOK);
     __StartScript();
     __RunScript();
-    assert(g_runnerStatus != OS_EOK);
+    assert(g_runnerStatus == OS_EUNKNOWN);
+    __ResetScript();
+    g_script[0].Start = SDStartFail(OS_EOK);
+    __StartScript();
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EUNKNOWN);
+
+    // A verdict the runner does not know is a table error, not the card's.
+    __ResetScript();
+    g_script[0].Verdicts[0].Kind = (enum SDVerdictKind)99;
+    __StartScript();
+    __RunScript();
+    assert(g_runnerStatus == OS_EINVALPARAMS && g_sequence.Failure == SDSequenceFailureHost);
+    assert(strstr(g_lastError, "step table error") != NULL);
 
     // End stops early with the given outcome and logs nothing.
     __ResetScript();
-    g_script[0].Verdicts[0] = SdStepEnd(OS_ENOENT);
+    g_script[0].Verdicts[0] = SDVerdictEnd(OS_ENOENT);
     __StartScript();
     __RunScript();
     assert(g_runnerStatus == OS_ENOENT && g_errorLogs == 0 && g_script[1].StartCalls == 0);
-    assert(g_sequence.Failure == SdSequenceFailureNone);
+    assert(g_sequence.Failure == SDSequenceFailureNone);
 
     // Finish ends successfully and skips the remaining steps.
     __ResetScript();
-    g_script[1].Verdicts[0] = SdStepFinish();
+    g_script[1].Verdicts[0] = SDVerdictEndSuccess();
     __StartScript();
     __RunScript();
     assert(g_runnerStatus == OS_EOK && g_script[2].StartCalls == 0);
@@ -1692,58 +1792,76 @@ TestRunnerFailures(void)
     __RunScript();
     assert(g_runnerStatus == OS_EBUSY && g_errorLogs == 1 && strstr(g_lastError, "second") != NULL);
     assert(g_script[1].FinishCalls == 0);
-    assert(g_sequence.Failure == SdSequenceFailureHost);
+    assert(g_sequence.Failure == SDSequenceFailureHost);
 
     // A failed Schedule call fails the step.
     __ResetScript();
-    g_script[0].Start = SdStartDelay(10);
+    g_script[0].Start = SDStartDelay(10);
     g_scheduleStatus = OS_EINVALPARAMS;
     __StartScript();
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EINVALPARAMS);
-    assert(g_sequence.Failure == SdSequenceFailureHost);
+    assert(g_sequence.Failure == SDSequenceFailureHost);
     printf("Runner failures passed\n");
 }
 
 static void
 TestRunnerHardwareRunning(void)
 {
-    SdResult_t result;
+    SDResult_t result;
 
     // Without proof that the hardware stopped, Finish is not called and the
-    // sequence ends with its own error.
+    // sequence fails with SDSequenceFailureNoStopProof. A request that
+    // reported no error still ends with one.
     __ResetScript();
     __StartScript();
     result = __Success(0);
     result.HardwareStopped = false;
     __Complete(&result);
-    assert(g_runnerDoneCount == 1 && g_runnerStatus == SD_SEQUENCE_HARDWARE_RUNNING);
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EUNKNOWN);
+    assert(g_sequence.Failure == SDSequenceFailureNoStopProof);
     assert(g_script[0].FinishCalls == 0 && g_script[1].StartCalls == 0);
     assert(g_errorLogs == 1 && strstr(g_lastError, "first") != NULL);
+
+    // The status stays the request's own, so a request that failed with
+    // OS_EINPROGRESS cannot be taken for one without stop proof.
+    __ResetScript();
+    __StartScript();
+    result = __Success(0);
+    result.Status = OS_ETIMEOUT;
+    result.HardwareStopped = false;
+    __Complete(&result);
+    assert(g_runnerStatus == OS_ETIMEOUT && g_sequence.Failure == SDSequenceFailureNoStopProof);
+    __ResetScript();
+    g_script[0].Verdicts[0] = SDVerdictFail(OS_EINPROGRESS);
+    __StartScript();
+    __RunScript();
+    assert(g_runnerStatus == OS_EINPROGRESS && g_sequence.Failure == SDSequenceFailureCommand);
 
     // The same while a cancellation is on its way.
     __ResetScript();
     __StartScript();
-    assert(SdSequenceCancel(&g_sequence) == OS_EOK);
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
     result = __Success(0);
     result.Status = OS_ECANCELLED;
     result.HardwareStopped = false;
     __Complete(&result);
-    assert(g_runnerDoneCount == 1 && g_runnerStatus == SD_SEQUENCE_HARDWARE_RUNNING);
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED);
+    assert(g_sequence.Failure == SDSequenceFailureNoStopProof);
     printf("Runner hardware not stopped passed\n");
 }
 
 static void
 TestRunnerCancel(void)
 {
-    SdResult_t result;
+    SDResult_t result;
 
     // A request in flight is stopped, and done follows its completion.
     __ResetScript();
     __StartScript();
-    assert(SdSequenceCancel(&g_sequence) == OS_EOK);
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
     assert(g_runnerDoneCount == 0);
     assert(g_eventCount == 2 && g_events[1].Kind == EventStop);
-    assert(SdSequenceCancel(&g_sequence) == OS_EOK);
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
     assert(g_eventCount == 2);
     result = __Success(0);
     result.Status = OS_ECANCELLED;
@@ -1751,13 +1869,13 @@ TestRunnerCancel(void)
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED);
     assert(g_script[0].FinishCalls == 0 && g_script[1].StartCalls == 0);
     assert(g_errorLogs == 0);
-    assert(SdSequenceCancel(&g_sequence) == OS_ENOENT);
+    assert(SDSequenceCancel(&g_sequence) == OS_ENOENT);
 
     // A request that finished before the stop took effect still ends the
     // sequence as cancelled.
     __ResetScript();
     __StartScript();
-    assert(SdSequenceCancel(&g_sequence) == OS_EOK);
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
     result = __Success(0);
     __Complete(&result);
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED);
@@ -1765,48 +1883,87 @@ TestRunnerCancel(void)
 
     // A pending delay is removed, and done is called at once.
     __ResetScript();
-    g_script[0].Start = SdStartDelay(1000);
+    g_script[0].Start = SDStartDelay(1000);
     __StartScript();
     assert(g_scheduled != NULL);
-    assert(SdSequenceCancel(&g_sequence) == OS_EOK);
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED);
     assert(g_scheduled == NULL);
     assert(g_eventCount == 2 && g_events[1].Kind == EventCancelWork);
     assert(g_script[1].StartCalls == 0);
-    assert(SdSequenceCancel(&g_sequence) == OS_ENOENT);
+    assert(SDSequenceCancel(&g_sequence) == OS_ENOENT);
 
     // Cancel on a sequence that never ran.
     __ResetScript();
-    assert(SdSequenceCancel(&g_sequence) == OS_ENOENT);
+    assert(SDSequenceCancel(&g_sequence) == OS_ENOENT);
+
+    // A delay the host no longer holds: nothing would end the wait, so the
+    // sequence ends at once.
+    __ResetScript();
+    g_script[0].Start = SDStartDelay(1000);
+    __StartScript();
+    g_cancelWorkStatus = OS_ENOENT;
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED);
+    assert(g_sequence.State == SDSequenceStateIdle && g_script[1].StartCalls == 0);
+
+    // A request the host no longer holds ends the same way.
+    __ResetScript();
+    __StartScript();
+    g_stopStatus = OS_ENOENT;
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED);
+    assert(g_pending == NULL && g_script[0].FinishCalls == 0);
+
+    // An error outside the host contract is returned. The delay or the
+    // completion that still follows ends the sequence as cancelled.
+    __ResetScript();
+    g_script[0].Start = SDStartDelay(1000);
+    __StartScript();
+    g_cancelWorkStatus = OS_EUNKNOWN;
+    assert(SDSequenceCancel(&g_sequence) == OS_EUNKNOWN);
+    assert(g_runnerDoneCount == 0 && g_scheduled != NULL);
+    assert(SDSequenceCancel(&g_sequence) == OS_EOK);
+    __RunScheduled();
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED && g_script[1].StartCalls == 0);
+
+    __ResetScript();
+    __StartScript();
+    g_stopStatus = OS_EUNKNOWN;
+    assert(SDSequenceCancel(&g_sequence) == OS_EUNKNOWN);
+    assert(g_runnerDoneCount == 0 && g_pending != NULL);
+    result = __Success(0);
+    __Complete(&result);
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ECANCELLED && g_script[0].FinishCalls == 0);
     printf("Runner cancellation passed\n");
 }
 
 static void
 TestRunnerArguments(void)
 {
-    SdStep_t broken[2];
+    SDStep_t broken[2];
 
     __ResetScript();
     memcpy(broken, g_scriptSteps, sizeof(broken));
     broken[1].Start = NULL;
-    assert(SdSequenceStart(&g_sequence, &g_host, "test", broken, 2, __RunnerDone, &g_runnerContext) == OS_EINVALPARAMS);
+    assert(SDSequenceStart(&g_sequence, &g_host, "test", broken, 2, __RunnerDone, &g_runnerContext) == OS_EINVALPARAMS);
     broken[1] = g_scriptSteps[1];
     broken[0].Name = NULL;
-    assert(SdSequenceStart(&g_sequence, &g_host, "test", broken, 2, __RunnerDone, &g_runnerContext) == OS_EINVALPARAMS);
-    assert(SdSequenceStart(&g_sequence, &g_host, "test", g_scriptSteps, 0, __RunnerDone, &g_runnerContext) == OS_EINVALPARAMS);
-    assert(SdSequenceStart(&g_sequence, &g_host, "test", g_scriptSteps, 4, NULL, &g_runnerContext) == OS_EINVALPARAMS);
+    assert(SDSequenceStart(&g_sequence, &g_host, "test", broken, 2, __RunnerDone, &g_runnerContext) == OS_EINVALPARAMS);
+    assert(SDSequenceStart(&g_sequence, &g_host, "test", g_scriptSteps, 0, __RunnerDone, &g_runnerContext) == OS_EINVALPARAMS);
+    assert(SDSequenceStart(&g_sequence, &g_host, "test", g_scriptSteps, 4, NULL, &g_runnerContext) == OS_EINVALPARAMS);
     assert(g_runnerDoneCount == 0 && g_eventCount == 0);
 
     // A step that submits without a Finish function fails.
     broken[0] = g_scriptSteps[0];
     broken[0].Finish = NULL;
-    assert(SdSequenceStart(&g_sequence, &g_host, "test", broken, 1, __RunnerDone, &g_runnerContext) == OS_EOK);
+    assert(SDSequenceStart(&g_sequence, &g_host, "test", broken, 1, __RunnerDone, &g_runnerContext) == OS_EOK);
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EINVALPARAMS);
 
     // A running sequence cannot start again.
     __ResetScript();
     __StartScript();
-    assert(SdSequenceStart(&g_sequence, &g_host, "test", g_scriptSteps, 4, __RunnerDone, &g_runnerContext) == OS_EBUSY);
+    assert(SDSequenceStart(&g_sequence, &g_host, "test", g_scriptSteps, 4, __RunnerDone, &g_runnerContext) == OS_EBUSY);
     __RunScript();
     assert(g_runnerStatus == OS_EOK);
     printf("Runner arguments passed\n");
@@ -1827,20 +1984,20 @@ TestSetupVersion2(void)
     __ExpectIdentification(false, 25000000U);
     __CheckEvents();
 
-    assert(g_setupResult == SdCardSetupReady && g_setupStatus == OS_EOK);
-    assert(g_card.State == SdCardStateReady);
+    assert(g_setupResult == SDCardSetupReady && g_setupStatus == OS_EOK);
+    assert(g_card.State == SDCardStateReady);
     assert(g_card.Host == &g_host);
     assert(g_card.MediaGeneration == 1);
     assert(g_card.RelativeAddress == CARD_ADDRESS);
     assert(g_card.SectorCount == 67108864ULL);
-    assert(g_card.Addressing == SdCardAddressingSectors);
-    assert(g_card.Width == SdBusWidth1 && g_card.Timing == SdBusTimingDefault);
+    assert(g_card.Addressing == SDCardAddressingSectors);
+    assert(g_card.Width == SDBusWidth1 && g_card.Timing == SDBusTimingDefault);
     assert(g_card.ClockHz == 25000000U);
     assert(!g_card.WriteProtected);
-    assert(strcmp(g_card.Identity.ProductName, "SU04G") == 0);
-    assert(g_card.Identity.SerialNumber == 0x12345678U);
-    assert(g_card.CardData.Structure == SD_CSD_VERSION_2);
-    assert(g_card.Configuration.BusWidths == (SD_SCR_BUS_WIDTH_1 | SD_SCR_BUS_WIDTH_4));
+    assert(strcmp(g_card.SDRegisters.Cid.ProductName, "SU04G") == 0);
+    assert(g_card.SDRegisters.Cid.SerialNumber == 0x12345678U);
+    assert(g_card.SDRegisters.Csd.Structure == SD_CSD_VERSION_2);
+    assert(g_card.SDRegisters.Scr.BusWidths == (SD_SCR_BUS_WIDTH_1 | SD_SCR_BUS_WIDTH_4));
     // One line when setup starts and one with the card, nothing else.
     assert(g_errorLogs == 0 && g_traceLogs == 2);
 
@@ -1848,9 +2005,9 @@ TestSetupVersion2(void)
     __ModelVersion2(&model);
     __StartSetup();
     assert(g_card.MediaGeneration == 2);
-    assert(SdCardSetup(&g_card, &g_host, __SetupDone, &g_setupContext) == OS_EBUSY);
+    assert(SDCardSetup(&g_card, &g_host, __SetupDone, &g_setupContext) == OS_EBUSY);
     __RunCard(&model);
-    assert(g_setupResult == SdCardSetupReady);
+    assert(g_setupResult == SDCardSetupReady);
     printf("Setup of a version 2 high capacity card passed\n");
 }
 
@@ -1865,17 +2022,17 @@ TestSetupLegacy(void)
     __ModelLegacy(&model);
     __Setup(&model);
     __ExpectPowerCycle(400000, POWER_ON_BASE_US + 185);
-    __ExpectCommand(0, 0, SdResponseNone);
-    __ExpectCommand(8, 0x1AA, SdResponseR7);
-    __ExpectCommand(55, 0, SdResponseR1);
-    __ExpectCommand(41, 0x00300000U, SdResponseR3);
+    __ExpectCommand(0, 0, SDResponseNone);
+    __ExpectCommand(8, 0x1AA, SDResponseR7);
+    __ExpectCommand(55, 0, SDResponseR1);
+    __ExpectCommand(41, 0x00300000U, SDResponseR3);
     __ExpectIdentification(true, 25000000U);
     __CheckEvents();
 
-    assert(g_setupResult == SdCardSetupReady);
-    assert(g_card.Addressing == SdCardAddressingBytes);
+    assert(g_setupResult == SDCardSetupReady);
+    assert(g_card.Addressing == SDCardAddressingBytes);
     assert(g_card.SectorCount == 4194304ULL);
-    assert(g_card.CardData.Structure == SD_CSD_VERSION_1);
+    assert(g_card.SDRegisters.Csd.Structure == SD_CSD_VERSION_1);
     assert(g_errorLogs == 0);
     printf("Setup of a legacy byte addressed card passed\n");
 }
@@ -1891,8 +2048,8 @@ TestSetupInterfaceCondition(void)
     model.WrongEcho = true;
     __Setup(&model);
     __ExpectPowerCycle(400000, POWER_ON_BASE_US + 185);
-    __ExpectCommand(0, 0, SdResponseNone);
-    __ExpectCommand(8, 0x1AA, SdResponseR7);
+    __ExpectCommand(0, 0, SDResponseNone);
+    __ExpectCommand(8, 0x1AA, SDResponseR7);
     __CheckEvents();
     __ExpectSetupFailed(OS_EPROTOCOL, "CMD8");
 
@@ -1940,12 +2097,12 @@ TestSetupOperatingCondition(void)
     __ExpectVersion2Start(0x40300000U);
     for (i = 0; i < 3; i++) {
         __ExpectDelay(OCR_RETRY_US);
-        __ExpectCommand(55, 0, SdResponseR1);
-        __ExpectCommand(41, 0x40300000U, SdResponseR3);
+        __ExpectCommand(55, 0, SDResponseR1);
+        __ExpectCommand(41, 0x40300000U, SDResponseR3);
     }
     __ExpectIdentification(false, 25000000U);
     __CheckEvents();
-    assert(g_setupResult == SdCardSetupReady);
+    assert(g_setupResult == SDCardSetupReady);
 
     // A card that never gets ready: one attempt plus 100 repeats, each 10 ms
     // apart, which uses up the one second budget.
@@ -1956,8 +2113,8 @@ TestSetupOperatingCondition(void)
     __ExpectVersion2Start(0x40300000U);
     for (i = 0; i < 100; i++) {
         __ExpectDelay(OCR_RETRY_US);
-        __ExpectCommand(55, 0, SdResponseR1);
-        __ExpectCommand(41, 0x40300000U, SdResponseR3);
+        __ExpectCommand(55, 0, SDResponseR1);
+        __ExpectCommand(41, 0x40300000U, SDResponseR3);
     }
     __CheckEvents();
     assert(__CountCommands(41) == 101 && __CountCommands(55) == 101);
@@ -1971,7 +2128,7 @@ TestSetupOperatingCondition(void)
     __Setup(&model);
     assert(g_events[7].Kind == EventCommand && g_events[7].Request.Opcode == 41);
     assert(g_events[7].Request.Argument == 0x40FF8000U);
-    assert(g_setupResult == SdCardSetupReady);
+    assert(g_setupResult == SDCardSetupReady);
 
     // A host without any SD voltage cannot set up a card.
     __ResetHost();
@@ -2003,12 +2160,12 @@ TestSetupNoCard(void)
     model.Kind = CardEmpty;
     __Setup(&model);
     __ExpectPowerCycle(400000, POWER_ON_BASE_US + 185);
-    __ExpectCommand(0, 0, SdResponseNone);
-    __ExpectCommand(8, 0x1AA, SdResponseR7);
-    __ExpectCommand(55, 0, SdResponseR1);
+    __ExpectCommand(0, 0, SDResponseNone);
+    __ExpectCommand(8, 0x1AA, SDResponseR7);
+    __ExpectCommand(55, 0, SDResponseR1);
     __CheckEvents();
-    assert(g_setupResult == SdCardSetupNoCard && g_setupStatus == OS_ENOENT);
-    assert(g_card.State == SdCardStateNoCard);
+    assert(g_setupResult == SDCardSetupNoCard && g_setupStatus == OS_ENOENT);
+    assert(g_card.State == SDCardStateNoCard);
     assert(g_errorLogs == 0 && g_traceLogs == 1);
 
     // A device that answers CMD55 without APP_CMD is no SD card either.
@@ -2017,7 +2174,7 @@ TestSetupNoCard(void)
     model.NoAppCommand = true;
     __Setup(&model);
     assert(g_eventCount == 7);
-    assert(g_setupResult == SdCardSetupNoCard && g_errorLogs == 0);
+    assert(g_setupResult == SDCardSetupNoCard && g_errorLogs == 0);
 
     // Nor one that answers CMD55 but not ACMD41.
     __ResetHost();
@@ -2025,7 +2182,7 @@ TestSetupNoCard(void)
     model.SilentOpCond = true;
     __Setup(&model);
     assert(g_eventCount == 8);
-    assert(g_setupResult == SdCardSetupNoCard && g_errorLogs == 0);
+    assert(g_setupResult == SDCardSetupNoCard && g_errorLogs == 0);
 
     // A card that answered CMD8 and then stops answering has failed.
     __ResetHost();
@@ -2065,19 +2222,19 @@ TestSetupRelativeAddress(void)
     model.ZeroAddressAnswers = 2;
     __Setup(&model);
     __ExpectVersion2Start(0x40300000U);
-    __ExpectCommand(2, 0, SdResponseR2);
-    __ExpectCommand(3, 0, SdResponseR6);
-    __ExpectCommand(3, 0, SdResponseR6);
-    __ExpectCommand(3, 0, SdResponseR6);
-    __ExpectCommand(9, address, SdResponseR2);
-    __ExpectCommand(7, address, SdResponseR1b);
-    __ExpectCommand(55, address, SdResponseR1);
-    __ExpectCommand(51, 0, SdResponseR1);
-    __ExpectCommand(13, address, SdResponseR1);
+    __ExpectCommand(2, 0, SDResponseR2);
+    __ExpectCommand(3, 0, SDResponseR6);
+    __ExpectCommand(3, 0, SDResponseR6);
+    __ExpectCommand(3, 0, SDResponseR6);
+    __ExpectCommand(9, address, SDResponseR2);
+    __ExpectCommand(7, address, SDResponseR1b);
+    __ExpectCommand(55, address, SDResponseR1);
+    __ExpectCommand(51, 0, SDResponseR1);
+    __ExpectCommand(13, address, SDResponseR1);
     __Expect(EventCardState);
-    __ExpectBus(25000000U, SdBusPowerOn);
+    __ExpectBus(25000000U, SDBusPowerOn);
     __CheckEvents();
-    assert(g_setupResult == SdCardSetupReady && g_card.RelativeAddress == CARD_ADDRESS);
+    assert(g_setupResult == SDCardSetupReady && g_card.RelativeAddress == CARD_ADDRESS);
 
     // Three zero addresses fail setup.
     __ResetHost();
@@ -2171,7 +2328,7 @@ TestSetupTransportErrors(void)
     model.FaultStatus = OS_ENOENT;
     model.FaultTransport = SD_TRANSPORT_CARD_REMOVED;
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupNoCard && g_setupStatus == OS_ENOENT);
+    assert(g_setupResult == SDCardSetupNoCard && g_setupStatus == OS_ENOENT);
     printf("Setup transport errors passed\n");
 }
 
@@ -2187,8 +2344,8 @@ TestSetupScrRead(void)
     model.FaultStatus = OS_EOK;
     model.FaultHardwareRunning = true;
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupFailed && g_setupStatus == SD_SEQUENCE_HARDWARE_RUNNING);
-    assert(g_card.Configuration.BusWidths == 0);
+    assert(g_setupResult == SDCardSetupNoStopProof && g_setupStatus == OS_EUNKNOWN);
+    assert(g_card.SDRegisters.Scr.BusWidths == 0);
     assert(g_errorLogs == 1 && strstr(g_lastError, "ACMD51") != NULL);
 
     // A control buffer that is not four-byte aligned.
@@ -2197,14 +2354,14 @@ TestSetupScrRead(void)
     __ModelVersion2(&model);
     __Setup(&model);
     assert(__CountCommands(51) == 0);
-    __ExpectSetupHostFailed(OS_EINVALPARAMS, "ACMD51");
+    __ExpectControlBufferRefused(OS_EINVALPARAMS, "ACMD51", "not 4-byte aligned for CMD51");
 
     // A host without a control buffer.
     __ResetHost();
     g_host.ControlBuffer = NULL;
     __ModelVersion2(&model);
     __Setup(&model);
-    __ExpectSetupHostFailed(OS_ENOTSUPPORTED, "ACMD51");
+    __ExpectControlBufferRefused(OS_ENOTSUPPORTED, "ACMD51", "the host has none");
     printf("Setup SCR read passed\n");
 }
 
@@ -2236,7 +2393,7 @@ TestSetupBus(void)
     assert(g_events[2].Kind == EventBus && g_events[2].Bus.ClockHz == 250000U);
     assert(g_events[3].DelayUs == POWER_ON_BASE_US + 296U);
     assert(g_events[g_eventCount - 1].Bus.ClockHz == 250000U);
-    assert(g_setupResult == SdCardSetupReady);
+    assert(g_setupResult == SDCardSetupReady);
 
     // A host with a 20 MHz maximum raises the clock to 20 MHz only.
     __ResetHost();
@@ -2278,8 +2435,8 @@ TestSetupBus(void)
 }
 
 // Every step of setup that fails in the host, before a command reaches the
-// card, reports SdCardSetupHostFailed with the host's error. A card command
-// that fails right after a host step still reports SdCardSetupFailed.
+// card, reports SDCardSetupHostFailed with the host's error. A card command
+// that fails right after a host step still reports SDCardSetupFailed.
 static void
 TestSetupHostFailures(void)
 {
@@ -2305,7 +2462,7 @@ TestSetupHostFailures(void)
         __Setup(&model);
         assert(g_submitCount == setBusSteps[i].Submits);
         __ExpectSetupHostFailed(OS_EDEVFAULT, setBusSteps[i].StepName);
-        assert(g_card.Setup.Sequence.Failure == SdSequenceFailureHost);
+        assert(g_card.Setup.Sequence.Failure == SDSequenceFailureHost);
     }
 
     // The host refuses a command: the card never sees it.
@@ -2322,7 +2479,7 @@ TestSetupHostFailures(void)
     g_submitFailStatus = OS_ENOENT;
     __ModelVersion2(&model);
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupNoCard && g_setupStatus == OS_ENOENT);
+    assert(g_setupResult == SDCardSetupNoCard && g_setupStatus == OS_ENOENT);
 
     // Reading the write protect switch fails.
     __ResetHost();
@@ -2339,7 +2496,7 @@ TestSetupHostFailures(void)
     model.FaultTransport = SD_TRANSPORT_COMMAND_CRC;
     __Setup(&model);
     __ExpectSetupFailed(OS_EDEVFAULT, "CMD0");
-    assert(g_card.Setup.Sequence.Failure == SdSequenceFailureCommand);
+    assert(g_card.Setup.Sequence.Failure == SDSequenceFailureCommand);
     printf("Setup host failures passed\n");
 }
 
@@ -2350,33 +2507,33 @@ TestSetupWriteProtect(void)
 
     // The switch is set.
     __ResetHost();
-    g_cardState = SD_CARD_STATE_PRESENT | SD_CARD_STATE_WRITE_PROTECTED;
+    g_cardState = SD_SLOT_SWITCH_CARD_PRESENT | SD_SLOT_SWITCH_WRITE_PROTECTED;
     __ModelVersion2(&model);
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupReady && g_card.WriteProtected);
+    assert(g_setupResult == SDCardSetupReady && g_card.WriteProtected);
 
     // The CSD says the card is protected for now.
     __ResetHost();
     __ModelVersion2(&model);
     __PutBits(model.Csd, 12, 1, 1);
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupReady && g_card.WriteProtected);
+    assert(g_setupResult == SDCardSetupReady && g_card.WriteProtected);
 
     // No working card detect: the CSD decides.
     __ResetHost();
-    g_cardState = SD_CARD_STATE_PRESENT | SD_CARD_STATE_WRITE_PROTECTED;
+    g_cardState = SD_SLOT_SWITCH_CARD_PRESENT | SD_SLOT_SWITCH_WRITE_PROTECTED;
     g_cardStateStatus = OS_ENOTSUPPORTED;
     __ModelVersion2(&model);
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupReady && !g_card.WriteProtected);
+    assert(g_setupResult == SDCardSetupReady && !g_card.WriteProtected);
 
     // A host without a switch is not asked.
     __ResetHost();
     g_host.Limits.Flags = SD_HOST_FLAG_REMOVABLE;
-    g_cardState = SD_CARD_STATE_PRESENT | SD_CARD_STATE_WRITE_PROTECTED;
+    g_cardState = SD_SLOT_SWITCH_CARD_PRESENT | SD_SLOT_SWITCH_WRITE_PROTECTED;
     __ModelVersion2(&model);
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupReady && !g_card.WriteProtected);
+    assert(g_setupResult == SDCardSetupReady && !g_card.WriteProtected);
     assert(g_events[g_eventCount - 2].Kind == EventCommand);
 
     // The card is gone by the end of setup.
@@ -2384,7 +2541,7 @@ TestSetupWriteProtect(void)
     g_cardState = 0;
     __ModelVersion2(&model);
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupNoCard && g_setupStatus == OS_ENOENT);
+    assert(g_setupResult == SDCardSetupNoCard && g_setupStatus == OS_ENOENT);
     printf("Setup write protection passed\n");
 }
 
@@ -2392,7 +2549,7 @@ static void
 TestSetupCancel(void)
 {
     struct CardModel model;
-    SdResult_t       result;
+    SDResult_t       result;
     int              guard;
 
     // Cancel while ACMD41 waits for its next attempt.
@@ -2410,9 +2567,9 @@ TestSetupCancel(void)
         }
     }
     assert(g_scheduled != NULL && g_setupDoneCount == 0);
-    assert(SdCardSetupCancel(&g_card) == OS_EOK);
-    assert(g_setupDoneCount == 1 && g_setupResult == SdCardSetupFailed && g_setupStatus == OS_ECANCELLED);
-    assert(g_scheduled == NULL && g_card.State == SdCardStateFailed && g_errorLogs == 0);
+    assert(SDCardSetupCancel(&g_card) == OS_EOK);
+    assert(g_setupDoneCount == 1 && g_setupResult == SDCardSetupFailed && g_setupStatus == OS_ECANCELLED);
+    assert(g_scheduled == NULL && g_card.State == SDCardStateFailed && g_errorLogs == 0);
 
     // Cancel while CMD2 is with the host.
     __ResetHost();
@@ -2428,13 +2585,13 @@ TestSetupCancel(void)
         }
     }
     assert(g_pending != NULL);
-    assert(SdCardSetupCancel(&g_card) == OS_EOK);
+    assert(SDCardSetupCancel(&g_card) == OS_EOK);
     assert(g_events[g_eventCount - 1].Kind == EventStop && g_setupDoneCount == 0);
     result = __Success(0);
     result.Status = OS_ECANCELLED;
     __Complete(&result);
     assert(g_setupDoneCount == 1 && g_setupStatus == OS_ECANCELLED);
-    assert(SdCardSetupCancel(&g_card) == OS_ENOENT);
+    assert(SDCardSetupCancel(&g_card) == OS_ENOENT);
     printf("Setup cancellation passed\n");
 }
 
@@ -2459,7 +2616,7 @@ __ResetFeatureHost(void)
 {
     __ResetHost();
     g_host.Limits.BusWidths = SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4;
-    g_host.Limits.Flags |= SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings |= SD_HOST_TIMING_HIGH_SPEED;
 }
 
 // A version 2 setup from power on up to ACMD51.
@@ -2467,12 +2624,12 @@ static void
 __ExpectUntilScr(void)
 {
     __ExpectVersion2Start(0x40300000U);
-    __ExpectCommand(2, 0, SdResponseR2);
-    __ExpectCommand(3, 0, SdResponseR6);
-    __ExpectCommand(9, ADDRESS_ARG, SdResponseR2);
-    __ExpectCommand(7, ADDRESS_ARG, SdResponseR1b);
-    __ExpectCommand(55, ADDRESS_ARG, SdResponseR1);
-    __ExpectCommand(51, 0, SdResponseR1);
+    __ExpectCommand(2, 0, SDResponseR2);
+    __ExpectCommand(3, 0, SDResponseR6);
+    __ExpectCommand(9, ADDRESS_ARG, SDResponseR2);
+    __ExpectCommand(7, ADDRESS_ARG, SDResponseR1b);
+    __ExpectCommand(55, ADDRESS_ARG, SDResponseR1);
+    __ExpectCommand(51, 0, SDResponseR1);
 }
 
 // The card switches first, then the host, then the SD status is read on
@@ -2480,48 +2637,48 @@ __ExpectUntilScr(void)
 static void
 __ExpectWidthSwitch(void)
 {
-    __ExpectCommand(55, ADDRESS_ARG, SdResponseR1);
-    __ExpectCommand(6, 2, SdResponseR1);
-    __ExpectBusWith(400000U, SdBusWidth4, SdBusTimingDefault, SdBusPowerOn);
-    __ExpectCommand(55, ADDRESS_ARG, SdResponseR1);
-    __ExpectCommand(13, 0, SdResponseR1);
+    __ExpectCommand(55, ADDRESS_ARG, SDResponseR1);
+    __ExpectCommand(6, 2, SDResponseR1);
+    __ExpectBusWith(400000U, SDBusWidth4, SDBusTimingDefault, SDBusPowerOn);
+    __ExpectCommand(55, ADDRESS_ARG, SDResponseR1);
+    __ExpectCommand(13, 0, SDResponseR1);
 }
 
 // Check mode, switch mode, the 8 clock wait and then the host timing, still
 // at the setup clock.
 static void
 __ExpectSpeedSwitch(
-    _In_ enum SdBusWidth width)
+    _In_ enum SDBusWidth width)
 {
-    __ExpectCommand(6, SWITCH_CHECK_ARG, SdResponseR1);
-    __ExpectCommand(6, SWITCH_SET_ARG, SdResponseR1);
+    __ExpectCommand(6, SWITCH_CHECK_ARG, SDResponseR1);
+    __ExpectCommand(6, SWITCH_SET_ARG, SDResponseR1);
     __ExpectDelay(SWITCH_WAIT_US);
-    __ExpectBusWith(400000U, width, SdBusTimingHighSpeed, SdBusPowerOn);
+    __ExpectBusWith(400000U, width, SDBusTimingHighSpeed, SDBusPowerOn);
 }
 
 // CMD13, the write protect switch and the data clock.
 static void
 __ExpectFinal(
     _In_ uint32_t         clockHz,
-    _In_ enum SdBusWidth  width,
-    _In_ enum SdBusTiming timing)
+    _In_ enum SDBusWidth  width,
+    _In_ enum SDBusTiming timing)
 {
-    __ExpectCommand(13, ADDRESS_ARG, SdResponseR1);
+    __ExpectCommand(13, ADDRESS_ARG, SDResponseR1);
     __Expect(EventCardState);
-    __ExpectBusWith(clockHz, width, timing, SdBusPowerOn);
+    __ExpectBusWith(clockHz, width, timing, SDBusPowerOn);
 }
 
 static void
 __ExpectReady(
-    _In_ enum SdBusWidth  width,
-    _In_ enum SdBusTiming timing,
+    _In_ enum SDBusWidth  width,
+    _In_ enum SDBusTiming timing,
     _In_ uint32_t         clockHz)
 {
-    if (g_setupResult != SdCardSetupReady) {
+    if (g_setupResult != SDCardSetupReady) {
         fprintf(stderr, "setup result %d after \"%s\"\n", (int)g_setupResult, g_lastError);
     }
-    assert(g_setupResult == SdCardSetupReady && g_setupStatus == OS_EOK);
-    assert(g_card.State == SdCardStateReady);
+    assert(g_setupResult == SDCardSetupReady && g_setupStatus == OS_EOK);
+    assert(g_card.State == SDCardStateReady);
     assert(g_card.Width == width && g_card.Timing == timing && g_card.ClockHz == clockHz);
     assert(g_errorLogs == 0);
 }
@@ -2536,10 +2693,10 @@ TestSetupFourLinesHighSpeed(void)
     __Setup(&model);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectSpeedSwitch(SdBusWidth4);
-    __ExpectFinal(50000000U, SdBusWidth4, SdBusTimingHighSpeed);
+    __ExpectSpeedSwitch(SDBusWidth4);
+    __ExpectFinal(50000000U, SDBusWidth4, SDBusTimingHighSpeed);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
     assert(model.BusWidthArgument == 2 && model.AccessMode == 1);
     // Setup start, card ready, four lines and high-speed timing.
     assert(g_traceLogs == 4);
@@ -2548,7 +2705,7 @@ TestSetupFourLinesHighSpeed(void)
     __ResetFeatureHost();
     __ModelLegacy(&model);
     __Setup(&model);
-    __ExpectReady(SdBusWidth4, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
     printf("Setup with four data lines and high speed passed\n");
 }
 
@@ -2563,10 +2720,10 @@ TestSetupWithoutFeatures(void)
     model.Scr[1] = 0x31;
     __Setup(&model);
     __ExpectUntilScr();
-    __ExpectSpeedSwitch(SdBusWidth1);
-    __ExpectFinal(50000000U, SdBusWidth1, SdBusTimingHighSpeed);
+    __ExpectSpeedSwitch(SDBusWidth1);
+    __ExpectFinal(50000000U, SDBusWidth1, SDBusTimingHighSpeed);
     __CheckEvents();
-    __ExpectReady(SdBusWidth1, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 50000000U);
 
     // A host wired for one line: the same.
     __ResetFeatureHost();
@@ -2574,21 +2731,21 @@ TestSetupWithoutFeatures(void)
     __ModelVersion2(&model);
     __Setup(&model);
     __ExpectUntilScr();
-    __ExpectSpeedSwitch(SdBusWidth1);
-    __ExpectFinal(50000000U, SdBusWidth1, SdBusTimingHighSpeed);
+    __ExpectSpeedSwitch(SDBusWidth1);
+    __ExpectFinal(50000000U, SDBusWidth1, SDBusTimingHighSpeed);
     __CheckEvents();
-    __ExpectReady(SdBusWidth1, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 50000000U);
 
     // A host without high speed: four lines, no CMD6, 25 MHz.
     __ResetFeatureHost();
-    g_host.Limits.Flags &= ~SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings &= ~SD_HOST_TIMING_HIGH_SPEED;
     __ModelVersion2(&model);
     __Setup(&model);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectFinal(25000000U, SdBusWidth4, SdBusTimingDefault);
+    __ExpectFinal(25000000U, SDBusWidth4, SDBusTimingDefault);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
 
     // A card that follows version 1.0 or 1.01 (SD_SPEC 0) has no CMD6.
     __ResetFeatureHost();
@@ -2597,16 +2754,16 @@ TestSetupWithoutFeatures(void)
     __Setup(&model);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectFinal(25000000U, SdBusWidth4, SdBusTimingDefault);
+    __ExpectFinal(25000000U, SDBusWidth4, SDBusTimingDefault);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
 
     // A card that follows version 1.10 (SD_SPEC 1) has CMD6.
     __ResetFeatureHost();
     __ModelVersion2(&model);
     model.Scr[0] = 0x01;
     __Setup(&model);
-    __ExpectReady(SdBusWidth4, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
 
     // A card outside command class 10 (CSD bit 94) has no CMD6.
     __ResetFeatureHost();
@@ -2614,7 +2771,7 @@ TestSetupWithoutFeatures(void)
     __PutBits(model.Csd, 94, 1, 0);
     __Setup(&model);
     assert(__CountCommands(6) == 1);
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
     printf("Setup without four lines or high speed passed\n");
 }
 
@@ -2631,10 +2788,10 @@ TestSetupSpeedNotOffered(void)
     __Setup(&model);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectCommand(6, SWITCH_CHECK_ARG, SdResponseR1);
-    __ExpectFinal(25000000U, SdBusWidth4, SdBusTimingDefault);
+    __ExpectCommand(6, SWITCH_CHECK_ARG, SDResponseR1);
+    __ExpectFinal(25000000U, SDBusWidth4, SDBusTimingDefault);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
     assert(g_traceLogs == 4 && model.AccessMode == 0);
 
     // A card that names function 1 without listing it as supported.
@@ -2644,7 +2801,7 @@ TestSetupSpeedNotOffered(void)
     model.EchoSelection = true;
     __Setup(&model);
     assert(__CountCommands(6) == 2);
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
 
     // A check mode status the decoder rejects changes nothing either.
     __ResetFeatureHost();
@@ -2652,7 +2809,7 @@ TestSetupSpeedNotOffered(void)
     model.SwitchVersion = 7;
     __Setup(&model);
     assert(__CountCommands(6) == 2);
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
 
     // Nor does an error bit in the answer to check mode.
     __ResetFeatureHost();
@@ -2661,7 +2818,7 @@ TestSetupSpeedNotOffered(void)
     model.CardErrorBits = SD_R1_ERROR;
     __Setup(&model);
     assert(__CountCommands(6) == 2);
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
 
     // Switch mode reports the error value: the card stays at default speed.
     __ResetFeatureHost();
@@ -2670,18 +2827,18 @@ TestSetupSpeedNotOffered(void)
     __Setup(&model);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectCommand(6, SWITCH_CHECK_ARG, SdResponseR1);
-    __ExpectCommand(6, SWITCH_SET_ARG, SdResponseR1);
-    __ExpectFinal(25000000U, SdBusWidth4, SdBusTimingDefault);
+    __ExpectCommand(6, SWITCH_CHECK_ARG, SDResponseR1);
+    __ExpectCommand(6, SWITCH_SET_ARG, SDResponseR1);
+    __ExpectFinal(25000000U, SDBusWidth4, SDBusTimingDefault);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
 
     // Switch mode reports another function: the card's timing is unknown.
     __ResetFeatureHost();
     __ModelVersion2(&model);
     model.SwitchSelection = 0;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupHighSpeedFailed, OS_EPROTOCOL, "CMD6 SWITCH_FUNC switch");
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EPROTOCOL, "CMD6 SWITCH_FUNC switch");
     printf("Setup when the card offers no high speed passed\n");
 }
 
@@ -2698,12 +2855,12 @@ TestSetupWidthRefused(void)
     model.CardErrorBits = SD_R1_ERROR;
     __Setup(&model);
     __ExpectUntilScr();
-    __ExpectCommand(55, ADDRESS_ARG, SdResponseR1);
-    __ExpectCommand(6, 2, SdResponseR1);
-    __ExpectSpeedSwitch(SdBusWidth1);
-    __ExpectFinal(50000000U, SdBusWidth1, SdBusTimingHighSpeed);
+    __ExpectCommand(55, ADDRESS_ARG, SDResponseR1);
+    __ExpectCommand(6, 2, SDResponseR1);
+    __ExpectSpeedSwitch(SDBusWidth1);
+    __ExpectFinal(50000000U, SDBusWidth1, SDBusTimingHighSpeed);
     __CheckEvents();
-    __ExpectReady(SdBusWidth1, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 50000000U);
 
     // ACMD6 without an answer, as for an illegal command.
     __ResetFeatureHost();
@@ -2711,7 +2868,7 @@ TestSetupWidthRefused(void)
     model.SilentBusWidth = true;
     __Setup(&model);
     assert(__CountCommands(6) == 3);
-    __ExpectReady(SdBusWidth1, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 50000000U);
 
     // CMD55 before ACMD6 with an error bit.
     __ResetFeatureHost();
@@ -2720,16 +2877,16 @@ TestSetupWidthRefused(void)
     model.CardErrorBits = SD_R1_ERROR;
     __Setup(&model);
     assert(__CountCommands(6) == 2);
-    __ExpectReady(SdBusWidth1, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 50000000U);
 
     // After a refused width, a later failure is no width failure.
     __ResetFeatureHost();
-    g_host.Limits.Flags &= ~SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings &= ~SD_HOST_TIMING_HIGH_SPEED;
     __ModelVersion2(&model);
     model.SilentBusWidth = true;
     model.FinalState = SD_STATE_STANDBY;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupFailed, OS_EPROTOCOL, "CMD13");
+    __ExpectSetupResult(SDCardSetupFailed, OS_EPROTOCOL, "CMD13");
     printf("Setup when the card refuses four lines passed\n");
 }
 
@@ -2739,16 +2896,16 @@ TestSetupFeatureFailures(void)
     static const struct {
         int                    Number;
         uint32_t               Transport;
-        enum SdCardSetupResult Result;
+        enum SDCardSetupResult Result;
         const char*            Name;
     } faults[] = {
-        { NUMBER_WIDTH_APP,    SD_TRANSPORT_COMMAND_CRC, SdCardSetupBusWidthFailed,  "CMD55 APP_CMD for ACMD6" },
-        { NUMBER_BUS_WIDTH,    SD_TRANSPORT_COMMAND_CRC, SdCardSetupBusWidthFailed,  "ACMD6" },
-        { NUMBER_STATUS_APP,   SD_TRANSPORT_COMMAND_CRC, SdCardSetupBusWidthFailed,  "CMD55 APP_CMD for ACMD13" },
-        { NUMBER_SD_STATUS,    SD_TRANSPORT_DATA_CRC,    SdCardSetupBusWidthFailed,  "ACMD13" },
-        { NUMBER_SWITCH_CHECK, SD_TRANSPORT_DATA_CRC,    SdCardSetupHighSpeedFailed, "CMD6 SWITCH_FUNC check" },
-        { NUMBER_SWITCH,       SD_TRANSPORT_COMMAND_CRC, SdCardSetupHighSpeedFailed, "CMD6 SWITCH_FUNC switch" },
-        { NUMBER_SEND_STATUS,  SD_TRANSPORT_COMMAND_CRC, SdCardSetupHighSpeedFailed, "CMD13" },
+        { NUMBER_WIDTH_APP,    SD_TRANSPORT_COMMAND_CRC, SDCardSetupBusWidthFailed,  "CMD55 APP_CMD for ACMD6" },
+        { NUMBER_BUS_WIDTH,    SD_TRANSPORT_COMMAND_CRC, SDCardSetupBusWidthFailed,  "ACMD6" },
+        { NUMBER_STATUS_APP,   SD_TRANSPORT_COMMAND_CRC, SDCardSetupBusWidthFailed,  "CMD55 APP_CMD for ACMD13" },
+        { NUMBER_SD_STATUS,    SD_TRANSPORT_DATA_CRC,    SDCardSetupBusWidthFailed,  "ACMD13" },
+        { NUMBER_SWITCH_CHECK, SD_TRANSPORT_DATA_CRC,    SDCardSetupTimingFailed, "CMD6 SWITCH_FUNC check" },
+        { NUMBER_SWITCH,       SD_TRANSPORT_COMMAND_CRC, SDCardSetupTimingFailed, "CMD6 SWITCH_FUNC switch" },
+        { NUMBER_SEND_STATUS,  SD_TRANSPORT_COMMAND_CRC, SDCardSetupTimingFailed, "CMD13" },
     };
     struct CardModel model;
     unsigned int     i;
@@ -2772,7 +2929,7 @@ TestSetupFeatureFailures(void)
     model.FaultStatus = OS_ETIMEOUT;
     model.FaultTransport = SD_TRANSPORT_DATA_TIMEOUT;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupHighSpeedFailed, OS_ETIMEOUT, "CMD6 SWITCH_FUNC check");
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_ETIMEOUT, "CMD6 SWITCH_FUNC check");
 
     // No answer to switch mode.
     __ResetFeatureHost();
@@ -2781,7 +2938,7 @@ TestSetupFeatureFailures(void)
     model.FaultStatus = OS_ETIMEOUT;
     model.FaultTransport = SD_TRANSPORT_COMMAND_TIMEOUT;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupHighSpeedFailed, OS_ETIMEOUT, "CMD6 SWITCH_FUNC switch");
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_ETIMEOUT, "CMD6 SWITCH_FUNC switch");
 
     // A switch mode status the decoder rejects.
     __ResetFeatureHost();
@@ -2789,28 +2946,28 @@ TestSetupFeatureFailures(void)
     model.CorruptSwitchMode = true;
     __Setup(&model);
     assert(__CountCommands(6) == 3);
-    __ExpectSetupResult(SdCardSetupHighSpeedFailed, OS_ENOTSUPPORTED, "CMD6 SWITCH_FUNC switch");
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_ENOTSUPPORTED, "CMD6 SWITCH_FUNC switch");
 
     // The SD status says one line after the switch, or a reserved width.
     __ResetFeatureHost();
     __ModelVersion2(&model);
-    model.SdStatusWidth = 0;
+    model.SsrWidth = 0;
     __Setup(&model);
     assert(__CountCommands(6) == 1);
-    __ExpectSetupResult(SdCardSetupBusWidthFailed, OS_EPROTOCOL, "ACMD13");
+    __ExpectSetupResult(SDCardSetupBusWidthFailed, OS_EPROTOCOL, "ACMD13");
     __ResetFeatureHost();
     __ModelVersion2(&model);
-    model.SdStatusWidth = 3;
+    model.SsrWidth = 3;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupBusWidthFailed, OS_EPROTOCOL, "ACMD13");
+    __ExpectSetupResult(SDCardSetupBusWidthFailed, OS_EPROTOCOL, "ACMD13");
 
     // CMD13 fails after four lines without high speed: a width failure.
     __ResetFeatureHost();
-    g_host.Limits.Flags &= ~SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings &= ~SD_HOST_TIMING_HIGH_SPEED;
     __ModelVersion2(&model);
     model.FinalState = SD_STATE_STANDBY;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupBusWidthFailed, OS_EPROTOCOL, "CMD13");
+    __ExpectSetupResult(SDCardSetupBusWidthFailed, OS_EPROTOCOL, "CMD13");
 
     // And after a card that offers no high speed.
     __ResetFeatureHost();
@@ -2818,7 +2975,7 @@ TestSetupFeatureFailures(void)
     model.Group1Support = 0x8001U;
     model.FinalState = SD_STATE_STANDBY;
     __Setup(&model);
-    __ExpectSetupResult(SdCardSetupBusWidthFailed, OS_EPROTOCOL, "CMD13");
+    __ExpectSetupResult(SDCardSetupBusWidthFailed, OS_EPROTOCOL, "CMD13");
 
     // A request without stop proof in the width part needs a host reset,
     // whatever the part.
@@ -2828,7 +2985,7 @@ TestSetupFeatureFailures(void)
     model.FaultStatus = OS_EOK;
     model.FaultHardwareRunning = true;
     __Setup(&model);
-    assert(g_setupResult == SdCardSetupFailed && g_setupStatus == SD_SEQUENCE_HARDWARE_RUNNING);
+    assert(g_setupResult == SDCardSetupNoStopProof && g_setupStatus == OS_EUNKNOWN);
 
     // SetBus fails after the card switched: a host failure.
     __ResetFeatureHost();
@@ -2848,35 +3005,108 @@ TestSetupFeatureFailures(void)
     printf("Setup failures with four lines and high speed passed\n");
 }
 
+// A host that answers a request for a running clock with OS_EOK and a
+// stopped clock breaks the host contract. Every SetBus call that asks for a
+// clock fails its step as a host failure, with a WARNING that names the
+// problem, before a later step divides by the clock or a ready card is left
+// without one.
+static void
+TestSetupZeroClock(void)
+{
+    static const struct {
+        bool        Features;
+        int         SetBusCall;
+        const char* StepName;
+    } zeroSteps[] = {
+        { false, 3, "data clock" },
+        { true,  3, "host bus width" },
+        { true,  4, "host timing" },
+        { true,  5, "data clock" },
+        { false, 2, "power on" },
+    };
+    struct CardModel model;
+    unsigned int     i;
+
+    for (i = 0; i < sizeof(zeroSteps) / sizeof(zeroSteps[0]); i++) {
+        if (zeroSteps[i].Features) {
+            __ResetFeatureHost();
+        } else {
+            __ResetHost();
+        }
+        g_setBusZeroClockAt = zeroSteps[i].SetBusCall;
+        __ModelVersion2(&model);
+        __Setup(&model);
+        assert(g_setBusCount == zeroSteps[i].SetBusCall);
+        assert(g_warningLogs == 1);
+        __ExpectSetupHostFailed(OS_EDEVFAULT, zeroSteps[i].StepName);
+        assert(g_card.Setup.Sequence.Failure == SDSequenceFailureHost);
+    }
+
+    // Power off asks for a stopped clock, so zero is the right answer there.
+    __ResetHost();
+    __ModelVersion2(&model);
+    __Setup(&model);
+    assert(g_events[0].Kind == EventBus && g_events[0].Bus.ClockHz == 0);
+    assert(g_setupResult == SDCardSetupReady && g_warningLogs == 0);
+    printf("Setup with a stopped host clock passed\n");
+}
+
 static void
 TestSetupFeatureLimits(void)
 {
-    SdCardSetupOptions_t options;
+    SDCardSetupOptions_t options;
     struct CardModel     model;
 
     // Width limited to one line: no ACMD6, high speed on one line.
     __ResetFeatureHost();
     __ModelVersion2(&model);
     memset(&options, 0, sizeof(options));
-    options.WidthLimit = SdCardWidthLimitOneLine;
+    options.WidthLimit = SDCardWidthLimitOneLine;
     __SetupWithOptions(&model, &options);
     __ExpectUntilScr();
-    __ExpectSpeedSwitch(SdBusWidth1);
-    __ExpectFinal(50000000U, SdBusWidth1, SdBusTimingHighSpeed);
+    __ExpectSpeedSwitch(SDBusWidth1);
+    __ExpectFinal(50000000U, SDBusWidth1, SDBusTimingHighSpeed);
     __CheckEvents();
-    __ExpectReady(SdBusWidth1, SdBusTimingHighSpeed, 50000000U);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 50000000U);
 
-    // Timing limited to default speed: four lines, no CMD6, 25 MHz.
+    // High speed blocked: four lines, no CMD6, 25 MHz at default timing.
     __ResetFeatureHost();
     __ModelVersion2(&model);
     memset(&options, 0, sizeof(options));
-    options.TimingLimit = SdCardTimingLimitDefaultSpeed;
+    options.BlockedTimings = SD_HOST_TIMING_HIGH_SPEED;
     __SetupWithOptions(&model, &options);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectFinal(25000000U, SdBusWidth4, SdBusTimingDefault);
+    __ExpectFinal(25000000U, SDBusWidth4, SDBusTimingDefault);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingDefault, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingDefault, 25000000U);
+
+    // The default timing cannot be blocked, and its bit blocks nothing else:
+    // high speed still runs.
+    __ResetFeatureHost();
+    __ModelVersion2(&model);
+    memset(&options, 0, sizeof(options));
+    options.BlockedTimings = SD_HOST_TIMING_DEFAULT;
+    __SetupWithOptions(&model, &options);
+    __ExpectUntilScr();
+    __ExpectWidthSwitch();
+    __ExpectSpeedSwitch(SDBusWidth4);
+    __ExpectFinal(50000000U, SDBusWidth4, SDBusTimingHighSpeed);
+    __CheckEvents();
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
+
+    // A host that lists MMC HS200 too changes nothing for an SD card. SD
+    // setup has no HS200, so high speed runs as before.
+    __ResetFeatureHost();
+    g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS200;
+    __ModelVersion2(&model);
+    __Setup(&model);
+    __ExpectUntilScr();
+    __ExpectWidthSwitch();
+    __ExpectSpeedSwitch(SDBusWidth4);
+    __ExpectFinal(50000000U, SDBusWidth4, SDBusTimingHighSpeed);
+    __CheckEvents();
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
 
     // A data clock limit below 50 MHz caps high speed. The fake host makes
     // 25 MHz of a 30 MHz request.
@@ -2887,10 +3117,10 @@ TestSetupFeatureLimits(void)
     __SetupWithOptions(&model, &options);
     __ExpectUntilScr();
     __ExpectWidthSwitch();
-    __ExpectSpeedSwitch(SdBusWidth4);
-    __ExpectFinal(30000000U, SdBusWidth4, SdBusTimingHighSpeed);
+    __ExpectSpeedSwitch(SDBusWidth4);
+    __ExpectFinal(30000000U, SDBusWidth4, SDBusTimingHighSpeed);
     __CheckEvents();
-    __ExpectReady(SdBusWidth4, SdBusTimingHighSpeed, 25000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 25000000U);
 
     // A limit above 50 MHz changes nothing, and the host maximum caps the
     // rate: QEMU's sdhci-pci has a 52 MHz base clock.
@@ -2902,21 +3132,58 @@ TestSetupFeatureLimits(void)
     options.DataClockLimitHz = 80000000U;
     __SetupWithOptions(&model, &options);
     assert(g_events[g_eventCount - 1].Bus.ClockHz == 50000000U);
-    __ExpectReady(SdBusWidth4, SdBusTimingHighSpeed, 26000000U);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 26000000U);
     __ResetFeatureHost();
     g_host.Limits.MaximumClockHz = 40000000U;
     __ModelVersion2(&model);
     __Setup(&model);
     assert(g_events[g_eventCount - 1].Bus.ClockHz == 40000000U);
-    __ExpectReady(SdBusWidth4, SdBusTimingHighSpeed, 33333333U);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 33333333U);
     printf("Setup limits for four lines and high speed passed\n");
+}
+
+// Every SetBus call of a setup names the signaling voltage (checked in
+// __FakeSetBus): 3.3 V on a host that lists it, also when it lists 1.8 V as
+// well, and 1.8 V on a host that lists only 1.8 V, as a slot whose I/O
+// supply is fixed at 1.8 V does. Power off counts too.
+static void
+TestSetupSignal(void)
+{
+    struct CardModel model;
+    int              busCount = 0;
+    int              i;
+
+    __ResetFeatureHost();
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+    __ModelVersion2(&model);
+    __Setup(&model);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
+    assert(g_card.Signal == SDBusSignal330);
+
+    __ResetFeatureHost();
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_180;
+    g_expectedSignal = SDBusSignal180;
+    __ModelVersion2(&model);
+    __Setup(&model);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
+    assert(g_card.Signal == SDBusSignal180);
+    for (i = 0; i < g_eventCount; i++) {
+        if (g_events[i].Kind == EventBus) {
+            assert(g_events[i].Bus.Signal == SDBusSignal180);
+            busCount++;
+        }
+    }
+    // Power off, power on, four lines, high speed and the data clock.
+    assert(busCount == 5);
+    assert(g_events[0].Kind == EventBus && g_events[0].Bus.Power == SDBusPowerOff);
+    printf("Setup signaling voltage passed\n");
 }
 
 static void
 TestSetupFeatureCancel(void)
 {
     struct CardModel model;
-    SdResult_t       result;
+    SDResult_t       result;
 
     // A setup cancelled in the width part is no width failure.
     __ResetFeatureHost();
@@ -2932,11 +3199,11 @@ TestSetupFeatureCancel(void)
         }
     }
     assert(g_pending != NULL && g_pending->Opcode == 13);
-    assert(SdCardSetupCancel(&g_card) == OS_EOK);
+    assert(SDCardSetupCancel(&g_card) == OS_EOK);
     result = __Success(0);
     result.Status = OS_ECANCELLED;
     __Complete(&result);
-    assert(g_setupDoneCount == 1 && g_setupResult == SdCardSetupFailed && g_setupStatus == OS_ECANCELLED);
+    assert(g_setupDoneCount == 1 && g_setupResult == SDCardSetupFailed && g_setupStatus == OS_ECANCELLED);
     printf("Setup cancellation in the width part passed\n");
 }
 
@@ -2947,7 +3214,7 @@ main(void)
     TestCsdVersion1();
     TestCsdVersion2();
     TestScr();
-    TestSdStatus();
+    TestSsr();
     TestSwitchStatus();
     TestRunnerNext();
     TestRunnerGoTo();
@@ -2974,7 +3241,9 @@ main(void)
     TestSetupSpeedNotOffered();
     TestSetupWidthRefused();
     TestSetupFeatureFailures();
+    TestSetupZeroClock();
     TestSetupFeatureLimits();
+    TestSetupSignal();
     TestSetupFeatureCancel();
     printf("SD card tests passed\n");
     return 0;

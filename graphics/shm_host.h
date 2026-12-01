@@ -4,7 +4,24 @@
 
 #include <os/shm.h>
 
-/** Faults apply at kernel boundaries; counters remain independent of the adapter. */
+// Security group that the graphics service runs as in this model. It is far
+// above any Linux PID, so it never equals a client principal in the tests.
+#define GRAPHICS_SHM_HOST_SERVICE_GROUP 0xFFFF0000U
+
+/**
+ * Fault controls and counters of the host model of the kernel SHM and grant
+ * boundary. Faults apply at the kernel boundary. Counters include the calls of
+ * every security group.
+ * Live counters:
+ * - LiveBuffers: Attachments made by SHMCreate that are not fully released.
+ * - LiveStorage: SHM storage still alive. Attachments and exports that are
+ *   not revoked keep it alive.
+ * - LiveExports: Grant tokens that are not revoked.
+ * - LiveTokenAttachments: Token attachments that are not released.
+ * - LiveSessions, ActiveSessions: Open and active CPU access sessions.
+ * CurrentGroup: Security group of the next kernel calls. Change it with
+ *               GraphicsShmHostSwitchGroup.
+ */
 struct GraphicsShmHostState {
     bool FailCreate;
     bool FailOpen;
@@ -12,7 +29,12 @@ struct GraphicsShmHostState {
     bool FailEnd;
     bool FailClose;
     bool FailReleaseAfterUnmap;
+    bool FailExport;
+    bool FailRevoke;
     uint32_t LiveBuffers;
+    uint32_t LiveStorage;
+    uint32_t LiveExports;
+    uint32_t LiveTokenAttachments;
     uint32_t LiveSessions;
     uint32_t ActiveSessions;
     uint32_t CreateCalls;
@@ -23,15 +45,32 @@ struct GraphicsShmHostState {
     uint32_t ReleaseCalls;
     uint32_t ReadBegins;
     uint32_t WriteBegins;
+    uint32_t ExportCalls;
+    uint32_t RevokeCalls;
+    uint32_t AttachCalls;
+    uuid_t CurrentGroup;
 };
 
 extern struct GraphicsShmHostState g_graphicsShmHost;
 
 /**
  * @brief Clear fault controls and counters between independent test fixtures.
- * @pre All attachments and access sessions from the previous fixture are closed.
+ * Kernel calls run as GRAPHICS_SHM_HOST_SERVICE_GROUP afterwards.
+ * @pre All attachments, exports and access sessions from the previous fixture
+ *      are gone, and the service group is current.
  */
 void
 GraphicsShmHostReset(void);
+
+/**
+ * @brief Run the next kernel calls as another security group.
+ * Handles live in the grant table of the group that made them. A call that
+ * names a handle of another group fails the way the kernel lookup fails.
+ * @param group Nonzero security group ID.
+ * @return The group that was current before the call.
+ */
+uuid_t
+GraphicsShmHostSwitchGroup(
+    _In_    uuid_t group);
 
 #endif

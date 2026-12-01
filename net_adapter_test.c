@@ -235,6 +235,9 @@ static void TestStateCallback(void)
     CHECK(f->StateOrder[0]==NET_ADAPTER_OPEN);
     NetAdapterSnapshot_t snapshot=Snapshot(f);
     CHECK(f->LastStatus.Mtu==snapshot.Mtu && snapshot.Mtu==1500);
+    // The status names the slots of the TX pool: the eight that were asked
+    // for, which the driver limit of sixteen allows.
+    CHECK(f->LastStatus.TxSlots==8);
     CHECK(f->LastStatus.Mac[0]==snapshot.Info.current_mac.octet0);
     CHECK(f->LastStatus.Mac[5]==snapshot.Info.current_mac.octet5);
     CHECK(f->RxCallbacks==0 && f->TxCallbacks==0);

@@ -12,9 +12,10 @@ STORAGE = ROOT / "modules/storage"
 # Sources linked into the test, relative to modules/storage. The time
 # helpers of ddk/time.h and usched are replaced by the fake clock in
 # sdhci_fake_host.inc.
-TEST_SOURCES = ("sdhci/variants/bcm2711.c", "sdhci/variants/standard.c", "sdhci/pci.c", "sdhci/controller.c",
-                "sdhci/adma.c", "sdhci/request.c", "sdhci/recovery.c", "sdhci/interrupt.c",
-                "sdhci/worker.c", "sdhci/event.c")
+TEST_SOURCES = ("sdhci/variants/bcm2711.c", "sdhci/variants/standard.c", "sdhci/pci.c",
+                "sdhci/controller.c", "sdhci/access.c", "sdhci/bus.c", "sdhci/capabilities.c", "sdhci/dma.c",
+                "sdhci/adma.c", "sdhci/request.c", "sdhci/tuning.c", "sdhci/diagnostics.c", "sdhci/interrupt.c", "sdhci/worker.c",
+                "sdhci/event.c")
 # Sources and headers that must also build for every Vali target.
 TARGET_SOURCES = ("sdhci/variants/bcm2711.c",)
 HEADERS = ("sdhci/variants/bcm2711.h",)
@@ -79,23 +80,26 @@ MUTATIONS = (
      ""),
     ("no write delay reported to the engine", BCM2711,
      "    (void)controller;\n"
-     "    return SdhciBcm2711WriteDelayUs(cardClockHz);",
+     "    return SDHCIBcm2711WriteDelayUs(cardClockHz);",
      "    (void)controller;\n"
      "    (void)cardClockHz;\n"
      "    return 0;"),
+    ("64-bit table format used", BCM2711,
+     "    .Flags = 0,",
+     "    .Flags = SDHCI_VARIANT_ADMA2_64,"),
     ("Auto CMD12 not required", BCM2711,
      "    capabilitiesOut->HostFlags |= SD_HOST_FLAG_AUTO_CMD12_REQUIRED;",
      ""),
     ("minimum card clock not raised", BCM2711,
      "        capabilitiesOut->MinimumClockHz = SDHCI_BCM2711_MINIMUM_CLOCK_HZ;",
      "        (void)0;"),
-    ("wired width ignored", "sdhci/controller.c",
+    ("wired width ignored", "sdhci/capabilities.c",
      "    capabilities->BusWidths &= wiredWidths;\n",
      ""),
-    ("board removable flag ignored", "sdhci/controller.c",
+    ("board removable flag ignored", "sdhci/capabilities.c",
      "    if (values->Removable) {",
      "    if (true) {"),
-    ("input clock used over the capability base clock", "sdhci/controller.c",
+    ("input clock used over the capability base clock", "sdhci/capabilities.c",
      "    if (capabilityClockHz != 0) {\n        // The capability value stays in use.",
      "    if (false) {\n        // The capability value stays in use."),
 )

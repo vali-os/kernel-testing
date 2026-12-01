@@ -134,7 +134,12 @@ static void __CheckCurrentLink(oserr_t expected)
 
 static void __CurrentLinks(void)
 {
-    const uint32_t lines[] = {32, 36, 1019, 0, 31, 1020, UINT32_MAX};
+    // Accepted first: classic SPIs and extended SPIs (4096..5119, 5119
+    // included, the GIC driver refuses it later). Then CPU-private IDs, the
+    // special IDs, the gap between the ranges and IDs past the extended range.
+    const uint32_t lines[] = {32, 36, 1019, 4096, 4101, 5119,
+                              0, 31, 1020, 1023, 2000, 4095, 5120, 8192, UINT32_MAX};
+    const size_t   accepted = 6;
     const ACPI_STATUS errors[] = {AE_NOT_FOUND, AE_NO_MEMORY, AE_ERROR};
     const oserr_t expected[] = {OS_ENOTSUPPORTED, OS_EOOM, OS_EUNKNOWN};
     ACPI_RESOURCE_EXTENDED_IRQ* irq = &g_resources[0].Data.ExtendedIrq;
@@ -145,7 +150,7 @@ static void __CurrentLinks(void)
             __ResetCurrentLink();
             irq->Shareable = share;
             irq->Interrupts[0] = lines[i];
-            __CheckCurrentLink(i < 3 ? OS_EOK : OS_ENOTSUPPORTED);
+            __CheckCurrentLink(i < accepted ? OS_EOK : OS_ENOTSUPPORTED);
         }
     }
     entry = __ResetCurrentLink(); entry->SourceIndex = 1;

@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for SD sector I/O and the SD storage adapter. The real
- * modules/storage/sd/sequence.c, registers.c, sectors.c and storage.c run
+ * modules/storage/sd/sequence.c, sd_registers.c, sectors.c and the adapter
+ * files (storage.c, storage_identity.c and storage_registration.c) run
  * against fakes:
  *
  * - A host whose Submit records the request. The test completes it later,
@@ -52,7 +53,7 @@
 #include <os/shm.h>
 #include <ctt_storage_service_server.h>
 #include <sys_storage_service_client.h>
-#include "sd/commands.h"
+#include "sd/sd_commands.h"
 #include "sd/sectors.h"
 #include "sd/storage.h"
 
@@ -209,39 +210,39 @@ __CountLogs(
 /////////////////////////////////////////////////////////////////////////////
 // Fake host.
 
-static SdHost_t     g_host;
-static SdCard_t     g_card;
+static SDHost_t     g_host;
+static SDCard_t     g_card;
 static int          g_dmaContextStorage;
-static SdRequest_t* g_pending;
+static SDRequest_t* g_pending;
 static bool         g_holdPending;
-static SdWork_t*    g_workList;
+static SDWork_t*    g_workList;
 static uint64_t     g_nowUs;
-static SdResult_t   g_script[MAX_SCRIPT];
+static SDResult_t   g_script[MAX_SCRIPT];
 static int          g_scriptCount;
 static int          g_scriptNext;
 static oserr_t      g_submitStatus;
 
 static const char*
 __StopName(
-    _In_ enum SdStopPolicy policy)
+    _In_ enum SDStopPolicy policy)
 {
     switch (policy) {
-        case SdStopNone: return "none";
-        case SdStopAutoCmd12: return "auto";
+        case SDStopNone: return "none";
+        case SDStopAutoCmd12: return "auto";
         default: return "cmd12";
     }
 }
 
 static oserr_t
 __FakeSubmit(
-    _In_ struct SdHost*    host,
-    _In_ struct SdRequest* request)
+    _In_ struct SDHost*    host,
+    _In_ struct SDRequest* request)
 {
     assert(host == &g_host);
     assert(g_pending == NULL);
     assert(request->Complete != NULL);
     assert(request->CommandTimeoutUs != 0);
-    if (request->Direction == SdDataNone) {
+    if (request->Direction == SDDataNone) {
         __Event("CMD%u arg=0x%x type=%u mask=0x%x cmd=%u", request->Opcode, request->Argument,
                 request->ResponseType, request->CardErrorMask, request->CommandTimeoutUs);
     } else {
@@ -250,7 +251,7 @@ __FakeSubmit(
         __Event("CMD%u arg=0x%x type=%u mask=0x%x cmd=%u data=%u %s stop=%s blocks=%ux%u segments=%u",
                 request->Opcode, request->Argument, request->ResponseType, request->CardErrorMask,
                 request->CommandTimeoutUs, request->DataTimeoutUs,
-                request->Direction == SdDataRead ? "read" : "write", __StopName(request->StopPolicy),
+                request->Direction == SDDataRead ? "read" : "write", __StopName(request->StopPolicy),
                 request->BlockCount, request->BlockSize, request->Data.SegmentCount);
     }
     if (g_submitStatus != OS_EOK) {
@@ -262,8 +263,8 @@ __FakeSubmit(
 
 static oserr_t
 __FakeSetBus(
-    _In_  struct SdHost*         host,
-    _In_  const SdBusSettings_t* settings,
+    _In_  struct SDHost*         host,
+    _In_  const SDBusSettings_t* settings,
     _Out_ uint32_t*              clockHzOut)
 {
     (void)host;
@@ -275,8 +276,8 @@ __FakeSetBus(
 
 static oserr_t
 __FakeStop(
-    _In_ struct SdHost*    host,
-    _In_ struct SdRequest* request)
+    _In_ struct SDHost*    host,
+    _In_ struct SDRequest* request)
 {
     assert(host == &g_host);
     assert(request == g_pending);
@@ -286,7 +287,7 @@ __FakeStop(
 
 static oserr_t
 __FakeReset(
-    _In_ struct SdHost* host)
+    _In_ struct SDHost* host)
 {
     (void)host;
     assert(!"sector I/O must not reset the host");
@@ -295,7 +296,7 @@ __FakeReset(
 
 static oserr_t
 __FakeGetCardState(
-    _In_  struct SdHost* host,
+    _In_  struct SDHost* host,
     _Out_ uint32_t*      stateOut)
 {
     (void)host;
@@ -306,11 +307,11 @@ __FakeGetCardState(
 
 static oserr_t
 __FakeSchedule(
-    _In_ struct SdHost* host,
-    _In_ struct SdWork* work,
+    _In_ struct SDHost* host,
+    _In_ struct SDWork* work,
     _In_ uint32_t       delayUs)
 {
-    SdWork_t** link = &g_workList;
+    SDWork_t** link = &g_workList;
 
     assert(host == &g_host);
     assert(work != NULL && work->Function != NULL);
@@ -333,10 +334,10 @@ __FakeSchedule(
 
 static oserr_t
 __FakeCancelWork(
-    _In_ struct SdHost* host,
-    _In_ struct SdWork* work)
+    _In_ struct SDHost* host,
+    _In_ struct SDWork* work)
 {
-    SdWork_t** link = &g_workList;
+    SDWork_t** link = &g_workList;
 
     assert(host == &g_host);
     __Event("cancel work");
@@ -351,7 +352,7 @@ __FakeCancelWork(
     return OS_EOK;
 }
 
-static const SdHostOperations_t g_operations = {
+static const SDHostOperations_t g_operations = {
     .Submit = __FakeSubmit,
     .SetBus = __FakeSetBus,
     .Stop = __FakeStop,
@@ -361,12 +362,12 @@ static const SdHostOperations_t g_operations = {
     .CancelWork = __FakeCancelWork
 };
 
-static SdResult_t
+static SDResult_t
 __Success(
     _In_ uint32_t response,
     _In_ uint64_t confirmedBytes)
 {
-    SdResult_t result = { 0 };
+    SDResult_t result = { 0 };
 
     result.Status = OS_EOK;
     result.StopStatus = OS_EOK;
@@ -376,13 +377,13 @@ __Success(
     return result;
 }
 
-static SdResult_t
+static SDResult_t
 __Failure(
     _In_ oserr_t  status,
     _In_ uint32_t transportErrors,
     _In_ uint64_t confirmedBytes)
 {
-    SdResult_t result = { 0 };
+    SDResult_t result = { 0 };
 
     result.Status = status;
     result.StopStatus = OS_EOK;
@@ -394,7 +395,7 @@ __Failure(
 
 static void
 __PushResult(
-    _In_ SdResult_t result)
+    _In_ SDResult_t result)
 {
     assert(g_scriptCount < MAX_SCRIPT);
     g_script[g_scriptCount++] = result;
@@ -402,11 +403,11 @@ __PushResult(
 
 // The card model used when the script is empty: data commands move all
 // their bytes, CMD13 reports a ready card.
-static SdResult_t
+static SDResult_t
 __ModelResult(
-    _In_ const SdRequest_t* request)
+    _In_ const SDRequest_t* request)
 {
-    if (request->Direction != SdDataNone) {
+    if (request->Direction != SDDataNone) {
         return __Success(STATUS_TRANSFER, request->Data.Length);
     }
     return __Success(STATUS_TRANSFER, 0);
@@ -415,8 +416,8 @@ __ModelResult(
 static void
 __CompletePending(void)
 {
-    SdRequest_t* request = g_pending;
-    SdResult_t   result;
+    SDRequest_t* request = g_pending;
+    SDResult_t   result;
 
     assert(request != NULL);
     if (g_scriptNext < g_scriptCount) {
@@ -432,7 +433,7 @@ __CompletePending(void)
 static void
 __RunWorkItem(void)
 {
-    SdWork_t* work = g_workList;
+    SDWork_t* work = g_workList;
 
     assert(work != NULL);
     g_workList = work->HostNext;
@@ -697,13 +698,33 @@ gracht_server_defer_message(
     memcpy(out, in, sizeof(struct gracht_message) + in->size);
 }
 
+// Lowest and highest stack frame address of the answers since the last
+// __ResetAnswerFrames, to see whether answers come from ever deeper calls.
+static uintptr_t g_answerFrameLow;
+static uintptr_t g_answerFrameHigh;
+
+static void
+__ResetAnswerFrames(void)
+{
+    g_answerFrameLow = UINTPTR_MAX;
+    g_answerFrameHigh = 0;
+}
+
 int
 ctt_storage_transfer_response(
     struct gracht_message* message,
     oserr_t                result,
     size_t                 sectorsTransferred)
 {
-    int id;
+    uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+    int       id;
+
+    if (frame < g_answerFrameLow) {
+        g_answerFrameLow = frame;
+    }
+    if (frame > g_answerFrameHigh) {
+        g_answerFrameHigh = frame;
+    }
 
     assert(message->size == sizeof(int));
     memcpy(&id, message->payload, sizeof(id));
@@ -863,18 +884,18 @@ __Reset(void)
 
     memset(&g_card, 0, sizeof(g_card));
     g_card.Host = &g_host;
-    g_card.State = SdCardStateReady;
+    g_card.State = SDCardStateReady;
     g_card.MediaGeneration = 3U;
     g_card.RelativeAddress = CARD_ADDRESS;
     g_card.SectorCount = 1ULL << 22;
-    g_card.Addressing = SdCardAddressingSectors;
-    g_card.Width = SdBusWidth1;
-    g_card.Timing = SdBusTimingDefault;
+    g_card.Addressing = SDCardAddressingSectors;
+    g_card.Width = SDBusWidth1;
+    g_card.Timing = SDBusTimingDefault;
     g_card.ClockHz = CLOCK_HZ;
-    g_card.CardData.Structure = SD_CSD_VERSION_2;
-    g_card.Identity.ManufacturerId = 0x03U;
-    memcpy(g_card.Identity.ProductName, "SU08G", 6);
-    g_card.Identity.SerialNumber = 0x1A2B3C4DU;
+    g_card.SDRegisters.Csd.Structure = SD_CSD_VERSION_2;
+    g_card.SDRegisters.Cid.ManufacturerId = 0x03U;
+    memcpy(g_card.SDRegisters.Cid.ProductName, "SU08G", 6);
+    g_card.SDRegisters.Cid.SerialNumber = 0x1A2B3C4DU;
 
     g_eventCount = 0;
     g_logCount = 0;
@@ -923,12 +944,12 @@ __Reset(void)
 static void
 __MakeStandardCapacity(void)
 {
-    g_card.Addressing = SdCardAddressingBytes;
+    g_card.Addressing = SDCardAddressingBytes;
     g_card.SectorCount = 1ULL << 22;
-    g_card.CardData.Structure = SD_CSD_VERSION_1;
-    g_card.CardData.ReadAccessTime = 0x15U;
-    g_card.CardData.ReadAccessClocks = 10U;
-    g_card.CardData.WriteSpeedFactor = 3U;
+    g_card.SDRegisters.Csd.Structure = SD_CSD_VERSION_1;
+    g_card.SDRegisters.Csd.ReadAccessTime = 0x15U;
+    g_card.SDRegisters.Csd.ReadAccessClocks = 10U;
+    g_card.SDRegisters.Csd.WriteSpeedFactor = 3U;
 }
 
 // An eMMC device: MMC kind, CSD timing TAAC 0x27 (1.5 * 10 ms = 15 ms) and
@@ -936,33 +957,34 @@ __MakeStandardCapacity(void)
 // 10 * 15004 us = 150040 us, the write limit 4 times that, 600160 us.
 static void
 __MakeMmc(
-    _In_ enum SdCardAddressing addressing)
+    _In_ enum SDCardAddressing addressing)
 {
-    g_card.Kind = SdCardKindMmc;
+    g_card.Kind = SDCardKindMmc;
     g_card.Addressing = addressing;
-    memset(&g_card.CardData, 0, sizeof(g_card.CardData));
-    g_card.MmcCardData.Structure = 3U;
-    g_card.MmcCardData.SpecVersion = 4U;
-    g_card.MmcCardData.ReadAccessTime = 0x27U;
-    g_card.MmcCardData.ReadAccessClocks = 1U;
-    g_card.MmcCardData.WriteSpeedFactor = 2U;
-    g_card.MmcIdentity.ManufacturerId = 0x15U;
-    memcpy(g_card.MmcIdentity.ProductName, "8GTF4R", 7);
-    g_card.MmcIdentity.SerialNumber = 0xA1B2C3D4U;
+    memset(&g_card.SDRegisters.Csd, 0, sizeof(g_card.SDRegisters.Csd));
+    g_card.MMCRegisters.Csd.Structure = 3U;
+    g_card.MMCRegisters.Csd.SpecVersion = 4U;
+    g_card.MMCRegisters.Csd.ReadAccessTime = 0x27U;
+    g_card.MMCRegisters.Csd.ReadAccessClocks = 1U;
+    g_card.MMCRegisters.Csd.WriteSpeedFactor = 2U;
+    g_card.MMCRegisters.Cid.ManufacturerId = 0x15U;
+    memcpy(g_card.MMCRegisters.Cid.ProductName, "8GTF4R", 7);
+    g_card.MMCRegisters.Cid.SerialNumber = 0xA1B2C3D4U;
 }
 
 /////////////////////////////////////////////////////////////////////////////
 // Sector I/O tests.
 
-static SdSectorIo_t      g_io;
+static SDSectorIo_t      g_io;
 static int               g_ioDone;
 static oserr_t           g_ioStatus;
+static bool              g_ioNoStopProof;
 static uint32_t          g_ioConfirmed;
 static struct DMASegment g_segments[2];
 
 static void
 __IoDone(
-    _In_ SdSectorIo_t* io,
+    _In_ SDSectorIo_t* io,
     _In_ oserr_t       status,
     _In_ uint32_t      sectorsConfirmed,
     _In_ void*         context)
@@ -971,13 +993,14 @@ __IoDone(
     assert(context == &g_io);
     g_ioDone++;
     g_ioStatus = status;
+    g_ioNoStopProof = SDSectorIoNoStopProof(io);
     g_ioConfirmed = sectorsConfirmed;
     __Event("io done status=%u sectors=%u", status, sectorsConfirmed);
 }
 
 static oserr_t
 __StartIo(
-    _In_ enum SdDataDirection direction,
+    _In_ enum SDDataDirection direction,
     _In_ uint64_t             firstSector,
     _In_ uint32_t             sectorCount)
 {
@@ -985,7 +1008,7 @@ __StartIo(
     g_ioDone = 0;
     g_segments[0].Address = 0x20000000ULL;
     g_segments[0].Length = (uint64_t)sectorCount * 512U;
-    return SdSectorIoStart(&g_io, &g_card, direction, firstSector, sectorCount,
+    return SDSectorIoStart(&g_io, &g_card, direction, firstSector, sectorCount,
                            g_segments, 1, __IoDone, &g_io);
 }
 
@@ -996,10 +1019,10 @@ TestMmcSectors(void)
     // from its CSD with a multiplier of 10. Read: 150040 us + 2 * 164 us +
     // 20 ms. Write: 600160 us + 328 us + 20 ms.
     __Reset();
-    __MakeMmc(SdCardAddressingSectors);
-    assert(__StartIo(SdDataRead, 100, 1) == OS_EOK);
+    __MakeMmc(SDCardAddressingSectors);
+    assert(__StartIo(SDDataRead, 100, 1) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataWrite, 101, 1) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 101, 1) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD17 arg=0x64 type=1 mask=0xfd390080 cmd=20000 data=170368 read stop=none blocks=1x512 segments=1",
@@ -1013,12 +1036,12 @@ TestMmcSectors(void)
     // A short TAAC (100 ns): a sector addressed device still gets the high
     // capacity SD limits, 100 ms and 500 ms.
     __Reset();
-    __MakeMmc(SdCardAddressingSectors);
-    g_card.MmcCardData.ReadAccessTime = 0x0AU;
-    g_card.MmcCardData.ReadAccessClocks = 0U;
-    assert(__StartIo(SdDataRead, 100, 1) == OS_EOK);
+    __MakeMmc(SDCardAddressingSectors);
+    g_card.MMCRegisters.Csd.ReadAccessTime = 0x0AU;
+    g_card.MMCRegisters.Csd.ReadAccessClocks = 0U;
+    assert(__StartIo(SDDataRead, 100, 1) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataWrite, 100, 1) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 100, 1) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD17 arg=0x64 type=1 mask=0xfd390080 cmd=20000 data=120328 read stop=none blocks=1x512 segments=1",
@@ -1031,12 +1054,12 @@ TestMmcSectors(void)
     // A byte addressed device keeps the CSD limits: 10 us to read and 40 us
     // to write one block, and byte offsets as arguments.
     __Reset();
-    __MakeMmc(SdCardAddressingBytes);
-    g_card.MmcCardData.ReadAccessTime = 0x0AU;
-    g_card.MmcCardData.ReadAccessClocks = 0U;
-    assert(__StartIo(SdDataRead, 3, 1) == OS_EOK);
+    __MakeMmc(SDCardAddressingBytes);
+    g_card.MMCRegisters.Csd.ReadAccessTime = 0x0AU;
+    g_card.MMCRegisters.Csd.ReadAccessClocks = 0U;
+    assert(__StartIo(SDDataRead, 3, 1) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataWrite, 3, 1) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 3, 1) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD17 arg=0x600 type=1 mask=0xfd390080 cmd=20000 data=20338 read stop=none blocks=1x512 segments=1",
@@ -1048,9 +1071,9 @@ TestMmcSectors(void)
 
     // The largest R2W_FACTOR is 5, reserved values count as 5.
     __Reset();
-    __MakeMmc(SdCardAddressingBytes);
-    g_card.MmcCardData.WriteSpeedFactor = 7U;
-    assert(__StartIo(SdDataWrite, 3, 1) == OS_EOK);
+    __MakeMmc(SDCardAddressingBytes);
+    g_card.MMCRegisters.Csd.WriteSpeedFactor = 7U;
+    assert(__StartIo(SDDataWrite, 3, 1) == OS_EOK);
     __Run();
     assert(g_io.ProgramBudgetUs == 150040U * 32U);
     printf("eMMC sector I/O passed\n");
@@ -1060,7 +1083,7 @@ static void
 TestReadSingleSector(void)
 {
     __Reset();
-    assert(__StartIo(SdDataRead, 100, 1) == OS_EOK);
+    assert(__StartIo(SDDataRead, 100, 1) == OS_EOK);
     __Run();
     // Data timeout: 100 ms access + 2 * 164 us on the bus + 20 ms margin.
     EXPECT_EVENTS(
@@ -1074,7 +1097,7 @@ static void
 TestReadMultipleSectorsCmd12(void)
 {
     __Reset();
-    assert(__StartIo(SdDataRead, 0x12345, 8) == OS_EOK);
+    assert(__StartIo(SDDataRead, 0x12345, 8) == OS_EOK);
     __Run();
     // 8 * 100 ms + 2 * 1311 us + 20 ms.
     EXPECT_EVENTS(
@@ -1088,11 +1111,11 @@ TestAutoCmd12Host(void)
 {
     __Reset();
     g_host.Limits.Flags |= SD_HOST_FLAG_AUTO_CMD12_REQUIRED;
-    assert(__StartIo(SdDataRead, 7, 2) == OS_EOK);
+    assert(__StartIo(SDDataRead, 7, 2) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataWrite, 9, 2) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 9, 2) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataRead, 11, 1) == OS_EOK);
+    assert(__StartIo(SDDataRead, 11, 1) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD18 arg=0x7 type=1 mask=0xfd390008 cmd=20000 data=220656 read stop=auto blocks=2x512 segments=1",
@@ -1110,11 +1133,11 @@ TestWriteByteAddressed(void)
 {
     __Reset();
     __MakeStandardCapacity();
-    assert(__StartIo(SdDataWrite, 3, 1) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 3, 1) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataWrite, 5, 4) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 5, 4) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataRead, 5, 2) == OS_EOK);
+    assert(__StartIo(SDDataRead, 5, 2) == OS_EOK);
     __Run();
     // Byte offsets 3 * 512 and 5 * 512. Write: 128 ms + 2 * 164 us + 20 ms.
     // Four writes: 4 * 128 ms + 2 * 656 us + 20 ms. Two reads: 2 * 16 ms +
@@ -1137,7 +1160,7 @@ TestLargeRunTimeoutCap(void)
     __Reset();
     // 2048 sectors: the summed access time is capped at 10 s, plus twice
     // the 335545 us that 1 MiB takes on one line, plus 20 ms.
-    assert(__StartIo(SdDataRead, 0, 2048) == OS_EOK);
+    assert(__StartIo(SDDataRead, 0, 2048) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD18 arg=0x0 type=1 mask=0xfd390008 cmd=20000 data=10691090 read stop=cmd12 blocks=2048x512 segments=1",
@@ -1150,25 +1173,32 @@ TestRangeRejected(void)
 {
     __Reset();
     // The last sector is 2^22 - 1. Nothing may reach the card.
-    assert(__StartIo(SdDataRead, (1ULL << 22) - 1U, 1) == OS_EOK);
+    assert(__StartIo(SDDataRead, (1ULL << 22) - 1U, 1) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataRead, (1ULL << 22) - 1U, 2) == OS_EINVALPARAMS);
-    assert(__StartIo(SdDataRead, 1ULL << 22, 1) == OS_EINVALPARAMS);
-    assert(__StartIo(SdDataRead, UINT64_MAX, 2) == OS_EINVALPARAMS);
-    assert(__StartIo(SdDataRead, 0, 0) == OS_EINVALPARAMS);
-    assert(__StartIo(SdDataNone, 0, 1) == OS_EINVALPARAMS);
+    assert(__StartIo(SDDataRead, (1ULL << 22) - 1U, 2) == OS_EINVALPARAMS);
+    assert(__StartIo(SDDataRead, 1ULL << 22, 1) == OS_EINVALPARAMS);
+    assert(__StartIo(SDDataRead, UINT64_MAX, 2) == OS_EINVALPARAMS);
+    assert(__StartIo(SDDataRead, 0, 0) == OS_EINVALPARAMS);
+    assert(__StartIo(SDDataNone, 0, 1) == OS_EINVALPARAMS);
     g_host.Limits.MaximumBlockCount = 16U;
-    assert(__StartIo(SdDataRead, 0, 17) == OS_EINVALPARAMS);
+    assert(__StartIo(SDDataRead, 0, 17) == OS_EINVALPARAMS);
     // Segments that do not add up to the run, or are misaligned.
     memset(&g_io, 0, sizeof(g_io));
     g_segments[0].Address = 0x20000000ULL;
     g_segments[0].Length = 512U;
-    assert(SdSectorIoStart(&g_io, &g_card, SdDataRead, 0, 2, g_segments, 1, __IoDone, &g_io) == OS_EINVALPARAMS);
+    assert(SDSectorIoStart(&g_io, &g_card, SDDataRead, 0, 2, g_segments, 1, __IoDone, &g_io) == OS_EINVALPARAMS);
     g_segments[0].Address = 0x20000002ULL;
-    assert(SdSectorIoStart(&g_io, &g_card, SdDataRead, 0, 1, g_segments, 1, __IoDone, &g_io) == OS_EINVALPARAMS);
+    assert(SDSectorIoStart(&g_io, &g_card, SDDataRead, 0, 1, g_segments, 1, __IoDone, &g_io) == OS_EINVALPARAMS);
     // A card that is not ready.
-    g_card.State = SdCardStateFailed;
-    assert(__StartIo(SdDataRead, 0, 1) == OS_EINVALPARAMS);
+    g_card.State = SDCardStateFailed;
+    assert(__StartIo(SDDataRead, 0, 1) == OS_EINVALPARAMS);
+    // Each refusal is the caller's error and names its cause.
+    assert(__CountLogs("the card has 4194304 sectors") == 3);
+    assert(__CountLogs("refused 0 sectors, the host takes 1 to 65535 blocks") == 1);
+    assert(__CountLogs("refused a sector operation with direction") == 1);
+    assert(__CountLogs("refused 17 sectors, the host takes 1 to 16 blocks") == 1);
+    assert(__CountLogs("do not cover") == 2);
+    assert(__CountLogs("the card is not ready") == 1);
     EXPECT_EVENTS(
         "CMD17 arg=0x3fffff type=1 mask=0xfd390008 cmd=20000 data=120328 read stop=none blocks=1x512 segments=1",
         "io done status=0 sectors=1"
@@ -1183,9 +1213,10 @@ TestByteAddressLimit(void)
     // A byte addressed card that reports more than 4 GiB: the last sector
     // whose byte offset fits in 32 bits works, the next one is refused.
     g_card.SectorCount = 1ULL << 24;
-    assert(__StartIo(SdDataRead, 0x7FFFFFU, 1) == OS_EOK);
+    assert(__StartIo(SDDataRead, 0x7FFFFFU, 1) == OS_EOK);
     __Run();
-    assert(__StartIo(SdDataRead, 0x800000U, 1) == OS_EOVERFLOW);
+    assert(__StartIo(SDDataRead, 0x800000U, 1) == OS_EOVERFLOW);
+    assert(__CountLogs("does not fit the 32-bit command argument") == 1);
     EXPECT_EVENTS(
         "CMD17 arg=0xfffffe00 type=1 mask=0xfd390008 cmd=20000 data=36328 read stop=none blocks=1x512 segments=1",
         "io done status=0 sectors=1"
@@ -1197,7 +1228,7 @@ TestWriteProtectedSectors(void)
 {
     __Reset();
     g_card.WriteProtected = true;
-    assert(__StartIo(SdDataWrite, 0, 1) == OS_EPERMISSIONS);
+    assert(__StartIo(SDDataWrite, 0, 1) == OS_EPERMISSIONS);
     assert(g_eventCount == 0);
 }
 
@@ -1210,7 +1241,7 @@ TestProgramWait(void)
     __PushResult(__Success(STATUS_PROGRAM, 0));
     __PushResult(__Success(STATUS_PROGRAM, 0));
     __PushResult(__Success(STATUS_TRANSFER, 0));
-    assert(__StartIo(SdDataWrite, 40, 2) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 40, 2) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD25 arg=0x28 type=1 mask=0xfd390008 cmd=20000 data=1020656 write stop=cmd12 blocks=2x512 segments=1",
@@ -1237,7 +1268,7 @@ TestProgramDeadline(void)
     for (i = 0; i < 501; i++) {
         __PushResult(__Success(STATUS_PROGRAM, 0));
     }
-    assert(__StartIo(SdDataWrite, 1, 1) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 1, 1) == OS_EOK);
     __Run();
     assert(__CountEvents("CMD13") == 501);
     assert(__CountEvents("schedule 1000") == 500);
@@ -1248,13 +1279,13 @@ TestProgramDeadline(void)
 static void
 TestProgramErrorBit(void)
 {
-    SdResult_t status = __Success(STATUS_TRANSFER | SD_R1_ERROR, 0);
+    SDResult_t status = __Success(STATUS_TRANSFER | SD_R1_ERROR, 0);
 
     __Reset();
     status.CardErrors = SD_R1_ERROR;
     __PushResult(__Success(STATUS_TRANSFER, 512));
     __PushResult(status);
-    assert(__StartIo(SdDataWrite, 1, 1) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 1, 1) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD24 arg=0x1 type=1 mask=0xfd390008 cmd=20000 data=520328 write stop=none blocks=1x512 segments=1",
@@ -1271,7 +1302,7 @@ TestReadRetry(void)
     // A CRC error, the card is back in the transfer state, the read works.
     __PushResult(__Failure(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, 0));
     __PushResult(__Success(STATUS_TRANSFER, 0));
-    assert(__StartIo(SdDataRead, 64, 4) == OS_EOK);
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD18 arg=0x40 type=1 mask=0xfd390008 cmd=20000 data=421312 read stop=cmd12 blocks=4x512 segments=1",
@@ -1292,7 +1323,7 @@ TestReadRetryBudget(void)
     __PushResult(__Failure(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, 0));
     __PushResult(__Success(STATUS_TRANSFER, 0));
     __PushResult(__Failure(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, 1024 + 100));
-    assert(__StartIo(SdDataRead, 64, 4) == OS_EOK);
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
     __Run();
     assert(__CountEvents("CMD18") == 3);
     assert(__CountEvents("CMD13") == 2);
@@ -1302,7 +1333,7 @@ TestReadRetryBudget(void)
     __Reset();
     __PushResult(__Failure(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, 0));
     __PushResult(__Success(5U << 9, 0));
-    assert(__StartIo(SdDataRead, 64, 4) == OS_EOK);
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
     __Run();
     assert(__CountEvents("CMD18") == 1);
     assert(g_ioStatus == OS_ETIMEOUT && g_ioConfirmed == 0);
@@ -1310,11 +1341,11 @@ TestReadRetryBudget(void)
     // A card error in the read response is never retried and counts nothing.
     __Reset();
     {
-        SdResult_t result = __Success(STATUS_TRANSFER | SD_R1_OUT_OF_RANGE, 2048);
+        SDResult_t result = __Success(STATUS_TRANSFER | SD_R1_OUT_OF_RANGE, 2048);
         result.CardErrors = SD_R1_OUT_OF_RANGE;
         __PushResult(result);
     }
-    assert(__StartIo(SdDataRead, 64, 4) == OS_EOK);
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
     __Run();
     assert(__CountEvents("CMD18") == 1 && __CountEvents("CMD13") == 0);
     assert(g_ioStatus == OS_EDEVFAULT && g_ioConfirmed == 0);
@@ -1327,7 +1358,7 @@ TestWriteNeverRepeated(void)
     // The host even reports a confirmed prefix: a failed write still counts nothing,
     // and it is not sent again.
     __PushResult(__Failure(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, 1024));
-    assert(__StartIo(SdDataWrite, 64, 4) == OS_EOK);
+    assert(__StartIo(SDDataWrite, 64, 4) == OS_EOK);
     __Run();
     EXPECT_EVENTS(
         "CMD25 arg=0x40 type=1 mask=0xfd390008 cmd=20000 data=2021312 write stop=cmd12 blocks=4x512 segments=1",
@@ -1339,15 +1370,17 @@ TestWriteNeverRepeated(void)
 static void
 TestHardwareRunning(void)
 {
-    SdResult_t result = __Failure(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE, 1024);
+    SDResult_t result = __Failure(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE, 1024);
 
     __Reset();
     result.HardwareStopped = false;
     __PushResult(result);
-    assert(__StartIo(SdDataRead, 64, 4) == OS_EOK);
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
     __Run();
     assert(__CountEvents("CMD18") == 1 && __CountEvents("CMD13") == 0);
-    assert(g_ioDone == 1 && g_ioStatus == SD_SEQUENCE_HARDWARE_RUNNING && g_ioConfirmed == 0);
+    // The status stays the request's own, and the outcome says that the
+    // hardware may still use the buffer.
+    assert(g_ioDone == 1 && g_ioStatus == OS_ETIMEOUT && g_ioNoStopProof && g_ioConfirmed == 0);
 }
 
 static void
@@ -1355,10 +1388,10 @@ TestReadAccessDecode(void)
 {
     // Factor 1.0 in 1 ns units, factor 1.2 in 100 us units, 8.0 in 10 ms
     // units, and the reserved factor.
-    assert(SdCsdReadAccessNs(0x08U) == 1U);
-    assert(SdCsdReadAccessNs(0x15U) == 120000U);
-    assert(SdCsdReadAccessNs(0x7FU) == 80000000U);
-    assert(SdCsdReadAccessNs(0x07U) == 0U);
+    assert(SDCsdReadAccessNs(0x08U) == 1U);
+    assert(SDCsdReadAccessNs(0x15U) == 120000U);
+    assert(SDCsdReadAccessNs(0x7FU) == 80000000U);
+    assert(SDCsdReadAccessNs(0x07U) == 0U);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1373,13 +1406,15 @@ __CreateAdapter(
     SDStorageParameters_t parameters = {
         .DriverId = DRIVER_ID,
         .DeviceId = DEVICE_ID,
-        .MediaGeneration = g_card.MediaGeneration,
-        .AppendGeneration = appendGeneration
+        .MediaGeneration = g_card.MediaGeneration
     };
 
     g_adapter = NULL;
     assert(SDStorageCreate(&g_card, &parameters, &g_adapter) == OS_EOK);
     assert(g_adapter != NULL);
+    if (appendGeneration) {
+        assert(SDStorageSetSerialSuffix(g_adapter, SDStorageSerialSuffixGeneration) == OS_EOK);
+    }
 }
 
 static void
@@ -1508,7 +1543,7 @@ TestStorageShortMapping(void)
 static void
 TestStorageFailures(void)
 {
-    SdResult_t cardError = __Success(STATUS_TRANSFER | SD_R1_ADDRESS_ERROR, 4096);
+    SDResult_t cardError = __Success(STATUS_TRANSFER | SD_R1_ADDRESS_ERROR, 4096);
 
     // A card error in the first chunk: nothing counts, the transfer ends
     // with zero bytes.
@@ -1735,7 +1770,7 @@ TestStorageCleanupRetry(void)
 static void
 TestStorageHardwareRunning(void)
 {
-    SdResult_t result = __Failure(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE, 0);
+    SDResult_t result = __Failure(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE, 0);
 
     __Reset();
     __CreateAdapter(false);
@@ -1884,6 +1919,51 @@ TestStorageStop(void)
     assert(SDStorageDestroy(g_adapter) == OS_EOK);
 }
 
+// Requests that fail one after another without waiting end in a loop, not
+// in calls nested once per request: every answer comes from the same stack
+// depth.
+static void
+TestStorageDrainDepth(void)
+{
+    int i;
+
+    // The stop drain.
+    __Reset();
+    __CreateAdapter(false);
+    assert(SDStoragePause(g_adapter) == OS_EOK);
+    for (i = 1; i <= 64; i++) {
+        __Transfer(i, SYS_TRANSFER_DIRECTION_READ, (uint64_t)i, 1);
+    }
+    __Run();
+    assert(__CountEvents("map") == 0);
+    __ResetAnswerFrames();
+    SDStorageStop(g_adapter, OS_ENOENT);
+    for (i = 1; i <= 64; i++) {
+        assert(g_answers[i] == 1 && g_answerStatus[i] == OS_ENOENT);
+    }
+    assert(g_answerFrameHigh == g_answerFrameLow);
+    assert(SDStorageDestroy(g_adapter) == OS_EOK);
+
+    // The media generation check: the card was set up again, so every
+    // request fails before it reaches the card.
+    __Reset();
+    __CreateAdapter(false);
+    assert(SDStoragePause(g_adapter) == OS_EOK);
+    for (i = 1; i <= 64; i++) {
+        __Transfer(i, SYS_TRANSFER_DIRECTION_READ, (uint64_t)i, 1);
+    }
+    __Run();
+    g_card.MediaGeneration++;
+    __ResetAnswerFrames();
+    SDStorageResume(g_adapter);
+    for (i = 1; i <= 64; i++) {
+        assert(g_answers[i] == 1 && g_answerStatus[i] == OS_ENOENT);
+    }
+    assert(__CountEvents("CMD") == 0 && __CountEvents("map") == 64);
+    assert(g_answerFrameHigh == g_answerFrameLow);
+    __DestroyAdapter();
+}
+
 static void
 TestStorageAdmission(void)
 {
@@ -1908,6 +1988,10 @@ TestStorageAdmission(void)
     __Transfer(7, SYS_TRANSFER_DIRECTION_WRITE, 0, 1);
     assert(g_answers[7] == 1 && g_answerStatus[7] == OS_EPERMISSIONS);
     g_attachStatus = OS_EOK;
+
+    // A request without an adapter is still answered, once.
+    SDStorageTransfer(NULL, __Message(8), SYS_TRANSFER_DIRECTION_READ, 0, 1, &g_transfer);
+    assert(g_answers[8] == 1 && g_answerStatus[8] == OS_EINVALPARAMS && g_answerSectors[8] == 0);
     __DestroyAdapter();
 
     // A write protected card refuses writes and serves reads.
@@ -1930,13 +2014,19 @@ __ExpectSerial(
     _In_ bool        appendGeneration,
     _In_ const char* expected)
 {
-    char    serial[32];
-    SdCid_t identity = { 0 };
+    char     serial[32];
+    SDCard_t card = { 0 };
 
-    identity.ManufacturerId = manufacturer;
-    memcpy(identity.ProductName, product, 5);
-    identity.SerialNumber = serialNumber;
-    assert(SDStorageFormatSerial(&identity, 4000000000U, appendGeneration, serial, sizeof(serial)) == OS_EOK);
+    card.Kind = SDCardKindSd;
+    card.SDRegisters.Cid.ManufacturerId = manufacturer;
+    memcpy(card.SDRegisters.Cid.ProductName, product, 5);
+    card.SDRegisters.Cid.SerialNumber = serialNumber;
+    assert(SDStorageFormatCardSerial(
+        &card,
+        appendGeneration ? SDStorageSerialSuffixGeneration : SDStorageSerialSuffixNone,
+        4000000000U,
+        serial,
+        sizeof(serial)) == OS_EOK);
     if (strcmp(serial, expected) != 0) {
         fprintf(stderr, "serial: expected \"%s\", got \"%s\"\n", expected, serial);
         assert(!"serial mismatch");
@@ -1948,7 +2038,7 @@ TestStorageStatAndSerial(void)
 {
     StorageDescriptor_t descriptor;
     char                serial[8];
-    SdCid_t             identity = { 0 };
+    SDCard_t            card = { 0 };
 
     __Reset();
     g_card.WriteProtected = true;
@@ -1968,6 +2058,19 @@ TestStorageStatAndSerial(void)
     assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
     assert(descriptor.Flags == 0U);
     assert(strcmp(descriptor.Serial, "SD03-SU08G-1A2B3C4D-G3") == 0);
+    // The disk list can ask for the storage device ID instead, and back for
+    // no suffix.
+    assert(SDStorageSetSerialSuffix(g_adapter, SDStorageSerialSuffixDeviceId) == OS_EOK);
+    assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
+    assert(strcmp(descriptor.Serial, "SD03-SU08G-1A2B3C4D-D5") == 0);
+    assert(SDStorageSetSerialSuffix(g_adapter, SDStorageSerialSuffixNone) == OS_EOK);
+    assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
+    assert(strcmp(descriptor.Serial, "SD03-SU08G-1A2B3C4D") == 0);
+    // An unknown suffix changes nothing.
+    assert(SDStorageSetSerialSuffix(g_adapter, (enum SDStorageSerialSuffix)7) == OS_EINVALPARAMS);
+    assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
+    assert(strcmp(descriptor.Serial, "SD03-SU08G-1A2B3C4D") == 0);
+    assert(SDStorageSetSerialSuffix(NULL, SDStorageSerialSuffixNone) == OS_EINVALPARAMS);
     __DestroyAdapter();
 
     __ExpectSerial("SU08G", 0x03U, 0x1A2B3C4DU, false, "SD03-SU08G-1A2B3C4D");
@@ -1980,10 +2083,21 @@ TestStorageStatAndSerial(void)
     __ExpectSerial("x\0y\0\0", 0x1BU, 0x00000001U, false, "SD1B-x_y-00000001");
     // The longest serial still fits in 32 bytes.
     __ExpectSerial("ABCDE", 0xFFU, 0xFFFFFFFFU, true, "SDFF-ABCDE-FFFFFFFF-G4000000000");
+    {
+        char     serial[32];
+        SDCard_t card = { 0 };
+
+        memcpy(card.SDRegisters.Cid.ProductName, "ABCDE", 5);
+        card.SDRegisters.Cid.ManufacturerId = 0xFFU;
+        card.SDRegisters.Cid.SerialNumber = 0xFFFFFFFFU;
+        assert(SDStorageFormatCardSerial(&card, SDStorageSerialSuffixDeviceId, 4000000000U, serial,
+                                         sizeof(serial)) == OS_EOK);
+        assert(strcmp(serial, "SDFF-ABCDE-FFFFFFFF-D4000000000") == 0);
+    }
 
     // The model replaces unprintable bytes.
     __Reset();
-    memcpy(g_card.Identity.ProductName, "S\x01 x\0", 6);
+    memcpy(g_card.SDRegisters.Cid.ProductName, "S\x01 x\0", 6);
     __CreateAdapter(false);
     assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
     assert(strcmp(descriptor.Model, "SD card S? x") == 0);
@@ -1991,7 +2105,8 @@ TestStorageStatAndSerial(void)
     __DestroyAdapter();
 
     // A buffer too small for the serial.
-    assert(SDStorageFormatSerial(&identity, 0, false, serial, sizeof(serial)) == OS_EBUFFER);
+    card.Kind = SDCardKindSd;
+    assert(SDStorageFormatCardSerial(&card, SDStorageSerialSuffixNone, 0, serial, sizeof(serial)) == OS_EBUFFER);
 }
 
 static void
@@ -2003,12 +2118,18 @@ __ExpectMmcSerial(
     _In_ const char* expected)
 {
     char     serial[32];
-    MmcCid_t identity = { 0 };
+    SDCard_t card = { 0 };
 
-    identity.ManufacturerId = manufacturer;
-    memcpy(identity.ProductName, product, 6);
-    identity.SerialNumber = serialNumber;
-    assert(SDStorageFormatMmcSerial(&identity, 4000000000U, appendGeneration, serial, sizeof(serial)) == OS_EOK);
+    card.Kind = SDCardKindMmc;
+    card.MMCRegisters.Cid.ManufacturerId = manufacturer;
+    memcpy(card.MMCRegisters.Cid.ProductName, product, 6);
+    card.MMCRegisters.Cid.SerialNumber = serialNumber;
+    assert(SDStorageFormatCardSerial(
+        &card,
+        appendGeneration ? SDStorageSerialSuffixGeneration : SDStorageSerialSuffixNone,
+        4000000000U,
+        serial,
+        sizeof(serial)) == OS_EOK);
     if (strcmp(serial, expected) != 0) {
         fprintf(stderr, "serial: expected \"%s\", got \"%s\"\n", expected, serial);
         assert(!"serial mismatch");
@@ -2020,11 +2141,11 @@ TestMmcDescriptor(void)
 {
     StorageDescriptor_t descriptor;
     char                serial[8];
-    MmcCid_t            identity = { 0 };
+    SDCard_t            card = { 0 };
 
     // Model and serial come from the MMC CID. The SD CID is ignored.
     __Reset();
-    __MakeMmc(SdCardAddressingSectors);
+    __MakeMmc(SDCardAddressingSectors);
     __CreateAdapter(false);
     assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
     assert(strcmp(descriptor.Model, "eMMC 8GTF4R") == 0);
@@ -2032,7 +2153,7 @@ TestMmcDescriptor(void)
     __DestroyAdapter();
 
     __Reset();
-    __MakeMmc(SdCardAddressingSectors);
+    __MakeMmc(SDCardAddressingSectors);
     __CreateAdapter(true);
     assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
     assert(strcmp(descriptor.Serial, "M15-8GTF4R-A1B2C3D4-G3") == 0);
@@ -2040,8 +2161,8 @@ TestMmcDescriptor(void)
 
     // Unprintable bytes in the model, path-unsafe ones in the serial.
     __Reset();
-    __MakeMmc(SdCardAddressingSectors);
-    memcpy(g_card.MmcIdentity.ProductName, "e\x01/MC ", 7);
+    __MakeMmc(SDCardAddressingSectors);
+    memcpy(g_card.MMCRegisters.Cid.ProductName, "e\x01/MC ", 7);
     __CreateAdapter(false);
     assert(SDStorageDescribe(g_adapter, &descriptor) == OS_EOK);
     assert(strcmp(descriptor.Model, "eMMC e?/MC") == 0);
@@ -2051,8 +2172,9 @@ TestMmcDescriptor(void)
     __ExpectMmcSerial("\0\0\0\0\0\0", 0x00U, 0, false, "M00-NONAME-00000000");
     // The longest serial still fits in 32 bytes.
     __ExpectMmcSerial("ABCDEF", 0xFFU, 0xFFFFFFFFU, true, "MFF-ABCDEF-FFFFFFFF-G4000000000");
-    assert(SDStorageFormatMmcSerial(&identity, 0, false, serial, sizeof(serial)) == OS_EBUFFER);
-    assert(SDStorageFormatMmcSerial(NULL, 0, false, serial, sizeof(serial)) == OS_EINVALPARAMS);
+    card.Kind = SDCardKindMmc;
+    assert(SDStorageFormatCardSerial(&card, SDStorageSerialSuffixNone, 0, serial, sizeof(serial)) == OS_EBUFFER);
+    assert(SDStorageFormatCardSerial(NULL, SDStorageSerialSuffixNone, 0, serial, sizeof(serial)) == OS_EINVALPARAMS);
     printf("eMMC model and serial passed\n");
 }
 
@@ -2158,7 +2280,7 @@ TestRemovableFlag(void)
     // registers an eMMC device as removable, a fixed host an SD card as
     // fixed.
     __Reset();
-    __MakeMmc(SdCardAddressingSectors);
+    __MakeMmc(SDCardAddressingSectors);
     __CreateAdapter(false);
     assert(SDStorageRegister(g_adapter, __RegistrationDone, &g_registrationDone) == OS_EOK);
     __Run();
@@ -2175,7 +2297,7 @@ TestRemovableFlag(void)
 
     __Reset();
     g_host.Limits.Flags = 0;
-    __MakeMmc(SdCardAddressingSectors);
+    __MakeMmc(SDCardAddressingSectors);
     __CreateAdapter(false);
     assert(SDStorageRegister(g_adapter, __RegistrationDone, &g_registrationDone) == OS_EOK);
     __Run();
@@ -2214,6 +2336,7 @@ main(void)
     TestStorageCleanupRetry();
     TestStorageHardwareRunning();
     TestStorageQueue();
+    TestStorageDrainDepth();
     TestStorageStop();
     TestStorageAdmission();
     TestStorageStatAndSerial();

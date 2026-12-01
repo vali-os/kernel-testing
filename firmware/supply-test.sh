@@ -66,6 +66,18 @@ for tree in "${trees[@]}"; do
     echo "Regulator and SD decoding: $tree matches"
 done
 
+# The eMMC host of a Compute Module 5 must list "mmc-hs200-1_8v"
+# (SD_FIRMWARE_TIMING_MMC_HS200_1V8, 0x400). The SDHCI board hooks allow
+# HS200 only for that bit.
+for tree in bcm2712-rpi-cm5-cm4io bcm2712-rpi-cm5-cm5io; do
+    timings=$(sed -n 's/^sd mmc@fff000: .* timings=\(0x[0-9a-f]*\) .*/\1/p' "$temporary/$tree.txt")
+    if [[ -z $timings ]] || (( (timings & 0x400) == 0 )); then
+        echo "$tree: mmc@fff000 does not list mmc-hs200-1_8v (timings ${timings:-missing})" >&2
+        exit 1
+    fi
+    echo "SD decoding: $tree eMMC host lists mmc-hs200-1_8v"
+done
+
 if [[ $mode == mutation ]]; then
     python3 - "$root" "$temporary" <<'PYTHON'
 from pathlib import Path
@@ -75,10 +87,11 @@ root = Path(sys.argv[1])
 output = Path(sys.argv[2])
 mutations = {
     "sd-allow-contradiction": ("modules/storage/sd/firmware.c",
-                               "if ((nonRemovable && (cdPresent || brokenCd)) || (brokenCd && cdPresent)) {",
+                               "if (((flags & __SLOT_NON_REMOVABLE) && (cdPresent || (flags & __SLOT_BROKEN_CD))) ||\n"
+                               "        ((flags & __SLOT_BROKEN_CD) && cdPresent)) {",
                                "if (0) {"),
-    "sd-width-default-one": ("modules/storage/sd/firmware.c",
-                             "*busWidth = role == SDFirmwareRoleMemory ? 4 : 1;", "*busWidth = 1;"),
+    "sd-width-absent-filled-in": ("modules/storage/sd/firmware.c",
+                                  "        *busWidth = 0;", "        *busWidth = 4;"),
     "sd-ignore-function": ("modules/storage/sd/firmware.c",
                            "            *role = SDFirmwareRoleSdio;", "            *role = SDFirmwareRoleMemory;"),
     "sd-disabled-function": ("modules/storage/sd/firmware.c",
@@ -102,7 +115,7 @@ for name, (filename, before, after) in mutations.items():
         raise SystemExit(f"mutation anchor missing: {name}")
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
-    for mutation in sd-allow-contradiction sd-width-default-one sd-ignore-function sd-disabled-function \
+    for mutation in sd-allow-contradiction sd-width-absent-filled-in sd-ignore-function sd-disabled-function \
                     sd-second-line plan-input-line-unchecked regulator-accept-anything regulator-flag-polarity; do
         case "$mutation" in
             sd-*) macro=BINDING_SOURCE ;;

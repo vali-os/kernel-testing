@@ -79,6 +79,8 @@ if [[ "${1:-}" == "--dma-only" || "${1:-}" == "--bcm2712-only" ]]; then
 fi
 clang "${flags[@]}" -DVALI "$root/testing/firmware/interrupt_identity_test.c" -o "$temporary/identity"
 "$temporary/identity"
+clang "${flags[@]}" -DVALI "$root/testing/firmware/gic_binding_test.c" -o "$temporary/gic-binding"
+"$temporary/gic-binding"
 bash "$root/testing/firmware/ethernet-test.sh"
 bash "$root/testing/firmware/platform-test.sh"
 bash "$root/testing/firmware/shared-tree-test.sh"

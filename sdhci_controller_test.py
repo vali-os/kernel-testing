@@ -13,24 +13,26 @@ STORAGE = ROOT / "modules/storage"
 # helpers of ddk/time.h and usched are replaced by the fake clock in
 # sdhci_fake_host.inc. controller.c publishes the request and worker
 # operations, so the whole engine is linked.
-TEST_SOURCES = ("sdhci/controller.c", "sdhci/variants/standard.c", "sdhci/pci.c", "sdhci/adma.c",
-                "sdhci/request.c", "sdhci/recovery.c", "sdhci/interrupt.c", "sdhci/worker.c",
+TEST_SOURCES = ("sdhci/variants/standard.c", "sdhci/pci.c",
+                "sdhci/controller.c", "sdhci/access.c", "sdhci/bus.c", "sdhci/capabilities.c", "sdhci/dma.c",
+                "sdhci/adma.c", "sdhci/request.c", "sdhci/tuning.c", "sdhci/diagnostics.c", "sdhci/interrupt.c", "sdhci/worker.c",
                 "sdhci/event.c")
 # Sources and headers that must also build for every Vali target.
 TARGET_SOURCES = TEST_SOURCES
-HEADERS = ("sdhci/sdhci.h", "sdhci/variants/standard.h", "sdhci/pci.h")
+HEADERS = ("sdhci/types.h", "sdhci/variant.h", "sdhci/board.h", "sdhci/controller.h", "sdhci/access.h",
+           "sdhci/bus.h", "sdhci/capabilities.h", "sdhci/dma.h", "sdhci/variants/standard.h", "sdhci/pci.h")
 
 # Each mutation must make an assertion in sdhci_controller_test.c fail. The
 # path is relative to modules/storage, inside a copy of the source tree.
 MUTATIONS = (
-    ("clock divider one step too fast", "sdhci/controller.c",
+    ("clock divider one step too fast", "sdhci/bus.c",
      "divisor = ((uint64_t)baseClockHz + requestedHz - 1U) / requestedHz;",
      "divisor = (uint64_t)baseClockHz / requestedHz;"),
-    ("bus power written before the voltage select", "sdhci/controller.c",
-     "status = SdhciWrite8(controller, SDHCI_POWER_CONTROL, voltage);",
-     "status = SdhciWrite8(controller, SDHCI_POWER_CONTROL, voltage | SDHCI_POWER_BUS_ON);"),
-    ("power control not restored after a reset", "sdhci/controller.c",
-     "if (settings->Power == SdBusPowerOn) {\n        status = __WritePowerOn(controller);",
+    ("bus power written before the voltage select", "sdhci/bus.c",
+     "status = SDHCIWrite8(controller, SDHCI_POWER_CONTROL, voltage);",
+     "status = SDHCIWrite8(controller, SDHCI_POWER_CONTROL, voltage | SDHCI_POWER_BUS_ON);"),
+    ("power control not restored after a reset", "sdhci/bus.c",
+     "if (settings->Power == SDBusPowerOn) {\n        status = __WritePowerOn(controller);",
      "if (false) {\n        status = __WritePowerOn(controller);"),
     ("DeviceStart before both DMA allocations", "sdhci/controller.c",
      "if (controller == NULL || (controller->Stages & SDHCI_STAGE_CONFIGURED) == 0 ||\n"
@@ -42,73 +44,109 @@ MUTATIONS = (
     ("64-bit ADMA2 bit used before version 3", "sdhci/variants/standard.c",
      "if (specVersion >= SDHCI_SPEC_300 && (raw->Capabilities & SDHCI_CAPS_64BIT_V3) != 0) {",
      "if (specVersion >= SDHCI_SPEC_100 && (raw->Capabilities & SDHCI_CAPS_64BIT_V3) != 0) {"),
-    ("host without ADMA2 accepted unless it reports SDMA", "sdhci/controller.c",
-     "if (!__DmaEngineIsAdma2(capabilities->DmaEngine)) {",
-     "if (capabilities->DmaEngine == SDHCI_DMA_ENGINE_SDMA) {"),
+    ("host without ADMA2 accepted", "sdhci/capabilities.c",
+     "if (!__HasAdma2(capabilities->DmaEngine)) {",
+     "if (!__HasAdma2(capabilities->DmaEngine) && false) {"),
     ("removable PCI slot wired for eight lines", "sdhci/pci.c",
      "if (!removable && (capabilities->BusWidths & SD_HOST_BUS_WIDTH_8) != 0) {",
      "if ((capabilities->BusWidths & SD_HOST_BUS_WIDTH_8) != 0) {"),
-    ("slot wiring not applied", "sdhci/controller.c",
+    ("board wiring not applied", "sdhci/capabilities.c",
      "    capabilities->BusWidths &= wiredWidths;\n", ""),
-    ("slot card detect ignored", "sdhci/controller.c",
-     "    if ((controller->SlotValues.Flags & SDHCI_SLOT_CARD_DETECT) == 0) {\n        return OS_ENOTSUPPORTED;",
+    ("board card detect ignored", "sdhci/event.c",
+     "    if ((controller->BoardValues.Flags & SDHCI_BOARD_CARD_DETECT) == 0) {\n        return OS_ENOTSUPPORTED;",
      "    if (false) {\n        return OS_ENOTSUPPORTED;"),
-    ("1.8 V bit not set", "sdhci/controller.c",
-     "        value = SDHCI_HOST_CONTROL2_1V8_ENABLE;",
-     "        value = 0;"),
-    ("1.8 V bit not restored after a reset", "sdhci/controller.c",
-     "    // reported is kept, and its bit goes back before anything else.\n"
-     "    status = __WriteHostControl2(controller);",
-     "    // reported is kept, and its bit goes back before anything else.\n"
-     "    status = SdhciWrite16(controller, SDHCI_HOST_CONTROL2, 0);"),
-    ("1.8 V bit not read back", "sdhci/controller.c",
+    ("1.8 V bit not set", "sdhci/bus.c",
+     "        value |= SDHCI_HOST_CONTROL2_1V8_ENABLE;",
+     "        value |= 0;"),
+    ("1.8 V bit not restored after a reset", "sdhci/bus.c",
+     "    status = __WriteHostControl2(controller, controller->Bus.Settings.Timing);",
+     "    status = SDHCIWrite16(controller, SDHCI_HOST_CONTROL2, 0);"),
+    ("1.8 V bit not read back", "sdhci/bus.c",
      "    if ((readBack & SDHCI_HOST_CONTROL2_1V8_ENABLE) == 0) {",
      "    if (false) {"),
-    ("1.8 V refusal skipped", "sdhci/controller.c",
-     "    if (voltage == SdhciSignalVoltage180 && !__HostSignals180(controller)) {",
-     "    if (voltage == SdhciSignalVoltage180 && !__HostSignals180(controller) && false) {"),
-    ("1.8 V accepted on a version 2 host", "sdhci/controller.c",
-     "    return controller->Capabilities.SpecVersion >= SDHCI_SPEC_300;",
-     "    return controller->Capabilities.SpecVersion >= SDHCI_SPEC_100;"),
-    ("1.8 V signaling gated on the 1.8 V bus power bit", "sdhci/controller.c",
-     "    return controller->Capabilities.SpecVersion >= SDHCI_SPEC_300;",
-     "    return controller->Capabilities.SpecVersion >= SDHCI_SPEC_300 &&\n"
-     "        (controller->Capabilities.Voltages & SDHCI_CAPS_VOLTAGE_180) != 0;"),
-    ("card supply before the signaling voltage", "sdhci/controller.c",
-     "    status = __SelectSignalVoltage(controller);\n"
+    ("1.8 V refusal skipped", "sdhci/capabilities.c",
+     "    if (signal == SDBusSignal180 && controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {",
+     "    if (signal == SDBusSignal180 && controller->Capabilities.SpecVersion < SDHCI_SPEC_300 && false) {"),
+    ("1.8 V accepted on a version 2 host", "sdhci/capabilities.c",
+     "    if (signal == SDBusSignal180 && controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {",
+     "    if (signal == SDBusSignal180 && controller->Capabilities.SpecVersion < SDHCI_SPEC_200) {"),
+    ("1.8 V signaling gated on the 1.8 V bus power bit", "sdhci/capabilities.c",
+     "    if (signal == SDBusSignal180 && controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {",
+     "    if (signal == SDBusSignal180 && (controller->Capabilities.SpecVersion < SDHCI_SPEC_300 ||\n"
+     "        (controller->Capabilities.Voltages & SDHCI_CAPS_VOLTAGE_180) == 0)) {"),
+    ("card supply before the signaling voltage", "sdhci/bus.c",
+     "    status = __SetSignalVoltage(controller, settings);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
      "    }\n"
-     "    if (controller->Bus.SignalVoltage == SdhciSignalVoltage180) {",
-     "    (void)controller->Slot->SetCardPower(controller, SdBusPowerOn);\n"
-     "    status = __SelectSignalVoltage(controller);\n"
+     "    if (controller->Bus.Signal == SDBusSignal180) {",
+     "    (void)controller->Board->SetCardPower(controller, SDBusPowerOn);\n"
+     "    status = __SetSignalVoltage(controller, settings);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
      "    }\n"
-     "    if (controller->Bus.SignalVoltage == SdhciSignalVoltage180) {"),
-    ("host control 2 written at 3.3 V power on", "sdhci/controller.c",
-     "    if (controller->Bus.SignalVoltage == SdhciSignalVoltage180) {\n"
-     "        status = __WriteHostControl2(controller);",
-     "    if (true) {\n"
-     "        status = __WriteHostControl2(controller);"),
-    ("variant bus hook skipped by SetBus", "sdhci/controller.c",
-     "    status = __ConfigureVariantBus(controller, settings);\n"
+     "    if (controller->Bus.Signal == SDBusSignal180) {"),
+    ("host control 2 written at 3.3 V power on", "sdhci/bus.c",
+     "    }\n    if (controller->Bus.Signal == SDBusSignal180) {\n"
+     "        status = __WriteHostControl2(controller, settings->Timing);",
+     "    }\n    if (true) {\n"
+     "        status = __WriteHostControl2(controller, settings->Timing);"),
+    ("signaling voltage outside the limits accepted", "sdhci/bus.c",
+     "    if ((limits->SignalVoltages & SDBusSignalBit(settings->Signal)) == 0) {",
+     "    if (false) {"),
+    ("limits always list 3.3 V", "sdhci/capabilities.c",
+     "    limits->SignalVoltages = SDBusSignalBit(capabilities->Signal);",
+     "    limits->SignalVoltages = SD_HOST_SIGNAL_330;"),
+    ("board hook asked after the limits are published", "sdhci/controller.c",
+     "    status = SDHCICapabilitiesSelectSignal(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    SDHCICapabilitiesSelectDmaFormat(controller);\n"
+     "    status = SDHCICapabilitiesDeriveLimits(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n",
+     "    SDHCICapabilitiesSelectDmaFormat(controller);\n"
+     "    status = SDHCICapabilitiesDeriveLimits(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = SDHCICapabilitiesSelectSignal(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"),
+    ("changed board answer at power on accepted", "sdhci/bus.c",
+     "    if (signal != settings->Signal) {",
+     "    if (false) {"),
+    ("card supply voltage gated on the signaling voltage", "sdhci/bus.c",
+     "    if ((controller->Capabilities.Voltages & SDHCI_CAPS_VOLTAGE_330) != 0) {",
+     "    if ((controller->Capabilities.Voltages & SDHCI_CAPS_VOLTAGE_330) != 0 &&\n"
+     "        (controller->Host.Limits.SignalVoltages & SD_HOST_SIGNAL_330) != 0) {"),
+    ("high speed bit not decoded", "sdhci/variants/standard.c",
+     "        capabilitiesOut->Timings |= SD_HOST_TIMING_HIGH_SPEED;",
+     "        capabilitiesOut->Timings |= 0;"),
+    ("default timing missing from the limits", "sdhci/capabilities.c",
+     "    uint32_t                   timings = capabilities->Timings | SD_HOST_TIMING_DEFAULT;",
+     "    uint32_t                   timings = capabilities->Timings & ~SD_HOST_TIMING_DEFAULT;"),
+    ("variant bus hook skipped by SetBus", "sdhci/bus.c",
+     "    status = controller->Variant->ConfigureBus(controller, settings);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
      "    }\n"
      "\n"
      "    *clockHzOut = 0;",
      "    *clockHzOut = 0;"),
-    ("variant bus hook skipped after a reset", "sdhci/controller.c",
-     "    status = __ConfigureVariantBus(controller, settings);\n"
+    ("variant bus hook skipped after a reset", "sdhci/bus.c",
+     "    status = controller->Variant->ConfigureBus(controller, settings);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
      "    }\n"
      "\n"
      "    if (settings->ClockHz == 0) {",
      "    if (settings->ClockHz == 0) {"),
-    ("invalid device kind accepted", "sdhci/controller.c",
-     "    if (settings->Device != SdBusDeviceSd && settings->Device != SdBusDeviceMmc) {",
+    ("invalid device kind accepted", "sdhci/bus.c",
+     "    if (settings->Device != SDBusDeviceSd && settings->Device != SDBusDeviceMmc) {",
      "    if (false) {"),
     ("variant window size not checked", "sdhci/controller.c",
      "        controller->Registers.Access.Memory.Length < minimumSize) {",
@@ -116,9 +154,86 @@ MUTATIONS = (
     ("config window size not checked", "sdhci/controller.c",
      "        controller->ConfigRegisters.Access.Memory.Length < minimumSize) {",
      "        false) {"),
+    ("card clock above the host limit", "sdhci/bus.c",
+     "    if (highestHz > controller->Host.Limits.MaximumClockHz) {",
+     "    if (false) {"),
+    ("engine logs a failed variant bus hook again", "sdhci/bus.c",
+     "    status = controller->Variant->ConfigureBus(controller, settings);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "\n"
+     "    *clockHzOut = 0;",
+     "    status = controller->Variant->ConfigureBus(controller, settings);\n"
+     "    if (status != OS_EOK) {\n"
+     "        ERROR(\"SDHCI %u: the %s variant's bus configuration failed: %u\",\n"
+     "            controller->Device->Id, controller->Variant->Name, status);\n"
+     "        return status;\n"
+     "    }\n"
+     "\n"
+     "    *clockHzOut = 0;"),
     ("config window not released", "sdhci/controller.c",
      "    status = DeviceIoRelease(&controller->ConfigRegisters);",
      "    status = OS_EOK;"),
+    ("armed state kept across a full reset", "sdhci/interrupt.c",
+     "    if (controller->Interrupt.State == SDHCIInterruptArmed) {\n"
+     "        controller->Interrupt.State = SDHCIInterruptDisarmed;\n"
+     "    }\n"
+     "    controller->Interrupt.Mode = SDHCIInterruptModeRequests;\n\n"
+     "    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, controller->Interrupt.Masks.StatusEnable);",
+     "    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, controller->Interrupt.Masks.StatusEnable);"),
+    ("HS200 listed without SDR104", "sdhci/variants/standard.c",
+     "    if (specVersion >= SDHCI_SPEC_300 && (raw->Capabilities1 & SDHCI_CAPS1_SDR104) != 0) {",
+     "    if (specVersion >= SDHCI_SPEC_300) {"),
+    ("HS200 listed without the board flag", "sdhci/capabilities.c",
+     "    if ((values->Flags & SDHCI_BOARD_MMC_HS200) == 0) {\n        capabilities->Timings",
+     "    if (false) {\n        capabilities->Timings"),
+    ("HS200 listed on a slot at 3.3 V", "sdhci/capabilities.c",
+     "    if (capabilities->Signal != SDBusSignal180) {\n        timings &=",
+     "    if (false) {\n        timings &="),
+    ("HS200 limit logged with the wrong reason", "sdhci/capabilities.c",
+     "    } else if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {",
+     "    } else if (false) {"),
+    ("high speed bit left out at HS200", "sdhci/bus.c",
+     "settings->Timing == SDBusTimingHighSpeed || settings->Timing == SDBusTimingMmcHs200",
+     "settings->Timing == SDBusTimingHighSpeed"),
+    ("HS200 bus speed mode of SDR50", "sdhci/bus.c",
+     "        case SDBusTimingMmcHs200: return SDHCI_HOST_CONTROL2_UHS_SDR104;",
+     "        case SDBusTimingMmcHs200: return 0x0002U;"),
+    ("host control 2 not written by SetBus at 1.8 V", "sdhci/bus.c",
+     "    if (controller->Bus.Signal == SDBusSignal180) {\n"
+     "        status = __WriteHostControl2(controller, settings->Timing);\n"
+     "        if (status != OS_EOK) {\n"
+     "            return status;\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    // The card clock is stopped here",
+     "    // The card clock is stopped here"),
+    ("host control 2 written by SetBus at 3.3 V", "sdhci/bus.c",
+     "    if (controller->Bus.Signal == SDBusSignal180) {\n"
+     "        status = __WriteHostControl2(controller, settings->Timing);\n"
+     "        if (status != OS_EOK) {\n"
+     "            return status;\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    // The card clock is stopped here",
+     "    if (true) {\n"
+     "        status = __WriteHostControl2(controller, settings->Timing);\n"
+     "        if (status != OS_EOK) {\n"
+     "            return status;\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    // The card clock is stopped here"),
+    ("SetBus keeps Sampling Clock Select", "sdhci/bus.c",
+     "    value = __BusSpeedMode(timing);",
+     "    value = __BusSpeedMode(timing) |\n"
+     "        (SDHCIRead16(controller, SDHCI_HOST_CONTROL2) & SDHCI_HOST_CONTROL2_TUNED_CLOCK);"),
+    ("reset restores host control 2 without the bus speed mode", "sdhci/bus.c",
+     "    status = __WriteHostControl2(controller, controller->Bus.Settings.Timing);",
+     "    status = __WriteHostControl2(controller, SDBusTimingDefault);"),
 )
 
 

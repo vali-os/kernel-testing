@@ -39,11 +39,18 @@ lines = trampoline.read_text().splitlines()
 decode_line = next(i + 1 for i, line in enumerate(lines) if line.strip() == 'and x14, x13, #7')
 operand_line = next(i + 1 for i, line in enumerate(lines) if line.strip() == 'dc cisw, x4')
 
+# The kernel's SCTLR_EL1 baseline (kernel/arch/aarch64/common/abi.h). Every
+# entry path must hand it over, whatever firmware left in SCTLR_EL1.
+SCTLR_EL1_BASELINE = 0x30d00800
+
 for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
                        ('ccidx', 'cortex-a710', 0),
                        ('vhe-host', 'cortex-a710', (1 << 34) | (1 << 27)),
                        ('vhe-guest', 'cortex-a710', 1 << 34),
-                       ('zero-frequency', 'cortex-a710', (1 << 34) | (1 << 27))]:
+                       ('zero-frequency', 'cortex-a710', (1 << 34) | (1 << 27)),
+                       ('el1-hostile', 'cortex-a710', 0)]:
+    el1 = name == 'el1-hostile'
+
     # The command executes a seed routine, rather than assigning system
     # registers through GDB. At SeedReady, translation and caches are active.
     commands = [
@@ -51,12 +58,19 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
         f'-cpu {cpu} -m 1024 -smp 1 -kernel {elf} '
         '-display none -serial null -monitor none -S -gdb stdio',
         'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&SeedStart"))',
-        f'set $x20 = {hcr}', f'set $x21 = {int(name == "zero-frequency")}',
+        f'set $x20 = {hcr}', f'set $x21 = {int(name == "zero-frequency")}', f'set $x22 = {int(el1)}',
         'break SeedReady', 'break SeedFailed', 'continue',
         'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&SeedReady"))',
         f'python assert int(gdb.parse_and_eval("$HCR_EL2")) == {hcr | (1 << 31)}',
         'python assert int(gdb.parse_and_eval("$SCTLR_EL2")) & 0x1005 == 0x1005',
         f'python assert (int(gdb.parse_and_eval("$ID_AA64MMFR2_EL1")) >> 20) & 15 == {int(cpu == "cortex-a710")}',
+        # EL1 entry: firmware has its MMU on at EL1 and hostile controls set
+        # (WXN, A, SA0, UCI, SPAN clear) just before the trampoline runs.
+        *(['break SeedEl1Hostile', 'continue',
+           'python assert int(gdb.parse_and_eval("$cpsr")) & 0xc == 4',
+           'python s = int(gdb.parse_and_eval("$SCTLR_EL1"))',
+           'python assert s & 1 and s & (1 << 19) and s & 2 and s & (1 << 4) and s & (1 << 26) and not s & (1 << 23)']
+          if el1 else []),
         f'tbreak {trampoline}:{decode_line}', 'continue',
         'set $cache_id = $x13', 'set $cache_level = $x12',
         f'tbreak {trampoline}:{operand_line}', 'continue',
@@ -71,10 +85,12 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
         'break KernelEntry', 'break Arm64Vectors', 'continue',
         'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&KernelEntry"))',
         'python assert int(gdb.parse_and_eval("$cpsr")) & 0x3cf == 0x3c5',
-        'python assert int(gdb.parse_and_eval("$SCTLR_EL1")) & 0x1005 == 0',
-        'python assert int(gdb.parse_and_eval("$SCTLR_EL2")) & 0x1005 == 0',
+        f'python assert int(gdb.parse_and_eval("$SCTLR_EL1")) == {SCTLR_EL1_BASELINE}',
+        # The EL1 path leaves EL2 and VBAR_EL1 to the hypervisor and the kernel.
+        *([] if el1 else [
+            'python assert int(gdb.parse_and_eval("$SCTLR_EL2")) & 0x1005 == 0',
+            'python assert int(gdb.parse_and_eval("$VBAR_EL1")) == int(gdb.parse_and_eval("&Arm64Vectors"))']),
         'python assert int(gdb.parse_and_eval("$CPACR_EL1")) == 0',
-        'python assert int(gdb.parse_and_eval("$VBAR_EL1")) == int(gdb.parse_and_eval("&Arm64Vectors"))',
         'python assert int(gdb.parse_and_eval("$sp")) == int(gdb.parse_and_eval("&StackTop"))',
         'python assert int(gdb.parse_and_eval("$x0")) == 0x12345678',
         'python assert all(int(gdb.parse_and_eval("$x%d" % n)) == 0 for n in [1, 2, 3, 18, 29])',
@@ -123,3 +139,18 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
     if 'TRANSITION PASS' not in output or 'AssertionError' in output:
         raise RuntimeError(f'{name}: transition failed; inspect {log}')
     print(f'{name}: TRANSITION PASS ({log})', flush=True)
+
+# The loader's MADT walker decides which GIC interface the trampoline prepares,
+# and the diagnostics screen decodes the memory map and the MADT. Run both on
+# built tables, as freestanding programs under qemu-aarch64.
+for program in ['gic_discovery_test', 'diagnostics_test']:
+    binary = a.build / program
+    subprocess.run([a.clang, '--target=aarch64-linux-gnu', '-fuse-ld=lld', '-nostdlib', '-static',
+                    '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fshort-wchar',
+                    '-mgeneral-regs-only', '-ffunction-sections', '-fdata-sections',
+                    '-Wl,--gc-sections', '-Wl,-e,_start', '-O2', '-Wall', '-Werror',
+                    '-I' + str(ROOT / 'boot/include'), '-I' + str(ROOT / 'boot/uefi/include'),
+                    '-I' + str(a.edk2_source / 'MdePkg/Include'),
+                    '-I' + str(a.edk2_source / 'MdePkg/Include/AArch64'),
+                    str(ROOT / 'testing/arm64-boot' / (program + '.c')), '-o', str(binary)], check=True)
+    subprocess.run([a.qemu.replace('qemu-system-aarch64', 'qemu-aarch64'), str(binary)], check=True, timeout=30)

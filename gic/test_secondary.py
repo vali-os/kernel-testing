@@ -22,16 +22,21 @@ for source in ['testing/gic/secondary.S', 'kernel/arch/aarch64/common/secondary.
     objects.append(output)
 elf = a.build / 'secondary.elf'
 subprocess.run([a.ld, '-T', str(ROOT / 'testing/arm64-boot/transition.ld'), *map(str, objects), '-o', str(elf)], check=True)
-for name, hcr in [('el2', 0), ('vhe-host', (1 << 34) | (1 << 27)), ('vhe-guest', 1 << 34)]:
+# The kernel's SCTLR_EL1 baseline (kernel/arch/aarch64/common/abi.h) with the
+# MMU and both caches on, as the secondary entry leaves it.
+SCTLR_EL1_RUNNING = 0x30d00800 | 0x1005
+
+for name, hcr in [('el2', 0), ('vhe-host', (1 << 34) | (1 << 27)), ('vhe-guest', 1 << 34), ('el1-hostile', 0)]:
     script = a.build / (name + '.gdb')
     log = a.build / (name + '.log')
     script.write_text('\n'.join([
         f'target remote | {a.qemu} -M virt-9.2,virtualization=on,gic-version=3 -cpu max '
         f'-m 1024 -kernel {elf.resolve()} -display none -serial null -monitor none -S -gdb stdio',
-        f'set $x20 = {hcr}', 'break ProbeDone', 'break Failed', 'continue',
+        f'set $x20 = {hcr}', f'set $x22 = {int(name == "el1-hostile")}',
+        'break ProbeDone', 'break Failed', 'continue',
         'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&ProbeDone"))',
         'python assert int(gdb.parse_and_eval("$cpsr")) & 0x3cf == 0x3c5',
-        'python assert int(gdb.parse_and_eval("$SCTLR_EL1")) & 0x1005 == 0x1005',
+        f'python assert int(gdb.parse_and_eval("$SCTLR_EL1")) == {SCTLR_EL1_RUNNING}',
         f'python assert int(gdb.parse_and_eval("$HCR_EL2")) == {(hcr & (1 << 34)) | (1 << 31)}',
         f'python assert int(gdb.parse_and_eval("$CNTHCTL_EL2")) == {0xc00 if hcr else 3}',
         'python assert int(gdb.parse_and_eval("$x0")) == 0',

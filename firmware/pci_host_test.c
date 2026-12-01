@@ -2677,6 +2677,11 @@ enum ResourceCase {
     ResourceBadClockCells,
     ResourceBadBcmPolicy,
     ResourceEcamBcmProperties,
+    // MIP parent lines: the last classic SPI with one message, an extended SPI,
+    // and a range that runs past the last classic SPI.
+    ResourceMipLastSpi,
+    ResourceMipExtendedSpi,
+    ResourceMipPastLastSpi,
     ResourceShortMipReg
 };
 
@@ -2701,6 +2706,7 @@ __ResourceFixture(struct Fixture* fixture, enum ResourceCase variant)
     uint32_t mipReg[] = { 0, 0x100000, 0, 0xc0, 0xff, 0xfffff000, 0, 0x1000 };
     uint32_t mipRanges[] = { 1, 0, 247, 1, variant == ResourceBadMsiCount ? 65 : 8 };
     uint32_t mipOffset[] = { variant == ResourceBadMsiOffset ? 64 : 8 };
+
     uint32_t parentRanges[] = { 0, 0, 0x30, 0, 0, 0x200000 };
     uint32_t resetReg[] = { 0x40, 0x1234, 0, 0x30 };
     uint32_t memory[] = { 0, 0, 2, 0 };
@@ -2710,6 +2716,19 @@ __ResourceFixture(struct Fixture* fixture, enum ResourceCase variant)
     uint32_t structLength;
     uint32_t stringsOffset;
     uint32_t total;
+
+    if (variant == ResourceMipLastSpi || variant == ResourceMipPastLastSpi) {
+        // SPI 987 is GIC ID 1019. Two messages from there reach ID 1020.
+        mipRanges[2] = 987;
+        mipRanges[4] = variant == ResourceMipLastSpi ? 1 : 2;
+        mipOffset[0] = 0;
+    } else if (variant == ResourceMipExtendedSpi) {
+        // Extended SPI 5 is GIC ID 4101.
+        mipRanges[1] = 2;
+        mipRanges[2] = 5;
+        mipRanges[4] = 1;
+        mipOffset[0] = 0;
+    }
 
     memset(fixture, 0, sizeof(*fixture));
     fixture->Used = 56;
@@ -2871,8 +2890,12 @@ __ResourceDescriptions(void)
             CHECK(__FixtureMsi(&g_host, &msi) == OS_ENOTSUPPORTED);
         } else if (variant == ResourceShortMsiRange || variant == ResourceBadMsiOffset ||
                    variant == ResourceBadMsiCount || variant == ResourceDuplicateProvider ||
-                   variant == ResourceBadProviderScalar || variant == ResourceShortMipReg) {
+                   variant == ResourceBadProviderScalar || variant == ResourceShortMipReg ||
+                   variant == ResourceMipExtendedSpi || variant == ResourceMipPastLastSpi) {
             CHECK(__FixtureMsi(&g_host, &msi) == OS_EINVALPARAMS);
+        } else if (variant == ResourceMipLastSpi) {
+            CHECK(__FixtureMsi(&g_host, &msi) == OS_EOK);
+            CHECK(msi.Interrupt.Line == 1019 && msi.InterruptCount == 1 && msi.Offset == 0);
         } else {
             CHECK(__FixtureMsi(&g_host, &msi) == OS_EOK);
             CHECK(msi.Controller == 17 && msi.Interrupt.Controller == 1);

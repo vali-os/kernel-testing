@@ -16,9 +16,9 @@
  *
  * Host test for the BCM2711 SDHCI controller variant
  * (variants/bcm2711.c), linked with the real engine sources and the fakes
- * in sdhci_fake_host.inc. A test slot stands in for the device tree slot: it
- * hands out resource 0, a scripted input clock, the board values of the case,
- * and records card power.
+ * in sdhci_fake_host.inc. Test board hooks stand in for those of a device
+ * tree host: they hand out resource 0, a scripted input clock and the board
+ * values of the case, and record card power.
  *
  * The fake register file runs in word-only mode for every case: any 8 or
  * 16-bit access, by the variant or by the engine through it, fails an
@@ -31,7 +31,6 @@
 #include "sdhci_fake_host.inc"
 #include "sdhci/variants/bcm2711.h"
 
-#define EVENT_DESCRIPTOR 9
 #define BUFFER_ADDRESS   0x20000000ULL
 #define BLOCK_SIZE       512U
 #define MAX_SCRIPT       16U
@@ -87,14 +86,14 @@ struct ScriptEvent {
     bool     Pending;
 };
 
-static SdhciController_t     g_controller;
+static SDHCIController_t     g_controller;
 static uint32_t              g_platformMarker;
 static uint32_t              g_inputClockHz;
 static uint32_t              g_platformSelects;
 static uint32_t              g_platformClockReads;
 static size_t                g_windowLength;
 // Board values the test slot reports.
-static SdhciSlotValues_t     g_slotValues;
+static SDHCIBoardValues_t     g_boardValues;
 
 static struct Stall          g_stallList[MAX_STALLS];
 static uint32_t              g_stallCount;
@@ -108,27 +107,27 @@ static uint32_t              g_replyStatus[MAX_COMMANDS][2];
 static uint32_t              g_replyDelayUs[MAX_COMMANDS][2];
 static struct DMASegment     g_segments[1];
 static uint32_t              g_completions;
-static SdResult_t            g_result;
+static SDResult_t            g_result;
 
 // ---------------------------------------------------------------------------
 // Test slot
 // ---------------------------------------------------------------------------
 
 // The variant state the engine allocated for the controller.
-static SdhciBcm2711Context_t*
+static SDHCIBcm2711Context_t*
 __Context(void)
 {
     assert(g_controller.VariantContext != NULL);
-    return (SdhciBcm2711Context_t*)g_controller.VariantContext;
+    return (SDHCIBcm2711Context_t*)g_controller.VariantContext;
 }
 
 static oserr_t
-__SlotSelectRegisters(
-    _In_  SdhciController_t*            controller,
+__BoardSelectRegisters(
+    _In_  SDHCIController_t*            controller,
     _In_  const struct DeviceResources* resources,
     _Out_ DeviceIo_t*                   registersOut)
 {
-    assert(controller->SlotContext == &g_platformMarker);
+    assert(controller->BoardContext == &g_platformMarker);
     assert(resources->Count >= 1);
     g_platformSelects++;
     *registersOut = resources->Registers[0];
@@ -137,36 +136,36 @@ __SlotSelectRegisters(
 }
 
 static oserr_t
-__SlotGetInputClock(
-    _In_  SdhciController_t* controller,
+__BoardGetInputClock(
+    _In_  SDHCIController_t* controller,
     _Out_ uint32_t*          clockHzOut)
 {
-    assert(controller->SlotContext == &g_platformMarker);
+    assert(controller->BoardContext == &g_platformMarker);
     g_platformClockReads++;
     *clockHzOut = g_inputClockHz;
     return OS_EOK;
 }
 
 static oserr_t
-__SlotSetCardPower(
-    _In_ SdhciController_t* controller,
-    _In_ enum SdBusPower    power)
+__BoardSetCardPower(
+    _In_ SDHCIController_t* controller,
+    _In_ enum SDBusPower    power)
 {
-    assert(controller->SlotContext == &g_platformMarker);
+    assert(controller->BoardContext == &g_platformMarker);
     __Record(EventCardPower, 0, 0, (uint32_t)power);
     return OS_EOK;
 }
 
 static oserr_t
-__SlotDescribe(
-    _In_  SdhciController_t*         controller,
-    _In_  const SdhciCapabilities_t* capabilities,
-    _Out_ SdhciSlotValues_t*         valuesOut)
+__BoardDescribe(
+    _In_  SDHCIController_t*         controller,
+    _In_  const SDHCICapabilities_t* capabilities,
+    _Out_ SDHCIBoardValues_t*         valuesOut)
 {
     // The board values are applied after the variant's corrections.
-    assert(controller->SlotContext == &g_platformMarker);
+    assert(controller->BoardContext == &g_platformMarker);
     assert(capabilities->MinimumClockHz == SDHCI_BCM2711_MINIMUM_CLOCK_HZ);
-    *valuesOut = g_slotValues;
+    *valuesOut = g_boardValues;
     return OS_EOK;
 }
 
@@ -195,14 +194,14 @@ __ConfigureHost(
     // The Raspberry Pi 4 slot: four lines, removable, no clock limit, and no
     // card detect, because the board describes the detect line as broken.
     g_variant = g_sdhciBcm2711Variant;
-    g_slot = (SdhciSlot_t) {
+    g_board = (SDHCIBoard_t) {
         .Name = "test",
-        .SelectRegisters = __SlotSelectRegisters,
-        .GetInputClock = __SlotGetInputClock,
-        .SetCardPower = __SlotSetCardPower,
-        .DescribeSlot = __SlotDescribe
+        .SelectRegisters = __BoardSelectRegisters,
+        .GetInputClock = __BoardGetInputClock,
+        .SetCardPower = __BoardSetCardPower,
+        .DescribeBoard = __BoardDescribe
     };
-    g_slotValues = (SdhciSlotValues_t) { .WiredBusWidth = SdBusWidth4, .Removable = 1 };
+    g_boardValues = (SDHCIBoardValues_t) { .WiredBusWidth = SDBusWidth4, .Removable = 1 };
     g_inputClockHz = 0;
     g_platformSelects = 0;
     g_platformClockReads = 0;
@@ -222,13 +221,15 @@ __ConfigureHost(
     memset(&g_result, 0, sizeof(g_result));
 
     memset(&g_controller, 0, sizeof(g_controller));
-    g_controller.SlotContext = &g_platformMarker;
+    g_controller.BoardContext = &g_platformMarker;
 }
 
 static oserr_t
 __PrepareBoard(void)
 {
-    return SdhciControllerPrepare(&g_controller, &g_device.Base, &g_variant, &g_slot);
+    // As main.c does, the worker is set up before the controller.
+    SDHCIWorkerInitialize(&g_controller.Worker);
+    return SDHCIControllerPrepare(&g_controller, &g_device.Base, &g_variant, &g_board);
 }
 
 static void
@@ -345,7 +346,7 @@ __TestWriteDelay(void)
 
     __SetupBoard();
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        assert(SdhciBcm2711WriteDelayUs(cases[i].ClockHz) == cases[i].DelayUs);
+        assert(SDHCIBcm2711WriteDelayUs(cases[i].ClockHz) == cases[i].DelayUs);
         assert(g_variant.WriteDelayUs(&g_controller, cases[i].ClockHz) == cases[i].DelayUs);
 
         // Every write path waits the same time after the write: a plain
@@ -434,7 +435,7 @@ __TestWrites(void)
             const struct ExpectedWrite expected[] = {
                 { SDHCI_HOST_CONTROL1, (0x44332211U & ~(0xFFU << (8 * i))) | (0xAAU << (8 * i)) }
             };
-            __ExpectWrites(mark, expected, 1, SdhciBcm2711WriteDelayUs(0));
+            __ExpectWrites(mark, expected, 1, SDHCIBcm2711WriteDelayUs(0));
         }
         assert(__ReadsSince(mark, SDHCI_HOST_CONTROL1) == 1);
     }
@@ -449,7 +450,7 @@ __TestWrites(void)
             { SDHCI_INTERRUPT_ENABLE, 0xBEEF5678U },
             { SDHCI_INTERRUPT_ENABLE, 0xBEEFCAFEU }
         };
-        __ExpectWrites(mark, expected, 2, SdhciBcm2711WriteDelayUs(0));
+        __ExpectWrites(mark, expected, 2, SDHCIBcm2711WriteDelayUs(0));
     }
 
     // Host control 2 shares its word with the read-only Auto CMD status.
@@ -458,7 +459,7 @@ __TestWrites(void)
     assert(g_variant.Write16(&g_controller, SDHCI_HOST_CONTROL2, 0x1234) == OS_EOK);
     {
         const struct ExpectedWrite expected[] = { { SDHCI_AUTO_CMD_STATUS, 0x12340055U } };
-        __ExpectWrites(mark, expected, 1, SdhciBcm2711WriteDelayUs(0));
+        __ExpectWrites(mark, expected, 1, SDHCIBcm2711WriteDelayUs(0));
     }
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0x1234U);
 
@@ -473,7 +474,7 @@ __TestWrites(void)
             { SDHCI_INTERRUPT_STATUS, 0x00010000U },
             { SDHCI_INTERRUPT_STATUS, 0x00000002U }
         };
-        __ExpectWrites(mark, expected, 2, SdhciBcm2711WriteDelayUs(0));
+        __ExpectWrites(mark, expected, 2, SDHCIBcm2711WriteDelayUs(0));
     }
     assert(__ReadsSince(mark, SDHCI_INTERRUPT_STATUS) == 0);
     assert(__LoadRegister(SDHCI_INTERRUPT_STATUS, 4) == 0xFFFEFFFDU);
@@ -511,7 +512,7 @@ __TestSoftwareReset(void)
         const struct ExpectedWrite expected[] = {
             { SDHCI_CLOCK_CONTROL, clockWord | ((uint32_t)(SDHCI_RESET_COMMAND | SDHCI_RESET_DATA) << 24) }
         };
-        __ExpectWrites(mark, expected, 1, SdhciBcm2711WriteDelayUs(0));
+        __ExpectWrites(mark, expected, 1, SDHCIBcm2711WriteDelayUs(0));
     }
     assert(__LoadRegister(SDHCI_CLOCK_CONTROL, 2) == 0x4005U);
     assert(__LoadRegister(SDHCI_TIMEOUT_CONTROL, 1) == SDHCI_TIMEOUT_VALUE_MAXIMUM);
@@ -525,7 +526,7 @@ __TestSoftwareReset(void)
     assert(g_variant.Write8(&g_controller, SDHCI_TIMEOUT_CONTROL, 0x0A) == OS_EOK);
     {
         const struct ExpectedWrite expected[] = { { SDHCI_CLOCK_CONTROL, 0x4007U | (0x0AU << 16) } };
-        __ExpectWrites(mark, expected, 1, SdhciBcm2711WriteDelayUs(0));
+        __ExpectWrites(mark, expected, 1, SDHCIBcm2711WriteDelayUs(0));
     }
     g_resetBusyLeft = 0;
 
@@ -533,7 +534,7 @@ __TestSoftwareReset(void)
     // reset bit in the top byte and the clock and timeout bytes as read.
     __StoreRegister(SDHCI_TIMEOUT_CONTROL, 1, SDHCI_TIMEOUT_VALUE_MAXIMUM);
     mark = __Mark();
-    assert(SdhciControllerReset(&g_controller) == OS_EOK);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
     assert(g_events[mark].Kind == EventRead && g_events[mark].Offset == SDHCI_CLOCK_CONTROL);
     assert(g_events[mark + 1].Kind == EventWrite && g_events[mark + 1].Offset == SDHCI_CLOCK_CONTROL);
     assert(g_events[mark + 1].Width == 4);
@@ -632,7 +633,7 @@ __TestShadows(void)
     // hardware.
     assert(g_variant.Write16(&g_controller, SDHCI_BLOCK_SIZE, 64) == OS_EOK);
     assert(g_variant.Write16(&g_controller, SDHCI_TRANSFER_MODE, SDHCI_TRANSFER_DMA) == OS_EOK);
-    assert(SdhciRecoveryResetLines(&g_controller) == OS_EOK);
+    assert(SDHCIBusResetLines(&g_controller) == OS_EOK);
     assert(!__Context()->Block.Pending && !__Context()->Transfer.Pending);
     assert(strstr(g_log, "line reset dropped") != NULL);
     __StoreRegister(SDHCI_TRANSFER_MODE_COMMAND, 4, 0);
@@ -645,7 +646,7 @@ __TestShadows(void)
 
     assert(g_variant.Write16(&g_controller, SDHCI_BLOCK_COUNT, 4) == OS_EOK);
     assert(g_variant.Write16(&g_controller, SDHCI_TRANSFER_MODE, SDHCI_TRANSFER_DMA) == OS_EOK);
-    assert(SdhciControllerReset(&g_controller) == OS_EOK);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
     assert(!__Context()->Block.Pending && !__Context()->Transfer.Pending);
 
     // RestoreConfiguration drops them as well, for a reset that did not go
@@ -675,18 +676,19 @@ __TestCapabilities(void)
     assert(g_controller.Capabilities.BaseClockHz == BOARD_BASE_CLOCK_HZ);
     assert(g_controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2);
     assert(g_controller.Capabilities.MinimumClockHz == SDHCI_BCM2711_MINIMUM_CLOCK_HZ);
-    assert(g_controller.Dma.Format == SdhciAdmaFormat32);
+    assert(g_controller.Dma.Format == SDHCIAdmaFormat32);
     assert(g_openLimit == UINT32_MAX);
     assert(g_controller.Host.Limits.MinimumClockHz == SDHCI_BCM2711_MINIMUM_CLOCK_HZ);
     assert(g_controller.Host.Limits.MaximumClockHz == BOARD_BASE_CLOCK_HZ);
     assert(g_controller.Host.Limits.BusWidths == (SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4));
     assert(g_controller.Host.Limits.MaximumBlockSize == 2048);
     assert((g_controller.Host.Limits.Flags & SD_HOST_FLAG_AUTO_CMD12_REQUIRED) != 0);
-    assert((g_controller.Host.Limits.Flags & SD_HOST_FLAG_HIGH_SPEED) != 0);
+    assert(g_controller.Host.Limits.Timings == (SD_HOST_TIMING_DEFAULT | SD_HOST_TIMING_HIGH_SPEED));
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
     assert((g_controller.Host.Limits.Flags & SD_HOST_FLAG_WRITE_PROTECT) == 0);
     assert((g_sdhciBcm2711Variant.Flags & SDHCI_VARIANT_ADMA2_64) == 0);
-    assert((g_controller.SlotValues.Flags & SDHCI_SLOT_CARD_DETECT) == 0);
-    assert(SdhciControllerGetCardState(&g_controller, &state) == OS_ENOTSUPPORTED);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_CARD_DETECT) == 0);
+    assert(SDHCICardDetectGetState(&g_controller, &state) == OS_ENOTSUPPORTED);
     // The input clock is read once for the log line, even though the
     // capabilities carry a base clock. A platform rate of zero is shown and
     // not compared.
@@ -701,54 +703,56 @@ __TestCapabilities(void)
     // A board that says eight lines gets them, because the host has them.
     // One wired line leaves only one.
     __ConfigureHost(BOARD_CAPABILITIES);
-    g_slotValues.WiredBusWidth = SdBusWidth8;
+    g_boardValues.WiredBusWidth = SDBusWidth8;
     assert(__PrepareBoard() == OS_EOK);
     assert(g_controller.Host.Limits.BusWidths == (SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4 | SD_HOST_BUS_WIDTH_8));
     __DestroyAll(&g_controller);
     __ConfigureHost(BOARD_CAPABILITIES);
-    g_slotValues.WiredBusWidth = SdBusWidth1;
+    g_boardValues.WiredBusWidth = SDBusWidth1;
     assert(__PrepareBoard() == OS_EOK);
     assert(g_controller.Host.Limits.BusWidths == SD_HOST_BUS_WIDTH_1);
     __DestroyAll(&g_controller);
     __ConfigureHost(BOARD_CAPABILITIES);
-    g_slotValues.WiredBusWidth = (enum SdBusWidth)2;
+    g_boardValues.WiredBusWidth = (enum SDBusWidth)2;
     assert(__PrepareBoard() == OS_ENOTSUPPORTED);
     assert(strstr(g_log, "wired bus width 2") != NULL);
     __DestroyAll(&g_controller);
 
-    // A host that reports 64-bit ADMA2 still uses the 32-bit format.
+    // A host that reports 64-bit ADMA2 still uses the 32-bit format, because
+    // the variant leaves SDHCI_VARIANT_ADMA2_64 clear. The capabilities keep
+    // what the host reports.
     __ConfigureHost(BOARD_CAPABILITIES | SDHCI_CAPS_64BIT_V3);
     assert(__PrepareBoard() == OS_EOK);
-    assert(g_controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2);
-    assert(g_controller.Dma.Format == SdhciAdmaFormat32);
+    assert(g_controller.Capabilities.DmaEngine == SDHCI_DMA_ENGINE_ADMA2_64);
+    assert(g_controller.Dma.Format == SDHCIAdmaFormat32);
     __DestroyAll(&g_controller);
     printf("BCM2711 capabilities passed\n");
 }
 
 // ---------------------------------------------------------------------------
-// Slot hooks
+// Board hooks
 // ---------------------------------------------------------------------------
 
 static void
-__TestSlotHooks(void)
+__TestBoardHooks(void)
 {
-    // A slot without an input clock: a host that reports its base clock runs
-    // with it, and one that reports none is refused.
+    // Board hooks without an input clock: a host that reports its base clock
+    // runs with it, and one that reports none is refused.
     __ConfigureHost(BOARD_CAPABILITIES);
-    g_slot.GetInputClock = NULL;
+    g_board.GetInputClock = NULL;
     assert(__PrepareBoard() == OS_EOK);
     assert(g_platformClockReads == 0 && g_controller.Capabilities.BaseClockHz == BOARD_BASE_CLOCK_HZ);
     __DestroyAll(&g_controller);
     __ConfigureHost(BOARD_CAPABILITIES & ~SDHCI_CAPS_BASE_CLOCK_MASK_V3);
-    g_slot.GetInputClock = NULL;
+    g_board.GetInputClock = NULL;
     assert(__PrepareBoard() == OS_ENOTSUPPORTED);
     assert(strstr(g_log, "capabilities report no base clock and the test slot has no other source") != NULL);
     __DestroyAll(&g_controller);
 
-    // A slot or variant with a missing required hook is refused before
+    // Board hooks or a variant with a missing required hook are refused before
     // anything is called, and so is a controller that already has state.
     __ConfigureHost(BOARD_CAPABILITIES);
-    g_slot.DescribeSlot = NULL;
+    g_board.DescribeBoard = NULL;
     assert(__PrepareBoard() == OS_EINVALPARAMS);
     assert(g_platformSelects == 0 && g_eventCount == 0);
     __ConfigureHost(BOARD_CAPABILITIES);
@@ -766,7 +770,7 @@ __TestSlotHooks(void)
     assert(strstr(g_log, "test register window is not a memory window of at least 256 bytes") != NULL);
     __DestroyAll(&g_controller);
 
-    // A host without a base clock uses the slot's input clock, read once.
+    // A host without a base clock uses the board's input clock, read once.
     // The variant state is zeroed and freed by teardown.
     __ConfigureHost(BOARD_CAPABILITIES & ~SDHCI_CAPS_BASE_CLOCK_MASK_V3);
     g_inputClockHz = 50000000U;
@@ -774,12 +778,12 @@ __TestSlotHooks(void)
     assert(g_platformSelects == 1 && g_platformClockReads == 1);
     assert(g_controller.Capabilities.BaseClockHz == 50000000U);
     assert(!__Context()->Block.Pending && !__Context()->Transfer.Pending);
-    assert(g_slot.SetCardPower(&g_controller, SdBusPowerOn) == OS_EOK);
-    assert(__Find(EventCardPower, 0, SdBusPowerOn, 0) >= 0);
+    assert(g_board.SetCardPower(&g_controller, SDBusPowerOn) == OS_EOK);
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, 0) >= 0);
     __DestroyAll(&g_controller);
     assert(g_controller.VariantContext == NULL);
 
-    // A slot that reports no rate is refused.
+    // Board hooks that report no rate are refused.
     __ConfigureHost(BOARD_CAPABILITIES & ~SDHCI_CAPS_BASE_CLOCK_MASK_V3);
     g_inputClockHz = 0;
     assert(__PrepareBoard() == OS_ENOTSUPPORTED);
@@ -788,13 +792,13 @@ __TestSlotHooks(void)
     // The board values: a soldered device, a clock limit, and a slot whose
     // present state register reports card detect and write protect.
     __ConfigureHost(BOARD_CAPABILITIES);
-    g_slotValues.Removable = 0;
-    g_slotValues.MaximumClockHz = 50000000U;
+    g_boardValues.Removable = 0;
+    g_boardValues.MaximumClockHz = 50000000U;
     assert(__PrepareBoard() == OS_EOK);
     assert((g_controller.Host.Limits.Flags & SD_HOST_FLAG_REMOVABLE) == 0);
     assert(g_controller.Host.Limits.MaximumClockHz == 50000000U);
     __DestroyAll(&g_controller);
-    printf("BCM2711 slot hooks passed\n");
+    printf("BCM2711 board hooks passed\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -946,9 +950,9 @@ __DeliverInterrupt(void)
     if (!g_interruptEnabled || asserted == 0) {
         return;
     }
-    assert(g_handlerResources.Handler == SdhciFastInterrupt);
+    assert(g_handlerResources.Handler == SDHCIFastInterrupt);
     if (g_handlerResources.Handler(&g_functionTable, &g_handlerResources) == IRQSTATUS_HANDLED) {
-        SdhciInterruptDeferred(&g_controller);
+        SDHCIInterruptDeferred(&g_controller);
     }
 }
 
@@ -957,14 +961,14 @@ __Run(void)
 {
     uint64_t    limit = g_nowUs + RUN_LIMIT_US;
     uint64_t    next;
-    SdhciWake_t wake;
+    SDHCIWake_t wake;
 
     // Like the worker loop: step, then wait for the wake or for the next
     // thing the host does, whichever comes first.
     for (;;) {
         __LatchDue();
         __DeliverInterrupt();
-        SdhciWorkerRunOnce(&g_controller, &wake);
+        SDHCIWorkerRunOnce(&g_controller, &wake);
         if (g_controller.Request.Active == NULL) {
             return;
         }
@@ -982,36 +986,36 @@ __Run(void)
 
 static void
 __Complete(
-    _In_ SdRequest_t* request)
+    _In_ SDRequest_t* request)
 {
     g_completions++;
     g_result = request->Result;
 }
 
-static SdRequest_t
+static SDRequest_t
 __Command13(void)
 {
-    SdRequest_t request;
+    SDRequest_t request;
 
     memset(&request, 0, sizeof(request));
     request.Opcode = 13;
     request.Argument = 0x12340000;
-    request.ResponseType = SdResponseR1;
+    request.ResponseType = SDResponseR1;
     request.CommandTimeoutUs = 5000;
     request.Complete = __Complete;
     return request;
 }
 
-static SdRequest_t
+static SDRequest_t
 __ReadMultiple(
     _In_ uint32_t blocks)
 {
-    SdRequest_t request = __Command13();
+    SDRequest_t request = __Command13();
 
     request.Opcode = 18;
     request.Argument = 0x1000;
-    request.Direction = SdDataRead;
-    request.StopPolicy = SdStopAutoCmd12;
+    request.Direction = SDDataRead;
+    request.StopPolicy = SDStopAutoCmd12;
     request.BlockSize = BLOCK_SIZE;
     request.BlockCount = blocks;
     request.DataTimeoutUs = 100000;
@@ -1049,8 +1053,8 @@ __ExpectNoSignals(
 static void
 __TestEngine(void)
 {
-    SdBusSettings_t settings;
-    SdRequest_t     request;
+    SDBusSettings_t settings;
+    SDRequest_t     request;
     uint32_t        clockHz;
     uint32_t        table;
     uint32_t        mark;
@@ -1062,20 +1066,19 @@ __TestEngine(void)
 
     // Setup, interrupt and start, then a full reset on demand.
     __SetupBoard();
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
-    assert(SdhciControllerStart(&g_controller) == OS_EOK);
-    assert(SdhciControllerReset(&g_controller) == OS_EOK);
+    assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
     g_onRead = __OnRead;
     g_onWrite = __OnWrite;
     table = (uint32_t)g_controller.Dma.Table.DeviceAddress;
 
     // Card setup clock: 100 MHz / 250 is exactly 400 kHz, which needs the
     // 10 microsecond write delay, so requests are polled.
-    settings = (SdBusSettings_t) { CLOCK_400K, SdBusWidth1, SdBusTimingDefault, SdBusPowerOn, SdBusDeviceSd };
-    assert(SdhciControllerSetBus(&g_controller, &settings, &clockHz) == OS_EOK);
+    settings = (SDBusSettings_t) { CLOCK_400K, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusDeviceSd, SDBusSignal330 };
+    assert(SDHCIBusSet(&g_controller, &settings, &clockHz) == OS_EOK);
     assert(clockHz == CLOCK_400K && g_controller.Bus.CardClockHz == CLOCK_400K);
-    assert(__Find(EventCardPower, 0, SdBusPowerOn, 0) >= 0);
-    assert(SdhciInterruptUsePolling(&g_controller));
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, 0) >= 0);
+    assert(SDHCIInterruptNeedsPolling(&g_controller));
 
     // A command without data, polled.
     mark = __Mark();
@@ -1124,9 +1127,9 @@ __TestEngine(void)
 
     // Default speed at 25 MHz and four lines: no delay, so the same read
     // completes by interrupt through the fast handler.
-    settings = (SdBusSettings_t) { CLOCK_25M, SdBusWidth4, SdBusTimingDefault, SdBusPowerOn, SdBusDeviceSd };
-    assert(SdhciControllerSetBus(&g_controller, &settings, &clockHz) == OS_EOK);
-    assert(clockHz == CLOCK_25M && !SdhciInterruptUsePolling(&g_controller));
+    settings = (SDBusSettings_t) { CLOCK_25M, SDBusWidth4, SDBusTimingDefault, SDBusPowerOn, SDBusDeviceSd, SDBusSignal330 };
+    assert(SDHCIBusSet(&g_controller, &settings, &clockHz) == OS_EOK);
+    assert(clockHz == CLOCK_25M && !SDHCIInterruptNeedsPolling(&g_controller));
     mark = __Mark();
     request = __ReadMultiple(8);
     __Plan(2, 0, 100, CC);
@@ -1142,9 +1145,9 @@ __TestEngine(void)
 
     // No card detect on this slot: no card detect bit was ever enabled, in
     // either mask, and the stored masks hold only the request bits.
-    assert(g_controller.CardDetect.State == SdhciCardDetectOff);
-    assert(g_controller.Interrupts.StatusEnable == SDHCI_INT_HANDLED);
-    assert(g_controller.Interrupts.SignalEnable == 0);
+    assert(g_controller.CardDetect.State == SDHCICardDetectOff);
+    assert(g_controller.Interrupt.Masks.StatusEnable == SDHCI_INT_HANDLED);
+    assert(g_controller.Interrupt.Masks.SignalEnable == 0);
     for (i = 0; i < g_eventCount; i++) {
         if (g_events[i].Kind == EventWrite &&
             (g_events[i].Offset == SDHCI_INTERRUPT_ENABLE || g_events[i].Offset == SDHCI_INTERRUPT_SIGNAL)) {
@@ -1169,7 +1172,7 @@ main(void)
     __TestSoftwareReset();
     __TestShadows();
     __TestCapabilities();
-    __TestSlotHooks();
+    __TestBoardHooks();
     __TestEngine();
     printf("BCM2711 variant tests passed\n");
     return 0;

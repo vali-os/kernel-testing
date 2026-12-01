@@ -13,9 +13,10 @@ STORAGE = ROOT / "modules/storage"
 # helpers of ddk/time.h and usched are replaced by the fake clock in
 # sdhci_fake_host.inc.
 TEST_SOURCES = ("sdhci/platform.c", "sd/firmware.c", "sdhci/variants/bcm2711.c", "sdhci/variants/bcm2712.c",
-                "sdhci/variants/standard.c",
-                "sdhci/pci.c", "sdhci/controller.c", "sdhci/adma.c", "sdhci/request.c", "sdhci/recovery.c",
-                "sdhci/interrupt.c", "sdhci/worker.c", "sdhci/event.c")
+                "sdhci/variants/standard.c", "sdhci/pci.c",
+                "sdhci/controller.c", "sdhci/access.c", "sdhci/bus.c", "sdhci/capabilities.c", "sdhci/dma.c",
+                "sdhci/adma.c", "sdhci/request.c", "sdhci/tuning.c", "sdhci/diagnostics.c", "sdhci/interrupt.c", "sdhci/worker.c",
+                "sdhci/event.c")
 # Sources and headers that must also build for every Vali target.
 TARGET_SOURCES = ("sdhci/platform.c", "sd/firmware.c")
 HEADERS = ("sdhci/platform.h", "sd/firmware.h")
@@ -23,6 +24,7 @@ HEADERS = ("sdhci/platform.h", "sd/firmware.h")
 PLATFORM = "sdhci/platform.c"
 CONTROLLER = "sdhci/controller.c"
 INTERRUPT = "sdhci/interrupt.c"
+CAPABILITIES = "sdhci/capabilities.c"
 
 # Each mutation must make an assertion in sdhci_platform_test.c fail. The
 # path is relative to modules/storage, inside a copy of the source tree.
@@ -35,12 +37,12 @@ MUTATIONS = (
      "    status = OS_EOK;"),
     ("card power switched before the signaling voltage", PLATFORM,
      "    if (!__HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC)) {\n"
-     "        platform->Signal = SdhciPlatformSignal3V3;",
+     "        platform->Signal = SDHCIPlatformSignal3V3;",
      "    if (__HasSupply(platform, SD_FIRMWARE_SUPPLY_VMMC)) {\n"
      "        (void)DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, 1);\n"
      "    }\n"
      "    if (!__HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC)) {\n"
-     "        platform->Signal = SdhciPlatformSignal3V3;"),
+     "        platform->Signal = SDHCIPlatformSignal3V3;"),
     ("1.8 V tried after any 3.3 V error", PLATFORM,
      "    if (status != OS_ENOTSUPPORTED) {\n"
      "        ERROR(\"SDHCI %u: selecting %u uV on %s failed: %u\", platform->Device->Id,\n"
@@ -52,21 +54,21 @@ MUTATIONS = (
      "    if ((platform->Configuration.Voltages & SD_FIRMWARE_SIGNAL_1V8) == 0) {",
      "    if (false) {"),
     ("signaling choice not kept", PLATFORM,
-     "        case SdhciPlatformSignal1V8:\n"
+     "        case SDHCIPlatformSignal1V8:\n"
      "            status = __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_1V8_UV);",
-     "        case SdhciPlatformSignal1V8:\n"
+     "        case SDHCIPlatformSignal1V8:\n"
      "            status = __ChooseSignal(platform);"),
     ("1.8 V reported to the engine as 3.3 V", PLATFORM,
-     "    *voltageOut = platform->Signal == SdhciPlatformSignal1V8 ? SdhciSignalVoltage180 : SdhciSignalVoltage330;",
-     "    *voltageOut = SdhciSignalVoltage330;"),
+     "    *signalOut = platform->Signal == SDHCIPlatformSignal1V8 ? SDBusSignal180 : SDBusSignal330;",
+     "    *signalOut = SDBusSignal330;"),
     ("broken card detect not passed on", PLATFORM,
      "    if (configuration->CardDetect == SDFirmwareCardDetectPolling) {",
      "    if (false) {"),
     ("config range position ignored", PLATFORM,
-     "    uint32_t         index = platform->Configuration.ConfigRegister;",
-     "    uint32_t         index = platform->Configuration.HostRegister;"),
+     "    uint32_t         index = platform->ConfigRegister;",
+     "    uint32_t         index = platform->HostRegister;"),
     ("missing cfg range not named", PLATFORM,
-     "    if (index == SD_FIRMWARE_REGISTER_NONE) {",
+     "    if (index == SDHCI_PLATFORM_REGISTER_NONE) {",
      "    if (false) {"),
     ("BRCMSTB fallback matched", PLATFORM,
      "    { \"brcm,bcm2712-sdhci\", &g_sdhciBcm2712Variant }",
@@ -78,28 +80,55 @@ MUTATIONS = (
      "    if (status == OS_ENOTSUPPORTED) {",
      "    if (status != OS_EOK) {"),
     ("host register position ignored", PLATFORM,
-     "    uint32_t         index = platform->Configuration.HostRegister;",
+     "    uint32_t         index = platform->HostRegister;",
      "    uint32_t         index = 0;"),
     ("removable flag left to the slot type", PLATFORM,
-     "    valuesOut->Removable = configuration->Removable != 0 ? 1 : 0;",
-     "    valuesOut->Removable = (capabilities->HostFlags & SD_HOST_FLAG_REMOVABLE) != 0 ? 1 : 0;"),
+     "    valuesOut->Removable = configuration->Removable != 0;",
+     "    valuesOut->Removable = (capabilities->HostFlags & SD_HOST_FLAG_REMOVABLE) != 0;"),
     ("board clock limit ignored", PLATFORM,
      "    valuesOut->MaximumClockHz = configuration->MaxFrequency;",
      "    valuesOut->MaximumClockHz = 0;"),
     ("broken card detect used", PLATFORM,
      "    if (configuration->CardDetect == SDFirmwareCardDetectHost) {",
      "    if (true) {"),
-    ("base clock mismatch not reported", CONTROLLER,
+    ("base clock mismatch not reported", CAPABILITIES,
      "        if (clockHz != 0 && capabilityClockHz != clockHz) {",
      "        if (false) {"),
     ("card supply left on at teardown", CONTROLLER,
      "    __SwitchCardSupplyOff(controller);\n",
      ""),
-    ("platform interrupt source not selected", INTERRUPT,
-     "    if (!controller->Interrupt.Object.IsPci) {\n"
-     "        status = DeviceInterruptSelectSource(",
-     "    if (false) {\n"
-     "        status = DeviceInterruptSelectSource("),
+    ("board interrupt source hook not called", INTERRUPT,
+     "    if (controller->Board->SelectInterruptSource != NULL) {",
+     "    if (false) {"),
+    ("platform interrupt source not selected", PLATFORM,
+     "    .SelectInterruptSource = __SelectInterruptSource,",
+     "    .SelectInterruptSource = NULL,"),
+    ("missing bus-width not taken as four lines", PLATFORM,
+     "        platform->Configuration.BusWidth = SDHCI_PLATFORM_DEFAULT_BUS_WIDTH;",
+     "        platform->Configuration.BusWidth = 1;"),
+    ("reg-names without a host range accepted", PLATFORM,
+     "    status = DeviceFirmwareNodeStringIndex(node, \"reg-names\", \"host\", &platform->HostRegister, &count);\n"
+     "    if (status != OS_EOK) {",
+     "    status = DeviceFirmwareNodeStringIndex(node, \"reg-names\", \"host\", &platform->HostRegister, &count);\n"
+     "    if (status != OS_EOK && status != OS_ENOENT) {"),
+    ("reg-names count not checked", PLATFORM,
+     "    if (count != ranges) {",
+     "    if (false) {"),
+    ("HS200 allowed without mmc-hs200-1_8v", PLATFORM,
+     "    return (configuration->Timings & SD_FIRMWARE_TIMING_MMC_HS200_1V8) != 0 &&",
+     "    return true &&"),
+    ("no-1-8-v ignored for HS200", PLATFORM,
+     "           (configuration->Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0;",
+     "           true;"),
+    ("HS200 not passed on in the board values", PLATFORM,
+     "        valuesOut->Flags |= SDHCI_BOARD_MMC_HS200;\n",
+     ""),
+    ("HS200 answer missing from the SD config line", PLATFORM,
+     "        __BoardAllowsHs200(configuration) ? \"yes\" : \"no\");",
+     "        \"no\");"),
+    ("reg length not checked against the stride", PLATFORM,
+     "    if (stride == 0 || regLength == 0 || regLength % stride) {",
+     "    if (stride == 0) {"),
 )
 
 

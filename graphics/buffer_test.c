@@ -29,18 +29,37 @@ __OpenClient(
     return client;
 }
 
-static struct GraphicsJobRequest
+/** A one-access fill request together with the arrays it points to. */
+struct __FillRequest {
+    struct GraphicsJobAccess  Access;
+    struct GraphicsObjectRef  Dependency;
+    struct GraphicsJobRequest Request;
+};
+
+/** Fill the client's whole 64-byte buffer, which makes the access an overwrite. */
+static void
 __Request(
     _In_    const struct __Client* client,
-    _In_    uint64_t               id)
+    _In_    uint64_t               id,
+    _Out_   struct __FillRequest*  request)
 {
-    struct GraphicsJobRequest request = {
-        .RequestId = id,
-        .Context = client->Context,
-        .Buffer = client->Buffer,
-        .Length = 64
-    };
-    return request;
+    memset(request, 0, sizeof(*request));
+    request->Access.Object = client->Buffer;
+    request->Access.Mode = GraphicsAccessOverwrite;
+    request->Request.RequestId = id;
+    request->Request.Context = client->Context;
+    request->Request.Accesses = &request->Access;
+    request->Request.AccessCount = 1;
+    request->Request.Dependencies = &request->Dependency;
+}
+
+static void
+__SetDependency(
+    _InOut_ struct __FillRequest*           request,
+    _In_    const struct GraphicsObjectRef* dependency)
+{
+    request->Dependency = *dependency;
+    request->Request.DependencyCount = 1;
 }
 
 static struct GraphicsObjectRef
@@ -51,7 +70,7 @@ __Submit(
     _In_    uint32_t                         value,
     _In_    uint32_t                         delay)
 {
-    struct GraphicsTestFill fill = { value, delay };
+    struct GraphicsTestFill fill = { value, delay, 0, 64 };
     struct GraphicsObjectRef completion;
 
     assert(GraphicsTestSubmit(service, &client->Caller, &client->Session,
@@ -167,8 +186,8 @@ __SubmissionAndSnapshots(void)
     struct GraphicsTestBackend backend = { 0 };
     struct GraphicsService* service;
     struct __Client client;
-    struct GraphicsJobRequest request;
-    struct GraphicsTestFill fill = { 0x42, 2 };
+    struct __FillRequest request;
+    struct GraphicsTestFill fill = { 0x42, 2, 0, 64 };
     struct GraphicsObjectRef first;
     struct GraphicsObjectRef second;
     struct GraphicsObjectRef retry;
@@ -177,20 +196,20 @@ __SubmissionAndSnapshots(void)
 
     assert(GraphicsTestCreate(&backend, 52, &service) == OS_EOK);
     client = __OpenClient(service, 1);
-    request = __Request(&client, 1);
+    __Request(&client, 1, &request);
     backend.Execution.FailPrepare = true;
     assert(GraphicsTestSubmit(service, &client.Caller, &client.Session,
-        &request, &fill, &first) == OS_EOOM);
+        &request.Request, &fill, &first) == OS_EOOM);
     assert(backend.Execution.LiveJobs == 0);
     backend.Execution.FailPrepare = false;
-    first = __Submit(service, &client, &request, 0x42, 2);
-    retry = __Submit(service, &client, &request, 0x42, 2);
+    first = __Submit(service, &client, &request.Request, 0x42, 2);
+    retry = __Submit(service, &client, &request.Request, 0x42, 2);
     assert(first.Generation == retry.Generation && backend.Execution.PrepareCalls == 2);
     fill.Value++;
     assert(GraphicsTestSubmit(service, &client.Caller, &client.Session,
-        &request, &fill, &retry) == OS_EPROTOCOL);
-    request = __Request(&client, 2);
-    second = __Submit(service, &client, &request, 0x73, 4);
+        &request.Request, &fill, &retry) == OS_EPROTOCOL);
+    __Request(&client, 2, &request);
+    second = __Submit(service, &client, &request.Request, 0x73, 4);
     assert(GraphicsBufferQuery(service, &client.Caller, &client.Session, &client.Buffer, &info) == OS_EOK);
     assert(info.PendingUses == 2);
     __Poll(service, &client, &first, OS_EINPROGRESS, 0);
@@ -213,9 +232,9 @@ __SubmissionAndSnapshots(void)
     assert(backend.Execution.StartCalls == 2 && backend.Execution.CompletedJobs == 2);
     assert(GraphicsCompletionRelease(service, &client.Caller, &client.Session, &first) == OS_EOK);
     __Poll(service, &client, &first, OS_ENOENT, 0);
-    request = __Request(&client, 1);
+    __Request(&client, 1, &request);
     assert(GraphicsTestSubmit(service, &client.Caller, &client.Session,
-        &request, &fill, &retry) == OS_ENOENT);
+        &request.Request, &fill, &retry) == OS_ENOENT);
     __Destroy(service, &backend);
 }
 
@@ -225,7 +244,7 @@ __FailuresAndRecovery(void)
     struct GraphicsTestBackend backend = { 0 };
     struct GraphicsService* service;
     struct __Client client;
-    struct GraphicsJobRequest request;
+    struct __FillRequest request;
     struct GraphicsObjectRef completion;
     struct GraphicsObjectRef dependent;
     struct GraphicsContextInfo contextInfo;
@@ -234,8 +253,8 @@ __FailuresAndRecovery(void)
 
     assert(GraphicsTestCreate(&backend, 53, &service) == OS_EOK);
     client = __OpenClient(service, 1);
-    request = __Request(&client, 1);
-    completion = __Submit(service, &client, &request, 1, 0);
+    __Request(&client, 1, &request);
+    completion = __Submit(service, &client, &request.Request, 1, 0);
     backend.Execution.FailStart = true;
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
     __Poll(service, &client, &completion, OS_EOK, OS_EDEVFAULT);
@@ -245,16 +264,16 @@ __FailuresAndRecovery(void)
 
     // Explicit dependency failures prevent execution even for full overwrite.
     // Releasing the source's public handle cannot erase a captured dependency.
-    request = __Request(&client, 2);
-    request.Dependency = completion;
-    dependent = __Submit(service, &client, &request, 2, 0);
+    __Request(&client, 2, &request);
+    __SetDependency(&request, &completion);
+    dependent = __Submit(service, &client, &request.Request, 2, 0);
     assert(GraphicsCompletionRelease(service, &client.Caller, &client.Session, &completion) == OS_EOK);
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
     __Poll(service, &client, &dependent, OS_EOK, OS_EDEVFAULT);
     assert(backend.Execution.StartCalls == 1);
 
-    request = __Request(&client, 3);
-    completion = __Submit(service, &client, &request, 3, 0);
+    __Request(&client, 3, &request);
+    completion = __Submit(service, &client, &request.Request, 3, 0);
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
     backend.Execution.PollError = true;
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EUNKNOWN);
@@ -291,7 +310,7 @@ __ReleaseAndDisconnect(void)
     struct GraphicsService* service;
     struct __Client first;
     struct __Client second;
-    struct GraphicsJobRequest request;
+    struct __FillRequest request;
     struct GraphicsObjectRef completion;
     struct GraphicsBufferInfo info;
     struct GraphicsSessionInfo sessionInfo;
@@ -299,8 +318,8 @@ __ReleaseAndDisconnect(void)
     assert(GraphicsTestCreate(&backend, 54, &service) == OS_EOK);
     first = __OpenClient(service, 1);
     second = __OpenClient(service, 2);
-    request = __Request(&first, 1);
-    completion = __Submit(service, &first, &request, 0xab, 0);
+    __Request(&first, 1, &request);
+    completion = __Submit(service, &first, &request.Request, 0xab, 0);
     assert(GraphicsBufferRelease(service, &first.Caller, &first.Session, &first.Buffer) == OS_EOK);
     assert(GraphicsBufferQuery(service, &first.Caller, &first.Session, &first.Buffer, &info) == OS_ENOENT);
     assert(GraphicsCompletionRelease(service, &first.Caller, &first.Session, &completion) == OS_EOK);
@@ -318,8 +337,8 @@ __ReleaseAndDisconnect(void)
     assert(backend.Memory.LiveBuffers == 1 && backend.LiveContexts == 1);
     assert(backend.Execution.CompletedJobs == 1);
 
-    request = __Request(&second, 1);
-    completion = __Submit(service, &second, &request, 0x22, 0);
+    __Request(&second, 1, &request);
+    completion = __Submit(service, &second, &request.Request, 0x22, 0);
     assert(GraphicsServiceDestroy(service) == OS_EBUSY);
     assert(GraphicsTestAdvance(&backend, service, 2) == OS_EBUSY);
     // Advance reports the first intermediate busy cleanup, even if a later tick
@@ -336,7 +355,7 @@ __ReleasedDependencyCapacity(void)
     struct GraphicsObjectRef temporaryBuffers[2];
     struct GraphicsObjectRef temporaryContexts[2];
     struct GraphicsObjectRef temporary;
-    struct GraphicsJobRequest request;
+    struct __FillRequest request;
     uint32_t round;
     uint32_t i;
     uint64_t ids[2] = { 1, 1 };
@@ -349,20 +368,20 @@ __ReleasedDependencyCapacity(void)
             2, 64, &temporaryBuffers[i]) == OS_EOK);
         assert(GraphicsContextCreate(service, &clients[i].Caller, &clients[i].Session,
             2, 0, &temporaryContexts[i]) == OS_EOK);
-        request = __Request(&clients[i], ids[i]++);
-        (void)__Submit(service, &clients[i], &request, 1, 1024);
+        __Request(&clients[i], ids[i]++, &request);
+        (void)__Submit(service, &clients[i], &request.Request, 1, 1024);
     }
     for (round = 0; round < 6; round++) {
         for (i = 0; i < 2; i++) {
-            request = __Request(&clients[i], ids[i]++);
-            request.Buffer = temporaryBuffers[i];
-            request.Context = temporaryContexts[i];
-            temporary = __Submit(service, &clients[i], &request, 2, 0);
+            __Request(&clients[i], ids[i]++, &request);
+            request.Access.Object = temporaryBuffers[i];
+            request.Request.Context = temporaryContexts[i];
+            temporary = __Submit(service, &clients[i], &request.Request, 2, 0);
             assert(GraphicsTestAdvance(&backend, service, 2) == OS_EOK);
             __Poll(service, &clients[i], &temporary, OS_EOK, OS_EOK);
-            request = __Request(&clients[i], ids[i]++);
-            request.Dependency = temporary;
-            (void)__Submit(service, &clients[i], &request, 3, 0);
+            __Request(&clients[i], ids[i]++, &request);
+            __SetDependency(&request, &temporary);
+            (void)__Submit(service, &clients[i], &request.Request, 3, 0);
             assert(GraphicsCompletionRelease(service, &clients[i].Caller,
                 &clients[i].Session, &temporary) == OS_EOK);
         }
@@ -382,8 +401,8 @@ __JobLimitsAndIndependentProgress(void)
     struct GraphicsService* service;
     struct __Client first;
     struct __Client second;
-    struct GraphicsJobRequest request;
-    struct GraphicsTestFill fill = { 0x44, 0 };
+    struct __FillRequest request;
+    struct GraphicsTestFill fill = { 0x44, 0, 0, 64 };
     struct GraphicsObjectRef completions[8];
     struct GraphicsObjectRef independent;
     struct GraphicsObjectRef unused = { 0 };
@@ -395,25 +414,25 @@ __JobLimitsAndIndependentProgress(void)
     first = __OpenClient(service, 1);
     second = __OpenClient(service, 2);
     for (i = 0; i < 8; i++) {
-        request = __Request(&first, i + 1);
-        completions[i] = __Submit(service, &first, &request, 0x44, i == 0 ? 8 : 0);
+        __Request(&first, i + 1, &request);
+        completions[i] = __Submit(service, &first, &request.Request, 0x44, i == 0 ? 8 : 0);
     }
-    request = __Request(&first, 9);
+    __Request(&first, 9, &request);
     assert(GraphicsTestSubmit(service, &first.Caller, &first.Session,
-        &request, &fill, &unused) == OS_EBUSY);
+        &request.Request, &fill, &unused) == OS_EBUSY);
     assert(unused.Generation == 0);
-    request = __Request(&first, 1);
-    stale = __Submit(service, &first, &request, 0x44, 8);
+    __Request(&first, 1, &request);
+    stale = __Submit(service, &first, &request.Request, 0x44, 8);
     assert(stale.Generation == completions[0].Generation && backend.Execution.PrepareCalls == 8);
     assert(GraphicsCompletionRelease(service, &first.Caller, &first.Session, &completions[0]) == OS_EOK);
-    request = __Request(&first, 9);
+    __Request(&first, 9, &request);
     assert(GraphicsTestSubmit(service, &first.Caller, &first.Session,
-        &request, &fill, &unused) == OS_EBUSY);
+        &request.Request, &fill, &unused) == OS_EBUSY);
 
     // Full tables in one session leave capacity for another. Independent work
     // may complete first, while accepted same-context work stays ordered.
-    request = __Request(&second, 1);
-    independent = __Submit(service, &second, &request, 0x55, 0);
+    __Request(&second, 1, &request);
+    independent = __Submit(service, &second, &request.Request, 0x55, 0);
     assert(GraphicsTestAdvance(&backend, service, 2) == OS_EOK);
     __Poll(service, &second, &independent, OS_EOK, OS_EOK);
     __Poll(service, &first, &completions[1], OS_EINPROGRESS, 0);
@@ -422,8 +441,8 @@ __JobLimitsAndIndependentProgress(void)
     for (i = 1; i < 8; i++) {
         __Poll(service, &first, &completions[i], OS_EOK, OS_EOK);
     }
-    request = __Request(&first, 9);
-    unused = __Submit(service, &first, &request, 0x44, 0);
+    __Request(&first, 9, &request);
+    unused = __Submit(service, &first, &request.Request, 0x44, 0);
     assert(unused.Slot == stale.Slot && unused.Generation != stale.Generation);
     __Poll(service, &first, &stale, OS_ENOENT, 0);
     assert(GraphicsTestAdvance(&backend, service, 2) == OS_EOK);

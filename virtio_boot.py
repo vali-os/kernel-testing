@@ -191,6 +191,11 @@ def main():
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
     if args.arch == 'arm64':
         command += ['-cpu', 'cortex-a57']
+        if args.screendump:
+            # QEMU virt has no display. ramfb gives UEFI a GOP framebuffer in
+            # reserved memory (BGR, 32 bit), which the loader passes on and
+            # syslogd draws on. virtio-gpu only offers a BLT-only GOP.
+            command += ['-device', 'ramfb']
     if esp is not None:
         command += ['-drive', f'if=none,id=esp,format=raw,snapshot=on,file=fat:ro:{esp.as_posix()}',
                     '-device', ('virtio-blk-pci' if args.arch == 'arm64' else 'ide-hd') + ',drive=esp,bootindex=1']

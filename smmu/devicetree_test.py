@@ -159,6 +159,20 @@ def cases():
     add("extended-interrupts", lambda t, p: p["iommu@100000"].update({
         "interrupts-extended": cells(3, 0, 42, 1, 3, 0, 43, 4)}),
         units=["0 1048576 131072 1 74 1 75 3 0", UNITS[1]])
+    # Extended SPIs (type 2) count from GIC ID 4096. 5119 is accepted here,
+    # the GIC driver refuses it later. A number past its type's range makes the
+    # tree invalid, so the classic type cannot reach the extended IDs. A unit
+    # with an extended PPI (type 3) is left out as unsupported.
+    add("extended-spi", lambda t, p: p["iommu@100000"].update({
+        "interrupts": cells(2, 5, 1, 2, 1023, 4)}),
+        units=["0 1048576 131072 1 4101 1 5119 3 0", UNITS[1]])
+    add("extended-spi-past-end", lambda t, p: p["iommu@100000"].update({
+        "interrupts": cells(2, 1024, 1, 0, 41, 4)}), error=INVALID)
+    add("classic-spi-past-end", lambda t, p: p["iommu@100000"].update({
+        "interrupts": cells(0, 988, 1, 0, 41, 4)}), error=INVALID)
+    add("extended-ppi", lambda t, p: p["iommu@100000"].update({
+        "interrupts": cells(3, 5, 1, 0, 41, 4)}),
+        units=[UNITS[1]], queries=[query(error=UNSUPPORTED), query("/soc/first", error=UNSUPPORTED)])
     add("absent-v3-interrupts", lambda t, p: (p["iommu@100000"].pop("interrupts"),
         p["iommu@100000"].pop("interrupt-names")),
         units=["0 1048576 131072 1 4294967295 0 4294967295 0 0", UNITS[1]])
@@ -317,6 +331,8 @@ def main():
             ("full SID arithmetic", SOURCES[4], "length - 1 > UINT32_MAX - range.OutputFirst", "false"),
             ("alias capacity", SOURCES[1], "count *= 2;\n        if (count >", "count *= 2;\n        if (count >="),
             ("GIC SPI base", SOURCES[5], "number + ARM64_GIC_SPI_BASE", "number"),
+            ("GIC extended SPI base", SOURCES[5], "number + INTERRUPT_EXTENDED_SPI_BASE", "number + 4095"),
+            ("GIC extended SPI limit", SOURCES[5], "number >= ARM64_GIC_EXTENDED_SPI_COUNT", "number > ARM64_GIC_EXTENDED_SPI_COUNT"),
             ("PCI count convention", SOURCES[4], "range.InputLast = range.InputFirst + length - 1;", "range.InputLast = range.InputFirst + length;"),
         )
         for name, source, old, new in mutations:

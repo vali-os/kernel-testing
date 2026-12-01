@@ -1,4 +1,4 @@
-"""Check the BCM2712 SDHCI controller variant: config block, presence, pins, command queueing and capabilities."""
+"""Check the BCM2712 SDHCI controller variant: config block, presence, pins, command queueing, capabilities and HS200."""
 import argparse
 import os
 from pathlib import Path
@@ -12,9 +12,10 @@ STORAGE = ROOT / "modules/storage"
 # Sources linked into the test, relative to modules/storage. The time
 # helpers of ddk/time.h and usched are replaced by the fake clock in
 # sdhci_fake_host.inc.
-TEST_SOURCES = ("sdhci/variants/bcm2712.c", "sdhci/variants/standard.c", "sdhci/pci.c", "sdhci/controller.c",
-                "sdhci/adma.c", "sdhci/request.c", "sdhci/recovery.c", "sdhci/interrupt.c",
-                "sdhci/worker.c", "sdhci/event.c")
+TEST_SOURCES = ("sdhci/variants/bcm2712.c", "sdhci/variants/standard.c", "sdhci/pci.c",
+                "sdhci/controller.c", "sdhci/access.c", "sdhci/bus.c", "sdhci/capabilities.c", "sdhci/dma.c",
+                "sdhci/adma.c", "sdhci/request.c", "sdhci/tuning.c", "sdhci/diagnostics.c", "sdhci/interrupt.c", "sdhci/worker.c",
+                "sdhci/event.c")
 # Sources and headers that must also build for every Vali target.
 TARGET_SOURCES = ("sdhci/variants/bcm2712.c",)
 HEADERS = ("sdhci/variants/bcm2712.h",)
@@ -25,16 +26,16 @@ BCM2712 = "sdhci/variants/bcm2712.c"
 # is relative to modules/storage, inside a copy of the source tree.
 MUTATIONS = (
     ("presence not forced for broken-cd", BCM2712,
-     "    if (values->Removable == 0 || (values->Flags & SDHCI_SLOT_BROKEN_CARD_DETECT) != 0) {",
-     "    if (values->Removable == 0) {"),
+     "    if (!values->Removable || (values->Flags & SDHCI_BOARD_BROKEN_CARD_DETECT) != 0) {",
+     "    if (!values->Removable) {"),
     ("presence not forced for a soldered device", BCM2712,
-     "    if (values->Removable == 0 || (values->Flags & SDHCI_SLOT_BROKEN_CARD_DETECT) != 0) {",
-     "    if ((values->Flags & SDHCI_SLOT_BROKEN_CARD_DETECT) != 0) {"),
+     "    if (!values->Removable || (values->Flags & SDHCI_BOARD_BROKEN_CARD_DETECT) != 0) {",
+     "    if ((values->Flags & SDHCI_BOARD_BROKEN_CARD_DETECT) != 0) {"),
     ("test level left as firmware set it", BCM2712,
      "    value &= ~(SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_EN | SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_LEV);",
      "    value &= ~SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_EN;"),
     ("detect pin not selected for a host detect line", BCM2712,
-     "    if ((values->Flags & SDHCI_SLOT_CARD_DETECT) != 0) {\n        return __PresenceFromPin;",
+     "    if ((values->Flags & SDHCI_BOARD_CARD_DETECT) != 0) {\n        return __PresenceFromPin;",
      "    if (false) {\n        return __PresenceFromPin;"),
     ("register written for a GPIO detect line", BCM2712,
      "    if (rule == __PresenceUnchanged) {\n        return OS_EOK;",
@@ -58,17 +59,61 @@ MUTATIONS = (
      "    if ((configuration & SDHCI_BCM2712_CQHCI_ENABLE) != 0) {",
      "    if (false) {"),
     ("MMC pins for SD high speed", BCM2712,
-     "    if (settings->Device == SdBusDeviceMmc && settings->Timing == SdBusTimingHighSpeed) {",
-     "    if (settings->Timing == SdBusTimingHighSpeed) {"),
+     "    if (settings->Device != SDBusDeviceMmc) {\n        return false;",
+     "    if (false) {\n        return false;"),
     ("MMC pins at default timing", BCM2712,
-     "    if (settings->Device == SdBusDeviceMmc && settings->Timing == SdBusTimingHighSpeed) {",
-     "    if (settings->Device == SdBusDeviceMmc) {"),
+     "        default:\n            return false;",
+     "        default:\n            return true;"),
+    ("SD pins at HS200", BCM2712,
+     "        case SDBusTimingMmcHs200:\n",
+     ""),
+    ("SD pins at MMC high speed", BCM2712,
+     "        case SDBusTimingHighSpeed:\n",
+     ""),
+    ("delay line clock not selected for HS200", BCM2712,
+     "    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {\n        return OS_EOK;",
+     "    if (true) {\n        return OS_EOK;"),
+    ("delay line clock selected without HS200", BCM2712,
+     "    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {\n        return OS_EOK;",
+     "    if (false) {\n        return OS_EOK;"),
+    ("50 MHz mode left on", BCM2712,
+     "    value = previous & ~SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE;",
+     "    value = previous;"),
+    ("strap override not set", BCM2712,
+     "    value |= SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE;\n",
+     ""),
+    ("other bits of the 50 MHz mode register dropped", BCM2712,
+     "    value = previous & ~SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE;",
+     "    value = 0;"),
+    ("delay line clock not restored", BCM2712,
+     "    status = __SelectDelayLineClock(controller);",
+     "    status = controller->Stages != 0 ? OS_EOK : __SelectDelayLineClock(controller);"),
+    ("delay line clock selected after card presence", BCM2712,
+     "    status = __SelectDelayLineClock(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = __ApplyPresence(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n",
+     "    status = __ApplyPresence(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = __SelectDelayLineClock(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"),
+    ("config window ends before the 50 MHz mode register", BCM2712,
+     "    .ConfigWindowSize = SDHCI_BCM2712_CONFIG_WINDOW_SIZE,",
+     "    .ConfigWindowSize = SDHCI_BCM2712_CFG_CQ_CAPABILITY + 4U,"),
     ("old pin selection kept", BCM2712,
      "    value &= ~SDHCI_BCM2712_CFG_PIN_SEL_MASK;\n",
      ""),
-    ("64-bit table format kept", BCM2712,
-     "        capabilitiesOut->DmaEngine = SDHCI_DMA_ENGINE_ADMA2;",
-     "        (void)0;"),
+    ("64-bit table format used", BCM2712,
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS,",
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ADMA2_64,"),
     ("host window size not raised", BCM2712,
      "    .RegisterWindowSize = SDHCI_BCM2712_REGISTER_WINDOW_SIZE,",
      "    .RegisterWindowSize = SDHCI_REGISTER_WINDOW_SIZE,"),

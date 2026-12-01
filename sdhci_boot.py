@@ -88,14 +88,14 @@ DISK_CREATED = re.compile(r'SD storage (\d+): disk (\S+), (\d+) sectors')
 REGISTER_SENT = re.compile(
     r'SD slot (\d+): storage device (\d+), generation (\d+), register sent to filed')
 REGISTER_ACCEPTED = re.compile(r'SD storage (\d+): filed accepted register')
-STAT_ANSWER = re.compile(r'SDHCI: stat for storage device (\d+): "([^"]*)", (\d+) sectors of (\d+) bytes, '
+STAT_ANSWER = re.compile(r'SD disks: stat for storage device (\d+): "([^"]*)", (\d+) sectors of (\d+) bytes, '
                          r'flags 0x([0-9a-fA-F]+)')
 # filed's lines for one disk.
 FILED_REGISTER = re.compile(r'sys_storage_register_invocation\(driver=(\d+), device=(\d+)\)')
 # Warnings and errors of the driver. Log tags carry the level, CPU and
 # thread, not the module, so the driver's lines are found by their prefix.
 DRIVER_PROBLEM = re.compile(
-    r'\[(warn|error)-\d+-\d+\]\s*(SDHCI( \d+)?:|SD:|MMC:|SD storage \d+:|SD slot \d+:|'
+    r'\[(warn|error)-\d+-\d+\]\s*(SDHCI( \d+)?:|SD:|MMC:|SD storage \d+:|SD slot \d+:|SD disks:|'
     r'(?:SD|MMC) (?:setup|read|write):)')
 # The engine's recovery from a late interrupt: a deadline expired, and the
 # completion was found before the deadline counted. The request then

@@ -2,9 +2,11 @@
  * Regulator and SD host decoders against the bundled Raspberry Pi trees and
  * a synthetic fixture (supply_fixtures.py).
  *
- * The SD decoder is the SDHCI module's binding decoder
- * (modules/storage/sd/firmware.c). It reads each host node the way the driver
- * does: deviced's packed node description (firmware/tree/node.c), read in chunks
+ * The SD decoder is the SD layer's decoder of the mmc-controller binding
+ * (modules/storage/sd/firmware.c). The register ranges ("reg-names") and the
+ * width of a host without "bus-width" belong to the SDHCI module's
+ * platform.c and are tested by testing/sdhci_platform_test.c. The decoder
+ * reads each host node the way the driver does: deviced's packed node description (firmware/tree/node.c), read in chunks
  * through the libddk wrapper (librt/libddk/devices/firmware-node.c), whose request is
  * answered here straight from the tree.
  *
@@ -263,14 +265,9 @@ __PrintBundled(const struct FdtResources* nodes, int depth, void* context)
     printf(" cd-inverted=%u wp=%s wp-inverted=%u", sd.CardDetectInverted,
            sd.WriteProtect == SDFirmwareWriteProtectHost ? "host" :
            sd.WriteProtect == SDFirmwareWriteProtectNone ? "none" : "gpio", sd.WriteProtectInverted);
-    printf(" signal=%s timings=0x%x supplies=%s%s host=%u cfg=", (sd.Voltages & SD_FIRMWARE_SIGNAL_1V8) ? "3v3+1v8" : "3v3",
+    printf(" signal=%s timings=0x%x supplies=%s%s", (sd.Voltages & SD_FIRMWARE_SIGNAL_1V8) ? "3v3+1v8" : "3v3",
            sd.Timings, (sd.Supplies & SD_FIRMWARE_SUPPLY_VMMC) ? "vmmc" : "-",
-           (sd.Supplies & SD_FIRMWARE_SUPPLY_VQMMC) ? "+vqmmc" : "", sd.HostRegister);
-    if (sd.ConfigRegister == SD_FIRMWARE_REGISTER_NONE) {
-        printf("none");
-    } else {
-        printf("%u", sd.ConfigRegister);
-    }
+           (sd.Supplies & SD_FIRMWARE_SUPPLY_VQMMC) ? "+vqmmc" : "");
 
     status = FdtPlatformDependencies(tree, node->NodeOffset, &plan);
     if (status == OS_EOK) {
@@ -352,14 +349,16 @@ __SdHosts(struct FdtTree* tree)
     // The driver cannot see a GPIO controller's cell count, so a line on a
     // three-cell controller (mmc@1300) is refused as malformed. deviced's
     // plan refuses the same node first, with OS_ENOTSUPPORTED (see __Plans).
+    // The decoder does not read "reg-names", so mmc@a00, mmc@b00 and mmc@c00
+    // decode. The SDHCI module refuses their register ranges (platform.c).
     static const struct {
         const char* Name;
         oserr_t     Status;
     } expected[] = {
         { "mmc@100", OS_EOK }, { "mmc@200", OS_EOK }, { "mmc@300", OS_EOK }, { "mmc@400", OS_EOK },
         { "mmc@500", OS_EINVALPARAMS }, { "mmc@600", OS_EINVALPARAMS }, { "mmc@700", OS_EINVALPARAMS },
-        { "mmc@800", OS_EINVALPARAMS }, { "mmc@900", OS_EINVALPARAMS }, { "mmc@a00", OS_EINVALPARAMS },
-        { "mmc@b00", OS_EINVALPARAMS }, { "mmc@c00", OS_EINVALPARAMS }, { "mmc@d00", OS_EINVALPARAMS },
+        { "mmc@800", OS_EINVALPARAMS }, { "mmc@900", OS_EINVALPARAMS }, { "mmc@a00", OS_EOK },
+        { "mmc@b00", OS_EOK }, { "mmc@c00", OS_EOK }, { "mmc@d00", OS_EINVALPARAMS },
         { "mmc@e00", OS_ENOTSUPPORTED }, { "mmc@f00", OS_EINVALPARAMS }, { "mmc@1000", OS_EINVALPARAMS },
         { "mmc@1200", OS_EINVALPARAMS }, { "mmc@1300", OS_EINVALPARAMS }, { "mmc@1400", OS_EOK },
         { "mmc@1500", OS_EINVALPARAMS }, { "mmc@1600", OS_EINVALPARAMS }, { "mmc@1700", OS_EOK },
@@ -382,12 +381,12 @@ __SdHosts(struct FdtTree* tree)
         }
     }
 
-    // A memory slot without bus-width has four lines and default policies.
+    // A memory slot without bus-width reports no width, and default policies.
     CHECK(__DecodeSd(tree, __Node(tree, "mmc@100"), &sd) == OS_EOK);
-    CHECK(sd.Role == SDFirmwareRoleMemory && sd.BusWidth == 4);
+    CHECK(sd.Role == SDFirmwareRoleMemory && sd.BusWidth == 0);
     CHECK(sd.MaxFrequency == 0 && sd.Removable == 1 && sd.CardDetect == SDFirmwareCardDetectHost);
     CHECK(sd.WriteProtect == SDFirmwareWriteProtectHost && sd.Voltages == (SD_FIRMWARE_SIGNAL_3V3 | SD_FIRMWARE_SIGNAL_1V8));
-    CHECK(sd.Timings == 0 && sd.Supplies == 0 && sd.HostRegister == 0 && sd.ConfigRegister == SD_FIRMWARE_REGISTER_NONE);
+    CHECK(sd.Timings == 0 && sd.Supplies == 0);
     CHECK(sd.CardDetectLine.Controller == 0 && sd.WriteProtectLine.Controller == 0);
 
     // Every flag and value at once.
@@ -396,9 +395,8 @@ __SdHosts(struct FdtTree* tree)
     CHECK(sd.WriteProtect == SDFirmwareWriteProtectNone && sd.Voltages == SD_FIRMWARE_SIGNAL_3V3);
     CHECK(sd.Timings == SD_FIRMWARE_TIMING_KNOWN);
     CHECK(sd.Supplies == (SD_FIRMWARE_SUPPLY_VMMC | SD_FIRMWARE_SUPPLY_VQMMC));
-    CHECK(sd.HostRegister == 0 && sd.ConfigRegister == 1);
 
-    // GPIO policies with their polarity inputs, and reg-names in either order.
+    // GPIO policies with their polarity inputs.
     // The controller is reported by its firmware handle.
     CHECK(__DecodeSd(tree, __Node(tree, "mmc@300"), &sd) == OS_EOK);
     CHECK(sd.CardDetect == SDFirmwareCardDetectGpio && sd.CardDetectLine.Line == 7);
@@ -406,14 +404,13 @@ __SdHosts(struct FdtTree* tree)
     CHECK(!strcmp(__PhandleName(tree, sd.CardDetectLine.Controller), "gpio"));
     CHECK(sd.WriteProtect == SDFirmwareWriteProtectGpio && sd.WriteProtectLine.Line == 8);
     CHECK(sd.WriteProtectLine.ActiveLow == 0 && sd.WriteProtectInverted == 1);
-    CHECK(sd.HostRegister == 1 && sd.ConfigRegister == 0);
 
-    // A described function below the host makes it an SDIO host with one
-    // line. A disabled one does not.
+    // A described function below the host makes it an SDIO host. A disabled
+    // one does not. Neither node has bus-width.
     CHECK(__DecodeSd(tree, __Node(tree, "mmc@400"), &sd) == OS_EOK);
-    CHECK(sd.Role == SDFirmwareRoleSdio && sd.BusWidth == 1 && sd.Removable == 0);
+    CHECK(sd.Role == SDFirmwareRoleSdio && sd.BusWidth == 0 && sd.Removable == 0);
     CHECK(__DecodeSd(tree, __Node(tree, "mmc@1800"), &sd) == OS_EOK);
-    CHECK(sd.Role == SDFirmwareRoleMemory && sd.BusWidth == 4);
+    CHECK(sd.Role == SDFirmwareRoleMemory && sd.BusWidth == 0);
 
     CHECK(__DecodeSd(tree, __Node(tree, "mmc@1400"), &sd) == OS_EOK);
     CHECK(sd.CardDetect == SDFirmwareCardDetectPolling && sd.Timings == SD_FIRMWARE_TIMING_MMC_DDR_3V3);

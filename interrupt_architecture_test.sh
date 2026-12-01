@@ -20,7 +20,8 @@ for arch in i386 amd64 aarch64; do
     if [[ "$arch" == aarch64 ]]; then
         flags+=(-march=armv8-a -mno-outline-atomics -D__OSCONFIG_RPI -D__OSCONFIG_DEVICETREE_SUPPORT)
         sources=(kernel/arch/aarch64/common/interrupts.c kernel/arch/aarch64/common/gicv2.c
-                 kernel/arch/aarch64/common/gicv3.c kernel/arch/aarch64/common/timer.c
+                 kernel/arch/aarch64/common/gicv3.c kernel/arch/aarch64/common/gic-table.c
+                 kernel/arch/aarch64/common/timer.c
                  kernel/arch/aarch64/rpi/interrupts.c kernel/arch/aarch64/rpi/mip.c
                  kernel/arch/aarch64/rpi/mip-firmware.c kernel/arch/aarch64/rpi/bcm2711-msi.c
                  kernel/arch/aarch64/rpi/bcm2711-msi-firmware.c

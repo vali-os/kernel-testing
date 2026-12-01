@@ -965,6 +965,36 @@ __DirectSegments(void)
 
 #include "iort_msi_test.inc"
 
+// Wired SMMU interrupts must be SPIs: classic (32..1019) or extended
+// (4096..5119). 5119 is accepted here, the GIC driver refuses it later. A unit
+// with any other interrupt ID is kept, but routes through it are unusable.
+static void
+__WiredInterruptRange(void)
+{
+    const uint32_t       lines[] = {32, 1019, 4096, 4101, 5119, 31, 1020, 1023, 2000, 4095, 5120, 8192};
+    const size_t         accepted = 5;
+    ArmSMMUDiscovery_t*  discovery;
+    ArmSMMUDescription_t description;
+    ArmSMMUDeviceRoute_t route;
+    uint32_t             unit;
+
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        __Reset();
+        unit = __V3(0);
+        ((ACPI_IORT_SMMU_V3*)__Body(unit))->EventGsiv = lines[i];
+        __Root(unit, 0, 0, 65535, 0);
+        discovery = __Discover();
+        if (i < accepted) {
+            assert(ArmSMMUResolvePci(discovery, 0, 0, &route) == OS_EOK);
+            assert(ArmSMMUGetUnitDescription(discovery, 0, &description) == OS_EOK);
+            assert(description.V3.EventQueue.Line == lines[i]);
+        } else {
+            __LookupError(discovery, 0, 0, OS_ENOTSUPPORTED);
+        }
+        ArmSMMUDiscoveryDestroy(&discovery);
+    }
+}
+
 int
 main(void)
 {
@@ -983,6 +1013,7 @@ main(void)
     __LimitsAndRevisions();
     __LegacyLayouts();
     __AuxiliaryCoverage();
+    __WiredInterruptRange();
     __FailureCleanup();
     __TruncationAndByteMutations();
     assert(g_allocations == 0 && g_tables == 0);

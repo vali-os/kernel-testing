@@ -109,7 +109,7 @@ __LimitsAndReplay(void)
     assert(GraphicsTestCreate(&backend, 8, &service) == OS_EOK);
     assert(GraphicsSessionOpen(service, &g_first, 2, 1, 0, &unused) == OS_ENOENT);
     assert(GraphicsSessionOpen(service, &g_first, 1, 2, 0, &unused) == OS_ENOTSUPPORTED);
-    assert(GraphicsSessionOpen(service, &g_first, 1, 1, 2, &unused) == OS_ENOTSUPPORTED);
+    assert(GraphicsSessionOpen(service, &g_first, 1, 1, 4, &unused) == OS_ENOTSUPPORTED);
     first = __Open(service, &g_first);
     second = __Open(service, &g_second);
     assert(GraphicsSessionOpen(service, &third, 1, 1, 0, &unused) == OS_EBUSY);

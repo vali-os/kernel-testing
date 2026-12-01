@@ -104,7 +104,9 @@ GraphicsTestProtocolBuffers(
         &buffer, UINT64_MAX, 64, 0xa1, 2, &none) == 0);
     __Exchange(&route);
     assert(ctt_graphics_test_fill_result(client, &route.Call, &status, &completion) == 0);
-    assert(status == OS_EINVALPARAMS && completion.Slot == 0 && backend->Execution.PrepareCalls == 0);
+    // The fill checks its range in Prepare. The rejected job leaves nothing behind.
+    assert(status == OS_EINVALPARAMS && completion.Slot == 0 && backend->Execution.PrepareCalls == 1);
+    assert(backend->Execution.LiveJobs == 0);
 
     assert(ctt_graphics_test_fill(client, &route.Call, session, 1, context,
         &buffer, 8, 48, 0xa1, 2, &none) == 0);
@@ -114,7 +116,7 @@ GraphicsTestProtocolBuffers(
         &buffer, 8, 48, 0xa1, 2, &none) == 0);
     __Exchange(&route);
     assert(ctt_graphics_test_fill_result(client, &route.Call, &status, &retry) == 0 && status == OS_EOK);
-    assert(retry.Generation == completion.Generation && backend->Execution.PrepareCalls == 1);
+    assert(retry.Generation == completion.Generation && backend->Execution.PrepareCalls == 2);
     assert(ctt_graphics_test_fill(client, &route.Call, session, 1, context,
         &buffer, 8, 48, 0xa2, 2, &none) == 0);
     __Exchange(&route);

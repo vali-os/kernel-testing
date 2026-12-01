@@ -50,6 +50,53 @@ static oserr_t __NativeTestIoctl(uuid_t device, enum OSIOCtlRequest operation, v
     return status;
 }
 
+// Extended SPIs (4096..5119) are fixed device lines on AArch64 like classic
+// ones. The architecture hook checks the number, and the shared code still
+// checks that the named controller owns the line.
+static void __TestExtendedFixedLines(void)
+{
+    const uint32_t accepted[] = {1019, 4096, 4101, 5119};
+    const uint32_t refused[] = {1020, 4095, 5120};
+    InterruptLineSourceIdentity_t identity = { .Version = 1, .FirmwareController = 81 };
+    InterruptGroupRequest_t request = {
+        .Line = { 4101, INTERRUPT_NONE, INTERRUPT_ACPICONFORM_FIXED },
+        .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceFixedLine,
+        .ControllerID = 81
+    };
+    InterruptGroupResult_t result;
+    uuid_t id;
+
+    CHECK(CreateInterruptController(81, 4096, 1024, 0x126000) == OS_EOK);
+    CHECK(CreateInterruptController(82, 1000, 20, 0x127000) == OS_EOK);
+    g_registryAllocations += 2;
+    for (size_t i = 0; i < SIZEOF_ARRAY(accepted); i++) {
+        identity.FirmwareController = accepted[i] < 4096 ? 82 : 81;
+        identity.Line = accepted[i];
+        id = 0xdead;
+        CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == identity.FirmwareController);
+    }
+    for (size_t i = 0; i < SIZEOF_ARRAY(refused); i++) {
+        identity.FirmwareController = 81;
+        identity.Line = refused[i];
+        id = 0xdead;
+        CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
+    }
+
+    // The line is valid, but controller 77 does not own it.
+    identity.FirmwareController = 77;
+    identity.Line = 4101;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED);
+    request.ControllerID = 77;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
+
+    // An extended line reaches allocation with its full number.
+    request.ControllerID = 81;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_EOK && result.Count == 1);
+    CHECK(result.Kind == InterruptSourceFixedLine);
+    CHECK(ScInterruptRelease(result.Handle) == OS_EOK);
+    __CheckEmpty();
+}
+
 static void __TestNativeInterrupts(void)
 {
     InterruptLineSourceIdentity_t identity = {
@@ -75,12 +122,19 @@ static void __TestNativeInterrupts(void)
     CHECK(CreateInterruptController(79, 16, 16, 0x124000) == OS_EOK);
     CHECK(CreateInterruptController(80, 1020, 4, 0x125000) == OS_EOK);
     g_registryAllocations += 2;
+    // The GIC rule refuses them by number. x86 refuses every fixed line.
+    g_fixedLineRule = TestFixedLineGic;
     request.ControllerID = 79;
     request.Line.Line = 31;
     CHECK(ScInterruptAllocate(&request, &result) == OS_EINVALPARAMS);
     request.ControllerID = 80;
     request.Line.Line = 1020;
     CHECK(ScInterruptAllocate(&request, &result) == OS_EINVALPARAMS);
+    g_fixedLineRule = TestFixedLineRefused;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
+    request.ControllerID = 79;
+    request.Line.Line = 31;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
     request.ControllerID = 78;
     request.Line.Line = 65;
     // The new resolver keeps the same copied-input, privilege and read-only
@@ -97,7 +151,17 @@ static void __TestNativeInterrupts(void)
     CHECK(DeviceInterruptLineSourceResolve(NULL, &id) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptLineSourceResolve(&identity, NULL) == OS_EINVALPARAMS);
     CHECK(id == 0xdead);
-#if defined(__aarch64__)
+    // x86 refuses fixed device lines, as its resolver could move them.
+    g_fixedLineRule = TestFixedLineRefused;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
+    // Bypassing firmware resolution must not turn a fixed source into an x86
+    // route that can subsequently be remapped by an ACPI interrupt override.
+    request.ControllerID = 77;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
+
+    // AArch64 accepts GIC SPIs, classic and extended, owned by the named GIC.
+    g_fixedLineRule = TestFixedLineGic;
+    request.ControllerID = 78;
     g_failCopyOut = 1;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
     g_failCopyOut = 0;
@@ -132,13 +196,8 @@ static void __TestNativeInterrupts(void)
     CHECK(DeviceInterruptDestroy(&interrupt) == OS_EOK && interrupt.State == NULL);
     g_nativeTestActive = g_identityClone = 0;
     g_testResolveIndex = g_testIndex;
-#else
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
-    // Bypassing firmware resolution must not turn a fixed source into an x86
-    // route that can subsequently be remapped by an ACPI interrupt override.
-    request.ControllerID = 77;
-    CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
-#endif
+    __TestExtendedFixedLines();
+    g_fixedLineRule = TestFixedLineRefused;
     __CheckEmpty();
-    puts("Native IRQs: explicit GIC identity, source selection, provider attachment and DDK lifecycle passed");
+    puts("Native IRQs: x86 refusal, explicit GIC identity, extended SPIs, source selection, provider attachment and DDK lifecycle passed");
 }

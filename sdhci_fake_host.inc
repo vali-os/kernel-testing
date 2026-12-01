@@ -23,7 +23,10 @@
  *   interrupt status, the status enable mask (a write that clears an enable
  *   bit also clears that status bit, as QEMU's host does) and the CMD and
  *   DAT line reset. Tests that latch a change through a script latch it only
- *   while its status enable bit is set. The model also accepts
+ *   while its status enable bit is set. A tuning model clears Execute Tuning
+ *   in host control 2 after a chosen number of tuning commands, with or
+ *   without Sampling Clock Select, and says for each tuning command whether
+ *   its block arrives (__TuningCommandWritten). The model also accepts
  *   the 32-bit word forms a BCM2711 host uses (clock, timeout and reset at
  *   0x2C, Auto CMD status and host control 2 at 0x3C). With
  *   g_wordAccessOnly set, any 8 or 16-bit access fails the test. The file
@@ -67,8 +70,19 @@
 #include <os/usched/mutex.h>
 #include <os/usched/usched.h>
 
+#include "sdhci/access.h"
+#include "sdhci/board.h"
+#include "sdhci/bus.h"
+#include "sdhci/capabilities.h"
+#include "sdhci/controller.h"
+#include "sdhci/diagnostics.h"
+#include "sdhci/dma.h"
+#include "sdhci/event.h"
+#include "sdhci/interrupt.h"
 #include "sdhci/registers.h"
-#include "sdhci/sdhci.h"
+#include "sdhci/request.h"
+#include "sdhci/variant.h"
+#include "sdhci/worker.h"
 #include "sdhci/variants/standard.h"
 #include "sdhci/pci.h"
 
@@ -80,6 +94,8 @@
 #define ANY_VALUE      UINT32_MAX
 #define DEVICE_ID      7U
 #define BAR_ID_BASE    100U
+// Event descriptor the tests pass to SDHCIControllerStart.
+#define EVENT_DESCRIPTOR 9
 
 // Base clock field values for the capability register (in MHz).
 #define CAPS_BASE(mhz) ((uint32_t)(mhz) << SDHCI_CAPS_BASE_CLOCK_SHIFT)
@@ -192,6 +208,16 @@ static uint32_t          g_lineResetLeft;
 static bool              g_transferStuck;
 // Set for a variant that may only use 32-bit register accesses.
 static bool              g_wordAccessOnly;
+// Tuning model. Execute Tuning clears at the g_tuningCommandsToEnd-th
+// tuning command (FOREVER keeps it set), and Sampling Clock Select is set
+// then when g_tuningFindsPoint is true. The block of the
+// g_tuningBlockMissingAt-th tuning command never arrives (0 for none).
+// g_tuningCommands counts the tuning commands since the engine last set
+// Execute Tuning.
+static uint32_t          g_tuningCommandsToEnd;
+static bool              g_tuningFindsPoint;
+static uint32_t          g_tuningBlockMissingAt;
+static uint32_t          g_tuningCommands;
 // Config window model. g_configWindowId is UUID_INVALID unless a test lists
 // a BAR as the config window.
 static uint8_t           g_configRegisters[CONFIG_REGISTER_COUNT];
@@ -259,8 +285,8 @@ static uint32_t          g_failStarts;
 
 // The variant and slot __Prepare uses: copies of the standard variant and the
 // PCI slot, so a case can change single hooks or flags.
-static SdhciVariant_t g_variant;
-static SdhciSlot_t    g_slot;
+static SDHCIVariant_t g_variant;
+static SDHCIBoard_t    g_board;
 
 void
 OSSysLogWrite(
@@ -537,6 +563,41 @@ __WriteSoftwareReset(
     g_registers[SDHCI_SOFTWARE_RESET] = (uint8_t)value;
 }
 
+// Setting Execute Tuning starts a new tuning run of the model.
+static void
+__NoteHostControl2(
+    _In_ uint32_t value)
+{
+    if ((value & SDHCI_HOST_CONTROL2_EXEC_TUNING) != 0) {
+        g_tuningCommands = 0;
+    }
+}
+
+// A command write while Execute Tuning is set is a tuning command. Counts it,
+// ends the tuning run when its count is reached, and returns whether its
+// block arrives. The test that drives the commands latches Buffer Read Ready
+// for a block that arrives. Inline, so a test without tuning builds without
+// an unused function warning. The request and BCM2712 tests use it.
+static inline bool
+__TuningCommandWritten(void)
+{
+    uint32_t control2 = __LoadRegister(SDHCI_HOST_CONTROL2, 2);
+
+    assert((control2 & SDHCI_HOST_CONTROL2_EXEC_TUNING) != 0);
+    g_tuningCommands++;
+    if (g_tuningCommands == g_tuningBlockMissingAt) {
+        return false;
+    }
+    if (g_tuningCommandsToEnd != FOREVER && g_tuningCommands >= g_tuningCommandsToEnd) {
+        control2 &= ~SDHCI_HOST_CONTROL2_EXEC_TUNING;
+        if (g_tuningFindsPoint) {
+            control2 |= SDHCI_HOST_CONTROL2_TUNED_CLOCK;
+        }
+        __StoreRegister(SDHCI_HOST_CONTROL2, 2, control2);
+    }
+    return true;
+}
+
 // A 32-bit write of the word at 0x2C. Writing clock control with the value
 // it already has does not restart the internal clock, which matters because
 // a word-only host rewrites it with every timeout or reset write. The reset
@@ -582,6 +643,7 @@ DeviceIoWrite(
     if (offset == SDHCI_AUTO_CMD_STATUS) {
         assert(length == 4);
         __StoreRegister(SDHCI_HOST_CONTROL2, 2, (uint32_t)value >> 16);
+        __NoteHostControl2((uint32_t)value >> 16);
         return OS_EOK;
     }
     if (offset == SDHCI_CLOCK_CONTROL && length == 4) {
@@ -603,6 +665,9 @@ DeviceIoWrite(
         return OS_EOK;
     }
     __StoreRegister((uint32_t)offset, (uint32_t)length, (uint32_t)value);
+    if (offset == SDHCI_HOST_CONTROL2) {
+        __NoteHostControl2((uint32_t)value);
+    }
 
     // A status bit whose enable bit is now clear is masked: the host drops it.
     if (offset >= SDHCI_INTERRUPT_ENABLE && offset < SDHCI_INTERRUPT_SIGNAL) {
@@ -1134,8 +1199,8 @@ usched_job_join(
 
 static oserr_t
 __RecordCardPower(
-    _In_ SdhciController_t* controller,
-    _In_ enum SdBusPower    power)
+    _In_ SDHCIController_t* controller,
+    _In_ enum SDBusPower    power)
 {
     (void)controller;
     __Record(EventCardPower, 0, 0, (uint32_t)power);
@@ -1164,6 +1229,10 @@ __Reset(void)
     g_lineResetLeft = 0;
     g_transferStuck = false;
     g_wordAccessOnly = false;
+    g_tuningCommandsToEnd = 1;
+    g_tuningFindsPoint = true;
+    g_tuningBlockMissingAt = 0;
+    g_tuningCommands = 0;
     memset(g_configRegisters, 0, sizeof(g_configRegisters));
     g_configWindowId = UUID_INVALID;
     g_configAcquired = false;
@@ -1218,8 +1287,8 @@ __Reset(void)
     g_failStarts = 0;
 
     g_variant = g_sdhciStandardVariant;
-    g_slot = g_sdhciPciSlot;
-    g_slot.SetCardPower = __RecordCardPower;
+    g_board = g_sdhciPciBoard;
+    g_board.SetCardPower = __RecordCardPower;
 }
 
 static void
@@ -1299,19 +1368,22 @@ __CountWrites(
     return count;
 }
 
+// Prepares a zeroed controller the way main.c does: the worker is set up
+// first, so work can be scheduled from SDHCIControllerStart on.
 static void
 __Prepare(
-    _Out_ SdhciController_t* controller)
+    _Out_ SDHCIController_t* controller)
 {
     memset(controller, 0, sizeof(*controller));
-    assert(SdhciControllerPrepare(controller, &g_device.Base, &g_variant, &g_slot) == OS_EOK);
+    SDHCIWorkerInitialize(&controller->Worker);
+    assert(SDHCIControllerPrepare(controller, &g_device.Base, &g_variant, &g_board) == OS_EOK);
 }
 
 static void
 __DestroyAll(
-    _InOut_ SdhciController_t* controller)
+    _InOut_ SDHCIController_t* controller)
 {
-    assert(SdhciControllerDestroy(controller) == OS_EOK);
+    assert(SDHCIControllerDestroy(controller) == OS_EOK);
     assert(g_liveBuffers == 0);
     assert(g_liveContexts == 0);
     assert(!g_acquired);
@@ -1319,13 +1391,21 @@ __DestroyAll(
     assert(!g_prepared);
 }
 
-static SdBusSettings_t
+static SDBusSettings_t
 __Settings(
     _In_ uint32_t         clockHz,
-    _In_ enum SdBusWidth  width,
-    _In_ enum SdBusTiming timing,
-    _In_ enum SdBusPower  power)
+    _In_ enum SDBusWidth  width,
+    _In_ enum SDBusTiming timing,
+    _In_ enum SDBusPower  power)
 {
-    SdBusSettings_t settings = { clockHz, width, timing, power, SdBusDeviceSd };
+    // 3.3 V, the voltage a PCI host and the default test slots list.
+    SDBusSettings_t settings = {
+        .ClockHz = clockHz,
+        .Width = width,
+        .Timing = timing,
+        .Power = power,
+        .Device = SDBusDeviceSd,
+        .Signal = SDBusSignal330
+    };
     return settings;
 }

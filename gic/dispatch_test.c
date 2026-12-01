@@ -1,0 +1,438 @@
+// Check the AArch64 interrupt dispatch path end to end: the production
+// interrupts.c, gic-table.c and gicv3.c run against the shared GICv3 register
+// model (gicv3_model.inc). interrupts.c uses raw AArch64 instructions (dsb,
+// daif), so this test is built as a freestanding AArch64 program and run
+// under qemu-aarch64 user mode, without a C library.
+//
+// The shared interrupt core is replaced by stubs that record what the
+// architecture code asked for. InterruptHandle stands in for the shared
+// dispatcher. Like the real one, it completes the interrupt through
+// InterruptsAcknowledge before it returns.
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <component/cpu.h>
+#include <machine.h>
+#include <log.h>
+#include <spinlock.h>
+#include <debug.h>
+#include <arch/interrupts.h>
+#include <arch/utils.h>
+#include "../../kernel/components/cpu_private.h"
+#include "../../kernel/arch/aarch64/common/private.h"
+
+#include "gicv3_model.inc"
+
+// Linux AArch64 system call numbers used by this freestanding program.
+#define SYSCALL_WRITE      64
+#define SYSCALL_EXIT       93
+#define SYSCALL_KILL       129
+#define SYSCALL_GETPID     172
+#define SIGNAL_ABORT       6
+#define STANDARD_OUTPUT    1
+#define STANDARD_ERROR     2
+
+// Called from the IRQ vector in vectors.S, so no header declares it.
+Context_t*
+Arm64HandleInterrupt(
+    _In_ Context_t* context);
+
+const struct Arm64GicOperations g_arm64GicV2;
+struct Arm64CpuLocal            g_arm64CpuLocals[ARM64_CPU_COUNT];
+
+static Context_t    g_switchedContext;
+static unsigned int g_dispatchCount;
+static int          g_dispatchIndex;
+static unsigned int g_dispatchEoiCount;
+static unsigned int g_fatalCount;
+static unsigned int g_fatalEoiCount;
+static unsigned int g_enterCount;
+static unsigned int g_advanceCount;
+static unsigned int g_exitCount;
+static unsigned int g_exitEoiCount;
+static uint32_t     g_platformCount;
+
+static long
+__Syscall(
+    _In_ long number,
+    _In_ long first,
+    _In_ long second,
+    _In_ long third)
+{
+    register long x0 __asm__("x0") = first;
+    register long x1 __asm__("x1") = second;
+    register long x2 __asm__("x2") = third;
+    register long x8 __asm__("x8") = number;
+
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+}
+
+size_t
+strlen(
+    _In_ const char* string)
+{
+    size_t length = 0;
+
+    while (string[length]) {
+        length++;
+    }
+    return length;
+}
+
+int
+strcmp(
+    _In_ const char* first,
+    _In_ const char* second)
+{
+    while (*first && *first == *second) {
+        first++;
+        second++;
+    }
+    return (unsigned char)*first - (unsigned char)*second;
+}
+
+void*
+memset(
+    _In_ void*  destination,
+    _In_ int    value,
+    _In_ size_t length)
+{
+    unsigned char* bytes = destination;
+
+    while (length--) {
+        *bytes++ = (unsigned char)value;
+    }
+    return destination;
+}
+
+void*
+memcpy(
+    _In_ void*       destination,
+    _In_ const void* source,
+    _In_ size_t      length)
+{
+    unsigned char*       to = destination;
+    const unsigned char* from = source;
+
+    while (length--) {
+        *to++ = *from++;
+    }
+    return destination;
+}
+
+static void
+__Print(
+    _In_ int         descriptor,
+    _In_ const char* text)
+{
+    __Syscall(SYSCALL_WRITE, descriptor, (long)text, (long)strlen(text));
+}
+
+// Called by assert from the Vali C library headers. Report the failed check,
+// then end the process with SIGABRT, as a hosted assert would.
+void
+_assert_panic(
+    _In_ const char* text)
+{
+    __Print(STANDARD_ERROR, text);
+    __Print(STANDARD_ERROR, "\n");
+    __Syscall(SYSCALL_KILL, __Syscall(SYSCALL_GETPID, 0, 0, 0), SIGNAL_ABORT, 0);
+    __Syscall(SYSCALL_EXIT, 1, 0, 0);
+    __builtin_unreachable();
+}
+
+uuid_t
+ArchGetProcessorCoreId(void)
+{
+    return g_current;
+}
+
+void
+SpinlockConstruct(
+    _In_ Spinlock_t* spinlock)
+{
+    (void)spinlock;
+}
+
+void
+SpinlockAcquireIrq(
+    _In_ Spinlock_t* spinlock)
+{
+    (void)spinlock;
+}
+
+void
+SpinlockReleaseIrq(
+    _In_ Spinlock_t* spinlock)
+{
+    (void)spinlock;
+}
+
+oserr_t
+Arm64PlatformInterruptInitialize(
+    _In_ uint32_t interruptCount)
+{
+    g_platformCount = interruptCount;
+    return OS_EOK;
+}
+
+int
+InterruptGetLeastLoaded(
+    _In_ int interruptVectors[],
+    _In_ int count)
+{
+    (void)count;
+    return interruptVectors[0];
+}
+
+void
+DebugPanic(
+    _In_ int         fatalityScope,
+    _In_ Context_t*  context,
+    _In_ const char* message,
+    ...)
+{
+    (void)context;
+    (void)message;
+    assert(fatalityScope == FATAL_SCOPE_KERNEL);
+    g_fatalCount++;
+    g_fatalEoiCount = g_eoiCount;
+}
+
+void
+CpuCoreEnterInterrupt(
+    _In_ Context_t* interruptContext,
+    _In_ int        interruptPriority)
+{
+    (void)interruptContext;
+    (void)interruptPriority;
+    assert(g_advanceCount == g_enterCount && g_eoiCount == 0);
+    g_enterCount++;
+}
+
+void
+Arm64TimerAdvance(
+    _In_ int preemptive)
+{
+    assert(preemptive == 0 && g_enterCount == g_advanceCount + 1 && g_eoiCount == 0);
+    g_advanceCount++;
+}
+
+Context_t*
+CpuCoreExitInterrupt(
+    _In_ Context_t* interruptContext,
+    _In_ int        interruptPriority)
+{
+    (void)interruptContext;
+    (void)interruptPriority;
+    assert(g_advanceCount == g_exitCount + 1);
+    g_exitCount++;
+    g_exitEoiCount = g_eoiCount;
+    return &g_switchedContext;
+}
+
+Context_t*
+InterruptHandle(
+    _In_ Context_t* context,
+    _In_ int        tableIndex)
+{
+    g_dispatchCount++;
+    g_dispatchIndex = tableIndex;
+    g_dispatchEoiCount = g_eoiCount;
+    InterruptsAcknowledge(0, (uint32_t)tableIndex);
+    return context;
+}
+
+// Reset the model with 128 classic IDs and extendedCount extended SPIs, then
+// run the production interrupt setup on it.
+static void
+__Boot(
+    _In_ unsigned int extendedCount)
+{
+    __Reset();
+    __SetExtendedRange(extendedCount);
+    g_dispatchCount = g_fatalCount = g_enterCount = g_advanceCount = g_exitCount = 0;
+    g_platformCount = 0;
+    assert(PlatformInterruptInitialize() == OS_EOK);
+    assert(g_platformCount == 128);
+    assert(g_cores[0].PlatformData.Gic.Ready == 1);
+}
+
+static oserr_t
+__ResolveLine(
+    _In_  int     line,
+    _Out_ uuid_t* tableIndex)
+{
+    InterruptDescriptor_t descriptor;
+
+    memset(&descriptor, 0, sizeof(descriptor));
+    descriptor.Line = line;
+    return InterruptResolve(&descriptor, 0, tableIndex);
+}
+
+static oserr_t
+__ConfigureLine(
+    _In_ int line,
+    _In_ int enable)
+{
+    InterruptControllerResource_t resource;
+
+    memset(&resource, 0, sizeof(resource));
+    resource.Line = line;
+    return InterruptConfigure(&resource, enable);
+}
+
+// Deliver one interrupt with the given IAR token and return the context the
+// handler resumes. Counts are cleared first, so the caller checks only this
+// delivery.
+static Context_t*
+__Deliver(
+    _In_ uint32_t   token,
+    _In_ Context_t* context)
+{
+    g_iar = token;
+    g_eoi = UINT32_MAX;
+    g_eoiCount = g_dispatchCount = g_fatalCount = 0;
+    g_enterCount = g_advanceCount = g_exitCount = 0;
+    g_dispatchIndex = -1;
+    return Arm64HandleInterrupt(context);
+}
+
+// An ID with no table slot is completed with its own token and reported
+// through FATAL, in that order, and never reaches the dispatcher.
+static void
+__CheckNoSlot(
+    _In_ uint32_t token)
+{
+    Context_t context;
+
+    assert(__Deliver(token, &context) == &context);
+    assert(g_dispatchCount == 0);
+    assert(g_eoiCount == 1 && g_eoi == token);
+    assert(g_fatalCount == 1 && g_fatalEoiCount == 1);
+}
+
+static void
+__CheckResolveAndConfigure(void)
+{
+    uuid_t       index;
+    unsigned int id;
+
+    // Extended SPIs use the dense block from table index 1024. Classic IDs
+    // keep their own number.
+    assert(__ResolveLine(4096 + 5, &index) == OS_EOK && index == 1024 + 5);
+    assert(__ResolveLine(4096 + 63, &index) == OS_EOK && index == 1024 + 63);
+    assert(__ResolveLine(45, &index) == OS_EOK && index == 45);
+    assert(__ResolveLine(16, &index) == OS_EOK && index == 16);
+
+    // SGIs, special IDs, IDs above the classic range, the gap and extended IDs
+    // past the reported range are refused.
+    assert(__ResolveLine(INTERRUPT_LAPIC, &index) == OS_EINVALPARAMS);
+    assert(__ResolveLine(7, &index) == OS_EINVALPARAMS);
+    for (id = 1020; id <= 1023; id++) {
+        assert(__ResolveLine(id, &index) == OS_EINVALPARAMS);
+        assert(__ConfigureLine(id, 1) == OS_EINVALPARAMS);
+    }
+    assert(__ResolveLine(128, &index) == OS_EINVALPARAMS);
+    assert(__ResolveLine(2000, &index) == OS_EINVALPARAMS);
+    assert(__ResolveLine(4096 + 64, &index) == OS_EINVALPARAMS);
+
+    // Configure programs the extended registers of ID 4133 (bit 5 of the
+    // second enable word, edge trigger in bits 11:10 of the third ICFGR word)
+    // and leaves the classic registers of ID 37 alone.
+    assert(__ConfigureLine(4096 + 37, 1) == OS_EOK);
+    assert(__Dist32(MODEL_ISENABLER_E + 4) == (1U << 5));
+    assert(__Dist32(MODEL_ICFGR_E + 8) == (2U << 10));
+    assert(!(__Dist32(0x104) & (1U << 5)));
+    assert(__ConfigureLine(4096 + 37, 0) == OS_EOK);
+    assert(__Dist32(MODEL_ISENABLER_E + 4) == 0);
+    assert(__ConfigureLine(45, 1) == OS_EOK);
+    assert(__Dist32(0x104) & (1U << 13));
+    assert(__ConfigureLine(7, 1) == OS_EINVALPARAMS);
+    assert(__ConfigureLine(128, 1) == OS_EINVALPARAMS);
+    assert(__ConfigureLine(2000, 1) == OS_EINVALPARAMS);
+    assert(__ConfigureLine(4096 + 64, 1) == OS_EINVALPARAMS);
+}
+
+static void
+__CheckDispatch(void)
+{
+    Context_t    context;
+    unsigned int id;
+
+    // An extended SPI reaches the dispatcher once, with its table index. The
+    // EOI comes from InterruptsAcknowledge after that, with the GIC ID token.
+    assert(__Deliver(4096 + 5, &context) == &context);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 1024 + 5);
+    assert(g_dispatchEoiCount == 0);
+    assert(g_eoiCount == 1 && g_eoi == 4096 + 5);
+    assert(g_fatalCount == 0);
+
+    // A classic SPI uses its own number as table index.
+    assert(__Deliver(45, &context) == &context);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 45);
+    assert(g_dispatchEoiCount == 0 && g_eoiCount == 1 && g_eoi == 45);
+
+    // The scheduler SGI is handled here: enter, advance the timer, complete,
+    // then exit with the context the scheduler picked.
+    assert(__Deliver(INTERRUPT_LAPIC, &context) == &g_switchedContext);
+    assert(g_dispatchCount == 0);
+    assert(g_enterCount == 1 && g_advanceCount == 1 && g_exitCount == 1);
+    assert(g_exitEoiCount == 1 && g_eoiCount == 1 && g_eoi == INTERRUPT_LAPIC);
+
+    // Special IDs mean no interrupt was taken. Nothing is dispatched or completed.
+    for (id = 1020; id <= 1023; id++) {
+        assert(__Deliver(id, &context) == &context);
+        assert(g_dispatchCount == 0 && g_eoiCount == 0 && g_fatalCount == 0);
+    }
+
+    // IDs without a table slot: past the extended range, the gap, and an LPI.
+    __CheckNoSlot(4096 + 64);
+    __CheckNoSlot(2000);
+    __CheckNoSlot(8193);
+}
+
+static void
+__CheckFullRange(void)
+{
+    uuid_t index;
+
+    // With all 1024 extended SPIs, ID 5119 maps to slot 2047, which the shared
+    // kernel keeps for interrupt group handles. It must have no table slot.
+    __Boot(1024);
+    assert(__ResolveLine(5118, &index) == OS_EOK && index == 2046);
+    assert(__ResolveLine(5119, &index) == OS_EINVALPARAMS);
+    assert(__ConfigureLine(5119, 1) == OS_EINVALPARAMS);
+    __CheckNoSlot(5119);
+}
+
+// The fixed device line hook accepts classic and extended SPIs by the GIC
+// numbering, before and independent of what the controller reports.
+static void
+__CheckFixedLines(void)
+{
+    const int    accepted[] = {32, 1019, 4096, 4101, 5119};
+    const int    refused[] = {-1, 0, 16, 31, 1020, 1023, 2000, 4095, 5120, 8192};
+    unsigned int i;
+
+    for (i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
+        assert(InterruptValidateFixedLine(accepted[i]) == OS_EOK);
+    }
+    for (i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        assert(InterruptValidateFixedLine(refused[i]) == OS_EINVALPARAMS);
+    }
+}
+
+void
+_start(void)
+{
+    __CheckFixedLines();
+    __Boot(64);
+    __CheckResolveAndConfigure();
+    __CheckDispatch();
+    __CheckFullRange();
+    __Print(STANDARD_OUTPUT, "AArch64 interrupt dispatch with extended SPIs: PASS\n");
+    __Syscall(SYSCALL_EXIT, 0, 0, 0);
+    __builtin_unreachable();
+}

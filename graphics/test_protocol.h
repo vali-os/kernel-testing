@@ -18,6 +18,18 @@ GraphicsTestProtocolAttach(
     _In_    struct GraphicsService*     service);
 
 /**
+ * @brief Advance the test device through the module's progress entry point.
+ * Each step moves the device one tick and calls GraphicsProtocolProgress with
+ * the test clock, so the replies of waits that ended are sent too.
+ * @param ticks Number of progress steps.
+ * @return First progress error while still attempting every step, or
+ *         OS_ENOENT when the test protocol is not attached.
+ */
+oserr_t
+GraphicsTestProtocolAdvance(
+    _In_    uint32_t ticks);
+
+/**
  * @brief Remove the test binding before detaching common protocols or teardown.
  * @param server The server passed to Attach.
  */

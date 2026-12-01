@@ -5,6 +5,12 @@
 #include <string.h>
 #include <sys/un.h>
 
+// Largest message on the test connections, in bytes.
+#define __MAX_MESSAGE_BYTES 16384
+// Replies a client can hold before it reads them. Several late wait replies
+// can arrive together, and each one holds a receive buffer until it is read.
+#define __RECEIVE_REPLIES 12
+
 static socklen_t
 __Address(
     _In_ const char* name,
@@ -38,7 +44,7 @@ GraphicsHostListen(
     addressLength = __Address(name, &address);
     gracht_server_configuration_init(&configuration);
     gracht_server_configuration_set_num_workers(&configuration, 0);
-    gracht_server_configuration_set_max_msg_size(&configuration, 16384);
+    gracht_server_configuration_set_max_msg_size(&configuration, __MAX_MESSAGE_BYTES);
     configuration.callbacks.clientConnected = connected;
     configuration.callbacks.clientDisconnected =
         disconnected != NULL ? disconnected : GraphicsProtocolDisconnected;
@@ -70,7 +76,8 @@ GraphicsHostConnect(
     gracht_link_socket_set_connect_address(link, &address, addressLength);
     gracht_client_configuration_init(&configuration);
     gracht_client_configuration_set_link(&configuration, (struct gracht_link*)link);
-    gracht_client_configuration_set_max_msg_size(&configuration, 16384);
+    gracht_client_configuration_set_max_msg_size(&configuration, __MAX_MESSAGE_BYTES);
+    gracht_client_configuration_set_recv_buffer(&configuration, NULL, __RECEIVE_REPLIES * __MAX_MESSAGE_BYTES);
     assert(gracht_client_create(&configuration, &client) == 0);
     assert(gracht_client_connect(client) == 0);
     // These contracts currently have replies but no events, so the generator

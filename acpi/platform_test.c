@@ -46,6 +46,7 @@ static oserr_t g_controllerStatus;
 static const char* g_missing;
 static int g_allocationsBeforeFailure = -1;
 static unsigned int g_allocations;
+static uint64_t g_distributorAddress = 0x8000000;
 
 void*
 kmalloc(
@@ -139,7 +140,7 @@ CreateInterruptController(
     _In_ int       count,
     _In_ uintptr_t address)
 {
-    assert(id == 42 && base == 0 && count == INTERRUPT_PHYSICAL_END && address == 0x8000000);
+    assert(id == 42 && base == 0 && count == ARM64_GIC_LINE_COUNT && address == g_distributorAddress);
     assert(!g_registered && !g_liveTables);
     g_controllers++;
     return g_controllerStatus;
@@ -300,6 +301,93 @@ __Reject(void)
 }
 #include "its_madt_test.inc"
 
+// Appends one MADT entry of the given length. Bytes past the structure are zero.
+static void
+__AppendEntry(
+    _In_ const void* entry,
+    _In_ size_t      size,
+    _In_ uint8_t     length)
+{
+    ACPI_TABLE_HEADER* madt = (void*)g_madt;
+
+    memset(g_madt + madt->Length, 0, length);
+    memcpy(g_madt + madt->Length, entry, size < length ? size : length);
+    ((ACPI_SUBTABLE_HEADER*)(g_madt + madt->Length))->Length = length;
+    madt->Length += length;
+}
+
+// Builds a MADT shaped like a Snapdragon X2 Elite laptop's: a GICv4 distributor
+// entry one byte longer than the structure, 18 GICC entries in three clusters
+// of six with 0x40000 apart redistributors (GICv4 layout with VLPI frames), no
+// GICR entries and one ITS.
+static void
+__BuildGicV4Madt(
+    _In_ uint8_t version)
+{
+    ACPI_TABLE_HEADER*            madt = (void*)g_madt;
+    ACPI_MADT_GENERIC_DISTRIBUTOR distributor = {0};
+    ACPI_MADT_GENERIC_TRANSLATOR  its = {0};
+    unsigned int                  i;
+
+    __Reset();
+    madt->Length = sizeof(ACPI_TABLE_MADT);
+    for (i = 0; i < 18; i++) {
+        ACPI_MADT_GENERIC_INTERRUPT cpu = {0};
+
+        cpu.Header.Type = ACPI_MADT_TYPE_GENERIC_INTERRUPT;
+        cpu.Flags = ACPI_MADT_ENABLED;
+        cpu.Uid = i;
+        cpu.ArmMpidr = ((uint64_t)(i / 6) << 16) | ((i % 6) << 8);
+        cpu.GicrBaseAddress = 0x17080000ULL + i * 0x40000ULL;
+        cpu.PerformanceInterrupt = 23;
+        cpu.VgicInterrupt = 25;
+        __AppendEntry(&cpu, sizeof(cpu), 80);
+    }
+    distributor.Header.Type = ACPI_MADT_TYPE_GENERIC_DISTRIBUTOR;
+    distributor.GicId = 42;
+    distributor.BaseAddress = 0x17000000;
+    distributor.Version = version;
+    __AppendEntry(&distributor, sizeof(distributor), 25);
+    its.Header.Type = ACPI_MADT_TYPE_GENERIC_TRANSLATOR;
+    its.BaseAddress = 0x17040000;
+    __AppendEntry(&its, sizeof(its), 20);
+    __Checksum(madt);
+    g_distributorAddress = 0x17000000;
+}
+
+// A GICv4 is accepted and described as GICv3. Versions outside 2..4 are not.
+static void
+__GicV4MadtTests(void)
+{
+    const uint8_t refused[] = {ACPI_MADT_GIC_VERSION_V1, ACPI_MADT_GIC_VERSION_RESERVED, 0xff};
+    unsigned int  i;
+
+    __BuildGicV4Madt(ACPI_MADT_GIC_VERSION_V4);
+    assert(ArchAcpiInitialize() == OS_EOK);
+    assert(g_arm64Platform.Gic.Version == ARM64_GIC_VERSION_3);
+    assert(g_arm64Platform.Gic.Distributor == 0x17000000 && !g_arm64Platform.Gic.RegionCount);
+    assert(g_machine.Processor.NumberOfCores == 18 && g_registered == 17);
+    for (i = 0; i < 18; i++) {
+        const PlatformCpuCoreBlock_t* core = &g_cores[i].PlatformData;
+        unsigned int index = ((core->Affinity >> 16) & 0xff) * 6 + ((core->Affinity >> 8) & 0xff);
+
+        assert((core->Affinity & 0xff) == 0 && index < 18);
+        assert(core->Gic.RedistributorPhysical == 0x17080000ULL + index * 0x40000ULL);
+    }
+    assert(g_cores[0].PlatformData.Affinity == 0x100);
+    assert(g_arm64Platform.Gic.ItsCount == 1 && g_arm64Platform.Gic.ItsControllers[0].Identifier == 0);
+    assert(g_arm64Platform.Gic.ItsControllers[0].Base == 0x17040000);
+
+    // The same table as GICv3 is accepted too. Other versions are refused.
+    __BuildGicV4Madt(ACPI_MADT_GIC_VERSION_V3);
+    assert(ArchAcpiInitialize() == OS_EOK && g_arm64Platform.Gic.Version == ARM64_GIC_VERSION_3);
+    for (i = 0; i < sizeof(refused); i++) {
+        __BuildGicV4Madt(refused[i]);
+        __Reject();
+    }
+    g_distributorAddress = 0x8000000;
+}
+
 int
 main(void)
 {
@@ -308,6 +396,7 @@ main(void)
     unsigned int i;
 
     __ItsMadtTests();
+    __GicV4MadtTests();
 
     // Optional IORT failures must not prevent core or timer publication.
     for (i = 0; i < 4; i++) {
@@ -447,6 +536,13 @@ main(void)
     __Cpu(1)->Flags = 0;
     __Checksum(madt);
     __Reject();
+    // The console found from SPCR before the other tables survives as a
+    // whole when the platform description is published, kind included.
+    __Reset();
+    g_arm64Platform.UartKind = Arm64UartGeni;
+    assert(ArchAcpiInitialize() == OS_EOK);
+    assert(g_arm64Platform.Uart == 0x9000000 && g_arm64Platform.UartLength == 0x1c);
+    assert(g_arm64Platform.UartKind == Arm64UartGeni);
     // Boot CPU missing.
 
     __Reset();
@@ -504,7 +600,7 @@ main(void)
     __Reject();
 
     __Reset();
-    __Gic()->Version = 4;
+    __Gic()->Version = ACPI_MADT_GIC_VERSION_RESERVED;
     __Checksum(madt);
     __Reject();
 

@@ -69,7 +69,9 @@ GraphicsTestCreate(
             .MaxBuffers = 4,
             .MaxJobs = 8,
             .MaxBufferBytes = 4096,
-            .MaxSessionBytes = 8192
+            .MaxSessionBytes = 8192,
+            .MaxJobAccesses = 4,
+            .MaxJobDependencies = 2
         }
     };
     struct GraphicsBackend operations = {
@@ -83,5 +85,8 @@ GraphicsTestCreate(
         backend->Storage = &g_graphicsTestStorage;
     }
     operations.Storage = backend->Storage;
+    if (!backend->Gpu.Disabled) {
+        operations.Memory = &g_graphicsTestMemory;
+    }
     return GraphicsServiceCreate(&info, &operations, serviceOut);
 }

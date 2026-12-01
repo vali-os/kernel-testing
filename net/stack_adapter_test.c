@@ -377,7 +377,7 @@ SendFrame(NetCore_t* core, void* context)
     OK(NetPacketCreate(packets, 0, &frame));
     OK(NetPacketAppendCopy(packets, &frame, bytes, sizeof(bytes)));
     OK(NetPacketSeal(packets, &frame));
-    status = NetCoreEnqueueLinkFrame(core, &frame, &binding, NET_PACKET_CLASS_DATA, 77);
+    status = NetTestSendPacket(core, &frame, &binding, NET_PACKET_CLASS_DATA, 77);
     if (status != OS_EOK) {
         OK(NetPacketRelease(packets, &frame));
     }

@@ -15,9 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for the SD slot. The real modules/storage/sd/sequence.c,
- * registers.c, card.c, sectors.c, storage.c and slot.c run against fakes,
- * and the test drives the slot only through the host contract and the
- * module callbacks:
+ * sd_registers.c, sd_setup.c, card_identity.c, sectors.c, the storage adapter
+ * files and the slot files run against fakes, and the test drives the slot
+ * only through the host contract and the module callbacks:
  *
  * - A host with a small SD card model. Submit records the request, and the
  *   worker loop answers it later, from outside Submit, the way a version 2
@@ -31,8 +31,9 @@
  *   steps of their own, as host.h requires.
  * - DMA mappings, transfers, the control buffer and attachments, each with
  *   scripted results.
- * - The IPC answer, filed's register and unregister answers, and a module
- *   that keeps the disk list and hands out storage device IDs.
+ * - The IPC answer, filed's register and unregister answers, and a fake
+ *   disk list (disks.h) that hands out storage device IDs and records which
+ *   disk is listed. disks.c has its own test, sd_disks_teardown_test.c.
  *
  * Every call is written to one event list as a short line of text. Tests look
  * for lines and their order. The fakes check invariants on every call: one
@@ -54,8 +55,9 @@
 #include <os/shm.h>
 #include <ctt_storage_service_server.h>
 #include <sys_storage_service_client.h>
-#include "sd/commands.h"
+#include "sd/sd_commands.h"
 #include "sd/mmc_commands.h"
+#include "sd/disks.h"
 #include "sd/slot.h"
 
 #define MAX_EVENTS   16384
@@ -287,7 +289,7 @@ struct Fault {
     // The fault is for the application command with this opcode (after
     // CMD55), such as ACMD13, and not for the plain command, such as CMD13.
     bool       AppCommand;
-    SdResult_t Result;
+    SDResult_t Result;
     bool       Used;
 };
 
@@ -299,11 +301,11 @@ static int              g_faultCount;
 static int              g_removeAfterOpcode;
 static int              g_removeAfterMatches;
 
-static SdResult_t
+static SDResult_t
 __Success(
     _In_ uint32_t response)
 {
-    SdResult_t result = { 0 };
+    SDResult_t result = { 0 };
 
     result.Status = OS_EOK;
     result.StopStatus = OS_EOK;
@@ -312,10 +314,10 @@ __Success(
     return result;
 }
 
-static SdResult_t
+static SDResult_t
 __NoAnswerResult(void)
 {
-    SdResult_t result = { 0 };
+    SDResult_t result = { 0 };
 
     result.Status = OS_ETIMEOUT;
     result.TransportErrors = SD_TRANSPORT_COMMAND_TIMEOUT;
@@ -444,12 +446,12 @@ __CardStatus(void)
 
 // CMD6: the switch status of a card that supports default speed and high
 // speed in group 1. Switch mode makes the change.
-static SdResult_t
+static SDResult_t
 __AnswerSwitch(
-    _In_ const SdRequest_t* request)
+    _In_ const SDRequest_t* request)
 {
     uint32_t   function = request->Argument & 0xFU;
-    SdResult_t result;
+    SDResult_t result;
 
     memset(g_controlBuffer.Memory, 0, 64);
     g_controlBuffer.Memory[1] = 100;
@@ -467,12 +469,12 @@ __AnswerSwitch(
 }
 
 // The answers of the eMMC device. SD-only commands get no answer.
-static SdResult_t
+static SDResult_t
 __AnswerMmc(
-    _In_ const SdRequest_t* request)
+    _In_ const SDRequest_t* request)
 {
     uint32_t   ready = (MMC_STATE_TRANSFER << 9) | MMC_R1_READY_FOR_DATA;
-    SdResult_t result;
+    SDResult_t result;
 
     switch (request->Opcode) {
         case MMC_CMD_GO_IDLE_STATE:
@@ -500,7 +502,7 @@ __AnswerMmc(
             g_model.State = MMC_STATE_TRANSFER;
             return result;
         case MMC_CMD_SEND_EXT_CSD:
-            if (request->Direction == SdDataNone) {
+            if (request->Direction == SDDataNone) {
                 // SD's CMD8 SEND_IF_COND, illegal in the idle state.
                 return __NoAnswerResult();
             }
@@ -512,6 +514,10 @@ __AnswerMmc(
             g_model.ExtCsd[(request->Argument >> 16) & 0xFFU] = (uint8_t)(request->Argument >> 8);
             return __Success(ready);
         case MMC_CMD_SEND_STATUS:
+            return __Success(ready);
+        case MMC_CMD_SEND_TUNING_BLOCK_HS200:
+            // Only at HS200, which the device runs at once HS_TIMING holds 2.
+            assert(request->Direction == SDDataTuning && (g_model.ExtCsd[185] & 0x0FU) == 2);
             return __Success(ready);
         case SD_CMD_READ_SINGLE_BLOCK:
         case SD_CMD_READ_MULTIPLE_BLOCK:
@@ -529,12 +535,12 @@ __AnswerMmc(
     }
 }
 
-static SdResult_t
+static SDResult_t
 __AnswerByOpcode(
-    _In_ const SdRequest_t* request,
+    _In_ const SDRequest_t* request,
     _In_ bool               appCommand)
 {
-    SdResult_t result;
+    SDResult_t result;
 
     if (g_model.Mmc) {
         return __AnswerMmc(request);
@@ -610,12 +616,12 @@ __AnswerByOpcode(
 
 // The answer of the card, a scripted fault, or nothing when no card is in
 // the slot. The card error check of the host is applied to R1 answers.
-static SdResult_t
+static SDResult_t
 __CardAnswer(
-    _In_ const SdRequest_t* request)
+    _In_ const SDRequest_t* request)
 {
     bool       appCommand = g_model.AppCommand;
-    SdResult_t result;
+    SDResult_t result;
     int        i;
 
     g_model.AppCommand = false;
@@ -628,10 +634,10 @@ __CardAnswer(
     // An empty slot answers nothing. A command without a response, such as
     // CMD0, still completes, because the host waits for no answer.
     if (!g_model.Present || g_model.Silent) {
-        return request->ResponseType == SdResponseNone ? __Success(0) : __NoAnswerResult();
+        return request->ResponseType == SDResponseNone ? __Success(0) : __NoAnswerResult();
     }
     result = __AnswerByOpcode(request, appCommand);
-    if (request->ResponseType == SdResponseR1 || request->ResponseType == SdResponseR1b) {
+    if (request->ResponseType == SDResponseR1 || request->ResponseType == SDResponseR1b) {
         result.CardErrors = result.Response[0] & request->CardErrorMask;
     }
     return result;
@@ -640,11 +646,11 @@ __CardAnswer(
 /////////////////////////////////////////////////////////////////////////////
 // Fake host.
 
-static SdHost_t      g_host;
+static SDHost_t      g_host;
 static bool          g_detectLine;
-static SdHostEventFn g_eventHandler;
+static SDHostEventFn g_eventHandler;
 static void*         g_eventContext;
-static SdRequest_t*  g_pending;
+static SDRequest_t*  g_pending;
 // The pending request is held: it completes only after a Stop, or once the
 // test lets it go. The first g_holdSkip commands with g_holdOpcode pass.
 static bool          g_holding;
@@ -658,7 +664,7 @@ static bool          g_stopProof;
 static bool          g_hostFailed;
 // __Run leaves requests with the host alone while set.
 static bool          g_pauseCompletions;
-static SdWork_t*     g_workList;
+static SDWork_t*     g_workList;
 static uint64_t      g_nowUs;
 static oserr_t       g_resetStatus;
 static int           g_resetCount;
@@ -672,24 +678,51 @@ static int           g_powerOffCount;
 static uint64_t      g_setupTimes[64];
 static int           g_setupCount;
 // Width and timing of the last SetBus call, to log each change.
-static enum SdBusWidth  g_busWidth;
-static enum SdBusTiming g_busTiming;
+static enum SDBusWidth  g_busWidth;
+static enum SDBusTiming g_busTiming;
+// Signaling voltage the host lists, which every SetBus call must name.
+static enum SDBusSignal g_hostSignal;
+// The host's sampling point is tuned: set when a tuning request succeeds,
+// cleared by every SetBus and Reset, as host.h describes. A failed request
+// leaves it set, because the host's line reset keeps the sampling point.
+// Data commands at HS200 need it, so a data command after a SetBus or a
+// Reset without a new setup fails the test.
+static bool             g_hostTuned;
+// Schedule refuses an item with this function and this delay, as a host
+// outside its contract would. NULL refuses nothing.
+static SDWorkFn      g_refuseScheduleFunction;
+static uint32_t      g_refuseScheduleDelayUs;
+// SetEventHandler with a handler returns this.
+static oserr_t       g_setHandlerStatus;
 
 static oserr_t
 __FakeSubmit(
-    _In_ struct SdHost*    host,
-    _In_ struct SdRequest* request)
+    _In_ struct SDHost*    host,
+    _In_ struct SDRequest* request)
 {
     assert(host == &g_host);
     // One request at a time is the host contract. A second one is a bug in
     // the caller, not a busy host.
     assert(g_pending == NULL);
     assert(request->Complete != NULL && request->CommandTimeoutUs != 0);
-    if (request->Opcode == SD_CMD_SEND_IF_COND && request->Direction == SdDataNone) {
+    if (request->Opcode == SD_CMD_SEND_IF_COND && request->Direction == SDDataNone) {
         g_setupTimes[g_setupCount++ % 64] = g_nowUs;
     }
-    if (request->Direction == SdDataNone) {
+    if (request->Direction == SDDataRead || request->Direction == SDDataWrite) {
+        if (g_busTiming == SDBusTimingMmcHs200 && !g_hostTuned) {
+            fprintf(stderr, "CMD%u moves data at HS200 without tuning\n", request->Opcode);
+        }
+        assert(g_busTiming != SDBusTimingMmcHs200 || g_hostTuned);
+    }
+    if (request->Direction == SDDataNone) {
         __Event("CMD%u arg=0x%x mask=0x%x", request->Opcode, request->Argument, request->CardErrorMask);
+    } else if (request->Direction == SDDataTuning) {
+        // A tuning request has no buffer (host.h), and only a host that
+        // lists HS200 gets one.
+        assert(request->Data.Segments == NULL && request->Data.Length == 0 && request->BlockCount == 1);
+        assert((g_host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+        __Event("tuning CMD%u card=%c blocks=%u size=%u", request->Opcode,
+                g_model.Present ? g_model.Label : '-', request->BlockCount, request->BlockSize);
     } else {
         __Event("data CMD%u card=%c arg=0x%x blocks=%u mask=0x%x", request->Opcode,
                 g_model.Present ? g_model.Label : '-', request->Argument, request->BlockCount,
@@ -718,13 +751,17 @@ __FakeSubmit(
 
 static oserr_t
 __FakeSetBus(
-    _In_  struct SdHost*         host,
-    _In_  const SdBusSettings_t* settings,
+    _In_  struct SDHost*         host,
+    _In_  const SDBusSettings_t* settings,
     _Out_ uint32_t*              clockHzOut)
 {
     assert(host == &g_host && g_pending == NULL);
     assert(settings->ClockHz == 0 || settings->ClockHz >= g_host.Limits.MinimumClockHz);
-    if (settings->Power == SdBusPowerOff) {
+    // The slot host lists one voltage, and every bus change names it.
+    assert(settings->Signal == g_hostSignal);
+    assert((SDBusTimingBit(settings->Timing) & g_host.Limits.Timings) != 0);
+    g_hostTuned = false;
+    if (settings->Power == SDBusPowerOff) {
         g_powerOffCount++;
         if (g_powerOffStatus != OS_EOK) {
             __Event("power off failed %u", g_powerOffStatus);
@@ -745,8 +782,8 @@ __FakeSetBus(
 
 static oserr_t
 __FakeStop(
-    _In_ struct SdHost*    host,
-    _In_ struct SdRequest* request)
+    _In_ struct SDHost*    host,
+    _In_ struct SDRequest* request)
 {
     assert(host == &g_host);
     if (request != g_pending) {
@@ -759,10 +796,11 @@ __FakeStop(
 
 static oserr_t
 __FakeReset(
-    _In_ struct SdHost* host)
+    _In_ struct SDHost* host)
 {
     assert(host == &g_host && g_pending == NULL);
     g_resetCount++;
+    g_hostTuned = false;
     __Event("reset");
     if (g_resetStatus == OS_EOK) {
         g_hostFailed = false;
@@ -772,29 +810,33 @@ __FakeReset(
 
 static oserr_t
 __FakeGetCardState(
-    _In_  struct SdHost* host,
+    _In_  struct SDHost* host,
     _Out_ uint32_t*      stateOut)
 {
     assert(host == &g_host);
     if (!g_detectLine) {
         return OS_ENOTSUPPORTED;
     }
-    *stateOut = g_model.Present ? SD_CARD_STATE_PRESENT : 0;
+    *stateOut = g_model.Present ? SD_SLOT_SWITCH_CARD_PRESENT : 0;
     return OS_EOK;
 }
 
 static oserr_t
 __FakeSchedule(
-    _In_ struct SdHost* host,
-    _In_ struct SdWork* work,
+    _In_ struct SDHost* host,
+    _In_ struct SDWork* work,
     _In_ uint32_t       delayUs)
 {
-    SdWork_t** link = &g_workList;
+    SDWork_t** link = &g_workList;
 
     assert(host == &g_host);
     assert(work != NULL && work->Function != NULL);
     if (work->HostScheduled) {
         return OS_EBUSY;
+    }
+    if (work->Function == g_refuseScheduleFunction && delayUs == g_refuseScheduleDelayUs) {
+        __Event("schedule refused %u", delayUs);
+        return OS_EINVALPARAMS;
     }
     work->HostDueUs = g_nowUs + delayUs;
     while (*link != NULL && (*link)->HostDueUs <= work->HostDueUs) {
@@ -808,10 +850,10 @@ __FakeSchedule(
 
 static oserr_t
 __FakeCancelWork(
-    _In_ struct SdHost* host,
-    _In_ struct SdWork* work)
+    _In_ struct SDHost* host,
+    _In_ struct SDWork* work)
 {
-    SdWork_t** link = &g_workList;
+    SDWork_t** link = &g_workList;
 
     assert(host == &g_host);
     while (*link != NULL && *link != work) {
@@ -827,18 +869,22 @@ __FakeCancelWork(
 
 static oserr_t
 __FakeSetEventHandler(
-    _In_ struct SdHost* host,
-    _In_ SdHostEventFn  handler,
+    _In_ struct SDHost* host,
+    _In_ SDHostEventFn  handler,
     _In_ void*          context)
 {
     assert(host == &g_host);
+    if (handler != NULL && g_setHandlerStatus != OS_EOK) {
+        __Event("event handler refused");
+        return g_setHandlerStatus;
+    }
     __Event(handler != NULL ? "event handler set" : "event handler cleared");
     g_eventHandler = handler;
     g_eventContext = context;
     return OS_EOK;
 }
 
-static const SdHostOperations_t g_operations = {
+static const SDHostOperations_t g_operations = {
     .Submit = __FakeSubmit,
     .SetBus = __FakeSetBus,
     .Stop = __FakeStop,
@@ -852,8 +898,8 @@ static const SdHostOperations_t g_operations = {
 static void
 __CompletePending(void)
 {
-    SdRequest_t* request = g_pending;
-    SdResult_t   result;
+    SDRequest_t* request = g_pending;
+    SDResult_t   result;
 
     if (g_pendingStopped) {
         memset(&result, 0, sizeof(result));
@@ -870,6 +916,9 @@ __CompletePending(void)
     if (!result.HardwareStopped) {
         g_hostFailed = true;
     }
+    if (request->Direction == SDDataTuning && result.Status == OS_EOK) {
+        g_hostTuned = true;
+    }
     g_pending = NULL;
     g_holding = false;
     g_pendingStopped = false;
@@ -880,7 +929,7 @@ __CompletePending(void)
 static void
 __RunWorkItem(void)
 {
-    SdWork_t* work = g_workList;
+    SDWork_t* work = g_workList;
 
     g_workList = work->HostNext;
     work->HostScheduled = false;
@@ -928,7 +977,7 @@ __LetGo(void)
 // A host event, as a step of its own on the worker.
 static void
 __SendEvent(
-    _In_ enum SdHostEvent event)
+    _In_ enum SDHostEvent event)
 {
     assert(g_eventHandler != NULL);
     __Event("host event %u", (unsigned int)event);
@@ -941,7 +990,7 @@ __SendEvent(
 static void
 __PullCard(void)
 {
-    SdRequest_t* request = g_pending;
+    SDRequest_t* request = g_pending;
 
     g_model.Present = false;
     if (request != NULL) {
@@ -953,7 +1002,7 @@ __PullCard(void)
         request->Result.HardwareStopped = true;
         request->Complete(request);
     }
-    __SendEvent(SdHostEventCardRemoved);
+    __SendEvent(SDHostEventCardRemoved);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1090,7 +1139,7 @@ DMAEndTransfer(
 
     assert(mapping->Live && mapping->Active);
     // The transfer ends only once the request is off the host.
-    assert(g_pending == NULL || g_pending->Direction == SdDataNone);
+    assert(g_pending == NULL || g_pending->Direction == SDDataNone);
     __Event("end id=%d %zu", mapping->Owner, completedLength);
     status = __TakeScripted(g_endScript, &g_endScriptCount);
     if (status == OS_EOK) {
@@ -1296,12 +1345,13 @@ gracht_client_abandon(
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// The module: storage device IDs, the disk list and the slot callbacks.
+// The fake disk list (disks.h) and the module's slot callbacks.
 
 struct ModuleDisk {
-    uuid_t       Id;
-    SDStorage_t* Adapter;
-    bool         Listed;
+    uuid_t         Id;
+    SDStorage_t*   Adapter;
+    SDDiskEntry_t* Entry;
+    bool           Listed;
 };
 
 static SDSlot_t*         g_slot;
@@ -1312,58 +1362,66 @@ static int               g_stoppedCount;
 static oserr_t           g_stoppedStatus;
 static int               g_hostFailedCount;
 
-static uuid_t
-__AllocateStorageId(
-    _In_ void* context)
+void
+SDDisksInitialize(void)
 {
-    assert(context == &g_disks);
+    assert(!"the slot never prepares the disk list");
+}
+
+uuid_t
+SDDisksAllocateId(void)
+{
     return g_nextStorageId++;
 }
 
-static bool
-__SerialInUse(
-    _In_ const char* serial,
-    _In_ void*       context)
-{
-    (void)serial;
-    assert(context == &g_disks);
-    return false;
-}
+// Error of the next SDDisksAdd call, OS_EOK to list the disk.
+static oserr_t           g_diskAddStatus;
 
-static void
-__DiskAdded(
-    _In_ SDSlot_t*    slot,
-    _In_ SDStorage_t* adapter,
-    _In_ uuid_t       storageId,
-    _In_ void*        context)
+oserr_t
+SDDisksAdd(
+    _In_ SDDiskEntry_t* entry,
+    _In_ SDStorage_t*   adapter,
+    _In_ uuid_t         storageId,
+    _In_ uuid_t         logId)
 {
-    int i;
+    oserr_t status = g_diskAddStatus;
+    int     i;
 
-    assert(slot == g_slot && context == &g_disks);
+    assert(entry != NULL && adapter != NULL && logId == 9);
     // Never two listed disks for one slot, and never an ID twice.
     for (i = 0; i < g_diskCount; i++) {
         assert(!g_disks[i].Listed && g_disks[i].Id != storageId);
     }
+    g_diskAddStatus = OS_EOK;
+    if (status != OS_EOK) {
+        __Event("disk not added %u", storageId);
+        return status;
+    }
     assert(g_diskCount < MAX_DISKS);
-    g_disks[g_diskCount++] = (struct ModuleDisk){ storageId, adapter, true };
+    g_disks[g_diskCount++] = (struct ModuleDisk){ storageId, adapter, entry, true };
+    entry->Adapter = adapter;
     __Event("disk added %u", storageId);
+    return OS_EOK;
 }
 
-static void
-__DiskRemoved(
-    _In_ SDSlot_t*    slot,
-    _In_ SDStorage_t* adapter,
-    _In_ uuid_t       storageId,
-    _In_ void*        context)
+bool
+SDDisksIsListed(
+    _In_ SDDiskEntry_t* entry)
+{
+    return entry->Adapter != NULL;
+}
+
+void
+SDDisksRemove(
+    _In_ SDDiskEntry_t* entry)
 {
     int i;
 
-    assert(slot == g_slot && context == &g_disks);
     for (i = 0; i < g_diskCount; i++) {
-        if (g_disks[i].Id == storageId) {
-            assert(g_disks[i].Listed && g_disks[i].Adapter == adapter);
+        if (g_disks[i].Entry == entry && g_disks[i].Listed) {
             g_disks[i].Listed = false;
-            __Event("disk removed %u", storageId);
+            entry->Adapter = NULL;
+            __Event("disk removed %u", g_disks[i].Id);
             return;
         }
     }
@@ -1395,10 +1453,6 @@ __Stopped(
 }
 
 static const SDSlotCallbacks_t g_callbacks = {
-    .AllocateStorageId = __AllocateStorageId,
-    .SerialInUse = __SerialInUse,
-    .DiskAdded = __DiskAdded,
-    .DiskRemoved = __DiskRemoved,
     .HostFailed = __HostFailed,
     .Stopped = __Stopped
 };
@@ -1419,8 +1473,8 @@ __ListedAdapter(
     return NULL;
 }
 
-// A ctt_storage transfer through the module's lookup. An ID that is not
-// listed is answered at once with OS_ENOENT, as main.c does.
+// A ctt_storage transfer through the disk list's lookup. An ID that is not
+// listed is answered at once with OS_ENOENT, as disks.c does.
 static void
 __Transfer(
     _In_ int                         id,
@@ -1493,6 +1547,7 @@ __Reset(void)
     g_host.Limits.MaximumClockHz = 50000000U;
     g_host.Limits.MinimumClockHz = 100000U;
     g_host.Limits.BusWidths = SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4;
+    g_host.Limits.Timings = SD_HOST_TIMING_DEFAULT;
     g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330;
     g_host.Limits.SupplyVoltages = 0x00300000U;
     g_host.Limits.MaximumBlockSize = 512U;
@@ -1525,8 +1580,14 @@ __Reset(void)
     g_powerOffStatus = OS_EOK;
     g_powerOffCount = 0;
     g_setupCount = 0;
-    g_busWidth = SdBusWidth1;
-    g_busTiming = SdBusTimingDefault;
+    g_busWidth = SDBusWidth1;
+    g_busTiming = SDBusTimingDefault;
+    g_hostSignal = SDBusSignal330;
+    g_hostTuned = false;
+    g_refuseScheduleFunction = NULL;
+    g_refuseScheduleDelayUs = 0;
+    g_setHandlerStatus = OS_EOK;
+    g_diskAddStatus = OS_EOK;
 
     g_eventCount = 0;
     g_logCount = 0;
@@ -1774,7 +1835,7 @@ TestDetectLine(void)
     __Run(30 * SECOND_US);
     assert(__Count("CMD", 0) == 0 && g_setupCount == 0);
     __InsertCard('A');
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(100000);
     assert(__ListedId() == FIRST_STORAGE_ID);
 
@@ -1877,7 +1938,7 @@ TestRemovalDuringRegistration(void)
 
     // The next card is registered only after that.
     __InsertCard('A');
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(SECOND_US);
     assert(__Expect("unregister answer 0", mark) < __Expect("register device=101", mark));
     __StopSlot(OS_EOK);
@@ -1930,7 +1991,7 @@ TestInsertionIdentity(void)
     __PullCard();
     __Run(SECOND_US);
     __InsertCard('A');
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(SECOND_US);
     assert(__ListedId() == FIRST_STORAGE_ID + 1);
     assert(__Expect("unregister device=100", 0) < __Expect("register device=101", 0));
@@ -1946,7 +2007,7 @@ TestInsertionIdentity(void)
     __PullCard();
     __Run(SECOND_US);
     __InsertCard('B');
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(SECOND_US);
     assert(__ListedId() == FIRST_STORAGE_ID + 2);
     assert(__Expect("unregister device=101", 0) < __Expect("register device=102", 0));
@@ -2133,7 +2194,7 @@ TestRecoveryLadder(void)
     // Pulled and put back, it gets a new disk.
     __PullCard();
     __InsertCard('A');
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(SECOND_US);
     assert(__ListedId() == FIRST_STORAGE_ID + 1);
     __StopSlot(OS_EOK);
@@ -2208,7 +2269,7 @@ TestHostFailedFromReady(void)
     __Read(2, FIRST_STORAGE_ID, 8, 8);
     __Run(0);
     mark = g_eventCount;
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     __Run(500000);
     assert(g_hostFailedCount == 1);
     __Expect("disk removed 100", mark);
@@ -2240,13 +2301,13 @@ TestHostFailedFromOtherStates(void)
     __Run(SECOND_US);
     assert(g_pending != NULL);
     g_resetStatus = OS_ETIMEOUT;
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     __Run(0);
     __Expect("host stop CMD2", 0);
     __Run(30 * SECOND_US);
     assert(g_resetCount == 1 && g_hostFailedCount == 1 && !__AnyListed());
     // A second event while failed is not reported again.
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     assert(g_hostFailedCount == 1);
     __StopSlot(OS_EOK);
 
@@ -2255,7 +2316,7 @@ TestHostFailedFromOtherStates(void)
     __Reset();
     __StartSlot(false);
     __Run(5 * SECOND_US);
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     __Run(0);
     assert(g_hostFailedCount == 1 && g_resetCount == 0);
     __InsertCard('A');
@@ -2263,7 +2324,7 @@ TestHostFailedFromOtherStates(void)
     assert(g_resetCount == 1);
     assert(__ListedId() == FIRST_STORAGE_ID);
     // A failure after a working reset is reported again.
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     __Run(0);
     assert(g_hostFailedCount == 2);
     __StopSlot(OS_EOK);
@@ -2323,7 +2384,7 @@ __ExpectSupplyNeverSwitches(
     assert(g_resetCount == 1 && g_powerOffCount == 2 && g_hostFailedCount == 2);
     assert(g_workList == NULL && __VisibleLogsFrom(mark) == 0);
     // A host failure event while failed is not reported again.
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     assert(g_hostFailedCount == 2);
     __StopTwice(OS_EOK);
     assert(g_diskCount == 0);
@@ -2377,7 +2438,7 @@ TestSetupHostFailureAfterReady(void)
     g_powerOffStatus = OS_EDEVFAULT;
     __InsertCard('A');
     mark = g_logCount;
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(500000);
     __ExpectSetupHostFailure(mark, 2);
     assert(g_resetCount == 1);
@@ -2524,6 +2585,174 @@ __StopTwice(
     __StopSlot(expected);
 }
 
+// The slot's timer function: in Ready without a detect line, the idle check
+// is the only work item that is due.
+static SDWorkFn
+__SlotTimerFunction(void)
+{
+    assert(g_workList != NULL && g_workList->HostNext == NULL);
+    return g_workList->Function;
+}
+
+// The host fails again after each reset that worked, before any card is
+// ready: one reset, then the slot stays failed. A card that becomes ready in
+// between brings the reset back.
+static void
+TestHostFailsAgainAfterReset(void)
+{
+    __Reset();
+    __StartSlot(false);
+    __Run(5 * SECOND_US);
+    __SendEvent(SDHostEventFailed);
+    __Run(SECOND_US + 100000);
+    assert(g_resetCount == 1 && g_hostFailedCount == 1);
+    __SendEvent(SDHostEventFailed);
+    __Run(0);
+    assert(g_hostFailedCount == 2);
+    __Run(60 * SECOND_US);
+    assert(g_resetCount == 1 && g_hostFailedCount == 2 && g_workList == NULL);
+    assert(__CountLogs("the host failed again after its reset, the slot stays failed until it is stopped") == 1);
+    __StopSlot(OS_EOK);
+
+    __Reset();
+    __StartSlot(false);
+    __Run(5 * SECOND_US);
+    __SendEvent(SDHostEventFailed);
+    __InsertCard('A');
+    __Run(SECOND_US + 100000);
+    assert(g_resetCount == 1 && __ListedId() == FIRST_STORAGE_ID);
+    __SendEvent(SDHostEventFailed);
+    __Run(2 * SECOND_US);
+    assert(g_resetCount == 2 && g_hostFailedCount == 2 && __ListedId() == FIRST_STORAGE_ID + 1);
+    __StopSlot(OS_EOK);
+    printf("Host that fails again after its reset passed\n");
+}
+
+// Every path where the host refuses to schedule a work item ends in a state
+// that SDSlotStop can finish.
+static void
+TestScheduleRefused(void)
+{
+    SDWorkFn timer;
+
+    // The unregister retry: the slot goes on without filed's answer.
+    __ReadySlot(false);
+    __Run(0);
+    timer = __SlotTimerFunction();
+    g_unregisterResult = OS_EUNKNOWN;
+    g_refuseScheduleFunction = timer;
+    g_refuseScheduleDelayUs = SD_SLOT_UNREGISTER_RETRY_US;
+    __StopSlot(OS_EOK);
+    assert(__Count("unregister answer", 0) == 1 && __Count("schedule refused", 0) == 1);
+    assert(__CountLogs("scheduling the unregister retry failed") == 1);
+
+    // The destroy retry: the adapter, still busy with its cleanup, is kept.
+    __ReadySlot(false);
+    __Run(0);
+    timer = __SlotTimerFunction();
+    g_endScript[g_endScriptCount++] = OS_EUNKNOWN;
+    g_endScript[g_endScriptCount++] = OS_EUNKNOWN;
+    g_endScript[g_endScriptCount++] = OS_EUNKNOWN;
+    g_endScript[g_endScriptCount++] = OS_EUNKNOWN;
+    g_endScript[g_endScriptCount++] = OS_EUNKNOWN;
+    g_endScript[g_endScriptCount++] = OS_EUNKNOWN;
+    g_holdOpcode = SD_CMD_READ_MULTIPLE_BLOCK;
+    __Read(1, FIRST_STORAGE_ID, 0, 8);
+    __Run(0);
+    g_refuseScheduleFunction = timer;
+    g_refuseScheduleDelayUs = 10000U;
+    __StopSlot(OS_EBUSY);
+    assert(__Count("schedule refused", 0) == 1);
+    assert(__CountLogs("keeps memory the controller may still use") == 1);
+    printf("Refused work items passed\n");
+}
+
+// The slot cannot set its event handler: the module is told, and the slot
+// stays failed without probing until it is stopped.
+static void
+TestStartRefused(void)
+{
+    SDHostOperations_t operations = g_operations;
+    SDSlotParameters_t parameters = { .LogId = 9, .DriverId = DRIVER_ID, .Callbacks = &g_callbacks,
+                                      .Context = &g_disks };
+    SDSlot_t*          slot = NULL;
+
+    __Reset();
+    __InsertCard('A');
+    g_setHandlerStatus = OS_EUNKNOWN;
+    __StartSlot(false);
+    __Run(30 * SECOND_US);
+    assert(g_hostFailedCount == 1 && g_setupCount == 0 && g_resetCount == 0 && g_workList == NULL);
+    assert(__CountLogs("setting the host event handler failed") == 1);
+    g_setHandlerStatus = OS_EOK;
+    __StopSlot(OS_EOK);
+
+    // A host without one of the operations the slot uses is refused.
+    g_host.Operations = &operations;
+    operations.Reset = NULL;
+    assert(SDSlotCreate(&g_host, &parameters, &slot) == OS_EINVALPARAMS && slot == NULL);
+    operations = g_operations;
+    operations.SetBus = NULL;
+    assert(SDSlotCreate(&g_host, &parameters, &slot) == OS_EINVALPARAMS && slot == NULL);
+    g_host.Operations = &g_operations;
+    printf("Refused start passed\n");
+}
+
+// The disk list refuses the disk: nothing is registered, and the card stays
+// unused until it is replaced.
+static void
+TestDiskNotListed(void)
+{
+    __Reset();
+    __InsertCard('A');
+    g_diskAddStatus = OS_EEXISTS;
+    __StartSlot(false);
+    __Run(30 * SECOND_US);
+    assert(!__AnyListed() && g_diskCount == 0);
+    assert(__Count("register device", 0) == 0);
+    assert(__CountLogs("listing storage device 100 failed") == 1);
+    assert(__Count("disk not added", 0) == 1);
+    __StopSlot(OS_EOK);
+    printf("Disk not listed passed\n");
+}
+
+// filed answers OS_ENOENT to the unregister: it did not list the disk, which
+// leaves the disk unregistered. The unregister is not sent again, and the
+// answer is no error.
+static void
+TestUnregisterNotListed(void)
+{
+    int mark;
+
+    __ReadySlot(true);
+    g_unregisterResult = OS_ENOENT;
+    mark = g_logCount;
+    __StopSlot(OS_EOK);
+    assert(__Count("unregister device=100", 0) == 1);
+    assert(__CountLogs("filed did not list the disk") == 1);
+    assert(__LogsAtLevel(OSSYSLOGLEVEL_ERROR, mark) == 0);
+    printf("Unregister of a disk filed did not list passed\n");
+}
+
+// A setup command ends without proof that the hardware stopped. That is a
+// failure of the host itself, reported at once with its own ERROR line, and
+// a reset follows.
+static void
+TestSetupWithoutStopProof(void)
+{
+    __Reset();
+    __InsertCard('A');
+    __Fault(SD_CMD_ALL_SEND_CID, OS_ETIMEOUT, SD_TRANSPORT_DEADLINE, false);
+    __StartSlot(true);
+    __Run(200000);
+    assert(g_hostFailedCount == 1 && g_resetCount == 0 && !__AnyListed());
+    assert(__CountLogs("the host has failed, taking the disk away") == 1);
+    __Run(SECOND_US);
+    assert(g_resetCount == 1 && __ListedId() == FIRST_STORAGE_ID);
+    __StopSlot(OS_EOK);
+    printf("Setup without stop proof passed\n");
+}
+
 static void
 TestLeaveFromEveryState(void)
 {
@@ -2606,7 +2835,7 @@ TestLeaveFromEveryState(void)
 
     // Failed, waiting for its reset.
     __ReadySlot(true);
-    __SendEvent(SdHostEventFailed);
+    __SendEvent(SDHostEventFailed);
     __Run(500000);
     __StopTwice(OS_EOK);
     assert(g_resetCount == 0);
@@ -2623,7 +2852,7 @@ static void
 __ResetHighSpeed(void)
 {
     __Reset();
-    g_host.Limits.Flags |= SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings |= SD_HOST_TIMING_HIGH_SPEED;
 }
 
 static void
@@ -2658,7 +2887,7 @@ TestSetupLimitsAfterFailures(void)
     __StartSlot(false);
     __Run(400000);
     assert(g_setupCount == 1 && !__AnyListed());
-    assert(__CountLogs("the next setup uses default speed") == 1);
+    assert(__CountLogs("card setup failed in the switch to high speed, the next setup leaves it out") == 1);
     mark = g_eventCount;
     __Run(2 * SECOND_US);
     assert(__ListedId() == FIRST_STORAGE_ID);
@@ -2679,7 +2908,7 @@ TestSetupLimitsAfterFailures(void)
     __Run(2500000);
     assert(g_setupCount == 3 && !__AnyListed());
     assert(__CountLogs("the next setup uses one data line") == 1);
-    assert(__CountLogs("the next setup uses default speed") == 1);
+    assert(__CountLogs("the switch to high speed, the next setup leaves it out") == 1);
     assert(__CountLogs("card setup failed 3 times in a row") == 1);
     // The card is left unused, so its limits are gone: the quiet probe 10 s
     // later tries every feature again and finds the card working.
@@ -2711,7 +2940,7 @@ TestSetupLimitsClearedForNewCard(void)
     assert(!__AnyListed());
     mark = g_eventCount;
     __InsertCard('B');
-    __SendEvent(SdHostEventCardInserted);
+    __SendEvent(SDHostEventCardInserted);
     __Run(SECOND_US);
     assert(__ListedId() == FIRST_STORAGE_ID + 1);
     __Expect("CMD6 arg=0x2", mark);
@@ -2763,7 +2992,8 @@ TestRecoveryLadderHighSpeed(void)
     __Expect("CMD6 arg=0x2", mark);
     __Expect("clock 25000000", mark);
     assert(__Find("clock 12500000", mark) < 0);
-    assert(__CountLogs("recovery 2 within 60 s, default speed") == 1);
+    assert(__CountLogs("the card ran at high speed, the next setup leaves it out") == 1);
+    assert(__CountLogs("recovery 2 within 60 s, slower timing") == 1);
     assert(__CountLogs("card ready, 4 data lines, default speed, 25000000 Hz") == 1);
     __Run(10 * SECOND_US);
     mark = __FailOneRead(3);
@@ -2804,7 +3034,8 @@ TestRecoveryLadderHighSpeed(void)
     mark = __Expect("CMD2", __Expect("CMD2", mark) + 1);
     assert(__Find("data CMD6", mark) < 0);
     __Expect("clock 25000000", mark);
-    assert(__CountLogs("recovery 2 within 60 s, default speed") == 1);
+    assert(__CountLogs("the card ran at high speed, the next setup leaves it out") == 1);
+    assert(__CountLogs("recovery 2 within 60 s, slower timing") == 1);
     __StopSlot(OS_EOK);
     printf("Recovery ladder from high speed passed\n");
 }
@@ -2818,7 +3049,7 @@ __ResetEightLines(void)
 {
     __Reset();
     g_host.Limits.BusWidths |= SD_HOST_BUS_WIDTH_8;
-    g_host.Limits.Flags |= SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings |= SD_HOST_TIMING_HIGH_SPEED;
 }
 
 static void
@@ -2953,7 +3184,7 @@ TestMmcWidthLadder(void)
 
     // On a host wired for four lines, the first failure goes to one line.
     __Reset();
-    g_host.Limits.Flags |= SD_HOST_FLAG_HIGH_SPEED;
+    g_host.Limits.Timings |= SD_HOST_TIMING_HIGH_SPEED;
     __InsertMmc('A');
     __Fault(MMC_CMD_SWITCH, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT, true);
     __StartSlot(false);
@@ -2965,6 +3196,155 @@ TestMmcWidthLadder(void)
     assert(__CountLogs("card ready, 1 data line, high speed") == 1);
     __StopSlot(OS_EOK);
     printf("eMMC width ladder passed\n");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// eMMC devices at HS200.
+
+// The slot host of a soldered eMMC device with HS200: eight lines, every
+// timing up to HS200, at most 200 MHz, and an I/O supply fixed at 1.8 V, so
+// it lists 1.8 V alone.
+static void
+__ResetHs200(void)
+{
+    __ResetEightLines();
+    g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS200;
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_180;
+    g_host.Limits.MaximumClockHz = 200000000U;
+    g_hostSignal = SDBusSignal180;
+}
+
+// An eMMC device that lists HS200 at 1.8 V as well (DEVICE_TYPE bit 4).
+static void
+__InsertHs200Mmc(
+    _In_ char label)
+{
+    __InsertMmc(label);
+    g_model.ExtCsd[196] |= 0x10;
+}
+
+// Asserts that a setup from start on reached HS200 and tuned last: the
+// HS200 switch, 200 MHz, then CMD21, and no SetBus call after it.
+static void
+__ExpectHs200Setup(
+    _In_ int start)
+{
+    int tuning;
+
+    __Expect("CMD6 arg=0x3b90201", start);
+    tuning = __Expect("tuning CMD21 card=A blocks=1 size=128", start);
+    assert(__Expect("clock 200000000", start) < tuning);
+    assert(__Find("clock", tuning) < 0 && __Find("bus", tuning) < 0);
+}
+
+static void
+TestMmcHs200(void)
+{
+    int mark;
+
+    // The device comes up at HS200, tuned last, and moves data.
+    __ResetHs200();
+    __InsertHs200Mmc('A');
+    __StartSlot(false);
+    __Run(300000);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __ExpectHs200Setup(0);
+    assert(__Count("tuning CMD21", 0) == 1);
+    assert(__CountLogs("card ready, 8 data lines, HS200, 200000000 Hz") == 1);
+    mark = g_eventCount;
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 1);
+    __Expect("data CMD17 card=A arg=0x40 blocks=1", mark);
+    __StopSlot(OS_EOK);
+
+    // Tuning fails: the slot blocks HS200, and the next setup brings the
+    // device up at high speed. A device put in later, after the first was
+    // taken out, gets HS200 again.
+    __ResetHs200();
+    __InsertHs200Mmc('A');
+    __Fault(MMC_CMD_SEND_TUNING_BLOCK_HS200, OS_EDEVFAULT, 0, true);
+    __StartSlot(true);
+    __Run(3 * SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    assert(g_setupCount == 2 && __Count("tuning CMD21", 0) == 1);
+    assert(__CountLogs("card setup failed in the switch to HS200, the next setup leaves it out") == 1);
+    assert(__CountLogs("card ready, 8 data lines, high speed, 52000000 Hz") == 1);
+    mark = __Find("CMD8 arg=0x1aa", __Find("tuning CMD21", 0));
+    __Expect("CMD6 arg=0x3b90101", mark);
+    assert(__Find("CMD6 arg=0x3b90201", mark) < 0);
+    __PullCard();
+    __Run(SECOND_US);
+    assert(!__AnyListed());
+    mark = g_eventCount;
+    __InsertHs200Mmc('B');
+    __SendEvent(SDHostEventCardInserted);
+    __Run(SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID + 1);
+    assert(__Count("tuning CMD21 card=B", mark) == 1);
+    assert(__CountLogs("card ready, 8 data lines, HS200, 200000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+    printf("eMMC device at HS200 passed\n");
+}
+
+static void
+TestMmcHs200Ladder(void)
+{
+    int mark;
+    int tuning;
+
+    // First recovery: HS200 again, tuned again before the read is sent once
+    // more. Second within 60 s: HS200 blocked, high speed at 52 MHz.
+    // Third: the disk fails.
+    __ResetHs200();
+    __InsertHs200Mmc('A');
+    __StartSlot(false);
+    __Run(300000);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __Run(SECOND_US / 2);
+    mark = __FailOneRead(1);
+    __ExpectAnswer(1, OS_EOK, 1);
+    __ExpectHs200Setup(mark);
+    // The read failed three times at HS200 before the slot set the device
+    // up again: the sector layer's two retries ran at the tuned point, which
+    // a failed request does not drop. After the setup it is sent once more.
+    tuning = __Find("tuning CMD21", mark);
+    assert(__Count("data CMD17", mark) - __Count("data CMD17", tuning) == 3);
+    assert(__Find("data CMD17", tuning) >= 0);
+    __Run(10 * SECOND_US);
+    mark = __FailOneRead(2);
+    __ExpectAnswer(2, OS_EOK, 1);
+    assert(__Find("tuning CMD21", mark) < 0 && __Find("CMD6 arg=0x3b90201", mark) < 0);
+    __Expect("CMD6 arg=0x3b90101", mark);
+    __Expect("clock 52000000", mark);
+    assert(__CountLogs("the card ran at HS200, the next setup leaves it out") == 1);
+    assert(__CountLogs("recovery 2 within 60 s, slower timing") == 1);
+    assert(__CountLogs("card ready, 8 data lines, high speed, 52000000 Hz") == 1);
+    __Run(10 * SECOND_US);
+    mark = __FailOneRead(3);
+    __ExpectAnswer(3, OS_ETIMEOUT, 0);
+    __Expect("disk removed 100", mark);
+    __StopSlot(OS_EOK);
+
+    // The host fails while the device is at HS200. Its reset drops the
+    // tuning result, so the device is set up again, and tuned, before the
+    // new disk moves data.
+    __ResetHs200();
+    __InsertHs200Mmc('A');
+    __StartSlot(true);
+    __Run(300000);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    mark = g_eventCount;
+    __SendEvent(SDHostEventFailed);
+    __Run(2 * SECOND_US);
+    assert(g_resetCount == 1);
+    assert(__ListedId() == FIRST_STORAGE_ID + 1);
+    __ExpectHs200Setup(__Expect("reset", mark));
+    __Read(1, FIRST_STORAGE_ID + 1, 0, 1);
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 1);
+    __StopSlot(OS_EOK);
+    printf("Recovery ladder from HS200 passed\n");
 }
 
 int
@@ -2992,9 +3372,17 @@ main(void)
     TestSetupCardFailures();
     TestFaultsAtEveryStep();
     TestLeaveFromEveryState();
+    TestHostFailsAgainAfterReset();
+    TestScheduleRefused();
+    TestStartRefused();
+    TestDiskNotListed();
+    TestUnregisterNotListed();
+    TestSetupWithoutStopProof();
     TestMmcDevice();
     TestMmcRemoval();
     TestMmcWidthLadder();
+    TestMmcHs200();
+    TestMmcHs200Ladder();
     __Reset();
     printf("SD slot tests passed\n");
     return 0;

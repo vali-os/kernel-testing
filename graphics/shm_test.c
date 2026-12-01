@@ -72,11 +72,11 @@ __Submit(
     _In_    uint64_t                  requestId,
     _Out_   struct GraphicsObjectRef* completion)
 {
+    struct GraphicsJobAccess access = { .Object = fixture->Buffer, .Mode = GraphicsAccessWrite };
     struct GraphicsJobRequest request = {
-        .RequestId = requestId, .Context = fixture->Context, .Buffer = fixture->Buffer,
-        .Offset = 32, .Length = 128
+        .RequestId = requestId, .Context = fixture->Context, .Accesses = &access, .AccessCount = 1
     };
-    struct GraphicsTestFill fill = { 0x77, 0 };
+    struct GraphicsTestFill fill = { 0x77, 0, 32, 128 };
 
     return GraphicsTestSubmit(fixture->Service, &fixture->Caller, &fixture->Session,
         &request, &fill, completion);
@@ -300,6 +300,84 @@ __FillEndFailure(void)
     __DestroyFixture(&fixture);
 }
 
+/**
+ * The adapter's own state guards, called directly. Idle, Active and Closing
+ * replaced two bools, so each guard is checked here: the adapter must refuse
+ * before it reaches the kernel model.
+ */
+static void
+__AdapterStateGuards(void)
+{
+    const struct GraphicsStorageOps* ops = GraphicsShmStorageOperations();
+    void*                            storage = NULL;
+    void*                            address;
+    uint32_t                         begins;
+    uint32_t                         opens;
+
+    GraphicsShmHostReset();
+    assert(ops->Create(NULL, TEST_BUFFER_SIZE, &storage) == OS_EOK);
+
+    // A second Begin while CPU access is active never reaches the kernel.
+    assert(ops->BeginCpu(NULL, storage, 0, TEST_BUFFER_SIZE, GraphicsCpuWrite, &address) == OS_EOK);
+    begins = g_graphicsShmHost.BeginCalls;
+    assert(ops->BeginCpu(NULL, storage, 0, TEST_BUFFER_SIZE, GraphicsCpuRead, &address) == OS_EBUSY);
+    assert(g_graphicsShmHost.BeginCalls == begins);
+
+    // Destroy while active is refused and leaves the buffer usable.
+    assert(ops->Destroy(NULL, storage) == OS_EBUSY);
+    assert(g_graphicsShmHost.CloseCalls == 0 && g_graphicsShmHost.ReleaseCalls == 0);
+    assert(ops->EndCpu(NULL, storage) == OS_EOK);
+    assert(ops->BeginCpu(NULL, storage, 0, TEST_BUFFER_SIZE, GraphicsCpuRead, &address) == OS_EOK);
+    assert(ops->EndCpu(NULL, storage) == OS_EOK);
+
+    // A Destroy that failed in the kernel leaves the buffer Closing. From then
+    // on only Destroy may run, so Begin is refused before the kernel.
+    g_graphicsShmHost.FailClose = true;
+    assert(ops->Destroy(NULL, storage) == OS_EBUSY);
+    assert(g_graphicsShmHost.CloseCalls == 1);
+    g_graphicsShmHost.FailClose = false;
+    begins = g_graphicsShmHost.BeginCalls;
+    opens = g_graphicsShmHost.OpenCalls;
+    assert(ops->BeginCpu(NULL, storage, 0, TEST_BUFFER_SIZE, GraphicsCpuRead, &address) == OS_EBUSY);
+    assert(g_graphicsShmHost.BeginCalls == begins && g_graphicsShmHost.OpenCalls == opens);
+    assert(ops->Destroy(NULL, storage) == OS_EOK);
+    assert(g_graphicsShmHost.LiveBuffers == 0 && g_graphicsShmHost.LiveSessions == 0);
+}
+
+/** Sizes the adapter must refuse before it creates anything. */
+static void
+__AdapterSizeLimits(void)
+{
+    const struct GraphicsStorageOps* ops = GraphicsShmStorageOperations();
+    void*                            storage = (void*)(uintptr_t)1;
+
+    GraphicsShmHostReset();
+    assert(ops->Create(NULL, 0, &storage) == OS_EINVALPARAMS);
+    // Rounded up to whole pages this no longer fits the 32-bit token length.
+    assert(ops->Create(NULL, UINT32_MAX, &storage) == OS_EINVALPARAMS);
+    assert(ops->Create(NULL, UINT64_MAX, &storage) == OS_EINVALPARAMS);
+    assert(storage == (void*)(uintptr_t)1);
+    assert(g_graphicsShmHost.CreateCalls == 0 && g_graphicsShmHost.LiveStorage == 0);
+}
+
+/** A token receiver must be a security group, and UUID_INVALID is none. */
+static void
+__AdapterInvalidReceiver(void)
+{
+    const struct GraphicsStorageOps* ops = GraphicsShmStorageOperations();
+    void*                            storage = NULL;
+    GrantToken_t                     token;
+
+    GraphicsShmHostReset();
+    assert(ops->Create(NULL, TEST_BUFFER_SIZE, &storage) == OS_EOK);
+    memset(&token, 0x6b, sizeof(token));
+    assert(ops->ClientViews->Export(NULL, storage, GraphicsClientViewRead,
+        UUID_INVALID, &token) == OS_EPERMISSIONS);
+    assert(token.Version == 0x6b6b6b6bU);
+    assert(g_graphicsShmHost.ExportCalls == 0 && g_graphicsShmHost.LiveExports == 0);
+    assert(ops->Destroy(NULL, storage) == OS_EOK);
+}
+
 int
 main(void)
 {
@@ -309,6 +387,9 @@ main(void)
     __ReleaseAndCloseFailures();
     __ActiveViewAndDisconnect();
     __FillEndFailure();
+    __AdapterStateGuards();
+    __AdapterSizeLimits();
+    __AdapterInvalidReceiver();
     puts("graphics SHM: persistent views, explicit access, failures and cleanup passed");
     return 0;
 }

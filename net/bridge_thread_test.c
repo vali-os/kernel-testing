@@ -358,7 +358,7 @@ RunFaultRound(
     fixture->FailedCookie = 0;
     frame = MakeFrame(NetCoreGetPackets(fixture->Core));
     do {
-        CHECK_STATUS(OS_EBUSY, NetCoreEnqueueLinkFrame(fixture->Core, &frame, &binding, NET_PACKET_CLASS_DATA, 1));
+        CHECK_STATUS(OS_EBUSY, NetTestSendPacket(fixture->Core, &frame, &binding, NET_PACKET_CLASS_DATA, 1));
     } while (fixture->FailedCookie == 0);
     CHECK_OK(NetPacketRelease(NetCoreGetPackets(fixture->Core), &frame));
 
@@ -416,7 +416,7 @@ main(void)
     NetCoreConfig_t config;
     pthread_t        adapter;
     NetBindingRef_t   binding;
-    unsigned         enqueued = 0;
+    unsigned         committed = 0;
 
     FillConfig(fixture, &config);
 
@@ -438,12 +438,12 @@ main(void)
         bool busy = NetCoreRunPass(fixture->Core);
 
         // The worker is the only sender, so it creates frames as records free up.
-        if (enqueued < TX_FRAMES) {
+        if (committed < TX_FRAMES) {
             NetPacketRef_t frame = MakeFrame(NetCoreGetPackets(fixture->Core));
-            oserr_t        status = NetCoreEnqueueLinkFrame(fixture->Core, &frame, &binding,
-                                                            NET_PACKET_CLASS_DATA, enqueued);
+            oserr_t        status = NetTestSendPacket(fixture->Core, &frame, &binding,
+                                                            NET_PACKET_CLASS_DATA, committed);
             if (status == OS_EOK) {
-                enqueued++;
+                committed++;
             } else {
                 // The frame is refused at once when no record or adapter slot
                 // is free, and while the adapter is briefly stopped. It was not

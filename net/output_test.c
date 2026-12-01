@@ -1353,6 +1353,71 @@ TestTransmitRefusalChoosesAgain(void)
     FreeRig(&rig);
 }
 
+// No frame waits in the bridge, so the engine decides which waiting request
+// tries first when there is room again. Control and data take turns, starting
+// with control, and each class keeps the order its requests came in.
+static void
+TestControlAndDataTakeTurns(void)
+{
+    Rig_t              rig;
+    NetInterfaceRef_t  eth;
+    NetOutputRequest_t request;
+    NetPacketRef_t     payload;
+    const enum NetPacketClass expectedClass[5] = {
+        NET_PACKET_CLASS_CONTROL, NET_PACKET_CLASS_DATA, NET_PACKET_CLASS_CONTROL,
+        NET_PACKET_CLASS_DATA, NET_PACKET_CLASS_DATA
+    };
+    const uint64_t     expectedCookie[5] = { 10, 1, 11, 2, 3 };
+    uint32_t           i;
+
+    NewRigWithReserve(&rig, 8, 4096, 0, 3, 1024);
+    OneInterface(&rig, &eth);
+
+    // The bridge has no room. Three data requests come first, then two
+    // control requests, and all of them wait.
+    rig.Fake.BeginStatus = OS_EBUSY;
+    for (i = 0; i < 3; i++) {
+        request = Request(&rig, V4(10, 0, 0, 77), i + 1);
+        payload = MakePayload(&rig, 100);
+        CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    }
+    for (i = 0; i < 2; i++) {
+        request = Request(&rig, V4(10, 0, 0, 77), i + 10);
+        payload = MakeClassPayload(&rig, 100, NET_PACKET_CLASS_CONTROL);
+        CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    }
+    CHECK(rig.Fake.Sent == 0 && !NetTestHasWork(&rig.Work, rig.Now));
+
+    // There is room again at the retry time. A control request goes first
+    // although it came last, and data is not held back by the second one.
+    rig.Fake.BeginStatus = OS_EOK;
+    rig.Now += 100;
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 5);
+    for (i = 0; i < 5; i++) {
+        CHECK(rig.Fake.BlockPools[i] == expectedClass[i]);
+        FinishSent(&rig, i, OS_EOK);
+        CHECK(rig.Fake.CompletedCookie[i] == expectedCookie[i]);
+    }
+
+    // With requests of one class only, that class is not kept waiting for a
+    // turn of the other.
+    rig.Fake.BeginStatus = OS_EBUSY;
+    for (i = 0; i < 2; i++) {
+        request = Request(&rig, V4(10, 0, 0, 77), i + 20);
+        payload = MakeClassPayload(&rig, 100, NET_PACKET_CLASS_CONTROL);
+        CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    }
+    rig.Fake.BeginStatus = OS_EOK;
+    rig.Now += 100;
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 7);
+    FinishSent(&rig, 5, OS_EOK);
+    FinishSent(&rig, 6, OS_EOK);
+    CHECK(rig.Fake.CompletedCookie[5] == 20 && rig.Fake.CompletedCookie[6] == 21);
+    FreeRig(&rig);
+}
+
 static void
 TestCommitAndVoid(void)
 {
@@ -2529,6 +2594,7 @@ main(void)
     TestReselectionAfterChanges();
     TestCapacityWait();
     TestTransmitRefusalChoosesAgain();
+    TestControlAndDataTakeTurns();
     TestCommitAndVoid();
     TestCharges();
     TestCompletionMaySubmit();

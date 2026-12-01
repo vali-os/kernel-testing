@@ -3,6 +3,8 @@
 #include "transport.h"
 #include "test_protocol.h"
 #include "protocol_buffers_test.h"
+#include "protocol_mappings_test.h"
+#include "protocol_jobs_test.h"
 #include <ctt_graphics_service_client.h>
 #include <ctt_graphics_v3d_service_client.h>
 #include <aio.h>
@@ -133,6 +135,26 @@ __TruncatedRequest(
     assert(backend->CreateCalls == calls);
 }
 
+/** Host allocation storage cannot be shared, so it reports no client views. */
+static void
+__ExportUnsupported(
+    _In_    gracht_server_t*                     server,
+    _In_    struct __Peer*                       peer,
+    _In_    const struct ctt_graphicssessionref* session,
+    _In_    const struct ctt_graphicsobjectref*  buffer)
+{
+    struct gracht_message_context call = { 0 };
+    struct sys_grant_token token;
+    uint64_t size;
+    oserr_t status;
+
+    assert(ctt_graphics_export_buffer_view(peer->Client, &call, session, buffer,
+        CTT_GRAPHICSVIEWACCESS_READ) == 0);
+    __Exchange(server, peer, &call);
+    assert(ctt_graphics_export_buffer_view_result(peer->Client, &call, &status, &token, &size) == 0);
+    assert(status == OS_ENOTSUPPORTED && token.export_id == 0 && token.secret0 == 0 && size == 0);
+}
+
 int
 main(void)
 {
@@ -174,7 +196,7 @@ main(void)
     __Exchange(server, &first, &call);
     assert(ctt_graphics_get_device_result(first.Client, &call, &status, &device) == 0);
     assert(status == OS_EOK && device.Backend == CTT_GRAPHICSBACKEND_TEST);
-    assert(device.ExtensionVersion == 0 && device.Features == GRAPHICS_FEATURE_BUFFERS);
+    assert(device.ExtensionVersion == 0 && device.Features == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS));
     assert(device.MaxSessions == 2 && device.MaxContextsPerSession == 2);
     assert(ctt_graphics_get_device(first.Client, &call, 1) == 0);
     __Exchange(server, &first, &call);
@@ -189,7 +211,12 @@ main(void)
     secondSession = __Open(server, &second);
     firstContext = __Create(server, &first, &firstSession, 1);
     secondContext = __Create(server, &second, &secondSession, 1);
+    __ExportUnsupported(server, &first, &firstSession, &firstContext);
     GraphicsTestProtocolBuffers(server, service, first.Client, first.Endpoint,
+        &firstSession, &firstContext, &secondSession, &backend);
+    GraphicsTestProtocolMappings(server, first.Client, first.Endpoint,
+        &firstSession, &secondSession, &backend);
+    GraphicsTestProtocolJobs(server, first.Client, first.Endpoint,
         &firstSession, &firstContext, &secondSession, &backend);
     __TruncatedRequest(server, &first, &backend);
     replacement = __Create(server, &first, &firstSession, 1);
@@ -229,7 +256,7 @@ main(void)
     // Drop a connection with a live context instead of sending close. This
     // exercises the actual Gracht disconnect callback and surviving-client path.
     __Disconnect(server, &first);
-    assert(backend.LiveContexts == 1);
+    assert(backend.LiveContexts == 1 && backend.Gpu.LiveMappings == 0);
     assert(ctt_graphics_query_context(second.Client, &call, &secondSession, &secondContext) == 0);
     __Exchange(server, &second, &call);
     assert(ctt_graphics_query_context_result(second.Client, &call, &status, &contextInfo) == 0);

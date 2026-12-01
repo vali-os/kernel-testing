@@ -405,6 +405,27 @@ InterruptResolve(
     return g_failResolve ? OS_EUNKNOWN : OS_EOK;
 }
 
+// Model of the InterruptValidateFixedLine architecture hook. The production
+// versions live in kernel/arch, and need that architecture's headers, so the
+// test copies their rules. GIC: classic SPIs 32..1019 and extended SPIs
+// 4096..5119 (AArch64). Refused: the x86 rule, which refuses every line with
+// OS_ENOTSUPPORTED.
+enum __TestFixedLineRule {
+    TestFixedLineRefused,
+    TestFixedLineGic
+};
+static enum __TestFixedLineRule g_fixedLineRule = TestFixedLineRefused;
+
+oserr_t
+InterruptValidateFixedLine(
+    int line)
+{
+    if (g_fixedLineRule == TestFixedLineGic) {
+        return (line >= 32 && line < 1020) || (line >= 4096 && line < 5120) ? OS_EOK : OS_EINVALPARAMS;
+    }
+    return OS_ENOTSUPPORTED;
+}
+
 uint32_t InterruptMessageVectorCount(void) { return g_messageVectors; }
 oserr_t InterruptMessageVector(uint32_t ordinal, InterruptDescriptor_t* descriptor,
     InterruptMessage_t* message)

@@ -14,11 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the SDHCI device tree slot (platform.c) with the BCM2711
- * controller variant and the real engine, with the fakes of
+ * Host test for the board hooks of a device tree host (platform.c) with the
+ * BCM2711 controller variant and the real engine, with the fakes of
  * sdhci_fake_host.inc. The firmware node comes through the real libddk
  * wrapper (DeviceFirmwareNodeRead) and the SD layer's decoder
- * (SDFirmwareDecode). This file answers the wrapper's device request with a
+ * (SDFirmwareDecode). The register ranges ("reg" and "reg-names") and the
+ * default for a missing "bus-width" are decoded by platform.c itself, and
+ * tested here. This file answers the wrapper's device request with a
  * node description built from the case's board values, and adds fakes of
  * the other libddk calls a platform host makes: DeviceSupplyManage,
  * DeviceSupplySetState, DeviceSupplySetVoltage and DeviceClockGetRate. Each
@@ -30,6 +32,9 @@
  * board, whose capability register reports an embedded slot. The signaling
  * cases also run it with a fixed 1.8 V "vqmmc", and one case sets up the
  * Compute Module 5 host (BCM2712 variant) with its host and config ranges.
+ * The HS200 cases check that the board allows HS200 only for
+ * "mmc-hs200-1_8v" without "no-1-8-v", that the "SD config" line says so,
+ * and that the engine lists HS200 only on the Compute Module 5 slot.
  */
 
 #include "sdhci_fake_host.inc"
@@ -41,8 +46,6 @@
 #include "sdhci/variants/bcm2711.h"
 #include "sdhci/variants/bcm2712.h"
 #include "sdhci/platform.h"
-
-#define EVENT_DESCRIPTOR 9
 
 // Register values read from a Raspberry Pi 4 EMMC2 host: a 100 MHz base
 // clock, ADMA2, high speed, 3.3 V and 1.8 V, eight data lines, 2048-byte
@@ -74,11 +77,31 @@ enum PlatformFail {
     PlatformFailVmmcOffFault
 };
 
-static SdhciController_t            g_controller;
-static SdhciPlatform_t              g_platform;
+static SDHCIController_t            g_controller;
+static SDHCIPlatform_t              g_platform;
 static PlatformDevice_t             g_platformDevice;
-// The board values of the case. The node description is built from them.
+// How the node of the case describes its register ranges.
+enum NodeRegisters {
+    // One range and no "reg-names": the host registers are the first range.
+    NodeRegistersOne,
+    // Two ranges named "cfg" and "host", so the host registers are range 1.
+    NodeRegistersCfgHost,
+    // The Compute Module 5 node: "host" at 0xfff000, then "cfg".
+    NodeRegistersHostCfg,
+    // One range named "cfg" only. No range holds the host registers.
+    NodeRegistersCfgOnly,
+    // Two ranges, but only one name.
+    NodeRegistersNameMissing,
+    // A "reg-names" entry without its terminating zero.
+    NodeRegistersMalformed,
+    // A "reg" of 12 bytes, which is not whole entries of 8 bytes.
+    NodeRegistersPartialEntry
+};
+
+// The board values of the case. The node description is built from them. A
+// BusWidth of zero leaves "bus-width" out of the node.
 static SDFirmwareConfiguration_t     g_configuration;
+static enum NodeRegisters           g_nodeRegisters;
 static enum PlatformFail            g_platformFail;
 static uint64_t                     g_clockRateHz;
 // The fake "vmmc" is always on: switching it off answers OS_ENOTSUPPORTED.
@@ -86,8 +109,8 @@ static bool                         g_vmmcAlwaysOn;
 // A fixed "vqmmc": any other voltage answers OS_ENOTSUPPORTED, as deviced's
 // fixed regulator does. Zero for a supply that gives every voltage.
 static uint32_t                     g_vqmmcFixedMicrovolts;
-// The variant SdhciPlatformSetup must choose for the case.
-static const SdhciVariant_t*        g_expectedVariant;
+// The variant SDHCIPlatformSetup must choose for the case.
+static const SDHCIVariant_t*        g_expectedVariant;
 
 // ---------------------------------------------------------------------------
 // libddk fakes
@@ -185,21 +208,47 @@ __BuildNode(void)
     } else {
         __NodeProperty("compatible", "brcm,bcm2711-emmc2", sizeof("brcm,bcm2711-emmc2"));
     }
-    if (g_configuration.ConfigRegister == 1) {
-        // The Compute Module 5 node: "host" at 0xfff000 (0x260 bytes), then
-        // "cfg" at 0xfff400 (0x200 bytes).
-        static const char cm5Names[] = "host\0cfg";
-        uint8_t reg[16] = { 0, 0xff, 0xf0, 0x00, 0, 0, 0x02, 0x60, 0, 0xff, 0xf4, 0x00, 0, 0, 0x02, 0x00 };
-        __NodeProperty("reg", reg, sizeof(reg));
-        __NodeProperty("reg-names", cm5Names, sizeof(cm5Names));
-    } else if (g_configuration.HostRegister == 1) {
-        uint8_t reg[16] = { 0x7e, 0x34, 0x00, 0x00, 0, 0, 1, 0, 0x7e, 0x34, 0x01, 0x00, 0, 0, 1, 0 };
-        __NodeProperty("reg", reg, sizeof(reg));
-        __NodeProperty("reg-names", hostNames, sizeof(hostNames));
-    } else {
-        __NodeCells("reg", 2, 0x7e340000U, 0x100);
+    switch (g_nodeRegisters) {
+        case NodeRegistersHostCfg: {
+            // The Compute Module 5 node: "host" at 0xfff000 (0x260 bytes),
+            // then "cfg" at 0xfff400 (0x200 bytes).
+            static const char cm5Names[] = "host\0cfg";
+            uint8_t reg[16] = { 0, 0xff, 0xf0, 0x00, 0, 0, 0x02, 0x60, 0, 0xff, 0xf4, 0x00, 0, 0, 0x02, 0x00 };
+            __NodeProperty("reg", reg, sizeof(reg));
+            __NodeProperty("reg-names", cm5Names, sizeof(cm5Names));
+            break;
+        }
+        case NodeRegistersCfgHost:
+        case NodeRegistersNameMissing: {
+            uint8_t reg[16] = { 0x7e, 0x34, 0x00, 0x00, 0, 0, 1, 0, 0x7e, 0x34, 0x01, 0x00, 0, 0, 1, 0 };
+            __NodeProperty("reg", reg, sizeof(reg));
+            if (g_nodeRegisters == NodeRegistersCfgHost) {
+                __NodeProperty("reg-names", hostNames, sizeof(hostNames));
+            } else {
+                __NodeProperty("reg-names", "host", sizeof("host"));
+            }
+            break;
+        }
+        case NodeRegistersCfgOnly:
+            __NodeCells("reg", 2, 0x7e340000U, 0x100);
+            __NodeProperty("reg-names", "cfg", sizeof("cfg"));
+            break;
+        case NodeRegistersMalformed:
+            __NodeCells("reg", 2, 0x7e340000U, 0x100);
+            __NodeProperty("reg-names", "host", strlen("host"));
+            break;
+        case NodeRegistersPartialEntry: {
+            uint8_t reg[12] = { 0x7e, 0x34, 0x00, 0x00, 0, 0, 1, 0, 0x7e, 0x34, 0x01, 0x00 };
+            __NodeProperty("reg", reg, sizeof(reg));
+            break;
+        }
+        default:
+            __NodeCells("reg", 2, 0x7e340000U, 0x100);
+            break;
     }
-    __NodeCells("bus-width", 1, g_configuration.BusWidth, 0);
+    if (g_configuration.BusWidth != 0) {
+        __NodeCells("bus-width", 1, g_configuration.BusWidth, 0);
+    }
     if (g_configuration.MaxFrequency != 0) {
         __NodeCells("max-frequency", 1, g_configuration.MaxFrequency, 0);
     }
@@ -211,6 +260,9 @@ __BuildNode(void)
     }
     if (g_configuration.Timings & SD_FIRMWARE_TIMING_MMC_DDR_3V3) {
         __NodeProperty("mmc-ddr-3_3v", NULL, 0);
+    }
+    if (g_configuration.Timings & SD_FIRMWARE_TIMING_MMC_HS200_1V8) {
+        __NodeProperty("mmc-hs200-1_8v", NULL, 0);
     }
     if ((g_configuration.Voltages & SD_FIRMWARE_SIGNAL_1V8) == 0) {
         __NodeProperty("no-1-8-v", NULL, 0);
@@ -416,8 +468,7 @@ __ConfigureBoard(
     g_configuration.Voltages = SD_FIRMWARE_SIGNAL_3V3 | SD_FIRMWARE_SIGNAL_1V8;
     g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_DDR_3V3;
     g_configuration.Supplies = SD_FIRMWARE_SUPPLY_VMMC | SD_FIRMWARE_SUPPLY_VQMMC;
-    g_configuration.HostRegister = 0;
-    g_configuration.ConfigRegister = SD_FIRMWARE_REGISTER_NONE;
+    g_nodeRegisters = NodeRegistersOne;
 
     g_platformFail = PlatformFailNone;
     g_clockRateHz = BOARD_BASE_CLOCK_HZ;
@@ -428,23 +479,24 @@ __ConfigureBoard(
     memset(&g_controller, 0, sizeof(g_controller));
 }
 
-// SdhciPlatformSetup, then SdhciControllerPrepare with its variant and
-// slot, as main.c runs them.
+// SDHCIPlatformSetup, then SDHCIWorkerInitialize and SDHCIControllerPrepare
+// with its variant and board hooks, as main.c runs them.
 static oserr_t
 __SetupPlatform(void)
 {
-    const SdhciVariant_t* variant = NULL;
-    const SdhciSlot_t*    slot = NULL;
+    const SDHCIVariant_t* variant = NULL;
+    const SDHCIBoard_t*   board = NULL;
     oserr_t               status;
 
-    status = SdhciPlatformSetup(&g_platform, &g_platformDevice.Base, &g_controller, &variant, &slot);
+    status = SDHCIPlatformSetup(&g_platform, &g_platformDevice.Base, &g_controller, &variant, &board);
     if (status != OS_EOK) {
-        assert(variant == NULL && slot == NULL);
+        assert(variant == NULL && board == NULL);
         return status;
     }
-    assert(variant == g_expectedVariant && slot == &g_sdhciPlatformSlot);
-    assert(g_controller.SlotContext == &g_platform);
-    return SdhciControllerPrepare(&g_controller, &g_platformDevice.Base, variant, slot);
+    assert(variant == g_expectedVariant && board == &g_sdhciPlatformBoard);
+    assert(g_controller.BoardContext == &g_platform);
+    SDHCIWorkerInitialize(&g_controller.Worker);
+    return SDHCIControllerPrepare(&g_controller, &g_platformDevice.Base, variant, board);
 }
 
 static uint32_t
@@ -505,18 +557,30 @@ __FindPowerWrite(
 
 static oserr_t
 __SetPower(
-    _In_ enum SdBusPower power)
+    _In_ enum SDBusPower power)
 {
-    SdBusSettings_t settings = { CLOCK_400K, SdBusWidth1, SdBusTimingDefault, power, SdBusDeviceSd };
+    SDBusSettings_t settings = {
+        .ClockHz = CLOCK_400K,
+        .Width = SDBusWidth1,
+        .Timing = SDBusTimingDefault,
+        .Power = power,
+        .Device = SDBusDeviceSd,
+        .Signal = SDBusSignal330
+    };
     uint32_t        clockHz = 0;
 
-    return SdhciControllerSetBus(&g_controller, &settings, &clockHz);
+    // The voltage the host lists, 3.3 V where it lists it, as the card
+    // layer chooses it.
+    if ((g_controller.Host.Limits.SignalVoltages & SD_HOST_SIGNAL_330) == 0) {
+        settings.Signal = SDBusSignal180;
+    }
+    return SDHCIBusSet(&g_controller, &settings, &clockHz);
 }
 
 static void
 __Destroy(void)
 {
-    assert(SdhciControllerDestroy(&g_controller) == OS_EOK);
+    assert(SDHCIControllerDestroy(&g_controller) == OS_EOK);
     assert(g_liveBuffers == 0 && g_liveContexts == 0);
     assert(!g_acquired && !g_prepared);
 }
@@ -561,14 +625,18 @@ __TestCallOrder(void)
     assert(prepare < resources && resources < acquire && acquire < clock);
     assert(g_events[clock].Offset == SDHCI_PLATFORM_INPUT_CLOCK);
     assert(__Count(EventClockRate, 0) == 1);
-    // DevicePrepare does not switch anything: no supply call before card
-    // setup asks for power.
-    assert(__Count(EventSupplyState, 0) == 0 && __Count(EventSupplyVoltage, 0) == 0);
+    // DevicePrepare does not switch anything, and no card supply is switched
+    // before card setup asks for power. The signaling voltage is chosen once,
+    // after DevicePrepare and the capabilities, so the engine can publish it.
+    assert(__Count(EventSupplyState, 0) == 0 && __Count(EventSupplyVoltage, 0) == 1);
+    voltage = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, 0);
+    assert(voltage > clock);
     assert(strstr(g_log, "SD config: memory slot, 4 lines, max none, removable, cd polling, wp host, "
-        "supplies vmmc vqmmc, host reg 0") != NULL);
+        "supplies vmmc vqmmc, host reg 0, hs200 no") != NULL);
 
-    // Interrupt setup selects firmware source 0 before the allocation.
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
+    // The start's interrupt setup selects firmware source 0 before the
+    // allocation, through the board hook.
+    assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
     assert(__Find(EventInterrupt, InterruptCallSelectSource, 0, 0) >= 0);
     {
         int select = -1;
@@ -585,12 +653,11 @@ __TestCallOrder(void)
         }
         assert(select >= 0 && select < allocate);
     }
-    assert(SdhciControllerStart(&g_controller) == OS_EOK);
 
     // Power on: 3.3 V on vqmmc, then vmmc on, then the power control
     // register (voltage select, then bus power).
     mark = g_eventCount;
-    assert(__SetPower(SdBusPowerOn) == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
     voltage = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, mark);
     vmmcOn = __FindSupply(EventSupplyState, SUPPLY_VMMC, 1, mark);
     busOn = __FindPowerWrite(true, mark);
@@ -598,7 +665,7 @@ __TestCallOrder(void)
 
     // Power off: bus power cleared first, then vmmc off.
     mark = g_eventCount;
-    assert(__SetPower(SdBusPowerOff) == OS_EOK);
+    assert(__SetPower(SDBusPowerOff) == OS_EOK);
     busOff = __FindPowerWrite(false, mark);
     vmmcOff = __FindSupply(EventSupplyState, SUPPLY_VMMC, 0, mark);
     assert(busOff >= 0 && busOff < vmmcOff);
@@ -631,23 +698,23 @@ __TestLeftAlone(void)
     // alone is not enough, other BRCMSTB hosts need other quirks.
     __ConfigureBoard(BOARD_CAPABILITIES);
     __SetCompatibles("brcm,sdhci-brcmstb", sizeof("brcm,sdhci-brcmstb"));
-    assert(SdhciPlatformFindVariant(&g_platformDevice.Base) == NULL);
+    assert(SDHCIPlatformFindVariant(&g_platformDevice.Base) == NULL);
     assert(__SetupPlatform() == OS_ENOTSUPPORTED);
     assert(g_eventCount == 0);
     assert(strstr(g_log, "no controller variant for platform device \"brcm,sdhci-brcmstb\"") != NULL);
 
     // The BCM2712 host matches by its first compatible.
     __SetCompatibles("brcm,bcm2712-sdhci\0brcm,sdhci-brcmstb", sizeof("brcm,bcm2712-sdhci\0brcm,sdhci-brcmstb"));
-    assert(SdhciPlatformFindVariant(&g_platformDevice.Base) == &g_sdhciBcm2712Variant);
+    assert(SDHCIPlatformFindVariant(&g_platformDevice.Base) == &g_sdhciBcm2712Variant);
 
     // A later compatible in the list still matches.
     __ConfigureBoard(BOARD_CAPABILITIES);
     __SetCompatibles("vendor,unknown\0brcm,bcm2711-emmc2", sizeof("vendor,unknown\0brcm,bcm2711-emmc2"));
-    assert(SdhciPlatformIsDevice(&g_platformDevice.Base));
-    assert(SdhciPlatformFindVariant(&g_platformDevice.Base) == &g_sdhciBcm2711Variant);
+    assert(SDHCIPlatformIsDevice(&g_platformDevice.Base));
+    assert(SDHCIPlatformFindVariant(&g_platformDevice.Base) == &g_sdhciBcm2711Variant);
 
     // A bus device is not a platform device.
-    assert(!SdhciPlatformIsDevice(&g_device.Base));
+    assert(!SDHCIPlatformIsDevice(&g_device.Base));
     printf("Platform hosts left alone passed\n");
 }
 
@@ -665,7 +732,7 @@ __TestSupplies(void)
     assert(__FindSupply(EventSupplyManage, SUPPLY_VMMC, ANY_VALUE, 0) >= 0);
     assert(strstr(g_log, "supplies vmmc, host reg 0") != NULL);
     mark = g_eventCount;
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOn) == OS_EOK);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOn) == OS_EOK);
     assert(__Count(EventSupplyVoltage, mark) == 0);
     assert(__FindSupply(EventSupplyState, SUPPLY_VMMC, 1, mark) >= 0);
     __Destroy();
@@ -676,8 +743,8 @@ __TestSupplies(void)
     assert(__SetupPlatform() == OS_EOK);
     assert(__Count(EventSupplyManage, 0) == 0);
     assert(strstr(g_log, "supplies none") != NULL);
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOn) == OS_EOK);
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOff) == OS_EOK);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOn) == OS_EOK);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOff) == OS_EOK);
     assert(__Count(EventSupplyState, 0) == 0 && __Count(EventSupplyVoltage, 0) == 0);
     __Destroy();
 
@@ -686,8 +753,8 @@ __TestSupplies(void)
     __ConfigureBoard(BOARD_CAPABILITIES);
     g_vmmcAlwaysOn = true;
     assert(__SetupPlatform() == OS_EOK);
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOff) == OS_EOK);
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOff) == OS_EOK);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOff) == OS_EOK);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOff) == OS_EOK);
     assert(__Count(EventSupplyState, 0) == 2);
     {
         const char* first = strstr(g_log, "cannot be switched off");
@@ -729,7 +796,7 @@ __TestFailures(void)
 
     // A host register position outside the resources.
     __ConfigureBoard(BOARD_CAPABILITIES);
-    g_configuration.HostRegister = 1;
+    g_nodeRegisters = NodeRegistersCfgHost;
     assert(__SetupPlatform() == OS_ENOENT);
     assert(__Count(EventAcquire, 0) == 0);
     assert(strstr(g_log, "host register range 1 is not among the 1 device resources") != NULL);
@@ -751,17 +818,28 @@ __TestFailures(void)
     assert(strstr(g_log, "reading the rate of input clock 0 failed") != NULL);
     __Destroy();
 
-    // The voltage selection fails with an error other than "cannot give
-    // that voltage": no 1.8 V attempt, vmmc stays off and power on fails.
+    // The voltage selection during controller setup fails with an error
+    // other than "cannot give that voltage": no 1.8 V attempt, vmmc is never
+    // switched and setup fails.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_platformFail = PlatformFailVoltage;
+    assert(__SetupPlatform() == OS_EDEVFAULT);
+    assert(__Count(EventSupplyState, 0) == 0 && __Count(EventSupplyVoltage, 0) == 1);
+    assert(__FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV, 0) < 0);
+    assert(strstr(g_log, "selecting 3300000 uV on vqmmc failed") != NULL);
+    assert(g_platform.Signal == SDHCIPlatformSignalNotChosen);
+    g_platformFail = PlatformFailNone;
+    __Destroy();
+
+    // The same failure at power on, after setup chose 3.3 V: vmmc stays off
+    // and power on fails. The choice is kept.
     __ConfigureBoard(BOARD_CAPABILITIES);
     assert(__SetupPlatform() == OS_EOK);
     g_platformFail = PlatformFailVoltage;
     mark = g_eventCount;
-    assert(__SetPower(SdBusPowerOn) == OS_EDEVFAULT);
+    assert(__SetPower(SDBusPowerOn) == OS_EDEVFAULT);
     assert(__Count(EventSupplyState, mark) == 0 && __Count(EventSupplyVoltage, mark) == 1);
-    assert(__FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV, mark) < 0);
-    assert(strstr(g_log, "selecting 3300000 uV on vqmmc failed") != NULL);
-    assert(g_platform.Signal == SdhciPlatformSignalNotChosen);
+    assert(g_platform.Signal == SDHCIPlatformSignal3V3);
     g_platformFail = PlatformFailNone;
     __Destroy();
 
@@ -769,31 +847,32 @@ __TestFailures(void)
     __ConfigureBoard(BOARD_CAPABILITIES);
     assert(__SetupPlatform() == OS_EOK);
     g_platformFail = PlatformFailVmmcOn;
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOn) == OS_ETIMEOUT);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOn) == OS_ETIMEOUT);
     assert(strstr(g_log, "switching vmmc on failed") != NULL);
     __Destroy();
 
-    // vmmc does not go off: power off fails with that error. Teardown only
-    // logs it, because DeviceStop releases the supply too.
+    // vmmc does not go off: power off fails with that error. Teardown goes
+    // on, because DeviceStop releases the supply too. The hook logs each
+    // failure once, and the engine adds no warning of its own.
     __ConfigureBoard(BOARD_CAPABILITIES);
     assert(__SetupPlatform() == OS_EOK);
-    assert(SdhciInterruptSetup(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
-    assert(SdhciControllerStart(&g_controller) == OS_EOK);
-    assert(__SetPower(SdBusPowerOn) == OS_EOK);
+    assert(SDHCIControllerStart(&g_controller, EVENT_DESCRIPTOR) == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
     g_platformFail = PlatformFailVmmcOff;
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOff) == OS_ENOTCONNECTED);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOff) == OS_ENOTCONNECTED);
     assert(strstr(g_log, "switching vmmc off failed") != NULL);
     mark = g_eventCount;
     __Destroy();
     assert(__Count(EventSupplyState, mark) == 1 && __Count(EventStop, mark) == 1);
-    assert(strstr(g_log, "switching the card supply off failed") != NULL);
+    assert(strstr(strstr(g_log, "switching vmmc off failed") + 1, "switching vmmc off failed") != NULL);
+    assert(strstr(g_log, "switching the card supply off failed") == NULL);
 
     // A device fault at power off fails the power cycle. It is not read as
     // an always-on vmmc.
     __ConfigureBoard(BOARD_CAPABILITIES);
     assert(__SetupPlatform() == OS_EOK);
     g_platformFail = PlatformFailVmmcOffFault;
-    assert(g_sdhciPlatformSlot.SetCardPower(&g_controller, SdBusPowerOff) == OS_EDEVFAULT);
+    assert(g_sdhciPlatformBoard.SetCardPower(&g_controller, SDBusPowerOff) == OS_EDEVFAULT);
     assert(strstr(g_log, "switching vmmc off failed") != NULL);
     assert(strstr(g_log, "cannot be switched off") == NULL && !g_platform.PowerCycleLogged);
     g_platformFail = PlatformFailNone;
@@ -816,9 +895,9 @@ __TestBoardValues(void)
     // "broken-cd" reaches the variant as a slot value.
     {
         uint32_t state;
-        assert(SdhciControllerGetCardState(&g_controller, &state) == OS_ENOTSUPPORTED);
+        assert(SDHCICardDetectGetState(&g_controller, &state) == OS_ENOTSUPPORTED);
     }
-    assert(g_controller.SlotValues.Flags == SDHCI_SLOT_BROKEN_CARD_DETECT);
+    assert(g_controller.BoardValues.Flags == SDHCI_BOARD_BROKEN_CARD_DETECT);
     __Destroy();
 
     // A non-removable slot (soldered eMMC) on a host whose slot type field
@@ -831,7 +910,7 @@ __TestBoardValues(void)
     assert(__SetupPlatform() == OS_EOK);
     assert((g_controller.Host.Limits.Flags & SD_HOST_FLAG_REMOVABLE) == 0);
     assert(strstr(g_log, "non-removable") != NULL);
-    assert(g_controller.SlotValues.Flags == (SDHCI_SLOT_CARD_DETECT | SDHCI_SLOT_WRITE_PROTECT));
+    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_WRITE_PROTECT));
     __Destroy();
 
     // Eight wired lines, and a maximum frequency below the base clock.
@@ -862,7 +941,62 @@ __TestBoardValues(void)
     assert(strstr(g_log, "bus-width 2 is not 1, 4 or 8") != NULL);
     assert(strstr(g_log, "decoding the SD configuration failed") != NULL);
     assert(__Count(EventPrepare, 0) == 0 && __Count(EventSupplyManage, 0) == 0);
+    __Destroy();
+
+    // A node without "bus-width": the SDHCI register interface wires four
+    // data lines, while the SD decoder leaves the width to the host.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.BusWidth = 0;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(g_platform.Configuration.BusWidth == SDHCI_PLATFORM_DEFAULT_BUS_WIDTH);
+    assert(g_controller.BoardValues.WiredBusWidth == SDBusWidth4);
+    assert(g_controller.Host.Limits.BusWidths == (SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4));
+    assert(strstr(g_log, "SD config: memory slot, 4 lines") != NULL);
+    __Destroy();
     printf("Platform board values passed\n");
+}
+
+static void
+__TestRegisterRanges(void)
+{
+    static const struct {
+        enum NodeRegisters Registers;
+        const char*        Log;
+    } refused[] = {
+        { NodeRegistersCfgOnly,      "reg-names is malformed or names no host range" },
+        { NodeRegistersNameMissing,  "1 reg-names for 2 ranges" },
+        { NodeRegistersMalformed,    "reg-names is malformed or names no host range" },
+        { NodeRegistersPartialEntry, "reg length 12 does not fit a stride of 8" }
+    };
+    uint32_t i;
+
+    // The ranges named "cfg" and "host": the host registers are the second
+    // range, and the config range the first.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_nodeRegisters = NodeRegistersCfgHost;
+    assert(__SetupPlatform() == OS_ENOENT);
+    assert(g_platform.HostRegister == 1 && g_platform.ConfigRegister == 0);
+    __Destroy();
+
+    // One range without names: the host registers, and no config range.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    assert(__SetupPlatform() == OS_EOK);
+    assert(g_platform.HostRegister == 0 && g_platform.ConfigRegister == SDHCI_PLATFORM_REGISTER_NONE);
+    __Destroy();
+
+    // Register ranges the firmware node does not describe as the binding
+    // asks are refused before anything is changed, as the SD decoder
+    // refused them before this moved here.
+    for (i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        __ConfigureBoard(BOARD_CAPABILITIES);
+        g_nodeRegisters = refused[i].Registers;
+        assert(__SetupPlatform() == OS_EINVALPARAMS);
+        assert(strstr(g_log, refused[i].Log) != NULL);
+        assert(strstr(g_log, "decoding the SD configuration failed") == NULL);
+        assert(__Count(EventPrepare, 0) == 0 && __Count(EventSupplyManage, 0) == 0);
+        __Destroy();
+    }
+    printf("Platform register ranges passed\n");
 }
 
 static void
@@ -922,8 +1056,8 @@ __LogCount(
 static void
 __PowerCycle(void)
 {
-    assert(__SetPower(SdBusPowerOff) == OS_EOK);
-    assert(__SetPower(SdBusPowerOn) == OS_EOK);
+    assert(__SetPower(SDBusPowerOff) == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
 }
 
 static void
@@ -932,20 +1066,26 @@ __TestSignalVoltage(void)
     uint32_t mark;
     int      ask33;
     int      ask18;
+    int      bit;
     int      vmmcOn;
     int      busOn;
 
-    // "vqmmc" gives 3.3 V (Raspberry Pi 4): one request per power on, as
+    // "vqmmc" gives 3.3 V (Raspberry Pi 4). Controller setup chooses it with
+    // one request and publishes 3.3 V. Every power on asks once more, as
     // before, and host control 2 never gets the 1.8 V bit.
     __ConfigureBoard(BOARD_CAPABILITIES);
+    assert(g_platform.Signal == SDHCIPlatformSignalNotChosen);
     assert(__SetupPlatform() == OS_EOK);
-    assert(g_platform.Signal == SdhciPlatformSignalNotChosen);
+    assert(__Count(EventSupplyVoltage, 0) == 1);
+    assert(__FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, 0) >= 0);
+    assert(__Count(EventSupplyState, 0) == 0);
+    assert(g_platform.Signal == SDHCIPlatformSignal3V3);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
     mark = g_eventCount;
-    assert(__SetPower(SdBusPowerOn) == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
     assert(__Count(EventSupplyVoltage, mark) == 1);
     assert(__FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, mark) >= 0);
-    assert(g_platform.Signal == SdhciPlatformSignal3V3);
-    assert(g_controller.Bus.SignalVoltage == SdhciSignalVoltage330);
+    assert(g_controller.Bus.Signal == SDBusSignal330);
     assert((__LoadRegister(SDHCI_HOST_CONTROL2, 2) & SDHCI_HOST_CONTROL2_1V8_ENABLE) == 0);
     mark = g_eventCount;
     __PowerCycle();
@@ -954,23 +1094,35 @@ __TestSignalVoltage(void)
     assert(__LogCount("the slot signals at 3.3 V") == 1);
     __Destroy();
 
-    // A fixed 1.8 V "vqmmc" (Compute Module 5): 3.3 V is refused, 1.8 V is
-    // selected, then the 1.8 V bit, then vmmc, then bus power.
+    // A fixed 1.8 V "vqmmc" (Compute Module 5). Controller setup asks for
+    // 3.3 V, which is refused, then selects 1.8 V and publishes only 1.8 V.
+    // The card supply stays off, and host control 2 keeps the value of the
+    // reset until power on.
     __ConfigureBoard(BOARD_CAPABILITIES);
     g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_1V8_UV;
     assert(__SetupPlatform() == OS_EOK);
+    ask33 = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, 0);
+    ask18 = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV, 0);
+    assert(ask33 >= 0 && ask18 > ask33);
+    assert(__Count(EventSupplyState, 0) == 0);
+    assert(g_platform.Signal == SDHCIPlatformSignal1V8);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
+    assert(g_controller.Bus.Signal == SDBusSignal330);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
+    assert(strstr(g_log, "vqmmc cannot give 3.3 V, the slot signals at 1.8 V") != NULL);
+
+    // Power on selects 1.8 V again, then the 1.8 V bit, then vmmc, then bus
+    // power.
     mark = g_eventCount;
-    assert(__SetPower(SdBusPowerOn) == OS_EOK);
-    ask33 = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, mark);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
+    assert(__Count(EventSupplyVoltage, mark) == 1);
     ask18 = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV, mark);
+    bit = __Find(EventWrite, SDHCI_AUTO_CMD_STATUS, ANY_VALUE, (uint32_t)ask18);
     vmmcOn = __FindSupply(EventSupplyState, SUPPLY_VMMC, 1, mark);
     busOn = __FindPowerWrite(true, mark);
-    assert(ask33 >= 0 && ask18 > ask33 && vmmcOn > ask18 && busOn > vmmcOn);
-    assert(__Find(EventWrite, SDHCI_AUTO_CMD_STATUS, ANY_VALUE, (uint32_t)ask18) < vmmcOn);
+    assert(ask18 >= 0 && bit > ask18 && vmmcOn > bit && busOn > vmmcOn);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
-    assert(g_platform.Signal == SdhciPlatformSignal1V8);
-    assert(g_controller.Bus.SignalVoltage == SdhciSignalVoltage180);
-    assert(strstr(g_log, "vqmmc cannot give 3.3 V, the slot signals at 1.8 V") != NULL);
+    assert(g_controller.Bus.Signal == SDBusSignal180);
 
     // The choice is kept: the next power on asks for 1.8 V only, and a full
     // reset puts the bit back.
@@ -979,37 +1131,42 @@ __TestSignalVoltage(void)
     assert(__Count(EventSupplyVoltage, mark) == 1);
     assert(__FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV, mark) >= 0);
     assert(__LogCount("the slot signals at 1.8 V") == 1);
-    assert(SdhciControllerReset(&g_controller) == OS_EOK);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
     __Destroy();
 
-    // The board rules out 1.8 V ("no-1-8-v"): power on fails, vmmc stays off.
+    // The board rules out 1.8 V ("no-1-8-v"): controller setup fails, and
+    // vmmc is never switched.
     __ConfigureBoard(BOARD_CAPABILITIES);
     g_configuration.Voltages = SD_FIRMWARE_SIGNAL_3V3;
     g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_1V8_UV;
-    assert(__SetupPlatform() == OS_EOK);
-    mark = g_eventCount;
-    assert(__SetPower(SdBusPowerOn) == OS_ENOTSUPPORTED);
-    assert(__Count(EventSupplyVoltage, mark) == 1 && __Count(EventSupplyState, mark) == 0);
+    assert(__SetupPlatform() == OS_ENOTSUPPORTED);
+    assert(__Count(EventSupplyVoltage, 0) == 1 && __Count(EventSupplyState, 0) == 0);
     assert(strstr(g_log, "vqmmc cannot give 3.3 V and the board rules out 1.8 V") != NULL);
-    assert(g_platform.Signal == SdhciPlatformSignalNotChosen);
+    assert(g_platform.Signal == SDHCIPlatformSignalNotChosen);
     __Destroy();
+    assert(__Count(EventSupplyState, 0) == 0);
 
     // No "vqmmc": 3.3 V, nothing is asked, and the bit stays clear.
     __ConfigureBoard(BOARD_CAPABILITIES);
     g_configuration.Supplies = SD_FIRMWARE_SUPPLY_VMMC;
     assert(__SetupPlatform() == OS_EOK);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
     __PowerCycle();
     assert(__Count(EventSupplyVoltage, 0) == 0);
-    assert(g_platform.Signal == SdhciPlatformSignal3V3);
+    assert(g_platform.Signal == SDHCIPlatformSignal3V3);
     assert((__LoadRegister(SDHCI_HOST_CONTROL2, 2) & SDHCI_HOST_CONTROL2_1V8_ENABLE) == 0);
     __Destroy();
     printf("Platform signaling voltage passed\n");
 }
 
+// Capabilities 1 of the Compute Module 5 host, as its log of 2026-11-27
+// reads it: SDR50, SDR104 and DDR50.
+#define CM5_CAPABILITIES1 0x8000A527U
+
 // The Compute Module 5 slot as deviced describes it with the bundled tree:
 // the BCM2712 host with "host" and "cfg" ranges, eight lines, "broken-cd",
-// a fixed 200 MHz clock and a fixed 1.8 V "vqmmc".
+// "mmc-hs200-1_8v", a fixed 200 MHz clock and a fixed 1.8 V "vqmmc".
 static void
 __ConfigureComputeModule5(void)
 {
@@ -1019,6 +1176,8 @@ __ConfigureComputeModule5(void)
     // regulator, and its lines still signal at 1.8 V.
     __ConfigureBoard(SDHCI_CAPS_ADMA2 | SDHCI_CAPS_HIGH_SPEED | SDHCI_CAPS_VOLTAGE_330 |
         SDHCI_CAPS_8BIT | (200U << SDHCI_CAPS_BASE_CLOCK_SHIFT));
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, CM5_CAPABILITIES1);
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS200_1V8;
     __AddBar(0, 0x260, true);
     __AddBar(1, 0x200, true);
     g_configWindowId = BAR_ID_BASE + 1;
@@ -1030,7 +1189,7 @@ __ConfigureComputeModule5(void)
     g_platformDevice.Registers[1].Base = 0x1000fff400ULL;
     g_platformDevice.Registers[1].Length = 0x200;
     g_configuration.BusWidth = 8;
-    g_configuration.ConfigRegister = 1;
+    g_nodeRegisters = NodeRegistersHostCfg;
     g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_1V8_UV;
     g_clockRateHz = CLOCK_200M;
     g_expectedVariant = &g_sdhciBcm2712Variant;
@@ -1049,8 +1208,17 @@ __TestComputeModule5(void)
     assert(g_controller.Host.Limits.BusWidths == (SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4 | SD_HOST_BUS_WIDTH_8));
     assert(strstr(g_log, "differ") == NULL);
 
+    // "mmc-hs200-1_8v" allows HS200, and with SDR104 and the slot at 1.8 V
+    // the engine lists it. The variant selects its delay line clock for it.
+    assert(strstr(g_log, "SD config: memory slot, 8 lines, max none, removable, cd polling, wp host, "
+        "supplies vmmc vqmmc, host reg 0, hs200 yes") != NULL);
+    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200));
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE);
+
     // Card power on signals at 1.8 V, and the pins start in SD mode.
-    assert(__SetPower(SdBusPowerOn) == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
     assert(__LoadConfig(SDHCI_BCM2712_CFG_PIN_SEL) == SDHCI_BCM2712_CFG_PIN_SEL_SD);
     __Destroy();
@@ -1059,12 +1227,53 @@ __TestComputeModule5(void)
     // A node without "reg-names" names no "cfg" range: setup fails before
     // the first register read.
     __ConfigureComputeModule5();
-    g_configuration.ConfigRegister = SD_FIRMWARE_REGISTER_NONE;
+    g_nodeRegisters = NodeRegistersOne;
     assert(__SetupPlatform() == OS_ENOENT);
     assert(strstr(g_log, "the firmware node names no \"cfg\" register range") != NULL);
     assert(__Count(EventRead, 0) == 0 && !g_configAcquired);
     __Destroy();
     printf("Platform Compute Module 5 passed\n");
+}
+
+static void
+__TestHs200(void)
+{
+    // The Compute Module 5 node without "mmc-hs200-1_8v": the board does not
+    // allow HS200, although the host lists SDR104 and the slot signals at
+    // 1.8 V. The delay line clock is left alone.
+    __ConfigureComputeModule5();
+    g_configuration.Timings = 0;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 no") != NULL);
+    assert(g_controller.BoardValues.Flags == SDHCI_BOARD_BROKEN_CARD_DETECT);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) == 0);
+    assert(strstr(g_log, "no MMC HS200, the platform board does not allow it") != NULL);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == 0);
+    __Destroy();
+
+    // "mmc-hs200-1_8v" next to "no-1-8-v" on a Raspberry Pi 4 slot, whose
+    // "vqmmc" gives 3.3 V: the lines may not run at 1.8 V, so the board does
+    // not allow HS200.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS200_1V8;
+    g_configuration.Voltages = SD_FIRMWARE_SIGNAL_3V3;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 no") != NULL);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0);
+    __Destroy();
+
+    // The same slot without "no-1-8-v": the board allows HS200 and says so,
+    // and the engine still leaves it out, because this host does not list
+    // SDR104 and the slot signals at 3.3 V.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS200_1V8;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 yes") != NULL);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_MMC_HS200) != 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) == 0);
+    assert(strstr(g_log, "no MMC HS200, the host does not list SDR104") != NULL);
+    __Destroy();
+    printf("Platform HS200 passed\n");
 }
 
 static void
@@ -1093,9 +1302,11 @@ main(void)
     __TestSupplies();
     __TestFailures();
     __TestBoardValues();
+    __TestRegisterRanges();
     __TestBaseClock();
     __TestSignalVoltage();
     __TestComputeModule5();
+    __TestHs200();
     __TestRejectedHost();
     printf("SDHCI platform tests passed\n");
     return 0;

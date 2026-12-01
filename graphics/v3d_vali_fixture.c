@@ -1,0 +1,662 @@
+/** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+#include "v3d_vali_fixture.h"
+#include "shm_host.h"
+#include "test_protocol.h"
+#include "transport.h"
+#include <ctt_graphics_service_client.h>
+#include <ctt_graphics_test_service_client.h>
+#include <drm-uapi/v3d_drm.h>
+#include <v3d_vali.h>
+#include <graphics/shm_storage.h>
+#include <aio.h>
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+// Progress calls a single call may wait for before the test is stopped.
+// The loop waits up to 1 ms for server events between progress calls.
+#define __MAX_WAIT_STEPS 20000U
+// Added to GPU addresses for V3DTestAddressAbove4GiB.
+#define __HIGH_ADDRESS_OFFSET (UINT64_C(1) << 32)
+// Device ticks V3DTestSettle allows before it gives up.
+#define __MAX_SETTLE_TICKS 4096U
+
+struct V3DTestFixture g_v3dTest;
+
+/**
+ * Context callbacks of the fixture's core. They count live contexts in the
+ * backend, as the test backend's own callbacks do. The fixture creates its
+ * own core because it wraps the GPU memory callbacks below.
+ */
+static oserr_t
+__CreateContext(
+    _In_    void*    device,
+    _In_    uint32_t flags,
+    _Out_   void**   contextOut)
+{
+    struct GraphicsTestBackend* backend = device;
+    uint32_t* context;
+
+    backend->CreateCalls++;
+    context = malloc(sizeof(*context));
+    if (context == NULL) {
+        return OS_EOOM;
+    }
+    *context = flags;
+    backend->LiveContexts++;
+    *contextOut = context;
+    return OS_EOK;
+}
+
+static oserr_t
+__DestroyContext(
+    _In_    void* device,
+    _InOut_ void* context)
+{
+    struct GraphicsTestBackend* backend = device;
+
+    backend->DestroyCalls++;
+    free(context);
+    backend->LiveContexts--;
+    return OS_EOK;
+}
+
+static const struct GraphicsContextOps g_contexts = {
+    .Create = __CreateContext,
+    .Destroy = __DestroyContext
+};
+
+/** The test GPU allocator, with the address changed as AddressFault says. */
+static oserr_t
+__Bind(
+    _In_    void*     device,
+    _InOut_ void*     storage,
+    _In_    uint64_t  length,
+    _Out_   uint64_t* addressOut,
+    _Out_   void**    mappingOut)
+{
+    oserr_t status;
+
+    status = g_graphicsTestMemory.Bind(device, storage, length, addressOut, mappingOut);
+    if (status != OS_EOK) {
+        return status;
+    }
+    // The allocator keeps the real range, so Unbind frees it as usual.
+    if (g_v3dTest.AddressFault == V3DTestAddressAbove4GiB) {
+        *addressOut += __HIGH_ADDRESS_OFFSET;
+    } else if (g_v3dTest.AddressFault == V3DTestAddressZero) {
+        *addressOut = 0;
+    }
+    return OS_EOK;
+}
+
+static oserr_t
+__Unbind(
+    _In_    void* device,
+    _InOut_ void* storage,
+    _InOut_ void* mapping)
+{
+    return g_graphicsTestMemory.Unbind(device, storage, mapping);
+}
+
+static const struct GraphicsMemoryOps g_memory = {
+    .Bind = __Bind,
+    .Unbind = __Unbind
+};
+
+/** The SHM storage table without client view callbacks. */
+static struct GraphicsStorageOps g_storageWithoutViews;
+
+static oserr_t
+__CreateService(
+    _In_    enum V3DTestServiceKind kind)
+{
+    struct GraphicsDeviceInfo info = {
+        .DeviceId = 1,
+        .DeviceGeneration = 1,
+        .Backend = GraphicsBackendTest,
+        .MaxSessions = 2,
+        .MaxContextsPerSession = 2,
+        .Resources = {
+            .MaxBuffers = V3D_TEST_MAX_BUFFERS,
+            .MaxJobs = 8,
+            .MaxBufferBytes = V3D_TEST_MAX_BUFFER_BYTES,
+            .MaxSessionBytes = V3D_TEST_MAX_BUFFERS * V3D_TEST_MAX_BUFFER_BYTES,
+            .MaxJobAccesses = 4,
+            .MaxJobDependencies = 2
+        }
+    };
+    struct GraphicsBackend operations = {
+        .Contexts = &g_contexts,
+        .Device = &g_v3dTest.Backend,
+        .Storage = GraphicsShmStorageOperations(),
+        .Jobs = &g_graphicsTestJobs,
+        .Memory = &g_memory
+    };
+
+    if (kind == V3DTestServiceNoMappings) {
+        operations.Memory = NULL;
+    } else if (kind == V3DTestServiceNoClientViews) {
+        g_storageWithoutViews = *GraphicsShmStorageOperations();
+        g_storageWithoutViews.ClientViews = NULL;
+        operations.Storage = &g_storageWithoutViews;
+    }
+    g_v3dTest.Backend.Storage = operations.Storage;
+    return GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
+}
+
+/*
+ * The test executables link with --wrap for the two generated reply functions
+ * below, so these run between the service and the wire. They write the
+ * wrong answers that ReplyFault asks for.
+ */
+int
+__real_ctt_graphics_create_mapping_response(
+    _In_    struct gracht_message*          message,
+    _In_    oserr_t                         status,
+    _In_    struct ctt_graphicsobjectref*   mapping,
+    _In_    struct ctt_graphicsmappinginfo* info);
+
+int
+__wrap_ctt_graphics_create_mapping_response(
+    _In_    struct gracht_message*          message,
+    _In_    oserr_t                         status,
+    _In_    struct ctt_graphicsobjectref*   mapping,
+    _In_    struct ctt_graphicsmappinginfo* info)
+{
+    struct ctt_graphicsmappinginfo reply = *info;
+
+    if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyShortMapping) {
+        reply.Length--;
+    }
+    return __real_ctt_graphics_create_mapping_response(message, status, mapping, &reply);
+}
+
+int
+__real_ctt_graphics_export_buffer_view_response(
+    _In_    struct gracht_message*  message,
+    _In_    oserr_t                 status,
+    _In_    struct sys_grant_token* token,
+    _In_    uint64_t                size);
+
+int
+__wrap_ctt_graphics_export_buffer_view_response(
+    _In_    struct gracht_message*  message,
+    _In_    oserr_t                 status,
+    _In_    struct sys_grant_token* token,
+    _In_    uint64_t                size)
+{
+    struct sys_grant_token reply = *token;
+
+    if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyWrongViewSize) {
+        size++;
+    } else if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyShortView) {
+        // data1 carries the length of an SHM token range (GrantTokenData_t).
+        reply.data1 = (uint32_t)size - 1;
+    }
+    return __real_ctt_graphics_export_buffer_view_response(message, status, &reply, size);
+}
+
+uint64_t
+V3DTestNow(void)
+{
+    struct timespec now;
+
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+/** Handle the server events that arrive within timeoutMs, as the service group. */
+static void
+__PumpServer(
+    _In_    int timeoutMs)
+{
+    gracht_aio_event_t events[8];
+    uuid_t previous;
+    int count;
+    int i;
+
+    previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    count = epoll_wait(gracht_server_get_aio_handle(g_v3dTest.Server), events, 8, timeoutMs);
+    assert(count >= 0 || errno == EINTR);
+    for (i = 0; i < count; i++) {
+        assert(gracht_server_handle_event(g_v3dTest.Server, events[i].data.fd, events[i].events) == 0);
+    }
+    GraphicsShmHostSwitchGroup(previous);
+}
+
+/** One progress call of the service at the current host time, as the service group. */
+static void
+__Progress(void)
+{
+    uuid_t previous;
+
+    previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    g_v3dTest.Backend.Now = V3DTestNow();
+    if (g_v3dTest.Mode == V3DTestDeviceRunning) {
+        assert(GraphicsTestProtocolAdvance(1) == OS_EOK);
+    } else {
+        assert(GraphicsProtocolProgress(g_v3dTest.Server, g_v3dTest.Backend.Now) == OS_EOK);
+    }
+    g_v3dTest.ProgressSteps++;
+    GraphicsShmHostSwitchGroup(previous);
+}
+
+/**
+ * Run the server until the reply of a call is in. Without a reply after the
+ * requests were handled, one progress call follows, and so on.
+ * @return The final message status.
+ */
+static int
+__Exchange(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context)
+{
+    uint32_t step;
+    int status;
+
+    for (step = 0; step < __MAX_WAIT_STEPS; step++) {
+        __PumpServer(step == 0 ? 0 : 1);
+        while (gracht_client_wait_message(client, NULL, 0) == 0) {
+        }
+        status = gracht_client_get_status(client, context);
+        if (status != GRACHT_MESSAGE_INPROGRESS) {
+            return status;
+        }
+        __Progress();
+    }
+    fprintf(stderr, "v3d vali fixture: a call waited for more than %u progress calls\n", step);
+    abort();
+}
+
+static int
+__TransportPrepare(
+    _In_    void*                   data,
+    _InOut_ union v3d_vali_message* message)
+{
+    (void)data;
+    (void)message;
+    g_v3dTest.Calls++;
+    if (g_v3dTest.FailPrepares > 0) {
+        g_v3dTest.FailPrepares--;
+        errno = ECONNRESET;
+        return -1;
+    }
+    return 0;
+}
+
+static int
+__TransportAwait(
+    _In_    void*                          data,
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context)
+{
+    (void)data;
+    if (g_v3dTest.IncompleteReplies > 0) {
+        // Report success without running the server. The reply is missing.
+        g_v3dTest.IncompleteReplies--;
+        return 0;
+    }
+    if (__Exchange(client, context) != GRACHT_MESSAGE_COMPLETED) {
+        errno = EIO;
+        return -1;
+    }
+    if (g_v3dTest.SkipReplies > 0) {
+        g_v3dTest.SkipReplies--;
+        return 0;
+    }
+    if (g_v3dTest.LoseReplies > 0) {
+        // The service carried the call out. Drop its reply as a lost one.
+        g_v3dTest.LoseReplies--;
+        assert(gracht_client_abandon(client, context) == 0);
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static void
+__TransportClose(
+    _In_    void* data)
+{
+    struct V3DTestDevice* device = data;
+    uint32_t disconnects = g_v3dTest.Disconnects;
+    uint32_t i;
+
+    gracht_client_shutdown(device->Client);
+    device->Client = NULL;
+    device->State = V3DTestConnectionClosed;
+    g_v3dTest.TransportsClosed++;
+
+    // Run the server until it has seen the disconnect and cleaned up.
+    for (i = 0; i < 1000 && g_v3dTest.Disconnects == disconnects; i++) {
+        __PumpServer(10);
+    }
+    assert(g_v3dTest.Disconnects != disconnects);
+}
+
+static const struct v3d_vali_transport_ops g_transport = {
+    .prepare = __TransportPrepare,
+    .await = __TransportAwait,
+    .close = __TransportClose
+};
+
+static void
+__Connected(
+    _In_    gracht_conn_t endpoint)
+{
+    g_v3dTest.Accepted = endpoint;
+}
+
+static void
+__Disconnected(
+    _In_    gracht_conn_t endpoint)
+{
+    GraphicsProtocolDisconnected(endpoint);
+    g_v3dTest.Disconnects++;
+}
+
+void
+V3DTestStart(
+    _In_    const char* name)
+{
+    V3DTestStartService(name, V3DTestServiceFull);
+}
+
+void
+V3DTestStartService(
+    _In_    const char*             name,
+    _In_    enum V3DTestServiceKind kind)
+{
+    // Each start listens on a new name. A stopped server keeps its old one.
+    static uint32_t starts;
+
+    memset(&g_v3dTest, 0, sizeof(g_v3dTest));
+    GraphicsShmHostReset();
+    starts++;
+    snprintf(g_v3dTest.Name, sizeof(g_v3dTest.Name), "vali-v3d-%s-%ld-%u",
+        name, (long)getpid(), starts);
+    assert(__CreateService(kind) == OS_EOK);
+    g_v3dTest.Server = GraphicsHostListen(g_v3dTest.Name, __Connected, __Disconnected, &g_v3dTest.Listener);
+    assert(GraphicsProtocolAttach(g_v3dTest.Server, g_v3dTest.Service, GraphicsHostAuthenticate) == OS_EOK);
+    assert(GraphicsTestProtocolAttach(g_v3dTest.Server, &g_v3dTest.Backend, g_v3dTest.Service) == OS_EOK);
+    GraphicsShmHostSwitchGroup((uuid_t)getpid());
+}
+
+void
+V3DTestStop(void)
+{
+    GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    GraphicsTestProtocolDetach(g_v3dTest.Server);
+    assert(GraphicsProtocolDetach(g_v3dTest.Server) == OS_EOK);
+    gracht_server_request_shutdown(g_v3dTest.Server);
+    (void)gracht_server_handle_event(g_v3dTest.Server, g_v3dTest.Listener, 0);
+    assert(GraphicsServiceDestroy(g_v3dTest.Service) == OS_EOK);
+
+    // The layer let go of everything: attachments, views, storage, mappings.
+    assert(g_graphicsShmHost.LiveTokenAttachments == 0);
+    assert(g_graphicsShmHost.LiveExports == 0);
+    assert(g_graphicsShmHost.LiveBuffers == 0 && g_graphicsShmHost.LiveStorage == 0);
+    assert(g_v3dTest.Backend.Gpu.LiveMappings == 0);
+    assert(g_v3dTest.Backend.LiveContexts == 0);
+    assert(g_v3dTest.Backend.Execution.LiveJobs == 0);
+    GraphicsShmHostReset();
+}
+
+int
+V3DTestOpen(
+    _Out_   struct V3DTestDevice* device)
+{
+    struct v3d_vali_transport transport;
+    uint32_t i;
+
+    memset(device, 0, sizeof(*device));
+    device->Fd = -1;
+    device->Client = GraphicsHostConnect(g_v3dTest.Name);
+    g_v3dTest.Accepted = 0;
+    for (i = 0; i < 1000 && g_v3dTest.Accepted == 0; i++) {
+        __PumpServer(10);
+    }
+    assert(g_v3dTest.Accepted != 0);
+    device->Endpoint = g_v3dTest.Accepted;
+    device->State = V3DTestConnectionOpen;
+
+    transport.client = device->Client;
+    transport.ops = &g_transport;
+    transport.data = device;
+    device->Fd = v3d_vali_device_open_transport(&transport);
+    if (device->Fd >= 0) {
+        assert(v3d_vali_device_references(device->Fd, &device->Session, &device->Context) == 0);
+    }
+    return device->Fd;
+}
+
+void
+V3DTestOpenOrAbort(
+    _Out_   struct V3DTestDevice* device)
+{
+    assert(V3DTestOpen(device) >= 0);
+}
+
+void
+V3DTestClose(
+    _InOut_ struct V3DTestDevice* device)
+{
+    assert(v3d_vali_device_close(device->Fd) == 0);
+    assert(device->State == V3DTestConnectionClosed);
+}
+
+void
+V3DTestSettle(void)
+{
+    uint32_t i;
+
+    // Ticks and progress run without a client, as the module's timer does.
+    for (i = 0; i < __MAX_SETTLE_TICKS && g_v3dTest.Backend.Execution.LiveJobs > 0; i++) {
+        uuid_t previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+
+        // Progress reports OS_EBUSY while a closing session drains its jobs,
+        // which is what this loop waits for. LiveJobs is the check.
+        g_v3dTest.Backend.Now = V3DTestNow();
+        (void)GraphicsTestProtocolAdvance(1);
+        GraphicsShmHostSwitchGroup(previous);
+        __PumpServer(0);
+    }
+    assert(g_v3dTest.Backend.Execution.LiveJobs == 0);
+}
+
+void
+V3DTestResetCounts(void)
+{
+    g_v3dTest.Calls = 0;
+    g_v3dTest.ProgressSteps = 0;
+}
+
+/** Run a test call of the fixture itself through the server. */
+static void
+__TestExchange(
+    _InOut_ struct V3DTestDevice*          device,
+    _In_    struct gracht_message_context* context)
+{
+    assert(__Exchange(device->Client, context) == GRACHT_MESSAGE_COMPLETED);
+}
+
+struct ctt_graphicsobjectref
+V3DTestFill(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle,
+    _In_    uint32_t              size,
+    _In_    uint8_t               value,
+    _In_    uint32_t              delay)
+{
+    struct gracht_message_context call = { 0 };
+    struct ctt_graphicsobjectref none = { 0 };
+    struct ctt_graphicsobjectref buffer;
+    struct ctt_graphicsobjectref mapping;
+    struct ctt_graphicsobjectref completion;
+    oserr_t status;
+
+    assert(v3d_vali_buffer_references(device->Fd, handle, &buffer, &mapping) == 0);
+    device->LastJobId++;
+    assert(ctt_graphics_test_fill(device->Client, &call, &device->Session, device->LastJobId,
+        &device->Context, &buffer, 0, size, value, delay, &none) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_test_fill_result(device->Client, &call, &status, &completion) == 0);
+    assert(status == OS_EOK);
+    return completion;
+}
+
+oserr_t
+V3DTestRead(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle,
+    _In_    uint32_t              length,
+    _Out_   uint8_t*              bytesOut)
+{
+    struct gracht_message_context call = { 0 };
+    struct ctt_graphicsobjectref buffer;
+    struct ctt_graphicsobjectref mapping;
+    uint32_t count = length;
+    oserr_t status;
+
+    assert(v3d_vali_buffer_references(device->Fd, handle, &buffer, &mapping) == 0);
+    assert(ctt_graphics_test_read(device->Client, &call, &device->Session, &buffer, 0, length) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_test_read_result(device->Client, &call, &status, bytesOut, &count) == 0);
+    assert(status != OS_EOK || count == length);
+    return status;
+}
+
+oserr_t
+V3DTestPoll(
+    _InOut_ struct V3DTestDevice*               device,
+    _In_    const struct ctt_graphicsobjectref* completion)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t status;
+    oserr_t result;
+
+    assert(ctt_graphics_poll_completion(device->Client, &call, &device->Session, completion) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_poll_completion_result(device->Client, &call, &status, &result) == 0);
+    return status;
+}
+
+void
+V3DTestReleaseCompletion(
+    _InOut_ struct V3DTestDevice*               device,
+    _In_    const struct ctt_graphicsobjectref* completion)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t status;
+
+    assert(ctt_graphics_release_completion(device->Client, &call, &device->Session, completion) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_release_completion_result(device->Client, &call, &status) == 0);
+    assert(status == OS_EOK);
+}
+
+void
+V3DTestReleaseBehindLayer(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle)
+{
+    struct gracht_message_context call = { 0 };
+    struct ctt_graphicsobjectref buffer;
+    struct ctt_graphicsobjectref mapping;
+    oserr_t status;
+
+    assert(v3d_vali_buffer_references(device->Fd, handle, &buffer, &mapping) == 0);
+    assert(ctt_graphics_release_mapping(device->Client, &call, &device->Session, &mapping) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_release_mapping_result(device->Client, &call, &status) == 0);
+    assert(status == OS_EOK);
+    assert(ctt_graphics_release_buffer(device->Client, &call, &device->Session, &buffer) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_release_buffer_result(device->Client, &call, &status) == 0);
+    assert(status == OS_EOK);
+}
+
+uint64_t
+V3DTestQueryAddress(
+    _InOut_ struct V3DTestDevice* device,
+    _In_    uint32_t              handle)
+{
+    struct gracht_message_context call = { 0 };
+    struct ctt_graphicsobjectref buffer;
+    struct ctt_graphicsobjectref mapping;
+    struct ctt_graphicsmappinginfo info;
+    oserr_t status;
+
+    assert(v3d_vali_buffer_references(device->Fd, handle, &buffer, &mapping) == 0);
+    assert(ctt_graphics_query_mapping(device->Client, &call, &device->Session, &mapping) == 0);
+    __TestExchange(device, &call);
+    assert(ctt_graphics_query_mapping_result(device->Client, &call, &status, &info) == 0);
+    assert(status == OS_EOK);
+    return info.Address;
+}
+
+uint32_t
+V3DTestCreateBuffer(
+    _In_    int       fd,
+    _In_    uint32_t  size,
+    _Out_   uint32_t* offsetOut)
+{
+    struct drm_v3d_create_bo create = { .size = size };
+
+    assert(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_CREATE_BO, &create) == 0);
+    assert(create.handle != 0 && create.offset != 0);
+    if (offsetOut != NULL) {
+        *offsetOut = create.offset;
+    }
+    return create.handle;
+}
+
+void
+V3DTestCloseBuffer(
+    _In_    int      fd,
+    _In_    uint32_t handle)
+{
+    struct drm_gem_close close = { .handle = handle };
+
+    assert(v3d_vali_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close) == 0);
+}
+
+uint8_t*
+V3DTestMap(
+    _In_    int      fd,
+    _In_    uint32_t handle,
+    _In_    uint32_t size)
+{
+    struct drm_v3d_mmap_bo map = { .handle = handle };
+    uint8_t* bytes;
+
+    assert(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &map) == 0);
+    bytes = v3d_vali_mmap(fd, map.offset, size);
+    assert(bytes != NULL);
+    return bytes;
+}
+
+uint32_t
+V3DTestJobSyncobj(
+    _InOut_ struct V3DTestDevice*         device,
+    _In_    uint32_t                      buffer,
+    _In_    uint32_t                      size,
+    _In_    uint32_t                      delay,
+    _Out_   struct ctt_graphicsobjectref* completionOut)
+{
+    struct ctt_graphicsobjectref completion;
+    uint32_t syncobj;
+
+    completion = V3DTestFill(device, buffer, size, 0x11, delay);
+    assert(v3d_vali_syncobj_create(device->Fd, 0, &syncobj) == 0);
+    assert(v3d_vali_syncobj_set_completion(device->Fd, syncobj, &completion) == 0);
+    if (completionOut != NULL) {
+        *completionOut = completion;
+    }
+    return syncobj;
+}

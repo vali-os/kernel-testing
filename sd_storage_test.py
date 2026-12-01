@@ -9,25 +9,26 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SD_DIRECTORY = ROOT / "modules/storage/sd"
-SOURCES = ("sequence.c", "registers.c", "sectors.c", "storage.c")
-HEADERS = ("sectors.h", "storage.h")
-# Protocols whose generated headers storage.c includes, directly or through
-# the DDK storage helper.
+SOURCES = ("sequence.c", "sd_registers.c", "sectors.c", "storage.c", "storage_identity.c", "storage_registration.c")
+HEADERS = ("sectors.h", "storage.h", "storage_private.h")
+# Protocols whose generated headers the adapter files include, directly or
+# through the DDK storage helper.
 PROTOCOLS = ("process", "storage", "contracts/storage")
 
 # Each mutation must make an assertion in sd_storage_test.c fail. The whole sd
 # directory is copied and the named file is changed in the copy.
 MUTATIONS = (
     ("send a failed write a second time", "sectors.c",
-     "    return SdStepFail(oserr);\n}\n\n/////////////////////////////////////////////////////////////////////////////\n"
+     "    return SDVerdictFail(oserr);\n}\n\n/////////////////////////////////////////////////////////////////////////////\n"
      "// Programming check after a write.",
-     "    if (io->Direction == SdDataWrite && io->ProgramWaitedUs++ == 0) {\n"
-     "        return SdStepGoTo(__StepData, 0);\n    }\n"
-     "    return SdStepFail(oserr);\n}\n\n/////////////////////////////////////////////////////////////////////////////\n"
+     "    if (io->Direction == SDDataWrite && io->ProgramWaitedUs++ == 0) {\n"
+     "        return SDVerdictGoTo(__StepData, 0);\n    }\n"
+     "    return SDVerdictFail(oserr);\n}\n\n/////////////////////////////////////////////////////////////////////////////\n"
      "// Programming check after a write."),
     ("answer before DMAUnmap", "storage.c",
-     "    if (request->Mapping != NULL) {\n        oserr = DMAUnmap(&request->Mapping);",
-     "    __Answer(adapter, request);\n    if (request->Mapping != NULL) {\n        oserr = DMAUnmap(&request->Mapping);"),
+     "    if (request->ChunkStage == __ChunkStageMapped) {\n        oserr = DMAUnmap(&request->Mapping);",
+     "    __Answer(adapter, request);\n    if (request->ChunkStage == __ChunkStageMapped) {\n"
+     "        oserr = DMAUnmap(&request->Mapping);"),
     ("sector number used on a byte addressed card", "sectors.c",
      "*addressOut = (uint32_t)(firstSector * SD_SECTOR_SIZE);",
      "*addressOut = (uint32_t)firstSector;"),
@@ -41,24 +42,27 @@ MUTATIONS = (
      "DMAEndTransfer(request->Mapping, (size_t)request->ChunkConfirmed * SD_STORAGE_SECTOR_SIZE);",
      "DMAEndTransfer(request->Mapping, (size_t)request->ChunkSectors * SD_STORAGE_SECTOR_SIZE);"),
     ("explicit CMD12 on a host that requires Auto CMD12", "sectors.c",
-     "        return SdStopAutoCmd12;",
-     "        return SdStopCmd12;"),
+     "        return SDStopAutoCmd12;",
+     "        return SDStopCmd12;"),
+    ("queue place kept by a request that was turned away", "storage.c",
+     "    free(request);\n    __FreeQueueSpot(adapter);\n    __TransferEnd(adapter, message, status);\n",
+     "    free(request);\n    __TransferEnd(adapter, message, status);\n"),
     ("repeat DMAEndTransfer after it succeeded", "storage.c",
-     "        request->TransferActive = false;\n",
-     ""),
+     "        request->ChunkStage = __ChunkStageMapped;\n        request->SectorsDone += request->ChunkConfirmed;\n",
+     "        request->SectorsDone += request->ChunkConfirmed;\n"),
     ("retry a read without the CMD13 check", "sectors.c",
-     "return SdStepGoTo(__StepReadStatus, 0);",
-     "return SdStepGoTo(__StepData, 0);"),
+     "return SDVerdictGoTo(__StepReadStatus, 0);",
+     "return SDVerdictGoTo(__StepData, 0);"),
     ("SD card error mask for an eMMC data command", "sectors.c",
-     "    request->CardErrorMask = SdCardR1ErrorMask(io->Card);\n    request->CommandTimeoutUs = __COMMAND_TIMEOUT_US;\n"
+     "    request->CardErrorMask = SDCardR1ErrorMask(io->Card);\n    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;\n"
      "    request->DataTimeoutUs",
-     "    request->CardErrorMask = SD_R1_ERROR_MASK;\n    request->CommandTimeoutUs = __COMMAND_TIMEOUT_US;\n"
+     "    request->CardErrorMask = SD_R1_ERROR_MASK;\n    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;\n"
      "    request->DataTimeoutUs"),
-    ("SD card error mask for the eMMC CMD13 after a write", "sectors.c",
-     "    request->ResponseType = SdResponseR1;\n    request->CardErrorMask = SdCardR1ErrorMask(io->Card);\n"
-     "    request->CommandTimeoutUs = __COMMAND_TIMEOUT_US;\n}",
-     "    request->ResponseType = SdResponseR1;\n    request->CardErrorMask = SD_R1_ERROR_MASK;\n"
-     "    request->CommandTimeoutUs = __COMMAND_TIMEOUT_US;\n}"),
+    ("SD card error mask for the eMMC CMD13 after a write", "card.h",
+     "    request->ResponseType = SDResponseR1;\n    request->CardErrorMask = SDCardR1ErrorMask(card);\n"
+     "    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;\n}",
+     "    request->ResponseType = SDResponseR1;\n    request->CardErrorMask = SD_R1_ERROR_MASK;\n"
+     "    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;\n}"),
     ("eMMC limits with the SD multiplier", "sectors.c",
      "    accessUs = typicalUs * __MMC_ACCESS_TIME_MULTIPLIER;",
      "    accessUs = typicalUs * __ACCESS_TIME_MULTIPLIER;"),
@@ -66,31 +70,48 @@ MUTATIONS = (
      "        accessUs <<= factor;",
      "        accessUs <<= 0U * factor;"),
     ("no high capacity floor for a sector addressed eMMC device", "sectors.c",
-     "    if (card->Addressing == SdCardAddressingSectors && accessUs < floorUs) {",
+     "    if (card->Addressing == SDCardAddressingSectors && accessUs < floorUs) {",
      "    if (false && accessUs < floorUs) {"),
     ("high capacity floor for a byte addressed eMMC device", "sectors.c",
-     "    if (card->Addressing == SdCardAddressingSectors && accessUs < floorUs) {",
+     "    if (card->Addressing == SDCardAddressingSectors && accessUs < floorUs) {",
      "    if (accessUs < floorUs) {"),
     ("eMMC timed as an SD card", "sectors.c",
-     "    if (card->Kind == SdCardKindMmc) {\n        return __MmcBlockAccessUs(card, direction);",
-     "    if (card->Kind == SdCardKindMmc && false) {\n        return __MmcBlockAccessUs(card, direction);"),
-    ("eMMC model named as an SD card", "storage.c",
+     "    if (card->Kind == SDCardKindMmc) {\n        return __MmcBlockAccessUs(card, direction);",
+     "    if (card->Kind == SDCardKindMmc && false) {\n        return __MmcBlockAccessUs(card, direction);"),
+    ("eMMC model named as an SD card", "storage_identity.c",
      "snprintf(model, size, \"eMMC %s\", product);",
      "snprintf(model, size, \"SD card %s\", product);"),
-    ("eMMC serial from the SD CID", "storage.c",
-     "    if (card->Kind == SdCardKindMmc) {\n        return SDStorageFormatMmcSerial(",
-     "    if (card->Kind == SdCardKindMmc && false) {\n        return SDStorageFormatMmcSerial("),
-    ("eMMC product name cut at five characters", "storage.c",
-     "    __CopyCidText(identity->ProductName, sizeof(identity->ProductName) - 1U, true, product, sizeof(product));\n"
-     "    if (appendGeneration) {\n        written = snprintf(serial, size, \"M%02X",
-     "    __CopyCidText(identity->ProductName, sizeof(identity->ProductName) - 2U, true, product, sizeof(product));\n"
-     "    if (appendGeneration) {\n        written = snprintf(serial, size, \"M%02X"),
-    ("removable flag sent for every host", "storage.c",
+    ("eMMC serial from the SD CID", "storage_identity.c",
+     "    if (card->Kind == SDCardKindMmc) {\n        prefix = \"M\";",
+     "    if (card->Kind == SDCardKindMmc && false) {\n        prefix = \"M\";"),
+    ("eMMC product name cut at five characters", "storage_identity.c",
+     "__CopyCidText(card->MMCRegisters.Cid.ProductName, sizeof(card->MMCRegisters.Cid.ProductName) - 1U, true,",
+     "__CopyCidText(card->MMCRegisters.Cid.ProductName, sizeof(card->MMCRegisters.Cid.ProductName) - 2U, true,"),
+    ("removable flag sent for every host", "storage_registration.c",
      "    if ((adapter->Host->Limits.Flags & SD_HOST_FLAG_REMOVABLE) != 0) {",
      "    if (true) {"),
-    ("removable flag never sent", "storage.c",
+    ("removable flag never sent", "storage_registration.c",
      "        flags = SYS_STORAGE_FLAGS_REMOVABLE;",
      "        flags = 0;"),
+    ("queued requests that fail at once end in nested calls", "storage.c",
+     "    if (adapter->StartLoop == SDStorageStartLoopRunning) {\n        return;\n    }\n",
+     ""),
+    ("a request without an adapter is not answered", "storage.c",
+     "        sent = ctt_storage_transfer_response(message, OS_EINVALPARAMS, 0);",
+     "        sent = 0;"),
+    ("a chunk without stop proof released like a cancelled one", "storage.c",
+     "    if (SDSectorIoNoStopProof(io)) {\n        __HoldChunk(adapter, request);",
+     "    if ((void)io, status == OS_EINPROGRESS) {\n        __HoldChunk(adapter, request);"),
+    ("sector refusals without their cause", "sectors.c",
+     "        ERROR(\"%s: refused a sector operation, the card is not ready (state %u, clock %u Hz)\",\n"
+     "              SDCardLogName(card), (unsigned int)card->State, card->ClockHz);\n",
+     ""),
+    ("a second card with the same CID keeps the plain serial", "storage_identity.c",
+     "\"%s%02X-%s-%08X-G%u\"",
+     "\"%s%02X-%s-%08X-X%u\""),
+    ("the storage device ID suffix uses the media generation", "storage_identity.c",
+     "        suffixNumber = (uint32_t)adapter->Descriptor.DeviceID;",
+     "        suffixNumber = adapter->MediaGeneration;"),
 )
 
 
