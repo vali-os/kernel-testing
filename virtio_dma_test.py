@@ -46,11 +46,85 @@ with tempfile.TemporaryDirectory(prefix='virtio-dma-') as directory:
             'merged interrupt event read an empty counter': source.replace(
                 '} else if (raised > 0) {', '} else if (raised >= 0) {'),
         }
+        flush_check = ('    if (!(device->Features & VIRTIO_BLK_F_FLUSH)) {\n'
+                       '        ctt_storage_flush_response(message, OS_EOK);')
+        assert source.count(flush_check) == 1
+        mutations['flush sent to a write-through device'] = source.replace(
+            flush_check, '    if (false) {\n        ctt_storage_flush_response(message, OS_EOK);')
         mutant = Path(directory) / 'main-mutant.c'
         for name, body in mutations.items():
             mutant.write_text(body)
             subprocess.run(command + ['-I' + str(ROOT / 'modules/virtio/blk'),
                            f'-DVIRTIO_BLK_MAIN_SOURCE="{mutant}"'], check=True)
+            if subprocess.run([directory+'/test']).returncode == 0:
+                raise RuntimeError('Undetected regression: ' + name)
+            print('Rejected mutation: ' + name, flush=True)
+
+        device_source = (ROOT / 'modules/virtio/blk/device.c').read_text()
+        flush_feature = '    VIRTIO_BLK_F_FLUSH | VIRTIO_F_RING_EVENT_IDX | VIRTIO_F_RING_RESET)'
+        assert device_source.count(flush_feature) == 1
+        mutant = Path(directory) / 'device-mutant.c'
+        mutant.write_text(device_source.replace(
+            flush_feature, '    VIRTIO_F_RING_EVENT_IDX | VIRTIO_F_RING_RESET)'))
+        subprocess.run(command + ['-I' + str(ROOT / 'modules/virtio/blk'),
+                       f'-DVIRTIO_BLK_DEVICE_SOURCE="{mutant}"'], check=True)
+        if subprocess.run([directory+'/test']).returncode == 0:
+            raise RuntimeError('Undetected regression: flush feature not negotiated')
+        print('Rejected mutation: flush feature not negotiated', flush=True)
+
+        for name, before, after in (
+            ('a failed recovery unregisters the disk as a stopping driver',
+             '    VirtioPciSetFailed(&device->Transport);\n'
+             '    __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);',
+             '    VirtioPciSetFailed(&device->Transport);\n'
+             '    __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);'),
+            ('a device that reports FAILED unregisters its disk as a stopping driver',
+             '    if (status & VIRTIO_STATUS_FAILED) {\n'
+             '        __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);',
+             '    if (status & VIRTIO_STATUS_FAILED) {\n'
+             '        __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);'),
+            ('the teardown unregisters a working disk as gone',
+             '    __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);',
+             '    __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);'),
+            ('the reason is not sent to filed',
+             '        device->Descriptor.DeviceID,\n        reason\n    );',
+             '        device->Descriptor.DeviceID,\n        ((void)reason, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE)\n    );'),
+        ):
+            assert device_source.count(before) == 1, name
+            mutant.write_text(device_source.replace(before, after))
+            subprocess.run(command + ['-I' + str(ROOT / 'modules/virtio/blk'),
+                           f'-DVIRTIO_BLK_DEVICE_SOURCE="{mutant}"'], check=True)
+            if subprocess.run([directory+'/test'], capture_output=True).returncode == 0:
+                raise RuntimeError('Undetected regression: ' + name)
+            print('Rejected mutation: ' + name, flush=True)
+
+        request_source = (ROOT / 'modules/virtio/blk/request.c').read_text()
+        request_mutations = (
+            ('flush answered as a transfer',
+             '                ctt_storage_flush_response(&request->DeferredMessage[0], request->Result);',
+             '                ctt_storage_transfer_response(&request->DeferredMessage[0], request->Result, 0);'),
+            ('flush chain sent as a write',
+             '    header->Type = VIRTIO_BLK_T_FLUSH;',
+             '    header->Type = VIRTIO_BLK_T_OUT;'),
+            ('flush status byte readable by the device',
+             '    buffers[1].Flags = VIRTIO_SPLIT_DESC_F_WRITE;\n\n    *buffersOut = buffers;',
+             '    buffers[1].Flags = 0;\n\n    *buffersOut = buffers;'),
+            ('waiting requests not cleaned up before a flush',
+             '    oserr = VirtioBlkRetryRequests(device);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n'
+             '    oserr = __AllocateRequest(device, message, VirtioBlkRequestFlush, &request);',
+             '    oserr = __AllocateRequest(device, message, VirtioBlkRequestFlush, &request);'),
+            ('flush response not deferred',
+             '    gracht_server_defer_message(message, &request->DeferredMessage[0]);\n'
+             '    request->Deferred = true;\n\n    oserr = __SubmitIteration(request);',
+             '    gracht_server_defer_message(message, &request->DeferredMessage[0]);\n\n'
+             '    oserr = __SubmitIteration(request);'),
+        )
+        mutant = Path(directory) / 'request-mutant.c'
+        for name, before, after in request_mutations:
+            assert request_source.count(before) == 1, name
+            mutant.write_text(request_source.replace(before, after))
+            subprocess.run(command + ['-I' + str(ROOT / 'modules/virtio/blk'),
+                           f'-DVIRTIO_BLK_REQUEST_SOURCE="{mutant}"'], check=True)
             if subprocess.run([directory+'/test']).returncode == 0:
                 raise RuntimeError('Undetected regression: ' + name)
             print('Rejected mutation: ' + name, flush=True)

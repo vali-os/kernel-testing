@@ -486,6 +486,11 @@ __TestInitialize(
     return OS_EOK;
 }
 
+// The driver instances destroyed with a normal unmount (flags 0) and with
+// CTT_FS_DESTROY_FLAGS_STORAGE_GONE. No other flags are ever sent.
+static int g_destroysFlushed;
+static int g_destroysGone;
+
 static oserr_t
 __TestDestroy(
     _In_ struct VFSInterface* interface,
@@ -493,6 +498,12 @@ __TestDestroy(
     _In_ unsigned int         unmountFlags)
 {
     assert(instanceData != NULL);
+    assert(unmountFlags == 0 || unmountFlags == CTT_FS_DESTROY_FLAGS_STORAGE_GONE);
+    if (unmountFlags == CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {
+        g_destroysGone++;
+    } else {
+        g_destroysFlushed++;
+    }
     free(instanceData);
     g_instancesDestroyed++;
     return OS_EOK;
@@ -607,13 +618,16 @@ __Register(
     assert(g_registerResults == resultsBefore + 1);
 }
 
+// The reason __Unregister sends. The tests of the reasons change it.
+static enum sys_storage_unregister_reason g_unregisterReason = SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING;
+
 static void
 __Unregister(
     _In_ uuid_t deviceID)
 {
     int resultsBefore = g_unregisterResults;
 
-    sys_storage_unregister_invocation(NULL, 1, deviceID, 0);
+    sys_storage_unregister_invocation(NULL, 1, deviceID, g_unregisterReason);
     assert(g_unregisterResults == resultsBefore + 1);
 }
 
@@ -826,6 +840,51 @@ __TestRegistrationFailures(void)
     puts("filed storage lifecycle: stat, mount and parse failures passed");
 }
 
+// The reason of the unregister decides how the filesystems are destroyed: a
+// disk that is gone gets CTT_FS_DESTROY_FLAGS_STORAGE_GONE, a driver that
+// stops gets the normal unmount. A deferred unregister keeps its reason
+// until registration tears the disk down.
+static void
+__TestUnregisterReasons(void)
+{
+    g_destroysFlushed = 0;
+    g_destroysGone = 0;
+
+    g_unregisterReason = SYS_STORAGE_UNREGISTER_REASON_DISK_GONE;
+    __Register(9);
+    __CheckRegistered(9);
+    __Unregister(9);
+    __CheckNothingLeft();
+    assert(g_destroysGone == TEST_PARTITIONS && g_destroysFlushed == 0);
+
+    g_unregisterReason = SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING;
+    __Register(9);
+    __Unregister(9);
+    __CheckNothingLeft();
+    assert(g_destroysGone == TEST_PARTITIONS && g_destroysFlushed == TEST_PARTITIONS);
+
+    // Deferred during the parse, after the first partition was mounted. The
+    // parse goes on, and the teardown at its end destroys every partition.
+    g_unregisterReason = SYS_STORAGE_UNREGISTER_REASON_DISK_GONE;
+    g_hookDevice = 9;
+    g_hookRan = false;
+    g_parseHook = __UnregisterHook;
+    __Register(9);
+    assert(g_hookRan && __FindDisk(9) == NULL);
+    __CheckNothingLeft();
+    assert(g_destroysGone == 2 * TEST_PARTITIONS && g_destroysFlushed == TEST_PARTITIONS);
+
+    g_unregisterReason = SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING;
+    g_hookRan = false;
+    g_parseHook = __UnregisterHook;
+    __Register(9);
+    assert(g_hookRan && __FindDisk(9) == NULL);
+    __CheckNothingLeft();
+    assert(g_destroysGone == 2 * TEST_PARTITIONS && g_destroysFlushed == 2 * TEST_PARTITIONS);
+    assert(g_errors == 0 && g_unknownDeviceWarnings == 0);
+    puts("filed storage lifecycle: destroy flags from the unregister reason, also when deferred passed");
+}
+
 int
 main(void)
 {
@@ -838,5 +897,6 @@ main(void)
     __TestUnregisterDuringMount();
     __TestUnregisterDuringParse();
     __TestRegistrationFailures();
+    __TestUnregisterReasons();
     return 0;
 }

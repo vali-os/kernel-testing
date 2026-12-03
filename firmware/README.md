@@ -495,15 +495,18 @@ the `DeviceResources` ioctl layout requires providers and drivers to be rebuilt
 together. Peripheral activation does not program DWC3 registers or disable shared
 bus mastering when one child stops.
 
-The xHCI driver's DWC3 integration accepts only the supported RP1 C0 parent and
-host-only DWC3 identity. It owns the PHY, host-mode and AXI settings and supplies a
+The xHCI driver's DWC3 integration accepts only an RP1 parent (PCI `1de4:0001`)
+and host-only DWC3 identity. It does not check the PCI revision, which reads 0
+on a Compute Module 5. deviced binds RP1 children only after the SYSINFO chip
+ID has shown a C0 part. It owns the PHY, host-mode and AXI settings and supplies a
 bounded xHCI register window. Other DWC3 integrations require their own supported
 configuration before this driver will touch their registers.
 
 `device_resource_test.inc` checks full resource ranges, parent metadata, generic
 activation and resource-destruction retries. `rp1_provider_test.inc` checks that
 publication preserves firmware identity. `../dwc3_test.c` exercises unsupported
-parents and IP, partial preparation, readback failures and restoration retries.
+parents and IP, any PCI revision, partial preparation, readback failures and
+restoration retries.
 `../usb_controller_cleanup_test.c` checks that wrapper restoration happens after
 xHCI, interrupt and DMA shutdown and before provider stop, including failed setup
 and later stop/unmap retries. It also bounds legacy capabilities to the xHCI

@@ -69,6 +69,21 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-storage-lifecycle-') as dire
              '            fileSystem->MountScope,\n            fileSystem->MountHandle\n        );',
              '            fileSystem->VFS,\n            fileSystem->MountHandle\n        );',
              'unmount in the filesystem\'s own VFS instead of the mount scope'),
+            (storage, 'FILED_STORAGE_SOURCE',
+             '            *flags = CTT_FS_DESTROY_FLAGS_STORAGE_GONE;', '            *flags = 0;',
+             'a disk that is gone is flushed at the unmount'),
+            (storage, 'FILED_STORAGE_SOURCE',
+             '        case SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING:\n            *flags = 0;',
+             '        case SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING:\n'
+             '            *flags = CTT_FS_DESTROY_FLAGS_STORAGE_GONE;',
+             'a disk whose driver stops is not flushed at the unmount'),
+            (storage, 'FILED_STORAGE_SOURCE',
+             '        fsStorage->UnregisterFlags = destroyFlags;', '        fsStorage->UnregisterFlags = 0;',
+             'a deferred unregister loses its reason'),
+            (storage, 'FILED_STORAGE_SOURCE',
+             '        oserr = VFSFileSystemDisconnectInterface(fileSystem, flags);',
+             '        oserr = VFSFileSystemDisconnectInterface(fileSystem, 0);',
+             'the destroy flags do not reach the filesystem'),
         ):
             source = ROOT / path
             text = source.read_text()

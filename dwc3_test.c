@@ -11,6 +11,17 @@ static unsigned int g_writes;
 static unsigned int g_failWrite;
 static int g_badReadback;
 
+// Dwc3Prepare logs why it refuses a device. The test checks the result only.
+void
+OSSysLogWrite(
+    _In_ enum OSSysLogLevel level,
+    _In_ const char*        format,
+    ...)
+{
+    (void)level;
+    (void)format;
+}
+
 size_t
 DeviceIoRead(
     _In_ DeviceIo_t* io,
@@ -47,7 +58,8 @@ __Initialize(
 {
     memset(resources, 0, sizeof(*resources));
     resources->Count = 1;
-    resources->ParentPci = (struct DeviceParentPciIdentity) { 0x1de4, 1, 2 };
+    // RP1 C0 on a Compute Module 5 reports PCI revision 0.
+    resources->ParentPci = (struct DeviceParentPciIdentity) { 0x1de4, 1, 0 };
     resources->Registers[0].Type = DeviceIoMemoryBased;
     resources->Registers[0].Access.Memory.VirtualBase = (uintptr_t)g_registers;
     resources->Registers[0].Access.Memory.Length = sizeof(g_registers);
@@ -100,7 +112,8 @@ __TestUnsupported(void)
                 resources.ParentPci.ProductId = 2;
                 break;
             case 2:
-                resources.ParentPci.Revision = 3;
+                resources.ParentPci.VendorId = 0x1de4;
+                resources.ParentPci.ProductId = 0;
                 break;
             case 3:
                 resources.Count = 2;
@@ -153,6 +166,24 @@ __TestHostAndRelease(void)
     CHECK(Dwc3Release(&integration) == OS_EOK && g_writes == writes);
 }
 
+// The PCI revision does not tell the RP1 revision, so any value is taken.
+static void
+__TestAnyRevision(void)
+{
+    static const uint8_t revisions[] = { 0, 2, 7 };
+    struct DeviceResources resources;
+    struct DWC3State integration;
+    size_t length;
+
+    for (unsigned int i = 0; i < sizeof(revisions); i++) {
+        __Initialize(&resources);
+        memset(&integration, 0, sizeof(integration));
+        resources.ParentPci.Revision = revisions[i];
+        CHECK(Dwc3Prepare(&integration, &resources, &resources.Registers[0], &length) == OS_EOK);
+        CHECK(Dwc3Release(&integration) == OS_EOK);
+    }
+}
+
 static void
 __TestPartialPreparation(void)
 {
@@ -200,6 +231,7 @@ main(void)
     __TestIdentity();
     __TestUnsupported();
     __TestHostAndRelease();
+    __TestAnyRevision();
     __TestPartialPreparation();
     puts("DWC3: identity, integration scope, host setup, partial writes and cleanup retries passed");
     return 0;

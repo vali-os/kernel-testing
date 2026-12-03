@@ -29,6 +29,10 @@
 //   free the buckets after it. A failed record write must leave the file as
 //   it was. A failed free loses the buckets but must never put them on the
 //   free list while a record still uses them.
+// - Flush. The record of a file changes in memory with each write that grows
+//   it, and is written at close. A flush must write it first, and then flush
+//   the storage, so the new size and the first bucket are stored with the
+//   data.
 #define MFS_ENTRIES_TEST_OWN_MAIN
 #include "mfs_entries_test.c"
 
@@ -860,6 +864,59 @@ __TestRemoveOrder(void)
     __Unmount();
 }
 
+// FsFlush writes the changed record before the storage flush, and only once.
+static void
+__TestFlush(void)
+{
+    MFSEntry_t*   entry;
+    FileRecord_t* record;
+    int           writes;
+
+    __Format();
+    g_errors = 0;
+    entry = __CreateEntry(&g_mfs.RootEntry, "flushed", 0);
+    __WriteHere(entry, 0x21, 300);
+    record = __RecordOnDisk(entry);
+    assert(record->StartBucket == MFS_ENDOFCHAIN && record->Size == 0);
+    assert(entry->ActionOnClose == MFS_ACTION_UPDATE);
+
+    // The record goes out, then the storage is flushed.
+    writes = g_writes;
+    assert(FsFlush(&g_mfs, entry) == OS_EOK);
+    assert(g_writes == writes + 1 && g_flushes == 1 && g_writesAtFlush == g_writes);
+    assert(record->StartBucket == entry->StartBucket && record->Size == 300);
+    assert(entry->ActionOnClose == MFS_ACTION_NONE);
+    assert(g_mfs.Lock.references == 0);
+
+    // Nothing changed since: only the storage is flushed.
+    writes = g_writes;
+    assert(FsFlush(&g_mfs, entry) == OS_EOK);
+    assert(g_writes == writes && g_flushes == 2);
+
+    // A failed record write is returned, the storage is not flushed, and the
+    // record is still written at close.
+    __WriteHere(entry, 0x22, 100);
+    assert(entry->ActionOnClose == MFS_ACTION_UPDATE);
+    g_failWriteAtSector = MFS_GETSECTOR(&g_mfs, entry->DirectoryBucket);
+    assert(FsFlush(&g_mfs, entry) == OS_ENOENT);
+    assert(g_flushes == 2 && entry->ActionOnClose == MFS_ACTION_UPDATE && record->Size == 300);
+    assert(g_errors > 0 && g_mfs.Lock.references == 0);
+
+    // A failed storage flush is returned after the record was written.
+    g_errors = 0;
+    g_flushResult = OS_EDEVFAULT;
+    assert(FsFlush(&g_mfs, entry) == OS_EDEVFAULT);
+    assert(g_flushes == 3 && record->Size == 400 && entry->ActionOnClose == MFS_ACTION_NONE);
+    assert(g_errors == 1);
+    g_flushResult = OS_EOK;
+    g_errors = 0;
+
+    assert(FsFlush(NULL, entry) == OS_EINVALPARAMS && FsFlush(&g_mfs, NULL) == OS_EINVALPARAMS);
+    assert(FsClose(&g_mfs, entry) == OS_EOK);
+    assert(g_errors == 0);
+    __Unmount();
+}
+
 // mfs_runs_test.c includes this file for its helpers, and brings its own
 // cases and main.
 #ifndef MFS_DATA_TEST_OWN_MAIN
@@ -873,6 +930,7 @@ static const struct {
     { "past-end", __TestWritePastEnd },
     { "old-data", __TestOldData },
     { "remove-order", __TestRemoveOrder },
+    { "flush", __TestFlush },
 };
 
 // Runs every case, or only the one named on the command line.
@@ -888,7 +946,8 @@ main(
         g_cases[i].Run();
         printf("MFS data: %s passed\n", g_cases[i].Name);
     }
-    puts("MFS data: create and write, directory buckets, truncate, write past the end, old data and remove order passed");
+    puts("MFS data: create and write, directory buckets, truncate, write past the end, old data, remove order "
+         "and flush passed");
     return 0;
 }
 #endif //!MFS_DATA_TEST_OWN_MAIN

@@ -19,3 +19,4 @@ done
 clang "${flags[@]}" "$root/testing/firmware/ethernet_test.c" "$root/librt/libfdt/parser.c" -o "$temporary/ethernet"
 "$temporary/ethernet" "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0
 "$temporary/ethernet" "$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" 1
+"$temporary/ethernet" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 2

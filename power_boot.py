@@ -1,0 +1,302 @@
+"""Boot Vali on QEMU with the power system call test (testing/target/powertest).
+
+The runner builds its own system image from a build directory after
+make install_prepare: the normal GPT model with powertest added to the
+initial ramdisk as a service. powertest waits until the boot is done, then
+makes the power system call (SystemPower) once. The mode decides what is
+checked:
+
+  off      powertest has the power-control capability and asks for a
+           power-off. QEMU must exit by itself (ACPI S5 on AMD64, PSCI
+           SYSTEM_OFF on AArch64), so the runner never stops it.
+  reboot   powertest asks for a reset. The serial log must show a second
+           boot that starts powertest again. The runner then stops QEMU.
+  refused  powertest runs without the capability (powertest-nocap.yaml). The
+           call must return OS_EPERMISSIONS, and the system must keep running.
+  invalid  powertest has the capability and asks for kind 0. The call must
+           return OS_EINVALPARAMS, and the system must keep running.
+
+A Raspberry Pi 4 build (VALI_PLATFORM rpi) boots on QEMU raspi4b from the
+kernel, the boot payload with the new ramdisk and the board's device tree,
+with no SD card. The Raspberry Pi has no power-off or reset yet, so off and
+reboot must log that the platform cannot do it and halt the cores. The
+runner then stops QEMU.
+
+The system image is deleted after the run unless --keep-images is given.
+results.json in --output holds the checks and the lines that prove them.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+import sdhci_card
+import sdtransfer_image
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAM = sdtransfer_image.Program('powertest', ('powertest.c',), 'POWERTEST_ARGUMENTS')
+
+# Seconds powertest waits before the call, so the boot can finish first.
+DELAY_SECONDS = 5
+
+# The kind powertest sends, and the manifest it runs with, per mode.
+MODES = {
+    'off': ('off', 'powertest.yaml'),
+    'reboot': ('reboot', 'powertest.yaml'),
+    'refused': ('off', 'powertest-nocap.yaml'),
+    'invalid': ('invalid', 'powertest.yaml'),
+}
+
+# Lines that end a run as failed. A refused call logs "CapabilityVerify
+# missing", which only the refused mode expects.
+FATAL_MARKERS = ('DebugPanic(', 'Crashed in module', 'FATAL EXCEPTION OCCURRED', 'Received signal',
+                 'did not complete startup')
+
+ARGUMENTS_LINE = 'powertest: arguments'
+CALLING = re.compile(r'powertest: calling SystemPower\((\w+)\)')
+RETURNED = re.compile(r'powertest: SystemPower\((\w+)\) returned (\d+) \(([^)]*)\)')
+STILL_RUNNING = re.compile(r'powertest: still running (\d+) s after the call')
+KERNEL_REQUEST = re.compile(r'ScSystemPower: (power-off|reboot) asked by thread [^\n]*')
+KERNEL_HALTING = re.compile(r'ScSystemPower: \d+ other core\(s\) asked to halt, calling the platform')
+KERNEL_REFUSED = re.compile(r'ScSystemPower: the power-off asked by memory space \d+ was refused: \d+')
+CAPABILITY_MISSING = re.compile(r'CapabilityVerify missing capabilities 0x200')
+RPI_UNSUPPORTED = re.compile(r'ArchSystemPower: power-off and reset are not supported on the Raspberry Pi yet')
+KERNEL_FAILED = re.compile(r'ScSystemPower: the platform could not do the (power-off|reboot): (\d+), halting')
+
+
+def build_system_image(build, work, logs, output, arguments, manifest, mkcdk):
+    """The normal GPT system image with powertest in the ramdisk."""
+    cache = sdtransfer_image.read_cache(build)
+    arch = cache['VALI_ARCH']
+    ramdisk_arch = 'arm64' if arch == 'aarch64' else arch
+    model_source = ROOT / ('cmake/models/vali-arm64-gpt.yaml' if arch == 'aarch64' else 'cmake/models/vali-gpt.yaml')
+    dll = sdtransfer_image.build_program(build, work, arguments, logs / 'program.log', PROGRAM)
+    initrd = sdtransfer_image.build_initrd(build, work, dll, ramdisk_arch, logs / 'mkvafs.log', PROGRAM,
+                                           manifest=PROGRAM.directory / manifest)
+    stage = work / 'stage'
+    stage.mkdir()
+    sdtransfer_image.stage_generic(build, stage, initrd)
+    model = work / 'model.yaml'
+    model.write_text(model_source.read_text())
+    sdhci_card.run_mkcdk(stage, output, sdtransfer_image.GENERIC_IMAGE_SIZE, model, logs / 'mkcdk-system.log', mkcdk)
+    if not output.exists() or output.stat().st_size == 0:
+        raise SystemExit(f'mkcdk did not build {output}, see {logs}')
+    return arch
+
+
+def build_rpi_boot(build, work, logs, out, arguments, manifest):
+    """The boot payload with powertest in the ramdisk, and the board's device
+    tree with the PL011 as serial0, so the kernel has a console."""
+    dll = sdtransfer_image.build_program(build, work, arguments, logs / 'program.log', PROGRAM)
+    initrd = sdtransfer_image.build_initrd(build, work, dll, 'arm64', logs / 'mkvafs.log', PROGRAM,
+                                           manifest=PROGRAM.directory / manifest)
+    payload = out / 'boot-payload.bin'
+    board = out / 'board.dtb'
+    assets = build / 'boot-assets'
+    with (logs / 'bundle.log').open('w') as log:
+        subprocess.run(['python3', str(ROOT / 'tools/rpi/bundle.py'), '--phoenix', str(build / 'bin/phoenix.mos'),
+                        '--ramdisk', str(initrd), '--output', str(payload)],
+                       check=True, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        subprocess.run(['fdtoverlay', '-i', str(assets / 'bcm2711-rpi-4-b.dtb'), '-o', str(board),
+                        str(assets / 'overlays/disable-bt.dtbo')],
+                       check=True, stdout=log, stderr=subprocess.STDOUT, timeout=60)
+    return assets / 'kernel8.img', payload, board
+
+
+def rpi_qemu_command(executable, out, kernel, payload, board):
+    """QEMU raspi4b, as in docs/arm64-rpi-boot.md, without an SD card."""
+    return [str(executable), '-machine', 'raspi4b', '-accel', 'tcg', '-m', '2G', '-smp', '4',
+            '-kernel', str(kernel), '-initrd', str(payload), '-dtb', str(board),
+            '-display', 'none', '-monitor', 'none', '-net', 'none', '-no-reboot',
+            '-serial', f'file:{out.as_posix()}/serial.log']
+
+
+def qemu_command(executable, arch, out, system, firmware, mode):
+    """The QEMU command line. Only the reboot mode lets QEMU reset the guest.
+    No mode passes -no-shutdown, so a power-off ends QEMU."""
+    machine = 'virt-11.1,gic-version=3,iommu=none' if arch == 'aarch64' else 'pc'
+    command = [str(executable), '-machine', machine, '-accel', 'tcg',
+               '-smp', '4', '-m', '4096', '-display', 'none', '-monitor', 'none',
+               '-net', 'none', '-serial', f'file:{out.as_posix()}/serial.log',
+               '-drive', f'if=pflash,format=raw,readonly=on,file={firmware.resolve()}',
+               '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
+    if mode != 'reboot':
+        command += ['-no-reboot']
+    if arch == 'aarch64':
+        command += ['-cpu', 'cortex-a57']
+    command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={system.as_posix()}',
+                '-device', 'virtio-blk-pci,drive=storage,bootindex=1']
+    return command
+
+
+def watch(process, out, mode, timeout, rpi):
+    """Follows the serial log until the mode's outcome is clear. Returns what
+    was seen and whether QEMU ended by itself."""
+    seen = {'qemu_exited_by_itself': False, 'qemu_exit_code': None, 'boots': 0, 'failures': [],
+            'stopped_by_runner': False, 'seconds': 0}
+    started = time.monotonic()
+    text = ''
+    while time.monotonic() - started < timeout:
+        serial_log = out / 'serial.log'
+        text = serial_log.read_text(errors='replace') if serial_log.exists() else ''
+        seen['boots'] = text.count(ARGUMENTS_LINE)
+        seen['failures'] = [line for line in text.splitlines() if any(marker in line for marker in FATAL_MARKERS)]
+        if process.poll() is not None:
+            seen['qemu_exited_by_itself'] = True
+            seen['qemu_exit_code'] = process.returncode
+            break
+        if seen['failures']:
+            break
+        # A reset shows as powertest starting a second time.
+        if mode == 'reboot' and not rpi and seen['boots'] >= 2:
+            break
+        # The Raspberry Pi halts. Give it a few seconds to show it stays so.
+        if rpi and mode in ('off', 'reboot') and KERNEL_FAILED.search(text):
+            if 'halted_at' not in seen:
+                seen['halted_at'] = time.monotonic()
+            elif time.monotonic() - seen['halted_at'] > 5:
+                del seen['halted_at']
+                break
+        # A refused call: powertest logs three times that it still runs.
+        if mode in ('refused', 'invalid') and any(int(match) >= 3 for match in STILL_RUNNING.findall(text)):
+            break
+        time.sleep(1)
+    seen['seconds'] = round(time.monotonic() - started, 1)
+    if process.poll() is None:
+        seen['stopped_by_runner'] = True
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    return seen, text
+
+
+def first(pattern, text):
+    match = pattern.search(text)
+    return match.group(0) if match else None
+
+
+def check(mode, seen, text, rpi):
+    """The checks of the mode, each with the line that proves it."""
+    calling = CALLING.findall(text)
+    returned = RETURNED.search(text)
+    checks = {
+        'no_failures': not seen['failures'],
+        'powertest_called': bool(calling),
+    }
+    evidence = {
+        'calling': first(CALLING, text),
+        'returned': returned.group(0) if returned else None,
+        'kernel_request': first(KERNEL_REQUEST, text),
+        'kernel_halting': first(KERNEL_HALTING, text),
+        'kernel_refused': first(KERNEL_REFUSED, text),
+        'capability_missing': first(CAPABILITY_MISSING, text),
+        'still_running': STILL_RUNNING.findall(text),
+        'rpi_unsupported': first(RPI_UNSUPPORTED, text),
+        'kernel_failed': first(KERNEL_FAILED, text),
+    }
+    if rpi and mode in ('off', 'reboot'):
+        name = 'power-off' if mode == 'off' else 'reboot'
+        failed = KERNEL_FAILED.search(text)
+        checks['kernel_logged_request'] = name in (evidence['kernel_request'] or '')
+        checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
+        checks['platform_reported_unsupported'] = evidence['rpi_unsupported'] is not None
+        checks['kernel_halted_with_OS_ENOTSUPPORTED'] = failed is not None and failed.group(2) == '8'
+        checks['call_did_not_return'] = returned is None
+        checks['qemu_did_not_exit'] = not seen['qemu_exited_by_itself']
+    elif mode == 'off':
+        checks['kernel_logged_request'] = 'power-off' in (evidence['kernel_request'] or '')
+        checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
+        checks['call_did_not_return'] = returned is None
+        checks['qemu_exited_by_itself'] = seen['qemu_exited_by_itself'] and not seen['stopped_by_runner']
+    elif mode == 'reboot':
+        checks['kernel_logged_request'] = 'reboot' in (evidence['kernel_request'] or '')
+        checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
+        checks['call_did_not_return'] = returned is None
+        checks['second_boot'] = seen['boots'] >= 2
+        checks['qemu_did_not_exit'] = not seen['qemu_exited_by_itself']
+    else:
+        expected = 'OS_EPERMISSIONS' if mode == 'refused' else 'OS_EINVALPARAMS'
+        checks['call_returned_' + expected] = returned is not None and returned.group(3) == expected
+        checks['kept_running'] = (not seen['qemu_exited_by_itself']
+                                  and any(int(match) >= 3 for match in evidence['still_running']))
+        checks['no_kernel_power_step'] = evidence['kernel_halting'] is None
+        if mode == 'refused':
+            checks['kernel_logged_refusal'] = evidence['kernel_refused'] is not None
+            checks['capability_check_logged'] = evidence['capability_missing'] is not None
+    return checks, evidence
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--build', type=Path, required=True, help='OS build directory after make install_prepare')
+    parser.add_argument('--output', type=Path, required=True, help='New directory for the image and run artifacts')
+    parser.add_argument('--mode', choices=sorted(MODES), required=True)
+    parser.add_argument('--qemu', type=Path, help='QEMU executable (default: /usr/bin/qemu-system-<arch>)')
+    parser.add_argument('--firmware', type=Path, help='Read-only UEFI code image (generic builds)')
+    parser.add_argument('--firmware-vars', type=Path, help='UEFI variables template, copied (generic builds)')
+    parser.add_argument('--mkcdk', type=Path, help='mkcdk executable. Defaults to mkcdk from PATH')
+    parser.add_argument('--timeout', type=int, default=600)
+    parser.add_argument('--keep-images', action='store_true', help='Keep the system image after the run')
+    args = parser.parse_args()
+
+    build = args.build.resolve()
+    cache = sdtransfer_image.read_cache(build)
+    rpi = cache['VALI_PLATFORM'] == 'rpi'
+    if not rpi and (args.firmware is None or args.firmware_vars is None):
+        parser.error('--firmware and --firmware-vars are needed for a generic build')
+    # Only the generic image is built with mkcdk.
+    mkcdk = None if rpi else sdhci_card.find_mkcdk(args.mkcdk)
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    logs = out / 'logs'
+    logs.mkdir()
+    kind, manifest = MODES[args.mode]
+    arguments = f'{kind} {DELAY_SECONDS}'
+
+    system = out / 'system.img'
+    with tempfile.TemporaryDirectory(prefix='vali-power-boot-', dir=out) as directory:
+        if rpi:
+            arch = cache['VALI_ARCH']
+            kernel, payload, board = build_rpi_boot(build, Path(directory), logs, out, arguments, manifest)
+        else:
+            arch = build_system_image(build, Path(directory), logs, system, arguments, manifest, mkcdk)
+
+    executable = args.qemu or Path('/usr/bin/qemu-system-' + ('aarch64' if arch == 'aarch64' else 'x86_64'))
+    version = subprocess.run([str(executable), '--version'], check=True, capture_output=True, text=True).stdout
+    (out / 'qemu-version.txt').write_text(version)
+    if rpi:
+        command = rpi_qemu_command(executable, out, kernel, payload, board)
+    else:
+        shutil.copyfile(args.firmware_vars, out / 'vars.fd')
+        command = qemu_command(executable, arch, out, system, args.firmware, args.mode)
+    (out / 'command.json').write_text(json.dumps(command, indent=2))
+
+    with (out / 'qemu.log').open('w') as log:
+        # QEMU's temporary disk snapshot must be writable even when the
+        # host's default /var/tmp is not.
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=out,
+                                   env={**os.environ, 'TMPDIR': str(out)})
+        seen, text = watch(process, out, args.mode, args.timeout, rpi)
+
+    checks, evidence = check(args.mode, seen, text, rpi)
+    result = {'arch': arch, 'platform': cache['VALI_PLATFORM'], 'mode': args.mode, 'program_arguments': arguments,
+              'manifest': manifest, 'mkcdk': mkcdk, 'mkcdk_version': sdhci_card.mkcdk_version(mkcdk) if mkcdk else None,
+              'seen': seen, 'evidence': evidence, 'checks': checks, 'pass': all(checks.values())}
+    (out / 'results.json').write_text(json.dumps(result, indent=2))
+    if not args.keep_images:
+        system.unlink(missing_ok=True)
+    print(json.dumps({'mode': args.mode, 'arch': arch, 'checks': checks, 'evidence': evidence}, indent=2), flush=True)
+    if not result['pass']:
+        raise SystemExit('power boot test failed; inspect ' + str(out))
+
+
+if __name__ == '__main__':
+    main()

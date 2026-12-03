@@ -224,7 +224,7 @@ __Unregister(
 {
     int resultsBefore = g_unregisterResults;
 
-    sys_storage_unregister_invocation(NULL, TEST_DRIVER, deviceID, 0);
+    sys_storage_unregister_invocation(NULL, TEST_DRIVER, deviceID, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
     assert(g_unregisterResults == resultsBefore + 1);
     assert(g_lastUnregisterResult == expected);
 }

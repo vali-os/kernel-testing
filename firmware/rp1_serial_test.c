@@ -192,6 +192,15 @@ DeviceIoWrite(
     g_writes++;
     if (g_writes != g_dropWrite) {
         g_registers[io->Id - 1][offset / 4] = (uint32_t)value;
+
+        // ENABLED (bit 28) of a clock CTRL register is read-only and follows
+        // ENABLE, as on the hardware. A write can't set or clear it.
+        if (io->Id - 1 == CLOCKS && offset == RP1_CLK_UART_CTRL) {
+            g_registers[CLOCKS][offset / 4] &= ~RP1_CLK_CTRL_ENABLED;
+            if (value & RP1_CLK_CTRL_ENABLE) {
+                g_registers[CLOCKS][offset / 4] |= RP1_CLK_CTRL_ENABLED;
+            }
+        }
     }
     return g_writes == g_failWrite ? OS_EUNKNOWN : OS_EOK;
 }
@@ -288,9 +297,10 @@ __BuildBus(
 {
     memset(bus, 0, sizeof(*bus));
     bus->Host.Tree = nodes->Tree;
-    bus->Header.Revision = RP1_REVISION_C0;
     bus->Parent.Header = &bus->Header;
-    bus->Bus = (struct Rp1Bus) { .Host = &bus->Host, .Parent = &bus->Parent, .State = Rp1BusRunning };
+    bus->Bus = (struct Rp1Bus) {
+        .Host = &bus->Host, .Parent = &bus->Parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0
+    };
     bus->Runtime.Bus = &bus->Bus;
     bus->Bus.Children = &bus->Uart;
     bus->Uart.Next = &bus->Clock;
@@ -349,7 +359,9 @@ static void
 __ResetRegisters(void)
 {
     memset(g_registers, 0, sizeof(g_registers));
-    g_registers[CLOCKS][RP1_CLK_UART_CTRL / 4] = RP1_CLK_CTRL_ENABLE | (1U << 5) | 0x10000U;
+    // A running clk_uart, so ENABLED is set too, like the 0x10000840 a
+    // Compute Module 5 showed.
+    g_registers[CLOCKS][RP1_CLK_UART_CTRL / 4] = RP1_CLK_CTRL_ENABLE | RP1_CLK_CTRL_ENABLED | (1U << 5) | 0x10000U;
     g_registers[CLOCKS][RP1_CLK_UART_DIV_INT / 4] = 3;
     for (uint32_t pin = RP1_GPIO_UART0_FIRST; pin <= RP1_GPIO_UART0_LAST; pin++) {
         g_registers[GPIO][RP1_GPIO_CTRL(0U, pin) / 4] = 0x1fU | RP1_GPIO_CTRL_OEOVER_ENABLE | 0x30000U;
@@ -421,10 +433,11 @@ __TestPrepareAndStop(
     CHECK(DmConsumerIsPreparedBy(&bus.Uart.Consumer, DRIVER) && g_ios == 3);
 
     // clk_uart: stopped first, then switched to the crystal, then divider 1,
-    // then started. Other bits stay.
+    // then started. Other bits stay. The first write still carries ENABLED,
+    // which reads back clear once the clock stops, and that is no failure.
     CHECK(g_writes == UART_CLOCK_STEPS + 2U * 2U);
     CHECK(g_writeLog[0].Range == CLOCKS && g_writeLog[0].Offset == RP1_CLK_UART_CTRL);
-    CHECK(g_writeLog[0].Value == ((1U << 5) | 0x10000U));
+    CHECK(g_writeLog[0].Value == (RP1_CLK_CTRL_ENABLED | (1U << 5) | 0x10000U));
     CHECK(g_writeLog[1].Offset == RP1_CLK_UART_CTRL && g_writeLog[1].Value == (RP1_CLK_UART_AUXSRC_XOSC | 0x10000U));
     CHECK(g_writeLog[2].Offset == RP1_CLK_UART_DIV_INT && g_writeLog[2].Value == 1);
     CHECK(g_writeLog[3].Offset == RP1_CLK_UART_CTRL);
@@ -535,11 +548,12 @@ __TestFailedWrites(
     __CheckUnchanged(&bus.Uart);
     __EndBus(&bus);
 
-    // An RP1 that is not C0 is refused before anything is mapped.
+    // An RP1 that is not C0 (here the chip ID of B0) is refused before
+    // anything is mapped.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
     __ResetRegisters();
-    bus.Header.Revision = RP1_REVISION_C0 + 1;
+    bus.Bus.ChipId = 0x10001927;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
     __CheckUnchanged(&bus.Uart);
     CHECK(g_ios == 0);
@@ -619,6 +633,23 @@ __TestFirmwareVariants(
     __SetProperty(entry, entryProperties, "pins", "gpio015", 8);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
 
+    // The GPIO function works on any RP1 line, here GPIO 37, which is pin 3
+    // of bank 2 (the Compute Module 5 Ethernet PHY interrupt line). A line
+    // past GPIO 53 does not exist.
+    __SetProperty(entry, entryProperties, "function", "gpio", 5);
+    __SetProperty(entry, entryProperties, "pins", "gpio54", 7);
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
+    __CheckUnchanged(&bus.Uart);
+    __SetProperty(entry, entryProperties, "pins", "gpio37", 7);
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK((g_registers[GPIO][RP1_GPIO_CTRL(2U, 3U) / 4] & RP1_GPIO_CTRL_FUNCSEL_MASK) == RP1_GPIO_CTRL_FUNCSEL_GPIO);
+    CHECK(g_registers[PADS][RP1_PADS_GPIO(2U, 3U) / 4] & RP1_PADS_INPUT_ENABLE);
+    CHECK((g_registers[GPIO][RP1_GPIO_CTRL(0U, 14U) / 4] & RP1_GPIO_CTRL_FUNCSEL_MASK) ==
+        RP1_GPIO_CTRL_FUNCSEL_UART0);
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    __CheckUnchanged(&bus.Uart);
+    __SetProperty(entry, entryProperties, "function", "uart0", 6);
+
     // TX named twice, and two biases on one entry.
     __SetProperty(entry, entryProperties, "pins", "gpio14", 7);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
@@ -696,12 +727,13 @@ __TestFirmwareVariants(
     __EndBus(&bus);
     *uart = savedUart;
 
-    // A GPIO block whose ranges are too short is refused after the clock was
-    // started, and the clock is restored again.
+    // A GPIO block whose pad range ends just before the pad of GPIO 15 (RX)
+    // is refused after the clock was started, and the clock is restored
+    // again. The range must reach the highest line of the pin state.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
     __ResetRegisters();
-    bus.Gpio.Firmware.Registers[2].Length = RP1_GPIO_UART0_PAD_MINIMUM_LENGTH - 4U;
+    bus.Gpio.Firmware.Registers[2].Length = RP1_PADS_GPIO(0U, 15U);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
     __CheckUnchanged(&bus.Uart);
     __EndBus(&bus);

@@ -43,3 +43,24 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-client-') as directory:
         if result.returncode == 0:
             raise RuntimeError('Missing local duplicate reference was not detected')
         print('Rejected missing local duplicate reference')
+        file_source = (ROOT / 'librt/libos/services/file.c').read_text()
+        for name, before, after in (
+            ('flush answer read after a failed wait',
+             '    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);\n'
+             '    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n    status = sys_file_flush_result(',
+             '    (void)__GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);\n\n'
+             '    status = sys_file_flush_result('),
+            ('flush result from filed dropped',
+             '    status = sys_file_flush_result(GetGrachtClient(), &msg.base, &oserr);\n'
+             '    if (status) {\n        return OS_EPROTOCOL;\n    }\n    return oserr;',
+             '    status = sys_file_flush_result(GetGrachtClient(), &msg.base, &oserr);\n'
+             '    if (status) {\n        return OS_EPROTOCOL;\n    }\n    return OS_EOK;'),
+        ):
+            assert file_source.count(before) == 1, name
+            mutant = output / 'file-mutant.c'
+            mutant.write_text(file_source.replace(before, after))
+            subprocess.run(command + [f'-DFILE_CLIENT_SOURCE="{mutant}"'], check=True)
+            result = subprocess.run([binary], env=environment, capture_output=True)
+            if result.returncode == 0:
+                raise RuntimeError('Undetected file client mutation: ' + name)
+            print('Rejected file client mutation: ' + name)

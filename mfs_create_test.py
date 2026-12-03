@@ -41,6 +41,11 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-create-') as directory:
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'modules/filesystems/common/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+    # MFS reads the destroy flags of the filesystem contract.
+    subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
+                    '--service', str(ROOT / 'protocols/contracts/filesystem.gr'),
+                    '--out', directory, '--lang-c', '--client', '--server'], check=True)
+    flags += ['-I' + directory]
     binary = str(output / 'test')
 
     library = []

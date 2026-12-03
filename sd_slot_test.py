@@ -162,6 +162,12 @@ MUTATIONS = (
     ("HS200 named high speed in the slot log", "card.h",
      "            return \"HS200\";",
      "            return \"high speed\";"),
+    ("a stopping slot unregisters its card as gone", "slot_leaving.c",
+     "        case SDSlotLeaveStop:\n            return SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING;",
+     "        case SDSlotLeaveStop:\n            return SYS_STORAGE_UNREGISTER_REASON_DISK_GONE;"),
+    ("a card that is gone or failed is unregistered as a stopping driver", "slot_leaving.c",
+     "        default:\n            return SYS_STORAGE_UNREGISTER_REASON_DISK_GONE;",
+     "        default:\n            return SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING;"),
 )
 
 

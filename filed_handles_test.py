@@ -48,11 +48,17 @@ struct test_tls* __tls_current(void);
              '0', 'FILED_API_SOURCE'),
             ('services/filed/filesystem.c', 'VFSDestroy(fileSystem->VFS);\n        fileSystem->VFS = NULL;',
              'fileSystem->VFS = NULL;', 'FILED_FILESYSTEM_SOURCE'),
+            ('services/filed/vfs/handlers/flush.c', '    usched_rwlock_r_lock(&handle->Node->Lock);\n',
+             '', 'FILED_FLUSH_SOURCE'),
+            ('services/filed/vfs/handlers/flush.c', '    if (!__NodeIsFile(handle->Node)) {',
+             '    if (false) {', 'FILED_FLUSH_SOURCE'),
         ):
             text = (ROOT / path).read_text()
             assert before in text
             mutant = output / Path(path).name
             mutant.write_text(text.replace(before, after).replace('#include "private.h"',
+                '#include "' + str(ROOT / 'services/filed/vfs/private.h') + '"').replace(
+                '#include "../private.h"',
                 '#include "' + str(ROOT / 'services/filed/vfs/private.h') + '"'))
             subprocess.run(command + [f'-D{define}="{mutant}"'], check=True)
             result = subprocess.run([binary], capture_output=True, env=environment)

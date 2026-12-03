@@ -277,19 +277,29 @@ __Register(
     return g_lastRegisterResult;
 }
 
-// Sends one unregister request and checks that it got exactly one result.
+// Sends one unregister request with the given reason and checks that it got
+// exactly one result.
+static oserr_t
+__UnregisterWithReason(
+    _In_ uuid_t                             driverID,
+    _In_ uuid_t                             deviceID,
+    _In_ enum sys_storage_unregister_reason reason)
+{
+    int resultsBefore = g_unregisterResults;
+
+    g_awaitingUnregister = true;
+    sys_storage_unregister_invocation(NULL, driverID, deviceID, reason);
+    assert(g_unregisterResults == resultsBefore + 1);
+    assert(!g_awaitingUnregister);
+    return g_lastUnregisterResult;
+}
+
 static oserr_t
 __Unregister(
     _In_ uuid_t driverID,
     _In_ uuid_t deviceID)
 {
-    int resultsBefore = g_unregisterResults;
-
-    g_awaitingUnregister = true;
-    sys_storage_unregister_invocation(NULL, driverID, deviceID, 0);
-    assert(g_unregisterResults == resultsBefore + 1);
-    assert(!g_awaitingUnregister);
-    return g_lastUnregisterResult;
+    return __UnregisterWithReason(driverID, deviceID, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
 }
 
 static struct VFSStorage*
@@ -381,6 +391,8 @@ __TestDuplicateAndUnknown(void)
 static void
 __TestInvalidRequests(void)
 {
+    int warnings;
+
     // An invalid driver ID is refused before anything is created.
     assert(__Register(UUID_INVALID, 1) == OS_EINVALPARAMS);
     assert(list_count(&g_disks) == 0 && g_statQueries[UUID_INVALID][1] == 0);
@@ -410,9 +422,19 @@ __TestInvalidRequests(void)
     assert(__Unregister(TEST_DRIVER_A, 1) == OS_EOK);
     assert(g_errors == 5);
     __CheckNothingLeft();
+
+    // A reason that is not one of the contract's values is refused, and the
+    // disk stays registered. Both valid reasons are accepted.
+    warnings = g_warnings;
+    assert(__Register(TEST_DRIVER_A, 1) == OS_EOK);
+    assert(__UnregisterWithReason(TEST_DRIVER_A, 1, 0) == OS_EINVALPARAMS);
+    assert(__UnregisterWithReason(TEST_DRIVER_A, 1, 3) == OS_EINVALPARAMS);
+    assert(__FindDisk(TEST_DRIVER_A, 1) != NULL && g_warnings == warnings + 2);
+    assert(__UnregisterWithReason(TEST_DRIVER_A, 1, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE) == OS_EOK);
+    __CheckNothingLeft();
     g_errors = 0;
     g_warnings = 0;
-    puts("filed storage results: invalid requests and failed sends passed");
+    puts("filed storage results: invalid requests, unknown reasons and failed sends passed");
 }
 
 // Unregisters the disk whose stat query is running.

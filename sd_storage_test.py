@@ -18,6 +18,9 @@ PROTOCOLS = ("process", "storage", "contracts/storage")
 # Each mutation must make an assertion in sd_storage_test.c fail. The whole sd
 # directory is copied and the named file is changed in the copy.
 MUTATIONS = (
+    ("unregister sends another reason than it is given", "storage_registration.c",
+     "        adapter->Descriptor.DeviceID,\n        reason\n    );",
+     "        adapter->Descriptor.DeviceID,\n        ((void)reason, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE)\n    );"),
     ("send a failed write a second time", "sectors.c",
      "    return SDVerdictFail(oserr);\n}\n\n/////////////////////////////////////////////////////////////////////////////\n"
      "// Programming check after a write.",
@@ -96,6 +99,11 @@ MUTATIONS = (
     ("queued requests that fail at once end in nested calls", "storage.c",
      "    if (adapter->StartLoop == SDStorageStartLoopRunning) {\n        return;\n    }\n",
      ""),
+    ("flush ignores a stopped adapter", "storage.c",
+     "    // left to flush. A stopped adapter answers with its stop cause, as a\n"
+     "    // transfer would.\n    return __StopCause(adapter);",
+     "    // left to flush. A stopped adapter answers with its stop cause, as a\n"
+     "    // transfer would.\n    return OS_EOK;"),
     ("a request without an adapter is not answered", "storage.c",
      "        sent = ctt_storage_transfer_response(message, OS_EINVALPARAMS, 0);",
      "        sent = 0;"),

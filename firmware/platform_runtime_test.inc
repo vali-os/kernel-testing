@@ -3,6 +3,7 @@
 /* Kernel boundary model; kernel identity and attach semantics have separate tests. */
 static oserr_t g_nativeCloseStatus;
 static oserr_t g_nativeAttachStatus;
+static unsigned int g_nativeLineResolves;
 static unsigned int g_dependencyAcquires;
 static unsigned int g_dependencyReleases;
 static unsigned int g_dependencyFailAcquire;
@@ -10,6 +11,7 @@ static int g_dependencyFailRelease;
 
 oserr_t DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, uuid_t* id)
 {
+    g_nativeLineResolves++;
     if (identity->Version != 1 ||
         identity->FirmwareController != 1 || identity->Line < 32 || identity->Line >= 96) {
         return OS_ENOTSUPPORTED;
@@ -303,6 +305,106 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
         &irq, sizeof(irq)) == OS_EOK);
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
+}
+
+// Devices behind a Broadcom L2 interrupt controller keep their decoded
+// controller phandle, bit index and trigger mode, and rely on kernel line
+// resolution (DeviceInterruptLineSourceResolve) to reject unrouted controllers
+// while routable GIC sources at other indices keep working.
+static void
+__NativeUnsupportedInterrupts(
+    _In_ struct PlatformEntry* l2Device,
+    _In_ struct PlatformEntry* mixedDevice)
+{
+    struct DeviceInterruptSourceQuery   query;
+    struct DeviceInterruptSourceQuery   saved;
+    struct DeviceInterruptSourceRequest request;
+    enum DeviceStage                    stage = DevicePrepare;
+    unsigned int                        resolves;
+
+    CHECK(l2Device->Firmware.InterruptCount == 1);
+    CHECK(l2Device->Firmware.Interrupts[0].Controller == 103);
+    CHECK(l2Device->Firmware.Interrupts[0].Number == 5);
+    CHECK(l2Device->Firmware.Interrupts[0].Type == 4);
+    CHECK(l2Device->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+        PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
+
+    CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+
+    memset(&query, 0, sizeof(query));
+    saved = query;
+    resolves = g_nativeLineResolves;
+    CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
+        &query, sizeof(query)) == OS_ENOTSUPPORTED);
+    CHECK(memcmp(&query, &saved, sizeof(query)) == 0);
+    CHECK(g_nativeLineResolves == resolves + 1);
+
+    request = (struct DeviceInterruptSourceRequest) {
+        .Operation = DeviceInterruptSourceReserve,
+        .Allocation = 701,
+        .Index = 0
+    };
+    CHECK(DmHandleIoctl(2, l2Device->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_EPERMISSIONS);
+    resolves = g_nativeLineResolves;
+    CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    CHECK(g_nativeLineResolves == resolves + 1);
+    CHECK(l2Device->Interrupts[0].State == PlatformInterruptLeaseFree);
+
+    stage = DeviceStop;
+    CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+
+    // A mixed device keeps index 0 on the edge L2 controller and index 1 on the GIC.
+    CHECK(mixedDevice->Firmware.InterruptCount == 2);
+    CHECK(mixedDevice->Firmware.Interrupts[0].Controller == 104);
+    CHECK(mixedDevice->Firmware.Interrupts[0].Number == 7);
+    CHECK(mixedDevice->Firmware.Interrupts[0].Type == 1);
+    CHECK(mixedDevice->Firmware.Interrupts[1].Controller == 1);
+    CHECK(mixedDevice->Firmware.Interrupts[1].Number == 72);
+    CHECK(mixedDevice->Firmware.Interrupts[1].Type == 4);
+    CHECK(mixedDevice->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+        PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
+
+    stage = DevicePrepare;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+
+    memset(&query, 0, sizeof(query));
+    resolves = g_nativeLineResolves;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
+        &query, sizeof(query)) == OS_ENOTSUPPORTED);
+    CHECK(g_nativeLineResolves == resolves + 1);
+
+    query = (struct DeviceInterruptSourceQuery) { .Index = 1 };
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
+        &query, sizeof(query)) == OS_EOK);
+    CHECK(query.Index == 1 && query.ControllerID == 1 && query.Line.Line == 72);
+
+    request = (struct DeviceInterruptSourceRequest) {
+        .Operation = DeviceInterruptSourceReserve,
+        .Allocation = 702,
+        .Index = 0
+    };
+    resolves = g_nativeLineResolves;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    CHECK(g_nativeLineResolves == resolves + 1);
+
+    g_nativeAttachStatus = g_nativeCloseStatus = OS_EOK;
+    request.Index = 1;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_EOK);
+    request.Operation = DeviceInterruptSourceRelease;
+    request.Index = 0;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_EOK);
+
+    stage = DeviceStop;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
 }
 
 // Registers a test owner the way the owners inside deviced do: under the bus

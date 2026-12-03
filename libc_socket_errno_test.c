@@ -49,6 +49,16 @@ static int     g_openSockets;
 static int     g_socketOpens;
 static int     g_failSocketOpen;
 static oserr_t g_pairStatus;
+// The answer of OSSocketSend and OSSocketRecv. __OS_ECOUNT means that a test
+// does not expect them to be called.
+static oserr_t g_transferStatus = __OS_ECOUNT;
+static void*   g_transferBuffer;
+static size_t  g_transferLength;
+static int     g_transferFlags;
+
+// The stdio operations of a socket descriptor (librt/libc/inet/socket.c).
+// read() and write() on a socket call these.
+extern stdio_ops_t g_netOps;
 static int     g_pairCalls;
 
 // The next g_failReleases releases fail with OS_EBUSY, which makes close()
@@ -276,18 +286,39 @@ OSSocketShutdown(OSHandle_t* handle, enum OSocketShutdownType type)
     __UNREACHED("shutdown");
 }
 
+// Records the single buffer of a transfer, and on success reports all of it
+// as moved, so a test can check what read() and write() passed on.
+static void
+__RecordTransfer(const struct msghdr* message, int flags, size_t* count)
+{
+    g_transferBuffer = message->msg_iovlen == 1 ? message->msg_iov[0].iov_base : NULL;
+    g_transferLength = message->msg_iovlen == 1 ? message->msg_iov[0].iov_len : 0;
+    g_transferFlags = flags;
+    if (g_transferStatus == OS_EOK) {
+        *count = g_transferLength;
+    }
+}
+
 oserr_t
 OSSocketSend(OSHandle_t* handle, const struct msghdr* message, int flags, size_t* count)
 {
-    (void)handle; (void)message; (void)flags; (void)count;
-    __UNREACHED("send");
+    (void)handle;
+    if (g_transferStatus == __OS_ECOUNT) {
+        __UNREACHED("send");
+    }
+    __RecordTransfer(message, flags, count);
+    return g_transferStatus;
 }
 
 oserr_t
 OSSocketRecv(OSHandle_t* handle, struct msghdr* message, int flags, size_t* count)
 {
-    (void)handle; (void)message; (void)flags; (void)count;
-    __UNREACHED("recv");
+    (void)handle;
+    if (g_transferStatus == __OS_ECOUNT) {
+        __UNREACHED("recv");
+    }
+    __RecordTransfer(message, flags, count);
+    return g_transferStatus;
 }
 
 oserr_t
@@ -527,14 +558,132 @@ __CheckSocketPair(void)
     CHECK(__OpenDescriptors() == 0);
 }
 
+// Every error code maps to an errno value. The table in error_codes.c is
+// filled with zeros past its last row, so a missing row reads as success.
+// The codes of the Internet sockets map to their POSIX names.
+static void
+__CheckErrorCodes(void)
+{
+    static const struct {
+        oserr_t Code;
+        int     Errno;
+    } network[] = {
+        { OS_EADDRINUSE,    EADDRINUSE },
+        { OS_EADDRNOTAVAIL, EADDRNOTAVAIL },
+        { OS_ENETUNREACH,   ENETUNREACH },
+        { OS_EMSGSIZE,      EMSGSIZE },
+        { OS_EAFNOSUPPORT,  EAFNOSUPPORT },
+        { OS_EWOULDBLOCK,   EAGAIN }
+    };
+    int    code;
+    size_t i;
+
+    g_errno = EINVAL;
+    CHECK(OsErrToErrNo(OS_EOK) == 0 && g_errno == 0);
+    for (code = OS_EUNKNOWN; code < __OS_ECOUNT; code++) {
+        g_errno = 0;
+        CHECK(OsErrToErrNo((oserr_t)code) == -1);
+        CHECK(g_errno != 0);
+    }
+    for (i = 0; i < sizeof(network) / sizeof(network[0]); i++) {
+        g_errno = 0;
+        CHECK(OsErrToErrNo(network[i].Code) == -1);
+        CHECK(g_errno == network[i].Errno);
+    }
+}
+
+// The send and receive calls of libc turn the errors of libos into errno: a
+// non-blocking call on a full or empty pipe gives EAGAIN, a datagram larger
+// than the pipe EMSGSIZE, and a broken pipe ENOLINK.
+static void
+__CheckTransferErrors(void)
+{
+    static const struct {
+        oserr_t Status;
+        int     Errno;
+    } cases[] = {
+        { OS_EWOULDBLOCK, EAGAIN },
+        { OS_EMSGSIZE,    EMSGSIZE },
+        { OS_ELINKINVAL,  ENOLINK }
+    };
+    struct sockaddr_storage address = { 0 };
+    socklen_t               length = sizeof(address);
+    char                    buffer[4] = { 0 };
+    struct iovec            iov = { .iov_base = buffer, .iov_len = sizeof(buffer) };
+    struct msghdr           message = { .msg_iov = &iov, .msg_iovlen = 1 };
+    size_t                  i;
+    int                     iod;
+
+    iod = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(iod >= 0);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        g_transferStatus = cases[i].Status;
+#define EXPECT_ERRNO(call) do {                 \
+        g_errno = 0;                            \
+        CHECK((call) == -1);                    \
+        CHECK(g_errno == cases[i].Errno);       \
+    } while (0)
+        EXPECT_ERRNO(send(iod, buffer, sizeof(buffer), MSG_DONTWAIT));
+        EXPECT_ERRNO(sendto(iod, buffer, sizeof(buffer), MSG_DONTWAIT, (struct sockaddr*)&address, length));
+        EXPECT_ERRNO(sendmsg(iod, &message, MSG_DONTWAIT));
+        EXPECT_ERRNO(recv(iod, buffer, sizeof(buffer), MSG_DONTWAIT));
+        EXPECT_ERRNO(recvfrom(iod, buffer, sizeof(buffer), MSG_DONTWAIT, (struct sockaddr*)&address, &length));
+        EXPECT_ERRNO(recvmsg(iod, &message, MSG_DONTWAIT));
+#undef EXPECT_ERRNO
+    }
+    g_transferStatus = __OS_ECOUNT;
+    CHECK(close(iod) == 0);
+    CHECK(g_openSockets == 0 && __OpenDescriptors() == 0);
+}
+
+// read() and write() on a socket go through the stdio operations of the
+// descriptor. They must hand the status of the transfer back as it is, so
+// read() and write() give the same errno as recv() and send().
+static void
+__CheckReadWrite(void)
+{
+    static const oserr_t statuses[] = { OS_EWOULDBLOCK, OS_EMSGSIZE, OS_ELINKINVAL, OS_EOK };
+    stdio_handle_t*      handle;
+    char                 buffer[6] = { 0 };
+    size_t               count;
+    size_t               i;
+    int                  iod;
+
+    iod = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(iod >= 0);
+    handle = stdio_handle_get(iod);
+    CHECK(handle != NULL && handle->Ops == &g_netOps);
+    for (i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+        g_transferStatus = statuses[i];
+
+        count = 99;
+        g_transferFlags = -1;
+        CHECK(g_netOps.read(handle, buffer, sizeof(buffer), &count) == statuses[i]);
+        CHECK(g_transferBuffer == buffer && g_transferLength == sizeof(buffer) && g_transferFlags == 0);
+        CHECK(statuses[i] != OS_EOK || count == sizeof(buffer));
+
+        count = 99;
+        g_transferFlags = -1;
+        CHECK(g_netOps.write(handle, buffer, sizeof(buffer) - 1, &count) == statuses[i]);
+        CHECK(g_transferBuffer == buffer && g_transferLength == sizeof(buffer) - 1 && g_transferFlags == 0);
+        CHECK(statuses[i] != OS_EOK || count == sizeof(buffer) - 1);
+    }
+    g_transferStatus = __OS_ECOUNT;
+    CHECK(close(iod) == 0);
+    CHECK(g_openSockets == 0 && __OpenDescriptors() == 0);
+}
+
 int
 main(void)
 {
     StdioInitialize();
+    __CheckErrorCodes();
     __CheckUnknownDescriptor();
     __CheckNotSocket();
     __CheckSocketPair();
+    __CheckTransferErrors();
+    __CheckReadWrite();
     CHECK(g_openSockets == 0);
-    dprintf(1, "libc sockets: bad descriptors, non-sockets and socketpair failures passed\n");
+    dprintf(1, "libc sockets: error codes, bad descriptors, non-sockets, socketpair failures, transfer errors and read/write passed\n");
     return 0;
 }

@@ -22,6 +22,8 @@ static struct {
     unsigned char Config[256];
     uint32_t Table[61][4];
     uint32_t Registers[1024];
+    // SYSINFO at the start of BAR1: CHIP_ID, then PLATFORM.
+    uint32_t Sysinfo[2];
     struct {
         int Allocated;
         uint32_t Count;
@@ -115,9 +117,10 @@ DeviceIoCreateMemory(DeviceIo_t* io, uintptr_t address, size_t length)
     if (__Fail()) {
         return OS_EOOM;
     }
+    // 1 is the MSI-X table, 2 the APBS interrupt registers and 3 SYSINFO.
     io->Type = DeviceIoMemoryBased;
-    io->Id = address == 0x801000 ? 1 : 2;
-    CHECK(io->Id == 1 || address == 0x1000000 + RP1_PCIE_APBS_OFFSET);
+    io->Id = address == 0x801000 ? 1 : (address == 0x1000000 ? 3 : 2);
+    CHECK(io->Id != 2 || address == 0x1000000 + RP1_PCIE_APBS_OFFSET);
     io->Access.Memory.Length = length;
     g_model.IoCount++;
     return OS_EOK;
@@ -129,7 +132,8 @@ DeviceIoAcquire(DeviceIo_t* io)
     if (__Fail()) {
         return OS_EOOM;
     }
-    io->Access.Memory.VirtualBase = (uintptr_t)(io->Id == 1 ? (void*)g_model.Table : g_model.Registers);
+    io->Access.Memory.VirtualBase = (uintptr_t)(io->Id == 1 ? (void*)g_model.Table :
+        (io->Id == 3 ? (void*)g_model.Sysinfo : (void*)g_model.Registers));
     g_model.Mapped++;
     return OS_EOK;
 }
@@ -174,6 +178,8 @@ DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
 {
     unsigned int source = offset / 16;
     CHECK(width == 4 && offset + width <= io->Access.Memory.Length);
+    // SYSINFO is only read.
+    CHECK(io->Id != 3);
     if (__Fail()) {
         return OS_EUNKNOWN;
     }
@@ -459,6 +465,7 @@ __Setup(void)
     PciDeviceWrite(&g_device, 0x44, 0x1000, 4);
     PciDeviceWrite(&g_device, 0x48, 0x10000, 4);
     PciDeviceWrite(&g_device, 0x10, 0x800000, 4);
+    g_model.Sysinfo[0] = RP1_CHIP_ID_C0;
     g_model.DmaReady = 1;
     g_model.Calls = 0;
 }
@@ -499,7 +506,21 @@ main(void)
     CHECK(!Rp1BusIsSetUp(&g_bus) && !g_model.Allocated && !g_model.IoCount);
     g_model.DmaReady = 1;
     g_model.Calls = 0;
+
+    // The chip ID decides, not the PCI revision. Another chip (here B0) is
+    // refused before any RP1 register is written, and Stop undoes the rest.
+    g_model.Sysinfo[0] = 0x10001927;
+    CHECK(Rp1RuntimeStart(&g_bus) == OS_ENOTSUPPORTED);
+    CHECK(g_bus.ChipId == 0x10001927 && !Rp1BusIsSetUp(&g_bus));
+    for (i = 0; i < 1024; i++) {
+        CHECK(g_model.Registers[i] == 0);
+    }
+    CHECK(!g_model.Allocated && !g_model.Mapped && !g_model.IoCount);
+    CHECK(!(PciDeviceRead(&g_device, 4, 2) & PCI_COMMAND_BUSMASTER));
+    __Setup();
+
     CHECK(Rp1RuntimeStart(&g_bus) == OS_EOK);
+    CHECK(g_bus.ChipId == RP1_CHIP_ID_C0);
     calls = g_model.Calls;
     CHECK(Rp1BusIsSetUp(&g_bus) && g_model.Allocated == 1);
     for (i = 0; i < 61; i++) {

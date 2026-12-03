@@ -111,10 +111,24 @@ add_test(NAME ddk_time_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ddk_time_test.py --mutation-check)
 add_test(NAME sdhci_adma_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdhci_adma_test.py --mutation-check)
+add_test(NAME nvme_queue_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/nvme_queue_test.py --mutation-check)
+add_test(NAME nvme_controller_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/nvme_controller_test.py --mutation-check)
+add_test(NAME nvme_prp_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/nvme_prp_test.py --mutation-check)
+add_test(NAME nvme_request_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/nvme_request_test.py --mutation-check)
+add_test(NAME nvme_namespace_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/nvme_namespace_test.py --mutation-check)
+add_test(NAME nvme_recovery_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/nvme_recovery_test.py --mutation-check)
 add_test(NAME log_format_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/log_format_test.py --mutation-check)
 add_test(NAME kernel_log_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_log_test.py --mutation-check)
+add_test(NAME system_power_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/system_power_test.py --mutation-check)
 add_test(NAME syslogd_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/syslogd_test.py --mutation-check)
 add_test(NAME ioset_ctrl_test
@@ -147,6 +161,8 @@ add_test(NAME pl011_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/pl011_test.py --mutation-check)
 add_test(NAME rp1_serial_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/firmware/rp1-serial-test.sh --mutation-check)
+add_test(NAME rp1_bar_placement_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/firmware/rp1-bar-placement-test.sh --mutation-check)
 add_test(NAME sdhci_bcm2712_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdhci_bcm2712_test.py --mutation-check)
 add_test(NAME sdhci_platform_test
@@ -173,6 +189,8 @@ add_test(NAME tls_host_header_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/tls_host_header_test.py --mutation-check)
 add_test(NAME socket_io_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/socket_io_test.py --mutation-check)
+add_test(NAME socket_manager_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/socket_manager_test.py --mutation-check)
 add_test(NAME libc_socket_errno_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libc_socket_errno_test.py --mutation-check)
 add_test(NAME libc_file_transfer_test
@@ -487,6 +505,8 @@ add_test(NAME rpi_loader_platform_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_platform.py)
 add_test(NAME rpi_loader_resources_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_resources.py)
+add_test(NAME rpi_loader_video_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi-loader/test_video.py --mutation-check)
 add_test(NAME rpi5_early_serial_config_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi5_early_serial_config_test.py)
 add_test(NAME scheduler_timeout_test

@@ -787,7 +787,7 @@ __Unregister(
 {
     int resultsBefore = g_unregisterResults;
 
-    sys_storage_unregister_invocation(NULL, 1, deviceID, 0);
+    sys_storage_unregister_invocation(NULL, 1, deviceID, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
     assert(g_unregisterResults == resultsBefore + 1);
 }
 

@@ -193,6 +193,59 @@ sys_file_open_result(gracht_client_t *client,
         token->version = 0;
     return 0;
 }
+// OSFlushFile. The request must name filed, this process and the handle, and
+// its answer may only be read after a wait that succeeded.
+static int g_flushes;
+static int g_flushResults;
+static uuid_t g_flushHandle;
+static oserr_t g_flushError;
+int
+sys_file_flush(gracht_client_t *client,
+               struct gracht_message_context *message,
+               uuid_t process,
+               uuid_t handle)
+{
+    CHECK(((struct vali_link_message *)message)->address.Data.GlobalHandleID == 9);
+    CHECK(process == 77);
+    g_flushHandle = handle;
+    g_flushes++;
+    return g_sendError;
+}
+int
+sys_file_flush_result(gracht_client_t *client, struct gracht_message_context *message, oserr_t *error)
+{
+    CHECK(g_waitError == 0 && g_messageStatus == GRACHT_MESSAGE_COMPLETED);
+    g_flushResults++;
+    if (g_decodeError)
+        return g_decodeError;
+    *error = g_flushError;
+    return 0;
+}
+
+static void
+__TestFlush(void)
+{
+    int abandons = g_abandons;
+
+    CHECK(OSFlushFile(300) == OS_EOK && g_flushHandle == 300 && g_flushes == 1 && g_flushResults == 1);
+    g_flushError = OS_ENOENT;
+    CHECK(OSFlushFile(301) == OS_ENOENT && g_flushHandle == 301 && g_flushResults == 2);
+    g_flushError = OS_EOK;
+    g_sendError = -1;
+    CHECK(OSFlushFile(300) == OS_EPROTOCOL && g_flushes == 3 && g_flushResults == 2);
+    g_sendError = 0;
+    g_waitError = -1;
+    CHECK(OSFlushFile(300) == OS_EUNKNOWN && g_flushResults == 2 && g_abandons == abandons + 1);
+    g_waitError = 0;
+    g_messageStatus = GRACHT_MESSAGE_ERROR;
+    CHECK(OSFlushFile(300) == OS_EUNKNOWN && g_flushResults == 2 && g_abandons == abandons + 2);
+    g_messageStatus = GRACHT_MESSAGE_COMPLETED;
+    g_decodeError = -1;
+    CHECK(OSFlushFile(300) == OS_EPROTOCOL && g_flushResults == 3);
+    g_decodeError = 0;
+    puts("file flush: request, filed errors, send, wait and unreadable answers passed");
+}
+
 static oserr_t
 __TestImport(const GrantToken_t *token, uuid_t memorySpace, uuid_t *id)
 {
@@ -291,5 +344,6 @@ main(void)
     hashtable_destroy(&g_osHandles);
     free(g_stdioHandles);
     puts("file open/import errors, local dup references and directory access passed");
+    __TestFlush();
     return 0;
 }

@@ -7,7 +7,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBC = ROOT / 'librt/libc'
-PASSED = 'libc sockets: bad descriptors, non-sockets and socketpair failures passed'
+PASSED = ('libc sockets: error codes, bad descriptors, non-sockets, socketpair failures, transfer errors '
+          'and read/write passed')
 INET = ('accept.c', 'bind.c', 'connect.c', 'getpeername.c', 'getsockname.c',
         'getsockopt.c', 'listen.c', 'recv.c', 'send.c', 'setsockopt.c',
         'shutdown.c', 'socketatmark.c')
@@ -87,12 +88,29 @@ with tempfile.TemporaryDirectory(prefix='vali-libc-socket-') as directory:
                                  '        __close_pair_socket(iods[0]);\n', '')
         mutations['socketpair loses errno while it closes'] = (
             'inet/socketpair.c', '    _set_errno(error);\n', '    (void)error;\n')
+        # A missing row moves every later code to the errno of the next one.
+        mutations['error table misses EADDRINUSE'] = (
+            '../libos/error_codes.c', '    EADDRINUSE,   // OS_EADDRINUSE\n', '')
+        # The old read() and write() of a socket reported every failure as
+        # OS_EUNKNOWN, which loses EAGAIN.
+        mutations['read of a socket hides the transfer error'] = (
+            'inet/socket.c', '    return OSSocketRecv(&handle->OSHandle, &message, 0, bytes_read);\n',
+            '    oserr_t oserr = OSSocketRecv(&handle->OSHandle, &message, 0, bytes_read);\n'
+            '    return oserr == OS_EOK ? OS_EOK : OS_EUNKNOWN;\n')
+        mutations['write of a socket hides the transfer error'] = (
+            'inet/socket.c', '    return OSSocketSend(&handle->OSHandle, &message, 0, bytes_written);\n',
+            '    oserr_t oserr = OSSocketSend(&handle->OSHandle, &message, 0, bytes_written);\n'
+            '    return oserr == OS_EOK ? OS_EOK : OS_EUNKNOWN;\n')
+        mutations['read of a socket passes a flag'] = (
+            'inet/socket.c', '    return OSSocketRecv(&handle->OSHandle, &message, 0, bytes_read);\n',
+            '    return OSSocketRecv(&handle->OSHandle, &message, MSG_DONTWAIT, bytes_read);\n')
         for name, (path, anchor, replacement) in mutations.items():
-            text = (LIBC / path).read_text()
+            source = (LIBC / path).resolve()
+            text = source.read_text()
             assert text.count(anchor) == 1, (name, anchor)
             mutant = Path(directory) / ('mutant-' + Path(path).name)
             mutant.write_text(text.replace(anchor, replacement))
-            subprocess.run([str(mutant) if part == str(LIBC / path) else part
+            subprocess.run([str(mutant) if part == str(source) else part
                             for part in command], check=True)
             passed, result = run(binary)
             if passed:

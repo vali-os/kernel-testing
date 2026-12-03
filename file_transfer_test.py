@@ -36,8 +36,8 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
     subprocess.run(command, check=True)
     subprocess.run([binary], check=True, env=environment)
     storage_binary = str(output / 'storage')
-    subprocess.run(flags + [str(ROOT / 'testing/storage_transfer_test.c'),
-                            '-o', storage_binary], check=True)
+    storage_command = flags + [str(ROOT / 'testing/storage_transfer_test.c'), '-o', storage_binary]
+    subprocess.run(storage_command, check=True)
     subprocess.run([storage_binary], check=True, env=environment)
     usb_binary = str(output / 'usb')
     usb_command = flags + [str(ROOT / 'testing/usb_transfer_client_test.c'), '-o', usb_binary]
@@ -78,6 +78,22 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
         if result.returncode == 0:
             raise RuntimeError('Undetected result-bound mutation')
         print('Rejected file result-bound mutation')
+        storage_source = (ROOT / 'modules/filesystems/common/storage.c').read_text()
+        for name, before, after in (
+            ('file storage not flushed through filed',
+             '            return OSFlushFile(storageParameters->Storage.File.HandleID);',
+             '            return OS_EOK;'),
+            ('disk not flushed through its storage driver',
+             '            return StorageFlush(\n', '            return OS_EOK;\n            StorageFlush(\n'),
+        ):
+            assert storage_source.count(before) == 1, name
+            mutant = output / 'fs-storage-mutant.c'
+            mutant.write_text(storage_source.replace(before, after))
+            subprocess.run(storage_command + [f'-DFS_STORAGE_SOURCE="{mutant}"'], check=True)
+            result = subprocess.run([storage_binary], env=environment, capture_output=True)
+            if result.returncode == 0:
+                raise RuntimeError('Undetected storage flush mutation: ' + name)
+            print('Rejected storage flush mutation: ' + name)
         usb_mutations = {
             'trust SUCCESS with an OS error': (
                 'transferStatus = USBTRANSFERCODE_INVALID;\n    }',

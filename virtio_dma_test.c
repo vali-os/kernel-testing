@@ -3,7 +3,10 @@
 #define PRIuIN "zu"
 #define PRIxIN "zx"
 #include "../modules/virtio/common/queue.c"
-#include "../modules/virtio/blk/request.c"
+#ifndef VIRTIO_BLK_REQUEST_SOURCE
+#define VIRTIO_BLK_REQUEST_SOURCE "../modules/virtio/blk/request.c"
+#endif
+#include VIRTIO_BLK_REQUEST_SOURCE
 int read(int descriptor, void* data, unsigned int length);
 struct ioset_event {
     unsigned int events;
@@ -19,6 +22,24 @@ struct ioset_event {
 #define VIRTIO_BLK_MAIN_SOURCE "../modules/virtio/blk/main.c"
 #endif
 #include VIRTIO_BLK_MAIN_SOURCE
+// device.c is compiled in for its feature negotiation in recovery. The three
+// functions this test replaces with doubles below are renamed while it is
+// included.
+#ifndef VIRTIO_BLK_DEVICE_SOURCE
+#define VIRTIO_BLK_DEVICE_SOURCE "../modules/virtio/blk/device.c"
+#endif
+#define VirtioBlkRecoverDevice                   __DeviceRecoverDevice
+#define VirtioBlkDeviceDestroy                   __DeviceDestroy
+#define VirtioBlkDeviceHandleConfigurationChange __DeviceHandleConfigurationChange
+// The headers were included before the rename, so the renamed functions
+// are declared here.
+oserr_t __DeviceRecoverDevice(VirtioBlkDevice_t* device);
+oserr_t __DeviceDestroy(VirtioBlkDevice_t* device);
+oserr_t __DeviceHandleConfigurationChange(VirtioBlkDevice_t* device);
+#include VIRTIO_BLK_DEVICE_SOURCE
+#undef VirtioBlkRecoverDevice
+#undef VirtioBlkDeviceDestroy
+#undef VirtioBlkDeviceHandleConfigurationChange
 #include "../librt/libds/list.c"
 #include "virtio_dma_model.h"
 #include <stdio.h>
@@ -29,11 +50,15 @@ static BusDevice_t g_bus = {.Base.Id = 7};
 static unsigned g_replies;
 static oserr_t g_result;
 static size_t g_completed;
+static unsigned g_flushReplies;
+static oserr_t g_flushResult;
 static bool g_resetFailure;
 static bool g_notifyFailure;
 static bool g_cancelMonitor;
 static unsigned g_monitorSleeps;
 static uint16_t g_queueEnabled;
+// The device status register (VIRTIO_STATUS_*).
+static uint8_t g_deviceStatus;
 static uint64_t g_descriptorAddress;
 static uint64_t g_usedAddress;
 static uint64_t g_availableAddress;
@@ -42,6 +67,8 @@ static VirtioBlkDevice_t* g_destroyOnLock;
 static unsigned g_eventReads;
 static int g_eventRaised = 1;
 static int g_eventQueries;
+// Features the modelled device offers during negotiation.
+static uint64_t g_offeredFeatures;
 
 int
 read(
@@ -144,6 +171,9 @@ VirtioPciRegionRead(
     if (offset == offsetof(VirtioPciCommonConfiguration_t, QueueEnable)) {
         *value = g_queueEnabled;
     }
+    if (offset == offsetof(VirtioPciCommonConfiguration_t, DeviceStatus)) {
+        *value = g_deviceStatus;
+    }
     return OS_EOK;
 }
 oserr_t
@@ -213,6 +243,16 @@ ctt_storage_transfer_response(
     g_replies++;
     g_result = status;
     g_completed = sectors;
+    return 0;
+}
+int
+ctt_storage_flush_response(
+    _InOut_ struct gracht_message* message,
+    _In_ const oserr_t status)
+{
+    (void)message;
+    g_flushReplies++;
+    g_flushResult = status;
     return 0;
 }
 void
@@ -298,7 +338,8 @@ __Complete(
     uint32_t written = 1;
     VirtioSplitDescriptor_t* entry;
 
-    CHECK(request && request->DeviceOwned);
+    // A flush has no data mapping, so the device never owns memory for it.
+    CHECK(request && (request->Kind == VirtioBlkRequestFlush || request->DeviceOwned));
     while (queue->Descriptors[descriptor].Flags & VIRTIO_SPLIT_DESC_F_NEXT) {
         entry = &queue->Descriptors[descriptor];
         if (entry->Flags & VIRTIO_SPLIT_DESC_F_WRITE) {
@@ -509,6 +550,394 @@ __TestIpcEventWhileDeviceLocked(void)
     usched_mtx_unlock(&g_lock);
 }
 
+// The header of the next chain the device takes from the queue.
+static VirtioBlkRequestHeader_t*
+__NextHeader(
+    _In_ VirtioBlkDevice_t* device)
+{
+    VirtioSplitQueue_t* queue = device->RequestQueue;
+    uint16_t head = queue->Available->Ring[queue->UsedIndex % queue->QueueSize];
+
+    return __TestDmaPointer(queue->Descriptors[head].Address);
+}
+
+static void
+__TestFlush(
+    void)
+{
+    VirtioBlkDevice_t device;
+    VirtioSplitQueue_t* queue;
+    VirtioBlkRequestHeader_t* header;
+    struct gracht_message message = {0};
+    unsigned replies = g_replies;
+    unsigned flushes = g_flushReplies;
+    unsigned maps = g_dmaMaps;
+    unsigned begins = g_dmaBegins;
+    uint16_t head;
+    unsigned i;
+
+    __Setup(&device);
+
+    // A device without VIRTIO_BLK_F_FLUSH writes through and is never sent
+    // a flush request.
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EINVALPARAMS);
+    CHECK(device.RequestQueue->FreeDescriptors == 8 && g_flushReplies == flushes);
+
+    // One chain: a device-readable header with VIRTIO_BLK_T_FLUSH and sector
+    // zero, then the device-writable status byte. No data, no DMA mapping.
+    device.Features |= VIRTIO_BLK_F_FLUSH;
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    queue = device.RequestQueue;
+    head = queue->Available->Ring[queue->UsedIndex % queue->QueueSize];
+    CHECK(queue->FreeDescriptors == 6);
+    CHECK(!(queue->Descriptors[head].Flags & VIRTIO_SPLIT_DESC_F_WRITE));
+    CHECK(queue->Descriptors[head].Length == sizeof(VirtioBlkRequestHeader_t));
+    CHECK(queue->Descriptors[queue->Descriptors[head].Next].Flags == VIRTIO_SPLIT_DESC_F_WRITE);
+    CHECK(queue->Descriptors[queue->Descriptors[head].Next].Length == 1);
+    header = __NextHeader(&device);
+    CHECK(header->Type == VIRTIO_BLK_T_FLUSH && header->Sector == 0 && header->Reserved == 0);
+    CHECK(g_dmaMaps == maps && g_dmaBegins == begins && g_flushReplies == flushes);
+    __Complete(&device, VIRTIO_BLK_S_OK);
+    CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 1 && g_flushResult == OS_EOK && g_replies == replies);
+    CHECK(queue->FreeDescriptors == 8);
+
+    // A device error fails the flush.
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    __Complete(&device, VIRTIO_BLK_S_IOERR);
+    CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 2 && g_flushResult == OS_EDEVFAULT);
+
+    // A full queue answers OS_EBUSY. Four flushes fill the eight descriptors.
+    for (i = 0; i < 4; i++) {
+        CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    }
+    CHECK(g_flushReplies == flushes + 2 && queue->FreeDescriptors == 0);
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 3 && g_flushResult == OS_EBUSY);
+
+    // A reset cancels every queued flush through the flush answer.
+    CHECK(VirtioBlkResetRequestQueue(&device) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 7 && g_flushResult == OS_ECANCELLED && g_replies == replies);
+    CHECK(VirtioSplitQueueCreate(&device.Transport, 0, 8, &device.RequestQueue) == OS_EOK);
+
+    // A flush whose metadata cannot be freed at reset waits on the cleanup
+    // list, and is answered once cleanup succeeds.
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    g_dmaFailFree = 1;
+    CHECK(VirtioBlkResetRequestQueue(&device) != OS_EOK);
+    CHECK(device.CleanupRequests && g_flushReplies == flushes + 7);
+    g_dmaFailFree = 0;
+    CHECK(VirtioBlkRetryRequests(&device) == OS_EOK);
+    CHECK(!device.CleanupRequests && g_flushReplies == flushes + 8 && g_flushResult == OS_ECANCELLED);
+
+    // A failed notification recovers the device, which cancels the flush.
+    CHECK(VirtioBlkResetRequestQueue(&device) == OS_EOK);
+    CHECK(VirtioSplitQueueCreate(&device.Transport, 0, 8, &device.RequestQueue) == OS_EOK);
+    g_notifyFailure = true;
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    g_notifyFailure = false;
+    CHECK(g_flushReplies == flushes + 9 && g_flushResult == OS_ECANCELLED);
+    CHECK(!device.RequestQueue && !device.CleanupRequests);
+    CHECK(VirtioSplitQueueCreate(&device.Transport, 0, 8, &device.RequestQueue) == OS_EOK);
+
+    // Teardown with a flush in the queue answers it once.
+    CHECK(VirtioBlkDeviceFlush(&device, &message) == OS_EOK);
+    __Teardown(&device);
+    CHECK(g_flushReplies == flushes + 10 && g_flushResult == OS_ECANCELLED);
+    CHECK(g_replies == replies && g_dmaMaps == maps && g_dmaBegins == begins);
+}
+
+// The IPC handler: an unknown disk, a disk that writes through and a disk
+// with a write-back cache.
+static void
+__TestFlushInvocation(
+    void)
+{
+    VirtioBlkDevice_t device;
+    struct gracht_message message = {0};
+    unsigned flushes = g_flushReplies;
+
+    __Setup(&device);
+    device.Descriptor.DeviceID = 23;
+    ELEMENT_INIT(&device.Header, (void*)(uintptr_t)9, &device);
+    list_append(&g_devices, &device.Header);
+
+    ctt_storage_flush_invocation(&message, 24);
+    CHECK(g_flushReplies == flushes + 1 && g_flushResult == OS_ENOENT && g_lockDepth == 0);
+    ctt_storage_flush_invocation(&message, 23);
+    CHECK(g_flushReplies == flushes + 2 && g_flushResult == OS_EOK);
+    CHECK(device.RequestQueue->FreeDescriptors == 8);
+
+    device.Features |= VIRTIO_BLK_F_FLUSH;
+    ctt_storage_flush_invocation(&message, 23);
+    CHECK(g_flushReplies == flushes + 2 && device.RequestQueue->FreeDescriptors == 6);
+    __Complete(&device, VIRTIO_BLK_S_OK);
+    CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 3 && g_flushResult == OS_EOK);
+
+    list_remove(&g_devices, &device.Header);
+    __Teardown(&device);
+}
+
+// Transport and configuration doubles for recovery in device.c. The device
+// accepts the features it offers that the driver supports.
+// g_negotiateStatus makes the feature negotiation fail, as a device that
+// stopped working would.
+static oserr_t g_negotiateStatus = OS_EOK;
+
+oserr_t
+VirtioPciNegotiateFeatures(
+    _InOut_ VirtioPciTransport_t* transport,
+    _In_    uint64_t              supportedFeatures,
+    _In_    uint64_t              requiredFeatures,
+    _Out_   uint64_t*             negotiatedFeatures)
+{
+    (void)transport;
+    if (g_negotiateStatus != OS_EOK) {
+        return g_negotiateStatus;
+    }
+    CHECK((g_offeredFeatures & requiredFeatures) == requiredFeatures);
+    *negotiatedFeatures = g_offeredFeatures & supportedFeatures;
+    return OS_EOK;
+}
+oserr_t
+VirtioBlkReadConfiguration(
+    _InOut_ VirtioBlkDevice_t* device)
+{
+    (void)device;
+    return OS_EOK;
+}
+oserr_t
+VirtioPciFinishInitialization(
+    _InOut_ VirtioPciTransport_t* transport)
+{
+    (void)transport;
+    return OS_EOK;
+}
+// Only the unregister reason tests let a device fail.
+static unsigned g_setFailed;
+static bool     g_failureExpected;
+
+void
+VirtioPciSetFailed(
+    _InOut_ VirtioPciTransport_t* transport)
+{
+    (void)transport;
+    CHECK(g_failureExpected);
+    g_setFailed++;
+}
+
+// The interrupt and transport teardown of VirtioBlkDeviceDestroy. Only the
+// unregister reason test runs it, on a device from __Setup.
+oserr_t
+VirtioBlkUnregisterInterrupt(
+    _In_ VirtioBlkDevice_t* device)
+{
+    (void)device;
+    return OS_EOK;
+}
+oserr_t
+VirtioPciTransportDestroy(
+    _InOut_ VirtioPciTransport_t* transport)
+{
+    return DMAClose(&transport->DmaContext);
+}
+
+// Recovery and a failed device unregister the disk, and so does the
+// teardown. Only the unregister reason tests expect it.
+uuid_t
+OSServiceGetFile(void)
+{
+    return 10;
+}
+gracht_client_t*
+GetGrachtClient(void)
+{
+    return NULL;
+}
+int
+__crt_get_server_iod(void)
+{
+    return 11;
+}
+uuid_t
+GetNativeHandle(
+    _In_ int descriptor)
+{
+    (void)descriptor;
+    return 12;
+}
+static unsigned                           g_unregisters;
+static enum sys_storage_unregister_reason g_unregisterReason;
+
+int
+sys_storage_unregister(
+    _In_ gracht_client_t*                         client,
+    _In_ struct gracht_message_context*           context,
+    _In_ const uuid_t                             driverId,
+    _In_ const uuid_t                             deviceId,
+    _In_ const enum sys_storage_unregister_reason reason)
+{
+    (void)client;
+    (void)context;
+    CHECK(driverId == 12 && deviceId == 27);
+    g_unregisters++;
+    g_unregisterReason = reason;
+    return 0;
+}
+int
+gracht_client_abandon(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context)
+{
+    (void)client;
+    (void)context;
+    CHECK(g_unregisters != 0);
+    return 0;
+}
+
+// Recovery negotiates VIRTIO_BLK_F_FLUSH when the device offers it, and the
+// flush handler then sends the flush to the device. A device that does not
+// offer it ends up without it, and flushes are answered at once.
+static void
+__TestFlushNegotiation(
+    void)
+{
+    VirtioBlkDevice_t device;
+    struct gracht_message message = {0};
+    unsigned flushes = g_flushReplies;
+
+    __Setup(&device);
+    device.Descriptor.DeviceID = 25;
+    ELEMENT_INIT(&device.Header, (void*)(uintptr_t)11, &device);
+    list_append(&g_devices, &device.Header);
+
+    g_offeredFeatures = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH;
+    CHECK(__DeviceRecoverDevice(&device) == OS_EOK);
+    CHECK((device.Features & VIRTIO_BLK_F_FLUSH) && device.RequestQueue != NULL);
+    ctt_storage_flush_invocation(&message, 25);
+    CHECK(g_flushReplies == flushes && device.RequestQueue->FreeDescriptors == 6);
+    __Complete(&device, VIRTIO_BLK_S_OK);
+    CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 1 && g_flushResult == OS_EOK);
+
+    g_offeredFeatures = VIRTIO_F_VERSION_1;
+    CHECK(__DeviceRecoverDevice(&device) == OS_EOK);
+    CHECK(!(device.Features & VIRTIO_BLK_F_FLUSH));
+    ctt_storage_flush_invocation(&message, 25);
+    CHECK(g_flushReplies == flushes + 2 && g_flushResult == OS_EOK);
+    CHECK(device.RequestQueue->FreeDescriptors == 8);
+
+    list_remove(&g_devices, &device.Header);
+    __Teardown(&device);
+}
+
+// A request waiting on the cleanup list is cleaned up and answered before a
+// flush is queued. When that cleanup fails again, the flush is answered with
+// its error and nothing is queued.
+static void
+__TestFlushAfterCleanupRetry(
+    void)
+{
+    VirtioBlkDevice_t device;
+    OSHandle_t memory = {0};
+    struct gracht_message message = {0};
+    unsigned replies = g_replies;
+    unsigned flushes = g_flushReplies;
+
+    __Setup(&device);
+    device.Features |= VIRTIO_BLK_F_FLUSH;
+    device.Descriptor.DeviceID = 26;
+    ELEMENT_INIT(&device.Header, (void*)(uintptr_t)12, &device);
+    list_append(&g_devices, &device.Header);
+    CHECK(SHMCreate(&(SHM_t){.Flags = SHM_COMMIT | SHM_CLEAN, .Size = 4096, .Access = 3},
+                    &memory) == OS_EOK);
+
+    // The transfer completes, but its DMA cleanup fails and it waits.
+    CHECK(VirtioBlkDeviceTransfer(
+              &device, &message, STORAGE_OPERATION_READ, 0, memory.ID, 0, 1) == OS_EOK);
+    __Complete(&device, VIRTIO_BLK_S_OK);
+    g_dmaFailEnd = 1;
+    CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
+    CHECK(device.CleanupRequests && g_replies == replies);
+
+    // The cleanup still fails: the flush gets that error and is not queued.
+    ctt_storage_flush_invocation(&message, 26);
+    CHECK(g_flushReplies == flushes + 1 && g_flushResult == OS_EUNKNOWN);
+    CHECK(device.CleanupRequests && g_replies == replies);
+    CHECK(device.RequestQueue->FreeDescriptors == 8);
+
+    // The cleanup succeeds: the waiting transfer is answered first, then the
+    // flush is queued.
+    g_dmaFailEnd = 0;
+    ctt_storage_flush_invocation(&message, 26);
+    CHECK(!device.CleanupRequests && g_replies == replies + 1 && g_result == OS_EOK);
+    CHECK(g_flushReplies == flushes + 1 && device.RequestQueue->FreeDescriptors == 6);
+    __Complete(&device, VIRTIO_BLK_S_OK);
+    CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
+    CHECK(g_flushReplies == flushes + 2 && g_flushResult == OS_EOK);
+
+    list_remove(&g_devices, &device.Header);
+    __Teardown(&device);
+    CHECK(SHMRelease(&memory) == OS_EOK);
+}
+
+// A device that fails, in recovery or by setting FAILED in its status, is
+// gone for filed. The teardown unregisters a working device, which filed may
+// still flush. A device is unregistered once.
+static void
+__TestUnregisterReasons(
+    void)
+{
+    VirtioBlkDevice_t  device;
+    VirtioBlkDevice_t* destroyed;
+    unsigned           unregisters = g_unregisters;
+
+    // Recovery fails: the device is marked failed and its disk is gone.
+    __Setup(&device);
+    device.Descriptor.DeviceID = 27;
+    device.Registered = 1;
+    g_failureExpected = true;
+    g_negotiateStatus = OS_EDEVFAULT;
+    CHECK(__DeviceRecoverDevice(&device) == OS_EDEVFAULT);
+    CHECK(g_setFailed == 1 && g_unregisters == unregisters + 1 && !device.Registered);
+    CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
+    g_negotiateStatus = OS_EOK;
+    g_failureExpected = false;
+    __Teardown(&device);
+
+    // The device reports FAILED in its status.
+    __Setup(&device);
+    device.Descriptor.DeviceID = 27;
+    device.Registered = 1;
+    g_deviceStatus = VIRTIO_STATUS_FAILED;
+    CHECK(__DeviceHandleConfigurationChange(&device) == OS_EDEVFAULT);
+    CHECK(g_unregisters == unregisters + 2 && !device.Registered);
+    CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
+    g_deviceStatus = 0;
+    __Teardown(&device);
+
+    // The teardown of a working device, and of one already unregistered.
+    destroyed = malloc(sizeof(*destroyed));
+    CHECK(destroyed != NULL);
+    __Setup(destroyed);
+    destroyed->BusDevice = malloc(sizeof(BusDevice_t));
+    CHECK(destroyed->BusDevice != NULL);
+    destroyed->Descriptor.DeviceID = 27;
+    destroyed->Registered = 1;
+    CHECK(__DeviceDestroy(destroyed) == OS_EOK);
+    CHECK(g_unregisters == unregisters + 3);
+    CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
+    CHECK(g_dmaLiveBuffers == 0 && g_dmaLiveMappings == 0);
+    destroyed = malloc(sizeof(*destroyed));
+    CHECK(destroyed != NULL);
+    __Setup(destroyed);
+    destroyed->BusDevice = malloc(sizeof(BusDevice_t));
+    CHECK(destroyed->BusDevice != NULL);
+    CHECK(__DeviceDestroy(destroyed) == OS_EOK && g_unregisters == unregisters + 3);
+}
+
 int
 main(
     void)
@@ -538,6 +967,13 @@ main(
     __TestCleanupFailures();
     __TestQueueRollback();
     __TestSetupRollback();
+    __TestFlush();
+    __TestFlushInvocation();
+    __TestFlushNegotiation();
+    __TestUnregisterReasons();
+    __TestFlushAfterCleanupRetry();
+    puts("Virtio flush: write-through answer, flush chain, device error, full queue, reset, cleanup "
+         "retry, failed notification, teardown, feature negotiation and cleanup before a flush passed");
     puts("Virtio DMA: IPC dispatch during setup, translated rings, ordinary SHM, one handoff "
          "across chunks, lone-response retry, rollback and teardown passed");
     return 0;

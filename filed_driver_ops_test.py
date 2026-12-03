@@ -17,7 +17,7 @@ SOURCES = [FILED + path for path in (
     'vfs/vfs.c', 'vfs/utils.c', 'vfs/bind.c', 'vfs/mount.c', 'vfs/memfs.c',
     'vfs/handlers/mkdir.c', 'vfs/handlers/open.c', 'vfs/handlers/close.c',
     'vfs/handlers/unlink.c', 'vfs/handlers/handle_stat.c', 'vfs/handlers/stat.c',
-    'interfaces/driver_ops.c')]
+    'vfs/handlers/flush.c', 'interfaces/driver_ops.c')]
 # The libds sources are not under test. They are built once, without -Werror.
 LIBRARY_SOURCES = ['librt/libds/' + path for path in (
     'hashtable.c', 'guid.c',
@@ -43,6 +43,11 @@ def previous_version(path, marker):
             return text
     raise RuntimeError('no version of %s contains %r' % (path, marker))
 
+
+# A mutant of vfs/handlers/flush.c is built from the temporary directory, so
+# its include of the VFS private header must name the header's full path.
+FLUSH_INCLUDE = ('#include "../private.h"',
+                 '#include "' + str(ROOT / 'services/filed/vfs/private.h') + '"')
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
@@ -186,6 +191,11 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
                                        '    ctt_filesystem_close_result(')
         # The old source names this header by the place it had at that time.
         old = old.replace('<ddk/convert/grants.h>', '<os/convert/grants.h>')
+        # The destroy request has carried flags since that version.
+        before = '    ctt_filesystem_destroy(GetGrachtClient(), &msg.base, (uintptr_t)instanceData);'
+        assert old.count(before) == 1
+        old = old.replace(before, '    ctt_filesystem_destroy(GetGrachtClient(), &msg.base, (uintptr_t)instanceData,\n'
+                                  '                           (enum ctt_fs_destroy_flags)unmountFlags);')
         close_wait = ('    oserr = __AwaitAnswer(interface, "__DriverClose", &msg);\n'
                       '    if (oserr != OS_EOK) {\n        return oserr;\n    }\n')
         mutations = [
@@ -207,6 +217,23 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
             (DRIVER, (('    if (oserr == OS_EOK) {\n        *absolutePositionOut = position;\n    }\n',
                        '    *absolutePositionOut = position;\n'),),
              None, 'the seek sets its position on a driver error'),
+            (DRIVER, (('        return __AnswerUnreadable(interface, "__DriverFlush");',
+                       '        oserr = OS_EOK;'),),
+             None, 'the flush uses an answer it could not read'),
+            (FILED + 'vfs/handlers/flush.c',
+             (('    usched_rwlock_r_unlock(&handle->Node->Lock);\n    if (oserr != OS_EOK) {\n', '    if (oserr != OS_EOK) {\n'),
+              FLUSH_INCLUDE),
+             None, 'the flush keeps the node lock'),
+            (FILED + 'vfs/handlers/flush.c',
+             (('    if (!__NodeIsFile(handle->Node)) {', '    if (false) {'), FLUSH_INCLUDE),
+             None, 'the flush of a directory is sent to the driver'),
+            (FILED + 'vfs/memfs.c',
+             (('    TRACE("__MemFSFlush()");\n    if (instanceData == NULL) {\n        return OS_EINVALPARAMS;\n'
+               '    }\n    return OS_EOK;',
+               '    TRACE("__MemFSFlush()");\n    if (instanceData == NULL) {\n        return OS_EINVALPARAMS;\n'
+               '    }\n    return OS_ENOTSUPPORTED;'),
+              ('#include "private.h"', '#include "' + str(ROOT / 'services/filed/vfs/private.h') + '"')),
+             None, 'the flush of a memfs file fails'),
             (FILESYSTEM, (('        if (interface->Operations.Destroy) {\n'
                            '            destroyStatus = interface->Operations.Destroy(interface, fileSystem->Data, 0);',
                            '        if (false) {\n'
@@ -215,6 +242,9 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
             (FILESYSTEM, (('            WARNING("__DestroyDriver failed to destroy filesystem %u: %u", fileSystem->ID, oserr);\n',
                            ''),),
              None, 'a failed destroy is not logged'),
+            (DRIVER, (('                               (enum ctt_fs_destroy_flags)unmountFlags) != 0) {',
+                       '                               (enum ctt_fs_destroy_flags)0) != 0) {'),),
+             None, 'the destroy flags are not sent to the driver'),
         ]
         # Part three. The old client leaves the requests behind, and a failed
         # abandon must be logged.

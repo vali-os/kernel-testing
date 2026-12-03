@@ -1,7 +1,8 @@
 """Check MFS file data with the real MFS code, on a POSIX host with ASan/UBSan:
 writes on a new handle, zeroed directory buckets, truncate on an open handle,
 writes past the allocated end, old data that must read as zero, and the order
-in which a record and its buckets are removed."""
+in which a record and its buckets are removed. The cases run with 512-byte
+and with 4096-byte sectors."""
 import argparse
 import os
 from pathlib import Path
@@ -30,6 +31,20 @@ LIBRARY_SOURCES = ['librt/libds/' + path for path in (
 # (source, ((text, replacement), ...), reason). EXTRA_EDITS adds edits in
 # other sources to the mutation with the same reason.
 MUTATIONS = (
+    (MFS + 'main.c',
+     (('        oserr = MfsUpdateRecord(mfs, entry, entry->ActionOnClose);\n        if (oserr == OS_EOK) {\n'
+       '            entry->ActionOnClose = MFS_ACTION_NONE;',
+       '        oserr = OS_EOK;\n        if (oserr == OS_EOK) {\n'
+       '            entry->ActionOnClose = MFS_ACTION_NONE;'),),
+     'a flush leaves the changed record of the file in memory'),
+    (MFS + 'main.c',
+     (('            entry->ActionOnClose = MFS_ACTION_NONE;\n        } else {\n            ERROR("FsFlush',
+       '            (void)0;\n        } else {\n            ERROR("FsFlush'),),
+     'a flush writes the same record again on each flush'),
+    (MFS + 'main.c',
+     (('    oserr = FSStorageFlush(&mfs->Storage);\n    if (oserr != OS_EOK) {\n        ERROR("FsFlush',
+       '    oserr = OS_EOK;\n    if (oserr != OS_EOK) {\n        ERROR("FsFlush'),),
+     'a flush does not flush the storage'),
     (MFS + 'records.c',
      (('    MFSEntryResetPosition(entry);\n\n    osStatus = MfsUpdateRecord(mfs, entry, MFS_ACTION_CREATE);',
        '    osStatus = MfsUpdateRecord(mfs, entry, MFS_ACTION_CREATE);'),),
@@ -139,6 +154,11 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-data-') as directory:
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'modules/filesystems/common/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+    # MFS reads the destroy flags of the filesystem contract.
+    subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
+                    '--service', str(ROOT / 'protocols/contracts/filesystem.gr'),
+                    '--out', directory, '--lang-c', '--client', '--server'], check=True)
+    flags += ['-I' + directory]
     binary = str(output / 'test')
     environment = dict(os.environ)
     environment['ASAN_OPTIONS'] = 'detect_leaks=1'
@@ -155,15 +175,20 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-data-') as directory:
             return str(Path(args.sources) / Path(path).name)
         return str(ROOT / path)
 
-    def build(replacements=None):
+    # The image is built with 512-byte sectors unless sector_size says
+    # otherwise. The cases run once more with 4096-byte sectors, the size of
+    # NVMe namespaces and other disks formatted that way.
+    def build(replacements=None, sector_size=512):
         sources = [str(ROOT / 'testing/mfs_data_test.c')]
         sources += [(replacements or {}).get(path, source_path(path)) for path in SOURCES]
-        subprocess.run(flags + sources + library + ['-o', binary], check=True)
+        subprocess.run(flags + ['-DTEST_SECTOR_SIZE=%d' % sector_size] + sources + library + ['-o', binary],
+                       check=True)
 
-    build()
-    result = subprocess.run(command, timeout=120, env=environment)
-    if result.returncode != 0:
-        sys.exit('mfs_data_test failed with exit code %d' % result.returncode)
+    for sector_size in (512, 4096):
+        build(sector_size=sector_size)
+        result = subprocess.run(command, timeout=120, env=environment)
+        if result.returncode != 0:
+            sys.exit('mfs_data_test failed with %d-byte sectors, exit code %d' % (sector_size, result.returncode))
     if args.mutation_check:
         for path, edits, reason in MUTATIONS:
             changes = [(path, edits)]

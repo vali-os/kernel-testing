@@ -141,6 +141,74 @@ __CheckPlatformDecoder(
     *node = nodes[depth];
     node->InterruptParent = 0;
     __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+
+    // Broadcom L2 interrupt controllers decode their 0..31 bit index and
+    // trigger mode directly into PlatformInterrupt.
+    *node = nodes[depth];
+    node->InterruptParent = 103;
+    node->Interrupts = cells;
+    node->InterruptsLength = 4;
+    __PlatformCell(cells, 31);
+    CHECK(FdtDescribePlatformDevice(tree, path, depth, &device) == OS_EOK);
+    CHECK(PlatformDeviceValidate(&device));
+    CHECK(device.InterruptCount == 1);
+    CHECK(device.Interrupts[0].Controller == 103 &&
+          device.Interrupts[0].Number == 31 &&
+          device.Interrupts[0].Type == 4);
+    // Out-of-range L2 bit numbers (>= 32) and truncated cells are rejected.
+    __PlatformCell(cells, 32);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+    __PlatformCell(cells, 31);
+    node->InterruptsLength = 2;
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_EINVALPARAMS);
+
+    // Mixed interrupts-extended preserves indices, bit numbers and triggers
+    // across edge L2 and GIC entries, and rejects malformed or unsupported
+    // trailing entries.
+    *node = nodes[depth];
+    node->InterruptsExtended = cells;
+    node->InterruptsExtendedLength = 24;
+    __PlatformCell(cells, 104);
+    __PlatformCell(cells + 4, 7);
+    __PlatformCell(cells + 8, 1);
+    __PlatformCell(cells + 12, 0);
+    __PlatformCell(cells + 16, 50);
+    __PlatformCell(cells + 20, 4);
+    CHECK(FdtDescribePlatformDevice(tree, path, depth, &device) == OS_EOK);
+    CHECK(PlatformDeviceValidate(&device));
+    CHECK(device.InterruptCount == 2);
+    CHECK(device.Interrupts[0].Controller == 104 &&
+          device.Interrupts[0].Number == 7 &&
+          device.Interrupts[0].Type == 1);
+    CHECK(device.Interrupts[1].Controller == 1 &&
+          device.Interrupts[1].Number == 82 &&
+          device.Interrupts[1].Type == 4);
+    node->InterruptsExtendedLength = 20;
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_EINVALPARAMS);
+    node->InterruptsExtendedLength = 24;
+    __PlatformCell(cells + 8, 999);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOENT);
+    __PlatformCell(cells + 8, 1);
+    __PlatformCell(cells + 12, 1);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+
+    // A node with #interrupt-cells that is not an interrupt-controller is rejected,
+    // even when its compatible string matches a known L2 controller.
+    *node = nodes[depth];
+    node->InterruptParent = 102;
+    node->Interrupts = cells;
+    node->InterruptsLength = 4;
+    __PlatformCell(cells, 3);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+    node->InterruptParent = 105;
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+    // An L2 controller with #interrupt-cells != 1 is also rejected.
+    node->InterruptParent = 106;
+    node->InterruptsLength = 8;
+    __PlatformCell(cells, 0);
+    __PlatformCell(cells + 4, 0);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+
     *node = nodes[depth];
     node->CompatibleLength = PLATFORM_DEVICE_MAX_COMPATIBLES + 1;
     __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);

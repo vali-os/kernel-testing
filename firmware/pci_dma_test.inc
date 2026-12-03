@@ -171,7 +171,7 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     struct BcmPciHost controller;
     PciHost_t* host = calloc(1, sizeof(*host));
     PciNativeHeader_t header = {
-        .VendorId = RP1_VENDOR_ID, .DeviceId = RP1_DEVICE_ID, .Revision = RP1_REVISION_C0
+        .VendorId = RP1_VENDOR_ID, .DeviceId = RP1_DEVICE_ID, .Revision = 0
     };
     PciDevice_t parent = { .Host = host, .Header = &header, .Bus = 1 };
     struct PciFunctionResources resources = { .Firmware = description };

@@ -1,4 +1,4 @@
-"""Check the busy retry in the DDK storage transfer on a POSIX host with ASan/UBSan."""
+"""Check the busy retry in the DDK storage transfer and flush on a POSIX host with ASan/UBSan."""
 import argparse
 import os
 from pathlib import Path
@@ -36,10 +36,23 @@ with tempfile.TemporaryDirectory(prefix='vali-ddk-storage-retry-') as directory:
              'one retry too few'),
             ('#define STORAGE_BUSY_RETRY_DELAY_MS 20', '#define STORAGE_BUSY_RETRY_DELAY_MS 10',
              'wait between retries too short'),
-            ('    *driverBusy = status == OS_EBUSY;', '    *driverBusy = status != OS_EOK;',
+            ('    *request->Completed = result;\n    *driverBusy = status == OS_EBUSY;',
+             '    *request->Completed = result;\n    *driverBusy = status != OS_EOK;',
              'other driver errors retried'),
-            ('    *driverBusy = status == OS_EBUSY;', '    *driverBusy = false;',
+            ('    *request->Completed = result;\n    *driverBusy = status == OS_EBUSY;',
+             '    *request->Completed = result;\n    *driverBusy = false;',
              'busy result not retried'),
+            ('        return OS_EPROTOCOL;\n    }\n\n    *driverBusy = status == OS_EBUSY;',
+             '        return OS_EPROTOCOL;\n    }\n\n    *driverBusy = status != OS_EOK;',
+             'other flush results retried'),
+            ('        return OS_EPROTOCOL;\n    }\n\n    *driverBusy = status == OS_EBUSY;',
+             '        return OS_EPROTOCOL;\n    }\n\n    *driverBusy = false;',
+             'busy flush result not retried'),
+            ('    if (ctt_storage_flush_result(GetGrachtClient(), &msg.base, &status) != 0) {\n'
+             '        return OS_EPROTOCOL;',
+             '    if (ctt_storage_flush_result(GetGrachtClient(), &msg.base, &status) != 0) {\n'
+             '        return OS_EOK;',
+             'unreadable flush answer taken as success'),
             ('    if (!driverBusy || retries == STORAGE_BUSY_RETRY_COUNT) {',
              '    if ((!driverBusy && status != OS_EBUSY) || retries == STORAGE_BUSY_RETRY_COUNT) {',
              'local busy failure retried'),

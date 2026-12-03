@@ -20,6 +20,7 @@ MASKS = {
     "virtio/blk/virtio-blk.yaml": 0x28,
     "virtio/net/virtio-net.yaml": 0x28,
     "storage/ahci/ahci.yaml": 0x28,
+    "storage/nvme/nvme.yaml": 0x28,
     "storage/sdhci/sdhci.yaml": 0x28,
     "eth/genet/genet.yaml": 0x28,
     "eth/rp1-gem/rp1-gem.yaml": 0x28,
@@ -35,6 +36,12 @@ MASKS = {
     "storage/msd/msd.yaml": 0,
     "filesystems/mfs/mfs.yaml": 0,
     "filesystems/valifs/valifs.yaml": 0,
+}
+# Service manifests of test programs. powertest is the only program with
+# power-control (0x200). Its refused mode runs without it.
+TEST_SERVICE_MASKS = {
+    "target/powertest/powertest.yaml": 0x200,
+    "target/powertest/powertest-nocap.yaml": 0,
 }
 TEST_MASKS = {
     "edu/edu-msi.yaml": 0x28,
@@ -107,6 +114,8 @@ def main():
             subprocess.run([str(binary), str(ROOT / "modules" / name), hex(mask)], check=True)
         for name, mask in TEST_MASKS.items():
             subprocess.run([str(binary), str(ROOT / "testing/modules" / name), hex(mask)], check=True)
+        for name, mask in TEST_SERVICE_MASKS.items():
+            subprocess.run([str(binary), "--service", str(ROOT / "testing" / name), hex(mask)], check=True)
 
         if args.mutation_check:
             source = (ROOT / "services/processd/services/parser.c").read_text()
@@ -132,6 +141,27 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Missing driver capability escaped detection")
             print("Missing driver capability mutation rejected")
+
+            # Without its entry in the name table, power-control is not
+            # granted. The service parser is built again first, as the first
+            # mutation left its object changed.
+            subprocess.run(service_command[:service_command.index("-c") + 1]
+                           + [str(ROOT / "services/processd/services/parser.c")]
+                           + service_command[service_command.index("-c") + 2:], check=True)
+            source = (ROOT / "librt/libddk/system/capabilities.c").read_text()
+            entry = '    { "power-control",           CAPABILITY_POWER_CONTROL },\n'
+            assert source.count(entry) == 1
+            mutant = out / "capabilities-mutant.c"
+            mutant.write_text(source.replace(entry, ""))
+            index = sources.index("librt/libddk/system/capabilities.c")
+            command = flags + ["-c", str(mutant), "-o", objects[index]]
+            subprocess.run(command, check=True)
+            subprocess.run(link, check=True)
+            result = subprocess.run([str(binary), "--service", str(ROOT / "testing/target/powertest/powertest.yaml"),
+                                     "0x200"])
+            if result.returncode == 0:
+                raise RuntimeError("Missing power-control name escaped detection")
+            print("Missing power-control name mutation rejected")
 
 
 if __name__ == "__main__":

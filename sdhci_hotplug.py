@@ -46,8 +46,8 @@ Scenarios (--scenario):
 
 Each step waits for the lines that prove it in the serial log and records
 them with the time the host waited. results.json holds every step, the
-driver's warning and error lines with the expected ones listed apart, and
-the image checks. A step that times out fails the run.
+driver's warning and error lines with the expected ones listed apart, any
+attempt of MFS to flush a removed card, and the image checks. A step that times out fails the run.
 """
 import argparse
 import hashlib
@@ -97,7 +97,10 @@ ADAPTER_STOPPING = re.compile(r'SD storage (\d+): stopping, queued requests fail
 ADAPTER_GONE = re.compile(r'SD storage (\d+): the card of media generation (\d+) is gone, failing the request '
                           r'at sector (\d+)')
 UNREGISTER_ACCEPTED = re.compile(r'SD storage (\d+): (?:filed accepted unregister|unregister ended with (\d+))')
-FILED_UNREGISTER = re.compile(r'sys_storage_unregister_invocation\(driver=(\d+), device=(\d+)\)')
+# The reason of a card that is taken out is DISK_GONE (1).
+FILED_UNREGISTER = re.compile(r'sys_storage_unregister_invocation\(driver=(\d+), device=(\d+), reason=1\)')
+# MFS tried to flush a disk at its unmount and failed.
+FLUSH_OF_REMOVED_CARD = re.compile(r'FsDestroy failed to flush the storage')
 FILED_DEFERRED = re.compile(r'driver (\d+) device (\d+) (is still registering, teardown deferred|'
                             r'was unregistered during registration)')
 FILED_UNMOUNT = re.compile(r'VFSFileSystemUnmount\(fs=(\d+)\)')
@@ -642,6 +645,8 @@ def main():
     report['expected_problems'] = [line for line in problems
                                    if any(pattern.search(line) for pattern in EXPECTED_PROBLEMS)]
     report['driver_problems'] = [line for line in problems if line not in report['expected_problems']]
+    # Every card here leaves by removal, so MFS must not try to flush it.
+    report['flush_of_removed_card'] = [line for line in text.splitlines() if FLUSH_OF_REMOVED_CARD.search(line)]
     report['qmp_events'] = guest.events
     trace = (out / 'trace.log').read_text(errors='replace')
     report['trace'] = sdhci_boot.summarize_trace(trace)
@@ -659,6 +664,7 @@ def main():
         'no_failures': not report['failures'],
         'served_running': not report['served_exits'],
         'no_unexpected_driver_problems': not report['driver_problems'],
+        'no_flush_of_removed_card': not report['flush_of_removed_card'],
         'card_b_unchanged': images['b']['changed_sectors'] == 0,
     }
     final_a = image_sha256(cards['a'])

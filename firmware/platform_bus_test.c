@@ -40,7 +40,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #endif
 #include TREE_RESOURCES_SOURCE
 #include "../../services/deviced/firmware/bindings/gic.c"
-#include "../../services/deviced/firmware/bindings/platform.c"
+#ifndef PLATFORM_BINDING_SOURCE
+#define PLATFORM_BINDING_SOURCE "../../services/deviced/firmware/bindings/platform.c"
+#endif
+#include PLATFORM_BINDING_SOURCE
 #ifndef FDT_DMA_SOURCE
 #define FDT_DMA_SOURCE "../../librt/libfdt/dma.c"
 #endif
@@ -77,7 +80,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #include "../../services/deviced/bus/platform/requests/prepare.c"
 #include "../../services/deviced/bus/platform/requests/ethernet.c"
 #include "../../services/deviced/bus/platform/requests/dma.c"
-#include "../../services/deviced/bus/platform/requests/interrupts.c"
+#ifndef INTERRUPTS_SOURCE
+#define INTERRUPTS_SOURCE "../../services/deviced/bus/platform/requests/interrupts.c"
+#endif
+#include INTERRUPTS_SOURCE
 #include "../../services/deviced/bus/platform/lifecycle/managed-nodes.c"
 #ifndef COLLECT_SOURCE
 #define COLLECT_SOURCE "../../services/deviced/bus/platform/lifecycle/collect.c"
@@ -572,6 +578,83 @@ __FindCompatible(struct PlatformBus* bus, const char* compatible)
     return NULL;
 }
 
+static struct PlatformEntry*
+__FindByName(struct PlatformBus* bus, const char* name)
+{
+    struct PlatformEntry* entry;
+
+    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        if (entry->Firmware.Base.Identification.Description != NULL &&
+            !strcmp(entry->Firmware.Base.Identification.Description, name)) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+// Verify that BCM2712's main GPIO bank (gpio@7d508500, behind the
+// brcm,bcm7271-l2-intc controller) and gio_aon (gpio@7d517c00) are both
+// published, bindable, can be enabled as GPIO controllers, and refuse direct
+// interrupt query/reservation on gpio@7d508500 cleanly.
+static void
+__CheckBcm2712Gpio(struct PlatformBus* bus)
+{
+    struct PlatformEntry*               gio = __FindByName(bus, "gpio@7d508500");
+    struct PlatformEntry*               gioAon = __FindByName(bus, "gpio@7d517c00");
+    struct DeviceInterruptSourceQuery   query;
+    struct DeviceInterruptSourceRequest request;
+    enum DeviceStage                    stage;
+    unsigned int                        resolves;
+
+    CHECK(gio != NULL && gioAon != NULL);
+    CHECK(FdtStringListContains((const uint8_t*)gio->Firmware.Compatibles,
+        gio->Firmware.CompatibleLength, "brcm,brcmstb-gpio"));
+    CHECK(gio->Firmware.RegisterCount == 1);
+    CHECK(gio->Firmware.Registers[0].Base == 0x107d508500ULL);
+    CHECK(gio->Firmware.Registers[0].Length == 0x40);
+    CHECK(gio->Firmware.InterruptCount == 1);
+    CHECK(gio->Firmware.Interrupts[0].Controller != 0);
+    CHECK(gio->Firmware.Interrupts[0].Number == 0);
+    CHECK(gio->Firmware.Interrupts[0].Type == 4);
+    CHECK(gio->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+        PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
+    CHECK(gio->Binding == PlatformBindingAllowed && DmDeviceIsBindable(gio->DeviceId));
+    CHECK(gioAon->Binding == PlatformBindingAllowed && DmDeviceIsBindable(gioAon->DeviceId));
+
+    stage = DevicePrepare;
+    CHECK(DmHandleIoctl(1, gio->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+
+    memset(&query, 0, sizeof(query));
+    resolves = g_nativeLineResolves;
+    CHECK(DmHandleIoctl(1, gio->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
+        &query, sizeof(query)) == OS_ENOTSUPPORTED);
+    CHECK(g_nativeLineResolves == resolves + 1);
+
+    request = (struct DeviceInterruptSourceRequest) {
+        .Operation = DeviceInterruptSourceReserve,
+        .Allocation = 801,
+        .Index = 0
+    };
+    resolves = g_nativeLineResolves;
+    CHECK(DmHandleIoctl(1, gio->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    CHECK(g_nativeLineResolves == resolves + 1);
+    CHECK(gio->Interrupts[0].State == PlatformInterruptLeaseFree);
+
+    memset(&g_manifest, 0, sizeof(g_manifest));
+    CHECK(__ControllerRequest(gio, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+        DEVICE_CONTROLLER_GPIO) == OS_EOK);
+    CHECK(gio->Consumer.Controller != NULL &&
+          gio->Consumer.Controller->GpioNode == gio->Firmware.FirmwareNode);
+    CHECK(__ControllerRequest(gio, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+        DEVICE_CONTROLLER_GPIO) == OS_EOK);
+
+    stage = DeviceStop;
+    CHECK(DmHandleIoctl(1, gio->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+}
+
 static unsigned int
 __InventoryCount(struct PlatformBus* bus)
 {
@@ -637,6 +720,7 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     entry = __FindCompatible(bus, "brcm,bcm2712-sdhci");
     if (entry != NULL) {
         __Pi5Dma(bus, entry);
+        __CheckBcm2712Gpio(bus);
     }
     if (__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL) {
         __SupplyPi4(bus);
@@ -669,6 +753,10 @@ __Exercise(struct PlatformBus* bus, int synthetic)
         CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_RESOURCES,
             &resources, sizeof(resources)) == OS_EOK && g_ioCreated == created);
         __NativeRuntime(bus, entry);
+        __NativeUnsupportedInterrupts(
+            __FindCompatible(bus, "test,l2-device"),
+            __FindCompatible(bus, "test,mixed-irq")
+        );
         __NativeDependencies(bus, __FindCompatible(bus, "test,dependent"),
             __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
         __ControllerSynthetic(bus);

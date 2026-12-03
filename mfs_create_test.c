@@ -6,7 +6,8 @@
 // Production code compiled here: modules/filesystems/mfs/main.c (FsCreate,
 // FsClose), records.c, bucket_map.c and utilities.c, and the libds mstring
 // code. Doubles replace:
-// - FSStorageRead and FSStorageWrite (modules/filesystems/common/storage.c).
+// - FSStorageRead, FSStorageWrite and FSStorageFlush
+//   (modules/filesystems/common/storage.c).
 //   They copy sectors between the transfer buffer (or the caller's buffer of
 //   a file read or write) and an in-memory partition image. From a chosen
 //   write on, every read and write fails with OS_ENOENT
@@ -35,7 +36,11 @@
 #include <os/types/file.h>
 #include "../modules/filesystems/mfs/mfs.h"
 
+// The runners also build the MFS suites with -DTEST_SECTOR_SIZE=4096, for
+// disks with 4096-byte sectors.
+#ifndef TEST_SECTOR_SIZE
 #define TEST_SECTOR_SIZE        512
+#endif
 #define TEST_SECTORS_PER_BUCKET 8
 #define TEST_RESERVED_SECTORS   16
 #define TEST_MASTER_SECTOR      1
@@ -48,6 +53,7 @@
 #define TEST_USER_BUFFER_ID     43
 
 static int g_errors;
+static int g_warnings;
 
 // Trace lines MFS logged. mfs_runs_test.c checks that a file read or write
 // logs none, as each line costs a message to the system log.
@@ -61,6 +67,9 @@ OSSysLogWrite(
 {
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_errors++;
+    }
+    if (level == OSSYSLOGLEVEL_WARNING) {
+        g_warnings++;
     }
     if (level == OSSYSLOGLEVEL_TRACE) {
         g_traces++;
@@ -270,6 +279,31 @@ FSStorageWrite(
     return __Transfer(buffer, offset, sector, count, true, written);
 }
 
+// Storage flushes. g_writesAtFlush is the number of writes done before the
+// last flush, so a test can check that a record went out before it. A
+// removed disk fails a flush with OS_ENOENT, like every transfer.
+static int     g_flushes;
+static int     g_writesAtFlush = -1;
+static oserr_t g_flushResult = OS_EOK;
+
+// Called at the start of each flush. NULL calls nothing.
+static void (*g_beforeFlush)(void);
+
+oserr_t
+FSStorageFlush(
+    _In_ struct VFSStorageParameters* storageParameters)
+{
+    if (g_beforeFlush != NULL) {
+        g_beforeFlush();
+    }
+    g_flushes++;
+    g_writesAtFlush = g_writes;
+    if (g_removed) {
+        return OS_ENOENT;
+    }
+    return g_flushResult;
+}
+
 extern oserr_t FsCreate(void*, void*, mstring_t*, uint32_t, uint32_t, uint32_t, void**);
 extern oserr_t FsClose(void*, void*);
 
@@ -340,6 +374,10 @@ __Format(void)
     g_failReadAtSector = UINT64_MAX;
     g_failWriteAtSector = UINT64_MAX;
     g_beforeTransfer = NULL;
+    g_flushes = 0;
+    g_writesAtFlush = -1;
+    g_flushResult = OS_EOK;
+    g_beforeFlush = NULL;
 }
 
 static void

@@ -36,12 +36,13 @@ enum __ModuleCall {
     MODULE_CALL_WRITE,
     MODULE_CALL_TRUNCATE,
     MODULE_CALL_SEEK,
+    MODULE_CALL_FLUSH,
     MODULE_CALL_COUNT
 };
 
 static const char* g_moduleCallNames[MODULE_CALL_COUNT] = {
     "setup", "destroy", "fsstat", "open", "create", "close", "link", "unlink",
-    "readlink", "move", "read", "write", "truncate", "seek"
+    "readlink", "move", "read", "write", "truncate", "seek", "flush"
 };
 
 /**
@@ -134,6 +135,9 @@ static int                  g_moduleFailSkip;
 
 // What the double saw. Calls counts the requests the driver ran.
 static int g_moduleCalls[MODULE_CALL_COUNT];
+
+// The result a flush the driver runs answers with.
+static oserr_t g_moduleFlushResult = OS_EOK;
 static int g_moduleAbandons;
 static int g_moduleAnswersRead;
 
@@ -486,14 +490,19 @@ ctt_filesystem_setup(
     return __ModuleEnd();
 }
 
+// The flags of the last destroy request filed sent.
+static enum ctt_fs_destroy_flags g_moduleDestroyFlags;
+
 int
 ctt_filesystem_destroy(
-    _In_ gracht_client_t*               client,
-    _In_ struct gracht_message_context* context,
-    _In_ const uintptr_t                fsctx)
+    _In_ gracht_client_t*                client,
+    _In_ struct gracht_message_context*  context,
+    _In_ const uintptr_t                 fsctx,
+    _In_ const enum ctt_fs_destroy_flags flags)
 {
     bool run;
 
+    g_moduleDestroyFlags = flags;
     if (__ModuleBegin(context, MODULE_CALL_DESTROY, &run)) {
         return -1;
     }
@@ -828,6 +837,27 @@ ctt_filesystem_seek(
     return __ModuleEnd();
 }
 
+int
+ctt_filesystem_flush(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context,
+    _In_ const uintptr_t                fsctx,
+    _In_ const uintptr_t                fctx)
+{
+    bool run;
+
+    if (__ModuleBegin(context, MODULE_CALL_FLUSH, &run)) {
+        return -1;
+    }
+    if (run) {
+        struct __ModuleFileSystem* fileSystem = __ModuleFileSystem(fsctx);
+
+        assert(__ModuleHandle(fileSystem, fctx) != NULL);
+        g_moduleAnswer.Result = g_moduleFlushResult;
+    }
+    return __ModuleEnd();
+}
+
 // The answers.
 
 int
@@ -1006,6 +1036,18 @@ ctt_filesystem_seek_result(gracht_client_t* client, struct gracht_message_contex
     }
     *err_out = answer.Result;
     *result_out = answer.Value;
+    return 0;
+}
+
+int
+ctt_filesystem_flush_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* err_out)
+{
+    struct __ModuleAnswer answer;
+
+    if (__ModuleTakeAnswer(context, MODULE_CALL_FLUSH, &answer)) {
+        return -1;
+    }
+    *err_out = answer.Result;
     return 0;
 }
 

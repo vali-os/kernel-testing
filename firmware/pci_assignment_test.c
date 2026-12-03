@@ -204,6 +204,22 @@ __TestLimits(void)
     g_windows[0].BusBase = 0x1000;
     __Bar(1, 0, 1, 1, 0, 0x100);
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK && g_config[1][4] == 0x1001);
+
+    // A smaller BAR straddling the end of a tight window is PciBarOutsideWindow
+    // and must neither stay unplaced nor block a larger BAR from taking the
+    // start of that window first.
+    __Reset();
+    __Child(1, 0);
+    g_windows[0].BusBase = 0xc0000000;
+    g_windows[0].Length = 0x3000;
+    __Bar(1, 0, 2, 0, 0xc0001000, 0x4000);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarOutsideWindow);
+    g_nodes[1].Resources.Bars[0].Size = 0x1000;
+    __Bar(1, 1, 2, 0, 0xffffc000, 0x2000);
+    CHECK(g_nodes[1].Resources.Bars[1].State == PciBarOutsideWindow);
+    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
+    CHECK(g_nodes[1].Resources.Bars[1].State == PciBarAssigned && g_nodes[1].Resources.Bars[1].BusAddress == 0xc0000000);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarAssigned && g_nodes[1].Resources.Bars[0].BusAddress == 0xc0002000);
 }
 
 static void

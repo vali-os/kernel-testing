@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include <ctt_filesystem_service.h>
 #ifndef FILED_FILESYSTEM_SOURCE
 #define FILED_FILESYSTEM_SOURCE "../services/filed/filesystem.c"
 #endif
@@ -331,8 +333,9 @@ __RegisterDisk(
     disk->VFS = disk->FileSystem->VFS;
 }
 
-// The teardown sys_storage_unregister_invocation runs for a forced removal:
-// __StorageUnmount, then VFSStorageDelete and __StorageRemoveDirectory.
+// The teardown sys_storage_unregister_invocation runs for a disk that is
+// gone (destroy flags CTT_FS_DESTROY_FLAGS_STORAGE_GONE): __StorageUnmount,
+// then VFSStorageDelete and __StorageRemoveDirectory.
 static bool g_teardownDone;
 
 static void*
@@ -341,8 +344,8 @@ __TeardownThread(
 {
     struct __TestDisk* disk = argument;
 
-    assert(VFSFileSystemUnmount(disk->FileSystem, 1) == OS_EOK);
-    assert(VFSFileSystemDisconnectInterface(disk->FileSystem, 1) == OS_EOK);
+    assert(VFSFileSystemUnmount(disk->FileSystem, CTT_FS_DESTROY_FLAGS_STORAGE_GONE) == OS_EOK);
+    assert(VFSFileSystemDisconnectInterface(disk->FileSystem, CTT_FS_DESTROY_FLAGS_STORAGE_GONE) == OS_EOK);
     FileSystemDestroy(disk->FileSystem);
     assert(VFSNodeUnlink(g_rootScope, "/storage/test-disk") == OS_EOK);
     free(disk->Storage);

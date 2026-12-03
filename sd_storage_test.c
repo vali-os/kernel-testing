@@ -798,17 +798,17 @@ sys_storage_register(
 
 int
 sys_storage_unregister(
-    gracht_client_t*               client,
-    struct gracht_message_context* context,
-    const uuid_t                   driverId,
-    const uuid_t                   deviceId,
-    const uint8_t                  forced)
+    gracht_client_t*                         client,
+    struct gracht_message_context*           context,
+    const uuid_t                             driverId,
+    const uuid_t                             deviceId,
+    const enum sys_storage_unregister_reason reason)
 {
     struct vali_link_message* message = (struct vali_link_message*)context;
 
     assert(client == GetGrachtClient());
     assert(message->address.Data.GlobalHandleID == FILE_SERVICE);
-    __Event("unregister driver=%u device=%u forced=%u", driverId, deviceId, forced);
+    __Event("unregister driver=%u device=%u reason=%u", driverId, deviceId, (unsigned int)reason);
     return g_sendStatus;
 }
 
@@ -1919,6 +1919,45 @@ TestStorageStop(void)
     assert(SDStorageDestroy(g_adapter) == OS_EOK);
 }
 
+// A flush is answered at once, without a card command and without waiting
+// for queued requests. After a stop it gets the stop cause, as a transfer
+// would.
+static void
+TestStorageFlush(void)
+{
+    int events;
+
+    __Reset();
+    assert(SDStorageFlush(NULL) == OS_EINVALPARAMS);
+    __CreateAdapter(false);
+    events = g_eventCount;
+    assert(SDStorageFlush(g_adapter) == OS_EOK);
+    assert(g_eventCount == events);
+
+    // A queued write is not waited for: it is not covered by the flush.
+    __Transfer(1, SYS_TRANSFER_DIRECTION_WRITE, 7, 1);
+    g_holdPending = true;
+    __Run();
+    assert(g_pending != NULL && g_answers[1] == 0);
+    events = __CountEvents("CMD");
+    assert(SDStorageFlush(g_adapter) == OS_EOK);
+    assert(__CountEvents("CMD") == events && g_answers[1] == 0);
+    g_holdPending = false;
+    __Run();
+    assert(g_answers[1] == 1 && g_answerStatus[1] == OS_EOK);
+
+    // A removed card: the flush gets the stop cause, and the first cause
+    // stays after a second stop.
+    SDStorageStop(g_adapter, OS_ENOENT);
+    assert(SDStorageFlush(g_adapter) == OS_ENOENT);
+    SDStorageStop(g_adapter, OS_ECANCELLED);
+    assert(SDStorageFlush(g_adapter) == OS_ENOENT);
+    __Run();
+    assert(SDStorageDestroy(g_adapter) == OS_EOK);
+    g_adapter = NULL;
+    printf("SD storage flush passed\n");
+}
+
 // Requests that fail one after another without waiting end in a loop, not
 // in calls nested once per request: every answer comes from the same stack
 // depth.
@@ -2253,15 +2292,17 @@ TestStorageRegistration(void)
     assert(g_registrationDone == 4 && g_eventCount == 1);
     g_sendStatus = 0;
 
-    // Unregister passes OS_ENOENT on, and the forced flag.
+    // Unregister passes OS_ENOENT on, and sends the reason it is given
+    // (DRIVER_STOPPING is 2).
     g_eventCount = 0;
     g_statusDefault = GRACHT_MESSAGE_COMPLETED;
     g_filedResult = OS_ENOENT;
-    assert(SDStorageUnregister(g_adapter, true, __RegistrationDone, &g_registrationDone) == OS_EOK);
+    assert(SDStorageUnregister(g_adapter, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING, __RegistrationDone,
+                               &g_registrationDone) == OS_EOK);
     assert(SDStorageDestroy(g_adapter) == OS_EBUSY);
     __Run();
     EXPECT_EVENTS(
-        "unregister driver=41 device=5 forced=1",
+        "unregister driver=41 device=5 reason=2",
         "schedule 10000",
         "status",
         "unregister result",
@@ -2338,6 +2379,7 @@ main(void)
     TestStorageQueue();
     TestStorageDrainDepth();
     TestStorageStop();
+    TestStorageFlush();
     TestStorageAdmission();
     TestStorageStatAndSerial();
     TestStorageRegistration();

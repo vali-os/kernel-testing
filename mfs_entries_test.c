@@ -41,6 +41,7 @@ extern oserr_t FsRead(void*, void*, uuid_t, void*, size_t, size_t, size_t*);
 extern oserr_t FsWrite(void*, void*, uuid_t, void*, size_t, size_t, size_t*);
 extern oserr_t FsSeek(void*, void*, uint64_t, uint64_t*);
 extern oserr_t FsTruncate(void*, void*, uint64_t);
+extern oserr_t FsFlush(void*, void*);
 
 #define TEST_BUCKET_BYTES      (TEST_SECTORS_PER_BUCKET * TEST_SECTOR_SIZE)
 #define TEST_RECORDS_PER_BUCKET ((TEST_SECTORS_PER_BUCKET * TEST_SECTOR_SIZE) / sizeof(FileRecord_t))
@@ -570,6 +571,12 @@ __TestMountMemory(void)
     __FormatForMount();
     ((MasterRecord_t*)&g_image[TEST_MASTER_SECTOR * TEST_SECTOR_SIZE])->Magic = 0;
     __ExpectFailedMount("the check of the master record");
+
+    // An image made for the other sector size. Its sector numbers would point
+    // at the wrong bytes of the disk, so the mount must refuse it.
+    __FormatForMount();
+    ((BootRecord_t*)&g_image[0])->SectorSize = TEST_SECTOR_SIZE == 512 ? 4096 : 512;
+    __ExpectFailedMount("the check of the sector size");
     g_errors = 0;
 }
 

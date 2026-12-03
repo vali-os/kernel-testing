@@ -1,4 +1,4 @@
-"""Check the MSD disk registration order on a POSIX host with ASan/UBSan."""
+"""Check the MSD disk registration order and the cache flush on a POSIX host with ASan/UBSan."""
 import argparse
 import os
 from pathlib import Path
@@ -28,10 +28,40 @@ with tempfile.TemporaryDirectory(prefix='vali-msd-register-') as directory:
         command += ['-I', str(ROOT / include)]
     command += ['-I', directory]
     binary = str(output / 'test')
+    flush_binary = str(output / 'flush-test')
+    flush_command = command + [str(ROOT / 'testing/msd_flush_test.c'), '-o', flush_binary]
     command += [str(ROOT / 'testing/msd_register_test.c'), '-o', binary]
     subprocess.run(command, check=True)
     subprocess.run([binary], check=True)
+    subprocess.run(flush_command, check=True)
+    subprocess.run([flush_binary], check=True)
     if args.mutation_check:
+        source = ROOT / 'modules/storage/msd/functions.c'
+        for before, after, reason in (
+            ('        device->SyncCache = MsdSyncCacheRejected;\n', '',
+             'rejected flush command not remembered'),
+            ('    if (senseKey == __SENSE_KEY_ILLEGAL_REQUEST) {', '    if (true) {',
+             'every rejected flush taken as nothing to flush'),
+            ('    memset(device->StatusBlock, 0, sizeof(MsdCommandStatus_t));\n', '',
+             'status block of an earlier command read for the flush'),
+            ('    if (device->Protocol != ProtocolBulk || device->SyncCache == MsdSyncCacheRejected) {',
+             '    if (device->SyncCache == MsdSyncCacheRejected) {',
+             'SYNCHRONIZE CACHE sent over a UFI transport'),
+            ('           status->Status == MSD_CSW_FAIL;', '           status->Status != MSD_CSW_OK;',
+             'phase error taken as a rejected command'),
+            ('           status->Signature == MSD_CSW_OK_SIGNATURE &&\n', '',
+             'CSW with a wrong signature taken as a rejected command'),
+            ('           (status->Tag & 0xFFFFFF00) == MSD_TAG_SIGNATURE &&\n', '',
+             'CSW with a wrong tag taken as a rejected command'),
+        ):
+            text = source.read_text()
+            assert text.count(before) == 1, before
+            mutant = output / 'functions.c'
+            mutant.write_text(text.replace(before, after))
+            subprocess.run(flush_command + [f'-DMSD_FUNCTIONS_SOURCE="{mutant}"'], check=True)
+            if subprocess.run([flush_binary], capture_output=True).returncode == 0:
+                raise RuntimeError('Undetected regression: ' + reason)
+            print('Rejected mutation: ' + reason, flush=True)
         source = ROOT / 'modules/storage/msd/main.c'
         for before, after, reason in (
             ('    list_append(&g_devices, &msdDevice->Header);\n    MSDDeviceRegisterStorage(msdDevice);\n',
@@ -39,6 +69,12 @@ with tempfile.TemporaryDirectory(prefix='vali-msd-register-') as directory:
              'disk listed after it is registered with filed'),
             ('    if (usbDevice == NULL) {\n', '    if (0) {\n',
              'unreadable device description not rejected'),
+            ('    return MSDDeviceDestroy(MsdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);',
+             '    return MSDDeviceDestroy(MsdDevice, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);',
+             'a detached device unregistered as a stopping driver'),
+            ('    MSDDeviceDestroy(Element->value, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);',
+             '    MSDDeviceDestroy(Element->value, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);',
+             'an unload unregisters its disks as gone'),
         ):
             text = source.read_text()
             assert text.count(before) == 1, before

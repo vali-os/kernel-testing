@@ -64,11 +64,16 @@ static struct DMASegment g_segments[300];
 static uint32_t g_segmentCount;
 static oserr_t g_responseStatus;
 static size_t g_responseSectors;
+static int g_flushResponses;
+static oserr_t g_flushStatus;
 static void (*g_responseHook)(void);
 static usched_task_fn g_worker;
 static int g_warnings;
 static int g_hostErrno;
 static AhciDevice_t* g_logicalDevice;
+// The unregister calls of the port code, and the reason of the last one.
+static int g_unregisters;
+static enum sys_storage_unregister_reason g_unregisterReason;
 static oserr_t g_ioctlStatus;
 
 static void*
@@ -504,10 +509,13 @@ AhciManagerRegisterDevice(
 void
 AhciManagerUnregisterDevice(
     _In_ AhciController_t* controller,
-    _In_ AhciPort_t* port)
+    _In_ AhciPort_t* port,
+    _In_ enum sys_storage_unregister_reason reason)
 {
     (void)controller;
     (void)port;
+    g_unregisters++;
+    g_unregisterReason = reason;
 }
 void
 AhciManagerHandleControlResponse(
@@ -626,6 +634,17 @@ ctt_storage_transfer_response(
         g_responseHook = NULL;
         hook();
     }
+    return 0;
+}
+
+int
+ctt_storage_flush_response(
+    _In_ struct gracht_message* message,
+    _In_ const oserr_t status)
+{
+    (void)message;
+    g_flushResponses++;
+    g_flushStatus = status;
     return 0;
 }
 

@@ -117,6 +117,34 @@ __MakeMode(
     return video;
 }
 
+// A 16 bit RGB565 mode, the format of the Raspberry Pi 5 firmware framebuffer.
+static OSBootVideoDescriptor_t
+__MakeMode16(
+    _In_ size_t width,
+    _In_ size_t height,
+    _In_ size_t padding)
+{
+    OSBootVideoDescriptor_t video = __MakeMode(width, height, 0);
+
+    video.BytesPerScanline = width * 2 + padding;
+    video.DepthBits        = 16;
+    video.Blue             = (VideoColorComponent_t) { 0, 0x1F };
+    video.Green            = (VideoColorComponent_t) { 5, 0x3F };
+    video.Red              = (VideoColorComponent_t) { 11, 0x1F };
+    video.Alpha            = (VideoColorComponent_t) { 0, 0 };
+    return video;
+}
+
+static uint16_t*
+__Pixel16(
+    _In_ void*                          pixels,
+    _In_ const OSBootVideoDescriptor_t* video,
+    _In_ uint32_t                       x,
+    _In_ uint32_t                       y)
+{
+    return (uint16_t*)((uint8_t*)pixels + (size_t)y * video->BytesPerScanline) + x;
+}
+
 static uint32_t*
 __Pixel(
     _In_ void*                          pixels,
@@ -347,6 +375,19 @@ __TestFramebufferCheckMode(void)
     video.BytesPerScanline = 64 * 4 - 1;
     CHECK(FramebufferCheckMode(&video) == OS_ENOTSUPPORTED);
 
+    // A 16 bit mode needs two bytes per pixel in a scanline. Two bytes per
+    // pixel are too few for a 32 bit mode.
+    video = __MakeMode16(64, 40, 0);
+    CHECK(FramebufferCheckMode(&video) == OS_EOK);
+    video.BytesPerScanline = 64 * 2 - 1;
+    CHECK(FramebufferCheckMode(&video) == OS_ENOTSUPPORTED);
+    video = __MakeMode(64, 40, 0);
+    video.BytesPerScanline = 64 * 2;
+    CHECK(FramebufferCheckMode(&video) == OS_ENOTSUPPORTED);
+    video = __MakeMode16(64, 40, 0);
+    video.DepthBits = 8;
+    CHECK(FramebufferCheckMode(&video) == OS_ENOTSUPPORTED);
+
     // One cell plus the margin on both sides is the smallest usable mode.
     video = __MakeMode(2 * FRAMEBUFFER_MARGIN + g_fontWidth, 40, 0);
     CHECK(FramebufferCheckMode(&video) == OS_ENOTSUPPORTED);
@@ -428,6 +469,61 @@ __TestFramebufferDraw(void)
     FramebufferDrawGrid(&framebuffer, &grid);
     CHECK(__CellShows(pixels, &video, 0, 0, 'B', 0x00FF00));
     CHECK(*__Pixel(pixels, &video, FRAMEBUFFER_MARGIN, FRAMEBUFFER_MARGIN + g_fontHeight) == 0x01020304);
+
+    TextGridDestroy(&grid);
+    FramebufferDestroy(&framebuffer);
+    free(pixels);
+}
+
+// The Raspberry Pi 5 firmware framebuffer: RGB565, 2 bytes per pixel. Each
+// pixel is written as 16 bits, so the next pixel and the scanline padding are
+// left alone.
+static void
+__TestFramebufferDraw16(void)
+{
+    OSBootVideoDescriptor_t video = __MakeMode16(64, 40, 6);
+    Framebuffer_t           framebuffer;
+    TextGrid_t              grid;
+    uint8_t*                pixels = malloc(video.BytesPerScanline * video.Height);
+    uint32_t                left = FRAMEBUFFER_MARGIN;
+    uint32_t                top = FRAMEBUFFER_MARGIN;
+    uint32_t                glyph = 0;
+
+    CHECK(pixels != NULL);
+    __FillPixels(pixels, &video, 0xAA);
+    CHECK(FramebufferCreate(&framebuffer, &video, pixels) == OS_EOK);
+    CHECK(framebuffer.BytesPerPixel == 2);
+    CHECK(FramebufferColor(&framebuffer, 0xFF0000) == 0xF800);
+    CHECK(FramebufferColor(&framebuffer, 0x00FF00) == 0x07E0);
+
+    FramebufferClear(&framebuffer);
+    for (uint32_t y = 0; y < video.Height; y++) {
+        for (uint32_t x = 0; x < video.Width; x++) {
+            CHECK(*__Pixel16(pixels, &video, x, y) == 0);
+        }
+    }
+
+    for (uint32_t i = 0; i < g_fontCharCount; i++) {
+        if (g_fontIndices[i] == 'A') {
+            glyph = i;
+            break;
+        }
+    }
+
+    CHECK(TextGridCreate(&grid, framebuffer.Columns, framebuffer.Rows) == OS_EOK);
+    TextGridWrite(&grid, 0xFF0000, "A");
+    FramebufferDrawGrid(&framebuffer, &grid);
+    for (uint32_t y = 0; y < g_fontHeight; y++) {
+        for (uint32_t x = 0; x < g_fontWidth + 1; x++) {
+            bool set = (g_font[glyph * g_fontHeight + y] & (0x80 >> x)) != 0;
+            CHECK(*__Pixel16(pixels, &video, left + x, top + y) == (set ? 0xF800 : 0));
+        }
+    }
+
+    // The whole line, padding included, comes from Scratch, which starts out
+    // zeroed. Nothing is written past the end of the line.
+    CHECK(*__Pixel16(pixels, &video, video.Width - 1, top) == 0);
+    CHECK(pixels[video.BytesPerScanline * video.Height - 1] == 0);
 
     TextGridDestroy(&grid);
     FramebufferDestroy(&framebuffer);
@@ -535,6 +631,7 @@ main(void)
     __TestFramebufferCheckMode();
     __TestFramebufferColor();
     __TestFramebufferDraw();
+    __TestFramebufferDraw16();
     __TestConsoleSetupFailures();
     __TestConsole();
     printf("syslogd console tests passed\n");

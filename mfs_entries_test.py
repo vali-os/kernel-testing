@@ -1,6 +1,6 @@
 """Check MFS directory expansion, unlink, seek in an empty file and the memory of
 a mount, with the real MFS code, on a POSIX host with ASan/UBSan and
-LeakSanitizer."""
+LeakSanitizer. The cases run with 512-byte and with 4096-byte sectors."""
 import argparse
 import os
 from pathlib import Path
@@ -61,7 +61,20 @@ MUTATIONS = (
      (('    mstr_delete(mfs->Label);\n    mstr_delete(mfs->RootEntry.Name);\n',
        '    mstr_delete(mfs->Label);\n'),),
      'the name of the root of a mount is not freed'),
+    (MFS + 'main.c',
+     (('    if (bootRecord->SectorSize != mfs->SectorSize) {',
+       '    if (false) {'),),
+     'an image made for another sector size is mounted'),
+    (MFS + 'records.c',
+     (('        recordCount = (MFS_SECTORCOUNT(mfs, link.Length) * mfs->SectorSize) / sizeof(FileRecord_t);',
+       '        recordCount = (mfs->SectorsPerBucket * link.Length) / 2;'),),
+     'a directory run holds two sectors per record, which is only true for 512-byte sectors'),
 )
+# Mutations that only show with one sector size. The others run with 512-byte
+# sectors.
+MUTATION_SECTOR_SIZE = {
+    'a directory run holds two sectors per record, which is only true for 512-byte sectors': 4096,
+}
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
@@ -85,6 +98,11 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-entries-') as directory:
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'modules/filesystems/common/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+    # MFS reads the destroy flags of the filesystem contract.
+    subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
+                    '--service', str(ROOT / 'protocols/contracts/filesystem.gr'),
+                    '--out', directory, '--lang-c', '--client', '--server'], check=True)
+    flags += ['-I' + directory]
     binary = str(output / 'test')
     # The mount memory case relies on LeakSanitizer, which reports a leak at
     # exit and then fails the run.
@@ -97,13 +115,18 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-entries-') as directory:
         subprocess.run([flag for flag in flags if flag != '-Werror'] +
                        ['-w', '-c', str(ROOT / path), '-o', library[-1]], check=True)
 
-    def build(replacements=None):
+    # The image is built with 512-byte sectors unless sector_size says
+    # otherwise. The cases run once more with 4096-byte sectors, the size of
+    # NVMe namespaces and other disks formatted that way.
+    def build(replacements=None, sector_size=512):
         sources = [str(ROOT / 'testing/mfs_entries_test.c')]
         sources += [(replacements or {}).get(path, str(ROOT / path)) for path in SOURCES]
-        subprocess.run(flags + sources + library + ['-o', binary], check=True)
+        subprocess.run(flags + ['-DTEST_SECTOR_SIZE=%d' % sector_size] + sources + library + ['-o', binary],
+                       check=True)
 
-    build()
-    subprocess.run([binary], check=True, timeout=120, env=environment)
+    for sector_size in (512, 4096):
+        build(sector_size=sector_size)
+        subprocess.run([binary], check=True, timeout=120, env=environment)
     if args.mutation_check:
         for path, edits, reason in MUTATIONS:
             text = (ROOT / path).read_text()
@@ -114,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-entries-') as directory:
             text = text.replace('#include "mfs.h"', '#include "' + str(ROOT / MFS / 'mfs.h') + '"')
             mutant = output / ('mutant_' + Path(path).name)
             mutant.write_text(text)
-            build(replacements={path: str(mutant)})
+            build(replacements={path: str(mutant)}, sector_size=MUTATION_SECTOR_SIZE.get(reason, 512))
             result = subprocess.run([binary], capture_output=True, text=True, timeout=120, env=environment)
             if result.returncode == 0:
                 raise RuntimeError('Undetected regression: ' + reason)

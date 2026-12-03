@@ -151,7 +151,57 @@ __ServiceCases(void)
         1
     );
     __CheckService("service:\n  path: /service/test\n", 0, 0);
-    puts("Service capability lists: following path, end of mapping, dependencies, empty and absent passed");
+    __CheckService(
+        "service:\n  capabilities:\n    - power-control\n  path: /service/test\n",
+        CAPABILITY_POWER_CONTROL,
+        0
+    );
+    puts("Service capability lists: following path, end of mapping, dependencies, empty, absent and "
+         "power-control passed");
+}
+
+// Reads a whole manifest file. The caller frees the text.
+static char*
+__ReadFile(
+    _In_  const char* path,
+    _Out_ size_t*     lengthOut)
+{
+    FILE* file;
+    char* text;
+    long  length;
+
+    file = fopen(path, "rb");
+    CHECK(file != NULL);
+    CHECK(fseek(file, 0, SEEK_END) == 0);
+    length = ftell(file);
+    CHECK(length > 0);
+    CHECK(fseek(file, 0, SEEK_SET) == 0);
+    text = malloc((size_t)length);
+    CHECK(text != NULL);
+    CHECK(fread(text, 1, (size_t)length, file) == (size_t)length);
+    fclose(file);
+    *lengthOut = (size_t)length;
+    return text;
+}
+
+// Parses a service manifest from a file and checks its capabilities.
+static int
+__CheckServiceFile(
+    _In_ const char*    path,
+    _In_ Capabilities_t expected)
+{
+    struct SystemService service = {0};
+    size_t               length;
+    char*                yaml;
+
+    yaml = __ReadFile(path, &length);
+    CHECK(PSParseServiceYAML(&service, (const uint8_t*)yaml, length) == OS_EOK);
+    CHECK(service.Capabilities == expected);
+    mstr_delete(service.APIPath);
+    list_clear(&service.Dependencies, __FreeDependency, NULL);
+    free(yaml);
+    printf("%s: capabilities=0x%x\n", path, expected);
+    return 0;
 }
 
 int
@@ -161,31 +211,27 @@ main(
 {
     struct DriverConfiguration* driver;
     Capabilities_t              expected;
-    FILE*                       file;
     char*                       yaml;
-    long                        length;
+    size_t                      length;
 
     if (argc == 1) {
         __ServiceCases();
         return 0;
     }
 
+    // "--service <file> <mask>" checks a service manifest, "<file> <mask>"
+    // a driver manifest.
+    if (argc == 4 && strcmp(argv[1], "--service") == 0) {
+        return __CheckServiceFile(argv[2], (Capabilities_t)strtoul(argv[3], NULL, 0));
+    }
+
     CHECK(argc == 3);
     expected = (Capabilities_t)strtoul(argv[2], NULL, 0);
-    file = fopen(argv[1], "rb");
-    CHECK(file != NULL);
-    CHECK(fseek(file, 0, SEEK_END) == 0);
-    length = ftell(file);
-    CHECK(length > 0);
-    CHECK(fseek(file, 0, SEEK_SET) == 0);
-    yaml = malloc((size_t)length);
-    CHECK(yaml != NULL);
-    CHECK(fread(yaml, 1, (size_t)length, file) == (size_t)length);
-    fclose(file);
+    yaml = __ReadFile(argv[1], &length);
 
     driver = calloc(1, sizeof(*driver));
     CHECK(driver != NULL);
-    CHECK(DmDriverConfigParseYaml((const uint8_t*)yaml, (size_t)length, driver) == OS_EOK);
+    CHECK(DmDriverConfigParseYaml((const uint8_t*)yaml, length, driver) == OS_EOK);
     CHECK(driver->Capabilities == expected);
     DmDriverConfigDestroy(driver);
     free(yaml);

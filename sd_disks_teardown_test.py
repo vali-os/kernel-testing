@@ -68,6 +68,14 @@ MUTATIONS = (
     ("transfer for an unknown ID left unanswered", "disks.c",
      "    status = ctt_storage_transfer_response(message, OS_ENOENT, 0);\n",
      "    status = 0;\n"),
+    ("flush for an unknown ID answered as stored", "disks.c",
+     "    oserr_t        oserr = OS_ENOENT;\n    int            status;\n\n    // SDStorageFlush",
+     "    oserr_t        oserr = OS_EOK;\n    int            status;\n\n    // SDStorageFlush"),
+    ("flush calls the adapter after the disk lock is dropped", "disks.c",
+     "    if (entry != NULL) {\n        oserr = SDStorageFlush(entry->Adapter);\n    }\n"
+     "    usched_mtx_unlock(&g_diskLock);\n",
+     "    usched_mtx_unlock(&g_diskLock);\n"
+     "    if (entry != NULL) {\n        oserr = SDStorageFlush(entry->Adapter);\n    }\n"),
     ("every teardown pass waits again", "teardown.c",
      "    if (state == SDSlotTeardownNotStarted) {\n        status = __StopFirstTime(teardown, *slot);",
      "    if (state == SDSlotTeardownNotStarted || state == SDSlotTeardownLate) {\n"

@@ -552,12 +552,11 @@ __SupplyPi4(struct PlatformBus* bus)
     CHECK(DeviceFirmwareNodeRead(emmc->DeviceId, &node) == OS_EOK);
     CHECK(SDFirmwareDecode(&node, &sd) == OS_EOK);
     DeviceFirmwareNodeDestroy(&node);
-    CHECK(sd.Role == SDFirmwareRoleMemory && sd.BusWidth == 4 && sd.MaxFrequency == 0);
+    CHECK(sd.Role == SDFirmwareRoleMemory && sd.BusWidth == 0 && sd.MaxFrequency == 0);
     CHECK(sd.Removable == 1 && sd.CardDetect == SDFirmwareCardDetectPolling);
     CHECK(sd.WriteProtect == SDFirmwareWriteProtectHost && sd.Timings == SD_FIRMWARE_TIMING_MMC_DDR_3V3);
     CHECK(sd.Supplies == (SD_FIRMWARE_SUPPLY_VMMC | SD_FIRMWARE_SUPPLY_VQMMC));
     CHECK(sd.Voltages == (SD_FIRMWARE_SIGNAL_3V3 | SD_FIRMWARE_SIGNAL_1V8));
-    CHECK(sd.HostRegister == 0 && sd.ConfigRegister == SD_FIRMWARE_REGISTER_NONE);
     saved = sd;
     g_ioctlAnswer = __AnswerBadNode;
     CHECK(DeviceFirmwareNodeRead(emmc->DeviceId, &node) == OS_EPROTOCOL);

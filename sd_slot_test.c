@@ -1283,17 +1283,29 @@ sys_storage_register(
     return 0;
 }
 
+// The name of an unregister reason in the event list.
+static const char*
+__ReasonName(
+    _In_ enum sys_storage_unregister_reason reason)
+{
+    switch (reason) {
+        case SYS_STORAGE_UNREGISTER_REASON_DISK_GONE:       return "gone";
+        case SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING: return "stopping";
+        default:                                            return "unknown";
+    }
+}
+
 int
 sys_storage_unregister(
-    gracht_client_t*               client,
-    struct gracht_message_context* context,
-    const uuid_t                   driverId,
-    const uuid_t                   deviceId,
-    const uint8_t                  forced)
+    gracht_client_t*                         client,
+    struct gracht_message_context*           context,
+    const uuid_t                             driverId,
+    const uuid_t                             deviceId,
+    const enum sys_storage_unregister_reason reason)
 {
     (void)context;
     assert(client == GetGrachtClient() && driverId == DRIVER_ID);
-    __Event("unregister device=%u forced=%u", deviceId, forced);
+    __Event("unregister device=%u reason=%s", deviceId, __ReasonName(reason));
     return 0;
 }
 
@@ -1492,6 +1504,20 @@ __Transfer(
         return;
     }
     SDStorageTransfer(adapter, message, direction, firstSector, sectorCount, &g_transfer);
+}
+
+// A ctt_storage flush through the disk list's lookup. An ID that is not
+// listed gets OS_ENOENT, as disks.c does.
+static oserr_t
+__Flush(
+    _In_ uuid_t storageId)
+{
+    SDStorage_t* adapter = __ListedAdapter(storageId);
+
+    if (adapter == NULL) {
+        return OS_ENOENT;
+    }
+    return SDStorageFlush(adapter);
 }
 
 static void
@@ -1827,7 +1853,9 @@ TestDetectLine(void)
     mark = g_eventCount;
     __Run(10 * SECOND_US);
     assert(__Count("CMD", mark) == 0);
+    // The slot stops with the card still in it: filed may flush the disk.
     __StopSlot(OS_EOK);
+    __Expect("unregister device=100 reason=stopping", mark);
 
     // Without a card: nothing at all until the insertion event.
     __Reset();
@@ -1844,7 +1872,7 @@ TestDetectLine(void)
     mark = g_eventCount;
     __PullCard();
     __Run(SECOND_US);
-    assert(__Expect("disk removed 100", mark) < __Expect("unregister device=100 forced=1", mark));
+    assert(__Expect("disk removed 100", mark) < __Expect("unregister device=100 reason=gone", mark));
     assert(!__AnyListed());
     mark = g_eventCount;
     __Run(30 * SECOND_US);
@@ -1872,12 +1900,17 @@ TestRemovalWithRequests(void)
     __Write(3, FIRST_STORAGE_ID, 16, 8);
     __Run(0);
     assert(g_pending != NULL && g_answers[1] == 0);
+    // A flush does not wait for the queued requests and sends no command.
     removed = g_eventCount;
+    assert(__Flush(FIRST_STORAGE_ID) == OS_EOK);
+    assert(g_eventCount == removed && g_answers[1] == 0);
     __PullCard();
     __Run(SECOND_US);
     for (i = 1; i <= 3; i++) {
         __ExpectAnswer(i, OS_ENOENT, 0);
     }
+    // The removed card's disk is gone, so a flush for it gets OS_ENOENT.
+    assert(__Flush(FIRST_STORAGE_ID) == OS_ENOENT);
     // Only the first request reached the card.
     assert(__SectorCommands(0) == 1);
     assert(__Expect("disk removed 100", removed) < __Expect("unregister device=100", removed));
@@ -1891,6 +1924,7 @@ TestRemovalWithRequests(void)
     __Run(SECOND_US);
     __Expect("CMD13", removed);
     __Expect("disk removed 100", removed);
+    __Expect("unregister device=100 reason=gone", removed);
     __Expect("unregister answer 0", removed);
     assert(__CountLogs("does not answer") == 1);
     removed = g_setupCount;
@@ -2185,6 +2219,7 @@ TestRecoveryLadder(void)
     __ExpectAnswer(3, OS_ETIMEOUT, 0);
     assert(__Find("CMD0", mark) < 0);
     __Expect("disk removed 100", mark);
+    __Expect("unregister device=100 reason=gone", mark);
     __Expect("unregister answer 0", mark);
     assert(__CountLogs("taking it away") == 1);
     // The failed card stays unused: no probing while it is in the slot.
@@ -2273,6 +2308,7 @@ TestHostFailedFromReady(void)
     __Run(500000);
     assert(g_hostFailedCount == 1);
     __Expect("disk removed 100", mark);
+    __Expect("unregister device=100 reason=gone", mark);
     __Expect("unregister answer 0", mark);
     // The kept chunk: mapped and attached, never released.
     assert(g_attached[1] && __LiveMappingsOf(1) == 1);
@@ -3089,6 +3125,12 @@ TestMmcDevice(void)
     __Run(0);
     __ExpectAnswer(1, OS_EOK, 1);
     __Expect("data CMD17 card=A arg=0x40 blocks=1 mask=0xfd390080", mark);
+
+    // Setup left the write cache off, so a flush sends no CMD6 FLUSH_CACHE.
+    mark = g_eventCount;
+    assert(__Flush(FIRST_STORAGE_ID) == OS_EOK);
+    __Run(0);
+    assert(__Count("CMD6", mark) == 0);
 
     // A recovery: the read fails three times, CMD13, and the setup again,
     // SD first. The same device comes back as the same disk.

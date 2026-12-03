@@ -27,7 +27,7 @@ LIBRARY_SOURCES = ['librt/libds/' + path for path in (
 
 # Every Fs* function that filed calls on a mounted filesystem.
 ENTRY_POINTS = ('FsOpen', 'FsCreate', 'FsClose', 'FsStat', 'FsUnlink', 'FsLink', 'FsReadLink',
-                'FsMove', 'FsRead', 'FsWrite', 'FsSeek', 'FsTruncate')
+                'FsMove', 'FsRead', 'FsWrite', 'FsSeek', 'FsTruncate', 'FsFlush')
 LOCK = '    usched_mtx_lock(&mfs->Lock);\n'
 UNLOCK = '    usched_mtx_unlock(&mfs->Lock);\n'
 
@@ -66,13 +66,49 @@ def replaced(text, before, after):
 MUTATIONS = [(MFS + 'main.c', (lambda text, name=name: without_lock(text, name)),
               '%s runs without the lock' % name) for name in ENTRY_POINTS]
 MUTATIONS += [(MFS + 'main.c', (lambda text, name=name: early_error_return(text, name)),
-               '%s keeps the lock after an error' % name) for name in ('FsOpen', 'FsClose', 'FsTruncate')]
+               '%s keeps the lock after an error' % name) for name in ('FsOpen', 'FsClose', 'FsTruncate', 'FsFlush')]
 MUTATIONS += [
     (MFS + 'main.c',
      lambda text: replaced(text,
                            '    if (usched_mtx_trylock(&fileSystem->Lock) != 0) {\n',
                            '    if (false) {\n'),
      'FsDestroy frees a mount whose lock is held'),
+    (MFS + 'main.c',
+     lambda text: replaced(text,
+                           '        oserr = FSStorageFlush(&fileSystem->Storage);\n',
+                           '        oserr = OS_EOK;\n'),
+     'FsDestroy does not flush the storage'),
+    (MFS + 'main.c',
+     lambda text: replaced(text,
+                           '            WARNING("FsDestroy failed to flush the storage, unmounting anyway: %u", oserr);\n',
+                           '            return oserr;\n'),
+     'a failed flush stops FsDestroy'),
+    (MFS + 'main.c',
+     lambda text: replaced(text,
+                           '    if (unmountFlags & CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {\n',
+                           '    if (false) {\n'),
+     'FsDestroy flushes a storage that is gone'),
+    (MFS + 'main.c',
+     lambda text: replaced(text,
+                           '    if (unmountFlags & CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {\n',
+                           '    if (true) {\n'),
+     'FsDestroy never flushes'),
+    (MFS + 'main.c',
+     lambda text: replaced(replaced(text,
+                                    '    if (unmountFlags & CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {\n',
+                                    '    (void)usched_mtx_trylock(&fileSystem->Lock);\n'
+                                    '    if (unmountFlags & CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {\n'),
+                           '    if (usched_mtx_trylock(&fileSystem->Lock) != 0) {\n',
+                           '    usched_mtx_unlock(&fileSystem->Lock);\n'
+                           '    if (usched_mtx_trylock(&fileSystem->Lock) != 0) {\n'),
+     'FsDestroy flushes with the lock held'),
+    (MFS + 'main.c',
+     lambda text: replaced(text,
+                           '    usched_mtx_unlock(&mfs->Lock);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n'
+                           '    oserr = FSStorageFlush(&mfs->Storage);\n',
+                           '    if (oserr != OS_EOK) {\n        usched_mtx_unlock(&mfs->Lock);\n        return oserr;\n    }\n\n'
+                           '    oserr = FSStorageFlush(&mfs->Storage);\n    usched_mtx_unlock(&mfs->Lock);\n'),
+     'FsFlush flushes the storage with the lock held'),
     (MFS + 'main.c',
      lambda text: replaced(text,
                            '    source->Name = targetName;\n    oserr = MfsUpdateRecord(mfs, source, MFS_ACTION_RENAME);\n',
@@ -104,6 +140,11 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-lock-') as directory:
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'modules/filesystems/common/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+    # MFS reads the destroy flags of the filesystem contract.
+    subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
+                    '--service', str(ROOT / 'protocols/contracts/filesystem.gr'),
+                    '--out', directory, '--lang-c', '--client', '--server'], check=True)
+    flags += ['-I' + directory]
     binary = str(output / 'test')
 
     library = []

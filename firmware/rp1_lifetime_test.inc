@@ -44,7 +44,8 @@ __Rp1HostLifetime(
     CHECK(endpoint->Header != NULL);
     endpoint->Header->VendorId = RP1_VENDOR_ID;
     endpoint->Header->DeviceId = RP1_DEVICE_ID;
-    endpoint->Header->Revision = RP1_REVISION_C0;
+    // C0 parts report PCI revision 0. The chip ID decides (RP1_CHIP_ID_C0).
+    endpoint->Header->Revision = 0;
     endpoint->Handler = &g_rp1PciHandler;
     endpoint->Resources.Firmware = firmware;
     memcpy(endpoint->Resources.Bars, bars, sizeof(endpoint->Resources.Bars));

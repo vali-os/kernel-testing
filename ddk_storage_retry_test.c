@@ -1,8 +1,8 @@
-// Checks the busy retry in StorageTransfer (librt/libddk/services/storage.c). The
-// production source is compiled into this file. Doubles replace the grant
-// token calls, the ctt_storage transfer IPC, the gracht wait and the usched
-// sleep. The sleep moves a fake clock, so the total wait can be checked
-// without waiting.
+// Checks the busy retry in StorageTransfer and StorageFlush
+// (librt/libddk/services/storage.c). The production source is compiled into
+// this file. Doubles replace the grant token calls, the ctt_storage transfer
+// and flush IPC, the gracht wait and the usched sleep. The sleep moves a fake
+// clock, so the total wait can be checked without waiting.
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -39,6 +39,7 @@ static size_t  g_answerSectors[TEST_MAX_ATTEMPTS];
 static int     g_answerCount;
 static bool    g_sendFails;
 static bool    g_awaitFails;
+static bool    g_resultFails;
 static oserr_t g_tokenResult = OS_EOK;
 
 // Grant tokens. Token IDs start at 100 and grow by one per created token.
@@ -108,6 +109,37 @@ ctt_storage_transfer(
     assert(g_attempts < TEST_MAX_ATTEMPTS);
     g_attemptToken[g_attempts++] = token;
     return g_sendFails ? -1 : 0;
+}
+
+// A flush carries no buffer, so no grant token may exist while it is sent.
+int
+ctt_storage_flush(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context,
+    _In_ const uuid_t                   deviceId)
+{
+    assert(deviceId == TEST_DEVICE);
+    assert(((struct vali_link_message*)context)->address.Data.GlobalHandleID == TEST_DRIVER);
+    assert(g_tokensCreated == 0);
+    assert(g_attempts < TEST_MAX_ATTEMPTS);
+    g_attempts++;
+    return g_sendFails ? -1 : 0;
+}
+
+int
+ctt_storage_flush_result(
+    _In_  gracht_client_t*               client,
+    _In_  struct gracht_message_context* context,
+    _Out_ oserr_t*                       statusOut)
+{
+    int index = g_attempts - 1 < g_answerCount ? g_attempts - 1 : g_answerCount - 1;
+
+    assert(index >= 0);
+    if (g_resultFails) {
+        return -1;
+    }
+    *statusOut = g_answers[index];
+    return 0;
 }
 
 int
@@ -212,6 +244,7 @@ __Reset(void)
     g_answerCount = 0;
     g_sendFails = false;
     g_awaitFails = false;
+    g_resultFails = false;
     g_tokenResult = OS_EOK;
     g_nextToken = 100;
     g_tokensCreated = 0;
@@ -365,6 +398,64 @@ __TestNoRetryOnOtherErrors(void)
     puts("ddk storage retry: no retry on other errors passed");
 }
 
+static void
+__TestFlush(void)
+{
+    // Success at once, without a retry or a grant token.
+    __Reset();
+    __Answer(OS_EOK, 0);
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EOK);
+    assert(g_attempts == 1 && g_sleeps == 0 && g_tokensCreated == 0);
+
+    // Busy answers are sent again every 20 ms, and the last allowed retry
+    // can still succeed.
+    __Reset();
+    for (int i = 0; i < TEST_RETRY_COUNT; i++) {
+        __Answer(OS_EBUSY, 0);
+    }
+    __Answer(OS_EOK, 0);
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EOK);
+    assert(g_attempts == TEST_RETRY_COUNT + 1 && g_sleeps == TEST_RETRY_COUNT);
+    assert(g_sleptNs == 1LL * NSEC_PER_SEC);
+
+    // A driver that stays busy gets one first attempt and 50 retries.
+    __Reset();
+    __Answer(OS_EBUSY, 0);
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EBUSY);
+    assert(g_attempts == TEST_RETRY_COUNT + 1 && g_sleeps == TEST_RETRY_COUNT);
+    assert(g_sleptNs == 1LL * NSEC_PER_SEC);
+
+    // Other driver results, for example a removed disk, are not retried.
+    __Reset();
+    __Answer(OS_EBUSY, 0);
+    __Answer(OS_ENOENT, 0);
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_ENOENT);
+    assert(g_attempts == 2 && g_sleeps == 1);
+    __Reset();
+    __Answer(OS_EDEVFAULT, 0);
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EDEVFAULT);
+    assert(g_attempts == 1 && g_sleeps == 0);
+
+    // Transport failures: the request cannot be sent, the wait ends without
+    // a reply, or the reply cannot be read.
+    __Reset();
+    __Answer(OS_EBUSY, 0);
+    g_sendFails = true;
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EUNKNOWN);
+    assert(g_attempts == 1 && g_sleeps == 0);
+    __Reset();
+    __Answer(OS_EBUSY, 0);
+    g_awaitFails = true;
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EUNKNOWN);
+    assert(g_attempts == 1 && g_sleeps == 0);
+    __Reset();
+    __Answer(OS_EBUSY, 0);
+    g_resultFails = true;
+    assert(StorageFlush(TEST_DRIVER, TEST_DEVICE) == OS_EPROTOCOL);
+    assert(g_attempts == 1 && g_sleeps == 0 && g_tokensCreated == 0);
+    puts("ddk storage retry: flush success, busy retry and errors passed");
+}
+
 int
 main(void)
 {
@@ -372,5 +463,6 @@ main(void)
     __TestSuccessAfterBusy();
     __TestBusyLimit();
     __TestNoRetryOnOtherErrors();
+    __TestFlush();
     return 0;
 }

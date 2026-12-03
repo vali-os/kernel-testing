@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-storage-results-') as direct
         ok_result = '    __SendRegisterResult(message, driverId, deviceId, OS_EOK);\n'
         stat_query = '    oserr = VFSStorageQueryDeviceStats(storage);\n'
         unregister_tail = ('    __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n'
-                           '    __StorageDestroy(fsStorage, forced);\n')
+                           '    __StorageDestroy(fsStorage, destroyFlags);\n')
         for edits, reason in (
             ((('        if (storage->Protocol.Storage.Device.DriverID == driverId &&\n',
                '        if (true &&\n'),),
@@ -61,9 +61,12 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-storage-results-') as direct
              'no result for an unknown disk'),
             ((('        __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n', ''),),
              'no result for a deferred unregister'),
-            (((unregister_tail, '    __StorageDestroy(fsStorage, forced);\n'
+            (((unregister_tail, '    __StorageDestroy(fsStorage, destroyFlags);\n'
                                 '    __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n'),),
              'unregister result sent after the unmount'),
+            ((('        default:\n            return OS_EINVALPARAMS;',
+               '        default:\n            *flags = 0;\n            return OS_EOK;'),),
+             'an unknown unregister reason is accepted'),
         ):
             text = source.read_text()
             for before, after in edits:

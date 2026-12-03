@@ -167,15 +167,18 @@ def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]
     return dll
 
 
-def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM]):
+def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM], manifest=None):
     """Copy the build's ramdisk tree, add the program as a service, and pack it.
 
     The tree is build/deploy/hdd/system, the same input the build's own
-    install_prepare target packs."""
+    install_prepare target packs. manifest is the service manifest to use,
+    by default <name>.yaml in the program's directory. It is always stored
+    as <name>.yaml, the name processd looks for next to the DLL."""
     tree = work / 'initrd-root'
     shutil.copytree(build / 'deploy/hdd/system', tree, symlinks=True)
     shutil.copyfile(dll, tree / 'services' / f'{program.name}.dll')
-    shutil.copyfile(program.directory / f'{program.name}.yaml', tree / 'services' / f'{program.name}.yaml')
+    manifest = manifest or program.directory / f'{program.name}.yaml'
+    shutil.copyfile(manifest, tree / 'services' / f'{program.name}.yaml')
     initrd = work / 'initrd.mos'
     with log.open('w') as handle:
         subprocess.run([str(build / 'tools/host/bin/mkvafs'), '--arch', ramdisk_arch, '--compression', 'aplib',

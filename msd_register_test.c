@@ -43,8 +43,10 @@ static int                        g_statCount;
 static oserr_t                    g_statResult;
 static struct sys_disk_descriptor g_statDescriptor;
 
-static int g_unregisterCount;
-static int g_abandonCount;
+static int                                g_unregisterCount;
+static enum sys_storage_unregister_reason g_unregisterReason;
+static int                                g_abandonCount;
+static int                                g_usbCleanups;
 
 // USB configuration with one SCSI bulk-only interface and two bulk endpoints.
 static usb_endpoint_descriptor_t      g_endpoints[2];
@@ -242,7 +244,7 @@ gracht_client_await(
     (void)client;
     (void)context;
     (void)flags;
-    CHECK(g_registerCount == 1);
+    CHECK(g_registerCount != 0);
     ctt_storage_stat_invocation(NULL, g_registeredDevice);
     return 0;
 }
@@ -274,14 +276,22 @@ sys_storage_unregister(
     _In_ gracht_client_t*               client,
     _In_ struct gracht_message_context* context,
     _In_ const uuid_t                   driverId,
-    _In_ const uuid_t                   deviceId,
-    _In_ const uint8_t                  forced)
+    _In_ const uuid_t                       deviceId,
+    _In_ const enum sys_storage_unregister_reason reason)
 {
     (void)client;
     (void)context;
-    CHECK(driverId == TEST_DRIVER_HANDLE && deviceId == TEST_DEVICE_ID && forced == 1);
+    CHECK(driverId == TEST_DRIVER_HANDLE && deviceId == TEST_DEVICE_ID);
     g_unregisterCount++;
+    g_unregisterReason = reason;
     return 0;
+}
+
+// OnUnload releases the USB library last.
+void
+UsbCleanup(void)
+{
+    g_usbCleanups++;
 }
 
 int
@@ -308,10 +318,9 @@ ctt_storage_stat_response(
     return 0;
 }
 
-// A new disk must be listed before filed is asked to register it, so the stat
-// query that filed sends right after its answer finds the disk.
-static void
-__TestStatDuringRegister(void)
+// Registers the test disk the way deviced hands a new USB device over.
+static MSDDevice_t*
+__AddDisk(void)
 {
     struct sys_device sysDevice;
     MSDDevice_t*      msdDevice;
@@ -320,7 +329,26 @@ __TestStatDuringRegister(void)
     sysDevice.content_type = SYS_DEVICE_CONTENT_USB;
     sysDevice.content.usb.id = TEST_DEVICE_ID;
     ctt_driver_register_device_invocation(NULL, &sysDevice);
+    msdDevice = MsdDeviceGet(TEST_DEVICE_ID);
+    CHECK(msdDevice != NULL);
 
+    // MSDDeviceDestroy does not free the endpoint copies.
+    free(msdDevice->In);
+    free(msdDevice->Out);
+    msdDevice->In = NULL;
+    msdDevice->Out = NULL;
+    return msdDevice;
+}
+
+// A new disk must be listed before filed is asked to register it, so the stat
+// query that filed sends right after its answer finds the disk. A detached
+// device (OnUnregister) is gone for filed.
+static void
+__TestStatDuringRegister(void)
+{
+    MSDDevice_t* msdDevice;
+
+    msdDevice = __AddDisk();
     CHECK(g_registerCount == 1);
     CHECK(g_registeredDriver == TEST_DRIVER_HANDLE && g_registeredDevice == TEST_DEVICE_ID);
     CHECK(g_registeredFlags == SYS_STORAGE_FLAGS_REMOVABLE);
@@ -331,16 +359,24 @@ __TestStatDuringRegister(void)
     CHECK(g_statDescriptor.geometry.sector_size == 512);
     CHECK(g_logCount == 0);
 
-    msdDevice = MsdDeviceGet(TEST_DEVICE_ID);
-    CHECK(msdDevice != NULL);
-
-    // MSDDeviceDestroy does not free the endpoint copies.
-    free(msdDevice->In);
-    free(msdDevice->Out);
-    CHECK(list_remove(&g_devices, &msdDevice->Header) == 0);
-    CHECK(MSDDeviceDestroy(msdDevice) == OS_EOK);
+    CHECK(OnUnregister(&msdDevice->Device->Base) == OS_EOK);
     CHECK(g_unregisterCount == 1 && g_abandonCount == 1);
+    CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
     CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
+}
+
+// The driver unloads with the device still attached: filed may still flush
+// the disk.
+static void
+__TestUnload(void)
+{
+    int unregisterCount = g_unregisterCount;
+
+    (void)__AddDisk();
+    OnUnload();
+    CHECK(g_unregisterCount == unregisterCount + 1);
+    CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
+    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL && g_usbCleanups == 1);
 }
 
 // A device description that cannot be read is rejected and logged, and
@@ -368,6 +404,8 @@ main(void)
 {
     __TestStatDuringRegister();
     __TestUnreadableDevice();
-    puts("MSD registration: disk is listed before filed's stat query, unreadable device rejected");
+    __TestUnload();
+    puts("MSD registration: disk is listed before filed's stat query, unreadable device rejected, unregister "
+         "reasons for a detached device and an unload");
     return 0;
 }

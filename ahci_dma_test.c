@@ -440,6 +440,135 @@ __TestMergedInterruptEvent(void)
     CHECK(g_warnings == warnings);
 }
 
+// The command header and the register FIS of the command in slot.
+static void
+__CommandInSlot(
+    _In_  AhciDevice_t*         device,
+    _In_  int                   slot,
+    _Out_ AHCICommandHeader_t** headerOut,
+    _Out_ FISRegisterH2D_t**    fisOut)
+{
+    AHCICommandList_t* list = DMABufferData(device->Port->Dma.CommandList);
+    AHCICommandTable_t* table =
+        (void*)((uint8_t*)DMABufferData(device->Port->Dma.CommandTables) + slot * 4096);
+
+    *headerOut = &list->Headers[slot];
+    *fisOut = (FISRegisterH2D_t*)&table->FISCommand[0];
+}
+
+static void
+__TestFlush(void)
+{
+    AhciController_t* controller;
+    AhciDevice_t device;
+    AhciTransaction_t* transaction;
+    AHCICommandHeader_t* header;
+    FISRegisterH2D_t* fis;
+    AHCIFis_t* received;
+    oserr_t status;
+    int maps = g_mapCalls;
+    int begins = g_beginCalls;
+    int responses;
+
+    controller = __CreateController(true, &status);
+    CHECK(status == OS_EOK);
+    device = __Device(controller);
+    g_logicalDevice = &device;
+
+    // An unknown disk gets OS_ENOENT, and a disk whose write cache is off is
+    // answered at once without a command.
+    responses = g_flushResponses;
+    ctt_storage_flush_invocation(NULL, 98);
+    CHECK(g_flushResponses == responses + 1 && g_flushStatus == OS_ENOENT);
+    device.WriteCache = AhciWriteCacheNone;
+    ctt_storage_flush_invocation(NULL, 99);
+    CHECK(g_flushResponses == responses + 2 && g_flushStatus == OS_EOK);
+    CHECK(device.Port->Transactions.count == 0 && __Registers()->CI == 0);
+
+    // FLUSH CACHE EXT without a data phase: no PRDT entries, no mapping, and
+    // neither the write nor the prefetch bit. The answer follows completion.
+    device.WriteCache = AhciWriteCacheFlushExt;
+    ctt_storage_flush_invocation(NULL, 99);
+    CHECK(g_flushResponses == responses + 2 && device.Port->Transactions.count == 1);
+    transaction = device.Port->Transactions.head->value;
+    CHECK(transaction->Kind == TransactionKindFlush && __GetTransferKey(transaction) == 0);
+    __CommandInSlot(&device, 0, &header, &fis);
+    CHECK(fis->Type == FISRegisterH2D && fis->Command == AtaFlushCacheExt && fis->Count == 0);
+    CHECK(fis->Flags & FIS_REGISTER_H2D_FLAG_COMMAND);
+    CHECK(header->TableLength == 0 && (header->Flags & ((1 << 6) | (1 << 7))) == 0);
+    CHECK((__Registers()->CI & 1) && g_mapCalls == maps && g_beginCalls == begins);
+    __Complete(&device, transaction, 0);
+    CHECK(g_flushResponses == responses + 3 && g_flushStatus == OS_EOK);
+    CHECK(device.Port->Transactions.count == 0 && atomic_load(&device.Port->Slots) == 0);
+
+    // FLUSH CACHE for a device without FLUSH CACHE EXT. A device error in
+    // the register FIS fails the flush.
+    device.WriteCache = AhciWriteCacheFlush;
+    ctt_storage_flush_invocation(NULL, 99);
+    transaction = device.Port->Transactions.head->value;
+    __CommandInSlot(&device, 0, &header, &fis);
+    CHECK(fis->Command == AtaFlushCache && header->TableLength == 0);
+    received = DMABufferData(device.Port->Dma.ReceivedFis);
+    received->RegisterD2H.Status = ATA_STS_DEV_ERROR;
+    received->RegisterD2H.Error = 0x04;
+    __Complete(&device, transaction, 0);
+    received->RegisterD2H.Status = 0;
+    received->RegisterD2H.Error = 0;
+    CHECK(g_flushResponses == responses + 4 && g_flushStatus == OS_EDEVFAULT);
+
+    // Data from the device for a flush is a protocol fault.
+    ctt_storage_flush_invocation(NULL, 99);
+    transaction = device.Port->Transactions.head->value;
+    __Complete(&device, transaction, 512);
+    CHECK(g_flushResponses == responses + 5 && g_flushStatus == OS_EDEVFAULT);
+
+    // Without a free command slot the flush is answered OS_EBUSY at once.
+    atomic_store(&device.Port->Slots, (1U << device.Port->SlotCount) - 1);
+    ctt_storage_flush_invocation(NULL, 99);
+    CHECK(g_flushResponses == responses + 6 && g_flushStatus == OS_EBUSY);
+    CHECK(device.Port->Transactions.count == 0);
+    atomic_store(&device.Port->Slots, 0);
+
+    // A flush still running when the controller stops gets OS_ECANCELLED
+    // through the flush answer. The transfer answer count stays the same.
+    ctt_storage_flush_invocation(NULL, 99);
+    CHECK(device.Port->Transactions.count == 1);
+    responses = g_responses;
+    __Registers()->CommandAndStatus = AHCI_PORT_ST | AHCI_PORT_CR | AHCI_PORT_FRE | AHCI_PORT_FR;
+    CHECK(AhciControllerDestroy(controller) == OS_EOK);
+    CHECK(g_flushStatus == OS_ECANCELLED && g_responses == responses);
+    g_logicalDevice = NULL;
+    __ExpectEmpty();
+    puts("AHCI flush: no-cache answer, FLUSH CACHE (EXT) without data, device error, busy and teardown "
+         "passed");
+}
+
+// A device that leaves the port (PxIS.PCE with PxSSTS.DET not 3) is gone for
+// filed. The controller teardown unregisters a device that may still be
+// attached, so filed may flush it.
+static void
+__TestUnregisterReasons(void)
+{
+    AhciController_t* controller;
+    AhciDevice_t      device;
+    oserr_t           status;
+    int               unregisters = g_unregisters;
+
+    controller = __CreateController(true, &status);
+    CHECK(status == OS_EOK);
+    device = __Device(controller);
+    __Registers()->TaskFileData = 0;
+    __Registers()->STSS = 0;
+    atomic_store(&controller->InterruptResource.PortInterruptStatus[device.Port->Index], AHCI_PORT_IE_PCE);
+    AhciPortInterruptHandler(controller, device.Port);
+    CHECK(g_unregisters == unregisters + 1 && g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
+    CHECK(device.Port->Connected == 0);
+    CHECK(AhciControllerDestroy(controller) == OS_EOK);
+    CHECK(g_unregisters == unregisters + 2);
+    CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
+    __ExpectEmpty();
+}
+
 int
 main(void)
 {
@@ -452,8 +581,10 @@ main(void)
     __TestSlotReuseDuringResponse();
     __TestDiskRequirements();
     __TestMergedInterruptEvent();
+    __TestFlush();
+    __TestUnregisterReasons();
     CHECK(g_warnings != 0);
-    puts("AHCI DMA: translated addresses, slots, split budgets, failures, teardown and nested lifetime "
-         "passed");
+    puts("AHCI DMA: translated addresses, slots, split budgets, failures, teardown, nested lifetime and "
+         "unregister reasons passed");
     return 0;
 }

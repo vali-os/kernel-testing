@@ -241,6 +241,7 @@ static uint32_t g_bcmRegisters[0xA000 / 4];
 static int g_modelBarProbe;
 static int g_clearCommandOnPerst;
 static int g_ignoreBridgeCommand;
+static int g_ignoreBusNumbers;
 static int g_unreadableBridgeCommand;
 static DeviceIo_t* g_bcmIo;
 static DeviceIo_t* g_bcmSecondIo;
@@ -782,10 +783,39 @@ DeviceIoRead(DeviceIo_t* io, size_t offset, size_t width)
     return g_defaultConfigValue;
 }
 
+// On BCM2712, holding PCIE_PERSTB low resets the root port's non-sticky
+// Type-1 configuration registers while keeping capability strap registers.
+static void
+__ResetBcm2712RootPortConfig(uint32_t* registers)
+{
+    registers[0x04 / 4] = 0;
+    registers[0x18 / 4] = 0;
+    registers[0x1C / 4] = 0;
+    registers[0x20 / 4] = 0;
+    registers[0x24 / 4] = 0;
+    registers[0x28 / 4] = 0;
+    registers[0x2C / 4] = 0;
+    registers[BCM_PCIE_LINK_CONTROL / 4] =
+        (registers[BCM_PCIE_LINK_CONTROL / 4] & ~0xFFFFU) | BCM_PCIE_LINK_CONTROL_ASPM_MASK;
+    registers[BCM_PCIE_ROOT_CONTROL / 4] &= ~0xFFFFU;
+}
+
+// Restores the root-port capability strap defaults that a BCM2712 bridge
+// reset sets before software customizes speed, lanes, ASPM, or L1SS.
+static void
+__ResetBcm2712BridgeDefaults(uint32_t* registers)
+{
+    registers[BCM_PCIE_LINK_CAPABILITY / 4] = 0x00000C11U;
+    registers[BCM2712_ROOT_CAPABILITY / 4] = 0x00000018U;
+    registers[BCM_PCIE_ROOT_CONTROL / 4] = (uint32_t)BCM_PCIE_ROOT_CAP_CRS_VISIBLE << 16;
+    __ResetBcm2712RootPortConfig(registers);
+}
+
 oserr_t
 DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
 {
     uint32_t mask;
+    uint32_t previousControl;
     uint32_t* registers = io == g_bcmSecondIo ? g_bcmSecondRegisters : g_bcmRegisters;
 
     if (g_bridgeResetBase && io->Access.Memory.PhysicalBase == g_bridgeResetBase) {
@@ -796,6 +826,10 @@ DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
         if (!g_bridgeStuck) {
             if (offset == 0x18) {
                 g_bridgeResetRegisters[0x20 / 4] |= value;
+                if (g_model2712) {
+                    __ResetBcm2712BridgeDefaults(
+                        value == (1U << 11) ? g_bcmSecondRegisters : g_bcmRegisters);
+                }
             } else {
                 g_bridgeResetRegisters[0x20 / 4] &= ~value;
             }
@@ -830,15 +864,29 @@ DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
         if (offset == 0x04 && g_ignoreBridgeCommand) {
             return OS_EOK;
         }
+        if (offset == BCM_PCIE_BUS_NUMBERS && g_ignoreBusNumbers) {
+            return OS_EOK;
+        }
         // Model command bits lost during reset release. Setup must establish
         // forwarding after this transition, before exposing the host to PCI.
         if (offset == BCM2711_SW_INIT && g_clearCommandOnPerst &&
             (registers[offset / 4] & BCM2711_PERST_ASSERT) && !(value & BCM2711_PERST_ASSERT)) {
             registers[0x04 / 4] = 0;
         }
+        previousControl = registers[BCM2712_PCIE_CONTROL / 4];
+        if (g_model2712 && offset == BCM2712_PCIE_CONTROL &&
+            !(previousControl & BCM2712_PERST_RELEASE) && (value & BCM2712_PERST_RELEASE)) {
+            // CLKREQ# inputs and overrides must remain cleared until link-up.
+            CHECK((registers[BCM2712_HARD_DEBUG / 4] & BCM2712_DEBUG_CLOCK_MASK) == 0);
+        }
         mask = (UINT32_MAX >> ((4 - width) * 8)) << ((offset & 3) * 8);
         registers[offset / 4] = (registers[offset / 4] & ~mask) |
                 (((uint32_t)value << ((offset & 3) * 8)) & mask);
+        if (g_model2712 &&
+            (!(registers[BCM2712_PCIE_CONTROL / 4] & BCM2712_PERST_RELEASE) ||
+             (offset == BCM2712_PCIE_CONTROL && !(previousControl & BCM2712_PERST_RELEASE)))) {
+            __ResetBcm2712RootPortConfig(registers);
+        }
         if (g_model2712 && offset == 0x1104) {
             g_mdioWrites++;
             if (g_mdioComplete) {
@@ -2022,6 +2070,7 @@ __Bcm2712Model(void)
     g_bcmRegisters[0] = 0x271214E4;
     g_bcmRegisters[0x08 / 4] = 0x06040000;
     g_bcmRegisters[0x0C / 4] = 0x00010000;
+    __ResetBcm2712BridgeDefaults(g_bcmRegisters);
     g_bcmRegisters[0x4068 / 4] = 0xB0;
     g_bcmRegisters[0x8000 / 4] = 0x00011DE4; // RP1
     g_bcmRegisters[0x8008 / 4] = 0x02000000;
@@ -2083,6 +2132,16 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     CHECK(g_bcmRegisters[0x9210 / 4] == 0 && g_bcmRegisters[0x4204 / 4] == 0);
     CHECK((g_bcmRegisters[0x4064 / 4] & 4) == 4);
     CHECK((g_bcmRegisters[0x04DC / 4] & 0x1FF) == 0x42);
+    CHECK((g_bcmRegisters[BCM_PCIE_LINK_CAPABILITY / 4] & BCM_PCIE_LINK_CAP_ASPM_MASK) ==
+        BCM_PCIE_LINK_CAP_ASPM_L1);
+    CHECK((g_bcmRegisters[BCM2712_HARD_DEBUG / 4] & BCM2712_DEBUG_CLOCK_MASK) ==
+        BCM_PCIE_DEBUG_L1SS_ENABLE);
+    CHECK((g_bcmRegisters[BCM2712_ROOT_CAPABILITY / 4] & BCM2712_ROOT_CAP_L1SS_MASK) !=
+        BCM2712_ROOT_CAP_L1SS_DISABLED);
+    CHECK((g_bcmRegisters[BCM_PCIE_LINK_CONTROL / 4] & BCM_PCIE_LINK_CONTROL_ASPM_MASK) == 0);
+    CHECK((g_bcmRegisters[BCM_PCIE_ROOT_CONTROL / 4] & BCM_PCIE_ROOT_CONTROL_CRS_VISIBLE) ==
+        BCM_PCIE_ROOT_CONTROL_CRS_VISIBLE);
+    CHECK((g_bcmRegisters[BCM_PCIE_BUS_NUMBERS / 4] & BCM_PCIE_BUS_NUMBERS_MASK) == 0x00FF0100);
     CHECK(g_bcmRegisters[0x4170 / 4] == UINT32_MAX);
     CHECK(g_bcmRegisters[0x405C / 4] == 0x0ABA0000);
     CHECK(g_bcmRegisters[0x400C / 4] == 0 && g_bcmRegisters[0x4010 / 4] == 0);
@@ -2170,6 +2229,37 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     CHECK(BcmPciInitialize(&bus, &controller, &firmware) == OS_EOK);
     CHECK(g_bcmRegisters[0x4104 / 4] == 0 && g_bcmRegisters[0x413C / 4] == 0);
     BcmPciDestroy(&bus, &controller);
+
+    // Exercise post-link brcm,clkreq-mode policies ("no-l1ss" and "safe"),
+    // preserved L0s capability when aspm-no-l0s is absent, and bus-number
+    // readback verification when the Type-1 header ignores the write.
+    firmware = *description;
+    firmware.Link.NoL0s = 0;
+    firmware.Link.ClkreqMode = "no-l1ss";
+    CHECK(BcmPciInitialize(&bus, &controller, &firmware) == OS_EOK);
+    CHECK((g_bcmRegisters[BCM_PCIE_LINK_CAPABILITY / 4] & BCM_PCIE_LINK_CAP_ASPM_MASK) ==
+        BCM_PCIE_LINK_CAP_ASPM_MASK);
+    CHECK((g_bcmRegisters[BCM2712_HARD_DEBUG / 4] & BCM2712_DEBUG_CLOCK_MASK) ==
+        BCM_PCIE_DEBUG_CLKREQ_ENABLE);
+    CHECK((g_bcmRegisters[BCM2712_ROOT_CAPABILITY / 4] & BCM2712_ROOT_CAP_L1SS_MASK) ==
+        BCM2712_ROOT_CAP_L1SS_DISABLED);
+    BcmPciDestroy(&bus, &controller);
+
+    firmware = *description;
+    firmware.Link.ClkreqMode = "safe";
+    CHECK(BcmPciInitialize(&bus, &controller, &firmware) == OS_EOK);
+    CHECK((g_bcmRegisters[BCM2712_HARD_DEBUG / 4] & BCM2712_DEBUG_CLOCK_MASK) ==
+        BCM2712_DEBUG_CLOCK_ALWAYS_ON);
+    CHECK((g_bcmRegisters[BCM2712_ROOT_CAPABILITY / 4] & BCM2712_ROOT_CAP_L1SS_MASK) ==
+        BCM2712_ROOT_CAP_L1SS_DISABLED);
+    BcmPciDestroy(&bus, &controller);
+
+    firmware = *description;
+    g_ignoreBusNumbers = 1;
+    CHECK(BcmPciInitialize(&bus, &controller, &firmware) == OS_EUNKNOWN);
+    CHECK(controller.State != BcmPciHostReady && bus.Operations == NULL && bus.OpContext == NULL);
+    g_ignoreBusNumbers = 0;
+    firmware = *description;
 
     // Unsupported descriptions fail before either controller or reset writes.
     writes = g_bcmWrites + g_bridgeWrites;
@@ -2306,6 +2396,12 @@ __Bcm2712Discovery(void* blob, size_t length)
     endpoint = ((PciDevice_t*)external->RootDevice->Children.head->value)->Children.head->value;
     CHECK(endpoint->Header->VendorId == 0x1234 && endpoint->InterruptLine == 251);
     CHECK(PciDeviceAllowsDriverBinding(endpoint));
+    CHECK((g_bcmRegisters[BCM2712_HARD_DEBUG / 4] & BCM2712_DEBUG_CLOCK_MASK) ==
+        BCM_PCIE_DEBUG_L1SS_ENABLE);
+    CHECK((g_bcmSecondRegisters[BCM2712_HARD_DEBUG / 4] & BCM2712_DEBUG_CLOCK_MASK) ==
+        BCM2712_DEBUG_CLOCK_ALWAYS_ON);
+    CHECK((g_bcmSecondRegisters[BCM2712_ROOT_CAPABILITY / 4] & BCM2712_ROOT_CAP_L1SS_MASK) ==
+        BCM2712_ROOT_CAP_L1SS_DISABLED);
     g_messageControllerAvailable = 1;
     PciPublishDevice(external->RootDevice, &result);
     CHECK(result.Status == OS_EOK);

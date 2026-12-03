@@ -23,8 +23,9 @@
  *   from a script: the slot's Stopped callback arrives during the wait, the
  *   wait times out, the callback arrives together with the timeout, or it
  *   arrives just after the wait has given up the lock.
- * - The storage adapter is a small struct defined here. SDStorageDescribe and
- *   SDStorageTransfer check that the disk lock is held by the calling thread,
+ * - The storage adapter is a small struct defined here. SDStorageDescribe,
+ *   SDStorageTransfer and SDStorageFlush check that the disk lock is held by
+ *   the calling thread,
  *   and the transfer can be made to stay inside the adapter until the test
  *   lets it go.
  * - SDSlotStop and SDSlotDestroy count their calls and return scripted
@@ -407,6 +408,8 @@ struct SDStorage {
     oserr_t         DescribeStatus;
     int             DescribeCount;
     int             TransferCount;
+    int             FlushCount;
+    oserr_t         FlushStatus;
     // The last transfer that reached the adapter.
     struct gracht_message*         Message;
     enum sys_transfer_direction    Direction;
@@ -429,6 +432,8 @@ static char                  g_statSerial[32];
 static char                  g_statModel[64];
 static int                   g_transferAnswers;
 static oserr_t               g_transferResult;
+static int                   g_flushAnswers;
+static oserr_t               g_flushResult;
 static size_t                g_transferSectors;
 static struct gracht_message* g_transferMessage;
 static int                   g_answerSendStatus;
@@ -520,6 +525,27 @@ SDStorageTransfer(
     atomic_store(&adapter->Inside, false);
 }
 
+oserr_t
+SDStorageFlush(
+    _In_ SDStorage_t* adapter)
+{
+    assert(__HeldBySelf(g_diskLock));
+    assert(adapter != NULL);
+    adapter->FlushCount++;
+    return adapter->FlushStatus;
+}
+
+int
+ctt_storage_flush_response(struct gracht_message* message, oserr_t result)
+{
+    assert(message == &g_message);
+    // The answer is sent without the disk lock.
+    assert(!__HeldBySelf(g_diskLock));
+    g_flushAnswers++;
+    g_flushResult = result;
+    return g_answerSendStatus;
+}
+
 int
 ctt_storage_stat_response(struct gracht_message* message, oserr_t result, struct sys_disk_descriptor* descriptor)
 {
@@ -561,6 +587,8 @@ __ResetAnswers(void)
     g_statModel[0] = '\0';
     g_transferAnswers = 0;
     g_transferResult = OS_EUNKNOWN;
+    g_flushAnswers = 0;
+    g_flushResult = OS_EUNKNOWN;
     g_transferSectors = 1234;
     g_transferMessage = NULL;
     g_answerSendStatus = 0;
@@ -920,6 +948,57 @@ TestTransfer(void)
     printf("transfer for known and unknown IDs passed\n");
 }
 
+static void
+TestFlush(void)
+{
+    SDStorage_t   first;
+    SDStorage_t   second;
+    SDDiskEntry_t firstEntry;
+    SDDiskEntry_t secondEntry;
+    char          line[LOG_LENGTH];
+
+    __ResetAnswers();
+    __MakeAdapter(&first, "SD03-SU08G-1A2B3C4D");
+    assert(SDDisksAdd(&firstEntry, &first, first.Id, LOG_ID) == OS_EOK);
+
+    // A listed disk: the adapter decides, and the answer is sent here.
+    first.FlushStatus = OS_EOK;
+    ctt_storage_flush_invocation(&g_message, first.Id);
+    assert(first.FlushCount == 1 && g_flushAnswers == 1 && g_flushResult == OS_EOK);
+    assert(g_logCount == 0);
+
+    // A stopped adapter's cause is passed on and logged.
+    first.FlushStatus = OS_ENOENT;
+    ctt_storage_flush_invocation(&g_message, first.Id);
+    assert(first.FlushCount == 2 && g_flushAnswers == 2 && g_flushResult == OS_ENOENT);
+    snprintf(line, sizeof(line), "SD disks: flush for storage device %u failed: %u", first.Id, OS_ENOENT);
+    __ExpectLogs(line, 1);
+
+    // An unknown ID is answered here with OS_ENOENT.
+    __ResetAnswers();
+    ctt_storage_flush_invocation(&g_message, first.Id + 1000U);
+    assert(first.FlushCount == 2 && g_flushAnswers == 1 && g_flushResult == OS_ENOENT);
+
+    // An answer that cannot be sent is logged.
+    __ResetAnswers();
+    first.FlushStatus = OS_EOK;
+    g_answerSendStatus = -1;
+    ctt_storage_flush_invocation(&g_message, first.Id);
+    snprintf(line, sizeof(line), "SD disks: sending the flush answer for storage device %u failed: -1", first.Id);
+    __ExpectLogs(line, 1);
+
+    // The card is replaced: its old ID never reaches the new disk.
+    __ResetAnswers();
+    SDDisksRemove(&firstEntry);
+    __MakeAdapter(&second, "SD03-SU08G-1A2B3C4D");
+    assert(SDDisksAdd(&secondEntry, &second, second.Id, LOG_ID) == OS_EOK);
+    ctt_storage_flush_invocation(&g_message, first.Id);
+    assert(first.FlushCount == 3 && second.FlushCount == 0);
+    assert(g_flushAnswers == 1 && g_flushResult == OS_ENOENT);
+    SDDisksRemove(&secondEntry);
+    printf("flush for known, stopped and unknown IDs passed\n");
+}
+
 struct RaceRemoval {
     SDDiskEntry_t* Entry;
     SDStorage_t*   Adapter;
@@ -1252,6 +1331,7 @@ main(void)
     TestSerialRace();
     TestStat();
     TestTransfer();
+    TestFlush();
     TestRemovalWaitsForHandler();
     TestTeardownStops();
     TestTeardownStopNotScheduled();

@@ -34,6 +34,8 @@
 
 #include <pthread.h>
 
+#include <ctt_filesystem_service.h>
+
 extern oserr_t FsOpen(void*, mstring_t*, void**);
 extern oserr_t FsStat(void*, struct VFSStatFS*);
 extern oserr_t FsUnlink(void*, mstring_t*);
@@ -45,6 +47,7 @@ extern oserr_t FsWrite(void*, void*, uuid_t, void*, size_t, size_t, size_t*);
 extern oserr_t FsSeek(void*, void*, uint64_t, uint64_t*);
 extern oserr_t FsTruncate(void*, void*, uint64_t);
 extern oserr_t FsDestroy(void*, unsigned int);
+extern oserr_t FsFlush(void*, void*);
 
 #define TEST_BUCKET_BYTES (TEST_SECTORS_PER_BUCKET * TEST_SECTOR_SIZE)
 
@@ -543,6 +546,14 @@ __TestWriteWithOpen(void)
         assert(g_mfs.Lock.references == 0);                                 \
     } while (0)
 
+// The storage flush of FsFlush runs after the mount lock was released, so
+// other operations on the mount do not wait for the disk.
+static void
+__ExpectMountUnlocked(void)
+{
+    assert(g_mfs.Lock.references == 0);
+}
+
 static void
 __TestLockOnEveryPath(void)
 {
@@ -606,6 +617,22 @@ __TestLockOnEveryPath(void)
     g_removed = false;
     g_writesUntilRemoval = -1;
 
+    // FsFlush: with a record to write, with nothing to write, with the record
+    // write failing, and with the storage flush failing. The lock is taken
+    // once, for the record, and is free while the storage flushes.
+    g_beforeFlush = __ExpectMountUnlocked;
+    f->ActionOnClose = MFS_ACTION_UPDATE;
+    EXPECT_LOCKED_ONCE(FsFlush(&g_mfs, f), status == OS_EOK && f->ActionOnClose == MFS_ACTION_NONE);
+    EXPECT_LOCKED_ONCE(FsFlush(&g_mfs, f), status == OS_EOK);
+    f->ActionOnClose = MFS_ACTION_UPDATE;
+    g_failOnlyWrite = 1;
+    EXPECT_LOCKED_ONCE(FsFlush(&g_mfs, f), status == OS_ENOENT);
+    g_flushResult = OS_EDEVFAULT;
+    EXPECT_LOCKED_ONCE(FsFlush(&g_mfs, f), status == OS_EDEVFAULT);
+    g_flushResult = OS_EOK;
+    g_beforeFlush = NULL;
+    f->ActionOnClose = MFS_ACTION_UPDATE;
+
     // FsClose: with a record to write, with the write failing, and with
     // nothing to write.
     EXPECT_LOCKED_ONCE(FsClose(&g_mfs, f), status == OS_EOK);
@@ -661,8 +688,19 @@ __TestLockOnEveryPath(void)
     __Teardown();
 }
 
-// FsDestroy frees a mount whose lock is free, and keeps one whose lock is
-// held by a running operation.
+// The mount FsDestroy is called on. The flush waits for the disk, so
+// FsDestroy must not hold the mount lock while it runs (references 1).
+static FileSystemMFS_t* g_destroyMount;
+
+static void
+__ExpectLockNotHeldByDestroy(void)
+{
+    assert(g_destroyMount->Lock.references != 1);
+}
+
+// FsDestroy flushes the storage, then frees a mount whose lock is free, and
+// keeps one whose lock is held by a running operation. Flags 0 flush, and
+// CTT_FS_DESTROY_FLAGS_STORAGE_GONE does not.
 static void
 __TestDestroy(void)
 {
@@ -672,19 +710,49 @@ __TestDestroy(void)
     usched_mtx_init(&mfs->Lock, USCHED_MUTEX_PLAIN);
     mfs->BucketMap = malloc(16);
     assert(mfs->BucketMap != NULL);
+    g_destroyMount = mfs;
+    g_beforeFlush = __ExpectLockNotHeldByDestroy;
 
     // Another job holds the lock: the mount must not be freed. ASan reports
     // a use after free on the next line if it was.
     mfs->Lock.references = 2;
     g_errors = 0;
+    g_flushes = 0;
     assert(FsDestroy(mfs, 0) == OS_EBUSY);
-    assert(mfs->Lock.references == 2 && g_errors == 1);
+    assert(mfs->Lock.references == 2 && g_errors == 1 && g_flushes == 1);
     g_errors = 0;
 
-    // Free lock: the mount is freed. ASan reports a leak at exit if not.
+    // A failed flush, such as OS_ENOENT from a removed disk, is logged and
+    // the mount is still freed.
     mfs->Lock.references = 0;
+    g_flushResult = OS_ENOENT;
+    g_warnings = 0;
     assert(FsDestroy(mfs, 0) == OS_EOK);
-    assert(FsDestroy(NULL, 0) == OS_EINVALPARAMS);
+    assert(g_flushes == 2 && g_warnings == 1 && g_errors == 0);
+    g_flushResult = OS_EOK;
+
+    // Free lock and a working disk: flushed once, freed. ASan reports a leak
+    // at exit if not.
+    mfs = calloc(1, sizeof(FileSystemMFS_t));
+    assert(mfs != NULL);
+    usched_mtx_init(&mfs->Lock, USCHED_MUTEX_PLAIN);
+    g_destroyMount = mfs;
+    assert(FsDestroy(mfs, 0) == OS_EOK);
+    assert(g_flushes == 3 && g_warnings == 1);
+
+    // The storage is gone (CTT_FS_DESTROY_FLAGS_STORAGE_GONE from filed):
+    // nothing is sent to it, nothing is logged above TRACE, and the mount is
+    // freed.
+    mfs = calloc(1, sizeof(FileSystemMFS_t));
+    assert(mfs != NULL);
+    usched_mtx_init(&mfs->Lock, USCHED_MUTEX_PLAIN);
+    g_destroyMount = mfs;
+    g_flushResult = OS_ENOENT;
+    assert(FsDestroy(mfs, CTT_FS_DESTROY_FLAGS_STORAGE_GONE) == OS_EOK);
+    assert(g_flushes == 3 && g_warnings == 1 && g_errors == 0);
+    g_flushResult = OS_EOK;
+    assert(FsDestroy(NULL, 0) == OS_EINVALPARAMS && g_flushes == 3);
+    g_beforeFlush = NULL;
 }
 
 int

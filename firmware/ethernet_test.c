@@ -76,8 +76,17 @@ OSSysLogWrite(
     _In_ const char*        format,
     ...)
 {
+    va_list arguments;
+
+    // Set ETHERNET_TEST_LOG in the environment to see deviced's log lines.
     (void)level;
-    (void)format;
+    if (getenv("ETHERNET_TEST_LOG") == NULL) {
+        return;
+    }
+    va_start(arguments, format);
+    vprintf(format, arguments);
+    va_end(arguments);
+    printf("\n");
 }
 oserr_t
 DeviceIoCreateMemory(
@@ -174,11 +183,19 @@ __Find(
     }
 }
 
+// Test modes, the second argument of the test: a Pi 4 tree (GENET), a Pi 5
+// tree (RP1 GEM) and a Compute Module 5 tree (RP1 GEM, whose MAC also names
+// the pin state of the PHY interrupt line).
+#define TEST_MODE_PI4 0
+#define TEST_MODE_PI5 1
+#define TEST_MODE_CM5 2
+
 static void
 __Decode(
     _In_ struct __EthernetNodes* nodes,
-    _In_ int                     rp1)
+    _In_ int                     mode)
 {
+    int rp1 = mode != TEST_MODE_PI4;
     struct DeviceEthernetConfiguration config;
     struct DeviceEthernetConfiguration before;
     struct FdtPlatformDependencies dependencies;
@@ -189,7 +206,9 @@ __Decode(
     size_t i;
 
     CHECK(FdtEthernetConfiguration(nodes->Tree, nodes->Mac->NodeOffset, &config) == OS_EOK);
-    CHECK(config.Version == 1 && config.PhyAddress == 1 && config.MacPresent == 0);
+    // The Compute Module 5 PHY is at MDIO address 0 (ethernet-phy@0), the
+    // others at 1.
+    CHECK(config.Version == 1 && config.PhyAddress == (mode == TEST_MODE_CM5 ? 0U : 1U) && config.MacPresent == 0);
     CHECK(config.Mode == (rp1 ? DeviceEthernetRgmiiId : DeviceEthernetRgmiiRxId));
     CHECK(config.MdioOffset == (rp1 ? 0 : 0xe14));
     CHECK(config.MdioLength == (rp1 ? 0 : 8));
@@ -200,7 +219,7 @@ __Decode(
         CHECK(config.Reset.Pin == 32 && config.Reset.Flags == 1 && config.Reset.AssertUs == 5000);
     }
     CHECK(FdtPlatformLocalDependencies(nodes->Tree, nodes->Mac->NodeOffset, &dependencies) == OS_EOK);
-    CHECK(dependencies.Count == (rp1 ? 4U : 0U));
+    CHECK(dependencies.Count == (mode == TEST_MODE_CM5 ? 5U : (rp1 ? 4U : 0U)));
     phy = (void*)FdtTreeNode(nodes->Tree, config.PhyNode);
     saved = *phy;
     before = config;
@@ -398,9 +417,9 @@ __PrepareRp1(
     _In_ struct __EthernetNodes* nodes)
 {
     struct FdtPciHost host = { .Tree = nodes->Tree };
-    PciNativeHeader_t header = { .Revision = RP1_REVISION_C0 };
+    PciNativeHeader_t header = { .Revision = 0 };
     struct PciDevice parent = { .Header = &header };
-    struct Rp1Bus bus = { .Host = &host, .Parent = &parent, .State = Rp1BusRunning };
+    struct Rp1Bus bus = { .Host = &host, .Parent = &parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0 };
     struct Rp1Child mac = { .Bus = &bus };
     struct Rp1Child clock = { .Bus = &bus };
     struct Rp1Child gpio = { .Bus = &bus };
@@ -559,6 +578,84 @@ __PrepareRp1(
     CHECK(g_ios == 0 && g_owners == NULL);
 }
 
+// The Compute Module 5 MAC: four clocks and eth0_irq_pins, which makes
+// GPIO 37 (pin 3 of bank 2) a GPIO input with a pull-up. Prepare applies the
+// pin state through the RP1 pin owner, and stop writes every register back.
+static void
+__PrepareRp1Cm5(
+    _In_ struct __EthernetNodes* nodes)
+{
+    struct FdtPciHost host = { .Tree = nodes->Tree };
+    PciNativeHeader_t header = { .Revision = 0 };
+    struct PciDevice parent = { .Header = &header };
+    struct Rp1Bus bus = { .Host = &host, .Parent = &parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0 };
+    struct Rp1Child mac = { .Bus = &bus };
+    struct Rp1Child clock = { .Bus = &bus };
+    struct Rp1Child gpio = { .Bus = &bus };
+    enum DeviceStage stage;
+    uint32_t control = RP1_GPIO_CTRL(2U, 3U) / 4;
+    uint32_t pad = RP1_PADS_GPIO(2U, 3U) / 4;
+
+    bus.Children = &mac;
+    mac.Next = &clock;
+    clock.Next = &gpio;
+    mac.Firmware.NodeOffset = nodes->Mac->NodeOffset;
+    mac.Firmware.Compatible = (const char*)nodes->Mac->Compatible;
+    mac.Firmware.CompatibleLength = nodes->Mac->CompatibleLength;
+    clock.Firmware.NodeOffset = nodes->Clock->NodeOffset;
+    clock.Firmware.Compatible = (const char*)nodes->Clock->Compatible;
+    clock.Firmware.CompatibleLength = nodes->Clock->CompatibleLength;
+    gpio.Firmware.NodeOffset = nodes->Gpio->NodeOffset;
+    gpio.Firmware.Compatible = (const char*)nodes->Gpio->Compatible;
+    gpio.Firmware.CompatibleLength = nodes->Gpio->CompatibleLength;
+    clock.Firmware.RegisterCount = 1;
+    clock.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 1, .Length = sizeof(g_registers[0]) };
+    gpio.Firmware.RegisterCount = 3;
+    gpio.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 2, .Length = sizeof(g_registers[1]) };
+    gpio.Firmware.Registers[2] = (struct FdtRp1Range) { .Base = 3, .Length = sizeof(g_registers[2]) };
+    memset(g_registers, 0, sizeof(g_registers));
+    g_registers[0][0x8000 / 4] = 0x80000001;
+    g_registers[0][0x8008 / 4] = 20;
+    g_registers[0][0x8010 / 4] = 0x51000;
+    g_registers[0][0x8014 / 4] = 0x800;
+    g_registers[0][0x14 / 4] = 2;
+    g_registers[0][0x18 / 4] = 1;
+
+    // GPIO 37 as RP1 leaves it after reset: no function (31), output driver
+    // off, pull-down.
+    g_registers[1][control] = 0x1fU;
+    g_registers[2][pad] = RP1_PADS_OUTPUT_DISABLE | RP1_PADS_PULL_DOWN;
+    memcpy(g_original, g_registers, sizeof(g_original));
+    g_writes = 0;
+    g_failWrite = 0;
+
+    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
+    }
+    CHECK(mac.Consumer.PlanCount == 5);
+    CHECK(Rp1ClocksRegister(&bus) == OS_EOK && bus.Clocks != NULL);
+    CHECK(Rp1PinsRegister(&bus) == OS_EOK && bus.Pins != NULL);
+
+    stage = DevicePrepare;
+    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
+    CHECK(DmConsumerIsPreparedBy(&mac.Consumer, 1));
+    CHECK(g_registers[0][0x68 / 4] == 1 && (g_registers[0][0x64 / 4] & RP1_CLK_CTRL_ENABLE));
+    CHECK(g_registers[0][0x138 / 4] == 1 && (g_registers[0][0x134 / 4] & RP1_CLK_CTRL_ENABLE));
+    CHECK((g_registers[1][control] & RP1_GPIO_CTRL_FUNCSEL_MASK) == RP1_GPIO_CTRL_FUNCSEL_GPIO);
+    CHECK(g_registers[2][pad] == (RP1_PADS_INPUT_ENABLE | RP1_PADS_PULL_UP));
+
+    stage = DeviceStop;
+    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
+    CHECK(!DmConsumerIsPrepared(&mac.Consumer) && mac.Ethernet == NULL);
+    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
+
+    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
+    }
+    CHECK(Rp1PinsRemove(&bus) == OS_EOK && Rp1ClocksRemove(&bus) == OS_EOK);
+    CHECK(g_ios == 0 && g_owners == NULL);
+}
+
 int
 main(
     _In_ int    argc,
@@ -580,8 +677,10 @@ main(
     CHECK(FdtWalkResources(nodes.Tree, __Find, &nodes) == OS_EOK && nodes.Mac != NULL);
     __Decode(&nodes, atoi(argv[2]));
     __ConfigurationVariants(&nodes);
-    if (atoi(argv[2])) {
+    if (atoi(argv[2]) == TEST_MODE_PI5) {
         __PrepareRp1(&nodes);
+    } else if (atoi(argv[2]) == TEST_MODE_CM5) {
+        __PrepareRp1Cm5(&nodes);
     }
     FdtTreeRelease(nodes.Tree);
     free(blob);

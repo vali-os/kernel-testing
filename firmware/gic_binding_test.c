@@ -80,6 +80,11 @@ main(void)
     struct FdtInterrupt interrupt;
     uint8_t             cells[12];
 
+    // Require an interrupt-controller node before decoding cells.
+    resources.IsInterruptController = 0;
+    CHECK(FdtGicInterrupt(&resources, cells, &interrupt) == OS_ENOTSUPPORTED);
+    resources.IsInterruptController = 1;
+
     // Classic SPIs: numbers 0..987 are GIC IDs 32..1019.
     CHECK(__Decode(0, 0, FdtGicTriggerLevelHigh) == 32);
     CHECK(__Decode(0, 987, FdtGicTriggerLevelHigh) == 1019);

@@ -14,7 +14,7 @@
 // the VFS operations they entered and return the error.
 //
 // Production code compiled here: filesystem.c, storage/utils.c, the VFS, the
-// mkdir, open, close, unlink, stat and handle_stat handlers,
+// mkdir, open, close, unlink, stat, handle_stat and flush handlers,
 // interfaces/driver_ops.c and the libds code. filed_vfs_doubles.inc replaces
 // the system services and usched, and filed_module_double.inc the driver.
 #include <assert.h>
@@ -212,8 +212,10 @@ __CallDestroy(
 
     assert(g_driverOps.Initialize(g_interface, &parameters, &data) == OS_EOK);
     __Arm(MODULE_CALL_DESTROY, failure, &before);
+    g_moduleDestroyFlags = CTT_FS_DESTROY_FLAGS_STORAGE_GONE;
     call.Result = g_driverOps.Destroy(g_interface, data, 0);
     call.Ran = __Ran(MODULE_CALL_DESTROY, before);
+    assert(g_moduleDestroyFlags == 0);
     if (!call.Ran) {
         assert(g_driverOps.Destroy(g_interface, data, 0) == OS_EOK);
     }
@@ -480,6 +482,28 @@ __CallSeek(
     return call;
 }
 
+static struct __CallResult
+__CallFlush(
+    _In_ enum __ModuleFailure failure)
+{
+    struct __CallResult call;
+    void*               data = __OpenPath("/f");
+    int                 before;
+
+    __Arm(MODULE_CALL_FLUSH, failure, &before);
+    call.Result = g_driverOps.Flush(g_interface, g_fsctx, data);
+    call.Ran = __Ran(MODULE_CALL_FLUSH, before);
+
+    // The driver's own error, such as a removed disk, is passed on as it is.
+    if (failure == MODULE_FAIL_NONE) {
+        g_moduleFlushResult = OS_ENOENT;
+        assert(g_driverOps.Flush(g_interface, g_fsctx, data) == OS_ENOENT);
+        g_moduleFlushResult = OS_EOK;
+    }
+    __ClosePath(data);
+    return call;
+}
+
 static struct __CallResult (*g_calls[MODULE_CALL_COUNT])(enum __ModuleFailure) = {
     [MODULE_CALL_SETUP]    = __CallSetup,
     [MODULE_CALL_DESTROY]  = __CallDestroy,
@@ -495,6 +519,7 @@ static struct __CallResult (*g_calls[MODULE_CALL_COUNT])(enum __ModuleFailure) =
     [MODULE_CALL_WRITE]    = __CallWrite,
     [MODULE_CALL_TRUNCATE] = __CallTruncate,
     [MODULE_CALL_SEEK]     = __CallSeek,
+    [MODULE_CALL_FLUSH]    = __CallFlush,
 };
 
 // The result the driver gives for a call that it ran without a failure.
@@ -548,7 +573,9 @@ __TestEveryOperation(void)
                g_moduleCallNames[i]);
     }
 
-    assert(g_driverOps.Destroy(g_interface, g_fsctx, 0) == OS_EOK);
+    // The unmount flags go to the driver as the destroy flags.
+    assert(g_driverOps.Destroy(g_interface, g_fsctx, CTT_FS_DESTROY_FLAGS_STORAGE_GONE) == OS_EOK);
+    assert(g_moduleDestroyFlags == CTT_FS_DESTROY_FLAGS_STORAGE_GONE);
     VFSInterfaceDelete(g_interface);
     g_errors = 0;
 }
@@ -759,6 +786,72 @@ __TestHandleOperations(
     __ExpectIdle(2, 0);
 }
 
+// VFSNodeFlush sends the flush of a file to the driver under the node lock,
+// and returns its error. A directory and an unknown handle never reach the
+// driver.
+static void
+__TestFlush(
+    _In_ enum __ModuleFailure failure)
+{
+    char   path[16];
+    char   directory[16];
+    uuid_t handle;
+    int    flushes;
+
+    snprintf(path, sizeof(path), "/fl%i", g_names++);
+    __CreateFile(&g_disk, path, "data");
+    assert(VFSNodeOpen(g_rootScope, __On(&g_disk, path), __FILE_READ_ACCESS | __FILE_WRITE_ACCESS, 0, &handle) == OS_EOK);
+
+    flushes = g_moduleCalls[MODULE_CALL_FLUSH];
+    assert(VFSNodeFlush(handle) == OS_EOK);
+    assert(g_moduleCalls[MODULE_CALL_FLUSH] == flushes + 1);
+
+    // The driver's answer, here a removed disk, is returned and logged.
+    g_moduleFlushResult = OS_ENOENT;
+    assert(VFSNodeFlush(handle) == OS_ENOENT);
+    g_moduleFlushResult = OS_EOK;
+    __ExpectUnlocked(g_rootScope->Root);
+    assert(g_errors == 0 && g_warnings == 1);
+    g_warnings = 0;
+
+    __ModuleFailCall(MODULE_CALL_FLUSH, failure, 0);
+    assert(VFSNodeFlush(handle) == __ExpectedResult(failure));
+    assert(VFSNodeClose(g_rootScope, handle) == OS_EOK);
+    __ExpectIdle(1, 1);
+
+    // A directory is refused before the driver is asked.
+    snprintf(directory, sizeof(directory), "/fd%i", g_names++);
+    __CreateDirectory(&g_disk, directory);
+    assert(VFSNodeOpen(g_rootScope, __On(&g_disk, directory), __FILE_DIRECTORY | __FILE_READ_ACCESS, 0,
+                       &handle) == OS_EOK);
+    flushes = g_moduleCalls[MODULE_CALL_FLUSH];
+    assert(VFSNodeFlush(handle) == OS_ENOTSUPPORTED);
+    assert(g_moduleCalls[MODULE_CALL_FLUSH] == flushes);
+    assert(VFSNodeClose(g_rootScope, handle) == OS_EOK);
+
+    // A handle that does not exist.
+    assert(VFSNodeFlush(handle) == OS_ENOENT);
+    assert(g_moduleCalls[MODULE_CALL_FLUSH] == flushes);
+    __ExpectIdle(0, 0);
+}
+
+// A regular file in memfs (the root scope) lives in memory only, so its
+// flush succeeds at once and no driver is asked.
+static void
+__TestMemFSFlush(void)
+{
+    uuid_t handle;
+    int    flushes = g_moduleCalls[MODULE_CALL_FLUSH];
+
+    assert(VFSNodeOpen(g_rootScope, "/memflush", __FILE_CREATE | __FILE_READ_ACCESS | __FILE_WRITE_ACCESS,
+                       FILE_PERMISSION_READ | FILE_PERMISSION_WRITE, &handle) == OS_EOK);
+    assert(VFSNodeFlush(handle) == OS_EOK);
+    assert(g_moduleCalls[MODULE_CALL_FLUSH] == flushes);
+    assert(VFSNodeClose(g_rootScope, handle) == OS_EOK);
+    assert(VFSNodeUnlink(g_rootScope, "/memflush") == OS_EOK);
+    __ExpectIdle(0, 0);
+}
+
 // Connecting a filesystem whose setup fails leaves it without an interface.
 // A failed stat gives the default label. A VFS that cannot be made after the
 // setup destroys the driver's filesystem again. A failed destroy is a
@@ -857,11 +950,13 @@ main(void)
     __RegisterDisk(&g_disk);
     g_expectedHandles = __OpenHandles();
     __ExpectIdle(0, 0);
+    __TestMemFSFlush();
     for (size_t i = 0; i < sizeof(g_failures) / sizeof(g_failures[0]); i++) {
         __TestLoadDirectory(g_failures[i]);
         __TestOpen(g_failures[i]);
         __TestClose(g_failures[i]);
         __TestHandleOperations(g_failures[i]);
+        __TestFlush(g_failures[i]);
         __TestConnect(g_failures[i]);
         printf("callers with a failed %s passed\n", g_moduleFailureNames[g_failures[i]]);
     }

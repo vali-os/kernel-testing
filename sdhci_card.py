@@ -9,6 +9,9 @@ image back on the host:
 - read_gpt: the GPT header and partition entries.
 - MfsVolume: the MFS boot record, master record, bucket map and directory
   records, enough to list every file and read it back.
+  Both take the sector size of the disk, 512 bytes unless given. On a disk
+  with 4096-byte sectors, LBAs and MFS sector numbers count 4096-byte
+  sectors (testing/nvme_boot.py reads such disks).
 - compare_images: the sectors that differ between two images, in runs, with
   the MFS structure each run belongs to.
 - writer_problems: what is wrong with a card mkcdk just built. mkcdk 1.5.8
@@ -139,7 +142,7 @@ def run_mkcdk(cwd, output, size_text, model, log, mkcdk='mkcdk'):
                        stdout=handle, stderr=subprocess.STDOUT, timeout=300)
 
 
-def writer_problems(data, hashes):
+def writer_problems(data, hashes, sector_size=SECTOR_SIZE):
     """Check an MFS card that mkcdk just built with the files in hashes.
 
     mkcdk 1.5.8 has three defects, and each one is visible in its image:
@@ -154,7 +157,7 @@ def writer_problems(data, hashes):
     Returns a list of problems. An empty list means the image is correct.
     """
     problems = []
-    volume = MfsVolume(data, read_gpt(data)['partitions'][0]['first'])
+    volume = MfsVolume(data, read_gpt(data, sector_size)['partitions'][0]['first'], sector_size)
     entries = volume.walk()
     paths = [path for path, _ in entries]
     duplicates = sorted({path for path in paths if paths.count(path) > 1})
@@ -239,16 +242,16 @@ def build_card(out, size_mib, label, type_guid, writable, mkcdk='mkcdk', files=C
     return manifest
 
 
-def read_gpt(data):
+def read_gpt(data, sector_size=SECTOR_SIZE):
     """Return the primary GPT header fields and the used partition entries."""
-    header = data[SECTOR_SIZE:2 * SECTOR_SIZE]
+    header = data[sector_size:2 * sector_size]
     if header[:8] != b'EFI PART':
         raise ValueError('no GPT header at sector 1')
     first_usable, last_usable = struct.unpack_from('<QQ', header, 40)
     entries_lba, entry_count, entry_size = struct.unpack_from('<QII', header, 72)
     partitions = []
     for index in range(entry_count):
-        offset = entries_lba * SECTOR_SIZE + index * entry_size
+        offset = entries_lba * sector_size + index * entry_size
         entry = data[offset:offset + entry_size]
         if entry[:16] == bytes(16):
             continue
@@ -257,7 +260,7 @@ def read_gpt(data):
         partitions.append({'index': index, 'first': first, 'last': last, 'name': name})
     return {
         'first_usable': first_usable, 'last_usable': last_usable,
-        'entries_lba': entries_lba, 'entries_sectors': (entry_count * entry_size + SECTOR_SIZE - 1) // SECTOR_SIZE,
+        'entries_lba': entries_lba, 'entries_sectors': (entry_count * entry_size + sector_size - 1) // sector_size,
         'backup_lba': struct.unpack_from('<Q', header, 32)[0], 'partitions': partitions,
     }
 
@@ -265,13 +268,14 @@ def read_gpt(data):
 class MfsVolume:
     """Read-only view of one MFS partition in a disk image."""
 
-    def __init__(self, data, first_sector):
+    def __init__(self, data, first_sector, sector_size=SECTOR_SIZE):
         self.data = data
         self.first = first_sector
+        self.sector_size = sector_size
         boot = self.sector(0)
-        (_, magic, _, _, _, sector_size, _, _, sector_count, reserved, per_bucket,
+        (_, magic, _, _, _, boot_sector_size, _, _, sector_count, reserved, per_bucket,
          master, mirror) = struct.unpack_from('<3sIBBBHHHQHHQQ', boot, 0)
-        if magic != MFS_BOOT_MAGIC or sector_size != SECTOR_SIZE:
+        if magic != MFS_BOOT_MAGIC or boot_sector_size != sector_size:
             raise ValueError('no MFS boot record at the partition start')
         self.sector_count = sector_count
         self.reserved = reserved
@@ -286,15 +290,15 @@ class MfsVolume:
         self.free = free
         self.root = root
         self.map_sector = map_sector
-        self.map_sectors = (map_size + SECTOR_SIZE - 1) // SECTOR_SIZE
+        self.map_sectors = (map_size + sector_size - 1) // sector_size
         self.map = self.read(map_sector, self.map_sectors)[:map_size]
 
     def sector(self, relative):
         return self.read(relative, 1)
 
     def read(self, relative, count):
-        start = (self.first + relative) * SECTOR_SIZE
-        return self.data[start:start + count * SECTOR_SIZE]
+        start = (self.first + relative) * self.sector_size
+        return self.data[start:start + count * self.sector_size]
 
     def bucket_sector(self, bucket):
         return self.reserved + bucket * self.per_bucket

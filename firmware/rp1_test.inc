@@ -100,7 +100,7 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     PciNativeHeader_t header = {
         .VendorId = RP1_VENDOR_ID,
         .DeviceId = RP1_DEVICE_ID,
-        .Revision = RP1_REVISION_C0
+        .Revision = 0
     };
     PciDevice_t endpoint = { .Host = &pciHost, .Header = &header, .Bus = 1 };
     struct PciFunctionResources resources = { .Firmware = host };
@@ -130,11 +130,11 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     endpoint.IsBridge = 1;
     CHECK(PciFunctionHandlerFind(&endpoint) == NULL);
     endpoint.IsBridge = 0;
-    header.Revision++;
+    // The PCI revision does not tell the RP1 revision, so it is not matched.
+    // The runtime checks the SYSINFO chip ID instead (rp1_runtime_test.c).
+    header.Revision = 2;
     CHECK(PciFunctionHandlerFind(&endpoint) == handler);
-    CHECK(handler->Attach(&endpoint, &resources, &attachment) == OS_ENOTSUPPORTED);
-    CHECK(attachment == NULL);
-    header.Revision--;
+    header.Revision = 0;
     resources.Firmware = NULL;
     CHECK(handler->Attach(&endpoint, &resources, &attachment) == OS_ENOENT);
     CHECK(attachment == NULL);

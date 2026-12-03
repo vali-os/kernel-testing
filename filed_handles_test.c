@@ -17,6 +17,10 @@
 #include "../services/filed/vfs/handlers/read.c"
 #include "../services/filed/vfs/handlers/write.c"
 #include "../services/filed/vfs/handlers/handle_stat.c"
+#ifndef FILED_FLUSH_SOURCE
+#define FILED_FLUSH_SOURCE "../services/filed/vfs/handlers/flush.c"
+#endif
+#include FILED_FLUSH_SOURCE
 #include FILED_API_SOURCE
 #define __HandlesHash __NodeHandlesHash
 #define __HandlesCmp __NodeHandlesCmp
@@ -47,6 +51,8 @@ static uint32_t g_required;
 static int g_backendCloses;
 static int g_backendReads;
 static int g_backendWrites;
+static int g_backendFlushes;
+static oserr_t g_flushError;
 static int g_revokes;
 static int g_initialReleases;
 static int g_sendError;
@@ -311,6 +317,21 @@ __TestWrite(struct VFSInterface *interface,
     *bytes = 8;
     return OS_EOK;
 }
+// The node lock is held as a reader while the backend flushes, as it is for a
+// write.
+static oserr_t
+__TestFlush(struct VFSInterface *interface, void *instance, void *data)
+{
+    assert(data == (void *)1234 && g_node.Lock.readers == 1);
+    g_backendFlushes++;
+    return g_flushError;
+}
+int
+sys_file_flush_response(struct gracht_message *message, oserr_t result)
+{
+    g_response = result;
+    return 0;
+}
 int
 sys_file_open_response(struct gracht_message *message,
                        oserr_t result,
@@ -394,6 +415,7 @@ main(void)
     g_interface.Operations.Close = __TestClose;
     g_interface.Operations.Read = __TestRead;
     g_interface.Operations.Write = __TestWrite;
+    g_interface.Operations.Flush = __TestFlush;
     assert(hashtable_construct(
                &g_handles, 0, sizeof(struct VFSNodeHandle), __HandlesHash, __HandlesCmp) == 0);
     assert(hashtable_construct(
@@ -422,6 +444,34 @@ main(void)
     g_caller.principal = 77;
     sys_file_set_access_invocation(NULL, 77, 300, __FILE_WRITE_ACCESS);
     assert(g_response == OS_ENOTSUPPORTED && g_access == __FILE_READ_ACCESS);
+
+    // A flush needs no access right, so this read-only handle can flush. It
+    // stores what was already written, and changes no data.
+    sys_file_flush_invocation(NULL, 77, 300);
+    assert(g_response == OS_EOK && g_required == 0 && g_backendFlushes == 1);
+    assert(g_node.Lock.readers == 0);
+    g_flushError = OS_ENOENT;
+    sys_file_flush_invocation(NULL, 77, 300);
+    assert(g_response == OS_ENOENT && g_backendFlushes == 2 && g_node.Lock.readers == 0);
+    g_flushError = OS_EOK;
+    // A reference of another process, or another caller, is refused.
+    sys_file_flush_invocation(NULL, 77, 100);
+    assert(g_response == OS_EPERMISSIONS && g_backendFlushes == 2);
+    g_caller.principal = 88;
+    sys_file_flush_invocation(NULL, 77, 300);
+    assert(g_response == OS_EPERMISSIONS && g_backendFlushes == 2);
+    g_caller.principal = 77;
+    // A filesystem without a flush, and a node that is not a regular file.
+    g_interface.Operations.Flush = NULL;
+    sys_file_flush_invocation(NULL, 77, 300);
+    assert(g_response == OS_ENOTSUPPORTED && g_backendFlushes == 2);
+    g_interface.Operations.Flush = __TestFlush;
+    g_node.Stats.Flags = FILE_FLAG_DIRECTORY;
+    sys_file_flush_invocation(NULL, 77, 300);
+    assert(g_response == OS_ENOTSUPPORTED && g_backendFlushes == 2);
+    g_node.Stats.Flags = FILE_FLAG_FILE;
+    // A resource that does not exist.
+    assert(VFSNodeFlush(999) == OS_ENOENT && g_backendFlushes == 2);
 
     // A consumed token's control record is still closed by final cleanup. A
     // duplicate/stale cleanup ID must not close the filesystem state twice.
@@ -471,6 +521,6 @@ main(void)
 
     hashtable_destroy(&g_handles);
     hashtable_destroy(&g_node.Handles);
-    puts("filed handoff, authenticated access and cleanup passed");
+    puts("filed handoff, authenticated access, flush and cleanup passed");
     return 0;
 }

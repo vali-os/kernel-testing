@@ -203,6 +203,21 @@ mutations = {
     "manage-after-prepare": ("services/deviced/dependency/consumer/supply.c",
                              "    if (consumer->Preparation != NULL) {\n        WARNING(\"__SupplyRecordManaged",
                              "    if (0) {\n        WARNING(\"__SupplyRecordManaged"),
+    "platform-skip-brcm-l2": ("services/deviced/firmware/bindings/platform.c",
+                              "    if (__BrcmL2Trigger(resources, &trigger)) {",
+                              "    if (0) {"),
+    "platform-accept-non-controller": ("services/deviced/firmware/bindings/platform.c",
+                                       "    if (!resources->IsInterruptController) {",
+                                       "    if (0) {"),
+    "platform-l2-unbounded-line": ("services/deviced/firmware/bindings/platform.c",
+                                   "        if (line >= __BRCM_L2_INTERRUPT_COUNT) {",
+                                   "        if (0) {"),
+    "platform-l2-wrong-cells": ("services/deviced/firmware/bindings/platform.c",
+                                "        if (resources->InterruptCells != 1) {",
+                                "        if (0) {"),
+    "platform-l2-wrong-trigger": ("services/deviced/firmware/bindings/platform.c",
+                                  "        *trigger = FdtGicTriggerLevelHigh;",
+                                  "        *trigger = FdtGicTriggerRisingEdge;"),
 }
 for name, (filename, before, after) in mutations.items():
     source = (root / filename).read_text()
@@ -222,7 +237,9 @@ PYTHON
                     regulator-unknown-off-time-no-delay regulator-off-fails-without-clock \
                     release-without-binding-job free-controller-with-clock-users \
                     unregister-ignores-clock-users fixed-clock-zero-rate fixed-clock-any-node \
-                    pins-without-default request-without-dependency-lock controller-not-listed; do
+                    pins-without-default request-without-dependency-lock controller-not-listed \
+                    platform-skip-brcm-l2 platform-accept-non-controller \
+                    platform-l2-unbounded-line platform-l2-wrong-cells platform-l2-wrong-trigger; do
         case "$mutation" in
             route-wrong-clock) macro=CONTROLLERS_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             route-accepts-ambiguous|client-ignores-mboxes|client-child-accepts-ambiguous)
@@ -253,6 +270,10 @@ PYTHON
             request-without-dependency-lock) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             interrupt-parent-controller-only)
                 macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            platform-skip-brcm-l2|platform-l2-wrong-trigger)
+                macro=PLATFORM_BINDING_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 0 cm5) ;;
+            platform-accept-non-controller|platform-l2-unbounded-line|platform-l2-wrong-cells)
+                macro=PLATFORM_BINDING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             *) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
         esac
         clang "${flags[@]}" "-D$macro=\"$temporary/$mutation.c\"" \

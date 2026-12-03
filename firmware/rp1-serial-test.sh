@@ -38,6 +38,10 @@ fi
 # request reads setup state that does not exist yet. The sanitizer reports
 # that before any check, so it is not listed here.
 mutations=(
+    "read-only bits checked after a step"
+    "bus/rp1/steps.c"
+    "    if ((readback & owned) != (value & owned)) {"
+    "    if (readback != value) {"
     "clock not stopped before its input changes"
     "bus/rp1/clocks.c"
     "    __ClockAddStep(clocks, clock, RP1_CLK_UART_CTRL, RP1_CLK_CTRL_ENABLE, 0);"
@@ -74,12 +78,27 @@ mutations=(
         WARNING(\"__StageCheckIdle"
     "other functions accepted"
     "bus/rp1/pins.c"
-    "        strcmp(function, \"uart0\") != 0) {"
-    "        0) {"
+    "    } else if (strcmp(function, \"gpio\") == 0) {"
+    "    } else if (1) {"
     "lines outside UART0 accepted"
     "bus/rp1/pins.c"
-    "    if (number < RP1_GPIO_UART0_FIRST || number > RP1_GPIO_UART0_LAST) {"
+    "    if (function == RP1_GPIO_CTRL_FUNCSEL_UART0 &&"
+    "    if (function == RP1_GPIO_CTRL_FUNCSEL_UART0 && 0 &&"
+    "lines past GPIO 53 accepted"
+    "bus/rp1/pins.c"
+    "    if (number >= RP1_GPIO_COUNT) {"
     "    if (0) {"
+    "every line in bank 0"
+    "bus/rp1/pins.c"
+    "        __PinBank(pin->Gpio, &bank, &line);"
+    "        bank = 0;
+        line = pin->Gpio;"
+    "every line gets the UART function"
+    "bus/rp1/pins.c"
+    "            pin->Function
+        );"
+    "            RP1_GPIO_CTRL_FUNCSEL_UART0
+        );"
     "repeated line accepted"
     "bus/rp1/pins.c"
     "            if (walk->Pins[i].Gpio == gpio) {"
@@ -108,9 +127,9 @@ mutations=(
     "bus/rp1/clocks.c"
     "    if (clock->Users == 0) {"
     "    if (1) {"
-    "revision not checked"
+    "chip ID not checked"
     "bus/rp1/child-resources.c"
-    "    if (child->Bus->Parent->Header->Revision != RP1_REVISION_C0) {
+    "    if (child->Bus->ChipId != RP1_CHIP_ID_C0) {
         WARNING(\"__StageCheckPrepare"
     "    if (0) {
         WARNING(\"__StageCheckPrepare"

@@ -100,6 +100,80 @@ __CheckRollover(void)
     assert(!memcmp(input, output + CAPACITY - 17, 17));
 }
 
+// Spans give the place of packet bytes in the ring without copying them. A
+// packet is written through spans across the end of the ring and read back
+// with the copying calls, then the other way around. The size prefix of the
+// packet is split across counter rollover as well.
+static void
+__CheckPacketSpans(void)
+{
+    unsigned char input[200];
+    unsigned char output[200];
+    streambuffer_packet_ctx_t packet;
+    streambuffer_packet_ctx_t before;
+    streambuffer_span_t spans[2];
+    unsigned int limit = (UINT_MAX / CAPACITY) * CAPACITY;
+    size_t index;
+    size_t offset;
+    int count;
+    int i;
+
+    for (index = 0; index < sizeof(input); index++) {
+        input[index] = (unsigned char)(index * 13 + 7);
+    }
+
+    // The packet starts 60 bytes before the end of the ring. After 10 copied
+    // bytes, the next 185 bytes are 42 at the end and 143 at the start, and
+    // the last 5 are copied again from where the spans left the context.
+    __Reset(limit - 60);
+    assert(streambuffer_write_packet_start(g_stream, sizeof(input), &g_options, &packet) == sizeof(input));
+    streambuffer_write_packet_data(input, 10, &packet);
+    before = packet;
+    assert(streambuffer_packet_spans(&packet, 0, spans) == 0);
+    assert(packet._state == before._state);
+    count = streambuffer_packet_spans(&packet, sizeof(input) - 15, spans);
+    assert(count == 2);
+    assert(spans[0].length == 60 - sizeof(size_t) - 10 && spans[0].data == &g_stream->buffer[CAPACITY - spans[0].length]);
+    assert(spans[1].data == &g_stream->buffer[0] && spans[0].length + spans[1].length == sizeof(input) - 15);
+    for (i = 0, offset = 10; i < count; offset += spans[i].length, i++) {
+        memcpy(spans[i].data, input + offset, spans[i].length);
+    }
+    streambuffer_write_packet_data(input + sizeof(input) - 5, 5, &packet);
+    streambuffer_write_packet_end(&packet);
+    assert(streambuffer_read_packet_start(g_stream, &g_options, &packet) == sizeof(input));
+    streambuffer_read_packet_data(output, sizeof(output), &packet);
+    streambuffer_read_packet_end(&packet);
+    assert(!memcmp(input, output, sizeof(input)));
+
+    // Read through spans, after a copied part. The context moves on, so the
+    // last bytes are copied from the right place.
+    assert(streambuffer_write_packet_start(g_stream, sizeof(input), &g_options, &packet) == sizeof(input));
+    streambuffer_write_packet_data(input, sizeof(input), &packet);
+    streambuffer_write_packet_end(&packet);
+    memset(output, 0, sizeof(output));
+    assert(streambuffer_read_packet_start(g_stream, &g_options, &packet) == sizeof(input));
+    streambuffer_read_packet_data(output, 3, &packet);
+    count = streambuffer_packet_spans(&packet, sizeof(input) - 5, spans);
+    for (i = 0, offset = 3; i < count; offset += spans[i].length, i++) {
+        memcpy(output + offset, spans[i].data, spans[i].length);
+    }
+    streambuffer_read_packet_data(output + sizeof(input) - 2, 2, &packet);
+    streambuffer_read_packet_end(&packet);
+    assert(!memcmp(input, output, sizeof(input)));
+
+    // Bytes that do not wrap are one span.
+    __Reset(limit - 1000);
+    assert(streambuffer_write_packet_start(g_stream, sizeof(input), &g_options, &packet) == sizeof(input));
+    assert(streambuffer_packet_spans(&packet, sizeof(input), spans) == 1);
+    assert(spans[0].length == sizeof(input));
+    memcpy(spans[0].data, input, sizeof(input));
+    streambuffer_write_packet_end(&packet);
+    assert(streambuffer_read_packet_start(g_stream, &g_options, &packet) == sizeof(input));
+    streambuffer_read_packet_data(output, sizeof(output), &packet);
+    streambuffer_read_packet_end(&packet);
+    assert(!memcmp(input, output, sizeof(input)));
+}
+
 static void*
 __WritePackets(void* argument)
 {
@@ -173,6 +247,7 @@ main(void)
     assert(available == UINT_MAX / 2);
     assert(streambuffer_create(CAPACITY, 0, &g_stream) == OS_EOK);
     __CheckRollover();
+    __CheckPacketSpans();
     __Reset((UINT_MAX / CAPACITY) * CAPACITY - 71);
     for (index = 0; index < WRITERS; index++) {
         assert(pthread_create(&writers[index], NULL, __WritePackets, (void*)(uintptr_t)index) == 0);
@@ -188,6 +263,6 @@ main(void)
     streambuffer_get_bytes_available_in(g_stream, &available);
     assert(available == 0);
     free(g_stream);
-    puts("Streambuffers: rollover, framing, peeks, full/empty, truncation and 20000 concurrent packets passed");
+    puts("Streambuffers: rollover, framing, peeks, spans, full/empty, truncation and 20000 concurrent packets passed");
     return 0;
 }
