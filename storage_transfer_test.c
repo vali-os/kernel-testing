@@ -10,7 +10,10 @@
 void timespec_add(const struct timespec* a, const struct timespec* b, struct timespec* result);
 
 #include "../librt/libddk/services/storage.c"
-#include "../modules/filesystems/common/storage.c"
+#ifndef FS_STORAGE_SOURCE
+#define FS_STORAGE_SOURCE "../modules/filesystems/common/storage.c"
+#endif
+#include FS_STORAGE_SOURCE
 
 static unsigned int g_tokens;
 static unsigned int g_revokes;
@@ -113,6 +116,62 @@ oserr_t OSTransferFileAt(uuid_t file, const UInteger64_t* position, uuid_t buffe
                          size_t offset, bool write, size_t length, size_t* completed)
 { assert(0); return OS_EUNKNOWN; }
 
+// Flushes. A disk gets ctt_storage flush, a file used as storage goes to
+// filed through OSFlushFile.
+static unsigned int g_deviceFlushes;
+static unsigned int g_fileFlushes;
+static oserr_t g_flushError;
+int ctt_storage_flush(gracht_client_t* client, struct gracht_message_context* msg, uuid_t device)
+{
+    assert(((struct vali_link_message*)msg)->address.Data.GlobalHandleID == 3 && device == 4);
+    g_deviceFlushes++;
+    return g_sendError;
+}
+int ctt_storage_flush_result(gracht_client_t* client, struct gracht_message_context* msg, oserr_t* status)
+{ *status = g_flushError; return g_decodeError; }
+oserr_t OSFlushFile(uuid_t file)
+{
+    assert(file == 77);
+    g_fileFlushes++;
+    return g_flushError;
+}
+
+static void
+__TestFlush(void)
+{
+    struct VFSStorageParameters device = { .StorageType = VFSSTORAGE_TYPE_DEVICE,
+        .Storage.Device = { .DriverID = 3, .DeviceID = 4 } };
+    struct VFSStorageParameters file = { .StorageType = VFSSTORAGE_TYPE_FILE,
+        .Storage.File.HandleID = 77 };
+    struct VFSStorageParameters memory = { .StorageType = VFSSTORAGE_TYPE_EPHEMERAL };
+
+    // A disk is flushed through its storage driver, and its answer is passed
+    // on, for example OS_ENOENT for a removed disk.
+    g_sendError = g_waitError = g_decodeError = 0;
+    g_flushError = OS_EOK;
+    assert(FSStorageFlush(&device) == OS_EOK && g_deviceFlushes == 1 && g_fileFlushes == 0);
+    g_flushError = OS_ENOENT;
+    assert(FSStorageFlush(&device) == OS_ENOENT && g_deviceFlushes == 2);
+    g_flushError = OS_EOK;
+    g_sendError = -1;
+    assert(FSStorageFlush(&device) == OS_EUNKNOWN && g_deviceFlushes == 3);
+    g_sendError = 0;
+    g_decodeError = -1;
+    assert(FSStorageFlush(&device) == OS_EPROTOCOL && g_deviceFlushes == 4);
+    g_decodeError = 0;
+
+    // A file used as storage is flushed through filed, with its handle.
+    assert(FSStorageFlush(&file) == OS_EOK && g_fileFlushes == 1 && g_deviceFlushes == 4);
+    g_flushError = OS_EDEVFAULT;
+    assert(FSStorageFlush(&file) == OS_EDEVFAULT && g_fileFlushes == 2);
+    g_flushError = OS_EOK;
+
+    // Other storage has nothing to flush through.
+    assert(FSStorageFlush(&memory) == OS_ENOTSUPPORTED);
+    assert(g_fileFlushes == 2 && g_deviceFlushes == 4 && g_tokens == g_revokes);
+    puts("Storage flush: disk through the storage driver, file through filed, errors passed");
+}
+
 int main(void)
 {
     struct VFSStorageParameters storage = { .StorageType = VFSSTORAGE_TYPE_DEVICE,
@@ -180,5 +239,6 @@ int main(void)
     assert(FSStorageRead(&storage, 42, 0, &sector, 1, &completed) == OS_EOK);
     assert(g_received.RequestedLength == 4096);
     puts("Storage transfers: cached geometry, exact byte ranges, scope, overflow and RPC cleanup passed");
+    __TestFlush();
     return 0;
 }

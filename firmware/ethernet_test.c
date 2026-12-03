@@ -51,6 +51,8 @@ void usched_mtx_unlock(struct usched_mtx* mutex) { (void)mutex; }
 static unsigned int g_writes;
 static unsigned int g_failWrite;
 static unsigned int g_failRelease;
+// Which of the three register ranges (DeviceIo_t ID 1 to 3) are registered.
+static int g_live[4];
 static uint64_t g_delayUs;
 static struct Rp1Child* g_clientChild;
 static int g_badVersion;
@@ -95,6 +97,13 @@ DeviceIoCreateMemory(
     _In_  size_t      length)
 {
     CHECK(base >= 1 && base <= 3);
+
+    // The kernel refuses a register range that is registered already
+    // (__DetectIoOverlaps), so a second mapping of one GPIO range fails.
+    if (g_live[base]) {
+        return OS_EBUSY;
+    }
+    g_live[base] = 1;
     *io = (DeviceIo_t) { .Id = base, .Type = DeviceIoMemoryBased };
     io->Access.Memory.Length = length;
     g_ios++;
@@ -122,7 +131,8 @@ oserr_t
 DeviceIoDestroy(
     _InOut_ DeviceIo_t* io)
 {
-    (void)io;
+    CHECK(io->Id >= 1 && io->Id <= 3 && g_live[io->Id]);
+    g_live[io->Id] = 0;
     g_ios--;
     return OS_EOK;
 }
@@ -525,11 +535,10 @@ __PrepareRp1(
     CHECK(Rp1ChildResourceControl(&clock, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
     CHECK(!DmConsumerIsPrepared(&clock.Consumer));
     bus.Runtime = NULL;
-    g_failRelease = 1;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(mac.Ethernet != NULL);
+    // Stop restores the reset line through the pin owner's mappings of the
+    // GPIO block, which stay until the owner is removed with the bus.
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(g_ios == 1 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
+    CHECK(g_ios == 3 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
     CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
 
     for (failure = 1; failure <= 3; failure++) {
@@ -545,14 +554,14 @@ __PrepareRp1(
         CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
         stage = DeviceStop;
         CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-        CHECK(g_ios == 1 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
+        CHECK(g_ios == 3 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
         CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
         g_failWrite = 0;
     }
     g_registers[0][0x8010 / 4] = 0x21000;
     stage = DevicePrepare;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_ENOTSUPPORTED);
-    CHECK(g_ios == 1 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
+    CHECK(g_ios == 3 && !mac.Ethernet && mac.Consumer.Preparation == NULL);
     memcpy(g_registers, g_original, sizeof(g_original));
 
     // A prepare after a failed pulse undoes the old one first, the reset
@@ -643,6 +652,13 @@ __PrepareRp1Cm5(
     CHECK(g_registers[0][0x138 / 4] == 1 && (g_registers[0][0x134 / 4] & RP1_CLK_CTRL_ENABLE));
     CHECK((g_registers[1][control] & RP1_GPIO_CTRL_FUNCSEL_MASK) == RP1_GPIO_CTRL_FUNCSEL_GPIO);
     CHECK(g_registers[2][pad] == (RP1_PADS_INPUT_ENABLE | RP1_PADS_PULL_UP));
+
+    // The pin state mapped the GPIO block. The PHY reset on GPIO 32 uses the
+    // same mappings, as the kernel refuses a second registration of a range
+    // (which failed on a Compute Module 5 with OS_EBUSY).
+    g_clientChild = &mac;
+    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
+    CHECK((g_registers[1][RP1_GPIO32_CTRL / 4] & 0xf000) == 0xf000 && g_ios == 3);
 
     stage = DeviceStop;
     CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);

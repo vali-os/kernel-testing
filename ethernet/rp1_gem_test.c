@@ -1276,7 +1276,7 @@ __TestInitialize(void)
     }
     g_failOffset = SIZE_MAX;
 
-    static const size_t ignored[] = { RP1_GEM_USRIO, RP1_GEM_INTMOD, RP1_GEM_NCFGR, RP1_GEM_SA1B, RP1_GEM_SA1T };
+    static const size_t ignored[] = { RP1_GEM_INTMOD, RP1_GEM_NCFGR, RP1_GEM_SA1B, RP1_GEM_SA1T };
     for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
         g_registers[RP1_GEM_USRIO / 4] = 0;
         g_registers[RP1_GEM_INTMOD / 4] = 0;
@@ -1286,6 +1286,14 @@ __TestInitialize(void)
         g_ignoredOffset = ignored[i];
         CHECK(Rp1GemMacInitialize(controller) == OS_EDEVFAULT);
     }
+    g_ignoredOffset = SIZE_MAX;
+
+    // USRIO is written, but on a Compute Module 5 it reads back 0 afterwards,
+    // as Linux never reads it. That does not stop the setup.
+    g_ignoredOffset = RP1_GEM_USRIO;
+    g_registers[RP1_GEM_USRIO / 4] = 0;
+    CHECK(Rp1GemMacInitialize(controller) == OS_EOK);
+    CHECK(g_registers[RP1_GEM_USRIO / 4] == 0);
     g_ignoredOffset = SIZE_MAX;
 
     // The setup works again once the writes land.

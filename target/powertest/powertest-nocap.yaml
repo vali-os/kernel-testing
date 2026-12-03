@@ -1,0 +1,7 @@
+# Service manifest of the power system call test without its capability.
+# testing/power_boot.py --mode refused puts it in the ramdisk as
+# powertest.yaml, so the call must be refused with OS_EPERMISSIONS.
+service:
+  # The API path the service registers. The test offers no API, but every
+  # service needs a path of its own.
+  path: /service/powertest
