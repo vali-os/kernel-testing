@@ -18,6 +18,7 @@ for include in librt/libfdt/include kernel/include boot/include librt/libc/inclu
     flags+=(-I "$root/$include")
 done
 bash "$root/testing/firmware/pci-assignment-test.sh"
+bash "$root/testing/firmware/pci-link-scan-test.sh"
 # Each header must provide its own types without depending on include order.
 # Only the service root and its public include directory are on the search path.
 for header in bus/pci/*.h bus/pci/hosts/*.h bus/pci/hosts/broadcom/*.h bus/rp1/*.h bus/legacy/*.h \
