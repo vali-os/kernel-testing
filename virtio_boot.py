@@ -177,9 +177,14 @@ def main():
         events += ['ps2_write_keyboard', 'ps2_write_mouse', 'ps2_put_keycode',
                    'ps2_mouse_send_packet', 'ps2_read_data', 'pckbd_kbd_write_command']
     (out / 'events.txt').write_text('\n'.join(events) + '\n')
-    machine = f'virt-11.1,gic-version=3,iommu={args.iommu}' if args.arch == 'arm64' else 'pc'
+    machine = 'virt-11.1,gic-version=3' if args.arch == 'arm64' else 'pc'
+    smmu = []
     if args.iommu == 'smmuv3':
-        # QEMU 11.1.3 gives its default ITS and SMMUv3 nodes identifier zero.
+        # The SMMU is created with -device so that its stage property applies,
+        # as in testing/smmu/boot_smmuv3.py. With the machine option
+        # iommu=smmuv3, QEMU 11.1 ignores it and builds a nested unit.
+        smmu = ['-device', 'arm-smmuv3,id=smmu0,primary-bus=pcie.0,stage=2']
+        # QEMU 11.1.3 gave its default ITS and SMMUv3 nodes identifier zero.
         # Omit ITS so this case reaches route rejection with a valid IORT.
         # The captured tables preserve the exact firmware used for the test.
         machine += ',its=off'
@@ -190,7 +195,7 @@ def main():
                '-drive', f'if=pflash,format=raw,readonly=on,file={firmware.resolve()}',
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
     if args.arch == 'arm64':
-        command += ['-cpu', 'cortex-a57']
+        command += ['-cpu', 'cortex-a57'] + smmu
         if args.screendump:
             # QEMU virt has no display. ramfb gives UEFI a GOP framebuffer in
             # reserved memory (BGR, 32 bit), which the loader passes on and

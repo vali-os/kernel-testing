@@ -2,6 +2,7 @@
 #include <arch/output.h>
 #include <log.h>
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "../../kernel/arch/aarch64/common/private.h"
@@ -9,10 +10,17 @@
 #include "../../kernel/arch/aarch64/acpi/spcr.h"
 
 struct Arm64Platform g_arm64Platform;
-static struct {
+// ACPI_TABLE_SPCR ends in the revision 4 namespace string, a flexible array,
+// so the extra bytes overlay the table instead of following it in a struct.
+static union {
     ACPI_TABLE_SPCR Table;
-    uint8_t Extension[16];
+    uint8_t Bytes[sizeof(ACPI_TABLE_SPCR) + 16];
 } g_fixture;
+
+// Firmware such as QEMU still builds revision 2 tables, which end after
+// UartClkFreq. sizeof(ACPI_TABLE_SPCR) is larger than that.
+#define SPCR_REVISION2_LENGTH 80
+_Static_assert(offsetof(ACPI_TABLE_SPCR, PreciseBaudrate) == SPCR_REVISION2_LENGTH, "revision 2 SPCR length");
 static unsigned int g_queries;
 static unsigned int g_releases;
 static unsigned int g_serialCalls;
@@ -62,7 +70,7 @@ static void __Reset(void)
     g_tableStatus = AE_OK;
     g_serialStatus = OS_EOK;
     memcpy(g_fixture.Table.Header.Signature, "SPCR", 4);
-    g_fixture.Table.Header.Length = sizeof(ACPI_TABLE_SPCR);
+    g_fixture.Table.Header.Length = SPCR_REVISION2_LENGTH;
     g_fixture.Table.Header.Revision = 2;
     g_fixture.Table.InterfaceType = ACPI_DBG2_ARM_PL011;
     g_fixture.Table.SerialPort.SpaceId = ACPI_ADR_SPACE_SYSTEM_MEMORY;
@@ -94,6 +102,7 @@ int main(void)
     __Reset(); g_tableStatus = AE_NOT_FOUND;
     Arm64AcpiInitializeConsole(); assert(!g_releases && !g_serialCalls);
     __Reset(); g_fixture.Table.Header.Length = sizeof(ACPI_TABLE_HEADER); __Rejected();
+    __Reset(); g_fixture.Table.Header.Length = SPCR_REVISION2_LENGTH - 1; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.Header.Revision = 1; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.Header.Checksum++; __Rejected();
     __Reset(); g_fixture.Table.SerialPort.Address = 0; __Checksum(); __Rejected();

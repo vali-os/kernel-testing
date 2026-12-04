@@ -164,6 +164,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                            "kernel/memory/shm/device/device.c", "kernel/memory/shm/device/context.c",
                            "kernel/memory/dma/binding.c", "kernel/memory/dma/manager.c", "kernel/memory/dma/groups.c",
                            "kernel/memory/dma/events.c", "kernel/memory/dma/recovery.c", "kernel/api/dma_attachment.c",
+                           "kernel/api/dma_domain.c",
                            "kernel/api/entry.c", "librt/libddk/dma/attachment.c",
                            "testing/dma_attachment_abi_test.c"):
                 definitions = ["-DLIBC_KERNEL", "-D__LIBDS_KERNEL__"] if source.startswith("kernel/") else []

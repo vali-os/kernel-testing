@@ -53,6 +53,49 @@ with tempfile.TemporaryDirectory(prefix='vali-socket-io-') as directory:
             'overflow short receive address': (
                 'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
                 'MIN(message->msg_namelen, packet.addresslen)', 'packet.addresslen'),
+            'post credit for Internet sockets': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                'if (socket->Domain == AF_INET) {', 'if (socket->Domain == AF_MAX) {'),
+            'mark both sides of a pipe as multiple': (
+                'services/netd/sockets/socket.c', 'SOCKET_SERVER_SOURCE',
+                'unsigned int BufferOptions    = STREAMBUFFER_GLOBAL;',
+                'unsigned int BufferOptions    = STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_READERS | '
+                'STREAMBUFFER_MULTIPLE_WRITERS;'),
+            'report a full pipe as sent': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '            return OS_EWOULDBLOCK;\n        }\n        return OS_EMSGSIZE;',
+                '            return OS_EOK;\n        }\n        return OS_EMSGSIZE;'),
+            'send without the datagram size check': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                'meta_len + payload_len > stream->capacity - sizeof(size_t)', 'false'),
+            'refuse the largest datagram': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                'meta_len + payload_len > stream->capacity - sizeof(size_t)',
+                'meta_len + payload_len >= stream->capacity - sizeof(size_t)'),
+            'report a disabled send pipe as too small': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '        if (streambuffer_has_option(stream, STREAMBUFFER_DISABLED)) {\n'
+                '            return OS_ELINKINVAL;\n        }\n', ''),
+            'report an empty pipe as read': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '        return OS_EWOULDBLOCK;\n    }\n\n    // Every packet',
+                '        return OS_EOK;\n    }\n\n    // Every packet'),
+            'accept a packet without a packethdr': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '        return OS_ELINKINVAL;\n    }\n\n    // Reset the message flag',
+                '        return OS_EOK;\n    }\n\n    // Reset the message flag'),
+            'blocking read on a disabled pipe would block': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                'if (streambuffer_has_option(stream, STREAMBUFFER_DISABLED) ||\n'
+                '            !(rwOptions->flags & STREAMBUFFER_NO_BLOCK)) {',
+                'if (false) {'),
+            'end the payload at an empty iovec': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '        if (iov->iov_len == 0) {\n            continue;\n        }',
+                '        if (iov->iov_len == 0) {\n            break;\n        }'),
+            'write into the pipe of any socket': (
+                'services/netd/sockets/domains/local.c', 'SOCKET_LOCAL_SOURCE',
+                'if (TargetSocket != NULL && TargetSocket->DomainType != AF_LOCAL) {', 'if (false) {'),
             'forget truncated address length': (
                 'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
                 'message->msg_name != NULL ? packet.addresslen : 0', 'addressBytes'),

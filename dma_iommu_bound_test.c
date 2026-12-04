@@ -1611,6 +1611,8 @@ __TestInstallHealthRace(MSContextSecurity_t* service, MSContextSecurity_t* drive
 }
 
 #include "dma_connection_test.inc"
+#include "dma_domain_call_test.inc"
+#include "dma_domain_syscall_test.inc"
 #include "dma_region_iommu_test.inc"
 #include "dma_translated_bounce_test.inc"
 
@@ -1980,6 +1982,8 @@ main(void)
     __TestConnections(&service, &driver);
     __TestCheckedSpaceLifetime();
     __TestDomainRegistration(&service);
+    __TestDomainCalls(&service);
+    __TestDomainSystemCalls(&service);
     __TestClosedManagerDomainLifetime(&service);
     __TestDomainMembership(&service, &driver, &otherDriver);
     __TestSharedDomainAddresses(&service, &driver);

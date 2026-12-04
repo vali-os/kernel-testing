@@ -53,7 +53,7 @@ static size_t g_resourceCount;
 static ACPI_STATUS g_handleStatus, g_walkStatus, g_finishStatus;
 static unsigned g_lookups, g_walks, g_callbacks;
 
-ACPI_STATUS AcpiGetHandle(ACPI_HANDLE parent, ACPI_STRING path, ACPI_HANDLE* out)
+ACPI_STATUS AcpiGetHandle(ACPI_HANDLE parent, const char* path, ACPI_HANDLE* out)
 {
     // Link names must be resolved relative to the bus that supplied _PRT.
     assert(parent == (void*)1 && !strcmp(path, "L001"));

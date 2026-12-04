@@ -45,8 +45,14 @@ add_test(NAME dma_iommu_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_iommu_test.py --mutation-check)
 add_test(NAME dma_iommu_bound_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_iommu_bound_test.py --mutation-check)
+add_test(NAME dma_iommu_start_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_iommu_start_test.py --mutation-check)
+add_test(NAME dma_domain_layout_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_domain_layout_test.py --mutation-check)
 add_test(NAME arm_smmu_discovery_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/discovery_test.py --mutation-check)
+add_test(NAME arm_smmu_units_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/units_test.py --mutation-check)
 add_test(NAME arm_smmu_devicetree_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/devicetree_test.py --mutation-check)
 add_test(NAME arm_smmu_memory_test
@@ -403,6 +409,8 @@ add_test(NAME acpi_early_init_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_early_init.py)
 add_test(NAME acpi_mapping_spcr_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_mapping_spcr.py --mutation-check)
+add_test(NAME acpi_osc_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_osc.py --mutation-check)
 add_test(NAME acpi_pci_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/acpi/test_pci.py --mutation-check)
 add_test(NAME apic_init_test

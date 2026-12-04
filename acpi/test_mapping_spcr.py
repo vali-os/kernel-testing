@@ -198,6 +198,10 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
              'ARM64_UART_REGION_MINIMUM'),
         ])
         check_mutations('spcr', 'kernel/arch/aarch64/acpi/spcr.c', 'SPCR', [
+            ('revision 2 length refused', 'offsetof(ACPI_TABLE_SPCR, UartClkFreq) + sizeof(UINT32)',
+             'sizeof(ACPI_TABLE_SPCR)'),
+            ('short table accepted', 'offsetof(ACPI_TABLE_SPCR, UartClkFreq) + sizeof(UINT32)',
+             'offsetof(ACPI_TABLE_SPCR, UartClkFreq)'),
             ('GENI accepted without the option', '#if defined(VALI_ARM64_GENI_CONSOLE)', '#if 1'),
             ('access size mistake accepted with any bit width',
              'table->SerialPort.AccessWidth == SPCR_ACCESS_SIZE_BIT_WIDTH_32 && table->SerialPort.BitWidth == 32',

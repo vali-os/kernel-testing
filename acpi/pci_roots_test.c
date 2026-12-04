@@ -142,11 +142,59 @@ static void direct_dma(void)
     clear();
 }
 
+// Memory windows of the root that covers a bus, for translated DMA domains.
+static void memory_windows(void)
+{
+    struct PciAddressWindow windows[4];
+    uint32_t count = 99;
+
+    reset();
+    g_resourceCount = 4;
+    g_resources[2] = g_resources[1];
+    g_resources[2].Data.Address64.ResourceType = ACPI_IO_RANGE;
+    g_resources[2].Data.Address64.Address = (ACPI_ADDRESS64_ATTRIBUTE) { .Minimum = 0x1000, .Maximum = 0x1fff,
+        .AddressLength = 0x1000 };
+    g_resources[3] = g_resources[1];
+    g_resources[3].Data.Address64.Info.Mem.Caching = 0;
+    g_resources[3].Data.Address64.Address = (ACPI_ADDRESS64_ATTRIBUTE) { .Minimum = 0x400000000ULL,
+        .Maximum = 0x4000fffffULL, .AddressLength = 0x100000 };
+    AcpiPciScan();
+    assert(g_pciRootStatus == OS_EOK);
+
+    // Both memory windows of the root, in bus addresses, without the port I/O window.
+    assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, &count) == OS_EOK && count == 2);
+    assert(windows[0].BusBase == 0x80000000 && windows[0].Length == 0x100000);
+    assert(windows[1].BusBase == 0x400000000ULL && windows[1].Space == PciAddressMemory64);
+    count = 99;
+    assert(AcpiPciGetMemoryWindows(7, 63, windows, 4, &count) == OS_EOK && count == 2);
+
+    // Buses and segments that no root covers.
+    count = 99;
+    assert(AcpiPciGetMemoryWindows(7, 31, windows, 4, &count) == OS_ENOENT && count == 99);
+    assert(AcpiPciGetMemoryWindows(7, 64, windows, 4, &count) == OS_ENOENT && count == 99);
+    assert(AcpiPciGetMemoryWindows(8, 32, windows, 4, &count) == OS_ENOENT && count == 99);
+
+    // A partial list is refused, and nothing is written.
+    memset(windows, 0, sizeof(windows));
+    assert(AcpiPciGetMemoryWindows(7, 32, windows, 1, &count) == OS_ENOTSUPPORTED && count == 99);
+    assert(windows[0].BusBase == 0);
+
+    assert(AcpiPciGetMemoryWindows(7, 32, NULL, 4, &count) == OS_EINVALPARAMS);
+    assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, NULL) == OS_EINVALPARAMS);
+
+    // After a failed scan the scan error is returned.
+    reset(); g_segment = 65536; rejected();
+    assert(g_pciRootStatus != OS_ENOENT);
+    assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, &count) == g_pciRootStatus && count == 99);
+    clear();
+}
+
 int main(void)
 {
     struct AcpiPciQuery query = { .Type = AcpiPciQueryRoot };
     union AcpiPciResult result;
     direct_dma();
+    memory_windows();
     reset(); AcpiPciScan(); assert(g_pciRootStatus == OS_EOK);
     assert(AcpiPciQuery(&query, &result) == OS_EOK);
     assert(result.Root.Id == 1 && result.Root.Segment == 7 && result.Root.BusStart == 32 && result.Root.BusEnd == 63);

@@ -134,6 +134,10 @@ def run_mutations(output):
     )
     mutations += (("legacy ACPI policy", "services/deviced/bus/pci/hosts/legacy.c", "PCI_LEGACY_DMA_SOURCE", "pci_dma_host_test.c",
                    "host->AcpiRootId != 0", "false"),)
+    mutations += (("_SRS buffer release", "kernel/acpi/irq.c", "ACPI_PCI_IRQ_SOURCE", "pci_links_test.c",
+                   "kfree(acpiBuffer.Pointer);", ""),
+                  ("_SRS end tag placement", "kernel/acpi/irq.c", "ACPI_PCI_IRQ_SOURCE", "pci_links_test.c",
+                   "endResource         = ACPI_NEXT_RESOURCE(irqResource);", "endResource         = irqResource;"))
     link_mutations = (
         ("link resource index", "route->SourceIndex != 0", "false"),
         ("link resource type", "resource->Type != ACPI_RESOURCE_TYPE_EXTENDED_IRQ", "false"),
@@ -152,6 +156,20 @@ def run_mutations(output):
          "link->Interrupt.Conform = INTERRUPT_ACPICONFORM_PRESENT |"),
         ("link preserve sharing", "if (irq->Shareable == ACPI_SHARED)", "if (false)"),
     )
+    window_mutations = (
+        ("windows scan status", "if (g_pciRootStatus != OS_EOK) {\n        return g_pciRootStatus;\n    }\n\n    for (root",
+         "if (false) {\n        return g_pciRootStatus;\n    }\n\n    for (root"),
+        ("windows segment", "if (root->Value.Segment == segment &&", "if (true &&"),
+        ("windows bus range", "root->Value.BusStart <= bus && bus <= root->Value.BusEnd", "true"),
+        ("windows partial list", "if (count > capacity) {", "if (false) {"),
+        ("windows port I/O copy",
+         "    count = 0;\n    for (window = root->Windows; window != NULL; window = window->Next) {\n"
+         "        if (window->Value.Space != PciAddressIo) {",
+         "    count = 0;\n    for (window = root->Windows; window != NULL; window = window->Next) {\n"
+         "        if (true) {"),
+    )
+    mutations += tuple((name, "kernel/acpi/pci-roots.c", "ACPI_PCI_ROOTS_SOURCE", "pci_roots_test.c", before, after)
+                       for name, before, after in window_mutations)
     mutations += tuple((name, "kernel/arch/aarch64/acpi/pci-irq.c", "ARM64_PCI_IRQ_SOURCE", "pci_prt_test.c", before, after)
                        for name, before, after in link_mutations)
     for name, path, macro, fixture, before, after in mutations:
@@ -166,7 +184,10 @@ def run_mutations(output):
         extra = ['-U__amd64__', '-D__aarch64__'] if macro == "ARM64_PCI_IRQ_SOURCE" else []
         if macro == "PCI_LEGACY_DMA_SOURCE":
             extra += ["-D__OSCONFIG_HAS_LEGACY_PCI"]
-        command = flags + extra + [f'-D{macro}="{mutant}"', str(ROOT / "testing/acpi" / fixture), "-o", str(binary)]
+        command = flags + extra + [f'-D{macro}="{mutant}"']
+        # Link the same extra sources as the fixture's normal test case.
+        fixture_sources = next(sources for _, sources in cases if sources[0] == "testing/acpi/" + fixture)
+        command += [str(ROOT / p) for p in fixture_sources] + ["-o", str(binary)]
         subprocess.run(command, check=True)
         result = subprocess.run([str(binary)], capture_output=True, timeout=30,
                                 env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})

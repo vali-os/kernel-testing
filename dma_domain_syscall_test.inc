@@ -1,0 +1,528 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// The system calls for translated domains (docs/iommu-patch-4b.md, B4), run
+// over the real domain, manager, connection and layout code and the IOMMU
+// simulator. Fakes stand in for the arch hooks: the start wait, the route of
+// each requester and the PCI root windows. Included by dma_iommu_bound_test.c.
+
+#include <dma/iommu.h>
+#include "../kernel/memory/dma/domain_layout.h"
+
+oserr_t ScDmaDomainCreate(uuid_t, const OSDmaDomainParameters_t*, OSDmaDomainId_t*);
+oserr_t ScDmaDomainDestroy(uuid_t, const OSDmaDomainId_t*);
+oserr_t ScDmaAttachmentRegisterTranslated(uuid_t, const OSDmaTranslatedAttachmentParameters_t*,
+                                          OSDmaAttachmentId_t*);
+
+// One requester as the fake route lookup knows it.
+typedef struct __FakeRoute {
+    uint16_t       Id;
+    DMAIOMMUSim_t* Sim;
+    uint32_t       HardwareID;
+    uint64_t       AddressLimit;
+    oserr_t        Status;
+} __FakeRoute_t;
+
+#define __FAKE_ROUTES 5
+
+static __FakeRoute_t           g_fakeRoutes[__FAKE_ROUTES];
+static oserr_t                 g_fakeWaitStatus;
+static int                     g_fakeWaitCalls;
+static struct PciAddressWindow g_fakeWindows[2];
+static uint32_t                g_fakeWindowCount;
+static oserr_t                 g_fakeWindowStatus;
+static int                     g_fakeWindowCalls;
+
+oserr_t
+ArchIommuWaitStarted(void)
+{
+    g_fakeWaitCalls++;
+    return g_fakeWaitStatus;
+}
+
+oserr_t
+ArchIommuResolvePci(
+    _In_  uint32_t         segment,
+    _In_  uint16_t         requesterId,
+    _Out_ DMAIOMMURoute_t* routeOut)
+{
+    assert(segment == 0 && routeOut != NULL);
+    for (int i = 0; i < __FAKE_ROUTES; i++) {
+        const __FakeRoute_t* route = &g_fakeRoutes[i];
+
+        if (route->Id != requesterId) {
+            continue;
+        }
+        if (route->Status != OS_EOK) {
+            return route->Status;
+        }
+        routeOut->Unit = DMAIOMMUSimUnit(route->Sim);
+        routeOut->HardwareID = route->HardwareID;
+        routeOut->AddressLimit = route->AddressLimit;
+        return OS_EOK;
+    }
+    return OS_ENOENT;
+}
+
+oserr_t
+ArchIommuGetPciWindows(
+    _In_  uint32_t                 segment,
+    _In_  uint8_t                  bus,
+    _Out_ struct PciAddressWindow* windows,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut)
+{
+    assert(segment == 0 && (bus == 1 || bus == 2) && capacity >= g_fakeWindowCount);
+    g_fakeWindowCalls++;
+    if (g_fakeWindowStatus != OS_EOK) {
+        return g_fakeWindowStatus;
+    }
+    memcpy(windows, g_fakeWindows, g_fakeWindowCount * sizeof(struct PciAddressWindow));
+    *countOut = g_fakeWindowCount;
+    return OS_EOK;
+}
+
+static OSDmaDomainParameters_t
+__DomainRequest(
+    _In_ const uint16_t* requesters,
+    _In_ uint32_t        requesterCount,
+    _In_ const uuid_t*   devices,
+    _In_ uint32_t        deviceCount)
+{
+    OSDmaDomainParameters_t parameters;
+
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.Version = DMA_ATTACHMENT_VERSION;
+    parameters.Host = 1;
+    parameters.RequesterCount = requesterCount;
+    parameters.DeviceCount = deviceCount;
+    parameters.AddressLimit = UINT64_MAX;
+    for (uint32_t i = 0; i < requesterCount; i++) {
+        parameters.Requesters[i] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_PCI, .Id = requesters[i] };
+    }
+    for (uint32_t i = 0; i < deviceCount; i++) {
+        parameters.Devices[i] = devices[i];
+    }
+    return parameters;
+}
+
+static OSDmaTranslatedAttachmentParameters_t
+__MemberRequest(
+    _In_ uint64_t domain,
+    _In_ uuid_t   device)
+{
+    return (OSDmaTranslatedAttachmentParameters_t) {
+        .Version = DMA_ATTACHMENT_VERSION, .Device = device, .Domain = { domain },
+        .ResetGroup = 77, .AddressLimit = __IOVA_LAST
+    };
+}
+
+// Finds a domain by ID without changing its call state.
+static DMATranslatedDomain_t*
+__FindDomain(
+    _In_ DMAManager_t* manager,
+    _In_ uint64_t      id)
+{
+    foreach (node, &manager->Domains) {
+        DMATranslatedDomain_t* domain = node->value;
+
+        if (domain->ID == id) {
+            return domain;
+        }
+    }
+    return NULL;
+}
+
+static void
+__ResetDomainCallFakes(
+    _In_ DMAIOMMUSim_t* sim,
+    _In_ DMAIOMMUSim_t* otherSim)
+{
+    // 0x0100 and 0x0108 are on bus 1 behind sim. 0x0200 is on bus 2 behind
+    // another unit. 0x0300 has a route that the lookup refuses.
+    g_fakeRoutes[0] = (__FakeRoute_t) { 0x0100, sim, 0x10, __IOVA_LAST, OS_EOK };
+    g_fakeRoutes[1] = (__FakeRoute_t) { 0x0108, sim, 0x11, 0x1BFFFF, OS_EOK };
+    g_fakeRoutes[2] = (__FakeRoute_t) { 0x0200, otherSim, 0x20, __IOVA_LAST, OS_EOK };
+    g_fakeRoutes[3] = (__FakeRoute_t) { 0x0300, sim, 0x30, __IOVA_LAST, OS_ENOTSUPPORTED };
+    g_fakeRoutes[4] = (__FakeRoute_t) { 0x0101, sim, 0x10, __IOVA_LAST, OS_EOK };
+    g_fakeWaitStatus = OS_EOK;
+    g_fakeWaitCalls = 0;
+
+    // One window inside the domain bounds, one far above them.
+    g_fakeWindows[0] = (struct PciAddressWindow) {
+        .Space = PciAddressMemory32, .BusBase = 0x180000, .PhysicalBase = 0x180000, .Length = 0x1000 };
+    g_fakeWindows[1] = (struct PciAddressWindow) {
+        .Space = PciAddressMemory32, .BusBase = 0x40000000, .PhysicalBase = 0x40000000, .Length = 0x100000 };
+    g_fakeWindowCount = 2;
+    g_fakeWindowStatus = OS_EOK;
+    g_fakeWindowCalls = 0;
+    g_boundCopyOverride = NULL;
+    g_boundCopyHook = NULL;
+    g_failCopy = -1;
+}
+
+static oserr_t
+__FailCopyToUser(void* to, const void* from, size_t size)
+{
+    (void)to; (void)from; (void)size;
+    return OS_EINVALPARAMS;
+}
+
+// Runs while a translated registration holds its domain, in the middle of
+// copying the attachment ID out. Calls on the same domain must be refused.
+static uuid_t   g_overlapManager;
+static uint64_t g_overlapDomain;
+static int      g_overlapRuns;
+
+static void
+__OverlapDuringRegistration(void)
+{
+    OSDmaDomainId_t                       id = { g_overlapDomain };
+    OSDmaTranslatedAttachmentParameters_t other = __MemberRequest(g_overlapDomain, 1702);
+    OSDmaAttachmentId_t                   attachment = { 99 };
+
+    assert(ScDmaDomainDestroy(g_overlapManager, &id) == OS_EBUSY);
+    assert(ScDmaAttachmentRegisterTranslated(g_overlapManager, &other, &attachment) == OS_EBUSY);
+    assert(attachment.Value == 99);
+    g_overlapRuns++;
+}
+
+// Checks that a creation never handed out a domain: nothing is registered,
+// no hardware ID stays reserved and the output is untouched.
+static void
+__ExpectNoDomain(
+    _In_ DMAManager_t*         manager,
+    _In_ DMAIOMMUSim_t*        sim,
+    _In_ const OSDmaDomainId_t* id)
+{
+    DMAIOMMUSimStats_t stats;
+
+    assert(manager->DomainCount == 0);
+    assert(id->Value == 0);
+    DMAIOMMUSimSnapshot(sim, &stats);
+    assert(stats.ReservedHardwareIDs == 0 && stats.InstalledHardwareIDs == 0);
+}
+
+static void
+__TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t          one[] = { 0x0100 };
+    const uint16_t          twoUnits[] = { 0x0100, 0x0200 };
+    const uint16_t          twins[] = { 0x0100, 0x0100 };
+    const uuid_t            devices[] = { 1700, 1701 };
+    OSDmaDomainParameters_t request = __DomainRequest(one, 1, devices, 1);
+    OSDmaDomainParameters_t bad;
+    OSDmaDomainId_t         id = { 0 };
+
+    __ResetDomainCallFakes(sim, otherSim);
+
+    // Requests that are refused before the kernel waits or takes an ID.
+    bad = request; bad.Version = 2;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Flags = 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Reserved = 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.RequesterCount = 0;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    // Every entry is valid and distinct, so only the count is wrong.
+    bad = request;
+    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
+        bad.Requesters[i].Kind = DMA_REQUESTER_PCI;
+        bad.Requesters[i].Id = (uint16_t)(0x0100 + i);
+    }
+    bad.RequesterCount = DMA_DOMAIN_MAX_MEMBERS + 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.DeviceCount = 0;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.DeviceCount = DMA_DOMAIN_MAX_MEMBERS + 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Requesters[0].Kind = 2;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Requesters[0].Reserved = 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Requesters[0].Id = 0x10000;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Requesters[1].Segment = 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Requesters[DMA_DOMAIN_MAX_MEMBERS - 1].Id = 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Devices[1] = 1701;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = __DomainRequest(twins, 2, devices, 1);
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: invalid request") != NULL);
+    g_failCopy = 0;
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EINVALPARAMS);
+    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: MemorySpaceCopyFromUser") != NULL);
+    g_failCopy = -1;
+    assert(ScDmaDomainCreate(UUID_INVALID, &request, &id) != OS_EOK);
+    assert(g_fakeWaitCalls == 0 && manager->NextDomainID == 1);
+    __ExpectNoDomain(manager, sim, &id);
+
+    // Unit start did not finish in time.
+    g_fakeWaitStatus = OS_ETIMEOUT;
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_ETIMEOUT);
+    assert(g_fakeWaitCalls == 1 && g_fakeWindowCalls == 0);
+    g_fakeWaitStatus = OS_EOK;
+
+    // Refused routes, requesters on two units and failed window lookups.
+    bad = request; bad.Requesters[0].Id = 0x0300;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
+    bad = request; bad.Requesters[0].Id = 0x0400;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOENT);
+    bad = __DomainRequest(twoUnits, 2, devices, 2);
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
+    g_fakeWindowStatus = OS_ENOENT;
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_ENOENT);
+    g_fakeWindowStatus = OS_EOK;
+
+    // A limit that leaves no room above 1 MiB.
+    bad = request; bad.AddressLimit = 0x100000;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
+
+    // Two requesters with the same hardware ID, and an invalid device, are
+    // refused when the domain itself is created.
+    bad = __DomainRequest((const uint16_t[]) { 0x0100, 0x0101 }, 2, devices, 1);
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad = request; bad.Devices[0] = UUID_INVALID;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    __ExpectNoDomain(manager, sim, &id);
+    __ExpectNoDomain(manager, otherSim, &id);
+}
+
+// The normal life of one domain: create, register, refusals on it, overlap,
+// destroy while in use, remove and destroy.
+static void
+__TestDomainLife(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t                        one[] = { 0x0100 };
+    const uuid_t                          devices[] = { 1700 };
+    OSDmaDomainParameters_t               request = __DomainRequest(one, 1, devices, 1);
+    OSDmaTranslatedAttachmentParameters_t member;
+    OSDmaTranslatedAttachmentParameters_t bad;
+    OSDmaAttachmentId_t                   attachment = { 0 };
+    OSDmaAttachmentId_t                   untouched = { 99 };
+    OSDmaDomainId_t                       id = { 0 };
+    OSDmaDomainId_t                       unknown = { 1000 };
+    DMATranslatedDomain_t*                domain;
+    DMAIOVAAllocation_t*                  first = NULL;
+    DMAIOVAAllocation_t*                  second = NULL;
+    DMAIOVARequest_t                      half = { .Length = 0x80000, .Limit = __IOVA_LAST };
+    DMAIOMMUSimStats_t                    stats;
+    uint64_t                              expected = manager->NextDomainID;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
+    assert(id.Value == expected && g_fakeWaitCalls == 1 && g_fakeWindowCalls == 1);
+
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL && domain->CallState == DMADomainCallIdle);
+    assert(domain->ConnectionState == DMAConnectionConnected);
+    assert(domain->RequesterGroup == (id.Value | DMA_DOMAIN_REQUESTER_GROUP_BIT));
+    assert(domain->AddressLimit == __IOVA_LAST && domain->Host == 1);
+    assert(domain->HardwareIDCount == 1 && domain->HardwareIDs[0] == 0x10);
+    assert(domain->DeviceCount == 1 && domain->Devices[0] == 1700);
+    DMAIOMMUSimSnapshot(sim, &stats);
+    assert(stats.InstalledHardwareIDs == 1);
+
+    // The domain hands out addresses from 1 MiB, and never the window at
+    // 0x180000. Half the space fits below the window. The rest above it is
+    // one granule too short for a second half.
+    assert(DMAIOVAAllocate(domain->AddressSpace->Translated.Allocator, &half, &first) == OS_EOK);
+    assert(DMAIOVAAllocationRange(first)->First == 0x100000);
+    assert(DMAIOVAAllocate(domain->AddressSpace->Translated.Allocator, &half, &second) == OS_ENOENT);
+    assert(DMAIOVAAllocationRelease(&first) == OS_EOK);
+
+    // Registration refusals leave the domain usable.
+    bad = __MemberRequest(id.Value, 1700); bad.Version = 2;
+    assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_EINVALPARAMS);
+    bad = __MemberRequest(unknown.Value, 1700);
+    assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_ENOENT);
+    bad = __MemberRequest(id.Value, 1799);
+    assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_EINVALPARAMS);
+    bad = __MemberRequest(id.Value, 1700); bad.AddressLimit = UINT64_MAX;
+    assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_EINVALPARAMS);
+    g_boundCopyOverride = __FailCopyToUser;
+    member = __MemberRequest(id.Value, 1700);
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &attachment) == OS_EINVALPARAMS);
+    g_boundCopyOverride = NULL;
+    assert(attachment.Value == 0 && domain->Members == 0 && domain->CallState == DMADomainCallIdle);
+
+    // Calls on the domain are refused while a registration holds it.
+    g_overlapManager = handle;
+    g_overlapDomain = id.Value;
+    g_overlapRuns = 0;
+    g_boundCopyHook = __OverlapDuringRegistration;
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &attachment) == OS_EOK);
+    assert(g_overlapRuns == 1 && attachment.Value != 0);
+    assert(domain->Members == 1 && domain->CallState == DMADomainCallIdle);
+
+    // A domain with a registered device cannot be destroyed. The call ends,
+    // and the domain can be used again.
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EBUSY);
+    assert(domain->CallState == DMADomainCallIdle && manager->DomainCount == 1);
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &untouched) == OS_EOK);
+    assert(untouched.Value == attachment.Value && domain->Members == 1);
+
+    assert(ScDmaAttachmentRemove(handle, &attachment) == OS_EOK);
+    __AckDomainEvents(manager);
+    g_failCopy = 0;
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EINVALPARAMS);
+    g_failCopy = -1;
+    assert(ScDmaDomainDestroy(handle, &unknown) == OS_ENOENT);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    assert(manager->DomainCount == 0);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_ENOENT);
+    DMAIOMMUSimSnapshot(sim, &stats);
+    assert(stats.ReservedHardwareIDs == 0 && stats.InstalledHardwareIDs == 0);
+}
+
+// Several requesters and devices in one domain. The domain limit is the
+// lowest of the request and every route, and windows shared by the
+// requesters are collected once.
+static void
+__TestSharedDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t                        two[] = { 0x0108, 0x0100 };
+    const uuid_t                          devices[] = { 1702, 1701 };
+    OSDmaDomainParameters_t               request = __DomainRequest(two, 2, devices, 2);
+    OSDmaTranslatedAttachmentParameters_t member;
+    OSDmaAttachmentId_t                   attachments[2] = { { 0 }, { 0 } };
+    OSDmaDomainId_t                       id = { 0 };
+    DMATranslatedDomain_t*                domain;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    request.AddressLimit = 0x1DFFFF;
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL && domain->AddressLimit == 0x1BFFFF);
+    assert(domain->HardwareIDCount == 2 && domain->HardwareIDs[0] == 0x10 && domain->HardwareIDs[1] == 0x11);
+    assert(g_fakeWindowCalls == 2);
+
+    for (int i = 0; i < 2; i++) {
+        member = __MemberRequest(id.Value, devices[i]);
+        member.AddressLimit = 0x1BFFFF;
+        assert(ScDmaAttachmentRegisterTranslated(handle, &member, &attachments[i]) == OS_EOK);
+    }
+    assert(domain->Members == 2);
+
+    // The second domain of a requester is refused while the first holds it.
+    request = __DomainRequest(&two[1], 1, (const uuid_t[]) { 1703 }, 1);
+    assert(ScDmaDomainCreate(handle, &request, &(OSDmaDomainId_t) { 0 }) == OS_EBUSY);
+
+    for (int i = 0; i < 2; i++) {
+        assert(ScDmaAttachmentRemove(handle, &attachments[i]) == OS_EOK);
+    }
+    __AckDomainEvents(manager);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+}
+
+// Failures after the domain was created undo it, so the requester can be
+// used again.
+static void
+__TestDomainCreateUndo(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t          one[] = { 0x0100 };
+    const uuid_t            devices[] = { 1700 };
+    OSDmaDomainParameters_t request = __DomainRequest(one, 1, devices, 1);
+    OSDmaDomainId_t         id = { 0 };
+    DMAIOMMUSimControl_t    control = { 0 };
+
+    // The ID cannot be copied out.
+    __ResetDomainCallFakes(sim, otherSim);
+    g_boundCopyOverride = __FailCopyToUser;
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EINVALPARAMS);
+    g_boundCopyOverride = NULL;
+    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: MemorySpaceCopyToUser") != NULL);
+    __ExpectNoDomain(manager, sim, &id);
+
+    // The unit refuses to connect the hardware ID.
+    control.FailurePoint = DMAIOMMUSimFailureConnectEntry;
+    control.FailureStatus = OS_EUNKNOWN;
+    assert(DMAIOMMUSimSetControl(sim, &control) == OS_EOK);
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EUNKNOWN);
+    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: DMATranslatedDomainConnect") != NULL);
+    __ExpectNoDomain(manager, sim, &id);
+
+    // The same requester works again afterwards.
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+}
+
+// Connect and the cleanup after it both time out. The domain stays behind
+// with its hardware ID reserved. No system call can reach it, and a new
+// domain for the same requester is refused.
+static void
+__TestLeftoverDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t          one[] = { 0x0100 };
+    const uuid_t            devices[] = { 1700 };
+    OSDmaDomainParameters_t request = __DomainRequest(one, 1, devices, 1);
+    OSDmaDomainId_t         id = { 0 };
+    OSDmaDomainId_t         leftoverID;
+    DMAIOMMUSimControl_t    control = { .CompletionDelayNs = 150 };
+    DMATranslatedDomain_t*  leftover;
+    DMATranslatedDomain_t*  found = NULL;
+    oserr_t                 status;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    leftoverID.Value = manager->NextDomainID;
+    assert(DMAIOMMUSimSetControl(sim, &control) == OS_EOK);
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_ETIMEOUT);
+    assert(strstr(g_lastBoundError, "__DiscardCreatedDomain: domain") != NULL);
+    assert(id.Value == 0 && manager->DomainCount == 1);
+
+    leftover = __FindDomain(manager, leftoverID.Value);
+    assert(leftover != NULL && leftover->CallState == DMADomainCallRunning);
+    assert(leftover->State == DMATranslatedDomainClosing);
+    assert(DMATranslatedDomainBeginCall(manager, leftoverID.Value, &found) == OS_EBUSY && found == NULL);
+    assert(ScDmaDomainDestroy(handle, &leftoverID) == OS_EBUSY);
+
+    control.CompletionDelayNs = 0;
+    assert(DMAIOMMUSimSetControl(sim, &control) == OS_EOK);
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EBUSY && id.Value == 0);
+
+    // Clean up behind the test's back. The kernel itself never does this.
+    do {
+        assert(DMAIOMMUSimAdvance(sim, 1000) == OS_EOK);
+        status = DMATranslatedDomainDestroy(&leftover);
+    } while (status == OS_ETIMEOUT);
+    assert(status == OS_EOK && manager->DomainCount == 0);
+}
+
+static void
+__TestDomainSystemCalls(MSContextSecurity_t* service)
+{
+    DMAIOMMUSim_t* sim = __CreateIOMMUSim(4096);
+    DMAIOMMUSim_t* otherSim = __CreateIOMMUSim(4096);
+    DMAManager_t*  manager;
+    uuid_t         handle;
+
+    g_current = service;
+    manager = __CreateManager(&handle);
+    __TestDomainCreateRefusals(manager, handle, sim, otherSim);
+    __TestDomainLife(manager, handle, sim, otherSim);
+    __TestSharedDomain(manager, handle, sim, otherSim);
+    __TestDomainCreateUndo(manager, handle, sim, otherSim);
+    __TestLeftoverDomain(manager, handle, sim, otherSim);
+    __ResetDomainCallFakes(sim, otherSim);
+    assert(DMAIOMMUSimDestroy(&otherSim) == OS_EOK);
+    assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
+    __FinishDomainManager(&manager, handle, service);
+    puts("Translated domain system calls: create, register, destroy, overlap and undo passed");
+}

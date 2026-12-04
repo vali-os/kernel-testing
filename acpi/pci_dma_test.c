@@ -90,7 +90,7 @@ __Reset(void)
 }
 
 ACPI_STATUS
-AcpiGetHandle(ACPI_HANDLE parent, ACPI_STRING name, ACPI_HANDLE* out)
+AcpiGetHandle(ACPI_HANDLE parent, const char* name, ACPI_HANDLE* out)
 {
     assert(parent == NULL && !strcmp(name, "\\_SB"));
     if (ACPI_FAILURE(g_handleStatus)) return g_handleStatus;

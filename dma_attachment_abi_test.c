@@ -25,6 +25,27 @@ _Static_assert(offsetof(OSDmaAttachmentParameters_t, ResetGroup) == 24, "reset o
 _Static_assert(offsetof(OSDmaAttachmentParameters_t, AddressLimit) == 32, "limit offset");
 _Static_assert(offsetof(OSDmaAttachmentParameters_t, Ranges) == 48, "range offset");
 _Static_assert(sizeof(OSDmaAttachmentId_t) == 8, "attachment ID size");
+
+// Translated domains. Every 64-bit field sits on an 8-byte offset by
+// explicit layout, so the 32-bit and 64-bit ABIs need no hidden padding.
+_Static_assert(sizeof(OSDmaRequester_t) == 16, "requester size");
+_Static_assert(offsetof(OSDmaRequester_t, Segment) == 4, "requester segment offset");
+_Static_assert(offsetof(OSDmaRequester_t, Id) == 8, "requester ID offset");
+_Static_assert(offsetof(OSDmaRequester_t, Reserved) == 12, "requester reserved offset");
+_Static_assert(sizeof(OSDmaDomainParameters_t) == 672, "domain request size");
+_Static_assert(offsetof(OSDmaDomainParameters_t, Host) == 8, "domain host offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, RequesterCount) == 12, "domain requester count offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, DeviceCount) == 16, "domain device count offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, Reserved) == 20, "domain reserved offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, AddressLimit) == 24, "domain limit offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, Requesters) == 32, "domain requesters offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, Devices) == 544, "domain devices offset");
+_Static_assert(sizeof(OSDmaDomainId_t) == 8, "domain ID size");
+_Static_assert(sizeof(OSDmaTranslatedAttachmentParameters_t) == 32, "translated registration size");
+_Static_assert(offsetof(OSDmaTranslatedAttachmentParameters_t, Device) == 4, "translated device offset");
+_Static_assert(offsetof(OSDmaTranslatedAttachmentParameters_t, Domain) == 8, "translated domain offset");
+_Static_assert(offsetof(OSDmaTranslatedAttachmentParameters_t, ResetGroup) == 16, "translated reset offset");
+_Static_assert(offsetof(OSDmaTranslatedAttachmentParameters_t, AddressLimit) == 24, "translated limit offset");
 _Static_assert(sizeof(OSDmaAttachmentEvent_t) == 32, "event size");
 _Static_assert(offsetof(OSDmaAttachmentEvent_t, Reasons) == 24, "reason offset");
 _Static_assert(offsetof(OSDmaAttachmentEvent_t, Reserved) == 28, "reserved offset");

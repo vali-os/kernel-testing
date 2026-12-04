@@ -6,7 +6,10 @@
 #define Socket __ClientSocket
 #include SOCKET_CLIENT_SOURCE
 #undef Socket
-#include "../services/netd/sockets/socket.c"
+#ifndef SOCKET_SERVER_SOURCE
+#define SOCKET_SERVER_SOURCE "../services/netd/sockets/socket.c"
+#endif
+#include SOCKET_SERVER_SOURCE
 #ifndef SOCKET_LOCAL_SOURCE
 #define SOCKET_LOCAL_SOURCE "../services/netd/sockets/domains/local.c"
 #endif
@@ -40,6 +43,7 @@ static struct thread_storage g_tls;
 static uuid_t             g_requestSocket;
 static oserr_t            g_connectStatus;
 static unsigned int       g_rpcCount;
+static unsigned int       g_creditPosts;
 
 void*
 dsalloc(
@@ -289,6 +293,9 @@ OSNotificationQueuePost(
     _In_    OSHandle_t*  handle,
     _In_    unsigned int flags)
 {
+    if (flags & IOSETCREDIT) {
+        g_creditPosts++;
+    }
     return OS_EOK;
 }
 
@@ -345,7 +352,7 @@ sys_socket_acquire_result(
 {
     Socket_t* socket = NetworkManagerSocketGetUnsafe(g_requestSocket);
 
-    *info = (struct sys_socket_info){ .domain = AF_LOCAL, .type = socket->Type };
+    *info = (struct sys_socket_info){ .domain = socket->DomainType, .type = socket->Type };
     CHECK(__ToSysSHMTransfer(&socket->Receive.Transfer, &info->recv_buffer) == OS_EOK);
     CHECK(__ToSysSHMTransfer(&socket->Send.Transfer, &info->send_buffer) == OS_EOK);
     *status = OS_EOK;
@@ -374,6 +381,14 @@ sys_socket_connect_result(
 {
     *status = g_connectStatus;
     return 0;
+}
+
+int
+sys_socket_bind_response(
+    _In_    struct gracht_message* message,
+    _In_    oserr_t                status)
+{
+    abort();
 }
 
 int
@@ -678,6 +693,235 @@ __TestReceiveAddresses(
     }
 }
 
+// netd reads a send pipe and writes a receive pipe from one thread, so only
+// the client side of each pipe is marked as having several threads.
+static void
+__TestPipeOptions(void)
+{
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        CHECK(g_sockets[i].Send.Stream->options == (STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_WRITERS));
+        CHECK(g_sockets[i].Receive.Stream->options == (STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_READERS));
+    }
+}
+
+// Writes one datagram into the receive pipe of a socket, as the stack worker
+// does for an Internet socket.
+static void
+__WriteReceived(
+    _In_    Socket_t*   socket,
+    _In_    const char* text)
+{
+    struct packethdr          header = { .payloadlen = (int)strlen(text) + 1 };
+    streambuffer_packet_ctx_t packet;
+    size_t                    length = sizeof(header) + (size_t)header.payloadlen;
+
+    CHECK(streambuffer_write_packet_start(socket->Receive.Stream, length,
+        &(streambuffer_rw_options_t){ .flags = STREAMBUFFER_NO_BLOCK }, &packet) == length);
+    streambuffer_write_packet_data(&header, sizeof(header), &packet);
+    streambuffer_write_packet_data((void*)text, (size_t)header.payloadlen, &packet);
+    streambuffer_write_packet_end(&packet);
+}
+
+// A read returns credit to netd for a local socket, whose sender may wait for
+// room. An Internet socket has nobody waiting, so its reads post nothing.
+static void
+__TestCreditByDomain(void)
+{
+    OSHandle_t    local;
+    OSHandle_t    internet;
+    char          payload[16] = { 0 };
+    struct iovec  iov = { .iov_base = payload, .iov_len = sizeof(payload) };
+    struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
+    unsigned int  posts;
+    size_t        count = 0;
+
+    CHECK(OSSocketAcquire(2, &local) == OS_EOK);
+    __WriteReceived(&g_sockets[1], "local");
+    posts = g_creditPosts;
+    CHECK(OSSocketRecv(&local, &message, MSG_DONTWAIT, &count) == OS_EOK);
+    CHECK(count == sizeof("local") && strcmp(payload, "local") == 0);
+    CHECK(g_creditPosts == posts + 1);
+
+    g_sockets[2].DomainType = AF_INET;
+    CHECK(OSSocketAcquire(3, &internet) == OS_EOK);
+    g_sockets[2].DomainType = AF_LOCAL;
+    __WriteReceived(&g_sockets[2], "internet");
+    posts = g_creditPosts;
+    CHECK(OSSocketRecv(&internet, &message, MSG_DONTWAIT, &count) == OS_EOK);
+    CHECK(count == sizeof("internet") && strcmp(payload, "internet") == 0);
+    CHECK(g_creditPosts == posts);
+
+    CHECK(__SocketRelease(&local) == OS_EOK);
+    __SocketDestroy(&local);
+    CHECK(__SocketRelease(&internet) == OS_EOK);
+    __SocketDestroy(&internet);
+}
+
+// Reads and ends every packet in a pipe.
+static void
+__DrainPipe(
+    _In_    streambuffer_t* stream)
+{
+    streambuffer_packet_ctx_t packet;
+
+    while (streambuffer_read_packet_start(stream,
+            &(streambuffer_rw_options_t){ .flags = STREAMBUFFER_NO_BLOCK }, &packet) != 0) {
+        streambuffer_read_packet_end(&packet);
+    }
+}
+
+// The destination of a packet comes from the client. A local socket only
+// writes into the receive pipe of another local socket, since the stack
+// worker is the only writer of an Internet socket's receive pipe. The packet
+// is dropped, and the next one to a local socket arrives.
+static void
+__TestDestinationDomain(void)
+{
+    OSHandle_t handle;
+    OSHandle_t target;
+    size_t     available;
+
+    CHECK(OSSocketAcquire(1, &handle) == OS_EOK);
+    CHECK(OSSocketAcquire(3, &target) == OS_EOK);
+    __Connect(&handle, 3);
+
+    g_sockets[2].DomainType = AF_INET;
+    __Send(&handle, NULL, "not local");
+    __Flush(1);
+    streambuffer_get_bytes_available_in(g_sockets[2].Receive.Stream, &available);
+    CHECK(available == 0);
+    g_sockets[2].DomainType = AF_LOCAL;
+
+    __Send(&handle, NULL, "local");
+    __Flush(1);
+    __Receive(&target, 1, "local", sizeof(struct sockaddr_lc));
+
+    CHECK(__SocketRelease(&handle) == OS_EOK);
+    __SocketDestroy(&handle);
+    CHECK(__SocketRelease(&target) == OS_EOK);
+    __SocketDestroy(&target);
+}
+
+// A datagram made of several iovecs carries all of their bytes in order. An
+// empty iovec in the middle adds nothing and does not end the copy.
+static void
+__TestGatheredSend(void)
+{
+    Socket_t*                 socket = &g_sockets[1];
+    struct sockaddr_lc        destination = __Address(1);
+    struct iovec              parts[3] = {
+        { .iov_base = "abc", .iov_len = 3 },
+        { .iov_base = "x", .iov_len = 0 },
+        { .iov_base = "defg", .iov_len = 4 }
+    };
+    const struct msghdr       outgoing = { .msg_name = &destination, .msg_namelen = sizeof(destination),
+        .msg_iov = parts, .msg_iovlen = 3 };
+    struct packethdr          header;
+    char                      payload[8] = { 0 };
+    streambuffer_packet_ctx_t packet;
+    OSHandle_t                handle;
+    size_t                    count = 0;
+
+    CHECK(OSSocketAcquire(2, &handle) == OS_EOK);
+    CHECK(OSSocketSend(&handle, &outgoing, MSG_DONTWAIT, &count) == OS_EOK && count == 7);
+    CHECK(streambuffer_read_packet_start(socket->Send.Stream,
+        &(streambuffer_rw_options_t){ .flags = STREAMBUFFER_NO_BLOCK }, &packet) ==
+        sizeof(header) + sizeof(destination) + 7);
+    streambuffer_read_packet_data(&header, sizeof(header), &packet);
+    CHECK(header.payloadlen == 7 && header.addresslen == sizeof(destination));
+    packet._state += sizeof(destination);
+    streambuffer_read_packet_data(payload, 7, &packet);
+    streambuffer_read_packet_end(&packet);
+    CHECK(memcmp(payload, "abcdefg", 7) == 0);
+    CHECK(__SocketRelease(&handle) == OS_EOK);
+    __SocketDestroy(&handle);
+}
+
+// Transfers on a datagram socket that cannot complete. A non-blocking receive
+// on an empty pipe and a non-blocking send to a full pipe would block. A
+// datagram larger than the pipe never fits. A disabled pipe, or a packet
+// without a packethdr, is a broken pipe. None of them reports a byte count.
+static void
+__TestTransferErrors(void)
+{
+    Socket_t*                 socket = &g_sockets[1];
+    struct sockaddr_lc        destination = __Address(1);
+    char                      small[16] = { 0 };
+    struct iovec              receiveIov = { .iov_base = small, .iov_len = sizeof(small) };
+    struct msghdr             incoming = { .msg_iov = &receiveIov, .msg_iovlen = 1 };
+    size_t                    capacity = socket->Send.Stream->capacity;
+    size_t                    metaLength = sizeof(struct packethdr) + sizeof(destination);
+    uint8_t*                  payload = calloc(1, capacity);
+    struct iovec              sendIov = { .iov_base = payload };
+    struct msghdr             outgoing = { .msg_name = &destination, .msg_namelen = sizeof(destination),
+        .msg_iov = &sendIov, .msg_iovlen = 1 };
+    streambuffer_packet_ctx_t packet;
+    OSHandle_t                handle;
+    unsigned int              posts;
+    size_t                    count;
+    int                       sent;
+
+    CHECK(payload != NULL);
+    CHECK(OSSocketAcquire(2, &handle) == OS_EOK);
+
+    // An empty receive pipe.
+    count = 99;
+    CHECK(OSSocketRecv(&handle, &incoming, MSG_DONTWAIT, &count) == OS_EWOULDBLOCK && count == 99);
+
+    // A packet shorter than a packethdr is taken out, and the read reports a
+    // broken pipe. It still returns the credit.
+    CHECK(streambuffer_write_packet_start(socket->Receive.Stream, 4,
+        &(streambuffer_rw_options_t){ .flags = STREAMBUFFER_NO_BLOCK }, &packet) == 4);
+    streambuffer_write_packet_data(small, 4, &packet);
+    streambuffer_write_packet_end(&packet);
+    posts = g_creditPosts;
+    CHECK(OSSocketRecv(&handle, &incoming, MSG_DONTWAIT, &count) == OS_ELINKINVAL && count == 99);
+    CHECK(g_creditPosts == posts + 1);
+    CHECK(OSSocketRecv(&handle, &incoming, MSG_DONTWAIT, &count) == OS_EWOULDBLOCK);
+
+    // OSSocketRecv and OSSocketSend refuse a disabled pipe before they start.
+    // A pipe that is disabled while a blocking call runs reaches the
+    // functions below them, which are called directly here.
+    streambuffer_set_option(socket->Receive.Stream, STREAMBUFFER_DISABLED);
+    CHECK(__RecvMessage(&handle, socket->Receive.Stream, &incoming,
+        &(streambuffer_rw_options_t){ .flags = 0 }, &count) == OS_ELINKINVAL && count == 99);
+    streambuffer_clear_option(socket->Receive.Stream, STREAMBUFFER_DISABLED);
+    sendIov.iov_len = 4;
+    streambuffer_set_option(socket->Send.Stream, STREAMBUFFER_DISABLED);
+    CHECK(__SendPacket(&handle, socket->Send.Stream, &outgoing, 0,
+        &(streambuffer_rw_options_t){ .flags = 0 }, &count) == OS_ELINKINVAL && count == 99);
+    streambuffer_clear_option(socket->Send.Stream, STREAMBUFFER_DISABLED);
+
+    // libds puts a size_t in front of each packet. One byte more than the
+    // largest datagram never fits, whether the call may block or not. The
+    // largest one fits an empty pipe.
+    sendIov.iov_len = capacity - sizeof(size_t) - metaLength + 1;
+    CHECK(OSSocketSend(&handle, &outgoing, 0, &count) == OS_EMSGSIZE && count == 99);
+    CHECK(OSSocketSend(&handle, &outgoing, MSG_DONTWAIT, &count) == OS_EMSGSIZE && count == 99);
+    sendIov.iov_len--;
+    CHECK(OSSocketSend(&handle, &outgoing, MSG_DONTWAIT, &count) == OS_EOK && count == sendIov.iov_len);
+    __DrainPipe(socket->Send.Stream);
+
+    // Fill the send pipe. The next datagram would block.
+    sendIov.iov_len = 1000;
+    for (sent = 0; sent < 1000; sent++) {
+        count = 99;
+        if (OSSocketSend(&handle, &outgoing, MSG_DONTWAIT, &count) != OS_EOK) {
+            break;
+        }
+        CHECK(count == sendIov.iov_len);
+    }
+    CHECK(sent > 0 && sent < 1000);
+    CHECK(OSSocketSend(&handle, &outgoing, MSG_DONTWAIT, &count) == OS_EWOULDBLOCK && count == 99);
+    __DrainPipe(socket->Send.Stream);
+
+    CHECK(__SocketRelease(&handle) == OS_EOK);
+    __SocketDestroy(&handle);
+    free(payload);
+}
+
 static void
 __TestPairAndDisconnect(
     _In_    OSHandle_t* parent,
@@ -712,6 +956,7 @@ main(void)
     int i;
 
     __CreateSockets();
+    __TestPipeOptions();
     CHECK(OSSocketAcquire(1, &parent) == OS_EOK);
     CHECK(OSSocketAcquire(2, &a) == OS_EOK);
     CHECK(OSSocketAcquire(3, &b) == OS_EOK);
@@ -728,6 +973,10 @@ main(void)
     __SocketDestroy(&a);
     CHECK(__SocketRelease(&b) == OS_EOK);
     __SocketDestroy(&b);
+    __TestCreditByDomain();
+    __TestTransferErrors();
+    __TestGatheredSend();
+    __TestDestinationDomain();
     __TestStreamPair();
     for (i = 0; i < 3; i++) {
         DomainLocalFreeAddress(&g_sockets[i]);
@@ -737,6 +986,6 @@ main(void)
     for (i = 0; i < 6; i++) {
         CHECK(g_buffers[i].References == 0);
     }
-    puts("Socket I/O: inherited peers, reconnects, packet destinations and bounded addresses passed");
+    puts("Socket I/O: inherited peers, reconnects, packet destinations, bounded addresses, pipe options, credit, transfer errors, gathered sends and local destinations passed");
     return 0;
 }

@@ -1,0 +1,251 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// Compiles the production kernel/memory/dma/domain_layout.c and checks the
+// address settings of translated domains (docs/iommu-patch-4b.md, B5).
+#include <os/osdefs.h>
+#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define _DEBUG_H_
+static unsigned int g_errors;
+
+static void __Error(const char* format, ...) __attribute__((format(printf, 1, 2)));
+static void __Error(const char* format, ...)
+{
+    char    line[256];
+    va_list arguments;
+
+    va_start(arguments, format);
+    assert(vsnprintf(line, sizeof(line), format, arguments) > 0);
+    va_end(arguments);
+    assert(strncmp(line, "DMADomainLayoutBuild:", 21) == 0);
+    g_errors++;
+}
+
+#define ERROR(...)   __Error(__VA_ARGS__)
+#define WARNING(...) ((void)0)
+#define TRACE(...)   ((void)0)
+
+#ifndef DMA_DOMAIN_LAYOUT_SOURCE
+#define DMA_DOMAIN_LAYOUT_SOURCE "../kernel/memory/dma/domain_layout.c"
+#endif
+#include DMA_DOMAIN_LAYOUT_SOURCE
+
+#define MIB 0x100000ULL
+
+static struct PciAddressWindow
+__Memory(
+    _In_ uint64_t busBase,
+    _In_ uint64_t length)
+{
+    return (struct PciAddressWindow) {
+        .Space = PciAddressMemory32, .BusBase = busBase, .PhysicalBase = busBase, .Length = length
+    };
+}
+
+static const DMADomainLayout_t g_untouched = { .AddressLimit = 0x55, .ReservedCount = 99 };
+
+// Builds and checks that a failure leaves the output as it was.
+static oserr_t
+__Build(
+    _In_  uint64_t                       id,
+    _In_  uint64_t                       limit,
+    _In_  const struct PciAddressWindow* windows,
+    _In_  uint32_t                       count,
+    _Out_ DMADomainLayout_t*             layout)
+{
+    oserr_t status;
+
+    *layout = g_untouched;
+    status = DMADomainLayoutBuild(id, limit, windows, count, layout);
+    if (status != OS_EOK) {
+        assert(memcmp(layout, &g_untouched, sizeof(*layout)) == 0);
+    }
+    return status;
+}
+
+static void
+__ExpectReserved(
+    _In_ const DMADomainLayout_t* layout,
+    _In_ uint32_t                 index,
+    _In_ uint64_t                 first,
+    _In_ uint64_t                 last)
+{
+    assert(index < layout->ReservedCount);
+    assert(layout->Reserved[index].First == first);
+    assert(layout->Reserved[index].Last == last);
+}
+
+// Without windows, the domain uses everything from 1 MiB to its limit.
+static void
+TestBoundsAndGroup(void)
+{
+    DMADomainLayout_t layout;
+
+    assert(__Build(7, UINT64_MAX, NULL, 0, &layout) == OS_EOK);
+    assert(layout.AddressLimit == UINT64_MAX);
+    assert(layout.RequesterGroup == (7ULL | (1ULL << 63)));
+    assert(layout.Bounds.First == MIB && layout.Bounds.Last == UINT64_MAX);
+    assert(layout.ReservedCount == 0);
+    assert(g_errors == 0);
+}
+
+// The limit is rounded down to a granule. The domain keeps the limit itself.
+static void
+TestLimitRounding(void)
+{
+    DMADomainLayout_t layout;
+
+    assert(__Build(1, 0xFFFFFFFFULL, NULL, 0, &layout) == OS_EOK);
+    assert(layout.Bounds.Last == 0xFFFFFFFFULL);
+
+    assert(__Build(1, 0x12345678ULL, NULL, 0, &layout) == OS_EOK);
+    assert(layout.Bounds.Last == 0x12344FFFULL && layout.AddressLimit == 0x12345678ULL);
+
+    // Exactly one granule above 1 MiB still fits.
+    assert(__Build(1, MIB + 0xFFF, NULL, 0, &layout) == OS_EOK);
+    assert(layout.Bounds.Last == MIB + 0xFFF);
+
+    // Less than a granule above 1 MiB, or a limit below one granule, does not.
+    assert(__Build(1, MIB + 0xFFE, NULL, 0, &layout) == OS_ENOTSUPPORTED);
+    assert(__Build(1, MIB - 1, NULL, 0, &layout) == OS_ENOTSUPPORTED);
+    assert(__Build(1, 0x500, NULL, 0, &layout) == OS_ENOTSUPPORTED);
+    assert(__Build(1, 0, NULL, 0, &layout) == OS_ENOTSUPPORTED);
+    assert(g_errors == 4);
+    g_errors = 0;
+}
+
+static void
+TestInvalidInput(void)
+{
+    struct PciAddressWindow window = __Memory(0x10000000, 0x1000);
+    DMADomainLayout_t       layout;
+
+    assert(__Build(0, UINT64_MAX, NULL, 0, &layout) == OS_EINVALPARAMS);
+    assert(__Build(1ULL << 63, UINT64_MAX, NULL, 0, &layout) == OS_EINVALPARAMS);
+    assert(__Build(1, UINT64_MAX, NULL, 1, &layout) == OS_EINVALPARAMS);
+    assert(DMADomainLayoutBuild(1, UINT64_MAX, NULL, 0, NULL) == OS_EINVALPARAMS);
+
+    window.Length = 0;
+    assert(__Build(1, UINT64_MAX, &window, 1, &layout) == OS_EINVALPARAMS);
+    window = __Memory(UINT64_MAX - 0xFFF, 0x2000);
+    assert(__Build(1, UINT64_MAX, &window, 1, &layout) == OS_EINVALPARAMS);
+    assert(g_errors == 6);
+    g_errors = 0;
+}
+
+// Windows are widened to whole granules and cut to the bounds. Windows outside
+// the bounds and port I/O windows are left out.
+static void
+TestWindowsAreWidenedAndCut(void)
+{
+    struct PciAddressWindow windows[6];
+    DMADomainLayout_t       layout;
+
+    windows[0] = __Memory(0x10000100, 0x200);
+    windows[1] = __Memory(0x80000, 0x100000);
+    windows[2] = __Memory(0xFFFF0000, 0x20000);
+    windows[3] = __Memory(0x0, 0x1000);
+    windows[4] = __Memory(0x200000000ULL, 0x1000);
+    windows[5] = __Memory(0x30000000, 0x1000);
+    windows[5].Space = PciAddressIo;
+
+    assert(__Build(3, 0xFFFFFFFFULL, windows, 6, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 3);
+    __ExpectReserved(&layout, 0, MIB, 0x17FFFFULL);
+    __ExpectReserved(&layout, 1, 0x10000000ULL, 0x10000FFFULL);
+    __ExpectReserved(&layout, 2, 0xFFFF0000ULL, 0xFFFFFFFFULL);
+
+    // A 64-bit window counts the same as a 32-bit one.
+    windows[0].Space = PciAddressMemory64;
+    assert(__Build(3, 0xFFFFFFFFULL, windows, 1, &layout) == OS_EOK);
+    __ExpectReserved(&layout, 0, 0x10000000ULL, 0x10000FFFULL);
+}
+
+// The output is sorted. Duplicates and ranges that overlap after widening are
+// merged. Ranges that only touch stay separate.
+static void
+TestMerging(void)
+{
+    struct PciAddressWindow windows[5];
+    DMADomainLayout_t       layout;
+
+    windows[0] = __Memory(0x40000000, 0x1000);
+    windows[1] = __Memory(0x20000000, 0x1000);
+    windows[2] = __Memory(0x20000000, 0x1000);
+    windows[3] = __Memory(0x30000100, 0x10);
+    windows[4] = __Memory(0x30000800, 0x10);
+    assert(__Build(4, UINT64_MAX, windows, 5, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 3);
+    __ExpectReserved(&layout, 0, 0x20000000ULL, 0x20000FFFULL);
+    __ExpectReserved(&layout, 1, 0x30000000ULL, 0x30000FFFULL);
+    __ExpectReserved(&layout, 2, 0x40000000ULL, 0x40000FFFULL);
+
+    windows[0] = __Memory(0x50000000, 0x1000);
+    windows[1] = __Memory(0x50001000, 0x1000);
+    assert(__Build(4, UINT64_MAX, windows, 2, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, 0x50000000ULL, 0x50000FFFULL);
+    __ExpectReserved(&layout, 1, 0x50001000ULL, 0x50001FFFULL);
+
+    // One window that covers two neighbours in the list takes in both.
+    windows[0] = __Memory(0x60000000, 0x1000);
+    windows[1] = __Memory(0x60002000, 0x1000);
+    windows[2] = __Memory(0x70000000, 0x1000);
+    windows[3] = __Memory(0x60000800, 0x2000);
+    assert(__Build(4, UINT64_MAX, windows, 4, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, 0x60000000ULL, 0x60002FFFULL);
+    __ExpectReserved(&layout, 1, 0x70000000ULL, 0x70000FFFULL);
+}
+
+// More ranges than the list holds is refused, unless merging makes them fit.
+static void
+TestTooManyRanges(void)
+{
+    struct PciAddressWindow windows[DMA_DOMAIN_MAX_RESERVED + 1];
+    DMADomainLayout_t       layout;
+
+    for (uint32_t i = 0; i <= DMA_DOMAIN_MAX_RESERVED; i++) {
+        windows[i] = __Memory(0x10000000ULL + i * 0x10000ULL, 0x1000);
+    }
+    assert(__Build(5, UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+    assert(__Build(5, UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED + 1, &layout) == OS_ENOTSUPPORTED);
+    assert(g_errors == 1);
+    g_errors = 0;
+
+    windows[DMA_DOMAIN_MAX_RESERVED] = windows[0];
+    assert(__Build(5, UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED + 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+}
+
+int
+main(void)
+{
+    TestBoundsAndGroup();
+    TestLimitRounding();
+    TestInvalidInput();
+    TestWindowsAreWidenedAndCut();
+    TestMerging();
+    TestTooManyRanges();
+    printf("DMA domain layout tests passed\n");
+    return 0;
+}
