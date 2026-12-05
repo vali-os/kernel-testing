@@ -34,7 +34,9 @@
  * Compute Module 5 host (BCM2712 variant) with its host and config ranges.
  * The HS200 cases check that the board allows HS200 only for
  * "mmc-hs200-1_8v" without "no-1-8-v", that the "SD config" line says so,
- * and that the engine lists HS200 only on the Compute Module 5 slot.
+ * and that the engine lists HS200 only on the Compute Module 5 slot. The
+ * HS400 cases check the same for HS400 with enhanced strobe, which needs
+ * both "mmc-hs400-1_8v" and "mmc-hs400-enhanced-strobe".
  */
 
 #include "sdhci_fake_host.inc"
@@ -263,6 +265,12 @@ __BuildNode(void)
     }
     if (g_configuration.Timings & SD_FIRMWARE_TIMING_MMC_HS200_1V8) {
         __NodeProperty("mmc-hs200-1_8v", NULL, 0);
+    }
+    if (g_configuration.Timings & SD_FIRMWARE_TIMING_MMC_HS400_1V8) {
+        __NodeProperty("mmc-hs400-1_8v", NULL, 0);
+    }
+    if (g_configuration.Timings & SD_FIRMWARE_TIMING_MMC_HS400_STROBE) {
+        __NodeProperty("mmc-hs400-enhanced-strobe", NULL, 0);
     }
     if ((g_configuration.Voltages & SD_FIRMWARE_SIGNAL_1V8) == 0) {
         __NodeProperty("no-1-8-v", NULL, 0);
@@ -632,7 +640,7 @@ __TestCallOrder(void)
     voltage = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, 0);
     assert(voltage > clock);
     assert(strstr(g_log, "SD config: memory slot, 4 lines, max none, removable, cd polling, wp host, "
-        "supplies vmmc vqmmc, host reg 0, hs200 no") != NULL);
+        "supplies vmmc vqmmc, host reg 0, hs200 no, hs400es no") != NULL);
 
     // The start's interrupt setup selects firmware source 0 before the
     // allocation, through the board hook.
@@ -1164,9 +1172,14 @@ __TestSignalVoltage(void)
 // reads it: SDR50, SDR104 and DDR50.
 #define CM5_CAPABILITIES1 0x8000A527U
 
+// The timing properties of the Compute Module 5 node in the bundled trees.
+#define CM5_TIMINGS (SD_FIRMWARE_TIMING_MMC_HS200_1V8 | SD_FIRMWARE_TIMING_MMC_HS400_1V8 | \
+                     SD_FIRMWARE_TIMING_MMC_HS400_STROBE)
+
 // The Compute Module 5 slot as deviced describes it with the bundled tree:
 // the BCM2712 host with "host" and "cfg" ranges, eight lines, "broken-cd",
-// "mmc-hs200-1_8v", a fixed 200 MHz clock and a fixed 1.8 V "vqmmc".
+// "mmc-hs200-1_8v", "mmc-hs400-1_8v", "mmc-hs400-enhanced-strobe", a fixed
+// 200 MHz clock and a fixed 1.8 V "vqmmc".
 static void
 __ConfigureComputeModule5(void)
 {
@@ -1177,7 +1190,7 @@ __ConfigureComputeModule5(void)
     __ConfigureBoard(SDHCI_CAPS_ADMA2 | SDHCI_CAPS_HIGH_SPEED | SDHCI_CAPS_VOLTAGE_330 |
         SDHCI_CAPS_8BIT | (200U << SDHCI_CAPS_BASE_CLOCK_SHIFT));
     __StoreRegister(SDHCI_CAPABILITIES1, 4, CM5_CAPABILITIES1);
-    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS200_1V8;
+    g_configuration.Timings = CM5_TIMINGS;
     __AddBar(0, 0x260, true);
     __AddBar(1, 0x200, true);
     g_configWindowId = BAR_ID_BASE + 1;
@@ -1209,11 +1222,17 @@ __TestComputeModule5(void)
     assert(strstr(g_log, "differ") == NULL);
 
     // "mmc-hs200-1_8v" allows HS200, and with SDR104 and the slot at 1.8 V
-    // the engine lists it. The variant selects its delay line clock for it.
+    // the engine lists it. "mmc-hs400-1_8v" with "mmc-hs400-enhanced-strobe"
+    // allows HS400 with enhanced strobe, and the BCM2712 variant, eight lines
+    // and 1.8 V let the engine list it too. The variant selects its delay
+    // line clock.
     assert(strstr(g_log, "SD config: memory slot, 8 lines, max none, removable, cd polling, wp host, "
-        "supplies vmmc vqmmc, host reg 0, hs200 yes") != NULL);
-    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200));
+        "supplies vmmc vqmmc, host reg 0, hs200 yes, hs400es yes") != NULL);
+    assert(g_controller.BoardValues.Flags ==
+        (SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES));
     assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) != 0);
+    assert(strstr(g_log, "MMC HS400 with enhanced strobe available") != NULL);
     assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
     assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE);
 
@@ -1244,7 +1263,7 @@ __TestHs200(void)
     __ConfigureComputeModule5();
     g_configuration.Timings = 0;
     assert(__SetupPlatform() == OS_EOK);
-    assert(strstr(g_log, "host reg 0, hs200 no") != NULL);
+    assert(strstr(g_log, "host reg 0, hs200 no, hs400es no") != NULL);
     assert(g_controller.BoardValues.Flags == SDHCI_BOARD_BROKEN_CARD_DETECT);
     assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) == 0);
     assert(strstr(g_log, "no MMC HS200, the platform board does not allow it") != NULL);
@@ -1274,6 +1293,70 @@ __TestHs200(void)
     assert(strstr(g_log, "no MMC HS200, the host does not list SDR104") != NULL);
     __Destroy();
     printf("Platform HS200 passed\n");
+}
+
+static void
+__TestHs400Es(void)
+{
+    // The Compute Module 5 node with "mmc-hs400-1_8v" but without
+    // "mmc-hs400-enhanced-strobe": plain HS400 is not in the engine, so the
+    // board allows nothing new. The delay line clock is still selected for
+    // HS200.
+    __ConfigureComputeModule5();
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS200_1V8 | SD_FIRMWARE_TIMING_MMC_HS400_1V8;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 yes, hs400es no") != NULL);
+    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200));
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) == 0);
+    assert(strstr(g_log, "no MMC HS400 with enhanced strobe, the platform board does not allow it") != NULL);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE);
+    __Destroy();
+
+    // "mmc-hs400-enhanced-strobe" alone does not say that the board carries
+    // HS400 at 1.8 V.
+    __ConfigureComputeModule5();
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS400_STROBE;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 no, hs400es no") != NULL);
+    assert(g_controller.BoardValues.Flags == SDHCI_BOARD_BROKEN_CARD_DETECT);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == 0);
+    __Destroy();
+
+    // Both properties without "mmc-hs200-1_8v": HS400 with enhanced strobe
+    // is listed and HS200 is not. The delay line clock is selected for it.
+    __ConfigureComputeModule5();
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS400_1V8 | SD_FIRMWARE_TIMING_MMC_HS400_STROBE;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 no, hs400es yes") != NULL);
+    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS400_ES));
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) != 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) == 0);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE);
+    __Destroy();
+
+    // Both properties next to "no-1-8-v" on a Raspberry Pi 4 slot: the
+    // lines may not run at 1.8 V, so the board does not allow the timing.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS400_1V8 | SD_FIRMWARE_TIMING_MMC_HS400_STROBE;
+    g_configuration.Voltages = SD_FIRMWARE_SIGNAL_3V3;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 no, hs400es no") != NULL);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_MMC_HS400_ES) == 0);
+    __Destroy();
+
+    // The same slot without "no-1-8-v": the board allows the timing and says
+    // so, and the engine still leaves it out, because the BCM2711 variant
+    // has no strobe switch.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.Timings = SD_FIRMWARE_TIMING_MMC_HS400_1V8 | SD_FIRMWARE_TIMING_MMC_HS400_STROBE;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(strstr(g_log, "host reg 0, hs200 no, hs400es yes") != NULL);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_MMC_HS400_ES) != 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) == 0);
+    assert(strstr(g_log, "no MMC HS400 with enhanced strobe, the bcm2711 variant cannot sample with the strobe") !=
+        NULL);
+    __Destroy();
+    printf("Platform HS400 with enhanced strobe passed\n");
 }
 
 static void
@@ -1307,6 +1390,7 @@ main(void)
     __TestSignalVoltage();
     __TestComputeModule5();
     __TestHs200();
+    __TestHs400Es();
     __TestRejectedHost();
     printf("SDHCI platform tests passed\n");
     return 0;

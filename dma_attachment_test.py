@@ -137,6 +137,35 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                     raise AssertionError(f"Mutation was not caught by an assertion: {name}: {result}")
                 print("mutation rejected:", name)
 
+            # The DDK wrappers of the translated domain calls, built into the
+            # client test. Each mutant either lets a NULL argument reach the
+            # kernel or writes an output after a failed call.
+            client_mutations = (
+                ("pass a NULL domain request", "if (parameters == NULL || domainOut == NULL) {",
+                 "if (domainOut == NULL) {"),
+                ("write the domain ID after a failed create",
+                 "status = Syscall_DmaDomainCreate(manager, parameters, &domain);\n    if (status == OS_EOK) {",
+                 "status = Syscall_DmaDomainCreate(manager, parameters, &domain);\n    if (true) {"),
+                ("pass a NULL domain ID", "    if (domain == NULL) {\n        return OS_EINVALPARAMS;",
+                 "    if (false) {\n        return OS_EINVALPARAMS;"),
+                ("write the attachment ID after a failed translated registration",
+                 "status = Syscall_DmaAttachmentRegisterTranslated(manager, parameters, &attachment);\n    if (status == OS_EOK) {",
+                 "status = Syscall_DmaAttachmentRegisterTranslated(manager, parameters, &attachment);\n    if (true) {"),
+            )
+            original = (ROOT / "librt/libddk/dma/attachment.c").read_text()
+            for name, before, after in client_mutations:
+                assert original.count(before) == 1, name
+                mutant = output / "client-mutant.c"
+                mutant.write_text(original.replace(before, after))
+                subprocess.run(flags + [f'-DDMA_ATTACHMENT_CLIENT_SOURCE="{mutant}"',
+                                        str(ROOT / "testing/dma_attachment_client_test.c"),
+                                        "-o", str(binary)], check=True)
+                result = subprocess.run([str(binary)], capture_output=True, env=environment, timeout=20)
+                sanitizer_fault = b"AddressSanitizer" in result.stderr or b"runtime error:" in result.stderr
+                if result.returncode != -signal.SIGABRT or b"Assertion" not in result.stderr or sanitizer_fault:
+                    raise AssertionError(f"Client mutation was not caught by an assertion: {name}: {result}")
+                print("client mutation rejected:", name)
+
         # Use production headers and the Vali compiler for all supported ABIs.
         compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
         includes = ["-I" + str(ROOT / path) for path in (

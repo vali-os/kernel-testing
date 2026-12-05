@@ -1250,8 +1250,9 @@ __TestSignalVoltage(void)
 #define TUNING_BITS    (SDHCI_HOST_CONTROL2_EXEC_TUNING | SDHCI_HOST_CONTROL2_TUNED_CLOCK)
 
 // The PCI slot's board values, with HS200 allowed when g_boardAllowsHs200 is
-// set.
+// set, and HS400 with enhanced strobe when g_boardAllowsHs400Es is set.
 static bool g_boardAllowsHs200;
+static bool g_boardAllowsHs400Es;
 
 static oserr_t
 __DescribeHs200Board(
@@ -1264,6 +1265,9 @@ __DescribeHs200Board(
     status = g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
     if (g_boardAllowsHs200) {
         valuesOut->Flags |= SDHCI_BOARD_MMC_HS200;
+    }
+    if (g_boardAllowsHs400Es) {
+        valuesOut->Flags |= SDHCI_BOARD_MMC_HS400_ES;
     }
     return status;
 }
@@ -1281,6 +1285,7 @@ __Hs200Host(
     __StoreRegister(SDHCI_CAPABILITIES1, 4, capabilities1);
     g_board.DescribeBoard = __DescribeHs200Board;
     g_boardAllowsHs200 = boardAllows;
+    g_boardAllowsHs400Es = false;
 }
 
 // Settings for an MMC device on four lines at the given clock and timing,
@@ -1445,6 +1450,259 @@ __TestHs200Bus(void)
     assert(__HostControl2Writes(start) == 0);
     __DestroyAll(&controller);
     printf("SDHCI HS200 bus settings passed\n");
+}
+
+// ---------------------------------------------------------------------------
+// MMC HS400 with enhanced strobe
+// ---------------------------------------------------------------------------
+
+// Host control 2 of a slot at 1.8 V running at HS400 with enhanced strobe:
+// the enable bit and the HS400 bus speed mode.
+#define HS400_ES_CONTROL2 (SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_HS400)
+
+// Capabilities of an embedded version 3.00 host with high speed and eight
+// lines. The PCI board hooks wire all eight lines of an embedded slot.
+static uint32_t
+__EightLineCapabilities(void)
+{
+    return __DefaultCapabilities() | SDHCI_CAPS_8BIT | (SDHCI_CAPS_SLOT_EMBEDDED << SDHCI_CAPS_SLOT_TYPE_SHIFT);
+}
+
+// A host with the given registers in a slot at the given voltage. The board
+// allows HS400 with enhanced strobe or not, and the variant has the strobe
+// switch or not. The board does not allow HS200.
+static void
+__Hs400EsHost(
+    _In_ uint16_t         version,
+    _In_ uint32_t         capabilities,
+    _In_ enum SDBusSignal signal,
+    _In_ bool             boardAllows,
+    _In_ bool             variantAllows)
+{
+    __SignalHost(version, capabilities, signal);
+    g_board.DescribeBoard = __DescribeHs200Board;
+    g_boardAllowsHs200 = false;
+    g_boardAllowsHs400Es = boardAllows;
+    if (variantAllows) {
+        g_variant.Flags |= SDHCI_VARIANT_ENHANCED_STROBE;
+    }
+}
+
+// The host above with every condition for HS400 with enhanced strobe met.
+static void
+__FullHs400EsHost(void)
+{
+    __Hs400EsHost(SDHCI_SPEC_300, __EightLineCapabilities(), SDBusSignal180, true, true);
+}
+
+// Prepares the host set up before and checks whether it lists HS400 with
+// enhanced strobe and which setup line it logged.
+static void
+__ExpectHs400EsLimit(
+    _In_ bool        listed,
+    _In_ const char* logLine)
+{
+    SDHCIController_t controller;
+
+    g_log[0] = '\0';
+    g_logLength = 0;
+    __PrepareAndStart(&controller);
+    assert(((controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) != 0) == listed);
+    assert(strstr(g_log, logLine) != NULL);
+    __DestroyAll(&controller);
+}
+
+// A variant that lists HS400 with enhanced strobe in its capabilities,
+// which only the engine may decide.
+static oserr_t
+__ClaimHs400Es(
+    _In_  SDHCIController_t*            controller,
+    _In_  const SDHCIRawCapabilities_t* raw,
+    _Out_ SDHCICapabilities_t*          capabilitiesOut)
+{
+    oserr_t status;
+
+    status = SDHCIStandardDecodeCapabilities(controller, raw, capabilitiesOut);
+    capabilitiesOut->Timings |= SD_HOST_TIMING_MMC_HS400_ES;
+    return status;
+}
+
+// HS400 with enhanced strobe is listed only when the board allows it, the
+// variant has the strobe switch, the host is version 3.00 or later and lists
+// high speed, and the slot has eight lines at 1.8 V. Each missing condition
+// keeps it out on its own, and the setup line names the first one missing.
+static void
+__TestHs400EsLimits(void)
+{
+    const uint32_t eightLines = __EightLineCapabilities();
+    // A version 2 host takes a base clock of at most 63 MHz, and lists eight
+    // lines only from version 3.
+    const uint32_t version2 = CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330 | SDHCI_CAPS_HIGH_SPEED;
+
+    __FullHs400EsHost();
+    __ExpectHs400EsLimit(true, "SDHCI 7: MMC HS400 with enhanced strobe available");
+
+    __Hs400EsHost(SDHCI_SPEC_300, eightLines, SDBusSignal180, false, true);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the pci board does not allow it");
+
+    __Hs400EsHost(SDHCI_SPEC_300, eightLines, SDBusSignal180, true, false);
+    __ExpectHs400EsLimit(false,
+        "SDHCI 7: no MMC HS400 with enhanced strobe, the standard variant cannot sample with the strobe");
+
+    // A version 2 host cannot signal at 1.8 V either, so this one is at
+    // 3.3 V. The version is named first.
+    __Hs400EsHost(SDHCI_SPEC_200, version2, SDBusSignal330, true, true);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, host version 0x01 has no host control 2");
+
+    __Hs400EsHost(SDHCI_SPEC_300, eightLines & ~SDHCI_CAPS_HIGH_SPEED, SDBusSignal180, true, true);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the host does not list high speed");
+
+    // A removable PCI slot is wired for four lines, and so is a host
+    // without the eight-line bit.
+    __Hs400EsHost(SDHCI_SPEC_300, __DefaultCapabilities() | SDHCI_CAPS_8BIT, SDBusSignal180, true, true);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the slot has no eight data lines");
+    __Hs400EsHost(SDHCI_SPEC_300, eightLines & ~SDHCI_CAPS_8BIT, SDBusSignal180, true, true);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the slot has no eight data lines");
+
+    __Hs400EsHost(SDHCI_SPEC_300, eightLines, SDBusSignal330, true, true);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the slot signals at 3.3 V");
+
+    // Every condition missing: the board is named, as it decides first.
+    __Hs400EsHost(SDHCI_SPEC_300, __DefaultCapabilities() & ~SDHCI_CAPS_HIGH_SPEED, SDBusSignal330, false, false);
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the pci board does not allow it");
+
+    // A variant that lists the timing itself changes nothing: without the
+    // board flag the timing stays out.
+    __Hs400EsHost(SDHCI_SPEC_300, eightLines, SDBusSignal180, false, true);
+    g_variant.InterpretCapabilities = __ClaimHs400Es;
+    __ExpectHs400EsLimit(false, "SDHCI 7: no MMC HS400 with enhanced strobe, the pci board does not allow it");
+
+    // Both MMC timings can be listed together, each with its own line.
+    __FullHs400EsHost();
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, SDHCI_CAPS1_SDR104);
+    g_boardAllowsHs200 = true;
+    __ExpectHs400EsLimit(true, "SDHCI 7: MMC HS200 available");
+    printf("SDHCI HS400 with enhanced strobe limits passed\n");
+}
+
+// Settings for an MMC device on eight lines at the given clock and timing,
+// with the card powered at 1.8 V signaling.
+static SDBusSettings_t
+__EightLineMmcSettings(
+    _In_ uint32_t         clockHz,
+    _In_ enum SDBusTiming timing)
+{
+    SDBusSettings_t settings = __MmcSettings(clockHz, timing);
+
+    settings.Width = SDBusWidth8;
+    return settings;
+}
+
+// SetBus at HS400 with enhanced strobe. Host control 1 gets the high speed
+// bit and eight lines, and host control 2 the enable bit and the HS400
+// mode, both while the card clock is stopped. Returns the event index of
+// the host control 2 write.
+static int
+__ExpectHs400EsBus(
+    _In_ SDHCIController_t* controller,
+    _In_ uint32_t           clockHz,
+    _In_ uint32_t           expectedHz)
+{
+    SDBusSettings_t settings = __EightLineMmcSettings(clockHz, SDBusTimingMmcHs400Es);
+    uint32_t        actualHz;
+    uint32_t        start = g_eventCount;
+    int             clockStop;
+    int             control1;
+    int             control2;
+    int             clockStart;
+
+    assert(SDHCIBusSet(controller, &settings, &actualHz) == OS_EOK);
+    assert(actualHz == expectedHz);
+    clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start);
+    control1 = __Find(EventWrite, SDHCI_HOST_CONTROL1, SDHCI_HOST_CONTROL1_DMA_ADMA2_32 |
+        SDHCI_HOST_CONTROL1_8BIT | SDHCI_HOST_CONTROL1_HIGH_SPEED, start);
+    control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, HS400_ES_CONTROL2, start);
+    clockStart = __Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, (uint32_t)clockStop + 1);
+    assert(clockStop >= 0 && control1 > clockStop && control2 > clockStop);
+    assert(clockStart > control1 && clockStart > control2);
+    assert(g_events[control2].Width == 2 && __HostControl2Writes(start) == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS400_ES_CONTROL2);
+    return control2;
+}
+
+static void
+__TestHs400EsBus(void)
+{
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+    uint32_t          clockHz = 0x55;
+    uint32_t          start;
+    int               control2;
+
+    // The bus speed modes on the way MMC setup takes: high speed keeps
+    // zero (SDR12) at 1.8 V, as in Linux, then HS400 with enhanced strobe
+    // at the high speed clock and at 200 MHz.
+    __FullHs400EsHost();
+    __PrepareAndStart(&controller);
+    settings = __EightLineMmcSettings(400000, SDBusTimingDefault);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    settings = __EightLineMmcSettings(52000000, SDBusTimingHighSpeed);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, start) >= 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+    (void)__ExpectHs400EsBus(&controller, 52000000, 50000000);
+    (void)__ExpectHs400EsBus(&controller, 200000000, 200000000);
+
+    // A full reset restores the mode and the enable bit of the kept
+    // settings, and the high speed bit and eight lines in host control 1.
+    start = g_eventCount;
+    assert(SDHCIBusReset(&controller) == OS_EOK);
+    control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, ANY_VALUE, start);
+    assert(control2 > __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, start));
+    assert(g_events[control2].Value == HS400_ES_CONTROL2 && __HostControl2Writes(start) == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS400_ES_CONTROL2);
+    assert(g_registers[SDHCI_HOST_CONTROL1] ==
+        (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 | SDHCI_HOST_CONTROL1_8BIT | SDHCI_HOST_CONTROL1_HIGH_SPEED));
+
+    // Power off goes back to default timing: the mode is cleared.
+    settings = __EightLineMmcSettings(0, SDBusTimingDefault);
+    settings.Power = SDBusPowerOff;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+
+    // The timing on four lines is refused before any register write, and
+    // the bus keeps its settings.
+    settings = __MmcSettings(52000000, SDBusTimingMmcHs400Es);
+    start = g_eventCount;
+    clockHz = 0x55;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0 && clockHz == 0x55);
+    assert(controller.Bus.Settings.Timing == SDBusTimingDefault);
+    assert(strstr(g_log, "HS400 with enhanced strobe needs eight lines at 1.8 V, not width 4 at 1.8 V") != NULL);
+
+    // So is the timing at 3.3 V. Limits list one voltage, and only 1.8 V
+    // comes with this timing, so the test lists 3.3 V as well to reach the
+    // check of the timing itself.
+    controller.Host.Limits.SignalVoltages |= SD_HOST_SIGNAL_330;
+    settings = __EightLineMmcSettings(52000000, SDBusTimingMmcHs400Es);
+    settings.Signal = SDBusSignal330;
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0);
+    assert(strstr(g_log, "HS400 with enhanced strobe needs eight lines at 1.8 V, not width 8 at 3.3 V") != NULL);
+    __DestroyAll(&controller);
+
+    // A host that does not list the timing refuses it like any other.
+    __Hs400EsHost(SDHCI_SPEC_300, __EightLineCapabilities(), SDBusSignal180, false, true);
+    __PrepareAndStart(&controller);
+    settings = __EightLineMmcSettings(52000000, SDBusTimingMmcHs400Es);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0);
+    assert(strstr(g_log, "bus timing 3 is not supported (timings 0x3)") != NULL);
+    __DestroyAll(&controller);
+    printf("SDHCI HS400 with enhanced strobe bus settings passed\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,6 +2053,8 @@ main(void)
     __TestSignalVoltage();
     __TestHs200Limits();
     __TestHs200Bus();
+    __TestHs400EsLimits();
+    __TestHs400EsBus();
     __TestVariantBusHook();
     __TestConfigWindow();
     __TestPciBoard();

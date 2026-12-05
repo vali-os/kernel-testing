@@ -127,6 +127,10 @@ mutations=(
     "bus/rp1/clocks.c"
     "    if (clock->Users == 0) {"
     "    if (1) {"
+    "stopped clock not reported"
+    "bus/rp1/clocks.c"
+    "    if (!(control & RP1_CLK_CTRL_ENABLED)) {"
+    "    if (0) {"
     "chip ID not checked"
     "bus/rp1/child-resources.c"
     "    if (child->Bus->ChipId != RP1_CHIP_ID_C0) {

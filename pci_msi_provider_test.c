@@ -19,6 +19,7 @@ static oserr_t __UnusedUnpublishDevice(struct PciDevice* device);
 #undef PciPublishDevice
 #undef PciUnpublishDevice
 #include "../services/deviced/bus/pci/config.c"
+#include "../services/deviced/bus/pci/isolation.c"
 #include "../services/deviced/bus/pci/dma.c"
 #include "../services/deviced/core/io.c"
 #include "../services/deviced/bus/pci/msi.c"

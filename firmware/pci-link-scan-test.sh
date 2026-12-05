@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Host test of PciFindCapability, PCIe link and slot scanning, pending bridge
-# bus numbering, and scan recovery in services/deviced/bus/pci. With
-# --mutation-check, each listed mutation must fail a test assertion.
+# bus numbering, scan recovery, and the ACS and bus mastering setup on hosts
+# with translated DMA in services/deviced/bus/pci. With --mutation-check, each
+# listed mutation must fail a test assertion.
 set -euo pipefail
 
 mutation_check=0
@@ -75,6 +76,21 @@ mutations = [
     ("subordinate-shrink", "scan",
      "if (highest != end) {",
      "if (0) {"),
+    ("translated-preparation-skipped", "scan",
+     "    if (PciHostIsTranslated(device->Host)) {\n        __PciPrepareTranslatedFunction(device);",
+     "    if (0) {\n        __PciPrepareTranslatedFunction(device);"),
+    ("direct-host-prepared", "scan",
+     "    if (PciHostIsTranslated(device->Host)) {\n        __PciPrepareTranslatedFunction(device);",
+     "    if (1) {\n        __PciPrepareTranslatedFunction(device);"),
+    ("translated-acs-skipped", "scan",
+     "    status = PciDeviceEnableAcs(device);\n",
+     "    status = OS_EOK;\n"),
+    ("translated-bridge-bus-master-cleared", "scan",
+     "    if (device->IsBridge) {\n        return;\n    }\n\n    settings = PciRead16(",
+     "    settings = PciRead16("),
+    ("translated-bus-master-kept", "scan",
+     "settings & (uint16_t)~PCI_COMMAND_BUSMASTER",
+     "settings"),
 ]
 
 names = []

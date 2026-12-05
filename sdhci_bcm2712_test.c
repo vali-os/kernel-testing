@@ -36,7 +36,9 @@
  * the board. They check the host limits, and run the bus changes and the
  * tuning request of the MMC setup at HS200 in the order mmc_setup.c makes
  * them. A small interrupt model delivers each tuning block through the real
- * fast handler, as the module's interrupt would.
+ * fast handler, as the module's interrupt would. They also run the bus
+ * changes of the MMC setup at HS400 with enhanced strobe, and check the
+ * strobe bit in SDHCI_VENDOR at each step and after a full reset.
  */
 
 #include "sdhci_fake_host.inc"
@@ -184,6 +186,7 @@ __ConfigureHost(
     __AddBar(0, 0x260, true);
     __AddBar(1, 0x200, true);
     g_configWindowId = CONFIG_BAR_ID;
+    g_vendorWriteOffset = SDHCI_BCM2712_VENDOR;
     __SetHost(SDHCI_SPEC_300, capabilities);
     __StoreConfig(SDHCI_BCM2712_CFG_CTRL, CTRL_OTHER_BITS | SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_LEV);
     __StoreConfig(SDHCI_BCM2712_CFG_PIN_SEL, PIN_SEL_OTHER_BITS | SDHCI_BCM2712_CFG_PIN_SEL_MMC);
@@ -490,6 +493,12 @@ __TestPins(void)
         assert(g_variant.ConfigureBus(&g_controller, &settings) == OS_EOK);
         assert(__LoadConfig(SDHCI_BCM2712_CFG_PIN_SEL) == (PIN_SEL_OTHER_BITS | SDHCI_BCM2712_CFG_PIN_SEL_MMC));
         __ExpectPins(0, SDBusTimingDefault, SDBusDeviceMmc, SDHCI_BCM2712_CFG_PIN_SEL_SD);
+
+        // HS400 with enhanced strobe keeps it too, the same way.
+        settings.Timing = SDBusTimingMmcHs400Es;
+        assert(g_variant.ConfigureBus(&g_controller, &settings) == OS_EOK);
+        assert(__LoadConfig(SDHCI_BCM2712_CFG_PIN_SEL) == (PIN_SEL_OTHER_BITS | SDHCI_BCM2712_CFG_PIN_SEL_MMC));
+        __ExpectPins(0, SDBusTimingDefault, SDBusDeviceMmc, SDHCI_BCM2712_CFG_PIN_SEL_SD);
     }
 
     // A full reset writes the selection of the kept settings again.
@@ -525,17 +534,24 @@ static bool        g_tuningBlockSent;
 static uint32_t    g_completions;
 static SDResult_t  g_result;
 
+// Bits of SDHCI_VENDOR other than the strobe bit, which every write must
+// keep.
+#define VENDOR_OTHER_BITS   0x00000100U
+
 // The Compute Module 5 slot: the host values of the board, eight lines,
-// "broken-cd", "mmc-hs200-1_8v" and a "vqmmc" fixed at 1.8 V. Firmware left
-// the 50 MHz mode on in SDIO_CFG_MAX_50MHZ_MODE, next to other bits.
+// "broken-cd", "mmc-hs200-1_8v", "mmc-hs400-1_8v" with
+// "mmc-hs400-enhanced-strobe", and a "vqmmc" fixed at 1.8 V. Firmware left
+// the 50 MHz mode on in SDIO_CFG_MAX_50MHZ_MODE, next to other bits, and
+// other bits in SDHCI_VENDOR with the strobe bit clear.
 static void
 __ConfigureComputeModule5(void)
 {
     __ConfigureHost(CM5_CAPABILITIES);
     __SetHost(CM5_VERSION, CM5_CAPABILITIES);
     __StoreRegister(SDHCI_CAPABILITIES1, 4, CM5_CAPABILITIES1);
+    __StoreRegister(SDHCI_BCM2712_VENDOR, 4, VENDOR_OTHER_BITS);
     __StoreConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE, MODE_OTHER_BITS | SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE);
-    g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200;
+    g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES;
     g_boardSignal = SDBusSignal180;
 }
 
@@ -546,14 +562,20 @@ __TestComputeModule5Limits(void)
     assert(__PrepareBoard() == OS_EOK);
 
     // HS200 is listed: the host lists SDR104, the board allows HS200 and the
-    // slot signals at 1.8 V. The card clock may reach the full base clock.
+    // slot signals at 1.8 V. HS400 with enhanced strobe is listed too: the
+    // variant has the strobe switch, the board allows the timing, and the
+    // host has high speed and eight lines at 1.8 V. The card clock may reach
+    // the full base clock.
     assert(g_controller.Host.Limits.Timings ==
-        (SD_HOST_TIMING_DEFAULT | SD_HOST_TIMING_HIGH_SPEED | SD_HOST_TIMING_MMC_HS200));
+        (SD_HOST_TIMING_DEFAULT | SD_HOST_TIMING_HIGH_SPEED | SD_HOST_TIMING_MMC_HS200 |
+         SD_HOST_TIMING_MMC_HS400_ES));
+    assert((g_variant.Flags & SDHCI_VARIANT_ENHANCED_STROBE) != 0);
     assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
     assert(g_controller.Host.Limits.MaximumClockHz == CLOCK_200M);
     assert(g_controller.Host.Limits.BusWidths == (SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4 | SD_HOST_BUS_WIDTH_8));
     assert(strstr(g_log, "host version 0x1002, capabilities 0x55eec832 0x8000a527") != NULL);
     assert(strstr(g_log, "MMC HS200 available") != NULL);
+    assert(strstr(g_log, "MMC HS400 with enhanced strobe available") != NULL);
     __DestroyAll(&g_controller);
     printf("BCM2712 Compute Module 5 limits passed\n");
 }
@@ -580,8 +602,8 @@ __TestDelayLineClock(void)
     assert(__CountConfigWrites(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE, 0) == 1);
     assert(g_events[mode].Value == selected);
     assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == selected);
-    assert(strstr(g_log, "delay line clock selected for HS200, SDIO_CFG_MAX_50MHZ_MODE 0x80000f00 (was 0x00000f01)")
-        != NULL);
+    assert(strstr(g_log,
+        "delay line clock selected for HS200 or HS400, SDIO_CFG_MAX_50MHZ_MODE 0x80000f00 (was 0x00000f01)") != NULL);
 
     // A full reset selects it again, here over a value changed since.
     __StoreConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE, MODE_OTHER_BITS | SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE);
@@ -591,8 +613,21 @@ __TestDelayLineClock(void)
     assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == selected);
     __DestroyAll(&g_controller);
 
-    // The same host on a board without "mmc-hs200-1_8v": the register keeps
-    // what firmware set, during setup and after a reset.
+    // Either board flag on its own selects it, as Linux's hsemmc_mask
+    // covers HS200 and HS400.
+    __ConfigureComputeModule5();
+    g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200;
+    assert(__PrepareBoard() == OS_EOK);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == selected);
+    __DestroyAll(&g_controller);
+    __ConfigureComputeModule5();
+    g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS400_ES;
+    assert(__PrepareBoard() == OS_EOK);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) == selected);
+    __DestroyAll(&g_controller);
+
+    // The same host on a board without either flag: the register keeps what
+    // firmware set, during setup and after a reset.
     __ConfigureComputeModule5();
     g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT;
     assert(__PrepareBoard() == OS_EOK);
@@ -837,6 +872,10 @@ __TestHs200Sequence(void)
     assert(__LoadConfig(SDHCI_BCM2712_CFG_MAX_50MHZ_MODE) ==
         (MODE_OTHER_BITS | SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE));
 
+    // HS200 samples at the tuned point. SDHCI_VENDOR was never written.
+    assert(__LoadRegister(SDHCI_BCM2712_VENDOR, 4) == VENDOR_OTHER_BITS);
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, 0) == 0);
+
     g_onWrite = __KeepQueueingOn;
     assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
     __DestroyAll(&g_controller);
@@ -859,6 +898,199 @@ __TestHighSpeedFallback(void)
     assert((__LoadRegister(SDHCI_HOST_CONTROL1, 1) & SDHCI_HOST_CONTROL1_HIGH_SPEED) != 0);
     __DestroyAll(&g_controller);
     printf("BCM2712 high speed fallback passed\n");
+}
+
+// ---------------------------------------------------------------------------
+// Compute Module 5 at HS400 with enhanced strobe
+// ---------------------------------------------------------------------------
+
+// Host control 1 on eight lines with the 32-bit ADMA2 format, without and
+// with the high speed bit.
+#define CONTROL1_8_LINES    (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 | SDHCI_HOST_CONTROL1_8BIT)
+#define CONTROL1_8_LINES_HS (CONTROL1_8_LINES | SDHCI_HOST_CONTROL1_HIGH_SPEED)
+// Host control 2 at 1.8 V at default and high speed timing, and at HS400
+// with enhanced strobe.
+#define CONTROL2_1V8        SDHCI_HOST_CONTROL2_1V8_ENABLE
+#define CONTROL2_HS400_ES   (SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_HS400)
+// SDHCI_VENDOR with the strobe bit set.
+#define VENDOR_STROBE       (VENDOR_OTHER_BITS | SDHCI_BCM2712_VENDOR_ENHANCED_STROBE)
+// Clock control bits of a card clock that runs. The model reports the
+// stable bit on a read only, so it is not part of the stored value.
+#define CLOCK_RUNNING       (SDHCI_CLOCK_INTERNAL_ENABLE | SDHCI_CLOCK_CARD_ENABLE)
+// Divider values N of the clock control register: 400 kHz, 50 MHz and
+// 200 MHz from the 200 MHz base clock.
+#define DIVIDER_400K        250U
+#define DIVIDER_50M         2U
+#define DIVIDER_200M        0U
+
+// The registers after one bus change, as the board's log would show them:
+// host control 1 and 2, the pin selection, SDHCI_VENDOR and the clock
+// divider of a running card clock.
+static void
+__ExpectBusState(
+    _In_ uint8_t  control1,
+    _In_ uint16_t control2,
+    _In_ uint32_t pins,
+    _In_ uint32_t vendor,
+    _In_ uint16_t divider)
+{
+    assert(__LoadRegister(SDHCI_HOST_CONTROL1, 1) == control1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == control2);
+    assert(__LoadConfig(SDHCI_BCM2712_CFG_PIN_SEL) == (PIN_SEL_OTHER_BITS | pins));
+    assert(__LoadRegister(SDHCI_BCM2712_VENDOR, 4) == vendor);
+    assert(__ClockDivider() == divider);
+    assert((__LoadRegister(SDHCI_CLOCK_CONTROL, 2) & CLOCK_RUNNING) == CLOCK_RUNNING);
+}
+
+// The strobe bit is written once from event clockStop on, the write that
+// stopped the card clock: after host control 2 and the pin selection, and
+// before the new clock starts.
+static void
+__ExpectStrobeWrite(
+    _In_ int      clockStop,
+    _In_ uint32_t value)
+{
+    int control2;
+    int pins;
+    int vendor;
+    int clockStart;
+
+    assert(clockStop >= 0);
+    control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, ANY_VALUE, (uint32_t)clockStop);
+    pins = __FindConfigWrite(SDHCI_BCM2712_CFG_PIN_SEL, (uint32_t)clockStop);
+    vendor = __Find(EventWrite, SDHCI_BCM2712_VENDOR, ANY_VALUE, (uint32_t)clockStop);
+    clockStart = __Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, (uint32_t)clockStop + 1);
+    assert(control2 > clockStop && pins > control2 && vendor > pins && clockStart > vendor);
+    assert(g_events[vendor].Width == 4 && g_events[vendor].Value == value);
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, (uint32_t)clockStop) == 1);
+}
+
+static void
+__TestHs400EsSequence(void)
+{
+    uint32_t actualHz;
+    uint32_t start;
+    int      reset;
+
+    __ConfigureComputeModule5();
+    assert(__PrepareBoard() == OS_EOK);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) != 0);
+
+    // The bus as the width part of the MMC setup leaves it: power on at the
+    // setup clock, then eight lines, still at default timing. SDHCI_VENDOR
+    // keeps what firmware set and is not written.
+    assert(__SetMmcBus(SD_CARD_SETUP_CLOCK_HZ, SDBusWidth1, SDBusTimingDefault) == CLOCK_400K);
+    assert(__SetMmcBus(SD_CARD_SETUP_CLOCK_HZ, SDBusWidth8, SDBusTimingDefault) == CLOCK_400K);
+    __ExpectBusState(CONTROL1_8_LINES, CONTROL2_1V8, SDHCI_BCM2712_CFG_PIN_SEL_SD, VENDOR_OTHER_BITS, DIVIDER_400K);
+
+    // Host high speed timing row on the way to HS400: 52 MHz is asked, and
+    // the base clock divided by 4 gives 50 MHz. High speed keeps bus speed
+    // mode zero (SDR12) at 1.8 V, as Linux's sdhci_set_uhs_signaling does.
+    // The pins take the MMC selection, and the strobe bit stays clear.
+    start = g_eventCount;
+    actualHz = __SetMmcBus(SD_CARD_MMC_HIGH_SPEED_CLOCK_HZ, SDBusWidth8, SDBusTimingHighSpeed);
+    assert(actualHz == CLOCK_50M);
+    __ExpectBusState(CONTROL1_8_LINES_HS, CONTROL2_1V8, SDHCI_BCM2712_CFG_PIN_SEL_MMC, VENDOR_OTHER_BITS,
+        DIVIDER_50M);
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, start) == 0);
+
+    // Host HS400 timing row: the clock of the step before. Host control 2
+    // gets the HS400 mode, and the strobe bit is set while the card clock is
+    // stopped.
+    start = g_eventCount;
+    actualHz = __SetMmcBus(actualHz, SDBusWidth8, SDBusTimingMmcHs400Es);
+    assert(actualHz == CLOCK_50M);
+    __ExpectBusState(CONTROL1_8_LINES_HS, CONTROL2_HS400_ES, SDHCI_BCM2712_CFG_PIN_SEL_MMC, VENDOR_STROBE,
+        DIVIDER_50M);
+    __ExpectStrobeWrite(__Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start), VENDOR_STROBE);
+    assert(strstr(g_log, "bus clock 50000000 Hz (asked 50000000), width 8, timing 3, power 1, signal 1.8 V") != NULL);
+    assert(strstr(g_log, "strobe sampling on, SDHCI_VENDOR 0x00000101 (was 0x00000100)") != NULL);
+
+    // Data clock row: 200 MHz, divisor 1. The bit is already set, so the
+    // register is not written again.
+    start = g_eventCount;
+    actualHz = __SetMmcBus(SD_CARD_MMC_HS400_ES_CLOCK_HZ, SDBusWidth8, SDBusTimingMmcHs400Es);
+    assert(actualHz == CLOCK_200M);
+    __ExpectBusState(CONTROL1_8_LINES_HS, CONTROL2_HS400_ES, SDHCI_BCM2712_CFG_PIN_SEL_MMC, VENDOR_STROBE,
+        DIVIDER_200M);
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, start) == 0);
+    assert(strstr(g_log, "bus clock 200000000 Hz (asked 200000000), width 8, timing 3, power 1, signal 1.8 V") !=
+        NULL);
+
+    // A full reset stops the card clock and clears SDHCI_VENDOR, as
+    // brcmstb_reset in Linux says. The model's reset leaves the register
+    // alone, and nothing reads it before the restore, so the test clears it
+    // first. The restore applies the kept settings, which set the strobe bit
+    // again before the clock starts.
+    __StoreRegister(SDHCI_BCM2712_VENDOR, 4, 0);
+    start = g_eventCount;
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
+    reset = __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, start);
+    __ExpectStrobeWrite(reset, SDHCI_BCM2712_VENDOR_ENHANCED_STROBE);
+    __ExpectBusState(CONTROL1_8_LINES_HS, CONTROL2_HS400_ES, SDHCI_BCM2712_CFG_PIN_SEL_MMC,
+        SDHCI_BCM2712_VENDOR_ENHANCED_STROBE, DIVIDER_200M);
+
+    // A new setup starts with power off and then the setup clock at default
+    // timing. Power off clears the strobe bit, and the setup clock leaves
+    // it clear without another write.
+    __StoreRegister(SDHCI_BCM2712_VENDOR, 4, VENDOR_STROBE);
+    start = g_eventCount;
+    {
+        SDBusSettings_t settings = __Settings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff);
+
+        settings.Device = SDBusDeviceMmc;
+        settings.Signal = SDBusSignal180;
+        assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &actualHz) == OS_EOK);
+        assert(actualHz == 0);
+    }
+    assert(__LoadRegister(SDHCI_BCM2712_VENDOR, 4) == VENDOR_OTHER_BITS);
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, start) == 1);
+    assert(__Find(EventWrite, SDHCI_BCM2712_VENDOR, VENDOR_OTHER_BITS, start) >
+        __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start));
+    assert(strstr(g_log, "strobe sampling off, SDHCI_VENDOR 0x00000100 (was 0x00000101)") != NULL);
+    start = g_eventCount;
+    assert(__SetMmcBus(SD_CARD_SETUP_CLOCK_HZ, SDBusWidth1, SDBusTimingDefault) == CLOCK_400K);
+    __ExpectBusState(SDHCI_HOST_CONTROL1_DMA_ADMA2_32, CONTROL2_1V8, SDHCI_BCM2712_CFG_PIN_SEL_SD,
+        VENDOR_OTHER_BITS, DIVIDER_400K);
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, start) == 0);
+    __DestroyAll(&g_controller);
+    printf("BCM2712 Compute Module 5 HS400 with enhanced strobe sequence passed\n");
+}
+
+static void
+__TestHs400EsNotAllowed(void)
+{
+    uint32_t actualHz;
+
+    // A board without "mmc-hs400-enhanced-strobe": the timing is not
+    // listed, the delay line clock is still selected for HS200, and the
+    // strobe bit is never set, also at HS200 and after a reset.
+    __ConfigureComputeModule5();
+    g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_MMC_HS200;
+    assert(__PrepareBoard() == OS_EOK);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) == 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert(strstr(g_log, "no MMC HS400 with enhanced strobe, the test board does not allow it") != NULL);
+    assert(__SetMmcBus(SD_CARD_SETUP_CLOCK_HZ, SDBusWidth1, SDBusTimingDefault) == CLOCK_400K);
+    assert(__SetMmcBus(SD_CARD_SETUP_CLOCK_HZ, SDBusWidth8, SDBusTimingDefault) == CLOCK_400K);
+    assert(__SetMmcBus(SD_CARD_MMC_HIGH_SPEED_CLOCK_HZ, SDBusWidth8, SDBusTimingHighSpeed) == CLOCK_50M);
+    assert(__SetMmcBus(SD_CARD_MMC_HS200_CLOCK_HZ, SDBusWidth8, SDBusTimingMmcHs200) == CLOCK_200M);
+    assert(SDHCIBusReset(&g_controller) == OS_EOK);
+
+    // A SetBus at the timing is refused before any register write.
+    {
+        SDBusSettings_t settings = __Settings(CLOCK_50M, SDBusWidth8, SDBusTimingMmcHs400Es, SDBusPowerOn);
+        uint32_t        start = g_eventCount;
+
+        settings.Device = SDBusDeviceMmc;
+        settings.Signal = SDBusSignal180;
+        assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &actualHz) == OS_ENOTSUPPORTED);
+        assert(__CountWrites(SDHCI_HOST_CONTROL2, start) == 0);
+    }
+    assert(__CountWrites(SDHCI_BCM2712_VENDOR, 0) == 0);
+    assert(__LoadRegister(SDHCI_BCM2712_VENDOR, 4) == VENDOR_OTHER_BITS);
+    __DestroyAll(&g_controller);
+    printf("BCM2712 HS400 with enhanced strobe not allowed passed\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -944,6 +1176,8 @@ main(void)
     __TestDelayLineClock();
     __TestHs200Sequence();
     __TestHighSpeedFallback();
+    __TestHs400EsSequence();
+    __TestHs400EsNotAllowed();
     __TestSignaling();
     __TestRefusals();
     printf("BCM2712 variant tests passed\n");

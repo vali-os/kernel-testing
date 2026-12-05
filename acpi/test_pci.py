@@ -26,6 +26,7 @@ for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']
     flags += ['-isystem', str(ROOT / directory)]
 cases = [
     ('pci-dma', ['testing/acpi/pci_dma_test.c']),
+    ('pci-dma-smmu', ['testing/acpi/pci_dma_test.c']),
     ('pci-dma-x86', ['testing/acpi/pci_dma_x86_test.c']),
     ('pci-dma-host', ['testing/acpi/pci_dma_host_test.c']),
     ('pci-dma-host-legacy', ['testing/acpi/pci_dma_host_test.c']),
@@ -98,9 +99,17 @@ _Static_assert(AcpiPciQueryInterrupt == 2, "existing query kinds");
 def run_mutations(output):
     mutations = (
         ("host unknown flags", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
-         "policy->Flags & ~ACPI_PCI_DMA_DIRECT", "false"),
-        ("host direct flag", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
-         "!(policy->Flags & ACPI_PCI_DMA_DIRECT)", "false"),
+         "policy->Flags & ~(ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED)", "false"),
+        ("host both DMA flags", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "policy->Flags == (ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED)", "false"),
+        ("host translated as direct", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {", "if (false) {"),
+        ("host translated kind", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "result.RouteKind = DmDmaRouteKindTranslated;", "result.RouteKind = DmDmaRouteKindDirect;"),
+        ("host translated limit", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "result.AddressLimit = policy->AddressLimit;", "result.AddressLimit = UINT64_MAX;"),
+        ("host no DMA policy", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "!(policy->Flags & (ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED))", "false"),
         ("host DMA status", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
          "host->AcpiDmaStatus != OS_EOK", "false"),
         ("host valid status", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
@@ -127,7 +136,15 @@ def run_mutations(output):
          "level > ACPI_PCI_DMA_MAX_DEPTH", "false"),
         ("VIOT gate", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
          'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment);',
-         'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment); *addressLimitOut = UINT64_MAX; return OS_EOK;'),
+         'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment); dmaOut->Flags = ACPI_PCI_DMA_DIRECT; return OS_EOK;'),
+        ("translated only after a refused direct route", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
+         "pci_dma_test.c", "if (status == OS_ENOTSUPPORTED) {", "if (true) {"),
+        ("translated answer ignored", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
+         "if (translatedStatus == OS_EOK) {", "if (false) {"),
+        ("translated answer marked direct", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
+         "pci_dma_test.c", "dmaOut->Flags = ACPI_PCI_DMA_TRANSLATED;", "dmaOut->Flags = ACPI_PCI_DMA_DIRECT;"),
+        ("translated answer for a refused unit", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
+         "pci_dma_test.c", "if (translatedStatus == OS_EOK) {", "if (true) {"),
         ("stored DMA failure", "kernel/acpi/pci-roots.c", "ACPI_PCI_ROOTS_SOURCE", "pci_roots_test.c",
          "root->Value.DmaStatus = ArchAcpiGetPciDma(handle, &root->Value, &root->Value.Dma);",
          "ArchAcpiGetPciDma(handle, &root->Value, &root->Value.Dma); root->Value.DmaStatus = OS_EOK;"),
@@ -184,6 +201,9 @@ def run_mutations(output):
         extra = ['-U__amd64__', '-D__aarch64__'] if macro == "ARM64_PCI_IRQ_SOURCE" else []
         if macro == "PCI_LEGACY_DMA_SOURCE":
             extra += ["-D__OSCONFIG_HAS_LEGACY_PCI"]
+        # The translated answer only exists with the SMMU option.
+        if macro == "ARM64_PCI_DMA_SOURCE":
+            extra += ["-DVALI_ARM64_SMMU"]
         command = flags + extra + [f'-D{macro}="{mutant}"']
         # Link the same extra sources as the fixture's normal test case.
         fixture_sources = next(sources for _, sources in cases if sources[0] == "testing/acpi/" + fixture)
@@ -206,6 +226,8 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-pci-') as temporary:
         extra = ['-U__amd64__', '-D__aarch64__'] if name.endswith('-arm64') else []
         if name.endswith('-legacy'):
             extra += ['-D__OSCONFIG_HAS_LEGACY_PCI']
+        if name.endswith('-smmu'):
+            extra += ['-DVALI_ARM64_SMMU']
         subprocess.run(flags + extra + [str(ROOT / p) for p in sources] + ['-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
     compile_dma_abi(Path(temporary))

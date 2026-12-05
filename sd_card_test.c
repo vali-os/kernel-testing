@@ -3095,10 +3095,11 @@ TestSetupFeatureLimits(void)
     __CheckEvents();
     __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 50000000U);
 
-    // A host that lists MMC HS200 too changes nothing for an SD card. SD
-    // setup has no HS200, so high speed runs as before.
+    // A host that lists MMC HS200 and HS400 with enhanced strobe too changes
+    // nothing for an SD card. SD setup has neither, so high speed runs as
+    // before.
     __ResetFeatureHost();
-    g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS200;
+    g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_MMC_HS400_ES;
     __ModelVersion2(&model);
     __Setup(&model);
     __ExpectUntilScr();

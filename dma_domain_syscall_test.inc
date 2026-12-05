@@ -355,8 +355,6 @@ __TestDomainLife(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIO
     assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_ENOENT);
     bad = __MemberRequest(id.Value, 1799);
     assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_EINVALPARAMS);
-    bad = __MemberRequest(id.Value, 1700); bad.AddressLimit = UINT64_MAX;
-    assert(ScDmaAttachmentRegisterTranslated(handle, &bad, &attachment) == OS_EINVALPARAMS);
     g_boundCopyOverride = __FailCopyToUser;
     member = __MemberRequest(id.Value, 1700);
     assert(ScDmaAttachmentRegisterTranslated(handle, &member, &attachment) == OS_EINVALPARAMS);
@@ -425,6 +423,103 @@ __TestSharedDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMA
     request = __DomainRequest(&two[1], 1, (const uuid_t[]) { 1703 }, 1);
     assert(ScDmaDomainCreate(handle, &request, &(OSDmaDomainId_t) { 0 }) == OS_EBUSY);
 
+    for (int i = 0; i < 2; i++) {
+        assert(ScDmaAttachmentRemove(handle, &attachments[i]) == OS_EOK);
+    }
+    __AckDomainEvents(manager);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+}
+
+// The address limit of a domain member. The attachment keeps the lower of
+// the limit in the registration and the limit of the domain. The first device
+// repeats the failed boot: the domain request and the registration both carry
+// UINT64_MAX, and the route of 0x0108 lowers the domain to 0x1BFFFF. The
+// second device asks for 0x17FFFF, which is below the domain's limit.
+static void
+__TestMemberLimits(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim,
+                   MSContextSecurity_t* service, MSContextSecurity_t* driver)
+{
+    const uint16_t                        two[] = { 0x0108, 0x0100 };
+    const uuid_t                          devices[] = { 1704, 1705 };
+    OSDmaDomainParameters_t               request = __DomainRequest(two, 2, devices, 2);
+    OSDmaTranslatedAttachmentParameters_t member;
+    OSDmaAttachmentId_t                   attachments[2] = { { 0 }, { 0 } };
+    OSDmaAttachmentId_t                   repeat = { 0 };
+    OSDmaAttachmentId_t                   untouched = { 99 };
+    OSDmaDomainId_t                       id = { 0 };
+    DMATranslatedDomain_t*                domain;
+    OSDmaBindingResult_t                  bindings[2];
+    uuid_t                                contextHandles[2];
+    SHMDeviceContext_t*                   contexts[2];
+    DMAIOVAAllocation_t*                  low = NULL;
+    DMAIOVARequest_t                      lowRange = { .Length = 0x80000, .Limit = __IOVA_LAST };
+    paddr_t                               page = 0x100000000ULL;
+    struct OSDmaMapParameters             map = { .Offset = 0, .Length = 4096,
+                                                  .Direction = DMAToDevice, .Flags = DMA_MAP_REQUIRE_DIRECT };
+    struct OSDmaMappingResult             mapping;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    assert(request.AddressLimit == UINT64_MAX);
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL && domain->AddressLimit == 0x1BFFFF);
+
+    // A limit above the domain's limit is not an error. The attachment keeps
+    // the domain's limit, so the same request again is a repeat registration.
+    member = __MemberRequest(id.Value, devices[0]);
+    member.AddressLimit = UINT64_MAX;
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &attachments[0]) == OS_EOK);
+    assert(__FindTestAttachment(manager, attachments[0].Value)->Configuration.AddressLimit == 0x1BFFFF);
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &repeat) == OS_EOK);
+    assert(repeat.Value == attachments[0].Value && domain->Members == 1);
+
+    // A limit below the domain's limit is kept as it is. Asking again with a
+    // limit that ends at the domain's limit is another setup for the device.
+    member = __MemberRequest(id.Value, devices[1]);
+    member.AddressLimit = 0x17FFFF;
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &attachments[1]) == OS_EOK);
+    assert(__FindTestAttachment(manager, attachments[1].Value)->Configuration.AddressLimit == 0x17FFFF);
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &repeat) == OS_EOK);
+    assert(repeat.Value == attachments[1].Value && domain->Members == 2);
+    member.AddressLimit = UINT64_MAX;
+    assert(ScDmaAttachmentRegisterTranslated(handle, &member, &untouched) == OS_EBUSY);
+    assert(untouched.Value == 99 && domain->Members == 2);
+
+    // Contexts opened without a limit of their own get the attachment's limit.
+    for (int i = 0; i < 2; i++) {
+        bindings[i] = __BindAttachment(manager, &(OSDmaBindParameters_t) {
+            .Attachment = attachments[i].Value, .Principal = driver->GlobalHandleID, .RequestId = 1 });
+    }
+    g_current = driver;
+    for (int i = 0; i < 2; i++) {
+        contexts[i] = __OpenLimitedTranslatedContext(bindings[i], UINT64_MAX, &contextHandles[i]);
+        assert(contexts[i]->AddressSpace == domain->AddressSpace);
+    }
+    assert(contexts[0]->AddressLimit == 0x1BFFFF && contexts[1]->AddressLimit == 0x17FFFF);
+
+    // Fill the domain from 1 MiB up to 0x17FFFF. The only free addresses left
+    // are above the window at 0x180000. The device with the lower limit cannot
+    // reach them. The other device gets an address at most at 0x1BFFFF.
+    assert(DMAIOVAAllocate(domain->AddressSpace->Translated.Allocator, &lowRange, &low) == OS_EOK);
+    assert(DMAIOVAAllocationRange(low)->First == 0x100000 && DMAIOVAAllocationRange(low)->Last == 0x17FFFF);
+    __CreateBuffer(&page, 1, 0, 4096, SHM_COMMIT);
+    __RegisterTestBuffer();
+    assert(ScDmaMapShm(contextHandles[1], g_buffer->ID, &map, &mapping) == OS_ENOENT);
+    assert(ScDmaMapShm(contextHandles[0], g_buffer->ID, &map, &mapping) == OS_EOK);
+    assert(mapping.SegmentCount == 1 && mapping.InlineSegment.Length == 4096);
+    assert(mapping.InlineSegment.Address >= 0x181000 && mapping.InlineSegment.Address + 4095 <= 0x1BFFFF);
+
+    assert(ScResourceRelease(mapping.Handle) == OS_EOK);
+    assert(DestroyHandle(g_buffer->ID) == OS_EOK);
+    for (int i = 0; i < 2; i++) {
+        assert(ScResourceRelease(contextHandles[i]) == OS_EOK);
+        assert(DestroyHandle(bindings[i].Handle) == OS_EOK);
+    }
+    __Drain();
+    assert(g_buffer == NULL);
+    assert(DMAIOVAAllocationRelease(&low) == OS_EOK);
+    g_current = service;
+    __AckDomainEvents(manager);
     for (int i = 0; i < 2; i++) {
         assert(ScDmaAttachmentRemove(handle, &attachments[i]) == OS_EOK);
     }
@@ -506,7 +601,7 @@ __TestLeftoverDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, D
 }
 
 static void
-__TestDomainSystemCalls(MSContextSecurity_t* service)
+__TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* driver)
 {
     DMAIOMMUSim_t* sim = __CreateIOMMUSim(4096);
     DMAIOMMUSim_t* otherSim = __CreateIOMMUSim(4096);
@@ -518,11 +613,12 @@ __TestDomainSystemCalls(MSContextSecurity_t* service)
     __TestDomainCreateRefusals(manager, handle, sim, otherSim);
     __TestDomainLife(manager, handle, sim, otherSim);
     __TestSharedDomain(manager, handle, sim, otherSim);
+    __TestMemberLimits(manager, handle, sim, otherSim, service, driver);
     __TestDomainCreateUndo(manager, handle, sim, otherSim);
     __TestLeftoverDomain(manager, handle, sim, otherSim);
     __ResetDomainCallFakes(sim, otherSim);
     assert(DMAIOMMUSimDestroy(&otherSim) == OS_EOK);
     assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
     __FinishDomainManager(&manager, handle, service);
-    puts("Translated domain system calls: create, register, destroy, overlap and undo passed");
+    puts("Translated domain system calls: create, register, member limits, destroy, overlap and undo passed");
 }

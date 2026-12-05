@@ -78,6 +78,7 @@ static void* __PciDescriptionCalloc(size_t count, size_t size);
 #include "../../services/deviced/bus/pci/msix-device.c"
 #include "../../services/deviced/bus/pci/interrupts.c"
 #include "../../services/deviced/bus/pci/config.c"
+#include "../../services/deviced/bus/pci/isolation.c"
 #include "../../services/deviced/bus/pci/hosts/ecam.c"
 #include "../../services/deviced/bus/pci/hosts/legacy.c"
 #include "../../services/deviced/bus/pci/hosts/broadcom/host.c"

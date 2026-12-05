@@ -777,6 +777,13 @@ oserr_t DMAAttachmentRegister(uuid_t manager, const OSDmaAttachmentParameters_t*
 { (void)manager; (void)parameters; (void)output; CHECK(0); return OS_EUNKNOWN; }
 oserr_t DMAAttachmentRemove(uuid_t manager, const OSDmaAttachmentId_t* id)
 { (void)manager; (void)id; CHECK(0); return OS_EUNKNOWN; }
+oserr_t DMADomainCreate(uuid_t manager, const OSDmaDomainParameters_t* parameters, OSDmaDomainId_t* domainOut)
+{ (void)manager; (void)parameters; (void)domainOut; CHECK(0); return OS_EUNKNOWN; }
+oserr_t DMADomainDestroy(uuid_t manager, const OSDmaDomainId_t* domain)
+{ (void)manager; (void)domain; CHECK(0); return OS_EUNKNOWN; }
+oserr_t DMAAttachmentRegisterTranslated(uuid_t manager, const OSDmaTranslatedAttachmentParameters_t* parameters,
+                                        OSDmaAttachmentId_t* attachmentOut)
+{ (void)manager; (void)parameters; (void)attachmentOut; CHECK(0); return OS_EUNKNOWN; }
 
 oserr_t DmDmaDrainEventsLocked(void)
 { CHECK(g_dmDmaState.Devices == NULL); return OS_EOK; }

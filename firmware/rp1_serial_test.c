@@ -105,6 +105,11 @@ static struct {
     uint32_t Value;
 } g_writeLog[WRITE_LOG_SIZE];
 
+// Warnings deviced logged, and whether the modelled clk_uart has a running
+// input. With a stopped input the ENABLED bit never follows ENABLE.
+static unsigned int g_warnings;
+static int          g_clockInputStopped;
+
 // Set RP1_SERIAL_TEST_LOG in the environment to see deviced's log lines.
 void
 OSSysLogWrite(
@@ -114,7 +119,9 @@ OSSysLogWrite(
 {
     va_list arguments;
 
-    (void)level;
+    if (level == OSSYSLOGLEVEL_WARNING) {
+        g_warnings++;
+    }
     if (getenv("RP1_SERIAL_TEST_LOG") == NULL) {
         return;
     }
@@ -197,7 +204,7 @@ DeviceIoWrite(
         // ENABLE, as on the hardware. A write can't set or clear it.
         if (io->Id - 1 == CLOCKS && offset == RP1_CLK_UART_CTRL) {
             g_registers[CLOCKS][offset / 4] &= ~RP1_CLK_CTRL_ENABLED;
-            if (value & RP1_CLK_CTRL_ENABLE) {
+            if ((value & RP1_CLK_CTRL_ENABLE) && !g_clockInputStopped) {
                 g_registers[CLOCKS][offset / 4] |= RP1_CLK_CTRL_ENABLED;
             }
         }
@@ -429,6 +436,7 @@ __TestPrepareAndStop(
     __CheckUnchanged(&bus.Uart);
     CHECK(g_ios == 0);
 
+    g_warnings = 0;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
     CHECK(DmConsumerIsPreparedBy(&bus.Uart.Consumer, DRIVER) && g_ios == 3);
 
@@ -456,6 +464,9 @@ __TestPrepareAndStop(
     ctrl = g_registers[GPIO][RP1_GPIO_CTRL(0U, 14U) / 4];
     CHECK(ctrl == (RP1_GPIO_CTRL_FUNCSEL_UART0 | 0x30000U));
     CHECK(g_registers[GPIO][RP1_GPIO_CTRL(0U, 16U) / 4] == g_original[GPIO][RP1_GPIO_CTRL(0U, 16U) / 4]);
+
+    // The started clock reports that it runs, so nothing was warned about.
+    CHECK(g_warnings == 0);
 
     // A second prepare is a no-op.
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && g_writes == 8);
@@ -515,6 +526,19 @@ __TestPrepareAndStop(
     CHECK(Rp1PinsRemove(&bus.Bus) == OS_EOK && bus.Bus.Pins == NULL);
     g_failRelease = 1;
     CHECK(Rp1ClocksRemove(&bus.Bus) == OS_EBUSY && bus.Bus.Clocks != NULL);
+    __EndBus(&bus);
+
+    // A clock whose input is stopped never reports that it runs. The prepare
+    // still succeeds, and one warning names the clock.
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    __ResetRegisters();
+    g_clockInputStopped = 1;
+    g_warnings = 0;
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && g_warnings == 1);
+    g_clockInputStopped = 0;
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    g_warnings = 0;
     __EndBus(&bus);
     printf("RP1 UART prepare and stop: passed\n");
 }

@@ -64,11 +64,16 @@
 #define SWITCH_US          250000U
 // Longest time of the whole tuning at HS200: 40 tuning blocks of 50 ms.
 #define TUNING_TIMEOUT_US  2000000U
+// DEVICE_TYPE bit of HS400 at 1.8 V and STROBE_SUPPORT of a device with
+// enhanced strobe.
+#define CARD_TYPE_HS400    0x40U
+#define STROBE_SUPPORTED   0x01U
 
 // EXT_CSD byte indices, written out independently.
 #define EXT_CACHE_CTRL     33
 #define EXT_PART_CONFIG    179
 #define EXT_BUS_WIDTH      183
+#define EXT_STROBE_SUPPORT 184
 #define EXT_HS_TIMING      185
 #define EXT_REV            192
 #define EXT_STRUCTURE      194
@@ -252,6 +257,11 @@ __FakeSetBus(
         fprintf(stderr, "SetBus with signaling voltage %u, expected %u\n", settings->Signal, g_expectedSignal);
     }
     assert(settings->Signal == g_expectedSignal);
+    // HS400 with enhanced strobe always comes with eight lines at 1.8 V
+    // (host.h).
+    if (settings->Timing == SDBusTimingMmcHs400Es) {
+        assert(settings->Width == SDBusWidth8 && settings->Signal == SDBusSignal180);
+    }
     event = __Record(EventBus);
     event->Bus = *settings;
     g_setBusCount++;
@@ -416,6 +426,15 @@ __ResetHs200Host(void)
     g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_180;
     g_expectedSignal = SDBusSignal180;
     g_baseClockHz = 200000000U;
+}
+
+// A host for HS400 with enhanced strobe: the HS200 host that lists the
+// timing as well.
+static void
+__ResetHs400EsHost(void)
+{
+    __ResetHs200Host();
+    g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS400_ES;
 }
 
 static void
@@ -904,6 +923,26 @@ __AnswerExtCsd(
     return result;
 }
 
+// The order of the HS400 selection in JESD84-B51: eight lines at dual data
+// rate (BUS_WIDTH 6) need high speed timing first, and HS400 timing
+// (HS_TIMING 3) needs eight lines at dual data rate. The model refuses a
+// switch that breaks this order with SWITCH_ERROR, so a setup that sends the
+// switches in another order fails.
+static bool
+__SwitchOutOfOrder(
+    _In_ const struct DeviceModel* model,
+    _In_ uint32_t                  index,
+    _In_ uint32_t                  value)
+{
+    if (index == EXT_BUS_WIDTH && (value & 0x0FU) == 6) {
+        return (model->ExtCsd[EXT_HS_TIMING] & 0x0FU) != 1;
+    }
+    if (index == EXT_HS_TIMING && (value & 0x0FU) == 3) {
+        return (model->ExtCsd[EXT_BUS_WIDTH] & 0x0FU) != 6;
+    }
+    return false;
+}
+
 // CMD6: write one EXT_CSD byte, or refuse with SWITCH_ERROR in the next
 // status.
 static SDResult_t
@@ -918,7 +957,7 @@ __AnswerSwitch(
     assert((request->Argument & 0x7U) == 0x1U);
     assert(index == EXT_CACHE_CTRL || index == EXT_PART_CONFIG || index == EXT_BUS_WIDTH ||
            index == EXT_HS_TIMING);
-    if ((int)index == model->RefuseIndex) {
+    if ((int)index == model->RefuseIndex || __SwitchOutOfOrder(model, index, value)) {
         model->SwitchErrorPending = true;
     } else {
         model->ExtCsd[index] = (uint8_t)value;
@@ -1247,7 +1286,29 @@ TestRegisters(void)
     extCsd[EXT_CARD_TYPE] = 0x20;
     assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && decoded.DeviceType == 0x20);
     assert((decoded.DeviceType & MMC_DEVICE_TYPE_HS200_1_8V) == 0);
+    // HS400 at 1.8 V is bit 6, which the default device lists too. HS400
+    // at 1.2 V (bit 7) is not HS400 at 1.8 V.
+    assert(MMC_DEVICE_TYPE_HS400_1_8V == 0x40);
     extCsd[EXT_CARD_TYPE] = 0x57;
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && (decoded.DeviceType & MMC_DEVICE_TYPE_HS400_1_8V) != 0);
+    extCsd[EXT_CARD_TYPE] = 0x17;
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && (decoded.DeviceType & MMC_DEVICE_TYPE_HS400_1_8V) == 0);
+    extCsd[EXT_CARD_TYPE] = 0x80;
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && decoded.DeviceType == 0x80);
+    assert((decoded.DeviceType & MMC_DEVICE_TYPE_HS400_1_8V) == 0);
+    extCsd[EXT_CARD_TYPE] = 0x57;
+    // STROBE_SUPPORT [184], next to HS_TIMING [185], which holds 1 here.
+    // It is read from revision 8 (version 5.1) on. Before that the byte is
+    // reserved and decodes as zero.
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && decoded.StrobeSupport == 0);
+    extCsd[EXT_STROBE_SUPPORT] = 0x01;
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && decoded.StrobeSupport == 0x01);
+    extCsd[EXT_REV] = 9;
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && decoded.StrobeSupport == 0x01);
+    extCsd[EXT_REV] = 7;
+    assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK && decoded.StrobeSupport == 0);
+    extCsd[EXT_REV] = 8;
+    extCsd[EXT_STROBE_SUPPORT] = 0;
     // Fields are read only from the revision that defines them.
     extCsd[EXT_REV] = 5;
     assert(MMCExtCsdDecode(extCsd, &decoded) == OS_EOK);
@@ -1303,6 +1364,18 @@ TestCommandHelpers(void)
     assert(SDBusTimingBit(SDBusTimingMmcHs200) == SD_HOST_TIMING_MMC_HS200);
     assert(SD_HOST_TIMINGS_WITH_TUNING == SD_HOST_TIMING_MMC_HS200);
     assert(strcmp(SDCardTimingText(SDBusTimingMmcHs200), "HS200") == 0);
+    // BUS_WIDTH of HS400 with enhanced strobe: eight lines at dual data rate
+    // (6) with the strobe bit (bit 7). HS_TIMING of HS400 with driver
+    // strength 0.
+    assert(MMCSwitchArgument(MMC_EXT_CSD_BUS_WIDTH, MMC_BUS_WIDTH_8_DDR | MMC_BUS_WIDTH_STROBE) == 0x03B78601U);
+    assert(MMCSwitchArgument(MMC_EXT_CSD_HS_TIMING, (uint8_t)(MMC_HS_TIMING_HS400 |
+           (MMC_DRIVER_STRENGTH_DEFAULT << MMC_HS_TIMING_DRIVER_SHIFT))) == 0x03B90301U);
+    // The timing, its host bit, no tuning, its clock and its name.
+    assert(SDBusTimingMmcHs400Es == 3 && SD_HOST_TIMING_MMC_HS400_ES == 0x8U);
+    assert(SDBusTimingBit(SDBusTimingMmcHs400Es) == SD_HOST_TIMING_MMC_HS400_ES);
+    assert((SD_HOST_TIMINGS_WITH_TUNING & SD_HOST_TIMING_MMC_HS400_ES) == 0);
+    assert(SD_CARD_MMC_HS400_ES_CLOCK_HZ == 200000000U);
+    assert(strcmp(SDCardTimingText(SDBusTimingMmcHs400Es), "HS400 with enhanced strobe") == 0);
     printf("MMC command helpers passed\n");
 }
 
@@ -2536,6 +2609,368 @@ TestHs200ClockLimits(void)
     printf("MMC HS200 clock limits passed\n");
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// HS400 with enhanced strobe.
+
+// A device that lists HS400 at 1.8 V and supports enhanced strobe. The
+// default DEVICE_TYPE (0x57) lists HS400 at 1.8 V already, so only
+// STROBE_SUPPORT is new.
+static void
+__ModelHs400EsDevice(
+    _Out_ struct DeviceModel* model)
+{
+    __ModelDevice(model);
+    model->ExtCsd[EXT_CARD_TYPE] |= CARD_TYPE_HS400;
+    model->ExtCsd[EXT_STROBE_SUPPORT] = STROBE_SUPPORTED;
+}
+
+// The HS400 part, in the order of mmc_select_hs400es in Linux:
+// - CMD6 of HS_TIMING to high speed (1), the host at high speed timing and
+//   the high speed clock, CMD13.
+// - CMD6 of BUS_WIDTH to eight lines at dual data rate with the strobe bit
+//   (0x86), CMD13.
+// - CMD6 of HS_TIMING to HS400 with driver strength 0 (3), the host at HS400
+//   timing with enhanced strobe, CMD13.
+// highSpeedClockHz is the clock setup asks for at high speed, and
+// selectedClockHz the one the host gave. The host keeps that clock when it
+// follows the device to HS400.
+static void
+__ExpectHs400Es(
+    _In_ uint32_t highSpeedClockHz,
+    _In_ uint32_t selectedClockHz)
+{
+    __ExpectSwitch(EXT_HS_TIMING, 0x01, SWITCH_US);
+    __ExpectBus(highSpeedClockHz, SDBusWidth8, SDBusTimingHighSpeed, SDBusPowerOn);
+    __ExpectStatus();
+    __ExpectSwitch(EXT_BUS_WIDTH, 0x86, SWITCH_US);
+    __ExpectStatus();
+    __ExpectSwitch(EXT_HS_TIMING, 0x03, SWITCH_US);
+    __ExpectBus(selectedClockHz, SDBusWidth8, SDBusTimingMmcHs400Es, SDBusPowerOn);
+    __ExpectStatus();
+}
+
+// The event list of a sector addressed device at HS400 with enhanced strobe
+// on the HS400 host: the width part at eight lines, the HS400 part with
+// 52 MHz asked and 50 MHz given, and the data clock last. No final CMD13 and
+// no tuning follow.
+static void
+__ExpectHs400EsSetup(
+    _In_ uint32_t dataClockHz)
+{
+    __ExpectBusSetup();
+    __ExpectIdentification(false);
+    __ExpectWidth(SDBusWidth8);
+    __ExpectHs400Es(52000000, 50000000);
+    __ExpectBus(dataClockHz, SDBusWidth8, SDBusTimingMmcHs400Es, SDBusPowerOn);
+}
+
+// A device that ended setup at HS400 with enhanced strobe, at this clock.
+// The device holds BUS_WIDTH 0x86 and HS_TIMING 3, no tuning request was
+// sent, and the data clock was the last event.
+static void
+__ExpectReadyAtHs400Es(
+    _In_ const struct DeviceModel* model,
+    _In_ uint32_t                  clockHz)
+{
+    __ExpectReady();
+    assert(g_card.Timing == SDBusTimingMmcHs400Es && g_card.Width == SDBusWidth8);
+    assert(g_card.ClockHz == clockHz && g_card.Signal == SDBusSignal180);
+    assert(model->ExtCsd[EXT_BUS_WIDTH] == 0x86 && model->ExtCsd[EXT_HS_TIMING] == 0x03);
+    assert(__CountCommands(21) == 0);
+    assert(g_events[g_eventCount - 1].Kind == EventBus);
+}
+
+static void
+TestHs400Es(void)
+{
+    struct DeviceModel model;
+
+    // The whole path. The host gives 50 MHz for the 52 MHz request while it
+    // follows the device, keeps it at HS400 timing, then runs at 200 MHz.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __Setup(&model);
+    __ExpectHs400EsSetup(200000000);
+    __CheckEvents();
+    __ExpectReadyAtHs400Es(&model, 200000000U);
+    assert(g_setBusCount == 5);
+    // One CMD13 after the width switch and three in the HS400 part.
+    assert(__CountCommands(13) == 4);
+    assert(strlen(g_lastNotice) < 160);
+    assert(strcmp(g_lastNotice, "MMC: device ready, manufacturer 0x15, product \"8GTF4R\", 7456 MiB, sector "
+                                "addressing, 8 data lines, HS400 with enhanced strobe, 200000000 Hz") == 0);
+
+    // A host that does not list HS200 still reaches HS400 with enhanced
+    // strobe, which needs no tuning.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_host.Limits.Timings &= ~SD_HOST_TIMING_MMC_HS200;
+    __Setup(&model);
+    __ExpectHs400EsSetup(200000000);
+    __CheckEvents();
+    __ExpectReadyAtHs400Es(&model, 200000000U);
+
+    // A device with high speed at 26 MHz only (DEVICE_TYPE HS_26, HS200 and
+    // HS400) follows at 26 MHz. The host gives 25 MHz for it.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    model.ExtCsd[EXT_CARD_TYPE] = 0x51;
+    __Setup(&model);
+    __ExpectBusSetup();
+    __ExpectIdentification(false);
+    __ExpectWidth(SDBusWidth8);
+    __ExpectHs400Es(26000000, 25000000);
+    __ExpectBus(200000000, SDBusWidth8, SDBusTimingMmcHs400Es, SDBusPowerOn);
+    __CheckEvents();
+    __ExpectReadyAtHs400Es(&model, 200000000U);
+    printf("MMC HS400 with enhanced strobe passed\n");
+}
+
+// HS400 with enhanced strobe is left out, and HS200 runs exactly as on a
+// host without it.
+static void
+__ExpectHs200Instead(
+    _In_ enum SDBusWidth width)
+{
+    __ExpectHs200Setup(width);
+    __CheckEvents();
+    __ExpectReadyAtHs200(width, 200000000U);
+}
+
+static void
+TestHs400EsNotChosen(void)
+{
+    struct DeviceModel model;
+
+    // The device does not list HS400 at 1.8 V (0x57 without bit 6). HS400
+    // at 1.2 V is no help.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    model.ExtCsd[EXT_CARD_TYPE] = 0x17 | 0x80;
+    __Setup(&model);
+    __ExpectHs200Instead(SDBusWidth8);
+    assert(model.ExtCsd[EXT_BUS_WIDTH] == 2 && model.ExtCsd[EXT_HS_TIMING] == 0x02);
+
+    // STROBE_SUPPORT is zero: the device has plain HS400 only.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    model.ExtCsd[EXT_STROBE_SUPPORT] = 0;
+    __Setup(&model);
+    __ExpectHs200Instead(SDBusWidth8);
+
+    // STROBE_SUPPORT holds 1, but at EXT_CSD revision 7 the byte is reserved.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    model.ExtCsd[EXT_REV] = 7;
+    __Setup(&model);
+    __ExpectHs200Instead(SDBusWidth8);
+
+    // The host does not list the timing.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_host.Limits.Timings &= ~SD_HOST_TIMING_MMC_HS400_ES;
+    __Setup(&model);
+    __ExpectHs200Instead(SDBusWidth8);
+
+    // The setup options block it, as a slot does after a failure.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __SetupWithOptions(&model, &(SDCardSetupOptions_t){ .BlockedTimings = SD_HOST_TIMING_MMC_HS400_ES });
+    __ExpectHs200Instead(SDBusWidth8);
+
+    // The width part ended at four lines: a host wired for four, and the
+    // limit of four lines. HS200 runs on four lines.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_host.Limits.BusWidths = SD_HOST_BUS_WIDTH_1 | SD_HOST_BUS_WIDTH_4;
+    __Setup(&model);
+    __ExpectHs200Instead(SDBusWidth4);
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __SetupWithOptions(&model, &(SDCardSetupOptions_t){ .WidthLimit = SDCardWidthLimitFourLines });
+    __ExpectHs200Instead(SDBusWidth4);
+
+    // The bus stayed at one line: a host wired for one line, and the limit
+    // of one line. HS200 is out too, so high speed runs.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_host.Limits.BusWidths = SD_HOST_BUS_WIDTH_1;
+    __Setup(&model);
+    __ExpectHighSpeedInstead(SDBusWidth1);
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __SetupWithOptions(&model, &(SDCardSetupOptions_t){ .WidthLimit = SDCardWidthLimitOneLine });
+    __ExpectHighSpeedInstead(SDBusWidth1);
+
+    // The bus signals at 3.3 V: a host that lists both voltages starts at
+    // 3.3 V, and setup has no voltage switch. HS200 is out too.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+    g_expectedSignal = SDBusSignal330;
+    __Setup(&model);
+    __ExpectHighSpeedInstead(SDBusWidth8);
+    assert(g_card.Signal == SDBusSignal330);
+
+    // HS400 with enhanced strobe and HS200 both blocked: high speed.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __SetupWithOptions(&model, &(SDCardSetupOptions_t){
+        .BlockedTimings = SD_HOST_TIMING_MMC_HS400_ES | SD_HOST_TIMING_MMC_HS200 });
+    __ExpectHighSpeedInstead(SDBusWidth8);
+    printf("MMC HS400 with enhanced strobe left out passed\n");
+}
+
+// Runs a setup at HS400 with enhanced strobe whose command number
+// commandNumber fails with status and transportErrors. Commands 11 to 16
+// are the HS400 part: CMD6 of HS_TIMING, CMD13, CMD6 of BUS_WIDTH, CMD13,
+// CMD6 of HS_TIMING, CMD13.
+static void
+__SetupHs400EsWithFault(
+    _In_ int      commandNumber,
+    _In_ oserr_t  status,
+    _In_ uint32_t transportErrors)
+{
+    struct DeviceModel model;
+
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    model.FaultAt = commandNumber;
+    model.FaultStatus = status;
+    model.FaultTransport = transportErrors;
+    __Setup(&model);
+}
+
+// A setup at HS400 with enhanced strobe that ended with
+// SDCardSetupTimingFailed, then the next setup with that timing blocked, as
+// the slot runs it: HS200.
+static void
+__ExpectHs400EsFailureThenHs200(
+    _In_ oserr_t     status,
+    _In_ const char* stepName)
+{
+    struct DeviceModel   next;
+    SDCardSetupOptions_t options = { 0 };
+
+    __ExpectFailure(SDCardSetupTimingFailed, status, stepName, SDBusTimingMmcHs400Es);
+    assert(__CountCommands(21) == 0);
+    options.BlockedTimings = SDBusTimingBit(SDCardSetupFailedTiming(&g_card));
+
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&next);
+    __SetupWithOptions(&next, &options);
+    __ExpectHs200Instead(SDBusWidth8);
+}
+
+static void
+TestHs400EsFailures(void)
+{
+    static const struct {
+        int         CommandNumber;
+        const char* StepName;
+        int         SetBusCount;
+    } switches[] = {
+        { 11, "CMD6 SWITCH HS_TIMING to HS for HS400", 2 },
+        { 13, "CMD6 SWITCH BUS_WIDTH for HS400",       3 },
+        { 15, "CMD6 SWITCH HS_TIMING to HS400",        3 },
+    }, statuses[] = {
+        { 12, "CMD13 after HS_TIMING to HS for HS400", 3 },
+        { 14, "CMD13 after BUS_WIDTH for HS400",       3 },
+        { 16, "CMD13 after HS_TIMING to HS400",        4 },
+    };
+    struct DeviceModel model;
+    size_t             i;
+
+    // Each CMD6 times out in its busy wait.
+    for (i = 0; i < sizeof(switches) / sizeof(switches[0]); i++) {
+        __SetupHs400EsWithFault(switches[i].CommandNumber, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+        assert(g_setBusCount == switches[i].SetBusCount);
+        __ExpectHs400EsFailureThenHs200(OS_ETIMEOUT, switches[i].StepName);
+    }
+
+    // Each CMD13 gets no answer, has a CRC error alone, or reports
+    // SWITCH_ERROR. Unlike the CMD13 at HS200, a CRC error alone fails.
+    for (i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+        __SetupHs400EsWithFault(statuses[i].CommandNumber, OS_ETIMEOUT, SD_TRANSPORT_COMMAND_TIMEOUT);
+        assert(g_setBusCount == statuses[i].SetBusCount);
+        __ExpectHs400EsFailureThenHs200(OS_ETIMEOUT, statuses[i].StepName);
+
+        __SetupHs400EsWithFault(statuses[i].CommandNumber, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC);
+        assert(g_warningLogs == 0);
+        __ExpectHs400EsFailureThenHs200(OS_EDEVFAULT, statuses[i].StepName);
+
+        __ResetHs400EsHost();
+        __ModelHs400EsDevice(&model);
+        model.CardErrorAt = statuses[i].CommandNumber;
+        model.CardErrorBits = MMC_R1_SWITCH_ERROR;
+        __Setup(&model);
+        __ExpectHs400EsFailureThenHs200(OS_EDEVFAULT, statuses[i].StepName);
+    }
+
+    // The host fails to follow the device to high speed or to HS400, or to
+    // raise the clock to 200 MHz: host failures, as on every SetBus call.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_setBusFailAt = 3;
+    g_setBusFailStatus = OS_ETIMEOUT;
+    __Setup(&model);
+    __ExpectFailure(SDCardSetupHostFailed, OS_ETIMEOUT, "host high speed timing for HS400", SDBusTimingMmcHs400Es);
+    assert(__CountCommands(6) == 2);
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_setBusFailAt = 4;
+    g_setBusFailStatus = OS_EDEVFAULT;
+    __Setup(&model);
+    __ExpectFailure(SDCardSetupHostFailed, OS_EDEVFAULT, "host HS400 timing with strobe", SDBusTimingMmcHs400Es);
+    assert(__CountCommands(13) == 3);
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_setBusFailAt = 5;
+    g_setBusFailStatus = OS_ETIMEOUT;
+    __Setup(&model);
+    __ExpectFailure(SDCardSetupHostFailed, OS_ETIMEOUT, "data clock", SDBusTimingMmcHs400Es);
+    assert(__CountCommands(13) == 4 && __CountCommands(21) == 0);
+    printf("MMC HS400 with enhanced strobe failures passed\n");
+}
+
+static void
+TestHs400EsClockLimits(void)
+{
+    struct DeviceModel model;
+
+    // A data clock limit of 100 MHz: 50 MHz while the host follows, then
+    // 100 MHz.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __SetupWithOptions(&model, &(SDCardSetupOptions_t){ .DataClockLimitHz = 100000000U });
+    __ExpectHs400EsSetup(100000000);
+    __CheckEvents();
+    __ExpectReadyAtHs400Es(&model, 100000000U);
+
+    // A limit below the high speed clock caps the clock the host follows
+    // at too. The host gives exactly 40 MHz (divider 5).
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    __SetupWithOptions(&model, &(SDCardSetupOptions_t){ .DataClockLimitHz = 40000000U });
+    __ExpectBusSetup();
+    __ExpectIdentification(false);
+    __ExpectWidth(SDBusWidth8);
+    __ExpectHs400Es(40000000, 40000000);
+    __ExpectBus(40000000, SDBusWidth8, SDBusTimingMmcHs400Es, SDBusPowerOn);
+    __CheckEvents();
+    __ExpectReadyAtHs400Es(&model, 40000000U);
+
+    // The host maximum caps the clock: 150 MHz asked, 100 MHz given.
+    __ResetHs400EsHost();
+    __ModelHs400EsDevice(&model);
+    g_host.Limits.MaximumClockHz = 150000000U;
+    __Setup(&model);
+    __ExpectHs400EsSetup(150000000);
+    __CheckEvents();
+    __ExpectReadyAtHs400Es(&model, 100000000U);
+    printf("MMC HS400 with enhanced strobe clock limits passed\n");
+}
+
 int
 main(void)
 {
@@ -2566,6 +3001,10 @@ main(void)
     TestHs200StatusCrc();
     TestHs200TuningResponse();
     TestHs200ClockLimits();
+    TestHs400Es();
+    TestHs400EsNotChosen();
+    TestHs400EsFailures();
+    TestHs400EsClockLimits();
     printf("MMC setup tests passed\n");
     return 0;
 }

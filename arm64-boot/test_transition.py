@@ -141,9 +141,10 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
     print(f'{name}: TRANSITION PASS ({log})', flush=True)
 
 # The loader's MADT walker decides which GIC interface the trampoline prepares,
-# and the diagnostics screen decodes the memory map and the MADT. Run both on
-# built tables, as freestanding programs under qemu-aarch64.
-for program in ['gic_discovery_test', 'diagnostics_test']:
+# the diagnostics screen decodes the memory map and the MADT, and the library
+# picks where memory the kernel reads is allocated. Run them as freestanding
+# programs under qemu-aarch64.
+for program in ['gic_discovery_test', 'diagnostics_test', 'library_test']:
     binary = a.build / program
     subprocess.run([a.clang, '--target=aarch64-linux-gnu', '-fuse-ld=lld', '-nostdlib', '-static',
                     '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fshort-wchar',

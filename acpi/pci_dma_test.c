@@ -46,8 +46,8 @@ static struct __Node* g_systemBus;
 static struct __Node* g_root;
 static ACPI_STATUS g_nameStatus, g_parentStatus, g_typeStatus, g_handleStatus;
 static ACPI_STATUS g_nextStatus, g_evaluateStatus, g_walkStatus, g_viotStatus;
-static oserr_t g_catalogueStatus, g_directStatus;
-static unsigned g_tables, g_queries, g_evaluations;
+static oserr_t g_catalogueStatus, g_directStatus, g_translatedStatus;
+static unsigned g_tables, g_queries, g_translatedQueries, g_evaluations;
 static ACPI_TABLE_HEADER g_viot;
 static const struct AcpiPciRoot g_identity = {.Id = 9, .Segment = 3};
 
@@ -80,11 +80,12 @@ __Reset(void)
 {
     assert(g_tables == 0);
     memset(g_nodes, 0, sizeof(g_nodes));
-    g_count = g_queries = g_evaluations = 0;
+    g_count = g_queries = g_translatedQueries = g_evaluations = 0;
     g_nameStatus = g_parentStatus = g_typeStatus = g_handleStatus = AE_OK;
     g_nextStatus = g_evaluateStatus = g_walkStatus = AE_OK;
     g_viotStatus = AE_NOT_FOUND;
     g_catalogueStatus = g_directStatus = OS_EOK;
+    g_translatedStatus = OS_ENOTSUPPORTED;
     g_systemBus = __Add(NULL, "_SB_", ACPI_TYPE_LOCAL_SCOPE);
     g_root = __Add(g_systemBus, "PCI0", ACPI_TYPE_DEVICE);
 }
@@ -216,8 +217,20 @@ ArmIortGetPciDirectLimit(const ArmIortCatalogue_t* discovery, uint32_t segment, 
     return OS_EOK;
 }
 
+#if defined(VALI_ARM64_SMMU)
+oserr_t
+ArmSMMUUnitsGetTranslatedPciLimit(uint32_t segment, uint64_t* out)
+{
+    assert(segment == g_identity.Segment && out != NULL);
+    g_translatedQueries++;
+    if (g_translatedStatus != OS_EOK) return g_translatedStatus;
+    *out = 0x3fffffffffULL;
+    return OS_EOK;
+}
+#endif
+
 static void
-__Check(oserr_t expected)
+__CheckAnswer(oserr_t expected, uint32_t flags)
 {
     AcpiPciDma_t result, before;
 
@@ -225,12 +238,18 @@ __Check(oserr_t expected)
     before = result;
     assert(ArchAcpiGetPciDma(g_root, &g_identity, &result) == expected);
     if (expected == OS_EOK) {
-        assert(result.AddressLimit == 0xffffffffffULL);
-        assert(result.CachePolicy == SHMDeviceCacheCoherent && result.Flags == ACPI_PCI_DMA_DIRECT);
+        assert(result.AddressLimit == (flags == ACPI_PCI_DMA_DIRECT ? 0xffffffffffULL : 0x3fffffffffULL));
+        assert(result.CachePolicy == SHMDeviceCacheCoherent && result.Flags == flags);
     } else {
         assert(!memcmp(&result, &before, sizeof(result)));
     }
     assert(g_tables == 0);
+}
+
+static void
+__Check(oserr_t expected)
+{
+    __CheckAnswer(expected, ACPI_PCI_DMA_DIRECT);
 }
 
 static void
@@ -314,10 +333,12 @@ __Restrictions(void)
 static void
 __ArchitectureError(oserr_t expected)
 {
-    uint64_t limit = 0x9876543210ULL;
+    AcpiPciDma_t dma, before;
 
-    assert(__GetPciDmaLimit(g_identity.Segment, &limit) == expected);
-    assert(limit == 0x9876543210ULL);
+    memset(&dma, 0xa5, sizeof(dma));
+    before = dma;
+    assert(__GetPciDmaPolicy(g_identity.Segment, &dma) == expected);
+    assert(!memcmp(&dma, &before, sizeof(dma)));
     assert(g_tables == 0);
 }
 
@@ -368,7 +389,53 @@ __Failures(void)
     assert(ArchAcpiGetPciDma(NULL, &g_identity, NULL) == OS_EINVALPARAMS);
     assert(ArchAcpiGetPciDma(g_root, NULL, NULL) == OS_EINVALPARAMS);
     assert(ArchAcpiGetPciDma(g_root, &g_identity, NULL) == OS_EINVALPARAMS);
-    assert(__GetPciDmaLimit(3, NULL) == OS_EINVALPARAMS);
+    assert(__GetPciDmaPolicy(3, NULL) == OS_EINVALPARAMS);
+}
+
+// A root that the IORT refuses for direct DMA is translated when the SMMU
+// units accept it. Nothing else may lead to the units query.
+static void
+__Translated(void)
+{
+    const oserr_t refusals[] = {OS_ENOENT, OS_ENOTSUPPORTED};
+
+    __Reset();
+    __Add(g_root, "_CCA", ACPI_TYPE_INTEGER)->Value = 1;
+    g_translatedStatus = OS_EOK;
+    __Check(OS_EOK);
+    assert(g_translatedQueries == 0);
+
+    g_directStatus = OS_ENOTSUPPORTED;
+#if defined(VALI_ARM64_SMMU)
+    __CheckAnswer(OS_EOK, ACPI_PCI_DMA_TRANSLATED);
+    assert(g_queries == 2 && g_translatedQueries == 1);
+    for (size_t i = 0; i < SIZEOF_ARRAY(refusals); i++) {
+        g_translatedStatus = refusals[i];
+        __Check(OS_ENOTSUPPORTED);
+    }
+    assert(g_translatedQueries == 3);
+#else
+    (void)refusals;
+    __Check(OS_ENOTSUPPORTED);
+#endif
+
+    // Only a refused direct route falls back. Errors are returned as they are.
+    g_translatedStatus = OS_EOK;
+    g_translatedQueries = 0;
+    g_directStatus = OS_EOOM;
+    __Check(OS_EOOM);
+    g_directStatus = OS_ENOTSUPPORTED;
+    g_viotStatus = AE_OK;
+    __Check(OS_ENOTSUPPORTED);
+    g_viotStatus = AE_NOT_FOUND;
+    g_catalogueStatus = OS_ENOENT;
+    __Check(OS_ENOTSUPPORTED);
+    g_catalogueStatus = OS_EOK;
+    __Reset();
+    g_directStatus = OS_ENOTSUPPORTED;
+    g_translatedStatus = OS_EOK;
+    __Check(OS_ENOTSUPPORTED);
+    assert(g_translatedQueries == 0);
 }
 
 static void
@@ -404,6 +471,7 @@ main(void)
     __Coherency();
     __Restrictions();
     __Failures();
+    __Translated();
     puts("ACPI PCI DMA policy: PASS");
     return 0;
 }

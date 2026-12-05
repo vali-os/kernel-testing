@@ -1,4 +1,4 @@
-"""Check the BCM2712 SDHCI controller variant: config block, presence, pins, command queueing, capabilities and HS200."""
+"""Check the BCM2712 SDHCI controller variant: config block, presence, pins, command queueing, capabilities, HS200 and HS400 with enhanced strobe."""
 import argparse
 import os
 from pathlib import Path
@@ -71,10 +71,14 @@ MUTATIONS = (
      "        case SDBusTimingHighSpeed:\n",
      ""),
     ("delay line clock not selected for HS200", BCM2712,
-     "    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {\n        return OS_EOK;",
-     "    if (true) {\n        return OS_EOK;"),
-    ("delay line clock selected without HS200", BCM2712,
-     "    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {\n        return OS_EOK;",
+     "(SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES)) == 0) {",
+     "SDHCI_BOARD_MMC_HS400_ES) == 0) {"),
+    ("delay line clock not selected for HS400 with enhanced strobe", BCM2712,
+     "(SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES)) == 0) {",
+     "SDHCI_BOARD_MMC_HS200) == 0) {"),
+    ("delay line clock selected without a board flag", BCM2712,
+     "    if ((controller->BoardValues.Flags & (SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES)) == 0) {\n"
+     "        return OS_EOK;",
      "    if (false) {\n        return OS_EOK;"),
     ("50 MHz mode left on", BCM2712,
      "    value = previous & ~SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE;",
@@ -112,14 +116,46 @@ MUTATIONS = (
      "    value &= ~SDHCI_BCM2712_CFG_PIN_SEL_MASK;\n",
      ""),
     ("64-bit table format used", BCM2712,
-     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS,",
-     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ADMA2_64,"),
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ENHANCED_STROBE,",
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ENHANCED_STROBE | SDHCI_VARIANT_ADMA2_64,"),
     ("host window size not raised", BCM2712,
      "    .RegisterWindowSize = SDHCI_BCM2712_REGISTER_WINDOW_SIZE,",
      "    .RegisterWindowSize = SDHCI_REGISTER_WINDOW_SIZE,"),
     ("config window not asked for", BCM2712,
-     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS,",
-     "    .Flags = 0,"),
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ENHANCED_STROBE,",
+     "    .Flags = SDHCI_VARIANT_ENHANCED_STROBE,"),
+    ("strobe switch not reported", BCM2712,
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ENHANCED_STROBE,",
+     "    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS,"),
+    ("SD pins at HS400 with enhanced strobe", BCM2712,
+     "        case SDBusTimingMmcHs400Es:\n",
+     ""),
+    ("strobe bit not set at HS400 with enhanced strobe", BCM2712,
+     "    if (settings->Timing == SDBusTimingMmcHs400Es) {\n        value |= SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;",
+     "    if (settings->Timing == SDBusTimingMmcHs200) {\n        value |= SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;"),
+    ("strobe bit set at every timing", BCM2712,
+     "    if (settings->Timing == SDBusTimingMmcHs400Es) {\n        value |= SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;",
+     "    if (settings->Timing != SDBusTimingDefault) {\n        value |= SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;"),
+    ("strobe bit never cleared", BCM2712,
+     "    value = previous & ~SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;",
+     "    value = previous;"),
+    ("other bits of the vendor register dropped", BCM2712,
+     "    value = previous & ~SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;",
+     "    value = 0;"),
+    ("vendor register written at every bus change", BCM2712,
+     "    if (value == previous) {\n        return OS_EOK;\n    }",
+     "    if (false) {\n        return OS_EOK;\n    }"),
+    ("strobe sampling selected before the pins", BCM2712,
+     "    status = __SelectPins(controller, settings);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    return __SelectStrobeSampling(controller, settings);",
+     "    status = __SelectStrobeSampling(controller, settings);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    return __SelectPins(controller, settings);"),
 )
 
 

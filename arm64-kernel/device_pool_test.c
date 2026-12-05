@@ -20,6 +20,7 @@
 
 #include "../../kernel/arch/aarch64/common/device-pool.h"
 #include "../../kernel/arch/aarch64/common/boot-memory.h"
+#include "../../kernel/arch/aarch64/common/private.h"
 #include <arch/aarch64/arch.h>
 #include <assert.h>
 #include <stdio.h>
@@ -97,7 +98,8 @@ main(int argc, char** argv)
         { VBootMemoryType_Reserved, 0x300000000ULL, 0, 0x1000, 0 },
         { VBootMemoryType_Reserved, 0x300001000ULL, 0, 0x1000, 0 }
     };
-    struct VBoot boot = {
+    // Static, so it sits below the kernel identity limit like a real descriptor.
+    static struct VBoot boot = {
         .Magic = VBOOT_MAGIC,
         .Version = VBOOT_VERSION,
         .Memory = {
@@ -109,6 +111,7 @@ main(int argc, char** argv)
     PlatformDevicePool_t pool = { .Base = 0xfeed, .Length = 0xfeed, .Cached = true };
     PlatformDevicePool_t saved;
     uint64_t            expectedBase;
+    uint64_t            expectedLength;
     oserr_t             expectedStatus;
     unsigned int        mode;
     unsigned char       savedMagic;
@@ -192,8 +195,14 @@ main(int argc, char** argv)
         g_forbidAllocation = false;
         return 0;
     }
+    // A pool the loader marked keeps its own length. Every other pool has
+    // the kernel's default size.
     saved = Arm64SelectedDevicePool();
-    assert(saved.Base == expectedBase && saved.Length == 0x400000 && !saved.Cached);
+    expectedLength = ARM64_DEVICE_POOL_SIZE;
+    if ((mode == 1 || mode == 7) && expectedBase == entries[2].PhysicalBase) {
+        expectedLength = entries[2].Length;
+    }
+    assert(saved.Base == expectedBase && saved.Length == expectedLength && !saved.Cached);
 
     // Later reservation must consume the saved early choice without parsing
     // firmware or selecting again, even if the inputs have changed.

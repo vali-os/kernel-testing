@@ -218,6 +218,11 @@ static uint32_t          g_tuningCommandsToEnd;
 static bool              g_tuningFindsPoint;
 static uint32_t          g_tuningBlockMissingAt;
 static uint32_t          g_tuningCommands;
+// A vendor register between the capabilities and the end of the standard
+// map that the variant under test may write, such as SDHCI_VENDOR of the
+// BCM2712. Zero when there is none, so every other suite still proves that
+// nothing writes there.
+static uint32_t          g_vendorWriteOffset;
 // Config window model. g_configWindowId is UUID_INVALID unless a test lists
 // a BAR as the config window.
 static uint8_t           g_configRegisters[CONFIG_REGISTER_COUNT];
@@ -634,12 +639,13 @@ DeviceIoWrite(
     __Record(EventWrite, (uint32_t)offset, (uint32_t)length, (uint32_t)value);
 
     // Read-only registers must never be written. Above the capabilities only
-    // the ADMA system address is writable, up to the end of the standard
-    // map. A 32-bit write at 0x3C carries host control 2 in its upper half,
-    // and the host ignores the read-only Auto CMD status in the lower half.
+    // the ADMA system address and the vendor register a test names are
+    // writable, up to the end of the standard map. A 32-bit write at 0x3C
+    // carries host control 2 in its upper half, and the host ignores the
+    // read-only Auto CMD status in the lower half.
     assert(offset != SDHCI_PRESENT_STATE);
     assert(offset < SDHCI_CAPABILITIES || offset == SDHCI_ADMA_ADDRESS || offset == SDHCI_ADMA_ADDRESS_HIGH ||
-        offset >= SDHCI_REGISTER_WINDOW_SIZE);
+        (g_vendorWriteOffset != 0 && offset == g_vendorWriteOffset) || offset >= SDHCI_REGISTER_WINDOW_SIZE);
     if (offset == SDHCI_AUTO_CMD_STATUS) {
         assert(length == 4);
         __StoreRegister(SDHCI_HOST_CONTROL2, 2, (uint32_t)value >> 16);
@@ -1233,6 +1239,7 @@ __Reset(void)
     g_tuningFindsPoint = true;
     g_tuningBlockMissingAt = 0;
     g_tuningCommands = 0;
+    g_vendorWriteOffset = 0;
     memset(g_configRegisters, 0, sizeof(g_configRegisters));
     g_configWindowId = UUID_INVALID;
     g_configAcquired = false;

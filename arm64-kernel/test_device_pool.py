@@ -8,6 +8,12 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+# The pool size the kernel picks when the loader marks no pool
+# (ARM64_DEVICE_POOL_SIZE, 16 MiB). Every expected base below is the top of
+# the reachable RAM minus this size, so a changed size fails the fixtures.
+# The one exception is 'marked-reachable', where the loader's own 4 MiB pool
+# is used with its own length.
+POOL = 0x1000000
 
 
 def tree(body, root_properties=''):
@@ -28,79 +34,79 @@ def run(args):
             'ranges = <0x1000 0x10 0xfff000 0x1000>; '
             'sdio { compatible = "brcm,bcm2712-sdhci"; reg = <0x1000 0x260>; }; };')
     fixtures = [
-        ('low-alias', tree(low), 0x3fc00000, ok, 0),
-        ('expanded-route', tree(bus('bus', '0 0 0 0 0 0x80000000')), 0x7fc00000, ok, 0),
-        ('high-physical', tree(bus('bus', '0 0 1 0 1 0')), 0x1ffc00000, ok, 0),
+        ('low-alias', tree(low), 0x40000000 - POOL, ok, 0),
+        ('expanded-route', tree(bus('bus', '0 0 0 0 0 0x80000000')), 0x80000000 - POOL, ok, 0),
+        ('high-physical', tree(bus('bus', '0 0 1 0 1 0')), 0x200000000 - POOL, ok, 0),
         ('nested', tree(bus('bus', '0 0xc0000000 0 0 0 0x40000000',
-                           bus('child', '0 0x10000000 0 0xc0000000 0 0x4000000'))), 0x3c00000, ok, 0),
+                           bus('child', '0 0x10000000 0 0xc0000000 0 0x4000000'))), 0x4000000 - POOL, ok, 0),
         ('intersection', tree(bus('a', '0 0 0 0x80000000 0 0x40000000') +
-                              bus('b', '0 0 0 0xa0000000 0 0x40000000')), 0xbfc00000, ok, 0),
-        ('holes', tree(bus('bus', '0 0 0 0 0 0x8000000 0 0x80000000 0 0x20000000 0 0x8000000')), 0x27c00000, ok, 0),
+                              bus('b', '0 0 0 0xa0000000 0 0x40000000')), 0xc0000000 - POOL, ok, 0),
+        ('holes', tree(bus('bus', '0 0 0 0 0 0x8000000 0 0x80000000 0 0x20000000 0 0x8000000')), 0x28000000 - POOL, ok, 0),
         ('translation-boundary', tree(bus('bus', '0 0 0 0x1000000 0 0x200000 0 0x10000000 0 0x1200000 0 0x200000')), 0, missing, 0),
         ('disjoint', tree(low + bus('other', '0 0 1 0 0 0x10000000')), 0, missing, 0),
-        ('identity', tree(bus('bus', '')), 0x1ffc00000, ok, 0),
+        ('identity', tree(bus('bus', '')), 0x200000000 - POOL, ok, 0),
         ('missing', tree(bus('bus', None)), 0, unsupported, 0),
         ('missing-parent', tree(bus('bus', None, bus('child', '0 0 0 0 0 0x40000000'))), 0, unsupported, 0),
-        ('disabled', tree(low + bus('other', '0 0 1 0 0 0x10000000', extra='status = "disabled";')), 0x3fc00000, ok, 0),
-        ('disabled-parent', tree(low + bus('other', None, bus('child', '1'), extra='status = "disabled";')), 0x3fc00000, ok, 0),
-        ('inactive-bus', tree(low + bus('other', '1', 'device { status = "disabled"; };')), 0x3fc00000, ok, 0),
+        ('disabled', tree(low + bus('other', '0 0 1 0 0 0x10000000', extra='status = "disabled";')), 0x40000000 - POOL, ok, 0),
+        ('disabled-parent', tree(low + bus('other', None, bus('child', '1'), extra='status = "disabled";')), 0x40000000 - POOL, ok, 0),
+        ('inactive-bus', tree(low + bus('other', '1', 'device { status = "disabled"; };')), 0x40000000 - POOL, ok, 0),
         ('active-malformed-bus', tree(low + bus('other', '1', 'device {};')), 0, invalid, 0),
-        ('dma-parent', tree(low + bus('other', '1', extra='dma-parent = <1>;')), 0x3fc00000, ok, 0),
-        ('iommu-map', tree(low + bus('other', '1', extra='iommu-map = <1>;')), 0x3fc00000, ok, 0),
-        ('iommu-input', tree(low + bus('other', '1', extra='iommus = <1>;')), 0x3fc00000, ok, 0),
-        ('memory-region', tree(low + bus('other', '1', extra='memory-region = <1>;')), 0x3fc00000, ok, 0),
-        ('memory-region-empty', tree(low + bus('other', '1', extra='memory-region;')), 0x3fc00000, ok, 0),
-        ('memory-region-child', tree(low + bus('other', '1', 'device { memory-region = <1>; };')), 0x3fc00000, ok, 0),
+        ('dma-parent', tree(low + bus('other', '1', extra='dma-parent = <1>;')), 0x40000000 - POOL, ok, 0),
+        ('iommu-map', tree(low + bus('other', '1', extra='iommu-map = <1>;')), 0x40000000 - POOL, ok, 0),
+        ('iommu-input', tree(low + bus('other', '1', extra='iommus = <1>;')), 0x40000000 - POOL, ok, 0),
+        ('memory-region', tree(low + bus('other', '1', extra='memory-region = <1>;')), 0x40000000 - POOL, ok, 0),
+        ('memory-region-empty', tree(low + bus('other', '1', extra='memory-region;')), 0x40000000 - POOL, ok, 0),
+        ('memory-region-child', tree(low + bus('other', '1', 'device { memory-region = <1>; };')), 0x40000000 - POOL, ok, 0),
         ('truncated', tree(bus('bus', '0 0 0')), 0, invalid, 0),
         ('overflow', tree(bus('bus', '0 0 0xffffffff 0xfffff000 0 0x2000')), 0, invalid, 0),
         ('overlap', tree(bus('bus', '0 0 0 0 0 0x40000000 0 0 1 0 0 0x40000000')), 0, invalid, 0),
-        ('marked-unreachable', tree(low), 0x3fc00000, ok, 1),
-        ('marked-crossing', tree(low), 0x3fa00000, ok, 7),
+        ('marked-unreachable', tree(low), 0x40000000 - POOL, ok, 1),
+        ('marked-crossing', tree(low), 0x3fe00000 - POOL, ok, 7),
         ('marked-reachable', tree(bus('bus', '0 0 0 0x80000000 0 0x40000000')), 0x90000000, ok, 1),
         ('unreserved-tree', tree(low), 0, invalid, 2),
         ('nomap-tree', tree(low), 0, invalid, 3),
         ('bad-tree-address', tree(low), 0, invalid, 4),
-        ('split-tree-storage', tree(low), 0x3fc00000, ok, 5),
+        ('split-tree-storage', tree(low), 0x40000000 - POOL, ok, 5),
         ('no-low-ram', tree(low), 0, missing, 6),
         ('pci', tree('pci { device_type = "pci"; #address-cells = <3>; #size-cells = <2>; '
-                     'dma-ranges = <0x02000000 0 0xc0000000 0 0 0 0x40000000>; };'), 0x3fc00000, ok, 0),
+                     'dma-ranges = <0x02000000 0 0xc0000000 0 0 0 0x40000000>; };'), 0x40000000 - POOL, ok, 0),
         # Raspberry Pi 4 firmware puts its PCIe inbound window at PCI address
         # 0x4_00000000 and still tags it as 32-bit memory. The tag must not
         # limit the window, or the whole pool is lost.
         ('pci-firmware-window', tree(low + 'pci { device_type = "pci"; #address-cells = <3>; #size-cells = <2>; '
-                     'dma-ranges = <0x02000000 0x4 0 0 0 0x1 0>; };'), 0x3fc00000, ok, 0),
+                     'dma-ranges = <0x02000000 0x4 0 0 0 0x1 0>; };'), 0x40000000 - POOL, ok, 0),
         ('pci-io', tree('pci { device_type = "pci"; #address-cells = <3>; #size-cells = <2>; '
                         'dma-ranges = <0x01000000 0 0 0 0 0 0x40000000>; };'), 0, unsupported, 0),
         ('pci-disabled-child', tree('pci { device_type = "pci"; #address-cells = <3>; #size-cells = <2>; '
                      'dma-ranges = <0x02000000 0 0xc0000000 0 0 0 0x40000000>; '
-                     'device { status = "disabled"; }; };' + bus('bus', '')), 0x3fc00000, ok, 0),
-        ('sdio-compatibility', tree(sdio + bus('bus', ''), pi5), 0xffc00000, ok, 0),
-        ('sdio-other-board', tree(sdio + bus('bus', '')), 0x1ffc00000, ok, 0),
+                     'device { status = "disabled"; }; };' + bus('bus', '')), 0x40000000 - POOL, ok, 0),
+        ('sdio-compatibility', tree(sdio + bus('bus', ''), pi5), 0x100000000 - POOL, ok, 0),
+        ('sdio-other-board', tree(sdio + bus('bus', '')), 0x200000000 - POOL, ok, 0),
         # Any device on the BCM2712 peripheral bus gets the route, whatever its
         # register offset. A register block outside the bus window gets none.
-        ('sdio-other-register', tree(sdio.replace('reg = <0x1000', 'reg = <0x1004') + bus('bus', ''), pi5), 0xffc00000, ok, 0),
+        ('sdio-other-register', tree(sdio.replace('reg = <0x1000', 'reg = <0x1004') + bus('bus', ''), pi5), 0x100000000 - POOL, ok, 0),
         ('sdio-outside-window', tree(sdio.replace('0x10 0xfff000 0x1000', '0x10 0x80000000 0x1000') + bus('bus', ''), pi5),
-         0x1ffc00000, ok, 0),
+         0x200000000 - POOL, ok, 0),
         # The VideoCore mailbox only reaches the first 1 GiB, so an active
         # mailbox pulls the pool below 1 GiB.
-        ('soc-mailbox', tree(sdio.replace('brcm,bcm2712-sdhci', 'brcm,bcm2835-mbox') + bus('bus', ''), pi5), 0x3fc00000, ok, 0),
-        ('sdio-explicit-route', tree(sdio.replace('ranges = ', 'dma-ranges = <0 0 0 0x20000000>; ranges = '), pi5), 0x1fc00000, ok, 0),
-        ('sdio-disabled', tree(sdio.replace('reg = ', 'status = "disabled"; reg = ') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+        ('soc-mailbox', tree(sdio.replace('brcm,bcm2712-sdhci', 'brcm,bcm2835-mbox') + bus('bus', ''), pi5), 0x40000000 - POOL, ok, 0),
+        ('sdio-explicit-route', tree(sdio.replace('ranges = ', 'dma-ranges = <0 0 0 0x20000000>; ranges = '), pi5), 0x20000000 - POOL, ok, 0),
+        ('sdio-disabled', tree(sdio.replace('reg = ', 'status = "disabled"; reg = ') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
         ('sdio-inactive-children', tree(sdio.replace('reg = <0x1000 0x260>;',
-            'reg = <0x1000 0x260>; child { status = "disabled"; };') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
-        ('sdio-memory-region', tree(sdio.replace('reg = ', 'memory-region = <1>; reg = ') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
-        ('sdio-nested', tree(bus('outer', '', sdio) + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
-        ('sdio-mmio-truncated', tree(sdio.replace('0xfff000 0x1000>', '0xfff000>') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+            'reg = <0x1000 0x260>; child { status = "disabled"; };') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+        ('sdio-memory-region', tree(sdio.replace('reg = ', 'memory-region = <1>; reg = ') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+        ('sdio-nested', tree(bus('outer', '', sdio) + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+        ('sdio-mmio-truncated', tree(sdio.replace('0xfff000 0x1000>', '0xfff000>') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
         ('sdio-mmio-parent-overflow', tree(sdio.replace('0x10 0xfff000 0x1000',
-            '0xffffffff 0xfffffff0 0x1000') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+            '0xffffffff 0xfffffff0 0x1000') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
         ('sdio-mmio-child-overflow', tree(sdio.replace('ranges = <0x1000',
-            'ranges = <0xfffffff0') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+            'ranges = <0xfffffff0') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
         ('sdio-mmio-ambiguous', tree(sdio.replace('0xfff000 0x1000>',
-            '0xfff000 0x1000 0x1000 0x10 0xfff000 0x1000>') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+            '0xfff000 0x1000 0x1000 0x10 0xfff000 0x1000>') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
         ('sdio-mmio-partial-overlap', tree(sdio.replace('0xfff000 0x1000>',
-            '0xfff000 0x1000 0x1100 0 0x2000 0x100>') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
-        ('sdio-pci-device', tree(sdio.replace('reg = ', 'device_type = "pci"; reg = ') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
-        ('sdio-pci-bus', tree(sdio.replace('soc {', 'soc { device_type = "pci";') + bus('bus', ''), pi5), 0x1ffc00000, ok, 0),
+            '0xfff000 0x1000 0x1100 0 0x2000 0x100>') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+        ('sdio-pci-device', tree(sdio.replace('reg = ', 'device_type = "pci"; reg = ') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+        ('sdio-pci-bus', tree(sdio.replace('soc {', 'soc { device_type = "pci";') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
         ('bad-root-cells', '/dts-v1/; / { #address-cells = <3>; #size-cells = <2>; };', 0, unsupported, 0),
         ('window-capacity', tree(bus('bus', ' '.join(
             f'0 {i * 0x400000} 0 {i * 0x400000} 0 0x400000' for i in range(17)))), 0, unsupported, 0),
@@ -150,7 +156,7 @@ def run(args):
         # the pool there.
         for board in ('bcm2711-rpi-4-b', 'bcm2712-rpi-5-b'):
             dtb = ROOT / 'boot/rpi/firmware' / (board + '.dtb')
-            subprocess.run([str(binary), str(dtb), '0x3fc00000', str(ok), '0'], env=environment, check=True, timeout=10)
+            subprocess.run([str(binary), str(dtb), hex(0x40000000 - POOL), str(ok), '0'], env=environment, check=True, timeout=10)
         # The tree a 4 GB Raspberry Pi 4 hands over: firmware fills the memory
         # node and moves the PCIe inbound window to PCI address 0x4_00000000.
         # Mode 8 gives the matching loader memory map. Every route reaches the
@@ -161,11 +167,11 @@ def run(args):
                         '0', '0', '0x3b400000', '0', '0x40000000', '0xbc000000'], check=True)
         subprocess.run(['fdtput', '-t', 'x', str(board), '/scb/pcie@7d500000', 'dma-ranges',
                         '0x02000000', '0x4', '0', '0', '0', '0x1', '0'], check=True)
-        subprocess.run([str(binary), str(board), '0x3b000000', str(ok), '8'], env=environment, check=True, timeout=10)
+        subprocess.run([str(binary), str(board), hex(0x3b400000 - POOL), str(ok), '8'], env=environment, check=True, timeout=10)
         print(f'DT pool: {len(fixtures)} fixtures, both bundled boards and the 4 GB Pi 4 tree passed', flush=True)
         acpi = out / 'acpi-pool'
         subprocess.run(flags + [str(ROOT / path) for path in sources] + ['-o', str(acpi)], check=True)
-        subprocess.run([str(acpi), cases[0][1][0], '0x7fc00000', str(ok), '0'], env=environment, check=True)
+        subprocess.run([str(acpi), cases[0][1][0], hex(0x80000000 - POOL), str(ok), '0'], env=environment, check=True)
         print('ACPI pool: unchanged 2 GiB placement and saved handoff passed', flush=True)
         if args.mutation_check:
             mutations = [

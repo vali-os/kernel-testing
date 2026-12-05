@@ -266,7 +266,7 @@ def main():
             services = ('process', 'file', 'device', 'net', 'usb', 'serve')
             text = ''
             negative = args.iommu == 'smmuv3'
-            boot_mounted = data_mounted = direct_policy = dma_rejected = False
+            boot_mounted = data_mounted = direct_policy = translated_policy = dma_rejected = False
             while time.monotonic() - started < args.timeout:
                 if process.poll() is not None:
                     raise RuntimeError('QEMU exited early')
@@ -281,9 +281,14 @@ def main():
                 boot_mounted = 'storage_ready_invocation(path=/boot)' in text
                 data_mounted = 'storage_ready_invocation(path=/data)' in text
                 direct_policy = 'coherent direct DMA limit=' in text
+                # Without VALI_ARM64_SMMU the kernel refuses DMA for the root.
+                # With it, the root is translated by the SMMU, and deviced
+                # refuses that until it creates DMA domains (patch 4B.3).
+                translated_policy = 'is translated by an IOMMU, which deviced does not support yet' in text
+                kernel_refused = ('DMA policy unavailable (8)' in text and
+                                  'has no supported direct or translated policy (8)' in text)
                 dma_rejected = ('Virtio DMA context creation failed: 8' in text and
-                                'DMA policy unavailable (8)' in text and
-                                'has no supported direct policy (8)' in text)
+                                (kernel_refused or translated_policy))
                 if failures:
                     break
                 ready = all(f'path=/service/{service})' in text for service in services)
@@ -321,7 +326,8 @@ def main():
             result = {'boot_complete': ready_at is not None, 'observed_seconds': observed,
                       'arch': args.arch, 'iommu': args.iommu,
                       'boot_mounted': boot_mounted, 'data_mounted': data_mounted,
-                      'direct_policy': direct_policy, 'dma_rejected': dma_rejected,
+                      'direct_policy': direct_policy, 'translated_policy': translated_policy,
+                      'dma_rejected': dma_rejected,
                       'cpus_online': 1 + len(set(re.findall(r'CpuCoreStart (\d+) is online', text))),
                       'failures': failures,
                       'virtio_completions': trace.count('virtio_blk_req_complete '),

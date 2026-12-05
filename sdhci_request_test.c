@@ -567,8 +567,8 @@ __ResetTest(void)
 }
 
 // Every SDHCI_SLOT_* bit, and the bits the test slot keeps from the PCI
-// slot's board values. SDHCI_BOARD_MMC_HS200 in g_boardFlags is added, as
-// the PCI slot never sets it.
+// slot's board values. SDHCI_BOARD_MMC_HS200 and SDHCI_BOARD_MMC_HS400_ES in
+// g_boardFlags are added, as the PCI slot never sets them.
 #define BOARD_FLAGS_ALL (SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_WRITE_PROTECT)
 static uint32_t g_boardFlags;
 
@@ -582,7 +582,7 @@ __DescribeTestBoard(
 
     status = g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
     valuesOut->Flags &= g_boardFlags;
-    valuesOut->Flags |= g_boardFlags & SDHCI_BOARD_MMC_HS200;
+    valuesOut->Flags |= g_boardFlags & (SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES);
     return status;
 }
 
@@ -4014,6 +4014,48 @@ __TestTuningRefused(void)
     printf("SDHCI tuning refusals passed\n");
 }
 
+// A host that lists both HS200 and HS400 with enhanced strobe: version 3.00
+// with SDR104 and eight lines in an embedded slot at 1.8 V, a variant with
+// the strobe switch and a board that allows both timings. While the bus runs
+// at HS400 with enhanced strobe, a tuning request is refused at Submit. The
+// host samples with the device's strobe there and has nothing to tune.
+static void
+__TestTuningRefusedAtHs400Es(void)
+{
+    SDBusSettings_t settings = {
+        .ClockHz = 200000000U,
+        .Width = SDBusWidth8,
+        .Timing = SDBusTimingMmcHs400Es,
+        .Power = SDBusPowerOn,
+        .Device = SDBusDeviceMmc,
+        .Signal = SDBusSignal180
+    };
+    SDRequest_t     request;
+    uint32_t        clockHz;
+
+    __DefaultHost();
+    __SetHost(SDHCI_SPEC_300, __DefaultCapabilities() | SDHCI_CAPS_8BIT |
+        (SDHCI_CAPS_SLOT_EMBEDDED << SDHCI_CAPS_SLOT_TYPE_SHIFT));
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, SDHCI_CAPS1_SDR104);
+    __ResetTest();
+    g_variant.WriteDelayUs = __TestWriteDelayUs;
+    g_variant.Flags |= SDHCI_VARIANT_ENHANCED_STROBE;
+    g_boardFlags = BOARD_FLAGS_ALL | SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES;
+    g_board.DescribeBoard = __DescribeTestBoard;
+    g_board.SelectSignalVoltage = __SignalAt180;
+    __Prepare(&g_controller);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    __StartPrepared();
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) != 0);
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
+    request = __Tuning(128);
+    __ExpectTuningRefused(&request, "tuning request, and the bus runs at a timing without tuning");
+    assert(g_commandCount == 0);
+    __Teardown();
+    printf("SDHCI tuning refused at HS400 with enhanced strobe passed\n");
+}
+
 static void
 __TestTuningPolled(void)
 {
@@ -4271,6 +4313,7 @@ main(void)
     __TestTuningNoSamplingPoint();
     __TestTuningTimeout();
     __TestTuningRefused();
+    __TestTuningRefusedAtHs400Es();
     __TestTuningPolled();
     __TestTuningStop();
     __TestTuningCardRemoved();

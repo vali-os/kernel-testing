@@ -289,6 +289,10 @@ struct Fault {
     // The fault is for the application command with this opcode (after
     // CMD55), such as ACMD13, and not for the plain command, such as CMD13.
     bool       AppCommand;
+    // The fault is only for a command with this argument, such as one CMD6
+    // among several. Only used when MatchArgument is set.
+    bool       MatchArgument;
+    uint32_t   Argument;
     SDResult_t Result;
     bool       Used;
 };
@@ -343,6 +347,20 @@ __Fault(
     fault->Result.Status = status;
     fault->Result.TransportErrors = transportErrors;
     fault->Result.HardwareStopped = hardwareStopped;
+}
+
+// As __Fault, for the command with this opcode and this argument only, such
+// as the CMD6 that switches HS_TIMING to HS400.
+static void
+__FaultArgument(
+    _In_ uint8_t  opcode,
+    _In_ uint32_t argument,
+    _In_ oserr_t  status,
+    _In_ uint32_t transportErrors)
+{
+    __Fault(opcode, status, transportErrors, true);
+    g_faults[g_faultCount - 1].MatchArgument = true;
+    g_faults[g_faultCount - 1].Argument = argument;
 }
 
 // As __Fault, for an application command such as ACMD6 or ACMD13.
@@ -626,7 +644,8 @@ __CardAnswer(
 
     g_model.AppCommand = false;
     for (i = 0; i < g_faultCount; i++) {
-        if (!g_faults[i].Used && g_faults[i].Opcode == request->Opcode && g_faults[i].AppCommand == appCommand) {
+        if (!g_faults[i].Used && g_faults[i].Opcode == request->Opcode && g_faults[i].AppCommand == appCommand &&
+            (!g_faults[i].MatchArgument || g_faults[i].Argument == request->Argument)) {
             g_faults[i].Used = true;
             return g_faults[i].Result;
         }
@@ -760,6 +779,8 @@ __FakeSetBus(
     // The slot host lists one voltage, and every bus change names it.
     assert(settings->Signal == g_hostSignal);
     assert((SDBusTimingBit(settings->Timing) & g_host.Limits.Timings) != 0);
+    // HS400 with enhanced strobe always comes with eight lines (host.h).
+    assert(settings->Timing != SDBusTimingMmcHs400Es || settings->Width == SDBusWidth8);
     g_hostTuned = false;
     if (settings->Power == SDBusPowerOff) {
         g_powerOffCount++;
@@ -3389,6 +3410,156 @@ TestMmcHs200Ladder(void)
     printf("Recovery ladder from HS200 passed\n");
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// eMMC devices at HS400 with enhanced strobe.
+
+// The CMD6 arguments of the HS400 part: HS_TIMING to high speed, BUS_WIDTH
+// to eight lines at dual data rate with the strobe bit, HS_TIMING to HS400.
+#define SWITCH_HIGH_SPEED   0x3B90101U
+#define SWITCH_DDR_STROBE   0x3B78601U
+#define SWITCH_HS400        0x3B90301U
+
+// The HS200 slot host that lists HS400 with enhanced strobe as well.
+static void
+__ResetHs400Es(void)
+{
+    __ResetHs200();
+    g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS400_ES;
+}
+
+// An eMMC device that lists HS200 and HS400 at 1.8 V (DEVICE_TYPE bits 4
+// and 6) and supports enhanced strobe (STROBE_SUPPORT [184]).
+static void
+__InsertHs400EsMmc(
+    _In_ char label)
+{
+    __InsertHs200Mmc(label);
+    g_model.ExtCsd[196] |= 0x40;
+    g_model.ExtCsd[184] = 1;
+}
+
+// Asserts that a setup from start on reached HS400 with enhanced strobe: the
+// three switches in order, HS400 timing on eight lines, 200 MHz last, and
+// no tuning.
+static void
+__ExpectHs400EsSetup(
+    _In_ int start)
+{
+    int highSpeed = __Expect("CMD6 arg=0x3b90101", start);
+    int strobe = __Expect("CMD6 arg=0x3b78601", highSpeed);
+    int hs400 = __Expect("CMD6 arg=0x3b90301", strobe);
+    int clock = __Expect("clock 200000000", __Expect("bus 8 lines timing 3", hs400));
+
+    assert(__Find("tuning", start) < 0);
+    assert(__Find("clock", clock + 1) < 0 && __Find("bus", clock + 1) < 0);
+}
+
+static void
+TestMmcHs400Es(void)
+{
+    int mark;
+
+    // The device comes up at HS400 with enhanced strobe, without tuning,
+    // and moves data.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __StartSlot(false);
+    __Run(300000);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __ExpectHs400EsSetup(0);
+    assert(__CountLogs("card ready, 8 data lines, HS400 with enhanced strobe, 200000000 Hz") == 1);
+    mark = g_eventCount;
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 1);
+    __Expect("data CMD17 card=A arg=0x40 blocks=1", mark);
+    __StopSlot(OS_EOK);
+
+    // The switch to HS400 fails: the slot blocks HS400 with enhanced
+    // strobe, and the next setup brings the device up at HS200, tuned.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_HS400, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __StartSlot(true);
+    __Run(3 * SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    assert(g_setupCount == 2);
+    assert(__CountLogs("card setup failed in the switch to HS400 with enhanced strobe, the next setup leaves it out") ==
+           1);
+    mark = __Find("CMD8 arg=0x1aa", __Find("CMD6 arg=0x3b90301", 0));
+    __ExpectHs200Setup(mark);
+    assert(__Find("CMD6 arg=0x3b78601", mark) < 0 && __Find("bus 8 lines timing 3", mark) < 0);
+    assert(__CountLogs("card ready, 8 data lines, HS200, 200000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+
+    // A failure at HS400 with enhanced strobe and a second one at HS200: the
+    // third setup brings the device up at high speed.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_DDR_STROBE, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __Fault(MMC_CMD_SEND_TUNING_BLOCK_HS200, OS_EDEVFAULT, 0, true);
+    __StartSlot(true);
+    __Run(4 * SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    assert(g_setupCount == 3);
+    assert(__CountLogs("card setup failed in the switch to HS400 with enhanced strobe") == 1);
+    assert(__CountLogs("card setup failed in the switch to HS200, the next setup leaves it out") == 1);
+    mark = __Find("CMD8 arg=0x1aa", __Find("tuning CMD21", 0));
+    __Expect("CMD6 arg=0x3b90101", mark);
+    assert(__Find("CMD6 arg=0x3b90201", mark) < 0 && __Find("CMD6 arg=0x3b78601", mark) < 0);
+    assert(__CountLogs("card ready, 8 data lines, high speed, 52000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+
+    // Three failed timings in a row reach the limit of three failed setups,
+    // so the card stays unused before default timing is tried. The first
+    // switch to high speed is the one on the way to HS400, the second is the
+    // one of the high speed part.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_HIGH_SPEED, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __Fault(MMC_CMD_SEND_TUNING_BLOCK_HS200, OS_EDEVFAULT, 0, true);
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_HIGH_SPEED, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __StartSlot(false);
+    __Run(4 * SECOND_US);
+    assert(g_setupCount == 3 && !__AnyListed());
+    assert(__CountLogs("card setup failed in the switch to HS400 with enhanced strobe") == 1);
+    assert(__CountLogs("card setup failed in the switch to HS200") == 1);
+    assert(__CountLogs("card setup failed in the switch to high speed") == 1);
+    assert(__CountLogs("card setup failed 3 times in a row") == 1);
+    __StopSlot(OS_EOK);
+    printf("eMMC device at HS400 with enhanced strobe passed\n");
+}
+
+static void
+TestMmcHs400EsLadder(void)
+{
+    int mark;
+
+    // First recovery: HS400 with enhanced strobe again. Second within 60 s:
+    // that timing blocked, HS200 at 200 MHz, tuned before the read is sent
+    // once more.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __StartSlot(false);
+    __Run(300000);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __Run(SECOND_US / 2);
+    mark = __FailOneRead(1);
+    __ExpectAnswer(1, OS_EOK, 1);
+    __ExpectHs400EsSetup(mark);
+    __Run(10 * SECOND_US);
+    mark = __FailOneRead(2);
+    __ExpectAnswer(2, OS_EOK, 1);
+    __ExpectHs200Setup(mark);
+    assert(__Find("CMD6 arg=0x3b78601", mark) < 0 && __Find("bus 8 lines timing 3", mark) < 0);
+    assert(__Find("data CMD17", __Find("tuning CMD21", mark)) >= 0);
+    assert(__CountLogs("the card ran at HS400 with enhanced strobe, the next setup leaves it out") == 1);
+    assert(__CountLogs("recovery 2 within 60 s, slower timing") == 1);
+    assert(__CountLogs("card ready, 8 data lines, HS200, 200000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+    printf("Recovery ladder from HS400 with enhanced strobe passed\n");
+}
+
 int
 main(void)
 {
@@ -3425,6 +3596,8 @@ main(void)
     TestMmcWidthLadder();
     TestMmcHs200();
     TestMmcHs200Ladder();
+    TestMmcHs400Es();
+    TestMmcHs400EsLadder();
     __Reset();
     printf("SD slot tests passed\n");
     return 0;

@@ -320,6 +320,10 @@ MUTATIONS = (
      "        ERROR(\"SDHCI %u: setting up the interrupt failed: %u\", controller->Device->Id, status);\n"
      "        return status;\n"
      "    }\n"),
+    ("tuning accepted at HS400 with enhanced strobe", "sdhci/request.c",
+     "    if ((SDBusTimingBit(controller->Bus.Settings.Timing) & SD_HOST_TIMINGS_WITH_TUNING) == 0) {",
+     "    if ((SDBusTimingBit(controller->Bus.Settings.Timing) &\n"
+     "        (SD_HOST_TIMINGS_WITH_TUNING | SD_HOST_TIMING_MMC_HS400_ES)) == 0) {"),
 )
 
 

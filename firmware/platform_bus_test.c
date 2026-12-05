@@ -69,6 +69,11 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define PINS_SOURCE "../../services/deviced/bus/platform/owners/pins.c"
 #endif
 #include PINS_SOURCE
+// The pm owner registers at bus creation and only reads the tree there. Its
+// registers are mapped on the first acquire of the V3D reset, which no case
+// here makes: the bundled trees keep the V3D disabled. testing/pm_owner_test.py
+// tests the owner itself.
+#include "../../services/deviced/bus/platform/owners/pm.c"
 #ifndef PLAN_SOURCE
 #define PLAN_SOURCE "../../services/deviced/dependency/consumer/plan.c"
 #endif
@@ -535,6 +540,45 @@ DeviceIoRelease(
     _In_ DeviceIo_t* io)
 {
     (void)io;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+// Only the pm owner maps and touches registers, and no case here acquires
+// the V3D reset.
+oserr_t
+DeviceIoAcquire(
+    _InOut_ DeviceIo_t* io)
+{
+    (void)io;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+size_t
+DeviceIoRead(
+    _In_ DeviceIo_t* io,
+    _In_ size_t      offset,
+    _In_ size_t      length)
+{
+    (void)io;
+    (void)offset;
+    (void)length;
+    CHECK(0);
+    return 0;
+}
+
+oserr_t
+DeviceIoWrite(
+    _In_ DeviceIo_t* io,
+    _In_ size_t      offset,
+    _In_ size_t      value,
+    _In_ size_t      length)
+{
+    (void)io;
+    (void)offset;
+    (void)value;
+    (void)length;
     CHECK(0);
     return OS_ENOTSUPPORTED;
 }

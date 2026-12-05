@@ -34,6 +34,8 @@ static size_t g_ioWidths[2];
 static size_t g_ioValues[2];
 static bool g_ioWrites[2];
 static unsigned int g_ioAccessCount;
+static BusDevice_t g_busDevice;
+static unsigned int g_busControlFlags;
 
 static void
 __RecordDeviceIoAccess(
@@ -138,6 +140,21 @@ spinlock_release(
     (void)lock;
 }
 
+// Finishing initialization turns on bus mastering. Keep the flags of the last
+// bus control request so the test can check them.
+oserr_t
+OSDeviceIOCtl(
+    _In_ uuid_t id,
+    _In_ enum OSIOCtlRequest request,
+    _In_ void* buffer,
+    _In_ size_t length)
+{
+    (void)id;
+    CHECK(request == OSIOCTLREQUEST_BUS_CONTROL && length == sizeof(struct OSIOCtlBusControl));
+    g_busControlFlags = ((struct OSIOCtlBusControl*)buffer)->Flags;
+    return OS_EOK;
+}
+
 // These entry points belong to transport discovery and DMA allocation, which
 // this register-level test does not invoke. Fail if the test starts using them.
 void
@@ -147,11 +164,9 @@ spinlock_init(
     abort();
 }
 oserr_t
-OSDeviceIOCtl(
-    _In_ uuid_t id,
-    _In_ enum OSIOCtlRequest request,
-    _In_ void* buffer,
-    _In_ size_t length)
+DMAContextGetFlags(
+    _In_  struct DMAContext* context,
+    _Out_ uint32_t*          flagsOut)
 {
     abort();
 }
@@ -239,6 +254,8 @@ __Setup(
 {
     memset(g_registers, 0, sizeof(g_registers));
     memset(transport, 0, sizeof(*transport));
+    transport->Device = &g_busDevice;
+    g_busControlFlags = 0;
     g_vectors[0] = g_vectors[1] = UINT16_MAX;
     g_enabled[0] = g_enabled[1] = 0;
     g_selected = 0;
@@ -357,6 +374,7 @@ main(
         CHECK(g_enabled[0] && g_enabled[1]);
         CHECK(g_vectors[0] == 0 && g_vectors[1] == 0);
         CHECK(VirtioPciFinishInitialization(&transport) == OS_EOK);
+        CHECK(g_busControlFlags & DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE);
         CHECK(DeviceIoRead(&io, FIELD(ConfigMsiXVector), 2) == 0);
         CHECK(g_registers[FIELD(DeviceStatus)] & VIRTIO_STATUS_DRIVER_OK);
         CHECK(VirtioPciReset(&transport) == OS_EOK);

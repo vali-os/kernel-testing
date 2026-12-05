@@ -106,16 +106,45 @@ for name, filename, before, after in (
      "    if (request == OSIOCTLREQUEST_BUS_CONTROL)"),
     ("remove-active-request", "services/deviced/core/devices.c",
      "if (device->ActiveRequests != 1)", "if (0)"),
+    # Translated PCI routes in __PciDescribeDma.
+    ("translated-isolation-skipped", "services/deviced/bus/pci/device.c",
+     "return PciDeviceCheckIsolation(device);", "return OS_EOK;"),
+    ("translated-root-checked", "services/deviced/bus/pci/device.c",
+     "if (device == device->Host->RootDevice) {\n        TRACE(", "if (0) {\n        TRACE("),
+    ("translated-route-outside-lock", "services/deviced/bus/pci/device.c",
+     "    PciCriticalSectionEnter();\n    status = __PciReadDmaRoute(device, &configured);\n"
+     "    PciCriticalSectionLeave();\n",
+     "    status = __PciReadDmaRoute(device, &configured);\n"),
+    ("translated-kind-dropped", "services/deviced/bus/pci/device.c",
+     "result.RouteKind = configured.RouteKind;", "result.RouteKind = DmDmaRouteKindDirect;"),
+    ("translated-as-direct", "services/deviced/bus/pci/device.c",
+     "if (configured.RouteKind == DmDmaRouteKindTranslated) {\n        result.AddressLimit",
+     "if (0) {\n        result.AddressLimit"),
+    ("translated-limit-dropped", "services/deviced/bus/pci/device.c",
+     "result.AddressLimit = configured.AddressLimit;", "result.AddressLimit = UINT64_MAX;"),
+    ("translated-segment-dropped", "services/deviced/bus/pci/device.c",
+     "result.Segment = device->Host->Identification.Segment;", "result.Segment = 0;"),
+    ("requester-function-dropped", "services/deviced/bus/pci/device.c",
+     "(device->Slot << PCI_REQUESTER_SLOT_SHIFT) |\n        device->Function;",
+     "(device->Slot << PCI_REQUESTER_SLOT_SHIFT);"),
+    ("requester-slot-shift", "services/deviced/bus/pci/device.c",
+     "#define PCI_REQUESTER_SLOT_SHIFT 3", "#define PCI_REQUESTER_SLOT_SHIFT 4"),
+    ("requester-bus-shift", "services/deviced/bus/pci/device.c",
+     "#define PCI_REQUESTER_BUS_SHIFT  8", "#define PCI_REQUESTER_BUS_SHIFT  7"),
 ):
     source = (root / filename).read_text()
     if source.count(before) != 1:
         raise SystemExit(f"mutation anchor missing: {name}")
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
-    for mutation in skip-removal lose-address-limit allow-header skip-dma-enable reject-ethernet-slots remove-active-request; do
+    for mutation in skip-removal lose-address-limit allow-header skip-dma-enable reject-ethernet-slots remove-active-request \
+                    translated-isolation-skipped translated-root-checked translated-route-outside-lock \
+                    translated-kind-dropped translated-as-direct translated-limit-dropped \
+                    translated-segment-dropped requester-function-dropped requester-slot-shift \
+                    requester-bus-shift; do
         macro=DMA_DEVICE_SOURCE
         case "$mutation" in
-            allow-header) macro=PCI_DEVICE_SOURCE ;;
+            allow-header|translated-*|requester-*) macro=PCI_DEVICE_SOURCE ;;
             skip-dma-enable|reject-ethernet-slots|remove-active-request) macro=DMA_REGISTRY_SOURCE ;;
         esac
         clang "${flags[@]}" -I "$root/services/deviced/core" -I "$root/services/deviced/bus/pci" \

@@ -85,6 +85,7 @@ __Free(void* pointer)
 static int g_releaseFailure;
 static int g_rpcFailure;
 static oserr_t g_bindStatus;
+static uint32_t g_bindFlags;
 static oserr_t g_dropStatus;
 static int g_releases;
 static int g_queries;
@@ -111,12 +112,13 @@ int gracht_client_await(gracht_client_t* client, struct gracht_message_context* 
     return g_rpcFailure == 2 ? -1 : 0;
 }
 int sys_device_dma_bind_result(gracht_client_t* client, struct gracht_message_context* message,
-                               oserr_t* status, uuid_t* binding, uint64_t* generation)
+                               oserr_t* status, uuid_t* binding, uint64_t* generation, uint32_t* flags)
 {
     (void)client; (void)message;
     *status = g_bindStatus;
     *binding = 404;
     *generation = g_lastRequest;
+    *flags = g_bindFlags;
     return g_rpcFailure == 3 ? -1 : 0;
 }
 int sys_device_ioctlex(gracht_client_t* client, struct gracht_message_context* message,
@@ -835,6 +837,63 @@ static void __TestBindingRecovery(void)
     assert(g_queries == queries && g_dmaRequestId == UINT64_MAX - 1);
 }
 
+// The flags of a context come from the binding reply. Only an open context
+// reports them, and a reply with a flag this library does not know is refused
+// like a reply with an invalid binding.
+static void __TestContextFlags(void)
+{
+    struct DMAContext* context = NULL;
+    uint32_t flags;
+
+    // A direct route sends no flags.
+    assert(DMAOpen(7, UINT64_MAX, &context) == OS_EOK);
+    flags = 0xFFFFFFFFU;
+    assert(DMAContextGetFlags(context, &flags) == OS_EOK && flags == 0);
+
+    __ExpectDiagnostic(OSSYSLOGLEVEL_WARNING, "DMAContextGetFlags: missing context or flags output");
+    assert(DMAContextGetFlags(NULL, &flags) == OS_EINVALPARAMS);
+    assert(DMAContextGetFlags(context, NULL) == OS_EINVALPARAMS);
+    assert(g_diagnostics.Matches == 2 && flags == 0);
+    assert(DMAClose(&context) == OS_EOK && context == NULL);
+
+    // A translated route sends DMA_CONTEXT_TRANSLATED.
+    g_bindFlags = DMA_CONTEXT_TRANSLATED;
+    assert(DMAOpen(7, UINT64_MAX, &context) == OS_EOK);
+    flags = 0;
+    assert(DMAContextGetFlags(context, &flags) == OS_EOK && flags == DMA_CONTEXT_TRANSLATED);
+    assert(DMAClose(&context) == OS_EOK && context == NULL);
+
+    // Unknown bits make the reply untrusted. The outcome of the request is then
+    // unknown, so a cleanup-only context is returned and DMAClose asks again.
+    g_bindFlags = DMA_CONTEXT_TRANSLATED | 0x80000000U;
+    __ExpectDiagnostic(OSSYSLOGLEVEL_ERROR, "__RequestBinding: device 7 received unknown flags 0x80000001");
+    assert(DMAOpen(7, UINT64_MAX, &context) == OS_EPROTOCOL);
+    assert(g_diagnostics.Matches == 1);
+    assert(context != NULL && context->State == DMAContextStateBindingUnknown);
+    assert(context->Handle == UUID_INVALID && context->Binding.Handle == UUID_INVALID);
+
+    // A cleanup-only context reports no flags.
+    __ExpectDiagnostic(OSSYSLOGLEVEL_WARNING, "DMAContextGetFlags: device 7 context is not open");
+    flags = 0x55U;
+    assert(DMAContextGetFlags(context, &flags) == OS_EINVALPARAMS && flags == 0x55U);
+    assert(g_diagnostics.Matches == 1);
+
+    // The repeated request is refused for the same reason until the reply is valid.
+    assert(DMAClose(&context) == OS_EPROTOCOL && context->State == DMAContextStateBindingUnknown);
+    g_bindFlags = 0;
+    assert(DMAClose(&context) == OS_EOK && context == NULL);
+
+    // A context that DMAClose has started to tear down reports no flags either.
+    assert(DMAOpen(7, UINT64_MAX, &context) == OS_EOK);
+    g_releaseFailure = 1;
+    assert(DMAClose(&context) == OS_EUNKNOWN && context->State == DMAContextStateClosing);
+    assert(DMAContextGetFlags(context, &flags) == OS_EINVALPARAMS && flags == 0x55U);
+    g_releaseFailure = 0;
+    assert(DMAClose(&context) == OS_EOK && context == NULL);
+    assert(g_allocations == 0 && g_dmaContexts == NULL);
+    puts("DMA contexts: flags of open contexts, refused unknown flags and cleanup-only contexts passed");
+}
+
 #include "ddk_dma_persistent_test.inc"
 
 int
@@ -851,6 +910,7 @@ main(void)
         __TestInlineAndRollback();
         __TestFragmentedBuffer();
     }
+    __TestContextFlags();
     __TestBindingRecovery();
     __TestRawIoctlFailures();
     puts("DDK DMA: typed owners, retryable cleanup, completed prefixes and exact syscall/RPC budgets passed");

@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host tests for PciFindCapability, PCIe link and slot scanning, pending
- * bridge bus-number assignment, and scan recovery.
+ * bridge bus-number assignment, scan recovery, and the ACS and bus mastering
+ * setup that the scan does on hosts with translated DMA.
  */
 
 #include <bus/pci/host-private.h>
@@ -168,6 +169,7 @@ OSSysLogWrite(
 #undef calloc
 #undef malloc
 #include "../../services/deviced/bus/pci/strings.c"
+#include "../../services/deviced/bus/pci/isolation.c"
 #include "../../librt/libds/list.c"
 
 #define MAX_NODES 24
@@ -953,6 +955,132 @@ __TestScanRecovery(void)
     __FreeDiscoveredDevices();
 }
 
+// Places an ACS capability at 0x100 that reports SV, RR, CR and UF, with the
+// given control bits on.
+static void
+__AddAcsCapability(
+    _In_ int      node,
+    _In_ uint16_t control)
+{
+    __WriteLe32(&g_hw[node].Config[PCI_EXTENDED_CAPABILITY_START], PCI_EXTENDED_CAPABILITY_ID_ACS | (1U << 16));
+    __WriteLe16(&g_hw[node].Config[PCI_EXTENDED_CAPABILITY_START + PCI_ACS_CAPABILITY_OFFSET],
+        PCI_ACS_ISOLATION_BITS);
+    __WriteLe16(&g_hw[node].Config[PCI_EXTENDED_CAPABILITY_START + PCI_ACS_CONTROL_OFFSET], control);
+}
+
+static uint16_t
+__AcsControl(
+    _In_ int node)
+{
+    return __ReadLe16(&g_hw[node].Config[PCI_EXTENDED_CAPABILITY_START + PCI_ACS_CONTROL_OFFSET]);
+}
+
+static uint16_t
+__Command(
+    _In_ int node)
+{
+    return __ReadLe16(&g_hw[node].Config[PCI_COMMAND_OFFSET]);
+}
+
+// Builds Root Port 00:01.0 (bus 1) with an endpoint 01:00.0 below it, and a
+// second endpoint 00:02.0 on the root bus. Firmware left bus mastering on for
+// all three and turned no ACS bit on. The Root Port and the endpoint below it
+// have an ACS capability, the endpoint on the root bus has none.
+static void
+__BuildFirmwareState(
+    _Out_ int* rootPortOut,
+    _Out_ int* endpointOut,
+    _Out_ int* plainOut)
+{
+    int rootPort;
+    int endpoint;
+    int plain;
+
+    rootPort = __AddFunction(-1, 1, 0, 0x5000, 1, 0);
+    __SetBridgeBuses(rootPort, 0, 1, 1, 0);
+    __AddPcieCapability(
+        rootPort,
+        0x80,
+        PCI_EXPRESS_TYPE_ROOT_PORT,
+        0,
+        PCI_EXPRESS_LINK_DLL_ACTIVE_REPORTING,
+        PCI_EXPRESS_LINK_DLL_ACTIVE | 0x0010U,
+        0
+    );
+    __AddAcsCapability(rootPort, 0);
+    endpoint = __AddFunction(rootPort, 0, 0, 0x5001, 0, 0);
+    __AddAcsCapability(endpoint, 0);
+    plain = __AddFunction(-1, 2, 0, 0x5002, 0, 0);
+
+    __WriteLe16(&g_hw[rootPort].Config[PCI_COMMAND_OFFSET], PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO);
+    __WriteLe16(&g_hw[endpoint].Config[PCI_COMMAND_OFFSET], PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO);
+    __WriteLe16(&g_hw[plain].Config[PCI_COMMAND_OFFSET], PCI_COMMAND_BUSMASTER);
+
+    *rootPortOut = rootPort;
+    *endpointOut = endpoint;
+    *plainOut = plain;
+}
+
+// On a host whose root reports ACPI_PCI_DMA_TRANSLATED, the scan turns ACS on
+// for every function and bridge that has the capability, and clears bus
+// mastering on every function that is not a bridge. A host with direct DMA
+// keeps what firmware left.
+static void
+__TestTranslatedHostPreparation(void)
+{
+    int rootPort;
+    int endpoint;
+    int plain;
+
+    __ResetModel(0, 4);
+    g_host.AcpiRootId = 3;
+    g_host.AcpiDmaStatus = OS_EOK;
+    g_host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    __BuildFirmwareState(&rootPort, &endpoint, &plain);
+    PciCheckBus(&g_root, 0);
+    CHECK(g_pciDevices.count == 3);
+    CHECK(g_warnings == 0);
+    CHECK(__AcsControl(rootPort) == PCI_ACS_ISOLATION_BITS);
+    CHECK(__AcsControl(endpoint) == PCI_ACS_ISOLATION_BITS);
+    CHECK(__Command(rootPort) == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO));
+    CHECK(__Command(endpoint) == (PCI_COMMAND_MMIO | PCI_COMMAND_INTDISABLE));
+    CHECK(__Command(plain) == PCI_COMMAND_INTDISABLE);
+
+    // The same functions on a host with direct DMA.
+    __ResetModel(0, 4);
+    g_host.AcpiRootId = 3;
+    g_host.AcpiDmaStatus = OS_EOK;
+    g_host.AcpiDma.Flags = ACPI_PCI_DMA_DIRECT;
+    __BuildFirmwareState(&rootPort, &endpoint, &plain);
+    PciCheckBus(&g_root, 0);
+    CHECK(g_pciDevices.count == 3);
+    CHECK(__AcsControl(rootPort) == 0);
+    CHECK(__AcsControl(endpoint) == 0);
+    CHECK(__Command(rootPort) == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO));
+    CHECK(__Command(endpoint) == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO | PCI_COMMAND_INTDISABLE));
+    CHECK(__Command(plain) == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_INTDISABLE));
+
+    // A root whose answer failed is not translated, even with the flag set.
+    __ResetModel(0, 4);
+    g_host.AcpiRootId = 3;
+    g_host.AcpiDmaStatus = OS_ENOTSUPPORTED;
+    g_host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    __BuildFirmwareState(&rootPort, &endpoint, &plain);
+    PciCheckBus(&g_root, 0);
+    CHECK(__AcsControl(rootPort) == 0);
+    CHECK(__Command(plain) == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_INTDISABLE));
+
+    // A host without an ACPI root is never translated.
+    __ResetModel(0, 4);
+    g_host.AcpiDmaStatus = OS_EOK;
+    g_host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    __BuildFirmwareState(&rootPort, &endpoint, &plain);
+    PciCheckBus(&g_root, 0);
+    CHECK(__AcsControl(rootPort) == 0);
+    CHECK(__Command(plain) == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_INTDISABLE));
+    __FreeDiscoveredDevices();
+}
+
 int
 main(void)
 {
@@ -960,7 +1088,9 @@ main(void)
     __TestLinkAndSlotScan();
     __TestPendingBridgeNumbering();
     __TestScanRecovery();
-    puts("PCI link scan: capabilities, link checks, slot limits, bridge numbering and scan recovery passed");
+    __TestTranslatedHostPreparation();
+    puts("PCI link scan: capabilities, link checks, slot limits, bridge numbering, scan recovery and "
+         "translated host preparation passed");
     return 0;
 }
 

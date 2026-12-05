@@ -68,7 +68,10 @@ done
 
 # The eMMC host of a Compute Module 5 must list "mmc-hs200-1_8v"
 # (SD_FIRMWARE_TIMING_MMC_HS200_1V8, 0x400). The SDHCI board hooks allow
-# HS200 only for that bit.
+# HS200 only for that bit. It must also list "mmc-hs400-1_8v"
+# (SD_FIRMWARE_TIMING_MMC_HS400_1V8, 0x1000) and "mmc-hs400-enhanced-strobe"
+# (SD_FIRMWARE_TIMING_MMC_HS400_STROBE, 0x4000). The board hooks allow HS400
+# with enhanced strobe only when both bits are set.
 for tree in bcm2712-rpi-cm5-cm4io bcm2712-rpi-cm5-cm5io; do
     timings=$(sed -n 's/^sd mmc@fff000: .* timings=\(0x[0-9a-f]*\) .*/\1/p' "$temporary/$tree.txt")
     if [[ -z $timings ]] || (( (timings & 0x400) == 0 )); then
@@ -76,6 +79,11 @@ for tree in bcm2712-rpi-cm5-cm4io bcm2712-rpi-cm5-cm5io; do
         exit 1
     fi
     echo "SD decoding: $tree eMMC host lists mmc-hs200-1_8v"
+    if (( (timings & 0x1000) == 0 || (timings & 0x4000) == 0 )); then
+        echo "$tree: mmc@fff000 does not list mmc-hs400-1_8v and mmc-hs400-enhanced-strobe (timings $timings)" >&2
+        exit 1
+    fi
+    echo "SD decoding: $tree eMMC host lists mmc-hs400-1_8v and mmc-hs400-enhanced-strobe"
 done
 
 if [[ $mode == mutation ]]; then
@@ -99,6 +107,12 @@ mutations = {
                              "if (child.Flags & DEVICE_FIRMWARE_CHILD_HAS_REG) {"),
     "sd-second-line": ("modules/storage/sd/firmware.c",
                        "    if (length != __GPIO_ENTRY_SIZE) {", "    if (0) {"),
+    "sd-hs400-property-ignored": ("modules/storage/sd/firmware.c",
+                                  "    { \"mmc-hs400-1_8v\",            SD_FIRMWARE_TIMING_MMC_HS400_1V8 },",
+                                  "    { \"mmc-hs400-1_8v\",            0 },"),
+    "sd-strobe-property-ignored": ("modules/storage/sd/firmware.c",
+                                   "    { \"mmc-hs400-enhanced-strobe\", SD_FIRMWARE_TIMING_MMC_HS400_STROBE }",
+                                   "    { \"mmc-hs400-enhanced-strobe\", 0 }"),
     "plan-input-line-unchecked": ("services/deviced/firmware/bindings/dependencies.c",
                                   "            status = __PlatformInputLine(tree, resource, name);",
                                   "            status = OS_EOK;"),
@@ -116,7 +130,8 @@ for name, (filename, before, after) in mutations.items():
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
     for mutation in sd-allow-contradiction sd-width-absent-filled-in sd-ignore-function sd-disabled-function \
-                    sd-second-line plan-input-line-unchecked regulator-accept-anything regulator-flag-polarity; do
+                    sd-second-line sd-hs400-property-ignored sd-strobe-property-ignored plan-input-line-unchecked \
+                    regulator-accept-anything regulator-flag-polarity; do
         case "$mutation" in
             sd-*) macro=BINDING_SOURCE ;;
             plan-*) macro=DEPENDENCIES_SOURCE ;;

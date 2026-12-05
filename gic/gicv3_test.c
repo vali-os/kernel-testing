@@ -38,11 +38,12 @@ __SeedExtendedState(
     }
 }
 
-// Every extended ID below count must be reset, and the seeded block after
-// them must be untouched.
+// Every extended ID below count must be reset and routed to the boot CPU
+// affinity in router, and the seeded block after them must be untouched.
 static void
 __CheckExtendedReset(
-    _In_ unsigned int count)
+    _In_ unsigned int count,
+    _In_ uint64_t     router)
 {
     unsigned int i;
 
@@ -59,7 +60,7 @@ __CheckExtendedReset(
         assert(__Dist32(MODEL_ICFGR_E + i * 4) == 0);
     }
     for (i = 0; i < count; i++) {
-        assert(__GicRead64((uintptr_t)g_dist, MODEL_IROUTER_E + i * 8) == 0x100);
+        assert(__GicRead64((uintptr_t)g_dist, MODEL_IROUTER_E + i * 8) == router);
     }
     if (count < 1024) {
         assert(__Dist32(MODEL_IGROUPR_E + count / 8) == MODEL_PATTERN);
@@ -114,7 +115,7 @@ __TestExtendedSpis(void)
     __SeedExtendedState(64);
     assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
     assert(counts.InterruptCount == 128 && counts.ExtendedCount == 64);
-    __CheckExtendedReset(64);
+    __CheckExtendedReset(64, 0x100);
     __TestExtendedConfigure();
 
     // The full extended range, up to ID 5119.
@@ -123,7 +124,7 @@ __TestExtendedSpis(void)
     __SeedExtendedState(1024);
     assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
     assert(counts.InterruptCount == 128 && counts.ExtendedCount == 1024);
-    __CheckExtendedReset(1024);
+    __CheckExtendedReset(1024, 0x100);
     assert(g_arm64GicV3.Configure(&last, 1) == OS_EOK);
     assert(__Dist32(MODEL_ISENABLER_E + 31 * 4) == (1U << 31));
 }
@@ -207,6 +208,187 @@ __TestGicV4(void)
         } else {
             assert(g_arm64GicV3.Initialize(&counts) == OS_EINVALPARAMS);
         }
+    }
+}
+
+// Offsets in a redistributor slot: the SGI frame starts 64 KiB in and uses the
+// classic array offsets. Extended PPIs continue those arrays, from bit 32 of
+// the one-bit arrays and byte 32 of the priority array (Linux arm-gic-v3.h and
+// irq-gic-v3.c index them as 32 + ID - 1056 in the same arrays).
+#define MODEL_SGI_FRAME    0x10000U
+#define MODEL_IGROUPR      0x0080U
+#define MODEL_ISENABLER    0x0100U
+#define MODEL_ISPENDR      0x0200U
+#define MODEL_ISACTIVER    0x0300U
+#define MODEL_IPRIORITYR   0x0400U
+#define MODEL_PPINUM_SHIFT 27U
+
+static uint32_t
+__Sgi32(
+    _In_ unsigned int slot,
+    _In_ unsigned int offset)
+{
+    return *(uint32_t*)(g_redists[slot] + MODEL_SGI_FRAME + offset);
+}
+
+static void
+__SeedSgi32(
+    _In_ unsigned int slot,
+    _In_ unsigned int offset,
+    _In_ uint32_t     value)
+{
+    *(uint32_t*)(g_redists[slot] + MODEL_SGI_FRAME + offset) = value;
+}
+
+// Seeds firmware state in a redistributor slot: every private and extended
+// PPI enabled, pending and active, outside Group 1, with odd priorities. The
+// one-bit words up to word 3 and priority words up to word 31 are seeded, so
+// words beyond the reported extended PPIs can be checked as untouched.
+static void
+__SeedPrivateState(
+    _In_ unsigned int slot)
+{
+    unsigned int word;
+
+    for (word = 0; word < 4; word++) {
+        __SeedSgi32(slot, MODEL_IGROUPR + word * 4, word ? 0 : MODEL_PATTERN);
+        __SeedSgi32(slot, MODEL_ISENABLER + word * 4, 0xffffffff);
+        __SeedSgi32(slot, MODEL_ISPENDR + word * 4, 0xffffffff);
+        __SeedSgi32(slot, MODEL_ISACTIVER + word * 4, 0xffffffff);
+    }
+    for (word = 0; word < 32; word++) {
+        __SeedSgi32(slot, MODEL_IPRIORITYR + word * 4, MODEL_PATTERN);
+    }
+}
+
+// Checks a slot after its CPU ran InitializeCore with ppiNumber extended PPI
+// blocks: the classic private lines and the reported extended PPIs are reset,
+// and the words after them keep their seeded values.
+static void
+__CheckPrivateReset(
+    _In_ unsigned int slot,
+    _In_ unsigned int ppiNumber)
+{
+    unsigned int word;
+
+    assert(__Sgi32(slot, MODEL_ISENABLER) == ARM64_GIC_SGI_MASK);
+    for (word = 0; word <= ppiNumber; word++) {
+        assert(__Sgi32(slot, MODEL_IGROUPR + word * 4) == 0xffffffff);
+        assert(__Sgi32(slot, MODEL_ISPENDR + word * 4) == 0);
+        assert(__Sgi32(slot, MODEL_ISACTIVER + word * 4) == 0);
+        if (word) {
+            assert(__Sgi32(slot, MODEL_ISENABLER + word * 4) == 0);
+        }
+    }
+    for (word = 0; word < 8 + ppiNumber * 8; word++) {
+        assert(__Sgi32(slot, MODEL_IPRIORITYR + word * 4) == ARM64_GIC_DEFAULT_PRIORITIES);
+    }
+    for (word = ppiNumber + 1; word < 4; word++) {
+        assert(__Sgi32(slot, MODEL_IGROUPR + word * 4) == 0);
+        assert(__Sgi32(slot, MODEL_ISENABLER + word * 4) == 0xffffffff);
+        assert(__Sgi32(slot, MODEL_ISPENDR + word * 4) == 0xffffffff);
+        assert(__Sgi32(slot, MODEL_ISACTIVER + word * 4) == 0xffffffff);
+    }
+    for (word = 8 + ppiNumber * 8; word < 32; word++) {
+        assert(__Sgi32(slot, MODEL_IPRIORITYR + word * 4) == MODEL_PATTERN);
+    }
+}
+
+static void
+__SetPpiNumber(
+    _In_ unsigned int slot,
+    _In_ uint64_t     ppiNumber)
+{
+    __GicWrite64((uintptr_t)g_redists[slot], GICR_TYPER,
+        __GicRead64((uintptr_t)g_redists[slot], GICR_TYPER) | (ppiNumber << MODEL_PPINUM_SHIFT));
+}
+
+// Redistributors with extended PPIs (PPInum 1 and 2) are accepted. Each CPU
+// disables and resets its own extended PPIs in InitializeCore, and nothing
+// else, and no driver can configure them.
+static void
+__TestExtendedPpis(void)
+{
+    struct Arm64GicInterruptCounts counts;
+    InterruptControllerResource_t  irq = {0};
+    unsigned int                   ppiNumber;
+    unsigned int                   i;
+
+    for (ppiNumber = 1; ppiNumber <= 2; ppiNumber++) {
+        __Reset();
+        for (i = 0; i < 3; i++) {
+            __SetPpiNumber(i, ppiNumber);
+            __SeedPrivateState(i);
+        }
+
+        // The boot CPU (core 0, slot 2) is reset by Initialize. The other
+        // CPUs keep the firmware state until they run InitializeCore.
+        assert(g_arm64GicV3.Initialize(&counts) == OS_EOK && counts.InterruptCount == 128);
+        __CheckPrivateReset(2, ppiNumber);
+        assert(__Sgi32(1, MODEL_ISENABLER + 4) == 0xffffffff);
+        assert(__Sgi32(0, MODEL_ISENABLER + 4) == 0xffffffff);
+        for (i = 1; i < 3; i++) {
+            g_current = i;
+            assert(g_arm64GicV3.InitializeCore() == OS_EOK);
+            __CheckPrivateReset(2 - i, ppiNumber);
+        }
+
+        // Extended PPI IDs have no register set a driver can reach.
+        irq.Line = 1056;
+        assert(g_arm64GicV3.Configure(&irq, 1) == OS_EINVALPARAMS);
+        irq.Line = 1056 + ppiNumber * 32 - 1;
+        assert(g_arm64GicV3.Configure(&irq, 1) == OS_EINVALPARAMS);
+        assert(__Sgi32(0, MODEL_ISENABLER + 4) == 0);
+    }
+
+    // A redistributor without extended PPIs leaves the words after the
+    // classic private register alone.
+    __Reset();
+    __SeedPrivateState(2);
+    assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
+    __CheckPrivateReset(2, 0);
+
+    // Reserved PPInum values stop initialization.
+    for (ppiNumber = 3; ppiNumber <= 31; ppiNumber += 28) {
+        __Reset();
+        __SetPpiNumber(1, ppiNumber);
+        assert(g_arm64GicV3.Initialize(&counts) == OS_ENOTSUPPORTED);
+    }
+}
+
+// The GIC as the Snapdragon X2 Elite laptop reports it: revision 4 in every
+// frame, per-CPU redistributors from GICC entries with VLPI frames and
+// PPInum 1, GICD_TYPER 0xf87f051e (992 classic IDs, all 1024 extended SPIs,
+// no range selector), and the boot CPU at affinity 0.
+static void
+__TestLaptopShape(void)
+{
+    struct Arm64GicInterruptCounts counts;
+    const uint64_t                 affinities[] = {0x0, 0x100, 0x10000};
+    unsigned int                   i;
+
+    __Reset();
+    g_arm64Platform.Gic.RegionCount = 0;
+    __SetRevisions(0x40, 0x40);
+    __GicWrite32((uintptr_t)g_dist, ARM64_GICD_TYPER, 0xf87f051eU);
+    __SeedExtendedState(1024);
+    for (i = 0; i < 3; i++) {
+        g_cores[i].PlatformData.Affinity = affinities[i];
+        g_cores[i].PlatformData.Gic.RedistributorPhysical = 0x80a0000 + i * 0x20000;
+        __GicWrite64((uintptr_t)g_redists[i], GICR_TYPER,
+            (uint64_t)__AffinityValue(affinities[i]) << 32 | GICR_VLPIS | (1ULL << MODEL_PPINUM_SHIFT) | 0xe0);
+        __SeedPrivateState(i);
+    }
+    assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
+    assert(counts.InterruptCount == 992 && counts.ExtendedCount == INTERRUPT_EXTENDED_SPI_MAX_COUNT);
+    __CheckExtendedReset(1024, 0);
+    for (i = 0; i < 3; i++) {
+        g_current = i;
+        if (i) {
+            assert(g_arm64GicV3.InitializeCore() == OS_EOK);
+        }
+        assert(g_cores[i].PlatformData.Gic.Redistributor == (uintptr_t)g_redists[i]);
+        __CheckPrivateReset(i, 1);
     }
 }
 
@@ -307,6 +489,8 @@ main(void)
     assert(g_arm64GicV3.Initialize(&counts) == OS_EINVALPARAMS);
     __TestExtendedSpis();
     __TestGicV4();
-    puts("GICv3 discovery, register sequencing, timeout and affinity, extended SPI and GICv4 tests: PASS");
+    __TestExtendedPpis();
+    __TestLaptopShape();
+    puts("GICv3 discovery, register sequencing, timeout and affinity, extended SPI, GICv4 and extended PPI tests: PASS");
     return 0;
 }

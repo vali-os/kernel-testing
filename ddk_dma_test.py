@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 
@@ -60,18 +61,29 @@ def main():
         if not mutation_check:
             return
 
-        # A refused direct-only map must not be logged as a warning. The
-        # mutant logs every failed map syscall as a warning again.
+        # A refused direct-only map must not be logged as a warning. The first
+        # mutant logs every failed map syscall as a warning again. The context
+        # mutants accept unknown binding flags, lose the flags of the binding,
+        # or report flags for a context that only exists for cleanup.
         mutations = (
-            ("warn on a refused direct-only map",
+            ("warn on a refused direct-only map", "mapping.c",
              "if (flags == DMA_MAP_REQUIRE_DIRECT && (status == OS_ENOENT || status == OS_ENOTSUPPORTED)) {",
              "if (false) {"),
+            ("accept unknown binding flags", "context.c",
+             "if (result == OS_EOK && (flags & ~__DMA_CONTEXT_KNOWN_FLAGS) != 0) {",
+             "if (false) {"),
+            ("drop the binding flags", "context.c",
+             "context->Flags = flags;",
+             "context->Flags = 0;"),
+            ("report flags of a cleanup-only context", "context.c",
+             "if (context->State != DMAContextStateOpen) {",
+             "if (false) {"),
         )
-        original = (ROOT / "librt/libddk/dma/mapping.c").read_text()
         test_source = (ROOT / "testing/ddk_dma_test.c").read_text()
-        include = '#include "../librt/libddk/dma/mapping.c"'
-        assert test_source.count(include) == 1
-        for name, old, new in mutations:
+        for name, filename, old, new in mutations:
+            original = (ROOT / "librt/libddk/dma" / filename).read_text()
+            include = '#include "../librt/libddk/dma/' + filename + '"'
+            assert test_source.count(include) == 1, name
             assert original.count(old) == 1, name
             mutant = output / "dma-mutant.c"
             mutant.write_text(original.replace(old, new).replace(
@@ -85,8 +97,15 @@ def main():
                                     str(mutant_test), str(ROOT / "librt/libos/syscalls.c"),
                                     "-Wl,--gc-sections", "-o", str(mutant_binary)], check=True)
             result = subprocess.run([str(mutant_binary)], env=environment, capture_output=True, timeout=60)
-            if result.returncode == 0:
-                raise AssertionError("Undetected mutation: " + name)
+            # The test's own assert prints "line N: ..." and exits with 1. Some
+            # parts use the C library assert, which aborts. A sanitizer report or
+            # any other crash does not count as a rejection.
+            test_assert = result.returncode == 1 and (
+                result.stdout.startswith(b"line ") or b"\nline " in result.stdout)
+            library_assert = result.returncode == -signal.SIGABRT and b"Assertion" in result.stderr
+            sanitizer_fault = b"AddressSanitizer" in result.stderr or b"runtime error:" in result.stderr
+            if not (test_assert or library_assert) or sanitizer_fault:
+                raise AssertionError("Undetected mutation: " + name + ": " + str(result))
             print("Rejected mutation:", name, flush=True)
 
 

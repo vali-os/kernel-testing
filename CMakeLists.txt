@@ -175,6 +175,8 @@ add_test(NAME sdhci_platform_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdhci_platform_test.py --mutation-check)
 add_test(NAME rpi_firmware_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi_firmware_test.py --mutation-check)
+add_test(NAME pm_owner_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/pm_owner_test.py --mutation-check)
 add_test(NAME ps2_mouse_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_mouse_test.py --mutation-check)
 add_test(NAME ps2_register_test
@@ -420,7 +422,7 @@ add_test(NAME arm64_boot_layout_test
 add_test(NAME arm64_bcm2711_msi_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_bcm2711_msi.py --output ${CMAKE_CURRENT_BINARY_DIR}/bcm2711-msi)
 add_test(NAME arm64_boot_memory_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_boot_memory.py)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_boot_memory.py --mutation-check)
 add_test(NAME arm64_exceptions_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_exceptions.sh)
 add_test(NAME arm64_mip_test
@@ -539,6 +541,8 @@ add_test(NAME uthreads_async_completion_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/uthreads_async_completion_test.py --mutation-check)
 add_test(NAME virtio_dma_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/virtio_dma_test.py --mutation-check)
+add_test(NAME virtio_transport_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/virtio_transport_test.py --mutation-check)
 add_test(NAME x86_boot_resources_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86-boot/test_resources.py)
 

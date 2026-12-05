@@ -42,6 +42,7 @@ static oserr_t __TestPublicationDma(uuid_t device)
 #endif
 #include PCI_DEVICE_SOURCE
 #include "../../services/deviced/bus/pci/config.c"
+#include "../../services/deviced/bus/pci/isolation.c"
 #include "../../services/deviced/bus/pci/dma.c"
 #include "../../services/deviced/bus/pci/msi.c"
 #include "../../services/deviced/bus/pci/msix.c"
@@ -754,6 +755,7 @@ __TestPciProvider(void)
     CHECK(route.AddressLimit == UINT64_MAX && route.CachePolicy == DmDmaCacheCoherent);
     CHECK(route.Map.Count == 1 && route.Map.Ranges[0].PhysicalBase == 0x4000);
     CHECK(route.Map.Ranges[0].DeviceBase == 0x1000 && route.Map.Ranges[0].Length == 0x2000);
+    CHECK(route.RouteKind == DmDmaRouteKindDirect && route.Segment == 0 && route.RequesterId == 0);
     CHECK(firstRegisters.Reads == 0 && firstRegisters.Writes == 0);
     CHECK(DmDevicePrepareDmaForPrincipal(first.DeviceId, 700, &lease) == OS_EOK);
     CHECK(!memcmp(&route, DmDmaLeaseGetDescription(lease), sizeof(route)));
@@ -823,6 +825,169 @@ __TestPciProvider(void)
     CHECK(DmDeviceDestroy(second.DeviceId) == OS_EOK && second.HostBusReferences == 0);
 }
 
+// Configuration space of the functions in the translated route test. Every
+// function and bridge reads the same 4096 bytes, little endian.
+static uint8_t      g_translatedConfig[4096];
+static unsigned int g_translatedReads;
+
+static size_t
+__ReadTranslatedConfig(
+    _In_ PciHost_t* host,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t reg,
+    _In_ size_t width)
+{
+    size_t value = 0;
+    size_t i;
+
+    (void)host; (void)bus; (void)slot; (void)function;
+    CHECK(g_pciLocks == 1);
+    CHECK(reg + width <= sizeof(g_translatedConfig));
+    for (i = 0; i < width; i++) {
+        value |= (size_t)g_translatedConfig[reg + i] << (i * 8);
+    }
+    g_translatedReads++;
+    return value;
+}
+
+static void
+__WriteTranslatedConfig(
+    _In_ PciHost_t* host,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t reg,
+    _In_ size_t value,
+    _In_ size_t width)
+{
+    (void)host; (void)bus; (void)slot; (void)function; (void)reg; (void)value; (void)width;
+    CHECK(0);
+}
+
+static oserr_t
+__TestTranslatedDmaRoute(PciHost_t* host, struct PciDmaDescription* description)
+{
+    (void)host;
+    CHECK(g_pciLocks == 1 && g_registryLocks == 0);
+    memset(description, 0, sizeof(*description));
+    description->RouteKind = DmDmaRouteKindTranslated;
+    description->AddressLimit = 0xFFFFFFFFFFULL;
+    description->CachePolicy = DmDmaCacheCoherent;
+    return OS_EOK;
+}
+
+static unsigned int
+__CountDiagnostics(const char* text)
+{
+    unsigned int count = 0;
+    unsigned int i;
+
+    for (i = 0; i < g_diagnosticCount; i++) {
+        if (strstr(g_diagnostics[i].Text, text) != NULL) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static uuid_t
+__CreateTranslatedFunction(PciDevice_t* device)
+{
+    struct DmDeviceRegistration registration = {
+        .Kind = DmDeviceDescriptionBus,
+        .Bus = { .Operations = &g_pciDeviceBusOperations, .Context = device }
+    };
+    BusDevice_t* description;
+
+    description = calloc(1, sizeof(*description));
+    CHECK(description != NULL);
+    description->Base.Length = sizeof(*description);
+    registration.Description = &description->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &device->DeviceId) == OS_EOK);
+    return device->DeviceId;
+}
+
+/**
+ * A translated route names the function by segment and requester ID, keeps
+ * the root's address limit and has no ranges. Only functions that pass the
+ * bridge and ACS rules get one. The root device is refused without the check.
+ */
+static void
+__TestPciTranslatedRoute(void)
+{
+    static const struct PciHostOperations operations = {
+        .Read = __ReadTranslatedConfig,
+        .Write = __WriteTranslatedConfig,
+        .GetDmaDescription = __TestTranslatedDmaRoute
+    };
+    PciHost_t host = {
+        .Identification = { .HostId = 21, .Segment = 4, .BusEnd = 8 },
+        .Operations = &operations,
+        .IsExtended = 1
+    };
+    PciDevice_t root = { .Host = &host };
+    PciDevice_t bridge = { .Host = &host, .Parent = &root, .Bus = 2, .IsBridge = 1 };
+    PciDevice_t function = { .Host = &host, .Parent = &root, .Bus = 3, .Slot = 5, .Function = 6 };
+    DmDmaDescription_t route;
+    DmDmaDescription_t before;
+
+    // A multifunction device with an ACS capability that reports no bits, so
+    // the function passes the ACS rule.
+    memset(g_translatedConfig, 0, sizeof(g_translatedConfig));
+    g_translatedConfig[0x00] = 0x34;
+    g_translatedConfig[0x01] = 0x12;
+    g_translatedConfig[0x0E] = 0x80;
+    g_translatedConfig[0x100] = PCI_EXTENDED_CAPABILITY_ID_ACS;
+    g_translatedConfig[0x102] = 0x01;
+
+    host.RootDevice = &root;
+    __CreateTranslatedFunction(&root);
+    __CreateTranslatedFunction(&function);
+
+    // Requester ID: bus 3 in bits 15:8, slot 5 in bits 7:3 and function 6 in
+    // bits 2:0.
+    __CaptureDiagnostics();
+    g_translatedReads = 0;
+    memset(&route, 0xa5, sizeof(route));
+    CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_EOK);
+    CHECK(route.DeviceId == function.DeviceId && route.HostId == root.DeviceId);
+    CHECK(route.RouteKind == DmDmaRouteKindTranslated && route.CachePolicy == DmDmaCacheCoherent);
+    CHECK(route.AddressLimit == 0xFFFFFFFFFFULL && route.Map.Count == 0);
+    CHECK(route.Segment == 4 && route.RequesterId == 0x032E);
+    CHECK(g_translatedReads != 0 && g_diagnosticCount == 0);
+
+    // ACS reports source validation but it is off, so the function is refused
+    // with one warning from the isolation check.
+    g_translatedConfig[0x104] = PCI_ACS_SOURCE_VALIDATION;
+    __CaptureDiagnostics();
+    before = route;
+    CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_ENOTSUPPORTED);
+    CHECK(!memcmp(&route, &before, sizeof(route)));
+    CHECK(__CountDiagnostics("PciDeviceCheckIsolation") == 1);
+    g_translatedConfig[0x104] = 0;
+
+    // A conventional PCI bridge above the function may replace its requester
+    // ID, so the bridge rule refuses it before ACS is read.
+    function.Parent = &bridge;
+    __CaptureDiagnostics();
+    CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_ENOTSUPPORTED);
+    CHECK(__CountDiagnostics("may replace its requester ID") == 1);
+    function.Parent = &root;
+
+    // The root device does no DMA. It is refused without the isolation check,
+    // so it reads no configuration space and logs no isolation warning.
+    __CaptureDiagnostics();
+    g_translatedReads = 0;
+    CHECK(DmDeviceDescribeDma(root.DeviceId, &route) == OS_ENOTSUPPORTED);
+    CHECK(g_translatedReads == 0 && __CountDiagnostics("PciDeviceCheckIsolation") == 0);
+    g_captureDiagnostics = 0;
+
+    CHECK(DmDeviceDestroy(function.DeviceId) == OS_EOK);
+    CHECK(DmDeviceDestroy(root.DeviceId) == OS_EOK);
+}
+
 #include "publication_test.inc"
 // The shared RP1 fixture's older fail-on-log stub is not used by this harness.
 #define OSSysLogWrite __UnusedRp1SystemDebug
@@ -859,6 +1024,7 @@ main(void)
     __TestRegistrationFailures();
     __TestDescriptionsWithoutProviders();
     __TestPciProvider();
+    __TestPciTranslatedRoute();
     __TestPublicationFailures();
     __TestPublicationCopies();
     __TestPublicationLifecycle();
@@ -869,7 +1035,7 @@ main(void)
     __TestRp1ResourcePath();
     CHECK(g_devices.count == 0 && g_registryLocks == 0 && g_pciLocks == 0);
     CHECK(g_rp1LockDepth == 0);
-    puts("Device providers: dispatch, ownership, removal during requests, description kinds and PCI access passed");
+    puts("Device providers: dispatch, ownership, removal during requests, description kinds, PCI access and translated PCI routes passed");
     return 0;
 }
 
@@ -957,6 +1123,13 @@ oserr_t DMAAttachmentRegister(uuid_t manager, const OSDmaAttachmentParameters_t*
 { (void)manager; (void)parameters; (void)output; CHECK(0); return OS_EUNKNOWN; }
 oserr_t DMAAttachmentRemove(uuid_t manager, const OSDmaAttachmentId_t* id)
 { (void)manager; (void)id; CHECK(0); return OS_EUNKNOWN; }
+oserr_t DMADomainCreate(uuid_t manager, const OSDmaDomainParameters_t* parameters, OSDmaDomainId_t* domainOut)
+{ (void)manager; (void)parameters; (void)domainOut; CHECK(0); return OS_EUNKNOWN; }
+oserr_t DMADomainDestroy(uuid_t manager, const OSDmaDomainId_t* domain)
+{ (void)manager; (void)domain; CHECK(0); return OS_EUNKNOWN; }
+oserr_t DMAAttachmentRegisterTranslated(uuid_t manager, const OSDmaTranslatedAttachmentParameters_t* parameters,
+                                        OSDmaAttachmentId_t* attachmentOut)
+{ (void)manager; (void)parameters; (void)attachmentOut; CHECK(0); return OS_EUNKNOWN; }
 
 oserr_t DmDmaDrainEventsLocked(void)
 { CHECK(g_dmDmaState.Devices == NULL); return OS_EOK; }

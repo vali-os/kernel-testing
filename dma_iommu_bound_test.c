@@ -1983,7 +1983,7 @@ main(void)
     __TestCheckedSpaceLifetime();
     __TestDomainRegistration(&service);
     __TestDomainCalls(&service);
-    __TestDomainSystemCalls(&service);
+    __TestDomainSystemCalls(&service, &driver);
     __TestClosedManagerDomainLifetime(&service);
     __TestDomainMembership(&service, &driver, &otherDriver);
     __TestSharedDomainAddresses(&service, &driver);

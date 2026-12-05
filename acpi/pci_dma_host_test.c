@@ -37,12 +37,13 @@
 static oserr_t g_status;
 static struct PciAddressWindow g_window = {.Space = PciAddressMemory32, .Length = 4096};
 static unsigned g_queries;
+static const char* g_lastLog;
 
 void
 OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
     (void)level;
-    (void)format;
+    g_lastLog = format;
 }
 
 const struct PciHostIdentification*
@@ -141,6 +142,7 @@ main(void)
         memset(&result, 0xa5, sizeof(result));
         assert(PciHostGetAcpiDma(&host, &result) == OS_EOK);
         assert(result.Map.Count == 1 && result.CachePolicy == DmDmaCacheCoherent);
+        assert(result.RouteKind == DmDmaRouteKindDirect && result.AddressLimit == 0);
         assert(result.Host.HostId == 0);
         assert(result.Map.Ranges[0].DeviceBase == 0 && result.Map.Ranges[0].PhysicalBase == 0);
         assert(result.Map.Ranges[0].Length == (limits[i] == UINT64_MAX ? UINT64_MAX : limits[i] + 1));
@@ -159,10 +161,34 @@ main(void)
     host.AcpiDmaStatus = UINT32_MAX;
     __Failure(&host, OS_EINVALPARAMS);
     host.AcpiDmaStatus = OS_EOK;
-    host.AcpiDma.Flags = ACPI_PCI_DMA_DIRECT | 2;
+    host.AcpiDma.Flags = ACPI_PCI_DMA_DIRECT | 4;
     __Failure(&host, OS_EINVALPARAMS);
+    host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED | 4;
+    __Failure(&host, OS_EINVALPARAMS);
+    host.AcpiDma.Flags = ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED;
+    __Failure(&host, OS_EINVALPARAMS);
+    assert(strstr(g_lastLog, "unknown DMA flags") != NULL);
+    // A translated root has no ranges. The kernel picks the device addresses
+    // inside each domain, so only the root's address limit is reported.
+    host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    for (size_t i = 0; i < SIZEOF_ARRAY(limits); i++) {
+        host.AcpiDma.AddressLimit = limits[i];
+        memset(&result, 0xa5, sizeof(result));
+        assert(PciHostGetAcpiDma(&host, &result) == OS_EOK);
+        assert(result.RouteKind == DmDmaRouteKindTranslated && result.AddressLimit == limits[i]);
+        assert(result.Map.Count == 0 && result.CachePolicy == DmDmaCacheCoherent);
+        assert(result.Host.HostId == 0);
+    }
+    // The kernel builds every domain coherent, so a non-coherent translated
+    // root gives no DMA.
+    host.AcpiDma.CachePolicy = SHMDeviceCacheNonCoherent;
+    __Failure(&host, OS_ENOTSUPPORTED);
+    assert(strstr(g_lastLog, "unsupported cache policy") != NULL);
+    host.AcpiDma.CachePolicy = SHMDeviceCacheCoherent;
+    host.AcpiDma.AddressLimit = 0xffffffff;
     host.AcpiDma.Flags = 0;
     __Failure(&host, OS_ENOTSUPPORTED);
+    assert(strstr(g_lastLog, "has no DMA policy") != NULL);
     host.AcpiDma.Flags = ACPI_PCI_DMA_DIRECT;
     host.AcpiDma.CachePolicy = SHMDeviceCacheNonCoherent;
     __Failure(&host, OS_ENOTSUPPORTED);
