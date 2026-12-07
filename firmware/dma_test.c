@@ -167,9 +167,12 @@ __Decode(void)
     __StoreCells(bytes, simple, 4);
     CHECK(__DecodeBus(&bus, FdtDmaAddressSimple, FdtDmaAddressSimple, &result) == OS_EOK);
     CHECK(result.ChildLimit == UINT32_MAX && result.Windows[0].ParentBase == 0x200002000ULL);
+    // A window that starts at the last one-cell address may run past 4 GiB.
+    // The child cells limit only where it starts.
     simple[0] = UINT32_MAX;
     __StoreCells(bytes, simple, 4);
-    __DecodeFailure(&bus, FdtDmaAddressSimple, FdtDmaAddressSimple, OS_EINVALPARAMS);
+    CHECK(__DecodeBus(&bus, FdtDmaAddressSimple, FdtDmaAddressSimple, &result) == OS_EOK);
+    CHECK(result.Windows[0].ChildBase == UINT32_MAX && result.Windows[0].Length == 0x100);
     simple[3] = 1;
     __StoreCells(bytes, simple, 4);
     CHECK(__DecodeBus(&bus, FdtDmaAddressSimple, FdtDmaAddressSimple, &result) == OS_EOK);
@@ -275,6 +278,11 @@ __DecodeFaultDetail(void)
     FdtDmaBusWindows_t result;
     FdtDmaProperty_t   property;
     FdtDmaFault_t      fault = { FdtDmaFaultNone };
+    FdtDmaMap_t        parent = {
+        .Count = 1,
+        .Ranges = { { .DeviceBase = 0, .PhysicalBase = 0x1000, .Length = 0x1000 } }
+    };
+    FdtDmaMap_t        map;
 
     __StoreCells(bytes, windows, 6);
     __DecodeFailure(&bus, FdtDmaAddressSimple, FdtDmaAddressSimple, OS_EINVALPARAMS);
@@ -299,16 +307,108 @@ __DecodeFaultDetail(void)
     CHECK(FdtDmaDecode(&property, &result, NULL) == OS_EINVALPARAMS);
     CHECK(fault.Kind == FdtDmaFaultNone);
 
-    // Parent overflow and child overflow must report different extents.
+    // A window that runs past the end of the parent address space is
+    // rejected as a parent extent.
     property.Length = 16;
     property.ParentCells = 2;
     __StoreCells(bytes, (uint32_t[]) { 0, UINT32_MAX, UINT32_MAX, 2 }, 4);
     CHECK(FdtDmaDecode(&property, &result, &fault) == OS_EINVALPARAMS);
     CHECK(fault.Kind == FdtDmaFaultParentExtent && fault.Window == 0);
-    __StoreCells(bytes, (uint32_t[]) { UINT32_MAX, 0, 0, 2 }, 4);
-    CHECK(FdtDmaDecode(&property, &result, &fault) == OS_EINVALPARAMS);
-    CHECK(fault.Kind == FdtDmaFaultChildExtent && fault.Window == 0);
 
+    // A window on a one-cell bus may end above 4 GiB. Only its start must
+    // fit the child cells, as in Linux. Here it starts at the last one-cell
+    // address and covers two bytes.
+    __StoreCells(bytes, (uint32_t[]) { UINT32_MAX, 0, 0, 2 }, 4);
+    fault.Kind = FdtDmaFaultNone;
+    CHECK(FdtDmaDecode(&property, &result, &fault) == OS_EOK);
+    CHECK(fault.Kind == FdtDmaFaultNone);
+    CHECK(result.State == FdtDmaPropertyWindows && result.Count == 1 && result.ChildLimit == UINT32_MAX);
+    CHECK(result.Windows[0].ChildBase == UINT32_MAX && result.Windows[0].ParentBase == 0 &&
+          result.Windows[0].Length == 2);
+
+    // The composed range keeps the start of the window and takes the
+    // physical address of the parent range.
+    CHECK(FdtDmaCompose(&result, &parent, &map) == OS_EOK);
+    CHECK(map.Count == 1 && map.Ranges[0].DeviceBase == UINT32_MAX &&
+          map.Ranges[0].PhysicalBase == 0x1000 && map.Ranges[0].Length == 2);
+}
+
+// The child cells of a bus limit only where a window starts. The Raspberry Pi
+// 4 firmware writes "dma-ranges = <0x0  0x0 0x0  0x4 0x0>" on /v3dbus, which
+// has one address cell under a root with two address and two size cells: a
+// 16 GiB window from 0 to 0. Linux accepts it, and so must the decoder.
+static void
+__OneCellWindows(void)
+{
+    uint8_t            bytes[5 * 4];
+    FdtDmaProperty_t   property;
+    FdtDmaBusWindows_t windows;
+    FdtDmaBusWindows_t handBuilt;
+    FdtDmaFault_t      fault = { .Kind = FdtDmaFaultNone };
+    FdtDmaMap_t        map;
+
+    // RAM of a Raspberry Pi 4 with 8 GiB, as the root passes it 1:1: the
+    // first range ends where the GPU memory starts, and the last range lies
+    // above 4 GiB.
+    FdtDmaMap_t ram = {
+        .Count = 3,
+        .Ranges = {
+            { .DeviceBase = 0x0, .PhysicalBase = 0x0, .Length = 0x3b400000 },
+            { .DeviceBase = 0x40000000, .PhysicalBase = 0x40000000, .Length = 0xbc000000 },
+            { .DeviceBase = 0x100000000ULL, .PhysicalBase = 0x100000000ULL, .Length = 0x100000000ULL }
+        }
+    };
+
+    __StoreCells(bytes, (uint32_t[]) { 0x0, 0x0, 0x0, 0x4, 0x0 }, 5);
+    property = (FdtDmaProperty_t) {
+        .Bytes = bytes,
+        .Length = sizeof(bytes),
+        .ChildCells = 1,
+        .ParentCells = 2,
+        .SizeCells = 2,
+        .ChildFormat = FdtDmaAddressSimple,
+        .ParentFormat = FdtDmaAddressSimple
+    };
+    CHECK(FdtDmaDecode(&property, &windows, &fault) == OS_EOK);
+    CHECK(fault.Kind == FdtDmaFaultNone);
+    CHECK(windows.State == FdtDmaPropertyWindows && windows.Count == 1 && windows.ChildLimit == UINT32_MAX);
+    CHECK(windows.Windows[0].ChildBase == 0 && windows.Windows[0].ParentBase == 0 &&
+          windows.Windows[0].Length == 0x400000000ULL);
+
+    // Every RAM range passes through unchanged, the one above 4 GiB too.
+    CHECK(FdtDmaCompose(&windows, &ram, &map) == OS_EOK);
+    CHECK(map.Count == 3);
+    CHECK(map.Ranges[0].DeviceBase == 0x0 && map.Ranges[0].PhysicalBase == 0x0 &&
+          map.Ranges[0].Length == 0x3b400000);
+    CHECK(map.Ranges[1].DeviceBase == 0x40000000 && map.Ranges[1].PhysicalBase == 0x40000000 &&
+          map.Ranges[1].Length == 0xbc000000);
+    CHECK(map.Ranges[2].DeviceBase == 0x100000000ULL && map.Ranges[2].PhysicalBase == 0x100000000ULL &&
+          map.Ranges[2].Length == 0x100000000ULL);
+
+    // A hand-built window that starts above what one cell can hold is still
+    // refused. The composer has no fault output, so only its status shows it.
+    handBuilt = (FdtDmaBusWindows_t) {
+        .State = FdtDmaPropertyWindows,
+        .ChildLimit = UINT32_MAX,
+        .Count = 1,
+        .Windows = { { .ChildBase = 0x100000000ULL, .ParentBase = 0x0, .Length = 0x1000 } }
+    };
+    __ComposeFailure(&handBuilt, &ram, OS_EINVALPARAMS);
+    handBuilt.Windows[0].ChildBase = UINT32_MAX;
+    CHECK(FdtDmaCompose(&handBuilt, &ram, &map) == OS_EOK);
+
+    // A two-cell window whose last byte does not fit in 64 bits is refused
+    // as a child extent.
+    __StoreCells(bytes, (uint32_t[]) { UINT32_MAX, 0xfffff000, 0x0, 0x0, 0x2000 }, 5);
+    property.Length = 5 * 4;
+    property.ChildCells = 2;
+    property.ParentCells = 2;
+    property.SizeCells = 1;
+    CHECK(FdtDmaDecode(&property, &windows, &fault) == OS_EINVALPARAMS);
+    CHECK(fault.Kind == FdtDmaFaultChildExtent && fault.Window == 0);
+    handBuilt.ChildLimit = UINT64_MAX;
+    handBuilt.Windows[0] = (FdtDmaWindow_t) { .ChildBase = 0xfffffffffffff000ULL, .ParentBase = 0x0, .Length = 0x2000 };
+    __ComposeFailure(&handBuilt, &ram, OS_EINVALPARAMS);
 }
 
 static void
@@ -535,6 +635,7 @@ main(void)
 {
     __Decode();
     __DecodeFaultDetail();
+    __OneCellWindows();
     __Compose();
     __NodeIsDirect();
     __BusIsDirect();

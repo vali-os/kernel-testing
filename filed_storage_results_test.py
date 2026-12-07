@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-storage-results-') as direct
         ok_result = '    __SendRegisterResult(message, driverId, deviceId, OS_EOK);\n'
         stat_query = '    oserr = VFSStorageQueryDeviceStats(storage);\n'
         unregister_tail = ('    __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n'
-                           '    __StorageDestroy(fsStorage, destroyFlags);\n')
+                           '    (void)__StorageDestroy(fsStorage, destroyFlags);\n')
         for edits, reason in (
             ((('        if (storage->Protocol.Storage.Device.DriverID == driverId &&\n',
                '        if (true &&\n'),),
@@ -59,14 +59,23 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-storage-results-') as direct
              'no result when the storage cannot be created'),
             ((('        __SendUnregisterResult(message, driverId, deviceId, OS_ENOENT);\n', ''),),
              'no result for an unknown disk'),
-            ((('        __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n', ''),),
+            ((('              driverId, deviceId);\n        __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n',
+               '              driverId, deviceId);\n'),),
              'no result for a deferred unregister'),
-            (((unregister_tail, '    __StorageDestroy(fsStorage, destroyFlags);\n'
+            (((unregister_tail, '    (void)__StorageDestroy(fsStorage, destroyFlags);\n'
                                 '    __SendUnregisterResult(message, driverId, deviceId, OS_EOK);\n'),),
              'unregister result sent after the unmount'),
             ((('        default:\n            return OS_EINVALPARAMS;',
                '        default:\n            *flags = 0;\n            return OS_EOK;'),),
              'an unknown unregister reason is accepted'),
+            ((('    if (VFSShutdownGetState() != VFSShutdownNone) {\n        usched_mtx_unlock(&g_diskLock);\n'
+               '        VFSShutdownLogRefusal(VFSShutdownRefusedDisk);',
+               '    if (false) {\n        usched_mtx_unlock(&g_diskLock);\n'
+               '        VFSShutdownLogRefusal(VFSShutdownRefusedDisk);'),),
+             'a disk is accepted after the shutdown'),
+            ((('        if (VFSShutdownGetState() != VFSShutdownNone) {\n            TRACE(',
+               '        if (true) {\n            TRACE('),),
+             'an unknown disk gets OS_EOK before any shutdown'),
         ):
             text = source.read_text()
             for before, after in edits:

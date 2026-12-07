@@ -152,6 +152,12 @@ for name, cpu, virtualization in cases:
     if ('SPCR PL011 console at' not in text or f'ARM64 ACPI platform: {a.cpus} CPUs, GIC interface v{interface}' not in text
             or any(f'CpuCoreStart {i} is online' not in text for i in range(1, a.cpus))):
         raise RuntimeError(f'{name}: console checkpoint missing in {serial}')
+    # QEMU virt has one ITS with gic-version=3, which must end ready. A GICv2
+    # has none, so no ITS line may appear at all.
+    if a.gic_version == 3 and 'GICv3 ITS on: id=0 base=8080000 ' not in text:
+        raise RuntimeError(f'{name}: the ITS is not ready in {serial}')
+    if a.gic_version == 2 and 'GICv3 ITS' in text:
+        raise RuntimeError(f'{name}: an ITS line appears with a GICv2 in {serial}')
     if a.gic_selftest and 'GIC SELFTEST PASS' not in text:
         raise RuntimeError(f'{name}: native GIC self-test did not finish: {serial}')
     print(f'{name}: real kernel ACPI/timer/{a.cpus}-CPU/GICv{a.gic_version} checkpoint PASS ({debugger})', flush=True)

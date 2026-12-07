@@ -25,8 +25,8 @@ MUTATIONS = (
      '        request->BufferOffset + (size_t)request->SectorsDone * sectorSize,',
      '        request->BufferOffset,'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a failed piece copies its bytes back',
-     '        status == OS_EOK ? (size_t)slot->PieceSectors * sectorSize : 0);',
-     '        (size_t)slot->PieceSectors * sectorSize);'),
+     '        status == OS_EOK ? (size_t)slot->PieceSectors * sectorSize : 0\n    );',
+     '        (size_t)slot->PieceSectors * sectorSize\n    );'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a failed piece counts its sectors as done',
      '    if (status == OS_EOK) {\n        request->SectorsDone += slot->PieceSectors;',
      '    if (true) {\n        request->SectorsDone += slot->PieceSectors;'),
@@ -57,8 +57,9 @@ MUTATIONS = (
      '        if (slot == NULL || slot->State != NvmeSlotBusy || slot->CommandId != completion.CommandId) {',
      '        if (slot == NULL) {'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'the completion doorbell is not written',
-     '    oserr = DeviceIoWrite(&controller->Registers, controller->IoQueue.CompletionDoorbell,\n'
-     '        controller->IoQueue.CompletionHead, sizeof(uint32_t));',
+     '    oserr = DeviceIoWrite(\n        &controller->Registers,\n'
+     '        controller->IoQueue.CompletionDoorbell,\n        controller->IoQueue.CompletionHead,\n'
+     '        sizeof(uint32_t)\n    );',
      '    oserr = OS_EOK;'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'the teardown leaves requests unanswered',
      '            __SetStatus(slot->Request, result);\n            __FinishRequest(controller, slot);',
@@ -82,8 +83,8 @@ MUTATIONS = (
      '    command.Opcode = request->Kind == NvmeRequestKindWrite ? NVME_IO_WRITE : NVME_IO_READ;',
      '    command.Opcode = NVME_IO_READ;'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a write ends its pieces with no completed bytes',
-     '        status == OS_EOK ? (size_t)slot->PieceSectors * sectorSize : 0);',
-     '        status == OS_EOK && request->Kind != NvmeRequestKindWrite ? (size_t)slot->PieceSectors * sectorSize : 0);'),
+     '        status == OS_EOK ? (size_t)slot->PieceSectors * sectorSize : 0\n    );',
+     '        status == OS_EOK && request->Kind != NvmeRequestKindWrite ? (size_t)slot->PieceSectors * sectorSize : 0\n    );'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a flush is sent without a volatile write cache',
      '    if (!(controller->Identity.VolatileWriteCache & NVME_VWC_PRESENT)) {', '    if (false) {'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a flush with a volatile write cache is answered at once',
@@ -98,9 +99,10 @@ MUTATIONS = (
      '    status = NvmeRequestStatusToError(completionStatus);\n    if (status != OS_EOK) {\n        ERROR("NVMe %u: flush',
      '    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR("NVMe %u: flush'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a flush takes a slot that is not free',
-     '    slot = __FindFreeSlot(controller);\n    if (slot == NULL) {\n        return OS_EBUSY;\n    }\n    request = calloc',
-     '    slot = __FindFreeSlot(controller);\n    if (slot == NULL) {\n        slot = &controller->Slots[0];\n    }\n'
-     '    request = calloc'),
+     '    // flight are not waited for.\n'
+     '    slot = __FindFreeSlot(controller);\n    if (slot == NULL) {\n        return OS_EBUSY;\n    }\n',
+     '    // flight are not waited for.\n'
+     '    slot = __FindFreeSlot(controller);\n    if (slot == NULL) {\n        slot = &controller->Slots[0];\n    }\n'),
     ('request.c', 'NVME_REQUEST_SOURCE', 'a flush that could not be submitted keeps its slot',
      '        slot->Request = NULL;\n        slot->State = NvmeSlotFree;\n        return oserr;',
      '        slot->Request = NULL;\n        return oserr;'),

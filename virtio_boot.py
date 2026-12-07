@@ -119,6 +119,521 @@ def exercise_ps2_input(qmp, serial):
     return results
 
 
+# The cases of --iommu smmuv3. Each one runs an SMMUv3 VM with the same image:
+# translated: the disk has ACCESS_PLATFORM and mounts /data through
+#     translated DMA.
+# unsupported-unit: the same VM, but the SMMUv3 only has stage 1. The kernel
+#     needs stage 2, so it leaves the unit as firmware set it up and refuses
+#     DMA for the PCI root. Real units that the kernel leaves alone (MMU-500,
+#     units with firmware reserved memory) take the same path.
+# no-access-platform: the disk does not offer ACCESS_PLATFORM, and the virtio
+#     driver refuses it.
+# root-port: the disk sits behind a PCIe root port, and deviced enables ACS
+#     on the port.
+SMMU_CASES = ('translated', 'unsupported-unit', 'no-access-platform', 'root-port')
+
+# QEMU trace events that SMMU runs add. Other QEMU targets do not have the
+# smmuv3 events.
+SMMU_TRACE_EVENTS = ['smmuv3_translate_success', 'smmuv3_translate_abort', 'smmuv3_translate_bypass',
+                     'smmuv3_translate_disable', 'smmuv3_cmdq_cfgi_ste', 'smmuv3_cmdq_cfgi_ste_range',
+                     'smmuv3_cmdq_consume_error', 'smmuv3_write_gerror', 'smmuv3_propagate_event',
+                     'smmuv3_unhandled_cmd', 'pci_cfg_write', 'virtio_set_status']
+
+# SMMU trace events that must never appear in a run with a started unit.
+# propagate_event is an event record and write_gerror a global error.
+SMMU_ERROR_EVENTS = ('smmuv3_translate_abort', 'smmuv3_translate_bypass', 'smmuv3_cmdq_consume_error',
+                     'smmuv3_write_gerror', 'smmuv3_propagate_event', 'smmuv3_unhandled_cmd')
+
+# Serial log lines of a started SMMU unit and of the IOMMU fault worker
+# (kernel/arch/aarch64/smmu/units.c and iommu.c).
+SMMU_UNIT_STARTED = re.compile(r'ArmSMMUUnitsStart: SMMU at [0-9a-f]+ started')
+SMMU_FAULT_WORKER = 'the IOMMU fault worker polls the started SMMU units'
+
+# Serial log lines of a unit that the kernel does not start, because it has
+# no stage 2 (__CheckHardwareSupport in kernel/arch/aarch64/smmu/v3/unit.c and
+# __ProbeUnit in kernel/arch/aarch64/smmu/units.c). The second line names the
+# reason, and a failed probe gives the status of SMMUv3UnitCreate.
+SMMU_UNIT_NO_STAGE2 = re.compile(r'__CheckHardwareSupport: stage-2, AArch64 tables and coherent table walks '
+                                 r'are required at [0-9a-f]+')
+SMMU_UNIT_LEFT_ALONE = re.compile(r'__ProbeUnit: SMMU at [0-9a-f]+ is left as firmware set it up: '
+                                  r'probing failed \(\d+\)')
+
+# Prefixes of the log lines from the fault paths of the fault worker
+# (kernel/memory/dma/iommu-faults.c), from DMAManagerReportFault
+# (kernel/memory/dma/domain.c) and from the SMMU poll code. A healthy boot
+# has none of them.
+SMMU_FAULT_PATHS = ('__CountNoRoute:', '__DropRecord:', '__ReportRecord:', '__HandleUnitFailure:',
+                    '__PollUnit:', '__FaultWorker:', 'DMAIOMMUFaultWorkerStart:', 'DMAManagerReportFault:',
+                    'ArmSMMUUnitsPoll:', 'SMMUv3UnitPoll:', 'SMMUv3FaultDrain:', 'SMMUv3FaultCheck:')
+
+# The lines the kernel logs for each created DMA domain (__LogCreatedDomain
+# in kernel/api/dma_domain.c): one for the domain, then one for each
+# requester and one for each device. Each line names the domain ID.
+DOMAIN_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) of manager (\d+) on IOMMU unit (\w+): '
+                         r'device addresses 0x([0-9a-f]+)-0x([0-9a-f]+), limit 0x([0-9a-f]+), '
+                         r'requesters (\d+), devices (\d+)')
+DOMAIN_REQUESTER_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) requester (\d+):([0-9a-f]{4}) '
+                                   r'has hardware ID 0x([0-9a-f]+)')
+DOMAIN_DEVICE_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) serves device (\d+)')
+
+# The virtio driver's refusal of a disk without ACCESS_PLATFORM behind a
+# translating IOMMU (modules/virtio/common/pci.c).
+VIRTIO_ACCESS_PLATFORM_REFUSAL = ('refusing the device. Its DMA is translated, but it does not offer '
+                                  'ACCESS_PLATFORM')
+
+# PCI configuration registers and bits that the SMMU cases check.
+PCI_COMMAND_REGISTER = 0x4
+PCI_COMMAND_BUS_MASTER = 0x4
+PCI_EXTENDED_CAPABILITIES = 0x100
+PCI_EXTENDED_CAPABILITY_ACS = 0xD
+PCI_ACS_CONTROL = 6
+# The ACS controls deviced enables: source validation, request redirect,
+# completion redirect and upstream forwarding.
+PCI_ACS_ENABLED_BY_DEVICED = 0x1D
+
+# Virtio device status bits (virtio 1.x, section 2.1).
+VIRTIO_STATUS_DRIVER_OK = 0x4
+VIRTIO_STATUS_FAILED = 0x80
+
+
+def parse_domain_lines(text):
+    """Collect the kernel's lines for each created domain.
+
+    Returns the domains in log order and a list of problems: a domain logged
+    twice, a requester or device line without its domain line, a count that
+    does not match the lines, or a hardware ID that two domains use.
+    """
+    domains = {}
+    problems = []
+    for match in DOMAIN_LINE.finditer(text):
+        domain = int(match[1])
+        if domain in domains:
+            problems.append(f'domain {domain} is logged twice')
+            continue
+        domains[domain] = {'domain': domain, 'manager': int(match[2]), 'unit': match[3],
+                           'first_address': int(match[4], 16), 'last_address': int(match[5], 16),
+                           'limit': int(match[6], 16), 'requester_count': int(match[7]),
+                           'device_count': int(match[8]), 'requesters': [], 'devices': []}
+    for match in DOMAIN_REQUESTER_LINE.finditer(text):
+        domain = domains.get(int(match[1]))
+        if domain is None:
+            problems.append(f'requester line without a domain line: {match[0]}')
+            continue
+        domain['requesters'].append({'segment': int(match[2]), 'requester': int(match[3], 16),
+                                     'hardware_id': int(match[4], 16)})
+    for match in DOMAIN_DEVICE_LINE.finditer(text):
+        domain = domains.get(int(match[1]))
+        if domain is None:
+            problems.append(f'device line without a domain line: {match[0]}')
+            continue
+        domain['devices'].append(int(match[2]))
+    users = {}
+    for domain in domains.values():
+        if len(domain['requesters']) != domain['requester_count']:
+            problems.append(f"domain {domain['domain']} names {domain['requester_count']} requesters "
+                            f"but has {len(domain['requesters'])} requester lines")
+        if len(domain['devices']) != domain['device_count']:
+            problems.append(f"domain {domain['domain']} names {domain['device_count']} devices "
+                            f"but has {len(domain['devices'])} device lines")
+        for requester in domain['requesters']:
+            hardware_id = requester['hardware_id']
+            if hardware_id in users and users[hardware_id] != domain['domain']:
+                problems.append(f'hardware ID {hardware_id:#x} is in domain {users[hardware_id]} '
+                                f"and in domain {domain['domain']}")
+            users[hardware_id] = domain['domain']
+    return list(domains.values()), problems
+
+
+def read_trace_events(trace):
+    """Split the QEMU trace into (event, arguments) pairs in trace order."""
+    events = []
+    for line in trace.splitlines():
+        match = re.search(r'\b((?:smmuv3|pci_cfg|virtio_set|virtio_blk)_[a-z_]+) (.*)$', line)
+        if match is not None:
+            events.append((match[1], match[2]))
+    return events
+
+
+def check_smmu_translations(events, domains):
+    """Check the SMMU's translations against the kernel's domain lines.
+
+    Every successful translation must be at stage 2, give a translated
+    address that differs from the device address, come from a hardware ID
+    that a domain names, and use a device address inside that domain's
+    range. Every hardware ID of a domain needs a stream table entry update of
+    its own. An update for a range of streams does not count: the kernel sends
+    one for all streams (0 to 0xffffffff) when it starts the unit, before any
+    domain exists. Aborts, bypasses, event records and errors are failures at
+    any time. Translations with the unit disabled come from firmware before
+    the kernel starts the unit, and only fail after the first successful
+    translation.
+    """
+    problems = []
+    # Each kind of bad translation is counted, with the first one as example.
+    bad_translations = {}
+    counts = {}
+    translated = {}
+    configured = set()
+    configured_ranges = []
+    disabled_before = disabled_after = 0
+    ranges = {requester['hardware_id']: (domain['first_address'], domain['last_address'])
+              for domain in domains for requester in domain['requesters']}
+    for event, arguments in events:
+        if not event.startswith('smmuv3_'):
+            continue
+        counts[event] = counts.get(event, 0) + 1
+        if event == 'smmuv3_translate_success':
+            match = re.search(r'sid=0x([0-9a-f]+) iova=0x([0-9a-f]+) translated=0x([0-9a-f]+) '
+                              r'perm=0x[0-9a-f]+ stage=(\d+)', arguments)
+            if match is None:
+                problems.append(f'unreadable translation: {arguments}')
+                continue
+            stream, address, target, stage = (int(match[1], 16), int(match[2], 16),
+                                              int(match[3], 16), int(match[4]))
+            translated[stream] = translated.get(stream, 0) + 1
+            kinds = []
+            if stage != 2:
+                kinds.append('translations not at stage 2')
+            if address == target:
+                kinds.append('translations with the device address equal to the translated address')
+            if stream not in ranges:
+                kinds.append('translations for a stream that no domain names')
+            elif not ranges[stream][0] <= address <= ranges[stream][1]:
+                kinds.append('translations outside the device address range of their domain')
+            for kind in kinds:
+                bad_translations.setdefault(kind, [0, arguments])[0] += 1
+        elif event == 'smmuv3_translate_disable':
+            if translated:
+                disabled_after += 1
+            else:
+                disabled_before += 1
+        elif event == 'smmuv3_cmdq_cfgi_ste':
+            match = re.search(r'0x([0-9a-f]+)', arguments)
+            if match is None:
+                problems.append(f'unreadable stream table entry update: {arguments}')
+                continue
+            configured.add(int(match[1], 16))
+        elif event == 'smmuv3_cmdq_cfgi_ste_range':
+            # A range is kept as its two ends. Listing every stream of the
+            # range 0 to 0xffffffff would need more memory than the host has.
+            match = re.search(r'start=0x([0-9a-f]+) - end=0x([0-9a-f]+)', arguments)
+            if match is None:
+                problems.append(f'unreadable stream table range update: {arguments}')
+                continue
+            configured_ranges.append((int(match[1], 16), int(match[2], 16)))
+    if not translated:
+        problems.append('no successful SMMU translation')
+    for kind, (count, example) in bad_translations.items():
+        problems.append(f'{count} {kind}, first: {example}')
+    if disabled_after:
+        problems.append(f'{disabled_after} translations with the unit disabled after the first translation')
+    for event in SMMU_ERROR_EVENTS:
+        if counts.get(event):
+            problems.append(f'{counts[event]} {event} entries')
+    for hardware_id in ranges:
+        if hardware_id not in configured:
+            problems.append(f'hardware ID {hardware_id:#x} has no stream table entry update of its own')
+    return {'event_counts': counts,
+            'translations_by_stream': {f'{stream:#x}': count for stream, count in sorted(translated.items())},
+            'stream_table_updates': [f'{stream:#x}' for stream in sorted(configured)],
+            'stream_table_range_updates': [f'{first:#x}-{last:#x}' for first, last in configured_ranges],
+            'disabled_before_first_translation': disabled_before,
+            'problems': problems}
+
+
+def check_bus_mastering_refusal(events):
+    """Check that a refused disk never used DMA after deviced cleared its bus mastering.
+
+    deviced clears bus mastering before the kernel connects any stream, so its
+    write is the last one on the disk's command register that turns bus
+    mastering off before the first stream table entry update for a single
+    stream. The update for all streams at unit start comes earlier and does
+    not count. The firmware's own block I/O comes before that write. After
+    it, bus mastering must stay off and no block request may complete. The
+    virtio status must reach FAILED and never DRIVER_OK.
+    """
+    problems = []
+    cleared_at = None
+    previous = None
+    for index, (event, arguments) in enumerate(events):
+        if event == 'smmuv3_cmdq_cfgi_ste':
+            break
+        match = re.match(r'virtio-blk-pci [0-9a-f:.]+ @0x([0-9a-f]+) <- 0x([0-9a-f]+)$', arguments)
+        if event != 'pci_cfg_write' or match is None or int(match[1], 16) != PCI_COMMAND_REGISTER:
+            continue
+        value = int(match[2], 16)
+        if previous is not None and previous & PCI_COMMAND_BUS_MASTER and not value & PCI_COMMAND_BUS_MASTER:
+            cleared_at = index
+        previous = value
+    if cleared_at is None:
+        return {'bus_master_cleared': False, 'problems': ['no write that cleared bus mastering of the disk '
+                                                          'before the first stream table entry update']}
+    enabled = completions = 0
+    statuses = []
+    for event, arguments in events[cleared_at + 1:]:
+        match = re.match(r'virtio-blk-pci [0-9a-f:.]+ @0x([0-9a-f]+) <- 0x([0-9a-f]+)$', arguments)
+        if (event == 'pci_cfg_write' and match is not None and int(match[1], 16) == PCI_COMMAND_REGISTER
+                and int(match[2], 16) & PCI_COMMAND_BUS_MASTER):
+            enabled += 1
+        elif event == 'virtio_blk_req_complete':
+            completions += 1
+        elif event == 'virtio_set_status':
+            statuses.append(int(re.search(r'val (\d+)', arguments)[1]))
+    nonzero = [status for status in statuses if status != 0]
+    if enabled:
+        problems.append(f'bus mastering of the disk was turned on {enabled} times after deviced cleared it')
+    if completions:
+        problems.append(f'{completions} block requests completed after deviced cleared bus mastering')
+    if any(status & VIRTIO_STATUS_DRIVER_OK for status in statuses):
+        problems.append('the virtio status reached DRIVER_OK')
+    if not nonzero or not nonzero[-1] & VIRTIO_STATUS_FAILED:
+        problems.append(f'the virtio status does not end in FAILED: {statuses}')
+    return {'bus_master_cleared': True, 'bus_master_enabled_after': enabled,
+            'completions_after_clear': completions, 'virtio_statuses_after_clear': statuses,
+            'problems': problems}
+
+
+def check_unit_left_alone(events):
+    """Check the trace of a run in which the kernel left the SMMU unit as firmware set it up.
+
+    The kernel never starts the unit, so it sends no command to it and the
+    unit never translates. QEMU lets DMA through a disabled unit and traces
+    each access as a translation with the unit disabled. Only the firmware
+    may use the disk: it sets the virtio status to DRIVER_OK, reads the OS
+    from the disk and resets the disk (status 0) before the kernel runs.
+    There must be such firmware DMA, which shows that the unit sits in front
+    of the disk. After that reset no translation with the unit disabled and
+    no block request completion may appear, and the disk must not reach
+    DRIVER_OK again.
+    """
+    problems = []
+    counts = {}
+    firmware_ready = False
+    reset_at = None
+    disabled_before = disabled_after = completions_after = driver_ok_after = 0
+    for index, (event, arguments) in enumerate(events):
+        if event.startswith('smmuv3_'):
+            counts[event] = counts.get(event, 0) + 1
+        if event == 'virtio_set_status':
+            status = int(re.search(r'val (\d+)', arguments)[1])
+            if reset_at is None and status & VIRTIO_STATUS_DRIVER_OK:
+                firmware_ready = True
+            elif reset_at is None and firmware_ready and status == 0:
+                reset_at = index
+            elif reset_at is not None and status & VIRTIO_STATUS_DRIVER_OK:
+                driver_ok_after += 1
+        elif event == 'smmuv3_translate_disable':
+            if reset_at is None:
+                disabled_before += 1
+            else:
+                disabled_after += 1
+        elif event == 'virtio_blk_req_complete' and reset_at is not None:
+            completions_after += 1
+    if counts.get('smmuv3_translate_success'):
+        problems.append(f"{counts['smmuv3_translate_success']} successful SMMU translations")
+    for event in ('smmuv3_cmdq_cfgi_ste', 'smmuv3_cmdq_cfgi_ste_range') + SMMU_ERROR_EVENTS:
+        if counts.get(event):
+            problems.append(f'{counts[event]} {event} entries')
+    if reset_at is None:
+        problems.append('the firmware never reset the disk after it reached DRIVER_OK')
+    if not disabled_before:
+        problems.append('no firmware DMA through the disabled unit')
+    if disabled_after:
+        problems.append(f'{disabled_after} translations with the unit disabled after the firmware reset the disk')
+    if completions_after:
+        problems.append(f'{completions_after} block requests completed after the firmware reset the disk')
+    if driver_ok_after:
+        problems.append('the virtio status reached DRIVER_OK after the firmware reset the disk')
+    return {'event_counts': counts, 'disabled_before_firmware_reset': disabled_before,
+            'disabled_after_firmware_reset': disabled_after,
+            'completions_after_firmware_reset': completions_after, 'problems': problems}
+
+
+def capture_pci_config(qmp, output, bus, device, function):
+    """Copy 4 KiB of one function's configuration space through the ECAM window of the MCFG.
+
+    Needs the tables of capture_acpi. The VM must be stopped.
+    """
+    mcfg = next((output / 'acpi').glob('MCFG-*.bin')).read_bytes()
+    for offset in range(44, len(mcfg), 16):
+        base, segment, first_bus, last_bus = struct.unpack_from('<QHBB', mcfg, offset)
+        if segment == 0 and first_bus <= bus <= last_bus:
+            address = base + (((bus - first_bus) << 20) | (device << 15) | (function << 12))
+            path = output / f'pci-config-{bus:02x}-{device:02x}-{function:x}.bin'
+            qmp('pmemsave', {'val': address, 'size': 4096, 'filename': str(path)})
+            return path.read_bytes()
+    raise RuntimeError(f'MCFG has no ECAM window for bus {bus:#x}')
+
+
+def check_root_port_acs(qmp, output, events):
+    """Check that deviced enabled ACS on the root port in front of the disk.
+
+    The ACS capability is found by walking the root port's extended
+    capability list in its configuration space. The trace must have a write
+    of PCI_ACS_ENABLED_BY_DEVICED to its control register, and the register
+    must hold that value at the end of the run.
+    """
+    match = next((re.match(r'pcie-root-port (([0-9a-f]+):([0-9a-f]+)\.([0-9a-f]))', arguments)
+                  for event, arguments in events if event == 'pci_cfg_write'
+                  and arguments.startswith('pcie-root-port ')), None)
+    if match is None:
+        return {'problems': ['the trace has no configuration write to the root port']}
+    port = match[1]
+    config = capture_pci_config(qmp, output, int(match[2], 16), int(match[3], 16), int(match[4], 16))
+    # Each extended capability header holds the capability ID in bits 0-15
+    # and the offset of the next one in bits 20-31. The seen set stops a list
+    # that loops.
+    capability = PCI_EXTENDED_CAPABILITIES
+    acs = None
+    seen = set()
+    while capability and capability not in seen and capability + 8 <= len(config):
+        seen.add(capability)
+        header = struct.unpack_from('<I', config, capability)[0]
+        if header & 0xFFFF == PCI_EXTENDED_CAPABILITY_ACS:
+            acs = capability
+            break
+        capability = (header >> 20) & 0xFFC
+    if acs is None:
+        return {'root_port': port, 'problems': ['the root port has no ACS capability']}
+    control = acs + PCI_ACS_CONTROL
+    value = struct.unpack_from('<H', config, control)[0]
+    expected = f'pcie-root-port {port} @0x{control:x} <- 0x{PCI_ACS_ENABLED_BY_DEVICED:x}'
+    writes = [arguments for event, arguments in events if event == 'pci_cfg_write' and arguments == expected]
+    problems = []
+    if not writes:
+        problems.append(f'no write of {PCI_ACS_ENABLED_BY_DEVICED:#x} to the ACS control register at {control:#x}')
+    if value != PCI_ACS_ENABLED_BY_DEVICED:
+        problems.append(f'the ACS control register holds {value:#x} at the end of the run')
+    return {'root_port': port, 'acs_capability': f'{acs:#x}', 'acs_control_register': f'{control:#x}',
+            'acs_control_value': f'{value:#x}', 'acs_control_writes': len(writes), 'problems': problems}
+
+
+def check_iort_identifiers(output):
+    """List the IORT nodes and check that their identifiers are unique.
+
+    Revision 5 of the table requires unique identifiers, and the kernel
+    refuses a table without them.
+    """
+    table = next((output / 'acpi').glob('IORT-*.bin')).read_bytes()
+    count, offset = struct.unpack_from('<II', table, 36)
+    nodes = []
+    # The loop stops at the end of the table, so a wrong node count or
+    # length in the table cannot make it run longer than the table.
+    for _ in range(count):
+        if offset + 8 > len(table):
+            break
+        kind, length, revision, identifier = struct.unpack_from('<BHBI', table, offset)
+        nodes.append({'type': kind, 'revision': revision, 'identifier': identifier})
+        if length < 8:
+            break
+        offset += length
+    problems = []
+    if len(nodes) != count:
+        problems.append(f'the IORT names {count} nodes, but only {len(nodes)} fit in the table')
+    identifiers = [node['identifier'] for node in nodes]
+    if table[8] == 5 and len(set(identifiers)) != len(identifiers):
+        problems.append(f'IORT revision 5 node identifiers are not unique: {identifiers}')
+    return {'revision': table[8], 'nodes': nodes, 'problems': problems}
+
+
+def find_dma_refusal(case, text):
+    """Tell whether the serial log shows that the disk was refused DMA.
+
+    case is the --smmu-case of the run, or None without an SMMU. The kernel
+    refuses DMA for a PCI root behind an SMMU unit it did not start
+    (unsupported-unit), and the virtio driver then cannot create its DMA
+    context. Behind a started unit deviced describes the root as translated,
+    and the virtio driver refuses a disk without ACCESS_PLATFORM
+    (no-access-platform).
+    """
+    if case == 'no-access-platform':
+        return VIRTIO_ACCESS_PLATFORM_REFUSAL in text
+    kernel_refused = ('DMA policy unavailable (8)' in text and
+                      'has no supported direct or translated policy (8)' in text)
+    return 'Virtio DMA context creation failed: 8' in text and kernel_refused
+
+
+def evaluate_smmu_case(case, text, trace, qmp, output, result):
+    """Run the SMMU checks of one --smmu-case on the serial log and the QEMU trace.
+
+    The checks shared with the run without an SMMU (CPUs, services, mounts,
+    block I/O) are already in result. The VM must be stopped and its ACPI
+    tables captured. Returns what was checked and a list of problems.
+    """
+    events = read_trace_events(trace)
+    domains, problems = parse_domain_lines(text)
+    unit_started = SMMU_UNIT_STARTED.search(text) is not None
+    fault_worker = SMMU_FAULT_WORKER in text
+    fault_lines = [line for line in text.splitlines() if any(prefix in line for prefix in SMMU_FAULT_PATHS)]
+    iort_lines = [line for line in text.splitlines() if re.search(r'\[(?:warn|error)-[^\]]*\] IORT', line)]
+    iort = check_iort_identifiers(output)
+    checked = {'case': case, 'unit_started': unit_started, 'fault_worker': fault_worker,
+               'fault_lines': fault_lines, 'iort_warnings': iort_lines, 'iort': iort, 'domains': domains}
+    problems += iort['problems']
+    if iort_lines:
+        problems.append('the kernel logged IORT warnings or errors')
+    if fault_lines:
+        problems.append('the serial log has lines from the fault paths')
+
+    if case == 'unsupported-unit':
+        # The unit has no stage 2, so the kernel leaves it as firmware set it
+        # up and refuses DMA for the PCI root behind it. The disk gets no DMA.
+        checked['no_stage2_lines'] = SMMU_UNIT_NO_STAGE2.findall(text)
+        checked['left_alone_lines'] = SMMU_UNIT_LEFT_ALONE.findall(text)
+        if not checked['no_stage2_lines']:
+            problems.append('no line that the unit lacks stage 2')
+        if not checked['left_alone_lines']:
+            problems.append('no line that the unit is left as firmware set it up')
+        if unit_started:
+            problems.append('the kernel started a unit')
+        if fault_worker:
+            problems.append('the kernel started the fault worker')
+        if domains:
+            problems.append('the kernel created a domain')
+        if result['translated_policy'] or result['direct_policy']:
+            problems.append('deviced gave the root a direct or translated DMA policy')
+        if not result['dma_rejected']:
+            problems.append('no DMA refusal for the root from the kernel and the virtio driver')
+        if result['boot_mounted'] or result['data_mounted']:
+            problems.append('a file system was mounted from the disk')
+        if result['storage_writes'] != 0:
+            problems.append(f"the disk was written {result['storage_writes']} times")
+        unit_trace = check_unit_left_alone(events)
+        checked['unit_trace'] = unit_trace
+        problems += unit_trace['problems']
+        return {**checked, 'problems': problems}
+
+    if not unit_started:
+        problems.append('no unit start line')
+    if not fault_worker:
+        problems.append('no fault worker line')
+    if not domains:
+        problems.append('no domain lines')
+    if not result['translated_policy'] or result['direct_policy']:
+        problems.append('deviced did not describe the root as translated')
+    translations = check_smmu_translations(events, domains)
+    checked['translations'] = translations
+    if case == 'no-access-platform':
+        # The refused disk never gets bus mastering back, so no device sends
+        # DMA through the unit.
+        problems += [problem for problem in translations['problems']
+                     if problem != 'no successful SMMU translation']
+        if translations['translations_by_stream']:
+            problems.append('successful SMMU translations for a refused disk')
+        refusal = check_bus_mastering_refusal(events)
+        checked['bus_mastering'] = refusal
+        problems += refusal['problems']
+        if result['storage_writes'] != 0:
+            problems.append(f"the refused disk was written {result['storage_writes']} times")
+    else:
+        problems += translations['problems']
+    if case == 'root-port':
+        acs = check_root_port_acs(qmp, output, events)
+        checked['acs'] = acs
+        problems += acs['problems']
+    return {**checked, 'problems': problems}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--esp', type=Path, help='Separate EFI tree. Omit when --disk contains its EFI partition.')
@@ -130,7 +645,17 @@ def main():
     parser.add_argument('--firmware-vars', type=Path, help='UEFI variables template copied for this run')
     parser.add_argument('--arch', choices=['amd64', 'arm64'], default='amd64')
     parser.add_argument('--iommu', choices=['none', 'smmuv3'], default='none',
-                        help='ARM64 smmuv3 requires DMA rejection instead of storage success')
+                        help='ARM64: smmuv3 adds an SMMUv3 in front of the PCI root. '
+                             '--smmu-case selects what the run expects')
+    parser.add_argument('--smmu-case', choices=SMMU_CASES,
+                        help='With --iommu smmuv3 (default translated): translated mounts /data through '
+                             'translated DMA, unsupported-unit gives the SMMU only stage 1 and expects the '
+                             'kernel to leave the unit alone and refuse DMA for the PCI root, '
+                             'no-access-platform expects the virtio driver to refuse a disk without '
+                             'ACCESS_PLATFORM, root-port puts the disk behind a PCIe root port and expects '
+                             'translated DMA and ACS on the port')
+    parser.add_argument('--memory', type=int, default=4096,
+                        help='Guest memory in MiB, 4096 by default')
     parser.add_argument('--timeout', type=int, default=180)
     parser.add_argument('--observe-seconds', type=int, default=45)
     parser.add_argument('--blank-ahci-disk', action='store_true',
@@ -146,6 +671,12 @@ def main():
         parser.error('Observe at least 45 seconds, with a longer total timeout')
     if args.arch != 'arm64' and args.iommu != 'none':
         parser.error('--iommu=smmuv3 requires --arch=arm64')
+    if args.smmu_case is not None and args.iommu != 'smmuv3':
+        parser.error('--smmu-case requires --iommu=smmuv3')
+    if args.iommu == 'smmuv3' and args.smmu_case is None:
+        args.smmu_case = 'translated'
+    if args.iommu == 'smmuv3' and args.esp is not None:
+        parser.error('--iommu=smmuv3 boots the whole disk, without --esp')
     if args.arch == 'arm64' and args.blank_ahci_disk:
         parser.error('--blank-ahci-disk requires AMD64')
     if args.arch == 'arm64' and args.ps2_input:
@@ -176,20 +707,26 @@ def main():
         # What the guest sent to the keyboard and mouse, and what QEMU answered.
         events += ['ps2_write_keyboard', 'ps2_write_mouse', 'ps2_put_keycode',
                    'ps2_mouse_send_packet', 'ps2_read_data', 'pckbd_kbd_write_command']
+    if args.iommu == 'smmuv3':
+        events += SMMU_TRACE_EVENTS
     (out / 'events.txt').write_text('\n'.join(events) + '\n')
     machine = 'virt-11.1,gic-version=3' if args.arch == 'arm64' else 'pc'
     smmu = []
     if args.iommu == 'smmuv3':
         # The SMMU is created with -device so that its stage property applies,
         # as in testing/smmu/boot_smmuv3.py. With the machine option
-        # iommu=smmuv3, QEMU 11.1 ignores it and builds a nested unit.
-        smmu = ['-device', 'arm-smmuv3,id=smmu0,primary-bus=pcie.0,stage=2']
-        # QEMU 11.1.3 gave its default ITS and SMMUv3 nodes identifier zero.
-        # Omit ITS so this case reaches route rejection with a valid IORT.
-        # The captured tables preserve the exact firmware used for the test.
-        machine += ',its=off'
+        # iommu=smmuv3, QEMU 11.1 ignores it and builds a nested unit. The
+        # kernel only starts units with stage 2, so unsupported-unit gives the
+        # unit stage 1 alone and nothing else changes.
+        stage = 1 if args.smmu_case == 'unsupported-unit' else 2
+        smmu = ['-device', f'arm-smmuv3,id=smmu0,primary-bus=pcie.0,stage={stage}']
+        # The VM keeps its ITS. QEMU 11.1.3 gave the ITS and SMMUv3 nodes of
+        # the IORT the same identifier, which the kernel refuses. QEMU 11.1.4
+        # gives them different identifiers, and check_iort_identifiers checks
+        # the captured table of every run. A root port also needs the ITS,
+        # because it uses MSI-X.
     command = [str(executable), '-machine', machine, '-accel', 'tcg',
-               '-smp', '4', '-m', '4096', '-display', 'none', '-monitor', 'none',
+               '-smp', '4', '-m', str(args.memory), '-display', 'none', '-monitor', 'none',
                '-net', 'none', '-no-reboot', '-serial', f'file:{out.as_posix()}/serial.log',
                '-qmp', 'stdio', '-trace', f'events={out.as_posix()}/events.txt,file={out.as_posix()}/trace.log',
                '-drive', f'if=pflash,format=raw,readonly=on,file={firmware.resolve()}',
@@ -204,8 +741,21 @@ def main():
     if esp is not None:
         command += ['-drive', f'if=none,id=esp,format=raw,snapshot=on,file=fat:ro:{esp.as_posix()}',
                     '-device', ('virtio-blk-pci' if args.arch == 'arm64' else 'ide-hd') + ',drive=esp,bootindex=1']
+    disk_device = 'virtio-blk-pci,drive=storage' + (',bootindex=1' if esp is None else '')
+    if args.smmu_case == 'root-port':
+        # A device behind a PCIe root port is a PCIe endpoint, which QEMU
+        # creates without the legacy virtio interface.
+        command += ['-device', 'pcie-root-port,id=rp0,bus=pcie.0,chassis=1']
+        disk_device += ',bus=rp0,iommu_platform=on'
+    elif args.smmu_case is not None:
+        # On pcie.0 the disk is a transitional device, and QEMU only accepts
+        # iommu_platform=on (ACCESS_PLATFORM) once the legacy interface is
+        # turned off. no-access-platform keeps the same device without it.
+        disk_device += ',disable-legacy=on'
+        if args.smmu_case != 'no-access-platform':
+            disk_device += ',iommu_platform=on'
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={disk.as_posix()}',
-                '-device', 'virtio-blk-pci,drive=storage' + (',bootindex=1' if esp is None else '')]
+                '-device', disk_device]
     # Preserve the original AMD64 device exercise when using a separate ESP.
     # Whole-disk boots exercise storage without additional network/USB devices.
     legacy_devices = args.arch == 'amd64' and esp is not None
@@ -265,7 +815,9 @@ def main():
             failures = []
             services = ('process', 'file', 'device', 'net', 'usb', 'serve')
             text = ''
-            negative = args.iommu == 'smmuv3'
+            # Negative runs expect the disk to be refused, so the virtio
+            # driver's warning and error lines are not failures there.
+            negative = args.smmu_case in ('unsupported-unit', 'no-access-platform')
             boot_mounted = data_mounted = direct_policy = translated_policy = dma_rejected = False
             while time.monotonic() - started < args.timeout:
                 if process.poll() is not None:
@@ -281,25 +833,21 @@ def main():
                 boot_mounted = 'storage_ready_invocation(path=/boot)' in text
                 data_mounted = 'storage_ready_invocation(path=/data)' in text
                 direct_policy = 'coherent direct DMA limit=' in text
-                # Without VALI_ARM64_SMMU the kernel refuses DMA for the root.
-                # With it, the root is translated by the SMMU, and deviced
-                # refuses that until it creates DMA domains (patch 4B.3).
-                translated_policy = 'is translated by an IOMMU, which deviced does not support yet' in text
-                kernel_refused = ('DMA policy unavailable (8)' in text and
-                                  'has no supported direct or translated policy (8)' in text)
-                dma_rejected = ('Virtio DMA context creation failed: 8' in text and
-                                (kernel_refused or translated_policy))
+                translated_policy = 'coherent translated DMA limit=' in text
+                dma_rejected = find_dma_refusal(args.smmu_case, text)
                 if failures:
                     break
                 ready = all(f'path=/service/{service})' in text for service in services)
                 if negative:
                     ready &= dma_rejected and not direct_policy and not boot_mounted and not data_mounted
+                    ready &= translated_policy == (args.smmu_case == 'no-access-platform')
                 else:
                     ready &= data_mounted and 'InstallBundledApplications no bundled apps!' in text
                     if args.arch == 'arm64':
                         # The ARM64 recipe has EFI FAT and MFS /data partitions.
                         # Only the AMD64 recipe includes an MFS /boot partition.
-                        ready &= direct_policy
+                        # Behind the SMMU deviced describes the root as translated.
+                        ready &= translated_policy if args.iommu == 'smmuv3' else direct_policy
                     else:
                         ready &= boot_mounted
                     if legacy_devices:
@@ -349,6 +897,9 @@ def main():
                 result['pass'] = (result['boot_complete'] and observed >= args.observe_seconds
                                   and result['cpus_online'] == 4 and not failures and dma_rejected
                                   and not direct_policy and not boot_mounted and not data_mounted)
+            if args.iommu == 'smmuv3':
+                result['smmu'] = evaluate_smmu_case(args.smmu_case, text, trace, qmp, out, result)
+                result['pass'] &= not result['smmu']['problems']
             if args.ps2_input:
                 result['ps2_input'] = ps2_input
                 result['pass'] &= (len(ps2_input) == len(PS2_INPUT_STEPS) and

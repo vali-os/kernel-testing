@@ -91,6 +91,15 @@ mutations = [
     ("translated-bus-master-kept", "scan",
      "settings & (uint16_t)~PCI_COMMAND_BUSMASTER",
      "settings"),
+    ("attach-before-placement", "scan",
+     "!device->IsBridge && __HasBarsToPlace(device)) {",
+     "!device->IsBridge && 0) {"),
+    ("fixed-host-deferred", "scan",
+     "    if (device->Host->Resources.Policy != PciHostWindowsAssignable) {\n        return 0;\n    }\n",
+     ""),
+    ("deferred-status-cleared", "scan",
+     "        device->AttachmentStatus = OS_EBUSY;\n    } else if",
+     "        device->AttachmentStatus = OS_EOK;\n    } else if"),
 ]
 
 names = []

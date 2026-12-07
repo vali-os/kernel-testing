@@ -375,15 +375,204 @@ __TestMadt(void)
     CHECK(madt.DistributorBase == 0x08000000 && madt.ItsEntries == 0);
 }
 
+static UINT8  g_iort[1024] __attribute__((aligned(8)));
+static UINT32 g_iortSize;
+static UINT32 g_iortNodes;
+
+static void
+__Write32(
+    UINT8* bytes,
+    UINT32 value)
+{
+    UINTN index;
+
+    for (index = 0; index < 4; index++) {
+        bytes[index] = (UINT8)(value >> (index * 8));
+    }
+}
+
+// Appends an IORT node with a fixed part of fixed bytes and maps ID
+// mappings after it. Returns the node's offset.
+static UINT32
+__AddIortNode(
+    UINT8  type,
+    UINT8  revision,
+    UINT32 fixed,
+    UINT32 maps)
+{
+    UINT32 offset = g_iortSize;
+    UINT8* node = g_iort + offset;
+    UINT32 length = fixed + maps * 20;
+
+    memset(node, 0, length);
+    node[0] = type;
+    node[1] = (UINT8)length;
+    node[2] = (UINT8)(length >> 8);
+    node[3] = revision;
+    __Write32(node + 8, maps);
+    __Write32(node + 12, maps ? fixed : 0);
+    g_iortSize += length;
+    g_iortNodes++;
+    __Write32(g_iort + 36, g_iortNodes);
+    return offset;
+}
+
+static void
+__SetIortMapping(
+    UINT32 node,
+    UINT32 input,
+    UINT32 count,
+    UINT32 output,
+    UINT32 target)
+{
+    UINT8* mapping = g_iort + node + (g_iort[node + 12] | (g_iort[node + 13] << 8));
+
+    __Write32(mapping, input);
+    __Write32(mapping + 4, count);
+    __Write32(mapping + 8, output);
+    __Write32(mapping + 12, target);
+}
+
+// An IORT like the laptop's: an ITS group, an SMMUv3 labelled revision 0
+// with its mapping at 68, PCI roots in the four address size layouts, and an
+// SMMUv1/v2 unit. Nodes of other types are skipped.
+static void
+__TestIort(void)
+{
+    struct DiagnosticsIortNode node;
+    UINT32                     its, v3, layout, trueRev0, rev3, reserved, mmu500;
+    UINT32                     index = 0;
+
+    memset(g_iort, 0, sizeof(g_iort));
+    g_iortSize = 48;
+    g_iortNodes = 0;
+    __Write32(g_iort + 40, 48);
+    its = __AddIortNode(0, 1, 24, 0);
+    v3 = __AddIortNode(DIAGNOSTICS_IORT_SMMU_V3, 0, 68, 1);
+    __Write64(g_iort + v3 + 16, 0x15480000);
+    __Write32(g_iort + v3 + 24, 1);
+    __Write32(g_iort + v3 + 44, 4100);
+    __Write32(g_iort + v3 + 48, 0);
+    __Write32(g_iort + v3 + 52, 4096);
+    __Write32(g_iort + v3 + 56, 4098);
+    __SetIortMapping(v3, 0, 0x7ffff, 0, its);
+    layout = __AddIortNode(DIAGNOSTICS_IORT_PCI, 0, 36, 1);
+    __Write32(g_iort + layout + 28, 5);
+    g_iort[layout + 32] = 40;
+    __SetIortMapping(layout, 0, 0xffff, 0x50000, v3);
+    trueRev0 = __AddIortNode(DIAGNOSTICS_IORT_PCI, 0, 32, 1);
+    rev3 = __AddIortNode(DIAGNOSTICS_IORT_PCI, 3, 36, 0);
+    g_iort[rev3 + 32] = 44;
+    g_iort[rev3 + 33] = 0x1f;
+    reserved = __AddIortNode(DIAGNOSTICS_IORT_PCI, 0, 36, 0);
+    g_iort[reserved + 32] = 40;
+    g_iort[reserved + 35] = 1;
+    mmu500 = __AddIortNode(DIAGNOSTICS_IORT_SMMU, 3, 76, 0);
+    __Write64(g_iort + mmu500 + 16, 0x15000000);
+    __Write64(g_iort + mmu500 + 24, 0x80000);
+    __Write32(g_iort + mmu500 + 32, 3);
+
+    CHECK(DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(node.Type == DIAGNOSTICS_IORT_SMMU_V3 && node.Offset == v3 && node.Revision == 0);
+    CHECK(node.Base == 0x15480000 && node.Flags == 1);
+    CHECK(node.Gsivs[0] == 4100 && node.Gsivs[1] == 0 && node.Gsivs[2] == 4096 && node.Gsivs[3] == 4098);
+    CHECK(node.MappingCount == 1 && node.IdCount == 0x7ffff && node.OutputReference == its);
+
+    CHECK(DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(node.Type == DIAGNOSTICS_IORT_PCI && node.Segment == 5 && node.AddressBits == 40);
+    CHECK(node.AddressSize == DiagnosticsAddressSizeStatedRevision0Layout);
+    CHECK(node.InputBase == 0 && node.IdCount == 0xffff && node.OutputBase == 0x50000 && node.OutputReference == v3);
+
+    CHECK(DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(node.Offset == trueRev0 && node.AddressSize == DiagnosticsAddressSizeNotStated && node.AddressBits == 0);
+    CHECK(DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(node.Offset == rev3 && node.AddressSize == DiagnosticsAddressSizeStated && node.AddressBits == 44);
+    CHECK(DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(node.Offset == reserved && node.AddressSize == DiagnosticsAddressSizeNotStatedReservedBytes);
+    CHECK(node.AddressBits == 0);
+    CHECK(DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(node.Type == DIAGNOSTICS_IORT_SMMU && node.Base == 0x15000000 && node.Span == 0x80000 && node.Model == 3);
+    CHECK(!DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    CHECK(__SameText(DiagnosticsAddressSizeName(DiagnosticsAddressSizeStatedRevision0Layout),
+        L"rev 1 layout under label 0"));
+
+    // A node that runs past the table ends the walk, and so does a mapping
+    // array that runs past its node.
+    index = 0;
+    CHECK(!DiagnosticsNextIortNode(g_iort, v3 + 40, &index, &node));
+    g_iort[layout + 8] = 2;
+    index = 2;
+    CHECK(!DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+    g_iort[layout + 8] = 1;
+
+    // A short table has no nodes.
+    index = 0;
+    CHECK(!DiagnosticsNextIortNode(g_iort, 40, &index, &node));
+
+    // An SMMUv3 node too short for its interrupt fields ends the walk.
+    memset(g_iort, 0, sizeof(g_iort));
+    g_iortSize = 48;
+    g_iortNodes = 0;
+    __Write32(g_iort + 40, 48);
+    __AddIortNode(DIAGNOSTICS_IORT_SMMU_V3, 0, 56, 0);
+    index = 0;
+    CHECK(!DiagnosticsNextIortNode(g_iort, g_iortSize, &index, &node));
+}
+
+// The SMMUv3 register decoders, with known values.
+static void
+__TestSmmuDecoders(void)
+{
+    CHAR16 text[DIAGNOSTICS_DECODE_LENGTH];
+
+    DiagnosticsDescribeSmmuIdr0((1U << 27) | (1U << 24) | (1U << 18) | (1U << 13) | (1U << 4) | (2U << 2) | 3U, text);
+    CHECK(__SameText(text, L"S1 S2 2-level COHACC MSI VMID16 terminate only TTF AArch64"));
+    // ST_LEVEL 2 is reserved, so no two-level table is claimed.
+    DiagnosticsDescribeSmmuIdr0((2U << 27) | (2U << 24) | (1U << 10) | (3U << 2) | 1U, text);
+    CHECK(__SameText(text, L"S2 ATS stall forced TTF both"));
+    DiagnosticsDescribeSmmuIdr1((19U << 21) | (19U << 16) | (20U << 6) | 19U | (1U << 30), text);
+    CHECK(__SameText(text, L"SID bits 19, SSID bits 20, CMDQ log2 19, EVTQ log2 19 tables preset"));
+    DiagnosticsDescribeSmmuIdr3(1U << 10, text);
+    CHECK(__SameText(text, L"range invalidation"));
+    DiagnosticsDescribeSmmuIdr3(0, text);
+    CHECK(__SameText(text, L"no range invalidation"));
+    DiagnosticsDescribeSmmuIdr5(4U | (1U << 4) | (1U << 6), text);
+    CHECK(__SameText(text, L"OAS 44 bits, granules 4K 64K"));
+    DiagnosticsDescribeSmmuIdr5(7U | (1U << 5), text);
+    CHECK(__SameText(text, L"OAS reserved, granules 16K"));
+    DiagnosticsDescribeSmmuCr0(0, text);
+    CHECK(__SameText(text, L"all off"));
+    DiagnosticsDescribeSmmuCr0(0xdU, text);
+    CHECK(__SameText(text, L"SMMUEN EVTQEN CMDQEN"));
+    DiagnosticsDescribeSmmuCr0(0x12U, text);
+    CHECK(__SameText(text, L"PRIQEN ATSCHK"));
+    DiagnosticsDescribeSmmuGbpa(1U << 20, text);
+    CHECK(__SameText(text, L"ABORT (DMA refused while off)"));
+    DiagnosticsDescribeSmmuGbpa(1U << 31, text);
+    CHECK(__SameText(text, L"bypass while off UPDATE pending"));
+    DiagnosticsDescribeSmmuGerror(0x101U, 0x001U, text);
+    CHECK(__SameText(text, L"SFM_ERR"));
+    DiagnosticsDescribeSmmuGerror(0x1fdU, 0x1fdU, text);
+    CHECK(__SameText(text, L"no active errors"));
+    DiagnosticsDescribeSmmuGerror(0x5U, 0x0U, text);
+    CHECK(__SameText(text, L"CMDQ_ERR EVTQ_ABT"));
+    DiagnosticsDescribeSmmuStreamTable((1U << 16) | (8U << 6) | 19U, text);
+    CHECK(__SameText(text, L"two-level, LOG2SIZE 19, SPLIT 8"));
+    DiagnosticsDescribeSmmuStreamTable(5U, text);
+    CHECK(__SameText(text, L"linear, LOG2SIZE 5, SPLIT 0"));
+}
+
 void
 _start(void)
 {
-    static const char message[] = "UEFI loader diagnostics decoding: PASS\n";
+    static const char message[] = "UEFI loader diagnostics decoding (memory map, MADT, IORT, SMMUv3 fields): PASS\n";
 
     __TestSummary();
     __TestRanges();
     __TestTypes();
     __TestMadt();
+    __TestIort();
+    __TestSmmuDecoders();
 
     __Syscall(SYSCALL_WRITE, STANDARD_OUTPUT, (long)message, sizeof(message) - 1);
     __Syscall(SYSCALL_EXIT, 0, 0, 0);

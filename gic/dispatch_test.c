@@ -8,6 +8,11 @@
 // architecture code asked for. InterruptHandle stands in for the shared
 // dispatcher. Like the real one, it completes the interrupt through
 // InterruptsAcknowledge before it returns.
+// The fake device pool of gicv3_model.inc hands out host addresses as
+// physical addresses. An identity limit above every user address makes
+// Arm64RamKernelAddress return them unchanged.
+#define ARM64_BOOT_IDENTITY_LIMIT (1ULL << 47)
+
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
@@ -148,27 +153,6 @@ ArchGetProcessorCoreId(void)
     return g_current;
 }
 
-void
-SpinlockConstruct(
-    _In_ Spinlock_t* spinlock)
-{
-    (void)spinlock;
-}
-
-void
-SpinlockAcquireIrq(
-    _In_ Spinlock_t* spinlock)
-{
-    (void)spinlock;
-}
-
-void
-SpinlockReleaseIrq(
-    _In_ Spinlock_t* spinlock)
-{
-    (void)spinlock;
-}
-
 oserr_t
 Arm64PlatformInterruptInitialize(
     _In_ uint32_t interruptCount)
@@ -244,14 +228,19 @@ InterruptHandle(
     return context;
 }
 
-// Reset the model with 128 classic IDs and extendedCount extended SPIs, then
-// run the production interrupt setup on it.
+// Reset the model with 128 classic IDs and extendedCount extended SPIs, and
+// with LPI support when lpis is set, then run the production interrupt setup
+// on it.
 static void
 __Boot(
-    _In_ unsigned int extendedCount)
+    _In_ unsigned int extendedCount,
+    _In_ int          lpis)
 {
     __Reset();
     __SetExtendedRange(extendedCount);
+    if (lpis) {
+        __SetLpiSupport();
+    }
     g_dispatchCount = g_fatalCount = g_enterCount = g_advanceCount = g_exitCount = 0;
     g_platformCount = 0;
     assert(PlatformInterruptInitialize() == OS_EOK);
@@ -319,10 +308,9 @@ __CheckResolveAndConfigure(void)
     uuid_t       index;
     unsigned int id;
 
-    // Extended SPIs use the dense block from table index 1024. Classic IDs
-    // keep their own number.
-    assert(__ResolveLine(4096 + 5, &index) == OS_EOK && index == 1024 + 5);
-    assert(__ResolveLine(4096 + 63, &index) == OS_EOK && index == 1024 + 63);
+    // The table index is the GIC ID, for classic and extended IDs alike.
+    assert(__ResolveLine(4096 + 5, &index) == OS_EOK && index == 4096 + 5);
+    assert(__ResolveLine(4096 + 63, &index) == OS_EOK && index == 4096 + 63);
     assert(__ResolveLine(45, &index) == OS_EOK && index == 45);
     assert(__ResolveLine(16, &index) == OS_EOK && index == 16);
 
@@ -361,10 +349,11 @@ __CheckDispatch(void)
     Context_t    context;
     unsigned int id;
 
-    // An extended SPI reaches the dispatcher once, with its table index. The
-    // EOI comes from InterruptsAcknowledge after that, with the GIC ID token.
+    // An extended SPI reaches the dispatcher once, with its own ID as table
+    // index. The EOI comes from InterruptsAcknowledge after that, with the
+    // same ID as token.
     assert(__Deliver(4096 + 5, &context) == &context);
-    assert(g_dispatchCount == 1 && g_dispatchIndex == 1024 + 5);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 4096 + 5);
     assert(g_dispatchEoiCount == 0);
     assert(g_eoiCount == 1 && g_eoi == 4096 + 5);
     assert(g_fatalCount == 0);
@@ -387,24 +376,71 @@ __CheckDispatch(void)
         assert(g_dispatchCount == 0 && g_eoiCount == 0 && g_fatalCount == 0);
     }
 
-    // IDs without a table slot: past the extended range, the gap, and an LPI.
+    // IDs that may not have a handler: past the classic count, past the
+    // extended range, the gaps, the extended PPIs and an LPI.
+    __CheckNoSlot(128);
     __CheckNoSlot(4096 + 64);
     __CheckNoSlot(2000);
+    __CheckNoSlot(1056);
+    __CheckNoSlot(6000);
     __CheckNoSlot(8193);
 }
 
 static void
 __CheckFullRange(void)
 {
-    uuid_t index;
+    Context_t context;
+    uuid_t    index;
 
-    // With all 1024 extended SPIs, ID 5119 maps to slot 2047, which the shared
-    // kernel keeps for interrupt group handles. It must have no table slot.
-    __Boot(1024);
-    assert(__ResolveLine(5118, &index) == OS_EOK && index == 2046);
-    assert(__ResolveLine(5119, &index) == OS_EINVALPARAMS);
-    assert(__ConfigureLine(5119, 1) == OS_EINVALPARAMS);
-    __CheckNoSlot(5119);
+    // With all 1024 extended SPIs, the last one, ID 5119, is a normal
+    // interrupt: resolved, configured and dispatched with its own ID.
+    __Boot(1024, 0);
+    assert(__ResolveLine(5118, &index) == OS_EOK && index == 5118);
+    assert(__ResolveLine(5119, &index) == OS_EOK && index == 5119);
+    assert(__ConfigureLine(5119, 1) == OS_EOK);
+    assert(__ConfigureLine(5119, 0) == OS_EOK);
+    assert(__Deliver(5119, &context) == &context);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 5119);
+    assert(g_dispatchEoiCount == 0 && g_eoiCount == 1 && g_eoi == 5119);
+    assert(g_fatalCount == 0);
+    assert(__ResolveLine(5120, &index) == OS_EINVALPARAMS);
+    __CheckNoSlot(5120);
+    __CheckNoSlot(8192);
+    __CheckNoSlot(10239);
+}
+
+// With LPIs on, the first and the last LPI of the block reach the dispatcher
+// with their own ID as table index. The IDs on either side of the block do
+// not. An LPI is a message interrupt, so it is refused as a device line,
+// and it has no line registers to configure.
+static void
+__CheckLpis(void)
+{
+    Context_t context;
+    uuid_t    index;
+
+    __Boot(64, 1);
+    assert(__Deliver(8192, &context) == &context);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 8192);
+    assert(g_dispatchEoiCount == 0 && g_eoiCount == 1 && g_eoi == 8192);
+    assert(__Deliver(10239, &context) == &context);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 10239);
+    assert(g_dispatchEoiCount == 0 && g_eoiCount == 1 && g_eoi == 10239);
+    assert(g_fatalCount == 0);
+    __CheckNoSlot(8191);
+    __CheckNoSlot(10240);
+    assert(__ResolveLine(8192, &index) == OS_EINVALPARAMS);
+    assert(__ResolveLine(10239, &index) == OS_EINVALPARAMS);
+    assert(__ConfigureLine(8192, 1) == OS_EINVALPARAMS);
+
+    // Refusing the line does not stop the LPI on the dispatch path.
+    assert(__Deliver(8192, &context) == &context);
+    assert(g_dispatchCount == 1 && g_dispatchIndex == 8192 && g_fatalCount == 0);
+
+    // Without an ITS, LPIs stay off and every LPI is refused.
+    __Boot(64, 0);
+    __CheckNoSlot(8192);
+    __CheckNoSlot(10239);
 }
 
 // The fixed device line hook accepts classic and extended SPIs by the GIC
@@ -428,11 +464,12 @@ void
 _start(void)
 {
     __CheckFixedLines();
-    __Boot(64);
+    __Boot(64, 0);
     __CheckResolveAndConfigure();
     __CheckDispatch();
     __CheckFullRange();
-    __Print(STANDARD_OUTPUT, "AArch64 interrupt dispatch with extended SPIs: PASS\n");
+    __CheckLpis();
+    __Print(STANDARD_OUTPUT, "AArch64 interrupt dispatch with extended SPIs and LPIs: PASS\n");
     __Syscall(SYSCALL_EXIT, 0, 0, 0);
     __builtin_unreachable();
 }

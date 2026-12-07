@@ -122,6 +122,28 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         ERROR("DMAManagerPrepareCreate: AcquireGlobalHandle registry reference"""),
                 ("grant a manager across groups", "kernel/handles/handle.c", "HANDLES_SOURCE",
                  "        case HandleTypeDMAManager:\n", ""),
+                # DMAManagerReferenceCurrent for the IOMMU fault worker (slice 4B.4).
+                ("hand out a manager that is still being created", "kernel/memory/dma/manager.c",
+                 "DMA_MANAGER_SOURCE",
+                 "if (state != DMAManagerLive) {\n        MutexUnlock(&g_managerRegistryLock);",
+                 "if (state == DMAManagerClosed) {\n        MutexUnlock(&g_managerRegistryLock);"),
+                ("hand out a closed manager", "kernel/memory/dma/manager.c", "DMA_MANAGER_SOURCE",
+                 "if (state != DMAManagerLive) {\n        MutexUnlock(&g_managerRegistryLock);",
+                 "if (state == DMAManagerPreparing) {\n        MutexUnlock(&g_managerRegistryLock);"),
+                ("hand out the manager without a reference", "kernel/memory/dma/manager.c",
+                 "DMA_MANAGER_SOURCE",
+                 "status = AcquireGlobalHandle(manager->ID, HandleTypeDMAManager, NULL);",
+                 "status = OS_EOK;"),
+                ("take the current reference without the registry lock", "kernel/memory/dma/manager.c",
+                 "DMA_MANAGER_SOURCE",
+                 "    status = AcquireGlobalHandle(manager->ID, HandleTypeDMAManager, NULL);\n"
+                 "    MutexUnlock(&g_managerRegistryLock);\n",
+                 "    MutexUnlock(&g_managerRegistryLock);\n"
+                 "    status = AcquireGlobalHandle(manager->ID, HandleTypeDMAManager, NULL);\n"),
+                ("hand out the manager after a failed reference", "kernel/memory/dma/manager.c",
+                 "DMA_MANAGER_SOURCE",
+                 "if (status != OS_EOK) {\n        ERROR(\"DMAManagerReferenceCurrent",
+                 "if (false) {\n        ERROR(\"DMAManagerReferenceCurrent"),
             )
             for name, path, macro, before, after in mutations:
                 original = (ROOT / path).read_text()
@@ -149,8 +171,10 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                 ("pass a NULL domain ID", "    if (domain == NULL) {\n        return OS_EINVALPARAMS;",
                  "    if (false) {\n        return OS_EINVALPARAMS;"),
                 ("write the attachment ID after a failed translated registration",
-                 "status = Syscall_DmaAttachmentRegisterTranslated(manager, parameters, &attachment);\n    if (status == OS_EOK) {",
-                 "status = Syscall_DmaAttachmentRegisterTranslated(manager, parameters, &attachment);\n    if (true) {"),
+                 "status = Syscall_DmaAttachmentRegisterTranslated(\n        manager,\n        parameters,\n"
+                 "        &attachment\n    );\n    if (status == OS_EOK) {",
+                 "status = Syscall_DmaAttachmentRegisterTranslated(\n        manager,\n        parameters,\n"
+                 "        &attachment\n    );\n    if (true) {"),
             )
             original = (ROOT / "librt/libddk/dma/attachment.c").read_text()
             for name, before, after in client_mutations:

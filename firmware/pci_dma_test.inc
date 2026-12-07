@@ -226,12 +226,12 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     writes = g_bcmWrites;
     CHECK(Rp1GetDmaDescription(&parent, usb0->Firmware.NodeOffset, &result) == OS_EOK);
     CHECK(result.Host.HostId == host->Identification.HostId);
-    CHECK(result.CachePolicy == DmDmaCacheNonCoherent && result.Map.Count == 2);
-    CHECK(result.Map.Ranges[0].DeviceBase == 0 && result.Map.Ranges[1].DeviceBase == 0x1000000000ULL);
+    // Only the high RAM alias is kept (__Rp1DropAliasWindows).
+    CHECK(result.CachePolicy == DmDmaCacheNonCoherent && result.Map.Count == 1);
+    CHECK(result.Map.Ranges[0].DeviceBase == 0x1000000000ULL);
     CHECK(result.Map.Ranges[0].PhysicalBase == 0x700000 && result.Map.Ranges[0].Length == 0x2000);
-    CHECK(result.Map.Ranges[1].PhysicalBase == 0x700000 && result.Map.Ranges[1].Length == 0x2000);
     CHECK(Rp1GetDmaDescription(&parent, usb1->Firmware.NodeOffset, &result) == OS_EOK);
-    CHECK(result.Map.Count == 2 && result.Map.Ranges[0].Length == 0x2000);
+    CHECK(result.Map.Count == 1 && result.Map.Ranges[0].Length == 0x2000);
     // Static RP1 routing must be available before runtime startup. Reading it
     // cannot enable hardware or take the guard used by active preparation.
     CHECK(inventory->State == Rp1BusStopped && usb0->Resources.DmaReferences == 0);
@@ -275,5 +275,5 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     g_model2712 = 0;
     g_bridgeResetBase = 0;
     g_rescalBase = 0;
-    puts("RP1 configured DMA: effective host map, RAM-only filtering, both aliases, child ownership and stopped-host rejection passed");
+    puts("RP1 configured DMA: effective host map, RAM-only filtering, high alias only, child ownership and stopped-host rejection passed");
 }

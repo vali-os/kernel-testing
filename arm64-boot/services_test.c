@@ -1,9 +1,11 @@
 // Native tests execute the ARM64 implementation using EDK2's host ABI.
 #include <platform/arm64.h>
+#include <platform/arm64-image.h>
 #include <memory.h>
 #include <Library/BaseLib.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include "layout.h"
@@ -13,7 +15,7 @@ EFI_SYSTEM_TABLE* gST;
 EFI_HANDLE gImageHandle;
 static EFI_BOOT_SERVICES gServices;
 static EFI_SYSTEM_TABLE gSystemTable;
-static unsigned gMaps, gExits, gAllocations, gDiagnostics, gDisabled, gScenario;
+static unsigned gMaps, gExits, gAllocations, gPageAllocations, gDiagnostics, gDisabled, gScenario;
 static void* gBuffers[2];
 static jmp_buf gHalt;
 static EFI_STATUS gWatchdogStatus;
@@ -42,6 +44,30 @@ __Allocate(
     *Out = calloc(1, Size);
     assert(*Out);
     gBuffers[gAllocations++] = *Out;
+    return EFI_SUCCESS;
+}
+
+// The VBoot memory map entries come from pages below ARM64_KERNEL_LIMIT, as
+// the kernel reads them through its identity map. Check that the loader asks
+// for that limit, and hand out host memory in its place.
+static EFI_STATUS EFIAPI
+__AllocatePages(
+    IN     EFI_ALLOCATE_TYPE     Type,
+    IN     EFI_MEMORY_TYPE       MemoryType,
+    IN     UINTN                 Pages,
+    IN OUT EFI_PHYSICAL_ADDRESS* Memory)
+{
+    void* pages;
+
+    assert(Type == AllocateMaxAddress && MemoryType == EfiLoaderData);
+    assert(*Memory == ARM64_KERNEL_LIMIT - 1);
+    assert(Pages && gExits == 0 && gAllocations < 2);
+    pages = aligned_alloc(EFI_PAGE_SIZE, Pages * EFI_PAGE_SIZE);
+    assert(pages);
+    memset(pages, 0, Pages * EFI_PAGE_SIZE);
+    *Memory = (EFI_PHYSICAL_ADDRESS)(uintptr_t)pages;
+    gBuffers[gAllocations++] = pages;
+    ++gPageAllocations;
     return EFI_SUCCESS;
 }
 
@@ -151,6 +177,7 @@ main(void)
 
     gServices.SetWatchdogTimer = __Watchdog;
     gServices.AllocatePool = __Allocate;
+    gServices.AllocatePages = __AllocatePages;
     gServices.GetMemoryMap = __GetMap;
     gServices.ExitBootServices = __ExitBoot;
     gSystemTable.BootServices = &gServices;
@@ -161,7 +188,7 @@ main(void)
     gWatchdogStatus = EFI_SUCCESS;
     for (gScenario = 1; gScenario <= 4; gScenario++) {
         boot = (struct VBoot){0};
-        gMaps = gExits = gAllocations = gDiagnostics = gDisabled = 0;
+        gMaps = gExits = gAllocations = gPageAllocations = gDiagnostics = gDisabled = 0;
         assert(LibraryInitialize(NULL, &gSystemTable) == EFI_SUCCESS);
         if (!setjmp(gHalt)) {
             assert(LibraryCleanup(&boot) == EFI_SUCCESS);
@@ -181,7 +208,7 @@ main(void)
             assert(gScenario != 1 && gDiagnostics == 0);
             assert(gExits == (gScenario == 4 ? 8 : 1));
         }
-        assert(gAllocations == 2);
+        assert(gAllocations == 2 && gPageAllocations == 1);
         for (i = 0; i < gAllocations; i++) {
             free(gBuffers[i]);
         }

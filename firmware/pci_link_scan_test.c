@@ -80,12 +80,35 @@ PciFindDevice(
     return NULL;
 }
 
+// A handler for the attach test. It counts its calls and attaches nothing.
+static unsigned int g_attachCalls;
+static int          g_useHandler;
+// What the PciBarNeedsAddress stub answers for every BAR.
+static int          g_barNeedsAddress;
+
+static oserr_t
+__TestAttach(
+    _In_  PciDevice_t*                       device,
+    _In_  const struct PciFunctionResources* resources,
+    _Out_ void**                             attachmentOut)
+{
+    (void)device;
+    (void)resources;
+    g_attachCalls++;
+    *attachmentOut = NULL;
+    return OS_EOK;
+}
+
+static const struct PciFunctionHandler g_testHandler = {
+    .Attach = __TestAttach
+};
+
 const struct PciFunctionHandler*
 PciFunctionHandlerFind(
     _In_ const PciDevice_t* device)
 {
     (void)device;
-    return NULL;
+    return g_useHandler ? &g_testHandler : NULL;
 }
 
 void
@@ -110,6 +133,16 @@ PciDiagnoseBars(
     (void)host;
     (void)device;
     (void)bars;
+}
+
+// The probe stub leaves every BAR absent. g_barNeedsAddress stands in for a
+// BAR that PciAssignHostBars still has to place.
+int
+PciBarNeedsAddress(
+    _In_ const struct PciBar* bar)
+{
+    (void)bar;
+    return g_barNeedsAddress;
 }
 
 void
@@ -1025,6 +1058,47 @@ __BuildFirmwareState(
 // for every function and bridge that has the capability, and clears bus
 // mastering on every function that is not a bridge. A host with direct DMA
 // keeps what firmware left.
+// A function whose BARs still need an address is not attached during the
+// scan on a host whose windows are assignable. Its attachment is marked to
+// be retried after PciAssignHostBars, as RP1 needs on a BCM2712 host. On a
+// host with fixed windows nothing would place the BARs, so it is attached
+// right away.
+static void
+__TestAttachAfterPlacement(void)
+{
+    PciDevice_t* device;
+
+    __ResetModel(0, 16);
+    (void)__AddFunction(-1, 0, 0, 0x3000, 0, 0);
+    g_useHandler = 1;
+    g_barNeedsAddress = 1;
+    g_attachCalls = 0;
+    g_host.Resources.Policy = PciHostWindowsAssignable;
+    PciCheckBus(&g_root, 0);
+    CHECK(g_pciDevices.count == 1 && g_attachCalls == 0);
+    device = g_pciDevices.head->value;
+    CHECK(device->AttachmentStatus == OS_EBUSY && device->Attachment == NULL);
+
+    __ResetModel(0, 16);
+    (void)__AddFunction(-1, 0, 0, 0x3000, 0, 0);
+    g_host.Resources.Policy = PciHostWindowsFixed;
+    PciCheckBus(&g_root, 0);
+    CHECK(g_pciDevices.count == 1 && g_attachCalls == 1);
+    device = g_pciDevices.head->value;
+    CHECK(device->AttachmentStatus == OS_EOK);
+
+    // BARs that need nothing are attached during the scan on either host.
+    __ResetModel(0, 16);
+    (void)__AddFunction(-1, 0, 0, 0x3000, 0, 0);
+    g_barNeedsAddress = 0;
+    g_host.Resources.Policy = PciHostWindowsAssignable;
+    PciCheckBus(&g_root, 0);
+    CHECK(g_attachCalls == 2);
+
+    __FreeDiscoveredDevices();
+    g_useHandler = 0;
+}
+
 static void
 __TestTranslatedHostPreparation(void)
 {
@@ -1089,8 +1163,9 @@ main(void)
     __TestPendingBridgeNumbering();
     __TestScanRecovery();
     __TestTranslatedHostPreparation();
-    puts("PCI link scan: capabilities, link checks, slot limits, bridge numbering, scan recovery and "
-         "translated host preparation passed");
+    __TestAttachAfterPlacement();
+    puts("PCI link scan: capabilities, link checks, slot limits, bridge numbering, scan recovery, "
+         "translated host preparation and attach after BAR placement passed");
     return 0;
 }
 

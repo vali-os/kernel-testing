@@ -31,6 +31,10 @@ static int     g_registerResults;
 static int     g_unregisterResults;
 static oserr_t g_lastUnregisterResult;
 
+// No shutdown runs in this test (filed_storage_lifecycle_test.c covers it).
+enum VFSShutdownState VFSShutdownGetState(void) { return VFSShutdownNone; }
+void VFSShutdownLogRefusal(enum VFSShutdownRefusal what) { (void)what; abort(); }
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,

@@ -124,7 +124,7 @@ __TestMipGroup(SystemInterruptController_t* controller)
             continue;
         }
         CHECK(InterruptControllerAllocateMessage(peer, 0, INTERRUPT_MSI, &route) == OS_EOK);
-        if (atomic_load(&g_interruptTable[route.TableIndex].Descriptor)) {
+        if (atomic_load(&__TableEntry(route.TableIndex)->Descriptor)) {
             CHECK(InterruptReserveMessage(peer->Id, 0, INTERRUPT_KERNEL, &id, &route.Message) == OS_EBUSY);
         } else {
             CHECK(InterruptReserveMessage(peer->Id, 0, INTERRUPT_KERNEL, &id, &route.Message) == OS_EOK);
@@ -172,7 +172,7 @@ __TestMipGroup(SystemInterruptController_t* controller)
     // reaching a newly allocated handler, even through another host handle.
     CHECK(InterruptReserveMessage(controller->Id, 0, 0, &id, &route.Message) == OS_EOK);
     CHECK(InterruptRelease(id, 1) == OS_EOK);
-    tombstone = atomic_load(&g_interruptTable[line].Descriptor);
+    tombstone = atomic_load(&__TableEntry(line)->Descriptor);
     CHECK(tombstone && tombstone->ControllerReleased && !tombstone->Bound);
     calls = g_handlerCalls;
     InterruptHandle(NULL, line);

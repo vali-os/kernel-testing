@@ -25,6 +25,18 @@ BCM2712 = "sdhci/variants/bcm2712.c"
 # Each mutation must make an assertion in sdhci_bcm2712_test.c fail. The path
 # is relative to modules/storage, inside a copy of the source tree.
 MUTATIONS = (
+    ("SD UHS-I timings kept from the capability register", BCM2712,
+     "    capabilitiesOut->Timings &= ~SD_HOST_TIMINGS_SD_UHS;\n",
+     ""),
+    ("SDR50 tuning bit kept", BCM2712,
+     "    capabilitiesOut->Sdr50NeedsTuning = false;\n",
+     ""),
+    ("HS200 removed with the SD UHS-I timings", BCM2712,
+     "    capabilitiesOut->Timings &= ~SD_HOST_TIMINGS_SD_UHS;",
+     "    capabilitiesOut->Timings &= ~(SD_HOST_TIMINGS_SD_UHS | SD_HOST_TIMING_MMC_HS200);"),
+    ("standard decoder without the variant's corrections", BCM2712,
+     "    .InterpretCapabilities = __InterpretCapabilities,",
+     "    .InterpretCapabilities = SDHCIStandardDecodeCapabilities,"),
     ("presence not forced for broken-cd", BCM2712,
      "    if (!values->Removable || (values->Flags & SDHCI_BOARD_BROKEN_CARD_DETECT) != 0) {",
      "    if (!values->Removable) {"),
@@ -96,7 +108,7 @@ MUTATIONS = (
      "    status = __SelectDelayLineClock(controller);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
-     "    }\n"
+     "    }\n\n"
      "    status = __ApplyPresence(controller);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
@@ -104,7 +116,7 @@ MUTATIONS = (
      "    status = __ApplyPresence(controller);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
-     "    }\n"
+     "    }\n\n"
      "    status = __SelectDelayLineClock(controller);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"

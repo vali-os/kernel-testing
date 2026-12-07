@@ -1,6 +1,6 @@
 """Build an SD test program and a test image that starts it.
 
-Two test programs can be built, chosen with --program:
+Three test programs can be built, chosen with --program:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -8,6 +8,10 @@ Two test programs can be built, chosen with --program:
 - sdtiming: the SD timing test in testing/target/sdtiming. It times the parts
   of a file read (filed, grant tokens, the SD driver, the whole path) one by
   one.
+- v3dtest: the V3D board test in testing/target/v3dtest, for a Raspberry Pi
+  build. It asks the V3D driver to clear a render target and then to draw a
+  triangle with a job that Mesa made, and checks the pixels of both. It takes
+  no arguments and writes no file. Its README lists the result lines.
 
 The programs are never part of the normal build or install tree. This script
 builds the chosen one against a configured and built OS build directory, puts
@@ -66,18 +70,29 @@ ROOT = Path(__file__).resolve().parents[1]
 class Program:
     """One test program: its directory under testing/target, its sources,
     and the define that carries its argument line. The program's name is
-    also the name of its DLL and of its service manifest (<name>.yaml)."""
+    also the name of its DLL and of its service manifest (<name>.yaml).
+    A program without arguments has no define (None), and then gets no
+    argument line. protocol_sources are generated client sources from the
+    build's protocols directory that the program needs and no library
+    holds."""
 
-    def __init__(self, name, sources, arguments_define):
+    def __init__(self, name, sources, arguments_define=None, protocol_sources=()):
         self.name = name
         self.directory = ROOT / 'testing/target' / name
         self.sources = sources
         self.arguments_define = arguments_define
+        self.protocol_sources = protocol_sources
 
 
 PROGRAMS = {
     'sdtransfer': Program('sdtransfer', ('pattern.c', 'sdtransfer.c'), 'TRANSFER_ARGUMENTS'),
     'sdtiming': Program('sdtiming', ('statistics.c', 'sdtiming.c'), 'TIMING_ARGUMENTS'),
+    # The V3D board test takes no arguments. The graphics clients are in no
+    # library of the OS build, so the program compiles them itself.
+    'v3dtest': Program('v3dtest', ('test_run.c', 'test_calls.c', 'test_views.c', 'render_list.c', 'clear.c',
+                                   'tiling.c', 'triangle_job_v42.c', 'triangle_job_v71.c', 'triangle_load.c',
+                                   'triangle_image.c', 'triangle.c', 'v3dtest.c'),
+                       protocol_sources=('ctt_graphics_service_client.c', 'ctt_graphics_v3d_service_client.c')),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
 
@@ -140,19 +155,24 @@ def check_arguments(arguments):
 def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]):
     """Compile and link the program as a service DLL. Returns its path."""
     check_arguments(arguments)
+    if program.arguments_define is None and arguments:
+        raise SystemExit(f'{program.name} takes no arguments')
     compiler, target = service_flags(build)
     flags = [compiler] + target + [
         '-fms-extensions', '-ffreestanding', '-nostdlib', '-nostdlibinc', '-O2', '-Wall', '-Werror',
-        '-Wno-address-of-packed-member', '-Wno-unused-function',
-        f'-D{program.arguments_define}="{arguments}"']
+        '-Wno-address-of-packed-member', '-Wno-unused-function']
+    if program.arguments_define is not None:
+        flags.append(f'-D{program.arguments_define}="{arguments}"')
     includes = ['-I' + str(ROOT / path) for path in (
         'librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
         'librt/libgracht/include')] + ['-I' + str(build / 'protocols')]
     objects = []
+    sources = [program.directory / source for source in program.sources]
+    sources += [build / 'protocols' / source for source in program.protocol_sources]
     with log.open('w') as handle:
-        for source in program.sources:
-            output = work / (source + '.obj')
-            command = flags + includes + ['-c', str(program.directory / source), '-o', str(output)]
+        for source in sources:
+            output = work / (source.name + '.obj')
+            command = flags + includes + ['-c', str(source), '-o', str(output)]
             handle.write(' '.join(command) + '\n')
             handle.flush()
             subprocess.run(command, check=True, stdout=handle, stderr=subprocess.STDOUT, timeout=300)

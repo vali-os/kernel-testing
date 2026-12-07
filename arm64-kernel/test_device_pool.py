@@ -168,11 +168,35 @@ def run(args):
         subprocess.run(['fdtput', '-t', 'x', str(board), '/scb/pcie@7d500000', 'dma-ranges',
                         '0x02000000', '0x4', '0', '0', '0', '0x1', '0'], check=True)
         subprocess.run([str(binary), str(board), hex(0x3b400000 - POOL), str(ok), '8'], env=environment, check=True, timeout=10)
-        print(f'DT pool: {len(fixtures)} fixtures, both bundled boards and the 4 GB Pi 4 tree passed', flush=True)
+        # The Pi 4 tree with the vali-v3d overlay merged: the V3D node enables
+        # /v3dbus, whose one-cell dma-ranges window is 16 GiB long. The window
+        # only has to start inside the child cells, so the bus keeps its
+        # route and the pool is chosen as on the plain tree.
+        overlay = out / 'vali-v3d.dtbo'
+        subprocess.run(['dtc', '-@', '-q', '-I', 'dts', '-O', 'dtb', '-o', str(overlay),
+                        str(ROOT / 'boot/rpi/firmware/overlays/vali-v3d.dts')], check=True)
+        board = out / 'bcm2711-rpi-4-b-v3d.dtb'
+        subprocess.run(['fdtoverlay', '-i', str(ROOT / 'boot/rpi/firmware/bcm2711-rpi-4-b.dtb'),
+                        '-o', str(board), str(overlay)], check=True)
+        command = [str(board), hex(0x40000000 - POOL), str(ok), '0']
+        subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+        cases.append(('pi4-v3d', command))
+        print(f'DT pool: {len(fixtures)} fixtures, both bundled boards, the 4 GB Pi 4 tree and the Pi 4 tree '
+              'with the V3D enabled passed', flush=True)
         acpi = out / 'acpi-pool'
         subprocess.run(flags + [str(ROOT / path) for path in sources] + ['-o', str(acpi)], check=True)
         subprocess.run([str(acpi), cases[0][1][0], hex(0x80000000 - POOL), str(ok), '0'], env=environment, check=True)
         print('ACPI pool: unchanged 2 GiB placement and saved handoff passed', flush=True)
+        # The ACPI placement steps: below 2 GiB, below 4 GiB, then the free
+        # RAM entry with the lowest address that fits, with the log line that
+        # names the step.
+        acpi_sources = ['testing/arm64-kernel/device_pool_acpi_test.c',
+                        'kernel/arch/aarch64/common/device-pool.c',
+                        'kernel/arch/aarch64/common/boot-memory.c',
+                        'kernel/memory/memory_region.c']
+        acpi_steps = out / 'acpi-steps'
+        subprocess.run(flags + [str(ROOT / path) for path in acpi_sources] + ['-o', str(acpi_steps)], check=True)
+        subprocess.run([str(acpi_steps)], env=environment, check=True, timeout=10)
         if args.mutation_check:
             mutations = [
                 ('ignore-common-ranges', 'kernel/arch/aarch64/devicetree/device-pool-fdt.c',
@@ -186,10 +210,12 @@ def run(args):
                 ('ignore-loader-reachability', 'kernel/memory/memory_region.c',
                  'if (entry->Length - 1 > limit - entry->PhysicalBase)', 'if (false)', 'marked-crossing'),
                 ('restore-pci-32-bit-limit', 'librt/libfdt/dma.c',
-                 '__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)',
-                 '__DmaExtentValid(window->ChildBase, window->Length, '
-                 'FDT_PCI_SPACE_FROM_ATTRIBUTES(window->ChildAttributes) == FdtPciSpaceMemory32 ? '
-                 'UINT32_MAX : child->ChildLimit)', 'pci-firmware-window'),
+                 'if (window->ChildBase > child->ChildLimit ||',
+                 'if (window->ChildBase > (FDT_PCI_SPACE_FROM_ATTRIBUTES(window->ChildAttributes) == '
+                 'FdtPciSpaceMemory32 ? UINT32_MAX : child->ChildLimit) ||', 'pci-firmware-window'),
+                ('restore-child-cell-extent', 'librt/libfdt/dma.c',
+                 '!__DmaExtentValid(window->ChildBase, window->Length, UINT64_MAX)',
+                 '!__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)', 'pi4-v3d'),
             ]
             for name, source, before, after, case in mutations:
                 content = (ROOT / source).read_text()
@@ -204,7 +230,39 @@ def run(args):
                 result = subprocess.run([str(target), *command], env=environment, capture_output=True, timeout=10)
                 assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
                 print('Rejected mutation:', name, flush=True)
-
+            # The ACPI placement steps, each checked with the ACPI step test.
+            source = 'kernel/arch/aarch64/common/device-pool.c'
+            step_mutations = [
+                ('acpi-4gib-step-first',
+                 '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow2GiB },\n'
+                 '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }',
+                 '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB },\n'
+                 '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow2GiB }'),
+                ('acpi-second-step-2gib',
+                 '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }',
+                 '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow4GiB }'),
+                ('acpi-last-step-highest',
+                 '    status = __FitLowestEntry(boot, pool);',
+                 '    status = SystemMemoryFitDeviceRegion(boot, ARM64_DEVICE_POOL_SIZE, UINT64_MAX,\n'
+                 '                                         ARM64_BLOCK_SIZE, &pool->Base, &pool->Length);'),
+                ('acpi-highest-entry-first', 'if (next == NULL || entry->PhysicalBase < next->PhysicalBase) {',
+                 'if (next == NULL || entry->PhysicalBase > next->PhysicalBase) {'),
+                ('acpi-placement-not-recorded', '            g_poolPlacement = step->Placement;', '            ;'),
+                ('acpi-lowest-ram-not-recorded', '        g_poolPlacement = DevicePoolLowestRam;', '        ;'),
+                ('acpi-no-32-bit-warning', '    if (g_poolPlacement == DevicePoolLowestRam) {', '    if (false) {'),
+            ]
+            for name, old, after in step_mutations:
+                content = (ROOT / source).read_text()
+                assert content.count(old) == 1, name
+                mutant = out / (name + '.c')
+                mutant.write_text(content.replace(old, after))
+                selected = [str(mutant) if path == source else str(ROOT / path) for path in acpi_sources]
+                target = out / name
+                subprocess.run(flags + ['-Wno-unused-function', '-I', str((ROOT / source).parent)] + selected +
+                               ['-o', str(target)], check=True)
+                result = subprocess.run([str(target)], env=environment, capture_output=True, timeout=10)
+                assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
+                print('Rejected mutation:', name, flush=True)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

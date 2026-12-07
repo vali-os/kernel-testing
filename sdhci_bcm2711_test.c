@@ -1163,6 +1163,155 @@ __TestEngine(void)
     printf("BCM2711 engine requests passed\n");
 }
 
+// ---------------------------------------------------------------------------
+// SD UHS-I on the Raspberry Pi 4 host
+// ---------------------------------------------------------------------------
+
+// Calls of the test board's switch hook.
+static uint32_t g_switchCalls;
+
+// The Raspberry Pi 4 slot powers up at 3.3 V.
+static oserr_t
+__BoardSelectSignal(
+    _In_  SDHCIController_t* controller,
+    _Out_ enum SDBusSignal*  signalOut)
+{
+    assert(controller->BoardContext == &g_platformMarker);
+    *signalOut = SDBusSignal330;
+    return OS_EOK;
+}
+
+// Stands in for the platform hook that moves "vqmmc" to 1.8 V.
+static oserr_t
+__BoardSwitchTo180(
+    _In_ SDHCIController_t* controller)
+{
+    assert(controller->BoardContext == &g_platformMarker);
+    g_switchCalls++;
+    __Record(EventSupplyVoltage, 0, 0, (uint32_t)SDBusSignal180);
+    return OS_EOK;
+}
+
+// The index of the first 32-bit write of the word at offset from start on,
+// or -1.
+static int
+__FindWordWrite(
+    _In_ uint32_t offset,
+    _In_ uint32_t start)
+{
+    uint32_t i;
+
+    for (i = start; i < g_eventCount; i++) {
+        if (g_events[i].Kind == EventWrite && g_events[i].Offset == offset) {
+            assert(g_events[i].Width == 4);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// The wait that follows the event at index, or zero when none does.
+static uint64_t
+__StallAfter(
+    _In_ int index)
+{
+    uint32_t i;
+
+    for (i = 0; i < g_stallCount; i++) {
+        if (g_stallList[i].EventIndex == (uint32_t)index + 1) {
+            return g_stallList[i].LengthUs;
+        }
+    }
+    return 0;
+}
+
+// Host control 2 was never written on this host before SD UHS-I. Its 16-bit
+// writes go out as the word at 0x3C with the read-only Auto CMD status kept,
+// its reads and the data line levels come from 32-bit reads, and the write
+// delay applies while the card clock is stopped.
+static void
+__TestSdUhs(void)
+{
+    SDBusSettings_t settings;
+    uint32_t        clockHz;
+    uint32_t        lines;
+    uint32_t        mark;
+    int             hook;
+    int             word;
+
+    __ConfigureHost(BOARD_CAPABILITIES);
+    g_board.SelectSignalVoltage = __BoardSelectSignal;
+    g_board.SwitchSignalTo180 = __BoardSwitchTo180;
+    g_boardValues.Flags = SDHCI_BOARD_SIGNAL_SWITCH;
+    g_switchCalls = 0;
+    assert(__PrepareBoard() == OS_EOK);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+
+    // The host's words give SDR12, SDR25, SDR50 and DDR50, with tuning at
+    // SDR50 and DDR50.
+    assert(g_controller.Host.Limits.SignalVoltages == (SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180));
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMINGS_SD_UHS) ==
+        (SD_HOST_TIMING_SD_SDR12 | SD_HOST_TIMING_SD_SDR25 | SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50));
+    assert(g_controller.Host.Limits.TuningTimings == (SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50));
+
+    // Power on at 3.3 V and the setup clock.
+    settings = __Settings(CLOCK_400K, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
+    assert(SDHCIBusSet(&g_controller, &settings, &clockHz) == OS_EOK);
+    __StoreRegister(SDHCI_AUTO_CMD_STATUS, 2, 0x0055U);
+
+    // The switch with the clock stopped: the hook, then the 1.8 V bit as
+    // one word write that keeps the Auto CMD status, followed by the wait of
+    // a stopped clock.
+    settings = __Settings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
+    settings.Signal = SDBusSignal180;
+    mark = __Mark();
+    assert(SDHCIBusSet(&g_controller, &settings, &clockHz) == OS_EOK);
+    assert(g_switchCalls == 1);
+    hook = __Find(EventSupplyVoltage, 0, ANY_VALUE, mark);
+    word = __FindWordWrite(SDHCI_AUTO_CMD_STATUS, mark);
+    assert(hook >= 0 && word > hook);
+    assert(g_events[word].Value == ((SDHCI_HOST_CONTROL2_1V8_ENABLE << 16) | 0x0055U));
+    assert(__StallAfter(word) == SDHCIBcm2711WriteDelayUs(0));
+    assert(__ReadsSince((uint32_t)word, SDHCI_AUTO_CMD_STATUS) >= 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+    assert(__LoadRegister(SDHCI_AUTO_CMD_STATUS, 2) == 0x0055U);
+
+    // The data line levels after the switch: DAT0 low, the others high.
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE & ~SDHCI_PRESENT_DAT0_LEVEL);
+    assert(SDHCIBusGetDataLines(&g_controller, &lines) == OS_EOK);
+    assert(lines == (SD_DATA_LINE_DAT1 | SD_DATA_LINE_DAT2 | SD_DATA_LINE_DAT3));
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    assert(SDHCIBusGetDataLines(&g_controller, &lines) == OS_EOK);
+    assert(lines == (SD_DATA_LINE_DAT0 | SD_DATA_LINE_DAT1 | SD_DATA_LINE_DAT2 | SD_DATA_LINE_DAT3));
+
+    // SDR50 on four lines at 25 MHz: the bus speed mode goes into the upper
+    // half with the 1.8 V bit, the lower half is kept, and no write waits.
+    settings = __Settings(CLOCK_25M, SDBusWidth4, SDBusTimingSdSdr50, SDBusPowerOn);
+    settings.Signal = SDBusSignal180;
+    assert(SDHCIBusSet(&g_controller, &settings, &clockHz) == OS_EOK);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) ==
+        (SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_SDR50));
+    assert(__LoadRegister(SDHCI_AUTO_CMD_STATUS, 2) == 0x0055U);
+
+    // Execute Tuning: set with a word write that keeps the rest of host
+    // control 2 and the Auto CMD status, and read back from the word.
+    mark = __Mark();
+    assert(SDHCITuningBegin(&g_controller) == OS_EOK);
+    word = __FindWordWrite(SDHCI_AUTO_CMD_STATUS, mark);
+    assert(word >= 0);
+    assert(g_events[word].Value == (((uint32_t)(SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_SDR50 |
+        SDHCI_HOST_CONTROL2_EXEC_TUNING) << 16) | 0x0055U));
+    assert(__StallAfter(word) == 0);
+    assert(SDHCITuningCheck(&g_controller) == SDHCITuningNextBlock);
+    __StoreRegister(SDHCI_HOST_CONTROL2, 2, SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_SDR50 |
+        SDHCI_HOST_CONTROL2_TUNED_CLOCK);
+    assert(SDHCITuningCheck(&g_controller) == SDHCITuningTuned);
+    assert(SDHCITuningEnd(&g_controller) == OS_EOK);
+    __ExpectWordAccessesOnly();
+    __DestroyAll(&g_controller);
+    printf("BCM2711 SD UHS-I passed\n");
+}
+
 int
 main(void)
 {
@@ -1174,6 +1323,7 @@ main(void)
     __TestCapabilities();
     __TestBoardHooks();
     __TestEngine();
+    __TestSdUhs();
     printf("BCM2711 variant tests passed\n");
     return 0;
 }

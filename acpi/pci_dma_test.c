@@ -438,6 +438,41 @@ __Translated(void)
     assert(g_translatedQueries == 0);
 }
 
+// A root whose _CCA says Zero is refused by the namespace check, which runs
+// before the IORT is read, so neither the direct nor the translated answer is
+// asked for, even when both would succeed.
+static void
+__NoncoherentBeforeIort(void)
+{
+    __Reset();
+    __Add(g_root, "_CCA", ACPI_TYPE_INTEGER)->Value = 0;
+    g_translatedStatus = OS_EOK;
+    __Check(OS_ENOTSUPPORTED);
+    assert(g_queries == 0 && g_translatedQueries == 0);
+}
+
+// The PCI roots of the Snapdragon X2 Elite laptop: each PCIn device has a
+// _CCA method that returns One, and no _DMA. The IORT root states 40 bits and
+// sends every requester ID to the SMMUv3, so the IORT refuses direct DMA and
+// the answer depends on a started SMMU unit: translated in the SMMU build,
+// refused without it.
+static void
+__LaptopRoots(void)
+{
+    __Reset();
+    __Add(g_root, "_CCA", ACPI_TYPE_METHOD)->Value = 1;
+    g_directStatus = OS_ENOTSUPPORTED;
+    g_translatedStatus = OS_EOK;
+#if defined(VALI_ARM64_SMMU)
+    __CheckAnswer(OS_EOK, ACPI_PCI_DMA_TRANSLATED);
+    assert(g_queries == 1 && g_translatedQueries == 1);
+#else
+    __Check(OS_ENOTSUPPORTED);
+    assert(g_queries == 1 && g_translatedQueries == 0);
+#endif
+    assert(g_evaluations != 0);
+}
+
 static void
 __NamespaceProperties(void)
 {
@@ -472,6 +507,8 @@ main(void)
     __Restrictions();
     __Failures();
     __Translated();
+    __NoncoherentBeforeIort();
+    __LaptopRoots();
     puts("ACPI PCI DMA policy: PASS");
     return 0;
 }

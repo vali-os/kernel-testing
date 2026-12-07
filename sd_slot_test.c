@@ -282,6 +282,13 @@ struct CardModel {
     uint32_t AccessMode;
     // eMMC only: the EXT_CSD, which CMD6 changes.
     uint8_t  ExtCsd[512];
+    // SD UHS-I: the card answers S18A when ACMD41 asks for 1.8 V, and these
+    // are its group 1 functions at 1.8 V (bit 0 SDR12 to bit 4 DDR50).
+    bool     Uhs;
+    uint16_t UhsSupport;
+    // Where the card is in the switch to 1.8 V: 0 at 3.3 V, 1 after CMD11
+    // with its lines held low, 2 at 1.8 V.
+    int      SignalState;
 };
 
 struct Fault {
@@ -471,11 +478,17 @@ __AnswerSwitch(
     uint32_t   function = request->Argument & 0xFU;
     SDResult_t result;
 
+    uint16_t   support = 0x8003U;
+
+    // At 1.8 V the card offers its SD UHS functions instead.
+    if (g_model.SignalState == 2) {
+        support = (uint16_t)(0x8000U | g_model.UhsSupport);
+    }
     memset(g_controlBuffer.Memory, 0, 64);
     g_controlBuffer.Memory[1] = 100;
-    g_controlBuffer.Memory[12] = 0x80;
-    g_controlBuffer.Memory[13] = 0x03;
-    if (function > 1U) {
+    g_controlBuffer.Memory[12] = (uint8_t)(support >> 8);
+    g_controlBuffer.Memory[13] = (uint8_t)support;
+    if ((support & (1U << function)) == 0) {
         function = 0xFU;
     } else if ((request->Argument & 0x80000000U) != 0) {
         g_model.AccessMode = function;
@@ -577,7 +590,19 @@ __AnswerByOpcode(
         case SD_ACMD_SD_SEND_OP_COND:
             assert(appCommand);
             g_model.State = SD_STATE_READY;
+            if (g_model.Uhs && (request->Argument & SD_OCR_S18R) != 0) {
+                return __Success(0x00FF8000U | SD_OCR_READY | SD_OCR_CCS | SD_OCR_S18A);
+            }
             return __Success(0x00FF8000U | SD_OCR_READY | SD_OCR_CCS);
+        case SD_CMD_VOLTAGE_SWITCH:
+            assert(g_model.Uhs && g_model.SignalState == 0);
+            g_model.SignalState = 1;
+            return __Success(__CardStatus());
+        case SD_CMD_SEND_TUNING_BLOCK:
+            assert(g_model.SignalState == 2);
+            result = __Success(0);
+            result.Response[0] = 0;
+            return result;
         case SD_CMD_ALL_SEND_CID:
             result = __Success(0);
             memcpy(result.Response, g_model.Label == 'A' ? g_cidA : g_cidB, sizeof(g_cidA));
@@ -699,8 +724,12 @@ static int           g_setupCount;
 // Width and timing of the last SetBus call, to log each change.
 static enum SDBusWidth  g_busWidth;
 static enum SDBusTiming g_busTiming;
-// Signaling voltage the host lists, which every SetBus call must name.
+// Signaling voltage the host lists, which every SetBus call must name on a
+// host that lists one voltage.
 static enum SDBusSignal g_hostSignal;
+// Power and signaling voltage of the last SetBus call.
+static enum SDBusPower  g_busPower;
+static enum SDBusSignal g_busSignal;
 // The host's sampling point is tuned: set when a tuning request succeeds,
 // cleared by every SetBus and Reset, as host.h describes. A failed request
 // leaves it set, because the host's line reset keeps the sampling point.
@@ -728,18 +757,20 @@ __FakeSubmit(
         g_setupTimes[g_setupCount++ % 64] = g_nowUs;
     }
     if (request->Direction == SDDataRead || request->Direction == SDDataWrite) {
-        if (g_busTiming == SDBusTimingMmcHs200 && !g_hostTuned) {
-            fprintf(stderr, "CMD%u moves data at HS200 without tuning\n", request->Opcode);
+        bool tuningTiming = (g_host.Limits.TuningTimings & SDBusTimingBit(g_busTiming)) != 0;
+
+        if (tuningTiming && !g_hostTuned) {
+            fprintf(stderr, "CMD%u moves data at timing %u without tuning\n", request->Opcode, g_busTiming);
         }
-        assert(g_busTiming != SDBusTimingMmcHs200 || g_hostTuned);
+        assert(!tuningTiming || g_hostTuned);
     }
     if (request->Direction == SDDataNone) {
         __Event("CMD%u arg=0x%x mask=0x%x", request->Opcode, request->Argument, request->CardErrorMask);
     } else if (request->Direction == SDDataTuning) {
-        // A tuning request has no buffer (host.h), and only a host that
-        // lists HS200 gets one.
+        // A tuning request has no buffer (host.h), and the host takes one
+        // only at a timing in its TuningTimings.
         assert(request->Data.Segments == NULL && request->Data.Length == 0 && request->BlockCount == 1);
-        assert((g_host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+        assert((g_host.Limits.TuningTimings & SDBusTimingBit(g_busTiming)) != 0);
         __Event("tuning CMD%u card=%c blocks=%u size=%u", request->Opcode,
                 g_model.Present ? g_model.Label : '-', request->BlockCount, request->BlockSize);
     } else {
@@ -768,6 +799,40 @@ __FakeSubmit(
     return OS_EOK;
 }
 
+// The signaling voltage of a SetBus call. A host that lists one voltage gets
+// that voltage every time. A host that lists both powers up at 3.3 V, goes
+// back to 3.3 V only with power off, and accepts one switch from 3.3 V to
+// 1.8 V while the card has power, with the clock stopped (host.h).
+static void
+__CheckSignal(
+    _In_ const SDBusSettings_t* settings)
+{
+    uint32_t bothVoltages = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+
+    if ((g_host.Limits.SignalVoltages & bothVoltages) != bothVoltages) {
+        assert(settings->Signal == g_hostSignal);
+        return;
+    }
+    if (settings->Power == SDBusPowerOff || g_busPower == SDBusPowerOff) {
+        assert(settings->Signal == SDBusSignal330);
+        return;
+    }
+    if (settings->Signal != g_busSignal) {
+        assert(g_busSignal == SDBusSignal330 && settings->Signal == SDBusSignal180 && settings->ClockHz == 0);
+    }
+}
+
+// Data line levels: low while the card switches after CMD11, high otherwise.
+static oserr_t
+__FakeGetDataLines(
+    _In_  struct SDHost* host,
+    _Out_ uint32_t*      linesOut)
+{
+    assert(host == &g_host && g_pending == NULL);
+    *linesOut = g_model.SignalState == 1 ? 0x0U : 0xFU;
+    return OS_EOK;
+}
+
 static oserr_t
 __FakeSetBus(
     _In_  struct SDHost*         host,
@@ -776,9 +841,12 @@ __FakeSetBus(
 {
     assert(host == &g_host && g_pending == NULL);
     assert(settings->ClockHz == 0 || settings->ClockHz >= g_host.Limits.MinimumClockHz);
-    // The slot host lists one voltage, and every bus change names it.
-    assert(settings->Signal == g_hostSignal);
+    __CheckSignal(settings);
     assert((SDBusTimingBit(settings->Timing) & g_host.Limits.Timings) != 0);
+    // Every SD UHS timing comes with four lines at 1.8 V (host.h).
+    if ((SDBusTimingBit(settings->Timing) & SD_HOST_TIMINGS_SD_UHS) != 0) {
+        assert(settings->Width == SDBusWidth4 && settings->Signal == SDBusSignal180);
+    }
     // HS400 with enhanced strobe always comes with eight lines (host.h).
     assert(settings->Timing != SDBusTimingMmcHs400Es || settings->Width == SDBusWidth8);
     g_hostTuned = false;
@@ -789,6 +857,16 @@ __FakeSetBus(
             return g_powerOffStatus;
         }
     }
+    if (settings->Power == SDBusPowerOff) {
+        g_model.SignalState = 0;
+    } else if (settings->Signal != g_busSignal) {
+        __Event("signal %s", settings->Signal == SDBusSignal180 ? "1.8 V" : "3.3 V");
+    }
+    if (g_model.SignalState == 1 && settings->Signal == SDBusSignal180 && settings->ClockHz != 0) {
+        g_model.SignalState = 2;
+    }
+    g_busPower = settings->Power;
+    g_busSignal = settings->Signal;
     *clockHzOut = settings->ClockHz;
     if (settings->Width != g_busWidth || settings->Timing != g_busTiming) {
         g_busWidth = settings->Width;
@@ -911,6 +989,7 @@ static const SDHostOperations_t g_operations = {
     .Stop = __FakeStop,
     .Reset = __FakeReset,
     .GetCardState = __FakeGetCardState,
+    .GetDataLines = __FakeGetDataLines,
     .Schedule = __FakeSchedule,
     .CancelWork = __FakeCancelWork,
     .SetEventHandler = __FakeSetEventHandler
@@ -1630,6 +1709,8 @@ __Reset(void)
     g_busWidth = SDBusWidth1;
     g_busTiming = SDBusTimingDefault;
     g_hostSignal = SDBusSignal330;
+    g_busPower = SDBusPowerOff;
+    g_busSignal = SDBusSignal330;
     g_hostTuned = false;
     g_refuseScheduleFunction = NULL;
     g_refuseScheduleDelayUs = 0;
@@ -1765,6 +1846,23 @@ __SetupsBetween(
         }
     }
     return count;
+}
+
+// Runs the slot until card setup number count has started, and then 300 ms
+// more, which is enough for that setup to end. The next probe of an empty
+// slot starts 1 s after the end of a setup, so no other setup starts in that
+// time. A test uses this to change the faults between two setups.
+static void
+__RunSetup(
+    _In_ int count)
+{
+    uint64_t deadlineUs = g_nowUs + 60 * SECOND_US;
+
+    while (g_setupCount < count) {
+        assert(g_nowUs < deadlineUs);
+        __Run(1000);
+    }
+    __Run(300000);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -2916,6 +3014,7 @@ static void
 TestSetupLimitsAfterFailures(void)
 {
     int mark;
+    int i;
 
     // A width failure: the next setup has no ACMD6 and ends at one line,
     // high speed.
@@ -2954,18 +3053,26 @@ TestSetupLimitsAfterFailures(void)
     assert(__CountLogs("card ready, 4 data lines, default speed, 25000000 Hz") == 1);
     __StopSlot(OS_EOK);
 
-    // Both limits, and the limit of three failed setups still holds: width,
-    // speed and then a plain failure leave the card unused.
+    // Both limits, and the limit of three failed setups still holds. The
+    // width failure and the speed failure lower a limit each and are not
+    // counted, so it takes three plain failures after them to leave the card
+    // unused. The plain failures are added after the second setup, because
+    // CMD2 comes before ACMD6 and CMD6 in every setup.
     __ResetHighSpeed();
     __InsertCard('A');
     __FaultApp(SD_CMD_SWITCH_FUNC, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC);
     __Fault(SD_CMD_SWITCH_FUNC, OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, true);
-    __Fault(SD_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
     __StartSlot(false);
-    __Run(2500000);
-    assert(g_setupCount == 3 && !__AnyListed());
+    __RunSetup(2);
     assert(__CountLogs("the next setup uses one data line") == 1);
     assert(__CountLogs("the switch to high speed, the next setup leaves it out") == 1);
+    for (i = 0; i < 3; i++) {
+        __Fault(SD_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    }
+    __RunSetup(4);
+    assert(__CountLogs("card setup failed 3 times in a row") == 0);
+    __RunSetup(5);
+    assert(g_setupCount == 5 && !__AnyListed());
     assert(__CountLogs("card setup failed 3 times in a row") == 1);
     // The card is left unused, so its limits are gone: the quiet probe 10 s
     // later tries every feature again and finds the card working.
@@ -3095,6 +3202,183 @@ TestRecoveryLadderHighSpeed(void)
     assert(__CountLogs("recovery 2 within 60 s, slower timing") == 1);
     __StopSlot(OS_EOK);
     printf("Recovery ladder from high speed passed\n");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// SD UHS-I.
+
+// The slot host with both voltages and every SD UHS-I timing, up to 208 MHz.
+// It tunes at SDR104 and SDR50.
+static void
+__ResetUhs(void)
+{
+    __ResetHighSpeed();
+    g_host.Limits.MaximumClockHz = 208000000U;
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+    g_host.Limits.Timings |= SD_HOST_TIMINGS_SD_UHS;
+    g_host.Limits.TuningTimings = SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_SDR50;
+}
+
+// A card that accepts 1.8 V, with the group 1 functions of support at 1.8 V
+// (bit 0 SDR12 to bit 4 DDR50).
+static void
+__InsertUhsCard(
+    _In_ char     label,
+    _In_ uint16_t support)
+{
+    __InsertCard(label);
+    g_model.Uhs = true;
+    g_model.UhsSupport = support;
+}
+
+// A failed switch to 1.8 V blocks every SD UHS timing without counting the
+// failure. The next setup stays at 3.3 V with high speed. The limit goes
+// away with the card.
+static void
+TestUhsSignalFailure(void)
+{
+    int mark;
+    int i;
+
+    __ResetUhs();
+    __InsertUhsCard('A', 0x1FU);
+    __Fault(SD_CMD_VOLTAGE_SWITCH, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    __StartSlot(true);
+    __Run(400000);
+    assert(g_setupCount == 1 && !__AnyListed());
+    __Expect("CMD41 arg=0x41300000", 0);
+    assert(__CountLogs("card setup failed in the switch to 1.8 V, the next setup stays at 3.3 V") == 1);
+    mark = g_eventCount;
+    __Run(2 * SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __Expect("CMD41 arg=0x40300000", mark);
+    assert(__Find("CMD11", mark) < 0 && __Find("signal 1.8 V", mark) < 0);
+    __Expect("data CMD6 card=A arg=0x80fffff1", mark);
+    assert(__CountLogs("card ready, 4 data lines, high speed, 50000000 Hz") == 1);
+
+    // Card B, put in after A was removed, switches to 1.8 V again.
+    __PullCard();
+    __SendEvent(SDHostEventCardRemoved);
+    __Run(SECOND_US);
+    assert(!__AnyListed());
+    mark = g_eventCount;
+    __InsertUhsCard('B', 0x1FU);
+    __SendEvent(SDHostEventCardInserted);
+    __Run(SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID + 1);
+    __Expect("CMD11", mark);
+    __Expect("signal 1.8 V", mark);
+    __Expect("tuning CMD19 card=B blocks=1 size=64", mark);
+    assert(__CountLogs("card ready, 4 data lines, UHS SDR104, 208000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+
+    // The failed switch is not counted: three plain failures after it are
+    // needed to leave the card unused. A second failed switch would block
+    // nothing new, so it does not come up.
+    __ResetUhs();
+    __InsertUhsCard('A', 0x1FU);
+    __Fault(SD_CMD_VOLTAGE_SWITCH, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    __StartSlot(false);
+    __RunSetup(1);
+    for (i = 0; i < 3; i++) {
+        __Fault(SD_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    }
+    __RunSetup(3);
+    assert(__CountLogs("card setup failed 3 times in a row") == 0);
+    __RunSetup(4);
+    assert(g_setupCount == 4 && !__AnyListed());
+    assert(__CountLogs("card setup failed 3 times in a row") == 1);
+    __StopSlot(OS_EOK);
+    printf("SD UHS-I signal failure in the slot passed\n");
+}
+
+// Each failed UHS timing is blocked without counting the failure: SDR104,
+// then DDR50, then SDR50, and with all three gone the card runs at 3.3 V.
+static void
+TestUhsTimingFailures(void)
+{
+    int mark;
+
+    __ResetUhs();
+    __InsertUhsCard('A', 0x1FU);
+    __Fault(SD_CMD_SEND_TUNING_BLOCK, OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, true);
+    __FaultArgument(SD_CMD_SWITCH_FUNC, 0x80FFFFF4U, OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC);
+    __FaultArgument(SD_CMD_SWITCH_FUNC, 0x80FFFFF2U, OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC);
+    __StartSlot(false);
+    __RunSetup(3);
+    assert(!__AnyListed());
+    assert(__CountLogs("card setup failed in the switch to UHS SDR104, the next setup leaves it out") == 1);
+    assert(__CountLogs("card setup failed in the switch to UHS DDR50, the next setup leaves it out") == 1);
+    assert(__CountLogs("card setup failed in the switch to UHS SDR50, the next setup leaves it out") == 1);
+    // None of the three was counted, or the third would have left the card
+    // unused.
+    assert(__CountLogs("card setup failed 3 times in a row") == 0);
+    mark = g_eventCount;
+    __Run(2 * SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __Expect("CMD41 arg=0x40300000", mark);
+    assert(__Find("CMD11", mark) < 0);
+    assert(__CountLogs("card ready, 4 data lines, high speed, 50000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+
+    // SDR25 is used by a card that has nothing faster left: SDR104 failed,
+    // and the card offers neither DDR50 nor SDR50.
+    __ResetUhs();
+    __InsertUhsCard('A', 0x0BU);
+    __Fault(SD_CMD_SEND_TUNING_BLOCK, OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, true);
+    __StartSlot(false);
+    __Run(400000);
+    mark = g_eventCount;
+    __Run(2 * SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __Expect("data CMD6 card=A arg=0x80fffff1", mark);
+    assert(__CountLogs("card ready, 4 data lines, UHS SDR25, 50000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+    printf("SD UHS-I timing failures in the slot passed\n");
+}
+
+// The recovery ladder from a UHS timing blocks it, so the next setup uses
+// the next UHS timing. At SDR12 it halves the clock instead.
+static void
+TestUhsRecoveryLadder(void)
+{
+    int mark;
+
+    __ResetUhs();
+    __InsertUhsCard('A', 0x1FU);
+    __StartSlot(true);
+    __Run(SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    assert(__CountLogs("card ready, 4 data lines, UHS SDR104, 208000000 Hz") == 1);
+    mark = __FailOneRead(1);
+    __ExpectAnswer(1, OS_EOK, 1);
+    __Expect("tuning CMD19", mark);
+    __Expect("clock 208000000", mark);
+    __Run(10 * SECOND_US);
+    mark = __FailOneRead(2);
+    __ExpectAnswer(2, OS_EOK, 1);
+    __Expect("data CMD6 card=A arg=0x80fffff4", mark);
+    assert(__Find("tuning CMD19", mark) < 0);
+    assert(__CountLogs("the card ran at UHS SDR104, the next setup leaves it out") == 1);
+    assert(__CountLogs("card ready, 4 data lines, UHS DDR50, 50000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+
+    // A card at SDR12 gets half the clock, and stays at SDR12.
+    __ResetUhs();
+    __InsertUhsCard('A', 0x01U);
+    __StartSlot(true);
+    __Run(SECOND_US);
+    assert(__CountLogs("card ready, 4 data lines, UHS SDR12, 25000000 Hz") == 1);
+    __FailOneRead(1);
+    __Run(10 * SECOND_US);
+    mark = __FailOneRead(2);
+    __ExpectAnswer(2, OS_EOK, 1);
+    __Expect("data CMD6 card=A arg=0x80fffff0", mark);
+    __Expect("clock 12500000", mark);
+    assert(__CountLogs("the card ran at UHS SDR12") == 0);
+    assert(__CountLogs("card ready, 4 data lines, UHS SDR12, 12500000 Hz") == 1);
+    __StopSlot(OS_EOK);
+    printf("SD UHS-I recovery ladder passed\n");
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -3272,6 +3556,7 @@ __ResetHs200(void)
 {
     __ResetEightLines();
     g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS200;
+    g_host.Limits.TuningTimings = SD_HOST_TIMING_MMC_HS200;
     g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_180;
     g_host.Limits.MaximumClockHz = 200000000U;
     g_hostSignal = SDBusSignal180;
@@ -3418,6 +3703,9 @@ TestMmcHs200Ladder(void)
 #define SWITCH_HIGH_SPEED   0x3B90101U
 #define SWITCH_DDR_STROBE   0x3B78601U
 #define SWITCH_HS400        0x3B90301U
+// The CMD6 arguments of the width part: BUS_WIDTH to eight and to four lines.
+#define SWITCH_EIGHT_LINES  0x3B70201U
+#define SWITCH_FOUR_LINES   0x3B70101U
 
 // The HS200 slot host that lists HS400 with enhanced strobe as well.
 static void
@@ -3510,24 +3798,99 @@ TestMmcHs400Es(void)
     assert(__CountLogs("card ready, 8 data lines, high speed, 52000000 Hz") == 1);
     __StopSlot(OS_EOK);
 
-    // Three failed timings in a row reach the limit of three failed setups,
-    // so the card stays unused before default timing is tried. The first
-    // switch to high speed is the one on the way to HS400, the second is the
-    // one of the high speed part.
+    // Failures at HS400 with enhanced strobe, at HS200 and at high speed.
+    // Each one blocks a timing and is not counted as a failed setup, so the
+    // fourth setup brings the device up at default timing and it becomes a
+    // disk. The first switch to high speed is the one on the way to HS400,
+    // the second is the one of the high speed part.
     __ResetHs400Es();
     __InsertHs400EsMmc('A');
     __FaultArgument(MMC_CMD_SWITCH, SWITCH_HIGH_SPEED, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
     __Fault(MMC_CMD_SEND_TUNING_BLOCK_HS200, OS_EDEVFAULT, 0, true);
     __FaultArgument(MMC_CMD_SWITCH, SWITCH_HIGH_SPEED, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
     __StartSlot(false);
-    __Run(4 * SECOND_US);
-    assert(g_setupCount == 3 && !__AnyListed());
+    __Run(5 * SECOND_US);
+    assert(g_setupCount == 4 && __ListedId() == FIRST_STORAGE_ID);
     assert(__CountLogs("card setup failed in the switch to HS400 with enhanced strobe") == 1);
     assert(__CountLogs("card setup failed in the switch to HS200") == 1);
     assert(__CountLogs("card setup failed in the switch to high speed") == 1);
-    assert(__CountLogs("card setup failed 3 times in a row") == 1);
+    assert(__CountLogs("card setup failed 3 times in a row") == 0);
+    assert(__CountLogs("card ready, 8 data lines, default speed, 26000000 Hz") == 1);
     __StopSlot(OS_EOK);
     printf("eMMC device at HS400 with enhanced strobe passed\n");
+}
+
+static void
+TestUncountedSetupFailures(void)
+{
+    uint64_t failedUs;
+    int      i;
+
+    // The most failures that lower a limit on an MMC device: the three
+    // timings above default at eight lines, then the width steps from eight
+    // lines to four and from four to one. None of the five is counted, and
+    // only the three plain failures after them leave the card unused, at the
+    // eighth setup. Each fault is added just before its setup, because the
+    // earlier setups send the same commands.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_HIGH_SPEED, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __StartSlot(false);
+    __RunSetup(1);
+    assert(__CountLogs("card setup failed in the switch to HS400 with enhanced strobe") == 1);
+    __Fault(MMC_CMD_SEND_TUNING_BLOCK_HS200, OS_EDEVFAULT, 0, true);
+    __RunSetup(2);
+    assert(__CountLogs("card setup failed in the switch to HS200") == 1);
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_HIGH_SPEED, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __RunSetup(3);
+    assert(__CountLogs("card setup failed in the switch to high speed") == 1);
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_EIGHT_LINES, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __RunSetup(4);
+    assert(__CountLogs("the next setup uses at most four") == 1);
+    __FaultArgument(MMC_CMD_SWITCH, SWITCH_FOUR_LINES, OS_ETIMEOUT, SD_TRANSPORT_BUSY_TIMEOUT);
+    __RunSetup(5);
+    assert(__CountLogs("the next setup uses one data line") == 1);
+    assert(__CountLogs("card setup failed 3 times in a row") == 0);
+    for (i = 0; i < 3; i++) {
+        __Fault(MMC_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    }
+    __RunSetup(7);
+    assert(__CountLogs("card setup failed 3 times in a row") == 0);
+    __RunSetup(8);
+    assert(g_setupCount == 8 && !__AnyListed());
+    assert(__CountLogs("card setup failed 3 times in a row") == 1);
+    // No ninth setup before the quiet probe 10 s later. The limits were
+    // cleared when the card was left unused, so that probe tries every
+    // feature again, and the device comes up at HS400 with enhanced strobe.
+    failedUs = g_nowUs;
+    __Run(9 * SECOND_US);
+    assert(__SetupsBetween(failedUs, g_nowUs) == 0);
+    __Run(2 * SECOND_US);
+    assert(g_setupCount == 9 && __ListedId() == FIRST_STORAGE_ID);
+    assert(__CountLogs("card ready, 8 data lines, HS400 with enhanced strobe, 200000000 Hz") == 1);
+    __StopSlot(OS_EOK);
+
+    // Plain failures on both sides of one that lowers a limit still add up:
+    // a plain failure, a speed failure, and two more plain failures leave
+    // the card unused at the fourth setup. Each fault is added just before
+    // its setup, because CMD2 comes before CMD6 in every setup.
+    __ResetHighSpeed();
+    __InsertCard('A');
+    __Fault(SD_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    __StartSlot(false);
+    __RunSetup(1);
+    __Fault(SD_CMD_SWITCH_FUNC, OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, true);
+    __RunSetup(2);
+    __Fault(SD_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    __Fault(SD_CMD_ALL_SEND_CID, OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    __RunSetup(4);
+    // A fifth setup would start 1 s after the fourth.
+    __Run(2 * SECOND_US);
+    assert(g_setupCount == 4 && !__AnyListed());
+    assert(__CountLogs("the switch to high speed, the next setup leaves it out") == 1);
+    assert(__CountLogs("card setup failed 3 times in a row") == 1);
+    __StopSlot(OS_EOK);
+    printf("Uncounted setup failures passed\n");
 }
 
 static void
@@ -3597,6 +3960,10 @@ main(void)
     TestMmcHs200();
     TestMmcHs200Ladder();
     TestMmcHs400Es();
+    TestUncountedSetupFailures();
+    TestUhsSignalFailure();
+    TestUhsTimingFailures();
+    TestUhsRecoveryLadder();
     TestMmcHs400EsLadder();
     __Reset();
     printf("SD slot tests passed\n");

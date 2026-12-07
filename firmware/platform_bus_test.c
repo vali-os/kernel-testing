@@ -82,7 +82,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define CONSUMER_PREPARE_SOURCE "../../services/deviced/dependency/consumer/prepare.c"
 #endif
 #include CONSUMER_PREPARE_SOURCE
-#include "../../services/deviced/bus/platform/requests/prepare.c"
+#ifndef PLATFORM_PREPARE_SOURCE
+#define PLATFORM_PREPARE_SOURCE "../../services/deviced/bus/platform/requests/prepare.c"
+#endif
+#include PLATFORM_PREPARE_SOURCE
 #include "../../services/deviced/bus/platform/requests/ethernet.c"
 #include "../../services/deviced/bus/platform/requests/dma.c"
 #ifndef INTERRUPTS_SOURCE
@@ -160,6 +163,10 @@ int __TestJobSleep(const struct timespec* until);
 #include "../../librt/libddk/devices/controller.c"
 #include "../../librt/libddk/devices/supply.c"
 #include "../../librt/libddk/devices/clock.c"
+#ifndef DDK_RESOURCES_SOURCE
+#define DDK_RESOURCES_SOURCE "../../librt/libddk/devices/resources.c"
+#endif
+#include DDK_RESOURCES_SOURCE
 #ifndef DDK_FIRMWARE_NODE_SOURCE
 #define DDK_FIRMWARE_NODE_SOURCE "../../librt/libddk/devices/firmware-node.c"
 #endif
@@ -185,6 +192,8 @@ static int __DependencyLockHeld(void);
 #include "platform_supply_test.inc"
 #include "firmware_node_test.inc"
 #include "platform_runtime_test.inc"
+static struct PlatformEntry* __FindCompatible(struct PlatformBus* bus, const char* compatible);
+#include "platform_reset_test.inc"
 #include "bcm2712_dma_test.inc"
 
 static oserr_t
@@ -622,6 +631,49 @@ __FindCompatible(struct PlatformBus* bus, const char* compatible)
     return NULL;
 }
 
+// The V3D of a Pi 4 sits on /v3dbus, whose one-cell dma-ranges window is
+// 16 GiB long. On a board with 8 GiB, its DMA description must pass every
+// RAM range of the memory node through unchanged, the two above 4 GiB too.
+static void
+__V3DDma(struct PlatformEntry* entry)
+{
+    static const FdtDmaRange_t expected[] = {
+        { .DeviceBase = 0x0, .PhysicalBase = 0x0, .Length = 0x3b400000 },
+        { .DeviceBase = 0x40000000, .PhysicalBase = 0x40000000, .Length = 0xbc000000 },
+        { .DeviceBase = 0x100000000ULL, .PhysicalBase = 0x100000000ULL, .Length = 0x80000000 },
+        { .DeviceBase = 0x180000000ULL, .PhysicalBase = 0x180000000ULL, .Length = 0x80000000 }
+    };
+    DmDmaDescription_t description;
+
+    CHECK(entry->DeviceId != UUID_INVALID);
+    CHECK(PlatformDescribeDma(entry, &description) == OS_EOK);
+    CHECK(description.Map.Count == sizeof(expected) / sizeof(expected[0]));
+    for (uint32_t i = 0; i < description.Map.Count; i++) {
+        CHECK(description.Map.Ranges[i].DeviceBase == expected[i].DeviceBase);
+        CHECK(description.Map.Ranges[i].PhysicalBase == expected[i].PhysicalBase);
+        CHECK(description.Map.Ranges[i].Length == expected[i].Length);
+    }
+}
+
+// The V3D of a Pi 5 or a Compute Module 5 sits on /axi, which has two
+// address cells and passes the first 64 GiB through unchanged. Its DMA
+// description must therefore be the RAM of the memory node, at its own
+// addresses. The bundled tree names 640 MiB of RAM from address 0. The
+// module's DMAOpen needs this description, and deviced refuses DeviceStart
+// without the DMA context that DMAOpen gives.
+static void
+__V3DDmaBcm2712(struct PlatformEntry* entry)
+{
+    DmDmaDescription_t description;
+
+    CHECK(entry->DeviceId != UUID_INVALID);
+    CHECK(PlatformDescribeDma(entry, &description) == OS_EOK);
+    CHECK(description.Map.Count == 1);
+    CHECK(description.Map.Ranges[0].DeviceBase == 0x0);
+    CHECK(description.Map.Ranges[0].PhysicalBase == 0x0);
+    CHECK(description.Map.Ranges[0].Length == 0x28000000);
+}
+
 static struct PlatformEntry*
 __FindByName(struct PlatformBus* bus, const char* name)
 {
@@ -769,6 +821,14 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     if (__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL) {
         __SupplyPi4(bus);
     }
+    entry = __FindCompatible(bus, "brcm,2711-v3d");
+    if (entry != NULL) {
+        __V3DDma(entry);
+    }
+    entry = __FindCompatible(bus, "brcm,2712-v3d");
+    if (entry != NULL) {
+        __V3DDmaBcm2712(entry);
+    }
     if (synthetic) {
         entry = __FindCompatible(bus, "test,device");
         CHECK(entry != NULL && g_matches == 1);
@@ -803,6 +863,7 @@ __Exercise(struct PlatformBus* bus, int synthetic)
         );
         __NativeDependencies(bus, __FindCompatible(bus, "test,dependent"),
             __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
+        __ResetRequests(bus);
         __ControllerSynthetic(bus);
         __SupplySynthetic(bus);
         __FirmwareNodeSynthetic(bus);
@@ -903,12 +964,22 @@ main(int argc, char** argv)
         if (!strcmp(argv[3], "pi4")) {
             CHECK(__FindCompatible(bus, "brcm,bcm2711-genet-v5") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,2711-v3d") == NULL);
+        } else if (!strcmp(argv[3], "pi4-v3d")) {
+            // The overlay enables the V3D. __Exercise checks its DMA.
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,2711-v3d") != NULL);
         } else if (!strcmp(argv[3], "cm5")) {
             // The Compute Module 5 tree names another board on the same SoC.
             // Its SDIO1 host gets the SoC's DMA route (checked in
             // bcm2712_dma_test.inc), and its eMMC needs the pin controller.
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,2712-v3d") == NULL);
+        } else if (!strcmp(argv[3], "cm5-v3d")) {
+            // The overlay enables the V3D. __Exercise checks its DMA.
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,2712-v3d") != NULL);
         } else if (!strcmp(argv[3], "pi5")) {
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);

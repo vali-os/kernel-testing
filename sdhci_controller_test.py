@@ -25,6 +25,23 @@ HEADERS = ("sdhci/types.h", "sdhci/variant.h", "sdhci/board.h", "sdhci/controlle
 # Each mutation must make an assertion in sdhci_controller_test.c fail. The
 # path is relative to modules/storage, inside a copy of the source tree.
 MUTATIONS = (
+    ("board values before the signaling voltage", "sdhci/controller.c",
+     "    status = SDHCICapabilitiesSelectSignal(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = SDHCICapabilitiesApplyBoardValues(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n",
+     "    status = SDHCICapabilitiesApplyBoardValues(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = SDHCICapabilitiesSelectSignal(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"),
     ("clock divider one step too fast", "sdhci/bus.c",
      "divisor = ((uint64_t)baseClockHz + requestedHz - 1U) / requestedHz;",
      "divisor = (uint64_t)baseClockHz / requestedHz;"),
@@ -102,11 +119,19 @@ MUTATIONS = (
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
      "    }\n"
+     "    status = SDHCICapabilitiesApplyBoardValues(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
      "    SDHCICapabilitiesSelectDmaFormat(controller);\n"
      "    status = SDHCICapabilitiesDeriveLimits(controller);\n"
      "    if (status != OS_EOK) {\n"
      "        return status;\n"
      "    }\n",
+     "    status = SDHCICapabilitiesApplyBoardValues(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
      "    SDHCICapabilitiesSelectDmaFormat(controller);\n"
      "    status = SDHCICapabilitiesDeriveLimits(controller);\n"
      "    if (status != OS_EOK) {\n"
@@ -198,8 +223,8 @@ MUTATIONS = (
      "        case SDBusTimingHighSpeed:\n        case SDBusTimingMmcHs200:\n",
      "        case SDBusTimingHighSpeed:\n"),
     ("HS200 bus speed mode of SDR50", "sdhci/bus.c",
-     "        case SDBusTimingMmcHs200: return SDHCI_HOST_CONTROL2_UHS_SDR104;",
-     "        case SDBusTimingMmcHs200: return 0x0002U;"),
+     "        case SDBusTimingMmcHs200:   return SDHCI_HOST_CONTROL2_UHS_SDR104;",
+     "        case SDBusTimingMmcHs200:   return 0x0002U;"),
     ("host control 2 not written by SetBus at 1.8 V", "sdhci/bus.c",
      "    if (controller->Bus.Signal == SDBusSignal180) {\n"
      "        status = __WriteHostControl2(controller, settings->Timing);\n"
@@ -241,8 +266,8 @@ MUTATIONS = (
      "    if ((controller->Variant->Flags & SDHCI_VARIANT_ENHANCED_STROBE) == 0) {",
      "    if (false) {"),
     ("HS400 with enhanced strobe listed on a version 2 host", "sdhci/capabilities.c",
-     "    if (capabilities->SpecVersion < SDHCI_SPEC_300) {\n        TRACE(",
-     "    if (false) {\n        TRACE("),
+     "    if (capabilities->SpecVersion < SDHCI_SPEC_300) {\n        TRACE(\"SDHCI %u: no MMC HS400",
+     "    if (false) {\n        TRACE(\"SDHCI %u: no MMC HS400"),
     ("HS400 with enhanced strobe listed without high speed", "sdhci/capabilities.c",
      "    if ((capabilities->Timings & SD_HOST_TIMING_HIGH_SPEED) == 0) {\n        TRACE(",
      "    if (false) {\n        TRACE("),
@@ -269,6 +294,168 @@ MUTATIONS = (
     ("HS400 with enhanced strobe accepted at 3.3 V", "sdhci/bus.c",
      "(settings->Width != SDBusWidth8 || settings->Signal != SDBusSignal180)",
      "(settings->Width != SDBusWidth8)"),
+    ("SD UHS-I listed on a slot fixed at 1.8 V", "sdhci/capabilities.c",
+     "    if (capabilities->Signal != SDBusSignal330) {\n        TRACE(\"SDHCI %u: no SD UHS-I",
+     "    if (false) {\n        TRACE(\"SDHCI %u: no SD UHS-I"),
+    ("SD UHS-I listed without the board flag", "sdhci/capabilities.c",
+     "    if ((controller->BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) == 0) {",
+     "    if (false) {"),
+    ("SD UHS-I limit on a version 2 host logged with the wrong reason", "sdhci/capabilities.c",
+     "    if (capabilities->SpecVersion < SDHCI_SPEC_300) {\n        TRACE(\"SDHCI %u: no SD UHS-I",
+     "    if (false) {\n        TRACE(\"SDHCI %u: no SD UHS-I"),
+    ("SD UHS-I listed without SDR50, SDR104 or DDR50", "sdhci/capabilities.c",
+     "    if ((capabilities->Timings & __SD_UHS_FAST_MODES) == 0) {",
+     "    if (false) {"),
+    ("SD UHS-I listed on a slot without four lines", "sdhci/capabilities.c",
+     "    if ((capabilities->BusWidths & SD_HOST_BUS_WIDTH_4) == 0) {\n        TRACE(\"SDHCI %u: no SD UHS-I",
+     "    if (false) {\n        TRACE(\"SDHCI %u: no SD UHS-I"),
+    ("SDR12 and SDR25 left out", "sdhci/capabilities.c",
+     "    uint32_t timings = SD_HOST_TIMING_SD_SDR12 | SD_HOST_TIMING_SD_SDR25;",
+     "    uint32_t timings = 0;"),
+    ("SDR104 without SDR50", "sdhci/capabilities.c",
+     "        timings |= SD_HOST_TIMING_SD_SDR50;\n", ""),
+    ("host's SD UHS modes kept on a slot without the switch", "sdhci/capabilities.c",
+     "    timings &= ~SD_HOST_TIMINGS_SD_UHS;\n", ""),
+    ("SD UHS timings never listed", "sdhci/capabilities.c",
+     "        timings |= __SdUhsTimings(capabilities);",
+     "        timings |= __SdUhsTimings(capabilities) & 0U;"),
+    ("1.8 V not listed with the SD UHS timings", "sdhci/capabilities.c",
+     "        limits->SignalVoltages |= SD_HOST_SIGNAL_180;\n", ""),
+    ("SDR50 tuning bit ignored", "sdhci/capabilities.c",
+     "    if (capabilities->Sdr50NeedsTuning) {",
+     "    if (capabilities->Sdr50NeedsTuning && false) {"),
+    ("SDR50 always tuned", "sdhci/capabilities.c",
+     "    if (capabilities->Sdr50NeedsTuning) {",
+     "    if (capabilities->Sdr50NeedsTuning || true) {"),
+    ("DDR50 not tuned", "sdhci/capabilities.c",
+     "SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50;",
+     "SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_SD_SDR104;"),
+    ("SDR104 not tuned", "sdhci/capabilities.c",
+     "SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50;",
+     "SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_SD_DDR50;"),
+    ("SD UHS setup line without the tuning timings", "sdhci/capabilities.c",
+     "    __SdUhsText(limits->TuningTimings, tuning);",
+     "    __SdUhsText(limits->Timings, tuning);"),
+    ("SDR50 mode not decoded", "sdhci/variants/standard.c",
+     "        capabilities->Timings |= SD_HOST_TIMING_SD_SDR50;",
+     "        capabilities->Timings |= 0;"),
+    ("SDR104 mode not decoded", "sdhci/variants/standard.c",
+     "        capabilities->Timings |= SD_HOST_TIMING_SD_SDR104;",
+     "        capabilities->Timings |= 0;"),
+    ("DDR50 mode not decoded", "sdhci/variants/standard.c",
+     "        capabilities->Timings |= SD_HOST_TIMING_SD_DDR50;",
+     "        capabilities->Timings |= 0;"),
+    ("SDR50 tuning bit not decoded", "sdhci/variants/standard.c",
+     "    capabilities->Sdr50NeedsTuning = (raw->Capabilities1 & SDHCI_CAPS1_SDR50_TUNING) != 0;",
+     "    capabilities->Sdr50NeedsTuning = false;"),
+    ("SD UHS modes decoded before version 3", "sdhci/variants/standard.c",
+     "    if (specVersion < SDHCI_SPEC_300) {\n        return;",
+     "    if (specVersion < SDHCI_SPEC_100) {\n        return;"),
+    ("PCI board without the switch flag", "sdhci/pci.c",
+     "SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_SIGNAL_SWITCH |",
+     "SDHCI_BOARD_CARD_DETECT |"),
+    ("SD UHS timing accepted on another width", "sdhci/bus.c",
+     "        (settings->Width != SDBusWidth4 || settings->Signal != SDBusSignal180)) {\n"
+     "        WARNING(\"SDHCI %u: SD UHS",
+     "        (settings->Signal != SDBusSignal180)) {\n"
+     "        WARNING(\"SDHCI %u: SD UHS"),
+    ("SD UHS timing accepted at 3.3 V", "sdhci/bus.c",
+     "        (settings->Width != SDBusWidth4 || settings->Signal != SDBusSignal180)) {\n"
+     "        WARNING(\"SDHCI %u: SD UHS",
+     "        (settings->Width != SDBusWidth4)) {\n"
+     "        WARNING(\"SDHCI %u: SD UHS"),
+    ("switch back to 3.3 V with power on accepted", "sdhci/bus.c",
+     "        if (settings->Signal != SDBusSignal180) {",
+     "        if (false) {"),
+    ("switch with a running clock accepted", "sdhci/bus.c",
+     "        if (settings->ClockHz != 0) {",
+     "        if (false) {"),
+    ("voltage switch handled as a power on", "sdhci/bus.c",
+     "    } else if (__IsVoltageSwitch(controller, settings)) {",
+     "    } else if (false) {"),
+    ("board switch hook not called", "sdhci/bus.c",
+     "    if (controller->Board->SwitchSignalTo180 != NULL) {",
+     "    if (false) {"),
+    ("1.8 V bit set before the board switch hook", "sdhci/bus.c",
+     "    if (controller->Board->SwitchSignalTo180 != NULL) {\n"
+     "        status = controller->Board->SwitchSignalTo180(controller);\n"
+     "        if (status != OS_EOK) {\n"
+     "            return status;\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    // The 1.8 V bit with the bus speed mode of the timing, and its read\n"
+     "    // back. The card layer waits with the clock stopped after this call.\n"
+     "    status = __WriteHostControl2(controller, settings->Timing);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n",
+     "    status = __WriteHostControl2(controller, settings->Timing);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    if (controller->Board->SwitchSignalTo180 != NULL) {\n"
+     "        status = controller->Board->SwitchSignalTo180(controller);\n"
+     "        if (status != OS_EOK) {\n"
+     "            return status;\n"
+     "        }\n"
+     "    }\n"),
+    ("switch voltage kept only after a successful hook", "sdhci/bus.c",
+     "    controller->Bus.Signal = SDBusSignal180;\n\n"
+     "    // The board's I/O supply moves first",
+     "    // The board's I/O supply moves first"),
+    ("1.8 V bit kept at power off after a switch", "sdhci/bus.c",
+     "    if (!__LinesSwitched(controller)) {",
+     "    if (!__LinesSwitched(controller) || true) {"),
+    ("power off after a switch writes the bit again", "sdhci/bus.c",
+     "    controller->Bus.Signal = SDBusSignal330;\n", ""),
+    ("1.8 V bit cleared at power off on a slot fixed at 1.8 V", "sdhci/bus.c",
+     "    return controller->Bus.Signal == SDBusSignal180 && controller->Capabilities.Signal == SDBusSignal330;",
+     "    return controller->Bus.Signal == SDBusSignal180;"),
+    ("SDR12 bus speed mode of SDR25", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr12:    return SDHCI_HOST_CONTROL2_UHS_SDR12;",
+     "        case SDBusTimingSdSdr12:    return SDHCI_HOST_CONTROL2_UHS_SDR25;"),
+    ("SDR25 bus speed mode of SDR12", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr25:    return SDHCI_HOST_CONTROL2_UHS_SDR25;",
+     "        case SDBusTimingSdSdr25:    return SDHCI_HOST_CONTROL2_UHS_SDR12;"),
+    ("SDR50 bus speed mode of SDR104", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr50:    return SDHCI_HOST_CONTROL2_UHS_SDR50;",
+     "        case SDBusTimingSdSdr50:    return SDHCI_HOST_CONTROL2_UHS_SDR104;"),
+    ("SDR104 bus speed mode of SDR50", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr104:   return SDHCI_HOST_CONTROL2_UHS_SDR104;",
+     "        case SDBusTimingSdSdr104:   return SDHCI_HOST_CONTROL2_UHS_SDR50;"),
+    ("DDR50 bus speed mode of SDR50", "sdhci/bus.c",
+     "        case SDBusTimingSdDdr50:    return SDHCI_HOST_CONTROL2_UHS_DDR50;",
+     "        case SDBusTimingSdDdr50:    return SDHCI_HOST_CONTROL2_UHS_SDR50;"),
+    ("high speed bit left out at SDR25", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr25:\n", ""),
+    ("high speed bit left out at SDR50", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr50:\n", ""),
+    ("high speed bit left out at SDR104", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr104:\n", ""),
+    ("high speed bit left out at DDR50", "sdhci/bus.c",
+     "        case SDBusTimingSdDdr50:\n", ""),
+    ("high speed bit set at SDR12", "sdhci/bus.c",
+     "        case SDBusTimingSdSdr25:\n",
+     "        case SDBusTimingSdSdr12:\n        case SDBusTimingSdSdr25:\n"),
+    ("DAT0 level not read", "sdhci/bus.c",
+     "        lines |= SD_DATA_LINE_DAT0;", "        lines |= 0;"),
+    ("DAT1 level read as DAT2", "sdhci/bus.c",
+     "        lines |= SD_DATA_LINE_DAT1;", "        lines |= SD_DATA_LINE_DAT2;"),
+    ("DAT2 level read as DAT1", "sdhci/bus.c",
+     "        lines |= SD_DATA_LINE_DAT2;", "        lines |= SD_DATA_LINE_DAT1;"),
+    ("DAT3 level not read", "sdhci/bus.c",
+     "        lines |= SD_DATA_LINE_DAT3;", "        lines |= 0;"),
+    ("data lines read on a host with one voltage", "sdhci/bus.c",
+     "    if ((controller->Host.Limits.SignalVoltages & SD_HOST_SIGNAL_180) == 0 ||\n"
+     "        (controller->Host.Limits.SignalVoltages & SD_HOST_SIGNAL_330) == 0) {",
+     "    if (false) {"),
+    ("data lines read during a request", "sdhci/bus.c",
+     "    if (controller->Request.Active != NULL) {\n        WARNING(\"SDHCI %u: reading the data lines",
+     "    if (false) {\n        WARNING(\"SDHCI %u: reading the data lines"),
+    ("GetDataLines not wired to the bus", "sdhci/controller.c",
+     "    return SDHCIBusGetDataLines(host->Context, linesOut);",
+     "    (void)host;\n    (void)linesOut;\n    return OS_ENOTSUPPORTED;"),
 )
 
 

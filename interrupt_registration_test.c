@@ -5,10 +5,26 @@
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
 #include <os/barrier.h>
-#include "../kernel/interrupts/interrupts.c"
+// INTERRUPT_TEST_TABLE_SIZE models another architecture's table size on the
+// host, as arm64-kernel/mip_test.c does: 2048 is generic AArch64, where
+// indices 256 and up live in leaves that the table allocates.
+#ifdef INTERRUPT_TEST_TABLE_SIZE
+#include <arch/platform.h>
+#undef MAX_SUPPORTED_INTERRUPTS
+#define MAX_SUPPORTED_INTERRUPTS INTERRUPT_TEST_TABLE_SIZE
+#endif
+// interrupt_table_test.py swaps in mutated copies of interrupts.c and group.c.
+#ifndef INTERRUPTS_SOURCE
+#define INTERRUPTS_SOURCE "../kernel/interrupts/interrupts.c"
+#endif
+#include INTERRUPTS_SOURCE
+#include "../librt/libds/sparse_array.c"
 #include "../kernel/interrupts/chain.c"
 #include "../kernel/components/ic.c"
-#include "../kernel/interrupts/group.c"
+#ifndef GROUP_SOURCE
+#define GROUP_SOURCE "../kernel/interrupts/group.c"
+#endif
+#include GROUP_SOURCE
 #include "../kernel/api/priv.c"
 #include "../kernel/sync/userevent.c"
 #include <stdio.h>
@@ -72,7 +88,7 @@ static unsigned int g_traceDiagnostics;
 
 static SystemMachine_t g_testMachine;
 
-void InitializeInterruptTable(void) { }
+oserr_t InitializeInterruptTable(void) { return OS_EOK; }
 void InitializeInterruptHandlers(void) { }
 oserr_t PlatformInterruptInitialize(void) { return OS_EOK; }
 void ArchProcessorHalt(void) { abort(); }
@@ -154,17 +170,89 @@ kfree(void* allocation)
     free(allocation);
 }
 
+static _Atomic(unsigned int) g_spinlocksHeld;
+
 void
 SpinlockAcquireIrq(Spinlock_t* lock)
 {
     while (atomic_exchange(&lock->Current, 1) != 0) { }
+    g_spinlocksHeld++;
 }
 
 void
 SpinlockReleaseIrq(Spinlock_t* lock)
 {
     CHECK(atomic_load(&lock->Current) == 1);
+    CHECK(g_spinlocksHeld > 0);
+    g_spinlocksHeld--;
     atomic_store(&lock->Current, 0);
+}
+
+// libds allocation hooks, used only for interrupt table leaves. A leaf may be
+// allocated only before the table lock is taken and never while an
+// interrupt is being handled (g_active is set by CpuCoreEnterInterrupt).
+// Leaves stay until the process ends, so they are not counted as live
+// descriptors.
+static errno_t      g_errno;
+static unsigned int g_leafAllocations;
+static int          g_failLeafAllocation;
+
+// The test builds against Vali's errno.h. Kernel builds keep one global
+// errno, so this does the same.
+errno_t*
+__errno(void)
+{
+    return &g_errno;
+}
+
+void*
+dsalloc(size_t size)
+{
+    void* leaf;
+
+    CHECK(g_spinlocksHeld == 0);
+    CHECK(!g_active);
+    if (g_failLeafAllocation) {
+        return NULL;
+    }
+    leaf = malloc(size);
+    CHECK(leaf != NULL);
+    g_leafAllocations++;
+    return leaf;
+}
+
+void
+dsfree(void* leaf)
+{
+    // Only a reserve that loses a race frees a leaf. This test is single
+    // threaded, so that never happens.
+    CHECK(!"interrupt table leaf freed");
+    free(leaf);
+}
+
+// Builds the interrupt table before any test runs, as SystemInterruptsInitialize
+// does during boot. The mip and bcm2711 tests include this file and reserve
+// interrupts from their own main, so a constructor is used rather than a call
+// from main.
+__attribute__((constructor)) static void
+__ConstructInterruptTable(void)
+{
+    if (InterruptTableConstruct() != OS_EOK) {
+        abort();
+    }
+}
+
+// Table entry at index, or a zeroed entry when its leaf does not exist. The
+// kernel treats a missing leaf the same way. Tests only read the result.
+static InterruptTableEntry_t g_emptyTableEntry;
+
+static InterruptTableEntry_t*
+__TableEntry(
+    uuid_t index)
+{
+    InterruptTableEntry_t* slot = sparse_array_lookup(&g_interruptTable, index);
+
+    return slot != NULL ? slot : &g_emptyTableEntry;
 }
 
 uuid_t
@@ -470,10 +558,10 @@ InterruptConfigure(
 static void
 __CheckEmpty(void)
 {
-    CHECK(atomic_load(&g_interruptTable[g_testIndex].Descriptor) == NULL);
-    CHECK(g_interruptTable[g_testIndex].Penalty == 0);
-    CHECK(g_interruptTable[g_testIndex].EnabledCount == 0);
-    CHECK(g_interruptTable[g_testIndex].Sharable == 0);
+    CHECK(atomic_load(&__TableEntry(g_testIndex)->Descriptor) == NULL);
+    CHECK(__TableEntry(g_testIndex)->Penalty == 0);
+    CHECK(__TableEntry(g_testIndex)->EnabledCount == 0);
+    CHECK(__TableEntry(g_testIndex)->Sharable == 0);
     CHECK(g_retiredInterrupts == NULL);
     CHECK(g_liveDescriptors == g_registryAllocations + 0 && g_liveMappings == 0 && g_liveIo == 0);
 }
@@ -526,7 +614,7 @@ __TestRegistration(void)
 
     id = InterruptRegister(&interrupt, INTERRUPT_KERNEL);
     CHECK(id != UUID_INVALID);
-    existing = atomic_load(&g_interruptTable[g_testIndex].Descriptor);
+    existing = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
     CHECK(existing != NULL && existing->Id == id);
     CHECK(InterruptRegister(&interrupt, INTERRUPT_EXCLUSIVE) == UUID_INVALID);
     CHECK(InterruptUnregister(id) == OS_EOK);
@@ -540,7 +628,7 @@ __TestRegistration(void)
 
     id = InterruptRegister(&interrupt, 0);
     CHECK(id != UUID_INVALID);
-    existing = atomic_load(&g_interruptTable[g_testIndex].Descriptor);
+    existing = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
     CHECK(existing != NULL && existing->Owner == 2);
     // Kernel copies keep the page offset that the clone returns, without adding it twice.
     CHECK((uintptr_t)existing->KernelResources.Handler % 4096 == 0x003);
@@ -550,7 +638,7 @@ __TestRegistration(void)
     CHECK(existing->KernelResources.MemoryResources[1].Length == 256);
     g_currentSpace = 3;
     CHECK(InterruptUnregister(id) == OS_ENOENT);
-    CHECK(atomic_load(&g_interruptTable[g_testIndex].Descriptor) == existing);
+    CHECK(atomic_load(&__TableEntry(g_testIndex)->Descriptor) == existing);
     g_currentSpace = 2;
     CHECK(InterruptUnregister(id) == OS_EOK);
     __CheckEmpty();
@@ -558,7 +646,7 @@ __TestRegistration(void)
     interrupt.Line = 17;
     id = InterruptRegister(&interrupt, 0);
     CHECK(id != UUID_INVALID);
-    existing = atomic_load(&g_interruptTable[g_testIndex].Descriptor);
+    existing = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
     CHECK(existing != NULL && LOWORD(existing->Id) == g_testIndex);
     CHECK(existing->Routing.Source == 17);
     CHECK(InterruptUnregister(id) == OS_EOK);
@@ -806,7 +894,7 @@ __TestLifecycle(void)
     CHECK(g_disableCalls == disables);
     g_failConfigure = 1;
     CHECK(InterruptSetEnabled(second, 0) == OS_EUNKNOWN);
-    CHECK(g_interruptTable[g_testIndex].EnabledCount == 1);
+    CHECK(__TableEntry(g_testIndex)->EnabledCount == 1);
     InterruptHandle(NULL, g_testIndex);
     CHECK(g_handlerCalls == calls + 5);
     CHECK(InterruptUnregister(second) == OS_EUNKNOWN);
@@ -848,7 +936,7 @@ __TestLifecycle(void)
     g_failUnmap = 1;
     CHECK(InterruptUnregister(first) == OS_EUNKNOWN);
     CHECK(g_liveDescriptors == g_registryAllocations + 1 && g_liveMappings == 1);
-    CHECK(g_interruptTable[g_testIndex].EnabledCount == 0);
+    CHECK(__TableEntry(g_testIndex)->EnabledCount == 0);
     CHECK(InterruptSetEnabled(first, 1) == OS_EINVALPARAMS);
     g_failUnmap = 0;
     CHECK(InterruptUnregister(first) == OS_EOK);
@@ -861,7 +949,7 @@ __TestLifecycle(void)
     InterruptReadEnter();
     g_active = 1;
     CHECK(InterruptUnregister(first) == OS_EOK);
-    CHECK(g_liveDescriptors == g_registryAllocations + 1 && g_interruptTable[g_testIndex].Penalty == 1);
+    CHECK(g_liveDescriptors == g_registryAllocations + 1 && __TableEntry(g_testIndex)->Penalty == 1);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &rejected) == OS_EBUSY);
     InterruptReadExit();
     g_active = 0;
@@ -875,6 +963,194 @@ __TestLifecycle(void)
     g_testResolveIndex = g_testIndex;
     __CheckEmpty();
     puts("INTx lifecycle: dispatch, sharing, reservations, ownership, retries and reader lifetime passed");
+}
+
+// Index used for a leaf that the table has to allocate: 1029 on generic
+// AArch64 (leaf 4). Builds with only the static leaf (x86) skip those cases.
+#if MAX_SUPPORTED_INTERRUPTS > 1029
+#define __TEST_LEAF_INDEX 1029U
+#elif MAX_SUPPORTED_INTERRUPTS > 256
+#define __TEST_LEAF_INDEX (MAX_SUPPORTED_INTERRUPTS - 1U)
+#endif
+
+// Reserves a kernel line interrupt at index with __CountHandler, bound and
+// enabled. Returns the reservation ID.
+static uuid_t
+__ReserveCountingLine(
+    uuid_t index)
+{
+    InterruptDescriptor_t descriptor = {0};
+    uuid_t id;
+
+    descriptor.Line = (int)index;
+    descriptor.ResourceTable.Handler = __CountHandler;
+    g_testResolveIndex = index;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EOK);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptSetEnabled(id, 1) == OS_EOK);
+    return id;
+}
+
+// The interrupt table is a sparse array: the first 256 entries are static,
+// the rest live in leaves allocated on first reservation. A missing leaf must
+// read as an empty entry, a failed leaf allocation must leave nothing
+// reserved, and no leaf may be allocated under the table lock or while an
+// interrupt is handled (dsalloc checks both).
+static void
+__TestTableLeaves(void)
+{
+    unsigned int leaves = g_leafAllocations;
+    unsigned int calls;
+    uuid_t id;
+#ifdef __TEST_LEAF_INDEX
+    InterruptDescriptor_t descriptor = {0};
+    unsigned int acks;
+#endif
+
+    // The static leaf: entries exist from boot and never allocate.
+    CHECK(sparse_array_lookup(&g_interruptTable, 0) == (void*)&g_interruptTableFirstLeaf[0]);
+    CHECK(sparse_array_lookup(&g_interruptTable, 255) == (void*)&g_interruptTableFirstLeaf[255]);
+    id = __ReserveCountingLine(255);
+    calls = g_handlerCalls;
+    InterruptHandle(NULL, 255);
+    CHECK(g_handlerCalls == calls + 1);
+    CHECK(InterruptUnregister(id) == OS_EOK);
+    CHECK(InterruptIncreasePenalty(200) == OS_EOK && InterruptDecreasePenalty(200) == OS_EOK);
+    CHECK(g_leafAllocations == leaves);
+    CHECK(sparse_array_lookup(&g_interruptTable, MAX_SUPPORTED_INTERRUPTS) == NULL);
+
+#ifdef __TEST_LEAF_INDEX
+    // A leaf that was never created reads as empty: no descriptor, penalty 0,
+    // no reservation to find, and dispatch acknowledges with no handler.
+    CHECK(sparse_array_lookup(&g_interruptTable, __TEST_LEAF_INDEX) == NULL);
+    CHECK(InterruptGetPenalty((int)__TEST_LEAF_INDEX) == 0);
+    CHECK(InterruptGet((7U << 16) | __TEST_LEAF_INDEX) == NULL);
+    CHECK(InterruptSetEnabled((7U << 16) | __TEST_LEAF_INDEX, 1) == OS_ENOENT);
+    g_testResolveIndex = __TEST_LEAF_INDEX;
+    calls = g_handlerCalls;
+    acks = g_ackCalls;
+    InterruptHandle(NULL, (int)__TEST_LEAF_INDEX);
+    CHECK(g_handlerCalls == calls && g_ackCalls == acks + 1);
+    CHECK(sparse_array_lookup(&g_interruptTable, __TEST_LEAF_INDEX) == NULL);
+
+    // The leaf allocation fails: nothing is reserved and nothing leaks.
+    descriptor.Line = (int)__TEST_LEAF_INDEX;
+    descriptor.ResourceTable.Handler = __CountHandler;
+    g_failLeafAllocation = 1;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EOOM && id == UUID_INVALID);
+    CHECK(InterruptIncreasePenalty((int)__TEST_LEAF_INDEX) == OS_EOOM);
+    g_failLeafAllocation = 0;
+    CHECK(sparse_array_lookup(&g_interruptTable, __TEST_LEAF_INDEX) == NULL);
+    CHECK(g_leafAllocations == leaves);
+    __CheckEmpty();
+
+    // The first reservation allocates the leaf, dispatch finds the handler,
+    // and the leaf stays after the release with an empty entry.
+    id = __ReserveCountingLine(__TEST_LEAF_INDEX);
+    CHECK(g_leafAllocations == leaves + 1);
+    CHECK(__TableEntry(__TEST_LEAF_INDEX)->Penalty == 1 && __TableEntry(__TEST_LEAF_INDEX)->EnabledCount == 1);
+    calls = g_handlerCalls;
+    InterruptHandle(NULL, (int)__TEST_LEAF_INDEX);
+    CHECK(g_handlerCalls == calls + 1);
+    CHECK(InterruptUnregister(id) == OS_EOK);
+    CHECK(sparse_array_lookup(&g_interruptTable, __TEST_LEAF_INDEX) != NULL);
+    CHECK(atomic_load(&__TableEntry(__TEST_LEAF_INDEX)->Descriptor) == NULL);
+    CHECK(__TableEntry(__TEST_LEAF_INDEX)->Penalty == 0 && __TableEntry(__TEST_LEAF_INDEX)->EnabledCount == 0);
+
+#if MAX_SUPPORTED_INTERRUPTS >= 2048
+    {
+        // Several leaves at once: 256 and 511 share leaf 1, 512 is leaf 2,
+        // 1029 already has leaf 4 and 2047 is in leaf 7.
+        const uuid_t indices[] = { 256, 511, 512, __TEST_LEAF_INDEX, 2047 };
+        uuid_t ids[sizeof(indices) / sizeof(indices[0])];
+        SystemInterrupt_t* entry;
+        unsigned int i;
+
+        leaves = g_leafAllocations;
+        for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+            ids[i] = __ReserveCountingLine(indices[i]);
+            CHECK(LOWORD(ids[i]) == indices[i]);
+        }
+        CHECK(g_leafAllocations == leaves + 3);
+        for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+            entry = InterruptGet(ids[i]);
+            CHECK(entry != NULL && atomic_load(&__TableEntry(indices[i])->Descriptor) == entry);
+            InterruptPut(entry);
+        }
+
+        // Release in another order. 2047 goes through the retire path: a
+        // running handler keeps its penalty until the reader leaves.
+        CHECK(InterruptUnregister(ids[2]) == OS_EOK);
+        CHECK(InterruptUnregister(ids[0]) == OS_EOK);
+        CHECK(InterruptSetEnabled(ids[4], 0) == OS_EOK);
+        InterruptReadEnter();
+        g_active = 1;
+        CHECK(InterruptUnregister(ids[4]) == OS_EOK);
+        CHECK(__TableEntry(2047)->Penalty == 1 && atomic_load(&__TableEntry(2047)->Descriptor) == NULL);
+        CHECK(g_retiredInterrupts != NULL);
+        InterruptReadExit();
+        g_active = 0;
+        InterruptReclaimRetired();
+        CHECK(__TableEntry(2047)->Penalty == 0 && g_retiredInterrupts == NULL);
+        CHECK(InterruptUnregister(ids[3]) == OS_EOK);
+        CHECK(InterruptUnregister(ids[1]) == OS_EOK);
+        for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+            CHECK(atomic_load(&__TableEntry(indices[i])->Descriptor) == NULL);
+            CHECK(__TableEntry(indices[i])->Penalty == 0 && __TableEntry(indices[i])->EnabledCount == 0);
+        }
+
+        // No index is lost to the group tag: an interrupt ID is never taken
+        // for a group handle.
+        for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+            InterruptMessage_t message;
+
+            CHECK(InterruptGroupGetMessage(ids[i], 0, &message) == OS_ENOENT);
+        }
+
+        // A penalty on a new leaf allocates it, then reads like before.
+        CHECK(sparse_array_lookup(&g_interruptTable, 1300) == NULL);
+        CHECK(InterruptIncreasePenalty(1300) == OS_EOK);
+        CHECK(g_leafAllocations == leaves + 4);
+        CHECK(InterruptGetPenalty(1300) == INTERRUPT_NONE);
+        CHECK(InterruptDecreasePenalty(1300) == OS_EOK);
+        CHECK(InterruptGetPenalty(1300) == 0);
+        CHECK(g_leafAllocations == leaves + 4);
+    }
+#endif
+#if MAX_SUPPORTED_INTERRUPTS >= 10240
+    {
+        // The generic AArch64 table: index = GIC ID. The last extended SPI
+        // (5119) and LPI indexes with the old group tag bits (9215, 10239)
+        // are ordinary entries now, each in its own leaf.
+        const uuid_t indices[] = { 5119, 9215, 10239 };
+        uuid_t ids[sizeof(indices) / sizeof(indices[0])];
+        InterruptMessage_t message;
+        unsigned int i;
+
+        leaves = g_leafAllocations;
+        for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+            ids[i] = __ReserveCountingLine(indices[i]);
+            CHECK(LOWORD(ids[i]) == indices[i]);
+            calls = g_handlerCalls;
+            InterruptHandle(NULL, (int)indices[i]);
+            CHECK(g_handlerCalls == calls + 1);
+            CHECK(InterruptGroupGetMessage(ids[i], 0, &message) == OS_ENOENT);
+        }
+        CHECK(g_leafAllocations == leaves + 3);
+        for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+            CHECK(InterruptUnregister(ids[i]) == OS_EOK);
+            CHECK(atomic_load(&__TableEntry(indices[i])->Descriptor) == NULL);
+        }
+        g_testResolveIndex = MAX_SUPPORTED_INTERRUPTS;
+        descriptor.Line = MAX_SUPPORTED_INTERRUPTS;
+        CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EINVALPARAMS);
+    }
+#endif
+#endif
+    g_testResolveIndex = g_testIndex;
+    __CheckEmpty();
+    printf("Interrupt table: %u entries, static and allocated leaves, missing leaves and failure rollback passed\n",
+           (unsigned int)MAX_SUPPORTED_INTERRUPTS);
 }
 
 static void
@@ -953,7 +1229,7 @@ __TestDiagnostics(void)
     g_failConfigure = 1;
     CHECK(InterruptSetEnabled(id, 1) == OS_EUNKNOWN);
     CHECK(g_matchingDiagnostics == 1);
-    CHECK(g_interruptTable[g_testIndex].EnabledCount == 0);
+    CHECK(__TableEntry(g_testIndex)->EnabledCount == 0);
     g_failConfigure = 0;
     CHECK(InterruptSetEnabled(id, 1) == OS_EOK);
     CHECK(InterruptUnregister(id) == OS_EOK);
@@ -1188,8 +1464,8 @@ __TestDdk(void)
     g_failUnmap = g_failConfigure = 0;
     CHECK(DeviceInterruptEnable(&interrupt) == OS_EOK);
     mappings = g_liveMappings;
-    CHECK(atomic_load(&g_interruptTable[g_testIndex].Descriptor)->KernelResources.HandleResource == 77);
-    CHECK(atomic_load(&g_interruptTable[g_testIndex].Descriptor)->KernelResources.IoResources[0] == &io);
+    CHECK(atomic_load(&__TableEntry(g_testIndex)->Descriptor)->KernelResources.HandleResource == 77);
+    CHECK(atomic_load(&__TableEntry(g_testIndex)->Descriptor)->KernelResources.IoResources[0] == &io);
     CHECK(DeviceInterruptEnable(&interrupt) == OS_EOK && g_liveMappings == mappings);
     CHECK(DeviceInterruptSetDescriptor(&interrupt, 0, 7) == OS_EBUSY);
     CHECK(DeviceInterruptSetAffinity(&interrupt, 0, UINT32_MAX) == OS_EBUSY);
@@ -1335,6 +1611,11 @@ __TestGroups(void)
     request.Minimum = 2;
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
     CHECK(result.Count == 4 && result.Kind == InterruptSourceMessage);
+    // A group handle keeps the group tag in its low 16 bits, where an
+    // interrupt ID keeps its table index, so interrupt calls never find it.
+    CHECK((result.Handle & 0xFFFFU) == INTERRUPT_GROUP_TAG && (result.Handle >> 16) != 0);
+    CHECK(InterruptGet(result.Handle) == NULL);
+    CHECK(InterruptSetEnabled(result.Handle, 1) == OS_EINVALPARAMS);
     CHECK(ScInterruptEnable(result.Handle) == OS_EPERMISSIONS);
     CHECK(ScInterruptRelease(result.Handle) == OS_EPERMISSIONS);
     CHECK(InterruptGroupGetMessage(result.Handle, 4, &sentinel) == OS_EINVALPARAMS);
@@ -1364,7 +1645,7 @@ __TestGroups(void)
     CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EUNKNOWN);
     CHECK(g_handlerCalls == calls);
     for (uint32_t i = 0; i < result.Count; i++) {
-        CHECK(g_interruptTable[messages[i].Data].EnabledCount == 0);
+        CHECK(__TableEntry(messages[i].Data)->EnabledCount == 0);
     }
     g_failEnableCall = 0;
     CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
@@ -1406,8 +1687,8 @@ __TestGroups(void)
     CHECK(g_liveDescriptors == g_registryAllocations + 2); // Only the first group and its vector remain.
     CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
     for (uint32_t i = 224; i < 228; i++) {
-        CHECK(g_interruptTable[i].Penalty == 0);
-        CHECK(atomic_load(&g_interruptTable[i].Descriptor) == NULL);
+        CHECK(__TableEntry(i)->Penalty == 0);
+        CHECK(atomic_load(&__TableEntry(i)->Descriptor) == NULL);
     }
     __CheckEmpty();
 
@@ -1494,8 +1775,8 @@ static void __TestConcurrentGroups(void)
         CHECK(CloseHandle(threads[i]));
     }
     for (unsigned int i = 224; i < 240; i++) {
-        CHECK(g_interruptTable[i].Penalty == 0);
-        CHECK(atomic_load(&g_interruptTable[i].Descriptor) == NULL);
+        CHECK(__TableEntry(i)->Penalty == 0);
+        CHECK(atomic_load(&__TableEntry(i)->Descriptor) == NULL);
     }
     CHECK(g_groups == NULL);
     g_messageVectors = 0;
@@ -1503,6 +1784,33 @@ static void __TestConcurrentGroups(void)
     puts("Interrupt groups: 1000 allocations/releases across four concurrent threads passed");
 }
 #endif
+
+// The group generation is the upper 16 bits of a handle. The last generation
+// still makes a valid handle, and after it no group can be created, so a
+// released handle never names a newer group.
+static void
+__TestGroupGeneration(void)
+{
+    InterruptGroupRequest_t request = {
+        .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
+    };
+    InterruptGroupResult_t result = {0};
+    uint32_t saved = g_groupGeneration;
+
+    g_messageVectors = 4;
+    g_groupGeneration = UINT16_MAX - 1U;
+    CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
+    CHECK(result.Handle == 0xFFFFFFFFU && result.Handle != UUID_INVALID);
+    CHECK(InterruptGet(result.Handle) == NULL);
+    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    result.Handle = 0;
+    CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOOM && result.Handle == 0);
+    CHECK(g_groupGeneration == UINT16_MAX && g_groups == NULL);
+    g_groupGeneration = saved;
+    g_messageVectors = 0;
+    __CheckEmpty();
+    puts("Interrupt groups: last generation and exhaustion passed");
+}
 
 static void __TestPciRetirement(void)
 {
@@ -1524,7 +1832,7 @@ static void __TestPciRetirement(void)
     CHECK(ScInterruptEnable(first.Handle) == OS_EOK);
     CHECK(ScInterruptRelease(first.Handle) == OS_EOK);
     CHECK(g_groups == NULL && g_liveMappings == 0);
-    tombstone = atomic_load(&g_interruptTable[firstMessage.Data].Descriptor);
+    tombstone = atomic_load(&__TableEntry(firstMessage.Data)->Descriptor);
     CHECK(tombstone != NULL && !tombstone->Bound && !atomic_load(&tombstone->Enabled));
     CHECK(tombstone->GroupEnabled == &g_retiredGroupEnabled);
     retired = tombstone->Id;
@@ -1542,7 +1850,7 @@ static void __TestPciRetirement(void)
     CHECK(InterruptGroupBind(second.Handle, 0, &resources) == OS_EOK);
     CHECK(ScInterruptEnable(second.Handle) == OS_EOK);
     CHECK(ScInterruptRelease(second.Handle) == OS_EOK);
-    uuid_t secondRetired = atomic_load(&g_interruptTable[secondMessage.Data].Descriptor)->Id;
+    uuid_t secondRetired = atomic_load(&__TableEntry(secondMessage.Data)->Descriptor)->Id;
     CHECK(ScInterruptAllocate(&request, &second) == OS_EBUSY);
     calls = g_handlerCalls;
     InterruptHandle(NULL, LOWORD(retired));
@@ -1583,7 +1891,7 @@ __TestPciMsixRetirement(void)
     CHECK(g_groups == NULL && g_liveMappings == 0);
     calls = g_handlerCalls;
     for (i = 0; i < 2; i++) {
-        tombstone = atomic_load(&g_interruptTable[messages[i].Data].Descriptor);
+        tombstone = atomic_load(&__TableEntry(messages[i].Data)->Descriptor);
         CHECK(tombstone != NULL && !tombstone->Bound && !atomic_load(&tombstone->Enabled));
         CHECK(tombstone->GroupEnabled == &g_retiredGroupEnabled);
         retired[i] = tombstone->Id;
@@ -1627,6 +1935,7 @@ int main(void)
     __TestIoMapSyscall();
     __TestRegistration();
     __TestLifecycle();
+    __TestTableLeaves();
     __TestDiagnostics();
     __TestGate();
     __TestDdk();
@@ -1636,6 +1945,7 @@ int main(void)
     __TestControllerBackends();
     __TestMessageQuery();
     __TestGroups();
+    __TestGroupGeneration();
     __TestCommonMessageReservations();
     __TestPciRetirement();
     __TestPciMsixRetirement();

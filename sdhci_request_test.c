@@ -568,7 +568,9 @@ __ResetTest(void)
 
 // Every SDHCI_SLOT_* bit, and the bits the test slot keeps from the PCI
 // slot's board values. SDHCI_BOARD_MMC_HS200 and SDHCI_BOARD_MMC_HS400_ES in
-// g_boardFlags are added, as the PCI slot never sets them.
+// g_boardFlags are added, as the PCI slot never sets them. The set leaves
+// out SDHCI_BOARD_SIGNAL_SWITCH, which the PCI slot sets, so a test slot
+// lists one signaling voltage unless the test adds the flag.
 #define BOARD_FLAGS_ALL (SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_WRITE_PROTECT)
 static uint32_t g_boardFlags;
 
@@ -3647,6 +3649,8 @@ __SetupTuningWith(
     __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
     __StartPrepared();
     assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    // The engine tunes at HS200 only, so that is its one tuning timing.
+    assert(g_controller.Host.Limits.TuningTimings == SD_HOST_TIMING_MMC_HS200);
     assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
     assert(clockHz == 200000000U);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
@@ -4048,6 +4052,8 @@ __TestTuningRefusedAtHs400Es(void)
     __StartPrepared();
     assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
     assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS400_ES) != 0);
+    // HS400 with enhanced strobe samples with the strobe and never tunes.
+    assert(g_controller.Host.Limits.TuningTimings == SD_HOST_TIMING_MMC_HS200);
     assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
     request = __Tuning(128);
     __ExpectTuningRefused(&request, "tuning request, and the bus runs at a timing without tuning");
@@ -4273,6 +4279,278 @@ __TestRequestsAfterTuning(void)
     printf("SDHCI requests after tuning passed\n");
 }
 
+// ---------------------------------------------------------------------------
+// Tuning of an SD card
+// ---------------------------------------------------------------------------
+
+// CMD19 with an R1 response and data present, and the transfer mode of one
+// read without DMA, as the engine writes them in one 32-bit word.
+#define SD_TUNING_COMMAND ((19U << SDHCI_COMMAND_INDEX_SHIFT) | SDHCI_COMMAND_RESPONSE_48 | \
+                           SDHCI_COMMAND_CRC_CHECK | SDHCI_COMMAND_INDEX_CHECK | SDHCI_COMMAND_DATA_PRESENT)
+#define SD_TUNING_WORD    ((SD_TUNING_COMMAND << SDHCI_COMMAND_WORD_SHIFT) | SDHCI_TRANSFER_READ)
+// The block size word of one 64-byte tuning block.
+#define SD_TUNING_BLOCK_WORD (64U | (1U << SDHCI_BLOCK_COUNT_WORD_SHIFT))
+// The SD UHS-I modes of the test host. With Use Tuning for SDR50 set, it
+// tunes at SDR50, DDR50 and SDR104.
+#define SD_UHS_CAPS1 (SDHCI_CAPS1_SDR50 | SDHCI_CAPS1_SDR104 | SDHCI_CAPS1_DDR50)
+
+// The bus speed mode of host control 2 at an SD UHS timing.
+static uint16_t
+__SdUhsMode(
+    _In_ enum SDBusTiming timing)
+{
+    switch (timing) {
+        case SDBusTimingSdSdr25:  return SDHCI_HOST_CONTROL2_UHS_SDR25;
+        case SDBusTimingSdSdr50:  return SDHCI_HOST_CONTROL2_UHS_SDR50;
+        case SDBusTimingSdSdr104: return SDHCI_HOST_CONTROL2_UHS_SDR104;
+        case SDBusTimingSdDdr50:  return SDHCI_HOST_CONTROL2_UHS_DDR50;
+        default:                  return SDHCI_HOST_CONTROL2_UHS_SDR12;
+    }
+}
+
+// A host that tunes an SD card: version 3.00 with SDR50, SDR104 and DDR50,
+// on a board that can switch the lines, and Use Tuning for SDR50 when
+// sdr50Tunes is set. The card is powered at 3.3 V and switched to 1.8 V the
+// way the card layer does it. Then the bus runs on four lines at the given
+// timing and clock.
+static void
+__SetupSdTuning(
+    _In_ enum SDBusTiming timing,
+    _In_ uint32_t         clockHz,
+    _In_ bool             sdr50Tunes)
+{
+    SDBusSettings_t settings = {
+        .ClockHz = 400000U,
+        .Width = SDBusWidth1,
+        .Timing = SDBusTimingDefault,
+        .Power = SDBusPowerOn,
+        .Device = SDBusDeviceSd,
+        .Signal = SDBusSignal330
+    };
+    uint32_t        tuningTimings = SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50;
+    uint32_t        actualHz;
+
+    __DefaultHost();
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, SD_UHS_CAPS1 | (sdr50Tunes ? SDHCI_CAPS1_SDR50_TUNING : 0));
+    __ResetTest();
+    g_variant.WriteDelayUs = __TestWriteDelayUs;
+    g_boardFlags = BOARD_FLAGS_ALL | SDHCI_BOARD_SIGNAL_SWITCH;
+    g_board.DescribeBoard = __DescribeTestBoard;
+    __Prepare(&g_controller);
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, PRESENT_IDLE);
+    __StartPrepared();
+    if (sdr50Tunes) {
+        tuningTimings |= SD_HOST_TIMING_SD_SDR50;
+    }
+    assert(g_controller.Host.Limits.TuningTimings == tuningTimings);
+
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &actualHz) == OS_EOK);
+    settings.ClockHz = 0;
+    settings.Signal = SDBusSignal180;
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &actualHz) == OS_EOK);
+    settings.ClockHz = clockHz;
+    settings.Width = SDBusWidth4;
+    settings.Timing = timing;
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &actualHz) == OS_EOK);
+    assert(actualHz == clockHz);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == (SDHCI_HOST_CONTROL2_1V8_ENABLE | __SdUhsMode(timing)));
+}
+
+// The tuning request of an SD card in host.h: CMD19, R1, one 64-byte block.
+static SDRequest_t
+__SdTuning(void)
+{
+    SDRequest_t request = __Tuning(64);
+
+    request.Opcode = 19;
+    return request;
+}
+
+// CMD19 at SDR104, SDR50 and DDR50 runs the same procedure as CMD21: every
+// command is CMD19 with a 64-byte block, and the host samples at its tuned
+// point afterwards. The procedure itself is checked write by write for
+// CMD21 above.
+static void
+__TestSdTuning(void)
+{
+    static const struct {
+        enum SDBusTiming Timing;
+        uint32_t         ClockHz;
+    } timings[] = {
+        { SDBusTimingSdSdr104, 200000000U },
+        { SDBusTimingSdSdr50,  100000000U },
+        { SDBusTimingSdDdr50,  50000000U }
+    };
+    SDRequest_t request;
+    uint16_t    control2;
+    uint32_t    start;
+    uint32_t    i;
+    uint32_t    round;
+
+    for (i = 0; i < sizeof(timings) / sizeof(timings[0]); i++) {
+        __SetupSdTuning(timings[i].Timing, timings[i].ClockHz, true);
+        control2 = SDHCI_HOST_CONTROL2_1V8_ENABLE | __SdUhsMode(timings[i].Timing);
+        g_tuningCommandsToEnd = 3;
+        request = __SdTuning();
+        start = g_eventCount;
+        assert(__Submit(&request) == OS_EOK);
+        __Run();
+        __ExpectTuningResult(OS_EOK, 0);
+        assert(g_tuningCount == 3 && g_commandCount == 0);
+        for (round = 0; round < g_tuningCount; round++) {
+            assert(g_tuningWords[round] == SD_TUNING_WORD);
+            assert(g_tuningBlockWords[round] == SD_TUNING_BLOCK_WORD);
+        }
+        assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, control2 | SDHCI_HOST_CONTROL2_EXEC_TUNING, start) >= 0);
+        assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == (control2 | SDHCI_HOST_CONTROL2_TUNED_CLOCK));
+        assert(__Find(EventWrite, SDHCI_ADMA_ADDRESS, ANY_VALUE, start) < 0);
+        assert(strstr(g_log, "SDHCI 7: tuned after 3 tuning blocks") != NULL);
+        __ExpectTuningEnded();
+        __Teardown();
+    }
+
+    // A block that never arrives: the tuning bits are cleared and the lines
+    // reset, and no CMD12 follows. The SD specification does not allow
+    // CMD12 to stop a tuning command (host.h).
+    __SetupSdTuning(SDBusTimingSdSdr104, 200000000U, true);
+    control2 = SDHCI_HOST_CONTROL2_1V8_ENABLE | SDHCI_HOST_CONTROL2_UHS_SDR104;
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockMissingAt = 2;
+    request = __SdTuning();
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT);
+    assert(g_tuningCount == 2 && g_commandCount == 0);
+    assert(g_result.StopStatus == OS_EOK && g_result.StopResponse == 0);
+    assert(__Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_COMMAND | SDHCI_RESET_DATA, start) >= 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == control2);
+    assert(strstr(g_log, "CMD19 (argument 0x00000000, tuning, 1 blocks) failed") != NULL);
+    __ExpectTuningEnded();
+    __Teardown();
+    printf("SDHCI SD tuning passed\n");
+}
+
+// The time from a tuning block's arrival to the next tuning command, for
+// the pair of commands index and index + 1.
+static uint64_t
+__TuningGapUs(
+    _In_ uint32_t index)
+{
+    return g_tuningTimes[index + 1] - (g_tuningTimes[index] + g_tuningBlockDelayUs);
+}
+
+// Between two CMD19 commands the engine waits SDHCI_TUNING_PAUSE_US after
+// the block arrived, as Linux waits host->tuning_delay. It does not wait
+// after the last block, and CMD21 runs back to back.
+static void
+__TestTuningPause(void)
+{
+    SDRequest_t request;
+    uint32_t    round;
+
+    __SetupSdTuning(SDBusTimingSdSdr104, 200000000U, true);
+    g_tuningCommandsToEnd = 4;
+    request = __SdTuning();
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    assert(g_tuningCount == 4);
+    for (round = 0; round + 1 < g_tuningCount; round++) {
+        assert(__TuningGapUs(round) >= SDHCI_TUNING_PAUSE_US);
+        assert(__TuningGapUs(round) < SDHCI_TUNING_PAUSE_US + 200U);
+    }
+    // The last block ends the tuning without a pause.
+    assert(g_completedAtUs < g_tuningTimes[3] + g_tuningBlockDelayUs + SDHCI_TUNING_PAUSE_US);
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // The whole tuning runs out during a pause: a software deadline, no
+    // further CMD19 and no CMD12, since the last block has arrived.
+    __SetupSdTuning(SDBusTimingSdSdr104, 200000000U, true);
+    g_tuningCommandsToEnd = FOREVER;
+    request = __SdTuning();
+    request.DataTimeoutUs = 500;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DEADLINE);
+    assert(g_tuningCount == 1 && g_commandCount == 0);
+    assert(g_completedAtUs < g_tuningTimes[0] + SDHCI_TUNING_PAUSE_US);
+    __ExpectTuningEnded();
+    __Teardown();
+
+    // CMD21 at HS200: the next command follows the block at once.
+    __SetupTuning();
+    g_tuningCommandsToEnd = 4;
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    assert(g_tuningCount == 4);
+    for (round = 0; round + 1 < g_tuningCount; round++) {
+        assert(__TuningGapUs(round) < SDHCI_TUNING_PAUSE_US / 2U);
+    }
+    __Teardown();
+    printf("SDHCI tuning pause passed\n");
+}
+
+static void
+__ExpectTuningRefusedFor(
+    _In_ SDRequest_t* request,
+    _In_ const char*  reason)
+{
+    char line[160];
+
+    __ExpectRejected(request, OS_EINVALPARAMS);
+    snprintf(line, sizeof(line), "CMD%u refused: %s", request->Opcode, reason);
+    assert(strstr(g_log, line) != NULL);
+}
+
+// The tuning command and block must fit the device on the bus, and the bus
+// must run at a timing the host tunes at.
+static void
+__TestSdTuningRefused(void)
+{
+    SDRequest_t     request;
+    SDBusSettings_t settings;
+    uint32_t        clockHz;
+
+    __SetupSdTuning(SDBusTimingSdSdr104, 200000000U, true);
+    request = __Tuning(64);
+    __ExpectTuningRefusedFor(&request, "tuning request for an SD card without CMD19");
+    request = __SdTuning(); request.BlockSize = 128;
+    __ExpectTuningRefusedFor(&request, "tuning block size of an SD card other than 64 bytes");
+    request = __SdTuning(); request.BlockSize = 32;
+    __ExpectTuningRefusedFor(&request, "tuning block size of an SD card other than 64 bytes");
+
+    // SDR25 does not tune.
+    settings = g_controller.Bus.Settings;
+    settings.Timing = SDBusTimingSdSdr25;
+    settings.ClockHz = 50000000U;
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
+    request = __SdTuning();
+    __ExpectTuningRefusedFor(&request, "tuning request, and the bus runs at a timing without tuning");
+    assert(g_commandCount == 0 && g_tuningCount == 0);
+    __Teardown();
+
+    // SDR50 tunes only on a host that says so.
+    __SetupSdTuning(SDBusTimingSdSdr50, 100000000U, false);
+    request = __SdTuning();
+    __ExpectTuningRefusedFor(&request, "tuning request, and the bus runs at a timing without tuning");
+    __Teardown();
+
+    // At HS200 an MMC device tunes with CMD21, with 64 or 128 bytes.
+    __SetupTuning();
+    request = __SdTuning();
+    __ExpectTuningRefusedFor(&request, "tuning request for an MMC device without CMD21");
+    request = __Tuning(32);
+    __ExpectTuningRefusedFor(&request, "tuning block size of an MMC device other than 64 or 128 bytes");
+    request = __Tuning(256);
+    __ExpectTuningRefusedFor(&request, "tuning block size of an MMC device other than 64 or 128 bytes");
+    __Teardown();
+    printf("SDHCI SD tuning refusals passed\n");
+}
+
 int
 main(void)
 {
@@ -4314,6 +4592,9 @@ main(void)
     __TestTuningTimeout();
     __TestTuningRefused();
     __TestTuningRefusedAtHs400Es();
+    __TestSdTuning();
+    __TestTuningPause();
+    __TestSdTuningRefused();
     __TestTuningPolled();
     __TestTuningStop();
     __TestTuningCardRemoved();

@@ -19,7 +19,8 @@
  * (bus.c), DMA memory (dma.c), the standard variant (variants/standard.c) and
  * the PCI board hooks (pci.c). The fakes of every outside call are in
  * sdhci_fake_host.inc. Test hooks stand in for board hooks that signal at
- * 1.8 V, a variant with a bus hook and a variant with a config window. The
+ * 1.8 V or switch the lines to 1.8 V, a variant with a bus hook and a
+ * variant with a config window. The
  * cases check results and the order of the recorded calls and register
  * accesses.
  */
@@ -865,6 +866,13 @@ __TestCardState(void)
         SDHCI_PRESENT_WRITE_ENABLED);
     assert(controller.Host.Operations->GetCardState(&controller.Host, &state) == OS_EOK);
     assert(state == SD_SLOT_SWITCH_CARD_PRESENT);
+    // The engine lists one signaling voltage and cannot read the data lines
+    // yet. The output stays as it was.
+    state = 0xA5U;
+    assert(controller.Host.Operations->GetDataLines != NULL);
+    assert(controller.Host.Operations->GetDataLines(&controller.Host, &state) == OS_ENOTSUPPORTED);
+    assert(state == 0xA5U);
+    assert(controller.Host.Limits.TuningTimings == 0);
     __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_CARD_INSERTED | SDHCI_PRESENT_CARD_STABLE);
     assert(SDHCICardDetectGetState(&controller, &state) == OS_EOK);
     assert(state == (SD_SLOT_SWITCH_CARD_PRESENT | SD_SLOT_SWITCH_WRITE_PROTECTED));
@@ -1049,6 +1057,53 @@ __TestSignalLimits(void)
     assert(controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
     __DestroyAll(&controller);
     printf("SDHCI signaling voltage limits passed\n");
+}
+
+// Calls of the signaling voltage hook, and the voltage setup had chosen, at
+// the moment the engine asked for the board values. UINT32_MAX until then.
+static uint32_t         g_signalCallsAtDescribe;
+static enum SDBusSignal g_signalAtDescribe;
+
+// The PCI slot's board values, recording when the engine asked for them.
+static oserr_t
+__DescribeAfterSignal(
+    _In_  SDHCIController_t*         controller,
+    _In_  const SDHCICapabilities_t* capabilities,
+    _Out_ SDHCIBoardValues_t*         valuesOut)
+{
+    g_signalCallsAtDescribe = g_boardSignalCalls;
+    g_signalAtDescribe = capabilities->Signal;
+    return g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
+}
+
+// The engine asks for the board values after the first signaling voltage
+// call, so the board hooks can report what that call found out
+// (SDHCI_BOARD_SIGNAL_SWITCH). It asks once.
+static void
+__TestBoardValuesAfterSignal(void)
+{
+    SDHCIController_t controller;
+
+    __SignalHost(SDHCI_SPEC_300, __DefaultCapabilities() | SDHCI_CAPS_VOLTAGE_180, SDBusSignal180);
+    g_board.DescribeBoard = __DescribeAfterSignal;
+    g_signalCallsAtDescribe = UINT32_MAX;
+    g_signalAtDescribe = SDBusSignal330;
+    __PrepareAndStart(&controller);
+    assert(g_signalCallsAtDescribe == 1);
+    assert(g_signalAtDescribe == SDBusSignal180);
+    assert(g_boardSignalCalls == 1);
+    __DestroyAll(&controller);
+
+    // A failed signaling voltage call stops setup before the board values.
+    __SignalHost(SDHCI_SPEC_300, __DefaultCapabilities() | SDHCI_CAPS_VOLTAGE_180, SDBusSignal180);
+    g_board.DescribeBoard = __DescribeAfterSignal;
+    g_boardSignalStatus = OS_ETIMEOUT;
+    g_signalCallsAtDescribe = UINT32_MAX;
+    memset(&controller, 0, sizeof(controller));
+    assert(SDHCIControllerPrepare(&controller, &g_device.Base, &g_variant, &g_board) == OS_ETIMEOUT);
+    assert(g_signalCallsAtDescribe == UINT32_MAX);
+    __DestroyAll(&controller);
+    printf("SDHCI board values after the signaling voltage passed\n");
 }
 
 // SetBus refuses a voltage the limits do not list, before any register
@@ -1706,6 +1761,603 @@ __TestHs400EsBus(void)
 }
 
 // ---------------------------------------------------------------------------
+// SD UHS-I
+// ---------------------------------------------------------------------------
+
+// The SD UHS-I timings with SDR12 and SDR25, as a host lists them with all
+// three capability bits.
+#define ALL_UHS_CAPS1 (SDHCI_CAPS1_SDR50 | SDHCI_CAPS1_SDR104 | SDHCI_CAPS1_DDR50)
+// The capability words of the Raspberry Pi 4 host (BCM2711 EMMC2): SDR50
+// and DDR50 without SDR104, and Use Tuning for SDR50.
+#define PI4_CAPS  0x45ee6432U
+#define PI4_CAPS1 0x0000a525U
+// The value the test's SwitchSignalTo180 hook records as a supply voltage
+// event, so the order against the register writes can be checked.
+#define SWITCH_HOOK_EVENT 0x180U
+
+// What the test board says: whether it can switch the lines
+// (SDHCI_BOARD_SIGNAL_SWITCH), and how many lines the slot is wired for.
+static bool            g_boardSwitchesLines;
+static enum SDBusWidth g_boardWiredWidth;
+// Calls of the test's SwitchSignalTo180 hook, and what it returns.
+static uint32_t        g_switchHookCalls;
+static oserr_t         g_switchHookStatus;
+
+static oserr_t
+__DescribeUhsBoard(
+    _In_  SDHCIController_t*         controller,
+    _In_  const SDHCICapabilities_t* capabilities,
+    _Out_ SDHCIBoardValues_t*        valuesOut)
+{
+    oserr_t status;
+
+    // The PCI board hooks set the switch flag on every slot.
+    status = g_sdhciPciBoard.DescribeBoard(controller, capabilities, valuesOut);
+    assert((valuesOut->Flags & SDHCI_BOARD_SIGNAL_SWITCH) != 0);
+    if (!g_boardSwitchesLines) {
+        valuesOut->Flags &= ~SDHCI_BOARD_SIGNAL_SWITCH;
+    }
+    if (g_boardWiredWidth != 0) {
+        valuesOut->WiredBusWidth = g_boardWiredWidth;
+    }
+    return status;
+}
+
+static oserr_t
+__SwitchSignalTo180(
+    _In_ SDHCIController_t* controller)
+{
+    (void)controller;
+    g_switchHookCalls++;
+    __Record(EventSupplyVoltage, 0, 0, SWITCH_HOOK_EVENT);
+    return g_switchHookStatus;
+}
+
+// A host whose high capabilities word is capabilities1, in a slot that
+// powers up at the given voltage, on a board that can switch the lines or
+// not. The slot is removable and wired for four lines, as a PCI slot is.
+static void
+__UhsHost(
+    _In_ uint16_t         version,
+    _In_ uint32_t         capabilities,
+    _In_ uint32_t         capabilities1,
+    _In_ enum SDBusSignal signal,
+    _In_ bool             boardSwitches)
+{
+    __SignalHost(version, capabilities, signal);
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, capabilities1);
+    g_board.DescribeBoard = __DescribeUhsBoard;
+    g_boardSwitchesLines = boardSwitches;
+    g_boardWiredWidth = 0;
+    g_switchHookCalls = 0;
+    g_switchHookStatus = OS_EOK;
+}
+
+// Prepares the host set up before, and checks its signaling voltages, its
+// timings and tuning timings, and the setup line it logged.
+static void
+__ExpectUhsLimits(
+    _In_ uint32_t    signalVoltages,
+    _In_ uint32_t    timings,
+    _In_ uint32_t    tuningTimings,
+    _In_ const char* logLine)
+{
+    SDHCIController_t controller;
+
+    g_log[0] = '\0';
+    g_logLength = 0;
+    __PrepareAndStart(&controller);
+    assert(controller.Host.Limits.SignalVoltages == signalVoltages);
+    assert(controller.Host.Limits.Timings == timings);
+    assert(controller.Host.Limits.TuningTimings == tuningTimings);
+    assert(strstr(g_log, logLine) != NULL);
+    __DestroyAll(&controller);
+}
+
+// Both voltages are listed only when the slot powers up at 3.3 V, the board
+// can switch the lines, the host is version 3.00 or later and lists one of
+// SDR50, SDR104 and DDR50, and the slot has four lines. Each missing
+// condition keeps them out on its own, and the setup line names it.
+static void
+__TestSdUhsLimits(void)
+{
+    uint32_t both = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+    uint32_t basic = SD_HOST_TIMING_DEFAULT | SD_HOST_TIMING_HIGH_SPEED;
+    uint32_t slow = SD_HOST_TIMING_SD_SDR12 | SD_HOST_TIMING_SD_SDR25;
+
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), ALL_UHS_CAPS1, SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | SD_HOST_TIMINGS_SD_UHS, SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50,
+        "SDHCI 7: SD UHS-I available at 3.3 V and 1.8 V, timings SDR12 SDR25 SDR50 DDR50 SDR104, "
+        "tuning at DDR50 SDR104");
+
+    // A slot fixed at 1.8 V lists that voltage alone, and HS200 with it.
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), ALL_UHS_CAPS1, SDBusSignal180, true);
+    __ExpectUhsLimits(SD_HOST_SIGNAL_180, basic, 0,
+        "SDHCI 7: no SD UHS-I, the lines power up at 1.8 V");
+
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), ALL_UHS_CAPS1, SDBusSignal330, false);
+    __ExpectUhsLimits(SD_HOST_SIGNAL_330, basic, 0,
+        "SDHCI 7: no SD UHS-I, the pci board cannot switch the lines to 1.8 V");
+
+    // A version 2 host has no high capabilities word.
+    __UhsHost(SDHCI_SPEC_200, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_HIGH_SPEED | SDHCI_CAPS_VOLTAGE_330,
+        ALL_UHS_CAPS1, SDBusSignal330, true);
+    __ExpectUhsLimits(SD_HOST_SIGNAL_330, basic, 0,
+        "SDHCI 7: no SD UHS-I, host version 0x01 has no host control 2");
+
+    // SDR50 tuning alone is no mode.
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDHCI_CAPS1_SDR50_TUNING, SDBusSignal330, true);
+    __ExpectUhsLimits(SD_HOST_SIGNAL_330, basic, 0,
+        "SDHCI 7: no SD UHS-I, the host lists none of SDR50, SDR104 and DDR50");
+
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), ALL_UHS_CAPS1, SDBusSignal330, true);
+    g_boardWiredWidth = SDBusWidth1;
+    __ExpectUhsLimits(SD_HOST_SIGNAL_330, basic, 0,
+        "SDHCI 7: no SD UHS-I, the slot has no four data lines");
+
+    // All missing: the slot's voltage is named, as it decides first.
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), 0, SDBusSignal180, false);
+    g_boardWiredWidth = SDBusWidth1;
+    __ExpectUhsLimits(SD_HOST_SIGNAL_180, basic, 0,
+        "SDHCI 7: no SD UHS-I, the lines power up at 1.8 V");
+
+    // Each capability word on its own. SDR50 tunes only with its tuning bit.
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDHCI_CAPS1_SDR50, SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | slow | SD_HOST_TIMING_SD_SDR50, 0,
+        "timings SDR12 SDR25 SDR50, tuning at none");
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDHCI_CAPS1_SDR50 | SDHCI_CAPS1_SDR50_TUNING,
+        SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | slow | SD_HOST_TIMING_SD_SDR50, SD_HOST_TIMING_SD_SDR50,
+        "timings SDR12 SDR25 SDR50, tuning at SDR50");
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDHCI_CAPS1_DDR50, SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | slow | SD_HOST_TIMING_SD_DDR50, SD_HOST_TIMING_SD_DDR50,
+        "timings SDR12 SDR25 DDR50, tuning at DDR50");
+
+    // SDR104 brings SDR50 with it, as in Linux. HS200 stays out: the slot
+    // powers up at 3.3 V, and MMC has no voltage switch.
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDHCI_CAPS1_SDR104, SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | slow | SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_SDR104,
+        SD_HOST_TIMING_SD_SDR104, "timings SDR12 SDR25 SDR50 SDR104, tuning at SDR104");
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), SDHCI_CAPS1_SDR104 | SDHCI_CAPS1_SDR50_TUNING,
+        SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | slow | SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_SDR104,
+        SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_SDR104, "tuning at SDR50 SDR104");
+
+    // The Raspberry Pi 4 words: SDR50 and DDR50, both tuned, no SDR104. The
+    // board decides whether they are listed at all.
+    __UhsHost(SDHCI_SPEC_300, PI4_CAPS, PI4_CAPS1, SDBusSignal330, true);
+    __ExpectUhsLimits(both, basic | slow | SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50,
+        SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50,
+        "SDHCI 7: SD UHS-I available at 3.3 V and 1.8 V, timings SDR12 SDR25 SDR50 DDR50, tuning at SDR50 DDR50");
+    __UhsHost(SDHCI_SPEC_300, PI4_CAPS, PI4_CAPS1, SDBusSignal330, false);
+    __ExpectUhsLimits(SD_HOST_SIGNAL_330, basic, 0,
+        "SDHCI 7: no SD UHS-I, the pci board cannot switch the lines to 1.8 V");
+    printf("SDHCI SD UHS-I limits passed\n");
+}
+
+// The standard decode takes the UHS modes and the SDR50 tuning bit from the
+// high capabilities word only from version 3.00 on.
+static void
+__TestSdUhsDecode(void)
+{
+    SDHCIController_t      controller;
+    SDHCIRawCapabilities_t raw = {
+        .Version = SDHCI_SPEC_300,
+        .Capabilities = __DefaultCapabilities(),
+        .Capabilities1 = ALL_UHS_CAPS1 | SDHCI_CAPS1_SDR50_TUNING
+    };
+    SDHCICapabilities_t    capabilities;
+
+    __DefaultHost();
+    memset(&controller, 0, sizeof(controller));
+    controller.Device = &g_device.Base;
+    memset(&capabilities, 0, sizeof(capabilities));
+    assert(SDHCIStandardDecodeCapabilities(&controller, &raw, &capabilities) == OS_EOK);
+    assert((capabilities.Timings & SD_HOST_TIMINGS_SD_UHS) ==
+        (SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50));
+    assert(capabilities.Sdr50NeedsTuning);
+
+    raw.Version = SDHCI_SPEC_200;
+    raw.Capabilities = CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330;
+    memset(&capabilities, 0, sizeof(capabilities));
+    assert(SDHCIStandardDecodeCapabilities(&controller, &raw, &capabilities) == OS_EOK);
+    assert((capabilities.Timings & SD_HOST_TIMINGS_SD_UHS) == 0);
+    assert(!capabilities.Sdr50NeedsTuning);
+    printf("SDHCI SD UHS-I capability decode passed\n");
+}
+
+// Settings for an SD card on the given lines at the given clock, timing,
+// power and signaling voltage.
+static SDBusSettings_t
+__SdSettings(
+    _In_ uint32_t         clockHz,
+    _In_ enum SDBusWidth  width,
+    _In_ enum SDBusTiming timing,
+    _In_ enum SDBusPower  power,
+    _In_ enum SDBusSignal signal)
+{
+    SDBusSettings_t settings = __Settings(clockHz, width, timing, power);
+
+    settings.Signal = signal;
+    return settings;
+}
+
+// A host with every SD UHS-I timing, prepared and started, with the card
+// powered at 3.3 V at the setup clock. With the hook set, the board moves
+// its I/O supply in a SwitchSignalTo180 hook.
+static void
+__UhsHostPowered(
+    _Out_ SDHCIController_t* controller,
+    _In_  bool               withHook)
+{
+    SDBusSettings_t settings = __SdSettings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal330);
+    uint32_t        clockHz;
+
+    __UhsHost(SDHCI_SPEC_300, __DefaultCapabilities(), ALL_UHS_CAPS1, SDBusSignal330, true);
+    if (withHook) {
+        g_board.SwitchSignalTo180 = __SwitchSignalTo180;
+    }
+    __PrepareAndStart(controller);
+    assert(controller->Host.Limits.SignalVoltages == (SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180));
+    assert(SDHCIBusSet(controller, &settings, &clockHz) == OS_EOK);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
+}
+
+// The voltage switch, as the card layer asks for it: SetBus with the clock
+// stopped and 1.8 V. Returns the event count before the call.
+static uint32_t
+__SwitchTo180(
+    _In_ SDHCIController_t* controller,
+    _In_ oserr_t            expected)
+{
+    SDBusSettings_t settings = __SdSettings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal180);
+    uint32_t        clockHz = 0x55;
+    uint32_t        start = g_eventCount;
+
+    assert(SDHCIBusSet(controller, &settings, &clockHz) == expected);
+    if (expected == OS_EOK) {
+        assert(clockHz == 0);
+    }
+    return start;
+}
+
+// The switch writes, in order: the card clock stopped, the board's hook
+// once, the 1.8 V bit and its read back, then host control 1 and the same
+// host control 2 value again. Power control is not touched, the card keeps
+// its supply, and the clock stays stopped.
+static void
+__TestSdUhsSwitch(void)
+{
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+    uint32_t          clockHz;
+    uint32_t          start;
+    int               clockStop;
+    int               hook;
+    int               bit;
+    int               readBack;
+    int               control1;
+    int               second;
+
+    __UhsHostPowered(&controller, true);
+    start = __SwitchTo180(&controller, OS_EOK);
+    clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start);
+    hook = __Find(EventSupplyVoltage, 0, SWITCH_HOOK_EVENT, start);
+    bit = __Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, start);
+    readBack = __Find(EventRead, SDHCI_HOST_CONTROL2, ANY_VALUE, (uint32_t)bit);
+    control1 = __Find(EventWrite, SDHCI_HOST_CONTROL1, ANY_VALUE, start);
+    second = __Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, (uint32_t)bit + 1);
+    assert(clockStop >= 0 && hook > clockStop && bit > hook && readBack > bit);
+    assert(control1 > readBack && second > control1);
+    assert(g_switchHookCalls == 1 && __HostControl2Writes(start) == 2);
+    assert(__CountWrites(SDHCI_POWER_CONTROL, start) == 0 && __Find(EventCardPower, 0, ANY_VALUE, start) < 0);
+    assert(__Find(EventSupplyVoltage, 0, SDBusSignal330, start) < 0);
+    assert(__CountWrites(SDHCI_CLOCK_CONTROL, start) == 1);
+    assert(g_registers[SDHCI_POWER_CONTROL] == (SDHCI_POWER_VOLTAGE_330 | SDHCI_POWER_BUS_ON));
+    assert(controller.Bus.Signal == SDBusSignal180 && controller.Bus.Settings.Signal == SDBusSignal180);
+    assert(strstr(g_log, "SDHCI 7: lines switched to 1.8 V") != NULL);
+
+    // The clock comes back at 1.8 V at default timing: the bit stays, the
+    // mode is zero, the high speed bit clear. The hook is not called again.
+    settings = __SdSettings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal180);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(clockHz > 0 && g_switchHookCalls == 1);
+    assert(__HostControl2Writes(start) == 1);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+    assert((g_registers[SDHCI_HOST_CONTROL1] & SDHCI_HOST_CONTROL1_HIGH_SPEED) == 0);
+    __DestroyAll(&controller);
+
+    // Without the hook the controller moves the lines itself, as on PCI.
+    __UhsHostPowered(&controller, false);
+    start = __SwitchTo180(&controller, OS_EOK);
+    assert(g_switchHookCalls == 0);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, SDHCI_HOST_CONTROL2_1V8_ENABLE, start) >= 0);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+    __DestroyAll(&controller);
+
+    // A hook that fails: its error, and no bit. The hook has logged it
+    // (board.h). The lines may have moved, so the next power off clears the
+    // bit all the same.
+    __UhsHostPowered(&controller, true);
+    g_switchHookStatus = OS_ETIMEOUT;
+    start = __SwitchTo180(&controller, OS_ETIMEOUT);
+    assert(g_switchHookCalls == 1 && __HostControl2Writes(start) == 0);
+    assert(strstr(g_log, "lines switched") == NULL);
+    assert(controller.Bus.Settings.Signal == SDBusSignal330);
+    settings = __SdSettings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff, SDBusSignal330);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, 0, start) > __Find(EventCardPower, 0, SDBusPowerOff, start));
+    assert(controller.Bus.Signal == SDBusSignal330);
+    __DestroyAll(&controller);
+
+    // A host that does not keep the bit: OS_EDEVFAULT. The card keeps its
+    // supply, and the next power off clears the bit.
+    __UhsHostPowered(&controller, true);
+    g_onWrite = __DropSignalBit;
+    start = __SwitchTo180(&controller, OS_EDEVFAULT);
+    assert(__CountWrites(SDHCI_POWER_CONTROL, start) == 0);
+    assert(strstr(g_log, "1.8 V signaling enable did not stay set") != NULL);
+    g_onWrite = NULL;
+    settings = __SdSettings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff, SDBusSignal330);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL2, 0, start) >= 0);
+    __DestroyAll(&controller);
+    printf("SDHCI SD UHS-I voltage switch passed\n");
+}
+
+// Each refusal comes before any register write, and the hook is not called.
+static void
+__ExpectRefused(
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings,
+    _In_ const char*            logLine)
+{
+    uint32_t clockHz = 0x55;
+    uint32_t start = g_eventCount;
+    uint32_t hookCalls = g_switchHookCalls;
+
+    assert(SDHCIBusSet(controller, settings, &clockHz) == OS_ENOTSUPPORTED);
+    assert(__CountAllWrites(start) == 0 && clockHz == 0x55);
+    assert(g_switchHookCalls == hookCalls);
+    assert(strstr(g_log, logLine) != NULL);
+}
+
+static void
+__TestSdUhsRefusals(void)
+{
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+
+    // A switch with the clock running.
+    __UhsHostPowered(&controller, true);
+    settings = __SdSettings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal180);
+    __ExpectRefused(&controller, &settings, "a switch to 1.8 V needs the card clock stopped, not 400000 Hz");
+    assert(controller.Bus.Signal == SDBusSignal330 && controller.Bus.Settings.Signal == SDBusSignal330);
+
+    // An SD UHS timing at 3.3 V, on four lines and with the card powered.
+    settings = __SdSettings(400000, SDBusWidth4, SDBusTimingSdSdr25, SDBusPowerOn, SDBusSignal330);
+    __ExpectRefused(&controller, &settings, "SD UHS timing 5 needs four lines at 1.8 V, not width 4 at 3.3 V");
+
+    // After the switch: an SD UHS timing on one line, and a switch back to
+    // 3.3 V while the card has power, with or without a clock.
+    (void)__SwitchTo180(&controller, OS_EOK);
+    settings = __SdSettings(400000, SDBusWidth1, SDBusTimingSdSdr50, SDBusPowerOn, SDBusSignal180);
+    __ExpectRefused(&controller, &settings, "SD UHS timing 6 needs four lines at 1.8 V, not width 1 at 1.8 V");
+    settings = __SdSettings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal330);
+    __ExpectRefused(&controller, &settings, "the lines go back to 3.3 V only with the card power off");
+    settings = __SdSettings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal330);
+    __ExpectRefused(&controller, &settings, "the lines go back to 3.3 V only with the card power off");
+    assert(controller.Bus.Signal == SDBusSignal180 && controller.Bus.Settings.Signal == SDBusSignal180);
+    __DestroyAll(&controller);
+
+    // An SD UHS timing on eight lines, in an embedded slot wired for them.
+    __UhsHost(SDHCI_SPEC_300, __EightLineCapabilities(), ALL_UHS_CAPS1, SDBusSignal330, true);
+    __PrepareAndStart(&controller);
+    assert((controller.Host.Limits.BusWidths & SD_HOST_BUS_WIDTH_8) != 0);
+    settings = __SdSettings(400000, SDBusWidth8, SDBusTimingSdSdr104, SDBusPowerOn, SDBusSignal180);
+    __ExpectRefused(&controller, &settings, "SD UHS timing 8 needs four lines at 1.8 V, not width 8 at 1.8 V");
+    __DestroyAll(&controller);
+    printf("SDHCI SD UHS-I refusals passed\n");
+}
+
+// Power off after a switch clears the 1.8 V bit with the card supply off,
+// whatever voltage the power off names. The next power on starts at 3.3 V:
+// the board hook is asked again and host control 2 is not written.
+static void
+__TestSdUhsPowerCycle(void)
+{
+    static const enum SDBusSignal offSignals[] = { SDBusSignal330, SDBusSignal180 };
+    SDHCIController_t             controller;
+    SDBusSettings_t               settings;
+    uint32_t                      clockHz;
+    uint32_t                      start;
+    uint32_t                      i;
+    int                           supplyOff;
+    int                           cleared;
+
+    for (i = 0; i < sizeof(offSignals) / sizeof(offSignals[0]); i++) {
+        __UhsHostPowered(&controller, true);
+        (void)__SwitchTo180(&controller, OS_EOK);
+        settings = __SdSettings(400000, SDBusWidth4, SDBusTimingSdSdr50, SDBusPowerOn, SDBusSignal180);
+        assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+
+        settings = __SdSettings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff, offSignals[i]);
+        start = g_eventCount;
+        assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+        supplyOff = __Find(EventCardPower, 0, SDBusPowerOff, start);
+        cleared = __Find(EventWrite, SDHCI_HOST_CONTROL2, 0, start);
+        assert(supplyOff >= 0 && cleared > supplyOff && __HostControl2Writes(start) == 1);
+        assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
+        assert(controller.Bus.Signal == SDBusSignal330);
+
+        settings = __SdSettings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal330);
+        start = g_eventCount;
+        assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+        assert(__Find(EventSupplyVoltage, 0, SDBusSignal330, start) <
+            __Find(EventCardPower, 0, SDBusPowerOn, start));
+        assert(__Find(EventSupplyVoltage, 0, SDBusSignal330, start) >= 0);
+        assert(__HostControl2Writes(start) == 0 && __LoadRegister(SDHCI_HOST_CONTROL2, 2) == 0);
+        assert(g_registers[SDHCI_POWER_CONTROL] == (SDHCI_POWER_VOLTAGE_330 | SDHCI_POWER_BUS_ON));
+
+        // The card can switch again after the power cycle.
+        (void)__SwitchTo180(&controller, OS_EOK);
+        assert(g_switchHookCalls == 2);
+        __DestroyAll(&controller);
+    }
+
+    // A power off at 3.3 V that follows no switch writes nothing to host
+    // control 2, as before.
+    __UhsHostPowered(&controller, true);
+    settings = __SdSettings(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOff, SDBusSignal330);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(__HostControl2Writes(start) == 0);
+
+    // A card never powers up at 1.8 V on such a slot: the board answers
+    // 3.3 V, and the card supply stays off.
+    settings = __SdSettings(400000, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn, SDBusSignal180);
+    start = g_eventCount;
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EDEVFAULT);
+    assert(__Find(EventCardPower, 0, SDBusPowerOn, start) < 0);
+    assert(strstr(g_log, "the pci slot now signals at 3.3 V, the bus settings ask for 1.8 V") != NULL);
+    __DestroyAll(&controller);
+    printf("SDHCI SD UHS-I power cycle passed\n");
+}
+
+// Host control 2 of a switched slot: the 1.8 V bit and a bus speed mode.
+#define UHS_CONTROL2(mode) (SDHCI_HOST_CONTROL2_1V8_ENABLE | (mode))
+
+// Each SD UHS timing on four lines at 1.8 V: its bus speed mode in host
+// control 2, and the high speed bit of host control 1 as Linux's
+// sdhci_set_ios sets it, for every timing but SDR12.
+static void
+__TestSdUhsModes(void)
+{
+    static const struct {
+        enum SDBusTiming Timing;
+        uint16_t         Mode;
+        bool             HighSpeed;
+    } modes[] = {
+        { SDBusTimingDefault,  SDHCI_HOST_CONTROL2_UHS_SDR12,  false },
+        { SDBusTimingSdSdr12,  SDHCI_HOST_CONTROL2_UHS_SDR12,  false },
+        { SDBusTimingSdSdr25,  SDHCI_HOST_CONTROL2_UHS_SDR25,  true },
+        { SDBusTimingSdSdr50,  SDHCI_HOST_CONTROL2_UHS_SDR50,  true },
+        { SDBusTimingSdSdr104, SDHCI_HOST_CONTROL2_UHS_SDR104, true },
+        { SDBusTimingSdDdr50,  SDHCI_HOST_CONTROL2_UHS_DDR50,  true }
+    };
+    SDHCIController_t controller;
+    SDBusSettings_t   settings;
+    uint32_t          clockHz;
+    uint32_t          start;
+    uint32_t          i;
+    int               clockStop;
+    int               control2;
+    int               clockStart;
+
+    __UhsHostPowered(&controller, false);
+    (void)__SwitchTo180(&controller, OS_EOK);
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        settings = __SdSettings(400000, SDBusWidth4, modes[i].Timing, SDBusPowerOn, SDBusSignal180);
+        start = g_eventCount;
+        assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+        clockStop = __Find(EventWrite, SDHCI_CLOCK_CONTROL, 0, start);
+        control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, UHS_CONTROL2(modes[i].Mode), start);
+        clockStart = __Find(EventWrite, SDHCI_CLOCK_CONTROL, ANY_VALUE, (uint32_t)clockStop + 1);
+        assert(clockStop >= 0 && control2 > clockStop && clockStart > control2);
+        assert(__HostControl2Writes(start) == 1);
+        assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == UHS_CONTROL2(modes[i].Mode));
+        assert(((g_registers[SDHCI_HOST_CONTROL1] & SDHCI_HOST_CONTROL1_HIGH_SPEED) != 0) == modes[i].HighSpeed);
+        assert((g_registers[SDHCI_HOST_CONTROL1] & SDHCI_HOST_CONTROL1_4BIT) != 0);
+    }
+
+    // A full reset at SDR50 with the clock running restores the bit and the
+    // mode first, then host control 1 with the high speed bit.
+    settings = __SdSettings(100000000, SDBusWidth4, SDBusTimingSdSdr50, SDBusPowerOn, SDBusSignal180);
+    assert(SDHCIBusSet(&controller, &settings, &clockHz) == OS_EOK);
+    assert(clockHz == 100000000U);
+    __StoreRegister(SDHCI_HOST_CONTROL2, 2, UHS_CONTROL2(SDHCI_HOST_CONTROL2_UHS_SDR50) |
+        SDHCI_HOST_CONTROL2_TUNED_CLOCK);
+    start = g_eventCount;
+    assert(SDHCIBusReset(&controller) == OS_EOK);
+    control2 = __Find(EventWrite, SDHCI_HOST_CONTROL2, ANY_VALUE, start);
+    assert(control2 > __Find(EventWrite, SDHCI_SOFTWARE_RESET, SDHCI_RESET_ALL, start));
+    assert(g_events[control2].Value == UHS_CONTROL2(SDHCI_HOST_CONTROL2_UHS_SDR50));
+    assert(__HostControl2Writes(start) == 1);
+    assert(__Find(EventWrite, SDHCI_HOST_CONTROL1, ANY_VALUE, start) > control2);
+    assert(g_registers[SDHCI_HOST_CONTROL1] ==
+        (SDHCI_HOST_CONTROL1_DMA_ADMA2_32 | SDHCI_HOST_CONTROL1_4BIT | SDHCI_HOST_CONTROL1_HIGH_SPEED));
+    assert(controller.Bus.Signal == SDBusSignal180 && g_switchHookCalls == 0);
+    assert(controller.Bus.CardClockHz == 100000000U);
+    __DestroyAll(&controller);
+    printf("SDHCI SD UHS-I bus speed modes passed\n");
+}
+
+// GetDataLines reads DAT0 to DAT3 from the present state register, through
+// the published host operation.
+static void
+__TestDataLines(void)
+{
+    static const struct {
+        uint32_t PresentState;
+        uint32_t Lines;
+    } levels[] = {
+        { 0,                                                 0 },
+        { SDHCI_PRESENT_DAT0_LEVEL,                          SD_DATA_LINE_DAT0 },
+        { SDHCI_PRESENT_DAT1_LEVEL,                          SD_DATA_LINE_DAT1 },
+        { SDHCI_PRESENT_DAT2_LEVEL,                          SD_DATA_LINE_DAT2 },
+        { SDHCI_PRESENT_DAT3_LEVEL,                          SD_DATA_LINE_DAT3 },
+        { SDHCI_PRESENT_DAT_LEVEL_MASK | SDHCI_PRESENT_CMD_LEVEL |
+          SDHCI_PRESENT_CARD_INSERTED,                       SD_DATA_LINE_DAT0 | SD_DATA_LINE_DAT1 |
+                                                             SD_DATA_LINE_DAT2 | SD_DATA_LINE_DAT3 },
+        { SDHCI_PRESENT_CMD_LEVEL | SDHCI_PRESENT_CARD_INSERTED, 0 }
+    };
+    SDHCIController_t controller;
+    SDRequest_t       request;
+    uint32_t          lines;
+    uint32_t          start;
+    uint32_t          i;
+
+    __UhsHostPowered(&controller, false);
+    for (i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+        __StoreRegister(SDHCI_PRESENT_STATE, 4, levels[i].PresentState);
+        lines = 0x55;
+        start = g_eventCount;
+        assert(controller.Host.Operations->GetDataLines(&controller.Host, &lines) == OS_EOK);
+        assert(lines == levels[i].Lines);
+        assert(__CountAllWrites(start) == 0);
+    }
+
+    // While a request is accepted the lines carry data.
+    memset(&request, 0, sizeof(request));
+    controller.Request.Active = &request;
+    lines = 0x55;
+    assert(controller.Host.Operations->GetDataLines(&controller.Host, &lines) == OS_EBUSY);
+    assert(lines == 0x55);
+    assert(strstr(g_log, "reading the data lines refused while a request is accepted") != NULL);
+    controller.Request.Active = NULL;
+    __DestroyAll(&controller);
+
+    // A host that lists one voltage has no switch to check.
+    __DefaultHost();
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, ALL_UHS_CAPS1);
+    __PrepareAndStart(&controller);
+    assert(controller.Host.Limits.SignalVoltages == (SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180));
+    controller.Host.Limits.SignalVoltages = SD_HOST_SIGNAL_330;
+    __StoreRegister(SDHCI_PRESENT_STATE, 4, SDHCI_PRESENT_DAT_LEVEL_MASK);
+    lines = 0x55;
+    assert(controller.Host.Operations->GetDataLines(&controller.Host, &lines) == OS_ENOTSUPPORTED);
+    assert(lines == 0x55);
+    controller.Host.Limits.SignalVoltages = SD_HOST_SIGNAL_180;
+    assert(controller.Host.Operations->GetDataLines(&controller.Host, &lines) == OS_ENOTSUPPORTED);
+    assert(lines == 0x55);
+    __DestroyAll(&controller);
+    printf("SDHCI data line levels passed\n");
+}
+
+// ---------------------------------------------------------------------------
 // Variant bus hook and config register window
 // ---------------------------------------------------------------------------
 
@@ -2049,12 +2701,20 @@ main(void)
     __TestWidthAndTiming();
     __TestCardState();
     __TestSignalLimits();
+    __TestBoardValuesAfterSignal();
     __TestSignalRefused();
     __TestSignalVoltage();
     __TestHs200Limits();
     __TestHs200Bus();
     __TestHs400EsLimits();
     __TestHs400EsBus();
+    __TestSdUhsLimits();
+    __TestSdUhsDecode();
+    __TestSdUhsSwitch();
+    __TestSdUhsRefusals();
+    __TestSdUhsPowerCycle();
+    __TestSdUhsModes();
+    __TestDataLines();
     __TestVariantBusHook();
     __TestConfigWindow();
     __TestPciBoard();

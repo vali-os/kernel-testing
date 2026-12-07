@@ -119,7 +119,7 @@ MUTATIONS = (
      'timed out", controller->Device->Base.Id, logId);\n        return __ScanNeedsReset;',
      'timed out", controller->Device->Base.Id, logId);\n        return __ScanDone;'),
     ('worker.c', 'NVME_WORKER_SOURCE', 'the request is sent again after the removal',
-     '    if (controller->State != NvmeControllerReady) {\n        return __ScanDone;\n    }\n'
+     '    if (controller->State != NvmeControllerReady) {\n        return __ScanDone;\n    }\n\n'
      '    oserr = NvmeAdminRequestEvent(controller);',
      '    oserr = NvmeAdminRequestEvent(controller);'),
 )

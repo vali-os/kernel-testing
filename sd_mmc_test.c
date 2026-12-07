@@ -189,6 +189,9 @@ static enum SDBusSignal g_expectedSignal;
 // cleared by every SetBus call, as host.h describes. A device at HS200 must
 // end setup with it set, which proves that no SetBus call followed tuning.
 static bool         g_hostTuned;
+// Timing of the last SetBus call that succeeded. A tuning request is valid
+// only while it is in the host's TuningTimings (host.h).
+static enum SDBusTiming g_busTiming;
 
 static struct Event*
 __Record(
@@ -223,6 +226,7 @@ __FakeSubmit(
         // A tuning request has no buffer (host.h).
         assert(request->Data.Segments == NULL && request->Data.SegmentCount == 0 && request->Data.Length == 0);
         assert(request->BlockCount == 1 && request->BlockSize != 0);
+        assert((host->Limits.TuningTimings & SDBusTimingBit(g_busTiming)) != 0);
     } else if (request->Direction != SDDataNone) {
         assert(request->Data.SegmentCount == 1);
         assert(request->Data.Length == (uint64_t)request->BlockSize * request->BlockCount);
@@ -273,6 +277,7 @@ __FakeSetBus(
     if ((SDBusTimingBit(settings->Timing) & host->Limits.Timings) == 0) {
         return OS_ENOTSUPPORTED;
     }
+    g_busTiming = settings->Timing;
     if (settings->ClockHz == 0 || g_setBusCount == g_setBusZeroClockAt) {
         *clockHzOut = 0;
         return OS_EOK;
@@ -423,6 +428,7 @@ __ResetHs200Host(void)
     __ResetHost();
     g_host.Limits.MaximumClockHz = 200000000U;
     g_host.Limits.Timings |= SD_HOST_TIMING_MMC_HS200;
+    g_host.Limits.TuningTimings = SD_HOST_TIMING_MMC_HS200;
     g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_180;
     g_expectedSignal = SDBusSignal180;
     g_baseClockHz = 200000000U;
@@ -1362,7 +1368,6 @@ TestCommandHelpers(void)
     // The timing, its host bit and its name.
     assert(SDBusTimingMmcHs200 == 2 && SD_HOST_TIMING_MMC_HS200 == 0x4U);
     assert(SDBusTimingBit(SDBusTimingMmcHs200) == SD_HOST_TIMING_MMC_HS200);
-    assert(SD_HOST_TIMINGS_WITH_TUNING == SD_HOST_TIMING_MMC_HS200);
     assert(strcmp(SDCardTimingText(SDBusTimingMmcHs200), "HS200") == 0);
     // BUS_WIDTH of HS400 with enhanced strobe: eight lines at dual data rate
     // (6) with the strobe bit (bit 7). HS_TIMING of HS400 with driver
@@ -1373,7 +1378,6 @@ TestCommandHelpers(void)
     // The timing, its host bit, no tuning, its clock and its name.
     assert(SDBusTimingMmcHs400Es == 3 && SD_HOST_TIMING_MMC_HS400_ES == 0x8U);
     assert(SDBusTimingBit(SDBusTimingMmcHs400Es) == SD_HOST_TIMING_MMC_HS400_ES);
-    assert((SD_HOST_TIMINGS_WITH_TUNING & SD_HOST_TIMING_MMC_HS400_ES) == 0);
     assert(SD_CARD_MMC_HS400_ES_CLOCK_HZ == 200000000U);
     assert(strcmp(SDCardTimingText(SDBusTimingMmcHs400Es), "HS400 with enhanced strobe") == 0);
     printf("MMC command helpers passed\n");
@@ -2369,6 +2373,7 @@ TestHs200NotChosen(void)
     __ResetHs200Host();
     __ModelDevice(&model);
     g_host.Limits.Timings &= ~SD_HOST_TIMING_MMC_HS200;
+    g_host.Limits.TuningTimings = 0;
     __Setup(&model);
     __ExpectHighSpeedInstead(SDBusWidth8);
 
@@ -2705,6 +2710,7 @@ TestHs400Es(void)
     __ResetHs400EsHost();
     __ModelHs400EsDevice(&model);
     g_host.Limits.Timings &= ~SD_HOST_TIMING_MMC_HS200;
+    g_host.Limits.TuningTimings = 0;
     __Setup(&model);
     __ExpectHs400EsSetup(200000000);
     __CheckEvents();

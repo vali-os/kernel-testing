@@ -15,6 +15,13 @@ checked:
            call must return OS_EPERMISSIONS, and the system must keep running.
   invalid  powertest has the capability and asks for kind 0. The call must
            return OS_EINVALPARAMS, and the system must keep running.
+  shutdown powertest writes files to a data disk without flushing them, asks
+           filed to unmount every filesystem (sys_file shutdown), then asks
+           for a power-off. QEMU must exit by itself, and the files must be on
+           the disk image byte for byte with consistent MFS records. --data
+           picks the disk: the system disk's vali-data partition (/data), or
+           an NVMe namespace (AMD64), where QEMU's trace must also show a
+           Flush after the last write.
 
 A Raspberry Pi 4 build (VALI_PLATFORM rpi) boots on QEMU raspi4b from the
 kernel, the boot payload with the new ramdisk and the board's device tree,
@@ -27,6 +34,7 @@ results.json in --output holds the checks and the lines that prove them.
 """
 import argparse
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -35,6 +43,7 @@ import subprocess
 import tempfile
 import time
 
+import nvme_boot
 import sdhci_card
 import sdtransfer_image
 
@@ -50,7 +59,21 @@ MODES = {
     'reboot': ('reboot', 'powertest.yaml'),
     'refused': ('off', 'powertest-nocap.yaml'),
     'invalid': ('invalid', 'powertest.yaml'),
+    'shutdown': ('shutdown', 'powertest.yaml'),
 }
+
+# The files the shutdown mode writes, with their seeds. powertest.c has the
+# same table (g_files) and the same pattern.
+SHUTDOWN_FILES = (('shutdown-small.bin', 300, 1), ('shutdown-page.bin', 4096, 2),
+                  ('shutdown-large.bin', 200003, 3))
+
+# The NVMe data disk of the shutdown mode: serial, partition label and
+# sector size.
+NVME_SERIAL = 'vali-power-0001'
+NVME_LABEL = 'power-data'
+NVME_SECTOR_SIZE = 512
+FILED_SHUTDOWN = re.compile(r'powertest: filed shutdown returned (\d+) \(([^)]*)\)')
+FILED_DONE = re.compile(r'VFSShutdown every filesystem is unmounted: (\d+)')
 
 # Lines that end a run as failed. A refused call logs "CapabilityVerify
 # missing", which only the refused mode expects.
@@ -116,9 +139,58 @@ def rpi_qemu_command(executable, out, kernel, payload, board):
             '-serial', f'file:{out.as_posix()}/serial.log']
 
 
-def qemu_command(executable, arch, out, system, firmware, mode):
+def pattern(length, seed):
+    """The bytes powertest writes: __PatternByte in powertest.c."""
+    return bytes(((index * 167) + ((index >> 11) * 13) + (seed * 29)) & 0xFF for index in range(length))
+
+
+def check_shutdown_disk(image, partition_name, sector_size):
+    """Reads the data partition of image on the host. Every file powertest
+    wrote must hold its bytes, and the MFS master record must be consistent.
+    The image is mapped, not read, as the system disk is 4 GB."""
+    report = {'image': str(image), 'files': {}, 'problems': []}
+    with image.open('rb') as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        try:
+            partitions = sdhci_card.read_gpt(data, sector_size)['partitions']
+            partition = next(entry for entry in partitions if partition_name in (None, entry['name']))
+            volume = sdhci_card.MfsVolume(data, partition['first'], sector_size)
+        except (ValueError, StopIteration) as error:
+            report['problems'].append(f'the data partition cannot be read: {error!r}')
+            return report
+        records = {path: record for path, record in volume.walk() if not record['directory']}
+        for name, size, seed in SHUTDOWN_FILES:
+            record = records.get(name)
+            found = volume.read_file(record) if record else None
+            report['files'][name] = found == pattern(size, seed)
+            if record is None:
+                report['problems'].append(f'{name} is missing')
+            elif found != pattern(size, seed):
+                report['problems'].append(f'{name} holds {len(found)} bytes that differ from the {size} written')
+        report['problems'] += sdhci_card.master_record_problems(volume)
+    return report
+
+
+def flush_after_last_write(trace_path):
+    """Reads QEMU's trace line by line: the line of the last NVMe write
+    (opcode 0x1) and of the last Flush. Only two numbers are kept, whatever
+    the size of the trace."""
+    last_write = last_flush = None
+    write = re.compile(r'pci_nvme_io_cmd cid \d+ nsid 0x[0-9a-f]+ sqid \d+ opc 0x1\b')
+    with trace_path.open(errors='replace') as trace:
+        for number, line in enumerate(trace):
+            if write.search(line):
+                last_write = number
+            elif 'pci_nvme_flush_ns' in line:
+                last_flush = number
+    return {'last_write_line': last_write, 'last_flush_line': last_flush,
+            'flush_after_last_write': last_write is not None and last_flush is not None and last_flush > last_write}
+
+
+def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None):
     """The QEMU command line. Only the reboot mode lets QEMU reset the guest.
-    No mode passes -no-shutdown, so a power-off ends QEMU."""
+    No mode passes -no-shutdown, so a power-off ends QEMU. The shutdown mode
+    with the system disk writes to it, so it is no snapshot then. data_disk is
+    the NVMe namespace image, or None."""
     machine = 'virt-11.1,gic-version=3,iommu=none' if arch == 'aarch64' else 'pc'
     command = [str(executable), '-machine', machine, '-accel', 'tcg',
                '-smp', '4', '-m', '4096', '-display', 'none', '-monitor', 'none',
@@ -129,8 +201,15 @@ def qemu_command(executable, arch, out, system, firmware, mode):
         command += ['-no-reboot']
     if arch == 'aarch64':
         command += ['-cpu', 'cortex-a57']
-    command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={system.as_posix()}',
+    snapshot = 'off' if mode == 'shutdown' and data_disk is None else 'on'
+    command += ['-drive', f'if=none,id=storage,format=raw,snapshot={snapshot},file={system.as_posix()}',
                 '-device', 'virtio-blk-pci,drive=storage,bootindex=1']
+    if data_disk is not None:
+        command += ['-device', f'nvme,id=nvme0,serial={NVME_SERIAL}',
+                    '-drive', f'if=none,id=ns1,format=raw,file={data_disk.as_posix()}',
+                    '-device', f'nvme-ns,drive=ns1,bus=nvme0,nsid=1,'
+                    f'logical_block_size={NVME_SECTOR_SIZE},physical_block_size={NVME_SECTOR_SIZE}',
+                    '-trace', 'pci_nvme_io_cmd', '-trace', 'pci_nvme_flush_ns', '-D', f'{out.as_posix()}/trace.log']
     return command
 
 
@@ -211,6 +290,16 @@ def check(mode, seen, text, rpi):
         checks['kernel_halted_with_OS_ENOTSUPPORTED'] = failed is not None and failed.group(2) == '8'
         checks['call_did_not_return'] = returned is None
         checks['qemu_did_not_exit'] = not seen['qemu_exited_by_itself']
+    elif mode == 'shutdown':
+        filed = FILED_SHUTDOWN.search(text)
+        done = FILED_DONE.search(text)
+        evidence['filed_shutdown'] = filed.group(0) if filed else None
+        evidence['filed_done'] = done.group(0) if done else None
+        checks['filed_shutdown_returned_OS_EOK'] = filed is not None and filed.group(2) == 'OS_EOK'
+        checks['filed_unmounted_everything'] = done is not None and done.group(1) == '0'
+        checks['kernel_logged_request'] = 'power-off' in (evidence['kernel_request'] or '')
+        checks['call_did_not_return'] = returned is None
+        checks['qemu_exited_by_itself'] = seen['qemu_exited_by_itself'] and not seen['stopped_by_runner']
     elif mode == 'off':
         checks['kernel_logged_request'] = 'power-off' in (evidence['kernel_request'] or '')
         checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
@@ -245,6 +334,8 @@ def main():
     parser.add_argument('--mkcdk', type=Path, help='mkcdk executable. Defaults to mkcdk from PATH')
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--keep-images', action='store_true', help='Keep the system image after the run')
+    parser.add_argument('--data', choices=('system', 'nvme'), default='system',
+                        help='The data disk of the shutdown mode: the system disk or an NVMe namespace')
     args = parser.parse_args()
 
     build = args.build.resolve()
@@ -260,14 +351,21 @@ def main():
     logs.mkdir()
     kind, manifest = MODES[args.mode]
     arguments = f'{kind} {DELAY_SECONDS}'
+    nvme = args.mode == 'shutdown' and args.data == 'nvme'
+    if args.mode == 'shutdown':
+        arguments += ' ' + (f'/storage/{NVME_SERIAL}-n1/{NVME_LABEL}' if nvme else '/data')
 
     system = out / 'system.img'
+    data_disk = out / 'nvme-ns1.raw' if nvme else None
     with tempfile.TemporaryDirectory(prefix='vali-power-boot-', dir=out) as directory:
         if rpi:
             arch = cache['VALI_ARCH']
             kernel, payload, board = build_rpi_boot(build, Path(directory), logs, out, arguments, manifest)
         else:
             arch = build_system_image(build, Path(directory), logs, system, arguments, manifest, mkcdk)
+        if nvme:
+            image, _, _ = nvme_boot.build_data_disk(Path(directory), logs, NVME_LABEL, NVME_SECTOR_SIZE, mkcdk)
+            shutil.move(image, data_disk)
 
     executable = args.qemu or Path('/usr/bin/qemu-system-' + ('aarch64' if arch == 'aarch64' else 'x86_64'))
     version = subprocess.run([str(executable), '--version'], check=True, capture_output=True, text=True).stdout
@@ -276,7 +374,7 @@ def main():
         command = rpi_qemu_command(executable, out, kernel, payload, board)
     else:
         shutil.copyfile(args.firmware_vars, out / 'vars.fd')
-        command = qemu_command(executable, arch, out, system, args.firmware, args.mode)
+        command = qemu_command(executable, arch, out, system, args.firmware, args.mode, data_disk)
     (out / 'command.json').write_text(json.dumps(command, indent=2))
 
     with (out / 'qemu.log').open('w') as log:
@@ -287,12 +385,23 @@ def main():
         seen, text = watch(process, out, args.mode, args.timeout, rpi)
 
     checks, evidence = check(args.mode, seen, text, rpi)
+    if args.mode == 'shutdown':
+        disk = (check_shutdown_disk(data_disk, None, NVME_SECTOR_SIZE) if nvme
+                else check_shutdown_disk(system, 'vali-data', sdhci_card.SECTOR_SIZE))
+        evidence['disk'] = disk
+        checks['files_on_disk_byte_for_byte'] = all(disk['files'].get(name) for name, _, _ in SHUTDOWN_FILES)
+        checks['mfs_records_consistent'] = not disk['problems']
+        if nvme:
+            evidence['trace'] = flush_after_last_write(out / 'trace.log')
+            checks['flush_after_last_write'] = evidence['trace']['flush_after_last_write']
     result = {'arch': arch, 'platform': cache['VALI_PLATFORM'], 'mode': args.mode, 'program_arguments': arguments,
               'manifest': manifest, 'mkcdk': mkcdk, 'mkcdk_version': sdhci_card.mkcdk_version(mkcdk) if mkcdk else None,
               'seen': seen, 'evidence': evidence, 'checks': checks, 'pass': all(checks.values())}
     (out / 'results.json').write_text(json.dumps(result, indent=2))
     if not args.keep_images:
         system.unlink(missing_ok=True)
+        if data_disk is not None:
+            data_disk.unlink(missing_ok=True)
     print(json.dumps({'mode': args.mode, 'arch': arch, 'checks': checks, 'evidence': evidence}, indent=2), flush=True)
     if not result['pass']:
         raise SystemExit('power boot test failed; inspect ' + str(out))

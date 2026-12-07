@@ -38,6 +38,21 @@ done
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" 0 pi5
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 0 cm5
+# The Pi 4 tree with the vali-v3d overlay merged and the memory node of a
+# board with 8 GiB. The V3D sits on /v3dbus, which has one address cell and a
+# 16 GiB dma-ranges window. The bus must publish, and the V3D must reach the
+# RAM above 4 GiB.
+dtc -@ -q -I dts -O dtb -o "$temporary/vali-v3d.dtbo" "$root/boot/rpi/firmware/overlays/vali-v3d.dts"
+fdtoverlay -i "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" -o "$temporary/pi4-v3d.dtb" "$temporary/vali-v3d.dtbo"
+fdtput -t x "$temporary/pi4-v3d.dtb" /memory@0 reg \
+    0 0 0x3b400000 0 0x40000000 0xbc000000 1 0 0x80000000 1 0x80000000 0x80000000
+"$temporary/platform" "$temporary/pi4-v3d.dtb" 0 pi4-v3d
+# The Compute Module 5 tree with the vali-v3d overlay merged. The V3D sits on
+# /axi there. It must be published with a DMA description, or the module
+# cannot open its DMA context.
+fdtoverlay -i "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" -o "$temporary/cm5-v3d.dtb" \
+    "$temporary/vali-v3d.dtbo"
+"$temporary/platform" "$temporary/cm5-v3d.dtb" 0 cm5-v3d
 
 if [[ $mutation_check == 1 ]]; then
     python3 - "$root" "$temporary" <<'PYTHON'
@@ -86,10 +101,11 @@ PYTHON
         echo "Mutation rejected: $mutation"
     done
 
-    # Controller, firmware node, hold-back, regulator and supply mutations.
-    # Each one must be caught by a CHECK in platform_controller_test.inc,
-    # firmware_node_test.inc, platform_runtime_test.inc or
-    # platform_supply_test.inc.
+    # Controller, firmware node, hold-back, regulator, supply and device reset
+    # mutations. Each one must be caught by a CHECK in
+    # platform_controller_test.inc, firmware_node_test.inc,
+    # platform_runtime_test.inc, platform_supply_test.inc or
+    # platform_reset_test.inc.
     python3 - "$root" "$temporary" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -218,6 +234,66 @@ mutations = {
     "platform-l2-wrong-trigger": ("services/deviced/firmware/bindings/platform.c",
                                   "        *trigger = FdtGicTriggerLevelHigh;",
                                   "        *trigger = FdtGicTriggerRisingEdge;"),
+    "reset-release-forward": ("services/deviced/dependency/consumer/prepare.c",
+        "    for (uint32_t i = preparation->Count; i > 0; i--) {\n        prepared = &preparation->Dependencies[i - 1];",
+        "    for (uint32_t i = 1; i <= preparation->Count; i++) {\n        prepared = &preparation->Dependencies[i - 1];"),
+    "reset-acquire-backward": ("services/deviced/dependency/consumer/prepare.c",
+        "    for (uint32_t i = 0; i < preparation->Count; i++) {\n        prepared = &preparation->Dependencies[i];\n        if (!__IsOwnReset",
+        "    for (uint32_t i = preparation->Count; i > 0; i--) {\n        prepared = &preparation->Dependencies[i - 1];\n        if (!__IsOwnReset"),
+    "reset-touches-everything": ("services/deviced/dependency/consumer/prepare.c",
+        "    return dependency->Kind == FdtPlatformReset && dependency->Consumer == consumer->Node;",
+        "    return 1;"),
+    "reset-takes-bus-resets": ("services/deviced/dependency/consumer/prepare.c",
+        "    return dependency->Kind == FdtPlatformReset && dependency->Consumer == consumer->Node;",
+        "    return dependency->Kind == FdtPlatformReset;"),
+    "reset-checks-idle": ("services/deviced/bus/platform/requests/prepare.c",
+        "    status = DmConsumerReset(&entry->Consumer, principal);",
+        "    status = __StageCheckIdle(entry, DeviceStop);\n    if (status == OS_EOK) {\n        status = DmConsumerReset(&entry->Consumer, principal);\n    }"),
+    "reset-any-principal": ("services/deviced/dependency/consumer/prepare.c",
+        "    if (preparation->Principal != principal) {\n        ERROR(\"DmConsumerReset",
+        "    if (0) {\n        ERROR(\"DmConsumerReset"),
+    "reset-before-prepare": ("services/deviced/dependency/consumer/prepare.c",
+        "        (preparation->State != DmPreparationComplete && preparation->State != DmPreparationResetting)) {",
+        "        0) {"),
+    "reset-without-entries": ("services/deviced/dependency/consumer/prepare.c",
+        "    if (resets == 0) {",
+        "    if (0) {"),
+    "stop-releases-twice": ("services/deviced/dependency/consumer/prepare.c",
+        "        if (prepared->State == __PreparedDependencyReleased) {\n            preparation->Count--;\n            continue;\n        }\n",
+        ""),
+    "released-not-marked": ("services/deviced/dependency/consumer/prepare.c",
+        "        prepared->State = __PreparedDependencyReleased;",
+        "        (void)0;"),
+    "failed-reset-still-prepared": ("services/deviced/dependency/consumer/prepare.c",
+        "    preparation->State = DmPreparationResetting;\n    status = __ResetRelease",
+        "    status = __ResetRelease"),
+    "reset-not-completed": ("services/deviced/dependency/consumer/prepare.c",
+        "    preparation->State = DmPreparationComplete;\n    return OS_EOK;\n}\n\nstatic oserr_t\n__PreparedDependencyFind",
+        "    return OS_EOK;\n}\n\nstatic oserr_t\n__PreparedDependencyFind"),
+    "reset-release-keeps-user": ("services/deviced/dependency/consumer/prepare.c",
+        "        prepared->Owner->Users--;\n        prepared->Token = NULL;",
+        "        prepared->Token = NULL;"),
+    "reset-acquire-no-user": ("services/deviced/dependency/consumer/prepare.c",
+        "        prepared->Owner->Users++;\n        prepared->Token = token;",
+        "        prepared->Token = token;"),
+    "reset-release-failure-ignored": ("services/deviced/dependency/consumer/prepare.c",
+        "could not be released (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            return status;",
+        "could not be released (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            continue;"),
+    "reset-acquire-failure-ignored": ("services/deviced/dependency/consumer/prepare.c",
+        "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            return status;",
+        "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            continue;"),
+    "reset-argument-unchecked": ("services/deviced/bus/platform/requests/prepare.c",
+        "    if (buffer == NULL || length != sizeof(uint32_t) || *(const uint32_t*)buffer != 0) {\n        ERROR(\"PlatformDeviceReset",
+        "    if (0) {\n        ERROR(\"PlatformDeviceReset"),
+    "reset-ddk-wrong-request": ("librt/libddk/devices/resources.c",
+        "        OSIOCTLREQUEST_DEVICE_RESET,",
+        "        OSIOCTLREQUEST_ETHERNET_PHY_RESET,"),
+    "reset-ddk-nonzero-word": ("librt/libddk/devices/resources.c",
+        "    uint32_t reserved = 0;",
+        "    uint32_t reserved = 1;"),
+    "reset-not-routed": ("services/deviced/bus/platform/requests/device.c",
+        "        case OSIOCTLREQUEST_DEVICE_RESET:\n        case OSIOCTLREQUEST_CONTROLLER_ENABLE:",
+        "        case OSIOCTLREQUEST_CONTROLLER_ENABLE:"),
 }
 for name, (filename, before, after) in mutations.items():
     source = (root / filename).read_text()
@@ -239,7 +315,13 @@ PYTHON
                     unregister-ignores-clock-users fixed-clock-zero-rate fixed-clock-any-node \
                     pins-without-default request-without-dependency-lock controller-not-listed \
                     platform-skip-brcm-l2 platform-accept-non-controller \
-                    platform-l2-unbounded-line platform-l2-wrong-cells platform-l2-wrong-trigger; do
+                    platform-l2-unbounded-line platform-l2-wrong-cells platform-l2-wrong-trigger \
+                    reset-release-forward reset-acquire-backward reset-touches-everything \
+                    reset-takes-bus-resets reset-checks-idle reset-any-principal reset-before-prepare \
+                    reset-without-entries stop-releases-twice released-not-marked failed-reset-still-prepared \
+                    reset-not-completed reset-release-keeps-user reset-acquire-no-user \
+                    reset-release-failure-ignored reset-acquire-failure-ignored reset-argument-unchecked \
+                    reset-not-routed reset-ddk-wrong-request reset-ddk-nonzero-word; do
         case "$mutation" in
             route-wrong-clock) macro=CONTROLLERS_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             route-accepts-ambiguous|client-ignores-mboxes|client-child-accepts-ambiguous)
@@ -272,6 +354,12 @@ PYTHON
                 macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-skip-brcm-l2|platform-l2-wrong-trigger)
                 macro=PLATFORM_BINDING_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 0 cm5) ;;
+            reset-checks-idle|reset-argument-unchecked)
+                macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            reset-not-routed) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            reset-ddk-*) macro=DDK_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            reset-*|stop-releases-twice|released-not-marked|failed-reset-still-prepared)
+                macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-accept-non-controller|platform-l2-unbounded-line|platform-l2-wrong-cells)
                 macro=PLATFORM_BINDING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             *) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;

@@ -1,9 +1,17 @@
 // Compile the production GICv3 backend against the shared register model
-// (gicv3_model.inc) and check discovery, reset, Configure and extended SPIs.
+// (gicv3_model.inc) and check discovery, reset, Configure, extended SPIs and
+// the LPI setup.
+
+// The fake device pool of gicv3_model.inc hands out host addresses as
+// physical addresses. An identity limit above every user address makes
+// Arm64RamKernelAddress return them unchanged.
+#define ARM64_BOOT_IDENTITY_LIMIT (1ULL << 47)
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <arch/utils.h>
 #include <component/cpu.h>
 #include <machine.h>
 #include <log.h>
@@ -392,6 +400,411 @@ __TestLaptopShape(void)
     }
 }
 
+// LPI base register fields, written out independently of the driver (Linux
+// arm-gic-v3.h): the address fields, InnerCache 1 (non-cacheable) and 7
+// (write-back), Shareability 1 (inner shareable) and both cache fields.
+#define MODEL_PROPBASER_ADDRESS 0x000ffffffffff000ULL
+#define MODEL_PENDBASER_ADDRESS 0x000fffffffff0000ULL
+#define MODEL_BASE_NON_CACHEABLE (1ULL << 7)
+#define MODEL_BASE_WRITE_BACK    (7ULL << 7)
+#define MODEL_BASE_INNER_SHARED  (1ULL << 10)
+#define MODEL_BASE_SHAREABILITY  (3ULL << 10)
+#define MODEL_BASE_INNER_CACHE   (7ULL << 7)
+#define MODEL_LPI_ID_BITS_FIELD  13ULL
+#define MODEL_BOOT_SLOT          2
+#define MODEL_LPI_PROPERTY       0xa2U
+#define MODEL_LPI_FIRST          8192U
+#define MODEL_LPI_COUNT          2048U
+
+static uint32_t
+__RedistributorControl(
+    _In_ unsigned int slot)
+{
+    return *(uint32_t*)g_redists[slot];
+}
+
+static uint64_t
+__StoredBase(
+    _In_ unsigned int slot,
+    _In_ unsigned int offset)
+{
+    return *(uint64_t*)(g_redists[slot] + offset);
+}
+
+static uint8_t*
+__PropertyTable(void)
+{
+    return (uint8_t*)(uintptr_t)(g_baseWritten[MODEL_BASE_PROPERTY] & MODEL_PROPBASER_ADDRESS);
+}
+
+// Reset the model as a GIC that can use LPIs, and run the backend on it. The
+// boot must succeed whatever happens to the LPIs, so the count is returned.
+static unsigned int
+__BootLpis(
+    _In_ void (*prepare)(void))
+{
+    struct Arm64GicInterruptCounts counts;
+
+    __Reset();
+    __SetLpiSupport();
+    if (prepare) {
+        prepare();
+    }
+    assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
+    assert(counts.InterruptCount == 128 && counts.ExtendedCount == 0);
+    assert(g_lockDepth == 0);
+    return counts.LpiCount;
+}
+
+// LPIs are off: nothing is reported, EnableLPIs is clear in the boot CPU's
+// redistributor, no table memory is kept and no LPI can be handed out.
+static void
+__CheckLpisOff(
+    _In_ unsigned int lpiCount)
+{
+    unsigned int lpi;
+
+    assert(lpiCount == 0);
+    assert(!(__RedistributorControl(MODEL_BOOT_SLOT) & MODEL_GICR_ENABLE_LPIS));
+    assert(__PoolSlotsTaken() == 0);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_ENOTSUPPORTED);
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST) == OS_ENOTSUPPORTED);
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST, true) == OS_ENOTSUPPORTED);
+}
+
+static void
+__NoIts(void)
+{
+    g_arm64Platform.Gic.ItsCount = 0;
+}
+
+static void
+__NoDistributorLpis(void)
+{
+    __GicWrite32((uintptr_t)g_dist, ARM64_GICD_TYPER,
+        __GicRead32((uintptr_t)g_dist, ARM64_GICD_TYPER) & ~MODEL_GICD_LPIS);
+}
+
+static void
+__SetIdBits(
+    _In_ unsigned int bits)
+{
+    __GicWrite32((uintptr_t)g_dist, ARM64_GICD_TYPER,
+        (__GicRead32((uintptr_t)g_dist, ARM64_GICD_TYPER) & ~MODEL_GICD_IDBITS(32)) | MODEL_GICD_IDBITS(bits));
+}
+
+static void
+__ThirteenIdBits(void)
+{
+    __SetIdBits(13);
+}
+
+static void
+__FourteenIdBits(void)
+{
+    __SetIdBits(14);
+}
+
+static void
+__NoBootPlpis(void)
+{
+    __GicWrite64((uintptr_t)g_redists[MODEL_BOOT_SLOT], GICR_TYPER,
+        __GicRead64((uintptr_t)g_redists[MODEL_BOOT_SLOT], GICR_TYPER) & ~MODEL_GICR_PLPIS);
+}
+
+// Each missing capability leaves LPIs off before any table is allocated or
+// any LPI register is written.
+static void
+__TestLpiCapabilities(void)
+{
+    void (*cases[])(void) = { __NoIts, __NoDistributorLpis, __ThirteenIdBits, __NoBootPlpis };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        __CheckLpisOff(__BootLpis(cases[i]));
+        assert(g_poolAllocationCount == 0 && g_lpiEventCount == 0);
+    }
+
+    // 14 ID bits are enough.
+    assert(__BootLpis(__FourteenIdBits) == MODEL_LPI_COUNT);
+}
+
+// The happy path: both base registers, then EnableLPIs, with tables that
+// match what was written.
+static void
+__TestLpiStart(void)
+{
+    struct Arm64GicLpiTables tables;
+    uint64_t                 property;
+    uint64_t                 pending;
+    uint8_t*                 table;
+    unsigned int             lpi;
+    unsigned int             i;
+
+    assert(__BootLpis(NULL) == MODEL_LPI_COUNT);
+    assert(g_lpiEventCount == 3);
+    assert(g_lpiEvents[0] == ModelPropertyBaseWritten);
+    assert(g_lpiEvents[1] == ModelPendingBaseWritten);
+    assert(g_lpiEvents[2] == ModelLpisEnabled);
+    assert(__RedistributorControl(MODEL_BOOT_SLOT) & MODEL_GICR_ENABLE_LPIS);
+    assert(__PoolSlotsTaken() == 2);
+
+    // The property table is one byte for each of the 8192 LPIs, 4 KiB
+    // aligned. The pending table is one bit for each of the 16384 IDs, 64 KiB
+    // aligned.
+    assert(g_poolAllocationCount == 2);
+    assert(g_poolRequests[0].Length == 8192 && g_poolRequests[0].Alignment == 0x1000);
+    assert(g_poolRequests[1].Length == 2048 && g_poolRequests[1].Alignment == 0x10000);
+
+    // The pool is uncached, so both tables are non-cacheable and
+    // non-shareable. The property table covers 14 ID bits, and the pending
+    // table is given as zeroed.
+    property = g_baseWritten[MODEL_BASE_PROPERTY];
+    pending = g_baseWritten[MODEL_BASE_PENDING];
+    // Bits 15:12 of GICR_PENDBASER are below its address field, so a pending
+    // table that is not 64 KiB aligned shows up in them.
+    assert(property & MODEL_PROPBASER_ADDRESS);
+    assert((pending & MODEL_PENDBASER_ADDRESS) && !(pending & 0xf000));
+    assert(property == ((property & MODEL_PROPBASER_ADDRESS) | MODEL_BASE_NON_CACHEABLE | MODEL_LPI_ID_BITS_FIELD));
+    assert(pending == ((pending & MODEL_PENDBASER_ADDRESS) | MODEL_BASE_NON_CACHEABLE | MODEL_PENDBASER_PTZ));
+    assert(__StoredBase(MODEL_BOOT_SLOT, MODEL_GICR_PROPBASER) == property);
+    assert(__StoredBase(MODEL_BOOT_SLOT, MODEL_GICR_PENDBASER) == pending);
+    assert(g_cleanCount == 0 && g_cleanInvalidateCount == 0);
+
+    // Every property byte: priority 0xa0, bit 1 set, disabled. The pending
+    // table page is zero, also past the 2048 bytes the GIC uses.
+    table = __PropertyTable();
+    for (i = 0; i < 8192; i++) {
+        assert(table[i] == MODEL_LPI_PROPERTY);
+    }
+    table = (uint8_t*)(uintptr_t)(pending & MODEL_PENDBASER_ADDRESS);
+    for (i = 0; i < 4096; i++) {
+        assert(table[i] == 0);
+    }
+
+    // Secondary CPUs turn off the LPIs firmware left on, and never get any
+    // LPI register written.
+    for (i = 1; i < 3; i++) {
+        *(uint32_t*)g_redists[2 - i] |= MODEL_GICR_ENABLE_LPIS;
+        g_current = i;
+        assert(g_arm64GicV3.InitializeCore() == OS_EOK);
+        assert(!(__RedistributorControl(2 - i) & MODEL_GICR_ENABLE_LPIS));
+        assert(__StoredBase(2 - i, MODEL_GICR_PROPBASER) == 0);
+        assert(__StoredBase(2 - i, MODEL_GICR_PENDBASER) == 0);
+    }
+    assert(g_lpiEventCount == 3);
+    g_current = 0;
+
+    // The tables are in use, so they cannot be created again, freed or
+    // marked in use a second time.
+    assert(Arm64GicLpiCreateTables(&tables) == OS_EBUSY);
+    assert(Arm64GicLpiDestroyTables() == OS_EBUSY);
+    assert(Arm64GicLpiMarkTablesInUse() == OS_EINVALPARAMS);
+    assert(__PoolSlotsTaken() == 2);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST);
+}
+
+// Tables that do not exist cannot be marked in use, and LPIs stay off.
+static void
+__TestLpiMarkWithoutTables(void)
+{
+    unsigned int lpi;
+
+    __Reset();
+    assert(Arm64GicLpiMarkTablesInUse() == OS_EINVALPARAMS);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_ENOTSUPPORTED);
+}
+
+static void
+__CachedPool(void)
+{
+    g_poolCached = 1;
+}
+
+static void
+__CachedPoolUnsharedProperty(void)
+{
+    g_poolCached = 1;
+    g_baseForcedMask[MODEL_BASE_PROPERTY] = MODEL_BASE_SHAREABILITY;
+    g_baseForced[MODEL_BASE_PROPERTY] = 0;
+}
+
+static void
+__CachedPoolUnsharedPending(void)
+{
+    g_poolCached = 1;
+    g_baseForcedMask[MODEL_BASE_PENDING] = MODEL_BASE_SHAREABILITY;
+    g_baseForced[MODEL_BASE_PENDING] = 0;
+}
+
+static void
+__FixedWriteBackCache(void)
+{
+    g_baseForcedMask[MODEL_BASE_PROPERTY] = MODEL_BASE_INNER_CACHE;
+    g_baseForced[MODEL_BASE_PROPERTY] = MODEL_BASE_WRITE_BACK;
+}
+
+// A cached pool: the GIC is asked to read the tables write-back and inner
+// shareable, the tables are written back to RAM before LPIs are on, and so
+// is every property byte change. A GIC that answers non-shareable gets the
+// table as non-cacheable instead.
+static void
+__TestLpiCachedPool(void)
+{
+    uint64_t     property;
+    uint64_t     pending;
+    unsigned int lpi;
+
+    assert(__BootLpis(__CachedPool) == MODEL_LPI_COUNT);
+    property = g_baseWritten[MODEL_BASE_PROPERTY];
+    pending = g_baseWritten[MODEL_BASE_PENDING];
+    assert((property & ~MODEL_PROPBASER_ADDRESS) ==
+        (MODEL_BASE_WRITE_BACK | MODEL_BASE_INNER_SHARED | MODEL_LPI_ID_BITS_FIELD));
+    assert((pending & ~MODEL_PENDBASER_ADDRESS) ==
+        (MODEL_BASE_WRITE_BACK | MODEL_BASE_INNER_SHARED | MODEL_PENDBASER_PTZ));
+    assert(g_cleanCount == 1 && g_cleanInvalidateCount == 1);
+    assert(g_lastClean == (uintptr_t)(property & MODEL_PROPBASER_ADDRESS) && g_lastCleanLength == 8192);
+
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST + 1);
+    assert(Arm64GicLpiSetEnabled(lpi, true) == OS_EOK);
+    assert(g_cleanCount == 2 && g_lastCleanLength == 1);
+    assert(g_lastClean == (uintptr_t)(property & MODEL_PROPBASER_ADDRESS) + 1);
+
+    // The GIC does not share the CPU cache for the property table. It is
+    // written a second time as non-cacheable, before the pending table.
+    assert(__BootLpis(__CachedPoolUnsharedProperty) == MODEL_LPI_COUNT);
+    assert(g_lpiEventCount == 4);
+    assert(g_lpiEvents[0] == ModelPropertyBaseWritten && g_lpiEvents[1] == ModelPropertyBaseWritten);
+    assert(g_lpiEvents[2] == ModelPendingBaseWritten && g_lpiEvents[3] == ModelLpisEnabled);
+    assert((g_baseWritten[MODEL_BASE_PROPERTY] & ~MODEL_PROPBASER_ADDRESS) ==
+        (MODEL_BASE_NON_CACHEABLE | MODEL_LPI_ID_BITS_FIELD));
+    assert((g_baseWritten[MODEL_BASE_PENDING] & ~MODEL_PENDBASER_ADDRESS) ==
+        (MODEL_BASE_WRITE_BACK | MODEL_BASE_INNER_SHARED | MODEL_PENDBASER_PTZ));
+
+    // The same for the pending table, which keeps PTZ.
+    assert(__BootLpis(__CachedPoolUnsharedPending) == MODEL_LPI_COUNT);
+    assert(g_lpiEventCount == 4 && g_lpiEvents[2] == ModelPendingBaseWritten);
+    assert((g_baseWritten[MODEL_BASE_PENDING] & ~MODEL_PENDBASER_ADDRESS) ==
+        (MODEL_BASE_NON_CACHEABLE | MODEL_PENDBASER_PTZ));
+
+    // Cache fields that the hardware fixes are not a failure.
+    assert(__BootLpis(__FixedWriteBackCache) == MODEL_LPI_COUNT);
+    assert(g_lpiEventCount == 3);
+}
+
+static void
+__PropertyAddressChanged(void)
+{
+    g_baseForcedMask[MODEL_BASE_PROPERTY] = MODEL_PROPBASER_ADDRESS;
+}
+
+static void
+__PropertyIdBitsChanged(void)
+{
+    g_baseForcedMask[MODEL_BASE_PROPERTY] = 0x1f;
+    g_baseForced[MODEL_BASE_PROPERTY] = 15;
+}
+
+static void
+__PendingAddressChanged(void)
+{
+    g_baseForcedMask[MODEL_BASE_PENDING] = MODEL_PENDBASER_ADDRESS;
+}
+
+static void
+__EnableLpisRefused(void)
+{
+    g_denyEnableLpis = 1;
+}
+
+static void
+__PropertyAllocationFails(void)
+{
+    g_poolFailAt = 1;
+}
+
+static void
+__PendingAllocationFails(void)
+{
+    g_poolFailAt = 2;
+}
+
+// A failed step leaves LPIs off, frees both tables and lets the boot go on.
+// No register is written after the failed one.
+static void
+__TestLpiFailures(void)
+{
+    const struct {
+        void         (*Prepare)(void);
+        unsigned int Events;
+    } cases[] = {
+        { __PropertyAddressChanged, 1 },
+        { __PropertyIdBitsChanged,  1 },
+        { __PendingAddressChanged,  2 },
+        { __EnableLpisRefused,      2 },
+        { __PropertyAllocationFails, 0 },
+        { __PendingAllocationFails,  0 }
+    };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        __CheckLpisOff(__BootLpis(cases[i].Prepare));
+        assert(g_lpiEventCount == cases[i].Events);
+    }
+    assert(g_poolAllocationCount == 2);
+}
+
+// The free set: lowest ID first, exactly INTERRUPT_LPI_SLOT_COUNT IDs, IDs
+// put back are taken again, and IDs that are not taken cannot be freed. The
+// enable bit of a taken LPI changes its own property byte only.
+static void
+__TestLpiAllocator(void)
+{
+    uint8_t*     table;
+    unsigned int lpi;
+    unsigned int i;
+
+    assert(__BootLpis(NULL) == MODEL_LPI_COUNT);
+    table = __PropertyTable();
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST) == OS_EINVALPARAMS);
+    for (i = 0; i < MODEL_LPI_COUNT; i++) {
+        assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST + i);
+    }
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOOM);
+
+    // Freed IDs come back lowest first, also across words of the free set.
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST + 100) == OS_EOK);
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST + 3) == OS_EOK);
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST + MODEL_LPI_COUNT - 1) == OS_EOK);
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST + 3) == OS_EINVALPARAMS);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST + 3);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST + 100);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOK && lpi == MODEL_LPI_FIRST + MODEL_LPI_COUNT - 1);
+    assert(Arm64GicLpiAllocate(&lpi) == OS_EOOM);
+
+    // IDs outside the block are refused.
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST - 1) == OS_EINVALPARAMS);
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST + MODEL_LPI_COUNT) == OS_EINVALPARAMS);
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST - 1, true) == OS_EINVALPARAMS);
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST + MODEL_LPI_COUNT, true) == OS_EINVALPARAMS);
+
+    // Enable sets bit 0 of the LPI's own byte, disable clears it again.
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST + 3, true) == OS_EOK);
+    assert(table[3] == (MODEL_LPI_PROPERTY | 1) && table[2] == MODEL_LPI_PROPERTY && table[4] == MODEL_LPI_PROPERTY);
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST + MODEL_LPI_COUNT - 1, true) == OS_EOK);
+    assert(table[MODEL_LPI_COUNT - 1] == (MODEL_LPI_PROPERTY | 1) && table[MODEL_LPI_COUNT] == MODEL_LPI_PROPERTY);
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST + 3, false) == OS_EOK);
+    assert(table[3] == MODEL_LPI_PROPERTY);
+    assert(g_cleanCount == 0);
+
+    // An LPI that is not taken keeps its byte.
+    assert(Arm64GicLpiFree(MODEL_LPI_FIRST + 5) == OS_EOK);
+    assert(Arm64GicLpiSetEnabled(MODEL_LPI_FIRST + 5, true) == OS_EINVALPARAMS);
+    assert(table[5] == MODEL_LPI_PROPERTY);
+    assert(g_lockDepth == 0);
+}
+
 int
 main(void)
 {
@@ -406,7 +819,7 @@ main(void)
 
     __Reset();
     assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
-    assert(counts.InterruptCount == 128 && counts.ExtendedCount == 0);
+    assert(counts.InterruptCount == 128 && counts.ExtendedCount == 0 && counts.LpiCount == 0);
     assert(!(g_ctlr & ICC_CTLR_EOIMODE));
     assert(g_sre & 1);
     assert(g_cores[0].PlatformData.Gic.Redistributor == (uintptr_t)g_redists[2]);
@@ -491,6 +904,12 @@ main(void)
     __TestGicV4();
     __TestExtendedPpis();
     __TestLaptopShape();
-    puts("GICv3 discovery, register sequencing, timeout and affinity, extended SPI, GICv4 and extended PPI tests: PASS");
+    __TestLpiCapabilities();
+    __TestLpiStart();
+    __TestLpiMarkWithoutTables();
+    __TestLpiCachedPool();
+    __TestLpiFailures();
+    __TestLpiAllocator();
+    puts("GICv3 discovery, register sequencing, timeout and affinity, extended SPI, GICv4, extended PPI and LPI tests: PASS");
     return 0;
 }

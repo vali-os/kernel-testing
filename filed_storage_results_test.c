@@ -70,6 +70,21 @@ OSSysLogWrite(
     }
 }
 
+// The shutdown state (services/filed/shutdown.c), set by the test. The
+// shutdown itself is tested in filed_storage_lifecycle_test.c.
+static enum VFSShutdownState g_shutdownState = VFSShutdownNone;
+static int                   g_refusals;
+
+enum VFSShutdownState VFSShutdownGetState(void) { return g_shutdownState; }
+
+void
+VFSShutdownLogRefusal(
+    _In_ enum VFSShutdownRefusal what)
+{
+    assert(what == VFSShutdownRefusedDisk);
+    g_refusals++;
+}
+
 int
 sys_storage_register_response(
     _In_ struct gracht_message* message,
@@ -486,6 +501,27 @@ __TestUnregisterDuringRegistration(void)
     puts("filed storage results: unregister during registration passed");
 }
 
+// After a shutdown started, a new disk is refused with OS_EBUSY and nothing
+// is listed, and an unregister of a disk the shutdown took away gets OS_EOK.
+// Before it, an unknown disk still gets OS_ENOENT.
+static void
+__TestAfterShutdown(void)
+{
+    assert(__Unregister(TEST_DRIVER_A, 9) == OS_ENOENT);
+    for (int state = VFSShutdownRunning; state <= VFSShutdownDone; state++) {
+        g_shutdownState = (enum VFSShutdownState)state;
+        assert(__Register(TEST_DRIVER_A, 9) == OS_EBUSY);
+        assert(list_count(&g_disks) == 0 && g_statQueries[TEST_DRIVER_A][9] == 0);
+        assert(__Unregister(TEST_DRIVER_A, 9) == OS_EOK);
+    }
+    assert(g_refusals == 2);
+    g_shutdownState = VFSShutdownNone;
+    __CheckNothingLeft();
+    g_errors = 0;
+    g_warnings = 0;
+    puts("filed storage results: a disk after the shutdown is refused, an unregister after it succeeds passed");
+}
+
 int
 main(void)
 {
@@ -494,5 +530,6 @@ main(void)
     __TestDuplicateAndUnknown();
     __TestInvalidRequests();
     __TestUnregisterDuringRegistration();
+    __TestAfterShutdown();
     return 0;
 }

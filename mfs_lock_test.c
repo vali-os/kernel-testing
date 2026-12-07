@@ -723,11 +723,12 @@ __TestDestroy(void)
     g_errors = 0;
 
     // A failed flush, such as OS_ENOENT from a removed disk, is logged and
-    // the mount is still freed.
+    // the mount is still freed. The flush error is returned, so a shutdown
+    // can report it.
     mfs->Lock.references = 0;
     g_flushResult = OS_ENOENT;
     g_warnings = 0;
-    assert(FsDestroy(mfs, 0) == OS_EOK);
+    assert(FsDestroy(mfs, 0) == OS_ENOENT);
     assert(g_flushes == 2 && g_warnings == 1 && g_errors == 0);
     g_flushResult = OS_EOK;
 

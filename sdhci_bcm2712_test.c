@@ -28,7 +28,8 @@
  * command queueing capability, the switch-off of a command queueing engine
  * left on, the delay line clock for a board that allows HS200, the restore
  * after a full reset, the pin selection for each timing and device kind
- * while the card clock is stopped, the capability corrections, and the
+ * while the card clock is stopped, the capability corrections (no SD UHS-I
+ * timing, HS200 kept), and the
  * refusal of a host without the config range or with a host or config
  * window that is too short.
  *
@@ -1119,6 +1120,40 @@ __TestSignaling(void)
     printf("BCM2712 signaling passed\n");
 }
 
+// No SD UHS-I on this host yet (bcm2712.h). A slot that powers up at 3.3 V
+// and could switch its lines, with SDR50, SDR104, DDR50 and the SDR50 tuning
+// bit in capabilities 1, still lists 3.3 V alone and no SD UHS timing. HS200
+// on the 1.8 V slot of the Compute Module 5 keeps the SDR104 bit.
+static void
+__TestNoSdUhs(void)
+{
+    __ConfigureComputeModule5();
+    g_boardSignal = SDBusSignal330;
+    g_boardValues.WiredBusWidth = SDBusWidth4;
+    g_boardValues.Flags = SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_SIGNAL_SWITCH;
+    assert(__PrepareBoard() == OS_EOK);
+    assert((g_controller.RawCapabilities.Capabilities1 & SDHCI_CAPS1_SDR104) != 0);
+    assert((g_controller.Capabilities.Timings & SD_HOST_TIMINGS_SD_UHS) == 0);
+    assert(!g_controller.Capabilities.Sdr50NeedsTuning);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMINGS_SD_UHS) == 0);
+    assert(g_controller.Host.Limits.TuningTimings == 0);
+    assert(strstr(g_log, "no SD UHS-I, the host lists none of SDR50, SDR104 and DDR50") != NULL);
+    __DestroyAll(&g_controller);
+
+    // The Compute Module 5 slot: HS200 is listed as before, from the SDR104
+    // bit, and it is the only timing that tunes.
+    __ConfigureComputeModule5();
+    assert(__PrepareBoard() == OS_EOK);
+    assert((g_controller.Capabilities.Timings & SD_HOST_TIMINGS_SD_UHS) == 0);
+    assert((g_controller.Capabilities.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMING_MMC_HS200) != 0);
+    assert(g_controller.Host.Limits.TuningTimings == SD_HOST_TIMING_MMC_HS200);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
+    __DestroyAll(&g_controller);
+    printf("BCM2712 no SD UHS-I passed\n");
+}
+
 static void
 __TestRefusals(void)
 {
@@ -1179,6 +1214,7 @@ main(void)
     __TestHs400EsSequence();
     __TestHs400EsNotAllowed();
     __TestSignaling();
+    __TestNoSdUhs();
     __TestRefusals();
     printf("BCM2712 variant tests passed\n");
     return 0;

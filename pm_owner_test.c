@@ -937,6 +937,112 @@ __CheckFaulted(
     printf("%s: a failed undo at power on faults the GPU, later acquires are refused\n", g_board->Name);
 }
 
+// A device reset as deviced runs it (OSIOCTLREQUEST_DEVICE_RESET): release
+// of reset 0 and acquire again by the same device, with the domain held.
+static void
+__ExpectReset(void)
+{
+    struct ModelAccess writes[8];
+    uint32_t           count = __Writes(writes, 8);
+
+    if (!g_board->HasBridge) {
+        assert(count == 2);
+        __ExpectWrite(&writes[0], ModelBlockPm, g_board->GrafxOffset, __Grafx(0));
+        __ExpectWrite(&writes[1], ModelBlockPm, g_board->GrafxOffset, __Grafx(1));
+        return;
+    }
+
+    // Slave and master stop, the GPU goes into reset, then out of it, and
+    // master and slave run again. The identity is read before the bit is set.
+    assert(count == 6);
+    __ExpectWrite(&writes[0], ModelBlockBridge, MODEL_SLAVE, __BridgeWrite(1, 0));
+    __ExpectWrite(&writes[1], ModelBlockBridge, MODEL_MASTER, __BridgeWrite(1, 0));
+    __ExpectWrite(&writes[2], ModelBlockPm, g_board->GrafxOffset, __Grafx(0));
+    __ExpectWrite(&writes[3], ModelBlockPm, g_board->GrafxOffset, __Grafx(1));
+    __ExpectWrite(&writes[4], ModelBlockBridge, MODEL_MASTER, __BridgeWrite(0, 1));
+    __ExpectWrite(&writes[5], ModelBlockBridge, MODEL_SLAVE, __BridgeWrite(0, 1));
+    __ExpectPolledUntil(__WritePosition(0), MODEL_SLAVE, 1);
+    __ExpectPolledUntil(__WritePosition(1), MODEL_MASTER, 1);
+    __ExpectPolledUntil(__WritePosition(4), MODEL_MASTER, 0);
+    __ExpectPolledUntil(__WritePosition(5), MODEL_SLAVE, 0);
+    for (uint32_t i = __WritePosition(2) + 1; i < __WritePosition(3); i++) {
+        if (!g_model.Log[i].Write && g_model.Log[i].Block == ModelBlockBridge) {
+            assert(g_model.Log[i].Offset == MODEL_IDENTITY_OFFSET);
+            return;
+        }
+    }
+    assert(0);
+}
+
+static void
+__CheckReset(
+    _In_ struct DmDependencyOwner* owner,
+    _In_ uint32_t                  pmNode)
+{
+    struct FdtPlatformDependency domain = __Dependency(FdtPlatformPower, pmNode, 1);
+    void*                        domainToken = NULL;
+    void*                        token = NULL;
+    void*                        other = NULL;
+
+    // The device holds the domain and the reset, as after DevicePrepare.
+    __ModelReset();
+    assert(owner->Operations->Acquire(owner->Context, &domain, &domainToken) == OS_EOK);
+    owner->Users++;
+    assert(__AcquireReset(owner, pmNode, &token) == OS_EOK);
+
+    // Three resets in a row, each with the full sequence and no new map.
+    for (int i = 0; i < 3; i++) {
+        __LogClear();
+        assert(__Release(owner, token) == OS_EOK);
+        assert(__AcquireReset(owner, pmNode, &token) == OS_EOK);
+        __ExpectReset();
+        __ExpectRunning(1);
+        assert(g_model.Errors == 0);
+        assert(g_model.Created == (g_board->HasBridge ? 2U : 1U));
+    }
+
+    // After a reset the device still holds the reset alone.
+    __LogClear();
+    assert(__AcquireReset(owner, pmNode, &other) == OS_EBUSY);
+    assert(g_model.Count == 0);
+    printf("%s: a reset is release then acquire of reset 0, three times in a row\n", g_board->Name);
+
+    if (g_board->HasBridge) {
+        // The slave misses its stop answer during the release half. The GPU
+        // stays on and the token stays valid, so the next reset works.
+        __LogClear();
+        g_model.Sides[ModelSideSlave].Stuck[1] = 1;
+        assert(__Release(owner, token) == OS_ETIMEOUT);
+        __ExpectRunning(1);
+        g_model.Sides[ModelSideSlave].Stuck[1] = 0;
+        __LogClear();
+        assert(__Release(owner, token) == OS_EOK);
+        assert(__AcquireReset(owner, pmNode, &token) == OS_EOK);
+        __ExpectReset();
+
+        // The master misses its run answer during the acquire half. The power
+        // on is undone, the GPU is off, and deviced keeps the entry released.
+        // The next reset only acquires, and it works once the master answers.
+        __LogClear();
+        assert(__Release(owner, token) == OS_EOK);
+        g_model.Sides[ModelSideMaster].Stuck[0] = 1;
+        assert(__AcquireReset(owner, pmNode, &token) == OS_ETIMEOUT);
+        __ExpectRunning(0);
+        g_model.Sides[ModelSideMaster] = (struct ModelSide_t) { .Request = 1, .Acknowledge = 1, .Delay = 3 };
+        __LogClear();
+        assert(__AcquireReset(owner, pmNode, &token) == OS_EOK);
+        __ExpectPowerOn();
+        __ExpectRunning(1);
+        printf("%s: a missed bridge answer in either half of a reset can be retried\n", g_board->Name);
+    }
+
+    // The device stops: reset and domain are released.
+    assert(__Release(owner, token) == OS_EOK);
+    assert(owner->Operations->Release(owner->Context, domainToken) == OS_EOK);
+    owner->Users--;
+    __ExpectRunning(0);
+}
+
 static void
 __CheckRemove(
     _In_ struct PlatformBus*       bus,
@@ -1021,6 +1127,7 @@ main(int argc, char** argv)
     __CheckPlan(pmNode);
     __CheckDomain(owner, pmNode);
     __CheckPowerCycle(owner, pmNode);
+    __CheckReset(owner, pmNode);
     if (g_board->HasBridge) {
         __CheckIdentity(owner, pmNode);
         __CheckPowerOnMissed(owner, pmNode, ModelSideMaster);

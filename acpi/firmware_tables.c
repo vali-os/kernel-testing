@@ -438,6 +438,10 @@ __ReadIort(void)
             printf("    %s %u: DMA route not supported (%u)\n",
                 node->Type == ArmIortPciRoot ? "PCI root of segment" : "named component", 
                 node->Type == ArmIortPciRoot ? node->Segment : i, node->DmaStatus);
+        } else if (node->Type == ArmIortPciRoot) {
+            printf("    PCI root of segment %u: DMA limit 0x%llx (%s)\n", node->Segment,
+                (unsigned long long)node->AddressLimit,
+                node->AddressSize == ArmIortAddressSizeStated ? "address size stated" : "no address size stated");
         }
     }
     printf("   ");

@@ -34,9 +34,17 @@
 #ifndef FILED_IDENTIFIER_SOURCE
 #define FILED_IDENTIFIER_SOURCE "../services/filed/storage/utils.c"
 #endif
+#ifndef FILED_SHUTDOWN_SOURCE
+#define FILED_SHUTDOWN_SOURCE "../services/filed/shutdown.c"
+#endif
+#ifndef FILED_FILE_MOUNTS_SOURCE
+#define FILED_FILE_MOUNTS_SOURCE "../services/filed/storage/file_mounts.c"
+#endif
 #include FILED_STORAGE_SOURCE
 #include FILED_FILESYSTEM_SOURCE
 #include FILED_IDENTIFIER_SOURCE
+#include FILED_SHUTDOWN_SOURCE
+#include FILED_FILE_MOUNTS_SOURCE
 
 #define TEST_PARTITIONS  2
 #define TEST_MAX_NODES   32
@@ -86,6 +94,9 @@ static void (*g_parseHook)(void);
 static uuid_t g_hookDevice;
 static bool   g_hookRan;
 
+// How many times a shutdown started to unmount, from its log line.
+static int g_shutdownRuns;
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
@@ -94,6 +105,9 @@ OSSysLogWrite(
 {
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_errors++;
+    }
+    if (!strcmp(format, "VFSShutdown unmounting every filesystem")) {
+        g_shutdownRuns++;
     }
     if (!strcmp(format, "sys_storage_unregister_invocation no storage registered for driver %u device %u")) {
         g_unknownDeviceWarnings++;
@@ -104,16 +118,18 @@ OSSysLogWrite(
 }
 
 // Results filed sent. Every register and unregister request must get exactly
-// one, which __Register and __Unregister check.
-static int g_registerResults;
-static int g_unregisterResults;
+// one, which __Register and __Unregister check. A register request after a
+// shutdown expects OS_EBUSY.
+static int     g_registerResults;
+static int     g_unregisterResults;
+static oserr_t g_expectedRegisterResult = OS_EOK;
 
 int
 sys_storage_register_response(
     _In_ struct gracht_message* message,
     _In_ oserr_t                result)
 {
-    assert(result == OS_EOK);
+    assert(result == g_expectedRegisterResult);
     g_registerResults++;
     return 0;
 }
@@ -479,7 +495,8 @@ __TestInitialize(
     _In_  struct VFSStorageParameters* storageParameters,
     _Out_ void**                       instanceData)
 {
-    assert(storageParameters->StorageType == VFSSTORAGE_TYPE_DEVICE);
+    assert(storageParameters->StorageType == VFSSTORAGE_TYPE_DEVICE ||
+           storageParameters->StorageType == VFSSTORAGE_TYPE_FILE);
     *instanceData = malloc(1);
     assert(*instanceData != NULL);
     g_instancesCreated++;
@@ -491,6 +508,16 @@ __TestInitialize(
 static int g_destroysFlushed;
 static int g_destroysGone;
 
+// The shutdown cases: the order the instances were destroyed in, an instance
+// whose Destroy fails with g_failDestroyStatus, and a hook that runs in the
+// first Destroy.
+#define TEST_MAX_DESTROYS 16
+static void*   g_destroyOrder[TEST_MAX_DESTROYS];
+static int     g_destroyCount;
+static void*   g_failDestroyOf;
+static oserr_t g_failDestroyStatus;
+static void  (*g_destroyHook)(void);
+
 static oserr_t
 __TestDestroy(
     _In_ struct VFSInterface* interface,
@@ -499,14 +526,25 @@ __TestDestroy(
 {
     assert(instanceData != NULL);
     assert(unmountFlags == 0 || unmountFlags == CTT_FS_DESTROY_FLAGS_STORAGE_GONE);
+    oserr_t status = instanceData == g_failDestroyOf ? g_failDestroyStatus : OS_EOK;
+
     if (unmountFlags == CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {
         g_destroysGone++;
     } else {
         g_destroysFlushed++;
     }
+    if (g_destroyCount < TEST_MAX_DESTROYS) {
+        g_destroyOrder[g_destroyCount] = instanceData;
+    }
+    g_destroyCount++;
+    if (g_destroyHook != NULL) {
+        void (*hook)(void) = g_destroyHook;
+        g_destroyHook = NULL;
+        hook();
+    }
     free(instanceData);
     g_instancesDestroyed++;
-    return OS_EOK;
+    return status;
 }
 
 oserr_t
@@ -885,6 +923,239 @@ __TestUnregisterReasons(void)
     puts("filed storage lifecycle: destroy flags from the unregister reason, also when deferred passed");
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// Shutdown (services/filed/shutdown.c and storage/file_mounts.c).
+
+static const struct gracht_security_context g_powerCaller = {
+    .source = GRACHT_SECURITY_KERNEL, .principal = 7, .capabilities = CAPABILITY_POWER_CONTROL
+};
+static const struct gracht_security_context g_otherCaller = {
+    .source = GRACHT_SECURITY_KERNEL, .principal = 8, .capabilities = CAPABILITY_ALL & ~CAPABILITY_POWER_CONTROL
+};
+
+// A file-backed mount like __MountFile makes: an image file at /images/<n>,
+// a filesystem on it mounted on /mnt/<n>. Returns the filesystem's driver
+// instance.
+struct __TestFileMount {
+    uuid_t FileHandle;
+    uuid_t AtHandle;
+    int    FileNode;
+    int    AtNode;
+    int    StorageNode;
+    void*  Instance;
+};
+
+static uuid_t
+__OpenTestHandle(
+    _In_ int index)
+{
+    assert(g_nextHandle < TEST_MAX_HANDLES);
+    g_handleNodes[g_nextHandle] = index;
+    g_nodes[index].Handles++;
+    return g_nextHandle++;
+}
+
+static void
+__AddFileMount(
+    _In_  int                     number,
+    _Out_ struct __TestFileMount* mount)
+{
+    struct VFSStorage*   storage;
+    struct VFSInterface* interface;
+    FileSystem_t*        fileSystem;
+    UInteger64_t         sector = { .QuadPart = 0 };
+    guid_t               guid = { 0 };
+    char                 path[64];
+
+    snprintf(path, sizeof(path), "/images/%d", number);
+    mount->FileNode = __AddNode(path);
+    snprintf(path, sizeof(path), "/mnt/%d", number);
+    mount->AtNode = __AddNode(path);
+    mount->FileHandle = __OpenTestHandle(mount->FileNode);
+    mount->AtHandle = __OpenTestHandle(mount->AtNode);
+
+    // __SetupFileBackedStorage creates /storage/file-<handle>, and the
+    // filesystem is mounted below it like a disk partition.
+    storage = VFSStorageNew(&g_operations, 0);
+    assert(storage != NULL);
+    storage->Protocol.StorageType = VFSSTORAGE_TYPE_FILE;
+    storage->Protocol.Storage.File.HandleID = mount->FileHandle;
+    storage->Stats.SectorSize = 512;
+    snprintf(&storage->Stats.Serial[0], sizeof(storage->Stats.Serial), "file-%u", mount->FileHandle);
+    snprintf(path, sizeof(path), "/storage/file-%u", mount->FileHandle);
+    mount->StorageNode = __AddNode(path);
+    assert(VFSStorageRegisterPartition(storage, 0, &sector, &guid, &fileSystem) == OS_EOK);
+    assert(VFSInterfaceLoadInternal("mfs", &interface) == OS_EOK);
+    assert(VFSFileSystemConnectInterface(fileSystem, interface) == OS_EOK);
+    mount->Instance = fileSystem->Data;
+    assert(VFSNodeMount(TEST_ROOT_SCOPE, mount->AtHandle, fileSystem->VFS) == OS_EOK);
+    assert(VFSFileMountAdd(TEST_ROOT_SCOPE, mount->AtHandle, mount->FileHandle, storage) == OS_EOK);
+}
+
+// The file mount is gone: its directory is unmounted, both handles are
+// closed, and the filesystem's mount directory is removed. The test's own
+// nodes are removed too, so the next case starts clean. /storage/file-<n>
+// stays, as the real code does not remove it either.
+static void
+__CheckFileMountGone(
+    _In_ struct __TestFileMount* mount)
+{
+    char path[96];
+
+    assert(g_nodes[mount->AtNode].MountedVFS == NULL);
+    assert(g_nodes[mount->AtNode].Handles == 0 && g_nodes[mount->FileNode].Handles == 0);
+    snprintf(path, sizeof(path), "/storage/file-%u/p0", mount->FileHandle);
+    assert(__FindNode(path) < 0);
+    g_nodes[mount->AtNode].Used = false;
+    g_nodes[mount->FileNode].Used = false;
+    g_nodes[mount->StorageNode].Used = false;
+}
+
+static int
+__DestroyIndex(
+    _In_ void* instance)
+{
+    for (int i = 0; i < g_destroyCount && i < TEST_MAX_DESTROYS; i++) {
+        if (g_destroyOrder[i] == instance) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void
+__ResetShutdown(void)
+{
+    g_shutdownState = VFSShutdownNone;
+    g_destroyCount = 0;
+    g_destroysFlushed = 0;
+    g_destroysGone = 0;
+    g_failDestroyOf = NULL;
+    g_destroyHook = NULL;
+}
+
+// A second request while the first one runs.
+static void
+__ShutdownAgain(void)
+{
+    assert(VFSShutdown(&g_powerCaller) == OS_EBUSY);
+    assert(VFSShutdownGetState() == VFSShutdownRunning);
+}
+
+static void
+__TestShutdown(void)
+{
+    struct __TestFileMount older;
+    struct __TestFileMount newer;
+    int                    unregisterResults;
+
+    // Two disks and two file-backed mounts, the newer one on the older one.
+    __ResetShutdown();
+    __Register(10);
+    __Register(11);
+    __AddFileMount(1, &older);
+    __AddFileMount(2, &newer);
+
+    // A caller without the capability changes nothing.
+    assert(VFSShutdown(&g_otherCaller) == OS_EPERMISSIONS);
+    assert(VFSShutdown(NULL) == OS_EPERMISSIONS);
+    assert(VFSShutdownGetState() == VFSShutdownNone && g_destroyCount == 0);
+
+    // The shutdown: the file mounts first, newest first, then every
+    // filesystem of the disks. All of them flush (flags 0). A second request
+    // during the shutdown is busy.
+    g_destroyHook = __ShutdownAgain;
+    g_shutdownRuns = 0;
+    assert(VFSShutdown(&g_powerCaller) == OS_EOK);
+    assert(VFSShutdownGetState() == VFSShutdownDone);
+    assert(g_destroyCount == 2 + 2 * TEST_PARTITIONS);
+    assert(__DestroyIndex(newer.Instance) == 0 && __DestroyIndex(older.Instance) == 1);
+    assert(g_destroysFlushed == g_destroyCount && g_destroysGone == 0);
+    __CheckFileMountGone(&older);
+    __CheckFileMountGone(&newer);
+    __CheckNothingLeft();
+
+    // After it finished: another request is answered at once, nothing new is
+    // mounted or listed, and a driver that stops now finds nothing left.
+    assert(VFSShutdown(&g_powerCaller) == OS_EOK && g_destroyCount == 2 + 2 * TEST_PARTITIONS);
+    assert(g_shutdownRuns == 1);
+    g_expectedRegisterResult = OS_EBUSY;
+    __Register(12);
+    g_expectedRegisterResult = OS_EOK;
+    assert(__FindDisk(12) == NULL);
+    assert(VFSFileMountAdd(TEST_ROOT_SCOPE, 1, 2, NULL) == OS_EBUSY);
+    unregisterResults = g_unregisterResults;
+    __Unregister(10);
+    assert(g_unregisterResults == unregisterResults + 1 && g_unknownDeviceWarnings == 0);
+    __CheckNothingLeft();
+    assert(g_errors == 0);
+    puts("filed shutdown: caller check, file mounts first, every filesystem flushed, busy and finished requests, "
+         "refused disks and mounts, unregister after the shutdown passed");
+}
+
+static void
+__TestShutdownFailure(void)
+{
+    struct __TestFileMount mount;
+    struct VFSStorage*     disk;
+    void*                  failing;
+
+    // The first filesystem of disk 20 fails its Destroy. The others are still
+    // unmounted, and the answer is that error.
+    __ResetShutdown();
+    __Register(20);
+    __Register(21);
+    __AddFileMount(3, &mount);
+    disk = __FindDisk(20);
+    failing = ((FileSystem_t*)list_front(&disk->Filesystems)->value)->Data;
+    g_failDestroyOf = failing;
+    g_failDestroyStatus = OS_EDEVFAULT;
+    assert(VFSShutdown(&g_powerCaller) == OS_EDEVFAULT);
+    assert(g_destroyCount == 1 + 2 * TEST_PARTITIONS && g_destroysFlushed == g_destroyCount);
+    __CheckFileMountGone(&mount);
+    __CheckNothingLeft();
+    g_errors = 0;
+
+    // A failing file mount does not stop the disks either, and its error is
+    // the answer.
+    __ResetShutdown();
+    __Register(22);
+    __AddFileMount(4, &mount);
+    g_failDestroyOf = mount.Instance;
+    g_failDestroyStatus = OS_ETIMEOUT;
+    assert(VFSShutdown(&g_powerCaller) == OS_ETIMEOUT);
+    assert(g_destroyCount == 1 + TEST_PARTITIONS);
+    __CheckFileMountGone(&mount);
+    __CheckNothingLeft();
+    g_errors = 0;
+    puts("filed shutdown: a failing filesystem does not stop the others, and its error is the answer passed");
+}
+
+// Runs the shutdown while disk 30 still registers.
+static void
+__ShutdownHook(void)
+{
+    g_hookRan = true;
+    assert(VFSShutdown(&g_powerCaller) == OS_EOK);
+}
+
+static void
+__TestShutdownDuringRegistration(void)
+{
+    // The shutdown comes while the disk parses its partitions. The disk is
+    // only marked, and its registration unmounts it with flags 0 when it
+    // finishes.
+    __ResetShutdown();
+    g_hookRan = false;
+    g_parseHook = __ShutdownHook;
+    __Register(30);
+    assert(g_hookRan && __FindDisk(30) == NULL);
+    assert(g_destroyCount == TEST_PARTITIONS && g_destroysFlushed == TEST_PARTITIONS);
+    __CheckNothingLeft();
+    g_errors = 0;
+    puts("filed shutdown: a disk that still registers is unmounted when it finishes passed");
+}
+
 int
 main(void)
 {
@@ -892,11 +1163,16 @@ main(void)
     __AddNode("/storage");
     VFSStorageStartup();
     VFSFileSystemStartup();
+    VFSFileMountsStartup();
+    VFSShutdownStartup();
 
     __TestRegisterAgain();
     __TestUnregisterDuringMount();
     __TestUnregisterDuringParse();
     __TestRegistrationFailures();
     __TestUnregisterReasons();
+    __TestShutdown();
+    __TestShutdownFailure();
+    __TestShutdownDuringRegistration();
     return 0;
 }

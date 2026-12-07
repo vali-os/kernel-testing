@@ -29,8 +29,12 @@
  * control writes.
  *
  * The host is the Raspberry Pi 4 EMMC2 with the register values of a real
- * board, whose capability register reports an embedded slot. The signaling
- * cases also run it with a fixed 1.8 V "vqmmc", and one case sets up the
+ * board, whose capability register reports an embedded slot. Its "vqmmc"
+ * gives 3.3 V and 1.8 V, so the slot can switch to 1.8 V. The signaling
+ * cases also run it with a "vqmmc" fixed at 3.3 V or at 1.8 V, without
+ * "vqmmc" and with "no-1-8-v", and check the requests that find out whether
+ * the slot can switch, the switch hook and the return to 3.3 V at the next
+ * card power on. One case sets up the
  * Compute Module 5 host (BCM2712 variant) with its host and config ranges.
  * The HS200 cases check that the board allows HS200 only for
  * "mmc-hs200-1_8v" without "no-1-8-v", that the "SD config" line says so,
@@ -76,7 +80,13 @@ enum PlatformFail {
     PlatformFailVmmcOff,
     // Switching vmmc off fails with OS_EDEVFAULT, which is what deviced now
     // gives for a failed GPIO line, as on the second board run.
-    PlatformFailVmmcOffFault
+    PlatformFailVmmcOffFault,
+    // Every request for 1.8 V on vqmmc fails with OS_EDEVFAULT, as a failed
+    // GPIO line under the regulator does.
+    PlatformFailVoltage1V8,
+    // A request for 3.3 V right after 1.8 V on vqmmc fails with
+    // OS_ETIMEOUT: the supply does not go back.
+    PlatformFailVoltageBack
 };
 
 static SDHCIController_t            g_controller;
@@ -109,8 +119,12 @@ static uint64_t                     g_clockRateHz;
 // The fake "vmmc" is always on: switching it off answers OS_ENOTSUPPORTED.
 static bool                         g_vmmcAlwaysOn;
 // A fixed "vqmmc": any other voltage answers OS_ENOTSUPPORTED, as deviced's
-// fixed regulator does. Zero for a supply that gives every voltage.
+// fixed regulator does. Zero for a supply that gives every voltage, as the
+// Raspberry Pi 4 "regulator-gpio" with its 1.8 V and 3.3 V states does for
+// the two voltages the glue asks for.
 static uint32_t                     g_vqmmcFixedMicrovolts;
+// The voltage vqmmc gave last, zero before the first request that worked.
+static uint32_t                     g_vqmmcMicrovolts;
 // The variant SDHCIPlatformSetup must choose for the case.
 static const SDHCIVariant_t*        g_expectedVariant;
 
@@ -389,9 +403,17 @@ DeviceSupplySetVoltage(
     if (g_platformFail == PlatformFailVoltage) {
         return OS_EDEVFAULT;
     }
+    if (g_platformFail == PlatformFailVoltage1V8 && microvolts == SDHCI_PLATFORM_SIGNAL_1V8_UV) {
+        return OS_EDEVFAULT;
+    }
+    if (g_platformFail == PlatformFailVoltageBack && microvolts == SDHCI_PLATFORM_SIGNAL_3V3_UV &&
+        g_vqmmcMicrovolts == SDHCI_PLATFORM_SIGNAL_1V8_UV) {
+        return OS_ETIMEOUT;
+    }
     if (g_vqmmcFixedMicrovolts != 0 && microvolts != g_vqmmcFixedMicrovolts) {
         return OS_ENOTSUPPORTED;
     }
+    g_vqmmcMicrovolts = microvolts;
     return OS_EOK;
 }
 
@@ -482,6 +504,7 @@ __ConfigureBoard(
     g_clockRateHz = BOARD_BASE_CLOCK_HZ;
     g_vmmcAlwaysOn = false;
     g_vqmmcFixedMicrovolts = 0;
+    g_vqmmcMicrovolts = 0;
     g_expectedVariant = &g_sdhciBcm2711Variant;
     memset(&g_platform, 0, sizeof(g_platform));
     memset(&g_controller, 0, sizeof(g_controller));
@@ -636,11 +659,13 @@ __TestCallOrder(void)
     // DevicePrepare does not switch anything, and no card supply is switched
     // before card setup asks for power. The signaling voltage is chosen once,
     // after DevicePrepare and the capabilities, so the engine can publish it.
-    assert(__Count(EventSupplyState, 0) == 0 && __Count(EventSupplyVoltage, 0) == 1);
+    // The same call finds out that vqmmc can also give 1.8 V, with 1.8 V and
+    // then 3.3 V again (see __TestSignalSwitch).
+    assert(__Count(EventSupplyState, 0) == 0 && __Count(EventSupplyVoltage, 0) == 3);
     voltage = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, 0);
     assert(voltage > clock);
     assert(strstr(g_log, "SD config: memory slot, 4 lines, max none, removable, cd polling, wp host, "
-        "supplies vmmc vqmmc, host reg 0, hs200 no, hs400es no") != NULL);
+        "supplies vmmc vqmmc, host reg 0, hs200 no, hs400es no, 1v8 yes") != NULL);
 
     // The start's interrupt setup selects firmware source 0 before the
     // allocation, through the board hook.
@@ -905,7 +930,7 @@ __TestBoardValues(void)
         uint32_t state;
         assert(SDHCICardDetectGetState(&g_controller, &state) == OS_ENOTSUPPORTED);
     }
-    assert(g_controller.BoardValues.Flags == SDHCI_BOARD_BROKEN_CARD_DETECT);
+    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_BROKEN_CARD_DETECT | SDHCI_BOARD_SIGNAL_SWITCH));
     __Destroy();
 
     // A non-removable slot (soldered eMMC) on a host whose slot type field
@@ -918,7 +943,8 @@ __TestBoardValues(void)
     assert(__SetupPlatform() == OS_EOK);
     assert((g_controller.Host.Limits.Flags & SD_HOST_FLAG_REMOVABLE) == 0);
     assert(strstr(g_log, "non-removable") != NULL);
-    assert(g_controller.BoardValues.Flags == (SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_WRITE_PROTECT));
+    assert(g_controller.BoardValues.Flags ==
+        (SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_WRITE_PROTECT | SDHCI_BOARD_SIGNAL_SWITCH));
     __Destroy();
 
     // Eight wired lines, and a maximum frequency below the base clock.
@@ -1078,13 +1104,15 @@ __TestSignalVoltage(void)
     int      vmmcOn;
     int      busOn;
 
-    // "vqmmc" gives 3.3 V (Raspberry Pi 4). Controller setup chooses it with
-    // one request and publishes 3.3 V. Every power on asks once more, as
-    // before, and host control 2 never gets the 1.8 V bit.
+    // "vqmmc" gives 3.3 V only (fixed at 3.3 V). Controller setup chooses
+    // it, finds no 1.8 V and publishes 3.3 V. Every power on asks once more,
+    // as before, and host control 2 never gets the 1.8 V bit. The Raspberry
+    // Pi 4 case, which can switch, is in __TestSignalSwitch.
     __ConfigureBoard(BOARD_CAPABILITIES);
+    g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_3V3_UV;
     assert(g_platform.Signal == SDHCIPlatformSignalNotChosen);
     assert(__SetupPlatform() == OS_EOK);
-    assert(__Count(EventSupplyVoltage, 0) == 1);
+    assert(__Count(EventSupplyVoltage, 0) == 2);
     assert(__FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, 0) >= 0);
     assert(__Count(EventSupplyState, 0) == 0);
     assert(g_platform.Signal == SDHCIPlatformSignal3V3);
@@ -1166,6 +1194,230 @@ __TestSignalVoltage(void)
     assert((__LoadRegister(SDHCI_HOST_CONTROL2, 2) & SDHCI_HOST_CONTROL2_1V8_ENABLE) == 0);
     __Destroy();
     printf("Platform signaling voltage passed\n");
+}
+
+// The voltage switch of an SD card, as the card layer asks for it after
+// CMD11: SetBus with the card clock stopped, power on and 1.8 V.
+static oserr_t
+__SwitchLines(void)
+{
+    SDBusSettings_t settings = {
+        .ClockHz = 0,
+        .Width = SDBusWidth1,
+        .Timing = SDBusTimingDefault,
+        .Power = SDBusPowerOn,
+        .Device = SDBusDeviceSd,
+        .Signal = SDBusSignal180
+    };
+    uint32_t        clockHz = 0;
+
+    return SDHCIBusSet(&g_controller, &settings, &clockHz);
+}
+
+// The voltage requests on vqmmc from event start on, in order, into
+// microvolts. Returns how many there were.
+static uint32_t
+__VoltageRequests(
+    _In_  uint32_t start,
+    _Out_ uint32_t microvolts[8])
+{
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = start; i < g_eventCount; i++) {
+        if (g_events[i].Kind == EventSupplyVoltage) {
+            assert(g_events[i].Offset == SUPPLY_VQMMC && count < 8);
+            microvolts[count++] = g_events[i].Value;
+        }
+    }
+    return count;
+}
+
+// Whether the slot can switch to 1.8 V (SDHCI_BOARD_SIGNAL_SWITCH), for each
+// condition on its own, and the requests on vqmmc that find it out.
+static void
+__TestSignalSwitch(void)
+{
+    uint32_t requests[8];
+    int      lastRequest = -1;
+    int      firstWrite = -1;
+    uint32_t i;
+
+    // Raspberry Pi 4: vqmmc gives 3.3 V and 1.8 V. Controller setup asks
+    // for 3.3 V, then 1.8 V, then 3.3 V again, all before the first full
+    // reset and with vmmc never switched. The board values carry the flag,
+    // and the engine lists both voltages with the host's SD UHS-I timings.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__VoltageRequests(0, requests) == 3);
+    assert(requests[0] == SDHCI_PLATFORM_SIGNAL_3V3_UV);
+    assert(requests[1] == SDHCI_PLATFORM_SIGNAL_1V8_UV);
+    assert(requests[2] == SDHCI_PLATFORM_SIGNAL_3V3_UV);
+    for (i = 0; i < g_eventCount; i++) {
+        if (g_events[i].Kind == EventSupplyVoltage) {
+            lastRequest = (int)i;
+        }
+        if (g_events[i].Kind == EventWrite && firstWrite < 0) {
+            firstWrite = (int)i;
+        }
+    }
+    assert(lastRequest >= 0 && firstWrite > lastRequest);
+    assert(__Count(EventSupplyState, 0) == 0);
+    assert(g_platform.Signal == SDHCIPlatformSignal3V3 && g_platform.CanSwitchTo1V8);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) != 0);
+    assert(g_controller.Host.Limits.SignalVoltages == (SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180));
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMINGS_SD_UHS) ==
+        (SD_HOST_TIMING_SD_SDR12 | SD_HOST_TIMING_SD_SDR25 | SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50));
+    assert(strstr(g_log, "hs400es no, 1v8 yes") != NULL);
+    assert(__LogCount("vqmmc gives 3.3 V, the slot signals at 3.3 V") == 1);
+    assert(__LogCount("vqmmc can also give 1.8 V, an SD card may switch the slot to 1.8 V") == 1);
+    assert(strstr(g_log, "SD UHS-I available at 3.3 V and 1.8 V, timings SDR12 SDR25 SDR50 DDR50, "
+        "tuning at SDR50 DDR50") != NULL);
+    __Destroy();
+
+    // No vqmmc: nothing is asked, and the slot cannot switch.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.Supplies = SD_FIRMWARE_SUPPLY_VMMC;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__Count(EventSupplyVoltage, 0) == 0);
+    assert(!g_platform.CanSwitchTo1V8);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) == 0);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    assert((g_controller.Host.Limits.Timings & SD_HOST_TIMINGS_SD_UHS) == 0);
+    __Destroy();
+
+    // "no-1-8-v": 3.3 V only, and vqmmc is never asked for 1.8 V.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_configuration.Voltages = SD_FIRMWARE_SIGNAL_3V3;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__VoltageRequests(0, requests) == 1 && requests[0] == SDHCI_PLATFORM_SIGNAL_3V3_UV);
+    assert(!g_platform.CanSwitchTo1V8);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) == 0);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    assert(strstr(g_log, "hs400es no, 1v8 no") != NULL);
+    assert(strstr(g_log, "can also give 1.8 V") == NULL && strstr(g_log, "cannot give 1.8 V") == NULL);
+    __Destroy();
+
+    // vqmmc fixed at 3.3 V: 1.8 V is refused with OS_ENOTSUPPORTED, which is
+    // no error. Nothing more is asked, and setup goes on at 3.3 V.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_3V3_UV;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__VoltageRequests(0, requests) == 2);
+    assert(requests[0] == SDHCI_PLATFORM_SIGNAL_3V3_UV && requests[1] == SDHCI_PLATFORM_SIGNAL_1V8_UV);
+    assert(g_platform.Signal == SDHCIPlatformSignal3V3 && !g_platform.CanSwitchTo1V8);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) == 0);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_330);
+    assert(__LogCount("vqmmc cannot give 1.8 V, the slot stays at 3.3 V") == 1);
+    assert(g_logLevelLines[OSSYSLOGLEVEL_ERROR] == 0);
+    __Destroy();
+
+    // vqmmc fixed at 1.8 V: the slot signals at 1.8 V from power on, so it
+    // has nothing to switch.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_1V8_UV;
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__VoltageRequests(0, requests) == 2);
+    assert(requests[0] == SDHCI_PLATFORM_SIGNAL_3V3_UV && requests[1] == SDHCI_PLATFORM_SIGNAL_1V8_UV);
+    assert(g_platform.Signal == SDHCIPlatformSignal1V8 && !g_platform.CanSwitchTo1V8);
+    assert((g_controller.BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) == 0);
+    assert(g_controller.Host.Limits.SignalVoltages == SD_HOST_SIGNAL_180);
+    __Destroy();
+
+    // The 1.8 V request fails with another error: setup fails with it, no
+    // voltage is chosen and vmmc is never switched.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_platformFail = PlatformFailVoltage1V8;
+    assert(__SetupPlatform() == OS_EDEVFAULT);
+    assert(__VoltageRequests(0, requests) == 2);
+    assert(g_platform.Signal == SDHCIPlatformSignalNotChosen && !g_platform.CanSwitchTo1V8);
+    assert(strstr(g_log, "selecting 1800000 uV on vqmmc failed: ") != NULL);
+    assert(__Count(EventDmaOpen, 0) == 0);
+    g_platformFail = PlatformFailNone;
+    __Destroy();
+    assert(__Count(EventSupplyState, 0) == 0);
+
+    // vqmmc does not go back to 3.3 V: setup fails with that error.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_platformFail = PlatformFailVoltageBack;
+    assert(__SetupPlatform() == OS_ETIMEOUT);
+    assert(__VoltageRequests(0, requests) == 3);
+    assert(g_platform.Signal == SDHCIPlatformSignalNotChosen && !g_platform.CanSwitchTo1V8);
+    assert(strstr(g_log, "selecting 3300000 uV on vqmmc failed: ") != NULL);
+    assert(strstr(g_log, "can also give 1.8 V") == NULL);
+    assert(__Count(EventDmaOpen, 0) == 0);
+    g_platformFail = PlatformFailNone;
+    __Destroy();
+    assert(__Count(EventSupplyState, 0) == 0);
+    printf("Platform signal switch passed\n");
+}
+
+// The hook that moves vqmmc to 1.8 V for an SD card's voltage switch, and
+// 3.3 V again at the next card power on.
+static void
+__TestSwitchSignalTo180(void)
+{
+    uint32_t requests[8];
+    uint32_t mark;
+    int      ask18;
+    int      bit;
+    int      ask33;
+    int      vmmcOn;
+
+    // The switch asks vqmmc for 1.8 V once, before the 1.8 V bit goes into
+    // host control 2 (the word at 0x3C on this host). vmmc stays on.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
+    mark = g_eventCount;
+    assert(__SwitchLines() == OS_EOK);
+    assert(__VoltageRequests(mark, requests) == 1 && requests[0] == SDHCI_PLATFORM_SIGNAL_1V8_UV);
+    ask18 = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV, mark);
+    bit = __Find(EventWrite, SDHCI_AUTO_CMD_STATUS, ANY_VALUE, (uint32_t)ask18);
+    assert(ask18 >= 0 && bit > ask18);
+    assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == SDHCI_HOST_CONTROL2_1V8_ENABLE);
+    assert(__Count(EventSupplyState, mark) == 0);
+    assert(g_controller.Bus.Signal == SDBusSignal180);
+
+    // Power off, then on: vqmmc goes back to 3.3 V before vmmc comes on, and
+    // host control 2 has no 1.8 V bit.
+    assert(__SetPower(SDBusPowerOff) == OS_EOK);
+    mark = g_eventCount;
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
+    assert(__VoltageRequests(mark, requests) == 1 && requests[0] == SDHCI_PLATFORM_SIGNAL_3V3_UV);
+    ask33 = __FindSupply(EventSupplyVoltage, SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_3V3_UV, mark);
+    vmmcOn = __FindSupply(EventSupplyState, SUPPLY_VMMC, 1, mark);
+    assert(ask33 >= 0 && vmmcOn > ask33);
+    assert(g_vqmmcMicrovolts == SDHCI_PLATFORM_SIGNAL_3V3_UV);
+    assert((__LoadRegister(SDHCI_HOST_CONTROL2, 2) & SDHCI_HOST_CONTROL2_1V8_ENABLE) == 0);
+    assert(g_controller.Bus.Signal == SDBusSignal330);
+    __Destroy();
+
+    // vqmmc fails to give 1.8 V: the switch fails with that error, and the
+    // 1.8 V bit is not written. The hook logs the failure.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    assert(__SetupPlatform() == OS_EOK);
+    assert(__SetPower(SDBusPowerOn) == OS_EOK);
+    g_platformFail = PlatformFailVoltage1V8;
+    mark = g_eventCount;
+    assert(__SwitchLines() == OS_EDEVFAULT);
+    assert(__VoltageRequests(mark, requests) == 1 && requests[0] == SDHCI_PLATFORM_SIGNAL_1V8_UV);
+    assert(__Find(EventWrite, SDHCI_AUTO_CMD_STATUS, ANY_VALUE, mark) < 0);
+    assert(__LogCount("selecting 1800000 uV on vqmmc failed: ") == 1);
+    g_platformFail = PlatformFailNone;
+    __Destroy();
+
+    // A slot that cannot switch refuses the hook without a supply request.
+    // The engine never calls it there, so this is a fault in the module.
+    __ConfigureBoard(BOARD_CAPABILITIES);
+    g_vqmmcFixedMicrovolts = SDHCI_PLATFORM_SIGNAL_3V3_UV;
+    assert(__SetupPlatform() == OS_EOK);
+    mark = g_eventCount;
+    assert(g_sdhciPlatformBoard.SwitchSignalTo180(&g_controller) == OS_EPROTOCOL);
+    assert(__Count(EventSupplyVoltage, mark) == 0);
+    assert(strstr(g_log, "asked to switch the lines to 1.8 V, but vqmmc cannot switch") != NULL);
+    __Destroy();
+    printf("Platform switch to 1.8 V passed\n");
 }
 
 // Capabilities 1 of the Compute Module 5 host, as its log of 2026-11-27
@@ -1388,6 +1640,8 @@ main(void)
     __TestRegisterRanges();
     __TestBaseClock();
     __TestSignalVoltage();
+    __TestSignalSwitch();
+    __TestSwitchSignalTo180();
     __TestComputeModule5();
     __TestHs200();
     __TestHs400Es();

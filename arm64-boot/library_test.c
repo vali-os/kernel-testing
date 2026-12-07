@@ -119,8 +119,9 @@ _start(void)
     g_pages = 99;
     CHECK(LibraryAllocateKernelPages(0, &memory) == EFI_INVALID_PARAMETER && g_pages == 99);
 
-    // The loader's own limit is the kernel's.
-    CHECK(ARM64_KERNEL_LIMIT == 0x8000000000ULL);
+    // The loader's own limit is the kernel's: 64 TiB, the start of user space.
+    CHECK(ARM64_KERNEL_LIMIT == ARM64_BOOT_IDENTITY_LIMIT);
+    CHECK(ARM64_KERNEL_LIMIT == 0x400000000000ULL);
 
     __Syscall(SYSCALL_WRITE, STANDARD_OUTPUT, (long)message, sizeof(message) - 1);
     __Syscall(SYSCALL_EXIT, 0, 0, 0);

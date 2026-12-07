@@ -1,13 +1,18 @@
-// Count the boot translation tables the production identity map code uses for
-// a memory map shaped like the one of the Snapdragon X2 Elite laptop. The
-// production kernel/arch/aarch64/common/memory.c is included as it is, and
-// only its boot map path runs (Arm64LimitBootMemory, Arm64ValidateBootMemory
-// and __MapBootMemory). The table arena is the real one inside memory.c. The
-// tables are only written, never used for translation, so the high physical
-// addresses in the map are never touched. memory.c holds AArch64 system
-// instructions, so this is a freestanding AArch64 program run under
-// qemu-aarch64, without a C library.
+// Count the boot translation tables the production boot map code uses for a
+// memory map shaped like the one of the Snapdragon X2 Elite laptop, and check
+// the identity map it builds, the range lookup and Device mappings on those
+// tables, the saved memory map, and how MmuCloneVirtualSpace fills a new
+// root. The production
+// kernel/arch/aarch64/common/memory.c is included as it is, and only its boot
+// map path runs (Arm64ValidateBootMemory and __MapBootMemory). The table
+// arena is the real one inside memory.c. The tables are only written, never
+// used for translation, so the high physical addresses in the map are never
+// touched. It also checks the mask that __AllocateTable passes to the
+// physical allocator after boot, and the layout MmuGetMemoryConfiguration
+// reports. memory.c holds AArch64 system instructions, so this is a
+// freestanding AArch64 program run under qemu-aarch64, without a C library.
 #include "../../kernel/arch/aarch64/common/memory.c"
+#include "../../kernel/arch/aarch64/common/device.h"
 
 // Linux AArch64 system call numbers used by this freestanding program.
 #define SYSCALL_WRITE   64
@@ -15,7 +20,22 @@
 #define STANDARD_OUTPUT 1
 
 #define TEST_MAX_ENTRIES 512
-#define TEST_IDENTITY_LIMIT 0x8000000000ULL
+
+// The end of the first root slot (512 GiB). The map has free RAM across it.
+#define TEST_ROOT_SLOT_END 0x8000000000ULL
+
+// Ranges next to the 16 GiB bank that the laptop map does not have, one
+// after the other: Reserved, a device pool entry and firmware RAM.
+#define TEST_HIGH_RESERVED_BASE 0x8c00000000ULL
+#define TEST_HIGH_RESERVED_END  0x8c00200000ULL
+#define TEST_HIGH_POOL_BASE     0x8c00200000ULL
+#define TEST_HIGH_POOL_END      0x8c01200000ULL
+#define TEST_HIGH_FIRMWARE_BASE 0x8c01200000ULL
+#define TEST_HIGH_FIRMWARE_END  0x8c01203000ULL
+
+// A page the test maps at the user code base in the system space, so a range
+// lookup at or above the identity limit would find it if it looked there.
+#define TEST_USER_PHYSICAL 0x880000000ULL
 
 static struct VBootMemoryEntry g_entries[TEST_MAX_ENTRIES];
 static struct VBoot            g_boot;
@@ -54,25 +74,109 @@ memset(
     return destination;
 }
 
-// Only the boot path runs. These are reached from code the linker keeps, but
-// never called by it.
+// Pages handed out by the AllocatePhysicalMemory stub, one after the other,
+// and the mask that __AllocateTable asked for. g_failAllocation makes the
+// stub fail once g_allocatedCount reaches it (0 never fails).
+#define TEST_ALLOCATED_PAGES 8
+static uint64_t     g_allocatedPages[TEST_ALLOCATED_PAGES][ARM64_TABLE_ENTRIES] __attribute__((aligned(ARM64_PAGE_SIZE)));
+static unsigned int g_allocatedCount;
+static unsigned int g_failAllocation;
+static uint64_t     g_allocatedMask;
+static uintptr_t    g_freedPage;
+
+// Stands in for the physical allocator once boot allocation has ended. It
+// records the mask so the test can check where table pages may come from.
 oserr_t
 AllocatePhysicalMemory(
     _In_  uint64_t   mask,
     _In_  int        pageCount,
     _Out_ uintptr_t* pages)
 {
-    (void)mask;
-    (void)pageCount;
-    (void)pages;
-    return OS_EOOM;
+    if (pageCount != 1 || g_allocatedCount == TEST_ALLOCATED_PAGES ||
+        (g_failAllocation && g_allocatedCount + 1 == g_failAllocation)) {
+        return OS_EOOM;
+    }
+    g_allocatedMask = mask;
+    pages[0] = (uintptr_t)g_allocatedPages[g_allocatedCount++];
+    return OS_EOK;
 }
+
+// Records the page MmuCloneVirtualSpace gives back when it fails.
+void
+FreePhysicalMemory(
+    _In_ int              pageCount,
+    _In_ const uintptr_t* pages)
+{
+    CHECK(pageCount == 1);
+    g_freedPage = pages[0];
+}
+
+// The device pool the identity map maps uncached: 16 MiB of the free RAM
+// between the boot services ranges and the ACPI tables.
+#define TEST_POOL_BASE   0xc4000000ULL
+#define TEST_POOL_LENGTH 0x1000000ULL
 
 PlatformDevicePool_t
 Arm64SelectedDevicePool(void)
 {
-    PlatformDevicePool_t pool = { 0 };
+    PlatformDevicePool_t pool = { .Base = TEST_POOL_BASE, .Length = TEST_POOL_LENGTH, .Cached = false };
     return pool;
+}
+
+// Arm64GetRangeContent reads the system space page tables through the
+// machine structure, under the page table lock. This
+// program runs on one CPU, so the lock does nothing and logging is dropped.
+static SystemMachine_t g_machine;
+
+SystemMachine_t*
+GetMachine(void)
+{
+    return &g_machine;
+}
+
+void
+SpinlockAcquireIrq(
+    _In_ Spinlock_t* spinlock)
+{
+    (void)spinlock;
+}
+
+void
+SpinlockReleaseIrq(
+    _In_ Spinlock_t* spinlock)
+{
+    (void)spinlock;
+}
+
+// Arm64MapDevice (device.c) checks a range and then maps it. The mapping
+// itself is not under test, so it always succeeds at one fixed address.
+#define TEST_DEVICE_VIRTUAL 0xffff800000100000ULL
+
+MemorySpace_t*
+GetDomainMemorySpace(void)
+{
+    return &g_machine.SystemSpace;
+}
+
+oserr_t
+MemorySpaceMap(
+    _In_  MemorySpace_t*                memorySpace,
+    _In_  struct MemorySpaceMapOptions* options,
+    _Out_ vaddr_t*                      mappingOut)
+{
+    (void)memorySpace;
+    (void)options;
+    *mappingOut = TEST_DEVICE_VIRTUAL;
+    return OS_EOK;
+}
+
+void
+LogAppendMessage(
+    _In_ enum OSSysLogLevel level,
+    _In_ const char*        format, ...)
+{
+    (void)level;
+    (void)format;
 }
 
 static void
@@ -102,16 +206,28 @@ __WriteNumber(
     __WriteText(&digits[index]);
 }
 
+// Adds an entry with the given UEFI attribute word.
+static void
+__AddWithAttributes(
+    _In_ enum VBootMemoryType type,
+    _In_ uint64_t             base,
+    _In_ uint64_t             end,
+    _In_ uint64_t             attributes)
+{
+    CHECK(g_entryCount < TEST_MAX_ENTRIES && end > base);
+    g_entries[g_entryCount++] = (struct VBootMemoryEntry){
+        .Type = type, .PhysicalBase = base, .Length = end - base, .Attributes = attributes
+    };
+}
+
+// Adds an entry that allows every cache setting (UC, WC, WT, WB and WP).
 static void
 __Add(
     _In_ enum VBootMemoryType type,
     _In_ uint64_t             base,
     _In_ uint64_t             end)
 {
-    CHECK(g_entryCount < TEST_MAX_ENTRIES && end > base);
-    g_entries[g_entryCount++] = (struct VBootMemoryEntry){
-        .Type = type, .PhysicalBase = base, .Length = end - base, .Attributes = 0x100f
-    };
+    __AddWithAttributes(type, base, end, 0x100f);
 }
 
 // Fills base..end with free RAM, cut around the given holes. Each hole is a
@@ -140,7 +256,7 @@ __AddRamAround(
 // RAM from 0x81a60000 with five reserved holes, runtime data, about 150
 // alternating boot services ranges between 0xbc000000 and 0xc2000000, ACPI
 // tables, the framebuffer as reserved memory, RAM from 34 GiB to 64 GiB with
-// a boundary at 0x8c0000000, and a 16 GiB bank above the identity limit.
+// a boundary at 0x8c0000000, and a 16 GiB bank at 0x8800000000.
 static void
 __BuildLaptopMap(void)
 {
@@ -163,7 +279,9 @@ __BuildLaptopMap(void)
     g_entryCount = 0;
     __AddRamAround(0x81a60000, 0x100000000ULL, lowHoles, sizeof(lowHoles) / sizeof(lowHoles[0]) / 2);
     __Add(VBootMemoryType_Reserved, 0x81bc0000, 0x81c00000);
-    __Add(VBootMemoryType_Reserved, 0x81d20000, 0x81d30000);
+    // Firmware DRAM that AML reads, listed as write-back runtime memory.
+    __AddWithAttributes(VBootMemoryType_Reserved, 0x81d20000, 0x81d30000,
+                        VBOOT_MEMORY_WB | VBOOT_MEMORY_RUNTIME);
     __Add(VBootMemoryType_Reserved, 0x83f00000, 0x84400000);
     __Add(VBootMemoryType_Reserved, 0x85370000, 0x85d90000);
     __Add(VBootMemoryType_Firmware, 0xa8f00000, 0xa9000000);
@@ -192,20 +310,321 @@ __BuildLaptopMap(void)
     __Add(VBootMemoryType_Available, 0x8c0000000ULL, 0x1000000000ULL);
     __Add(VBootMemoryType_Available, 0x8800000000ULL, 0x8c00000000ULL);
 
+    // Not part of the laptop's map: free RAM across 512 GiB, the end of the
+    // first root slot, so one RAM entry spans two root slots.
+    __Add(VBootMemoryType_Available, TEST_ROOT_SLOT_END - 0x200000, TEST_ROOT_SLOT_END + 0x200000);
+
+    // Not part of the laptop's map either, next to the bank: a Reserved
+    // range, which the identity map must leave out, a device pool entry, which
+    // it holds uncached, and three pages of firmware RAM, too few for a 2 MiB
+    // block, which it holds as single pages.
+    __Add(VBootMemoryType_Reserved, TEST_HIGH_RESERVED_BASE, TEST_HIGH_RESERVED_END);
+    __Add(VBootMemoryType_DevicePool, TEST_HIGH_POOL_BASE, TEST_HIGH_POOL_END);
+    __Add(VBootMemoryType_Firmware, TEST_HIGH_FIRMWARE_BASE, TEST_HIGH_FIRMWARE_END);
+
     g_boot = (struct VBoot){ .Magic = VBOOT_MAGIC, .Version = VBOOT_VERSION,
         .Memory = { g_entryCount, sizeof(g_entries[0]), (uintptr_t)g_entries } };
+}
+
+// Tables are used through their physical address. All RAM is identity
+// mapped, so after boot any page will do. The memory configuration reports
+// three masks and the user layout.
+static void
+__TestTableMask(void)
+{
+    PlatformMemoryConfiguration_t configuration;
+    uintptr_t                     table;
+
+    g_bootAllocating = 0;
+    g_allocatedCount = 0;
+    g_allocatedPages[0][0] = 1;
+    table = __AllocateTable();
+    CHECK(table == (uintptr_t)g_allocatedPages[0] && g_allocatedPages[0][0] == 0);
+    CHECK(g_allocatedMask == UINT64_MAX);
+
+    MmuGetMemoryConfiguration(&configuration);
+    CHECK(configuration.MemoryMaskCount == 3);
+    CHECK(configuration.MemoryMasks[0] == 0x7fffffffULL);
+    CHECK(configuration.MemoryMasks[1] == 0xffffffffULL);
+    CHECK(configuration.MemoryMasks[2] == UINT64_MAX);
+    CHECK(configuration.MemoryMap.UserCode.Start == 0x400000000000ULL);
+    CHECK(configuration.MemoryMap.UserHeap.Start == 0x400100000000ULL);
+}
+
+// Asks Arm64GetRangeContent about one range and returns the answer.
+static enum Arm64RangeContent
+__Content(
+    _In_ uint64_t base,
+    _In_ uint64_t length)
+{
+    enum Arm64RangeContent content = (enum Arm64RangeContent)99;
+
+    CHECK(Arm64GetRangeContent(base, length, &content) == OS_EOK);
+    CHECK(content != (enum Arm64RangeContent)99);
+    return content;
+}
+
+// Tells whether the identity tables map one page.
+static int
+__IdentityMapped(
+    _In_ uint64_t address)
+{
+    unsigned int attributes = 0;
+    int          retrieved = 0;
+
+    CHECK(ArchMmuGetPageAttributes(&g_machine.SystemSpace, address, 1, &attributes, &retrieved) == OS_EOK);
+    CHECK(retrieved == 1);
+    return (attributes & MAPPING_COMMIT) != 0;
+}
+
+// Gives a RAM entry rounded out to whole pages, cut at the identity limit.
+// Returns 0 if the entry is not RAM or lies wholly at or above the limit.
+static int
+__IdentityPart(
+    _In_  const struct VBootMemoryEntry* entry,
+    _Out_ uint64_t*                      baseOut,
+    _Out_ uint64_t*                      endOut)
+{
+    uint64_t base = entry->PhysicalBase & ~(ARM64_PAGE_SIZE - 1ULL);
+    uint64_t end = (entry->PhysicalBase + entry->Length + ARM64_PAGE_SIZE - 1) & ~(ARM64_PAGE_SIZE - 1ULL);
+
+    if (!Arm64BootMemoryIsRam(entry) || base >= ARM64_BOOT_IDENTITY_LIMIT) {
+        return 0;
+    }
+    *baseOut = base;
+    *endOut = end < ARM64_BOOT_IDENTITY_LIMIT ? end : ARM64_BOOT_IDENTITY_LIMIT;
+    return 1;
+}
+
+// Walks the identity table below one table entry and checks every mapping:
+// it must map its own physical address, lie inside one RAM entry, and be
+// uncached exactly for the selected pool and device pool entries. Only the identity slots of the root may be used. Returns the
+// number of bytes mapped.
+static uint64_t
+__CheckIdentityTable(
+    _In_ uintptr_t    table,
+    _In_ unsigned int level,
+    _In_ uint64_t     virtual)
+{
+    const uint64_t* entries = (const uint64_t*)table;
+    unsigned int    shift = ARM64_TABLE_ROOT_SHIFT - level * ARM64_TABLE_LEVEL_BITS;
+    uint64_t        mapped = 0;
+
+    for (unsigned int i = 0; i < ARM64_TABLE_ENTRIES; i++) {
+        uint64_t     entryVirtual = virtual + ((uint64_t)i << shift);
+        uint64_t     size = 1ULL << shift;
+        uint64_t     base = 0;
+        uint64_t     end = 0;
+        uint64_t     memoryType;
+        unsigned int index;
+
+        if (level == 0 && i >= ARM64_USER_ROOT_SLOT) {
+            CHECK(!entries[i]);
+            continue;
+        }
+        if (!(entries[i] & TABLE_VALID)) {
+            continue;
+        }
+        if (level < ARM64_TABLE_PAGE_LEVEL && (entries[i] & TABLE_TYPE_MASK) == TABLE_NEXT) {
+            mapped += __CheckIdentityTable(entries[i] & TABLE_ADDRESS, level + 1, entryVirtual);
+            continue;
+        }
+
+        CHECK(level == ARM64_TABLE_BLOCK_LEVEL || level == ARM64_TABLE_PAGE_LEVEL);
+        CHECK((entries[i] & TABLE_ADDRESS) == entryVirtual);
+        for (index = 0; index < g_entryCount; index++) {
+            if (__IdentityPart(&g_entries[index], &base, &end) &&
+                entryVirtual >= base && entryVirtual + size <= end) {
+                break;
+            }
+        }
+        CHECK(index < g_entryCount);
+        memoryType = (g_entries[index].Type == VBootMemoryType_DevicePool ||
+            (entryVirtual >= TEST_POOL_BASE && entryVirtual < TEST_POOL_BASE + TEST_POOL_LENGTH)) ?
+            PAGE_NORMAL_NOCACHE : 0;
+        CHECK((entries[i] & PAGE_MEMORY_TYPE) == memoryType);
+        mapped += size;
+    }
+    return mapped;
+}
+
+// The identity map holds every RAM entry, the 16 GiB bank and the entry
+// across 512 GiB included, and nothing else.
+static void
+__TestIdentityMap(void)
+{
+    uint64_t expected = 0;
+    uint64_t base;
+    uint64_t end;
+
+    for (unsigned int i = 0; i < g_entryCount; i++) {
+        if (__IdentityPart(&g_entries[i], &base, &end)) {
+            expected += end - base;
+        }
+    }
+    CHECK(__CheckIdentityTable(g_identityTable, 0, 0) == expected);
+    CHECK(__IdentityMapped(TEST_ROOT_SLOT_END - 0x1000));
+    CHECK(__IdentityMapped(TEST_ROOT_SLOT_END));
+    CHECK(__IdentityMapped(0x8800000000ULL));
+    CHECK(__IdentityMapped(0x8bfffff000ULL));
+    CHECK(__IdentityMapped(TEST_HIGH_POOL_BASE));
+    CHECK(__IdentityMapped(TEST_HIGH_FIRMWARE_END - 0x1000));
+    CHECK(!__IdentityMapped(TEST_HIGH_RESERVED_BASE));
+
+    // The kernel table holds nothing in its lower half. RAM has one kernel
+    // mapping, at its physical address.
+    for (unsigned int i = 0; i < ARM64_TABLE_ENTRIES / 2; i++) {
+        CHECK(!((const uint64_t*)g_kernelTable)[i]);
+    }
+}
+
+
+
+// Arm64GetRangeContent and Arm64MapDevice on the real tables: the bank is
+// cached RAM, the device pools are uncached RAM and the Reserved ranges and
+// holes are no RAM. From ARM64_BOOT_IDENTITY_LIMIT up nothing is RAM, even
+// with a page mapped at the user code base in the system space.
+static void
+__TestRangeContent(void)
+{
+    // Cached RAM, the uncached device pools, and holes or Reserved ranges.
+    CHECK(__Content(0x880000000ULL, 0x2000) == Arm64RangeCachedRam);
+    CHECK(__Content(TEST_POOL_BASE, TEST_POOL_LENGTH) == Arm64RangeUncachedRam);
+    CHECK(__Content(0x81bc0000, 0x40000) == Arm64RangeNoRam);
+    CHECK(__Content(0x0c000000, 0x1000) == Arm64RangeNoRam);
+    CHECK(__Content(0x1000000000ULL, 0x1000) == Arm64RangeNoRam);
+    CHECK(__Content(0x8800000000ULL, 0x2000) == Arm64RangeCachedRam);
+    CHECK(__Content(TEST_ROOT_SLOT_END - 0x1000, 0x2000) == Arm64RangeCachedRam);
+    CHECK(__Content(TEST_HIGH_POOL_BASE, TEST_HIGH_POOL_END - TEST_HIGH_POOL_BASE) == Arm64RangeUncachedRam);
+    CHECK(__Content(TEST_HIGH_FIRMWARE_BASE, 0x3000) == Arm64RangeCachedRam);
+    CHECK(__Content(TEST_HIGH_RESERVED_BASE, 0x200000) == Arm64RangeNoRam);
+
+    // From cached RAM into the pool, from RAM into the Reserved range, from
+    // Reserved into the high pool and from that pool into RAM.
+    CHECK(__Content(TEST_POOL_BASE - 0x1000, 0x2000) == Arm64RangeOther);
+    CHECK(__Content(0x8bfffff000ULL, 0x2000) == Arm64RangeOther);
+    CHECK(__Content(TEST_HIGH_POOL_BASE - 0x1000, 0x2000) == Arm64RangeOther);
+    CHECK(__Content(TEST_HIGH_POOL_END - 0x1000, 0x2000) == Arm64RangeOther);
+
+    // Nothing at or above the limit is RAM, also where the system space
+    // holds a mapping there.
+    CHECK(__IdentityMapped(MEMORY_LOCATION_RING3_CODE));
+    CHECK(__Content(ARM64_BOOT_IDENTITY_LIMIT, 0x1000) == Arm64RangeNoRam);
+    CHECK(__Content(ARM64_BOOT_IDENTITY_LIMIT - 0x1000, 0x2000) == Arm64RangeNoRam);
+
+    // Empty or unaligned ranges are refused.
+    CHECK(Arm64GetRangeContent(0x880000000ULL, 0, &(enum Arm64RangeContent){ 0 }) == OS_EINVALPARAMS);
+    CHECK(Arm64GetRangeContent(0x880000800ULL, 0x1000, &(enum Arm64RangeContent){ 0 }) == OS_EINVALPARAMS);
+
+    // A Device mapping is only made where there is no RAM.
+    CHECK(Arm64MapDevice(0x0c000000, 0x1000) == TEST_DEVICE_VIRTUAL);
+    CHECK(Arm64MapDevice(TEST_HIGH_RESERVED_BASE + 0x10, 0x10) == TEST_DEVICE_VIRTUAL + 0x10);
+    CHECK(Arm64MapDevice(ARM64_BOOT_IDENTITY_LIMIT, 0x1000) == TEST_DEVICE_VIRTUAL);
+    CHECK(Arm64MapDevice(0x8800000000ULL, 0x1000) == 0);
+    CHECK(Arm64MapDevice(TEST_ROOT_SLOT_END - 0x1000, 0x2000) == 0);
+    CHECK(Arm64MapDevice(0x880000000ULL, 0x1000) == 0);
+    CHECK(Arm64MapDevice(TEST_POOL_BASE, 0x1000) == 0);
+    CHECK(Arm64MapDevice(TEST_HIGH_POOL_BASE, 0x1000) == 0);
+}
+
+// The Reserved entry at 0x81d20000 holds the firmware memory that AML read on
+// the laptop. It is not identity mapped, so the page tables report no RAM,
+// and ACPI must read its type and cache setting from the saved map. That map
+// must still be found once the boot information is cleared.
+static void
+__TestSavedMap(void)
+{
+    struct Arm64BootMemoryPiece piece;
+
+    CHECK(!__IdentityMapped(0x81d20000));
+    CHECK(!__IdentityMapped(0x81d2f000));
+    CHECK(__Content(0x81d20000, 0x10000) == Arm64RangeNoRam);
+
+    g_boot.Memory.NumberOfEntries = 0;
+    g_boot.Memory.Entries = 0;
+    CHECK(Arm64BootMemoryFirstPiece(0x81d20010, 0x81d20010 + 528, &piece) == OS_EOK);
+    CHECK(piece.Listing == Arm64BootMemoryListed && piece.End == 0x81d20010 + 528);
+    CHECK(piece.Type == VBootMemoryType_Reserved);
+    CHECK(piece.Attributes == (VBOOT_MEMORY_WB | VBOOT_MEMORY_RUNTIME));
+}
+
+// Arm64RamKernelAddress gives arch code the kernel address of RAM: its
+// physical address, as all RAM is identity mapped.
+static void
+__TestRamKernelAddress(void)
+{
+    CHECK(Arm64RamKernelAddress(0) == 0);
+    CHECK(Arm64RamKernelAddress(0x880000000ULL) == 0x880000000ULL);
+    CHECK(Arm64RamKernelAddress(0x8bfffffff0ULL) == 0x8bfffffff0ULL);
+    CHECK(Arm64RamKernelAddress(ARM64_BOOT_IDENTITY_LIMIT - 1) == ARM64_BOOT_IDENTITY_LIMIT - 1);
+}
+
+// MmuCloneVirtualSpace splits a new root at ARM64_USER_ROOT_SLOT. Below it,
+// every populated identity slot is linked from g_identityTable and marked
+// inherited. The process branch is created at ARM64_USER_ROOT_SLOT. With
+// inheritance, the user slots up to the thread-local slot are linked from the
+// parent. The thread-local slot stays empty.
+static void
+__TestCloneSlots(void)
+{
+    const uint64_t* identity = (const uint64_t*)g_identityTable;
+    MemorySpace_t   parent = { 0 };
+    MemorySpace_t   child = { 0 };
+    MemorySpace_t   failed = { 0 };
+    uint64_t*       root;
+    uint64_t*       childRoot;
+    unsigned int    populated = 0;
+
+    CHECK(ARM64_USER_ROOT_SLOT == 128 && ARM64_THREAD_ROOT_SLOT == 511);
+    g_bootAllocating = 0;
+    g_allocatedCount = 0;
+    g_failAllocation = 0;
+
+    // A fresh space: identity slots, a new process branch, nothing else.
+    CHECK(MmuCloneVirtualSpace(NULL, &parent, 0) == OS_EOK);
+    root = (uint64_t*)parent.PlatformData.TablePhysical;
+    CHECK(root == g_allocatedPages[0] && parent.PlatformData.KernelTablePhysical == g_kernelTable);
+    for (unsigned int i = 0; i < ARM64_USER_ROOT_SLOT; i++) {
+        CHECK(root[i] == (identity[i] ? (identity[i] | TABLE_INHERITED) : 0));
+        populated += identity[i] ? 1 : 0;
+    }
+    // The low RAM is in slot 0. The 16 GiB bank above 512 GiB fills slot 1
+    // as well.
+    CHECK(identity[0] && identity[1] && populated == 2);
+    CHECK(root[ARM64_USER_ROOT_SLOT] == ((uintptr_t)g_allocatedPages[1] | TABLE_NEXT));
+    for (unsigned int i = ARM64_USER_ROOT_SLOT + 1; i < ARM64_TABLE_ENTRIES; i++) {
+        CHECK(!root[i]);
+    }
+
+    // Inheritance links the parent's user slots, and only those. The parent's
+    // thread-local slot is private to its threads.
+    root[ARM64_USER_ROOT_SLOT + 1] = (uintptr_t)g_allocatedPages[5] | TABLE_NEXT;
+    root[ARM64_THREAD_ROOT_SLOT - 1] = (uintptr_t)g_allocatedPages[6] | TABLE_NEXT;
+    root[ARM64_THREAD_ROOT_SLOT] = (uintptr_t)g_allocatedPages[7] | TABLE_NEXT;
+    CHECK(MmuCloneVirtualSpace(&parent, &child, 1) == OS_EOK);
+    childRoot = (uint64_t*)child.PlatformData.TablePhysical;
+    CHECK(childRoot == g_allocatedPages[2] && g_allocatedCount == 3);
+    for (unsigned int i = 0; i < ARM64_USER_ROOT_SLOT; i++) {
+        CHECK(childRoot[i] == (identity[i] ? (identity[i] | TABLE_INHERITED) : 0));
+    }
+    CHECK(childRoot[ARM64_USER_ROOT_SLOT] == (root[ARM64_USER_ROOT_SLOT] | TABLE_INHERITED));
+    CHECK(childRoot[ARM64_USER_ROOT_SLOT + 1] == (root[ARM64_USER_ROOT_SLOT + 1] | TABLE_INHERITED));
+    CHECK(childRoot[ARM64_THREAD_ROOT_SLOT - 1] == (root[ARM64_THREAD_ROOT_SLOT - 1] | TABLE_INHERITED));
+    CHECK(!childRoot[ARM64_THREAD_ROOT_SLOT]);
+
+    // When the process branch can't be created, the new root is given back.
+    g_failAllocation = g_allocatedCount + 2;
+    CHECK(MmuCloneVirtualSpace(NULL, &failed, 0) == OS_EOOM);
+    CHECK(g_freedPage == (uintptr_t)g_allocatedPages[3]);
+    g_failAllocation = 0;
 }
 
 void
 _start(void)
 {
-    struct Arm64UnusedMemory unused;
-
     __BuildLaptopMap();
-    CHECK(Arm64LimitBootMemory(&g_boot, TEST_IDENTITY_LIMIT, &unused) == OS_EOK);
-    CHECK(unused.AvailableBytes == 0x400000000ULL);
-    CHECK(unused.Base == 0x8800000000ULL && unused.End == 0x8c00000000ULL);
-    CHECK(Arm64ValidateBootMemory(&g_boot, TEST_IDENTITY_LIMIT) == OS_EOK);
+    CHECK(Arm64ValidateBootMemory(&g_boot, ARM64_BOOT_IDENTITY_LIMIT) == OS_EOK);
+    CHECK(Arm64BootMemorySaveMap(&g_boot) == OS_EOK);
 
     // The same steps as Arm64BootMemoryInitialize, without the system
     // registers: both roots, then the identity map of every RAM entry.
@@ -226,6 +645,27 @@ _start(void)
     // Keep at least half of the arena free for maps with more edges.
     CHECK(g_bootTableCount * 2 <= ARM64_BOOT_TABLE_COUNT);
     __WriteText("ARM64 boot table count: PASS\n");
+
+    g_machine.SystemSpace.PlatformData.TablePhysical = g_identityTable;
+    g_machine.SystemSpace.PlatformData.KernelTablePhysical = g_kernelTable;
+    __TestIdentityMap();
+    __WriteText("ARM64 identity map holds exactly the RAM: PASS\n");
+
+    // One page at the user code base, outside the identity window. The arena
+    // is checked above, so this table use does not count.
+    CHECK(__MapBootRange(g_identityTable, TEST_USER_PHYSICAL, MEMORY_LOCATION_RING3_CODE,
+                         ARM64_PAGE_SIZE, 0, 0) == OS_EOK);
+    __TestRangeContent();
+    __WriteText("ARM64 range content and device mappings on the identity tables: PASS\n");
+    __TestRamKernelAddress();
+    __WriteText("ARM64 kernel address of RAM: PASS\n");
+    __TestSavedMap();
+    __WriteText("ARM64 saved map lists the firmware memory AML reads: PASS\n");
+
+    __TestTableMask();
+    __WriteText("ARM64 table allocation from any page: PASS\n");
+    __TestCloneSlots();
+    __WriteText("ARM64 root slots of a new address space: PASS\n");
     __Syscall(SYSCALL_EXIT, 0, 0, 0);
     __builtin_unreachable();
 }

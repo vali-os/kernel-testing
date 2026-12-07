@@ -164,6 +164,11 @@ static struct {
 
 // Clients whose event sends fail, as a bit per connection number.
 static uint32_t g_unreachableClients;
+// Clients the fake gracht server knows. As on the Vali IPC link, an event
+// only reaches a client after gracht_server_register_client, and fails with
+// ENOENT otherwise.
+static uint32_t g_registeredClients;
+static int      g_failRegister;
 
 static void
 __Record(
@@ -785,6 +790,10 @@ int ctt_serial_event_data_received_single(gracht_server_t* server, const gracht_
 {
     assert(server == (gracht_server_t*)&g_serverMarker && deviceId == DEVICE_ID);
     __Record(EventDataReceived, (uint32_t)client, available);
+    if (!(g_registeredClients & (1U << client))) {
+        errno = ENOENT;
+        return -1;
+    }
     return (g_unreachableClients & (1U << client)) ? -1 : 0;
 }
 
@@ -793,7 +802,21 @@ int ctt_serial_event_transmit_ready_single(gracht_server_t* server, const gracht
 {
     assert(server == (gracht_server_t*)&g_serverMarker && deviceId == DEVICE_ID);
     __Record(EventTransmitReady, (uint32_t)client, 0);
+    if (!(g_registeredClients & (1U << client))) {
+        errno = ENOENT;
+        return -1;
+    }
     return (g_unreachableClients & (1U << client)) ? -1 : 0;
+}
+
+int gracht_server_register_client(const struct gracht_message* message)
+{
+    if (g_failRegister) {
+        errno = ENOMEM;
+        return -1;
+    }
+    g_registeredClients |= 1U << message->client;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -888,6 +911,8 @@ __ResetCase(void)
     g_failInterruptEnable = 0;
     g_stalledUs = 0;
     g_unreachableClients = 0;
+    g_registeredClients = 0;
+    g_failRegister = 0;
     memset(&g_reply, 0, sizeof(g_reply));
 }
 
@@ -1587,6 +1612,18 @@ __TestSubscribers(void)
     assert(__Count(EventDataReceived, 7) == 1 && __Count(EventDataReceived, 6) == 1);
     ctt_serial_subscribe_port_invocation(__Message(8), DEVICE_ID);
     assert(__Count(EventDataReceived, 8) == 1 && __Count(EventDataReceived, 7) == 1);
+    __Unregister();
+
+    // A client that the gracht server could not register would never get an
+    // event, so it is not added, and the subscribe is refused.
+    __ResetCase();
+    port = __Register();
+    g_failRegister = 1;
+    ctt_serial_subscribe_port_invocation(__Message(3), DEVICE_ID);
+    assert(g_reply.Status == OS_EOOM && port->SubscriberCount == 0);
+    g_failRegister = 0;
+    ctt_serial_subscribe_port_invocation(__Message(3), DEVICE_ID);
+    assert(g_reply.Status == OS_EOK && port->SubscriberCount == 1 && (g_registeredClients & (1U << 3)));
     __Unregister();
     printf("PL011 subscribers: passed\n");
 }

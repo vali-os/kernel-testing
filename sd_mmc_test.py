@@ -217,15 +217,15 @@ MUTATIONS = (
      "    __StepDataClock,\n    __StepTuning,\n",
      "    __StepTuning,\n    __StepDataClock,\n"),
     ("tuning left out", "mmc_setup.c",
-     "    if (card->Timing != SDBusTimingMmcHs200) {\n        return SDStartSkip();\n    }\n"
-     "    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200",
-     "    if (true) {\n        return SDStartSkip();\n    }\n"
-     "    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200"),
+     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n"
+     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200",
+     "    if (true) {\n        return SDStartSkip();\n    }\n\n"
+     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200"),
     ("tuning at high speed", "mmc_setup.c",
-     "    if (card->Timing != SDBusTimingMmcHs200) {\n        return SDStartSkip();\n    }\n"
-     "    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200",
-     "    if (card->Timing == SDBusTimingDefault) {\n        return SDStartSkip();\n    }\n"
-     "    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200"),
+     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n"
+     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200",
+     "    if (card->Timing == SDBusTimingDefault) {\n        return SDStartSkip();\n    }\n\n"
+     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200"),
     ("tuning sent as a read", "mmc_setup.c",
      "    request->Direction = SDDataTuning;",
      "    request->Direction = SDDataRead;"),
@@ -233,7 +233,7 @@ MUTATIONS = (
      "    if (card->Width == SDBusWidth8) {\n        request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;",
      "    if (false) {\n        request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;"),
     ("tuning with the EXT_CSD timeout", "mmc_setup.c",
-     "    request->DataTimeoutUs = __TUNING_TIMEOUT_US;",
+     "    request->DataTimeoutUs = SD_CARD_TUNING_TIMEOUT_US;",
      "    request->DataTimeoutUs = __EXT_CSD_READ_TIMEOUT_US;"),
     ("failed tuning accepted", "mmc_setup.c",
      "    if (result->Status != OS_EOK) {\n        return SDVerdictFail(result->Status);\n    }\n"
@@ -259,9 +259,9 @@ MUTATIONS = (
     ("final CMD13 skipped at high speed too", "mmc_setup.c",
      "    if (card->Timing == SDBusTimingMmcHs200 || card->Timing == SDBusTimingMmcHs400Es) {",
      "    if (card->Timing != SDBusTimingDefault) {"),
-    ("tuning limit of one tuning block", "mmc_setup.c",
-     "#define __TUNING_TIMEOUT_US       (__TUNING_COMMANDS_MAXIMUM * __TUNING_BLOCK_WAIT_US)",
-     "#define __TUNING_TIMEOUT_US       (__TUNING_BLOCK_WAIT_US + (__TUNING_COMMANDS_MAXIMUM & 0U))"),
+    ("tuning limit of one tuning block", "card.h",
+     "#define SD_CARD_TUNING_TIMEOUT_US       (SD_CARD_TUNING_COMMANDS_MAXIMUM * SD_CARD_TUNING_BLOCK_WAIT_US)",
+     "#define SD_CARD_TUNING_TIMEOUT_US       (SD_CARD_TUNING_BLOCK_WAIT_US + (SD_CARD_TUNING_COMMANDS_MAXIMUM & 0U))"),
     ("HS200 named high speed in the log", "card.h",
      "            return \"HS200\";",
      "            return \"high speed\";"),
@@ -314,15 +314,21 @@ MUTATIONS = (
      "    SDSetupBeginTimingPart(card, SDBusTimingMmcHs400Es);\n"
      "    __PrepareSwitch(card, request, MMC_EXT_CSD_HS_TIMING, MMC_HS_TIMING_HS400,"),
     ("host follows high speed for HS400 at the setup clock", "mmc_setup.c",
-     "clockHz = SDSetupDataClockLimit(card, __TimingClockHz(card, SDBusTimingHighSpeed));\n"
-     "    oserr = SDSetupSetBus(card, clockHz, card->Width, SDBusTimingHighSpeed,",
-     "clockHz = card->ClockHz;\n"
-     "    oserr = SDSetupSetBus(card, clockHz, card->Width, SDBusTimingHighSpeed,"),
+     "    clockHz = SDSetupDataClockLimit(\n        card,\n"
+     "        __TimingClockHz(card, SDBusTimingHighSpeed)\n    );\n"
+     "    oserr = SDSetupSetBus(\n        card,\n        clockHz,\n        card->Width,\n"
+     "        SDBusTimingHighSpeed,",
+     "    clockHz = card->ClockHz;\n"
+     "    oserr = SDSetupSetBus(\n        card,\n        clockHz,\n        card->Width,\n"
+     "        SDBusTimingHighSpeed,"),
     ("data clock limit ignored while the host follows high speed for HS400", "mmc_setup.c",
-     "clockHz = SDSetupDataClockLimit(card, __TimingClockHz(card, SDBusTimingHighSpeed));\n"
-     "    oserr = SDSetupSetBus(card, clockHz, card->Width, SDBusTimingHighSpeed,",
-     "clockHz = __TimingClockHz(card, SDBusTimingHighSpeed);\n"
-     "    oserr = SDSetupSetBus(card, clockHz, card->Width, SDBusTimingHighSpeed,"),
+     "    clockHz = SDSetupDataClockLimit(\n        card,\n"
+     "        __TimingClockHz(card, SDBusTimingHighSpeed)\n    );\n"
+     "    oserr = SDSetupSetBus(\n        card,\n        clockHz,\n        card->Width,\n"
+     "        SDBusTimingHighSpeed,",
+     "    clockHz = __TimingClockHz(card, SDBusTimingHighSpeed);\n"
+     "    oserr = SDSetupSetBus(\n        card,\n        clockHz,\n        card->Width,\n"
+     "        SDBusTimingHighSpeed,"),
     ("CMD13 before the host follows high speed for HS400", "mmc_setup.c",
      "    __StepHs400EsHighSpeedHost,\n    __StepHs400EsHighSpeedStatus,\n",
      "    __StepHs400EsHighSpeedStatus,\n    __StepHs400EsHighSpeedHost,\n"),
@@ -351,12 +357,12 @@ MUTATIONS = (
      "    __StepHs400EsHostTiming,\n    __StepHs400EsStatus,\n",
      "    __StepHs400EsStatus,\n    __StepHs400EsHostTiming,\n"),
     ("host stays at high speed timing for HS400", "mmc_setup.c",
-     "oserr = SDSetupSetBus(card, card->ClockHz, card->Width, SDBusTimingMmcHs400Es, SDBusPowerOn);",
-     "oserr = SDSetupSetBus(card, card->ClockHz, card->Width, SDBusTimingHighSpeed, SDBusPowerOn);"),
+     "        card->ClockHz,\n        card->Width,\n        SDBusTimingMmcHs400Es,\n",
+     "        card->ClockHz,\n        card->Width,\n        SDBusTimingHighSpeed,\n"),
     ("host follows HS400 at 200 MHz before the last CMD13", "mmc_setup.c",
-     "oserr = SDSetupSetBus(card, card->ClockHz, card->Width, SDBusTimingMmcHs400Es, SDBusPowerOn);",
-     "oserr = SDSetupSetBus(card, SDSetupDataClockLimit(card, SD_CARD_MMC_HS400_ES_CLOCK_HZ), card->Width,\n"
-     "                          SDBusTimingMmcHs400Es, SDBusPowerOn);"),
+     "        card->ClockHz,\n        card->Width,\n        SDBusTimingMmcHs400Es,\n",
+     "        SDSetupDataClockLimit(card, SD_CARD_MMC_HS400_ES_CLOCK_HZ),\n        card->Width,\n"
+     "        SDBusTimingMmcHs400Es,\n"),
     ("last CMD13 of HS400 left out", "mmc_setup.c",
      "\"CMD13 after HS_TIMING to HS400\",        __Hs400EsStatusStart,",
      "\"CMD13 after HS_TIMING to HS400\",        __Hs200StatusStart,"),
@@ -382,14 +388,14 @@ MUTATIONS = (
      "#define SD_CARD_MMC_HS400_ES_CLOCK_HZ      200000000U",
      "#define SD_CARD_MMC_HS400_ES_CLOCK_HZ      100000000U"),
     ("tuning at HS400ES", "mmc_setup.c",
-     "    if (card->Timing != SDBusTimingMmcHs200) {\n        return SDStartSkip();\n    }\n"
-     "    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200",
-     "    if (card->Timing != SDBusTimingMmcHs200 && card->Timing != SDBusTimingMmcHs400Es) {\n"
-     "        return SDStartSkip();\n    }\n"
-     "    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200"),
-    ("HS400ES in the tuning timings", "host.h",
-     "#define SD_HOST_TIMINGS_WITH_TUNING SD_HOST_TIMING_MMC_HS200",
-     "#define SD_HOST_TIMINGS_WITH_TUNING (SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_MMC_HS400_ES)"),
+     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n"
+     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200",
+     "    if (!SDSetupTuningNeeded(card) && card->Timing != SDBusTimingMmcHs400Es) {\n"
+     "        return SDStartSkip();\n    }\n\n"
+     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200"),
+    ("tuning at every timing the host lists", "setup.c",
+     "    return (card->Host->Limits.TuningTimings & SDBusTimingBit(card->Timing)) != 0;",
+     "    return (card->Host->Limits.Timings & SDBusTimingBit(card->Timing)) != 0;"),
     ("HS400ES named HS200 in the log", "card.h",
      "            return \"HS400 with enhanced strobe\";",
      "            return \"HS200\";"),

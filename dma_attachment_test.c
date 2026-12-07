@@ -129,6 +129,82 @@ __TestManagerLifetime(
     assert(g_allocations == before);
 }
 
+// The registry lock keeps the registry reference of g_manager in place, so
+// DMAManagerReferenceCurrent must take its own reference under that lock.
+static void
+__ExpectRegistryLocked(void)
+{
+    assert(g_managerRegistryLock.held);
+}
+
+// DMAManagerReferenceCurrent serves the IOMMU fault worker, a kernel thread
+// without a security context. It returns only a live manager, with a
+// reference of its own that keeps the manager alive after it closes.
+static void
+__TestReferenceCurrent(
+    _In_ MSContextSecurity_t* service)
+{
+    DMAManager_t*          manager = NULL;
+    DMAManager_t*          current;
+    struct ResourceHandle* record;
+    uuid_t                 handle;
+    size_t                 before = g_allocations;
+
+    // deviced has not created a manager yet.
+    g_current = NULL;
+    assert(DMAManagerReferenceCurrent() == NULL);
+
+    // A manager that is still being created is not returned, and no
+    // reference is taken.
+    g_current = service;
+    assert(DMAManagerPrepareCreate(&manager, &handle) == OS_EOK);
+    record = __LookupGlobalSafe(handle);
+    assert(record->References == 3);
+    g_current = NULL;
+    g_dmaReferenceCalls = 0;
+    assert(DMAManagerReferenceCurrent() == NULL);
+    assert(g_dmaReferenceCalls == 0 && record->References == 3);
+    assert(!g_managerRegistryLock.held && !manager->Lock.held);
+    g_current = service;
+    assert(DMAManagerPublish(manager) == OS_EOK);
+    DMAManagerRelease(&manager);
+    assert(record->References == 2);
+
+    // A live manager is returned with one more reference, taken under the
+    // registry lock, without a security context. Release gives it back.
+    g_current = NULL;
+    g_dmaReferenceHook = __ExpectRegistryLocked;
+    current = DMAManagerReferenceCurrent();
+    g_dmaReferenceHook = NULL;
+    assert(current == g_manager && current != NULL && g_dmaReferenceCalls == 1);
+    assert(record->References == 3);
+    assert(!g_managerRegistryLock.held && !current->Lock.held);
+    DMAManagerRelease(&current);
+    assert(current == NULL && record->References == 2);
+
+    // A failed reference returns NULL with the lock released.
+    g_failDmaReference = 0;
+    g_dmaReferenceCalls = 0;
+    assert(DMAManagerReferenceCurrent() == NULL);
+    g_failDmaReference = -1;
+    assert(g_dmaReferenceCalls == 1 && record->References == 2 && !g_managerRegistryLock.held);
+
+    // The reference keeps the manager alive after its handle closes. A closed
+    // manager is no longer returned.
+    current = DMAManagerReferenceCurrent();
+    assert(current != NULL && record->References == 3);
+    g_current = service;
+    assert(DestroyHandle(handle) == OS_EOK);
+    assert(current->State == DMAManagerClosed && g_manager == NULL);
+    assert(record->References == 1);
+    g_current = NULL;
+    assert(DMAManagerReferenceCurrent() == NULL);
+    DMAManagerRelease(&current);
+    __Drain();
+    assert(g_allocations == before);
+    g_current = service;
+}
+
 static void
 __TestManagerGroupExit(void)
 {
@@ -791,6 +867,9 @@ __TestBindingCloseRaces(
     __Drain();
     assert(manager->State == DMAManagerClosed && manager->PendingEvents.count == 0);
     assert(g_manager == manager && manager->Registry.Count == 2);
+    // A closed manager that attachments keep in the registry is not handed
+    // to the IOMMU fault worker.
+    assert(DMAManagerReferenceCurrent() == NULL);
 
     // Test-only reboot cleanup of the metadata that production keeps until reboot.
     while (manager->Registry.Attachments.head != NULL) {
@@ -822,6 +901,7 @@ main(void)
     __NewGroup(&service);
     __NewGroup(&stranger);
     __TestManagerLifetime(&service, &stranger);
+    __TestReferenceCurrent(&service);
     __TestManagerGroupExit();
     g_current = &service;
     __TestRegistrationValidation();

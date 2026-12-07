@@ -1,11 +1,11 @@
-// Check the production GIC ID to interrupt table index mapping. Built once for
-// generic AArch64 and once with __OSCONFIG_RPI, where the extended SPI block is
-// empty and the table slots from 1024 belong to the Pi 4 MSI controller.
+// Check which GIC IDs may have a handler in the interrupt table (their table
+// index is the ID). Built once for generic AArch64 and once with
+// __OSCONFIG_RPI, where there are no extended SPIs and no LPIs, and the table
+// indexes from 1024 belong to the Pi 4 MSI controller.
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <log.h>
-#include <interrupts/types.h>
 #include "../../kernel/arch/aarch64/common/private.h"
 #include "../../kernel/arch/aarch64/common/gic-table.h"
 
@@ -22,145 +22,124 @@ LogAppendMessage(
 static oserr_t
 __SetLayout(
     _In_ unsigned int interruptCount,
-    _In_ unsigned int extendedCount)
+    _In_ unsigned int extendedCount,
+    _In_ unsigned int lpiCount)
 {
     struct Arm64GicInterruptCounts counts = {
         .InterruptCount = interruptCount,
-        .ExtendedCount  = extendedCount
+        .ExtendedCount  = extendedCount,
+        .LpiCount       = lpiCount
     };
 
     return Arm64GicTableInitialize(&counts);
 }
 
+// The table index of a GIC ID is the ID itself, so a check is all there is.
 static int
-__HasIndex(
-    _In_ unsigned int interruptId,
-    _In_ uint32_t     expected)
-{
-    uint32_t index = UINT32_MAX;
-
-    return Arm64GicIdToTableIndex(interruptId, &index) == OS_EOK && index == expected;
-}
-
-static int
-__HasNoIndex(
+__HasSlot(
     _In_ unsigned int interruptId)
 {
-    uint32_t index = UINT32_MAX;
-
-    // Failure must leave the output untouched.
-    return Arm64GicIdToTableIndex(interruptId, &index) == OS_ENOENT && index == UINT32_MAX;
+    return Arm64GicHasTableSlot(interruptId) ? 1 : 0;
 }
 
-static int
-__HasId(
-    _In_ uint32_t     tableIndex,
-    _In_ unsigned int expected)
-{
-    unsigned int id = UINT32_MAX;
-
-    return Arm64GicTableIndexToId(tableIndex, &id) == OS_EOK && id == expected;
-}
-
-static int
-__HasNoId(
-    _In_ uint32_t tableIndex)
-{
-    unsigned int id = UINT32_MAX;
-
-    return Arm64GicTableIndexToId(tableIndex, &id) == OS_ENOENT && id == UINT32_MAX;
-}
-
-// Every ID with a slot must map back to itself, and no two IDs share a slot.
+// Every ID that may have a handler is a valid table index, and no other ID
+// below twice the LPI start passes. LPIs start at ID 8192.
 static void
-__CheckRoundTrip(void)
+__CheckOnlyReported(
+    _In_ unsigned int interruptCount,
+    _In_ unsigned int extendedCount,
+    _In_ unsigned int lpiCount)
 {
-    unsigned char used[MAX_SUPPORTED_INTERRUPTS] = { 0 };
-    unsigned int  id;
-    unsigned int  back;
-    uint32_t      index;
-    uint32_t      again;
+    unsigned int id;
+    int          expected;
 
-    for (id = 0; id < 2 * INTERRUPT_EXTENDED_SPI_BASE; id++) {
-        if (Arm64GicIdToTableIndex(id, &index) != OS_EOK) {
-            continue;
+    for (id = 0; id < 2 * 8192U; id++) {
+        expected = id < interruptCount ||
+            (id >= INTERRUPT_EXTENDED_SPI_BASE && id - INTERRUPT_EXTENDED_SPI_BASE < extendedCount) ||
+            (id >= 8192U && id - 8192U < lpiCount);
+        assert(__HasSlot(id) == expected);
+        if (expected) {
+            assert(id < MAX_SUPPORTED_INTERRUPTS);
         }
-        assert(index < MAX_SUPPORTED_INTERRUPTS);
-        assert(!used[index]);
-        used[index] = 1;
-        assert(Arm64GicTableIndexToId(index, &back) == OS_EOK && back == id);
     }
-    for (index = 0; index < MAX_SUPPORTED_INTERRUPTS + 16; index++) {
-        if (Arm64GicTableIndexToId(index, &back) != OS_EOK) {
-            assert(index >= MAX_SUPPORTED_INTERRUPTS || !used[index]);
-            continue;
-        }
-        assert(Arm64GicIdToTableIndex(back, &again) == OS_EOK && again == index);
-    }
+    assert(!__HasSlot(UINT32_MAX));
 }
 
 static void
 __CheckClassicRange(void)
 {
-    // Before the layout is set, no ID has a slot.
-    assert(__HasNoIndex(0) && __HasNoIndex(45) && __HasNoId(45));
+    // Before the counts are set, no ID may have a handler.
+    assert(!__HasSlot(0) && !__HasSlot(45));
 
-    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE + 1, 0) == OS_EINVALPARAMS);
-    assert(__HasNoIndex(45));
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE + 1, 0, 0) == OS_EINVALPARAMS);
+    assert(!__HasSlot(45));
 
-    assert(__SetLayout(128, 0) == OS_EOK);
-    assert(__HasIndex(0, 0) && __HasIndex(INTERRUPT_LAPIC, INTERRUPT_LAPIC));
-    assert(__HasIndex(16, 16) && __HasIndex(45, 45) && __HasIndex(127, 127));
-    assert(__HasNoIndex(128) && __HasNoIndex(1019));
-    assert(__HasId(45, 45) && __HasNoId(128));
+    assert(__SetLayout(128, 0, 0) == OS_EOK);
+    assert(__HasSlot(0) && __HasSlot(INTERRUPT_LAPIC));
+    assert(__HasSlot(16) && __HasSlot(45) && __HasSlot(127));
+    assert(!__HasSlot(128) && !__HasSlot(1019));
+    __CheckOnlyReported(128, 0, 0);
 
-    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 0) == OS_EOK);
-    assert(__HasIndex(1019, 1019));
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 0, 0) == OS_EOK);
+    assert(__HasSlot(1019));
     for (unsigned int id = ARM64_GIC_SPECIAL_ID_BASE; id <= ARM64_GIC_SPECIAL_ID_LAST; id++) {
-        assert(__HasNoIndex(id) && __HasNoId(id));
+        assert(!__HasSlot(id));
     }
 
-    // No extended SPIs are reported, so the gap, the extended range and LPIs
-    // all have no slot.
-    assert(__HasNoIndex(1024) && __HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE - 1));
-    assert(__HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE) && __HasNoIndex(8192));
-    assert(__HasNoId(INTERRUPT_EXTENDED_TABLE_BASE));
-    assert(__HasNoIndex(UINT32_MAX));
-    __CheckRoundTrip();
+    // No extended SPIs are reported, so the gap, the extended PPIs, the
+    // extended range and LPIs are all refused.
+    assert(!__HasSlot(1024) && !__HasSlot(1056) && !__HasSlot(1119));
+    assert(!__HasSlot(INTERRUPT_EXTENDED_SPI_BASE - 1));
+    assert(!__HasSlot(INTERRUPT_EXTENDED_SPI_BASE) && !__HasSlot(8192));
+    __CheckOnlyReported(ARM64_GIC_SPECIAL_ID_BASE, 0, 0);
 }
 
 #if INTERRUPT_EXTENDED_SPI_MAX_COUNT > 0
 static void
 __CheckExtendedRange(void)
 {
-    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, INTERRUPT_EXTENDED_SPI_MAX_COUNT + 1) == OS_EINVALPARAMS);
-    assert(__HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE));
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, INTERRUPT_EXTENDED_SPI_MAX_COUNT + 1, 0) == OS_EINVALPARAMS);
+    assert(!__HasSlot(INTERRUPT_EXTENDED_SPI_BASE));
 
-    assert(__SetLayout(256, 64) == OS_EOK);
-    assert(__HasIndex(255, 255) && __HasNoIndex(256));
-    for (unsigned int id = 1020; id < INTERRUPT_EXTENDED_SPI_BASE; id++) {
-        assert(__HasNoIndex(id));
-    }
-    assert(__HasIndex(INTERRUPT_EXTENDED_SPI_BASE, INTERRUPT_EXTENDED_TABLE_BASE));
-    assert(__HasIndex(INTERRUPT_EXTENDED_SPI_BASE + 63, INTERRUPT_EXTENDED_TABLE_BASE + 63));
-    assert(__HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE + 64));
-    assert(__HasId(INTERRUPT_EXTENDED_TABLE_BASE, INTERRUPT_EXTENDED_SPI_BASE));
-    assert(__HasId(INTERRUPT_EXTENDED_TABLE_BASE + 63, INTERRUPT_EXTENDED_SPI_BASE + 63));
-    assert(__HasNoId(INTERRUPT_EXTENDED_TABLE_BASE + 64));
-    assert(__HasNoId(256) && __HasNoId(1023));
-    __CheckRoundTrip();
+    assert(__SetLayout(256, 64, 0) == OS_EOK);
+    assert(__HasSlot(255) && !__HasSlot(256));
+    assert(__HasSlot(INTERRUPT_EXTENDED_SPI_BASE) && __HasSlot(INTERRUPT_EXTENDED_SPI_BASE + 63));
+    assert(!__HasSlot(INTERRUPT_EXTENDED_SPI_BASE + 64));
+    __CheckOnlyReported(256, 64, 0);
 
-    // With the full block, only the slot that ends in the group handle tag
-    // is left out, and the block ends exactly at the table end.
-    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, INTERRUPT_EXTENDED_SPI_MAX_COUNT) == OS_EOK);
-    assert(__HasIndex(INTERRUPT_EXTENDED_SPI_BASE + 1022, INTERRUPT_EXTENDED_TABLE_BASE + 1022));
-    assert(__HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE + 1023));
-    assert(__HasNoId(INTERRUPT_EXTENDED_TABLE_BASE + 1023));
-    assert(((INTERRUPT_EXTENDED_TABLE_BASE + 1023) & INTERRUPT_GROUP_TAG) == INTERRUPT_GROUP_TAG);
-    assert(__HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT));
-    assert(__HasNoId(MAX_SUPPORTED_INTERRUPTS));
-    assert(__HasNoIndex(8192));
-    __CheckRoundTrip();
+    // With the full block, every extended SPI up to 5119 may have a handler,
+    // and its table index fits in the table. Nothing past it does, LPIs
+    // included.
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, INTERRUPT_EXTENDED_SPI_MAX_COUNT, 0) == OS_EOK);
+    assert(__HasSlot(INTERRUPT_EXTENDED_SPI_BASE + 1022) && __HasSlot(5119));
+    assert(5119 < MAX_SUPPORTED_INTERRUPTS);
+    assert(!__HasSlot(5120) && !__HasSlot(8192) && !__HasSlot(9215) && !__HasSlot(10239));
+    __CheckOnlyReported(ARM64_GIC_SPECIAL_ID_BASE, INTERRUPT_EXTENDED_SPI_MAX_COUNT, 0);
+}
+
+// LPIs are accepted from INTERRUPT_LPI_BASE up to the count the GIC backend
+// reports, at most the INTERRUPT_LPI_SLOT_COUNT the table has room for.
+static void
+__CheckLpiRange(void)
+{
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 0, INTERRUPT_LPI_SLOT_COUNT + 1) == OS_EINVALPARAMS);
+    assert(!__HasSlot(8192));
+
+    // While the count is zero, no LPI may have a handler.
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 0, 0) == OS_EOK);
+    assert(!__HasSlot(8192) && !__HasSlot(10239));
+
+    // The first and the last LPI of the block, and nothing on either side.
+    assert(__SetLayout(256, 64, INTERRUPT_LPI_SLOT_COUNT) == OS_EOK);
+    assert(__HasSlot(8192) && __HasSlot(8193) && __HasSlot(10239));
+    assert(!__HasSlot(8191) && !__HasSlot(10240));
+    assert(10239 < MAX_SUPPORTED_INTERRUPTS);
+    __CheckOnlyReported(256, 64, INTERRUPT_LPI_SLOT_COUNT);
+
+    // A smaller count ends the range early.
+    assert(__SetLayout(128, 0, 16) == OS_EOK);
+    assert(__HasSlot(8192 + 15) && !__HasSlot(8192 + 16));
+    __CheckOnlyReported(128, 0, 16);
 }
 #endif
 
@@ -186,15 +165,27 @@ main(void)
     __CheckSpiIds();
     __CheckClassicRange();
 #if INTERRUPT_EXTENDED_SPI_MAX_COUNT > 0
-    assert(MAX_SUPPORTED_INTERRUPTS == INTERRUPT_EXTENDED_TABLE_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT);
+    // Generic: the table reaches the first INTERRUPT_LPI_SLOT_COUNT LPIs.
+    assert(MAX_SUPPORTED_INTERRUPTS == 10240);
+    assert(MAX_SUPPORTED_INTERRUPTS == INTERRUPT_LPI_BASE + INTERRUPT_LPI_SLOT_COUNT);
     __CheckExtendedRange();
-    puts("GIC table mapping (generic): PASS");
+    __CheckLpiRange();
+    puts("GIC table IDs (generic): PASS");
 #else
-    // RPi: extended SPIs are refused, and the MSI slots are not GIC IDs.
-    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 1) == OS_EINVALPARAMS);
-    assert(__HasNoIndex(INTERRUPT_EXTENDED_SPI_BASE));
-    assert(__HasNoId(INTERRUPT_MESSAGE_BASE) && __HasNoId(INTERRUPT_MESSAGE_BASE + 31));
-    puts("GIC table mapping (RPi): PASS");
+    // RPi: extended SPIs are refused, and the MSI table indexes are never
+    // taken for GIC IDs.
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 1, 0) == OS_EINVALPARAMS);
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 0, 0) == OS_EOK);
+    assert(!__HasSlot(INTERRUPT_EXTENDED_SPI_BASE));
+
+    // RPi builds have no LPIs at all.
+    assert(INTERRUPT_LPI_SLOT_COUNT == 0);
+    assert(__SetLayout(ARM64_GIC_SPECIAL_ID_BASE, 0, 1) == OS_EINVALPARAMS);
+    assert(!__HasSlot(8192));
+    for (unsigned int index = INTERRUPT_MESSAGE_BASE; index < MAX_SUPPORTED_INTERRUPTS; index++) {
+        assert(!__HasSlot(index));
+    }
+    puts("GIC table IDs (RPi): PASS");
 #endif
     return 0;
 }

@@ -65,6 +65,8 @@
 #define CONTROL_ADDRESS    0x2000ULL
 #define CARD_ADDRESS       0xB368U
 #define HOST_VOLTAGES      0x00300000U
+// 40 tuning commands of up to 50 ms each.
+#define TUNING_TIMEOUT_US  2000000U
 
 /////////////////////////////////////////////////////////////////////////////
 // Logging.
@@ -137,7 +139,8 @@ enum EventKind {
     EventCommand,
     EventStop,
     EventCancelWork,
-    EventCardState
+    EventCardState,
+    EventDataLines
 };
 
 struct Event {
@@ -175,8 +178,23 @@ static oserr_t      g_stopStatus;
 static oserr_t      g_cancelWorkStatus;
 static oserr_t      g_cardStateStatus;
 static uint32_t     g_cardState;
-// Signaling voltage every SetBus call must name. __ResetHost sets 3.3 V.
+// Signaling voltage every SetBus call must name on a host that lists one
+// voltage. __ResetHost sets 3.3 V. A host that lists both checks the rules
+// of the voltage switch instead (__CheckSignal).
 static enum SDBusSignal g_expectedSignal;
+// Signaling voltage that the next expected bus settings name. 3.3 V after
+// __ResetHost. The expectations of the switch to 1.8 V change it.
+static enum SDBusSignal g_expectBusSignal;
+// Timing __ExpectSetupResult expects after SDCardSetupTimingFailed. High
+// speed after __ResetHost.
+static enum SDBusTiming g_expectedFailedTiming = SDBusTimingHighSpeed;
+// The bus as the last SetBus call that succeeded left it.
+static enum SDBusPower  g_busPower;
+static enum SDBusSignal g_busSignal;
+static enum SDBusTiming g_busTiming;
+// Answer of GetDataLines other than OS_EOK. The levels themselves come from
+// the card model (__ModelDataLines).
+static oserr_t          g_dataLinesStatus;
 
 static struct Event*
 __Record(
@@ -207,7 +225,12 @@ __FakeSubmit(
     if (request->Direction != SDDataNone || request->ResponseType == SDResponseR1b) {
         assert(request->DataTimeoutUs != 0);
     }
-    if (request->Direction != SDDataNone) {
+    if (request->Direction == SDDataTuning) {
+        // A tuning request has no buffer, and the host takes one only while
+        // the bus runs at a timing in its TuningTimings (host.h).
+        assert(request->Data.Segments == NULL && request->Data.SegmentCount == 0 && request->Data.Length == 0);
+        assert((host->Limits.TuningTimings & SDBusTimingBit(g_busTiming)) != 0);
+    } else if (request->Direction != SDDataNone) {
         assert(request->Data.SegmentCount == 1);
         assert(request->Data.Length == (uint64_t)request->BlockSize * request->BlockCount);
         assert(request->Data.Segments[0].Length == request->Data.Length);
@@ -228,6 +251,38 @@ __FakeSubmit(
     return OS_EOK;
 }
 
+static void
+__ModelBusChanged(
+    _In_ const SDBusSettings_t* settings);
+
+// The signaling voltage of a SetBus call. A host that lists one voltage gets
+// that voltage every time. A host that lists both powers up at 3.3 V, goes
+// back to 3.3 V only with power off, and accepts one switch from 3.3 V to
+// 1.8 V while the card has power, with the clock stopped (SetBus in host.h).
+static void
+__CheckSignal(
+    _In_ const struct SDHost*   host,
+    _In_ const SDBusSettings_t* settings)
+{
+    uint32_t bothVoltages = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+
+    if ((host->Limits.SignalVoltages & bothVoltages) != bothVoltages) {
+        if (settings->Signal != g_expectedSignal) {
+            fprintf(stderr, "SetBus with signaling voltage %u, expected %u\n", settings->Signal, g_expectedSignal);
+        }
+        assert(settings->Signal == g_expectedSignal);
+        return;
+    }
+    if (settings->Power == SDBusPowerOff || g_busPower == SDBusPowerOff) {
+        assert(settings->Signal == SDBusSignal330);
+        return;
+    }
+    if (settings->Signal != g_busSignal) {
+        assert(g_busSignal == SDBusSignal330 && settings->Signal == SDBusSignal180);
+        assert(settings->ClockHz == 0);
+    }
+}
+
 static oserr_t
 __FakeSetBus(
     _In_  struct SDHost*         host,
@@ -242,16 +297,23 @@ __FakeSetBus(
     // Every bus change names the device kind, so a host can pick its pins
     // for an SD card, and the signaling voltage, also at power off.
     assert(settings->Device == SDBusDeviceSd);
-    if (settings->Signal != g_expectedSignal) {
-        fprintf(stderr, "SetBus with signaling voltage %u, expected %u\n", settings->Signal, g_expectedSignal);
+    __CheckSignal(host, settings);
+    // A timing the host does not list never reaches it, and every SD UHS
+    // timing comes with four lines at 1.8 V (host.h).
+    assert((SDBusTimingBit(settings->Timing) & host->Limits.Timings) != 0);
+    if ((SDBusTimingBit(settings->Timing) & SD_HOST_TIMINGS_SD_UHS) != 0) {
+        assert(settings->Width == SDBusWidth4 && settings->Signal == SDBusSignal180);
     }
-    assert(settings->Signal == g_expectedSignal);
     event = __Record(EventBus);
     event->Bus = *settings;
     g_setBusCount++;
     if (g_setBusCount == g_setBusFailAt) {
         return g_setBusFailStatus;
     }
+    g_busPower = settings->Power;
+    g_busSignal = settings->Signal;
+    g_busTiming = settings->Timing;
+    __ModelBusChanged(settings);
     if (settings->ClockHz == 0 || g_setBusCount == g_setBusZeroClockAt) {
         *clockHzOut = 0;
         return OS_EOK;
@@ -343,7 +405,37 @@ __FakeCancelWork(
     return OS_EOK;
 }
 
+static uint32_t
+__ModelDataLines(void);
+
+static oserr_t
+__FakeGetDataLines(
+    _In_  struct SDHost* host,
+    _Out_ uint32_t*      linesOut)
+{
+    assert(host == &g_host);
+    assert(g_pending == NULL);
+    __Record(EventDataLines);
+    if (g_dataLinesStatus != OS_EOK) {
+        return g_dataLinesStatus;
+    }
+    *linesOut = __ModelDataLines();
+    return OS_EOK;
+}
+
 static const SDHostOperations_t g_operations = {
+    .Submit = __FakeSubmit,
+    .SetBus = __FakeSetBus,
+    .Stop = __FakeStop,
+    .Reset = __FakeReset,
+    .GetCardState = __FakeGetCardState,
+    .GetDataLines = __FakeGetDataLines,
+    .Schedule = __FakeSchedule,
+    .CancelWork = __FakeCancelWork
+};
+
+// The same operations without GetDataLines.
+static const SDHostOperations_t g_operationsWithoutLines = {
     .Submit = __FakeSubmit,
     .SetBus = __FakeSetBus,
     .Stop = __FakeStop,
@@ -374,6 +466,8 @@ __ResetHost(void)
     g_host.Limits.Flags = SD_HOST_FLAG_REMOVABLE | SD_HOST_FLAG_WRITE_PROTECT;
     g_host.ControlBuffer = &g_controlBuffer;
     g_expectedSignal = SDBusSignal330;
+    g_expectBusSignal = SDBusSignal330;
+    g_expectedFailedTiming = SDBusTimingHighSpeed;
     g_controlBuffer.Segments[0].Address = CONTROL_ADDRESS;
     g_controlBuffer.Segments[0].Length = sizeof(g_controlBuffer.Memory);
     g_controlBuffer.SegmentCount = 1;
@@ -393,6 +487,10 @@ __ResetHost(void)
     g_cancelWorkStatus = OS_EOK;
     g_cardStateStatus = OS_EOK;
     g_cardState = SD_SLOT_SWITCH_CARD_PRESENT;
+    g_busPower = SDBusPowerOff;
+    g_busSignal = SDBusSignal330;
+    g_busTiming = SDBusTimingDefault;
+    g_dataLinesStatus = OS_EOK;
     g_errorLogs = 0;
     g_warningLogs = 0;
     g_traceLogs = 0;
@@ -448,6 +546,7 @@ struct Expect {
     enum SDBusPower     Power;
     enum SDBusWidth     Width;
     enum SDBusTiming    Timing;
+    enum SDBusSignal    Signal;
 };
 
 static struct Expect g_expected[MAX_EVENTS];
@@ -479,6 +578,7 @@ __ExpectBusWith(
     expect->Width = width;
     expect->Timing = timing;
     expect->Power = power;
+    expect->Signal = g_expectBusSignal;
 }
 
 // Bus settings with one data line and default timing.
@@ -536,6 +636,16 @@ __CheckCommandDetails(
     assert((request->CardErrorMask & (SD_R1_ILLEGAL_COMMAND | SD_R1_COM_CRC_ERROR)) == 0);
     assert(request->CommandTimeoutUs == COMMAND_TIMEOUT_US);
     assert(request->StopPolicy == SDStopNone);
+    // CMD19 is a tuning request: one 64-byte block on four lines, no buffer,
+    // and 2 s for the whole tuning.
+    if (request->Opcode == 19) {
+        assert(request->ResponseType == SDResponseR1);
+        assert(request->Direction == SDDataTuning);
+        assert(request->BlockSize == 64 && request->BlockCount == 1);
+        assert(request->DataTimeoutUs == TUNING_TIMEOUT_US);
+        assert(request->Data.Segments == NULL && request->Data.SegmentCount == 0 && request->Data.Length == 0);
+        return;
+    }
     // ACMD51 reads the 8-byte SCR. CMD6 and ACMD13 read 64 bytes of status
     // (ACMD6 and CMD13 share their opcodes but move no data).
     if (request->Opcode == 51 || request->Direction != SDDataNone) {
@@ -581,6 +691,10 @@ __CheckEvents(void)
                 assert(event->Bus.Power == expect->Power);
                 assert(event->Bus.Width == expect->Width);
                 assert(event->Bus.Timing == expect->Timing);
+                if (event->Bus.Signal != expect->Signal) {
+                    fprintf(stderr, "event %d: bus signal %u, expected %u\n", i, event->Bus.Signal, expect->Signal);
+                }
+                assert(event->Bus.Signal == expect->Signal);
                 break;
             case EventDelay:
                 assert(event->DelayUs == expect->DelayUs);
@@ -678,6 +792,14 @@ enum CardKind {
     CardVersion2
 };
 
+// Signaling state of the model card.
+enum CardSignalState {
+    CardSignal330,
+    // CMD11 answered, the card holds its lines low.
+    CardSignalSwitching,
+    CardSignal180
+};
+
 struct CardModel {
     enum CardKind Kind;
     // Answers CCS once HCS was sent. Without HCS it never becomes ready.
@@ -718,10 +840,23 @@ struct CardModel {
     // Switch mode reports this function instead of the one that was asked.
     // -1 reports the normal answer.
     int           SwitchSelection;
+    // Check mode reports this function instead of the one that was asked.
+    // -1 reports the normal answer.
+    int           CheckSelection;
     // Data structure version of the switch status.
     uint8_t       SwitchVersion;
     // Switch mode answers with an unknown data structure version.
     bool          CorruptSwitchMode;
+
+    // Switch to 1.8 V.
+    // Answers S18A when ACMD41 asks for 1.8 V.
+    bool          Uhs;
+    // DAT0 stays high after CMD11, as if the card did not start the switch.
+    bool          LinesHighAfterSwitch;
+    // DAT0 stays low once the clock runs at 1.8 V, as if the switch failed.
+    bool          LinesLowAt180;
+    // Status the host reports for a tuning request (CMD19).
+    oserr_t       TuningStatus;
 
     // Card state while running.
     int           CommandNumber;
@@ -732,7 +867,53 @@ struct CardModel {
     uint32_t      BusWidthArgument;
     // Function of group 1 (access mode) the card uses.
     uint32_t      AccessMode;
+    // Where the card is in the switch to 1.8 V.
+    enum CardSignalState SignalState;
+    int           TuningRequests;
 };
+
+// The card model the fake host reads the data lines from, set while a card
+// runs (__RunCard).
+static struct CardModel* g_runningModel;
+
+// Data line levels the host reads. High while idle at 3.3 V and at 1.8 V,
+// low while the card switches after CMD11.
+static uint32_t
+__ModelDataLines(void)
+{
+    struct CardModel* model = g_runningModel;
+
+    assert(model != NULL);
+    switch (model->SignalState) {
+        case CardSignalSwitching:
+            return model->LinesHighAfterSwitch ? 0xFU : 0x0U;
+        case CardSignal180:
+            return model->LinesLowAt180 ? 0x0U : 0xFU;
+        default:
+            return 0xFU;
+    }
+}
+
+// A card that is switching after CMD11 finishes the switch once the clock
+// runs again at 1.8 V. Power off brings it back to 3.3 V.
+static void
+__ModelBusChanged(
+    _In_ const SDBusSettings_t* settings)
+{
+    struct CardModel* model = g_runningModel;
+
+    if (model == NULL) {
+        return;
+    }
+    if (settings->Power == SDBusPowerOff) {
+        model->SignalState = CardSignal330;
+        return;
+    }
+    if (model->SignalState == CardSignalSwitching && settings->Signal == SDBusSignal180 &&
+        settings->ClockHz != 0) {
+        model->SignalState = CardSignal180;
+    }
+}
 
 static void
 __ModelVersion2(
@@ -748,6 +929,7 @@ __ModelVersion2(
     model->SsrWidth = -1;
     model->Group1Support = 0x8003U;
     model->SwitchSelection = -1;
+    model->CheckSelection = -1;
 }
 
 static void
@@ -804,6 +986,9 @@ __AnswerOpCond(
     result->Response[0] |= SD_OCR_READY;
     if (model->HighCapacity) {
         result->Response[0] |= SD_OCR_CCS;
+    }
+    if (model->Uhs && (request->Argument & 0x01000000U) != 0) {
+        result->Response[0] |= 0x01000000U;
     }
     model->State = SD_STATE_READY;
 }
@@ -885,6 +1070,9 @@ __AnswerSwitch(
     if (switchMode && model->SwitchSelection >= 0) {
         function = (uint32_t)model->SwitchSelection;
     }
+    if (!switchMode && model->CheckSelection >= 0) {
+        function = (uint32_t)model->CheckSelection;
+    }
     if (switchMode && function != 0xFU) {
         model->AccessMode = function;
     }
@@ -933,7 +1121,24 @@ __AnswerByOpcode(
             }
             __AnswerOpCond(model, request, result);
             return;
+        case 11:
+            // Only a card that accepted 1.8 V gets CMD11, right after ACMD41.
+            assert(model->Uhs && model->State == SD_STATE_READY && request->Argument == 0);
+            *result = __Success(__CardStatus(model));
+            model->SignalState = CardSignalSwitching;
+            return;
+        case 19:
+            assert(model->State == SD_STATE_TRANSFER && model->SignalState == CardSignal180);
+            model->TuningRequests++;
+            memset(result, 0, sizeof(*result));
+            result->Status = model->TuningStatus;
+            if (model->TuningStatus != OS_EOK) {
+                result->TransportErrors = SD_TRANSPORT_DATA_TIMEOUT;
+            }
+            return;
         case 2:
+            // At 1.8 V the card answers only once the switch is complete.
+            assert(model->SignalState != CardSignalSwitching);
             *result = __Success(0);
             memcpy(result->Response, model->Cid, sizeof(model->Cid));
             model->State = SD_STATE_IDENT;
@@ -1026,6 +1231,7 @@ __RunCard(
 {
     int guard;
 
+    g_runningModel = model;
     for (guard = 0; guard < 10000; guard++) {
         if (g_pending != NULL) {
             SDResult_t result = __Answer(model, g_pending);
@@ -1036,6 +1242,7 @@ __RunCard(
             __RunScheduled();
             continue;
         }
+        g_runningModel = NULL;
         return;
     }
     assert(!"the sequence did not end");
@@ -1112,9 +1319,10 @@ __ExpectSetupResult(
     assert(g_setupResult == result);
     assert(g_setupStatus == status);
     assert(g_card.State == SDCardStateFailed);
-    // The only timing an SD setup switches to is high speed.
+    // The timing the failed part switched to: high speed unless a test of
+    // the SD UHS timings says otherwise.
     if (result == SDCardSetupTimingFailed) {
-        assert(SDCardSetupFailedTiming(&g_card) == SDBusTimingHighSpeed);
+        assert(SDCardSetupFailedTiming(&g_card) == g_expectedFailedTiming);
     }
     assert(g_errorLogs == 1);
     if (strstr(g_lastError, stepName) == NULL) {
@@ -1748,6 +1956,24 @@ TestRunnerFailures(void)
     assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_ENOTSUPPORTED);
     assert(g_eventCount == 0 && g_errorLogs == 1 && strstr(g_lastError, "first") != NULL);
     assert(g_sequence.Failure == SDSequenceFailureHost);
+
+    // A check that found the card in the wrong state ends the same way, but
+    // as the card's failure: it counts as a failed command. The line names
+    // the step and the status, and no command, because the step had none.
+    __ResetScript();
+    g_script[0].Start = SDStartCheckFailed(OS_EPROTOCOL);
+    __StartScript();
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EPROTOCOL);
+    assert(g_eventCount == 0 && g_errorLogs == 1 && strstr(g_lastError, "first") != NULL);
+    assert(strstr(g_lastError, "not in the state the step checks for") != NULL);
+    assert(strstr(g_lastError, "CMD") == NULL);
+    assert(g_sequence.Failure == SDSequenceFailureCommand);
+    assert(g_script[1].StartCalls == 0);
+    __ResetScript();
+    g_script[0].Start = SDStartCheckFailed(OS_EOK);
+    __StartScript();
+    assert(g_runnerDoneCount == 1 && g_runnerStatus == OS_EUNKNOWN);
+    assert(g_sequence.Failure == SDSequenceFailureCommand);
 
     // A failure without an error code still reports an error, from Finish
     // and from Start alike.
@@ -3180,6 +3406,599 @@ TestSetupSignal(void)
     printf("Setup signaling voltage passed\n");
 }
 
+
+/////////////////////////////////////////////////////////////////////////////
+// SD UHS-I.
+
+// ACMD41 argument with HCS and S18R.
+#define OP_COND_S18R      0x41300000U
+#define UHS_BASE_CLOCK_HZ 208000000U
+// Group 1 support of a card with every UHS-I timing: SDR12 (0), SDR25 (1),
+// SDR50 (2), SDR104 (3) and DDR50 (4), and bit 15.
+#define UHS_SUPPORT_ALL   0x801FU
+// CMD6 arguments for function f of group 1, every other group kept.
+#define UHS_CHECK_ARG(f)  (0x00FFFFF0U | (f))
+#define UHS_SWITCH_ARG(f) (0x80FFFFF0U | (f))
+// Command numbers of a setup that switches to 1.8 V.
+#define UHS_NUMBER_CMD11  5
+#define UHS_NUMBER_CMD2   6
+#define UHS_NUMBER_ACMD6  13
+#define UHS_NUMBER_CHECK  16
+#define UHS_NUMBER_SWITCH 17
+#define UHS_NUMBER_CMD13  18
+
+// A host with both voltages and every UHS-I timing. It tunes at SDR104 and
+// SDR50. The base clock gives 400 kHz and 208 MHz exactly.
+static void
+__ResetUhsHost(void)
+{
+    __ResetFeatureHost();
+    g_host.Limits.MaximumClockHz = UHS_BASE_CLOCK_HZ;
+    g_baseClockHz = UHS_BASE_CLOCK_HZ;
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330 | SD_HOST_SIGNAL_180;
+    g_host.Limits.Timings |= SD_HOST_TIMINGS_SD_UHS;
+    g_host.Limits.TuningTimings = SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_SDR50;
+}
+
+// A host like the Raspberry Pi 4: SDR50 and DDR50 without SDR104, and
+// tuning at SDR50 only.
+static void
+__ResetPiHost(void)
+{
+    __ResetUhsHost();
+    g_host.Limits.Timings &= ~SD_HOST_TIMING_SD_SDR104;
+    g_host.Limits.TuningTimings = SD_HOST_TIMING_SD_SDR50;
+}
+
+static void
+__ModelUhs(
+    _Out_ struct CardModel* model,
+    _In_  uint16_t          support)
+{
+    __ModelVersion2(model);
+    model->Uhs = true;
+    model->Group1Support = support;
+}
+
+// Power on to ACMD41 with S18R, the switch to 1.8 V, and then up to ACMD51
+// at 1.8 V.
+static void
+__ExpectUntilScrAt180(void)
+{
+    g_expectBusSignal = SDBusSignal330;
+    __ExpectVersion2Start(OP_COND_S18R);
+    __ExpectCommand(11, 0, SDResponseR1);
+    __ExpectDelay(1000);
+    __Expect(EventDataLines);
+    g_expectBusSignal = SDBusSignal180;
+    __ExpectBusWith(0, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
+    __ExpectDelay(10000);
+    __ExpectBusWith(400000U, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
+    __ExpectDelay(1000);
+    __Expect(EventDataLines);
+    __ExpectCommand(2, 0, SDResponseR2);
+    __ExpectCommand(3, 0, SDResponseR6);
+    __ExpectCommand(9, ADDRESS_ARG, SDResponseR2);
+    __ExpectCommand(7, ADDRESS_ARG, SDResponseR1b);
+    __ExpectCommand(55, ADDRESS_ARG, SDResponseR1);
+    __ExpectCommand(51, 0, SDResponseR1);
+}
+
+// Check mode asks for function asked, switch mode selects function chosen,
+// the 8 clock wait, and the host follows at the setup clock on four lines.
+static void
+__ExpectUhsSwitch(
+    _In_ uint32_t         asked,
+    _In_ uint32_t         chosen,
+    _In_ enum SDBusTiming timing)
+{
+    __ExpectCommand(6, UHS_CHECK_ARG(asked), SDResponseR1);
+    __ExpectCommand(6, UHS_SWITCH_ARG(chosen), SDResponseR1);
+    __ExpectDelay(SWITCH_WAIT_US);
+    __ExpectBusWith(400000U, SDBusWidth4, timing, SDBusPowerOn);
+}
+
+static uint32_t
+__OpCondArgument(void)
+{
+    int i;
+
+    for (i = 0; i < g_eventCount; i++) {
+        if (g_events[i].Kind == EventCommand && g_events[i].Request.Opcode == 41) {
+            return g_events[i].Request.Argument;
+        }
+    }
+    assert(!"no ACMD41");
+    return 0;
+}
+
+static void
+__ExpectReadyAt180(
+    _In_ enum SDBusWidth  width,
+    _In_ enum SDBusTiming timing,
+    _In_ uint32_t         clockHz)
+{
+    __ExpectReady(width, timing, clockHz);
+    assert(g_card.Signal == SDBusSignal180);
+}
+
+static void
+TestUhsConstants(void)
+{
+    assert(SDBusTimingSdSdr12 == 4 && SDBusTimingSdSdr25 == 5 && SDBusTimingSdSdr50 == 6);
+    assert(SDBusTimingSdDdr50 == 7 && SDBusTimingSdSdr104 == 8);
+    assert(SD_HOST_TIMING_SD_SDR12 == 0x10U && SD_HOST_TIMING_SD_SDR104 == 0x100U);
+    assert(SD_HOST_TIMINGS_SD_UHS == 0x1F0U);
+    assert(SD_DATA_LINE_DAT0 == 0x1U && SD_DATA_LINE_DAT3 == 0x8U);
+    assert(SD_CMD_VOLTAGE_SWITCH == 11 && SD_CMD_SEND_TUNING_BLOCK == 19 && SD_TUNING_BLOCK_SIZE == 64);
+    assert(SD_OCR_S18R == 0x01000000U && SD_OCR_S18A == 0x01000000U);
+    assert(SDOpCondArgument(HOST_VOLTAGES, true, true) == OP_COND_S18R);
+    assert(SDOpCondArgument(HOST_VOLTAGES, false, false) == HOST_VOLTAGES);
+    assert(SD_SWITCH_ACCESS_SDR12 == 0 && SD_SWITCH_ACCESS_SDR25 == 1 && SD_SWITCH_ACCESS_SDR50 == 2);
+    assert(SD_SWITCH_ACCESS_SDR104 == 3 && SD_SWITCH_ACCESS_DDR50 == 4);
+    assert(SD_CARD_UHS_SDR12_CLOCK_HZ == 25000000U && SD_CARD_UHS_SDR25_CLOCK_HZ == 50000000U);
+    assert(SD_CARD_UHS_SDR50_CLOCK_HZ == 100000000U && SD_CARD_UHS_DDR50_CLOCK_HZ == 50000000U);
+    assert(SD_CARD_UHS_SDR104_CLOCK_HZ == 208000000U);
+    assert(strcmp(SDCardTimingText(SDBusTimingSdSdr12), "UHS SDR12") == 0);
+    assert(strcmp(SDCardTimingText(SDBusTimingSdSdr25), "UHS SDR25") == 0);
+    assert(strcmp(SDCardTimingText(SDBusTimingSdSdr50), "UHS SDR50") == 0);
+    assert(strcmp(SDCardTimingText(SDBusTimingSdDdr50), "UHS DDR50") == 0);
+    assert(strcmp(SDCardTimingText(SDBusTimingSdSdr104), "UHS SDR104") == 0);
+    printf("SD UHS-I constants passed\n");
+}
+
+// The full order of a setup that ends at SDR104, at DDR50 and at SDR50.
+static void
+TestUhsOrder(void)
+{
+    struct CardModel model;
+
+    // SDR104: switch to 1.8 V, four lines, CMD6 for function 3, the clock at
+    // 208 MHz and CMD19 last.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    __ExpectUntilScrAt180();
+    __ExpectWidthSwitch();
+    __ExpectUhsSwitch(3, 3, SDBusTimingSdSdr104);
+    __ExpectFinal(208000000U, SDBusWidth4, SDBusTimingSdSdr104);
+    __ExpectCommand(19, 0, SDResponseR1);
+    __CheckEvents();
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr104, 208000000U);
+    assert(model.AccessMode == 3 && model.TuningRequests == 1);
+    assert(g_warningLogs == 0);
+
+    // DDR50 on a card without SDR104: check mode asks for SDR104, the
+    // support bits lead to DDR50, which this host does not tune at.
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8017U);
+    __Setup(&model);
+    __ExpectUntilScrAt180();
+    __ExpectWidthSwitch();
+    __ExpectUhsSwitch(3, 4, SDBusTimingSdDdr50);
+    __ExpectFinal(50000000U, SDBusWidth4, SDBusTimingSdDdr50);
+    __CheckEvents();
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+    assert(model.AccessMode == 4 && model.TuningRequests == 0);
+
+    // SDR50 on the Raspberry Pi 4 host with a card without DDR50 and
+    // SDR104: check mode asks for DDR50, SDR50 follows and is tuned.
+    __ResetPiHost();
+    __ModelUhs(&model, 0x8007U);
+    __Setup(&model);
+    __ExpectUntilScrAt180();
+    __ExpectWidthSwitch();
+    __ExpectUhsSwitch(4, 2, SDBusTimingSdSdr50);
+    __ExpectFinal(100000000U, SDBusWidth4, SDBusTimingSdSdr50);
+    __ExpectCommand(19, 0, SDResponseR1);
+    __CheckEvents();
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr50, 69333333U);
+    assert(model.AccessMode == 2 && model.TuningRequests == 1);
+    printf("SD UHS-I setup order passed\n");
+}
+
+// S18R needs both voltages, a CMD8 answer, four lines and one of SDR50,
+// DDR50 and SDR104. Each condition alone keeps the card at 3.3 V.
+static void
+TestUhsNotAsked(void)
+{
+    SDCardSetupOptions_t options;
+    struct CardModel     model;
+
+    // A host that lists 3.3 V alone.
+    __ResetUhsHost();
+    g_host.Limits.SignalVoltages = SD_HOST_SIGNAL_330;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    assert(__OpCondArgument() == 0x40300000U && __CountCommands(11) == 0);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 41600000U);
+    assert(g_card.Signal == SDBusSignal330);
+
+    // A version 1 card, which does not answer CMD8.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.Kind = CardLegacy;
+    model.HighCapacity = false;
+    memcpy(model.Csd, g_csd2GiB, sizeof(g_csd2GiB));
+    __Setup(&model);
+    assert(__OpCondArgument() == 0x00300000U && __CountCommands(11) == 0);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 41600000U);
+
+    // A slot wired for one line.
+    __ResetUhsHost();
+    g_host.Limits.BusWidths = SD_HOST_BUS_WIDTH_1;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    assert(__OpCondArgument() == 0x40300000U && __CountCommands(11) == 0);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 41600000U);
+
+    // Options that limit the width to one line.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    memset(&options, 0, sizeof(options));
+    options.WidthLimit = SDCardWidthLimitOneLine;
+    __SetupWithOptions(&model, &options);
+    assert(__OpCondArgument() == 0x40300000U && __CountCommands(11) == 0);
+    __ExpectReady(SDBusWidth1, SDBusTimingHighSpeed, 41600000U);
+
+    // A host that lists SDR12 and SDR25 alone: no reason to switch.
+    __ResetUhsHost();
+    g_host.Limits.Timings &= ~(SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50 | SD_HOST_TIMING_SD_SDR104);
+    g_host.Limits.TuningTimings = 0;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    assert(__OpCondArgument() == 0x40300000U && __CountCommands(11) == 0);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 41600000U);
+
+    // Options that block SDR50, DDR50 and SDR104. Each one alone that is
+    // left open is enough to ask.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    memset(&options, 0, sizeof(options));
+    options.BlockedTimings = SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50 | SD_HOST_TIMING_SD_SDR104;
+    __SetupWithOptions(&model, &options);
+    assert(__OpCondArgument() == 0x40300000U && __CountCommands(11) == 0);
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 41600000U);
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    options.BlockedTimings = SD_HOST_TIMING_SD_DDR50 | SD_HOST_TIMING_SD_SDR104;
+    __SetupWithOptions(&model, &options);
+    assert(__OpCondArgument() == OP_COND_S18R);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr50, 69333333U);
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    options.BlockedTimings = SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_SDR104;
+    __SetupWithOptions(&model, &options);
+    assert(__OpCondArgument() == OP_COND_S18R);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    options.BlockedTimings = SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_DDR50;
+    __SetupWithOptions(&model, &options);
+    assert(__OpCondArgument() == OP_COND_S18R);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr104, 208000000U);
+
+    // A card that does not set S18A stays at 3.3 V after S18R: no CMD11,
+    // and high speed as before.
+    __ResetUhsHost();
+    __ModelVersion2(&model);
+    __Setup(&model);
+    __ExpectUntilScr();
+    // ACMD41 is the eighth event, after the power cycle and CMD0, CMD8 and
+    // CMD55. It asked for 1.8 V.
+    assert(g_expected[7].Opcode == 41);
+    g_expected[7].Argument = OP_COND_S18R;
+    __ExpectWidthSwitch();
+    __ExpectSpeedSwitch(SDBusWidth4);
+    __ExpectFinal(50000000U, SDBusWidth4, SDBusTimingHighSpeed);
+    __CheckEvents();
+    __ExpectReady(SDBusWidth4, SDBusTimingHighSpeed, 41600000U);
+    assert(g_card.Signal == SDBusSignal330);
+
+    // S18A without CCS still starts the switch, as in Linux.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.Kind = CardVersion2;
+    model.HighCapacity = false;
+    memcpy(model.Csd, g_csd2GiB, sizeof(g_csd2GiB));
+    __Setup(&model);
+    assert(__CountCommands(11) == 1);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr104, 208000000U);
+    assert(g_card.Addressing == SDCardAddressingBytes);
+    printf("SD UHS-I conditions for S18R passed\n");
+}
+
+// Every failure from CMD11 on that is the card's doing gives
+// SDCardSetupSignalFailed. A failed SetBus or GetDataLines call is a host
+// failure.
+static void
+TestUhsSignalFailures(void)
+{
+    struct CardModel model;
+
+    // CMD11 with a CRC error, and CMD11 with an error bit.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.FaultAt = UHS_NUMBER_CMD11;
+    model.FaultStatus = OS_EDEVFAULT;
+    model.FaultTransport = SD_TRANSPORT_COMMAND_CRC;
+    __Setup(&model);
+    __ExpectSetupResult(SDCardSetupSignalFailed, OS_EDEVFAULT, "CMD11 VOLTAGE_SWITCH");
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.CardErrorAt = UHS_NUMBER_CMD11;
+    model.CardErrorBits = SD_R1_ERROR;
+    __Setup(&model);
+    __ExpectSetupResult(SDCardSetupSignalFailed, OS_EDEVFAULT, "CMD11 VOLTAGE_SWITCH");
+    assert(__CountCommands(2) == 0);
+
+    // DAT0 stays high after CMD11: the host never switches.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.LinesHighAfterSwitch = true;
+    __Setup(&model);
+    __ExpectSetupResult(SDCardSetupSignalFailed, OS_EPROTOCOL, "DAT0 low after CMD11");
+    assert(g_setBusCount == 2 && g_warningLogs == 1);
+    assert(g_card.Setup.Sequence.Failure == SDSequenceFailureCommand);
+
+    // DAT0 stays low at 1.8 V.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.LinesLowAt180 = true;
+    __Setup(&model);
+    __ExpectSetupResult(SDCardSetupSignalFailed, OS_EPROTOCOL, "DAT0 high at 1.8 V");
+    assert(g_setBusCount == 4 && g_warningLogs == 1 && __CountCommands(2) == 0);
+    assert(g_card.Signal == SDBusSignal180);
+
+    // A failure at 1.8 V before the four-line part, at CMD2.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.FaultAt = UHS_NUMBER_CMD2;
+    model.FaultStatus = OS_EDEVFAULT;
+    model.FaultTransport = SD_TRANSPORT_COMMAND_CRC;
+    __Setup(&model);
+    __ExpectSetupResult(SDCardSetupSignalFailed, OS_EDEVFAULT, "CMD2");
+
+    // SetBus fails at the switch and at the clock after it: host failures.
+    __ResetUhsHost();
+    g_setBusFailAt = 3;
+    g_setBusFailStatus = OS_ETIMEOUT;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    __ExpectSetupHostFailed(OS_ETIMEOUT, "host switch to 1.8 V");
+    __ResetUhsHost();
+    g_setBusFailAt = 4;
+    g_setBusFailStatus = OS_ETIMEOUT;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    __ExpectSetupHostFailed(OS_ETIMEOUT, "clock at 1.8 V");
+
+    // GetDataLines fails, or the host has none: host failures. The card
+    // layer names the cause in its own ERROR line before the runner's.
+    __ResetUhsHost();
+    g_dataLinesStatus = OS_EDEVFAULT;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    assert(g_errorLogs == 2 && strstr(g_firstError, "reading the data lines failed") != NULL);
+    g_errorLogs = 1;
+    __ExpectSetupHostFailed(OS_EDEVFAULT, "DAT0 low after CMD11");
+    __ResetUhsHost();
+    g_host.Operations = &g_operationsWithoutLines;
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    assert(g_errorLogs == 2 && strstr(g_firstError, "cannot read the data lines") != NULL);
+    g_errorLogs = 1;
+    __ExpectSetupHostFailed(OS_ENOTSUPPORTED, "DAT0 low after CMD11");
+    printf("SD UHS-I switch failures passed\n");
+}
+
+// The timing choice: fastest first, with blocked timings and cards that lack
+// some of them, down to SDR12, which is switched with CMD6 like the others.
+static void
+TestUhsChoice(void)
+{
+    SDCardSetupOptions_t options;
+    struct CardModel     model;
+
+    // SDR104 blocked: DDR50.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    memset(&options, 0, sizeof(options));
+    options.BlockedTimings = SD_HOST_TIMING_SD_SDR104;
+    __SetupWithOptions(&model, &options);
+    assert(__CountCommands(6) == 3 && g_events[g_eventCount - 1].Bus.ClockHz == 50000000U);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+    assert(model.AccessMode == 4 && model.TuningRequests == 0);
+
+    // A card with SDR25 alone above SDR12: check mode asks for SDR104, the
+    // card gets SDR25 at 50 MHz.
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8003U);
+    __Setup(&model);
+    __ExpectUntilScrAt180();
+    __ExpectWidthSwitch();
+    __ExpectUhsSwitch(3, 1, SDBusTimingSdSdr25);
+    __ExpectFinal(50000000U, SDBusWidth4, SDBusTimingSdSdr25);
+    __CheckEvents();
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr25, 41600000U);
+
+    // SDR25 blocked as well: SDR12 is the last choice, still with a CMD6
+    // switch, for function 0, at 25 MHz.
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8003U);
+    memset(&options, 0, sizeof(options));
+    options.BlockedTimings = SD_HOST_TIMING_SD_SDR25;
+    __SetupWithOptions(&model, &options);
+    __ExpectUntilScrAt180();
+    __ExpectWidthSwitch();
+    __ExpectUhsSwitch(3, 0, SDBusTimingSdSdr12);
+    __ExpectFinal(25000000U, SDBusWidth4, SDBusTimingSdSdr12);
+    __CheckEvents();
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr12, 23111111U);
+    assert(model.AccessMode == 0);
+
+    // SDR12 blocked too, with SDR104 left open so 1.8 V is still asked for:
+    // check mode finds nothing the card supports, and the card stays at
+    // default timing at 1.8 V without a switch. Opcode 6 counts ACMD6 and
+    // check mode.
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8003U);
+    options.BlockedTimings = SD_HOST_TIMING_SD_SDR25 | SD_HOST_TIMING_SD_SDR12 | SD_HOST_TIMING_SD_DDR50 |
+                             SD_HOST_TIMING_SD_SDR50;
+    __SetupWithOptions(&model, &options);
+    assert(__CountCommands(11) == 1 && __CountCommands(6) == 2);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingDefault, 23111111U);
+
+    // Check mode answers that the card would not select SDR104, although it
+    // lists it: the next timing it lists follows, DDR50.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.CheckSelection = 0xF;
+    __Setup(&model);
+    assert(model.AccessMode == 4);
+    assert(__CountCommands(6) == 3);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+
+    // A card that refuses ACMD6 at 1.8 V stays at default timing on one
+    // line, at 25 MHz, without CMD6.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.CardErrorAt = UHS_NUMBER_ACMD6;
+    model.CardErrorBits = SD_R1_ERROR;
+    __Setup(&model);
+    assert(__CountCommands(6) == 1);
+    assert(g_events[g_eventCount - 1].Bus.ClockHz == 25000000U);
+    __ExpectReadyAt180(SDBusWidth1, SDBusTimingDefault, 23111111U);
+
+    // Then a CMD13 that fails counts against the switch to 1.8 V.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.CardErrorAt = UHS_NUMBER_ACMD6;
+    model.CardErrorBits = SD_R1_ERROR;
+    model.FinalState = SD_STATE_STANDBY;
+    __Setup(&model);
+    __ExpectSetupResult(SDCardSetupSignalFailed, OS_EPROTOCOL, "CMD13");
+
+    // A data clock limit of the options caps SDR104.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    memset(&options, 0, sizeof(options));
+    options.DataClockLimitHz = 100000000U;
+    __SetupWithOptions(&model, &options);
+    assert(g_events[g_eventCount - 2].Kind == EventBus && g_events[g_eventCount - 2].Bus.ClockHz == 100000000U);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr104, 69333333U);
+    printf("SD UHS-I timing choice passed\n");
+}
+
+// Tuning runs only at the timings the host lists in TuningTimings, and its
+// failure fails the timing, except at DDR50.
+static void
+TestUhsTuning(void)
+{
+    struct CardModel model;
+
+    // A host that does not tune at SDR50 sends no CMD19 there.
+    __ResetPiHost();
+    g_host.Limits.TuningTimings = 0;
+    __ModelUhs(&model, 0x8007U);
+    __Setup(&model);
+    assert(__CountCommands(19) == 0);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr50, 69333333U);
+
+    // A host that tunes at DDR50 sends CMD19 there.
+    __ResetUhsHost();
+    g_host.Limits.TuningTimings |= SD_HOST_TIMING_SD_DDR50;
+    __ModelUhs(&model, 0x8017U);
+    __Setup(&model);
+    assert(__CountCommands(19) == 1);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+
+    // Failed tuning at SDR104 and at SDR50 fails that timing.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.TuningStatus = OS_EDEVFAULT;
+    __Setup(&model);
+    g_expectedFailedTiming = SDBusTimingSdSdr104;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EDEVFAULT, "CMD19 SEND_TUNING_BLOCK");
+    __ResetPiHost();
+    __ModelUhs(&model, 0x8007U);
+    model.TuningStatus = OS_ETIMEOUT;
+    __Setup(&model);
+    g_expectedFailedTiming = SDBusTimingSdSdr50;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_ETIMEOUT, "CMD19 SEND_TUNING_BLOCK");
+
+    // Failed tuning at DDR50 is a WARNING, and the card is ready.
+    __ResetUhsHost();
+    g_host.Limits.TuningTimings |= SD_HOST_TIMING_SD_DDR50;
+    __ModelUhs(&model, 0x8017U);
+    model.TuningStatus = OS_EDEVFAULT;
+    __Setup(&model);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+    assert(g_warningLogs == 1 && model.TuningRequests == 1);
+    printf("SD UHS-I tuning passed\n");
+}
+
+// A failure in the timing part at 1.8 V names the timing that was asked
+// for, or the one chosen after check mode.
+static void
+TestUhsTimingFailures(void)
+{
+    struct CardModel model;
+
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.FaultAt = UHS_NUMBER_CHECK;
+    model.FaultStatus = OS_EDEVFAULT;
+    model.FaultTransport = SD_TRANSPORT_DATA_CRC;
+    __Setup(&model);
+    g_expectedFailedTiming = SDBusTimingSdSdr104;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EDEVFAULT, "CMD6 SWITCH_FUNC check");
+
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8017U);
+    model.FaultAt = UHS_NUMBER_SWITCH;
+    model.FaultStatus = OS_EDEVFAULT;
+    model.FaultTransport = SD_TRANSPORT_DATA_CRC;
+    __Setup(&model);
+    g_expectedFailedTiming = SDBusTimingSdDdr50;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EDEVFAULT, "CMD6 SWITCH_FUNC switch");
+
+    // Switch mode reports another function than DDR50.
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8017U);
+    model.SwitchSelection = 2;
+    __Setup(&model);
+    g_expectedFailedTiming = SDBusTimingSdDdr50;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EPROTOCOL, "CMD6 SWITCH_FUNC switch");
+
+    // Switch mode reports the error value: default timing at 1.8 V.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.SwitchSelection = 0xF;
+    __Setup(&model);
+    __ExpectReadyAt180(SDBusWidth4, SDBusTimingDefault, 23111111U);
+    assert(g_warningLogs == 1);
+
+    // CMD13 fails at SDR104.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.FinalState = SD_STATE_STANDBY;
+    __Setup(&model);
+    g_expectedFailedTiming = SDBusTimingSdSdr104;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EPROTOCOL, "CMD13");
+
+    // A card with SDR12 alone switches to it with CMD6, so a failing CMD13
+    // then counts against SDR12.
+    __ResetUhsHost();
+    __ModelUhs(&model, 0x8001U);
+    model.FinalState = SD_STATE_STANDBY;
+    __Setup(&model);
+    assert(__CountCommands(6) == 3 && model.AccessMode == 0);
+    g_expectedFailedTiming = SDBusTimingSdSdr12;
+    __ExpectSetupResult(SDCardSetupTimingFailed, OS_EPROTOCOL, "CMD13");
+    printf("SD UHS-I timing failures passed\n");
+}
+
 static void
 TestSetupFeatureCancel(void)
 {
@@ -3246,6 +4065,13 @@ main(void)
     TestSetupFeatureLimits();
     TestSetupSignal();
     TestSetupFeatureCancel();
+    TestUhsConstants();
+    TestUhsOrder();
+    TestUhsNotAsked();
+    TestUhsSignalFailures();
+    TestUhsChoice();
+    TestUhsTuning();
+    TestUhsTimingFailures();
     printf("SD card tests passed\n");
     return 0;
 }

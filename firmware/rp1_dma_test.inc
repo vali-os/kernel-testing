@@ -84,16 +84,18 @@ __Rp1DmaAcceptance(
     CHECK(usb0 != NULL && usb1 != NULL);
     CHECK(__FixtureRp1Dma(host, usb0->Firmware.NodeOffset, &result) == OS_EOK);
     CHECK(__FixtureRp1Dma(host, usb1->Firmware.NodeOffset, &other) == OS_EOK);
-    CHECK(result.Count == 2 && other.Count == 2);
-    for (i = 0; i < 2; i++) {
-        CHECK(result.Ranges[i].DeviceBase == (i ? 0x1000000000ULL : 0));
+    // The tree maps RAM twice, at RP1 0x10_0000_0000 and at RP1 0. Only the
+    // first window in tree order is kept, as in Linux. On a Compute Module 5
+    // the low alias did not reach RAM.
+    CHECK(result.Count == 1 && other.Count == 1);
+    for (i = 0; i < 1; i++) {
+        CHECK(result.Ranges[i].DeviceBase == 0x1000000000ULL);
         CHECK(result.Ranges[i].PhysicalBase == 0 && result.Ranges[i].Length == 0x1000000000ULL);
         CHECK(other.Ranges[i].DeviceBase == result.Ranges[i].DeviceBase);
         CHECK(other.Ranges[i].PhysicalBase == result.Ranges[i].PhysicalBase);
         CHECK(other.Ranges[i].Length == result.Ranges[i].Length);
     }
-    CHECK(result.Ranges[0].DeviceBase + 0x200000 == 0x200000);
-    CHECK(result.Ranges[1].DeviceBase + 0x200000 == 0x1000200000ULL);
+    CHECK(result.Ranges[0].DeviceBase + 0x200000 == 0x1000200000ULL);
     CHECK(FdtContainsRange(result.Ranges[0].PhysicalBase, result.Ranges[0].Length,
         0xfffffffffULL, 1));
     CHECK(!FdtContainsRange(result.Ranges[0].PhysicalBase, result.Ranges[0].Length,
@@ -157,8 +159,16 @@ __Rp1DmaAcceptance(
     __Word(property + 12, 0x12);
     __Word(property + 56 + 12, 0x12);
     CHECK(__FixtureRp1Dma(&changed, usb0->Firmware.NodeOffset, &other) == OS_EOK);
-    CHECK(other.Count == 2 && other.Ranges[0].DeviceBase == 0);
-    CHECK(other.Ranges[1].DeviceBase == 0x1000000000ULL);
+    CHECK(other.Count == 1 && other.Ranges[0].DeviceBase == 0x1000000000ULL);
+    memcpy(property - 12, saved, sizeof(saved));
+
+    // With the low alias first in the tree, it is the one kept. Each window
+    // is seven cells: RP1 address (2), PCI address (3) and size (2). Swap the
+    // upper RP1 address cells of the first and third windows.
+    __Word(property, 0x00);
+    __Word(property + 56, 0x10);
+    CHECK(__FixtureRp1Dma(host, usb0->Firmware.NodeOffset, &other) == OS_EOK);
+    CHECK(other.Count == 1 && other.Ranges[0].DeviceBase == 0);
     memcpy(property - 12, saved, sizeof(saved));
 
     // Clip a RAM window to two pages. The peer aperture remains excluded even
@@ -168,7 +178,7 @@ __Rp1DmaAcceptance(
     changed.DmaWindows[1].PhysicalBase = 0x700000;
     changed.DmaWindows[1].Length = 0x2000;
     CHECK(__FixtureRp1Dma(&changed, usb0->Firmware.NodeOffset, &other) == OS_EOK);
-    CHECK(other.Count == 2 && other.Ranges[0].DeviceBase == 0x200000);
+    CHECK(other.Count == 1 && other.Ranges[0].DeviceBase == 0x1000200000ULL);
     CHECK(other.Ranges[0].PhysicalBase == 0x700000 && other.Ranges[0].Length == 0x2000);
 
     __Word(property, 0);
@@ -227,7 +237,7 @@ __Rp1DmaAcceptance(
     CHECK(__FixtureRp1Dma(host, usb0->Firmware.NodeOffset, &result) == OS_EOK);
     CHECK(g_bcmWrites == writes && g_publicationCount == publications && g_bindingCount == bindings);
     puts("RP1 shared traversal: host identity, disabled children, validation before callbacks and independent resource checks passed");
-    puts("RP1 DMA: both USB paths, aliases, relocation, exclusion, unsupported paths and unchanged failure passed");
+    puts("RP1 DMA: both USB paths, first alias kept, relocation, exclusion, unsupported paths and unchanged failure passed");
 }
 
 static void

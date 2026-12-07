@@ -26,6 +26,9 @@
 #ifndef DMA_TEST_EXTERNAL_ENGINE
 static int g_failDmaReference = -1;
 static int g_dmaReferenceCalls;
+// Runs before each manager reference is taken, when a case sets it. A case
+// uses it to check which locks are held at that point.
+static void (*g_dmaReferenceHook)(void);
 
 static oserr_t
 __AcquireDmaReference(
@@ -34,6 +37,9 @@ __AcquireDmaReference(
     _Out_ void**          resourceOut)
 {
     g_dmaReferenceCalls++;
+    if (g_dmaReferenceHook != NULL) {
+        g_dmaReferenceHook();
+    }
     if (g_failDmaReference == 0) {
         return OS_EUNKNOWN;
     }

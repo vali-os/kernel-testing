@@ -201,7 +201,8 @@ def run_mutations(output):
         extra = ['-U__amd64__', '-D__aarch64__'] if macro == "ARM64_PCI_IRQ_SOURCE" else []
         if macro == "PCI_LEGACY_DMA_SOURCE":
             extra += ["-D__OSCONFIG_HAS_LEGACY_PCI"]
-        # The translated answer only exists with the SMMU option.
+        # The translated answer only exists with VALI_ARM64_SMMU, which the
+        # build sets for every generic AArch64 kernel with ACPI support.
         if macro == "ARM64_PCI_DMA_SOURCE":
             extra += ["-DVALI_ARM64_SMMU"]
         command = flags + extra + [f'-D{macro}="{mutant}"']

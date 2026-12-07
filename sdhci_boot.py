@@ -25,6 +25,20 @@ The card can be:
 - --blank-card: a zero filled card, as the identification runs used. filed
   finds no partition table on it.
 
+--uhs makes the host a version 3.00 host with UHS-I (sd-spec-version=3,
+uhs=1) whose capability register lists SDR50, SDR104 and DDR50, or the value
+of --capareg. The driver then lists both signaling voltages, and SD setup
+may switch the card to 1.8 V (CMD11) and to an SD UHS timing, with tuning
+(CMD19) where the host tunes. How much of the voltage switch and of tuning
+QEMU's models emulate is not known, so the result says what happened in
+"uhs": the driver's SD UHS-I line, whether the card was asked to switch and
+the lines switched, the CMD11 and CMD19 commands the host sent, every write
+of host control 2, the tuning lines, and the driver's warnings and errors
+before the card was ready. Those warnings are the fallbacks, such as a
+failed switch that the slot retries at 3.3 V. They fail the run unless
+--allow-fallback is given. --expect-signal, --expect-timing and
+--expect-clock-hz say what the run must end with.
+
 The runner reads the serial log for the driver's lines (host summary, card
 setup outcome, disk registration and the stat answer) and for filed's lines
 (registration, the /storage/<Serial> mount, partition parsing and the MFS
@@ -50,6 +64,19 @@ import time
 
 import sdhci_card
 
+# The card layer's names of the bus timings (SDCardTimingText in
+# modules/storage/sd/card.h) that an SD card or an eMMC device on this host
+# can end up at.
+TIMING_NAMES = ('default speed', 'high speed', 'UHS SDR12', 'UHS SDR25', 'UHS SDR50', 'UHS DDR50', 'UHS SDR104')
+TIMING_PATTERN = '|'.join(re.escape(name) for name in TIMING_NAMES)
+# The function of group 1 that CMD6 selects for each timing of an SD card.
+SWITCH_FUNCTIONS = {'high speed': 1, 'UHS SDR12': 0, 'UHS SDR25': 1, 'UHS SDR50': 2, 'UHS SDR104': 3,
+                    'UHS DDR50': 4}
+# QEMU's default sdhci-pci capability register (SDHC_CAPAB_REG_DEFAULT),
+# with SDR50, SDR104 and DDR50 added in bits 32 to 34, the high
+# capabilities word of a version 3.00 host.
+UHS_CAPAREG = 0x057834b4 | (0x7 << 32)
+
 # QEMU's SD card model switches from a standard capacity card (CSD version 1,
 # byte addressing) to a high capacity card (CSD version 2, sector addressing)
 # above 2 GiB. It also requires a power-of-two image size.
@@ -73,14 +100,28 @@ HOST_READY = re.compile(
 # An eMMC device gets the same line with another start, from the MMC setup.
 CARD_READY = re.compile(
     r'(?:SD: card|MMC: device) ready, manufacturer 0x([0-9a-fA-F]+), product "([^"]*)", (\d+) MiB, '
-    r'(sector|byte) addressing, (\d+) data lines?, (default speed|high speed), (\d+) Hz')
+    rf'(sector|byte) addressing, (\d+) data lines?, ({TIMING_PATTERN}), (\d+) Hz')
 MMC_READY = re.compile(r'MMC: device ready, ')
 # The slot's line with the bus the card runs on after setup.
 SLOT_BUS = re.compile(
-    r'SD slot (\d+): card ready, (\d+) data lines?, (default speed|high speed), (\d+) Hz(?:, read-only)?')
+    rf'SD slot (\d+): card ready, (\d+) data lines?, ({TIMING_PATTERN}), (\d+) Hz(?:, read-only)?')
 NO_CARD = re.compile(r'SD slot (\d+): card detect line reports no card')
 SETUP_FAILED = re.compile(r'(?:SD|MMC) setup: step \S+ failed|'
                           r'SD slot (\d+): (?:card|MMC) setup (?:failed|could not start)')
+# With --uhs a failed setup is often followed by another one: the slot
+# leaves out the switch to 1.8 V or the timing that failed. These lines say
+# that the slot gave up.
+FINAL_SETUP_FAILED = re.compile(r'SD slot \d+: (?:card setup failed \d+ times in a row|'
+                                r'(?:card|MMC) setup could not start|the card in the slot is no SD card)')
+# The SD UHS-I lines: the engine's limits line (capabilities.c), the card
+# layer's request to switch (sd_setup.c), the engine's voltage switch
+# (bus.c) and a tuning that found its sampling point (tuning.c).
+UHS_LIMITS = re.compile(r'SDHCI \d+: (?:SD UHS-I available at [^\n]*|no SD UHS-I, [^\n]*)')
+UHS_SWITCH_ASKED = 'SD: the card accepts 1.8 V signaling, switching'
+UHS_LINES_SWITCHED = re.compile(r'SDHCI \d+: lines switched to 1\.8 V')
+TUNED = re.compile(r'SDHCI \d+: tuned after \d+ tuning blocks|SD: the host has tuned its sampling point for [^\n]*')
+# QEMU's sdhci_access trace event for a 16-bit write of host control 2.
+HOST_CONTROL2_WRITE = re.compile(r'wr16: addr\[0x003e\] <- 0x([0-9a-fA-F]+)')
 # The disk: the adapter's identity line, the slot's register request, filed's
 # answer as the adapter reports it, and the stat answer the driver sent. The
 # slot's line also carries the media generation and the bus the card runs on.
@@ -133,6 +174,40 @@ def decode_capabilities(low, high):
         'system_bus_64bit': bool(low & (1 << 28)),
         'slot_type': slot_types[(low >> 30) & 0x3],
         'capabilities1': f'0x{high:08x}',
+        'sdr50': bool(high & (1 << 0)),
+        'sdr104': bool(high & (1 << 1)),
+        'ddr50': bool(high & (1 << 2)),
+        'sdr50_tuning': bool(high & (1 << 13)),
+    }
+
+
+def uhs_evidence(text, trace, card_line):
+    """What the serial log and QEMU's trace show about SD UHS-I.
+
+    The signaling voltage comes from the last write of host control 2 in
+    the trace: bit 3 is the 1.8 V signaling enable. Every driver warning or
+    error before the card ready line is a setup problem, such as a switch
+    to 1.8 V or a tuning that failed and a setup that went on without it.
+    """
+    commands, _ = data_commands(trace)
+    control2 = [int(value, 16) for value in HOST_CONTROL2_WRITE.findall(trace)]
+    if control2:
+        signal = '1.8 V' if control2[-1] & 0x8 else '3.3 V'
+    else:
+        signal = 'unknown'
+    ready_at = card_line.start() if card_line else len(text)
+    setup_problems = [line for line in text[:ready_at].splitlines()
+                      if DRIVER_PROBLEM.search(line) and not LATE_INTERRUPT.search(line)]
+    return {
+        'limits': UHS_LIMITS.findall(text),
+        'switch_asked': text.count(UHS_SWITCH_ASKED),
+        'lines_switched': len(UHS_LINES_SWITCHED.findall(text)),
+        'cmd11_sent': sum(1 for command in commands if command['cmd'] == 11),
+        'cmd19_sent': sum(1 for command in commands if command['cmd'] == 19),
+        'tuned': TUNED.findall(text),
+        'host_control2_writes': [f'0x{value:04x}' for value in control2],
+        'signal': signal,
+        'setup_problems': setup_problems,
     }
 
 
@@ -307,10 +382,21 @@ def main():
     # of two), so high speed with its 50 MHz limit runs at 26 MHz.
     parser.add_argument('--expect-width', type=int, choices=[1, 4], default=4,
                         help='Data lines the card must use after setup')
-    parser.add_argument('--expect-timing', choices=['default speed', 'high speed'], default='high speed',
+    parser.add_argument('--expect-timing', choices=TIMING_NAMES, default='high speed',
                         help='Bus timing the card must use after setup')
     parser.add_argument('--expect-clock-hz', type=int, default=26000000,
                         help='Card clock the host must have selected after setup')
+    parser.add_argument('--uhs', action='store_true',
+                        help='Make the host a version 3.00 host with UHS-I, so SD setup may switch the card to 1.8 V '
+                        'and an SD UHS timing. The result lists what was negotiated in "uhs"')
+    parser.add_argument('--capareg', type=lambda value: int(value, 0),
+                        help=f'Capability register of the host with --uhs, both words. Defaults to 0x{UHS_CAPAREG:x}: '
+                        'QEMU\'s default with SDR50, SDR104 and DDR50')
+    parser.add_argument('--expect-signal', choices=['3.3 V', '1.8 V'], default='1.8 V',
+                        help='With --uhs, the signaling voltage the lines must end at')
+    parser.add_argument('--allow-fallback', action='store_true',
+                        help='With --uhs, accept driver warnings and errors before the card is ready, such as a '
+                        'failed switch to 1.8 V that the slot retried at 3.3 V. They are still listed')
     args = parser.parse_args()
     size = args.card_size_mib
     if size <= 0 or size & (size - 1):
@@ -321,6 +407,8 @@ def main():
         parser.error('--reuse-card needs --data-card')
     if args.emmc and args.empty_slot:
         parser.error('--emmc needs a card image')
+    if args.capareg is not None and not args.uhs:
+        parser.error('--capareg needs --uhs')
     formatted = not args.empty_slot and not args.blank_card
     label = 'vali-data' if args.data_card else ('sd-test' if formatted else None)
 
@@ -372,9 +460,14 @@ def main():
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
     if args.arch == 'arm64':
         command += ['-cpu', 'cortex-a57']
+    host = 'sdhci-pci,id=sdhci'
+    capareg = None
+    if args.uhs:
+        capareg = UHS_CAPAREG if args.capareg is None else args.capareg
+        host += f',sd-spec-version=3,uhs=1,capareg=0x{capareg:x}'
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={disk.as_posix()}',
                 '-device', 'virtio-blk-pci,drive=storage,bootindex=1',
-                '-device', 'sdhci-pci,id=sdhci']
+                '-device', host]
     if not args.empty_slot:
         # QEMU's eMMC device sits on the same bus as its SD card model. Without
         # boot and RPMB partitions the whole image is the user area.
@@ -419,7 +512,10 @@ def main():
         def outcome_reached(text):
             # Identification ends the empty and blank runs. A formatted card
             # waits for the MFS mount, and the data card also for served.
-            if NO_CARD.search(text) or SETUP_FAILED.search(text):
+            # With --uhs only a setup the slot gives up on ends the run, so
+            # a fallback can still reach a ready card.
+            failed = FINAL_SETUP_FAILED if args.uhs else SETUP_FAILED
+            if NO_CARD.search(text) or failed.search(text):
                 return True
             if not CARD_READY.search(text):
                 return False
@@ -482,6 +578,16 @@ def main():
     host = HOST_READY.search(text)
     card_line = CARD_READY.search(text)
     slot_bus = SLOT_BUS.search(text)
+    uhs = None
+    # With --uhs the problems before the card ready line are listed in
+    # uhs['setup_problems'] instead (see uhs_evidence).
+    problems_from = 0
+    if args.uhs:
+        uhs = uhs_evidence(text, trace, card_line)
+        uhs['capareg'] = f'0x{capareg:x}'
+        problems_from = card_line.start() if card_line else len(text)
+    problems = [line for line in text[problems_from:].splitlines()
+                if DRIVER_PROBLEM.search(line) and not LATE_INTERRUPT.search(line)]
     result = {
         'arch': args.arch,
         'slot': 'empty' if args.empty_slot else
@@ -489,8 +595,7 @@ def main():
         'system_partitions': system_partitions,
         'observed_seconds': observed,
         'failures': failures,
-        'driver_problems': [line for line in text.splitlines()
-                            if DRIVER_PROBLEM.search(line) and not LATE_INTERRUPT.search(line)],
+        'driver_problems': problems,
         'late_interrupts': [line for line in text.splitlines() if LATE_INTERRUPT.search(line)],
         'services': [name for name in ('process', 'file', 'device', 'net', 'usb', 'serve')
                      if f'path=/service/{name})' in text],
@@ -505,6 +610,8 @@ def main():
         'disk': disk_evidence(text, label),
         'trace': summarize_trace(trace),
     }
+    if uhs is not None:
+        result['uhs'] = uhs
     if registers and host:
         result['host'] = {
             'version_register': f'0x{registers.group(2)}',
@@ -556,6 +663,12 @@ def main():
         if card_line is not None:
             result['negotiated'] = {'data_lines': int(card_line.group(5)), 'timing': card_line.group(6),
                                     'clock_hz': int(card_line.group(7))}
+            if uhs is not None:
+                result['negotiated']['signal'] = uhs['signal']
+        if uhs is not None:
+            result['expected']['bus']['signal'] = args.expect_signal
+            checks['negotiated_signal'] = uhs['signal'] == args.expect_signal
+            checks['uhs_setup_clean'] = args.allow_fallback or not uhs['setup_problems']
         checks['negotiated_bus'] = (
             card_line is not None and slot_bus is not None
             and (int(card_line.group(5)), card_line.group(6), int(card_line.group(7))) == expected_bus
@@ -576,6 +689,11 @@ def main():
                 wanted += ['ACMD6 arg 0x2', 'ACMD13 arg 0x0']
             if args.expect_timing == 'high speed':
                 wanted += ['CMD6 arg 0xfffff1', 'CMD6 arg 0x80fffff1']
+            elif args.expect_timing != 'default speed':
+                # Check mode asks for the fastest timing the host allows,
+                # which the card may not have, so only the switch mode
+                # argument is certain.
+                wanted += [f'CMD6 arg 0x{0x80fffff0 | SWITCH_FUNCTIONS[args.expect_timing]:x}']
         checks['switch_commands_seen'] = all(command in result['trace']['feature_commands'] for command in wanted)
         disk_lines = result['disk']
         stat = disk_lines['stat']

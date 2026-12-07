@@ -74,11 +74,11 @@ MUTATIONS = (
      "    { \"brcm,bcm2712-sdhci\", &g_sdhciBcm2712Variant }",
      "    { \"brcm,bcm2712-sdhci\", &g_sdhciBcm2712Variant },\n    { \"brcm,sdhci-brcmstb\", &g_sdhciBcm2712Variant }"),
     ("always-on vmmc fails power off", PLATFORM,
-     "    if (status == OS_ENOTSUPPORTED) {",
-     "    if (false) {"),
+     "    if (status == OS_ENOTSUPPORTED) {\n        // An always-on supply",
+     "    if (false) {\n        // An always-on supply"),
     ("every power off error read as an always-on vmmc", PLATFORM,
-     "    if (status == OS_ENOTSUPPORTED) {",
-     "    if (status != OS_EOK) {"),
+     "    if (status == OS_ENOTSUPPORTED) {\n        // An always-on supply",
+     "    if (status != OS_EOK) {\n        // An always-on supply"),
     ("host register position ignored", PLATFORM,
      "    uint32_t         index = platform->HostRegister;",
      "    uint32_t         index = 0;"),
@@ -139,8 +139,79 @@ MUTATIONS = (
      "        valuesOut->Flags |= SDHCI_BOARD_MMC_HS400_ES;\n",
      ""),
     ("HS400 with enhanced strobe answer missing from the SD config line", PLATFORM,
-     "        __BoardAllowsHs400Es(configuration) ? \"yes\" : \"no\");",
-     "        \"no\");"),
+     "        __BoardAllowsHs400Es(configuration) ? \"yes\" : \"no\",",
+     "        \"no\","),
+    ("1.8 V answer missing from the SD config line", PLATFORM,
+     "        (configuration->Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0 ? \"yes\" : \"no\"",
+     "        \"yes\""),
+    ("signal switch not passed on in the board values", PLATFORM,
+     "        valuesOut->Flags |= SDHCI_BOARD_SIGNAL_SWITCH;\n",
+     ""),
+    ("signal switch passed on without the probe", PLATFORM,
+     "    if (platform->CanSwitchTo1V8) {\n        valuesOut->Flags |= SDHCI_BOARD_SIGNAL_SWITCH;",
+     "    if (platform->Signal == SDHCIPlatformSignal3V3) {\n        valuesOut->Flags |= SDHCI_BOARD_SIGNAL_SWITCH;"),
+    ("1.8 V never probed", PLATFORM,
+     "            status = __FindSignalSwitch(platform);",
+     "            status = OS_EOK;"),
+    ("no-1-8-v ignored for the 1.8 V probe", PLATFORM,
+     "        if ((platform->Configuration.Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0) {",
+     "        if (true) {"),
+    ("supply without 1.8 V fails setup", PLATFORM,
+     "    if (status == OS_ENOTSUPPORTED) {\n        NOTICE(\"SDHCI %u: %s cannot give 1.8 V",
+     "    if (false) {\n        NOTICE(\"SDHCI %u: %s cannot give 1.8 V"),
+    ("1.8 V probe error ignored", PLATFORM,
+     "    if (status != OS_EOK) {\n"
+     "        ERROR(\"SDHCI %u: selecting %u uV on %s failed: %u\", platform->Device->Id,\n"
+     "            SDHCI_PLATFORM_SIGNAL_1V8_UV,",
+     "    if (false) {\n"
+     "        ERROR(\"SDHCI %u: selecting %u uV on %s failed: %u\", platform->Device->Id,\n"
+     "            SDHCI_PLATFORM_SIGNAL_1V8_UV,"),
+    ("vqmmc left at 1.8 V after the probe", PLATFORM,
+     "    status = __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_3V3_UV);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    NOTICE(",
+     "    NOTICE("),
+    ("failed return to 3.3 V ignored", PLATFORM,
+     "    status = __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_3V3_UV);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    NOTICE(",
+     "    (void)__SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_3V3_UV);\n"
+     "    NOTICE("),
+    ("switch hook not installed", PLATFORM,
+     "    .SwitchSignalTo180 = __SwitchSignalTo180,",
+     "    .SwitchSignalTo180 = NULL,"),
+    ("switch hook asks for 3.3 V", PLATFORM,
+     "    return __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_1V8_UV);",
+     "    return __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_3V3_UV);"),
+    ("switch hook runs on a slot that cannot switch", PLATFORM,
+     "    if (!platform->CanSwitchTo1V8) {",
+     "    if (false) {"),
+    ("3.3 V not selected again at power on", PLATFORM,
+     "        case SDHCIPlatformSignal3V3:\n"
+     "            status = __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_3V3_UV);",
+     "        case SDHCIPlatformSignal3V3:\n"
+     "            status = OS_EOK;"),
+    ("board values asked for before the signaling voltage", CONTROLLER,
+     "    status = SDHCICapabilitiesSelectSignal(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = SDHCICapabilitiesApplyBoardValues(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n",
+     "    status = SDHCICapabilitiesApplyBoardValues(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = SDHCICapabilitiesSelectSignal(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"),
     ("reg length not checked against the stride", PLATFORM,
      "    if (stride == 0 || regLength == 0 || regLength % stride) {",
      "    if (stride == 0) {"),

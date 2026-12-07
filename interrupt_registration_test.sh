@@ -16,5 +16,13 @@ done
 "${CC:-clang}" "${flags[@]}" "$root/testing/interrupt_registration_test.c" \
     -o "$temporary/interrupt-registration"
 ASAN_OPTIONS="${ASAN_OPTIONS:-}:detect_leaks=0" "$temporary/interrupt-registration"
+# A 2048-entry table, where indices 256 and up need leaf allocations.
+"${CC:-clang}" "${flags[@]}" -DINTERRUPT_TEST_TABLE_SIZE=2048 "$root/testing/interrupt_registration_test.c" \
+    -o "$temporary/interrupt-registration-2048"
+ASAN_OPTIONS="${ASAN_OPTIONS:-}:detect_leaks=0" "$temporary/interrupt-registration-2048"
+# The generic AArch64 table since the index became the GIC ID: 40 leaves.
+"${CC:-clang}" "${flags[@]}" -DINTERRUPT_TEST_TABLE_SIZE=10240 "$root/testing/interrupt_registration_test.c" \
+    -o "$temporary/interrupt-registration-10240"
+ASAN_OPTIONS="${ASAN_OPTIONS:-}:detect_leaks=0" "$temporary/interrupt-registration-10240"
 "${CC:-clang}" "${flags[@]}" "$root/testing/deviceio_mapping_test.c" -o "$temporary/deviceio-mapping"
 "$temporary/deviceio-mapping"

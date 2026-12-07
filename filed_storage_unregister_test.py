@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-storage-unregister-') as dir
             ('    ELEMENT_INIT(&storage->ListHeader, 0, storage);',
              '    ELEMENT_INIT(&storage->ListHeader, 0, 0);',
              'disk list value not set to the storage'),
-            ('    VFSStorageDelete(storage);\n}', '    free(storage);\n}',
+            ('    VFSStorageDelete(storage);\n    return oserr;\n}', '    free(storage);\n    return oserr;\n}',
              'storage freed without destroying its filesystems'),
         ):
             assert text.count(before) == 1, before

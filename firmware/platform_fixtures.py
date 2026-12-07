@@ -378,6 +378,37 @@ def fixture(console, bad_reg=False):
     t.prop('pinctrl-0', cells(101))
     t.prop('phys', cells(100, 44))
     t.end()
+    # Device reset (OSIOCTLREQUEST_DEVICE_RESET): an owner of power domains,
+    # clocks and resets, and a bus that names a reset of its own. reset-device
+    # holds a power domain, a clock and three resets of its own node, and has
+    # an interrupt line. reset-sibling names only a clock, so its one reset
+    # comes from the bus and is not its own.
+    t.begin('reset-owner')
+    t.prop('compatible', string('test,reset-owner'))
+    t.prop('phandle', cells(150))
+    for prop in ['#clock-cells', '#reset-cells', '#power-domain-cells']:
+        t.prop(prop, cells(1))
+    t.end()
+    t.begin('reset-bus')
+    t.prop('compatible', string('simple-bus'))
+    t.prop('#address-cells', cells(1))
+    t.prop('#size-cells', cells(1))
+    t.prop('ranges', b'')
+    t.prop('dma-ranges', b'')
+    t.prop('interrupt-parent', cells(1))
+    t.prop('resets', cells(150, 9))
+    t.begin('reset-device')
+    t.prop('compatible', string('test,reset-device'))
+    t.prop('power-domains', cells(150, 1))
+    t.prop('clocks', cells(150, 2))
+    t.prop('resets', cells(150, 3, 150, 4, 150, 5))
+    t.prop('interrupts', cells(0, 43, 4))
+    t.end()
+    t.begin('reset-sibling')
+    t.prop('compatible', string('test,reset-sibling'))
+    t.prop('clocks', cells(150, 2))
+    t.end()
+    t.end()
     controllers(t)
     supplies(t)
     firmware_nodes(t)

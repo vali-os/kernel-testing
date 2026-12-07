@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Host test of PciFindExtendedCapability, the bridge and ACS rules of
-# PciDeviceCheckIsolation and PciDeviceEnableAcs in services/deviced/bus/pci.
+# PciDeviceCheckIsolation (with its table of Root Ports that isolate without
+# an ACS capability) and PciDeviceEnableAcs in services/deviced/bus/pci.
 # With --mutation-check, each listed mutation must fail a test assertion.
 set -euo pipefail
 
@@ -88,11 +89,11 @@ mutations = [
      "status = OS_EOK;"),
     # ACS rule
     ("function-never-checked", "isolation",
-     "    if (multifunction) {\n        status = __PciCheckAcs(device, device, \"function\");",
-     "    if (0) {\n        status = __PciCheckAcs(device, device, \"function\");"),
+     "    if (multifunction) {\n        // A function that is not a bridge",
+     "    if (0) {\n        // A function that is not a bridge"),
     ("function-always-checked", "isolation",
-     "    if (multifunction) {\n        status = __PciCheckAcs(device, device, \"function\");",
-     "    if (1) {\n        status = __PciCheckAcs(device, device, \"function\");"),
+     "    if (multifunction) {\n        // A function that is not a bridge",
+     "    if (1) {\n        // A function that is not a bridge"),
     ("upstream-never-checked", "isolation",
      "if (!__PciIsMultifunction(bridge, headerType)) {\n                continue;",
      "if (1) {\n                continue;"),
@@ -106,7 +107,7 @@ mutations = [
      "return device->Function != 0 || (headerType & PCI_HEADER_TYPE_MULTIFUNCTION) != 0;",
      "return device->Function != 0;"),
     ("path-not-checked", "isolation",
-     "        status = __PciCheckAcs(device, bridge, __PciPortTypeName(type));\n"
+     "        status = __PciCheckAcs(device, bridge, type, __PciPortTypeName(type));\n"
      "        if (status != OS_EOK) {\n            return status;\n        }\n",
      ""),
     ("unreported-bits-required", "isolation",
@@ -130,6 +131,46 @@ mutations = [
     ("no-extended-space-multifunction", "isolation",
      "if (multifunction || device->Parent != host->RootDevice) {",
      "if (device->Parent != host->RootDevice) {"),
+    # Table of Root Ports that isolate without an ACS capability
+    ("table-skipped", "isolation",
+     "knownPort = __PciFindAcsRootPort(target, type);",
+     "knownPort = NULL;"),
+    ("table-vendor-ignored", "isolation",
+     "if (g_pciAcsRootPorts[i].VendorId == vendorId && g_pciAcsRootPorts[i].DeviceId == deviceId) {",
+     "if (g_pciAcsRootPorts[i].DeviceId == deviceId) {"),
+    ("table-device-ignored", "isolation",
+     "if (g_pciAcsRootPorts[i].VendorId == vendorId && g_pciAcsRootPorts[i].DeviceId == deviceId) {",
+     "if (g_pciAcsRootPorts[i].VendorId == vendorId) {"),
+    ("table-any-port-type", "isolation",
+     "    if (type != PCI_EXPRESS_TYPE_ROOT_PORT) {\n        return NULL;",
+     "    if (0) {\n        return NULL;"),
+    ("table-function-as-root-port", "isolation",
+     "status = __PciCheckAcs(device, device, type, \"function\");",
+     "status = __PciCheckAcs(device, device, PCI_EXPRESS_TYPE_ROOT_PORT, \"function\");"),
+    ("table-entry-bits", "isolation",
+     "0x0120, PCI_ACS_ISOLATION_BITS,",
+     "0x0120, PCI_ACS_ISOLATION_BITS & ~PCI_ACS_UPSTREAM_FORWARDING,"),
+    ("table-entry-0400-removed", "isolation",
+     "    { __PCI_VENDOR_ID_QUALCOMM, 0x0400, PCI_ACS_ISOLATION_BITS, \"Qualcomm QDF2xxx Root Port\" },\n",
+     ""),
+    ("table-entry-0401-removed", "isolation",
+     "    { __PCI_VENDOR_ID_QUALCOMM, 0x0401, PCI_ACS_ISOLATION_BITS, \"Qualcomm QDF2xxx Root Port\" },\n",
+     ""),
+    ("table-entry-0115-removed", "isolation",
+     "    { __PCI_VENDOR_ID_QUALCOMM, 0x0115, PCI_ACS_ISOLATION_BITS, \"Qualcomm SA8775P Root Port\" },\n",
+     ""),
+    ("table-entry-0111-removed", "isolation",
+     "    { __PCI_VENDOR_ID_QUALCOMM, 0x0111, PCI_ACS_ISOLATION_BITS, \"Qualcomm Hamoa Root Port\" },\n",
+     ""),
+    ("table-entry-0120-removed", "isolation",
+     ",\n    { __PCI_VENDOR_ID_QUALCOMM, 0x0120, PCI_ACS_ISOLATION_BITS, \"Qualcomm Glymur Root Port\" }\n",
+     "\n"),
+    ("table-failed-read-matches", "isolation",
+     "            vendorId, deviceId);\n        return NULL;",
+     "            vendorId, deviceId);\n        return &g_pciAcsRootPorts[SIZEOF_ARRAY(g_pciAcsRootPorts) - 1];"),
+    ("table-debug-line-missing", "isolation",
+     "DEBUG(\"PciDeviceCheckIsolation",
+     "TRACE(\"PciDeviceCheckIsolation"),
     # ACS enabling
     ("enable-unreported-bits", "isolation",
      "wanted = capabilities & PCI_ACS_ISOLATION_BITS;",

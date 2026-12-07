@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host tests for PciFindExtendedCapability, the bridge and ACS rules in
- * PciDeviceCheckIsolation, and PciDeviceEnableAcs. Each function of the model
+ * PciDeviceCheckIsolation with its table of Root Ports that isolate without
+ * an ACS capability, and PciDeviceEnableAcs. Each function of the model
  * has its own 4096-byte configuration space. The PciDevice_t tree is built by
  * hand, the way the bus scan would build it.
  */
@@ -32,6 +33,8 @@
 
 static unsigned int g_warnings;
 static char         g_lastWarning[512];
+static unsigned int g_debugLines;
+static char         g_lastDebug[512];
 
 void
 OSSysLogWrite(
@@ -41,6 +44,13 @@ OSSysLogWrite(
 {
     va_list arguments;
 
+    if (level == OSSYSLOGLEVEL_DEBUG) {
+        va_start(arguments, format);
+        vsnprintf(g_lastDebug, sizeof(g_lastDebug), format, arguments);
+        va_end(arguments);
+        g_debugLines++;
+        return;
+    }
     if (level != OSSYSLOGLEVEL_WARNING) {
         return;
     }
@@ -81,6 +91,9 @@ struct __TestFunction {
     unsigned int Slot;
     unsigned int Function;
     int          IgnoreAcsWrites;
+    // Reads that cover the device ID register return all ones, while the
+    // rest of configuration space still answers.
+    int          DeviceIdReadFails;
     uint8_t      Config[PCI_EXPRESS_CONFIG_SPACE_SIZE];
 };
 
@@ -168,7 +181,8 @@ __ModelRead(
     CHECK(reg + width <= PCI_EXPRESS_CONFIG_SPACE_SIZE && (reg & (width - 1)) == 0);
 
     node = __FindFunction(bus, slot, function);
-    if (node == NULL) {
+    if (node == NULL ||
+        (node->DeviceIdReadFails && reg <= PCI_DEVICE_ID_OFFSET && PCI_DEVICE_ID_OFFSET < reg + width)) {
         return width == 1 ? 0xFFU : width == 2 ? 0xFFFFU : 0xFFFFFFFFU;
     }
     if (width == 1) {
@@ -245,6 +259,8 @@ __ResetCounters(void)
     g_lastAcsWrite = 0;
     g_warnings = 0;
     g_lastWarning[0] = '\0';
+    g_debugLines = 0;
+    g_lastDebug[0] = '\0';
 }
 
 static struct __TestFunction*
@@ -406,6 +422,50 @@ __ExpectAccepted(
     __ResetCounters();
     CHECK(PciDeviceCheckIsolation(device) == OS_EOK);
     CHECK(g_warnings == 0);
+    CHECK(g_debugLines == 0);
+}
+
+// Checks one function and expects it to pass because a port matched the
+// table of Root Ports. The single debug line must contain each given text.
+static void
+__ExpectAcceptedByTable(
+    _In_ PciDevice_t* device,
+    _In_ const char*  text1,
+    _In_ const char*  text2)
+{
+    __ResetCounters();
+    CHECK(PciDeviceCheckIsolation(device) == OS_EOK);
+    CHECK(g_warnings == 0);
+    CHECK(g_debugLines == 1);
+    CHECK(text1 == NULL || strstr(g_lastDebug, text1) != NULL);
+    CHECK(text2 == NULL || strstr(g_lastDebug, text2) != NULL);
+}
+
+static void
+__SetIds(
+    _In_ PciDevice_t* device,
+    _In_ uint16_t     vendorId,
+    _In_ uint16_t     deviceId)
+{
+    __WriteLe16(&__ModelOf(device)->Config[PCI_VENDOR_ID_OFFSET], vendorId);
+    __WriteLe16(&__ModelOf(device)->Config[PCI_DEVICE_ID_OFFSET], deviceId);
+}
+
+// Builds Root Port 00:01.0 without an ACS capability, with the given IDs,
+// and a function 01:00.0 below it. Returns the function.
+static PciDevice_t*
+__BuildRootPortWithIds(
+    _In_  uint16_t      vendorId,
+    _In_  uint16_t      deviceId,
+    _In_  int           endpointMultifunction,
+    _Out_ PciDevice_t** rootPortOut)
+{
+    PciDevice_t* rootPort;
+
+    rootPort = __AddFunction(&g_root, 0, 1, 0, 1, 0, PCI_EXPRESS_TYPE_ROOT_PORT);
+    __SetIds(rootPort, vendorId, deviceId);
+    *rootPortOut = rootPort;
+    return __AddFunction(rootPort, 1, 0, 0, 0, endpointMultifunction, 0);
 }
 
 // Builds Root Port 00:01.0 -> Upstream Port 01:00.0 -> Downstream Port
@@ -695,6 +755,103 @@ __TestAcsRule(void)
     __ExpectAccepted(endpoint);
 }
 
+// The Qualcomm vendor ID and the Root Ports that g_pciAcsRootPorts lists.
+#define QUALCOMM_VENDOR_ID 0x17CBU
+#define GLYMUR_ROOT_PORT   0x0120U
+
+static void
+__TestKnownRootPorts(void)
+{
+    static const struct {
+        uint16_t    DeviceId;
+        const char* Description;
+    } listed[] = {
+        { 0x0400, "Qualcomm QDF2xxx Root Port" },
+        { 0x0401, "Qualcomm QDF2xxx Root Port" },
+        { 0x0115, "Qualcomm SA8775P Root Port" },
+        { 0x0111, "Qualcomm Hamoa Root Port" },
+        { GLYMUR_ROOT_PORT, "Qualcomm Glymur Root Port" }
+    };
+    PciDevice_t* rootPort;
+    PciDevice_t* upstream;
+    PciDevice_t* downstream;
+    PciDevice_t* endpoint;
+    size_t       i;
+
+    // Every listed Root Port without an ACS capability passes a
+    // single-function device below it, and says so in one debug line.
+    for (i = 0; i < SIZEOF_ARRAY(listed); i++) {
+        __ResetModel(1);
+        endpoint = __BuildRootPortWithIds(QUALCOMM_VENDOR_ID, listed[i].DeviceId, 0, &rootPort);
+        __ExpectAcceptedByTable(endpoint, "1:0.0: Root Port 0:0:1.0 is a ", listed[i].Description);
+        CHECK(strstr(g_lastDebug, "bits SV RR CR UF count as on") != NULL);
+    }
+
+    // A Qualcomm Root Port with a device ID that is not listed.
+    __ResetModel(1);
+    endpoint = __BuildRootPortWithIds(QUALCOMM_VENDOR_ID, 0x0121, 0, &rootPort);
+    __ExpectRefused(endpoint, "Root Port 0:0:1.0 has no ACS capability", "SV RR CR UF");
+
+    // A listed device ID from another vendor.
+    __ResetModel(1);
+    endpoint = __BuildRootPortWithIds(0x8086, GLYMUR_ROOT_PORT, 0, &rootPort);
+    __ExpectRefused(endpoint, "Root Port 0:0:1.0 has no ACS capability", NULL);
+
+    // The table comes before the ACS capability, as in Linux. A listed Root
+    // Port passes even when its ACS capability reports bits that are off.
+    __ResetModel(1);
+    endpoint = __BuildRootPortWithIds(QUALCOMM_VENDOR_ID, GLYMUR_ROOT_PORT, 0, &rootPort);
+    __SetAcs(rootPort, PCI_ACS_ISOLATION_BITS, 0);
+    __ExpectAcceptedByTable(endpoint, "Qualcomm Glymur Root Port", NULL);
+
+    // Listed IDs on a Downstream Port do not count. Only Root Ports match.
+    __ResetModel(1);
+    rootPort = __AddFunction(&g_root, 0, 1, 0, 1, 0, PCI_EXPRESS_TYPE_ROOT_PORT);
+    __SetFullAcs(rootPort);
+    downstream = __AddFunction(rootPort, 1, 0, 0, 1, 0, PCI_EXPRESS_TYPE_DOWNSTREAM_PORT);
+    __SetIds(downstream, QUALCOMM_VENDOR_ID, GLYMUR_ROOT_PORT);
+    endpoint = __AddFunction(downstream, 2, 0, 0, 0, 0, 0);
+    __ExpectRefused(endpoint, "Downstream Port 0:1:0.0 has no ACS capability", NULL);
+
+    // Nor do they on a multi-function endpoint, which has no port type.
+    __ResetModel(1);
+    endpoint = __AddFunction(&g_root, 0, 2, 0, 0, 1, 0);
+    __SetIds(endpoint, QUALCOMM_VENDOR_ID, GLYMUR_ROOT_PORT);
+    __ExpectRefused(endpoint, "function 0:0:2.0 has no ACS capability", NULL);
+
+    // A multi-function device below a listed Root Port still needs ACS of
+    // its own, as the table says nothing about the functions inside it.
+    __ResetModel(1);
+    endpoint = __BuildRootPortWithIds(QUALCOMM_VENDOR_ID, GLYMUR_ROOT_PORT, 1, &rootPort);
+    __ExpectRefused(endpoint, "function 0:1:0.0 has no ACS capability", NULL);
+    __SetFullAcs(endpoint);
+    __ExpectAcceptedByTable(endpoint, "Root Port 0:0:1.0", "Qualcomm Glymur Root Port");
+
+    // A listed Root Port whose device ID reads as 0xFFFF matches no entry.
+    __ResetModel(1);
+    endpoint = __BuildRootPortWithIds(QUALCOMM_VENDOR_ID, GLYMUR_ROOT_PORT, 0, &rootPort);
+    __ModelOf(rootPort)->DeviceIdReadFails = 1;
+    __ExpectRefused(endpoint, "Root Port 0:0:1.0 has no ACS capability", NULL);
+
+    // A port whose vendor ID reads as 0xFFFF has no readable capability list,
+    // so the bridge rule refuses it before the table is consulted.
+    __ResetModel(1);
+    endpoint = __BuildRootPortWithIds(PCI_VENDOR_ID_NONE, GLYMUR_ROOT_PORT, 0, &rootPort);
+    __ExpectRefused(endpoint, "bridge without a PCI Express capability 0:0:1.0", NULL);
+
+    // A listed Root Port two levels up does not excuse a switch below it. The
+    // single-function Upstream Port needs no ACS, the Downstream Port does.
+    __ResetModel(1);
+    rootPort = __AddFunction(&g_root, 0, 1, 0, 1, 0, PCI_EXPRESS_TYPE_ROOT_PORT);
+    __SetIds(rootPort, QUALCOMM_VENDOR_ID, GLYMUR_ROOT_PORT);
+    upstream = __AddFunction(rootPort, 1, 0, 0, 1, 0, PCI_EXPRESS_TYPE_UPSTREAM_PORT);
+    downstream = __AddFunction(upstream, 2, 0, 0, 1, 0, PCI_EXPRESS_TYPE_DOWNSTREAM_PORT);
+    endpoint = __AddFunction(downstream, 3, 0, 0, 0, 0, 0);
+    __ExpectRefused(endpoint, "Downstream Port 0:2:0.0 has no ACS capability", "3:0.0 refused");
+    __SetFullAcs(downstream);
+    __ExpectAcceptedByTable(endpoint, "0:3:0.0: Root Port 0:0:1.0", "Qualcomm Glymur Root Port");
+}
+
 static void
 __TestHostWithoutExtendedSpace(void)
 {
@@ -812,8 +969,10 @@ int main(void)
     __TestExtendedCapabilityWalk();
     __TestBridgeRule();
     __TestAcsRule();
+    __TestKnownRootPorts();
     __TestHostWithoutExtendedSpace();
     __TestEnableAcs();
-    printf("PCI isolation: extended capabilities, bridge rule, ACS rule and ACS enabling passed\n");
+    printf("PCI isolation: extended capabilities, bridge rule, ACS rule, known Root Ports and "
+           "ACS enabling passed\n");
     return 0;
 }

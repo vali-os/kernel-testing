@@ -37,6 +37,8 @@ add_test(NAME rbtree_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rbtree_test.py --mutation-check)
 add_test(NAME libds_utf8_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libds_utf8_test.py --mutation-check)
+add_test(NAME sparse_array_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sparse_array_test.py --mutation-check)
 add_test(NAME dma_address_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_address_test.py)
 add_test(NAME dma_iova_test
@@ -49,14 +51,14 @@ add_test(NAME dma_iommu_start_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_iommu_start_test.py --mutation-check)
 add_test(NAME dma_domain_layout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_domain_layout_test.py --mutation-check)
+add_test(NAME dma_iommu_memory_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/memory_test.py --mutation-check)
 add_test(NAME arm_smmu_discovery_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/discovery_test.py --mutation-check)
 add_test(NAME arm_smmu_units_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/units_test.py --mutation-check)
 add_test(NAME arm_smmu_devicetree_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/devicetree_test.py --mutation-check)
-add_test(NAME arm_smmu_memory_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/memory_test.py --mutation-check)
 add_test(NAME arm_smmu_stage2_table_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/stage2_table_test.py --mutation-check)
 add_test(NAME arm_smmuv3_backend_test
@@ -229,6 +231,8 @@ add_test(NAME shm_memory_ownership_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_memory_ownership_test.py)
 add_test(NAME interrupt_registration_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/interrupt_registration_test.sh)
+add_test(NAME interrupt_table_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/interrupt_table_test.py --mutation-check)
 add_test(NAME netadapter_packet_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/netadapter/packet_test.py)
 add_test(NAME netd_core_test

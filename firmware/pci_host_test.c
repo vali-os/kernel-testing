@@ -2183,9 +2183,17 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     CHECK(bars[3].BusAddress == 0 && bars[3].CpuAddress == 0);
     CHECK(g_bcmRegisters[0x8014 / 4] == 0x1000000C && g_bcmRegisters[0x8018 / 4] == 4);
     CHECK(g_bcmRegisters[0x8004 / 4] == (PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER));
+    // The host's windows are assignable, so PciAssignHostBars places the
+    // unassigned BAR and nothing warns about it here. With fixed windows
+    // nothing would place it, and it is reported.
     warnings = g_unassignedBars;
     __ReadBars(&bus, &device, 0);
+    CHECK(g_unassignedBars == warnings);
+    CHECK(bus.Resources.Policy == PciHostWindowsAssignable);
+    bus.Resources.Policy = PciHostWindowsFixed;
+    __ReadBars(&bus, &device, 0);
     CHECK(g_unassignedBars == warnings + 1);
+    bus.Resources.Policy = PciHostWindowsAssignable;
     CHECK(device.IoSpaces[0].Access.Memory.PhysicalBase == 0x1F00400000ULL);
     CHECK(device.IoSpaces[1].Access.Memory.PhysicalBase == 0x1C10000000ULL);
     CHECK(device.IoSpaces[1].Access.Memory.Length == 4096);
@@ -2207,7 +2215,7 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     warnings = g_outsideBars;
     resources = g_resources;
     __ReadBars(&bus, &device, 0);
-    CHECK(g_outsideBars == warnings + 1 && g_resources == resources + 1);
+    CHECK(g_outsideBars == warnings && g_resources == resources + 1);
     BcmPciDestroy(&bus, &controller);
     CHECK(controller.State != BcmPciHostReady && !controller.BridgeResetStopPending);
     CHECK(!(g_bcmRegisters[0x4064 / 4] & 4));
@@ -2382,7 +2390,8 @@ __Bcm2712Discovery(void* blob, size_t length)
     CHECK(FdtEnumeratePciHosts(mapping, __OnFdtPciHost, mapping) == OS_EOK);
     FdtTreeRelease(mapping);
     CHECK(g_pciRoots.count == 2 && g_pciDevices.count == 4);
-    CHECK(g_rescalStarts == starts + 1 && g_unassignedBars == warnings + 2);
+    // Both unassigned BARs are placed by PciAssignHostBars, so neither warns.
+    CHECK(g_rescalStarts == starts + 1 && g_unassignedBars == warnings);
     writes = g_bcmWrites + g_bridgeWrites;
     resources = g_resources;
     CHECK(FdtEnumeratePciHosts(mapping, __OnFdtPciHost, mapping) == OS_EOK);

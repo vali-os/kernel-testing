@@ -36,12 +36,14 @@ static uuid_t g_selfRemove = UUID_INVALID;
 static uuid_t g_removePeer = UUID_INVALID;
 static uuid_t g_domainId;
 
+// A backend that returns a table index past the table must be refused, and
+// its hardware bit released again.
 static oserr_t
-__ReservedTag(void* context, uint32_t ordinal, InterruptControllerResource_t* resource)
+__OutOfRangeIndex(void* context, uint32_t ordinal, InterruptControllerResource_t* resource)
 {
     oserr_t status = __BcmMsiAllocate(context, ordinal, resource);
 
-    resource->TableIndex = 1023;
+    resource->TableIndex = MAX_SUPPORTED_INTERRUPTS;
     return status;
 }
 
@@ -256,10 +258,10 @@ __TestReceiver(SystemInterruptController_t* domain, uint64_t base, unsigned int 
     }
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK && result.Count == 32);
     CHECK(InterruptGroupRelease(result.Handle) == OS_EOK && controller->Claimed == 0);
-    domain->Message.Backend.Operations.AllocateOrdinal = __ReservedTag;
+    domain->Message.Backend.Operations.AllocateOrdinal = __OutOfRangeIndex;
     CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EINVALPARAMS);
     CHECK(controller->Claimed == 0 && g_liveDescriptors == baseline);
-    CHECK(!atomic_load(&g_interruptTable[1023].Descriptor));
+    CHECK(sparse_array_lookup(&g_interruptTable, MAX_SUPPORTED_INTERRUPTS) == NULL);
     domain->Message.Backend.Operations.AllocateOrdinal = __BcmMsiAllocate;
     for (index = 0; index < 32; index++) {
         CHECK(InterruptReserveMessage(domain->Id, index, INTERRUPT_KERNEL, &ids[index], &message) == OS_EOK);
@@ -376,7 +378,7 @@ main(int argc, char** argv)
         // initialized. A failed claim must leave the previous owner intact.
         CHECK(InterruptReserve(&occupied, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &occupiedId) == OS_EOK);
         CHECK(Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020) == OS_EBUSY);
-        CHECK(atomic_load(&g_interruptTable[180].Descriptor)->Id == occupiedId);
+        CHECK(atomic_load(&__TableEntry(180)->Descriptor)->Id == occupiedId);
         CHECK(InterruptUnregister(occupiedId) == OS_EOK);
         CHECK(g_liveDescriptors == baseline);
     }
@@ -387,9 +389,9 @@ main(int argc, char** argv)
     if (domain) {
         query.FirmwareNode = domain->Message.Source.FirmwareNode;
         CHECK(InterruptMessageControllerResolve(&query, &id) == OS_EOK && id == domain->Id);
-        CHECK(!atomic_load(&g_interruptTable[180].Descriptor)->Enabled);
-        CHECK(atomic_load(&g_interruptTable[180].Descriptor)->Routing.Line == 180);
-        CHECK(atomic_load(&g_interruptTable[180].Descriptor)->Routing.AcpiConform &
+        CHECK(!atomic_load(&__TableEntry(180)->Descriptor)->Enabled);
+        CHECK(atomic_load(&__TableEntry(180)->Descriptor)->Routing.Line == 180);
+        CHECK(atomic_load(&__TableEntry(180)->Descriptor)->Routing.AcpiConform &
             INTERRUPT_ACPICONFORM_TRIGGERMODE);
         __TestAddressSelection(domain);
         __TestReceiver(domain, 0, 32, 0xffffffffcULL);
