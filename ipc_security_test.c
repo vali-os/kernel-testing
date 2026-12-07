@@ -104,7 +104,7 @@ MemorySpaceCommit(
     abort();
 }
 
-void
+oserr_t
 dswait(
     _In_ OSFutexParameters_t* parameters,
     _In_ OSAsyncContext_t*    context)
@@ -112,6 +112,7 @@ dswait(
     (void)parameters;
     (void)context;
     assert(!"The fixture must not fill the IPC buffer");
+    return OS_EOK;
 }
 
 void
@@ -132,7 +133,7 @@ __Receive(
     size_t              received;
 
     assert(length <= sizeof(output));
-    assert(IPCContextRecv(endpoint, output, sizeof(output), IPC_DONTWAIT,
+    assert(IPCContextRecv(endpoint, output, sizeof(output), IPC_DONTWAIT, NULL,
         NULL, &context, &received) == OS_EOK);
     assert(received == length);
     if (length == 0) {

@@ -344,18 +344,22 @@ __SeveralDependencies(void)
     GraphicsTestExpectBytes(service, &client, &buffers[3], 64, 0x60);
 
     // A dependency that fails after admission also fails the waiting job.
+    // Nothing blocks the dependency, so its submit starts it. The waiting job
+    // is not started at its submit, and never starts.
+    starts = backend.Execution.StartCalls;
     backend.Execution.Result = OS_EDEVFAULT;
     GraphicsTestJobInit(&job, 6, &client.Contexts[0]);
     GraphicsTestJobAccess(&job, &buffers[0], GraphicsAccessRead);
     GraphicsTestJobAccess(&job, &buffers[1], GraphicsAccessWrite);
     assert(GraphicsTestSubmitJob(service, &client, &job, 64, 4, &slow) == OS_EOK);
+    assert(backend.Execution.StartCalls == starts + 1);
     backend.Execution.Result = OS_EOK;
     GraphicsTestJobInit(&job, 7, &client.Contexts[1]);
     GraphicsTestJobAccess(&job, &buffers[0], GraphicsAccessRead);
     GraphicsTestJobAccess(&job, &buffers[3], GraphicsAccessOverwrite);
     GraphicsTestJobDepend(&job, &slow);
     assert(GraphicsTestSubmitJob(service, &client, &job, 64, 0, &waiting) == OS_EOK);
-    starts = backend.Execution.StartCalls;
+    assert(backend.Execution.StartCalls == starts + 1);
     assert(GraphicsTestAdvance(&backend, service, 8) == OS_EOK);
     GraphicsTestExpectCompletion(service, &client, &waiting, OS_EOK, OS_EDEVFAULT);
     assert(backend.Execution.StartCalls == starts + 1);
@@ -633,6 +637,145 @@ __PrepareSeesAccesses(void)
     GraphicsTestDestroy(service, &backend);
 }
 
+/**
+ * A job that nothing blocks reaches Start inside its submit, before any
+ * progress call. A job behind an unfinished job of its own context waits,
+ * also without a shared buffer, and starts in the progress call that ends
+ * the earlier job. An identical retry of a started job does not start it
+ * again.
+ */
+static void
+__StartAtSubmit(void)
+{
+    struct GraphicsTestBackend backend = { 0 };
+    struct GraphicsService* service;
+    struct GraphicsTestClient client;
+    struct GraphicsTestJob job;
+    struct GraphicsObjectRef buffers[4];
+    struct GraphicsObjectRef first;
+    struct GraphicsObjectRef second;
+    struct GraphicsObjectRef retry;
+    uint32_t prepares;
+
+    assert(GraphicsTestCreate(&backend, 100, &service) == OS_EOK);
+    GraphicsTestOpenClient(service, 1, &client);
+    buffers[0] = GraphicsTestCreateBuffer(service, &client, 1, 64, 0x91);
+    buffers[1] = GraphicsTestCreateBuffer(service, &client, 2, 64, 0x92);
+    buffers[2] = GraphicsTestCreateBuffer(service, &client, 3, 64, 0x93);
+    buffers[3] = GraphicsTestCreateBuffer(service, &client, 4, 64, 0x94);
+
+    // The device tick is still 0, so no progress call has run.
+    GraphicsTestJobInit(&job, 1, &client.Contexts[0]);
+    GraphicsTestJobAccess(&job, &buffers[0], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[1], GraphicsAccessOverwrite);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 4, &first) == OS_EOK);
+    assert(backend.Execution.StartCalls == 1 && backend.Execution.Tick == 0);
+    GraphicsTestExpectCompletion(service, &client, &first, OS_EINPROGRESS, OS_EOK);
+
+    // The retry answers the same completion. The job is not prepared or
+    // started again.
+    prepares = backend.Execution.PrepareCalls;
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 4, &retry) == OS_EOK);
+    assert(GraphicsObjectRefEqual(&first, &retry));
+    assert(backend.Execution.PrepareCalls == prepares && backend.Execution.StartCalls == 1);
+
+    // The second job shares no buffer with the first. Only the order of the
+    // context holds it back.
+    GraphicsTestJobInit(&job, 2, &client.Contexts[0]);
+    GraphicsTestJobAccess(&job, &buffers[2], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[3], GraphicsAccessOverwrite);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 0, &second) == OS_EOK);
+    assert(backend.Execution.StartCalls == 1);
+
+    // The first job started at tick 0 and runs 4 ticks. The fourth progress
+    // call ends it, and then starts the second job.
+    assert(GraphicsTestAdvance(&backend, service, 3) == OS_EOK);
+    assert(backend.Execution.StartCalls == 1);
+    GraphicsTestExpectCompletion(service, &client, &first, OS_EINPROGRESS, OS_EOK);
+    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &first, OS_EOK, OS_EOK);
+    assert(backend.Execution.StartCalls == 2);
+    GraphicsTestExpectCompletion(service, &client, &second, OS_EINPROGRESS, OS_EOK);
+    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &second, OS_EOK, OS_EOK);
+    assert(backend.Execution.StartCalls == 2);
+    GraphicsTestExpectBytes(service, &client, &buffers[1], 64, 0x91);
+    GraphicsTestExpectBytes(service, &client, &buffers[3], 64, 0x93);
+    GraphicsTestDestroy(service, &backend);
+}
+
+/**
+ * Dependencies at submit. A dependency that has not ended keeps the job
+ * waiting, and the job starts in the progress call that ends it. A dependency
+ * that has already failed fails the job without Start. Jobs end only in
+ * progress, so its completion reads in progress until the next progress call.
+ */
+static void
+__DependenciesAtSubmit(void)
+{
+    struct GraphicsTestBackend backend = { 0 };
+    struct GraphicsService* service;
+    struct GraphicsTestClient client;
+    struct GraphicsTestJob job;
+    struct GraphicsObjectRef buffers[4];
+    struct GraphicsObjectRef slow;
+    struct GraphicsObjectRef waiting;
+    struct GraphicsObjectRef failed;
+    struct GraphicsObjectRef dependent;
+    uint32_t starts;
+
+    assert(GraphicsTestCreate(&backend, 101, &service) == OS_EOK);
+    GraphicsTestOpenClient(service, 1, &client);
+    buffers[0] = GraphicsTestCreateBuffer(service, &client, 1, 64, 0xa1);
+    buffers[1] = GraphicsTestCreateBuffer(service, &client, 2, 64, 0xa2);
+    buffers[2] = GraphicsTestCreateBuffer(service, &client, 3, 64, 0xa3);
+    buffers[3] = GraphicsTestCreateBuffer(service, &client, 4, 64, 0xa4);
+
+    // The waiting job is in another context and shares no buffer with the
+    // slow one. Only the explicit dependency holds it back.
+    GraphicsTestJobInit(&job, 1, &client.Contexts[0]);
+    GraphicsTestJobAccess(&job, &buffers[0], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[1], GraphicsAccessOverwrite);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 4, &slow) == OS_EOK);
+    assert(backend.Execution.StartCalls == 1);
+    GraphicsTestJobInit(&job, 2, &client.Contexts[1]);
+    GraphicsTestJobAccess(&job, &buffers[2], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[3], GraphicsAccessOverwrite);
+    GraphicsTestJobDepend(&job, &slow);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 0, &waiting) == OS_EOK);
+    assert(backend.Execution.StartCalls == 1);
+    assert(GraphicsTestAdvance(&backend, service, 3) == OS_EOK);
+    assert(backend.Execution.StartCalls == 1);
+    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &slow, OS_EOK, OS_EOK);
+    assert(backend.Execution.StartCalls == 2);
+    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &waiting, OS_EOK, OS_EOK);
+
+    // A dependency that failed before the submit.
+    backend.Execution.Result = OS_EDEVFAULT;
+    GraphicsTestJobInit(&job, 3, &client.Contexts[0]);
+    GraphicsTestJobAccess(&job, &buffers[0], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[1], GraphicsAccessOverwrite);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 0, &failed) == OS_EOK);
+    backend.Execution.Result = OS_EOK;
+    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &failed, OS_EOK, OS_EDEVFAULT);
+    starts = backend.Execution.StartCalls;
+    GraphicsTestJobInit(&job, 4, &client.Contexts[1]);
+    GraphicsTestJobAccess(&job, &buffers[2], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[3], GraphicsAccessOverwrite);
+    GraphicsTestJobDepend(&job, &failed);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 0, &dependent) == OS_EOK);
+    assert(backend.Execution.StartCalls == starts);
+    GraphicsTestExpectCompletion(service, &client, &dependent, OS_EINPROGRESS, OS_EOK);
+    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &dependent, OS_EOK, OS_EDEVFAULT);
+    assert(GraphicsTestAdvance(&backend, service, 2) == OS_EOK);
+    assert(backend.Execution.StartCalls == starts);
+    GraphicsTestDestroy(service, &backend);
+}
+
 int
 main(void)
 {
@@ -646,6 +789,9 @@ main(void)
     __ReplayRules();
     __WriteNeedsContents();
     __PrepareSeesAccesses();
-    puts("graphics jobs: multi-buffer copies, merging, ordering, dependencies, limits and replay passed");
+    __StartAtSubmit();
+    __DependenciesAtSubmit();
+    puts("graphics jobs: multi-buffer copies, merging, ordering, dependencies, limits, replay and the start "
+        "at submit passed");
     return 0;
 }

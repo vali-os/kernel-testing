@@ -283,8 +283,10 @@ __FillEndFailure(void)
     oserr_t result = OS_EUNKNOWN;
 
     __CreateFixture(&fixture);
+    // The submit starts the fill, so the first progress call already polls it
+    // and runs its write. The End failure must be set before that call.
     assert(__Submit(&fixture, 1, &completion) == OS_EOK);
-    assert(GraphicsTestAdvance(&fixture.Backend, fixture.Service, 1) == OS_EOK);
+    assert(fixture.Backend.Execution.StartCalls == 1 && g_graphicsShmHost.BeginCalls == 0);
     g_graphicsShmHost.FailEnd = true;
     assert(GraphicsTestAdvance(&fixture.Backend, fixture.Service, 1) == OS_EDEVFAULT);
     begins = g_graphicsShmHost.BeginCalls;

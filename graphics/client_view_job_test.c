@@ -67,9 +67,10 @@ __DestroyFixture(
 }
 
 /**
- * Submit a copy of the whole source into the whole destination, and start it
- * with one progress call. Every later progress call polls the job once, and
- * each poll tries the step the job is at.
+ * Submit a copy of the whole source into the whole destination. Nothing blocks
+ * it, so the submit starts it and no storage is touched yet. Every progress
+ * call after that polls the job once, and each poll tries the step the job is
+ * at.
  */
 static struct GraphicsObjectRef
 __SubmitCopy(
@@ -78,14 +79,15 @@ __SubmitCopy(
 {
     struct GraphicsTestJob   job;
     struct GraphicsObjectRef completion;
+    uint32_t                 begins = g_graphicsShmHost.BeginCalls;
 
     GraphicsTestJobInit(&job, requestId, &fixture->Client.Contexts[0]);
     GraphicsTestJobAccess(&job, &fixture->Source, GraphicsAccessRead);
     GraphicsTestJobAccess(&job, &fixture->Destination, GraphicsAccessWrite);
     assert(GraphicsTestSubmitJob(fixture->Service, &fixture->Client, &job,
         TEST_BUFFER_SIZE, 0, &completion) == OS_EOK);
-    assert(GraphicsTestAdvance(&fixture->Backend, fixture->Service, 1) == OS_EOK);
     assert(fixture->Backend.Execution.StartCalls == 1);
+    assert(g_graphicsShmHost.BeginCalls == begins);
     return completion;
 }
 

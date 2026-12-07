@@ -40,9 +40,10 @@ struct GraphicsTestExecution {
     struct GraphicsResolvedAccess Prepared[GRAPHICS_TEST_RECORDED_ACCESSES];
 };
 
-// Upper bound on bound test mappings. The test core allows 2 sessions with 4
-// buffers each, so at most 8 mappings are bound at the same time.
-#define GRAPHICS_TEST_MAX_MAPPINGS 16U
+// Upper bound on bound test mappings. A buffer has at most one mapping, so
+// this is enough for one session at GRAPHICS_MAX_BUFFERS. The usual test core
+// allows 2 sessions with 4 buffers each.
+#define GRAPHICS_TEST_MAX_MAPPINGS GRAPHICS_MAX_BUFFERS
 // Mappings start and end on page boundaries.
 #define GRAPHICS_TEST_GPU_PAGE UINT64_C(0x1000)
 // V3D uses 32-bit GPU addresses, so every mapping must end at or below 4 GiB.
@@ -110,6 +111,25 @@ GraphicsTestCreate(
     _InOut_ struct GraphicsTestBackend* backend,
     _In_    uint64_t                    generation,
     _Out_   struct GraphicsService**    serviceOut);
+
+/**
+ * @brief Create a test core with chosen limits, for tests of the limits
+ *        themselves. Contexts and the backend are those of GraphicsTestCreate.
+ * @param backend Zero-initialized test state, valid through core destruction.
+ * @param generation Nonzero service-instance generation.
+ * @param maxSessions Number of sessions of the core.
+ * @param limits Resource limits of every session.
+ * @param serviceOut Receives the service on success.
+ * @return Core initialization result. OS_EINVALPARAMS for limits that the
+ *         core refuses.
+ */
+oserr_t
+GraphicsTestCreateWithLimits(
+    _InOut_ struct GraphicsTestBackend*          backend,
+    _In_    uint64_t                             generation,
+    _In_    uint32_t                             maxSessions,
+    _In_    const struct GraphicsResourceLimits* limits,
+    _Out_   struct GraphicsService**             serviceOut);
 // Longest test copy. The copy job moves bytes through a buffer of this size.
 #define GRAPHICS_TEST_MAX_COPY 4096U
 
@@ -149,6 +169,8 @@ struct GraphicsTestOrder {
     uint32_t DelayTicks;
 };
 
+// The V3D double in v3d_double.c uses these contexts too.
+extern const struct GraphicsContextOps g_graphicsTestContexts;
 extern const struct GraphicsStorageOps g_graphicsTestStorage;
 extern const struct GraphicsJobOps g_graphicsTestJobs;
 extern const struct GraphicsMemoryOps g_graphicsTestMemory;

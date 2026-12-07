@@ -15,7 +15,9 @@ import signal
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -30,6 +32,59 @@ def symbol(mapping, name):
     if not match:
         raise ValueError(f'missing kernel map symbol: {name}')
     return int(match[1], 16)
+
+
+def stop(*processes):
+    """Ends processes that this runner started, and reaps them. None is ignored.
+
+    Each process was started with start_new_session, so it leads its own
+    process group. The kill goes to that group only. A process is not reaped
+    before the kill, so its ID can't have been reused by another process.
+    SIGINT and SIGTERM are held back until every process is reaped, so a
+    second Ctrl-C can't cut the cleanup short.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        for process in processes:
+            if process is None:
+                continue
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU and gdb. Later SIGTERMs are ignored,
+    so they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+
+def failed_check(script, result):
+    """The script line of the check that stopped gdb, or None.
+
+    gdb stops the script at the first failed command, logs the script line
+    and the error, and exits. For a "python" ... "end" block gdb logs the line
+    of "end". The Python traceback (print-stack full) then holds the failed
+    line, counted from the first line of the block.
+    """
+    failure = re.search(r'^\S+:(\d+): Error in sourced command file:\n(.*)$', result, re.M)
+    if not failure:
+        return None
+    lines = script.read_text().splitlines()
+    number = int(failure[1])
+    inside = re.search(r'File "<string>", line (\d+), in <module>', result)
+    if lines[number - 1] == 'end' and inside:
+        start = max(index for index in range(number - 1) if lines[index] == 'python')
+        number = start + 1 + int(inside[1])
+    return f'{script}:{number} ({lines[number - 1].strip()}): {failure[2]}'
 
 
 def main():
@@ -48,6 +103,7 @@ def main():
     parser.add_argument('--require-service', action='append', default=[],
                         help='Require a named service path to register during the boot')
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     build = args.build.resolve()
     mapping = (build / 'bin/kernel.map').read_text()
     phoenix = build / 'bin/phoenix.mos'
@@ -93,10 +149,20 @@ def main():
         run('python3', ROOT / 'tools/rpi/bundle.py', '--phoenix', phoenix,
             '--ramdisk', ramdisk, '--output', bundle)
         serial = directory / 'serial.log'
+        # The runner starts QEMU itself, and gdb connects to its gdb stub over a
+        # Unix socket. gdb's "target remote | qemu ..." would start QEMU in a
+        # session of its own, out of the runner's reach. gdb then also waits
+        # forever for that QEMU to exit when a check fails, as QEMU does not exit
+        # when gdb closes the pipe.
+        gdb_socket = directory / 'gdb.socket'
+        qemu_command = [
+            args.qemu, '-M', 'raspi4b', '-m', '2G', '-smp', '4',
+            '-kernel', f'{build}/boot-assets/kernel8.img', '-dtb', str(dtb), '-initrd', str(bundle),
+            '-display', 'none', '-serial', f'file:{serial}', '-monitor', 'none',
+            '-S', '-gdb', f'unix:{gdb_socket},server=on,wait=off',
+        ]
         commands = [
-            f'target remote | {args.qemu} -M raspi4b -m 2G -smp 4 '
-            f'-kernel {build}/boot-assets/kernel8.img -dtb {dtb} -initrd {bundle} '
-            f'-display none -serial file:{serial} -monitor none -S -gdb stdio',
+            f'target remote {gdb_socket}', 'set python print-stack full',
             'break RpiLoaderStop',
             'break __JumpToKernel',
             'continue',
@@ -163,30 +229,55 @@ def main():
             '"kernel panicked during userspace execution"',
             'thread apply all info registers pc sp x29 x30',
             'python print("ARM64 KERNEL BOOT PASS")',
-            'monitor quit',
+            # QEMU may close the connection before it answers "monitor quit".
+            # That is the expected end of the run, so the error is not a failed
+            # check.
+            'python',
+            'try:',
+            '    gdb.execute("monitor quit")',
+            'except gdb.error:',
+            '    pass',
+            'end',
         ]
         script = directory / 'boot.gdb'
         script.write_text('\n'.join(commands) + '\n')
         debugger = directory / 'debugger.log'
+        gdb_socket.unlink(missing_ok=True)
         with debugger.open('w') as output_file:
-            process = subprocess.Popen(
-                [args.gdb, '-q', '-batch', str(build / 'boot-assets/bin/rpi-loader.elf'), '-x', str(script)],
-                stdout=output_file, stderr=subprocess.STDOUT, start_new_session=True,
-                env={**os.environ, 'LC_ALL': 'C'})
+            qemu = subprocess.Popen(qemu_command, stdin=subprocess.DEVNULL, stdout=output_file,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            gdb = None
             try:
-                process.wait(timeout=30 + args.run_seconds)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(f'Boot did not reach the requested checkpoint; inspect {debugger}')
-            finally:
-                # GDB starts QEMU through a pipe. A failed assertion or timeout
-                # must terminate both processes, including the debugger's child.
+                # QEMU creates the socket while it starts, before any CPU runs.
+                deadline = time.monotonic() + 10
+                while not gdb_socket.exists():
+                    if qemu.poll() is not None:
+                        raise RuntimeError(f'QEMU exited with code {qemu.returncode} before it created '
+                                           f'{gdb_socket}, inspect {debugger}')
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f'QEMU did not create {gdb_socket} within 10 seconds')
+                    time.sleep(0.1)
+                gdb = subprocess.Popen(
+                    [args.gdb, '-q', '-batch', str(build / 'boot-assets/bin/rpi-loader.elf'), '-x', str(script)],
+                    stdout=output_file, stderr=subprocess.STDOUT, start_new_session=True,
+                    env={**os.environ, 'LC_ALL': 'C'})
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                    gdb.wait(timeout=30 + args.run_seconds)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f'Boot did not reach the requested checkpoint; inspect {debugger}') from None
+                # A passing script ends with "monitor quit", so QEMU exits by
+                # itself. A failed check leaves QEMU running, and the finally
+                # block ends it.
+                if gdb.returncode == 0:
+                    qemu.wait(timeout=10)
+            finally:
+                stop(gdb, qemu)
+                gdb_socket.unlink(missing_ok=True)
         output = debugger.read_text()
         log = serial.read_text(errors='replace')
+        failure = failed_check(script, output)
+        if failure:
+            raise RuntimeError(f'gdb check failed at {failure}, inspect {debugger} and {serial}')
         if 'ARM64 KERNEL BOOT PASS' not in output or 'AssertionError' in output:
             raise RuntimeError(output + '\n' + log)
         for core in range(1, 4):

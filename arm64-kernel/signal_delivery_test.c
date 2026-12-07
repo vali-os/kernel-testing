@@ -98,7 +98,7 @@ _assert_panic(
 
 void* dsalloc(size_t size) { __Check(0, 101); return NULL; }
 void dsfree(void* pointer) { __Check(0, 102); }
-void dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context) { __Check(0, 103); }
+oserr_t dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context) { __Check(0, 103); return OS_EOK; }
 void dswake(OSFutexParameters_t* parameters) { }
 
 void

@@ -131,6 +131,41 @@ for name, filename, before, after in (
      "#define PCI_REQUESTER_SLOT_SHIFT 3", "#define PCI_REQUESTER_SLOT_SHIFT 4"),
     ("requester-bus-shift", "services/deviced/bus/pci/device.c",
      "#define PCI_REQUESTER_BUS_SHIFT  8", "#define PCI_REQUESTER_BUS_SHIFT  7"),
+    # The message interrupt controller of a function in
+    # PciDeviceResolveInterruptController and the interrupt query.
+    ("controller-kind-dropped", "services/deviced/bus/pci/device.c",
+     ".Kind         = InterruptMessageControllerKindPciFunction,",
+     ".Kind         = InterruptMessageControllerKindPlatform,"),
+    ("controller-segment-dropped", "services/deviced/bus/pci/device.c",
+     ".FirmwareNode = device->Host->Identification.Segment,", ".FirmwareNode = 0,"),
+    ("controller-requester-dropped", "services/deviced/bus/pci/device.c",
+     ".RequesterId  = __PciRequesterId(device)", ".RequesterId  = 0"),
+    ("controller-never-asked", "services/deviced/bus/pci/device.c",
+     "    if (__PciAsksOwnInterruptController(device)) {", "    if (0) {"),
+    ("controller-bridge-ignored", "services/deviced/bus/pci/device.c",
+     "    if (status != OS_EOK) {\n        TRACE(\"__PciAsksOwnInterruptController:",
+     "    if (0) {\n        TRACE(\"__PciAsksOwnInterruptController:"),
+    ("controller-firmware-host-asks", "services/deviced/bus/pci/device.c",
+     "    if (device->Host->Firmware != NULL) {\n        return 0;\n    }\n\n    PciCriticalSectionEnter();",
+     "    if (0) {\n        return 0;\n    }\n\n    PciCriticalSectionEnter();"),
+    ("controller-bridge-outside-lock", "services/deviced/bus/pci/device.c",
+     "    PciCriticalSectionEnter();\n    status = PciDeviceCheckBridges(device, &bridge, &type);\n    PciCriticalSectionLeave();\n",
+     "    status = PciDeviceCheckBridges(device, &bridge, &type);\n"),
+    ("controller-no-fallback", "services/deviced/bus/pci/device.c",
+     "        } else if (status == OS_ENOTSUPPORTED) {", "        } else if (0) {"),
+    ("controller-error-hidden", "services/deviced/bus/pci/device.c",
+     "                query.RequesterId, status);\n            return status;",
+     "                query.RequesterId, status);\n            return OS_EOK;"),
+    ("controller-own-id-dropped", "services/deviced/bus/pci/device.c",
+     "            controllerId = functionControllerId;", "            ;"),
+    ("controller-id-not-kept", "services/deviced/bus/pci/device.c",
+     "    device->InterruptControllerId = controllerId;", "    ;"),
+    ("controller-query-host-id", "services/deviced/bus/pci/device.c",
+     "support->ControllerID = device->InterruptControllerId;",
+     "support->ControllerID = device->Host->InterruptControllerId;"),
+    ("controller-allowed-by-host-id", "services/deviced/bus/pci/device.c",
+     "PciIsMsiAvailable() && device->InterruptControllerId != UUID_INVALID &&",
+     "PciIsMsiAvailable() && device->Host->InterruptControllerId != UUID_INVALID &&"),
 ):
     source = (root / filename).read_text()
     if source.count(before) != 1:
@@ -141,10 +176,14 @@ PYTHON
                     translated-isolation-skipped translated-root-checked translated-route-outside-lock \
                     translated-kind-dropped translated-as-direct translated-limit-dropped \
                     translated-segment-dropped requester-function-dropped requester-slot-shift \
-                    requester-bus-shift; do
+                    requester-bus-shift controller-kind-dropped controller-segment-dropped \
+                    controller-requester-dropped controller-never-asked controller-bridge-ignored \
+                    controller-firmware-host-asks controller-bridge-outside-lock controller-no-fallback \
+                    controller-error-hidden controller-own-id-dropped controller-id-not-kept \
+                    controller-query-host-id controller-allowed-by-host-id; do
         macro=DMA_DEVICE_SOURCE
         case "$mutation" in
-            allow-header|translated-*|requester-*) macro=PCI_DEVICE_SOURCE ;;
+            allow-header|translated-*|requester-*|controller-*) macro=PCI_DEVICE_SOURCE ;;
             skip-dma-enable|reject-ethernet-slots|remove-active-request) macro=DMA_REGISTRY_SOURCE ;;
         esac
         clang "${flags[@]}" -I "$root/services/deviced/core" -I "$root/services/deviced/bus/pci" \

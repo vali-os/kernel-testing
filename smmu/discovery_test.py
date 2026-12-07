@@ -65,6 +65,23 @@ def main():
         if not args.mutation_check:
             return
         mutations = (
+            ("true revision-0 root refused", "kernel/arch/aarch64/acpi/iort.c",
+             "    if (fixedEnd < IORT_ROOT_REVISION1_END) {\n        return ArmIortAddressSizeNotStated;",
+             "    if (fixedEnd < IORT_ROOT_REVISION1_END) {\n        return ArmIortAddressSizeStated;"),
+            ("revision-1 layout under label 0 ignored", "kernel/arch/aarch64/acpi/iort.c",
+             "if (fixedEnd < IORT_ROOT_REVISION1_END) {", "if (fixedEnd != 0) {"),
+            ("field read inside the mappings", "kernel/arch/aarch64/acpi/iort.c",
+             "if (fixedEnd < IORT_ROOT_REVISION1_END) {", "if (fixedEnd < IORT_ROOT_ADDRESS_SIZE) {"),
+            ("reserved bytes not checked", "kernel/arch/aarch64/acpi/iort.c",
+             "bytes[IORT_ROOT_ADDRESS_SIZE + 3]) {", "false) {"),
+            ("unstated limit narrowed", "kernel/arch/aarch64/acpi/iort.c",
+             "node->AddressLimit = ARM_IORT_UNSTATED_LIMIT;", "node->AddressLimit = 0xffffffffULL;"),
+            ("stated zero width accepted", "kernel/arch/aarch64/acpi/iort.c",
+             "        if (addressBits == 0) {", "        if (false) {"),
+            ("revision-1 width ignored", "kernel/arch/aarch64/acpi/iort.c",
+             "if (node->Header->Revision == 0) {", "if (node->Header->Revision <= 1) {"),
+            ("address size not recorded", "kernel/arch/aarch64/acpi/iort.c",
+             "    node->AddressSize = addressSize;\n", ""),
             ("ITS group membership", "kernel/arch/aarch64/acpi/iort-msi.c",
              "if (!member)", "if (member && false)"),
             ("ITS MADT identity", "kernel/arch/aarch64/acpi/iort-msi.c",

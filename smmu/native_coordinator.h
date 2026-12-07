@@ -100,9 +100,9 @@ enum ArmSMMUTestProbeOutcome {
  * @brief One allocated block of test pages. Name is used in log records.
  */
 typedef struct ArmSMMUTestBlock {
-    const char*          Name;
-    uint32_t             PageCount;
-    ArmSMMUMemoryBlock_t Memory;
+    const char*           Name;
+    uint32_t              PageCount;
+    DMAIOMMUMemoryBlock_t Memory;
 } ArmSMMUTestBlock_t;
 
 /**
@@ -179,7 +179,7 @@ typedef struct ArmSMMUSelfTestState {
     uint64_t             AddressLimit;
     SMMUv3Unit_t*        Unit;
     DMAIOMMUUnit_t*      Backend;
-    ArmSMMUMemory_t      Memory;
+    DMAIOMMUMemory_t     Memory;
     ArmSMMUTestDevice_t  Devices[ARM_SMMU_TEST_DEVICE_COUNT];
     ArmSMMUTestDomain_t  Domains[ARM_SMMU_TEST_DEVICE_COUNT];
     ArmSMMUTestBlock_t   Blocks[ArmSMMUTestBlockCount];

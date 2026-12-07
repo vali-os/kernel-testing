@@ -1,10 +1,21 @@
 """Boot a staged EFI tree without modifying the user's disk image.
 
-Stage BOOTX64.EFI in EFI/BOOT and
+Stage BOOTX64.EFI (BOOTAA64.EFI with --arch arm64) in EFI/BOOT and
 kernel.mos (aPLib), phoenix.mos and initrd.mos in EFI/vali under --esp.
 Use --kernel-selftest only with an image containing the legacy APIC test.
 With --edu, also build
 VALI_EDU_SELFTEST=ON and stage its module to validate real PCI MSI delivery.
+With --rocker, build VALI_ROCKER_SELFTEST=ON for PCI MSI-X delivery.
+
+With --arch arm64 the VM is QEMU virt with a GICv3 and its ITS, and the ESP
+is a virtio-blk disk, as virtio_boot.py does. Message interrupts go through
+the ITS there, so the run also requires that the self-test device used a
+controller the kernel created for it through the ITS, that QEMU's ITS and
+GICv3 model wrote nothing to the guest error log, and that a reservation of
+the self-test driver that follows a release gets no higher LPI than its
+first one (a released LPI is given out again). With --edu the driver also
+checks the two ITS claims of docs/gic-its-lpi-design.md on AArch64, and the
+run requires both of its PASS lines there, and its skip line on AMD64.
 """
 import argparse
 import json
@@ -16,9 +27,94 @@ import socket
 import subprocess
 import time
 
+# QEMU does not stall its ITS on a command it cannot run, as hardware does.
+# It writes a line to the guest error log (-d guest_errors) and goes on. This
+# is the match of testing/acpi/boot_arm64.py, which lists the forms of these
+# lines. Lines of other devices are kept in the results, not failed.
+GIC_ERROR = re.compile(r'^(ITS[ :]|(its_\w+|gicv3_\w+|gic[dr]_\w+|process_\w+|do_process_its_cmd'
+                       r'|extract_table_params|vmovp_callback): )')
+
+# The kernel's line for each PCI function that gets a message controller
+# through the GICv3 ITS (kernel/arch/aarch64/acpi/its-pci.c), its line for
+# each device the ITS maps on its first message (its-device.c), and libddk's
+# line for the interrupt mode a driver selected (librt/libddk/interrupts/pci.c).
+ITS_FUNCTION_LINE = re.compile(r'GICv3 ITS PCI function: segment=\d+ requester=[0-9a-f]{4} its=(\d+) '
+                               r'device-id=(\d+) controller=(\d+)')
+ITS_DEVICE_MAPPED_LINE = re.compile(r'GICv3 ITS device mapped: id=(\d+) device-id=(\d+) ')
+PCI_IRQ_LINE = re.compile(r'PCI IRQ selected: device=(\d+) mode=(\S+) allocation=\d+ count=\d+ controller=(\d+)')
+
+# The kernel's line for each event the ITS maps (its-device.c). Each
+# reservation of a message prints it once, with the LPI the event got.
+ITS_EVENT_MAPPED_LINE = re.compile(r'GICv3 ITS event mapped: id=(\d+) device-id=(\d+) event-id=(\d+) lpi=(\d+)')
+
+# The lines of the EDU driver for the two ITS claims of docs/gic-its-lpi-design.md
+# (Stage I4 notes). It runs them on AArch64 and skips them with one line on
+# AMD64, where the platform controller retires the vector of a released message.
+# The claim 1 line says whether the message raised while the interrupt was
+# disabled reached the handler after the enable, which the interrupt core does
+# not promise. Both outcomes pass, and the results record which one was seen.
+EDU_CLAIM_LINES = {
+    'arm64': ('EDU MSI claim 1: PASS', 'EDU MSI claim 2: PASS'),
+    'amd64': ('EDU MSI claims: skipped',),
+}
+EDU_STALE_MESSAGE = re.compile(r'EDU MSI claim 1: PASS .*the stale message was (dropped|delivered) after enable')
+
+
+def check_lpi_reuse(text, devices):
+    """Check that a released LPI is given out again.
+
+    The self-test drivers reserve, release and reserve their messages again,
+    and the kernel takes the lowest free LPI. So a later reservation of an
+    event must get an LPI no higher than the first reservation of that event
+    did. When released LPIs stay taken, each reservation gets a higher one.
+    devices are the (ITS, DeviceID) pairs of the self-test functions, and one
+    of them must have reserved an event more than once, so a run that never
+    reserves again does not pass by default. Returns the LPIs of each event
+    in the order they were mapped, and the problems found.
+    """
+    lpis = {}
+    for match in ITS_EVENT_MAPPED_LINE.finditer(text):
+        lpis.setdefault((int(match[1]), int(match[2]), int(match[3])), []).append(int(match[4]))
+    problems = [f'ITS {key[0]} DeviceID {key[1]} EventID {key[2]} got LPIs {values}: a later reservation '
+                'got a higher LPI than the first one' for key, values in sorted(lpis.items())
+                if any(value > values[0] for value in values[1:])]
+    if not any(len(values) > 1 for key, values in lpis.items() if key[:2] in devices):
+        problems.append('no self-test function reserved an event of the ITS a second time')
+    return {f'{key[0]}:{key[1]}:{key[2]}': values for key, values in sorted(lpis.items())}, problems
+
+
+def check_its_delivery(text, modes, errors):
+    """Check that each self-test mode used a controller of the ITS on ARM64.
+
+    modes lists the modes the run requires (MSI for EDU, MSI-X for Rocker).
+    For each, a driver must have selected it on a controller that the
+    kernel created through the ITS, whose device the ITS mapped. errors is
+    QEMU's guest error log, where no line of its ITS or GICv3 model may be.
+    The LPIs of the self-test functions must also be given out again
+    (check_lpi_reuse).
+    """
+    functions = {int(match[3]): (int(match[1]), int(match[2])) for match in ITS_FUNCTION_LINE.finditer(text)}
+    mapped = {(int(match[1]), int(match[2])) for match in ITS_DEVICE_MAPPED_LINE.finditer(text)}
+    selections = [(int(match[1]), match[2], int(match[3])) for match in PCI_IRQ_LINE.finditer(text)]
+    lines = errors.read_text(errors='replace').splitlines() if errors.exists() else []
+    gic = [line for line in lines if GIC_ERROR.match(line)]
+    problems = [f'no {mode} selection on a controller of the ITS' for mode in modes
+                if not any(mode == selected and controller in functions and functions[controller] in mapped
+                           for _, selected, controller in selections)]
+    devices = {functions[controller] for _, selected, controller in selections
+               if selected in modes and controller in functions}
+    lpis, reuse = check_lpi_reuse(text, devices)
+    problems += reuse
+    if gic:
+        problems.append('QEMU\'s ITS or GICv3 model refused the kernel: ' + '; '.join(gic[:5]))
+    return {'its_functions': {str(key): value for key, value in functions.items()},
+            'its_mapped': sorted(mapped), 'selections': selections, 'event_lpis': lpis, 'gic_errors': gic,
+            'other_guest_errors': [line for line in lines if not GIC_ERROR.match(line)], 'problems': problems}
+
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--arch', choices=['amd64', 'arm64'], default='amd64')
     parser.add_argument('--qemu', type=Path, required=True)
     parser.add_argument('--code', type=Path, required=True)
     parser.add_argument('--vars', type=Path, required=True)
@@ -38,12 +134,16 @@ def main():
                         help='Disable Virtio MSI-X and require INTx storage delivery')
     parser.add_argument('--debug-exceptions', action='store_true')
     parser.add_argument('--debug-state', action='store_true', help='Capture QMP state without an exception trace')
+    parser.add_argument('--trace-events', type=Path,
+                        help='File of QEMU trace event names, traced to trace.log in the output directory')
     parser.add_argument('--require', default='PmCreateProcess',
                         help='Serial marker required after the APIC self-test')
     args = parser.parse_args()
     if args.intx and not args.disk:
         parser.error('--intx requires --disk to exercise storage interrupts')
     debug = args.debug_state or args.debug_exceptions
+    if args.arch == 'arm64' and (args.no_hpet or args.kernel_selftest or debug):
+        parser.error('--no-hpet, --kernel-selftest and the debug options require AMD64')
     args.output.mkdir(parents=True, exist_ok=True)
     variables = args.output / 'vars.fd'
     serial = args.output / 'serial.log'
@@ -52,13 +152,21 @@ def main():
     (args.output / 'results.json').unlink(missing_ok=True)
     shutil.copyfile(args.vars, variables)
     serial.write_text('')
-    command = [str(args.qemu), '-machine', 'pc,hpet=off' if args.no_hpet else 'pc', '-accel', 'tcg', '-smp', str(args.smp),
+    errors = args.output / 'guest-errors.log'
+    if args.arch == 'arm64':
+        machine = ['-machine', 'virt-11.1,gic-version=3', '-cpu', 'cortex-a57',
+                   '-d', 'guest_errors', '-D', str(errors.resolve())]
+        esp_device = 'virtio-blk-pci,drive=esp,bootindex=1'
+    else:
+        machine = ['-machine', 'pc,hpet=off' if args.no_hpet else 'pc']
+        esp_device = 'ide-hd,drive=esp,bootindex=1'
+    command = [str(args.qemu)] + machine + ['-accel', 'tcg', '-smp', str(args.smp),
                '-m', '1024', '-display', 'none', '-monitor', 'none', '-net', 'none',
                '-no-reboot', '-serial', f'file:{serial.resolve().as_posix()}',
                '-drive', f'if=pflash,format=raw,readonly=on,file={args.code.resolve().as_posix()}',
                '-drive', f'if=pflash,format=raw,file={variables.resolve().as_posix()}',
                '-drive', f'if=none,id=esp,format=raw,snapshot=on,file=fat:ro:{args.esp.resolve().as_posix()}',
-               '-device', 'ide-hd,drive=esp,bootindex=1']
+               '-device', esp_device]
     if args.disk:
         command += ['-drive', f'if=none,id=osdisk,format=raw,snapshot=on,file={args.disk.resolve().as_posix()}',
                     '-device', 'virtio-blk-pci,drive=osdisk' + (',vectors=0' if args.intx else '')]
@@ -66,6 +174,9 @@ def main():
         command += ['-device', 'edu']
     if args.rocker:
         command += ['-device', 'rocker,name=msix-test']
+    if args.trace_events:
+        command += ['-trace', f'events={args.trace_events.resolve().as_posix()},'
+                              f'file={(args.output / "trace.log").resolve().as_posix()}']
     if debug:
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
@@ -157,8 +268,10 @@ def main():
                 intx_ready = (not args.intx or
                               ('OnEvent interrupt status=0x1' in text and
                                'VirtioSplitQueuePoll queue=' in text))
+                # The EDU driver prints its claim lines before its PASS line.
+                claims = {line: line in text for line in EDU_CLAIM_LINES[args.arch]} if args.edu else {}
                 ready = (kernel_ready and intx_ready and len(online) == args.smp - 1 and
-                        (not args.edu or 'EDU MSI self-test: PASS' in text) and
+                        (not args.edu or 'EDU MSI self-test: PASS' in text) and all(claims.values()) and
                         (not args.rocker or 'ROCKER MSI-X self-test: PASS' in text) and
                         args.require in text)
                 # Slow userspace startup must not consume the observation window.
@@ -167,7 +280,15 @@ def main():
                     ready_since = time.monotonic()
                     print(f'SMP={args.smp}: all boot milestones reached; observing for 40 seconds', flush=True)
                 if ready and time.monotonic() - ready_since >= 40:
-                    result = {'pass': True, 'cpus': args.smp,
+                    its = None
+                    if args.arch == 'arm64':
+                        modes = (['MSI'] if args.edu else []) + (['MSI-X'] if args.rocker else [])
+                        its = check_its_delivery(text, modes, errors)
+                    result = {'pass': its is None or not its['problems'],
+                              'arch': args.arch, 'its': its, 'edu_claims': claims,
+                              'edu_stale_message': next((match[1] for match in EDU_STALE_MESSAGE.finditer(text)),
+                                                        None),
+                              'cpus': args.smp,
                               'kernel_selftest': args.kernel_selftest,
                               'edu_msi': args.edu, 'rocker_msix': args.rocker,
                               'forced_intx': args.intx,
@@ -176,6 +297,8 @@ def main():
                               'observed_seconds': time.monotonic() - ready_since}
                     (args.output / 'results.json').write_text(json.dumps(result, indent=2))
                     print(f'SMP={args.smp}: boot observation complete; serial log: {serial}', flush=True)
+                    if not result['pass']:
+                        raise RuntimeError(f"ITS delivery checks failed: {its['problems']}")
                     return
                 time.sleep(1)
             raise RuntimeError(f'No completed self-test boot before timeout; see {serial}')

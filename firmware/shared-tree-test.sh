@@ -146,8 +146,8 @@ mutations = {
     "call-ended-controller": ("services/deviced/dependency/controller/calls.c",
                               "    if (controller->State == DmControllerEnded) {\n        return OS_ENOTCONNECTED;\n    }\n    return OS_EOK;",
                               "    return OS_EOK;"),
-    "no-deadline": ("services/deviced/dependency/controller/calls.c",
-                    "if (!DmTimeBefore(&now, &deadline)) {", "if (0) {"),
+    "no-deadline": ("librt/libddk/ipc/request-wait.c",
+                    "if (!__TimeBefore(&now, deadline)) {", "if (0) {"),
     "supply-ignore-opt-out": ("services/deviced/dependency/consumer/prepare.c",
                               "!(managed & (1U << index))", "1"),
     "regulator-flag-polarity": ("services/deviced/firmware/bindings/regulators.c",
@@ -337,7 +337,7 @@ PYTHON
                 macro=CONTROLLER_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             fixed-clock-zero-rate|fixed-clock-any-node|pins-without-default)
                 macro=DEPENDENCIES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            no-deadline) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            no-deadline) macro=REQUEST_WAIT_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             supply-ignore-opt-out) macro=CONSUMER_PREPARE_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             regulator-flag-polarity) macro=REGULATORS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             regulator-gpio-unsupported|regulator-selector-unsupported)

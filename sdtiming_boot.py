@@ -44,7 +44,9 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -76,8 +78,15 @@ class QemuSession:
         self.replies = queue.Queue()
         self.reader = threading.Thread(target=self._read_replies, daemon=True)
         self.reader.start()
-        self._receive()
-        self.execute('qmp_capabilities')
+        # The caller gets no session to quit when the QMP greeting fails, so
+        # QEMU is ended here. QMP's quit command is refused before the
+        # capabilities are agreed, so QEMU is ended by signal.
+        try:
+            self._receive()
+            self.execute('qmp_capabilities')
+        except BaseException:
+            self._stop()
+            raise
 
     def _read_replies(self):
         for line in self.process.stdout:
@@ -113,6 +122,14 @@ class QemuSession:
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
+            self._stop()
+
+    def _stop(self):
+        """End QEMU by force if it still runs, reap it and close the log.
+        SIGINT and SIGTERM are held back meanwhile, so a second Ctrl-C can't
+        cut this short."""
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        try:
             if self.process.poll() is None:
                 self.process.terminate()
                 try:
@@ -122,6 +139,17 @@ class QemuSession:
                     self.process.wait()
             self.reader.join(timeout=5)
             self.log.close()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU. Later SIGTERMs are ignored, so
+    they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
 
 
 def qemu_command(executable, arch, memory_mib, out, firmware, disk, card, emmc):
@@ -224,6 +252,7 @@ def main():
     parser.add_argument('--expect-timing', choices=['default speed', 'high speed'], default='high speed')
     parser.add_argument('--expect-clock-hz', type=int, default=26000000)
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     size = args.card_size_mib
     if size <= 0 or size & (size - 1):
         parser.error('--card-size-mib must be a power of two')

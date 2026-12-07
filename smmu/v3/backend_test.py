@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 SHARED = Path("kernel/arch/aarch64/smmu")
+IOMMU = Path("kernel/memory/dma/iommu")
 V3 = SHARED / "v3"
 TESTS = Path("testing/smmu/v3")
 MUTEX = """#ifndef __VALI_MUTEX_H__
@@ -132,9 +133,10 @@ def prepare(output):
     # normal layout; no build ever patches the working tree to inject a fault.
     paths = list((ROOT / V3).glob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
     paths += [ROOT / ("kernel/arch/aarch64/smmu/" + name) for name in
-              ("memory.c", "memory.h", "stage2.h", "stage2-table.c", "stage2-table.h",
-               "description.h", "deadline.c", "deadline.h", "mmio.h", "unit-common.c",
-               "unit-common.h")]
+              ("stage2.h", "stage2-format.c", "stage2-format.h", "description.h", "mmio.h")]
+    paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
+                                               "page-table.c", "page-table.h", "unit-base.c",
+                                               "unit-base.h")]
     paths += [ROOT / ("kernel/memory/dma/" + name) for name in
               ("backend.h", "private.h", "iova.h", "unit.c")]
     paths += [ROOT / "kernel/arch/aarch64/common/device.h",
@@ -166,11 +168,13 @@ def host_run(output, mutation=None):
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / V3).glob("*.c")) + list((output / TESTS).glob("*.c"))
-    sources += [output / ("kernel/arch/aarch64/smmu/" + name) for name in ("memory.c", "stage2-table.c", "deadline.c", "unit-common.c")]
+    sources += [output / SHARED / "stage2-format.c"]
+    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
     sources += [output / "kernel/memory/dma/unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
         "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
-        "kernel/memory/dma/iova.c", "librt/libds/rbtree.c", "librt/libds/list.c")]
+        "kernel/memory/dma/iova.c", "librt/libds/rbtree.c", "librt/libds/list.c",
+        "librt/libds/sparse_array.c")]
     binary = output / "backend-test"
     subprocess.run(flags + [str(path) for path in sources] +
                    ["-Wl,--wrap=SystemMemoryReleaseAllocation", "-o", str(binary)], check=True)
@@ -193,16 +197,21 @@ def compile_target(output):
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
-    shared = [ROOT / SHARED / name for name in ("stage2-table.c", "deadline.c", "unit-common.c")]
+    shared = [ROOT / SHARED / "stage2-format.c"]
+    shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
     for source in list((ROOT / V3).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
     for name in ("smmuv3", "private", "registers"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / V3 / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("deadline", "mmio", "unit-common"):
+    for name in ("mmio", "stage2-format"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / SHARED / (name + ".h")) + '"\n')
+        subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
+    for name in ("deadline", "memory", "page-table", "unit-base"):
+        header = output / "header.c"
+        header.write_text('#include "' + str(ROOT / IOMMU / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
     print("SMMUv3: AArch64 production sources and standalone headers passed", flush=True)
 
@@ -222,19 +231,33 @@ def run_mutations(output):
         ('set global abort', V3 / 'unit.c',
          'gbpa | SMMUV3_GBPA_ABORT | SMMUV3_GBPA_UPDATE', 'gbpa | SMMUV3_GBPA_UPDATE'),
         ('check register completion', V3 / 'unit.c',
-         'if ((__SMMUv3Read32(unit->Common.Registers, offset) & mask) == expected) {', 'if (true) {'),
-        ('preserve arena on cleanup failure', SHARED / 'unit-common.c',
-         'if (common->CompletionUnreliable || common->Memory.State == ArmSMMUMemoryFailed) {', 'if (false) {'),
+         'if ((__SMMUv3Read32(unit->Base.Registers, offset) & mask) == expected) {', 'if (true) {'),
+        ('budget begins after the control memory', V3 / 'unit.c',
+         '    status = __AllocateControlMemory(unit);\n    if (status != OS_EOK) {\n'
+         '        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n'
+         '            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n\n'
+         '    // Nothing has been written to the hardware yet. If the budget cannot\n'
+         '    // begin, the start fails and SMMUv3UnitDestroy frees the control memory\n'
+         '    // without stopping the hardware.\n'
+         '    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n'
+         '    if (status != OS_EOK) {\n        return status;\n    }\n',
+         '    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n'
+         '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+         '    status = __AllocateControlMemory(unit);\n    if (status != OS_EOK) {\n'
+         '        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n'
+         '            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n'),
+        ('preserve arena on cleanup failure', IOMMU / 'unit-base.c',
+         'if (base->CompletionUnreliable || base->Memory.State == DMAIOMMUMemoryFailed) {', 'if (false) {'),
         ('software-only probe destruction', V3 / 'unit.c',
          'unit->StartProgress != SMMUv3NoWrites && unit->CloseProgress != SMMUv3CloseHardwareStopped', 'unit->CloseProgress != SMMUv3CloseHardwareStopped'),
-        ('failed startup poll is busy', SHARED / 'unit-common.c',
-         'if (status == OS_EOK && state == ArmSMMUUnitStartFailed) {', 'if (false) {'),
-        ('one caller starts the unit', SHARED / 'unit-common.c',
-         'if (!atomic_compare_exchange_strong(&common->State, &expected, ArmSMMUUnitStarting)) {', 'if (false) {'),
-        ('live spaces block destruction', SHARED / 'unit-common.c',
-         'if (common->Spaces.count != 0 ||', 'if (false ||'),
-        ('failure latches unreliable completion', SHARED / 'unit-common.c',
-         '    common->CompletionUnreliable = true;\n    DMAIOMMUUnitFail(common->Backend, status);', '    DMAIOMMUUnitFail(common->Backend, status);'),
+        ('failed startup poll is busy', IOMMU / 'unit-base.c',
+         'if (status == OS_EOK && state == DMAIOMMUUnitBaseStartFailed) {', 'if (false) {'),
+        ('one caller starts the unit', IOMMU / 'unit-base.c',
+         'if (!atomic_compare_exchange_strong(&base->State, &expected, DMAIOMMUUnitBaseStarting)) {', 'if (false) {'),
+        ('live spaces block destruction', IOMMU / 'unit-base.c',
+         'if (base->Spaces.count != 0 ||', 'if (false ||'),
+        ('failure latches unreliable completion', IOMMU / 'unit-base.c',
+         '    base->CompletionUnreliable = true;\n    DMAIOMMUUnitFail(base->Backend, status);', '    DMAIOMMUUnitFail(base->Backend, status);'),
         ('wait for final sync', V3 / 'queue.c',
          'unit->CommandsCompleted >= batch->EndPosition', 'unit->CommandsCompleted + 1 >= batch->EndPosition'),
         ('save submitted batch', V3 / 'queue.c',
@@ -243,7 +266,7 @@ def run_mutations(output):
          'advance > unit->CommandsSubmitted - unit->CommandsCompleted', 'false'),
         ('ignore stale error bits', V3 / 'queue.c',
          'if (unit->CommandsCompleted > unit->CommandsSubmitted ||', 'if ((consumer & SMMUV3_QUEUE_ERROR_MASK) != 0 || unit->CommandsCompleted > unit->CommandsSubmitted ||'),
-        ('bound deadline', SHARED / 'deadline.c',
+        ('bound deadline', IOMMU / 'deadline.c',
          '>= deadline->Budget', '>= deadline->Budget * 2'),
         ('fail on global error', V3 / 'fault.c',
          'if (errors != 0) {', 'if (false) {'),
@@ -294,14 +317,14 @@ def run_mutations(output):
          ''),
         ('overflow keeps the unit healthy', V3 / 'fault.c',
          '    fault->Kind = DMAIOMMUFaultReportsLost;',
-         '    ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);\n    fault->Kind = DMAIOMMUFaultReportsLost;'),
+         '    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);\n    fault->Kind = DMAIOMMUFaultReportsLost;'),
         ('overflow record takes a slot', V3 / 'fault.c',
          'if (events > capacity - count) {', 'if (events > capacity) {'),
         ('capacity bounds reads', V3 / 'fault.c',
          'if (events > capacity - count) {', 'if (false) {'),
         ('records survive a unit failure', V3 / 'fault.c',
          '    *countOut = count;\n    return DMAIOMMUUnitCheck',
-         '    *countOut = DMAIOMMUUnitCheck(unit->Common.Backend) == OS_EOK ? count : 0;\n    return DMAIOMMUUnitCheck'),
+         '    *countOut = DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK ? count : 0;\n    return DMAIOMMUUnitCheck'),
         ('broken queue pointers fail the unit', V3 / 'fault.c',
          'if (available > queueSize) {', 'if (false) {'),
         ('clear countOut on invalid arguments', V3 / 'unit.c',
@@ -310,16 +333,16 @@ def run_mutations(output):
          'countOut == NULL || capacity == 0) {', 'countOut == NULL) {'),
         ('return poll record count', V3 / 'unit.c',
          '    *countOut = request.Count;\n', ''),
-        ('read-only permission', SHARED / 'stage2-table.c',
-         'if (config->Direction != DMAToDevice) {', 'if (true) {'),
-        ('write-only permission', SHARED / 'stage2-table.c',
-         'if (config->Direction != DMAFromDevice) {', 'if (true) {'),
-        ('execute never', SHARED / 'stage2-table.c',
+        ('read-only permission', SHARED / 'stage2-format.c',
+         'if (direction != DMAToDevice) {', 'if (true) {'),
+        ('write-only permission', SHARED / 'stage2-format.c',
+         'if (direction != DMAFromDevice) {', 'if (true) {'),
+        ('execute never', SHARED / 'stage2-format.c',
          'ARM_SMMU_S2_ACCESS_FLAG | ARM_SMMU_S2_EXECUTE_NEVER |', 'ARM_SMMU_S2_ACCESS_FLAG |'),
-        ('record installed prefix', SHARED / 'stage2-table.c',
-         'mapping->InstalledBytes += ARM_SMMU_S2_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * ARM_SMMU_S2_PAGE_SIZE;'),
-        ('clear removed leaf', SHARED / 'stage2-table.c',
-         '*leaf = ARM_SMMU_S2_INVALID;', '(void)leaf;'),
+        ('record installed prefix', IOMMU / 'page-table.c',
+         'mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;'),
+        ('clear removed leaf', IOMMU / 'page-table.c',
+         '*leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;', '(void)leaf;'),
         ('complete removal invalidation', V3 / 'table.c',
          '    status = SMMUv3CommandBatchRun(space->Unit, &mapping->Batch, &deadline);\n'
          '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
@@ -341,8 +364,60 @@ def run_mutations(output):
          'entry[0] = SMMUV3_STE_ABORT;', 'entry[0] = SMMUV3_STE_STAGE2;'),
         ('preserve disconnect retry batch', V3 / 'stream.c',
          'if (connection->Batch.Count == 0) {', 'if (true) {'),
+        ('lower wide hardware to the maximum width', V3 / 'unit.c',
+         'if (unit->SIDBits > SMMUV3_MAX_SID_BITS) {', 'if (false) {'),
+        ('keep a narrower hardware width', V3 / 'unit.c',
+         'if (unit->SIDBits > SMMUV3_MAX_SID_BITS) {', 'if (true) {'),
+        ('maximum width covers 20 bits', V3 / 'private.h',
+         '#define SMMUV3_MAX_SID_BITS 20U', '#define SMMUV3_MAX_SID_BITS 19U'),
+        ('LOG2SIZE carries the selected width', V3 / 'unit.c',
+         '(SMMUV3_STREAM_SPLIT << SMMUV3_STRTAB_SPLIT_SHIFT) | unit->SIDBits);',
+         '(SMMUV3_STREAM_SPLIT << SMMUV3_STRTAB_SPLIT_SHIFT) | 16U);'),
+        ('root sized by the slot count', V3 / 'unit.c',
+         'size_t  rootLength = (size_t)unit->StreamTableCount * sizeof(uint64_t);',
+         'size_t  rootLength = 8192;'),
+        ('SID check uses the selected width', V3 / 'stream.c',
+         'if ((sid >> SMMUV3_STREAM_SPLIT) >= unit->StreamTableCount) {', 'if (sid >= (1U << 16)) {'),
+        ('teardown visits every record leaf', V3 / 'unit.c',
+         '    return 0;\n}\n\n// Return all stream tables', '    return 1;\n}\n\n// Return all stream tables'),
+        ('teardown stops at the first failure', V3 / 'unit.c',
+         '        return 1;\n    }\n    return 0;\n}', '        return 0;\n    }\n    return 0;\n}'),
+        ('teardown returns the first failure', V3 / 'unit.c',
+         '    if (walk.Status != OS_EOK) {\n        return walk.Status;\n    }', '    if (false) {\n        return walk.Status;\n    }'),
+        ('record array covers every slot', V3 / 'unit.c',
+         '            unit->StreamTableCount) != 0) {', '            unit->StreamTableCount / 2U) != 0) {'),
+        ('leaf holds 128 records', V3 / 'private.h',
+         '#define SMMUV3_STREAM_RECORDS_PER_LEAF 128U', '#define SMMUV3_STREAM_RECORDS_PER_LEAF 64U'),
+        ('prepare reserves the records', V3 / 'stream.c',
+         'if (sparse_array_reserve(&unit->StreamTables, slot, &record) != 0) {',
+         'if (sparse_array_lookup(&unit->StreamTables, slot) == (void*)&record) {'),
+        ('failed leaf allocation returns OS_EOOM', V3 / 'stream.c',
+         '                  slot, unit->Description.RegisterBase);\n            return OS_EOOM;',
+         '                  slot, unit->Description.RegisterBase);\n            return OS_EOK;'),
+        ('missing record reads as unreserved', V3 / 'stream.c',
+         '    if (table == NULL) {\n        return false;\n    }', '    if (table == NULL) {\n        return true;\n    }'),
+        ('missing reserved record fails the unit', V3 / 'stream.c',
+         'return DMAIOMMUUnitBaseFail(&unit->Base, OS_EUNKNOWN);', 'return OS_EUNKNOWN;'),
+        ('connect stops at a missing record', V3 / 'stream.c',
+         '        return status;\n    }\n    entry = __GetStreamEntry(table, sid);',
+         '        return OS_EOK;\n    }\n    entry = __GetStreamEntry(table, sid);'),
+        ('disconnect stops at a missing record', V3 / 'stream.c',
+         '                return status;\n            }\n\n            entry = __GetStreamEntry(table, sid);',
+         '                return OS_EOK;\n            }\n\n            entry = __GetStreamEntry(table, sid);'),
+        ('destroy frees the connection after a missing record', V3 / 'stream.c',
+         '    if (status != OS_EOK) {\n        ERROR("SMMUv3HardwareIDsDestroy: releasing',
+         '    if (status != OS_EOK) {\n        return;\n        ERROR("SMMUv3HardwareIDsDestroy: releasing'),
+        ('rollback frees every new page', V3 / 'stream.c',
+         'for (uint32_t index = 0; index < newSlotCount; index++) {',
+         'for (uint32_t index = 0; index + 1 < newSlotCount; index++) {'),
+        ('rollback records the new slot', V3 / 'stream.c',
+         'newSlots[*newSlotCount] = slot;', 'newSlots[*newSlotCount] = hardwareIDs[0] >> SMMUV3_STREAM_SPLIT;'),
+        ('relative flag alone is not a preset', V3 / 'registers.h',
+         '#define SMMUV3_IDR1_PRESET         ((1U << 30) | (1U << 29))',
+         '#define SMMUV3_IDR1_PRESET         ((1U << 30) | (1U << 29) | (1U << 28))'),
         ('level-one root geometry', V3 / 'unit.c',
-         'unit->Stage2.RootLevel = unit->AddressBits > 39U ? 0U : 1U;', 'unit->Stage2.RootLevel = 0;'),
+         'unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->AddressBits);',
+         'unit->Stage2.Format = ArmSMMUStage2FormatGet(48U);'),
         ('cap output to 48 bits', V3 / 'unit.c',
          'unit->AddressEncoding = outputAddressEncoding > 5U ? 5U : outputAddressEncoding;',
          'unit->AddressEncoding = outputAddressEncoding;'),

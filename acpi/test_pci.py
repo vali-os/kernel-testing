@@ -34,6 +34,7 @@ cases = [
     ('pci-links', ['testing/acpi/pci_links_test.c', 'librt/libds/list.c']),
     ('pci-swizzle', ['testing/acpi/pci_swizzle_test.c']),
     ('pci-config', ['testing/acpi/pci_config_test.c']),
+    ('pci-config-arm64', ['testing/acpi/pci_config_test.c']),
     ('pci-roots', ['testing/acpi/pci_roots_test.c']),
     ('pci-windows', ['testing/acpi/pci_windows_test.c']),
     ('pci-prt', ['testing/acpi/pci_prt_test.c']),
@@ -72,7 +73,7 @@ _Static_assert(AcpiPciQueryInterrupt == 2, "existing query kinds");
                           "librt/libfdt/include", "librt/libgracht/include", "services/deviced", "services/deviced/include"):
             command += ["-I" + str(ROOT / directory)]
         sources = [str(source), str(ROOT / "kernel/acpi/pci-dma.c"), str(ROOT / "kernel/acpi/pci-roots.c"),
-                   str(ROOT / "kernel/acpi/irq.c"),
+                   str(ROOT / "kernel/acpi/irq.c"), str(ROOT / "kernel/acpi/pci-config.c"),
                    str(ROOT / "services/deviced/bus/pci/dma.c"),
                    str(ROOT / "services/deviced/bus/pci/host-windows.c"),
                    str(ROOT / "services/deviced/bus/pci/discovery.c"),
@@ -149,6 +150,22 @@ def run_mutations(output):
          "root->Value.DmaStatus = ArchAcpiGetPciDma(handle, &root->Value, &root->Value.Dma);",
          "ArchAcpiGetPciDma(handle, &root->Value, &root->Value.Dma); root->Value.DmaStatus = OS_EOK;"),
     )
+    # Configuration space is mapped the same way on every architecture.
+    config_mutations = (
+        ("config Device flag", "MAPPING_COMMIT | MAPPING_NOCACHE | MAPPING_DEVICE | MAPPING_PERSISTENT",
+         "MAPPING_COMMIT | MAPPING_NOCACHE | MAPPING_PERSISTENT"),
+        ("config NOCACHE flag", "MAPPING_COMMIT | MAPPING_NOCACHE | MAPPING_DEVICE | MAPPING_PERSISTENT",
+         "MAPPING_COMMIT | MAPPING_DEVICE | MAPPING_PERSISTENT"),
+        ("config unmap dropped", "    status = MemorySpaceUnmap(GetDomainMemorySpace(), mapping, 4096);",
+         "    status = OS_EOK;"),
+        ("config unmap failure ignored", "        return AE_ERROR;\n    }\n    return AE_OK;", "    }\n    return AE_OK;"),
+        ("config map failure not logged",
+         '        ERROR("ACPI PCI: mapping configuration space at 0x%llx failed: %u",\n'
+         '              (unsigned long long)physical, status);\n', ""),
+        ("config barrier removed", "    mb();\n", ""),
+    )
+    mutations += tuple((name, "kernel/acpi/pci-config.c", "PCI_CONFIG_SOURCE", "pci_config_test.c", before, after)
+                       for name, before, after in config_mutations)
     mutations += (("legacy ACPI policy", "services/deviced/bus/pci/hosts/legacy.c", "PCI_LEGACY_DMA_SOURCE", "pci_dma_host_test.c",
                    "host->AcpiRootId != 0", "false"),)
     mutations += (("_SRS buffer release", "kernel/acpi/irq.c", "ACPI_PCI_IRQ_SOURCE", "pci_links_test.c",

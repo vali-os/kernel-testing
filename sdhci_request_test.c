@@ -134,6 +134,13 @@ static char               g_order[32];
 static uint32_t           g_orderLength;
 // Set while the test's Complete function runs.
 static bool               g_inComplete;
+// Re-tuning event model. g_retuneLatched is set when the host latches
+// SDHCI_INT_RETUNING and cleared when a tuning starts (Execute Tuning).
+// With g_retuneStaysSet the bit stays set in the status register until
+// then, whatever is written to clear it, while its status enable bit is
+// set. Without it, the bit is write-one-to-clear like the others.
+static bool               g_retuneStaysSet;
+static bool               g_retuneLatched;
 
 // ---------------------------------------------------------------------------
 // Scripted hardware
@@ -192,6 +199,9 @@ __ApplyEvent(
             enabled = __LoadRegister(SDHCI_INTERRUPT_ENABLE, 4);
             __StoreRegister(SDHCI_INTERRUPT_STATUS, 4,
                 __LoadRegister(SDHCI_INTERRUPT_STATUS, 4) | (event->Value & enabled));
+            if ((event->Value & enabled & SDHCI_INT_RETUNING) != 0) {
+                g_retuneLatched = true;
+            }
             break;
         case ScriptPoke:
             __StoreRegister(event->Offset, event->Width, event->Value);
@@ -244,6 +254,24 @@ __OnRead(
     }
 }
 
+// The re-tuning model after a register write: a tuning start ends the
+// host's request, and a bit that stays set comes back after the fast
+// handler's acknowledge. The worker never writes the bit to the status
+// register.
+static void
+__ModelRetune(
+    _In_ uint32_t offset,
+    _In_ uint32_t value)
+{
+    if (offset == SDHCI_HOST_CONTROL2 && (value & SDHCI_HOST_CONTROL2_EXEC_TUNING) != 0) {
+        g_retuneLatched = false;
+    }
+    if (g_retuneStaysSet && g_retuneLatched &&
+        (__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) & SDHCI_INT_RETUNING) != 0) {
+        __StoreRegister(SDHCI_INTERRUPT_STATUS, 4, __LoadRegister(SDHCI_INTERRUPT_STATUS, 4) | SDHCI_INT_RETUNING);
+    }
+}
+
 static void
 __OnWrite(
     _In_ uint32_t offset,
@@ -252,6 +280,8 @@ __OnWrite(
 {
     const struct CommandPlan* plan;
     uint32_t                  i;
+
+    __ModelRetune(offset, value);
 
     // The upper half of a 32-bit write at 0x0C, or a 16-bit write at 0x0E,
     // starts a command.
@@ -357,6 +387,7 @@ __FastWrite(
     if (!__StoreStatusWrite((uint32_t)offset, 4, (uint32_t)value)) {
         __StoreRegister((uint32_t)offset, 4, (uint32_t)value);
     }
+    __ModelRetune((uint32_t)offset, (uint32_t)value);
     return OS_EOK;
 }
 
@@ -564,6 +595,8 @@ __ResetTest(void)
     g_onComplete = NULL;
     memset(g_order, 0, sizeof(g_order));
     g_orderLength = 0;
+    g_retuneStaysSet = false;
+    g_retuneLatched = false;
 }
 
 // Every SDHCI_SLOT_* bit, and the bits the test slot keeps from the PCI
@@ -2754,7 +2787,12 @@ __OnHostEvent(
     g_hostEvents[g_hostEventCount] = event;
     g_hostEventTimes[g_hostEventCount] = g_nowUs;
     g_hostEventCount++;
-    __Note(event == SDHostEventCardInserted ? 'I' : event == SDHostEventCardRemoved ? 'X' : 'F');
+    switch (event) {
+        case SDHostEventCardInserted: __Note('I'); break;
+        case SDHostEventCardRemoved: __Note('X'); break;
+        case SDHostEventFailed: __Note('F'); break;
+        default: __Note('T'); break;
+    }
 }
 
 static void
@@ -3621,12 +3659,14 @@ __SignalAt180(
     return OS_EOK;
 }
 
-// A host that tunes: version 3.00 with SDR104, a board that allows HS200
-// and a slot at 1.8 V. The bus runs at HS200 and 200 MHz on four lines.
-// boardFlags says which PCI slot flags the test slot keeps.
+// A host that tunes: version 3.00 with the high capabilities word
+// capabilities1, which lists SDR104, a board that allows HS200 and a slot at
+// 1.8 V. The bus runs at HS200 and 200 MHz on four lines. boardFlags says
+// which PCI slot flags the test slot keeps.
 static void
-__SetupTuningWith(
-    _In_ uint32_t boardFlags)
+__SetupTuningHost(
+    _In_ uint32_t boardFlags,
+    _In_ uint32_t capabilities1)
 {
     SDBusSettings_t settings = {
         .ClockHz = 200000000U,
@@ -3639,7 +3679,7 @@ __SetupTuningWith(
     uint32_t        clockHz;
 
     __DefaultHost();
-    __StoreRegister(SDHCI_CAPABILITIES1, 4, SDHCI_CAPS1_SDR104);
+    __StoreRegister(SDHCI_CAPABILITIES1, 4, capabilities1);
     __ResetTest();
     g_variant.WriteDelayUs = __TestWriteDelayUs;
     g_boardFlags = boardFlags | SDHCI_BOARD_MMC_HS200;
@@ -3654,6 +3694,15 @@ __SetupTuningWith(
     assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
     assert(clockHz == 200000000U);
     assert(__LoadRegister(SDHCI_HOST_CONTROL2, 2) == HS200_CONTROL2);
+}
+
+// The tuning host of a re-tuning mode 1 host (the mode field is zero), as
+// in most cases below.
+static void
+__SetupTuningWith(
+    _In_ uint32_t boardFlags)
+{
+    __SetupTuningHost(boardFlags, SDHCI_CAPS1_SDR104);
 }
 
 static void
@@ -4551,6 +4600,339 @@ __TestSdTuningRefused(void)
     printf("SDHCI SD tuning refusals passed\n");
 }
 
+// ---------------------------------------------------------------------------
+// Re-tuning event
+// ---------------------------------------------------------------------------
+
+#define RETUNE SDHCI_INT_RETUNING
+// The high capabilities word of a host with SDR104 in re-tuning mode 3, as
+// the Compute Module 5 and Raspberry Pi 4 hosts report.
+#define RETUNE_MODE3_CAPS1 (SDHCI_CAPS1_SDR104 | (SDHCI_CAPS1_RETUNING_MODE_3 << SDHCI_CAPS1_RETUNING_MODE_SHIFT))
+
+// A tuning host with the given high capabilities word, with the test's
+// event handler set.
+static void
+__SetupRetune(
+    _In_ uint32_t boardFlags,
+    _In_ uint32_t capabilities1)
+{
+    __SetupTuningHost(boardFlags, capabilities1);
+    g_hostEventCount = 0;
+    g_inOperation = false;
+    g_inWork = false;
+    g_removalArmed = false;
+    g_debounceStep = g_controller.CardDetect.Work.Function;
+    g_controller.CardDetect.Work.Function = __WrappedDebounceStep;
+    assert(__SetHandler(__OnHostEvent) == OS_EOK);
+}
+
+// One tuning request that finds its point with the first block.
+static void
+__TuneOnce(void)
+{
+    SDRequest_t request = __Tuning(128);
+
+    g_tuningCommandsToEnd = 1;
+    g_tuningFindsPoint = true;
+    g_completions = 0;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    g_completions = 0;
+}
+
+// Whether the re-tuning event is in both masks and both enable registers.
+static void
+__ExpectRetuneWatch(
+    _In_ bool watched)
+{
+    uint32_t bit = watched ? RETUNE : 0;
+
+    assert((g_controller.Interrupt.Masks.StatusEnable & RETUNE) == bit);
+    assert((g_controller.Interrupt.Masks.SignalEnable & RETUNE) == bit);
+    assert((__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) & RETUNE) == bit);
+    assert((__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) & RETUNE) == bit);
+}
+
+static void
+__NoteCompletion(
+    _In_ SDRequest_t* request)
+{
+    (void)request;
+    __Note('C');
+}
+
+// The event is watched only on a host in mode 2 or 3, only after a tuning
+// that succeeded, and never in polling mode. While watched, every mask write
+// carries it.
+static void
+__TestRetuneWatch(void)
+{
+    SDRequest_t request;
+    uint32_t    start;
+
+    __SetupRetune(BOARD_FLAGS_ALL, RETUNE_MODE3_CAPS1);
+    __ExpectRetuneWatch(false);
+    __TuneOnce();
+    __ExpectRetuneWatch(true);
+    assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == (SDHCI_INT_HANDLED | CR | RETUNE));
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == (CR | RETUNE));
+
+    // A read arms and disarms with the bit in place.
+    request = __Data(17, SDDataRead, 1, SDStopNone);
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    start = g_eventCount;
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectResult(OS_EOK, 0);
+    assert(__Find(EventWrite, SDHCI_INTERRUPT_SIGNAL, SDHCI_INT_HANDLED | CR | RETUNE, start) >= 0);
+    __ExpectRetuneWatch(true);
+
+    // A card change rebuilds the card detect masks and keeps the watch.
+    __CardAt(g_nowUs + 100, false);
+    __RunUntil(g_nowUs + 500000);
+    assert(g_hostEventCount == 1 && g_hostEvents[0] == SDHostEventCardRemoved);
+    __ExpectRetuneWatch(true);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == (CI | RETUNE));
+    __Teardown();
+
+    // Mode 1 asks with its timer, so the event is never watched.
+    __SetupRetune(BOARD_FLAGS_ALL, SDHCI_CAPS1_SDR104);
+    __TuneOnce();
+    __ExpectRetuneWatch(false);
+    __AddStatus(g_nowUs + 100, RETUNE);
+    __RunUntil(g_nowUs + 1000);
+    assert(g_hostEventCount == 0);
+    __Teardown();
+
+    // Polling keeps the signal enable register at zero, so nothing is
+    // watched there.
+    __SetupRetune(BOARD_FLAGS_ALL & ~SDHCI_BOARD_CARD_DETECT, RETUNE_MODE3_CAPS1);
+    g_delayLimitHz = 200000000U;
+    __TuneOnce();
+    __ExpectRetuneWatch(false);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == 0);
+    __Teardown();
+    printf("SDHCI re-tuning watch passed\n");
+}
+
+// A latched event gives one host event and ends the watch. A second one
+// gives nothing until the next tuning has succeeded.
+static void
+__TestRetuneEvent(void)
+{
+    uint64_t latchUs;
+
+    __SetupRetune(BOARD_FLAGS_ALL, RETUNE_MODE3_CAPS1);
+    __TuneOnce();
+    latchUs = g_nowUs + 100;
+    __AddStatus(latchUs, RETUNE);
+    __RunUntil(g_nowUs + 1000);
+    __ExpectEvent(0, SDHostEventRetuneWanted, latchUs);
+    assert(g_hostEventCount == 1);
+    assert(strstr(g_log, "SDHCI 7: the host asks to be tuned again") != NULL);
+    __ExpectRetuneWatch(false);
+    assert((__LoadRegister(SDHCI_INTERRUPT_STATUS, 4) & RETUNE) == 0);
+
+    __AddStatus(g_nowUs + 100, RETUNE);
+    __RunUntil(g_nowUs + 1000);
+    assert(g_hostEventCount == 1);
+
+    __TuneOnce();
+    __ExpectRetuneWatch(true);
+    latchUs = g_nowUs + 100;
+    __AddStatus(latchUs, RETUNE);
+    __RunUntil(g_nowUs + 1000);
+    __ExpectEvent(1, SDHostEventRetuneWanted, latchUs);
+    assert(g_hostEventCount == 2);
+    __Teardown();
+    printf("SDHCI re-tuning event passed\n");
+}
+
+// The watch ends with every call that drops the tuning result: SetBus, a
+// full reset, the start of a new tuning and a tuning that fails. The end of
+// the worker loop ends it too.
+static void
+__TestRetuneWatchEnds(void)
+{
+    SDBusSettings_t settings;
+    SDRequest_t     request;
+    uint32_t        clockHz;
+
+    __SetupRetune(BOARD_FLAGS_ALL, RETUNE_MODE3_CAPS1);
+    __TuneOnce();
+    settings = g_controller.Bus.Settings;
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
+    __ExpectRetuneWatch(false);
+
+    __TuneOnce();
+    __ExpectRetuneWatch(true);
+    assert(__HostReset() == OS_EOK);
+    __ExpectRetuneWatch(false);
+
+    // The new tuning ends the watch before it limits the enables, and the
+    // limit holds the tuning bit alone.
+    __TuneOnce();
+    __ExpectRetuneWatch(true);
+    g_tuningBlockDelayUs = 1000;
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    (void)__Step();
+    assert(g_controller.Request.Phase == SDHCIPhaseTuningBlock);
+    assert((g_controller.Interrupt.Masks.StatusEnable & RETUNE) == 0);
+    assert((g_controller.Interrupt.Masks.SignalEnable & RETUNE) == 0);
+    assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == BRR);
+    __Run();
+    __ExpectTuningResult(OS_EOK, 0);
+    g_completions = 0;
+    __ExpectRetuneWatch(true);
+
+    // A tuning whose first block never arrives fails, and the host samples
+    // at its untuned point.
+    g_tuningCommandsToEnd = FOREVER;
+    g_tuningBlockMissingAt = 1;
+    __Plan(0, 100, CC);
+    __Plan(0, 300, TC);
+    request = __Tuning(128);
+    assert(__Submit(&request) == OS_EOK);
+    __Run();
+    __ExpectTuningResult(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT);
+    __ExpectRetuneWatch(false);
+    g_tuningBlockMissingAt = 0;
+
+    __TuneOnce();
+    __ExpectRetuneWatch(true);
+    assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
+    __ExpectRetuneWatch(false);
+    __DestroyAll(&g_controller);
+    printf("SDHCI re-tuning watch ends passed\n");
+}
+
+// An event that arrives while a read runs: the fast handler takes the bit
+// out of the signal enable register, and the next worker step ends the watch
+// and delivers the event while the read still runs. The read is not touched
+// and completes normally. Run with a bit that a write clears and with one
+// that stays set, which must not fire the handler again.
+static void
+__RunRetuneDuringRequest(
+    _In_ bool staysSet)
+{
+    SDRequest_t request;
+    uint64_t    startUs;
+    uint32_t    signals;
+
+    __SetupRetune(BOARD_FLAGS_ALL, RETUNE_MODE3_CAPS1);
+    __TuneOnce();
+    g_retuneStaysSet = staysSet;
+    g_onComplete = __NoteCompletion;
+    request = __Data(17, SDDataRead, 1, SDStopNone);
+    __Plan(0, 1000, CC);
+    __Plan(0, 1100, TC);
+    startUs = g_nowUs;
+    assert(__Submit(&request) == OS_EOK);
+    __AddStatus(startUs + 100, RETUNE);
+    __RunUntil(startUs + 99);
+    signals = g_signals;
+    __RunUntil(startUs + 900);
+    assert(g_signals == signals + 1);
+    __ExpectEvent(0, SDHostEventRetuneWanted, startUs + 100);
+    assert(g_hostEventCount == 1 && g_completions == 0);
+    assert(g_controller.Request.Active == &request);
+    assert(g_controller.Interrupt.State == SDHCIInterruptArmed);
+    // The watch is off in both enables, and the armed request bits stay.
+    __ExpectRetuneWatch(false);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == (SDHCI_INT_HANDLED | CR));
+    assert(__LoadRegister(SDHCI_INTERRUPT_ENABLE, 4) == (SDHCI_INT_HANDLED | CR));
+    assert((atomic_load(&g_controller.Interrupt.Shared.Pending) & RETUNE) == 0);
+
+    __Run();
+    __ExpectResult(OS_EOK, 0);
+    assert(g_result.ConfirmedBytes == BLOCK_SIZE);
+    assert(g_hostEventCount == 1);
+    assert(strcmp(g_order, "TC") == 0);
+    __ExpectRetuneWatch(false);
+    __Teardown();
+}
+
+static void
+__TestRetuneDuringRequest(void)
+{
+    __RunRetuneDuringRequest(false);
+    __RunRetuneDuringRequest(true);
+    printf("SDHCI re-tuning event during a request passed\n");
+}
+
+// The second read of a pair, submitted from the first one's completion.
+static SDRequest_t g_secondRead;
+
+static void
+__SubmitSecondRead(
+    _In_ SDRequest_t* request)
+{
+    (void)request;
+    __Note('C');
+    if (g_completions == 1) {
+        g_secondRead = __Data(17, SDDataRead, 1, SDStopNone);
+        assert(g_controller.Host.Operations->Submit(&g_controller.Host, &g_secondRead) == OS_EOK);
+    }
+}
+
+// Back-to-back requests: the next read is submitted from the completion, so
+// the worker never has a step without a request. The event still arrives
+// while the second read runs, before it completes.
+static void
+__TestRetuneBackToBack(void)
+{
+    SDRequest_t request;
+    uint64_t    latchUs;
+
+    __SetupRetune(BOARD_FLAGS_ALL, RETUNE_MODE3_CAPS1);
+    __TuneOnce();
+    g_onComplete = __SubmitSecondRead;
+    request = __Data(17, SDDataRead, 1, SDStopNone);
+    __Plan(0, 1000, CC);
+    __Plan(0, 1100, TC);
+    __Plan(1, 1000, CC);
+    __Plan(1, 1100, TC);
+    assert(__Submit(&request) == OS_EOK);
+    latchUs = g_nowUs + 1500;
+    __AddStatus(latchUs, RETUNE);
+    __Run();
+    assert(g_completions == 2 && g_result.Status == OS_EOK);
+    __ExpectEvent(0, SDHostEventRetuneWanted, latchUs);
+    assert(g_hostEventCount == 1 && g_hostEventTimes[0] < g_completedAtUs);
+    assert(strcmp(g_order, "CTC") == 0);
+    __ExpectRetuneWatch(false);
+    __Teardown();
+    printf("SDHCI re-tuning event between back-to-back requests passed\n");
+}
+
+// A bit that the fast handler saved, followed by SetBus before the worker
+// takes it: the tuning result it was about is gone, so it is dropped.
+static void
+__TestRetuneAfterSetBus(void)
+{
+    SDBusSettings_t settings;
+    uint32_t        clockHz;
+
+    __SetupRetune(BOARD_FLAGS_ALL, RETUNE_MODE3_CAPS1);
+    __TuneOnce();
+    __AddStatus(g_nowUs, RETUNE);
+    __LatchDue();
+    assert(__CallFastHandler() == IRQSTATUS_HANDLED);
+    assert(__LoadRegister(SDHCI_INTERRUPT_SIGNAL, 4) == CR);
+    assert((__LoadRegister(SDHCI_INTERRUPT_STATUS, 4) & RETUNE) == 0);
+    settings = g_controller.Bus.Settings;
+    assert(g_controller.Host.Operations->SetBus(&g_controller.Host, &settings, &clockHz) == OS_EOK);
+    __Run();
+    assert(g_hostEventCount == 0);
+    assert((atomic_load(&g_controller.Interrupt.Shared.Pending) & RETUNE) == 0);
+    assert(strstr(g_log, "SDHCI 7: re-tuning event after the watch ended, dropped") != NULL);
+    __Teardown();
+    printf("SDHCI re-tuning event after SetBus passed\n");
+}
+
 int
 main(void)
 {
@@ -4599,6 +4981,12 @@ main(void)
     __TestTuningStop();
     __TestTuningCardRemoved();
     __TestRequestsAfterTuning();
+    __TestRetuneWatch();
+    __TestRetuneEvent();
+    __TestRetuneWatchEnds();
+    __TestRetuneDuringRequest();
+    __TestRetuneBackToBack();
+    __TestRetuneAfterSetBus();
     printf("SDHCI request tests passed\n");
     return 0;
 }

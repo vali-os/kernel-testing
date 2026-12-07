@@ -267,10 +267,10 @@ __wrap_SystemMemoryReleaseAllocation(
     // has stopped reading queues, stream tables and context roots.
     // Check pending work only for the arena being returned. A held walk on
     // the other unit must not prevent independent cleanup here.
-    if (g_mixedV3 != NULL && allocation == &g_mixedV3->Common.Memory.Allocation) {
+    if (g_mixedV3 != NULL && allocation == &g_mixedV3->Base.Memory.Allocation) {
         assert(g_smmuv3Model.HeldWalks == 0 && !g_smmuv3Model.PendingAck);
     }
-    if (g_mixed500 != NULL && allocation == &g_mixed500->Common.Memory.Allocation) {
+    if (g_mixed500 != NULL && allocation == &g_mixed500->Base.Memory.Allocation) {
         assert(g_smmu500Model.HeldWalks == 0 && !g_smmu500Model.PendingSync);
         assert(g_smmu500Model.PostedCount == 0);
     }

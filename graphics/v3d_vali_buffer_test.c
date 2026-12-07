@@ -101,15 +101,14 @@ __CreateMapWriteRead(
         assert(bytes[i] == (uint8_t)i);
     }
 
-    // A job's write is visible through the view once the job has ended.
-    g_v3dTest.Mode = V3DTestDeviceRunning;
+    // A job's write is visible through the view once the job has ended. The
+    // fixture sends the job behind the layer, so it waits for it itself.
     completion = V3DTestFill(device, first, TEST_SIZE, 0x7e, 2);
-    assert(__Wait(device->Fd, first, UINT64_MAX) == 0);
+    V3DTestSettle();
     for (i = 0; i < TEST_SIZE; i++) {
         assert(view[i] == 0x7e);
     }
     V3DTestReleaseCompletion(device, &completion);
-    g_v3dTest.Mode = V3DTestDeviceStopped;
 
     // One view and one mapping for each buffer, also when mapped again.
     exports = g_graphicsShmHost.ExportCalls;
@@ -346,9 +345,11 @@ __LostReplies(
 }
 
 /**
- * WAIT_BO: an idle buffer answers at once, a pending one with a zero timeout
- * answers at once with ETIME, a short timeout runs out while the job goes on,
- * and a long one ends when the job ends.
+ * WAIT_BO without a job of the layer: a buffer that no SUBMIT_CL named is
+ * answered at once, without a call to the service and without a progress
+ * call, whatever the timeout. A job that the fixture sends behind the layer
+ * is not seen (rule 7 of v3d_vali_buffer.c). The waits on jobs of the layer
+ * are in v3d_vali_wait_test.c, which needs the V3D extension.
  */
 static void
 __WaitBo(
@@ -356,41 +357,21 @@ __WaitBo(
 {
     struct ctt_graphicsobjectref completion;
     uint32_t handle;
-    uint64_t start;
 
     handle = V3DTestCreateBuffer(device->Fd, TEST_SIZE, NULL);
     V3DTestResetCounts();
     assert(__Wait(device->Fd, handle, 0) == 0);
     assert(__Wait(device->Fd, handle, 10 * TEST_NSEC_PER_MSEC) == 0);
-    assert(g_v3dTest.ProgressSteps == 0);
+    assert(__Wait(device->Fd, handle, UINT64_MAX) == 0);
+    assert(g_v3dTest.ProgressSteps == 0 && g_v3dTest.Calls == 0);
 
-    // A pending job with a zero timeout: the service answers without waiting
-    // for a progress call.
-    g_v3dTest.Mode = V3DTestDeviceStopped;
     completion = V3DTestFill(device, handle, TEST_SIZE, 0x31, 5);
     V3DTestResetCounts();
-    EXPECT_FAILURE(__Wait(device->Fd, handle, 0), ETIME);
-    assert(g_v3dTest.ProgressSteps == 0 && g_v3dTest.Calls == 1);
-
-    // The device does not move, so the timeout runs out. Not early.
-    start = V3DTestNow();
-    EXPECT_FAILURE(__Wait(device->Fd, handle, 20 * TEST_NSEC_PER_MSEC), ETIME);
-    assert(V3DTestNow() - start >= 20 * TEST_NSEC_PER_MSEC);
-    assert(g_v3dTest.ProgressSteps > 0);
+    assert(__Wait(device->Fd, handle, 0) == 0);
+    assert(g_v3dTest.ProgressSteps == 0 && g_v3dTest.Calls == 0);
     assert(V3DTestPoll(device, &completion) == OS_EINPROGRESS);
-
-    // The device moves, and the wait ends when the job ends.
-    g_v3dTest.Mode = V3DTestDeviceRunning;
-    assert(__Wait(device->Fd, handle, 10000 * TEST_NSEC_PER_MSEC) == 0);
-    assert(V3DTestPoll(device, &completion) == OS_EOK);
+    V3DTestSettle();
     V3DTestReleaseCompletion(device, &completion);
-
-    // No deadline at all.
-    completion = V3DTestFill(device, handle, TEST_SIZE, 0x32, 5);
-    assert(__Wait(device->Fd, handle, UINT64_MAX) == 0);
-    assert(V3DTestPoll(device, &completion) == OS_EOK);
-    V3DTestReleaseCompletion(device, &completion);
-    g_v3dTest.Mode = V3DTestDeviceStopped;
     V3DTestCloseBuffer(device->Fd, handle);
 }
 

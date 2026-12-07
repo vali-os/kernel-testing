@@ -126,7 +126,7 @@ spinlock_release(
 {
 }
 
-void
+oserr_t
 dswait(
     _In_ OSFutexParameters_t* parameters,
     _In_ OSAsyncContext_t*    context)

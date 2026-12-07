@@ -150,6 +150,10 @@ int __TestTimespecGet(struct timespec* time, int base);
 int __TestJobSleep(const struct timespec* until);
 #define timespec_get __TestTimespecGet
 #define usched_job_sleep __TestJobSleep
+#ifndef REQUEST_WAIT_SOURCE
+#define REQUEST_WAIT_SOURCE "../../librt/libddk/ipc/request-wait.c"
+#endif
+#include REQUEST_WAIT_SOURCE
 #ifndef CONTROLLER_CALLS_SOURCE
 #define CONTROLLER_CALLS_SOURCE "../../services/deviced/dependency/controller/calls.c"
 #endif

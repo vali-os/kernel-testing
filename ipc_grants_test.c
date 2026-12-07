@@ -136,7 +136,7 @@ dswake(
     (void)parameters;
 }
 
-void
+oserr_t
 dswait(
     _In_ OSFutexParameters_t* parameters,
     _In_ OSAsyncContext_t*    asyncContext)
@@ -170,6 +170,7 @@ dswait(
     stream = (streambuffer_t*)buffer->KernelMapping;
     atomic_store(&stream->consumer_comitted_index, atomic_load(&stream->producer_comitted_index));
     atomic_store(&stream->consumer_index, atomic_load(&stream->producer_comitted_index));
+    return OS_EOK;
 }
 
 static void

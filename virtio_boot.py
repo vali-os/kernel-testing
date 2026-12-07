@@ -181,6 +181,25 @@ DOMAIN_DEVICE_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) serves device
 VIRTIO_ACCESS_PLATFORM_REFUSAL = ('refusing the device. Its DMA is translated, but it does not offer '
                                   'ACCESS_PLATFORM')
 
+# QEMU does not stall its ITS on a command it cannot run, as hardware does.
+# It writes a line to the guest error log (-d guest_errors) and goes on. So a
+# line from its ITS or GICv3 model is the only sign that QEMU refused one of
+# the kernel's commands or register writes. This is the match of
+# testing/acpi/boot_arm64.py, which lists the forms of these lines. Lines of
+# other devices are kept in the results, not failed.
+GIC_ERROR = re.compile(r'^(ITS[ :]|(its_\w+|gicv3_\w+|gic[dr]_\w+|process_\w+|do_process_its_cmd'
+                       r'|extract_table_params|vmovp_callback): )')
+
+# The kernel's line for each PCI function that gets a message controller
+# through the GICv3 ITS (kernel/arch/aarch64/acpi/its-pci.c), its line for
+# each device the ITS maps on its first message (its-device.c), and libddk's
+# line for the interrupt mode a driver selected (librt/libddk/interrupts/pci.c).
+ITS_FUNCTION_LINE = re.compile(r'GICv3 ITS PCI function: segment=(\d+) requester=([0-9a-f]{4}) its=(\d+) '
+                               r'device-id=(\d+) controller=(\d+)')
+ITS_DEVICE_MAPPED_LINE = re.compile(r'GICv3 ITS device mapped: id=(\d+) device-id=(\d+) ')
+PCI_IRQ_LINE = re.compile(r'PCI IRQ selected: device=(\d+) mode=(\S+) allocation=\d+ count=(\d+) '
+                          r'controller=(\d+)')
+
 # PCI configuration registers and bits that the SMMU cases check.
 PCI_COMMAND_REGISTER = 0x4
 PCI_COMMAND_BUS_MASTER = 0x4
@@ -536,6 +555,52 @@ def check_iort_identifiers(output):
     return {'revision': table[8], 'nodes': nodes, 'problems': problems}
 
 
+def check_guest_errors(path):
+    """Split QEMU's guest error log into lines of its ITS or GICv3 model and others."""
+    lines = path.read_text(errors='replace').splitlines() if path.exists() else []
+    gic = [line for line in lines if GIC_ERROR.match(line)]
+    other = [line for line in lines if not GIC_ERROR.match(line)]
+    problems = ['QEMU\'s ITS or GICv3 model refused the kernel: ' + '; '.join(gic[:5])] if gic else []
+    return {'gic_lines': gic, 'other_lines': other, 'problems': problems}
+
+
+def check_message_interrupts(iommu, text):
+    """Check the interrupt mode that the PCI drivers of an ARM64 run selected.
+
+    Without an IOMMU every driver must select MSI-X, on a controller that the
+    kernel created for its function through the ITS, and the ITS must have
+    mapped the function's device, which happens on its first message. An
+    interrupt that never arrives leaves the disk without completions, which
+    the shared checks see. Behind a started SMMU no function may get an ITS
+    controller (decision D8 of docs/gic-its-lpi-design.md).
+    """
+    functions = {int(match[5]): {'segment': int(match[1]), 'requester': match[2], 'its': int(match[3]),
+                                 'device_id': int(match[4])}
+                 for match in ITS_FUNCTION_LINE.finditer(text)}
+    mapped = {(int(match[1]), int(match[2])) for match in ITS_DEVICE_MAPPED_LINE.finditer(text)}
+    selections = [{'device': int(match[1]), 'mode': match[2], 'count': int(match[3]),
+                   'controller': int(match[4])} for match in PCI_IRQ_LINE.finditer(text)]
+    problems = []
+    if iommu == 'smmuv3':
+        if functions:
+            problems.append('a PCI function behind the started SMMU got an ITS controller')
+    else:
+        if not selections:
+            problems.append('no driver selected a PCI interrupt mode')
+        for selection in selections:
+            function = functions.get(selection['controller'])
+            if selection['mode'] != 'MSI-X':
+                problems.append(f"device {selection['device']} selected {selection['mode']}, not MSI-X")
+            elif function is None:
+                problems.append(f"device {selection['device']} uses controller {selection['controller']}, "
+                                'which the ITS did not create')
+            elif (function['its'], function['device_id']) not in mapped:
+                problems.append(f"the ITS never mapped DeviceID {function['device_id']} of device "
+                                f"{selection['device']}")
+    return {'its_functions': {str(key): value for key, value in functions.items()},
+            'its_mapped': sorted(mapped), 'selections': selections, 'problems': problems}
+
+
 def find_dma_refusal(case, text):
     """Tell whether the serial log shows that the disk was refused DMA.
 
@@ -732,7 +797,7 @@ def main():
                '-drive', f'if=pflash,format=raw,readonly=on,file={firmware.resolve()}',
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
     if args.arch == 'arm64':
-        command += ['-cpu', 'cortex-a57'] + smmu
+        command += ['-cpu', 'cortex-a57', '-d', 'guest_errors', '-D', f'{out.as_posix()}/guest-errors.log'] + smmu
         if args.screendump:
             # QEMU virt has no display. ramfb gives UEFI a GOP framebuffer in
             # reserved memory (BGR, 32 bit), which the loader passes on and
@@ -897,6 +962,12 @@ def main():
                 result['pass'] = (result['boot_complete'] and observed >= args.observe_seconds
                                   and result['cpus_online'] == 4 and not failures and dma_rejected
                                   and not direct_policy and not boot_mounted and not data_mounted)
+            if args.arch == 'arm64':
+                result['guest_errors'] = check_guest_errors(out / 'guest-errors.log')
+                result['pass'] &= not result['guest_errors']['problems']
+                if not negative:
+                    result['message_interrupts'] = check_message_interrupts(args.iommu, text)
+                    result['pass'] &= not result['message_interrupts']['problems']
             if args.iommu == 'smmuv3':
                 result['smmu'] = evaluate_smmu_case(args.smmu_case, text, trace, qmp, out, result)
                 result['pass'] &= not result['smmu']['problems']

@@ -12,6 +12,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dma_bound_test import ROOT, build_host_fixture
 
+WORKER = 'kernel/memory/dma/iommu-faults.c'
+
 
 def compile_source(flags, original, target, replacement=None):
     """Keep private includes relative to the original source during mutation."""
@@ -20,6 +22,9 @@ def compile_source(flags, original, target, replacement=None):
     # Both are 64 bits here. Keep format checks on generic DMA/SHM code.
     if original.startswith('kernel/arch/aarch64/smmu/'):
         compile_flags += ['-Wno-format']
+    # The fault worker cases count the worker's own warnings.
+    if original == WORKER:
+        compile_flags += ['-DDMA_WARNING_LOG_TEST']
     source = ROOT / original
     if replacement is not None:
         compile_flags += ['-I' + str(source.parent)]
@@ -72,17 +77,17 @@ def run_mutations(output, flags, sources, objects, environment):
         ('lost reports touch no domain', report,
          '    if (fault->Kind == DMAIOMMUFaultReportsLost) {', '    if (false) {'),
     ]
-    # Both backends share one leaf writer, so its mutations are checked once.
-    shared = 'kernel/arch/aarch64/smmu/stage2-table.c'
+    # Both backends share one leaf format, so its mutations are checked once.
+    shared = 'kernel/arch/aarch64/smmu/stage2-format.c'
     mutations += [
         ('read-only permission', shared,
-         'if (config->Direction != DMAToDevice) {', 'if (true) {'),
+         'if (direction != DMAToDevice) {', 'if (true) {'),
         ('write-only permission', shared,
-         'if (config->Direction != DMAFromDevice) {', 'if (true) {'),
+         'if (direction != DMAFromDevice) {', 'if (true) {'),
         ('bidirectional read', shared,
-         'if (config->Direction != DMAFromDevice) {', 'if (config->Direction == DMAToDevice) {'),
+         'if (direction != DMAFromDevice) {', 'if (direction == DMAToDevice) {'),
         ('bidirectional write', shared,
-         'if (config->Direction != DMAToDevice) {', 'if (config->Direction == DMAFromDevice) {'),
+         'if (direction != DMAToDevice) {', 'if (direction == DMAFromDevice) {'),
     ]
     for backend, prefix in (('v3', 'SMMUv3'), ('mmu500', 'SMMU500')):
         path = f'kernel/arch/aarch64/smmu/{backend}/table.c'
@@ -102,6 +107,91 @@ def run_mutations(output, flags, sources, objects, environment):
             mutations.append((backend + ' fault acknowledgement preserves ' + cache,
                               f'testing/smmu/{backend}/register_model.c', acknowledgement,
                               acknowledgement + f' memset({model}.{cache}, 0, sizeof({model}.{cache}));'))
+    # Slice 4B.4: the fault worker. The worker cases must reject each change.
+    mutations += [
+        ('worker passes NoRoute records on', WORKER,
+         'if (faults[i].Kind == DMAIOMMUFaultNoRoute) {', 'if (false) {'),
+        ('worker counts NoRoute records in the dropped counter', WORKER,
+         'if (!__CountRecord(&record->NoRouteCount)) {', 'if (!__CountRecord(&record->DroppedCount)) {'),
+        ('worker counts dropped records in the NoRoute counter', WORKER,
+         'if (!__CountRecord(&record->DroppedCount)) {', 'if (!__CountRecord(&record->NoRouteCount)) {'),
+        ('worker shares the NoRoute counter between units', WORKER,
+         '    __IOMMUFaultUnit_t* record = &g_faultUnits[index];\n\n    if (!__CountRecord(&record->NoRouteCount)) {',
+         '    __IOMMUFaultUnit_t* record = &g_faultUnits[0];\n\n    if (!__CountRecord(&record->NoRouteCount)) {'),
+        ('worker logs every record', WORKER,
+         'return (*count & (*count - 1)) == 0;', 'return true;'),
+        ('worker logs only the first record', WORKER,
+         'return (*count & (*count - 1)) == 0;', 'return *count == 1;'),
+        ('worker does not poll again after a full buffer', WORKER,
+         '} while (count == DMA_IOMMU_FAULT_BATCH);', '} while (false);'),
+        ('worker stops after two full buffers', WORKER,
+         '} while (count == DMA_IOMMU_FAULT_BATCH);',
+         '} while (count == DMA_IOMMU_FAULT_BATCH && ({ static unsigned int calls; ++calls % 3 != 0; }));'),
+        ('worker drops records while a manager exists', WORKER,
+         '} else if (manager == NULL) {', '} else if (true) {'),
+        ('worker reports records without a manager', WORKER,
+         '} else if (manager == NULL) {', '} else if (false) {'),
+        ('worker hides a refused report', WORKER,
+         'if (status != OS_EOK && status != OS_ENOENT) {\n        ERROR("__ReportRecord',
+         'if (false) {\n        ERROR("__ReportRecord'),
+        ('worker logs reports without a domain', WORKER,
+         'if (status != OS_EOK && status != OS_ENOENT) {\n        ERROR("__ReportRecord',
+         'if (status != OS_EOK) {\n        ERROR("__ReportRecord'),
+        ('worker polls a failed unit again', WORKER,
+         '    g_faultUnits[index].State = __IOMMU_FAULT_UNIT_FAILED;\n', ''),
+        ('worker polls every index in every round', WORKER,
+         'if (g_faultUnits[i].State != __IOMMU_FAULT_UNIT_POLLING) {', 'if (false) {'),
+        ('worker skips the block call', WORKER,
+         'status = DMARecoveryBlockFailedUnits(manager);', 'status = OS_EOK;'),
+        ('worker does not log the failure', WORKER,
+         'ERROR("__HandleUnitFailure: IOMMU unit %u (%p) has failed and is no longer polled", index, (void*)unit);',
+         '(void)unit;'),
+        ('worker drops the records of a failing call', WORKER,
+         '        __HandleRecords(index, unit, manager, faults, count);\n'
+         '        if (status == OS_ECANCELLED) {\n'
+         '            __HandleUnitFailure(index, unit, manager);\n'
+         '            return;\n'
+         '        }\n',
+         '        if (status == OS_ECANCELLED) {\n'
+         '            __HandleUnitFailure(index, unit, manager);\n'
+         '            return;\n'
+         '        }\n'
+         '        __HandleRecords(index, unit, manager, faults, count);\n'),
+        ('worker treats a missing unit as unexpected', WORKER,
+         'if (status == OS_ENOENT) {\n            return;\n        }', 'if (false) {\n            return;\n        }'),
+        ('worker logs a missing unit', WORKER,
+         'if (status == OS_ENOENT) {\n            return;\n        }',
+         'if (status == OS_ENOENT) {\n            ERROR("__PollUnit: unit %u is missing", index);\n'
+         '            return;\n        }'),
+        ('worker treats a failed unit as unexpected', WORKER,
+         'if ((status != OS_EOK && status != OS_ECANCELLED) || count > DMA_IOMMU_FAULT_BATCH) {',
+         'if (status != OS_EOK || count > DMA_IOMMU_FAULT_BATCH) {'),
+        ('worker accepts an unexpected status', WORKER,
+         'if ((status != OS_EOK && status != OS_ECANCELLED) || count > DMA_IOMMU_FAULT_BATCH) {',
+         'if (count > DMA_IOMMU_FAULT_BATCH) {'),
+        ('worker keeps polling after an unexpected status', WORKER,
+         '    g_faultUnits[index].State = __IOMMU_FAULT_UNIT_STOPPED;\n', ''),
+        ('worker keeps the manager reference', WORKER,
+         '    DMAManagerRelease(&manager);\n}', '}'),
+        ('worker never takes a manager reference', WORKER,
+         'manager = DMAManagerReferenceCurrent();', 'manager = NULL;'),
+        ('worker starts a second thread', WORKER,
+         'if (!atomic_compare_exchange_strong(&g_workerState, &expected, __IOMMU_FAULT_WORKER_RUNNING)) {',
+         'atomic_store(&g_workerState, __IOMMU_FAULT_WORKER_RUNNING);\n    if (expected != __IOMMU_FAULT_WORKER_NONE) {'),
+        ('worker stays marked running after a failed create', WORKER,
+         '        atomic_store(&g_workerState, __IOMMU_FAULT_WORKER_NONE);\n', ''),
+        ('worker sleeps for the wrong period', WORKER,
+         'OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);',
+         'OSTimestampAddNsec(&deadline, &deadline, 10 * DMA_IOMMU_FAULT_POLL_PERIOD_NS);'),
+        ('worker skips the round after an early wake', WORKER,
+         '        status = SchedulerSleep(&deadline);\n',
+         '        status = SchedulerSleep(&deadline);\n'
+         '        if (status == OS_EINTERRUPTED) {\n            continue;\n        }\n'),
+        ('worker logs an early wake', WORKER,
+         'if (status != OS_EOK && status != OS_EINTERRUPTED) {', 'if (status != OS_EOK) {'),
+        ('worker hides a failed sleep', WORKER,
+         'if (status != OS_EOK && status != OS_EINTERRUPTED) {', 'if (false) {'),
+    ]
     for name, path, before, after in mutations:
         original = (ROOT / path).read_text()
         assert original.count(before) == 1, (name, original.count(before))
@@ -134,11 +224,22 @@ def main():
         # The arena includes machine/scheduler records directly. Match the
         # time-type include supplied by the real threading header.
         threading = output / 'threading.h'
-        threading.write_text('#include <os/types/time.h>\n' + threading.read_text())
+        shim = threading.read_text()
+        # The fault worker cases give ThreadCreate their own body, which
+        # captures the worker thread.
+        inline = 'static inline oserr_t ThreadCreate('
+        assert shim.count(inline) == 1
+        shim = shim.replace(inline, 'static inline oserr_t __UnusedThreadCreate(')
+        shim += ('#define THREADING_KERNELMODE 0x00000000U\n'
+                 'oserr_t ThreadCreate(const char*, void(*)(void*), void*, unsigned int, uuid_t,\n'
+                 '                     size_t, size_t, uuid_t*);\n')
+        threading.write_text('#include <os/types/time.h>\n' + shim)
         sources[0] = 'testing/smmu/mixed_test.c'
-        sources += ['kernel/memory/shm/shm.c', 'kernel/arch/aarch64/smmu/memory.c',
-                    'kernel/arch/aarch64/smmu/stage2-table.c', 'kernel/arch/aarch64/smmu/deadline.c',
-                    'kernel/arch/aarch64/smmu/unit-common.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c']
+        sources += ['kernel/memory/shm/shm.c', 'kernel/memory/dma/iommu/memory.c',
+                    'kernel/arch/aarch64/smmu/stage2-format.c', 'kernel/memory/dma/iommu/page-table.c',
+                    'kernel/memory/dma/iommu/deadline.c',
+                    'kernel/memory/dma/iommu/unit-base.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c',
+                    'librt/libds/sparse_array.c', WORKER]
         for backend in ('v3', 'mmu500'):
             sources += [str(path.relative_to(ROOT)) for path in
                         sorted((ROOT / 'kernel/arch/aarch64/smmu' / backend).glob('*.c'))]
@@ -146,7 +247,7 @@ def main():
                   '-Wno-sign-compare',
                   '-Wl,--wrap=MemorySpaceMap', '-Wl,--wrap=MemorySpaceUnmap',
                   '-Wl,--wrap=GetCurrentMemorySpace', '-Wl,--wrap=GetDomainMemorySpace',
-                  '-Wl,--wrap=SystemMemoryReleaseAllocation']
+                  '-Wl,--wrap=SystemMemoryReleaseAllocation', '-Wl,--wrap=DMAManagerReportFault']
         binary = output / 'mixed'
         objects = []
         for index, path in enumerate(sources):

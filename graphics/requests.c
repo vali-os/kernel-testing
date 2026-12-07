@@ -110,7 +110,7 @@ ctt_graphics_test_fill_invocation(
     oserr_t status;
 
     // A reference of all zeros means the fill has no dependency.
-    if (dependency.Slot != 0 || dependency.Generation != 0 || dependency.Type != 0) {
+    if (!GraphicsObjectRefIsZero(&dependency)) {
         submission.DependencyCount = 1;
     }
     status = __AuthenticateTest(message, &session, &request);

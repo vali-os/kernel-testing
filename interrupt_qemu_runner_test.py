@@ -19,6 +19,7 @@ class BootRunnerTest(unittest.TestCase):
             'CpuCoreStart 1 is online': 0,
             'CpuCoreStart 2 is online': 0,
             'CpuCoreStart 3 is online': 0,
+            'EDU MSI claims: skipped': 50,
             'EDU MSI self-test: PASS': 50,
             'storage ready': 50,
         }
@@ -103,7 +104,7 @@ class BootRunnerTest(unittest.TestCase):
             'Interrupt allocation self-test: PASS',
             'Interrupt allocation self-test: CPUs=4 ',
             'CpuCoreStart 1 is online', 'CpuCoreStart 2 is online',
-            'CpuCoreStart 3 is online', 'EDU MSI self-test: PASS',
+            'CpuCoreStart 3 is online', 'EDU MSI claims: skipped', 'EDU MSI self-test: PASS',
             'storage ready',
         ]
         for late in markers:
@@ -146,6 +147,7 @@ class BootRunnerTest(unittest.TestCase):
             'CpuCoreStart 1 is online': 0,
             'CpuCoreStart 2 is online': 0,
             'CpuCoreStart 3 is online': 0,
+            'EDU MSI claims: skipped': 0,
             'EDU MSI self-test: PASS': 0,
             'storage ready': 0,
         }
@@ -163,6 +165,7 @@ class BootRunnerTest(unittest.TestCase):
             'CpuCoreStart 1 is online': 0,
             'CpuCoreStart 2 is online': 0,
             'CpuCoreStart 3 is online': 0,
+            'EDU MSI claims: skipped': 0,
             'EDU MSI self-test: PASS': 0,
             'ROCKER MSI-X self-test: PASS': 50,
             'storage ready': 0,

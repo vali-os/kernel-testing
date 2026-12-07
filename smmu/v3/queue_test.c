@@ -33,25 +33,25 @@ static void __TimeoutAndWrap(void)
     SMMUv3Unit_t* unit;
     SMMUv3CommandBatch_t first = __Batch();
     SMMUv3CommandBatch_t second = __Batch();
-    ArmSMMUDeadline_t deadline;
+    DMAIOMMUDeadline_t deadline;
     uint64_t end;
     uint32_t producers;
     unsigned int i;
 
     SMMUv3ModelBegin(false);
     unit = SMMUv3ModelStart();
-    DMAIOMMUUnitLock(unit->Common.Backend);
+    DMAIOMMUUnitLock(unit->Base.Backend);
     g_noHeap = true;
     g_smmuv3Model.HoldSync = true;
     g_smmuv3Model.TimeStep = 10000000;
-    assert(ArmSMMUDeadlineBegin(0, &deadline) == OS_EINVALPARAMS);
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(0, &deadline) == OS_EINVALPARAMS);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &first, &deadline) == OS_ETIMEOUT);
-    assert(first.State == SMMUv3BatchSubmitted && !unit->Common.CompletionUnreliable);
+    assert(first.State == SMMUv3BatchSubmitted && !unit->Base.CompletionUnreliable);
     assert(unit->CommandsCompleted == first.EndPosition - 1);
     end = first.EndPosition;
     producers = g_smmuv3Model.ProducerWrites;
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &first, &deadline) == OS_ETIMEOUT);
     assert(g_smmuv3Model.ProducerWrites == producers && first.EndPosition == end);
     g_smmuv3Model.HoldSync = false;
@@ -59,22 +59,22 @@ static void __TimeoutAndWrap(void)
     // Another operation can drain and wrap the ring before the original retries.
     for (i = 0; i < 600; i++) {
         second = __Batch();
-        assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+        assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
         assert(SMMUv3CommandBatchRun(unit, &second, &deadline) == OS_EOK);
     }
     producers = g_smmuv3Model.ProducerWrites;
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &first, &deadline) == OS_EOK);
     assert(first.State == SMMUv3BatchComplete && g_smmuv3Model.ProducerWrites == producers);
     // Unsigned elapsed time remains valid across the 64-bit timestamp wrap.
     g_smmuv3Model.Now = UINT64_MAX - 100;
     g_smmuv3Model.TimeStep = 100;
-    assert(ArmSMMUDeadlineBegin(1000, &deadline) == OS_EOK);
-    assert(!ArmSMMUDeadlineExpired(&deadline));
+    assert(DMAIOMMUDeadlineBegin(1000, &deadline) == OS_EOK);
+    assert(!DMAIOMMUDeadlineExpired(&deadline));
     g_smmuv3Model.Now += 1000;
-    assert(ArmSMMUDeadlineExpired(&deadline));
+    assert(DMAIOMMUDeadlineExpired(&deadline));
     g_noHeap = false;
-    DMAIOMMUUnitUnlock(unit->Common.Backend);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(SMMUv3UnitDestroy(&unit) == OS_EOK);
     SMMUv3ModelEnd();
 }
@@ -83,33 +83,33 @@ static void __QueueSpaceBudget(void)
 {
     SMMUv3Unit_t* unit;
     SMMUv3CommandBatch_t batch;
-    ArmSMMUDeadline_t deadline;
+    DMAIOMMUDeadline_t deadline;
     unsigned int i;
     uint64_t before;
 
     SMMUv3ModelBegin(false);
     g_smmuv3Model.Registers[1] = 16U | (2U << 21) | (1U << 16);
     unit = SMMUv3ModelStart();
-    DMAIOMMUUnitLock(unit->Common.Backend);
+    DMAIOMMUUnitLock(unit->Base.Backend);
     g_smmuv3Model.HoldCommands = true;
     g_smmuv3Model.TimeStep = 10000000;
     for (i = 0; i < 2; i++) {
         batch = __Batch();
-        assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+        assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
         assert(SMMUv3CommandBatchRun(unit, &batch, &deadline) == OS_ETIMEOUT);
         assert(batch.State == SMMUv3BatchSubmitted);
     }
     batch = __Batch();
     before = g_smmuv3Model.Now;
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &batch, &deadline) == OS_ETIMEOUT);
     assert(batch.State == SMMUv3BatchPrepared);
-    assert(g_smmuv3Model.Now - before <= ARM_SMMU_TIMEOUT_NS + g_smmuv3Model.TimeStep);
+    assert(g_smmuv3Model.Now - before <= DMA_IOMMU_WAIT_MAX_NS + g_smmuv3Model.TimeStep);
     g_smmuv3Model.HoldCommands = false;
     g_smmuv3Model.TimeStep = 1000;
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &batch, &deadline) == OS_EOK);
-    DMAIOMMUUnitUnlock(unit->Common.Backend);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(SMMUv3UnitDestroy(&unit) == OS_EOK);
     SMMUv3ModelEnd();
 }
@@ -118,19 +118,19 @@ static void __BadConsumer(void)
 {
     SMMUv3Unit_t* unit;
     SMMUv3CommandBatch_t batch = __Batch();
-    ArmSMMUDeadline_t deadline;
+    DMAIOMMUDeadline_t deadline;
     uint32_t producers;
 
     SMMUv3ModelBegin(false);
     unit = SMMUv3ModelStart();
-    DMAIOMMUUnitLock(unit->Common.Backend);
+    DMAIOMMUUnitLock(unit->Base.Backend);
     g_smmuv3Model.HoldCommands = true;
     g_smmuv3Model.Registers[0x9C / 4] += 10;
     producers = g_smmuv3Model.ProducerWrites;
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &batch, &deadline) == OS_ECANCELLED);
     assert(g_smmuv3Model.ProducerWrites == producers);
-    DMAIOMMUUnitUnlock(unit->Common.Backend);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(SMMUv3UnitDestroy(&unit) == OS_ECANCELLED);
 }
 

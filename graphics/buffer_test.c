@@ -253,9 +253,13 @@ __FailuresAndRecovery(void)
 
     assert(GraphicsTestCreate(&backend, 53, &service) == OS_EOK);
     client = __OpenClient(service, 1);
+    // Nothing blocks the job, so the submit calls Start, and the rejected
+    // start must be set before it. The next progress call finishes the job.
     __Request(&client, 1, &request);
-    completion = __Submit(service, &client, &request.Request, 1, 0);
     backend.Execution.FailStart = true;
+    completion = __Submit(service, &client, &request.Request, 1, 0);
+    assert(backend.Execution.StartCalls == 1);
+    __Poll(service, &client, &completion, OS_EINPROGRESS, 0);
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
     __Poll(service, &client, &completion, OS_EOK, OS_EDEVFAULT);
     assert(GraphicsBufferRead(service, &client.Caller, &client.Session,
@@ -273,8 +277,10 @@ __FailuresAndRecovery(void)
     assert(backend.Execution.StartCalls == 1);
 
     __Request(&client, 3, &request);
+    // The job is running when the submit returns, so the first progress call
+    // already polls it and gets the poll error.
     completion = __Submit(service, &client, &request.Request, 3, 0);
-    assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
+    assert(backend.Execution.StartCalls == 2);
     backend.Execution.PollError = true;
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EUNKNOWN);
     __Poll(service, &client, &completion, OS_EINPROGRESS, 0);
@@ -338,7 +344,9 @@ __ReleaseAndDisconnect(void)
     assert(backend.Execution.CompletedJobs == 1);
 
     __Request(&second, 1, &request);
-    completion = __Submit(service, &second, &request.Request, 0x22, 0);
+    // The submit starts the job. A delay of 2 ticks keeps it running through
+    // the first progress step, so that step finds busy cleanup.
+    completion = __Submit(service, &second, &request.Request, 0x22, 2);
     assert(GraphicsServiceDestroy(service) == OS_EBUSY);
     assert(GraphicsTestAdvance(&backend, service, 2) == OS_EBUSY);
     // Advance reports the first intermediate busy cleanup, even if a later tick

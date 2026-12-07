@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * What the power system call test (system_power_test.c) shares with the
- * translation units of the hooks (system_power_psci.c, system_power_x86.c).
+ * translation units of the hooks (system_power_psci.c, system_power_x86.c,
+ * system_power_rpi.c).
  * Only fixed-size C types are used, so neither side needs the other's
  * kernel headers.
  */
@@ -38,7 +39,9 @@ enum Step {
     StepAcpiEnter,
     StepAcpiReset,
     StepPortWrite,
-    StepProcessorHalt
+    StepProcessorHalt,
+    StepPmWrite,
+    StepPmRead
 };
 
 // Records a step. Defined in system_power_test.c.
@@ -70,5 +73,34 @@ struct TestX86 {
 extern struct TestX86 g_testX86;
 // How many port reads one wait of the hook makes.
 extern const size_t g_testX86PortReadsPerWait;
+
+// The power management block of the Raspberry Pi hook. Registers is the
+// block as the hook sees it after Arm64MapDevice. Writes holds the offset and
+// value of each register write, in order. Mapped and MappedLength are the
+// physical range the hook mapped, MapCount how often it mapped. FailMap makes
+// the mapping fail.
+#define TEST_PM_REGISTERS 10
+struct TestPm {
+    uint32_t Registers[TEST_PM_REGISTERS];
+    uint32_t Writes[8][2];
+    int      WriteCount;
+    uint64_t Reads;
+    uint64_t Mapped;
+    uint64_t MappedLength;
+    int      MapCount;
+    int      FailMap;
+};
+extern struct TestPm g_testPm;
+
+// Parses the tree in a DTB file and passes it to RpiPowerInitialize. Returns
+// its result. The status is OS_EUNKNOWN when the file cannot be parsed.
+uint32_t TestRpiInitialize(const char* path);
+
+// Forgets the power management block, as a tree without one would.
+void TestRpiForget(void);
+
+// The steps of the watchdog reset, how many reads of PM_RSTC it makes before
+// it gives up, and the register offsets.
+extern const uint64_t g_testPmWaitReads;
 
 #endif //!__SYSTEM_POWER_TEST_H__

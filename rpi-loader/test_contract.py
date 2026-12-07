@@ -56,6 +56,9 @@ class ContractTests(unittest.TestCase):
     def test_ramdisk_starts_on_a_page_boundary(self):
         self.run_cases([29, 30])
 
+    def test_framebuffer_only_passed_when_reserved_no_map(self):
+        self.run_cases([31, 32, 33])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -195,7 +195,7 @@ __TestBusControl(
         .Write = __WriteConfig
     };
     PciHost_t host = { .Operations = &operations, .InterruptControllerId = 91 };
-    PciDevice_t device = { .Host = &host };
+    PciDevice_t device = { .Host = &host, .InterruptControllerId = 91 };
     struct PciInterruptRequest request = {
         .Operation = PciInterruptReserve,
         .Allocation = 1023,
@@ -273,8 +273,10 @@ __TestCapacityQuery(void)
         .Read = __ReadConfig,
         .Write = __WriteConfig
     };
+    // The function has a controller of its own (92), which the query reports
+    // instead of the host's (91).
     PciHost_t host = { .Operations = &operations, .InterruptControllerId = 91 };
-    PciDevice_t device = { .Host = &host };
+    PciDevice_t device = { .Host = &host, .InterruptControllerId = 92 };
     struct PciInterruptSupport support;
     struct PciInterruptRequest request = {
         .Operation = PciInterruptReserve,
@@ -303,7 +305,7 @@ __TestCapacityQuery(void)
             &support, sizeof(support)) == OS_EOK);
         CHECK(support.Strategies == (mode == 1 ? 0 : INTERRUPT_STRATEGY_MSI));
         CHECK(support.MsiCapacity == (mode == 1 ? 0 : 32));
-        CHECK(support.ControllerID == 91);
+        CHECK(support.ControllerID == 92);
         CHECK(support.MsixCapacity == (mode == 0 ? 0 : (mode == 1 ? 2048 : 8)));
         CHECK(device.Msi.Stage == PciMsiUnused && memcmp(original, g_config, sizeof(original)) == 0);
         CHECK(__PciBusControl(&device, 700, OSIOCTLREQUEST_PCI_INTERRUPT_QUERY,
@@ -319,13 +321,14 @@ __TestCapacityQuery(void)
         &support, sizeof(support)) == OS_EOK);
     CHECK(!support.Strategies && !support.MsiCapacity && !support.MsixCapacity && !support.ControllerID);
     g_msiAvailable = 1;
-    host.InterruptControllerId = 0;
+    // Without a controller of the function, the host's does not count.
+    device.InterruptControllerId = 0;
     CHECK(__PciBusControl(&device, 700, OSIOCTLREQUEST_PCI_INTERRUPT_QUERY,
         &support, sizeof(support)) == OS_EOK);
     CHECK(!support.Strategies && !support.MsiCapacity && !support.MsixCapacity && !support.ControllerID);
     CHECK(__PciBusControl(&device, 700, OSIOCTLREQUEST_PCI_INTERRUPT,
         &request, sizeof(request)) == OS_ENOTSUPPORTED);
-    host.InterruptControllerId = 91;
+    device.InterruptControllerId = 92;
     device.Handler = &g_blockedHandler;
     CHECK(__PciBusControl(&device, 700, OSIOCTLREQUEST_PCI_INTERRUPT_QUERY,
         &support, sizeof(support)) == OS_EOK);
@@ -341,7 +344,7 @@ __TestMsixProvider(void)
         .Read = __ReadConfig, .Write = __WriteConfig
     };
     PciHost_t host = { .Operations = &operations, .InterruptControllerId = 91 };
-    PciDevice_t device = { .Host = &host };
+    PciDevice_t device = { .Host = &host, .InterruptControllerId = 91 };
     struct PciInterruptSupport support;
     struct PciInterruptRequest request = { .Strategy = INTERRUPT_STRATEGY_MSIX,
         .Operation = PciInterruptReserve, .Allocation = 2047, .Count = 2 };

@@ -45,6 +45,7 @@
 #include "sd/sd_registers.h"
 #include "sd/sd_setup.h"
 #include "sd/sequence.h"
+#include "sd/setup.h"
 
 #define MAX_EVENTS 1024
 
@@ -3567,6 +3568,7 @@ TestUhsOrder(void)
     __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr104, 208000000U);
     assert(model.AccessMode == 3 && model.TuningRequests == 1);
     assert(g_warningLogs == 0);
+    assert(g_card.Tuning == SDCardTuningTuned);
 
     // DDR50 on a card without SDR104: check mode asks for SDR104, the
     // support bits lead to DDR50, which this host does not tune at.
@@ -3594,6 +3596,7 @@ TestUhsOrder(void)
     __CheckEvents();
     __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr50, 69333333U);
     assert(model.AccessMode == 2 && model.TuningRequests == 1);
+    assert(g_card.Tuning == SDCardTuningTuned);
     printf("SD UHS-I setup order passed\n");
 }
 
@@ -3904,6 +3907,7 @@ TestUhsTuning(void)
     __Setup(&model);
     assert(__CountCommands(19) == 0);
     __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdSdr50, 69333333U);
+    assert(g_card.Tuning == SDCardTuningNone);
 
     // A host that tunes at DDR50 sends CMD19 there.
     __ResetUhsHost();
@@ -3912,6 +3916,7 @@ TestUhsTuning(void)
     __Setup(&model);
     assert(__CountCommands(19) == 1);
     __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
+    assert(g_card.Tuning == SDCardTuningTuned);
 
     // Failed tuning at SDR104 and at SDR50 fails that timing.
     __ResetUhsHost();
@@ -3935,7 +3940,50 @@ TestUhsTuning(void)
     __Setup(&model);
     __ExpectReadyAt180(SDBusWidth4, SDBusTimingSdDdr50, 41600000U);
     assert(g_warningLogs == 1 && model.TuningRequests == 1);
+    // The host samples at its untuned point, so the card has no tuning
+    // result, and a request to tune again does not apply to it.
+    assert(g_card.Tuning == SDCardTuningNone);
+    assert(!SDCardWantRetune(&g_card));
     printf("SD UHS-I tuning passed\n");
+}
+
+// The tuning state that setup leaves, and the rule that every SetBus call
+// drops the tuning result, also one that fails.
+static void
+TestTuningState(void)
+{
+    struct CardModel model;
+
+    // A card at high speed has no tuning result.
+    __ResetFeatureHost();
+    __ModelVersion2(&model);
+    __Setup(&model);
+    assert(g_setupResult == SDCardSetupReady && g_card.Tuning == SDCardTuningNone);
+
+    // A tuned card asked to tune again, then a SetBus call drops the result.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    __Setup(&model);
+    assert(g_card.Tuning == SDCardTuningTuned);
+    assert(SDCardWantRetune(&g_card) && g_card.Tuning == SDCardTuningWanted);
+    assert(!SDCardWantRetune(&g_card) && g_card.Tuning == SDCardTuningWanted);
+    assert(SDSetupSetBus(&g_card, 208000000U, SDBusWidth4, SDBusTimingSdSdr104, SDBusPowerOn) == OS_EOK);
+    assert(g_card.Tuning == SDCardTuningNone);
+
+    g_card.Tuning = SDCardTuningTuned;
+    g_setBusFailAt = g_setBusCount + 1;
+    g_setBusFailStatus = OS_ETIMEOUT;
+    assert(SDSetupSetBus(&g_card, 208000000U, SDBusWidth4, SDBusTimingSdSdr104, SDBusPowerOn) == OS_ETIMEOUT);
+    assert(g_card.Tuning == SDCardTuningNone);
+    g_setBusFailAt = 0;
+
+    // A failed tuning at SDR104 fails setup without a tuning result.
+    __ResetUhsHost();
+    __ModelUhs(&model, UHS_SUPPORT_ALL);
+    model.TuningStatus = OS_EDEVFAULT;
+    __Setup(&model);
+    assert(g_setupResult == SDCardSetupTimingFailed && g_card.Tuning == SDCardTuningNone);
+    printf("SD tuning state after setup passed\n");
 }
 
 // A failure in the timing part at 1.8 V names the timing that was asked
@@ -4071,6 +4119,7 @@ main(void)
     TestUhsSignalFailures();
     TestUhsChoice();
     TestUhsTuning();
+    TestTuningState();
     TestUhsTimingFailures();
     printf("SD card tests passed\n");
     return 0;

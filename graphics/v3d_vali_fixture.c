@@ -1,13 +1,17 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "v3d_vali_fixture.h"
+#include "dma_host.h"
 #include "shm_host.h"
+#include "../../modules/graphics/v3d/hardware/private.h"
 #include "test_protocol.h"
 #include "transport.h"
 #include <ctt_graphics_service_client.h>
 #include <ctt_graphics_test_service_client.h>
+#include <ctt_graphics_v3d_service.h>
 #include <drm-uapi/v3d_drm.h>
 #include <v3d_vali.h>
 #include <graphics/shm_storage.h>
+#include <graphics/v3d_protocol.h>
 #include <aio.h>
 #include <assert.h>
 #include <errno.h>
@@ -24,6 +28,14 @@
 #define __HIGH_ADDRESS_OFFSET (UINT64_C(1) << 32)
 // Device ticks V3DTestSettle allows before it gives up.
 #define __MAX_SETTLE_TICKS 4096U
+// Device ticks a job of the V3D double runs, unless a test changes it.
+#define __V3D_JOB_TICKS 2U
+// Every feature bit of graphics_v3d.describe_gpu, for V3DTestReplyAllFeatures.
+#define __V3D_ALL_FEATURES UINT64_C(0x3FF)
+// Feature bit 0 of describe_gpu: command list jobs.
+#define __V3D_FEATURE_COMMAND_LISTS UINT64_C(1)
+// Feature bit 9 of describe_gpu: submit_cl takes session jobs.
+#define __V3D_FEATURE_SESSION_JOBS UINT64_C(0x200)
 
 struct V3DTestFixture g_v3dTest;
 
@@ -111,6 +123,141 @@ static const struct GraphicsMemoryOps g_memory = {
 /** The SHM storage table without client view callbacks. */
 static struct GraphicsStorageOps g_storageWithoutViews;
 
+/**
+ * Limits of the next V3D core. NULL selects the usual V3D test limits.
+ * V3DTestStartV3dWithLimits sets them for one start.
+ */
+static const struct GraphicsResourceLimits* g_v3dLimits;
+
+static bool
+__IsHardwareKind(
+    _In_    enum V3DTestServiceKind kind)
+{
+    return kind == V3DTestServiceHardware42;
+}
+
+/** A core of the V3D backend kind with the V3D extension, on the double or the hardware library. */
+static bool
+__IsV3dKind(
+    _In_    enum V3DTestServiceKind kind)
+{
+    return kind == V3DTestServiceV3d42 || kind == V3DTestServiceV3d71 || __IsHardwareKind(kind);
+}
+
+/** Job records the hardware library holds (read from its private pool). */
+static uint32_t
+__HardwareJobs(void)
+{
+    return g_v3dTest.Hardware->LiveJobs;
+}
+
+/** Hand in what the model raised, as the module's event handler does. */
+static void
+__DeliverInterrupts(
+    _In_    uint64_t now)
+{
+    uint32_t coreBits;
+    uint32_t hubBits;
+
+    V3dModelCollect(&g_v3dTest.Model, &coreBits, &hubBits);
+    GraphicsV3dBackendInterrupt(g_v3dTest.Hardware, coreBits, hubBits, now);
+}
+
+/**
+ * Create the hardware library on the register model and run its timer until
+ * bring-up is done, then a core of the V3D backend kind on it, and the V3D
+ * extension.
+ */
+static oserr_t
+__CreateHardwareService(void)
+{
+    struct GraphicsDeviceInfo      info = {
+        .DeviceId = 1,
+        .DeviceGeneration = 1,
+        .Backend = GraphicsBackendV3d,
+        .MaxSessions = 2,
+        .MaxContextsPerSession = 2,
+        .Resources = V3DTestV3dLimits()
+    };
+    struct GraphicsV3dBackendSetup setup = { 0 };
+    struct GraphicsBackend         operations;
+    struct GraphicsV3dHardware     hardware;
+    uint32_t                       i;
+    oserr_t                        status;
+
+    g_v3dTest.Model.Gpu = V3dModelV42;
+    V3dModelInit(&g_v3dTest.Model);
+    g_v3dTest.Dma = GraphicsDmaHostOpen();
+    setup.Variant = GraphicsV3dVariantFind("brcm,2711-v3d");
+    setup.Hub = &g_v3dTest.Model.Blocks[V3dModelHub];
+    setup.Core = &g_v3dTest.Model.Blocks[V3dModelCore];
+    setup.Dma = g_v3dTest.Dma;
+    setup.MaxSessions = info.MaxSessions;
+    setup.Limits = info.Resources;
+    setup.PowerCycle = V3dModelPowerCycle;
+    setup.PowerContext = &g_v3dTest.Model;
+    status = GraphicsV3dBackendCreate(&setup, V3DTestNow(), &g_v3dTest.Hardware);
+    if (status != OS_EOK) {
+        return status;
+    }
+    for (i = 0; i < 16 && GraphicsV3dBackendState(g_v3dTest.Hardware) != GraphicsV3dDeviceRunning; i++) {
+        GraphicsV3dBackendTimer(g_v3dTest.Hardware, V3DTestNow());
+    }
+    assert(GraphicsV3dBackendState(g_v3dTest.Hardware) == GraphicsV3dDeviceRunning);
+    operations = GraphicsV3dBackendCallbacks(g_v3dTest.Hardware);
+    status = GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
+    if (status != OS_EOK) {
+        return status;
+    }
+    hardware = GraphicsV3dBackendHardware(g_v3dTest.Hardware);
+    return GraphicsV3dCreate(&hardware, &g_v3dTest.Extension);
+}
+
+struct GraphicsTestBackend*
+V3DTestBackend(void)
+{
+    // The hardware kind has no test backend. Its clock is kept in Backend.
+    if (__IsV3dKind(g_v3dTest.Kind) && !__IsHardwareKind(g_v3dTest.Kind)) {
+        return &g_v3dTest.Gpu.Test;
+    }
+    return &g_v3dTest.Backend;
+}
+
+/**
+ * Create a core of the V3D backend kind with the double as its device, the
+ * SHM storage, and the V3D extension.
+ */
+static oserr_t
+__CreateV3dService(
+    _In_    enum V3DTestServiceKind kind)
+{
+    struct GraphicsDeviceInfo info = {
+        .DeviceId = 1,
+        .DeviceGeneration = 1,
+        .Backend = GraphicsBackendV3d,
+        .MaxSessions = 2,
+        .MaxContextsPerSession = 2,
+        .Resources = V3DTestV3dLimits()
+    };
+    struct GraphicsBackend operations;
+    struct GraphicsV3dHardware hardware;
+    oserr_t status;
+
+    if (g_v3dLimits != NULL) {
+        info.Resources = *g_v3dLimits;
+    }
+    g_v3dTest.Gpu.Gpu = kind == V3DTestServiceV3d71 ? GraphicsV3dDoubleV71 : GraphicsV3dDoubleV42;
+    g_v3dTest.Gpu.JobTicks = __V3D_JOB_TICKS;
+    operations = GraphicsV3dDoubleBackend(&g_v3dTest.Gpu, GraphicsShmStorageOperations());
+    g_v3dTest.Gpu.Test.Storage = operations.Storage;
+    status = GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
+    if (status != OS_EOK) {
+        return status;
+    }
+    hardware = GraphicsV3dDoubleHardware(&g_v3dTest.Gpu);
+    return GraphicsV3dCreate(&hardware, &g_v3dTest.Extension);
+}
+
 static oserr_t
 __CreateService(
     _In_    enum V3DTestServiceKind kind)
@@ -138,6 +285,12 @@ __CreateService(
         .Memory = &g_memory
     };
 
+    if (__IsHardwareKind(kind)) {
+        return __CreateHardwareService();
+    }
+    if (__IsV3dKind(kind)) {
+        return __CreateV3dService(kind);
+    }
     if (kind == V3DTestServiceNoMappings) {
         operations.Memory = NULL;
     } else if (kind == V3DTestServiceNoClientViews) {
@@ -150,7 +303,7 @@ __CreateService(
 }
 
 /*
- * The test executables link with --wrap for the two generated reply functions
+ * The test executables link with --wrap for the generated reply functions
  * below, so these run between the service and the wire. They write the
  * wrong answers that ReplyFault asks for.
  */
@@ -201,6 +354,114 @@ __wrap_ctt_graphics_export_buffer_view_response(
     return __real_ctt_graphics_export_buffer_view_response(message, status, &reply, size);
 }
 
+int
+__real_ctt_graphics_v3d_describe_gpu_response(
+    _In_    struct gracht_message*      message,
+    _In_    oserr_t                     status,
+    _In_    struct ctt_graphicsv3dinfo* info);
+
+int
+__wrap_ctt_graphics_v3d_describe_gpu_response(
+    _In_    struct gracht_message*      message,
+    _In_    oserr_t                     status,
+    _In_    struct ctt_graphicsv3dinfo* info)
+{
+    struct ctt_graphicsv3dinfo reply = *info;
+
+    if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyNoCommandLists) {
+        reply.Features &= ~__V3D_FEATURE_COMMAND_LISTS;
+    } else if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyAllFeatures) {
+        reply.Features = __V3D_ALL_FEATURES;
+    } else if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyNoSessionJobs) {
+        reply.Features &= ~__V3D_FEATURE_SESSION_JOBS;
+    }
+    return __real_ctt_graphics_v3d_describe_gpu_response(message, status, &reply);
+}
+
+/*
+ * The test executables also link with --wrap for the two generated client
+ * functions of submit_cl, which the layer calls. They copy what the layer
+ * sends and the completion the service answers, into g_v3dTest.Submits.
+ */
+int
+__real_ctt_graphics_v3d_submit_cl(
+    _In_    gracht_client_t*                         client,
+    _In_    struct gracht_message_context*           context,
+    _In_    const struct ctt_graphicssessionref*     session,
+    _In_    const uint32_t                           version,
+    _In_    const struct ctt_graphicsobjectref*      contextRef,
+    _In_    const uint64_t                           requestId,
+    _In_    const struct ctt_graphicsv3dcommandlist* commands);
+
+/** Copy count references, at most V3D_TEST_RECORDED_ENTRIES. */
+static uint32_t
+__RecordReferences(
+    _Out_   struct ctt_graphicsobjectref*       copies,
+    _In_    const struct ctt_graphicsobjectref* references,
+    _In_    uint32_t                            count)
+{
+    uint32_t i;
+
+    for (i = 0; i < count && i < V3D_TEST_RECORDED_ENTRIES; i++) {
+        copies[i] = references[i];
+    }
+    return i;
+}
+
+int
+__wrap_ctt_graphics_v3d_submit_cl(
+    _In_    gracht_client_t*                         client,
+    _In_    struct gracht_message_context*           context,
+    _In_    const struct ctt_graphicssessionref*     session,
+    _In_    const uint32_t                           version,
+    _In_    const struct ctt_graphicsobjectref*      contextRef,
+    _In_    const uint64_t                           requestId,
+    _In_    const struct ctt_graphicsv3dcommandlist* commands)
+{
+    struct V3DTestSubmitRecord* record = &g_v3dTest.Submits;
+    uint32_t i;
+
+    record->Sent++;
+    record->PreviousRequestId = record->RequestId;
+    record->RequestId = requestId;
+    record->Commands = *commands;
+    for (i = 0; i < commands->Accesses_count && i < V3D_TEST_RECORDED_ENTRIES; i++) {
+        record->Accesses[i] = commands->Accesses[i];
+    }
+    record->Commands.Accesses_count = i;
+    record->Commands.Accesses = record->Accesses;
+    record->Commands.BinningDependencies_count = __RecordReferences(record->BinningDependencies,
+        commands->BinningDependencies, commands->BinningDependencies_count);
+    record->Commands.BinningDependencies = record->BinningDependencies;
+    record->Commands.RenderingDependencies_count = __RecordReferences(record->RenderingDependencies,
+        commands->RenderingDependencies, commands->RenderingDependencies_count);
+    record->Commands.RenderingDependencies = record->RenderingDependencies;
+    return __real_ctt_graphics_v3d_submit_cl(client, context, session, version, contextRef, requestId, commands);
+}
+
+int
+__real_ctt_graphics_v3d_submit_cl_result(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _Out_   oserr_t*                       status,
+    _Out_   struct ctt_graphicsobjectref*  completion);
+
+int
+__wrap_ctt_graphics_v3d_submit_cl_result(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _Out_   oserr_t*                       status,
+    _Out_   struct ctt_graphicsobjectref*  completion)
+{
+    int result;
+
+    result = __real_ctt_graphics_v3d_submit_cl_result(client, context, status, completion);
+    if (result == 0 && *status == OS_EOK) {
+        g_v3dTest.Submits.Completion = *completion;
+    }
+    return result;
+}
+
 uint64_t
 V3DTestNow(void)
 {
@@ -236,11 +497,20 @@ __Progress(void)
     uuid_t previous;
 
     previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
-    g_v3dTest.Backend.Now = V3DTestNow();
-    if (g_v3dTest.Mode == V3DTestDeviceRunning) {
+    V3DTestBackend()->Now = V3DTestNow();
+    if (__IsHardwareKind(g_v3dTest.Kind)) {
+        // What the module does: the interrupt event, then the timer job.
+        if (g_v3dTest.Mode == V3DTestDeviceRunning) {
+            V3dModelTick(&g_v3dTest.Model);
+        }
+        __DeliverInterrupts(V3DTestBackend()->Now);
+        assert(GraphicsProtocolProgress(g_v3dTest.Server, V3DTestBackend()->Now) == OS_EOK);
+        __DeliverInterrupts(V3DTestBackend()->Now);
+        GraphicsV3dBackendTimer(g_v3dTest.Hardware, V3DTestBackend()->Now);
+    } else if (g_v3dTest.Mode == V3DTestDeviceRunning) {
         assert(GraphicsTestProtocolAdvance(1) == OS_EOK);
     } else {
-        assert(GraphicsProtocolProgress(g_v3dTest.Server, g_v3dTest.Backend.Now) == OS_EOK);
+        assert(GraphicsProtocolProgress(g_v3dTest.Server, V3DTestBackend()->Now) == OS_EOK);
     }
     g_v3dTest.ProgressSteps++;
     GraphicsShmHostSwitchGroup(previous);
@@ -367,6 +637,44 @@ V3DTestStart(
     V3DTestStartService(name, V3DTestServiceFull);
 }
 
+struct GraphicsResourceLimits
+V3DTestV3dLimits(void)
+{
+    struct GraphicsResourceLimits limits = {
+        .MaxBuffers = V3D_TEST_V3D_MAX_BUFFERS,
+        .MaxJobs = V3D_TEST_MAX_JOBS,
+        .MaxBufferBytes = V3D_TEST_MAX_BUFFER_BYTES,
+        .MaxSessionBytes = V3D_TEST_V3D_MAX_BUFFERS * V3D_TEST_MAX_BUFFER_BYTES,
+        .MaxJobAccesses = V3D_TEST_MAX_JOB_ACCESSES,
+        .MaxJobDependencies = V3D_TEST_MAX_JOB_DEPENDENCIES
+    };
+
+    return limits;
+}
+
+void
+V3DTestStartV3d(
+    _In_    const char*             name,
+    _In_    enum V3DTestServiceKind kind,
+    _In_    uint32_t                maxDependencies)
+{
+    struct GraphicsResourceLimits limits = V3DTestV3dLimits();
+
+    limits.MaxJobDependencies = maxDependencies;
+    V3DTestStartV3dWithLimits(name, kind, &limits);
+}
+
+void
+V3DTestStartV3dWithLimits(
+    _In_    const char*                          name,
+    _In_    enum V3DTestServiceKind              kind,
+    _In_    const struct GraphicsResourceLimits* limits)
+{
+    g_v3dLimits = limits;
+    V3DTestStartService(name, kind);
+    g_v3dLimits = NULL;
+}
+
 void
 V3DTestStartService(
     _In_    const char*             name,
@@ -376,6 +684,7 @@ V3DTestStartService(
     static uint32_t starts;
 
     memset(&g_v3dTest, 0, sizeof(g_v3dTest));
+    g_v3dTest.Kind = kind;
     GraphicsShmHostReset();
     starts++;
     snprintf(g_v3dTest.Name, sizeof(g_v3dTest.Name), "vali-v3d-%s-%ld-%u",
@@ -383,27 +692,42 @@ V3DTestStartService(
     assert(__CreateService(kind) == OS_EOK);
     g_v3dTest.Server = GraphicsHostListen(g_v3dTest.Name, __Connected, __Disconnected, &g_v3dTest.Listener);
     assert(GraphicsProtocolAttach(g_v3dTest.Server, g_v3dTest.Service, GraphicsHostAuthenticate) == OS_EOK);
-    assert(GraphicsTestProtocolAttach(g_v3dTest.Server, &g_v3dTest.Backend, g_v3dTest.Service) == OS_EOK);
+    assert(GraphicsTestProtocolAttach(g_v3dTest.Server, V3DTestBackend(), g_v3dTest.Service) == OS_EOK);
+    if (__IsV3dKind(kind)) {
+        assert(GraphicsV3dProtocolAttach(g_v3dTest.Server, g_v3dTest.Extension) == OS_EOK);
+    }
     GraphicsShmHostSwitchGroup((uuid_t)getpid());
 }
 
 void
 V3DTestStop(void)
 {
+    struct GraphicsTestBackend* backend = V3DTestBackend();
+
     GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    if (__IsV3dKind(g_v3dTest.Kind)) {
+        assert(GraphicsV3dProtocolDetach(g_v3dTest.Server) == OS_EOK);
+    }
     GraphicsTestProtocolDetach(g_v3dTest.Server);
     assert(GraphicsProtocolDetach(g_v3dTest.Server) == OS_EOK);
     gracht_server_request_shutdown(g_v3dTest.Server);
     (void)gracht_server_handle_event(g_v3dTest.Server, g_v3dTest.Listener, 0);
     assert(GraphicsServiceDestroy(g_v3dTest.Service) == OS_EOK);
+    GraphicsV3dDestroy(g_v3dTest.Extension);
+    g_v3dTest.Extension = NULL;
+    if (__IsHardwareKind(g_v3dTest.Kind)) {
+        assert(GraphicsV3dBackendDestroy(g_v3dTest.Hardware) == OS_EOK);
+        g_v3dTest.Hardware = NULL;
+        GraphicsDmaHostClose(g_v3dTest.Dma);
+    }
 
     // The layer let go of everything: attachments, views, storage, mappings.
     assert(g_graphicsShmHost.LiveTokenAttachments == 0);
     assert(g_graphicsShmHost.LiveExports == 0);
     assert(g_graphicsShmHost.LiveBuffers == 0 && g_graphicsShmHost.LiveStorage == 0);
-    assert(g_v3dTest.Backend.Gpu.LiveMappings == 0);
-    assert(g_v3dTest.Backend.LiveContexts == 0);
-    assert(g_v3dTest.Backend.Execution.LiveJobs == 0);
+    assert(backend->Gpu.LiveMappings == 0);
+    assert(backend->LiveContexts == 0);
+    assert(backend->Execution.LiveJobs == 0);
     GraphicsShmHostReset();
 }
 
@@ -456,17 +780,27 @@ V3DTestSettle(void)
     uint32_t i;
 
     // Ticks and progress run without a client, as the module's timer does.
-    for (i = 0; i < __MAX_SETTLE_TICKS && g_v3dTest.Backend.Execution.LiveJobs > 0; i++) {
+    if (__IsHardwareKind(g_v3dTest.Kind)) {
+        g_v3dTest.Mode = V3DTestDeviceRunning;
+        for (i = 0; i < __MAX_SETTLE_TICKS && __HardwareJobs() > 0; i++) {
+            __Progress();
+            __PumpServer(0);
+        }
+        g_v3dTest.Mode = V3DTestDeviceStopped;
+        assert(__HardwareJobs() == 0);
+        return;
+    }
+    for (i = 0; i < __MAX_SETTLE_TICKS && V3DTestBackend()->Execution.LiveJobs > 0; i++) {
         uuid_t previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
 
         // Progress reports OS_EBUSY while a closing session drains its jobs,
         // which is what this loop waits for. LiveJobs is the check.
-        g_v3dTest.Backend.Now = V3DTestNow();
+        V3DTestBackend()->Now = V3DTestNow();
         (void)GraphicsTestProtocolAdvance(1);
         GraphicsShmHostSwitchGroup(previous);
         __PumpServer(0);
     }
-    assert(g_v3dTest.Backend.Execution.LiveJobs == 0);
+    assert(V3DTestBackend()->Execution.LiveJobs == 0);
 }
 
 void
@@ -659,4 +993,50 @@ V3DTestJobSyncobj(
         *completionOut = completion;
     }
     return syncobj;
+}
+
+void
+V3DTestCreateScene(
+    _In_    int                  fd,
+    _Out_   struct V3DTestScene* sceneOut)
+{
+    sceneOut->Lists = V3DTestCreateBuffer(fd, V3D_TEST_SCENE_LIST_BYTES, &sceneOut->Addresses[0]);
+    sceneOut->TileAllocation = V3DTestCreateBuffer(fd, V3D_TEST_SCENE_TILE_BYTES, &sceneOut->Addresses[1]);
+    sceneOut->TileState = V3DTestCreateBuffer(fd, V3D_TEST_SCENE_STATE_BYTES, &sceneOut->Addresses[2]);
+    sceneOut->Target = V3DTestCreateBuffer(fd, V3D_TEST_SCENE_TARGET_BYTES, &sceneOut->Addresses[3]);
+    sceneOut->Handles[0] = sceneOut->Lists;
+    sceneOut->Handles[1] = sceneOut->TileAllocation;
+    sceneOut->Handles[2] = sceneOut->TileState;
+    sceneOut->Handles[3] = sceneOut->Target;
+}
+
+void
+V3DTestCloseScene(
+    _In_    int                        fd,
+    _In_    const struct V3DTestScene* scene)
+{
+    uint32_t i;
+
+    for (i = 0; i < 4; i++) {
+        V3DTestCloseBuffer(fd, scene->Handles[i]);
+    }
+}
+
+void
+V3DTestSceneJob(
+    _In_    const struct V3DTestScene* scene,
+    _Out_   struct drm_v3d_submit_cl*  submitOut)
+{
+    uint32_t lists = scene->Addresses[0];
+
+    memset(submitOut, 0, sizeof(*submitOut));
+    submitOut->bcl_start = lists;
+    submitOut->bcl_end = lists + V3D_TEST_SCENE_BINNING_LENGTH;
+    submitOut->rcl_start = lists + V3D_TEST_SCENE_RENDERING;
+    submitOut->rcl_end = lists + V3D_TEST_SCENE_RENDERING + V3D_TEST_SCENE_RENDER_LENGTH;
+    submitOut->qma = scene->Addresses[1];
+    submitOut->qms = V3D_TEST_SCENE_TILE_BYTES;
+    submitOut->qts = scene->Addresses[2];
+    submitOut->bo_handles = (uintptr_t)scene->Handles;
+    submitOut->bo_handle_count = 4;
 }

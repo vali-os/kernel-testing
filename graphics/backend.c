@@ -48,34 +48,29 @@ __DestroyContext(
     return OS_EOK;
 }
 
-static const struct GraphicsContextOps g_contextOps = {
+const struct GraphicsContextOps g_graphicsTestContexts = {
     .Create = __CreateContext,
     .Destroy = __DestroyContext
 };
 
 oserr_t
-GraphicsTestCreate(
-    _InOut_ struct GraphicsTestBackend* backend,
-    _In_    uint64_t                    generation,
-    _Out_   struct GraphicsService**    serviceOut)
+GraphicsTestCreateWithLimits(
+    _InOut_ struct GraphicsTestBackend*          backend,
+    _In_    uint64_t                             generation,
+    _In_    uint32_t                             maxSessions,
+    _In_    const struct GraphicsResourceLimits* limits,
+    _Out_   struct GraphicsService**             serviceOut)
 {
     struct GraphicsDeviceInfo info = {
         .DeviceId = 1,
         .DeviceGeneration = generation,
         .Backend = GraphicsBackendTest,
-        .MaxSessions = 2,
+        .MaxSessions = maxSessions,
         .MaxContextsPerSession = 2,
-        .Resources = {
-            .MaxBuffers = 4,
-            .MaxJobs = 8,
-            .MaxBufferBytes = 4096,
-            .MaxSessionBytes = 8192,
-            .MaxJobAccesses = 4,
-            .MaxJobDependencies = 2
-        }
+        .Resources = *limits
     };
     struct GraphicsBackend operations = {
-        .Contexts = &g_contextOps,
+        .Contexts = &g_graphicsTestContexts,
         .Device = backend,
         .Storage = &g_graphicsTestStorage,
         .Jobs = &g_graphicsTestJobs
@@ -89,4 +84,22 @@ GraphicsTestCreate(
         operations.Memory = &g_graphicsTestMemory;
     }
     return GraphicsServiceCreate(&info, &operations, serviceOut);
+}
+
+oserr_t
+GraphicsTestCreate(
+    _InOut_ struct GraphicsTestBackend* backend,
+    _In_    uint64_t                    generation,
+    _Out_   struct GraphicsService**    serviceOut)
+{
+    struct GraphicsResourceLimits limits = {
+        .MaxBuffers = 4,
+        .MaxJobs = 8,
+        .MaxBufferBytes = 4096,
+        .MaxSessionBytes = 8192,
+        .MaxJobAccesses = 4,
+        .MaxJobDependencies = 2
+    };
+
+    return GraphicsTestCreateWithLimits(backend, generation, 2, &limits, serviceOut);
 }

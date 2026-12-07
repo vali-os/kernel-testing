@@ -5,7 +5,9 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +49,90 @@ env['PATH'] = str(tooldir) + os.pathsep + env['PATH']
 def run(*args):
     subprocess.run([str(x) for x in args], cwd=ROOT, env=env, check=True)
 
+def stop(*processes):
+    """Ends processes that this runner started, and reaps them. None is ignored.
+
+    Each process was started with start_new_session, so it leads its own
+    process group. The kill goes to that group only. A process is not reaped
+    before the kill, so its ID can't have been reused by another process.
+    SIGINT and SIGTERM are held back until every process is reaped, so a
+    second Ctrl-C can't cut the cleanup short.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        for process in processes:
+            if process is None:
+                continue
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+def run_test_runner(*args):
+    """Runs a test runner that starts QEMU and gdb itself, and waits for it.
+
+    The child runner starts in a session of its own, and starts QEMU and gdb in
+    sessions of their own. A kill of the child alone would skip its cleanup and
+    leave them running. So when this runner gets SIGINT (Ctrl-C) or SIGTERM, or
+    fails, while the child runs, the child gets SIGTERM, which runs its own
+    cleanup. It gets 10 seconds for that before its process group is killed.
+
+    While the child runs, SIGINT and SIGTERM are only noted. They are raised
+    again, to the usual handlers, once the child is reaped. A signal raised as
+    an exception at once could land between any two lines of the cleanup and
+    cut it short.
+    """
+    received = []
+    def note_signal(number, frame):
+        received.append(number)
+    previous = {number: signal.signal(number, note_signal) for number in [signal.SIGINT, signal.SIGTERM]}
+    try:
+        process = subprocess.Popen([str(x) for x in args], cwd=ROOT, env=env, start_new_session=True)
+        try:
+            while not received:
+                try:
+                    process.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    print(f'{args[1]} did not end within 10 seconds of SIGTERM, killing its process group',
+                          file=sys.stderr, flush=True)
+                    # The child is not reaped yet, so its ID can't have been reused.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if received:
+        signal.raise_signal(received[0])
+    # If the usual handler ignores the signal, the exit code of the stopped
+    # child still fails this step.
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, process.args)
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU. Later SIGTERMs are ignored,
+    so they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+signal.signal(signal.SIGTERM, exit_on_sigterm)
+
 run('python3', 'testing/arm64-boot/test_layout.py')
 configure = ['cmake', '-S', 'boot/uefi', '-B', a.build / 'uefi',
              '-DVALI_ARCH=aarch64', '-DCMAKE_C_COMPILER=' + str(compiler)]
@@ -70,7 +156,7 @@ run(a.clang, '--version')
 run(link, '--version')
 run('git', '-C', edk2, 'rev-parse', 'HEAD')
 run('cmake', '--build', a.build / 'uefi', '-j4')
-run('python3', 'testing/arm64-boot/test_transition.py', '--build', a.build / 'transition',
+run_test_runner('python3', 'testing/arm64-boot/test_transition.py', '--build', a.build / 'transition',
     '--edk2-source', edk2, '--clang', a.clang, '--ld', a.ld, '--qemu', a.qemu, '--gdb', a.gdb)
 run('cmake', '-S', 'tools/lzss', '-B', a.build / 'lzss')
 run('cmake', '--build', a.build / 'lzss', '-j4')
@@ -121,7 +207,8 @@ for name, virtualization, cpu, base, ram, marker in cases:
             f'virt-9.2,gic-version=3,virtualization={virtualization},secure=off',
             '-cpu', cpu, '-m', ram, '-smp', '1', '-bios', str(a.firmware),
             '-drive', f'format=raw,file=fat:{esp},readonly=on', '-nographic', '-no-reboot'],
-            stdout=output, stderr=subprocess.STDOUT, env=env)
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=env,
+            start_new_session=True)
         try:
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline and process.poll() is None:
@@ -135,6 +222,59 @@ for name, virtualization, cpu, base, ram, marker in cases:
                 raise RuntimeError(f'Boot gate failed; inspect {log}')
             print(f'{name}: PASS ({log})', flush=True)
         finally:
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=5)
+            stop(process)
+
+# The loader built with the diagnostics screen (VALI_UEFI_DIAGNOSTICS=ON) must
+# show its pages, skip the Asus Zenbook checks that read devices (QEMU's IORT
+# is not the laptop's), reach the end page and still boot the fixture. It is
+# built in a directory of its own from the same EDK2 source. A space goes to
+# the serial console every half second to turn the pages. A space never starts
+# a device read, as those wait for Enter.
+run('cmake', '-S', 'boot/uefi', '-B', a.build / 'uefi-diagnostics', '-DVALI_ARCH=aarch64',
+    '-DCMAKE_C_COMPILER=' + str(compiler), '-DFETCHCONTENT_SOURCE_DIR_EDK2=' + str(edk2),
+    '-DVALI_UEFI_DIAGNOSTICS=ON')
+run('cmake', '--build', a.build / 'uefi-diagnostics', '-j4')
+diagnostics_esp = a.build / 'esp-diagnostics'
+shutil.rmtree(diagnostics_esp, ignore_errors=True)
+shutil.copytree(esp, diagnostics_esp)
+shutil.copy2(a.build / 'uefi-diagnostics/BOOTAA64.EFI', diagnostics_esp / 'EFI/BOOT/BOOTAA64.EFI')
+run(link, '/entry:kentry', '/subsystem:native', '/nodefaultlib', '/base:0x48000000',
+    '/out:' + str(a.build / 'kernel.mos'), a.build / 'entry.obj', a.build / 'entry-asm.obj')
+run(a.build / 'lzss/lzss', 'c', a.build / 'kernel.mos', diagnostics_esp / 'EFI/VALI/kernel.mos')
+# The texts that must appear, in this order.
+diagnostics_markers = ['page 1: firmware', 'check 1 of 8, memory map', 'checks 2 to 8 skipped',
+                       'Nothing was read.', 'End of diagnostics.', 'ARM64 HANDOFF PASS']
+log = a.build / 'qemu-diagnostics.log'
+with log.open('wb') as output:
+    process = subprocess.Popen([a.qemu, '-machine', 'virt-9.2,gic-version=3,virtualization=off,secure=off',
+        '-cpu', 'cortex-a57', '-m', '1024', '-smp', '1', '-bios', str(a.firmware),
+        '-drive', f'format=raw,file=fat:{diagnostics_esp},readonly=on', '-nographic', '-no-reboot'],
+        stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, env=env,
+        start_new_session=True)
+    try:
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline and process.poll() is None:
+            text = log.read_text(errors='replace')
+            if 'ARM64 HANDOFF FAIL' in text:
+                raise RuntimeError(f'Handoff assertion failed; inspect {log}')
+            if diagnostics_markers[-1] in text:
+                break
+            try:
+                process.stdin.write(b' ')
+                process.stdin.flush()
+            except BrokenPipeError:
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(f'Diagnostics boot did not reach the kernel; inspect {log}')
+        text = log.read_text(errors='replace')
+        position = 0
+        for marker in diagnostics_markers:
+            position = text.find(marker, position)
+            if position < 0:
+                raise RuntimeError(f'Diagnostics boot: "{marker}" missing or out of order; inspect {log}')
+        if 'check 2 of 8' in text or 'Press Enter' in text:
+            raise RuntimeError(f'Diagnostics boot ran a Zenbook device check on QEMU; inspect {log}')
+        print(f'diagnostics: PASS ({log})', flush=True)
+    finally:
+        stop(process)

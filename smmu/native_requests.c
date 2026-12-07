@@ -256,7 +256,7 @@ static void
 __ResetPages(void)
 {
     for (uint32_t i = 0; i < ArmSMMUTestBlockCount; i++) {
-        ArmSMMUMemoryBlock_t* memory = &g_armSMMUSelfTest.Blocks[i].Memory;
+        DMAIOMMUMemoryBlock_t* memory = &g_armSMMUSelfTest.Blocks[i].Memory;
 
         memset(memory->VirtualAddress, __FILL_BYTE, memory->Length);
     }

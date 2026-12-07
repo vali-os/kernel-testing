@@ -292,11 +292,11 @@ MUTATIONS = (
      "            return SD_CARD_HIGH_SPEED_CLOCK_HZ;"),
     # SD UHS-I: tuning.
     ("tuning left out", "sd_setup.c",
-     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n    SDSetupPrepareCommand(card, request, SD_CMD_SEND_TUNING_BLOCK",
-     "    if (true) {\n        return SDStartSkip();\n    }\n\n    SDSetupPrepareCommand(card, request, SD_CMD_SEND_TUNING_BLOCK"),
+     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n    SDCardPrepareTuning(card, request);",
+     "    if (true) {\n        return SDStartSkip();\n    }\n\n    SDCardPrepareTuning(card, request);"),
     ("tuning at every timing faster than default", "sd_setup.c",
-     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n    SDSetupPrepareCommand(card, request, SD_CMD_SEND_TUNING_BLOCK",
-     "    if (card->Timing == SDBusTimingDefault) {\n        return SDStartSkip();\n    }\n\n    SDSetupPrepareCommand(card, request, SD_CMD_SEND_TUNING_BLOCK"),
+     "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n    SDCardPrepareTuning(card, request);",
+     "    if (card->Timing == SDBusTimingDefault) {\n        return SDStartSkip();\n    }\n\n    SDCardPrepareTuning(card, request);"),
     ("tuning at every timing the host lists", "setup.c",
      "    return (card->Host->Limits.TuningTimings & SDBusTimingBit(card->Timing)) != 0;",
      "    return (card->Host->Limits.Timings & SDBusTimingBit(card->Timing)) != 0;"),
@@ -306,7 +306,7 @@ MUTATIONS = (
     ("tuning block of eight lines", "sd_commands.h",
      "#define SD_TUNING_BLOCK_SIZE 64U",
      "#define SD_TUNING_BLOCK_SIZE 128U"),
-    ("tuning sent as a read", "sd_setup.c",
+    ("tuning sent as a read", "card.h",
      "    request->Direction = SDDataTuning;",
      "    request->Direction = SDDataRead;"),
     ("failed tuning at DDR50 fails setup", "sd_setup.c",
@@ -315,6 +315,31 @@ MUTATIONS = (
     ("every failed tuning passes", "sd_setup.c",
      "    if (card->Timing == SDBusTimingSdDdr50) {",
      "    if (true) {"),
+    # Tuning state for tuning again while the card runs.
+    ("SetBus keeps the tuning result", "setup.c",
+     "    card->Tuning = SDCardTuningNone;\n",
+     ""),
+    ("a failed SetBus keeps the tuning result", "setup.c",
+     "    card->Tuning = SDCardTuningNone;\n"
+     "    oserr = card->Host->Operations->SetBus(card->Host, &settings, &selectedClockHz);\n"
+     "    if (oserr != OS_EOK) {\n"
+     "        return oserr;\n"
+     "    }\n",
+     "    oserr = card->Host->Operations->SetBus(card->Host, &settings, &selectedClockHz);\n"
+     "    if (oserr != OS_EOK) {\n"
+     "        return oserr;\n"
+     "    }\n"
+     "    card->Tuning = SDCardTuningNone;\n"),
+    ("SD setup tuning leaves no tuning result", "sd_setup.c",
+     "        card->Tuning = SDCardTuningTuned;\n        return SDVerdictNext();",
+     "        return SDVerdictNext();"),
+    ("failed tuning at DDR50 leaves a tuning result", "sd_setup.c",
+     "        WARNING(\"SD: tuning at UHS DDR50 failed: %u, going on without tuning\", result->Status);\n",
+     "        WARNING(\"SD: tuning at UHS DDR50 failed: %u, going on without tuning\", result->Status);\n"
+     "        card->Tuning = SDCardTuningTuned;\n"),
+    ("SD tuning block of 128 bytes", "card.h",
+     "    request->BlockSize = SD_TUNING_BLOCK_SIZE;\n",
+     "    request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;\n"),
 )
 
 

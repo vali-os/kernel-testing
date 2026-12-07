@@ -85,7 +85,7 @@ mutations = [
      "        if (type == PCI_EXPRESS_TYPE_ROOT_PORT ||\n            type == PCI_EXPRESS_TYPE_UPSTREAM_PORT",
      "        if (type == PCI_EXPRESS_TYPE_UPSTREAM_PORT"),
     ("bridge-rule-skipped", "isolation",
-     "status = __PciCheckBridges(device);",
+     "status = PciDeviceCheckBridges(device, &bridge, &type);",
      "status = OS_EOK;"),
     # ACS rule
     ("function-never-checked", "isolation",

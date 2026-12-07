@@ -534,7 +534,7 @@ __TestRangeContent(void)
 static void
 __TestSavedMap(void)
 {
-    struct Arm64BootMemoryPiece piece;
+    struct Arm64BootMemoryRange piece;
 
     CHECK(!__IdentityMapped(0x81d20000));
     CHECK(!__IdentityMapped(0x81d2f000));
@@ -542,8 +542,8 @@ __TestSavedMap(void)
 
     g_boot.Memory.NumberOfEntries = 0;
     g_boot.Memory.Entries = 0;
-    CHECK(Arm64BootMemoryFirstPiece(0x81d20010, 0x81d20010 + 528, &piece) == OS_EOK);
-    CHECK(piece.Listing == Arm64BootMemoryListed && piece.End == 0x81d20010 + 528);
+    CHECK(Arm64BootMemoryFirstMatch(0x81d20010, 0x81d20010 + 528, &piece) == OS_EOK);
+    CHECK(piece.Listing == Arm64BootMemoryVisibilityMemoryMap && piece.End == 0x81d20010 + 528);
     CHECK(piece.Type == VBootMemoryType_Reserved);
     CHECK(piece.Attributes == (VBOOT_MEMORY_WB | VBOOT_MEMORY_RUNTIME));
 }

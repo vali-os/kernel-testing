@@ -38,7 +38,7 @@
 #include <debug.h>
 #include <string.h>
 
-#define __PAGE_SIZE         ARM_SMMU_MEMORY_PAGE_SIZE
+#define __PAGE_SIZE         DMA_IOMMU_MEMORY_PAGE_SIZE
 
 // Separate 64 KiB arena for the guard and data pages, apart from the unit's
 // own control arena.
@@ -260,7 +260,7 @@ __LogUnitProfile(void)
     uint32_t  revision;
 
     DMAIOMMUUnitLock(g_armSMMUSelfTest.Backend);
-    registers = g_armSMMUSelfTest.Unit->Common.Registers;
+    registers = g_armSMMUSelfTest.Unit->Base.Registers;
     id0 = __SMMUv3Read32(registers, SMMUV3_IDR0);
     id1 = __SMMUv3Read32(registers, SMMUV3_IDR1);
     id5 = __SMMUv3Read32(registers, SMMUV3_IDR5);
@@ -324,7 +324,7 @@ __AllocatePagesLocked(void)
 {
     oserr_t status;
 
-    status = ArmSMMUMemoryInitialize(&g_armSMMUSelfTest.Memory, __TEST_ARENA_SIZE, g_armSMMUSelfTest.AddressLimit);
+    status = DMAIOMMUMemoryInitialize(&g_armSMMUSelfTest.Memory, __TEST_ARENA_SIZE, g_armSMMUSelfTest.AddressLimit);
     if (status != OS_EOK) {
         ERROR("SMMU-SELFTEST: test arena setup failed: %u", status);
         return status;
@@ -333,7 +333,7 @@ __AllocatePagesLocked(void)
     for (uint32_t i = 0; i < ArmSMMUTestBlockCount; i++) {
         ArmSMMUTestBlock_t* block = &g_armSMMUSelfTest.Blocks[i];
 
-        status = ArmSMMUMemoryAllocate(
+        status = DMAIOMMUMemoryAllocate(
             &g_armSMMUSelfTest.Memory,
             (size_t)block->PageCount * __PAGE_SIZE,
             0,
@@ -389,7 +389,7 @@ __CreateDomains(void)
     }
 
     for (uint32_t i = 0; i < ArmSMMUTestBlockCount; i++) {
-        const ArmSMMUMemoryBlock_t* memory = &g_armSMMUSelfTest.Blocks[i].Memory;
+        const DMAIOMMUMemoryBlock_t* memory = &g_armSMMUSelfTest.Blocks[i].Memory;
 
         if (memory->PhysicalAddress + (memory->Length - 1U) >
             DMAAddressSpaceGetPhysicalLimit(g_armSMMUSelfTest.Domains[0].Space)) {
@@ -501,7 +501,7 @@ __Connect(
     oserr_t status;
 
     DMAIOMMUUnitLock(g_armSMMUSelfTest.Backend);
-    status = SMMUv3HardwareIDsConnect(domain->Space->Translated.BackendSpace, domain->Connection, ARM_SMMU_TIMEOUT_NS);
+    status = SMMUv3HardwareIDsConnect(domain->Space->Translated.BackendSpace, domain->Connection, DMA_IOMMU_WAIT_MAX_NS);
     DMAIOMMUUnitUnlock(g_armSMMUSelfTest.Backend);
     if (status != OS_EOK) {
         ERROR("SMMU-SELFTEST: connecting sid 0x%x to %s failed: %u", domain->HardwareID, domain->Name, status);
@@ -601,7 +601,7 @@ ArmSMMUSelfTestDisconnect(
         status = SMMUv3HardwareIDsDisconnect(
             domain->Space->Translated.BackendSpace,
             domain->Connection,
-            ARM_SMMU_TIMEOUT_NS
+            DMA_IOMMU_WAIT_MAX_NS
         );
         DMAIOMMUUnitUnlock(g_armSMMUSelfTest.Backend);
     }

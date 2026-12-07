@@ -218,23 +218,23 @@ MUTATIONS = (
      "    __StepTuning,\n    __StepDataClock,\n"),
     ("tuning left out", "mmc_setup.c",
      "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n"
-     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200",
+     "    SDCardPrepareTuning(card, request);",
      "    if (true) {\n        return SDStartSkip();\n    }\n\n"
-     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200"),
+     "    SDCardPrepareTuning(card, request);"),
     ("tuning at high speed", "mmc_setup.c",
      "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n"
-     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200",
+     "    SDCardPrepareTuning(card, request);",
      "    if (card->Timing == SDBusTimingDefault) {\n        return SDStartSkip();\n    }\n\n"
-     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200"),
-    ("tuning sent as a read", "mmc_setup.c",
+     "    SDCardPrepareTuning(card, request);"),
+    ("tuning sent as a read", "card.h",
      "    request->Direction = SDDataTuning;",
      "    request->Direction = SDDataRead;"),
-    ("tuning block of four lines on eight", "mmc_setup.c",
-     "    if (card->Width == SDBusWidth8) {\n        request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;",
-     "    if (false) {\n        request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;"),
-    ("tuning with the EXT_CSD timeout", "mmc_setup.c",
+    ("tuning block of four lines on eight", "card.h",
+     "        if (card->Width == SDBusWidth8) {\n            request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;",
+     "        if (false) {\n            request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;"),
+    ("tuning with the wait of one tuning block", "card.h",
      "    request->DataTimeoutUs = SD_CARD_TUNING_TIMEOUT_US;",
-     "    request->DataTimeoutUs = __EXT_CSD_READ_TIMEOUT_US;"),
+     "    request->DataTimeoutUs = SD_CARD_TUNING_BLOCK_WAIT_US;"),
     ("failed tuning accepted", "mmc_setup.c",
      "    if (result->Status != OS_EOK) {\n        return SDVerdictFail(result->Status);\n    }\n"
      "    TRACE(\"MMC: the host has tuned",
@@ -389,16 +389,22 @@ MUTATIONS = (
      "#define SD_CARD_MMC_HS400_ES_CLOCK_HZ      100000000U"),
     ("tuning at HS400ES", "mmc_setup.c",
      "    if (!SDSetupTuningNeeded(card)) {\n        return SDStartSkip();\n    }\n\n"
-     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200",
+     "    SDCardPrepareTuning(card, request);",
      "    if (!SDSetupTuningNeeded(card) && card->Timing != SDBusTimingMmcHs400Es) {\n"
      "        return SDStartSkip();\n    }\n\n"
-     "    SDSetupPrepareCommand(\n        card,\n        request,\n        MMC_CMD_SEND_TUNING_BLOCK_HS200"),
+     "    SDCardPrepareTuning(card, request);"),
     ("tuning at every timing the host lists", "setup.c",
      "    return (card->Host->Limits.TuningTimings & SDBusTimingBit(card->Timing)) != 0;",
      "    return (card->Host->Limits.Timings & SDBusTimingBit(card->Timing)) != 0;"),
     ("HS400ES named HS200 in the log", "card.h",
      "            return \"HS400 with enhanced strobe\";",
      "            return \"HS200\";"),
+    ("MMC setup tuning leaves no tuning result", "mmc_setup.c",
+     "    card->Tuning = SDCardTuningTuned;\n    return SDVerdictNext();",
+     "    (void)card;\n    return SDVerdictNext();"),
+    ("MMC tuning request of an SD card", "card.h",
+     "    if (card->Kind == SDCardKindMmc) {\n        request->Opcode = MMC_CMD_SEND_TUNING_BLOCK_HS200;",
+     "    if (card->Kind == SDCardKindSd) {\n        request->Opcode = MMC_CMD_SEND_TUNING_BLOCK_HS200;"),
 )
 
 

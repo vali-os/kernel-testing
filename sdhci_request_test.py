@@ -387,6 +387,101 @@ MUTATIONS = (
     ("whole tuning not limited during the pause", "sdhci/request.c",
      "    state->WaitStartUs = nowUs;\n    state->DeadlineUs = state->TuningDeadlineUs;",
      "    state->WaitStartUs = nowUs;\n    state->DeadlineUs = UINT64_MAX;"),
+    ("re-tuning event not watched after a tuning", "sdhci/tuning.c",
+     "    if (!controller->Capabilities.RetuneInterrupt) {\n        return OS_EOK;\n    }",
+     "    if (true) {\n        return OS_EOK;\n    }"),
+    ("re-tuning event watched in polling mode", "sdhci/interrupt.c",
+     "    if (interrupt->State == SDHCIInterruptNotSetUp || SDHCIInterruptNeedsPolling(controller)) {",
+     "    if (interrupt->State == SDHCIInterruptNotSetUp) {"),
+    ("re-tuning watch kept across SetBus", "sdhci/bus.c",
+     "    status = SDHCIInterruptStopRetuneWatch(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "\n"
+     "    status = __ApplyBusSettings(controller, settings, &clockHz);",
+     "    status = __ApplyBusSettings(controller, settings, &clockHz);"),
+    ("re-tuning watch kept across a full reset", "sdhci/interrupt.c",
+     "    controller->Interrupt.Masks.StatusEnable &= ~SDHCI_INT_RETUNING;\n"
+     "    controller->Interrupt.Masks.SignalEnable &= ~SDHCI_INT_RETUNING;\n",
+     ""),
+    ("re-tuning watch kept by a new tuning", "sdhci/tuning.c",
+     "    status = SDHCIInterruptStopRetuneWatch(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "\n"
+     "    // Execute Tuning",
+     "    // Execute Tuning"),
+    ("re-tuning watch ended after the enables are limited", "sdhci/tuning.c",
+     "    status = SDHCIInterruptStopRetuneWatch(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "\n"
+     "    // Execute Tuning starts the procedure. The 1.8 V enable bit and the bus\n"
+     "    // speed mode stay as SetBus wrote them, as in Linux's\n"
+     "    // sdhci_start_tuning. In setup Sampling Clock Select is clear, because\n"
+     "    // the SetBus that set the timing dropped any earlier result. A new\n"
+     "    // tuning while the device runs finds it still set from the last tuning,\n"
+     "    // and the write keeps it, as sdhci_start_tuning does.\n"
+     "    value = SDHCIRead16(controller, SDHCI_HOST_CONTROL2);\n"
+     "    status = SDHCIWrite16(controller, SDHCI_HOST_CONTROL2, value | SDHCI_HOST_CONTROL2_EXEC_TUNING);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    return SDHCIInterruptLimitToTuning(controller);",
+     "    value = SDHCIRead16(controller, SDHCI_HOST_CONTROL2);\n"
+     "    status = SDHCIWrite16(controller, SDHCI_HOST_CONTROL2, value | SDHCI_HOST_CONTROL2_EXEC_TUNING);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    status = SDHCIInterruptLimitToTuning(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        return status;\n"
+     "    }\n"
+     "    return SDHCIInterruptStopRetuneWatch(controller);"),
+    ("re-tuning watch kept when the worker loop ends", "sdhci/event.c",
+     "    status = SDHCIInterruptStopRetuneWatch(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        WARNING(\"SDHCI %u: turning the re-tuning event off failed",
+     "    status = OS_EOK;\n"
+     "    if (status != OS_EOK) {\n"
+     "        WARNING(\"SDHCI %u: turning the re-tuning event off failed"),
+    ("saved re-tuning bit dropped by the request's take", "sdhci/interrupt.c",
+     "#define __WATCH_BITS (SDHCI_INT_CARD_DETECT | SDHCI_INT_RETUNING)",
+     "#define __WATCH_BITS SDHCI_INT_CARD_DETECT"),
+    ("card detect change drops the re-tuning watch", "sdhci/interrupt.c",
+     "    uint32_t retune = controller->Interrupt.Masks.StatusEnable & SDHCI_INT_RETUNING;",
+     "    uint32_t retune = 0;"),
+    ("the re-tuning event waits for an idle worker", "sdhci/tuning.c",
+     "    if (!SDHCIInterruptTakeRetuneBit(controller)) {",
+     "    if (controller->Request.Active != NULL) {\n        return;\n    }\n"
+     "    if (!SDHCIInterruptTakeRetuneBit(controller)) {"),
+    ("re-tuning step left out of the worker step", "sdhci/worker.c",
+     "    SDHCIRequestProcess(controller);\n    SDHCITuningProcessRetune(controller);\n",
+     "    SDHCIRequestProcess(controller);\n"),
+    ("re-tuning watch ended without the armed request bits", "sdhci/interrupt.c",
+     "    interrupt->Masks.SignalEnable &= ~SDHCI_INT_RETUNING;\n"
+     "    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __SignalBits(controller));",
+     "    interrupt->Masks.SignalEnable &= ~SDHCI_INT_RETUNING;\n"
+     "    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __WatchedSignalBits(controller));"),
+    ("re-tuning event after the watch ended", "sdhci/tuning.c",
+     "    if (!SDHCIInterruptWatchesRetune(controller)) {\n        TRACE(",
+     "    if (false) {\n        TRACE("),
+    ("re-tuning watch not ended by its event", "sdhci/tuning.c",
+     "    status = SDHCIInterruptStopRetuneWatch(controller);\n"
+     "    if (status != OS_EOK) {\n"
+     "        SDHCIEventMarkFailed(controller, \"ending the re-tuning watch failed\", status);",
+     "    status = OS_EOK;\n"
+     "    if (status != OS_EOK) {\n"
+     "        SDHCIEventMarkFailed(controller, \"ending the re-tuning watch failed\", status);"),
+    ("fast handler leaves the re-tuning signal on", "sdhci/interrupt.c",
+     "    if ((status & SDHCI_INT_RETUNING) != 0) {\n        signal =",
+     "    if (false) {\n        signal ="),
+    ("fast handler masks the re-tuning signal with the first read", "sdhci/interrupt.c",
+     "        signal = (uint32_t)interruptTable->ReadIoSpace(registers, SDHCI_INTERRUPT_SIGNAL, sizeof(uint32_t));\n",
+     "        signal = status | SDHCI_INT_RETUNING;\n"),
 )
 
 

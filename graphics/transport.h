@@ -29,6 +29,19 @@ GraphicsHostConnect(
     _In_ const char* name);
 
 /**
+ * @brief Connect a client whose messages may hold at most maxMessageBytes,
+ *        header included. A request that does not fit fails to encode with
+ *        EMSGSIZE and is not sent.
+ * @param name Socket name selected by GraphicsHostListen.
+ * @param maxMessageBytes Largest message the client sends or receives.
+ * @return Connected client. Setup failures abort this test process.
+ */
+gracht_client_t*
+GraphicsHostConnectSized(
+    _In_ const char* name,
+    _In_ int         maxMessageBytes);
+
+/**
  * @brief Convert authenticated Linux connection credentials for host testing.
  * @param message Request received from an AF_UNIX stream connection.
  * @param callerOut Receives peer PID and Gracht endpoint.

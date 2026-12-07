@@ -1,4 +1,5 @@
-"""Build the interrupt registration test on the sparse interrupt table and reject table mutations."""
+"""Build the interrupt registration test on the sparse interrupt table and reject mutations of the
+table, the groups and the message controllers (their identities and their LateWrites value)."""
 import argparse
 import os
 from pathlib import Path
@@ -47,12 +48,88 @@ MUTATIONS = (
      "    if (0) {\n        ERROR(\"__ReserveTableEntry: invalid"),
 )
 
-# Mutations of group.c: how a group handle is told apart from an interrupt ID.
+# Mutations of group.c: how a group handle is told apart from an interrupt ID,
+# and whether a released message keeps its table slot (the LateWrites value
+# of its controller).
 GROUP_MUTATIONS = (
     ("group tag in the low 16 bits", "(++g_groupGeneration << 16U) | INTERRUPT_GROUP_TAG",
      "(++g_groupGeneration << 10U) | 1023U"),
     ("group generation limit", "if (g_groupGeneration == (UINT32_MAX >> 16U)) {",
      "if (g_groupGeneration == (UINT32_MAX >> 10U)) {"),
+    ("Dropped controller keeps its slots",
+     "        group->Kind == InterruptSourceMessage &&\n        group->LateWrites == InterruptMessageLateWritesArrive;",
+     "        group->Kind == InterruptSourceMessage;"),
+    ("Arrive controller frees its slots", "        group->LateWrites == InterruptMessageLateWritesArrive;",
+     "        group->LateWrites == InterruptMessageLateWritesDropped;"),
+    ("controller value not recorded", "    group->LateWrites = lateWrites;\n", ""),
+    ("controller value not read", "        lateWrites = InterruptMessageControllerLateWrites(controller);\n", ""),
+    ("controller lookup failure ignored",
+     "        status = InterruptMessageControllerLookup(request->ControllerID, kernelHandlers, &controller);\n"
+     "        if (status != OS_EOK) {",
+     "        status = InterruptMessageControllerLookup(request->ControllerID, kernelHandlers, &controller);\n"
+     "        if (0) {"),
+)
+
+# Mutations of ic.c: the identity of a message controller. The PciFunction
+# kind names one PCI function by segment and requester ID.
+IC_SOURCE = ROOT / "kernel/components/ic.c"
+IC_MUTATIONS = (
+    ("PciFunction kind refused", "    if (query->Kind == InterruptMessageControllerKindPciFunction) {\n"
+     "        return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;",
+     "    if (query->Kind == InterruptMessageControllerKindPciFunction) {\n        return 0;"),
+    ("segment above 16 bits accepted", "return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;",
+     "return query->RequesterId <= UINT16_MAX;"),
+    ("requester ID above 16 bits accepted",
+     "return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;",
+     "return query->FirmwareNode <= UINT16_MAX;"),
+    ("segment limit one short", "return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;",
+     "return query->FirmwareNode < UINT16_MAX && query->RequesterId <= UINT16_MAX;"),
+    ("requester ID limit one short",
+     "return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;",
+     "return query->FirmwareNode <= UINT16_MAX && query->RequesterId < UINT16_MAX;"),
+    ("requester ID accepted for the other kinds", "    if (query->RequesterId != 0) {\n        return 0;",
+     "    if (0) {\n        return 0;"),
+    ("requester ID not compared", " &&\n            controller->Message.Source.RequesterId == identity->RequesterId) {",
+     ") {"),
+    ("segment not compared", "controller->Message.Source.FirmwareNode == identity->FirmwareNode &&",
+     "1 &&"),
+    # The architecture hook that creates the controller of a PCI function.
+    ("hook never asked", "    if (query->Kind == InterruptMessageControllerKindPciFunction) {\n"
+     "        return __CreatePciFunctionController(query, idOut);",
+     "    if (0) {\n        return __CreatePciFunctionController(query, idOut);"),
+    ("hook asked for every kind", "    if (query->Kind == InterruptMessageControllerKindPciFunction) {\n"
+     "        return __CreatePciFunctionController(query, idOut);",
+     "    if (1) {\n        return __CreatePciFunctionController(query, idOut);"),
+    ("hook asked before the lookup", "    if (__CopyMessageControllerId(query, idOut)) {\n"
+     "        TRACE(\"InterruptMessageControllerResolve: controller %u\", *idOut);",
+     "    if (query->Kind != InterruptMessageControllerKindPciFunction && __CopyMessageControllerId(query, idOut)) {\n"
+     "        TRACE(\"InterruptMessageControllerResolve: controller %u\", *idOut);"),
+    ("hook given another segment", "        query->FirmwareNode,\n        (uint16_t)query->RequesterId,",
+     "        0,\n        (uint16_t)query->RequesterId,"),
+    ("hook given another requester ID", "        query->FirmwareNode,\n        (uint16_t)query->RequesterId,",
+     "        query->FirmwareNode,\n        (uint16_t)query->FirmwareNode,"),
+    ("hook error hidden", "ArchInterruptCreatePciMessageController %u:%04x failed: %u\",\n"
+     "              query->FirmwareNode, query->RequesterId, status);\n        return status;",
+     "ArchInterruptCreatePciMessageController %u:%04x failed: %u\",\n"
+     "              query->FirmwareNode, query->RequesterId, status);\n        return OS_ENOTSUPPORTED;"),
+    ("race answers OS_EEXISTS", "    if (status != OS_EEXISTS) {", "    if (status != OS_EOK) {"),
+    ("race not looked up again", "    if (!__CopyMessageControllerId(query, idOut)) {", "    if (1) {"),
+    ("shared hardware ID answers OS_EEXISTS", "with another function, it gets no controller\",\n"
+     "                query->FirmwareNode, query->RequesterId);\n        return OS_ENOTSUPPORTED;",
+     "with another function, it gets no controller\",\n"
+     "                query->FirmwareNode, query->RequesterId);\n        return OS_EEXISTS;"),
+    ("lookup copies an ID that it did not find", "    if (controller != NULL) {\n        *idOut = controller->Id;\n"
+     "    }\n    SpinlockReleaseIrq(&g_controllerLock);\n    return controller != NULL;",
+     "    *idOut = controller != NULL ? controller->Id : 0;\n"
+     "    SpinlockReleaseIrq(&g_controllerLock);\n    return controller != NULL;"),
+    # The LateWrites value of a message backend.
+    ("unknown LateWrites accepted", "    if (backend->LateWrites != InterruptMessageLateWritesArrive &&\n"
+     "        backend->LateWrites != InterruptMessageLateWritesDropped) {", "    if (0) {"),
+    ("Dropped refused at creation", " &&\n        backend->LateWrites != InterruptMessageLateWritesDropped) {", ") {"),
+    ("query answers Arrive", "    return controller->Message.Backend.LateWrites;",
+     "    return InterruptMessageLateWritesArrive;"),
+    ("query answers Dropped", "    return controller->Message.Backend.LateWrites;",
+     "    return InterruptMessageLateWritesDropped;"),
 )
 
 # The step that must be moved for "reserve after the table lock is taken".
@@ -75,13 +152,15 @@ def flags(size):
     return result
 
 
-def build_and_run(output, name, size, source=None, capture=False, group_source=None):
+def build_and_run(output, name, size, source=None, capture=False, group_source=None, ic_source=None):
     binary = output / name
     command = flags(size)
     if source is not None:
         command.append('-DINTERRUPTS_SOURCE="' + source.as_posix() + '"')
     if group_source is not None:
         command.append('-DGROUP_SOURCE="' + group_source.as_posix() + '"')
+    if ic_source is not None:
+        command.append('-DIC_SOURCE="' + ic_source.as_posix() + '"')
     subprocess.run(command + [str(ROOT / "testing/interrupt_registration_test.c"), "-o", str(binary)],
                    check=True)
     environment = dict(os.environ)
@@ -126,6 +205,15 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Interrupt groups: " + name + " mutation rejected")
+        original = IC_SOURCE.read_text()
+        for name, before, after in IC_MUTATIONS:
+            assert original.count(before) == 1, name
+            path = output / "ic_mutant.c"
+            path.write_text(original.replace(before, after, 1))
+            result = build_and_run(output, "interrupt-ic-mutant", MUTATION_SIZE, capture=True, ic_source=path)
+            if result.returncode == 0:
+                raise RuntimeError("Mutation was not detected: " + name)
+            print("Interrupt controllers: " + name + " mutation rejected")
 
 
 if __name__ == "__main__":

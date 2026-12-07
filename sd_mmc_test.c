@@ -2280,6 +2280,7 @@ __ExpectReadyAtHs200(
     assert(g_card.Timing == SDBusTimingMmcHs200 && g_card.Width == width);
     assert(g_card.ClockHz == clockHz && g_card.Signal == SDBusSignal180);
     assert(g_hostTuned);
+    assert(g_card.Tuning == SDCardTuningTuned);
     assert(g_events[g_eventCount - 1].Kind == EventCommand && g_events[g_eventCount - 1].Request.Opcode == 21);
     assert(__CountCommands(21) == 1);
 }
@@ -2353,6 +2354,7 @@ __ExpectHighSpeedInstead(
     __ExpectReady();
     assert(g_card.Timing == SDBusTimingHighSpeed && g_card.Width == width);
     assert(__CountCommands(21) == 0);
+    assert(g_card.Tuning == SDCardTuningNone);
 }
 
 static void
@@ -2431,6 +2433,7 @@ __ExpectHs200FailureThenHighSpeed(
     SDCardSetupOptions_t options = { 0 };
 
     __ExpectFailure(SDCardSetupTimingFailed, status, stepName, SDBusTimingMmcHs200);
+    assert(g_card.Tuning == SDCardTuningNone);
     options.BlockedTimings = SDBusTimingBit(SDCardSetupFailedTiming(&g_card));
 
     __ResetHs200Host();
@@ -2683,6 +2686,8 @@ __ExpectReadyAtHs400Es(
     assert(model->ExtCsd[EXT_BUS_WIDTH] == 0x86 && model->ExtCsd[EXT_HS_TIMING] == 0x03);
     assert(__CountCommands(21) == 0);
     assert(g_events[g_eventCount - 1].Kind == EventBus);
+    // The strobe needs no tuning, so there is no tuning result.
+    assert(g_card.Tuning == SDCardTuningNone);
 }
 
 static void

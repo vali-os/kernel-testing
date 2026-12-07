@@ -54,7 +54,14 @@ cases = [
        'kernel/arch/aarch64/common/boot-memory.c']),
     ('mapping-x86', [], ['testing/acpi/mapping_test.c',
        'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
-       'kernel/arch/x86/components/acpi.c']),
+       'kernel/arch/x86/components/memory-map.c']),
+    # The SystemMemory region handler. The AArch64 case stubs the mapping hook,
+    # the x86 case links the real one.
+    ('memory-region-arm64', ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__'], ['testing/acpi/memory_region_test.c',
+       'librt/libacpi/source/os_specific/service_layers/osvalikmem.c']),
+    ('memory-region-x86', [], ['testing/acpi/memory_region_test.c',
+       'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
+       'kernel/arch/x86/components/memory-map.c']),
     ('dispatch', [], ['testing/gic/dispatch_test.c', 'kernel/arch/aarch64/common/interrupts.c',
        'kernel/arch/aarch64/common/gic-table.c']),
 ]
@@ -347,7 +354,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('extended count limit', 'counts->ExtendedCount > INTERRUPT_EXTENDED_SPI_MAX_COUNT', 'false'),
             ('LPI count limit', 'counts->LpiCount > INTERRUPT_LPI_SLOT_COUNT', 'false'),
         ])
-        # The range lookup in device.c, through ArchAcpiGetMappingFlags, which
+        # The range lookup in device.c, through ArchFirmwareClassifyMemory, which
         # shows every kind of answer.
         range_lookup = [
             ('unmapped page counted as RAM', '    if (!(attributes & MAPPING_COMMIT)) {', '    if (0) {'),
@@ -397,15 +404,18 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
              '    return virtual + offset;'),
         ])
         check_mutations('mapping-arm64', 'kernel/arch/aarch64/acpi/memory.c', 'ACPICA mapping flags', [
-            ('cached RAM mapped uncached', '        case Arm64RangeCachedRam:\n            *flags = 0;',
-             '        case Arm64RangeCachedRam:\n            *flags = MAPPING_NOCACHE;'),
-            ('uncached RAM mapped cached', '        case Arm64RangeUncachedRam:\n            *flags = MAPPING_NOCACHE;',
-             '        case Arm64RangeUncachedRam:\n            *flags = 0;'),
-            ('no RAM accepted', '            return __FlagsFromMemoryMap(physical, length, flags);',
-             '            *flags = 0;\n            return OS_EOK;'),
+            ('cached RAM mapped uncached',
+             '            __ClassifyRam(physical, length, classificationOut);\n            classificationOut->MappingFlags = 0;',
+             '            __ClassifyRam(physical, length, classificationOut);\n            classificationOut->MappingFlags = MAPPING_NOCACHE;'),
+            ('uncached RAM mapped cached',
+             '            __ClassifyRam(physical, length, classificationOut);\n            classificationOut->MappingFlags = MAPPING_NOCACHE;',
+             '            __ClassifyRam(physical, length, classificationOut);\n            classificationOut->MappingFlags = 0;'),
+            ('no RAM accepted', '            return __ClassifyFromMemoryMap(physical, length, classificationOut);',
+             '            classificationOut->MappingFlags = 0;\n            return OS_EOK;'),
             ('mixed range accepted', '        case Arm64RangeOther:\n            return OS_ENOTSUPPORTED;',
-             '        case Arm64RangeOther:\n            *flags = 0;\n            return OS_EOK;'),
-            ('lookup error ignored', '        return status;\n    }', '        *flags = 0;\n        return OS_EOK;\n    }'),
+             '        case Arm64RangeOther:\n            classificationOut->MappingFlags = 0;\n            return OS_EOK;'),
+            ('lookup error ignored', '        return status;\n    }\n\n    // The new mapping',
+             '        classificationOut->MappingFlags = 0;\n        return OS_EOK;\n    }\n\n    // The new mapping'),
             # Ranges that the page tables do not hold as RAM, from the memory map.
             ('write-back mapped non-cached', '    if (piece->Attributes & VBOOT_MEMORY_WB) {\n        return __PieceCachedNormal;',
              '    if (piece->Attributes & VBOOT_MEMORY_WB) {\n        return __PieceUncachedNormal;'),
@@ -416,24 +426,72 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('read-protected accepted', '(VBOOT_MEMORY_RP | VBOOT_MEMORY_NO_MAP)', 'VBOOT_MEMORY_NO_MAP'),
             ('NO_MAP accepted', '(VBOOT_MEMORY_RP | VBOOT_MEMORY_NO_MAP)', 'VBOOT_MEMORY_RP'),
             ('other type accepted', '    if (piece->Type != VBootMemoryType_Reserved) {', '    if (0) {'),
-            ('gap accepted', '    if (piece->Listing == Arm64BootMemoryNotListed) {\n        return __PieceRefused;',
-             '    if (piece->Listing == Arm64BootMemoryNotListed) {\n        return __PieceCachedNormal;'),
-            ('UC accepted', '    // Only UC, or no cache bits at all.\n    return __PieceRefused;',
-             '    // Only UC, or no cache bits at all.\n    return __PieceUncachedNormal;'),
+            # Device registers: a gap in the map, or Reserved with only UC or no cache bits.
+            ('gap mapped as Normal memory', '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceDevice;',
+             '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceUncachedNormal;'),
+            ('gap refused', '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceDevice;',
+             '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceRefused;'),
+            ('UC mapped as Normal memory', '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceDevice;',
+             '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceUncachedNormal;'),
+            ('UC refused', '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceDevice;',
+             '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceRefused;'),
+            ('Device flag dropped', '            classificationOut->MappingFlags = MAPPING_DEVICE | MAPPING_NOCACHE;',
+             '            classificationOut->MappingFlags = MAPPING_NOCACHE;'),
+            ('NOCACHE dropped from Device memory', '            classificationOut->MappingFlags = MAPPING_DEVICE | MAPPING_NOCACHE;',
+             '            classificationOut->MappingFlags = MAPPING_DEVICE;'),
             ('mixed kinds accepted', '        if (pieceKind != rangeKind) {', '        if (0) {'),
-            ('first piece does not decide', '        if (current == physical) {', '        if (0) {'),
-            ('warning dropped', '    WARNING("ArchAcpiGetMappingFlags: refused 0x%llx (0x%llx bytes), 0x%llx %s (type %u, attributes 0x%llx)",\n'
+            ('Device memory mixed with Normal memory accepted', '        if (pieceKind != rangeKind) {',
+             '        if (pieceKind != rangeKind && pieceKind != __PieceDevice && rangeKind != __PieceDevice) {'),
+            ('first piece does not decide', '        if (current == physical) {\n            rangeKind = pieceKind;',
+             '        if (0) {\n            rangeKind = pieceKind;'),
+            ('warning dropped', '    WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), 0x%llx %s (type %u, attributes 0x%llx)",\n'
              '            physical, (uint64_t)length, piece->Start, reason, piece->Type, piece->Attributes);\n', ''),
-            ('gap warning dropped', '        WARNING("ArchAcpiGetMappingFlags: refused 0x%llx (0x%llx bytes), 0x%llx is not in the memory map",\n'
-             '                physical, (uint64_t)length, piece->Start);\n', ''),
+            ('gap warning dropped', '        WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), 0x%llx %s (not in the memory map)",\n'
+             '                physical, (uint64_t)length, piece->Start, reason);\n', ''),
             ('map lookup failure not logged',
-             '            WARNING("ArchAcpiGetMappingFlags: refused 0x%llx (0x%llx bytes), memory map lookup failed: %u",\n'
+             '            WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), memory map lookup failed: %u",\n'
              '                    physical, (uint64_t)length, status);\n', ''),
-            ('map lookup failure accepted', '                    physical, (uint64_t)length, status);\n            return OS_ENOTSUPPORTED;',
-             '                    physical, (uint64_t)length, status);\n            *flags = 0;\n            return OS_EOK;'),
+            ('map lookup failure accepted',
+             '            classificationOut->Listing = FirmwareMemoryNotListed;\n            return OS_ENOTSUPPORTED;',
+             '            classificationOut->Listing = FirmwareMemoryNotListed;\n            classificationOut->MappingFlags = 0;\n            return OS_EOK;'),
         ])
         # The hook reads the descriptor saved during boot. A saved descriptor
         # that reads like the cleared boot information must refuse the laptop access.
         check_mutations('mapping-arm64', 'kernel/arch/aarch64/common/boot-memory.c', 'saved memory map', [
             ('cleared map used', '    g_savedMap = boot->Memory;', '    g_savedMap = (struct VBootMemory){ 0 };'),
+        ])
+        # AcpiOsReadMemory and AcpiOsWriteMemory map each register through
+        # AcpiOsMapMemory. Both architectures run the same checks.
+        register_mutations = [
+            ('width check', '    if (width != 8 && width != 16 && width != 32 && width != 64) {', '    if (0) {'),
+            ('alignment check', '    if (address & (bytes - 1)) {', '    if (0) {'),
+            ('alignment warning', '        WARNING("ACPI register: 0x%llx is not aligned to its width of %u bits",\n'
+             '                (unsigned long long)address, width);\n', ''),
+            ('mapping failure not logged', '        ERROR("ACPI register: mapping 0x%llx (%u bits) failed",\n'
+             '              (unsigned long long)address, width);\n', ''),
+            ('read value kept on failure', '    *Value = 0;\n    status = __MapRegister', '    status = __MapRegister'),
+            ('read unmap dropped', '    // Logs its own failure. The value was read, so the read still succeeded.\n'
+             '    AcpiOsUnmapMemory(mapping, Width / 8);\n', ''),
+            ('write unmap dropped', '    // before the mapping is gone.\n    AcpiOsUnmapMemory(mapping, Width / 8);\n', ''),
+            ('read width', '        *Value = *(volatile UINT16*)mapping;', '        *Value = *(volatile UINT32*)mapping;'),
+            ('write width', '        *(volatile UINT16*)mapping = (UINT16)Value;', '        *(volatile UINT32*)mapping = (UINT32)Value;'),
+            ('64-bit read width', '        *Value = *(volatile UINT64*)mapping;', '        *Value = *(volatile UINT32*)mapping;'),
+            ('8-bit write width', '        *(volatile UINT8*)mapping = (UINT8)Value;', '        *(volatile UINT16*)mapping = (UINT16)Value;'),
+        ]
+        for case in ('mapping-arm64', 'mapping-x86'):
+            check_mutations(case, 'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
+                            'ACPI register (' + case + ')', register_mutations)
+        # The SystemMemory region handler refuses only unaligned accesses to
+        # Device memory, and is installed with the default region setup.
+        check_mutations('memory-region-arm64', 'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
+                        'SystemMemory handler', [
+            ('alignment test', '    if (!(Address & (bytes - 1)) ||', '    if (0 ||'),
+            ('Device test', '    if (status == OS_EOK && (classification.MappingFlags & MAPPING_DEVICE)) {', '    if (status == OS_EOK) {'),
+            ('hook failure refused', '    if (status == OS_EOK && (classification.MappingFlags & MAPPING_DEVICE)) {',
+             '    if (classification.MappingFlags & MAPPING_DEVICE) {'),
+            ('warning dropped', '        WARNING("ACPI SystemMemory: refused unaligned %u-bit access at 0x%llx (Device memory)",\n'
+             '                BitWidth, (unsigned long long)Address);\n', ''),
+            ('second page not asked', '(size_t)(last - first) + pageSize', 'pageSize'),
+            ('default setup missing', '        AcpiEvSystemMemoryRegionSetup,\n', '        NULL,\n'),
+            ('install failure not logged', '        ERROR("ACPI SystemMemory: installing the region handler failed: %u", status);\n', ''),
         ])

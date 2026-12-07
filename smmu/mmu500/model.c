@@ -178,6 +178,9 @@ oserr_t MemorySpaceMap(MemorySpace_t* space, struct MemorySpaceMapOptions* optio
     assert(options->Flags == expected);
     assert(options->PlacementFlags == (MAPPING_PHYSICAL_CONTIGUOUS | MAPPING_VIRTUAL_GLOBAL));
     if (g_failMap) return OS_EOOM;
+    // The pool is the only memory these models map. A slow mapping stands
+    // for a slow pool allocation.
+    g_smmu500Model.Now += g_smmu500Model.AllocationDelayNs;
     g_mapping = aligned_alloc(4096, options->Length);
     assert(g_mapping != NULL);
     memset(g_mapping, 0xA5, options->Length);

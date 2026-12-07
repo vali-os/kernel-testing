@@ -57,7 +57,9 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -158,8 +160,15 @@ class Guest:
         self.events = []
         self.reader = threading.Thread(target=self.__read, daemon=True)
         self.reader.start()
-        self.__receive()
-        self.qmp('qmp_capabilities')
+        # The caller gets no guest to quit when the QMP greeting fails, so
+        # QEMU is ended here. QMP's quit command is refused before the
+        # capabilities are agreed, so QEMU is ended by signal.
+        try:
+            self.__receive()
+            self.qmp('qmp_capabilities')
+        except BaseException:
+            self.__stop()
+            raise
 
     def __read(self):
         for line in self.process.stdout:
@@ -209,6 +218,14 @@ class Guest:
                 self.process.stdin.flush()
                 self.process.wait(timeout=30)
         finally:
+            self.__stop()
+
+    def __stop(self):
+        """End QEMU by force if it still runs, reap it and close the log.
+        SIGINT and SIGTERM are held back meanwhile, so a second Ctrl-C can't
+        cut this short."""
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        try:
             if self.alive():
                 self.process.terminate()
                 try:
@@ -218,6 +235,17 @@ class Guest:
                     self.process.wait()
             self.reader.join(timeout=5)
             self.log.close()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU. Later SIGTERMs are ignored, so
+    they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
 
 
 class StepFailed(Exception):
@@ -572,6 +600,7 @@ def main():
     parser.add_argument('--observe-seconds', type=int, default=15,
                         help='Seconds to keep running after the last step, to catch late errors')
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
 
     out = args.output.resolve()
     disk = args.disk.resolve()

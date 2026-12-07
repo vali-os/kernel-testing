@@ -19,10 +19,16 @@ static atomic_uint g_seen[WRITERS * PACKETS];
 
 void* dsalloc(size_t size) { return malloc(size); }
 void dsfree(void* pointer) { free(pointer); }
-void dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context)
+// What a wait reports. OS_EOK means the test must not wait at all.
+static oserr_t g_waitResult = OS_EOK;
+static unsigned int g_waits;
+
+oserr_t dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context)
 {
     (void)parameters; (void)context;
-    assert(!"Tests must never enter blocking stream helpers");
+    assert(g_waitResult != OS_EOK && "Tests must never enter blocking stream helpers");
+    g_waits++;
+    return g_waitResult;
 }
 void dswake(OSFutexParameters_t* parameters) { (void)parameters; }
 
@@ -224,6 +230,35 @@ __ReadPackets(void* argument)
     return NULL;
 }
 
+// A blocking call whose wait reports that the deadline passed waits once and
+// returns what it did so far. It does not wait again.
+static void
+__CheckDeadlines(void)
+{
+    OSTimestamp_t             deadline = {.Seconds = 1, .Nanoseconds = 0};
+    streambuffer_rw_options_t options = {.flags = 0, .deadline = &deadline};
+    streambuffer_rw_options_t fill = {.flags = STREAMBUFFER_NO_BLOCK | STREAMBUFFER_ALLOW_PARTIAL};
+    streambuffer_packet_ctx_t packet;
+    unsigned char             data[CAPACITY];
+
+    memset(data, 0x42, sizeof(data));
+    g_waitResult = OS_ETIMEOUT;
+    g_waits = 0;
+
+    // An empty ring: nothing to read.
+    __Reset(0);
+    assert(streambuffer_stream_in(g_stream, data, 16, &options) == 0 && g_waits == 1);
+    assert(streambuffer_read_packet_start(g_stream, &options, &packet) == 0 && g_waits == 2);
+
+    // A full ring: no room to write.
+    assert(streambuffer_stream_out(g_stream, data, sizeof(data), &fill) > 0);
+    assert(streambuffer_stream_out(g_stream, data, 16, &options) == 0 && g_waits == 3);
+    assert(streambuffer_write_packet_start(g_stream, 16, &options, &packet) == 0 && g_waits == 4);
+
+    g_waitResult = OS_EOK;
+    __Reset(0);
+}
+
 int
 main(void)
 {
@@ -248,6 +283,7 @@ main(void)
     assert(streambuffer_create(CAPACITY, 0, &g_stream) == OS_EOK);
     __CheckRollover();
     __CheckPacketSpans();
+    __CheckDeadlines();
     __Reset((UINT_MAX / CAPACITY) * CAPACITY - 71);
     for (index = 0; index < WRITERS; index++) {
         assert(pthread_create(&writers[index], NULL, __WritePackets, (void*)(uintptr_t)index) == 0);
@@ -263,6 +299,6 @@ main(void)
     streambuffer_get_bytes_available_in(g_stream, &available);
     assert(available == 0);
     free(g_stream);
-    puts("Streambuffers: rollover, framing, peeks, spans, full/empty, truncation and 20000 concurrent packets passed");
+    puts("Streambuffers: rollover, framing, peeks, spans, full/empty, truncation, deadlines and 20000 concurrent packets passed");
     return 0;
 }

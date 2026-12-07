@@ -1966,6 +1966,108 @@ __TestSdUhsDecode(void)
     printf("SDHCI SD UHS-I capability decode passed\n");
 }
 
+// The high capabilities word of the Compute Module 5 host (BCM2712 eMMC
+// slot). Like the Pi 4 word, it has re-tuning mode 3 and a timer count of 5.
+#define CM5_CAPS1 0x8000a527U
+
+// The re-tuning mode field holds the mode minus one. Modes 2 and 3 ask with
+// the re-tuning event, as Linux reads them (sdhci_set_default_irqs).
+static void
+__TestRetuningDecode(void)
+{
+    SDHCIController_t      controller;
+    SDHCIRawCapabilities_t raw = {
+        .Version = SDHCI_SPEC_300,
+        .Capabilities = __DefaultCapabilities()
+    };
+    SDHCICapabilities_t    capabilities;
+    uint32_t               field;
+
+    __DefaultHost();
+    memset(&controller, 0, sizeof(controller));
+    controller.Device = &g_device.Base;
+    for (field = 0; field < 4; field++) {
+        raw.Capabilities1 = SDHCI_CAPS1_SDR104 | (field << SDHCI_CAPS1_RETUNING_MODE_SHIFT);
+        memset(&capabilities, 0, sizeof(capabilities));
+        assert(SDHCIStandardDecodeCapabilities(&controller, &raw, &capabilities) == OS_EOK);
+        assert(capabilities.RetuneInterrupt == (field == 1 || field == 2));
+    }
+
+    // The two board hosts: mode 3 on both.
+    raw.Capabilities1 = CM5_CAPS1;
+    memset(&capabilities, 0, sizeof(capabilities));
+    assert(SDHCIStandardDecodeCapabilities(&controller, &raw, &capabilities) == OS_EOK);
+    assert(capabilities.RetuneInterrupt);
+    raw.Capabilities = PI4_CAPS;
+    raw.Capabilities1 = PI4_CAPS1;
+    memset(&capabilities, 0, sizeof(capabilities));
+    assert(SDHCIStandardDecodeCapabilities(&controller, &raw, &capabilities) == OS_EOK);
+    assert(capabilities.RetuneInterrupt);
+
+    // A version 2 host has no high capabilities word, so the bits at its
+    // offset mean nothing.
+    raw.Version = SDHCI_SPEC_200;
+    raw.Capabilities = CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330;
+    raw.Capabilities1 = 2U << SDHCI_CAPS1_RETUNING_MODE_SHIFT;
+    memset(&capabilities, 0, sizeof(capabilities));
+    assert(SDHCIStandardDecodeCapabilities(&controller, &raw, &capabilities) == OS_EOK);
+    assert(!capabilities.RetuneInterrupt);
+    printf("SDHCI re-tuning mode decode passed\n");
+}
+
+// Prepares the host set up before and checks the re-tuning lines it logged.
+// noticeLine is NULL when no NOTICE line may be logged.
+static void
+__ExpectRetuningLog(
+    _In_ const char* traceLine,
+    _In_ const char* noticeLine)
+{
+    SDHCIController_t controller;
+
+    g_log[0] = '\0';
+    g_logLength = 0;
+    __PrepareAndStart(&controller);
+    assert(strstr(g_log, traceLine) != NULL);
+    if (noticeLine != NULL) {
+        assert(strstr(g_log, noticeLine) != NULL);
+    } else {
+        assert(strstr(g_log, "not implemented") == NULL);
+    }
+    __DestroyAll(&controller);
+}
+
+// One TRACE line names the mode and the timer field. A host in mode 1 with a
+// timer that tunes gets the NOTICE that timed re-tuning is not implemented.
+static void
+__TestRetuningLog(void)
+{
+    const char* notice = "SDHCI 7: the host asks to be tuned again every 16 s (re-tuning mode 1), which is not "
+        "implemented, it is tuned again only after a CRC error";
+
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104 | (5U << SDHCI_CAPS1_RETUNING_TIMER_SHIFT), SDBusSignal180, true);
+    __ExpectRetuningLog("SDHCI 7: re-tuning mode 1, timer count field 5, re-tuning event not used", notice);
+
+    // Mode 1 without a timer asks for nothing.
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104, SDBusSignal180, true);
+    __ExpectRetuningLog("SDHCI 7: re-tuning mode 1, timer count field 0, re-tuning event not used", NULL);
+
+    // A host that never tunes needs no new tuning either.
+    __Hs200Host(SDHCI_SPEC_300, SDHCI_CAPS1_SDR104 | (5U << SDHCI_CAPS1_RETUNING_TIMER_SHIFT), SDBusSignal180,
+        false);
+    __ExpectRetuningLog("SDHCI 7: re-tuning mode 1, timer count field 5, re-tuning event not used", NULL);
+
+    // The Compute Module 5 word: mode 3, and the event is watched.
+    __Hs200Host(SDHCI_SPEC_300, CM5_CAPS1, SDBusSignal180, true);
+    __ExpectRetuningLog("SDHCI 7: re-tuning mode 3, timer count field 5, re-tuning event watched", NULL);
+
+    // A version 2 host has no field to log.
+    __Hs200Host(SDHCI_SPEC_200, CM5_CAPS1, SDBusSignal330, true);
+    __StoreRegister(SDHCI_CAPABILITIES, 4, CAPS_BASE(50) | SDHCI_CAPS_ADMA2 | SDHCI_CAPS_VOLTAGE_330);
+    __ExpectRetuningLog("SDHCI 7: no MMC HS200", NULL);
+    assert(strstr(g_log, "re-tuning mode") == NULL);
+    printf("SDHCI re-tuning setup lines passed\n");
+}
+
 // Settings for an SD card on the given lines at the given clock, timing,
 // power and signaling voltage.
 static SDBusSettings_t
@@ -2710,6 +2812,8 @@ main(void)
     __TestHs400EsBus();
     __TestSdUhsLimits();
     __TestSdUhsDecode();
+    __TestRetuningDecode();
+    __TestRetuningLog();
     __TestSdUhsSwitch();
     __TestSdUhsRefusals();
     __TestSdUhsPowerCycle();

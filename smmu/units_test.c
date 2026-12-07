@@ -16,11 +16,11 @@
  */
 
 // Compiles the production kernel/arch/aarch64/smmu/units.c and iommu.c and
-// checks how SMMU units are chosen and started in normal boots. Each case
-// builds a decoded IORT by hand. Fakes stand in for the IORT catalogue, IORT
-// decoding and lookup, the SMMUv3 unit calls, the unit address limit, the
-// shared start state and ThreadCreate, so the cases control every input and
-// see every call.
+// checks how SMMU units are chosen, started and polled in normal boots. Each
+// case builds a decoded IORT by hand. Fakes stand in for the IORT catalogue,
+// IORT decoding and lookup, the SMMUv3 unit calls, the unit address limit,
+// the shared start state, the fault worker start and ThreadCreate, so the
+// cases control every input and see every call.
 #include <os/osdefs.h>
 #include <assert.h>
 #include <stdarg.h>
@@ -46,10 +46,13 @@ static void __Log(unsigned int* counter, const char* format, ...)
     assert(strncmp(g_lastLine, "ArmSMMUUnitsDiscover:", 21) == 0 ||
            strncmp(g_lastLine, "ArmSMMUUnitsStart:", 18) == 0 ||
            strncmp(g_lastLine, "ArmSMMUUnitsResolvePci:", 23) == 0 ||
+           strncmp(g_lastLine, "ArmSMMUUnitsGetTranslatedPciLimit:", 34) == 0 ||
            strncmp(g_lastLine, "ArchIommuResolvePci:", 20) == 0 ||
            strncmp(g_lastLine, "ArchIommuGetPciWindows:", 23) == 0 ||
            strncmp(g_lastLine, "ArchIommuDiscover:", 18) == 0 ||
            strncmp(g_lastLine, "ArchIommuStart:", 15) == 0 ||
+           strncmp(g_lastLine, "ArchIommuPollUnit:", 18) == 0 ||
+           strncmp(g_lastLine, "ArmSMMUUnitsPoll:", 17) == 0 ||
            strncmp(g_lastLine, "__StartUnits:", 13) == 0 ||
            strncmp(g_lastLine, "__ProbeUnit:", 12) == 0);
     (*counter)++;
@@ -143,6 +146,7 @@ SMMUv3UnitCreate(
 static int           g_startCalls;
 static SMMUv3Unit_t* g_startedUnits[MAX_CREATES];
 static SMMUv3Unit_t* g_failingStart;
+static bool          g_failEveryStart;
 
 oserr_t
 SMMUv3UnitStart(
@@ -151,7 +155,7 @@ SMMUv3UnitStart(
     assert(unit != NULL);
     assert(g_startCalls < MAX_CREATES);
     g_startedUnits[g_startCalls++] = unit;
-    return unit == g_failingStart ? OS_ETIMEOUT : OS_EOK;
+    return unit == g_failingStart || g_failEveryStart ? OS_ETIMEOUT : OS_EOK;
 }
 
 // The shared start state and the start thread. The fake thread is not run
@@ -191,6 +195,47 @@ DMAIOMMUStartWait(void)
 {
     g_waitCalls++;
     return OS_ETIMEOUT;
+}
+
+// The fault worker start. The start thread calls it after Finish, and only
+// when a unit started.
+static int     g_workerCalls;
+static oserr_t g_workerResult;
+
+oserr_t
+DMAIOMMUFaultWorkerStart(void)
+{
+    assert(g_threadRunning && g_finishCalls == 1);
+    assert(ArmSMMUUnitsAnyStarted());
+    g_workerCalls++;
+    return g_workerResult;
+}
+
+// What the fake SMMUv3UnitPoll sees and returns. It writes g_pollWrites
+// records for hardware ID 0x50, 0x51 and so on.
+static int           g_pollCalls;
+static SMMUv3Unit_t* g_polledUnit;
+static uint32_t      g_polledCapacity;
+static oserr_t       g_pollStatus;
+static uint32_t      g_pollWrites;
+
+oserr_t
+SMMUv3UnitPoll(
+    _In_  SMMUv3Unit_t*    unit,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
+{
+    assert(unit != NULL && faults != NULL && countOut != NULL);
+    assert(g_pollWrites <= capacity);
+    g_pollCalls++;
+    g_polledUnit = unit;
+    g_polledCapacity = capacity;
+    for (uint32_t i = 0; i < g_pollWrites; i++) {
+        faults[i] = (DMAIOMMUFault_t) { .Kind = DMAIOMMUFaultNoMapping, .HardwareID = 0x50 + i };
+    }
+    *countOut = g_pollWrites;
+    return g_pollStatus;
 }
 
 oserr_t
@@ -307,11 +352,19 @@ __Reset(void)
     g_startCalls = 0;
     memset(g_startedUnits, 0, sizeof(g_startedUnits));
     g_failingStart = NULL;
+    g_failEveryStart = false;
     g_beginCalls = 0;
     g_beginResult = OS_EOK;
     g_finishCalls = 0;
     g_finishResult = OS_EOK;
     g_waitCalls = 0;
+    g_workerCalls = 0;
+    g_workerResult = OS_EOK;
+    g_pollCalls = 0;
+    g_polledUnit = NULL;
+    g_polledCapacity = 0;
+    g_pollStatus = OS_EOK;
+    g_pollWrites = 0;
     g_threadCalls = 0;
     g_threadResult = OS_EOK;
     g_threadEntry = NULL;
@@ -677,6 +730,7 @@ TestHookStartsUnitsInThread(void)
     assert(g_startCalls == 2 && g_finishCalls == 1);
     assert(g_units[first].State == __ARM_SMMU_BOOT_UNIT_STARTED);
     assert(g_units[second].State == __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(g_workerCalls == 1);
     assert(g_errors == 0);
 
     // The wait goes to the shared start state.
@@ -713,7 +767,7 @@ TestHookWhenThreadFails(void)
     ArchIommuStart();
     assert(g_beginCalls == 1 && g_threadCalls == 1 && g_finishCalls == 1);
     assert(g_errors == 1 && strstr(g_lastLine, "iommu-start thread failed") != NULL);
-    assert(g_startCalls == 0);
+    assert(g_startCalls == 0 && g_workerCalls == 0);
     assert(g_units[first].State == __ARM_SMMU_BOOT_UNIT_PENDING);
     assert(g_units[second].State == __ARM_SMMU_BOOT_UNIT_PENDING);
 
@@ -740,6 +794,172 @@ TestThreadWhenFinishFails(void)
     assert(g_startCalls == 2 && g_finishCalls == 1);
     assert(g_errors == 1 && strstr(g_lastLine, "__StartUnits") != NULL);
     assert(g_units[first].State == __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(g_workerCalls == 1);
+}
+
+// The fault worker is only started when at least one unit started. A worker
+// that cannot be started is logged, and the units stay started.
+static void
+TestThreadStartsFaultWorker(void)
+{
+    uint32_t first;
+    uint32_t second;
+
+    // One unit fails to start, the other starts. The worker is needed.
+    __DiscoverTwoUnits(&first, &second);
+    g_failingStart = g_units[first].Unit;
+    ArchIommuStart();
+    __RunStartThread();
+    assert(g_units[first].State == __ARM_SMMU_BOOT_UNIT_START_FAILED);
+    assert(g_units[second].State == __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(g_workerCalls == 1 && g_errors == 1);
+
+    // No unit started, so nothing can be polled and no worker is started.
+    __DiscoverTwoUnits(&first, &second);
+    g_failEveryStart = true;
+    ArchIommuStart();
+    __RunStartThread();
+    assert(g_startCalls == 2 && g_finishCalls == 1 && g_errors == 2);
+    assert(!ArmSMMUUnitsAnyStarted());
+    assert(g_workerCalls == 0);
+
+    // A failed worker start is logged after the units were started.
+    __DiscoverTwoUnits(&first, &second);
+    g_workerResult = OS_EOOM;
+    ArchIommuStart();
+    __RunStartThread();
+    assert(g_workerCalls == 1 && g_finishCalls == 1);
+    assert(g_errors == 1 && strstr(g_lastLine, "__StartUnits: starting the IOMMU fault worker failed") != NULL);
+    assert(g_units[first].State == __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(g_units[second].State == __ARM_SMMU_BOOT_UNIT_STARTED);
+}
+
+// The answer of ArmSMMUUnitsAnyStarted follows the recorded unit states.
+static void
+TestAnyStarted(void)
+{
+    uint32_t first;
+    uint32_t second;
+
+    __Reset();
+    assert(!ArmSMMUUnitsAnyStarted());
+
+    __DiscoverTwoUnits(&first, &second);
+    assert(!ArmSMMUUnitsAnyStarted());
+    atomic_store(&g_units[first].State, __ARM_SMMU_BOOT_UNIT_START_FAILED);
+    assert(!ArmSMMUUnitsAnyStarted());
+    atomic_store(&g_units[second].State, __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(ArmSMMUUnitsAnyStarted());
+
+    // A record past the decoded unit count is never read.
+    atomic_store(&g_units[second].State, __ARM_SMMU_BOOT_UNIT_SKIPPED);
+    atomic_store(&g_units[g_table.UnitCount].State, __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(!ArmSMMUUnitsAnyStarted());
+    atomic_store(&g_units[g_table.UnitCount].State, __ARM_SMMU_BOOT_UNIT_SKIPPED);
+}
+
+static const DMAIOMMUUnit_t* const g_noUnit = (DMAIOMMUUnit_t*)0x77;
+
+// Polls index through the hook. A status that has no unit leaves the unit
+// output unchanged.
+static oserr_t
+__Poll(
+    _In_  uint32_t         index,
+    _Out_ DMAIOMMUFault_t* faults,
+    _Out_ uint32_t*        countOut)
+{
+    DMAIOMMUUnit_t* unit = (DMAIOMMUUnit_t*)g_noUnit;
+    oserr_t         status;
+
+    *countOut = 99;
+    status = ArchIommuPollUnit(index, &unit, faults, 4, countOut);
+    if (status == OS_ENOENT || status == OS_EINVALPARAMS) {
+        assert(unit == g_noUnit);
+    } else {
+        assert(unit == SMMUv3UnitGetBackend(g_units[index].Unit));
+    }
+    return status;
+}
+
+// Only a started unit is polled. Every other index answers OS_ENOENT with
+// no records and never reaches SMMUv3UnitPoll, and nothing is logged for it.
+static void
+TestPollOnlyStartedUnits(void)
+{
+    DMAIOMMUFault_t faults[4];
+    DMAIOMMUUnit_t* unit = NULL;
+    uint32_t        count;
+    uint32_t        skipped;
+    uint32_t        good;
+    uint32_t        failing;
+    uint32_t        ranges[2];
+
+    // No IORT was decoded.
+    __Reset();
+    assert(__Poll(0, faults, &count) == OS_ENOENT && count == 0);
+
+    __Reset();
+    skipped = __AddUnit(ArmSMMU500, 0x9030000);
+    good = __AddUnit(ArmSMMUv3, 0x9050000);
+    failing = __AddUnit(ArmSMMUv3, 0x9070000);
+    ranges[0] = good;
+    ranges[1] = failing;
+    __AddSource(false, 1, &skipped);
+    __AddSource(false, 2, ranges);
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    g_warnings = 0;
+
+    // Both units are still pending.
+    assert(__Poll(good, faults, &count) == OS_ENOENT && count == 0);
+    assert(__Poll(failing, faults, &count) == OS_ENOENT && count == 0);
+
+    g_failingStart = g_units[failing].Unit;
+    ArmSMMUUnitsStart();
+    g_errors = 0;
+    assert(__Poll(skipped, faults, &count) == OS_ENOENT && count == 0);
+    assert(__Poll(failing, faults, &count) == OS_ENOENT && count == 0);
+    assert(__Poll(DMA_IOMMU_MAX_UNITS, faults, &count) == OS_ENOENT && count == 0);
+
+    // A record past the decoded unit count is never read, even one that
+    // looks started.
+    g_units[g_table.UnitCount].Unit = (SMMUv3Unit_t*)&g_fakeUnits[g_table.UnitCount];
+    atomic_store(&g_units[g_table.UnitCount].State, __ARM_SMMU_BOOT_UNIT_STARTED);
+    assert(__Poll(g_table.UnitCount, faults, &count) == OS_ENOENT && count == 0);
+    memset(&g_units[g_table.UnitCount], 0, sizeof(g_units[0]));
+    assert(__Poll(UINT32_MAX, faults, &count) == OS_ENOENT && count == 0);
+    assert(g_pollCalls == 0);
+    assert(g_errors == 0 && g_warnings == 0);
+
+    // The started unit is polled with the caller's buffer and capacity.
+    g_pollWrites = 2;
+    assert(__Poll(good, faults, &count) == OS_EOK && count == 2);
+    assert(g_pollCalls == 1 && g_polledUnit == g_units[good].Unit && g_polledCapacity == 4);
+    assert(faults[0].HardwareID == 0x50 && faults[1].HardwareID == 0x51);
+
+    // Every status of SMMUv3UnitPoll is passed on, and records written with a
+    // failure stay valid.
+    g_pollWrites = 1;
+    g_pollStatus = OS_ECANCELLED;
+    assert(__Poll(good, faults, &count) == OS_ECANCELLED && count == 1);
+    g_pollWrites = 0;
+    g_pollStatus = OS_EBUSY;
+    assert(__Poll(good, faults, &count) == OS_EBUSY && count == 0);
+    assert(g_pollCalls == 3 && g_errors == 0);
+
+    // Missing outputs and a zero capacity are refused by both entries, and
+    // the unit is not polled.
+    count = 99;
+    assert(ArmSMMUUnitsPoll(good, NULL, faults, 4, &count) == OS_EINVALPARAMS);
+    assert(ArmSMMUUnitsPoll(good, &unit, NULL, 4, &count) == OS_EINVALPARAMS);
+    assert(ArmSMMUUnitsPoll(good, &unit, faults, 0, &count) == OS_EINVALPARAMS);
+    assert(ArmSMMUUnitsPoll(good, &unit, faults, 4, NULL) == OS_EINVALPARAMS);
+    assert(g_errors == 4 && strncmp(g_lastLine, "ArmSMMUUnitsPoll:", 17) == 0);
+    assert(ArchIommuPollUnit(good, NULL, faults, 4, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuPollUnit(good, &unit, NULL, 4, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuPollUnit(good, &unit, faults, 0, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuPollUnit(good, &unit, faults, 4, NULL) == OS_EINVALPARAMS);
+    assert(g_errors == 8 && strncmp(g_lastLine, "ArchIommuPollUnit:", 18) == 0);
+    assert(unit == NULL && count == 99 && g_pollCalls == 3);
 }
 
 // Sets up the lookup to return one coherent stream ID on unitIndex.
@@ -916,6 +1136,102 @@ TestResolveWithoutIort(void)
     assert(g_lookupSegment == UINT32_MAX);
 }
 
+// Builds a PCI root on segment 0 with a range to an ITS group first and one
+// to unit, so the query must look past the first range. The root keeps DMA
+// coherent and has a 40-bit limit.
+static uint32_t
+__AddTranslatedRoot(
+    _In_ uint32_t unit)
+{
+    const uint32_t   ranges[2] = { UINT32_MAX, unit };
+    ArmSMMUSource_t* source = &g_table.Sources[g_table.SourceCount];
+
+    __AddSource(false, 2, ranges);
+    source->CachePolicy = SHMDeviceCacheCoherent;
+    source->AddressLimit = 0xFFFFFFFFFFULL;
+    return source->FirstRange + 1;
+}
+
+static oserr_t
+__Translated(
+    _In_ uint32_t segment)
+{
+    uint64_t limit = 0x1234;
+    oserr_t  status;
+
+    status = ArmSMMUUnitsGetTranslatedPciLimit(segment, &limit);
+    assert(status == OS_EOK ? limit == 0xFFFFFFFFFFULL : limit == 0x1234);
+    return status;
+}
+
+// A root is translated when one usable mapping leads to a unit that is
+// pending or started. The answer is for the whole root, before start.
+static void
+TestTranslatedRoot(void)
+{
+    ArmSMMUSource_t* named;
+    uint32_t         unit;
+    uint32_t         range;
+    uint32_t         its = UINT32_MAX;
+
+    __Reset();
+    assert(__Translated(0) == OS_ENOENT);
+    assert(ArmSMMUUnitsGetTranslatedPciLimit(0, NULL) == OS_EINVALPARAMS);
+    assert(g_errors == 1);
+
+    __Reset();
+    unit = __AddUnit(ArmSMMUv3, 0x9050000);
+    range = __AddTranslatedRoot(unit);
+    // A named component on segment 1 is not a PCI root of that segment.
+    named = &g_table.Sources[g_table.SourceCount];
+    __AddSource(true, 1, &its);
+    named->Segment = 1;
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    assert(__Translated(0) == OS_EOK);
+    assert(__Translated(1) == OS_ENOENT);
+    assert(g_warnings == 0 && g_errors == 0);
+
+    // A mapping with an error, or to an index past the unit table, does not count.
+    g_table.Ranges[range].Status = OS_ENOTSUPPORTED;
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+    g_table.Ranges[range].Status = OS_EOK;
+    g_table.Ranges[range].UnitIndex = g_table.UnitCount;
+    g_units[g_table.UnitCount].State = __ARM_SMMU_BOOT_UNIT_PENDING;
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+    g_units[g_table.UnitCount].State = __ARM_SMMU_BOOT_UNIT_SKIPPED;
+    g_table.Ranges[range].UnitIndex = unit;
+
+    // The root itself must have a usable route that keeps DMA coherent.
+    g_table.Sources[0].Status = OS_ENOTSUPPORTED;
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+    g_table.Sources[0].Status = OS_EOK;
+    g_table.Sources[0].CachePolicy = SHMDeviceCacheNonCoherent;
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+    g_table.Sources[0].CachePolicy = SHMDeviceCacheCoherent;
+    assert(g_warnings == 2 && strstr(g_lastLine, "coherent") != NULL);
+
+    // A started unit still counts. A unit that failed to start does not.
+    ArchIommuStart();
+    __RunStartThread();
+    assert(__Translated(0) == OS_EOK);
+    g_units[unit].State = __ARM_SMMU_BOOT_UNIT_START_FAILED;
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+
+    // A segment split over two root nodes is refused.
+    g_units[unit].State = __ARM_SMMU_BOOT_UNIT_STARTED;
+    __AddTranslatedRoot(unit);
+    g_warnings = 0;
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+    assert(g_warnings == 1 && strstr(g_lastLine, "more than one PCI root") != NULL);
+
+    // A unit that discovery skipped never makes its root translated.
+    __Reset();
+    unit = __AddUnit(ArmSMMU500, 0x9030000);
+    __AddTranslatedRoot(unit);
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    assert(__Translated(0) == OS_ENOTSUPPORTED);
+}
+
 // The root windows come from the ACPI root list, and errors pass through.
 static void
 TestPciWindows(void)
@@ -958,12 +1274,16 @@ main(void)
     TestHookWhenBeginFails();
     TestHookWhenThreadFails();
     TestThreadWhenFinishFails();
+    TestThreadStartsFaultWorker();
+    TestAnyStarted();
+    TestPollOnlyStartedUnits();
     TestResolveStartedUnit();
     TestResolvePassesLookupErrors();
     TestResolveRefusals();
     TestResolveNeedsStartedUnit();
     TestResolveWithoutIort();
     TestPciWindows();
+    TestTranslatedRoot();
     printf("Arm SMMU unit tests passed\n");
     return 0;
 }

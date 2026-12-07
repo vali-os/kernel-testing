@@ -21,6 +21,8 @@ add_test(NAME process_startup_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/process_startup_test.py --mutation-check)
 add_test(NAME processd_exit_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/processd_exit_test.py --mutation-check)
+add_test(NAME process_library_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/process_library_test.py --mutation-check)
 add_test(NAME process_security_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/process_security_test.py)
 add_test(NAME driver_identity_test
@@ -53,14 +55,18 @@ add_test(NAME dma_domain_layout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_domain_layout_test.py --mutation-check)
 add_test(NAME dma_iommu_memory_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/memory_test.py --mutation-check)
+add_test(NAME dma_iommu_page_table_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/page_table_test.py --mutation-check)
+add_test(NAME dma_iommu_unit_base_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/unit_base_test.py --mutation-check)
 add_test(NAME arm_smmu_discovery_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/discovery_test.py --mutation-check)
 add_test(NAME arm_smmu_units_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/units_test.py --mutation-check)
 add_test(NAME arm_smmu_devicetree_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/devicetree_test.py --mutation-check)
-add_test(NAME arm_smmu_stage2_table_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/stage2_table_test.py --mutation-check)
+add_test(NAME arm_smmu_stage2_format_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/stage2_format_test.py --mutation-check)
 add_test(NAME arm_smmuv3_backend_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/v3/backend_test.py --mutation-check)
 add_test(NAME arm_smmu500_backend_test

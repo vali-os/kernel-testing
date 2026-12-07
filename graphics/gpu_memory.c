@@ -27,18 +27,23 @@ __FindAddress(
     _In_    uint64_t                            length)
 {
     uint64_t address = GRAPHICS_TEST_GPU_BASE;
-    uint32_t i = 0;
+    bool     moved = true;
+    uint32_t i;
 
-    // Move the candidate past every bound range it overlaps, then check all
-    // ranges again. The candidate only moves upward, and it moves past each
-    // range at most once, so the loop ends. Bound ranges are page aligned.
-    while (i < GRAPHICS_TEST_MAX_MAPPINGS) {
-        if (__Overlaps(&gpu->Mappings[i], address, length)) {
-            address = gpu->Mappings[i].Address + gpu->Mappings[i].Length;
-            i = 0;
-            continue;
+    // Move the candidate past every bound range it overlaps. No start below
+    // the end of an overlapping range can fit, so the result is still the
+    // lowest free address. Repeat the pass until one pass moves nothing. The
+    // candidate only moves upward, and past each range at most once, so this
+    // ends. Records are usually in address order, so two passes are typical.
+    // Bound ranges are page aligned.
+    while (moved) {
+        moved = false;
+        for (i = 0; i < GRAPHICS_TEST_MAX_MAPPINGS; i++) {
+            if (__Overlaps(&gpu->Mappings[i], address, length)) {
+                address = gpu->Mappings[i].Address + gpu->Mappings[i].Length;
+                moved = true;
+            }
         }
-        i++;
     }
     if (length > GRAPHICS_TEST_GPU_LIMIT - address) {
         return 0;

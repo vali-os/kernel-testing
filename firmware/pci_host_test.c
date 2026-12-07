@@ -71,7 +71,11 @@ static void* __PciCalloc(size_t count, size_t size);
 #include "../../services/deviced/bus/pci/device.c"
 static void* __PciDescriptionCalloc(size_t count, size_t size);
 #define calloc __PciDescriptionCalloc
-#include "../../services/deviced/bus/pci/publish.c"
+// pci-publish-test.sh swaps in mutated copies of publish.c.
+#ifndef PCI_PUBLISH_SOURCE
+#define PCI_PUBLISH_SOURCE "../../services/deviced/bus/pci/publish.c"
+#endif
+#include PCI_PUBLISH_SOURCE
 #undef calloc
 #include "../../services/deviced/bus/pci/msi.c"
 #include "../../services/deviced/bus/pci/msix.c"
@@ -394,11 +398,26 @@ static int g_messageControllerAvailable;
 static int g_failDomainResolve;
 static unsigned int g_domainQueries;
 static InterruptMessageControllerIdentity_t g_lastDomainQuery;
+// The kernel's answer to a PciFunction query: 5000 plus the requester ID on
+// OS_EOK. These are counted apart from the host queries above.
+static oserr_t g_functionControllerStatus = OS_ENOTSUPPORTED;
+static unsigned int g_functionQueries;
+static InterruptMessageControllerIdentity_t g_lastFunctionQuery;
 
 oserr_t
 DeviceInterruptMessageControllerResolve(const InterruptMessageControllerIdentity_t* query, uuid_t* domainOut)
 {
-    CHECK(query->Version == 1 && query->Reserved == 0);
+    CHECK(query->Version == 1);
+    if (query->Kind == InterruptMessageControllerKindPciFunction) {
+        CHECK(query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX);
+        g_lastFunctionQuery = *query;
+        g_functionQueries++;
+        if (g_functionControllerStatus == OS_EOK) {
+            *domainOut = 5000 + query->RequesterId;
+        }
+        return g_functionControllerStatus;
+    }
+    CHECK(query->RequesterId == 0);
     g_lastDomainQuery = *query;
     g_domainQueries++;
     if (g_failDomainResolve) {
@@ -3119,6 +3138,7 @@ main(
         PciInitialize(g_testFunctionHandlers, SIZEOF_ARRAY(g_testFunctionHandlers));
         __PublicationLifetime();
         __PublicationDomains();
+        __PublicationFunctionControllers();
         __PublicationRetry();
         __PublicationHardwareRetry();
         __PublicationIoRetry();
@@ -3169,6 +3189,7 @@ main(
     __HostConstruction();
     __PublicationLifetime();
     __PublicationDomains();
+    __PublicationFunctionControllers();
     __PublicationRetry();
     __PublicationHardwareRetry();
     __PublicationIoRetry();

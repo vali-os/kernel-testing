@@ -55,21 +55,12 @@ __Map(
 }
 
 static bool
-__SameReference(
-    _In_    const struct GraphicsObjectRef* left,
-    _In_    const struct GraphicsObjectRef* right)
-{
-    return left->Slot == right->Slot && left->Generation == right->Generation &&
-        left->Type == right->Type;
-}
-
-static bool
 __SameInfo(
     _In_    const struct GraphicsMappingInfo* left,
     _In_    const struct GraphicsMappingInfo* right)
 {
     return left->Address == right->Address && left->Length == right->Length &&
-        __SameReference(&left->Buffer, &right->Buffer);
+        GraphicsObjectRefEqual(&left->Buffer, &right->Buffer);
 }
 
 /** A usable V3D address: nonzero, page aligned and inside 32 bits. */
@@ -137,7 +128,7 @@ __CreateQueryRelease(void)
     buffer = __CreateBuffer(service, &client, 1, 100);
     mapping = __Map(service, &client, 1, &buffer, &info);
     __CheckAddress(&info);
-    assert(info.Length == 100 && __SameReference(&info.Buffer, &buffer));
+    assert(info.Length == 100 && GraphicsObjectRefEqual(&info.Buffer, &buffer));
     assert(backend.Gpu.BindCalls == 1 && backend.Gpu.LiveMappings == 1);
     __CheckQuery(service, &client, &mapping, &info);
 
@@ -186,7 +177,7 @@ __CreationReplay(void)
 
     // An identical retry returns the same result without binding again.
     retry = __Map(service, &client, 1, &buffers[0], &retryInfo);
-    assert(__SameReference(&retry, &first) && __SameInfo(&retryInfo, &firstInfo));
+    assert(GraphicsObjectRefEqual(&retry, &first) && __SameInfo(&retryInfo, &firstInfo));
     assert(backend.Gpu.BindCalls == 2 && backend.Gpu.LiveMappings == 1);
     assert(GraphicsMappingCreate(service, &client.Caller, &client.Session,
         1, &buffers[1], &unused, &retryInfo) == OS_EPROTOCOL);
@@ -200,7 +191,7 @@ __CreationReplay(void)
     // reference is gone. The retry compares against the stored buffer reference.
     assert(GraphicsBufferRelease(service, &client.Caller, &client.Session, &buffers[0]) == OS_EOK);
     retry = __Map(service, &client, 1, &buffers[0], &retryInfo);
-    assert(__SameReference(&retry, &first) && __SameInfo(&retryInfo, &firstInfo));
+    assert(GraphicsObjectRefEqual(&retry, &first) && __SameInfo(&retryInfo, &firstInfo));
 
     // Released IDs and IDs at or below the last one cannot create anything.
     assert(GraphicsMappingRelease(service, &client.Caller, &client.Session, &first) == OS_EOK);
@@ -437,6 +428,15 @@ __BufferReleaseWhileMapped(void)
         &buffer, &bufferInfo) == OS_ENOENT);
     assert(backend.Memory.LiveBuffers == 1);
     __CheckQuery(service, &client, &mapping, &info);
+
+    // The storage is alive, but the buffer was released. A retry of its
+    // creation ID is refused like any released ID and creates nothing. A retry
+    // with another size is a changed retry, which is checked first.
+    assert(GraphicsBufferCreate(service, &client.Caller, &client.Session,
+        1, 4096, &unused) == OS_ENOENT);
+    assert(GraphicsBufferCreate(service, &client.Caller, &client.Session,
+        1, 64, &unused) == OS_EPROTOCOL);
+    assert(backend.Memory.CreateCalls == 1);
     (void)__CreateBuffer(service, &client, 2, 4096);
     assert(GraphicsBufferCreate(service, &client.Caller, &client.Session,
         3, 1, &unused) == OS_EBUSY);

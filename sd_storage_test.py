@@ -120,6 +120,67 @@ MUTATIONS = (
     ("the storage device ID suffix uses the media generation", "storage_identity.c",
      "        suffixNumber = (uint32_t)adapter->Descriptor.DeviceID;",
      "        suffixNumber = adapter->MediaGeneration;"),
+    ("a wanted tuning skipped", "sectors.c",
+     "    if (io->Card->Tuning != SDCardTuningWanted) {\n        return SDStartSkip();",
+     "    if (true) {\n        return SDStartSkip();"),
+    ("tuning before every data command", "sectors.c",
+     "    if (io->Card->Tuning != SDCardTuningWanted) {\n        return SDStartSkip();",
+     "    if (false) {\n        return SDStartSkip();"),
+    ("tuning row after the data row", "sectors.c",
+     "    __StepTuning,\n    __StepData,\n",
+     "    __StepData,\n    __StepTuning,\n"),
+    ("read sent again without the tuning row", "sectors.c",
+     "    return SDVerdictGoTo(__StepTuning, 0);",
+     "    return SDVerdictGoTo(__StepData, 0);"),
+    ("tuning that succeeded leaves a new tuning wanted", "sectors.c",
+     "        io->Card->Tuning = SDCardTuningTuned;\n        return SDVerdictNext();",
+     "        return SDVerdictNext();"),
+    ("failed tuning keeps the tuning result", "sectors.c",
+     "    io->Card->Tuning = SDCardTuningNone;\n",
+     ""),
+    ("failed tuning goes on with the data command", "sectors.c",
+     "    return SDVerdictFail(result->Status);\n}",
+     "    return SDVerdictNext();\n}"),
+    ("CRC errors ask for no new tuning", "sectors.c",
+     "    if (!SDResultHasCrcError(result)) {\n        return;\n    }",
+     "    if (!SDResultHasCrcError(result) || true) {\n        return;\n    }"),
+    ("CRC error of a data command not noted", "sectors.c",
+     "    __NoteCrcError(io, result);\n    oserr = SDResultR1Status(result);\n    if (oserr == OS_EOK) {",
+     "    oserr = SDResultR1Status(result);\n    if (oserr == OS_EOK) {"),
+    ("CRC error of the CMD13 after a write not noted", "sectors.c",
+     "    oserr_t       oserr;\n\n    __NoteCrcError(io, result);\n    oserr = SDResultR1Status(result);\n"
+     "    if (oserr != OS_EOK) {\n        ERROR(",
+     "    oserr_t       oserr;\n\n    oserr = SDResultR1Status(result);\n"
+     "    if (oserr != OS_EOK) {\n        ERROR("),
+    ("CRC error of the CMD13 before a new read not noted", "sectors.c",
+     "    __NoteCrcError(io, result);\n    oserr = SDResultR1Status(result);\n"
+     "    if (oserr != OS_EOK || !SDCardReadyForData",
+     "    oserr = SDResultR1Status(result);\n"
+     "    if (oserr != OS_EOK || !SDCardReadyForData"),
+    ("command CRC with a command timeout counted", "host.h",
+     "        (errors & SD_TRANSPORT_COMMAND_TIMEOUT) == 0) {",
+     "        true) {"),
+    ("command end bit error not counted", "host.h",
+     "    if ((errors & (SD_TRANSPORT_COMMAND_CRC | SD_TRANSPORT_COMMAND_END_BIT | SD_TRANSPORT_COMMAND_INDEX)) != 0 &&",
+     "    if ((errors & (SD_TRANSPORT_COMMAND_CRC | SD_TRANSPORT_COMMAND_INDEX)) != 0 &&"),
+    ("command index error not counted", "host.h",
+     "    if ((errors & (SD_TRANSPORT_COMMAND_CRC | SD_TRANSPORT_COMMAND_END_BIT | SD_TRANSPORT_COMMAND_INDEX)) != 0 &&",
+     "    if ((errors & (SD_TRANSPORT_COMMAND_CRC | SD_TRANSPORT_COMMAND_END_BIT)) != 0 &&"),
+    ("data CRC with a data timeout counted", "host.h",
+     "           (errors & SD_TRANSPORT_DATA_TIMEOUT) == 0;",
+     "           true;"),
+    ("data end bit error not counted", "host.h",
+     "    return (errors & (SD_TRANSPORT_DATA_CRC | SD_TRANSPORT_DATA_END_BIT)) != 0 &&",
+     "    return (errors & SD_TRANSPORT_DATA_CRC) != 0 &&"),
+    ("a failed stop command counted as a CRC error", "host.h",
+     "    return (errors & (SD_TRANSPORT_DATA_CRC | SD_TRANSPORT_DATA_END_BIT)) != 0 &&",
+     "    return (errors & (SD_TRANSPORT_DATA_CRC | SD_TRANSPORT_DATA_END_BIT | SD_TRANSPORT_STOP)) != 0 &&"),
+    ("a card without a tuning result asked to tune again", "card.h",
+     "    if (card->Tuning != SDCardTuningTuned) {\n        return false;\n    }",
+     "    if (card->Tuning == SDCardTuningWanted) {\n        return false;\n    }"),
+    ("SD card tuned with CMD21", "card.h",
+     "    if (card->Kind == SDCardKindMmc) {\n        request->Opcode = MMC_CMD_SEND_TUNING_BLOCK_HS200;",
+     "    if (card->Kind != SDCardKindMmc) {\n        request->Opcode = MMC_CMD_SEND_TUNING_BLOCK_HS200;"),
 )
 
 
@@ -214,7 +275,8 @@ def main():
 
         # The mutant sources include their headers from their own directory,
         # so the whole directory is copied. The test itself keeps using the
-        # original headers, which the mutations never change.
+        # original headers. A mutation of a header changes only the body of
+        # an inline function there, which the mutant sources compile.
         mutant_directory = output / "mutant"
         for name, file_name, before, after in MUTATIONS:
             if mutant_directory.exists():

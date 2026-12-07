@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Exercise the GICv3 ITS bring-up, device table and command queue on the host.
+"""Exercise the GICv3 ITS bring-up, device table, command queue and device records on the host.
 
-The test (its_test.c) compiles the production ITS code against the register
-model in its_model.inc and runs with ASan and UBSan. With --mutation-check,
-each mutation below is applied to a private copy of a production source, and
-the test must stop on an assertion for every one of them.
+The three tests (its_test.c, its_device_test.c and its_pci_test.c) compile
+the production ITS code against the register model in its_model.inc and run
+with ASan and UBSan. its_pci_test.c also links the production IORT reader, as
+the hook of its-pci.c follows the IORT. With --mutation-check, each mutation
+below is applied to a private copy of a production source, and the test must
+stop on an assertion for every one of them. Mutations of its-device.c run
+against its_device_test.c, those of its-pci.c against its_pci_test.c, the
+others against its_test.c.
 """
 import argparse
 import os
@@ -16,6 +20,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST = ROOT / 'testing/gic/its_test.c'
+DEVICE_TEST = ROOT / 'testing/gic/its_device_test.c'
+PCI_TEST = ROOT / 'testing/gic/its_pci_test.c'
+# The IORT reader that its_pci_test.c links. iort-catalogue.c is included by
+# the test itself, so it can drop the catalogue between cases.
+IORT_SOURCES = [ROOT / 'kernel/arch/aarch64/acpi/' / name
+                for name in ('iort.c', 'tables.c', 'iort-dma.c', 'iort-msi.c')]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
@@ -34,8 +44,8 @@ for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']
     flags += ['-isystem', str(ROOT / directory)]
 
 
-def build(source, binary):
-    subprocess.run(flags + [str(source), '-o', str(binary)], check=True)
+def build(source, binary, extra=()):
+    subprocess.run(flags + [str(source)] + [str(path) for path in extra] + ['-o', str(binary)], check=True)
 
 
 def run(binary, **options):
@@ -64,6 +74,8 @@ ITS = 'kernel/arch/aarch64/common/its.c'
 COMMANDS = 'kernel/arch/aarch64/common/its-commands.c'
 WAIT = 'kernel/arch/aarch64/common/gic-wait.c'
 PLATFORM = 'kernel/arch/aarch64/common/platform.c'
+DEVICE = 'kernel/arch/aarch64/common/its-device.c'
+PCI = 'kernel/arch/aarch64/acpi/its-pci.c'
 
 MUTATIONS = {
     ITS: [
@@ -133,14 +145,14 @@ MUTATIONS = {
         ('table not zeroed', 'memset((void*)Arm64RamKernelAddress(memory->PhysicalBase), 0, memory->Length);', ';'),
         ('cached table kept in the cache', 'CpuDataCacheCleanInvalidate(memory->PhysicalBase, memory->Length);', ';'),
         ('device table allocation failure ignored',
-         '    status = __AllocateTable(unit, "device table", table->TableSize, pageSize, &table->Memory);\n'
+         '    status = Arm64ItsAllocateTable(unit, "device table", table->TableSize, pageSize, &table->Memory);\n'
          '    if (status != OS_EOK) {',
-         '    status = __AllocateTable(unit, "device table", table->TableSize, pageSize, &table->Memory);\n'
+         '    status = Arm64ItsAllocateTable(unit, "device table", table->TableSize, pageSize, &table->Memory);\n'
          '    if (0) {'),
         ('collection table allocation failure ignored',
-         '    status = __AllocateTable(unit, "collection table", pageSize, pageSize, &unit->CollectionTable);\n'
+         '    status = Arm64ItsAllocateTable(unit, "collection table", pageSize, pageSize, &unit->CollectionTable);\n'
          '    if (status != OS_EOK) {',
-         '    status = __AllocateTable(unit, "collection table", pageSize, pageSize, &unit->CollectionTable);\n'
+         '    status = Arm64ItsAllocateTable(unit, "collection table", pageSize, pageSize, &unit->CollectionTable);\n'
          '    if (0) {'),
         ('queue allocation failure ignored', '        queue\n    );\n    if (status != OS_EOK) {',
          '        queue\n    );\n    if (0) {'),
@@ -340,6 +352,181 @@ MUTATIONS = {
         ('time limit never reached', 'if (now - wait->Start >= wait->Frequency) {', 'if (0) {'),
         ('missing frequency accepted', '    if (!wait->Frequency) {', '    if (0) {'),
     ],
+    DEVICE: [
+        # Creating a device controller.
+        ('uncovered DeviceID accepted', '    status = Arm64ItsCheckDeviceId(unit, deviceId);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n    MutexLock',
+         '    status = Arm64ItsCheckDeviceId(unit, deviceId);\n    if (0) {\n        return status;\n    }\n\n    MutexLock'),
+        ('second record for a DeviceID accepted', '    if (existing != NULL) {', '    if (0) {'),
+        ('DeviceID not compared', 'if (device->DeviceId == deviceId) {', 'if (1) {'),
+        ('record leaked on failed registration', '        kfree(device);\n', ''),
+        ('registration failure ignored', '    status = CreateInterruptMessageController(identity, &backend, idOut);\n    if (status != OS_EOK) {',
+         '    status = CreateInterruptMessageController(identity, &backend, idOut);\n    if (0) {'),
+        ('failed record kept in the list',
+         '        kfree(device);\n        return status;',
+         '        device->Link = unit->Devices;\n        unit->Devices = device;\n        return status;'),
+        ('record not added to the list', '    unit->Devices = device;\n', ''),
+        ('controller without its record', '    backend.Context = device;\n', ''),
+        ('EventID bits not limited by the unit',
+         'device->EventBits  = unit->EventIdBits < ARM64_ITS_DEVICE_EVENT_BITS ?\n        unit->EventIdBits : ARM64_ITS_DEVICE_EVENT_BITS;',
+         'device->EventBits  = ARM64_ITS_DEVICE_EVENT_BITS;'),
+        ('EventID bits not limited by the ITT',
+         'device->EventBits  = unit->EventIdBits < ARM64_ITS_DEVICE_EVENT_BITS ?\n        unit->EventIdBits : ARM64_ITS_DEVICE_EVENT_BITS;',
+         'device->EventBits  = unit->EventIdBits;'),
+        ('capacity one short', 'device->EventCount = 1U << device->EventBits;', 'device->EventCount = (1U << device->EventBits) - 1;'),
+        # AllocateOrdinal.
+        ('ordinal past the ITT accepted', '    if (ordinal >= device->EventCount) {', '    if (ordinal > device->EventCount) {'),
+        ('busy event taken again', '    if (event->State == ItsEventFree) {', '    if (event->State != ItsEventMapping) {'),
+        ('busy event not refused', '    status = __TakeEvent(device, ordinal);\n    if (status != OS_EOK) {',
+         '    status = __TakeEvent(device, ordinal);\n    if (0) {'),
+        ('MAPD sent on every allocation', '    if (device->State == ItsDeviceMapped) {\n        return OS_EOK;', '    if (0) {\n        return OS_EOK;'),
+        ('ITT allocated again after a failed MAPD', '    if (device->State == ItsDeviceNoTable) {', '    if (device->State != ItsDeviceMapped) {'),
+        ('ITT allocation failure ignored', '&device->Itt);\n        if (status != OS_EOK) {', '&device->Itt);\n        if (0) {'),
+        ('ITT 256 bytes', 'Arm64ItsAllocateTable(unit, "ITT", ARM64_ITS_ITT_SIZE, ARM64_ITS_ITT_SIZE, &device->Itt)',
+         'Arm64ItsAllocateTable(unit, "ITT", 0x100, ARM64_ITS_ITT_SIZE, &device->Itt)'),
+        ('ITT 256 byte aligned', 'Arm64ItsAllocateTable(unit, "ITT", ARM64_ITS_ITT_SIZE, ARM64_ITS_ITT_SIZE, &device->Itt)',
+         'Arm64ItsAllocateTable(unit, "ITT", ARM64_ITS_ITT_SIZE, 0x100, &device->Itt)'),
+        ('ITT state not kept', '        device->State = ItsDeviceTableAllocated;\n', ''),
+        ('device table entry not prepared', '    status = Arm64ItsPrepareDeviceEntry(unit, device->DeviceId);\n',
+         '    status = OS_EOK;\n'),
+        ('device table failure ignored', '    status = Arm64ItsPrepareDeviceEntry(unit, device->DeviceId);\n    if (status != OS_EOK) {',
+         '    status = Arm64ItsPrepareDeviceEntry(unit, device->DeviceId);\n    if (0) {'),
+        ('MAPD with the unit EventID bits', 'Arm64ItsCommandMapd(&commands[0], device->DeviceId, device->EventBits,',
+         'Arm64ItsCommandMapd(&commands[0], device->DeviceId, device->Unit->EventIdBits,'),
+        ('MAPD without SYNC', '    status = Arm64ItsSendCommands(unit, commands, 2);\n    if (status != OS_EOK) {\n        ERROR("__MapDevice',
+         '    status = Arm64ItsSendCommands(unit, commands, 1);\n    if (status != OS_EOK) {\n        ERROR("__MapDevice'),
+        ('MAPD failure ignored', '    status = Arm64ItsSendCommands(unit, commands, 2);\n    if (status != OS_EOK) {\n        ERROR("__MapDevice',
+         '    status = Arm64ItsSendCommands(unit, commands, 2);\n    if (0) {\n        ERROR("__MapDevice'),
+        ('mapped state not kept', '    device->State = ItsDeviceMapped;\n', ''),
+        ('mapped device not logged', '    DEBUG("GICv3 ITS device mapped:', '    TRACE("GICv3 ITS device mapped:'),
+        ('event kept after a MAPD failure', '    status = __MapDevice(device);\n    if (status != OS_EOK) {\n        __SetEventState(device, ordinal, ItsEventFree, 0);',
+         '    status = __MapDevice(device);\n    if (status != OS_EOK) {\n        __SetEventState(device, ordinal, ItsEventMapping, 0);'),
+        ('event kept without an LPI', '    status = __TakeLpi(device, ordinal, &lpi);\n    if (status != OS_EOK) {\n        __SetEventState(device, ordinal, ItsEventFree, 0);',
+         '    status = __TakeLpi(device, ordinal, &lpi);\n    if (status != OS_EOK) {\n        __SetEventState(device, ordinal, ItsEventMapping, 0);'),
+        ('LPI failure ignored', '    status = Arm64GicLpiAllocate(&lpi);\n    if (status != OS_EOK) {',
+         '    status = Arm64GicLpiAllocate(&lpi);\n    if (0) {'),
+        ('LPI not written disabled', '    status = Arm64GicLpiSetEnabled(lpi, false);\n    if (status != OS_EOK) {\n        ERROR("__TakeLpi',
+         '    status = Arm64GicLpiSetEnabled(lpi, true);\n    if (status != OS_EOK) {\n        ERROR("__TakeLpi'),
+        ('MAPTI to another collection', 'lpi, ARM64_ITS_BOOT_COLLECTION);', 'lpi, 1);'),
+        ('INV not sent after MAPTI', '    status = Arm64ItsSendCommands(unit, commands, 3);', '    commands[1] = commands[2];\n    status = Arm64ItsSendCommands(unit, commands, 2);'),
+        ('MAPTI failure ignored', '    status = __MapEvent(device, ordinal, lpi);\n    if (status != OS_EOK) {',
+         '    status = __MapEvent(device, ordinal, lpi);\n    if (0) {'),
+        ('LPI freed after a MAPTI failure', '        __SetEventState(device, ordinal, ItsEventUnusable, lpi);',
+         '        __SetEventState(device, ordinal, ItsEventFree, 0);\n        __FreeLpi(device, ordinal, lpi);'),
+        ('MAPTI failure answers OS_EOK', '        __SetEventState(device, ordinal, ItsEventUnusable, lpi);\n        goto unlock;',
+         '        __SetEventState(device, ordinal, ItsEventUnusable, lpi);\n        status = OS_EOK;\n        goto unlock;'),
+        ('mapped state not set', '    __SetEventState(device, ordinal, ItsEventMapped, lpi);\n', ''),
+        ('mapped event not logged', '    DEBUG("GICv3 ITS event mapped:', '    TRACE("GICv3 ITS event mapped:'),
+        ('mapped event logs its EventID as the LPI', 'unit->Description->Identifier, device->DeviceId, ordinal, lpi);',
+         'unit->Description->Identifier, device->DeviceId, ordinal, ordinal);'),
+        ('resource LPI', '    resource->TableIndex      = lpi;', '    resource->TableIndex      = lpi + 1;'),
+        ('resource token', '    resource->Token           = ordinal;', '    resource->Token           = lpi;'),
+        ('resource line', '    resource->Line            = INTERRUPT_NONE;', '    resource->Line            = (int)lpi;'),
+        ('doorbell is the control frame', 'unit->Description->Base + GITS_TRANSLATER;', 'unit->Description->Base;'),
+        ('message data is the LPI', '    resource->Message.Data    = ordinal;', '    resource->Message.Data    = lpi;'),
+        ('mutex kept', '    MutexUnlock(&g_itsDeviceMutex);\n    return status;\n}', '    return status;\n}'),
+        # SetEnabled.
+        ('token not checked', '    if (resource->Token >= device->EventCount) {', '    if (0) {'),
+        ('unmapped event used', '    if (state != ItsEventMapped || lpi != resource->TableIndex) {',
+         '    if (lpi != resource->TableIndex) {'),
+        ('another LPI accepted', '    if (state != ItsEventMapped || lpi != resource->TableIndex) {',
+         '    if (state != ItsEventMapped) {'),
+        ('event state not changed by the check', '        event->State = next;\n', ''),
+        ('wrong LPI accepted',
+         '    if (state == ItsEventMapped && lpi == resource->TableIndex) {\n        event->State = next;\n    }\n'
+         '    SpinlockReleaseIrq(&device->EventLock);\n\n    if (state != ItsEventMapped || lpi != resource->TableIndex) {',
+         '    if (state == ItsEventMapped) {\n        event->State = next;\n    }\n'
+         '    SpinlockReleaseIrq(&device->EventLock);\n\n    if (state != ItsEventMapped) {'),
+        ('another LPI moves the event', '    if (state == ItsEventMapped && lpi == resource->TableIndex) {',
+         '    if (state == ItsEventMapped) {'),
+        ('enable taken as disable', '    if (enable) {\n        return __EnableEvent', '    if (0) {\n        return __EnableEvent'),
+        ('disable taken as enable', '    if (enable) {\n        return __EnableEvent', '    if (1) {\n        return __EnableEvent'),
+        ('failed unit enabled', '    if (unit->State != Arm64ItsUnitReady) {\n        ERROR("__EnableEvent', '    if (0) {\n        ERROR("__EnableEvent'),
+        ('enable bit not written', '    status = Arm64GicLpiSetEnabled(lpi, true);', '    status = OS_EOK;'),
+        ('enable writes the bit clear', '    status = Arm64GicLpiSetEnabled(lpi, true);', '    status = Arm64GicLpiSetEnabled(lpi, false);'),
+        ('enable INV not sent', '    status = __InvalidateEvent(device, eventId);\n    if (status == OS_EOK) {',
+         '    status = OS_EOK;\n    if (status == OS_EOK) {'),
+        ('INV without SYNC', '    return Arm64ItsSendCommands(device->Unit, commands, 2);', '    return Arm64ItsSendCommands(device->Unit, commands, 1);'),
+        ('enable INV failure answers OS_EOK', '    status = __InvalidateEvent(device, eventId);\n    if (status == OS_EOK) {',
+         '    status = __InvalidateEvent(device, eventId);\n    if (1) {'),
+        ('bit left set after a failed INV', '    undoStatus = Arm64GicLpiSetEnabled(lpi, false);', '    undoStatus = OS_EOK;'),
+        ('disable bit not written',
+         '    status = Arm64GicLpiSetEnabled(lpi, false);\n    if (status != OS_EOK) {\n        ERROR("__DisableEvent',
+         '    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR("__DisableEvent'),
+        ('disable writes the bit set',
+         '    status = Arm64GicLpiSetEnabled(lpi, false);\n    if (status != OS_EOK) {\n        ERROR("__DisableEvent',
+         '    status = Arm64GicLpiSetEnabled(lpi, true);\n    if (status != OS_EOK) {\n        ERROR("__DisableEvent'),
+        ('disable INV not sent', '    status = __InvalidateEvent(device, eventId);\n    if (status != OS_EOK) {',
+         '    status = OS_EOK;\n    if (status != OS_EOK) {'),
+        ('disable INV failure answers an error', '            unit->Description->Identifier, device->DeviceId, eventId, lpi, status);\n    }\n    return OS_EOK;',
+         '            unit->Description->Identifier, device->DeviceId, eventId, lpi, status);\n    }\n    return status;'),
+        ('disable refused on a failed unit',
+         '    status = Arm64GicLpiSetEnabled(lpi, false);\n    if (status != OS_EOK) {\n        ERROR("__DisableEvent',
+         '    if (unit->State != Arm64ItsUnitReady) {\n        return OS_EDEVFAULT;\n    }\n'
+         '    status = Arm64GicLpiSetEnabled(lpi, false);\n    if (status != OS_EOK) {\n        ERROR("__DisableEvent'),
+        # Release.
+        ('release of an unmapped event', '__UseMappedEvent(device, resource, ItsEventReleasing, "__ItsRelease", &eventId);\n    if (status != OS_EOK) {',
+         '__UseMappedEvent(device, resource, ItsEventReleasing, "__ItsRelease", &eventId);\n    if (0) {'),
+        ('DISCARD not sent', 'Arm64ItsCommandDiscard(&commands[0], device->DeviceId, eventId);', 'Arm64ItsCommandInv(&commands[0], device->DeviceId, eventId);'),
+        ('DISCARD without SYNC', '    status = Arm64ItsSendCommands(unit, commands, 2);\n    if (status != OS_EOK) {\n        __SetEventState',
+         '    status = Arm64ItsSendCommands(unit, commands, 1);\n    if (status != OS_EOK) {\n        __SetEventState'),
+        ('DISCARD failure frees the event', '        __SetEventState(device, eventId, ItsEventUnusable, lpi);',
+         '        __SetEventState(device, eventId, ItsEventFree, 0);'),
+        ('DISCARD failure frees the LPI', '        __SetEventState(device, eventId, ItsEventUnusable, lpi);',
+         '        __SetEventState(device, eventId, ItsEventUnusable, lpi);\n        __FreeLpi(device, eventId, lpi);'),
+        ('DISCARD failure answers an error', '            unit->Description->Identifier, device->DeviceId, eventId, lpi, status);\n        return OS_EOK;',
+         '            unit->Description->Identifier, device->DeviceId, eventId, lpi, status);\n        return status;'),
+        ('released event not freed', '    __SetEventState(device, eventId, ItsEventFree, 0);\n    if (!retire) {', '    if (!retire) {'),
+        ('released LPI not freed', '    if (!retire) {\n        __FreeLpi(device, eventId, lpi);', '    if (0) {\n        __FreeLpi(device, eventId, lpi);'),
+        ('retired LPI freed', '    if (!retire) {\n        __FreeLpi(device, eventId, lpi);', '    if (1) {\n        __FreeLpi(device, eventId, lpi);'),
+        # The controller.
+        ('backend says late writes arrive', '        .LateWrites = InterruptMessageLateWritesDropped',
+         '        .LateWrites = InterruptMessageLateWritesArrive'),
+    ],
+    PCI: [
+        # Step 1: the IORT route.
+        ('route of another segment', 'ArmIortResolvePciMsi(catalogue, segment, requesterId, routeOut);',
+         'ArmIortResolvePciMsi(catalogue, 0, requesterId, routeOut);'),
+        ('route of another function', 'ArmIortResolvePciMsi(catalogue, segment, requesterId, routeOut);',
+         'ArmIortResolvePciMsi(catalogue, segment, requesterId + 1, routeOut);'),
+        ('missing IORT answers its error', '              segment, requesterId, status);\n        return OS_ENOTSUPPORTED;\n    }\n\n    status = ArmIortResolvePciMsi',
+         '              segment, requesterId, status);\n        return status;\n    }\n\n    status = ArmIortResolvePciMsi'),
+        ('unusable route answers its error', '                segment, requesterId, status);\n        return OS_ENOTSUPPORTED;\n    }\n    return OS_EOK;\n}',
+         '                segment, requesterId, status);\n        return status;\n    }\n    return OS_EOK;\n}'),
+        ('no mapping answers OS_ENOENT', '        TRACE("__ResolveRoute: %u:%04x has no ITS route in the IORT", segment, requesterId);\n        return OS_ENOTSUPPORTED;',
+         '        TRACE("__ResolveRoute: %u:%04x has no ITS route in the IORT", segment, requesterId);\n        return OS_ENOENT;'),
+        # Step 2: the first ready unit.
+        ('failed unit not skipped', '        if (status == OS_EOK) {\n            return OS_EOK;\n        }\n        TRACE("__FindReadyUnit',
+         '        if (status == OS_EOK || status == OS_EDEVFAULT) {\n            return status;\n        }\n        TRACE("__FindReadyUnit'),
+        ('only the first unit tried', 'for (uint32_t i = 0; i < group->ItsCount; i++) {', 'for (uint32_t i = 0; i < 1; i++) {'),
+        ('last unit taken', 'status = Arm64ItsFindUnit(group->ItsIdentifiers[i], unitOut);',
+         'status = Arm64ItsFindUnit(group->ItsIdentifiers[group->ItsCount - 1], unitOut);'),
+        ('no ready unit answers OS_EOK', '          segment, requesterId, group->ItsCount);\n    return OS_ENOTSUPPORTED;',
+         '          segment, requesterId, group->ItsCount);\n    *unitOut = &g_itsUnits[0];\n    return OS_EOK;'),
+        ('unit step skipped', '    status = __FindReadyUnit(segment, requesterId, route.ItsGroup, &unit);\n    if (status != OS_EOK) {\n        return status;\n    }\n',
+         '    unit = &g_itsUnits[0];\n'),
+        # Step 3: the SMMU rule.
+        ('SMMU step skipped', '    status = __CheckNoStartedSmmu(segment, requesterId);\n    if (status != OS_EOK) {\n        return status;\n    }\n', ''),
+        ('SMMU start not waited for', '    status = ArchIommuWaitStarted();\n    if (status != OS_EOK) {',
+         '    status = OS_EOK;\n    if (status != OS_EOK) {'),
+        ('SMMU wait failure ignored', '    status = ArchIommuWaitStarted();\n    if (status != OS_EOK) {',
+         '    status = ArchIommuWaitStarted();\n    if (0) {'),
+        ('started SMMU accepted', '    status = ArchIommuResolvePci(segment, requesterId, &route);\n    if (status == OS_EOK) {',
+         '    status = ArchIommuResolvePci(segment, requesterId, &route);\n    if (0) {'),
+        ('SMMU that is not started refused', '    if (status != OS_ENOENT && status != OS_ENOTSUPPORTED) {',
+         '    if (status != OS_ENOENT) {'),
+        ('SMMU lookup fault ignored', '    if (status != OS_ENOENT && status != OS_ENOTSUPPORTED) {', '    if (0) {'),
+        ('SMMU checked for another function', 'status = ArchIommuResolvePci(segment, requesterId, &route);',
+         'status = ArchIommuResolvePci(segment, requesterId + 1, &route);'),
+        # Step 4: the controller.
+        ('DeviceID not translated', 'Arm64ItsCreateDeviceController(unit, route.DeviceId, &identity, idOut);',
+         'Arm64ItsCreateDeviceController(unit, requesterId, &identity, idOut);'),
+        ('identity without the segment', '        .FirmwareNode = segment,\n', '        .FirmwareNode = 0,\n'),
+        ('identity of another kind', '        .Kind         = InterruptMessageControllerKindPciFunction,',
+         '        .Kind         = InterruptMessageControllerKindDeviceTree,'),
+        ('creation failure answers OS_EOK', '              segment, requesterId, unit->Description->Identifier, route.DeviceId, status);\n        return status;',
+         '              segment, requesterId, unit->Description->Identifier, route.DeviceId, status);\n        return OS_EOK;'),
+        ('created controller not logged', '    DEBUG("GICv3 ITS PCI function:', '    TRACE("GICv3 ITS PCI function:'),
+    ],
     PLATFORM: [
         ('ITS never brought up', 'status = Arm64ItsInitialize();', 'status = OS_EOK;'),
         ('missing records not logged',
@@ -354,6 +541,12 @@ with tempfile.TemporaryDirectory(prefix='vali-its-') as temporary:
     build(TEST, binary)
     run(binary, check=True, stdout=subprocess.DEVNULL)
     print('GICv3 ITS host test: PASS', flush=True)
+    build(DEVICE_TEST, binary)
+    run(binary, check=True, stdout=subprocess.DEVNULL)
+    print('GICv3 ITS device host test: PASS', flush=True)
+    build(PCI_TEST, binary, IORT_SOURCES)
+    run(binary, check=True, stdout=subprocess.DEVNULL)
+    print('GICv3 ITS PCI function host test: PASS', flush=True)
     if args.mutation_check:
         for path, mutations in MUTATIONS.items():
             # Each mutant is a private copy of the source. The shared file is
@@ -369,9 +562,10 @@ with tempfile.TemporaryDirectory(prefix='vali-its-') as temporary:
                 mutant = directory / ('mutant-' + source.name)
                 mutant.write_text(changed)
                 redirected = []
-                wrapper = redirect_includes(TEST, source, mutant, directory, redirected)
+                test = {DEVICE: DEVICE_TEST, PCI: PCI_TEST}.get(path, TEST)
+                wrapper = redirect_includes(test, source, mutant, directory, redirected)
                 assert len(redirected) == 1, name
-                build(wrapper, binary)
+                build(wrapper, binary, IORT_SOURCES if test == PCI_TEST else ())
                 result = run(binary, capture_output=True, timeout=60)
                 assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, \
                     (name, result.returncode, result.stderr[-2000:].decode(errors='replace'))

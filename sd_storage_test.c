@@ -242,7 +242,15 @@ __FakeSubmit(
     assert(g_pending == NULL);
     assert(request->Complete != NULL);
     assert(request->CommandTimeoutUs != 0);
-    if (request->Direction == SDDataNone) {
+    if (request->Direction == SDDataTuning) {
+        // A tuning request has no buffer (SDDataTuning in host.h).
+        assert(request->DataTimeoutUs != 0);
+        assert(request->Data.Length == 0 && request->Data.SegmentCount == 0 && request->Data.Segments == NULL);
+        __Event("CMD%u arg=0x%x type=%u mask=0x%x cmd=%u data=%u tuning stop=%s blocks=%ux%u",
+                request->Opcode, request->Argument, request->ResponseType, request->CardErrorMask,
+                request->CommandTimeoutUs, request->DataTimeoutUs, __StopName(request->StopPolicy),
+                request->BlockCount, request->BlockSize);
+    } else if (request->Direction == SDDataNone) {
         __Event("CMD%u arg=0x%x type=%u mask=0x%x cmd=%u", request->Opcode, request->Argument,
                 request->ResponseType, request->CardErrorMask, request->CommandTimeoutUs);
     } else {
@@ -1383,6 +1391,230 @@ TestHardwareRunning(void)
     assert(g_ioDone == 1 && g_ioStatus == OS_ETIMEOUT && g_ioNoStopProof && g_ioConfirmed == 0);
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// Tuning again.
+
+// The tuning requests of setup: CMD19 with 64 bytes for an SD card, CMD21
+// with 64 bytes on four lines and 128 on eight for an MMC device, 2 s for
+// the whole tuning.
+#define SD_TUNING_EVENT   "CMD19 arg=0x0 type=1 mask=0xfd390008 cmd=20000 data=2000000 tuning stop=none blocks=1x64"
+#define MMC4_TUNING_EVENT "CMD21 arg=0x0 type=1 mask=0xfd390080 cmd=20000 data=2000000 tuning stop=none blocks=1x64"
+#define MMC8_TUNING_EVENT "CMD21 arg=0x0 type=1 mask=0xfd390080 cmd=20000 data=2000000 tuning stop=none blocks=1x128"
+
+// A read of one sector with a new tuning wanted: the tuning comes first,
+// then the read, and the card is tuned again afterwards.
+static void
+__ExpectTuningBeforeRead(
+    _In_ const char* tuningEvent)
+{
+    g_card.Tuning = SDCardTuningWanted;
+    assert(__StartIo(SDDataRead, 100, 1) == OS_EOK);
+    __Run();
+    assert(g_eventCount == 3);
+    assert(strcmp(g_events[0], tuningEvent) == 0);
+    assert(strncmp(g_events[1], "CMD17 arg=0x64 ", 15) == 0);
+    assert(strcmp(g_events[2], "io done status=0 sectors=1") == 0);
+    assert(g_card.Tuning == SDCardTuningTuned);
+    assert(__CountLogs("tuning the host's sampling point again") == 1);
+}
+
+static void
+TestRetuneBeforeData(void)
+{
+    __Reset();
+    g_card.Width = SDBusWidth4;
+    g_card.Timing = SDBusTimingSdSdr104;
+    __ExpectTuningBeforeRead(SD_TUNING_EVENT);
+
+    __Reset();
+    __MakeMmc(SDCardAddressingSectors);
+    g_card.Width = SDBusWidth4;
+    g_card.Timing = SDBusTimingMmcHs200;
+    __ExpectTuningBeforeRead(MMC4_TUNING_EVENT);
+
+    __Reset();
+    __MakeMmc(SDCardAddressingSectors);
+    g_card.Width = SDBusWidth8;
+    g_card.Timing = SDBusTimingMmcHs200;
+    __ExpectTuningBeforeRead(MMC8_TUNING_EVENT);
+
+    // A tuned card, and one without a tuning result, read without tuning.
+    __Reset();
+    g_card.Tuning = SDCardTuningTuned;
+    assert(__StartIo(SDDataRead, 100, 1) == OS_EOK);
+    __Run();
+    assert(__CountEvents("CMD19") == 0 && g_card.Tuning == SDCardTuningTuned);
+    printf("Tuning again before the data command passed\n");
+}
+
+static void
+TestRetuneAfterReadCrc(void)
+{
+    __Reset();
+    // A read with a CRC error on a tuned card: CMD13 confirms the transfer
+    // state, then the tuning, then the read again.
+    g_card.Tuning = SDCardTuningTuned;
+    __PushResult(__Failure(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, 0));
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
+    __Run();
+    EXPECT_EVENTS(
+        "CMD18 arg=0x40 type=1 mask=0xfd390008 cmd=20000 data=421312 read stop=cmd12 blocks=4x512 segments=1",
+        "CMD13 arg=0xb3680000 type=1 mask=0xfd390008 cmd=20000",
+        SD_TUNING_EVENT,
+        "CMD18 arg=0x40 type=1 mask=0xfd390008 cmd=20000 data=421312 read stop=cmd12 blocks=4x512 segments=1",
+        "io done status=0 sectors=4"
+    );
+    assert(g_card.Tuning == SDCardTuningTuned);
+
+    // The same CRC error on a card without a tuning result: nothing to tune
+    // again, the read goes as before.
+    __Reset();
+    __PushResult(__Failure(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, 0));
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
+    __Run();
+    assert(__CountEvents("CMD19") == 0 && __CountEvents("CMD18") == 2);
+    assert(g_card.Tuning == SDCardTuningNone);
+
+    // A CRC error of the CMD13 before the new read fails the read, and the
+    // next operation tunes first.
+    __Reset();
+    g_card.Tuning = SDCardTuningTuned;
+    __PushResult(__Failure(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, 0));
+    __PushResult(__Failure(OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, 0));
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
+    __Run();
+    assert(g_ioStatus == OS_ETIMEOUT && __CountEvents("CMD19") == 0);
+    assert(g_card.Tuning == SDCardTuningWanted);
+    printf("Tuning again after a read CRC error passed\n");
+}
+
+// Which transport errors make a tuned card want a new tuning. The rule of
+// SDResultHasCrcError, checked through a failed write, which is never sent
+// again.
+static void
+__ExpectWriteErrorWants(
+    _In_ oserr_t  status,
+    _In_ uint32_t transportErrors,
+    _In_ bool     wanted)
+{
+    __Reset();
+    g_card.Tuning = SDCardTuningTuned;
+    __PushResult(__Failure(status, transportErrors, 0));
+    assert(__StartIo(SDDataWrite, 64, 4) == OS_EOK);
+    __Run();
+    assert(g_ioDone == 1 && g_ioStatus == status && g_ioConfirmed == 0);
+    assert(__CountEvents("CMD25") == 1 && __CountEvents("CMD19") == 0);
+    assert(g_card.Tuning == (wanted ? SDCardTuningWanted : SDCardTuningTuned));
+}
+
+static void
+TestCrcErrorRule(void)
+{
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, true);
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_COMMAND_END_BIT, true);
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_COMMAND_INDEX, true);
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, true);
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_DATA_END_BIT, true);
+    // A timeout with a CRC error is reported as a timeout, as in Linux.
+    __ExpectWriteErrorWants(OS_ETIMEOUT, SD_TRANSPORT_COMMAND_TIMEOUT | SD_TRANSPORT_COMMAND_CRC, false);
+    __ExpectWriteErrorWants(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT | SD_TRANSPORT_DATA_CRC, false);
+    __ExpectWriteErrorWants(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, false);
+    __ExpectWriteErrorWants(OS_ETIMEOUT, SD_TRANSPORT_COMMAND_TIMEOUT, false);
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_DMA, false);
+    // A failed stop command counts nothing, its error is not reported.
+    __ExpectWriteErrorWants(OS_EDEVFAULT, SD_TRANSPORT_STOP, false);
+    printf("CRC errors that ask for a new tuning passed\n");
+}
+
+static void
+TestRetuneAfterWriteCrc(void)
+{
+    __Reset();
+    // The write is not sent again. The next operation tunes first.
+    g_card.Tuning = SDCardTuningTuned;
+    __PushResult(__Failure(OS_EDEVFAULT, SD_TRANSPORT_DATA_CRC, 0));
+    assert(__StartIo(SDDataWrite, 64, 4) == OS_EOK);
+    __Run();
+    assert(__StartIo(SDDataWrite, 64, 4) == OS_EOK);
+    __Run();
+    EXPECT_EVENTS(
+        "CMD25 arg=0x40 type=1 mask=0xfd390008 cmd=20000 data=2021312 write stop=cmd12 blocks=4x512 segments=1",
+        "io done status=24 sectors=0",
+        SD_TUNING_EVENT,
+        "CMD25 arg=0x40 type=1 mask=0xfd390008 cmd=20000 data=2021312 write stop=cmd12 blocks=4x512 segments=1",
+        "CMD13 arg=0xb3680000 type=1 mask=0xfd390008 cmd=20000",
+        "io done status=0 sectors=4"
+    );
+
+    // A CRC error of the CMD13 after a write fails the write the same way.
+    __Reset();
+    g_card.Tuning = SDCardTuningTuned;
+    __PushResult(__Success(STATUS_TRANSFER, 512));
+    __PushResult(__Failure(OS_EDEVFAULT, SD_TRANSPORT_COMMAND_CRC, 0));
+    assert(__StartIo(SDDataWrite, 1, 1) == OS_EOK);
+    __Run();
+    assert(g_ioStatus == OS_EDEVFAULT && g_ioConfirmed == 0 && __CountEvents("CMD19") == 0);
+    assert(g_card.Tuning == SDCardTuningWanted);
+    printf("Tuning again after a write CRC error passed\n");
+}
+
+static void
+TestFailedRetune(void)
+{
+    __Reset();
+    // The tuning fails: no data command, no sector confirmed, and the card
+    // has no tuning result any more.
+    g_card.Tuning = SDCardTuningWanted;
+    __PushResult(__Failure(OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, 0));
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
+    __Run();
+    EXPECT_EVENTS(
+        SD_TUNING_EVENT,
+        "io done status=6 sectors=0"
+    );
+    assert(g_ioStatus == OS_ETIMEOUT && g_ioConfirmed == 0);
+    assert(g_card.Tuning == SDCardTuningNone);
+    assert(__CountLogs("tuning again for default speed failed: 6, the host samples at its untuned point") == 1);
+
+    // The next operation does not tune: there is no result to tune again.
+    assert(__StartIo(SDDataRead, 64, 4) == OS_EOK);
+    __Run();
+    assert(__CountEvents("CMD19") == 1 && __CountEvents("CMD18") == 1);
+    printf("Failed tuning again passed\n");
+}
+
+static void
+TestNoRetuneInProgramLoop(void)
+{
+    __Reset();
+    // A new tuning wanted while the card stores a write: the CMD13 loop goes
+    // on without it, and the next operation tunes first.
+    g_card.Tuning = SDCardTuningTuned;
+    __PushResult(__Success(STATUS_TRANSFER, 512));
+    __PushResult(__Success(STATUS_PROGRAM, 0));
+    __PushResult(__Success(STATUS_TRANSFER, 0));
+    assert(__StartIo(SDDataWrite, 1, 1) == OS_EOK);
+    g_holdPending = true;
+    __Run();
+    __CompletePending();
+    assert(SDCardWantRetune(&g_card));
+    g_holdPending = false;
+    __Run();
+    assert(__StartIo(SDDataRead, 1, 1) == OS_EOK);
+    __Run();
+    EXPECT_EVENTS(
+        "CMD24 arg=0x1 type=1 mask=0xfd390008 cmd=20000 data=520328 write stop=none blocks=1x512 segments=1",
+        "CMD13 arg=0xb3680000 type=1 mask=0xfd390008 cmd=20000",
+        "schedule 1000",
+        "CMD13 arg=0xb3680000 type=1 mask=0xfd390008 cmd=20000",
+        "io done status=0 sectors=1",
+        SD_TUNING_EVENT,
+        "CMD17 arg=0x1 type=1 mask=0xfd390008 cmd=20000 data=120328 read stop=none blocks=1x512 segments=1",
+        "io done status=0 sectors=1"
+    );
+    printf("No tuning in the CMD13 loop after a write passed\n");
+}
+
 static void
 TestReadAccessDecode(void)
 {
@@ -1506,6 +1738,42 @@ TestStorageLargeRequest(void)
         "answer id=1 status=0 sectors=4096"
     );
     __DestroyAdapter();
+}
+
+static void
+TestStorageRetuneBetweenChunks(void)
+{
+    __Reset();
+    __CreateAdapter(false);
+    // The host asks for a new tuning while the first chunk runs. The chunk
+    // finishes at the old sampling point, and the second chunk tunes first.
+    g_card.Tuning = SDCardTuningTuned;
+    g_holdPending = true;
+    __Transfer(1, SYS_TRANSFER_DIRECTION_READ, 0, 4096);
+    __Run();
+    assert(SDCardWantRetune(&g_card));
+    g_holdPending = false;
+    __Run();
+    EXPECT_EVENTS(
+        "attach id=1 size=512 count=4096 read",
+        "schedule 0",
+        "map off=4096 len=1048576 dir=from align=4/4 limits=1048576/131072/512",
+        "begin off=0 len=1048576 nonblocking",
+        "CMD18 arg=0x0 type=1 mask=0xfd390008 cmd=20000 data=10691090 read stop=cmd12 blocks=2048x512 segments=1",
+        "end 1048576",
+        "unmap",
+        "map off=1052672 len=1048576 dir=from align=4/4 limits=1048576/131072/512",
+        "begin off=0 len=1048576 nonblocking",
+        SD_TUNING_EVENT,
+        "CMD18 arg=0x800 type=1 mask=0xfd390008 cmd=20000 data=10691090 read stop=cmd12 blocks=2048x512 segments=1",
+        "end 1048576",
+        "unmap",
+        "release id=1",
+        "answer id=1 status=0 sectors=4096"
+    );
+    assert(g_card.Tuning == SDCardTuningTuned);
+    __DestroyAdapter();
+    printf("Tuning again between two chunks passed\n");
 }
 
 static void
@@ -2366,10 +2634,17 @@ main(void)
     TestReadRetryBudget();
     TestWriteNeverRepeated();
     TestHardwareRunning();
+    TestRetuneBeforeData();
+    TestRetuneAfterReadCrc();
+    TestCrcErrorRule();
+    TestRetuneAfterWriteCrc();
+    TestFailedRetune();
+    TestNoRetuneInProgramLoop();
 
     TestStorageReadOneChunk();
     TestStorageWrite();
     TestStorageLargeRequest();
+    TestStorageRetuneBetweenChunks();
     TestStorageShortMapping();
     TestStorageFailures();
     TestStoragePoolShortage();

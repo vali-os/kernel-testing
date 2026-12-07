@@ -20,7 +20,11 @@
 #include INTERRUPTS_SOURCE
 #include "../librt/libds/sparse_array.c"
 #include "../kernel/interrupts/chain.c"
-#include "../kernel/components/ic.c"
+// interrupt_table_test.py also swaps in mutated copies of ic.c.
+#ifndef IC_SOURCE
+#define IC_SOURCE "../kernel/components/ic.c"
+#endif
+#include IC_SOURCE
 #ifndef GROUP_SOURCE
 #define GROUP_SOURCE "../kernel/interrupts/group.c"
 #endif
@@ -675,7 +679,9 @@ void InterruptsAcknowledge(int source, uint32_t index)
 #ifdef INTERRUPT_MIP_HOST_TEST
     CHECK(index >= 32 && index < MAX_SUPPORTED_INTERRUPTS);
 #else
-    CHECK(index == g_testResolveIndex || index == 200 || (index >= 224 && index < 240));
+    // 160 to 179 are the slots of the LateWrites test controllers.
+    CHECK(index == g_testResolveIndex || index == 200 || (index >= 160 && index < 180) ||
+          (index >= 224 && index < 240));
 #endif
     if (index >= 224 && index < 240) {
         CHECK(source == INTERRUPT_NONE);
@@ -1943,12 +1949,15 @@ int main(void)
     __TestMixedControllerComponents();
     __TestControllerBoundary();
     __TestControllerBackends();
+    __TestPciFunctionIdentity();
+    __TestPciFunctionHook();
     __TestMessageQuery();
     __TestGroups();
     __TestGroupGeneration();
     __TestCommonMessageReservations();
     __TestPciRetirement();
     __TestPciMsixRetirement();
+    __TestLateWrites();
     __TestCompletionBindings();
     __TestGroupAttachment();
     __TestNativeInterrupts();

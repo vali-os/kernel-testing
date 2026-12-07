@@ -15,19 +15,36 @@ checked:
            call must return OS_EPERMISSIONS, and the system must keep running.
   invalid  powertest has the capability and asks for kind 0. The call must
            return OS_EINVALPARAMS, and the system must keep running.
-  shutdown powertest writes files to a data disk without flushing them, asks
-           filed to unmount every filesystem (sys_file shutdown), then asks
-           for a power-off. QEMU must exit by itself, and the files must be on
-           the disk image byte for byte with consistent MFS records. --data
+  shutdown powertest runs without the capability. It writes files to a data
+           disk without flushing them, then runs the shutdown tool
+           (apps/shutdown.c), which the runner adds to the ramdisk as
+           /initfs/bin/shutdown.run. The tool asks powerd for a power-off.
+           powerd must log the request and each step: filed unmounts every
+           filesystem (sys_file shutdown), deviced stops every driver
+           (sys_device shutdown), then powerd makes the power call. filed
+           and deviced must answer OS_EOK, deviced must have asked every
+           driver it started, and the GPIO and clock controller drivers must
+           stop last. QEMU must exit by itself, and the files must be on the
+           disk image byte for byte with consistent MFS records. --data
            picks the disk: the system disk's vali-data partition (/data), or
            an NVMe namespace (AMD64), where QEMU's trace must also show a
-           Flush after the last write.
+           Flush after the last write and the controller's normal shutdown
+           (CC.SHN) after that Flush. --data none writes no files, and is the
+           one choice for a Raspberry Pi build, which has no disk on QEMU.
+  shutdown-reboot
+           The same through the tool with -r, without files. powerd must run
+           each step and ask the kernel for a reset, and the serial log must
+           show a second boot. The runner then stops QEMU.
 
 A Raspberry Pi 4 build (VALI_PLATFORM rpi) boots on QEMU raspi4b from the
 kernel, the boot payload with the new ramdisk and the board's device tree,
-with no SD card. The Raspberry Pi has no power-off or reset yet, so off and
-reboot must log that the platform cannot do it and halt the cores. The
-runner then stops QEMU.
+with no SD card. The Raspberry Pi 4 resets through the watchdog of its power
+management block, which QEMU models, so reboot and shutdown-reboot must show
+a second boot. For a power-off (off, and the end of shutdown) the kernel
+writes boot partition 63 to PM_RSTS and resets through the watchdog. On a
+board the firmware then halts. QEMU's model of the block takes partition 63
+with a watchdog reset as a guest shutdown, so QEMU must exit by itself
+without a second boot, and the serial log must show the PM_RSTS write.
 
 The system image is deleted after the run unless --keep-images is given.
 results.json in --output holds the checks and the lines that prove them.
@@ -39,7 +56,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -59,8 +78,19 @@ MODES = {
     'reboot': ('reboot', 'powertest.yaml'),
     'refused': ('off', 'powertest-nocap.yaml'),
     'invalid': ('invalid', 'powertest.yaml'),
-    'shutdown': ('shutdown', 'powertest.yaml'),
+    'shutdown': ('shutdown', 'powertest-nocap.yaml'),
+    'shutdown-reboot': ('shutdown-reboot', 'powertest-nocap.yaml'),
 }
+
+# The modes that run the shutdown tool, which asks powerd.
+POWERD_MODES = ('shutdown', 'shutdown-reboot')
+
+# The modes that reset the machine, so QEMU must let the guest reset.
+REBOOT_MODES = ('reboot', 'shutdown-reboot')
+
+# Where the runner puts the shutdown tool in the ramdisk. powertest.c starts
+# it from /initfs/bin/shutdown.run.
+SHUTDOWN_TOOL = ('bin/shutdown.run', 'bin/shutdown.run')
 
 # The files the shutdown mode writes, with their seeds. powertest.c has the
 # same table (g_files) and the same pattern.
@@ -72,8 +102,26 @@ SHUTDOWN_FILES = (('shutdown-small.bin', 300, 1), ('shutdown-page.bin', 4096, 2)
 NVME_SERIAL = 'vali-power-0001'
 NVME_LABEL = 'power-data'
 NVME_SECTOR_SIZE = 512
-FILED_SHUTDOWN = re.compile(r'powertest: filed shutdown returned (\d+) \(([^)]*)\)')
 FILED_DONE = re.compile(r'VFSShutdown every filesystem is unmounted: (\d+)')
+DEVICED_DONE = re.compile(r'DmShutdown: every started driver was asked to stop: (\d+)')
+# One line when deviced asks a driver, and one with the outcome. The path is
+# the driver's program, for example /initfs/modules/nvme.dll.
+DRIVER_ASKED = re.compile(r'DmShutdown: stopping driver (\d+) \(([^)]*)\)')
+DRIVER_OUTCOME = re.compile(r'DmShutdown: driver (\d+) \(([^)]*)\) (stopped|did not stop: \d+|is not asked[^\n]*)')
+# The module runtime logs this in the driver when the stop request arrives.
+DRIVER_STOP_RECEIVED = 'ctt_driver_stop_invocation stopping the driver for a system shutdown'
+# The drivers that work as GPIO or clock controllers. deviced stops them after
+# the drivers of the devices that use them.
+CONTROLLER_DRIVERS = ('rpi-firmware', 'brcmstb-gpio')
+# powertest starts the shutdown tool, and the lines powerd logs for the
+# request and each step.
+TOOL_STARTED = re.compile(r'powertest: running /initfs/bin/shutdown\.run "([^"]*)"')
+TOOL_FAILED = re.compile(r'powertest: FAIL[^\n]*')
+POWERD_REQUEST = re.compile(r'powerd: (power-off|reboot) asked by principal 0x[0-9a-f]+')
+POWERD_FILED = re.compile(r'powerd: filed (unmounted every filesystem|did not unmount every filesystem: \d+)')
+POWERD_DEVICED = re.compile(r'powerd: deviced (stopped every driver|did not stop every driver: \d+)')
+POWERD_POWER_CALL = re.compile(r'powerd: asking the kernel for the (power-off|reboot)')
+POWERD_REFUSED = re.compile(r'powerd: the kernel refused the [^\n]*')
 
 # Lines that end a run as failed. A refused call logs "CapabilityVerify
 # missing", which only the refused mode expects.
@@ -88,7 +136,10 @@ KERNEL_REQUEST = re.compile(r'ScSystemPower: (power-off|reboot) asked by thread 
 KERNEL_HALTING = re.compile(r'ScSystemPower: \d+ other core\(s\) asked to halt, calling the platform')
 KERNEL_REFUSED = re.compile(r'ScSystemPower: the power-off asked by memory space \d+ was refused: \d+')
 CAPABILITY_MISSING = re.compile(r'CapabilityVerify missing capabilities 0x200')
-RPI_UNSUPPORTED = re.compile(r'ArchSystemPower: power-off and reset are not supported on the Raspberry Pi yet')
+RPI_UNSUPPORTED = re.compile(r'ArchSystemPower: the Raspberry Pi cannot turn itself off without PSCI, '
+                             r'the cores halt and the power can be cut now')
+# The Raspberry Pi 4 power-off: boot partition 63 (0x555) in PM_RSTS.
+RPI_HALT_PARTITION = re.compile(r'ArchSystemPower: PM_RSTS is 0x([0-9a-f]+), the firmware halts after the watchdog reset')
 KERNEL_FAILED = re.compile(r'ScSystemPower: the platform could not do the (power-off|reboot): (\d+), halting')
 
 
@@ -100,7 +151,8 @@ def build_system_image(build, work, logs, output, arguments, manifest, mkcdk):
     model_source = ROOT / ('cmake/models/vali-arm64-gpt.yaml' if arch == 'aarch64' else 'cmake/models/vali-gpt.yaml')
     dll = sdtransfer_image.build_program(build, work, arguments, logs / 'program.log', PROGRAM)
     initrd = sdtransfer_image.build_initrd(build, work, dll, ramdisk_arch, logs / 'mkvafs.log', PROGRAM,
-                                           manifest=PROGRAM.directory / manifest)
+                                           manifest=PROGRAM.directory / manifest,
+                                           extra_files=[(build / SHUTDOWN_TOOL[0], SHUTDOWN_TOOL[1])])
     stage = work / 'stage'
     stage.mkdir()
     sdtransfer_image.stage_generic(build, stage, initrd)
@@ -117,7 +169,8 @@ def build_rpi_boot(build, work, logs, out, arguments, manifest):
     tree with the PL011 as serial0, so the kernel has a console."""
     dll = sdtransfer_image.build_program(build, work, arguments, logs / 'program.log', PROGRAM)
     initrd = sdtransfer_image.build_initrd(build, work, dll, 'arm64', logs / 'mkvafs.log', PROGRAM,
-                                           manifest=PROGRAM.directory / manifest)
+                                           manifest=PROGRAM.directory / manifest,
+                                           extra_files=[(build / SHUTDOWN_TOOL[0], SHUTDOWN_TOOL[1])])
     payload = out / 'boot-payload.bin'
     board = out / 'board.dtb'
     assets = build / 'boot-assets'
@@ -131,12 +184,16 @@ def build_rpi_boot(build, work, logs, out, arguments, manifest):
     return assets / 'kernel8.img', payload, board
 
 
-def rpi_qemu_command(executable, out, kernel, payload, board):
-    """QEMU raspi4b, as in docs/arm64-rpi-boot.md, without an SD card."""
-    return [str(executable), '-machine', 'raspi4b', '-accel', 'tcg', '-m', '2G', '-smp', '4',
-            '-kernel', str(kernel), '-initrd', str(payload), '-dtb', str(board),
-            '-display', 'none', '-monitor', 'none', '-net', 'none', '-no-reboot',
-            '-serial', f'file:{out.as_posix()}/serial.log']
+def rpi_qemu_command(executable, out, kernel, payload, board, mode):
+    """QEMU raspi4b, as in docs/arm64-rpi-boot.md, without an SD card. Only
+    the reboot modes let QEMU reset the guest."""
+    command = [str(executable), '-machine', 'raspi4b', '-accel', 'tcg', '-m', '2G', '-smp', '4',
+               '-kernel', str(kernel), '-initrd', str(payload), '-dtb', str(board),
+               '-display', 'none', '-monitor', 'none', '-net', 'none',
+               '-serial', f'file:{out.as_posix()}/serial.log']
+    if mode not in REBOOT_MODES:
+        command.append('-no-reboot')
+    return command
 
 
 def pattern(length, seed):
@@ -172,9 +229,9 @@ def check_shutdown_disk(image, partition_name, sector_size):
 
 def flush_after_last_write(trace_path):
     """Reads QEMU's trace line by line: the line of the last NVMe write
-    (opcode 0x1) and of the last Flush. Only two numbers are kept, whatever
-    the size of the trace."""
-    last_write = last_flush = None
+    (opcode 0x1), of the last Flush and of the last normal shutdown (CC.SHN
+    set). Only three numbers are kept, whatever the size of the trace."""
+    last_write = last_flush = shutdown = None
     write = re.compile(r'pci_nvme_io_cmd cid \d+ nsid 0x[0-9a-f]+ sqid \d+ opc 0x1\b')
     with trace_path.open(errors='replace') as trace:
         for number, line in enumerate(trace):
@@ -182,8 +239,11 @@ def flush_after_last_write(trace_path):
                 last_write = number
             elif 'pci_nvme_flush_ns' in line:
                 last_flush = number
-    return {'last_write_line': last_write, 'last_flush_line': last_flush,
-            'flush_after_last_write': last_write is not None and last_flush is not None and last_flush > last_write}
+            elif 'pci_nvme_mmio_shutdown_set' in line:
+                shutdown = number
+    return {'last_write_line': last_write, 'last_flush_line': last_flush, 'shutdown_line': shutdown,
+            'flush_after_last_write': last_write is not None and last_flush is not None and last_flush > last_write,
+            'shutdown_after_flush': last_flush is not None and shutdown is not None and shutdown > last_flush}
 
 
 def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None):
@@ -197,7 +257,7 @@ def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None):
                '-net', 'none', '-serial', f'file:{out.as_posix()}/serial.log',
                '-drive', f'if=pflash,format=raw,readonly=on,file={firmware.resolve()}',
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
-    if mode != 'reboot':
+    if mode not in REBOOT_MODES:
         command += ['-no-reboot']
     if arch == 'aarch64':
         command += ['-cpu', 'cortex-a57']
@@ -209,8 +269,38 @@ def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None):
                     '-drive', f'if=none,id=ns1,format=raw,file={data_disk.as_posix()}',
                     '-device', f'nvme-ns,drive=ns1,bus=nvme0,nsid=1,'
                     f'logical_block_size={NVME_SECTOR_SIZE},physical_block_size={NVME_SECTOR_SIZE}',
-                    '-trace', 'pci_nvme_io_cmd', '-trace', 'pci_nvme_flush_ns', '-D', f'{out.as_posix()}/trace.log']
+                    '-trace', 'pci_nvme_io_cmd', '-trace', 'pci_nvme_flush_ns',
+                    '-trace', 'pci_nvme_mmio_shutdown_set', '-D', f'{out.as_posix()}/trace.log']
     return command
+
+
+def stop(process):
+    """Ends QEMU if it still runs, and reaps it. QEMU gets SIGTERM and 10
+    seconds to exit, then SIGKILL. The process is not reaped before the kill,
+    so its ID can't have been reused by another process. SIGINT and SIGTERM
+    are held back until QEMU is reaped, so a second Ctrl-C can't cut this
+    short.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU. Later SIGTERMs are ignored, so
+    they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
 
 
 def watch(process, out, mode, timeout, rpi):
@@ -232,10 +322,10 @@ def watch(process, out, mode, timeout, rpi):
         if seen['failures']:
             break
         # A reset shows as powertest starting a second time.
-        if mode == 'reboot' and not rpi and seen['boots'] >= 2:
+        if mode in REBOOT_MODES and seen['boots'] >= 2:
             break
         # The Raspberry Pi halts. Give it a few seconds to show it stays so.
-        if rpi and mode in ('off', 'reboot') and KERNEL_FAILED.search(text):
+        if rpi and mode in ('off', 'shutdown') and (KERNEL_FAILED.search(text) or seen['boots'] >= 2):
             if 'halted_at' not in seen:
                 seen['halted_at'] = time.monotonic()
             elif time.monotonic() - seen['halted_at'] > 5:
@@ -248,12 +338,7 @@ def watch(process, out, mode, timeout, rpi):
     seen['seconds'] = round(time.monotonic() - started, 1)
     if process.poll() is None:
         seen['stopped_by_runner'] = True
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        stop(process)
     return seen, text
 
 
@@ -262,14 +347,85 @@ def first(pattern, text):
     return match.group(0) if match else None
 
 
+def driver_stops(text):
+    """The drivers deviced asked to stop, in the order of the log, each with
+    its outcome line."""
+    asked = [{'id': match.group(1), 'path': match.group(2)} for match in DRIVER_ASKED.finditer(text)]
+    outcomes = [{'id': match.group(1), 'path': match.group(2), 'outcome': match.group(3)}
+                for match in DRIVER_OUTCOME.finditer(text)]
+    return asked, outcomes
+
+
+def shutdown_checks(mode, text, checks, evidence):
+    """The checks of the powerd modes: the tool, powerd's steps, filed and
+    deviced, and the order the drivers stopped in."""
+    name = 'power-off' if mode == 'shutdown' else 'reboot'
+    tool = TOOL_STARTED.search(text)
+    request = POWERD_REQUEST.search(text)
+    filed_step = POWERD_FILED.search(text)
+    deviced_step = POWERD_DEVICED.search(text)
+    power_call = POWERD_POWER_CALL.search(text)
+    done = FILED_DONE.search(text)
+    deviced_done = DEVICED_DONE.search(text)
+    asked, outcomes = driver_stops(text)
+    evidence['tool_started'] = tool.group(0) if tool else None
+    evidence['powertest_failures'] = TOOL_FAILED.findall(text)
+    evidence['powerd_request'] = request.group(0) if request else None
+    evidence['powerd_filed'] = filed_step.group(0) if filed_step else None
+    evidence['powerd_deviced'] = deviced_step.group(0) if deviced_step else None
+    evidence['powerd_power_call'] = power_call.group(0) if power_call else None
+    evidence['powerd_refused'] = first(POWERD_REFUSED, text)
+    evidence['filed_done'] = done.group(0) if done else None
+    evidence['deviced_done'] = deviced_done.group(0) if deviced_done else None
+    evidence['driver_stops'] = outcomes
+    evidence['driver_stop_requests_received'] = text.count(DRIVER_STOP_RECEIVED)
+    checks['shutdown_tool_started'] = tool is not None and tool.group(1) == ('' if mode == 'shutdown' else '-r')
+    checks['powertest_had_no_failure'] = not evidence['powertest_failures']
+    checks['powerd_logged_request'] = request is not None and request.group(1) == name
+    # The steps must come in this order in the log: the request, filed,
+    # deviced, then the power call.
+    positions = [match.start() if match else -1 for match in (request, filed_step, deviced_step, power_call)]
+    checks['powerd_steps_in_order'] = -1 not in positions and positions == sorted(positions)
+    checks['powerd_filed_step_ok'] = filed_step is not None and filed_step.group(1) == 'unmounted every filesystem'
+    checks['powerd_deviced_step_ok'] = deviced_step is not None and deviced_step.group(1) == 'stopped every driver'
+    checks['powerd_power_call_kind'] = power_call is not None and power_call.group(1) == name
+    checks['powerd_not_refused'] = evidence['powerd_refused'] is None
+    checks['filed_unmounted_everything'] = done is not None and done.group(1) == '0'
+    checks['deviced_stopped_every_driver'] = deviced_done is not None and deviced_done.group(1) == '0'
+    checks['drivers_were_asked'] = len(asked) > 0
+    checks['every_asked_driver_stopped'] = ([entry['id'] for entry in asked] ==
+                                            [entry['id'] for entry in outcomes if entry['outcome'] == 'stopped'])
+    checks['every_driver_got_the_request'] = evidence['driver_stop_requests_received'] == len(asked)
+    controllers = [index for index, entry in enumerate(outcomes)
+                   if any(name in entry['path'] for name in CONTROLLER_DRIVERS)]
+    others = [index for index, entry in enumerate(outcomes) if index not in controllers]
+    checks['controllers_stopped_last'] = all(index > other for index in controllers for other in others)
+    # powerd makes the power call, not powertest.
+    checks['kernel_call_from_powerd'] = 'powerd.dll' in (evidence['kernel_request'] or '')
+
+
+def rpi_power_off_checks(seen, evidence, checks):
+    """The end of a power-off on the Raspberry Pi 4 build: boot partition 63
+    with the password in PM_RSTS, then the watchdog reset, which QEMU's model
+    turns into a guest shutdown. The halt of the firmware itself is only seen
+    on a board."""
+    partition = RPI_HALT_PARTITION.search(evidence['rpi_halt_partition'] or '')
+    value = int(partition.group(1), 16) if partition else 0
+    checks['pm_rsts_has_partition_63'] = partition is not None and (value & 0x555) == 0x555
+    checks['pm_rsts_has_password'] = partition is not None and (value >> 24) == 0x5a
+    checks['kernel_did_not_halt'] = evidence['kernel_failed'] is None
+    checks['qemu_exited_by_itself'] = seen['qemu_exited_by_itself'] and not seen['stopped_by_runner']
+    checks['qemu_exit_code_0'] = seen['qemu_exit_code'] == 0
+    checks['no_second_boot'] = seen['boots'] == 1
+
+
 def check(mode, seen, text, rpi):
     """The checks of the mode, each with the line that proves it."""
     calling = CALLING.findall(text)
     returned = RETURNED.search(text)
-    checks = {
-        'no_failures': not seen['failures'],
-        'powertest_called': bool(calling),
-    }
+    checks = {'no_failures': not seen['failures']}
+    if mode not in POWERD_MODES:
+        checks['powertest_called'] = bool(calling)
     evidence = {
         'calling': first(CALLING, text),
         'returned': returned.group(0) if returned else None,
@@ -279,27 +435,25 @@ def check(mode, seen, text, rpi):
         'capability_missing': first(CAPABILITY_MISSING, text),
         'still_running': STILL_RUNNING.findall(text),
         'rpi_unsupported': first(RPI_UNSUPPORTED, text),
+        'rpi_halt_partition': first(RPI_HALT_PARTITION, text),
         'kernel_failed': first(KERNEL_FAILED, text),
     }
-    if rpi and mode in ('off', 'reboot'):
-        name = 'power-off' if mode == 'off' else 'reboot'
-        failed = KERNEL_FAILED.search(text)
-        checks['kernel_logged_request'] = name in (evidence['kernel_request'] or '')
-        checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
-        checks['platform_reported_unsupported'] = evidence['rpi_unsupported'] is not None
-        checks['kernel_halted_with_OS_ENOTSUPPORTED'] = failed is not None and failed.group(2) == '8'
-        checks['call_did_not_return'] = returned is None
-        checks['qemu_did_not_exit'] = not seen['qemu_exited_by_itself']
-    elif mode == 'shutdown':
-        filed = FILED_SHUTDOWN.search(text)
-        done = FILED_DONE.search(text)
-        evidence['filed_shutdown'] = filed.group(0) if filed else None
-        evidence['filed_done'] = done.group(0) if done else None
-        checks['filed_shutdown_returned_OS_EOK'] = filed is not None and filed.group(2) == 'OS_EOK'
-        checks['filed_unmounted_everything'] = done is not None and done.group(1) == '0'
+    if rpi and mode == 'off':
         checks['kernel_logged_request'] = 'power-off' in (evidence['kernel_request'] or '')
+        checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
         checks['call_did_not_return'] = returned is None
-        checks['qemu_exited_by_itself'] = seen['qemu_exited_by_itself'] and not seen['stopped_by_runner']
+        rpi_power_off_checks(seen, evidence, checks)
+    elif mode in POWERD_MODES:
+        shutdown_checks(mode, text, checks, evidence)
+        name = 'power-off' if mode == 'shutdown' else 'reboot'
+        checks['kernel_logged_request'] = name in (evidence['kernel_request'] or '')
+        if rpi and mode == 'shutdown':
+            rpi_power_off_checks(seen, evidence, checks)
+        elif mode == 'shutdown':
+            checks['qemu_exited_by_itself'] = seen['qemu_exited_by_itself'] and not seen['stopped_by_runner']
+        else:
+            checks['second_boot'] = seen['boots'] >= 2
+            checks['qemu_did_not_exit'] = not seen['qemu_exited_by_itself']
     elif mode == 'off':
         checks['kernel_logged_request'] = 'power-off' in (evidence['kernel_request'] or '')
         checks['other_cores_halted_first'] = evidence['kernel_halting'] is not None
@@ -334,9 +488,11 @@ def main():
     parser.add_argument('--mkcdk', type=Path, help='mkcdk executable. Defaults to mkcdk from PATH')
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--keep-images', action='store_true', help='Keep the system image after the run')
-    parser.add_argument('--data', choices=('system', 'nvme'), default='system',
-                        help='The data disk of the shutdown mode: the system disk or an NVMe namespace')
+    parser.add_argument('--data', choices=('system', 'nvme', 'none'), default='system',
+                        help='The data disk of the shutdown mode: the system disk, an NVMe namespace, '
+                        'or none to write no files')
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
 
     build = args.build.resolve()
     cache = sdtransfer_image.read_cache(build)
@@ -345,6 +501,8 @@ def main():
         parser.error('--firmware and --firmware-vars are needed for a generic build')
     # Only the generic image is built with mkcdk.
     mkcdk = None if rpi else sdhci_card.find_mkcdk(args.mkcdk)
+    if rpi and args.mode == 'shutdown' and args.data != 'none':
+        parser.error('a Raspberry Pi build has no disk on QEMU, use --data none')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     logs = out / 'logs'
@@ -352,7 +510,8 @@ def main():
     kind, manifest = MODES[args.mode]
     arguments = f'{kind} {DELAY_SECONDS}'
     nvme = args.mode == 'shutdown' and args.data == 'nvme'
-    if args.mode == 'shutdown':
+    files = args.mode == 'shutdown' and args.data != 'none'
+    if files:
         arguments += ' ' + (f'/storage/{NVME_SERIAL}-n1/{NVME_LABEL}' if nvme else '/data')
 
     system = out / 'system.img'
@@ -371,7 +530,7 @@ def main():
     version = subprocess.run([str(executable), '--version'], check=True, capture_output=True, text=True).stdout
     (out / 'qemu-version.txt').write_text(version)
     if rpi:
-        command = rpi_qemu_command(executable, out, kernel, payload, board)
+        command = rpi_qemu_command(executable, out, kernel, payload, board, args.mode)
     else:
         shutil.copyfile(args.firmware_vars, out / 'vars.fd')
         command = qemu_command(executable, arch, out, system, args.firmware, args.mode, data_disk)
@@ -382,10 +541,15 @@ def main():
         # host's default /var/tmp is not.
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=out,
                                    env={**os.environ, 'TMPDIR': str(out)})
-        seen, text = watch(process, out, args.mode, args.timeout, rpi)
+        # watch stops QEMU at its normal end and at its timeout. The finally
+        # block also ends it on an exception in watch, Ctrl-C or SIGTERM.
+        try:
+            seen, text = watch(process, out, args.mode, args.timeout, rpi)
+        finally:
+            stop(process)
 
     checks, evidence = check(args.mode, seen, text, rpi)
-    if args.mode == 'shutdown':
+    if files:
         disk = (check_shutdown_disk(data_disk, None, NVME_SECTOR_SIZE) if nvme
                 else check_shutdown_disk(system, 'vali-data', sdhci_card.SECTOR_SIZE))
         evidence['disk'] = disk
@@ -394,6 +558,7 @@ def main():
         if nvme:
             evidence['trace'] = flush_after_last_write(out / 'trace.log')
             checks['flush_after_last_write'] = evidence['trace']['flush_after_last_write']
+            checks['nvme_shutdown_after_flush'] = evidence['trace']['shutdown_after_flush']
     result = {'arch': arch, 'platform': cache['VALI_PLATFORM'], 'mode': args.mode, 'program_arguments': arguments,
               'manifest': manifest, 'mkcdk': mkcdk, 'mkcdk_version': sdhci_card.mkcdk_version(mkcdk) if mkcdk else None,
               'seen': seen, 'evidence': evidence, 'checks': checks, 'pass': all(checks.values())}

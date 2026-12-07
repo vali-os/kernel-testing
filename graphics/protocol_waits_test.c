@@ -1,6 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 /**
- * wait_completion and wait_buffer through the generated codecs and a real
+ * wait_completion, wait_buffer and wait_jobs through the generated codecs and a real
  * socket connection. The test process is the server and both clients. It
  * drives the server's executor itself, so it can check that a late reply has
  * not arrived yet, and then that it reaches the right client and request.
@@ -252,6 +252,31 @@ __ExpectBufferWait(
 
     assert(gracht_client_await(peer->Client, call, GRACHT_AWAIT_ALL) == 0);
     assert(ctt_graphics_wait_buffer_result(peer->Client, call, &status) == 0);
+    assert(status == expectedStatus);
+}
+
+static void
+__SendJobsWait(
+    _InOut_ struct __Peer*                 peer,
+    _In_    uint64_t                       requestId,
+    _In_    uint64_t                       deadline,
+    _Out_   struct gracht_message_context* call)
+{
+    memset(call, 0, sizeof(*call));
+    assert(ctt_graphics_wait_jobs(peer->Client, call, &peer->Session, requestId, deadline) == 0);
+    __Receive(peer);
+}
+
+static void
+__ExpectJobsWait(
+    _InOut_ struct __Peer*                 peer,
+    _InOut_ struct gracht_message_context* call,
+    _In_    oserr_t                        expectedStatus)
+{
+    oserr_t status = OS_EUNKNOWN;
+
+    assert(gracht_client_await(peer->Client, call, GRACHT_AWAIT_ALL) == 0);
+    assert(ctt_graphics_wait_jobs_result(peer->Client, call, &status) == 0);
     assert(status == expectedStatus);
 }
 
@@ -528,13 +553,60 @@ __MalformedRequests(
     __ReleaseCompletion(peer, &job);
 }
 
+/**
+ * wait_jobs: answers known at once, the request ID rules, a late reply when
+ * the covered job ends while a later job of the same context still waits,
+ * and a request that fails authentication.
+ */
+static void
+__JobsWaits(
+    _InOut_ struct __Peer*          peer,
+    _In_    struct GraphicsService* service)
+{
+    struct gracht_message_context call;
+    struct gracht_message_context lateCall;
+    struct ctt_graphicsobjectref  first;
+    struct ctt_graphicsobjectref  second;
+
+    first = __Fill(peer, 2, &peer->Buffer, 3);
+    second = __Fill(peer, 3, &peer->Buffer, 50);
+    __SendJobsWait(peer, 1, GRAPHICS_WAIT_NO_DEADLINE, &call);
+    __ExpectJobsWait(peer, &call, OS_EOK);
+    __SendJobsWait(peer, 2, 0, &call);
+    __ExpectJobsWait(peer, &call, OS_ETIMEOUT);
+    __SendJobsWait(peer, 0, GRAPHICS_WAIT_NO_DEADLINE, &call);
+    __ExpectJobsWait(peer, &call, OS_EINVALPARAMS);
+    __SendJobsWait(peer, 4, GRAPHICS_WAIT_NO_DEADLINE, &call);
+    __ExpectJobsWait(peer, &call, OS_EINVALPARAMS);
+    g_refuseCallers = true;
+    __SendJobsWait(peer, 2, GRAPHICS_WAIT_NO_DEADLINE, &call);
+    __ExpectJobsWait(peer, &call, OS_EPERMISSIONS);
+    g_refuseCallers = false;
+    __ExpectKept(service, 0);
+
+    __SendJobsWait(peer, 2, GRAPHICS_WAIT_NO_DEADLINE, &lateCall);
+    __ExpectKept(service, 1);
+    __StillWaiting(peer, &lateCall);
+    assert(GraphicsTestProtocolAdvance(5) == OS_EOK);
+    __ExpectJobsWait(peer, &lateCall, OS_EOK);
+    // The later job of the same context is still pending.
+    __SendJobsWait(peer, 3, 0, &call);
+    __ExpectJobsWait(peer, &call, OS_ETIMEOUT);
+    __ExpectKept(service, 0);
+    assert(GraphicsTestProtocolAdvance(60) == OS_EOK);
+    __SendJobsWait(peer, 3, 0, &call);
+    __ExpectJobsWait(peer, &call, OS_EOK);
+    __ReleaseCompletion(peer, &first);
+    __ReleaseCompletion(peer, &second);
+}
+
 static void
 __DisconnectWithWaits(
     _InOut_ struct __Peer*          leaving,
     _InOut_ struct __Peer*          staying,
     _In_    struct GraphicsService* service)
 {
-    struct gracht_message_context leavingCalls[2];
+    struct gracht_message_context leavingCalls[3];
     struct gracht_message_context stayingCall;
     struct ctt_graphicsobjectref  leavingJob;
     struct ctt_graphicsobjectref  stayingJob;
@@ -543,8 +615,9 @@ __DisconnectWithWaits(
     stayingJob = __Fill(staying, 15, &staying->Buffer, 5);
     __SendWait(leaving, &leavingJob, GRAPHICS_WAIT_NO_DEADLINE, &leavingCalls[0]);
     __SendBufferWait(leaving, &leaving->Buffer, GRAPHICS_WAIT_NO_DEADLINE, &leavingCalls[1]);
+    __SendJobsWait(leaving, 9, GRAPHICS_WAIT_NO_DEADLINE, &leavingCalls[2]);
     __SendWait(staying, &stayingJob, GRAPHICS_WAIT_NO_DEADLINE, &stayingCall);
-    __ExpectKept(service, 3);
+    __ExpectKept(service, 4);
 
     // The kept requests and the wait entries of the client that left are
     // freed without a reply. The other client's wait is not touched.
@@ -562,12 +635,14 @@ __CloseEndsWaits(
     _In_    struct GraphicsService* service)
 {
     struct gracht_message_context waitCall;
+    struct gracht_message_context jobsCall;
     struct gracht_message_context call = { 0 };
     struct ctt_graphicsobjectref  job;
     oserr_t                       status;
 
     job = __Fill(peer, 16, &peer->Buffer, 50);
     __SendWait(peer, &job, GRAPHICS_WAIT_NO_DEADLINE, &waitCall);
+    __SendJobsWait(peer, 16, GRAPHICS_WAIT_NO_DEADLINE, &jobsCall);
 
     // Close waits for the job to drain, but ends the wait at once.
     assert(ctt_graphics_close(peer->Client, &call, &peer->Session) == 0);
@@ -575,6 +650,7 @@ __CloseEndsWaits(
     assert(ctt_graphics_close_result(peer->Client, &call, &status) == 0);
     assert(status == OS_EBUSY);
     __ExpectWait(peer, &waitCall, OS_ENOENT, OS_EOK);
+    __ExpectJobsWait(peer, &jobsCall, OS_ENOENT);
     __ExpectKept(service, 0);
     __Settle(60);
 }
@@ -654,6 +730,7 @@ main(void)
     struct __Peer                 first;
     struct __Peer                 second;
     struct gracht_message_context waitCall;
+    struct gracht_message_context jobsCall;
     struct gracht_message_context stoppingCall;
     struct ctt_graphicsobjectref  job;
     gracht_server_t*              server;
@@ -678,17 +755,20 @@ main(void)
     __MalformedRequests(&first, service);
     __UnauthenticatedWaits(&first, service);
     __KeepRefusesHeldPlace(&first, service);
+    __JobsWaits(&second, service);
     __DisconnectWithWaits(&second, &first, service);
     __CloseEndsWaits(&first, service);
 
-    // Detach answers a pending wait with ECANCELLED while the job goes on.
+    // Detach answers pending waits with ECANCELLED while the job goes on.
     __Open(&first);
     job = __Fill(&first, 1, &first.Buffer, 50);
     __SendWait(&first, &job, GRAPHICS_WAIT_NO_DEADLINE, &waitCall);
-    __ExpectKept(service, 1);
+    __SendJobsWait(&first, 1, GRAPHICS_WAIT_NO_DEADLINE, &jobsCall);
+    __ExpectKept(service, 2);
     GraphicsTestProtocolDetach(server);
     assert(GraphicsProtocolDetach(server) == OS_EOK);
     __ExpectWait(&first, &waitCall, OS_ECANCELLED, OS_EOK);
+    __ExpectJobsWait(&first, &jobsCall, OS_ECANCELLED);
     assert(GraphicsWaitRepliesHeld() == 0 && GraphicsTestUsedWaits(service) == 0);
     assert(backend.Execution.LiveJobs == 1);
 
@@ -702,6 +782,8 @@ main(void)
     __ExpectWait(&first, &stoppingCall, OS_ECANCELLED, OS_EOK);
     __SendBufferWait(&first, &first.Buffer, GRAPHICS_WAIT_NO_DEADLINE, &stoppingCall);
     __ExpectBufferWait(&first, &stoppingCall, OS_ECANCELLED);
+    __SendJobsWait(&first, 1, GRAPHICS_WAIT_NO_DEADLINE, &stoppingCall);
+    __ExpectJobsWait(&first, &stoppingCall, OS_ECANCELLED);
     __ExpectKept(service, 0);
     GraphicsTestProtocolDetach(server);
     assert(GraphicsProtocolDetach(server) == OS_EOK);

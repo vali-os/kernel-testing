@@ -16,6 +16,8 @@ __ReleaseAfterAcceptance(void)
     struct GraphicsObjectRef target;
     struct GraphicsObjectRef mapping;
     struct GraphicsObjectRef completion;
+    struct GraphicsObjectRef retry;
+    uint32_t creates;
 
     assert(GraphicsTestCreate(&backend, 91, &service) == OS_EOK);
     GraphicsTestOpenClient(service, 1, &client);
@@ -36,11 +38,22 @@ __ReleaseAfterAcceptance(void)
     assert(backend.Memory.LiveBuffers == 2 && backend.Gpu.LiveMappings == 1);
     assert(backend.Gpu.UnbindCalls == 0 && backend.Execution.LiveJobs == 1);
 
+    // The job keeps the released source's storage. A retry of its creation ID
+    // is refused like any released ID and creates nothing. A retry with
+    // another size is a changed retry, which is checked first.
+    creates = backend.Memory.CreateCalls;
+    assert(GraphicsBufferCreate(service, &client.Caller, &client.Session, 1, 64, &retry) == OS_ENOENT);
+    assert(GraphicsBufferCreate(service, &client.Caller, &client.Session, 1, 128, &retry) == OS_EPROTOCOL);
+    assert(backend.Memory.CreateCalls == creates);
+
     assert(GraphicsTestAdvance(&backend, service, 6) == OS_EOK);
     assert(backend.Execution.CompletedJobs == 1 && backend.Execution.LiveJobs == 0);
     assert(backend.Gpu.UnbindCalls == 1 && backend.Gpu.LiveMappings == 0);
     assert(backend.Memory.LiveBuffers == 1);
     GraphicsTestExpectBytes(service, &client, &target, 64, 0x31);
+    // The storage is gone now, and the ID stays used.
+    assert(GraphicsBufferCreate(service, &client.Caller, &client.Session, 1, 64, &retry) == OS_ENOENT);
+    assert(backend.Memory.CreateCalls == creates);
     GraphicsTestDestroy(service, &backend);
 }
 
@@ -444,6 +457,62 @@ __FinishRetryDropsUsesOnce(void)
     GraphicsTestDestroy(service, &backend);
 }
 
+/**
+ * GraphicsJobStartAccepted, called directly (private), only tries to start a
+ * Waiting job. A job that runs is not started a second time, and a job that a
+ * rejected start moved to Finishing stays there until progress finishes it.
+ */
+static void
+__StartAcceptedOnlyTriesWaitingJobs(void)
+{
+    struct GraphicsTestBackend  backend = { 0 };
+    struct GraphicsService*     service;
+    struct GraphicsTestClient   client;
+    struct GraphicsTestJob      job;
+    struct GraphicsObjectRef    buffers[4];
+    struct GraphicsObjectRef    started;
+    struct GraphicsObjectRef    rejected;
+    struct GraphicsSessionSlot* session;
+    struct GraphicsJobSlot*     running;
+    struct GraphicsJobSlot*     finishing;
+
+    assert(GraphicsTestCreate(&backend, 102, &service) == OS_EOK);
+    GraphicsTestOpenClient(service, 1, &client);
+    assert(GraphicsFindSession(service, &client.Caller, &client.Session, &session) == OS_EOK);
+    buffers[0] = GraphicsTestCreateBuffer(service, &client, 1, 64, 0xb1);
+    buffers[1] = GraphicsTestCreateBuffer(service, &client, 2, 64, 0xb2);
+    buffers[2] = GraphicsTestCreateBuffer(service, &client, 3, 64, 0xb3);
+    buffers[3] = GraphicsTestCreateBuffer(service, &client, 4, 64, 0xb4);
+
+    GraphicsTestJobInit(&job, 1, &client.Contexts[0]);
+    GraphicsTestJobAccess(&job, &buffers[0], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[1], GraphicsAccessOverwrite);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 4, &started) == OS_EOK);
+    running = __JobInState(service, &client, GraphicsJobRunning);
+    assert(running != NULL && backend.Execution.StartCalls == 1);
+    assert(GraphicsJobStartAccepted(service, session, running) == OS_EOK);
+    assert(running->State == GraphicsJobRunning && backend.Execution.StartCalls == 1);
+
+    // In another context and on other buffers, so nothing blocks it.
+    backend.Execution.FailStart = true;
+    GraphicsTestJobInit(&job, 2, &client.Contexts[1]);
+    GraphicsTestJobAccess(&job, &buffers[2], GraphicsAccessRead);
+    GraphicsTestJobAccess(&job, &buffers[3], GraphicsAccessOverwrite);
+    assert(GraphicsTestSubmitJob(service, &client, &job, 64, 0, &rejected) == OS_EOK);
+    backend.Execution.FailStart = false;
+    finishing = __JobInState(service, &client, GraphicsJobFinishing);
+    assert(finishing != NULL && backend.Execution.StartCalls == 2);
+    assert(GraphicsJobStartAccepted(service, session, finishing) == OS_EOK);
+    assert(finishing->State == GraphicsJobFinishing && backend.Execution.StartCalls == 2);
+    GraphicsTestExpectCompletion(service, &client, &rejected, OS_EINPROGRESS, OS_EOK);
+
+    assert(GraphicsTestAdvance(&backend, service, 4) == OS_EOK);
+    GraphicsTestExpectCompletion(service, &client, &rejected, OS_EOK, OS_EDEVFAULT);
+    GraphicsTestExpectCompletion(service, &client, &started, OS_EOK, OS_EOK);
+    assert(backend.Execution.StartCalls == 2);
+    GraphicsTestDestroy(service, &backend);
+}
+
 int
 main(void)
 {
@@ -455,6 +524,8 @@ main(void)
     __PoolHoldsWaitingJobs();
     __PoolHoldsEndedDependencies();
     __FinishRetryDropsUsesOnce();
-    puts("graphics job lifetimes: releases, unbind, close, disconnect, CPU access and fence capacity passed");
+    __StartAcceptedOnlyTriesWaitingJobs();
+    puts("graphics job lifetimes: releases, unbind, close, disconnect, CPU access, fence capacity and the "
+        "start of accepted jobs passed");
     return 0;
 }

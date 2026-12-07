@@ -93,7 +93,7 @@ __SameToken(
 
 /**
  * Run a copy job of TEST_BUFFER_SIZE bytes and wait for it to finish. The
- * first progress call starts the job, and the second one runs it.
+ * submit starts the job, and the first progress call runs it.
  */
 static void
 __Copy(
@@ -111,7 +111,7 @@ __Copy(
     GraphicsTestJobAccess(&job, source, GraphicsAccessRead);
     GraphicsTestJobAccess(&job, destination, GraphicsAccessWrite);
     assert(GraphicsTestSubmitJob(service, client, &job, TEST_BUFFER_SIZE, 0, &completion) == OS_EOK);
-    assert(GraphicsTestAdvance(backend, service, 2) == OS_EOK);
+    assert(GraphicsTestAdvance(backend, service, 1) == OS_EOK);
     GraphicsTestExpectCompletion(service, client, &completion, OS_EOK, OS_EOK);
 }
 
@@ -310,10 +310,12 @@ __ReferenceChecks(void)
     assert(GraphicsServiceDisconnect(service, client.Caller.Endpoint) == OS_EBUSY);
     assert(__Export(service, &client, &buffer, GraphicsClientViewRead, &info) == OS_EBUSY);
     assert(g_graphicsShmHost.ExportCalls == 0);
-    // The first progress call starts the job, the second finishes it and the
-    // session close with it.
-    backend.Execution.Hang = false;
+    // The submit started the job. While it hangs, progress keeps the session
+    // closing. The first progress call after the hang ends finishes the job
+    // and the session close with it.
+    assert(backend.Execution.StartCalls == 1);
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EBUSY);
+    backend.Execution.Hang = false;
     assert(GraphicsTestAdvance(&backend, service, 1) == OS_EOK);
     __Destroy(service, &backend);
 }

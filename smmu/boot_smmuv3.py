@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 
-QEMU_VERSION = '11.1.3'
+QEMU_VERSION = '11.1.4'
 MACHINE = 'virt-11.1,gic-version=3'
 DEADLINE_SECONDS = 180
 CASES = ('positive', 'unmapped', 'write-denied', 'unknown-stream', 'other-domain', 'after-unmap',

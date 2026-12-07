@@ -338,9 +338,10 @@ IPCContextSend(OSHandle_t* handle, IPCAddress_t* address, const void* data, unsi
 
 oserr_t
 IPCContextRecv(OSHandle_t* handle, void* buffer, unsigned int length, int flags,
-               OSAsyncContext_t* asyncContext, IPCMessageContext_t* context, size_t* count)
+               OSTimestamp_t* deadline, OSAsyncContext_t* asyncContext,
+               IPCMessageContext_t* context, size_t* count)
 {
-    (void)handle; (void)buffer; (void)length; (void)flags; (void)asyncContext;
+    (void)handle; (void)buffer; (void)length; (void)flags; (void)deadline; (void)asyncContext;
     (void)context; (void)count;
     __UNREACHED("iprecv");
 }
@@ -447,7 +448,7 @@ __CheckCalls(int iod, int expectedErrno)
     EXPECT_FAIL(recvfrom(iod, buffer, sizeof(buffer), 0, (struct sockaddr*)&address, &length));
     EXPECT_FAIL(recvmsg(iod, &message, 0));
     EXPECT_FAIL(ipsend(iod, &target, buffer, sizeof(buffer), NULL));
-    EXPECT_FAIL(iprecv(iod, buffer, sizeof(buffer), 0, &context));
+    EXPECT_FAIL(iprecv(iod, buffer, sizeof(buffer), 0, NULL, &context));
 #undef EXPECT_FAIL
 }
 

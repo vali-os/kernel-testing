@@ -5,9 +5,9 @@
 // <arch/utils.h>, kernel/components/cpu_private.h and
 // kernel/arch/aarch64/common/private.h.
 // Including this file compiles the production ITS code (its.c,
-// its-commands.c), the platform hook that calls it (platform.c), the LPI
-// tables it depends on (gicv3-lpi.c) and the time limit of its polls
-// (gic-wait.c) against the model.
+// its-commands.c, its-device.c), the platform hook that calls it
+// (platform.c), the LPI tables it depends on (gicv3-lpi.c) and the time
+// limit of its polls (gic-wait.c) against the model.
 //
 // The model replaces the accessors of its-registers.h and keeps the
 // definitions. It decodes everything with its own register constants below,
@@ -28,10 +28,20 @@
 // any other bits through a mask), GITS_CBASER bits fixed, Enabled left on by
 // firmware, Enabled refused, Quiescent never reported, any PIDR2 and TYPER.
 // Global faults: the Nth device pool allocation fails, kmalloc fails, a
-// mapping is refused, the counter has no frequency.
+// mapping is refused, the counter has no frequency, the registration of a
+// message controller fails.
+//
+// The interrupt core is replaced by a small registry of message
+// controllers (CreateInterruptMessageController). The ITS device mutex is
+// replaced by a flag that must not be set twice. A test sets
+// g_interruptsOff around a backend call that runs with interrupts off, and
+// then the mutex, the heap and the pool must not be used.
 
 #define __VALI_ARM64_GICV3_REGISTERS_H__
 #define __VALI_ARM64_ITS_ACCESSORS_H__
+
+#include <component/ic.h>
+#include <mutex.h>
 
 // ITS registers (Linux arm-gic-v3.h).
 #define MODEL_GITS_CTLR           0x0000U
@@ -160,13 +170,18 @@ struct ModelIts {
     uint64_t               CollectionTarget[4];
     struct ModelDevice     Devices[8];
     unsigned int           DeviceCount;
-    struct ModelEvent      Events[16];
+    struct ModelEvent      Events[32];
     unsigned int           EventCount;
-    uint32_t               Raised[16];
+    uint32_t               Raised[32];
     unsigned int           RaisedCount;
 };
 
 static struct ModelIts g_its[MODEL_ITS_UNITS];
+
+// Called for every command the model runs, before it runs it, when set. A
+// test uses it to look at the kernel's own records while the ITS runs a
+// command. It runs with the unit's spinlock held.
+static void (*g_commandHook)(int unit, unsigned int number, const uint64_t* words);
 
 // The ordered list of register writes, barriers and commands of all units.
 enum ModelEventKind {
@@ -215,6 +230,23 @@ static uint64_t g_counterFrequency;
 // thread. Allocation and logging must not happen while one is held.
 static int g_lockDepth;
 
+// The ITS device mutex is held (1) or not (0). g_interruptsOff is set by a
+// test while a backend call runs that the interrupt core makes with
+// interrupts off. g_mutexLocks counts every MutexLock.
+static int          g_mutexHeld;
+static int          g_interruptsOff;
+static unsigned int g_mutexLocks;
+
+// The registered message controllers, as the interrupt core keeps them. A
+// registration fails with g_registerStatus when that is not OS_EOK.
+#define MODEL_CONTROLLERS 8
+static struct {
+    InterruptMessageControllerIdentity_t Identity;
+    struct InterruptMessageBackend       Backend;
+} g_controllers[MODEL_CONTROLLERS];
+static unsigned int g_controllerCount;
+static oserr_t      g_registerStatus;
+
 // The fake device pool. Each allocation gets a 256 KiB slot that is 128 KiB
 // aligned. A request for less than 64 KiB alignment is placed at that
 // alignment into the slot, so its address is aligned to exactly what was
@@ -242,8 +274,10 @@ static struct {
 } g_cacheCalls[256];
 static unsigned int g_cacheCallCount;
 
-// kmalloc fails while g_denyHeap is set.
-static int g_denyHeap;
+// kmalloc fails while g_denyHeap is set. g_heapLive counts the blocks that
+// kmalloc handed out and kfree has not taken back.
+static int          g_denyHeap;
+static unsigned int g_heapLive;
 
 // Log lines, formatted, with their level.
 #define MODEL_LOG_LINES 64
@@ -309,14 +343,26 @@ void*
 kmalloc(
     _In_ size_t size)
 {
-    assert(g_lockDepth == 0);
-    return g_denyHeap ? NULL : malloc(size);
+    void* object;
+
+    assert(g_lockDepth == 0 && !g_interruptsOff);
+    if (g_denyHeap) {
+        return NULL;
+    }
+    object = malloc(size);
+    assert(object != NULL);
+    g_heapLive++;
+    return object;
 }
 
 void
 kfree(
     _In_ void* object)
 {
+    if (object != NULL) {
+        assert(g_heapLive > 0);
+        g_heapLive--;
+    }
     free(object);
 }
 
@@ -363,6 +409,63 @@ SpinlockReleaseIrq(
     g_lockDepth--;
 }
 
+// OS_MUTEX_INIT names the default compare of libds lists. The model's
+// mutex never uses its list.
+int
+list_cmp_default(
+    _In_ void* first,
+    _In_ void* second)
+{
+    return first == second ? 0 : 1;
+}
+
+void
+MutexLock(
+    _In_ Mutex_t* mutex)
+{
+    (void)mutex;
+    assert(g_lockDepth == 0 && !g_interruptsOff && !g_mutexHeld);
+    g_mutexHeld = 1;
+    g_mutexLocks++;
+}
+
+void
+MutexUnlock(
+    _In_ Mutex_t* mutex)
+{
+    (void)mutex;
+    assert(g_mutexHeld && g_lockDepth == 0);
+    g_mutexHeld = 0;
+}
+
+// The registry of the interrupt core: a duplicate identity is refused with
+// OS_EEXISTS, as kernel/components/ic.c does. IDs start at 1.
+oserr_t
+CreateInterruptMessageController(
+    _In_  const InterruptMessageControllerIdentity_t* identity,
+    _In_  const struct InterruptMessageBackend*       backend,
+    _Out_ uuid_t*                                     idOut)
+{
+    unsigned int i;
+
+    assert(g_lockDepth == 0 && !g_interruptsOff);
+    assert(backend->Operations.Capacity && backend->Operations.AllocateOrdinal &&
+        backend->Operations.SetEnabled && backend->Operations.Release && backend->Context);
+    if (g_registerStatus != OS_EOK) {
+        return g_registerStatus;
+    }
+    for (i = 0; i < g_controllerCount; i++) {
+        if (!memcmp(&g_controllers[i].Identity, identity, sizeof(*identity))) {
+            return OS_EEXISTS;
+        }
+    }
+    assert(g_controllerCount < MODEL_CONTROLLERS);
+    g_controllers[g_controllerCount].Identity = *identity;
+    g_controllers[g_controllerCount].Backend = *backend;
+    *idOut = ++g_controllerCount;
+    return OS_EOK;
+}
+
 oserr_t
 SystemMemoryAllocateDevice(
     _In_    SystemMemory_t*                systemMemory,
@@ -374,7 +477,7 @@ SystemMemoryAllocateDevice(
     unsigned int slot;
     size_t       offset = 0;
 
-    assert(g_lockDepth == 0);
+    assert(g_lockDepth == 0 && !g_interruptsOff);
     assert(systemMemory == &g_machine.PhysicalMemory);
     assert(length && !boundary && alignment <= 0x10000);
     assert(allocation->Owner == NULL);
@@ -596,6 +699,9 @@ __ModelRunCommand(
     struct ModelDevice* device;
 
     __Record(ModelCommandRun, unit, number, words[2]);
+    if (g_commandHook) {
+        g_commandHook(unit, number, words);
+    }
     if (words[3] != 0 || (words[0] & 0xffffff00ULL) != 0) {
         return 0;
     }
@@ -638,7 +744,7 @@ __ModelRunCommand(
             device = __ModelFindDevice(its, deviceId);
             if (!device || (words[2] & ~0xffffULL) || collection >= 4 || !its->CollectionValid[collection] ||
                 lpi < 8192 || (device->EventBits < 32 && eventId >= (1U << device->EventBits)) ||
-                __ModelFindEvent(its, deviceId, eventId) || its->EventCount == 16) {
+                __ModelFindEvent(its, deviceId, eventId) || its->EventCount == 32) {
                 return 0;
             }
             its->Events[its->EventCount++] = (struct ModelEvent) { deviceId, eventId, lpi, collection };
@@ -656,7 +762,7 @@ __ModelRunCommand(
             } else if (number == MODEL_CMD_DISCARD) {
                 *event = its->Events[--its->EventCount];
             } else {
-                assert(its->RaisedCount < 16);
+                assert(its->RaisedCount < 32);
                 its->Raised[its->RaisedCount++] = event->Lpi;
             }
             return 1;
@@ -859,6 +965,7 @@ __ReadSystem(
 #include "../../kernel/arch/aarch64/common/gicv3-lpi.c"
 #include "../../kernel/arch/aarch64/common/its.c"
 #include "../../kernel/arch/aarch64/common/its-commands.c"
+#include "../../kernel/arch/aarch64/common/its-device.c"
 #include "../../kernel/arch/aarch64/common/platform.c"
 
 // The MADT descriptions of the units.
@@ -915,7 +1022,16 @@ __ModelReset(void)
         g_descriptions[i].Length = MODEL_ITS_SIZE;
     }
 
-    // The ITS records live until shutdown in the kernel, so free them here.
+    // The ITS records and the device records live until shutdown in the
+    // kernel, so free them here.
+    for (i = 0; i < (int)g_itsUnitCount; i++) {
+        while (g_itsUnits[i].Devices) {
+            struct Arm64ItsDevice* device = g_itsUnits[i].Devices;
+
+            g_itsUnits[i].Devices = device->Link;
+            free(device);
+        }
+    }
     free(g_itsUnits);
     g_itsUnits = NULL;
     g_itsUnitCount = 0;
@@ -944,8 +1060,16 @@ __ModelReset(void)
     g_poolFailAt = g_poolAllocationCount = g_poolReleaseCount = 0;
     g_cacheCallCount = 0;
     g_denyHeap = 0;
+    g_heapLive = 0;
     g_logCount = 0;
     g_recordCount = 0;
+    g_mutexHeld = 0;
+    g_interruptsOff = 0;
+    g_mutexLocks = 0;
+    memset(g_controllers, 0, sizeof(g_controllers));
+    g_controllerCount = 0;
+    g_registerStatus = OS_EOK;
+    g_commandHook = NULL;
 }
 
 // Give the boot CPU's redistributor its GICR_TYPER: the processor number in

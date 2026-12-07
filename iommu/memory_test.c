@@ -14,12 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * ARM SMMU Control Memory Tests
- * Checks arena lifetime and descriptor fields with the real kernel allocators.
+ * IOMMU Table Memory Tests
+ * Checks arena lifetime, block bookkeeping and the size limits with the real
+ * kernel allocators.
  */
 
-#include "../../kernel/arch/aarch64/smmu/memory.h"
-#include "../../kernel/arch/aarch64/smmu/stage2.h"
+#include "../../kernel/memory/dma/iommu/memory.h"
 #include <assert.h>
 #include <log.h>
 #include <machine.h>
@@ -30,8 +30,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define __PAGE 4096U
-#define __POOL (4U * 1024U * 1024U)
+#define __PAGE  4096U
+#define __POOL  (4U * 1024U * 1024U)
+
+// A 2 MiB arena of 512 pages. Two of them fit in __POOL.
+#define __ARENA (2U * 1024U * 1024U)
 
 struct __Mapping {
     paddr_t Physical;
@@ -186,50 +189,50 @@ __CheckZero(const void* data, size_t length)
 }
 
 static void
-__RejectBlock(ArmSMMUMemory_t* memory, ArmSMMUMemoryBlock_t block)
+__RejectBlock(DMAIOMMUMemory_t* memory, DMAIOMMUMemoryBlock_t block)
 {
-    ArmSMMUMemoryBlock_t saved = block;
+    DMAIOMMUMemoryBlock_t saved = block;
     size_t freePages = MemoryStackFreeBlockCount(&memory->FreePages);
     size_t count = memory->BlockCount;
 
-    assert(ArmSMMUMemoryFree(memory, &block) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryFree(memory, &block) == OS_EINVALPARAMS);
     assert(memcmp(&saved, &block, sizeof(block)) == 0);
     assert(MemoryStackFreeBlockCount(&memory->FreePages) == freePages && memory->BlockCount == count);
-    assert(memory->State == ArmSMMUMemoryReady);
+    assert(memory->State == DMAIOMMUMemoryReady);
 }
 
 static void
 __TestBlocks(bool cached)
 {
-    ArmSMMUMemory_t memory = {0};
-    ArmSMMUMemory_t other = {0};
-    ArmSMMUMemoryBlock_t first;
-    ArmSMMUMemoryBlock_t second;
-    ArmSMMUMemoryBlock_t foreign;
-    ArmSMMUMemoryBlock_t invalid;
+    DMAIOMMUMemory_t memory = {0};
+    DMAIOMMUMemory_t other = {0};
+    DMAIOMMUMemoryBlock_t first;
+    DMAIOMMUMemoryBlock_t second;
+    DMAIOMMUMemoryBlock_t foreign;
+    DMAIOMMUMemoryBlock_t invalid;
     paddr_t reused;
 
     __Begin(0x80001000, __POOL, cached);
-    assert(ArmSMMUMemoryInitialize(&memory, ARM_SMMU_MEMORY_MAX_SIZE, UINT64_MAX) == OS_EOK);
-    assert(memory.State == ArmSMMUMemoryReady && memory.PageCount == 512);
+    assert(DMAIOMMUMemoryInitialize(&memory, __ARENA, UINT64_MAX) == OS_EOK);
+    assert(memory.State == DMAIOMMUMemoryReady && memory.PageCount == 512);
     assert(memory.FreePages.data_size == MemoryStackCalculateSize(512));
     __CheckZero((void*)memory.Mapping, memory.Allocation.Length);
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EBUSY);
-    assert(ArmSMMUMemoryInitialize(&other, __PAGE, UINT64_MAX) == OS_EOK);
-    assert(ArmSMMUMemoryAllocate(&other, 1, 0, &foreign) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EBUSY);
+    assert(DMAIOMMUMemoryInitialize(&other, __PAGE, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryAllocate(&other, 1, 0, &foreign) == OS_EOK);
     __RejectBlock(&memory, foreign);
-    assert(ArmSMMUMemoryFree(&other, &foreign) == OS_EOK);
-    assert(ArmSMMUMemoryDestroy(&other) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&other, &foreign) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&other) == OS_EOK);
 
     // All future Allocate/Free calls must work without heap allocation.
     g_failHeap = true;
-    assert(ArmSMMUMemoryAllocate(&memory, 1, 0, &first) == OS_EOK);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, 0, &first) == OS_EOK);
     assert(first.Length == __PAGE && first.PhysicalAddress == memory.Allocation.PhysicalBase);
     assert(first.VirtualAddress == (void*)memory.Mapping);
-    assert(ArmSMMUMemoryAllocate(&memory, __PAGE + 1, 65536, &second) == OS_EOK);
+    assert(DMAIOMMUMemoryAllocate(&memory, __PAGE + 1, 65536, &second) == OS_EOK);
     assert(second.Length == 2 * __PAGE && second.PhysicalAddress % 65536 == 0);
     assert(second.VirtualAddress == (void*)(memory.Mapping + second.PhysicalAddress - memory.Allocation.PhysicalBase));
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EBUSY && memory.State == ArmSMMUMemoryReady);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EBUSY && memory.State == DMAIOMMUMemoryReady);
     assert(g_unmaps == 1);
     invalid = second;
     invalid.Length = __PAGE;
@@ -261,174 +264,200 @@ __TestBlocks(bool cached)
     memset(first.VirtualAddress, 0x5a, first.Length);
     invalid = first;
     reused = first.PhysicalAddress;
-    assert(ArmSMMUMemoryFree(&memory, &first) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&memory, &first) == OS_EOK);
     __CheckZero(&first, sizeof(first));
     __RejectBlock(&memory, invalid);
     __RejectBlock(&memory, first);
-    assert(ArmSMMUMemoryAllocate(&memory, __PAGE, 1, &first) == OS_EOK);
+    assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 1, &first) == OS_EOK);
     assert(first.PhysicalAddress == reused);
     __CheckZero(first.VirtualAddress, first.Length);
-    assert(ArmSMMUMemoryFree(&memory, &first) == OS_EOK);
-    assert(ArmSMMUMemoryFree(&memory, &second) == OS_EOK);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&memory, &first) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&memory, &second) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     __CheckZero(&memory, sizeof(memory));
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     __Finish();
 }
 
 static void
 __TestFragmentation(void)
 {
-    ArmSMMUMemory_t memory = {0};
-    ArmSMMUMemoryBlock_t blocks[512];
-    ArmSMMUMemoryBlock_t whole;
-    ArmSMMUMemoryBlock_t sentinel = {1, (void*)2, 3};
-    ArmSMMUMemoryBlock_t output = sentinel;
+    DMAIOMMUMemory_t memory = {0};
+    DMAIOMMUMemoryBlock_t blocks[512];
+    DMAIOMMUMemoryBlock_t whole;
+    DMAIOMMUMemoryBlock_t sentinel = {1, (void*)2, 3};
+    DMAIOMMUMemoryBlock_t output = sentinel;
 
     __Begin(0, __POOL, false);
-    assert(ArmSMMUMemoryInitialize(&memory, ARM_SMMU_MEMORY_MAX_SIZE, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, __ARENA, UINT64_MAX) == OS_EOK);
     g_failHeap = true;
     for (size_t i = 0; i < 512; i++) {
-        assert(ArmSMMUMemoryAllocate(&memory, __PAGE, 0, &blocks[i]) == OS_EOK);
+        assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 0, &blocks[i]) == OS_EOK);
         assert(blocks[i].PhysicalAddress == i * __PAGE);
         memset(blocks[i].VirtualAddress, 0x5a, __PAGE);
     }
-    assert(ArmSMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_EOOM);
+    assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_EOOM);
+    assert(memcmp(&sentinel, &output, sizeof(output)) == 0);
+    // A block larger than the arena is refused before the free list is searched.
+    assert(DMAIOMMUMemoryAllocate(&memory, __ARENA + 1, 0, &output) == OS_EINVALPARAMS);
     assert(memcmp(&sentinel, &output, sizeof(output)) == 0);
     // Combining two neighboring allocations must not bypass the exact-block check.
     whole = blocks[0];
     whole.Length = 2 * __PAGE;
     __RejectBlock(&memory, whole);
-    for (size_t i = 0; i < 512; i += 2) assert(ArmSMMUMemoryFree(&memory, &blocks[i]) == OS_EOK);
+    for (size_t i = 0; i < 512; i += 2) assert(DMAIOMMUMemoryFree(&memory, &blocks[i]) == OS_EOK);
     assert(memory.FreePages.index == 256);
-    assert(ArmSMMUMemoryAllocate(&memory, 2 * __PAGE, 0, &output) == OS_EOOM);
+    assert(DMAIOMMUMemoryAllocate(&memory, 2 * __PAGE, 0, &output) == OS_EOOM);
     assert(memcmp(&sentinel, &output, sizeof(output)) == 0);
-    for (size_t i = 1; i < 512; i += 2) assert(ArmSMMUMemoryFree(&memory, &blocks[i]) == OS_EOK);
-    assert(ArmSMMUMemoryAllocate(&memory, ARM_SMMU_MEMORY_MAX_SIZE, 0, &whole) == OS_EOK);
+    for (size_t i = 1; i < 512; i += 2) assert(DMAIOMMUMemoryFree(&memory, &blocks[i]) == OS_EOK);
+    assert(DMAIOMMUMemoryAllocate(&memory, __ARENA, 0, &whole) == OS_EOK);
     __CheckZero(whole.VirtualAddress, whole.Length);
-    assert(ArmSMMUMemoryFree(&memory, &whole) == OS_EOK);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&memory, &whole) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     __Finish();
 }
 
 static void
 __TestLimits(void)
 {
-    ArmSMMUMemory_t memory = {0};
-    ArmSMMUMemory_t second = {0};
-    ArmSMMUMemory_t third = {0};
-    ArmSMMUMemoryBlock_t output = {1, (void*)2, 3};
-    ArmSMMUMemoryBlock_t saved = output;
+    DMAIOMMUMemory_t memory = {0};
+    DMAIOMMUMemory_t second = {0};
+    DMAIOMMUMemory_t third = {0};
+    DMAIOMMUMemoryBlock_t output = {1, (void*)2, 3};
+    DMAIOMMUMemoryBlock_t saved = output;
 
     __Begin(0x1000, __POOL, false);
-    assert(ArmSMMUMemoryInitialize(NULL, __PAGE, UINT64_MAX) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryInitialize(&memory, 0, UINT64_MAX) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryInitialize(&memory, ARM_SMMU_MEMORY_MAX_SIZE + 1, UINT64_MAX) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryInitialize(&memory, SIZE_MAX, UINT64_MAX) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryAllocate(&memory, 1, 0, &output) == OS_EBUSY);
-    assert(ArmSMMUMemoryFree(&memory, &output) == OS_EBUSY);
+    assert(DMAIOMMUMemoryInitialize(NULL, __PAGE, UINT64_MAX) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryInitialize(&memory, 0, UINT64_MAX) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryInitialize(&memory, DMA_IOMMU_MEMORY_MAX_SIZE + 1, UINT64_MAX) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryInitialize(&memory, SIZE_MAX, UINT64_MAX) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, 0, &output) == OS_EBUSY);
+    assert(DMAIOMMUMemoryFree(&memory, &output) == OS_EBUSY);
     g_pageSize = 65536;
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_ENOTSUPPORTED);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_ENOTSUPPORTED);
     g_pageSize = __PAGE;
     g_machine.PhysicalMemory.BlockSize = 65536;
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_ENOTSUPPORTED);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_ENOTSUPPORTED);
     g_machine.PhysicalMemory.BlockSize = __PAGE;
     __CheckZero(&memory, sizeof(memory));
-    assert(ArmSMMUMemoryInitialize(&memory, 8 * __PAGE - 1, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, 8 * __PAGE - 1, UINT64_MAX) == OS_EOK);
     assert(memory.Allocation.Length == 8 * __PAGE);
-    assert(ArmSMMUMemoryAllocate(&memory, 0, 0, &output) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryAllocate(&memory, SIZE_MAX, 0, &output) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryAllocate(&memory, 1, 3, &output) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryAllocate(NULL, 1, 0, &output) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryAllocate(&memory, 1, 0, NULL) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryFree(NULL, &output) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryFree(&memory, NULL) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryDestroy(NULL) == OS_EINVALPARAMS);
-    assert(ArmSMMUMemoryAllocate(&memory, 1, (size_t)1 << 63, &output) == OS_EOOM);
+    assert(DMAIOMMUMemoryAllocate(&memory, 0, 0, &output) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(&memory, SIZE_MAX, 0, &output) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(&memory, 8 * __PAGE + 1, 0, &output) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, 3, &output) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(NULL, 1, 0, &output) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, 0, NULL) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryFree(NULL, &output) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryFree(&memory, NULL) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryDestroy(NULL) == OS_EINVALPARAMS);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, (size_t)1 << 63, &output) == OS_EOOM);
     assert(memcmp(&saved, &output, sizeof(output)) == 0);
-    assert(ArmSMMUMemoryAllocate(&memory, 1, 16384, &output) == OS_EOK);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, 16384, &output) == OS_EOK);
     assert(output.PhysicalAddress == 0x4000);
     assert(MemoryStackFreeBlockCount(&memory.FreePages) == 7);
-    assert(ArmSMMUMemoryFree(&memory, &output) == OS_EOK);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&memory, &output) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
 
     // The full pool fits two arenas. Exhaustion must leave no published arena.
-    assert(ArmSMMUMemoryInitialize(&memory, ARM_SMMU_MEMORY_MAX_SIZE, UINT64_MAX) == OS_EOK);
-    assert(ArmSMMUMemoryInitialize(&second, ARM_SMMU_MEMORY_MAX_SIZE, UINT64_MAX) == OS_EOK);
-    assert(ArmSMMUMemoryInitialize(&third, __PAGE, UINT64_MAX) == OS_EOOM);
-    assert(third.State == ArmSMMUMemoryPreparing && third.Mapping == 0);
-    assert(ArmSMMUMemoryAllocate(&third, __PAGE, 0, &output) == OS_EBUSY);
-    assert(ArmSMMUMemoryDestroy(&third) == OS_EOK);
-    assert(ArmSMMUMemoryDestroy(&second) == OS_EOK);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, __ARENA, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&second, __ARENA, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&third, __PAGE, UINT64_MAX) == OS_EOOM);
+    assert(third.State == DMAIOMMUMemoryPreparing && third.Mapping == 0);
+    assert(DMAIOMMUMemoryAllocate(&third, __PAGE, 0, &output) == OS_EBUSY);
+    assert(DMAIOMMUMemoryDestroy(&third) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&second) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
+    __Finish();
+}
+
+// The largest arena the bookkeeping supports. A block that covers every page
+// must not be mistaken for the marker of an interior page.
+static void
+__TestLargestArena(void)
+{
+    DMAIOMMUMemory_t memory = {0};
+    DMAIOMMUMemoryBlock_t whole;
+
+    assert(DMA_IOMMU_MEMORY_MAX_PAGES == 65534U);
+    assert(DMA_IOMMU_MEMORY_MAX_SIZE == (size_t)65534U * __PAGE);
+    __Begin(0, DMA_IOMMU_MEMORY_MAX_SIZE, false);
+    assert(DMAIOMMUMemoryInitialize(&memory, DMA_IOMMU_MEMORY_MAX_SIZE, UINT64_MAX) == OS_EOK);
+    assert(memory.PageCount == DMA_IOMMU_MEMORY_MAX_PAGES);
+    assert(DMAIOMMUMemoryAllocate(&memory, DMA_IOMMU_MEMORY_MAX_SIZE, 0, &whole) == OS_EOK);
+    assert(whole.Length == DMA_IOMMU_MEMORY_MAX_SIZE);
+    assert(memory.BlockPages[0] == DMA_IOMMU_MEMORY_MAX_PAGES);
+    assert(memory.BlockPages[1] == UINT16_MAX && memory.BlockPages[DMA_IOMMU_MEMORY_MAX_PAGES - 1] == UINT16_MAX);
+    assert(DMAIOMMUMemoryFree(&memory, &whole) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     __Finish();
 }
 
 static void
 __TestPhysicalLimit(paddr_t base, uint64_t limit, oserr_t expected)
 {
-    ArmSMMUMemory_t memory = {0};
+    DMAIOMMUMemory_t memory = {0};
 
     __Begin(base, 2 * __PAGE, false);
-    assert(ArmSMMUMemoryInitialize(&memory, 2 * __PAGE, limit) == expected);
+    assert(DMAIOMMUMemoryInitialize(&memory, 2 * __PAGE, limit) == expected);
     assert(g_maps == (expected == OS_EOK ? 1U : 0U));
     assert(memory.Allocation.Owner != NULL);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     __Finish();
 }
 
 static void
 __TestPrepareFailures(void)
 {
-    ArmSMMUMemory_t memory = {0};
+    DMAIOMMUMemory_t memory = {0};
 
     __Begin(0, __POOL, false);
     g_failHeap = true;
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EOOM);
-    assert(memory.State == ArmSMMUMemoryPreparing && memory.Allocation.Owner == NULL);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EOOM);
+    assert(memory.State == DMAIOMMUMemoryPreparing && memory.Allocation.Owner == NULL);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     g_failHeap = false;
     g_failMap = true;
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EOOM);
-    assert(memory.State == ArmSMMUMemoryPreparing && memory.Mapping == 0);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EOOM);
+    assert(memory.State == DMAIOMMUMemoryPreparing && memory.Mapping == 0);
     g_failRelease = true;
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EBUSY);
-    assert(memory.State == ArmSMMUMemoryClosing && memory.Allocation.Owner != NULL);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EBUSY);
+    assert(memory.State == DMAIOMMUMemoryClosing && memory.Allocation.Owner != NULL);
     g_failRelease = false;
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     // Even a mapping API error with a recorded partial view must be cleaned
     // before physical release. This checks the record's conservative lifetime.
     g_partialMap = true;
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EUNKNOWN);
-    assert(memory.Mapping != 0 && memory.State == ArmSMMUMemoryPreparing);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EUNKNOWN);
+    assert(memory.Mapping != 0 && memory.State == DMAIOMMUMemoryPreparing);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     __Finish();
 }
 
 static void
 __TestDestroyRetries(void)
 {
-    ArmSMMUMemory_t memory = {0};
-    ArmSMMUMemoryBlock_t output = {1, (void*)2, 3};
-    ArmSMMUMemoryBlock_t saved = output;
+    DMAIOMMUMemory_t memory = {0};
+    DMAIOMMUMemoryBlock_t output = {1, (void*)2, 3};
+    DMAIOMMUMemoryBlock_t saved = output;
     vaddr_t mapping;
 
     __Begin(0, __POOL, false);
-    assert(ArmSMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, __PAGE, UINT64_MAX) == OS_EOK);
     mapping = memory.Mapping;
     g_failUnmap = true;
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_ETIMEOUT);
-    assert(memory.State == ArmSMMUMemoryClosing && memory.Mapping == mapping);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_ETIMEOUT);
+    assert(memory.State == DMAIOMMUMemoryClosing && memory.Mapping == mapping);
     assert(memory.Allocation.Owner != NULL && g_releases == 0 && g_heapCount == 1);
-    assert(ArmSMMUMemoryAllocate(&memory, 1, 0, &output) == OS_EBUSY);
+    assert(DMAIOMMUMemoryAllocate(&memory, 1, 0, &output) == OS_EBUSY);
     assert(memcmp(&saved, &output, sizeof(output)) == 0);
     g_failUnmap = false;
     g_failRelease = true;
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EBUSY);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EBUSY);
     assert(memory.Mapping == 0 && memory.Allocation.Owner != NULL && g_unmaps == 2);
     assert(g_releases == 1 && g_heapCount == 1);
     g_failRelease = false;
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_EOK);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_EOK);
     assert(g_unmaps == 2 && g_releases == 2);
     __CheckZero(&memory, sizeof(memory));
     __Finish();
@@ -437,15 +466,15 @@ __TestDestroyRetries(void)
 static void
 __TestInvariant(unsigned int point)
 {
-    ArmSMMUMemory_t memory = {0};
-    ArmSMMUMemoryBlock_t block;
-    ArmSMMUMemoryBlock_t output = {1, (void*)2, 3};
-    ArmSMMUMemoryBlock_t saved = output;
+    DMAIOMMUMemory_t memory = {0};
+    DMAIOMMUMemoryBlock_t block;
+    DMAIOMMUMemoryBlock_t output = {1, (void*)2, 3};
+    DMAIOMMUMemoryBlock_t saved = output;
 
     __Begin(0, __POOL, false);
-    assert(ArmSMMUMemoryInitialize(&memory, 2 * __PAGE, UINT64_MAX) == OS_EOK);
+    assert(DMAIOMMUMemoryInitialize(&memory, 2 * __PAGE, UINT64_MAX) == OS_EOK);
     if (point < 3) {
-        assert(ArmSMMUMemoryAllocate(&memory, 2 * __PAGE, 0, &block) == OS_EOK);
+        assert(DMAIOMMUMemoryAllocate(&memory, 2 * __PAGE, 0, &block) == OS_EOK);
         if (point == 0) {
             // Put an allocated range back into the stack without changing the
             // allocation table. Free must detect the conflicting free range.
@@ -455,63 +484,37 @@ __TestInvariant(unsigned int point)
         } else {
             memory.BlockCount = 0;
         }
-        assert(ArmSMMUMemoryFree(&memory, &block) == OS_EUNKNOWN);
+        assert(DMAIOMMUMemoryFree(&memory, &block) == OS_EUNKNOWN);
         assert(block.Length == 2 * __PAGE);
     } else if (point == 3) {
-        assert(ArmSMMUMemoryAllocate(&memory, 2 * __PAGE, 0, &block) == OS_EOK);
+        assert(DMAIOMMUMemoryAllocate(&memory, 2 * __PAGE, 0, &block) == OS_EOK);
         assert(MemoryStackPush(&memory.FreePages, block.PhysicalAddress, 2) == OS_EOK);
-        assert(ArmSMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_EUNKNOWN);
+        assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_EUNKNOWN);
         assert(memcmp(&saved, &output, sizeof(output)) == 0);
     } else if (point == 4) {
         memory.FreePages.index = 0;
-        assert(ArmSMMUMemoryDestroy(&memory) == OS_EUNKNOWN);
+        assert(DMAIOMMUMemoryDestroy(&memory) == OS_EUNKNOWN);
     } else {
         memory.BlockPages[0] = 1;
-        assert(ArmSMMUMemoryDestroy(&memory) == OS_EUNKNOWN);
+        assert(DMAIOMMUMemoryDestroy(&memory) == OS_EUNKNOWN);
     }
-    assert(memory.State == ArmSMMUMemoryFailed);
-    assert(ArmSMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_ECANCELLED);
-    assert(ArmSMMUMemoryFree(&memory, &output) == OS_ECANCELLED);
-    assert(ArmSMMUMemoryDestroy(&memory) == OS_ECANCELLED);
+    assert(memory.State == DMAIOMMUMemoryFailed);
+    assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_ECANCELLED);
+    assert(DMAIOMMUMemoryFree(&memory, &output) == OS_ECANCELLED);
+    assert(DMAIOMMUMemoryDestroy(&memory) == OS_ECANCELLED);
     assert(memory.Mapping != 0 && memory.Allocation.Owner != NULL);
     assert(g_heapCount == 1 && g_releases == 0 && g_unmaps == 0);
     // The child exits with pinned memory. No force-free escape is supplied.
 }
 
-static void
-__TestDescriptors(void)
-{
-    uint64_t leaf = ARM_SMMU_S2_PAGE | ARM_SMMU_S2_WRITE | ARM_SMMU_S2_ACCESS_FLAG |
-        ARM_SMMU_S2_INNER_SHAREABLE | ARM_SMMU_S2_NORMAL_WRITE_BACK | ARM_SMMU_S2_EXECUTE_NEVER;
-
-    assert(ARM_SMMU_S2_PAGE_SHIFT == 12 && ARM_SMMU_S2_PAGE_SIZE == 4096);
-    assert(ARM_SMMU_S2_TABLE_ENTRIES == 512 && ARM_SMMU_S2_LEVEL_BITS == 9 && ARM_SMMU_S2_LEVEL_COUNT == 4);
-    assert(ARM_SMMU_S2_LEVEL0_SHIFT == 39 && ARM_SMMU_S2_LEVEL1_SHIFT == 30);
-    assert(ARM_SMMU_S2_LEVEL2_SHIFT == 21 && ARM_SMMU_S2_LEVEL3_SHIFT == 12);
-    assert(ARM_SMMU_S2_ADDRESS_LIMIT == 0x0000ffffffffffffULL);
-    assert(ARM_SMMU_S2_ADDRESS_MASK == 0x0000fffffffff000ULL);
-    assert(ARM_SMMU_S2_INVALID == 0 && ARM_SMMU_S2_TYPE_MASK == 3);
-    assert(ARM_SMMU_S2_TABLE == 3 && ARM_SMMU_S2_PAGE == 3);
-    assert(ARM_SMMU_S2_READ == 0x40 && ARM_SMMU_S2_WRITE == 0x80 && ARM_SMMU_S2_PERMISSION_MASK == 0xc0);
-    assert(ARM_SMMU_S2_ACCESS_FLAG == 0x400 && ARM_SMMU_S2_EXECUTE_NEVER == 0x0040000000000000ULL);
-    assert(ARM_SMMU_S2_SHAREABILITY_MASK == 0x300 && ARM_SMMU_S2_OUTER_SHAREABLE == 0x200);
-    assert(ARM_SMMU_S2_INNER_SHAREABLE == 0x300 && ARM_SMMU_S2_MEMORY_MASK == 0x3c);
-    assert(ARM_SMMU_S2_NORMAL_UNCACHED == 0x14 && ARM_SMMU_S2_NORMAL_WRITE_BACK == 0x3c);
-    // Decode without production masks. WRITE alone grants no read permission.
-    // XN == 2 denies execution even when the two-bit XN extension is present.
-    assert(((leaf >> 6) & 3) == 2 && ((leaf >> 53) & 3) == 2);
-    assert((leaf & 0x0000fffffffff000ULL) == 0);
-    assert(leaf == 0x00400000000007bfULL);
-}
-
 int
 main(void)
 {
-    __TestDescriptors();
     __TestBlocks(false);
     __TestBlocks(true);
     __TestFragmentation();
     __TestLimits();
+    __TestLargestArena();
     __TestPhysicalLimit(0, 8191, OS_EOK);
     __TestPhysicalLimit(0, 8190, OS_ENOTSUPPORTED);
     __TestPhysicalLimit(0x2000, 0x1fff, OS_ENOTSUPPORTED);
@@ -548,6 +551,6 @@ main(void)
             return EXIT_FAILURE;
         }
     }
-    puts("Arm SMMU memory: blocks, fragmentation, limits, cleanup retries, pinned failures and descriptors passed");
+    puts("IOMMU table memory: blocks, fragmentation, limits, cleanup retries and pinned failures passed");
     return 0;
 }

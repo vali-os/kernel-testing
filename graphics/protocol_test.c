@@ -234,7 +234,7 @@ main(void)
     assert(ctt_graphics_v3d_describe_gpu(first.Client, &call, &firstSession, 1) == 0);
     __Exchange(server, &first, &call);
     assert(ctt_graphics_v3d_describe_gpu_result(first.Client, &call, &status, &gpu) == 0);
-    assert(status == OS_ENOTSUPPORTED && gpu.Version == 0);
+    assert(status == OS_ENOTSUPPORTED && gpu.Core0Ident0 == 0 && gpu.Features == 0);
     assert(ctt_graphics_v3d_submit_cl(
         first.Client, &call, &firstSession, 1, &firstContext, 1, &commands
     ) == 0);

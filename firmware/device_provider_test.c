@@ -41,6 +41,7 @@ static oserr_t __TestPublicationDma(uuid_t device)
 #define PCI_DEVICE_SOURCE "../../services/deviced/bus/pci/device.c"
 #endif
 #include PCI_DEVICE_SOURCE
+#include <firmware/bindings/pci.h>
 #include "../../services/deviced/bus/pci/config.c"
 #include "../../services/deviced/bus/pci/isolation.c"
 #include "../../services/deviced/bus/pci/dma.c"
@@ -110,12 +111,37 @@ __CheckRp1RuntimeLock(
     CHECK(g_rp1Locks[g_rp1LockDepth - 1] == &bus->Lock);
 }
 
+// This fixture exercises bus control, not interrupt transport discovery.
+// Only the test of a function's message controller lets a query reach it.
+static int g_msiQueryAllowed;
+
 int
 PciIsMsiAvailable(void)
 {
-    // This fixture exercises bus control, not interrupt transport discovery.
-    CHECK(0);
-    return 0;
+    CHECK(g_msiQueryAllowed);
+    return 1;
+}
+
+// The kernel's answer to a PciFunction query: 5000 plus the requester ID on
+// OS_EOK. The kernel may wait for the SMMU start, so the PCI critical section
+// must not be held.
+static oserr_t                              g_functionControllerStatus = OS_ENOTSUPPORTED;
+static unsigned int                         g_functionQueries;
+static InterruptMessageControllerIdentity_t g_lastFunctionQuery;
+
+oserr_t
+DeviceInterruptMessageControllerResolve(
+    _In_  const InterruptMessageControllerIdentity_t* query,
+    _Out_ uuid_t*                                     idOut)
+{
+    CHECK(g_pciLocks == 0);
+    CHECK(query->Version == 1 && query->Kind == InterruptMessageControllerKindPciFunction);
+    g_functionQueries++;
+    g_lastFunctionQuery = *query;
+    if (g_functionControllerStatus == OS_EOK) {
+        *idOut = 5000 + query->RequesterId;
+    }
+    return g_functionControllerStatus;
 }
 
 oserr_t
@@ -988,6 +1014,145 @@ __TestPciTranslatedRoute(void)
     CHECK(DmDeviceDestroy(root.DeviceId) == OS_EOK);
 }
 
+// Ask for the message interrupt controller of a function, as the publish
+// step does: without the PCI critical section, which the call takes itself
+// for the bridge rule.
+static oserr_t
+__ResolveController(
+    _In_ PciDevice_t* function)
+{
+    oserr_t status;
+
+    CHECK(g_pciLocks == 0);
+    status = PciDeviceResolveInterruptController(function);
+    CHECK(g_pciLocks == 0);
+    return status;
+}
+
+// Ask what a driver of the function may use, as libddk does.
+static struct PciInterruptSupport
+__QueryInterrupts(
+    _In_ PciDevice_t* function)
+{
+    struct PciInterruptSupport support;
+
+    memset(&support, 0xff, sizeof(support));
+    g_msiQueryAllowed = 1;
+    CHECK(__PciBusControl(function, 700, OSIOCTLREQUEST_PCI_INTERRUPT_QUERY, &support, sizeof(support)) == OS_EOK);
+    g_msiQueryAllowed = 0;
+    return support;
+}
+
+/**
+ * A function on a host without a firmware node asks the kernel for a message
+ * controller of its own, named by its segment and requester ID. When the
+ * kernel answers OS_ENOTSUPPORTED it uses the controller of its host. A
+ * function behind a bridge that may replace its requester ID, and a function
+ * on a host with a firmware node, use the host's controller without asking.
+ * Any other kernel error is passed on and changes nothing. A query reports
+ * the function's controller, not the host's.
+ */
+static void
+__TestPciInterruptController(void)
+{
+    static const struct PciHostOperations operations = {
+        .Read = __ReadTranslatedConfig,
+        .Write = __WriteTranslatedConfig
+    };
+    static const struct FdtPciHost firmware = { .NodeOffset = 64 };
+    PciNativeHeader_t header = { 0 };
+    PciHost_t host = {
+        .Identification = { .HostId = 22, .Segment = 4, .BusEnd = 8 },
+        .Operations = &operations,
+        .IsExtended = 1,
+        .InterruptControllerId = 91
+    };
+    PciDevice_t root = { .Host = &host };
+    PciDevice_t bridge = { .Host = &host, .Parent = &root, .Bus = 2, .IsBridge = 1, .Header = &header };
+    PciDevice_t function = { .Host = &host, .Parent = &root, .Bus = 3, .Slot = 5, .Function = 6 };
+    struct PciInterruptSupport support;
+    const uuid_t own = 5000 + 0x032E;
+    unsigned int queries = g_functionQueries;
+
+    // Configuration space shared by every function here: a vendor ID, then
+    // a PCI Express capability at 0x40 that names a Root Port, then an MSI
+    // capability at 0x50 with one message. Bridges read only the first,
+    // endpoints only the second.
+    memset(g_translatedConfig, 0, sizeof(g_translatedConfig));
+    g_translatedConfig[0x00] = 0x34;
+    g_translatedConfig[0x01] = 0x12;
+    g_translatedConfig[0x06] = PCI_STATUS_CAPABILITIES_LIST;
+    g_translatedConfig[0x34] = 0x40;
+    g_translatedConfig[0x40] = PCI_CAPABILITY_ID_EXPRESS;
+    g_translatedConfig[0x41] = 0x50;
+    g_translatedConfig[0x42] = (PCI_EXPRESS_TYPE_ROOT_PORT << PCI_EXPRESS_TYPE_SHIFT) | 2;
+    g_translatedConfig[0x50] = PCI_CAPABILITY_ID_MSI;
+    host.RootDevice = &root;
+    __CaptureDiagnostics();
+
+    // The kernel creates a controller for the function. Requester ID: bus 3
+    // in bits 15:8, slot 5 in bits 7:3 and function 6 in bits 2:0.
+    g_functionControllerStatus = OS_EOK;
+    CHECK(__ResolveController(&function) == OS_EOK);
+    CHECK(g_functionQueries == ++queries && function.InterruptControllerId == own);
+    CHECK(g_lastFunctionQuery.FirmwareNode == 4 && g_lastFunctionQuery.RequesterId == 0x032E);
+    support = __QueryInterrupts(&function);
+    CHECK(support.ControllerID == own && support.Strategies == INTERRUPT_STRATEGY_MSI);
+
+    // The kernel has no controller for it, so it uses the host's.
+    g_functionControllerStatus = OS_ENOTSUPPORTED;
+    CHECK(__ResolveController(&function) == OS_EOK);
+    CHECK(g_functionQueries == ++queries && function.InterruptControllerId == 91);
+    support = __QueryInterrupts(&function);
+    CHECK(support.ControllerID == 91 && support.Strategies == INTERRUPT_STRATEGY_MSI);
+
+    // Neither has one. The function offers no message interrupts, whatever
+    // the host's ID becomes later.
+    host.InterruptControllerId = UUID_INVALID;
+    CHECK(__ResolveController(&function) == OS_EOK);
+    CHECK(g_functionQueries == ++queries && function.InterruptControllerId == UUID_INVALID);
+    host.InterruptControllerId = 91;
+    support = __QueryInterrupts(&function);
+    CHECK(support.ControllerID == UUID_INVALID && support.Strategies == 0);
+
+    // Any other error is passed on and leaves the ID as it was.
+    function.InterruptControllerId = 77;
+    g_functionControllerStatus = OS_EOOM;
+    CHECK(__ResolveController(&function) == OS_EOOM);
+    g_functionControllerStatus = OS_ETIMEOUT;
+    CHECK(__ResolveController(&function) == OS_ETIMEOUT);
+    queries += 2;
+    CHECK(g_functionQueries == queries && function.InterruptControllerId == 77);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_ERROR, "3:5.6, requester 32e"));
+
+    // Behind a Root Port the requester ID reaches the host unchanged.
+    g_functionControllerStatus = OS_EOK;
+    function.Parent = &bridge;
+    CHECK(__ResolveController(&function) == OS_EOK);
+    CHECK(g_functionQueries == ++queries && function.InterruptControllerId == own);
+
+    // Behind a conventional bridge (no PCI Express capability) it may not,
+    // so the function does not ask and uses the host's controller. Nothing
+    // is refused, so nothing is logged as a warning.
+    g_translatedConfig[0x40] = 0;
+    __CaptureDiagnostics();
+    CHECK(__ResolveController(&function) == OS_EOK);
+    CHECK(g_functionQueries == queries && function.InterruptControllerId == 91);
+    CHECK(!__HasDiagnostic(OSSYSLOGLEVEL_WARNING, "may replace its requester ID"));
+    CHECK(!__HasDiagnostic(OSSYSLOGLEVEL_ERROR, "may replace its requester ID"));
+    function.Parent = &root;
+
+    // A host with a firmware node names one controller for all functions.
+    host.Firmware = &firmware;
+    host.InterruptControllerId = 1064;
+    CHECK(__ResolveController(&function) == OS_EOK);
+    CHECK(g_functionQueries == queries && function.InterruptControllerId == 1064);
+
+    g_functionControllerStatus = OS_ENOTSUPPORTED;
+    g_captureDiagnostics = 0;
+    CHECK(g_pciLocks == 0);
+}
+
 #include "publication_test.inc"
 // The shared RP1 fixture's older fail-on-log stub is not used by this harness.
 #define OSSysLogWrite __UnusedRp1SystemDebug
@@ -1025,6 +1190,7 @@ main(void)
     __TestDescriptionsWithoutProviders();
     __TestPciProvider();
     __TestPciTranslatedRoute();
+    __TestPciInterruptController();
     __TestPublicationFailures();
     __TestPublicationCopies();
     __TestPublicationLifecycle();

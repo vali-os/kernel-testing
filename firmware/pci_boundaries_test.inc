@@ -284,6 +284,114 @@ __PublicationDomains(void)
     puts("PCI domains: firmware identity, unsupported publication, cached handles and independent service teardown passed");
 }
 
+/**
+ * Publication finds the message interrupt controller of every function that
+ * a driver may bind, after the host's, before any driver binds. A function
+ * on a host without a firmware node asks for its own (PciFunction) and falls
+ * back to the host's on OS_ENOTSUPPORTED. A function behind a bridge without
+ * a PCI Express capability does not ask. A bridge gets none. A function that
+ * has its controller is not asked again. A kernel error stops publication as
+ * a failed host resolve does, OS_ENOENT with a retry. Without message
+ * interrupts nothing is resolved. A host with a firmware node is unchanged.
+ */
+static void
+__PublicationFunctionControllers(void)
+{
+    struct DmStartupResult result;
+    struct PciEcamHostConfiguration configuration = {
+        .Identification = { .Segment = 45, .BusEnd = 2 },
+        .Base = 0xb0000000, .IoResourcePolicy = PciIoResourceMemory
+    };
+    struct FdtPciHost firmware = { .NodeOffset = 96 };
+    PciHost_t* host;
+    PciDevice_t* direct;
+    PciDevice_t* bridge;
+    PciDevice_t* behind;
+    unsigned int queries = g_functionQueries;
+    unsigned int bindings;
+
+    g_messageControllerAvailable = 1;
+    CHECK(PciEcamHostCreate(&configuration, &host) == OS_EOK);
+    CHECK(PciHostRegister(host) == OS_EOK);
+    direct = __PublicationFunction(host->RootDevice, 0);
+    direct->Slot = 3;
+    bridge = __PublicationFunction(host->RootDevice, 1);
+    bridge->Slot = 4;
+    behind = __PublicationFunction(bridge, 0);
+    behind->Bus = 1;
+
+    // Without message interrupts on the platform (the ACPI boot flag) no
+    // controller is resolved, neither the host's nor a function's.
+    g_messageControllerAvailable = 0;
+    g_msiDisabled = 1;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_EOK && g_functionQueries == queries);
+    CHECK(host->InterruptControllerId == UUID_INVALID && direct->InterruptControllerId == UUID_INVALID);
+    CHECK(behind->InterruptControllerId == UUID_INVALID);
+    CHECK(PciUnpublishDevice(host->RootDevice) == OS_EOK);
+    g_msiDisabled = 0;
+    g_messageControllerAvailable = 1;
+
+    // A kernel error other than OS_ENOTSUPPORTED stops publication before
+    // any driver binds, and changes no ID.
+    bindings = g_bindingCount;
+    g_functionControllerStatus = OS_EOOM;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_EOOM && result.Outcome == DmStartupRetry);
+    CHECK(g_functionQueries == ++queries && g_bindingCount == bindings);
+    CHECK(host->InterruptControllerId == 91 && direct->InterruptControllerId == UUID_INVALID);
+
+    // OS_ENOENT asks for a retry, as it does for the host's controller.
+    g_functionControllerStatus = OS_ENOENT;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_ENOENT && result.Outcome == DmStartupRetry);
+    CHECK(g_functionQueries == ++queries && g_bindingCount == bindings);
+    CHECK(direct->InterruptControllerId == UUID_INVALID);
+
+    // The function directly on the root bus gets its own controller. Bus 0,
+    // slot 3, function 0 is requester ID 0x18. The function behind the
+    // bridge and the bridge do not ask.
+    g_functionControllerStatus = OS_EOK;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_EOK && g_bindingCount == bindings + 2);
+    CHECK(g_functionQueries == ++queries);
+    CHECK(g_lastFunctionQuery.FirmwareNode == 45 && g_lastFunctionQuery.RequesterId == 0x18);
+    CHECK(direct->InterruptControllerId == 5000 + 0x18);
+    CHECK(behind->InterruptControllerId == 91 && bridge->InterruptControllerId == UUID_INVALID);
+
+    // A function that has its controller is not asked again.
+    CHECK(PciUnpublishDevice(host->RootDevice) == OS_EOK);
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_EOK && g_functionQueries == queries);
+    CHECK(direct->InterruptControllerId == 5000 + 0x18);
+
+    // The kernel has no controller for the function: it uses the host's.
+    CHECK(PciUnpublishDevice(host->RootDevice) == OS_EOK);
+    direct->InterruptControllerId = UUID_INVALID;
+    g_functionControllerStatus = OS_ENOTSUPPORTED;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_EOK && g_functionQueries == ++queries);
+    CHECK(direct->InterruptControllerId == 91);
+    CHECK(PciHostDestroy(host) == OS_EOK);
+
+    // A host with a firmware node: every function uses the host's
+    // controller, and none asks for its own.
+    CHECK(PciEcamHostCreate(&configuration, &host) == OS_EOK);
+    CHECK(PciHostRegister(host) == OS_EOK);
+    host->Firmware = &firmware;
+    direct = __PublicationFunction(host->RootDevice, 0);
+    direct->Slot = 3;
+    g_functionControllerStatus = OS_EOK;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Status == OS_EOK && g_functionQueries == queries);
+    CHECK(direct->InterruptControllerId == 1000 + 96);
+    CHECK(PciHostDestroy(host) == OS_EOK);
+
+    g_functionControllerStatus = OS_ENOTSUPPORTED;
+    g_messageControllerAvailable = 0;
+    puts("PCI function controllers: own controller, host fall-back, bridge rule, no second query, errors and firmware hosts passed");
+}
+
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
 static size_t
 __LegacyRootRead(

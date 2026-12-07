@@ -64,7 +64,11 @@ add_custom_target(contract_servers DEPENDS ${GRAPHICS_BINDINGS})
 # Use the real libos types with the project's existing host SAL/CRT definitions.
 # Keeping libc headers off this list lets host sockets use their native ABI.
 include_directories(${VALI_ROOT}/testing/include ${VALI_ROOT}/librt/libos/include)
-add_subdirectory(${VALI_ROOT}/modules/graphics/common ${CMAKE_CURRENT_BINARY_DIR}/common)
+# GRAPHICS_COMMON_DIR may point to a copy of the core's sources, so a mutation
+# check can change the copy and leave the tree alone. Tests that read private
+# state still include the private headers of the tree.
+set(GRAPHICS_COMMON_DIR ${VALI_ROOT}/modules/graphics/common CACHE PATH "Sources of the graphics core")
+add_subdirectory(${GRAPHICS_COMMON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/common)
 # Exercise the real libos dependency and fence implementations. OS futex/TLS and
 # diagnostics use host shims; clients never receive writable fence storage.
 add_library(graphics-host-sync STATIC
@@ -216,6 +220,26 @@ target_compile_options(graphics-protocol-client-views-test PRIVATE -Wall -Wextra
 add_test(NAME graphics-protocol-client-views COMMAND graphics-protocol-client-views-test)
 set_tests_properties(graphics-client-views graphics-client-view-jobs graphics-protocol-client-views PROPERTIES TIMEOUT 20)
 
+# The buffer limits at their upper bounds: full buffer and mapping tables with
+# the test backend, and a buffer larger than 16 MiB in native SHM storage.
+add_executable(graphics-buffer-limits-test buffer_limits_test.c)
+target_link_libraries(graphics-buffer-limits-test PRIVATE
+    graphics-job-fixture graphics-shm graphics-view-client graphics-host-shm)
+target_compile_options(graphics-buffer-limits-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-buffer-limits COMMAND graphics-buffer-limits-test)
+set_tests_properties(graphics-buffer-limits PROPERTIES TIMEOUT 60)
+
+# What the service sets aside at start for a range of limits. The linker sends
+# the allocation calls of this program to counting wrappers, so the printed
+# table comes from the structure sizes of this build.
+add_executable(graphics-table-sizes-test table_sizes_test.c)
+target_link_libraries(graphics-table-sizes-test PRIVATE graphics-test-backend)
+target_compile_options(graphics-table-sizes-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_options(graphics-table-sizes-test PRIVATE
+    -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=realloc)
+add_test(NAME graphics-table-sizes COMMAND graphics-table-sizes-test)
+set_tests_properties(graphics-table-sizes PROPERTIES TIMEOUT 60)
+
 # Waits on completions and buffers. The wait fixture reads the private wait
 # table to count entries in use.
 add_library(graphics-wait-fixture STATIC wait_fixture.c)
@@ -240,12 +264,116 @@ target_compile_options(graphics-buffer-wait-test PRIVATE -Wall -Wextra -Werror -
 add_test(NAME graphics-buffer-waits COMMAND graphics-buffer-wait-test)
 set_tests_properties(graphics-buffer-waits PROPERTIES TIMEOUT 20)
 
+add_executable(graphics-jobs-wait-test jobs_wait_test.c)
+target_link_libraries(graphics-jobs-wait-test PRIVATE graphics-wait-fixture)
+target_compile_options(graphics-jobs-wait-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-jobs-waits COMMAND graphics-jobs-wait-test)
+set_tests_properties(graphics-jobs-waits PROPERTIES TIMEOUT 20)
+
+# Session jobs: jobs that name no buffers and use every live mapping of their
+# session. The test reads the session counters, which are private.
+add_executable(graphics-session-job-test session_job_test.c)
+target_link_libraries(graphics-session-job-test PRIVATE graphics-wait-fixture)
+target_compile_options(graphics-session-job-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-session-jobs COMMAND graphics-session-job-test)
+set_tests_properties(graphics-session-jobs PROPERTIES TIMEOUT 20)
+
 add_executable(graphics-protocol-waits-test protocol_waits_test.c)
 target_link_libraries(graphics-protocol-waits-test PRIVATE graphics-host-transport
     graphics-test-backend graphics-test-protocol graphics-wait-fixture)
 target_compile_options(graphics-protocol-waits-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-protocol-waits COMMAND graphics-protocol-waits-test)
 set_tests_properties(graphics-protocol-waits PROPERTIES TIMEOUT 20)
+
+# The V3D extension library, driven through a double of V3D hardware. The
+# double reports real identity registers, records what Prepare receives and
+# ends jobs after device ticks. It runs no command list.
+add_subdirectory(${VALI_ROOT}/modules/graphics/v3d ${CMAKE_CURRENT_BINARY_DIR}/v3d)
+target_compile_options(graphics-v3d PRIVATE -Wall -Wextra -Werror)
+add_library(graphics-v3d-double STATIC v3d_double.c v3d_fixture.c)
+target_link_libraries(graphics-v3d-double PUBLIC graphics-v3d graphics-wait-fixture)
+target_compile_options(graphics-v3d-double PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+
+foreach(TEST describe command_list job retry session)
+    string(REPLACE "_" "-" TEST_NAME ${TEST})
+    add_executable(graphics-v3d-extension-${TEST_NAME}-test v3d_extension_${TEST}_test.c)
+    target_link_libraries(graphics-v3d-extension-${TEST_NAME}-test PRIVATE graphics-v3d-double)
+    target_compile_options(graphics-v3d-extension-${TEST_NAME}-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME graphics-v3d-extension-${TEST_NAME} COMMAND graphics-v3d-extension-${TEST_NAME}-test)
+    set_tests_properties(graphics-v3d-extension-${TEST_NAME} PROPERTIES TIMEOUT 20)
+endforeach()
+
+# These two talk to the service over real connections.
+foreach(TEST protocol message_size)
+    string(REPLACE "_" "-" TEST_NAME ${TEST})
+    add_executable(graphics-v3d-extension-${TEST_NAME}-test v3d_extension_${TEST}_test.c)
+    target_link_libraries(graphics-v3d-extension-${TEST_NAME}-test PRIVATE graphics-v3d-double
+        graphics-host-transport graphics-test-protocol)
+    target_compile_options(graphics-v3d-extension-${TEST_NAME}-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME graphics-v3d-extension-${TEST_NAME} COMMAND graphics-v3d-extension-${TEST_NAME}-test)
+    set_tests_properties(graphics-v3d-extension-${TEST_NAME} PROPERTIES TIMEOUT 20)
+endforeach()
+
+# The V3D hardware library (modules/graphics/v3d/hardware), built unchanged.
+# It reaches the hardware only through DeviceIoRead, DeviceIoWrite and the DMA
+# calls. Here those come from the register model (v3d_model.c) and the host
+# DMA model (dma_host.c), which sits on the host SHM model.
+# V3D_HARDWARE_DIR may point to a copy of the library's sources, so a mutation
+# check can change the copy and leave the tree alone.
+set(V3D_HARDWARE_DIR ${VALI_ROOT}/modules/graphics/v3d/hardware CACHE PATH "Sources of the V3D hardware library")
+add_subdirectory(${V3D_HARDWARE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/v3d-hardware)
+# The DDK headers need the same host settings as the libos sources above.
+target_include_directories(graphics-v3d-hardware PUBLIC ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(graphics-v3d-hardware PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(graphics-v3d-hardware PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
+target_compile_options(graphics-v3d-hardware PRIVATE -Wall -Wextra -Werror)
+# The hardware library links graphics-shm. Its libos SHM calls come from the
+# host SHM model here, which must follow it on the link line.
+target_link_libraries(graphics-shm PUBLIC graphics-host-shm)
+add_library(graphics-v3d-model STATIC v3d_model.c dma_host.c)
+target_link_libraries(graphics-v3d-model PUBLIC graphics-v3d-hardware graphics-host-shm)
+target_compile_options(graphics-v3d-model PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_library(graphics-v3d-hardware-fixture STATIC v3d_hardware_fixture.c)
+target_link_libraries(graphics-v3d-hardware-fixture PUBLIC graphics-v3d-model graphics-v3d-double graphics-shm
+    graphics-view-client)
+target_compile_options(graphics-v3d-hardware-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+
+foreach(TEST bring_up memory jobs reset dma)
+    string(REPLACE "_" "-" TEST_NAME ${TEST})
+    add_executable(graphics-v3d-hardware-${TEST_NAME}-test v3d_hardware_${TEST}_test.c)
+    target_link_libraries(graphics-v3d-hardware-${TEST_NAME}-test PRIVATE graphics-v3d-hardware-fixture)
+    target_compile_options(graphics-v3d-hardware-${TEST_NAME}-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME graphics-v3d-hardware-${TEST_NAME} COMMAND graphics-v3d-hardware-${TEST_NAME}-test)
+    set_tests_properties(graphics-v3d-hardware-${TEST_NAME} PROPERTIES TIMEOUT 60)
+endforeach()
+
+# The V3D module (modules/graphics/v3d/module). Its platform.c, interrupt.c
+# and service.c are built unchanged. The DDK calls the register and DMA
+# models do not have come from the stand-ins in v3d_module_host.c. main.c
+# needs the module runtime and is not built here. V3D_MODULE_DIR may point to
+# a copy of the module's sources, so a mutation check can change the copy.
+set(V3D_MODULE_DIR ${VALI_ROOT}/modules/graphics/v3d/module CACHE PATH "Sources of the V3D module")
+add_library(graphics-v3d-module STATIC
+    ${V3D_MODULE_DIR}/interrupt.c
+    ${V3D_MODULE_DIR}/platform.c
+    ${V3D_MODULE_DIR}/service.c)
+target_include_directories(graphics-v3d-module PUBLIC ${V3D_MODULE_DIR})
+target_link_libraries(graphics-v3d-module PUBLIC graphics-v3d-hardware graphics-common)
+target_compile_options(graphics-v3d-module PRIVATE -Wall -Wextra -Werror)
+add_library(graphics-v3d-module-fixture STATIC v3d_module_host.c v3d_module_fixture.c)
+target_link_libraries(graphics-v3d-module-fixture PUBLIC graphics-v3d-module graphics-v3d-model
+    graphics-v3d-double graphics-shm graphics-host-transport)
+target_compile_options(graphics-v3d-module-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+
+foreach(TEST start interrupt service reset)
+    add_executable(graphics-v3d-module-${TEST}-test v3d_module_${TEST}_test.c)
+    target_link_libraries(graphics-v3d-module-${TEST}-test PRIVATE graphics-v3d-module-fixture)
+    target_compile_options(graphics-v3d-module-${TEST}-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME graphics-v3d-module-${TEST} COMMAND graphics-v3d-module-${TEST}-test)
+    set_tests_properties(graphics-v3d-module-${TEST} PROPERTIES TIMEOUT 60)
+endforeach()
+# The service test makes the V3D protocol attach fail once through a wrapper.
+target_link_options(graphics-v3d-module-service-test PRIVATE -Wl,--wrap=GraphicsV3dProtocolAttach)
 
 # The V3D device layer of Mesa for Vali (librt/mesa/src/broadcom/vali), built
 # for the host and run against this service core over real connections. The
@@ -261,7 +389,10 @@ add_library(graphics-v3d-vali STATIC
     ${V3D_VALI_DIR}/v3d_vali_device.c
     ${V3D_VALI_DIR}/v3d_vali_handles.c
     ${V3D_VALI_DIR}/v3d_vali_ioctl.c
+    ${V3D_VALI_DIR}/v3d_vali_param.c
     ${V3D_VALI_DIR}/v3d_vali_service.c
+    ${V3D_VALI_DIR}/v3d_vali_service_v3d.c
+    ${V3D_VALI_DIR}/v3d_vali_submit.c
     ${V3D_VALI_DIR}/v3d_vali_sync_file.c
     ${V3D_VALI_DIR}/v3d_vali_syncobj.c)
 add_dependencies(graphics-v3d-vali contract_servers)
@@ -287,15 +418,21 @@ target_link_libraries(graphics-v3d-vali-mesa PUBLIC Threads::Threads)
 
 add_library(graphics-v3d-vali-fixture STATIC v3d_vali_fixture.c)
 target_link_libraries(graphics-v3d-vali-fixture PUBLIC graphics-v3d-vali graphics-host-transport
-    graphics-test-backend graphics-test-protocol graphics-shm graphics-host-shm)
+    graphics-test-backend graphics-test-protocol graphics-shm graphics-host-shm graphics-v3d-double
+    graphics-v3d-model)
 target_compile_options(graphics-v3d-vali-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-# The fixture writes wrong answers into two replies of the service, between the
-# service and the wire. See V3DTestReplyFault in v3d_vali_fixture.h.
+# The fixture writes wrong answers into three replies of the service, between
+# the service and the wire. See V3DTestReplyFault in v3d_vali_fixture.h. It
+# also copies what the layer sends with submit_cl and the completion it gets
+# back, on the client side. See V3DTestSubmitRecord.
 target_link_options(graphics-v3d-vali-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_create_mapping_response
-    -Wl,--wrap=ctt_graphics_export_buffer_view_response)
+    -Wl,--wrap=ctt_graphics_export_buffer_view_response
+    -Wl,--wrap=ctt_graphics_v3d_describe_gpu_response
+    -Wl,--wrap=ctt_graphics_v3d_submit_cl
+    -Wl,--wrap=ctt_graphics_v3d_submit_cl_result)
 
-foreach(TEST device handles buffer sync sync_file)
+foreach(TEST device handles buffer sync sync_file param submit submit_lifetime many_buffers session wait hardware)
     string(REPLACE "_" "-" TEST_NAME ${TEST})
     add_executable(graphics-v3d-vali-${TEST_NAME}-test v3d_vali_${TEST}_test.c)
     target_link_libraries(graphics-v3d-vali-${TEST_NAME}-test PRIVATE graphics-v3d-vali-fixture)
@@ -303,3 +440,204 @@ foreach(TEST device handles buffer sync sync_file)
     add_test(NAME graphics-v3d-vali-${TEST_NAME} COMMAND graphics-v3d-vali-${TEST_NAME}-test)
     set_tests_properties(graphics-v3d-vali-${TEST_NAME} PROPERTIES TIMEOUT 60)
 endforeach()
+
+# The V3D driver's own decoder of the GPU parameters, compiled unchanged, so
+# the parameter test checks the layer's answers the way the driver reads them.
+# Mesa's build sets the byte order for util/u_endian.h, so this does too.
+# v3d_vali_page_size.c stands in for util/os_misc.c, which the test does not build.
+include(TestBigEndian)
+test_big_endian(V3D_VALI_BIG_ENDIAN)
+if(V3D_VALI_BIG_ENDIAN)
+    set(V3D_VALI_LITTLE_ENDIAN 0)
+else()
+    set(V3D_VALI_LITTLE_ENDIAN 1)
+endif()
+add_library(graphics-v3d-vali-device-info STATIC
+    ${MESA_ROOT}/src/broadcom/common/v3d_device_info.c
+    v3d_vali_page_size.c)
+target_include_directories(graphics-v3d-vali-device-info SYSTEM PUBLIC
+    ${MESA_ROOT}/include ${MESA_ROOT}/src ${MESA_ROOT}/src/broadcom)
+target_compile_definitions(graphics-v3d-vali-device-info PUBLIC
+    UTIL_ARCH_LITTLE_ENDIAN=${V3D_VALI_LITTLE_ENDIAN}
+    UTIL_ARCH_BIG_ENDIAN=${V3D_VALI_BIG_ENDIAN}
+    HAVE_PTHREAD HAVE_STRUCT_TIMESPEC)
+target_link_libraries(graphics-v3d-vali-device-info PUBLIC graphics-v3d-vali-mesa)
+target_link_libraries(graphics-v3d-vali-param-test PRIVATE graphics-v3d-vali-device-info)
+
+# The V3D board test program (testing/target/v3dtest). Its tests, their
+# shared steps, the render lists and the triangle tables are built unchanged
+# for the host. Its main file finds the driver through deviced and is not
+# built here. V3D_TEST_DIR may point to a copy of the program's sources, so a
+# mutation check can change the copy.
+set(V3D_TEST_DIR ${VALI_ROOT}/testing/target/v3dtest CACHE PATH "Sources of the V3D board test program")
+add_library(graphics-v3d-test-run STATIC
+    ${V3D_TEST_DIR}/test_run.c
+    ${V3D_TEST_DIR}/test_calls.c
+    ${V3D_TEST_DIR}/test_views.c)
+add_dependencies(graphics-v3d-test-run contract_servers)
+target_include_directories(graphics-v3d-test-run PUBLIC ${V3D_TEST_DIR} ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(graphics-v3d-test-run PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(graphics-v3d-test-run PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
+target_compile_options(graphics-v3d-test-run PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-v3d-test-run PUBLIC graphics-clients graphics-host-shm)
+
+add_library(graphics-v3d-clear STATIC ${V3D_TEST_DIR}/clear.c ${V3D_TEST_DIR}/render_list.c)
+target_compile_options(graphics-v3d-clear PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-v3d-clear PUBLIC graphics-v3d-test-run)
+
+# The triangle tables, their loader, the tiled layout and the check of the
+# picture. They need neither Gracht nor the driver.
+add_library(graphics-v3d-triangle-tables STATIC
+    ${V3D_TEST_DIR}/triangle_job_v42.c
+    ${V3D_TEST_DIR}/triangle_job_v71.c
+    ${V3D_TEST_DIR}/triangle_load.c
+    ${V3D_TEST_DIR}/triangle_image.c
+    ${V3D_TEST_DIR}/tiling.c)
+target_include_directories(graphics-v3d-triangle-tables PUBLIC ${V3D_TEST_DIR})
+target_compile_options(graphics-v3d-triangle-tables PRIVATE -Wall -Wextra -Werror)
+
+add_library(graphics-v3d-triangle STATIC ${V3D_TEST_DIR}/triangle.c)
+target_compile_options(graphics-v3d-triangle PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-v3d-triangle PUBLIC graphics-v3d-test-run graphics-v3d-triangle-tables)
+
+add_library(graphics-v3d-reset STATIC ${V3D_TEST_DIR}/reset.c)
+target_compile_options(graphics-v3d-reset PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-v3d-reset PUBLIC graphics-v3d-clear)
+
+# The board test program's last line from the results of its four tests.
+add_executable(graphics-v3d-test-verdict-test v3d_test_verdict_test.c)
+target_link_libraries(graphics-v3d-test-verdict-test PRIVATE graphics-v3d-test-run)
+target_compile_options(graphics-v3d-test-verdict-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-test-verdict COMMAND graphics-v3d-test-verdict-test)
+set_tests_properties(graphics-v3d-test-verdict PROPERTIES TIMEOUT 20)
+
+# The same render lists packed by Mesa's packer, once for each GPU version.
+# The pack headers come from Mesa's own generator and packet description, as
+# in Mesa's build (src/broadcom/cle/meson.build).
+set(V3D_CLEAR_PACK_DIR ${CMAKE_CURRENT_BINARY_DIR}/mesa-pack)
+foreach(VERSION 42 71)
+    set(PACK_HEADER ${V3D_CLEAR_PACK_DIR}/cle/v3d_packet_v${VERSION}_pack.h)
+    add_custom_command(OUTPUT ${PACK_HEADER}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${V3D_CLEAR_PACK_DIR}/cle
+        COMMAND ${Python3_EXECUTABLE} ${MESA_ROOT}/src/broadcom/cle/gen_pack_header.py
+            ${MESA_ROOT}/src/broadcom/cle/v3d_packet.xml ${VERSION} > ${PACK_HEADER}
+        DEPENDS ${MESA_ROOT}/src/broadcom/cle/gen_pack_header.py ${MESA_ROOT}/src/broadcom/cle/v3d_packet.xml)
+    add_library(graphics-v3d-clear-mesa${VERSION} STATIC v3d_clear_mesa.c ${PACK_HEADER})
+    target_include_directories(graphics-v3d-clear-mesa${VERSION} SYSTEM PRIVATE
+        ${V3D_CLEAR_PACK_DIR} ${MESA_ROOT}/include ${MESA_ROOT}/src ${MESA_ROOT}/src/broadcom)
+    target_compile_definitions(graphics-v3d-clear-mesa${VERSION} PRIVATE V3D_VERSION=${VERSION}
+        UTIL_ARCH_LITTLE_ENDIAN=${V3D_VALI_LITTLE_ENDIAN}
+        UTIL_ARCH_BIG_ENDIAN=${V3D_VALI_BIG_ENDIAN})
+    target_compile_options(graphics-v3d-clear-mesa${VERSION} PRIVATE -Wall -Wextra -Werror)
+endforeach()
+
+add_executable(graphics-v3d-clear-list-test v3d_clear_list_test.c)
+target_link_libraries(graphics-v3d-clear-list-test PRIVATE graphics-v3d-reset graphics-v3d-clear graphics-v3d-clear-mesa42
+    graphics-v3d-clear-mesa71)
+target_compile_options(graphics-v3d-clear-list-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-clear-list COMMAND graphics-v3d-clear-list-test)
+
+# The board test program against the V3D module on the register model
+# (v3d_program_fixture.h). The fixture changes one describe_gpu reply through
+# a wrapper, to report an unknown GPU, can change the GPU address of one
+# create_mapping reply, and records the replies of the release operations, to
+# check their order. It also records the program's
+# create_buffer, submit_cl, wait_completion and export_buffer_view requests,
+# and the device uses the hardware library begins and ends, to check that a
+# job names its buffers with the right modes and that their uses cover it.
+add_library(graphics-v3d-program-fixture STATIC v3d_program_fixture.c)
+target_link_libraries(graphics-v3d-program-fixture PUBLIC graphics-v3d-test-run graphics-v3d-module-fixture)
+target_compile_options(graphics-v3d-program-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_options(graphics-v3d-program-fixture INTERFACE
+    -Wl,--wrap=ctt_graphics_v3d_describe_gpu_response
+    -Wl,--wrap=ctt_graphics_release_completion_response
+    -Wl,--wrap=ctt_graphics_release_mapping_response
+    -Wl,--wrap=ctt_graphics_release_buffer_response
+    -Wl,--wrap=ctt_graphics_release_context_response
+    -Wl,--wrap=ctt_graphics_close_response
+    -Wl,--wrap=ctt_graphics_create_buffer
+    -Wl,--wrap=ctt_graphics_create_buffer_result
+    -Wl,--wrap=ctt_graphics_create_mapping_response
+    -Wl,--wrap=ctt_graphics_v3d_submit_cl
+    -Wl,--wrap=ctt_graphics_wait_completion_result
+    -Wl,--wrap=ctt_graphics_export_buffer_view
+    -Wl,--wrap=DMABeginUse
+    -Wl,--wrap=DMAEndUse)
+
+add_executable(graphics-v3d-clear-test v3d_clear_test.c)
+target_link_libraries(graphics-v3d-clear-test PRIVATE graphics-v3d-clear graphics-v3d-program-fixture)
+target_compile_options(graphics-v3d-clear-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-clear COMMAND graphics-v3d-clear-test)
+
+# The reset test of the board test program against the V3D module on the
+# register model, with the same fixture.
+add_executable(graphics-v3d-reset-test v3d_reset_test.c)
+target_link_libraries(graphics-v3d-reset-test PRIVATE graphics-v3d-reset graphics-v3d-program-fixture)
+target_compile_options(graphics-v3d-reset-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-reset COMMAND graphics-v3d-reset-test)
+set_tests_properties(graphics-v3d-reset PROPERTIES TIMEOUT 120)
+set_tests_properties(graphics-v3d-clear-list graphics-v3d-clear PROPERTIES TIMEOUT 60)
+
+# The triangle test of the board test program. graphics-v3d-triangle-tables
+# checks the tables as checked in, the rules of a table and the loader, with
+# no Mesa build. graphics-v3d-triangle-tiling compares the program's tiled
+# layout with Mesa's own v3d_tiling.c, compiled for the host. Mesa's format
+# header u_format_gen.h is generated the way Mesa's build makes it
+# (src/util/format/meson.build), which needs Python's yaml module.
+# graphics-v3d-triangle runs the test's steps against the V3D module on the
+# register model, with a GPU stand-in that stores its picture through Mesa's
+# tiling code.
+add_executable(graphics-v3d-triangle-tables-test v3d_triangle_tables_test.c)
+target_link_libraries(graphics-v3d-triangle-tables-test PRIVATE graphics-v3d-triangle-tables graphics-v3d-module)
+target_compile_options(graphics-v3d-triangle-tables-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-triangle-tables COMMAND graphics-v3d-triangle-tables-test)
+
+set(V3D_TRIANGLE_FORMAT_DIR ${CMAKE_CURRENT_BINARY_DIR}/mesa-format)
+set(V3D_TRIANGLE_FORMAT_HEADER ${V3D_TRIANGLE_FORMAT_DIR}/util/format/u_format_gen.h)
+add_custom_command(OUTPUT ${V3D_TRIANGLE_FORMAT_HEADER}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${V3D_TRIANGLE_FORMAT_DIR}/util/format
+    COMMAND ${Python3_EXECUTABLE} ${MESA_ROOT}/src/util/format/u_format_table.py
+        ${MESA_ROOT}/src/util/format/u_format.yaml --enums > ${V3D_TRIANGLE_FORMAT_HEADER}
+    DEPENDS ${MESA_ROOT}/src/util/format/u_format_table.py ${MESA_ROOT}/src/util/format/u_format.yaml
+        ${MESA_ROOT}/src/util/format/u_format_pack.py ${MESA_ROOT}/src/util/format/u_format_parse.py)
+add_library(graphics-v3d-triangle-mesa STATIC
+    v3d_triangle_tiling_mesa.c
+    ${MESA_ROOT}/src/broadcom/common/v3d_tiling.c
+    ${V3D_TRIANGLE_FORMAT_HEADER})
+target_include_directories(graphics-v3d-triangle-mesa SYSTEM PRIVATE ${V3D_TRIANGLE_FORMAT_DIR}
+    ${MESA_ROOT}/include ${MESA_ROOT}/src ${MESA_ROOT}/src/gallium/include ${MESA_ROOT}/src/broadcom)
+target_compile_definitions(graphics-v3d-triangle-mesa PRIVATE HAVE_PTHREAD HAVE_STRUCT_TIMESPEC
+    UTIL_ARCH_LITTLE_ENDIAN=${V3D_VALI_LITTLE_ENDIAN}
+    UTIL_ARCH_BIG_ENDIAN=${V3D_VALI_BIG_ENDIAN})
+set_source_files_properties(v3d_triangle_tiling_mesa.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+
+add_executable(graphics-v3d-triangle-tiling-test v3d_triangle_tiling_test.c)
+target_link_libraries(graphics-v3d-triangle-tiling-test PRIVATE graphics-v3d-triangle-tables
+    graphics-v3d-triangle-mesa)
+target_compile_options(graphics-v3d-triangle-tiling-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-triangle-tiling COMMAND graphics-v3d-triangle-tiling-test)
+
+add_executable(graphics-v3d-triangle-test v3d_triangle_test.c)
+target_link_libraries(graphics-v3d-triangle-test PRIVATE graphics-v3d-triangle graphics-v3d-program-fixture
+    graphics-v3d-triangle-mesa)
+target_compile_options(graphics-v3d-triangle-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-triangle COMMAND graphics-v3d-triangle-test)
+set_tests_properties(graphics-v3d-triangle-tables graphics-v3d-triangle-tiling graphics-v3d-triangle
+    PROPERTIES TIMEOUT 60)
+
+# The analysis of the triangle recorder (testing/v3drecord/record.py) on made
+# up recordings, each with one broken rule. Needs no Mesa build.
+add_test(NAME graphics-v3d-record-analysis
+    COMMAND ${Python3_EXECUTABLE} ${VALI_ROOT}/testing/v3drecord/record_test.py)
+set_tests_properties(graphics-v3d-record-analysis PROPERTIES TIMEOUT 60)
+
+# Optional: record the triangle job again from a native Mesa build and
+# compare the tables with the checked-in ones (testing/v3drecord/README.md).
+# Off unless V3D_RECORD_MESA_BUILD names the build directory.
+set(V3D_RECORD_MESA_BUILD "" CACHE PATH "Native Mesa build directory for graphics-v3d-triangle-record")
+if(V3D_RECORD_MESA_BUILD)
+    add_test(NAME graphics-v3d-triangle-record
+        COMMAND ${Python3_EXECUTABLE} ${VALI_ROOT}/testing/v3drecord/record.py
+            --mesa-build ${V3D_RECORD_MESA_BUILD} --work ${CMAKE_CURRENT_BINARY_DIR}/v3d-record --compare)
+    set_tests_properties(graphics-v3d-triangle-record PROPERTIES TIMEOUT 600)
+endif()

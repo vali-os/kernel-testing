@@ -112,8 +112,8 @@ MUTATIONS = (
      "if (result == SDCardSetupNoCard && card->Kind == SDCardKindSd &&",
      "if (result != SDCardSetupReady && card->Kind == SDCardKindSd &&"),
     ("idle check with the SD card error mask", "card.h",
-     "request->CardErrorMask = SDCardR1ErrorMask(card);",
-     "request->CardErrorMask = SD_R1_ERROR_MASK;"),
+     "request->CardErrorMask = SDCardR1ErrorMask(card);\n    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;\n}",
+     "request->CardErrorMask = SD_R1_ERROR_MASK;\n    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;\n}"),
     ("MMC width ladder skips four lines", "slot_recovery.c",
      "        slot->WidthLimit = SDCardWidthLimitFourLines;",
      "        slot->WidthLimit = SDCardWidthLimitOneLine;"),
@@ -214,6 +214,37 @@ MUTATIONS = (
     ("the step to one data line is counted as a failed setup", "slot_recovery.c",
      "        slot->WidthLimit = SDCardWidthLimitOneLine;\n        return true;",
      "        slot->WidthLimit = SDCardWidthLimitOneLine;\n        return false;"),
+    ("request to tune again not handed to the slot", "slot.c",
+     "        case SDHostEventRetuneWanted:\n            __OnRetuneWanted(slot);\n            return;\n",
+     ""),
+    ("request to tune again ignored in Ready", "slot.c",
+     "            if (SDCardWantRetune(&slot->Card)) {",
+     "            if (false && SDCardWantRetune(&slot->Card)) {"),
+    ("request to tune again ignored in Checking", "slot.c",
+     "        case SDSlotStateChecking:\n            // The disk's next chunk tunes first",
+     "            // The disk's next chunk tunes first"),
+    ("request to tune again unexpected during setup and leaving", "slot.c",
+     "        case SDSlotStateEmpty:\n"
+     "        case SDSlotStateSettingUp:\n"
+     "        case SDSlotStateReinitialising:\n"
+     "        case SDSlotStateLeaving:\n"
+     "        case SDSlotStateFailed:\n"
+     "            // No card is in use, or card setup runs, which tunes anyway.\n"
+     "            return;\n",
+     ""),
+    ("DDR50 card without a tuning result tuned again", "sd_setup.c",
+     "        card->Tuning = SDCardTuningTuned;\n        return SDVerdictNext();\n    }\n    if (card->Timing == SDBusTimingSdDdr50) {",
+     "        card->Tuning = SDCardTuningTuned;\n        return SDVerdictNext();\n    }\n    if (card->Timing == SDBusTimingSdDdr50) {\n"
+     "        card->Tuning = SDCardTuningTuned;"),
+    ("SD card not tuned again after its setup tuning", "sd_setup.c",
+     "        card->Tuning = SDCardTuningTuned;\n        return SDVerdictNext();",
+     "        return SDVerdictNext();"),
+    ("MMC device not tuned again after its setup tuning", "mmc_setup.c",
+     "    card->Tuning = SDCardTuningTuned;\n    return SDVerdictNext();",
+     "    (void)card;\n    return SDVerdictNext();"),
+    ("failed new tuning not taken to recovery", "sectors.c",
+     "    return SDVerdictFail(result->Status);\n}",
+     "    return SDVerdictEnd(OS_EOK);\n}"),
 )
 
 

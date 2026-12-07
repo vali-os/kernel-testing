@@ -11,7 +11,9 @@
  *   token part lives in shm_host_tokens.c.
  * - CPU sessions on the same storage exclude each other: readers together,
  *   a writer alone. Sessions of the service and of a client count the same.
- * It does not model page tables, caches, DMA, waiting begins or a second
+ *   Device uses of the host DMA model (dma_host.c) take part in the same
+ *   rule, for the whole storage.
+ * It does not model page tables, caches, waiting begins or a second
  * process. See README.md for the full list.
  */
 #define _GNU_SOURCE
@@ -393,6 +395,13 @@ __Begin(
             return OS_EBUSY;
         }
     }
+    // An active device use of the storage keeps the CPU out the same way:
+    // a device that may write keeps out every session, and a reading device
+    // keeps out writers.
+    if (access->Attachment->Storage->DeviceWriteUses != 0 ||
+        (parameters->Write && access->Attachment->Storage->DeviceReadUses != 0)) {
+        return OS_EBUSY;
+    }
     access->State = parameters->Write ? __HostAccessWriting : __HostAccessReading;
     g_graphicsShmHost.ActiveSessions++;
     if (parameters->Write) {
@@ -401,6 +410,26 @@ __Begin(
         g_graphicsShmHost.ReadBegins++;
     }
     return OS_EOK;
+}
+
+bool
+GraphicsShmHostCpuConflicts(
+    _In_    const struct GraphicsShmHostStorage* storage,
+    _In_    bool                                 deviceWrites)
+{
+    uint32_t i;
+
+    for (i = 0; i < SHM_HOST_CAPACITY; i++) {
+        const struct __HostAccess* access = &g_accesses[i];
+
+        if (access->ID == 0 || access->State == __HostAccessIdle || access->Attachment->Storage != storage) {
+            continue;
+        }
+        if (deviceWrites || access->State == __HostAccessWriting) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static oserr_t

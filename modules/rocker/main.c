@@ -7,6 +7,7 @@
  * network ports are needed. Register source:
  * https://github.com/qemu/qemu/blob/master/hw/net/rocker/rocker_hw.h
  */
+#include <ddk/dma.h>
 #include <ddk/interrupts/pci.h>
 #include <ddk/devices/bus.h>
 #include <ddk/convert.h>
@@ -33,6 +34,8 @@ struct __RockerTest {
     _Atomic(unsigned int) Counts[TEST_VECTORS];
     unsigned int Expected[TEST_VECTORS];
     unsigned int Acquired;
+    // DMA binding, which deviced requires before it turns on bus mastering.
+    struct DMAContext* Dma;
 };
 
 static struct __RockerTest* g_test;
@@ -130,6 +133,14 @@ __Run(
     size_t command;
     oserr_t status;
 
+    // A message is a write by the device, so it needs bus mastering, and
+    // deviced only turns that on for a driver that holds a DMA binding
+    // (DmDmaCheckControlLocked). The test does no DMA of its own.
+    status = DMAOpen(test->Device->Base.Id, UINT64_MAX, &test->Dma);
+    if (status != OS_EOK) {
+        ERROR("ROCKER MSI-X DMA binding failed: %u", status);
+        return status;
+    }
     status = OSDeviceIOCtl(test->Device->Base.Id, OSIOCTLREQUEST_BUS_CONTROL, &control, sizeof(control));
     if (status != OS_EOK) {
         return status;
@@ -271,6 +282,9 @@ ctt_driver_register_device_invocation(
         if (cleanup == OS_EOK) {
             g_test->Acquired--;
         }
+    }
+    if (cleanup == OS_EOK) {
+        cleanup = DMAClose(&g_test->Dma);
     }
     if (status == OS_EOK && cleanup == OS_EOK) {
         WARNING("ROCKER MSI-X self-test: PASS (306 messages, 3 vectors, 3 reservations, 6 enable/disable cycles)");

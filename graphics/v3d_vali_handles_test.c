@@ -26,11 +26,9 @@
     } while (0)
 
 static const unsigned long g_unconnected[] = {
-    DRM_IOCTL_V3D_GET_PARAM,
     DRM_IOCTL_V3D_GET_BO_OFFSET,
     DRM_IOCTL_GEM_OPEN,
     DRM_IOCTL_GEM_FLINK,
-    DRM_IOCTL_V3D_SUBMIT_CL,
     DRM_IOCTL_V3D_SUBMIT_TFU,
     DRM_IOCTL_V3D_SUBMIT_CSD,
     DRM_IOCTL_V3D_SUBMIT_CPU,
@@ -86,6 +84,12 @@ __WrongDevices(
     struct drm_v3d_mmap_bo map = { .handle = 1 };
     struct drm_v3d_wait_bo wait = { .handle = 1 };
     struct drm_gem_close close = { .handle = 1 };
+    struct drm_v3d_get_param param = { .param = DRM_V3D_PARAM_V3D_CORE0_IDENT0 };
+    uint32_t handles[1] = { 1 };
+    struct drm_v3d_submit_cl submit = {
+        .bo_handles = (uintptr_t)handles,
+        .bo_handle_count = 1
+    };
     uint32_t syncobj = 0x10001;
     int file;
     size_t i;
@@ -93,6 +97,10 @@ __WrongDevices(
     V3DTestResetCounts();
     for (i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
         int fd = wrong[i];
+
+        EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_GET_PARAM, &param), EBADF);
+        EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, &submit), EBADF);
+        assert(param.value == 0);
 
         EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_CREATE_BO, &create), EBADF);
         EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &map), EBADF);
@@ -160,6 +168,8 @@ __WrongBuffers(
     create.size = 0;
     EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_CREATE_BO, &create), EINVAL);
     EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_CREATE_BO, NULL), EFAULT);
+    EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_GET_PARAM, NULL), EFAULT);
+    EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, NULL), EFAULT);
     map.handle = fresh;
     map.flags = 1;
     EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &map), EINVAL);

@@ -10,19 +10,28 @@
 #include "shm_host.h"
 #include <os/types/grants.h>
 
-// Entries in each table of the model.
-#define SHM_HOST_CAPACITY 64U
+// Entries in each table of the model. The V3D many buffers test keeps 1000
+// buffers alive, each with its own storage and attachment.
+#define SHM_HOST_CAPACITY 1024U
 
 /**
  * One SHM storage object.
  * Descriptor: memfd holding the bytes. Mappings stay valid after it closes.
- * References: Attachments plus exports that are not revoked.
+ * References: Attachments, exports that are not revoked, and DMA mappings of
+ *             the host DMA model (dma_host.c).
+ * DeviceReadUses, DeviceWriteUses: Active DMA uses of the storage by devices
+ *             that only read it, and by devices that may write it. A CPU
+ *             session conflicts with them as with another session: a CPU
+ *             reader runs beside device readers, and every other mix waits.
+ *             The model counts uses for the whole storage, not for ranges.
  */
 struct GraphicsShmHostStorage {
     int          Descriptor;
     size_t       Capacity;
     unsigned int Flags;
     uint32_t     References;
+    uint32_t     DeviceReadUses;
+    uint32_t     DeviceWriteUses;
 };
 
 enum GraphicsShmHostAttachmentKind {
@@ -99,6 +108,18 @@ oserr_t
 GraphicsShmHostFindAttachment(
     _In_    uuid_t                             id,
     _Out_   struct GraphicsShmHostAttachment** attachmentOut);
+
+/**
+ * @brief Tell whether an active CPU session on a storage object conflicts
+ *        with a device use. A device that may write conflicts with every
+ *        active session. A device that only reads conflicts with a writer.
+ * @param storage The storage object.
+ * @param deviceWrites Whether the device may write the storage.
+ */
+bool
+GraphicsShmHostCpuConflicts(
+    _In_    const struct GraphicsShmHostStorage* storage,
+    _In_    bool                                 deviceWrites);
 
 /** @brief System call 70, GrantTokenCreate. */
 oserr_t

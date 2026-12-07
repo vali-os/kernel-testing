@@ -209,7 +209,7 @@ dsfree(
     free(allocation);
 }
 
-void
+oserr_t
 dswait(
     _In_ OSFutexParameters_t* options,
     _In_ OSAsyncContext_t*    async)
@@ -217,6 +217,7 @@ dswait(
     (void)options;
     (void)async;
     CHECK(0);
+    return OS_EOK;
 }
 
 void

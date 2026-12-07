@@ -11,6 +11,13 @@
  * opens gets its own real connection through a transport this fixture
  * supplies (v3d_vali_device_open_transport).
  *
+ * The V3D kinds of the service run a core of the V3D backend kind instead,
+ * with the V3D extension attached and the V3D hardware double
+ * (v3d_double.h) as its device. Storage, client views and the fixture's
+ * clock stay the same. These kinds serve GET_PARAM and SUBMIT_CL. Their jobs
+ * are the double's, so the test fill of the test protocol must not be used
+ * with them.
+ *
  * Everything runs on one thread. When the layer waits for a reply, the
  * fixture's transport runs the server: it handles the requests that arrived,
  * and when the reply is still missing it makes one progress call of the
@@ -23,9 +30,14 @@
  * The fixture switches to the service group while it runs the server.
  */
 #include "backend.h"
+#include "v3d_double.h"
+#include "v3d_model.h"
+#include <graphics/v3d_backend.h>
 #include <graphics/protocol.h>
 #include <gracht/client.h>
 #include <gracht/server.h>
+#include <ctt_graphics_v3d_service.h>
+#include <drm-uapi/v3d_drm.h>
 #include <v3d_vali_private.h>
 
 /** Whether the test device moves forward while a call waits for its reply. */
@@ -41,7 +53,16 @@ enum V3DTestServiceKind {
     // A backend without memory callbacks: no GPU mappings (feature bit 1).
     V3DTestServiceNoMappings,
     // Storage without client view callbacks: no client views (feature bit 2).
-    V3DTestServiceNoClientViews
+    V3DTestServiceNoClientViews,
+    // The V3D backend kind with the V3D extension and the double of a V3D
+    // 4.2 (Raspberry Pi 4). Limits: see V3D_TEST_V3D_MAX_BUFFERS.
+    V3DTestServiceV3d42,
+    // The same with the double of a V3D 7.1 (Raspberry Pi 5).
+    V3DTestServiceV3d71,
+    // The V3D backend kind with the V3D extension on the real hardware
+    // library (graphics-v3d-hardware), which runs on the register model of a
+    // V3D 4.2 and the host DMA model. Limits as for V3DTestServiceV3d42.
+    V3DTestServiceHardware42
 };
 
 /** GPU addresses the fixture's memory callbacks hand to the core. */
@@ -65,7 +86,40 @@ enum V3DTestReplyFault {
     // export_buffer_view reports a size one byte larger than the buffer.
     V3DTestReplyWrongViewSize,
     // export_buffer_view sends a token one byte shorter than the buffer.
-    V3DTestReplyShortView
+    V3DTestReplyShortView,
+    // describe_gpu reports a service that cannot run command lists: feature
+    // bit 0 is clear.
+    V3DTestReplyNoCommandLists,
+    // describe_gpu reports every feature bit set, also those the layer does
+    // not serve.
+    V3DTestReplyAllFeatures,
+    // describe_gpu reports no session jobs: feature bit 9 is clear, so the
+    // layer sends list jobs.
+    V3DTestReplyNoSessionJobs
+};
+
+// Entries of each list that V3DTestSubmitRecord keeps.
+#define V3D_TEST_RECORDED_ENTRIES 8U
+
+/**
+ * What the layer sent in its graphics_v3d.submit_cl calls, copied by the
+ * fixture on the client side, before the call reaches the wire.
+ * Sent: Number of submit_cl calls sent, also those the service refused.
+ * RequestId, PreviousRequestId: The request IDs of the last two calls.
+ * Commands: The command list of the last call. Its arrays point into
+ *           Accesses and the two dependency arrays, which hold at most
+ *           V3D_TEST_RECORDED_ENTRIES entries each.
+ * Completion: The completion of the last reply that had status OS_EOK.
+ */
+struct V3DTestSubmitRecord {
+    uint32_t                          Sent;
+    uint64_t                          RequestId;
+    uint64_t                          PreviousRequestId;
+    struct ctt_graphicsv3dcommandlist Commands;
+    struct ctt_graphicsv3daccess      Accesses[V3D_TEST_RECORDED_ENTRIES];
+    struct ctt_graphicsobjectref      BinningDependencies[V3D_TEST_RECORDED_ENTRIES];
+    struct ctt_graphicsobjectref      RenderingDependencies[V3D_TEST_RECORDED_ENTRIES];
+    struct ctt_graphicsobjectref      Completion;
 };
 
 /** Lifecycle of one device connection of the fixture. */
@@ -96,6 +150,16 @@ struct V3DTestDevice {
 
 /**
  * Fixture state and fault controls.
+ * Backend: The test backend of the core, for the kinds without V3D.
+ * Kind: What the service offers.
+ * Gpu, Extension: The double and the V3D extension, for the V3D kinds. The
+ *                 test backend of these kinds is Gpu.Test.
+ * Model, Dma, Hardware: The register model, the DMA context and the hardware
+ *                 library, for V3DTestServiceHardware42. Each progress call
+ *                 does what the module does: the interrupt handler's bits,
+ *                 core progress and the timer entry point. The model moves
+ *                 one tick on each progress call while Mode is
+ *                 V3DTestDeviceRunning.
  * Mode: See enum V3DTestDeviceMode.
  * AddressFault, ReplyFault: See the enums. Each stays until the test resets it.
  * SkipReplies, LoseReplies: After SkipReplies more replies, the transport
@@ -107,9 +171,16 @@ struct V3DTestDevice {
  * Calls: Calls the layer sent. ProgressSteps: Progress calls made while a
  *        call waited for its reply.
  * TransportsClosed: Transports the layer has closed.
+ * Submits: What the layer sent with submit_cl.
  */
 struct V3DTestFixture {
     struct GraphicsTestBackend Backend;
+    enum V3DTestServiceKind    Kind;
+    struct GraphicsV3dDouble   Gpu;
+    struct GraphicsV3d*        Extension;
+    struct V3dModel            Model;
+    struct DMAContext*         Dma;
+    struct GraphicsV3dBackend* Hardware;
     struct GraphicsService*    Service;
     gracht_server_t*           Server;
     int                        Listener;
@@ -126,6 +197,7 @@ struct V3DTestFixture {
     uint32_t                   Calls;
     uint32_t                   ProgressSteps;
     uint32_t                   TransportsClosed;
+    struct V3DTestSubmitRecord Submits;
 };
 
 extern struct V3DTestFixture g_v3dTest;
@@ -133,6 +205,19 @@ extern struct V3DTestFixture g_v3dTest;
 // Test service limits. Two sessions, each with these limits.
 #define V3D_TEST_MAX_BUFFERS      4U
 #define V3D_TEST_MAX_BUFFER_BYTES 8192U
+// The V3D kinds allow more buffers than one job may name, so a test can name
+// too many, and fewer jobs than a test can submit.
+#define V3D_TEST_V3D_MAX_BUFFERS      6U
+#define V3D_TEST_MAX_JOBS             8U
+#define V3D_TEST_MAX_JOB_ACCESSES     4U
+#define V3D_TEST_MAX_JOB_DEPENDENCIES 2U
+
+/**
+ * @brief The test backend of the running service: Backend, or Gpu.Test for
+ *        the V3D kinds. Device ticks, live jobs and live mappings are kept there.
+ */
+struct GraphicsTestBackend*
+V3DTestBackend(void);
 
 /**
  * @brief Create the full service, listen and attach the common and test
@@ -152,6 +237,34 @@ void
 V3DTestStartService(
     _In_    const char*             name,
     _In_    enum V3DTestServiceKind kind);
+
+/**
+ * @brief V3DTestStartService for a V3D kind whose jobs may wait for fewer
+ *        completions than V3D_TEST_MAX_JOB_DEPENDENCIES.
+ * @param kind V3DTestServiceV3d42 or V3DTestServiceV3d71.
+ * @param maxDependencies MaxJobDependencies of the core.
+ */
+void
+V3DTestStartV3d(
+    _In_    const char*             name,
+    _In_    enum V3DTestServiceKind kind,
+    _In_    uint32_t                maxDependencies);
+
+/** @brief The limits of a V3D kind core when the test names none. */
+struct GraphicsResourceLimits
+V3DTestV3dLimits(void);
+
+/**
+ * @brief V3DTestStartService for a V3D kind with chosen limits.
+ * @param kind V3DTestServiceV3d42 or V3DTestServiceV3d71.
+ * @param limits Resource limits of each of the two sessions. Read during the
+ *               start only.
+ */
+void
+V3DTestStartV3dWithLimits(
+    _In_    const char*                          name,
+    _In_    enum V3DTestServiceKind              kind,
+    _In_    const struct GraphicsResourceLimits* limits);
 
 /**
  * @brief Detach, destroy the service and check that nothing is left alive.
@@ -292,5 +405,55 @@ uint64_t
 V3DTestQueryAddress(
     _InOut_ struct V3DTestDevice* device,
     _In_    uint32_t              handle);
+
+// Sizes and offsets of a scene, see struct V3DTestScene.
+#define V3D_TEST_SCENE_LIST_BYTES     4096U
+#define V3D_TEST_SCENE_TILE_BYTES     8192U
+#define V3D_TEST_SCENE_STATE_BYTES    4096U
+#define V3D_TEST_SCENE_TARGET_BYTES   4096U
+#define V3D_TEST_SCENE_BINNING_LENGTH 256U
+#define V3D_TEST_SCENE_RENDERING      2048U
+#define V3D_TEST_SCENE_RENDER_LENGTH  512U
+
+/**
+ * The buffers of a typical command list job, made through CREATE_BO in this
+ * order:
+ * Lists: The binning list at offset 0 and the rendering list at
+ *        V3D_TEST_SCENE_RENDERING.
+ * TileAllocation, TileState: The tile memory, a whole buffer each.
+ * Target: A render target that the lists reach.
+ * Handles: The four handles, in the order above. The job names them so.
+ * Addresses: The GPU address of each buffer, from CREATE_BO.
+ */
+struct V3DTestScene {
+    uint32_t Lists;
+    uint32_t TileAllocation;
+    uint32_t TileState;
+    uint32_t Target;
+    uint32_t Handles[4];
+    uint32_t Addresses[4];
+};
+
+/** @brief Create the buffers of a scene. Failures abort the test. */
+void
+V3DTestCreateScene(
+    _In_    int                  fd,
+    _Out_   struct V3DTestScene* sceneOut);
+
+/** @brief Close the buffers of a scene. Failures abort the test. */
+void
+V3DTestCloseScene(
+    _In_    int                        fd,
+    _In_    const struct V3DTestScene* scene);
+
+/**
+ * @brief Fill a SUBMIT_CL request for the typical job of a scene, as
+ *        v3d_job_submit fills it: both lists, the tile memory, and the four
+ *        handles. No input and no output sync object.
+ */
+void
+V3DTestSceneJob(
+    _In_    const struct V3DTestScene* scene,
+    _Out_   struct drm_v3d_submit_cl*  submitOut);
 
 #endif

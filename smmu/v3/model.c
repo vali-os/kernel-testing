@@ -80,6 +80,11 @@ void kfree(void* data)
     free(data);
 }
 
+// The sparse array of stream table records allocates its leaves here, so
+// leaves count in g_heapCount and follow g_failHeapAfter like any kmalloc.
+void* dsalloc(size_t length) { return kmalloc(length); }
+void dsfree(void* data) { kfree(data); }
+
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
 {
     va_list arguments;
@@ -175,6 +180,9 @@ oserr_t MemorySpaceMap(MemorySpace_t* space, struct MemorySpaceMapOptions* optio
     assert(options->Flags == expected);
     assert(options->PlacementFlags == (MAPPING_PHYSICAL_CONTIGUOUS | MAPPING_VIRTUAL_GLOBAL));
     if (g_failMap) return OS_EOOM;
+    // The pool is the only memory these models map. A slow mapping stands
+    // for a slow pool allocation.
+    g_smmuv3Model.Now += g_smmuv3Model.AllocationDelayNs;
     g_mapping = aligned_alloc(4096, options->Length);
     assert(g_mapping != NULL);
     memset(g_mapping, 0xA5, options->Length);

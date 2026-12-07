@@ -645,7 +645,8 @@ __LegacyLayouts(void)
     __Reset();
     ((ACPI_TABLE_HEADER*)g_table)->Revision = 0;
     // Revision-zero v3 stops before PXM and DeviceID index. Revision-zero
-    // roots stop before the address limit, so their DMA limit is unknown.
+    // roots stop before the address limit, so firmware states no limit and
+    // the route gets the widest one.
     unit = __AddNode(4, 0, 60, 0);
     smmu = __Body(unit);
     smmu->BaseAddress = 0x8000000;
@@ -659,10 +660,12 @@ __LegacyLayouts(void)
     __Named(unit, 1);
     discovery = __Discover();
     assert(ArmSMMUGetUnitCount(discovery) == 1);
-    __LookupError(discovery, 0, 0, OS_ENOTSUPPORTED);
+    assert(ArmSMMUResolvePci(discovery, 0, 0, &route) == OS_EOK);
+    assert(route.AddressLimit == UINT64_MAX);
     assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.DEV0", &route) == OS_EOK);
     ArmSMMUDiscoveryDestroy(&discovery);
 }
+
 
 static void
 __AuxiliaryCoverage(void)
@@ -853,6 +856,233 @@ __DirectLimitError(
     assert(limit == 0x9876543210ULL);
 }
 
+// Finds the catalogue node that starts at offset in the test table.
+static const ArmIortNode_t*
+__CatalogueNode(
+    const ArmIortCatalogue_t* catalogue,
+    uint32_t                  offset)
+{
+    for (uint32_t i = 0; i < ArmIortGetNodeCount(catalogue); i++) {
+        if (ArmIortGetNode(catalogue, i)->Offset == offset) {
+            return ArmIortGetNode(catalogue, i);
+        }
+    }
+    assert(!"node not in the catalogue");
+    return NULL;
+}
+
+// Builds an ITS group and a PCI root labelled revision 0 whose fixed part is
+// fixed bytes long, with one mapping of every requester ID to the ITS group.
+// The memory properties allow direct DMA.
+static uint32_t
+__Revision0Root(
+    uint16_t fixed,
+    uint8_t  limit)
+{
+    uint32_t its = __AddNode(0, 1, 24, 0);
+    uint32_t root = __AddNode(2, 0, fixed, 1);
+
+    ((ACPI_IORT_ITS_GROUP*)__Body(its))->ItsCount = 1;
+    ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryProperties = 0x0300000000000001ULL;
+    if (fixed >= 36) {
+        g_table[root + 32] = limit;
+    }
+    *__Map(root, 0) = (ACPI_IORT_ID_MAPPING){0, 65535, 0, its, 0};
+    return root;
+}
+
+// Checks the root at offset in a fresh catalogue: its address size kind, its
+// DMA status, its limit, and what the direct DMA lookup answers.
+static void
+__CheckRootWidth(
+    uint32_t                offset,
+    enum ArmIortAddressSize size,
+    oserr_t                 dmaStatus,
+    uint64_t                expectedLimit)
+{
+    ArmIortCatalogue_t*  catalogue = __Catalogue();
+    const ArmIortNode_t* node = __CatalogueNode(catalogue, offset);
+    uint64_t             limit = 0;
+
+    assert(node->AddressSize == size && node->DmaStatus == dmaStatus);
+    if (dmaStatus == OS_EOK) {
+        assert(node->AddressLimit == expectedLimit);
+        assert(ArmIortGetPciDirectLimit(catalogue, 0, &limit) == OS_EOK && limit == expectedLimit);
+    } else {
+        __DirectLimitError(catalogue, 0, OS_ENOTSUPPORTED);
+    }
+    ArmIortDestroy(&catalogue);
+}
+
+// A PCI root labelled revision 0 is read by its layout. When its fixed part
+// reaches offset 36 (mappings at 36, or no mappings and a node of 36 bytes or
+// more) and bytes 33-35 are zero, the revision 1 address size byte at offset
+// 32 is used. A true revision 0 node ends its fixed part at 32 and states no
+// width, so DMA is allowed up to ARM_IORT_UNSTATED_LIMIT. A stated width of 0
+// stays a firmware error in every revision.
+static void
+__UnstatedRootWidth(void)
+{
+    ArmIortCatalogue_t*  catalogue;
+    const ArmIortNode_t* node;
+    uint32_t             its, root, named;
+    uint64_t             limit = 0;
+
+    // True revision 0: 52 bytes, mappings at 32. No width, the widest limit.
+    __Reset();
+    root = __Revision0Root(32, 0);
+    assert(__Node(root)->Length == 52 && __Node(root)->MappingOffset == 32);
+    assert(ARM_IORT_UNSTATED_LIMIT == UINT64_MAX);
+    __CheckRootWidth(root, ArmIortAddressSizeNotStated, OS_EOK, UINT64_MAX);
+
+    // The laptop's shape: labelled 0, 56 bytes, mappings at 36, 40 bits.
+    __Reset();
+    root = __Revision0Root(36, 40);
+    assert(__Node(root)->Length == 56 && __Node(root)->MappingOffset == 36);
+    __CheckRootWidth(root, ArmIortAddressSizeStated, OS_EOK, 0xffffffffffULL);
+
+    // Non-zero bytes after the width do not match revision 1, so the width is
+    // not trusted and the root states none.
+    for (uint32_t i = 33; i < 36; i++) {
+        g_table[root + i] = 1;
+        __CheckRootWidth(root, ArmIortAddressSizeNotStated, OS_EOK, UINT64_MAX);
+        g_table[root + i] = 0;
+    }
+
+    // A width field that is present and 0 is refused.
+    g_table[root + 32] = 0;
+    __CheckRootWidth(root, ArmIortAddressSizeStated, OS_ENOTSUPPORTED, 0);
+
+    // Without mappings, the node length bounds the fixed part.
+    __Reset();
+    root = __AddNode(2, 0, 36, 0);
+    ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryProperties = 0x0300000000000001ULL;
+    g_table[root + 32] = 48;
+    __CheckRootWidth(root, ArmIortAddressSizeStated, OS_EOK, 0xffffffffffffULL);
+    __Reset();
+    root = __AddNode(2, 0, 32, 0);
+    ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryProperties = 0x0300000000000001ULL;
+    __CheckRootWidth(root, ArmIortAddressSizeNotStated, OS_EOK, UINT64_MAX);
+
+    // Mappings that start inside the four bytes leave no room for the field.
+    __Reset();
+    root = __Revision0Root(36, 40);
+    __Node(root)->MappingOffset = 34;
+    memmove(g_table + root + 34, g_table + root + 36, 20);
+    __Node(root)->Length = 54;
+    g_length -= 2;
+    __CheckRootWidth(root, ArmIortAddressSizeNotStated, OS_EOK, UINT64_MAX);
+
+    // A root of revision 1 or 3 always reads the field, whatever follows it.
+    // Revision 3 keeps PASID capabilities in bytes 33 and 34.
+    __Reset();
+    its = __AddNode(0, 1, 24, 0);
+    ((ACPI_IORT_ITS_GROUP*)__Body(its))->ItsCount = 1;
+    root = __AddNode(2, 1, 36, 1);
+    ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryProperties = 0x0300000000000001ULL;
+    ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryAddressLimit = 12;
+    ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->PasidCapabilities = 0x1f;
+    *__Map(root, 0) = (ACPI_IORT_ID_MAPPING){0, 65535, 0, its, 0};
+
+    // The same root at revision 1 and 3 reads the field: 12 bits is stated,
+    // 0 bits is refused.
+    for (uint8_t revision = 1; revision <= 3; revision += 2) {
+        __Node(root)->Revision = revision;
+        catalogue = __Catalogue();
+        node = __CatalogueNode(catalogue, root);
+        assert(node->DmaStatus == OS_EOK && node->AddressSize == ArmIortAddressSizeStated);
+        assert(node->AddressLimit == 0xfff);
+        assert(ArmIortGetPciDirectLimit(catalogue, 0, &limit) == OS_EOK && limit == 0xfff);
+        ArmIortDestroy(&catalogue);
+
+        ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryAddressLimit = 0;
+        catalogue = __Catalogue();
+        node = __CatalogueNode(catalogue, root);
+        assert(node->DmaStatus == OS_ENOTSUPPORTED && node->AddressSize == ArmIortAddressSizeStated);
+        __DirectLimitError(catalogue, 0, OS_ENOTSUPPORTED);
+        ArmIortDestroy(&catalogue);
+        ((ACPI_IORT_ROOT_COMPLEX*)__Body(root))->MemoryAddressLimit = 12;
+    }
+
+    // Named components state their width in every revision, and 0 bits stays
+    // unsupported even at node revision 0.
+    __Reset();
+    its = __AddNode(0, 1, 24, 0);
+    ((ACPI_IORT_ITS_GROUP*)__Body(its))->ItsCount = 1;
+    named = __Named(its, 1);
+    __Node(named)->Revision = 0;
+    ((ACPI_IORT_NAMED_COMPONENT*)__Body(named))->MemoryAddressLimit = 0;
+    catalogue = __Catalogue();
+    node = __CatalogueNode(catalogue, named);
+    assert(node->DmaStatus == OS_ENOTSUPPORTED && node->AddressSize == ArmIortAddressSizeStated);
+    ArmIortDestroy(&catalogue);
+}
+
+// The IORT of the Snapdragon X2 Elite laptop, rebuilt from its description:
+// eight PCI roots on segments 0-7 labelled revision 0 but laid out as
+// revision 1 (56 bytes, mappings at 36, a 40-bit address size), coherent
+// (CCA 1) with memory flags 1 (CPM set, DACS clear), all sending requester
+// IDs to one SMMUv3 as stream IDs segment << 16. The SMMUv3 is labelled
+// revision 0 too, with its mapping at 68, and sends its own IDs to an ITS
+// group and uses extended SPIs for its wired lines. Every root gets a usable
+// translated route with a 40-bit limit. Direct DMA stays refused, because the
+// routes reach an SMMU and DACS is clear.
+static void
+__LaptopShape(void)
+{
+    ArmIortCatalogue_t*  catalogue;
+    ArmSMMUDiscovery_t*  discovery;
+    ArmSMMUDeviceRoute_t route;
+    const ArmIortNode_t* node;
+    uint32_t             its, unit, roots[8];
+    ACPI_IORT_SMMU_V3*   smmu;
+
+    __Reset();
+    its = __AddNode(0, 1, 24, 0);
+    ((ACPI_IORT_ITS_GROUP*)__Body(its))->ItsCount = 1;
+    unit = __V3(1);
+    smmu = __Body(unit);
+    smmu->BaseAddress = 0x15480000;
+    smmu->Flags = 1;
+    smmu->Model = 0;
+    smmu->EventGsiv = 4100;
+    smmu->GerrGsiv = 4096;
+    smmu->SyncGsiv = 4098;
+    smmu->PriGsiv = 0;
+    *__Map(unit, 0) = (ACPI_IORT_ID_MAPPING){0, 0x7ffff, 0, its, 0};
+    __Node(unit)->Revision = 0;
+    assert(__Node(unit)->MappingOffset == 68);
+    for (uint32_t segment = 0; segment < 8; segment++) {
+        ACPI_IORT_ROOT_COMPLEX* root;
+
+        roots[segment] = __AddNode(2, 0, 36, 1);
+        assert(__Node(roots[segment])->Length == 56 && __Node(roots[segment])->MappingOffset == 36);
+        g_table[roots[segment] + 32] = 40;
+        root = __Body(roots[segment]);
+        root->PciSegmentNumber = segment;
+        root->MemoryProperties = 0x0100000000000001ULL;
+        *__Map(roots[segment], 0) = (ACPI_IORT_ID_MAPPING){0, 0xffff, segment << 16, unit, 0};
+    }
+
+    catalogue = __Catalogue();
+    for (uint32_t segment = 0; segment < 8; segment++) {
+        node = __CatalogueNode(catalogue, roots[segment]);
+        assert(node->DmaStatus == OS_EOK && node->AddressSize == ArmIortAddressSizeStated);
+        assert(node->AddressLimit == 0xffffffffffULL && node->Segment == segment);
+        __DirectLimitError(catalogue, segment, OS_ENOTSUPPORTED);
+    }
+    ArmIortDestroy(&catalogue);
+
+    discovery = __Discover();
+    assert(ArmSMMUGetUnitCount(discovery) == 1);
+    for (uint32_t segment = 0; segment < 8; segment++) {
+        assert(ArmSMMUResolvePci(discovery, segment, 0x0100, &route) == OS_EOK);
+        assert(route.RequesterCount == 1 && route.Requesters[0] == ((segment << 16) | 0x0100));
+        assert(route.AddressLimit == 0xffffffffffULL && route.CachePolicy == SHMDeviceCacheCoherent);
+    }
+    ArmSMMUDiscoveryDestroy(&discovery);
+}
+
 static void
 __DirectSegments(void)
 {
@@ -966,8 +1196,8 @@ __DirectSegments(void)
 #include "iort_msi_test.inc"
 
 // Wired SMMU interrupts must be SPIs: classic (32..1019) or extended
-// (4096..5119). 5119 is accepted here, the GIC driver refuses it later. A unit
-// with any other interrupt ID is kept, but routes through it are unusable.
+// (4096..5119). A unit with any other interrupt ID is kept, but routes through
+// it are unusable.
 static void
 __WiredInterruptRange(void)
 {
@@ -1012,6 +1242,8 @@ main(void)
     __Malformed();
     __LimitsAndRevisions();
     __LegacyLayouts();
+    __UnstatedRootWidth();
+    __LaptopShape();
     __AuxiliaryCoverage();
     __WiredInterruptRange();
     __FailureCleanup();

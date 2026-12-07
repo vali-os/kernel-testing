@@ -119,6 +119,28 @@ main(int argc, char** argv)
             boot->Ramdisk.Length = 0x10;
             expected = scenario == 29 ? RpiBootOk : RpiBootInvalidPayload;
             break;
+        case 31:
+        case 32:
+        case 33:
+            // A 1920x1080 framebuffer below the context storage. 31 reserves
+            // it NO_MAP outside RAM, the way RpiVideoPrepare does, and it is
+            // passed on. 32 leaves it in free RAM and 33 reserves only part
+            // of it. Both are dropped, and the boot goes on without it.
+            memmove(&context->MemoryMap[5], &context->MemoryMap[4], sizeof(struct VBootMemoryEntry));
+            context->MemoryMap[4] = (struct VBootMemoryEntry){
+                .Type = scenario == 32 ? VBootMemoryType_Available : VBootMemoryType_Reserved,
+                .PhysicalBase = 0x3E400000,
+                .Length = scenario == 33 ? 0x7E8000 : 0x7E9000,
+                .Attributes = scenario == 32 ? 0 : VBOOT_MEMORY_NO_MAP
+            };
+            context->MemoryMapCount = boot->Memory.NumberOfEntries = 6;
+            context->Video = (struct VBootVideo){
+                .FrameBuffer = 0x3E400000, .Width = 1920, .Height = 1080, .Pitch = 7680,
+                .BitsPerPixel = 32, .RedPosition = 16, .RedMask = 0xFF, .GreenPosition = 8,
+                .GreenMask = 0xFF, .BlueMask = 0xFF, .ReservedPosition = 24, .ReservedMask = 0xFF
+            };
+            expected = RpiBootOk;
+            break;
         default: CHECK(0);
     }
     memcpy(snapshot, context->MemoryMap, sizeof(snapshot));
@@ -134,7 +156,11 @@ main(int argc, char** argv)
         CHECK(boot->Stack.Base == 0x88000 && boot->Stack.Length == 0x10000);
         CHECK(boot->Kernel.Base == 0x200000 && boot->Kernel.EntryPoint == 0x201000 && boot->Kernel.Length == 0x6000);
         CHECK(boot->DeviceTree.PhysicalBase == 0x300000 && boot->DeviceTree.Length == 100);
-        CHECK(!boot->Video.FrameBuffer);
+        if (scenario == 31) {
+            CHECK(!memcmp(&boot->Video, &context->Video, sizeof(boot->Video)));
+        } else {
+            CHECK(!boot->Video.FrameBuffer && !boot->Video.Width && !boot->Video.Pitch);
+        }
         if (scenario == 29) {
             CHECK(boot->Phoenix.Base == 0x402000 && boot->Phoenix.Length == 0x1000);
             CHECK(boot->Ramdisk.Data == 0x401000 && boot->Ramdisk.Length == 0x10);

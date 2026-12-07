@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 SHARED = Path("kernel/arch/aarch64/smmu")
+IOMMU = Path("kernel/memory/dma/iommu")
 BACKEND = SHARED / "mmu500"
 TESTS = Path("testing/smmu/mmu500")
 MUTEX = """#ifndef __VALI_MUTEX_H__
@@ -30,9 +31,10 @@ def prepare(output):
     # normal layout; no build ever patches the working tree to inject a fault.
     paths = list((ROOT / BACKEND).glob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
     paths += [ROOT / ("kernel/arch/aarch64/smmu/" + name) for name in
-              ("memory.c", "memory.h", "stage2.h", "stage2-table.c", "stage2-table.h",
-               "description.h", "deadline.c", "deadline.h", "mmio.h", "unit-common.c",
-               "unit-common.h")]
+              ("stage2.h", "stage2-format.c", "stage2-format.h", "description.h", "mmio.h")]
+    paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
+                                               "page-table.c", "page-table.h", "unit-base.c",
+                                               "unit-base.h")]
     paths += [ROOT / ("kernel/memory/dma/" + name) for name in
               ("backend.h", "private.h", "iova.h", "unit.c")]
     paths += [ROOT / "kernel/arch/aarch64/common/device.h",
@@ -64,7 +66,8 @@ def host_run(output, mutation=None):
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / BACKEND).glob("*.c")) + list((output / TESTS).glob("*.c"))
-    sources += [output / ("kernel/arch/aarch64/smmu/" + name) for name in ("memory.c", "stage2-table.c", "deadline.c", "unit-common.c")]
+    sources += [output / SHARED / "stage2-format.c"]
+    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
     sources += [output / "kernel/memory/dma/unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
         "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
@@ -90,16 +93,21 @@ def compile_target(output):
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
-    shared = [ROOT / SHARED / name for name in ("stage2-table.c", "deadline.c", "unit-common.c")]
+    shared = [ROOT / SHARED / "stage2-format.c"]
+    shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
     for source in list((ROOT / BACKEND).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
     for name in ("smmu500", "private", "registers"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / BACKEND / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("deadline", "mmio", "unit-common"):
+    for name in ("mmio", "stage2-format"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / SHARED / (name + ".h")) + '"\n')
+        subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
+    for name in ("deadline", "memory", "page-table", "unit-base"):
+        header = output / "header.c"
+        header.write_text('#include "' + str(ROOT / IOMMU / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
     print("SMMU500: AArch64 production sources and standalone headers passed", flush=True)
 
@@ -114,7 +122,7 @@ def run_mutations(output):
          '(idr0 & SMMU500_IDR0_EXTENDED) != 0', 'false'),
         ('geometry from IDR1', BACKEND / 'unit.c',
          'unit->ContextBase = 1U << (unit->PageShift + pageIndex + 1U);',
-         'unit->ContextBase = unit->Common.Description.RegisterLength / 2;'),
+         'unit->ContextBase = unit->Description.RegisterLength / 2;'),
         ('zero dedicated banks supported', BACKEND / 'unit.c',
          'unit->Stage2Count > unit->ContextCount', 'unit->Stage2Count == 0 || unit->Stage2Count > unit->ContextCount'),
         ('separate output limit', BACKEND / 'unit.c',
@@ -123,9 +131,29 @@ def run_mutations(output):
         ('probe-only software destruction', BACKEND / 'unit.c',
          'unit->StartProgress != SMMU500NoWrites && unit->CloseProgress != SMMU500CloseMemory',
          'unit->CloseProgress != SMMU500CloseMemory'),
-        ('failed start Poll cannot report ready', SHARED / 'unit-common.c',
-         'if (status == OS_EOK && state == ArmSMMUUnitStartFailed) {', 'if (false) {'),
-        ('deadline remains bounded', SHARED / 'deadline.c',
+        ('budget begins after the pool', BACKEND / 'unit.c',
+         '    status = DMAIOMMUMemoryInitialize(\n        &unit->Base.Memory,\n        ARM_SMMU_MEMORY_POOL_SIZE,\n'
+         '        unit->Stage2.PhysicalLimit\n    );\n    if (status != OS_EOK) {\n'
+         '        ERROR("__StartLocked: allocating control arena at %llx failed: %u",\n'
+         '              unit->Description.RegisterBase, status);\n'
+         '        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n'
+         '            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n\n'
+         '    // Nothing has been written to the hardware yet. If the budget cannot\n'
+         '    // begin, the start fails and SMMU500UnitDestroy frees the pool without\n'
+         '    // stopping the hardware.\n'
+         '    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n'
+         '    if (status != OS_EOK) {\n        return status;\n    }\n',
+         '    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n'
+         '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+         '    status = DMAIOMMUMemoryInitialize(\n        &unit->Base.Memory,\n        ARM_SMMU_MEMORY_POOL_SIZE,\n'
+         '        unit->Stage2.PhysicalLimit\n    );\n    if (status != OS_EOK) {\n'
+         '        ERROR("__StartLocked: allocating control arena at %llx failed: %u",\n'
+         '              unit->Description.RegisterBase, status);\n'
+         '        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n'
+         '            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n'),
+        ('failed start Poll cannot report ready', IOMMU / 'unit-base.c',
+         'if (status == OS_EOK && state == DMAIOMMUUnitBaseStartFailed) {', 'if (false) {'),
+        ('deadline remains bounded', IOMMU / 'deadline.c',
          '>= deadline->Budget', '>= deadline->Budget * 2'),
         ('wait for hardware idle', BACKEND / 'context.c',
          'if ((active & SMMU500_SYNC_ACTIVE) == 0) {', 'if ((active & 0U) == 0) {'),
@@ -138,7 +166,7 @@ def run_mutations(output):
         ('completion fault resampled', BACKEND / 'context.c',
          'if (unit->StartProgress == SMMU500NoWrites) {', 'if (true) {'),
         ('table walks follow CPU caching', BACKEND / 'context.c',
-         'if (unit->Common.Memory.Allocation.Cached) {', 'if (true) {'),
+         'if (unit->Base.Memory.Allocation.Cached) {', 'if (true) {'),
         ('TCR reserved high bit clear', BACKEND / 'context.c',
          'tcr = (unit->OutputEncoding << 16) |', 'tcr = (1U << 31) | (unit->OutputEncoding << 16) |'),
         ('nonzero VMID derived from bank', BACKEND / 'context.c',
@@ -202,8 +230,8 @@ def run_mutations(output):
         ('context Stream ID from CBFRSYNRA', BACKEND / 'fault.c',
          'snapshot->StreamID = syndrome & SMMU500_CBFRSYNRA_SID;', 'snapshot->StreamID = (syndrome & 0U) | bank;'),
         ('global Stream ID from GFSYNR1', BACKEND / 'fault.c',
-         '__SMMU500Read32(unit->Common.Registers, SMMU500_GFSYNR1) & SMMU500_GFSYNR1_SID',
-         '__SMMU500Read32(unit->Common.Registers, SMMU500_GFSYNR0) & SMMU500_GFSYNR1_SID'),
+         '__SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR1) & SMMU500_GFSYNR1_SID',
+         '__SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR0) & SMMU500_GFSYNR1_SID'),
         ('address only where defined', BACKEND / 'fault.c',
          'if ((entry->Fields & __FAULT_ADDRESS) != 0) {', 'if (true) {'),
         ('device faults are not logged', BACKEND / 'fault.c',
@@ -225,29 +253,29 @@ def run_mutations(output):
          'bank < unit->ContextCount && count < capacity;', 'bank < unit->ContextCount && count <= capacity;'),
         ('records survive a unit failure', BACKEND / 'fault.c',
          '    *countOut = count;\n    return DMAIOMMUUnitCheck',
-         '    *countOut = DMAIOMMUUnitCheck(unit->Common.Backend) == OS_EOK ? count : 0;\n    return DMAIOMMUUnitCheck'),
+         '    *countOut = DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK ? count : 0;\n    return DMAIOMMUUnitCheck'),
         ('clear countOut on invalid arguments', BACKEND / 'unit.c',
          '    if (countOut != NULL) {\n        *countOut = 0;\n    }\n', ''),
         ('reject zero capacity', BACKEND / 'unit.c',
          'countOut == NULL || capacity == 0) {', 'countOut == NULL) {'),
         ('return poll record count', BACKEND / 'unit.c',
          '    *countOut = request.Count;\n', ''),
-        ('read-only permission', SHARED / 'stage2-table.c',
-         'if (config->Direction != DMAToDevice) {', 'if (true) {'),
-        ('write-only permission', SHARED / 'stage2-table.c',
-         'if (config->Direction != DMAFromDevice) {', 'if (true) {'),
-        ('execute never', SHARED / 'stage2-table.c',
+        ('read-only permission', SHARED / 'stage2-format.c',
+         'if (direction != DMAToDevice) {', 'if (true) {'),
+        ('write-only permission', SHARED / 'stage2-format.c',
+         'if (direction != DMAFromDevice) {', 'if (true) {'),
+        ('execute never', SHARED / 'stage2-format.c',
          'ARM_SMMU_S2_ACCESS_FLAG | ARM_SMMU_S2_EXECUTE_NEVER |', 'ARM_SMMU_S2_ACCESS_FLAG |'),
-        ('record installed prefix', SHARED / 'stage2-table.c',
-         'mapping->InstalledBytes += ARM_SMMU_S2_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * ARM_SMMU_S2_PAGE_SIZE;'),
-        ('clear removed leaf', SHARED / 'stage2-table.c',
-         '*leaf = ARM_SMMU_S2_INVALID;', '(void)leaf;'),
+        ('record installed prefix', IOMMU / 'page-table.c',
+         'mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;'),
+        ('clear removed leaf', IOMMU / 'page-table.c',
+         '*leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;', '(void)leaf;'),
         ('complete removal invalidation', BACKEND / 'table.c',
          'mapping->Phase = SMMU500MappingInvalidate;', 'mapping->Phase = SMMU500MappingRemoved; return OS_EOK;'),
         ('preserve clear phase on timeout', BACKEND / 'table.c',
          'status = __ClearMapping(space, mapping, &deadline);\n        if (status != OS_EOK) {',
          'status = __ClearMapping(space, mapping, &deadline);\n        if (false) {'),
-        ('validate physical output range', SHARED / 'stage2-table.c',
+        ('validate physical output range', IOMMU / 'page-table.c',
          'address > unit->PhysicalLimit', 'address > unit->AddressLimit'),
         ('reserve complete SID set', BACKEND / 'stream.c',
          'if (unit->Slots[slot].Reserved && unit->Slots[slot].SID == hardwareIDs[index]) {', 'if (false) {'),

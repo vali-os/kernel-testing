@@ -9,8 +9,9 @@ Three test programs can be built, chosen with --program:
   of a file read (filed, grant tokens, the SD driver, the whole path) one by
   one.
 - v3dtest: the V3D board test in testing/target/v3dtest, for a Raspberry Pi
-  build. It asks the V3D driver to clear a render target and then to draw a
-  triangle with a job that Mesa made, and checks the pixels of both. It takes
+  build. It asks the V3D driver to clear a render target, to draw a triangle
+  with a job that Mesa made, to reset the GPU after a job that hangs on
+  purpose, and to draw the triangle again, and checks the pixels each time. It takes
   no arguments and writes no file. Its README lists the result lines.
 
 The programs are never part of the normal build or install tree. This script
@@ -91,7 +92,7 @@ PROGRAMS = {
     # library of the OS build, so the program compiles them itself.
     'v3dtest': Program('v3dtest', ('test_run.c', 'test_calls.c', 'test_views.c', 'render_list.c', 'clear.c',
                                    'tiling.c', 'triangle_job_v42.c', 'triangle_job_v71.c', 'triangle_load.c',
-                                   'triangle_image.c', 'triangle.c', 'v3dtest.c'),
+                                   'triangle_image.c', 'triangle.c', 'reset.c', 'v3dtest.c'),
                        protocol_sources=('ctt_graphics_service_client.c', 'ctt_graphics_v3d_service_client.c')),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
@@ -187,18 +188,25 @@ def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]
     return dll
 
 
-def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM], manifest=None):
+def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM], manifest=None,
+                 extra_files=()):
     """Copy the build's ramdisk tree, add the program as a service, and pack it.
 
     The tree is build/deploy/hdd/system, the same input the build's own
     install_prepare target packs. manifest is the service manifest to use,
     by default <name>.yaml in the program's directory. It is always stored
-    as <name>.yaml, the name processd looks for next to the DLL."""
+    as <name>.yaml, the name processd looks for next to the DLL. extra_files
+    holds (source, path in the ramdisk) pairs of more files to add, for
+    example a program the test starts."""
     tree = work / 'initrd-root'
     shutil.copytree(build / 'deploy/hdd/system', tree, symlinks=True)
     shutil.copyfile(dll, tree / 'services' / f'{program.name}.dll')
     manifest = manifest or program.directory / f'{program.name}.yaml'
     shutil.copyfile(manifest, tree / 'services' / f'{program.name}.yaml')
+    for source, target in extra_files:
+        destination = tree / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
     initrd = work / 'initrd.mos'
     with log.open('w') as handle:
         subprocess.run([str(build / 'tools/host/bin/mkvafs'), '--arch', ramdisk_arch, '--compression', 'aplib',

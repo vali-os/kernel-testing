@@ -23,6 +23,7 @@
 #include <ddk/interrupts/pci.h>
 #include <ddk/devices/bus.h>
 #include <ddk/convert.h>
+#include <ddk/dma.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/utils.h>
 #include <os/device.h>
@@ -31,6 +32,27 @@
 #include <threads.h>
 #include <time.h>
 #include <ctt_driver_service_server.h>
+// The two ITS claims turn off only the kernel side of an interrupt. They read
+// the kernel handle of the allocation through libddk's own private structure,
+// so a change to it breaks this build instead of the test.
+#include <internal/_syscalls.h>
+#include "../../../librt/libddk/interrupts/private.h"
+
+// Offset of the MSI capability in EDU's configuration space, the first
+// register after the 64-byte standard header.
+#define EDU_MSI_CAPABILITY 0x40
+// The message control register of the MSI capability, and its enable bit.
+#define EDU_MSI_CONTROL        0x02
+#define EDU_MSI_CONTROL_ENABLE 0x0001
+// BAR0 register that raises the interrupt: the written bits are added to the
+// interrupt status (0x24), and one message is sent while MSI is enabled.
+#define EDU_REGISTER_RAISE 0x60
+// BAR0 register that clears the written bits of the interrupt status.
+#define EDU_REGISTER_ACK 0x64
+// The claim steps wait up to this many 1 ms sleeps for a message to arrive,
+// and sleep this many before they decide that none arrived.
+#define EDU_CLAIM_DELIVERY_MS 2000
+#define EDU_CLAIM_IDLE_MS     200
 
 extern gracht_server_t *__crt_get_module_server(void);
 struct ioset_event;
@@ -40,6 +62,8 @@ struct EduTest {
     DeviceInterrupt_t Interrupt;
     _Atomic(unsigned int) Count;
     int Acquired;
+    // DMA binding, which deviced requires before it turns on bus mastering.
+    struct DMAContext *Dma;
 };
 
 // If cleanup fails, keep resources alive for any fast handler still mapped.
@@ -85,6 +109,283 @@ __Raise(struct EduTest *test)
     return OS_ETIMEOUT;
 }
 
+// Give vector 0 the counting handler, BAR0 for its status reads and the
+// count it increments.
+static oserr_t
+__SetTestHandler(struct EduTest *test)
+{
+    oserr_t status;
+
+    status = DeviceInterruptSetHandler(&test->Interrupt, 0, __Interrupt);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DeviceInterruptAddIoResource(&test->Interrupt, 0, &test->Device->IoSpaces[0]);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return DeviceInterruptAddMemoryResource(&test->Interrupt, 0, (uintptr_t)&test->Count,
+                                            sizeof(test->Count), 0);
+}
+
+#if defined(__aarch64__)
+// Wait until the handler count reaches target, at most EDU_CLAIM_DELIVERY_MS.
+// Returns the count.
+static unsigned
+__WaitCount(struct EduTest *test, unsigned target)
+{
+    for (unsigned i = 0; i < EDU_CLAIM_DELIVERY_MS && atomic_load(&test->Count) < target; i++) {
+        __Sleep();
+    }
+    return atomic_load(&test->Count);
+}
+
+// Sleep for EDU_CLAIM_IDLE_MS and return the handler count. A step that
+// expects no interrupt compares it with the count from before.
+static unsigned
+__IdleCount(struct EduTest *test)
+{
+    for (unsigned i = 0; i < EDU_CLAIM_IDLE_MS; i++) {
+        __Sleep();
+    }
+    return atomic_load(&test->Count);
+}
+
+// The device side of the interrupt is the MSI enable bit that deviced sets
+// on the bus enable request. The claims need it set while the kernel side is
+// off, so each step that relies on it checks it.
+static oserr_t
+__CheckDeviceSideOn(struct EduTest *test, const char *claim, const char *step)
+{
+    size_t control = 0;
+    oserr_t status;
+
+    status = DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_READ,
+                           EDU_MSI_CAPABILITY + EDU_MSI_CONTROL, &control, 2);
+    if (status != OS_EOK || !(control & EDU_MSI_CONTROL_ENABLE)) {
+        ERROR("EDU MSI %s: %s: MSI is not enabled on the device: status=%u control=%x", claim, step,
+              status, (unsigned)control);
+        return status != OS_EOK ? status : OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
+// Turn off only the kernel side of an enabled interrupt. Syscall_InterruptDisable
+// is the call libddk's stop makes: the kernel disables the group and unbinds
+// its handler. The bus disable request that DeviceInterruptDisable sends first
+// is skipped, so the MSI enable bit stays set and the device still writes to
+// the doorbell. Delivery is recorded as Stopped, which is what the kernel now
+// holds, so the next DeviceInterruptEnable binds the handler again through
+// libddk before it enables the kernel side. Its bus enable request finds MSI
+// already enabled.
+static oserr_t
+__DisableKernelSide(struct EduTest *test, const char *claim)
+{
+    struct DeviceInterruptState *state = test->Interrupt.State;
+    oserr_t status;
+
+    if (state == NULL || state->Delivery != InterruptDeliveryEnabled) {
+        ERROR("EDU MSI %s: kernel-side disable: the interrupt is not enabled: delivery=%u", claim,
+              state == NULL ? 0U : (unsigned)state->Delivery);
+        return OS_EUNKNOWN;
+    }
+    status = Syscall_InterruptDisable(state->Handle);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI %s: kernel-side disable of allocation %u failed: %u", claim, state->Handle, status);
+        return status;
+    }
+    state->Delivery = InterruptDeliveryStopped;
+    return __CheckDeviceSideOn(test, claim, "kernel-side disable");
+}
+
+// Claim 1 of docs/gic-its-lpi-design.md (Stage I4 notes): an LPI raised while
+// it is disabled stays pending, and the GIC delivers it after the next enable.
+// The interrupt core does not promise that the handler is called for it: the
+// group flag is set only after the vectors are enabled, so a pending LPI that
+// is taken before that is completed without a call. The stale message may
+// therefore reach the handler once or not at all, and a new raise after the
+// enable must reach it exactly once. Requires an enabled interrupt with no
+// cause pending, and leaves it enabled with no cause pending.
+static oserr_t
+__ClaimPendingWhileDisabled(struct EduTest *test)
+{
+    unsigned before;
+    unsigned stale;
+    unsigned count;
+    oserr_t status;
+
+    status = __DisableKernelSide(test, "claim 1");
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The write reaches the ITS, which sets the LPI pending. Its property
+    // byte is disabled, so the CPU must not see it.
+    before = atomic_load(&test->Count);
+    DeviceIoWrite(&test->Device->IoSpaces[0], EDU_REGISTER_RAISE, 1, 4);
+    count = __IdleCount(test);
+    if (count != before) {
+        ERROR("EDU MSI claim 1: raise while disabled: an interrupt arrived: count=%u expected=%u", count,
+              before);
+        return OS_EUNKNOWN;
+    }
+
+    // Enabling makes the redistributor read the property byte again (INV),
+    // and the pending LPI is delivered. Its handler call is not guaranteed.
+    status = DeviceInterruptEnable(&test->Interrupt);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI claim 1: enable after the raise failed: %u count=%u", status,
+              atomic_load(&test->Count));
+        return status;
+    }
+    __WaitCount(test, before + 1);
+    stale = __IdleCount(test);
+    if (stale != before && stale != before + 1) {
+        ERROR("EDU MSI claim 1: enable after the raise: count=%u expected=%u or %u", stale, before,
+              before + 1);
+        return OS_EUNKNOWN;
+    }
+
+    // When the stale message did not reach the handler, the cause is still
+    // set. A new raise sends one message either way.
+    DeviceIoWrite(&test->Device->IoSpaces[0], EDU_REGISTER_RAISE, 1, 4);
+    __WaitCount(test, stale + 1);
+    count = __IdleCount(test);
+    if (count != stale + 1) {
+        ERROR("EDU MSI claim 1: raise after the enable: count=%u expected=%u", count, stale + 1);
+        return OS_EUNKNOWN;
+    }
+    WARNING("EDU MSI claim 1: PASS (raised while disabled, not delivered while disabled, the stale message "
+            "was %s after enable, one new message delivered)",
+            stale == before ? "dropped" : "delivered");
+    return OS_EOK;
+}
+
+// Reserve the single MSI vector again and give it the counting handler.
+static oserr_t
+__ReserveForClaims(struct EduTest *test, const char *claim)
+{
+    uint32_t count = 0;
+    oserr_t status;
+
+    DeviceInterruptInitialize(&test->Interrupt, &test->Device->Base);
+    status = DeviceInterruptAllocatePci(&test->Interrupt, 1, 1, INTERRUPT_STRATEGY_MSI, &count);
+    if (status != OS_EOK || count != 1 ||
+        DeviceInterruptGetPciMode(&test->Interrupt) != INTERRUPT_STRATEGY_MSI) {
+        ERROR("EDU MSI %s: reserve failed: status=%u count=%u", claim, status, count);
+        return status != OS_EOK ? status : OS_EUNKNOWN;
+    }
+    status = __SetTestHandler(test);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI %s: setting the handler failed: %u", claim, status);
+    }
+    return status;
+}
+
+// Claim 2 of docs/gic-its-lpi-design.md (Stage I4 notes): after a release,
+// nothing of the old event arrives on the LPI when it is given out again.
+// The LPI is left pending, the reservation is released (DISCARD) and made
+// again. The cause stays set on the device, so a stale delivery that reaches
+// the handler is counted. The interrupt core does not promise that a pending
+// LPI reaches its handler at enable (see claim 1), so a stale delivery can
+// also be completed without a call. The count can show a stale delivery but
+// cannot prove that there was none. QEMU's ITS trace does. Requires an
+// enabled interrupt with no cause pending, and leaves it enabled.
+static oserr_t
+__ClaimNothingAfterRelease(struct EduTest *test)
+{
+    unsigned before;
+    unsigned count;
+    oserr_t status;
+
+    status = __DisableKernelSide(test, "claim 2");
+    if (status != OS_EOK) {
+        return status;
+    }
+    before = atomic_load(&test->Count);
+    DeviceIoWrite(&test->Device->IoSpaces[0], EDU_REGISTER_RAISE, 1, 4);
+    count = __IdleCount(test);
+    if (count != before) {
+        ERROR("EDU MSI claim 2: raise while disabled: an interrupt arrived: count=%u expected=%u", count,
+              before);
+        return OS_EUNKNOWN;
+    }
+
+    // Release sends DISCARD, which removes the event and the pending state of
+    // its LPI. The next reservation gets the same EventID and LPI, which the
+    // runner checks through the kernel's "event mapped" lines.
+    status = DeviceInterruptDestroy(&test->Interrupt);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI claim 2: release failed: %u count=%u", status, atomic_load(&test->Count));
+        return status;
+    }
+    status = __ReserveForClaims(test, "claim 2");
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DeviceInterruptEnable(&test->Interrupt);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI claim 2: enable after the new reservation failed: %u count=%u", status,
+              atomic_load(&test->Count));
+        return status;
+    }
+    status = __CheckDeviceSideOn(test, "claim 2", "enable after the new reservation");
+    if (status != OS_EOK) {
+        return status;
+    }
+    count = __IdleCount(test);
+    if (count != before) {
+        ERROR("EDU MSI claim 2: enable after the new reservation: the old event arrived: count=%u expected=%u",
+              count, before);
+        return OS_EUNKNOWN;
+    }
+
+    // The cause is still set from before the release. A new raise sends one
+    // message, which the handler acknowledges.
+    DeviceIoWrite(&test->Device->IoSpaces[0], EDU_REGISTER_RAISE, 1, 4);
+    __WaitCount(test, before + 1);
+    count = __IdleCount(test);
+    if (count != before + 1) {
+        ERROR("EDU MSI claim 2: raise after the new reservation: count=%u expected=%u", count, before + 1);
+        return OS_EUNKNOWN;
+    }
+    WARNING("EDU MSI claim 2: PASS (nothing of the released event arrived, one new message delivered)");
+    return OS_EOK;
+}
+#endif
+
+// The two claims of the ITS need a reservation of their own, enabled, with
+// no cause pending on the device. On AMD64 they are skipped.
+static oserr_t
+__RunClaims(struct EduTest *test)
+{
+#if defined(__aarch64__)
+    oserr_t status;
+    oserr_t claim;
+
+    status = __ReserveForClaims(test, "claims");
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DeviceInterruptEnable(&test->Interrupt);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI claims: enable failed: %u", status);
+        return status;
+    }
+    // Claim 2 runs even when claim 1 failed, so one run reports both. A failed
+    // claim 1 can leave its cause set, so it is cleared first.
+    status = __ClaimPendingWhileDisabled(test);
+    DeviceIoWrite(&test->Device->IoSpaces[0], EDU_REGISTER_ACK, 1, 4);
+    claim = __ClaimNothingAfterRelease(test);
+    return status != OS_EOK ? status : claim;
+#else
+    (void)test;
+    WARNING("EDU MSI claims: skipped (the platform controller retires the vector of a released "
+            "message and has its own rules for a disabled vector)");
+    return OS_EOK;
+#endif
+}
+
 static oserr_t
 __Run(struct EduTest *test)
 {
@@ -94,6 +395,14 @@ __Run(struct EduTest *test)
     uint32_t count;
     size_t command;
     oserr_t status;
+    // A message is a write by the device, so it needs bus mastering, and
+    // deviced only turns that on for a driver that holds a DMA binding
+    // (DmDmaCheckControlLocked). The test does no DMA of its own.
+    status = DMAOpen(test->Device->Base.Id, UINT64_MAX, &test->Dma);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI DMA binding failed: %u", status);
+        return status;
+    }
     status =
         OSDeviceIOCtl(test->Device->Base.Id, OSIOCTLREQUEST_BUS_CONTROL, &control, sizeof(control));
     if (status != OS_EOK) {
@@ -139,20 +448,13 @@ __Run(struct EduTest *test)
             return OS_EUNKNOWN;
         }
         // A raw write during reservation must be rejected without touching MSI.
-        if (DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_WRITE, 4, &command, 2) !=
-            OS_EBUSY) {
+        // The write goes past the standard header (EDU_MSI_CAPABILITY), as
+        // deviced refuses any raw write into the header with OS_EPERMISSIONS.
+        if (DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_WRITE, EDU_MSI_CAPABILITY,
+                          &command, 2) != OS_EBUSY) {
             return OS_EUNKNOWN;
         }
-        status = DeviceInterruptSetHandler(&test->Interrupt, 0, __Interrupt);
-        if (status != OS_EOK) {
-            return status;
-        }
-        status = DeviceInterruptAddIoResource(&test->Interrupt, 0, &test->Device->IoSpaces[0]);
-        if (status != OS_EOK) {
-            return status;
-        }
-        status = DeviceInterruptAddMemoryResource(&test->Interrupt, 0, (uintptr_t)&test->Count,
-                                                  sizeof(test->Count), 0);
+        status = __SetTestHandler(test);
         if (status != OS_EOK) {
             return status;
         }
@@ -223,7 +525,10 @@ __Run(struct EduTest *test)
             return status;
         }
     }
-    return atomic_load(&test->Count) == 192 ? OS_EOK : OS_EUNKNOWN;
+    if (atomic_load(&test->Count) != 192) {
+        return OS_EUNKNOWN;
+    }
+    return __RunClaims(test);
 }
 
 void
@@ -260,6 +565,9 @@ ctt_driver_register_device_invocation(struct gracht_message *message,
         if (cleanup == OS_EOK) {
             g_test->Acquired = 0;
         }
+    }
+    if (cleanup == OS_EOK) {
+        cleanup = DMAClose(&g_test->Dma);
     }
     if (status == OS_EOK && cleanup == OS_EOK) {
         WARNING("EDU MSI self-test: PASS (192 messages, 3 reservations, 6 enable/disable cycles)");

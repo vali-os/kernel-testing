@@ -131,8 +131,8 @@ static uint32_t __BankStatus(uint32_t bank)
 
 static void __AssertHealthy(SMMU500Unit_t* unit)
 {
-    assert(DMAIOMMUUnitCheck(unit->Common.Backend) == OS_EOK);
-    assert(!unit->Common.CompletionUnreliable);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
+    assert(!unit->Base.CompletionUnreliable);
     assert(g_lastError[0] == '\0');
 }
 
@@ -299,7 +299,7 @@ static void __UnitFailure(void)
     }
     assert(SMMU500UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     assert(faults[0].HardwareID == 5 && faults[0].DeviceAddress == 0x3000);
-    assert(unit->Common.CompletionUnreliable);
+    assert(unit->Base.CompletionUnreliable);
     assert(strstr(g_firstError, expected) == g_firstError);
     if (entry->Global) {
         assert(g_smmu500Model.Registers[__GFSR] == remaining);
@@ -319,15 +319,15 @@ static void __ChecksKeepDeviceFaults(void)
     DMAIOMMUFault_t faults[4];
     SMMU500Unit_t* unit;
     SMMU500Space_t* space = NULL;
-    ArmSMMUDeadline_t deadline;
+    DMAIOMMUDeadline_t deadline;
     SMMU500Sync_t sync = {.Scope = SMMU500SyncAll};
     uint32_t written;
 
     SMMU500ModelBegin(true);
     unit = SMMU500ModelStart();
-    DMAIOMMUUnitLock(unit->Common.Backend);
+    DMAIOMMUUnitLock(unit->Base.Backend);
     assert(SMMU500SpaceCreate(unit, (void**)&space) == OS_EOK);
-    assert(ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMU500ContextEnable(space, &deadline) == OS_EOK);
     SMMU500ModelGlobalFault(__GFSR_USF, 7, 0x7000, false);
     SMMU500ModelContextFault(space->Bank, __FSR_TF | __FSR_AARCH64, 8, 0x8000, true);
@@ -337,7 +337,7 @@ static void __ChecksKeepDeviceFaults(void)
     assert(g_smmu500Model.Registers[__GFSR] == __GFSR_USF);
     assert(__BankStatus(space->Bank) == (__FSR_TF | __FSR_AARCH64));
     SMMU500SpaceDestroy(unit, space);
-    DMAIOMMUUnitUnlock(unit->Common.Backend);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
     __AssertHealthy(unit);
     assert(SMMU500UnitPoll(unit, faults, 4, &written) == OS_EOK && written == 2);
     __AssertFault(&faults[0], DMAIOMMUFaultNoRoute, DMA_IOMMU_FAULT_ADDRESS | DMA_IOMMU_FAULT_READ,
@@ -361,9 +361,9 @@ static void __InvalidContextWhileClosingRoute(void)
     SMMU500ModelBegin(true);
     unit = SMMU500ModelStart();
     SMMU500ModelGlobalFault(__GFSR_ICF, 12, 0x2A000, true);
-    DMAIOMMUUnitLock(unit->Common.Backend);
+    DMAIOMMUUnitLock(unit->Base.Backend);
     assert(SMMU500SlotSetFault(unit, 0) == OS_EOK);
-    DMAIOMMUUnitUnlock(unit->Common.Backend);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(g_smmu500Model.Registers[__GFSR] == __GFSR_ICF);
     __AssertHealthy(unit);
     assert(SMMU500UnitPoll(unit, faults, 4, &written) == OS_EOK && written == 1);
@@ -406,12 +406,12 @@ static void __AlreadyFailedUnit(void)
 
     SMMU500ModelBegin(true);
     unit = SMMU500ModelStart();
-    DMAIOMMUUnitFail(unit->Common.Backend, OS_EDEVFAULT);
+    DMAIOMMUUnitFail(unit->Base.Backend, OS_EDEVFAULT);
     SMMU500ModelContextFault(2, __FSR_TF | __FSR_AARCH64, 4, 0x6000, false);
     assert(SMMU500UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     __AssertFault(&faults[0], DMAIOMMUFaultNoMapping, DMA_IOMMU_FAULT_ADDRESS | DMA_IOMMU_FAULT_READ,
                   4, __FSR_TF | __FSR_AARCH64, 0x6000);
-    assert(!unit->Common.CompletionUnreliable && (__BankStatus(2) & __FSR_FAULTS) == 0);
+    assert(!unit->Base.CompletionUnreliable && (__BankStatus(2) & __FSR_FAULTS) == 0);
     assert(SMMU500UnitDestroy(&unit) == OS_EOK && unit == NULL);
     SMMU500ModelEnd();
 }

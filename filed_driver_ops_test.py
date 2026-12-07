@@ -182,6 +182,14 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
     # The client from before the fix refuses the abandon after a wait. Each
     # refusal must be logged, and each request stays in the client.
     oldClient = previous_gracht('runtime/client.c', '__await_unlink')
+    # The link receive calls have taken a deadline since that version.
+    for before, after in (
+            ('client->link->ops.client.peek(client->link, &incomingLength, &protocolId, flags);',
+             'client->link->ops.client.peek(client->link, &incomingLength, &protocolId, flags, NULL);'),
+            ('client->link->ops.client.recv(client->link, &buffer, flags);',
+             'client->link->ops.client.recv(client->link, &buffer, flags, NULL);')):
+        assert oldClient.count(before) == 1, before
+        oldClient = oldClient.replace(before, after)
     build_gracht(client=oldClient, defines=['-DGRACHT_ABANDON_REFUSED'])
     failure = run_gracht()
     if failure is not None:

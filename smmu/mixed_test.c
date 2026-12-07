@@ -15,6 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Mixed native SMMU backends through real manager, grants and SHM operations.
+ * The fault worker cases drive the production DMAIOMMUFaultWorkerRound
+ * against both backends (docs/iommu-patch-4b.md, B7).
  */
 
 #define main __BoundRegressionMain
@@ -26,6 +28,9 @@
 #include "mmu500/model.h"
 #include "../../kernel/memory/dma/private.h"
 #include "mixed_support.inc"
+#include "../../kernel/memory/dma/iommu-faults.h"
+#include <dma/iommu.h>
+#include <setjmp.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -572,9 +577,9 @@ __MixedCompletionUnreliable(
     _In_ unsigned int backend)
 {
     if (backend == __MixedV3) {
-        return g_mixedV3->Common.CompletionUnreliable;
+        return g_mixedV3->Base.CompletionUnreliable;
     }
-    return g_mixed500->Common.CompletionUnreliable;
+    return g_mixed500->Base.CompletionUnreliable;
 }
 
 // Polls exactly one device fault record. The unit stays healthy, and Poll
@@ -1000,6 +1005,732 @@ __TestMixedManagerLoss(
     assert(DMATranslatedDomainDestroy(&fixture.Domains[backend].Domain) == OS_EBUSY);
 }
 
+// The fault worker cases (slice 4B.4). The production worker reaches the
+// units through ArchIommuPollUnit. The test version below maps index 0 to
+// the SMMUv3 unit and index 1 to the MMU-500 unit of the fixture and polls
+// them through their native entries, so those records come from the real
+// backends. Every other index has no started unit. A case can queue
+// prepared answers for an index. They are returned before the real backend
+// is asked, for the cases that the register models cannot produce: many
+// full buffers in a row, records written together with a failure, a fault
+// kind that DMAManagerReportFault refuses, and statuses the worker does not
+// expect.
+#define __WORKER_ANSWERS 8U
+#define __WORKER_LINES   16U
+
+// One prepared answer of the test ArchIommuPollUnit.
+typedef struct __WorkerAnswer {
+    oserr_t         Status;
+    uint32_t        Count;
+    DMAIOMMUFault_t Faults[DMA_IOMMU_FAULT_BATCH];
+} __WorkerAnswer_t;
+
+static unsigned int     g_workerPolls[DMA_IOMMU_MAX_UNITS];
+static __WorkerAnswer_t g_workerAnswers[DMA_IOMMU_MAX_UNITS][__WORKER_ANSWERS];
+static unsigned int     g_workerAnswerCount[DMA_IOMMU_MAX_UNITS];
+static unsigned int     g_workerAnswerNext[DMA_IOMMU_MAX_UNITS];
+
+oserr_t
+ArchIommuPollUnit(
+    _In_  uint32_t              index,
+    _Out_ struct DMAIOMMUUnit** unitOut,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut)
+{
+    __WorkerAnswer_t* answer;
+    unsigned int      backend;
+
+    assert(index < DMA_IOMMU_MAX_UNITS);
+    assert(unitOut != NULL && faults != NULL && countOut != NULL);
+    assert(capacity == DMA_IOMMU_FAULT_BATCH);
+    // The worker polls with no unit lock held.
+    for (backend = 0; backend < __MixedBackendCount; backend++) {
+        assert(g_mixedUnits[backend] == NULL || !g_mixedUnits[backend]->Lock.held);
+    }
+    g_workerPolls[index]++;
+
+    if (g_workerAnswerNext[index] < g_workerAnswerCount[index]) {
+        answer = &g_workerAnswers[index][g_workerAnswerNext[index]++];
+        memcpy(faults, answer->Faults,
+            (answer->Count < capacity ? answer->Count : capacity) * sizeof(*faults));
+        *countOut = answer->Count;
+        *unitOut = index < __MixedBackendCount ? g_mixedUnits[index] : NULL;
+        return answer->Status;
+    }
+
+    if (index >= __MixedBackendCount || g_mixedUnits[index] == NULL) {
+        *countOut = 0;
+        return OS_ENOENT;
+    }
+    *unitOut = g_mixedUnits[index];
+    return __PollMixedUnit(index, faults, capacity, countOut);
+}
+
+// Queues one prepared answer for index with count records of kind for
+// hardwareID.
+static void
+__PrepareWorkerAnswer(
+    _In_ uint32_t               index,
+    _In_ oserr_t                status,
+    _In_ uint32_t               count,
+    _In_ enum DMAIOMMUFaultKind kind,
+    _In_ uint32_t               hardwareID)
+{
+    __WorkerAnswer_t* answer;
+    uint32_t          record;
+
+    assert(g_workerAnswerCount[index] < __WORKER_ANSWERS);
+    answer = &g_workerAnswers[index][g_workerAnswerCount[index]++];
+    answer->Status = status;
+    answer->Count = count;
+    for (record = 0; record < DMA_IOMMU_FAULT_BATCH; record++) {
+        answer->Faults[record] = (DMAIOMMUFault_t) { .Kind = kind, .HardwareID = hardwareID, .Code = 0x77 };
+    }
+}
+
+// Every record the worker passes on goes through here. The count per kind
+// shows which records reached DMAManagerReportFault.
+oserr_t __real_DMAManagerReportFault(DMAManager_t*, DMAIOMMUUnit_t*, const DMAIOMMUFault_t*);
+static unsigned int g_reportCalls;
+static unsigned int g_reportKinds[DMAIOMMUFaultReportsLost + 1];
+
+oserr_t
+__wrap_DMAManagerReportFault(
+    _In_ DMAManager_t*          manager,
+    _In_ DMAIOMMUUnit_t*        unit,
+    _In_ const DMAIOMMUFault_t* fault)
+{
+    g_reportCalls++;
+    if ((unsigned int)fault->Kind <= DMAIOMMUFaultReportsLost) {
+        g_reportKinds[fault->Kind]++;
+    }
+    return __real_DMAManagerReportFault(manager, unit, fault);
+}
+
+// The warnings of the worker. The runner routes WARNING to this function
+// only in iommu-faults.c.
+static char         g_workerWarnings[__WORKER_LINES][256];
+static unsigned int g_workerWarningCount;
+
+void
+TestDmaWarning(
+    _In_ const char* format,
+    ...)
+{
+    va_list arguments;
+
+    assert(g_workerWarningCount < __WORKER_LINES);
+    va_start(arguments, format);
+    vsnprintf(g_workerWarnings[g_workerWarningCount++], sizeof(g_workerWarnings[0]), format, arguments);
+    va_end(arguments);
+}
+
+// Counts the error lines since the history was last cleared that contain text.
+static unsigned int
+__CountErrors(
+    _In_ const char* text)
+{
+    const char*  line = g_boundErrorHistory;
+    unsigned int count = 0;
+
+    while ((line = strstr(line, text)) != NULL) {
+        count++;
+        line += strlen(text);
+    }
+    return count;
+}
+
+// Counts the error lines of the worker itself.
+static unsigned int
+__CountWorkerErrors(void)
+{
+    return __CountErrors("__PollUnit:") + __CountErrors("__HandleUnitFailure:") +
+        __CountErrors("__ReportRecord:") + __CountErrors("__FaultWorker:") +
+        __CountErrors("DMAIOMMUFaultWorkerStart:");
+}
+
+// Checks that warning number line of the worker starts with prefix and
+// contains the unit index and the count.
+static void
+__CheckWorkerWarning(
+    _In_ unsigned int line,
+    _In_ const char*  prefix,
+    _In_ unsigned int index,
+    _In_ uint64_t     count,
+    _In_ const char*  countText)
+{
+    char unit[64];
+    char counted[64];
+
+    assert(line < g_workerWarningCount);
+    snprintf(unit, sizeof(unit), "IOMMU unit %u (", index);
+    snprintf(counted, sizeof(counted), ", %llu %s)", (unsigned long long)count, countText);
+    assert(strncmp(g_workerWarnings[line], prefix, strlen(prefix)) == 0);
+    assert(strstr(g_workerWarnings[line], unit) != NULL);
+    assert(strstr(g_workerWarnings[line], counted) != NULL);
+}
+
+static void
+__ResetWorkerTest(void)
+{
+    memset(g_workerPolls, 0, sizeof(g_workerPolls));
+    memset(g_workerAnswers, 0, sizeof(g_workerAnswers));
+    memset(g_workerAnswerCount, 0, sizeof(g_workerAnswerCount));
+    memset(g_workerAnswerNext, 0, sizeof(g_workerAnswerNext));
+    memset(g_reportKinds, 0, sizeof(g_reportKinds));
+    g_reportCalls = 0;
+    g_workerWarningCount = 0;
+    g_boundErrorHistory[0] = '\0';
+}
+
+// Runs one worker round the way the iommu-faults thread does: a kernel
+// thread without a security context, with no lock held.
+static void
+__WorkerRound(void)
+{
+    MSContextSecurity_t* current = g_current;
+    unsigned int         backend;
+
+    g_current = NULL;
+    DMAIOMMUFaultWorkerRound();
+    g_current = current;
+    for (backend = 0; backend < __MixedBackendCount; backend++) {
+        assert(g_mixedUnits[backend] == NULL || !g_mixedUnits[backend]->Lock.held);
+    }
+}
+
+// Checks how often each index was polled. first and second are the counts
+// of index 0 and 1, rest the count of every index without a unit.
+static void
+__CheckWorkerPolls(
+    _In_ unsigned int first,
+    _In_ unsigned int second,
+    _In_ unsigned int rest)
+{
+    unsigned int index;
+
+    assert(g_workerPolls[0] == first && g_workerPolls[1] == second);
+    for (index = __MixedBackendCount; index < DMA_IOMMU_MAX_UNITS; index++) {
+        assert(g_workerPolls[index] == rest);
+    }
+}
+
+// Reads the handle references of the manager, to check that a round gives
+// back the reference it takes.
+static int
+__ManagerReferences(
+    _In_ uuid_t handle)
+{
+    struct ResourceHandle* record = __LookupGlobalSafe(handle);
+
+    assert(record != NULL);
+    return record->References;
+}
+
+// A device fault on a connected domain reaches DMAManagerReportFault through
+// the worker, with real backend records. The domain counts it, only its
+// attachment gets DMA_ATTACHMENT_DEVICE_FAULT and nothing is stopped. Every
+// index is polled once per round, an index without a unit logs nothing, and
+// the round gives back its manager reference.
+static void
+__TestWorkerDeviceFault(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         backend)
+{
+    __MixedFixture_t          fixture;
+    __MixedDomain_t*          entry;
+    SHMHandle_t               buffer;
+    struct OSDmaMappingResult mappings[__MIXED_DOMAINS];
+    uint64_t                  physical[__MIXED_DOMAINS];
+    unsigned int              index;
+    int                       references;
+
+    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    entry = &fixture.Domains[backend];
+    assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
+    __MapMixedFirstPage(&fixture, buffer.ID, mappings, physical);
+    references = __ManagerReferences(fixture.ManagerHandle);
+
+    __ResetWorkerTest();
+    __InjectMixedTranslationFault(entry, mappings[backend].InlineSegment.Address);
+    __WorkerRound();
+    assert(g_reportCalls == 1 && g_reportKinds[DMAIOMMUFaultNoMapping] == 1);
+    __CheckMixedFaultEvents(&fixture, backend);
+    __CheckMixedNothingStopped(&fixture, mappings, physical);
+    __CheckWorkerPolls(1, 1, 1);
+    assert(g_workerWarningCount == 0 && __CountWorkerErrors() == 0);
+    assert(__ManagerReferences(fixture.ManagerHandle) == references);
+
+    // Nothing new: every index is polled again and nothing is reported.
+    __WorkerRound();
+    __CheckWorkerPolls(2, 2, 2);
+    assert(g_reportCalls == 1 && g_workerWarningCount == 0 && __CountWorkerErrors() == 0);
+    assert(__ManagerReferences(fixture.ManagerHandle) == references);
+
+    for (index = 0; index < fixture.Count; index++) {
+        assert(ScResourceRelease(mappings[index].Handle) == OS_EOK);
+    }
+    assert(SHMDetach(&buffer) == OS_EOK);
+    __Drain();
+    __FinishMixedFixture(&fixture);
+}
+
+// Records for a Stream ID that is connected to no address space, with real
+// records from both backends: C_BAD_STREAMID on SMMUv3 and USF on the
+// MMU-500. The worker never passes them on, even with a manager. It counts
+// them for each unit and logs only at the counts 1, 2, 4 and 8. The SMMUv3
+// unit gets one record in each of nine rounds, the MMU-500 one in rounds 3
+// and 5, so a shared counter would log other lines.
+static void
+__TestWorkerNoRoute(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    __MixedFixture_t fixture;
+    unsigned int     round;
+    unsigned int     index;
+
+    (void)unused;
+    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __ResetWorkerTest();
+    for (round = 1; round <= 9; round++) {
+        SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_C_BAD_STREAMID, 0);
+        if (round == 3 || round == 5) {
+            SMMU500ModelGlobalFault(SMMU500_GFSR_USF, __MIXED_UNKNOWN_SID, 0x1f0000, false);
+        }
+        __WorkerRound();
+    }
+    __CheckWorkerPolls(9, 9, 9);
+    assert(g_reportCalls == 0 && __CountWorkerErrors() == 0);
+    assert(g_workerWarningCount == 6);
+    __CheckWorkerWarning(0, "__CountNoRoute:", __MixedV3, 1, "such records so far");
+    __CheckWorkerWarning(1, "__CountNoRoute:", __MixedV3, 2, "such records so far");
+    __CheckWorkerWarning(2, "__CountNoRoute:", __Mixed500, 1, "such records so far");
+    __CheckWorkerWarning(3, "__CountNoRoute:", __MixedV3, 4, "such records so far");
+    __CheckWorkerWarning(4, "__CountNoRoute:", __Mixed500, 2, "such records so far");
+    __CheckWorkerWarning(5, "__CountNoRoute:", __MixedV3, 8, "such records so far");
+    for (index = 0; index < 6; index++) {
+        assert(strstr(g_workerWarnings[index], "hardware ID 99,") != NULL);
+    }
+    for (index = 0; index < fixture.Count; index++) {
+        assert(!__FindTestAttachment(fixture.Manager, fixture.Domains[index].Attachment)->Event.Queued);
+        assert(fixture.Domains[index].Domain->FaultCount == 0);
+    }
+    __FinishMixedFixture(&fixture);
+}
+
+// Before deviced creates its manager, device faults are counted in a second
+// counter, logged at the counts 1, 2 and 4 and dropped. A NoRoute record
+// still goes to the NoRoute counter. Once the manager is live, the next
+// record reaches DMAManagerReportFault. After the manager closed, records are
+// dropped again.
+static void
+__TestWorkerBeforeManager(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    DMAManager_t* manager;
+    uuid_t        handle;
+    unsigned int  round;
+    int           references;
+
+    (void)driver;
+    (void)unused;
+    __MixedStart();
+    __ResetWorkerTest();
+    for (round = 1; round <= 4; round++) {
+        SMMUv3ModelEvent(7, SMMUV3_EVENT_F_TRANSLATION, 0x10000);
+        if (round == 2) {
+            SMMU500ModelGlobalFault(SMMU500_GFSR_USF, __MIXED_UNKNOWN_SID, 0x1f0000, false);
+        }
+        __WorkerRound();
+    }
+    assert(g_reportCalls == 0 && __CountWorkerErrors() == 0);
+    assert(g_workerWarningCount == 4);
+    __CheckWorkerWarning(0, "__DropRecord:", __MixedV3, 1, "dropped so far");
+    __CheckWorkerWarning(1, "__DropRecord:", __MixedV3, 2, "dropped so far");
+    __CheckWorkerWarning(2, "__CountNoRoute:", __Mixed500, 1, "such records so far");
+    __CheckWorkerWarning(3, "__DropRecord:", __MixedV3, 4, "dropped so far");
+    assert(strstr(g_workerWarnings[0], "hardware ID 7 ") != NULL);
+
+    // The manager is live. The record is reported, finds no domain and is
+    // not dropped.
+    g_current = service;
+    manager = __CreateManager(&handle);
+    references = __ManagerReferences(handle);
+    SMMUv3ModelEvent(7, SMMUV3_EVENT_F_TRANSLATION, 0x10000);
+    __WorkerRound();
+    assert(g_reportCalls == 1 && g_reportKinds[DMAIOMMUFaultNoMapping] == 1);
+    assert(g_workerWarningCount == 4 && __CountWorkerErrors() == 0);
+    assert(__ManagerReferences(handle) == references);
+
+    // A closed manager gets no reports.
+    assert(DestroyHandle(handle) == OS_EOK);
+    DMAManagerRelease(&manager);
+    __Drain();
+    SMMUv3ModelEvent(7, SMMUV3_EVENT_F_TRANSLATION, 0x10000);
+    __WorkerRound();
+    assert(g_reportCalls == 1 && g_workerWarningCount == 4);
+    __CheckWorkerPolls(6, 6, 6);
+    __MixedFinish();
+}
+
+// A call that fills the buffer makes the worker poll the same unit again in
+// the same round until a call returns fewer records. SMMUv3 queues real
+// records: 32 give three calls (16, 16 and 0), 17 give two. An overflow of
+// the queue yields the lost-reports record, which DMAManagerReportFault logs
+// as an error. Prepared answers on the MMU-500 index show that the repeats
+// have no limit, and that a refused record is logged by the worker.
+static void
+__TestWorkerFullBuffer(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    __MixedFixture_t fixture;
+    uint32_t         queueSize;
+    uint32_t         index;
+
+    (void)unused;
+    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    queueSize = 1U << g_mixedV3->EventBits;
+    assert(queueSize > 2 * DMA_IOMMU_FAULT_BATCH);
+    __ResetWorkerTest();
+
+    for (index = 0; index < 2 * DMA_IOMMU_FAULT_BATCH; index++) {
+        SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_F_TRANSLATION, 0x1f0000);
+    }
+    __WorkerRound();
+    __CheckWorkerPolls(3, 1, 1);
+    assert(g_reportCalls == 2 * DMA_IOMMU_FAULT_BATCH);
+
+    for (index = 0; index < DMA_IOMMU_FAULT_BATCH + 1; index++) {
+        SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_F_TRANSLATION, 0x1f0000);
+    }
+    __WorkerRound();
+    __CheckWorkerPolls(5, 2, 2);
+    assert(g_reportCalls == 3 * DMA_IOMMU_FAULT_BATCH + 1);
+
+    // One more event than the queue holds. The first call carries the
+    // lost-reports record and 15 events. The rest come 16 at a time.
+    g_reportCalls = 0;
+    for (index = 0; index <= queueSize; index++) {
+        SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_F_TRANSLATION, 0x1f0000);
+    }
+    assert(g_smmuv3Model.DroppedEvents == 1);
+    __WorkerRound();
+    __CheckWorkerPolls(5 + 2 + (queueSize - (DMA_IOMMU_FAULT_BATCH - 1)) / DMA_IOMMU_FAULT_BATCH, 3, 3);
+    assert(g_reportCalls == queueSize + 1 && g_reportKinds[DMAIOMMUFaultReportsLost] == 1);
+    assert(__CountErrors("dropped an unknown number of fault reports") == 1);
+
+    // Six full answers in a row and then a short one: seven calls in one round.
+    g_reportCalls = 0;
+    for (index = 0; index < 6; index++) {
+        __PrepareWorkerAnswer(__Mixed500, OS_EOK, DMA_IOMMU_FAULT_BATCH, DMAIOMMUFaultNoMapping,
+            __MIXED_UNKNOWN_SID);
+    }
+    __PrepareWorkerAnswer(__Mixed500, OS_EOK, 3, DMAIOMMUFaultNoMapping, __MIXED_UNKNOWN_SID);
+    memset(g_workerPolls, 0, sizeof(g_workerPolls));
+    __WorkerRound();
+    __CheckWorkerPolls(1, 7, 1);
+    assert(g_reportCalls == 6 * DMA_IOMMU_FAULT_BATCH + 3);
+
+    // A record that DMAManagerReportFault refuses is logged by the worker.
+    // Records it finds no domain for (OS_ENOENT) are not.
+    g_boundErrorHistory[0] = '\0';
+    __PrepareWorkerAnswer(__Mixed500, OS_EOK, 1, (enum DMAIOMMUFaultKind)77, __MIXED_UNKNOWN_SID);
+    __WorkerRound();
+    assert(__CountErrors("__ReportRecord: reporting a fault of kind 77 for hardware ID 99 on IOMMU unit 1") == 1);
+    assert(__CountWorkerErrors() == 1 && g_workerWarningCount == 0);
+    __FinishMixedFixture(&fixture);
+}
+
+// Checks the recovery groups after the unit of backend failed: every domain
+// on that unit and its reset peer on the other unit are blocked and have a
+// stop event queued. The domain on the other unit with its own reset group
+// stays live.
+static void
+__CheckWorkerBlocked(
+    _In_ __MixedFixture_t* fixture,
+    _In_ unsigned int      backend)
+{
+    unsigned int healthy = 3 - backend;
+    unsigned int index;
+
+    for (index = 0; index < fixture->Count; index++) {
+        __MixedDomain_t* entry = &fixture->Domains[index];
+        bool             blocked = index != healthy;
+
+        assert(entry->Context->Binding->Group->Access.State == (blocked ? DMARecoveryBlocked : DMARecoveryLive));
+        assert(__FindTestAttachment(fixture->Manager, entry->Attachment)->Event.Queued == blocked);
+        assert(DMABindingCheckOperation(entry->Context->Binding) == (blocked ? OS_ECANCELLED : OS_EOK));
+    }
+}
+
+// The unit of backend reports a failure itself, as in __InjectMixedUnitFailure
+// but without polling by hand. The worker logs it once, blocks the groups and
+// never polls that unit again. The other unit and the empty indexes are still
+// polled. Failed units are terminal, so this runs in a child.
+static void
+__TestWorkerUnitFailure(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         backend)
+{
+    __MixedFixture_t          fixture;
+    __MixedDomain_t*          entry;
+    SHMHandle_t               buffer;
+    struct OSDmaMappingResult mappings[__MIXED_DOMAINS];
+    uint64_t                  physical[__MIXED_DOMAINS];
+    SMMU500Space_t*           space;
+    char                      line[96];
+
+    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    entry = &fixture.Domains[backend];
+    assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
+    __MapMixedFirstPage(&fixture, buffer.ID, mappings, physical);
+    if (backend == __MixedV3) {
+        g_smmuv3Model.Registers[SMMUV3_GERROR / 4] = 1;
+    } else {
+        space = entry->Domain->AddressSpace->Translated.BackendSpace;
+        SMMU500ModelContextFault(space->Bank, SMMU500_FSR_EF, entry->SID, 0, false);
+    }
+
+    __ResetWorkerTest();
+    __WorkerRound();
+    snprintf(line, sizeof(line), "__HandleUnitFailure: IOMMU unit %u (", backend);
+    assert(__CountErrors(line) == 1 && __CountWorkerErrors() == 1);
+    assert(__MixedCompletionUnreliable(backend));
+    assert(DMAIOMMUUnitCheck(g_mixedUnits[backend]) == OS_ECANCELLED);
+    __CheckWorkerBlocked(&fixture, backend);
+
+    __WorkerRound();
+    __WorkerRound();
+    __CheckWorkerPolls(backend == __MixedV3 ? 1 : 3, backend == __Mixed500 ? 1 : 3, 3);
+    assert(__CountErrors(line) == 1 && __CountWorkerErrors() == 1);
+    assert(DMAIOMMUUnitCheck(g_mixedUnits[1 - backend]) == OS_EOK);
+}
+
+// Records that come with the failure are reported before the groups are
+// blocked. The backend has already failed the unit in the generic layer, as
+// a real Poll does, and the prepared answer carries one device fault of the
+// SMMUv3 domain. The domain counts the fault, and then its group is blocked.
+static void
+__TestWorkerFailureRecords(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    __MixedFixture_t fixture;
+
+    (void)unused;
+    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    DMAIOMMUUnitFail(g_mixedUnits[__MixedV3], OS_EDEVFAULT);
+    __ResetWorkerTest();
+    __PrepareWorkerAnswer(__MixedV3, OS_ECANCELLED, 1, DMAIOMMUFaultNoMapping, fixture.Domains[0].SID);
+    __WorkerRound();
+    assert(g_reportCalls == 1 && fixture.Domains[0].Domain->FaultCount == 1);
+    assert(__CountErrors("__HandleUnitFailure: IOMMU unit 0 (") == 1 && __CountWorkerErrors() == 1);
+    __CheckWorkerBlocked(&fixture, __MixedV3);
+    __WorkerRound();
+    __CheckWorkerPolls(1, 2, 2);
+}
+
+// A unit that fails before deviced has created its manager is logged once
+// and never polled again. There is no group to block.
+static void
+__TestWorkerFailureWithoutManager(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    (void)service;
+    (void)driver;
+    (void)unused;
+    __MixedStart();
+    g_smmuv3Model.Registers[SMMUV3_GERROR / 4] = 1;
+    __ResetWorkerTest();
+    __WorkerRound();
+    __WorkerRound();
+    assert(__CountErrors("__HandleUnitFailure: IOMMU unit 0 (") == 1 && __CountWorkerErrors() == 1);
+    assert(DMAIOMMUUnitCheck(g_mixedUnits[__MixedV3]) == OS_ECANCELLED);
+    __CheckWorkerPolls(1, 2, 2);
+}
+
+// A status that the hook does not describe, or more records than the buffer
+// holds, is logged once, and only that unit stops being polled. Index 1 is
+// the MMU-500 unit, index 3 and 4 have no unit.
+static void
+__TestWorkerUnexpectedStatus(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    unsigned int index;
+
+    (void)service;
+    (void)driver;
+    (void)unused;
+    __MixedStart();
+    __ResetWorkerTest();
+    __PrepareWorkerAnswer(__Mixed500, OS_ETIMEOUT, 0, DMAIOMMUFaultNoMapping, 0);
+    __PrepareWorkerAnswer(3, OS_EBUSY, 0, DMAIOMMUFaultNoMapping, 0);
+    __PrepareWorkerAnswer(4, OS_EOK, DMA_IOMMU_FAULT_BATCH + 1, DMAIOMMUFaultNoMapping, 0);
+    __WorkerRound();
+    __WorkerRound();
+    __WorkerRound();
+    assert(__CountErrors("__PollUnit: polling IOMMU unit 1 returned") == 1);
+    assert(__CountErrors("__PollUnit: polling IOMMU unit 3 returned") == 1);
+    assert(__CountErrors("__PollUnit: polling IOMMU unit 4 returned") == 1);
+    assert(__CountWorkerErrors() == 3 && g_reportCalls == 0 && g_workerWarningCount == 0);
+    assert(g_workerPolls[0] == 3 && g_workerPolls[1] == 1 && g_workerPolls[3] == 1 && g_workerPolls[4] == 1);
+    for (index = 5; index < DMA_IOMMU_MAX_UNITS; index++) {
+        assert(g_workerPolls[index] == 3);
+    }
+    assert(g_workerPolls[2] == 3);
+    assert(DMAIOMMUUnitCheck(g_mixedUnits[__Mixed500]) == OS_EOK);
+}
+
+// ThreadCreate, SchedulerSleep and the wall clock for the worker thread. The
+// fake thread is not run at once. The case runs the captured entry, and the
+// fourth sleep jumps back out of its endless loop.
+static unsigned int  g_threadCalls;
+static oserr_t       g_threadResult;
+static void          (*g_threadEntry)(void*);
+static unsigned int  g_sleepCalls;
+static const oserr_t g_sleepResults[3] = { OS_EINTERRUPTED, OS_EOK, OS_EINVALPARAMS };
+static jmp_buf       g_sleepExit;
+
+oserr_t
+ThreadCreate(
+    _In_  const char*  name,
+    _In_  void         (*entry)(void*),
+    _In_  void*        arguments,
+    _In_  unsigned int flags,
+    _In_  uuid_t       memorySpaceHandle,
+    _In_  size_t       kernelMaxStackSize,
+    _In_  size_t       userMaxStackSize,
+    _Out_ uuid_t*      handle)
+{
+    assert(strcmp(name, "iommu-faults") == 0);
+    assert(entry != NULL && arguments == NULL && handle != NULL);
+    assert(flags == THREADING_KERNELMODE && memorySpaceHandle == UUID_INVALID);
+    assert(kernelMaxStackSize == 0 && userMaxStackSize == 0);
+    g_threadCalls++;
+    if (g_threadResult != OS_EOK) {
+        return g_threadResult;
+    }
+    g_threadEntry = entry;
+    *handle = 42;
+    return OS_EOK;
+}
+
+void
+SystemTimerGetWallClockTime(
+    _In_ OSTimestamp_t* time)
+{
+    time->Seconds = 10;
+    time->Nanoseconds = 950000000;
+}
+
+oserr_t
+SchedulerSleep(
+    _In_ OSTimestamp_t* deadline)
+{
+    // The deadline is the poll period after the wall-clock time.
+    assert(deadline->Seconds == 11 && deadline->Nanoseconds == 50000000);
+    if (g_sleepCalls == sizeof(g_sleepResults) / sizeof(g_sleepResults[0])) {
+        longjmp(g_sleepExit, 1);
+    }
+    return g_sleepResults[g_sleepCalls++];
+}
+
+// The worker thread is created once, as iommu-faults. A failed create can be
+// tried again. The thread runs a round after every sleep, also when it was
+// woken early, and logs a failed sleep.
+static void
+__TestWorkerThread(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         unused)
+{
+    (void)service;
+    (void)driver;
+    (void)unused;
+    __ResetWorkerTest();
+    g_threadResult = OS_EOOM;
+    assert(DMAIOMMUFaultWorkerStart() == OS_EOOM && g_threadCalls == 1);
+    assert(__CountErrors("DMAIOMMUFaultWorkerStart: creating the iommu-faults thread failed") == 1);
+    g_threadResult = OS_EOK;
+    assert(DMAIOMMUFaultWorkerStart() == OS_EOK && g_threadCalls == 2 && g_threadEntry != NULL);
+    assert(DMAIOMMUFaultWorkerStart() == OS_EBUSY && g_threadCalls == 2);
+    assert(__CountErrors("DMAIOMMUFaultWorkerStart: the IOMMU fault worker is already running") == 1);
+
+    if (setjmp(g_sleepExit) == 0) {
+        g_threadEntry(NULL);
+        assert(!"the worker thread returned");
+    }
+    assert(g_sleepCalls == 3);
+    __CheckWorkerPolls(3, 3, 3);
+    assert(__CountErrors("__FaultWorker: sleeping between two rounds failed") == 1);
+    assert(__CountWorkerErrors() == 3);
+}
+
+typedef void (*__WorkerCase_t)(MSContextSecurity_t*, MSContextSecurity_t*, unsigned int);
+
+// Each worker case runs in its own child. The worker keeps its unit states
+// and counters for the life of the process, and a failed unit stays failed.
+static bool
+__RunWorkerCase(
+    _In_ unsigned int         number,
+    _In_ __WorkerCase_t       testCase,
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver,
+    _In_ unsigned int         backend)
+{
+    int   status;
+    pid_t child = fork();
+
+    assert(child >= 0);
+    if (child == 0) {
+        testCase(service, driver, backend);
+        _exit(0);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "Mixed SMMU child %u failed (wait status %d)\n", number, status);
+        return false;
+    }
+    return true;
+}
+
+// Runs every fault worker case. Returns false when one failed.
+static bool
+__TestFaultWorker(
+    _In_ MSContextSecurity_t* service,
+    _In_ MSContextSecurity_t* driver)
+{
+    unsigned int backend;
+
+    for (backend = 0; backend < __MixedBackendCount; backend++) {
+        if (!__RunWorkerCase(100 + backend, __TestWorkerDeviceFault, service, driver, backend) ||
+            !__RunWorkerCase(102 + backend, __TestWorkerUnitFailure, service, driver, backend)) {
+            return false;
+        }
+    }
+    return __RunWorkerCase(104, __TestWorkerNoRoute, service, driver, 0) &&
+        __RunWorkerCase(105, __TestWorkerBeforeManager, service, driver, 0) &&
+        __RunWorkerCase(106, __TestWorkerFullBuffer, service, driver, 0) &&
+        __RunWorkerCase(107, __TestWorkerFailureRecords, service, driver, 0) &&
+        __RunWorkerCase(108, __TestWorkerFailureWithoutManager, service, driver, 0) &&
+        __RunWorkerCase(109, __TestWorkerUnexpectedStatus, service, driver, 0) &&
+        __RunWorkerCase(110, __TestWorkerThread, service, driver, 0);
+}
+
 int
 main(void)
 {
@@ -1041,6 +1772,9 @@ main(void)
             return EXIT_FAILURE;
         }
     }
+    if (!__TestFaultWorker(&service, &driver)) {
+        return EXIT_FAILURE;
+    }
     g_current = NULL;
     DestroyHandleGrantsTable(service.HandleTable);
     DestroyHandleGrantsTable(driver.HandleTable);
@@ -1048,6 +1782,6 @@ main(void)
     ReleaseGlobalHandle(driver.GlobalHandleID);
     __Drain();
     assert(g_handles.element_count == 0 && g_allocations == 0);
-    puts("Mixed SMMU: buffers, permissions, reservations, delayed cleanup, faults and manager loss passed");
+    puts("Mixed SMMU: buffers, permissions, reservations, delayed cleanup, faults, manager loss and fault worker passed");
     return 0;
 }

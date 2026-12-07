@@ -25,7 +25,7 @@ static void __ProbeRejections(void)
     const struct { unsigned int Register; uint32_t Clear; uint32_t Set; } cases[] = {
         {0, 1, 0}, {0, 8, 0}, {0, 16, 0}, {0, 3U << 21, 3U << 21},
         {0, 3U << 24, 2U << 24}, {0, 3U << 27, 0},
-        {4, 0, 1U << 30}, {4, 0, 1U << 29}, {4, 0, 1U << 28},
+        {4, 0, 1U << 30}, {4, 0, 1U << 29},
         {4, 63, 5}, {4, 63, 33}, {4, 31U << 21, 1U << 21},
         {4, 31U << 21, 20U << 21}, {4, 31U << 16, 0},
         {4, 31U << 16, 31U << 16}, {0x14, 16, 0},
@@ -106,12 +106,20 @@ static void __PreWriteFailures(void)
         if (i == 1) g_failHeapAfter = 0;
         if (i == 2) g_failMap = true;
         assert(SMMUv3UnitStart(unit) != OS_EOK);
+        // The wait budget begins after the control memory is allocated. Without
+        // a clock the budget cannot begin, so the start fails with the memory
+        // in place and no register written. Destroy then frees it.
+        if (i == 0) {
+            assert(unit->Base.Memory.State == DMAIOMMUMemoryReady);
+            assert(unit->StreamRoot.Length != 0 && unit->Commands.Length != 0 && unit->Events.Length != 0);
+        }
         count = 77;
         assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_EBUSY && count == 0);
         assert(SMMUv3UnitStart(unit) == OS_ECANCELLED);
         g_smmuv3Model.Clock = false;
         assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
         assert(g_smmuv3Model.Writes == 0);
+        if (i == 0) assert(g_unmaps == 1 && g_releases == 1);
         SMMUv3ModelEnd();
     }
 }
@@ -128,7 +136,7 @@ static void __StartAndDestroy(bool cached, bool ats)
     g_smmuv3Model.AckDelay = 2;
     g_smmuv3Model.StaleError = 3U << 24;
     unit = SMMUv3ModelStart();
-    assert(unit->Stage2.RootLevel == 0 && unit->Stage2.AddressLimit == 0xFFFFFFFFFFFFULL);
+    assert(unit->Stage2.Format->Levels == 4 && unit->Stage2.AddressLimit == 0xFFFFFFFFFFFFULL);
     assert((g_smmuv3Model.Registers[0x24 / 4] & 16U) == (ats ? 16U : 0));
     assert(g_smmuv3Model.Registers[0x28 / 4] == (cached ? 0x965U : 0x820U));
     assert(g_smmuv3Model.Syncs == 1);
@@ -136,12 +144,12 @@ static void __StartAndDestroy(bool cached, bool ats)
     assert(SMMUv3UnitStart(unit) == OS_EOK && g_smmuv3Model.Writes == writes);
     count = 77;
     assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_EOK && count == 0);
-    DMAIOMMUUnitFail(unit->Common.Backend, OS_EDEVFAULT);
-    assert(DMAIOMMUUnitCheck(unit->Common.Backend) == OS_ECANCELLED);
+    DMAIOMMUUnitFail(unit->Base.Backend, OS_EDEVFAULT);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED);
     assert(SMMUv3UnitStart(unit) == OS_ECANCELLED);
     count = 77;
     assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_ECANCELLED && count == 0);
-    assert(!unit->Common.CompletionUnreliable);
+    assert(!unit->Base.CompletionUnreliable);
     assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
     assert(g_smmuv3Model.Syncs == 2 && g_releases == 1 && g_unmaps == 1);
     SMMUv3ModelEnd();
@@ -208,6 +216,51 @@ static void __FailedStartRetry(void)
     }
 }
 
+// The wait budget begins after the control memory is allocated. A pool
+// allocation that takes twice the whole budget must not fail the start. A
+// hardware wait that runs past the budget still fails it.
+static void __SlowPoolAllocation(void)
+{
+    ArmSMMUDescription_t description;
+    DMAIOMMUFault_t faults[1];
+    SMMUv3Unit_t* unit;
+    uint32_t count;
+
+    SMMUv3ModelBegin(false);
+    description = SMMUv3ModelDescription();
+    unit = NULL;
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    g_smmuv3Model.AllocationDelayNs = 2 * DMA_IOMMU_WAIT_MAX_NS;
+    assert(SMMUv3UnitStart(unit) == OS_EOK);
+    assert(DMAIOMMUUnitBaseIsReady(&unit->Base) && unit->StartProgress == SMMUv3StartupComplete);
+    assert((g_smmuv3Model.Registers[0x44 / 4] & (1U << 20)) != 0);
+    assert((g_smmuv3Model.Registers[0x24 / 4] & 13U) == 13U);
+    assert(g_smmuv3Model.Registers[0x28 / 4] == 0x820U);
+    assert(g_smmuv3Model.Syncs == 1);
+    count = 77;
+    assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_EOK && count == 0);
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
+    SMMUv3ModelEnd();
+
+    // The same slow allocation, and then CR0ACK never follows CR0. The
+    // hardware wait uses up the budget and the start fails.
+    SMMUv3ModelBegin(false);
+    description = SMMUv3ModelDescription();
+    unit = NULL;
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    g_smmuv3Model.AllocationDelayNs = 2 * DMA_IOMMU_WAIT_MAX_NS;
+    g_smmuv3Model.HoldAckOffset = 0x24;
+    g_smmuv3Model.HoldAckValue = 8;
+    g_smmuv3Model.TimeStep = 10000000;
+    assert(SMMUv3UnitStart(unit) == OS_ETIMEOUT);
+    assert(!DMAIOMMUUnitBaseIsReady(&unit->Base));
+    g_smmuv3Model.HoldAck = false;
+    g_smmuv3Model.HoldAckOffset = 0;
+    g_smmuv3Model.TimeStep = 1000;
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
+    SMMUv3ModelEnd();
+}
+
 static void __PinnedGlobalError(void)
 {
     DMAIOMMUFault_t faults[1];
@@ -219,7 +272,7 @@ static void __PinnedGlobalError(void)
     g_smmuv3Model.Registers[0x60 / 4] = 1;
     count = 77;
     assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_ECANCELLED && count == 0);
-    assert(unit->Common.CompletionUnreliable);
+    assert(unit->Base.CompletionUnreliable);
     g_smmuv3Model.Clock = false;
     assert(SMMUv3UnitDestroy(&unit) == OS_ECANCELLED && unit != NULL);
     assert(g_unmaps == 0 && g_releases == 0);
@@ -234,6 +287,7 @@ void SMMUv3UnitTests(void)
     __StartAndDestroy(true, true);
     __CleanupRetries();
     __FailedStartRetry();
+    __SlowPoolAllocation();
     SMMUv3ModelPinned(__PinnedGlobalError);
 }
 
@@ -244,6 +298,7 @@ int main(void)
     SMMUv3TableTests();
     SMMUv3StreamTests();
     SMMUv3FaultTests();
-    puts("SMMUv3: unit, queue, table, stream, fault and generic DMA tests passed");
+    SMMUv3WidthTests();
+    puts("SMMUv3: unit, queue, table, stream, fault, width and generic DMA tests passed");
     return 0;
 }

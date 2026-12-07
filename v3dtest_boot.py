@@ -9,12 +9,14 @@ testing/power_boot.py boots a Pi build, and follows the serial log until the
 program's last line, a fatal line or the timeout. Then it stops QEMU.
 
 QEMU's raspi4b machine has no V3D. The V3D module stops when DevicePrepare
-fails, so no graphics device appears. Both tests of the program then fail at
-their first step, and the expected summary lines are
+fails, so no graphics device appears. All four tests of the program then
+fail at their first step, and the expected summary lines are
 
     v3d-clear: FAIL at find-device: no graphics device appeared within 10 s
     v3d-triangle: FAIL at find-device: no graphics device appeared within 10 s
-    v3d-test: FAIL (clear, triangle)
+    v3d-reset: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-triangle-after-reset: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-test: FAIL (clear, triangle, reset, triangle-after-reset)
 
 The run passes when those lines come in that order, the last one is the
 program's last line, no fatal line comes, and all four cores came online.
@@ -35,7 +37,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -46,14 +50,12 @@ PROGRAM = sdtransfer_image.PROGRAMS['v3dtest']
 
 # The summary line of each test, and the program's last line, without a
 # device.
-EXPECTED_SUMMARIES = [
-    'v3d-clear: FAIL at find-device: no graphics device appeared within 10 s',
-    'v3d-triangle: FAIL at find-device: no graphics device appeared within 10 s',
-]
-EXPECTED_VERDICT = 'v3d-test: FAIL (clear, triangle)'
-SUMMARY = re.compile(r'v3d-(?:clear|triangle): (?:PASS|FAIL at [^\n]*)')
+TESTS = ('clear', 'triangle', 'reset', 'triangle-after-reset')
+EXPECTED_SUMMARIES = [f'v3d-{test}: FAIL at find-device: no graphics device appeared within 10 s' for test in TESTS]
+EXPECTED_VERDICT = 'v3d-test: FAIL (' + ', '.join(TESTS) + ')'
+SUMMARY = re.compile(r'v3d-(?:clear|triangle|reset|triangle-after-reset): (?:PASS|FAIL at [^\n]*)')
 VERDICT = re.compile(r'v3d-test: (?:PASS|FAIL \([^\n]*\))')
-PROGRAM_LINE = re.compile(r'[^\n]*v3d-(?:test|clear|triangle): [^\n]*')
+PROGRAM_LINE = re.compile(r'[^\n]*v3d-(?:test|clear|triangle|reset|triangle-after-reset): [^\n]*')
 V3D_MODULE_LINE = re.compile(r'[^\n]*V3D[ :][^\n]*')
 CORE_ONLINE = re.compile(r'CpuCoreStart \d+ is online')
 FATAL_MARKERS = ('DebugPanic(', 'Crashed in module', 'FATAL EXCEPTION OCCURRED', 'Received signal',
@@ -99,6 +101,35 @@ def qemu_command(executable, out, kernel, payload, board):
             '-serial', f'file:{out.as_posix()}/serial.log']
 
 
+def stop(process):
+    """Ends QEMU if it still runs, and reaps it. QEMU gets SIGTERM and 10
+    seconds to exit, then SIGKILL. The process is not reaped before the kill,
+    so its ID can't have been reused by another process. SIGINT and SIGTERM
+    are held back until QEMU is reaped, so a second Ctrl-C can't cut this
+    short.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU. Later SIGTERMs are ignored, so
+    they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+
 def watch(process, out, timeout):
     """Follows the serial log until the program's last line, a fatal line,
     QEMU's exit or the timeout, then stops QEMU. Returns what was seen and the
@@ -118,13 +149,7 @@ def watch(process, out, timeout):
             break
         time.sleep(1)
     seen['seconds'] = round(time.monotonic() - started, 1)
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+    stop(process)
     return seen, text
 
 
@@ -135,6 +160,7 @@ def main():
     parser.add_argument('--qemu', type=Path, default=Path('/usr/bin/qemu-system-aarch64'), help='QEMU executable')
     parser.add_argument('--timeout', type=int, default=300, help='Seconds to wait for the program\'s last line')
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
 
     build = args.build.resolve()
     cache = sdtransfer_image.read_cache(build)
@@ -155,7 +181,12 @@ def main():
     with (out / 'qemu.log').open('w') as log:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=out,
                                    env={**os.environ, 'TMPDIR': str(out)})
-        seen, text = watch(process, out, args.timeout)
+        # watch stops QEMU at its normal end and at its timeout. The finally
+        # block also ends it on an exception in watch, Ctrl-C or SIGTERM.
+        try:
+            seen, text = watch(process, out, args.timeout)
+        finally:
+            stop(process)
 
     program_lines = PROGRAM_LINE.findall(text)
     verdict = VERDICT.search(text)

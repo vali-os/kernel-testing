@@ -32,7 +32,8 @@ SMMUv3ModelReset(void)
     g_smmuv3Model.Clock = true;
     g_smmuv3Model.TimeStep = 1000;
     // Independently specified baseline: stage 2, AArch64, coherent, two-level,
-    // 16 SID bits, 256 commands, 128 events, 4 KiB granules and 48 PA bits.
+    // 16 SID bits (as QEMU), 256 commands, 128 events, 4 KiB granules and
+    // 48 PA bits.
     g_smmuv3Model.Registers[0] = 1U | (2U << 2) | (1U << 4) | (1U << 27);
     g_smmuv3Model.Registers[1] = 16U | (8U << 21) | (7U << 16);
     g_smmuv3Model.Registers[0x14 / 4] = (1U << 4) | 5U;
@@ -44,24 +45,56 @@ ArmSMMUDescription_t SMMUv3ModelDescription(void)
         .RegisterLength = 0x20000, .TableCoherent = true };
 }
 
+static bool __StreamInvalidated(uint32_t sid)
+{
+    uint32_t i;
+
+    if (g_smmuv3Model.PendingAllStreams) return true;
+    for (i = 0; i < g_smmuv3Model.PendingStreamCount; i++) {
+        if (g_smmuv3Model.PendingStreams[i].SID == sid) return true;
+    }
+    return false;
+}
+
+static bool __L1Invalidated(uint32_t index)
+{
+    uint32_t i;
+
+    if (g_smmuv3Model.PendingAllStreams) return true;
+    for (i = 0; i < g_smmuv3Model.PendingStreamCount; i++) {
+        if (!g_smmuv3Model.PendingStreams[i].Leaf && g_smmuv3Model.PendingStreams[i].SID / 64 == index) return true;
+    }
+    return false;
+}
+
 static void __CommitInvalidations(void)
 {
     unsigned int i;
 
-    for (i = 0; i < 1024; i++) {
-        if (g_smmuv3Model.InvalidateL1[i]) g_smmuv3Model.L1Present[i] = false;
-    }
     for (i = 0; i < SMMUV3_MODEL_CACHE_ENTRIES; i++) {
-        if (g_smmuv3Model.Routes[i].Present && g_smmuv3Model.InvalidateSID[g_smmuv3Model.Routes[i].SID]) {
+        if (g_smmuv3Model.L1s[i].Present && __L1Invalidated(g_smmuv3Model.L1s[i].Index)) {
+            g_smmuv3Model.L1s[i].Present = false;
+        }
+        if (g_smmuv3Model.Routes[i].Present && __StreamInvalidated(g_smmuv3Model.Routes[i].SID)) {
             g_smmuv3Model.Routes[i].Present = false;
         }
         if (g_smmuv3Model.Translations[i].Present && g_smmuv3Model.InvalidateVMID[g_smmuv3Model.Translations[i].VMID]) {
             g_smmuv3Model.Translations[i].Present = false;
         }
     }
-    memset(g_smmuv3Model.InvalidateL1, 0, sizeof(g_smmuv3Model.InvalidateL1));
-    memset(g_smmuv3Model.InvalidateSID, 0, sizeof(g_smmuv3Model.InvalidateSID));
+    g_smmuv3Model.PendingStreamCount = 0;
+    g_smmuv3Model.PendingAllStreams = false;
     memset(g_smmuv3Model.InvalidateVMID, 0, sizeof(g_smmuv3Model.InvalidateVMID));
+}
+
+bool SMMUv3ModelL1Cached(uint32_t slot)
+{
+    unsigned int i;
+
+    for (i = 0; i < SMMUV3_MODEL_CACHE_ENTRIES; i++) {
+        if (g_smmuv3Model.L1s[i].Present && g_smmuv3Model.L1s[i].Index == slot) return true;
+    }
+    return false;
 }
 
 void SMMUv3ModelAdvance(void)
@@ -89,14 +122,16 @@ void SMMUv3ModelAdvance(void)
     switch (opcode) {
     case 3:
         sid = (uint32_t)(command[0] >> 32);
-        assert(sid < 65536 && (command[1] & ~1ULL) == 0);
-        g_smmuv3Model.InvalidateSID[sid] = true;
-        if (command[1] == 0) g_smmuv3Model.InvalidateL1[sid / 64] = true;
+        // A SID outside STRTAB_BASE_CFG.LOG2SIZE has no table entry to drop.
+        assert((sid >> (regs[0x88 / 4] & 63U)) == 0 && (command[1] & ~1ULL) == 0);
+        assert(g_smmuv3Model.PendingStreamCount < SMMUV3_MODEL_PENDING_ENTRIES);
+        g_smmuv3Model.PendingStreams[g_smmuv3Model.PendingStreamCount].SID = sid;
+        g_smmuv3Model.PendingStreams[g_smmuv3Model.PendingStreamCount].Leaf = command[1] != 0;
+        g_smmuv3Model.PendingStreamCount++;
         break;
     case 4:
         assert(command[1] == 31);
-        memset(g_smmuv3Model.InvalidateSID, 1, sizeof(g_smmuv3Model.InvalidateSID));
-        memset(g_smmuv3Model.InvalidateL1, 1, sizeof(g_smmuv3Model.InvalidateL1));
+        g_smmuv3Model.PendingAllStreams = true;
         break;
     case 0x28:
         assert(command[1] == 0);
@@ -207,11 +242,40 @@ void SMMUv3TestBarrier(void)
     g_smmuv3Model.Barriers++;
 }
 
+// Return the Level-1 descriptor for slot, reading the root table on a miss.
+// Only the one 8-byte root entry is read, so a wide table costs nothing here.
+static uint64_t __L1Descriptor(uint32_t slot)
+{
+    SMMUv3ModelL1_t* cached = NULL;
+    uint32_t log2Size = g_smmuv3Model.Registers[0x88 / 4] & 63U;
+    uint64_t base = g_smmuv3Model.StreamBase & 0x000FFFFFFFFFFFC0ULL;
+    uint64_t* root;
+    unsigned int index;
+
+    for (index = 0; index < SMMUV3_MODEL_CACHE_ENTRIES; index++) {
+        if (g_smmuv3Model.L1s[index].Present && g_smmuv3Model.L1s[index].Index == slot) {
+            return g_smmuv3Model.L1s[index].Descriptor;
+        }
+        if (!g_smmuv3Model.L1s[index].Present) cached = &g_smmuv3Model.L1s[index];
+    }
+    assert(cached != NULL);
+    // Two-level format with a six-bit split, and a base aligned to the larger
+    // of 64 bytes and the Level-1 table size, as the SMMU ignores lower bits.
+    assert((g_smmuv3Model.Registers[0x88 / 4] & ~63U) == ((1U << 16) | (6U << 6)));
+    assert(log2Size >= 6 && log2Size <= 32 && ((uint64_t)slot >> (log2Size - 6)) == 0);
+    assert((base & ((8ULL << (log2Size - 6)) - 1) & ~63ULL) == 0);
+    root = SMMUTestPhysical(base + (uint64_t)slot * 8, 8);
+    cached->Present = true;
+    cached->Index = slot;
+    cached->Descriptor = *root;
+    return cached->Descriptor;
+}
+
 static SMMUv3ModelRoute_t* __Route(uint32_t sid)
 {
     SMMUv3ModelRoute_t* cached = NULL;
-    uint64_t* root;
     uint64_t* entry;
+    uint64_t descriptor;
     unsigned int index;
 
     for (index = 0; index < SMMUV3_MODEL_CACHE_ENTRIES; index++) {
@@ -219,15 +283,11 @@ static SMMUv3ModelRoute_t* __Route(uint32_t sid)
         if (!g_smmuv3Model.Routes[index].Present) cached = &g_smmuv3Model.Routes[index];
     }
     assert(cached != NULL);
-    if (!g_smmuv3Model.L1Present[sid / 64]) {
-        root = SMMUTestPhysical(g_smmuv3Model.StreamBase & 0x000FFFFFFFFFFFC0ULL, 8192);
-        g_smmuv3Model.L1[sid / 64] = root[sid / 64];
-        g_smmuv3Model.L1Present[sid / 64] = true;
-    }
+    descriptor = __L1Descriptor(sid / 64);
     memset(cached->Words, 0, sizeof(cached->Words));
-    if ((g_smmuv3Model.L1[sid / 64] & 31) != 0) {
-        assert((g_smmuv3Model.L1[sid / 64] & 31) == 7);
-        entry = SMMUTestPhysical((g_smmuv3Model.L1[sid / 64] & 0x000FFFFFFFFFFFC0ULL) + (sid % 64) * 64, 64);
+    if ((descriptor & 31) != 0) {
+        assert((descriptor & 31) == 7);
+        entry = SMMUTestPhysical((descriptor & 0x000FFFFFFFFFFFC0ULL) + (sid % 64) * 64, 64);
         memcpy(cached->Words, entry, 64);
     }
     cached->SID = sid;
@@ -247,7 +307,9 @@ oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* 
     uint32_t level;
     unsigned int index;
 
-    if ((g_smmuv3Model.Registers[0x24 / 4] & 1U) == 0 || sid >= (1U << (g_smmuv3Model.Registers[0x88 / 4] & 63))) return OS_EDEVFAULT;
+    // A SID at or above 1 << LOG2SIZE ends in C_BAD_STREAMID on hardware.
+    if ((g_smmuv3Model.Registers[0x24 / 4] & 1U) == 0 ||
+        ((uint64_t)sid >> (g_smmuv3Model.Registers[0x88 / 4] & 63)) != 0) return OS_EDEVFAULT;
     route = __Route(sid);
     if ((route->Words[0] & 15ULL) != 13ULL) return OS_EDEVFAULT;
     vmid = route->Words[2] & 65535;

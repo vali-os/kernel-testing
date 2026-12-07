@@ -1,7 +1,10 @@
 """Check the power system call on a POSIX host with ASan and UBSan: the shared
 kernel code in kernel/api/power.c, the generic AArch64 PSCI hook in
-kernel/arch/aarch64/common/power-psci.c and the x86 hook in
-kernel/arch/x86/components/power.c.
+kernel/arch/aarch64/common/power-psci.c with the PSCI call it shares
+(psci-power.h), the Raspberry Pi hook in kernel/arch/aarch64/rpi/power.c and
+the x86 hook in kernel/arch/x86/components/power.c. The Raspberry Pi build
+links the real device tree code and reads the bundled Raspberry Pi trees and
+small trees that this runner builds.
 
 Set CC to the compiler. --mutation-check builds changed copies of the sources
 and fails if the test does not catch each change.
@@ -9,18 +12,23 @@ and fails if the test does not catch each change.
 import argparse
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 POWER_SOURCE = ROOT / 'kernel/api/power.c'
 PSCI_SOURCE = ROOT / 'kernel/arch/aarch64/common/power-psci.c'
+PSCI_HEADER = ROOT / 'kernel/arch/aarch64/common/psci-power.h'
+RPI_SOURCE = ROOT / 'kernel/arch/aarch64/rpi/power.c'
 X86_SOURCE = ROOT / 'kernel/arch/x86/components/power.c'
 
-# The two builds: the define that selects the hook, the hook's source, and
-# the test file that builds it as its own translation unit.
-BUILDS = (('POWER_HOOK_PSCI', PSCI_SOURCE, 'testing/system_power_psci.c'),
-          ('POWER_HOOK_X86', X86_SOURCE, 'testing/system_power_x86.c'))
+# The builds: the define that selects the hook, the hook's source, the test
+# file that builds it as its own translation unit, and more sources to link.
+RPI_EXTRA_SOURCES = ('kernel/devicetree/tree.c', 'kernel/devicetree/resources.c', 'librt/libfdt/parser.c')
+BUILDS = (('POWER_HOOK_PSCI', PSCI_SOURCE, 'testing/system_power_psci.c', ()),
+          ('POWER_HOOK_X86', X86_SOURCE, 'testing/system_power_x86.c', ()),
+          ('POWER_HOOK_RPI', RPI_SOURCE, 'testing/system_power_rpi.c', RPI_EXTRA_SOURCES))
 
 # Each mutation puts a plausible mistake into one source and must make the
 # test fail: (source, define that names it, text, replacement, reason).
@@ -51,22 +59,104 @@ MUTATIONS = (
      '    for (;;) {\n        ArchProcessorHalt();\n    }\n}',
      '    return oserr;\n}',
      'a failed platform step returns to the caller instead of halting'),
-    (PSCI_SOURCE, 'HOOK_SOURCE',
+    (PSCI_HEADER, 'HOOK_SOURCE',
      '            function = ARM64_PSCI_SYSTEM_OFF;', '            function = ARM64_PSCI_SYSTEM_RESET;',
      'a power-off resets the machine'),
-    (PSCI_SOURCE, 'HOOK_SOURCE',
+    (PSCI_HEADER, 'HOOK_SOURCE',
      '            function = ARM64_PSCI_SYSTEM_RESET;', '            function = ARM64_PSCI_SYSTEM_OFF;',
      'a reboot turns the machine off'),
-    (PSCI_SOURCE, 'HOOK_SOURCE',
+    (PSCI_HEADER, 'HOOK_SOURCE',
      '    status = Arm64PsciCall(function, 0, 0, 0);', '    status = Arm64PsciCall(function, kind, 0, 0);',
      'PSCI gets an argument the call does not take'),
-    (PSCI_SOURCE, 'HOOK_SOURCE',
-     'g_arm64Platform.PsciConduit != VBOOT_PSCI_SMC && g_arm64Platform.PsciConduit != VBOOT_PSCI_HVC',
-     'false',
+    (PSCI_HEADER, 'HOOK_SOURCE',
+     '    if (!Arm64PsciAvailable()) {\n        ERROR', '    if (0) {\n        ERROR',
      'PSCI is called without a call method'),
-    (PSCI_SOURCE, 'HOOK_SOURCE',
+    (PSCI_HEADER, 'HOOK_SOURCE',
      '    InterruptDisable();\n    status = Arm64PsciCall', '    status = Arm64PsciCall',
      'PSCI is called with interrupts enabled'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '#define __PM_PASSWORD              0x5a000000U', '#define __PM_PASSWORD              0x5a000001U',
+     'the watchdog writes go without the password'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '#define __PM_RSTC_WRCFG_FULL_RESET 0x00000020U', '#define __PM_RSTC_WRCFG_FULL_RESET 0x00000030U',
+     'the watchdog is set to another reset'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    control &= __PM_RSTC_WRCFG_CLR;\n', '',
+     'the old reset configuration is kept'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    control = __PmRead(__PM_RSTC);\n', '    control = 0;\n',
+     'the other bits of PM_RSTC are not kept'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    __PmWrite(__PM_WDOG, __PM_PASSWORD | __PM_WDOG_RESET_TICKS);\n', '',
+     'the watchdog is never started'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '#define __PM_WDOG_RESET_TICKS      10U', '#define __PM_WDOG_RESET_TICKS      0xfffffU',
+     'the watchdog runs for its longest time'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    InterruptDisable();\n    __PmWrite', '    __PmWrite',
+     'the watchdog is set with interrupts enabled'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    if (length < __PM_LENGTH) {', '    if (0) {',
+     'a range too short for PM_WDOG is used'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    oserr = DeviceTreeReadRegister(node, 0, &address, &length);',
+     '    oserr = DeviceTreeReadRegisterRaw(node, 0, &address, &length);',
+     'the bus address is used without the translation of the bus ranges'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '        if (!DeviceTreeIsEnabled(node)) {', '        if (0) {',
+     'a disabled block is used'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    "brcm,bcm2835-pm",\n', '',
+     'the compatible of newer BCM2835 trees is not found'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    g_pmRegisters = registers;\n', '',
+     'the mapped block is not kept'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '#define __PM_RSTS_RASPBERRYPI_HALT 0x555U', '#define __PM_RSTS_RASPBERRYPI_HALT 0x03fU',
+     'partition 63 is written without spreading its bits'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    status |= __PM_PASSWORD | __PM_RSTS_RASPBERRYPI_HALT;',
+     '    status = __PM_PASSWORD | __PM_RSTS_RASPBERRYPI_HALT;',
+     'the other bits of PM_RSTS are not kept'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    status |= __PM_PASSWORD | __PM_RSTS_RASPBERRYPI_HALT;',
+     '    status |= __PM_RSTS_RASPBERRYPI_HALT;',
+     'the partition is written without the password'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    __PmWrite(__PM_RSTS, status);\n    DEBUG(', '    DEBUG(',
+     'the power-off resets without the halt partition'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    __PmWrite(__PM_RSTS, status);\n    DEBUG("ArchSystemPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "\n'
+     '          "and the board stays off until its power is cycled", status);\n    return __WatchdogReset();',
+     '    (void)__WatchdogReset();\n    __PmWrite(__PM_RSTS, status);\n'
+     '    DEBUG("ArchSystemPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "\n'
+     '          "and the board stays off until its power is cycled", status);\n    return OS_ETIMEOUT;',
+     'the halt partition is written after the reset'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    g_pmUse = powerController ? __PmResetAndHalt : __PmResetOnly;', '    g_pmUse = __PmResetAndHalt;',
+     'a block that is not the power controller turns the machine off'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '            return __WatchdogHalt();\n', '',
+     'the power-off never uses the firmware halt'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    if (Arm64PsciAvailable()) {', '    if (0) {',
+     'PSCI is not used when the tree describes it'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '        if (kind == OSSYSTEMPOWER_OFF || g_pmRegisters == 0) {', '        if (g_pmRegisters == 0) {',
+     'a failed PSCI power-off resets the machine'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '        WARNING("ArchSystemPower: the PSCI reset returned (%u), trying the watchdog", oserr);\n'
+     '        return __WatchdogReset();',
+     '        return oserr;',
+     'a failed PSCI reset does not try the watchdog'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    if (kind == OSSYSTEMPOWER_OFF) {\n        if (g_pmRegisters != 0',
+     '    if (0) {\n        if (g_pmRegisters != 0',
+     'a power-off without PSCI resets the machine'),
+    (RPI_SOURCE, 'HOOK_SOURCE',
+     '    if (g_pmRegisters == 0) {\n        ERROR("ArchSystemPower: no power management block',
+     '    if (0) {\n        ERROR("ArchSystemPower: no power management block',
+     'a reset without a block writes to no registers'),
     (X86_SOURCE, 'HOOK_SOURCE',
      '    status = AcpiEnterSleepStatePrep(ACPI_STATE_S5);', '    status = AE_OK;',
      'S5 is entered without the preparation'),
@@ -94,7 +184,66 @@ MUTATIONS = (
 )
 
 
-def compile_command(binary, define, hook_test):
+def fixture(mode):
+    """A small tree with a power management block on a bus whose ranges move
+    bus address 0x100000 to CPU address 0x20100000. mode: 'pm' (compatible
+    "brcm,bcm2835-pm"), 'disabled' (the block is disabled), 'missing' (no
+    block), 'short' (a 0x20 byte range, too short for PM_WDOG) and
+    'no-ranges' (the bus has no ranges, so the address cannot be
+    translated) and 'bad-controller' (a "system-power-controller" property
+    that carries data, which a flag must not). No tree has a well-formed
+    "system-power-controller", so these blocks are only used for a reset."""
+    strings = bytearray()
+    data = bytearray()
+
+    def cells(*values):
+        return struct.pack('>' + 'I' * len(values), *values)
+
+    def begin(name):
+        data.extend(cells(1) + name.encode() + b'\0')
+        data.extend(bytes(-len(data) % 4))
+
+    def end():
+        data.extend(cells(2))
+
+    def prop(name, value):
+        data.extend(cells(3, len(value), len(strings)) + value)
+        data.extend(bytes(-len(data) % 4))
+        strings.extend(name.encode() + b'\0')
+
+    begin('')
+    prop('#address-cells', cells(1))
+    prop('#size-cells', cells(1))
+    begin('soc')
+    prop('compatible', b'simple-bus\0')
+    prop('#address-cells', cells(1))
+    prop('#size-cells', cells(1))
+    if mode != 'no-ranges':
+        prop('ranges', cells(0, 0x20000000, 0x1000000))
+    if mode != 'missing':
+        begin('watchdog@100000')
+        prop('compatible', b'brcm,bcm2835-pm\0')
+        prop('reg', cells(0x100000, 0x20 if mode == 'short' else 0x114))
+        if mode == 'disabled':
+            prop('status', b'disabled\0')
+        if mode == 'bad-controller':
+            prop('system-power-controller', cells(1))
+        end()
+    end()
+    end()
+    data.extend(cells(9))
+
+    header_size = 40
+    reserve = bytes(16)
+    structure_offset = header_size + len(reserve)
+    strings_offset = structure_offset + len(data)
+    total = strings_offset + len(strings)
+    header = struct.pack('>IIIIIIIIII', 0xd00dfeed, total, structure_offset, strings_offset, header_size,
+                         17, 16, 0, len(strings), len(data))
+    return header + reserve + data + strings
+
+
+def compile_command(binary, define, hook_test, extra_sources=(), fixtures=None):
     command = [os.environ.get('CC', 'clang'), '-std=gnu11', '-fms-extensions',
                '-DMOLLENOS', '-DVALI', '-D__LIBDS_KERNEL__', '-D__OSCONFIG_ACPI_SUPPORT', '-DKERNELAPI=',
                '-DKERNELABI=', '-DSERVICEAPI=', '-DSERVICEABI=', '-D__time64_t=int64_t', f'-D{define}',
@@ -106,8 +255,11 @@ def compile_command(binary, define, hook_test):
                     'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
                     'librt/libds/include', 'librt/libfdt/include', 'librt/libacpi/source/include'):
         command += ['-I', str(ROOT / include)]
-    command += [str(ROOT / 'testing/system_power_test.c'), str(ROOT / hook_test), '-o', str(binary)]
-    return command
+    if fixtures is not None:
+        command += [f'-DRPI_FIRMWARE_DIR="{ROOT / "boot/rpi/firmware"}"', f'-DRPI_FIXTURE_DIR="{fixtures}"']
+    command += [str(ROOT / 'testing/system_power_test.c'), str(ROOT / hook_test)]
+    command += [str(ROOT / source) for source in extra_sources]
+    return command + ['-o', str(binary)]
 
 
 def main():
@@ -116,10 +268,15 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='vali-system-power-') as directory:
         output = Path(directory)
+        fixtures = output / 'trees'
+        fixtures.mkdir()
+        for mode in ('pm', 'disabled', 'missing', 'short', 'no-ranges', 'bad-controller'):
+            (fixtures / f'{mode}.dtb').write_bytes(fixture(mode))
         commands = {}
-        for define, source, hook_test in BUILDS:
+        for define, source, hook_test, extra_sources in BUILDS:
             binary = output / define
-            commands[source] = (compile_command(binary, define, hook_test), binary)
+            trees = fixtures if define == 'POWER_HOOK_RPI' else None
+            commands[source] = (compile_command(binary, define, hook_test, extra_sources, trees), binary)
             subprocess.run(commands[source][0], check=True)
             subprocess.run([str(binary)], check=True)
         if not args.mutation_check:
@@ -130,10 +287,25 @@ def main():
             mutant = output / ('mutant-' + source.name)
             # The copy is outside the source tree, so a local include must
             # name the header's full path.
-            text = text.replace('#include "private.h"', f'#include "{source.parent / "private.h"}"')
+            for header in ('private.h', 'power.h', '../common/device.h', '../common/psci-power.h'):
+                text = text.replace(f'#include "{header}"', f'#include "{(source.parent / header).resolve()}"')
             mutant.write_text(text.replace(before, after))
-            # The shared code is tested by both builds, a hook by its own.
-            builds = commands.values() if source == POWER_SOURCE else (commands[source],)
+            if source == PSCI_HEADER:
+                # The header is mutated in place of the real one: a copy of
+                # the generic hook next to it includes it by its plain name.
+                mutant = output / 'psci-power.h'
+                mutant.write_text(text.replace(before, after))
+                hook = output / 'mutant-power-psci.c'
+                hook.write_text(PSCI_SOURCE.read_text())
+                mutant = hook
+            # The shared code is tested by every build, a hook by its own.
+            # The PSCI header is used by the generic hook and the Raspberry Pi hook.
+            if source == POWER_SOURCE:
+                builds = commands.values()
+            elif source == PSCI_HEADER:
+                builds = (commands[PSCI_SOURCE],)
+            else:
+                builds = (commands[source],)
             for command, binary in builds:
                 subprocess.run(command + [f'-D{macro}="{mutant}"'], check=True)
                 result = subprocess.run([str(binary)], capture_output=True, timeout=60)

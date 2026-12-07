@@ -138,14 +138,14 @@ __FreePagesLocked(void)
     oserr_t status;
 
     for (uint32_t i = 0; i < ArmSMMUTestBlockCount; i++) {
-        status = ArmSMMUMemoryFree(&g_armSMMUSelfTest.Memory, &g_armSMMUSelfTest.Blocks[i].Memory);
+        status = DMAIOMMUMemoryFree(&g_armSMMUSelfTest.Memory, &g_armSMMUSelfTest.Blocks[i].Memory);
         if (status != OS_EOK) {
             ERROR("SMMU-SELFTEST: freeing %s failed: %u", g_armSMMUSelfTest.Blocks[i].Name, status);
             return status;
         }
     }
 
-    status = ArmSMMUMemoryDestroy(&g_armSMMUSelfTest.Memory);
+    status = DMAIOMMUMemoryDestroy(&g_armSMMUSelfTest.Memory);
     if (status != OS_EOK) {
         ERROR("SMMU-SELFTEST: destroying the test arena failed: %u", status);
     }

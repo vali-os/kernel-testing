@@ -757,7 +757,10 @@ __FakeSubmit(
         g_setupTimes[g_setupCount++ % 64] = g_nowUs;
     }
     if (request->Direction == SDDataRead || request->Direction == SDDataWrite) {
-        bool tuningTiming = (g_host.Limits.TuningTimings & SDBusTimingBit(g_busTiming)) != 0;
+        // At DDR50 SD setup goes on after a failed tuning (sd_setup.c), so
+        // data may move at the untuned point there.
+        bool tuningTiming = (g_host.Limits.TuningTimings & SDBusTimingBit(g_busTiming)) != 0 &&
+                            g_busTiming != SDBusTimingSdDdr50;
 
         if (tuningTiming && !g_hostTuned) {
             fprintf(stderr, "CMD%u moves data at timing %u without tuning\n", request->Opcode, g_busTiming);
@@ -3923,6 +3926,242 @@ TestMmcHs400EsLadder(void)
     printf("Recovery ladder from HS400 with enhanced strobe passed\n");
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// Tuning again while the card runs.
+
+// An SD card at SDR104, tuned in setup, as the disk of a slot with a detect
+// line.
+static void
+__ReadySdr104Slot(void)
+{
+    __ResetUhs();
+    __InsertUhsCard('A', 0x1FU);
+    __StartSlot(true);
+    __Run(SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    assert(__CountLogs("card ready, 4 data lines, UHS SDR104, 208000000 Hz") == 1);
+}
+
+// Reads sector 0x40 with request id and checks that it was tuned first,
+// with tuningEvent, without a new setup.
+static void
+__ExpectTunedRead(
+    _In_ int         id,
+    _In_ const char* tuningEvent)
+{
+    int mark = g_eventCount;
+    int tuning;
+
+    __Read(id, __ListedId(), 0x40, 1);
+    __Run(0);
+    __ExpectAnswer(id, OS_EOK, 1);
+    tuning = __Expect(tuningEvent, mark);
+    assert(__Expect("data CMD17", mark) > tuning);
+    assert(__Count("tuning", mark) == 1);
+    assert(__Find("bus", mark) < 0 && __Find("clock", mark) < 0 && __Find("CMD0 ", mark) < 0);
+}
+
+static void
+TestRetuneEvent(void)
+{
+    int mark;
+
+    // The host asks while the disk is Ready: the next read tunes first, and
+    // the read after it does not.
+    __ReadySdr104Slot();
+    __SendEvent(SDHostEventRetuneWanted);
+    __ExpectTunedRead(1, "tuning CMD19 card=A blocks=1 size=64");
+    mark = g_eventCount;
+    __Read(2, FIRST_STORAGE_ID, 0x41, 1);
+    __Run(0);
+    __ExpectAnswer(2, OS_EOK, 1);
+    assert(__Count("tuning", mark) == 0);
+    assert(__CountLogs("tuning the host's sampling point again for UHS SDR104") == 1);
+    __StopSlot(OS_EOK);
+
+    // An eMMC device at HS200 on eight lines, and the host asks while the
+    // slot checks the idle device (Checking).
+    __ResetHs200();
+    __InsertHs200Mmc('A');
+    __StartSlot(false);
+    __Run(300000);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    g_holdOpcode = MMC_CMD_SEND_STATUS;
+    g_holdSkip = 0;
+    __Run(2 * SECOND_US);
+    assert(g_pending != NULL && g_pending->Opcode == MMC_CMD_SEND_STATUS && g_holding);
+    __SendEvent(SDHostEventRetuneWanted);
+    __LetGo();
+    __Run(0);
+    __ExpectTunedRead(1, "tuning CMD21 card=A blocks=1 size=128");
+    __StopSlot(OS_EOK);
+    printf("Tuning again on the host's request passed\n");
+}
+
+// The event arrives while chunk 1 of a two-chunk read runs: only the mark
+// changes, chunk 1 finishes at the old sampling point, and the tuning runs
+// before chunk 2.
+static void
+TestRetuneEventDuringChunk(void)
+{
+    int mark;
+    int first;
+    int tuning;
+
+    __ReadySdr104Slot();
+    mark = g_eventCount;
+    g_holdOpcode = SD_CMD_READ_MULTIPLE_BLOCK;
+    g_holdSkip = 0;
+    __Read(1, FIRST_STORAGE_ID, 0, 4096);
+    __Run(0);
+    assert(g_pending != NULL && g_pending->Opcode == SD_CMD_READ_MULTIPLE_BLOCK && g_holding);
+    __SendEvent(SDHostEventRetuneWanted);
+    assert(__Find("tuning", mark) < 0);
+    __LetGo();
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 4096);
+    first = __Expect("data CMD18 card=A arg=0x0 ", mark);
+    tuning = __Expect("tuning CMD19 card=A blocks=1 size=64", first);
+    assert(__Expect("data CMD18 card=A arg=0x800 ", first) > tuning);
+    assert(__Count("tuning", mark) == 1);
+    __StopSlot(OS_EOK);
+    printf("Tuning again between two chunks on the host's request passed\n");
+}
+
+static void
+TestRetuneEventIgnored(void)
+{
+    int mark;
+
+    // A card at high speed has no tuning result.
+    __ReadySlot(true);
+    mark = g_eventCount;
+    __SendEvent(SDHostEventRetuneWanted);
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 1);
+    assert(__Find("tuning", mark) < 0);
+    __StopSlot(OS_EOK);
+
+    // HS400 with enhanced strobe samples with the strobe and never tunes.
+    __ResetHs400Es();
+    __InsertHs400EsMmc('A');
+    __StartSlot(false);
+    __Run(300000);
+    assert(__CountLogs("card ready, 8 data lines, HS400 with enhanced strobe, 200000000 Hz") == 1);
+    mark = g_eventCount;
+    __SendEvent(SDHostEventRetuneWanted);
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 1);
+    assert(__Find("tuning", mark) < 0);
+    __StopSlot(OS_EOK);
+
+    // At DDR50 the tuning failed in setup, and the card runs untuned.
+    __ResetUhs();
+    g_host.Limits.TuningTimings |= SD_HOST_TIMING_SD_DDR50;
+    __InsertUhsCard('A', 0x13U);
+    __Fault(SD_CMD_SEND_TUNING_BLOCK, OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, true);
+    __StartSlot(true);
+    __Run(SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    assert(__CountLogs("tuning at UHS DDR50 failed") == 1);
+    assert(__CountLogs("card ready, 4 data lines, UHS DDR50, 50000000 Hz") == 1);
+    mark = g_eventCount;
+    __SendEvent(SDHostEventRetuneWanted);
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(0);
+    __ExpectAnswer(1, OS_EOK, 1);
+    assert(__Find("tuning", mark) < 0);
+    __StopSlot(OS_EOK);
+
+    // During setup (SettingUp), while the disk goes away (Leaving), in an
+    // empty slot (Empty) and after a host failure (Failed): no warning,
+    // because nothing is expected of the slot there.
+    __ResetUhs();
+    __InsertUhsCard('A', 0x1FU);
+    g_holdOpcode = SD_CMD_ALL_SEND_CID;
+    g_holdSkip = 0;
+    __StartSlot(true);
+    __Run(100000);
+    assert(g_pending != NULL && g_pending->Opcode == SD_CMD_ALL_SEND_CID && g_holding);
+    __SendEvent(SDHostEventRetuneWanted);
+    __LetGo();
+    __Run(SECOND_US);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __PullCard();
+    __SendEvent(SDHostEventRetuneWanted);
+    __Run(SECOND_US);
+    assert(!__AnyListed());
+    __SendEvent(SDHostEventRetuneWanted);
+    __SendEvent(SDHostEventFailed);
+    __Run(SECOND_US / 2);
+    __SendEvent(SDHostEventRetuneWanted);
+    __Run(2 * SECOND_US);
+    assert(g_resetCount == 1);
+    assert(__CountLogs("request to tune again") == 0);
+    __StopSlot(OS_EOK);
+    printf("Requests to tune again that do not apply passed\n");
+}
+
+static void
+TestRetuneFailure(void)
+{
+    int mark;
+    int failed;
+    int setupTuning;
+
+    // The new tuning fails: the chunk fails without a read, and the slot's
+    // recovery sets the card up again, which tunes it. The read held for the
+    // recovery is then sent once more.
+    __ReadySdr104Slot();
+    mark = g_eventCount;
+    __SendEvent(SDHostEventRetuneWanted);
+    __Fault(SD_CMD_SEND_TUNING_BLOCK, OS_ETIMEOUT, SD_TRANSPORT_DATA_TIMEOUT, true);
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(2 * SECOND_US);
+    __ExpectAnswer(1, OS_EOK, 1);
+    failed = __Expect("tuning CMD19", mark);
+    setupTuning = __Expect("tuning CMD19", __Expect("CMD11", failed));
+    assert(__Find("data CMD17", mark) > setupTuning);
+    assert(__CountLogs("tuning again for UHS SDR104 failed: 6") == 1);
+    assert(__ListedId() == FIRST_STORAGE_ID);
+    __StopSlot(OS_EOK);
+    printf("Failed tuning again and recovery passed\n");
+}
+
+static void
+TestRetuneRemovalAndStop(void)
+{
+    int mark;
+
+    // The card leaves while a new tuning is wanted: nothing is tuned.
+    __ReadySdr104Slot();
+    mark = g_eventCount;
+    __SendEvent(SDHostEventRetuneWanted);
+    __PullCard();
+    __Run(SECOND_US);
+    assert(!__AnyListed());
+    assert(__Find("tuning", mark) < 0);
+    __StopSlot(OS_EOK);
+
+    // The slot stops while the new tuning runs: the tuning is stopped, the
+    // read is answered and the slot finishes Leaving.
+    __ReadySdr104Slot();
+    mark = g_eventCount;
+    __SendEvent(SDHostEventRetuneWanted);
+    g_holdOpcode = SD_CMD_SEND_TUNING_BLOCK;
+    g_holdSkip = 0;
+    __Read(1, FIRST_STORAGE_ID, 0x40, 1);
+    __Run(0);
+    assert(g_pending != NULL && g_pending->Direction == SDDataTuning && g_holding);
+    __StopSlot(OS_EOK);
+    __Expect("host stop CMD19", mark);
+    __ExpectAnswer(1, OS_ECANCELLED, 0);
+    assert(__Find("data CMD17", mark) < 0);
+    printf("Removal and stop while tuning again passed\n");
+}
+
 int
 main(void)
 {
@@ -3965,6 +4204,11 @@ main(void)
     TestUhsTimingFailures();
     TestUhsRecoveryLadder();
     TestMmcHs400EsLadder();
+    TestRetuneEvent();
+    TestRetuneEventDuringChunk();
+    TestRetuneEventIgnored();
+    TestRetuneFailure();
+    TestRetuneRemovalAndStop();
     __Reset();
     printf("SD slot tests passed\n");
     return 0;

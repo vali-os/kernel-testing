@@ -21,12 +21,13 @@ where the loader blinks its stop code (RpiLedBlinkForever), checks the code
 and the LED, and quits QEMU. The serial output goes to a file.
 """
 import pathlib
+import signal
 import subprocess
 import tempfile
 import unittest
 
 from test_platform import fixture
-from test_transfer import build_loader, build_probe_kernel, tool
+from test_transfer import boot_under_gdb, build_loader, build_probe_kernel, interrupt_on_sigterm, tool
 
 # PL011 UART0 of the QEMU raspi4b machine (peripheral base 0xfe000000).
 RASPI4B_UART0 = '0xfe201000'
@@ -96,23 +97,18 @@ class EarlySerialTests(unittest.TestCase):
         dtb.write_bytes(dtb_data)
         output = self.directory / 'serial.txt'
         output.unlink(missing_ok=True)
-        qemu = ' '.join([
+        qemu_command = [
             self.qemu, '-M', 'raspi4b', '-m', '2G', '-smp', '4',
             '-kernel', str(build / 'kernel8.img'), '-dtb', str(dtb),
             '-display', 'none', '-monitor', 'none', '-no-reboot',
-            '-serial', 'file:' + str(output), '-S', '-gdb', 'stdio',
-        ])
-        script = self.directory / 'run.gdb'
-        script.write_text('\n'.join([
-            f'target remote | {qemu}',
+            '-serial', 'file:' + str(output),
+        ]
+        stdout, stderr = boot_under_gdb(self.gdb, build / 'rpi-loader.elf', self.directory / 'run.gdb', [
             'break _rpi_initialize', 'continue', 'delete 1',
             *commands,
-            'python print("PASS")', 'monitor quit',
-        ]) + '\n')
-        result = subprocess.run([self.gdb, '-q', '-batch', str(build / 'rpi-loader.elf'),
-                                 '-x', str(script)], capture_output=True, text=True,
-                                timeout=BOOT_TIMEOUT)
-        self.assertIn('PASS', result.stdout, result.stdout + result.stderr)
+            'python print("PASS")',
+        ], qemu_command, BOOT_TIMEOUT)
+        self.assertIn('PASS', stdout, stdout + stderr)
         # Read bytes, as read_text would turn "\r\n" into "\n".
         return output.read_bytes().decode(errors='replace')
 
@@ -217,4 +213,5 @@ class EarlySerialTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, interrupt_on_sigterm)
     unittest.main()

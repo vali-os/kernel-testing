@@ -2,9 +2,12 @@
 """Run the real UEFI CPU checks and trampoline from synthetic MMU-on firmware."""
 import argparse
 import os
+import re
 import signal
 from pathlib import Path
 import subprocess
+import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 p = argparse.ArgumentParser()
@@ -43,6 +46,63 @@ operand_line = next(i + 1 for i, line in enumerate(lines) if line.strip() == 'dc
 # entry path must hand it over, whatever firmware left in SCTLR_EL1.
 SCTLR_EL1_BASELINE = 0x30d00800
 
+def stop(*processes):
+    """Ends processes that this runner started, and reaps them. None is ignored.
+
+    Each process was started with start_new_session, so it leads its own
+    process group. The kill goes to that group only. A process is not reaped
+    before the kill, so its ID can't have been reused by another process.
+    SIGINT and SIGTERM are held back until every process is reaped, so a
+    second Ctrl-C can't cut the cleanup short.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        for process in processes:
+            if process is None:
+                continue
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU and gdb. Later SIGTERMs are ignored,
+    so they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+def failed_check(script, result):
+    """The script line of the check that stopped gdb, or None.
+
+    gdb stops the script at the first failed command, logs the script line
+    and the error, and exits. For a "python" ... "end" block gdb logs the line
+    of "end". The Python traceback (print-stack full) then holds the failed
+    line, counted from the first line of the block.
+    """
+    failure = re.search(r'^\S+:(\d+): Error in sourced command file:\n(.*)$', result, re.M)
+    if not failure:
+        return None
+    lines = script.read_text().splitlines()
+    number = int(failure[1])
+    inside = re.search(r'File "<string>", line (\d+), in <module>', result)
+    if lines[number - 1] == 'end' and inside:
+        start = max(index for index in range(number - 1) if lines[index] == 'python')
+        number = start + 1 + int(inside[1])
+    return f'{script}:{number} ({lines[number - 1].strip()}): {failure[2]}'
+
+signal.signal(signal.SIGTERM, exit_on_sigterm)
+
+# gdb ends every passing script with "monitor quit". QEMU may close the
+# connection before it answers. That is the expected end of the run, so the
+# error is not a failed check.
+QUIT = ['python', 'try:', '    gdb.execute("monitor quit")', 'except gdb.error:', '    pass', 'end']
+
 for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
                        ('ccidx', 'cortex-a710', 0),
                        ('vhe-host', 'cortex-a710', (1 << 34) | (1 << 27)),
@@ -51,12 +111,22 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
                        ('el1-hostile', 'cortex-a710', 0)]:
     el1 = name == 'el1-hostile'
 
+    # The runner starts QEMU itself, and gdb connects to its gdb stub over a
+    # Unix socket. gdb's "target remote | qemu ..." would start QEMU in a
+    # session of its own, out of the runner's reach. gdb then also waits
+    # forever for that QEMU to exit when a check fails, as QEMU does not exit
+    # when gdb closes the pipe.
+    gdb_socket = a.build / (name + '.gdb.socket')
+    qemu_command = [
+        a.qemu, '-M', 'virt-9.2,virtualization=on,gic-version=3',
+        '-cpu', cpu, '-m', '1024', '-smp', '1', '-kernel', str(elf),
+        '-display', 'none', '-serial', 'null', '-monitor', 'none',
+        '-S', '-gdb', f'unix:{gdb_socket},server=on,wait=off',
+    ]
     # The command executes a seed routine, rather than assigning system
     # registers through GDB. At SeedReady, translation and caches are active.
     commands = [
-        f'target remote | {a.qemu} -M virt-9.2,virtualization=on,gic-version=3 '
-        f'-cpu {cpu} -m 1024 -smp 1 -kernel {elf} '
-        '-display none -serial null -monitor none -S -gdb stdio',
+        f'target remote {gdb_socket}', 'set python print-stack full',
         'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&SeedStart"))',
         f'set $x20 = {hcr}', f'set $x21 = {int(name == "zero-frequency")}', f'set $x22 = {int(el1)}',
         'break SeedReady', 'break SeedFailed', 'continue',
@@ -107,7 +177,7 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
         'python assert int(gdb.parse_and_eval("$x14")) == 0',
         'continue',
         'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&Arm64Vectors"))',
-        'python print("TRANSITION PASS")', 'monitor quit',
+        'python print("TRANSITION PASS")', *QUIT,
     ]
     if name == 'zero-frequency':
         # SeedFailed receives CheckFirmwareState's failure code, proving that
@@ -116,26 +186,44 @@ for name, cpu, hcr in [('legacy', 'cortex-a57', 0),
             'break Arm64Enter', 'continue',
             'python assert int(gdb.parse_and_eval("$pc")) == int(gdb.parse_and_eval("&SeedFailed"))',
             'python assert int(gdb.parse_and_eval("$x0")) == 1',
-            'python print("TRANSITION PASS")', 'monitor quit',
+            'python print("TRANSITION PASS")', *QUIT,
         ]
     script = a.build / (name + '.gdb')
     script.write_text('\n'.join(commands) + '\n')
     log = a.build / (name + '.log')
+    gdb_socket.unlink(missing_ok=True)
     with log.open('w') as output:
-        process = subprocess.Popen([a.gdb, '-q', '-batch', str(elf), '-x', str(script)],
+        qemu = subprocess.Popen(qemu_command, stdin=subprocess.DEVNULL, stdout=output,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        gdb = None
+        try:
+            # QEMU creates the socket while it starts, before any CPU runs.
+            deadline = time.monotonic() + 10
+            while not gdb_socket.exists():
+                if qemu.poll() is not None:
+                    raise RuntimeError(f'{name}: QEMU exited with code {qemu.returncode} before it '
+                                       f'created {gdb_socket}, inspect {log}')
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f'{name}: QEMU did not create {gdb_socket} within 10 seconds')
+                time.sleep(0.1)
+            gdb = subprocess.Popen([a.gdb, '-q', '-batch', str(elf), '-x', str(script)],
                                    stdout=output, stderr=subprocess.STDOUT,
                                    start_new_session=True, env={**os.environ, 'LC_ALL': 'C'})
-        try:
-            process.wait(timeout=30)
-        finally:
-            # GDB may exit on an assertion before executing monitor quit. Stop
-            # its QEMU child too, so failing tests cannot leave a running VM.
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=5)
+                gdb.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'{name}: gdb did not finish within 30 seconds, inspect {log}') from None
+            # A passing script ends with "monitor quit", so QEMU exits by itself.
+            # A failed check leaves QEMU running, and the finally block ends it.
+            if gdb.returncode == 0:
+                qemu.wait(timeout=10)
+        finally:
+            stop(gdb, qemu)
+            gdb_socket.unlink(missing_ok=True)
     output = log.read_text()
+    failure = failed_check(script, output)
+    if failure:
+        raise RuntimeError(f'{name}: gdb check failed at {failure}, inspect {log}')
     if 'TRANSITION PASS' not in output or 'AssertionError' in output:
         raise RuntimeError(f'{name}: transition failed; inspect {log}')
     print(f'{name}: TRANSITION PASS ({log})', flush=True)

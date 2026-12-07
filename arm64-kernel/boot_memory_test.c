@@ -10,7 +10,7 @@
 static struct VBootMemoryEntry entries[8];
 
 // Number of kernel log messages written so far. Invalid input to
-// Arm64BootMemoryFirstPiece must be logged.
+// Arm64BootMemoryFirstMatch must be logged.
 static unsigned int g_logCount;
 
 // boot-memory.c logs through the kernel log. Count the messages instead.
@@ -212,14 +212,14 @@ __CheckPiece(
     uint64_t                    base,
     uint64_t                    end,
     uint64_t                    expectedEnd,
-    enum Arm64BootMemoryListing listing,
+    enum Arm64BootMemoryVisibility listing,
     enum VBootMemoryType        type,
     uint64_t                    attributes)
 {
-    struct Arm64BootMemoryPiece piece;
+    struct Arm64BootMemoryRange piece;
     unsigned int                logCount = g_logCount;
 
-    CHECK(Arm64BootMemoryFirstPiece(base, end, &piece) == OS_EOK);
+    CHECK(Arm64BootMemoryFirstMatch(base, end, &piece) == OS_EOK);
     CHECK(g_logCount == logCount);
     CHECK(piece.Start == base);
     CHECK(piece.End == expectedEnd);
@@ -234,11 +234,11 @@ __CheckInvalidPiece(
     uint64_t base,
     uint64_t end)
 {
-    struct Arm64BootMemoryPiece piece;
+    struct Arm64BootMemoryRange piece;
     unsigned int                logCount = g_logCount;
 
     memset(&piece, 0xA5, sizeof(piece));
-    CHECK(Arm64BootMemoryFirstPiece(base, end, &piece) == OS_EINVALPARAMS);
+    CHECK(Arm64BootMemoryFirstMatch(base, end, &piece) == OS_EINVALPARAMS);
     CHECK(g_logCount == logCount + 1);
     for (size_t i = 0; i < sizeof(piece); i++) {
         CHECK(((const uint8_t*)&piece)[i] == 0xA5);
@@ -251,14 +251,14 @@ static unsigned int
 __WalkPieces(
     uint64_t                     base,
     uint64_t                     end,
-    struct Arm64BootMemoryPiece* pieces,
+    struct Arm64BootMemoryRange* pieces,
     unsigned int                 capacity)
 {
     unsigned int count = 0;
 
     while (base < end) {
         CHECK(count < capacity);
-        CHECK(Arm64BootMemoryFirstPiece(base, end, &pieces[count]) == OS_EOK);
+        CHECK(Arm64BootMemoryFirstMatch(base, end, &pieces[count]) == OS_EOK);
         CHECK(pieces[count].Start == base);
         CHECK(pieces[count].End > base && pieces[count].End <= end);
         base = pieces[count].End;
@@ -274,8 +274,8 @@ __WalkPieces(
 static void
 __TestFirstPiece(void)
 {
-    struct Arm64BootMemoryPiece pieces[4];
-    struct Arm64BootMemoryPiece piece;
+    struct Arm64BootMemoryRange pieces[4];
+    struct Arm64BootMemoryRange piece;
     struct VBootMemoryEntry     entriesBefore[8];
     struct VBootMemoryEntry*    entry;
     unsigned int                count;
@@ -287,46 +287,46 @@ __TestFirstPiece(void)
     // The failing AML access: 528 bytes inside the Reserved entry. The type
     // and attribute word come back unchanged.
     __CheckPiece(0x81D20010, 0x81D20010 + 528, 0x81D20010 + 528,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
 
     // A range that runs past the entry ends at the entry end.
     __CheckPiece(0x81D2F000, 0x81D31000, 0x81D30000,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
 
     // base exactly at an entry start is inside it. base exactly at its end is
     // not, and the gap runs to the next entry inside the range.
     __CheckPiece(0x81D20000, 0x81D20001, 0x81D20001,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
     __CheckPiece(0x81D30000, 0x82000000, 0x81E00000,
-                 Arm64BootMemoryNotListed, VBootMemoryType_Reserved, 0);
+                 Arm64BootMemoryVisibilityNone, VBootMemoryType_Reserved, 0);
 
     // A gap ends at the lowest entry start inside the range, even when that
     // entry comes after others in the array. With no entry inside the range,
     // the gap runs to end.
     __CheckPiece(0x81C00000, 0x82000000, 0x81D00000,
-                 Arm64BootMemoryNotListed, VBootMemoryType_Reserved, 0);
+                 Arm64BootMemoryVisibilityNone, VBootMemoryType_Reserved, 0);
     __CheckPiece(0x81D30000, 0x81D31000, 0x81D31000,
-                 Arm64BootMemoryNotListed, VBootMemoryType_Reserved, 0);
+                 Arm64BootMemoryVisibilityNone, VBootMemoryType_Reserved, 0);
     __CheckPiece(0x90000000, 0x90001000, 0x90001000,
-                 Arm64BootMemoryNotListed, VBootMemoryType_Reserved, 0);
+                 Arm64BootMemoryVisibilityNone, VBootMemoryType_Reserved, 0);
 
     // Two touching entries give two pieces, each with its own type.
     count = __WalkPieces(0x80FFF000, 0x81000800, pieces, 4);
     CHECK(count == 2);
     CHECK(pieces[0].End == 0x81000000);
-    CHECK(pieces[0].Listing == Arm64BootMemoryListed && pieces[0].Type == VBootMemoryType_Available);
+    CHECK(pieces[0].Listing == Arm64BootMemoryVisibilityMemoryMap && pieces[0].Type == VBootMemoryType_Available);
     CHECK(pieces[1].End == 0x81000800);
-    CHECK(pieces[1].Listing == Arm64BootMemoryListed && pieces[1].Type == VBootMemoryType_Firmware);
+    CHECK(pieces[1].Listing == Arm64BootMemoryVisibilityMemoryMap && pieces[1].Type == VBootMemoryType_Firmware);
 
     // A walk over listed, unlisted and listed memory.
     count = __WalkPieces(0x81D00800, 0x81D20100, pieces, 4);
     CHECK(count == 3);
     CHECK(pieces[0].End == 0x81D01000);
-    CHECK(pieces[0].Listing == Arm64BootMemoryListed && pieces[0].Type == VBootMemoryType_NVS);
+    CHECK(pieces[0].Listing == Arm64BootMemoryVisibilityMemoryMap && pieces[0].Type == VBootMemoryType_NVS);
     CHECK(pieces[1].End == 0x81D20000);
-    CHECK(pieces[1].Listing == Arm64BootMemoryNotListed);
+    CHECK(pieces[1].Listing == Arm64BootMemoryVisibilityNone);
     CHECK(pieces[2].End == 0x81D20100);
-    CHECK(pieces[2].Listing == Arm64BootMemoryListed && pieces[2].Type == VBootMemoryType_Reserved);
+    CHECK(pieces[2].Listing == Arm64BootMemoryVisibilityMemoryMap && pieces[2].Type == VBootMemoryType_Reserved);
     CHECK(pieces[2].Attributes == PIECE_RESERVED_ATTRIBUTES);
 
     // An entry that ends at the top of the address space does not overflow.
@@ -336,15 +336,15 @@ __TestFirstPiece(void)
     CHECK(Arm64ValidateBootMemory(&boot, limit) == OS_EOK);
     CHECK(Arm64BootMemorySaveMap(&boot) == OS_EOK);
     __CheckPiece(UINT64_MAX - 0x800, UINT64_MAX, UINT64_MAX,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, VBOOT_MEMORY_UC);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, VBOOT_MEMORY_UC);
     __CheckPiece(UINT64_MAX - 0x2000, UINT64_MAX, UINT64_MAX - 0x1000,
-                 Arm64BootMemoryNotListed, VBootMemoryType_Reserved, 0);
+                 Arm64BootMemoryVisibilityNone, VBootMemoryType_Reserved, 0);
 
     // Invalid input: no result, an empty range, a range that ends below its
     // base, and an end that wrapped past zero.
     __ResetPieceMap();
     count = g_logCount;
-    CHECK(Arm64BootMemoryFirstPiece(0x81D20000, 0x81D30000, NULL) == OS_EINVALPARAMS);
+    CHECK(Arm64BootMemoryFirstMatch(0x81D20000, 0x81D30000, NULL) == OS_EINVALPARAMS);
     CHECK(g_logCount == count + 1);
     __CheckInvalidPiece(0x81D20000, 0x81D20000);
     __CheckInvalidPiece(0x81D20000, 0x81D1FFFF);
@@ -353,7 +353,7 @@ __TestFirstPiece(void)
     // The lookup does not write to the map.
     __ResetPieceMap();
     memcpy(entriesBefore, entries, sizeof(entries));
-    CHECK(Arm64BootMemoryFirstPiece(0x80000000, 0x90000000, &piece) == OS_EOK);
+    CHECK(Arm64BootMemoryFirstMatch(0x80000000, 0x90000000, &piece) == OS_EOK);
     CHECK(memcmp(entriesBefore, entries, sizeof(entries)) == 0);
 }
 
@@ -362,11 +362,11 @@ __TestFirstPiece(void)
 static void
 __TestNothingSaved(void)
 {
-    struct Arm64BootMemoryPiece piece;
+    struct Arm64BootMemoryRange piece;
     unsigned int                logCount = g_logCount;
 
     memset(&piece, 0xA5, sizeof(piece));
-    CHECK(Arm64BootMemoryFirstPiece(0x81D20000, 0x81D30000, &piece) == OS_ENOENT);
+    CHECK(Arm64BootMemoryFirstMatch(0x81D20000, 0x81D30000, &piece) == OS_ENOENT);
     CHECK(g_logCount == logCount);
     for (size_t i = 0; i < sizeof(piece); i++) {
         CHECK(((const uint8_t*)&piece)[i] == 0xA5);
@@ -376,7 +376,7 @@ __TestNothingSaved(void)
     __Reset();
     boot.Memory.NumberOfEntries = 0;
     CHECK(Arm64BootMemorySaveMap(&boot) == OS_EINVALPARAMS);
-    CHECK(Arm64BootMemoryFirstPiece(0x81D20000, 0x81D30000, &piece) == OS_ENOENT);
+    CHECK(Arm64BootMemoryFirstMatch(0x81D20000, 0x81D30000, &piece) == OS_ENOENT);
 }
 
 // The kernel saves the map once during boot. MachineMemoryInitialize then
@@ -393,7 +393,7 @@ __TestSavedMap(void)
     boot.Memory.NumberOfEntries = 0;
     boot.Memory.Entries = 0;
     __CheckPiece(0x81D20010, 0x81D20010 + 528, 0x81D20010 + 528,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
 
     // The cleared copy, no boot information, a map without an address and
     // a wrong entry size.
@@ -405,15 +405,15 @@ __TestSavedMap(void)
     boot.Memory.EntrySize++;
     CHECK(Arm64BootMemorySaveMap(&boot) == OS_EINVALPARAMS);
     __CheckPiece(0x81D20010, 0x81D20010 + 528, 0x81D20010 + 528,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, PIECE_RESERVED_ATTRIBUTES);
     __CheckPiece(0x81E00000, 0x81E01000, 0x81E01000,
-                 Arm64BootMemoryListed, VBootMemoryType_ACPI, 0);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_ACPI, 0);
 
     // Only the descriptor is saved. The entries are read where the loader
     // put them, so a change to an entry shows in the next lookup.
     entries[2].Attributes = VBOOT_MEMORY_WC;
     __CheckPiece(0x81D20010, 0x81D20010 + 528, 0x81D20010 + 528,
-                 Arm64BootMemoryListed, VBootMemoryType_Reserved, VBOOT_MEMORY_WC);
+                 Arm64BootMemoryVisibilityMemoryMap, VBootMemoryType_Reserved, VBOOT_MEMORY_WC);
 }
 
 int

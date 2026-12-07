@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Check the shared IOMMU page table builder with the Arm format and a test format."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+IOMMU = Path("kernel/memory/dma/iommu")
+TABLE = IOMMU / "page-table.c"
+SMMU = Path("kernel/arch/aarch64/smmu")
+FORMAT = SMMU / "stage2-format.c"
+
+
+def prepare(output):
+    # Mutations run on a source copy. The copy keeps the repository layout, so
+    # the relative includes of the sources resolve as they do in a normal build.
+    paths = [IOMMU / name for name in ("page-table.c", "page-table.h", "memory.c", "memory.h")]
+    paths += [SMMU / name for name in ("stage2.h", "stage2-format.c", "stage2-format.h")]
+    paths += [Path("kernel/memory/dma") / name for name in ("backend.h", "iova.h")]
+    paths += [Path("testing/iommu/page_table_test.c")]
+    for source in paths:
+        target = output / source
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / source, target)
+
+
+def host_run(output, mutation=None):
+    prepare(output)
+    if mutation:
+        name, path, before, after = mutation
+        target = output / path
+        source = target.read_text()
+        assert source.count(before) == 1, (name, source.count(before))
+        target.write_text(source.replace(before, after))
+    flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
+             "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
+             "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
+             "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
+             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+    for directory in ("testing/include", "kernel/include", "librt/libos/include"):
+        flags += ["-I" + str(ROOT / directory)]
+    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+        flags += ["-isystem", str(ROOT / directory)]
+    sources = [output / "testing/iommu/page_table_test.c", output / TABLE, output / FORMAT,
+               output / IOMMU / "memory.c", ROOT / "kernel/components/memory.c",
+               ROOT / "kernel/utils/memory_stack.c", ROOT / "librt/libds/list.c"]
+    binary = output / "page-table-test"
+    subprocess.run(flags + [str(path) for path in sources] +
+                   ["-Wl,--wrap=SystemMemoryReleaseAllocation", "-o", str(binary)], check=True)
+    result = subprocess.run([str(binary)], timeout=60, capture_output=mutation is not None,
+                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+    if mutation is None:
+        result.check_returncode()
+    elif (result.returncode != -signal.SIGABRT or b"Assertion" not in result.stderr
+          or b"AddressSanitizer" in result.stderr or b"runtime error:" in result.stderr):
+        raise AssertionError(f"Mutation did not fail cleanly at an assertion: {mutation[0]}\n"
+                             + (result.stdout + result.stderr).decode(errors="replace"))
+
+
+def compile_target(output):
+    # The builder is part of every kernel, so it must build for each supported
+    # ABI with the production compiler.
+    compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
+    for arch in ("i386", "amd64", "aarch64"):
+        flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11", "-fms-extensions",
+                 "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Werror",
+                 "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
+        if arch == "aarch64":
+            flags += ["-march=armv8-a", "-mno-outline-atomics"]
+        for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
+                          "librt/libddk/include", "librt/libds/include"):
+            flags += ["-I" + str(ROOT / directory)]
+        subprocess.run(flags + ["-c", str(ROOT / TABLE), "-o", str(output / "page-table.obj")], check=True)
+        # The header must compile by itself under the production target ABI.
+        header = output / "header.c"
+        header.write_text('#include "' + str(ROOT / IOMMU / "page-table.h") + '"\n')
+        subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
+        print("IOMMU page tables:", arch, "production and standalone header compilation passed", flush=True)
+
+
+def run_mutations(output):
+    mutations = (
+        ("device range limit", TABLE,
+         "config->DeviceAddress > unit->AddressLimit ||", "false ||"),
+        ("device range last byte", TABLE,
+         "config->Length - 1 > unit->AddressLimit - config->DeviceAddress", "false"),
+        ("physical output limit", TABLE,
+         "address > unit->PhysicalLimit", "address > unit->AddressLimit"),
+        ("physical output last byte", TABLE,
+         "length - 1 > unit->PhysicalLimit - address", "false"),
+        ("extents cover the range", TABLE,
+         "if (total != config->Length) {", "if (false) {"),
+        ("direction check", TABLE,
+         "config->Direction != DMABidirectional) {", "false) {"),
+        ("extent alignment", TABLE,
+         "address % DMA_IOMMU_PAGE_SIZE != 0 ||", "false ||"),
+        ("worst case page count", TABLE,
+         "(config->DeviceAddress >> shift) + 1;", "(config->DeviceAddress >> shift);"),
+        ("arena bound", TABLE,
+         "if (count > unit->Memory->PageCount) {", "if (false) {"),
+        ("arena bound from the pool size", TABLE,
+         "if (count > unit->Memory->PageCount) {", "if (count > 512U) {"),
+        ("mapping counter overflow", TABLE,
+         "if (table->MappingCount == UINT32_MAX) {", "if (false) {"),
+        ("return partial reservation", TABLE,
+         "cleanupStatus = __FreePages(table, &mapping->SparePages);", "cleanupStatus = OS_EOK;"),
+        ("count reservation", TABLE,
+         "table->MappingCount++;", "table->MappingCount += 0;"),
+        ("count release", TABLE,
+         "table->MappingCount--;", "table->MappingCount -= 0;"),
+        ("release without reservation", TABLE,
+         "if (table->MappingCount == 0) {", "if (false) {"),
+        ("fail the unit", TABLE,
+         "table->Unit->Fail(table->Unit->Context, status);", "(void)status;"),
+        ("failed root allocation latches", TABLE,
+         "if (unit->Memory->State == DMAIOMMUMemoryFailed) {\n            ERROR(\"DMAIOMMUPageTableCreate",
+         "if (false) {\n            ERROR(\"DMAIOMMUPageTableCreate"),
+        ("failed page allocation latches", TABLE,
+         "if (unit->Memory->State == DMAIOMMUMemoryFailed) {\n                ERROR(\"__ReservePages",
+         "if (false) {\n                ERROR(\"__ReservePages"),
+        ("barrier before publishing a table", TABLE,
+         "unit->Barrier();", "(void)unit;"),
+        ("existing leaf", TABLE,
+         "if (*leaf != DMA_IOMMU_PAGE_TABLE_EMPTY) {", "if (false) {"),
+        ("poll before every written page", TABLE,
+         "status = poll(pollContext);\n            if (status != OS_EOK) {\n                return status;\n            }\n\n            deviceAddress = config->DeviceAddress + mapping->InstalledBytes;\n            status = __FindLeaf(table, mapping, deviceAddress, true, &leaf);",
+         "deviceAddress = config->DeviceAddress + mapping->InstalledBytes;\n            status = __FindLeaf(table, mapping, deviceAddress, true, &leaf);"),
+        ("poll before every cleared page", TABLE,
+         "status = poll(pollContext);\n        if (status != OS_EOK) {\n            return status;\n        }\n\n        deviceAddress = mapping->Config->DeviceAddress",
+         "deviceAddress = mapping->Config->DeviceAddress"),
+        ("record installed prefix", TABLE,
+         "mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;", "mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;"),
+        ("clear removed leaf", TABLE,
+         "*leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;", "(void)leaf;"),
+        ("clear from the end of the prefix", TABLE,
+         "mapping->InstalledBytes - DMA_IOMMU_PAGE_SIZE;", "mapping->InstalledBytes;"),
+        ("shrink installed prefix", TABLE,
+         "mapping->InstalledBytes -= DMA_IOMMU_PAGE_SIZE;", "mapping->InstalledBytes = 0;"),
+        ("leaf output address", TABLE,
+         "*leaf = format->EncodeLeaf(config->Extents[index].Address + extentOffset, config->Direction);",
+         "*leaf = format->EncodeLeaf(config->Extents[index].Address, config->Direction);"),
+
+        # Geometry: the shift of each depth comes from the level count.
+        ("shift formula", TABLE,
+         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth)",
+         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - depth)"),
+        ("shift formula of a fixed 4-level walk", TABLE,
+         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth)",
+         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (3U - depth)"),
+        ("walk depth", TABLE,
+         "for (depth = 0; depth < format->Levels - 1U; depth++) {\n        entry =",
+         "for (depth = 0; depth < 3U; depth++) {\n        entry ="),
+        ("leaf index", TABLE,
+         "*leafOut = &current[(address >> DMA_IOMMU_PAGE_SHIFT)", "*leafOut = &current[(address >> 21U)"),
+
+        # The format callbacks, each ignored or given the wrong level.
+        ("EncodeTable ignored", TABLE,
+         "*entry = unit->Format->EncodeTable(page->Block.PhysicalAddress, level);",
+         "*entry = page->Block.PhysicalAddress | 3ULL;"),
+        ("EncodeTable with the next level", TABLE,
+         "EncodeTable(page->Block.PhysicalAddress, level);", "EncodeTable(page->Block.PhysicalAddress, level + 1U);"),
+        ("EncodeTable with the root level", TABLE,
+         "EncodeTable(page->Block.PhysicalAddress, level);", "EncodeTable(page->Block.PhysicalAddress, 0);"),
+        ("EncodeLeaf ignored", TABLE,
+         "*leaf = format->EncodeLeaf(config->Extents[index].Address + extentOffset, config->Direction);",
+         "(void)format;\n            *leaf = (config->Extents[index].Address + extentOffset) | 3ULL;"),
+        ("EncodeLeaf with the wrong direction", TABLE,
+         "extentOffset, config->Direction);", "extentOffset, DMABidirectional);"),
+        ("IsTable ignored", TABLE,
+         "if (!unit->Format->IsTable(entry, level)) {", "if (false) {"),
+        ("IsTable with the root level", TABLE,
+         "if (!unit->Format->IsTable(entry, level)) {", "if (!unit->Format->IsTable(entry, 0)) {"),
+        ("IsTable level passed from the walk", TABLE,
+         "status = __FollowTableEntry(table, *entry, depth, &current);",
+         "status = __FollowTableEntry(table, *entry, depth + 1U, &current);"),
+        ("EncodeTable level passed from the walk", TABLE,
+         "status = __LinkSparePage(table, mapping, entry, depth);",
+         "status = __LinkSparePage(table, mapping, entry, 0);"),
+        ("GetAddress ignored", TABLE,
+         "physical = unit->Format->GetAddress(entry);", "physical = entry & 0x0000FFFFFFFFF000ULL;"),
+        ("GetAddress replaced by the raw entry", TABLE,
+         "physical = unit->Format->GetAddress(entry);", "physical = entry;"),
+
+        # The Levels check at table creation.
+        ("Levels validation", TABLE,
+         "if (format->Levels < DMA_IOMMU_PAGE_TABLE_MIN_LEVELS || format->Levels > DMA_IOMMU_PAGE_TABLE_MAX_LEVELS) {",
+         "if (false) {"),
+        ("fewest levels", IOMMU / "page-table.h",
+         "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 3U", "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 2U"),
+        ("most levels", IOMMU / "page-table.h",
+         "#define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 6U", "#define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 5U"),
+        ("address limit fits the levels", TABLE,
+         "if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {", "if (false) {"),
+        ("address limit one bit short", TABLE,
+         "if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {",
+         "if (coveredBits < 63U && (unit->AddressLimit >> (coveredBits + 1U)) != 0) {"),
+        ("format callbacks are required", TABLE,
+         "if (format->EncodeTable == NULL || format->EncodeLeaf == NULL ||\n        format->IsTable == NULL || format->GetAddress == NULL) {",
+         "if (false) {"),
+
+        # The four kinds of flushed range, and the context passed to Flush.
+        ("flush the root", TABLE,
+         "    __FlushEntries(table, table->Root.VirtualAddress, DMA_IOMMU_PAGE_SIZE);\n", ""),
+        ("flush a new table page", TABLE,
+         "    __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);\n", ""),
+        ("flush a new table page before the barrier", TABLE,
+         "    __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);\n    unit->Barrier();\n",
+         "    unit->Barrier();\n    __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);\n"),
+        ("flush the parent entry", TABLE,
+         "    __FlushEntries(table, entry, sizeof(*entry));\n", ""),
+        ("flush a written leaf", TABLE,
+         "            __FlushEntries(table, leaf, sizeof(*leaf));\n", ""),
+        ("flush a cleared leaf", TABLE,
+         "        __FlushEntries(table, leaf, sizeof(*leaf));\n        mapping->InstalledBytes -=",
+         "        mapping->InstalledBytes -="),
+        ("flush context", TABLE,
+         "unit->Flush(unit->Context, (const void*)entries, length);", "unit->Flush(NULL, (const void*)entries, length);"),
+
+        # The Arm format as the builder uses it. Its own test checks the bits.
+        ("Arm table entry type", FORMAT,
+         "return (entry & ARM_SMMU_S2_TYPE_MASK) == ARM_SMMU_S2_TABLE;", "return entry != 0;"),
+        ("Arm 3-level choice", FORMAT,
+         "return addressBits > 39U ? &g_format4Levels : &g_format3Levels;",
+         "return addressBits > 0U ? &g_format4Levels : &g_format3Levels;"),
+    )
+    for mutation in mutations:
+        host_run(output, mutation)
+        print("Mutation rejected:", mutation[0], flush=True)
+    print("IOMMU page tables:", len(mutations), "mutations rejected", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutation-check", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="vali-iommu-page-table-") as directory:
+        output = Path(directory)
+        host_run(output)
+        compile_target(output)
+        if args.mutation_check:
+            run_mutations(output)
+
+
+if __name__ == "__main__":
+    main()

@@ -52,6 +52,9 @@ typedef struct SMMU500Model {
     bool     TableCached;
     uint64_t Now;
     uint64_t TimeStep;
+    // Nanoseconds the clock moves forward when the table memory pool is
+    // mapped, so a test can make the pool allocation slow. Zero by default.
+    uint64_t AllocationDelayNs;
     bool     Clock;
     bool     HoldSync;
     bool     PendingSync;

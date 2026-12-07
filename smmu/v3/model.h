@@ -26,6 +26,9 @@
 #define SMMUV3_MODEL_POOL_BASE 0x80000000ULL
 #define SMMUV3_MODEL_POOL_SIZE (4U * 1024U * 1024U)
 #define SMMUV3_MODEL_CACHE_ENTRIES 32U
+// Stream invalidations consumed but not yet retired by a SYNC. The driver's
+// command ring holds at most 256 entries, so no more can be pending.
+#define SMMUV3_MODEL_PENDING_ENTRIES 256U
 
 // Caches outlive CPU descriptor updates. Invalidations become effective only
 // at SYNC retirement, which can be held independently of command consumption.
@@ -34,6 +37,20 @@ typedef struct SMMUv3ModelRoute {
     uint32_t SID;
     uint64_t Words[8];
 } SMMUv3ModelRoute_t;
+
+// One cached Level-1 descriptor. Index is the Level-1 slot (SID >> 6).
+typedef struct SMMUv3ModelL1 {
+    bool     Present;
+    uint32_t Index;
+    uint64_t Descriptor;
+} SMMUv3ModelL1_t;
+
+// One consumed CFGI_STE. Leaf is false when the command also drops the
+// cached Level-1 descriptor of the SID's slot.
+typedef struct SMMUv3ModelStreamInvalidation {
+    uint32_t SID;
+    bool     Leaf;
+} SMMUv3ModelStreamInvalidation_t;
 
 typedef struct SMMUv3ModelTranslation {
     bool     Present;
@@ -49,6 +66,9 @@ typedef struct SMMUv3Model {
     uint64_t StreamBase;
     uint64_t Now;
     uint64_t TimeStep;
+    // Nanoseconds the clock moves forward when the table memory pool is
+    // mapped, so a test can make the pool allocation slow. Zero by default.
+    uint64_t AllocationDelayNs;
     bool     Clock;
     bool     HoldAck;
     uint32_t HoldAckOffset;
@@ -70,11 +90,13 @@ typedef struct SMMUv3Model {
     uint32_t PendingAckOffset;
     uint32_t PendingAckValue;
     bool     PendingAck;
-    uint64_t L1[1024];
-    bool     L1Present[1024];
-    bool     InvalidateL1[1024];
-    bool     InvalidateSID[65536];
+    // Stream invalidation state is sized by the command ring, not by the
+    // Stream ID width, so a 20-bit table costs the model nothing extra.
+    SMMUv3ModelStreamInvalidation_t PendingStreams[SMMUV3_MODEL_PENDING_ENTRIES];
+    uint32_t PendingStreamCount;
+    bool     PendingAllStreams;
     bool     InvalidateVMID[65536];
+    SMMUv3ModelL1_t    L1s[SMMUV3_MODEL_CACHE_ENTRIES];
     SMMUv3ModelRoute_t Routes[SMMUV3_MODEL_CACHE_ENTRIES];
     SMMUv3ModelTranslation_t Translations[SMMUV3_MODEL_CACHE_ENTRIES];
 } SMMUv3Model_t;
@@ -99,12 +121,30 @@ extern char          g_firstError[512];
  */
 void SMMUv3ModelReset(void);
 
+// The record of slot, or NULL while the leaf of the record does not exist.
+static inline SMMUv3StreamTable_t*
+SMMUv3ModelRecord(SMMUv3Unit_t* unit, uint32_t slot)
+{
+    return sparse_array_lookup(&unit->StreamTables, slot);
+}
+
+// True when slot has no Level-2 page and no reserved IDs, with or without a record.
+static inline bool
+SMMUv3ModelSlotUnused(SMMUv3Unit_t* unit, uint32_t slot)
+{
+    SMMUv3StreamTable_t* table = SMMUv3ModelRecord(unit, slot);
+
+    return table == NULL || (table->Block.Length == 0 && table->ReservedIDs == 0);
+}
+
 // Standalone fixture setup and teardown. Mixed tests supply their own runtime.
 void SMMUv3ModelBegin(bool cached);
 void SMMUv3ModelEnd(void);
 ArmSMMUDescription_t SMMUv3ModelDescription(void);
 SMMUv3Unit_t* SMMUv3ModelStart(void);
 void SMMUv3ModelAdvance(void);
+// True while the model caches the Level-1 descriptor of slot.
+bool SMMUv3ModelL1Cached(uint32_t slot);
 oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* physicalOut);
 // Queue one event record. A full queue drops it and raises the overflow flag.
 void SMMUv3ModelEventRecord(const uint64_t words[4]);
@@ -116,4 +156,5 @@ void SMMUv3QueueTests(void);
 void SMMUv3TableTests(void);
 void SMMUv3StreamTests(void);
 void SMMUv3FaultTests(void);
+void SMMUv3WidthTests(void);
 #endif

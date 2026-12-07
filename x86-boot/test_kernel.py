@@ -2,8 +2,9 @@
 """Boot a built AMD64 kernel through UEFI and BIOS to the post-MMU ACPI checkpoint.
 
 Uses a minimal read-only MFS fixture for BIOS. No host disk builder or system
-installation is required. This checks loader handoff and kernel resource/stack
-mapping; it does not assert that later ACPI or userspace initialization succeeds.
+installation is required. This checks loader handoff, kernel resource/stack
+mapping and the kernel's copy of the memory map; it does not assert that later
+ACPI or userspace initialization succeeds.
 """
 import argparse
 import os
@@ -13,6 +14,8 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
+import time
 
 
 def run(*arguments):
@@ -22,6 +25,59 @@ def run(*arguments):
 
 def symbol(mapping, name):
     return int(re.search(r'^([0-9a-fA-F]+).*?\s' + re.escape(name) + r'$', mapping, re.M)[1], 16)
+
+
+def stop(*processes):
+    """Ends processes that this runner started, and reaps them. None is ignored.
+
+    Each process was started with start_new_session, so it leads its own
+    process group. The kill goes to that group only. A process is not reaped
+    before the kill, so its ID can't have been reused by another process.
+    SIGINT and SIGTERM are held back until every process is reaped, so a
+    second Ctrl-C can't cut the cleanup short.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        for process in processes:
+            if process is None:
+                continue
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def exit_on_sigterm(number, frame):
+    """Turns SIGTERM into a normal exit. Python skips finally blocks when SIGTERM
+    ends the runner, and those blocks end QEMU and gdb. Later SIGTERMs are ignored,
+    so they can't cut that cleanup short.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+
+def failed_check(script, result):
+    """The script line of the check that stopped gdb, or None.
+
+    gdb stops the script at the first failed command, logs the script line
+    and the error, and exits. For a "python" ... "end" block gdb logs the line
+    of "end". The Python traceback (print-stack full) then holds the failed
+    line, counted from the first line of the block.
+    """
+    failure = re.search(r'^\S+:(\d+): Error in sourced command file:\n(.*)$', result, re.M)
+    if not failure:
+        return None
+    lines = script.read_text().splitlines()
+    number = int(failure[1])
+    inside = re.search(r'File "<string>", line (\d+), in <module>', result)
+    if lines[number - 1] == 'end' and inside:
+        start = max(index for index in range(number - 1) if lines[index] == 'python')
+        number = start + 1 + int(inside[1])
+    return f'{script}:{number} ({lines[number - 1].strip()}): {failure[2]}'
 
 
 def bios_image(output, build, files):
@@ -95,6 +151,7 @@ def main():
     parser.add_argument('--qemu', default='qemu-system-x86_64')
     parser.add_argument('--gdb', default='gdb')
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     build = args.build.resolve()
     directory = args.output_dir.resolve()
     esp = directory / 'esp'
@@ -116,28 +173,50 @@ def main():
     memory_entry = image_base + symbol(mapping, 'MmuLoadKernel')
     acpi_entry = image_base + symbol(mapping, 'AcpiInitializeEarly')
     panic = image_base + symbol(mapping, 'DebugPanic')
+    # The copy of the memory map that MmuLoadKernel keeps (memory-map.c). An
+    # entry is 36 bytes: Type, PhysicalBase, VirtualBase, Length, Attributes.
+    saved_count = image_base + symbol(mapping, 'g_savedEntryCount')
+    saved_state = image_base + symbol(mapping, 'g_savedMapState')
+    saved_entries = image_base + symbol(mapping, 'g_savedEntries')
     for mode in ['uefi', 'bios']:
         serial = directory / (mode + '.serial.log')
         debugger = directory / (mode + '.debugger.log')
         script = directory / (mode + '.gdb')
+        gdb_socket = directory / (mode + '.gdb.socket')
         if mode == 'uefi':
             machine = 'q35'
-            drive = (f'-bios {args.firmware.resolve()} '
-                     f'-drive if=virtio,format=raw,file=fat:{esp},readonly=on')
+            drive = ['-bios', str(args.firmware.resolve()),
+                     '-drive', f'if=virtio,format=raw,file=fat:{esp},readonly=on']
         else:
             machine = 'pc'
             # Stage 1 uses CHS reads. Match the fixture's boot-sector geometry
             # explicitly instead of letting QEMU infer it from a small image.
-            drive = (f'-drive if=none,id=hd0,format=raw,file={directory}/bios.img '
-                     '-device ide-hd,drive=hd0,cyls=66,heads=16,secs=63,bios-chs-trans=none')
+            drive = ['-drive', f'if=none,id=hd0,format=raw,file={directory}/bios.img',
+                     '-device', 'ide-hd,drive=hd0,cyls=66,heads=16,secs=63,bios-chs-trans=none']
+        # The runner starts QEMU itself, and gdb connects to its gdb stub over a
+        # Unix socket. gdb's "target remote | qemu ..." would start QEMU in a
+        # session of its own, out of the runner's reach. gdb then also waits
+        # forever for that QEMU to exit when a check fails, as QEMU does not exit
+        # when gdb closes the pipe.
+        qemu_command = [
+            args.qemu, '-machine', machine, '-accel', 'tcg', '-cpu', 'qemu64', '-m', '1024', '-smp', '1',
+            *drive, '-display', 'none', '-serial', f'file:{serial}', '-monitor', 'none', '-no-reboot',
+            '-S', '-gdb', f'unix:{gdb_socket},server=on,wait=off',
+        ]
         script.write_text('\n'.join([
-            f'target remote | {args.qemu} -machine {machine} -accel tcg -cpu qemu64 '
-            f'-m 1024 -smp 1 {drive} -display none -serial file:{serial} -monitor none '
-            '-no-reboot -S -gdb stdio',
+            f'target remote {gdb_socket}', 'set python print-stack full',
             f'break *{memory_entry}', f'break *{panic}', 'continue',
             f'python assert int(gdb.parse_and_eval("$pc")) == {memory_entry}, "memory initialization not reached"',
             'delete breakpoints', f'break *{acpi_entry}', f'break *{panic}', 'continue',
             f'python assert int(gdb.parse_and_eval("$pc")) == {acpi_entry}, "page-table/stack switch failed"',
+            # After the switch the kernel still has the map: entries were kept,
+            # none had to be left out (state 1, __MemoryMapSaved), and the first
+            # kept entry is RAM of some type (1 to 6, not Reserved) with a length.
+            f'python assert int(gdb.parse_and_eval("*(unsigned int*){saved_count}")) > 0, "memory map not saved"',
+            f'python assert int(gdb.parse_and_eval("*(unsigned int*){saved_state}")) == 1, "memory map not saved whole"',
+            f'python assert 1 <= int(gdb.parse_and_eval("*(unsigned int*){saved_entries}")) <= 6, "bad first entry type"',
+            f'python assert int(gdb.parse_and_eval("*(unsigned long long*){saved_entries + 20}")) != 0, "empty first entry"',
+            f'python print("X86 MEMORY MAP ENTRIES", int(gdb.parse_and_eval("*(unsigned int*){saved_count}")))',
             *([
                 'set $acpi_return = *(unsigned long long*)$rsp',
                 'delete breakpoints', 'break *$acpi_return', f'break *{panic}', 'continue',
@@ -145,21 +224,52 @@ def main():
                 'python assert int(gdb.parse_and_eval("$eax")) == 0, "early ACPI failed"',
                 'python print("X86 EARLY ACPI PASS")',
             ] if args.acpi else []),
-            'python print("X86 KERNEL MEMORY PASS")', 'monitor quit',
+            'python print("X86 KERNEL MEMORY PASS")',
+            # QEMU may close the connection before it answers "monitor quit".
+            # That is the expected end of the run, so the error is not a failed
+            # check.
+            'python',
+            'try:',
+            '    gdb.execute("monitor quit")',
+            'except gdb.error:',
+            '    pass',
+            'end',
         ]) + '\n')
+        gdb_socket.unlink(missing_ok=True)
         with debugger.open('w') as output:
-            process = subprocess.Popen([args.gdb, '-q', '-batch', '-ex',
+            qemu = subprocess.Popen(qemu_command, stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            gdb = None
+            try:
+                # QEMU creates the socket while it starts, before any CPU runs.
+                deadline = time.monotonic() + 10
+                while not gdb_socket.exists():
+                    if qemu.poll() is not None:
+                        raise RuntimeError(f'{mode}: QEMU exited with code {qemu.returncode} before it '
+                                           f'created {gdb_socket}, inspect {debugger}')
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f'{mode}: QEMU did not create {gdb_socket} within 10 seconds')
+                    time.sleep(0.1)
+                gdb = subprocess.Popen([args.gdb, '-q', '-batch', '-ex',
                                         'set architecture i386:x86-64', '-x', str(script)],
                                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                process.wait(timeout=55)
-            finally:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                    gdb.wait(timeout=55)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f'{mode}: gdb did not finish within 55 seconds, '
+                                       f'inspect {debugger} and {serial}') from None
+                # A passing script ends with "monitor quit", so QEMU exits by
+                # itself. A failed check leaves QEMU running, and the finally
+                # block ends it.
+                if gdb.returncode == 0:
+                    qemu.wait(timeout=10)
+            finally:
+                stop(gdb, qemu)
+                gdb_socket.unlink(missing_ok=True)
         result = debugger.read_text()
+        failure = failed_check(script, result)
+        if failure:
+            raise RuntimeError(f'{mode}: gdb check failed at {failure}, inspect {debugger} and {serial}')
         if 'X86 KERNEL MEMORY PASS' not in result or 'AssertionError' in result:
             raise RuntimeError(f'{mode} failed; inspect {debugger} and {serial}')
         checkpoint = 'memory/stack and ACPI' if args.acpi else 'memory/stack'

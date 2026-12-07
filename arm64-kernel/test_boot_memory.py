@@ -22,7 +22,7 @@ host_flags = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fms-extensio
 for include in ['boot/include', 'librt/libos/include', 'librt/libc/include',
                 'kernel/arch/aarch64/common']:
     host_flags += ['-I', str(root / include)]
-# Arm64BootMemoryFirstPiece logs through <debug.h>. The test counts the messages.
+# Arm64BootMemoryFirstMatch logs through <debug.h>. The test counts the messages.
 host_flags += ['-I', str(root / 'kernel/include')]
 
 # The table test includes memory.c, which holds AArch64 system instructions.
@@ -61,7 +61,7 @@ mutations = [
      'if (((entry->PhysicalBase | entry->Length) & BOOT_PAGE_MASK)) {'),
     ('unaligned free RAM accepted', 'if (!ram || ((entry->PhysicalBase | entry->Length) & BOOT_PAGE_MASK)) {',
      'if (!ram) {'),
-    # Arm64BootMemoryFirstPiece
+    # Arm64BootMemoryFirstMatch
     ('piece entry end off by one', 'base - entry->PhysicalBase >= entry->Length) {',
      'base - entry->PhysicalBase > entry->Length) {'),
     ('piece entry start excluded', 'if (base < entry->PhysicalBase ||', 'if (base <= entry->PhysicalBase ||'),
@@ -72,12 +72,12 @@ mutations = [
     ('gap ends at an entry below base', 'if (entries[i].PhysicalBase > base &&', 'if (1 &&'),
     ('piece attributes not returned', 'piece->Attributes = entry->Attributes;', 'piece->Attributes = 0;'),
     ('piece type not returned', 'piece->Type = entry->Type;', 'piece->Type = VBootMemoryType_Reserved;'),
-    ('listed piece reported as not listed', 'piece->Listing = Arm64BootMemoryListed;',
-     'piece->Listing = Arm64BootMemoryNotListed;'),
+    ('listed piece reported as not listed', 'piece->Listing = Arm64BootMemoryVisibilityMemoryMap;',
+     'piece->Listing = Arm64BootMemoryVisibilityNone;'),
     ('empty piece range accepted', '    if (end <= base) {', '    if (end < base) {'),
     ('reversed piece range accepted', '    if (end <= base) {', '    if (end == base) {'),
-    ('invalid piece range not logged', 'ERROR("Arm64BootMemoryFirstPiece: invalid range 0x%llx-0x%llx",',
-     '(void)("Arm64BootMemoryFirstPiece: invalid range 0x%llx-0x%llx",'),
+    ('invalid piece range not logged', 'ERROR("Arm64BootMemoryFirstMatch: invalid range 0x%llx-0x%llx",',
+     '(void)("Arm64BootMemoryFirstMatch: invalid range 0x%llx-0x%llx",'),
     # Arm64BootMemorySaveMap and the lookups that use the saved map
     ('map descriptor not saved', '    g_savedMap = boot->Memory;\n', ''),
     ('cleared map saved over the saved map', 'boot->Memory.NumberOfEntries == 0 || boot->Memory.Entries == 0 ||',
