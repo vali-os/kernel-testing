@@ -79,6 +79,14 @@ static int __TestShutdownReply(struct gracht_message* message, oserr_t result);
 #include REQUESTS_SOURCE
 #undef sys_device_shutdown_response
 
+// requests.c holds the table of the driver events, so its handler keeps the
+// protocol broadcast of DmHandleRegisterProtocol linked. This test never
+// reaches it.
+gracht_server_t* __crt_get_service_server(void) { abort(); }
+int sys_device_event_protocol_device_all(gracht_server_t* server, const uuid_t deviceId,
+                                         const uuid_t driverId, const uint8_t protocolId)
+{ (void)server; (void)deviceId; (void)driverId; (void)protocolId; abort(); }
+
 static int
 __TestShutdownReply(struct gracht_message* message, oserr_t result)
 {

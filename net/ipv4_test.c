@@ -814,6 +814,7 @@ TestIpv4Drops(void)
 {
     Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
     NetIpv4Stats_t stats;
+    NetIcmpStats_t icmp;
     uint8_t        frame[MAX_FRAME];
     uint8_t        message[MAX_FRAME];
     uint8_t        group[4] = { 224, 0, 0, 1 };
@@ -873,18 +874,25 @@ TestIpv4Drops(void)
     length = MakeIpv4(frame, (uint8_t[4]) { 0 }, g_ourAddress, 1, 0, message, messageLength);
     Offer(fixture, frame, length);
 
-    // For another host, and for everyone.
+    // For another host, and for a multicast group nobody joined.
     length = MakeIpv4(frame, g_peerAddress, g_otherAddress, 1, 0, message, messageLength);
     Offer(fixture, frame, length);
-    length = MakeIpv4(frame, g_peerAddress, (uint8_t[4]) { 255, 255, 255, 255 }, 1, 0, message, messageLength);
+    length = MakeIpv4(frame, g_peerAddress, group, 1, 0, message, messageLength);
     Offer(fixture, frame, length);
 
-    // UDP has no handler yet.
-    length = MakeIpv4(frame, g_peerAddress, g_ourAddress, 17, 0, message, messageLength);
+    // For everyone on the link: IPv4 hands it to ICMP, which answers no echo
+    // request to a broadcast (RFC 1122 section 3.2.2.6).
+    length = MakeIpv4(frame, g_peerAddress, (uint8_t[4]) { 255, 255, 255, 255 }, 1, 0, message, messageLength);
+    Offer(fixture, frame, length);
+    NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
+    CHECK(icmp.EchoRequests == 1 && icmp.EchoToBroadcast == 1 && icmp.RepliesAccepted == 0);
+
+    // TCP has no handler yet.
+    length = MakeIpv4(frame, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_TCP, 0, message, messageLength);
     Offer(fixture, frame, length);
 
     NetIpv4GetStats(fixture->Modules.Ipv4, &stats);
-    CHECK(stats.Received == 14 && stats.Delivered == 0);
+    CHECK(stats.Received == 15 && stats.Delivered == 1);
     CHECK(stats.Dropped[NET_IPV4_DROP_TRUNCATED] == 2);
     CHECK(stats.Dropped[NET_IPV4_DROP_VERSION] == 1);
     CHECK(stats.Dropped[NET_IPV4_DROP_LENGTH] == 2);
@@ -1172,7 +1180,7 @@ TestIcmpIsIdleWithoutPendingReplies(void)
     uint8_t               frame[MAX_FRAME];
     uint8_t               message[MAX_FRAME];
     uint32_t              length;
-    const NetIcmpConfig_t config = { .HopLimit = 64, .Account = 1 };
+    const NetIcmpConfig_t config = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
 
     CreateStack(fixture);
     NetCoreGetServices(fixture->Core, &services);
@@ -1223,6 +1231,506 @@ TestIcmpIsIdleWithoutPendingReplies(void)
     free(fixture);
 }
 
+static NetIcmpStats_t
+IcmpStatsOf(NetIcmp_t* icmp)
+{
+    NetIcmpStats_t stats;
+
+    NetIcmpGetStats(icmp, &stats);
+    return stats;
+}
+
+// The directed broadcast 10.0.0.255 of 10.0.0.1/24 reaches IPv4, which
+// marks it as a broadcast, and ICMP answers no echo request to it. The
+// broadcast of another subnet is not for this host, and neither is
+// 10.0.0.255 once the address is a /31, which has no broadcast.
+static void
+TestDirectedBroadcastReceive(void)
+{
+    Fixture_t*            fixture = calloc(1, sizeof(Fixture_t));
+    NetIpv4Stats_t        ipv4;
+    NetIcmpStats_t        icmp;
+    NetAddress_t          ours = { .Family = NET_FAMILY_IPV4, .Bytes = { 10, 0, 0, 1 } };
+    NetAddressEntry_t     entry;
+    NetInterfaceAddress_t narrow;
+    NetAddressRef_t       ref;
+    uint8_t               frame[MAX_FRAME];
+    uint8_t               message[MAX_FRAME];
+    uint32_t              messageLength = MakeEchoMessage(message, 1, 32);
+    uint32_t              length;
+
+    Start(fixture);
+    LearnPeer(fixture);
+    length = MakeIpv4(frame, g_peerAddress, (uint8_t[4]) { 10, 0, 0, 255 }, 1, 0, message, messageLength);
+    Offer(fixture, frame, length);
+    length = MakeIpv4(frame, g_peerAddress, (uint8_t[4]) { 10, 0, 1, 255 }, 1, 0, message, messageLength);
+    Offer(fixture, frame, length);
+    NetIpv4GetStats(fixture->Modules.Ipv4, &ipv4);
+    NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
+    CHECK(ipv4.Delivered == 1 && ipv4.Dropped[NET_IPV4_DROP_NOT_LOCAL] == 1);
+    CHECK(icmp.EchoRequests == 1 && icmp.EchoToBroadcast == 1 && icmp.RepliesAccepted == 0);
+    CHECK(fixture->SentCount == 0);
+
+    // The same address as a /31.
+    CHECK_OK(NetAddressTableFindLocal(NetCoreGetAddresses(fixture->Core), &ours, &entry));
+    narrow = entry.Value;
+    narrow.PrefixLength = 31;
+    CHECK_OK(NetAddressTableRemove(NetCoreGetAddresses(fixture->Core), &entry.Self));
+    CHECK_OK(NetAddressTableAdd(NetCoreGetAddresses(fixture->Core), &narrow, &ref));
+    length = MakeIpv4(frame, g_peerAddress, (uint8_t[4]) { 10, 0, 0, 255 }, 1, 0, message, messageLength);
+    Offer(fixture, frame, length);
+    NetIpv4GetStats(fixture->Modules.Ipv4, &ipv4);
+    CHECK(ipv4.Delivered == 1 && ipv4.Dropped[NET_IPV4_DROP_NOT_LOCAL] == 2);
+    CHECK(BuffersInFlight(fixture) == 0);
+    Stop(fixture);
+    free(fixture);
+}
+
+/**
+ * Destination unreachable. The tests call NetIcmpSendUnreachable the way a
+ * transport does, with datagrams of their own, since IPv4 hands a transport
+ * no fragment, no datagram from a bad source and no broadcast to a subnet.
+ */
+
+// Sends destination unreachable for a datagram from source to destination,
+// built with MakeIpv4. fragment is written into the fragment field. The
+// datagram stays with the caller, so it is released here afterwards.
+static oserr_t
+SendUnreachable(Fixture_t* fixture, NetIcmp_t* icmp, const uint8_t* source, const uint8_t* destination,
+                uint8_t protocol, uint32_t optionBytes, const uint8_t* payload, uint32_t payloadLength,
+                uint16_t fragment, uint8_t code)
+{
+    NetPacketContext_t* packets = NetCoreGetPackets(fixture->Core);
+    NetIpv4Header_t     header;
+    NetPacketRef_t      packet;
+    uint8_t             frame[MAX_FRAME];
+    uint32_t            headerSize = 20 + optionBytes;
+    uint32_t            length;
+    oserr_t             oserr;
+
+    length = MakeIpv4(frame, source, destination, protocol, optionBytes, payload, payloadLength);
+    frame[14 + 6] = (uint8_t)(fragment >> 8);
+    frame[14 + 7] = (uint8_t)(fragment & 0xFF);
+    packet = MakePacket(packets, frame, length);
+    CHECK_OK(NetPacketSetLayer(packets, &packet, NET_PACKET_LAYER_NETWORK, 14, headerSize + payloadLength));
+
+    memset(&header, 0, sizeof(header));
+    NetAddressFromIpv4(source, &header.Source);
+    NetAddressFromIpv4(destination, &header.Destination);
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(fixture->Core), DEVICE, PORT, &header.Interface));
+    header.Protocol = protocol;
+    header.HopLimit = 50;
+    header.PayloadOffset = 14 + headerSize;
+    header.PayloadLength = payloadLength;
+
+    oserr = NetIcmpSendUnreachable(icmp, fixture->Now, &packet, &header, code);
+    CHECK(NetPacketRefIsValid(&packet));
+    CHECK_OK(NetPacketRelease(packets, &packet));
+    return oserr;
+}
+
+// SendUnreachable for a UDP datagram without options, with code 3.
+static oserr_t
+UnreachableForUdp(Fixture_t* fixture, NetIcmp_t* icmp, const uint8_t* source, const uint8_t* destination,
+                  const uint8_t* payload, uint32_t payloadLength, uint16_t fragment)
+{
+    return SendUnreachable(fixture, icmp, source, destination, NET_IP_PROTOCOL_UDP, 0, payload, payloadLength,
+                           fragment, NET_ICMP_UNREACHABLE_PORT);
+}
+
+// SendUnreachable for an ICMP message from the peer, with code 3.
+static oserr_t
+UnreachableForIcmp(Fixture_t* fixture, NetIcmp_t* icmp, const uint8_t* destination, const uint8_t* message,
+                   uint32_t length)
+{
+    return SendUnreachable(fixture, icmp, g_peerAddress, destination, NET_IP_PROTOCOL_ICMP, 0, message, length, 0,
+                           NET_ICMP_UNREACHABLE_PORT);
+}
+
+// Reports the end of the frames that were sent, and forgets them.
+static void
+Settle(Fixture_t* fixture)
+{
+    FinishTransmits(fixture);
+    fixture->SentCount = 0;
+    fixture->Finished = 0;
+}
+
+static void
+AddOurAddress(Fixture_t* fixture, const uint8_t* bytes)
+{
+    NetInterfaceAddress_t address = {
+        .Address = { .Family = NET_FAMILY_IPV4 }, .PrefixLength = 24,
+        .State = NET_ADDRESS_PREFERRED, .PreferredUntil = NET_TIME_NONE, .ValidUntil = NET_TIME_NONE
+    };
+    NetAddressRef_t ref;
+
+    memcpy(address.Address.Bytes, bytes, 4);
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(fixture->Core), DEVICE, PORT, &address.Interface));
+    CHECK_OK(NetAddressTableAdd(NetCoreGetAddresses(fixture->Core), &address, &ref));
+}
+
+// Checks that a sent frame is destination unreachable with a code, from one
+// of our addresses to the peer, that quotes quoteLength bytes of a datagram
+// frame from its IPv4 header on.
+static void
+CheckUnreachable(const SentFrame_t* sent, const uint8_t* source, uint8_t code, const uint8_t* datagram,
+                 uint32_t quoteLength)
+{
+    const uint8_t* ip = &sent->Bytes[14];
+    const uint8_t* message = &ip[20];
+
+    CHECK(sent->Length == 14 + 20 + 8 + quoteLength);
+    CHECK(memcmp(&sent->Bytes[0], g_peerLink, 6) == 0 && memcmp(&sent->Bytes[6], g_ourLink, 6) == 0);
+    CHECK(ip[9] == NET_IP_PROTOCOL_ICMP && ip[8] == 64 && (uint32_t)((ip[2] << 8) | ip[3]) == 20 + 8 + quoteLength);
+    CHECK(memcmp(&ip[12], source, 4) == 0 && memcmp(&ip[16], g_peerAddress, 4) == 0);
+    CHECK(message[0] == 3 && message[1] == code && Checksum(message, 8 + quoteLength) == 0);
+    CHECK(message[4] == 0 && message[5] == 0 && message[6] == 0 && message[7] == 0);
+    CHECK(memcmp(&message[8], &datagram[14], quoteLength) == 0);
+}
+
+// The message quotes the IPv4 header with its options and the first eight
+// bytes of the payload, or fewer when the payload is shorter.
+static void
+TestUnreachableMessage(void)
+{
+    Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
+    NetIcmp_t*     icmp;
+    NetIcmpStats_t stats;
+    uint8_t        datagram[MAX_FRAME];
+    uint8_t        payload[20];
+    uint32_t       i;
+
+    for (i = 0; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)(0x40 + i);
+    }
+    Start(fixture);
+    LearnPeer(fixture);
+    icmp = fixture->Modules.Icmp;
+
+    CHECK_OK(SendUnreachable(fixture, icmp, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 4, payload, 20, 0, 3));
+    MakeIpv4(datagram, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 4, payload, 20);
+    CHECK(fixture->SentCount == 1);
+    CheckUnreachable(&fixture->Sent[0], g_ourAddress, 3, datagram, 24 + 8);
+    Settle(fixture);
+
+    CHECK_OK(SendUnreachable(fixture, icmp, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0, payload, 3, 0, 2));
+    MakeIpv4(datagram, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0, payload, 3);
+    CheckUnreachable(&fixture->Sent[0], g_ourAddress, 2, datagram, 20 + 3);
+    Settle(fixture);
+
+    CHECK_OK(SendUnreachable(fixture, icmp, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0, payload, 8, 0, 15));
+    MakeIpv4(datagram, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0, payload, 8);
+    CheckUnreachable(&fixture->Sent[0], g_ourAddress, 15, datagram, 20 + 8);
+    Settle(fixture);
+
+    // A link header of 18 bytes, as with a VLAN tag. The quote starts where
+    // IPv4 recorded the start of the datagram.
+    {
+        NetPacketContext_t* packets = NetCoreGetPackets(fixture->Core);
+        NetIpv4Header_t     header;
+        NetPacketRef_t      packet;
+        uint8_t             tagged[MAX_FRAME];
+        uint32_t            length;
+
+        length = MakeIpv4(datagram, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0, payload, 12);
+        memcpy(tagged, datagram, 14);
+        memset(&tagged[14], 0xEE, 4);
+        memcpy(&tagged[18], &datagram[14], length - 14);
+        packet = MakePacket(packets, tagged, length + 4);
+        CHECK_OK(NetPacketSetLayer(packets, &packet, NET_PACKET_LAYER_NETWORK, 18, 20 + 12));
+        memset(&header, 0, sizeof(header));
+        NetAddressFromIpv4(g_peerAddress, &header.Source);
+        NetAddressFromIpv4(g_ourAddress, &header.Destination);
+        CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(fixture->Core), DEVICE, PORT, &header.Interface));
+        header.Protocol = NET_IP_PROTOCOL_UDP;
+        header.PayloadOffset = 18 + 20;
+        header.PayloadLength = 12;
+        CHECK_OK(NetIcmpSendUnreachable(icmp, fixture->Now, &packet, &header, 3));
+        CHECK_OK(NetPacketRelease(packets, &packet));
+        CheckUnreachable(&fixture->Sent[0], g_ourAddress, 3, datagram, 20 + 8);
+        Settle(fixture);
+    }
+
+    stats = IcmpStatsOf(icmp);
+    CHECK(stats.ErrorsAccepted == 4 && stats.ErrorsSent == 4 && stats.ErrorsFailed == 0);
+    CHECK(stats.RepliesAccepted == 0 && stats.RepliesSent == 0);
+    Stop(fixture);
+    free(fixture);
+}
+
+// An error that waits for the link address of its destination when the stack
+// shuts down ends as failed.
+static void
+TestUnreachableFails(void)
+{
+    Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
+    NetIcmpStats_t stats;
+    uint8_t        payload[8] = { 0 };
+
+    Start(fixture);
+    CHECK_OK(UnreachableForUdp(fixture, fixture->Modules.Icmp, g_otherAddress, g_ourAddress, payload, 8, 0));
+    FinishTransmits(fixture);
+    CHECK_OK(NetCoreShutdown(fixture->Core));
+    stats = IcmpStatsOf(fixture->Modules.Icmp);
+    CHECK(stats.ErrorsAccepted == 1 && stats.ErrorsFailed == 1 && stats.ErrorsSent == 0);
+    CHECK(stats.RepliesFailed == 0);
+    CHECK_OK(NetCoreDestroy(fixture->Core));
+    free(fixture);
+}
+
+// The error leaves from the address the datagram was sent to, when that is
+// an address of the interface.
+static void
+TestUnreachableSource(void)
+{
+    Fixture_t* fixture = calloc(1, sizeof(Fixture_t));
+    uint8_t    datagram[MAX_FRAME];
+    uint8_t    payload[8] = { 0 };
+    uint8_t    second[4] = { 10, 0, 0, 5 };
+
+    Start(fixture);
+    AddOurAddress(fixture, second);
+    LearnPeer(fixture);
+
+    CHECK_OK(UnreachableForUdp(fixture, fixture->Modules.Icmp, g_peerAddress, second, payload, 8, 0));
+    MakeIpv4(datagram, g_peerAddress, second, NET_IP_PROTOCOL_UDP, 0, payload, 8);
+    CheckUnreachable(&fixture->Sent[0], second, 3, datagram, 28);
+    Settle(fixture);
+
+    // An address of nobody here cannot be the source, so the output engine
+    // picks one.
+    CHECK_OK(UnreachableForUdp(fixture, fixture->Modules.Icmp, g_peerAddress, g_otherAddress, payload, 8, 0));
+    MakeIpv4(datagram, g_peerAddress, g_otherAddress, NET_IP_PROTOCOL_UDP, 0, payload, 8);
+    CheckUnreachable(&fixture->Sent[0], g_ourAddress, 3, datagram, 28);
+    Stop(fixture);
+    free(fixture);
+}
+
+static void
+TestUnreachableChecks(void)
+{
+    Fixture_t*          fixture = calloc(1, sizeof(Fixture_t));
+    NetPacketContext_t* packets;
+    NetIcmp_t*          icmp;
+    NetIcmpStats_t      stats;
+    NetIpv4Header_t     header;
+    NetPacketRef_t      packet;
+    uint8_t             frame[MAX_FRAME];
+    uint8_t             payload[8] = { 0 };
+    uint32_t            length;
+    uint32_t            i;
+
+    Start(fixture);
+    LearnPeer(fixture);
+    icmp = fixture->Modules.Icmp;
+    packets = NetCoreGetPackets(fixture->Core);
+
+    CHECK_STATUS(OS_EINVALPARAMS, SendUnreachable(fixture, icmp, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0,
+                                                  payload, 8, 0, NET_ICMP_UNREACHABLE_MAX_CODE + 1));
+    length = MakeIpv4(frame, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_UDP, 0, payload, 8);
+    packet = MakePacket(packets, frame, length);
+    memset(&header, 0, sizeof(header));
+    NetAddressFromIpv4(g_peerAddress, &header.Source);
+    NetAddressFromIpv4(g_ourAddress, &header.Destination);
+    header.Protocol = NET_IP_PROTOCOL_UDP;
+    header.PayloadOffset = 34;
+    header.PayloadLength = 8;
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpSendUnreachable(NULL, fixture->Now, &packet, &header, 3));
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpSendUnreachable(icmp, fixture->Now, NULL, &header, 3));
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpSendUnreachable(icmp, fixture->Now, &packet, NULL, 3));
+    // A datagram whose IPv4 range was never recorded.
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpSendUnreachable(icmp, fixture->Now, &packet, &header, 3));
+    CHECK_OK(NetPacketRelease(packets, &packet));
+
+    stats = IcmpStatsOf(icmp);
+    CHECK(stats.ErrorsAccepted == 0 && stats.ErrorsRefused == 0 && fixture->SentCount == 0);
+    for (i = 0; i < NET_ICMP_SUPPRESS_COUNT; i++) {
+        CHECK(stats.ErrorsSuppressed[i] == 0);
+    }
+    Stop(fixture);
+    free(fixture);
+}
+
+// No error answers an ICMP error, a broadcast or multicast datagram, a
+// fragment other than the first, or a source that is not one host. Each is
+// counted for its first reason.
+static void
+TestUnreachableRules(void)
+{
+    Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
+    NetIcmp_t*     icmp;
+    NetIcmpStats_t stats;
+    uint8_t        message[8] = { 0 };
+    uint8_t        errorTypes[] = { 3, 4, 5, 11, 12 };
+    uint8_t        broadcast[4] = { 255, 255, 255, 255 };
+    uint8_t        group[4] = { 224, 0, 0, 1 };
+    uint32_t       i;
+
+    Start(fixture);
+    LearnPeer(fixture);
+    icmp = fixture->Modules.Icmp;
+
+    for (i = 0; i < sizeof(errorTypes); i++) {
+        message[0] = errorTypes[i];
+        CHECK_STATUS(OS_ECANCELLED, UnreachableForIcmp(fixture, icmp, g_ourAddress, message, 8));
+    }
+    // An ICMP message without a type byte, and an error to a broadcast
+    // address, which is counted as an answer to an error only.
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForIcmp(fixture, icmp, g_ourAddress, message, 0));
+    message[0] = 3;
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForIcmp(fixture, icmp, broadcast, message, 8));
+
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, g_peerAddress, broadcast, message, 8, 0));
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, g_peerAddress, group, message, 8, 0));
+
+    // Fragments other than the first, with the lowest and the highest bit of
+    // the offset.
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, g_peerAddress, g_ourAddress, message, 8, 0x0001));
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, g_peerAddress, g_ourAddress, message, 8, 0x1000));
+
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, (uint8_t[4]) { 0 }, g_ourAddress, message, 8, 0));
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, broadcast, g_ourAddress, message, 8, 0));
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, group, g_ourAddress, message, 8, 0));
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, (uint8_t[4]) { 127, 0, 0, 1 }, g_ourAddress, message,
+                                                  8, 0));
+
+    stats = IcmpStatsOf(icmp);
+    CHECK(stats.ErrorsSuppressed[NET_ICMP_SUPPRESS_ICMP_ERROR] == 7);
+    CHECK(stats.ErrorsSuppressed[NET_ICMP_SUPPRESS_DESTINATION] == 2);
+    CHECK(stats.ErrorsSuppressed[NET_ICMP_SUPPRESS_FRAGMENT] == 2);
+    CHECK(stats.ErrorsSuppressed[NET_ICMP_SUPPRESS_SOURCE] == 4);
+    CHECK(stats.ErrorsSuppressed[NET_ICMP_SUPPRESS_RATE] == 0);
+    CHECK(stats.ErrorsAccepted == 0 && fixture->SentCount == 0);
+
+    // These are answered: ICMP queries, a first fragment with more to come, a
+    // datagram that must not be fragmented, and a datagram of another
+    // protocol whose first byte looks like an ICMP error.
+    message[0] = 8;
+    CHECK_OK(UnreachableForIcmp(fixture, icmp, g_ourAddress, message, 8));
+    Settle(fixture);
+    message[0] = 0;
+    CHECK_OK(UnreachableForIcmp(fixture, icmp, g_ourAddress, message, 8));
+    Settle(fixture);
+    CHECK_OK(UnreachableForUdp(fixture, icmp, g_peerAddress, g_ourAddress, message, 8, 0x2000));
+    Settle(fixture);
+    CHECK_OK(UnreachableForUdp(fixture, icmp, g_peerAddress, g_ourAddress, message, 8, 0x4000));
+    Settle(fixture);
+    message[0] = 3;
+    CHECK_OK(UnreachableForUdp(fixture, icmp, g_peerAddress, g_ourAddress, message, 8, 0));
+    Settle(fixture);
+    CHECK(IcmpStatsOf(icmp).ErrorsSent == 5);
+    Stop(fixture);
+    free(fixture);
+}
+
+// Makes a stack with ARP, IPv4 and an ICMP module with its own settings, and
+// one adapter with the peer learned.
+static NetIcmp_t*
+StartWithIcmp(Fixture_t* fixture, const NetIcmpConfig_t* config)
+{
+    NetModuleServices_t services;
+    NetIcmp_t*          icmp = NULL;
+
+    CreateStack(fixture);
+    NetCoreGetServices(fixture->Core, &services);
+    CHECK_OK(NetArpAdd(&services, &g_arpConfig, &fixture->Modules.Arp));
+    CHECK_OK(NetIpv4Add(&services, &fixture->Modules.Ipv4));
+    CHECK_OK(NetIcmpAdd(&services, fixture->Modules.Ipv4, config, &icmp));
+    fixture->Modules.Icmp = icmp;
+    AttachAdapter(fixture);
+    LearnPeer(fixture);
+    return icmp;
+}
+
+// Two errors per second with a burst of two. A token comes back every half
+// second, and datagrams that a rule keeps back take none.
+static void
+TestUnreachableRateLimit(void)
+{
+    Fixture_t*            fixture = calloc(1, sizeof(Fixture_t));
+    const NetIcmpConfig_t config = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 2, .ErrorBurst = 2 };
+    uint8_t               broadcast[4] = { 255, 255, 255, 255 };
+    uint8_t               payload[8] = { 0 };
+    NetIcmp_t*            icmp = StartWithIcmp(fixture, &config);
+    uint64_t              start = fixture->Now;
+
+#define SEND_ERROR() UnreachableForUdp(fixture, icmp, g_peerAddress, g_ourAddress, payload, 8, 0)
+
+    CHECK_OK(SEND_ERROR());
+    Settle(fixture);
+    CHECK_OK(SEND_ERROR());
+    Settle(fixture);
+    CHECK_STATUS(OS_ECANCELLED, SEND_ERROR());
+
+    fixture->Now = start + SECOND / 2 - 1;
+    CHECK_STATUS(OS_ECANCELLED, SEND_ERROR());
+    fixture->Now = start + SECOND / 2;
+    CHECK_OK(SEND_ERROR());
+    Settle(fixture);
+
+    fixture->Now = start + SECOND;
+    CHECK_STATUS(OS_ECANCELLED, UnreachableForUdp(fixture, icmp, g_peerAddress, broadcast, payload, 8, 0));
+    CHECK_OK(SEND_ERROR());
+    Settle(fixture);
+    CHECK_STATUS(OS_ECANCELLED, SEND_ERROR());
+
+    // A long pause fills the bucket up to its burst and no further.
+    fixture->Now = start + 10 * SECOND;
+    CHECK_OK(SEND_ERROR());
+    Settle(fixture);
+    CHECK_OK(SEND_ERROR());
+    Settle(fixture);
+    CHECK_STATUS(OS_ECANCELLED, SEND_ERROR());
+
+#undef SEND_ERROR
+
+    CHECK(IcmpStatsOf(icmp).ErrorsSuppressed[NET_ICMP_SUPPRESS_RATE] == 4);
+    CHECK(IcmpStatsOf(icmp).ErrorsSuppressed[NET_ICMP_SUPPRESS_DESTINATION] == 1);
+    CHECK(IcmpStatsOf(icmp).ErrorsSent == 6);
+    Stop(fixture);
+    free(fixture);
+}
+
+// The rate limit must lie within its range. The module is never handed to
+// the stack here, so an accepted one is freed by the test.
+static void
+TestIcmpConfigChecks(void)
+{
+    Fixture_t*          fixture = calloc(1, sizeof(Fixture_t));
+    NetModuleServices_t services;
+    NetModuleServices_t capturing;
+    CapturedModule_t    captured;
+    NetIcmpConfig_t     config = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
+    NetIcmp_t*          icmp = NULL;
+
+    CreateStack(fixture);
+    NetCoreGetServices(fixture->Core, &services);
+    CHECK_OK(NetIpv4Add(&services, &fixture->Modules.Ipv4));
+    CapturingServices(fixture, &captured, &capturing);
+
+    config.HopLimit = 0;
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpAdd(&capturing, fixture->Modules.Ipv4, &config, &icmp));
+    config.HopLimit = 64;
+    config.ErrorsPerSecond = 0;
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpAdd(&capturing, fixture->Modules.Ipv4, &config, &icmp));
+    config.ErrorsPerSecond = 1000000001;
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpAdd(&capturing, fixture->Modules.Ipv4, &config, &icmp));
+    config.ErrorsPerSecond = 1;
+    config.ErrorBurst = 0;
+    CHECK_STATUS(OS_EINVALPARAMS, NetIcmpAdd(&capturing, fixture->Modules.Ipv4, &config, &icmp));
+    CHECK(captured.Count == 0 && icmp == NULL);
+
+    config.ErrorsPerSecond = 1000000000;
+    config.ErrorBurst = 1;
+    CHECK_OK(NetIcmpAdd(&capturing, fixture->Modules.Ipv4, &config, &icmp));
+    CHECK(captured.Count == 1);
+    captured.Module.Destroy(captured.Module.Context);
+    CHECK_OK(NetCoreShutdown(fixture->Core));
+    CHECK_OK(NetCoreDestroy(fixture->Core));
+    free(fixture);
+}
+
 int
 main(void)
 {
@@ -1237,11 +1745,19 @@ main(void)
     TestEchoToSilentNeighbor();
     TestEchoFloodIsLimited();
     TestIpv4Drops();
+    TestDirectedBroadcastReceive();
     TestIcmpChecks();
     TestInterfaceDown();
     TestIpv4CountsInternalErrors();
     TestArpCountsFramesAfterQuiesce();
     TestIcmpIsIdleWithoutPendingReplies();
+    TestUnreachableMessage();
+    TestUnreachableSource();
+    TestUnreachableFails();
+    TestUnreachableChecks();
+    TestUnreachableRules();
+    TestUnreachableRateLimit();
+    TestIcmpConfigChecks();
     printf("ipv4_test: ok\n");
     return 0;
 }

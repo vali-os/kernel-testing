@@ -242,7 +242,7 @@ run(link, '/entry:kentry', '/subsystem:native', '/nodefaultlib', '/base:0x480000
     '/out:' + str(a.build / 'kernel.mos'), a.build / 'entry.obj', a.build / 'entry-asm.obj')
 run(a.build / 'lzss/lzss', 'c', a.build / 'kernel.mos', diagnostics_esp / 'EFI/VALI/kernel.mos')
 # The texts that must appear, in this order.
-diagnostics_markers = ['page 1: firmware', 'check 1 of 8, memory map', 'checks 2 to 8 skipped',
+diagnostics_markers = ['page 1: firmware', 'check 1 of 7, memory map', 'checks 2 to 7 skipped',
                        'Nothing was read.', 'End of diagnostics.', 'ARM64 HANDOFF PASS']
 log = a.build / 'qemu-diagnostics.log'
 with log.open('wb') as output:
@@ -273,7 +273,7 @@ with log.open('wb') as output:
             position = text.find(marker, position)
             if position < 0:
                 raise RuntimeError(f'Diagnostics boot: "{marker}" missing or out of order; inspect {log}')
-        if 'check 2 of 8' in text or 'Press Enter' in text:
+        if 'check 2 of 7' in text or 'Press Enter' in text:
             raise RuntimeError(f'Diagnostics boot ran a Zenbook device check on QEMU; inspect {log}')
         print(f'diagnostics: PASS ({log})', flush=True)
     finally:

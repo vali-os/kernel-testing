@@ -93,8 +93,7 @@ bool NetAdapterTransportPoll(struct AdapterEntry* entry, uint64_t now)
     return false;
 }
 
-gracht_protocol_t ctt_netadapter_client_protocol;
-int NetAdapterClientCreate(int set, gracht_protocol_t* protocol, gracht_client_t** out)
+int NetAdapterClientCreate(int set, struct AdapterEntry* entry, gracht_client_t** out)
 {
     *out = (gracht_client_t*)(uintptr_t)1;
     return 0;

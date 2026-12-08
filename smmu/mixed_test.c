@@ -29,6 +29,8 @@
 #include "../../kernel/memory/dma/private.h"
 #include "mixed_support.inc"
 #include "../../kernel/memory/dma/iommu-faults.h"
+#include "../../kernel/memory/dma/iommu-start.h"
+#include "../../kernel/memory/dma/iommu/boot-units.h"
 #include <dma/iommu.h>
 #include <setjmp.h>
 #include <sys/wait.h>
@@ -1006,19 +1008,20 @@ __TestMixedManagerLoss(
 }
 
 // The fault worker cases (slice 4B.4). The production worker reaches the
-// units through ArchIommuPollUnit. The test version below maps index 0 to
-// the SMMUv3 unit and index 1 to the MMU-500 unit of the fixture and polls
-// them through their native entries, so those records come from the real
-// backends. Every other index has no started unit. A case can queue
-// prepared answers for an index. They are returned before the real backend
-// is asked, for the cases that the register models cannot produce: many
-// full buffers in a row, records written together with a failure, a fault
-// kind that DMAManagerReportFault refuses, and statuses the worker does not
-// expect.
+// units through the real shared boot unit list (DMAIOMMUBootUnitsPoll).
+// __AddWorkerUnits adds the SMMUv3 unit of the fixture as index 0 and the
+// MMU-500 unit as index 1 and starts both, so the list polls them through
+// their native entries and those records come from the real backends. Every
+// other index has no unit. The runner wraps DMAIOMMUBootUnitsPoll, so the
+// test sees every poll the worker makes. A case can queue prepared answers
+// for an index. The wrap returns them before the list is asked, for the
+// cases that the register models cannot produce: many full buffers in a row,
+// records written together with a failure, a fault kind that
+// DMAManagerReportFault refuses, and statuses the worker does not expect.
 #define __WORKER_ANSWERS 8U
 #define __WORKER_LINES   16U
 
-// One prepared answer of the test ArchIommuPollUnit.
+// One prepared answer of the poll wrap.
 typedef struct __WorkerAnswer {
     oserr_t         Status;
     uint32_t        Count;
@@ -1030,8 +1033,10 @@ static __WorkerAnswer_t g_workerAnswers[DMA_IOMMU_MAX_UNITS][__WORKER_ANSWERS];
 static unsigned int     g_workerAnswerCount[DMA_IOMMU_MAX_UNITS];
 static unsigned int     g_workerAnswerNext[DMA_IOMMU_MAX_UNITS];
 
+oserr_t __real_DMAIOMMUBootUnitsPoll(uint32_t, struct DMAIOMMUUnit**, struct DMAIOMMUFault*, uint32_t, uint32_t*);
+
 oserr_t
-ArchIommuPollUnit(
+__wrap_DMAIOMMUBootUnitsPoll(
     _In_  uint32_t              index,
     _Out_ struct DMAIOMMUUnit** unitOut,
     _Out_ struct DMAIOMMUFault* faults,
@@ -1059,13 +1064,50 @@ ArchIommuPollUnit(
         return answer->Status;
     }
 
-    if (index >= __MixedBackendCount || g_mixedUnits[index] == NULL) {
+    return __real_DMAIOMMUBootUnitsPoll(index, unitOut, faults, capacity, countOut);
+}
+
+// The boot unit list calls of the two fixture units. The unit of the list is
+// a pointer into g_workerBackends, which names the backend. A case that has
+// not prepared a fixture has no backend unit, and its poll finds no unit.
+static unsigned int g_workerBackends[__MixedBackendCount] = { __MixedV3, __Mixed500 };
+
+static oserr_t
+__StartWorkerUnit(
+    _In_ void* unit)
+{
+    assert(unit == &g_workerBackends[__MixedV3] || unit == &g_workerBackends[__Mixed500]);
+    return OS_EOK;
+}
+
+static oserr_t
+__PollWorkerUnit(
+    _In_  void*                 unit,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut)
+{
+    unsigned int backend = *(unsigned int*)unit;
+
+    if (g_mixedUnits[backend] == NULL) {
         *countOut = 0;
         return OS_ENOENT;
     }
-    *unitOut = g_mixedUnits[index];
-    return __PollMixedUnit(index, faults, capacity, countOut);
+    return __PollMixedUnit(backend, faults, capacity, countOut);
 }
+
+static struct DMAIOMMUUnit*
+__GetWorkerBackend(
+    _In_ void* unit)
+{
+    return g_mixedUnits[*(unsigned int*)unit];
+}
+
+static const DMAIOMMUBootUnitOps_t g_workerOps = {
+    .Start      = __StartWorkerUnit,
+    .Poll       = __PollWorkerUnit,
+    .GetBackend = __GetWorkerBackend
+};
 
 // Queues one prepared answer for index with count records of kind for
 // hardwareID.
@@ -1597,10 +1639,12 @@ __TestWorkerUnexpectedStatus(
 
 // ThreadCreate, SchedulerSleep and the wall clock for the worker thread. The
 // fake thread is not run at once. The case runs the captured entry, and the
-// fourth sleep jumps back out of its endless loop.
+// fourth sleep jumps back out of its endless loop. The iommu-start thread of
+// the boot unit list is captured apart, see __AddWorkerUnits.
 static unsigned int  g_threadCalls;
 static oserr_t       g_threadResult;
 static void          (*g_threadEntry)(void*);
+static void          (*g_startThreadEntry)(void*);
 static unsigned int  g_sleepCalls;
 static const oserr_t g_sleepResults[3] = { OS_EINTERRUPTED, OS_EOK, OS_EINVALPARAMS };
 static jmp_buf       g_sleepExit;
@@ -1616,10 +1660,16 @@ ThreadCreate(
     _In_  size_t       userMaxStackSize,
     _Out_ uuid_t*      handle)
 {
-    assert(strcmp(name, "iommu-faults") == 0);
     assert(entry != NULL && arguments == NULL && handle != NULL);
     assert(flags == THREADING_KERNELMODE && memorySpaceHandle == UUID_INVALID);
     assert(kernelMaxStackSize == 0 && userMaxStackSize == 0);
+    if (strcmp(name, "iommu-start") == 0) {
+        assert(g_startThreadEntry == NULL);
+        g_startThreadEntry = entry;
+        *handle = 41;
+        return OS_EOK;
+    }
+    assert(strcmp(name, "iommu-faults") == 0);
     g_threadCalls++;
     if (g_threadResult != OS_EOK) {
         return g_threadResult;
@@ -1680,6 +1730,44 @@ __TestWorkerThread(
     assert(__CountWorkerErrors() == 3);
 }
 
+// The shared start state of the boot unit list. Unit start is never waited
+// for in this test, so both calls only have to succeed.
+oserr_t
+DMAIOMMUStartBegin(void)
+{
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUStartFinish(void)
+{
+    return OS_EOK;
+}
+
+// Adds the two fixture units to the boot unit list and starts them, once for
+// the whole process. The start thread ends by starting the fault worker. Its
+// thread is refused here, so every worker case begins with no worker, as
+// __TestWorkerThread needs.
+static void
+__AddWorkerUnits(void)
+{
+    uint32_t index;
+
+    for (unsigned int backend = 0; backend < __MixedBackendCount; backend++) {
+        assert(DMAIOMMUBootUnitsAdd(&g_workerOps, &g_workerBackends[backend], &index) == OS_EOK);
+        assert(index == backend);
+    }
+    DMAIOMMUBootUnitsStart();
+    assert(g_startThreadEntry != NULL);
+    g_threadResult = OS_EOOM;
+    g_startThreadEntry(NULL);
+    assert(g_threadCalls == 1);
+    assert(__CountErrors("__StartUnits: starting the IOMMU fault worker failed") == 1);
+    g_threadCalls = 0;
+    g_threadResult = OS_EOK;
+    g_threadEntry = NULL;
+}
+
 typedef void (*__WorkerCase_t)(MSContextSecurity_t*, MSContextSecurity_t*, unsigned int);
 
 // Each worker case runs in its own child. The worker keeps its unit states
@@ -1716,6 +1804,7 @@ __TestFaultWorker(
 {
     unsigned int backend;
 
+    __AddWorkerUnits();
     for (backend = 0; backend < __MixedBackendCount; backend++) {
         if (!__RunWorkerCase(100 + backend, __TestWorkerDeviceFault, service, driver, backend) ||
             !__RunWorkerCase(102 + backend, __TestWorkerUnitFailure, service, driver, backend)) {

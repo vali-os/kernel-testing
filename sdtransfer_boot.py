@@ -442,7 +442,7 @@ def main():
         'pool_short_waits': [line for line in driver_lines if POOL_SHORT.search(line)],
         'dma_problems': [line for line in text.splitlines() if DMA_PROBLEM.search(line)],
         'bounce_notices': [line for line in text.splitlines() if BOUNCE_NOTICE.search(line)],
-        'data_mounted': 'storage_ready_invocation(path=/data)' in text,
+        'data_mounted': '__OnStorageReady(path=/data)' in text,
         'trace_errors': [line for line in trace.splitlines() if line.startswith('sdhci_error')][:50],
         'feature_commands': sdhci_boot.feature_commands(trace),
         'data_commands': summarize_commands(commands),

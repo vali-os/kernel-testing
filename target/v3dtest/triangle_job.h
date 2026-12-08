@@ -65,7 +65,9 @@ enum V3dTriangleRole {
  * The memory layouts of a render target, by Mesa's names of the store
  * formats (enum V3D_MEMORY_FORMAT in src/broadcom/cle/v3d_packet.xml). The
  * program can read only V3dTriangleTilingUifNoXor (see tiling.h). The others
- * are named so a table that holds one of them is refused by name.
+ * are named so a table that holds one of them is refused by name. The GLES
+ * read-back test (testing/target/glesreadback) describes the pixels that
+ * glReadPixels returns as a V3dTriangleTilingRaster target.
  */
 enum V3dTriangleTiling {
     V3dTriangleTilingRaster,

@@ -155,14 +155,16 @@ static struct V3dTriangle g_triangle;
 static struct V3dReset    g_reset;
 static struct V3dTriangle g_triangleAfterReset;
 
-void
-sys_device_event_protocol_device_invocation(
+static void
+__OnProtocolDevice(
     _In_ gracht_client_t* client,
+    _In_ void*            context,
     _In_ const uuid_t     deviceId,
     _In_ const uuid_t     driverId,
     _In_ const uint8_t    protocolId)
 {
     _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
     if (protocolId != __GRAPHICS_PROTOCOL_ID) {
         return;
     }
@@ -179,16 +181,10 @@ sys_device_event_protocol_device_invocation(
     usched_mtx_unlock(&g_search.Lock);
 }
 
-void
-sys_device_event_device_update_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId,
-    _In_ const uint8_t    connected)
-{
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(deviceId);
-    _CRT_UNUSED(connected);
-}
+// The device events: the program waits for the first graphics device.
+static const struct sys_device_client_events g_deviceEvents = {
+    .protocol_device = __OnProtocolDevice
+};
 
 /////////////////////////////////////////////////////////////////////////////
 // The transport on Vali: the process client, with every call addressed to
@@ -496,9 +492,9 @@ ServiceInitialize(
     g_search.State = __SearchWaiting;
 
     // The device events arrive on the process client.
-    result = gracht_client_register_protocol(GetGrachtClient(), &sys_device_client_protocol);
+    result = sys_device_client_register(GetGrachtClient(), &g_deviceEvents);
     if (result != 0) {
-        ERROR("v3d-test: registering the device events failed: %i", result);
+        ERROR("v3d-test: registering the device events failed: %i", errno);
         __LogVerdict();
         return;
     }

@@ -1,3 +1,13 @@
+// The _PRT lookup and the AArch64 link devices. With TEST_DEVICED the same
+// cases run against deviced's copy, services/deviced/firmware/acpi/pci-routing.c,
+// which holds both (pci-prt-deviced, built for AArch64). There a GSI that
+// _PRT names directly is active high, as the GIC has no active-low lines.
+#ifdef TEST_DEVICED
+#ifndef ACPI_PCI_IRQ_SOURCE
+#define ACPI_PCI_IRQ_SOURCE "../../services/deviced/firmware/acpi/pci-routing.c"
+#endif
+#include ACPI_PCI_IRQ_SOURCE
+#else
 #ifndef ACPI_PCI_IRQ_SOURCE
 #define ACPI_PCI_IRQ_SOURCE "../../kernel/acpi/irq.c"
 #endif
@@ -9,6 +19,7 @@
 #include ARM64_PCI_IRQ_SOURCE
 #else
 #include "../../kernel/arch/x86/components/acpi-pci.c"
+#endif
 #endif
 #include <assert.h>
 #include <stdio.h>
@@ -24,6 +35,7 @@ ACPI_STATUS AcpiGetIrqRoutingTable(ACPI_HANDLE handle, ACPI_BUFFER* buffer)
     assert(buffer->Pointer != NULL); g_buffers++;
     memcpy(buffer->Pointer, g_prt, g_length); return AE_OK;
 }
+#ifndef TEST_DEVICED
 static AcpiInterruptResource_t g_irq = { .Irq = 45, .Trigger = ACPI_LEVEL_SENSITIVE,
     .Polarity = ACPI_ACTIVE_LOW, .Shareable = 1 };
 static AcpiInterruptSource_t g_source = { .CurrentInterrupt = &g_irq };
@@ -34,6 +46,7 @@ void* list_find_value(list_t* list, void* key) { return g_link ? &g_source : NUL
 #if defined(__i386__) || defined(__amd64__)
 AcpiDevice_t* AcpiDeviceLookupHandle(ACPI_HANDLE h) { return g_link ? &g_device : NULL; }
 #endif
+#endif
 static ACPI_PCI_ROUTING_TABLE* add(unsigned int device, unsigned int function, unsigned int pin, unsigned int gsi)
 {
     ACPI_PCI_ROUTING_TABLE* entry = (void*)(g_prt + g_length);
@@ -41,7 +54,11 @@ static ACPI_PCI_ROUTING_TABLE* add(unsigned int device, unsigned int function, u
     entry->Pin = pin; entry->SourceIndex = gsi; g_length += 32; return entry;
 }
 
+#ifdef TEST_DEVICED
+void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
+#else
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
+#endif
 {
     (void)level;
     (void)format;
@@ -214,6 +231,10 @@ int main(void)
     add(3, 0xffff, 3, 300); g_length += 4;
     assert(AcpiPciRoute((void*)1, &query, &result) == OS_EOK && result.Line == 300);
     assert((result.Conform & (INTERRUPT_ACPICONFORM_FIXED | INTERRUPT_ACPICONFORM_SHAREABLE)) != 0);
+#ifdef TEST_DEVICED
+    assert(result.Conform == (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED |
+        INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_SHAREABLE));
+#endif
     query.Pin = 3; assert(AcpiPciRoute((void*)1, &query, &result) == OS_ENOENT); query.Pin = 4;
     g_length -= 4; add(3,2,3,301); g_length += 4;
     assert(AcpiPciRoute((void*)1, &query, &result) == OS_EOK && result.Line == 301);
@@ -227,7 +248,7 @@ int main(void)
     entry->Address = (3 << 16) | 2; memset(entry->Source,'X',32 - offsetof(ACPI_PCI_ROUTING_TABLE,Source));
     assert(AcpiPciRoute((void*)1, &query, &result) == OS_EINVALPARAMS);
     entry->Source[1] = 0; assert(AcpiPciRoute((void*)1, &query, &result) == OS_ENOTSUPPORTED);
-#if defined(__i386__) || defined(__amd64__)
+#if (defined(__i386__) || defined(__amd64__)) && !defined(TEST_DEVICED)
     g_link = 1; entry->SourceIndex = 0;
     assert(AcpiPciRoute((void*)1, &query, &result) == OS_EOK && result.Line == 45);
     assert(result.Conform & INTERRUPT_ACPICONFORM_POLARITY);

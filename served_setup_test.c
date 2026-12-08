@@ -60,7 +60,7 @@ void StateUnlock(void) { assert(--g_lockDepth == 0); }
 void InstallBundledApplications(void) { assert(g_lockDepth == 1); g_installs++; }
 
 // Runs the job once with the given results, the way usched runs it after
-// sys_file_event_storage_ready_invocation queued it for /data.
+// the storage_ready event handler of main.c queued it for /data.
 static void
 __RunSetup(
     _In_ oserr_t pathsResult,

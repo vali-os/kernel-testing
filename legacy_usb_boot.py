@@ -91,7 +91,7 @@ def main():
                 if failures:
                     break
                 if ready_at is None and all(m in text for m in ('InstallBundledApplications no bundled apps!',
-                        'storage_ready_invocation(path=/boot)', 'storage_ready_invocation(path=/data)')):
+                        '__OnStorageReady(path=/boot)', '__OnStorageReady(path=/data)')):
                     if args.late_keyboard:
                         qmp('device_add', {'driver': 'usb-kbd', 'id': 'kbd', 'bus': 'usb.0',
                                           'port': '1', 'pcap': f'{out.as_posix()}/keyboard.pcap'})

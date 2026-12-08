@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Host test for the release list of the stack worker (lifecycle.c).
+ * Host test for the release list of the stack worker (lifecycle.c), and for
+ * what the stack tells its modules: interface events and the end of a pass.
  *
  * The bridge has a fixed number of bindings. The binding of an adapter instance
  * that is gone must be handed back, or the bridge runs out of them. It must not
@@ -339,6 +340,147 @@ TestModulesSeeInterfaceEvents(void)
     CheckIdle(core);
 }
 
+// Reports the carrier of an adapter instance on port 0 of a device, and lets
+// the worker apply it.
+static void
+ReportLink(
+    NetCore_t* core,
+    uuid_t     device,
+    uint64_t   instance,
+    bool       up)
+{
+    struct ctt_netadapter_link link = {
+        .status = up ? CTT_NETADAPTER_LINK_STATUS_UP : CTT_NETADAPTER_LINK_STATUS_DOWN
+    };
+
+    NetTestOnLink(NetCoreGetBridge(core), device, 0, instance, &link);
+    Settle(core);
+}
+
+// A module is told when the adapter of an interface comes to run with
+// carrier and when it stops doing so, once per change, with the entry as it
+// is after the change. A detach is DETACHED, without LINK_DOWN.
+static void
+TestModulesSeeLinkEvents(void)
+{
+    NetCore_t*  core = NewCore();
+    EventLog_t  log = { 0 };
+    NetModule_t module = { .Name = "event log", .Context = &log, .OnInterfaceEvent = LogInterfaceEvent };
+
+    CHECK_OK(NetCoreAddModule(core, &module, NULL));
+
+    // Running without carrier is no link yet.
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK(log.Count == 2 && log.Kinds[1] == NET_INTERFACE_EVENT_ATTACHED);
+
+    // Carrier comes, and a second report of it changes nothing.
+    ReportLink(core, 1, 1, true);
+    CHECK(log.Count == 3 && log.Kinds[2] == NET_INTERFACE_EVENT_LINK_UP);
+    CHECK(log.Last.Binding.CarrierUp && log.Last.Binding.AdapterState == NET_INTERFACE_ADAPTER_RUNNING);
+    ReportLink(core, 1, 1, true);
+    CHECK(log.Count == 3);
+
+    // The adapter stops, and runs again.
+    Report(core, 1, 1, NET_ADAPTER_STOPPED);
+    CHECK(log.Count == 4 && log.Kinds[3] == NET_INTERFACE_EVENT_LINK_DOWN);
+    CHECK(log.Last.Binding.AdapterState == NET_INTERFACE_ADAPTER_STOPPED);
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK(log.Count == 5 && log.Kinds[4] == NET_INTERFACE_EVENT_LINK_UP);
+
+    // The carrier goes and comes back.
+    ReportLink(core, 1, 1, false);
+    CHECK(log.Count == 6 && log.Kinds[5] == NET_INTERFACE_EVENT_LINK_DOWN && !log.Last.Binding.CarrierUp);
+    ReportLink(core, 1, 1, true);
+    CHECK(log.Count == 7 && log.Kinds[6] == NET_INTERFACE_EVENT_LINK_UP);
+
+    // The adapter closes: DETACHED and nothing else.
+    Report(core, 1, 1, NET_ADAPTER_CLOSED);
+    CHECK(log.Count == 8 && log.Kinds[7] == NET_INTERFACE_EVENT_DETACHED);
+    CheckIdle(core);
+}
+
+// What the modules of the pass-end test saw: the work items they ran, and
+// the order and times of their OnPassEnd calls.
+typedef struct PassLog {
+    uint32_t WorkLeft;
+    uint64_t LastWorkNow;
+    uint32_t Calls;
+    int      Order[8];
+    uint64_t Now[8];
+} PassLog_t;
+
+typedef struct PassModule {
+    PassLog_t* Log;
+    int        Id;
+} PassModule_t;
+
+static bool
+PassModuleHasWork(void* context, uint64_t now)
+{
+    return ((PassModule_t*)context)->Log->WorkLeft != 0;
+}
+
+static void
+PassModuleRunOne(void* context, uint64_t now)
+{
+    PassLog_t* log = ((PassModule_t*)context)->Log;
+
+    log->WorkLeft--;
+    log->LastWorkNow = now;
+}
+
+static void
+PassModuleEnd(void* context, uint64_t now)
+{
+    PassModule_t* module = context;
+    PassLog_t*    log = module->Log;
+
+    CHECK(log->Calls < 8);
+    log->Order[log->Calls] = module->Id;
+    log->Now[log->Calls] = now;
+    log->Calls++;
+}
+
+// OnPassEnd runs once at the end of a pass that ran work, for every module
+// that has it, in the order they were added. A pass without work ends no
+// pass, and a module without the function is left out.
+static void
+TestModulesSeePassEnd(void)
+{
+    NetCore_t*   core = NewCore();
+    PassLog_t    log = { 0 };
+    PassModule_t first = { .Log = &log, .Id = 1 };
+    PassModule_t second = { .Log = &log, .Id = 2 };
+    PassModule_t third = { .Log = &log, .Id = 3 };
+    NetModule_t  modules[3] = {
+        { .Name = "first", .Context = &first, .OnPassEnd = PassModuleEnd,
+          .Work = { .Context = &first, .HasWork = PassModuleHasWork, .RunOne = PassModuleRunOne } },
+        { .Name = "second", .Context = &second },
+        { .Name = "third", .Context = &third, .OnPassEnd = PassModuleEnd }
+    };
+    uint32_t     i;
+
+    for (i = 0; i < 3; i++) {
+        CHECK_OK(NetCoreAddModule(core, &modules[i], NULL));
+    }
+
+    // Nothing to do, so the pass ends no work.
+    CHECK(!NetCoreRunPass(core));
+    CHECK(log.Calls == 0);
+
+    // Three items in one pass, then one call for each module with the
+    // function, with a time no earlier than the last item.
+    log.WorkLeft = 3;
+    CHECK(!NetCoreRunPass(core));
+    CHECK(log.WorkLeft == 0 && log.Calls == 2);
+    CHECK(log.Order[0] == 1 && log.Order[1] == 3);
+    CHECK(log.Now[0] == log.Now[1] && log.Now[0] > log.LastWorkNow);
+
+    CHECK(!NetCoreRunPass(core));
+    CHECK(log.Calls == 2);
+    CheckIdle(core);
+}
+
 int
 main(void)
 {
@@ -347,6 +489,8 @@ main(void)
     TestBindingWithoutInterfaceIsHandedBack();
     TestReplacedInstancesUseOneEntry();
     TestModulesSeeInterfaceEvents();
+    TestModulesSeeLinkEvents();
+    TestModulesSeePassEnd();
     printf("stack_lifecycle_test: ok\n");
     return 0;
 }

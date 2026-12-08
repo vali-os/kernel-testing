@@ -334,7 +334,7 @@ def main():
         'late_interrupts': [line for line in driver_lines if sdhci_boot.LATE_INTERRUPT.search(line)],
         'pool_short_waits': [line for line in driver_lines if sdtransfer_boot.POOL_SHORT.search(line)],
         'dma_problems': [line for line in text.splitlines() if sdtransfer_boot.DMA_PROBLEM.search(line)],
-        'data_mounted': 'storage_ready_invocation(path=/data)' in text,
+        'data_mounted': '__OnStorageReady(path=/data)' in text,
         'trace_errors': [line for line in trace.splitlines() if line.startswith('sdhci_error')][:50],
         'data_commands': sdtransfer_boot.summarize_commands(sdtransfer_boot.data_command_sizes(trace)),
         'card_test_files': files,

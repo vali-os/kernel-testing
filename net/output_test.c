@@ -502,7 +502,7 @@ TestJointSelection(void)
     CHECK_OK(NetRouteTableRemove(world.Routes, &route));
     route = Route(V4(0, 0, 0, 0), 0, &eth1, 5);
     CHECK_OK(NetRouteTableRemove(world.Routes, &route));
-    CHECK_STATUS(OS_ENOENT, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK_STATUS(OS_ENETUNREACH, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
 
     // A link scope destination only uses routes of its zone.
     {
@@ -521,6 +521,186 @@ TestJointSelection(void)
         CHECK(choice.Path.Interface.Slot == eth1.Slot && choice.Source.Bytes[0] == 0xFE &&
               choice.Source.ZoneId == entry1.ZoneId);
     }
+    DestroyWorld(&world);
+}
+
+// The limited broadcast 255.255.255.255 takes the 255.255.255.255/32 route of
+// an interface, which wins over a default route. A target that is pinned to
+// an interface and insists on no source leaves from 0.0.0.0 when the
+// interface has no address, which is how a DHCP client sends. Nothing else
+// may leave from 0.0.0.0.
+static void
+TestLimitedBroadcastSelection(void)
+{
+    World_t           world = NewWorld();
+    NetInterfaceRef_t eth0 = AddInterface(world.Interfaces, 1);
+    NetInterfaceRef_t eth1 = AddInterface(world.Interfaces, 2);
+    NetBindingRef_t   binding1;
+    NetOutputTarget_t target = { .Destination = V4(255, 255, 255, 255), .Broadcast = NET_OUTPUT_BROADCAST_ALLOWED };
+    NetOutputChoice_t choice;
+    NetRoute_t        route;
+    NetAddressRef_t   address0;
+    NetAddressRef_t   address1;
+
+    BringUp(world.Interfaces, &eth0, 10, 1500);
+    binding1 = BringUp(world.Interfaces, &eth1, 11, 1400);
+    route = Route(V4(0, 0, 0, 0), 0, &eth0, 1);
+    route.HasNextHop = true;
+    route.NextHop = V4(10, 0, 0, 254);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(10, 0, 0, 0), 24, &eth1, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+
+    // Before the route of the interface exists, the default route matches,
+    // and its interface has no address.
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    route = Route(V4(255, 255, 255, 255), 32, &eth0, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(255, 255, 255, 255), 32, &eth1, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+
+    // Not pinned: no interface has an address, so nothing fits.
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+
+    // Pinned: it leaves from 0.0.0.0 through the route of the interface, on
+    // the link and not through the gateway. No address entry stands behind
+    // the source. It is a broadcast, so the target must allow one.
+    target.HasInterface = true;
+    target.Interface = eth1;
+    target.Broadcast = NET_OUTPUT_BROADCAST_DENIED;
+    CHECK_STATUS(OS_EPERMISSIONS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;
+    memset(&choice, 0xEE, sizeof(choice));
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_LIMITED_BROADCAST);
+    CHECK(choice.Path.Interface.Slot == eth1.Slot && choice.Path.Binding.Generation == binding1.Generation);
+    CHECK(!choice.Path.HasNextHop && choice.EffectiveMtu == 1400);
+    CHECK(IsSame(choice.Source, V4(0, 0, 0, 0)));
+    CHECK(choice.SourceRef.Generation == 0 && choice.SourceChange == NET_TIME_NONE);
+    CHECK(choice.AddressGeneration == NetAddressTableGetGeneration(world.Addresses));
+    target.Interface = eth0;
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Path.Interface.Slot == eth0.Slot && !choice.Path.HasNextHop);
+    CHECK(IsSame(choice.Source, V4(0, 0, 0, 0)));
+
+    // A target that insists on a source never leaves from 0.0.0.0, also when
+    // its source is an address of another interface.
+    target.HasSource = true;
+    target.Source = V4(10, 0, 0, 5);
+    CHECK_STATUS(OS_ENOENT, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target.Source = V4(10, 0, 1, 7);
+    address0 = AddAddress(world.Addresses, &eth0, target.Source, 24, NET_ADDRESS_PREFERRED, NET_TIME_NONE,
+                          NET_TIME_NONE);
+    target.Interface = eth1;
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK_OK(NetAddressTableRemove(world.Addresses, &address0));
+    target.HasSource = false;
+
+    // Any other destination needs an address, also when pinned.
+    target.Destination = V4(10, 0, 0, 9);
+    target.Interface = eth1;
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target.Destination = V4(255, 255, 255, 255);
+
+    // With an address, the address is the source, pinned or not.
+    address1 = AddAddress(world.Addresses, &eth1, V4(10, 0, 0, 5), 24, NET_ADDRESS_PREFERRED, 500, 500);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(IsSame(choice.Source, V4(10, 0, 0, 5)) && choice.SourceRef.Slot == address1.Slot);
+    CHECK(choice.SourceChange == 500);
+    target.HasInterface = false;
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Path.Interface.Slot == eth1.Slot && IsSame(choice.Source, V4(10, 0, 0, 5)));
+
+    // Once the address is no longer valid, the pinned target goes back to
+    // 0.0.0.0, and the unpinned one finds nothing.
+    target.HasInterface = true;
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 500, &choice));
+    CHECK(IsSame(choice.Source, V4(0, 0, 0, 0)));
+    target.HasInterface = false;
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 500, &choice));
+
+    // A pinned interface that is down cannot send at all.
+    target.HasInterface = true;
+    CHECK_OK(NetInterfaceTableSetAdminState(world.Interfaces, &eth1, false));
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    DestroyWorld(&world);
+}
+
+// Selection tells a unicast destination from a limited and a directed
+// broadcast, from the chosen source and its prefix, and refuses a broadcast
+// to a target that does not allow one. Only a destination on the link can be
+// a directed broadcast, and a /31 has none.
+static void
+TestBroadcastDelivery(void)
+{
+    World_t           world = NewWorld();
+    NetInterfaceRef_t eth0 = AddInterface(world.Interfaces, 1);
+    NetOutputTarget_t target = { .Broadcast = NET_OUTPUT_BROADCAST_ALLOWED };
+    NetOutputChoice_t choice;
+    NetRoute_t        route;
+
+    BringUp(world.Interfaces, &eth0, 10, 1500);
+    AddAddress(world.Addresses, &eth0, V4(10, 0, 0, 1), 24, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
+    AddAddress(world.Addresses, &eth0, V4(192, 168, 7, 1), 30, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
+    AddAddress(world.Addresses, &eth0, V4(172, 16, 0, 0), 31, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
+    route = Route(V4(10, 0, 0, 0), 24, &eth0, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(192, 168, 7, 0), 30, &eth0, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(172, 16, 0, 0), 31, &eth0, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(255, 255, 255, 255), 32, &eth0, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(0, 0, 0, 0), 0, &eth0, 1);
+    route.HasNextHop = true;
+    route.NextHop = V4(10, 0, 0, 254);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+
+    target.Destination = V4(10, 0, 0, 9);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_UNICAST);
+    target.Destination = V4(255, 255, 255, 255);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_LIMITED_BROADCAST && !choice.Path.HasNextHop);
+    target.Destination = V4(10, 0, 0, 255);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_DIRECTED_BROADCAST && !choice.Path.HasNextHop);
+    CHECK(IsSame(choice.Source, V4(10, 0, 0, 1)));
+
+    // The second subnet of the interface has its own broadcast, from its own
+    // address. The broadcast of a /31 does not exist: 172.16.0.1 is the peer.
+    target.Destination = V4(192, 168, 7, 3);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_DIRECTED_BROADCAST && IsSame(choice.Source, V4(192, 168, 7, 1)));
+    target.Destination = V4(172, 16, 0, 1);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_UNICAST);
+
+    // A subnet broadcast behind the gateway is the gateway's business.
+    target.Destination = V4(192, 0, 2, 255);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_UNICAST && choice.Path.HasNextHop);
+    // So is 10.0.0.255 while a route sends the top half of 10.0.0.0/24
+    // through the gateway, although it is the broadcast of the source.
+    route = Route(V4(10, 0, 0, 128), 25, &eth0, 1);
+    route.HasNextHop = true;
+    route.NextHop = V4(10, 0, 0, 254);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    target.Destination = V4(10, 0, 0, 255);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(choice.Delivery == NET_OUTPUT_DELIVERY_UNICAST && choice.Path.HasNextHop);
+    CHECK(IsSame(choice.Source, V4(10, 0, 0, 1)));
+    CHECK_OK(NetRouteTableRemove(world.Routes, &route));
+
+    // A target that does not allow a broadcast is refused for both kinds,
+    // and a unicast destination is not.
+    target.Broadcast = NET_OUTPUT_BROADCAST_DENIED;
+    target.Destination = V4(10, 0, 0, 255);
+    CHECK_STATUS(OS_EPERMISSIONS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target.Destination = V4(255, 255, 255, 255);
+    CHECK_STATUS(OS_EPERMISSIONS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target.Destination = V4(192, 0, 2, 255);
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
     DestroyWorld(&world);
 }
 
@@ -948,7 +1128,7 @@ TestRefusedRequestsKeepThePayload(void)
     // No route, a bad destination zone and an unassigned source.
     request = Request(&rig, V6(0x20, 0x01, 1, 0), 1);
     payload = MakePayload(&rig, 100);
-    CHECK_STATUS(OS_ENOENT, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_ENETUNREACH, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     CHECK(NetPacketRefIsValid(&payload));
     request = Request(&rig, V6(0xFE, 0x80, 1, 0), 1);
     CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
@@ -978,11 +1158,11 @@ TestRefusedRequestsKeepThePayload(void)
     // Too big for the interface, and for the path MTU, which is a separate limit.
     CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
     payload = MakePayload(&rig, 1481);
-    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
     payload = MakePayload(&rig, 1480);
     rig.Fake.PathMtu = 1200;
-    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     rig.Fake.PathMtu = 1500;
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     CHECK(rig.Fake.BuiltChoice.EffectiveMtu == 1500 && rig.Fake.BuiltChoice.PathMtuGeneration == 7);
@@ -1647,7 +1827,7 @@ TestZonesThroughSubmit(void)
     route = Route(prefix, 10, &eth1, 1);
     CHECK_OK(NetRouteTableRemove(rig.World.Routes, &route));
     Run(&rig);
-    CHECK(rig.Fake.Completions == 3 && rig.Fake.CompletedCookie[2] == 4 && rig.Fake.CompletedStatus[2] == OS_ENOENT);
+    CHECK(rig.Fake.Completions == 3 && rig.Fake.CompletedCookie[2] == 4 && rig.Fake.CompletedStatus[2] == OS_ENETUNREACH);
     FreeRig(&rig);
 }
 
@@ -1896,7 +2076,7 @@ TestPathMtuQuery(void)
     CHECK(IsSame(rig.Fake.PathMtuChoice.Source, V4(10, 0, 0, 2)));
     CHECK(rig.Fake.ResolveCalls == 0 && rig.Fake.BuildCalls == 0 && rig.Fake.BeginCalls == 0);
     payload = MakePayload(&rig, 1000);
-    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
 
     request.Target.HasSource = true;
     request.Target.Source = V4(192, 168, 0, 2);
@@ -2046,7 +2226,7 @@ TestTransportSegment(void)
     rig.Fake.PathMtu = 125;
     rig.Fake.BeginCalls = 0;
     payload = MakePayload(&rig, sizeof(bytes));
-    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     CHECK(NetPacketRefIsValid(&payload) && writer.Calls == 2 && rig.Fake.BeginCalls == 0);
     rig.Fake.PathMtu = 0;
 
@@ -2278,7 +2458,7 @@ TestBuiltFrameMtu(void)
     rig.Fake.PathMtu = 125;
     rig.Fake.BuildHeaderLength = 50;
     payload = MakePayload(&rig, 100);
-    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     // The frame was begun for the builder, and aborted once its header was
     // known to be too long.
     CHECK(NetPacketRefIsValid(&payload) && rig.Fake.Sent == 0 && rig.Fake.Aborts == 1 && !rig.Fake.FrameOpen);
@@ -2292,7 +2472,7 @@ TestBuiltFrameMtu(void)
     // (129 bytes of IP) and fits with an 18 byte one (125 bytes of IP).
     rig.Fake.BuildHeaderLength = 43;
     payload = MakePayload(&rig, 100);
-    CHECK_STATUS(OS_EBUFFER, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
     CHECK(NetPacketRefIsValid(&payload) && rig.Fake.Sent == 1);
     rig.Fake.BuildLinkHeaderSize = 18;
     CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
@@ -2580,6 +2760,421 @@ TestWarnings(void)
     FreeRig(&rig);
 }
 
+// A request whose payload stays in the memory of its sender (a Stash
+// function). The writer appends a header of 8 bytes and then the payload: from
+// Memory while the engine has no packet, and from the packet afterwards.
+// Memory is cleared once submit returns, so a read of it after that fails.
+typedef struct MemoryWriter {
+    const uint8_t*      Memory;
+    uint32_t            Length;
+    uint32_t            FromMemory;
+    uint32_t            FromPacket;
+    uint32_t            StashCalls;
+    oserr_t             StashStatus;
+    // What the stash hands back instead of a sealed data packet.
+    enum NetPacketClass StashClass;
+    bool                StashUnsealed;
+    bool                StashLeavesPacket;
+} MemoryWriter_t;
+
+#define MEMORY_HEADER_LENGTH 8
+
+static oserr_t
+WriteFromMemory(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
+                NetFrame_t* frame)
+{
+    MemoryWriter_t* writer = context;
+    uint8_t         header[MEMORY_HEADER_LENGTH] = { 0xAB };
+
+    CHECK(input->SegmentLength == writer->Length + MEMORY_HEADER_LENGTH);
+    CHECK_OK(NetFrameAppend(frame, header, sizeof(header)));
+    if (NetPacketRefIsValid(&input->Payload)) {
+        writer->FromPacket++;
+        return NetFrameAppendPacket(packets, frame, &input->Payload, 0, writer->Length);
+    }
+    CHECK(writer->Memory != NULL);
+    writer->FromMemory++;
+    return NetFrameAppend(frame, writer->Memory, writer->Length);
+}
+
+static oserr_t
+StashMemory(void* context, NetPacketContext_t* packets, NetPacketRef_t* payloadOut)
+{
+    MemoryWriter_t* writer = context;
+
+    CHECK(writer->Memory != NULL && !NetPacketRefIsValid(payloadOut));
+    writer->StashCalls++;
+    if (writer->StashStatus != OS_EOK) {
+        if (writer->StashLeavesPacket) {
+            // A failing stash that left a packet behind. The engine frees it.
+            CHECK_OK(NetPacketCreate(packets, 0, payloadOut));
+        }
+        return writer->StashStatus;
+    }
+    CHECK_OK(NetPacketCreateWithClass(packets, writer->StashClass, 0, payloadOut));
+    CHECK_OK(NetPacketAppendCopy(packets, payloadOut, writer->Memory, writer->Length));
+    if (!writer->StashUnsealed) {
+        CHECK_OK(NetPacketSeal(packets, payloadOut));
+    }
+    return OS_EOK;
+}
+
+static NetOutputRequest_t
+MemoryRequest(
+    Rig_t*          rig,
+    MemoryWriter_t* writer,
+    uint64_t        cookie)
+{
+    NetOutputRequest_t request = Request(rig, V4(10, 0, 0, 77), cookie);
+
+    request.WriteSegment = WriteFromMemory;
+    request.WriteSegmentContext = writer;
+    request.SegmentLength = writer->Length + MEMORY_HEADER_LENGTH;
+    request.Stash = StashMemory;
+    return request;
+}
+
+// Submits a request from memory and then clears the memory, as a sender does
+// once submit has returned.
+static oserr_t
+SubmitFromMemory(
+    Rig_t*          rig,
+    MemoryWriter_t* writer,
+    const uint8_t*  memory,
+    uint64_t        cookie,
+    NetOutputRef_t* refOut)
+{
+    NetOutputRequest_t request = MemoryRequest(rig, writer, cookie);
+    oserr_t            oserr;
+
+    writer->Memory = memory;
+    oserr = NetOutputSubmit(rig->Output, &request, NULL, rig->Now, refOut);
+    writer->Memory = NULL;
+    return oserr;
+}
+
+// Tells if the last committed frame carries the header and the bytes of
+// memory after it.
+static bool
+SentFromMemory(
+    Rig_t*         rig,
+    const uint8_t* memory,
+    uint32_t       length)
+{
+    return rig->Fake.BuiltPayloadLength == length + MEMORY_HEADER_LENGTH &&
+           rig->Fake.BuiltPayload[0] == 0xAB &&
+           memcmp(&rig->Fake.BuiltPayload[MEMORY_HEADER_LENGTH], memory, length) == 0;
+}
+
+static void
+FillMemory(
+    uint8_t* memory,
+    uint32_t length,
+    uint8_t  seed)
+{
+    uint32_t i;
+    for (i = 0; i < length; i++) {
+        memory[i] = (uint8_t)(seed + i);
+    }
+}
+
+// The fast path: the first attempt commits the frame straight from the memory
+// of the sender, and no packet is ever made.
+static void
+TestMemoryFastPath(void)
+{
+    Rig_t             rig;
+    NetInterfaceRef_t eth;
+    MemoryWriter_t    writer = { .Length = 300 };
+    NetOutputStats_t  stats;
+    NetPacketStats_t  packets;
+    LogCapture_t      capture;
+    char              log[512];
+    uint8_t           memory[300];
+
+    NewRig(&rig, 4, 4096, 0);
+    OneInterface(&rig, &eth);
+    FillMemory(memory, sizeof(memory), 1);
+
+    // The whole path leaves no log, also when the request ends without a
+    // payload packet to release.
+    BeginLogCapture(&capture);
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 7, NULL));
+    CHECK(rig.Fake.Sent == 1 && writer.FromMemory == 1 && writer.StashCalls == 0);
+    CHECK(SentFromMemory(&rig, memory, sizeof(memory)));
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.LiveRequests == 1 && stats.LiveBytes == sizeof(memory) + MEMORY_HEADER_LENGTH);
+    CHECK(stats.Stashed == 0 && stats.Accepted == 1);
+    NetPacketGetStats(rig.Fake.Packets, &packets);
+    CHECK(packets.PacketsInUse == 0);
+
+    FinishSent(&rig, 0, OS_EOK);
+    EndLogCapture(&capture, log, sizeof(log));
+    CHECK(log[0] == '\0');
+    CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedCookie[0] == 7 && rig.Fake.CompletedStatus[0] == OS_EOK);
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && stats.UnsentWithoutPayload == 0);
+    FreeRig(&rig);
+}
+
+// A request that has to wait is stashed once, before submit returns, and
+// every later attempt builds its frame from the packet.
+static void
+TestMemoryStashWhenWaiting(void)
+{
+    Rig_t             rig;
+    NetInterfaceRef_t eth;
+    MemoryWriter_t    writer = { .Length = 200 };
+    NetOutputStats_t  stats;
+    NetPacketStats_t  packets;
+    uint8_t           memory[200];
+
+    NewRig(&rig, 4, 4096, 0);
+    OneInterface(&rig, &eth);
+    FillMemory(memory, sizeof(memory), 9);
+
+    // A neighbor wait. No frame was begun, so the memory was never read.
+    rig.Fake.ResolveStatus = OS_EINPROGRESS;
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 1, NULL));
+    CHECK(writer.StashCalls == 1 && writer.FromMemory == 0 && rig.Fake.Sent == 0);
+    NetPacketGetStats(rig.Fake.Packets, &packets);
+    CHECK(packets.PacketsInUse == 1);
+    rig.Fake.ResolveStatus = OS_EOK;
+    NetOutputNeighborChanged(rig.Output, NULL);
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 1 && writer.FromPacket == 1 && writer.StashCalls == 1);
+    CHECK(SentFromMemory(&rig, memory, sizeof(memory)));
+    FinishSent(&rig, 0, OS_EOK);
+    CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedStatus[0] == OS_EOK);
+
+    // A full bridge.
+    rig.Fake.BeginStatus = OS_EBUSY;
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 2, NULL));
+    CHECK(writer.StashCalls == 2 && writer.FromMemory == 0);
+    rig.Fake.BeginStatus = OS_EOK;
+    rig.Now += 100;
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 2 && writer.FromPacket == 2 && SentFromMemory(&rig, memory, sizeof(memory)));
+
+    // The bridge refuses the first frame at the commit, after it was written
+    // from memory, so the request chooses again from a packet.
+    FinishSent(&rig, 1, OS_EOK);
+    rig.Fake.CommitStatus = OS_ENOENT;
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 3, NULL));
+    CHECK(writer.FromMemory == 1 && writer.StashCalls == 3 && rig.Fake.Sent == 2);
+    rig.Fake.CommitStatus = OS_EOK;
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 3 && writer.FromPacket == 3 && SentFromMemory(&rig, memory, sizeof(memory)));
+
+    // A stashed request whose commit is voided chooses again from its packet.
+    FinishSent(&rig, 2, OS_ENOTCONNECTED);
+    Run(&rig);
+    CHECK(rig.Fake.Sent == 4 && writer.FromPacket == 4 && SentFromMemory(&rig, memory, sizeof(memory)));
+    FinishSent(&rig, 3, OS_EOK);
+    CHECK(rig.Fake.Completions == 3 && rig.Fake.CompletedStatus[2] == OS_EOK);
+
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.Stashed == 3 && stats.CommitsVoided == 1 && stats.UnsentWithoutPayload == 0);
+    CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0);
+    FreeRig(&rig);
+}
+
+// A request that was committed straight from memory has nothing to build its
+// frame from again. A result that says the frame never left ends it.
+static void
+TestMemoryCommitVoided(void)
+{
+    Rig_t             rig;
+    NetInterfaceRef_t eth;
+    MemoryWriter_t    writer = { .Length = 50 };
+    NetOutputStats_t  stats;
+    uint8_t           memory[50];
+
+    NewRig(&rig, 4, 4096, 0);
+    OneInterface(&rig, &eth);
+    FillMemory(memory, sizeof(memory), 3);
+
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 1, NULL));
+    FinishSent(&rig, 0, OS_ENOTCONNECTED);
+    CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedStatus[0] == OS_ENOTCONNECTED);
+    CHECK(!NetTestHasWork(&rig.Work, rig.Now) && rig.Fake.BeginCalls == 1);
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 2, NULL));
+    FinishSent(&rig, 1, OS_ENOENT);
+    CHECK(rig.Fake.Completions == 2 && rig.Fake.CompletedStatus[1] == OS_ENOENT);
+
+    // Any other result is final, as for every request, and is not counted.
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 3, NULL));
+    FinishSent(&rig, 2, OS_EBUFFER);
+    CHECK(rig.Fake.Completions == 3 && rig.Fake.CompletedStatus[2] == OS_EBUFFER);
+
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.UnsentWithoutPayload == 2 && stats.CommitsVoided == 0 && stats.Stashed == 0);
+    CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && writer.StashCalls == 0);
+    FreeRig(&rig);
+}
+
+// A stash that fails drops the request before submit returns: no completion,
+// nothing charged, nothing kept.
+static void
+TestMemoryStashFailures(void)
+{
+    Rig_t             rig;
+    NetInterfaceRef_t eth;
+    MemoryWriter_t    writer = { .Length = 40 };
+    NetOutputRef_t    ref = { 1, 1 };
+    NetOutputStats_t  stats;
+    uint8_t           memory[40];
+
+    NewRig(&rig, 1, 4096, 0);
+    OneInterface(&rig, &eth);
+    FillMemory(memory, sizeof(memory), 5);
+    rig.Fake.ResolveStatus = OS_EINPROGRESS;
+
+    writer.StashStatus = OS_EBUSY;
+    CHECK_STATUS(OS_EBUSY, SubmitFromMemory(&rig, &writer, memory, 1, &ref));
+    CHECK(!NetOutputRefIsValid(&ref));
+    writer.StashLeavesPacket = true;
+    CHECK_STATUS(OS_EBUSY, SubmitFromMemory(&rig, &writer, memory, 1, NULL));
+    writer.StashLeavesPacket = false;
+    writer.StashStatus = OS_EOK;
+    writer.StashClass = NET_PACKET_CLASS_CONTROL;
+    CHECK_STATUS(OS_EINVALPARAMS, SubmitFromMemory(&rig, &writer, memory, 1, NULL));
+    writer.StashClass = NET_PACKET_CLASS_DATA;
+    writer.StashUnsealed = true;
+    CHECK_STATUS(OS_EINVALPARAMS, SubmitFromMemory(&rig, &writer, memory, 1, NULL));
+    writer.StashUnsealed = false;
+    CHECK(writer.StashCalls == 4 && rig.Fake.Completions == 0);
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.LiveRequests == 0 && stats.LiveBytes == 0 && stats.Refused == 4 && stats.Accepted == 0);
+    CHECK(stats.Stashed == 0);
+
+    // The only record is free again.
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 2, NULL));
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.LiveRequests == 1 && stats.Stashed == 1);
+    NetOutputQuiesce(rig.Output);
+    CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedStatus[0] == OS_ECANCELLED);
+    FreeRig(&rig);
+}
+
+// A request from memory names no payload packet and needs WriteSegment. Every
+// other request needs a payload packet.
+static void
+TestMemoryRequestChecks(void)
+{
+    Rig_t              rig;
+    NetInterfaceRef_t  eth;
+    MemoryWriter_t     writer = { .Length = 40 };
+    NetOutputRequest_t request;
+    NetPacketRef_t     payload;
+    uint8_t            memory[40] = { 0 };
+
+    NewRig(&rig, 4, 4096, 0);
+    OneInterface(&rig, &eth);
+    writer.Memory = memory;
+
+    request = MemoryRequest(&rig, &writer, 1);
+    payload = MakePayload(&rig, 40);
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(NetPacketRefIsValid(&payload));
+    request.WriteSegment = NULL;
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, NULL, rig.Now, NULL));
+    request = Request(&rig, V4(10, 0, 0, 77), 1);
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSubmit(rig.Output, &request, NULL, rig.Now, NULL));
+    CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
+    CHECK(rig.Fake.BeginCalls == 0 && writer.StashCalls == 0 && NetOutputIsIdle(rig.Output));
+
+    // A segment larger than the MTU is refused before anything is read.
+    writer.Length = 1500;
+    request = MemoryRequest(&rig, &writer, 2);
+    CHECK_STATUS(OS_EMSGSIZE, NetOutputSubmit(rig.Output, &request, NULL, rig.Now, NULL));
+    CHECK(writer.FromMemory == 0 && writer.StashCalls == 0);
+    FreeRig(&rig);
+}
+
+// Cancel and quiesce treat a request from memory like any other: a committed
+// one waits for its result, and a stashed one gives its packet back.
+static void
+TestMemoryCancelAndQuiesce(void)
+{
+    Rig_t             rig;
+    NetInterfaceRef_t eth;
+    MemoryWriter_t    writer = { .Length = 60 };
+    NetOutputRef_t    ref;
+    NetPacketStats_t  packets;
+    uint8_t           memory[60];
+
+    NewRig(&rig, 4, 4096, 0);
+    OneInterface(&rig, &eth);
+    FillMemory(memory, sizeof(memory), 7);
+
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 1, &ref));
+    CHECK_STATUS(OS_EINPROGRESS, NetOutputCancel(rig.Output, &ref));
+    FinishSent(&rig, 0, OS_ENOENT);
+    CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedStatus[0] == OS_ENOENT);
+
+    rig.Fake.ResolveStatus = OS_EINPROGRESS;
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 2, &ref));
+    CHECK_OK(NetOutputCancel(rig.Output, &ref));
+    CHECK(rig.Fake.Completions == 2 && rig.Fake.CompletedStatus[1] == OS_ECANCELLED);
+    NetPacketGetStats(rig.Fake.Packets, &packets);
+    CHECK(packets.PacketsInUse == 0);
+
+    // One committed straight from memory and one stashed while it waits.
+    rig.Fake.ResolveStatus = OS_EOK;
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 3, NULL));
+    rig.Fake.ResolveStatus = OS_EINPROGRESS;
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 4, NULL));
+    NetOutputQuiesce(rig.Output);
+    CHECK(rig.Fake.Completions == 3 && rig.Fake.CompletedCookie[2] == 4);
+    CHECK(rig.Fake.CompletedStatus[2] == OS_ECANCELLED && !NetOutputIsIdle(rig.Output));
+    FinishSent(&rig, 1, OS_EOK);
+    CHECK(rig.Fake.Completions == 4 && rig.Fake.CompletedCookie[3] == 3 && NetOutputIsIdle(rig.Output));
+    FreeRig(&rig);
+}
+
+// A request from memory is a data request, charged its segment length against
+// the byte limit and counted on its account like any other request.
+static void
+TestMemoryLimits(void)
+{
+    Rig_t             rig;
+    NetInterfaceRef_t eth;
+    MemoryWriter_t    writer = { .Length = 92 };
+    NetOutputStats_t  stats;
+    NetPacketRef_t    payload;
+    NetOutputRequest_t request;
+    uint8_t           memory[92] = { 0 };
+
+    // Room for one segment of 100 bytes, and one request per account.
+    NewRigWithReserve(&rig, 4, 150, 1, 1, 10);
+    OneInterface(&rig, &eth);
+    CHECK_OK(SubmitFromMemory(&rig, &writer, memory, 1, NULL));
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.LiveBytes == 100 && stats.ControlLiveBytes == 0 && stats.ControlLiveRequests == 0);
+    CHECK(rig.Fake.BlockPools[0] == NET_PACKET_CLASS_DATA);
+    CHECK_STATUS(OS_EBUSY, SubmitFromMemory(&rig, &writer, memory, 2, NULL));
+
+    // The account limit, with room for the bytes.
+    FinishSent(&rig, 0, OS_EOK);
+    writer.Length = 10;
+    request = MemoryRequest(&rig, &writer, 3);
+    request.Account = 9;
+    writer.Memory = memory;
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, NULL, rig.Now, NULL));
+    request.Cookie = 4;
+    CHECK_STATUS(OS_EBUSY, NetOutputSubmit(rig.Output, &request, NULL, rig.Now, NULL));
+    request = Request(&rig, V4(10, 0, 0, 77), 5);
+    request.Account = 9;
+    payload = MakePayload(&rig, 10);
+    CHECK_STATUS(OS_EBUSY, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
+    FinishSent(&rig, 1, OS_EOK);
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.LiveBytes == 0 && stats.Refused == 3 && rig.Fake.Completions == 2);
+    FreeRig(&rig);
+}
+
 int
 main(void)
 {
@@ -2588,6 +3183,8 @@ main(void)
     TestSourceSelection();
     TestResolveTarget();
     TestJointSelection();
+    TestLimitedBroadcastSelection();
+    TestBroadcastDelivery();
     TestSendAndComplete();
     TestRefusedRequestsKeepThePayload();
     TestNeighborWait();
@@ -2612,6 +3209,13 @@ main(void)
     TestIpAttributes();
     TestQuiesce();
     TestRetiredRecord();
+    TestMemoryFastPath();
+    TestMemoryStashWhenWaiting();
+    TestMemoryCommitVoided();
+    TestMemoryStashFailures();
+    TestMemoryRequestChecks();
+    TestMemoryCancelAndQuiesce();
+    TestMemoryLimits();
     TestWarnings();
     printf("output_test: ok\n");
     return 0;

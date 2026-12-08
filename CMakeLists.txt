@@ -59,6 +59,8 @@ add_test(NAME dma_iommu_page_table_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/page_table_test.py --mutation-check)
 add_test(NAME dma_iommu_unit_base_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/unit_base_test.py --mutation-check)
+add_test(NAME dma_iommu_boot_units_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/boot_units_test.py --mutation-check)
 add_test(NAME arm_smmu_discovery_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/discovery_test.py --mutation-check)
 add_test(NAME arm_smmu_units_test

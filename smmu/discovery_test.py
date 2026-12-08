@@ -12,13 +12,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = ("testing/smmu/discovery_test.c", "kernel/arch/aarch64/smmu/discovery.c",
            "kernel/arch/aarch64/acpi/iort.c", "kernel/arch/aarch64/acpi/tables.c",
            "kernel/arch/aarch64/acpi/iort-catalogue.c", "kernel/arch/aarch64/acpi/iort-dma.c",
-           "kernel/arch/aarch64/acpi/iort-msi.c", "kernel/arch/aarch64/smmu/iort.c")
+           "kernel/arch/aarch64/acpi/iort-msi.c", "kernel/arch/aarch64/smmu/iort.c",
+           "kernel/arch/aarch64/smmu/iommu.c", "kernel/utils/acpi_path.c")
 
 
 def host_run(output, replacement=None, mutation=None):
     flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
              "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
              "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
+             "-D__OSCONFIG_ACPI_SUPPORT", "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL",
              "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
@@ -44,7 +46,8 @@ def compile_targets(output):
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     flags = [compiler, "--target=aarch64-uml-vali", "-std=gnu11", "-fms-extensions",
              "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Werror", "-march=armv8-a",
-             "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
+             "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT",
+             "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
@@ -143,6 +146,32 @@ def main():
              "if (!Arm64GicIsSpiId(line)) {", "if (false) {"),
             ("cycle detection", "kernel/arch/aarch64/acpi/iort.c",
              "if (remaining == before) {\n            return OS_EINVALPARAMS;", "if (remaining == before) {\n            return OS_EOK;"),
+            # ACPI paths in one spelling (D28) and the DMA answer for a path (D11).
+            ("path padding left out", "kernel/utils/acpi_path.c",
+             "while (segment < __ACPI_NAME_LENGTH) {", "while (0) {"),
+            ("lowercase names accepted", "kernel/utils/acpi_path.c",
+             "return (character >= 'A' && character <= 'Z') || character == '_';",
+             "return (character >= 'A' && character <= 'Z') || character == '_' || (character >= 'a' && character <= 'z');"),
+            ("long name segments accepted", "kernel/utils/acpi_path.c",
+             "if (segment == __ACPI_NAME_LENGTH ||", "if (segment == 8 ||"),
+            ("padded path without room for its NUL", "kernel/utils/acpi_path.c",
+             "if (out >= outputLength) {", "if (out > outputLength) {"),
+            ("IORT path compared as written", "kernel/arch/aarch64/smmu/discovery.c",
+             "status = AcpiPathNormalize(source->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",
+             "status = OS_EOK; strcpy(candidate, source->AcpiPath);"),
+            ("named component found as written", "kernel/arch/aarch64/smmu/iommu.c",
+             "status = AcpiPathNormalize(node->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",
+             "status = OS_EOK; strcpy(candidate, node->AcpiPath);"),
+            ("named component behind an SMMU gets direct DMA", "kernel/arch/aarch64/smmu/iommu.c",
+             "if (__MapsToSmmu(catalogue, node)) {", "if (false) {"),
+            ("named component coherency ignored", "kernel/arch/aarch64/smmu/iommu.c",
+             "routeOut->TableCoherent = node->CachePolicy == SHMDeviceCacheCoherent ? 1 : 0;",
+             "routeOut->TableCoherent = 1;"),
+            ("named component limit ignored", "kernel/arch/aarch64/smmu/iommu.c",
+             "routeOut->AddressLimit = node->AddressLimit;", "routeOut->AddressLimit = UINT64_MAX;"),
+            ("unknown path answered as found", "kernel/arch/aarch64/smmu/iommu.c",
+             "    if (node == NULL) {\n        routeOut->Status = OS_ENOENT;",
+             "    if (node == NULL) {\n        routeOut->Status = OS_EOK;"),
         )
         for name, source, old, new in mutations:
             original = (ROOT / source).read_text()

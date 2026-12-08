@@ -11,7 +11,7 @@
 #define CHECK(value) do { if (!(value)) { printf("line %d: %s\n", __LINE__, #value); exit(1); } } while (0)
 
 gracht_protocol_t sys_device_server_protocol;
-gracht_protocol_t ctt_driver_client_protocol;
+const struct ctt_driver_client_events g_dmDriverEvents;
 
 static usched_task_fn g_job;
 static unsigned int  g_reconciliations;
@@ -161,11 +161,11 @@ GetGrachtClient(void)
 }
 
 int
-gracht_client_register_protocol(
-    _In_ gracht_client_t*   client,
-    _In_ gracht_protocol_t* protocol)
+ctt_driver_client_register(
+    _In_ gracht_client_t*                       client,
+    _In_ const struct ctt_driver_client_events* events)
 {
-    CHECK(protocol == &ctt_driver_client_protocol);
+    CHECK(events == &g_dmDriverEvents);
     return 0;
 }
 

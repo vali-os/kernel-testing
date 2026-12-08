@@ -144,10 +144,12 @@ SMMU_TRACE_EVENTS = ['smmuv3_translate_success', 'smmuv3_translate_abort', 'smmu
 SMMU_ERROR_EVENTS = ('smmuv3_translate_abort', 'smmuv3_translate_bypass', 'smmuv3_cmdq_consume_error',
                      'smmuv3_write_gerror', 'smmuv3_propagate_event', 'smmuv3_unhandled_cmd')
 
-# Serial log lines of a started SMMU unit and of the IOMMU fault worker
-# (kernel/arch/aarch64/smmu/units.c and iommu.c).
-SMMU_UNIT_STARTED = re.compile(r'ArmSMMUUnitsStart: SMMU at [0-9a-f]+ started')
-SMMU_FAULT_WORKER = 'the IOMMU fault worker polls the started SMMU units'
+# Serial log lines of a started IOMMU unit and of the IOMMU fault worker
+# (kernel/memory/dma/iommu/boot-units.c). The list names a unit by its index.
+# The line "__ProbeUnit: SMMU at <address> is waiting to be started as IOMMU
+# unit <index>" (kernel/arch/aarch64/smmu/units.c) says which SMMU that is.
+SMMU_UNIT_STARTED = re.compile(r'__StartWaitingUnits: IOMMU unit \d+ started')
+SMMU_FAULT_WORKER = 'the IOMMU fault worker polls the started units'
 
 # Serial log lines of a unit that the kernel does not start, because it has
 # no stage 2 (__CheckHardwareSupport in kernel/arch/aarch64/smmu/v3/unit.c and
@@ -160,11 +162,12 @@ SMMU_UNIT_LEFT_ALONE = re.compile(r'__ProbeUnit: SMMU at [0-9a-f]+ is left as fi
 
 # Prefixes of the log lines from the fault paths of the fault worker
 # (kernel/memory/dma/iommu-faults.c), from DMAManagerReportFault
-# (kernel/memory/dma/domain.c) and from the SMMU poll code. A healthy boot
-# has none of them.
+# (kernel/memory/dma/domain.c), from the poll of the boot unit list
+# (kernel/memory/dma/iommu/boot-units.c) and from the SMMU poll code. A
+# healthy boot has none of them.
 SMMU_FAULT_PATHS = ('__CountNoRoute:', '__DropRecord:', '__ReportRecord:', '__HandleUnitFailure:',
                     '__PollUnit:', '__FaultWorker:', 'DMAIOMMUFaultWorkerStart:', 'DMAManagerReportFault:',
-                    'ArmSMMUUnitsPoll:', 'SMMUv3UnitPoll:', 'SMMUv3FaultDrain:', 'SMMUv3FaultCheck:')
+                    'DMAIOMMUBootUnitsPoll:', 'SMMUv3UnitPoll:', 'SMMUv3FaultDrain:', 'SMMUv3FaultCheck:')
 
 # The lines the kernel logs for each created DMA domain (__LogCreatedDomain
 # in kernel/api/dma_domain.c): one for the domain, then one for each
@@ -555,6 +558,30 @@ def check_iort_identifiers(output):
     return {'revision': table[8], 'nodes': nodes, 'problems': problems}
 
 
+def check_acpi_side(text):
+    """Checks the lines of the side that runs AML in this build
+    (cmake/AcpiInterpreter.cmake). When deviced runs it, deviced logs the
+    namespace summary and the PCI root of QEMU virt, which the kernel's
+    checkpoint runner (testing/acpi/boot_arm64.py) can't see."""
+    problems = []
+    tables = re.search(r'acpi: \d+ tables from RSDP 0x[0-9a-f]+, 0 unreadable, read by deviced, AML runs in '
+                       r'(deviced|the kernel)', text)
+    if tables is None:
+        return {'aml_side': None, 'problems': ['deviced did not list the ACPI tables']}
+    side = tables[1]
+    if side == 'deviced':
+        summary = re.search(r'acpi: AML runs in deviced: (\d+) AML tables, (\d+) devices, '
+                            r'failed _INI (\d+) _STA (\d+) other (\d+)', text)
+        if summary is None:
+            problems.append('no namespace summary line from deviced')
+        elif int(summary[2]) == 0 or summary.group(3, 4, 5) != ('0', '0', '0'):
+            problems.append('unexpected namespace summary: ' + summary[0])
+        if not re.search(r'acpi: PCI root \\_SB_\.PCI0 segment 0 buses 00-ff, \d+ windows, DMA (direct|translated) \(0\)',
+                         text):
+            problems.append('deviced did not log the PCI root of QEMU virt')
+    return {'aml_side': side, 'problems': problems}
+
+
 def check_guest_errors(path):
     """Split QEMU's guest error log into lines of its ITS or GICv3 model and others."""
     lines = path.read_text(errors='replace').splitlines() if path.exists() else []
@@ -709,6 +736,9 @@ def main():
     parser.add_argument('--firmware', type=Path, help='Read-only UEFI code image')
     parser.add_argument('--firmware-vars', type=Path, help='UEFI variables template copied for this run')
     parser.add_argument('--arch', choices=['amd64', 'arm64'], default='amd64')
+    parser.add_argument('--machine', choices=['pc', 'q35'], default='pc',
+                        help='AMD64: the QEMU machine. q35 has the ICH9 chipset and a PCI Express root '
+                             'complex with ECAM')
     parser.add_argument('--iommu', choices=['none', 'smmuv3'], default='none',
                         help='ARM64: smmuv3 adds an SMMUv3 in front of the PCI root. '
                              '--smmu-case selects what the run expects')
@@ -746,6 +776,10 @@ def main():
         parser.error('--blank-ahci-disk requires AMD64')
     if args.arch == 'arm64' and args.ps2_input:
         parser.error('--ps2-input requires AMD64')
+    if args.arch == 'arm64' and args.machine != 'pc':
+        parser.error('--machine q35 requires AMD64')
+    if args.machine == 'q35' and args.esp is not None:
+        parser.error('--machine q35 boots the whole disk, without --esp')
     out = args.output.resolve()
     esp = args.esp.resolve() if args.esp else None
     disk = args.disk.resolve()
@@ -775,7 +809,7 @@ def main():
     if args.iommu == 'smmuv3':
         events += SMMU_TRACE_EVENTS
     (out / 'events.txt').write_text('\n'.join(events) + '\n')
-    machine = 'virt-11.1,gic-version=3' if args.arch == 'arm64' else 'pc'
+    machine = 'virt-11.1,gic-version=3' if args.arch == 'arm64' else args.machine
     smmu = []
     if args.iommu == 'smmuv3':
         # The SMMU is created with -device so that its stage property applies,
@@ -895,8 +929,8 @@ def main():
                 if not negative:
                     failures += [line for line in text.splitlines()
                                  if 'Failed to initialize Virtio block device:' in line]
-                boot_mounted = 'storage_ready_invocation(path=/boot)' in text
-                data_mounted = 'storage_ready_invocation(path=/data)' in text
+                boot_mounted = '__OnStorageReady(path=/boot)' in text
+                data_mounted = '__OnStorageReady(path=/data)' in text
                 direct_policy = 'coherent direct DMA limit=' in text
                 translated_policy = 'coherent translated DMA limit=' in text
                 dma_rejected = find_dma_refusal(args.smmu_case, text)
@@ -937,7 +971,7 @@ def main():
             storage = next(block['stats'] for block in blocks if block.get('device') == 'storage')
             trace = (out / 'trace.log').read_text(errors='replace')
             result = {'boot_complete': ready_at is not None, 'observed_seconds': observed,
-                      'arch': args.arch, 'iommu': args.iommu,
+                      'arch': args.arch, 'machine': machine, 'iommu': args.iommu,
                       'boot_mounted': boot_mounted, 'data_mounted': data_mounted,
                       'direct_policy': direct_policy, 'translated_policy': translated_policy,
                       'dma_rejected': dma_rejected,
@@ -965,6 +999,8 @@ def main():
             if args.arch == 'arm64':
                 result['guest_errors'] = check_guest_errors(out / 'guest-errors.log')
                 result['pass'] &= not result['guest_errors']['problems']
+                result['acpi'] = check_acpi_side(text)
+                result['pass'] &= not result['acpi']['problems']
                 if not negative:
                     result['message_interrupts'] = check_message_interrupts(args.iommu, text)
                     result['pass'] &= not result['message_interrupts']['problems']

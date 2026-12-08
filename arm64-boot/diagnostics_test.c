@@ -2,8 +2,12 @@
 // map summary, the merged range list, memory type lookup, the short names,
 // the MADT GIC decoding, the IORT walk and SMMUv3 fields, and for the
 // Zenbook checks the memory attribute names, the MCFG windows, the IORT check
-// that guards them, and the USB and MMU-500 register decoders. The production boot/uefi/diagnostics-data.c is
-// included as it is. It calls no firmware service.
+// that guards them, the USB and MMU-500 register decoders, the xHCI extended
+// capability walk, the MMU-500 context bank decoders, the page table walk and
+// its input addresses, and the survey of the whole MMU-500. Made-up values
+// are used, and the register values the Zenbook gave on 2026-12-07 as fixed
+// cases. The production boot/uefi/diagnostics-data.c is included as it is.
+// It calls no firmware service.
 // Built as a freestanding AArch64 program and run under qemu-aarch64.
 #include "../../boot/uefi/diagnostics-data.c"
 
@@ -753,9 +757,9 @@ __TestUsbDecoders(void)
     DiagnosticsDescribeDwc3Id(0x5533290aU, text);
     CHECK(__SameText(text, L"DWC_usb3 core, release 0x290a"));
     DiagnosticsDescribeDwc3Id(0x33310000U, text);
-    CHECK(__SameText(text, L"DWC_usb31 core (release not read)"));
-    DiagnosticsDescribeDwc3Id(0x33320000U, text);
-    CHECK(__SameText(text, L"DWC_usb32 core (release not read)"));
+    CHECK(__SameText(text, L"DWC_usb31 core, low 16 bits 0x0"));
+    DiagnosticsDescribeDwc3Id(0x3332abcdU, text);
+    CHECK(__SameText(text, L"DWC_usb32 core, low 16 bits 0xabcd"));
     DiagnosticsDescribeDwc3Id(0x12340000U, text);
     CHECK(__SameText(text, L"unknown core ID 0x1234"));
     DiagnosticsDescribeDwc3Id(0xffffffffU, text);
@@ -820,6 +824,155 @@ __TestUsbDecoders(void)
     CHECK(!DiagnosticsXhciLayout(0x01100010U, 0x06000840U, &operational, &ports));
     CHECK(!DiagnosticsXhciLayout(0x01100022U, 0x06000840U, &operational, &ports));
     CHECK(!DiagnosticsXhciLayout(0x01100020U, 0x00000840U, &operational, &ports));
+
+    // The values USB3 gave on the Zenbook in the first run (2026-12-07).
+    DiagnosticsDescribeDwc3Id(0x33313130U, text);
+    CHECK(__SameText(text, L"DWC_usb31 core, low 16 bits 0x3130"));
+    DiagnosticsDescribeDwc3Hwparams0(0x40208009U, text);
+    CHECK(__SameText(text, L"built for host only"));
+    DiagnosticsDescribeDwc3Gctl(0x00101005U, text);
+    CHECK(__SameText(text, L"port set to host"));
+    DiagnosticsDescribeXhciCapability(0x01200030U, text);
+    CHECK(__SameText(text, L"CAPLENGTH 0x30, xHCI version 1.20"));
+    DiagnosticsDescribeXhciHcsParams1(0x04000340U, text);
+    CHECK(__SameText(text, L"slots 64, interrupters 3, ports 4"));
+    DiagnosticsDescribeXhciHccParams1(0x0120ffc5U, text);
+    CHECK(__SameText(text, L"64-bit DMA, 64-byte contexts, extended capabilities at 0x480"));
+    DiagnosticsDescribeXhciCommand(0x1U, text);
+    CHECK(__SameText(text, L"run bit set (driver runs it)"));
+    DiagnosticsDescribeXhciStatus(0x18U, text);
+    CHECK(__SameText(text, L"running, event pending, port change"));
+    DiagnosticsDescribeXhciPort(0x00000e03U, text);
+    CHECK(__SameText(text, L"connected, enabled, powered, high speed, link U0"));
+    DiagnosticsDescribeXhciPort(0x000002a0U, text);
+    CHECK(__SameText(text, L"not connected, disabled, powered, link RxDetect"));
+    DiagnosticsDescribeXhciPort(0x00001203U, text);
+    CHECK(__SameText(text, L"connected, enabled, powered, SuperSpeed, link U0"));
+    CHECK(DiagnosticsXhciLayout(0x01200030U, 0x04000340U, &operational, &ports));
+    CHECK(operational == 0x30 && ports == 4);
+}
+
+// A made-up xHCI window for the extended capability walk. Reads past the
+// window are refused, and every read is counted.
+#define TEST_XHCI_WINDOW 0x8000U
+
+static UINT32 g_xhci[TEST_XHCI_WINDOW / 4];
+static UINT32 g_xhciReads;
+static UINT32 g_xhciRefuseAt;
+
+static BOOLEAN
+__ReadXhci(
+    VOID*   Context,
+    UINT32  Offset,
+    UINT32* Value)
+{
+    (VOID)Context;
+    if (Offset >= TEST_XHCI_WINDOW || (Offset & 3U) || (g_xhciRefuseAt && Offset == g_xhciRefuseAt)) {
+        return FALSE;
+    }
+    g_xhciReads++;
+    *Value = g_xhci[Offset / 4];
+    return TRUE;
+}
+
+static void
+__ResetXhci(
+    UINT32 Fill)
+{
+    UINT32 index;
+
+    for (index = 0; index < TEST_XHCI_WINDOW / 4; index++) {
+        g_xhci[index] = Fill;
+    }
+    g_xhciReads = 0;
+    g_xhciRefuseAt = 0;
+}
+
+// The extended capability walk: two supported protocol capabilities after a
+// legacy one, lists that run on or leave the window, and the texts.
+static void
+__TestXhciCapabilities(void)
+{
+    struct DiagnosticsXhciCapabilities list;
+    CHAR16                             text[DIAGNOSTICS_DECODE_LENGTH];
+
+    // Legacy support at 0x480 (next 4 words), USB 2.00 at 0x490 for ports 1
+    // and 2 (next 8 words), USB 3.10 at 0x4b0 for ports 3 and 4, the end.
+    __ResetXhci(0);
+    g_xhci[0x480 / 4] = 0x00000401U;
+    g_xhci[0x490 / 4] = 0x02000802U;
+    g_xhci[0x494 / 4] = 0x20425355U;
+    g_xhci[0x498 / 4] = 0x00000201U;
+    g_xhci[0x4b0 / 4] = 0x03100002U;
+    g_xhci[0x4b4 / 4] = 0x20425355U;
+    g_xhci[0x4b8 / 4] = 0x00000203U;
+    DiagnosticsWalkXhciCapabilities(0x0120ffc5U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListComplete && list.Count == 3);
+    CHECK(g_xhciReads == 7);
+    CHECK(list.Capabilities[0].Offset == 0x480 && list.Capabilities[0].Header == 0x00000401U);
+    CHECK(list.Capabilities[1].Offset == 0x490 && list.Capabilities[1].Ports == 0x00000201U);
+    CHECK(list.Capabilities[2].Offset == 0x4b0 && list.Capabilities[2].Name == 0x20425355U);
+    DiagnosticsDescribeXhciExtended(&list.Capabilities[0], text);
+    CHECK(__SameText(text, L"ID 1, USB legacy support"));
+    DiagnosticsDescribeXhciExtended(&list.Capabilities[1], text);
+    CHECK(__SameText(text, L"USB 2.00, ports 1 to 2"));
+    DiagnosticsDescribeXhciExtended(&list.Capabilities[2], text);
+    CHECK(__SameText(text, L"USB 3.10, ports 3 to 4"));
+    CHECK(__SameText(DiagnosticsXhciListEndText(list.End), L"end of the list"));
+
+    // One port, no ports, another name, and an ID that is not decoded.
+    list.Capabilities[0].Header = 0x03200002U;
+    list.Capabilities[0].Name = 0x20425355U;
+    list.Capabilities[0].Ports = 0x00000105U;
+    DiagnosticsDescribeXhciExtended(&list.Capabilities[0], text);
+    CHECK(__SameText(text, L"USB 3.20, port 5"));
+    list.Capabilities[0].Ports = 0x00000005U;
+    list.Capabilities[0].Name = 0x12345678U;
+    DiagnosticsDescribeXhciExtended(&list.Capabilities[0], text);
+    CHECK(__SameText(text, L"protocol 3.20, no ports, name is not \"USB \""));
+    list.Capabilities[0].Header = 0x0000000aU;
+    DiagnosticsDescribeXhciExtended(&list.Capabilities[0], text);
+    CHECK(__SameText(text, L"ID 10"));
+
+    // No list at all.
+    DiagnosticsWalkXhciCapabilities(0x0000ffc5U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListEmpty && list.Count == 0);
+
+    // A block that answers the same word everywhere never ends its list. The
+    // walk stops after 16 capabilities.
+    __ResetXhci(0x00000101U);
+    DiagnosticsWalkXhciCapabilities(0x0120ffc5U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListTooLong && list.Count == DIAGNOSTICS_XHCI_CAPABILITY_LIMIT);
+    CHECK(list.Capabilities[15].Offset == 0x480 + 15 * 4);
+    CHECK(g_xhciReads == DIAGNOSTICS_XHCI_CAPABILITY_LIMIT);
+
+    // A list whose next capability lies past the window, and a protocol
+    // capability whose three words do not fit in it.
+    __ResetXhci(0);
+    g_xhci[0x7ffc / 4] = 0x00000101U;
+    DiagnosticsWalkXhciCapabilities(0x1fff0000U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListOutside && list.Count == 1);
+    __ResetXhci(0);
+    g_xhci[0x7ff8 / 4] = 0x00000002U;
+    DiagnosticsWalkXhciCapabilities(0x1ffe0000U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListOutside && list.Count == 0);
+    CHECK(g_xhciReads == 1);
+
+    // A long jump ends outside the window too.
+    __ResetXhci(0);
+    g_xhci[0x7c08 / 4] = 0x0000ff01U;
+    DiagnosticsWalkXhciCapabilities(0x1f020000U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListOutside && list.Count == 1);
+
+    // A block that reads all bits set, and a refused read.
+    __ResetXhci(0xffffffffU);
+    DiagnosticsWalkXhciCapabilities(0x0120ffc5U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListNoAnswer && list.Count == 0);
+    __ResetXhci(0);
+    g_xhci[0x480 / 4] = 0x00000202U;
+    g_xhciRefuseAt = 0x488;
+    DiagnosticsWalkXhciCapabilities(0x0120ffc5U, TEST_XHCI_WINDOW, __ReadXhci, NULL, &list);
+    CHECK(list.End == DiagnosticsXhciListReadFailed && list.Count == 0);
 }
 
 // sIDR0 with stream matching, 64 slots, 15 stream ID bits and both stages.
@@ -941,11 +1094,565 @@ __TestMmu500(void)
     CHECK(__SameText(text, L"type 3 (reserved)"));
 }
 
+// The MMU-500 values the Zenbook gave in the first run (2026-12-07): sCR0,
+// sIDR0, and the SMR of each USB stream with its S2CR (context bank 2).
+#define ZENBOOK_SCR0  0x00240406U
+#define ZENBOOK_SIDR0 0x7c017ebaU
+#define ZENBOOK_S2CR  0x03000002U
+#define ZENBOOK_SLOTS 186U
+
+static void
+__ZenbookSlots(void)
+{
+    memset(g_smrs, 0, sizeof(g_smrs));
+    memset(g_s2crs, 0, sizeof(g_s2crs));
+    g_smrs[7] = 0x80001420U;
+    g_smrs[8] = 0x80001460U;
+    g_smrs[9] = 0x80000420U;
+    g_smrs[10] = 0x80000da0U;
+    g_smrs[11] = 0x80000ce0U;
+    g_s2crs[7] = ZENBOOK_S2CR;
+    g_s2crs[8] = ZENBOOK_S2CR;
+    g_s2crs[9] = ZENBOOK_S2CR;
+    g_s2crs[10] = ZENBOOK_S2CR;
+    g_s2crs[11] = ZENBOOK_S2CR;
+}
+
+// The Zenbook's MMU-500 values through the existing decoders.
+static void
+__TestMmu500Zenbook(void)
+{
+    struct DiagnosticsMmu500Stream stream;
+    CHAR16                         text[DIAGNOSTICS_DECODE_LENGTH];
+    static const UINT32            streams[] = { 0x1420, 0x1460, 0x420, 0xda0, 0xce0 };
+    UINT32                         index;
+
+    __ZenbookSlots();
+    DiagnosticsDescribeMmu500Scr0(ZENBOOK_SCR0, text);
+    CHECK(__SameText(text, L"CLIENTPD 0 (unit on), unmatched streams fault, conflicts fault"));
+    DiagnosticsDescribeMmu500Sidr0(ZENBOOK_SIDR0, text);
+    CHECK(__SameText(text, L"stream matching, 186 SMRs, 15 stream ID bits, stages S1 S2"));
+    CHECK(DiagnosticsMmu500SlotCount(ZENBOOK_SIDR0) == ZENBOOK_SLOTS);
+
+    DiagnosticsFindMmu500Stream(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, 0xda0, &stream);
+    DiagnosticsDescribeMmu500Stream(&stream, text);
+    CHECK(__SameText(text, L"SMR10 matches: translate, context bank 2"));
+    for (index = 0; index < sizeof(streams) / sizeof(streams[0]); index++) {
+        DiagnosticsFindMmu500Stream(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, streams[index],
+            &stream);
+        CHECK(stream.Route == DiagnosticsMmu500Matched && stream.Slot == 7 + index);
+        CHECK(stream.S2cr == ZENBOOK_S2CR);
+    }
+}
+
+// The context bank page layout from sIDR1, and the ID and bank register
+// decoders, on made-up values.
+static void
+__TestMmu500Bank(void)
+{
+    struct DiagnosticsMmu500Layout layout;
+    CHAR16                         text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT64                         offset;
+    // 64 KiB pages, NUMPAGENDXB 3 (16 global pages), 2 stage 2 only banks,
+    // 16 banks.
+    UINT32                         sidr1 = (1U << 31) | (3U << 28) | (2U << 16) | 16U;
+
+    CHECK(DiagnosticsMmu500BankOffset(sidr1, 2, 0x200000, &layout, &offset) == DiagnosticsMmu500BankOk);
+    CHECK(layout.PageSize == 0x10000 && layout.GlobalPages == 16 && layout.ContextBase == 0x100000);
+    CHECK(layout.ContextCount == 16 && layout.Stage2Count == 2);
+    CHECK(offset == 0x120000);
+    CHECK(DiagnosticsMmu500BankOffset(sidr1, 15, 0x200000, &layout, &offset) == DiagnosticsMmu500BankOk);
+    CHECK(offset == 0x1f0000);
+
+    // The bank's whole page must lie inside the IORT length.
+    CHECK(DiagnosticsMmu500BankOffset(sidr1, 2, 0x12ffff, &layout, &offset) == DiagnosticsMmu500BankOutsideSpan);
+    CHECK(offset == 0);
+    CHECK(DiagnosticsMmu500BankOffset(sidr1, 2, 0x130000, &layout, &offset) == DiagnosticsMmu500BankOk);
+    CHECK(DiagnosticsMmu500BankOffset(sidr1, 2, 0, &layout, &offset) == DiagnosticsMmu500BankOutsideSpan);
+    CHECK(DiagnosticsMmu500BankOffset(sidr1, 16, 0x200000, &layout, &offset) == DiagnosticsMmu500BankMissing);
+    CHECK(DiagnosticsMmu500BankOffset(sidr1 + 1, 16, 0x200000, &layout, &offset) == DiagnosticsMmu500BankBadLayout);
+    CHECK(DiagnosticsMmu500BankOffset(sidr1 & ~0xffU, 0, 0x200000, &layout, &offset) ==
+        DiagnosticsMmu500BankBadLayout);
+    CHECK(DiagnosticsMmu500BankOffset(0xffffffffU, 0, 0x200000, &layout, &offset) == DiagnosticsMmu500BankNoAnswer);
+
+    // 4 KiB pages and 256 global pages: the banks start at 1 MiB, 4 KiB apart.
+    CHECK(DiagnosticsMmu500BankOffset((7U << 28) | 32U, 1, 0x200000, &layout, &offset) == DiagnosticsMmu500BankOk);
+    CHECK(layout.PageSize == 0x1000 && layout.GlobalPages == 256 && offset == 0x101000);
+    CHECK(__SameText(DiagnosticsMmu500BankCheckText(DiagnosticsMmu500BankMissing),
+        L"the bank number is not below sIDR1.NUMCB"));
+
+    DiagnosticsDescribeMmu500Sidr1(sidr1, text);
+    CHECK(__SameText(text, L"64 KiB pages, 16 global pages, 16 context banks (2 stage 2 only)"));
+    DiagnosticsDescribeMmu500Sidr2(0x5055U, text);
+    CHECK(__SameText(text, L"input 48 bits, output 48 bits, granules 4K 64K"));
+    DiagnosticsDescribeMmu500Sidr2(0x2042U | (1U << 13), text);
+    CHECK(__SameText(text, L"input 40 bits, output 44 bits, granules 16K"));
+    DiagnosticsDescribeMmu500Sidr2(0x7U, text);
+    CHECK(__SameText(text, L"input code 7, output 32 bits, granules"));
+    DiagnosticsDescribeMmu500Sidr7(0x24U, text);
+    CHECK(__SameText(text, L"r2p4, a revision the driver accepts"));
+    DiagnosticsDescribeMmu500Sidr7(0x10U, text);
+    CHECK(__SameText(text, L"r1p0, a revision the driver accepts"));
+    DiagnosticsDescribeMmu500Sidr7(0x23U, text);
+    CHECK(__SameText(text, L"r2p3, NOT a revision the driver accepts"));
+
+    DiagnosticsDescribeMmu500Cbar(0x00000003U, text);
+    CHECK(__SameText(text, L"stage 2 only, VMID 3"));
+    DiagnosticsDescribeMmu500Cbar(0x00010000U, text);
+    CHECK(__SameText(text, L"stage 1, stage 2 bypass, VMID 0"));
+    DiagnosticsDescribeMmu500Cbar(0x00020005U, text);
+    CHECK(__SameText(text, L"stage 1, stage 2 fault, VMID 5"));
+    DiagnosticsDescribeMmu500Cbar(0xff03ff00U, text);
+    CHECK(__SameText(text, L"nested, stage 1 then 2, VMID 0"));
+    CHECK(DiagnosticsMmu500BankTypeOf(0x00010000U) == DiagnosticsMmu500BankStage1Bypass);
+    DiagnosticsDescribeMmu500Cba2r(1, text);
+    CHECK(__SameText(text, L"VA64 1, AArch64 tables"));
+    DiagnosticsDescribeMmu500Cba2r(0xfffffffeU, text);
+    CHECK(__SameText(text, L"VA64 0, AArch32 tables"));
+
+    DiagnosticsDescribeMmu500Sctlr(0x21U, text);
+    CHECK(__SameText(text, L"M 1, translation on, fault ends the access, CFRE"));
+    DiagnosticsDescribeMmu500Sctlr(0xc0U, text);
+    CHECK(__SameText(text, L"M 0, translation off, stall on fault, CFIE"));
+    DiagnosticsDescribeMmu500Fsr(0, text);
+    CHECK(__SameText(text, L"no fault recorded"));
+    DiagnosticsDescribeMmu500Fsr(0x80000002U, text);
+    CHECK(__SameText(text, L"TF MULTI"));
+    DiagnosticsDescribeMmu500Fsr(0x400001fcU, text);
+    CHECK(__SameText(text, L"AFF PF EF TLBMCF TLBLKF ASF UUT SS"));
+
+    DiagnosticsDescribeMmu500Tcr(0x2U, (2U << 16) | (1U << 6) | 24U, text);
+    CHECK(__SameText(text, L"T0SZ 24 (40-bit input), TG0 4K, SL0 1, PS 2"));
+    DiagnosticsDescribeMmu500Tcr(0x10000U, (1U << 23) | (1U << 14) | 25U, text);
+    CHECK(__SameText(text, L"T0SZ 25 (39-bit input), TG0 64K, EPD0 0, EPD1 1"));
+}
+
+// Page tables for the walk tests: 8 pages of RAM at 0x80000000. Reads go
+// through DiagnosticsIsReadableRam on g_walkMap, as the loader's do.
+#define TEST_TABLE_BASE  0x80000000ULL
+#define TEST_TABLE_PAGES 8U
+
+static UINT64                      g_tables[TEST_TABLE_PAGES][512] __attribute__((aligned(4096)));
+static struct DiagnosticsMemoryMap g_walkMap;
+
+static BOOLEAN
+__ReadTable(
+    VOID*   Context,
+    UINT64  Address,
+    UINT64* Value)
+{
+    (VOID)Context;
+    if (!DiagnosticsIsReadableRam(&g_walkMap, Address, 8)) {
+        return FALSE;
+    }
+    CHECK(Address >= TEST_TABLE_BASE && Address - TEST_TABLE_BASE < sizeof(g_tables));
+    *Value = g_tables[0][(Address - TEST_TABLE_BASE) / 8];
+    return TRUE;
+}
+
+static void
+__Walk(
+    const struct DiagnosticsTableWalk* Walk,
+    UINT64                             Input,
+    struct DiagnosticsWalkResult*      Result,
+    CHAR16*                            Text)
+{
+    DiagnosticsWalkTable(Walk, Input, __ReadTable, NULL, Result);
+    DiagnosticsDescribeWalk(Walk, Input, Result, Text);
+}
+
+// Which bank registers allow a walk, and where it starts.
+static void
+__TestWalkSetup(void)
+{
+    struct DiagnosticsMmu500Bank bank;
+    struct DiagnosticsTableWalk  walk;
+    CHAR16                       text[DIAGNOSTICS_DECODE_LENGTH];
+
+    // Stage 2, 40-bit input, SL0 1: level 1 with two concatenated tables.
+    bank.Cbar = 0x2;
+    bank.Cba2r = 1;
+    bank.Sctlr = 0x21;
+    bank.Tcr = (2U << 16) | (1U << 6) | 24U;
+    bank.Ttbr0 = TEST_TABLE_BASE;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady && walk.Stage == DiagnosticsWalkStage2);
+    CHECK(walk.InputBits == 40 && walk.StartLevel == 1 && walk.StartBits == 10 && walk.Root == TEST_TABLE_BASE);
+    DiagnosticsDescribeWalkSetup(&walk, text);
+    CHECK(__SameText(text, L"stage 2, 4 KiB granule, 40-bit input, walk starts at level 1 at 0x80000000"));
+
+    // SL0 0 starts at level 2, which would need 19 bits there. SL0 3 is not
+    // decoded.
+    bank.Tcr = (2U << 16) | 24U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkStartLevel);
+    bank.Tcr = (3U << 6) | 24U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkStartLevel);
+    DiagnosticsDescribeWalkSetup(&walk, text);
+    CHECK(__SameText(text, L"walk skipped: SL0 does not fit the input size"));
+
+    // Stage 2, 48-bit input from level 0.
+    bank.Tcr = (2U << 6) | 16U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady && walk.StartLevel == 0 && walk.StartBits == 9);
+
+    // Translation off, AArch32 tables, a 64 KiB or 16 KiB granule, and an
+    // input size outside 25 to 48 bits.
+    bank.Tcr = (1U << 6) | 24U;
+    bank.Sctlr = 0x20;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkTranslationOff);
+    DiagnosticsDescribeWalkSetup(&walk, text);
+    CHECK(__SameText(text, L"translation off (SCTLR.M 0): DMA passes through untranslated"));
+    bank.Sctlr = 0x1;
+    bank.Cba2r = 0;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkAArch32);
+    bank.Cba2r = 1;
+    bank.Tcr = (1U << 14) | (1U << 6) | 24U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkGranule);
+    DiagnosticsDescribeWalkSetup(&walk, text);
+    CHECK(__SameText(text, L"walk skipped: the granule is not 4 KiB"));
+    bank.Tcr = (2U << 14) | (1U << 6) | 24U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkGranule);
+    bank.Tcr = (2U << 6) | 12U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkInputSize);
+    DiagnosticsDescribeWalkSetup(&walk, text);
+    CHECK(__SameText(text, L"walk skipped: input size 52 bits is outside 25 to 48"));
+    bank.Tcr = 40U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkInputSize);
+
+    // Stage 1: the start level follows the input size, and the ASID and CnP
+    // bits of TTBR0 are not part of the table address.
+    bank.Cbar = 0x10000;
+    bank.Tcr = 25U;
+    bank.Ttbr0 = (5ULL << 48) | 0x80004000ULL | 1U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady && walk.Stage == DiagnosticsWalkStage1);
+    CHECK(walk.InputBits == 39 && walk.StartLevel == 1 && walk.StartBits == 9 && walk.Root == 0x80004000ULL);
+    bank.Tcr = 24U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady && walk.StartLevel == 0 && walk.StartBits == 1);
+    bank.Tcr = 32U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady && walk.StartLevel == 1 && walk.StartBits == 2);
+    bank.Tcr = 34U;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady && walk.StartLevel == 2 && walk.StartBits == 9);
+    bank.Tcr = 25U | (1U << 7);
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkTtbr0Off);
+    DiagnosticsDescribeWalkSetup(&walk, text);
+    CHECK(__SameText(text, L"walk skipped: EPD0 1, TTBR0 is never walked, DMA faults"));
+    bank.Tcr = 25U | (1U << 23);
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady);
+}
+
+// The table walk on made-up tables: blocks and pages, one-to-one and not,
+// unmapped at each level, tables outside readable memory and the input range.
+static void
+__TestTableWalk(void)
+{
+    struct DiagnosticsMmu500Bank bank;
+    struct DiagnosticsTableWalk  walk;
+    struct DiagnosticsTableWalk  outside;
+    struct DiagnosticsWalkResult result;
+    CHAR16                       text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT64*                      level1 = g_tables[0];
+
+    g_mapCount = 0;
+    __AddDescriptor(EfiConventionalMemory, TEST_TABLE_BASE, TEST_TABLE_PAGES, 0xf);
+    __AddDescriptor(EfiReservedMemoryType, 0xf0000000, 1, 0xf);
+    __AddDescriptor(EfiPalCode, 0xe0000000, 1, 0xf);
+    g_walkMap = __Map();
+    memset(g_tables, 0, sizeof(g_tables));
+
+    // The rule for which memory a walk may read.
+    CHECK(DiagnosticsIsReadableRam(&g_walkMap, TEST_TABLE_BASE, 8));
+    CHECK(DiagnosticsIsReadableRam(&g_walkMap, TEST_TABLE_BASE + 0x7ff8, 8));
+    CHECK(!DiagnosticsIsReadableRam(&g_walkMap, TEST_TABLE_BASE + 0x7ffc, 8));
+    CHECK(!DiagnosticsIsReadableRam(&g_walkMap, TEST_TABLE_BASE, 0));
+    CHECK(!DiagnosticsIsReadableRam(&g_walkMap, 0xf0000000, 8));
+    CHECK(!DiagnosticsIsReadableRam(&g_walkMap, 0xe0000000, 8));
+    CHECK(!DiagnosticsIsReadableRam(&g_walkMap, 0x70000000, 8));
+
+    // Stage 2, 40-bit input: level 1 is pages 0 and 1 (1024 entries).
+    // 0x80000000: a level 2 table on page 2 with a 2 MiB block, read/write.
+    //   Bit 52 of the table entry is ignored by the hardware.
+    // 0x80200000: a level 3 table on page 3 with a read-only page elsewhere.
+    // 0x40000000: a 1 GiB block with AF 0. 0xc0000000: write only.
+    // 0x140000000: no access. 0x100000000: a table in reserved memory.
+    // 1 << 39: entry 512, on page 1, a 1 GiB block.
+    level1[2] = 0x80002000ULL | 3U | (1ULL << 52);
+    g_tables[2][0] = 0x80000000ULL | 1U | 0xc0U | 0x400U;
+    g_tables[2][1] = 0x80003000ULL | 3U;
+    g_tables[3][0] = 0x90000000ULL | 3U | 0x40U | 0x400U;
+    g_tables[3][2] = 0x91000000ULL | 1U | 0xc0U | 0x400U;
+    level1[1] = 0x40000000ULL | 1U | 0xc0U;
+    level1[3] = 0xc0000000ULL | 1U | 0x80U | 0x400U;
+    level1[5] = 0x140000000ULL | 1U | 0x400U;
+    level1[4] = 0xf0000000ULL | 3U;
+    g_tables[1][0] = (1ULL << 39) | 1U | 0xc0U | 0x400U;
+
+    bank.Cbar = 0x2;
+    bank.Cba2r = 1;
+    bank.Sctlr = 0x21;
+    bank.Tcr = (2U << 16) | (1U << 6) | 24U;
+    bank.Ttbr0 = TEST_TABLE_BASE;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady);
+
+    __Walk(&walk, 0x80001234ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Level == 2 && result.Output == 0x80001234ULL);
+    CHECK(result.Bytes == 0x200000 && result.Access == DiagnosticsWalkReadWrite && result.AccessFlag == 1);
+    CHECK(result.Entry == g_tables[2][0] && result.EntryAddress == 0x80002000ULL);
+    CHECK(__SameText(text, L"maps to 0x80001234 (one-to-one), read/write, 2 MiB block"));
+
+    __Walk(&walk, 0x80200010ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Level == 3 && result.Output == 0x90000010ULL);
+    CHECK(result.Bytes == 0x1000 && result.Access == DiagnosticsWalkReadOnly);
+    CHECK(__SameText(text, L"maps to 0x90000010 (NOT one-to-one), read only, 4 KiB page"));
+
+    __Walk(&walk, 0x40000000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Level == 1 && result.AccessFlag == 0);
+    CHECK(__SameText(text, L"maps to 0x40000000 (one-to-one), read/write, 1 GiB block, AF 0"));
+    __Walk(&walk, 0xc0000000ULL, &result, text);
+    CHECK(result.Access == DiagnosticsWalkWriteOnly);
+    __Walk(&walk, 0x140000000ULL, &result, text);
+    CHECK(result.Access == DiagnosticsWalkNoAccess);
+    CHECK(__SameText(text, L"maps to 0x140000000 (one-to-one), no access, 1 GiB block"));
+    __Walk(&walk, 1ULL << 39, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Output == (1ULL << 39));
+    CHECK(result.EntryAddress == TEST_TABLE_BASE + 0x1000);
+
+    // Not mapped at levels 1, 2 and 3, and a block entry at level 3.
+    __Walk(&walk, 0, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkNotMapped && result.Level == 1);
+    CHECK(__SameText(text, L"not mapped at level 1"));
+    __Walk(&walk, 0x80400000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkNotMapped && result.Level == 2);
+    __Walk(&walk, 0x80201000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkNotMapped && result.Level == 3);
+    __Walk(&walk, 0x80202000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkNotMapped && result.Level == 3 && result.Entry == g_tables[3][2]);
+    CHECK(__SameText(text, L"not mapped at level 3"));
+
+    // A table in reserved memory, a root outside the map, and an address
+    // above the input range.
+    __Walk(&walk, 0x100000000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkTableNotRead && result.Level == 2);
+    CHECK(__SameText(text, L"level 2 entry at 0xf0000000 not read: not RAM the loader may read"));
+    outside = walk;
+    outside.Root = 0x70000000ULL;
+    __Walk(&outside, 0x80000000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkTableNotRead && result.Level == 1);
+    CHECK(result.EntryAddress == 0x70000010ULL);
+    __Walk(&walk, 1ULL << 40, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkOutsideInput);
+    CHECK(__SameText(text, L"outside the 40-bit input range, DMA there faults"));
+
+    // Stage 1, 39-bit input from level 1 on page 4. A table entry with
+    // APTable[1] makes the block below it read only, and so does AP[2].
+    g_tables[4][2] = 0x80005000ULL | 3U | (1ULL << 62);
+    g_tables[5][0] = 0x80000000ULL | 1U | 0x400U;
+    g_tables[4][1] = 0x40000000ULL | 1U | 0x400U;
+    g_tables[4][3] = 0xc0000000ULL | 1U | 0x80U | 0x400U;
+    bank.Cbar = 0x10000;
+    bank.Tcr = 25U;
+    bank.Ttbr0 = (5ULL << 48) | 0x80004000ULL;
+    DiagnosticsMmu500WalkSetup(&bank, &walk);
+    CHECK(walk.Setup == DiagnosticsWalkReady);
+    __Walk(&walk, 0x80000000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Level == 2 && result.Access == DiagnosticsWalkReadOnly);
+    __Walk(&walk, 0x40000000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Access == DiagnosticsWalkReadWrite);
+    __Walk(&walk, 0xc0000000ULL, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkMapped && result.Access == DiagnosticsWalkReadOnly);
+    __Walk(&walk, 1ULL << 39, &result, text);
+    CHECK(result.Answer == DiagnosticsWalkOutsideInput);
+}
+
+// The input addresses the walk looks up, picked from a memory map.
+static void
+__TestWalkProbes(void)
+{
+    struct DiagnosticsMemoryMap  map;
+    struct DiagnosticsWalkProbes probes;
+
+    g_mapCount = 0;
+    __AddDescriptor(EfiLoaderData, 0x70000000, 16, 0xf);
+    __AddDescriptor(EfiConventionalMemory, 0x80000000, 16, 0xf);
+    __AddDescriptor(EfiConventionalMemory, 0x81000000, 0x101, 0xf);
+    __AddDescriptor(EfiConventionalMemory, 0xffff0000, 0x20, 0xf);
+    __AddDescriptor(EfiReservedMemoryType, 0x100010000, 0x10, 0xf);
+    __AddDescriptor(EfiLoaderData, 0x880000000, 0x100, 0xf);
+    __AddDescriptor(EfiReservedMemoryType, 0x900000000, 0x100, 0xf);
+    map = __Map();
+
+    DiagnosticsPickWalkProbes(&map, 0x80200000, &probes);
+    CHECK(probes.Present[DiagnosticsProbeLowestConventional]);
+    CHECK(probes.Address[DiagnosticsProbeLowestConventional] == 0x80000000);
+    CHECK(probes.Address[DiagnosticsProbeMiddleOfLargest] == 0x81080000);
+    CHECK(probes.Address[DiagnosticsProbeKernelImage] == 0x80200000);
+    CHECK(probes.Present[DiagnosticsProbeFirstAbove4G]);
+    CHECK(probes.Address[DiagnosticsProbeFirstAbove4G] == 0x100000000ULL);
+    CHECK(probes.Address[DiagnosticsProbeHighestPage] == 0x8800ff000ULL);
+    CHECK(__SameText(DiagnosticsWalkProbeName(DiagnosticsProbeFirstAbove4G), L"first above 4G"));
+
+    // Without RAM above 4 GiB and without a kernel address.
+    g_mapCount = 0;
+    __AddDescriptor(EfiConventionalMemory, 0x80000000, 16, 0xf);
+    __AddDescriptor(EfiReservedMemoryType, 0x100000000, 16, 0xf);
+    map = __Map();
+    DiagnosticsPickWalkProbes(&map, 0, &probes);
+    CHECK(!probes.Present[DiagnosticsProbeFirstAbove4G] && !probes.Present[DiagnosticsProbeKernelImage]);
+    CHECK(probes.Address[DiagnosticsProbeHighestPage] == 0x8000f000);
+
+    // RAM that starts above 4 GiB.
+    g_mapCount = 0;
+    __AddDescriptor(EfiBootServicesData, 0x180000000, 16, 0xf);
+    __AddDescriptor(EfiConventionalMemory, 0x140000000, 16, 0xf);
+    map = __Map();
+    DiagnosticsPickWalkProbes(&map, 0, &probes);
+    CHECK(probes.Address[DiagnosticsProbeFirstAbove4G] == 0x140000000ULL);
+    CHECK(probes.Address[DiagnosticsProbeLowestConventional] == 0x140000000ULL);
+
+    map.Stride = 0;
+    DiagnosticsPickWalkProbes(&map, 0x80200000, &probes);
+    CHECK(!probes.Present[DiagnosticsProbeKernelImage] && !probes.Present[DiagnosticsProbeHighestPage]);
+}
+
+static UINTN
+__TextLength(
+    CONST CHAR16* Text)
+{
+    UINTN length = 0;
+
+    while (Text[length]) {
+        length++;
+    }
+    return length;
+}
+
+static UINT32
+__CountCharacter(
+    CONST CHAR16* Text,
+    CHAR16        Character)
+{
+    UINT32 count = 0;
+
+    while (*Text) {
+        count += *Text++ == Character;
+    }
+    return count;
+}
+
+// The survey of the whole MMU-500 and the lists it prints.
+static void
+__TestMmu500Survey(void)
+{
+    struct DiagnosticsMmu500Survey survey;
+    CHAR16                         text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT32                         cursor;
+    UINT32                         lines;
+    UINT32                         entries;
+    UINT32                         slot;
+
+    // The Zenbook: five valid slots, all through context bank 2.
+    __ZenbookSlots();
+    DiagnosticsSurveyMmu500(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, &survey);
+    CHECK(survey.Valid == 5 && survey.Translate == 5 && survey.Bypass == 0 && survey.Fault == 0);
+    CHECK(survey.BanksUsed == 1 && survey.BankStreams[2] == 5);
+    cursor = 0;
+    CHECK(DiagnosticsMmu500SurveyLine(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, &cursor, text));
+    CHECK(__SameText(text, L"  1420/0 T2      1460/0 T2      420/0 T2       da0/0 T2       ce0/0 T2"));
+    CHECK(!DiagnosticsMmu500SurveyLine(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, &cursor,
+        text));
+    CHECK(cursor == ZENBOOK_SLOTS);
+    cursor = 0;
+    CHECK(DiagnosticsMmu500BankLine(&survey, &cursor, text));
+    CHECK(__SameText(text, L"  bank 2: 5 streams"));
+    CHECK(!DiagnosticsMmu500BankLine(&survey, &cursor, text));
+
+    // All 186 slots valid, with every type: 38 lines of at most five
+    // entries, each line within 79 characters, every slot listed once.
+    for (slot = 0; slot < ZENBOOK_SLOTS; slot++) {
+        g_smrs[slot] = (1U << 31) | (0x7fffU << 16) | (0x7000U + slot);
+        g_s2crs[slot] = slot % 4 == 0 ? (slot % 7) : slot % 4 == 1 ? (1U << 16) :
+            slot % 4 == 2 ? (2U << 16) : (3U << 16);
+    }
+    DiagnosticsSurveyMmu500(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, &survey);
+    CHECK(survey.Valid == 186 && survey.Translate == 47 && survey.Bypass == 47);
+    CHECK(survey.Fault == 46 && survey.Reserved == 46 && survey.BanksUsed == 7);
+    cursor = 0;
+    lines = 0;
+    entries = 0;
+    while (DiagnosticsMmu500SurveyLine(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, ZENBOOK_SLOTS, &cursor,
+        text)) {
+        lines++;
+        entries += __CountCharacter(text, L'/');
+        CHECK(__TextLength(text) <= 79);
+        CHECK(__CountCharacter(text, L'/') == (lines == 38 ? 1 : 5));
+        if (lines == 1) {
+            CHECK(__SameText(text, L"  7000/7fff T0   7001/7fff B    7002/7fff F    7003/7fff R    7004/7fff T4"));
+        }
+    }
+    CHECK(lines == 38 && entries == 186 && cursor == ZENBOOK_SLOTS);
+
+    // Seven banks in use go on three lines.
+    cursor = 0;
+    lines = 0;
+    while (DiagnosticsMmu500BankLine(&survey, &cursor, text)) {
+        lines++;
+        CHECK(__TextLength(text) <= 79);
+        if (lines == 1) {
+            CHECK(__SameText(text, L"  bank 0: 7 streams, bank 1: 7 streams, bank 2: 7 streams"));
+        }
+    }
+    CHECK(lines == 3);
+
+    // Invalid slots are left out. More slots than an SMMUv2 can have are cut.
+    memset(g_smrs, 0, sizeof(g_smrs));
+    memset(g_s2crs, 0, sizeof(g_s2crs));
+    g_smrs[0] = 0x00000da0U;
+    g_smrs[255] = 0x80000420U;
+    g_s2crs[255] = 1U << 16;
+    DiagnosticsSurveyMmu500(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, 1000, &survey);
+    CHECK(survey.Valid == 1 && survey.Bypass == 1 && survey.BanksUsed == 0);
+    cursor = 0;
+    CHECK(DiagnosticsMmu500SurveyLine(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, 1000, &cursor, text));
+    CHECK(__SameText(text, L"  420/0 B"));
+    CHECK(cursor == DIAGNOSTICS_MMU500_MAX_SLOTS);
+    cursor = 0;
+    CHECK(!DiagnosticsMmu500BankLine(&survey, &cursor, text));
+
+    // With extended IDs, S2CR.EXIDVALID marks a valid slot and the ID and
+    // mask are 16 bits.
+    g_smrs[255] = 0;
+    g_smrs[3] = (0xfU << 16) | 0x8da0U;
+    g_s2crs[3] = (1U << 10) | 3U;
+    DiagnosticsSurveyMmu500(ZENBOOK_SCR0, ZENBOOK_SIDR0, g_smrs, g_s2crs, 64, &survey);
+    CHECK(survey.Valid == 0);
+    DiagnosticsSurveyMmu500(ZENBOOK_SCR0 | (1U << 3), ZENBOOK_SIDR0 | (1U << 8), g_smrs, g_s2crs, 64, &survey);
+    CHECK(survey.Valid == 1 && survey.BankStreams[3] == 1);
+    cursor = 0;
+    CHECK(DiagnosticsMmu500SurveyLine(ZENBOOK_SCR0 | (1U << 3), ZENBOOK_SIDR0 | (1U << 8), g_smrs, g_s2crs, 64,
+        &cursor, text));
+    CHECK(__SameText(text, L"  8da0/f T3"));
+}
+
 void
 _start(void)
 {
     static const char message[] = "UEFI loader diagnostics decoding (memory map, MADT, IORT, SMMUv3 fields, "
-                                  "MCFG, Zenbook check, USB and MMU-500 fields): PASS\n";
+                                  "MCFG, Zenbook check, USB and MMU-500 fields, xHCI capabilities, "
+                                  "context banks, table walk, MMU-500 survey): PASS\n";
 
     __TestSummary();
     __TestRanges();
@@ -957,7 +1664,14 @@ _start(void)
     __TestMcfg();
     __TestZenbookGate();
     __TestUsbDecoders();
+    __TestXhciCapabilities();
     __TestMmu500();
+    __TestMmu500Zenbook();
+    __TestMmu500Bank();
+    __TestWalkSetup();
+    __TestTableWalk();
+    __TestWalkProbes();
+    __TestMmu500Survey();
 
     __Syscall(SYSCALL_WRITE, STANDARD_OUTPUT, (long)message, sizeof(message) - 1);
     __Syscall(SYSCALL_EXIT, 0, 0, 0);

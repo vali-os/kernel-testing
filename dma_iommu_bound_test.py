@@ -101,7 +101,7 @@ def run_mutations(output, flags, sources, environment):
         ("accept unused device entries", "kernel/api/dma_domain.c",
          "if (parameters->Devices[i] != 0) {", "if (false) {"),
         ("skip the start wait", "kernel/api/dma_domain.c",
-         "status = ArchIommuWaitStarted();", "status = OS_EOK;"),
+         "status = DMAIOMMUStartWait();", "status = OS_EOK;"),
         ("accept requesters on two units", "kernel/api/dma_domain.c",
          "if (unit != NULL && route.Unit != unit) {", "if (false) {"),
         ("ignore route limits", "kernel/api/dma_domain.c",

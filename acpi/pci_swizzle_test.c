@@ -1,4 +1,6 @@
 #include "../../services/deviced/bus/pci/interrupts.c"
+// PciAcpiQuery asks the AcpiQueryPci fake below, as when the kernel runs AML.
+#include "../../services/deviced/bus/pci/acpi-query.c"
 #include <assert.h>
 #include <stdio.h>
 #include <stdarg.h>

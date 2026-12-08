@@ -32,21 +32,16 @@ def main():
             if f"ctt_netadapter_{retired}(" in header:
                 raise AssertionError(f"retired v1 method {retired} was regenerated")
         # ASan retains protocol callback tables as instrumented globals even if
-        # the harness never registers them. Supply aborting callbacks for the
-        # unrelated operations using their generated signatures, not duplicates
-        # of the schema. Accidentally dispatching one must fail the test.
-        implemented = {"ctt_netadapter_event_" + name + "_invocation" for name in
-                       ("batch_admitted", "completions", "drain_end", "ack_progress")}
-        stubs = ['#include <stdlib.h>', '#include "ctt_netadapter_service_client.h"',
-                 '#include "ctt_netadapter_service_server.h"']
-        for side in ("client", "server"):
-            header = (output / f"ctt_netadapter_service_{side}.h").read_text()
-            for name, parameters in re.findall(r"void (\w+_invocation)\(([^;]+)\);", header):
-                if name in implemented:
-                    continue
-                unused = ["(void)" + re.search(r"(\w+)$", p.strip()).group(1) + ";"
-                          for p in parameters.split(",")]
-                stubs.append(f"void {name}({parameters}) {{ {' '.join(unused)} abort(); }}")
+        # the harness never registers them. Supply aborting server callbacks
+        # using their generated signatures, not duplicates of the schema.
+        # Accidentally dispatching one must fail the test. Client events go to
+        # the event table the harness registers.
+        stubs = ['#include <stdlib.h>', '#include "ctt_netadapter_service_server.h"']
+        header = (output / "ctt_netadapter_service_server.h").read_text()
+        for name, parameters in re.findall(r"void (\w+_invocation)\(([^;]+)\);", header):
+            unused = ["(void)" + re.search(r"(\w+)$", p.strip()).group(1) + ";"
+                      for p in parameters.split(",")]
+            stubs.append(f"void {name}({parameters}) {{ {' '.join(unused)} abort(); }}")
         stub_file = output / "unused_callbacks.c"
         stub_file.write_text("\n".join(stubs))
         executable = output / "contract-test"

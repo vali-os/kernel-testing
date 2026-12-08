@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dma_bound_test import ROOT, build_host_fixture
 
 WORKER = 'kernel/memory/dma/iommu-faults.c'
+BOOT_UNITS = 'kernel/memory/dma/iommu/boot-units.c'
 
 
 def compile_source(flags, original, target, replacement=None):
@@ -239,7 +240,7 @@ def main():
                     'kernel/arch/aarch64/smmu/stage2-format.c', 'kernel/memory/dma/iommu/page-table.c',
                     'kernel/memory/dma/iommu/deadline.c',
                     'kernel/memory/dma/iommu/unit-base.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c',
-                    'librt/libds/sparse_array.c', WORKER]
+                    'librt/libds/sparse_array.c', WORKER, BOOT_UNITS]
         for backend in ('v3', 'mmu500'):
             sources += [str(path.relative_to(ROOT)) for path in
                         sorted((ROOT / 'kernel/arch/aarch64/smmu' / backend).glob('*.c'))]
@@ -247,7 +248,8 @@ def main():
                   '-Wno-sign-compare',
                   '-Wl,--wrap=MemorySpaceMap', '-Wl,--wrap=MemorySpaceUnmap',
                   '-Wl,--wrap=GetCurrentMemorySpace', '-Wl,--wrap=GetDomainMemorySpace',
-                  '-Wl,--wrap=SystemMemoryReleaseAllocation', '-Wl,--wrap=DMAManagerReportFault']
+                  '-Wl,--wrap=SystemMemoryReleaseAllocation', '-Wl,--wrap=DMAManagerReportFault',
+                  '-Wl,--wrap=DMAIOMMUBootUnitsPoll']
         binary = output / 'mixed'
         objects = []
         for index, path in enumerate(sources):

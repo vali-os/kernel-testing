@@ -122,6 +122,11 @@ static int __ReplyBinding(struct gracht_message* message, oserr_t result, uuid_t
 #define sys_device_dma_bind_response __ReplyBinding
 #include "../services/deviced/core/requests.c"
 #undef sys_device_dma_bind_response
+
+// requests.c holds the table of the driver events, so its handler is linked.
+// No driver event reaches this test.
+void DmHandleRegisterProtocol(uuid_t deviceID, const char* protocolName, uint8_t protocolID)
+{ (void)deviceID; (void)protocolName; (void)protocolID; abort(); }
 static bool g_failBindingReply;
 static oserr_t g_bindingReplyStatus;
 static OSDmaBindingResult_t g_bindingReply;
@@ -507,7 +512,12 @@ static void __SetTranslatedRoutes(void)
         g_testDevices[i].State = DmDeviceNoDriver;
         g_testRoutes[i] = (DmDmaDescription_t) {
             .HostId = 1, .RouteKind = DmDmaRouteKindTranslated, .AddressLimit = 0x2fff,
-            .CachePolicy = DmDmaCacheCoherent, .Segment = 2, .RequesterId = 0x0300 | ((i - 2) << 3)
+            .CachePolicy = DmDmaCacheCoherent, .Segment = 2, .RequesterId = 0x0300 | ((i - 2) << 3),
+            .RootWindowCount = 2, .RootWindows = {
+                { .Space = PciAddressMemory32, .BusBase = 0x10000000, .PhysicalBase = 0x10000000,
+                  .Length = 0x1000000 },
+                { .Space = PciAddressMemory64, .Attributes = PCI_WINDOW_PREFETCHABLE,
+                  .BusBase = 0x8000000000ULL, .PhysicalBase = 0x8000000000ULL, .Length = 0x100000000ULL } }
         };
     }
 }
@@ -525,6 +535,7 @@ static void __RemoveTestDevice(uuid_t device)
 static void __TestTranslatedRegistration(void)
 {
     static const OSDmaRequester_t noRequester = { 0 };
+    static const struct PciAddressWindow noWindow = { 0 };
     DmDmaAttachment_t* entry;
     OSDmaDomainId_t domain;
     unsigned int i;
@@ -536,7 +547,7 @@ static void __TestTranslatedRegistration(void)
     assert(g_domainCalls.Creates == 1 && g_domainCalls.Registers == 1);
     assert(entry->RouteState == DmDmaRouteReady && entry->Host != NULL && entry->Host->Devices == 1);
     assert(g_domainCalls.LastCreate.Version == DMA_ATTACHMENT_VERSION && g_domainCalls.LastCreate.Flags == 0);
-    assert(g_domainCalls.LastCreate.Host == 1 && g_domainCalls.LastCreate.Reserved == 0);
+    assert(g_domainCalls.LastCreate.Host == 1);
     assert(g_domainCalls.LastCreate.RequesterCount == 1 && g_domainCalls.LastCreate.DeviceCount == 1);
     assert(g_domainCalls.LastCreate.AddressLimit == 0x2fff);
     assert(g_domainCalls.LastCreate.Requesters[0].Kind == DMA_REQUESTER_PCI);
@@ -547,6 +558,12 @@ static void __TestTranslatedRegistration(void)
     for (i = 1; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
         assert(!memcmp(&g_domainCalls.LastCreate.Requesters[i], &noRequester, sizeof(noRequester)));
         assert(g_domainCalls.LastCreate.Devices[i] == 0);
+    }
+    // The memory windows of the requester's root, once, as the route lists them.
+    assert(g_domainCalls.LastCreate.WindowCount == 2);
+    assert(!memcmp(g_domainCalls.LastCreate.Windows, g_testRoutes[4].RootWindows, 2 * sizeof(struct PciAddressWindow)));
+    for (i = 2; i < DMA_DOMAIN_MAX_WINDOWS; i++) {
+        assert(!memcmp(&g_domainCalls.LastCreate.Windows[i], &noWindow, sizeof(noWindow)));
     }
     assert(entry->DomainId.Value != 0 && entry->Id.Value != 0);
     assert(g_domainCalls.LastRegister.Version == DMA_ATTACHMENT_VERSION);
@@ -710,6 +727,114 @@ static void __TestTranslatedDescriptionChanges(void)
     right = left;
     right.RouteKind = DmDmaRouteKindDirect;
     assert(!__SameDmaDescription(&left, &right));
+
+    // The domain was built with the saved root windows, so other windows make
+    // another route. Unused window entries do not count.
+    right = left;
+    right.RootWindowCount--;
+    assert(!__SameDmaDescription(&left, &right));
+    right = left;
+    right.RootWindows[1].PhysicalBase++;
+    assert(!__SameDmaDescription(&left, &right));
+    right = left;
+    right.RootWindows[DM_DMA_MAX_ROOT_WINDOWS - 1].Length = 1;
+    assert(__SameDmaDescription(&left, &right));
+}
+
+// The window list of a domain request (DmDmaGatherDomainWindows). Each route
+// carries the memory windows of the root above its requester.
+static void __TestGatherDomainWindows(void)
+{
+    static const struct PciAddressWindow firstRoot[2] = {
+        { .Space = PciAddressMemory32, .BusBase = 0x10000000, .PhysicalBase = 0x10000000, .Length = 0x1000000 },
+        { .Space = PciAddressMemory64, .Attributes = PCI_WINDOW_PREFETCHABLE, .BusBase = 0x8000000000ULL,
+          .PhysicalBase = 0x8000000000ULL, .Length = 0x100000000ULL }
+    };
+    // The second root uses the same bus addresses at other CPU addresses.
+    static const struct PciAddressWindow secondRoot[1] = {
+        { .Space = PciAddressMemory32, .BusBase = 0x10000000, .PhysicalBase = 0x50000000, .Length = 0x1000000 }
+    };
+    static const struct PciAddressWindow noWindow = { 0 };
+    DmDmaDescription_t      routes[3];
+    OSDmaDomainParameters_t parameters;
+    unsigned int            errors;
+    unsigned int            warnings;
+
+    memset(routes, 0, sizeof(routes));
+    for (unsigned int i = 0; i < 3; i++) {
+        routes[i] = (DmDmaDescription_t) { .HostId = 1, .RouteKind = DmDmaRouteKindTranslated,
+            .CachePolicy = DmDmaCacheCoherent, .Segment = i == 2 ? 3 : 2, .RequesterId = 0x0100 + i * 8 };
+    }
+    routes[0].RootWindowCount = 2;
+    memcpy(routes[0].RootWindows, firstRoot, sizeof(firstRoot));
+    routes[1].RootWindowCount = 2;
+    memcpy(routes[1].RootWindows, firstRoot, sizeof(firstRoot));
+    routes[2].RootWindowCount = 1;
+    memcpy(routes[2].RootWindows, secondRoot, sizeof(secondRoot));
+
+    // One requester below one root.
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[0], 1, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == 2 && !memcmp(parameters.Windows, firstRoot, sizeof(firstRoot)));
+    assert(!memcmp(&parameters.Windows[2], &noWindow, sizeof(noWindow)));
+
+    // Two requesters below the same root: its windows are listed once.
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[0], 2, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == 2 && !memcmp(parameters.Windows, firstRoot, sizeof(firstRoot)));
+    assert(!memcmp(&parameters.Windows[2], &noWindow, sizeof(noWindow)));
+
+    // Requesters below two roots: the windows of both, even where the bus
+    // addresses are the same.
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[1], 2, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == 3 && !memcmp(parameters.Windows, firstRoot, sizeof(firstRoot)));
+    assert(!memcmp(&parameters.Windows[2], &secondRoot[0], sizeof(secondRoot[0])));
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[0], 3, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == 3 && !memcmp(&parameters.Windows[2], &secondRoot[0], sizeof(secondRoot[0])));
+
+    // A root without memory windows adds nothing.
+    routes[2].RootWindowCount = 0;
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[2], 1, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == 0 && !memcmp(&parameters.Windows[0], &noWindow, sizeof(noWindow)));
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[1], 2, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == 2 && !memcmp(parameters.Windows, firstRoot, sizeof(firstRoot)));
+
+    // More different windows than one request holds. Nothing is passed on in
+    // parts, and one warning says why.
+    for (unsigned int i = 0; i < 3; i++) {
+        routes[i].RootWindowCount = DM_DMA_MAX_ROOT_WINDOWS;
+        for (unsigned int j = 0; j < DM_DMA_MAX_ROOT_WINDOWS; j++) {
+            routes[i].RootWindows[j] = firstRoot[0];
+            routes[i].RootWindows[j].BusBase += (i * DM_DMA_MAX_ROOT_WINDOWS + j) * 0x1000000ULL;
+        }
+    }
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[0], 2, &parameters) == OS_EOK);
+    assert(parameters.WindowCount == DMA_DOMAIN_MAX_WINDOWS);
+    memset(&parameters, 0, sizeof(parameters));
+    warnings = g_warnings;
+    assert(DmDmaGatherDomainWindows(&routes[0], 3, &parameters) == OS_ENOTSUPPORTED);
+    assert(g_warnings == warnings + 1 && strstr(g_lastWarning, "more than 32 memory windows") != NULL);
+    assert(parameters.WindowCount == 0);
+    for (unsigned int i = 0; i < DMA_DOMAIN_MAX_WINDOWS; i++) {
+        assert(!memcmp(&parameters.Windows[i], &noWindow, sizeof(noWindow)));
+    }
+
+    // Routes that cannot be gathered, and a request that already has windows.
+    errors = g_errors;
+    routes[0].RouteKind = DmDmaRouteKindDirect;
+    memset(&parameters, 0, sizeof(parameters));
+    assert(DmDmaGatherDomainWindows(&routes[0], 1, &parameters) == OS_EINVALPARAMS);
+    routes[0].RouteKind = DmDmaRouteKindTranslated;
+    routes[0].RootWindowCount = DM_DMA_MAX_ROOT_WINDOWS + 1;
+    assert(DmDmaGatherDomainWindows(&routes[0], 1, &parameters) == OS_EINVALPARAMS);
+    parameters.WindowCount = 1;
+    assert(DmDmaGatherDomainWindows(&routes[1], 1, &parameters) == OS_EINVALPARAMS);
+    assert(g_errors == errors + 3);
 }
 
 // A translated route answers DMA_CONTEXT_TRANSLATED with its binding. A
@@ -961,6 +1086,7 @@ int main(void)
     __TestTranslatedRegistration();
     __TestTranslatedRefusals();
     __TestTranslatedDescriptionChanges();
+    __TestGatherDomainWindows();
     __TestBinding(&service, &driver);
     __TestTranslatedBinding(&service, &driver);
     __TestRecovery(&service, &driver);
@@ -975,6 +1101,6 @@ int main(void)
     ReleaseGlobalHandle(driver.GlobalHandleID);
     __Drain();
     assert(g_handles.element_count == 0 && g_allocations == 0);
-    puts("DMA service: registration, translated domains, grouping, retry history, idle generations and confirmed-stop ordering passed");
+    puts("DMA service: registration, translated domains, root windows, grouping, retry history, idle generations and confirmed-stop ordering passed");
     return 0;
 }

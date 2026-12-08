@@ -21,6 +21,8 @@ enum { PEER = 77, LIMIT = CTT_NETADAPTER_LIMIT_BATCH_RECORDS, HEADER = GRACHT_ME
 static char Wire[CTT_NETADAPTER_LIMIT_FRAME_BYTES];
 static uint32_t Length;
 static unsigned int Calls;
+// Stands in for the context a client is created with.
+static int Context;
 static uint64_t RequestId;
 static const struct ctt_netadapter_session Session = {123, 456};
 static const struct ctt_netadapter_ack Ack = {4, 5};
@@ -78,12 +80,12 @@ static void MatchProgress(const struct ctt_netadapter_progress* progress)
     assert(progress->consumed_batch_id == 6 && progress->highest_completion_sequence == 5 + LIMIT);
 }
 
-void ctt_netadapter_event_completions_invocation(gracht_client_t* client,
+static void OnCompletions(gracht_client_t* client, void* context,
     const struct ctt_netadapter_session* session, const uint64_t request_id,
     const struct ctt_netadapter_completion* records, const uint32_t count,
     const struct ctt_netadapter_progress* progress)
 {
-    (void)client; assert(request_id == RequestId && count == LIMIT);
+    (void)client; assert(context == &Context); assert(request_id == RequestId && count == LIMIT);
     MatchSession(session); MatchProgress(progress);
     for (uint32_t i = 0; i < count; ++i) {
         assert(records[i].completion_sequence == 6 + i);
@@ -95,43 +97,69 @@ void ctt_netadapter_event_completions_invocation(gracht_client_t* client,
     }
     ++Calls;
 }
-void ctt_netadapter_event_batch_admitted_invocation(gracht_client_t* client,
+static void OnBatchAdmitted(gracht_client_t* client, void* context,
     const struct ctt_netadapter_session* session, const uint64_t run_id, const uint64_t batch_id,
     const oserr_t status, const struct ctt_netadapter_admission* admissions, const uint32_t count,
     const struct ctt_netadapter_progress* progress)
 {
-    (void)client; assert(run_id == 3 && batch_id == 6 && status == OS_EOK);
+    (void)client; assert(context == &Context); assert(run_id == 3 && batch_id == 6 && status == OS_EOK);
     MatchSession(session); MatchProgress(progress); assert(count == LIMIT);
     for (uint32_t i = 0; i < count; ++i) assert(admissions[i].id.submission_sequence == 100 + i);
     ++Calls;
 }
-void ctt_netadapter_event_drain_end_invocation(gracht_client_t* client,
+static void OnDrainEnd(gracht_client_t* client, void* context,
     const struct ctt_netadapter_session* session, const uint64_t request_id, const oserr_t status,
     const uint64_t after_sequence, const uint64_t through_sequence, const uint32_t count,
     const uint64_t snapshot_highest, const struct ctt_netadapter_progress* progress)
 {
-    (void)client; assert(request_id == RequestId && status == OS_EOK);
+    (void)client; assert(context == &Context); assert(request_id == RequestId && status == OS_EOK);
     MatchSession(session); MatchProgress(progress);
     assert(after_sequence == 5 && through_sequence == 5 + LIMIT && count == LIMIT && snapshot_highest == 5 + LIMIT);
     ++Calls;
 }
-void ctt_netadapter_event_ack_progress_invocation(gracht_client_t* client,
+static void OnAckProgress(gracht_client_t* client, void* context,
     const struct ctt_netadapter_session* session, const struct ctt_netadapter_ack* ack,
     const oserr_t status, const struct ctt_netadapter_progress* progress)
 {
-    (void)client; assert(status == OS_EOK);
+    (void)client; assert(context == &Context); assert(status == OS_EOK);
     MatchSession(session); MatchProgress(progress);
     assert(ack->through_batch_id == 4 && ack->through_completion_sequence == 5);
     ++Calls;
 }
 
-extern void __ctt_netadapter_completions_internal(gracht_client_t*, gracht_buffer_t*);
-extern void __ctt_netadapter_batch_admitted_internal(gracht_client_t*, gracht_buffer_t*);
-extern void __ctt_netadapter_drain_end_internal(gracht_client_t*, gracht_buffer_t*);
-extern void __ctt_netadapter_ack_progress_internal(gracht_client_t*, gracht_buffer_t*);
+static const struct ctt_netadapter_client_events Events = {
+    .batch_admitted = OnBatchAdmitted,
+    .completions    = OnCompletions,
+    .drain_end      = OnDrainEnd,
+    .ack_progress   = OnAckProgress
+};
+
+// What ctt_netadapter_client_register hands to the runtime.
+static gracht_protocol_t* Protocol;
+static const void*        RegisteredEvents;
+
+int gracht_client_register_protocol(gracht_client_t* client, gracht_protocol_t* protocol, const void* events)
+{ (void)client; Protocol = protocol; RegisteredEvents = events; return 0; }
+void gracht_client_unregister_protocol(gracht_client_t* client, gracht_protocol_t* protocol)
+{ (void)client; (void)protocol; abort(); }
+
+// Decodes an event the way the client runtime does: through the protocol's
+// function for the event, with the registered table and the client's context.
+static void Dispatch(uint8_t event, gracht_buffer_t* buffer)
+{
+    for (uint8_t i = 0; i < Protocol->num_functions; ++i) {
+        if (Protocol->functions[i].id == event) {
+            ((void (*)(gracht_client_t*, gracht_buffer_t*, const void*, void*))Protocol->functions[i].address)(
+                NULL, buffer, RegisteredEvents, &Context);
+            return;
+        }
+    }
+    abort();
+}
 
 int main(void)
 {
+    assert(ctt_netadapter_client_register(NULL, &Events) == 0 && RegisteredEvents == &Events);
     struct ctt_netadapter_packet packets[LIMIT] = {0};
     struct ctt_netadapter_completion records[LIMIT + 1] = {0};
     struct ctt_netadapter_admission admissions[LIMIT] = {0};
@@ -181,35 +209,35 @@ int main(void)
 
     assert(ctt_netadapter_event_batch_admitted_single(NULL, PEER, &Session, 3, 6, OS_EOK, admissions, LIMIT, &Progress) == 0);
     b = Payload(OP(EVENT_BATCH_ADMITTED), MESSAGE_FLAG_EVENT, HEADER + 72 + 24 * LIMIT);
-    __ctt_netadapter_batch_admitted_internal(NULL, &b); assert(!b.error && b.index == b.limit);
+    Dispatch(OP(EVENT_BATCH_ADMITTED), &b); assert(!b.error && b.index == b.limit);
     // Both live pushes and replay chunks use the same bounded batched encoding.
     for (uint32_t request = 0; request <= 9; request += 9) {
         RequestId = request;
         assert(ctt_netadapter_event_completions_single(NULL, PEER, &Session, request, records, LIMIT, &Progress) == 0);
         b = Payload(OP(EVENT_COMPLETIONS), MESSAGE_FLAG_EVENT, HEADER + 60 + COMPLETION_BYTES * LIMIT);
-        __ctt_netadapter_completions_internal(NULL, &b); assert(!b.error && b.index == b.limit);
+        Dispatch(OP(EVENT_COMPLETIONS), &b); assert(!b.error && b.index == b.limit);
     }
     // Every payload truncation must fail before an ownership callback. No state
     // machine is involved: malformed-wire rejection belongs in generated code.
     unsigned int calls = Calls;
     for (uint32_t limit = HEADER; limit < Length; ++limit) {
         b = (gracht_buffer_t){ .data = Wire, .index = HEADER, .limit = limit };
-        __ctt_netadapter_completions_internal(NULL, &b);
+        Dispatch(OP(EVENT_COMPLETIONS), &b);
         assert(b.error && Calls == calls);
     }
     uint32_t malicious_count = UINT32_MAX;
     memcpy(Wire + HEADER + 24, &malicious_count, 4);
     b = (gracht_buffer_t){ .data = Wire, .index = HEADER, .limit = Length };
-    __ctt_netadapter_completions_internal(NULL, &b); assert(b.error && Calls == calls);
+    Dispatch(OP(EVENT_COMPLETIONS), &b); assert(b.error && Calls == calls);
     assert(ctt_netadapter_event_completions_single(NULL, PEER, &Session, 9, records, LIMIT + 1, &Progress) == -1);
     assert(errno == EMSGSIZE); // LIMIT + 1 records would exceed the mandatory envelope
     assert(ctt_netadapter_event_drain_end_single(NULL, PEER, &Session, 9, OS_EOK, 5, 5 + LIMIT, LIMIT, 5 + LIMIT, &Progress) == 0);
     RequestId = 9;
     b = Payload(OP(EVENT_DRAIN_END), MESSAGE_FLAG_EVENT, HEADER + 88);
-    __ctt_netadapter_drain_end_internal(NULL, &b); assert(!b.error && b.index == b.limit);
+    Dispatch(OP(EVENT_DRAIN_END), &b); assert(!b.error && b.index == b.limit);
     assert(ctt_netadapter_event_ack_progress_single(NULL, PEER, &Session, &Ack, OS_EOK, &Progress) == 0);
     b = Payload(OP(EVENT_ACK_PROGRESS), MESSAGE_FLAG_EVENT, HEADER + 68);
-    __ctt_netadapter_ack_progress_internal(NULL, &b); assert(!b.error && b.index == b.limit);
+    Dispatch(OP(EVENT_ACK_PROGRESS), &b); assert(!b.error && b.index == b.limit);
     assert(Calls == 5);
     puts("netadapter v3 generated contract tests passed");
     return 0;

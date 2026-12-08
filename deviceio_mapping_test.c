@@ -269,13 +269,13 @@ __TestRegistrationRamCheck(void)
     __CheckRegistration(0x81d20000, 0x210, OS_EOK, FirmwareMemoryClassFirmwareRam, OS_EPERMISSIONS,
                         0x81d20000, 0x1000);
     // The listed entry is printed for a listed answer.
-    g_classification.Listing = FirmwareMemoryListed;
+    g_classification.Listing = FirmwareMemoryVisibilityMemoryMap;
     g_classification.EntryAddress = 0x81d20000;
     g_classification.EntryType = 0;
     g_classification.EntryAttributes = 0x8;
     __CheckRegistration(0x81d20000, 0x210, OS_EOK, FirmwareMemoryClassFirmwareRam, OS_EPERMISSIONS,
                         0x81d20000, 0x1000);
-    g_classification.Listing = FirmwareMemoryNotListed;
+    g_classification.Listing = FirmwareMemoryVisibilityNone;
 
     // A range the classifier refuses, such as RAM next to registers.
     __CheckRegistration(0x40000000, 0x2000, OS_ENOTSUPPORTED, FirmwareMemoryClassDevice, OS_EPERMISSIONS,

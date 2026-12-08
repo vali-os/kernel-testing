@@ -18,10 +18,9 @@ void usched_mtx_lock(struct usched_mtx* mutex) { mtx_lock(&g_hostLock); }
 int usched_mtx_trylock(struct usched_mtx* mutex) { return mtx_trylock(&g_hostLock) == thrd_success ? 0 : -1; }
 void usched_mtx_unlock(struct usched_mtx* mutex) { mtx_unlock(&g_hostLock); }
 
-gracht_protocol_t ctt_netadapter_client_protocol;
 static unsigned clientsCreated, clientsDestroyed;
 static bool failAllocation;
-int NetAdapterClientCreate(int set, gracht_protocol_t* protocol, gracht_client_t** out)
+int NetAdapterClientCreate(int set, struct AdapterEntry* entry, gracht_client_t** out)
 {
     if (failAllocation) return -1;
     *out = (gracht_client_t*)(uintptr_t)++clientsCreated;

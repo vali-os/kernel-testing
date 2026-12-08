@@ -682,6 +682,12 @@ TestPathSelection(void)
     config = Config(2, 0);
     CHECK_OK(NetInterfaceTableAdd(interfaces, &config, &eth1));
     CHECK_OK(NetRouteTableCreate(interfaces, 4, &routes));
+
+    // Without a matching route the destination network cannot be reached. The
+    // raw lookup only says that nothing was found.
+    CHECK_STATUS(OS_ENETUNREACH, NetPathSelect(routes, &destination, &path));
+    CHECK_STATUS(OS_ENOENT, NetRouteTableLookup(routes, &destination, &result));
+
     route = Route(V4(0, 0, 0, 0), 0, eth0, 1);
     CHECK_OK(NetRouteTableAdd(routes, &route));
     route = Route(V4(0, 0, 0, 0), 0, eth1, 2);
@@ -790,9 +796,17 @@ TestReferenceAndAddressHelpers(void)
     NetAddressFromIpv4(unspecified, &address);
     CHECK(!NetAddressIsUnicast(&address));
     NetAddressFromIpv4(broadcast, &address);
-    CHECK(!NetAddressIsUnicast(&address));
+    CHECK(!NetAddressIsUnicast(&address) && NetAddressIsLimitedBroadcast(&address));
     NetAddressFromIpv4(multicast, &address);
-    CHECK(!NetAddressIsUnicast(&address));
+    CHECK(!NetAddressIsUnicast(&address) && !NetAddressIsLimitedBroadcast(&address));
+    // Only all four bytes of 255 are the limited broadcast address.
+    NetAddressFromIpv4(broadcast, &address);
+    address.Bytes[3] = 254;
+    CHECK(NetAddressIsUnicast(&address) && !NetAddressIsLimitedBroadcast(&address));
+    NetAddressFromIpv4(host, &address);
+    CHECK(!NetAddressIsLimitedBroadcast(&address));
+    NetAddressFromIpv4(unspecified, &address);
+    CHECK(!NetAddressIsLimitedBroadcast(&address));
     // A loopback address is the address of one host, but never leaves it.
     NetAddressFromIpv4(loopback, &address);
     CHECK(NetAddressIsUnicast(&address) && NetAddressIsLoopback(&address));
@@ -810,6 +824,11 @@ TestReferenceAndAddressHelpers(void)
     memset(address.Bytes, 0xFF, NET_IPV4_SIZE);
     address.Bytes[0] = 0x20;
     CHECK(NetAddressIsUnicast(&address));
+    // IPv6 has no broadcast address, whatever its first four bytes are.
+    memset(&address, 0, sizeof(address));
+    address.Family = NET_FAMILY_IPV6;
+    memset(address.Bytes, 0xFF, NET_IPV4_SIZE);
+    CHECK(!NetAddressIsLimitedBroadcast(&address));
 }
 
 // Makes a sealed packet of a few bytes that arrived through a binding.
@@ -984,10 +1003,110 @@ TestAddressAssignedTo(void)
     NetInterfaceTableDestroy(interfaces);
 }
 
+// The directed broadcast of a subnet: the network bits of a member and every
+// host bit set, for prefixes up to 30 bits. A /31 and a /32 have none, and
+// neither has IPv6.
+static void
+TestDirectedBroadcastAddress(void)
+{
+    NetAddress_t member = V4(10, 1, 2, 3);
+    NetAddress_t address;
+
+    address = V4(10, 255, 255, 255);
+    CHECK(NetAddressIsDirectedBroadcast(&address, &member, 8));
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 16));
+    address = V4(10, 1, 255, 255);
+    CHECK(NetAddressIsDirectedBroadcast(&address, &member, 16));
+    address = V4(10, 1, 2, 255);
+    CHECK(NetAddressIsDirectedBroadcast(&address, &member, 24));
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 30));
+    // Another network with every host bit set is not the broadcast of this one.
+    address = V4(10, 1, 3, 255);
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 24));
+    // One host bit clear.
+    address = V4(10, 1, 2, 254);
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 24));
+    // A /30 holds .0 to .3, and .3 is its broadcast.
+    address = V4(10, 1, 2, 3);
+    member = V4(10, 1, 2, 1);
+    CHECK(NetAddressIsDirectedBroadcast(&address, &member, 30));
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 31));
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 32));
+    member.Family = NET_FAMILY_IPV6;
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 24));
+    member.Family = NET_FAMILY_IPV4;
+    address.Family = NET_FAMILY_IPV6;
+    CHECK(!NetAddressIsDirectedBroadcast(&address, &member, 24));
+}
+
+// The address table finds the directed broadcast of a usable IPv4 address of
+// one interface, and nothing for another interface, a /31, a /32 or an
+// address whose lifetime is over.
+static void
+TestAddressDirectedBroadcast(void)
+{
+    NetInterfaceTable_t*  interfaces;
+    NetAddressTable_t*    addresses;
+    NetInterfaceConfig_t  config = Config(1, 0);
+    NetInterfaceRef_t     eth0;
+    NetInterfaceRef_t     eth1;
+    NetInterfaceAddress_t value;
+    NetAddressRef_t       ref;
+    NetAddress_t          subnet8 = V4(10, 255, 255, 255);
+    NetAddress_t          subnet24 = V4(192, 168, 1, 255);
+    NetAddress_t          subnet30 = V4(172, 16, 0, 3);
+    NetAddress_t          pair = V4(172, 16, 1, 1);
+    NetAddress_t          single = V4(172, 16, 2, 7);
+
+    CHECK_OK(NetInterfaceTableCreate(2, &interfaces));
+    CHECK_OK(NetInterfaceTableAdd(interfaces, &config, &eth0));
+    config = Config(2, 0);
+    CHECK_OK(NetInterfaceTableAdd(interfaces, &config, &eth1));
+    CHECK_OK(NetAddressTableCreate(interfaces, 8, &addresses));
+
+    value = (NetInterfaceAddress_t) {
+        .Address = V4(10, 0, 0, 1), .PrefixLength = 8, .Interface = eth0, .State = NET_ADDRESS_PREFERRED,
+        .PreferredUntil = NET_TIME_NONE, .ValidUntil = NET_TIME_NONE
+    };
+    CHECK_OK(NetAddressTableAdd(addresses, &value, &ref));
+    value.Address = V4(192, 168, 1, 10);
+    value.PrefixLength = 24;
+    value.PreferredUntil = 1000;
+    value.ValidUntil = 2000;
+    CHECK_OK(NetAddressTableAdd(addresses, &value, &ref));
+    value.Address = V4(172, 16, 0, 1);
+    value.PrefixLength = 30;
+    value.PreferredUntil = NET_TIME_NONE;
+    value.ValidUntil = NET_TIME_NONE;
+    CHECK_OK(NetAddressTableAdd(addresses, &value, &ref));
+    value.Address = V4(172, 16, 1, 0);
+    value.PrefixLength = 31;
+    CHECK_OK(NetAddressTableAdd(addresses, &value, &ref));
+    value.Address = V4(172, 16, 2, 7);
+    value.PrefixLength = 32;
+    CHECK_OK(NetAddressTableAdd(addresses, &value, &ref));
+
+    CHECK(NetAddressTableIsDirectedBroadcast(addresses, &subnet8, &eth0, 100));
+    CHECK(NetAddressTableIsDirectedBroadcast(addresses, &subnet24, &eth0, 100));
+    CHECK(NetAddressTableIsDirectedBroadcast(addresses, &subnet30, &eth0, 100));
+    CHECK(!NetAddressTableIsDirectedBroadcast(addresses, &pair, &eth0, 100));
+    CHECK(!NetAddressTableIsDirectedBroadcast(addresses, &single, &eth0, 100));
+    CHECK(!NetAddressTableIsDirectedBroadcast(addresses, &subnet24, &eth1, 100));
+    // The address of the /24 is no longer valid at 2000, so its subnet has no
+    // broadcast here any more.
+    CHECK(NetAddressTableIsDirectedBroadcast(addresses, &subnet24, &eth0, 1999));
+    CHECK(!NetAddressTableIsDirectedBroadcast(addresses, &subnet24, &eth0, 2000));
+
+    NetAddressTableDestroy(addresses);
+    NetInterfaceTableDestroy(interfaces);
+}
+
 int
 main(void)
 {
     TestReferenceAndAddressHelpers();
+    TestDirectedBroadcastAddress();
+    TestAddressDirectedBroadcast();
     TestInterfaceLifecycle();
     TestBindingLifecycle();
     TestLoopback();

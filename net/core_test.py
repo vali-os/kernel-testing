@@ -2,7 +2,9 @@
 
 Each test is a C program that compiles the production sources of the netd
 stack. Pass test names to run only those, and --tsan to build with ThreadSanitizer
-instead (used by the threaded bridge tests).
+instead (used by the threaded bridge tests). --mutation-check also builds each
+test of MUTATIONS with one change to a production source and checks that the
+test then fails.
 """
 import argparse
 import os
@@ -42,13 +44,271 @@ BRIDGE_SOURCES = ([f"services/netd/stack/bridge/{name}.c" for name in BRIDGE_FIL
 NEIGHBOR_SOURCES = [f"services/netd/stack/{name}.c" for name in
                     ("types/netaddr", "util/slot", "util/timer", "util/scheduler", "output/neighbor")]
 
-# ARP, IPv4 and ICMP, and the file that connects them to the stack.
+# The port table of a transport protocol and the helpers it is built on.
+PORT_SOURCES = [f"services/netd/stack/{name}.c" for name in
+                ("types/netaddr", "util/slot", "util/indexlist", "transport/ports")]
+
+# The Internet socket layer, the streambuffers of libds that its pipes are,
+# and the host versions of the libds functions that the target C library
+# supplies (libds_host.c).
+INET_SOURCES = ([f"services/netd/stack/inet/{name}.c" for name in ("inet", "control", "send", "receive")] +
+                ["librt/libds/streambuffer.c", "testing/net/libds_host.c"])
+
+# The DHCP client.
+DHCP_SOURCES = [f"services/netd/stack/dhcp/{name}.c" for name in ("dhcp", "lease", "message")]
+
+# ARP, IPv4, ICMP and UDP with its port table, the Internet socket layer, the
+# DHCP client, the file that connects them to the stack, and the random source
+# of the ports and the client.
 PROTOCOL_SOURCES = ([f"services/netd/stack/ipv4/{name}.c" for name in ("arp", "ipv4", "icmp")] +
-                    ["services/netd/stack/runtime/protocols.c"])
+                    ["services/netd/stack/transport/ports.c", "services/netd/stack/udp/udp.c",
+                     "services/netd/stack/udp/send.c", "services/netd/stack/udp/receive.c",
+                     "services/netd/stack/runtime/protocols.c", "services/netd/stack/runtime/random.c"] +
+                    INET_SOURCES + DHCP_SOURCES)
 
 # Tests that include the adapter headers need the generated netadapter protocol.
 NEEDS_PROTOCOL = {"bridge_test", "bridge_thread_test", "stack_shutdown_test", "stack_lifecycle_test",
-                  "lifecycle_thread_test", "operation_output_test", "ipv4_test"}
+                  "lifecycle_thread_test", "operation_output_test", "ipv4_test", "udp_test", "inet_test",
+                  "dhcp_test"}
+
+# Each mutation breaks one rule of a production source, and at least one of
+# its tests must then fail when it runs. A mutation is a text replacement in a
+# copy of the source, which is compiled in place of the original, so the
+# checkout is never changed. The text must appear exactly once.
+MUTATIONS = (
+    ("IPv6 address taken as the limited broadcast", "services/netd/stack/types/netaddr.c",
+     "return address->Family == NET_FAMILY_IPV4 &&\n           memcmp(address->Bytes, broadcast, NET_IPV4_SIZE) == 0;",
+     "return memcmp(address->Bytes, broadcast, NET_IPV4_SIZE) == 0;",
+     ["interface_route_test"]),
+    ("0.0.0.0 source without a pinned interface", "services/netd/stack/output/output-select.c",
+     "return target->HasInterface && !target->HasSource && NetAddressIsLimitedBroadcast(&target->Destination);",
+     "return !target->HasSource && NetAddressIsLimitedBroadcast(&target->Destination);",
+     ["output_test"]),
+    ("0.0.0.0 source for a target that insists on a source", "services/netd/stack/output/output-select.c",
+     "return target->HasInterface && !target->HasSource && NetAddressIsLimitedBroadcast(&target->Destination);",
+     "return target->HasInterface && NetAddressIsLimitedBroadcast(&target->Destination);",
+     ["output_test"]),
+    ("0.0.0.0 source for any pinned destination", "services/netd/stack/output/output-select.c",
+     "return target->HasInterface && !target->HasSource && NetAddressIsLimitedBroadcast(&target->Destination);",
+     "return target->HasInterface && !target->HasSource;",
+     ["output_test", "udp_test"]),
+    ("route filter refuses an interface without an address", "services/netd/stack/output/output-select.c",
+     "return oserr == OS_ENOENT && __MayUseUnspecifiedSource(filter->Target);",
+     "return false;",
+     ["output_test", "udp_test"]),
+    ("unspecified source without its family", "services/netd/stack/output/output-select.c",
+     "choiceOut->Source.Family = NET_FAMILY_IPV4;",
+     "choiceOut->Source.Family = NET_FAMILY_NONE;",
+     ["output_test", "udp_test"]),
+    ("ARP refuses the limited broadcast", "services/netd/stack/ipv4/arp.c",
+     "if (NetAddressIsLimitedBroadcast(nextHop)) {",
+     "if (false) {",
+     ["udp_test"]),
+    ("IPv4 drops the limited broadcast", "services/netd/stack/ipv4/ipv4.c",
+     "if (!NetAddressIsLimitedBroadcast(destination) &&",
+     "if (true &&",
+     ["udp_test", "ipv4_test"]),
+    ("IPv4 takes every destination", "services/netd/stack/ipv4/ipv4.c",
+     "!NetAddressTableIsDirectedBroadcast(ipv4->Services.Addresses, destination, &interface.Self, now)) {\n            return false;",
+     "false) {\n            return false;",
+     ["ipv4_test"]),
+    ("ICMP answers a broadcast echo request", "services/netd/stack/ipv4/icmp.c",
+     "if (header->Delivery == NET_IPV4_DELIVERY_UNICAST) {",
+     "if (true) {",
+     ["ipv4_test"]),
+    ("selection takes any broadcast", "services/netd/stack/output/output-select.c",
+     "return delivery == NET_OUTPUT_DELIVERY_UNICAST || target->Broadcast == NET_OUTPUT_BROADCAST_ALLOWED;",
+     "return true;",
+     ["output_test", "udp_test", "inet_test"]),
+    ("a directed broadcast taken as unicast", "services/netd/stack/output/output-select.c",
+     "return NET_OUTPUT_DELIVERY_DIRECTED_BROADCAST;",
+     "return NET_OUTPUT_DELIVERY_UNICAST;",
+     ["output_test", "udp_test"]),
+    ("a directed broadcast through the gateway", "services/netd/stack/output/output-select.c",
+     "if (!path->HasNextHop &&\n        NetAddressIsDirectedBroadcast(",
+     "if (NetAddressIsDirectedBroadcast(",
+     ["output_test"]),
+    ("ARP asked for the address of a broadcast", "services/netd/stack/output/output-attempt.c",
+     "if (choice->Delivery != NET_OUTPUT_DELIVERY_UNICAST) {",
+     "if (false) {",
+     ["udp_test"]),
+    ("UDP lets every socket broadcast", "services/netd/stack/udp/send.c",
+     "request.Target.Broadcast = NetUdpGetBroadcastPermission(socket);",
+     "request.Target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;",
+     ["udp_test", "inet_test"]),
+    ("UDP connect lets every socket broadcast", "services/netd/stack/udp/udp.c",
+     "target.Broadcast = NetUdpGetBroadcastPermission(socket);",
+     "target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;",
+     ["udp_test", "inet_test"]),
+    ("UDP pinned send without broadcast permission", "services/netd/stack/udp/send.c",
+     "request.Target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;\n    } else {",
+     "request.Target.Broadcast = NET_OUTPUT_BROADCAST_DENIED;\n    } else {",
+     ["udp_test", "dhcp_test"]),
+    ("UDP drops the interface of a pinned send", "services/netd/stack/udp/send.c",
+     "request.Target.HasInterface = true;",
+     "request.Target.HasInterface = false;",
+     ["udp_test"]),
+    ("IPv4 takes no directed broadcast", "services/netd/stack/ipv4/ipv4.c",
+     "!NetAddressTableIsDirectedBroadcast(ipv4->Services.Addresses, destination, &interface.Self, now)) {",
+     "true) {",
+     ["ipv4_test", "udp_test"]),
+    ("IPv4 does not mark a broadcast", "services/netd/stack/ipv4/ipv4.c",
+     "        *deliveryOut = NET_IPV4_DELIVERY_BROADCAST;\n",
+     "",
+     ["ipv4_test", "udp_test"]),
+    ("ICMP sends errors for a directed broadcast", "services/netd/stack/ipv4/icmp.c",
+     "header->Delivery != NET_IPV4_DELIVERY_UNICAST || ",
+     "",
+     ["udp_test"]),
+    ("a /31 has a directed broadcast", "services/netd/stack/types/netaddr.c",
+     "#define __IPV4_LAST_BROADCAST_PREFIX 30",
+     "#define __IPV4_LAST_BROADCAST_PREFIX 31",
+     ["interface_route_test"]),
+    ("a directed broadcast of any network", "services/netd/stack/types/netaddr.c",
+     " && (value & ~hostBits) == (__Ipv4Value(member) & ~hostBits);",
+     ";",
+     ["interface_route_test"]),
+    ("the directed broadcast of another interface", "services/netd/stack/tables/address.c",
+     "NetInterfaceRefEquals(&value->Interface, interfaceRef) &&\n            ",
+     "",
+     ["interface_route_test"]),
+    ("the directed broadcast of an address past its lifetime", "services/netd/stack/tables/address.c",
+     "NetAddressIsDirectedBroadcast(address, &value->Address, value->PrefixLength) &&\n            __IsUsableAt(value, now)) {",
+     "NetAddressIsDirectedBroadcast(address, &value->Address, value->PrefixLength)) {",
+     ["interface_route_test"]),
+    ("the broadcast option never reaches UDP", "services/netd/stack/inet/control.c",
+     "if (wanted == record->Udp.Broadcast) {",
+     "if (true) {",
+     ["inet_test"]),
+    ("a connect without the broadcast option", "services/netd/stack/inet/control.c",
+     "    // A connect to a broadcast address needs the option.\n    oserr = NetInetApplyBroadcast(inet, record);",
+     "    oserr = OS_EOK;",
+     ["inet_test"]),
+    ("a datagram without the broadcast option", "services/netd/stack/inet/send.c",
+     "    // NetInetApplyBroadcast logged a failure, which only a fault can cause.\n    oserr = NetInetApplyBroadcast(inet, record);",
+     "    oserr = OS_EOK;",
+     ["inet_test"]),
+    ("link events swapped", "services/netd/stack/core/lifecycle.c",
+     "__LinkIsUp(&updated) ? NET_INTERFACE_EVENT_LINK_UP : NET_INTERFACE_EVENT_LINK_DOWN",
+     "__LinkIsUp(&updated) ? NET_INTERFACE_EVENT_LINK_DOWN : NET_INTERFACE_EVENT_LINK_UP",
+     ["stack_lifecycle_test"]),
+    ("link up without carrier", "services/netd/stack/core/lifecycle.c",
+     "entry->Binding.CarrierUp &&\n",
+     "",
+     ["stack_lifecycle_test"]),
+    ("link event without a change", "services/netd/stack/core/lifecycle.c",
+     "if (__LinkIsUp(entry) == __LinkIsUp(&updated)) {\n        return;\n    }\n",
+     "",
+     ["stack_lifecycle_test"]),
+    ("DHCP without the BROADCAST flag", "services/netd/stack/dhcp/message.c",
+     "if (message->ReplyMode == NET_DHCP_REPLY_BROADCAST) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP secs always zero", "services/netd/stack/dhcp/dhcp.c",
+     "message.Seconds = (uint16_t)(seconds > __MAX_SECONDS ? __MAX_SECONDS : seconds);",
+     "message.Seconds = (uint16_t)(seconds & 0);",
+     ["dhcp_test"]),
+    ("DHCP retransmission without jitter", "services/netd/stack/dhcp/dhcp.c",
+     "return seconds * NET_NANOSECONDS_PER_SECOND - __JITTER_MILLISECONDS * __NANOSECONDS_PER_MILLISECOND +\n           __RandomMilliseconds(dhcp, 2 * __JITTER_MILLISECONDS);",
+     "return seconds * NET_NANOSECONDS_PER_SECOND;",
+     ["dhcp_test"]),
+    ("DHCP without the start delay", "services/netd/stack/dhcp/dhcp.c",
+     "__StartTimer(dhcp, record, now + __RandomMilliseconds(dhcp, __START_DELAY_MILLISECONDS));",
+     "__StartTimer(dhcp, record, now);",
+     ["dhcp_test"]),
+    ("DHCP leaves the interface down", "services/netd/stack/dhcp/dhcp.c",
+     "NetInterfaceTableSetAdminState(dhcp->Services.Interfaces, &entry->Self, true);",
+     "NetInterfaceTableSetAdminState(dhcp->Services.Interfaces, &entry->Self, false);",
+     ["dhcp_test"]),
+    ("DHCP takes any transaction ID", "services/netd/stack/dhcp/dhcp.c",
+     "reply->TransactionId != record->TransactionId) {",
+     "false) {",
+     ["dhcp_test"]),
+    ("DHCP takes any link address", "services/netd/stack/dhcp/dhcp.c",
+     "if (memcmp(reply->LinkAddress, interface.Config.Mac, NET_MAC_SIZE) != 0) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP takes any source port", "services/netd/stack/dhcp/dhcp.c",
+     "datagram->SourcePort != NET_DHCP_SERVER_PORT ||",
+     "",
+     ["dhcp_test"]),
+    ("DHCP takes a reply from another server in REQUESTING", "services/netd/stack/dhcp/dhcp.c",
+     "if (reply->Server.Family != NET_FAMILY_NONE && !NetAddressEquals(&reply->Server, &record->OfferServer)) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP REQUESTING never gives up", "services/netd/stack/dhcp/dhcp.c",
+     "if (record->Sends >= __REQUEST_ATTEMPTS) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP lease counted from the ACK", "services/netd/stack/dhcp/dhcp.c",
+     "oserr = NetDhcpMakeLease(reply, record->RequestStart, &lease);",
+     "oserr = NetDhcpMakeLease(reply, now, &lease);",
+     ["dhcp_test"]),
+    ("DHCP infinite lease taken as finite", "services/netd/stack/dhcp/lease.c",
+     "if (reply->LeaseSeconds == NET_DHCP_INFINITE_LEASE) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP subnet mask that is not a prefix", "services/netd/stack/dhcp/lease.c",
+     "if (prefix == 0 || value != 0) {\n        return OS_EPROTOCOL;",
+     "if (prefix == 0) {\n        return OS_EPROTOCOL;",
+     ["dhcp_test"]),
+    ("DHCP all-zero subnet mask", "services/netd/stack/dhcp/lease.c",
+     "if (prefix == 0 || value != 0) {\n        return OS_EPROTOCOL;",
+     "if (value != 0) {\n        return OS_EPROTOCOL;",
+     ["dhcp_test"]),
+    ("DHCP without the default route", "services/netd/stack/dhcp/lease.c",
+     "if (lease->Router.Family != NET_FAMILY_NONE) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP renewal does not extend the lifetimes", "services/netd/stack/dhcp/dhcp.c",
+     "oserr = NetAddressTableSetLifetimes(dhcp->Services.Addresses, &addressRef, lease->ExpiresAt,\n                                            lease->ExpiresAt);",
+     "oserr = addressRef.Generation != 0 ? OS_EOK : OS_ENOENT;",
+     ["dhcp_test"]),
+    ("DHCP renews by broadcast", "services/netd/stack/dhcp/dhcp.c",
+     "            *destinationOut = record->Lease.Server;\n",
+     "",
+     ["dhcp_test"]),
+    ("DHCP renews before the minimum wait", "services/netd/stack/dhcp/dhcp.c",
+     "if (wait < __MINIMUM_RENEW_WAIT) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP keeps a lease past its end", "services/netd/stack/dhcp/dhcp.c",
+     "if (now >= record->Lease.ExpiresAt) {",
+     "if (false) {",
+     ["dhcp_test"]),
+    ("DHCP ignores a NAK in RENEWING", "services/netd/stack/dhcp/dhcp.c",
+     "dhcp->Stats.NaksReceived++;\n                __LoseLease(dhcp, record, now);",
+     "dhcp->Stats.NaksReceived++;",
+     ["dhcp_test"]),
+    ("DHCP keeps the address when the subnet route fails", "services/netd/stack/dhcp/lease.c",
+     "__IPV4_ARGS(&lease->Address), oserr);\n        __RemoveAddress(dhcp, &addressRef);\n",
+     "__IPV4_ARGS(&lease->Address), oserr);\n",
+     ["dhcp_test"]),
+    ("DHCP keeps the subnet route and address when the default route fails", "services/netd/stack/dhcp/lease.c",
+     "            __RemoveRoute(dhcp, &subnet, \"subnet route\");\n            __RemoveAddress(dhcp, &addressRef);\n",
+     "",
+     ["dhcp_test"]),
+    ("DHCP keeps the configuration when only the prefix changed", "services/netd/stack/dhcp/dhcp.c",
+     "record->Lease.PrefixLength == lease->PrefixLength &&\n           ",
+     "",
+     ["dhcp_test"]),
+    ("DHCP keeps the timer of a removed interface", "services/netd/stack/dhcp/dhcp.c",
+     "            __StopTimer(dhcp, record);\n            memset(record, 0, sizeof(*record));",
+     "            memset(record, 0, sizeof(*record));",
+     ["dhcp_test"]),
+    ("packet copy check ignores overlapping destination", "services/netd/stack/packet/packet.c",
+     "if (__RangesOverlap(destination, destinationLength, storage->Data, storage->Capacity)) {",
+     "if (false) {",
+     ["packet_test", "inet_test"]),
+    ("wrapped receive span repeats the start of the payload", "services/netd/stack/inet/receive.c",
+     "offset += (uint32_t)spans[i].length;",
+     "offset += 0;",
+     ["inet_test"]),
+    ("receive check ignores the receive pipe buffer", "services/netd/stack/inet/receive.c",
+     "            record->Receive.Stream->buffer,\n            record->Receive.Capacity",
+     "            record,\n            sizeof(*record)",
+     ["inet_test"]),
+)
 
 # Every test and the production sources it needs.
 TESTS = {
@@ -65,6 +325,7 @@ TESTS = {
     "frame_test": BASE_SOURCES,
     "ethernet_test": BASE_SOURCES + LINK_SOURCES,
     "neighbor_test": NEIGHBOR_SOURCES,
+    "transport_ports_test": PORT_SOURCES,
     "interface_route_test": BASE_SOURCES,
     "output_test": BASE_SOURCES,
     "timer_scheduler_test": BASE_SOURCES,
@@ -72,6 +333,9 @@ TESTS = {
     "lifecycle_thread_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES,
     "operation_output_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES,
     "ipv4_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
+    "udp_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
+    "inet_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
+    "dhcp_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
 }
 
 NETD = ROOT / "services/netd"
@@ -82,6 +346,15 @@ NETD = ROOT / "services/netd"
 # tables (which do not include each other), then output (the output engine and
 # the neighbor cache), then the protocol module interface, then ipv4,
 # operations and bridge, then core (the stack object), and runtime on top.
+# transport holds the port tables of UDP and TCP, which need only types and
+# util. udp is a protocol module like ipv4, and also uses the ICMP module of
+# ipv4 and the port table of transport. inet, the Internet sockets, sits on
+# top of udp and the operation engine. dhcp, the DHCP client, configures the
+# interfaces and sends and receives through udp.
+#
+# inet/inet.h is the interface of the Internet sockets for the socket manager.
+# It has a rule of its own, so sockets can include it and nothing else of the
+# stack, and it includes nothing of netd itself.
 #
 # The protocol module interface is one header, core/module.h. It has a rule of
 # its own, so ipv4 and operations can include it without the rest of core.
@@ -91,10 +364,11 @@ NETD = ROOT / "services/netd"
 # adapters/session is the session core and knows nothing about the registry.
 # adapters/registry knows nothing about the stack. runtime is the only stack
 # directory that names the protocol modules, and with bridge the only one that
-# includes the registry. sockets is the socket manager, which shares no code
-# with the stack. "." stands for the files in the netd directory itself
-# (main.c).
+# includes the registry. sockets is the socket manager, which reaches the
+# stack only through inet/inet.h. "." stands for the files in the netd
+# directory itself (main.c).
 MODULE_HEADER = "stack/core/module.h"
+INET_HEADER = "stack/inet/inet.h"
 
 
 def stack(*names):
@@ -111,12 +385,18 @@ INCLUDE_RULES = {
     "stack/output": stack("types", "util", "packet", "tables"),
     MODULE_HEADER: stack("types", "util", "packet", "link", "tables", "output"),
     "stack/ipv4": stack("types", "util", "packet", "link", "tables", "output") + [MODULE_HEADER],
+    "stack/transport": stack("types", "util"),
+    "stack/udp": stack("types", "util", "packet", "tables", "output", "ipv4", "transport") + [MODULE_HEADER],
+    "stack/dhcp": stack("types", "util", "packet", "tables", "udp") + [MODULE_HEADER],
+    INET_HEADER: [],
+    "stack/inet": stack("types", "util", "packet", "tables", "output", "ipv4", "transport", "udp", "operations") +
+                  [MODULE_HEADER, INET_HEADER],
     "stack/operations": stack("types", "util", "packet", "tables") + [MODULE_HEADER],
     "stack/bridge": stack("types", "util", "packet", "tables") + ["adapters/registry"],
     "stack/core": stack("types", "util", "packet", "link", "tables", "output", "bridge") + [MODULE_HEADER],
-    "stack/runtime": stack("types", "util", "packet", "link", "tables", "output", "ipv4", "bridge", "core") +
-                     [MODULE_HEADER, "adapters/registry"],
-    "sockets": [],
+    "stack/runtime": stack("types", "util", "packet", "link", "tables", "output", "ipv4", "udp", "operations", "inet",
+                           "dhcp", "bridge", "core") + [MODULE_HEADER, INET_HEADER, "adapters/registry"],
+    "sockets": [INET_HEADER],
     "adapters/session": [],
     "adapters/registry": ["adapters/session"],
     ".": ["adapters/registry", "stack/runtime", "sockets"],
@@ -202,7 +482,14 @@ def generate_protocols(directory):
     return protocols
 
 
-def build_and_run(name, sources, directory, sanitizers):
+def build(name, sources, directory, sanitizers, replacements=None):
+    """Compile a test and return its executable.
+
+    replacements maps a production source to the file that is compiled in its
+    place. The directory of the original is searched for quoted includes, so
+    the copy finds the headers next to the original.
+    """
+    replacements = replacements or {}
     executable = Path(directory) / name
     command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L",
                "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -212,7 +499,7 @@ def build_and_run(name, sources, directory, sanitizers):
     # the DDK. The other DDK headers the sources use (ddk/byteorder.h) build
     # on the host as they are.
     includes = ["testing/net/include", "testing/include", "testing/net",
-                "services/netd/stack", "librt/libos/include", "librt/libddk/include"]
+                "services/netd/stack", "librt/libos/include", "librt/libddk/include", "librt/libds/include"]
     if sanitizers == "thread":
         # The C library mutexes are invisible to ThreadSanitizer, so tests that
         # run under it use wrappers around pthread.
@@ -221,14 +508,52 @@ def build_and_run(name, sources, directory, sanitizers):
         includes += ["testing", "librt/libgracht/include"]
         command += ["-isystem", str(generate_protocols(directory))]
     command += ["-pthread"]
+    for source in replacements:
+        command += ["-iquote", str((ROOT / source).parent)]
     for include in includes:
         command.append("-I" + str(ROOT / include))
+    # Sources of the C library are compiled on their own, without the check
+    # for unused functions that the code of netd gets, since they keep a few
+    # for debugging (streambuffer_dump).
+    for source in [source for source in sources if source.startswith("librt/")]:
+        target = Path(directory) / (Path(source).stem + ".o")
+        subprocess.run(command + ["-Wno-unused-function", "-c", str(ROOT / source), "-o", str(target)], check=True)
+        command.append(str(target))
     command.append(str(ROOT / f"testing/net/{name}.c"))
-    command += [str(ROOT / source) for source in sources]
+    command += [str(replacements.get(source, ROOT / source)) for source in sources if not source.startswith("librt/")]
     command += shlex.split(os.environ.get("NET_CORE_TEST_CFLAGS", ""))
     command += ["-o", str(executable)]
     subprocess.run(command, check=True)
+    return executable
+
+
+def build_and_run(name, sources, directory, sanitizers):
+    executable = build(name, sources, directory, sanitizers)
     subprocess.run([str(executable)], check=True)
+
+
+def check_mutations(directory, sanitizers):
+    """Fail if a mutation of MUTATIONS leaves every one of its tests passing."""
+    mutated = Path(directory) / "mutated"
+    mutated.mkdir(exist_ok=True)
+    for name, source, before, after, tests in MUTATIONS:
+        text = (ROOT / source).read_text()
+        if text.count(before) != 1:
+            sys.exit(f"mutation {name!r}: the text to replace appears {text.count(before)} times in {source}")
+        copy = mutated / Path(source).name
+        copy.write_text(text.replace(before, after))
+        failed = False
+        for test in tests:
+            if source not in TESTS[test]:
+                sys.exit(f"mutation {name!r}: {test} does not compile {source}")
+            executable = build(test, TESTS[test], directory, sanitizers, {source: copy})
+            completed = subprocess.run([str(executable)], capture_output=True)
+            if completed.returncode != 0:
+                failed = True
+                break
+        if not failed:
+            sys.exit(f"mutation {name!r} was not caught by {', '.join(tests)}")
+        print(f"mutation rejected: {name}", flush=True)
 
 
 def main():
@@ -237,6 +562,8 @@ def main():
     parser.add_argument("--tsan", action="store_true")
     parser.add_argument("--ubsan", action="store_true",
                         help="UBSan only. The allocator of ASan hides alignment faults of objects.")
+    parser.add_argument("--mutation-check", action="store_true",
+                        help="Also check that every mutation of MUTATIONS makes one of its tests fail.")
     arguments = parser.parse_args()
 
     selected = arguments.tests or list(TESTS)
@@ -252,6 +579,8 @@ def main():
             if not (ROOT / f"testing/net/{name}.c").exists():
                 continue
             build_and_run(name, TESTS[name], directory, sanitizers)
+        if arguments.mutation_check:
+            check_mutations(directory, sanitizers)
 
 
 if __name__ == "__main__":

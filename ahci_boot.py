@@ -91,7 +91,7 @@ def main():
                 if failures:
                     break
                 ready = all(marker in text for marker in
-                            ('storage_ready_invocation(path=/boot)', 'storage_ready_invocation(path=/data)',
+                            ('__OnStorageReady(path=/boot)', '__OnStorageReady(path=/data)',
                              'InstallBundledApplications no bundled apps!', 'virtio-net ready device='))
                 ready &= all(f'path=/service/{service})' in text for service in services)
                 if ready and ready_at is None:

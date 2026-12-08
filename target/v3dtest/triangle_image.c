@@ -109,7 +109,13 @@ V3dTrianglePixel(
     const struct V3dTriangleTarget* target = &job->Target;
     const uint8_t*                  pixel;
 
-    pixel = buffer + target->Offset + V3dTilingUifOffset(target->BytesPerPixel, target->PaddedHeight, x, y);
+    // A raster target holds the rows one after the other, the first row in
+    // memory first, with no padding. glReadPixels gives that layout.
+    if (target->Tiling == V3dTriangleTilingRaster) {
+        pixel = buffer + target->Offset + ((size_t)y * target->Width + x) * target->BytesPerPixel;
+    } else {
+        pixel = buffer + target->Offset + V3dTilingUifOffset(target->BytesPerPixel, target->PaddedHeight, x, y);
+    }
     return (uint32_t)pixel[0] | ((uint32_t)pixel[1] << 8) | ((uint32_t)pixel[2] << 16) | ((uint32_t)pixel[3] << 24);
 }
 

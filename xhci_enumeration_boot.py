@@ -167,7 +167,7 @@ with (out / 'qemu.log').open('w') as log:
             if failure:
                 break
             ready = all(x in text for x in ('InstallBundledApplications no bundled apps!',
-                        'storage_ready_invocation(path=/boot)', 'storage_ready_invocation(path=/data)',
+                        '__OnStorageReady(path=/boot)', '__OnStorageReady(path=/data)',
                         'virtio-net ready device='))
             if ready and ready_at is None:
                 ready_at = time.monotonic()

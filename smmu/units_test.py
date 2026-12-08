@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate how Arm SMMU units are chosen and started in normal boots."""
+"""Validate how Arm SMMU units are chosen, added to the shared boot unit list and looked up in normal boots."""
 import argparse
 import os
 from pathlib import Path
@@ -12,13 +12,15 @@ UNITS = ROOT / "kernel/arch/aarch64/smmu/units.c"
 IOMMU = ROOT / "kernel/arch/aarch64/smmu/iommu.c"
 
 
-def host_run(output, mutant=None, mutation=None):
+def host_run(output, mutant=None, mutation=None, interpreter="KERNEL"):
     """Build the test with the production files and run it.
 
     mutant is None or a (production file, mutant copy) pair. The copy then
-    stands in for that file.
+    stands in for that file. interpreter is the side that runs AML in the
+    build (cmake/AcpiInterpreter.cmake): KERNEL or DEVICED.
     """
     flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
+             "-D__OSCONFIG_ACPI_INTERPRETER_" + interpreter,
              "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
              "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
              "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
@@ -49,15 +51,17 @@ def compile_targets(output):
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     flags = [compiler, "--target=aarch64-uml-vali", "-std=gnu11", "-fms-extensions",
              "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Werror", "-march=armv8-a",
-             "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
+             "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
-    builds = (("units", UNITS, ["-DVALI_ARM64_SMMU"]),
-              ("iommu-on", IOMMU, ["-DVALI_ARM64_SMMU"]),
-              ("iommu-off", IOMMU, []),
-              ("iommu-selftest", IOMMU, ["-DVALI_ARM64_SMMU_SELFTEST"]))
+    kernel = "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL"
+    builds = (("units", UNITS, ["-DVALI_ARM64_SMMU", kernel]),
+              ("iommu-on", IOMMU, ["-DVALI_ARM64_SMMU", kernel]),
+              ("iommu-on-deviced", IOMMU, ["-DVALI_ARM64_SMMU", "-D__OSCONFIG_ACPI_INTERPRETER_DEVICED"]),
+              ("iommu-off", IOMMU, [kernel]),
+              ("iommu-selftest", IOMMU, ["-DVALI_ARM64_SMMU_SELFTEST", kernel]))
     for name, source, extra in builds:
         subprocess.run(flags + extra + ["-c", str(source), "-o", str(output / (name + ".obj"))], check=True)
     print("Arm SMMU units: AArch64 production compilation passed", flush=True)
@@ -70,6 +74,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vali-smmu-units-") as directory:
         output = Path(directory)
         host_run(output)
+        host_run(output, interpreter="DEVICED")
         compile_targets(output)
         if not args.mutation_check:
             return
@@ -89,22 +94,23 @@ def main():
              "if (discovery->HeldIds[i].UnitIndex == unitIndex && false) {"),
             ("keep a unit whose probe failed", UNITS, "if (createStatus != OS_EOK) {",
              "if (createStatus != OS_EOK && false) {"),
-            ("forget to mark the unit pending", UNITS,
-             "atomic_store(&record->State, __ARM_SMMU_BOOT_UNIT_PENDING);", "(void)record;"),
+            ("forget to add the unit to the boot unit list", UNITS,
+             "addStatus = DMAIOMMUBootUnitsAdd(&g_smmuv3BootOps, unit, &bootIndex);",
+             "addStatus = OS_EOK;\n    bootIndex = 0;"),
+            ("hide a refused add", UNITS,
+             "if (addStatus != OS_EOK) {", "if (addStatus != OS_EOK && false) {"),
+            ("forget the boot index of the unit", UNITS,
+             "g_bootIndexes[unitIndex] = bootIndex;", "(void)bootIndex;"),
+            ("log the discovery index as the unit index", UNITS,
+             "(unsigned long long)description->RegisterBase, bootIndex);",
+             "(unsigned long long)description->RegisterBase, unitIndex);"),
+            ("keep stale boot indexes from before discovery", UNITS,
+             "        g_bootIndexes[i] = __ARM_SMMU_NO_BOOT_INDEX;\n", ""),
             ("discover twice", UNITS, "if (g_discovery != NULL) {\n        ERROR",
              "if (g_discovery != NULL && false) {\n        ERROR"),
-            ("log a missing IORT as an error", UNITS, "if (status == OS_ENOENT) {",
-             "if (status == OS_ENOENT && false) {"),
-            ("count skipped units as pending", UNITS,
-             "if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_PENDING) {",
-             "if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_PENDING || true) {"),
-            ("start units that are not pending", UNITS,
-             "if (atomic_load(&record->State) != __ARM_SMMU_BOOT_UNIT_PENDING) {",
-             "if (atomic_load(&record->State) != __ARM_SMMU_BOOT_UNIT_PENDING && false) {"),
-            ("record a failed start as started", UNITS, "if (startStatus != OS_EOK) {",
-             "if (startStatus != OS_EOK && false) {"),
-            ("leave a started unit pending", UNITS,
-             "atomic_store(&record->State, __ARM_SMMU_BOOT_UNIT_STARTED);", "(void)record;"),
+            ("log a missing IORT as an error", UNITS,
+             "if (status == OS_ENOENT) {\n        TRACE(\"ArmSMMUUnitsDiscover",
+             "if (status == OS_ENOENT && false) {\n        TRACE(\"ArmSMMUUnitsDiscover"),
             ("report a missing IORT as refused", UNITS,
              "any device.\n    if (g_discovery == NULL) {\n        return OS_ENOENT;",
              "any device.\n    if (g_discovery == NULL) {\n        return OS_ENOTSUPPORTED;"),
@@ -117,8 +123,11 @@ def main():
              "if (route.UnitIndex >= g_discovery->UnitCount) {",
              "if (route.UnitIndex >= g_discovery->UnitCount && false) {"),
             ("accept a unit that is not started", UNITS,
-             "if (atomic_load(&record->State) != __ARM_SMMU_BOOT_UNIT_STARTED) {",
-             "if (atomic_load(&record->State) != __ARM_SMMU_BOOT_UNIT_STARTED && false) {"),
+             "if (status == OS_ENOENT) {\n        TRACE(\"ArmSMMUUnitsResolvePci",
+             "if (false) {\n        TRACE(\"ArmSMMUUnitsResolvePci"),
+            ("resolve with the discovery index as list index", UNITS,
+             "status = DMAIOMMUBootUnitsGetStartedUnit(g_bootIndexes[route.UnitIndex], &backend);",
+             "status = DMAIOMMUBootUnitsGetStartedUnit(route.UnitIndex, &backend);"),
             ("hide a failed limit read", UNITS,
              "status = DMAIOMMUUnitGetAddressLimit(backend, &unitLimit);\n    if (status != OS_EOK) {",
              "status = DMAIOMMUUnitGetAddressLimit(backend, &unitLimit);\n    if (status != OS_EOK && false) {"),
@@ -151,11 +160,14 @@ def main():
              "if (range->Status != OS_EOK || range->UnitIndex >= g_discovery->UnitCount) {",
              "if (range->Status != OS_EOK) {"),
             ("translate for every unit state", UNITS,
-             "if (state == __ARM_SMMU_BOOT_UNIT_PENDING || state == __ARM_SMMU_BOOT_UNIT_STARTED) {",
-             "if (state >= 0) {"),
+             "if (state == DMAIOMMUBootUnitWaiting || state == DMAIOMMUBootUnitStarted) {",
+             "if (status == OS_EOK) {"),
             ("stop translating once the unit started", UNITS,
-             "if (state == __ARM_SMMU_BOOT_UNIT_PENDING || state == __ARM_SMMU_BOOT_UNIT_STARTED) {",
-             "if (state == __ARM_SMMU_BOOT_UNIT_PENDING) {"),
+             "if (state == DMAIOMMUBootUnitWaiting || state == DMAIOMMUBootUnitStarted) {",
+             "if (state == DMAIOMMUBootUnitWaiting) {"),
+            ("read the state with the discovery index as list index", UNITS,
+             "status = DMAIOMMUBootUnitsGetState(g_bootIndexes[range->UnitIndex], &state);",
+             "status = DMAIOMMUBootUnitsGetState(range->UnitIndex, &state);"),
             ("report no limit for a translated root", UNITS,
              "*addressLimitOut = root->AddressLimit;", "*addressLimitOut = UINT64_MAX;"),
             ("skip the window lookup", IOMMU,
@@ -164,64 +176,14 @@ def main():
             ("skip the route lookup", IOMMU,
              "return ArmSMMUUnitsResolvePci(segment, requesterId, routeOut);",
              "return OS_ENOTSUPPORTED;"),
-            ("start with nothing pending", IOMMU, "if (!ArmSMMUUnitsPending()) {",
-             "if (!ArmSMMUUnitsPending() && false) {"),
-            ("create the thread after a failed begin", IOMMU,
-             "if (status != OS_EOK) {\n        ERROR(\"ArchIommuStart: unit start could not begin",
-             "if (status != OS_EOK && false) {\n        ERROR(\"ArchIommuStart: unit start could not begin"),
-            ("leave waiters waiting after a failed thread", IOMMU,
-             "finishStatus = DMAIOMMUStartFinish();", "finishStatus = OS_EOK;"),
-            ("finish before the units are started", IOMMU,
-             "    ArmSMMUUnitsStart();\n    status = DMAIOMMUStartFinish();",
-             "    status = DMAIOMMUStartFinish();\n    ArmSMMUUnitsStart();"),
-            ("never finish on the thread", IOMMU,
-             "    ArmSMMUUnitsStart();\n    status = DMAIOMMUStartFinish();",
-             "    ArmSMMUUnitsStart();\n    status = OS_EOK;"),
-            # Slice 4B.4: polling a unit and starting the fault worker.
-            ("poll a unit that is not started", UNITS,
-             "if (state != __ARM_SMMU_BOOT_UNIT_STARTED) {\n        return OS_ENOENT;",
-             "if (state != __ARM_SMMU_BOOT_UNIT_STARTED && false) {\n        return OS_ENOENT;"),
-            ("poll a unit that failed to start", UNITS,
-             "if (state != __ARM_SMMU_BOOT_UNIT_STARTED) {\n        return OS_ENOENT;",
-             "if (state == __ARM_SMMU_BOOT_UNIT_SKIPPED) {\n        return OS_ENOENT;"),
-            ("poll past the unit list", UNITS,
-             "if (g_discovery == NULL || index >= g_discovery->UnitCount) {",
-             "if (g_discovery == NULL || index >= ARM_SMMU_MAX_UNITS) {"),
-            ("leave the count unset for a missing unit", UNITS,
-             "    *countOut = 0;\n    if (g_discovery == NULL || index",
-             "    if (g_discovery == NULL || index"),
-            ("hide a failed unit", UNITS,
-             "return SMMUv3UnitPoll(record->Unit, faults, capacity, countOut);",
-             "(void)SMMUv3UnitPoll(record->Unit, faults, capacity, countOut);\n    return OS_EOK;"),
-            ("leave the unit output unset", UNITS,
-             "*unitOut = SMMUv3UnitGetBackend(record->Unit);\n", ""),
-            ("poll with a zero capacity", UNITS,
-             "if (unitOut == NULL || faults == NULL || capacity == 0 || countOut == NULL) {\n        ERROR(\"ArmSMMUUnitsPoll",
-             "if (unitOut == NULL || faults == NULL || countOut == NULL) {\n        ERROR(\"ArmSMMUUnitsPoll"),
-            ("count any unit as started", UNITS,
-             "if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_STARTED) {\n            return true;",
-             "if (atomic_load(&g_units[i].State) != __ARM_SMMU_BOOT_UNIT_SKIPPED) {\n            return true;"),
-            ("look for started units past the unit count", UNITS,
-             "for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {\n"
-             "        if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_STARTED) {",
-             "for (uint32_t i = 0; i < ARM_SMMU_MAX_UNITS; i++) {\n"
-             "        if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_STARTED) {"),
-            ("skip the unit poll", IOMMU,
-             "return ArmSMMUUnitsPoll(index, unitOut, faults, capacity, countOut);",
-             "*countOut = 0;\n    return OS_ENOENT;"),
-            ("pass bad poll arguments on", IOMMU,
-             "if (unitOut == NULL || faults == NULL || capacity == 0 || countOut == NULL) {\n        ERROR(\"ArchIommuPollUnit",
-             "if (false) {\n        ERROR(\"ArchIommuPollUnit"),
-            ("start the worker with no started unit", IOMMU,
-             "if (!ArmSMMUUnitsAnyStarted()) {", "if (false) {"),
-            ("never start the worker", IOMMU,
-             "status = DMAIOMMUFaultWorkerStart();", "status = OS_EOK;"),
-            ("start the worker before finish", IOMMU,
-             "    ArmSMMUUnitsStart();\n    status = DMAIOMMUStartFinish();",
-             "    ArmSMMUUnitsStart();\n    (void)DMAIOMMUFaultWorkerStart();\n    status = DMAIOMMUStartFinish();"),
-            ("hide a failed worker start", IOMMU,
-             "if (status != OS_EOK) {\n        ERROR(\"__StartUnits: starting the IOMMU fault worker",
-             "if (false) {\n        ERROR(\"__StartUnits: starting the IOMMU fault worker"),
+            # The calls that the boot unit list makes for an SMMUv3 unit.
+            ("start without SMMUv3UnitStart", UNITS,
+             "return SMMUv3UnitStart(unit);", "(void)unit;\n    return OS_EOK;"),
+            ("poll without SMMUv3UnitPoll", UNITS,
+             "return SMMUv3UnitPoll(unit, faults, capacity, countOut);",
+             "(void)unit;\n    (void)faults;\n    (void)capacity;\n    *countOut = 0;\n    return OS_EOK;"),
+            ("hand out no backend", UNITS,
+             "return SMMUv3UnitGetBackend(unit);", "(void)unit;\n    return NULL;"),
         )
         for name, source, before, after in mutations:
             original = source.read_text()

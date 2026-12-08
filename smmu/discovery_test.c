@@ -22,7 +22,10 @@
 #include "../../kernel/arch/aarch64/smmu/discovery.h"
 #include "../../kernel/arch/aarch64/acpi/tables.h"
 #include "../../kernel/arch/aarch64/acpi/iort.h"
+#include <dma/iommu.h>
+#include <os/types/acpi_pci.h>
 #include <os/types/interrupt.h>
+#include <utils/acpi_path.h>
 #include <log.h>
 #include <assert.h>
 #include <stdio.h>
@@ -238,6 +241,23 @@ __Named(
         // The ignored fields deliberately overflow if incorrectly added.
         *__Map(offset, i) = (ACPI_IORT_ID_MAPPING){UINT32_MAX, UINT32_MAX, i, target, 1};
     }
+    return offset;
+}
+
+// A named component like __Named, with its own device path. The fixed part
+// leaves 11 bytes for the path and its NUL.
+static uint32_t
+__NamedPath(
+    uint32_t    target,
+    uint32_t    count,
+    const char* path)
+{
+    uint32_t offset = __Named(target, count);
+    ACPI_IORT_NAMED_COMPONENT* named = __Body(offset);
+
+    assert(strlen(path) < 11);
+    memset(named->DeviceName, 0, 11);
+    memcpy(named->DeviceName, path, strlen(path) + 1);
     return offset;
 }
 
@@ -1225,6 +1245,118 @@ __WiredInterruptRange(void)
     }
 }
 
+// Checks one path that AcpiPathNormalize must accept, and its padded form.
+static void
+__PathAccepted(
+    const char* path,
+    const char* padded)
+{
+    char output[ACPI_PATH_NORMALIZED_MAX];
+
+    memset(output, 0x5a, sizeof(output));
+    assert(AcpiPathNormalize(path, strlen(path) + 1, output, sizeof(output)) == OS_EOK);
+    assert(!strcmp(output, padded));
+    // The padded form must fit exactly, NUL included.
+    assert(AcpiPathNormalize(path, strlen(path) + 1, output, strlen(padded) + 1) == OS_EOK);
+    assert(AcpiPathNormalize(path, strlen(path) + 1, output, strlen(padded)) == OS_EBUFFER);
+}
+
+// Firmware tables leave out the '_' padding of short names, ACPICA keeps it
+// (docs/acpi-device-bus-design.md, D28).
+static void
+__AcpiPaths(void)
+{
+    const char* refused[] = {"", "_SB", "\\", "\\_SB.", "\\_SB..DEV0", "\\.DEV0", "\\_sb.DEV0",
+                             "\\1ABC", "\\ABCDE", "\\^ABC", "\\_SB.DE-0", "\\_SB/DEV0"};
+    char        output[ACPI_PATH_NORMALIZED_MAX];
+    char        unterminated[4] = {'\\', 'A', 'B', 'C'};
+
+    __PathAccepted("\\_SB.USB3", "\\_SB_.USB3");
+    __PathAccepted("\\_SB_.USB3", "\\_SB_.USB3");
+    __PathAccepted("\\_SB.PCI0.RP1", "\\_SB_.PCI0.RP1_");
+    __PathAccepted("\\A", "\\A___");
+    __PathAccepted("\\_SB.I2C1.MP0", "\\_SB_.I2C1.MP0_");
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        memset(output, 0x5a, sizeof(output));
+        assert(AcpiPathNormalize(refused[i], strlen(refused[i]) + 1, output, sizeof(output)) == OS_EINVALPARAMS);
+        assert((unsigned char)output[0] == 0x5a);
+    }
+    assert(AcpiPathNormalize(unterminated, sizeof(unterminated), output, sizeof(output)) == OS_EINVALPARAMS);
+    assert(AcpiPathNormalize(NULL, 8, output, sizeof(output)) == OS_EINVALPARAMS);
+    assert(AcpiPathNormalize("\\ABC", 5, NULL, sizeof(output)) == OS_EINVALPARAMS);
+    assert(AcpiPathNormalize("\\ABC", 5, output, 0) == OS_EINVALPARAMS);
+}
+
+// The IORT spells a path without padding and the query with it, and the
+// other way around. Both must find the same named component.
+static void
+__NamedPathSpelling(void)
+{
+    ArmSMMUDiscovery_t*  discovery;
+    ArmSMMUDeviceRoute_t route;
+    uint32_t             v3;
+
+    __Reset();
+    v3 = __V3(0);
+    (void)__NamedPath(v3, 1, "\\_SB.USB3");
+    (void)__Named(v3, 1);
+    discovery = __Discover();
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.USB3", &route) == OS_EOK);
+    assert(route.RequesterCount == 1);
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB.USB3", &route) == OS_EOK);
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB.DEV0", &route) == OS_EOK);
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.DEV0", &route) == OS_EOK);
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.USB", &route) == OS_ENOENT);
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.usb3", &route) == OS_EINVALPARAMS);
+    ArmSMMUDiscoveryDestroy(&discovery);
+    assert(discovery == NULL && g_allocations == 0);
+}
+
+// The answers FirmwareDmaQuery gives for a namespace path on AArch64
+// (ArchIommuResolveAcpiDevice). The shared IORT catalogue is set up once per
+// process, so this case runs last and its catalogue stays allocated.
+static void
+__FirmwareDmaQueryPaths(void)
+{
+    OSFirmwareDmaRoute_t route;
+    uint32_t             its;
+    uint32_t             v3;
+    uint32_t             direct;
+
+    __Reset();
+    its = __AddNode(0, 1, 24, 0);
+    ((ACPI_IORT_ITS_GROUP*)__Body(its))->ItsCount = 1;
+    v3 = __V3(0);
+    direct = __NamedPath(its, 1, "\\_SB.USB3");
+    ((ACPI_IORT_NAMED_COMPONENT*)__Body(direct))->MemoryProperties = 1;
+    (void)__NamedPath(v3, 1, "\\_SB.USB4");
+    (void)__NamedPath(its, 1, "\\_SB_.UFS0");
+    __Finish();
+    assert(ArmIortInitialize() == OS_EOK && g_tables == 0);
+
+    // Unpadded in the IORT, padded in the query: direct, with the node's
+    // 40-bit limit and coherency.
+    memset(&route, 0xa5, sizeof(route));
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK);
+    assert(route.Status == OS_EOK && route.Flags == ACPI_PCI_DMA_DIRECT && route.Reserved == 0);
+    assert(route.TableCoherent == 1 && route.AddressLimit == 0xffffffffffULL);
+
+    // Padded in the IORT: found too. Its CCA is 0, so not coherent.
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.UFS0", &route) == OS_EOK);
+    assert(route.Status == OS_EOK && route.Flags == ACPI_PCI_DMA_DIRECT && route.TableCoherent == 0);
+
+    // Behind an SMMU: no route for named components.
+    memset(&route, 0xa5, sizeof(route));
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB4", &route) == OS_EOK);
+    assert(route.Status == OS_ENOTSUPPORTED && route.Flags == 0 && route.AddressLimit == 0);
+
+    // Not in the IORT.
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB5", &route) == OS_EOK);
+    assert(route.Status == OS_ENOENT && route.Flags == 0);
+    assert(ArchIommuResolveAcpiDevice(NULL, &route) == OS_EINVALPARAMS);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", NULL) == OS_EINVALPARAMS);
+}
+
 int
 main(void)
 {
@@ -1248,7 +1380,10 @@ main(void)
     __WiredInterruptRange();
     __FailureCleanup();
     __TruncationAndByteMutations();
+    __AcpiPaths();
+    __NamedPathSpelling();
     assert(g_allocations == 0 && g_tables == 0);
+    __FirmwareDmaQueryPaths();
     puts("Arm SMMU discovery: all cases passed");
     return 0;
 }

@@ -3,6 +3,12 @@
 
 Checks UART output, RAM/Device page attributes, a timer IRQ and the requested
 number of online CPUs. Userspace may start while those events are observed; it is not validated.
+
+The build picks where AML runs (cmake/AcpiInterpreter.cmake). When the kernel
+runs it, the kernel's PCI root scan is checked here. When deviced runs it, the
+kernel image must hold no namespace load or PCI root scan, and the PCI roots
+are checked in deviced's log in a full system boot (testing/virtio_boot.py),
+as this runner's test ramdisk does not start deviced.
 """
 import argparse
 import os
@@ -50,6 +56,25 @@ base = struct.unpack_from('<Q', data, optional + 24)[0]
 mapping = (a.build / 'bin/kernel.map').read_text()
 def symbol(name):
     return base + int(re.search(r'^([0-9a-fA-F]+).*?\s' + re.escape(name) + r'$', mapping, re.M)[1], 16)
+
+def has_symbol(name):
+    return re.search(r'^[0-9a-fA-F]+.*?\s' + re.escape(name) + r'$', mapping, re.M) is not None
+
+# The kernel's PCI root list only exists when the kernel runs AML. In a build
+# where deviced runs it, the calls that load the namespace and scan the roots
+# must not be linked into the kernel at all.
+KERNEL_AML = has_symbol('g_pciRoots')
+if not KERNEL_AML:
+    linked = [name for name in ('AcpiInitialize', 'AcpiDevicesScan', 'AcpiLoadTables', 'AcpiPciQuery',
+                                'AcpiPciScan', 'AcpiOsInstallSystemMemoryHandler', 'ArchAcpiResolvePciLink')
+              if has_symbol(name)]
+    if linked:
+        raise SystemExit('deviced runs AML in this build, but the kernel links ' + ', '.join(linked))
+    if a.device_region:
+        raise SystemExit('--device-region checks the kernel\'s AML mappings and needs a build where the kernel '
+                         'runs AML (VALI_ACPI_INTERPRETER=kernel)')
+    print('ARM64 ACPI: deviced runs AML in this build, the kernel links no namespace load or PCI root scan',
+          flush=True)
 
 # QEMU refuses -acpitable on AArch64, so the --device-region mode can't hand
 # the guest a test SSDT. It gives the virt machine memory hotplug slots
@@ -117,6 +142,19 @@ region_checks = [] if not a.device_region else [
     '    else:',
     '        assert result == 0, "AML access to the hotplug registers failed"',
     'print("ARM64 ACPI DEVICE REGION PASS")',
+    'end',
+]
+
+# The kernel's PCI root scan, when the kernel runs AML.
+pci_root_checks = [] if not KERNEL_AML else [
+    'python',
+    f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciRootStatus")}")) == 0, "PCI root scan rejected firmware"',
+    f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciRootCount")}")) == 1, "QEMU namespace root missing"',
+    f'root = read64({symbol("g_pciRoots")})',
+    'assert root != 0 and read64(root) >> 32 > 0, "root _CRS windows missing"',
+    f'assert read64({symbol("g_pciMcfg")}) != 0, "AML ECAM table unavailable"',
+    f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciMcfgInvalid")}")) == 0',
+    'print("ARM64 ACPI PCI ROOTS PASS")',
     'end',
 ]
 
@@ -273,15 +311,7 @@ for name, cpu, virtualization in cases:
         '    assert pc in pending, "panic before timer/SMP checkpoints completed"',
         '    pending.pop(pc).delete()',
         'end',
-        'python',
-        f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciRootStatus")}")) == 0, "PCI root scan rejected firmware"',
-        f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciRootCount")}")) == 1, "QEMU namespace root missing"',
-        f'root = read64({symbol("g_pciRoots")})',
-        'assert root != 0 and read64(root) >> 32 > 0, "root _CRS windows missing"',
-        f'assert read64({symbol("g_pciMcfg")}) != 0, "AML ECAM table unavailable"',
-        f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciMcfgInvalid")}")) == 0',
-        'print("ARM64 ACPI PCI ROOTS PASS")',
-        'end',
+        *pci_root_checks,
         *region_checks,
         'python print("ARM64 ACPI PLATFORM PASS")',
         # QEMU may close the connection before it answers "monitor quit". That

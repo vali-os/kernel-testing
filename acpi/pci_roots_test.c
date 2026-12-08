@@ -1,8 +1,33 @@
 // Exercise production root parsing and query validation with bounded ACPICA resources.
+// With TEST_DEVICED the same cases run against deviced's copy
+// (services/deviced/firmware/acpi/pci-roots.c), which allocates with malloc
+// and asks AcpiPciGetRootDma for the DMA rules. The memory window lookup for
+// translated DMA domains only exists in the kernel.
+#ifdef TEST_DEVICED
+#ifndef ACPI_PCI_ROOTS_SOURCE
+#define ACPI_PCI_ROOTS_SOURCE "../../services/deviced/firmware/acpi/pci-roots.c"
+#endif
+// The allocations of the source are counted, so malloc and free are renamed
+// while it is included, and declared again afterwards.
+#include <stddef.h>
+#define malloc TestMalloc
+#define free TestFree
+#include <stdlib.h>
+#include ACPI_PCI_ROOTS_SOURCE
+#undef malloc
+#undef free
+void* malloc(size_t size);
+void* calloc(size_t count, size_t size);
+void free(void* pointer);
+#define ArchAcpiGetPciDma AcpiPciGetRootDma
+#define kmalloc TestMalloc
+#define kfree TestFree
+#else
 #ifndef ACPI_PCI_ROOTS_SOURCE
 #define ACPI_PCI_ROOTS_SOURCE "../../kernel/acpi/pci-roots.c"
 #endif
 #include ACPI_PCI_ROOTS_SOURCE
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +57,16 @@ oserr_t ArchAcpiGetPciDma(ACPI_HANDLE handle, const struct AcpiPciRoot* root, Ac
 void* kmalloc(size_t size) { if (g_failAllocation) return NULL; g_allocations++; return calloc(1, size); }
 void kfree(void* p) { if (p) { assert(g_allocations); g_allocations--; free(p); } }
 void AcpiOsFree(void* p) { free(p); }
+#ifdef TEST_DEVICED
+void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
+const char* AcpiFormatException(ACPI_STATUS status) { (void)status; return "error"; }
+ACPI_STATUS AcpiGetName(ACPI_HANDLE handle, UINT32 type, ACPI_BUFFER* out)
+{
+    assert(type == ACPI_FULL_PATHNAME && out->Length >= 12); strcpy(out->Pointer, "\\_SB_.PCI0"); return AE_OK;
+}
+#else
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
+#endif
 ACPI_STATUS AcpiGetObjectInfo(ACPI_HANDLE h, ACPI_DEVICE_INFO** out)
 {
     *out = calloc(1, sizeof(**out)); (*out)->Flags = ACPI_PCI_ROOT_BRIDGE; return AE_OK;
@@ -142,6 +176,7 @@ static void direct_dma(void)
     clear();
 }
 
+#ifndef TEST_DEVICED
 // Memory windows of the root that covers a bus, for translated DMA domains.
 static void memory_windows(void)
 {
@@ -188,13 +223,16 @@ static void memory_windows(void)
     assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, &count) == g_pciRootStatus && count == 99);
     clear();
 }
+#endif
 
 int main(void)
 {
     struct AcpiPciQuery query = { .Type = AcpiPciQueryRoot };
     union AcpiPciResult result;
     direct_dma();
+#ifndef TEST_DEVICED
     memory_windows();
+#endif
     reset(); AcpiPciScan(); assert(g_pciRootStatus == OS_EOK);
     assert(AcpiPciQuery(&query, &result) == OS_EOK);
     assert(result.Root.Id == 1 && result.Root.Segment == 7 && result.Root.BusStart == 32 && result.Root.BusEnd == 63);

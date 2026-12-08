@@ -30,8 +30,11 @@
  * Its first line is the top of the image as GL draws it, which is the last
  * row of the target in memory, so the triangle stands on its base.
  *
- * Every pixel is read through the target's layout (tiling.h). The target
- * must have passed V3dTriangleCheck (triangle_load.h).
+ * Every pixel is read through the target's layout. A recorded job's target
+ * is in the UIF layout (tiling.h) and must have passed V3dTriangleCheck
+ * (triangle_load.h). The GLES read-back test (testing/target/glesreadback)
+ * uses the same check and picture on what glReadPixels returns, which it
+ * describes as a raster target: rows one after the other, no padding.
  */
 
 #ifndef __V3D_TRIANGLE_IMAGE_H__
@@ -84,6 +87,8 @@ V3dTrianglePlaceOf(
 
 /**
  * @brief Reads pixel (x, y) of the target as a 32 bit little-endian word.
+ * A target with V3dTriangleTilingRaster is read row by row, any other
+ * target in the UIF layout without XOR.
  *
  * @param job The table.
  * @param buffer The target's whole buffer, at least its size long.

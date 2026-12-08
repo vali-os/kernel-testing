@@ -1262,18 +1262,6 @@ result:
     }
 }
 
-// The sys_file client in libddk, which __ReadDisk uses, calls this for
-// filed's storage_ready event. The program does not subscribe to filed's
-// events, so it is never called and does nothing.
-void
-sys_file_event_storage_ready_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const char*      path)
-{
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(path);
-}
-
 void
 ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)

@@ -15,9 +15,11 @@ ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
+# The kernel's ACPICA layer is tested as it is built when the kernel runs
+# the AML interpreter (cmake/AcpiInterpreter.cmake).
 flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
          '-fasm-blocks', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
-         '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__',
+         '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__', '-D__OSCONFIG_ACPI_INTERPRETER_KERNEL',
          '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
          '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
          '-Wno-unused-parameter', '-Wno-unused-but-set-variable',
@@ -417,43 +419,43 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('lookup error ignored', '        return status;\n    }\n\n    // The new mapping',
              '        classificationOut->MappingFlags = 0;\n        return OS_EOK;\n    }\n\n    // The new mapping'),
             # Ranges that the page tables do not hold as RAM, from the memory map.
-            ('write-back mapped non-cached', '    if (piece->Attributes & VBOOT_MEMORY_WB) {\n        return __PieceCachedNormal;',
-             '    if (piece->Attributes & VBOOT_MEMORY_WB) {\n        return __PieceUncachedNormal;'),
+            ('write-back mapped non-cached', '    if (range->Attributes & VBOOT_MEMORY_WB) {\n        return __RangeCachedNormal;',
+             '    if (range->Attributes & VBOOT_MEMORY_WB) {\n        return __RangeUncachedNormal;'),
             ('write-combining mapped cached',
-             '    if (piece->Attributes & (VBOOT_MEMORY_WC | VBOOT_MEMORY_WT)) {\n        return __PieceUncachedNormal;',
-             '    if (piece->Attributes & (VBOOT_MEMORY_WC | VBOOT_MEMORY_WT)) {\n        return __PieceCachedNormal;'),
+             '    if (range->Attributes & (VBOOT_MEMORY_WC | VBOOT_MEMORY_WT)) {\n        return __RangeUncachedNormal;',
+             '    if (range->Attributes & (VBOOT_MEMORY_WC | VBOOT_MEMORY_WT)) {\n        return __RangeCachedNormal;'),
             ('write-through refused', '(VBOOT_MEMORY_WC | VBOOT_MEMORY_WT)', 'VBOOT_MEMORY_WC'),
             ('read-protected accepted', '(VBOOT_MEMORY_RP | VBOOT_MEMORY_NO_MAP)', 'VBOOT_MEMORY_NO_MAP'),
             ('NO_MAP accepted', '(VBOOT_MEMORY_RP | VBOOT_MEMORY_NO_MAP)', 'VBOOT_MEMORY_RP'),
-            ('other type accepted', '    if (piece->Type != VBootMemoryType_Reserved) {', '    if (0) {'),
+            ('other type accepted', '    if (range->Type != VBootMemoryType_Reserved) {', '    if (0) {'),
             # Device registers: a gap in the map, or Reserved with only UC or no cache bits.
-            ('gap mapped as Normal memory', '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceDevice;',
-             '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceUncachedNormal;'),
-            ('gap refused', '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceDevice;',
-             '    if (piece->Listing == Arm64BootMemoryVisibilityNone) {\n        return __PieceRefused;'),
-            ('UC mapped as Normal memory', '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceDevice;',
-             '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceUncachedNormal;'),
-            ('UC refused', '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceDevice;',
-             '    // Only UC, or no cache bits at all. These are device registers.\n    return __PieceRefused;'),
+            ('gap mapped as Normal memory', '    if (range->Listing == Arm64BootMemoryVisibilityNone) {\n        return __RangeDevice;',
+             '    if (range->Listing == Arm64BootMemoryVisibilityNone) {\n        return __RangeUncachedNormal;'),
+            ('gap refused', '    if (range->Listing == Arm64BootMemoryVisibilityNone) {\n        return __RangeDevice;',
+             '    if (range->Listing == Arm64BootMemoryVisibilityNone) {\n        return __RangeRefused;'),
+            ('UC mapped as Normal memory', '    // Only UC, or no cache bits at all. These are device registers.\n    return __RangeDevice;',
+             '    // Only UC, or no cache bits at all. These are device registers.\n    return __RangeUncachedNormal;'),
+            ('UC refused', '    // Only UC, or no cache bits at all. These are device registers.\n    return __RangeDevice;',
+             '    // Only UC, or no cache bits at all. These are device registers.\n    return __RangeRefused;'),
             ('Device flag dropped', '            classificationOut->MappingFlags = MAPPING_DEVICE | MAPPING_NOCACHE;',
              '            classificationOut->MappingFlags = MAPPING_NOCACHE;'),
             ('NOCACHE dropped from Device memory', '            classificationOut->MappingFlags = MAPPING_DEVICE | MAPPING_NOCACHE;',
              '            classificationOut->MappingFlags = MAPPING_DEVICE;'),
-            ('mixed kinds accepted', '        if (pieceKind != rangeKind) {', '        if (0) {'),
-            ('Device memory mixed with Normal memory accepted', '        if (pieceKind != rangeKind) {',
-             '        if (pieceKind != rangeKind && pieceKind != __PieceDevice && rangeKind != __PieceDevice) {'),
-            ('first piece does not decide', '        if (current == physical) {\n            rangeKind = pieceKind;',
-             '        if (0) {\n            rangeKind = pieceKind;'),
+            ('mixed kinds accepted', '        if (rangeKind != kind) {', '        if (0) {'),
+            ('Device memory mixed with Normal memory accepted', '        if (rangeKind != kind) {',
+             '        if (rangeKind != kind && rangeKind != __RangeDevice && kind != __RangeDevice) {'),
+            ('first piece does not decide', '        if (current == physical) {\n            kind = rangeKind;',
+             '        if (0) {\n            kind = rangeKind;'),
             ('warning dropped', '    WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), 0x%llx %s (type %u, attributes 0x%llx)",\n'
-             '            physical, (uint64_t)length, piece->Start, reason, piece->Type, piece->Attributes);\n', ''),
+             '            physical, (uint64_t)length, range->Start, reason, range->Type, range->Attributes);\n', ''),
             ('gap warning dropped', '        WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), 0x%llx %s (not in the memory map)",\n'
-             '                physical, (uint64_t)length, piece->Start, reason);\n', ''),
+             '                physical, (uint64_t)length, range->Start, reason);\n', ''),
             ('map lookup failure not logged',
              '            WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), memory map lookup failed: %u",\n'
              '                    physical, (uint64_t)length, status);\n', ''),
             ('map lookup failure accepted',
-             '            classificationOut->Listing = FirmwareMemoryNotListed;\n            return OS_ENOTSUPPORTED;',
-             '            classificationOut->Listing = FirmwareMemoryNotListed;\n            classificationOut->MappingFlags = 0;\n            return OS_EOK;'),
+             '            classificationOut->Listing = FirmwareMemoryVisibilityNone;\n            return OS_ENOTSUPPORTED;',
+             '            classificationOut->Listing = FirmwareMemoryVisibilityNone;\n            classificationOut->MappingFlags = 0;\n            return OS_EOK;'),
         ])
         # The hook reads the descriptor saved during boot. A saved descriptor
         # that reads like the cleared boot information must refuse the laptop access.

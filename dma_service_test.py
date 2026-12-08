@@ -36,6 +36,10 @@ def main():
         subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
                         "--service", str(ROOT / "protocols/device.gr"), "--out", directory,
                         "--lang-c", "--server"], check=True)
+        # requests.c holds deviced's table of the driver events.
+        subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
+                        "--service", str(ROOT / "protocols/contracts/driver.gr"), "--out", directory,
+                        "--lang-c", "--client"], check=True)
         shims = dict(SHIMS)
         # ERROR must use its arguments, since some kernel error paths compute
         # values only for the log line. The lines are not printed.

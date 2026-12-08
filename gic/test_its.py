@@ -506,10 +506,10 @@ MUTATIONS = {
          '    unit = &g_itsUnits[0];\n'),
         # Step 3: the SMMU rule.
         ('SMMU step skipped', '    status = __CheckNoStartedSmmu(segment, requesterId);\n    if (status != OS_EOK) {\n        return status;\n    }\n', ''),
-        ('SMMU start not waited for', '    status = ArchIommuWaitStarted();\n    if (status != OS_EOK) {',
+        ('SMMU start not waited for', '    status = DMAIOMMUStartWait();\n    if (status != OS_EOK) {',
          '    status = OS_EOK;\n    if (status != OS_EOK) {'),
-        ('SMMU wait failure ignored', '    status = ArchIommuWaitStarted();\n    if (status != OS_EOK) {',
-         '    status = ArchIommuWaitStarted();\n    if (0) {'),
+        ('SMMU wait failure ignored', '    status = DMAIOMMUStartWait();\n    if (status != OS_EOK) {',
+         '    status = DMAIOMMUStartWait();\n    if (0) {'),
         ('started SMMU accepted', '    status = ArchIommuResolvePci(segment, requesterId, &route);\n    if (status == OS_EOK) {',
          '    status = ArchIommuResolvePci(segment, requesterId, &route);\n    if (0) {'),
         ('SMMU that is not started refused', '    if (status != OS_ENOENT && status != OS_ENOTSUPPORTED) {',

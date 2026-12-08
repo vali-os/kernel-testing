@@ -458,9 +458,9 @@ __TestAddressRanges(void)
     g_machine.MemoryMap = saved;
 }
 
-#ifdef __OSCONFIG_ACPI_SUPPORT
-static struct AcpiPciQuery g_query;
 static unsigned int       g_queryCalls;
+#if defined(__OSCONFIG_ACPI_INTERPRETER_KERNEL)
+static struct AcpiPciQuery g_query;
 
 oserr_t
 AcpiPciQuery(
@@ -487,7 +487,7 @@ __TestAcpiQuery(void)
     memcpy(USER(0), &query, sizeof(query));
     memset(USER(2048), 0xcc, sizeof(result));
     CHECK(ScAcpiQueryPci(&query, USER(2048)) == OS_EINVALPARAMS);
-#ifdef __OSCONFIG_ACPI_SUPPORT
+#if defined(__OSCONFIG_ACPI_INTERPRETER_KERNEL)
     g_query = query;
     CHECK(ScAcpiQueryPci(USER(0), USER(2048)) == OS_EOK);
     CHECK(g_queryCalls == 1);
@@ -499,8 +499,11 @@ __TestAcpiQuery(void)
     memcpy(USER(0), &query, sizeof(query));
     CHECK(ScAcpiQueryPci(USER(0), &result) == OS_EINVALPARAMS);
 #else
+    // Without ACPI, or when deviced runs AML, the kernel has no namespace
+    // and answers without asking it.
     (void)i;
     CHECK(ScAcpiQueryPci(USER(0), USER(2048)) == OS_ENOTSUPPORTED);
+    CHECK(g_queryCalls == 0);
 #endif
 }
 

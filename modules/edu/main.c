@@ -605,14 +605,6 @@ ctt_driver_get_device_protocols_invocation(struct gracht_message *message, const
     (void)message;
     (void)device;
 }
-void
-sys_device_event_protocol_device_invocation(void)
-{
-}
-void
-sys_device_event_device_update_invocation(void)
-{
-}
 oserr_t
 OnUnregister(Device_t *device)
 {

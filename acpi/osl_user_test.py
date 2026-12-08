@@ -8,11 +8,16 @@ osvaliutbl.c) and services/deviced/firmware/acpi/tables.c, against fake system
 calls. The test and the layer run with ASan and UBSan. Each scenario runs as
 its own process, as ACPICA can only be set up once.
 
-Only one AML interpreter may run on a machine, and until stage A3 of
-docs/acpi-device-bus-design.md that is the kernel's. Two checks keep deviced
-from loading a namespace: the tables scenario fails if the DSDT was loaded,
-and this runner fails if any deviced source calls a function that loads the
-namespace or runs AML.
+Only one AML interpreter may run on a machine, and each build picks where
+it runs (cmake/AcpiInterpreter.cmake, docs/acpi-device-bus-design.md D3).
+The layer and tables.c are built here as in a build where the kernel runs
+AML. Two checks keep deviced from loading a namespace in such a build: the
+tables scenario fails if the DSDT was loaded, and this runner fails if a
+deviced source calls a function that loads the namespace or runs AML,
+unless that source stops the compile with #error in any build but one where
+deviced runs AML. testing/acpi/interpreter_choice_test.py checks the other
+ways the choice is enforced, and testing/acpi/namespace_test.py runs the
+namespace code.
 
 Set CC to the compiler. --mutation-check builds changed copies of the sources
 and fails if the test does not catch each change.
@@ -35,12 +40,15 @@ TEST = 'testing/acpi/osl_user_test.c'
 SCENARIOS = ['osl', 'tables', 'no-acpi', 'refused']
 
 # Calls that load the namespace, run AML or set up what only runs with a
-# namespace. deviced must not make any of them before stage A3.
+# namespace. A deviced source may only make them when it is built only where
+# deviced runs AML (DEVICED_GUARD).
 FORBIDDEN = ['AcpiLoadTables', 'AcpiLoadTable', 'AcpiEnableSubsystem', 'AcpiInitializeObjects',
              'AcpiEvaluateObject', 'AcpiEvaluateObjectTyped', 'AcpiWalkNamespace', 'AcpiGetDevices',
              'AcpiInstallAddressSpaceHandler', 'AcpiOsInstallSystemMemoryHandler', 'AcpiInstallNotifyHandler',
              'AcpiInstallGlobalEventHandler', 'AcpiUpdateAllGpes', 'AcpiEnable', 'AcpiInstallMethod',
              'AcpiExecuteReg', 'AcpiEnterSleepStatePrep', 'AcpiEnterSleepState']
+
+DEVICED_GUARD = '#if !defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)\n#error '
 
 INCLUDES = ['testing/include', 'librt/libacpi/source/include', 'librt/libacpi/source/include/platform',
             'librt/libos/include', 'librt/libddk/include', 'services/deviced', 'services/deviced/include']
@@ -113,7 +121,8 @@ MUTATIONS = [
     # Later stages fail loudly.
     (XF, '    ERROR("AcpiOsExecute: work of type %u', '    DEBUG("AcpiOsExecute: work of type %u',
      'deferred work fails silently'),
-    (XF, '    *Value = 0;\n    ERROR("AcpiOsReadPciConfiguration', '    ERROR("AcpiOsReadPciConfiguration',
+    (XF, '    *Value = 0;\n#if defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)\n    return AcpiPciConfig(PciId, Reg, Value, Width, 0);',
+     '#if defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)\n    return AcpiPciConfig(PciId, Reg, Value, Width, 0);',
      'a refused PCI read keeps the old value'),
     # The root pointer.
     (TBL, '    return (ACPI_PHYSICAL_ADDRESS)info.Acpi.RsdpAddress;', '    return 0;',
@@ -130,7 +139,7 @@ MUTATIONS = [
     (TABLES, '        case __TablesFailed:\n            result->Status  = g_tablesFailure;\n            result->Outcome = DmStartupFailed;\n            return;\n',
      '        case __TablesFailed:\n', 'a failed table manager is started again'),
     (TABLES, '        case __TablesListed:\n            __DmStartupFromStatus(OS_EOK, result);\n            return;\n',
-     '        case __TablesListed:\n', 'the tables are listed again'),
+     '        case __TablesListed:\n            break;\n', 'the tables are listed again'),
     (TABLES, '    if (!(info.Available & OSFIRMWARE_ACPI) || info.Acpi.RsdpAddress == 0) {\n        DEBUG',
      '    if (0) {\n        DEBUG', 'a system without ACPI starts the table manager'),
 ]
@@ -199,7 +208,8 @@ def run_scenarios(binary, check):
 
 
 def scan_deviced(replace=None):
-    """Returns the forbidden calls found in deviced's sources."""
+    """Returns the forbidden calls found in deviced's sources that are built
+    where the kernel runs AML. Comments are skipped."""
     replace = replace or {}
     found = []
     pattern = re.compile(r'\b(' + '|'.join(FORBIDDEN) + r')\s*\(')
@@ -208,7 +218,10 @@ def scan_deviced(replace=None):
             continue
         relative = str(source.relative_to(ROOT))
         text = replace.get(relative, source.read_text())
-        for match in pattern.finditer(text):
+        if DEVICED_GUARD in text or relative.endswith('firmware/acpi/acpica.h'):
+            continue
+        code = re.sub(r'//[^\n]*', ' ', re.sub(r'/\*.*?\*/', ' ', text, flags=re.S))
+        for match in pattern.finditer(code):
             found.append(f'{relative}: {match[1]}')
     return found
 
@@ -237,6 +250,12 @@ def main():
             try:
                 binary = build_test(temporary, archive, {path: changed})
             except subprocess.CalledProcessError:
+                # tables.c poisons the namespace calls (firmware/acpi/acpica.h)
+                # in this build, so a namespace load does not compile.
+                if reason == 'the namespace is loaded':
+                    assert scanned, 'namespace load not caught by the scan'
+                    print('Rejected mutation:', reason, '(does not compile)', flush=True)
+                    continue
                 raise SystemExit('mutation does not build: ' + reason)
             failed = not run_scenarios(binary, check=False)
             # A loaded namespace must be caught by the scan and by the test.

@@ -1,17 +1,23 @@
 """Boot Vali in QEMU and ping it over a virtual Ethernet link.
 
-The guest needs netd built with VALI_NET_STATIC_IPV4_TEST, which gives its
-first network interface the address 10.0.2.15/24. QEMU carries the frames of
-the guest's VirtIO network device over UDP on the loopback interface, one
-Ethernet frame per datagram. This script is the only other host on that link.
-It needs no root rights and no host network setup.
+QEMU carries the frames of the guest's VirtIO network device over UDP on the
+loopback interface, one Ethernet frame per datagram. This script is the only
+other host on that link. It needs no root rights and no host network setup.
+The guest is a normal image. The script first answers the DHCP client of
+netd (dhcp_server.py), which gives the guest 10.0.2.15/24 with the router
+10.0.2.2.
 
-The script checks three things:
+The script checks four things:
   1. The guest answers an ARP request for its address.
   2. The guest answers ICMP echo requests ("ping") of several sizes from a
      host whose link address it learned from that ARP request.
   3. The guest asks for the link address of a host it has not heard from, and
      answers the echo request of that host once the script replies.
+  4. A UDP datagram to a port of the guest that no socket has, with a right
+     checksum and with a zero checksum (no checksum), is answered with ICMP
+     destination unreachable, code 3 (port unreachable). The answer comes from
+     10.0.2.15, has a right checksum and quotes the IPv4 header and the first
+     8 bytes of the datagram. A datagram with a wrong checksum gets no answer.
 """
 import argparse
 import json
@@ -35,7 +41,18 @@ BROADCAST = b"\xff" * 6
 
 ETHERTYPE_ARP = 0x0806
 ETHERTYPE_IPV4 = 0x0800
+IP_PROTOCOL_UDP = 17
 ECHO_SIZES = [0, 1, 56, 600, 1472]
+# The UDP check sends from the known host to a port of the guest that no socket
+# has (9 is the discard port). Each datagram has its own source port, so an
+# answer can be matched to the datagram it quotes.
+CLOSED_PORT = 9
+UDP_SOURCE_PORT = 40000
+UDP_PAYLOAD = b"vali udp check"
+# How long the script waits for an answer that must come, and for one that must
+# not come.
+ANSWER_TIMEOUT = 5.0
+SILENCE_TIMEOUT = 2.0
 FAILURES = ["FATAL EXCEPTION OCCURRED", "DebugPanic(", "netd.dll: Crashed", "virtio-net.dll: Crashed"]
 
 
@@ -66,6 +83,28 @@ def echo_frame(source_mac, source_ip, identifier, sequence, data):
     header += source_ip + GUEST_IP
     header = header[:10] + struct.pack("!H", checksum(header)) + header[12:]
     return pad(GUEST_MAC + source_mac + struct.pack("!H", ETHERTYPE_IPV4) + header + message)
+
+
+def udp_packet(source_ip, source_port, destination_port, payload, checksum_mode, identification):
+    """Return the IPv4 packet of a UDP datagram to the guest.
+
+    checksum_mode is "right", "zero" (the sender computed no checksum) or
+    "wrong" (a nonzero value that is not the right one).
+    """
+    length = 8 + len(payload)
+    segment = struct.pack("!HHHH", source_port, destination_port, length, 0) + payload
+    pseudo_header = source_ip + GUEST_IP + struct.pack("!BBH", 0, IP_PROTOCOL_UDP, length)
+    # A computed zero is sent as 0xFFFF, since zero means "no checksum" (RFC 768).
+    value = checksum(pseudo_header + segment) or 0xFFFF
+    if checksum_mode == "zero":
+        value = 0
+    elif checksum_mode == "wrong":
+        value = value - 1 if value > 1 else 0x1234
+    segment = segment[:6] + struct.pack("!H", value) + segment[8:]
+    header = struct.pack("!BBHHHBBH", 0x45, 0, 20 + length, identification, 0, 64, IP_PROTOCOL_UDP, 0)
+    header += source_ip + GUEST_IP
+    header = header[:10] + struct.pack("!H", checksum(header)) + header[12:]
+    return header + segment
 
 
 def parse(frame):
@@ -190,6 +229,57 @@ def ping(link, sender_mac, sender_ip, sequence, size, answer_arp):
     return {"size": size, "replied": False, "wrong": ["no reply"], "arp_requests": arp_requests}
 
 
+def check_port_unreachable(reply, packet):
+    """Return the list of things that are wrong with a port unreachable answer to packet."""
+    wrong = []
+    if reply["destination"] != KNOWN_MAC:
+        wrong.append("sent to the wrong link address")
+    if reply["source_ip"] != GUEST_IP or reply["destination_ip"] != KNOWN_IP:
+        wrong.append("wrong IPv4 addresses")
+    if not reply["header_ok"]:
+        wrong.append("wrong IPv4 header checksum")
+    if not reply["message_ok"]:
+        wrong.append("wrong ICMP checksum")
+    if reply["code"] != 3:
+        wrong.append(f"code {reply['code']} instead of 3 (port unreachable)")
+    # The four bytes after the checksum are unused in destination unreachable.
+    if reply["identifier"] != 0 or reply["sequence"] != 0:
+        wrong.append("the unused field is not zero")
+    if reply["data"] != packet[:20 + 8]:
+        wrong.append("the quote is not the IPv4 header and the first 8 bytes of the datagram")
+    return wrong
+
+
+def send_to_closed_port(link, checksum_mode, index):
+    """Send one UDP datagram to a closed port and wait for port unreachable.
+
+    A datagram with a wrong checksum must get no answer within SILENCE_TIMEOUT.
+    Return a result dictionary.
+    """
+    source_port = UDP_SOURCE_PORT + index
+    packet = udp_packet(KNOWN_IP, source_port, CLOSED_PORT, UDP_PAYLOAD, checksum_mode, 0x5500 + index)
+    link.send(pad(GUEST_MAC + KNOWN_MAC + struct.pack("!H", ETHERTYPE_IPV4) + packet))
+
+    # The quote holds the UDP header right after the 20 bytes of IPv4 header,
+    # and its first two bytes are the source port of the datagram.
+    def answers(frame):
+        return (frame["kind"] == "icmp" and frame["type"] == 3 and
+                frame["data"][20:22] == struct.pack("!H", source_port))
+
+    expected = checksum_mode != "wrong"
+    reply = link.wait_for(answers, ANSWER_TIMEOUT if expected else SILENCE_TIMEOUT)
+    outcome = {"checksum": checksum_mode, "answered": reply is not None, "wrong": []}
+    if not expected:
+        if reply is not None:
+            outcome["wrong"].append("a datagram with a wrong checksum was answered")
+        return outcome
+    if reply is None:
+        outcome["wrong"].append("no port unreachable")
+        return outcome
+    outcome["wrong"] = check_port_unreachable(reply, packet)
+    return outcome
+
+
 def qemu_command(args, out, link):
     machine = "virt,gic-version=3" if args.arch == "arm64" else "pc"
     command = [str(args.qemu), "-machine", machine, "-accel", "tcg", "-smp", "4", "-m", "4096",
@@ -215,11 +305,17 @@ def main():
     parser.add_argument("--firmware", type=Path, required=True, help="Read-only UEFI code image")
     parser.add_argument("--firmware-vars", type=Path, required=True, help="UEFI variables template")
     parser.add_argument("--arch", choices=["amd64", "arm64"], default="amd64")
-    parser.add_argument("--timeout", type=int, default=240, help="Seconds to wait for the first ARP reply")
+    parser.add_argument("--timeout", type=int, default=240,
+                        help="Seconds to wait for the DHCP exchange and the first ARP reply")
     args = parser.parse_args()
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):
         if not path.is_file():
             parser.error(f"file not found: {path}")
+
+    # dhcp_server builds on the frame helpers and the link of this file, so it
+    # is imported here, where it is needed, and not at the top, which would
+    # make the two modules import each other.
+    import dhcp_server
 
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -227,20 +323,26 @@ def main():
     serial = out / "serial.log"
     serial.write_text("")
 
-    link = Link()
+    link = dhcp_server.Link()
     command = qemu_command(args, out, link)
     (out / "command.json").write_text(json.dumps(command, indent=2))
-    result = {"arch": args.arch, "arp_reply": False, "pings": [], "failures": []}
+    result = {"arch": args.arch, "configured": False, "arp_reply": False, "pings": [], "udp": [], "failures": []}
     with (out / "qemu.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=log)
         try:
-            reply, attempts = wait_for_arp_reply(link, time.monotonic() + args.timeout)
+            deadline = time.monotonic() + args.timeout
+            lease = dhcp_server.serve_until_bound(link, deadline)
+            result["configured"] = not lease
+            result["failures"] += [f"DHCP: {problem}" for problem in lease]
+            reply, attempts = None, 0
+            if not lease:
+                reply, attempts = wait_for_arp_reply(link, deadline)
             result["arp_attempts"] = attempts
             if process.poll() is not None:
                 result["failures"].append(f"QEMU exited with status {process.returncode}")
-            elif reply is None:
+            elif reply is None and not lease:
                 result["failures"].append("the guest never answered an ARP request for 10.0.2.15")
-            else:
+            elif reply is not None:
                 result["arp_reply"] = True
                 if (reply["sender_mac"], reply["sender_ip"]) != (GUEST_MAC, GUEST_IP):
                     result["failures"].append("the ARP reply names the wrong address")
@@ -262,6 +364,12 @@ def main():
                 for outcome in result["pings"]:
                     for wrong in outcome["wrong"]:
                         result["failures"].append(f"ping of {outcome['size']} bytes from {outcome['from']}: {wrong}")
+
+                for index, mode in enumerate(["right", "zero", "wrong"]):
+                    result["udp"].append(send_to_closed_port(link, mode, index))
+                for outcome in result["udp"]:
+                    for wrong in outcome["wrong"]:
+                        result["failures"].append(f"UDP datagram with a {outcome['checksum']} checksum: {wrong}")
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -272,10 +380,6 @@ def main():
                     process.wait()
 
     text = serial.read_text(errors="replace")
-    result["configured"] = "NETTEST STATIC IPV4: device" in text and "has 10.0.2.15/24" in text
-    if not result["configured"]:
-        result["failures"].append("the guest did not report the fixed address "
-                                  "(is netd built with VALI_NET_STATIC_IPV4_TEST?)")
     result["failures"] += [f"guest log contains '{marker}'" for marker in FAILURES if marker in text]
     result["frames_from_guest"] = len(link.log)
     (out / "results.json").write_text(json.dumps(result, indent=2))

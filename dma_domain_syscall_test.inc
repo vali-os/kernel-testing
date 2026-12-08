@@ -17,8 +17,10 @@
 
 // The system calls for translated domains (docs/iommu-patch-4b.md, B4), run
 // over the real domain, manager, connection and layout code and the IOMMU
-// simulator. Fakes stand in for the arch hooks: the start wait, the route of
-// each requester and the PCI root windows. Included by dma_iommu_bound_test.c.
+// simulator. Fakes stand in for the shared start wait and for the arch hook
+// that gives the route of each requester. The memory windows of the PCI root
+// come in the request, as deviced passes them. Included by
+// dma_iommu_bound_test.c.
 
 #include <dma/iommu.h>
 #include "../kernel/memory/dma/domain_layout.h"
@@ -42,13 +44,14 @@ typedef struct __FakeRoute {
 static __FakeRoute_t           g_fakeRoutes[__FAKE_ROUTES];
 static oserr_t                 g_fakeWaitStatus;
 static int                     g_fakeWaitCalls;
+
+// The memory windows of the PCI root above bus 1 and bus 2. __DomainRequest
+// passes them, once, as deviced does.
 static struct PciAddressWindow g_fakeWindows[2];
 static uint32_t                g_fakeWindowCount;
-static oserr_t                 g_fakeWindowStatus;
-static int                     g_fakeWindowCalls;
 
 oserr_t
-ArchIommuWaitStarted(void)
+DMAIOMMUStartWait(void)
 {
     g_fakeWaitCalls++;
     return g_fakeWaitStatus;
@@ -78,24 +81,6 @@ ArchIommuResolvePci(
     return OS_ENOENT;
 }
 
-oserr_t
-ArchIommuGetPciWindows(
-    _In_  uint32_t                 segment,
-    _In_  uint8_t                  bus,
-    _Out_ struct PciAddressWindow* windows,
-    _In_  uint32_t                 capacity,
-    _Out_ uint32_t*                countOut)
-{
-    assert(segment == 0 && (bus == 1 || bus == 2) && capacity >= g_fakeWindowCount);
-    g_fakeWindowCalls++;
-    if (g_fakeWindowStatus != OS_EOK) {
-        return g_fakeWindowStatus;
-    }
-    memcpy(windows, g_fakeWindows, g_fakeWindowCount * sizeof(struct PciAddressWindow));
-    *countOut = g_fakeWindowCount;
-    return OS_EOK;
-}
-
 static OSDmaDomainParameters_t
 __DomainRequest(
     _In_ const uint16_t* requesters,
@@ -117,6 +102,8 @@ __DomainRequest(
     for (uint32_t i = 0; i < deviceCount; i++) {
         parameters.Devices[i] = devices[i];
     }
+    parameters.WindowCount = g_fakeWindowCount;
+    memcpy(parameters.Windows, g_fakeWindows, g_fakeWindowCount * sizeof(struct PciAddressWindow));
     return parameters;
 }
 
@@ -168,8 +155,6 @@ __ResetDomainCallFakes(
     g_fakeWindows[1] = (struct PciAddressWindow) {
         .Space = PciAddressMemory32, .BusBase = 0x40000000, .PhysicalBase = 0x40000000, .Length = 0x100000 };
     g_fakeWindowCount = 2;
-    g_fakeWindowStatus = OS_EOK;
-    g_fakeWindowCalls = 0;
     g_boundCopyOverride = NULL;
     g_boundCopyHook = NULL;
     g_failCopy = -1;
@@ -235,8 +220,6 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.Flags = 1;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Reserved = 1;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.RequesterCount = 0;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     // Every entry is valid and distinct, so only the count is wrong.
@@ -277,19 +260,16 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     // Unit start did not finish in time.
     g_fakeWaitStatus = OS_ETIMEOUT;
     assert(ScDmaDomainCreate(handle, &request, &id) == OS_ETIMEOUT);
-    assert(g_fakeWaitCalls == 1 && g_fakeWindowCalls == 0);
+    assert(g_fakeWaitCalls == 1);
     g_fakeWaitStatus = OS_EOK;
 
-    // Refused routes, requesters on two units and failed window lookups.
+    // Refused routes and requesters on two units.
     bad = request; bad.Requesters[0].Id = 0x0300;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
     bad = request; bad.Requesters[0].Id = 0x0400;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOENT);
     bad = __DomainRequest(twoUnits, 2, devices, 2);
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
-    g_fakeWindowStatus = OS_ENOENT;
-    assert(ScDmaDomainCreate(handle, &request, &id) == OS_ENOENT);
-    g_fakeWindowStatus = OS_EOK;
 
     // A limit that leaves no room above 1 MiB.
     bad = request; bad.AddressLimit = 0x100000;
@@ -303,6 +283,150 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     __ExpectNoDomain(manager, sim, &id);
     __ExpectNoDomain(manager, otherSim, &id);
+}
+
+// Calls ScDmaDomainCreate with a window list that must be refused. The call
+// must log exactly one error line that holds expected, and must neither wait
+// for the units nor take a domain ID.
+static void
+__ExpectWindowsRefused(
+    _In_ DMAManager_t*                  manager,
+    _In_ uuid_t                         handle,
+    _In_ const OSDmaDomainParameters_t* request,
+    _In_ const char*                    expected)
+{
+    OSDmaDomainId_t id = { 0 };
+    uint64_t        nextID = manager->NextDomainID;
+    int             waits = g_fakeWaitCalls;
+    int             lines = 0;
+
+    g_boundErrorHistory[0] = '\0';
+    assert(ScDmaDomainCreate(handle, request, &id) == OS_EINVALPARAMS);
+    for (const char* c = g_boundErrorHistory; *c != '\0'; c++) {
+        lines += *c == '\n';
+    }
+    assert(lines == 1);
+    assert(strstr(g_boundErrorHistory, expected) != NULL);
+    assert(g_fakeWaitCalls == waits && manager->NextDomainID == nextID && id.Value == 0);
+}
+
+// Creates a domain for requester 0x0100 and hands out 4 KiB device addresses
+// until none is left. Every address must stay outside the passed windows.
+// Returns how many addresses were handed out, and destroys the domain again.
+static uint32_t
+__CountFreeGranules(
+    _In_ DMAManager_t*                  manager,
+    _In_ uuid_t                         handle,
+    _In_ const OSDmaDomainParameters_t* request)
+{
+    static DMAIOVAAllocation_t* allocations[257];
+    DMAIOVARequest_t            granule = { .Length = 0x1000, .Limit = __IOVA_LAST };
+    DMATranslatedDomain_t*      domain;
+    OSDmaDomainId_t             id = { 0 };
+    uint32_t                    count = 0;
+
+    assert(ScDmaDomainCreate(handle, request, &id) == OS_EOK);
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL);
+    while (DMAIOVAAllocate(domain->AddressSpace->Translated.Allocator, &granule, &allocations[count]) == OS_EOK) {
+        const DMAIOVARange_t* range = DMAIOVAAllocationRange(allocations[count]);
+
+        for (uint32_t i = 0; i < request->WindowCount; i++) {
+            const struct PciAddressWindow* window = &request->Windows[i];
+
+            assert(range->Last < window->BusBase || range->First > window->BusBase + window->Length - 1);
+        }
+        count++;
+        assert(count <= 256);
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        assert(DMAIOVAAllocationRelease(&allocations[i]) == OS_EOK);
+    }
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    return count;
+}
+
+// The memory windows that deviced passes: each kind of bad entry is refused
+// with one log line that names it, the limit holds, duplicates are refused,
+// an empty list is accepted, and every passed window stays out of the device
+// addresses of the domain.
+static void
+__TestDomainWindows(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t          one[] = { 0x0100 };
+    const uuid_t            devices[] = { 1700 };
+    OSDmaDomainParameters_t request;
+    OSDmaDomainParameters_t bad;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    request = __DomainRequest(one, 1, devices, 1);
+
+    // One bad entry each. Window 0 is at 0x180000, window 1 at 0x40000000.
+    bad = request; bad.WindowCount = DMA_DOMAIN_MAX_WINDOWS + 1;
+    __ExpectWindowsRefused(manager, handle, &bad, "lists 33 windows, at most 32 are allowed");
+    bad = request; bad.Windows[0].Space = PciAddressIo;
+    __ExpectWindowsRefused(manager, handle, &bad, "window 0 of manager");
+    __ExpectWindowsRefused(manager, handle, &bad, "it is not a memory window: space 1");
+    bad = request; bad.Windows[1].Space = 0;
+    __ExpectWindowsRefused(manager, handle, &bad, "window 1 of manager");
+    bad = request; bad.Windows[1].Space = PciAddressMemory64 + 1;
+    __ExpectWindowsRefused(manager, handle, &bad, "it is not a memory window: space 4");
+    bad = request; bad.Windows[0].Attributes = 0x1;
+    __ExpectWindowsRefused(manager, handle, &bad, "window 0 of manager");
+    __ExpectWindowsRefused(manager, handle, &bad, "it has unknown attributes: space 2, attributes 0x1");
+    bad = request; bad.Windows[1].Length = 0;
+    __ExpectWindowsRefused(manager, handle, &bad, "window 1 of manager");
+    __ExpectWindowsRefused(manager, handle, &bad, "its length is zero");
+    bad = request; bad.Windows[1].BusBase = UINT64_MAX - 0xFFFF;
+    __ExpectWindowsRefused(manager, handle, &bad, "it wraps past the end of the bus addresses");
+    bad = request; bad.Windows[1].PhysicalBase = UINT64_MAX - 0xFFFF;
+    __ExpectWindowsRefused(manager, handle, &bad, "it wraps past the end of the CPU addresses");
+    bad = request; bad.Windows[1] = bad.Windows[0];
+    __ExpectWindowsRefused(manager, handle, &bad, "window 1 of manager");
+    __ExpectWindowsRefused(manager, handle, &bad, "it repeats an earlier entry");
+    bad = request; bad.Windows[2] = bad.Windows[0];
+    __ExpectWindowsRefused(manager, handle, &bad, "window 2 of manager");
+    __ExpectWindowsRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Windows[DMA_DOMAIN_MAX_WINDOWS - 1].Space = PciAddressMemory32;
+    __ExpectWindowsRefused(manager, handle, &bad, "window 31 of manager");
+
+    // A window that ends on the last bus and CPU address does not wrap.
+    bad = request; bad.Windows[1].BusBase = UINT64_MAX - 0xFFFFF; bad.Windows[1].PhysicalBase = UINT64_MAX - 0xFFFFF;
+    assert(__CountFreeGranules(manager, handle, &bad) == 255);
+
+    // Up to DMA_DOMAIN_MAX_WINDOWS different entries are accepted. These
+    // overlap one another, so the layout merges them into 0x100000-0x120fff.
+    bad = request;
+    bad.WindowCount = DMA_DOMAIN_MAX_WINDOWS;
+    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_WINDOWS; i++) {
+        bad.Windows[i] = (struct PciAddressWindow) { .Space = PciAddressMemory32,
+            .BusBase = 0x100000 + i * 0x1000ULL, .PhysicalBase = 0x100000 + i * 0x1000ULL, .Length = 0x2000 };
+    }
+    assert(__CountFreeGranules(manager, handle, &bad) == 256 - 0x21);
+
+    // An empty list is accepted, and the whole range is handed out.
+    bad = request; bad.WindowCount = 0; memset(bad.Windows, 0, sizeof(bad.Windows));
+    assert(__CountFreeGranules(manager, handle, &bad) == 256);
+
+    // Every passed window stays free: a 32-bit window, a prefetchable 64-bit
+    // window, one at the end of the range and one above it. A window with the
+    // same bus addresses at another CPU address, as a second root can have,
+    // is not a repeat and is accepted.
+    bad = request;
+    bad.WindowCount = 5;
+    bad.Windows[0] = (struct PciAddressWindow) { .Space = PciAddressMemory32,
+        .BusBase = 0x120000, .PhysicalBase = 0x80120000, .Length = 0x1000 };
+    bad.Windows[1] = (struct PciAddressWindow) { .Space = PciAddressMemory64,
+        .Attributes = PCI_WINDOW_PREFETCHABLE, .BusBase = 0x150000, .PhysicalBase = 0x150000, .Length = 0x3000 };
+    bad.Windows[2] = (struct PciAddressWindow) { .Space = PciAddressMemory32,
+        .BusBase = 0x1F0000, .PhysicalBase = 0x1F0000, .Length = 0x10000 };
+    bad.Windows[3] = (struct PciAddressWindow) { .Space = PciAddressMemory64,
+        .BusBase = 0x40000000, .PhysicalBase = 0x40000000, .Length = 0x100000 };
+    bad.Windows[4] = bad.Windows[0];
+    bad.Windows[4].PhysicalBase = 0x90120000;
+    assert(__CountFreeGranules(manager, handle, &bad) == 256 - 1 - 3 - 16);
+    assert(manager->DomainCount == 0);
 }
 
 // The normal life of one domain: create, register, refusals on it, overlap,
@@ -328,7 +452,7 @@ __TestDomainLife(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIO
 
     __ResetDomainCallFakes(sim, otherSim);
     assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
-    assert(id.Value == expected && g_fakeWaitCalls == 1 && g_fakeWindowCalls == 1);
+    assert(id.Value == expected && g_fakeWaitCalls == 1);
 
     domain = __FindDomain(manager, id.Value);
     assert(domain != NULL && domain->CallState == DMADomainCallIdle);
@@ -391,8 +515,8 @@ __TestDomainLife(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIO
 }
 
 // Several requesters and devices in one domain. The domain limit is the
-// lowest of the request and every route, and windows shared by the
-// requesters are collected once.
+// lowest of the request and every route. Both requesters sit below one root,
+// whose windows the request lists once.
 static void
 __TestSharedDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
 {
@@ -410,7 +534,6 @@ __TestSharedDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMA
     domain = __FindDomain(manager, id.Value);
     assert(domain != NULL && domain->AddressLimit == 0x1BFFFF);
     assert(domain->HardwareIDCount == 2 && domain->HardwareIDs[0] == 0x10 && domain->HardwareIDs[1] == 0x11);
-    assert(g_fakeWindowCalls == 2);
 
     for (int i = 0; i < 2; i++) {
         member = __MemberRequest(id.Value, devices[i]);
@@ -611,6 +734,7 @@ __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* drive
     g_current = service;
     manager = __CreateManager(&handle);
     __TestDomainCreateRefusals(manager, handle, sim, otherSim);
+    __TestDomainWindows(manager, handle, sim, otherSim);
     __TestDomainLife(manager, handle, sim, otherSim);
     __TestSharedDomain(manager, handle, sim, otherSim);
     __TestMemberLimits(manager, handle, sim, otherSim, service, driver);
@@ -620,5 +744,5 @@ __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* drive
     assert(DMAIOMMUSimDestroy(&otherSim) == OS_EOK);
     assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
     __FinishDomainManager(&manager, handle, service);
-    puts("Translated domain system calls: create, register, member limits, destroy, overlap and undo passed");
+    puts("Translated domain system calls: create, root windows, register, member limits, destroy, overlap and undo passed");
 }

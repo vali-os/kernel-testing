@@ -599,7 +599,7 @@ def main():
         'late_interrupts': [line for line in text.splitlines() if LATE_INTERRUPT.search(line)],
         'services': [name for name in ('process', 'file', 'device', 'net', 'usb', 'serve')
                      if f'path=/service/{name})' in text],
-        'data_mounted': 'storage_ready_invocation(path=/data)' in text,
+        'data_mounted': '__OnStorageReady(path=/data)' in text,
         'served_setup_done': SERVED_SETUP_DONE in text,
         'host_registers': registers.group(0) if registers else None,
         'host_ready': host.group(0) if host else None,

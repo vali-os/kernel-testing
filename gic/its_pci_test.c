@@ -4,7 +4,7 @@
 // by byte, as testing/smmu/discovery_test.c does, and parsed by the
 // production IORT reader, so the route the hook follows is the one firmware
 // would describe. The MADT side is the list of units in its_model.inc.
-// The SMMU state is a stub of ArchIommuWaitStarted and ArchIommuResolvePci,
+// The SMMU state is a stub of DMAIOMMUStartWait and ArchIommuResolvePci,
 // which answers what kernel/arch/aarch64/smmu/units.c answers for a started
 // unit, an unit that is listed but not started, and no SMMU at all.
 
@@ -66,7 +66,7 @@ static unsigned    g_tables;
 static ACPI_STATUS g_tableStatus = AE_OK;
 
 // The SMMU stub. ArchIommuResolvePci must only run after
-// ArchIommuWaitStarted, as a unit that is still starting is reported as not
+// DMAIOMMUStartWait, as a unit that is still starting is reported as not
 // started.
 static oserr_t      g_iommuWaitStatus;
 static oserr_t      g_iommuRouteStatus;
@@ -76,7 +76,7 @@ static uint32_t     g_iommuSegment;
 static uint16_t     g_iommuRequesterId;
 
 oserr_t
-ArchIommuWaitStarted(void)
+DMAIOMMUStartWait(void)
 {
     g_iommuWaited = 1;
     return g_iommuWaitStatus;

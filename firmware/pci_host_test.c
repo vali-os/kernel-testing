@@ -57,6 +57,8 @@ static void* __Rp1Calloc(size_t count, size_t size);
 static void* __PciCalloc(size_t count, size_t size);
 #define calloc __PciCalloc
 #include "../../services/deviced/bus/pci/host-windows.c"
+// PciAcpiQuery asks the AcpiQueryPci fake below, as when the kernel runs AML.
+#include "../../services/deviced/bus/pci/acpi-query.c"
 #include "../../services/deviced/bus/pci/host.c"
 #include "../../services/deviced/bus/pci/scan.c"
 #include "../../services/deviced/bus/pci/discovery.c"

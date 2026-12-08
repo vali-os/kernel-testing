@@ -1,6 +1,6 @@
 """Build an SD test program and a test image that starts it.
 
-Three test programs can be built, chosen with --program:
+Four test programs can go into an image, chosen with --program:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -13,6 +13,16 @@ Three test programs can be built, chosen with --program:
   with a job that Mesa made, to reset the GPU after a job that hangs on
   purpose, and to draw the triangle again, and checks the pixels each time. It takes
   no arguments and writes no file. Its README lists the result lines.
+- glesreadback: the GLES read-back test in testing/target/glesreadback, for a
+  Raspberry Pi build. It draws a triangle through Mesa (surfaceless EGL and
+  GLES 2) and checks the pixels glReadPixels returns. This script does not
+  compile it: testing/glesreadback_build.py links it with the static
+  libraries of a Vali Mesa build, and --prebuilt names the result. The
+  program imports DLLs that the normal ramdisk does not hold (the C++
+  runtime, m.dll, zlib.dll). The script reads the program's import table
+  and adds each missing DLL to the ramdisk's bin directory, from the
+  build's bin directory or from the directories given with --runtime-dir
+  (the SDK's bin directory).
 
 The programs are never part of the normal build or install tree. This script
 builds the chosen one against a configured and built OS build directory, puts
@@ -48,11 +58,14 @@ Examples:
         --arguments "--file-mib 64 --request-kib 1024,256,1024 --passes 3"
     python3 testing/sdtransfer_image.py --program sdtiming --build build \\
         --output build/rpi4-timing-test.img
+    python3 testing/sdtransfer_image.py --program glesreadback --build build \\
+        --prebuilt build/glesreadback-vali/glesreadback.run \\
+        --runtime-dir build/valisdk/aarch64/bin --output build/rpi4-glesreadback.img
 
 The script refuses to write build/disk.img or any disk.img directly in a
 build directory. Next to the image it writes <image>.json with the program
 name, the arguments and the SHA-256 of the program, the ramdisk and the
-image.
+image, and for a prebuilt program the DLLs that were added.
 """
 import argparse
 import hashlib
@@ -75,14 +88,16 @@ class Program:
     A program without arguments has no define (None), and then gets no
     argument line. protocol_sources are generated client sources from the
     build's protocols directory that the program needs and no library
-    holds."""
+    holds. A prebuilt program has no sources here: it is built elsewhere
+    and given with --prebuilt."""
 
-    def __init__(self, name, sources, arguments_define=None, protocol_sources=()):
+    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False):
         self.name = name
         self.directory = ROOT / 'testing/target' / name
         self.sources = sources
         self.arguments_define = arguments_define
         self.protocol_sources = protocol_sources
+        self.prebuilt = prebuilt
 
 
 PROGRAMS = {
@@ -94,6 +109,8 @@ PROGRAMS = {
                                    'tiling.c', 'triangle_job_v42.c', 'triangle_job_v71.c', 'triangle_load.c',
                                    'triangle_image.c', 'triangle.c', 'reset.c', 'v3dtest.c'),
                        protocol_sources=('ctt_graphics_service_client.c', 'ctt_graphics_v3d_service_client.c')),
+    # The GLES read-back test is linked with Mesa by testing/glesreadback_build.py.
+    'glesreadback': Program('glesreadback', (), prebuilt=True),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
 
@@ -101,6 +118,11 @@ DEFAULT_PROGRAM = 'sdtransfer'
 # in the OS build (for example build/<arch>/services/served). libddk.lib
 # holds StorageTransfer and the sys_file client that sdtiming calls.
 LINK_LIBRARIES = ('libddk.lib', 'libds.lib', 'librt.lib', 'gracht.dll.lib', 'c.dll.lib')
+
+# Seconds mkvafs may take. Compressing the normal ramdisk takes seconds, but
+# aplib, the only compression the ramdisk reader knows, is slow on large
+# files: the glesreadback program (16 MB, all of Mesa) takes minutes.
+MKVAFS_TIMEOUT = 1800
 
 # Defaults of the generic and Raspberry Pi images.
 GENERIC_IMAGE_SIZE = '4GB'
@@ -188,6 +210,82 @@ def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]
     return dll
 
 
+def readobj(build, option, path):
+    """The output of llvm-readobj from the directory of the build's compiler."""
+    compiler, _ = service_flags(build)
+    result = subprocess.run([str(Path(compiler).parent / 'llvm-readobj'), option, str(path)], check=True,
+                            capture_output=True, text=True, timeout=60)
+    return result.stdout
+
+
+def pe_imports(build, path):
+    """The functions a PE file imports, as {DLL name: [function names]}."""
+    imports = {}
+    current = None
+    for line in readobj(build, '--coff-imports', path).splitlines():
+        line = line.strip()
+        if line.startswith('Name: '):
+            current = imports.setdefault(line[len('Name: '):], [])
+        elif line.startswith('Symbol: ') and current is not None:
+            current.append(line[len('Symbol: '):].split(' ')[0])
+        elif line == '}':
+            current = None
+    return imports
+
+
+def pe_exports(build, path):
+    """The names of the functions a PE file exports."""
+    return {line.strip()[len('Name: '):] for line in readobj(build, '--coff-exports', path).splitlines()
+            if line.strip().startswith('Name: ')}
+
+
+def runtime_files(build, program_file, runtime_dirs):
+    """The DLLs a prebuilt program needs that the build's ramdisk does not
+    hold, as (source, path in the ramdisk) pairs for build_initrd.
+
+    The loader finds DLLs in /initfs/bin, the ramdisk's bin directory. A DLL
+    that is already there is kept, so the program uses the system's own c.dll
+    and gracht.dll. A missing one is taken from the build's bin directory
+    first, then from runtime_dirs in order. The imports of every added DLL
+    are followed the same way.
+
+    Every imported function must be exported by the DLL the ramdisk will
+    hold. A program linked against a newer SDK than the build can import a
+    function the build's DLL does not have yet, and processd's loader then
+    fails the start (on 2026-12-07 processd itself crashed after such a
+    failure, see testing/target/glesreadback/README.md). The script stops
+    with the names instead."""
+    ramdisk_bin = build / 'deploy/hdd/system/bin'
+    chosen = {path.name.lower(): path for path in ramdisk_bin.iterdir()}
+    search = [build / 'bin'] + [Path(directory).resolve() for directory in runtime_dirs]
+    pending = [program_file]
+    added = []
+    missing = []
+    unresolved = []
+    while pending:
+        importer = pending.pop(0)
+        for name, functions in pe_imports(build, importer).items():
+            if name.lower() not in chosen:
+                source = next((directory / name for directory in search if (directory / name).is_file()), None)
+                if source is None:
+                    missing.append(name)
+                    continue
+                chosen[name.lower()] = source
+                added.append((source, Path('bin') / name))
+                pending.append(source)
+            exports = pe_exports(build, chosen[name.lower()])
+            unresolved += [f'{function} ({importer.name} from {chosen[name.lower()]})' for function in functions
+                           if function not in exports]
+    if missing:
+        raise SystemExit(f'{program_file.name} needs {", ".join(sorted(set(missing)))}, which neither the ramdisk '
+                         f'nor {", ".join(str(directory) for directory in search)} hold. Pass the SDK\'s bin '
+                         'directory with --runtime-dir.')
+    if unresolved:
+        raise SystemExit('these imports are not exported by the DLL the image would hold, the build is older or '
+                         'newer than the SDK the program was linked against: ' + ', '.join(unresolved))
+    return added
+
+
 def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM], manifest=None,
                  extra_files=()):
     """Copy the build's ramdisk tree, add the program as a service, and pack it.
@@ -211,7 +309,7 @@ def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_P
     with log.open('w') as handle:
         subprocess.run([str(build / 'tools/host/bin/mkvafs'), '--arch', ramdisk_arch, '--compression', 'aplib',
                         '--out', str(initrd), str(tree)],
-                       check=True, stdout=handle, stderr=subprocess.STDOUT, timeout=300)
+                       check=True, stdout=handle, stderr=subprocess.STDOUT, timeout=MKVAFS_TIMEOUT)
     return initrd
 
 
@@ -259,13 +357,20 @@ def check_output(output, build):
 
 
 def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_DATA_SIZE, keep_work=None,
-                program_name=DEFAULT_PROGRAM):
+                program_name=DEFAULT_PROGRAM, prebuilt=None, runtime_dirs=()):
     """Build the program and the test image. Returns the manifest that is
-    also written to <output>.json. program_name is a key of PROGRAMS."""
+    also written to <output>.json. program_name is a key of PROGRAMS. A
+    prebuilt program is not compiled here: prebuilt names its file, and
+    runtime_dirs the directories to take missing DLLs from (runtime_files)."""
     program = PROGRAMS[program_name]
     build = build.resolve()
     output = output.resolve()
     check_output(output, build)
+    if program.prebuilt != (prebuilt is not None):
+        raise SystemExit(f'{program.name} needs --prebuilt' if program.prebuilt
+                         else f'{program.name} is built from its sources, --prebuilt is only for prebuilt programs')
+    if prebuilt is not None and arguments:
+        raise SystemExit(f'{program.name} takes no arguments')
     cache = read_cache(build)
     rpi = cache['VALI_PLATFORM'] == 'rpi'
     arch = cache['VALI_ARCH']
@@ -286,8 +391,17 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
     logs.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f'vali-{program.name}-', dir=keep_work) as directory:
         work = Path(directory)
-        dll = build_program(build, work, arguments, logs / 'program.log', program)
-        initrd = build_initrd(build, work, dll, ramdisk_arch, logs / 'mkvafs.log', program)
+        extra_files = []
+        if prebuilt is not None:
+            # processd starts services/<name>.dll, so the program is stored
+            # under that name whatever its file is called.
+            dll = work / f'{program.name}.dll'
+            shutil.copyfile(prebuilt, dll)
+            extra_files = runtime_files(build, dll, runtime_dirs)
+        else:
+            dll = build_program(build, work, arguments, logs / 'program.log', program)
+        initrd = build_initrd(build, work, dll, ramdisk_arch, logs / 'mkvafs.log', program,
+                              extra_files=extra_files)
         stage = work / 'stage'
         stage.mkdir()
         model = work / 'model.yaml'
@@ -316,6 +430,8 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
             'platform': cache['VALI_PLATFORM'] + cache.get('VALI_PLATFORM_VARIANT', ''),
             'arguments': arguments,
             'program_sha256': sha256(dll),
+            'prebuilt': str(Path(prebuilt).resolve()) if prebuilt is not None else None,
+            'runtime_files': [{'source': str(source), 'ramdisk': '/' + str(target)} for source, target in extra_files],
             'initrd_sha256': sha256(initrd),
             'model': model_source.name,
             'vali_data': f'vali-data resized to {data_size}' if rpi else 'removed, the SD card provides /data',
@@ -337,9 +453,14 @@ def main():
     parser.add_argument('--mkcdk', type=Path, help='mkcdk executable. Defaults to mkcdk from PATH')
     parser.add_argument('--size', help=f'Image size. Default {GENERIC_IMAGE_SIZE}, or {RPI_IMAGE_SIZE} for the Pi')
     parser.add_argument('--data-size', default=RPI_DATA_SIZE, help='Size of the Pi image\'s vali-data partition')
+    parser.add_argument('--prebuilt', type=Path,
+                        help='The program file of a prebuilt program (glesreadback: testing/glesreadback_build.py)')
+    parser.add_argument('--runtime-dir', type=Path, action='append', default=[],
+                        help='Directory with DLLs a prebuilt program imports, for example the SDK\'s bin directory. '
+                             'May be given more than once')
     args = parser.parse_args()
     manifest = build_image(args.build, args.output, args.arguments, args.mkcdk, args.size, args.data_size,
-                           program_name=args.program)
+                           program_name=args.program, prebuilt=args.prebuilt, runtime_dirs=args.runtime_dir)
     print(json.dumps(manifest, indent=2))
 
 

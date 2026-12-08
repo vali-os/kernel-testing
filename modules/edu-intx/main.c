@@ -239,14 +239,6 @@ ctt_driver_get_device_protocols_invocation(
     (void)message;
     (void)device;
 }
-void
-sys_device_event_protocol_device_invocation(void)
-{
-}
-void
-sys_device_event_device_update_invocation(void)
-{
-}
 oserr_t
 OnUnregister(
     _In_ Device_t* device)

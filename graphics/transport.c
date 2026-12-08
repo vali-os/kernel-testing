@@ -71,6 +71,15 @@ GraphicsHostConnectSized(
     _In_ const char* name,
     _In_ int         maxMessageBytes)
 {
+    return GraphicsHostConnectContext(name, maxMessageBytes, NULL);
+}
+
+gracht_client_t*
+GraphicsHostConnectContext(
+    _In_ const char* name,
+    _In_ int         maxMessageBytes,
+    _In_ void*       context)
+{
     struct gracht_client_configuration configuration;
     struct sockaddr_storage address;
     socklen_t addressLength;
@@ -86,10 +95,11 @@ GraphicsHostConnectSized(
     gracht_client_configuration_set_link(&configuration, (struct gracht_link*)link);
     gracht_client_configuration_set_max_msg_size(&configuration, maxMessageBytes);
     gracht_client_configuration_set_recv_buffer(&configuration, NULL, __RECEIVE_REPLIES * maxMessageBytes);
+    gracht_client_configuration_set_context(&configuration, context);
     assert(gracht_client_create(&configuration, &client) == 0);
     assert(gracht_client_connect(client) == 0);
-    // These contracts currently have replies but no events, so the generator
-    // does not emit a client event-dispatch table to register.
+    // The graphics contracts have replies but no events. A client that
+    // receives events registers their table itself.
     return client;
 }
 

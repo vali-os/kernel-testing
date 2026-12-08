@@ -150,7 +150,7 @@ OutputComplete(void* context, uint64_t cookie, oserr_t status)
 }
 
 static oserr_t
-OperationStart(void* context, const NetOperation_t* operation, uint32_t* transferredOut)
+OperationStart(void* context, uint64_t now, const NetOperation_t* operation, uint32_t* transferredOut)
 {
     Fixture_t*         fixture = context;
     TestEndpoint_t*    endpoint = (TestEndpoint_t*)(uintptr_t)operation->EndpointKey;
@@ -162,23 +162,27 @@ OperationStart(void* context, const NetOperation_t* operation, uint32_t* transfe
     };
     uint8_t data[PAYLOAD_LENGTH] = { 0 };
 
+    // The worker hands the handler the time of its pass, which is the clock
+    // of the stack.
+    CHECK(now == Clock(NULL));
     CHECK(endpoint == fixture->EndpointObject && operation->Request.Data.Send.Length == sizeof(data));
     endpoint->Operation = operation->Ref;
     CHECK_OK(NetPacketCreate(packets, 0, &payload));
     CHECK_OK(NetPacketAppendCopy(packets, &payload, data, sizeof(data)));
     CHECK_OK(NetPacketSeal(packets, &payload));
-    CHECK_OK(NetOutputSubmit(NetCoreGetOutput(fixture->Core), &request, &payload, Clock(NULL), &endpoint->Output));
+    CHECK_OK(NetOutputSubmit(NetCoreGetOutput(fixture->Core), &request, &payload, now, &endpoint->Output));
     CHECK(NetOutputRefIsValid(&endpoint->Output));
     CHECK(!NetPacketRefIsValid(&payload));
     return OS_EINPROGRESS;
 }
 
 static oserr_t
-OperationCancel(void* context, const NetOperation_t* operation, uint32_t* transferredOut)
+OperationCancel(void* context, uint64_t now, const NetOperation_t* operation, uint32_t* transferredOut)
 {
     Fixture_t*      fixture = context;
     TestEndpoint_t* endpoint = (TestEndpoint_t*)(uintptr_t)operation->EndpointKey;
 
+    CHECK(now == Clock(NULL));
     CHECK(endpoint == fixture->EndpointObject);
     fixture->CancelCalls++;
     return NetOutputCancel(NetCoreGetOutput(fixture->Core), &endpoint->Output);

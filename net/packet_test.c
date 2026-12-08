@@ -970,6 +970,20 @@ TestInconsistencyFaultsContext(void)
     CHECK_STATUS(OS_EUNKNOWN, NetPacketCloneRange(context, &ref, 0, 4, &clone));
     CHECK_OK(NetPacketRelease(context, &ref));
     CHECK_OK(NetPacketContextDestroy(context));
+
+    // A slice length sum that does not match the packet length faults on
+    // NetPacketCheckCopy before any bytes are read.
+    context = NewContext(&config);
+    ref = NET_PACKET_REF_INVALID;
+    CHECK_OK(NetPacketCreate(context, 0, &ref));
+    CHECK_OK(NetPacketAppendCopy(context, &ref, body, sizeof(body)));
+    CHECK_OK(NetPacketSeal(context, &ref));
+    context->Packets[ref.Slot].Slices[0].Length = 4;
+    CHECK_STATUS(OS_EUNKNOWN, NetPacketCheckCopy(context, &ref, 0, sizeof(body), body, sizeof(body)));
+    CHECK(NetPacketContextIsFaulted(context));
+    context->Packets[ref.Slot].Slices[0].Length = sizeof(body);
+    CHECK_OK(NetPacketRelease(context, &ref));
+    CHECK_OK(NetPacketContextDestroy(context));
 }
 
 static void
@@ -1004,6 +1018,18 @@ TestCopyOperations(void)
     }
     CHECK_OK(NetPacketRelease(context, &copy));
 
+    // CheckCopy validates range and non-overlap with a target region whose
+    // size may be smaller than the packet range.
+    CHECK_OK(NetPacketCheckCopy(context, &source, 0, 300, out, 64));
+    CHECK_OK(NetPacketCheckCopy(context, &source, 0, 0, NULL, 0));
+    CHECK_STATUS(OS_EBUFFER, NetPacketCheckCopy(context, &source, 1, 300, out, sizeof(out)));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketCheckCopy(context, &source, 0, 10, NULL, 10));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketCheckCopy(context, &source, 0, 10, out, 0));
+    {
+        NetStorage_t* storage = &context->Storage[context->Packets[source.Slot].Slices[0].Storage];
+        CHECK_STATUS(OS_EINVALPARAMS, NetPacketCheckCopy(context, &source, 0, 10, storage->Data - 4, 8));
+    }
+
     // CopyTo checks capacity, range and overlap with packet memory.
     CHECK_STATUS(OS_EBUFFER, NetPacketCopyTo(context, &source, 0, 300, out, 299));
     CHECK_STATUS(OS_EBUFFER, NetPacketCopyTo(context, &source, 1, 300, out, sizeof(out)));
@@ -1021,6 +1047,7 @@ TestCopyOperations(void)
         NetPacketRef_t builder = NET_PACKET_REF_INVALID;
         NetStorage_t*  storage = &context->Storage[context->Packets[source.Slot].Slices[0].Storage];
         CHECK_OK(NetPacketCreate(context, 0, &builder));
+        CHECK_STATUS(OS_EINVALPARAMS, NetPacketCheckCopy(context, &builder, 0, 0, out, sizeof(out)));
         CHECK_STATUS(OS_EINVALPARAMS, NetPacketAppendCopy(context, &builder, storage->Data, 4));
         CHECK_STATUS(OS_EINVALPARAMS, NetPacketAppendCopy(context, &builder, NULL, 4));
         CHECK_OK(NetPacketAppendCopy(context, &builder, NULL, 0));

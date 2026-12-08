@@ -29,6 +29,7 @@
 
 extern oserr_t ScFirmwareMemoryMap(const OSFirmwareMemoryRequest_t*, OSFirmwareMemoryMapping_t*);
 extern oserr_t ScFirmwareMemoryUnmap(void*, size_t);
+extern oserr_t ScFirmwareDmaQuery(const OSFirmwareDmaQuery_t*, OSFirmwareDmaRoute_t*);
 
 // The fake memory space: user addresses are below TEST_USER_END, and every
 // mapping is placed at TEST_MAP_BASE. A 32-bit build uses smaller values.
@@ -222,7 +223,7 @@ ArchMmuGetPageAttributes(MemorySpace_t* space, vaddr_t address, int count,
 // a successful answer.
 static void
 __CheckClass(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClass, unsigned int flags,
-             enum FirmwareMemoryListing listing, uint64_t entryAddress, unsigned int entryType)
+             enum FirmwareMemoryVisibility listing, uint64_t entryAddress, unsigned int entryType)
 {
     struct FirmwareMemoryClassification classification;
 
@@ -231,7 +232,7 @@ __CheckClass(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryCl
     assert(classification.Class == memoryClass);
     assert(classification.MappingFlags == flags);
     assert(classification.Listing == listing);
-    if (listing == FirmwareMemoryListed) {
+    if (listing == FirmwareMemoryVisibilityMemoryMap) {
         assert(classification.EntryAddress == entryAddress);
         assert(classification.EntryType == entryType);
     }
@@ -240,14 +241,14 @@ __CheckClass(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryCl
 // Checks that the classifier refuses a range and reports the piece that
 // caused it.
 static void
-__CheckRefusedClass(uint64_t physical, size_t length, enum FirmwareMemoryListing listing, uint64_t entryAddress)
+__CheckRefusedClass(uint64_t physical, size_t length, enum FirmwareMemoryVisibility listing, uint64_t entryAddress)
 {
     struct FirmwareMemoryClassification classification;
 
     memset(&classification, 0xA5, sizeof(classification));
     assert(ArchFirmwareClassifyMemory(physical, length, &classification) != OS_EOK);
     assert(classification.Listing == listing);
-    if (listing == FirmwareMemoryListed) {
+    if (listing == FirmwareMemoryVisibilityMemoryMap) {
         assert(classification.EntryAddress == entryAddress);
     }
 }
@@ -265,8 +266,8 @@ __TestClassifier(void)
     struct VBoot* boot = &g_machine.BootInformation;
 
     // Before the map is saved, RAM is kernel RAM and the rest is refused.
-    __CheckClass(TEST_ACPI, 0x1000, FirmwareMemoryClassKernelRam, 0, FirmwareMemoryNotListed, 0, 0);
-    __CheckRefusedClass(TEST_RESERVED_WB, 0x1000, FirmwareMemoryNotListed, 0);
+    __CheckClass(TEST_ACPI, 0x1000, FirmwareMemoryClassKernelRam, 0, FirmwareMemoryVisibilityNone, 0, 0);
+    __CheckRefusedClass(TEST_RESERVED_WB, 0x1000, FirmwareMemoryVisibilityNone, 0);
 
     *boot = (struct VBoot){ .Magic = VBOOT_MAGIC, .Version = VBOOT_VERSION,
         .Memory = { sizeof(g_mapEntries) / sizeof(g_mapEntries[0]), sizeof(g_mapEntries[0]),
@@ -276,39 +277,39 @@ __TestClassifier(void)
 
     // RAM in the page tables.
     __CheckClass(TEST_ACPI, 0x1000, FirmwareMemoryClassFirmwareRam, 0,
-                 FirmwareMemoryListed, TEST_ACPI, VBootMemoryType_ACPI);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_ACPI, VBootMemoryType_ACPI);
     __CheckClass(TEST_NVS, 0x1000, FirmwareMemoryClassFirmwareRam, 0,
-                 FirmwareMemoryListed, TEST_NVS, VBootMemoryType_NVS);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_NVS, VBootMemoryType_NVS);
     __CheckClass(TEST_ACPI, 0x2000, FirmwareMemoryClassFirmwareRam, 0,
-                 FirmwareMemoryListed, TEST_ACPI, VBootMemoryType_ACPI);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_ACPI, VBootMemoryType_ACPI);
     __CheckClass(TEST_AVAILABLE, 0x1000, FirmwareMemoryClassKernelRam, 0,
-                 FirmwareMemoryListed, TEST_AVAILABLE, VBootMemoryType_Available);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_AVAILABLE, VBootMemoryType_Available);
     __CheckClass(TEST_LOADER, 0x1000, FirmwareMemoryClassKernelRam, 0,
-                 FirmwareMemoryListed, TEST_LOADER, VBootMemoryType_Firmware);
-    __CheckClass(TEST_UNLISTED_RAM, 0x1000, FirmwareMemoryClassKernelRam, 0, FirmwareMemoryNotListed, 0, 0);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_LOADER, VBootMemoryType_Firmware);
+    __CheckClass(TEST_UNLISTED_RAM, 0x1000, FirmwareMemoryClassKernelRam, 0, FirmwareMemoryVisibilityNone, 0, 0);
     __CheckClass(TEST_POOL, 0x1000, FirmwareMemoryClassKernelRam, MAPPING_NOCACHE,
-                 FirmwareMemoryListed, TEST_POOL, VBootMemoryType_DevicePool);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_POOL, VBootMemoryType_DevicePool);
     // A range with a piece of kernel RAM is kernel RAM, and names that piece.
     __CheckClass(TEST_NVS, 0x2000, FirmwareMemoryClassKernelRam, 0,
-                 FirmwareMemoryListed, TEST_AVAILABLE, VBootMemoryType_Available);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_AVAILABLE, VBootMemoryType_Available);
     __CheckClass(TEST_ACPI, 0x4000, FirmwareMemoryClassKernelRam, 0,
-                 FirmwareMemoryListed, TEST_AVAILABLE, VBootMemoryType_Available);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_AVAILABLE, VBootMemoryType_Available);
 
     // Firmware ranges outside RAM.
     __CheckClass(TEST_RESERVED_WB, 0x1000, FirmwareMemoryClassFirmwareRam, 0,
-                 FirmwareMemoryListed, TEST_RESERVED_WB, VBootMemoryType_Reserved);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_RESERVED_WB, VBootMemoryType_Reserved);
     __CheckClass(TEST_RESERVED_WC, 0x1000, FirmwareMemoryClassFirmwareRam, MAPPING_NOCACHE,
-                 FirmwareMemoryListed, TEST_RESERVED_WC, VBootMemoryType_Reserved);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_RESERVED_WC, VBootMemoryType_Reserved);
     __CheckClass(TEST_RESERVED_UC, 0x1000, FirmwareMemoryClassDevice, TEST_DEVICE,
-                 FirmwareMemoryListed, TEST_RESERVED_UC, VBootMemoryType_Reserved);
-    __CheckClass(TEST_REGISTERS, 0x2000, FirmwareMemoryClassDevice, TEST_DEVICE, FirmwareMemoryNotListed, 0, 0);
-    __CheckClass(TEST_AFTER_RAM, 0x1000, FirmwareMemoryClassDevice, TEST_DEVICE, FirmwareMemoryNotListed, 0, 0);
+                 FirmwareMemoryVisibilityMemoryMap, TEST_RESERVED_UC, VBootMemoryType_Reserved);
+    __CheckClass(TEST_REGISTERS, 0x2000, FirmwareMemoryClassDevice, TEST_DEVICE, FirmwareMemoryVisibilityNone, 0, 0);
+    __CheckClass(TEST_AFTER_RAM, 0x1000, FirmwareMemoryClassDevice, TEST_DEVICE, FirmwareMemoryVisibilityNone, 0, 0);
 
     // Mixed ranges and refused entries.
-    __CheckRefusedClass(TEST_POOL - 0x1000, 0x2000, FirmwareMemoryNotListed, 0); // cached and uncached RAM
-    __CheckRefusedClass(TEST_POOL, 0x2000, FirmwareMemoryNotListed, 0);          // RAM and registers
-    __CheckRefusedClass(TEST_RESERVED_WB, 0x2000, FirmwareMemoryListed, TEST_RESERVED_UC);
-    __CheckRefusedClass(TEST_RESERVED_RP, 0x1000, FirmwareMemoryListed, TEST_RESERVED_RP);
+    __CheckRefusedClass(TEST_POOL - 0x1000, 0x2000, FirmwareMemoryVisibilityNone, 0); // cached and uncached RAM
+    __CheckRefusedClass(TEST_POOL, 0x2000, FirmwareMemoryVisibilityNone, 0);          // RAM and registers
+    __CheckRefusedClass(TEST_RESERVED_WB, 0x2000, FirmwareMemoryVisibilityMemoryMap, TEST_RESERVED_UC);
+    __CheckRefusedClass(TEST_RESERVED_RP, 0x1000, FirmwareMemoryVisibilityMemoryMap, TEST_RESERVED_RP);
 }
 #endif
 
@@ -518,7 +519,7 @@ __SaveX86Map(struct VBootMemoryEntry* entries, unsigned int count, unsigned int 
 // are 0 when no entry is reported.
 static void
 __CheckX86(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClass,
-           enum FirmwareMemoryListing listing, uint64_t entryAddress, unsigned int entryType,
+           enum FirmwareMemoryVisibility listing, uint64_t entryAddress, unsigned int entryType,
            uint64_t entryAttributes)
 {
     struct FirmwareMemoryClassification classification;
@@ -528,7 +529,7 @@ __CheckX86(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClas
     assert(classification.Class == memoryClass);
     assert(classification.MappingFlags == MAPPING_NOCACHE);
     assert(classification.Listing == listing);
-    if (listing == FirmwareMemoryNotListed) {
+    if (listing == FirmwareMemoryVisibilityNone) {
         entryAddress = 0;
         entryType = 0;
         entryAttributes = 0;
@@ -540,9 +541,9 @@ __CheckX86(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClas
 
 // Shorter forms for a listed and an unlisted answer.
 #define CHECK_LISTED(physical, length, memoryClass, address, type, attributes) \
-    __CheckX86(physical, length, memoryClass, FirmwareMemoryListed, address, type, attributes)
+    __CheckX86(physical, length, memoryClass, FirmwareMemoryVisibilityMemoryMap, address, type, attributes)
 #define CHECK_UNLISTED(physical, length, memoryClass) \
-    __CheckX86(physical, length, memoryClass, FirmwareMemoryNotListed, 0, 0, 0)
+    __CheckX86(physical, length, memoryClass, FirmwareMemoryVisibilityNone, 0, 0, 0)
 
 #define KERNEL_RAM   FirmwareMemoryClassKernelRam
 #define FIRMWARE_RAM FirmwareMemoryClassFirmwareRam
@@ -787,6 +788,112 @@ __TestX86LargeMaps(void)
 }
 #endif
 
+/******************************************************************************
+ * FirmwareDmaQuery (docs/acpi-device-bus-design.md, D11). The path hook is
+ * faked here. Its real AArch64 version runs in testing/smmu/discovery_test.c.
+ *****************************************************************************/
+
+static char         g_dmaPath[OSFIRMWAREDMA_PATH_LENGTH];
+static unsigned int g_dmaCalls;
+static oserr_t      g_dmaHookStatus = OS_EOK;
+
+oserr_t
+ArchIommuResolveAcpiDevice(const char* path, OSFirmwareDmaRoute_t* routeOut)
+{
+    g_dmaCalls++;
+    assert(strlen(path) < sizeof(g_dmaPath));
+    strcpy(g_dmaPath, path);
+    if (g_dmaHookStatus != OS_EOK) {
+        return g_dmaHookStatus;
+    }
+    memset(routeOut, 0, sizeof(*routeOut));
+    routeOut->Status = OS_EOK;
+    routeOut->Flags = 1;
+    routeOut->TableCoherent = 1;
+    routeOut->AddressLimit = 0xffffffffffULL;
+    return OS_EOK;
+}
+
+// Runs one query that the call must refuse before it asks the hook, and
+// checks that the caller's route is left alone.
+static void
+__CheckDmaQueryRefused(const OSFirmwareDmaQuery_t* query, oserr_t expected)
+{
+    OSFirmwareDmaRoute_t route;
+    unsigned int         calls = g_dmaCalls;
+
+    memset(&route, 0xa5, sizeof(route));
+    assert(ScFirmwareDmaQuery(query, &route) == expected);
+    assert(g_dmaCalls == calls && route.Status == 0xa5a5a5a5U);
+}
+
+static void
+__TestDmaQuery(void)
+{
+    OSFirmwareDmaQuery_t query = { 0 };
+    OSFirmwareDmaRoute_t route;
+
+    // The path is padded before the hook sees it, and the route is copied
+    // out whole, with no stale bytes.
+    query.Kind = OSFIRMWAREDMA_ACPI_PATH;
+    strcpy(query.Path, "\\_SB.USB3");
+    memset(&route, 0xa5, sizeof(route));
+    assert(ScFirmwareDmaQuery(&query, &route) == OS_EOK);
+    assert(g_dmaCalls == 1 && !strcmp(g_dmaPath, "\\_SB_.USB3"));
+    assert(route.Status == OS_EOK && route.Flags == 1 && route.TableCoherent == 1 && route.Reserved == 0);
+    assert(route.AddressLimit == 0xffffffffffULL);
+
+    // A padded path is passed on as it is.
+    strcpy(query.Path, "\\_SB_.PCI0.RP1_");
+    assert(ScFirmwareDmaQuery(&query, &route) == OS_EOK && !strcmp(g_dmaPath, "\\_SB_.PCI0.RP1_"));
+
+    // Refused before the hook: missing pointers, the capability, unknown
+    // kinds, a segment on a path query, bad and unterminated paths.
+    assert(ScFirmwareDmaQuery(NULL, &route) == OS_EINVALPARAMS);
+    assert(ScFirmwareDmaQuery(&query, NULL) == OS_EINVALPARAMS);
+    g_capability = 0;
+    __CheckDmaQueryRefused(&query, OS_EPERMISSIONS);
+    g_capability = 1;
+    g_failCopyFrom = 1;
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    g_failCopyFrom = 0;
+    query.Kind = 3;
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    query.Kind = 0;
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    query.Kind = OSFIRMWAREDMA_ACPI_PATH;
+    query.Segment = 1;
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    query.Segment = 0;
+    strcpy(query.Path, "\\_sb.USB3");
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    strcpy(query.Path, "_SB.USB3");
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    memset(query.Path, 'A', sizeof(query.Path));
+    query.Path[0] = '\\';
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+
+    // A PCI segment must be 16 bits. Without ACPI (these builds) the kernel
+    // has no PCI roots to answer for.
+    memset(&query, 0, sizeof(query));
+    query.Kind = OSFIRMWAREDMA_PCI_SEGMENT;
+    query.Segment = 0x10000;
+    __CheckDmaQueryRefused(&query, OS_EINVALPARAMS);
+    query.Segment = 5;
+    __CheckDmaQueryRefused(&query, OS_ENOTSUPPORTED);
+
+    // A failing hook and a failing copy out are passed on.
+    query.Kind = OSFIRMWAREDMA_ACPI_PATH;
+    query.Segment = 0;
+    strcpy(query.Path, "\\_SB.USB3");
+    g_dmaHookStatus = OS_EUNKNOWN;
+    assert(ScFirmwareDmaQuery(&query, &route) == OS_EUNKNOWN);
+    g_dmaHookStatus = OS_EOK;
+    g_failCopyTo = 1;
+    assert(ScFirmwareDmaQuery(&query, &route) == OS_EINVALPARAMS);
+    g_failCopyTo = 0;
+}
+
 int
 main(void)
 {
@@ -829,6 +936,7 @@ main(void)
     __TestBadArguments();
     __TestMapFailures();
     __TestUnmap();
+    __TestDmaQuery();
 #ifdef TEST_ARM64
     puts("Firmware memory (AArch64): classifier, mapping kinds, RAM refused, mixed ranges refused, "
          "capability, arguments and unmap: PASS");

@@ -29,9 +29,13 @@ typedef struct Harness {
     oserr_t              CancelResult;
     bool                 CompleteDuringCancel;
     NetOpEndpointRef_t   StartCancelEndpoint;
-    // What happened.
+    // What happened. StartNow and CancelNow are the times the last Start and
+    // Cancel handler were given.
     uint32_t             Started;
     uint32_t             CancelHandlerRuns;
+    uint64_t             StartNow;
+    uint64_t             CancelNow;
+    NetOperation_t       LastStarted;
     NetOperation_t       Pending[MAX_LOG];
     uint32_t             PendingCount;
     NetOpCompletion_t    Completions[MAX_LOG];
@@ -52,13 +56,16 @@ typedef struct Harness {
 
 static oserr_t
 HandleStart(
-    void*                context,
+    void*                 context,
+    uint64_t              now,
     const NetOperation_t* operation,
-    uint32_t*            transferredOut)
+    uint32_t*             transferredOut)
 {
     Harness_t* harness = context;
 
     harness->Started++;
+    harness->StartNow = now;
+    harness->LastStarted = *operation;
     if (harness->StartCancels) {
         harness->StartCancels = false;
         CHECK_OK(NetOpCancel(harness->Engine, &harness->StartCancelEndpoint, operation->Request.RequestId));
@@ -74,13 +81,15 @@ HandleStart(
 
 static oserr_t
 HandleCancel(
-    void*                context,
+    void*                 context,
+    uint64_t              now,
     const NetOperation_t* operation,
-    uint32_t*            transferredOut)
+    uint32_t*             transferredOut)
 {
     Harness_t* harness = context;
 
     harness->CancelHandlerRuns++;
+    harness->CancelNow = now;
     *transferredOut = harness->CancelTransferred;
     if (harness->CompleteDuringCancel) {
         CHECK_OK(NetOpComplete(harness->Engine, &operation->Ref, OS_EOK, harness->CancelTransferred));
@@ -166,6 +175,7 @@ NewHarness(
     CHECK_OK(NetOpSetHandlers(harness->Engine, NET_OP_ACCEPT, HandleStart, HandleCancel));
     CHECK_OK(NetOpSetHandlers(harness->Engine, NET_OP_SEND, HandleStart, HandleCancel));
     CHECK_OK(NetOpSetHandlers(harness->Engine, NET_OP_RECEIVE, HandleStart, NULL));
+    CHECK_OK(NetOpSetHandlers(harness->Engine, NET_OP_BIND, HandleStart, NULL));
     return harness;
 }
 
@@ -220,8 +230,11 @@ Simple(
 {
     NetOpRequest_t request = { .Type = type, .RequestId = id };
     if (type == NET_OP_CONNECT) {
-        request.Data.Connect.Remote.Family = NET_FAMILY_IPV4;
+        request.Data.Connect.Address.Family = NET_FAMILY_IPV4;
         request.Data.Connect.Port = 80;
+    }
+    if (type == NET_OP_BIND) {
+        request.Data.Bind.Address.Family = NET_FAMILY_IPV4;
     }
     return request;
 }
@@ -360,6 +373,7 @@ TestSubmitRefusals(void)
     NetOpEndpointRef_t   stale = { 3, 1 };
     NetOpRequest_t       request = Simple(NET_OP_ACCEPT, 5);
     NetOpRequest_t       noRemote = { .Type = NET_OP_CONNECT, .RequestId = 8 };
+    NetOpRequest_t       noLocal = { .Type = NET_OP_BIND, .RequestId = 8 };
     NetOpEngine_t*       bare;
     NetSchedulerSource_t bareWork;
     NetOpConfig_t        config = BaseConfig(NULL);
@@ -372,6 +386,7 @@ TestSubmitRefusals(void)
     CHECK_STATUS(OS_EINVALPARAMS, TrySubmit(harness, &endpoint, Send(6, 0, 0)));
     CHECK_STATUS(OS_EINVALPARAMS, TrySubmit(harness, &endpoint, Receive(7, 0)));
     CHECK_STATUS(OS_EINVALPARAMS, TrySubmit(harness, &endpoint, noRemote));
+    CHECK_STATUS(OS_EINVALPARAMS, TrySubmit(harness, &endpoint, noLocal));
     CHECK_STATUS(OS_EINVALPARAMS, TrySubmit(harness, &endpoint, Simple(NET_OP_NONE, 9)));
     CHECK_STATUS(OS_EINVALPARAMS, TrySubmit(harness, &endpoint, Simple(NET_OP_TYPE_COUNT, 9)));
     CHECK_STATUS(OS_ENOENT, TrySubmit(harness, &stale, Simple(NET_OP_ACCEPT, 11)));
@@ -614,6 +629,60 @@ TestAsyncCancelWaitsForCompletion(void)
     Drain(harness);
     CHECK(harness->CancelHandlerRuns == 1 && harness->CompletionCount == 2);
     CHECK(harness->Completions[1].Status == OS_EOK && harness->Completions[1].Transferred == 10);
+
+    CHECK_OK(NetOpEndpointClose(harness->Engine, &endpoint));
+    Drain(harness);
+    FreeHarness(harness);
+}
+
+// The handlers get the time of the work item that runs them, so a protocol
+// never reads a clock itself.
+static void
+TestHandlersGetTheTime(void)
+{
+    Harness_t*         harness = NewHarness(BaseConfig(NULL));
+    NetOpEndpointRef_t endpoint = Open(harness, 1, 10);
+
+    harness->StartPends = true;
+    Submit(harness, &endpoint, Send(1, 10, 0));
+    NetTestRunOne(&harness->Work, 1234);
+    CHECK(harness->Started == 1 && harness->StartNow == 1234);
+
+    CHECK_OK(NetOpCancel(harness->Engine, &endpoint, 1));
+    NetTestRunOne(&harness->Work, 5678);
+    CHECK(harness->CancelHandlerRuns == 1 && harness->CancelNow == 5678);
+    CHECK(harness->CompletionCount == 0);
+    Drain(harness);
+    CHECK(harness->CompletionCount == 1 && harness->Completions[0].Status == OS_ECANCELLED);
+
+    CHECK_OK(NetOpEndpointClose(harness->Engine, &endpoint));
+    Drain(harness);
+    FreeHarness(harness);
+}
+
+// A bind carries its local address and port to the handler, is charged no
+// bytes and ends with a completion of its own type.
+static void
+TestBindRequest(void)
+{
+    Harness_t*         harness = NewHarness(BaseConfig(NULL));
+    NetOpEndpointRef_t endpoint = Open(harness, 1, 10);
+    NetOpRequest_t     request = { .Type = NET_OP_BIND, .RequestId = 3 };
+    NetOpStats_t       stats;
+
+    request.Data.Bind.Address = (NetAddress_t) { .Family = NET_FAMILY_IPV4, .Bytes = { 10, 0, 0, 1 } };
+    request.Data.Bind.Port = 0;
+    Submit(harness, &endpoint, request);
+    NetOpGetStats(harness->Engine, &stats);
+    CHECK(stats.LiveBytes == 0 && stats.LiveOperations == 1);
+
+    Drain(harness);
+    CHECK(harness->Started == 1 && harness->LastStarted.Request.Type == NET_OP_BIND);
+    CHECK(harness->LastStarted.Request.Data.Bind.Address.Bytes[0] == 10);
+    CHECK(harness->LastStarted.Request.Data.Bind.Address.Bytes[3] == 1);
+    CHECK(harness->LastStarted.Request.Data.Bind.Port == 0);
+    CHECK(harness->CompletionCount == 1 && harness->Completions[0].Type == NET_OP_BIND);
+    CHECK(harness->Completions[0].RequestId == 3 && harness->Completions[0].Status == OS_EOK);
 
     CHECK_OK(NetOpEndpointClose(harness->Engine, &endpoint));
     Drain(harness);
@@ -1100,6 +1169,7 @@ static Stress_t g_stress;
 static oserr_t
 StressStart(
     void*                 context,
+    uint64_t              now,
     const NetOperation_t* operation,
     uint32_t*             transferredOut)
 {
@@ -1117,6 +1187,7 @@ StressStart(
 static oserr_t
 StressCancel(
     void*                 context,
+    uint64_t              now,
     const NetOperation_t* operation,
     uint32_t*             transferredOut)
 {
@@ -1338,6 +1409,59 @@ TestResultForDoneOperationIsStale(void)
     FreeHarness(harness);
 }
 
+// An engine created without Deliver/Released hooks refuses endpoints until
+// NetOpSetHooks configures them, preserves its existing Wake hook, and refuses
+// replacing hooks once set.
+static void
+TestDeferredHooks(void)
+{
+    Harness_t*         harness = calloc(1, sizeof(Harness_t));
+    NetOpConfig_t      config = {
+        .MaxOperations = 4, .MaxEndpoints = 2, .MaxClients = 2,
+        .Hooks = { .Wake = HookWake, .WakeContext = harness }
+    };
+    NetOpHooks_t       hooks = { .Context = harness, .Deliver = HookDeliver, .Released = HookReleased };
+    NetOpHooks_t       bad = hooks;
+    NetOpEndpointRef_t endpoint;
+    NetOpRef_t         ref;
+
+    CHECK(harness != NULL);
+    CHECK_OK(NetOpEngineCreate(&config, &harness->Engine));
+    NetOpGetWorkSource(harness->Engine, &harness->Work);
+    CHECK_OK(NetOpSetHandlers(harness->Engine, NET_OP_BIND, HandleStart, NULL));
+
+    // Endpoints are refused until hooks are set.
+    CHECK_STATUS(OS_ENOTCONNECTED, NetOpEndpointOpen(harness->Engine, 1, 10, &endpoint));
+    CHECK_STATUS(OS_EINVALPARAMS, NetOpSetHooks(NULL, &hooks));
+    CHECK_STATUS(OS_EINVALPARAMS, NetOpSetHooks(harness->Engine, NULL));
+    bad.Deliver = NULL;
+    CHECK_STATUS(OS_EINVALPARAMS, NetOpSetHooks(harness->Engine, &bad));
+    bad = hooks;
+    bad.Released = NULL;
+    CHECK_STATUS(OS_EINVALPARAMS, NetOpSetHooks(harness->Engine, &bad));
+
+    // Setting hooks once succeeds and preserves Wake; setting again is refused.
+    CHECK_OK(NetOpSetHooks(harness->Engine, &hooks));
+    CHECK_STATUS(OS_EBUSY, NetOpSetHooks(harness->Engine, &hooks));
+
+    endpoint = Open(harness, 1, 10);
+    ref = Submit(harness, &endpoint, Simple(NET_OP_BIND, 1));
+    CHECK(NetOpRefIsValid(&ref));
+    CHECK(harness->Wakes == 1);
+    Drain(harness);
+    CHECK(harness->CompletionCount == 1 && harness->Completions[0].Status == OS_EOK);
+
+    CHECK_OK(NetOpEndpointClose(harness->Engine, &endpoint));
+    Drain(harness);
+    CHECK(harness->ReleasedCount == 1 && harness->Released[0] == 10);
+    FreeHarness(harness);
+
+    // An engine created with hooks refuses NetOpSetHooks.
+    harness = NewHarness(BaseConfig(NULL));
+    CHECK_STATUS(OS_EBUSY, NetOpSetHooks(harness->Engine, &hooks));
+    FreeHarness(harness);
+}
+
 int
 main(void)
 {
@@ -1348,6 +1472,8 @@ main(void)
     TestCancelAndCloseWhenFull();
     TestCancelWhileStarting();
     TestAsyncCancelWaitsForCompletion();
+    TestHandlersGetTheTime();
+    TestBindRequest();
     TestCompletionDuringCancel();
     TestCompletionLeavesCancelList();
     TestCloseDuringDelivery();
@@ -1358,6 +1484,7 @@ main(void)
     TestResumeDuringDelivery();
     TestClientCloseAndQuiesce();
     TestTablesAndRetirement();
+    TestDeferredHooks();
     TestCreateFreesAfterFailedAllocation();
     TestRefusedOpenTakesNoRecord();
     TestWakeOnlyForNewWork();

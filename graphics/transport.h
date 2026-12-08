@@ -42,6 +42,21 @@ GraphicsHostConnectSized(
     _In_ int         maxMessageBytes);
 
 /**
+ * @brief GraphicsHostConnectSized for a client whose event handlers get a
+ *        context. Gracht passes the context to every event handler of the
+ *        client.
+ * @param name Socket name selected by GraphicsHostListen.
+ * @param maxMessageBytes Largest message the client sends or receives.
+ * @param context Passed to the event handlers. May be NULL.
+ * @return Connected client. Setup failures abort this test process.
+ */
+gracht_client_t*
+GraphicsHostConnectContext(
+    _In_ const char* name,
+    _In_ int         maxMessageBytes,
+    _In_ void*       context);
+
+/**
  * @brief Convert authenticated Linux connection credentials for host testing.
  * @param message Request received from an AF_UNIX stream connection.
  * @param callerOut Receives peer PID and Gracht endpoint.

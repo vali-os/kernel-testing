@@ -59,6 +59,20 @@ add_custom_command(OUTPUT ${PROCESS_OUTPUTS}
         --out ${GRAPHICS_GENERATED_DIR} --lang-c --client --server
     DEPENDS ${VALI_ROOT}/protocols/process.gr ${VALI_ROOT}/protocols/types.gr ${GRAPHICS_GENERATOR_SOURCES})
 list(APPEND GRAPHICS_BINDINGS ${PROCESS_OUTPUTS})
+# The device manager's contract, for the driver search of the Mesa device
+# layer and the stand-in for the device manager that serves it.
+set(DEVICE_OUTPUTS
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service.h
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_client.h
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_client.c
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_server.h
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_server.c)
+add_custom_command(OUTPUT ${DEVICE_OUTPUTS}
+    COMMAND ${Python3_EXECUTABLE} ${VALI_ROOT}/librt/libgracht/generator/parser.py
+        --service ${VALI_ROOT}/protocols/device.gr
+        --out ${GRAPHICS_GENERATED_DIR} --lang-c --client --server
+    DEPENDS ${VALI_ROOT}/protocols/device.gr ${VALI_ROOT}/protocols/types.gr ${GRAPHICS_GENERATOR_SOURCES})
+list(APPEND GRAPHICS_BINDINGS ${DEVICE_OUTPUTS})
 add_custom_target(contract_servers DEPENDS ${GRAPHICS_BINDINGS})
 
 # Use the real libos types with the project's existing host SAL/CRT definitions.
@@ -86,12 +100,15 @@ target_link_libraries(graphics-test-backend PUBLIC graphics-core)
 add_library(graphics-clients STATIC
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_service_client.c
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_v3d_service_client.c
-    ${GRAPHICS_GENERATED_DIR}/ctt_graphics_test_service_client.c)
+    ${GRAPHICS_GENERATED_DIR}/ctt_graphics_test_service_client.c
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_client.c)
 set_source_files_properties(
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_service_client.c
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_v3d_service_client.c
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_test_service_client.c
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_test_service_server.c
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_client.c
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_server.c
     PROPERTIES COMPILE_OPTIONS "-Wno-unused-function;-Wno-unused-parameter;-Wno-sign-compare")
 add_dependencies(graphics-clients contract_servers)
 target_include_directories(graphics-clients SYSTEM PUBLIC ${GRAPHICS_GENERATED_DIR})
@@ -379,14 +396,17 @@ target_link_options(graphics-v3d-module-service-test PRIVATE -Wl,--wrap=Graphics
 # for the host and run against this service core over real connections. The
 # layer's own sources are compiled unchanged, except the Vali transport, which
 # needs the Vali IPC link. The fixture supplies a transport of its own.
+# V3D_VALI_DIR may point to a copy of the layer's sources, so a mutation check
+# can change the copy and leave the tree alone.
 set(MESA_ROOT ${VALI_ROOT}/librt/mesa)
-set(V3D_VALI_DIR ${MESA_ROOT}/src/broadcom/vali)
+set(V3D_VALI_DIR ${MESA_ROOT}/src/broadcom/vali CACHE PATH "Sources of Mesa's V3D device layer for Vali")
 add_library(graphics-v3d-vali STATIC
     ${V3D_VALI_DIR}/v3d_vali_buffer.c
     ${V3D_VALI_DIR}/v3d_vali_call.c
     ${V3D_VALI_DIR}/v3d_vali_completion.c
     ${V3D_VALI_DIR}/v3d_vali_convert.c
     ${V3D_VALI_DIR}/v3d_vali_device.c
+    ${V3D_VALI_DIR}/v3d_vali_discovery.c
     ${V3D_VALI_DIR}/v3d_vali_handles.c
     ${V3D_VALI_DIR}/v3d_vali_ioctl.c
     ${V3D_VALI_DIR}/v3d_vali_param.c
@@ -432,7 +452,8 @@ target_link_options(graphics-v3d-vali-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_v3d_submit_cl
     -Wl,--wrap=ctt_graphics_v3d_submit_cl_result)
 
-foreach(TEST device handles buffer sync sync_file param submit submit_lifetime many_buffers session wait hardware)
+foreach(TEST device handles buffer sync sync_file param submit submit_lifetime many_buffers session wait
+        cpu_access hardware)
     string(REPLACE "_" "-" TEST_NAME ${TEST})
     add_executable(graphics-v3d-vali-${TEST_NAME}-test v3d_vali_${TEST}_test.c)
     target_link_libraries(graphics-v3d-vali-${TEST_NAME}-test PRIVATE graphics-v3d-vali-fixture)
@@ -440,6 +461,27 @@ foreach(TEST device handles buffer sync sync_file param submit submit_lifetime m
     add_test(NAME graphics-v3d-vali-${TEST_NAME} COMMAND graphics-v3d-vali-${TEST_NAME}-test)
     set_tests_properties(graphics-v3d-vali-${TEST_NAME} PROPERTIES TIMEOUT 60)
 endforeach()
+
+# The driver search of the layer (v3d_vali_discovery.c) against a stand-in
+# for the device manager that serves the sys_device contract over a host
+# socket. The test wraps the five sys_device client functions the search
+# calls, to record their order and to make one of them fail.
+add_library(graphics-v3d-vali-deviced STATIC v3d_vali_deviced.c
+    ${GRAPHICS_GENERATED_DIR}/sys_device_service_server.c)
+add_dependencies(graphics-v3d-vali-deviced contract_servers)
+target_link_libraries(graphics-v3d-vali-deviced PUBLIC graphics-v3d-vali graphics-host-transport)
+target_compile_options(graphics-v3d-vali-deviced PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_executable(graphics-v3d-vali-discovery-test v3d_vali_discovery_test.c)
+target_link_libraries(graphics-v3d-vali-discovery-test PRIVATE graphics-v3d-vali-deviced graphics-v3d-vali-fixture)
+target_compile_options(graphics-v3d-vali-discovery-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_options(graphics-v3d-vali-discovery-test PRIVATE
+    -Wl,--wrap=sys_device_client_register
+    -Wl,--wrap=sys_device_client_unregister
+    -Wl,--wrap=sys_device_subscribe
+    -Wl,--wrap=sys_device_unsubscribe
+    -Wl,--wrap=sys_device_get_devices_by_protocol)
+add_test(NAME graphics-v3d-vali-discovery COMMAND graphics-v3d-vali-discovery-test)
+set_tests_properties(graphics-v3d-vali-discovery PROPERTIES TIMEOUT 60)
 
 # The V3D driver's own decoder of the GPU parameters, compiled unchanged, so
 # the parameter test checks the layer's answers the way the driver reads them.

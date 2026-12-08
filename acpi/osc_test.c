@@ -1,6 +1,12 @@
-// Exercise the platform-wide _OSC handshake and the _OSI strings in kernel/acpi/osl.c.
+// Exercise the platform-wide _OSC handshake and the _OSI strings in
+// kernel/acpi/osl.c, or with TEST_DEVICED in the copy deviced runs when it
+// runs the AML interpreter (services/deviced/firmware/acpi/osl.c).
 #ifndef ACPI_OSL_SOURCE
+#ifdef TEST_DEVICED
+#define ACPI_OSL_SOURCE "../../services/deviced/firmware/acpi/osl.c"
+#else
 #define ACPI_OSL_SOURCE "../../kernel/acpi/osl.c"
+#endif
 #endif
 #include ACPI_OSL_SOURCE
 #include <assert.h>
@@ -114,7 +120,11 @@ ACPI_STATUS AcpiInstallInterface(ACPI_STRING name)
     return index == g_installFailAt ? AE_NO_MEMORY : AE_OK;
 }
 
+#ifdef TEST_DEVICED
+void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
+#else
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
+#endif
 {
     (void)format;
     if (level == OSSYSLOGLEVEL_WARNING) g_warnings++;

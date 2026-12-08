@@ -31,6 +31,8 @@
 #define PCI_ROOT_LOAD_SOURCE "../../services/deviced/bus/pci/host-windows.c"
 #endif
 #include PCI_ROOT_LOAD_SOURCE
+// PciAcpiQuery asks the AcpiQueryPci fake below, as when the kernel runs AML.
+#include "../../services/deviced/bus/pci/acpi-query.c"
 #include <assert.h>
 #include <stdio.h>
 

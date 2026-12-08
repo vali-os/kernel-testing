@@ -1250,14 +1250,14 @@ static uint32_t g_operationsDelivered;
 static uint32_t g_operationsReleased;
 
 static oserr_t
-OperationStart(void* context, const NetOperation_t* operation, uint32_t* transferredOut)
+OperationStart(void* context, uint64_t now, const NetOperation_t* operation, uint32_t* transferredOut)
 {
     g_operationsStarted++;
     return OS_EINPROGRESS;
 }
 
 static oserr_t
-OperationCancel(void* context, const NetOperation_t* operation, uint32_t* transferredOut)
+OperationCancel(void* context, uint64_t now, const NetOperation_t* operation, uint32_t* transferredOut)
 {
     g_operationsCancelled++;
     *transferredOut = 0;

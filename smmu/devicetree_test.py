@@ -20,7 +20,8 @@ SOURCES = ("testing/smmu/devicetree_test.c", "kernel/arch/aarch64/smmu/discovery
            "kernel/arch/aarch64/smmu/devicetree.c", "kernel/arch/aarch64/smmu/devicetree-unit.c",
            "kernel/arch/aarch64/smmu/devicetree-route.c", "kernel/arch/aarch64/devicetree/gic-interrupt.c",
            "kernel/devicetree/tree.c",
-           "kernel/devicetree/resources.c", "librt/libfdt/parser.c", "librt/libfdt/dma.c")
+           "kernel/devicetree/resources.c", "librt/libfdt/parser.c", "librt/libfdt/dma.c",
+           "kernel/utils/acpi_path.c")
 
 
 def cells(*values):
