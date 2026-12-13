@@ -9,14 +9,24 @@ testing/power_boot.py boots a Pi build, and follows the serial log until the
 program's last line, a fatal line or the timeout. Then it stops QEMU.
 
 QEMU's raspi4b machine has no V3D. The V3D module stops when DevicePrepare
-fails, so no graphics device appears. All four tests of the program then
+fails, so no graphics device appears. All eleven tests of the program then
 fail at their first step, and the expected summary lines are
 
     v3d-clear: FAIL at find-device: no graphics device appeared within 10 s
     v3d-triangle: FAIL at find-device: no graphics device appeared within 10 s
     v3d-reset: FAIL at find-device: no graphics device appeared within 10 s
     v3d-triangle-after-reset: FAIL at find-device: no graphics device appeared within 10 s
-    v3d-test: FAIL (clear, triangle, reset, triangle-after-reset)
+    v3d-view-cache: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-stale-handover: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-stale-gpu-write: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-session-clear: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-session-triangle: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-session-write-while-busy: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-session-many-buffers: FAIL at find-device: no graphics device appeared within 10 s
+    v3d-test: FAIL (clear, triangle, reset, triangle-after-reset, view-cache, stale-handover, stale-gpu-write,
+                    session-clear, session-triangle, session-write-while-busy, session-many-buffers)
+
+The last line is split in two here. In the log it is one line.
 
 The run passes when those lines come in that order, the last one is the
 program's last line, no fatal line comes, and all four cores came online.
@@ -50,12 +60,14 @@ PROGRAM = sdtransfer_image.PROGRAMS['v3dtest']
 
 # The summary line of each test, and the program's last line, without a
 # device.
-TESTS = ('clear', 'triangle', 'reset', 'triangle-after-reset')
+TESTS = ('clear', 'triangle', 'reset', 'triangle-after-reset', 'view-cache', 'stale-handover', 'stale-gpu-write',
+         'session-clear', 'session-triangle', 'session-write-while-busy', 'session-many-buffers')
 EXPECTED_SUMMARIES = [f'v3d-{test}: FAIL at find-device: no graphics device appeared within 10 s' for test in TESTS]
 EXPECTED_VERDICT = 'v3d-test: FAIL (' + ', '.join(TESTS) + ')'
-SUMMARY = re.compile(r'v3d-(?:clear|triangle|reset|triangle-after-reset): (?:PASS|FAIL at [^\n]*)')
+TEST_PREFIXES = '|'.join(re.escape(test) for test in TESTS)
+SUMMARY = re.compile(rf'v3d-(?:{TEST_PREFIXES}): (?:PASS|FAIL at [^\n]*)')
 VERDICT = re.compile(r'v3d-test: (?:PASS|FAIL \([^\n]*\))')
-PROGRAM_LINE = re.compile(r'[^\n]*v3d-(?:test|clear|triangle|reset|triangle-after-reset): [^\n]*')
+PROGRAM_LINE = re.compile(rf'[^\n]*v3d-(?:test|{TEST_PREFIXES}): [^\n]*')
 V3D_MODULE_LINE = re.compile(r'[^\n]*V3D[ :][^\n]*')
 CORE_ONLINE = re.compile(r'CpuCoreStart \d+ is online')
 FATAL_MARKERS = ('DebugPanic(', 'Crashed in module', 'FATAL EXCEPTION OCCURRED', 'Received signal',

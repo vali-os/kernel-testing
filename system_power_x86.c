@@ -14,8 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The x86 power hook for system_power_test.c, with doubles of ACPICA and
- * port I/O. Built only for POWER_HOOK_X86.
+ * The x86 power hook for system_power_test.c, with doubles of the kernel's
+ * S5 values, its sleep and reset register writers (firmware/acpi/sleep.h) and port
+ * I/O. Built only for POWER_HOOK_X86.
  */
 
 #ifndef HOOK_SOURCE
@@ -37,27 +38,41 @@ const size_t   g_testX86PortReadsPerWait = __PORT_READS_PER_WAIT;
 
 int AcpiAvailable(void) { return g_testX86.AcpiAvailable; }
 
-ACPI_STATUS
-AcpiEnterSleepStatePrep(
-    UINT8 sleepState)
+oserr_t
+AcpiSleepValuesGet(
+    uint32_t sleepState,
+    uint8_t* sleepTypeAOut,
+    uint8_t* sleepTypeBOut)
 {
-    TestStep(StepAcpiPrepare);
-    g_testX86.SleepState = sleepState;
-    return g_testX86.PrepareResult;
+    CHECK(sleepState == ACPI_STATE_S5);
+    TestStep(StepSleepValues);
+    if (g_testX86.SleepValuesResult == OS_EOK) {
+        *sleepTypeAOut = 5;
+        *sleepTypeBOut = 5;
+    }
+    return g_testX86.SleepValuesResult;
 }
 
-// Entering a sleep state only returns when it fails.
-ACPI_STATUS
-AcpiEnterSleepState(
-    UINT8 sleepState)
+// The kernel's own S5 register writes.
+oserr_t
+AcpiSleepStateEnter(
+    uint32_t sleepState)
 {
-    TestStep(StepAcpiEnter);
-    CHECK(sleepState == g_testX86.SleepState);
-    return AE_ERROR;
+    TestStep(StepSleepRegisters);
+    g_testX86.SleepState = (uint8_t)sleepState;
+    return g_testX86.SleepRegistersResult;
 }
 
-ACPI_STATUS
-AcpiReset(void)
+// The cache write-back (WBINVD). The hook must not call it on the S5 path,
+// so a call is recorded and the test fails on it.
+void
+__wbinvd(void)
+{
+    TestStep(StepCacheFlush);
+}
+
+oserr_t
+AcpiResetRegisterWrite(void)
 {
     TestStep(StepAcpiReset);
     return g_testX86.ResetResult;

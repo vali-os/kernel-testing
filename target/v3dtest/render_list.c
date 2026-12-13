@@ -41,6 +41,21 @@
  *      tile in it. The generic tile list stores the tile buffer into the
  *      target and clears the tile buffer again for the next tile.
  *
+ * The supertile can be run more than once (supertileRuns of
+ * V3dClearBuildLists). Each run stores the tile buffer into the target and
+ * clears it again, so the target ends with the clear colour whatever the
+ * count. This only makes the job take longer on the GPU, which the
+ * write-while-busy test needs (session.h). Running one tile more than once
+ * in one render list is what Mesa's own list does: its two clear passes run
+ * tile (0, 0) twice before the supertile runs it again, and for a target
+ * with several layers v3dX(emit_rcl) calls emit_render_layer once for each
+ * layer, which emits the Supertile Coordinates packets again. Mesa emits a
+ * tile list base and a supertile configuration in front of each layer
+ * (emit_render_layer), and this list does not. A Compute Module 5 (V3D 7.1)
+ * ran 600 Supertile Coordinates packets in a row with no new configuration
+ * in between on 2026-12-13. Whether V3D 4.2 accepts them is only known after
+ * a board run.
+ *
  * Where it differs from Mesa: the job has no binning list. Mesa always bins,
  * and its generic tile list branches to the tile list the binner wrote for
  * the tile ("Branch to Implicit Tile List"), with two packets in front that
@@ -127,6 +142,12 @@
 // The frame in tiles. The target is one tile, see the top of the file, and
 // one supertile of one tile covers it.
 #define V3D_FRAME_TILES 1U
+
+// Bytes of the packets that end the render list: a Supertile Coordinates
+// packet (the opcode and 2 bytes of fields) for each pass, then the End of
+// Rendering packet (the opcode alone).
+#define V3D_SUPERTILE_PACKET_BYTES     3U
+#define V3D_END_OF_RENDERING_BYTES     1U
 
 /**
  * A list being written into the list buffer image.
@@ -433,12 +454,13 @@ __ConfigurationCommon(
 //   40, 24 bits  Clear Color next 24 bits (0, a 32 bit target has no more)
 static void
 __ClearColorPart1(
-    _In_ struct __ListWriter* writer)
+    _In_ struct __ListWriter* writer,
+    _In_ uint32_t             color)
 {
     uint8_t* fields = __Packet(writer, V3D_OPCODE_TILE_RENDERING_MODE_CFG, 8);
 
     __PutBits(fields, 0, 4, V3D42_CFG_CLEAR_COLORS_PART1);
-    __PutBits(fields, 8, 32, V3D_CLEAR_COLOR);
+    __PutBits(fields, 8, 32, color);
 }
 
 // V3D 4.2, "Tile Rendering Mode Cfg (Color)" (121, sub-id 1), 8 bytes of
@@ -474,7 +496,8 @@ __ConfigurationColor(
 // (v3d_compute_rt_row_row_stride_128_bits in v3d_util.c): 64 * 1 / 2 = 32.
 static void
 __RenderTargetPart1(
-    _In_ struct __ListWriter* writer)
+    _In_ struct __ListWriter* writer,
+    _In_ uint32_t             color)
 {
     uint8_t* fields = __Packet(writer, V3D_OPCODE_TILE_RENDERING_MODE_CFG, 8);
     uint32_t stride = (V3D_CLEAR_WIDTH * 1U) / 2U;
@@ -483,7 +506,7 @@ __RenderTargetPart1(
     __PutBits(fields, 18, 7, stride - 1U);
     __PutBits(fields, 25, 2, V3D_INTERNAL_BPP_32);
     __PutBits(fields, 27, 5, V3D71_TYPE_CLAMP_8);
-    __PutBits(fields, 32, 32, V3D_CLEAR_COLOR);
+    __PutBits(fields, 32, 32, color);
 }
 
 // "Tile Rendering Mode Cfg (ZS Clear Values)" (121), sub-id 2 on V3D 4.2
@@ -532,23 +555,32 @@ __WriteTileList(
  * - The tile list setup comes before the first tile.
  * - The tile buffer must hold the clear colour before the first store, so
  *   the two passes that clear it come before the supertile walk.
+ * @param supertileRuns How often the supertile runs the generic tile list.
+ *                      At least 1.
+ * @return OS_EOK, or OS_EBUFFER when the Supertile Coordinates packets of
+ *         every run would not fit before the limit. Nothing is written past
+ *         the limit then.
  */
-static void
+static oserr_t
 __WriteRenderList(
     _In_ struct __ListWriter* writer,
     _In_ enum V3dClearVersion version,
     _In_ uint32_t             listAddress,
+    _In_ uint32_t             color,
+    _In_ uint32_t             supertileRuns,
     _In_ uint32_t             tileListLength)
 {
     uint32_t tileListStart = listAddress + V3D_CLEAR_TILE_LIST_OFFSET;
+    uint64_t lastBytes;
     uint32_t pass;
+    uint32_t run;
 
     __ConfigurationCommon(writer, version);
     if (version == V3dClearVersion42) {
-        __ClearColorPart1(writer);
+        __ClearColorPart1(writer, color);
         __ConfigurationColor(writer);
     } else {
-        __RenderTargetPart1(writer);
+        __RenderTargetPart1(writer, color);
     }
     __ConfigurationDepthStencil(writer, version);
 
@@ -573,8 +605,20 @@ __WriteRenderList(
     __FlushVcdCache(writer);
 
     __StartOfGenericTileList(writer, tileListStart, tileListStart + tileListLength);
-    __SupertileCoordinates(writer, 0, 0);
+
+    // The image is only as large as the buffer, so the count is checked
+    // before the packets are written, not after.
+    lastBytes = (uint64_t)supertileRuns * V3D_SUPERTILE_PACKET_BYTES + V3D_END_OF_RENDERING_BYTES;
+    if (writer->Offset > writer->Limit || lastBytes > writer->Limit - writer->Offset) {
+        ERROR("v3d-clear: %u runs of the supertile need %llu bytes from byte %u, the render list ends at %u",
+              supertileRuns, (unsigned long long)lastBytes, writer->Offset, writer->Limit);
+        return OS_EBUFFER;
+    }
+    for (run = 0; run < supertileRuns; run++) {
+        __SupertileCoordinates(writer, 0, 0);
+    }
     __EndOfRendering(writer);
+    return OS_EOK;
 }
 
 /**
@@ -598,6 +642,8 @@ V3dClearBuildLists(
     _In_  enum V3dClearVersion  version,
     _In_  uint32_t              listAddress,
     _In_  uint32_t              targetAddress,
+    _In_  uint32_t              color,
+    _In_  uint32_t              supertileRuns,
     _Out_ struct V3dClearLists* listsOut)
 {
     struct __ListWriter tileList = {
@@ -621,6 +667,10 @@ V3dClearBuildLists(
               V3D_TILE_LIST_BASE_ALIGNMENT);
         return OS_EINVALPARAMS;
     }
+    if (supertileRuns == 0) {
+        ERROR("v3d-clear: a render list must run the supertile at least once");
+        return OS_EINVALPARAMS;
+    }
 
     // The tile list is written first, because the render list needs its end.
     memset(listsOut, 0, sizeof(*listsOut));
@@ -631,7 +681,10 @@ V3dClearBuildLists(
     }
     listsOut->TileListLength = tileList.Offset - V3D_CLEAR_TILE_LIST_OFFSET;
 
-    __WriteRenderList(&renderList, version, listAddress, listsOut->TileListLength);
+    status = __WriteRenderList(&renderList, version, listAddress, color, supertileRuns, listsOut->TileListLength);
+    if (status != OS_EOK) {
+        return status;
+    }
     status = __Finish(&renderList, "render list");
     if (status != OS_EOK) {
         return status;

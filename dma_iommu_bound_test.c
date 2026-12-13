@@ -58,6 +58,10 @@ enum __CallbackFault {
     __FaultConnectPublication
 };
 static enum __CallbackFault g_callbackFault;
+
+// A status other than OS_EOK makes the next PrepareMapping of the unit fail
+// with it, before the simulator sees the call, and is then cleared.
+static oserr_t g_prepareMappingStatus;
 static DMAIOMMUBackendOps_t g_simOps;
 static DMAIOMMUUnit_t*      g_faultUnit;
 static bool                g_pauseInstall;
@@ -122,7 +126,14 @@ __FaultDestroySpace(void* context, void* space)
 static oserr_t
 __FaultPrepareMapping(void* space, const DMAIOMMUMappingConfig_t* config, void** mapping)
 {
-    oserr_t status = g_simOps.PrepareMapping(space, config, mapping);
+    oserr_t status = g_prepareMappingStatus;
+
+    if (status != OS_EOK) {
+        g_prepareMappingStatus = OS_EOK;
+        return status;
+    }
+
+    status = g_simOps.PrepareMapping(space, config, mapping);
 
     if (status != OS_EOK) {
         return status;
@@ -1613,6 +1624,7 @@ __TestInstallHealthRace(MSContextSecurity_t* service, MSContextSecurity_t* drive
 #include "dma_connection_test.inc"
 #include "dma_domain_call_test.inc"
 #include "dma_domain_syscall_test.inc"
+#include "dma_domain_doorbell_test.inc"
 #include "dma_region_iommu_test.inc"
 #include "dma_translated_bounce_test.inc"
 
@@ -1984,6 +1996,7 @@ main(void)
     __TestDomainRegistration(&service);
     __TestDomainCalls(&service);
     __TestDomainSystemCalls(&service, &driver);
+    __TestDomainDoorbells(&service);
     __TestClosedManagerDomainLifetime(&service);
     __TestDomainMembership(&service, &driver, &otherDriver);
     __TestSharedDomainAddresses(&service, &driver);

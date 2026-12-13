@@ -23,6 +23,10 @@ oserr_t DeviceInterruptBusAttach(const struct InterruptBusAttachRequest* request
 {
     CHECK(request->Count == 1 && request->ControllerID == 1);
     CHECK(request->Line == 72 || request->Line == 73);
+    // The bus passes the flags of its line to the shared lease code, which
+    // attaches with them. Line 72 is level-high, line 73 rising-edge.
+    CHECK(request->LineFlags == (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED |
+        INTERRUPT_ACPICONFORM_SHAREABLE | (request->Line == 72 ? INTERRUPT_ACPICONFORM_TRIGGERMODE : 0)));
     CHECK(request->Vectors[0].Completion == UUID_INVALID);
     return g_nativeAttachStatus;
 }
@@ -236,6 +240,7 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
     struct DeviceInterruptSourceQuery support = { .Index = 1 };
     struct DeviceInterruptSourceRequest irq = { .Operation = DeviceInterruptSourceReserve,
         .Allocation = 501, .Index = 1 };
+    struct DeviceInterruptSourceRequest other;
     struct DmDmaLease* lease = NULL;
     const struct DmDmaDescription* dma;
     DmDmaDescription_t staticDma;
@@ -297,6 +302,17 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
     g_nativeAttachStatus = g_nativeCloseStatus = OS_EOK;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
         &irq, sizeof(irq)) == OS_EOK);
+    // The shared lease checks run after the prepare checks of the bus. A
+    // second allocation can't take the held source, and the held allocation
+    // can't take a second source.
+    other = irq;
+    other.Allocation = 502;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &other, sizeof(other)) == OS_EBUSY);
+    other = irq;
+    other.Index = 0;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &other, sizeof(other)) == OS_EINVALPARAMS);
     CHECK(DmHandleIoctl(2, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
         &irq, sizeof(irq)) == OS_EPERMISSIONS);
     irq.Operation = DeviceInterruptSourceRelease;
@@ -351,7 +367,7 @@ __NativeUnsupportedInterrupts(
     CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
         &request, sizeof(request)) == OS_ENOTSUPPORTED);
     CHECK(g_nativeLineResolves == resolves + 1);
-    CHECK(l2Device->Interrupts[0].State == PlatformInterruptLeaseFree);
+    CHECK(l2Device->Interrupts[0].State == DmInterruptLeaseFree);
 
     stage = DeviceStop;
     CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,

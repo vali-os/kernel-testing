@@ -186,8 +186,13 @@ set_tests_properties(graphics-mappings PROPERTIES TIMEOUT 20)
 
 # Compile the native adapter unchanged, including actual libos SHM/access wrappers.
 # Host allocations sit below those wrappers at the syscall boundary.
-add_subdirectory(${VALI_ROOT}/modules/graphics/shm ${CMAKE_CURRENT_BINARY_DIR}/shm)
-add_library(graphics-host-shm STATIC shm_host.c shm_host_tokens.c
+# GRAPHICS_SHM_DIR may point to a copy of the adapter's sources, so a
+# mutation check can change the copy and leave the tree alone.
+set(GRAPHICS_SHM_DIR ${VALI_ROOT}/modules/graphics/shm CACHE PATH "Sources of the SHM storage adapter")
+add_subdirectory(${GRAPHICS_SHM_DIR} ${CMAKE_CURRENT_BINARY_DIR}/shm)
+# memory_host.c stands in for the libos memory calls of the board test
+# program's cache tests, and answers memory queries from the SHM model.
+add_library(graphics-host-shm STATIC shm_host.c shm_host_tokens.c memory_host.c
     ${VALI_ROOT}/librt/libos/shm.c
     ${VALI_ROOT}/librt/libos/shm_access.c
     ${VALI_ROOT}/librt/libos/grants.c
@@ -196,6 +201,13 @@ target_compile_options(graphics-host-shm PRIVATE
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int
     -Wall -Wextra -Werror -UNDEBUG)
 target_compile_options(graphics-shm PRIVATE -Wall -Wextra -Werror)
+# Device storage (device_storage.c) includes the DDK's DMA header, which needs
+# the same host settings as the libos sources above. Its DMACreateStorage
+# comes from the host DMA model (dma_host.c) in the programs that create
+# device storage.
+target_include_directories(graphics-shm PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(graphics-shm PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(graphics-shm PRIVATE -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_link_libraries(graphics-host-shm PUBLIC graphics-host-sync)
 
 add_executable(graphics-shm-test shm_test.c)
@@ -355,7 +367,7 @@ target_link_libraries(graphics-v3d-hardware-fixture PUBLIC graphics-v3d-model gr
     graphics-view-client)
 target_compile_options(graphics-v3d-hardware-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 
-foreach(TEST bring_up memory jobs reset dma)
+foreach(TEST bring_up memory jobs reset dma storage session)
     string(REPLACE "_" "-" TEST_NAME ${TEST})
     add_executable(graphics-v3d-hardware-${TEST_NAME}-test v3d_hardware_${TEST}_test.c)
     target_link_libraries(graphics-v3d-hardware-${TEST_NAME}-test PRIVATE graphics-v3d-hardware-fixture)
@@ -443,9 +455,11 @@ target_link_libraries(graphics-v3d-vali-fixture PUBLIC graphics-v3d-vali graphic
 target_compile_options(graphics-v3d-vali-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 # The fixture writes wrong answers into three replies of the service, between
 # the service and the wire. See V3DTestReplyFault in v3d_vali_fixture.h. It
+# can set or clear feature bit 3 in the get_device reply (V3DTestViewsBit). It
 # also copies what the layer sends with submit_cl and the completion it gets
 # back, on the client side. See V3DTestSubmitRecord.
 target_link_options(graphics-v3d-vali-fixture INTERFACE
+    -Wl,--wrap=ctt_graphics_get_device_response
     -Wl,--wrap=ctt_graphics_create_mapping_response
     -Wl,--wrap=ctt_graphics_export_buffer_view_response
     -Wl,--wrap=ctt_graphics_v3d_describe_gpu_response
@@ -546,7 +560,20 @@ add_library(graphics-v3d-reset STATIC ${V3D_TEST_DIR}/reset.c)
 target_compile_options(graphics-v3d-reset PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(graphics-v3d-reset PUBLIC graphics-v3d-clear)
 
-# The board test program's last line from the results of its four tests.
+# The cache tests of the board test program: the view cache test and the two
+# stale data tests. Their memory calls come from memory_host.c.
+add_library(graphics-v3d-cache-tests STATIC ${V3D_TEST_DIR}/view_cache.c ${V3D_TEST_DIR}/stale.c)
+target_compile_options(graphics-v3d-cache-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-v3d-cache-tests PUBLIC graphics-v3d-clear)
+
+# The session job tests of the board test program: the session clear test,
+# the write-while-busy test and the many-buffers test. The session triangle
+# test is the triangle test with another job form.
+add_library(graphics-v3d-session-tests STATIC ${V3D_TEST_DIR}/session.c)
+target_compile_options(graphics-v3d-session-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-v3d-session-tests PUBLIC graphics-v3d-clear)
+
+# The board test program's last line from the results of its eleven tests.
 add_executable(graphics-v3d-test-verdict-test v3d_test_verdict_test.c)
 target_link_libraries(graphics-v3d-test-verdict-test PRIVATE graphics-v3d-test-run)
 target_compile_options(graphics-v3d-test-verdict-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
@@ -581,17 +608,21 @@ add_test(NAME graphics-v3d-clear-list COMMAND graphics-v3d-clear-list-test)
 
 # The board test program against the V3D module on the register model
 # (v3d_program_fixture.h). The fixture changes one describe_gpu reply through
-# a wrapper, to report an unknown GPU, can change the GPU address of one
-# create_mapping reply, and records the replies of the release operations, to
-# check their order. It also records the program's
+# a wrapper, to report an unknown GPU or a driver without session jobs, can
+# lower the buffer limit that get_resource_limits answers, can change the GPU
+# address of one create_mapping reply, and records the replies of the release
+# operations, to check their order. It also records the program's
 # create_buffer, submit_cl, wait_completion and export_buffer_view requests,
-# and the device uses the hardware library begins and ends, to check that a
-# job names its buffers with the right modes and that their uses cover it.
+# the lines the program logs, and the device uses the hardware library begins
+# and ends, to check that a job names its buffers with the right modes and
+# that their uses cover it. It can clear feature bit 3 in the get_device
+# reply, and counts the CPU access calls the program makes on its views.
 add_library(graphics-v3d-program-fixture STATIC v3d_program_fixture.c)
 target_link_libraries(graphics-v3d-program-fixture PUBLIC graphics-v3d-test-run graphics-v3d-module-fixture)
 target_compile_options(graphics-v3d-program-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_options(graphics-v3d-program-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_v3d_describe_gpu_response
+    -Wl,--wrap=ctt_graphics_get_resource_limits_response
     -Wl,--wrap=ctt_graphics_release_completion_response
     -Wl,--wrap=ctt_graphics_release_mapping_response
     -Wl,--wrap=ctt_graphics_release_buffer_response
@@ -602,9 +633,32 @@ target_link_options(graphics-v3d-program-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_create_mapping_response
     -Wl,--wrap=ctt_graphics_v3d_submit_cl
     -Wl,--wrap=ctt_graphics_wait_completion_result
+    -Wl,--wrap=ctt_graphics_wait_completion
+    -Wl,--wrap=OSSysLogWrite
     -Wl,--wrap=ctt_graphics_export_buffer_view
     -Wl,--wrap=DMABeginUse
-    -Wl,--wrap=DMAEndUse)
+    -Wl,--wrap=DMAEndUse
+    -Wl,--wrap=ctt_graphics_get_device_response
+    -Wl,--wrap=SHMAccessOpen
+    -Wl,--wrap=SHMAccessBeginCpu
+    -Wl,--wrap=SHMAccessEndCpu
+    -Wl,--wrap=SHMAccessClose)
+
+# The cache tests of the board test program against the V3D module on the
+# register model, with the same fixture.
+add_executable(graphics-v3d-cache-test v3d_cache_test.c)
+target_link_libraries(graphics-v3d-cache-test PRIVATE graphics-v3d-cache-tests graphics-v3d-program-fixture)
+target_compile_options(graphics-v3d-cache-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-cache COMMAND graphics-v3d-cache-test)
+set_tests_properties(graphics-v3d-cache PROPERTIES TIMEOUT 60)
+
+# The session job tests of the board test program against the V3D module on
+# the register model, with the same fixture.
+add_executable(graphics-v3d-session-test v3d_session_test.c)
+target_link_libraries(graphics-v3d-session-test PRIVATE graphics-v3d-session-tests graphics-v3d-program-fixture)
+target_compile_options(graphics-v3d-session-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-v3d-session COMMAND graphics-v3d-session-test)
+set_tests_properties(graphics-v3d-session PROPERTIES TIMEOUT 60)
 
 add_executable(graphics-v3d-clear-test v3d_clear_test.c)
 target_link_libraries(graphics-v3d-clear-test PRIVATE graphics-v3d-clear graphics-v3d-program-fixture)

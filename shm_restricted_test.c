@@ -16,7 +16,15 @@ oserr_t MemorySpaceCopyToUser(void*, const void*, size_t);
 #endif
 #include MEMORY_SPACE_MAP_SOURCE
 #include "../kernel/memory/space/mapping.c"
-#include "../kernel/memory/space/allocations.c"
+// Context lookups by MSCloneSourceRelease are recorded, so a test can check
+// that a dying context never tries to acquire itself.
+oserr_t __TrackedAcquireGlobalHandle(uuid_t, HandleType_t, void**);
+#define AcquireGlobalHandle __TrackedAcquireGlobalHandle
+#ifndef MEMORY_SPACE_ALLOCATIONS_SOURCE
+#define MEMORY_SPACE_ALLOCATIONS_SOURCE "../kernel/memory/space/allocations.c"
+#endif
+#include MEMORY_SPACE_ALLOCATIONS_SOURCE
+#undef AcquireGlobalHandle
 #ifndef MEMORY_SPACE_UNMAP_SOURCE
 #define MEMORY_SPACE_UNMAP_SOURCE "../kernel/memory/space/unmap.c"
 #endif
@@ -25,7 +33,10 @@ oserr_t MemorySpaceCopyToUser(void*, const void*, size_t);
 #include "../kernel/memory/space/utils.c"
 #undef GetCurrentMemorySpace
 #define MemorySpaceGetSecurityContext __ProductionSecurityContext
-#include "../kernel/memory/space/context.c"
+#ifndef MEMORY_SPACE_CONTEXT_SOURCE
+#define MEMORY_SPACE_CONTEXT_SOURCE "../kernel/memory/space/context.c"
+#endif
+#include MEMORY_SPACE_CONTEXT_SOURCE
 #undef MemorySpaceGetSecurityContext
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #include "../kernel/memory/shm/shm.c"
@@ -724,6 +735,205 @@ __TestUnalignedClone(void)
     assert(MemorySpaceUnmap(&g_space, source, 2 * PAGE_SIZE) == OS_EOK);
 }
 
+// Context IDs that MSCloneSourceRelease tried to acquire, in order.
+static uuid_t g_contextAcquires[16];
+static int    g_contextAcquireCount;
+
+oserr_t
+__TrackedAcquireGlobalHandle(
+    _In_  uuid_t       handleId,
+    _In_  HandleType_t handleType,
+    _Out_ void**       resourceOut)
+{
+    if (handleType == HandleTypeMSContext) {
+        assert(g_contextAcquireCount < 16);
+        g_contextAcquires[g_contextAcquireCount++] = handleId;
+    }
+    return AcquireGlobalHandle(handleId, handleType, resourceOut);
+}
+
+// A context with its own memory space, as a process has.
+static void
+__CreateCloneContext(
+    _Out_ MemorySpace_t* space)
+{
+    struct MSContext* context = kmalloc(sizeof(*context));
+
+    assert(context != NULL);
+    memset(context, 0, sizeof(*context));
+    list_construct(&context->Allocations);
+    context->Security.HandleTable = CreateHandleGrantsTable();
+    assert(context->Security.HandleTable != NULL);
+    context->Security.GlobalHandleID = CreateGlobalHandle(HandleTypeMSContext, __MSContextDelete, context);
+    assert(context->Security.GlobalHandleID != UUID_INVALID);
+    *space = (MemorySpace_t) {
+        .Flags = MEMORY_SPACE_APPLICATION,
+        .GroupGlobalHandleID = context->Security.GlobalHandleID
+    };
+}
+
+// Drops the last reference of the context and runs its destructor.
+static void
+__DestroyCloneContext(
+    _In_ MemorySpace_t* space)
+{
+    assert(ReleaseGlobalHandle(space->GroupGlobalHandleID) == OS_EOK);
+    __DrainJanitor();
+    assert(LookupGlobalHandle(space->GroupGlobalHandleID, HandleTypeMSContext) == NULL);
+}
+
+// Maps two committed, persistent pages as a tracked process allocation.
+static vaddr_t
+__MapCloneSource(
+    _In_ MemorySpace_t* space,
+    _In_ paddr_t        physical)
+{
+    paddr_t pages[2] = { physical, physical + PAGE_SIZE };
+    vaddr_t address;
+
+    assert(MemorySpaceMap(
+        space,
+        &(struct MemorySpaceMapOptions) {
+            .Pages = pages,
+            .Length = 2 * PAGE_SIZE,
+            .Flags = MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_PERSISTENT,
+            .PlacementFlags = MAPPING_PHYSICAL_FIXED | MAPPING_VIRTUAL_PROCESS
+        },
+        &address
+    ) == OS_EOK);
+    return address;
+}
+
+static int
+__SourceReferences(
+    _In_ MemorySpace_t* space,
+    _In_ vaddr_t        address)
+{
+    struct MSAllocation* allocation = MSAllocationLookup(__MSContextGet(space), address);
+
+    assert(allocation != NULL);
+    return allocation->References;
+}
+
+static vaddr_t
+__Clone(
+    _In_ MemorySpace_t* source,
+    _In_ MemorySpace_t* destination,
+    _In_ vaddr_t        address,
+    _In_ size_t         length)
+{
+    vaddr_t clone = 0;
+
+    assert(MemorySpaceCloneMapping(
+        source, destination, address, &clone, length,
+        MAPPING_COMMIT | MAPPING_USERSPACE,
+        MAPPING_VIRTUAL_PROCESS
+    ) == OS_EOK);
+    return clone;
+}
+
+// A clone holds one reference on its source allocation. It gives it back once:
+// when the clone is freed completely, when the clone fails, or when the
+// clone's context is destroyed. A source context that is gone is never
+// touched again.
+static void
+__TestCloneLifetime(void)
+{
+    MemorySpace_t first;
+    MemorySpace_t second;
+    vaddr_t       source;
+    vaddr_t       clone;
+    vaddr_t       kept;
+    paddr_t       physical;
+    unsigned int  flags;
+    size_t        before = g_liveAllocations;
+
+    __CreateCloneContext(&first);
+    __CreateCloneContext(&second);
+
+    // Same context: the clone's complete free gives the reference back, and
+    // then the source can be unmapped.
+    source = __MapCloneSource(&first, 0x600000);
+    clone = __Clone(&first, &first, source, 2 * PAGE_SIZE);
+    assert(__SourceReferences(&first, source) == 2);
+    assert(MemorySpaceUnmap(&first, source, 2 * PAGE_SIZE) == OS_ELINKS);
+    assert(MemorySpaceUnmap(&first, clone, 2 * PAGE_SIZE) == OS_EOK);
+    assert(__SourceReferences(&first, source) == 1);
+
+    // A partial free of the clone keeps the reference. The complete free
+    // drops it.
+    clone = __Clone(&first, &first, source, 2 * PAGE_SIZE);
+    assert(MemorySpaceUnmap(&first, clone, PAGE_SIZE) == OS_EINCOMPLETE);
+    assert(__SourceReferences(&first, source) == 2);
+    assert(MemorySpaceUnmap(&first, clone + PAGE_SIZE, PAGE_SIZE) == OS_EOK);
+    assert(__SourceReferences(&first, source) == 1);
+
+    // Every failure of a clone leaves the source with the references it had.
+    // A second clone stays mapped through the failures, so a reference that
+    // is given back twice shows as a missing one.
+    kept = __Clone(&first, &first, source, 2 * PAGE_SIZE);
+    assert(__SourceReferences(&first, source) == 2);
+
+    // An uncommitted source page: refused before anything is allocated.
+    physical = __Page(source + PAGE_SIZE)->Physical;
+    __Page(source + PAGE_SIZE)->Physical = 0;
+    clone = 0;
+    assert(MemorySpaceCloneMapping(&first, &first, source, &clone, 2 * PAGE_SIZE,
+                                   MAPPING_COMMIT | MAPPING_USERSPACE, MAPPING_VIRTUAL_PROCESS) == OS_ENOTSUPPORTED);
+    __Page(source + PAGE_SIZE)->Physical = physical;
+    assert(__SourceReferences(&first, source) == 2);
+
+    // Source pages with two memory types.
+    flags = __Page(source + PAGE_SIZE)->Flags;
+    __Page(source + PAGE_SIZE)->Flags |= MAPPING_NOCACHE;
+    assert(MemorySpaceCloneMapping(&first, &first, source, &clone, 2 * PAGE_SIZE,
+                                   MAPPING_COMMIT | MAPPING_USERSPACE, MAPPING_VIRTUAL_PROCESS) == OS_ENOTSUPPORTED);
+    __Page(source + PAGE_SIZE)->Flags = flags;
+    assert(__SourceReferences(&first, source) == 2);
+
+    // No virtual memory for the clone.
+    assert(MemorySpaceCloneMapping(&first, &first, source, &clone, 2 * PAGE_SIZE,
+                                   MAPPING_COMMIT | MAPPING_PERSISTENT, MAPPING_VIRTUAL_GLOBAL) == OS_EOOM);
+    assert(__SourceReferences(&first, source) == 2);
+
+    // The pages cannot be mapped after the clone's allocation recorded the
+    // source. The reference comes back with the freed record, once.
+    g_failMap = true;
+    assert(MemorySpaceCloneMapping(&first, &first, source, &clone, 2 * PAGE_SIZE,
+                                   MAPPING_COMMIT | MAPPING_USERSPACE, MAPPING_VIRTUAL_PROCESS) == OS_EOOM);
+    g_failMap = false;
+    assert(__SourceReferences(&first, source) == 2);
+    assert(MemorySpaceUnmap(&first, kept, 2 * PAGE_SIZE) == OS_EOK);
+    assert(__SourceReferences(&first, source) == 1);
+
+    // Cross context, the clone's context goes first: its destruction gives
+    // the reference back, and the source can be unmapped.
+    clone = __Clone(&first, &second, source, 2 * PAGE_SIZE);
+    assert(__SourceReferences(&first, source) == 2);
+    __DestroyCloneContext(&second);
+    assert(__SourceReferences(&first, source) == 1);
+    assert(MemorySpaceUnmap(&first, source, 2 * PAGE_SIZE) == OS_EOK);
+
+    // Cross context, the source's context goes first: the clone is unmapped
+    // later without touching the freed context or allocation.
+    __CreateCloneContext(&second);
+    source = __MapCloneSource(&first, 0x610000);
+    clone = __Clone(&first, &second, source, 2 * PAGE_SIZE);
+    __DestroyCloneContext(&first);
+    g_contextAcquireCount = 0;
+    assert(MemorySpaceUnmap(&second, clone, 2 * PAGE_SIZE) == OS_EOK);
+    assert(g_contextAcquireCount == 1 && g_contextAcquires[0] == first.GroupGlobalHandleID);
+
+    // A context destroyed with a clone of its own allocation needs no release
+    // and never tries to acquire itself.
+    source = __MapCloneSource(&second, 0x620000);
+    (void)__Clone(&second, &second, source, 2 * PAGE_SIZE);
+    g_contextAcquireCount = 0;
+    __DestroyCloneContext(&second);
+    assert(g_contextAcquireCount == 0);
+    assert(g_liveAllocations == before);
+}
+
 static void
 __TestRestricted(
     _In_ bool exitWithMapping)
@@ -770,6 +980,7 @@ __TestRestricted(
     g_currentContext = &context->Security;
     receiver.HandleTable = CreateHandleGrantsTable();
     __TestUnalignedClone();
+    __TestCloneLifetime();
 
     backing = kmalloc(sizeof(*backing) + 4 * sizeof(paddr_t));
     memset(backing, 0, sizeof(*backing) + 4 * sizeof(paddr_t));

@@ -63,10 +63,18 @@ __NowMs(void)
 #define REQUEST_WAIT_SOURCE "../../librt/libddk/ipc/request-wait.c"
 #endif
 #include REQUEST_WAIT_SOURCE
+// shutdown.c prepares a power-off through the namespace code in builds with
+// ACPI. Only shutdown.c is built that way here: the guard of
+// firmware/acpi/namespace.h is taken, so the ACPICA headers stay out, and the
+// double below stands in for the AML thread.
+#define __FIRMWARE_ACPI_NAMESPACE_H__
+oserr_t AcpiNamespacePowerOffPrepare(void);
+#define __OSCONFIG_ACPI_SUPPORT
 #ifndef SHUTDOWN_SOURCE
 #define SHUTDOWN_SOURCE "../../services/deviced/core/shutdown.c"
 #endif
 #include SHUTDOWN_SOURCE
+#undef __OSCONFIG_ACPI_SUPPORT
 #undef timespec_get
 
 static oserr_t g_shutdownReply = OS_EUNKNOWN;
@@ -151,6 +159,12 @@ static struct __TestDriver g_testDrivers[8];
 static unsigned int        g_testDriverCount;
 static uuid_t              g_stopOrder[16];
 static unsigned int        g_stopCount;
+
+// The power-off preparation: how often it ran, how many drivers had stopped
+// when it ran, and what it answers.
+static unsigned int        g_prepareCount;
+static unsigned int        g_prepareStops;
+static oserr_t             g_prepareResult;
 static struct __TestDriver* g_current;
 static unsigned int        g_abandoned;
 static void              (*g_stopHook)(void);
@@ -257,6 +271,9 @@ __ResetFixture(void)
     g_controllerCount = 0;
     g_testDriverCount = 0;
     g_stopCount = 0;
+    g_prepareCount = 0;
+    g_prepareStops = 0;
+    g_prepareResult = OS_EOK;
     g_current = NULL;
     g_abandoned = 0;
     g_stopHook = NULL;
@@ -400,7 +417,7 @@ __TestOrder(void)
     __Controller(firmware);
     __Controller(gpio);
 
-    CHECK(DmShutdown(&g_powerCaller) == OS_EOK);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EOK);
     {
         const struct __TestDriver* expected[] = { input, storage, sd, gpio, host, firmware };
         __CheckOrder(expected, 6);
@@ -429,7 +446,7 @@ __TestOrderThroughDeviceWithoutDriver(void)
     bridge = __Device(upperDevice, NULL);
     (void)__Device(bridge, lower);
 
-    CHECK(DmShutdown(&g_powerCaller) == OS_EOK);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EOK);
     {
         const struct __TestDriver* expected[] = { lower, upper };
         __CheckOrder(expected, 2);
@@ -517,7 +534,7 @@ __TestTimeLimits(void)
     drivers[5]->DelayMs = 25000;
     startMs = __NowMs();
 
-    CHECK(DmShutdown(&g_powerCaller) == OS_ETIMEOUT);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_ETIMEOUT);
     {
         const struct __TestDriver* expected[] = { drivers[5], drivers[4], drivers[3], drivers[2], drivers[1] };
         __CheckOrder(expected, 5);
@@ -562,7 +579,7 @@ __TestErrors(void)
     broken->Answer = __TestAnswerUndecodable;
     lost->Answer = __TestAnswerTransportFails;
 
-    CHECK(DmShutdown(&g_powerCaller) == OS_EDEVFAULT);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EDEVFAULT);
     {
         const struct __TestDriver* expected[] = { failing, unreachable, broken, lost, fine };
         __CheckOrder(expected, 5);
@@ -582,7 +599,7 @@ __TestErrors(void)
 static void
 __RequestDuringShutdown(void)
 {
-    CHECK(DmShutdown(&g_powerCaller) == OS_EBUSY);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EBUSY);
 }
 
 // A caller without POWER_CONTROL is refused and changes nothing. A request
@@ -599,27 +616,27 @@ __TestState(void)
     first = __StartedDriver("first", 841);
     second = __StartedDriver("second", 842);
 
-    CHECK(DmShutdown(&g_otherCaller) == OS_EPERMISSIONS);
-    CHECK(DmShutdown(NULL) == OS_EPERMISSIONS);
+    CHECK(DmShutdown(&g_otherCaller, OSSYSTEMPOWER_REBOOT) == OS_EPERMISSIONS);
+    CHECK(DmShutdown(NULL, OSSYSTEMPOWER_REBOOT) == OS_EPERMISSIONS);
     CHECK(g_stopCount == 0 && g_shutdownState == DmShutdownNone);
     CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, "DmShutdown: refused a caller without the power-control capability"));
 
     // The request handler answers with the result of the shutdown.
     message.security = g_otherCaller;
-    sys_device_shutdown_invocation(&message);
+    sys_device_shutdown_invocation(&message, OSSYSTEMPOWER_REBOOT);
     CHECK(g_shutdownReplies == 1 && g_shutdownReply == OS_EPERMISSIONS);
 
     g_stopHook = __RequestDuringShutdown;
     message.security = g_powerCaller;
-    sys_device_shutdown_invocation(&message);
+    sys_device_shutdown_invocation(&message, OSSYSTEMPOWER_REBOOT);
     CHECK(g_shutdownReplies == 2 && g_shutdownReply == OS_EOK);
     {
         const struct __TestDriver* expected[] = { second, first };
         __CheckOrder(expected, 2);
     }
 
-    CHECK(DmShutdown(&g_powerCaller) == OS_EOK);
-    sys_device_shutdown_invocation(&message);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EOK);
+    sys_device_shutdown_invocation(&message, OSSYSTEMPOWER_REBOOT);
     CHECK(g_shutdownReplies == 3 && g_shutdownReply == OS_EOK);
     CHECK(g_stopCount == 2);
     __ClearFixture();
@@ -638,7 +655,7 @@ __TestNoStartAfterShutdown(void)
     unsigned int              warnings = 0;
 
     __ResetFixture();
-    CHECK(DmShutdown(&g_powerCaller) == OS_EOK);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EOK);
     CHECK(g_shutdownState == DmShutdownDone);
 
     __RegisterMatchingBus(&group, 0x5678, &deviceId);
@@ -664,6 +681,62 @@ __TestNoStartAfterShutdown(void)
     puts("Shutdown: no driver starts once the shutdown has begun passed");
 }
 
+oserr_t
+AcpiNamespacePowerOffPrepare(void)
+{
+    // The drivers are asked under the shutdown state, and the preparation
+    // runs after the last one, before the state is done.
+    CHECK(g_shutdownState == DmShutdownRunning);
+    g_prepareCount++;
+    g_prepareStops = g_stopCount;
+    return g_prepareResult;
+}
+
+// The kind of the shutdown: an unknown kind is refused before anything
+// happens, a power-off prepares the firmware once after every driver, and a
+// reboot prepares nothing.
+static void
+__TestPowerKind(void)
+{
+    struct gracht_message message = { 0 };
+
+    __ResetFixture();
+    (void)__StartedDriver("first", 851);
+    (void)__StartedDriver("second", 852);
+
+    CHECK(DmShutdown(&g_powerCaller, 0) == OS_EINVALPARAMS);
+    CHECK(DmShutdown(&g_powerCaller, 3) == OS_EINVALPARAMS);
+    CHECK(DmShutdown(&g_otherCaller, 3) == OS_EPERMISSIONS);
+    CHECK(g_stopCount == 0 && g_prepareCount == 0 && g_shutdownState == DmShutdownNone);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_WARNING, "DmShutdown: refused a shutdown of unknown kind 3"));
+
+    message.security = g_powerCaller;
+    sys_device_shutdown_invocation(&message, OSSYSTEMPOWER_OFF);
+    CHECK(g_shutdownReply == OS_EOK);
+    CHECK(g_stopCount == 2 && g_prepareCount == 1 && g_prepareStops == 2);
+
+    // A request after the shutdown does nothing, whatever its kind.
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_OFF) == OS_EOK);
+    CHECK(g_stopCount == 2 && g_prepareCount == 1);
+    __ClearFixture();
+
+    __ResetFixture();
+    (void)__StartedDriver("first", 853);
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_REBOOT) == OS_EOK);
+    CHECK(g_stopCount == 1 && g_prepareCount == 0);
+    __ClearFixture();
+
+    // A failed preparation is the answer when every driver stopped.
+    __ResetFixture();
+    (void)__StartedDriver("first", 854);
+    g_prepareResult = OS_EUNKNOWN;
+    CHECK(DmShutdown(&g_powerCaller, OSSYSTEMPOWER_OFF) == OS_EUNKNOWN);
+    CHECK(g_prepareCount == 1 && g_shutdownState == DmShutdownDone);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_ERROR, "DmShutdown: preparing the ACPI power-off failed: "));
+    __ClearFixture();
+    puts("Shutdown kind: unknown kind refused, power-off prepared after the drivers, reboot not passed");
+}
+
 int
 main(void)
 {
@@ -673,6 +746,7 @@ main(void)
     __TestTimeLimits();
     __TestErrors();
     __TestState();
+    __TestPowerKind();
     __TestNoStartAfterShutdown();
     return 0;
 }

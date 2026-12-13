@@ -22,10 +22,9 @@ static union {
 #define SPCR_REVISION2_LENGTH 80
 _Static_assert(offsetof(ACPI_TABLE_SPCR, PreciseBaudrate) == SPCR_REVISION2_LENGTH, "revision 2 SPCR length");
 static unsigned int g_queries;
-static unsigned int g_releases;
 static unsigned int g_serialCalls;
 static unsigned int g_flushes;
-static ACPI_STATUS g_tableStatus;
+static oserr_t g_tableStatus;
 static oserr_t g_serialStatus;
 
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
@@ -36,21 +35,20 @@ oserr_t SerialPortInitialize(void)
     // Each UART kind maps at least the registers its backend uses.
     assert(g_arm64Platform.UartLength == (g_arm64Platform.UartKind == Arm64UartGeni ?
         ARM64_GENI_REGION_MINIMUM : ARM64_UART_REGION_MINIMUM));
-    assert(g_releases == 1); // No dangling table reference during device setup.
+    assert(g_queries == 1); // The table was read before the device setup.
     g_serialCalls++;
     return g_serialStatus;
 }
-ACPI_STATUS AcpiGetTable(char* signature, UINT32 instance, ACPI_TABLE_HEADER** output)
+// The kernel's table reader keeps tables mapped for good, so nothing is
+// released.
+oserr_t AcpiTableFind(const char* signature, uint32_t instance, const ACPI_TABLE_HEADER** output)
 {
-    assert(!memcmp(signature, "SPCR", 4) && instance == 1);
+    assert(!memcmp(signature, "SPCR", 4) && instance == 0);
     g_queries++;
-    *output = &g_fixture.Table.Header;
+    if (g_tableStatus == OS_EOK) {
+        *output = &g_fixture.Table.Header;
+    }
     return g_tableStatus;
-}
-void AcpiPutTable(ACPI_TABLE_HEADER* header)
-{
-    assert(header == &g_fixture.Table.Header);
-    g_releases++;
 }
 static void __Checksum(void)
 {
@@ -66,8 +64,8 @@ static void __Reset(void)
 {
     memset(&g_fixture, 0, sizeof(g_fixture));
     memset(&g_arm64Platform, 0, sizeof(g_arm64Platform));
-    g_queries = g_releases = g_serialCalls = g_flushes = 0;
-    g_tableStatus = AE_OK;
+    g_queries = g_serialCalls = g_flushes = 0;
+    g_tableStatus = OS_EOK;
     g_serialStatus = OS_EOK;
     memcpy(g_fixture.Table.Header.Signature, "SPCR", 4);
     g_fixture.Table.Header.Length = SPCR_REVISION2_LENGTH;
@@ -83,14 +81,14 @@ static void __Reset(void)
 static void __Rejected(void)
 {
     Arm64AcpiInitializeConsole();
-    assert(g_queries == 1 && g_releases == 1);
+    assert(g_queries == 1);
     assert(!g_serialCalls && !g_flushes && !g_arm64Platform.Uart);
 }
 int main(void)
 {
     __Reset();
     Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_flushes == 1 && g_releases == 1);
+    assert(g_serialCalls == 1 && g_flushes == 1 && g_queries == 1);
     __Reset();
     g_fixture.Table.Header.Revision = 4;
     g_fixture.Table.Header.Length = sizeof(g_fixture);
@@ -99,8 +97,8 @@ int main(void)
     __Checksum();
     Arm64AcpiInitializeConsole();
     assert(g_serialCalls == 1 && g_flushes == 1);
-    __Reset(); g_tableStatus = AE_NOT_FOUND;
-    Arm64AcpiInitializeConsole(); assert(!g_releases && !g_serialCalls);
+    __Reset(); g_tableStatus = OS_ENOENT;
+    Arm64AcpiInitializeConsole(); assert(g_queries == 1 && !g_serialCalls);
     __Reset(); g_fixture.Table.Header.Length = sizeof(ACPI_TABLE_HEADER); __Rejected();
     __Reset(); g_fixture.Table.Header.Length = SPCR_REVISION2_LENGTH - 1; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.Header.Revision = 1; __Checksum(); __Rejected();

@@ -48,8 +48,11 @@ static oserr_t NoSubmit(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterTxP
 static oserr_t NoCancel(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterTxPacket_t* k) { return OS_ENOENT; }
 static void    TxDone(void* c, uint64_t k, oserr_t s) { }
 
+// Creates a core with room for maxRoutes routes. Each interface holds one,
+// its limited broadcast route.
 static NetCore_t*
-NewCore(void)
+NewCoreWithRoutes(
+    uint32_t maxRoutes)
 {
     NetCoreConfig_t config;
     NetCore_t*      core;
@@ -68,7 +71,7 @@ NewCore(void)
         .RxRelease = NoRelease, .TxAcquire = NoAcquire, .TxSubmit = NoSubmit, .TxCancel = NoCancel
     };
     config.MaxInterfaces = MAX_PORTS;
-    config.MaxRoutes = 2;
+    config.MaxRoutes = maxRoutes;
     config.MaxAddresses = 4;
     config.Output = (NetOutputConfig_t) {
         .MaxRequests = 4, .MaxBytes = 4096, .MaxReselections = 2, .WaitNanoseconds = 1000000, .RetryNanoseconds = 1000
@@ -82,6 +85,13 @@ NewCore(void)
     config.LinkFrameResult = TxDone;
     CHECK_OK(NetCoreCreate(&config, &core));
     return core;
+}
+
+// Creates a core with a route for every interface it can have.
+static NetCore_t*
+NewCore(void)
+{
+    return NewCoreWithRoutes(MAX_PORTS);
 }
 
 static void
@@ -115,6 +125,25 @@ HasInterface(
 {
     NetInterfaceRef_t ref;
     return NetInterfaceTableFind(NetCoreGetInterfaces(core), device, 0, &ref) == OS_EOK;
+}
+
+// Tells if the interface of a device has the limited broadcast route.
+static bool
+HasBroadcastRoute(
+    NetCore_t* core,
+    uuid_t      device)
+{
+    NetAddress_t      everyone = { .Family = NET_FAMILY_IPV4, .Bytes = { 255, 255, 255, 255 } };
+    NetInterfaceRef_t ref;
+    NetRouteResult_t  result;
+
+    if (NetInterfaceTableFind(NetCoreGetInterfaces(core), device, 0, &ref) != OS_EOK) {
+        return false;
+    }
+    if (NetRouteTableLookup(NetCoreGetRoutes(core), &everyone, &result) != OS_EOK) {
+        return false;
+    }
+    return !result.HasNextHop && result.Interface.Slot == ref.Slot && result.Interface.Generation == ref.Generation;
 }
 
 static bool
@@ -279,6 +308,48 @@ TestReplacedInstancesUseOneEntry(void)
         CHECK(IsAttached(core, device, device));
     }
     CHECK(Refused(core) == 0);
+    CheckIdle(core);
+}
+
+// A new interface gets the route 255.255.255.255/32 without a next hop, and
+// the route goes away with the interface.
+static void
+TestInterfaceHasBroadcastRoute(void)
+{
+    NetCore_t*       core = NewCore();
+    NetAddress_t     everyone = { .Family = NET_FAMILY_IPV4, .Bytes = { 255, 255, 255, 255 } };
+    NetRouteResult_t result;
+
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK(HasBroadcastRoute(core, 1));
+    Report(core, 1, 1, NET_ADAPTER_CLOSED);
+    CHECK_OK(Remove(core, 1));
+    CHECK(!HasInterface(core, 1));
+    CHECK_STATUS(OS_ENOENT, NetRouteTableLookup(NetCoreGetRoutes(core), &everyone, &result));
+    CheckIdle(core);
+}
+
+// An interface whose broadcast route cannot be added is removed again, so no
+// interface is left without it. The next event of the device tries again.
+static void
+TestInterfaceWithoutRoomForBroadcastRoute(void)
+{
+    NetCore_t* core = NewCoreWithRoutes(1);
+
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK(HasBroadcastRoute(core, 1));
+
+    // The table is full, so device 2 gets no interface.
+    Report(core, 2, 2, NET_ADAPTER_RUNNING);
+    CHECK(!HasInterface(core, 2));
+
+    // Removing device 1 frees its route, and the next report of device 2
+    // adds the interface with its route.
+    Report(core, 1, 1, NET_ADAPTER_CLOSED);
+    CHECK_OK(Remove(core, 1));
+    Report(core, 2, 2, NET_ADAPTER_STOPPED);
+    Report(core, 2, 2, NET_ADAPTER_RUNNING);
+    CHECK(HasBroadcastRoute(core, 2) && IsAttached(core, 2, 2));
     CheckIdle(core);
 }
 
@@ -488,6 +559,8 @@ main(void)
     TestRemoveCommandHandsBindingBack();
     TestBindingWithoutInterfaceIsHandedBack();
     TestReplacedInstancesUseOneEntry();
+    TestInterfaceHasBroadcastRoute();
+    TestInterfaceWithoutRoomForBroadcastRoute();
     TestModulesSeeInterfaceEvents();
     TestModulesSeeLinkEvents();
     TestModulesSeePassEnd();

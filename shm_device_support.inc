@@ -512,6 +512,38 @@ SHMCreateDeviceBuffer(size_t size, size_t alignment, size_t boundary, SHMHandle_
     return __CreateDeviceBuffer(size, alignment, boundary, handle);
 }
 
+// What the last SHMCreateStorage call asked for. The real creation, with its
+// cache work, is tested in uncached_allocation_test.c.
+static int                    g_storageCalls;
+static enum SHMCpuCachePolicy g_storagePolicy;
+
+// Ordinary storage from g_createPages, with the requested CPU cache policy.
+oserr_t
+SHMCreateStorage(
+    _In_  size_t                 size,
+    _In_  enum SHMCpuCachePolicy cpuCache,
+    _Out_ SHMHandle_t*           handle)
+{
+    int pageCount = (int)(size / 0x1000);
+
+    g_storageCalls++;
+    g_storagePolicy = cpuCache;
+    assert(size % 0x1000 == 0 && pageCount <= 4);
+    if (g_createStatus != OS_EOK) {
+        return g_createStatus;
+    }
+
+    __CreateBuffer(g_createPages, pageCount, 0, size, SHM_COMMIT | SHM_CLEAN);
+    g_buffer->CpuCache = cpuCache;
+    *handle = (SHMHandle_t){
+        .ID = g_buffer->ID,
+        .Capacity = size,
+        .Buffer = g_sourceMemory,
+        .Length = size
+    };
+    return OS_EOK;
+}
+
 oserr_t
 SHMDetach(
     _In_ SHMHandle_t* handle)

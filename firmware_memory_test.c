@@ -314,8 +314,12 @@ __TestClassifier(void)
 #endif
 
 // Calls FirmwareMemoryMap for one range and checks a successful mapping.
+// memoryClass is the class the classifier gives the range. A mapping of
+// device registers logs one debug line. A mapping of firmware RAM logs with
+// TRACE, which this build compiles out, so it logs no debug line.
 static void
-__CheckMapped(uint64_t physical, size_t length, uint32_t kind, unsigned int cacheFlags, size_t mappedLength)
+__CheckMapped(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClass, uint32_t kind,
+              unsigned int cacheFlags, size_t mappedLength)
 {
     OSFirmwareMemoryRequest_t request = { physical, length };
     OSFirmwareMemoryMapping_t mapping = { 0 };
@@ -325,7 +329,7 @@ __CheckMapped(uint64_t physical, size_t length, uint32_t kind, unsigned int cach
 
     assert(ScFirmwareMemoryMap(&request, &mapping) == OS_EOK);
     assert(g_maps == maps + 1 && g_callWarnings == warnings);
-    assert(g_debugLines == debugLines + 1);
+    assert(g_debugLines == debugLines + (memoryClass == FirmwareMemoryClassDevice ? 1 : 0));
     assert(g_options.PhysicalStart == (physical & ~4095ULL) && g_options.Length == mappedLength);
     assert(g_options.Flags == (TEST_USER_FLAGS | cacheFlags));
     assert(g_options.PlacementFlags == (MAPPING_PHYSICAL_CONTIGUOUS | MAPPING_VIRTUAL_PROCESS));
@@ -606,9 +610,14 @@ __TestX86UefiMap(void)
     CHECK_UNLISTED(0x2000000, 0x1000, DEVICE);
     CHECK_UNLISTED(0xAFFFF000, 0x2000, DEVICE);
 
-    // Below 1 MiB: RAM the page allocator takes, the VGA window, and the
-    // ROM area that the UEFI map does not list.
-    CHECK_LISTED(0x0, 0x1000, KERNEL_RAM, 0x0, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
+    // Below 1 MiB: page 0, which the kernel never hands out, so it is
+    // firmware RAM even where the map says Available (X86_FIRMWARE_PAGE_END),
+    // RAM the page allocator takes from page 1 on, the VGA window, and the
+    // ROM area that the UEFI map does not list. A range over page 0 and page
+    // 1 is kernel RAM, from page 1.
+    CHECK_LISTED(0x0, 0x1000, FIRMWARE_RAM, 0x0, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
+    CHECK_LISTED(0x1000, 0x1000, KERNEL_RAM, 0x1000, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
+    CHECK_LISTED(0x0, 0x2000, KERNEL_RAM, 0x1000, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
     CHECK_UNLISTED(0xA0000, 0x20000, DEVICE);
     CHECK_UNLISTED(0xC0000, 0x40000, FIRMWARE_RAM);
     CHECK_UNLISTED(0xF0000, 0x10000, FIRMWARE_RAM);
@@ -643,14 +652,15 @@ __TestX86UefiMap(void)
     // FirmwareMemoryMap: kernel RAM is refused, everything else is mapped
     // uncached, as ACPICA has always mapped it on x86.
     __CheckRefused(0x100010, 4, OS_EPERMISSIONS);
-    __CheckRefused(0x400, 2, OS_EPERMISSIONS);
+    __CheckRefused(0xFF0, 0x20, OS_EPERMISSIONS);
+    __CheckMapped(0x400, 2, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
     __CheckRefused(0x80FFF0, 0x20, OS_EPERMISSIONS);
-    __CheckMapped(0x7F000010, 36, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
-    __CheckMapped(0x800008, 8, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
-    __CheckMapped(0x7FF00FF0, 0x20, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x2000);
-    __CheckMapped(0xE0010, 36, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
-    __CheckMapped(0xB0000000, 0x1000, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
-    __CheckMapped(0xfed00000, 0x400, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0x7F000010, 36, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0x800008, 8, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0x7FF00FF0, 0x20, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x2000);
+    __CheckMapped(0xE0010, 36, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0xB0000000, 0x1000, DEVICE, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0xfed00000, 0x400, DEVICE, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
 #if defined(__i386__)
     // On i386 the call refuses a range above 4 GiB before it asks the
     // classifier.
@@ -689,10 +699,12 @@ __TestX86BiosMap(void)
     CHECK_LISTED(0x7FFE0000, 0x20000, DEVICE, 0x7FFE0000, VBootMemoryType_Reserved, 0);
     CHECK_UNLISTED(0xFEC00000, 0x1000, DEVICE);
 
-    // Below 1 MiB. Page 0 holds the interrupt table and the BIOS data area,
-    // and the page allocator hands it out, so it is kernel RAM. So is the
-    // page of the extended BIOS data area, which E820 shares with RAM.
-    CHECK_LISTED(0x0, 0x1000, KERNEL_RAM, 0x0, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
+    // Below 1 MiB. Page 0 holds the interrupt table and the BIOS data area.
+    // The kernel never hands it out, so it is firmware RAM, and page 1 is
+    // kernel RAM again. The page of the extended BIOS data area, which E820
+    // shares with RAM, stays kernel RAM.
+    CHECK_LISTED(0x0, 0x1000, FIRMWARE_RAM, 0x0, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
+    CHECK_LISTED(0x1000, 0x1000, KERNEL_RAM, 0x1000, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
     CHECK_LISTED(0x9F000, 0x1000, KERNEL_RAM, 0x9F000, VBootMemoryType_Available, TEST_RAM_ATTRIBUTES);
     // The VGA window is registers, the ROM area is firmware RAM, listed or
     // not. ACPICA's search for the RSDP covers 0xE0000 to 0xFFFFF.
@@ -702,10 +714,16 @@ __TestX86BiosMap(void)
     CHECK_LISTED(0xF0000, 0x10000, FIRMWARE_RAM, 0xF0000, VBootMemoryType_Reserved, 0);
     CHECK_UNLISTED(0xE0000, 0x20000, FIRMWARE_RAM);
 
-    __CheckRefused(0x40E, 2, OS_EPERMISSIONS);
+    // The BIOS data area maps, as an AML SystemMemory region over it would
+    // (the EBDA pointer at 0x40E, the whole area). One byte more reaches
+    // page 1 and is refused.
+    __CheckMapped(0x40E, 2, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0x400, 0x100, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0x0, 0x1000, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckRefused(0x0, 0x1001, OS_EPERMISSIONS);
     __CheckRefused(0x9FC00, 0x400, OS_EPERMISSIONS);
-    __CheckMapped(0xE0010, 36, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
-    __CheckMapped(0x7FFE0040, 36, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0xE0010, 36, FIRMWARE_RAM, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(0x7FFE0040, 36, DEVICE, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
 
     // A refused save leaves this map in place.
     assert(X86MemoryMapSave(&boot) == OS_EINVALPARAMS && g_errors == errors + 1);
@@ -903,14 +921,17 @@ main(void)
     __TestClassifier();
 
     // ACPI tables and NVS: cached firmware RAM. The page offset is kept.
-    __CheckMapped(TEST_ACPI + 0x18, 36, OSFIRMWAREMEMORY_CACHED, 0, 0x1000);
-    __CheckMapped(TEST_ACPI + 0xff8, 16, OSFIRMWAREMEMORY_CACHED, 0, 0x2000);
+    __CheckMapped(TEST_ACPI + 0x18, 36, FirmwareMemoryClassFirmwareRam, OSFIRMWAREMEMORY_CACHED, 0, 0x1000);
+    __CheckMapped(TEST_ACPI + 0xff8, 16, FirmwareMemoryClassFirmwareRam, OSFIRMWAREMEMORY_CACHED, 0, 0x2000);
     // Reserved RAM of the laptop's AML: cached, or uncached for WC.
-    __CheckMapped(TEST_RESERVED_WB + 0x10, 528, OSFIRMWAREMEMORY_CACHED, 0, 0x1000);
-    __CheckMapped(TEST_RESERVED_WC, 8, OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
+    __CheckMapped(TEST_RESERVED_WB + 0x10, 528, FirmwareMemoryClassFirmwareRam,
+                  OSFIRMWAREMEMORY_CACHED, 0, 0x1000);
+    __CheckMapped(TEST_RESERVED_WC, 8, FirmwareMemoryClassFirmwareRam,
+                  OSFIRMWAREMEMORY_UNCACHED, MAPPING_NOCACHE, 0x1000);
     // Registers: listed with only UC, or not listed.
-    __CheckMapped(TEST_RESERVED_UC + 4, 4, OSFIRMWAREMEMORY_DEVICE, TEST_DEVICE, 0x1000);
-    __CheckMapped(TEST_REGISTERS, 24, OSFIRMWAREMEMORY_DEVICE, TEST_DEVICE, 0x1000);
+    __CheckMapped(TEST_RESERVED_UC + 4, 4, FirmwareMemoryClassDevice,
+                  OSFIRMWAREMEMORY_DEVICE, TEST_DEVICE, 0x1000);
+    __CheckMapped(TEST_REGISTERS, 24, FirmwareMemoryClassDevice, OSFIRMWAREMEMORY_DEVICE, TEST_DEVICE, 0x1000);
 
     // RAM of the kernel is refused with one warning of the call.
     __CheckRefused(TEST_AVAILABLE, 4, OS_EPERMISSIONS);

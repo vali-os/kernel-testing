@@ -97,6 +97,152 @@ static void __TestExtendedFixedLines(void)
     __CheckEmpty();
 }
 
+// The x86 rule (kernel/arch/x86/interrupts/api.c): a fixed line is the GSIV
+// before the MADT override, and every line with a physical vector (0 to 95)
+// may be one. The check runs once on the pin after the override (resolve)
+// and once on the GSIV (reservation). An override that moves an ISA IRQ to
+// a pin of another I/O APIC is the known limit: the reservation finds the
+// controller of the GSIV, which is not the controller of the pin, and is
+// refused. Controller 83 owns lines 0 and 1, controller 84 lines 2 and 3,
+// and the model moves IRQ 0 to GSI 2.
+static void __TestX86GsivLines(void)
+{
+    const unsigned int            fixed = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;
+    InterruptLineSourceIdentity_t identity = {
+        .Version = 2, .Kind = InterruptLineSourceGsiv, .AcpiConform = fixed, .Line = 20
+    };
+    InterruptGroupRequest_t request = {
+        .Line = { 1020, INTERRUPT_NONE, fixed },
+        .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceFixedLine,
+        .ControllerID = 80
+    };
+    InterruptGroupResult_t result;
+    uuid_t                 id = 0xdead;
+
+    g_fixedLineRule = TestFixedLineX86;
+    // GSI 20 of controller 79, active low as PCI devices are.
+    identity.AcpiConform = fixed | INTERRUPT_ACPICONFORM_POLARITY | INTERRUPT_ACPICONFORM_TRIGGERMODE;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 79);
+    // A number past the physical vectors: controller 80 owns 1020, but no
+    // x86 line can be that number, neither resolved nor reserved.
+    id = 0xdead;
+    identity.Line = 1020;
+    identity.AcpiConform = fixed;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
+    CHECK(ScInterruptAllocate(&request, &result) == OS_EINVALPARAMS);
+
+    // IRQ 0 resolves to the controller of GSI 2, but its reservation names
+    // the GSIV, which another controller owns.
+    CHECK(CreateInterruptController(83, 0, 2, 0x126000) == OS_EOK);
+    CHECK(CreateInterruptController(84, 2, 2, 0x127000) == OS_EOK);
+    g_registryAllocations += 2;
+    identity.Line = 0;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 84);
+    request.Line.Line = 0;
+    request.ControllerID = 84;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
+    // An ISA IRQ without an override keeps its number on both sides.
+    identity.Line = 1;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 83);
+    g_fixedLineRule = TestFixedLineRefused;
+}
+
+// Version 2 of the line identity: the GSIV kind names an ACPI interrupt.
+// The architecture hook turns the GSIV into a line, and the controller that
+// owns the line is the answer. Run after __TestExtendedFixedLines, so the
+// controllers 77 (64..71), 79 (16..31), 80 (1020..1023), 81 (4096..5119) and
+// 82 (1000..1019) exist.
+static void __TestGsivLines(void)
+{
+    const unsigned int fixed = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;
+    const struct {
+        uint32_t     Gsiv;
+        unsigned int Flags;
+        oserr_t      Status;
+        uuid_t       Controller;
+    } cases[] = {
+        // A level high SPI, an edge shared extended SPI (as on the Zenbook)
+        // and the last classic SPI.
+        { 65, fixed | INTERRUPT_ACPICONFORM_TRIGGERMODE, OS_EOK, 77 },
+        { 4147, fixed | INTERRUPT_ACPICONFORM_SHAREABLE, OS_EOK, 81 },
+        { 1019, fixed, OS_EOK, 82 },
+        // Active low, level and edge: the GIC can't take them.
+        { 66, fixed | INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY, OS_ENOTSUPPORTED, 0 },
+        { 66, fixed | INTERRUPT_ACPICONFORM_POLARITY, OS_ENOTSUPPORTED, 0 },
+        // A PPI and a special ID have controllers here, but are no SPIs.
+        { 31, fixed, OS_EINVALPARAMS, 0 },
+        { 1020, fixed, OS_EINVALPARAMS, 0 },
+        // An extended SPI without a table slot.
+        { 4200, fixed, OS_EINVALPARAMS, 0 },
+        // An SPI no controller owns.
+        { 72, fixed, OS_ENOTSUPPORTED, 0 },
+        // The flags: FIXED and PRESENT are needed, unknown bits refused.
+        { 65, INTERRUPT_ACPICONFORM_PRESENT, OS_EINVALPARAMS, 0 },
+        { 65, INTERRUPT_ACPICONFORM_FIXED, OS_EINVALPARAMS, 0 },
+        { 65, fixed | 0x20, OS_EINVALPARAMS, 0 },
+    };
+    InterruptLineSourceIdentity_t identity;
+    unsigned int                  calls;
+    uuid_t                        id;
+
+    CHECK(sizeof(InterruptLineSourceIdentity_t) == 16);
+    g_fixedLineRule = TestFixedLineGic;
+    g_extendedSlots = 64;
+    for (size_t i = 0; i < SIZEOF_ARRAY(cases); i++) {
+        identity = (InterruptLineSourceIdentity_t) {
+            .Version = 2, .Kind = InterruptLineSourceGsiv, .AcpiConform = cases[i].Flags, .Line = cases[i].Gsiv
+        };
+        id = 0xdead;
+        if (DeviceInterruptLineSourceResolve(&identity, &id) != cases[i].Status) {
+            printf("GSIV case %zu (GSIV %u, flags 0x%x) answered another status\n", i, cases[i].Gsiv, cases[i].Flags);
+            CHECK(0);
+        }
+        CHECK(id == (cases[i].Status == OS_EOK ? cases[i].Controller : 0xdead));
+    }
+
+    // The flags are checked before the hook is asked.
+    calls = g_gsivHookCalls;
+    identity = (InterruptLineSourceIdentity_t) {
+        .Version = 2, .Kind = InterruptLineSourceGsiv, .AcpiConform = fixed | 0x100, .Line = 65
+    };
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS && g_gsivHookCalls == calls);
+
+    // The Device Tree kind keeps its meaning in version 2. Version 1 must keep
+    // Kind zero, and unknown versions and kinds are refused.
+    identity = (InterruptLineSourceIdentity_t) {
+        .Version = 2, .Kind = InterruptLineSourceDeviceTree, .FirmwareController = 77, .Line = 65
+    };
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 77);
+    calls = g_gsivHookCalls;
+    identity.Version = 1;
+    identity.Kind = InterruptLineSourceGsiv;
+    identity.AcpiConform = fixed;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    identity.Version = 3;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    identity.Version = 2;
+    identity.Kind = 2;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(g_gsivHookCalls == calls);
+
+    // An architecture without fixed device lines refuses them, also when
+    // the hook moved an ISA IRQ with its override (IRQ 0 to GSI 2 here).
+    g_fixedLineRule = TestFixedLineRefused;
+    identity = (InterruptLineSourceIdentity_t) {
+        .Version = 2, .Kind = InterruptLineSourceGsiv, .AcpiConform = fixed | INTERRUPT_ACPICONFORM_POLARITY,
+        .Line = 0
+    };
+    id = 0xdead;
+    calls = g_gsivHookCalls;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
+    CHECK(g_gsivHookCalls == calls + 1);
+    identity.Line = 20;
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
+
+    __TestX86GsivLines();
+    g_extendedSlots = 1024;
+}
+
 static void __TestNativeInterrupts(void)
 {
     InterruptLineSourceIdentity_t identity = {
@@ -122,7 +268,8 @@ static void __TestNativeInterrupts(void)
     CHECK(CreateInterruptController(79, 16, 16, 0x124000) == OS_EOK);
     CHECK(CreateInterruptController(80, 1020, 4, 0x125000) == OS_EOK);
     g_registryAllocations += 2;
-    // The GIC rule refuses them by number. x86 refuses every fixed line.
+    // The GIC rule refuses them by number. An architecture without fixed
+    // device lines refuses every one.
     g_fixedLineRule = TestFixedLineGic;
     request.ControllerID = 79;
     request.Line.Line = 31;
@@ -138,24 +285,24 @@ static void __TestNativeInterrupts(void)
     request.ControllerID = 78;
     request.Line.Line = 65;
     // The new resolver keeps the same copied-input, privilege and read-only
-    // output guarantees as message resolution, without overloading Reserved.
+    // output guarantees as message resolution. Version 1 keeps Kind zero.
     g_denyInterruptControl = 1;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EPERMISSIONS);
     g_denyInterruptControl = 0;
     g_failCopy = 1;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
     g_failCopy = 0;
-    identity.Reserved = 65;
+    identity.Kind = 65;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
-    identity.Reserved = 0;
+    identity.Kind = 0;
     CHECK(DeviceInterruptLineSourceResolve(NULL, &id) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptLineSourceResolve(&identity, NULL) == OS_EINVALPARAMS);
     CHECK(id == 0xdead);
-    // x86 refuses fixed device lines, as its resolver could move them.
+    // An architecture without fixed device lines refuses them.
     g_fixedLineRule = TestFixedLineRefused;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
-    // Bypassing firmware resolution must not turn a fixed source into an x86
-    // route that can subsequently be remapped by an ACPI interrupt override.
+    // Bypassing firmware resolution must not turn a fixed source into a line
+    // there either.
     request.ControllerID = 77;
     CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
 
@@ -197,7 +344,8 @@ static void __TestNativeInterrupts(void)
     g_nativeTestActive = g_identityClone = 0;
     g_testResolveIndex = g_testIndex;
     __TestExtendedFixedLines();
+    __TestGsivLines();
     g_fixedLineRule = TestFixedLineRefused;
     __CheckEmpty();
-    puts("Native IRQs: x86 refusal, explicit GIC identity, extended SPIs, source selection, provider attachment and DDK lifecycle passed");
+    puts("Native IRQs: refusal without fixed lines, x86 GSIV lines, explicit GIC identity, extended SPIs, GSIV identity, source selection, provider attachment and DDK lifecycle passed");
 }

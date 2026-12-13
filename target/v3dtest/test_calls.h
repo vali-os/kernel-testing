@@ -82,6 +82,32 @@ V3dCallDescribeGpu(
     _InOut_ struct V3dTestRun* run);
 
 /**
+ * @brief get_resource_limits: the limits of each session of the driver:
+ * buffers, job slots and bytes.
+ *
+ * @param run The run. Its session must be open.
+ * @param limitsOut Receives the limits.
+ * @return The driver's answer, or a transport error.
+ */
+__EXTERN oserr_t
+V3dCallGetResourceLimits(
+    _In_  struct V3dTestRun*                 run,
+    _Out_ struct ctt_graphicsresourcelimits* limitsOut);
+
+/**
+ * @brief get_job_limits: the most accesses and dependencies one job may
+ * name.
+ *
+ * @param run The run. Its session must be open.
+ * @param limitsOut Receives the limits.
+ * @return The driver's answer, or a transport error.
+ */
+__EXTERN oserr_t
+V3dCallGetJobLimits(
+    _In_  struct V3dTestRun*            run,
+    _Out_ struct ctt_graphicsjoblimits* limitsOut);
+
+/**
  * @brief create_context: creates the context of the run, which goes to
  * run->Context.
  *
@@ -146,7 +172,9 @@ V3dCallExportView(
     _Out_ struct sys_grant_token*             tokenOut);
 
 /**
- * @brief submit_cl: submits a command list job in run->Context.
+ * @brief submit_cl: submits a command list job in run->Context. Makes a
+ * store barrier first, so what the program wrote is in memory before the GPU
+ * can start (see test_calls.c).
  *
  * @param run The run.
  * @param requestId The request ID. A new job needs the next one, a repeated
@@ -164,6 +192,8 @@ V3dCallSubmit(
 
 /**
  * @brief wait_completion: waits until a job ended or the deadline passed.
+ * When the answer says the job ended, it makes a read barrier before it
+ * returns, so later reads see what the job wrote (see test_calls.c).
  *
  * @param run The run.
  * @param completion The job's completion.

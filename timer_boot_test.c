@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
-ACPI_TABLE_FADT AcpiGbl_FADT;
+oserr_t AcpiTableGetFadt(const ACPI_TABLE_FADT** fadt) { (void)fadt; return OS_ENOENT; }
 static int g_discovered, g_selected, g_refreshes, g_calibrations, g_missing;
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) {}
 int AcpiAvailable(void) { return 0; }

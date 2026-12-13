@@ -6,6 +6,7 @@
 // ACPI tables (RSDP, XSDT, FADT, DSDT, FACS, APIC), a page of device
 // registers, a page of uncached firmware RAM and kernel RAM that it refuses.
 // FirmwareMemoryMap answers the memory kind of each, as the real kernel does.
+// The calls the layer makes to deviced's AML thread and SCI are faked too.
 //
 // The first argument picks the scenario, as ACPICA's state can only be set
 // up once per process:
@@ -216,6 +217,97 @@ OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
     if (level == OSSYSLOGLEVEL_DEBUG && strncmp(line, "acpi: ", 6) == 0 && strstr(line, " tables from RSDP ")) {
         strcpy(g_summaryLine, line);
     }
+}
+
+/******************************************************************************
+ * The fake AML thread and SCI of deviced (acvaliu.h)
+ *****************************************************************************/
+
+// Each fake counts its calls and keeps the arguments of the last one.
+// AcpiSciPortAccess answers AE_NOT_FOUND, so the layer accesses the port
+// itself, unless g_sciPort names the port.
+static unsigned int    g_sciPortCalls;
+static ACPI_IO_ADDRESS g_sciPort;
+static unsigned int    g_pciCalls;
+static int             g_pciWrite;
+static UINT64          g_pciWritten;
+static ACPI_STATUS     g_pciResult;
+static unsigned int    g_workCalls;
+static unsigned int    g_waitCalls;
+static unsigned int    g_sciWaitCalls;
+static unsigned int    g_sciHandlerCalls;
+static UINT32          g_sciHandlerLine;
+
+ACPI_STATUS
+AcpiSciPortAccess(ACPI_IO_ADDRESS address, UINT32 width, UINT32* value, int write)
+{
+    g_sciPortCalls++;
+    if (g_sciPort == 0 || address != g_sciPort) {
+        return AE_NOT_FOUND;
+    }
+    assert(width == 16);
+    if (!write) {
+        *value = 0x0120;
+    }
+    return AE_OK;
+}
+
+ACPI_STATUS
+AcpiPciConfig(ACPI_PCI_ID* id, UINT32 reg, UINT64* value, UINT32 width, int write)
+{
+    assert(id->Device == 3 && reg == 4 && width == 32);
+    g_pciCalls++;
+    g_pciWrite = write;
+    if (g_pciResult != AE_OK) {
+        return g_pciResult;
+    }
+    if (write) {
+        g_pciWritten = *value;
+    } else {
+        *value = 0x00100007;
+    }
+    return AE_OK;
+}
+
+ACPI_STATUS
+AcpiAmlQueueWork(ACPI_EXECUTE_TYPE type, ACPI_OSD_EXEC_CALLBACK function, void* context)
+{
+    assert(type == OSL_NOTIFY_HANDLER && function != NULL && context == &g_workCalls);
+    g_workCalls++;
+    return AE_OK;
+}
+
+void
+AcpiAmlWaitWork(void)
+{
+    // ACPICA's SCI handler may queue work, so it must be idle first.
+    assert(g_sciWaitCalls == g_waitCalls + 1);
+    g_waitCalls++;
+}
+
+void
+AcpiSciWaitIdle(void)
+{
+    g_sciWaitCalls++;
+}
+
+ACPI_STATUS
+AcpiSciInstallHandler(UINT32 interruptNumber, ACPI_OSD_HANDLER routine, void* context)
+{
+    (void)routine;
+    (void)context;
+    g_sciHandlerCalls++;
+    g_sciHandlerLine = interruptNumber;
+    return AE_OK;
+}
+
+ACPI_STATUS
+AcpiSciRemoveHandler(UINT32 interruptNumber, ACPI_OSD_HANDLER routine)
+{
+    (void)routine;
+    g_sciHandlerCalls++;
+    g_sciHandlerLine = interruptNumber;
+    return AE_OK;
 }
 
 /******************************************************************************
@@ -594,23 +686,54 @@ __TestTime(void)
     assert(AcpiOsGetTimer() - start >= 40000);
 }
 
-// The entry points of later stages fail with an error line each, and the
+static void
+__QueuedWork(void* context)
+{
+    (void)context;
+}
+
+// PCI configuration space, deferred work, the SCI and the ports of its event
+// blocks go to deviced. AcpiOsEnterSleep fails with an error line, and the
 // RSDP comes from FirmwareQuery.
 static void
-__TestLaterStagesAndRoot(void)
+__TestDevicedCallsAndRoot(void)
 {
     ACPI_PCI_ID  pci = { 0, 0, 3, 0 };
     UINT64       value = 5;
+    UINT32       port = 0;
     unsigned int errors = g_logCount[OSSYSLOGLEVEL_ERROR];
+    unsigned int registrations = g_portRegistrations;
     unsigned int warnings;
 
-    assert(AcpiOsReadPciConfiguration(&pci, 0, &value, 32) == AE_NOT_IMPLEMENTED && value == 0);
-    assert(AcpiOsWritePciConfiguration(&pci, 0, 0, 32) == AE_NOT_IMPLEMENTED);
-    assert(AcpiOsInstallInterruptHandler(9, NULL, NULL) == AE_NOT_IMPLEMENTED);
-    assert(AcpiOsExecute(OSL_NOTIFY_HANDLER, NULL, NULL) == AE_NOT_IMPLEMENTED);
+    assert(AcpiOsReadPciConfiguration(&pci, 4, &value, 32) == AE_OK && value == 0x00100007);
+    assert(g_pciCalls == 1 && g_pciWrite == 0);
+    assert(AcpiOsWritePciConfiguration(&pci, 4, 0x0406, 32) == AE_OK);
+    assert(g_pciCalls == 2 && g_pciWrite == 1 && g_pciWritten == 0x0406);
+    // A refused read gives zero, not what the caller's variable held.
+    g_pciResult = AE_ACCESS;
+    value = 5;
+    assert(AcpiOsReadPciConfiguration(&pci, 4, &value, 32) == AE_ACCESS && value == 0);
+    g_pciResult = AE_OK;
+
+    assert(AcpiOsExecute(OSL_NOTIFY_HANDLER, __QueuedWork, &g_workCalls) == AE_OK && g_workCalls == 1);
+    AcpiOsWaitEventsComplete();
+    assert(g_sciWaitCalls == 1 && g_waitCalls == 1);
+
+    assert(AcpiOsInstallInterruptHandler(9, NULL, NULL) == AE_OK);
+    assert(g_sciHandlerCalls == 1 && g_sciHandlerLine == 9);
+    assert(AcpiOsRemoveInterruptHandler(9, NULL) == AE_OK);
+    assert(g_sciHandlerCalls == 2 && g_sciHandlerLine == 9);
+
+    // A port of the SCI's event blocks is never registered by the layer.
+    g_sciPort = 0x604;
+    assert(AcpiOsReadPort(0x604, &port, 16) == AE_OK && port == 0x0120);
+    assert(AcpiOsWritePort(0x604, 0x0120, 16) == AE_OK);
+    assert(g_portRegistrations == registrations);
+    g_sciPort = 0;
+
     assert(AcpiOsEnterSleep(5, 0, 0) == AE_NOT_IMPLEMENTED);
-    assert(g_logCount[OSSYSLOGLEVEL_ERROR] == errors + 5);
-    assert(strstr(g_lastLine[OSSYSLOGLEVEL_ERROR], "stage A4"));
+    assert(g_logCount[OSSYSLOGLEVEL_ERROR] == errors + 1);
+    assert(strstr(g_lastLine[OSSYSLOGLEVEL_ERROR], "the kernel enters sleep states itself"));
 
     assert(AcpiOsGetRootPointer() == TEST_RSDP);
     g_acpiAvailable = 0;
@@ -618,7 +741,7 @@ __TestLaterStagesAndRoot(void)
     assert(AcpiOsGetRootPointer() == 0 && g_logCount[OSSYSLOGLEVEL_WARNING] == warnings + 1);
     g_acpiAvailable = 1;
     g_failQuery = 1;
-    assert(AcpiOsGetRootPointer() == 0 && g_logCount[OSSYSLOGLEVEL_ERROR] == errors + 6);
+    assert(AcpiOsGetRootPointer() == 0 && g_logCount[OSSYSLOGLEVEL_ERROR] == errors + 2);
     g_failQuery = 0;
 }
 
@@ -633,9 +756,9 @@ __ScenarioOsl(void)
     __TestOutput();
     __TestSemaphores();
     __TestTime();
-    __TestLaterStagesAndRoot();
+    __TestDevicedCallsAndRoot();
     puts("ACPI userspace OS layer: memory kinds, registers, unaligned Device access refused, ports, "
-         "output prefixes, semaphore time limits and later-stage entry points: PASS");
+         "output prefixes, semaphore time limits and the calls deviced serves: PASS");
 }
 
 /******************************************************************************
@@ -660,8 +783,7 @@ __ScenarioTables(void)
     assert(g_tableLineCount == 6);
     assert(!strcmp(g_tableLines[0], "ACPI: RSDP 0x000000007FFE0000 000024 (v02 VALIOS)"));
     assert(!strcmp(g_tableLines[3], "ACPI: DSDT 0x000000007FFE0400 00002A (v02 VALIOS TESTTBLS 00000001 VALI 00000001)"));
-    assert(!strcmp(g_summaryLine, "acpi: 4 tables from RSDP 0x7ffe0000, 0 unreadable, read by deviced, "
-                                  "AML runs in the kernel"));
+    assert(!strcmp(g_summaryLine, "acpi: 4 tables from RSDP 0x7ffe0000, 0 unreadable"));
     assert(g_liveMappings == 0);
 
     // No namespace was loaded.

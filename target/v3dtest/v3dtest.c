@@ -16,7 +16,7 @@
  *
  * V3D board test. A test program, never part of the normal system: it is
  * built by testing/sdtransfer_image.py (--program v3dtest) or
- * testing/v3dtest_boot.py and only goes into their test images. It runs four
+ * testing/v3dtest_boot.py and only goes into their test images. It runs eleven
  * tests against the V3D driver, one after the other, and logs a verdict for
  * each and one for the whole program. See README.md next to this file for
  * the output lines.
@@ -26,6 +26,22 @@
  *    GPU, and the clear job then runs on the same buffers.
  * 4. The triangle test again, with the prefix "v3d-triangle-after-reset",
  *    which shows that binning and the shaders work after a reset.
+ * 5. The view cache test (view_cache.c): whether the client views of a
+ *    buffer are cached or uncached.
+ * 6. The handover test (stale.c): new buffers must read zero, also after
+ *    the CPU cache evicted what it held for their pages.
+ * 7. The GPU write test (stale.c): the clear colour the GPU wrote must
+ *    survive the same evictions.
+ * 8. The session clear test (session.c): the clear job sent as a session
+ *    job, which names no buffers.
+ * 9. The session triangle test (triangle.c): the triangle job sent as a
+ *    session job.
+ * 10. The write-while-busy test (session.c): the CPU writes the lists of a
+ *     second job while session jobs run, and sends it without waiting.
+ * 11. The many-buffers test (session.c): a session job in a session with
+ *     more mapped buffers than a job may name.
+ * Tests 8 to 11 need feature bit 9 of describe_gpu, which the driver sets
+ * where every CPU view of its buffers is uncached (session.h).
  *
  * It runs as a system service: processd starts every service in the initial
  * ramdisk. Its log lines go to the system log, which syslogd prints on the
@@ -61,7 +77,10 @@
 
 #include "clear.h"
 #include "reset.h"
+#include "session.h"
+#include "stale.h"
 #include "triangle.h"
+#include "view_cache.h"
 
 // The protocol ID the V3D module announces for the graphics protocol.
 #define __GRAPHICS_PROTOCOL_ID ((uint8_t)(SERVICE_CTT_GRAPHICS_ID & 0xFF))
@@ -97,9 +116,11 @@
 // 3.5 s for that request and for a worker that is late.
 #define __HANG_WAIT_NS (UINT64_C(5) * 1000000000U)
 
-// Longest summary line, and the longest last line of the program.
+// Longest summary line, and the longest last line of the program. The last
+// line with every test named is 187 bytes, within the 255 bytes Vali's
+// system log keeps of a message (OSKERNELLOG_MESSAGE_MAX).
 #define __SUMMARY_BYTES (V3D_TEST_REASON_BYTES + 64U)
-#define __VERDICT_BYTES 128U
+#define __VERDICT_BYTES 256U
 
 static_assert(sizeof(struct vali_link_message) <= sizeof(union V3dTestMessage),
               "union V3dTestMessage has no room for a Vali link message");
@@ -131,6 +152,13 @@ enum __Test {
     __TestTriangle,
     __TestReset,
     __TestTriangleAfterReset,
+    __TestViewCache,
+    __TestStaleHandover,
+    __TestStaleGpuWrite,
+    __TestSessionClear,
+    __TestSessionTriangle,
+    __TestSessionWriteWhileBusy,
+    __TestSessionManyBuffers,
     __TestCount
 };
 
@@ -142,18 +170,32 @@ static const struct {
     const char* Name;
     const char* Prefix;
 } g_tests[__TestCount] = {
-    [__TestClear]              = { "clear",                "v3d-clear" },
-    [__TestTriangle]           = { "triangle",             "v3d-triangle" },
-    [__TestReset]              = { "reset",                "v3d-reset" },
-    [__TestTriangleAfterReset] = { "triangle-after-reset", "v3d-triangle-after-reset" }
+    [__TestClear]                 = { "clear",                    "v3d-clear" },
+    [__TestTriangle]              = { "triangle",                 "v3d-triangle" },
+    [__TestReset]                 = { "reset",                    "v3d-reset" },
+    [__TestTriangleAfterReset]    = { "triangle-after-reset",     "v3d-triangle-after-reset" },
+    [__TestViewCache]             = { "view-cache",               "v3d-view-cache" },
+    [__TestStaleHandover]         = { "stale-handover",           "v3d-stale-handover" },
+    [__TestStaleGpuWrite]         = { "stale-gpu-write",          "v3d-stale-gpu-write" },
+    [__TestSessionClear]          = { "session-clear",            "v3d-session-clear" },
+    [__TestSessionTriangle]       = { "session-triangle",         "v3d-session-triangle" },
+    [__TestSessionWriteWhileBusy] = { "session-write-while-busy", "v3d-session-write-while-busy" },
+    [__TestSessionManyBuffers]    = { "session-many-buffers",     "v3d-session-many-buffers" }
 };
 
 // The runs of the tests. The clear and the reset test keep whole list
 // buffer images, so the runs live here and not on the stack of the test job.
-static struct V3dClear    g_clear;
-static struct V3dTriangle g_triangle;
-static struct V3dReset    g_reset;
-static struct V3dTriangle g_triangleAfterReset;
+static struct V3dClear         g_clear;
+static struct V3dTriangle      g_triangle;
+static struct V3dReset         g_reset;
+static struct V3dTriangle      g_triangleAfterReset;
+static struct V3dViewCache     g_viewCache;
+static struct V3dStaleHandover g_staleHandover;
+static struct V3dStaleGpuWrite g_staleGpuWrite;
+static struct V3dSessionClear  g_sessionClear;
+static struct V3dTriangle      g_sessionTriangle;
+static struct V3dSessionBusy   g_sessionBusy;
+static struct V3dSessionMany   g_sessionMany;
 
 static void
 __OnProtocolDevice(
@@ -383,11 +425,18 @@ __ResultOf(
     _In_ enum __Test test)
 {
     switch (test) {
-        case __TestClear:              return &g_clear.Run.Result;
-        case __TestTriangle:           return &g_triangle.Run.Result;
-        case __TestReset:              return &g_reset.Clear.Run.Result;
-        case __TestTriangleAfterReset: return &g_triangleAfterReset.Run.Result;
-        case __TestCount:              break;
+        case __TestClear:                 return &g_clear.Run.Result;
+        case __TestTriangle:              return &g_triangle.Run.Result;
+        case __TestReset:                 return &g_reset.Clear.Run.Result;
+        case __TestTriangleAfterReset:    return &g_triangleAfterReset.Run.Result;
+        case __TestViewCache:             return &g_viewCache.Run.Result;
+        case __TestStaleHandover:         return &g_staleHandover.Run.Result;
+        case __TestStaleGpuWrite:         return &g_staleGpuWrite.Clear.Run.Result;
+        case __TestSessionClear:          return &g_sessionClear.Run.Result;
+        case __TestSessionTriangle:       return &g_sessionTriangle.Run.Result;
+        case __TestSessionWriteWhileBusy: return &g_sessionBusy.Run.Result;
+        case __TestSessionManyBuffers:    return &g_sessionMany.Run.Result;
+        case __TestCount:                 break;
     }
     return NULL;
 }
@@ -403,13 +452,36 @@ __RunTest(
             V3dClearRun(&g_clear, transport, __JOB_WAIT_NS, V3D_CLEAR_TIMED_JOBS);
             break;
         case __TestTriangle:
-            V3dTriangleRun(&g_triangle, g_tests[test].Prefix, transport, __JOB_WAIT_NS);
+            V3dTriangleRun(&g_triangle, g_tests[test].Prefix, V3dTestJobFormList, transport, __JOB_WAIT_NS);
             break;
         case __TestReset:
             V3dResetRun(&g_reset, transport, __JOB_WAIT_NS, __HANG_WAIT_NS);
             break;
         case __TestTriangleAfterReset:
-            V3dTriangleRun(&g_triangleAfterReset, g_tests[test].Prefix, transport, __JOB_WAIT_NS);
+            V3dTriangleRun(&g_triangleAfterReset, g_tests[test].Prefix, V3dTestJobFormList, transport,
+                           __JOB_WAIT_NS);
+            break;
+        case __TestViewCache:
+            V3dViewCacheRun(&g_viewCache, transport, __JOB_WAIT_NS);
+            break;
+        case __TestStaleHandover:
+            V3dStaleHandoverRun(&g_staleHandover, transport, __JOB_WAIT_NS);
+            break;
+        case __TestStaleGpuWrite:
+            V3dStaleGpuWriteRun(&g_staleGpuWrite, transport, __JOB_WAIT_NS);
+            break;
+        case __TestSessionClear:
+            V3dSessionClearRun(&g_sessionClear, transport, __JOB_WAIT_NS);
+            break;
+        case __TestSessionTriangle:
+            V3dTriangleRun(&g_sessionTriangle, g_tests[test].Prefix, V3dTestJobFormSession, transport,
+                           __JOB_WAIT_NS);
+            break;
+        case __TestSessionWriteWhileBusy:
+            V3dSessionBusyRun(&g_sessionBusy, transport, __JOB_WAIT_NS);
+            break;
+        case __TestSessionManyBuffers:
+            V3dSessionManyRun(&g_sessionMany, transport, __JOB_WAIT_NS);
             break;
         case __TestCount:
             break;

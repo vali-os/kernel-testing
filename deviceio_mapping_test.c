@@ -399,9 +399,15 @@ static void
 __TestX86Registrations(void)
 {
     struct VBoot boot = { 0 };
-    static const char* const kernelRamAtZero[] = {
-        "refused 0x0 (0x1000 bytes)", "the range is kernel RAM (0)", "memory map entry at 0x0 type 4 attributes 0xf",
+    // Page 0 is never handed out (X86_FIRMWARE_PAGE_END), so it is firmware
+    // RAM, and page 1 of the same entry is kernel RAM.
+    static const char* const firmwareRamAtZero[] = {
+        "refused 0x0 (0x1000 bytes)", "the range is firmware RAM (0)", "memory map entry at 0x0 type 4 attributes 0xf",
         NULL
+    };
+    static const char* const kernelRamAtPageOne[] = {
+        "refused 0x1000 (0x1000 bytes)", "the range is kernel RAM (0)",
+        "memory map entry at 0x1000 type 4 attributes 0xf", NULL
     };
     static const char* const tables[] = {
         "the range is firmware RAM (0)", "memory map entry at 0x3f000000 type 2", NULL
@@ -430,7 +436,8 @@ __TestX86Registrations(void)
     __CheckX86Registration(0x800000000ULL, 0x4000, OS_EOK, NULL);  // a 64-bit BAR
     __CheckX86Registration(0xFEBD1000, 0x1000, OS_EOK, NULL);      // a BAR below the I/O APIC
     __CheckX86Registration(0xA0000, 0x20000, OS_EOK, NULL);        // legacy VGA window
-    __CheckX86Registration(0x0, 0x1000, OS_EPERMISSIONS, kernelRamAtZero);
+    __CheckX86Registration(0x0, 0x1000, OS_EPERMISSIONS, firmwareRamAtZero);
+    __CheckX86Registration(0x1000, 0x1000, OS_EPERMISSIONS, kernelRamAtPageOne);
     __CheckX86Registration(0x3F000000, 0x1000, OS_EPERMISSIONS, tables);
     __CheckX86Registration(0xC0000, 0x8000, OS_EPERMISSIONS, romArea);
     // Registers followed by NVS: the later, more protected piece decides.

@@ -172,31 +172,27 @@ __FindTable(
     return NULL;
 }
 
-// Hands out an exactly sized copy, so ASan catches reads past the table.
-ACPI_STATUS
-AcpiGetTable(
-    _In_  char*               signature,
-    _In_  UINT32              instance,
-    _Out_ ACPI_TABLE_HEADER** result)
+// Hands out an exactly sized copy, so ASan catches reads past the table. The
+// kernel's table reader keeps tables for good, so the copies are never freed.
+oserr_t
+AcpiTableFind(
+    _In_  const char*               signature,
+    _In_  uint32_t                  instance,
+    _Out_ const ACPI_TABLE_HEADER** result)
 {
     struct LoadedTable* table = __FindTable(signature, instance);
+    ACPI_TABLE_HEADER*  copy;
 
     if (!table) {
-        return AE_NOT_FOUND;
+        return OS_ENOENT;
     }
-    *result = malloc(table->Length);
-    if (!*result) {
-        return AE_NO_MEMORY;
+    copy = malloc(table->Length);
+    if (!copy) {
+        return OS_EOOM;
     }
-    memcpy(*result, table->Bytes, table->Length);
-    return AE_OK;
-}
-
-void
-AcpiPutTable(
-    _In_ ACPI_TABLE_HEADER* table)
-{
-    free(table);
+    memcpy(copy, table->Bytes, table->Length);
+    *result = copy;
+    return OS_EOK;
 }
 
 static int
@@ -212,7 +208,7 @@ __IsSignature(
 }
 
 // Loads every file whose header names a table and whose length matches.
-// ACPICA numbers tables of the same signature from 1, as the readers ask.
+// The kernel's table reader numbers tables of the same signature from 0.
 static int
 __LoadDirectory(
     _In_ const char* path)
@@ -256,7 +252,7 @@ __LoadDirectory(
         memcpy(table->Signature, table->Bytes, 4);
         table->Signature[4] = 0;
         table->Length = (size_t)size;
-        table->Instance = 1;
+        table->Instance = 0;
         while (__FindTable(table->Signature, table->Instance)) {
             table->Instance++;
         }
@@ -285,7 +281,7 @@ __PrintInventory(void)
 
     printf("Tables:\n");
     for (unsigned int i = 0; i < sizeof(used) / sizeof(used[0]); i++) {
-        struct LoadedTable* table = __FindTable(used[i], 1);
+        struct LoadedTable* table = __FindTable(used[i], 0);
 
         if (!table) {
             printf("  %s  missing\n", used[i]);
@@ -301,7 +297,7 @@ __PrintInventory(void)
 static uint64_t
 __InspectMadt(void)
 {
-    struct LoadedTable* table = __FindTable("APIC", 1);
+    struct LoadedTable* table = __FindTable("APIC", 0);
     uint64_t            first = UINT64_MAX;
     size_t              offset = sizeof(ACPI_TABLE_MADT);
 
@@ -463,7 +459,7 @@ __ReadIort(void)
 static void
 __ReadMcfg(void)
 {
-    struct LoadedTable*         table = __FindTable("MCFG", 1);
+    struct LoadedTable*         table = __FindTable("MCFG", 0);
     const ACPI_MCFG_ALLOCATION* entries;
     size_t                      count;
     oserr_t                     status;

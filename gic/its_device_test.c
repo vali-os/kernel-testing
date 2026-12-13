@@ -86,7 +86,7 @@ __Create(
     InterruptMessageControllerIdentity_t identity = __Identity(requesterId);
     uuid_t                               id = 0;
 
-    assert(Arm64ItsCreateDeviceController(unit, deviceId, &identity, &id) == OS_EOK);
+    assert(Arm64ItsCreateDeviceController(unit, deviceId, &identity, Arm64ItsDoorbellPhysical, &id) == OS_EOK);
     assert(id >= 1 && id <= g_controllerCount && !g_mutexHeld && g_lockDepth == 0);
     return &g_controllers[id - 1].Backend;
 }
@@ -312,13 +312,13 @@ __TestCreate(void)
     // A DeviceID past the device table is refused before anything is
     // created.
     identity = __Identity(0x0200);
-    assert(Arm64ItsCreateDeviceController(unit, 65536, &identity, &id) == OS_ENOTSUPPORTED);
+    assert(Arm64ItsCreateDeviceController(unit, 65536, &identity, Arm64ItsDoorbellPhysical, &id) == OS_ENOTSUPPORTED);
     assert(id == 0xdead && g_controllerCount == 1 && __DeviceCount(unit) == 1 && g_mutexLocks == 1);
     assert(g_heapLive == heap + 1);
 
     // A second record for DeviceID 8 is refused, also under another
     // identity, and the log names both identities.
-    assert(Arm64ItsCreateDeviceController(unit, DEVICE_A, &identity, &id) == OS_EEXISTS);
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_A, &identity, Arm64ItsDoorbellPhysical, &id) == OS_EEXISTS);
     assert(id == 0xdead && g_controllerCount == 1 && __DeviceCount(unit) == 1 && g_heapLive == heap + 1);
     assert(__LogCount(OSSYSLOGLEVEL_ERROR, "GICv3 ITS 0: DeviceID 8 already belongs to kind 4 node 0 requester 108, "
         "refused for kind 4 node 0 requester 200") == 1);
@@ -326,7 +326,7 @@ __TestCreate(void)
     // An identity that already has a controller is refused by the registry,
     // and the new record is not kept.
     identity = __Identity(0x0108);
-    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, &id) == OS_EEXISTS);
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, Arm64ItsDoorbellPhysical, &id) == OS_EEXISTS);
     assert(id == 0xdead && __DeviceCount(unit) == 1 && g_heapLive == heap + 1);
     assert(__LogCount(OSSYSLOGLEVEL_ERROR, "registering DeviceID 9000 as kind 4 node 0 requester 108 failed") == 1);
 
@@ -334,13 +334,13 @@ __TestCreate(void)
     // created again afterwards.
     identity = __Identity(0x0109);
     g_registerStatus = OS_EOOM;
-    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, &id) == OS_EOOM);
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, Arm64ItsDoorbellPhysical, &id) == OS_EOOM);
     assert(id == 0xdead && __DeviceCount(unit) == 1 && g_controllerCount == 1 && g_heapLive == heap + 1);
     g_registerStatus = OS_EOK;
 
     // The record cannot be allocated.
     g_denyHeap = 1;
-    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, &id) == OS_EOOM);
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, Arm64ItsDoorbellPhysical, &id) == OS_EOOM);
     g_denyHeap = 0;
     assert(id == 0xdead && __DeviceCount(unit) == 1 && g_controllerCount == 1 && g_heapLive == heap + 1);
     assert(__LogCount(OSSYSLOGLEVEL_ERROR, "allocating the record of DeviceID 9000 failed") == 1);
@@ -356,7 +356,7 @@ __TestCreate(void)
     // A failed unit refuses new devices.
     unit->State = Arm64ItsUnitFailed;
     identity = __Identity(0x0400);
-    assert(Arm64ItsCreateDeviceController(unit, 12, &identity, &id) == OS_EDEVFAULT);
+    assert(Arm64ItsCreateDeviceController(unit, 12, &identity, Arm64ItsDoorbellPhysical, &id) == OS_EDEVFAULT);
     assert(id == 0xdead && __DeviceCount(unit) == 2 && g_heapLive == heap + 3);
     assert(!g_mutexHeld && g_lockDepth == 0);
 }
@@ -950,6 +950,83 @@ __TestCachedItt(void)
     }
 }
 
+// A device behind a started SMMU writes to the device address that its DMA
+// domain gives the doorbell page, plus the offset of GITS_TRANSLATER in the
+// page. The address is asked for at every allocation and never kept, as the
+// domain can be destroyed and created again while the record lives. A lookup
+// that finds no address fails the allocation before an event or an LPI is
+// taken or a command is sent. A device that is not translated never asks.
+static void
+__TestTranslatedDoorbell(void)
+{
+    InterruptMessageControllerIdentity_t  identity = __Identity(0x0110);
+    InterruptMessageControllerIdentity_t  tree = {
+        .Version = 1, .Kind = InterruptMessageControllerKindDeviceTree, .FirmwareNode = 5
+    };
+    const struct InterruptMessageBackend* physical;
+    const struct InterruptMessageBackend* translated;
+    InterruptControllerResource_t         resource;
+    Arm64ItsUnit_t*                       unit;
+    unsigned int                          commands;
+    unsigned int                          allocations;
+    uuid_t                                id = 0xdead;
+
+    __ModelReset();
+    __Boot(1);
+    unit = __Unit(0);
+    assert(Arm64ItsDoorbellPage(unit) == MODEL_ITS_BASE(0) + 0x10000ULL);
+
+    // Only a PciFunction is found by its segment and requester ID, so no
+    // other identity can have a translated doorbell. An unknown kind of
+    // doorbell address is refused too. Neither takes the mutex.
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &tree, Arm64ItsDoorbellTranslated, &id) ==
+        OS_EINVALPARAMS);
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, (enum Arm64ItsDoorbellAddress)7, &id) ==
+        OS_EINVALPARAMS);
+    assert(id == 0xdead && g_controllerCount == 0 && __DeviceCount(unit) == 0 && g_mutexLocks == 0);
+    assert(__LogCount(OSSYSLOGLEVEL_ERROR, "DeviceID 9000 of kind 2 gets no doorbell address of kind 1") == 1);
+
+    physical = __Create(unit, DEVICE_A, 0x0108);
+    assert(Arm64ItsCreateDeviceController(unit, DEVICE_B, &identity, Arm64ItsDoorbellTranslated, &id) == OS_EOK);
+    translated = &g_controllers[id - 1].Backend;
+    assert(__Device(physical)->DoorbellAddress == Arm64ItsDoorbellPhysical);
+    assert(__Device(translated)->DoorbellAddress == Arm64ItsDoorbellTranslated);
+    assert(g_doorbellLookups == 0);
+
+    // The physical device writes to GITS_TRANSLATER and never asks.
+    assert(__Allocate(physical, 0, &resource) == OS_EOK);
+    assert(resource.Message.Address == DOORBELL_UNIT0 && g_doorbellLookups == 0);
+
+    // The domain of the translated device maps the doorbell page at 0x100000.
+    g_doorbellStatus = OS_EOK;
+    g_doorbellDeviceAddress = 0x100000;
+    assert(__Allocate(translated, 0, &resource) == OS_EOK);
+    assert(resource.Message.Address == 0x100040ULL && resource.Message.Data == 0);
+    assert(resource.TableIndex == FIRST_LPI + 1 && __ModelTranslate(0, DEVICE_B, 0) == FIRST_LPI + 1);
+    assert(g_doorbellLookups == 1 && g_doorbellSegment == 0 && g_doorbellRequesterId == 0x0110);
+    assert(g_doorbellPage == MODEL_ITS_BASE(0) + 0x10000ULL);
+
+    // The domain is gone. The allocation fails with the lookup's answer and
+    // leaves the event free, takes no LPI and sends no command.
+    g_doorbellStatus = OS_ENOENT;
+    commands = g_its[0].CommandsRun;
+    allocations = g_poolAllocationCount;
+    assert(__Allocate(translated, 1, &resource) == OS_ENOENT);
+    assert(g_doorbellLookups == 2 && g_its[0].CommandsRun == commands && g_poolAllocationCount == allocations);
+    assert(__EventState(translated, 1) == ItsEventFree && !__LpiTaken(FIRST_LPI + 2));
+    assert(__LogCount(OSSYSLOGLEVEL_ERROR, "GICv3 ITS 0: DeviceID 9000 EventID 1 (segment 0 requester 0110) gets no "
+        "message, the DMA domain of the function does not map doorbell page 8090000") == 1);
+
+    // A new domain gives the page another address, which the next message
+    // gets. The physical device still never asks.
+    g_doorbellStatus = OS_EOK;
+    g_doorbellDeviceAddress = 0x200000;
+    assert(__Allocate(translated, 1, &resource) == OS_EOK);
+    assert(resource.Message.Address == 0x200040ULL && resource.TableIndex == FIRST_LPI + 2);
+    assert(__Allocate(physical, 1, &resource) == OS_EOK);
+    assert(resource.Message.Address == DOORBELL_UNIT0 && g_doorbellLookups == 3);
+}
+
 int
 main(void)
 {
@@ -966,6 +1043,7 @@ main(void)
     __TestReuseAfterTeardown();
     __TestTwoDevices();
     __TestCachedItt();
+    __TestTranslatedDoorbell();
     puts("GICv3 ITS device records, allocation, enable, release and failure tests: PASS");
     return 0;
 }

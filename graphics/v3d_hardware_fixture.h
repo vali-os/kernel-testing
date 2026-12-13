@@ -80,6 +80,16 @@ V3dHwStart(
     _In_    enum V3dModelGpu     gpu);
 
 /**
+ * @brief The part of V3dHwStart after V3dHwPrepare: create the backend, then
+ *        the core and the extension with the limits of the setup, and two
+ *        clients. A test that needs other limits changes fixture->Setup
+ *        between the two calls. Failures abort the test.
+ */
+void
+V3dHwStartPrepared(
+    _InOut_ struct V3dHwFixture* fixture);
+
+/**
  * @brief Destroy the core, the extension and the backend, and check that no
  *        DMA buffer, DMA mapping, device use or SHM storage is left.
  */

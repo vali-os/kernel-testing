@@ -102,6 +102,36 @@ def main():
                  "",
                  b"MemorySpaceUnmap(&g_space, clone, PAGE_SIZE) == OS_EOK",
                  "unmap a clone from the address it returned"),
+                # A clone gives its source reference back exactly once.
+                ("kernel/memory/space/unmap.c", "MEMORY_SPACE_UNMAP_SOURCE",
+                 "    releaseStatus = MSCloneSourceRelease(&cloneSource);",
+                 "    releaseStatus = OS_EOK;",
+                 b"__SourceReferences(&first, source) == 1",
+                 "no release on unmap"),
+                ("kernel/memory/space/allocations.c", "MEMORY_SPACE_ALLOCATIONS_SOURCE",
+                 "    if (bitmap_bits_clear_count(&allocation->Pages) == 0) {\n"
+                 "        *cloneSourceOut = allocation->CloneSource;",
+                 "    *cloneSourceOut = allocation->CloneSource;\n"
+                 "    if (bitmap_bits_clear_count(&allocation->Pages) == 0) {",
+                 b"__SourceReferences(&first, source) == 2",
+                 "release on a partial free"),
+                ("kernel/memory/space/map.c", "MEMORY_SPACE_MAP_SOURCE",
+                 "        if (cloneReference == __CloneReferenceHeld) {\n"
+                 "            cleanupStatus = MSCloneSourceRelease(&cloneSource);",
+                 "        if (cloneReference != __CloneReferenceNone) {\n"
+                 "            cleanupStatus = MSCloneSourceRelease(&cloneSource);",
+                 b"__SourceReferences(&first, source) == 2",
+                 "double release after a linked failure"),
+                ("kernel/memory/space/context.c", "MEMORY_SPACE_CONTEXT_SOURCE",
+                 "        status = MSCloneSourceRelease(&allocation->CloneSource);",
+                 "        status = OS_EOK;",
+                 b"__SourceReferences(&first, source) == 1",
+                 "no release at context destroy"),
+                ("kernel/memory/space/context.c", "MEMORY_SPACE_CONTEXT_SOURCE",
+                 " &&\n        allocation->CloneSource.ContextID != msContext->Security.GlobalHandleID",
+                 "",
+                 b"g_contextAcquireCount == 0",
+                 "release attempted for the dying context itself"),
             )
             for path, macro, before, after, assertion, name in clone_mutants:
                 source = (ROOT / path).read_text()

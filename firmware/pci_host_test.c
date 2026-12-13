@@ -57,9 +57,11 @@ static void* __Rp1Calloc(size_t count, size_t size);
 static void* __PciCalloc(size_t count, size_t size);
 #define calloc __PciCalloc
 #include "../../services/deviced/bus/pci/host-windows.c"
-// PciAcpiQuery asks the AcpiQueryPci fake below, as when the kernel runs AML.
-#include "../../services/deviced/bus/pci/acpi-query.c"
-#include "../../services/deviced/bus/pci/host.c"
+// The PCI code asks the PciAcpiQuery fake below (bus/pci/acpi-query.h).
+#ifndef PCI_HOST_SOURCE
+#define PCI_HOST_SOURCE "../../services/deviced/bus/pci/host.c"
+#endif
+#include PCI_HOST_SOURCE
 #include "../../services/deviced/bus/pci/scan.c"
 #include "../../services/deviced/bus/pci/discovery.c"
 #include "../../services/deviced/bus/pci/discovery-acpi.c"
@@ -83,10 +85,16 @@ static void* __PciDescriptionCalloc(size_t count, size_t size);
 #include "../../services/deviced/bus/pci/msix.c"
 #include "../../services/deviced/bus/pci/msix-device.c"
 #include "../../services/deviced/bus/pci/interrupts.c"
-#include "../../services/deviced/bus/pci/config.c"
+#ifndef PCI_CONFIG_SOURCE
+#define PCI_CONFIG_SOURCE "../../services/deviced/bus/pci/config.c"
+#endif
+#include PCI_CONFIG_SOURCE
 #include "../../services/deviced/bus/pci/isolation.c"
 #include "../../services/deviced/bus/pci/hosts/ecam.c"
-#include "../../services/deviced/bus/pci/hosts/legacy.c"
+#ifndef PCI_LEGACY_SOURCE
+#define PCI_LEGACY_SOURCE "../../services/deviced/bus/pci/hosts/legacy.c"
+#endif
+#include PCI_LEGACY_SOURCE
 #include "../../services/deviced/bus/pci/hosts/broadcom/host.c"
 #include "../../services/deviced/bus/pci/hosts/broadcom/bcm.c"
 #include "../../services/deviced/bus/pci/hosts/broadcom/bcm2711.c"
@@ -258,6 +266,12 @@ static unsigned int g_lockDepth;
 static unsigned int g_firmwareUnmaps;
 static size_t g_defaultConfigValue = 0x1234;
 static struct usched_mtx* g_lockedMutex;
+// Set by pci_config_access_test.inc: a configuration access that reaches the
+// fake I/O must hold the PCI critical section (PciConfigRead), and on the
+// legacy ports also the lock of the port pair.
+static int g_expectPciLock;
+static int g_expectPortLock;
+static size_t g_lastWriteValue;
 static long g_delayMilliseconds;
 static size_t g_failedWrite = SIZE_MAX;
 static unsigned int g_bcmConfigAccesses;
@@ -311,6 +325,15 @@ AcpiQueryStatus(AcpiDescriptor_t* descriptor)
     descriptor->Version = ACPI_VERSION_6_0;
     descriptor->BootFlags = ACPI_IA_LEGACY_DEVICES;
     return OS_EOK;
+}
+
+// fixed.c asks the ACPI device bus first. These tests have no namespace.
+enum AcpiBusIdAnswer
+AcpiBusListsId(const char* const* ids, uint32_t count)
+{
+    (void)ids;
+    (void)count;
+    return AcpiBusIdNotListed;
 }
 
 oserr_t
@@ -715,7 +738,7 @@ DeviceIoDestroy(DeviceIo_t* io)
 // Root metadata is independent of MCFG in production. This fixture mirrors
 // allocations by default; dedicated ACPI fixtures exercise split-root coverage.
 oserr_t
-AcpiQueryPci(const struct AcpiPciQuery* query, union AcpiPciResult* result)
+PciAcpiQuery(const struct AcpiPciQuery* query, union AcpiPciResult* result)
 {
     if (g_splitRoots) {
         if (query->Type == AcpiPciQueryRoot && query->Index < 2) {
@@ -766,6 +789,23 @@ __TestHostTranslate(PciHost_t* host, uint32_t space, uint64_t address, uint64_t 
         space, 8, address, length, physical);
 }
 
+// The locks a configuration access must hold, when a test asks for them.
+static void
+__CheckConfigLocks(
+    _In_ DeviceIo_t* io)
+{
+    if (g_expectPciLock) {
+        CHECK(g_lockDepth >= 1 && g_lockStack[0] == &g_pciDevicesLock);
+    }
+#ifdef __OSCONFIG_HAS_LEGACY_PCI
+    if (g_expectPortLock && io->Type == DeviceIoPortBased) {
+        CHECK(g_lockedMutex == &g_legacyPortLock);
+    }
+#else
+    (void)io;
+#endif
+}
+
 size_t
 DeviceIoRead(DeviceIo_t* io, size_t offset, size_t width)
 {
@@ -800,6 +840,7 @@ DeviceIoRead(DeviceIo_t* io, size_t offset, size_t width)
         }
         return (value >> ((offset & 3) * 8)) & (UINT32_MAX >> ((4 - width) * 8));
     }
+    __CheckConfigLocks(io);
     g_selectedIo = io;
     g_ioOffset = offset;
     return g_defaultConfigValue;
@@ -917,8 +958,10 @@ DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
         }
         return OS_EOK;
     }
+    __CheckConfigLocks(io);
     g_selectedIo = io;
     g_ioOffset = offset;
+    g_lastWriteValue = value;
     return OS_EOK;
 }
 
@@ -3106,6 +3149,7 @@ __ResourceDescriptions(void)
 #include "pci_assignment_publication_test.inc"
 #include "startup_recovery_test.inc"
 #include "startup_outcome_test.inc"
+#include "pci_config_access_test.inc"
 
 int
 main(
@@ -3145,6 +3189,12 @@ main(
         __PublicationHardwareRetry();
         __PublicationIoRetry();
         __StartupOutcomes();
+        return 0;
+    }
+    // pci-config-access-test.sh runs the configuration access by address
+    // alone, against changed copies of config.c, host.c and legacy.c.
+    if (argc == 2 && !strcmp(argv[1], "--config-access-only")) {
+        __ConfigAccessByAddress();
         return 0;
     }
     if (argc == 4 && !strcmp(argv[3], "--bcm2712-only")) {
@@ -3211,6 +3261,7 @@ main(
     __BcmDmaWindows();
     __BcmMultipleHosts();
     __EcamMultipleHosts();
+    __ConfigAccessByAddress();
     for (index = 0; index < length; index++) {
         CHECK(__EnumerateFixture(fixture.Bytes, index, __Host, NULL) != OS_EOK);
     }

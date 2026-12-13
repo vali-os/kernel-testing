@@ -36,7 +36,7 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
         'services/deviced/bus/rp1/publish.c',
         'services/deviced/bus/pci/device.c', 'services/deviced/bus/pci/publish.c',
         'librt/libddk/devices/resources.c', 'librt/libddk/devices/ethernet.c',
-        'services/deviced/core/io.c', 'services/deviced/main.c',
+        'services/deviced/core/io.c', 'services/deviced/core/interrupt-leases.c', 'services/deviced/main.c',
         'services/deviced/bus/pci/discovery.c', 'services/deviced/bus/pci/discovery-acpi.c',
         'services/deviced/bus/pci/discovery-dt.c', 'services/deviced/bus/pci/discovery-ecam.c',
         'services/deviced/bus/pci/discovery-legacy.c', 'services/deviced/bus/pci/scan.c',

@@ -130,6 +130,23 @@ def notify(target, value):
     return b'\x86' + target + value
 
 
+def increment(target):
+    """Increment: adds one to a named integer, for example to count calls."""
+    return b'\x75' + target
+
+
+def acquire(mutex, timeout):
+    """Acquire: takes a mutex, waiting at most timeout milliseconds (0xFFFF
+    waits for ever). \\_GL is the global lock. As a value it is true when the
+    wait timed out."""
+    return b'\x5b\x23' + mutex + timeout.to_bytes(2, 'little')
+
+
+def release(mutex):
+    """Release: gives a mutex back."""
+    return b'\x5b\x27' + mutex
+
+
 def reference(path):
     """A name used as a value, for example a link device in a _PRT entry or a
     named object that Store reads."""
@@ -195,11 +212,121 @@ def qword_memory(minimum, maximum, translation=0, prefetchable=False):
                                  maximum - minimum + 1)
 
 
-def extended_interrupt(*interrupts, level=True, active_high=True, shared=True, consumer=True):
+def fixed_memory32(base, length, writable=True):
+    """A Memory32Fixed descriptor, the register range of a device."""
+    return b'\x86' + struct.pack('<HBII', 9, 1 if writable else 0, base, length)
+
+
+def extended_interrupt(*interrupts, level=True, active_high=True, shared=True, consumer=True, wake=False,
+                       source=None):
+    """An Extended Interrupt descriptor. source names another interrupt
+    controller (a ResourceSource), as a device behind a GPIO controller
+    would."""
     flags = (0x01 if consumer else 0) | (0 if level else 0x02) | (0 if active_high else 0x04) | \
-        (0x08 if shared else 0)
-    return b'\x89' + struct.pack('<HBB', 2 + 4 * len(interrupts), flags, len(interrupts)) + \
-        b''.join(struct.pack('<I', value) for value in interrupts)
+        (0x08 if shared else 0) | (0x10 if wake else 0)
+    tail = b'' if source is None else b'\x00' + source.encode('ascii') + b'\x00'
+    return b'\x89' + struct.pack('<HBB', 2 + 4 * len(interrupts) + len(tail), flags, len(interrupts)) + \
+        b''.join(struct.pack('<I', value) for value in interrupts) + tail
+
+
+def memory24(base, length, writable=True):
+    """A Memory24 descriptor. Address and length are in units of 256 bytes."""
+    return b'\x81' + struct.pack('<HBHHHH', 9, 1 if writable else 0, base >> 8, base >> 8, 1, length >> 8)
+
+
+def memory32(base, length, writable=True):
+    """A Memory32 descriptor with a fixed base (minimum equals maximum)."""
+    return b'\x85' + struct.pack('<HBIIII', 17, 1 if writable else 0, base, base, 1, length)
+
+
+def word_memory(minimum, maximum, producer=False):
+    """A WordMemory address descriptor."""
+    flags = 0x0c | (0 if producer else 0x01)
+    return b'\x88' + struct.pack('<HBBBHHHHH', 13, 0, flags, 0x01, 0, minimum, maximum, 0, maximum - minimum + 1)
+
+
+def word_io(minimum, maximum, producer=False):
+    """A WordIO address descriptor."""
+    flags = 0x0c | (0 if producer else 0x01)
+    return b'\x88' + struct.pack('<HBBBHHHHH', 13, 1, flags, 0x03, 0, minimum, maximum, 0, maximum - minimum + 1)
+
+
+def qword_memory_consumer(minimum, maximum):
+    """A QWordMemory address descriptor that the device uses."""
+    return b'\x8a' + struct.pack('<HBBBQQQQQ', 43, 0, 0x0d, 0x03, 0, minimum, maximum, 0, maximum - minimum + 1)
+
+
+def extended_memory(minimum, maximum, producer=False):
+    """An ExtendedMemory address descriptor."""
+    flags = 0x0c | (0 if producer else 0x01)
+    return b'\x8b' + struct.pack('<HBBBBBQQQQQQ', 53, 0, flags, 0x03, 1, 0, 0, minimum, maximum, 0,
+                                 maximum - minimum + 1, 0)
+
+
+def io(base, length):
+    """An IO descriptor with 16-bit decode and a fixed base."""
+    return b'\x47' + struct.pack('<BHHBB', 1, base, base, 1, length)
+
+
+def fixed_io(base, length):
+    """A FixedIO descriptor."""
+    return b'\x4b' + struct.pack('<HB', base, length)
+
+
+def irq(*numbers, edge=True, active_high=True, shared=False, wake=False):
+    """A legacy IRQ descriptor (with its flags byte) for ISA IRQs 0 to 15."""
+    mask = 0
+    for number in numbers:
+        mask |= 1 << number
+    flags = (0x01 if edge else 0) | (0 if active_high else 0x08) | (0x10 if shared else 0) | (0x20 if wake else 0)
+    return b'\x23' + struct.pack('<HB', mask, flags)
+
+
+def generic_register(address, space=0):
+    """A Generic Register descriptor, as the processor idle states use."""
+    return b'\x82' + struct.pack('<HBBBBQ', 12, space, 32, 0, 3, address)
+
+
+def _gpio(connection_type, controller, pins, interrupt_flags):
+    """A GPIO connection descriptor (GpioInt or GpioIo) with the pin table and
+    the controller path after the 23 byte header."""
+    pin_table = b''.join(struct.pack('<H', pin) for pin in pins)
+    name = controller.encode('ascii') + b'\x00'
+    pin_offset = 23
+    name_offset = pin_offset + len(pin_table)
+    vendor_offset = name_offset + len(name)
+    body = struct.pack('<BBHHBHHHBHHH', 1, connection_type, 0x01, interrupt_flags, 0, 0, 0, pin_offset, 0,
+                       name_offset, vendor_offset, 0) + pin_table + name
+    return b'\x8c' + struct.pack('<H', len(body)) + body
+
+
+def gpio_int(controller, *pins, level=False, active_high=True, shared=False):
+    flags = (0 if level else 0x01) | (0 if active_high else 0x02) | (0x08 if shared else 0)
+    return _gpio(0, controller, pins, flags)
+
+
+def gpio_io(controller, *pins):
+    return _gpio(1, controller, pins, 0x03)
+
+
+def _serial_bus(bus_type, controller, type_flags, type_data):
+    """A serial bus connection descriptor that the device uses (ACPI 6.5,
+    6.4.3.8.2), with the controller path after the type data."""
+    name = controller.encode('ascii') + b'\x00'
+    body = struct.pack('<BBBBHBH', 2, 0, bus_type, 0x02, type_flags, 1, len(type_data)) + type_data + name
+    return b'\x8e' + struct.pack('<H', len(body)) + body
+
+
+def i2c_serial_bus(controller, address, speed):
+    return _serial_bus(1, controller, 0, struct.pack('<IH', speed, address))
+
+
+def spi_serial_bus(controller, chip_select, speed):
+    return _serial_bus(2, controller, 0, struct.pack('<IBBBH', speed, 8, 0, 0, chip_select))
+
+
+def uart_serial_bus(controller, baud):
+    return _serial_bus(3, controller, 0x30, struct.pack('<IHHBB', baud, 64, 64, 0, 0))
 
 
 def resource_template(*descriptors):

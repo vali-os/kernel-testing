@@ -7,8 +7,10 @@
 #include "transport.h"
 #include "../../modules/graphics/common/private.h"
 #include <aio.h>
+#include <os/shm.h>
 #include <os/types/syslog.h>
 #include <assert.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <stdio.h>
@@ -21,6 +23,16 @@
 #define FIXTURE_CALL_STEPS   1000U
 // Steps the driver may take to finish a release that was busy.
 #define FIXTURE_DRAIN_STEPS  1000U
+
+// Room for one formatted line, more than any line of the program or the
+// driver, and how every line of the program starts.
+#define FIXTURE_LOG_BYTES          1024U
+#define FIXTURE_PROGRAM_LINE_START "v3d-"
+
+// Feature bit 9 of describe_gpu (graphics_v3d.gr): session jobs.
+#define FIXTURE_FEATURE_SESSION_JOBS (UINT64_C(1) << 9)
+// Feature bit 3 of get_device (graphics.gr): client views without access calls.
+#define FIXTURE_FEATURE_VIEWS_ANY_TIME (UINT64_C(1) << 3)
 
 struct V3dProgramFixture g_v3dProgram;
 
@@ -71,6 +83,60 @@ __RELEASE_WRAPPER(release_context, V3dProgramReleasedContext)
 __RELEASE_WRAPPER(close, V3dProgramReleasedSession)
 
 /////////////////////////////////////////////////////////////////////////////
+// The log.
+
+void
+__real_OSSysLogWrite(
+    _In_ enum OSSysLogLevel level,
+    _In_ const char*        format,
+    ...);
+
+/**
+ * Counts the lines of the program (ProgramLines), then hands the line to
+ * the host's OSSysLogWrite (testing/fence_test_logging.c), which keeps the
+ * length of the longest one. The line is formatted here once, so the host
+ * function gets it as one argument, with the same length.
+ */
+void
+__wrap_OSSysLogWrite(
+    _In_ enum OSSysLogLevel level,
+    _In_ const char*        format,
+    ...)
+{
+    char    message[FIXTURE_LOG_BYTES];
+    va_list arguments;
+    int     length;
+
+    va_start(arguments, format);
+    length = vsnprintf(message, sizeof(message), format, arguments);
+    va_end(arguments);
+    assert(length >= 0 && (size_t)length < sizeof(message));
+    if (strncmp(message, FIXTURE_PROGRAM_LINE_START, strlen(FIXTURE_PROGRAM_LINE_START)) == 0) {
+        g_v3dProgram.ProgramLines++;
+    }
+    __real_OSSysLogWrite(level, "%s", message);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The worker.
+
+/**
+ * One worker step of the module as the service's security group, then the
+ * GPU stand-in of the test.
+ */
+static void
+__WorkerStep(void)
+{
+    uuid_t previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+
+    V3dModuleStep(&g_v3dProgram.Module);
+    if (g_v3dProgram.Hooks.AfterStep != NULL) {
+        g_v3dProgram.Hooks.AfterStep();
+    }
+    GraphicsShmHostSwitchGroup(previous);
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // The driver's answers and the program's requests.
 
 int
@@ -79,7 +145,10 @@ __real_ctt_graphics_v3d_describe_gpu_response(
     _In_    oserr_t                     status,
     _In_    struct ctt_graphicsv3dinfo* info);
 
-/** describe_gpu as the driver answers it, or with major version 5 and minor 0. */
+/**
+ * describe_gpu as the driver answers it, or with major version 5 and minor
+ * 0, or without feature bit 9 (session jobs).
+ */
 int
 __wrap_ctt_graphics_v3d_describe_gpu_response(
     _In_    struct gracht_message*      message,
@@ -92,7 +161,52 @@ __wrap_ctt_graphics_v3d_describe_gpu_response(
         reply.Core0Ident0 = (reply.Core0Ident0 & 0x00FFFFFFU) | (5U << 24);
         reply.Core0Ident1 &= ~0xFU;
     }
+    if (status == OS_EOK && g_v3dProgram.Features == V3dProgramFeaturesListJobsOnly) {
+        reply.Features &= ~FIXTURE_FEATURE_SESSION_JOBS;
+    }
     return __real_ctt_graphics_v3d_describe_gpu_response(message, status, &reply);
+}
+
+int
+__real_ctt_graphics_get_device_response(
+    _In_    struct gracht_message*         message,
+    _In_    oserr_t                        status,
+    _In_    struct ctt_graphicsdeviceinfo* info);
+
+/** get_device as the driver answers it, or with feature bit 3 clear. */
+int
+__wrap_ctt_graphics_get_device_response(
+    _In_    struct gracht_message*         message,
+    _In_    oserr_t                        status,
+    _In_    struct ctt_graphicsdeviceinfo* info)
+{
+    struct ctt_graphicsdeviceinfo reply = *info;
+
+    if (status == OS_EOK && g_v3dProgram.ViewsBit == V3dProgramViewsBitClear) {
+        reply.Features &= ~FIXTURE_FEATURE_VIEWS_ANY_TIME;
+    }
+    return __real_ctt_graphics_get_device_response(message, status, &reply);
+}
+
+int
+__real_ctt_graphics_get_resource_limits_response(
+    _In_    struct gracht_message*             message,
+    _In_    oserr_t                            status,
+    _In_    struct ctt_graphicsresourcelimits* limits);
+
+/** get_resource_limits as the driver answers it, or with MaxBuffersAnswer buffers. */
+int
+__wrap_ctt_graphics_get_resource_limits_response(
+    _In_    struct gracht_message*             message,
+    _In_    oserr_t                            status,
+    _In_    struct ctt_graphicsresourcelimits* limits)
+{
+    struct ctt_graphicsresourcelimits reply = *limits;
+
+    if (status == OS_EOK && g_v3dProgram.MaxBuffersAnswer != 0) {
+        reply.MaxBuffers = g_v3dProgram.MaxBuffersAnswer;
+    }
+    return __real_ctt_graphics_get_resource_limits_response(message, status, &reply);
 }
 
 int
@@ -137,7 +251,7 @@ __wrap_ctt_graphics_create_buffer(
     _In_    const uint64_t                       size)
 {
     g_v3dProgram.BufferCreates++;
-    g_graphicsShmHost.FailCreate = g_v3dProgram.BufferCreates == g_v3dProgram.FailBufferCreate;
+    g_graphicsDmaHost.FailCreateStorage = g_v3dProgram.BufferCreates == g_v3dProgram.FailBufferCreate;
     return __real_ctt_graphics_create_buffer(client, context, session, creationId, size);
 }
 
@@ -156,7 +270,7 @@ __wrap_ctt_graphics_create_buffer_result(
     _Out_   oserr_t*                       status,
     _Out_   struct ctt_graphicsobjectref*  buffer)
 {
-    g_graphicsShmHost.FailCreate = false;
+    g_graphicsDmaHost.FailCreateStorage = false;
     return __real_ctt_graphics_create_buffer_result(client, context, status, buffer);
 }
 
@@ -187,6 +301,10 @@ __wrap_ctt_graphics_v3d_submit_cl(
 {
     assert(commands->Accesses_count <= V3D_PROGRAM_MAX_ACCESSES);
     assert(g_v3dProgram.Submits < V3D_PROGRAM_MAX_JOBS);
+    if (g_v3dProgram.Window == V3dProgramWindowNotOpened) {
+        g_v3dProgram.Window = V3dProgramWindowOpen;
+        g_v3dProgram.LinesAtWindowOpen = g_v3dProgram.ProgramLines;
+    }
     g_v3dProgram.SentAt[g_v3dProgram.Submits++] = g_v3dProgram.Module.Now;
     g_v3dProgram.Commands = *commands;
     memcpy(g_v3dProgram.Accesses, commands->Accesses, commands->Accesses_count * sizeof(commands->Accesses[0]));
@@ -196,6 +314,33 @@ __wrap_ctt_graphics_v3d_submit_cl(
     g_v3dProgram.SubmitMessage = context;
     g_v3dProgram.Module.Now += g_v3dProgram.SubmitClockStepNs;
     return __real_ctt_graphics_v3d_submit_cl(client, context, session, version, jobContext, requestId, commands);
+}
+
+int
+__real_ctt_graphics_wait_completion(
+    _In_    gracht_client_t*                     client,
+    _In_    struct gracht_message_context*       context,
+    _In_    const struct ctt_graphicssessionref* session,
+    _In_    const struct ctt_graphicsobjectref*  completion,
+    _In_    const uint64_t                       deadline);
+
+/**
+ * Notes the first wait of the quiet window whose deadline has passed
+ * already, the busy step of the write-while-busy test. The window closes
+ * when its answer is read.
+ */
+int
+__wrap_ctt_graphics_wait_completion(
+    _In_    gracht_client_t*                     client,
+    _In_    struct gracht_message_context*       context,
+    _In_    const struct ctt_graphicssessionref* session,
+    _In_    const struct ctt_graphicsobjectref*  completion,
+    _In_    const uint64_t                       deadline)
+{
+    if (g_v3dProgram.Window == V3dProgramWindowOpen && deadline <= g_v3dProgram.Module.Now) {
+        g_v3dProgram.Window = V3dProgramWindowWaitSent;
+    }
+    return __real_ctt_graphics_wait_completion(client, context, session, completion, deadline);
 }
 
 int
@@ -218,6 +363,12 @@ __wrap_ctt_graphics_wait_completion_result(
     _Out_   oserr_t*                       result)
 {
     int read = __real_ctt_graphics_wait_completion_result(client, context, status, result);
+
+    // The program logs its answer to the busy step only after this read.
+    if (g_v3dProgram.Window == V3dProgramWindowWaitSent) {
+        g_v3dProgram.Window = V3dProgramWindowClosed;
+        g_v3dProgram.LinesInWindow = g_v3dProgram.ProgramLines - g_v3dProgram.LinesAtWindowOpen;
+    }
 
     if (read == 0 && *status == OS_EOK) {
         assert(g_v3dProgram.Ended < V3D_PROGRAM_MAX_JOBS);
@@ -243,8 +394,16 @@ __wrap_ctt_graphics_export_buffer_view(
     _In_    const struct ctt_graphicsobjectref*  buffer,
     _In_    const enum ctt_graphicsviewaccess    access)
 {
+    const struct V3dModel* model = &g_v3dProgram.Module.Model;
+    uint32_t               i;
+
+    for (i = 0; i < g_v3dProgram.StepsBeforeExport; i++) {
+        __WorkerStep();
+    }
     assert(g_v3dProgram.ViewCount < V3D_PROGRAM_MAX_VIEWS);
-    g_v3dProgram.Views[g_v3dProgram.ViewCount++] = (struct V3dProgramView) { *buffer, access };
+    g_v3dProgram.Views[g_v3dProgram.ViewCount++] = (struct V3dProgramView) {
+        *buffer, access, model->Render.Starts, model->Render.State
+    };
     return __real_ctt_graphics_export_buffer_view(client, context, session, buffer, access);
 }
 
@@ -332,6 +491,71 @@ __wrap_DMAEndUse(
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// The CPU access calls of the program.
+
+oserr_t __real_SHMAccessOpen(const OSHandle_t*, size_t, size_t, struct SHMAccessSession*);
+oserr_t __real_SHMAccessBeginCpu(struct SHMAccessSession*, enum SHMCpuAccess, enum SHMWaitMode,
+                                 const OSTimestamp_t*);
+oserr_t __real_SHMAccessEndCpu(struct SHMAccessSession*);
+oserr_t __real_SHMAccessClose(struct SHMAccessSession*);
+
+/**
+ * Whether a call comes from the program. The program runs as its own
+ * security group (V3dProgramRun), and the service as the service group.
+ */
+static bool
+__CalledByProgram(void)
+{
+    return g_graphicsShmHost.CurrentGroup != GRAPHICS_SHM_HOST_SERVICE_GROUP;
+}
+
+oserr_t
+__wrap_SHMAccessOpen(
+    _In_    const OSHandle_t*        buffer,
+    _In_    size_t                   offset,
+    _In_    size_t                   length,
+    _InOut_ struct SHMAccessSession* session)
+{
+    if (__CalledByProgram()) {
+        g_v3dProgram.AccessCalls.Opens++;
+    }
+    return __real_SHMAccessOpen(buffer, offset, length, session);
+}
+
+oserr_t
+__wrap_SHMAccessBeginCpu(
+    _In_ struct SHMAccessSession* session,
+    _In_ enum SHMCpuAccess        access,
+    _In_ enum SHMWaitMode         mode,
+    _In_ const OSTimestamp_t*     deadline)
+{
+    if (__CalledByProgram()) {
+        g_v3dProgram.AccessCalls.Begins++;
+    }
+    return __real_SHMAccessBeginCpu(session, access, mode, deadline);
+}
+
+oserr_t
+__wrap_SHMAccessEndCpu(
+    _In_ struct SHMAccessSession* session)
+{
+    if (__CalledByProgram()) {
+        g_v3dProgram.AccessCalls.Ends++;
+    }
+    return __real_SHMAccessEndCpu(session);
+}
+
+oserr_t
+__wrap_SHMAccessClose(
+    _InOut_ struct SHMAccessSession* session)
+{
+    if (__CalledByProgram()) {
+        g_v3dProgram.AccessCalls.Closes++;
+    }
+    return __real_SHMAccessClose(session);
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // The transport the program is given.
 
 /** Handles every request that has arrived, as the service would. */
@@ -404,12 +628,7 @@ __Await(
             return OS_EOK;
         }
 
-        previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
-        V3dModuleStep(&g_v3dProgram.Module);
-        if (g_v3dProgram.Hooks.AfterStep != NULL) {
-            g_v3dProgram.Hooks.AfterStep();
-        }
-        GraphicsShmHostSwitchGroup(previous);
+        __WorkerStep();
     }
     fprintf(stderr, "v3d program fixture: a call waited for more than %u worker steps\n", step);
     abort();
@@ -464,6 +683,8 @@ V3dProgramStart(
     };
     g_v3dProgram.Hooks = *hooks;
     g_v3dProgram.Identity = V3dProgramIdentityOfTheModel;
+    g_v3dProgram.Features = V3dProgramFeaturesOfTheDriver;
+    g_v3dProgram.ViewsBit = V3dProgramViewsBitOfTheDriver;
     g_v3dProgram.RefusedRelease = V3dProgramReleasedNone;
     g_v3dProgram.RefusedStatus = OS_EUNKNOWN;
     __TakeCounts(&g_v3dProgram.Before);

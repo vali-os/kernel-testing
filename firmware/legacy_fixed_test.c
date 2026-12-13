@@ -1,5 +1,9 @@
 // The fixed legacy devices of a PC as a step of device startup: when the PS/2
 // controller is registered, that it happens once, and what a failure leaves.
+// The namespace decides before the boot flags (D27 of
+// docs/acpi-device-bus-design.md). No QEMU machine reaches the boot flag
+// rule, as q35 and pc both list the PS/2 devices, so only this test covers
+// it.
 #include "../../services/deviced/bus/legacy/fixed.c"
 #include <stdio.h>
 
@@ -12,6 +16,18 @@ static oserr_t      g_createStatus;
 static oserr_t      g_portStatus;
 static unsigned int g_created;
 static Device_t*    g_registered;
+
+static enum AcpiBusIdAnswer g_busAnswer = AcpiBusIdNotListed;
+static unsigned int         g_busQueries;
+
+enum AcpiBusIdAnswer
+AcpiBusListsId(const char* const* ids, uint32_t count)
+{
+    // The IDs of ps2.yaml.
+    CHECK(count == 2 && !strcmp(ids[0], "PNP0303") && !strcmp(ids[1], "PNP0F13"));
+    g_busQueries++;
+    return g_busAnswer;
+}
 
 // The step logs what it decides. The test checks results, so lines are dropped.
 void
@@ -126,6 +142,29 @@ main(void)
     CHECK(__Enumerate(OS_EOK, 0, &result) == 0 && result.Outcome == DmStartupComplete);
     g_portStatus = OS_EOK;
 
-    puts("Legacy fixed devices: PS/2 policy, single run, ACPI retry and failed registration passed");
+    // Before the bus has walked the namespace the step waits, asks ACPI
+    // nothing and settles nothing.
+    queries = g_acpiQueries;
+    g_busQueries = 0;
+    g_busAnswer = AcpiBusIdNotKnownYet;
+    CHECK(__Enumerate(OS_EOK, 0, &result) == 0);
+    CHECK(result.Outcome == DmStartupRetry && g_legacyStartup == __LegacyStartupPending);
+    CHECK(g_acpiQueries == queries);
+    // A namespace that lists a PS/2 device: the bus binds it, so nothing is
+    // registered here, whatever the boot flags say.
+    g_busAnswer = AcpiBusIdListed;
+    LegacyEnumerate(&result);
+    CHECK(g_created == 4 && result.Outcome == DmStartupComplete && g_legacyStartup == __LegacyStartupDone);
+    CHECK(g_acpiQueries == queries);
+    // Once settled, the step asks nothing again.
+    LegacyEnumerate(&result);
+    CHECK(g_busQueries == 2);
+    // A namespace without one: the boot flags decide.
+    g_busAnswer = AcpiBusIdNotListed;
+    CHECK(__Enumerate(OS_EOK, ACPI_IA_8042, &result) == 1 && result.Outcome == DmStartupComplete);
+    __FreeRegistered();
+    CHECK(__Enumerate(OS_EOK, ACPI_IA_LEGACY_DEVICES, &result) == 0);
+    puts("Legacy fixed devices: PS/2 policy, single run, ACPI retry, failed registration and the namespace "
+         "deciding first passed");
     return 0;
 }

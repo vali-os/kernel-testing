@@ -321,7 +321,7 @@ __CatalogueFailures(void)
             if (status == OS_EOK) ArmSMMUDiscoveryDestroy(&dma);
             ArmIortDestroy(&catalogue);
         }
-        assert(g_allocations == 0 && g_tables == 0 && catalogue == NULL && dma == NULL);
+        assert(g_allocations == 0 && catalogue == NULL && dma == NULL);
         if (status == OS_EOK) break;
         assert(status == OS_EOOM);
         failures++;
@@ -361,11 +361,11 @@ __SharedCatalogue(void)
             __Root(group, 0, 0, 65535, 0);
             __Finish();
             assert(ArmIortGetCatalogue(&first) == OS_ENOENT && first == NULL);
-            if (missing) g_tableStatus = AE_NOT_FOUND;
+            if (missing) g_tableStatus = OS_ENOENT;
             assert(ArmIortInitialize() == (missing ? OS_ENOENT : OS_EOK));
-            g_tableStatus = AE_ERROR;
+            g_tableStatus = OS_EUNKNOWN;
             assert(ArmIortInitialize() == (missing ? OS_ENOENT : OS_EOK));
-            assert(g_getCalls == before + 1 && g_tables == 0);
+            assert(g_getCalls == before + 1);
             assert(ArmIortGetCatalogue(NULL) == OS_EINVALPARAMS);
             if (missing) {
                 assert(ArmIortGetCatalogue(&first) == OS_ENOENT && first == NULL);

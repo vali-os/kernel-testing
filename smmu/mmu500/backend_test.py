@@ -97,7 +97,7 @@ def compile_target(output):
     shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
     for source in list((ROOT / BACKEND).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
-    for name in ("smmu500", "private", "registers"):
+    for name in ("smmu500", "private", "registers", "firmware-state"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / BACKEND / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
@@ -290,6 +290,54 @@ def run_mutations(output):
          'if (connection->Phase <= SMMU500ConnectionFaultRoutes) {'),
         ('check fault route write acceptance', BACKEND / 'fault.c',
          'if ((observed & mask) != (value & mask)) {', 'if (false) {'),
+        # D20: the read-only check of a unit that is not started. Each change
+        # would let a stream use direct DMA that the unit may translate or
+        # refuse, and must be caught by firmware_state_test.c.
+        ('firmware bank with translation on passes', BACKEND / 'firmware-state.c',
+         '    if ((state->Banks[bank].Control & __SCTLR_TRANSLATES) != 0) {', '    if (false) {'),
+        ('firmware stage 2 fault bank passes', BACKEND / 'firmware-state.c',
+         '    if (__CBAR_TYPE(state->Banks[bank].Attributes) == __CBAR_TYPE_STAGE1_STAGE2_FAULT) {',
+         '    if (false) {'),
+        ('firmware conflict passes', BACKEND / 'firmware-state.c',
+         '    if (matches > 1) {', '    if (false) {'),
+        ('firmware unmatched stream ignores USFCFG', BACKEND / 'firmware-state.c',
+         'return (state->Control & __CR0_UNMATCHED_FAULT) != 0 ? SMMU500StreamFaults : SMMU500StreamBypass;',
+         'return SMMU500StreamBypass;'),
+        ('firmware reserved type passes', BACKEND / 'firmware-state.c',
+         '        default:\n            return SMMU500StreamReservedType;',
+         '        default:\n            return SMMU500StreamBypass;'),
+        ('firmware fault type passes', BACKEND / 'firmware-state.c',
+         '        case __S2CR_TYPE_FAULT:\n            return SMMU500StreamFaults;',
+         '        case __S2CR_TYPE_FAULT:\n            return SMMU500StreamBypass;'),
+        ('firmware bank past the last passes', BACKEND / 'firmware-state.c',
+         '    if (bank >= state->BankCount) {\n        return SMMU500StreamBankOutOfRange;',
+         '    if (false) {\n        return SMMU500StreamBankOutOfRange;'),
+        ('firmware extended stream IDs read', BACKEND / 'firmware-state.c',
+         '    if ((stateOut->Id0 & __IDR0_EXIDS) != 0) {', '    if (false) {'),
+        ('firmware slot limit changed', BACKEND / 'firmware-state.c',
+         'stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS;', 'stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS - 1U;'),
+        ('firmware unread slots ignored', BACKEND / 'firmware-state.c',
+         '        if (state->SlotsRead < state->SlotCount) {', '        if (false) {'),
+        ('firmware slot mask ignored', BACKEND / 'firmware-state.c',
+         '((streamId ^ __SMR_ID(match)) & ~__SMR_MASK(match) & state->StreamIdMask) == 0',
+         '((streamId ^ __SMR_ID(match)) & state->StreamIdMask) == 0'),
+        ('firmware invalid slot matches', BACKEND / 'firmware-state.c',
+         '        if ((match & SMMU500_SMR_VALID) == 0) {\n            continue;', '        if (false) {\n            continue;'),
+        ('firmware wide stream ID passes', BACKEND / 'firmware-state.c',
+         '    if ((streamId & ~state->StreamIdMask) != 0) {', '    if (false) {'),
+        ('firmware CLIENTPD ignored', BACKEND / 'firmware-state.c',
+         '    if ((state->Control & SMMU500_CR0_CLIENTPD) != 0) {', '    if (false) {'),
+        ('firmware bank outside the window read', BACKEND / 'firmware-state.c',
+         'attributes + 4U > windowLength || control + 4U > windowLength', 'false'),
+        ('firmware bank page size ignored', BACKEND / 'firmware-state.c',
+         '(state->Id1 & __IDR1_PAGE_64K) != 0 ? 16U : 12U', '12U'),
+        ('firmware all-ones unit read', BACKEND / 'firmware-state.c',
+         ' || stateOut->Id1 == UINT32_MAX) {', ') {'),
+        ('firmware short window read', BACKEND / 'firmware-state.c',
+         'registers == 0 || windowLength < 0x1000U', 'registers == 0'),
+        ('firmware unreadable unit judged', BACKEND / 'firmware-state.c',
+         '    if (state->Kind != SMMU500FirmwareUnitRead) {\n        return SMMU500StreamUnitUnreadable;',
+         '    if (false) {\n        return SMMU500StreamUnitUnreadable;'),
     )
     for mutation in mutations:
         host_run(output, mutation)

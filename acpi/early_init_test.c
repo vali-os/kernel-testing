@@ -16,8 +16,10 @@
  */
 
 // Exercise the production table initialization and architecture dispatch. The
-// ACPICA boundary is mocked so setup failures and table references are visible.
-#include <acpiinterface.h>
+// kernel's table reader is mocked, so setup failures and the order of the
+// steps are visible.
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <arch/acpi.h>
 #include <machine.h>
 #include <log.h>
@@ -40,11 +42,9 @@ kfree(
     free(pointer);
 }
 
-static ACPI_STATUS g_subsystemStatus;
-static ACPI_STATUS g_tablesStatus;
-static unsigned int g_tableInitializations;
+static oserr_t g_readerStatus;
+static unsigned int g_readerCalls;
 static unsigned int g_tableQueries;
-static unsigned int g_tableReleases;
 static unsigned int g_hookCalls;
 static oserr_t g_hookStatus;
 static int g_hasMadt;
@@ -76,36 +76,26 @@ LogAppendMessage(
     (void)format;
 }
 
-ACPI_STATUS
-AcpiInitializeSubsystem(void)
+oserr_t
+AcpiTablesInitialize(void)
 {
     // Availability must not survive a failed setup attempt. Each test resets
-    // the mocked subsystem; production calls this once during machine startup.
+    // the mocked reader; production calls this once during machine startup.
     assert(AcpiAvailable() == ACPI_NOT_AVAILABLE);
-    return g_subsystemStatus;
+    g_readerCalls++;
+    return g_readerStatus;
 }
 
-ACPI_STATUS
-AcpiInitializeTables(
-    ACPI_TABLE_DESC* initialStorage,
-    UINT32          initialCount,
-    BOOLEAN         allowResize)
-{
-    assert(initialStorage == NULL);
-    assert(initialCount == ACPI_MAX_INIT_TABLES && allowResize);
-    g_tableInitializations++;
-    assert(AcpiAvailable() == ACPI_NOT_AVAILABLE);
-    return g_tablesStatus;
-}
 
-ACPI_STATUS
-AcpiGetTable(
-    char*               signature,
-    UINT32              instance,
-    ACPI_TABLE_HEADER** output)
+oserr_t
+AcpiTableFind(
+    const char*               signature,
+    uint32_t                  instance,
+    const ACPI_TABLE_HEADER** output)
 {
-    (void)instance;
-    assert(g_subsystemStatus == AE_OK && g_tablesStatus == AE_OK);
+    // Every caller asks for the first table of a signature.
+    assert(instance == 0);
+    assert(g_readerStatus == OS_EOK);
     assert(AcpiAvailable() == ACPI_AVAILABLE);
     g_tableQueries++;
     if (!memcmp(signature, ACPI_SIG_MADT, 4) && g_hasMadt) {
@@ -115,17 +105,43 @@ AcpiGetTable(
     } else if (!memcmp(signature, ACPI_SIG_SBST, 4)) {
         *output = &g_sbst;
     } else {
-        return AE_NOT_FOUND;
+        return OS_ENOENT;
     }
-    return AE_OK;
+    return OS_EOK;
+}
+
+// The x86 hook file also holds the BIOS area search for the RSDP, which the
+// reader calls. It never runs here.
+oserr_t
+AcpiTableMapPhysical(
+    uint64_t     physical,
+    size_t       length,
+    const void** mappingOut)
+{
+    (void)physical;
+    (void)length;
+    (void)mappingOut;
+    assert(!"the RSDP search must not run in this test");
+    return OS_ENOTSUPPORTED;
 }
 
 void
-AcpiPutTable(
-    ACPI_TABLE_HEADER* table)
+AcpiTableUnmapPhysical(
+    const void* mapping,
+    size_t      length)
 {
-    assert(table == &g_madt.Header.Header || table == &g_ecdt || table == &g_sbst);
-    g_tableReleases++;
+    (void)mapping;
+    (void)length;
+}
+
+oserr_t
+AcpiTableCheckRootPointer(
+    const void* candidate,
+    size_t      readable)
+{
+    (void)candidate;
+    (void)readable;
+    return OS_ENOENT;
 }
 
 #if defined(TEST_ARM64_HOOK)
@@ -142,7 +158,7 @@ void SetMachineUmaMode(void) {}
 oserr_t
 ArchAcpiInitialize(void)
 {
-    assert(g_tableInitializations == 1);
+    assert(g_readerCalls == 1);
     assert(AcpiAvailable() == ACPI_AVAILABLE);
     g_hookCalls++;
     return g_hookStatus;
@@ -227,11 +243,9 @@ CreateNumaDomain(
 static void
 __Reset(void)
 {
-    g_subsystemStatus = AE_OK;
-    g_tablesStatus = AE_OK;
-    g_tableInitializations = 0;
+    g_readerStatus = OS_EOK;
+    g_readerCalls = 0;
     g_tableQueries = 0;
-    g_tableReleases = 0;
     g_hookCalls = 0;
     g_hookStatus = OS_EOK;
     g_hasMadt = 0;
@@ -245,29 +259,26 @@ __Reset(void)
 int
 main(void)
 {
+    // A reader that finds no tables leaves ACPI unavailable and runs nothing
+    // else.
     __Reset();
-    g_subsystemStatus = AE_ERROR;
-    assert(AcpiInitializeEarly() != OS_EOK);
+    g_readerStatus = OS_ENOENT;
+    assert(AcpiInitializeEarly() == OS_ENOENT);
     assert(AcpiAvailable() == ACPI_NOT_AVAILABLE);
-    assert(!g_tableInitializations && !g_hookCalls && !g_tableQueries);
+    assert(g_readerCalls == 1 && !g_hookCalls && !g_tableQueries);
 
-    __Reset();
-    g_tablesStatus = AE_ERROR;
-    assert(AcpiInitializeEarly() != OS_EOK);
-    assert(AcpiAvailable() == ACPI_NOT_AVAILABLE);
-    assert(g_tableInitializations == 1 && !g_hookCalls && !g_tableQueries);
 
     __Reset();
 #if defined(TEST_SHARED_HOOK)
     assert(AcpiInitializeEarly() == OS_EOK);
-    assert(g_hookCalls == 1 && g_tableReleases == 2);
+    assert(g_hookCalls == 1 && g_tableQueries == 2);
     __Reset();
     g_hookStatus = OS_ENOTSUPPORTED;
     assert(AcpiInitializeEarly() == OS_ENOTSUPPORTED);
-    assert(g_hookCalls == 1 && g_tableReleases == 2);
+    assert(g_hookCalls == 1 && g_tableQueries == 2);
 #elif defined(TEST_X86_HOOK)
     assert(AcpiInitializeEarly() == OS_EUNKNOWN);
-    assert(g_tableReleases == 2 && !g_registeredCores);
+    assert(g_tableQueries == 3 && !g_registeredCores);
     __Reset();
     g_hasMadt = 1;
     g_madt.Header.Header.Length = sizeof(g_madt);
@@ -291,18 +302,19 @@ main(void)
     assert(AcpiInitializeEarly() == OS_EOK);
     assert(g_machine.Processor.NumberOfCores == 3 && g_machine.NumberOfCores == 3);
     assert(g_registeredCores == 2 && g_registeredControllers == 1 && g_registeredOverrides == 1);
-    assert(g_tableReleases == 3);
+    // MADT, SRAT, then ECDT and SBST.
+    assert(g_tableQueries == 4);
 #else
     // Missing mandatory ARM tables must leave the platform unpublished.
     assert(AcpiInitializeEarly() == OS_ENOENT);
     assert(!g_registeredCores && !g_registeredControllers && !g_registeredOverrides);
-    assert(g_tableReleases == 2);
+    assert(g_tableQueries >= 2);
 #endif
-    // Platform failure must leave successfully initialized table access usable.
+    // Platform failure must leave successfully read tables usable.
     assert(AcpiAvailable() == ACPI_AVAILABLE);
     __Reset();
-    g_subsystemStatus = AE_ERROR;
-    assert(AcpiInitializeEarly() != OS_EOK);
+    g_readerStatus = OS_EINVALPARAMS;
+    assert(AcpiInitializeEarly() == OS_EINVALPARAMS);
     assert(AcpiAvailable() == ACPI_NOT_AVAILABLE);
     puts("ACPI table setup and architecture hook PASS");
     return 0;

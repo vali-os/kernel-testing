@@ -27,10 +27,8 @@ def main():
         binary = str(output / "user-copy")
         environment = dict(os.environ)
         environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
-        # Without ACPI, with the kernel running AML, and with deviced running
-        # it (cmake/AcpiInterpreter.cmake).
-        for config in ([], ["-D__OSCONFIG_ACPI_SUPPORT", "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL"],
-                       ["-D__OSCONFIG_ACPI_SUPPORT", "-D__OSCONFIG_ACPI_INTERPRETER_DEVICED"]):
+        # Without and with ACPI support.
+        for config in ([], ["-D__OSCONFIG_ACPI_SUPPORT"]):
             subprocess.run(flags + config + [test, "-o", binary], check=True)
             subprocess.run([binary], check=True, env=environment, timeout=10)
 

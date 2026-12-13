@@ -37,6 +37,9 @@
  * - The answer to create_mapping puts the target at GPU address 0, at
  *   4 GiB, or so that it ends past 4 GiB: FAIL at map-buffers. A target that
  *   ends exactly at 4 GiB is accepted.
+ * - Feature bit 3 as the driver sets it (4.2, 7.1): PASS, and the views make
+ *   no CPU access call. With the bit cleared in the get_device answer: PASS,
+ *   and each view opens, begins, ends and closes CPU access once.
  * The other cases measure nothing, so each of their runs sends one job.
  * Every case ends with nothing of the program left in the driver: every
  * session slot is free, and the SHM and DMA models hold what they held
@@ -292,7 +295,8 @@ __ExpectRendered(
     assert(g_v3dProgram.Module.Model.Render.Starts == jobs);
     assert(g_test.RenderStart == clear->ListAddress + V3D_CLEAR_RENDER_LIST_OFFSET);
     assert(g_test.RenderEnd == clear->ListAddress + V3D_CLEAR_RENDER_LIST_OFFSET + clear->Lists.RenderLength);
-    assert(V3dClearBuildLists(clear->Version, clear->ListAddress, clear->TargetAddress, &expected) == OS_EOK);
+    assert(V3dClearBuildLists(clear->Version, clear->ListAddress, clear->TargetAddress, V3D_CLEAR_COLOR,
+        V3D_CLEAR_SUPERTILE_ONCE, &expected) == OS_EOK);
     assert(memcmp(g_test.ListSeen, expected.Bytes, V3D_CLEAR_LIST_BYTES) == 0);
 }
 
@@ -825,6 +829,43 @@ __MappingAddressCase(void)
     V3dProgramFinish();
 }
 
+/**
+ * Feature bit 3 of get_device. The driver's device storage sets it, so the
+ * program's two views make no CPU access call: each view is only mapped.
+ * With the bit cleared in the answer, each view opens a session, begins and
+ * ends CPU access once and closes the session, as before bit 3. The run
+ * passes both ways, with the same views and device uses.
+ */
+static void
+__ViewAccessCallsCase(
+    _In_ enum V3dModelGpu gpu)
+{
+    const struct V3dProgramAccessCalls* calls = &g_v3dProgram.AccessCalls;
+
+    __Start(gpu);
+    g_test.Gpu = __GpuWritesClearColor;
+    __Run(TEST_LONG_WAIT_NS);
+    __ExpectSummary("v3d-clear: PASS");
+    assert(g_test.Clear.Run.Views == V3dTestViewsAnyTime);
+    assert(calls->Opens == 0 && calls->Begins == 0 && calls->Ends == 0 && calls->Closes == 0);
+    __ExpectViews(2);
+    __ExpectDeviceUses(__UsesAroundRender, 1);
+    __ExpectNothingLeft();
+    V3dProgramFinish();
+
+    __Start(gpu);
+    g_test.Gpu = __GpuWritesClearColor;
+    g_v3dProgram.ViewsBit = V3dProgramViewsBitClear;
+    __Run(TEST_LONG_WAIT_NS);
+    __ExpectSummary("v3d-clear: PASS");
+    assert(g_test.Clear.Run.Views == V3dTestViewsWithAccessCalls);
+    assert(calls->Opens == 2 && calls->Begins == 2 && calls->Ends == 2 && calls->Closes == 2);
+    __ExpectViews(2);
+    __ExpectDeviceUses(__UsesAroundRender, 1);
+    __ExpectNothingLeft();
+    V3dProgramFinish();
+}
+
 int
 main(void)
 {
@@ -844,10 +885,13 @@ main(void)
     __TimedJobFailsCase();
     __BusyAfterJobCase();
     __MappingAddressCase();
+    __ViewAccessCallsCase(V3dModelV42);
+    __ViewAccessCallsCase(V3dModelV71);
     puts("graphics v3d clear: the clear test program against the V3D module on V3D 4.2 and 7.1 reports PASS "
          "for a cleared target and the right failure for an untouched or wrong target, a failed job, a wait "
          "that timed out, an unknown version, a failed export, a failed buffer and a refused release, times 16 more "
          "jobs after a pass and keeps the PASS when a timed job fails, refuses a busy release after the job and a "
-         "mapping outside 32 bit addresses, and leaves nothing behind");
+         "mapping outside 32 bit addresses, makes CPU access calls on its views only without feature bit 3, and "
+         "leaves nothing behind");
     return 0;
 }

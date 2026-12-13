@@ -19,7 +19,8 @@ for arch in i386 amd64 aarch64; do
            -D__OSCONFIG_ENABLE_MULTIPROCESSORS -D__OSCONFIG_HAS_MMIO)
     if [[ "$arch" == aarch64 ]]; then
         flags+=(-march=armv8-a -mno-outline-atomics -D__OSCONFIG_RPI -D__OSCONFIG_DEVICETREE_SUPPORT)
-        sources=(kernel/arch/aarch64/common/interrupts.c kernel/arch/aarch64/common/gicv2.c
+        sources=(kernel/arch/aarch64/common/interrupts.c kernel/arch/aarch64/common/interrupt-gsiv.c
+                 kernel/arch/aarch64/common/gicv2.c
                  kernel/arch/aarch64/common/gicv3.c kernel/arch/aarch64/common/gic-table.c
                  kernel/arch/aarch64/common/timer.c
                  kernel/arch/aarch64/rpi/interrupts.c kernel/arch/aarch64/rpi/mip.c
@@ -29,7 +30,7 @@ for arch in i386 amd64 aarch64; do
                  kernel/devicetree/resources.c)
     else
         flags+=(-D__OSCONFIG_ACPI_SUPPORT -D__OSCONFIG_HAS_LEGACY_PCI)
-        sources=(kernel/arch/x86/interrupts/api.c kernel/arch/x86/interrupts/init.c
+        sources=(kernel/arch/x86/interrupts/api.c kernel/arch/x86/interrupts/gsiv.c kernel/arch/x86/interrupts/init.c
                  kernel/arch/x86/interrupts/apic/apicinit.c kernel/arch/x86/interrupts/apic/apicio.c
                  kernel/arch/x86/components/smp.c kernel/arch/x86/interrupts/apic/apicipi.c
                  kernel/arch/x86/components/pit.c kernel/arch/x86/components/rtc.c

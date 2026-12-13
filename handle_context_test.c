@@ -221,6 +221,16 @@ DynamicMemoryPoolFree(
     assert(false);
 }
 
+// No group here holds allocations, so no clone source is ever given back.
+oserr_t
+MSCloneSourceRelease(
+    _In_ const struct MSCloneSource* source)
+{
+    (void)source;
+    assert(false);
+    return OS_EUNKNOWN;
+}
+
 oserr_t
 MmuCloneVirtualSpace(
     _In_ MemorySpace_t* parent,
@@ -239,6 +249,15 @@ MmuDestroyVirtualSpace(
 {
     (void)memorySpace;
     return OS_EOK;
+}
+
+// These handle tests hold no interrupts. memory/space/context_test.c checks
+// when MemorySpaceDelete calls the interrupt layer.
+void
+InterruptReleaseProcess(
+    _In_ uuid_t process)
+{
+    (void)process;
 }
 
 static void

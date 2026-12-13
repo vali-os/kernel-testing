@@ -1,0 +1,26 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The read-only board check of the display hardware. It is never part of
+  # a normal image: testing/sdtransfer_image.py --program hvsprobe adds it to
+  # the ramdisk of a probe image only. deviced starts one process for all
+  # nodes below and hands each over to it.
+  # - The scaler of the BCM2711 (Pi 4) and of the BCM2712 (Pi 5, CM5).
+  # - The pixel valves that feed HDMI: 2 and 4 on the BCM2711, 0 and 1 on
+  #   the BCM2712.
+  # - The IOMMU units and their cache unit on the BCM2712.
+  # The board trees ship the scaler and the pixel valves disabled, so they
+  # arrive only when the probe image loads the vali-display overlay. The
+  # IOMMU units are enabled in the board trees.
+  compatibles:
+    - brcm,bcm2711-hvs
+    - brcm,bcm2712-hvs
+    - brcm,bcm2711-pixelvalve2
+    - brcm,bcm2711-pixelvalve4
+    - brcm,bcm2712-pixelvalve0
+    - brcm,bcm2712-pixelvalve1
+    - brcm,bcm2712-iommu
+    - brcm,bcm2712-iommuc
+
+  # Map the register windows of the nodes, to read them.
+  capabilities:
+    - deviceio-access

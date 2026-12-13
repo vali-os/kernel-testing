@@ -34,6 +34,10 @@
 // job time (V3dTestTimeJobs).
 #define V3D_CLEAR_TIMED_JOBS 16U
 
+// Access modes of a job (graphics_v3d.gr, GraphicsV3dAccess).
+#define V3D_CLEAR_ACCESS_READ  1U
+#define V3D_CLEAR_ACCESS_WRITE 2U
+
 /**
  * @brief The clear job: its two accesses, the list with Read and the target
  * with Write, and the job, which points at them.
@@ -146,5 +150,23 @@ V3dClearSubmit(
 __EXTERN oserr_t
 V3dClearReadBack(
     _InOut_ struct V3dClear* clear);
+
+/**
+ * @brief The compare step on the pixels of a target as the clear test lays
+ * it out: every pixel must hold the colour. Logs the four corners first, so
+ * a board run shows what the GPU wrote even when the comparison passes. A
+ * failure names the first wrong pixel, and says so when it holds the colour
+ * with red and blue swapped.
+ *
+ * @param result The result the failure goes to. Its prefix starts the lines.
+ * @param pixels The target, V3D_CLEAR_TARGET_BYTES long.
+ * @param color The colour every pixel must hold, as V3D_CLEAR_COLOR is given.
+ * @return OS_EOK, or OS_EUNKNOWN after the failure was recorded.
+ */
+__EXTERN oserr_t
+V3dClearComparePixels(
+    _InOut_ struct V3dTestResult* result,
+    _In_    const uint8_t*        pixels,
+    _In_    uint32_t              color);
 
 #endif //!__V3D_CLEAR_H__

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Write a small SSDT whose \\_SB.TFAIL._INI method fails, for checking how the
-kernel logs a failing ACPI method in a real boot. Pass it to QEMU with
--acpitable file=<output>. The method reads \\_SB.MISS, which does not exist, so
-ACPICA reports "Could not resolve symbol" and aborts the method.
+"""Write a small SSDT whose \\_SB.TFAIL._INI method fails, for checking how
+deviced counts and logs a failing ACPI method in a real boot (the failed _INI
+count of its namespace summary, testing/virtio_boot.py --expect-failed-ini).
+Pass it to QEMU with -acpitable file=<output>. The method reads \\_SB.MISS,
+which does not exist, so ACPICA reports "Could not resolve symbol" and aborts
+the method.
 
 The AML is written with the test encoder (aml.py), as iasl may not be
 installed:

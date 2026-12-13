@@ -1,5 +1,6 @@
 """Build the interrupt registration test on the sparse interrupt table and reject mutations of the
-table, the groups and the message controllers (their identities and their LateWrites value)."""
+table, the groups, the bus callbacks, the cleanup after a process ended and the message controllers
+(their identities and their LateWrites value)."""
 import argparse
 import os
 from pathlib import Path
@@ -46,6 +47,23 @@ MUTATIONS = (
     ("table index bound checked in the reserve helper",
      "    if (index >= MAX_SUPPORTED_INTERRUPTS) {\n        ERROR(\"__ReserveTableEntry: invalid",
      "    if (0) {\n        ERROR(\"__ReserveTableEntry: invalid"),
+    # The cleanup after a process ended runs in the janitor thread, which holds
+    # no reservation, and must stop, wait and detach before the pages go.
+    ("exit cleanup checks the caller's process",
+     "    if (entry == NULL || (!reap && !(entry->Flags & INTERRUPT_KERNEL) &&",
+     "    if (entry == NULL || (!(entry->Flags & INTERRUPT_KERNEL) &&"),
+    ("bus detach leaves the controller on",
+     "    status = __SetInterruptEnabledLocked(entry, 0);\n    SpinlockReleaseIrq(&g_interruptTableLock);\n\n"
+     "    // Wait even if the controller refused.",
+     "    status = OS_EOK;\n    SpinlockReleaseIrq(&g_interruptTableLock);\n\n"
+     "    // Wait even if the controller refused."),
+    ("bus detach does not wait for running handlers", "    __SynchronizeInterrupts();\n    entry->BusHandler = NULL;",
+     "    entry->BusHandler = NULL;"),
+    ("bus detach keeps the callback pointer",
+     "    entry->BusHandler = NULL;\n    *detachedOut = 1;\n    __EndInterruptUpdate(entry);",
+     "    *detachedOut = 1;\n    __EndInterruptUpdate(entry);"),
+    ("bus detach reports nothing changed after a controller error",
+     "    *detachedOut = 1;\n    __EndInterruptUpdate(entry);", "    __EndInterruptUpdate(entry);"),
 )
 
 # Mutations of group.c: how a group handle is told apart from an interrupt ID,
@@ -68,6 +86,55 @@ GROUP_MUTATIONS = (
      "        if (status != OS_EOK) {",
      "        status = InterruptMessageControllerLookup(request->ControllerID, kernelHandlers, &controller);\n"
      "        if (0) {"),
+    # The cleanup after a process ended (InterruptReleaseProcess).
+    ("exit leaves the groups of the process",
+     "    __CleanupProcessGroups(process, __ProcessGroupCreated, &groupsReleased, &failures);\n", ""),
+    ("exit leaves the groups attached to the bus",
+     "    __CleanupProcessGroups(process, __ProcessGroupAttached, &groupsDetached, &failures);\n", ""),
+    ("exit releases the callbacks first",
+     "    __CleanupProcessGroups(process, __ProcessGroupCreated, &groupsReleased, &failures);\n"
+     "    __CleanupProcessGroups(process, __ProcessGroupAttached, &groupsDetached, &failures);\n"
+     "    InterruptBusHandlerReleaseProcess(process, &callbacksReleased, &callbackFailures);\n",
+     "    InterruptBusHandlerReleaseProcess(process, &callbacksReleased, &callbackFailures);\n"
+     "    __CleanupProcessGroups(process, __ProcessGroupCreated, &groupsReleased, &failures);\n"
+     "    __CleanupProcessGroups(process, __ProcessGroupAttached, &groupsDetached, &failures);\n"),
+    ("exit releases groups of other processes", "        return group->Owner == process && !group->KernelHandlers;",
+     "        return !group->KernelHandlers;"),
+    ("exit releases kernel handler groups", "        return group->Owner == process && !group->KernelHandlers;",
+     "        return group->Owner == process;"),
+    ("exit frees the slots of a group never enabled",
+     "            group->EverEnabled = 1;\n            status = __ReleaseGroup(group, 1);",
+     "            status = __ReleaseGroup(group, 1);"),
+    ("exit skips a group that is being changed",
+     "        if (status == OS_EBUSY) {\n            ArchThreadYield();\n            continue;\n        }",
+     "        if (status == OS_EBUSY) {\n            return;\n        }"),
+    ("bus detach leaves the group flag open",
+     "    atomic_store(&group->Enabled, 0);\n    for (i = 0; i < group->Count; i++) {",
+     "    for (i = 0; i < group->Count; i++) {"),
+    ("bus detach keeps the reference after a controller error", "        if (!detached) {\n            continue;",
+     "        if (current != OS_EOK) {\n            continue;"),
+    ("bus detach drops the reference when nothing changed", "        if (!detached) {\n            continue;",
+     "        if (0) {\n            continue;"),
+    ("bus detach keeps the callback reference",
+     "        InterruptBusHandlerPut(group->Vectors[i].BusHandler);\n        group->Vectors[i].BusHandler = NULL;\n"
+     "    }\n\n    // Close the attachment", "    }\n\n    // Close the attachment"),
+    ("bus detach leaves the attachment open", "    group->Bus.Closed = 1;\n    return status;", "    return status;"),
+    ("closed attachment can be enabled", "    if (group->Bus.Closed) {\n        return OS_EPERMISSIONS;\n    }\n", ""),
+    ("summary for a process that held nothing",
+     "    if (groupsReleased == 0 && groupsDetached == 0 && callbacksReleased == 0 && failures == 0) {\n"
+     "        return;\n    }\n", ""),
+)
+
+# Mutations of chain.c: the release of the bus callbacks of a process that ended.
+CHAIN_SOURCE = ROOT / "kernel/interrupts/chain.c"
+CHAIN_MUTATIONS = (
+    ("exit skips a callback that is being changed",
+     "        if (status == OS_EBUSY) {\n            ArchThreadYield();\n            continue;\n        }",
+     "        if (status == OS_EBUSY) {\n            break;\n        }"),
+    ("exit frees a callback that a group still uses", "    if (handler->References != 0) {\n        handler->Updating = 0;",
+     "    if (0) {\n        handler->Updating = 0;"),
+    ("exit releases callbacks of other processes",
+     "        if (handler->Owner == process && handler->Handle > cursor &&", "        if (handler->Handle > cursor &&"),
 )
 
 # Mutations of ic.c: the identity of a message controller. The PciFunction
@@ -122,6 +189,25 @@ IC_MUTATIONS = (
      "    }\n    SpinlockReleaseIrq(&g_controllerLock);\n    return controller != NULL;",
      "    *idOut = controller != NULL ? controller->Id : 0;\n"
      "    SpinlockReleaseIrq(&g_controllerLock);\n    return controller != NULL;"),
+    # The GSIV kind of the line identity (version 2).
+    ("GSIV kind not passed to the hook", "    if (query->Kind == InterruptLineSourceGsiv) {\n"
+     "        return __ResolveGsiv(query, idOut);", "    if (0) {\n        return __ResolveGsiv(query, idOut);"),
+    ("version 1 accepts another kind", "(query->Version == 1 && query->Kind != InterruptLineSourceDeviceTree)) {",
+     "0) {"),
+    ("version 2 refused", "(query->Version != 1 && query->Version != 2) ||", "query->Version != 1 ||"),
+    ("unknown kind accepted", "    if (query->Kind != InterruptLineSourceDeviceTree || query->FirmwareController == 0) {",
+     "    if (query->FirmwareController == 0) {"),
+    ("unknown flag accepted", "(query->AcpiConform & ~__ACPICONFORM_KNOWN) != 0 ||", "0 ||"),
+    ("fixed flag not required",
+     "#define __ACPICONFORM_REQUIRED (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED)",
+     "#define __ACPICONFORM_REQUIRED (INTERRUPT_ACPICONFORM_PRESENT)"),
+    ("hook refusal changed", "                query->Line, query->AcpiConform, status);\n        return status;",
+     "                query->Line, query->AcpiConform, status);\n        return OS_ENOTSUPPORTED;"),
+    ("owner of the GSIV line not checked",
+     "    status = InterruptLineSourceValidate(controller->Id, line);\n    if (status != OS_EOK) {\n"
+     "        return status;\n    }\n\n    *idOut = controller->Id;", "    *idOut = controller->Id;"),
+    ("GSIV line without controller accepted", "    controller = GetInterruptControllerByLine(line);\n"
+     "    if (controller == NULL) {", "    controller = GetInterruptControllerByLine(line);\n    if (0) {"),
     # The LateWrites value of a message backend.
     ("unknown LateWrites accepted", "    if (backend->LateWrites != InterruptMessageLateWritesArrive &&\n"
      "        backend->LateWrites != InterruptMessageLateWritesDropped) {", "    if (0) {"),
@@ -152,7 +238,8 @@ def flags(size):
     return result
 
 
-def build_and_run(output, name, size, source=None, capture=False, group_source=None, ic_source=None):
+def build_and_run(output, name, size, source=None, capture=False, group_source=None, ic_source=None,
+                  chain_source=None):
     binary = output / name
     command = flags(size)
     if source is not None:
@@ -161,6 +248,8 @@ def build_and_run(output, name, size, source=None, capture=False, group_source=N
         command.append('-DGROUP_SOURCE="' + group_source.as_posix() + '"')
     if ic_source is not None:
         command.append('-DIC_SOURCE="' + ic_source.as_posix() + '"')
+    if chain_source is not None:
+        command.append('-DCHAIN_SOURCE="' + chain_source.as_posix() + '"')
     subprocess.run(command + [str(ROOT / "testing/interrupt_registration_test.c"), "-o", str(binary)],
                    check=True)
     environment = dict(os.environ)
@@ -214,6 +303,16 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Interrupt controllers: " + name + " mutation rejected")
+        original = CHAIN_SOURCE.read_text()
+        for name, before, after in CHAIN_MUTATIONS:
+            assert original.count(before) == 1, name
+            path = output / "chain_mutant.c"
+            path.write_text(original.replace(before, after, 1))
+            result = build_and_run(output, "interrupt-chain-mutant", MUTATION_SIZE, capture=True,
+                                   chain_source=path)
+            if result.returncode == 0:
+                raise RuntimeError("Mutation was not detected: " + name)
+            print("Bus callbacks: " + name + " mutation rejected")
 
 
 if __name__ == "__main__":

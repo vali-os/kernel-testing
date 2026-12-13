@@ -6,7 +6,10 @@
 // would describe. The MADT side is the list of units in its_model.inc.
 // The SMMU state is a stub of DMAIOMMUStartWait and ArchIommuResolvePci,
 // which answers what kernel/arch/aarch64/smmu/units.c answers for a started
-// unit, an unit that is listed but not started, and no SMMU at all.
+// unit, an unit that is listed but not started, and no SMMU at all. The
+// doorbell mapping of the function's DMA domain is the fake lookup of
+// its_model.inc. The doorbell page hook (ArchInterruptGetPciDoorbellPage) is
+// checked against the unit of every controller the other hook creates.
 
 // The fake device pool of its_model.inc hands out host addresses as
 // physical addresses. An identity limit above every user address makes
@@ -62,8 +65,7 @@
 
 static uint8_t     g_table[4096];
 static size_t      g_length;
-static unsigned    g_tables;
-static ACPI_STATUS g_tableStatus = AE_OK;
+static oserr_t g_tableStatus = OS_EOK;
 
 // The SMMU stub. ArchIommuResolvePci must only run after
 // DMAIOMMUStartWait, as a unit that is still starting is reported as not
@@ -100,32 +102,28 @@ ArchIommuResolvePci(
     return g_iommuRouteStatus;
 }
 
-ACPI_STATUS
-AcpiGetTable(
-    char*               signature,
-    UINT32              instance,
-    ACPI_TABLE_HEADER** result)
+// The kernel's table reader keeps tables mapped for good, so each lookup
+// hands out an exactly sized copy that is never freed. ASan still catches a
+// read past the table.
+oserr_t
+AcpiTableFind(
+    const char*               signature,
+    uint32_t                  instance,
+    const ACPI_TABLE_HEADER** result)
 {
     ACPI_TABLE_HEADER* header = (void*)g_table;
+    size_t size = header->Length;
+    void* copy;
 
-    assert(!memcmp(signature, "IORT", 4) && instance == 1);
-    if (ACPI_FAILURE(g_tableStatus)) {
+    assert(!memcmp(signature, "IORT", 4) && instance == 0);
+    if (g_tableStatus != OS_EOK) {
         return g_tableStatus;
     }
-    *result = malloc(header->Length);
-    assert(*result != NULL);
-    memcpy(*result, g_table, header->Length);
-    g_tables++;
-    return AE_OK;
-}
-
-void
-AcpiPutTable(
-    ACPI_TABLE_HEADER* table)
-{
-    assert(g_tables == 1);
-    g_tables--;
-    free(table);
+    copy = malloc(size);
+    assert(copy != NULL);
+    memcpy(copy, g_table, size);
+    *result = copy;
+    return OS_EOK;
 }
 
 static ACPI_IORT_NODE*
@@ -161,7 +159,7 @@ __IortReset(void)
     table->Header.Revision = 5;
     table->NodeOffset = IORT_TABLE_HEADER_SIZE;
     g_length = IORT_TABLE_HEADER_SIZE;
-    g_tableStatus = AE_OK;
+    g_tableStatus = OS_EOK;
 }
 
 static uint32_t
@@ -260,7 +258,6 @@ __IortRead(void)
     }
     header->Checksum = (uint8_t)-checksum;
     ArmIortInitialize();
-    assert(g_tables == 0);
 }
 
 // Put the model, the catalogue and the SMMU stub back in their boot state.
@@ -335,6 +332,31 @@ __Device(
     return g_controllers[id - 1].Backend.Context;
 }
 
+// Check that the doorbell page hook agrees with the controller hook: it names
+// the doorbell page of the unit the controller is on, or answers
+// OS_ENOTSUPPORTED with the page untouched when there is no unit (unit is
+// negative). It reads the IORT and the units only, so it never asks the
+// SMMU state or the DMA code.
+static void
+__CheckDoorbellPage(
+    _In_ uint16_t requesterId,
+    _In_ int      unit)
+{
+    unsigned int routes = g_iommuRoutes;
+    unsigned int lookups = g_doorbellLookups;
+    uint64_t     page = 0xdead;
+
+    if (unit < 0) {
+        assert(ArchInterruptGetPciDoorbellPage(SEGMENT, requesterId, &page) == OS_ENOTSUPPORTED);
+        assert(page == 0xdead);
+    } else {
+        assert(ArchInterruptGetPciDoorbellPage(SEGMENT, requesterId, &page) == OS_EOK);
+        assert(page == MODEL_ITS_BASE(unit) + 0x10000ULL && page == Arm64ItsDoorbellPage(&g_itsUnits[unit]));
+    }
+    assert(g_iommuRoutes == routes && g_doorbellLookups == lookups);
+    assert(g_lockDepth == 0 && !g_mutexHeld);
+}
+
 // Check that controller id was registered under the PciFunction identity of
 // requesterId, for deviceId on unit.
 static void
@@ -374,7 +396,9 @@ __TestRouteFound(void)
     __CheckController(id, REQUESTER_A, REQUESTER_A, 0);
     assert(g_iommuRoutes == 1 && g_iommuSegment == SEGMENT && g_iommuRequesterId == REQUESTER_A);
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG,
-        "GICv3 ITS PCI function: segment=1 requester=0110 its=0 device-id=272 controller=1") == 1);
+        "GICv3 ITS PCI function: segment=1 requester=0110 its=0 device-id=272 controller=1 doorbell=physical") == 1);
+    assert(__Device(id)->DoorbellAddress == Arm64ItsDoorbellPhysical && g_doorbellLookups == 0);
+    __CheckDoorbellPage(REQUESTER_A, 0);
 
     // Creating sent no command. The first allocation maps the device.
     assert(g_its[0].DeviceCount == 0);
@@ -387,6 +411,7 @@ __TestRouteFound(void)
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG, "node=1 requester=0110") == 1);
     assert(backend->Operations.AllocateOrdinal(backend->Context, 1, &resource) == OS_EOK);
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG, "GICv3 ITS device mapped") == 1);
+    assert(resource.Message.Address == MODEL_ITS_BASE(0) + 0x10040ULL && g_doorbellLookups == 0);
     puts("ITS PCI hook: route found, controller created, first event mapped passed");
 }
 
@@ -403,10 +428,11 @@ __TestNoRoute(void)
 
     __Reset();
     __Boot(1, 1);
-    g_tableStatus = AE_NOT_FOUND;
+    g_tableStatus = OS_ENOENT;
     ArmIortInitialize();
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
+    __CheckDoorbellPage(REQUESTER_A, -1);
 
     __Reset();
     __Boot(1, 1);
@@ -415,6 +441,8 @@ __TestNoRoute(void)
     __IortRead();
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
+    __CheckDoorbellPage(REQUESTER_A, -1);
+    __CheckDoorbellPage(0x0200, 0);
 
     // The segment is part of the route.
     assert(ArchInterruptCreatePciMessageController(SEGMENT + 1, REQUESTER_A, &id) == OS_ENOTSUPPORTED);
@@ -446,6 +474,7 @@ __TestNoRoute(void)
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
     assert(__LogCount(OSSYSLOGLEVEL_WARNING, "1:0110 has no usable ITS route, the IORT lookup failed: 4") == 1);
+    __CheckDoorbellPage(REQUESTER_A, -1);
     puts("ITS PCI hook: no IORT, no mapping, an unusable route and another segment answer OS_ENOTSUPPORTED passed");
 }
 
@@ -466,6 +495,7 @@ __TestFirstUnitFailed(void)
     __DirectRoute(units, 4);
     assert(__Create(REQUESTER_A, &id) == OS_EOK);
     __CheckController(id, REQUESTER_A, REQUESTER_A, 1);
+    __CheckDoorbellPage(REQUESTER_A, 1);
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG, "its=1 device-id=272") == 1);
     puts("ITS PCI hook: a failed unit and an unknown identifier are skipped passed");
 }
@@ -484,6 +514,7 @@ __TestNoReadyUnit(void)
     __DirectRoute(units, 1);
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
+    __CheckDoorbellPage(REQUESTER_A, -1);
 
     __Reset();
     __Boot(1, 0);
@@ -491,43 +522,86 @@ __TestNoReadyUnit(void)
     __DirectRoute(units, 1);
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
+    __CheckDoorbellPage(REQUESTER_A, -1);
     puts("ITS PCI hook: no ready unit answers OS_ENOTSUPPORTED passed");
 }
 
 // A function behind an SMMU. Its DeviceID is the one after the SMMU's
-// mapping. A started SMMU refuses the function with one warning. One that is
-// listed but not started does not translate, so the function gets its
-// controller. A failed wait for the SMMU start and a failed lookup keep
-// their errors, as they are faults and not an answer.
+// mapping. Behind a started SMMU the function gets a controller only when
+// its DMA domain maps the doorbell page of its unit, and then writes to the
+// device address of that page. Without the mapping it is refused with one
+// warning. An SMMU that is listed but not started does not translate, so the
+// function writes to the physical doorbell and the DMA code is not asked. A
+// failed wait for the SMMU start and a failed route lookup keep their errors,
+// as they are faults and not an answer.
 static void
 __TestBehindSmmu(void)
 {
-    const uint32_t units[] = { 0 };
-    uint32_t       group;
-    uuid_t         id;
+    const uint32_t                        units[] = { 0 };
+    const struct InterruptMessageBackend* backend;
+    InterruptControllerResource_t         resource = { 0 };
+    uint32_t                              group;
+    uuid_t                                id;
 
     __Reset();
     __Boot(1, 1);
     group = __ItsGroup(units, 1);
     __Root(__Smmu(group, 1), 0, 0xFFFF, 0, 0);
     __IortRead();
+    __CheckDoorbellPage(REQUESTER_A, 0);
 
+    // A started SMMU, and no domain maps the doorbell.
     g_iommuRouteStatus = OS_EOK;
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
-    assert(g_controllerCount == 0 && g_iommuRoutes == 1);
-    assert(__LogCount(OSSYSLOGLEVEL_WARNING, "1:0110 gets no MSI, its DMA goes through a started SMMU") == 1);
+    assert(g_controllerCount == 0 && g_iommuRoutes == 1 && g_doorbellLookups == 1);
+    assert(g_doorbellSegment == SEGMENT && g_doorbellRequesterId == REQUESTER_A);
+    assert(g_doorbellPage == MODEL_ITS_BASE(0) + 0x10000ULL);
+    assert(__LogCount(OSSYSLOGLEVEL_WARNING, "1:0110 gets no MSI, its DMA goes through a started SMMU and its "
+        "DMA domain does not map doorbell page 8090000 of GICv3 ITS 0") == 1);
 
+    // Faults keep their errors, and the DMA code is not asked.
     g_iommuRouteStatus = OS_EOOM;
     assert(__Create(REQUESTER_A, &id) == OS_EOOM);
     g_iommuRouteStatus = OS_ENOTSUPPORTED;
     g_iommuWaitStatus = OS_ETIMEOUT;
     assert(__Create(REQUESTER_A, &id) == OS_ETIMEOUT);
-    assert(g_controllerCount == 0 && g_iommuRoutes == 2);
+    assert(g_controllerCount == 0 && g_iommuRoutes == 2 && g_doorbellLookups == 1);
 
+    // An SMMU that is not started: the physical doorbell, without a lookup.
     g_iommuWaitStatus = OS_EOK;
     assert(__Create(REQUESTER_A, &id) == OS_EOK);
     __CheckController(id, REQUESTER_A, SMMU_DEVICE_BASE + REQUESTER_A, 0);
-    puts("ITS PCI hook: a started SMMU refuses the function, an SMMU that is not started translates its DeviceID passed");
+    assert(__Device(id)->DoorbellAddress == Arm64ItsDoorbellPhysical && g_doorbellLookups == 1);
+    backend = &g_controllers[id - 1].Backend;
+    assert(backend->Operations.AllocateOrdinal(backend->Context, 0, &resource) == OS_EOK);
+    assert(resource.Message.Address == MODEL_ITS_BASE(0) + 0x10040ULL && g_doorbellLookups == 1);
+
+    // A started SMMU whose domain maps the doorbell page at 0x100000. The
+    // controller is created, and each message is the device address plus
+    // the offset of GITS_TRANSLATER, asked for again at every allocation.
+    g_iommuRouteStatus = OS_EOK;
+    g_doorbellStatus = OS_EOK;
+    g_doorbellDeviceAddress = 0x100000;
+    assert(__Create(REQUESTER_B, &id) == OS_EOK);
+    __CheckController(id, REQUESTER_B, SMMU_DEVICE_BASE + REQUESTER_B, 0);
+    assert(__Device(id)->DoorbellAddress == Arm64ItsDoorbellTranslated && g_doorbellLookups == 2);
+    assert(__LogCount(OSSYSLOGLEVEL_DEBUG,
+        "requester=0111 its=0 device-id=8465 controller=2 doorbell=translated") == 1);
+    backend = &g_controllers[id - 1].Backend;
+    memset(&resource, 0, sizeof(resource));
+    assert(backend->Operations.AllocateOrdinal(backend->Context, 0, &resource) == OS_EOK);
+    assert(resource.Message.Address == 0x100040ULL && g_doorbellLookups == 3);
+    assert(g_doorbellRequesterId == REQUESTER_B && g_doorbellPage == MODEL_ITS_BASE(0) + 0x10000ULL);
+    assert(__ModelTranslate(0, SMMU_DEVICE_BASE + REQUESTER_B, 0) == resource.TableIndex);
+    __CheckDoorbellPage(REQUESTER_B, 0);
+
+    // The domain is destroyed. The next allocation fails, and takes nothing.
+    g_doorbellStatus = OS_ENOENT;
+    memset(&resource, 0, sizeof(resource));
+    assert(backend->Operations.AllocateOrdinal(backend->Context, 1, &resource) == OS_ENOENT);
+    assert(g_doorbellLookups == 4 && resource.Message.Address == 0);
+    assert(__LogCount(OSSYSLOGLEVEL_ERROR, "(segment 1 requester 0111) gets no message") == 1);
+    puts("ITS PCI hook: behind a started SMMU only a mapped doorbell gives a controller, at its device address passed");
 }
 
 // A DeviceID past the device table of the unit (65536 DeviceIDs on the

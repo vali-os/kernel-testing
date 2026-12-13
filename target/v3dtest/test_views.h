@@ -21,10 +21,23 @@
  * view, begins CPU access, lets a function of the test write or read the
  * bytes, ends CPU access and closes the view again, all in one step.
  *
- * Why CPU access ends before a job is submitted: the cache work for the GPU
- * happens when the driver begins its device use of the buffer, and that
- * waits for CPU access to end. After the job has ended, the driver has ended
- * its device use, so a read sees what the GPU wrote.
+ * When the driver sets feature bit 3 of get_device (run->Views is
+ * V3dTestViewsAnyTime), the views make no CPU access calls: a view is only
+ * attached and mapped, as Mesa's device layer uses its views then. Every CPU
+ * mapping of a buffer is uncached, or the GPU sees the CPU cache, so no
+ * buffer needs cache work. The program writes a buffer before it submits the
+ * job that reads it, and reads a buffer after the wait for the job that
+ * wrote it. The store barrier in V3dCallSubmit and the read barrier in
+ * V3dCallWait (test_calls.c) make those writes and reads reach memory in
+ * that order. Without bit 3 the views work as described below.
+ *
+ * Why CPU access ends before a job is submitted: the driver begins its device
+ * use of the buffer before the GPU starts, and that waits for CPU access to
+ * end. When the buffer is cached for the CPU, the cache work for the GPU
+ * happens there. When it is uncached, as the driver's buffers are on the
+ * Raspberry Pi, the use only keeps the CPU and the GPU apart. After the job
+ * has ended, the driver has ended its device use, so a read sees what the
+ * GPU wrote.
  */
 
 #ifndef __V3D_TEST_VIEWS_H__

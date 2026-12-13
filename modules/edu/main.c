@@ -17,7 +17,8 @@
  *
  * QEMU EDU MSI test driver, built only with VALI_EDU_SELFTEST.
  * Binds QEMU's 1234:11e8 device and sends PCI messages through the normal
- * deviced/libddk path.
+ * deviced/libddk path. With VALI_EDU_END_WITH_INTERRUPTS it ends its process
+ * at the end with an enabled interrupt (see __EndWithInterrupts).
  * Register definitions: https://www.qemu.org/docs/master/specs/edu.html
  */
 #include <ddk/interrupts/pci.h>
@@ -53,6 +54,18 @@
 // and sleep this many before they decide that none arrived.
 #define EDU_CLAIM_DELIVERY_MS 2000
 #define EDU_CLAIM_IDLE_MS     200
+// EDU's DMA engine in BAR0. A transfer copies EDU_DMA_LENGTH bytes between
+// memory and the device's own buffer at EDU_DMA_BUFFER. With
+// EDU_DMA_COMMAND_IRQ set, QEMU raises the interrupt 100 ms after the start
+// command, when the transfer is done. The registers are 64 bits wide.
+#define EDU_REGISTER_DMA_SOURCE      0x80
+#define EDU_REGISTER_DMA_DESTINATION 0x88
+#define EDU_REGISTER_DMA_COUNT       0x90
+#define EDU_REGISTER_DMA_COMMAND     0x98
+#define EDU_DMA_COMMAND_START        0x1
+#define EDU_DMA_COMMAND_IRQ          0x4
+#define EDU_DMA_BUFFER               0x40000
+#define EDU_DMA_LENGTH               8
 
 extern gracht_server_t *__crt_get_module_server(void);
 struct ioset_event;
@@ -386,6 +399,75 @@ __RunClaims(struct EduTest *test)
 #endif
 }
 
+#if defined(EDU_END_WITH_INTERRUPTS)
+// The last step for testing/interrupt_qemu_test.py --end-with-interrupts. It
+// reserves the MSI vector again, enables the counting handler and checks that
+// one message arrives. Then it starts a DMA transfer whose completion message
+// is due 100 ms later, and ends the process with _Exit, which runs no cleanup.
+// Nothing is released, so the kernel must release the group itself
+// (InterruptReleaseProcess) before it frees the pages of the handler and its
+// count. Returns only on failure.
+static oserr_t
+__EndWithInterrupts(struct EduTest *test)
+{
+    struct DMARequirements requirements = {
+        .Length = EDU_DMA_LENGTH, .Alignment = EDU_DMA_LENGTH, .Contiguous = true};
+    struct DMABuffer *buffer = NULL;
+    const struct DMASegment *segments;
+    DeviceIo_t *registers = &test->Device->IoSpaces[0];
+    uint32_t segmentCount = 0;
+    uint32_t count = 0;
+    oserr_t status;
+
+    // On AArch64 the claims leave their reservation enabled. Release it, so
+    // the process ends with exactly one group.
+    status = DeviceInterruptDestroy(&test->Interrupt);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI end with interrupts: releasing the earlier reservation failed: %u", status);
+        return status;
+    }
+    DeviceInterruptInitialize(&test->Interrupt, &test->Device->Base);
+    status = DeviceInterruptAllocatePci(&test->Interrupt, 1, 1, INTERRUPT_STRATEGY_MSI, &count);
+    if (status != OS_EOK || count != 1) {
+        ERROR("EDU MSI end with interrupts: reserve failed: status=%u count=%u", status, count);
+        return status != OS_EOK ? status : OS_EUNKNOWN;
+    }
+    status = __SetTestHandler(test);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI end with interrupts: setting the handler failed: %u", status);
+        return status;
+    }
+    status = DeviceInterruptEnable(&test->Interrupt);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI end with interrupts: enable failed: %u", status);
+        return status;
+    }
+    status = __Raise(test);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = DMAAllocate(test->Dma, &requirements, &buffer);
+    if (status != OS_EOK) {
+        ERROR("EDU MSI end with interrupts: DMA allocation failed: %u", status);
+        return status;
+    }
+    segments = DMABufferSegments(buffer, &segmentCount);
+    if (segments == NULL || segmentCount == 0) {
+        ERROR("EDU MSI end with interrupts: the DMA buffer has no device address");
+        return OS_EUNKNOWN;
+    }
+    DeviceIoWrite(registers, EDU_REGISTER_DMA_SOURCE, (size_t)segments[0].Address, 8);
+    DeviceIoWrite(registers, EDU_REGISTER_DMA_DESTINATION, EDU_DMA_BUFFER, 8);
+    DeviceIoWrite(registers, EDU_REGISTER_DMA_COUNT, EDU_DMA_LENGTH, 8);
+    WARNING("EDU MSI end with interrupts: ending the driver with allocation %u bound and enabled, "
+            "%u messages handled, one DMA message due in 100 ms",
+            test->Interrupt.State->Handle, atomic_load(&test->Count));
+    DeviceIoWrite(registers, EDU_REGISTER_DMA_COMMAND, EDU_DMA_COMMAND_START | EDU_DMA_COMMAND_IRQ, 8);
+    _Exit(0);
+}
+#endif
+
 static oserr_t
 __Run(struct EduTest *test)
 {
@@ -555,6 +637,14 @@ ctt_driver_register_device_invocation(struct gracht_message *message,
     atomic_init(&g_test->Count, 0);
     WARNING("EDU MSI self-test: starting");
     status = __Run(g_test);
+#if defined(EDU_END_WITH_INTERRUPTS)
+    // The runner waits for the PASS line before it looks for the kernel's
+    // cleanup of this process.
+    if (status == OS_EOK) {
+        WARNING("EDU MSI self-test: PASS (192 messages, 3 reservations, 6 enable/disable cycles)");
+        status = __EndWithInterrupts(g_test);
+    }
+#endif
     // Only this test raises EDU interrupts. Clear any pending cause before teardown.
     if (g_test->Acquired) {
         DeviceIoWrite(&g_test->Device->IoSpaces[0], 0x64, UINT32_MAX, 4);

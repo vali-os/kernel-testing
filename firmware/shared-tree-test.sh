@@ -101,8 +101,8 @@ PYTHON
         echo "Mutation rejected: $mutation"
     done
 
-    # Controller, firmware node, hold-back, regulator, supply and device reset
-    # mutations. Each one must be caught by a CHECK in
+    # Controller, firmware node, hold-back, regulator, supply, device reset
+    # and interrupt lease mutations. Each one must be caught by a CHECK in
     # platform_controller_test.inc, firmware_node_test.inc,
     # platform_runtime_test.inc, platform_supply_test.inc or
     # platform_reset_test.inc.
@@ -294,6 +294,38 @@ mutations = {
     "reset-not-routed": ("services/deviced/bus/platform/requests/device.c",
         "        case OSIOCTLREQUEST_DEVICE_RESET:\n        case OSIOCTLREQUEST_CONTROLLER_ENABLE:",
         "        case OSIOCTLREQUEST_CONTROLLER_ENABLE:"),
+    # The interrupt leases that the platform bus shares with the ACPI bus
+    # (core/interrupt-leases.c), reached through the platform bus.
+    "lease-conflict-ignored": ("services/deviced/core/interrupt-leases.c",
+        "    if (DmInterruptLeaseInUse(lease) &&\n        (lease->Allocation",
+        "    if (0 &&\n        (lease->Allocation"),
+    "lease-second-source": ("services/deviced/core/interrupt-leases.c",
+        "        if (i != request->Index && lines->Leases[i].Allocation == request->Allocation) {",
+        "        if (0) {"),
+    "lease-pending-freed": ("services/deviced/core/interrupt-leases.c",
+        "    lease->State = DmInterruptLeasePending;", "    lease->State = DmInterruptLeaseFree;"),
+    "lease-busy-attach-retried": ("services/deviced/core/interrupt-leases.c",
+        "    if (status == OS_EBUSY) {\n        return OS_EUNKNOWN;", "    if (0) {\n        return OS_EUNKNOWN;"),
+    "lease-failed-attach-not-closed": ("services/deviced/core/interrupt-leases.c",
+        "    cleanup = DeviceInterruptBusClose(request->Allocation, principal, lines->DeviceId);",
+        "    cleanup = OS_EOK;"),
+    "lease-attached-as-pending": ("services/deviced/core/interrupt-leases.c",
+        "    lease->State = DmInterruptLeaseAttached;", "    lease->State = DmInterruptLeasePending;"),
+    "lease-attach-flags-lost": ("services/deviced/core/interrupt-leases.c",
+        "        .LineFlags = line->Flags,", "        .LineFlags = 0,"),
+    "lease-release-keeps": ("services/deviced/core/interrupt-leases.c",
+        "            __LeaseClear(lease);\n        }\n        return OS_EOK;", "        }\n        return OS_EOK;"),
+    "lease-attached-cleared-on-close-failure": ("services/deviced/core/interrupt-leases.c",
+        "    if (lease == NULL || lease->State == DmInterruptLeaseAttached) {", "    if (lease == NULL) {"),
+    "lease-pending-unsupported-kept": ("services/deviced/core/interrupt-leases.c",
+        "    if (status != OS_EPERMISSIONS && status != OS_ENOTSUPPORTED) {", "    if (status != OS_EPERMISSIONS) {"),
+    "lease-never-in-use": ("services/deviced/core/interrupt-leases.c",
+        "        if (DmInterruptLeaseInUse(&leases[i])) {", "        if (0) {"),
+    # The platform side of a reservation in requests/interrupts.c.
+    "platform-lease-check-skipped": ("services/deviced/bus/platform/requests/interrupts.c",
+        "    return DmInterruptLeaseCheck(lines, principal, request);", "    return OS_EOK;"),
+    "platform-line-flags-lost": ("services/deviced/bus/platform/requests/interrupts.c",
+        "    line.Flags = __PlatformInterruptLineFlags(source);", "    line.Flags = 0;"),
 }
 for name, (filename, before, after) in mutations.items():
     source = (root / filename).read_text()
@@ -321,7 +353,11 @@ PYTHON
                     reset-without-entries stop-releases-twice released-not-marked failed-reset-still-prepared \
                     reset-not-completed reset-release-keeps-user reset-acquire-no-user \
                     reset-release-failure-ignored reset-acquire-failure-ignored reset-argument-unchecked \
-                    reset-not-routed reset-ddk-wrong-request reset-ddk-nonzero-word; do
+                    reset-not-routed reset-ddk-wrong-request reset-ddk-nonzero-word \
+                    lease-conflict-ignored lease-second-source lease-pending-freed lease-busy-attach-retried \
+                    lease-failed-attach-not-closed lease-attached-as-pending lease-attach-flags-lost \
+                    lease-release-keeps lease-attached-cleared-on-close-failure lease-pending-unsupported-kept \
+                    lease-never-in-use platform-lease-check-skipped platform-line-flags-lost; do
         case "$mutation" in
             route-wrong-clock) macro=CONTROLLERS_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             route-accepts-ambiguous|client-ignores-mboxes|client-child-accepts-ambiguous)
@@ -362,6 +398,9 @@ PYTHON
                 macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-accept-non-controller|platform-l2-unbounded-line|platform-l2-wrong-cells)
                 macro=PLATFORM_BINDING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            lease-*) macro=INTERRUPT_LEASES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            platform-lease-check-skipped|platform-line-flags-lost)
+                macro=INTERRUPTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             *) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
         esac
         clang "${flags[@]}" "-D$macro=\"$temporary/$mutation.c\"" \

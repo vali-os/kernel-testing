@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test the shared ACPICA startup with mock, x86 and ARM architecture hooks."""
+"""Test the shared ACPI table startup with mock, x86 and ARM architecture hooks."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,12 +21,13 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
         flags += ['-I' + str(ROOT / directory)]
     for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
         flags += ['-isystem', str(ROOT / directory)]
-    for name, hook in [('shared', None), ('x86', 'kernel/arch/x86/components/acpi.c'),
-                       ('arm64', 'kernel/arch/aarch64/acpi/platform.c')]:
+    for name, hook, extra in [('shared', None, []),
+                              ('x86', 'kernel/arch/x86/components/acpi.c', []),
+                              ('arm64', 'kernel/arch/aarch64/acpi/platform.c', [])]:
         binary = Path(temporary) / name
-        command = flags + ['-DTEST_' + name.upper() + '_HOOK',
-                           str(ROOT / 'testing/acpi/early_init_test.c'),
-                           str(ROOT / 'kernel/acpi/early_init.c')]
+        command = flags + extra + ['-DTEST_' + name.upper() + '_HOOK',
+                                   str(ROOT / 'testing/acpi/early_init_test.c'),
+                                   str(ROOT / 'kernel/acpi/early_init.c')]
         if hook:
             command.append(str(ROOT / hook))
         if name == 'arm64':

@@ -25,12 +25,13 @@
  * 4. Create a context, the target buffer and the list buffer, and map both
  *    buffers for the GPU. The list needs the GPU addresses of both.
  * 5. Write the lists into the list buffer through a client view. CPU access
- *    ends before the job is submitted. The cache work for the GPU happens
- *    when the driver begins its device use of the buffer, and that waits
- *    for CPU access to end.
+ *    ends before the job is submitted. The driver begins its device use of
+ *    the buffer before the GPU starts, and that waits for CPU access to end
+ *    (test_views.h says why).
  * 6. Submit one list job: the list buffer with Read, the target with Write.
- *    The service offers list jobs only on this hardware, so the job names
- *    both buffers.
+ *    A list job names every buffer it uses, so it runs on a driver that
+ *    offers list jobs only too. The session tests (session.c) send the same
+ *    lists as a session job.
  * 7. Wait for the job with a deadline, and check its result.
  * 8. Read the target back through a client view and compare every pixel.
  * 9. After a pass, send the same job again a number of times and log how
@@ -51,10 +52,6 @@
 
 // The prefix of every line of the test.
 #define V3D_CLEAR_PREFIX "v3d-clear"
-
-// Access modes of a job (graphics_v3d.gr, GraphicsV3dAccess).
-#define V3D_CLEAR_ACCESS_READ  1U
-#define V3D_CLEAR_ACCESS_WRITE 2U
 
 // The test checks a few pixels by name in its output: the four corners.
 #define V3D_CLEAR_LAST_X (V3D_CLEAR_WIDTH - 1U)
@@ -154,7 +151,8 @@ V3dClearPrepareLists(
 {
     oserr_t status;
 
-    status = V3dClearBuildLists(clear->Version, clear->ListAddress, clear->TargetAddress, &clear->Lists);
+    status = V3dClearBuildLists(clear->Version, clear->ListAddress, clear->TargetAddress, V3D_CLEAR_COLOR,
+                                V3D_CLEAR_SUPERTILE_ONCE, &clear->Lists);
     if (status != OS_EOK) {
         V3dTestFail(&clear->Run.Result, V3dTestStepWriteList, status, "building the lists failed: %u", status);
     }
@@ -245,44 +243,38 @@ __Pixel(
     return (uint32_t)pixel[0] | ((uint32_t)pixel[1] << 8) | ((uint32_t)pixel[2] << 16) | ((uint32_t)pixel[3] << 24);
 }
 
-// The clear colour with red and blue swapped, which a wrong channel order in
-// the store would give.
+// A colour with red and blue swapped, which a wrong channel order in the
+// store would give.
 static uint32_t
-__SwappedColor(void)
+__SwappedColor(
+    _In_ uint32_t color)
 {
-    uint32_t red = V3D_CLEAR_COLOR & 0xFFU;
-    uint32_t blue = (V3D_CLEAR_COLOR >> 16) & 0xFFU;
+    uint32_t red = color & 0xFFU;
+    uint32_t blue = (color >> 16) & 0xFFU;
 
-    return (V3D_CLEAR_COLOR & 0xFF00FF00U) | (red << 16) | blue;
+    return (color & 0xFF00FF00U) | (red << 16) | blue;
 }
 
-/**
- * @brief Compares every pixel with the clear colour. Logs the four corners,
- * so a board run shows what the GPU wrote even when the comparison passes.
- * Runs inside CPU read access of the target.
- */
-static oserr_t
-__Compare(
-    _In_ void*    context,
-    _In_ uint8_t* pixels,
-    _In_ size_t   length)
+oserr_t
+V3dClearComparePixels(
+    _InOut_ struct V3dTestResult* result,
+    _In_    const uint8_t*        pixels,
+    _In_    uint32_t              color)
 {
-    struct V3dClear* clear = context;
-    uint32_t         mismatches = 0;
-    uint32_t         firstX = 0;
-    uint32_t         firstY = 0;
-    uint32_t         x;
-    uint32_t         y;
-    (void)length;
+    uint32_t mismatches = 0;
+    uint32_t firstX = 0;
+    uint32_t firstY = 0;
+    uint32_t x;
+    uint32_t y;
 
     NOTICE("%s: compare: corners (0,0) 0x%08x (%u,0) 0x%08x (0,%u) 0x%08x (%u,%u) 0x%08x, expected 0x%08x",
-           clear->Run.Result.Prefix, __Pixel(pixels, 0, 0), V3D_CLEAR_LAST_X, __Pixel(pixels, V3D_CLEAR_LAST_X, 0), V3D_CLEAR_LAST_Y,
+           result->Prefix, __Pixel(pixels, 0, 0), V3D_CLEAR_LAST_X, __Pixel(pixels, V3D_CLEAR_LAST_X, 0), V3D_CLEAR_LAST_Y,
            __Pixel(pixels, 0, V3D_CLEAR_LAST_Y), V3D_CLEAR_LAST_X, V3D_CLEAR_LAST_Y,
-           __Pixel(pixels, V3D_CLEAR_LAST_X, V3D_CLEAR_LAST_Y), V3D_CLEAR_COLOR);
+           __Pixel(pixels, V3D_CLEAR_LAST_X, V3D_CLEAR_LAST_Y), color);
 
     for (y = 0; y < V3D_CLEAR_HEIGHT; y++) {
         for (x = 0; x < V3D_CLEAR_WIDTH; x++) {
-            if (__Pixel(pixels, x, y) == V3D_CLEAR_COLOR) {
+            if (__Pixel(pixels, x, y) == color) {
                 continue;
             }
             if (mismatches == 0) {
@@ -296,15 +288,30 @@ __Compare(
     if (mismatches != 0) {
         uint32_t first = __Pixel(pixels, firstX, firstY);
 
-        V3dTestFail(&clear->Run.Result, V3dTestStepCompare, OS_EOK,
+        V3dTestFail(result, V3dTestStepCompare, OS_EOK,
                     "%u of %u pixels differ, the first at (%u,%u) holds 0x%08x, expected 0x%08x%s", mismatches,
-                    V3D_CLEAR_WIDTH * V3D_CLEAR_HEIGHT, firstX, firstY, first, V3D_CLEAR_COLOR,
-                    first == __SwappedColor() ? " (red and blue swapped)" : "");
+                    V3D_CLEAR_WIDTH * V3D_CLEAR_HEIGHT, firstX, firstY, first, color,
+                    first == __SwappedColor(color) ? " (red and blue swapped)" : "");
         return OS_EUNKNOWN;
     }
-    NOTICE("%s: compare: ok, all %u pixels hold 0x%08x", clear->Run.Result.Prefix,
-           V3D_CLEAR_WIDTH * V3D_CLEAR_HEIGHT, V3D_CLEAR_COLOR);
+    NOTICE("%s: compare: ok, all %u pixels hold 0x%08x", result->Prefix, V3D_CLEAR_WIDTH * V3D_CLEAR_HEIGHT, color);
     return OS_EOK;
+}
+
+/**
+ * @brief Compares every pixel with the clear colour (V3dClearComparePixels).
+ * Runs inside CPU read access of the target.
+ */
+static oserr_t
+__Compare(
+    _In_ void*    context,
+    _In_ uint8_t* pixels,
+    _In_ size_t   length)
+{
+    struct V3dClear* clear = context;
+    (void)length;
+
+    return V3dClearComparePixels(&clear->Run.Result, pixels, V3D_CLEAR_COLOR);
 }
 
 oserr_t

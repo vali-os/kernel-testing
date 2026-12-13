@@ -66,9 +66,11 @@ __BringUp42(void)
     assert(fixture.Model.Accesses[V3dModelSms] == 0);
     __ExpectOverflowMapped(&fixture);
 
-    // The identity was read once, and the callback reads no register.
+    // The identity was read once, and the callback reads no register. The
+    // backend offers both job forms on its device storage
+    // (graphics-v3d-hardware-session checks that further).
     hardware = GraphicsV3dBackendHardware(fixture.Backend);
-    assert(hardware.Forms == GraphicsV3dListJobsOnly && hardware.Device == fixture.Backend);
+    assert(hardware.Forms == GraphicsV3dListAndSessionJobs && hardware.Device == fixture.Backend);
     count = fixture.Model.Reads[V3dModelHub] + fixture.Model.Reads[V3dModelCore];
     assert(hardware.Ops->ReadIdentity(hardware.Device, &identity) == OS_EOK);
     assert(fixture.Model.Reads[V3dModelHub] + fixture.Model.Reads[V3dModelCore] == count);

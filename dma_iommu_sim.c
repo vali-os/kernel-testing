@@ -254,6 +254,9 @@ __PrepareMapping(void* backendSpace, const DMAIOMMUMappingConfig_t* config, void
         sim->Stats.TablePages++;
     }
     sim->Stats.Mappings++;
+    if (config->Kind == DMAIOMMUPageDeviceRegister) {
+        sim->Stats.RegisterMappings++;
+    }
     *mappingOut = mapping;
     __Unlock(sim);
     return OS_EOK;
@@ -509,6 +512,10 @@ __DestroyMapping(void* backendSpace, void* backendMapping)
     assert(mapping->Removal.State != __SimCommandPending);
     __FreeLeaves(sim, mapping->Candidates);
     sim->Stats.Mappings--;
+    if (mapping->Config->Kind == DMAIOMMUPageDeviceRegister) {
+        assert(sim->Stats.RegisterMappings != 0);
+        sim->Stats.RegisterMappings--;
+    }
     kfree(mapping);
     __Unlock(sim);
 }

@@ -16,7 +16,8 @@
  *
  */
 
-// The x86 policy keeps coherent identity addressing without reading Arm firmware.
+// The x86 answer of FirmwareDmaQuery for a PCI segment: no IOMMU unit is
+// started, so every root gets direct, coherent DMA without a limit.
 #include "../../kernel/arch/x86/components/acpi-pci.c"
 #include <assert.h>
 #include <stdio.h>
@@ -24,19 +25,14 @@
 
 int main(void)
 {
-    const struct AcpiPciRoot root = {.Id = 1, .Segment = 7};
-    AcpiPciDma_t dma, before;
+    OSFirmwareDmaRoute_t route;
 
-    memset(&dma, 0xa5, sizeof(dma));
-    before = dma;
-    assert(ArchAcpiGetPciDma(NULL, &root, &dma) == OS_EINVALPARAMS);
-    assert(!memcmp(&dma, &before, sizeof(dma)));
-    assert(ArchAcpiGetPciDma((void*)1, NULL, &dma) == OS_EINVALPARAMS);
-    assert(!memcmp(&dma, &before, sizeof(dma)));
-    assert(ArchAcpiGetPciDma((void*)1, &root, NULL) == OS_EINVALPARAMS);
-    assert(ArchAcpiGetPciDma((void*)1, &root, &dma) == OS_EOK);
-    assert(dma.AddressLimit == UINT64_MAX && dma.CachePolicy == SHMDeviceCacheCoherent);
-    assert(dma.Flags == ACPI_PCI_DMA_DIRECT);
+    assert(ArchAcpiGetPciSegmentDma(7, NULL) == OS_EINVALPARAMS);
+    memset(&route, 0xa5, sizeof(route));
+    assert(ArchAcpiGetPciSegmentDma(7, &route) == OS_EOK);
+    assert(route.Status == OS_EOK && route.Flags == ACPI_PCI_DMA_DIRECT);
+    assert(route.TableCoherent == 1 && route.AddressLimit == UINT64_MAX);
+    assert(route.Reserved == 0);
     puts("ACPI PCI x86 DMA policy: PASS");
     return 0;
 }

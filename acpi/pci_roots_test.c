@@ -1,9 +1,6 @@
-// Exercise production root parsing and query validation with bounded ACPICA resources.
-// With TEST_DEVICED the same cases run against deviced's copy
-// (services/deviced/firmware/acpi/pci-roots.c), which allocates with malloc
-// and asks AcpiPciGetRootDma for the DMA rules. The memory window lookup for
-// translated DMA domains only exists in the kernel.
-#ifdef TEST_DEVICED
+// Exercise production root parsing and query validation with bounded ACPICA
+// resources, in deviced's services/deviced/firmware/acpi/pci-roots.c, which
+// allocates with malloc and asks AcpiPciGetRootDma for the DMA rules.
 #ifndef ACPI_PCI_ROOTS_SOURCE
 #define ACPI_PCI_ROOTS_SOURCE "../../services/deviced/firmware/acpi/pci-roots.c"
 #endif
@@ -19,15 +16,6 @@
 void* malloc(size_t size);
 void* calloc(size_t count, size_t size);
 void free(void* pointer);
-#define ArchAcpiGetPciDma AcpiPciGetRootDma
-#define kmalloc TestMalloc
-#define kfree TestFree
-#else
-#ifndef ACPI_PCI_ROOTS_SOURCE
-#define ACPI_PCI_ROOTS_SOURCE "../../kernel/acpi/pci-roots.c"
-#endif
-#include ACPI_PCI_ROOTS_SOURCE
-#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +33,7 @@ static unsigned int g_routeCalls;
 static unsigned int g_dmaReads;
 static oserr_t g_dmaStatus = OS_EOK;
 
-oserr_t ArchAcpiGetPciDma(ACPI_HANDLE handle, const struct AcpiPciRoot* root, AcpiPciDma_t* result)
+oserr_t AcpiPciGetRootDma(ACPI_HANDLE handle, const struct AcpiPciRoot* root, AcpiPciDma_t* result)
 {
     assert(handle == (void*)1 && root->Id == 1 && root->Segment == 7);
     g_dmaReads++;
@@ -54,19 +42,15 @@ oserr_t ArchAcpiGetPciDma(ACPI_HANDLE handle, const struct AcpiPciRoot* root, Ac
     return OS_EOK;
 }
 
-void* kmalloc(size_t size) { if (g_failAllocation) return NULL; g_allocations++; return calloc(1, size); }
-void kfree(void* p) { if (p) { assert(g_allocations); g_allocations--; free(p); } }
+void* TestMalloc(size_t size) { if (g_failAllocation) return NULL; g_allocations++; return calloc(1, size); }
+void TestFree(void* p) { if (p) { assert(g_allocations); g_allocations--; free(p); } }
 void AcpiOsFree(void* p) { free(p); }
-#ifdef TEST_DEVICED
 void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 const char* AcpiFormatException(ACPI_STATUS status) { (void)status; return "error"; }
 ACPI_STATUS AcpiGetName(ACPI_HANDLE handle, UINT32 type, ACPI_BUFFER* out)
 {
     assert(type == ACPI_FULL_PATHNAME && out->Length >= 12); strcpy(out->Pointer, "\\_SB_.PCI0"); return AE_OK;
 }
-#else
-void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
-#endif
 ACPI_STATUS AcpiGetObjectInfo(ACPI_HANDLE h, ACPI_DEVICE_INFO** out)
 {
     *out = calloc(1, sizeof(**out)); (*out)->Flags = ACPI_PCI_ROOT_BRIDGE; return AE_OK;
@@ -176,63 +160,11 @@ static void direct_dma(void)
     clear();
 }
 
-#ifndef TEST_DEVICED
-// Memory windows of the root that covers a bus, for translated DMA domains.
-static void memory_windows(void)
-{
-    struct PciAddressWindow windows[4];
-    uint32_t count = 99;
-
-    reset();
-    g_resourceCount = 4;
-    g_resources[2] = g_resources[1];
-    g_resources[2].Data.Address64.ResourceType = ACPI_IO_RANGE;
-    g_resources[2].Data.Address64.Address = (ACPI_ADDRESS64_ATTRIBUTE) { .Minimum = 0x1000, .Maximum = 0x1fff,
-        .AddressLength = 0x1000 };
-    g_resources[3] = g_resources[1];
-    g_resources[3].Data.Address64.Info.Mem.Caching = 0;
-    g_resources[3].Data.Address64.Address = (ACPI_ADDRESS64_ATTRIBUTE) { .Minimum = 0x400000000ULL,
-        .Maximum = 0x4000fffffULL, .AddressLength = 0x100000 };
-    AcpiPciScan();
-    assert(g_pciRootStatus == OS_EOK);
-
-    // Both memory windows of the root, in bus addresses, without the port I/O window.
-    assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, &count) == OS_EOK && count == 2);
-    assert(windows[0].BusBase == 0x80000000 && windows[0].Length == 0x100000);
-    assert(windows[1].BusBase == 0x400000000ULL && windows[1].Space == PciAddressMemory64);
-    count = 99;
-    assert(AcpiPciGetMemoryWindows(7, 63, windows, 4, &count) == OS_EOK && count == 2);
-
-    // Buses and segments that no root covers.
-    count = 99;
-    assert(AcpiPciGetMemoryWindows(7, 31, windows, 4, &count) == OS_ENOENT && count == 99);
-    assert(AcpiPciGetMemoryWindows(7, 64, windows, 4, &count) == OS_ENOENT && count == 99);
-    assert(AcpiPciGetMemoryWindows(8, 32, windows, 4, &count) == OS_ENOENT && count == 99);
-
-    // A partial list is refused, and nothing is written.
-    memset(windows, 0, sizeof(windows));
-    assert(AcpiPciGetMemoryWindows(7, 32, windows, 1, &count) == OS_ENOTSUPPORTED && count == 99);
-    assert(windows[0].BusBase == 0);
-
-    assert(AcpiPciGetMemoryWindows(7, 32, NULL, 4, &count) == OS_EINVALPARAMS);
-    assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, NULL) == OS_EINVALPARAMS);
-
-    // After a failed scan the scan error is returned.
-    reset(); g_segment = 65536; rejected();
-    assert(g_pciRootStatus != OS_ENOENT);
-    assert(AcpiPciGetMemoryWindows(7, 32, windows, 4, &count) == g_pciRootStatus && count == 99);
-    clear();
-}
-#endif
-
 int main(void)
 {
     struct AcpiPciQuery query = { .Type = AcpiPciQueryRoot };
     union AcpiPciResult result;
     direct_dma();
-#ifndef TEST_DEVICED
-    memory_windows();
-#endif
     reset(); AcpiPciScan(); assert(g_pciRootStatus == OS_EOK);
     assert(AcpiPciQuery(&query, &result) == OS_EOK);
     assert(result.Root.Id == 1 && result.Root.Segment == 7 && result.Root.BusStart == 32 && result.Root.BusEnd == 63);

@@ -90,6 +90,7 @@ __RenderList(
     uint8_t* start = &bytes[frame->RenderListOffset];
     uint8_t* cursor = start;
     uint32_t tileListStart = frame->ListAddress + frame->TileListOffset;
+    uint32_t run;
     int      i;
 
     PACK(cursor, TILE_RENDERING_MODE_CFG_COMMON,
@@ -161,7 +162,9 @@ __RenderList(
     PACK(cursor, START_ADDRESS_OF_GENERIC_TILE_LIST,
          .start = tileListStart,
          .end = tileListStart + tileListLength);
-    PACK(cursor, SUPERTILE_COORDINATES, .column_number_in_supertiles = 0, .row_number_in_supertiles = 0);
+    for (run = 0; run < frame->SupertileRuns; run++) {
+        PACK(cursor, SUPERTILE_COORDINATES, .column_number_in_supertiles = 0, .row_number_in_supertiles = 0);
+    }
     PACK(cursor, END_OF_RENDERING, );
     return (uint32_t)(cursor - start);
 }

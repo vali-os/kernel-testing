@@ -1239,6 +1239,50 @@ __TestSetLine(void)
     printf("PL011 line change: passed\n");
 }
 
+// A port without a clock (an ACPI ARMH0011 port, PL011_RATE_FIXED) keeps the
+// divisor and line control firmware left, runs only at the default line, and
+// refuses any other line before it writes anything.
+static void
+__TestFixedRate(void)
+{
+    DeviceIo_t      window;
+    Pl011Hardware_t hardware;
+    Pl011Line_t     line;
+    static Pl011Buffer_t receive;
+
+    __ResetCase();
+    hardware = __Hardware(&window);
+    hardware.Rate = PL011_RATE_FIXED;
+    hardware.ClockRate = 0;
+    g_uart.Ibrd = 13;
+    g_uart.Fbrd = 1;
+    g_uart.LcrH = LCR_H_8N1;
+    Pl011LineDefault(&line);
+    assert(Pl011HardwareStart(&hardware, &line) == OS_EOK);
+    assert(__Count(EventWrite, PL011_IBRD) == 0 && __Count(EventWrite, PL011_FBRD) == 0);
+    assert(__Count(EventWrite, PL011_LCR_H) == 0);
+    assert(g_uart.Ibrd == 13 && g_uart.Fbrd == 1 && g_uart.LcrH == LCR_H_8N1);
+    assert(g_uart.Cr == CR_RUNNING && g_uart.Imsc == (PL011_INT_RX | PL011_INT_RT));
+    assert(hardware.Line.BaudRate == PL011_DEFAULT_BAUD_RATE);
+
+    // Another line is refused before anything is written, at start and later.
+    __ResetCase();
+    hardware = __Hardware(&window);
+    hardware.Rate = PL011_RATE_FIXED;
+    line.BaudRate = 9600;
+    assert(Pl011HardwareStart(&hardware, &line) == OS_ENOTSUPPORTED && g_eventCount == 0);
+    Pl011LineDefault(&line);
+    assert(Pl011HardwareStart(&hardware, &line) == OS_EOK);
+    memset(&receive, 0, sizeof(receive));
+    g_eventCount = 0;
+    line.Parity = PL011_PARITY_EVEN;
+    assert(Pl011HardwareSetLine(&hardware, &line, &receive) == OS_ENOTSUPPORTED && g_eventCount == 0);
+    Pl011LineDefault(&line);
+    assert(Pl011HardwareSetLine(&hardware, &line, &receive) == OS_EOK && g_eventCount == 0);
+    assert(hardware.Line.Parity == PL011_PARITY_NONE);
+    printf("PL011 fixed rate: passed\n");
+}
+
 // ---------------------------------------------------------------------------
 // Fast handler, port setup and teardown
 // ---------------------------------------------------------------------------
@@ -1248,7 +1292,7 @@ __Register(void)
 {
     Pl011Port_t* port;
 
-    Pl011PortRegister(DEVICE_ID);
+    Pl011PortRegister(DEVICE_ID, PL011_RATE_FROM_CLOCK, NULL);
     assert(!g_locked);
     port = Pl011PortLock(DEVICE_ID);
     Pl011PortUnlock();
@@ -1310,10 +1354,31 @@ __TestSetup(void)
 
     // A second registration of the same device changes nothing.
     g_eventCount = 0;
-    Pl011PortRegister(DEVICE_ID);
+    Pl011PortRegister(DEVICE_ID, PL011_RATE_FROM_CLOCK, NULL);
     assert(__Count(EventPrepare, ANY) == 0);
     __Unregister();
     printf("PL011 setup and teardown: passed\n");
+}
+
+// An ACPI port: prepared and mapped as a Device Tree port, but no clock is
+// asked for, and it starts at the fixed line.
+static void
+__TestAcpiSetup(void)
+{
+    Pl011Port_t* port;
+
+    __ResetCase();
+    Pl011PortRegister(DEVICE_ID, PL011_RATE_FIXED, "\\_SB_.COM1");
+    assert(!g_locked);
+    port = Pl011PortLock(DEVICE_ID);
+    Pl011PortUnlock();
+    assert(port != NULL && port->State == PL011_PORT_READY);
+    assert(__Count(EventClockRate, ANY) == 0 && __Count(EventPrepare, ANY) == 1);
+    assert(port->Hardware.Rate == PL011_RATE_FIXED && port->Hardware.ClockRate == 0);
+    assert(__Count(EventWrite, PL011_IBRD) == 0 && __Count(EventWrite, PL011_LCR_H) == 0);
+    assert(port->Hardware.Line.BaudRate == PL011_DEFAULT_BAUD_RATE);
+    __Unregister();
+    printf("PL011 ACPI setup: passed\n");
 }
 
 static void
@@ -1684,7 +1749,9 @@ main(void)
     __TestReceive();
     __TestTransmit();
     __TestSetLine();
+    __TestFixedRate();
     __TestSetup();
+    __TestAcpiSetup();
     __TestSetupFailures();
     __TestTeardownRetry();
     __TestFastInterrupt();

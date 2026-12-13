@@ -285,7 +285,9 @@ oserr_t SMMU500ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t*
         }
         assert((descriptor & (1ULL << 10)) != 0);
         assert((descriptor & (3ULL << 53)) == (2ULL << 53));
-        assert((descriptor & (0xFULL << 2)) == (0xFULL << 2));
+        // RAM pages are write-back memory (15), device register pages such as
+        // an interrupt doorbell Device-nGnRE memory (1).
+        assert(((descriptor >> 2) & 0xF) == 0xF || ((descriptor >> 2) & 0xF) == 0x1);
         cached->Present = true;
         cached->VMID = vmid;
         cached->Address = address & ~4095ULL;

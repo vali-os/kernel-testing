@@ -29,11 +29,16 @@ for source in main core/publication core/devices core/dma-device core/requests c
 done
 clang "${flags[@]}" "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/platform"
 "$temporary/platform"
-# The startup steps of main.c, with and without the fixed legacy devices.
+# The startup steps of main.c: without ACPI (Raspberry Pi), with ACPI
+# (generic AArch64) and with ACPI and the fixed legacy devices (x86), which
+# follow the ACPI device bus.
 clang "${flags[@]}" "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup"
 "$temporary/startup"
-clang "${flags[@]}" -D__OSCONFIG_HAS_LEGACY_PCI "$root/testing/firmware/publication_service_test.c" \
-    -o "$temporary/startup-legacy"
+clang "${flags[@]}" -I "$root/librt/libacpi/source/include/platform" -D__OSCONFIG_ACPI_SUPPORT \
+    "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup-acpi"
+"$temporary/startup-acpi"
+clang "${flags[@]}" -I "$root/librt/libacpi/source/include/platform" -D__OSCONFIG_HAS_LEGACY_PCI \
+    -D__OSCONFIG_ACPI_SUPPORT "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup-legacy"
 "$temporary/startup-legacy"
 clang "${flags[@]}" "$root/testing/firmware/device_provider_test.c" -o "$temporary/providers"
 "$temporary/providers"
@@ -53,16 +58,33 @@ for name, filename, before, after in (
     # A failed lookup must not undo a removal that started while it ran.
     ("lookup-undoes-removal", "services/deviced/core/devices.c",
      "if (device != NULL && device->State == DmDeviceDriverRequested &&", "if (device != NULL &&"),
+    # The kernel drives a kernel-managed ACPI device, so no driver gets it.
+    ("acpi-kernel-managed-bound", "services/deviced/core/devices.c",
+     "    if (device->Kind == DmDeviceDescriptionAcpi &&\n", "    if (0 &&\n"),
+    # An ACPI device is matched by its _HID and _CID list ("acpi-ids").
+    ("acpi-identity-dropped", "services/deviced/core/devices.c",
+     "        identification.Kind = DriverIdentityAcpi;", "        identification.Kind = DriverIdentityBus;"),
+    # "acpi-ids" refuses a repeated ID and bytes that are not visible ASCII.
+    ("acpi-id-repeat-accepted", "services/deviced/core/configparser.c",
+     "        if (strcmp(entry->Name, value) == 0) {", "        if (0) {"),
+    ("acpi-id-bytes-unchecked", "services/deviced/core/configparser.c",
+     "        if (value[i] < 0x21 || value[i] > 0x7E) {", "        if (0) {"),
+    # An ACPI description must travel as the ACPI variant.
+    ("acpi-sent-as-base", "services/deviced/core/devices.c",
+     "        case DmDeviceDescriptionAcpi:     return DeviceDescriptionAcpi;",
+     "        case DmDeviceDescriptionAcpi:     return DeviceDescriptionBase;"),
 ):
     source = (root / filename).read_text()
     if source.count(before) != 1:
         raise SystemExit(f"mutation anchor missing: {name}")
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
-    for mutation in manifest-any-driver lookup-undoes-removal; do
+    for mutation in manifest-any-driver lookup-undoes-removal acpi-kernel-managed-bound acpi-identity-dropped \
+                    acpi-sent-as-base acpi-id-repeat-accepted acpi-id-bytes-unchecked; do
         macro=DISCOVER_SOURCE
         case "$mutation" in
-            lookup-undoes-removal) macro=DEVICES_SOURCE ;;
+            acpi-id-*) macro=CONFIGPARSER_SOURCE ;;
+            lookup-undoes-removal|acpi-*) macro=DEVICES_SOURCE ;;
         esac
         clang "${flags[@]}" -I "$root/services/deviced/core" "-D$macro=\"$temporary/$mutation.c\"" \
             "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/$mutation"

@@ -34,8 +34,17 @@
 #define V3D_TEST_FEATURES_NEEDED \
     (V3D_TEST_FEATURE_BUFFERS | V3D_TEST_FEATURE_MAPPINGS | V3D_TEST_FEATURE_CLIENT_VIEWS)
 
-// Feature bit 0 of describe_gpu (graphics_v3d.gr): command list jobs.
+// Feature bit 3 of the device description (graphics.gr): client views need
+// no CPU access calls. Not needed, it only picks enum V3dTestViewRule.
+#define V3D_TEST_FEATURE_VIEWS_ANY_TIME (UINT64_C(1) << 3)
+
+// Feature bits of describe_gpu (graphics_v3d.gr): bit 0 for command list
+// jobs, bit 9 for session jobs.
 #define V3D_TEST_GPU_FEATURE_COMMAND_LISTS (UINT64_C(1) << 0)
+#define V3D_TEST_GPU_FEATURE_SESSION_JOBS  (UINT64_C(1) << 9)
+
+// Flags bit 0 of submit_cl (graphics_v3d.gr): the job is a session job.
+#define V3D_TEST_FLAG_SESSION_JOB 1U
 
 // The creation ID of the one context of a run.
 #define V3D_TEST_CONTEXT_ID 1U
@@ -49,15 +58,20 @@ static const char* g_stepNames[V3dTestStepCount] = {
     [V3dTestStepOpenSession]    = "open-session",
     [V3dTestStepDescribeGpu]    = "describe-gpu",
     [V3dTestStepVersion]        = "version",
+    [V3dTestStepLimits]         = "limits",
     [V3dTestStepCreateContext]  = "create-context",
+    [V3dTestStepFill]           = "fill",
     [V3dTestStepCreateBuffers]  = "create-buffers",
     [V3dTestStepMapBuffers]     = "map-buffers",
     [V3dTestStepWriteList]      = "write-list",
     [V3dTestStepWriteBuffers]   = "write-buffers",
     [V3dTestStepHang]           = "hang",
+    [V3dTestStepBusy]           = "busy",
     [V3dTestStepSubmit]         = "submit",
     [V3dTestStepWait]           = "wait",
     [V3dTestStepJob]            = "job",
+    [V3dTestStepEvict]          = "evict",
+    [V3dTestStepViewCache]      = "view-cache",
     [V3dTestStepReadBack]       = "read-back",
     [V3dTestStepCompare]        = "compare",
     [V3dTestStepRelease]        = "release"
@@ -263,6 +277,18 @@ __DescribeDeviceStep(
                     (unsigned long long)device->Features);
         return OS_ENOTSUPPORTED;
     }
+
+    // The views follow the rule the driver states, as Mesa's device layer
+    // does (enum V3dTestViewRule).
+    if ((device->Features & V3D_TEST_FEATURE_VIEWS_ANY_TIME) != 0) {
+        run->Views = V3dTestViewsAnyTime;
+        NOTICE("%s: describe-device: feature bit 3 is set, the views make no CPU access calls",
+               run->Result.Prefix);
+    } else {
+        run->Views = V3dTestViewsWithAccessCalls;
+        NOTICE("%s: describe-device: feature bit 3 is clear, the views make CPU access calls",
+               run->Result.Prefix);
+    }
     return OS_EOK;
 }
 
@@ -314,6 +340,16 @@ __DescribeGpuStep(
                     (unsigned long long)gpu->Features);
         return OS_ENOTSUPPORTED;
     }
+    if (run->Form != V3dTestJobFormSession) {
+        return OS_EOK;
+    }
+    if ((gpu->Features & V3D_TEST_GPU_FEATURE_SESSION_JOBS) == 0) {
+        V3dTestFail(&run->Result, V3dTestStepDescribeGpu, OS_ENOTSUPPORTED,
+                    "feature bit 9 is clear (features 0x%llx), the driver offers list jobs only",
+                    (unsigned long long)gpu->Features);
+        return OS_ENOTSUPPORTED;
+    }
+    NOTICE("%s: describe-gpu: ok, feature bit 9 is set, the driver offers session jobs", run->Result.Prefix);
     return OS_EOK;
 }
 
@@ -435,6 +471,19 @@ V3dTestCreateMapping(
 
 /////////////////////////////////////////////////////////////////////////////
 // Jobs.
+
+void
+V3dTestSetJobForm(
+    _In_    const struct V3dTestRun*           run,
+    _InOut_ struct ctt_graphicsv3dcommandlist* commands)
+{
+    if (run->Form == V3dTestJobFormSession) {
+        commands->Accesses_count = 0;
+        commands->Flags = V3D_TEST_FLAG_SESSION_JOB;
+    } else {
+        commands->Flags = 0;
+    }
+}
 
 /**
  * @brief Sends a job and holds its completion. Records nothing in the

@@ -6,6 +6,8 @@
 #define _GNU_SOURCE
 #include "dma_host.h"
 #include "shm_host_private.h"
+#include <os/handle.h>
+#include <os/memory.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +24,8 @@
 #define __SEGMENT_STRIDE (3U * __PAGE)
 // Live allocations and mappings the model keeps track of at once.
 #define __CAPACITY 2048U
+// Contexts that take turns, see GraphicsDmaHostOpen.
+#define __CONTEXTS 2U
 
 struct DMAContext {
     uint32_t Open;
@@ -54,29 +58,47 @@ struct DMAMapping {
 
 struct GraphicsDmaHostState g_graphicsDmaHost;
 
-static struct DMAContext  g_context;
+static struct DMAContext  g_contexts[__CONTEXTS];
+static uint32_t           g_nextContext;
 static struct DMABuffer*  g_buffers[__CAPACITY];
 static struct DMAMapping* g_mappings[__CAPACITY];
 static uint64_t           g_nextBuffer;
 static uint64_t           g_nextMapping;
 
+/** @brief Check that a context is the one open context of the model. */
+static void
+__ExpectOpen(
+    _In_    const struct DMAContext* context)
+{
+    assert(context != NULL && context >= &g_contexts[0] && context < &g_contexts[__CONTEXTS]);
+    assert(context->Open == 1);
+}
+
 struct DMAContext*
 GraphicsDmaHostOpen(void)
 {
-    assert(g_context.Open == 0);
+    struct DMAContext* context = &g_contexts[g_nextContext];
+    uint32_t           i;
+
+    for (i = 0; i < __CONTEXTS; i++) {
+        assert(g_contexts[i].Open == 0);
+    }
     assert(g_graphicsDmaHost.LiveBuffers == 0 && g_graphicsDmaHost.LiveMappings == 0);
     memset(&g_graphicsDmaHost, 0, sizeof(g_graphicsDmaHost));
+    // The GPU of the Raspberry Pi does not see the CPU cache.
+    g_graphicsDmaHost.DeviceCache = GraphicsShmHostCpuCacheUncached;
     g_nextBuffer = __BUFFER_BASE;
     g_nextMapping = __MAPPING_BASE;
-    g_context.Open = 1;
-    return &g_context;
+    g_nextContext = (g_nextContext + 1U) % __CONTEXTS;
+    context->Open = 1;
+    return context;
 }
 
 void
 GraphicsDmaHostClose(
     _In_    struct DMAContext* context)
 {
-    assert(context == &g_context && context->Open == 1);
+    __ExpectOpen(context);
     assert(g_graphicsDmaHost.LiveBuffers == 0 && g_graphicsDmaHost.LiveMappings == 0);
     assert(g_graphicsDmaHost.ActiveUses == 0);
     context->Open = 0;
@@ -123,7 +145,7 @@ DMAAllocate(
     struct DMABuffer* buffer;
     size_t            size;
 
-    assert(context == &g_context && context->Open == 1);
+    __ExpectOpen(context);
     assert(*bufferOut == NULL && requirements->Length != 0);
     assert(requirements->Alignment <= __PAGE);
     if (g_graphicsDmaHost.FailAllocate) {
@@ -188,6 +210,74 @@ DMAFree(
     return OS_EOK;
 }
 
+/** @brief Fill lines of new storage with the stale byte, see StaleLines. */
+static void
+__WriteStaleLines(
+    _InOut_ SHMHandle_t* storage)
+{
+    uint8_t* bytes = storage->Buffer;
+    size_t   offset;
+    uint32_t i;
+
+    for (i = 0; i < g_graphicsDmaHost.StaleLines; i++) {
+        offset = ((size_t)i * GRAPHICS_DMA_HOST_STALE_STRIDE) % storage->Length;
+        offset -= offset % GRAPHICS_DMA_HOST_LINE_BYTES;
+        memset(bytes + offset, GRAPHICS_DMA_HOST_STALE_BYTE, GRAPHICS_DMA_HOST_LINE_BYTES);
+    }
+    g_graphicsDmaHost.StaleLines = 0;
+}
+
+oserr_t
+DMACreateStorage(
+    _In_  struct DMAContext* context,
+    _In_  size_t             size,
+    _Out_ OSHandle_t*        handleOut)
+{
+    SHMHandle_t* storage;
+    size_t       pageSize = MemoryPageSize();
+
+    g_graphicsDmaHost.CreateStorageCalls++;
+    // The same argument checks as the DDK. The service passes a whole number
+    // of pages itself.
+    if (context == NULL || handleOut == NULL || size == 0) {
+        return OS_EINVALPARAMS;
+    }
+    __ExpectOpen(context);
+    assert(size % pageSize == 0);
+    if (g_graphicsDmaHost.FailCreateStorage) {
+        return OS_EOOM;
+    }
+    storage = calloc(1, sizeof(*storage));
+    assert(storage != NULL);
+    GraphicsShmHostCreate(size, g_graphicsDmaHost.DeviceCache, context, storage);
+    __WriteStaleLines(storage);
+    g_graphicsDmaHost.LastStorage = storage->ID;
+    // Wrapped as the DDK does, so SHMRelease detaches the attachment and frees
+    // the payload.
+    assert(OSHandleWrap(storage->ID, OSHANDLE_SHM, storage, true, handleOut) == OS_EOK);
+    return OS_EOK;
+}
+
+const struct DMAContext*
+GraphicsDmaHostStorageCreator(
+    _In_    uuid_t handleId)
+{
+    struct GraphicsShmHostAttachment* attachment;
+
+    assert(GraphicsShmHostFindAttachment(handleId, &attachment) == OS_EOK);
+    return attachment->Storage->Creator;
+}
+
+enum GraphicsShmHostCpuCache
+GraphicsDmaHostStorageCache(
+    _In_    uuid_t handleId)
+{
+    struct GraphicsShmHostAttachment* attachment;
+
+    assert(GraphicsShmHostFindAttachment(handleId, &attachment) == OS_EOK);
+    return attachment->Storage->CpuCache;
+}
+
 oserr_t
 DMAMapSHMPersistent(
     _In_    struct DMAContext*               context,
@@ -204,7 +294,7 @@ DMAMapSHMPersistent(
     uint32_t                          i;
     oserr_t                           status;
 
-    assert(context == &g_context && context->Open == 1);
+    __ExpectOpen(context);
     assert(*mappingOut == NULL);
     if (length == 0 || (offset % __PAGE) != 0 || (length % __PAGE) != 0) {
         return OS_EINVALPARAMS;
@@ -247,6 +337,7 @@ DMAMapSHMPersistent(
     g_nextMapping += (uint64_t)mapping->SegmentCount * __SEGMENT_STRIDE + __PAGE;
     // The kernel keeps the storage alive for the mapping.
     attachment->Storage->References++;
+    attachment->Storage->DeviceMappings++;
     __Track((void**)g_mappings, mapping);
     g_graphicsDmaHost.LiveMappings++;
     *mappingOut = mapping;
@@ -281,6 +372,7 @@ DMAUnmap(
     }
     __Untrack((void**)g_mappings, record);
     assert(munmap(record->Cpu, record->Length) == 0);
+    record->Storage->DeviceMappings--;
     GraphicsShmHostDropStorage(record->Storage);
     free(record->Segments);
     free(record);
@@ -314,6 +406,9 @@ DMABeginUse(
         return OS_EBUSY;
     }
     mapping->Uses++;
+    if (mapping->Storage->CpuCache == GraphicsShmHostCpuCacheCached) {
+        g_graphicsDmaHost.CacheWork++;
+    }
     if (writes) {
         mapping->Storage->DeviceWriteUses++;
     } else {
@@ -337,6 +432,9 @@ DMAEndUse(
         return OS_EDEVFAULT;
     }
     mapping->Uses--;
+    if (mapping->Storage->CpuCache == GraphicsShmHostCpuCacheCached) {
+        g_graphicsDmaHost.CacheWork++;
+    }
     if (mapping->Direction != DMAToDevice) {
         mapping->Storage->DeviceWriteUses--;
     } else {

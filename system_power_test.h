@@ -35,13 +35,14 @@ enum Step {
     StepLogPanicMode,
     StepInterruptDisable,
     StepPsciCall,
-    StepAcpiPrepare,
-    StepAcpiEnter,
+    StepSleepValues,
     StepAcpiReset,
     StepPortWrite,
     StepProcessorHalt,
     StepPmWrite,
-    StepPmRead
+    StepPmRead,
+    StepSleepRegisters,
+    StepCacheFlush
 };
 
 // Records a step. Defined in system_power_test.c.
@@ -58,13 +59,15 @@ struct TestPsci {
 extern struct TestPsci g_testPsci;
 void TestPsciApply(void);
 
-// The ACPICA and port I/O doubles of the x86 hook. Results are ACPI_STATUS
-// values. BusyReads is how many reads of port 0x64 still report the
-// keyboard controller as busy.
+// The doubles of the x86 hook. SleepValuesResult (AcpiSleepValuesGet),
+// ResetResult (AcpiResetRegisterWrite) and SleepRegistersResult
+// (AcpiSleepStateEnter) are oserr_t values. BusyReads is how many
+// reads of port 0x64 still report the keyboard controller as busy.
 struct TestX86 {
     int       AcpiAvailable;
-    uint32_t  PrepareResult;
+    uint32_t  SleepValuesResult;
     uint32_t  ResetResult;
+    uint32_t  SleepRegistersResult;
     uint8_t   SleepState;
     uintptr_t PortWrites[8][2];
     int       PortWriteCount;

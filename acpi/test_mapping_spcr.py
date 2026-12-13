@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise ACPICA mapping policies, SPCR validation and the AArch64 GIC code.
+"""Exercise the firmware memory mapping hook, SPCR validation and the AArch64 GIC code.
 
 Most cases run on the host with ASan/UBSan. The dispatch case runs under qemu-aarch64.
 """
@@ -15,11 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
-# The kernel's ACPICA layer is tested as it is built when the kernel runs
-# the AML interpreter (cmake/AcpiInterpreter.cmake).
 flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
          '-fasm-blocks', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
-         '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__', '-D__OSCONFIG_ACPI_INTERPRETER_KERNEL',
+         '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__',
          '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
          '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
          '-Wno-unused-parameter', '-Wno-unused-but-set-variable',
@@ -44,26 +42,13 @@ cases = [
     ('output', arm, ['testing/acpi/output_test.c', 'kernel/output/console.c']),
     ('output-x86', [], ['testing/acpi/output_x86_test.c', 'kernel/output/console.c']),
     ('geni-uart', arm + ['-DVALI_ARM64_GENI_CONSOLE'], ['testing/acpi/geni_uart_test.c']),
-    ('root-arm64', arm, ['testing/acpi/root_test.c', 'librt/libacpi/source/os_specific/service_layers/osvaliktbl.c']),
-    ('root-x86', [], ['testing/acpi/root_test.c', 'librt/libacpi/source/os_specific/service_layers/osvaliktbl.c']),
     ('spcr', ['-U__amd64__', '-D__aarch64__'], ['testing/acpi/spcr_test.c', 'kernel/arch/aarch64/acpi/spcr.c', 'kernel/arch/aarch64/acpi/tables.c']),
     ('spcr-geni', ['-U__amd64__', '-D__aarch64__', '-DVALI_ARM64_GENI_CONSOLE'],
      ['testing/acpi/spcr_test.c', 'kernel/arch/aarch64/acpi/spcr.c', 'kernel/arch/aarch64/acpi/tables.c']),
-    ('acpi-output', ['-DMOLLENOS', '-U__linux__', '-DACPI_LIBRARY'], ['testing/acpi/acpi_output_test.c']),
-    ('mapping-arm64', ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__'], ['testing/acpi/mapping_test.c',
-       'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
+    # The AArch64 mapping hook (ArchFirmwareClassifyMemory) and the range lookup.
+    ('mapping-arm64', ['-U__amd64__', '-D__aarch64__'], ['testing/acpi/mapping_test.c',
        'kernel/arch/aarch64/acpi/memory.c', 'kernel/arch/aarch64/common/device.c',
        'kernel/arch/aarch64/common/boot-memory.c']),
-    ('mapping-x86', [], ['testing/acpi/mapping_test.c',
-       'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
-       'kernel/arch/x86/components/memory-map.c']),
-    # The SystemMemory region handler. The AArch64 case stubs the mapping hook,
-    # the x86 case links the real one.
-    ('memory-region-arm64', ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__'], ['testing/acpi/memory_region_test.c',
-       'librt/libacpi/source/os_specific/service_layers/osvalikmem.c']),
-    ('memory-region-x86', [], ['testing/acpi/memory_region_test.c',
-       'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
-       'kernel/arch/x86/components/memory-map.c']),
     ('dispatch', [], ['testing/gic/dispatch_test.c', 'kernel/arch/aarch64/common/interrupts.c',
        'kernel/arch/aarch64/common/gic-table.c']),
 ]
@@ -288,16 +273,6 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('enable bit not set', 'g_propertyTable[bit] |= LPI_PROPERTY_ENABLE;', ';'),
             ('enable bit not cleared', 'g_propertyTable[bit] &= ~LPI_PROPERTY_ENABLE;', ';'),
         ])
-        check_mutations('acpi-output', 'librt/libacpi/source/os_specific/service_layers/osvalikxf.c',
-                        'ACPICA output', [
-            ('empty lines logged', '    if (AcpiGbl_OutputIndex == 0) {\n        return;\n    }\n', ''),
-            ('long line part size', 'if (AcpiGbl_OutputIndex == sizeof(AcpiGbl_OutputBuffer) - 1) {',
-             'if (AcpiGbl_OutputIndex == sizeof(AcpiGbl_OutputBuffer) - 2) {'),
-            ('errors not raised', '            WARNING("%s", &AcpiGbl_OutputBuffer[0]);',
-             '            DEBUG("%s", &AcpiGbl_OutputBuffer[0]);'),
-            ('cut text left open', '    if (cut) {\n        __FlushOutputLine();', '    if (false) {\n        __FlushOutputLine();'),
-            ('cut not marked', '        memcpy(&buffer[length - 3], "...", 3);', '        ;'),
-        ])
         check_mutations('dispatch', 'kernel/arch/aarch64/common/interrupts.c', 'dispatch', [
             ('dispatcher given a remapped index', 'return InterruptHandle(context, (int)line);',
              'return InterruptHandle(context, (int)(line & 1023U));'),
@@ -405,7 +380,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('mapping failure ignored', '    if (status != OS_EOK) {\n        return 0;\n    }\n\n    return virtual + offset;',
              '    return virtual + offset;'),
         ])
-        check_mutations('mapping-arm64', 'kernel/arch/aarch64/acpi/memory.c', 'ACPICA mapping flags', [
+        check_mutations('mapping-arm64', 'kernel/arch/aarch64/acpi/memory.c', 'mapping flags', [
             ('cached RAM mapped uncached',
              '            __ClassifyRam(physical, length, classificationOut);\n            classificationOut->MappingFlags = 0;',
              '            __ClassifyRam(physical, length, classificationOut);\n            classificationOut->MappingFlags = MAPPING_NOCACHE;'),
@@ -461,39 +436,4 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
         # that reads like the cleared boot information must refuse the laptop access.
         check_mutations('mapping-arm64', 'kernel/arch/aarch64/common/boot-memory.c', 'saved memory map', [
             ('cleared map used', '    g_savedMap = boot->Memory;', '    g_savedMap = (struct VBootMemory){ 0 };'),
-        ])
-        # AcpiOsReadMemory and AcpiOsWriteMemory map each register through
-        # AcpiOsMapMemory. Both architectures run the same checks.
-        register_mutations = [
-            ('width check', '    if (width != 8 && width != 16 && width != 32 && width != 64) {', '    if (0) {'),
-            ('alignment check', '    if (address & (bytes - 1)) {', '    if (0) {'),
-            ('alignment warning', '        WARNING("ACPI register: 0x%llx is not aligned to its width of %u bits",\n'
-             '                (unsigned long long)address, width);\n', ''),
-            ('mapping failure not logged', '        ERROR("ACPI register: mapping 0x%llx (%u bits) failed",\n'
-             '              (unsigned long long)address, width);\n', ''),
-            ('read value kept on failure', '    *Value = 0;\n    status = __MapRegister', '    status = __MapRegister'),
-            ('read unmap dropped', '    // Logs its own failure. The value was read, so the read still succeeded.\n'
-             '    AcpiOsUnmapMemory(mapping, Width / 8);\n', ''),
-            ('write unmap dropped', '    // before the mapping is gone.\n    AcpiOsUnmapMemory(mapping, Width / 8);\n', ''),
-            ('read width', '        *Value = *(volatile UINT16*)mapping;', '        *Value = *(volatile UINT32*)mapping;'),
-            ('write width', '        *(volatile UINT16*)mapping = (UINT16)Value;', '        *(volatile UINT32*)mapping = (UINT32)Value;'),
-            ('64-bit read width', '        *Value = *(volatile UINT64*)mapping;', '        *Value = *(volatile UINT32*)mapping;'),
-            ('8-bit write width', '        *(volatile UINT8*)mapping = (UINT8)Value;', '        *(volatile UINT16*)mapping = (UINT16)Value;'),
-        ]
-        for case in ('mapping-arm64', 'mapping-x86'):
-            check_mutations(case, 'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
-                            'ACPI register (' + case + ')', register_mutations)
-        # The SystemMemory region handler refuses only unaligned accesses to
-        # Device memory, and is installed with the default region setup.
-        check_mutations('memory-region-arm64', 'librt/libacpi/source/os_specific/service_layers/osvalikmem.c',
-                        'SystemMemory handler', [
-            ('alignment test', '    if (!(Address & (bytes - 1)) ||', '    if (0 ||'),
-            ('Device test', '    if (status == OS_EOK && (classification.MappingFlags & MAPPING_DEVICE)) {', '    if (status == OS_EOK) {'),
-            ('hook failure refused', '    if (status == OS_EOK && (classification.MappingFlags & MAPPING_DEVICE)) {',
-             '    if (classification.MappingFlags & MAPPING_DEVICE) {'),
-            ('warning dropped', '        WARNING("ACPI SystemMemory: refused unaligned %u-bit access at 0x%llx (Device memory)",\n'
-             '                BitWidth, (unsigned long long)Address);\n', ''),
-            ('second page not asked', '(size_t)(last - first) + pageSize', 'pageSize'),
-            ('default setup missing', '        AcpiEvSystemMemoryRegionSetup,\n', '        NULL,\n'),
-            ('install failure not logged', '        ERROR("ACPI SystemMemory: installing the region handler failed: %u", status);\n', ''),
         ])

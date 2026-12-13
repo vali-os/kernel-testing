@@ -37,7 +37,12 @@ static ACPI_TABLE_GTDT g_gtdt;
 static uint8_t g_madt[32768];
 static unsigned int g_registered;
 static unsigned int g_controllers;
-static unsigned int g_liveTables;
+// The table reader never releases a table, so each lookup hands out an exactly
+// sized copy that stays until the next case. ASan still catches a read past
+// the table.
+#define TEST_MAX_LOOKUPS 64
+static void* g_lookups[TEST_MAX_LOOKUPS];
+static unsigned int g_lookupCount;
 static unsigned int g_consoleCalls;
 static unsigned int g_iortCalls;
 static oserr_t g_iortStatus;
@@ -113,7 +118,7 @@ Arm64AcpiInitializeConsole(void)
 oserr_t
 ArmIortInitialize(void)
 {
-    assert(!g_registered && !g_controllers && !g_liveTables);
+    assert(!g_registered && !g_controllers);
     g_iortCalls++;
     return g_iortStatus;
 }
@@ -131,7 +136,7 @@ CpuCoreRegister(
 {
     assert(cpu == &g_machine.Processor && cpu->NumberOfCores > 1);
     assert(id == ++g_registered && state == CpuStateShutdown && !external);
-    assert(!g_liveTables && g_controllers == 1 && g_iortCalls == 1);
+    assert(g_controllers == 1 && g_iortCalls == 1);
 }
 oserr_t
 CreateInterruptController(
@@ -141,22 +146,23 @@ CreateInterruptController(
     _In_ uintptr_t address)
 {
     assert(id == 42 && base == 0 && count == ARM64_GIC_LINE_COUNT && address == g_distributorAddress);
-    assert(!g_registered && !g_liveTables);
+    assert(!g_registered);
     g_controllers++;
     return g_controllerStatus;
 }
-ACPI_STATUS
-AcpiGetTable(
-    _In_  char*               signature,
-    _In_  UINT32              instance,
-    _Out_ ACPI_TABLE_HEADER** result)
+oserr_t
+AcpiTableFind(
+    _In_  const char*               signature,
+    _In_  uint32_t                  instance,
+    _Out_ const ACPI_TABLE_HEADER** result)
 {
     ACPI_TABLE_HEADER* source = NULL;
+    ACPI_TABLE_HEADER* copy;
     size_t             size;
 
-    assert(instance == 1);
+    assert(instance == 0);
     if (g_missing && !memcmp(signature, g_missing, 4)) {
-        return AE_NOT_FOUND;
+        return OS_ENOENT;
     }
     if (!memcmp(signature, ACPI_SIG_FADT, 4)) {
         source = &g_fadt.Header;
@@ -168,21 +174,22 @@ AcpiGetTable(
         assert(!"unexpected table lookup");
     }
     // Keep only the header when Length is malformed below sizeof(header).
-    // Otherwise give the reader exactly the bytes ACPICA would have mapped.
+    // Otherwise give the reader exactly the bytes the table reader maps.
     size = source->Length < sizeof(*source) ? sizeof(*source) : source->Length;
-    *result = malloc(size);
-    assert(*result);
-    memcpy(*result, source, size);
-    g_liveTables++;
-    return AE_OK;
+    copy = malloc(size);
+    assert(copy && g_lookupCount < TEST_MAX_LOOKUPS);
+    memcpy(copy, source, size);
+    g_lookups[g_lookupCount++] = copy;
+    *result = copy;
+    return OS_EOK;
 }
-void
-AcpiPutTable(
-    _In_ ACPI_TABLE_HEADER* table)
+static void
+__FreeLookups(void)
 {
-    assert(g_liveTables);
-    g_liveTables--;
-    free(table);
+    for (unsigned int i = 0; i < g_lookupCount; i++) {
+        free(g_lookups[i]);
+    }
+    g_lookupCount = 0;
 }
 static void
 __Checksum(
@@ -212,7 +219,7 @@ __Reset(void)
 {
     ACPI_TABLE_MADT* madt = (void*)g_madt;
     unsigned int i;
-    assert(!g_liveTables);
+    __FreeLookups();
     memset(&g_machine, 0, sizeof(g_machine));
     memset(g_cores, 0, sizeof(g_cores));
     kfree(g_arm64Platform.Gic.Regions);
@@ -292,7 +299,7 @@ static void
 __Reject(void)
 {
     assert(ArchAcpiInitialize() != OS_EOK);
-    assert(g_consoleCalls == 1 && !g_liveTables);
+    assert(g_consoleCalls == 1);
     assert(!g_registered && !g_controllers && !g_uma && !g_allocations);
     assert(g_machine.Processor.NumberOfCores == 1);
     assert(g_cores[0].PlatformData.Affinity == 0x100);
@@ -409,7 +416,7 @@ main(void)
     }
     __Reset();
     assert(ArchAcpiInitialize() == OS_EOK);
-    assert(g_registered == 2 && g_uma == 1 && !g_liveTables);
+    assert(g_registered == 2 && g_uma == 1);
     assert(g_cores[0].PlatformData.Affinity == 0x100);
     assert(g_cores[1].PlatformData.Affinity == 0x101);
     assert(g_cores[2].PlatformData.Affinity == 0xff);
@@ -584,7 +591,7 @@ main(void)
     g_controllerStatus = OS_EOOM;
     assert(ArchAcpiInitialize() == OS_EOOM);
     assert(g_controllers == 1 && !g_registered && !g_uma && !g_arm64Platform.Gic.Distributor);
-    assert(!g_liveTables);
+    __FreeLookups();
     // Maximum supported topology succeeds; one more CPU is rejected without
     // registering a controller or publishing even the earlier valid records.
     __Reset();
@@ -739,7 +746,7 @@ main(void)
     __Reject(); // Redistributor overlaps distributor.
 
     __Reset();
-    assert(!g_liveTables);
+    __FreeLookups();
     puts("ARM64 MADT/GTDT/FADT validation and publication: PASS");
     return 0;
 }

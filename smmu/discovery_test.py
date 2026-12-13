@@ -20,7 +20,7 @@ def host_run(output, replacement=None, mutation=None):
     flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
              "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
              "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
-             "-D__OSCONFIG_ACPI_SUPPORT", "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL",
+             "-D__OSCONFIG_ACPI_SUPPORT", "-DVALI_ARM64_SMMU",
              "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
@@ -47,7 +47,7 @@ def compile_targets(output):
     flags = [compiler, "--target=aarch64-uml-vali", "-std=gnu11", "-fms-extensions",
              "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Werror", "-march=armv8-a",
              "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT",
-             "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL"]
+             "-DVALI_ARM64_SMMU"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
@@ -159,6 +159,14 @@ def main():
             ("IORT path compared as written", "kernel/arch/aarch64/smmu/discovery.c",
              "status = AcpiPathNormalize(source->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",
              "status = OS_EOK; strcpy(candidate, source->AcpiPath);"),
+            ("named lookup on one unit takes every unit", "kernel/arch/aarch64/smmu/discovery.c",
+             "if (unitIndex != ARM_SMMU_ANY_UNIT && range->UnitIndex != unitIndex) {", "if (false) {"),
+            ("named lookup on one unit takes no unit", "kernel/arch/aarch64/smmu/discovery.c",
+             "if (unitIndex != ARM_SMMU_ANY_UNIT && range->UnitIndex != unitIndex) {",
+             "if (unitIndex != ARM_SMMU_ANY_UNIT) {"),
+            ("named lookup on a unit past the table", "kernel/arch/aarch64/smmu/discovery.c",
+             "if (routeOut == NULL || discovery == NULL || unitIndex >= discovery->UnitCount) {",
+             "if (routeOut == NULL || discovery == NULL) {"),
             ("named component found as written", "kernel/arch/aarch64/smmu/iommu.c",
              "status = AcpiPathNormalize(node->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",
              "status = OS_EOK; strcpy(candidate, node->AcpiPath);"),

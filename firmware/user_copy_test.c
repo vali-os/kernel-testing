@@ -458,53 +458,20 @@ __TestAddressRanges(void)
     g_machine.MemoryMap = saved;
 }
 
-static unsigned int       g_queryCalls;
-#if defined(__OSCONFIG_ACPI_INTERPRETER_KERNEL)
-static struct AcpiPciQuery g_query;
-
-oserr_t
-AcpiPciQuery(
-    _In_  const struct AcpiPciQuery* query,
-    _Out_ union AcpiPciResult*      result)
-{
-    CHECK(!g_locked && query != USER(0));
-    CHECK(memcmp(query, &g_query, sizeof(g_query)) == 0);
-    memset(USER(0), 0xff, sizeof(g_query));
-    CHECK(memcmp(query, &g_query, sizeof(g_query)) == 0);
-    ((uint8_t*)result)[0] = 0x42;
-    g_queryCalls++;
-    return OS_EOK;
-}
-#endif
-
+// System call 12 is retired. It answers OS_ENOTSUPPORTED and touches no
+// memory of the caller, whatever the pointers are.
 static void
 __TestAcpiQuery(void)
 {
-    struct AcpiPciQuery query = { 0 };
     union AcpiPciResult result;
-    size_t             i;
 
-    memcpy(USER(0), &query, sizeof(query));
     memset(USER(2048), 0xcc, sizeof(result));
-    CHECK(ScAcpiQueryPci(&query, USER(2048)) == OS_EINVALPARAMS);
-#if defined(__OSCONFIG_ACPI_INTERPRETER_KERNEL)
-    g_query = query;
-    CHECK(ScAcpiQueryPci(USER(0), USER(2048)) == OS_EOK);
-    CHECK(g_queryCalls == 1);
-    memcpy(&result, USER(2048), sizeof(result));
-    CHECK(((uint8_t*)&result)[0] == 0x42);
-    for (i = 1; i < sizeof(result); i++) {
-        CHECK(((uint8_t*)&result)[i] == 0);
-    }
-    memcpy(USER(0), &query, sizeof(query));
-    CHECK(ScAcpiQueryPci(USER(0), &result) == OS_EINVALPARAMS);
-#else
-    // Without ACPI, or when deviced runs AML, the kernel has no namespace
-    // and answers without asking it.
-    (void)i;
+    CHECK(ScAcpiQueryPci(NULL, NULL) == OS_ENOTSUPPORTED);
     CHECK(ScAcpiQueryPci(USER(0), USER(2048)) == OS_ENOTSUPPORTED);
-    CHECK(g_queryCalls == 0);
-#endif
+    memcpy(&result, USER(2048), sizeof(result));
+    for (size_t i = 0; i < sizeof(result); i++) {
+        CHECK(((uint8_t*)&result)[i] == 0xcc);
+    }
 }
 
 int

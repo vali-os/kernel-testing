@@ -14,7 +14,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define DISCOVER_SOURCE "../../services/deviced/core/drivers.c"
 #endif
 #include DISCOVER_SOURCE
-#include "../../services/deviced/core/configparser.c"
+#ifndef CONFIGPARSER_SOURCE
+#define CONFIGPARSER_SOURCE "../../services/deviced/core/configparser.c"
+#endif
+#include CONFIGPARSER_SOURCE
 #include "../../services/deviced/core/match.c"
 #include "../../librt/libds/list.c"
 #include <stdio.h>
@@ -207,6 +210,8 @@ ctt_driver_register_device(gracht_client_t* client, struct gracht_message_contex
     (void)client; (void)context;
     if (description->content_type == SYS_DEVICE_CONTENT_BUS) {
         deviceId = description->content.bus.id;
+    } else if (description->content_type == SYS_DEVICE_CONTENT_ACPI) {
+        deviceId = description->content.acpi.id;
     } else {
         CHECK(description->content_type == SYS_DEVICE_CONTENT_PLATFORM);
         deviceId = description->content.platform.id;
@@ -221,6 +226,26 @@ ctt_driver_register_device(gracht_client_t* client, struct gracht_message_contex
     // continue to exercise the full platform message round trip.
     if (description->content_type == SYS_DEVICE_CONTENT_BUS) {
         g_lastDevice = description->content.bus.id;
+        g_deliveries++;
+        return 0;
+    }
+    // An ACPI description goes through the generated wire code and back.
+    if (description->content_type == SYS_DEVICE_CONTENT_ACPI) {
+        AcpiDevice_t* acpi;
+
+        serialize_sys_device(&buffer, description);
+        CHECK(!buffer.error);
+        buffer.limit = buffer.index;
+        buffer.index = 0;
+        sys_device_init(&decoded);
+        deserialize_sys_device(&buffer, &decoded);
+        CHECK(!buffer.error && buffer.index == buffer.limit && decoded.content_type == SYS_DEVICE_CONTENT_ACPI);
+        acpi = (AcpiDevice_t*)from_sys_device(&decoded);
+        CHECK(acpi && AcpiDeviceValidate(acpi) && !strcmp(acpi->Path, "\\_SB_.USB3"));
+        CHECK(acpi->Base.Id == deviceId && acpi->Flags == 0 && !strcmp(acpi->Ids + 9, "PNP0D15"));
+        __FreeDescription(&acpi->Base);
+        sys_device_destroy(&decoded);
+        g_lastDevice = deviceId;
         g_deliveries++;
         return 0;
     }
@@ -328,6 +353,124 @@ __WireValidation(uuid_t parent)
     __FreeDescription(&native->Base);
 }
 
+static AcpiDevice_t*
+__Acpi(uuid_t parent, uint32_t flags)
+{
+    static const char ids[] = "QCOM0FEE\0PNP0D15";
+    AcpiDevice_t*     device = calloc(1, sizeof(*device));
+
+    CHECK(device != NULL);
+    device->Base.Length = sizeof(*device);
+    device->Base.ParentId = parent;
+    device->Base.Identification.Description = strdup("\\_SB_.USB3");
+    device->Version = ACPI_DEVICE_VERSION;
+    device->Status = 0x0F;
+    device->Flags = flags;
+    memcpy(device->Ids, ids, sizeof(ids));
+    device->IdLength = sizeof(ids);
+    strcpy(device->Uid, "3");
+    strcpy(device->Path, "\\_SB_.USB3");
+    return device;
+}
+
+// The ACPI kind travels as its own variant, picked by the kind the registry
+// keeps and not by the size. A receiver refuses a description that breaks
+// the limits of AcpiDevice_t.
+static void
+__AcpiWireValidation(uuid_t parent)
+{
+    AcpiDevice_t*     native = __Acpi(parent, ACPI_DEVICE_KERNEL_MANAGED);
+    AcpiDevice_t*     copy;
+    struct sys_device wire;
+    char              path[ACPI_DEVICE_MAX_PATH + 1];
+
+    CHECK(to_sys_device_kind(&native->Base, DeviceDescriptionAcpi, &wire) == OS_EOK);
+    CHECK(wire.content_type == SYS_DEVICE_CONTENT_ACPI);
+    copy = (AcpiDevice_t*)from_sys_device(&wire);
+    CHECK(copy != NULL && copy->Base.Length == sizeof(AcpiDevice_t));
+    CHECK(copy->IdLength == native->IdLength && !memcmp(copy->Ids, native->Ids, native->IdLength));
+    CHECK(!strcmp(copy->Uid, "3") && !strcmp(copy->Path, "\\_SB_.USB3"));
+    CHECK(copy->Status == 0x0F && copy->Flags == ACPI_DEVICE_KERNEL_MANAGED && copy->Base.ParentId == parent);
+    __FreeDescription(&copy->Base);
+
+    // An ID list that does not end in a NUL byte, an empty ID, a path that
+    // does not start at the root and a path that does not fit are refused.
+    wire.content.acpi.ids[wire.content.acpi.ids_count - 1] = 'X';
+    CHECK(from_sys_device(&wire) == NULL);
+    wire.content.acpi.ids[wire.content.acpi.ids_count - 1] = '\0';
+    wire.content.acpi.ids[8] = '\0';
+    wire.content.acpi.ids[9] = '\0';
+    CHECK(from_sys_device(&wire) == NULL);
+    wire.content.acpi.ids[9] = 'P';
+    wire.content.acpi.ids_count = ACPI_DEVICE_MAX_IDS + 1;
+    CHECK(from_sys_device(&wire) == NULL);
+    wire.content.acpi.ids_count = sizeof("QCOM0FEE\0PNP0D15");
+    wire.content.acpi.path[0] = '_';
+    CHECK(from_sys_device(&wire) == NULL);
+    wire.content.acpi.path[0] = '\\';
+    memset(path, 'A', sizeof(path) - 1);
+    path[0] = '\\';
+    path[sizeof(path) - 1] = '\0';
+    free(wire.content.acpi.path);
+    wire.content.acpi.path = strdup(path);
+    CHECK(from_sys_device(&wire) == NULL);
+    wire.content.acpi.flags = 0x80;
+    sys_device_destroy(&wire);
+
+    // A kind that does not match the description is refused, both ways.
+    CHECK(to_sys_device_kind(&native->Base, DeviceDescriptionPlatform, &wire) == OS_EINVALPARAMS);
+    native->Flags = 0x80;
+    CHECK(to_sys_device_kind(&native->Base, DeviceDescriptionAcpi, &wire) == OS_EINVALPARAMS);
+    native->Flags = 0;
+    // A driver holds its own description and only knows its size.
+    CHECK(to_sys_device(&native->Base, &wire) == OS_EOK && wire.content_type == SYS_DEVICE_CONTENT_ACPI);
+    sys_device_destroy(&wire);
+    __FreeDescription(&native->Base);
+}
+
+// A kernel-managed ACPI device is never given to a driver, even with binding
+// enabled and a driver whose "acpi-ids" lists its _HID. An ordinary ACPI
+// device is given to that driver, and never to a driver that only matches
+// its class.
+static void
+__AcpiKernelManaged(uuid_t parent, struct __DmDriver* numeric)
+{
+    struct __DmDriver*          driver = __Driver("driver:\n  acpi-ids: [QCOM0FEE]\n", "acpi-usb", 1);
+    struct DmDeviceRegistration registration = { .Kind = DmDeviceDescriptionAcpi };
+    AcpiDevice_t*               managed = __Acpi(parent, ACPI_DEVICE_KERNEL_MANAGED);
+    AcpiDevice_t*               ordinary = __Acpi(parent, 0);
+    unsigned int                deliveries = g_deliveries;
+    uuid_t                      lastDevice = g_lastDevice;
+    uuid_t                      managedId;
+    uuid_t                      ordinaryId;
+
+    managed->Base.Class = ordinary->Base.Class = 0xC0003;
+    managed->Base.Subclass = ordinary->Base.Subclass = 0x300000;
+    registration.Description = &managed->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &managedId) == OS_EOK);
+    registration.Description = &ordinary->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &ordinaryId) == OS_EOK);
+
+    CHECK(DmDeviceEnableDriverBinding(managedId) == OS_EOK);
+    DmDeviceRefreshDrivers();
+    CHECK(g_deliveries == deliveries && DmDeviceFindLocked(managedId)->DriverId == UUID_INVALID);
+    CHECK(DmDeviceFindLocked(managedId)->State == DmDeviceNoDriver);
+    CHECK(DmDeviceEnableDriverBinding(ordinaryId) == OS_EOK);
+    CHECK(g_deliveries == deliveries + 1 && g_lastDevice == ordinaryId);
+    CHECK(DmDeviceFindLocked(ordinaryId)->DriverId == driver->Handle);
+
+    CHECK(DmDeviceFindLocked(ordinaryId)->DriverId != numeric->Handle);
+
+    CHECK(DmDeviceDestroy(ordinaryId) == OS_EOK && !driver->Devices.count);
+    CHECK(DmDeviceDestroy(managedId) == OS_EOK);
+    list_remove(&g_drivers, &driver->ListHeader);
+    __DestroyTestDriver(driver);
+    // The checks after this one count deliveries without these devices.
+    g_deliveries = deliveries;
+    g_lastDevice = lastDevice;
+    puts("ACPI devices: wire form and kernel-managed devices passed");
+}
+
 static void
 __RegisterMatchingBus(
     _InOut_ struct DmPublicationGroup* group,
@@ -386,6 +529,122 @@ __ExactMatchPrecedence(void)
     }
     CHECK(g_devices.count == 0);
     puts("Driver matching: exact identity wins in either order; no binding before finish passed");
+}
+
+// The manifest key "acpi-ids" (D17 of docs/acpi-device-bus-design.md):
+// every refused form with its log line, the order of an accepted list, and
+// matching. The score is the position in the device's list, so a _HID match
+// always beats a _CID match, whatever the driver order. ACPI devices only
+// match "acpi-ids", and Device Tree devices only "compatibles".
+static void
+__TestAcpiIds(uuid_t parent)
+{
+    static const char hidAndCid[] = "QCOM0FEE\0PNP0D15";
+    static const char cidOnly[] = "QCOM0FEF\0PNP0D15";
+    const struct {
+        const char* Yaml;
+        const char* Diagnostic;
+    } bad[] = {
+        { "driver:\n  acpi-ids: []\n", "acpi-ids list is empty" },
+        { "driver:\n  acpi-ids: PNP0303\n", "acpi-ids must be a sequence" },
+        { "driver:\n  acpi-ids: [[PNP0303]]\n", "an ACPI ID must be a string" },
+        { "driver:\n  acpi-ids: [PNP0303]\n  acpi-ids: [PNP0F13]\n", "duplicate acpi-ids list" },
+        { "driver:\n  acpi-ids: [PNP0303, PNP0303]\n", "is listed twice" },
+        { "driver:\n  acpi-ids: [\"\"]\n", "has length 0" },
+        { "driver:\n  acpi-ids: [\"PNP 0303\"]\n", "only visible ASCII" },
+        { "driver:\n  acpi-ids: [\"PNP\\t0303\"]\n", "only visible ASCII" },
+        { "driver:\n  acpi-ids: [\"a\\0b\"]\n", "only visible ASCII" },
+        { "driver:\n  acpi-ids: [\"\xc3\xa9\"]\n", "only visible ASCII" },
+        { "driver:\n  acpi-ids: "
+              "[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n", "has length 64" },
+    };
+    struct DriverIdentification identification = { .Kind = DriverIdentityAcpi };
+    struct DmDeviceRegistration registration = { .Kind = DmDeviceDescriptionAcpi };
+    AcpiDevice_t*               device = __Acpi(parent, 0);
+    unsigned int                deliveries = g_deliveries;
+    uuid_t                      lastDevice = g_lastDevice;
+    uuid_t                      deviceId;
+    struct DriverConfiguration  invalid;
+    struct DriverCompatible*    entry;
+    struct __DmDriver*          cid;
+    struct __DmDriver*          hid;
+    struct __DmDriver*          tree;
+
+    for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        g_diagnosticCount = 0;
+        if (DmDriverConfigParseYaml((const uint8_t*)bad[i].Yaml, strlen(bad[i].Yaml), &invalid) == OS_EOK) {
+            printf("invalid acpi-ids accepted at case %u\n", i);
+            CHECK(0);
+        }
+        if (!__HasDiagnostic(OSSYSLOGLEVEL_ERROR, bad[i].Diagnostic)) {
+            printf("acpi-ids case %u has no line with \"%s\"\n", i, bad[i].Diagnostic);
+            CHECK(0);
+        }
+    }
+    g_diagnosticCount = 0;
+
+    // The longest ID that fits AcpiDevice_t is accepted, and the list keeps
+    // the manifest's order. The _CID driver comes first in the driver list.
+    cid = __Driver("driver:\n  acpi-ids: [PNP0D15, "
+                   "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]\n", "acpi-cid", 1);
+    hid = __Driver("driver:\n  acpi-ids: [QCOM0FEE]\n", "acpi-hid", 1);
+    tree = __Driver("driver:\n  compatibles: [QCOM0FEE, PNP0D15]\n", "tree", 1);
+    CHECK(cid->Configuration->AcpiIds.count == 2 && hid->Configuration->AcpiIds.count == 1);
+    entry = cid->Configuration->AcpiIds.head->value;
+    CHECK(!strcmp(entry->Name, "PNP0D15"));
+    entry = cid->Configuration->AcpiIds.head->next->value;
+    CHECK(strlen(entry->Name) == ACPI_DEVICE_MAX_ID - 1);
+
+    // _HID (position 1) against _CID (position 2).
+    identification.FirmwareIds = hidAndCid;
+    identification.FirmwareIdLength = sizeof(hidAndCid);
+    CHECK(DmDriverMatchScore(hid->Configuration, &identification) == 1);
+    CHECK(DmDriverMatchScore(cid->Configuration, &identification) == 2);
+    // A Device Tree list is never used for an ACPI device.
+    CHECK(DmDriverMatchScore(tree->Configuration, &identification) == 0);
+    // A device with only the _CID known goes to the _CID driver.
+    identification.FirmwareIds = cidOnly;
+    identification.FirmwareIdLength = sizeof(cidOnly);
+    CHECK(DmDriverMatchScore(hid->Configuration, &identification) == 0);
+    CHECK(DmDriverMatchScore(cid->Configuration, &identification) == 2);
+    // A list that does not end in a NUL byte is malformed, and an earlier
+    // match does not count then.
+    identification.FirmwareIds = hidAndCid;
+    identification.FirmwareIdLength = sizeof(hidAndCid) - 1;
+    CHECK(DmDriverMatchScore(hid->Configuration, &identification) == 0);
+    // Case is kept.
+    identification.FirmwareIds = "qcom0fee";
+    identification.FirmwareIdLength = sizeof("qcom0fee");
+    CHECK(DmDriverMatchScore(hid->Configuration, &identification) == 0);
+    // A Device Tree device never matches "acpi-ids".
+    identification.Kind = DriverIdentityPlatform;
+    identification.FirmwareIds = hidAndCid;
+    identification.FirmwareIdLength = sizeof(hidAndCid);
+    CHECK(DmDriverMatchScore(hid->Configuration, &identification) == 0);
+    CHECK(DmDriverMatchScore(tree->Configuration, &identification) == 1);
+    // An unknown kind matches nothing.
+    identification.Kind = (enum DriverIdentityKind)7;
+    CHECK(DmDriverMatchScore(tree->Configuration, &identification) == 0);
+
+    // Binding: the _CID driver comes first in the driver list, and the
+    // registry still gives the device to the _HID driver.
+    registration.Description = &device->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &deviceId) == OS_EOK);
+    CHECK(DmDeviceEnableDriverBinding(deviceId) == OS_EOK);
+    CHECK(g_deliveries == deliveries + 1 && g_lastDevice == deviceId);
+    CHECK(DmDeviceFindLocked(deviceId)->DriverId == hid->Handle);
+    CHECK(DmDeviceDestroy(deviceId) == OS_EOK && !hid->Devices.count);
+    g_deliveries = deliveries;
+    g_lastDevice = lastDevice;
+
+    list_remove(&g_drivers, &tree->ListHeader);
+    list_remove(&g_drivers, &hid->ListHeader);
+    list_remove(&g_drivers, &cid->ListHeader);
+    __DestroyTestDriver(tree);
+    __DestroyTestDriver(hid);
+    __DestroyTestDriver(cid);
+    g_diagnosticCount = 0;
+    puts("Driver matching: acpi-ids parsing, _HID over _CID and kind separation passed");
 }
 
 // The manifest keys "controller-compatibles" and "clock-routes": every
@@ -671,6 +930,7 @@ main(
     parent->Identification.Description = strdup("RP1 parent");
     CHECK(DmDeviceCreate(parent, 0, &parentId) == OS_EOK);
     __WireValidation(parentId);
+    __AcpiWireValidation(parentId);
     // Each refused manifest logs, so the diagnostics start empty for every case.
     for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         g_diagnosticCount = 0;
@@ -698,20 +958,20 @@ main(
         ELEMENT_INIT(&compatible.ListHeader, 0, &compatible);
         list_append(&numeric->Configuration->Compatibles, &compatible.ListHeader);
         CHECK(DmDriverMatchScore(numeric->Configuration, &identification) == 2);
-        identification.IsPlatform = 1;
-        identification.Compatibles = "generic-xhci";
-        identification.CompatibleLength = sizeof("generic-xhci");
+        identification.Kind = DriverIdentityPlatform;
+        identification.FirmwareIds = "generic-xhci";
+        identification.FirmwareIdLength = sizeof("generic-xhci");
         CHECK(DmDriverMatchScore(numeric->Configuration, &identification) == 1);
-        identification.IsPlatform = 0;
+        identification.Kind = DriverIdentityBus;
         list_remove(&numeric->Configuration->Compatibles, &compatible.ListHeader);
     }
     CHECK(DmDriverMatchScore(numeric->Configuration, &identification) == 2);
-    identification.IsPlatform = 1; identification.Compatibles = ethernet;
-    identification.CompatibleLength = sizeof(ethernet);
+    identification.Kind = DriverIdentityPlatform; identification.FirmwareIds = ethernet;
+    identification.FirmwareIdLength = sizeof(ethernet);
     CHECK(DmDriverMatchScore(numeric->Configuration, &identification) == 0);
     CHECK(DmDriverMatchScore(fallback->Configuration, &identification) == 2);
     CHECK(DmDriverMatchScore(specific->Configuration, &identification) == 1);
-    identification.CompatibleLength--;
+    identification.FirmwareIdLength--;
     CHECK(DmDriverMatchScore(specific->Configuration, &identification) == 0);
 
     platform = __Platform(parentId, ethernet, sizeof(ethernet));
@@ -735,6 +995,8 @@ main(
     CHECK(g_spawns == 1 && usb->Devices.count == 1 && usb->State == DmDriverState_LOADING);
     DmHandleNotify(usb->Principal, usb->Id, 500);
     CHECK(g_deliveries == 2 && g_lastDevice == usbId && usb->State == DmDriverState_AVAILABLE);
+    __AcpiKernelManaged(parentId, numeric);
+    __TestAcpiIds(parentId);
     platform = __Platform(parentId, "snps,dwc3", sizeof("snps,dwc3"));
     g_failSend = 1;
     CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, &lateId) == OS_EOK);

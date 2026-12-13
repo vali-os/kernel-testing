@@ -10,8 +10,15 @@ and with the real x86 one and its saved memory map
 memory maps and a fake memory space. The x86 build also runs as a 32-bit
 program for i386. deviceio_mapping_test.c runs the RAM check of
 RegisterSystemDeviceIo (kernel/deviceio.c) with a fake classifier, and once
-more with the real x86 classifier and q35 memory maps. firmware_query_test.c
-checks the RSDP address of FirmwareQuery (kernel/firmware.c).
+more with the real x86 classifier and q35 memory maps. deviceio_registry_test.c
+runs the registry of kernel/deviceio.c with the real list of libds: a
+destroyed registration leaves the registry at once (DestroySystemDeviceIo),
+and the overlap check refuses equal, contained, containing and partly
+overlapping ranges of memory and ports. firmware_query_test.c
+checks the RSDP address and FADT values of FirmwareQuery, and the table
+instance of FirmwareLocate (kernel/firmware.c). firmware_sleep_values_test.c
+runs FirmwareSleepValuesSet (kernel/api/firmware.c) with the kernel's store of
+the S5 values (kernel/firmware/acpi-sleep.c).
 
 Set CC to the compiler. --mutation-check builds changed copies of the sources
 and fails if a test does not catch each change.
@@ -30,6 +37,7 @@ X86_CLASSIFIER = 'kernel/arch/x86/components/memory-map.c'
 DEVICEIO = 'kernel/deviceio.c'
 QUERY = 'kernel/firmware.c'
 ACPI_PATH = 'kernel/utils/acpi_path.c'
+SLEEP = 'kernel/firmware/acpi-sleep.c'
 
 FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions', '-fasm-blocks',
          '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
@@ -54,6 +62,7 @@ CASES = {
     # i386: 32-bit addresses, with memory map entries above 4 GiB.
     'firmware-i386': (['-m32'], ['testing/firmware_memory_test.c', FIRMWARE, X86_CLASSIFIER, ACPI_PATH]),
     'firmware-query': (['-D__OSCONFIG_ACPI_SUPPORT'], ['testing/firmware_query_test.c', QUERY]),
+    'firmware-sleep': (['-D__OSCONFIG_ACPI_SUPPORT'], ['testing/firmware_sleep_values_test.c', FIRMWARE, SLEEP]),
 }
 
 # The device I/O test includes kernel/deviceio.c itself, with its own flags
@@ -71,6 +80,20 @@ for directory in ['kernel/include', 'boot/include', 'librt/libc/include', 'librt
 # Each mutation puts a plausible mistake into one source and must make the
 # test of the named build fail: (build, source, text, replacement, reason).
 MUTATIONS = [
+    # FirmwareSleepValuesSet.
+    ('firmware-sleep', FIRMWARE, 'CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n#ifdef __OSCONFIG_ACPI_SUPPORT\n    // Only S5',
+     'CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);\n    if (0) {\n        return status;\n    }\n\n#ifdef __OSCONFIG_ACPI_SUPPORT\n    // Only S5',
+     'sleep values are taken without the capability'),
+    ('firmware-sleep', FIRMWARE, '    status = AcpiSleepValuesSet(sleepState, sleepTypeA, sleepTypeB);',
+     '    status = OS_EOK;', 'sleep values are not stored'),
+    ('firmware-sleep', FIRMWARE, '        WARNING("FirmwareSleepValuesSet: the S5 values are set already, SLP_TYPa 0x%x, SLP_TYPb 0x%x are ignored",\n                sleepTypeA, sleepTypeB);\n        return status;',
+     '        WARNING("FirmwareSleepValuesSet: the S5 values are set already, SLP_TYPa 0x%x, SLP_TYPb 0x%x are ignored",\n                sleepTypeA, sleepTypeB);\n        return OS_EOK;',
+     'a second call is answered as stored'),
+    ('firmware-sleep', FIRMWARE, '              sleepState, sleepTypeA, sleepTypeB, status);\n        return status;',
+     '              sleepState, sleepTypeA, sleepTypeB, status);\n        return OS_EOK;',
+     'refused sleep values are answered as stored'),
+    ('firmware-sleep', SLEEP, '    if (sleepState != ACPI_STATE_S5 || sleepTypeA > ACPI_SLEEP_TYPE_MAX || sleepTypeB > ACPI_SLEEP_TYPE_MAX) {',
+     '    if (sleepTypeA > ACPI_SLEEP_TYPE_MAX || sleepTypeB > ACPI_SLEEP_TYPE_MAX) {', 'other sleep states are taken'),
     # FirmwareDmaQuery.
     ('firmware-arm64', FIRMWARE, '    if (userQuery == NULL || userRoute == NULL) {', '    if (userQuery == NULL) {',
      'a missing route pointer is not refused'),
@@ -137,7 +160,14 @@ MUTATIONS = [
     ('firmware-arm64', FIRMWARE, '        ERROR("FirmwareMemoryMap: mapping 0x%llx (0x%llx bytes) failed: %u",\n',
      '        TRACE("FirmwareMemoryMap: mapping 0x%llx (0x%llx bytes) failed: %u",\n', 'a failed mapping is not logged'),
     ('firmware-arm64', FIRMWARE, '    DEBUG("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n',
-     '    TRACE("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n', 'a mapping is not logged'),
+     '    TRACE("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n',
+     'a mapping of device registers is not logged'),
+    ('firmware-arm64', FIRMWARE, '        TRACE("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n',
+     '        DEBUG("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n',
+     'every mapping of firmware RAM fills the debug log'),
+    ('firmware-x86', FIRMWARE, '        TRACE("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n',
+     '        DEBUG("FirmwareMemoryMap: 0x%llx (0x%llx bytes) is %s, mapped at 0x%llx",\n',
+     'every mapping of firmware RAM fills the debug log'),
     # Unmap.
     ('firmware-arm64', FIRMWARE, '    if (!MemorySpaceIsUserRange(userAddress - offset, mappedLength)) {', '    if (0) {',
      'kernel addresses can be unmapped'),
@@ -223,6 +253,14 @@ MUTATIONS = [
      '    TRACE("X86MemoryMapSave: kept %u of %u memory map entries"', 'the saved map is not logged'),
     ('firmware-x86', X86_CLASSIFIER, '        if (g_savedMapState == __MemoryMapPartial) {', '        if (0) {',
      'a gap in a partial map counts as registers'),
+    # Page 0 is firmware RAM, and only page 0.
+    ('firmware-x86', X86_CLASSIFIER, '    if (range->Start < X86_FIRMWARE_PAGE_END) {\n        return FirmwareMemoryClassFirmwareRam;',
+     '    if (0) {\n        return FirmwareMemoryClassFirmwareRam;', 'page 0 is kernel RAM'),
+    ('firmware-x86', X86_CLASSIFIER, '    if (range->Start < X86_FIRMWARE_PAGE_END) {\n        return FirmwareMemoryClassFirmwareRam;',
+     '    if (range->Start <= X86_FIRMWARE_PAGE_END) {\n        return FirmwareMemoryClassFirmwareRam;',
+     'page 1 is firmware RAM'),
+    ('firmware-x86', X86_CLASSIFIER, '        X86_FIRMWARE_PAGE_END, __VGA_WINDOW_START,', '        __VGA_WINDOW_START,',
+     'a range over page 0 and page 1 is judged by page 0'),
     # The x86 classifier: flags, the state before the save, mixed ranges.
     ('firmware-x86', X86_CLASSIFIER, '    classificationOut->MappingFlags = MAPPING_NOCACHE;',
      '    classificationOut->MappingFlags = 0;', 'x86 maps firmware memory cached'),
@@ -291,11 +329,18 @@ MUTATIONS = [
      '    classificationOut->EntryType       = 0;', 'the entry type is lost'),
     ('firmware-x86', X86_CLASSIFIER, '    classificationOut->EntryAttributes = range->Entry->Attributes;',
      '    classificationOut->EntryAttributes = 0;', 'the entry attributes are lost'),
-    # The RSDP address in FirmwareQuery.
-    ('firmware-query', QUERY, '    infoOut->Acpi.RsdpAddress  = (uint64_t)AcpiOsGetRootPointer();\n', '',
+    # The RSDP address and the FADT values in FirmwareQuery, and the instance
+    # of a table lookup, all from the kernel's table reader.
+    ('firmware-query', QUERY, '    status = AcpiTableGetRootPointer(&infoOut->Acpi.RsdpAddress);\n', '',
      'the RSDP address is missing'),
-    ('firmware-query', QUERY, '    infoOut->Acpi.RsdpAddress  = (uint64_t)AcpiOsGetRootPointer();\n',
-     '    infoOut->Acpi.RsdpAddress  = (uint32_t)AcpiOsGetRootPointer();\n', 'the RSDP address is cut to 32 bits'),
+    ('firmware-query', QUERY, '        infoOut->Acpi.ArmBootFlags = fadt->ArmBootFlags;\n', '',
+     'the Arm boot flags of the FADT copy are lost'),
+    ('firmware-query', QUERY, '    } else if (status != OS_ENOENT) {\n        ERROR("__AcpiQuery reading the FADT copy',
+     '    } else if (status != OS_EOK) {\n        ERROR("__AcpiQuery reading the FADT copy',
+     'a missing FADT fails the query'),
+    ('firmware-query', QUERY, '    status = AcpiTableFind(&key->Signature[0], key->Instance, &header);',
+     '    status = AcpiTableFind(&key->Signature[0], key->Instance + 1, &header);',
+     'table instances are counted from 1'),
     # The RAM check of RegisterSystemDeviceIo.
     ('deviceio', DEVICEIO, '    if (request.Type == DeviceIoMemoryBased) {\n        status = __CheckDeviceMemory(&request);',
      '    if (0) {\n        status = __CheckDeviceMemory(&request);', 'memory ranges are not checked'),
@@ -313,6 +358,26 @@ MUTATIONS = [
      'the page rounding may overflow'),
     ('deviceio', DEVICEIO, '    memcpy(&ioEntry->Io, &request, sizeof(DeviceIo_t));', '    memset(&ioEntry->Io, 0, sizeof(DeviceIo_t));',
      'the registry entry does not hold the registered range'),
+    # The registry: a destroyed registration leaves it at once, and the
+    # overlap check.
+    ('deviceio-registry', DEVICEIO, '        list_remove(&g_ioSpaces, &ioEntry->Header);\n        ioEntry->State = DeviceIoEntryRemoved;',
+     '        ioEntry->State = DeviceIoEntryRemoved;', 'a destroyed range stays registered until the janitor runs'),
+    ('deviceio-registry', DEVICEIO, '    if (ioEntry != NULL && ioEntry == resource && ioEntry->Owner == UUID_INVALID) {',
+     '    if (ioEntry != NULL && ioEntry == resource) {', 'an acquired range leaves the registry'),
+    ('deviceio-registry', DEVICEIO, '    if (ioEntry->State == DeviceIoEntryRemoved) {\n        kfree(ioEntry);\n        return;\n    }',
+     '    if (0) {\n        kfree(ioEntry);\n        return;\n    }', 'the janitor removes a removed entry again'),
+    ('deviceio-registry', DEVICEIO, '    resource = LookupHandle(id, HandleTypeGeneric);\n    if (resource == NULL) {',
+     '    resource = list_find_value(&g_ioSpaces, VOID_KEY(id));\n    if (resource == NULL) {',
+     'a registration is destroyed without the handle of the caller'),
+    ('deviceio-registry', DEVICEIO, '    if (status != OS_EOK && status != OS_EINCOMPLETE) {\n        ERROR("DestroySystemDeviceIo',
+     '    if (0) {\n        ERROR("DestroySystemDeviceIo', 'a failing handle destroy is hidden'),
+    ('deviceio-registry', DEVICEIO, '    return firstStart <= secondLimit && secondStart <= firstLimit;',
+     '    return (firstStart >= secondStart && firstStart <= secondLimit) ||\n'
+     '        (firstLimit >= secondStart && firstLimit <= secondLimit);', 'a range that holds a registered one is accepted'),
+    ('deviceio-registry', DEVICEIO, '    return firstStart <= secondLimit && secondStart <= firstLimit;',
+     '    return firstStart < secondLimit && secondStart < firstLimit;', 'ranges that share their edge unit are accepted'),
+    ('deviceio-registry', DEVICEIO, '    return firstStart <= secondLimit && secondStart <= firstLimit;',
+     '    return firstStart <= secondLimit + 1 && secondStart <= firstLimit + 1;', 'adjacent ranges are refused'),
     # The RAM check of RegisterSystemDeviceIo with the x86 classifier.
     ('deviceio-x86', X86_CLASSIFIER, '        case VBootMemoryType_Reserved:\n            return __ClassOfReserved(range);',
      '        case VBootMemoryType_Reserved:\n            return FirmwareMemoryClassFirmwareRam;',
@@ -345,6 +410,10 @@ def build_case(name, temporary, replace=None):
         wrapper.write_text(test)
         flags = ['-DTEST_X86_CLASSIFIER'] if name == 'deviceio-x86' else []
         command = DEVICEIO_FLAGS + flags + [str(wrapper), '-o', str(binary)]
+    elif name == 'deviceio-registry':
+        source = replace.get(DEVICEIO, str(ROOT / DEVICEIO))
+        command = DEVICEIO_FLAGS + [f'-DDEVICEIO_SOURCE="{source}"', str(ROOT / 'testing/deviceio_registry_test.c'),
+                                    '-o', str(binary)]
     else:
         flags, sources = CASES[name]
         command = FLAGS + flags + [replace.get(source, str(ROOT / source)) for source in sources] + ['-o', str(binary)]
@@ -362,7 +431,7 @@ def main():
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix='vali-firmware-memory-') as temporary:
-        for name in list(CASES) + ['deviceio', 'deviceio-x86']:
+        for name in list(CASES) + ['deviceio', 'deviceio-x86', 'deviceio-registry']:
             run(build_case(name, temporary), check=True)
         if not args.mutation_check:
             return

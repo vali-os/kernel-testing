@@ -9,6 +9,19 @@
 #define GRAPHICS_SHM_HOST_SERVICE_GROUP 0xFFFF0000U
 
 /**
+ * The CPU cache policy of a storage object, as the kernel keeps it for each
+ * SHM buffer. SHMCreate makes cached storage. The host DMA model makes device
+ * storage with the policy its test chose (dma_host.h). The model caches
+ * nothing: the policy only shows in the memory attributes MemoryQueryAttributes
+ * reports for a mapping of the storage, and in the cache work the DMA model
+ * counts.
+ */
+enum GraphicsShmHostCpuCache {
+    GraphicsShmHostCpuCacheCached,
+    GraphicsShmHostCpuCacheUncached
+};
+
+/**
  * Fault controls and counters of the host model of the kernel SHM and grant
  * boundary. Faults apply at the kernel boundary. Counters include the calls of
  * every security group.
@@ -19,8 +32,21 @@
  * - LiveExports: Grant tokens that are not revoked.
  * - LiveTokenAttachments: Token attachments that are not released.
  * - LiveSessions, ActiveSessions: Open and active CPU access sessions.
+ * - ReleasesWhileMapped: Releases of a creator attachment while a DMA
+ *   mapping of the host DMA model still held its storage. The service must
+ *   unmap storage for the device before it releases it.
  * CurrentGroup: Security group of the next kernel calls. Change it with
  *               GraphicsShmHostSwitchGroup.
+ * Ordinary memory of the program tests (memory_host.c):
+ * - FailMemoryAllocate: MemoryAllocate fails with OS_EOOM.
+ * - FailMemoryQuery: MemoryQueryAttributes fails with OS_EINVALPARAMS.
+ * - FlipLastPage: MemoryQueryAttributes reports the last page of a range of
+ *   two or more pages with the other cache policy, as a kernel with mixed
+ *   attributes would.
+ * - UncachedOrdinary: MemoryQueryAttributes reports ordinary memory as
+ *   uncached, as a broken query would.
+ * - LiveMemory: MemoryAllocate regions that are not freed.
+ * - MemoryQueries: Calls of MemoryQueryAttributes.
  */
 struct GraphicsShmHostState {
     bool FailCreate;
@@ -48,7 +74,14 @@ struct GraphicsShmHostState {
     uint32_t ExportCalls;
     uint32_t RevokeCalls;
     uint32_t AttachCalls;
+    uint32_t ReleasesWhileMapped;
     uuid_t CurrentGroup;
+    bool FailMemoryAllocate;
+    bool FailMemoryQuery;
+    bool FlipLastPage;
+    bool UncachedOrdinary;
+    uint32_t LiveMemory;
+    uint32_t MemoryQueries;
 };
 
 extern struct GraphicsShmHostState g_graphicsShmHost;

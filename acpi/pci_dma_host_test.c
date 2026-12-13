@@ -23,6 +23,13 @@
 #endif
 #include PCI_DMA_HOST_SOURCE
 #include "../../services/deviced/bus/pci/hosts/ecam.c"
+// legacy.c locks its configuration ports with a statically initialized
+// mutex. The host's threads.h has no MUTEX_INIT. A zeroed mutex is an
+// unlocked plain one there, and this test never takes it.
+#include <threads.h>
+#ifndef MUTEX_INIT
+#define MUTEX_INIT(type) { 0 }
+#endif
 #ifndef PCI_LEGACY_DMA_SOURCE
 #define PCI_LEGACY_DMA_SOURCE "../../services/deviced/bus/pci/hosts/legacy.c"
 #endif
@@ -31,8 +38,7 @@
 #define PCI_ROOT_LOAD_SOURCE "../../services/deviced/bus/pci/host-windows.c"
 #endif
 #include PCI_ROOT_LOAD_SOURCE
-// PciAcpiQuery asks the AcpiQueryPci fake below, as when the kernel runs AML.
-#include "../../services/deviced/bus/pci/acpi-query.c"
+// The PCI code asks the PciAcpiQuery fake below (bus/pci/acpi-query.h).
 #include <assert.h>
 #include <stdio.h>
 
@@ -55,7 +61,7 @@ PciHostGetIdentification(const PciHost_t* host)
 }
 
 oserr_t
-AcpiQueryPci(const struct AcpiPciQuery* query, union AcpiPciResult* result)
+PciAcpiQuery(const struct AcpiPciQuery* query, union AcpiPciResult* result)
 {
     assert(query->Type == AcpiPciQueryWindow && query->RootId == 7 && query->Index == 0);
     g_queries++;
@@ -119,6 +125,55 @@ __LoadRoot(void)
     free(host.Resources.Windows);
 }
 
+// The memory windows of a translated root, as the namespace reported them,
+// reach the description in order. Port I/O windows are left out. A root with
+// more memory windows than a description holds gets no translated DMA.
+static void
+__RootWindows(PciHost_t* host)
+{
+    struct PciAddressWindow  windows[DM_DMA_MAX_ROOT_WINDOWS + 2];
+    struct PciAddressWindow* saved = host->Resources.Windows;
+    size_t                   savedCount = host->Resources.Count;
+    struct PciDmaDescription result;
+
+    windows[0] = (struct PciAddressWindow) {.Space = PciAddressIo, .PhysicalBase = 0x3eff0000, .Length = 0x10000};
+    windows[1] = (struct PciAddressWindow) {.Space = PciAddressMemory32, .BusBase = 0x10000000,
+        .PhysicalBase = 0x10000000, .Length = 0x2eff0000};
+    windows[2] = (struct PciAddressWindow) {.Space = PciAddressMemory64, .Attributes = PCI_WINDOW_PREFETCHABLE,
+        .BusBase = 0x8000000000ULL, .PhysicalBase = 0x8000000000ULL, .Length = 0x8000000000ULL};
+    host->Resources.Windows = windows;
+    host->Resources.Count = 3;
+    memset(&result, 0xa5, sizeof(result));
+    assert(PciHostGetAcpiDma(host, &result) == OS_EOK);
+    assert(result.RootWindowCount == 2);
+    assert(!memcmp(&result.RootWindows[0], &windows[1], 2 * sizeof(struct PciAddressWindow)));
+
+    // A root without memory windows passes an empty list.
+    host->Resources.Count = 1;
+    assert(PciHostGetAcpiDma(host, &result) == OS_EOK && result.RootWindowCount == 0);
+
+    // DM_DMA_MAX_ROOT_WINDOWS memory windows fit. One more is refused, and the
+    // port I/O window does not count.
+    for (unsigned int i = 1; i < DM_DMA_MAX_ROOT_WINDOWS + 2; i++) {
+        windows[i] = windows[1];
+        windows[i].BusBase += i * 0x100000ULL;
+    }
+    host->Resources.Count = DM_DMA_MAX_ROOT_WINDOWS + 1;
+    assert(PciHostGetAcpiDma(host, &result) == OS_EOK && result.RootWindowCount == DM_DMA_MAX_ROOT_WINDOWS);
+    assert(!memcmp(&result.RootWindows[0], &windows[1], DM_DMA_MAX_ROOT_WINDOWS * sizeof(struct PciAddressWindow)));
+    host->Resources.Count = DM_DMA_MAX_ROOT_WINDOWS + 2;
+    __Failure(host, OS_ENOTSUPPORTED);
+    assert(strstr(g_lastLog, "memory windows, translated DMA is refused") != NULL);
+
+    // A direct root carries no windows.
+    host->Resources.Count = 3;
+    host->AcpiDma.Flags = ACPI_PCI_DMA_DIRECT;
+    assert(PciHostGetAcpiDma(host, &result) == OS_EOK && result.RootWindowCount == 0);
+    host->AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    host->Resources.Windows = saved;
+    host->Resources.Count = savedCount;
+}
+
 int
 main(void)
 {
@@ -180,7 +235,10 @@ main(void)
         assert(result.RouteKind == DmDmaRouteKindTranslated && result.AddressLimit == limits[i]);
         assert(result.Map.Count == 0 && result.CachePolicy == DmDmaCacheCoherent);
         assert(result.Host.HostId == 0);
+        // This root reported no windows, so none come along.
+        assert(host.Resources.Count == 0 && result.RootWindowCount == 0);
     }
+    __RootWindows(&host);
     // The kernel builds every domain coherent, so a non-coherent translated
     // root gives no DMA.
     host.AcpiDma.CachePolicy = SHMDeviceCacheNonCoherent;

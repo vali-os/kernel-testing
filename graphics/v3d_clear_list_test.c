@@ -3,14 +3,21 @@
  * The hand written render lists of the clear test of the V3D board test
  * (testing/target/v3dtest/render_list.c) against Mesa's packer.
  *
- * For V3D 4.2 and 7.1, and for several pairs of GPU addresses, the program
- * writes its lists and v3d_clear_mesa.c packs the same packets with the same
- * values through the pack headers Mesa generates from v3d_packet.xml. The
+ * For V3D 4.2 and 7.1, for several pairs of GPU addresses, for both clear
+ * colours the program uses (the clear colour, and the second colour of the
+ * write-while-busy test in session.h) and for both supertile run counts it
+ * uses (once, and the many runs of the write-while-busy test's first jobs),
+ * the program writes its lists and
+ * v3d_clear_mesa.c packs the same packets with the same values through the
+ * pack headers Mesa generates from v3d_packet.xml. The
  * whole list buffer images must be equal, byte for byte, and so must the
  * list lengths. The test also checks the version choice from the identity
  * registers (V3dTestVersionFromIdentity, which both tests of the program
  * use), and that a list is refused for an unknown version and for a list
- * buffer whose tile list base would not be a multiple of 64.
+ * buffer whose tile list base would not be a multiple of 64. The run count:
+ * 0 is refused, the most runs that fit the render list part are taken on
+ * each version, one more is refused with OS_EBUFFER, and nothing is written
+ * past the part then.
  *
  * It also checks the hang list of the reset test (reset.h): only NOP
  * packets, equal to Mesa's packer for both versions, at the offset the
@@ -22,6 +29,7 @@
 #include "v3d_clear_mesa.h"
 #include <render_list.h>
 #include <reset.h>
+#include <session.h>
 #include <test_run.h>
 #include <assert.h>
 #include <stdio.h>
@@ -47,6 +55,28 @@ static const struct __Addresses g_addresses[] = {
     { 0x12345000U, 0x89ABC000U },
     { 0xFFFFE000U, 0xFFFFC000U }
 };
+
+// The clear colours the program writes lists for.
+static const uint32_t g_colors[] = {
+    V3D_CLEAR_COLOR,
+    V3D_SESSION_SECOND_COLOR
+};
+
+// The supertile run counts the program writes lists for.
+static const uint32_t g_runs[] = {
+    V3D_CLEAR_SUPERTILE_ONCE,
+    V3D_SESSION_BUSY_SUPERTILE_RUNS
+};
+
+// The render list with one supertile run, as the program and Mesa write it:
+// 106 bytes on V3D 4.2 and 96 on 7.1. Each run more adds a Supertile
+// Coordinates packet of 3 bytes, and the list must end at byte 2048, where
+// the generic tile list starts. So the most runs are (2048 - 106) / 3 + 1 =
+// 648 on 4.2 and (2048 - 96) / 3 + 1 = 651 on 7.1.
+#define TEST_RENDER_BYTES_42      106U
+#define TEST_RENDER_BYTES_71      96U
+#define TEST_SUPERTILE_BYTES      3U
+#define TEST_MOST_RUNS(oneRun)    ((V3D_CLEAR_TILE_LIST_OFFSET - (oneRun)) / TEST_SUPERTILE_BYTES + 1U)
 
 static void
 __ExpectEqual(
@@ -80,27 +110,39 @@ __CompareWithMesa(
         .Width = V3D_CLEAR_WIDTH,
         .Height = V3D_CLEAR_HEIGHT,
         .RowBytes = V3D_CLEAR_ROW_BYTES,
-        .Color = V3D_CLEAR_COLOR,
         .RenderListOffset = V3D_CLEAR_RENDER_LIST_OFFSET,
         .TileListOffset = V3D_CLEAR_TILE_LIST_OFFSET,
         .TileListBaseOffset = V3D_CLEAR_TILE_LIST_BASE_OFFSET
     };
     uint32_t                    renderLength;
     uint32_t                    tileListLength;
+    uint32_t                    oneRun = version == V3dClearVersion42 ? TEST_RENDER_BYTES_42 : TEST_RENDER_BYTES_71;
     size_t                      i;
+    size_t                      j;
+    size_t                      k;
 
-    for (i = 0; i < sizeof(g_addresses) / sizeof(g_addresses[0]); i++) {
-        frame.ListAddress = g_addresses[i].List;
-        frame.TargetAddress = g_addresses[i].Target;
-        assert(V3dClearBuildLists(version, frame.ListAddress, frame.TargetAddress, &program) == OS_EOK);
+    for (k = 0; k < sizeof(g_runs) / sizeof(g_runs[0]); k++) {
+        frame.SupertileRuns = g_runs[k];
+        for (j = 0; j < sizeof(g_colors) / sizeof(g_colors[0]); j++) {
+            frame.Color = g_colors[j];
+            for (i = 0; i < sizeof(g_addresses) / sizeof(g_addresses[0]); i++) {
+                frame.ListAddress = g_addresses[i].List;
+                frame.TargetAddress = g_addresses[i].Target;
+                assert(V3dClearBuildLists(version, frame.ListAddress, frame.TargetAddress, frame.Color,
+                    frame.SupertileRuns, &program) == OS_EOK);
 
-        memset(mesa, 0, sizeof(mesa));
-        if (version == V3dClearVersion42) {
-            v3d42_clear_mesa_pack(&frame, mesa, &renderLength, &tileListLength);
-        } else {
-            v3d71_clear_mesa_pack(&frame, mesa, &renderLength, &tileListLength);
+                memset(mesa, 0, sizeof(mesa));
+                if (version == V3dClearVersion42) {
+                    v3d42_clear_mesa_pack(&frame, mesa, &renderLength, &tileListLength);
+                } else {
+                    v3d71_clear_mesa_pack(&frame, mesa, &renderLength, &tileListLength);
+                }
+                __ExpectEqual(version, &g_addresses[i], &program, mesa, renderLength, tileListLength);
+                assert(program.RenderLength == oneRun + (frame.SupertileRuns - 1U) * TEST_SUPERTILE_BYTES);
+            }
         }
-        __ExpectEqual(version, &g_addresses[i], &program, mesa, renderLength, tileListLength);
+        printf("V3D %u: %u supertile runs, render list %u bytes, equal to Mesa's packer\n", (uint32_t)version,
+            frame.SupertileRuns, program.RenderLength);
     }
 
     // The lists are not empty and stay inside their parts of the buffer.
@@ -127,10 +169,48 @@ __VersionChoice(void)
     // Only the version bits count.
     assert((enum V3dClearVersion)V3dTestVersionFromIdentity(0x04FFFFFFU, 0xFFFFFFF2U) == V3dClearVersion42);
 
-    assert(V3dClearBuildLists(V3dClearVersionUnknown, 0x10000U, 0x20000U, &lists) == OS_EINVALPARAMS);
-    assert(V3dClearBuildLists((enum V3dClearVersion)33, 0x10000U, 0x20000U, &lists) == OS_EINVALPARAMS);
-    assert(V3dClearBuildLists(V3dClearVersion42, 0x10020U, 0x20000U, &lists) == OS_EINVALPARAMS);
-    assert(V3dClearBuildLists(V3dClearVersion71, 0x10040U, 0x20000U, &lists) == OS_EOK);
+    assert(V3dClearBuildLists(V3dClearVersionUnknown, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, V3D_CLEAR_SUPERTILE_ONCE,
+           &lists) == OS_EINVALPARAMS);
+    assert(V3dClearBuildLists((enum V3dClearVersion)33, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, V3D_CLEAR_SUPERTILE_ONCE,
+           &lists) == OS_EINVALPARAMS);
+    assert(V3dClearBuildLists(V3dClearVersion42, 0x10020U, 0x20000U, V3D_CLEAR_COLOR, V3D_CLEAR_SUPERTILE_ONCE,
+           &lists) == OS_EINVALPARAMS);
+    assert(V3dClearBuildLists(V3dClearVersion71, 0x10040U, 0x20000U, V3D_CLEAR_COLOR, V3D_CLEAR_SUPERTILE_ONCE,
+           &lists) == OS_EOK);
+}
+
+/**
+ * The supertile run count: none is refused, the most that fit end the render
+ * list exactly inside its part, one more is refused, and then no byte past
+ * the render list part is written. Also the largest count a 32 bit value
+ * holds, whose bytes would overflow a 32 bit sum.
+ */
+static void
+__SupertileRunLimits(
+    _In_ enum V3dClearVersion version,
+    _In_ uint32_t             oneRun)
+{
+    static struct V3dClearLists lists;
+    uint32_t                    most = TEST_MOST_RUNS(oneRun);
+    uint32_t                    i;
+
+    assert(V3dClearBuildLists(version, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, 0, &lists) == OS_EINVALPARAMS);
+    assert(V3dClearBuildLists(version, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, most, &lists) == OS_EOK);
+    assert(lists.RenderLength == oneRun + (most - 1U) * TEST_SUPERTILE_BYTES);
+    assert(V3D_CLEAR_RENDER_LIST_OFFSET + lists.RenderLength <= V3D_CLEAR_TILE_LIST_OFFSET);
+    assert(V3D_CLEAR_RENDER_LIST_OFFSET + lists.RenderLength + TEST_SUPERTILE_BYTES > V3D_CLEAR_TILE_LIST_OFFSET);
+    // The many runs of the write-while-busy test fit, and need no change of
+    // the list buffer's layout.
+    assert(V3D_SESSION_BUSY_SUPERTILE_RUNS <= most);
+
+    assert(V3dClearBuildLists(version, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, most + 1U, &lists) == OS_EBUFFER);
+    assert(V3dClearBuildLists(version, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, UINT32_MAX, &lists) == OS_EBUFFER);
+    // The tile list part, written before the render list, ends before the
+    // tile list base. Nothing lies past that.
+    for (i = V3D_CLEAR_TILE_LIST_BASE_OFFSET; i < V3D_CLEAR_LIST_BYTES; i++) {
+        assert(lists.Bytes[i] == 0);
+    }
+    printf("V3D %u: at most %u supertile runs, one more refused\n", (uint32_t)version, most);
 }
 
 /** The pattern the other bytes of the image hold. */
@@ -150,7 +230,8 @@ __HangList(
     uint8_t                     nops[V3D_RESET_HANG_LIST_BYTES];
     uint32_t                    i;
 
-    assert(V3dClearBuildLists(version, 0x10000U, 0x20000U, &lists) == OS_EOK);
+    assert(V3dClearBuildLists(version, 0x10000U, 0x20000U, V3D_CLEAR_COLOR, V3D_CLEAR_SUPERTILE_ONCE, &lists) ==
+           OS_EOK);
 
     // The hang list lies after the clear image, and the read ahead of both
     // lists stays apart: the clear lists' read ahead ends before the hang
@@ -204,7 +285,10 @@ main(void)
     __HangList(V3dClearVersion71);
     __CompareWithMesa(V3dClearVersion42);
     __CompareWithMesa(V3dClearVersion71);
+    __SupertileRunLimits(V3dClearVersion42, TEST_RENDER_BYTES_42);
+    __SupertileRunLimits(V3dClearVersion71, TEST_RENDER_BYTES_71);
     puts("graphics v3d clear list: the program's render lists for V3D 4.2 and 7.1 equal Mesa's packer byte "
-         "for byte, the version choice passed, and the reset test's hang list is NOP packets after the clear lists");
+         "for byte, also with many supertile runs, the run count is checked against the room of the render list, "
+         "the version choice passed, and the reset test's hang list is NOP packets after the clear lists");
     return 0;
 }

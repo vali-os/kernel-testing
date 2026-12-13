@@ -9,11 +9,9 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-# The kernel's PCI code is tested as it is built when the kernel runs the AML
-# interpreter (cmake/AcpiInterpreter.cmake).
 flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
          '-fasm-blocks', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
-         '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__', '-D__OSCONFIG_ACPI_INTERPRETER_KERNEL',
+         '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__',
          '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
          '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
          '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-unused-but-set-variable',
@@ -26,30 +24,27 @@ for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
     flags += ['-I' + str(ROOT / directory)]
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
-# deviced's copies of the AML code (services/deviced/firmware/acpi), built as
-# in a generic AArch64 build where deviced runs the AML interpreter
-# (cmake/AcpiInterpreter.cmake). The kernel cases above keep running against
-# the kernel code, which AMD64 and i386 build until stage A5.
-DEVICED = ['-DTEST_DEVICED', '-U__OSCONFIG_ACPI_INTERPRETER_KERNEL', '-D__OSCONFIG_ACPI_INTERPRETER_DEVICED',
-           '-U__amd64__', '-D__aarch64__', '-I' + str(ROOT / 'librt/libacpi/source/include/platform')]
+# deviced's AML code (services/deviced/firmware/acpi), built as for generic
+# AArch64.
+DEVICED = ['-U__amd64__', '-D__aarch64__', '-I' + str(ROOT / 'librt/libacpi/source/include/platform')]
+# The same, built for the x86 host, where deviced's handler also has the
+# legacy configuration ports.
+DEVICED_X86 = [flag for flag in DEVICED if flag not in ('-U__amd64__', '-D__aarch64__')]
 cases = [
     ('pci-roots-deviced', ['testing/acpi/pci_roots_test.c']),
     ('pci-prt-deviced', ['testing/acpi/pci_prt_test.c']),
     ('pci-config-deviced', ['testing/acpi/pci_config_test.c']),
-    ('pci-dma', ['testing/acpi/pci_dma_test.c']),
+    ('pci-config-deviced-x86', ['testing/acpi/pci_config_test.c']),
+    ('pci-dma-walk-deviced', ['testing/acpi/pci_dma_walk_test.c']),
+    # The AArch64 table half of the DMA answer, with the SMMU units every
+    # generic AArch64 build with ACPI has.
     ('pci-dma-smmu', ['testing/acpi/pci_dma_test.c']),
     ('pci-dma-x86', ['testing/acpi/pci_dma_x86_test.c']),
     ('pci-dma-host', ['testing/acpi/pci_dma_host_test.c']),
     ('pci-dma-host-legacy', ['testing/acpi/pci_dma_host_test.c']),
     ('pci-dma-host-arm64', ['testing/acpi/pci_dma_host_test.c']),
-    ('pci-links', ['testing/acpi/pci_links_test.c', 'librt/libds/list.c']),
     ('pci-swizzle', ['testing/acpi/pci_swizzle_test.c']),
-    ('pci-config', ['testing/acpi/pci_config_test.c']),
-    ('pci-config-arm64', ['testing/acpi/pci_config_test.c']),
-    ('pci-roots', ['testing/acpi/pci_roots_test.c']),
     ('pci-windows', ['testing/acpi/pci_windows_test.c']),
-    ('pci-prt', ['testing/acpi/pci_prt_test.c']),
-    ('pci-prt-arm64', ['testing/acpi/pci_prt_test.c']),
 ]
 
 
@@ -57,7 +52,7 @@ def compile_dma_abi(output):
     """Keep the existing query and result layout on every supported ABI."""
     source = output / "pci-dma-abi.c"
     source.write_text("""
-#include <ddk/pci/acpi.h>
+#include <os/types/acpi_pci.h>
 #include <stddef.h>
 _Static_assert(sizeof(AcpiPciDma_t) == 16, "DMA result size");
 _Static_assert(offsetof(AcpiPciDma_t, CachePolicy) == 8, "cache policy offset");
@@ -78,15 +73,12 @@ _Static_assert(AcpiPciQueryInterrupt == 2, "existing query kinds");
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     for arch in ("i386", "amd64", "aarch64"):
         command = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
-                   "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-Wall", "-Werror",
-                   "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL"]
+                   "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-Wall", "-Werror"]
         for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                           "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                           "librt/libfdt/include", "librt/libgracht/include", "services/deviced", "services/deviced/include"):
             command += ["-I" + str(ROOT / directory)]
-        sources = [str(source), str(ROOT / "kernel/acpi/pci-dma.c"), str(ROOT / "kernel/acpi/pci-roots.c"),
-                   str(ROOT / "kernel/acpi/irq.c"), str(ROOT / "kernel/acpi/pci-config.c"),
-                   str(ROOT / "services/deviced/bus/pci/dma.c"),
+        sources = [str(source), str(ROOT / "services/deviced/bus/pci/dma.c"),
                    str(ROOT / "services/deviced/bus/pci/host-windows.c"),
                    str(ROOT / "services/deviced/bus/pci/discovery.c"),
                    str(ROOT / "services/deviced/bus/pci/discovery-acpi.c"),
@@ -96,8 +88,7 @@ _Static_assert(AcpiPciQueryInterrupt == 2, "existing query kinds");
                    str(ROOT / "services/deviced/bus/pci/hosts/ecam.c"),
                    str(ROOT / "services/deviced/bus/pci/hosts/legacy.c")]
         if arch == "aarch64":
-            sources += [str(ROOT / "kernel/arch/aarch64/acpi/pci-dma.c"),
-                        str(ROOT / "kernel/arch/aarch64/acpi/pci-irq.c")]
+            sources += [str(ROOT / "kernel/arch/aarch64/acpi/pci-dma.c")]
         else:
             sources += [str(ROOT / "kernel/arch/x86/components/acpi-pci.c")]
         for index, path in enumerate(sources):
@@ -118,6 +109,15 @@ def run_mutations(output):
          "policy->Flags == (ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED)", "false"),
         ("host translated as direct", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
          "if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {", "if (false) {"),
+        ("host without root windows", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "status = __CopyRootWindows(host, &result);", "status = OS_EOK;"),
+        ("host root windows with port I/O", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE",
+         "pci_dma_host_test.c", "if (window->Space == PciAddressIo) {", "if (false) {"),
+        ("host partial root windows", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "            return OS_ENOTSUPPORTED;\n        }\n        description->RootWindows[count++] = *window;",
+         "            break;\n        }\n        description->RootWindows[count++] = *window;"),
+        ("host root window count", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
+         "    description->RootWindowCount = count;", "    description->RootWindowCount = 0;"),
         ("host translated kind", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
          "result.RouteKind = DmDmaRouteKindTranslated;", "result.RouteKind = DmDmaRouteKindDirect;"),
         ("host translated limit", "services/deviced/bus/pci/dma.c", "PCI_DMA_HOST_SOURCE", "pci_dma_host_test.c",
@@ -138,16 +138,18 @@ def run_mutations(output):
          "host->AcpiDma = root->Dma;", "host->AcpiDma.Flags = 0;"),
         ("root status copy", "services/deviced/bus/pci/host-windows.c", "PCI_ROOT_LOAD_SOURCE", "pci_dma_host_test.c",
          "host->AcpiDmaStatus = root->DmaStatus;", "host->AcpiDmaStatus = OS_EOK;"),
-        ("coherency requirement", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
-         "!properties.Coherent ||", "false ||"),
-        ("inherited coherency", "kernel/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE", "pci_dma_test.c",
-         "!checkCoherency || scan->Properties.CoherencyPresent ||", "!checkCoherency ||"),
-        ("DMA restriction", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
-         "|| properties.HasDma", "|| false"),
-        ("namespace work bound", "kernel/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE", "pci_dma_test.c",
-         "scan->Visited == ACPI_PCI_DMA_MAX_OBJECTS", "false"),
-        ("subtree depth bound", "kernel/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE", "pci_dma_test.c",
-         "level > ACPI_PCI_DMA_MAX_DEPTH", "false"),
+        ("deviced coherency requirement", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
+         "pci_dma_walk_test.c", "!properties.Coherent ||", "false ||"),
+        ("deviced inherited coherency", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
+         "pci_dma_walk_test.c", "!checkCoherency || scan->Properties.CoherencyPresent ||", "!checkCoherency ||"),
+        ("deviced DMA restriction", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
+         "pci_dma_walk_test.c", "|| properties.HasDma", "|| false"),
+        ("deviced namespace work bound", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
+         "pci_dma_walk_test.c", "scan->Visited == ACPI_PCI_DMA_MAX_OBJECTS", "false"),
+        ("deviced subtree depth bound", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
+         "pci_dma_walk_test.c", "level > ACPI_PCI_DMA_MAX_DEPTH", "false"),
+        ("deviced tables refuse the route", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
+         "pci_dma_walk_test.c", "    if (routeOut->Status != OS_EOK) {", "    if (0) {"),
         ("VIOT gate", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
          'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment);',
          'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment); dmaOut->Flags = ACPI_PCI_DMA_DIRECT; return OS_EOK;'),
@@ -159,66 +161,9 @@ def run_mutations(output):
          "pci_dma_test.c", "dmaOut->Flags = ACPI_PCI_DMA_TRANSLATED;", "dmaOut->Flags = ACPI_PCI_DMA_DIRECT;"),
         ("translated answer for a refused unit", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
          "pci_dma_test.c", "if (translatedStatus == OS_EOK) {", "if (true) {"),
-        ("stored DMA failure", "kernel/acpi/pci-roots.c", "ACPI_PCI_ROOTS_SOURCE", "pci_roots_test.c",
-         "root->Value.DmaStatus = ArchAcpiGetPciDma(handle, &root->Value, &root->Value.Dma);",
-         "ArchAcpiGetPciDma(handle, &root->Value, &root->Value.Dma); root->Value.DmaStatus = OS_EOK;"),
     )
-    # Configuration space is mapped the same way on every architecture.
-    config_mutations = (
-        ("config Device flag", "MAPPING_COMMIT | MAPPING_NOCACHE | MAPPING_DEVICE | MAPPING_PERSISTENT",
-         "MAPPING_COMMIT | MAPPING_NOCACHE | MAPPING_PERSISTENT"),
-        ("config NOCACHE flag", "MAPPING_COMMIT | MAPPING_NOCACHE | MAPPING_DEVICE | MAPPING_PERSISTENT",
-         "MAPPING_COMMIT | MAPPING_DEVICE | MAPPING_PERSISTENT"),
-        ("config unmap dropped", "    status = MemorySpaceUnmap(GetDomainMemorySpace(), mapping, 4096);",
-         "    status = OS_EOK;"),
-        ("config unmap failure ignored", "        return AE_ERROR;\n    }\n    return AE_OK;", "    }\n    return AE_OK;"),
-        ("config map failure not logged",
-         '        ERROR("ACPI PCI: mapping configuration space at 0x%llx failed: %u",\n'
-         '              (unsigned long long)physical, status);\n', ""),
-        ("config barrier removed", "    mb();\n", ""),
-    )
-    mutations += tuple((name, "kernel/acpi/pci-config.c", "PCI_CONFIG_SOURCE", "pci_config_test.c", before, after)
-                       for name, before, after in config_mutations)
     mutations += (("legacy ACPI policy", "services/deviced/bus/pci/hosts/legacy.c", "PCI_LEGACY_DMA_SOURCE", "pci_dma_host_test.c",
                    "host->AcpiRootId != 0", "false"),)
-    mutations += (("_SRS buffer release", "kernel/acpi/irq.c", "ACPI_PCI_IRQ_SOURCE", "pci_links_test.c",
-                   "kfree(acpiBuffer.Pointer);", ""),
-                  ("_SRS end tag placement", "kernel/acpi/irq.c", "ACPI_PCI_IRQ_SOURCE", "pci_links_test.c",
-                   "endResource         = ACPI_NEXT_RESOURCE(irqResource);", "endResource         = irqResource;"))
-    link_mutations = (
-        ("link resource index", "route->SourceIndex != 0", "false"),
-        ("link resource type", "resource->Type != ACPI_RESOURCE_TYPE_EXTENDED_IRQ", "false"),
-        ("link single descriptor", "link->Found ||", "false ||"),
-        ("link resource length", "resource->Length < ACPI_RS_SIZE(ACPI_RESOURCE_EXTENDED_IRQ)", "false"),
-        ("link interrupt count", "irq->InterruptCount != 1 ||", "false ||"),
-        ("link consumer", "irq->ProducerConsumer != ACPI_CONSUMER ||", "false ||"),
-        ("link trigger", "irq->Triggering != ACPI_LEVEL_SENSITIVE ||", "false ||"),
-        ("link polarity", "irq->Polarity != ACPI_ACTIVE_HIGH ||", "false ||"),
-        ("link sharing flag", "irq->Shareable > ACPI_SHARED ||", "false ||"),
-        ("link resource source", "irq->ResourceSource.StringLength != 0", "false"),
-        ("link SPI check", "!Arm64GicIsSpiId(irq->Interrupts[0])", "false"),
-        ("link missing descriptor", "!link.Found ||", "false ||"),
-        ("link missing end tag", "!link.Ended", "false"),
-        ("link fixed GSI", "link->Interrupt.Conform = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED |",
-         "link->Interrupt.Conform = INTERRUPT_ACPICONFORM_PRESENT |"),
-        ("link preserve sharing", "if (irq->Shareable == ACPI_SHARED)", "if (false)"),
-    )
-    window_mutations = (
-        ("windows scan status", "if (g_pciRootStatus != OS_EOK) {\n        return g_pciRootStatus;\n    }\n\n    for (root",
-         "if (false) {\n        return g_pciRootStatus;\n    }\n\n    for (root"),
-        ("windows segment", "if (root->Value.Segment == segment &&", "if (true &&"),
-        ("windows bus range", "root->Value.BusStart <= bus && bus <= root->Value.BusEnd", "true"),
-        ("windows partial list", "if (count > capacity) {", "if (false) {"),
-        ("windows port I/O copy",
-         "    count = 0;\n    for (window = root->Windows; window != NULL; window = window->Next) {\n"
-         "        if (window->Value.Space != PciAddressIo) {",
-         "    count = 0;\n    for (window = root->Windows; window != NULL; window = window->Next) {\n"
-         "        if (true) {"),
-    )
-    mutations += tuple((name, "kernel/acpi/pci-roots.c", "ACPI_PCI_ROOTS_SOURCE", "pci_roots_test.c", before, after)
-                       for name, before, after in window_mutations)
-    mutations += tuple((name, "kernel/arch/aarch64/acpi/pci-irq.c", "ARM64_PCI_IRQ_SOURCE", "pci_prt_test.c", before, after)
-                       for name, before, after in link_mutations)
     deviced_roots = "services/deviced/firmware/acpi/pci-roots.c"
     deviced_routing = "services/deviced/firmware/acpi/pci-routing.c"
     deviced_config = "services/deviced/firmware/acpi/pci-config.c"
@@ -233,7 +178,9 @@ def run_mutations(output):
                   ("deviced exact function wins", deviced_routing, "ACPI_PCI_IRQ_SOURCE", "pci_prt_test.c",
                    "        if (match && matchedExact == exact) {", "        if (0) {"))
     deviced_links = (
-        ("link resource index", "route->SourceIndex != 0", "false"),
+        # pci-routing.c checks the index on both paths. This is the AArch64 one.
+        ("link resource index", "so anything other than 0 is not supported.\n    if (route->SourceIndex != 0) {",
+         "so anything other than 0 is not supported.\n    if (false) {"),
         ("link resource type", "resource->Type != ACPI_RESOURCE_TYPE_EXTENDED_IRQ", "false"),
         ("link single descriptor", "link->Scan != __PciLinkEmpty ||", "false ||"),
         ("link resource length", "resource->Length < ACPI_RS_SIZE(ACPI_RESOURCE_EXTENDED_IRQ)", "false"),
@@ -252,15 +199,49 @@ def run_mutations(output):
     mutations += tuple(("deviced " + name, deviced_routing, "ACPI_PCI_IRQ_SOURCE", "pci_prt_test.c", before, after)
                        for name, before, after in deviced_links)
     deviced_configs = (
-        ("config release dropped", "    status = DeviceIoRelease(&io);", "    status = OS_EOK;"),
-        ("config registration kept", "destroy:\n    status = DeviceIoDestroy(&io);", "destroy:\n    status = OS_EOK;"),
+        ("config release dropped", "    status = DeviceIoRelease(&io);\n    if (status != OS_EOK) {\n"
+         "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: unmapping",
+         "    status = OS_EOK;\n    if (status != OS_EOK) {\n"
+         "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: unmapping"),
+        ("config registration kept", "destroy:\n    status = DeviceIoDestroy(&io);\n    if (status != OS_EOK) {\n"
+         "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: removing the registration of configuration space",
+         "destroy:\n    status = OS_EOK;\n    if (status != OS_EOK) {\n"
+         "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: removing the registration of configuration space"),
         ("config refused page not logged",
-         '        WARNING("ACPI PCI: registering configuration space at 0x%llx failed: %u",\n', '        TRACE("",\n'),
-        ("config failed release ignored", '              (unsigned long long)physical, status);\n        result = AE_ERROR;\n    }\n\ndestroy:',
-         '              (unsigned long long)physical, status);\n    }\n\ndestroy:'),
+         '        WARNING("ACPI PCI: %u:%u:%u.%u register 0x%x: registering configuration space at 0x%llx failed: %u",\n',
+         '        TRACE("",\n'),
+        ("config failed release ignored", "unmapping configuration space at 0x%llx failed: %u\",\n"
+         "              id->Segment, id->Bus, id->Device, id->Function, reg, (unsigned long long)physical, status);\n"
+         "        result = AE_ERROR;",
+         "unmapping configuration space at 0x%llx failed: %u\",\n"
+         "              id->Segment, id->Bus, id->Device, id->Function, reg, (unsigned long long)physical, status);\n"),
         ("config register offset", "        *value = DeviceIoRead(&io, reg, bytes);", "        *value = DeviceIoRead(&io, 0, bytes);"),
         ("config invalid MCFG used", "    if (g_pciMcfgState == __McfgInvalid) {", "    if (0) {"),
         ("config width check", "    if (width != 8 && width != 16 && width != 32) {", "    if (width != 8 && width != 16 && width != 32 && width != 64) {"),
+        ("config host skipped", "    if (__AccessThroughHost(id, reg, bytes, value, write, &result) != OS_ENOENT) {", "    if (0) {"),
+        ("config host value lost", "                *value = hostValue;\n", ""),
+        ("config host width in bits", "PciConfigRead(id->Segment, id->Bus, id->Device, id->Function, reg, bytes, &hostValue)",
+         "PciConfigRead(id->Segment, id->Bus, id->Device, id->Function, reg, bytes * 8, &hostValue)"),
+        ("config unreachable register succeeds", "            *resultOut = AE_NOT_EXIST;\n", "            *resultOut = AE_OK;\n"),
+        ("config host refusal not logged",
+         '            WARNING("ACPI PCI: %u:%u:%u.%u register 0x%x: the PCI host of this bus can\'t reach the register: %s",\n'
+         '                    id->Segment, id->Bus, id->Device, id->Function, reg, AcpiFormatException(*resultOut));\n', ""),
+        ("config uncovered access not logged",
+         '    WARNING("ACPI PCI: %u:%u:%u.%u register 0x%x: no PCI host, MCFG window or configuration port reaches it: %s",\n'
+         '            id->Segment, id->Bus, id->Device, id->Function, reg, AcpiFormatException(AE_NOT_EXIST));\n', ""),
+        ("x86 port device placement", "((size_t)id->Device << 11)", "((size_t)id->Device << 12)"),
+        ("x86 port enable bit", "    address = __PCI_PORTS_ENABLE | ", "    address = "),
+        ("x86 port byte lane", "    dataPort = __PCI_PORTS_DATA + (reg & 0x3);", "    dataPort = __PCI_PORTS_DATA;"),
+        ("x86 port register limit", "reg + bytes <= __PCI_PORTS_CONFIG_SIZE", "reg + bytes <= __PCI_FUNCTION_CONFIG_SIZE"),
+        ("x86 port segment", "    if (id->Segment == 0 && reg + bytes", "    if (reg + bytes"),
+        ("x86 ports kept", "destroy:\n    status = DeviceIoDestroy(&io);\n    if (status != OS_EOK) {\n"
+         "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: removing the registration of the configuration ports",
+         "destroy:\n    status = OS_EOK;\n    if (status != OS_EOK) {\n"
+         "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: removing the registration of the configuration ports"),
+        ("x86 failed port release ignored", "releasing the configuration ports failed: %u\",\n"
+         "              id->Segment, id->Bus, id->Device, id->Function, reg, status);\n        result = AE_ERROR;",
+         "releasing the configuration ports failed: %u\",\n"
+         "              id->Segment, id->Bus, id->Device, id->Function, reg, status);\n"),
     )
     mutations += tuple(("deviced " + name, deviced_config, "PCI_CONFIG_SOURCE", "pci_config_test.c", before, after)
                        for name, before, after in deviced_configs)
@@ -273,15 +254,11 @@ def run_mutations(output):
         mutant = output / "mutant.c"
         mutant.write_text(changed)
         binary = output / "mutant"
-        extra = ['-U__amd64__', '-D__aarch64__'] if macro == "ARM64_PCI_IRQ_SOURCE" else []
+        extra = []
         if path.startswith("services/deviced/firmware/acpi/"):
-            extra = list(DEVICED)
+            extra = list(DEVICED_X86 if name.startswith("deviced x86 ") else DEVICED)
         if macro == "PCI_LEGACY_DMA_SOURCE":
             extra += ["-D__OSCONFIG_HAS_LEGACY_PCI"]
-        # The translated answer only exists with VALI_ARM64_SMMU, which the
-        # build sets for every generic AArch64 kernel with ACPI support.
-        if macro == "ARM64_PCI_DMA_SOURCE":
-            extra += ["-DVALI_ARM64_SMMU"]
         command = flags + extra + [f'-D{macro}="{mutant}"']
         # Link the same extra sources as the fixture's normal test case.
         fixture_sources = next(sources for case, sources in cases if sources[0] == "testing/acpi/" + fixture
@@ -296,33 +273,19 @@ def run_mutations(output):
         print("Rejected ACPI PCI mutation:", name, flush=True)
 
 
-def check_same_dma_walk():
-    """deviced's copy of the _CCA and _DMA walk (AcpiPciReadDmaProperties) must
-    stay the kernel's code, so the pci-dma cases above cover both. deviced's
-    combination with FirmwareDmaQuery is checked by namespace_test.py."""
-    kernel = (ROOT / "kernel/acpi/pci-dma.c").read_text()
-    deviced = (ROOT / "services/deviced/firmware/acpi/pci-dma.c").read_text()
-    start = "// Limits for reading the firmware namespace."
-    kernel_walk = kernel[kernel.index(start):].rstrip()
-    deviced_walk = deviced[deviced.index(start):deviced.index("// Asks the kernel what the firmware tables say")].rstrip()
-    assert kernel_walk == deviced_walk, "the _CCA and _DMA walk of deviced differs from the kernel's"
-    print("ACPI PCI DMA: deviced's _CCA and _DMA walk is the kernel's code", flush=True)
-
-
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--mutation-check", action="store_true")
 args = parser.parse_args()
-check_same_dma_walk()
 with tempfile.TemporaryDirectory(prefix='vali-acpi-pci-') as temporary:
     for name, sources in cases:
         binary = Path(temporary) / name
         extra = ['-U__amd64__', '-D__aarch64__'] if name.endswith('-arm64') else []
         if name.endswith('-deviced'):
             extra = list(DEVICED)
+        if name.endswith('-deviced-x86'):
+            extra = list(DEVICED_X86)
         if name.endswith('-legacy'):
             extra += ['-D__OSCONFIG_HAS_LEGACY_PCI']
-        if name.endswith('-smmu'):
-            extra += ['-DVALI_ARM64_SMMU']
         subprocess.run(flags + extra + [str(ROOT / p) for p in sources] + ['-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
     compile_dma_abi(Path(temporary))

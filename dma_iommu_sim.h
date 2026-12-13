@@ -49,10 +49,15 @@ typedef struct DMAIOMMUSimControl {
     bool                        HoldCompletions;
 } DMAIOMMUSimControl_t;
 
-/** Live resources and cumulative command counts. TablePages includes candidates. */
+/**
+ * Live resources and cumulative command counts. TablePages includes candidates.
+ * RegisterMappings counts the live mappings of device register pages, which
+ * Mappings includes.
+ */
 typedef struct DMAIOMMUSimStats {
     uint64_t Spaces;
     uint64_t Mappings;
+    uint64_t RegisterMappings;
     uint64_t TablePages;
     uint64_t CachedTranslations;
     uint64_t PendingCommands;

@@ -237,6 +237,37 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  "left->Segment != right->Segment ||"),
                 ("leave the binding flags unset", "dma.c", "DMA_SERVICE_SOURCE",
                  "*flagsOut = __DmaBindingFlags(entry);", "(void)__DmaBindingFlags(entry);"),
+                # The memory windows of the PCI roots in a domain request.
+                ("domain without windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "    status = DmDmaGatherDomainWindows(description, 1, &parameters);", "    status = OS_EOK;"),
+                ("gather repeated windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "                if (__SameWindow(&parameters->Windows[k], window)) {", "                if (false) {"),
+                ("gather windows that differ in the CPU address only once", "dma.c", "DMA_SERVICE_SOURCE",
+                 "left->BusBase == right->BusBase && left->PhysicalBase == right->PhysicalBase &&",
+                 "left->BusBase == right->BusBase &&"),
+                ("accept too many windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "                status = OS_ENOTSUPPORTED;\n                break;",
+                 "                status = OS_EOK;\n                break;"),
+                ("pass a refused list in parts", "dma.c", "DMA_SERVICE_SOURCE",
+                 "        memset(&parameters->Windows[0], 0, count * sizeof(struct PciAddressWindow));\n", ""),
+                ("gather from a direct route", "dma.c", "DMA_SERVICE_SOURCE",
+                 "if (route->RouteKind != DmDmaRouteKindTranslated || ", "if ("),
+                ("gather into a request with windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "parameters == NULL || parameters->WindowCount != 0) {", "parameters == NULL) {"),
+                ("accept a direct route with windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "                description->RootWindowCount == 0 &&\n", ""),
+                ("accept a translated route with too many windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "                description->RootWindowCount <= DM_DMA_MAX_ROOT_WINDOWS &&\n", ""),
+                ("same window count ignored", "dma.c", "DMA_SERVICE_SOURCE",
+                 "        left->RootWindowCount != right->RootWindowCount || ", "        "),
+                # A device without a DMA route warned once per ACPI device.
+                ("no route warns", "dma-device.c", "DMA_SERVICE_DEVICE_SOURCE",
+                 "    if (status == OS_ENOTSUPPORTED) {\n        TRACE(", "    if (false) {\n        TRACE("),
+                # Every other DescribeDma failure must still warn.
+                ("every failure silent", "dma-device.c", "DMA_SERVICE_DEVICE_SOURCE",
+                 "    if (status == OS_ENOTSUPPORTED) {\n        TRACE(", "    if (status != OS_EOK) {\n        TRACE("),
+                ("same window entries ignored", "dma.c", "DMA_SERVICE_SOURCE",
+                 "        if (!__SameWindow(&left->RootWindows[i], &right->RootWindows[i])) {", "        if (false) {"),
             ]
             for name, filename, define, before, after in mutations:
                 source = (ROOT / "services/deviced/core" / filename).read_text()

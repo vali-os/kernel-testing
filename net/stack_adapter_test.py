@@ -26,13 +26,22 @@ STACK = {
     "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum", "frame"],
     "tables": ["interface", "route", "address"],
     "output": ["neighbor", "output", "output-attempt", "output-select"],
-    "operations": ["operation", "endpoint", "passes"],
+    "operations": ["engine", "operation", "endpoint", "passes"],
     "link": ["ethernet"],
     "ipv4": ["arp", "ipv4", "icmp"],
+    "transport": ["ports"],
+    "udp": ["udp", "send", "receive"],
+    "inet": ["inet", "control", "send", "receive"],
+    "control": ["control"],
+    "dhcp": ["dhcp", "lease", "message"],
     "bridge": ["bridge", "ports", "rx", "tx", "tx-results"],
     "core": ["command-queue", "core", "pass", "ingress", "lifecycle", "command-handlers", "modules"],
-    "runtime": ["protocols"],
+    "runtime": ["protocols", "random"],
 }
+# The Internet socket layer keeps its pipes in the streambuffers of libds.
+# libds_host.c has the host versions of the libds functions that the C library
+# of the target supplies.
+LIBDS_SOURCES = ["librt/libds/streambuffer.c", "testing/net/libds_host.c"]
 ADAPTER_CORE = ["session", "buffers", "leases", "batches", "rx", "tx", "request-scheduler", "events"]
 
 
@@ -67,10 +76,11 @@ def main():
         generate_headers(directory)
         includes = ["testing/net/include", "testing/include", "testing", "services/netd/stack",
                     "services/netd/adapters/session", "services/netd/adapters/registry", "librt/libos/include", "librt/libgracht/include",
-                    "librt/libddk/include"]
+                    "librt/libddk/include", "librt/libds/include"]
         sources = ["testing/net/stack_adapter_test.c", "testing/net_shm_mock.c"]
         sources += [f"services/netd/stack/{directory}/{core}.c" for directory, names in STACK.items() for core in names]
         sources += [f"services/netd/adapters/session/{core}.c" for core in ADAPTER_CORE]
+        sources += LIBDS_SOURCES
         executable = directory / "stack_adapter_test"
         command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE",
                    "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",

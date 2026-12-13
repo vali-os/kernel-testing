@@ -150,10 +150,14 @@ sys_file_shutdown(gracht_client_t* client, struct gracht_message_context* contex
     return __Send(&g_filed, context, 'f');
 }
 
+// The kind deviced was asked for. deviced prepares a power-off with it.
+static unsigned int g_devicedKind;
+
 int
-sys_device_shutdown(gracht_client_t* client, struct gracht_message_context* context)
+sys_device_shutdown(gracht_client_t* client, struct gracht_message_context* context, const unsigned int kind)
 {
     (void)client;
+    g_devicedKind = kind;
     return __Send(&g_deviced, context, 'd');
 }
 
@@ -237,6 +241,7 @@ __Reset(void)
     g_limitCount = 0;
     g_abandoned = 0;
     g_powerKind = (enum OSSystemPowerKind)0;
+    g_devicedKind = 0;
     g_logCount = 0;
     g_filedHook = NULL;
 }
@@ -260,7 +265,7 @@ __TestOrder(void)
     __Reset();
     CHECK(PowerShutdown(SYS_SHUTDOWN_KIND_POWER_OFF, 0x77) == g_powerResult);
     CHECK(strcmp(g_order, "fdp") == 0);
-    CHECK(g_powerKind == OSSYSTEMPOWER_OFF);
+    CHECK(g_powerKind == OSSYSTEMPOWER_OFF && g_devicedKind == OSSYSTEMPOWER_OFF);
     CHECK(g_limitCount == 2 && g_limits[0] == 60000 && g_limits[1] == 120000);
     CHECK(__Logged("powerd: power-off asked by principal 0x77"));
     CHECK(__Logged("powerd: filed unmounted every filesystem"));
@@ -272,7 +277,7 @@ __TestOrder(void)
     __Reset();
     CHECK(PowerShutdown(SYS_SHUTDOWN_KIND_REBOOT, 0x77) == g_powerResult);
     CHECK(strcmp(g_order, "fdp") == 0);
-    CHECK(g_powerKind == OSSYSTEMPOWER_REBOOT);
+    CHECK(g_powerKind == OSSYSTEMPOWER_REBOOT && g_devicedKind == OSSYSTEMPOWER_REBOOT);
     CHECK(__Logged("powerd: reboot asked by principal 0x77"));
     puts("powerd: filed, deviced, then the power call with the right kind passed");
 }

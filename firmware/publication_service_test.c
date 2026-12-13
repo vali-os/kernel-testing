@@ -1,4 +1,4 @@
-// Exercise the production service retry caller with a deterministic scheduler.
+// Exercise the production startup job with a deterministic scheduler.
 #define __OSCONFIG_DEVICETREE_SUPPORT
 #define timespec_get __TestTimeGet
 #include "../../services/deviced/main.c"
@@ -13,12 +13,23 @@
 gracht_protocol_t sys_device_server_protocol;
 const struct ctt_driver_client_events g_dmDriverEvents;
 
+// The default job stack of the real scheduler (usched_job_parameters_init).
+#define TEST_DEFAULT_STACK_BYTES (4096U * 4U)
+
+// The smallest stack the startup job may ask for. The deepest startup path
+// found in the disassembly of a Raspberry Pi 5 build (the DMA descriptions of
+// the RP1 children) needs about 19 KiB, and a job stack has no guard page.
+#define TEST_STARTUP_STACK_FLOOR (32U * 1024U)
+
 static usched_task_fn g_job;
 static unsigned int  g_reconciliations;
 static unsigned int  g_sleeps;
 static unsigned int  g_failures;
 static int           g_cancelled;
 static int           g_cancelOnSleep;
+// Called by the next sleep of the startup job, then cleared. A test uses it
+// to change a step's result between two attempts.
+static void        (*g_duringSleep)(void);
 static struct DmStartupResult g_pciResult;
 static struct DmStartupResult g_firmwareResult;
 static struct DmStartupResult g_platformResult;
@@ -35,6 +46,33 @@ __TestStepRan(char step)
         g_stepOrder[g_stepCount++] = step;
     }
 }
+
+#ifdef __OSCONFIG_ACPI_SUPPORT
+// The ACPI steps. Each one completes.
+void
+AcpiTablesStart(
+    _Out_ struct DmStartupResult* result)
+{
+    __TestStepRan('T');
+    __DmStartupFromStatus(OS_EOK, result);
+}
+
+void
+AcpiNamespaceStart(
+    _Out_ struct DmStartupResult* result)
+{
+    __TestStepRan('N');
+    __DmStartupFromStatus(OS_EOK, result);
+}
+
+void
+AcpiBusEnumerate(
+    _Out_ struct DmStartupResult* result)
+{
+    __TestStepRan('A');
+    __DmStartupFromStatus(OS_EOK, result);
+}
+#endif
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
 static struct DmStartupResult g_legacyResult;
@@ -91,12 +129,26 @@ PciRecoverAndRepublish(
     *result = g_pciResult;
 }
 
+void
+usched_job_parameters_init(
+    _In_ struct usched_job_parameters* params)
+{
+    params->stack_size = TEST_DEFAULT_STACK_BYTES;
+    params->detached = false;
+    params->affinity_mask = NULL;
+}
+
 uuid_t
-usched_job_queue(
-    _In_ usched_task_fn entry,
-    _In_ void*         argument)
+usched_job_queue3(
+    _In_ usched_task_fn                entry,
+    _In_ void*                         argument,
+    _In_ struct usched_job_parameters* params)
 {
     CHECK(g_job == NULL && argument == NULL);
+
+    // Startup must not run on the default job stack, which it overflows.
+    CHECK(params->stack_size >= TEST_STARTUP_STACK_FLOOR);
+    CHECK(!params->detached && params->affinity_mask == NULL);
     g_job = entry;
     return 1;
 }
@@ -121,6 +173,10 @@ usched_job_sleep(
     g_sleeps++;
     if (g_cancelOnSleep) {
         g_cancelled = 1;
+    }
+    if (g_duringSleep != NULL) {
+        g_duringSleep();
+        g_duringSleep = NULL;
     }
     return 0;
 }
@@ -229,64 +285,88 @@ __TestStartupResultStorage(void)
     CHECK(result.Status == OS_EINVALPARAMS && result.Outcome == DmStartupRetry);
 }
 
+// Runs ServiceInitialize and then the startup job it queued. No startup step
+// may run before the job does, because the stack of the caller is too small
+// for the steps.
+static void
+__TestRunStartup(void)
+{
+    struct ServiceStartupOptions options = { 0 };
+    unsigned int                 attempts = g_reconciliations;
+
+    g_job = NULL;
+    g_sleeps = 0;
+    ServiceInitialize(&options);
+    CHECK(g_job != NULL && g_reconciliations == attempts);
+    g_job(NULL, &g_cancelled);
+}
+
+static void
+__TestPlatformRecovers(void)
+{
+    __DmStartupFromStatus(OS_EOK, &g_platformResult);
+}
+
+static void
+__TestPciRecovers(void)
+{
+    __DmStartupFromStatus(OS_EOK, &g_pciResult);
+}
+
 int
 main(void)
 {
-    struct ServiceStartupOptions options = { 0 };
     struct DmStartupResult result;
     unsigned int attempts;
 
     __TestStartupResultStorage();
-    ServiceInitialize(&options);
-    CHECK(g_reconciliations == 1 && g_job == NULL);
 
+    // A startup that completes runs every step once and never sleeps.
+    __TestRunStartup();
+    CHECK(g_reconciliations == 1 && g_sleeps == 0);
+
+    // Eight failed attempts are followed by eight sleeps with the capped
+    // delays of g_delays, and the ninth attempt completes.
     g_failures = 8;
-    ServiceInitialize(&options);
-    CHECK(g_reconciliations == 2 && g_job != NULL);
-    g_job(NULL, &g_cancelled);
+    __TestRunStartup();
     CHECK(g_sleeps == 8 && g_reconciliations == 10);
 
     // Terminal firmware errors do not hide a temporary failure in another owner.
-    g_job = NULL;
-    g_sleeps = 0;
     __DmStartupFromStatus(OS_EINVALPARAMS, &g_firmwareResult);
     __DmStartupRetryResult(OS_EOOM, &g_platformResult);
-    ServiceInitialize(&options);
-    CHECK(g_job != NULL);
-    __DmStartupFromStatus(OS_EOK, &g_platformResult);
-    g_job(NULL, &g_cancelled);
-    CHECK(g_sleeps == 1);
+    g_duringSleep = __TestPlatformRecovers;
+    __TestRunStartup();
+    CHECK(g_sleeps == 1 && g_duringSleep == NULL);
     __RecoverDevices(&result);
     CHECK(result.Outcome == DmStartupFailed);
 
-    // A terminal result never schedules a timer just because its status is nonzero.
-    g_job = NULL;
-    ServiceInitialize(&options);
-    CHECK(g_job == NULL);
+    // A terminal result never sleeps for another attempt just because its
+    // status is nonzero.
+    __TestRunStartup();
+    CHECK(g_sleeps == 0);
     g_firmwareResult = (struct DmStartupResult){ .Status = OS_ENOENT };
     __DmStartupFromStatus(OS_ENOTSUPPORTED, &g_pciResult);
-    ServiceInitialize(&options);
-    CHECK(g_job == NULL);
+    __TestRunStartup();
+    CHECK(g_sleeps == 0);
 
     // The owner can request a retry even for an error normally treated as terminal.
     __DmStartupRetryResult(OS_ENOTSUPPORTED, &g_pciResult);
-    g_sleeps = 0;
-    ServiceInitialize(&options);
-    CHECK(g_job != NULL);
-    __DmStartupFromStatus(OS_EOK, &g_pciResult);
-    g_job(NULL, &g_cancelled);
-    CHECK(g_sleeps == 1);
+    g_duringSleep = __TestPciRecovers;
+    __TestRunStartup();
+    CHECK(g_sleeps == 1 && g_duringSleep == NULL);
     __RecoverDevices(&result);
     CHECK(result.Outcome == DmStartupComplete);
 
     // Every attempt runs each step once, in the order of the table: the
-    // firmware tree, the fixed legacy devices where the build has them, PCI,
-    // then the platform bus.
+    // firmware tree, the ACPI tables and the namespace where the build has
+    // ACPI, PCI, the ACPI device bus, the fixed legacy devices where the
+    // build has them (after the bus, D27), then the platform bus. Every
+    // build with legacy PCI has ACPI.
     g_stepCount = 0;
     memset(g_stepOrder, 0, sizeof(g_stepOrder));
     __RecoverDevices(&result);
-#ifdef __OSCONFIG_HAS_LEGACY_PCI
-    CHECK(!strcmp(g_stepOrder, "FLPD"));
+#if defined(__OSCONFIG_HAS_LEGACY_PCI)
+    CHECK(!strcmp(g_stepOrder, "FTNPALD"));
 
     // A legacy step that needs another attempt makes the whole startup retry,
     // and the steps after it still run.
@@ -294,21 +374,24 @@ main(void)
     g_stepCount = 0;
     memset(g_stepOrder, 0, sizeof(g_stepOrder));
     __RecoverDevices(&result);
-    CHECK(!strcmp(g_stepOrder, "FLPD"));
+    CHECK(!strcmp(g_stepOrder, "FTNPALD"));
     CHECK(result.Outcome == DmStartupRetry && result.Status == OS_EBUSY);
     __DmStartupFromStatus(OS_EOK, &g_legacyResult);
     __RecoverDevices(&result);
     CHECK(result.Outcome == DmStartupComplete);
+#elif defined(__OSCONFIG_ACPI_SUPPORT)
+    CHECK(!strcmp(g_stepOrder, "FTNPAD"));
 #else
     CHECK(!strcmp(g_stepOrder, "FPD"));
 #endif
 
-    // Cancellation during sleep must not publish anything after waking.
+    // Cancellation during sleep must not publish anything after waking. The
+    // one attempt before the sleep is the only one that runs.
     attempts = g_reconciliations;
-    g_sleeps = 0;
+    g_failures = 2;
     g_cancelOnSleep = 1;
-    g_job(NULL, &g_cancelled);
-    CHECK(g_sleeps == 1 && g_reconciliations == attempts);
-    puts("Device startup: explicit outcomes, mixed failures, handler selection, capped retry and cancellation passed");
+    __TestRunStartup();
+    CHECK(g_sleeps == 1 && g_reconciliations == attempts + 1);
+    puts("Device startup: startup job stack, explicit outcomes, mixed failures, handler selection, capped retry and cancellation passed");
     return 0;
 }

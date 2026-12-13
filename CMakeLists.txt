@@ -75,10 +75,6 @@ add_test(NAME arm_smmu500_backend_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/mmu500/backend_test.py --mutation-check)
 add_test(NAME arm_smmu_mixed_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/mixed_test.py --mutation-check)
-add_test(NAME arm_smmu_native_pci_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/native_pci_test.py --mutation-check)
-add_test(NAME arm_smmu_boot_runner_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/smmu/boot_smmuv3.py --self-check)
 add_test(NAME dma_bound_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/dma_bound_test.py --mutation-check)
 add_test(NAME dma_attachment_test
@@ -187,6 +183,8 @@ add_test(NAME rpi_firmware_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi_firmware_test.py --mutation-check)
 add_test(NAME pm_owner_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/pm_owner_test.py --mutation-check)
+add_test(NAME hvsprobe_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/hvsprobe_test.py --mutation-check)
 add_test(NAME ps2_mouse_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_mouse_test.py --mutation-check)
 add_test(NAME ps2_register_test
@@ -201,6 +199,8 @@ add_test(NAME shm_device_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_device_test.py)
 add_test(NAME shm_host_runner_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_host_runner_test.py)
+add_test(NAME cache_model_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/cache_model_test.py --mutation-check)
 add_test(NAME file_transfer_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/file_transfer_test.py --mutation-check)
 add_test(NAME tls_host_header_test
@@ -227,6 +227,12 @@ add_test(NAME memory_region_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/memory_region_test.py)
 add_test(NAME x86_device_pool_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_device_pool_test.py --mutation-check)
+add_test(NAME x86_device_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_device_test.py --mutation-check)
+add_test(NAME vtd_dmar_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/vtd/dmar_test.py --mutation-check)
+add_test(NAME vtd_backend_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/vtd/backend_test.py --mutation-check)
 add_test(NAME arm64_device_pool_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_device_pool.py --mutation-check)
 add_test(NAME memory_stack_test
@@ -510,7 +516,7 @@ add_test(NAME memory_space_client_test
 add_test(NAME mfs_create_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/mfs_create_test.py --mutation-check)
 add_test(NAME ms_context_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ms_context_test.py)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ms_context_test.py --mutation-check)
 add_test(NAME msd_register_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_register_test.py --mutation-check)
 add_test(NAME pci_interrupt_program_test

@@ -34,10 +34,14 @@
  *    the service created them, all zero, which is what Mesa's held. They
  *    get no view then, so the target can still get its read only view: a
  *    buffer has one view, with one access.
- * 5. Submit one list job with a binning list and a render list. It names
+ * 5. Submit one job with a binning list and a render list. A list job names
  *    every buffer: the lists and the other data with Read, the tile
  *    allocation, the tile state and the target with Write, as the rules of
- *    the V3D extension ask (modules/graphics/v3d/README.md).
+ *    the V3D extension ask (modules/graphics/v3d/README.md). A session job
+ *    names none. The GPU then reads the shaders, the vertices and the
+ *    uniforms, and writes the target, through mappings the job never named,
+ *    so nothing but uncached storage keeps the CPU's and the GPU's view of
+ *    them the same.
  * 6. Wait for the job with a deadline, and check its result.
  * 7. Read the target back through a client view, log its picture and check
  *    it (triangle_image.h).
@@ -262,7 +266,8 @@ __AddressOf(
 
 /**
  * @brief Fills in the job from the table: both lists, both tile ranges, and
- * an access for every buffer with the mode of its role.
+ * an access for every buffer with the mode of its role. A session run then
+ * drops the accesses and sets the session job flag (V3dTestSetJobForm).
  */
 static void
 __BuildJob(
@@ -285,6 +290,7 @@ __BuildJob(
     __Range(triangle, &job->TileState, &jobOut->Commands.TileState);
     jobOut->Commands.Accesses = jobOut->Accesses;
     jobOut->Commands.Accesses_count = job->BufferCount;
+    V3dTestSetJobForm(&triangle->Run, &jobOut->Commands);
 }
 
 static oserr_t
@@ -309,6 +315,10 @@ __SubmitStep(
            __AddressOf(triangle, job->TileAllocation.Buffer, job->TileAllocation.Offset),
            job->TileAllocation.Length, __AddressOf(triangle, job->TileState.Buffer, job->TileState.Offset),
            job->TileState.Length);
+    if (triangle->Run.Form == V3dTestJobFormSession) {
+        NOTICE("%s: submit: sent as a session job, which names none of the %u buffers", triangle->Run.Result.Prefix,
+               job->BufferCount);
+    }
     return OS_EOK;
 }
 
@@ -412,11 +422,13 @@ void
 V3dTriangleRun(
     _Out_ struct V3dTriangle*            triangle,
     _In_  const char*                    prefix,
+    _In_  enum V3dTestJobForm            form,
     _In_  const struct V3dTestTransport* transport,
     _In_  uint64_t                       waitNs)
 {
     memset(triangle, 0, sizeof(*triangle));
     V3dTestRunInit(&triangle->Run, prefix, transport, waitNs);
+    triangle->Run.Form = form;
 
     __RunSteps(triangle);
     V3dTestReleaseAll(&triangle->Run);

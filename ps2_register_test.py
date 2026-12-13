@@ -42,9 +42,31 @@ with tempfile.TemporaryDirectory(prefix='vali-ps2-register-') as directory:
         unlock = '    usched_mtx_unlock(&g_registrationLock);\n'
         assert source.count(lock) == 1
         assert source.count(unlock) == 1
+        def change(before, after):
+            assert source.count(before) == 1, before
+            return source.replace(before, after)
         mutations = {
             # The old code matched a port device before its id was stored.
             'registration without the lock': source.replace(lock, '').replace(unlock, ''),
+            # The second port starts without the ACPI device of its interrupt.
+            'port without its interrupt device starts': change(
+                '        if (source == UUID_INVALID) {', '        if (0) {'),
+            # The second port takes the interrupt of the keyboard device.
+            'second port uses the keyboard interrupt': change(
+                'Ps2Controller->Device->Id : Ps2Controller->AuxDevice;',
+                'Ps2Controller->Device->Id : Ps2Controller->Device->Id;'),
+            # A mouse device that comes later is only noted.
+            'late mouse device not started': change(
+                '    if (Ps2Controller->Source == PS2ControllerAcpi) {\n        __StartPort(&Ps2Controller->Ports[1]);',
+                '    if (0) {\n        __StartPort(&Ps2Controller->Ports[1]);'),
+            # The ports are taken in the order the device lists them.
+            'ports taken by order': change(
+                'space->Type == DeviceIoPortBased && space->Access.Port.Base == port &&',
+                'space->Type == DeviceIoPortBased &&'),
+            # An ACPI device is treated as the controller of fixed.c.
+            'ACPI device used as a bus device': change(
+                '    if (device->Length == sizeof(AcpiDevice_t)) {\n        __RegisterAcpiDevice',
+                '    if (0) {\n        __RegisterAcpiDevice'),
         }
         mutant = Path(directory) / 'main-mutant.c'
         for name, body in mutations.items():

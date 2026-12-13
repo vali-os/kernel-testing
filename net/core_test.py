@@ -54,22 +54,44 @@ PORT_SOURCES = [f"services/netd/stack/{name}.c" for name in
 INET_SOURCES = ([f"services/netd/stack/inet/{name}.c" for name in ("inet", "control", "send", "receive")] +
                 ["librt/libds/streambuffer.c", "testing/net/libds_host.c"])
 
+# The control module, through which interface configuration reaches the
+# tables, the timers and the random source of the stack.
+CONTROL_SOURCES = ["services/netd/stack/control/control.c"]
+
 # The DHCP client.
 DHCP_SOURCES = [f"services/netd/stack/dhcp/{name}.c" for name in ("dhcp", "lease", "message")]
 
 # ARP, IPv4, ICMP and UDP with its port table, the Internet socket layer, the
-# DHCP client, the file that connects them to the stack, and the random source
-# of the ports and the client.
+# control module, the DHCP client, the file that connects them to the stack,
+# and the random source of the ports and the client.
 PROTOCOL_SOURCES = ([f"services/netd/stack/ipv4/{name}.c" for name in ("arp", "ipv4", "icmp")] +
                     ["services/netd/stack/transport/ports.c", "services/netd/stack/udp/udp.c",
                      "services/netd/stack/udp/send.c", "services/netd/stack/udp/receive.c",
                      "services/netd/stack/runtime/protocols.c", "services/netd/stack/runtime/random.c"] +
-                    INET_SOURCES + DHCP_SOURCES)
+                    INET_SOURCES + CONTROL_SOURCES + DHCP_SOURCES)
 
 # Tests that include the adapter headers need the generated netadapter protocol.
 NEEDS_PROTOCOL = {"bridge_test", "bridge_thread_test", "stack_shutdown_test", "stack_lifecycle_test",
                   "lifecycle_thread_test", "operation_output_test", "ipv4_test", "udp_test", "inet_test",
-                  "dhcp_test"}
+                  "dhcp_test", "control_test"}
+
+# The part of NetProtocolsAdd from the addition of UDP to the addition of the
+# control module, for the mutation that changes their order.
+PROTOCOLS_UDP_TO_CONTROL = (
+    "    oserr = NetUdpAdd(&services, modules.Ipv4, modules.Icmp, &g_udpConfig, &modules.Udp);\n"
+    "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n"
+    "    // Add the operation engine before inet so the engine quiesces first during\n"
+    "    // shutdown and its Released hook frees inet socket records.\n"
+    "    oserr = NetOpAdd(&services, &g_opConfig, &modules.Operations);\n"
+    "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n"
+    "    oserr = NetInetAdd(&services, modules.Udp, modules.Operations, &g_inetConfig, &modules.Inet);\n"
+    "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n"
+    "    // Add the control module last. Modules quiesce in the order they were\n"
+    "    // added, so UDP refuses new sockets before the user of the control module\n"
+    "    // closes its own sockets in its Quiesce hook.\n"
+    "    oserr = NetControlAdd(&services, &modules.Control);\n"
+    "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n"
+)
 
 # Each mutation breaks one rule of a production source, and at least one of
 # its tests must then fail when it runs. A mutation is a text replacement in a
@@ -140,10 +162,38 @@ MUTATIONS = (
      "target.Broadcast = NetUdpGetBroadcastPermission(socket);",
      "target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;",
      ["udp_test", "inet_test"]),
-    ("UDP pinned send without broadcast permission", "services/netd/stack/udp/send.c",
-     "request.Target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;\n    } else {",
-     "request.Target.Broadcast = NET_OUTPUT_BROADCAST_DENIED;\n    } else {",
-     ["udp_test", "dhcp_test"]),
+    ("UDP pinned send broadcasts without the option", "services/netd/stack/udp/send.c",
+     "request.Target.Interface = *interface;",
+     "request.Target.Interface = *interface;\n        request.Target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;",
+     ["udp_test"]),
+    ("control hook runs after quiesce", "services/netd/stack/control/control.c",
+     "if (control->State != NET_CONTROL_STATE_RUNNING || control->Hooks.OnTimer == NULL) {",
+     "if (control->Hooks.OnTimer == NULL) {",
+     ["control_test"]),
+    ("control hooks set twice", "services/netd/stack/control/control.c",
+     "if (control->State == NET_CONTROL_STATE_RUNNING) {\n        return OS_EEXISTS;",
+     "if (false) {\n        return OS_EEXISTS;",
+     ["control_test"]),
+    ("control timer starts after quiesce", "services/netd/stack/control/control.c",
+     "if (control->State == NET_CONTROL_STATE_QUIESCED) {\n        return OS_ENOTCONNECTED;\n    }\n\n    event.Module",
+     "if (false) {\n        return OS_ENOTCONNECTED;\n    }\n\n    event.Module",
+     ["control_test"]),
+    ("control timer loses its generation", "services/netd/stack/control/control.c",
+     "event.TargetGeneration = targetGeneration;",
+     "event.TargetGeneration = targetId;",
+     ["control_test"]),
+    # Moves the control module from the end of NetProtocolsAdd to just before
+    # UDP, so it quiesces first.
+    ("control module quiesces before UDP", "services/netd/stack/runtime/protocols.c",
+     PROTOCOLS_UDP_TO_CONTROL,
+     "    oserr = NetControlAdd(&services, &modules.Control);\n"
+     "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n\n" +
+     PROTOCOLS_UDP_TO_CONTROL[:PROTOCOLS_UDP_TO_CONTROL.index("\n    // Add the control module last.")],
+     ["control_test"]),
+    ("DHCP socket without the broadcast option", "services/netd/stack/dhcp/dhcp.c",
+     "oserr = NetUdpSocketSetBroadcast(dhcp->Udp, &socket, NET_UDP_BROADCAST_ALLOWED);",
+     "oserr = OS_EOK;",
+     ["dhcp_test"]),
     ("UDP drops the interface of a pinned send", "services/netd/stack/udp/send.c",
      "request.Target.HasInterface = true;",
      "request.Target.HasInterface = false;",
@@ -199,6 +249,14 @@ MUTATIONS = (
     ("link event without a change", "services/netd/stack/core/lifecycle.c",
      "if (__LinkIsUp(entry) == __LinkIsUp(&updated)) {\n        return;\n    }\n",
      "",
+     ["stack_lifecycle_test"]),
+    ("interface without the broadcast route", "services/netd/stack/core/lifecycle.c",
+     "    return NetRouteTableAdd(core->Routes, &route);",
+     "    return OS_EOK;",
+     ["stack_lifecycle_test", "udp_test"]),
+    ("interface kept without its broadcast route", "services/netd/stack/core/lifecycle.c",
+     "        removeOserr = NetInterfaceTableRemove(core->Interfaces, &ref);",
+     "        removeOserr = OS_EOK;",
      ["stack_lifecycle_test"]),
     ("DHCP without the BROADCAST flag", "services/netd/stack/dhcp/message.c",
      "if (message->ReplyMode == NET_DHCP_REPLY_BROADCAST) {",
@@ -336,6 +394,7 @@ TESTS = {
     "udp_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
     "inet_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
     "dhcp_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
+    "control_test": BASE_SOURCES + LINK_SOURCES + BRIDGE_SOURCES + PROTOCOL_SOURCES,
 }
 
 NETD = ROOT / "services/netd"
@@ -350,7 +409,9 @@ NETD = ROOT / "services/netd"
 # util. udp is a protocol module like ipv4, and also uses the ICMP module of
 # ipv4 and the port table of transport. inet, the Internet sockets, sits on
 # top of udp and the operation engine. dhcp, the DHCP client, configures the
-# interfaces and sends and receives through udp.
+# interfaces and sends and receives through udp. control is the interface
+# through which interface configuration reaches the stack. It needs only the
+# protocol module interface.
 #
 # inet/inet.h is the interface of the Internet sockets for the socket manager.
 # It has a rule of its own, so sockets can include it and nothing else of the
@@ -392,10 +453,11 @@ INCLUDE_RULES = {
     "stack/inet": stack("types", "util", "packet", "tables", "output", "ipv4", "transport", "udp", "operations") +
                   [MODULE_HEADER, INET_HEADER],
     "stack/operations": stack("types", "util", "packet", "tables") + [MODULE_HEADER],
+    "stack/control": [MODULE_HEADER],
     "stack/bridge": stack("types", "util", "packet", "tables") + ["adapters/registry"],
     "stack/core": stack("types", "util", "packet", "link", "tables", "output", "bridge") + [MODULE_HEADER],
     "stack/runtime": stack("types", "util", "packet", "link", "tables", "output", "ipv4", "udp", "operations", "inet",
-                           "dhcp", "bridge", "core") + [MODULE_HEADER, INET_HEADER, "adapters/registry"],
+                           "control", "dhcp", "bridge", "core") + [MODULE_HEADER, INET_HEADER, "adapters/registry"],
     "sockets": [INET_HEADER],
     "adapters/session": [],
     "adapters/registry": ["adapters/session"],
@@ -466,6 +528,32 @@ def check_include_rules():
         sys.exit("include rules broken:\n  " + "\n  ".join(errors))
     print("include_rules: ok")
 
+
+# The functions that change the interface, address and route tables. Only the
+# tables themselves, the stack worker (core) and the control module call them.
+# Everything else that configures an interface goes through control/control.h,
+# so one place decides what reaches the tables. dhcp is allowed until the
+# client moves on top of the control module.
+TABLE_WRITERS = ("NetAddressTableAdd", "NetAddressTableRemove", "NetAddressTableSetLifetimes",
+                 "NetRouteTableAdd", "NetRouteTableRemove", "NetInterfaceTableSetAdminState")
+TABLE_WRITER_PATTERN = re.compile(r"\b(" + "|".join(TABLE_WRITERS) + r")\s*\(")
+TABLE_WRITER_DIRECTORIES = ("stack/tables", "stack/core", "stack/control", "stack/dhcp")
+
+
+def check_table_writers():
+    """Fail if a netd source outside TABLE_WRITER_DIRECTORIES writes a table."""
+    errors = []
+    for source in sorted(NETD.rglob("*.[ch]")):
+        name = source.relative_to(NETD).as_posix()
+        if any(name.startswith(directory + "/") for directory in TABLE_WRITER_DIRECTORIES):
+            continue
+        for number, line in enumerate(source.read_text().splitlines(), start=1):
+            match = TABLE_WRITER_PATTERN.search(line)
+            if match:
+                errors.append(f"{name}:{number} calls {match.group(1)}")
+    if errors:
+        sys.exit("tables written outside the stack:\n  " + "\n  ".join(errors))
+    print("table_writers: ok")
 
 
 def generate_protocols(directory):
@@ -572,6 +660,7 @@ def main():
         sys.exit("unknown test: " + ", ".join(unknown))
 
     check_include_rules()
+    check_table_writers()
 
     sanitizers = "thread" if arguments.tsan else "undefined" if arguments.ubsan else "address,undefined"
     with tempfile.TemporaryDirectory(prefix="net-core-test-") as directory:

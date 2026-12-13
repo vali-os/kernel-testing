@@ -18,6 +18,17 @@ CONTRACTS = ("serial", "driver")
 
 # Each mutation must make an assertion in pl011_test.c fail.
 MUTATIONS = (
+    # A port without a clock (an ACPI ARMH0011 port) runs at its fixed line.
+    ("fixed rate programs the divisor", "hardware.c",
+     "    if (hardware->Rate != PL011_RATE_FIXED) {\n        status = __ProgramLine(",
+     "    if (1) {\n        status = __ProgramLine("),
+    ("fixed rate starts at another line", "hardware.c",
+     "        if (!__IsFixedLine(line)) {", "        if (0) {"),
+    ("fixed rate changes the line", "hardware.c",
+     "        return __IsFixedLine(line) ? OS_EOK : OS_ENOTSUPPORTED;", "        return OS_EOK;"),
+    ("ACPI port asks for a clock", "port.c",
+     "    if (port->Hardware.Rate == PL011_RATE_FIXED) {\n        port->Hardware.ClockRate = 0;",
+     "    if (0) {\n        port->Hardware.ClockRate = 0;"),
     ("divisor not rounded", "hardware.c",
      "    divisor = (clockRate * 4U + baudRate / 2U) / baudRate;",
      "    divisor = (clockRate * 4U) / baudRate;"),

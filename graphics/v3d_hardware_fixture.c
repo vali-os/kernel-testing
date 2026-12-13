@@ -57,6 +57,14 @@ V3dHwStart(
     _Out_   struct V3dHwFixture* fixture,
     _In_    enum V3dModelGpu     gpu)
 {
+    V3dHwPrepare(fixture, gpu);
+    V3dHwStartPrepared(fixture);
+}
+
+void
+V3dHwStartPrepared(
+    _InOut_ struct V3dHwFixture* fixture)
+{
     struct GraphicsDeviceInfo  info = {
         .DeviceId = 1,
         .DeviceGeneration = 1,
@@ -66,7 +74,6 @@ V3dHwStart(
     struct GraphicsBackend     callbacks;
     struct GraphicsV3dHardware hardware;
 
-    V3dHwPrepare(fixture, gpu);
     V3dHwCreateBackend(fixture);
     info.MaxContextsPerSession = 2;
     info.Resources = fixture->Setup.Limits;

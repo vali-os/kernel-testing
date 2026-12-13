@@ -2,11 +2,13 @@
 /**
  * v3d_vali_buffer_begin_cpu of the V3D device layer of Mesa against the real
  * service. The driver calls it each time it gets the pointer of a buffer
- * (v3d_bo_map_unsynchronized). It waits until every job that named the
- * buffer has ended, the same wait WAIT_BO makes without a timeout. The
- * service runs the V3D extension with the hardware double of a V3D 4.2.
- * Every case runs once with session jobs and once with list jobs (feature
- * bit 9 cleared), because the rules are the same.
+ * (v3d_bo_map_unsynchronized). Without feature bit 3 of get_device it waits
+ * until every job that named the buffer has ended, the same wait WAIT_BO
+ * makes without a timeout. With bit 3 it returns at once. The service runs
+ * the V3D extension with the hardware double of a V3D 4.2, and the fixture
+ * reports bit 3 clear or set (enum V3DTestViewsBit). Every case runs once
+ * with session jobs and once with list jobs (feature bit 9 cleared), because
+ * the rules are the same.
  *
  * The device moves only while a test sets V3DTestDeviceRunning, so a job
  * stays pending for as long as a case needs it. A begin with the device
@@ -22,6 +24,8 @@
 
 #define TEST_BUFFER_BYTES  4096U
 #define TEST_LIST_BYTES    64U
+// A WAIT_BO timeout long enough for any job of the double to end: 10 s.
+#define TEST_LONG_TIMEOUT  (UINT64_C(10000) * UINT64_C(1000000))
 
 /** Check a call result of -1 and its errno. */
 #define EXPECT_FAILURE(call, error) do { \
@@ -61,14 +65,16 @@ __Submit(
 
 static void
 __Start(
-    _Out_   struct __Fixture* fixture,
-    _In_    const char*       name,
-    _In_    enum __Form       form)
+    _Out_   struct __Fixture*    fixture,
+    _In_    const char*          name,
+    _In_    enum __Form          form,
+    _In_    enum V3DTestViewsBit viewsBit)
 {
     V3DTestStartService(name, V3DTestServiceV3d42);
     if (form == __FormList) {
         g_v3dTest.ReplyFault = V3DTestReplyNoSessionJobs;
     }
+    g_v3dTest.ViewsBit = viewsBit;
     V3DTestOpenOrAbort(&fixture->Device);
     V3DTestCreateScene(fixture->Device.Fd, &fixture->Scene);
     fixture->Single = V3DTestCreateBuffer(fixture->Device.Fd, TEST_BUFFER_BYTES, &fixture->SingleAddress);
@@ -85,6 +91,7 @@ __Stop(
     V3DTestCloseScene(fixture->Device.Fd, &fixture->Scene);
     V3DTestClose(&fixture->Device);
     V3DTestSettle();
+    g_v3dTest.ViewsBit = V3DTestViewsBitOfService;
     V3DTestStop();
 }
 
@@ -129,7 +136,8 @@ __NoCall(
     struct drm_v3d_submit_cl submit;
     uint32_t                 i;
 
-    __Start(&fixture, form == __FormSession ? "begin-nocall-session" : "begin-nocall-list", form);
+    __Start(&fixture, form == __FormSession ? "begin-nocall-session" : "begin-nocall-list", form,
+        V3DTestViewsBitClear);
     V3DTestResetCounts();
     assert(v3d_vali_buffer_begin_cpu(fixture.Device.Fd, fixture.Unnamed) == 0);
     assert(v3d_vali_buffer_begin_cpu(fixture.Device.Fd, fixture.Single) == 0);
@@ -163,7 +171,8 @@ __WaitsForJobs(
     struct ctt_graphicsobjectref first;
     uint32_t                     syncobj;
 
-    __Start(&fixture, form == __FormSession ? "begin-wait-session" : "begin-wait-list", form);
+    __Start(&fixture, form == __FormSession ? "begin-wait-session" : "begin-wait-list", form,
+        V3DTestViewsBitClear);
     // The sync object keeps the completion of job 1, so the test can ask
     // about it after job 2 became the newest job of the device.
     assert(v3d_vali_syncobj_create(fixture.Device.Fd, 0, &syncobj) == 0);
@@ -206,7 +215,8 @@ __WaitFailure(
     struct __Fixture         fixture;
     struct drm_v3d_submit_cl submit;
 
-    __Start(&fixture, form == __FormSession ? "begin-fail-session" : "begin-fail-list", form);
+    __Start(&fixture, form == __FormSession ? "begin-fail-session" : "begin-fail-list", form,
+        V3DTestViewsBitClear);
     __SingleJob(&fixture, &submit);
     assert(__Submit(fixture.Device.Fd, &submit) == 0);
 
@@ -238,7 +248,8 @@ __UncertainSubmission(
     struct __Fixture         fixture;
     struct drm_v3d_submit_cl submit;
 
-    __Start(&fixture, form == __FormSession ? "begin-eio-session" : "begin-eio-list", form);
+    __Start(&fixture, form == __FormSession ? "begin-eio-session" : "begin-eio-list", form,
+        V3DTestViewsBitClear);
     __SingleJob(&fixture, &submit);
     assert(__Submit(fixture.Device.Fd, &submit) == 0);
     g_v3dTest.FailPrepares = 2;
@@ -251,6 +262,46 @@ __UncertainSubmission(
     __Stop(&fixture);
 }
 
+/**
+ * Rule 11. With feature bit 3 begin asks the service nothing and returns at
+ * once, also for a buffer whose job is pending, so the job is still pending
+ * afterwards. WAIT_BO keeps its rules: it asks the service and returns once
+ * the job has ended. An unknown handle still fails.
+ */
+static void
+__NoWaitWithViewsBit(
+    _In_    enum __Form form)
+{
+    struct __Fixture         fixture;
+    struct drm_v3d_submit_cl submit;
+    struct drm_v3d_wait_bo   wait;
+
+    __Start(&fixture, form == __FormSession ? "begin-bit3-session" : "begin-bit3-list", form,
+        V3DTestViewsBitSet);
+    __SingleJob(&fixture, &submit);
+    assert(__Submit(fixture.Device.Fd, &submit) == 0);
+
+    // The device runs during the begins, so a begin that waited would end
+    // and be seen by its call, instead of waiting for ever.
+    V3DTestResetCounts();
+    assert(__BeginRunning(fixture.Device.Fd, fixture.Single) == 0);
+    assert(__BeginRunning(fixture.Device.Fd, fixture.Unnamed) == 0);
+    assert(g_v3dTest.Calls == 0 && g_v3dTest.ProgressSteps == 0);
+    assert(V3DTestPoll(&fixture.Device, &g_v3dTest.Submits.Completion) == OS_EINPROGRESS);
+    EXPECT_FAILURE(v3d_vali_buffer_begin_cpu(fixture.Device.Fd, 0), EINVAL);
+
+    memset(&wait, 0, sizeof(wait));
+    wait.handle = fixture.Single;
+    wait.timeout_ns = TEST_LONG_TIMEOUT;
+    V3DTestResetCounts();
+    g_v3dTest.Mode = V3DTestDeviceRunning;
+    assert(v3d_vali_ioctl(fixture.Device.Fd, DRM_IOCTL_V3D_WAIT_BO, &wait) == 0);
+    g_v3dTest.Mode = V3DTestDeviceStopped;
+    assert(g_v3dTest.Calls == 1 && g_v3dTest.ProgressSteps > 0);
+    assert(V3DTestPoll(&fixture.Device, &g_v3dTest.Submits.Completion) == OS_EOK);
+    __Stop(&fixture);
+}
+
 /** Unknown buffer handles and device handles fail without a call. */
 static void
 __BadHandles(
@@ -259,7 +310,8 @@ __BadHandles(
     struct __Fixture fixture;
     uint32_t         closed;
 
-    __Start(&fixture, form == __FormSession ? "begin-handles-session" : "begin-handles-list", form);
+    __Start(&fixture, form == __FormSession ? "begin-handles-session" : "begin-handles-list", form,
+        V3DTestViewsBitClear);
     // The service allows six buffers, so the closed one is Unnamed.
     closed = fixture.Unnamed;
     V3DTestCloseBuffer(fixture.Device.Fd, closed);
@@ -286,8 +338,10 @@ main(void)
         __WaitFailure(forms[i]);
         __UncertainSubmission(forms[i]);
         __BadHandles(forms[i]);
+        __NoWaitWithViewsBit(forms[i]);
     }
-    puts("v3d vali begin CPU use: no call without a pending job, waits for each buffer's own jobs, "
-         "failed waits, failed submissions and bad handles passed in both job forms");
+    puts("v3d vali begin CPU use: without feature bit 3 no call without a pending job, waits for each "
+         "buffer's own jobs, failed waits, failed submissions and bad handles, and with bit 3 no wait at all, "
+         "passed in both job forms");
     return 0;
 }

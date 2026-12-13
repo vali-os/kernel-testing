@@ -1,7 +1,26 @@
-"""Run the memory-context unit tests with a minimal host assertion harness."""
+"""Run the memory-context unit tests with a minimal host assertion harness.
+
+With --mutation-check, each mutation of space/struct.c below must fail an
+assertion: MemorySpaceDelete must let the interrupt layer release a process
+before the root's page tables go, and only for the root of a process."""
+import argparse
 from pathlib import Path
 import tempfile
-from shm_device_test import run_host_test
+from shm_device_test import ROOT, run_host_test
+
+STRUCT_SOURCE = "kernel/memory/space/struct.c"
+RELEASE_CALL = ("    if (memorySpace->ParentHandle == UUID_INVALID && memorySpace->GroupGlobalHandleID != UUID_INVALID) {\n"
+                "        InterruptReleaseProcess(memorySpace->GroupGlobalHandleID);\n    }\n")
+DESTROY_CALL = "    MmuDestroyVirtualSpace(memorySpace);\n"
+MUTATIONS = (
+    ("interrupts not released", RELEASE_CALL, ""),
+    ("interrupts released after the page tables", RELEASE_CALL + "\n    DynamicMemoryPoolDestroy(&memorySpace->ThreadMemory);\n"
+     + DESTROY_CALL, "\n    DynamicMemoryPoolDestroy(&memorySpace->ThreadMemory);\n" + DESTROY_CALL + RELEASE_CALL),
+    ("interrupts released for thread spaces", "if (memorySpace->ParentHandle == UUID_INVALID && memorySpace->GroupGlobalHandleID",
+     "if (memorySpace->GroupGlobalHandleID"),
+    ("interrupts released for kernel spaces", " && memorySpace->GroupGlobalHandleID != UUID_INVALID) {\n"
+     "        InterruptReleaseProcess", ") {\n        InterruptReleaseProcess"),
+)
 
 HARNESS = r'''
 #include <assert.h>
@@ -36,6 +55,9 @@ static int run_tests(const struct CMUnitTest* tests, size_t count,
 '''
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutation-check", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vali-context-harness-") as directory:
         (Path(directory) / "cmocka.h").write_text(HARNESS)
         stubs = Path(directory) / "stubs.c"
@@ -55,7 +77,18 @@ void spinlock_release(spinlock_t* lock) { lock->current = 0; }
 ''')
         # Existing memory-space destructors use a typed pointer through the generic
         # handle callback. Keep the address/UB checks, excluding that ABI cast.
-        run_host_test("ms-context", "memoryspace.h", (
-            "kernel/memory/space/context_test.c", "kernel/memory/space/context.c",
-            "kernel/memory/space/create.c", "kernel/memory/space/struct.c", "librt/libds/list.c", str(stubs)
-        ), extra_flags=("-I" + directory, '-DPRIxIN="zx"', "-Wno-unused-parameter", "-fno-sanitize=function"))
+        sources = ("kernel/memory/space/context_test.c", "kernel/memory/space/context.c",
+                   "kernel/memory/space/create.c", STRUCT_SOURCE, "librt/libds/list.c", str(stubs))
+        flags = ("-I" + directory, '-DPRIxIN="zx"', "-Wno-unused-parameter", "-fno-sanitize=function")
+        run_host_test("ms-context", "memoryspace.h", sources, extra_flags=flags)
+        if args.mutation_check:
+            original = (ROOT / STRUCT_SOURCE).read_text()
+            for name, before, after in MUTATIONS:
+                assert original.count(before) == 1, name
+                mutant = Path(directory) / "struct_mutant.c"
+                mutant.write_text(original.replace(before, after, 1))
+                # The mutant copy finds "private.h" through this include path.
+                run_host_test("ms-context-mutant", "memoryspace.h", sources + (str(mutant),),
+                              extra_flags=flags + ("-I" + str(ROOT / "kernel/memory/space"),),
+                              mutation=name, replaced=STRUCT_SOURCE)
+                print("Memory contexts: " + name + " mutation rejected")

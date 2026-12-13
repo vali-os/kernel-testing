@@ -141,7 +141,39 @@ def main():
          "    if (SHMDeviceContextCountDirectBounceMapping(context)) {",
          "    if (SHMDeviceContextCountDirectBounceMapping(context) || true) {"),
     )
-    for name, path, old, new in log_mutations:
+    # A device mapping of uncached storage must not do cache work. Each mutant
+    # decides from the device pool alone, as before the buffer had a policy.
+    policy_mutations = (
+        ("device mapping of uncached storage is cached", "kernel/memory/shm/device/layout.c",
+         "    mapping->Cached = layout->UsesBounce ? layout->Bounce.Cached : !SHMBufferUncached(buffer);",
+         "    mapping->Cached = layout->UsesBounce ? layout->Bounce.Cached :\n"
+         "        !(buffer->Allocation.Owner != NULL && !buffer->Allocation.Cached);"),
+        ("uncached storage bounces for cache lines", "kernel/memory/shm/device/layout.c",
+         "    if (SHMBufferUncached(buffer)) {\n        return false;\n    }",
+         "    if (buffer->Allocation.Owner != NULL && !buffer->Allocation.Cached) {\n"
+         "        return false;\n    }"),
+        # Storage for a context takes its CPU cache policy from the context, and
+        # only a valid Submit token of that context may create it.
+        ("storage policy inverted", "kernel/memory/shm/device/device.c",
+         "            *cpuCacheOut = SHMCpuCacheUncached;\n        } break;\n\n"
+         "        case SHMDeviceCacheCoherent: {\n            *cpuCacheOut = SHMCpuCacheCached;",
+         "            *cpuCacheOut = SHMCpuCacheCached;\n        } break;\n\n"
+         "        case SHMDeviceCacheCoherent: {\n            *cpuCacheOut = SHMCpuCacheUncached;"),
+        ("storage always cached", "kernel/memory/shm/device/device.c",
+         "            *cpuCacheOut = SHMCpuCacheUncached;",
+         "            *cpuCacheOut = SHMCpuCacheCached;"),
+        ("storage always uncached", "kernel/memory/shm/device/device.c",
+         "        case SHMDeviceCacheCoherent: {\n            *cpuCacheOut = SHMCpuCacheCached;",
+         "        case SHMDeviceCacheCoherent: {\n            *cpuCacheOut = SHMCpuCacheUncached;"),
+        ("storage for an unknown policy", "kernel/memory/shm/device/device.c",
+         "                    context, (unsigned int)context->CachePolicy);\n            return OS_ENOTSUPPORTED;",
+         "                    context, (unsigned int)context->CachePolicy);\n            *cpuCacheOut = SHMCpuCacheCached;"),
+        ("storage without a context token", "kernel/memory/shm/device/device.c",
+         "    if (!SHMDeviceOperationIsValid(operation, context, NULL, SHMDeviceOperationSubmit)) {\n"
+         "        return OS_EINVALPARAMS;\n    }\n\n    status = __StorageCachePolicy",
+         "    (void)operation;\n    status = __StorageCachePolicy"),
+    )
+    for name, path, old, new in log_mutations + policy_mutations:
         original = (ROOT / path).read_text()
         assert original.count(old) == 1, name
         with tempfile.TemporaryDirectory(prefix="vali-shm-log-mutation-") as directory:

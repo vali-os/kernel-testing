@@ -1,6 +1,6 @@
 # V3D board test
 
-This program checks the V3D driver on a Raspberry Pi board. It runs four
+This program checks the V3D driver on a Raspberry Pi board. It runs eleven
 tests, one after the other, and prints their results on the serial console.
 
 1. The clear test asks the driver to clear a 64 by 64 pixel render target to
@@ -17,6 +17,27 @@ tests, one after the other, and prints their results on the serial console.
 4. The triangle test runs once more, with the prefix
    `v3d-triangle-after-reset`, to see that binning and the shaders work after
    a reset too.
+5. The view cache test asks the kernel whether the client views of the
+   driver's buffers are cached or uncached, and prints the answer.
+6. The handover test fills ordinary memory, gives it back, creates graphics
+   buffers right after, makes the CPU cache evict what it held, and checks
+   that every byte of the buffers is still zero.
+7. The GPU write test lets the GPU clear a target, makes the CPU cache evict
+   what it held, and checks that every pixel still holds the clear colour.
+8. The session clear test sends the clear job as a session job, which names
+   no buffers.
+9. The session triangle test sends the triangle job as a session job, with
+   the prefix `v3d-session-triangle`.
+10. The write-while-busy test writes the list of a second job through a
+    client view while session jobs that may use every buffer run, sends it
+    without waiting and checks both targets.
+11. The many-buffers test maps one buffer more than a job may name and runs a
+    session job in that session.
+
+Tests 5 to 7 check that the driver's buffers are uncached storage that the
+kernel handed over without dirty cache lines (see "The cache tests" below).
+Tests 8 to 11 check the session jobs that the driver offers because of that
+storage (see "The session job tests" below).
 
 The program never goes into a normal system image. Test scripts build it and
 put it into an image of their own. Until 2026-12-07 the program held only the
@@ -39,6 +60,9 @@ clear test and was named `v3dclear`.
 | `tiling.c`, `tiling.h` | Where a pixel lies in the UIF layout without XOR. |
 | `triangle_image.c`, `triangle_image.h` | The check of the drawn target and its picture in the output. The GLES read-back test (`testing/target/glesreadback`) uses them too, on the pixels `glReadPixels` returns. |
 | `reset.c`, `reset.h` | The steps of the reset test, its list buffer and the hang list. |
+| `view_cache.c`, `view_cache.h` | The steps of the view cache test, and what the program can know about the cache policy. |
+| `stale.c`, `stale.h` | The steps of the handover test and the GPU write test, their sizes, the scan for wrong bytes and the evict step. |
+| `session.c`, `session.h` | The steps of the session clear test, the write-while-busy test and the many-buffers test. The session triangle test is `triangle.c` with another job form. |
 | `v3dtest.yaml` | The service manifest, with the path `/service/v3dtest`. |
 
 ## How it runs
@@ -59,14 +83,15 @@ before the next test starts.
 The clear test:
 
 1. It reads the device description and checks for a V3D service with
-   buffers, GPU mappings and client views. Then it opens a session.
+   buffers, GPU mappings and client views. It logs how it will use its views
+   (see "Client views and barriers"). Then it opens a session.
 2. It reads the GPU description (`describe_gpu`) and picks the packet layout
    for V3D 4.2 (Pi 4) or V3D 7.1 (Pi 5). The major version sits in
    CORE0_IDENT0 bits 24 to 31, the minor version in CORE0_IDENT1 bits 0 to 3.
 3. It creates a context, a 16 KiB target buffer and an 8 KiB list buffer,
    and maps both for the GPU.
-4. It writes the render list into the list buffer through a client view and
-   ends its CPU access before the job goes out.
+4. It writes the render list into the list buffer through a client view.
+   Without feature bit 3 it ends its CPU access before the job goes out.
 5. It submits one list job. The list buffer is named with Read, the target
    with Write. There is no binning list.
 6. It waits for the job for 3 seconds. The driver resets a GPU that does not
@@ -132,8 +157,10 @@ wrote (`librt/libos/include/os/buffer_access.h`). A hung job that named the
 target with Write would make the clear job after it end with OS_ETIMEOUT as
 well. A failed reader passes nothing on.
 
-Last, the triangle test runs again in a session of its own, with the prefix
-`v3d-triangle-after-reset`.
+Then the triangle test runs again in a session of its own, with the prefix
+`v3d-triangle-after-reset`. The three cache tests follow. "The cache tests"
+below lists their steps. The four session job tests come last, see "The
+session job tests" below.
 
 ## Output
 
@@ -141,10 +168,14 @@ Every line is at most 255 bytes long, the most Vali's system log keeps of a
 message (`OSKERNELLOG_MESSAGE_MAX`). The host tests check that. Every line of
 the clear test starts with `v3d-clear:`, every line of the triangle test with
 `v3d-triangle:`, every line of the reset test with `v3d-reset:`, every line
-of the second triangle run with `v3d-triangle-after-reset:`, and the lines
-of the program itself with `v3d-test:`. syslogd prints the lines on the serial console. A line names its
-step and says `ok` with what was seen, or what went wrong. Each test ends
-with exactly one summary line:
+of the second triangle run with `v3d-triangle-after-reset:`, the lines of
+the cache tests with `v3d-view-cache:`, `v3d-stale-handover:` and
+`v3d-stale-gpu-write:`, the lines of the session job tests with
+`v3d-session-clear:`, `v3d-session-triangle:`,
+`v3d-session-write-while-busy:` and `v3d-session-many-buffers:`, and the
+lines of the program itself with `v3d-test:`. syslogd prints the lines on the serial console. A line names
+its step and says `ok` with what was seen, or what went wrong. Each test
+ends with exactly one summary line:
 
 ```
 v3d-clear: PASS
@@ -155,16 +186,33 @@ v3d-reset: PASS
 v3d-reset: FAIL at <step>: <reason>
 v3d-triangle-after-reset: PASS
 v3d-triangle-after-reset: FAIL at <step>: <reason>
+v3d-view-cache: PASS
+v3d-view-cache: FAIL at <step>: <reason>
+v3d-stale-handover: PASS
+v3d-stale-handover: FAIL at <step>: <reason>
+v3d-stale-gpu-write: PASS
+v3d-stale-gpu-write: FAIL at <step>: <reason>
+v3d-session-clear: PASS
+v3d-session-clear: FAIL at <step>: <reason>
+v3d-session-triangle: PASS
+v3d-session-triangle: FAIL at <step>: <reason>
+v3d-session-write-while-busy: PASS
+v3d-session-write-while-busy: FAIL at <step>: <reason>
+v3d-session-many-buffers: PASS
+v3d-session-many-buffers: FAIL at <step>: <reason>
 ```
 
 The last line of the program names the tests that did not pass, in the
-order they ran: clear, triangle, reset, triangle-after-reset. For example:
+order they ran: clear, triangle, reset, triangle-after-reset, view-cache,
+stale-handover, stale-gpu-write, session-clear, session-triangle,
+session-write-while-busy, session-many-buffers. For example:
 
 ```
 v3d-test: PASS
 v3d-test: FAIL (reset)
 v3d-test: FAIL (reset, triangle-after-reset)
-v3d-test: FAIL (clear, triangle, reset, triangle-after-reset)
+v3d-test: FAIL (stale-handover)
+v3d-test: FAIL (session-clear, session-triangle, session-write-while-busy, session-many-buffers)
 ```
 
 The step names of the clear test, in order: `find-device`,
@@ -173,8 +221,11 @@ The step names of the clear test, in order: `find-device`,
 `wait`, `job`, `read-back`, `compare`, `release`. The triangle test has the
 same steps with `write-buffers` in place of `write-list`. The reset test has
 the clear test's steps with `hang` between `write-list` and `submit`. A hang
-job that the driver refuses fails at `submit`, as any job does. When several
-steps fail, the summary names the first one, and the others show in earlier
+job that the driver refuses fails at `submit`, as any job does. The cache
+tests add three steps: `fill`, `evict` and `view-cache` (see "The cache
+tests"). The session job tests add `limits` and `busy`, and check feature
+bit 9 at `describe-gpu` (see "The session job tests"). When several steps
+fail, the summary names the first one, and the others show in earlier
 lines.
 
 Lines worth reading on a board:
@@ -292,8 +343,332 @@ v3d-clear: FAIL at find-device: no graphics device appeared within 10 s
 v3d-triangle: FAIL at find-device: no graphics device appeared within 10 s
 v3d-reset: FAIL at find-device: no graphics device appeared within 10 s
 v3d-triangle-after-reset: FAIL at find-device: no graphics device appeared within 10 s
-v3d-test: FAIL (clear, triangle, reset, triangle-after-reset)
+v3d-view-cache: FAIL at find-device: no graphics device appeared within 10 s
+v3d-stale-handover: FAIL at find-device: no graphics device appeared within 10 s
+v3d-stale-gpu-write: FAIL at find-device: no graphics device appeared within 10 s
+v3d-session-clear: FAIL at find-device: no graphics device appeared within 10 s
+v3d-session-triangle: FAIL at find-device: no graphics device appeared within 10 s
+v3d-session-write-while-busy: FAIL at find-device: no graphics device appeared within 10 s
+v3d-session-many-buffers: FAIL at find-device: no graphics device appeared within 10 s
+v3d-test: FAIL (clear, triangle, reset, triangle-after-reset, view-cache, stale-handover, stale-gpu-write, session-clear, session-triangle, session-write-while-busy, session-many-buffers)
 ```
+
+## The cache tests
+
+The GPU of the Raspberry Pi 4 and 5 does not see the CPU cache. So the
+driver creates the storage of every buffer through the GPU's DMA context
+(`DMACreateStorage`), and the kernel makes every CPU mapping of it uncached.
+Before the first uncached access, the kernel cleans and invalidates the
+pages, so no dirty line that an earlier user of a page left behind can be
+written back over the buffer later (docs/dma-design.md, the passage about
+uncached storage). The three cache tests check this on the board. QEMU does
+not model caches, so they mean nothing there.
+
+### The view cache test
+
+1. The first steps of every test: describe the device, open a session,
+   describe the GPU.
+2. `create-buffers`: two buffers of 64 KiB. The driver gives a buffer one
+   client view with one access, so each view gets its own buffer.
+3. `view-cache`: it asks the kernel (`MemoryQueryAttributes`) for the
+   attributes of one byte of the program's own memory, then of every page
+   of a read and write view of the first buffer and of a read only view of
+   the second. An uncached page carries `MEMORY_UNCHACHEABLE`.
+
+The program cannot know whether the GPU sees the CPU cache. It reaches the
+driver only through the graphics protocol, which says nothing about caches,
+and the kernel takes the policy from the driver's DMA context, which the
+program cannot see. So the test prints the policy it finds and fails only on
+what is wrong on every machine: a query that fails, the program's own
+memory reading as uncached (then the query cannot be trusted), pages of one
+view that differ, or two views that differ. A pass on a Raspberry Pi looks
+like this:
+
+```
+v3d-view-cache: create-buffers: ok, 2 buffers of 65536 bytes
+v3d-view-cache: view-cache: the read and write view has 16 pages, all uncached
+v3d-view-cache: read-back: ok
+v3d-view-cache: view-cache: the read only view has 16 pages, all uncached
+v3d-view-cache: view-cache: ok, both views are uncached
+v3d-view-cache: view-cache: the GPU of the Raspberry Pi 4 and 5 does not see the CPU cache, so there the views must be uncached. The program cannot see the policy of the driver and does not check it.
+v3d-view-cache: PASS
+```
+
+On a Raspberry Pi the line must say `uncached`. A PASS with `cached` there
+means the driver made its buffers without the GPU's DMA context, or the
+context was set up as coherent. Then the stale data tests below are no
+proof of anything, because the list jobs do cache work again.
+
+### The handover test
+
+1. The first steps of every test.
+2. `fill`: it sets aside 8 MiB of ordinary memory for the evict step first,
+   so that memory cannot take the pages the next step gives back. Then it
+   fills 8 MiB of ordinary memory with 0xa5 and gives it back to the kernel
+   at once (`MemoryAllocate`, `MemoryFree`). The last part it wrote is still
+   in the CPU cache as dirty lines.
+3. `create-buffers`: eight buffers of 1 MiB right after that, as many bytes
+   as it gave back. The kernel hands out the pages it got back last first,
+   so the buffers are likely to get them. It writes nothing to them. The
+   `fill` line is logged only now, so no log line comes between the fill
+   and the buffers.
+4. `evict`: it reads and writes one byte of every 64 byte line of the 8 MiB
+   it set aside, twice. 8 MiB is four times the largest last level cache of
+   the two boards (1 MiB of L2 on the Pi 4, 2 MiB of L3 on the Compute
+   Module 5), so the cache has to evict what it held, and a dirty line goes
+   back to memory then.
+5. `read-back` and `compare`: it reads every buffer through a read only
+   view, 8 bytes at a time, and checks that every byte is zero.
+
+The sizes stay far below the driver's limits of 1024 buffers of up to
+256 MiB and 1 GiB in a session ([the buffer limit record](../../../docs/graphics-job-buffer-limit.md)).
+The time is not measured on a board yet. Reading 8 MiB uncached and
+streaming 16 MiB should take well under a second, and the `evict` line
+gives the time of that step. A pass:
+
+```
+v3d-stale-handover: fill: ok, wrote 8388608 bytes of 0xa5 into ordinary memory and gave it back, 8388608 bytes are set aside for the evict step
+v3d-stale-handover: create-buffers: ok, 8 buffers of 1048576 bytes right after the fill, nothing written to them
+v3d-stale-handover: evict: ok, read and wrote every line of 8388608 bytes of ordinary memory 2 times in <n> us
+v3d-stale-handover: read-back: ok
+...
+v3d-stale-handover: compare: ok, all 8388608 bytes hold zero
+v3d-stale-handover: PASS
+```
+
+`read-back: ok` comes once for each buffer. A failure names the first four
+wrong bytes, says whether the wrong bytes come in whole lines of 64 bytes,
+and gives the count:
+
+```
+v3d-stale-handover: compare: wrong byte 1 of 4 at offset 0x<offset> of buffer <i>
+...
+v3d-stale-handover: compare: every wrong byte lies in a line of 64 bytes that is wrong in all its bytes, as a cache line writes it
+v3d-stale-handover: FAIL at compare: <n> of 8388608 bytes do not hold zero. Lines of 64 bytes with a wrong byte: <l>, wrong in all 64: <w>, first wrong byte 0x<v>
+```
+
+Whole lines of 0xa5 are the program's own fill, written back by the cache:
+the handover did not clean the pages. Whole lines of other bytes are dirty
+lines of another process. Lines that are only partly wrong, which the second
+compare line then counts, are not what a cache line writes, and point at the
+zeroing of the storage instead.
+
+### The GPU write test
+
+1. The steps of the clear test up to the end of the clear job, under its own
+   prefix: the GPU writes the clear colour into every pixel of the 16 KiB
+   target.
+2. `evict`, as in the handover test. The memory is set aside at this step.
+3. `read-back` and `compare`: it reads the target through a read only view
+   and checks that every pixel holds 0x8040c020.
+
+A dirty line of zeros that the kernel left when it made the target, or any
+other dirty line for its pages, would be written back over the pixels by the
+evictions and show as 64 wrong bytes. A pass ends like this:
+
+```
+v3d-stale-gpu-write: job: ok
+v3d-stale-gpu-write: evict: ok, read and wrote every line of 8388608 bytes of ordinary memory 2 times in <n> us
+v3d-stale-gpu-write: read-back: ok
+v3d-stale-gpu-write: compare: ok, all 16384 bytes hold the clear colour 0x8040c020
+v3d-stale-gpu-write: PASS
+```
+
+A failure has the same lines as the handover test, with "the clear colour
+0x8040c020" in place of "zero".
+
+### The negative control
+
+Whether a stale line shows in one run depends on which pages the kernel
+hands out and on what the cache evicts. Both are matters of chance, so a
+pass alone does not prove that the handover test can see a missing
+handover. `testing/v3dtest_negative_control.py` builds a card image whose
+kernel has the handover removed: it copies the source tree into a private
+directory, removes the `__CleanInvalidatePages(buffer)` call before the
+mapping in `SHMCreateStorage` of the copy (`kernel/memory/shm/shm.c`),
+builds the copy and makes the image with the copy's
+`testing/sdtransfer_image.py --program v3dtest`. The working tree is only
+read. BUILDING.md ("V3D board test") gives the commands.
+
+On that image `v3d-stale-handover` must fail at `compare`, with whole lines
+of 64 bytes and 0xa5 as the first wrong byte. A PASS of `v3d-stale-handover`
+on the negative control image means the test is too weak and must be
+reworked. Boot the image a few times before deciding, because one run can
+be unlucky. The other tests may pass or fail there, and their results say
+nothing about the normal kernel.
+
+On the Compute Module 5 the L2 cache belongs to one core. When the program
+runs on another core during the evict step than during the fill, the dirty
+lines of the fill stay in the first core's L2, and the test cannot see them.
+That makes the negative control more likely to pass by chance on the Compute
+Module 5 than on the Pi 4, whose L2 all four cores share.
+
+## The session job tests
+
+A session job (`submit_cl` with Flags bit 0) names no buffers. The driver
+counts it as a writer of every mapped buffer of the session, and it may use
+any of them. The driver begins device uses only on the mappings the job's
+lists and tile ranges name, and nothing does cache work for the others. So
+the driver offers session jobs only where no buffer needs cache work: on the
+Raspberry Pi because every CPU view of its buffers is uncached (see "The
+cache tests"). It then sets feature bit 9 in `describe_gpu`, and Mesa sends
+session jobs by itself. These four tests check that on a board.
+
+Each of them first checks feature bit 9. Without it the test fails at once:
+
+```
+v3d-session-clear: FAIL at describe-gpu: feature bit 9 is clear (features 0x1), the driver offers list jobs only
+```
+
+With it, `describe-gpu` logs a second line:
+
+```
+v3d-session-clear: describe-gpu: ok, feature bit 9 is set, the driver offers session jobs
+```
+
+The session clear test runs the steps of the clear test with the clear job
+sent as a session job: no access list, and `submit: ok, a session job of
+render list 0x... to 0x..., no access list`. The job names only the list
+buffer, through the start and the end of its render list. The GPU writes the
+target through a mapping the job never named, and the program reads it back
+without any step of the driver between. It does not measure job times.
+
+The session triangle test is the triangle test with the job sent as a
+session job, under the prefix `v3d-session-triangle`. After the two usual
+`submit:` lines it logs `submit: sent as a session job, which names none of
+the 8 buffers`. The GPU reads the shaders, the vertices and the uniforms, and
+writes the target, through mappings the job never named. Only the binning
+list, the render list, the tile allocation and the tile state get a device
+use.
+
+The write-while-busy test:
+
+1. The first steps of every test, `version` and `create-context`.
+2. `create-buffers` and `map-buffers`: two targets of 16 KiB and two list
+   buffers of 8 KiB.
+3. `write-list`: the first list, which clears the first target to
+   0x8040c020. Its render list runs the supertile 600 times
+   (`V3D_SESSION_BUSY_SUPERTILE_RUNS`), so the GPU stores the one tile into
+   the target and clears it 600 times in each first job. The line gives the
+   render list length: 1903 bytes on V3D 4.2, 1893 bytes on 7.1.
+4. `submit`: the first list 8 times as session jobs, one after the other,
+   without waiting. The driver starts a session job only after every earlier
+   job of the session has ended, so the GPU works through them one by one.
+5. `write-list`: the second list, which clears the second target to
+   0x30d01090, through its client view.
+6. `busy`: a wait for the last of the first jobs with a deadline that has
+   passed already. The driver answers at once, and the job must still be
+   pending. The line gives the time since the first submit was sent:
+   `busy: ok, the last first job was still pending when the second list was
+   written, <n> us after the first submit`.
+7. `submit`: the second list as a session job, without waiting for the first
+   jobs.
+8. `wait` and `job` for the second job, `job: the second job ended <n> us
+   after the first submit was sent`, then `job: ok, all 8 first jobs ended
+   without an error`. The two times give the margin of the run: how long the
+   GPU stayed busy after the second list was written.
+9. `read-back` and `compare` of the first target against 0x8040c020, then
+   of the second against 0x30d01090.
+
+Steps 4 to 6 log nothing until the driver has answered the wait of step 6.
+Then the lines of steps 4, 5 and 6 follow, in that order, with the same text
+as if they had been logged at once. A step that fails inside that window
+logs its failure at once, because the run is over then.
+
+What makes the test mean something:
+
+- The write of step 5 happens while session jobs are pending that may use
+  every mapped buffer of the session, the second list buffer included. With
+  cached buffers that would be wrong: the write could sit in the CPU cache,
+  and no step of the driver would clean it before the second job reads the
+  list. With uncached buffers it is allowed, and the next job reads what the
+  CPU wrote. The client only must not write a buffer a pending job reads.
+- The `busy` step proves the overlap. When all first jobs have ended before
+  the write has, the run shows nothing, and the test fails there:
+  `FAIL at busy: all 8 first jobs had ended before the second list was
+  written, <n> us after the first submit, so this run wrote nothing while
+  the GPU was busy`.
+- The first jobs must each stay on the GPU far longer than a submit call
+  takes. On a Compute Module 5 on 2026-12-13 eight clear jobs of one tile
+  took about 2 ms to send, and each of them had ended before the next
+  submit was answered. No job ever waited, and the test failed at `busy`.
+  More first jobs cannot help then. So each first job runs its tile 600
+  times. Mesa's own render list also runs a tile more than once (its two
+  clear passes, and the supertile packets again for each layer of a target
+  with layers), but Mesa puts a new supertile configuration in front of
+  each layer. The Compute Module 5 (V3D 7.1) took 600 Supertile Coordinates
+  packets in a row the same day: the eight submits and the write took
+  242 us, and the second job ended 8128 us after the first submit. V3D 4.2
+  has not run that list. A first job that fails shows at `job`, naming the
+  job, and the first target still holds its colour from the others.
+- The two colours differ in every byte. A second target with the first
+  colour means the second job ran the first list. A second target that
+  holds zero, or a second job that does not end, means the GPU read the list
+  buffer before the CPU's bytes had reached memory.
+- The first list is written before any job runs, so it says nothing about
+  the overlap. Only the second list does.
+- Nothing may be logged between the first submit and the answer of the
+  `busy` step. A log line can take longer than the first jobs run. On a
+  Raspberry Pi 4 on 2026-12-13 every line of the program took 7 to 15 ms,
+  and the two lines of steps 4 and 5 took 28.8 ms together. The first jobs
+  had all ended by then, and the test failed at `busy`, 28824 us after the
+  first submit. So those lines now come after the answer.
+
+The many-buffers test:
+
+1. The first steps of every test and `version`.
+2. `limits`: `get_job_limits` and `get_resource_limits`. The test maps one
+   buffer more than a job may name: `limits: ok, a job may name 64 buffers
+   and a session may hold 1024, the test maps 65`. It fails here when the
+   session cannot hold that many buffers of one page, or when a job may
+   name 65 or more, which is more than the program can hold.
+3. `create-context`, then `create-buffers` and `map-buffers`: 63 extra
+   buffers of 4 KiB, each mapped right away, then the target and the list
+   buffer. `map-buffers: ok, 65 buffers mapped, one more than a job may
+   name`.
+4. `write-list`, `submit` as a session job, `wait`, `job`, `read-back` and
+   `compare`, as in the session clear test.
+
+A list job that used all 65 buffers would have to name more than the 64 a
+job may name, and the driver refuses that. The session job is accepted and
+runs. The GPU itself only touches the target and the list buffer, the last
+two buffers mapped. So the test shows that the limit of 64 does not bind a
+session job. It does not make the GPU reach 65 buffers in one job.
+
+## Client views and barriers
+
+Feature bit 3 of the device description (`get_device`, see
+`protocols/contracts/graphics.gr`) decides how the program uses its client
+views, the same way Mesa's device layer does. The program logs which way at
+`describe-device`:
+
+```
+v3d-clear: describe-device: feature bit 3 is set, the views make no CPU access calls
+v3d-clear: describe-device: feature bit 3 is clear, the views make CPU access calls
+```
+
+With bit 3 a view is only attached and mapped. The program calls neither
+`SHMAccessBeginCpu` nor `SHMAccessEndCpu`. It writes a buffer before it
+submits the job that reads it, and reads a buffer after the wait for the job
+that wrote it. The V3D module sets the bit, because every CPU mapping of its
+buffers is uncached on the Raspberry Pi. Without the bit each write or read
+sits between `SHMAccessBeginCpu` and `SHMAccessEndCpu`, as before.
+
+With and without the bit, the program makes two barriers on its own core
+(`test_calls.c`):
+
+- `dma_wmb` (on AArch64 `dmb oshst`) right before each `submit_cl`, so the
+  bytes it wrote through a view are in memory before the GPU can start.
+- `dma_rmb` (on AArch64 `dmb oshld`) after `wait_completion` answers that a
+  job ended, before the program reads what the job wrote.
+
+Linux 6.8 has neither barrier in Mesa or in its V3D driver's job start. Its
+only barrier is inside `writel` and `readl`, on the core that starts the GPU.
+Vali's kernel makes a full barrier on the driver's core when a job's device
+uses begin and end. A barrier on that core says nothing formal about the
+stores another core made, so the program makes its own. No host test can
+see a missing barrier. `testing/graphics/README.md` says how to find them in
+the AArch64 objects.
 
 ## The clear test's target and render list
 
@@ -382,6 +757,23 @@ was sent, the clear job after the reset took 0.29 ms, and the timed jobs
 0.21 to 0.43 ms. It ran on a Raspberry Pi 4 the same day and all four tests
 passed there too, with the hung job ended after 1029 ms.
 
+The negative control image of the handover test, for the Pi 4 (`--variant
+5` for the Compute Module 5):
+
+```sh
+systemd-run --user --scope -q -p MemoryMax=24G -p MemorySwapMax=0 \
+    python3 testing/v3dtest_negative_control.py --variant 4 \
+    --source build/<name>-src --build build/<name> \
+    --output <new directory>/rpi4-v3dtest-no-handover.img
+```
+
+On 2026-12-13 the program with the cache tests was built into a Pi 4 image
+from a normal build, and into a negative control image for the Pi 4. Both
+images were built on the host only. Neither has run on a board yet. The
+QEMU run below passed with the seven tests, and later the same day with the
+eleven tests, the four session job tests included. Those have not run on a
+board yet.
+
 Write the image to an SD card, connect the serial console (GPIO 14 and 15
 on the Pi 4) and boot. The firmware loads the `vali-v3d` overlay through
 `config.txt`, so the GPU node is enabled. The program starts with the other
@@ -395,7 +787,7 @@ python3 testing/v3dtest_boot.py --build build/sdk-aarch64 \
     --output build/boot-tests/v3dtest/rpi4
 ```
 
-It passes when the five lines above come in that order and the last one is
+It passes when the twelve lines above come in that order and the last one is
 the program's last line, no fatal line shows and all cores came online.
 `results.json` in the output directory holds the program's lines and the V3D
 module's lines.
@@ -412,7 +804,9 @@ The tests in `testing/graphics` cover the program without a board:
   the GPU left alone, a cleared one, wrong pixels, a failed job, a wait that
   timed out, an unknown GPU version, failed buffer and view creation, a
   refused release, and the job time measurement with a timed job that fails
-  and one that times out. It checks what the test asked the driver for, the
+  and one that times out. It also runs a pass with feature bit 3, where the
+  views make no CPU access call, and one with the bit cleared, where each
+  view makes them once. It checks what the test asked the driver for, the
   device uses of each buffer around each job, the order of the releases, and
   that nothing is left in the driver.
 - `graphics-v3d-triangle-tables` checks the tables as checked in, breaks
@@ -435,7 +829,27 @@ The tests in `testing/graphics` cover the program without a board:
 - `graphics-v3d-clear-list` also checks the hang list: NOP packets equal to
   Mesa's packer, at its offset, with room for the read ahead on both sides,
   and no other byte of the list buffer changed.
-- `graphics-v3d-test-verdict` checks the program's last line for all 16
+- `graphics-v3d-cache` runs the three cache tests against the module on the
+  register model. The host has no cache, so the DMA model can put lines of
+  0xa5 into new storage, as storage whose handover cleaned nothing would
+  hold, and the GPU stand-in can leave bytes of the target unwritten. It
+  covers views of uncached and of cached storage, mixed pages, a failed
+  query and ordinary memory that reads as uncached, buffers that read zero
+  with both policies, three stale lines, a fill that cannot get memory, a
+  cleared target, a line of zeros, four wrong bytes and an untouched target.
+- `graphics-v3d-session` runs the session clear, write-while-busy and
+  many-buffers tests against the module on the register model. A stand-in
+  for the GPU fills a target only when its list buffer, read through the
+  page table, holds the lists the program builds for it. It covers passes
+  on V3D 4.2 and 7.1, a driver without feature bit 9, a target the GPU left
+  alone, a program so slow that the first jobs ended before the second
+  list was written (FAIL at busy), the first colour in the second target,
+  65 mapped buffers, and a session limit of 64 buffers (FAIL at limits). It
+  checks that only the list buffers got device uses, never a target.
+- `graphics-v3d-triangle` also runs the triangle test as the session
+  triangle test, and checks that only the four buffers the lists and tile
+  ranges name got device uses.
+- `graphics-v3d-test-verdict` checks the program's last line for all 2048
   combinations of passed and failed tests.
 
 The README of `testing/graphics` lists what each test checks.
@@ -447,7 +861,9 @@ buffers, ran a render list on the real GPU and wrote the clear colour into
 every pixel of the target, and that the program saw those bytes after the
 job ended. That covers power and reset through deviced, the MMU page table
 and its flush, the start of the render executor, the end of the job reaching
-the driver, and the cache work around the job on both sides.
+the driver, and the device uses around the job on both sides. With the
+driver's uncached buffers those uses do no cache work. The cache tests check
+that the buffers are uncached and that no stale line comes back.
 
 A pass of the triangle test adds the binning executor with the tile
 allocation and the tile state, the render list reading the tile lists the
@@ -464,6 +880,22 @@ table survive the reset, because the clear job after it reads the list and
 writes the target through them. A pass of `triangle-after-reset` adds that
 binning and the shaders work after a reset.
 
+A pass of the view cache test with `uncached` shows that the client views of
+the driver's buffers are uncached. Passes of the two stale data tests show
+that, in this run, no dirty cache line was written back over a new buffer or
+over the pixels the GPU wrote. They cannot prove that it never happens. That
+the handover test can see the fault at all is shown by the negative control
+(see "The negative control").
+
+A pass of the session clear test and the session triangle test shows that
+the driver offers session jobs, and that the GPU reads and writes buffers
+the job never named correctly without any cache work, which only uncached
+buffers allow. A pass of the write-while-busy test adds that the CPU may
+write a buffer of the session while session jobs that may use it are
+pending, and that the next job reads those bytes. A pass of the
+many-buffers test shows that a session job runs in a session with more
+mapped buffers than a job may name.
+
 No test covers textures, more than one tile, a reset that fails on a board,
 or a hang of the binning executor.
 
@@ -477,13 +909,20 @@ The summary names the first step that failed. Where to look first:
 | `describe-device`, `open-session`, `describe-gpu` | The module came up, but the graphics service answers otherwise than the program expects. The line before the summary gives the status the driver answered. |
 | `version` | The identity registers in the `describe-gpu` line. A GPU that reads zero there was not powered. For the triangle test, a table that does not pass its check also stops here, with the reason. |
 | `create-buffers`, `map-buffers` | The driver's lines about SHM storage, the GPU page table and the device pool. |
-| `write-list`, `write-buffers`, `read-back` | Client view errors: the token, the attachment or the CPU access session. |
+| `write-list`, `write-buffers`, `read-back` | Client view errors: the token, the attachment or, without feature bit 3, the CPU access session. |
 | `submit` | The status the driver answered. `OS_EINVALPARAMS` means a command list rule (see `modules/graphics/v3d/README.md`) was broken. |
 | `wait` | The GPU did not finish within 3 s. Look for the driver's hang check and reset lines, and its MMU fault lines. For the triangle test the binning executor is the first suspect, see below. |
 | `job` | The job ended with an error: after a reset, an MMU fault or a missed register deadline. The driver logs which. |
 | `compare`, target untouched (`0x00000000`) | The store did not happen, or the CPU did not see it: the device use did not cover the target, or the store wrote somewhere else. The clear test's corners line and the triangle test's picture show whether any pixel changed. |
 | `compare`, other values | The store happened with another layout or byte order. `(red and blue swapped)` points at the channel order. |
 | `release` | The status the driver answered for that object. The test result itself was already decided. |
+| `view-cache` | The reason names the check: a failed query, ordinary memory that reads as uncached, mixed pages or two views that differ. A PASS with `cached` on a Pi is no failure of the test, but the driver's storage is not device storage. |
+| `fill`, `evict` | `MemoryAllocate` or `MemoryFree` of the program's own memory failed. Look for an out of memory line of the kernel. |
+| `compare` of a cache test | See "The cache tests": whole lines of 0xa5 are a missing handover, whole lines of other bytes a dirty line of another process, partly wrong lines no cache line at all. |
+| `describe-gpu` of a session job test, `feature bit 9 is clear` | The driver offers list jobs only. The module logs the forms it offers at bring-up (`V3D <id>: the V3D extension offers ...`). With list jobs only, its buffers are not uncached device storage, see the view cache test. |
+| `busy` | The first jobs ended before the second list was written. The board was faster than the test expects, see "The session job tests". |
+| `limits` | The driver's session limits do not allow one buffer more than a job may name. The line gives both limits. |
+| `compare` of a session job test | A target untouched or with the other colour: the GPU read a list buffer before the CPU's bytes reached it, or ran the wrong list. Compare with the clear test, which sends the same list as a list job. |
 
 When the clear test passes and the triangle test fails, the picture tells
 which part of the triangle job to suspect:

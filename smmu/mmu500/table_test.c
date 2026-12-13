@@ -352,6 +352,73 @@ static void __ScatterGather(void)
     SMMU500ModelEnd();
 }
 
+// The descriptor the model cached for the page of address, after an access
+// through it.
+static uint64_t __CachedDescriptor(uint64_t address)
+{
+    unsigned int index;
+
+    for (index = 0; index < SMMU500_MODEL_CACHE_ENTRIES; index++) {
+        if (g_smmu500Model.Translations[index].Present && g_smmu500Model.Translations[index].Address == (address & ~4095ULL)) {
+            return g_smmu500Model.Translations[index].Descriptor;
+        }
+    }
+    assert(!"no cached translation");
+    return 0;
+}
+
+// An interrupt doorbell page next to a RAM buffer in one space, through the
+// generic mapping calls. The doorbell leaf is write-only Device-nGnRE memory
+// (memory type 1), and the RAM leaf keeps write-back memory (memory type 15).
+static void __DoorbellMapping(void)
+{
+    SMMU500Unit_t* unit;
+    struct DMAAddressSpace* space = NULL;
+    struct DMAAddressMapping* doorbell = NULL;
+    struct DMAAddressMapping* buffer = NULL;
+    DMAIOVAConfig_t addresses = { .Granularity = 4096, .Bounds = {0x1000, 0xFFFFF} };
+    SHMSG_t extent = { .Address = 0x200000, .Length = 4096 };
+    void* connection = NULL;
+    uint32_t sid = 7;
+    uint64_t physical;
+    uint64_t doorbellAddress;
+    uint64_t bufferAddress;
+    uint32_t count;
+
+    SMMU500ModelBegin(false);
+    unit = SMMU500ModelStart();
+    assert(DMAAddressSpaceCreateTranslated(unit->Base.Backend, &addresses, &space) == OS_EOK);
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMU500HardwareIDsPrepare(space->Translated.BackendSpace, &sid, 1, &connection) == OS_EOK);
+    assert(SMMU500HardwareIDsConnect(space->Translated.BackendSpace, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(DMAAddressMappingPrepareRegisterPage(space, 0x8090000, UINT64_MAX, DMAFromDevice, &doorbell) == OS_EOK);
+    assert(DMAAddressMappingInstall(doorbell) == OS_EOK);
+    assert(DMAAddressMappingPrepare(space, &extent, 1, UINT64_MAX, DMABidirectional, NULL, &buffer) == OS_EOK);
+    assert(DMAAddressMappingInstall(buffer) == OS_EOK);
+    doorbellAddress = DMAAddressMappingSegments(doorbell, &count)[0].Address;
+    assert(count == 1 && doorbellAddress == 0x1000);
+    bufferAddress = DMAAddressMappingSegments(buffer, &count)[0].Address;
+    assert(count == 1 && bufferAddress == 0x2000);
+
+    assert(SMMU500ModelAccess(sid, doorbellAddress + 0x40, true, &physical) == OS_EOK && physical == 0x8090040);
+    assert(SMMU500ModelAccess(sid, doorbellAddress + 0x40, false, &physical) == OS_EDEVFAULT);
+    assert(__CachedDescriptor(doorbellAddress) == 0x0040000008090687ULL);
+    assert(SMMU500ModelAccess(sid, bufferAddress, false, &physical) == OS_EOK && physical == extent.Address);
+    assert(__CachedDescriptor(bufferAddress) == 0x00400000002006ffULL);
+
+    assert(DMAAddressMappingRelease(&doorbell) == OS_EOK && doorbell == NULL);
+    assert(SMMU500ModelAccess(sid, doorbellAddress + 0x40, true, &physical) == OS_EDEVFAULT);
+    assert(DMAAddressMappingRelease(&buffer) == OS_EOK && buffer == NULL);
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMU500HardwareIDsDisconnect(space->Translated.BackendSpace, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    SMMU500HardwareIDsDestroy(space->Translated.BackendSpace, connection);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(DMAAddressSpaceDestroy(&space) == OS_EOK && space == NULL);
+    assert(SMMU500UnitDestroy(&unit) == OS_EOK);
+    SMMU500ModelEnd();
+}
+
 void SMMU500TableTests(void)
 {
     __Mappings(DMAToDevice);
@@ -361,6 +428,7 @@ void SMMU500TableTests(void)
     __BankCapacity();
     __AddressGeometry();
     __GenericDMA();
+    __DoorbellMapping();
     __ScatterGather();
     __DistinctLimitsAndPendingInstall();
     __PartialClear();

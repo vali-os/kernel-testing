@@ -52,6 +52,7 @@
 // a table entry is marked by bit 63 (Arm: bits [1:0] = 3) and carries the
 // depth of its table plus 1 in bits [62:59] (Arm has no such field). A leaf
 // is marked by bit 0, reads by bit 1 (Arm: 6) and writes by bit 2 (Arm: 7).
+// A device register page is marked by bit 3 (Arm: part of the memory type).
 // The address is held in bits [51:12] (Arm: [47:12]).
 #define __TEST_TABLE       (1ULL << 63)
 #define __TEST_DEPTH_SHIFT 59
@@ -59,6 +60,7 @@
 #define __TEST_VALID       (1ULL << 0)
 #define __TEST_READ        (1ULL << 1)
 #define __TEST_WRITE       (1ULL << 2)
+#define __TEST_DEVICE      (1ULL << 3)
 #define __TEST_ADDRESS     0x000FFFFFFFFFF000ULL
 
 // The Arm page descriptor bits every leaf carries (page type 3, normal
@@ -67,6 +69,10 @@
 #define __ARM_LEAF  0x004000000000063FULL
 #define __ARM_READ  0x40ULL
 #define __ARM_WRITE 0x80ULL
+
+// The Arm bits of a device register leaf: the same as __ARM_LEAF, but with
+// Device-nGnRE memory (0x4) in place of write-back memory.
+#define __ARM_DEVICE_LEAF 0x0040000000000607ULL
 
 struct __Mapping {
     paddr_t Physical;
@@ -114,6 +120,7 @@ static unsigned int g_isTableLevels[DMA_IOMMU_PAGE_TABLE_MAX_LEVELS];
 static unsigned int g_encodeLeafCalls;
 static unsigned int g_getAddressCalls;
 static enum DMADirection g_lastLeafDirection;
+static enum DMAIOMMUPageKind g_lastLeafKind;
 
 SystemMachine_t* GetMachine(void) { return &g_machine; }
 MemorySpace_t* GetDomainMemorySpace(void) { return &g_machine.SystemSpace; }
@@ -195,15 +202,17 @@ __TestEncodeTable(uint64_t tableAddress, unsigned int level)
 }
 
 static uint64_t
-__TestEncodeLeaf(uint64_t pageAddress, enum DMADirection direction)
+__TestEncodeLeaf(uint64_t pageAddress, enum DMADirection direction, enum DMAIOMMUPageKind kind)
 {
     uint64_t entry = pageAddress | __TEST_VALID;
 
     assert((pageAddress & (__PAGE - 1)) == 0);
     g_encodeLeafCalls++;
     g_lastLeafDirection = direction;
+    g_lastLeafKind = kind;
     if (direction != DMAFromDevice) entry |= __TEST_READ;
     if (direction != DMAToDevice) entry |= __TEST_WRITE;
+    if (kind == DMAIOMMUPageDeviceRegister) entry |= __TEST_DEVICE;
     return entry;
 }
 
@@ -587,6 +596,9 @@ __TestValidation(void)
     config = __Config(0x2000, __PAGE, &good, 1);
     config.Direction = (enum DMADirection)99;
     __RejectMapping(&config);
+    config = __Config(0x2000, __PAGE, &good, 1);
+    config.Kind = (enum DMAIOMMUPageKind)99;
+    __RejectMapping(&config);
 
     // Extents are checked against the physical limit, not the device limit.
     extent = good;
@@ -738,7 +750,7 @@ __TestWalk(enum DMADirection direction)
             assert(g_isTableLevels[depth] == 6);
         }
         assert(g_getAddressCalls == 6 * (levels - 1));
-        assert(g_encodeLeafCalls == 3 && g_lastLeafDirection == direction);
+        assert(g_encodeLeafCalls == 3 && g_lastLeafDirection == direction && g_lastLeafKind == DMAIOMMUPageRam);
     }
 
     // Each linked page and the root are flushed whole. Each link, each leaf
@@ -748,6 +760,34 @@ __TestWalk(enum DMADirection direction)
     }
     __Release(&mapping);
     g_limitHeap = false;
+    __End();
+}
+
+// One device register page that the device only writes, such as an
+// interrupt doorbell. The builder passes the kind to the format, which marks
+// the leaf as device memory. Nothing else about the walk changes.
+static void
+__TestDeviceRegisterLeaf(void)
+{
+    SHMSG_t                    extent = { .Address = 0x8090000, .Length = __PAGE };
+    DMAIOMMUMappingConfig_t    config = __Config(0x100000, __PAGE, &extent, 1);
+    DMAIOMMUPageTableMapping_t mapping;
+    unsigned int               unlimited = UINT_MAX;
+
+    config.Direction = DMAFromDevice;
+    config.Kind = DMAIOMMUPageDeviceRegister;
+    __Begin(__FormatLimit(), __LIMIT_48);
+    __Reserve(&mapping, &config);
+    assert(__Write(&mapping, __PollBudget, &unlimited) == OS_EOK);
+    if (g_armBits) {
+        assert(__ReadLeaf(0x100000) == (0x8090000ULL | __ARM_DEVICE_LEAF | __ARM_WRITE));
+    } else {
+        assert(__ReadLeaf(0x100000) == (0x8090000ULL | __TEST_VALID | __TEST_WRITE | __TEST_DEVICE));
+        assert(g_encodeLeafCalls == 1 && g_lastLeafKind == DMAIOMMUPageDeviceRegister);
+    }
+    assert(__Clear(&mapping, __PollBudget, &unlimited) == OS_EOK);
+    assert(__ReadLeaf(0x100000) == 0);
+    __Release(&mapping);
     __End();
 }
 
@@ -1150,6 +1190,7 @@ __RunFormat(const char* name, const DMAIOMMUPageTableFormat_t* format, bool armB
     __TestWalk(DMABidirectional);
     __TestWalk(DMAToDevice);
     __TestWalk(DMAFromDevice);
+    __TestDeviceRegisterLeaf();
     __TestSharedPaths();
     __TestPoll();
     __TestCorruptTables();

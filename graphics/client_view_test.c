@@ -562,6 +562,53 @@ __IncompleteClientViewTable(void)
     assert(service == NULL);
 }
 
+/**
+ * Bit 3 comes from what the storage states. The plain SHM table states that
+ * views need CPU access calls, so its services report no bit 3. A copy that
+ * states the opposite gets the bit, and a client may require it. Without
+ * client view callbacks there is no bit 3 either. A value outside the enum
+ * is refused at creation.
+ */
+static void
+__ViewsAnyTimeBit(void)
+{
+    struct GraphicsTestBackend backend;
+    struct GraphicsStorageOps  storage = *GraphicsShmStorageOperations();
+    struct GraphicsService*    service = NULL;
+    struct GraphicsSessionRef  session;
+
+    assert(GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME == UINT64_C(8));
+    assert(GraphicsShmStorageOperations()->ClientViewAccessCalls == GraphicsClientViewAccessCallsNeeded);
+
+    storage.ClientViewAccessCalls = GraphicsClientViewAccessCallsNotNeeded;
+    GraphicsShmHostReset();
+    memset(&backend, 0, sizeof(backend));
+    backend.Storage = &storage;
+    assert(GraphicsTestCreate(&backend, 73, &service) == OS_EOK);
+    assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS |
+        GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME));
+    assert(GraphicsSessionOpen(service, &(struct GraphicsCaller) { 43, 430 }, 1, 1,
+        GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME, &session) == OS_EOK);
+    __Destroy(service, &backend);
+
+    // The bit describes views, so it needs them.
+    storage.ClientViews = NULL;
+    GraphicsShmHostReset();
+    memset(&backend, 0, sizeof(backend));
+    backend.Storage = &storage;
+    assert(GraphicsTestCreate(&backend, 74, &service) == OS_EOK);
+    assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS));
+    __Destroy(service, &backend);
+
+    service = NULL;
+    storage = *GraphicsShmStorageOperations();
+    storage.ClientViewAccessCalls = (enum GraphicsClientViewAccessCalls)7;
+    memset(&backend, 0, sizeof(backend));
+    backend.Storage = &storage;
+    assert(GraphicsTestCreate(&backend, 75, &service) == OS_EINVALPARAMS);
+    assert(service == NULL);
+}
+
 int
 main(void)
 {
@@ -580,6 +627,8 @@ main(void)
     __WithoutClientViewCallbacks();
     __FeatureBits();
     __IncompleteClientViewTable();
-    puts("graphics client views: export, attach, map, retries, references, revoke and failures passed");
+    __ViewsAnyTimeBit();
+    puts("graphics client views: export, attach, map, retries, references, revoke, failures and feature bit 3 "
+         "passed");
     return 0;
 }

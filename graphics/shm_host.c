@@ -214,14 +214,37 @@ __FindAccess(
     return OS_ENOENT;
 }
 
+void
+GraphicsShmHostCreate(
+    _In_    size_t                       size,
+    _In_    enum GraphicsShmHostCpuCache cpuCache,
+    _In_    const void*                  creator,
+    _Out_   SHMHandle_t*                 result)
+{
+    struct GraphicsShmHostStorage*    storage;
+    struct GraphicsShmHostAttachment* attachment;
+
+    storage = __NewStorage(size, SHM_COMMIT | SHM_CLEAN);
+    storage->CpuCache = cpuCache;
+    storage->Creator = creator;
+    attachment = GraphicsShmHostNewAttachment(GraphicsShmHostAttachmentCreator, storage);
+    attachment->Length = size;
+    attachment->Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
+    attachment->Mapping = GraphicsShmHostMapStorage(storage, 0, size, true);
+    attachment->MappedLength = size;
+    *result = (SHMHandle_t) {
+        .ID = attachment->ID, .Capacity = size,
+        .Buffer = attachment->Mapping, .Length = size
+    };
+    g_graphicsShmHost.LiveBuffers++;
+}
+
 static oserr_t
 __Create(
     _In_    const SHM_t* parameters,
     _Out_   SHMHandle_t* result)
 {
-    struct GraphicsShmHostStorage*    storage;
-    struct GraphicsShmHostAttachment* attachment;
-    size_t                            pageSize = MemoryPageSize();
+    size_t pageSize = MemoryPageSize();
 
     g_graphicsShmHost.CreateCalls++;
     // The adapter must create storage that only a token can share: not private
@@ -233,18 +256,29 @@ __Create(
     if (g_graphicsShmHost.FailCreate) {
         return OS_EOOM;
     }
-    storage = __NewStorage(parameters->Size, parameters->Flags);
-    attachment = GraphicsShmHostNewAttachment(GraphicsShmHostAttachmentCreator, storage);
-    attachment->Length = parameters->Size;
-    attachment->Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
-    attachment->Mapping = GraphicsShmHostMapStorage(storage, 0, parameters->Size, true);
-    attachment->MappedLength = parameters->Size;
-    *result = (SHMHandle_t) {
-        .ID = attachment->ID, .Capacity = parameters->Size,
-        .Buffer = attachment->Mapping, .Length = parameters->Size
-    };
-    g_graphicsShmHost.LiveBuffers++;
+    GraphicsShmHostCreate(parameters->Size, GraphicsShmHostCpuCacheCached, NULL, result);
     return OS_EOK;
+}
+
+struct GraphicsShmHostStorage*
+GraphicsShmHostStorageAt(
+    _In_    const void* address)
+{
+    const uint8_t* byte = address;
+    uint32_t       i;
+
+    for (i = 0; i < SHM_HOST_CAPACITY; i++) {
+        const struct GraphicsShmHostAttachment* attachment = &g_attachments[i];
+        const uint8_t*                          start = attachment->Mapping;
+
+        if (attachment->Kind == GraphicsShmHostAttachmentFree || start == NULL) {
+            continue;
+        }
+        if (byte >= start && byte < start + attachment->MappedLength) {
+            return attachment->Storage;
+        }
+    }
+    return NULL;
 }
 
 /** True when this attachment still has an open access session. */
@@ -281,6 +315,9 @@ __Release(
     handle->Buffer = NULL;
     handle->Length = 0;
     if (attachment->Kind == GraphicsShmHostAttachmentCreator) {
+        if (attachment->Storage->DeviceMappings != 0) {
+            g_graphicsShmHost.ReleasesWhileMapped++;
+        }
         // Model an unmap succeeding before detach fails. Only a retry with the
         // same payload is valid after this. Its mapping is gone.
         attachment->Unmapped = true;
@@ -580,6 +617,7 @@ GraphicsShmHostReset(void)
     assert(g_graphicsShmHost.LiveExports == 0 && g_graphicsShmHost.LiveTokenAttachments == 0);
     assert(g_graphicsShmHost.LiveSessions == 0 && g_graphicsShmHost.ActiveSessions == 0);
     assert(g_graphicsShmHost.CurrentGroup == GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    assert(g_graphicsShmHost.ReleasesWhileMapped == 0 && g_graphicsShmHost.LiveMemory == 0);
     memset(&g_graphicsShmHost, 0, sizeof(g_graphicsShmHost));
     g_graphicsShmHost.CurrentGroup = GRAPHICS_SHM_HOST_SERVICE_GROUP;
 }

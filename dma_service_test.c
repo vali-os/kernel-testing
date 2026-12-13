@@ -110,7 +110,10 @@ static oserr_t __TestRegisterTranslated(uuid_t manager, const OSDmaTranslatedAtt
 #define DMA_SERVICE_SOURCE "../services/deviced/core/dma.c"
 #endif
 #include DMA_SERVICE_SOURCE
-#include "../services/deviced/core/dma-device.c"
+#ifndef DMA_SERVICE_DEVICE_SOURCE
+#define DMA_SERVICE_DEVICE_SOURCE "../services/deviced/core/dma-device.c"
+#endif
+#include DMA_SERVICE_DEVICE_SOURCE
 #ifndef DMA_SERVICE_RECOVERY_SOURCE
 #define DMA_SERVICE_RECOVERY_SOURCE "../services/deviced/core/dma-recovery.c"
 #endif
@@ -172,6 +175,8 @@ struct usched_mtx g_dmDevicesLock;
 static DmDevice_t g_testDevices[TEST_DEVICE_COUNT];
 static Device_t g_testDescriptions[TEST_DEVICE_COUNT];
 static DmDmaDescription_t g_testRoutes[TEST_DEVICE_COUNT];
+// What __Describe answers per device. OS_EOK gives the route in g_testRoutes.
+static oserr_t g_describeStatus[TEST_DEVICE_COUNT];
 static unsigned int g_prepares;
 static unsigned int g_releases;
 static bool g_subscription;
@@ -271,6 +276,9 @@ static oserr_t __Describe(void* context, DmDmaDescription_t* description)
     unsigned int index = (unsigned int)(uintptr_t)context;
     assert(g_dmDevicesLock.references == 0 && g_testDevices[index].ActiveRequests == 1);
     g_describes++;
+    if (g_describeStatus[index] != OS_EOK) {
+        return g_describeStatus[index];
+    }
     *description = g_testRoutes[index];
     return OS_EOK;
 }
@@ -285,6 +293,28 @@ static void __Release(void* context)
 static const DmDeviceBusOperations_t g_testOperations = {
     .DescribeDma = __Describe, .PrepareDma = __Prepare, .ReleaseDma = __Release
 };
+
+// A device without a DMA route (OS_ENOTSUPPORTED from DescribeDma, as the
+// ACPI bus answers for every device that is not direct) is no failure and
+// logs no warning. The ACPI bus logs it once per device at trace level. Any
+// other answer is a failure and is still logged as a warning.
+static void __TestNoDmaRoute(void)
+{
+    DmDmaDescription_t description;
+    unsigned int       warnings = g_warnings;
+    enum DmDeviceState state = g_testDevices[2].State;
+
+    g_testDevices[2].State = DmDeviceNoDriver;
+    g_describeStatus[2] = OS_ENOTSUPPORTED;
+    assert(DmDeviceDescribeDma(2, &description) == OS_ENOTSUPPORTED);
+    assert(g_warnings == warnings);
+
+    g_describeStatus[2] = OS_EUNKNOWN;
+    assert(DmDeviceDescribeDma(2, &description) == OS_EUNKNOWN);
+    assert(g_warnings == warnings + 1 && strstr(g_lastWarning, "DescribeDma device 2 failed") != NULL);
+    g_describeStatus[2] = OS_EOK;
+    g_testDevices[2].State = state;
+}
 
 static void __TestStartupFailures(void)
 {
@@ -835,6 +865,18 @@ static void __TestGatherDomainWindows(void)
     parameters.WindowCount = 1;
     assert(DmDmaGatherDomainWindows(&routes[1], 1, &parameters) == OS_EINVALPARAMS);
     assert(g_errors == errors + 3);
+
+    // A saved route is checked before the kernel is called. Only a translated
+    // route carries root windows, and no more than DM_DMA_MAX_ROOT_WINDOWS.
+    routes[0].RootWindowCount = 2;
+    assert(__DmaDescriptionIsValid(&routes[0]));
+    routes[0].RootWindowCount = DM_DMA_MAX_ROOT_WINDOWS + 1;
+    assert(!__DmaDescriptionIsValid(&routes[0]));
+    routes[0] = (DmDmaDescription_t) { .HostId = 1, .CachePolicy = DmDmaCacheCoherent,
+        .Map = { .Count = 1, .Ranges = {{ .Length = 0x1000 }} } };
+    assert(__DmaDescriptionIsValid(&routes[0]));
+    routes[0].RootWindowCount = 1;
+    assert(!__DmaDescriptionIsValid(&routes[0]));
 }
 
 // A translated route answers DMA_CONTEXT_TRANSLATED with its binding. A
@@ -1083,6 +1125,7 @@ int main(void)
     usched_mtx_init(&g_dmDevicesLock, USCHED_MUTEX_PLAIN);
     __TestStartupFailures();
     __TestRegistration();
+    __TestNoDmaRoute();
     __TestTranslatedRegistration();
     __TestTranslatedRefusals();
     __TestTranslatedDescriptionChanges();

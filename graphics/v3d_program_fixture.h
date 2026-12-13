@@ -20,17 +20,22 @@
  * - every client view the program asked for,
  * - every device use of a program buffer that the hardware library began
  *   or ended, with the state of both executors at that moment,
+ * - every CPU access call the program made on its client views,
  * - the SHM and DMA model counters before the run, so a test can check that
  *   nothing is left afterwards.
- * It can also make describe_gpu answer V3D 5.0, fail one create_buffer,
- * answer one create_mapping with another GPU address, refuse one release
- * with a chosen status, and move the clock inside each submit_cl call.
+ * It can also make describe_gpu answer V3D 5.0 or clear feature bit 9, make
+ * get_device clear feature bit 3 (client views without access calls), make
+ * get_resource_limits answer fewer buffers, fail one create_buffer, answer
+ * one create_mapping with another GPU address, refuse one release with a
+ * chosen status, move the clock inside each submit_cl call, and run worker
+ * steps before each export_buffer_view, as a slow program would.
  * Every run checks that no line logged during it is longer than Vali's
  * system log takes (OSKERNELLOG_MESSAGE_MAX bytes).
  *
- * The recording happens in wrappers of the generated Gracht functions and of
- * DMABeginUse and DMAEndUse (--wrap at link time, see CMakeLists.txt), which
- * find the fixture through g_v3dProgram. The register model runs command
+ * The recording happens in wrappers of the generated Gracht functions, of
+ * DMABeginUse and DMAEndUse, and of the four CPU access calls of libos
+ * (--wrap at link time, see CMakeLists.txt), which find the fixture through
+ * g_v3dProgram. The register model runs command
  * lists without rendering, so the test plays the GPU's part in the hook that
  * runs after every worker step.
  */
@@ -40,8 +45,9 @@
 // Jobs one run sends at most: the clear job and the 16 the measurement times.
 #define V3D_PROGRAM_MAX_JOBS 17U
 
-// Records the fixture keeps.
-#define V3D_PROGRAM_MAX_RELEASES 48U
+// Records the fixture keeps. A run releases each object it holds once, and
+// the job time measurement releases its completions as it goes.
+#define V3D_PROGRAM_MAX_RELEASES (V3D_TEST_MAX_HELD + V3D_TEST_MAX_TIMED_JOBS)
 #define V3D_PROGRAM_MAX_ACCESSES 16U
 #define V3D_PROGRAM_MAX_VIEWS    20U
 #define V3D_PROGRAM_MAX_USES     96U
@@ -74,10 +80,17 @@ struct V3dProgramRelease {
     oserr_t                 Status;
 };
 
-/** One client view the program asked for: the buffer and the access. */
+/**
+ * One client view the program asked for.
+ * Buffer, Access: The buffer and the access.
+ * RenderStarts, RenderState: Starts of the render executor, and its state,
+ *          when the request was sent.
+ */
 struct V3dProgramView {
     struct ctt_graphicsobjectref Buffer;
     enum ctt_graphicsviewaccess  Access;
+    uint32_t                     RenderStarts;
+    enum V3dModelThreadState     RenderState;
 };
 
 /** Whether a device use began or ended. */
@@ -113,10 +126,57 @@ struct V3dProgramSubmitAnswer {
     uint32_t RenderStarts;
 };
 
+/**
+ * Where the quiet window of a run stands. The window is the time in which
+ * the write-while-busy test (session.h) must log nothing: from the run's
+ * first submit_cl request until the program has read the answer to the first
+ * wait_completion whose deadline had passed when it was sent, which is the
+ * busy step.
+ * NotOpened: No submit_cl was sent yet.
+ * Open: The first submit_cl was sent. Lines are counted from here.
+ * WaitSent: The wait of the busy step was sent. Its answer is not read yet.
+ * Closed: The answer was read, and LinesInWindow holds the count.
+ */
+enum V3dProgramQuietWindow {
+    V3dProgramWindowNotOpened,
+    V3dProgramWindowOpen,
+    V3dProgramWindowWaitSent,
+    V3dProgramWindowClosed
+};
+
 /** What describe_gpu answers. */
 enum V3dProgramIdentity {
     V3dProgramIdentityOfTheModel,
     V3dProgramIdentityVersion50
+};
+
+/** Which service features describe_gpu answers. */
+enum V3dProgramFeatures {
+    // The features the driver reports.
+    V3dProgramFeaturesOfTheDriver,
+    // The same with feature bit 9 clear, as a driver that offers list jobs
+    // only reports them.
+    V3dProgramFeaturesListJobsOnly
+};
+
+/** Which feature bit 3 get_device answers. */
+enum V3dProgramViewsBit {
+    // As the driver reports it. The hardware library's device storage sets it.
+    V3dProgramViewsBitOfTheDriver,
+    // Clear, as a driver whose views need CPU access calls reports it.
+    V3dProgramViewsBitClear
+};
+
+/**
+ * The CPU access calls the program made on its client views
+ * (SHMAccessOpen, SHMAccessBeginCpu, SHMAccessEndCpu, SHMAccessClose). Calls
+ * the service makes on its own storage are not counted.
+ */
+struct V3dProgramAccessCalls {
+    uint32_t Opens;
+    uint32_t Begins;
+    uint32_t Ends;
+    uint32_t Closes;
 };
 
 /**
@@ -139,6 +199,12 @@ struct V3dProgramHooks {
  * Transport: What the program is given.
  * Hooks: What the test plugged in.
  * Identity: What describe_gpu answers.
+ * Features: Which features describe_gpu answers.
+ * ViewsBit: Which feature bit 3 get_device answers.
+ * MaxBuffersAnswer: When not zero, get_resource_limits answers this many
+ *          buffers for each session. The driver keeps its own limit.
+ * StepsBeforeExport: Worker steps that run before each export_buffer_view
+ *          request is sent, as if the program took that long to get there.
  * Before: The model counters before the run.
  * Releases, ReleaseCount: The releases the driver answered, in order.
  * RefusedRelease, RefusedStatus: The first release of this kind is
@@ -155,6 +221,11 @@ struct V3dProgramHooks {
  *          after the program sent the request and before the driver sees
  *          it. A job time that starts before the call includes the step.
  * LongestLine: The longest line logged during the last run, in bytes.
+ * ProgramLines: Lines the program logged since V3dProgramStart. A program
+ *          line starts with "v3d-", which no line of the driver does.
+ * Window, LinesAtWindowOpen, LinesInWindow: The quiet window (see enum
+ *          V3dProgramQuietWindow), ProgramLines when it opened, and the
+ *          program lines logged inside it once it has closed.
  * Submits, Commands, Accesses: submit_cl requests the program sent, and a
  *          copy of the last one. Commands.Accesses points into Accesses.
  *          Its dependency lists are not kept.
@@ -166,6 +237,7 @@ struct V3dProgramHooks {
  *          program read the answer that a job ended, in order.
  * Views, ViewCount: The client views the program asked for, in order.
  * Uses, UseCount: The device uses of program buffers, in order.
+ * AccessCalls: The CPU access calls the program made on its views.
  */
 struct V3dProgramFixture {
     struct V3dModuleFixture           Module;
@@ -173,6 +245,10 @@ struct V3dProgramFixture {
     struct V3dTestTransport           Transport;
     struct V3dProgramHooks            Hooks;
     enum V3dProgramIdentity           Identity;
+    enum V3dProgramFeatures           Features;
+    enum V3dProgramViewsBit           ViewsBit;
+    uint32_t                          MaxBuffersAnswer;
+    uint32_t                          StepsBeforeExport;
     struct V3dProgramCounts           Before;
     struct V3dProgramRelease          Releases[V3D_PROGRAM_MAX_RELEASES];
     uint32_t                          ReleaseCount;
@@ -185,6 +261,10 @@ struct V3dProgramFixture {
     uint32_t                          MappingReplies;
     uint64_t                          SubmitClockStepNs;
     uint32_t                          LongestLine;
+    uint32_t                          ProgramLines;
+    enum V3dProgramQuietWindow        Window;
+    uint32_t                          LinesAtWindowOpen;
+    uint32_t                          LinesInWindow;
     uint32_t                          Submits;
     struct ctt_graphicsv3dcommandlist Commands;
     struct ctt_graphicsv3daccess      Accesses[V3D_PROGRAM_MAX_ACCESSES];
@@ -197,6 +277,7 @@ struct V3dProgramFixture {
     uint32_t                          ViewCount;
     struct V3dProgramUse              Uses[V3D_PROGRAM_MAX_USES];
     uint32_t                          UseCount;
+    struct V3dProgramAccessCalls      AccessCalls;
 };
 
 // The one fixture, which the wrappers record into.

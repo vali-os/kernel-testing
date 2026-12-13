@@ -398,8 +398,10 @@ sys_device_dma_bind_invocation(
 
 void
 sys_device_shutdown_invocation(
-    _In_ struct gracht_message* message)
+    _In_ struct gracht_message* message,
+    _In_ const unsigned int     kind)
 {
     (void)message;
+    (void)kind;
     __Unexpected("shutdown");
 }

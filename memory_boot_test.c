@@ -199,6 +199,70 @@ __TestIdentityReservation(void)
     assert(__InitializeIdentityMemory(&context, &boot, &configuration) == OS_EOOM);
 }
 
+// Available RAM below FirstAllocatableAddress (page 0 on x86) is neither used
+// for boot memory nor given to the page allocator. An entry that lies wholly
+// below it is skipped, and one that starts below it is used from it on.
+static void
+__TestFirstAllocatableAddress(void)
+{
+    struct VBootMemoryEntry entries[] = {
+        { VBootMemoryType_Available, 0, 0, PAGE, 0 },
+        { VBootMemoryType_Available, 0, 0, 0x9F000, 0 },
+        { VBootMemoryType_Available, 0x100000, 0, 0x100000, 0 }
+    };
+    struct VBoot boot = { 0 };
+    struct MemoryBootContext context = { 0 };
+    PlatformMemoryConfiguration_t configuration = { 0 };
+    SystemMemoryAllocator_t* allocator = &g_machine.PhysicalMemory.Allocator;
+    uintptr_t pages[512];
+    size_t freePages;
+    void* storage;
+    int count;
+
+    memset(&g_machine, 0, sizeof(g_machine));
+    g_machine.MemoryGranularity = PAGE;
+    boot.Memory.NumberOfEntries = 3;
+    boot.Memory.Entries = (uint64_t)(uintptr_t)entries;
+    configuration.PageSize = PAGE;
+    configuration.MemoryMaskCount = 1;
+    configuration.MemoryMasks[0] = UINTPTR_MAX;
+    configuration.FirstAllocatableAddress = PAGE;
+    context.FirstAllocatableAddress = PAGE;
+    g_poolStatus = OS_ENOENT;
+    __FindDevicePool(&context);
+
+    // Boot memory starts at page 1 of the low entry, not at page 0.
+    assert(__SizeAllocatorStorage(&context, &boot, &configuration) == OS_EOK);
+    g_globalMetadataSize = 1;
+    assert(__InitializeIdentityMemory(&context, &boot, &configuration) == OS_EOK);
+    assert(context.BootMemoryStart == PAGE);
+
+    // The page stack gets every page but page 0 and the boot memory used.
+    storage = calloc(1, context.AllocatorStorageSize[0]);
+    assert(storage != NULL);
+    context.BootMemoryEnabled = 1;
+    context.BootMemoryAddress = (uintptr_t)storage;
+    assert(__InitializePhysicalMemory(&context, allocator, &configuration) == OS_EOK);
+    context.BootMemoryStart = PAGE;
+    context.BootMemoryAddress = 3 * PAGE;
+    assert(__FillPhysicalMemory(&context, &boot, allocator, PAGE) == OS_EOK);
+    freePages = (0x9F000 - 3 * PAGE) / PAGE + 0x100000 / PAGE;
+    assert(MemoryStackFreeBlockCount(&allocator->Region[0].Stack) == freePages);
+    count = (int)freePages;
+    assert(count <= (int)(sizeof(pages) / sizeof(pages[0])));
+    assert(MemoryStackPop(&allocator->Region[0].Stack, &count, pages) == OS_EOK);
+    for (int i = 0; i < count; i++) {
+        assert(pages[i] >= 3 * PAGE);
+    }
+    free(storage);
+
+    // Without a first address, page 0 is used as before.
+    context.FirstAllocatableAddress = 0;
+    context.BootMemoryEnabled = 0;
+    assert(__InitializeIdentityMemory(&context, &boot, &configuration) == OS_EOK);
+    assert(context.BootMemoryStart == 0);
+}
+
 static void
 __TestContiguousBootAllocation(void)
 {
@@ -321,6 +385,7 @@ main(void)
 {
     __TestMetadataAndSeeding();
     __TestIdentityReservation();
+    __TestFirstAllocatableAddress();
     __TestContiguousBootAllocation();
     __TestAddressLimitedBootAllocation();
     puts("Memory boot: metadata, exclusions, address limits, contiguous allocation and rollback passed");

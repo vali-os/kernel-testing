@@ -25,7 +25,11 @@
 #include "test_calls.h"
 #include "test_views.h"
 
-/** How far a view is set up. Each value includes the ones before it. */
+/**
+ * How far a view is set up. Each value includes the ones before it. A view of
+ * a run that makes no access calls (V3dTestViewsAnyTime) stops at
+ * __ViewMapped.
+ */
 enum __ViewState {
     __ViewDetached,
     __ViewAttached,
@@ -37,7 +41,8 @@ enum __ViewState {
  * One client view.
  * State: How far it is set up.
  * Attachment: The program's attachment of the token.
- * Access: The program's CPU access session on the attachment.
+ * Access: The program's CPU access session on the attachment. Valid in
+ *         __ViewAccessOpen only.
  * Bytes, Length: The mapping, valid from __ViewMapped on.
  */
 struct __View {
@@ -84,8 +89,9 @@ __ViewClose(
 }
 
 /**
- * @brief Exports a view of a buffer, attaches it, maps it and opens a CPU
- * access session over all of it. Undoes what it did on failure.
+ * @brief Exports a view of a buffer, attaches it and maps it. In a run with
+ * access calls it also opens a CPU access session over all of it. Undoes what
+ * it did on failure.
  *
  * @param run The run.
  * @param step The step the view belongs to, for the result.
@@ -145,6 +151,10 @@ __ViewOpen(
         return OS_EUNKNOWN;
     }
 
+    // Feature bit 3: the view is used without access calls, so no session.
+    if (run->Views == V3dTestViewsAnyTime) {
+        return OS_EOK;
+    }
     status = SHMAccessOpen(&viewOut->Attachment, 0, viewOut->Length, &viewOut->Access);
     if (status != OS_EOK) {
         V3dTestFail(&run->Result, step, status, "opening CPU access on the view failed: %u", status);
@@ -203,6 +213,36 @@ __ViewOpenFor(
     return OS_EOK;
 }
 
+/**
+ * @brief Begins CPU access on a view, when the view has an access session.
+ * A view of a run without access calls has none, and nothing happens.
+ * @return OS_EOK, or the error of SHMAccessBeginCpu.
+ */
+static oserr_t
+__ViewBeginCpu(
+    _InOut_ struct __View*    view,
+    _In_    enum SHMCpuAccess access)
+{
+    if (view->State != __ViewAccessOpen) {
+        return OS_EOK;
+    }
+    return SHMAccessBeginCpu(&view->Access, access, SHMWaitNonBlocking, NULL);
+}
+
+/**
+ * @brief Ends CPU access on a view, when the view has an access session.
+ * @return OS_EOK, or the error of SHMAccessEndCpu.
+ */
+static oserr_t
+__ViewEndCpu(
+    _InOut_ struct __View* view)
+{
+    if (view->State != __ViewAccessOpen) {
+        return OS_EOK;
+    }
+    return SHMAccessEndCpu(&view->Access);
+}
+
 oserr_t
 V3dTestWriteBuffer(
     _InOut_ struct V3dTestRun*                  run,
@@ -222,14 +262,14 @@ V3dTestWriteBuffer(
         return status;
     }
 
-    status = SHMAccessBeginCpu(&view.Access, SHMCpuAccessWrite, SHMWaitNonBlocking, NULL);
+    status = __ViewBeginCpu(&view, SHMCpuAccessWrite);
     if (status != OS_EOK) {
         V3dTestFail(&run->Result, step, status, "beginning CPU access failed: %u", status);
         (void)__ViewFinish(run, step, &view);
         return status;
     }
     worked = work(context, view.Bytes, view.Length);
-    status = SHMAccessEndCpu(&view.Access);
+    status = __ViewEndCpu(&view);
     if (worked != OS_EOK) {
         // The work recorded its failure. CPU access still ends before the
         // view closes, and a failure of that is only logged.
@@ -265,7 +305,7 @@ V3dTestReadBuffer(
         return status;
     }
 
-    status = SHMAccessBeginCpu(&view.Access, SHMCpuAccessRead, SHMWaitNonBlocking, NULL);
+    status = __ViewBeginCpu(&view, SHMCpuAccessRead);
     if (status != OS_EOK) {
         V3dTestFail(&run->Result, V3dTestStepReadBack, status, "beginning CPU access failed: %u", status);
         (void)__ViewFinish(run, V3dTestStepReadBack, &view);
@@ -273,7 +313,7 @@ V3dTestReadBuffer(
     }
     NOTICE("%s: read-back: ok", run->Result.Prefix);
     worked = work(context, view.Bytes, view.Length);
-    status = SHMAccessEndCpu(&view.Access);
+    status = __ViewEndCpu(&view);
     if (status != OS_EOK) {
         V3dTestFail(&run->Result, V3dTestStepReadBack, status, "ending CPU access failed: %u", status);
         (void)__ViewFinish(run, V3dTestStepReadBack, &view);

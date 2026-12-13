@@ -36,6 +36,8 @@
 #define __V3D_FEATURE_COMMAND_LISTS UINT64_C(1)
 // Feature bit 9 of describe_gpu: submit_cl takes session jobs.
 #define __V3D_FEATURE_SESSION_JOBS UINT64_C(0x200)
+// Feature bit 3 of get_device: client views need no CPU access calls.
+#define __FEATURE_VIEWS_ANY_TIME UINT64_C(0x8)
 
 struct V3DTestFixture g_v3dTest;
 
@@ -352,6 +354,28 @@ __wrap_ctt_graphics_export_buffer_view_response(
         reply.data1 = (uint32_t)size - 1;
     }
     return __real_ctt_graphics_export_buffer_view_response(message, status, &reply, size);
+}
+
+int
+__real_ctt_graphics_get_device_response(
+    _In_    struct gracht_message*         message,
+    _In_    oserr_t                        status,
+    _In_    struct ctt_graphicsdeviceinfo* info);
+
+int
+__wrap_ctt_graphics_get_device_response(
+    _In_    struct gracht_message*         message,
+    _In_    oserr_t                        status,
+    _In_    struct ctt_graphicsdeviceinfo* info)
+{
+    struct ctt_graphicsdeviceinfo reply = *info;
+
+    if (status == OS_EOK && g_v3dTest.ViewsBit == V3DTestViewsBitSet) {
+        reply.Features |= __FEATURE_VIEWS_ANY_TIME;
+    } else if (status == OS_EOK && g_v3dTest.ViewsBit == V3DTestViewsBitClear) {
+        reply.Features &= ~__FEATURE_VIEWS_ANY_TIME;
+    }
+    return __real_ctt_graphics_get_device_response(message, status, &reply);
 }
 
 int

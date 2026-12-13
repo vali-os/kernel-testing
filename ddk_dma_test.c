@@ -360,6 +360,13 @@ _syscall(SCTYPE function, SCTYPE arg0, SCTYPE arg1, SCTYPE arg2, SCTYPE arg3, SC
             *(uint32_t*)(uintptr_t)arg3 = g_badCount ? 3 : 2;
             g_segmentCalls++;
             break;
+        case 116:
+            assert(arg0 == 101 && arg1 == 8192 && arg3 == 0 && g_contexts == 1 && g_mappings == 0);
+            *(SHMHandle_t*)(uintptr_t)arg2 = (SHMHandle_t) {
+                .ID = 303, .Buffer = g_buffer, .Length = 8192, .Capacity = 8192
+            };
+            g_shmOwners++;
+            break;
         case 89:
             if (arg0 == 101) {
                 assert(g_contexts == 1 && arg1 == 0 && arg2 == 0 && arg3 == 0);
@@ -896,6 +903,86 @@ static void __TestContextFlags(void)
 
 #include "ddk_dma_persistent_test.inc"
 
+static int     g_wraps;
+static oserr_t g_wrapStatus = OS_EOK;
+
+// The handle registry is tested on its own. Storage only needs the wrap of
+// its new attachment, and a way to make that wrap fail.
+oserr_t
+OSHandleWrap(
+    _In_ uuid_t            id,
+    _In_ enum OSHandleType type,
+    _In_ void*             payload,
+    _In_ bool              ownership,
+    _In_ struct OSHandle*  handle)
+{
+    assert(type == OSHANDLE_SHM && ownership && payload != NULL);
+    assert(((SHMHandle_t*)payload)->ID == id);
+    if (g_wrapStatus != OS_EOK) {
+        return g_wrapStatus;
+    }
+    *handle = (OSHandle_t) { .ID = id, .Type = (uint16_t)type, .Payload = payload };
+    g_wraps++;
+    return OS_EOK;
+}
+
+static void
+__TestCreateStorage(void)
+{
+    struct DMAContext* context = NULL;
+    OSHandle_t         handle = { .ID = UUID_INVALID };
+    int                calls;
+    int                allocations;
+
+    assert(DMAOpen(7, UINT64_MAX, &context) == OS_EOK);
+
+    // Bad arguments and a context that is not open reach no system call.
+    calls = g_calls;
+    allocations = g_allocations;
+    assert(DMACreateStorage(NULL, 8192, &handle) == OS_EINVALPARAMS);
+    assert(DMACreateStorage(context, 0, &handle) == OS_EINVALPARAMS);
+    assert(DMACreateStorage(context, 8192, NULL) == OS_EINVALPARAMS);
+    context->State = DMAContextStateClosing;
+    assert(DMACreateStorage(context, 8192, &handle) == OS_EBUSY);
+    context->State = DMAContextStateOpen;
+    g_failAfter = 0;
+    assert(DMACreateStorage(context, 8192, &handle) == OS_EOOM);
+    g_failAfter = -1;
+    assert(g_calls == calls && g_allocations == allocations && handle.ID == UUID_INVALID);
+
+    // A kernel refusal is returned and frees the attachment.
+    g_failSyscall = 116;
+    g_failStatus = OS_ECANCELLED;
+    __ExpectDiagnostic(OSSYSLOGLEVEL_WARNING, "DMACreateStorage: device 7, 8192 bytes failed");
+    assert(DMACreateStorage(context, 8192, &handle) == OS_ECANCELLED);
+    assert(g_diagnostics.Matches == 1);
+    g_failSyscall = -1;
+    assert(g_allocations == allocations && g_shmOwners == 0 && handle.ID == UUID_INVALID);
+
+    // If the handle cannot be wrapped, the new storage is detached again.
+    g_wrapStatus = OS_EOOM;
+    __ExpectDiagnostic(OSSYSLOGLEVEL_ERROR, "DMACreateStorage: OSHandleWrap device 7, buffer 303 failed");
+    assert(DMACreateStorage(context, 8192, &handle) == OS_EOOM);
+    assert(g_diagnostics.Matches == 1);
+    g_wrapStatus = OS_EOK;
+    assert(g_allocations == allocations && g_shmOwners == 0 && handle.ID == UUID_INVALID);
+
+    // Success hands the attachment to the handle. Releasing an SHM handle
+    // detaches the attachment and frees it, as SHMRelease does.
+    calls = g_calls;
+    assert(DMACreateStorage(context, 8192, &handle) == OS_EOK);
+    assert(g_calls == calls + 1 && g_wraps == 1 && g_shmOwners == 1);
+    assert(handle.ID == 303 && ((SHMHandle_t*)handle.Payload)->Buffer == g_buffer);
+    assert(((SHMHandle_t*)handle.Payload)->Length == 8192);
+    assert(Syscall_SHMDetach(handle.Payload) == OS_EOK && g_shmOwners == 0);
+    __Free(handle.Payload);
+    assert(g_allocations == allocations);
+
+    assert(DMAClose(&context) == OS_EOK && context == NULL);
+    assert(g_allocations == 0);
+    puts("DMA storage: argument checks, kernel refusal and detach after a failed wrap passed");
+}
+
 int
 main(void)
 {
@@ -911,6 +998,7 @@ main(void)
         __TestFragmentedBuffer();
     }
     __TestContextFlags();
+    __TestCreateStorage();
     __TestBindingRecovery();
     __TestRawIoctlFailures();
     puts("DDK DMA: typed owners, retryable cleanup, completed prefixes and exact syscall/RPC budgets passed");

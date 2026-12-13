@@ -340,16 +340,18 @@ AttachAdapter(Fixture_t* fixture)
     CHECK_OK(NetAddressTableAdd(NetCoreGetAddresses(fixture->Core), &address, &addressRef));
 }
 
-// Adds the route 255.255.255.255/32 to the interface, as a DHCP client does.
+// Checks that the stack added the route 255.255.255.255/32 with the
+// interface, so a limited broadcast is refused by its option and not for want
+// of a route.
 static void
-AddBroadcastRoute(Fixture_t* fixture)
+CheckBroadcastRoute(Fixture_t* fixture)
 {
-    NetRoute_t route = {
-        .Destination = { .Family = NET_FAMILY_IPV4, .Bytes = { 255, 255, 255, 255 } }, .PrefixLength = 32,
-        .Interface = fixture->Interface
-    };
+    NetAddress_t     everyone = { .Family = NET_FAMILY_IPV4, .Bytes = { 255, 255, 255, 255 } };
+    NetRouteResult_t result;
 
-    CHECK_OK(NetRouteTableAdd(NetCoreGetRoutes(fixture->Core), &route));
+    CHECK_OK(NetRouteTableLookup(NetCoreGetRoutes(fixture->Core), &everyone, &result));
+    CHECK(!result.HasNextHop && result.Interface.Slot == fixture->Interface.Slot);
+    CHECK(result.Interface.Generation == fixture->Interface.Generation);
 }
 
 // Creates the stack with ARP, IPv4, ICMP, UDP and the layer with the given
@@ -1108,9 +1110,9 @@ TestConnectAndSend(void)
     CHECK_OK(Connect(fixture, &socket, 12, (uint8_t[4]) { 192, 0, 2, 1 }, 9));
     CHECK(Result(fixture, &socket, 12) == OS_ENETUNREACH);
 
-    // A connect to the limited broadcast address is refused, even with a
-    // route for it, and the socket keeps its peer.
-    AddBroadcastRoute(fixture);
+    // A connect to the limited broadcast address is refused, even though the
+    // stack has a route for it, and the socket keeps its peer.
+    CheckBroadcastRoute(fixture);
     CHECK_OK(Connect(fixture, &socket, 13, (uint8_t[4]) { 255, 255, 255, 255 }, 67));
     CHECK(Result(fixture, &socket, 13) == OS_EPERMISSIONS);
     CHECK_OK(GetAddress(fixture, &socket, NET_INET_ADDRESS_PEER, bytes, &port));
@@ -1168,10 +1170,10 @@ TestSendTo(void)
     CHECK(fixture->SentCount == 2);
     CHECK(TakeError(fixture, &socket) == OS_ENETUNREACH);
 
-    // A datagram to the limited broadcast address is refused, even with a
-    // route for it, since there is no SO_BROADCAST option yet. SO_ERROR
-    // reports it as EACCES.
-    AddBroadcastRoute(fixture);
+    // A datagram to the limited broadcast address is refused, even though the
+    // stack has a route for it, since there is no SO_BROADCAST option yet.
+    // SO_ERROR reports it as EACCES.
+    CheckBroadcastRoute(fixture);
     CHECK(ClientSend(&socket, (uint8_t[4]) { 255, 255, 255, 255 }, 67, 4, 1));
     SendReady(fixture, &socket);
     Drain(fixture);
@@ -1216,7 +1218,7 @@ TestBroadcastOption(void)
 
     LearnPeer(fixture);
     OpenSocket(fixture, &socket, 1);
-    AddBroadcastRoute(fixture);
+    CheckBroadcastRoute(fixture);
     stale = socket.Ref;
     stale.Generation++;
     CHECK_OK(NetInetSocketGetBroadcast(fixture->Modules.Inet, &socket.Ref, &broadcast));

@@ -1,6 +1,5 @@
 #include "../../services/deviced/bus/pci/interrupts.c"
-// PciAcpiQuery asks the AcpiQueryPci fake below, as when the kernel runs AML.
-#include "../../services/deviced/bus/pci/acpi-query.c"
+// The PCI code asks the PciAcpiQuery fake below (bus/pci/acpi-query.h).
 #include <assert.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -8,7 +7,7 @@
 static unsigned int g_queries;
 static oserr_t g_status;
 void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
-oserr_t AcpiQueryPci(const struct AcpiPciQuery* query, union AcpiPciResult* result)
+oserr_t PciAcpiQuery(const struct AcpiPciQuery* query, union AcpiPciResult* result)
 {
     assert(query->Type == AcpiPciQueryInterrupt && query->RootId == 42);
     assert(query->BridgeCount == 2 - g_queries);

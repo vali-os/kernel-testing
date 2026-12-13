@@ -122,8 +122,9 @@ def run_mutations(output, header, flags):
             return status;
         }"""),
         ("drop the mapping space reference", "kernel/memory/dma/address.c",
-         "status = DMAAddressSpaceAcquire(space);",
-         "status = DMAAddressSpaceAcquire(space); if (status == OS_EOK) { atomic_fetch_sub(&space->References, 1); }"),
+         "reference stays as it was.\n    status = DMAAddressSpaceAcquire(space);",
+         "reference stays as it was.\n    status = DMAAddressSpaceAcquire(space); "
+         "if (status == OS_EOK) { atomic_fetch_sub(&space->References, 1); }"),
         ("accept partial granules", "kernel/memory/dma/translated.c",
          "length == 0 || (physical & mask) != 0 || (length & mask) != 0 ||",
          "length == 0 || (mask & 0) != 0 ||"),
@@ -151,12 +152,14 @@ def run_mutations(output, header, flags):
          "status = __Submit(sim, &mapping->Removal);",
          "deadline = sim->Now + timeoutNs; status = __Submit(sim, &mapping->Removal);"),
         ("publish output on failed preparation", "kernel/memory/dma/address.c",
-         """        DMAAddressSpaceRelease(&space);
+         """        }
+        DMAAddressSpaceRelease(&space);
         return status;
     }
 
     *mappingOut = mapping;""",
-         """        *mappingOut = (struct DMAAddressMapping*)space;
+         """        }
+        *mappingOut = (struct DMAAddressMapping*)space;
         DMAAddressSpaceRelease(&space);
         return status;
     }

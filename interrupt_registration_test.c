@@ -19,7 +19,11 @@
 #endif
 #include INTERRUPTS_SOURCE
 #include "../librt/libds/sparse_array.c"
-#include "../kernel/interrupts/chain.c"
+// interrupt_table_test.py also swaps in mutated copies of chain.c.
+#ifndef CHAIN_SOURCE
+#define CHAIN_SOURCE "../kernel/interrupts/chain.c"
+#endif
+#include CHAIN_SOURCE
 // interrupt_table_test.py also swaps in mutated copies of ic.c.
 #ifndef IC_SOURCE
 #define IC_SOURCE "../kernel/components/ic.c"
@@ -89,6 +93,7 @@ static enum OSSysLogLevel g_expectedDiagnosticLevel;
 static unsigned int g_matchingDiagnostics;
 static unsigned int g_problemDiagnostics;
 static unsigned int g_traceDiagnostics;
+static unsigned int g_allDiagnostics;
 
 static SystemMachine_t g_testMachine;
 
@@ -114,6 +119,7 @@ LogAppendMessage(
     if (!g_captureDiagnostics) {
         return;
     }
+    g_allDiagnostics++;
     if (level == OSSYSLOGLEVEL_WARNING || level == OSSYSLOGLEVEL_ERROR) {
         g_problemDiagnostics++;
     }
@@ -149,6 +155,7 @@ __CaptureDiagnostics(
     g_matchingDiagnostics = 0;
     g_problemDiagnostics = 0;
     g_traceDiagnostics = 0;
+    g_allDiagnostics = 0;
     g_captureDiagnostics = 1;
 }
 
@@ -265,9 +272,23 @@ ThreadCurrentHandle(void)
     return 1;
 }
 
+// Set by a test to model another thread that finishes a group or callback
+// update (Updating) while the cleanup after a process waits for it.
+static void (*g_yieldAction)(void);
+static unsigned int g_updateYields;
+
 void
 ArchThreadYield(void)
 {
+    void (*action)(void) = g_yieldAction;
+
+    if (action != NULL) {
+        g_yieldAction = NULL;
+        g_updateYields++;
+        action();
+        return;
+    }
+
     // Model another CPU finishing the reader that disable must wait for.
     CHECK(g_holdReader);
     CHECK(g_liveMappings > 0);
@@ -291,7 +312,6 @@ CpuCoreState(
 }
 
 static uuid_t       g_currentSpace = 2;
-static uuid_t       g_deadSpace;
 static uuid_t       g_processPrincipal;
 static DeviceIo_t   g_completionIo;
 static unsigned int g_completionAcks;
@@ -352,11 +372,10 @@ LookupGlobalHandle(
     _In_ uuid_t       globalHandleID,
     _In_ HandleType_t type)
 {
-    if (type == HandleTypeUserEvent) {
-        return __LookupTestEventHandle(globalHandleID);
-    }
-    CHECK(type == HandleTypeMSContext);
-    return globalHandleID == g_deadSpace ? NULL : (void*)(uintptr_t)1;
+    // Only events are looked up. Nothing in the interrupt layer asks whether
+    // a process is still alive.
+    CHECK(type == HandleTypeUserEvent);
+    return __LookupTestEventHandle(globalHandleID);
 }
 
 MemorySpace_t*
@@ -500,11 +519,13 @@ InterruptResolve(
 // Model of the InterruptValidateFixedLine architecture hook. The production
 // versions live in kernel/arch, and need that architecture's headers, so the
 // test copies their rules. GIC: classic SPIs 32..1019 and extended SPIs
-// 4096..5119 (AArch64). Refused: the x86 rule, which refuses every line with
-// OS_ENOTSUPPORTED.
+// 4096..5119 (AArch64). X86: every line with a physical vector, 0 to 95
+// (kernel/arch/x86/interrupts/api.c). Refused: an architecture without fixed
+// device lines, which refuses every line with OS_ENOTSUPPORTED.
 enum __TestFixedLineRule {
     TestFixedLineRefused,
-    TestFixedLineGic
+    TestFixedLineGic,
+    TestFixedLineX86
 };
 static enum __TestFixedLineRule g_fixedLineRule = TestFixedLineRefused;
 
@@ -515,7 +536,49 @@ InterruptValidateFixedLine(
     if (g_fixedLineRule == TestFixedLineGic) {
         return (line >= 32 && line < 1020) || (line >= 4096 && line < 5120) ? OS_EOK : OS_EINVALPARAMS;
     }
+    if (g_fixedLineRule == TestFixedLineX86) {
+        return line >= 0 && line < 0x60 ? OS_EOK : OS_EINVALPARAMS;
+    }
     return OS_ENOTSUPPORTED;
+}
+
+// Model of the ArchInterruptResolveGsiv architecture hook, for the rule in
+// force. The production versions live in kernel/arch and are tested on their
+// own by interrupt_gsiv_test.py. GIC: the line is the GSIV, an SPI with a
+// table slot (the test's GIC has g_extendedSlots extended SPIs), and active
+// low is refused. X86 and Refused: an ISA IRQ with an override moves to the
+// override's GSI with its flags. The test has one override, IRQ 0 to GSI 2,
+// edge and active high.
+static unsigned int g_extendedSlots = 1024;
+static unsigned int g_gsivHookCalls;
+
+oserr_t
+ArchInterruptResolveGsiv(
+    uint32_t      gsiv,
+    unsigned int  acpiFlags,
+    int*          lineOut,
+    unsigned int* acpiFlagsOut)
+{
+    g_gsivHookCalls++;
+    if (g_fixedLineRule == TestFixedLineGic) {
+        if (!((gsiv >= 32 && gsiv < 1020) || (gsiv >= 4096 && gsiv - 4096 < g_extendedSlots))) {
+            return OS_EINVALPARAMS;
+        }
+        if (acpiFlags & INTERRUPT_ACPICONFORM_POLARITY) {
+            return OS_ENOTSUPPORTED;
+        }
+        *lineOut = (int)gsiv;
+        *acpiFlagsOut = acpiFlags;
+        return OS_EOK;
+    }
+    if (gsiv == 0) {
+        *lineOut = 2;
+        *acpiFlagsOut = acpiFlags & ~(INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY);
+        return OS_EOK;
+    }
+    *lineOut = (int)gsiv;
+    *acpiFlagsOut = acpiFlags;
+    return OS_EOK;
 }
 
 uint32_t InterruptMessageVectorCount(void) { return g_messageVectors; }
@@ -806,8 +869,6 @@ syscall1(SCTYPE number, SCTYPE handle)
             return ScInterruptDisable(handle);
         case 23:
             return ScInterruptRelease(handle);
-        case 25:
-            return ScInterruptReap(handle);
         case 26:
             return ScInterruptBusHandlerCreate((void*)(uintptr_t)handle);
         case 28:
@@ -1960,6 +2021,10 @@ int main(void)
     __TestLateWrites();
     __TestCompletionBindings();
     __TestGroupAttachment();
+    __TestProcessExit();
+    __TestBusProcessExit();
+    __TestProcessExitWaits();
+    __TestProcessExitFailures();
     __TestNativeInterrupts();
     __TestInterruptEvents();
 #ifdef INTERRUPT_WINDOWS_HOST_TEST

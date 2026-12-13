@@ -549,6 +549,122 @@ __TestBackingCachePolicy(void)
     puts("DMA cache policy: direct and bounce backing, all directions, short copies and ownership passed");
 }
 
+// Runs SHMDeviceCreateStorage with a Submit token, as the system call does.
+static oserr_t
+__TestCreateStorage(
+    _In_  SHMDeviceContext_t* context,
+    _In_  size_t              size,
+    _Out_ SHMHandle_t*        handleOut)
+{
+    SHMRecord_t           record = { .State = SHMRecordUpdating, .Object = context };
+    SHMDeviceOperation_t* operation = NULL;
+    oserr_t               status;
+
+    status = SHMDeviceContextBeginOperation(&record, context, SHMDeviceOperationSubmit, &operation);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = SHMDeviceCreateStorage(operation, context, size, handleOut);
+    SHMDeviceOperationEnd(&operation);
+    assert(record.PendingOperation == NULL);
+    return status;
+}
+
+// Storage that a context's device shares takes the CPU cache policy from the
+// context. A non-coherent device gets uncached storage: its device mappings
+// report Cached == false, so sync and use calls do no cache maintenance, and an
+// unaligned range needs no bounce pages for cache lines. A coherent device
+// gets ordinary cached storage.
+static void
+__TestUncachedStorage(void)
+{
+    struct SHMDeviceRange    range = { 0x700000, 0x1000, 0x10000 };
+    const paddr_t            pages[] = { 0x700000, 0x702000 };
+    struct SHMDeviceContext* context;
+    struct SHMDeviceContext* coherent;
+    struct SHMDeviceContext* stopped;
+    struct SHMDeviceMapping* mapping = NULL;
+    const struct DMASegment* segments;
+    SHMHandle_t              handle = { .ID = UUID_INVALID };
+    enum DMADirection        direction;
+    uint32_t                 count;
+    int                      calls;
+
+    memcpy(g_createPages, pages, sizeof(pages));
+    context = __CreateContext(&range, 1, SHMDeviceCacheNonCoherent, UINT64_MAX);
+    coherent = __CreateContext(&range, 1, SHMDeviceCacheCoherent, UINT64_MAX);
+
+    // Without a Submit token of this context, or without a size, nothing is
+    // created.
+    calls = g_storageCalls;
+    assert(SHMDeviceCreateStorage(NULL, context, 0x2000, &handle) == OS_EINVALPARAMS);
+    assert(__TestCreateStorage(context, 0, &handle) == OS_EINVALPARAMS);
+    assert(g_storageCalls == calls && handle.ID == UUID_INVALID && g_buffer == NULL);
+
+    // A context with no known cache policy is refused. Such a context cannot
+    // be opened, so the policy is set by hand here.
+    context->CachePolicy = SHMDeviceCacheUnknown;
+    assert(__TestCreateStorage(context, 0x2000, &handle) == OS_ENOTSUPPORTED);
+    assert(g_storageCalls == calls && g_buffer == NULL);
+    context->CachePolicy = SHMDeviceCacheNonCoherent;
+
+    // A coherent device gets cached storage. Its mappings need no cache work
+    // either, because the device sees the CPU cache.
+    assert(__TestCreateStorage(coherent, 0x2000, &handle) == OS_EOK);
+    assert(g_storageCalls == calls + 1 && g_storagePolicy == SHMCpuCacheCached);
+    assert(handle.ID == 0x20 && !SHMBufferUncached(g_buffer));
+    assert(__TestMap(coherent, 0x20, 0xf00, 0x200, DMABidirectional, SHMDeviceMappingPersistent, NULL, &mapping) == OS_EOK);
+    assert(mapping->Cached == true);
+    assert(__TestBeginUse(mapping, NULL) == OS_EOK);
+    assert(__TestEndUse(mapping) == OS_EOK);
+    __ExpectCacheCalls(NULL, 0);
+    assert(__TestUnmap(&mapping) == OS_EOK);
+    assert(DestroyHandle(0x20) == OS_EOK && g_buffer == NULL);
+
+    // A non-coherent device gets uncached storage.
+    assert(__TestCreateStorage(context, 0x2000, &handle) == OS_EOK);
+    assert(g_storageCalls == calls + 2 && g_storagePolicy == SHMCpuCacheUncached);
+    assert(handle.ID == 0x20 && SHMBufferUncached(g_buffer));
+    for (direction = DMAToDevice; direction <= DMABidirectional; direction++) {
+        assert(__TestMap(context, 0x20, 0xf11, 0x1e0, direction, SHMDeviceMappingStreamingBounce, NULL, &mapping) == OS_EOK);
+        assert(mapping->Cached == false);
+        segments = __TestMappingSegments(mapping, &count);
+        assert(count == 2 && segments[0].Address == 0x1f11 && segments[1].Address == 0x3000);
+        assert(g_liveViews == 0 && g_bounceMemory == NULL);
+        assert(__TestSyncForDevice(mapping, 0, 0x1e0, NULL) == OS_EOK);
+        assert(__TestSyncForCpu(mapping, 0x10) == OS_EOK);
+        __ExpectCacheCalls(NULL, 0);
+        assert(__TestUnmap(&mapping) == OS_EOK);
+
+        assert(__TestMap(context, 0x20, 0xf00, 0x200, direction, SHMDeviceMappingPersistent, NULL, &mapping) == OS_EOK);
+        assert(mapping->Cached == false);
+        assert(__TestBeginUse(mapping, NULL) == OS_EOK);
+        assert(__TestEndUse(mapping) == OS_EOK);
+        __ExpectCacheCalls(NULL, 0);
+        assert(__TestUnmap(&mapping) == OS_EOK);
+    }
+
+    // Shared mappings accept only device pool memory (__CheckBufferKind), so
+    // uncached storage is refused there, although it would be safe.
+    assert(__TestMap(context, 0x20, 0, 64, DMABidirectional, SHMDeviceMappingShared, NULL, &mapping) == OS_ENOTSUPPORTED);
+    assert(__TestUnmap(&mapping) == OS_EOK);
+    assert(DestroyHandle(0x20) == OS_EOK && g_buffer == NULL);
+
+    // A context whose binding is being stopped gets no Submit token, so it
+    // cannot create storage.
+    stopped = __CreateContext(&range, 1, SHMDeviceCacheNonCoherent, UINT64_MAX);
+    DMABindingRevoke(stopped->Binding);
+    calls = g_storageCalls;
+    assert(__TestCreateStorage(stopped, 0x2000, &handle) == OS_ECANCELLED);
+    assert(g_storageCalls == calls && g_buffer == NULL);
+    assert(__TestConfirmStop(stopped) == OS_EOK);
+    SHMDeviceContextRelease(&stopped);
+
+    SHMDeviceContextRelease(&coherent);
+    SHMDeviceContextRelease(&context);
+    puts("DMA cache policy: storage follows the context's cache policy, uncached storage maps with no cache work passed");
+}
+
 static void
 __ExpectAllocateFailure(
     _In_ struct SHMDeviceContext*            context,
@@ -911,6 +1027,7 @@ main(void)
     __TestCacheMaintenance();
     __TestBounce();
     __TestBackingCachePolicy();
+    __TestUncachedStorage();
     __TestAllocations();
     __TestMappingFailures();
     __TestDirectMappings();

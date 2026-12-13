@@ -79,6 +79,12 @@ def main():
              "if (context->State != DMAContextStateOpen) {",
              "if (false) {"),
         )
+        # New storage whose handle cannot be wrapped must be detached again.
+        mutations += (
+            ("keep storage after a failed handle wrap", "buffer.c",
+             "cleanupStatus = Syscall_SHMDetach(storage);",
+             "cleanupStatus = OS_EOK;"),
+        )
         test_source = (ROOT / "testing/ddk_dma_test.c").read_text()
         for name, filename, old, new in mutations:
             original = (ROOT / "librt/libddk/dma" / filename).read_text()

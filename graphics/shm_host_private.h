@@ -24,14 +24,21 @@
  *             session conflicts with them as with another session: a CPU
  *             reader runs beside device readers, and every other mix waits.
  *             The model counts uses for the whole storage, not for ranges.
+ * DeviceMappings: Live DMA mappings of the storage.
+ * CpuCache: The CPU cache policy, fixed at creation.
+ * Creator: The DMA context that created device storage, or NULL for storage
+ *          that SHMCreate made. Only compared, never used.
  */
 struct GraphicsShmHostStorage {
-    int          Descriptor;
-    size_t       Capacity;
-    unsigned int Flags;
-    uint32_t     References;
-    uint32_t     DeviceReadUses;
-    uint32_t     DeviceWriteUses;
+    int                          Descriptor;
+    size_t                       Capacity;
+    unsigned int                 Flags;
+    uint32_t                     References;
+    uint32_t                     DeviceReadUses;
+    uint32_t                     DeviceWriteUses;
+    uint32_t                     DeviceMappings;
+    enum GraphicsShmHostCpuCache CpuCache;
+    const void*                  Creator;
 };
 
 enum GraphicsShmHostAttachmentKind {
@@ -61,6 +68,31 @@ struct GraphicsShmHostAttachment {
     size_t                             MappedLength;
     bool                               Unmapped;
 };
+
+/**
+ * @brief Create storage with a creator attachment that is mapped from the
+ *        start, as system call 54 (SHMCreate) does with SHM_COMMIT and
+ *        SHM_CLEAN. The host DMA model creates device storage with it too.
+ * @param size Size in bytes, whole pages.
+ * @param cpuCache The CPU cache policy of the storage.
+ * @param creator The DMA context of device storage, or NULL.
+ * @param result Receives the attachment, as the kernel fills it.
+ */
+void
+GraphicsShmHostCreate(
+    _In_    size_t                       size,
+    _In_    enum GraphicsShmHostCpuCache cpuCache,
+    _In_    const void*                  creator,
+    _Out_   SHMHandle_t*                 result);
+
+/**
+ * @brief Find the storage behind a CPU address of a live attachment mapping
+ *        of any group.
+ * @return The storage, or NULL when no attachment maps the address.
+ */
+struct GraphicsShmHostStorage*
+GraphicsShmHostStorageAt(
+    _In_    const void* address);
 
 /** @brief Hand out a new handle ID. IDs are never reused. */
 uuid_t

@@ -5,19 +5,14 @@ POSIX host.
 osl_user_test.c is linked with the real ACPICA from librt/libacpi (built once
 into an archive), the userspace OS layer (osvaliuxf.c, osvaliumem.c,
 osvaliutbl.c) and services/deviced/firmware/acpi/tables.c, against fake system
-calls. The test and the layer run with ASan and UBSan. Each scenario runs as
-its own process, as ACPICA can only be set up once.
+calls and a fake AML thread and SCI of deviced. The test and the layer run
+with ASan and UBSan. Each scenario runs as its own process, as ACPICA can
+only be set up once.
 
-Only one AML interpreter may run on a machine, and each build picks where
-it runs (cmake/AcpiInterpreter.cmake, docs/acpi-device-bus-design.md D3).
-The layer and tables.c are built here as in a build where the kernel runs
-AML. Two checks keep deviced from loading a namespace in such a build: the
-tables scenario fails if the DSDT was loaded, and this runner fails if a
-deviced source calls a function that loads the namespace or runs AML,
-unless that source stops the compile with #error in any build but one where
-deviced runs AML. testing/acpi/interpreter_choice_test.py checks the other
-ways the choice is enforced, and testing/acpi/namespace_test.py runs the
-namespace code.
+The tables scenario fails if the table step loads the DSDT, as only the
+namespace step may. testing/acpi/kernel_no_aml_test.py checks that only the
+AML thread files of deviced call ACPICA, and testing/acpi/namespace_test.py
+runs the namespace code.
 
 Set CC to the compiler. --mutation-check builds changed copies of the sources
 and fails if the test does not catch each change.
@@ -38,17 +33,6 @@ TBL = LAYER + 'osvaliutbl.c'
 TABLES = 'services/deviced/firmware/acpi/tables.c'
 TEST = 'testing/acpi/osl_user_test.c'
 SCENARIOS = ['osl', 'tables', 'no-acpi', 'refused']
-
-# Calls that load the namespace, run AML or set up what only runs with a
-# namespace. A deviced source may only make them when it is built only where
-# deviced runs AML (DEVICED_GUARD).
-FORBIDDEN = ['AcpiLoadTables', 'AcpiLoadTable', 'AcpiEnableSubsystem', 'AcpiInitializeObjects',
-             'AcpiEvaluateObject', 'AcpiEvaluateObjectTyped', 'AcpiWalkNamespace', 'AcpiGetDevices',
-             'AcpiInstallAddressSpaceHandler', 'AcpiOsInstallSystemMemoryHandler', 'AcpiInstallNotifyHandler',
-             'AcpiInstallGlobalEventHandler', 'AcpiUpdateAllGpes', 'AcpiEnable', 'AcpiInstallMethod',
-             'AcpiExecuteReg', 'AcpiEnterSleepStatePrep', 'AcpiEnterSleepState']
-
-DEVICED_GUARD = '#if !defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)\n#error '
 
 INCLUDES = ['testing/include', 'librt/libacpi/source/include', 'librt/libacpi/source/include/platform',
             'librt/libos/include', 'librt/libddk/include', 'services/deviced', 'services/deviced/include']
@@ -96,8 +80,12 @@ MUTATIONS = [
     (XF, '    g_portWindows[g_portWindowCount] = window;\n    *windowOut = &g_portWindows[g_portWindowCount++];',
      '    g_portWindows[g_portWindowCount] = window;\n    *windowOut = &g_portWindows[g_portWindowCount];',
      'windows are registered again on every access'),
-    (XF, '    *Value = 0;\n    status = __PreparePortAccess', '    status = __PreparePortAccess',
+    (XF, '    *Value = 0;\n    // The PM1 and GPE event blocks', '    // The PM1 and GPE event blocks',
      'a failed port read keeps the old value'),
+    (XF, '    status = AcpiSciPortAccess(Address, Width, Value, 0);\n    if (status != AE_NOT_FOUND) {',
+     '    status = AcpiSciPortAccess(Address, Width, Value, 0);\n    if (0) {', 'an SCI port read is registered'),
+    (XF, '    status = AcpiSciPortAccess(Address, Width, &Value, 1);\n    if (status != AE_NOT_FOUND) {',
+     '    status = AcpiSciPortAccess(Address, Width, &Value, 1);\n    if (0) {', 'an SCI port write is registered'),
     # Output.
     (XF, '            WARNING("%s", g_outputLine);', '            DEBUG("%s", g_outputLine);',
      'ACPICA errors are debug output'),
@@ -118,12 +106,18 @@ MUTATIONS = [
     (XF, '    while (semaphore->Units < Units) {',
      '    for (int once = 1; once && semaphore->Units < Units; once = 0) {',
      'a woken waiter takes units that are not there'),
-    # Later stages fail loudly.
-    (XF, '    ERROR("AcpiOsExecute: work of type %u', '    DEBUG("AcpiOsExecute: work of type %u',
-     'deferred work fails silently'),
-    (XF, '    *Value = 0;\n#if defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)\n    return AcpiPciConfig(PciId, Reg, Value, Width, 0);',
-     '#if defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)\n    return AcpiPciConfig(PciId, Reg, Value, Width, 0);',
-     'a refused PCI read keeps the old value'),
+    # The calls deviced serves.
+    (XF, '    return AcpiAmlQueueWork(Type, Function, Context);', '    return AE_OK;', 'deferred work is dropped'),
+    (XF, '    *Value = 0;\n    return AcpiPciConfig(PciId, Reg, Value, Width, 0);',
+     '    return AcpiPciConfig(PciId, Reg, Value, Width, 0);', 'a refused PCI read keeps the old value'),
+    (XF, '    return AcpiPciConfig(PciId, Reg, &Value, Width, 1);', '    return AcpiPciConfig(PciId, Reg, &Value, Width, 0);',
+     'a PCI write reads'),
+    (XF, '    AcpiSciWaitIdle();\n    AcpiAmlWaitWork();', '    AcpiAmlWaitWork();\n    AcpiSciWaitIdle();',
+     'work is waited for before the SCI handler'),
+    (XF, '    return AcpiSciInstallHandler(InterruptNumber, ServiceRoutine, Context);', '    return AE_OK;',
+     'the SCI handler is not installed'),
+    (XF, '    return AcpiSciRemoveHandler(InterruptNumber, ServiceRoutine);', '    return AE_OK;',
+     'the SCI handler is not removed'),
     # The root pointer.
     (TBL, '    return (ACPI_PHYSICAL_ADDRESS)info.Acpi.RsdpAddress;', '    return 0;',
      'the RSDP address is not passed on'),
@@ -207,34 +201,10 @@ def run_scenarios(binary, check):
     return True
 
 
-def scan_deviced(replace=None):
-    """Returns the forbidden calls found in deviced's sources that are built
-    where the kernel runs AML. Comments are skipped."""
-    replace = replace or {}
-    found = []
-    pattern = re.compile(r'\b(' + '|'.join(FORBIDDEN) + r')\s*\(')
-    for source in sorted((ROOT / 'services/deviced').rglob('*')):
-        if source.suffix not in ('.c', '.h'):
-            continue
-        relative = str(source.relative_to(ROOT))
-        text = replace.get(relative, source.read_text())
-        if DEVICED_GUARD in text or relative.endswith('firmware/acpi/acpica.h'):
-            continue
-        code = re.sub(r'//[^\n]*', ' ', re.sub(r'/\*.*?\*/', ' ', text, flags=re.S))
-        for match in pattern.finditer(code):
-            found.append(f'{relative}: {match[1]}')
-    return found
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutation-check', action='store_true')
     args = parser.parse_args()
-
-    found = scan_deviced()
-    if found:
-        raise SystemExit('deviced calls functions that load the namespace or run AML:\n' + '\n'.join(found))
-    print('deviced sources: no call that loads the namespace or runs AML: PASS', flush=True)
 
     with tempfile.TemporaryDirectory(prefix='vali-osl-user-') as temporary:
         archive = compile_acpica(temporary)
@@ -246,22 +216,11 @@ def main():
             original = (ROOT / path).read_text()
             assert original.count(old) == 1, reason
             changed = original.replace(old, new)
-            scanned = bool(scan_deviced({path: changed}))
             try:
                 binary = build_test(temporary, archive, {path: changed})
             except subprocess.CalledProcessError:
-                # tables.c poisons the namespace calls (firmware/acpi/acpica.h)
-                # in this build, so a namespace load does not compile.
-                if reason == 'the namespace is loaded':
-                    assert scanned, 'namespace load not caught by the scan'
-                    print('Rejected mutation:', reason, '(does not compile)', flush=True)
-                    continue
                 raise SystemExit('mutation does not build: ' + reason)
-            failed = not run_scenarios(binary, check=False)
-            # A loaded namespace must be caught by the scan and by the test.
-            if reason == 'the namespace is loaded':
-                assert scanned and failed, 'namespace load not caught by both checks'
-            assert scanned or failed, 'mutation not caught: ' + reason
+            assert not run_scenarios(binary, check=False), 'mutation not caught: ' + reason
             print('Rejected mutation:', reason, flush=True)
         print(f'{len(MUTATIONS)} mutations rejected')
 

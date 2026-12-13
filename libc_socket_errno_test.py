@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='vali-libc-socket-') as directory:
             'inet/socketpair.c', '    _set_errno(error);\n', '    (void)error;\n')
         # A missing row moves every later code to the errno of the next one.
         mutations['error table misses EADDRINUSE'] = (
-            '../libos/error_codes.c', '    EADDRINUSE,   // OS_EADDRINUSE\n', '')
+            '../libos/error_codes.c', '    EADDRINUSE,    // OS_EADDRINUSE\n', '')
         # The old read() and write() of a socket reported every failure as
         # OS_EUNKNOWN, which loses EAGAIN.
         mutations['read of a socket hides the transfer error'] = (

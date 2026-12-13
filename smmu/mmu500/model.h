@@ -135,4 +135,5 @@ void SMMU500ContextTests(void);
 void SMMU500TableTests(void);
 void SMMU500StreamTests(void);
 void SMMU500FaultTests(void);
+void SMMU500FirmwareStateTests(void);
 #endif

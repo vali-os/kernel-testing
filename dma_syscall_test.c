@@ -1,6 +1,9 @@
 // Exercise the production access syscalls with an instrumented SHM backend.
 // Translation and cache operations themselves are covered by shm_device_test.
-#include "../kernel/api/dma.c"
+#ifndef KERNEL_API_DMA_SOURCE
+#define KERNEL_API_DMA_SOURCE "../kernel/api/dma.c"
+#endif
+#include KERNEL_API_DMA_SOURCE
 #include "../kernel/api/shm.c"
 #include "../kernel/api/handles.c"
 #include <stdarg.h>
@@ -48,6 +51,10 @@ unsigned int __TestHandleAllocationCalls(void);
 // dma_bound_test. Here tokens only verify record-slot/async epilogue plumbing.
 struct SHMDeviceOperation { SHMRecord_t* Record; };
 static SHMDeviceOperation_t g_testOperations[16];
+// Stopped binding: no Submit token at all, or the binding stops while a call
+// runs, so the check after the work fails.
+static oserr_t g_operationStatus = OS_EOK;
+static oserr_t g_operationCheckStatus = OS_EOK;
 
 oserr_t
 SHMDeviceContextBeginOperation(SHMRecord_t* record, SHMDeviceContext_t* context,
@@ -56,6 +63,9 @@ SHMDeviceContextBeginOperation(SHMRecord_t* record, SHMDeviceContext_t* context,
     (void)context;
     (void)kind;
     CHECK(record->PendingOperation == NULL);
+    if (g_operationStatus != OS_EOK) {
+        return g_operationStatus;
+    }
     for (unsigned int i = 0; i < 16; i++) {
         if (g_testOperations[i].Record == NULL) {
             g_testOperations[i].Record = record;
@@ -79,7 +89,7 @@ oserr_t
 SHMDeviceOperationCheck(const SHMDeviceOperation_t* operation)
 {
     CHECK(operation != NULL && operation->Record != NULL);
-    return OS_EOK;
+    return g_operationCheckStatus;
 }
 
 void
@@ -347,6 +357,27 @@ oserr_t SHMDeviceAllocate(
     buffer->ID = 99; g_buffers++; return OS_EOK;
 }
 oserr_t SHMDetach(SHMHandle_t* buffer) { CHECK(buffer->ID == 99); g_buffers--; return OS_EOK; }
+
+// Storage creation is tested with the real engine in shm_device_test and
+// uncached_allocation_test. Here only the system call around it runs.
+static unsigned int g_storageCalls;
+oserr_t
+SHMDeviceCreateStorage(
+    _In_  SHMDeviceOperation_t*    operation,
+    _In_  struct SHMDeviceContext* context,
+    _In_  size_t                   size,
+    _Out_ SHMHandle_t*             buffer)
+{
+    CHECK(operation != NULL && operation->Record != NULL && operation->Record->Object == context);
+    CHECK(!g_locked);
+    g_storageCalls++;
+    if (g_engineFailure) {
+        return OS_EOOM;
+    }
+    *buffer = (SHMHandle_t) { .ID = 99, .Capacity = size, .Length = size };
+    g_buffers++;
+    return OS_EOK;
+}
 const struct DMASegment*
 SHMDeviceMappingSegments(
     _In_Opt_ SHMDeviceOperation_t* operation,
@@ -391,6 +422,68 @@ oserr_t SHMDeviceUnmap(
     if (*mapping == NULL) return OS_EOK;
     if ((*mapping)->Owned || (*mapping)->Uses != 0) return OS_EBUSY;
     SHMDeviceContextRelease(&(*mapping)->Context); free(*mapping); *mapping = NULL; g_maps--; return OS_EOK;
+}
+
+// The storage system call checks its context handle, copies the handle out,
+// and never leaves storage behind when the call fails.
+static void
+__TestCreateStorage(
+    _In_ const OSDmaBoundOpenParameters_t* parameters,
+    _In_ const struct OSDmaMapParameters*  map)
+{
+    struct OSDmaMappingResult result;
+    SHMHandle_t               handle = { .ID = 0xdead };
+    uuid_t                    context = 0;
+    unsigned int              calls;
+
+    CHECK(ScDmaOpenBound(7, parameters, &context) == OS_EOK);
+
+    CHECK(ScDmaCreateStorage(context, 8192, &handle) == OS_EOK);
+    CHECK(handle.ID == 99 && handle.Length == 8192 && g_buffers == 1);
+    CHECK(SHMDetach(&handle) == OS_EOK && g_buffers == 0);
+
+    // An unknown handle and a handle that is not a DMA context are refused
+    // before anything is created.
+    calls = g_storageCalls;
+    handle.ID = 0xdead;
+    CHECK(ScDmaCreateStorage(0xdead, 8192, &handle) != OS_EOK);
+    CHECK(ScDmaMapShm(context, 99, map, &result) == OS_EOK);
+    CHECK(ScDmaCreateStorage(result.Handle, 8192, &handle) != OS_EOK);
+    CHECK(ScResourceRelease(result.Handle) == OS_EOK);
+    CHECK(g_storageCalls == calls && handle.ID == 0xdead && g_buffers == 0);
+
+    // A binding that no longer accepts work gives no Submit token.
+    g_operationStatus = OS_ECANCELLED;
+    CHECK(ScDmaCreateStorage(context, 8192, &handle) == OS_ECANCELLED);
+    g_operationStatus = OS_EOK;
+    CHECK(g_storageCalls == calls && handle.ID == 0xdead);
+
+    // The engine's failure is logged and nothing is left to detach.
+    g_engineFailure = 1;
+    __ExpectDiagnostic(OSSYSLOGLEVEL_ERROR, "ScDmaCreateStorage: SHMDeviceCreateStorage context");
+    CHECK(ScDmaCreateStorage(context, 8192, &handle) == OS_EOOM);
+    CHECK(g_diagnostics.Matches == 1 && handle.ID == 0xdead && g_buffers == 0);
+    g_engineFailure = 0;
+
+    // The caller never learns the handle when the copy fails, so the storage
+    // is detached again.
+    g_copyFailure = 1;
+    __ExpectDiagnostic(OSSYSLOGLEVEL_ERROR, "ScDmaCreateStorage: MemorySpaceCopyToUser buffer 99");
+    CHECK(ScDmaCreateStorage(context, 8192, &handle) == OS_EINVALPARAMS);
+    CHECK(g_diagnostics.Matches == 1 && g_buffers == 0);
+    g_copyFailure = 0;
+
+    // A binding that stops while the storage is created fails the call, and
+    // the storage is detached again.
+    g_operationCheckStatus = OS_ECANCELLED;
+    CHECK(ScDmaCreateStorage(context, 8192, &handle) == OS_ECANCELLED);
+    CHECK(g_buffers == 0);
+    g_operationCheckStatus = OS_EOK;
+
+    CHECK(ScResourceRelease(context) == OS_EOK);
+    __TestHandlesDrain();
+    CHECK(g_buffers == 0 && g_maps == 0 && g_contexts == 0 && g_live == 0);
+    puts("DMA syscalls: storage creation, context checks and rollback passed");
 }
 
 #include "dma_record_test.inc"
@@ -693,6 +786,7 @@ int main(void)
     __TestCustomRecordCleanup();
     __TestCustomAccessDispatch();
     __TestFailureDiagnostics(&parameters, &map);
+    __TestCreateStorage(&parameters, &map);
     DestroyHandleGrantsTable(g_security.HandleTable);
     DestroyHandleGrantsTable(otherTable);
     __TestHandlesFinish();

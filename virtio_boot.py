@@ -174,7 +174,7 @@ SMMU_FAULT_PATHS = ('__CountNoRoute:', '__DropRecord:', '__ReportRecord:', '__Ha
 # requester and one for each device. Each line names the domain ID.
 DOMAIN_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) of manager (\d+) on IOMMU unit (\w+): '
                          r'device addresses 0x([0-9a-f]+)-0x([0-9a-f]+), limit 0x([0-9a-f]+), '
-                         r'requesters (\d+), devices (\d+)')
+                         r'requesters (\d+), devices (\d+), windows (\d+)')
 DOMAIN_REQUESTER_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) requester (\d+):([0-9a-f]{4}) '
                                    r'has hardware ID 0x([0-9a-f]+)')
 DOMAIN_DEVICE_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) serves device (\d+)')
@@ -198,10 +198,19 @@ GIC_ERROR = re.compile(r'^(ITS[ :]|(its_\w+|gicv3_\w+|gic[dr]_\w+|process_\w+|do
 # each device the ITS maps on its first message (its-device.c), and libddk's
 # line for the interrupt mode a driver selected (librt/libddk/interrupts/pci.c).
 ITS_FUNCTION_LINE = re.compile(r'GICv3 ITS PCI function: segment=(\d+) requester=([0-9a-f]{4}) its=(\d+) '
-                               r'device-id=(\d+) controller=(\d+)')
+                               r'device-id=(\d+) controller=(\d+) doorbell=(\w+)')
 ITS_DEVICE_MAPPED_LINE = re.compile(r'GICv3 ITS device mapped: id=(\d+) device-id=(\d+) ')
 PCI_IRQ_LINE = re.compile(r'PCI IRQ selected: device=(\d+) mode=(\S+) allocation=\d+ count=(\d+) '
                           r'controller=(\d+)')
+
+# The kernel's line for each ITS doorbell page that a DMA domain maps
+# (__MapDoorbell in kernel/memory/dma/domain.c). Behind a started SMMU a
+# function writes its messages to the device address of that page. The ITS of
+# QEMU virt is at 0x8080000, and its doorbell register GITS_TRANSLATER is in
+# the 4 KiB page at 0x8090000.
+DOMAIN_DOORBELL_LINE = re.compile(r'__MapDoorbell: domain (\d+) maps doorbell page 0x([0-9a-f]+) '
+                                  r'at device address 0x([0-9a-f]+)')
+QEMU_ITS_DOORBELL_PAGE = 0x8090000
 
 # PCI configuration registers and bits that the SMMU cases check.
 PCI_COMMAND_REGISTER = 0x4
@@ -235,7 +244,8 @@ def parse_domain_lines(text):
         domains[domain] = {'domain': domain, 'manager': int(match[2]), 'unit': match[3],
                            'first_address': int(match[4], 16), 'last_address': int(match[5], 16),
                            'limit': int(match[6], 16), 'requester_count': int(match[7]),
-                           'device_count': int(match[8]), 'requesters': [], 'devices': []}
+                           'device_count': int(match[8]), 'window_count': int(match[9]),
+                           'requesters': [], 'devices': []}
     for match in DOMAIN_REQUESTER_LINE.finditer(text):
         domain = domains.get(int(match[1]))
         if domain is None:
@@ -251,6 +261,11 @@ def parse_domain_lines(text):
         domain['devices'].append(int(match[2]))
     users = {}
     for domain in domains.values():
+        # deviced passes the memory windows of the PCI root in DmaDomainCreate.
+        # The root of QEMU virt has memory windows, so a domain without them
+        # could hand out device addresses that belong to PCI devices.
+        if domain['window_count'] == 0:
+            problems.append(f"domain {domain['domain']} got no PCI root memory windows")
         if len(domain['requesters']) != domain['requester_count']:
             problems.append(f"domain {domain['domain']} names {domain['requester_count']} requesters "
                             f"but has {len(domain['requesters'])} requester lines")
@@ -558,28 +573,193 @@ def check_iort_identifiers(output):
     return {'revision': table[8], 'nodes': nodes, 'problems': problems}
 
 
-def check_acpi_side(text):
-    """Checks the lines of the side that runs AML in this build
-    (cmake/AcpiInterpreter.cmake). When deviced runs it, deviced logs the
-    namespace summary and the PCI root of QEMU virt, which the kernel's
-    checkpoint runner (testing/acpi/boot_arm64.py) can't see."""
+# The devices of QEMU virt's DSDT that have a _HID, with the role the ACPI
+# device bus of deviced gives them (docs/acpi-device-bus-design.md, stage
+# B1): P published, K kernel managed, S skipped. Recorded from QEMU 11.1 with
+# the 4 CPUs of this runner. QEMU lists no PL031 and no PL061. The PCI root's
+# slots (S00_, ...) have only _ADR and are companions, so they are not here.
+QEMU_VIRT_ACPI_DEVICES = dict(
+    [('\\_SB_.C%03X' % cpu, 'S') for cpu in range(4)] +
+    [('\\_SB_.COM0', 'K'), ('\\_SB_.FWCF', 'P')] +
+    [('\\_SB_.VR%02d' % slot, 'P') for slot in range(32)] +
+    [('\\_SB_.L%03d' % link, 'S') for link in range(4)] +
+    [('\\_SB_.PCI0', 'S'), ('\\_SB_.PCI0.RES0', 'P'), ('\\_SB_.GED_', 'S'), ('\\_SB_.PWRB', 'P'),
+     ('\\_SB_.GEDD', 'P')])
+
+# With a second serial port (--second-serial), QEMU virt also lists COM1, a
+# second PL011 (ARMH0011, _UID 1, 0x9040000, SPI 8), which the bus publishes.
+# It adds one published device, one memory range and one interrupt.
+QEMU_VIRT_SECOND_SERIAL = {'\\_SB_.COM1': 'P'}
+
+# The counts of the bus summary (published, kernel, skipped) and of the
+# resource summary (devices, memory, ports, interrupts, extended SPI,
+# connections, unsupported, _CRS failed, without _CRS), without and with the
+# second serial port.
+QEMU_VIRT_BUS_COUNTS = {False: ('36', '1', '10'), True: ('37', '1', '10')}
+QEMU_VIRT_RESOURCE_COUNTS = {False: ('37', '34', '0', '33', '0', '0', '1', '0', '2'),
+                             True: ('38', '35', '0', '34', '0', '0', '1', '0', '2')}
+
+
+def check_acpi_bus(text, second_serial=False):
+    """Checks the ACPI device bus of deviced against QEMU virt's device list:
+    the role of each device with a _HID in the trace lines, the PL011 (the
+    SPCR console) kernel managed, and a summary without failures. Then the
+    resources of the PL011 and the summary of the resources (stage B2).
+    second_serial says that QEMU was given a second serial port, so COM1 is
+    listed too."""
     problems = []
-    tables = re.search(r'acpi: \d+ tables from RSDP 0x[0-9a-f]+, 0 unreadable, read by deviced, AML runs in '
-                       r'(deviced|the kernel)', text)
-    if tables is None:
-        return {'aml_side': None, 'problems': ['deviced did not list the ACPI tables']}
-    side = tables[1]
-    if side == 'deviced':
-        summary = re.search(r'acpi: AML runs in deviced: (\d+) AML tables, (\d+) devices, '
-                            r'failed _INI (\d+) _STA (\d+) other (\d+)', text)
-        if summary is None:
-            problems.append('no namespace summary line from deviced')
-        elif int(summary[2]) == 0 or summary.group(3, 4, 5) != ('0', '0', '0'):
-            problems.append('unexpected namespace summary: ' + summary[0])
-        if not re.search(r'acpi: PCI root \\_SB_\.PCI0 segment 0 buses 00-ff, \d+ windows, DMA (direct|translated) \(0\)',
-                         text):
-            problems.append('deviced did not log the PCI root of QEMU virt')
-    return {'aml_side': side, 'problems': problems}
+    expected = dict(QEMU_VIRT_ACPI_DEVICES, **(QEMU_VIRT_SECOND_SERIAL if second_serial else {}))
+    roles = dict((match[2], match[1]) for match in
+                 re.finditer(r'acpi: dev (\S) (\S+) ids=(?!-)\S+ ', text))
+    if roles != expected:
+        missing = sorted(set(expected) - set(roles))
+        extra = sorted(set(roles) - set(expected))
+        changed = sorted(path for path in set(roles) & set(expected)
+                         if roles[path] != expected[path])
+        problems.append(f'ACPI devices differ: missing {missing}, extra {extra}, other role {changed}')
+    if not re.search(r'acpi: kernel managed: COM0:ARMH0011 console\r?$', text, re.MULTILINE):
+        problems.append('the PL011 console is not kernel managed')
+    summary = re.search(r'acpi: bus: (\d+) devices, published (\d+), kernel (\d+), companions (\d+), '
+                        r'skipped (\d+), no ID (\d+), _STA hidden (\d+) below (\d+) failed (\d+), '
+                        r'refused (\d+), with _DEP (\d+)', text)
+    if summary is None:
+        problems.append('no ACPI device bus summary line')
+    elif summary.group(2, 3, 5) != QEMU_VIRT_BUS_COUNTS[second_serial] or summary.group(9, 10) != ('0', '0'):
+        problems.append('unexpected ACPI device bus summary: ' + summary[0])
+    # Stage B2: the resources of _CRS. The PL011 is kernel managed, and its
+    # resources are read all the same (serial log only). RES0 holds the ECAM
+    # window as a producer range, which is not kept. PWRB and GEDD have no
+    # _CRS.
+    if not re.search(r'acpi: res \\_SB_\.COM0 mem=0x9000000\+0x1000 io=- irq=33L conn=0 unsupported=0\r?$', text,
+                     re.MULTILINE):
+        problems.append('the resources of the PL011 are not in the serial log')
+    resources = re.search(r'acpi: resources: (\d+) devices, memory (\d+), ports (\d+), interrupts (\d+) '
+                          r'\(extended SPI (\d+)\), connections (\d+), unsupported (\d+), _CRS failed (\d+), '
+                          r'without _CRS (\d+)', text)
+    if resources is None:
+        problems.append('no ACPI resources summary line')
+    elif resources.groups() != QEMU_VIRT_RESOURCE_COUNTS[second_serial]:
+        problems.append('unexpected ACPI resources summary: ' + resources[0])
+    return problems
+
+
+def check_acpi_arm64(text, smmu_case, second_serial=False):
+    """Checks deviced's ACPI lines on QEMU virt: the table line, the namespace
+    summary, the PCI root and the devices of the ACPI device bus
+    (check_acpi_bus), which the kernel's checkpoint runner
+    (testing/acpi/boot_arm64.py) can't see.
+
+    smmu_case is the --smmu-case of the run, or None without an SMMU. It
+    decides the DMA answer the root line must show. Without an SMMU the root
+    has direct DMA. Behind a started unit it is translated. Behind the unit
+    of unsupported-unit, which the kernel leaves alone, the root gets no DMA
+    and the line shows "none" with OS_ENOTSUPPORTED (8). second_serial is
+    passed to check_acpi_bus."""
+    if smmu_case is None:
+        expected_dma = r'direct \(0\)'
+    elif smmu_case == 'unsupported-unit':
+        expected_dma = r'none \(8\)'
+    else:
+        expected_dma = r'translated \(0\)'
+    if not re.search(r'acpi: \d+ tables from RSDP 0x[0-9a-f]+, 0 unreadable', text):
+        return ['deviced did not list the ACPI tables']
+    problems = []
+    summary = re.search(r'acpi: AML runs in deviced: (\d+) AML tables, (\d+) devices, '
+                        r'failed _INI (\d+) _STA (\d+) other (\d+)', text)
+    if summary is None:
+        problems.append('no namespace summary line from deviced')
+    elif int(summary[2]) == 0 or summary.group(3, 4, 5) != ('0', '0', '0'):
+        problems.append('unexpected namespace summary: ' + summary[0])
+    if not re.search(r'acpi: PCI root \\_SB_\.PCI0 segment 0 buses 00-ff, \d+ windows, DMA ' + expected_dma,
+                     text):
+        problems.append('deviced did not log the PCI root of QEMU virt with DMA ' +
+                        expected_dma.replace('\\', ''))
+    problems += check_acpi_bus(text, second_serial)
+    return problems
+
+
+def check_namespace_failures(text, expected_ini):
+    """Checks deviced's namespace summary on AMD64 when a table that adds
+    failing methods was given (--acpitable): the number of failed _INI
+    methods must be expected_ini, the other counts 0."""
+    summary = re.search(r'acpi: AML runs in deviced: (\d+) AML tables, (\d+) devices, '
+                        r'failed _INI (\d+) _STA (\d+) other (\d+)', text)
+    if summary is None:
+        return ['no namespace summary line from deviced']
+    if summary.group(3, 4, 5) != (str(expected_ini), '0', '0'):
+        return [f'expected failed _INI {expected_ini} _STA 0 other 0: ' + summary[0]]
+    return []
+
+
+# What deviced logs about ACPI on the two AMD64 machines (stage A4 of
+# docs/acpi-device-bus-design.md). Recorded from QEMU 11.1 with OVMF and the 4
+# CPUs of this runner: the event registers of the SCI (PM1a and GPE0), the
+# PCI link devices that were set up, the counts of the bus summary
+# (published, kernel, skipped) and the devices the bus publishes (P) or
+# leaves to the kernel (K). With --acpitable the table adds devices, so the
+# device list and the counts are not compared then.
+QEMU_X86_ACPI = {
+    'q35': {'event_registers': 9, 'links': 8, 'bus': ('6', '2', '21'),
+            'devices': {'\\_SB_.DRAC': 'P', '\\_SB_.PCI0.FWCF': 'P', '\\_SB_.PCI0.SF8_.COM1': 'P',
+                        '\\_SB_.PCI0.SF8_.KBD_': 'P', '\\_SB_.PCI0.SF8_.LPT1': 'P',
+                        '\\_SB_.PCI0.SF8_.MOU_': 'P', '\\_SB_.HPET': 'K', '\\_SB_.PCI0.SF8_.RTC_': 'K'}},
+    'pc': {'event_registers': 3, 'links': 5, 'bus': ('6', '2', '10'),
+           'devices': {'\\_SB_.PCI0.FWCF': 'P', '\\_SB_.PCI0.S08_.COM1': 'P', '\\_SB_.PCI0.S08_.FDC0': 'P',
+                       '\\_SB_.PCI0.S08_.KBD_': 'P', '\\_SB_.PCI0.S08_.LPT1': 'P',
+                       '\\_SB_.PCI0.S08_.MOU_': 'P', '\\_SB_.HPET': 'K', '\\_SB_.PCI0.S08_.RTC_': 'K'}},
+}
+
+
+def check_acpi_x86(text, machine, extra_table, expected_ini):
+    """Checks what deviced logs about ACPI on QEMU q35 and pc: the tables,
+    the SCI, the PCI link devices, the namespace summary, the PCI root, and
+    the summary and devices of the ACPI device bus (QEMU_X86_ACPI).
+    extra_table says that --acpitable added a table, expected_ini is the
+    --expect-failed-ini value or None. check_namespace_failures checks the
+    namespace summary when expected_ini is given."""
+    expected = QEMU_X86_ACPI[machine]
+    problems = []
+    if not re.search(r'acpi: \d+ tables from RSDP 0x[0-9a-f]+, 0 unreadable', text):
+        return ['deviced did not list the ACPI tables']
+    if not re.search(r'acpi: SCI on IRQ 9, 2 event blocks, %d event registers' % expected['event_registers'], text):
+        problems.append(f"no SCI line with {expected['event_registers']} event registers")
+    if not re.search(r'acpi: %d PCI links set up' % expected['links'], text):
+        problems.append(f"deviced did not set up {expected['links']} PCI links")
+    if expected_ini is None:
+        problems += check_namespace_failures(text, 0)
+    if not re.search(r'acpi: PCI root \\_SB_\.PCI0 segment 0 buses 00-ff, \d+ windows, DMA direct \(0\)', text):
+        problems.append('deviced did not log the PCI root with direct DMA')
+    summary = re.search(r'acpi: bus: (\d+) devices, published (\d+), kernel (\d+), companions (\d+), '
+                        r'skipped (\d+), no ID (\d+), _STA hidden (\d+) below (\d+) failed (\d+), '
+                        r'refused (\d+), with _DEP (\d+)', text)
+    if summary is None:
+        problems.append('no ACPI device bus summary line')
+    elif summary.group(9, 10) != ('0', '0') or (not extra_table and summary.group(2, 3, 5) != expected['bus']):
+        problems.append('unexpected ACPI device bus summary: ' + summary[0])
+    if not extra_table:
+        roles = dict((match[2], match[1]) for match in re.finditer(r'acpi: dev ([PK]) (\S+) ', text))
+        if roles != expected['devices']:
+            problems.append(f"published and kernel managed ACPI devices differ: {sorted(roles.items())}")
+    return problems
+
+
+def press_power_button(qmp, serial, process):
+    """Presses the ACPI power button (QMP system_powerdown) once and waits up
+    to 30 seconds for deviced's line. deviced only logs a press, so the
+    machine must still run 5 seconds later."""
+    pattern = r'acpi: power button pressed'
+    before = len(re.findall(pattern, serial.read_text(errors='replace')))
+    pressed = time.monotonic()
+    qmp('system_powerdown')
+    logged = None
+    while time.monotonic() - pressed < 30:
+        if len(re.findall(pattern, serial.read_text(errors='replace'))) > before:
+            logged = round(time.monotonic() - pressed, 1)
+            break
+        time.sleep(0.5)
+    time.sleep(5)
+    running = process.poll() is None and qmp('query-status').get('status') == 'running'
+    return {'logged_after_seconds': logged, 'still_running': running}
 
 
 def check_guest_errors(path):
@@ -594,38 +774,78 @@ def check_guest_errors(path):
 def check_message_interrupts(iommu, text):
     """Check the interrupt mode that the PCI drivers of an ARM64 run selected.
 
-    Without an IOMMU every driver must select MSI-X, on a controller that the
-    kernel created for its function through the ITS, and the ITS must have
-    mapped the function's device, which happens on its first message. An
-    interrupt that never arrives leaves the disk without completions, which
-    the shared checks see. Behind a started SMMU no function may get an ITS
-    controller (decision D8 of docs/gic-its-lpi-design.md).
+    Every driver must select MSI-X, on a controller that the kernel created
+    for its function through the ITS, and the ITS must have mapped the
+    function's device, which happens on its first message. An interrupt that
+    never arrives leaves the disk without completions, which the shared
+    checks see. Without an IOMMU the function writes to the physical doorbell,
+    and no domain maps one. Behind a started SMMU the function writes through
+    its DMA domain, so the domain of its requester must map the ITS doorbell
+    page (stage I5 of docs/gic-its-lpi-design.md).
     """
     functions = {int(match[5]): {'segment': int(match[1]), 'requester': match[2], 'its': int(match[3]),
-                                 'device_id': int(match[4])}
+                                 'device_id': int(match[4]), 'doorbell': match[6]}
                  for match in ITS_FUNCTION_LINE.finditer(text)}
     mapped = {(int(match[1]), int(match[2])) for match in ITS_DEVICE_MAPPED_LINE.finditer(text)}
     selections = [{'device': int(match[1]), 'mode': match[2], 'count': int(match[3]),
                    'controller': int(match[4])} for match in PCI_IRQ_LINE.finditer(text)]
+    doorbells = [{'domain': int(match[1]), 'page': int(match[2], 16), 'device_address': int(match[3], 16)}
+                 for match in DOMAIN_DOORBELL_LINE.finditer(text)]
+    domains, _ = parse_domain_lines(text)
+    expected = 'translated' if iommu == 'smmuv3' else 'physical'
     problems = []
-    if iommu == 'smmuv3':
-        if functions:
-            problems.append('a PCI function behind the started SMMU got an ITS controller')
-    else:
-        if not selections:
-            problems.append('no driver selected a PCI interrupt mode')
-        for selection in selections:
-            function = functions.get(selection['controller'])
-            if selection['mode'] != 'MSI-X':
-                problems.append(f"device {selection['device']} selected {selection['mode']}, not MSI-X")
-            elif function is None:
-                problems.append(f"device {selection['device']} uses controller {selection['controller']}, "
-                                'which the ITS did not create')
-            elif (function['its'], function['device_id']) not in mapped:
-                problems.append(f"the ITS never mapped DeviceID {function['device_id']} of device "
-                                f"{selection['device']}")
+    if not selections:
+        problems.append('no driver selected a PCI interrupt mode')
+    if iommu != 'smmuv3' and doorbells:
+        problems.append('a domain mapped a doorbell without an IOMMU')
+    for selection in selections:
+        function = functions.get(selection['controller'])
+        if selection['mode'] != 'MSI-X':
+            problems.append(f"device {selection['device']} selected {selection['mode']}, not MSI-X")
+            continue
+        if function is None:
+            problems.append(f"device {selection['device']} uses controller {selection['controller']}, "
+                            'which the ITS did not create')
+            continue
+        if (function['its'], function['device_id']) not in mapped:
+            problems.append(f"the ITS never mapped DeviceID {function['device_id']} of device "
+                            f"{selection['device']}")
+        if function['doorbell'] != expected:
+            problems.append(f"device {selection['device']} writes to the {function['doorbell']} doorbell, "
+                            f'not the {expected} one')
+        if iommu == 'smmuv3':
+            problems += check_function_doorbell(selection['device'], function, domains, doorbells)
     return {'its_functions': {str(key): value for key, value in functions.items()},
-            'its_mapped': sorted(mapped), 'selections': selections, 'problems': problems}
+            'its_mapped': sorted(mapped), 'selections': selections, 'doorbells': doorbells,
+            'problems': problems}
+
+
+def check_function_doorbell(device, function, domains, doorbells):
+    """Check that the domain of a function behind the SMMU maps the ITS doorbell.
+
+    The domain is the one whose requester line names the function's segment
+    and requester ID. It must have exactly one doorbell line, for the page of
+    QEMU's ITS, at a device address inside the domain's range.
+    """
+    requester = int(function['requester'], 16)
+    owners = [domain for domain in domains
+              if any(entry['segment'] == function['segment'] and entry['requester'] == requester
+                     for entry in domain['requesters'])]
+    if len(owners) != 1:
+        return [f"device {device} ({function['segment']}:{function['requester']}) is in "
+                f'{len(owners)} domains, not one']
+    domain = owners[0]
+    lines = [line for line in doorbells if line['domain'] == domain['domain']]
+    if len(lines) != 1:
+        return [f"domain {domain['domain']} of device {device} has {len(lines)} doorbell lines, not one"]
+    problems = []
+    if lines[0]['page'] != QEMU_ITS_DOORBELL_PAGE:
+        problems.append(f"domain {domain['domain']} maps doorbell page {lines[0]['page']:#x}, "
+                        f'not {QEMU_ITS_DOORBELL_PAGE:#x}')
+    if not domain['first_address'] <= lines[0]['device_address'] <= domain['last_address']:
+        problems.append(f"domain {domain['domain']} maps its doorbell at {lines[0]['device_address']:#x}, "
+                        'outside its device addresses')
+    return problems
 
 
 def find_dma_refusal(case, text):
@@ -761,6 +981,18 @@ def main():
     parser.add_argument('--screendump', action='store_true',
                         help='Save the screen as screen.ppm when the observation ends, '
                              'to check what syslogd drew on the boot framebuffer')
+    parser.add_argument('--second-serial', type=Path,
+                        help='ARM64: give QEMU a second serial port that writes to this file. QEMU virt then '
+                             'lists a second PL011 (COM1), and the ACPI device checks expect it')
+    parser.add_argument('--power-button', action='store_true',
+                        help='AMD64: press the ACPI power button once the boot is done and '
+                             'expect deviced to log it while the machine keeps running')
+    parser.add_argument('--acpitable', type=Path,
+                        help='AMD64: add this ACPI table (QEMU -acpitable), for example the SSDT of '
+                             'testing/acpi/failing_method_ssdt.py')
+    parser.add_argument('--expect-failed-ini', type=int,
+                        help='AMD64: the number of failed _INI methods deviced must count '
+                             '(1 with the SSDT of failing_method_ssdt.py). Checked when given')
     args = parser.parse_args()
     if args.observe_seconds < 45 or args.timeout <= args.observe_seconds:
         parser.error('Observe at least 45 seconds, with a longer total timeout')
@@ -776,6 +1008,10 @@ def main():
         parser.error('--blank-ahci-disk requires AMD64')
     if args.arch == 'arm64' and args.ps2_input:
         parser.error('--ps2-input requires AMD64')
+    if args.arch != 'arm64' and args.second_serial is not None:
+        parser.error('--second-serial requires ARM64')
+    if args.arch == 'arm64' and (args.power_button or args.acpitable or args.expect_failed_ini is not None):
+        parser.error('--power-button, --acpitable and --expect-failed-ini require AMD64')
     if args.arch == 'arm64' and args.machine != 'pc':
         parser.error('--machine q35 requires AMD64')
     if args.machine == 'q35' and args.esp is not None:
@@ -813,7 +1049,7 @@ def main():
     smmu = []
     if args.iommu == 'smmuv3':
         # The SMMU is created with -device so that its stage property applies,
-        # as in testing/smmu/boot_smmuv3.py. With the machine option
+        # so the unit has the stage it was given. With the machine option
         # iommu=smmuv3, QEMU 11.1 ignores it and builds a nested unit. The
         # kernel only starts units with stage 2, so unsupported-unit gives the
         # unit stage 1 alone and nothing else changes.
@@ -826,8 +1062,14 @@ def main():
         # because it uses MSI-X.
     command = [str(executable), '-machine', machine, '-accel', 'tcg',
                '-smp', '4', '-m', str(args.memory), '-display', 'none', '-monitor', 'none',
-               '-net', 'none', '-no-reboot', '-serial', f'file:{out.as_posix()}/serial.log',
-               '-qmp', 'stdio', '-trace', f'events={out.as_posix()}/events.txt,file={out.as_posix()}/trace.log',
+               '-net', 'none', '-no-reboot', '-serial', f'file:{out.as_posix()}/serial.log']
+    if args.second_serial is not None:
+        # The second -serial becomes the second PL011 of QEMU virt. QEMU
+        # lists it only without TrustZone, which this machine has.
+        command += ['-serial', f'file:{args.second_serial.resolve().as_posix()}']
+    if args.acpitable is not None:
+        command += ['-acpitable', f'file={args.acpitable.resolve().as_posix()}']
+    command += ['-qmp', 'stdio', '-trace', f'events={out.as_posix()}/events.txt,file={out.as_posix()}/trace.log',
                '-drive', f'if=pflash,format=raw,readonly=on,file={firmware.resolve()}',
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
     if args.arch == 'arm64':
@@ -961,6 +1203,9 @@ def main():
                 time.sleep(1)
             observed = time.monotonic() - ready_at if ready_at else 0
             ps2_input = exercise_ps2_input(qmp, out / 'serial.log') if args.ps2_input and ready_at else []
+            power_button = press_power_button(qmp, out / 'serial.log', process) \
+                if args.power_button and ready_at else None
+            text = (out / 'serial.log').read_text(errors='replace')
             qmp('stop')
             if args.screendump:
                 qmp('screendump', {'filename': str((out / 'screen.ppm').resolve())})
@@ -999,7 +1244,8 @@ def main():
             if args.arch == 'arm64':
                 result['guest_errors'] = check_guest_errors(out / 'guest-errors.log')
                 result['pass'] &= not result['guest_errors']['problems']
-                result['acpi'] = check_acpi_side(text)
+                result['acpi'] = {'problems': check_acpi_arm64(text, args.smmu_case if args.iommu == 'smmuv3'
+                                                               else None, args.second_serial is not None)}
                 result['pass'] &= not result['acpi']['problems']
                 if not negative:
                     result['message_interrupts'] = check_message_interrupts(args.iommu, text)
@@ -1007,6 +1253,17 @@ def main():
             if args.iommu == 'smmuv3':
                 result['smmu'] = evaluate_smmu_case(args.smmu_case, text, trace, qmp, out, result)
                 result['pass'] &= not result['smmu']['problems']
+            if args.arch == 'amd64':
+                result['acpi'] = {'problems': check_acpi_x86(text, args.machine, args.acpitable is not None,
+                                                             args.expect_failed_ini)}
+                result['pass'] &= not result['acpi']['problems']
+            if args.expect_failed_ini is not None:
+                result['namespace'] = {'problems': check_namespace_failures(text, args.expect_failed_ini)}
+                result['pass'] &= not result['namespace']['problems']
+            if args.power_button:
+                result['power_button'] = power_button
+                result['pass'] &= (power_button is not None and power_button['logged_after_seconds'] is not None
+                                   and power_button['still_running'])
             if args.ps2_input:
                 result['ps2_input'] = ps2_input
                 result['pass'] &= (len(ps2_input) == len(PS2_INPUT_STEPS) and

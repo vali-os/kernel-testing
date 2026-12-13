@@ -23,6 +23,8 @@
  * ListAddress, TargetAddress: GPU addresses of the list buffer and the target.
  * Width, Height, RowBytes: The target: 8 bit RGBA, rows without padding.
  * Color: The clear colour, red in the low byte.
+ * SupertileRuns: How many Supertile Coordinates packets for supertile (0, 0)
+ *         the render list holds, one after the other. At least 1.
  * RenderListOffset, TileListOffset, TileListBaseOffset: Where the render
  *         list, the generic tile list and the tile list base sit in the list
  *         buffer.
@@ -34,6 +36,7 @@ struct V3dClearMesaFrame {
     uint32_t Height;
     uint32_t RowBytes;
     uint32_t Color;
+    uint32_t SupertileRuns;
     uint32_t RenderListOffset;
     uint32_t TileListOffset;
     uint32_t TileListBaseOffset;

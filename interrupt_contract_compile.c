@@ -20,6 +20,10 @@ _Static_assert(sizeof(struct InterruptBusAttachRequest) ==
     (sizeof(void*) == 8 ? 40 : 32), "provider attachment wire size");
 
 _Static_assert(sizeof(InterruptLineSourceIdentity_t) == 16, "line identity wire size");
+_Static_assert(offsetof(InterruptLineSourceIdentity_t, FirmwareController) == 4, "line controller offset");
+_Static_assert(offsetof(InterruptLineSourceIdentity_t, AcpiConform) == 4, "GSIV flags share the controller field");
+_Static_assert(offsetof(InterruptLineSourceIdentity_t, Line) == 8, "line offset");
+_Static_assert(offsetof(InterruptLineSourceIdentity_t, Kind) == 12, "line kind uses the old reserved field");
 _Static_assert(sizeof(struct DeviceInterruptSourceQuery) == 24, "source query wire size");
 _Static_assert(sizeof(struct DeviceInterruptSourceRequest) == 12, "source lease wire size");
 _Static_assert(offsetof(InterruptGroupRequest_t, Kind) == 28, "resource kind offset");

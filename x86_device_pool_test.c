@@ -24,6 +24,17 @@
 #include <stdio.h>
 #include <string.h>
 
+// MmuGetDevicePool picks the highest free block below 4 GiB that is aligned
+// to the pool size (X86_DEVICE_POOL_SIZE). The test map has one RAM entry
+// that covers all of that memory, so the pool ends at 4 GiB. AMD64 uses
+// 16 MiB and i386 2 MiB. The runner builds this test for both.
+#if defined(__amd64__)
+#define EXPECTED_POOL_LENGTH 0x1000000U
+#else
+#define EXPECTED_POOL_LENGTH 0x200000U
+#endif
+#define EXPECTED_POOL_BASE (0x100000000ULL - EXPECTED_POOL_LENGTH)
+
 static SystemMachine_t g_machine;
 static unsigned int    g_errors;
 
@@ -70,17 +81,27 @@ main(int argc, char** argv)
         assert(pool.Base == 0xfeed && pool.Length == 0xfeed && !pool.Cached);
         assert(g_errors == 1);
     } else {
-        assert(pool.Base == 0xffe00000 && pool.Length == 0x200000 && pool.Cached);
+        assert(pool.Base == EXPECTED_POOL_BASE && pool.Length == EXPECTED_POOL_LENGTH && pool.Cached);
         assert(g_errors == 0);
     }
 
     // Change the boot map after selection. Success and failure remain saved.
     entry.Type = fail ? VBootMemoryType_Available : VBootMemoryType_Reserved;
     assert(MmuGetDevicePool(&pool) == status);
-    assert(pool.Base == (fail ? 0xfeed : 0xffe00000));
-    assert(pool.Length == (fail ? 0xfeed : 0x200000));
+    assert(pool.Base == (fail ? 0xfeed : EXPECTED_POOL_BASE));
+    assert(pool.Length == (fail ? 0xfeed : EXPECTED_POOL_LENGTH));
     assert(pool.Cached == !fail);
     assert(g_errors == (fail ? 2U : 0U));
+    // Page 0 stays with the firmware: boot memory and the page allocator
+    // start at page 1 (X86_FIRMWARE_PAGE_END).
+    {
+        PlatformMemoryConfiguration_t configuration;
+
+        memset(&configuration, 0xA5, sizeof(configuration));
+        MmuGetMemoryConfiguration(&configuration);
+        assert(configuration.FirstAllocatableAddress == 0x1000);
+        assert(configuration.FirstAllocatableAddress % configuration.PageSize == 0);
+    }
     puts("x86 device pool: saved selection and failure passed");
     return 0;
 }

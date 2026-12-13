@@ -95,6 +95,17 @@ static_assert(true, "x");
 int vali_probe_anchor;
 '''
 
+# Code that flex generates tests BUFSIZ in a preprocessor #if
+# ("#if defined(BUFSIZ) && BUFSIZ >= 8192"), so BUFSIZ must be a plain number.
+# A cast in its definition makes that line an error. C asks for at least 256.
+BUFSIZ_PROBE = r'''
+#include <stdio.h>
+#if !defined(BUFSIZ) || BUFSIZ < 256
+#error "BUFSIZ must be a number of at least 256 that #if can test"
+#endif
+int vali_probe_anchor;
+'''
+
 OFF_T_PROBE = r'''
 #include <{first}>
 #include <{second}>
@@ -192,6 +203,10 @@ def build_probes(directory):
     for std in ('c11', 'c17', 'c23'):
         add(f'static_assert {std}', STATIC_ASSERT_C_PROBE, '.c', ['-x', 'c', '-std=' + std])
     add('static_assert c++17', STATIC_ASSERT_CXX_PROBE, '.cpp', ['-x', 'c++', '-std=c++17'])
+
+    for std in ('c11', 'c17'):
+        add(f'BUFSIZ in #if {std}', BUFSIZ_PROBE, '.c', ['-x', 'c', '-std=' + std])
+    add('BUFSIZ in #if c++17', BUFSIZ_PROBE, '.cpp', ['-x', 'c++', '-std=c++17'])
 
     for suffix, signed_type, unsigned_type in FORMAT_GROUPS:
         text = format_probe(suffix, signed_type, unsigned_type)

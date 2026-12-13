@@ -75,7 +75,9 @@ struct V3dTestTransport {
 
 /**
  * The steps of the tests. Each has a name in the output. A test runs the
- * steps it needs, in this order.
+ * steps it needs, in this order. Only the write-while-busy test (session.h)
+ * goes back: it writes a list and submits twice, with the busy step in
+ * between.
  */
 enum V3dTestStep {
     V3dTestStepFindDevice,
@@ -83,15 +85,20 @@ enum V3dTestStep {
     V3dTestStepOpenSession,
     V3dTestStepDescribeGpu,
     V3dTestStepVersion,
+    V3dTestStepLimits,
     V3dTestStepCreateContext,
+    V3dTestStepFill,
     V3dTestStepCreateBuffers,
     V3dTestStepMapBuffers,
     V3dTestStepWriteList,
     V3dTestStepWriteBuffers,
     V3dTestStepHang,
+    V3dTestStepBusy,
     V3dTestStepSubmit,
     V3dTestStepWait,
     V3dTestStepJob,
+    V3dTestStepEvict,
+    V3dTestStepViewCache,
     V3dTestStepReadBack,
     V3dTestStepCompare,
     V3dTestStepRelease,
@@ -150,12 +157,19 @@ struct V3dTestObject {
     char                         Name[V3D_TEST_NAME_BYTES];
 };
 
+// Buffers one run can hold. The many-buffers test (session.h) maps one
+// buffer more than a job may name in any graphics service: 64 accesses,
+// GRAPHICS_MAX_JOB_ACCESSES in modules/graphics/common/include/graphics/types.h.
+// The other tests need far fewer: a recorded triangle job has 15 buffers at
+// most (V3D_TRIANGLE_MAX_BUFFERS in triangle_load.h). triangle.c checks at
+// compile time that this is enough for it.
+#define V3D_TEST_MAX_BUFFERS (64U + 1U)
+
 // Objects one run can hold: the session, a context, a buffer and a mapping
-// for each of up to 15 buffers, and a completion. 15 is the most buffers a
-// recorded triangle job has, V3D_TRIANGLE_MAX_BUFFERS in triangle_load.h,
-// which says where that number comes from. triangle.c checks at compile
-// time that the two agree.
-#define V3D_TEST_MAX_HELD (3U + 2U * 15U)
+// for each of up to V3D_TEST_MAX_BUFFERS buffers, and a completion. The
+// write-while-busy test holds 4 buffers and 4 mappings, and more completions
+// than one, which fits as well.
+#define V3D_TEST_MAX_HELD (3U + 2U * V3D_TEST_MAX_BUFFERS)
 
 /**
  * @brief The result of the job time measurement (V3dTestTimeJobs).
@@ -171,6 +185,33 @@ struct V3dTestTiming {
     uint64_t LongestNs;
 };
 
+/**
+ * The form of the jobs a run sends (graphics_v3d.gr, submit_cl). A list job
+ * names every buffer it uses in its access list. A session job names none,
+ * sets Flags bit 0, and may use every mapped buffer of the session. The
+ * driver takes it only when describe_gpu sets feature bit 9. List is zero,
+ * so a zeroed run sends list jobs.
+ */
+enum V3dTestJobForm {
+    V3dTestJobFormList = 0,
+    V3dTestJobFormSession
+};
+
+/**
+ * How the run uses its client views (graphics.gr, feature bit 3 of
+ * get_device). V3dTestOpen picks it.
+ * WithAccessCalls: Bit 3 is clear. A view opens a CPU access session, and
+ *          each write or read sits between SHMAccessBeginCpu and
+ *          SHMAccessEndCpu, so a job that uses the buffer waits for it.
+ * AnyTime: Bit 3 is set. A view is only mapped. The program makes no access
+ *          calls, and keeps its writes and reads apart from its jobs itself:
+ *          it writes before it submits, and reads after the wait.
+ */
+enum V3dTestViewRule {
+    V3dTestViewsWithAccessCalls = 0,
+    V3dTestViewsAnyTime
+};
+
 /** Where the run's job is. A pending job keeps its context and session busy. */
 enum V3dTestJobState {
     V3dTestJobNotSubmitted,
@@ -182,7 +223,11 @@ enum V3dTestJobState {
  * @brief One run of a test.
  * Transport: How the driver is reached.
  * WaitNs: How long the run waits for a job, in nanoseconds.
+ * Form: The form of the run's jobs. List unless the test sets Session after
+ *       V3dTestRunInit. V3dTestOpen then also checks feature bit 9.
  * Device: The device description (get_device).
+ * Views: How the run uses its client views. Set by V3dTestOpen from feature
+ *        bit 3 of Device.
  * Gpu: The identity registers and the service features (describe_gpu).
  * Session: The session, valid while Held holds it.
  * Context: The context, valid while Held holds it.
@@ -205,7 +250,9 @@ enum V3dTestJobState {
 struct V3dTestRun {
     const struct V3dTestTransport* Transport;
     uint64_t                       WaitNs;
+    enum V3dTestJobForm            Form;
     struct ctt_graphicsdeviceinfo  Device;
+    enum V3dTestViewRule           Views;
     struct ctt_graphicsv3dinfo     Gpu;
     struct ctt_graphicssessionref  Session;
     struct ctt_graphicsobjectref   Context;
@@ -292,7 +339,11 @@ V3dTestRunInit(
 /**
  * @brief The first steps of every test: describe-device, open-session and
  * describe-gpu. It checks that the driver is a V3D service with buffers, GPU
- * mappings, client views and command list jobs. Each step logs its result.
+ * mappings, client views and command list jobs, and for a run of session
+ * jobs that describe_gpu sets feature bit 9. Without the bit the run fails
+ * at describe-gpu with a reason that says the driver offers list jobs only.
+ * Each step logs its result. It also picks how the run uses its views from
+ * feature bit 3 of get_device, and logs one line that says which.
  *
  * @return OS_EOK, or the error of the step that failed, which the result
  *         names.
@@ -361,7 +412,19 @@ V3dTestCreateMapping(
     _Out_   uint32_t*                           addressOut);
 
 /**
- * @brief Submits a list job with the next request ID and holds its
+ * @brief Gives a job the form of the run. A session job gets Flags bit 0 and
+ * an empty access list. A list job keeps its accesses and gets no flag.
+ *
+ * @param run The run.
+ * @param commands The job, with its accesses filled in for the list form.
+ */
+__EXTERN void
+V3dTestSetJobForm(
+    _In_    const struct V3dTestRun*           run,
+    _InOut_ struct ctt_graphicsv3dcommandlist* commands);
+
+/**
+ * @brief Submits a job with the next request ID and holds its
  * completion. The time of the submit is kept for the job time. A failure is
  * recorded at the submit step.
  *

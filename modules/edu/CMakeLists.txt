@@ -6,3 +6,10 @@ set_source_files_properties(${EDU_PROTOCOL} PROPERTIES GENERATED TRUE)
 add_module_target(edu-msi "" main.c ${EDU_PROTOCOL})
 add_dependencies(edu-msi contract_servers)
 deploy_file_to_initrd(edu-msi "modules" edu-msi.yaml)
+
+# Ends the driver process at the end with its interrupt group bound and
+# enabled, for testing/interrupt_qemu_test.py --end-with-interrupts.
+option(VALI_EDU_END_WITH_INTERRUPTS "End the EDU self-test driver with an enabled interrupt" OFF)
+if (VALI_EDU_END_WITH_INTERRUPTS)
+    target_compile_definitions(edu-msi PRIVATE EDU_END_WITH_INTERRUPTS)
+endif ()

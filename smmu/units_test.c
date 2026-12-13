@@ -29,6 +29,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Keep the kernel log out and count the lines instead.
@@ -39,6 +40,12 @@ static unsigned int g_debugLines;
 static char         g_lastLine[256];
 static char         g_lastDebug[256];
 
+// Every warning line in order, for the cases that check the order of the
+// lines of a named component's check.
+#define MAX_LINES 32
+static char         g_lines[MAX_LINES][256];
+static unsigned int g_lineCount;
+
 static void __Log(unsigned int* counter, char* line, const char* format, ...)
     __attribute__((format(printf, 3, 4)));
 static void __Log(unsigned int* counter, char* line, const char* format, ...)
@@ -48,18 +55,24 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
     va_start(arguments, format);
     assert(vsnprintf(line, 256, format, arguments) > 0);
     va_end(arguments);
-    // Every line must start with the function name.
+    // Every line must start with the function name, or with "smmu:" for the
+    // lines of a named component's check, which the screen shows.
     assert(strncmp(line, "ArmSMMUUnitsDiscover:", 21) == 0 ||
+           strncmp(line, "smmu: ", 6) == 0 ||
+           strncmp(line, "ArmSMMUUnitsCheckNamedComponent:", 32) == 0 ||
+           strncmp(line, "ArchIommuResolveAcpiDevice:", 27) == 0 ||
            strncmp(line, "ArmSMMUUnitsResolvePci:", 23) == 0 ||
            strncmp(line, "ArmSMMUUnitsGetTranslatedPciLimit:", 34) == 0 ||
            strncmp(line, "ArchIommuResolvePci:", 20) == 0 ||
-           strncmp(line, "ArchIommuGetPciWindows:", 23) == 0 ||
            strncmp(line, "ArchIommuDiscover:", 18) == 0 ||
            strncmp(line, "DMAIOMMUBootUnits", 17) == 0 ||
            strncmp(line, "__StartWaitingUnits:", 20) == 0 ||
            strncmp(line, "__StartUnits:", 13) == 0 ||
            strncmp(line, "__ProbeUnit:", 12) == 0);
     (*counter)++;
+    if (counter == &g_warnings && g_lineCount < MAX_LINES) {
+        memcpy(g_lines[g_lineCount++], line, 256);
+    }
 }
 
 #define ERROR(...)   __Log(&g_errors, g_lastLine, __VA_ARGS__)
@@ -79,6 +92,11 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
 #include ARM_SMMU_UNITS_SOURCE
 #include ARM_SMMU_IOMMU_SOURCE
 #include "../../kernel/memory/dma/iommu/boot-units.c"
+#ifndef ARM_SMMU_FIRMWARE_STATE_SOURCE
+#define ARM_SMMU_FIRMWARE_STATE_SOURCE "../../kernel/arch/aarch64/smmu/mmu500/firmware-state.c"
+#endif
+#include ARM_SMMU_FIRMWARE_STATE_SOURCE
+#include "../../kernel/utils/acpi_path.c"
 
 // The decoded IORT that the fake ArmSMMUDiscoverIort hands out.
 static ArmSMMUDiscovery_t g_table;
@@ -235,26 +253,123 @@ DMAIOMMUUnitGetAddressLimit(
     return OS_EOK;
 }
 
-// The ACPI root window lookup, which only hands out what a case sets up.
-static int     g_windowCalls;
-static oserr_t g_windowStatus;
+/******************************************************************************
+ * Fakes for the check of a named component behind an MMU-500 that is not
+ * started (ArmSMMUUnitsCheckNamedComponent, D20).
+ *****************************************************************************/
+
+// The register windows of two MMU-500 units, as host memory. The production
+// read macros read them directly.
+#define WINDOW_SIZE 0x100000U
+static uint32_t g_windows[2][WINDOW_SIZE / 4U];
+static uint64_t g_windowBases[2] = { 0x15000000ULL, 0x3da0000ULL };
+static int      g_maps[2];
+static bool     g_failMaps;
+
+// The stream IDs the IORT gives a named component on each unit.
+static const char*          g_onUnitPath;
+static ArmSMMUDeviceRoute_t g_onUnit[ARM_SMMU_MAX_UNITS];
+static oserr_t              g_onUnitStatus[ARM_SMMU_MAX_UNITS];
+
+// The IORT nodes iommu.c looks the path up in: an SMMU, a named component
+// whose mappings lead to it, and one without an SMMU.
+static ArmIortMapping_t g_nodeMappings[1] = { { .TargetIndex = 0 } };
+static ArmIortNode_t    g_nodes[3];
+static int              g_mutexDepth;
+
+uintptr_t
+Arm64MapDevice(
+    _In_ uint64_t physical,
+    _In_ uint64_t length)
+{
+    // The line that names the unit must be out before any register of it
+    // can be read, so a read that hangs the machine leaves it on screen.
+    assert(g_lineCount > 0 && strstr(g_lines[g_lineCount - 1], "smmu: reading MMU-500 at") != NULL);
+    for (int i = 0; i < 2; i++) {
+        if (physical == g_windowBases[i]) {
+            assert(length == WINDOW_SIZE);
+            g_maps[i]++;
+            return g_failMaps ? 0 : (uintptr_t)&g_windows[i][0];
+        }
+    }
+    assert(0 && "a unit that is not in the test was mapped");
+    return 0;
+}
+
+// The static mutex of units.c refers to the default list comparison of libds.
+int list_cmp_default(void* left, void* right) { return left != right; }
+
+void* kmalloc(size_t length) { return malloc(length); }
+void  kfree(void* memory) { free(memory); }
+
+void
+MutexLock(Mutex_t* mutex)
+{
+    assert(mutex == &g_firmwareStateLock && g_mutexDepth == 0);
+    g_mutexDepth++;
+}
+
+void
+MutexUnlock(Mutex_t* mutex)
+{
+    assert(mutex == &g_firmwareStateLock && g_mutexDepth == 1);
+    g_mutexDepth--;
+}
 
 oserr_t
-AcpiPciGetMemoryWindows(
-    _In_  uint32_t                 segment,
-    _In_  uint8_t                  bus,
-    _Out_ struct PciAddressWindow* windows,
-    _In_  uint32_t                 capacity,
-    _Out_ uint32_t*                countOut)
+ArmSMMUResolveAcpiDeviceOnUnit(
+    _In_  const ArmSMMUDiscovery_t* discovery,
+    _In_  const char*               absolutePath,
+    _In_  uint32_t                  unitIndex,
+    _Out_ ArmSMMUDeviceRoute_t*     routeOut)
 {
-    assert(segment == 1 && bus == 0x20 && capacity == 4);
-    g_windowCalls++;
-    if (g_windowStatus != OS_EOK) {
-        return g_windowStatus;
+    assert(discovery == &g_table && unitIndex < discovery->UnitCount && g_mutexDepth == 1);
+    if (g_onUnitPath == NULL || strcmp(absolutePath, g_onUnitPath) != 0) {
+        return OS_ENOENT;
     }
-    windows[0] = (struct PciAddressWindow) { .Space = PciAddressMemory32, .BusBase = 0x10000000, .Length = 0x1000 };
-    *countOut = 1;
+    if (g_onUnitStatus[unitIndex] != OS_EOK) {
+        return g_onUnitStatus[unitIndex];
+    }
+    if (g_onUnit[unitIndex].RequesterCount == 0) {
+        return OS_ENOENT;
+    }
+    *routeOut = g_onUnit[unitIndex];
     return OS_EOK;
+}
+
+uint32_t
+ArmIortGetNodeCount(
+    _In_ const ArmIortCatalogue_t* catalogue)
+{
+    assert(catalogue == (const ArmIortCatalogue_t*)&g_catalogueAnchor);
+    return sizeof(g_nodes) / sizeof(g_nodes[0]);
+}
+
+const ArmIortNode_t*
+ArmIortGetNode(
+    _In_ const ArmIortCatalogue_t* catalogue,
+    _In_ uint32_t                  index)
+{
+    assert(catalogue == (const ArmIortCatalogue_t*)&g_catalogueAnchor && index < 3);
+    return &g_nodes[index];
+}
+
+static void
+__ResetNamedFakes(void)
+{
+    for (uint32_t i = 0; i < ARM_SMMU_MAX_UNITS; i++) {
+        free(g_firmwareStates[i]);
+        g_firmwareStates[i] = NULL;
+    }
+    memset(g_windows, 0, sizeof(g_windows));
+    memset(g_maps, 0, sizeof(g_maps));
+    memset(g_onUnit, 0, sizeof(g_onUnit));
+    memset(g_onUnitStatus, 0, sizeof(g_onUnitStatus));
+    memset(g_lines, 0, sizeof(g_lines));
+    g_lineCount = 0;
+    g_failMaps = false;
+    g_onUnitPath = NULL;
+    g_mutexDepth = 0;
 }
 
 static void
@@ -287,13 +402,12 @@ __Reset(void)
     g_lookupRequester = 0;
     g_unitLimit = UINT64_MAX;
     g_unitLimitStatus = OS_EOK;
-    g_windowCalls = 0;
-    g_windowStatus = OS_EOK;
     g_errors = 0;
     g_warnings = 0;
     g_debugLines = 0;
     g_lastLine[0] = '\0';
     g_lastDebug[0] = '\0';
+    __ResetNamedFakes();
 }
 
 // Number of units that discovery added to the shared boot unit list.
@@ -973,31 +1087,266 @@ TestTranslatedRoot(void)
     assert(__Translated(0) == OS_EOK);
 }
 
-// The root windows come from the ACPI root list, and errors pass through.
+
+/******************************************************************************
+ * Named components behind an MMU-500 that is not started (D20).
+ *****************************************************************************/
+
+// Writes the Zenbook's MMU-500 layout into a window: 186 slots, 111 banks of
+// 4 KiB pages after 128 global pages, USFCFG 1. Bank 2 is nested with
+// translation off, bank 108 translates.
 static void
-TestPciWindows(void)
+__Mmu500Window(
+    _In_ int window)
 {
-    struct PciAddressWindow windows[4];
-    uint32_t                count = 0;
+    uint32_t* registers = g_windows[window];
 
-#if defined(__OSCONFIG_ACPI_INTERPRETER_DEVICED)
-    // When deviced runs AML, the kernel has no PCI roots and refuses the
-    // windows with one error line, without asking the roots.
-    __Reset();
-    assert(ArchIommuGetPciWindows(1, 0x20, windows, 4, &count) == OS_ENOTSUPPORTED);
-    assert(ArchIommuGetPciWindows(1, 0x20, NULL, 4, &count) == OS_EINVALPARAMS);
-    assert(g_windowCalls == 0 && g_errors == 2 && count == 0);
-    return;
-#endif
-    __Reset();
-    assert(ArchIommuGetPciWindows(1, 0x20, windows, 4, &count) == OS_EOK);
-    assert(count == 1 && windows[0].BusBase == 0x10000000 && g_windowCalls == 1);
+    registers[0x000 / 4] = 0x00240406U;
+    registers[0x020 / 4] = 0x7C017EBAU;
+    registers[0x024 / 4] = 0x6000006FU;
+    registers[0x03C / 4] = 0x24U;
+    registers[(0x1000U + 4U * 2U) / 4U] = 0x00036B03U;
+    registers[(0x80000U + 0x1000U * 2U) / 4U] = 0xE0U;
+    registers[(0x1000U + 4U * 108U) / 4U] = 108U;
+    registers[(0x80000U + 0x1000U * 108U) / 4U] = 0xE1U;
+}
 
-    g_windowStatus = OS_ENOENT;
-    assert(ArchIommuGetPciWindows(1, 0x20, windows, 4, &count) == OS_ENOENT);
-    assert(ArchIommuGetPciWindows(1, 0x20, NULL, 4, &count) == OS_EINVALPARAMS);
-    assert(ArchIommuGetPciWindows(1, 0x20, windows, 4, NULL) == OS_EINVALPARAMS);
-    assert(g_windowCalls == 2 && g_errors == 2);
+// One slot of a window: valid, matching stream ID with mask, into a bank.
+static void
+__Mmu500Slot(
+    _In_ int      window,
+    _In_ uint32_t slot,
+    _In_ uint32_t streamId,
+    _In_ uint32_t mask,
+    _In_ uint32_t bank)
+{
+    g_windows[window][(0x800U + 4U * slot) / 4U] = 0x80000000U | (mask << 16) | streamId;
+    g_windows[window][(0xC00U + 4U * slot) / 4U] = 0x03000000U | bank;
+}
+
+static void
+__NamedStreams(
+    _In_ uint32_t unitIndex,
+    _In_ uint32_t first,
+    _In_ uint32_t count)
+{
+    g_onUnit[unitIndex].UnitIndex = unitIndex;
+    g_onUnit[unitIndex].RequesterCount = count;
+    for (uint32_t i = 0; i < count; i++) {
+        g_onUnit[unitIndex].Requesters[i] = first + i;
+    }
+}
+
+// Sets up two MMU-500 units of the Zenbook (0x15000000 first, as in its
+// IORT, then 0x3da0000), and the IORT nodes of iommu.c for path.
+static void
+__TwoMmu500(
+    _In_ const char* path,
+    _In_ const char* iortPath)
+{
+    uint32_t units[2];
+
+    __Reset();
+    units[0] = __AddUnit(ArmSMMU500, g_windowBases[0]);
+    units[1] = __AddUnit(ArmSMMU500, g_windowBases[1]);
+    g_table.Units[units[0]].RegisterLength = WINDOW_SIZE;
+    g_table.Units[units[1]].RegisterLength = WINDOW_SIZE;
+    // A PCI root on each, so discovery decodes them. Neither is started.
+    __AddSource(false, 2, units);
+    __Mmu500Window(0);
+    __Mmu500Window(1);
+    g_onUnitPath = path;
+
+    memset(g_nodes, 0, sizeof(g_nodes));
+    g_nodes[0].Type = ArmIortSmmu;
+    g_nodes[1].Type = ArmIortNamedComponent;
+    g_nodes[1].AcpiPath = iortPath;
+    g_nodes[1].MappingCount = 1;
+    g_nodes[1].Mappings = g_nodeMappings;
+    g_nodes[1].CachePolicy = SHMDeviceCacheNonCoherent;
+    g_nodes[1].AddressLimit = 0xFFFFFFFFFFULL;
+    g_nodes[2].Type = ArmIortNamedComponent;
+    g_nodes[2].AcpiPath = "\\_SB.UFS0";
+    g_nodes[2].CachePolicy = SHMDeviceCacheCoherent;
+    g_nodes[2].AddressLimit = UINT64_MAX;
+
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    assert(__Added() == 0 && g_createCalls == 0);
+    g_warnings = 0;
+    g_lineCount = 0;
+}
+
+static void
+__ExpectLine(
+    _In_ unsigned int index,
+    _In_ const char*  text)
+{
+    if (index >= g_lineCount || strstr(g_lines[index], text) == NULL) {
+        printf("line %u: expected \"%s\", got \"%s\"\n", index, text, index < g_lineCount ? g_lines[index] : "");
+        assert(0);
+    }
+}
+
+// USB3 of the Zenbook: one stream, bank 2 with translation off. The unit is
+// read once with a line before and after, and the device gets direct DMA
+// with the limit and coherency of its IORT node. A second device on the same
+// unit does not read it again.
+static void
+TestNamedComponentDirect(void)
+{
+    OSFirmwareDmaRoute_t route;
+
+    __TwoMmu500("\\_SB_.USB3", "\\_SB.USB3");
+    __Mmu500Slot(0, 10, 0xDA0, 0, 2);
+    __Mmu500Slot(0, 7, 0x1420, 0, 2);
+    __NamedStreams(0, 0xDA0, 1);
+
+    memset(&route, 0xa5, sizeof(route));
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK);
+    assert(route.Status == OS_EOK && route.Flags == ACPI_PCI_DMA_DIRECT);
+    assert(route.TableCoherent == 0 && route.AddressLimit == 0xFFFFFFFFFFULL);
+    assert(g_maps[0] == 1 && g_maps[1] == 0 && g_mutexDepth == 0);
+    assert(g_lineCount == 3);
+    __ExpectLine(0, "smmu: reading MMU-500 at 0x15000000 (read-only) for \\_SB_.USB3");
+    __ExpectLine(1, "smmu: read MMU-500 at 0x15000000: sCR0 0x240406, sIDR0 0x7c017eba, sIDR1 0x6000006f, "
+                    "revision 0x24, 128 of 186 slots read, 111 banks");
+    __ExpectLine(2, "smmu: \\_SB_.USB3: the MMU-500 at 0x15000000 passes its streams untranslated (count 1), "
+                    "stream 0xda0 goes to a bank with translation off (slot 10, bank 2)");
+
+    // Another device on the same unit: no second read.
+    g_onUnitPath = "\\_SB_.URS0";
+    __NamedStreams(0, 0x1420, 1);
+    g_nodes[1].AcpiPath = "\\_SB.URS0";
+    g_lineCount = 0;
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.URS0", &route) == OS_EOK && route.Status == OS_EOK);
+    assert(g_maps[0] == 1 && g_lineCount == 1);
+    __ExpectLine(0, "smmu: \\_SB_.URS0: the MMU-500 at 0x15000000 passes its streams untranslated (count 1)");
+
+    // A device without an SMMU mapping is not checked at all.
+    g_lineCount = 0;
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.UFS0", &route) == OS_EOK);
+    assert(route.Status == OS_EOK && route.TableCoherent == 1 && g_lineCount == 0);
+}
+
+// GPU0 of the Zenbook: twenty streams on the unit at 0x15000000 and six on
+// the unit at 0x3da0000. Both units are read once, in the order of the IORT,
+// each with its line before and after. The answer is no route once one
+// stream fails, and a second question reads nothing again.
+static void
+TestNamedComponentTwoUnits(void)
+{
+    OSFirmwareDmaRoute_t route;
+
+    __TwoMmu500("\\_SB_.GPU0", "\\_SB.GPU0");
+    // Twenty streams 0x400 to 0x413 through one masked slot into bank 2.
+    __Mmu500Slot(0, 3, 0x400, 0x1F, 2);
+    __NamedStreams(0, 0x400, 20);
+    // Six streams 0x10 to 0x15: five into bank 2, the fourth into bank 108,
+    // which translates.
+    __Mmu500Slot(1, 1, 0x13, 0x0, 108);
+    __Mmu500Slot(1, 0, 0x10, 0x0, 2);
+    __Mmu500Slot(1, 2, 0x11, 0x0, 2);
+    __Mmu500Slot(1, 3, 0x12, 0x0, 2);
+    __Mmu500Slot(1, 4, 0x14, 0x0, 2);
+    __Mmu500Slot(1, 5, 0x15, 0x0, 2);
+    __NamedStreams(1, 0x10, 6);
+
+    memset(&route, 0xa5, sizeof(route));
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.GPU0", &route) == OS_EOK);
+    assert(route.Status == OS_ENOTSUPPORTED && route.Flags == 0 && route.AddressLimit == 0);
+    assert(g_maps[0] == 1 && g_maps[1] == 1 && g_mutexDepth == 0);
+    assert(g_lineCount == 6);
+    __ExpectLine(0, "smmu: reading MMU-500 at 0x15000000 (read-only) for \\_SB_.GPU0");
+    __ExpectLine(1, "smmu: read MMU-500 at 0x15000000: ");
+    __ExpectLine(2, "smmu: \\_SB_.GPU0: the MMU-500 at 0x15000000 passes its streams untranslated (count 20)");
+    __ExpectLine(3, "smmu: reading MMU-500 at 0x3da0000 (read-only) for \\_SB_.GPU0");
+    __ExpectLine(4, "smmu: read MMU-500 at 0x3da0000: ");
+    __ExpectLine(5, "smmu: \\_SB_.GPU0: no DMA route, stream 0x13 on the MMU-500 at 0x3da0000 "
+                    "goes to a bank with translation on (slot 1, bank 108)");
+
+    // Asked again: the same answer, without a read.
+    g_lineCount = 0;
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.GPU0", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    assert(g_maps[0] == 1 && g_maps[1] == 1 && g_lineCount == 2);
+    __ExpectLine(1, "no DMA route, stream 0x13 on the MMU-500 at 0x3da0000");
+
+    // When the first unit fails, the second is never read.
+    __TwoMmu500("\\_SB_.GPU0", "\\_SB.GPU0");
+    __Mmu500Slot(0, 3, 0x400, 0x1F, 108);
+    __NamedStreams(0, 0x400, 20);
+    __NamedStreams(1, 0x10, 6);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.GPU0", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    assert(g_maps[0] == 1 && g_maps[1] == 0 && g_lineCount == 3);
+    __ExpectLine(2, "stream 0x400 on the MMU-500 at 0x15000000 goes to a bank with translation on");
+}
+
+// Refusals that do not depend on a stream: a unit that can't be judged is
+// kept so and never read again, a window that can't be mapped counts as
+// read, an SMMUv3 is never read, and unusable IORT mappings refuse.
+static void
+TestNamedComponentRefusals(void)
+{
+    OSFirmwareDmaRoute_t route;
+    uint32_t             v3;
+
+    // sIDR0 reads all ones: a block without its clock.
+    __TwoMmu500("\\_SB_.USB3", "\\_SB.USB3");
+    g_windows[0][0x020 / 4] = UINT32_MAX;
+    __NamedStreams(0, 0xDA0, 1);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    __ExpectLine(1, "smmu: read MMU-500 at 0x15000000: it can't be used: sIDR0 or sIDR1 reads 0 or all ones");
+    __ExpectLine(2, "no DMA route, the MMU-500 at 0x15000000 can't be judged");
+    g_windows[0][0x020 / 4] = 0x7C017EBAU;
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    assert(g_maps[0] == 1);
+
+    // The window can't be mapped: never mapped again.
+    __TwoMmu500("\\_SB_.USB3", "\\_SB.USB3");
+    g_failMaps = true;
+    __NamedStreams(0, 0xDA0, 1);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    __ExpectLine(1, "it can't be used: its register window could not be mapped");
+    g_failMaps = false;
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    assert(g_maps[0] == 1);
+
+    // One stream of several fails: the line names it.
+    __TwoMmu500("\\_SB_.USB3", "\\_SB.USB3");
+    __Mmu500Slot(0, 10, 0xDA0, 0, 2);
+    __Mmu500Slot(0, 12, 0xDA2, 0, 2);
+    __Mmu500Slot(0, 11, 0xDA1, 0, 0x70);
+    __NamedStreams(0, 0xDA0, 3);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    __ExpectLine(2, "stream 0xda1 on the MMU-500 at 0x15000000 goes to a bank past the last bank (slot 11, bank 112)");
+
+    // Unusable IORT mappings, and a device with no mapping to any unit.
+    __TwoMmu500("\\_SB_.USB3", "\\_SB.USB3");
+    g_onUnitStatus[1] = OS_ENOTSUPPORTED;
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    __ExpectLine(0, "no DMA route, its IORT mappings can't be used");
+    __TwoMmu500("\\_SB_.USB3", "\\_SB.USB3");
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK && route.Status == OS_ENOTSUPPORTED);
+    __ExpectLine(0, "no IORT mapping of it leads to an SMMU unit");
+    assert(g_maps[0] == 0 && g_maps[1] == 0);
+
+    // An SMMUv3 that a named component uses is never read.
+    __Reset();
+    v3 = __AddUnit(ArmSMMUv3, 0x9050000);
+    __AddSource(true, 1, &v3);
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    g_onUnitPath = "\\_SB_.USB3";
+    __NamedStreams(v3, 0xDA0, 1);
+    g_warnings = 0;
+    g_lineCount = 0;
+    assert(ArmSMMUUnitsCheckNamedComponent("\\_SB_.USB3") == OS_ENOTSUPPORTED);
+    __ExpectLine(0, "not a stopped MMU-500");
+    assert(g_maps[0] == 0 && g_maps[1] == 0);
+
+    // Without a decoded IORT, and without a path.
+    __Reset();
+    assert(ArmSMMUUnitsCheckNamedComponent("\\_SB_.USB3") == OS_ENOTSUPPORTED);
+    assert(ArmSMMUUnitsCheckNamedComponent(NULL) == OS_EINVALPARAMS);
+    __Reset();
 }
 
 int
@@ -1022,8 +1371,10 @@ main(void)
     TestResolveRefusals();
     TestResolveNeedsStartedUnit();
     TestResolveWithoutIort();
-    TestPciWindows();
     TestTranslatedRoot();
+    TestNamedComponentDirect();
+    TestNamedComponentTwoUnits();
+    TestNamedComponentRefusals();
     printf("Arm SMMU unit tests passed\n");
     return 0;
 }

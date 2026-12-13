@@ -24,7 +24,7 @@ bash "$root/testing/firmware/pci-isolation-test.sh"
 # Only the service root and its public include directory are on the search path.
 for header in bus/pci/*.h bus/pci/hosts/*.h bus/pci/hosts/broadcom/*.h bus/rp1/*.h bus/legacy/*.h \
               bus/platform/*.h bus/platform/*/*.h firmware/tree/*.h firmware/bindings/dma.h \
-              include/dma-types.h core/dma.h core/io.h; do
+              include/dma-types.h core/dma.h core/io.h core/interrupt-leases.h; do
     # Expand the service-relative patterns inside the service directory.
     for path in "$root/services/deviced"/$header; do
         printf '#include <%s>\n' "${path#"$root/services/deviced/"}" > "$temporary/header.c"

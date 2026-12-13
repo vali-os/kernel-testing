@@ -4,11 +4,11 @@
 Checks UART output, RAM/Device page attributes, a timer IRQ and the requested
 number of online CPUs. Userspace may start while those events are observed; it is not validated.
 
-The build picks where AML runs (cmake/AcpiInterpreter.cmake). When the kernel
-runs it, the kernel's PCI root scan is checked here. When deviced runs it, the
-kernel image must hold no namespace load or PCI root scan, and the PCI roots
-are checked in deviced's log in a full system boot (testing/virtio_boot.py),
-as this runner's test ramdisk does not start deviced.
+deviced runs the AML interpreter, so the kernel image must hold no ACPICA
+code at all: the kernel reads its tables with its own reader
+(kernel/firmware/acpi-tables.c). The PCI roots are checked in deviced's log
+in a full system boot (testing/virtio_boot.py), as this runner's test ramdisk
+does not start deviced.
 """
 import argparse
 import os
@@ -34,8 +34,6 @@ p.add_argument('--gdb', default='gdb')
 p.add_argument('--gic-version', type=int, choices=[2, 3, 4], default=2)
 p.add_argument('--cpus', type=int, default=4)
 p.add_argument('--gic-selftest', action='store_true', help='Require the opt-in native GIC test before userspace')
-p.add_argument('--device-region', action='store_true',
-               help='Add memory hotplug slots and check that AML maps their registers as Device memory')
 a = p.parse_args()
 directory = a.output_dir.resolve()
 esp = directory / 'esp'
@@ -60,103 +58,24 @@ def symbol(name):
 def has_symbol(name):
     return re.search(r'^[0-9a-fA-F]+.*?\s' + re.escape(name) + r'$', mapping, re.M) is not None
 
-# The kernel's PCI root list only exists when the kernel runs AML. In a build
-# where deviced runs it, the calls that load the namespace and scan the roots
-# must not be linked into the kernel at all.
-KERNEL_AML = has_symbol('g_pciRoots')
-if not KERNEL_AML:
-    linked = [name for name in ('AcpiInitialize', 'AcpiDevicesScan', 'AcpiLoadTables', 'AcpiPciQuery',
-                                'AcpiPciScan', 'AcpiOsInstallSystemMemoryHandler', 'ArchAcpiResolvePciLink')
-              if has_symbol(name)]
-    if linked:
-        raise SystemExit('deviced runs AML in this build, but the kernel links ' + ', '.join(linked))
-    if a.device_region:
-        raise SystemExit('--device-region checks the kernel\'s AML mappings and needs a build where the kernel '
-                         'runs AML (VALI_ACPI_INTERPRETER=kernel)')
-    print('ARM64 ACPI: deviced runs AML in this build, the kernel links no namespace load or PCI root scan',
-          flush=True)
+# Symbols that only ACPICA defines: the internal components (AcpiUt, AcpiTb,
+# AcpiNs, AcpiPs, AcpiDs, AcpiEx, ...), its OS layer, the globals, and the
+# interface calls that load and run the namespace or read tables.
+ACPICA_SYMBOL = re.compile(r'\s(Acpi(Ut|Tb|Ns|Ps|Ds|Ex|Ev|Hw|Rs|Os)[A-Z]\w*|AcpiGbl_\w+|'
+                           r'Acpi(GetTable|GetTableByIndex|GetTableHeader|PutTable|InitializeSubsystem|'
+                           r'InitializeTables|FindRootPointer|LoadTables|EnableSubsystem|InitializeObjects|'
+                           r'EvaluateObject|WalkNamespace|GetSleepTypeData|EnterSleepStatePrep|EnterSleepState|'
+                           r'Reset))$', re.M)
 
-# QEMU refuses -acpitable on AArch64, so the --device-region mode can't hand
-# the guest a test SSDT. It gives the virt machine memory hotplug slots
-# instead. QEMU then puts \_SB.MHPD in the DSDT, with a SystemMemory operation
-# region over the hotplug registers (VIRT_PCDIMM_ACPI in hw/arm/virt.c, 24
-# bytes). The _STA method of each slot device writes the slot number there
-# and reads the slot status, and the kernel runs _STA for every device while
-# it looks for PCI roots. The registers hold no RAM, so ACPICA must get a
-# Device mapping for them.
-REGION = 0x9070000
-REGION_END = REGION + 24
-header = (Path(__file__).resolve().parents[2] / 'kernel/include/memoryspace.h').read_text()
-def mapping_flag(name):
-    return int(re.search(r'^#define ' + name + r'\s+(0x[0-9a-fA-F]+)U', header, re.M)[1], 16)
-DEVICE_FLAGS = mapping_flag('MAPPING_DEVICE') | mapping_flag('MAPPING_NOCACHE')
-hook, mapper, handler = (symbol('ArchFirmwareClassifyMemory'), symbol('AcpiOsMapMemory'),
-                         symbol('AcpiExSystemMemorySpaceHandler'))
-# Breakpoints on the hook, the OSL mapper and ACPICA's SystemMemory handler,
-# each only for the hotplug registers. On entry a temporary breakpoint is set
-# at the return address, for the same stack pointer, and the result is saved
-# there. For AcpiOsMapMemory the kernel page of the new mapping is read at once.
-region_setup = [] if not a.device_region else [
-    f'region_entries = {{{hook}: "hook", {mapper}: "map", {handler}: "access"}}',
-    f'for address, condition in [({hook}, "$x0 == {REGION}"), ({mapper}, "$x0 >= {REGION} && $x0 < {REGION_END}"),',
-    f'                           ({handler}, "$x1 >= {REGION} && $x1 < {REGION_END}")]:',
-    '    gdb.Breakpoint("*%d" % address).condition = condition',
-    'region_calls = {}',
-    'region_results = []',
-]
-region_loop = [] if not a.device_region else [
-    '    sp = int(gdb.parse_and_eval("$sp"))',
-    '    if pc in region_entries:',
-    '        x = [int(gdb.parse_and_eval("$x%d" % i)) & 0xffffffffffffffff for i in range(4)]',
-    '        back = int(gdb.parse_and_eval("$x30"))',
-    '        gdb.Breakpoint("*%d" % back, temporary=True).condition = "$sp == %d" % sp',
-    '        region_calls[(back, sp)] = (region_entries[pc], x)',
-    '        continue',
-    '    if (pc, sp) in region_calls:',
-    '        kind, x = region_calls.pop((pc, sp))',
-    '        result = int(gdb.parse_and_eval("$x0")) & 0xffffffffffffffff',
-    '        if kind == "hook":',
-    # The hook fills struct FirmwareMemoryClassification: Class at offset 0,
-    # MappingFlags at offset 4.
-    '            flags = int(gdb.parse_and_eval("*(unsigned int*)%d" % (x[2] + 4)))',
-    '            region_results.append((kind, x[0], result & 0xffffffff, flags))',
-    '        elif kind == "map":',
-    '            region_results.append((kind, x[0], result, descriptor(kernel, result & ~0xfff) if result else 0))',
-    '        else:',
-    '            region_results.append((kind, x[1], result & 0xffffffff, x[0]))',
-    '        continue',
-]
-region_checks = [] if not a.device_region else [
-    'python',
-    'for result in region_results:',
-    '    print("device region: %s 0x%x 0x%x 0x%x" % result)',
-    'kinds = [result[0] for result in region_results]',
-    'assert "hook" in kinds and "map" in kinds and "access" in kinds, "AML never used the hotplug registers"',
-    'for kind, address, result, extra in region_results:',
-    '    if kind == "hook":',
-    f'        assert result == 0 and extra == {DEVICE_FLAGS}, "hotplug registers must map as Device memory"',
-    '    elif kind == "map":',
-    '        assert result != 0, "AcpiOsMapMemory failed for the hotplug registers"',
-    '        assert extra & 1 and (extra >> 2) & 7 == 1, "hotplug registers must be Device-nGnRnE"',
-    '        assert extra & (1 << 53) and extra & (1 << 54), "hotplug registers must be execute-never"',
-    '    else:',
-    '        assert result == 0, "AML access to the hotplug registers failed"',
-    'print("ARM64 ACPI DEVICE REGION PASS")',
-    'end',
-]
-
-# The kernel's PCI root scan, when the kernel runs AML.
-pci_root_checks = [] if not KERNEL_AML else [
-    'python',
-    f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciRootStatus")}")) == 0, "PCI root scan rejected firmware"',
-    f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciRootCount")}")) == 1, "QEMU namespace root missing"',
-    f'root = read64({symbol("g_pciRoots")})',
-    'assert root != 0 and read64(root) >> 32 > 0, "root _CRS windows missing"',
-    f'assert read64({symbol("g_pciMcfg")}) != 0, "AML ECAM table unavailable"',
-    f'assert int(gdb.parse_and_eval("*(unsigned int*){symbol("g_pciMcfgInvalid")}")) == 0',
-    'print("ARM64 ACPI PCI ROOTS PASS")',
-    'end',
-]
+# The kernel links no ACPICA code: neither the calls that load the namespace,
+# nor ACPICA's table manager.
+linked = sorted({match[1] for match in ACPICA_SYMBOL.finditer(mapping)})
+if linked:
+    raise SystemExit('the kernel links ACPICA: ' + ', '.join(linked))
+print('ARM64 ACPI: the kernel links no ACPICA code', flush=True)
+for name in ('AcpiTablesInitialize', 'AcpiTableFind', 'AcpiTableGetFadt'):
+    if not has_symbol(name):
+        raise SystemExit('the kernel does not link its table reader: ' + name + ' is missing')
 
 # The kernel drives a GICv4 through its GICv3 interface, and logs interface v3
 # for it. The GICv3 driver's own log line names the hardware revision.
@@ -239,7 +158,7 @@ for name, cpu, virtualization in cases:
     # when gdb closes the pipe.
     qemu_command = [
         a.qemu, '-M', f'virt,gic-version={a.gic_version},virtualization={virtualization}',
-        '-cpu', cpu, '-m', '1024,slots=2,maxmem=2G' if a.device_region else '1024', '-smp', str(a.cpus),
+        '-cpu', cpu, '-m', '1024', '-smp', str(a.cpus),
         '-bios', str(a.firmware.resolve()),
         '-drive', f'if=none,id=esp,format=raw,file=fat:{esp},readonly=on', '-device', 'virtio-blk-pci,drive=esp',
         '-display', 'none', '-serial', f'file:{serial}', '-monitor', 'none', '-no-reboot',
@@ -303,16 +222,12 @@ for name, cpu, virtualization in cases:
         # in either order instead of assuming the scheduler's first IRQ timing.
         f'pending = {{address: gdb.Breakpoint("*%d" % address) for address in [{symbol("__TimerInterrupt")}, {symbol("SpawnBootstrapper")}]}}',
         f'panic = gdb.Breakpoint("*{symbol("DebugPanic")}")',
-        *region_setup,
         'while pending:',
         '    gdb.execute("continue")',
         '    pc = int(gdb.parse_and_eval("$pc"))',
-        *region_loop,
         '    assert pc in pending, "panic before timer/SMP checkpoints completed"',
         '    pending.pop(pc).delete()',
         'end',
-        *pci_root_checks,
-        *region_checks,
         'python print("ARM64 ACPI PLATFORM PASS")',
         # QEMU may close the connection before it answers "monitor quit". That
         # is the expected end of the run, so the error is not a failed check.
@@ -389,15 +304,6 @@ for name, cpu, virtualization in cases:
     if complaints:
         raise RuntimeError(f'{name}: QEMU\'s ITS or GICv3 model refused the kernel: '
                            + '; '.join(complaints[:5]) + f' (see {errors})')
-    # ACPICA logs "Could not map memory" when the OSL refuses a region, the
-    # hook logs a refusal warning with the page, and a failed method is
-    # logged with its path, which holds MHPD for the hotplug methods.
-    if a.device_region:
-        if 'ARM64 ACPI DEVICE REGION PASS' not in result:
-            raise RuntimeError(f'{name}: the device region checks did not finish, inspect {debugger}')
-        for line in ['Could not map memory', f'refused 0x{REGION:x}', 'MHPD']:
-            if line in text:
-                raise RuntimeError(f'{name}: "{line}" in {serial}')
     if a.gic_selftest and 'GIC SELFTEST PASS' not in text:
         raise RuntimeError(f'{name}: native GIC self-test did not finish: {serial}')
     print(f'{name}: real kernel ACPI/timer/{a.cpus}-CPU/GICv{a.gic_version} checkpoint PASS ({debugger})', flush=True)

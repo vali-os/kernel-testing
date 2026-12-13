@@ -281,6 +281,7 @@ int main(void)
     SMMU500TableTests();
     SMMU500StreamTests();
     SMMU500FaultTests();
+    SMMU500FirmwareStateTests();
     puts("MMU-500: capability, context, table, stream, fault and generic DMA tests passed");
     return 0;
 }

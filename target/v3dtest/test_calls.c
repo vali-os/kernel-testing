@@ -20,9 +20,46 @@
 
 #include <ddk/utils.h>
 #include <errno.h>
+#include <os/barrier.h>
 #include <string.h>
 
 #include "test_calls.h"
+
+/**
+ * @brief Store barrier on the program's core, right before a job is sent.
+ *
+ * The driver's buffers can be uncached for the CPU, and a store to uncached
+ * memory can wait in the write buffer of the core that made it. dma_wmb (on
+ * AArch64 "dmb oshst") makes every store the program made before it visible
+ * before any store after it, and the request that sends the job is one of
+ * those. So the GPU cannot start on bytes that are still on their way.
+ *
+ * Linux 6.8 has no such barrier in Mesa or in the V3D kernel driver's
+ * v3d_bin_job_run and v3d_render_job_run. Its only barrier is inside writel
+ * (on arm64 dma_wmb before the store), on the core that starts the GPU. On
+ * Vali the kernel makes dma_mb on the driver's core when a job's device uses
+ * begin and end. That barrier says nothing formal about stores that another
+ * core made, so the program makes its own.
+ */
+static void
+__BarrierBeforeJob(void)
+{
+    dma_wmb();
+}
+
+/**
+ * @brief Read barrier on the program's core, after the driver answered that
+ * a job ended and before the program reads what the job wrote.
+ *
+ * dma_rmb (on AArch64 "dmb oshld") completes the load of that answer before
+ * any later load, so no byte of a buffer is read early, before the job
+ * ended. Linux makes dma_rmb after the load in readl, on the driver's core.
+ */
+static void
+__BarrierAfterJob(void)
+{
+    dma_rmb();
+}
 
 static void
 __Prepare(
@@ -198,6 +235,52 @@ V3dCallDescribeGpu(
 }
 
 oserr_t
+V3dCallGetResourceLimits(
+    _In_  struct V3dTestRun*                 run,
+    _Out_ struct ctt_graphicsresourcelimits* limitsOut)
+{
+    union V3dTestMessage message;
+    oserr_t              answer;
+    oserr_t              status;
+
+    __Prepare(run, &message);
+    if (ctt_graphics_get_resource_limits(__Client(run), &message.Base, &run->Session) != 0) {
+        return __SendFailed(run, "get_resource_limits");
+    }
+    status = __AwaitReply(run, "get_resource_limits", &message.Base);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (ctt_graphics_get_resource_limits_result(__Client(run), &message.Base, &answer, limitsOut) != 0) {
+        return __ReadFailed(run, "get_resource_limits", &message.Base);
+    }
+    return answer;
+}
+
+oserr_t
+V3dCallGetJobLimits(
+    _In_  struct V3dTestRun*            run,
+    _Out_ struct ctt_graphicsjoblimits* limitsOut)
+{
+    union V3dTestMessage message;
+    oserr_t              answer;
+    oserr_t              status;
+
+    __Prepare(run, &message);
+    if (ctt_graphics_get_job_limits(__Client(run), &message.Base, &run->Session) != 0) {
+        return __SendFailed(run, "get_job_limits");
+    }
+    status = __AwaitReply(run, "get_job_limits", &message.Base);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (ctt_graphics_get_job_limits_result(__Client(run), &message.Base, &answer, limitsOut) != 0) {
+        return __ReadFailed(run, "get_job_limits", &message.Base);
+    }
+    return answer;
+}
+
+oserr_t
 V3dCallCreateContext(
     _InOut_ struct V3dTestRun* run,
     _In_    uint64_t           creationId)
@@ -308,6 +391,7 @@ V3dCallSubmit(
     oserr_t              answer;
     oserr_t              status;
 
+    __BarrierBeforeJob();
     __Prepare(run, &message);
     if (ctt_graphics_v3d_submit_cl(__Client(run), &message.Base, &run->Session, V3D_TEST_EXTENSION_VERSION,
             &run->Context, requestId, commands) != 0) {
@@ -344,6 +428,11 @@ V3dCallWait(
     }
     if (ctt_graphics_wait_completion_result(__Client(run), &message.Base, &answer, resultOut) != 0) {
         return __ReadFailed(run, "wait_completion", &message.Base);
+    }
+
+    // OS_EOK means the job ended, also when its result is an error.
+    if (answer == OS_EOK) {
+        __BarrierAfterJob();
     }
     return answer;
 }

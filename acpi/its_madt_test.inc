@@ -75,7 +75,7 @@ __ItsMadtTests(void)
         __AppendIts(UINT32_MAX, (1ULL << 48) - 0x20000);
         __Checksum(header);
         assert(ArchAcpiInitialize() == OS_EOK);
-        assert(!g_liveTables && g_arm64Platform.Gic.ItsCount == 2);
+        assert(g_arm64Platform.Gic.ItsCount == 2);
         memset(g_madt, 0xa5, sizeof(g_madt));
         assert(g_arm64Platform.Gic.ItsControllers[0].Identifier == 0);
         assert(g_arm64Platform.Gic.ItsControllers[0].Base == 0x8200000);
@@ -142,7 +142,7 @@ __ItsMadtTests(void)
     __Checksum(header);
     g_controllerStatus = OS_EOOM;
     assert(ArchAcpiInitialize() == OS_EOOM);
-    assert(!g_allocations && !g_liveTables && !g_arm64Platform.Gic.ItsCount);
+    assert(!g_allocations && !g_arm64Platform.Gic.ItsCount);
 
     for (unsigned int extra = 0; extra < 2; extra++) {
         __ItsMadtFixture(0);

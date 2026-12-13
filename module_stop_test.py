@@ -1,7 +1,7 @@
 """Exercise the driver contract's stop request in the module runtime.
 
 The test builds testing/module_stop_test.c, which includes
-librt/libcrt/module.c and librt/libcrt/module-stop.c. With --mutation-check,
+librt/libcrt/module.c and librt/libcrt/module-dev.c. With --mutation-check,
 each mutation below is applied to a copy of one source and must make the test
 fail at a check.
 """
@@ -14,7 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 MODULE = "librt/libcrt/module.c"
-MODULE_STOP = "librt/libcrt/module-stop.c"
+MODULE_STOP = "librt/libcrt/module-dev.c"
 
 # name, source, macro that selects the source, text, replacement
 MUTATIONS = (

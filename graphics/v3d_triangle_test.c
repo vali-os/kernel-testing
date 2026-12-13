@@ -48,6 +48,11 @@
  * - The third buffer finds no storage: FAIL at create-buffers, and the two
  *   before it are released.
  * - describe_gpu reports V3D 5.0: FAIL at version, before anything is created.
+ * - The job sent as a session job, as the session triangle test sends it
+ *   (4.2, 7.1): PASS. The request has the session job flag and no accesses,
+ *   and the driver takes a device use only of the four buffers the lists and
+ *   the tile ranges name. The GPU reads the shaders, the vertices and the
+ *   uniforms, and writes the target, without a use.
  */
 #include "v3d_program_fixture.h"
 #include "v3d_triangle_tiling_mesa.h"
@@ -68,9 +73,11 @@
 // How far the shifted triangle lies to the right, in pixels.
 #define TEST_SHIFT 12
 
-// Access modes of a job (graphics_v3d.gr, GraphicsV3dAccess).
-#define TEST_ACCESS_READ  1U
-#define TEST_ACCESS_WRITE 2U
+// Access modes of a job (graphics_v3d.gr, GraphicsV3dAccess), and the
+// session job flag (Flags bit 0).
+#define TEST_ACCESS_READ      1U
+#define TEST_ACCESS_WRITE     2U
+#define TEST_FLAG_SESSION_JOB 1U
 
 /** What the stand-in of the GPU does with the target once rendering started. */
 enum __GpuDraws {
@@ -85,6 +92,7 @@ enum __GpuDraws {
  * The test.
  * Triangle: The program's run.
  * Prefix: The prefix the run is given.
+ * Form: The form of the job the run sends.
  * WaitNs: How long the run waits for its job.
  * Gpu: What the GPU stand-in draws.
  * RenderStarts: Render starts the stand-in has seen.
@@ -95,16 +103,17 @@ enum __GpuDraws {
  * Drawn: The target's buffer as the stand-in wrote it through the page table.
  */
 static struct {
-    struct V3dTriangle Triangle;
-    const char*        Prefix;
-    uint64_t           WaitNs;
-    enum __GpuDraws    Gpu;
-    uint32_t           RenderStarts;
-    uint32_t           Binning[2];
-    uint32_t           Render[2];
-    uint8_t            Seen[V3D_TRIANGLE_MAX_BUFFERS][TEST_BUFFER_BYTES];
-    uint8_t            Image[TEST_IMAGE_BYTES];
-    uint8_t            Drawn[TEST_BUFFER_BYTES];
+    struct V3dTriangle  Triangle;
+    const char*         Prefix;
+    enum V3dTestJobForm Form;
+    uint64_t            WaitNs;
+    enum __GpuDraws     Gpu;
+    uint32_t            RenderStarts;
+    uint32_t            Binning[2];
+    uint32_t            Render[2];
+    uint8_t             Seen[V3D_TRIANGLE_MAX_BUFFERS][TEST_BUFFER_BYTES];
+    uint8_t             Image[TEST_IMAGE_BYTES];
+    uint8_t             Drawn[TEST_BUFFER_BYTES];
 } g_test;
 
 /////////////////////////////////////////////////////////////////////////////
@@ -270,6 +279,7 @@ __Start(
 
     V3dProgramStart(gpu, &hooks);
     g_test.Prefix = "v3d-triangle";
+    g_test.Form = V3dTestJobFormList;
     g_test.Gpu = __GpuDrawsNothing;
     g_test.RenderStarts = g_v3dProgram.Module.Model.Render.Starts;
     memset(g_test.Seen, 0, sizeof(g_test.Seen));
@@ -279,7 +289,7 @@ static void
 __RunTriangle(
     _In_ const struct V3dTestTransport* transport)
 {
-    V3dTriangleRun(&g_test.Triangle, g_test.Prefix, transport, g_test.WaitNs);
+    V3dTriangleRun(&g_test.Triangle, g_test.Prefix, g_test.Form, transport, g_test.WaitNs);
 }
 
 static void
@@ -336,9 +346,10 @@ __ExpectRange(
 }
 
 /**
- * What the program sent: one job with an access for every buffer in the
- * mode of its role, and the lists and tile ranges of the table, no
- * dependencies and no flags.
+ * What the program sent: one job with the lists and tile ranges of the
+ * table and no dependencies. A list job has an access for every buffer in
+ * the mode of its role and no flags. A session job has no accesses and the
+ * session job flag.
  */
 static void
 __ExpectJobRequest(
@@ -348,8 +359,12 @@ __ExpectJobRequest(
     uint32_t                                 i;
 
     assert(g_v3dProgram.Submits == 1);
-    assert(commands->Accesses_count == job->BufferCount);
-    for (i = 0; i < job->BufferCount; i++) {
+    if (g_test.Form == V3dTestJobFormSession) {
+        assert(commands->Accesses_count == 0 && commands->Flags == TEST_FLAG_SESSION_JOB);
+    } else {
+        assert(commands->Accesses_count == job->BufferCount && commands->Flags == 0);
+    }
+    for (i = 0; i < commands->Accesses_count; i++) {
         assert(V3dProgramSameObject(&g_v3dProgram.Accesses[i].Mapping, &g_test.Triangle.Mappings[i]));
         assert(g_v3dProgram.Accesses[i].Mode == __ModeOf(job->Buffers[i].Role));
     }
@@ -360,7 +375,6 @@ __ExpectJobRequest(
     __ExpectRange(&commands->TileAllocation, &job->TileAllocation);
     __ExpectRange(&commands->TileState, &job->TileState);
     assert(commands->BinningDependencies_count == 0 && commands->RenderingDependencies_count == 0);
-    assert(commands->Flags == 0);
 }
 
 /** The GPU address of a place in a buffer of the job. */
@@ -453,7 +467,25 @@ enum __UseTiming {
     __UsesBegunAndEnded
 };
 
-/** One device use of every buffer of the job, begun and ended once. */
+/**
+ * Whether the driver takes a device use of a buffer of the job: of every
+ * buffer for a list job, and for a session job only of the buffers that its
+ * list positions and tile ranges name.
+ */
+static bool
+__UsedByDriver(
+    _In_ const struct V3dTriangleJob* job,
+    _In_ uint32_t                     buffer)
+{
+    if (g_test.Form == V3dTestJobFormList) {
+        return true;
+    }
+    return buffer == job->BinningStart.Buffer || buffer == job->BinningEnd.Buffer ||
+           buffer == job->RenderingStart.Buffer || buffer == job->RenderingEnd.Buffer ||
+           buffer == job->TileAllocation.Buffer || buffer == job->TileState.Buffer;
+}
+
+/** One device use of every buffer the driver takes one of, begun and ended once, and none of the others. */
 static void
 __ExpectDeviceUses(
     _In_ const struct V3dTriangleJob* job,
@@ -482,7 +514,9 @@ __ExpectDeviceUses(
         }
     }
     for (i = 0; i < job->BufferCount; i++) {
-        assert(began[i] == 1 && ended[i] == 1);
+        uint32_t uses = __UsedByDriver(job, i) ? 1U : 0U;
+
+        assert(began[i] == uses && ended[i] == uses);
     }
 }
 
@@ -847,6 +881,38 @@ __AfterResetPrefixCase(void)
     V3dProgramFinish();
 }
 
+/**
+ * The session triangle test: the same job as a session job. It passes with
+ * the same picture, and the driver took device uses only of the buffers the
+ * job names through its lists and tile ranges (__ExpectDeviceUses), which
+ * the recorded jobs keep in four buffers: the binning list, the render list,
+ * the tile allocation and the tile state.
+ */
+static void
+__SessionJobCase(
+    _In_ enum V3dModelGpu gpu)
+{
+    const struct V3dTriangleJob* job = __JobOf(gpu);
+    uint32_t                     named = 0;
+    uint32_t                     i;
+
+    __Start(gpu);
+    g_test.Prefix = "v3d-session-triangle";
+    g_test.Form = V3dTestJobFormSession;
+    g_test.Gpu = __GpuDrawsTriangle;
+    __Run(TEST_LONG_WAIT_NS);
+    __ExpectSummary("v3d-session-triangle: PASS");
+    __ExpectJobRan(job);
+    __ExpectPicture(job);
+    for (i = 0; i < job->BufferCount; i++) {
+        named += __UsedByDriver(job, i) ? 1U : 0U;
+    }
+    assert(named == 4 && named < job->BufferCount);
+    assert(!__UsedByDriver(job, job->Target.Buffer));
+    __ExpectNothingLeft();
+    V3dProgramFinish();
+}
+
 int
 main(void)
 {
@@ -861,9 +927,12 @@ main(void)
     __BufferFailsCase();
     __UnknownVersionCase();
     __AfterResetPrefixCase();
+    __SessionJobCase(V3dModelV42);
+    __SessionJobCase(V3dModelV71);
     puts("graphics v3d triangle: the triangle test program against the V3D module on V3D 4.2 and 7.1 loads the "
          "recorded job with the driver's addresses, names every buffer in the right mode, reports PASS for the "
          "drawn triangle and the right failure for an untouched, swapped, moved or untiled target, a failed job, "
-         "a wait that timed out, a failed buffer and an unknown version, and leaves nothing behind");
+         "a wait that timed out, a failed buffer and an unknown version, sends it as a session job with uses "
+         "only on its named buffers, and leaves nothing behind");
     return 0;
 }

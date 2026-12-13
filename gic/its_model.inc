@@ -31,6 +31,10 @@
 // mapping is refused, the counter has no frequency, the registration of a
 // message controller fails.
 //
+// The doorbell lookup of the DMA code (DMADoorbellGetPciDeviceAddress) is
+// replaced by a fake that answers what a test sets: the device address the
+// DMA domain of a function gives the doorbell page, or that it has none.
+//
 // The interrupt core is replaced by a small registry of message
 // controllers (CreateInterruptMessageController). The ITS device mutex is
 // replaced by a flag that must not be set twice. A test sets
@@ -41,6 +45,7 @@
 #define __VALI_ARM64_ITS_ACCESSORS_H__
 
 #include <component/ic.h>
+#include <dma/doorbell.h>
 #include <mutex.h>
 
 // ITS registers (Linux arm-gic-v3.h).
@@ -246,6 +251,16 @@ static struct {
 } g_controllers[MODEL_CONTROLLERS];
 static unsigned int g_controllerCount;
 static oserr_t      g_registerStatus;
+
+// The fake doorbell lookup. It answers g_doorbellStatus, and with OS_EOK the
+// device address g_doorbellDeviceAddress. It records the last function and
+// page it was asked for, and counts the lookups.
+static oserr_t      g_doorbellStatus;
+static uint64_t     g_doorbellDeviceAddress;
+static unsigned int g_doorbellLookups;
+static uint32_t     g_doorbellSegment;
+static uint16_t     g_doorbellRequesterId;
+static uint64_t     g_doorbellPage;
 
 // The fake device pool. Each allocation gets a 256 KiB slot that is 128 KiB
 // aligned. A request for less than 64 KiB alignment is placed at that
@@ -463,6 +478,27 @@ CreateInterruptMessageController(
     g_controllers[g_controllerCount].Identity = *identity;
     g_controllers[g_controllerCount].Backend = *backend;
     *idOut = ++g_controllerCount;
+    return OS_EOK;
+}
+
+// The DMA code takes its own mutexes, so the lookup may run under the ITS
+// device mutex, but never with a spinlock held or interrupts off.
+oserr_t
+DMADoorbellGetPciDeviceAddress(
+    _In_  uint32_t  segment,
+    _In_  uint16_t  requesterId,
+    _In_  uint64_t  physicalPage,
+    _Out_ uint64_t* deviceAddressOut)
+{
+    assert(g_lockDepth == 0 && !g_interruptsOff && deviceAddressOut != NULL);
+    g_doorbellLookups++;
+    g_doorbellSegment = segment;
+    g_doorbellRequesterId = requesterId;
+    g_doorbellPage = physicalPage;
+    if (g_doorbellStatus != OS_EOK) {
+        return g_doorbellStatus;
+    }
+    *deviceAddressOut = g_doorbellDeviceAddress;
     return OS_EOK;
 }
 
@@ -1069,6 +1105,12 @@ __ModelReset(void)
     memset(g_controllers, 0, sizeof(g_controllers));
     g_controllerCount = 0;
     g_registerStatus = OS_EOK;
+    g_doorbellStatus = OS_ENOENT;
+    g_doorbellDeviceAddress = 0;
+    g_doorbellLookups = 0;
+    g_doorbellSegment = 0;
+    g_doorbellRequesterId = 0;
+    g_doorbellPage = 0;
     g_commandHook = NULL;
 }
 

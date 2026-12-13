@@ -17,8 +17,9 @@
  * V3D board test, the triangle test: one triangle, drawn by a job that Mesa
  * made on the host and that the program sends as it is, with the GPU
  * addresses of the board filled in. Every line it logs starts with the
- * prefix the caller gives: "v3d-triangle:" for the first run, and
- * "v3d-triangle-after-reset:" for the run after the reset test.
+ * prefix the caller gives: "v3d-triangle:" for the first run,
+ * "v3d-triangle-after-reset:" for the run after the reset test, and
+ * "v3d-session-triangle:" for the run that sends the job as a session job.
  *
  * The job comes from the tables in triangle_job.h. The program loads them
  * (triangle_load.h), and checks the drawn target and logs its picture
@@ -61,8 +62,11 @@ struct V3dTriangle {
  * its result. triangle->Run.Result holds the outcome afterwards.
  *
  * @param triangle The run. Zeroed by the call.
- * @param prefix The start of every line of the run, "v3d-triangle" or
- *               "v3d-triangle-after-reset". Must stay valid.
+ * @param prefix The start of every line of the run, for example
+ *               "v3d-triangle". Must stay valid.
+ * @param form The form of the job. A list job names every buffer of the
+ *             job. A session job names none, and the run checks feature
+ *             bit 9 first (V3dTestOpen).
  * @param transport How the driver is reached. Must stay valid during the call.
  * @param waitNs How long to wait for the job, in nanoseconds.
  */
@@ -70,6 +74,7 @@ __EXTERN void
 V3dTriangleRun(
     _Out_ struct V3dTriangle*            triangle,
     _In_  const char*                    prefix,
+    _In_  enum V3dTestJobForm            form,
     _In_  const struct V3dTestTransport* transport,
     _In_  uint64_t                       waitNs);
 

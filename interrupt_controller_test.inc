@@ -408,8 +408,8 @@ __CheckLateWritesFree(
 
 // A message backend says what its hardware does with a device write that
 // arrives after Release. On a LateWritesArrive controller a user group that
-// was ever enabled keeps its table slots after release and after reap, and
-// the backend's Release sees retire 1. On a LateWritesDropped controller the
+// was ever enabled keeps its table slots after release and after its process
+// ended, and the backend's Release sees retire 1. On a LateWritesDropped controller the
 // same group frees them with retire 0, and a second group gets the same slots
 // and its handlers run. Kernel handler groups and groups that were never
 // enabled are released plainly on both. An unknown value is refused when the
@@ -480,12 +480,11 @@ __TestLateWrites(void)
     CHECK(InterruptGroupCreate(&request, 0, &rejected) == OS_EBUSY);
     __CheckLateWritesKept(indices);
 
-    // Arrive: the same after the driver died and its group was reaped.
+    // Arrive: the same after the driver process ended and the kernel
+    // released its group.
     retirements = arrive.Retirements;
-    handle = __CreateLateWritesGroup(arriveId, 0, 1, indices);
-    g_deadSpace = 2;
-    CHECK(InterruptGroupReap(handle) == OS_EOK);
-    g_deadSpace = 0;
+    (void)__CreateLateWritesGroup(arriveId, 0, 1, indices);
+    InterruptReleaseProcess(2);
     CHECK(arrive.Retirements == retirements + 2 && g_groups == NULL);
     __CheckLateWritesKept(indices);
 
@@ -501,10 +500,8 @@ __TestLateWrites(void)
     handle = __CreateLateWritesGroup(droppedId, 0, 1, again);
     CHECK(again[0] == indices[0] && again[1] == indices[1]);
 
-    // Dropped: the same after the driver died and its group was reaped.
-    g_deadSpace = 2;
-    CHECK(InterruptGroupReap(handle) == OS_EOK);
-    g_deadSpace = 0;
+    // Dropped: the same after the driver process ended.
+    InterruptReleaseProcess(2);
     CHECK(dropped.Retirements == retirements && g_groups == NULL);
     __CheckLateWritesFree(indices);
     handle = __CreateLateWritesGroup(droppedId, 0, 1, again);

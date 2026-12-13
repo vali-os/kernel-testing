@@ -4,10 +4,16 @@
 
 /**
  * Host model of the DDK DMA calls the V3D hardware library uses: DMAAllocate,
- * DMABufferData, DMABufferSize, DMABufferSegments, DMAFree,
+ * DMABufferData, DMABufferSize, DMABufferSegments, DMAFree, DMACreateStorage,
  * DMAMapSHMPersistent, DMAMappingSegments, DMAUnmap, DMABeginUse and
  * DMAEndUse. It sits on top of the host model of kernel SHM (shm_host.c), the
  * way the real DMA layer sits on the kernel's SHM:
+ * - DMACreateStorage creates SHM storage with a creator attachment, as
+ *   SHMCreate does, and records the context that created it. Its CPU cache
+ *   policy is the one the test chose in DeviceCache: uncached, as for the
+ *   V3D of the Raspberry Pi, unless a test asks for cached storage, as a
+ *   coherent device gets. The handle is wrapped like the real call does, so
+ *   SHMRelease frees it.
  * - A persistent mapping finds the storage through the caller's attachment,
  *   and keeps the storage alive until DMAUnmap, as the kernel does.
  * - A device use conflicts with CPU access sessions on the same storage, as
@@ -25,10 +31,23 @@
  * GraphicsDmaHostTranslate turns a device address back into a CPU pointer,
  * for the register model's page table walk.
  *
+ * - A device use of cached storage counts as cache work (CacheWork), once
+ *   at its begin and once at its end, as the real layer cleans and
+ *   invalidates there. A use of uncached storage does no cache work.
+ *
  * It does not model caches, bounce buffers, IOMMUs, waiting begins or
- * fenced uses.
+ * fenced uses. Two contexts take turns: each GraphicsDmaHostOpen returns the
+ * other one, so a context kept from an earlier fixture is not the current
+ * one.
  */
+#include "shm_host.h"
 #include <ddk/dma.h>
+
+// What StaleLines puts into new device storage: lines of 64 bytes of this
+// byte, one every GRAPHICS_DMA_HOST_STALE_STRIDE bytes.
+#define GRAPHICS_DMA_HOST_STALE_BYTE   0xA5U
+#define GRAPHICS_DMA_HOST_STALE_STRIDE (65U * 64U)
+#define GRAPHICS_DMA_HOST_LINE_BYTES   64U
 
 /**
  * Fault controls and counters of the model.
@@ -44,21 +63,38 @@
  * ActiveUses: Device uses begun and not ended.
  * BeginCalls, BusyBegins, EndCalls: Every begin, the begins that answered
  *           OS_EBUSY, and every end.
+ * DeviceCache: The CPU cache policy of the storage DMACreateStorage makes.
+ *           GraphicsDmaHostOpen sets it to uncached.
+ * FailCreateStorage: DMACreateStorage fails with OS_EOOM while set.
+ * StaleLines: The next storage DMACreateStorage makes holds this many lines
+ *           of 64 bytes of GRAPHICS_DMA_HOST_STALE_BYTE, as storage would
+ *           whose handover cleaned no cache line. Line i starts at byte
+ *           i * GRAPHICS_DMA_HOST_STALE_STRIDE of the storage, taken modulo
+ *           its size. Cleared by that call.
+ * CreateStorageCalls: Every DMACreateStorage call.
+ * LastStorage: The attachment ID of the storage DMACreateStorage made last.
+ * CacheWork: Begins and ends of device uses of cached storage.
  */
 struct GraphicsDmaHostState {
-    bool     FailAllocate;
-    bool     FailMap;
-    uint32_t ExtraPages;
-    uint32_t FailBegins;
-    uint32_t FailEnds;
-    uint32_t FailUnmaps;
-    uint32_t FailFrees;
-    uint32_t LiveBuffers;
-    uint32_t LiveMappings;
-    uint32_t ActiveUses;
-    uint32_t BeginCalls;
-    uint32_t BusyBegins;
-    uint32_t EndCalls;
+    bool                         FailAllocate;
+    bool                         FailMap;
+    bool                         FailCreateStorage;
+    enum GraphicsShmHostCpuCache DeviceCache;
+    uint32_t                     StaleLines;
+    uint32_t                     CreateStorageCalls;
+    uuid_t                       LastStorage;
+    uint32_t                     CacheWork;
+    uint32_t                     ExtraPages;
+    uint32_t                     FailBegins;
+    uint32_t                     FailEnds;
+    uint32_t                     FailUnmaps;
+    uint32_t                     FailFrees;
+    uint32_t                     LiveBuffers;
+    uint32_t                     LiveMappings;
+    uint32_t                     ActiveUses;
+    uint32_t                     BeginCalls;
+    uint32_t                     BusyBegins;
+    uint32_t                     EndCalls;
 };
 
 extern struct GraphicsDmaHostState g_graphicsDmaHost;
@@ -70,6 +106,23 @@ extern struct GraphicsDmaHostState g_graphicsDmaHost;
  */
 struct DMAContext*
 GraphicsDmaHostOpen(void);
+
+/**
+ * @brief The context that created the storage behind an SHM handle.
+ * @param handleId ID of an attachment of the current group.
+ * @return The context, or NULL for storage that SHMCreate made.
+ */
+const struct DMAContext*
+GraphicsDmaHostStorageCreator(
+    _In_    uuid_t handleId);
+
+/**
+ * @brief The CPU cache policy of the storage behind an SHM handle.
+ * @param handleId ID of an attachment of the current group.
+ */
+enum GraphicsShmHostCpuCache
+GraphicsDmaHostStorageCache(
+    _In_    uuid_t handleId);
 
 /** @brief Close the context. Every buffer and mapping must be released. */
 void

@@ -1,5 +1,5 @@
 // The stop request of the driver contract in the module runtime
-// (librt/libcrt/module.c and module-stop.c): OnUnload runs once, whichever of
+// (librt/libcrt/module.c and module-dev.c): OnUnload runs once, whichever of
 // the stop request, exit() and quick_exit() comes first, the request is
 // answered, and the event loop hands nothing to the driver once it stopped.
 // The IPC, the scheduler and the driver are doubles.
@@ -24,7 +24,7 @@ int __TestAtQuickExit(void (*function)(void));
 #endif
 #include MODULE_SOURCE
 #ifndef MODULE_STOP_SOURCE
-#define MODULE_STOP_SOURCE "../librt/libcrt/module-stop.c"
+#define MODULE_STOP_SOURCE "../librt/libcrt/module-dev.c"
 #endif
 #include MODULE_STOP_SOURCE
 

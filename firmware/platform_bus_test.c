@@ -88,6 +88,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #include PLATFORM_PREPARE_SOURCE
 #include "../../services/deviced/bus/platform/requests/ethernet.c"
 #include "../../services/deviced/bus/platform/requests/dma.c"
+#ifndef INTERRUPT_LEASES_SOURCE
+#define INTERRUPT_LEASES_SOURCE "../../services/deviced/core/interrupt-leases.c"
+#endif
+#include INTERRUPT_LEASES_SOURCE
 #ifndef INTERRUPTS_SOURCE
 #define INTERRUPTS_SOURCE "../../services/deviced/bus/platform/requests/interrupts.c"
 #endif
@@ -482,7 +486,7 @@ DmDriverFind(uuid_t id, struct DriverIdentification* identification)
 
     CHECK(g_lockCount == 0 && DmDeviceIsBindable(id));
     CHECK(g_devices.count == g_expectedDevices);
-    CHECK(identification->IsPlatform);
+    CHECK(identification->Kind == DriverIdentityPlatform);
     list_construct(&configuration.Compatibles);
     ELEMENT_INIT(&compatible.ListHeader, 0, &compatible);
     list_append(&configuration.Compatibles, &compatible.ListHeader);
@@ -517,9 +521,9 @@ static const char* g_knownDriver = "test,stuck";
 int
 DmDriverAnyMatches(const struct DriverIdentification* identification)
 {
-    CHECK(g_lockCount == 0 && identification->IsPlatform);
-    return FdtStringListContains((const uint8_t*)identification->Compatibles,
-        identification->CompatibleLength, g_knownDriver);
+    CHECK(g_lockCount == 0 && identification->Kind == DriverIdentityPlatform);
+    return FdtStringListContains((const uint8_t*)identification->FirmwareIds,
+        identification->FirmwareIdLength, g_knownDriver);
 }
 
 oserr_t
@@ -740,7 +744,7 @@ __CheckBcm2712Gpio(struct PlatformBus* bus)
     CHECK(DmHandleIoctl(1, gio->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
         &request, sizeof(request)) == OS_ENOTSUPPORTED);
     CHECK(g_nativeLineResolves == resolves + 1);
-    CHECK(gio->Interrupts[0].State == PlatformInterruptLeaseFree);
+    CHECK(gio->Interrupts[0].State == DmInterruptLeaseFree);
 
     memset(&g_manifest, 0, sizeof(g_manifest));
     CHECK(__ControllerRequest(gio, OSIOCTLREQUEST_CONTROLLER_ENABLE,

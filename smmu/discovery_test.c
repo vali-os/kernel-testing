@@ -25,7 +25,7 @@
 #include <dma/iommu.h>
 #include <os/types/acpi_pci.h>
 #include <os/types/interrupt.h>
-#include <utils/acpi_path.h>
+#include <firmware/acpi/path.h>
 #include <log.h>
 #include <assert.h>
 #include <stdio.h>
@@ -38,11 +38,10 @@ struct Arm64Platform g_arm64Platform;
 
 static uint8_t  g_table[65536];
 static size_t   g_length;
-static unsigned g_tables;
 static unsigned g_allocations;
 static int      g_failAfter = -1;
 static unsigned g_getCalls;
-static ACPI_STATUS g_tableStatus = AE_OK;
+static oserr_t g_tableStatus = OS_EOK;
 
 void*
 kmalloc(
@@ -83,35 +82,30 @@ LogAppendMessage(
     (void)format;
 }
 
-ACPI_STATUS
-AcpiGetTable(
-    char* signature,
-    UINT32 instance,
-    ACPI_TABLE_HEADER** result)
+// The kernel's table reader keeps tables mapped for good, so each lookup
+// hands out an exactly sized copy that is never freed. ASan still catches a
+// read past the table.
+oserr_t
+AcpiTableFind(
+    const char*               signature,
+    uint32_t                  instance,
+    const ACPI_TABLE_HEADER** result)
 {
     ACPI_TABLE_HEADER* header = (void*)g_table;
     size_t size = header->Length < sizeof(*header) ? sizeof(*header) : header->Length;
+    void* copy;
 
-    assert(!memcmp(signature, "IORT", 4) && instance == 1);
+    assert(!memcmp(signature, "IORT", 4) && instance == 0);
     g_getCalls++;
-    if (ACPI_FAILURE(g_tableStatus)) {
+    if (g_tableStatus != OS_EOK) {
         return g_tableStatus;
     }
     assert(size <= sizeof(g_table));
-    *result = malloc(size);
-    assert(*result != NULL);
-    memcpy(*result, g_table, size);
-    g_tables++;
-    return AE_OK;
-}
-
-void
-AcpiPutTable(
-    ACPI_TABLE_HEADER* table)
-{
-    assert(g_tables == 1);
-    g_tables--;
-    free(table);
+    copy = malloc(size);
+    assert(copy != NULL);
+    memcpy(copy, g_table, size);
+    *result = copy;
+    return OS_EOK;
 }
 
 static ACPI_IORT_NODE*
@@ -136,19 +130,40 @@ __Map(
     return (void*)(g_table + offset + __Node(offset)->MappingOffset + index * 20);
 }
 
+// The SMMU units of a normal generic AArch64 build. iommu.c asks them, and no
+// unit of these tables is started, so a named component behind an MMU-500
+// gets no direct route.
+oserr_t ArmSMMUUnitsDiscover(void) { return OS_ENOENT; }
+
+oserr_t
+ArmSMMUUnitsResolvePci(uint32_t segment, uint16_t requesterId, DMAIOMMURoute_t* routeOut)
+{
+    (void)segment;
+    (void)requesterId;
+    (void)routeOut;
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+ArmSMMUUnitsCheckNamedComponent(const char* path)
+{
+    (void)path;
+    return OS_ENOTSUPPORTED;
+}
+
 static void
 __Reset(void)
 {
     ACPI_TABLE_IORT* table = (void*)g_table;
 
-    assert(g_allocations == 0 && g_tables == 0);
+    assert(g_allocations == 0);
     memset(g_table, 0, sizeof(g_table));
     memcpy(table->Header.Signature, "IORT", 4);
     table->Header.Revision = 5;
     table->NodeOffset = 48;
     g_length = 48;
     g_failAfter = -1;
-    g_tableStatus = AE_OK;
+    g_tableStatus = OS_EOK;
 }
 
 static uint32_t
@@ -320,7 +335,7 @@ __Discover(void)
 
     __Finish();
     assert(__DiscoverAcpi(&discovery) == OS_EOK);
-    assert(discovery != NULL && g_tables == 0);
+    assert(discovery != NULL);
     return discovery;
 }
 
@@ -332,7 +347,7 @@ __Reject(
 
     __Finish();
     assert(__DiscoverAcpi(&discovery) == expected);
-    assert(discovery == NULL && g_tables == 0 && g_allocations == 0);
+    assert(discovery == NULL && g_allocations == 0);
 }
 
 static void
@@ -415,6 +430,59 @@ __MixedCatalogue(void)
     assert(route.RequesterCount == 2 && route.Requesters[0] == 3 && route.Requesters[1] == 9);
     assert(route.CachePolicy == SHMDeviceCacheNonCoherent && route.AddressLimit == 0xffffffffffULL);
     assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.NONE", &route) == OS_ENOENT);
+    ArmSMMUDiscoveryDestroy(&discovery);
+    assert(discovery == NULL && g_allocations == 0);
+}
+
+// A named component with stream IDs on two MMU-500 units, as the Zenbook's
+// GPU0. ArmSMMUResolveAcpiDevice refuses it, as one DMA domain binds to one
+// unit. ArmSMMUResolveAcpiDeviceOnUnit gives the IDs of each unit, so the
+// check of an MMU-500 that is not started can judge each unit on its own.
+static void
+__NamedOnTwoUnits(void)
+{
+    uint32_t             first, second, v3, named;
+    ArmSMMUDiscovery_t*  discovery;
+    ArmSMMUDeviceRoute_t route;
+    ArmSMMUDeviceRoute_t before;
+
+    __Reset();
+    first = __Mmu500();
+    second = __Mmu500();
+    ((ACPI_IORT_SMMU*)__Body(second))->BaseAddress = 0x3da0000ULL;
+    v3 = __V3(0);
+    __Root(v3, 0, 0, 65535, 0);
+    named = __Named(first, 3);
+    __Map(named, 0)->OutputBase = 0x400;
+    __Map(named, 1)->OutputBase = 0x10;
+    __Map(named, 1)->OutputReference = second;
+    __Map(named, 2)->OutputBase = 0x401;
+    discovery = __Discover();
+    assert(ArmSMMUGetUnitCount(discovery) == 3);
+
+    memset(&route, 0xa5, sizeof(route));
+    before = route;
+    assert(ArmSMMUResolveAcpiDevice(discovery, "\\_SB_.DEV0", &route) == OS_ENOTSUPPORTED);
+    assert(!memcmp(&route, &before, sizeof(route)));
+
+    // Unit 0 is the first MMU-500, unit 1 the second, unit 2 the SMMUv3.
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "\\_SB.DEV0", 0, &route) == OS_EOK);
+    assert(route.UnitIndex == 0 && route.RequesterCount == 2);
+    assert(route.Requesters[0] == 0x400 && route.Requesters[1] == 0x401);
+    assert(route.CachePolicy == SHMDeviceCacheNonCoherent && route.AddressLimit == 0xffffffffffULL);
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "\\_SB_.DEV0", 1, &route) == OS_EOK);
+    assert(route.UnitIndex == 1 && route.RequesterCount == 1 && route.Requesters[0] == 0x10);
+
+    // No mapping to the SMMUv3, an unknown path, and bad arguments.
+    memset(&route, 0xa5, sizeof(route));
+    before = route;
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "\\_SB_.DEV0", 2, &route) == OS_ENOENT);
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "\\_SB_.NONE", 0, &route) == OS_ENOENT);
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "\\_SB_.DEV0", 3, &route) == OS_EINVALPARAMS);
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "_SB_.DEV0", 0, &route) == OS_EINVALPARAMS);
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(discovery, "\\_SB_.DEV0", 0, NULL) == OS_EINVALPARAMS);
+    assert(ArmSMMUResolveAcpiDeviceOnUnit(NULL, "\\_SB_.DEV0", 0, &route) == OS_EINVALPARAMS);
+    assert(!memcmp(&route, &before, sizeof(route)));
     ArmSMMUDiscoveryDestroy(&discovery);
     assert(discovery == NULL && g_allocations == 0);
 }
@@ -756,17 +824,17 @@ __FailureCleanup(void)
     for (int failure = 0; failure < 3; failure++) {
         g_failAfter = failure;
         assert(__DiscoverAcpi(&discovery) == OS_EOOM);
-        assert(discovery == NULL && g_allocations == 0 && g_tables == 0);
+        assert(discovery == NULL && g_allocations == 0);
     }
     g_failAfter = -1;
-    g_tableStatus = AE_NOT_FOUND;
+    g_tableStatus = OS_ENOENT;
     assert(__DiscoverAcpi(&discovery) == OS_ENOENT);
-    g_tableStatus = AE_ERROR;
+    g_tableStatus = OS_EUNKNOWN;
     assert(__DiscoverAcpi(&discovery) == OS_EUNKNOWN);
-    g_tableStatus = AE_OK;
+    g_tableStatus = OS_EOK;
     g_table[10] ^= 1;
     assert(__DiscoverAcpi(&discovery) == OS_EINVALPARAMS);
-    assert(g_tables == 0 && g_allocations == 0);
+    assert(g_allocations == 0);
     g_table[10] ^= 1;
     discovery = __Discover();
     before = g_getCalls;
@@ -809,7 +877,7 @@ __TruncationAndByteMutations(void)
         ((ACPI_TABLE_HEADER*)g_table)->Length = (uint32_t)prefix;
         __Checksum();
         assert(__DiscoverAcpi(&discovery) != OS_EOK);
-        assert(discovery == NULL && g_allocations == 0 && g_tables == 0);
+        assert(discovery == NULL && g_allocations == 0);
     }
     // Deterministic byte mutations check memory safety and balanced cleanup.
     // They complement the semantic assertions above, not replace them.
@@ -827,7 +895,7 @@ __TruncationAndByteMutations(void)
         } else {
             assert(discovery == NULL);
         }
-        assert(g_allocations == 0 && g_tables == 0);
+        assert(g_allocations == 0);
     }
 }
 
@@ -860,7 +928,7 @@ __Catalogue(void)
 
     __Finish();
     assert(ArmIortCreate(&catalogue) == OS_EOK);
-    assert(catalogue != NULL && g_tables == 0);
+    assert(catalogue != NULL);
     return catalogue;
 }
 
@@ -1332,7 +1400,7 @@ __FirmwareDmaQueryPaths(void)
     (void)__NamedPath(v3, 1, "\\_SB.USB4");
     (void)__NamedPath(its, 1, "\\_SB_.UFS0");
     __Finish();
-    assert(ArmIortInitialize() == OS_EOK && g_tables == 0);
+    assert(ArmIortInitialize() == OS_EOK);
 
     // Unpadded in the IORT, padded in the query: direct, with the node's
     // 40-bit limit and coherency.
@@ -1369,6 +1437,7 @@ main(void)
     __SharedCatalogue();
     __DirectSegments();
     __MixedCatalogue();
+    __NamedOnTwoUnits();
     __Boundaries();
     __UnsupportedRoutes();
     __Malformed();
@@ -1382,7 +1451,7 @@ main(void)
     __TruncationAndByteMutations();
     __AcpiPaths();
     __NamedPathSpelling();
-    assert(g_allocations == 0 && g_tables == 0);
+    assert(g_allocations == 0);
     __FirmwareDmaQueryPaths();
     puts("Arm SMMU discovery: all cases passed");
     return 0;

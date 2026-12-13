@@ -41,6 +41,8 @@ __TestDescriptors(void)
     assert(ARM_SMMU_S2_SHAREABILITY_MASK == 0x300 && ARM_SMMU_S2_OUTER_SHAREABLE == 0x200);
     assert(ARM_SMMU_S2_INNER_SHAREABLE == 0x300 && ARM_SMMU_S2_MEMORY_MASK == 0x3c);
     assert(ARM_SMMU_S2_NORMAL_UNCACHED == 0x14 && ARM_SMMU_S2_NORMAL_WRITE_BACK == 0x3c);
+    // MemAttr 0b0001: device memory (upper half 0), nGnRE (lower half 1).
+    assert(ARM_SMMU_S2_DEVICE_NGNRE == 0x4);
     // WRITE alone grants no read permission. XN == 2 denies execution even
     // when the two-bit XN extension is present.
     assert(((leaf >> 6) & 3) == 2 && ((leaf >> 53) & 3) == 2);
@@ -105,15 +107,39 @@ __TestTables(void)
 // Page descriptors: type 3, normal write-back memory (0x3c), outer shareable
 // (0x200), the access flag (0x400) and execute never (bit 54). Reads (bit 6)
 // for DMAToDevice, writes (bit 7) for DMAFromDevice, both for bidirectional.
+// These RAM leaves are the values from before page kinds existed.
 static void
 __TestLeaves(void)
 {
     const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(39);
 
-    assert(format->EncodeLeaf(0x80000000ULL, DMAToDevice) == 0x004000008000067fULL);
-    assert(format->EncodeLeaf(0x80000000ULL, DMAFromDevice) == 0x00400000800006bfULL);
-    assert(format->EncodeLeaf(0x80000000ULL, DMABidirectional) == 0x00400000800006ffULL);
-    assert(format->EncodeLeaf(0x0000fffffffff000ULL, DMABidirectional) == 0x0040fffffffff6ffULL);
+    assert(format->EncodeLeaf(0x80000000ULL, DMAToDevice, DMAIOMMUPageRam) == 0x004000008000067fULL);
+    assert(format->EncodeLeaf(0x80000000ULL, DMAFromDevice, DMAIOMMUPageRam) == 0x00400000800006bfULL);
+    assert(format->EncodeLeaf(0x80000000ULL, DMABidirectional, DMAIOMMUPageRam) == 0x00400000800006ffULL);
+    assert(format->EncodeLeaf(0x0000fffffffff000ULL, DMABidirectional, DMAIOMMUPageRam) == 0x0040fffffffff6ffULL);
+}
+
+// Device register pages differ from RAM pages only in the memory type:
+// Device-nGnRE (0x4) in place of write-back (0x3c). The doorbell of a GICv3
+// ITS on QEMU virt (0x8090000) and on the Zenbook A16 (0x17050000), written
+// by the device only.
+static void
+__TestDeviceRegisterLeaves(void)
+{
+    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(48);
+    uint64_t                         leaf;
+
+    assert(format->EncodeLeaf(0x8090000ULL, DMAFromDevice, DMAIOMMUPageDeviceRegister) == 0x0040000008090687ULL);
+    assert(format->EncodeLeaf(0x17050000ULL, DMAFromDevice, DMAIOMMUPageDeviceRegister) == 0x0040000017050687ULL);
+    assert(format->EncodeLeaf(0x80000000ULL, DMAToDevice, DMAIOMMUPageDeviceRegister) == 0x0040000080000647ULL);
+    assert(format->EncodeLeaf(0x80000000ULL, DMABidirectional, DMAIOMMUPageDeviceRegister) == 0x00400000800006c7ULL);
+
+    // Decoded by hand: MemAttr [5:2] is 1, S2AP [7:6] is write only, SH [9:8]
+    // is outer shareable, the access flag is set and XN [54:53] is 2.
+    leaf = format->EncodeLeaf(0x8090000ULL, DMAFromDevice, DMAIOMMUPageDeviceRegister);
+    assert(((leaf >> 2) & 0xf) == 1 && ((leaf >> 6) & 3) == 2 && ((leaf >> 8) & 3) == 2);
+    assert(((leaf >> 10) & 1) == 1 && ((leaf >> 53) & 3) == 2 && (leaf & 3) == 3);
+    assert((leaf & 0x0000fffffffff000ULL) == 0x8090000ULL);
 }
 
 int main(void)
@@ -122,6 +148,7 @@ int main(void)
     __TestLevels();
     __TestTables();
     __TestLeaves();
-    puts("Arm SMMU stage-2 format: descriptors, levels, table entries and leaves passed");
+    __TestDeviceRegisterLeaves();
+    puts("Arm SMMU stage-2 format: descriptors, levels, table entries, RAM and device register leaves passed");
     return 0;
 }

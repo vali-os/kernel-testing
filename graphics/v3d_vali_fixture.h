@@ -98,6 +98,21 @@ enum V3DTestReplyFault {
     V3DTestReplyNoSessionJobs
 };
 
+/**
+ * Feature bit 3 of get_device (graphics.gr: client views at any time), as the
+ * layer sees it. The service itself is not changed, so this only steers the
+ * layer's rule for its views (rules 10 and 11 of v3d_vali_buffer.c).
+ */
+enum V3DTestViewsBit {
+    // The bit as the service reports it: clear for the SHM storage of the
+    // test and double kinds, set for the hardware kind's device storage.
+    V3DTestViewsBitOfService,
+    // get_device reports the bit set.
+    V3DTestViewsBitSet,
+    // get_device reports the bit clear.
+    V3DTestViewsBitClear
+};
+
 // Entries of each list that V3DTestSubmitRecord keeps.
 #define V3D_TEST_RECORDED_ENTRIES 8U
 
@@ -162,6 +177,8 @@ struct V3DTestDevice {
  *                 V3DTestDeviceRunning.
  * Mode: See enum V3DTestDeviceMode.
  * AddressFault, ReplyFault: See the enums. Each stays until the test resets it.
+ * ViewsBit: See enum V3DTestViewsBit. It applies to devices opened after it
+ *           was set, and stays until the test resets it.
  * SkipReplies, LoseReplies: After SkipReplies more replies, the transport
  *                  drops the next LoseReplies replies and reports a transport
  *                  failure, as if they were lost.
@@ -190,6 +207,7 @@ struct V3DTestFixture {
     enum V3DTestDeviceMode     Mode;
     enum V3DTestAddressFault   AddressFault;
     enum V3DTestReplyFault     ReplyFault;
+    enum V3DTestViewsBit       ViewsBit;
     uint32_t                   SkipReplies;
     uint32_t                   LoseReplies;
     uint32_t                   FailPrepares;

@@ -863,16 +863,17 @@ RemoveOurAddress(Fixture_t* fixture)
     CHECK_OK(NetAddressTableRemove(NetCoreGetAddresses(fixture->Core), &assigned.Self));
 }
 
-// Adds the route 255.255.255.255/32 to the interface, as a DHCP client does.
+// Removes the route 255.255.255.255/32 that the stack added with the
+// interface.
 static void
-AddBroadcastRoute(Fixture_t* fixture)
+RemoveBroadcastRoute(Fixture_t* fixture)
 {
     NetRoute_t route = {
         .Destination = { .Family = NET_FAMILY_IPV4, .Bytes = { 255, 255, 255, 255 } }, .PrefixLength = 32,
         .Interface = fixture->Interface
     };
 
-    CHECK_OK(NetRouteTableAdd(NetCoreGetRoutes(fixture->Core), &route));
+    CHECK_OK(NetRouteTableRemove(NetCoreGetRoutes(fixture->Core), &route));
 }
 
 // Builds a datagram frame from the peer to a broadcast address.
@@ -2202,13 +2203,13 @@ TestSendBytesWithoutDescriptors(void)
     Stop(fixture);
 }
 
-// A broadcast needs permission. A socket gets it with
-// NetUdpSocketSetBroadcast (SO_BROADCAST), and a datagram pinned to an
-// interface with NetUdpSocketSendBytesOn has it, which is how the DHCP client
-// sends. Without it the output engine refuses a datagram, and a connect, to
-// 255.255.255.255 and to the directed broadcast 10.0.0.255 of the subnet of
-// 10.0.0.1/24 with OS_EPERMISSIONS, which POSIX reports as EACCES. With it
-// both go to the Ethernet broadcast address, without ARP.
+// A broadcast needs permission, which a socket gets with
+// NetUdpSocketSetBroadcast (SO_BROADCAST). A datagram pinned to an interface
+// with NetUdpSocketSendBytesOn needs it too. Without it the output engine
+// refuses a datagram, and a connect, to 255.255.255.255 and to the directed
+// broadcast 10.0.0.255 of the subnet of 10.0.0.1/24 with OS_EPERMISSIONS,
+// which POSIX reports as EACCES. With it both go to the Ethernet broadcast
+// address, without ARP.
 static void
 TestBroadcastSend(void)
 {
@@ -2231,19 +2232,18 @@ TestBroadcastSend(void)
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSetBroadcast(udp, &socket.Ref, (enum NetUdpBroadcast)2));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketSetBroadcast(udp, &stale, NET_UDP_BROADCAST_ALLOWED));
 
-    // A pinned send needs an interface, and the limited broadcast needs its
-    // route.
+    // A pinned send needs an interface. The limited broadcast uses the route
+    // that the stack added with the interface.
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytesOn(udp, &socket.Ref, NULL, &broadcast, 67, &span, 1, 3,
                                                           fixture->Now));
     CHECK_STATUS(OS_EINVALPARAMS, SendBytesOn(fixture, &socket, &staleInterface, g_broadcastAddress, 67, 4, 3));
-    CHECK_STATUS(OS_ENETUNREACH, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 3));
-    AddBroadcastRoute(fixture);
 
-    // Without permission: refused for a payload in memory, for a packet and
-    // for a connect, to both kinds of broadcast. Nothing is sent, and ARP
-    // does not ask for 10.0.0.255.
+    // Without permission: refused for a payload in memory, for a packet, for
+    // a pinned datagram and for a connect, to both kinds of broadcast.
+    // Nothing is sent, and ARP does not ask for 10.0.0.255.
     CHECK_STATUS(OS_EPERMISSIONS, NetUdpSocketSendBytes(udp, &socket.Ref, &broadcast, 67, &span, 1, 1,
                                                         fixture->Now));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 3));
     CHECK_STATUS(OS_EPERMISSIONS, SendTo(fixture, &socket, g_broadcastAddress, 67, 4, 2));
     CHECK_STATUS(OS_EPERMISSIONS, NetUdpSocketConnect(udp, &socket.Ref, &broadcast, 67, fixture->Now));
     CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2, 2));
@@ -2252,7 +2252,9 @@ TestBroadcastSend(void)
     CHECK(GetTuple(fixture, &socket).RemoteAddress.Family == NET_FAMILY_NONE);
     CHECK(fixture->SentCount == 0 && UdpStats(fixture).SendsAccepted == 0);
 
-    // Pinned, it leaves from the address of the interface.
+    // With SO_BROADCAST a pinned datagram leaves from the address of the
+    // interface.
+    CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
     CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 4));
     CHECK(fixture->SentCount == 1);
     CheckDatagramTo(&fixture->Sent[0], g_broadcastLink, g_ourAddress, g_broadcastAddress, 68, 67, 4);
@@ -2260,8 +2262,7 @@ TestBroadcastSend(void)
     // in flight.
     FinishTransmits(fixture);
 
-    // With SO_BROADCAST both kinds leave to the Ethernet broadcast address.
-    CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
+    // Unpinned, both kinds leave to the Ethernet broadcast address.
     CHECK_OK(SendBytesTo(fixture, &socket, g_broadcastAddress, 67, 4, 2, 5));
     CHECK_OK(SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2, 6));
     CHECK(fixture->SentCount == 3);
@@ -2271,12 +2272,14 @@ TestBroadcastSend(void)
     CHECK(arp.Broadcasts == 3 && arp.RequestsSent == 0);
     FinishTransmits(fixture);
 
-    // Without it again, refused again.
+    // Without it again, refused again, also when pinned.
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_DENIED));
     CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2, 7));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 7));
     CHECK(fixture->SentCount == 3);
 
     // Without an address the pinned limited broadcast leaves from 0.0.0.0.
+    CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
     RemoveOurAddress(fixture);
     CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 8));
     CHECK(fixture->SentCount == 4);
@@ -2288,6 +2291,11 @@ TestBroadcastSend(void)
     // Only the limited broadcast may leave from 0.0.0.0. A pinned datagram to
     // the peer still needs an address of the interface.
     CHECK_STATUS(OS_EHOSTUNREACHABLE, SendBytesOn(fixture, &socket, &fixture->Interface, g_peerAddress, 7000, 4, 9));
+    CHECK(fixture->SentCount == 4);
+
+    // Without its route the limited broadcast finds no way out.
+    RemoveBroadcastRoute(fixture);
+    CHECK_STATUS(OS_ENETUNREACH, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 10));
     CHECK(fixture->SentCount == 4);
     Stop(fixture);
 }

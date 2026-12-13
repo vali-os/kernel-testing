@@ -54,8 +54,14 @@
 // 0 to 7, green in 8 to 15, blue in 16 to 23 and alpha in 24 to 31. A store
 // in the RGBA8 format writes the bytes in that order, so each pixel in memory
 // reads 0x20 0xC0 0x40 0x80, which is this value as a little-endian word.
-// Every byte differs, so a swap of two channels shows in the result.
+// Every byte differs, so a swap of two channels shows in the result. The
+// clear test and the tests built on it use this colour. A test that clears
+// two targets in one run gives the second one another colour.
 #define V3D_CLEAR_COLOR 0x8040C020U
+
+// How often a render list runs the supertile. Every test but the first jobs
+// of the write-while-busy test (session.h) runs it once.
+#define V3D_CLEAR_SUPERTILE_ONCE 1U
 
 // The list buffer and where each part starts in it.
 #define V3D_CLEAR_LIST_BYTES            8192U
@@ -90,22 +96,31 @@ struct V3dClearLists {
 
 /**
  * @brief Writes the render list and the generic tile list that clear the
- * target to V3D_CLEAR_COLOR and store it.
+ * target to a colour and store it.
  *
  * @param version GPU version to write the packets for.
  * @param listAddress GPU address of the start of the list buffer. Must be a
  *                    multiple of 64, which every mapping is.
  * @param targetAddress GPU address of the render target.
+ * @param color The clear colour, red in bits 0 to 7 (see V3D_CLEAR_COLOR).
+ * @param supertileRuns How often the render list runs the supertile, which
+ *                      stores the tile into the target and clears it again
+ *                      each time. V3D_CLEAR_SUPERTILE_ONCE for a normal
+ *                      clear. More runs give the same target and only keep
+ *                      the GPU busy longer. Each run adds 3 bytes of render
+ *                      list (see render_list.c).
  * @param listsOut Receives the list buffer image and the list lengths.
- * @return OS_EOK, OS_EINVALPARAMS for an unknown version or a list address
- *         that is not a multiple of 64, or OS_EBUFFER when a list does not
- *         fit in its part of the buffer.
+ * @return OS_EOK, OS_EINVALPARAMS for an unknown version, a list address
+ *         that is not a multiple of 64 or no run, or OS_EBUFFER when a list
+ *         does not fit in its part of the buffer.
  */
 __EXTERN oserr_t
 V3dClearBuildLists(
     _In_  enum V3dClearVersion   version,
     _In_  uint32_t               listAddress,
     _In_  uint32_t               targetAddress,
+    _In_  uint32_t               color,
+    _In_  uint32_t               supertileRuns,
     _Out_ struct V3dClearLists*  listsOut);
 
 #endif //!__V3D_CLEAR_RENDER_LIST_H__

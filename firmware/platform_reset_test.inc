@@ -137,7 +137,7 @@ __ResetInUse(struct PlatformEntry* entry, int inUse)
 {
     CHECK(entry->Firmware.InterruptCount == 1);
     entry->DmaReferences = inUse ? 1 : 0;
-    entry->Interrupts[0].State = inUse ? PlatformInterruptLeaseAttached : PlatformInterruptLeaseFree;
+    entry->Interrupts[0].State = inUse ? DmInterruptLeaseAttached : DmInterruptLeaseFree;
 }
 
 static void

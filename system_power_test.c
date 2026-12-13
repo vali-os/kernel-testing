@@ -29,7 +29,7 @@
  * headers cannot be included together.
  *
  * Doubles replace the capability check, the core halting, the log, the PSCI
- * call, ACPICA and port I/O. Each double records a step (TestStep), so the
+ * call, the kernel's ACPI register writers and port I/O. Each double records a step (TestStep), so the
  * test can check the order of the steps. ArchProcessorHalt never returns in
  * the kernel. Here it jumps back to the test.
  */
@@ -48,7 +48,7 @@
 #if defined(POWER_HOOK_PSCI) || defined(POWER_HOOK_RPI)
 #include <vboot/vboot.h>
 #else
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
 #endif
 
 #include <setjmp.h>
@@ -214,8 +214,9 @@ __Reset(void)
 #ifdef POWER_HOOK_X86
     memset(&g_testX86, 0, sizeof(g_testX86));
     g_testX86.AcpiAvailable = ACPI_AVAILABLE;
-    g_testX86.PrepareResult = AE_OK;
-    g_testX86.ResetResult = AE_OK;
+    g_testX86.SleepValuesResult = OS_EOK;
+    g_testX86.ResetResult = OS_EOK;
+    g_testX86.SleepRegistersResult = OS_EOK;
 #endif
 }
 
@@ -553,34 +554,54 @@ __CheckKeyboardReset(void)
     CHECK(g_testX86.PortWrites[last][0] == 0x64 && g_testX86.PortWrites[last][1] == 0xFE);
 }
 
+// Power-off: deviced ran _PTS in its shutdown, so the kernel only asks for
+// the S5 values and writes the sleep registers with interrupts disabled. The
+// caches are not written back, as ACPICA does not do that for S5.
 static void
-__TestX86(void)
+__TestX86PowerOff(void)
 {
-    // Power-off: S5 is prepared with interrupts enabled, then entered with
-    // interrupts disabled. Entering only returns on failure.
     __Reset();
     __CallUntilHalt(OSSYSTEMPOWER_OFF);
-    __CheckSharedOrder(StepAcpiPrepare);
+    __CheckSharedOrder(StepSleepValues);
+    CHECK(__StepAt(StepInterruptDisable) > __StepAt(StepSleepValues));
+    CHECK(__StepAt(StepSleepRegisters) > __StepAt(StepInterruptDisable));
+    CHECK(__StepCount(StepCacheFlush) == 0);
     CHECK(g_testX86.SleepState == ACPI_STATE_S5);
-    CHECK(__StepAt(StepInterruptDisable) > __StepAt(StepAcpiPrepare));
-    CHECK(__StepAt(StepAcpiEnter) > __StepAt(StepInterruptDisable));
     CHECK(g_testX86.PortWriteCount == 0);
-    CHECK(__Logged("entering ACPI S5 failed"));
+    CHECK(__Logged("the S5 sleep registers were written, but the machine is still on"));
     CHECK(__Logged("could not do the power-off: 1, halting"));
 
-    // A failed preparation does not enter S5.
+    // Without S5 values (deviced found no \_S5, or did not run) there is no
+    // power-off, and no register is written.
     __Reset();
-    g_testX86.PrepareResult = AE_ERROR;
+    g_testX86.SleepValuesResult = OS_ENOENT;
     __CallUntilHalt(OSSYSTEMPOWER_OFF);
-    CHECK(__StepCount(StepAcpiEnter) == 0 && __StepCount(StepInterruptDisable) == 0);
-    CHECK(__Logged("preparing ACPI S5 failed"));
+    CHECK(__StepCount(StepSleepRegisters) == 0 && __StepCount(StepInterruptDisable) == 0);
+    CHECK(__StepCount(StepCacheFlush) == 0);
+    CHECK(__Logged("gave no S5 sleep values"));
+    CHECK(__Logged("could not do the power-off: 8, halting"));
+
+    // A failed register write is logged.
+    __Reset();
+    g_testX86.SleepRegistersResult = OS_ENOTSUPPORTED;
+    __CallUntilHalt(OSSYSTEMPOWER_OFF);
+    CHECK(__Logged("writing the S5 sleep registers failed: 8"));
+    CHECK(!__Logged("the machine is still on"));
+    CHECK(__Logged("could not do the power-off: 1, halting"));
 
     // Without ACPI there is no power-off.
     __Reset();
     g_testX86.AcpiAvailable = ACPI_NOT_AVAILABLE;
     __CallUntilHalt(OSSYSTEMPOWER_OFF);
-    CHECK(__StepCount(StepAcpiPrepare) == 0);
+    CHECK(__StepCount(StepSleepRegisters) == 0);
     CHECK(__Logged("could not do the power-off: 8, halting"));
+    puts("system power: S5 through the kernel's sleep register writes");
+}
+
+static void
+__TestX86(void)
+{
+    __TestX86PowerOff();
 
     // Reboot: the ACPI reset register, then port 0xCF9 (hard reset selected,
     // then started), then the keyboard controller once it takes commands.
@@ -600,11 +621,20 @@ __TestX86(void)
     CHECK(__Logged("the keyboard controller did not reset the machine"));
     CHECK(__Logged("could not do the reboot: 1, halting"));
 
-    // A failed ACPI reset, or no ACPI, goes on to the ports.
+    // A failed ACPI reset, an FADT without a reset register, or no ACPI goes
+    // on to the ports.
     __Reset();
-    g_testX86.ResetResult = AE_NOT_EXIST;
+    g_testX86.ResetResult = OS_EUNKNOWN;
     __CallUntilHalt(OSSYSTEMPOWER_REBOOT);
     CHECK(__Logged("the ACPI reset failed"));
+    CHECK(!__Logged("the ACPI reset did not reset the machine"));
+    CHECK(g_testX86.PortWriteCount == 3);
+    __CheckKeyboardReset();
+    __Reset();
+    g_testX86.ResetResult = OS_ENOENT;
+    __CallUntilHalt(OSSYSTEMPOWER_REBOOT);
+    CHECK(__Logged("the FADT has no reset register"));
+    CHECK(!__Logged("the ACPI reset did not reset the machine"));
     CHECK(g_testX86.PortWriteCount == 3);
     __CheckKeyboardReset();
     __Reset();

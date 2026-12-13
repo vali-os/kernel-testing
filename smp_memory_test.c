@@ -27,6 +27,8 @@ oserr_t MmuCloneVirtualSpace(MemorySpace_t* parent, MemorySpace_t* child, int in
     g_cloned++; return OS_EOK;
 }
 oserr_t MmuDestroyVirtualSpace(MemorySpace_t* space) { CHECK(space != NULL); g_destroyed++; return OS_EOK; }
+// Kernel spaces have no process context, so they hold no interrupts.
+void InterruptReleaseProcess(uuid_t process) { (void)process; abort(); }
 uuid_t CreateHandle(HandleType_t type, HandleDestructorFn grantCleanup, HandleDestructorFn destructor, void* resource) { (void)grantCleanup;
     CHECK(type == HandleTypeMemorySpace);
     if (g_failHandle) return UUID_INVALID;

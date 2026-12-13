@@ -1,6 +1,6 @@
 """Build an SD test program and a test image that starts it.
 
-Four test programs can go into an image, chosen with --program:
+Five test programs can go into an image, chosen with --program:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -11,8 +11,10 @@ Four test programs can go into an image, chosen with --program:
 - v3dtest: the V3D board test in testing/target/v3dtest, for a Raspberry Pi
   build. It asks the V3D driver to clear a render target, to draw a triangle
   with a job that Mesa made, to reset the GPU after a job that hangs on
-  purpose, and to draw the triangle again, and checks the pixels each time. It takes
-  no arguments and writes no file. Its README lists the result lines.
+  purpose, and to draw the triangle again, and checks the pixels each time.
+  Then it checks that the driver's buffers are uncached and that no stale
+  cache line comes back over them. It takes no arguments and writes no
+  file. Its README lists the result lines.
 - glesreadback: the GLES read-back test in testing/target/glesreadback, for a
   Raspberry Pi build. It draws a triangle through Mesa (surfaceless EGL and
   GLES 2) and checks the pixels glReadPixels returns. This script does not
@@ -23,6 +25,15 @@ Four test programs can go into an image, chosen with --program:
   and adds each missing DLL to the ramdisk's bin directory, from the
   build's bin directory or from the directories given with --runtime-dir
   (the SDK's bin directory).
+- hvsprobe: the read-only board check of the display hardware in
+  testing/target/hvsprobe, for a Raspberry Pi build. It is a driver module,
+  not a service: it goes into the ramdisk's modules directory, and deviced
+  starts it for the scaler, the HDMI pixel valves and, on the Pi 5, the
+  IOMMU units. It reads their registers and writes none. Its README lists
+  the result lines. With --display-overlay the image's config.txt also loads
+  the vali-display overlay, which enables the scaler and the pixel valves.
+  Without it the board trees leave them disabled, and on the Pi 5 only the
+  IOMMU units are read.
 
 The programs are never part of the normal build or install tree. This script
 builds the chosen one against a configured and built OS build directory, puts
@@ -32,7 +43,8 @@ to --output, and nothing in the build directory changes, build/disk.img
 included.
 
 processd starts every service it finds in the initial ramdisk during boot,
-so the program runs on every boot of the test image. It gets no command line
+so the program runs on every boot of the test image. A module program
+(hvsprobe) runs when deviced finds a device its manifest names. It gets no command line
 (services only get their API path), so its arguments are built into it as
 one text line, --arguments here. The top of the program's main source file
 (sdtransfer.c or sdtiming.c) lists the options and the result lines.
@@ -61,11 +73,14 @@ Examples:
     python3 testing/sdtransfer_image.py --program glesreadback --build build \\
         --prebuilt build/glesreadback-vali/glesreadback.run \\
         --runtime-dir build/valisdk/aarch64/bin --output build/rpi4-glesreadback.img
+    python3 testing/sdtransfer_image.py --program hvsprobe --display-overlay \\
+        --build build/hvsprobe-rpi5 --output build/v3d-work/stage1/cm5-hvsprobe-display.img
 
 The script refuses to write build/disk.img or any disk.img directly in a
 build directory. Next to the image it writes <image>.json with the program
 name, the arguments and the SHA-256 of the program, the ramdisk and the
-image, and for a prebuilt program the DLLs that were added.
+image, for a prebuilt program the DLLs that were added, and whether
+config.txt loads the vali-display overlays.
 """
 import argparse
 import hashlib
@@ -84,20 +99,23 @@ ROOT = Path(__file__).resolve().parents[1]
 class Program:
     """One test program: its directory under testing/target, its sources,
     and the define that carries its argument line. The program's name is
-    also the name of its DLL and of its service manifest (<name>.yaml).
+    also the name of its DLL and of its manifest (<name>.yaml).
     A program without arguments has no define (None), and then gets no
-    argument line. protocol_sources are generated client sources from the
-    build's protocols directory that the program needs and no library
-    holds. A prebuilt program has no sources here: it is built elsewhere
-    and given with --prebuilt."""
+    argument line. protocol_sources are generated sources from the build's
+    protocols directory that the program needs and no library holds. A
+    prebuilt program has no sources here: it is built elsewhere and given
+    with --prebuilt. kind is SERVICE or MODULE: processd starts a service
+    from the ramdisk's services directory, deviced starts a module (a
+    driver) from its modules directory when a device matches its manifest."""
 
-    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False):
+    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False, kind='service'):
         self.name = name
         self.directory = ROOT / 'testing/target' / name
         self.sources = sources
         self.arguments_define = arguments_define
         self.protocol_sources = protocol_sources
         self.prebuilt = prebuilt
+        self.kind = kind
 
 
 PROGRAMS = {
@@ -107,12 +125,28 @@ PROGRAMS = {
     # library of the OS build, so the program compiles them itself.
     'v3dtest': Program('v3dtest', ('test_run.c', 'test_calls.c', 'test_views.c', 'render_list.c', 'clear.c',
                                    'tiling.c', 'triangle_job_v42.c', 'triangle_job_v71.c', 'triangle_load.c',
-                                   'triangle_image.c', 'triangle.c', 'reset.c', 'v3dtest.c'),
+                                   'triangle_image.c', 'triangle.c', 'reset.c', 'view_cache.c', 'stale.c',
+                                   'session.c', 'v3dtest.c'),
                        protocol_sources=('ctt_graphics_service_client.c', 'ctt_graphics_v3d_service_client.c')),
     # The GLES read-back test is linked with Mesa by testing/glesreadback_build.py.
     'glesreadback': Program('glesreadback', (), prebuilt=True),
+    # The read-only board check of the display hardware is a driver module.
+    # It takes no arguments and serves the driver contract to deviced.
+    'hvsprobe': Program('hvsprobe', ('common.c', 'iommu.c', 'pixelvalve.c', 'scaler.c', 'main_vali.c'),
+                        protocol_sources=('ctt_driver_service_server.c',), kind='module'),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
+
+# The two kinds of program, the entry point the runtime library gives each,
+# and the ramdisk directory each is started from.
+SERVICE = 'service'
+MODULE = 'module'
+ENTRY_POINTS = {SERVICE: '__CrtServiceEntry', MODULE: '__CrtModuleEntry'}
+RAMDISK_DIRECTORIES = {SERVICE: 'services', MODULE: 'modules'}
+
+# The display overlays (boot/rpi/firmware/overlays) and the config.txt
+# section of each. --display-overlay adds them to the image's config.txt.
+DISPLAY_OVERLAYS = (('pi4', 'vali-display-pi4'), ('pi5', 'vali-display-pi5'))
 
 # Libraries a service links against, as in the link line of the services
 # in the OS build (for example build/<arch>/services/served). libddk.lib
@@ -176,7 +210,7 @@ def check_arguments(arguments):
 
 
 def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]):
-    """Compile and link the program as a service DLL. Returns its path."""
+    """Compile and link the program as a service or module DLL. Returns its path."""
     check_arguments(arguments)
     if program.arguments_define is None and arguments:
         raise SystemExit(f'{program.name} takes no arguments')
@@ -201,7 +235,8 @@ def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]
             subprocess.run(command, check=True, stdout=handle, stderr=subprocess.STDOUT, timeout=300)
             objects.append(str(output))
         dll = work / f'{program.name}.dll'
-        command = flags + ['-D_DLL', '-shared', '-Xlinker', '-lldmap', '-Xlinker', '-entry:__CrtServiceEntry',
+        command = flags + ['-D_DLL', '-shared', '-Xlinker', '-lldmap',
+                           '-Xlinker', f'-entry:{ENTRY_POINTS[program.kind]}',
                            '-Xlinker', f'-implib:{work / (program.name + ".dll.lib")}', '-o', str(dll)] + objects
         command += [str(build / 'lib' / library) for library in LINK_LIBRARIES]
         handle.write(' '.join(command) + '\n')
@@ -288,19 +323,22 @@ def runtime_files(build, program_file, runtime_dirs):
 
 def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM], manifest=None,
                  extra_files=()):
-    """Copy the build's ramdisk tree, add the program as a service, and pack it.
+    """Copy the build's ramdisk tree, add the program as a service or module,
+    and pack it.
 
     The tree is build/deploy/hdd/system, the same input the build's own
-    install_prepare target packs. manifest is the service manifest to use,
-    by default <name>.yaml in the program's directory. It is always stored
-    as <name>.yaml, the name processd looks for next to the DLL. extra_files
+    install_prepare target packs. manifest is the manifest to use, by
+    default <name>.yaml in the program's directory. It is always stored as
+    <name>.yaml, the name processd and deviced look for next to the DLL. A
+    service goes into services, a module into modules. extra_files
     holds (source, path in the ramdisk) pairs of more files to add, for
     example a program the test starts."""
     tree = work / 'initrd-root'
     shutil.copytree(build / 'deploy/hdd/system', tree, symlinks=True)
-    shutil.copyfile(dll, tree / 'services' / f'{program.name}.dll')
+    directory = tree / RAMDISK_DIRECTORIES[program.kind]
+    shutil.copyfile(dll, directory / f'{program.name}.dll')
     manifest = manifest or program.directory / f'{program.name}.yaml'
-    shutil.copyfile(manifest, tree / 'services' / f'{program.name}.yaml')
+    shutil.copyfile(manifest, directory / f'{program.name}.yaml')
     for source, target in extra_files:
         destination = tree / target
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -331,6 +369,26 @@ def stage_generic(build, stage, initrd):
     shutil.copyfile(initrd, stage / 'deploy/hdd/boot/initrd.mos')
 
 
+def add_display_overlay(stage):
+    """Makes the staged config.txt load the display overlay of each board.
+
+    The overlays must be in the staged overlays directory, which the build's
+    install_prepare target fills. Each dtoverlay line goes into its own
+    [pi4] or [pi5] section, then [all] is opened again, so the lines come
+    after everything the build's config.txt sets."""
+    config = stage / 'boot-assets/config.txt'
+    for _, overlay in DISPLAY_OVERLAYS:
+        if not (stage / 'boot-assets/overlays' / f'{overlay}.dtbo').is_file():
+            raise SystemExit(f'the build has no overlays/{overlay}.dtbo in boot-assets, run make install_prepare')
+    lines = ['', '# Added by testing/sdtransfer_image.py --display-overlay for the read-only',
+             '# display check (testing/target/hvsprobe). It enables the scaler and the',
+             '# pixel valves that feed HDMI.']
+    for section, overlay in DISPLAY_OVERLAYS:
+        lines += [f'[{section}]', f'dtoverlay={overlay}']
+    lines += ['[all]', '']
+    config.write_text(config.read_text() + '\n'.join(lines))
+
+
 def stage_rpi(build, stage, initrd, log):
     """The files the Raspberry Pi model reads, with the new ramdisk.
 
@@ -357,11 +415,13 @@ def check_output(output, build):
 
 
 def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_DATA_SIZE, keep_work=None,
-                program_name=DEFAULT_PROGRAM, prebuilt=None, runtime_dirs=()):
+                program_name=DEFAULT_PROGRAM, prebuilt=None, runtime_dirs=(), display_overlay=False):
     """Build the program and the test image. Returns the manifest that is
     also written to <output>.json. program_name is a key of PROGRAMS. A
     prebuilt program is not compiled here: prebuilt names its file, and
-    runtime_dirs the directories to take missing DLLs from (runtime_files)."""
+    runtime_dirs the directories to take missing DLLs from (runtime_files).
+    display_overlay makes a Raspberry Pi image's config.txt load the
+    vali-display overlays (add_display_overlay)."""
     program = PROGRAMS[program_name]
     build = build.resolve()
     output = output.resolve()
@@ -374,6 +434,8 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
     cache = read_cache(build)
     rpi = cache['VALI_PLATFORM'] == 'rpi'
     arch = cache['VALI_ARCH']
+    if display_overlay and not rpi:
+        raise SystemExit('--display-overlay is only for a Raspberry Pi build')
     ramdisk_arch = 'arm64' if arch == 'aarch64' else arch
     mkcdk = sdhci_card.find_mkcdk(mkcdk)
     if rpi:
@@ -407,6 +469,9 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
         model = work / 'model.yaml'
         if rpi:
             stage_rpi(build, stage, initrd, logs / 'bundle.log')
+            if display_overlay:
+                add_display_overlay(stage)
+            shutil.copyfile(stage / 'boot-assets/config.txt', logs / 'config.txt')
             model.write_text(rpi_model(model_source.read_text(), data_size))
         else:
             stage_generic(build, stage, initrd)
@@ -422,6 +487,7 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
         shutil.copyfile(dll, logs / f'{program.name}.dll')
         manifest = {
             'program': program.name,
+            'kind': program.kind,
             'image': str(output),
             'image_bytes': output.stat().st_size,
             'image_sha256': sha256(output),
@@ -433,6 +499,7 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
             'prebuilt': str(Path(prebuilt).resolve()) if prebuilt is not None else None,
             'runtime_files': [{'source': str(source), 'ramdisk': '/' + str(target)} for source, target in extra_files],
             'initrd_sha256': sha256(initrd),
+            'display_overlay': display_overlay,
             'model': model_source.name,
             'vali_data': f'vali-data resized to {data_size}' if rpi else 'removed, the SD card provides /data',
             'mkcdk': mkcdk,
@@ -455,12 +522,15 @@ def main():
     parser.add_argument('--data-size', default=RPI_DATA_SIZE, help='Size of the Pi image\'s vali-data partition')
     parser.add_argument('--prebuilt', type=Path,
                         help='The program file of a prebuilt program (glesreadback: testing/glesreadback_build.py)')
+    parser.add_argument('--display-overlay', action='store_true',
+                        help='Raspberry Pi only: config.txt also loads the vali-display overlays (for hvsprobe)')
     parser.add_argument('--runtime-dir', type=Path, action='append', default=[],
                         help='Directory with DLLs a prebuilt program imports, for example the SDK\'s bin directory. '
                              'May be given more than once')
     args = parser.parse_args()
     manifest = build_image(args.build, args.output, args.arguments, args.mkcdk, args.size, args.data_size,
-                           program_name=args.program, prebuilt=args.prebuilt, runtime_dirs=args.runtime_dir)
+                           program_name=args.program, prebuilt=args.prebuilt, runtime_dirs=args.runtime_dir,
+                           display_overlay=args.display_overlay)
     print(json.dumps(manifest, indent=2))
 
 

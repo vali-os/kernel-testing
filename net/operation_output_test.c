@@ -234,7 +234,9 @@ StartSend(Fixture_t* fixture, bool neighborReady, NetOpRef_t* operationOut)
             .MaxRequests = 1, .MaxBytes = PAYLOAD_LENGTH, .MaxReselections = 2,
             .WaitNanoseconds = 10000, .RetryNanoseconds = 100
         },
-        .MaxInterfaces = 1, .MaxRoutes = 1, .MaxAddresses = 1, .MaxTimers = 2, .MaxCommands = 2,
+        // Two routes: the limited broadcast route that the stack adds with
+        // the interface, and the route of the test.
+        .MaxInterfaces = 1, .MaxRoutes = 2, .MaxAddresses = 1, .MaxTimers = 2, .MaxCommands = 2,
         .SourceQuota = 4, .MaxItemsPerPass = 16, .MaxPassNanoseconds = 1000,
         .Now = Clock, .LinkFrameResult = UnexpectedLinkFrameResult
     };

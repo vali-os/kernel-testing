@@ -23,12 +23,13 @@ PSCI_HEADER = ROOT / 'kernel/arch/aarch64/common/psci-power.h'
 RPI_SOURCE = ROOT / 'kernel/arch/aarch64/rpi/power.c'
 X86_SOURCE = ROOT / 'kernel/arch/x86/components/power.c'
 
-# The builds: the define that selects the hook, the hook's source, the test
-# file that builds it as its own translation unit, and more sources to link.
+# The builds: a name, the define that selects the hook, more defines, the
+# hook's source, the test file that builds it as its own translation unit,
+# and more sources to link.
 RPI_EXTRA_SOURCES = ('kernel/devicetree/tree.c', 'kernel/devicetree/resources.c', 'librt/libfdt/parser.c')
-BUILDS = (('POWER_HOOK_PSCI', PSCI_SOURCE, 'testing/system_power_psci.c', ()),
-          ('POWER_HOOK_X86', X86_SOURCE, 'testing/system_power_x86.c', ()),
-          ('POWER_HOOK_RPI', RPI_SOURCE, 'testing/system_power_rpi.c', RPI_EXTRA_SOURCES))
+BUILDS = (('psci', 'POWER_HOOK_PSCI', (), PSCI_SOURCE, 'testing/system_power_psci.c', ()),
+          ('x86', 'POWER_HOOK_X86', (), X86_SOURCE, 'testing/system_power_x86.c', ()),
+          ('rpi', 'POWER_HOOK_RPI', (), RPI_SOURCE, 'testing/system_power_rpi.c', RPI_EXTRA_SOURCES))
 
 # Each mutation puts a plausible mistake into one source and must make the
 # test fail: (source, define that names it, text, replacement, reason).
@@ -158,15 +159,28 @@ MUTATIONS = (
      '    if (0) {\n        ERROR("ArchSystemPower: no power management block',
      'a reset without a block writes to no registers'),
     (X86_SOURCE, 'HOOK_SOURCE',
-     '    status = AcpiEnterSleepStatePrep(ACPI_STATE_S5);', '    status = AE_OK;',
-     'S5 is entered without the preparation'),
-    (X86_SOURCE, 'HOOK_SOURCE',
-     '    InterruptDisable();\n    status = AcpiEnterSleepState(ACPI_STATE_S5);',
-     '    status = AcpiEnterSleepState(ACPI_STATE_S5);',
-     'S5 is entered with interrupts enabled'),
-    (X86_SOURCE, 'HOOK_SOURCE',
-     '        ACPI_STATUS acpiStatus = AcpiReset();', '        ACPI_STATUS acpiStatus = AE_NOT_EXIST;',
+     '        oserr = AcpiResetRegisterWrite();', '        oserr = OS_ENOENT;',
      'the ACPI reset register is never tried'),
+    (X86_SOURCE, 'HOOK_SOURCE',
+     '        } else if (oserr != OS_EOK) {\n            WARNING("ArchSystemPower: the ACPI reset failed',
+     '        } else if (0) {\n            WARNING("ArchSystemPower: the ACPI reset failed',
+     'a failed ACPI reset is taken as written'),
+    (X86_SOURCE, 'HOOK_SOURCE',
+     '    oserr = AcpiSleepValuesGet(ACPI_STATE_S5, &sleepTypeA, &sleepTypeB);\n    if (oserr != OS_EOK) {',
+     '    oserr = AcpiSleepValuesGet(ACPI_STATE_S5, &sleepTypeA, &sleepTypeB);\n    if (0) {',
+     'S5 is entered without the S5 values'),
+    (X86_SOURCE, 'HOOK_SOURCE',
+     '    InterruptDisable();\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     '    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     'the sleep registers are written with interrupts enabled'),
+    (X86_SOURCE, 'HOOK_SOURCE',
+     '    InterruptDisable();\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     '    InterruptDisable();\n    { extern void __wbinvd(void); __wbinvd(); }\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     'the caches are written back at S5, which ACPICA does not do'),
+    (X86_SOURCE, 'HOOK_SOURCE',
+     '    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);\n    if (oserr != OS_EOK) {',
+     '    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);\n    if (0) {',
+     'a failed sleep register write is taken as written'),
     (X86_SOURCE, 'HOOK_SOURCE',
      '    oserr = __ResetThroughControlRegister();\n', '    oserr = OS_EUNKNOWN;\n',
      'port 0xCF9 is never tried'),
@@ -243,10 +257,11 @@ def fixture(mode):
     return header + reserve + data + strings
 
 
-def compile_command(binary, define, hook_test, extra_sources=(), fixtures=None):
+def compile_command(binary, define, defines, hook_test, extra_sources=(), fixtures=None):
     command = [os.environ.get('CC', 'clang'), '-std=gnu11', '-fms-extensions',
                '-DMOLLENOS', '-DVALI', '-D__LIBDS_KERNEL__', '-D__OSCONFIG_ACPI_SUPPORT', '-DKERNELAPI=',
                '-DKERNELABI=', '-DSERVICEAPI=', '-DSERVICEABI=', '-D__time64_t=int64_t', f'-D{define}',
+               *[f'-D{extra}' for extra in defines],
                '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                '-Wno-unused-function', '-Wno-sign-compare', '-Wno-macro-redefined',
                '-Wno-unknown-warning-option', '-g', '-fsanitize=address,undefined',
@@ -273,11 +288,12 @@ def main():
         for mode in ('pm', 'disabled', 'missing', 'short', 'no-ranges', 'bad-controller'):
             (fixtures / f'{mode}.dtb').write_bytes(fixture(mode))
         commands = {}
-        for define, source, hook_test, extra_sources in BUILDS:
-            binary = output / define
+        for name, define, defines, source, hook_test, extra_sources in BUILDS:
+            binary = output / name
             trees = fixtures if define == 'POWER_HOOK_RPI' else None
-            commands[source] = (compile_command(binary, define, hook_test, extra_sources, trees), binary)
-            subprocess.run(commands[source][0], check=True)
+            command = compile_command(binary, define, defines, hook_test, extra_sources, trees)
+            commands.setdefault(source, []).append((command, binary))
+            subprocess.run(command, check=True)
             subprocess.run([str(binary)], check=True)
         if not args.mutation_check:
             return
@@ -298,19 +314,27 @@ def main():
                 hook = output / 'mutant-power-psci.c'
                 hook.write_text(PSCI_SOURCE.read_text())
                 mutant = hook
-            # The shared code is tested by every build, a hook by its own.
+            # The shared code is tested by every build, and each build must
+            # catch the change. A hook is tested by its own builds.
             # The PSCI header is used by the generic hook and the Raspberry Pi hook.
             if source == POWER_SOURCE:
-                builds = commands.values()
+                builds = [build for group in commands.values() for build in group]
             elif source == PSCI_HEADER:
-                builds = (commands[PSCI_SOURCE],)
+                builds = commands[PSCI_SOURCE]
             else:
-                builds = (commands[source],)
+                builds = commands[source]
+            caught = 0
             for command, binary in builds:
-                subprocess.run(command + [f'-D{macro}="{mutant}"'], check=True)
+                compiled = subprocess.run(command + [f'-D{macro}="{mutant}"'], capture_output=True)
+                if compiled.returncode != 0:
+                    raise RuntimeError('mutation does not build: ' + reason + '\n' + compiled.stderr.decode())
                 result = subprocess.run([str(binary)], capture_output=True, timeout=60)
-                if result.returncode == 0:
+                if result.returncode != 0:
+                    caught += 1
+                elif source == POWER_SOURCE:
                     raise RuntimeError('Undetected regression: ' + reason)
+            if caught == 0:
+                raise RuntimeError('Undetected regression: ' + reason)
             print('Rejected mutation: ' + reason, flush=True)
 
 

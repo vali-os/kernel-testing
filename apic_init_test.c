@@ -140,25 +140,19 @@ GetMachine(void)
     return &machine;
 }
 
-ACPI_STATUS
-AcpiGetTable(
-    _In_  char*               signature,
-    _In_  UINT32              instance,
-    _Out_ ACPI_TABLE_HEADER** table)
+oserr_t
+AcpiTableFind(
+    _In_  const char*               signature,
+    _In_  uint32_t                  instance,
+    _Out_ const ACPI_TABLE_HEADER** table)
 {
-    return AE_NOT_FOUND;
+    return OS_ENOENT;
 }
 
 int
 AcpiAvailable(void)
 {
     return ACPI_AVAILABLE;
-}
-
-void
-AcpiPutTable(
-    _In_ ACPI_TABLE_HEADER* table)
-{
 }
 
 int

@@ -77,7 +77,11 @@ resolves the GIC with the kernel; allocation explicitly validates that controlle
 again. A provider attachment checks process, device, INTID and trigger flags. The
 kernel owns mask/unmask, handler synchronization and EOI. No provider completion
 callback is needed for a direct SPI. The platform owner retains each attachment
-until Close succeeds; uncertain replies keep cleanup retryable. PCI/manual INTx
+until Close succeeds; uncertain replies keep cleanup retryable. The leases are
+kept by `services/deviced/core/interrupt-leases.c`, which the ACPI device bus
+uses too. The `lease-*` mutations of `shared-tree-test.sh --mutation-check`
+change that file and must be caught through the platform bus.
+`testing/acpi/acpi_bus_test.py --mutation-check` changes it for the ACPI bus. PCI/manual INTx
 allocations retain their previous routing behavior. GPIO/cascaded domains require
 their own interrupt providers.
 

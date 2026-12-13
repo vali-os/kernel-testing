@@ -255,7 +255,8 @@ __ExpectListSeen(
     static struct V3dClearLists expected;
     uint32_t                    i;
 
-    assert(V3dClearBuildLists(clear->Version, clear->ListAddress, clear->TargetAddress, &expected) == OS_EOK);
+    assert(V3dClearBuildLists(clear->Version, clear->ListAddress, clear->TargetAddress, V3D_CLEAR_COLOR,
+        V3D_CLEAR_SUPERTILE_ONCE, &expected) == OS_EOK);
     assert(memcmp(start->List, expected.Bytes, V3D_CLEAR_LIST_BYTES) == 0);
     for (i = V3D_CLEAR_LIST_BYTES; i < V3D_RESET_LIST_BYTES; i++) {
         bool inHangList = i >= V3D_RESET_HANG_LIST_OFFSET &&

@@ -12,15 +12,14 @@ UNITS = ROOT / "kernel/arch/aarch64/smmu/units.c"
 IOMMU = ROOT / "kernel/arch/aarch64/smmu/iommu.c"
 
 
-def host_run(output, mutant=None, mutation=None, interpreter="KERNEL"):
+def host_run(output, mutant=None, mutation=None):
     """Build the test with the production files and run it.
 
     mutant is None or a (production file, mutant copy) pair. The copy then
-    stands in for that file. interpreter is the side that runs AML in the
-    build (cmake/AcpiInterpreter.cmake): KERNEL or DEVICED.
+    stands in for that file.
     """
     flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
-             "-D__OSCONFIG_ACPI_INTERPRETER_" + interpreter,
+             "-D__OSCONFIG_ACPI_SUPPORT",
              "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
              "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
              "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
@@ -47,21 +46,21 @@ def host_run(output, mutant=None, mutation=None, interpreter="KERNEL"):
 
 
 def compile_targets(output):
-    """Build the production files with the Vali compiler, with and without the option."""
+    """Build the production files with the Vali compiler: as in a generic AArch64
+    build with ACPI, and iommu.c as in a Raspberry Pi build, without ACPI and
+    without SMMU units."""
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     flags = [compiler, "--target=aarch64-uml-vali", "-std=gnu11", "-fms-extensions",
              "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Werror", "-march=armv8-a",
-             "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT"]
+             "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
-    kernel = "-D__OSCONFIG_ACPI_INTERPRETER_KERNEL"
-    builds = (("units", UNITS, ["-DVALI_ARM64_SMMU", kernel]),
-              ("iommu-on", IOMMU, ["-DVALI_ARM64_SMMU", kernel]),
-              ("iommu-on-deviced", IOMMU, ["-DVALI_ARM64_SMMU", "-D__OSCONFIG_ACPI_INTERPRETER_DEVICED"]),
-              ("iommu-off", IOMMU, [kernel]),
-              ("iommu-selftest", IOMMU, ["-DVALI_ARM64_SMMU_SELFTEST", kernel]))
+    acpi = "-D__OSCONFIG_ACPI_SUPPORT"
+    builds = (("units", UNITS, ["-DVALI_ARM64_SMMU", acpi]),
+              ("iommu-on", IOMMU, ["-DVALI_ARM64_SMMU", acpi]),
+              ("iommu-rpi", IOMMU, []))
     for name, source, extra in builds:
         subprocess.run(flags + extra + ["-c", str(source), "-o", str(output / (name + ".obj"))], check=True)
     print("Arm SMMU units: AArch64 production compilation passed", flush=True)
@@ -74,7 +73,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vali-smmu-units-") as directory:
         output = Path(directory)
         host_run(output)
-        host_run(output, interpreter="DEVICED")
         compile_targets(output)
         if not args.mutation_check:
             return
@@ -170,9 +168,6 @@ def main():
              "status = DMAIOMMUBootUnitsGetState(range->UnitIndex, &state);"),
             ("report no limit for a translated root", UNITS,
              "*addressLimitOut = root->AddressLimit;", "*addressLimitOut = UINT64_MAX;"),
-            ("skip the window lookup", IOMMU,
-             "return AcpiPciGetMemoryWindows(segment, bus, windows, capacity, countOut);",
-             "return OS_ENOTSUPPORTED;"),
             ("skip the route lookup", IOMMU,
              "return ArmSMMUUnitsResolvePci(segment, requesterId, routeOut);",
              "return OS_ENOTSUPPORTED;"),
@@ -184,6 +179,46 @@ def main():
              "(void)unit;\n    (void)faults;\n    (void)capacity;\n    *countOut = 0;\n    return OS_EOK;"),
             ("hand out no backend", UNITS,
              "return SMMUv3UnitGetBackend(unit);", "(void)unit;\n    return NULL;"),
+            # D20: a named component behind an MMU-500 that is not started.
+            ("read a unit again for every question", UNITS,
+             "    if (g_firmwareStates[unitIndex] != NULL) {\n        return g_firmwareStates[unitIndex];",
+             "    if (g_firmwareStates[unitIndex] != NULL && false) {\n        return g_firmwareStates[unitIndex];"),
+            ("log the read only after it", UNITS,
+             "    WARNING(\"smmu: reading MMU-500 at 0x%llx (read-only) for %s\",\n"
+             "            (unsigned long long)description->RegisterBase, path);\n"
+             "    registers = Arm64MapDevice(description->RegisterBase, description->RegisterLength);",
+             "    registers = Arm64MapDevice(description->RegisterBase, description->RegisterLength);\n"
+             "    WARNING(\"smmu: reading MMU-500 at 0x%llx (read-only) for %s\",\n"
+             "            (unsigned long long)description->RegisterBase, path);"),
+            ("judge a unit that is not an MMU-500", UNITS,
+             "if (description->Kind != ArmSMMU500 || g_bootIndexes[unitIndex] != __ARM_SMMU_NO_BOOT_INDEX) {",
+             "if (g_bootIndexes[unitIndex] != __ARM_SMMU_NO_BOOT_INDEX) {"),
+            ("use an unreadable unit", UNITS,
+             "    if (state->Kind != SMMU500FirmwareUnitRead) {\n        WARNING(\"smmu: %s: no DMA route, the MMU-500",
+             "    if (state->Kind != SMMU500FirmwareUnitRead && false) {\n        WARNING(\"smmu: %s: no DMA route, the MMU-500"),
+            ("check only the first stream", UNITS,
+             "    for (uint32_t i = 0; i < route->RequesterCount; i++) {\n        verdict =",
+             "    for (uint32_t i = 0; i < 1; i++) {\n        verdict ="),
+            ("pass a failing stream", UNITS,
+             "        if (!SMMU500StreamVerdictIsDirect(verdict)) {", "        if (!SMMU500StreamVerdictIsDirect(verdict) && false) {"),
+            ("check only the first unit", UNITS,
+             "        status = __CheckUnitStreams(unit, path, &route);\n        if (status != OS_EOK) {\n            break;\n        }",
+             "        status = __CheckUnitStreams(unit, path, &route);\n        break;"),
+            ("go on after a failing unit", UNITS,
+             "        status = __CheckUnitStreams(unit, path, &route);\n        if (status != OS_EOK) {\n            break;\n        }",
+             "        if (__CheckUnitStreams(unit, path, &route) != OS_EOK) {\n            status = OS_ENOTSUPPORTED;\n        }"),
+            ("accept unusable IORT mappings", UNITS,
+             "            WARNING(\"smmu: %s: no DMA route, its IORT mappings can't be used (%u)\", path, status);\n"
+             "            status = OS_ENOTSUPPORTED;\n            break;",
+             "            status = OS_EOK;\n            continue;"),
+            ("accept a device with no unit", UNITS,
+             "    if (status == OS_EOK && units == 0) {", "    if (status == OS_EOK && units == 0 && false) {"),
+            ("give a named component behind an SMMU no check", IOMMU,
+             "        status = ArmSMMUUnitsCheckNamedComponent(path);",
+             "        status = OS_EOK;"),
+            ("give a named component behind an SMMU no route", IOMMU,
+             "        status = ArmSMMUUnitsCheckNamedComponent(path);",
+             "        status = ArmSMMUUnitsCheckNamedComponent(path) == OS_EOK ? OS_ENOTSUPPORTED : OS_ENOTSUPPORTED;"),
         )
         for name, source, before, after in mutations:
             original = source.read_text()

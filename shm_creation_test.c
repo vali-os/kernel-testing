@@ -196,6 +196,18 @@ SystemMemoryReleaseAllocation(
     return OS_ENOTSUPPORTED;
 }
 
+// Only uncached storage (SHMCreateStorage) does cache work, and this test
+// creates none. uncached_allocation_test.c covers it.
+void
+CpuDataCacheCleanInvalidate(
+    _In_ uintptr_t physical,
+    _In_ size_t    length)
+{
+    (void)physical;
+    (void)length;
+    assert(false);
+}
+
 static void
 __DrainJanitor(void)
 {

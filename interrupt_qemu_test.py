@@ -16,6 +16,13 @@ the self-test driver that follows a release gets no higher LPI than its
 first one (a released LPI is given out again). With --edu the driver also
 checks the two ITS claims of docs/gic-its-lpi-design.md on AArch64, and the
 run requires both of its PASS lines there, and its skip line on AMD64.
+
+With --end-with-interrupts (and --edu) the image must be built with
+VALI_EDU_END_WITH_INTERRUPTS=ON. The EDU driver then ends its process at the
+end with its interrupt group bound and enabled, and a DMA transfer started
+whose completion message is due 100 ms later. The run requires the kernel's
+cleanup line for one group with no failures after the driver's last line, no
+error line after it, and the boot still running and logging afterwards.
 """
 import argparse
 import json
@@ -58,6 +65,49 @@ EDU_CLAIM_LINES = {
     'amd64': ('EDU MSI claims: skipped',),
 }
 EDU_STALE_MESSAGE = re.compile(r'EDU MSI claim 1: PASS .*the stale message was (dropped|delivered) after enable')
+
+# The EDU driver's last line before it ends with an enabled interrupt, and the
+# kernel's line for the cleanup of a process that held interrupts
+# (InterruptReleaseProcess in kernel/interrupts/group.c). Serial lines start
+# with the time since boot in milliseconds.
+EDU_END_LINE = 'EDU MSI end with interrupts: ending the driver'
+RELEASE_LINE = re.compile(r'InterruptReleaseProcess: process (\d+): released (\d+) groups and (\d+) bus callbacks, '
+                          r'disabled (\d+) groups of other processes, (\d+) failures')
+SERIAL_TIME = re.compile(r'^(\d{9}) \[(\w+)-', re.M)
+
+
+def check_end_with_interrupts(text):
+    """Check the cleanup after the EDU driver ended with an enabled interrupt.
+
+    Requires the driver's last line, then exactly one cleanup line of the
+    kernel for one group, no bus callbacks, no groups of other processes and
+    no failures, no error line from the driver's last line on, and at least
+    one log line after the cleanup line, as a sign that the system still runs.
+    Returns the measured times and the problems found.
+    """
+    problems = []
+    end = text.find(EDU_END_LINE)
+    if end < 0:
+        return {'problems': ['the EDU driver never ended with an enabled interrupt']}
+    end = text.rfind('\n', 0, end) + 1
+    releases = list(RELEASE_LINE.finditer(text, end))
+    if len(releases) != 1:
+        return {'problems': [f'expected one InterruptReleaseProcess line after the driver ended, found {len(releases)}']}
+    release = releases[0]
+    if [int(value) for value in release.groups()[1:]] != [1, 0, 0, 0]:
+        problems.append('unexpected cleanup line: ' + release[0])
+    times = {match.start(): (int(match[1]), match[2]) for match in SERIAL_TIME.finditer(text, end)}
+    errors = [position for position, (_, level) in times.items() if level == 'error']
+    if errors:
+        line = text[errors[0]:text.find('\n', errors[0])]
+        problems.append(f'{len(errors)} error lines after the driver ended, the first: {line}')
+    release_line = text.rfind('\n', 0, release.start()) + 1
+    later = [position for position in times if position > release_line]
+    if not later:
+        problems.append('no log line after the cleanup line')
+    return {'process': int(release[1]), 'driver_end_ms': times[end][0],
+            'cleanup_ms': times[release_line][0], 'cleanup_delay_ms': times[release_line][0] - times[end][0],
+            'lines_after_cleanup': len(later), 'problems': problems}
 
 
 def check_lpi_reuse(text, devices):
@@ -126,6 +176,9 @@ def main():
     parser.add_argument('--no-hpet', action='store_true')
     parser.add_argument('--edu', action='store_true',
                         help='Attach EDU and require the PCI MSI driver self-test')
+    parser.add_argument('--end-with-interrupts', action='store_true',
+                        help='With --edu, require the kernel cleanup after the EDU driver ended with an '
+                             'enabled interrupt (VALI_EDU_END_WITH_INTERRUPTS=ON images)')
     parser.add_argument('--rocker', action='store_true',
                         help='Attach Rocker and require the PCI MSI-X driver self-test')
     parser.add_argument('--kernel-selftest', action='store_true',
@@ -141,6 +194,8 @@ def main():
     args = parser.parse_args()
     if args.intx and not args.disk:
         parser.error('--intx requires --disk to exercise storage interrupts')
+    if args.end_with_interrupts and not args.edu:
+        parser.error('--end-with-interrupts requires --edu')
     debug = args.debug_state or args.debug_exceptions
     if args.arch == 'arm64' and (args.no_hpet or args.kernel_selftest or debug):
         parser.error('--no-hpet, --kernel-selftest and the debug options require AMD64')
@@ -171,7 +226,9 @@ def main():
         command += ['-drive', f'if=none,id=osdisk,format=raw,snapshot=on,file={args.disk.resolve().as_posix()}',
                     '-device', 'virtio-blk-pci,drive=osdisk' + (',vectors=0' if args.intx else '')]
     if args.edu:
-        command += ['-device', 'edu']
+        # The DMA message of --end-with-interrupts comes from a buffer above
+        # EDU's default 28-bit DMA limit (RAM starts at 1 GiB on QEMU virt).
+        command += ['-device', 'edu,dma_mask=0xffffffffffffffff' if args.end_with_interrupts else 'edu']
     if args.rocker:
         command += ['-device', 'rocker,name=msix-test']
     if args.trace_events:
@@ -284,7 +341,9 @@ def main():
                     if args.arch == 'arm64':
                         modes = (['MSI'] if args.edu else []) + (['MSI-X'] if args.rocker else [])
                         its = check_its_delivery(text, modes, errors)
-                    result = {'pass': its is None or not its['problems'],
+                    ended = check_end_with_interrupts(text) if args.end_with_interrupts else None
+                    result = {'pass': (its is None or not its['problems']) and (ended is None or not ended['problems']),
+                              'end_with_interrupts': ended,
                               'arch': args.arch, 'its': its, 'edu_claims': claims,
                               'edu_stale_message': next((match[1] for match in EDU_STALE_MESSAGE.finditer(text)),
                                                         None),
@@ -298,7 +357,8 @@ def main():
                     (args.output / 'results.json').write_text(json.dumps(result, indent=2))
                     print(f'SMP={args.smp}: boot observation complete; serial log: {serial}', flush=True)
                     if not result['pass']:
-                        raise RuntimeError(f"ITS delivery checks failed: {its['problems']}")
+                        raise RuntimeError(f"Checks failed: ITS {its and its['problems']}, "
+                                           f"end with interrupts {ended and ended['problems']}")
                     return
                 time.sleep(1)
             raise RuntimeError(f'No completed self-test boot before timeout; see {serial}')
