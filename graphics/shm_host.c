@@ -27,6 +27,31 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+#define syscall4(number, ...) (number)
+enum __TestSyscall {
+    __SC_SHM_CREATE         = Syscall_SHMCreate(0, 0),
+    __SC_SHM_ATTACH_TOKEN   = Syscall_SHMAttachToken(0, 0),
+    __SC_SHM_MAP            = Syscall_SHMMap(0, 0, 0, 0),
+    __SC_SHM_DETACH         = Syscall_SHMDetach(0),
+    __SC_GRANT_TOKEN_CREATE = Syscall_GrantTokenCreate(0, 0, 0),
+    __SC_GRANT_TOKEN_REVOKE = Syscall_GrantTokenRevoke(0),
+    __SC_SHM_ACCESS_CREATE  = Syscall_ShmAccessCreate(0, 0, 0, 0),
+    __SC_SHM_ACCESS_BEGIN   = Syscall_ShmAccessBegin(0, 0, 0),
+    __SC_SHM_ACCESS_END     = Syscall_ShmAccessEnd(0, 0, 0),
+    __SC_RESOURCE_RELEASE   = Syscall_ResourceRelease(0)
+};
+#undef syscall1
+#undef syscall2
+#undef syscall3
+#undef syscall4
+
 enum __HostAccessState {
     __HostAccessIdle,
     __HostAccessReading,
@@ -524,27 +549,27 @@ _syscall(
     // These numbers are the SHM and grant entries in internal/_syscalls.h. The
     // real libos wrappers build every request; only the kernel is replaced.
     switch (function) {
-        case 54:
+        case __SC_SHM_CREATE:
             return __Create((void*)(uintptr_t)arg0, (void*)(uintptr_t)arg1);
-        case 55:
+        case __SC_SHM_ATTACH_TOKEN:
             return GraphicsShmHostAttachToken((void*)(uintptr_t)arg0, (void*)(uintptr_t)arg1);
-        case 57:
+        case __SC_SHM_MAP:
             return GraphicsShmHostMapView((void*)(uintptr_t)arg0, (size_t)arg1, (size_t)arg2, (unsigned int)arg3);
-        case 60:
+        case __SC_SHM_DETACH:
             return __Release((void*)(uintptr_t)arg0);
-        case 70:
+        case __SC_GRANT_TOKEN_CREATE:
             return GraphicsShmHostExportToken((uuid_t)arg0, (void*)(uintptr_t)arg1, (void*)(uintptr_t)arg2);
-        case 71:
+        case __SC_GRANT_TOKEN_REVOKE:
             return GraphicsShmHostRevokeToken((uuid_t)arg0);
-        case 86:
+        case __SC_SHM_ACCESS_CREATE:
             return __Open((uuid_t)arg0, (size_t)arg1, (size_t)arg2, (void*)(uintptr_t)arg3);
-        case 87:
+        case __SC_SHM_ACCESS_BEGIN:
             assert(arg0 == 0);
             return __Begin((uuid_t)arg1, (void*)(uintptr_t)arg2);
-        case 88:
+        case __SC_SHM_ACCESS_END:
             assert(arg1 == SHMAccessCpu && arg2 == 0);
             return __End((uuid_t)arg0);
-        case 89:
+        case __SC_RESOURCE_RELEASE:
             return __Close((uuid_t)arg0);
         default:
             assert(0 && "unexpected kernel request in graphics SHM fixture");

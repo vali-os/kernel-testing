@@ -46,6 +46,25 @@ GetNativeHandle(int descriptor)
     return descriptor;
 }
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+enum __TestSyscall {
+    __SC_INTERRUPT_ALLOCATE    = Syscall_InterruptAllocate(0, 0),
+    __SC_INTERRUPT_BIND        = Syscall_InterruptBind(0, 0),
+    __SC_INTERRUPT_ENABLE      = Syscall_InterruptEnable(0),
+    __SC_INTERRUPT_DISABLE     = Syscall_InterruptDisable(0),
+    __SC_INTERRUPT_RELEASE     = Syscall_InterruptRelease(0),
+    __SC_INTERRUPT_GET_MESSAGE = Syscall_InterruptGetMessage(0, 0, 0)
+};
+#undef syscall1
+#undef syscall2
+#undef syscall3
+
 SCTYPE
 syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
 {
@@ -53,20 +72,20 @@ syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
     InterruptGroupResult_t* result = (void*)second;
     InterruptBindRequest_t* bind = (void*)second;
 
-    if (number == 19) {
+    if (number == __SC_INTERRUPT_BIND) {
         CHECK(first == 1023 && g_kernelAllocated && !g_enabled);
-        if (g_failCall == 19 && (int)bind->Index == g_failIndex) {
+        if (g_failCall == __SC_INTERRUPT_BIND && (int)bind->Index == g_failIndex) {
             return OS_EOOM;
         }
         CHECK(bind->Index < g_count);
         g_bound |= 1U << bind->Index;
         return OS_EOK;
     }
-    CHECK(number == 18 && !g_kernelAllocated);
+    CHECK(number == __SC_INTERRUPT_ALLOCATE && !g_kernelAllocated);
     if (request->Kind == InterruptSourceMessage) {
         CHECK(request->ControllerID == 91);
     }
-    if (g_failCall == 18) {
+    if (g_failCall == __SC_INTERRUPT_ALLOCATE) {
         return OS_EOOM;
     }
     g_count = 1;
@@ -88,8 +107,8 @@ syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
 SCTYPE
 syscall3(SCTYPE number, SCTYPE handle, SCTYPE index, SCTYPE output)
 {
-    CHECK(number == 24 && handle == 1023 && g_kernelAllocated && index < g_count);
-    if (g_failCall == 24 && (int)index == g_failIndex) {
+    CHECK(number == __SC_INTERRUPT_GET_MESSAGE && handle == 1023 && g_kernelAllocated && index < g_count);
+    if (g_failCall == __SC_INTERRUPT_GET_MESSAGE && (int)index == g_failIndex) {
         return OS_EUNKNOWN;
     }
     *(DeviceInterruptMessage_t*)output = (DeviceInterruptMessage_t) {
@@ -105,10 +124,10 @@ syscall1(SCTYPE number, SCTYPE handle)
     if (number == g_failCall) {
         return OS_EUNKNOWN;
     }
-    if (number == 20) {
+    if (number == __SC_INTERRUPT_ENABLE) {
         CHECK(g_bound == (1U << g_count) - 1);
         g_enabled = 1;
-    } else if (number == 21) {
+    } else if (number == __SC_INTERRUPT_DISABLE) {
         CHECK(g_state == NULL || g_state->Setup < PciMsixMayDeliver);
         g_enabled = 0;
         if (g_unbindFailure) {
@@ -116,7 +135,7 @@ syscall1(SCTYPE number, SCTYPE handle)
         }
         g_bound = 0;
     } else {
-        CHECK(number == 23 && !g_enabled && !g_bound && !g_msiReserved && g_state == NULL);
+        CHECK(number == __SC_INTERRUPT_RELEASE && !g_enabled && !g_bound && !g_msiReserved && g_state == NULL);
         g_kernelAllocated = 0;
     }
     return OS_EOK;
@@ -323,7 +342,7 @@ main(void)
     }
     for (index = 0; index < 3; index++) {
         interrupt = __DdkSetup();
-        g_failCall = 24;
+        g_failCall = __SC_INTERRUPT_GET_MESSAGE;
         g_failIndex = index;
         g_releaseFailure = 1;
         CHECK(DeviceInterruptAllocatePci(&interrupt, 2, 3, INTERRUPT_STRATEGY_MSIX, &count) == OS_EUNKNOWN);
@@ -331,30 +350,30 @@ main(void)
         __Gone(&interrupt);
         interrupt = __DdkSetup();
         __AllocateDdk(&interrupt);
-        g_failCall = 19;
+        g_failCall = __SC_INTERRUPT_BIND;
         g_failIndex = index;
         CHECK(DeviceInterruptEnable(&interrupt) == OS_EOOM);
         CHECK(!g_enabled && !g_bound);
         __Gone(&interrupt);
     }
-    for (call = 20; call <= 23; call++) {
-        // Slot 22 is now line-source resolution, not a lifecycle operation.
-        if (call == 22) {
-            continue;
-        }
+    // Enable fails an enable, Disable and Release fail a destroy.
+    const int lifecycleCalls[] = { __SC_INTERRUPT_ENABLE, __SC_INTERRUPT_DISABLE, __SC_INTERRUPT_RELEASE };
+    for (size_t i = 0; i < sizeof(lifecycleCalls) / sizeof(lifecycleCalls[0]); i++) {
+        call = lifecycleCalls[i];
         interrupt = __DdkSetup();
         __AllocateDdk(&interrupt);
-        if (call != 20) {
+        if (call != __SC_INTERRUPT_ENABLE) {
             CHECK(DeviceInterruptEnable(&interrupt) == OS_EOK);
         }
         g_failCall = call;
-        CHECK((call == 20 ? DeviceInterruptEnable(&interrupt) : DeviceInterruptDestroy(&interrupt)) == OS_EUNKNOWN);
+        CHECK((call == __SC_INTERRUPT_ENABLE ? DeviceInterruptEnable(&interrupt) : DeviceInterruptDestroy(&interrupt))
+              == OS_EUNKNOWN);
         CHECK(g_kernelAllocated);
         __Gone(&interrupt);
     }
     interrupt = __DdkSetup();
     __AllocateDdk(&interrupt);
-    g_failCall = 19;
+    g_failCall = __SC_INTERRUPT_BIND;
     g_failIndex = 1;
     g_unbindFailure = 1;
     CHECK(DeviceInterruptEnable(&interrupt) == OS_EOOM);

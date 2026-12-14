@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
         binary = Path(temporary) / name
         command = flags + extra + ['-DTEST_' + name.upper() + '_HOOK',
                                    str(ROOT / 'testing/acpi/early_init_test.c'),
-                                   str(ROOT / 'kernel/acpi/early_init.c')]
+                                   str(ROOT / 'kernel/firmware/acpi/init.c')]
         if hook:
             command.append(str(ROOT / hook))
         if name == 'arm64':

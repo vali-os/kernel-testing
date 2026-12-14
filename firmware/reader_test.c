@@ -207,6 +207,10 @@ main(void)
     CHECK(!strcmp(provider.View.Name, "provider"));
     CHECK(FdtFindResources(tree, 3, &provider) == OS_ENOENT);
     CHECK(provider.Phandle == 2);
+    // No node has phandle 3, and the node with phandle 2 is enabled.
+    CHECK(!FdtPhandleIsDisabled(tree, 3));
+    CHECK(!FdtPhandleIsDisabled(tree, 2));
+    CHECK(!FdtPhandleIsDisabled(tree, 0));
     CHECK(g_Diagnostics.Warnings == 1 && g_Diagnostics.Errors == 0);
     CHECK(strstr(g_Diagnostics.Message, "FdtFindResources") != NULL);
     memset(&g_Diagnostics, 0, sizeof(g_Diagnostics));
@@ -251,6 +255,10 @@ main(void)
     size = __ReaderFixtureBuild(&fixture, 1);
     CHECK(FdtTreeCreate(fixture.Bytes, size, &tree) == OS_EOK);
     CHECK(FdtFindResources(tree, 2, &provider) == OS_ENOENT);
+    // The node with phandle 2 is disabled now. A phandle that no node has
+    // is still not reported as disabled.
+    CHECK(FdtPhandleIsDisabled(tree, 2));
+    CHECK(!FdtPhandleIsDisabled(tree, 3));
     FdtTreeRelease(tree);
     __ReaderWord(fixture.Bytes + fixture.ProviderPhandle, 1);
     CHECK(FdtTreeCreate(fixture.Bytes, size, &tree) == OS_EOK);

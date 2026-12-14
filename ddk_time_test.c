@@ -39,9 +39,10 @@ static int g_spinlockDepth;
 static unsigned int g_warnings;
 static unsigned int g_errors;
 
-// The UTC clock that timespec_get reads, and whether it fails.
-static struct timespec g_utc;
-static bool            g_utcFails;
+// The monotonic clock that timespec_get reads for usched deadlines, and
+// whether it fails.
+static struct timespec g_monotonic;
+static bool            g_monotonicFails;
 
 // The time the last usched_job_sleep call was asked to sleep until, and what
 // it returns.
@@ -113,12 +114,12 @@ __wrap_timespec_get(
     struct timespec* time,
     int              base)
 {
-    assert(base == TIME_UTC);
-    if (g_utcFails) {
+    assert(base == TIME_MONOTONIC);
+    if (g_monotonicFails) {
         errno = EIO;
         return 0;
     }
-    *time = g_utc;
+    *time = g_monotonic;
     return base;
 }
 
@@ -248,19 +249,19 @@ __DeadlineAfter(void)
 {
     struct timespec until;
 
-    // Microseconds are added to the nanoseconds of the UTC time.
-    g_utcFails = false;
-    g_utc = (struct timespec){ .tv_sec = 100, .tv_nsec = 1000 };
+    // Microseconds are added to the nanoseconds of the monotonic time.
+    g_monotonicFails = false;
+    g_monotonic = (struct timespec){ .tv_sec = 100, .tv_nsec = 1000 };
     assert(usched_deadline_after_us(5, &until) == 0);
     assert(until.tv_sec == 100 && until.tv_nsec == 6000);
 
     // Whole seconds of the sum are carried, so tv_nsec stays below a second.
-    g_utc = (struct timespec){ .tv_sec = 100, .tv_nsec = 999999000 };
+    g_monotonic = (struct timespec){ .tv_sec = 100, .tv_nsec = 999999000 };
     assert(usched_deadline_after_us(2, &until) == 0);
     assert(until.tv_sec == 101 && until.tv_nsec == 1000);
 
     // Whole seconds of the delay go to tv_sec.
-    g_utc = (struct timespec){ .tv_sec = 100, .tv_nsec = 500000000 };
+    g_monotonic = (struct timespec){ .tv_sec = 100, .tv_nsec = 500000000 };
     assert(usched_deadline_after_us(3700000, &until) == 0);
     assert(until.tv_sec == 104 && until.tv_nsec == 200000000);
 
@@ -274,19 +275,19 @@ __DeadlineAfter(void)
 
     // When the clock cannot be read, the error is passed on and the output
     // is left as it was.
-    g_utcFails = true;
+    g_monotonicFails = true;
     errno = 0;
     until = (struct timespec){ .tv_sec = 1, .tv_nsec = 2 };
     assert(usched_deadline_after_us(1, &until) == -1 && errno == EIO);
     assert(until.tv_sec == 1 && until.tv_nsec == 2);
-    g_utcFails = false;
+    g_monotonicFails = false;
 }
 
 static void
 __JobSleep(void)
 {
-    // The sleep is until the current UTC time plus the delay.
-    g_utc = (struct timespec){ .tv_sec = 200, .tv_nsec = 999000000 };
+    // The sleep is until the current monotonic time plus the delay.
+    g_monotonic = (struct timespec){ .tv_sec = 200, .tv_nsec = 999000000 };
     g_sleeps = 0;
     assert(usched_job_sleep_us(1500) == 0);
     assert(g_sleeps == 1);
@@ -298,12 +299,12 @@ __JobSleep(void)
     g_sleepResult = 0;
 
     // Without the clock the job does not sleep at all.
-    g_utcFails = true;
+    g_monotonicFails = true;
     g_sleeps = 0;
     errno = 0;
     assert(usched_job_sleep_us(1000) == -1 && errno == EIO);
     assert(g_sleeps == 0);
-    g_utcFails = false;
+    g_monotonicFails = false;
 }
 
 int

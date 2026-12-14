@@ -6,7 +6,7 @@ number of online CPUs. Userspace may start while those events are observed; it i
 
 deviced runs the AML interpreter, so the kernel image must hold no ACPICA
 code at all: the kernel reads its tables with its own reader
-(kernel/firmware/acpi-tables.c). The PCI roots are checked in deviced's log
+(kernel/firmware/acpi/tables.c). The PCI roots are checked in deviced's log
 in a full system boot (testing/virtio_boot.py), as this runner's test ramdisk
 does not start deviced.
 """

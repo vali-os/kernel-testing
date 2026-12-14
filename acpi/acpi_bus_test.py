@@ -96,7 +96,7 @@ DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'eve
 SCI_FAKE = 'testing/acpi/sci_fake.c'
 EXTRA_INCLUDES = ['-I' + str(ROOT / directory) for directory in ('librt/libfdt/include', 'librt/libds/include',
                                                                 'librt/libgracht/include')]
-LAYER_SOURCES = [osl.XF, osl.MEM, osl.TBL]
+LAYER_SOURCES = [osl.XF, osl.MEM, osl.TBL, osl.HOST_USCHED]
 TEST = 'testing/acpi/acpi_bus_test.c'
 DEVICED_FLAGS = ['-D__OSCONFIG_ACPI_SUPPORT']
 ARM64_FLAGS = ['-U__amd64__', '-D__aarch64__']

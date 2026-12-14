@@ -54,6 +54,8 @@
 // and sleep this many before they decide that none arrived.
 #define EDU_CLAIM_DELIVERY_MS 2000
 #define EDU_CLAIM_IDLE_MS     200
+// The line testing/interrupt_qemu_test.py waits for once every check passed.
+#define EDU_SELFTEST_PASS "EDU MSI self-test: PASS (192 messages, 3 reservations, 6 enable/disable cycles)"
 // EDU's DMA engine in BAR0. A transfer copies EDU_DMA_LENGTH bytes between
 // memory and the device's own buffer at EDU_DMA_BUFFER. With
 // EDU_DMA_COMMAND_IRQ set, QEMU raises the interrupt 100 ms after the start
@@ -103,6 +105,45 @@ __Sleep(void)
 {
     struct timespec duration = {.tv_sec = 0, .tv_nsec = 1000000};
     thrd_sleep(&duration, NULL);
+}
+
+// Length of the sleep that __SleepProbe measures. On AMD64 with -smp 1 the
+// driver starts shortly before the kernel sets the wall clock from the RTC.
+// That sync waits for the next RTC second, so it comes up to one second
+// later, and this sleep must be longer than that to run across it.
+#define EDU_SLEEP_PROBE_MS 1500
+
+static uint64_t
+__TimespecToMs(const struct timespec *time)
+{
+    return (uint64_t)time->tv_sec * 1000U + (uint64_t)time->tv_nsec / 1000000U;
+}
+
+// Sleep once with thrd_sleep and print how long the sleep took on the
+// monotonic clock, the clock of the kernel log. testing/interrupt_qemu_test.py
+// --sleep-probe checks that the sleep took its full length and that the
+// kernel's wall clock sync happened during it.
+static void
+__SleepProbe(void)
+{
+    struct timespec duration = {.tv_sec = EDU_SLEEP_PROBE_MS / 1000,
+                                .tv_nsec = (EDU_SLEEP_PROBE_MS % 1000) * 1000000L};
+    struct timespec start;
+    struct timespec end;
+    int status;
+
+    if (timespec_get(&start, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        ERROR("EDU sleep probe: reading the monotonic clock before the sleep failed");
+        return;
+    }
+    status = thrd_sleep(&duration, NULL);
+    if (timespec_get(&end, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        ERROR("EDU sleep probe: reading the monotonic clock after the sleep failed");
+        return;
+    }
+    WARNING("EDU sleep probe: asked %u ms, start %llu ms, end %llu ms, status %i",
+            EDU_SLEEP_PROBE_MS, (unsigned long long)__TimespecToMs(&start),
+            (unsigned long long)__TimespecToMs(&end), status);
 }
 
 static oserr_t
@@ -636,12 +677,13 @@ ctt_driver_register_device_invocation(struct gracht_message *message,
     }
     atomic_init(&g_test->Count, 0);
     WARNING("EDU MSI self-test: starting");
+    __SleepProbe();
     status = __Run(g_test);
 #if defined(EDU_END_WITH_INTERRUPTS)
     // The runner waits for the PASS line before it looks for the kernel's
     // cleanup of this process.
     if (status == OS_EOK) {
-        WARNING("EDU MSI self-test: PASS (192 messages, 3 reservations, 6 enable/disable cycles)");
+        WARNING(EDU_SELFTEST_PASS);
         status = __EndWithInterrupts(g_test);
     }
 #endif
@@ -660,7 +702,7 @@ ctt_driver_register_device_invocation(struct gracht_message *message,
         cleanup = DMAClose(&g_test->Dma);
     }
     if (status == OS_EOK && cleanup == OS_EOK) {
-        WARNING("EDU MSI self-test: PASS (192 messages, 3 reservations, 6 enable/disable cycles)");
+        WARNING(EDU_SELFTEST_PASS);
     } else {
         ERROR("EDU MSI self-test: FAILED status=%u cleanup=%u count=%u", status, cleanup,
               atomic_load(&g_test->Count));

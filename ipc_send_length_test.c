@@ -17,6 +17,24 @@ static unsigned int        g_notifications;
 static unsigned int        g_destinationReferences;
 static unsigned int        g_senderReferences;
 static unsigned char       g_packet[128];
+// The deadline the last reservation got, and its value then.
+static OSTimestamp_t*      g_reservedDeadline;
+static OSTimestamp_t       g_reservedDeadlineValue;
+// When set, copies from user memory fail as for a pointer that is not mapped.
+static int                 g_copyFails;
+
+oserr_t
+MemorySpaceCopyFromUser(
+    _Out_ void*       kernelBuffer,
+    _In_  const void* userBuffer,
+    _In_  size_t      length)
+{
+    if (g_copyFails) {
+        return OS_EINVALPARAMS;
+    }
+    memcpy(kernelBuffer, userBuffer, length);
+    return OS_EOK;
+}
 
 MSContextSecurity_t*
 MemorySpaceGetSecurityContext(void)
@@ -78,8 +96,11 @@ streambuffer_write_packet_start(
     _In_  streambuffer_rw_options_t* options,
     _Out_ streambuffer_packet_ctx_t* packetCtx)
 {
-    (void)options;
     assert(stream == &g_stream);
+    g_reservedDeadline = options->deadline;
+    if (options->deadline != NULL) {
+        g_reservedDeadlineValue = *options->deadline;
+    }
     g_reservations++;
     g_reservedLength = length;
     if (length > sizeof(g_packet)) {
@@ -179,6 +200,40 @@ __TestOverflow(
     assert(g_destinationReferences == 0 && g_senderReferences == 0);
 }
 
+// The user deadline is read once. A synchronous send gets a kernel copy of it.
+// A send that can fork keeps the user pointer. A deadline that cannot be read
+// fails the send before anything is reserved.
+static void
+__TestDeadlineCopy(void)
+{
+    IPCAddress_t     address = IPC_ADDRESS_HANDLE_INIT(42);
+    const char       payload[] = "hi";
+    IPCMessage_t     message = {23, &address, payload, sizeof(payload)};
+    IPCMessage_t*    messages[] = {&message};
+    OSTimestamp_t    deadline = { .Seconds = 33, .Nanoseconds = 7 };
+    OSAsyncContext_t async = { 0 };
+
+    g_writtenLength = 0;
+    g_reservations = 0;
+    assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EOK);
+    assert(g_reservations == 1 && g_reservedDeadline != NULL && g_reservedDeadline != &deadline);
+    assert(g_reservedDeadlineValue.Seconds == 33 && g_reservedDeadlineValue.Nanoseconds == 7);
+
+    g_writtenLength = 0;
+    assert(IpcContextSendMultiple(messages, 1, &deadline, &async) == OS_EOK);
+    assert(g_reservations == 2 && g_reservedDeadline == &deadline);
+
+    g_writtenLength = 0;
+    g_copyFails = 1;
+    assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EINVALPARAMS);
+    g_copyFails = 0;
+    assert(g_reservations == 2);
+
+    g_writtenLength = 0;
+    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EOK);
+    assert(g_reservations == 3 && g_reservedDeadline == NULL);
+}
+
 int
 main(void)
 {
@@ -188,6 +243,7 @@ main(void)
     __TestOverflow(SIZE_MAX, 0);
     __TestOverflow(SIZE_MAX - sizeof(IPCMessageContext_t) + 1, 0);
     __TestOverflow(SIZE_MAX - sizeof(IPCMessageContext_t), 1);
-    puts("IPC send length: reservation bounds, descriptor mutation and overflow passed");
+    __TestDeadlineCopy();
+    puts("IPC send length: reservation bounds, descriptor mutation, overflow and deadline copies passed");
     return 0;
 }

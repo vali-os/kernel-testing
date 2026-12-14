@@ -22,7 +22,7 @@ SOURCES = ['testing/acpi/firmware_tables.c',
            'kernel/arch/aarch64/acpi/iort.c', 'kernel/arch/aarch64/acpi/iort-catalogue.c',
            'kernel/arch/aarch64/acpi/iort-dma.c', 'kernel/arch/aarch64/acpi/iort-msi.c',
            'kernel/arch/aarch64/smmu/discovery.c', 'kernel/arch/aarch64/smmu/iort.c',
-           'kernel/utils/acpi_path.c']
+           'kernel/firmware/paths.c']
 
 
 def main():

@@ -184,8 +184,9 @@ __Sleep(
 {
     struct timespec until;
 
-    if (timespec_get(&until, TIME_UTC) != TIME_UTC) {
-        ERROR("sdtransfer: reading the UTC clock for a sleep failed");
+    // usched_job_sleep takes a time on the monotonic clock.
+    if (timespec_get(&until, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        ERROR("sdtransfer: reading the monotonic clock for a sleep failed");
         return;
     }
     until.tv_sec += milliseconds / 1000U;

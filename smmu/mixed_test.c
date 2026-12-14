@@ -14,9 +14,19 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Mixed native SMMU backends through real manager, grants and SHM operations.
- * The fault worker cases drive the production DMAIOMMUFaultWorkerRound
- * against both backends (docs/iommu-patch-4b.md, B7).
+ * Mixed native IOMMU backends through real manager, grants and SHM
+ * operations: one unit each of SMMUv3, MMU-500 and VT-d in one process
+ * (docs/iommu-patch-5b.md, D11). The fault worker cases drive the production
+ * DMAIOMMUFaultWorkerRound against all three backends (docs/iommu-patch-4b.md,
+ * B7).
+ *
+ * The cases are written for any number of backends. Where VT-d differs from
+ * the SMMU models by design, the difference sits in one function each:
+ * __InjectMixedTranslationFault and __InjectMixedUnknownStream (VT-d records
+ * a real refused access, the SMMU models get a written record),
+ * __MixedRecordedAddress (VT-d records the page), __MixedUnknownStreamKind
+ * (the kind of a fault from a Stream ID or requester that no domain holds),
+ * __SetMixedUnitFailure and __HoldMixedWalks.
  */
 
 #define main __BoundRegressionMain
@@ -26,6 +36,7 @@
 #undef main
 #include "v3/model.h"
 #include "mmu500/model.h"
+#include "../vtd/model.h"
 #include "../../kernel/memory/dma/private.h"
 #include "mixed_support.inc"
 #include "../../kernel/memory/dma/iommu-faults.h"
@@ -37,11 +48,13 @@
 #include <unistd.h>
 
 #define __MIXED_IOVA_LAST 0x1fffffULL
-#define __MIXED_DOMAINS 4U
+#define __MIXED_DOMAINS (2U * __MixedBackendCount)
 #define __MIXED_UNKNOWN_SID 99U // A Stream ID that no domain of any fixture holds.
 
-// Four independent domains let one generation fail while a reset peer and an
-// unrelated domain on the other generation remain distinguishable.
+// Two domains on each unit let one unit fail while its reset peers and the
+// unrelated domains on the other units remain distinguishable. Domain index
+// is on unit index % __MixedBackendCount. With sharedReset, the first domain
+// of every unit is in one reset group.
 typedef struct __MixedDomain {
     unsigned int          Backend;
     uint32_t              SID;
@@ -99,7 +112,7 @@ __PrepareMixedFixture(
 {
     unsigned int index;
 
-    assert(count == 2 || count == 4);
+    assert(count == __MixedBackendCount || count == __MIXED_DOMAINS);
     memset(fixture, 0, sizeof(*fixture));
     fixture->Service = service;
     fixture->Driver = driver;
@@ -125,7 +138,7 @@ __PrepareMixedFixture(
         assert(atomic_load(&entry->Domain->AddressSpace->References) == 2);
         assert(DMATranslatedDomainConnect(entry->Domain) == OS_EOK);
         parameters = (DMATranslatedAttachmentParameters_t) {
-            device, sharedReset && index < 2 ? 500 : 500 + index, __MIXED_IOVA_LAST
+            device, sharedReset && index < __MixedBackendCount ? 500 : 500 + index, __MIXED_IOVA_LAST
         };
         assert(DMAManagerPrepareTranslatedAttachment(fixture->Manager, entry->Domain,
             &parameters, &registration, &attachment) == OS_EOK);
@@ -212,13 +225,19 @@ __CheckMixedSID(
     assert(DMAAddressSpaceDestroy(&space) == OS_EOK);
 }
 
+// Holds back the invalidations of backend's unit, the way an old table walk
+// does on the SMMU models. The VT-d model reads no queue entry while held, so
+// its IOTLB keeps the old translations and every wait entry stays open.
 static void
 __HoldMixedWalks(
     _In_ unsigned int backend,
     _In_ bool         hold)
 {
-    if (backend == __MixedV3) g_smmuv3Model.HeldWalks = hold ? 1 : 0;
-    else g_smmu500Model.HeldWalks = hold ? 1 : 0;
+    switch (backend) {
+        case __MixedV3: g_smmuv3Model.HeldWalks = hold ? 1 : 0; break;
+        case __Mixed500: g_smmu500Model.HeldWalks = hold ? 1 : 0; break;
+        default: g_vtdModel.Queue.HoldEntries = hold; break;
+    }
 }
 
 static struct OSDmaMappingResult
@@ -244,10 +263,22 @@ __MixedAccess(
     _In_  bool                   write,
     _Out_ uint64_t*              physicalOut)
 {
-    if (entry->Backend == __MixedV3) {
-        return SMMUv3ModelAccess(entry->SID, address, write, physicalOut);
+    uint64_t physical;
+
+    switch (entry->Backend) {
+        case __MixedV3: return SMMUv3ModelAccess(entry->SID, address, write, physicalOut);
+        case __Mixed500: return SMMU500ModelAccess(entry->SID, address, write, physicalOut);
+        default: break;
     }
-    return SMMU500ModelAccess(entry->SID, address, write, physicalOut);
+
+    // The VT-d model answers with a fault reason and records the fault. A
+    // refused access leaves *physicalOut alone, as the SMMU models do.
+    if (VTDModelTranslate((uint16_t)entry->SID, address, write ? VTDModelWrite : VTDModelRead, &physical) !=
+        VTD_MODEL_TRANSLATED) {
+        return OS_EDEVFAULT;
+    }
+    *physicalOut = physical;
+    return OS_EOK;
 }
 
 static void
@@ -258,13 +289,13 @@ __TestSharedBuffer(
 {
     __MixedFixture_t fixture;
     SHMHandle_t buffer;
-    struct OSDmaMappingResult mappings[2];
-    uint64_t physical[2];
+    struct OSDmaMappingResult mappings[__MixedBackendCount];
+    uint64_t physical[__MixedBackendCount];
     unsigned int index;
 
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, false);
     assert(SHMCreateDeviceBuffer(__MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
-    for (index = 0; index < 2; index++) {
+    for (index = 0; index < fixture.Count; index++) {
         mappings[index] = __MapMixed(&fixture.Domains[index], buffer.ID, 0, direction);
         assert(__MixedAccess(&fixture.Domains[index], mappings[index].InlineSegment.Address,
             direction != DMAToDevice, &physical[index]) == OS_EOK);
@@ -276,10 +307,15 @@ __TestSharedBuffer(
             assert(readPhysical == physical[index]);
         }
     }
-    assert(mappings[0].InlineSegment.Address != mappings[1].InlineSegment.Address);
-    assert(physical[0] == physical[1]);
+    // Every domain has its own device address for the one shared page.
+    for (index = 1; index < fixture.Count; index++) {
+        for (unsigned int earlier = 0; earlier < index; earlier++) {
+            assert(mappings[earlier].InlineSegment.Address != mappings[index].InlineSegment.Address);
+        }
+        assert(physical[0] == physical[index]);
+    }
     assert(SMMUTestPhysical(physical[0], __MIXED_PAGE_SIZE) == buffer.Buffer);
-    for (index = 0; index < 2; index++) {
+    for (index = 0; index < fixture.Count; index++) {
         if (direction != DMABidirectional) {
             uint64_t untouched = UINT64_MAX;
 
@@ -301,13 +337,13 @@ __TestEqualAddresses(
 {
     __MixedFixture_t fixture;
     SHMHandle_t buffer;
-    struct OSDmaMappingResult mappings[2];
-    uint64_t physical[2];
+    struct OSDmaMappingResult mappings[__MixedBackendCount];
+    uint64_t physical[__MixedBackendCount];
     unsigned int index;
 
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, true);
-    assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
-    for (index = 0; index < 2; index++) {
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, true);
+    assert(SHMCreateDeviceBuffer(__MixedBackendCount * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
+    for (index = 0; index < fixture.Count; index++) {
         memset((uint8_t*)buffer.Buffer + index * __MIXED_PAGE_SIZE, 0x31 + index, __MIXED_PAGE_SIZE);
         mappings[index] = __MapMixed(&fixture.Domains[index], buffer.ID, index * __MIXED_PAGE_SIZE, DMABidirectional);
         assert(__MixedAccess(&fixture.Domains[index], mappings[index].InlineSegment.Address,
@@ -322,17 +358,20 @@ __TestEqualAddresses(
 
             g_current = service;
             // Native reservation runs before manager registry publication.
-            assert(DMATranslatedDomainCreate(fixture.Manager, g_mixedUnits[index],
+            assert(DMATranslatedDomainCreate(fixture.Manager, g_mixedUnits[fixture.Domains[index].Backend],
                 &config, &duplicate) == OS_EEXISTS);
             assert(duplicate == NULL);
             g_current = driver;
         }
     }
-    assert(mappings[0].InlineSegment.Address == mappings[1].InlineSegment.Address);
-    assert(physical[0] + __MIXED_PAGE_SIZE == physical[1]);
+    // The same device address reaches page index of the buffer in domain index.
+    for (index = 1; index < fixture.Count; index++) {
+        assert(mappings[0].InlineSegment.Address == mappings[index].InlineSegment.Address);
+        assert(physical[0] + index * __MIXED_PAGE_SIZE == physical[index]);
+    }
     *(uint8_t*)SMMUTestPhysical(physical[0], 1) = 0x55;
     assert(*((uint8_t*)buffer.Buffer + __MIXED_PAGE_SIZE) == 0x32);
-    for (index = 0; index < 2; index++) assert(ScResourceRelease(mappings[index].Handle) == OS_EOK);
+    for (index = 0; index < fixture.Count; index++) assert(ScResourceRelease(mappings[index].Handle) == OS_EOK);
     assert(SHMDetach(&buffer) == OS_EOK);
     __Drain();
     __FinishMixedFixture(&fixture);
@@ -346,19 +385,20 @@ __TestDelayedMapping(
 {
     __MixedFixture_t fixture;
     SHMHandle_t buffer;
-    struct OSDmaMappingResult mappings[2];
+    struct OSDmaMappingResult mappings[__MixedBackendCount];
     SHMDeviceMapping_t* mapping;
     DMAIOVARequest_t request = { .Length = __MIXED_PAGE_SIZE, .Limit = __MIXED_IOVA_LAST };
     DMAIOVAAllocation_t* interval = NULL;
     OSDmaStopTicket_t ticket;
     uint64_t physical;
     uint64_t after;
-    unsigned int peer = 1 - backend;
+    unsigned int index;
 
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, false);
     assert(SHMCreateDeviceBuffer(__MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
-    mappings[backend] = __MapMixed(&fixture.Domains[backend], buffer.ID, 0, DMAToDevice);
-    mappings[peer] = __MapMixed(&fixture.Domains[peer], buffer.ID, 0, DMAToDevice);
+    for (index = 0; index < fixture.Count; index++) {
+        mappings[index] = __MapMixed(&fixture.Domains[index], buffer.ID, 0, DMAToDevice);
+    }
     mapping = ((SHMRecord_t*)LookupHandle(mappings[backend].Handle, HandleTypeSHMAccess))->Object;
     assert(__MixedAccess(&fixture.Domains[backend], mappings[backend].InlineSegment.Address, false, &physical) == OS_EOK);
     __HoldMixedWalks(backend, true);
@@ -367,10 +407,15 @@ __TestDelayedMapping(
     assert(DMAIOVAAllocate(fixture.Domains[backend].Domain->AddressSpace->Translated.Allocator, &request, &interval) == OS_EOK);
     assert(DMAIOVAAllocationRange(interval)->First != mappings[backend].InlineSegment.Address);
     assert(DMAIOVAAllocationRelease(&interval) == OS_EOK);
-    // Closing the source's CPU view and the independent mapping must not free
-    // pages that the delayed unit can still reach through its cached entry.
+    // Closing the source's CPU view and the independent mappings on the other
+    // units must not free pages that the delayed unit can still reach through
+    // its cached entry.
     assert(SHMDetach(&buffer) == OS_EOK);
-    assert(ScResourceRelease(mappings[peer].Handle) == OS_EOK);
+    for (index = 0; index < fixture.Count; index++) {
+        if (index != backend) {
+            assert(ScResourceRelease(mappings[index].Handle) == OS_EOK);
+        }
+    }
     __Drain();
     assert(__MixedAccess(&fixture.Domains[backend], mappings[backend].InlineSegment.Address, false, &after) == OS_EOK);
     assert(after == physical && __FindMixedMemory(physical, __MIXED_PAGE_SIZE) != NULL);
@@ -421,7 +466,7 @@ __TestMixedBounce(
     uint64_t physical;
     uint8_t* bytes;
 
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, false);
     entry = &fixture.Domains[backend];
     assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
     bytes = buffer.Buffer;
@@ -466,6 +511,19 @@ __TestMixedBounce(
     __FinishMixedFixture(&fixture);
 }
 
+// Destroys the unit of backend before the rest of the fixture.
+static void
+__DestroyMixedUnit(
+    _In_ unsigned int backend)
+{
+    switch (backend) {
+        case __MixedV3: assert(SMMUv3UnitDestroy(&g_mixedV3) == OS_EOK && g_mixedV3 == NULL); break;
+        case __Mixed500: assert(SMMU500UnitDestroy(&g_mixed500) == OS_EOK && g_mixed500 == NULL); break;
+        default: assert(VTDUnitDestroy(&g_mixedVTD) == OS_EOK && g_mixedVTD == NULL); break;
+    }
+    g_mixedUnits[backend] = NULL;
+}
+
 static void
 __TestDelayedDisconnect(
     _In_ MSContextSecurity_t* service,
@@ -476,9 +534,9 @@ __TestDelayedDisconnect(
     DMATranslatedDomain_t* domain;
     void* connection;
     struct DMAAddressSpace* space;
-    unsigned int peer = 1 - backend;
+    unsigned int peer;
 
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, false);
     __CloseMixedClients(&fixture);
     domain = fixture.Domains[backend].Domain;
     connection = domain->Connection;
@@ -489,16 +547,16 @@ __TestDelayedDisconnect(
     assert(domain->ConnectionState == DMAConnectionDisconnecting);
     assert(atomic_load(&space->References) == 2);
     __CheckMixedSID(&fixture.Domains[backend], OS_EEXISTS);
-    assert(DMATranslatedDomainDestroy(&fixture.Domains[peer].Domain) == OS_EOK);
-    __CheckMixedSID(&fixture.Domains[peer], OS_EOK);
-    // The healthy unit can return its entire control arena while old walks
-    // still pin the other unit's disconnect and hardware IDs.
-    if (peer == __MixedV3) {
-        assert(SMMUv3UnitDestroy(&g_mixedV3) == OS_EOK && g_mixedV3 == NULL);
-    } else {
-        assert(SMMU500UnitDestroy(&g_mixed500) == OS_EOK && g_mixed500 == NULL);
+    // The healthy units can return their entire control arenas while old
+    // walks still pin the other unit's disconnect and hardware IDs.
+    for (peer = 0; peer < __MixedBackendCount; peer++) {
+        if (peer == backend) {
+            continue;
+        }
+        assert(DMATranslatedDomainDestroy(&fixture.Domains[peer].Domain) == OS_EOK);
+        __CheckMixedSID(&fixture.Domains[peer], OS_EOK);
+        __DestroyMixedUnit(peer);
     }
-    g_mixedUnits[peer] = NULL;
     __HoldMixedWalks(backend, false);
     assert(DMATranslatedDomainDestroy(&fixture.Domains[backend].Domain) == OS_EOK);
     __CheckMixedSID(&fixture.Domains[backend], OS_EOK);
@@ -508,14 +566,16 @@ __TestDelayedDisconnect(
     __MixedFinish();
 }
 
-// Cached hardware state of both register models. Reading and acknowledging a
-// fault must not change it, so the fault cases compare a copy taken before
-// the fault with the state after Poll.
+// Cached hardware state of the three register models. Reading and
+// acknowledging a fault must not change it, so the fault cases compare a copy
+// taken before the fault with the state after Poll.
 typedef struct __MixedCaches {
     SMMUv3ModelRoute_t        V3Routes[SMMUV3_MODEL_CACHE_ENTRIES];
     SMMUv3ModelTranslation_t  V3Translations[SMMUV3_MODEL_CACHE_ENTRIES];
     SMMU500ModelRoute_t       MMU500Routes[SMMU500_MODEL_CACHE_ENTRIES];
     SMMU500ModelTranslation_t MMU500Translations[SMMU500_MODEL_CACHE_ENTRIES];
+    VTDModelContext_t         VTDContexts[VTD_MODEL_CACHE_ENTRIES];
+    VTDModelTranslation_t     VTDTranslations[VTD_MODEL_CACHE_ENTRIES];
 } __MixedCaches_t;
 
 static void
@@ -526,6 +586,8 @@ __SaveMixedCaches(
     memcpy(caches->V3Translations, g_smmuv3Model.Translations, sizeof(caches->V3Translations));
     memcpy(caches->MMU500Routes, g_smmu500Model.Routes, sizeof(caches->MMU500Routes));
     memcpy(caches->MMU500Translations, g_smmu500Model.Translations, sizeof(caches->MMU500Translations));
+    memcpy(caches->VTDContexts, g_vtdModel.Caches.Contexts, sizeof(caches->VTDContexts));
+    memcpy(caches->VTDTranslations, g_vtdModel.Caches.Translations, sizeof(caches->VTDTranslations));
 }
 
 // Check before another modeled access can refill the caches from the still
@@ -539,6 +601,8 @@ __CheckMixedCaches(
     assert(memcmp(caches->V3Translations, g_smmuv3Model.Translations, sizeof(caches->V3Translations)) == 0);
     assert(memcmp(caches->MMU500Routes, g_smmu500Model.Routes, sizeof(caches->MMU500Routes)) == 0);
     assert(memcmp(caches->MMU500Translations, g_smmu500Model.Translations, sizeof(caches->MMU500Translations)) == 0);
+    assert(memcmp(caches->VTDContexts, g_vtdModel.Caches.Contexts, sizeof(caches->VTDContexts)) == 0);
+    assert(memcmp(caches->VTDTranslations, g_vtdModel.Caches.Translations, sizeof(caches->VTDTranslations)) == 0);
 }
 
 // Maps the first page of buffer into every domain of the fixture, readable
@@ -568,20 +632,22 @@ __PollMixedUnit(
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut)
 {
-    if (backend == __MixedV3) {
-        return SMMUv3UnitPoll(g_mixedV3, faults, capacity, countOut);
+    switch (backend) {
+        case __MixedV3: return SMMUv3UnitPoll(g_mixedV3, faults, capacity, countOut);
+        case __Mixed500: return SMMU500UnitPoll(g_mixed500, faults, capacity, countOut);
+        default: return VTDUnitPoll(g_mixedVTD, faults, capacity, countOut);
     }
-    return SMMU500UnitPoll(g_mixed500, faults, capacity, countOut);
 }
 
 static bool
 __MixedCompletionUnreliable(
     _In_ unsigned int backend)
 {
-    if (backend == __MixedV3) {
-        return g_mixedV3->Base.CompletionUnreliable;
+    switch (backend) {
+        case __MixedV3: return g_mixedV3->Base.CompletionUnreliable;
+        case __Mixed500: return g_mixed500->Base.CompletionUnreliable;
+        default: return g_mixedVTD->Base.CompletionUnreliable;
     }
-    return g_mixed500->Base.CompletionUnreliable;
 }
 
 // Polls exactly one device fault record. The unit stays healthy, and Poll
@@ -604,37 +670,76 @@ __PollMixedDeviceFault(
 // Records a translation fault for the stream of entry at address, the way
 // each unit reports a device access to an address with no mapping. SMMUv3
 // writes event F_TRANSLATION (0x10) to its event queue. The MMU-500 latches
-// TF in the fault status of the context bank that serves the domain.
+// TF in the fault status of the context bank that serves the domain. The
+// VT-d model records the read that it refuses, so on VT-d address must have
+// no mapping in the domain.
 static void
 __InjectMixedTranslationFault(
     _In_ const __MixedDomain_t* entry,
     _In_ uint64_t               address)
 {
     SMMU500Space_t* space;
+    uint64_t        physical;
 
-    if (entry->Backend == __MixedV3) {
-        SMMUv3ModelEvent(entry->SID, 0x10, address);
-        return;
+    switch (entry->Backend) {
+        case __MixedV3:
+            SMMUv3ModelEvent(entry->SID, 0x10, address);
+            break;
+        case __Mixed500:
+            space = entry->Domain->AddressSpace->Translated.BackendSpace;
+            SMMU500ModelContextFault(space->Bank, SMMU500_FSR_TF, entry->SID, address, false);
+            break;
+        default:
+            assert(VTDModelTranslate((uint16_t)entry->SID, address, VTDModelRead, &physical) ==
+                VTD_MODEL_READ_REFUSED);
+            break;
     }
-    space = entry->Domain->AddressSpace->Translated.BackendSpace;
-    SMMU500ModelContextFault(space->Bank, SMMU500_FSR_TF, entry->SID, address, false);
+}
+
+// The device address a fault record of backend carries for an access at
+// address. VT-d records only the page.
+static uint64_t
+__MixedRecordedAddress(
+    _In_ unsigned int backend,
+    _In_ uint64_t     address)
+{
+    return backend == __MixedVTD ? (address & ~(uint64_t)(__MIXED_PAGE_SIZE - 1U)) : address;
 }
 
 // Records a fault for a Stream ID that no domain holds. On SMMUv3 it is a
 // translation fault, so DMAManagerReportFault searches the domains and finds
 // none. On the MMU-500, a Stream ID that matches no stream slot raises USF,
-// which Poll returns as a NoRoute record.
+// which Poll returns as a NoRoute record. On VT-d it is a real read from a
+// requester without a context entry, which the unit refuses with reason 2.
 static void
 __InjectMixedUnknownStream(
     _In_ unsigned int backend,
     _In_ uint32_t     sid,
     _In_ uint64_t     address)
 {
-    if (backend == __MixedV3) {
-        SMMUv3ModelEvent(sid, 0x10, address);
-        return;
+    uint64_t physical;
+
+    switch (backend) {
+        case __MixedV3:
+            SMMUv3ModelEvent(sid, 0x10, address);
+            break;
+        case __Mixed500:
+            SMMU500ModelGlobalFault(SMMU500_GFSR_USF, sid, address, false);
+            break;
+        default:
+            assert(VTDModelTranslate((uint16_t)sid, address, VTDModelRead, &physical) ==
+                VTD_MODEL_CONTEXT_NOT_PRESENT);
+            break;
     }
-    SMMU500ModelGlobalFault(SMMU500_GFSR_USF, sid, address, false);
+}
+
+// The kind of the record __InjectMixedUnknownStream produces. Only SMMUv3
+// reports a translation fault, the other two know the stream has no route.
+static enum DMAIOMMUFaultKind
+__MixedUnknownStreamKind(
+    _In_ unsigned int backend)
+{
+    return backend == __MixedV3 ? DMAIOMMUFaultNoMapping : DMAIOMMUFaultNoRoute;
 }
 
 // Checks that only the attachment of the faulting domain has an event. It
@@ -706,7 +811,7 @@ __CheckMixedUnknownStream(
     __InjectMixedUnknownStream(backend, __MIXED_UNKNOWN_SID, 0x1f0000);
     fault = __PollMixedDeviceFault(backend);
     assert(fault.HardwareID == __MIXED_UNKNOWN_SID);
-    assert(fault.Kind == (backend == __MixedV3 ? DMAIOMMUFaultNoMapping : DMAIOMMUFaultNoRoute));
+    assert(fault.Kind == __MixedUnknownStreamKind(backend));
     assert(DMAManagerReportFault(fixture->Manager, g_mixedUnits[backend], &fault) == OS_ENOENT);
     __CheckMixedFaultEvents(fixture, backend);
 }
@@ -791,18 +896,21 @@ __TestMixedDeviceFault(
     uint64_t                  address;
     unsigned int              index;
 
-    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MIXED_DOMAINS, true, false);
     entry = &fixture.Domains[backend];
     assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
     __MapMixedFirstPage(&fixture, buffer.ID, mappings, physical);
-    address = mappings[backend].InlineSegment.Address;
+    // The page after the mapping has no mapping. The offset inside the page
+    // shows which backends report the exact address.
+    address = mappings[backend].InlineSegment.Address + __MIXED_PAGE_SIZE + 0x40;
 
     __SaveMixedCaches(&caches);
     __InjectMixedTranslationFault(entry, address);
     fault = __PollMixedDeviceFault(backend);
     __CheckMixedCaches(&caches);
     assert(fault.Kind == DMAIOMMUFaultNoMapping && fault.HardwareID == entry->SID);
-    assert(fault.DeviceAddress == address && (fault.Flags & DMA_IOMMU_FAULT_ADDRESS) != 0);
+    assert(fault.DeviceAddress == __MixedRecordedAddress(backend, address));
+    assert((fault.Flags & DMA_IOMMU_FAULT_ADDRESS) != 0);
 
     assert(DMAManagerReportFault(fixture.Manager, g_mixedUnits[backend], &fault) == OS_EOK);
     __CheckMixedFaultEvents(&fixture, backend);
@@ -833,10 +941,33 @@ enum __MixedUnitFailure {
     __MixedGenericFailure
 };
 
-// Makes the unit of entry report a failure. Poll returns OS_ECANCELLED with
-// no records. SMMUv3 sets GERROR.CMDQ_ERR (bit 0), a command queue error. The
-// MMU-500 latches EF, an external abort, in the fault status of the domain's
-// context bank, and Poll clears that status after logging it.
+// Makes the unit of entry report a failure that its next Poll finds. SMMUv3
+// sets GERROR.CMDQ_ERR (bit 0), a command queue error. The MMU-500 latches
+// EF, an external abort, in the fault status of the domain's context bank.
+// VT-d sets IQE (bit 4 of the fault status register), a refused queue entry.
+static void
+__SetMixedUnitFailure(
+    _In_ __MixedDomain_t* entry)
+{
+    SMMU500Space_t* space;
+
+    switch (entry->Backend) {
+        case __MixedV3:
+            g_smmuv3Model.Registers[SMMUV3_GERROR / 4] = 1;
+            break;
+        case __Mixed500:
+            space = entry->Domain->AddressSpace->Translated.BackendSpace;
+            SMMU500ModelContextFault(space->Bank, SMMU500_FSR_EF, entry->SID, 0, false);
+            break;
+        default:
+            g_vtdModel.Registers[VTD_FAULT_STATUS / 4] |= VTD_FAULT_STATUS_QUEUE_ERROR;
+            break;
+    }
+}
+
+// Makes the unit of entry report a failure and polls it. Poll returns
+// OS_ECANCELLED with no records. The MMU-500 clears the fault status of the
+// context bank after logging it.
 static void
 __InjectMixedUnitFailure(
     _In_ __MixedDomain_t* entry)
@@ -845,15 +976,24 @@ __InjectMixedUnitFailure(
     DMAIOMMUFault_t faults[2];
     uint32_t        count = 77;
 
-    if (entry->Backend == __MixedV3) {
-        g_smmuv3Model.Registers[SMMUV3_GERROR / 4] = 1;
-        assert(__PollMixedUnit(__MixedV3, faults, 2, &count) == OS_ECANCELLED && count == 0);
-        return;
+    __SetMixedUnitFailure(entry);
+    assert(__PollMixedUnit(entry->Backend, faults, 2, &count) == OS_ECANCELLED && count == 0);
+    if (entry->Backend == __Mixed500) {
+        space = entry->Domain->AddressSpace->Translated.BackendSpace;
+        assert(g_smmu500Model.Registers[(SMMU500ModelBank(space->Bank) + SMMU500_CB_FSR) / 4] == 0);
     }
-    space = entry->Domain->AddressSpace->Translated.BackendSpace;
-    SMMU500ModelContextFault(space->Bank, SMMU500_FSR_EF, entry->SID, 0, false);
-    assert(__PollMixedUnit(__Mixed500, faults, 2, &count) == OS_ECANCELLED && count == 0);
-    assert(g_smmu500Model.Registers[(SMMU500ModelBank(space->Bank) + SMMU500_CB_FSR) / 4] == 0);
+}
+
+// Whether domain index stays live when the unit of failed fails, in a
+// fixture with two domains on each unit and sharedReset: it is on another
+// unit and not in the reset group of the first round of domains.
+static bool
+__MixedStaysLive(
+    _In_ const __MixedFixture_t* fixture,
+    _In_ unsigned int            index,
+    _In_ unsigned int            failed)
+{
+    return fixture->Domains[index].Backend != failed && index >= __MixedBackendCount;
 }
 
 // Fails the unit of entry and blocks the recovery group of every domain on
@@ -899,22 +1039,21 @@ __TestMixedUnitFailure(
     uint64_t physical[__MIXED_DOMAINS];
     uint64_t after;
     unsigned int index;
-    unsigned int healthy = 3 - backend;
     bool unreliable = failure == __MixedHardwareFailure;
     DMAIOMMUUnit_t* unit;
 
-    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MIXED_DOMAINS, true, false);
     assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
     __MapMixedFirstPage(&fixture, buffer.ID, mappings, physical);
-    for (index = 0; index < 4; index++) {
+    for (index = 0; index < fixture.Count; index++) {
         deviceMappings[index] = ((SHMRecord_t*)LookupHandle(mappings[index].Handle, HandleTypeSHMAccess))->Object;
     }
     __SaveMixedCaches(&caches);
     __FailMixedUnit(&fixture.Domains[backend], failure);
     __CheckMixedCaches(&caches);
-    for (index = 0; index < 4; index++) {
+    for (index = 0; index < fixture.Count; index++) {
         __MixedDomain_t* entry = &fixture.Domains[index];
-        bool blocked = index != healthy;
+        bool blocked = !__MixedStaysLive(&fixture, index, backend);
 
         assert(entry->Context->Binding->Group->Access.State == (blocked ? DMARecoveryBlocked : DMARecoveryLive));
         assert(__FindTestAttachment(fixture.Manager, entry->Attachment)->Event.Queued == blocked);
@@ -924,15 +1063,23 @@ __TestMixedUnitFailure(
         assert(__MixedAccess(entry, mappings[index].InlineSegment.Address, false, &after) == OS_EOK);
         assert(after == physical[index]);
     }
-    independent = __MapMixed(&fixture.Domains[healthy], buffer.ID, __MIXED_PAGE_SIZE, DMAToDevice);
-    assert(ScResourceRelease(independent.Handle) == OS_EOK);
+    for (index = 0; index < fixture.Count; index++) {
+        if (__MixedStaysLive(&fixture, index, backend)) {
+            independent = __MapMixed(&fixture.Domains[index], buffer.ID, __MIXED_PAGE_SIZE, DMAToDevice);
+            assert(ScResourceRelease(independent.Handle) == OS_EOK);
+        }
+    }
     g_current = service;
     assert(DMAManagerPrepareStop(fixture.Manager, fixture.Domains[backend].Attachment, &ticket) == OS_EOK);
-    // Simulate physical stop for the shared reset group. Its healthy backend
-    // cleans up even though the failed backend makes the overall pass fail.
+    // Simulate physical stop for the shared reset group. Its healthy backends
+    // clean up even though the failed backend makes the overall pass fail.
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_ECANCELLED);
-    assert(deviceMappings[1 - backend]->State == SHMDeviceMappingStopped);
-    assert(deviceMappings[1 - backend]->AddressMapping == NULL);
+    for (index = 0; index < __MixedBackendCount; index++) {
+        if (index != backend) {
+            assert(deviceMappings[index]->State == SHMDeviceMappingStopped);
+            assert(deviceMappings[index]->AddressMapping == NULL);
+        }
+    }
     assert(deviceMappings[backend]->AddressMapping != NULL);
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_ECANCELLED);
 
@@ -962,7 +1109,7 @@ __TestMixedManagerLoss(
 {
     __MixedFixture_t fixture;
     SHMHandle_t buffer;
-    struct OSDmaMappingResult mappings[2];
+    struct OSDmaMappingResult mappings[__MixedBackendCount];
     SHMDeviceMapping_t* mapping;
     OSDmaStopTicket_t ticket;
     DMAManager_t* replacement = NULL;
@@ -971,9 +1118,9 @@ __TestMixedManagerLoss(
     uint64_t after;
     unsigned int index;
 
-    __PrepareMixedFixture(&fixture, service, driver, 2, true, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, true, false);
     assert(SHMCreateDeviceBuffer(__MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
-    for (index = 0; index < 2; index++) mappings[index] = __MapMixed(&fixture.Domains[index], buffer.ID, 0, DMAToDevice);
+    for (index = 0; index < fixture.Count; index++) mappings[index] = __MapMixed(&fixture.Domains[index], buffer.ID, 0, DMAToDevice);
     mapping = ((SHMRecord_t*)LookupHandle(mappings[backend].Handle, HandleTypeSHMAccess))->Object;
     assert(__MixedAccess(&fixture.Domains[backend], mappings[backend].InlineSegment.Address, false, &physical) == OS_EOK);
     g_current = service;
@@ -988,7 +1135,7 @@ __TestMixedManagerLoss(
     assert(fixture.Manager->State == DMAManagerClosed);
     assert(DMAManagerPrepareCreate(&replacement, &unused) == OS_EBUSY && replacement == NULL);
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_ECANCELLED);
-    for (index = 0; index < 2; index++) {
+    for (index = 0; index < fixture.Count; index++) {
         DMARecoveryGroup_t* group = fixture.Domains[index].Context->Binding->Group;
 
         assert(group->Access.ManagerClosed);
@@ -1009,10 +1156,10 @@ __TestMixedManagerLoss(
 
 // The fault worker cases (slice 4B.4). The production worker reaches the
 // units through the real shared boot unit list (DMAIOMMUBootUnitsPoll).
-// __AddWorkerUnits adds the SMMUv3 unit of the fixture as index 0 and the
-// MMU-500 unit as index 1 and starts both, so the list polls them through
-// their native entries and those records come from the real backends. Every
-// other index has no unit. The runner wraps DMAIOMMUBootUnitsPoll, so the
+// __AddWorkerUnits adds the SMMUv3 unit of the fixture as index 0, the
+// MMU-500 unit as index 1 and the VT-d unit as index 2 and starts them, so the
+// list polls them through their native entries and those records come from
+// the real backends. Every other index has no unit. The runner wraps DMAIOMMUBootUnitsPoll, so the
 // test sees every poll the worker makes. A case can queue prepared answers
 // for an index. The wrap returns them before the list is asked, for the
 // cases that the register models cannot produce: many full buffers in a row,
@@ -1067,16 +1214,17 @@ __wrap_DMAIOMMUBootUnitsPoll(
     return __real_DMAIOMMUBootUnitsPoll(index, unitOut, faults, capacity, countOut);
 }
 
-// The boot unit list calls of the two fixture units. The unit of the list is
-// a pointer into g_workerBackends, which names the backend. A case that has
-// not prepared a fixture has no backend unit, and its poll finds no unit.
-static unsigned int g_workerBackends[__MixedBackendCount] = { __MixedV3, __Mixed500 };
+// The boot unit list calls of the fixture units. The unit of the list is a
+// pointer into g_workerBackends, which names the backend. A case that has not
+// prepared a fixture has no backend unit, and its poll finds no unit.
+static unsigned int g_workerBackends[__MixedBackendCount] = { __MixedV3, __Mixed500, __MixedVTD };
 
 static oserr_t
 __StartWorkerUnit(
     _In_ void* unit)
 {
-    assert(unit == &g_workerBackends[__MixedV3] || unit == &g_workerBackends[__Mixed500]);
+    assert((unsigned int*)unit >= &g_workerBackends[0] &&
+           (unsigned int*)unit < &g_workerBackends[__MixedBackendCount]);
     return OS_EOK;
 }
 
@@ -1242,19 +1390,16 @@ __WorkerRound(void)
     }
 }
 
-// Checks how often each index was polled. first and second are the counts
-// of index 0 and 1, rest the count of every index without a unit.
+// Checks how often each index was polled: index count times, and every other
+// index, with or without a unit, rest times.
 static void
 __CheckWorkerPolls(
-    _In_ unsigned int first,
-    _In_ unsigned int second,
+    _In_ unsigned int index,
+    _In_ unsigned int count,
     _In_ unsigned int rest)
 {
-    unsigned int index;
-
-    assert(g_workerPolls[0] == first && g_workerPolls[1] == second);
-    for (index = __MixedBackendCount; index < DMA_IOMMU_MAX_UNITS; index++) {
-        assert(g_workerPolls[index] == rest);
+    for (unsigned int other = 0; other < DMA_IOMMU_MAX_UNITS; other++) {
+        assert(g_workerPolls[other] == (other == index ? count : rest));
     }
 }
 
@@ -1289,25 +1434,25 @@ __TestWorkerDeviceFault(
     unsigned int              index;
     int                       references;
 
-    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MIXED_DOMAINS, true, false);
     entry = &fixture.Domains[backend];
     assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
     __MapMixedFirstPage(&fixture, buffer.ID, mappings, physical);
     references = __ManagerReferences(fixture.ManagerHandle);
 
     __ResetWorkerTest();
-    __InjectMixedTranslationFault(entry, mappings[backend].InlineSegment.Address);
+    __InjectMixedTranslationFault(entry, mappings[backend].InlineSegment.Address + __MIXED_PAGE_SIZE);
     __WorkerRound();
     assert(g_reportCalls == 1 && g_reportKinds[DMAIOMMUFaultNoMapping] == 1);
     __CheckMixedFaultEvents(&fixture, backend);
     __CheckMixedNothingStopped(&fixture, mappings, physical);
-    __CheckWorkerPolls(1, 1, 1);
+    __CheckWorkerPolls(__MixedV3, 1, 1);
     assert(g_workerWarningCount == 0 && __CountWorkerErrors() == 0);
     assert(__ManagerReferences(fixture.ManagerHandle) == references);
 
     // Nothing new: every index is polled again and nothing is reported.
     __WorkerRound();
-    __CheckWorkerPolls(2, 2, 2);
+    __CheckWorkerPolls(__MixedV3, 2, 2);
     assert(g_reportCalls == 1 && g_workerWarningCount == 0 && __CountWorkerErrors() == 0);
     assert(__ManagerReferences(fixture.ManagerHandle) == references);
 
@@ -1336,7 +1481,7 @@ __TestWorkerNoRoute(
     unsigned int     index;
 
     (void)unused;
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, false);
     __ResetWorkerTest();
     for (round = 1; round <= 9; round++) {
         SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_C_BAD_STREAMID, 0);
@@ -1345,7 +1490,7 @@ __TestWorkerNoRoute(
         }
         __WorkerRound();
     }
-    __CheckWorkerPolls(9, 9, 9);
+    __CheckWorkerPolls(__MixedV3, 9, 9);
     assert(g_reportCalls == 0 && __CountWorkerErrors() == 0);
     assert(g_workerWarningCount == 6);
     __CheckWorkerWarning(0, "__CountNoRoute:", __MixedV3, 1, "such records so far");
@@ -1417,7 +1562,7 @@ __TestWorkerBeforeManager(
     SMMUv3ModelEvent(7, SMMUV3_EVENT_F_TRANSLATION, 0x10000);
     __WorkerRound();
     assert(g_reportCalls == 1 && g_workerWarningCount == 4);
-    __CheckWorkerPolls(6, 6, 6);
+    __CheckWorkerPolls(__MixedV3, 6, 6);
     __MixedFinish();
 }
 
@@ -1438,7 +1583,7 @@ __TestWorkerFullBuffer(
     uint32_t         index;
 
     (void)unused;
-    __PrepareMixedFixture(&fixture, service, driver, 2, false, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MixedBackendCount, false, false);
     queueSize = 1U << g_mixedV3->EventBits;
     assert(queueSize > 2 * DMA_IOMMU_FAULT_BATCH);
     __ResetWorkerTest();
@@ -1447,14 +1592,14 @@ __TestWorkerFullBuffer(
         SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_F_TRANSLATION, 0x1f0000);
     }
     __WorkerRound();
-    __CheckWorkerPolls(3, 1, 1);
+    __CheckWorkerPolls(__MixedV3, 3, 1);
     assert(g_reportCalls == 2 * DMA_IOMMU_FAULT_BATCH);
 
     for (index = 0; index < DMA_IOMMU_FAULT_BATCH + 1; index++) {
         SMMUv3ModelEvent(__MIXED_UNKNOWN_SID, SMMUV3_EVENT_F_TRANSLATION, 0x1f0000);
     }
     __WorkerRound();
-    __CheckWorkerPolls(5, 2, 2);
+    __CheckWorkerPolls(__MixedV3, 5, 2);
     assert(g_reportCalls == 3 * DMA_IOMMU_FAULT_BATCH + 1);
 
     // One more event than the queue holds. The first call carries the
@@ -1465,7 +1610,7 @@ __TestWorkerFullBuffer(
     }
     assert(g_smmuv3Model.DroppedEvents == 1);
     __WorkerRound();
-    __CheckWorkerPolls(5 + 2 + (queueSize - (DMA_IOMMU_FAULT_BATCH - 1)) / DMA_IOMMU_FAULT_BATCH, 3, 3);
+    __CheckWorkerPolls(__MixedV3, 5 + 2 + (queueSize - (DMA_IOMMU_FAULT_BATCH - 1)) / DMA_IOMMU_FAULT_BATCH, 3);
     assert(g_reportCalls == queueSize + 1 && g_reportKinds[DMAIOMMUFaultReportsLost] == 1);
     assert(__CountErrors("dropped an unknown number of fault reports") == 1);
 
@@ -1478,7 +1623,7 @@ __TestWorkerFullBuffer(
     __PrepareWorkerAnswer(__Mixed500, OS_EOK, 3, DMAIOMMUFaultNoMapping, __MIXED_UNKNOWN_SID);
     memset(g_workerPolls, 0, sizeof(g_workerPolls));
     __WorkerRound();
-    __CheckWorkerPolls(1, 7, 1);
+    __CheckWorkerPolls(__Mixed500, 7, 1);
     assert(g_reportCalls == 6 * DMA_IOMMU_FAULT_BATCH + 3);
 
     // A record that DMAManagerReportFault refuses is logged by the worker.
@@ -1492,20 +1637,19 @@ __TestWorkerFullBuffer(
 }
 
 // Checks the recovery groups after the unit of backend failed: every domain
-// on that unit and its reset peer on the other unit are blocked and have a
-// stop event queued. The domain on the other unit with its own reset group
-// stays live.
+// on that unit and its reset peers on the other units are blocked and have a
+// stop event queued. The domains on the other units with their own reset
+// groups stay live.
 static void
 __CheckWorkerBlocked(
     _In_ __MixedFixture_t* fixture,
     _In_ unsigned int      backend)
 {
-    unsigned int healthy = 3 - backend;
     unsigned int index;
 
     for (index = 0; index < fixture->Count; index++) {
         __MixedDomain_t* entry = &fixture->Domains[index];
-        bool             blocked = index != healthy;
+        bool             blocked = !__MixedStaysLive(fixture, index, backend);
 
         assert(entry->Context->Binding->Group->Access.State == (blocked ? DMARecoveryBlocked : DMARecoveryLive));
         assert(__FindTestAttachment(fixture->Manager, entry->Attachment)->Event.Queued == blocked);
@@ -1528,19 +1672,14 @@ __TestWorkerUnitFailure(
     SHMHandle_t               buffer;
     struct OSDmaMappingResult mappings[__MIXED_DOMAINS];
     uint64_t                  physical[__MIXED_DOMAINS];
-    SMMU500Space_t*           space;
     char                      line[96];
+    unsigned int              other;
 
-    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MIXED_DOMAINS, true, false);
     entry = &fixture.Domains[backend];
     assert(SHMCreateDeviceBuffer(2 * __MIXED_PAGE_SIZE, __MIXED_PAGE_SIZE, 0, &buffer) == OS_EOK);
     __MapMixedFirstPage(&fixture, buffer.ID, mappings, physical);
-    if (backend == __MixedV3) {
-        g_smmuv3Model.Registers[SMMUV3_GERROR / 4] = 1;
-    } else {
-        space = entry->Domain->AddressSpace->Translated.BackendSpace;
-        SMMU500ModelContextFault(space->Bank, SMMU500_FSR_EF, entry->SID, 0, false);
-    }
+    __SetMixedUnitFailure(entry);
 
     __ResetWorkerTest();
     __WorkerRound();
@@ -1552,9 +1691,13 @@ __TestWorkerUnitFailure(
 
     __WorkerRound();
     __WorkerRound();
-    __CheckWorkerPolls(backend == __MixedV3 ? 1 : 3, backend == __Mixed500 ? 1 : 3, 3);
+    __CheckWorkerPolls(backend, 1, 3);
     assert(__CountErrors(line) == 1 && __CountWorkerErrors() == 1);
-    assert(DMAIOMMUUnitCheck(g_mixedUnits[1 - backend]) == OS_EOK);
+    for (other = 0; other < __MixedBackendCount; other++) {
+        if (other != backend) {
+            assert(DMAIOMMUUnitCheck(g_mixedUnits[other]) == OS_EOK);
+        }
+    }
 }
 
 // Records that come with the failure are reported before the groups are
@@ -1570,7 +1713,7 @@ __TestWorkerFailureRecords(
     __MixedFixture_t fixture;
 
     (void)unused;
-    __PrepareMixedFixture(&fixture, service, driver, 4, true, false);
+    __PrepareMixedFixture(&fixture, service, driver, __MIXED_DOMAINS, true, false);
     DMAIOMMUUnitFail(g_mixedUnits[__MixedV3], OS_EDEVFAULT);
     __ResetWorkerTest();
     __PrepareWorkerAnswer(__MixedV3, OS_ECANCELLED, 1, DMAIOMMUFaultNoMapping, fixture.Domains[0].SID);
@@ -1579,7 +1722,7 @@ __TestWorkerFailureRecords(
     assert(__CountErrors("__HandleUnitFailure: IOMMU unit 0 (") == 1 && __CountWorkerErrors() == 1);
     __CheckWorkerBlocked(&fixture, __MixedV3);
     __WorkerRound();
-    __CheckWorkerPolls(1, 2, 2);
+    __CheckWorkerPolls(__MixedV3, 1, 2);
 }
 
 // A unit that fails before deviced has created its manager is logged once
@@ -1600,12 +1743,12 @@ __TestWorkerFailureWithoutManager(
     __WorkerRound();
     assert(__CountErrors("__HandleUnitFailure: IOMMU unit 0 (") == 1 && __CountWorkerErrors() == 1);
     assert(DMAIOMMUUnitCheck(g_mixedUnits[__MixedV3]) == OS_ECANCELLED);
-    __CheckWorkerPolls(1, 2, 2);
+    __CheckWorkerPolls(__MixedV3, 1, 2);
 }
 
 // A status that the hook does not describe, or more records than the buffer
 // holds, is logged once, and only that unit stops being polled. Index 1 is
-// the MMU-500 unit, index 3 and 4 have no unit.
+// the MMU-500 unit, index 2 the VT-d unit, index 3 and 4 have no unit.
 static void
 __TestWorkerUnexpectedStatus(
     _In_ MSContextSecurity_t* service,
@@ -1680,7 +1823,7 @@ ThreadCreate(
 }
 
 void
-SystemTimerGetWallClockTime(
+SystemTimerGetMonotonicTime(
     _In_ OSTimestamp_t* time)
 {
     time->Seconds = 10;
@@ -1725,7 +1868,7 @@ __TestWorkerThread(
         assert(!"the worker thread returned");
     }
     assert(g_sleepCalls == 3);
-    __CheckWorkerPolls(3, 3, 3);
+    __CheckWorkerPolls(__MixedV3, 3, 3);
     assert(__CountErrors("__FaultWorker: sleeping between two rounds failed") == 1);
     assert(__CountWorkerErrors() == 3);
 }
@@ -1744,7 +1887,7 @@ DMAIOMMUStartFinish(void)
     return OS_EOK;
 }
 
-// Adds the two fixture units to the boot unit list and starts them, once for
+// Adds the fixture units to the boot unit list and starts them, once for
 // the whole process. The start thread ends by starting the fault worker. Its
 // thread is refused here, so every worker case begins with no worker, as
 // __TestWorkerThread needs.
@@ -1807,17 +1950,17 @@ __TestFaultWorker(
     __AddWorkerUnits();
     for (backend = 0; backend < __MixedBackendCount; backend++) {
         if (!__RunWorkerCase(100 + backend, __TestWorkerDeviceFault, service, driver, backend) ||
-            !__RunWorkerCase(102 + backend, __TestWorkerUnitFailure, service, driver, backend)) {
+            !__RunWorkerCase(110 + backend, __TestWorkerUnitFailure, service, driver, backend)) {
             return false;
         }
     }
-    return __RunWorkerCase(104, __TestWorkerNoRoute, service, driver, 0) &&
-        __RunWorkerCase(105, __TestWorkerBeforeManager, service, driver, 0) &&
-        __RunWorkerCase(106, __TestWorkerFullBuffer, service, driver, 0) &&
-        __RunWorkerCase(107, __TestWorkerFailureRecords, service, driver, 0) &&
-        __RunWorkerCase(108, __TestWorkerFailureWithoutManager, service, driver, 0) &&
-        __RunWorkerCase(109, __TestWorkerUnexpectedStatus, service, driver, 0) &&
-        __RunWorkerCase(110, __TestWorkerThread, service, driver, 0);
+    return __RunWorkerCase(120, __TestWorkerNoRoute, service, driver, 0) &&
+        __RunWorkerCase(121, __TestWorkerBeforeManager, service, driver, 0) &&
+        __RunWorkerCase(122, __TestWorkerFullBuffer, service, driver, 0) &&
+        __RunWorkerCase(123, __TestWorkerFailureRecords, service, driver, 0) &&
+        __RunWorkerCase(124, __TestWorkerFailureWithoutManager, service, driver, 0) &&
+        __RunWorkerCase(125, __TestWorkerUnexpectedStatus, service, driver, 0) &&
+        __RunWorkerCase(126, __TestWorkerThread, service, driver, 0);
 }
 
 int
@@ -1840,17 +1983,21 @@ main(void)
         __TestMixedBounce(&service, &driver, backend);
         __TestMixedDeviceFault(&service, &driver, backend);
     }
-    for (unsigned int scenario = 0; scenario < 8; scenario++) {
+    // Each backend in turn, first with the generic and then with the
+    // hardware failure, then manager loss without and with a confirmed stop.
+    for (unsigned int scenario = 0; scenario < 4 * __MixedBackendCount; scenario++) {
+        unsigned int backend = scenario % __MixedBackendCount;
+        unsigned int variant = scenario / __MixedBackendCount;
         int status;
         pid_t child = fork();
 
         assert(child >= 0);
         if (child == 0) {
-            if (scenario < 4) {
-                __TestMixedUnitFailure(&service, &driver, scenario % 2,
-                    scenario >= 2 ? __MixedHardwareFailure : __MixedGenericFailure);
+            if (variant < 2) {
+                __TestMixedUnitFailure(&service, &driver, backend,
+                    variant == 1 ? __MixedHardwareFailure : __MixedGenericFailure);
             }
-            else __TestMixedManagerLoss(&service, &driver, scenario % 2, scenario >= 6);
+            else __TestMixedManagerLoss(&service, &driver, backend, variant == 3);
             _exit(0);
         }
         assert(waitpid(child, &status, 0) == child);
@@ -1871,6 +2018,6 @@ main(void)
     ReleaseGlobalHandle(driver.GlobalHandleID);
     __Drain();
     assert(g_handles.element_count == 0 && g_allocations == 0);
-    puts("Mixed SMMU: buffers, permissions, reservations, delayed cleanup, faults, manager loss and fault worker passed");
+    puts("Mixed SMMU and VT-d: buffers, permissions, reservations, delayed cleanup, faults, manager loss and fault worker passed");
     return 0;
 }

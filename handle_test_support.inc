@@ -56,6 +56,10 @@ static uuid_t               g_closeAfterSetUnlock = UUID_INVALID;
 static bool                 g_waitContinuation;
 static bool                 g_waitFork;
 static unsigned int         g_waitCalls;
+// The deadline pointers of the last FutexWait calls, and their values then.
+static OSTimestamp_t*       g_waitDeadlines[4];
+static OSTimestamp_t        g_waitDeadlineValues[4];
+static unsigned int         g_waitDeadlineCount;
 
 void
 TestBeforeNotificationLock(
@@ -155,6 +159,13 @@ FutexWait(
     _In_ int               operation,
     _In_ OSTimestamp_t*    deadline)
 {
+    if (g_waitDeadlineCount < 4) {
+        g_waitDeadlines[g_waitDeadlineCount] = deadline;
+        if (deadline != NULL) {
+            g_waitDeadlineValues[g_waitDeadlineCount] = *deadline;
+        }
+        g_waitDeadlineCount++;
+    }
     if (g_waitFork) {
         assert(async != NULL);
         return OS_EFORKED;

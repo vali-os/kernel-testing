@@ -93,12 +93,12 @@ gracht_client_abandon(gracht_client_t* client, struct gracht_message_context* co
 int
 __TestTimespecGet(struct timespec* time, int base)
 {
-    CHECK(base == TIME_UTC);
+    CHECK(base == TIME_MONOTONIC);
     if (g_fakeClockFailIn != 0 && --g_fakeClockFailIn == 0) {
         return 0;
     }
     *time = g_fakeNow;
-    return TIME_UTC;
+    return TIME_MONOTONIC;
 }
 
 int

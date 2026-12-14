@@ -12,19 +12,36 @@ Two modes:
 
 disable-bt makes the PL011 serial0, so the kernel has a serial log. The
 runner boots QEMU's raspi4b machine without an SD card, follows the serial
-log until the probe's closing line (probe mode), a fatal line or the
-timeout, and stops QEMU.
+log, and stops QEMU at the end of the run, at an unexpected fatal line or
+at the timeout.
 
 QEMU's raspi4b machine models no scaler and no pixel valve. QEMU 11.1.4
-maps nothing at their addresses, so a read there is refused by the machine
-and the CPU takes an abort. The probe has no way to see that before the
-read (testing/target/hvsprobe/README.md, "QEMU").
+maps nothing at their addresses, so the machine refuses a read there and
+the CPU takes a synchronous external abort. The probe can't tell that
+before the read. So on QEMU the probe reads no register: it crashes at its
+first register read, and that is the expected end of a probe-mode run. The
+run proves that the image boots, that deviced binds the probe to the
+scaler node, and that a faulting probe is contained. It proves nothing
+about the registers. Only a board run reads them.
 
-Pass, probe mode: all four cores online, the probe's start line, the
-service paths of the normal boot, no fatal line, and the closing line
-"hvsprobe: done, ...". Pass, plain mode: all four cores online, the service
-paths, no fatal line. results.json in --output holds the checks and every
-line of the probe.
+Pass, probe mode:
+- all four cores online and the service paths of the normal boot,
+- deviced binds the scaler node (`Platform: hvs@7e400000 has every
+  dependency owner, binding its driver`) and starts hvsprobe.dll, and the
+  probe logs its start line,
+- exactly one abort, `ARM64 crash: ESR=0x92000010` (a synchronous external
+  abort on a data read), followed by `hvsprobe.dll: Crashed in module
+  hvsprobe.dll`, and the probe's own `Received signal` line from the thread
+  that wrote its start line,
+- no other fatal line in the PLAIN_SETTLE_SECONDS after it.
+The run fails when the abort is missing (QEMU may have started to model the
+block, and the expectation needs a new look), when the abort is in another
+module, or when anything else crashes.
+
+Pass, plain mode: all four cores online, the service paths, no fatal line
+and no probe line.
+
+results.json in --output holds the checks and every line of the probe.
 
 The build directory is only read. It needs make and the targets rpi-image
 and rpi-firmware-overlays (or install_prepare).
@@ -54,8 +71,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = sdtransfer_image.PROGRAMS['hvsprobe']
 
 PROBE_LINE = re.compile(r'[^\n]*hvsprobe: [^\n]*')
+# A log line starts with its time and a tag of level, CPU and thread:
+# "000001366 [trace-0-136] ...".
+THREAD_TAG = re.compile(r'^\d+ \[[a-z]+-\d+-(\d+)\] ')
 START_LINE = 'hvsprobe: started, reads registers and writes none'
-CLOSING = re.compile(r'hvsprobe: done, [^\n]*')
+SCALER_BINDING = 'Platform: hvs@7e400000 has every dependency owner, binding its driver'
+PROBE_PROCESS = 'PmCreateProcess(path=/initfs/modules/hvsprobe.dll'
+# The kernel's line for a user abort, and the value it must have on QEMU:
+# exception class 0x24 (data abort from a lower level), fault status 0x10
+# (synchronous external abort).
+ABORT_LINE = re.compile(r'ARM64 crash: ESR=(0x[0-9a-f]+)')
+EXPECTED_ESR = '0x92000010'
+PROBE_CRASH = 'hvsprobe.dll: Crashed in module hvsprobe.dll'
+SIGNAL_LINE = 'Received signal'
 CORE_ONLINE = re.compile(r'CpuCoreStart \d+ is online')
 SERVICE_PATH = re.compile(r'RegisterHandlePath\(id=\d+, path=(/service/[a-z]+)\)')
 # The service paths every boot of a Pi 4 build registers.
@@ -63,14 +91,14 @@ SERVICE_PATHS = ('/service/process', '/service/device', '/service/file', '/servi
                  '/service/serve')
 FATAL_MARKERS = v3dtest_boot.FATAL_MARKERS
 SECONDARY_CORES = v3dtest_boot.SECONDARY_CORES
-# How long a plain boot runs once every service path is there, so a late
-# fatal line still shows.
+# How long a run goes on once its end is seen, so a late fatal line still
+# shows: after every service path (plain) or after the probe's abort (probe).
 PLAIN_SETTLE_SECONDS = 20
 
 
 def build_probe_boot(build, work, logs, out):
-    """The boot payload with the probe in the ramdisk, and the board's device
-    tree with the PL011 as serial0 and the scaler and pixel valves enabled."""
+    """The boot payload with the probe in the ramdisk, and the overlays that
+    make the PL011 serial0 and enable the scaler and pixel valves."""
     dll = sdtransfer_image.build_program(build, work, '', logs / 'program.log', PROGRAM)
     initrd = sdtransfer_image.build_initrd(build, work, dll, 'arm64', logs / 'mkvafs.log', PROGRAM)
     payload = out / 'boot-payload.bin'
@@ -91,10 +119,39 @@ def merge_tree(build, out, overlays, logs):
     return board
 
 
+def thread_of(line):
+    """The thread number in a log line's tag, or None."""
+    match = THREAD_TAG.match(line)
+    return match.group(1) if match else None
+
+
+def probe_thread(lines):
+    """The thread that wrote the probe's start line, or None."""
+    for line in lines:
+        if line.endswith(START_LINE):
+            return thread_of(line)
+    return None
+
+
+def unexpected_failures(lines):
+    """The fatal lines a probe-mode run does not expect: every one except the
+    probe's crash line and the probe's own signal line."""
+    thread = probe_thread(lines)
+    unexpected = []
+    for line in lines:
+        if not any(marker in line for marker in FATAL_MARKERS):
+            continue
+        if PROBE_CRASH in line:
+            continue
+        if SIGNAL_LINE in line and thread is not None and thread_of(line) == thread:
+            continue
+        unexpected.append(line)
+    return unexpected
+
+
 def watch(process, out, timeout, plain):
-    """Follows the serial log until the closing line (probe mode), every
-    service path and a settle time (plain mode), a fatal line, QEMU's exit
-    or the timeout. Then stops QEMU."""
+    """Follows the serial log until the run's end and a settle time, an
+    unexpected fatal line, QEMU's exit or the timeout. Then stops QEMU."""
     seen = {'qemu_exited_by_itself': False, 'qemu_exit_code': None, 'seconds': 0, 'failures': []}
     started = time.monotonic()
     complete_at = None
@@ -102,16 +159,22 @@ def watch(process, out, timeout, plain):
     while time.monotonic() - started < timeout:
         serial_log = out / 'serial.log'
         text = serial_log.read_text(errors='replace') if serial_log.exists() else ''
-        seen['failures'] = [line for line in text.splitlines() if any(marker in line for marker in FATAL_MARKERS)]
+        lines = text.splitlines()
+        if plain:
+            seen['failures'] = [line for line in lines if any(marker in line for marker in FATAL_MARKERS)]
+        else:
+            seen['failures'] = unexpected_failures(lines)
         if process.poll() is not None:
             seen['qemu_exited_by_itself'] = True
             seen['qemu_exit_code'] = process.returncode
             break
         if seen['failures']:
             break
-        if not plain and CLOSING.search(text):
-            break
-        if plain and set(SERVICE_PATHS) <= set(SERVICE_PATH.findall(text)):
+        if plain:
+            complete = set(SERVICE_PATHS) <= set(SERVICE_PATH.findall(text))
+        else:
+            complete = PROBE_CRASH in text and set(SERVICE_PATHS) <= set(SERVICE_PATH.findall(text))
+        if complete:
             complete_at = complete_at or time.monotonic()
             if time.monotonic() - complete_at >= PLAIN_SETTLE_SECONDS:
                 break
@@ -119,6 +182,29 @@ def watch(process, out, timeout, plain):
     seen['seconds'] = round(time.monotonic() - started, 1)
     v3dtest_boot.stop(process)
     return seen, text
+
+
+def probe_checks(text, evidence):
+    """The checks of probe mode, as the module docstring lists them."""
+    lines = text.splitlines()
+    thread = probe_thread(lines)
+    aborts = ABORT_LINE.findall(text)
+    crashes = [line for line in lines if 'Crashed in module' in line]
+    signals = [line for line in lines if SIGNAL_LINE in line]
+    abort_index = next((i for i, line in enumerate(lines) if ABORT_LINE.search(line)), None)
+    crash_index = next((i for i, line in enumerate(lines) if PROBE_CRASH in line), None)
+    evidence['abort_lines'] = [line for line in lines if ABORT_LINE.search(line)]
+    evidence['crash_lines'] = crashes
+    evidence['signal_lines'] = signals
+    evidence['probe_thread'] = thread
+    return {
+        'scaler_bound': SCALER_BINDING in text,
+        'probe_started': PROBE_PROCESS in text and thread is not None,
+        'one_abort_of_the_expected_kind': aborts == [EXPECTED_ESR],
+        'abort_is_in_the_probe': len(crashes) == 1 and PROBE_CRASH in crashes[0] and abort_index is not None
+        and crash_index is not None and abort_index < crash_index,
+        'probe_signal_line': len(signals) == 1 and thread_of(signals[0]) == thread,
+    }
 
 
 def main():
@@ -164,23 +250,20 @@ def main():
             v3dtest_boot.stop(process)
 
     probe_lines = PROBE_LINE.findall(text)
-    closing = CLOSING.search(text)
     evidence = {
         'probe_lines': probe_lines,
         'cores_online': CORE_ONLINE.findall(text),
         'service_paths': sorted(set(SERVICE_PATH.findall(text))),
-        'closing': closing.group(0) if closing else None,
     }
     checks = {
-        'no_failures': not seen['failures'],
+        'no_unexpected_failures': not seen['failures'],
         'cores_online': len(evidence['cores_online']) >= SECONDARY_CORES,
         'service_paths': set(SERVICE_PATHS) <= set(evidence['service_paths']),
     }
     if args.plain:
         checks['no_probe_line'] = not probe_lines
     else:
-        checks['started'] = any(line.endswith(START_LINE) for line in probe_lines)
-        checks['closing_line'] = closing is not None
+        checks.update(probe_checks(text, evidence))
     result = {'build': str(build), 'mode': 'plain' if args.plain else 'probe',
               'overlays': [str(overlay) for overlay in overlays], 'seen': seen, 'evidence': evidence,
               'checks': checks, 'pass': all(checks.values())}

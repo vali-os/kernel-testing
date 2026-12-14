@@ -60,18 +60,6 @@ HvsProbePixelValveRead(
     return true;
 }
 
-static const char*
-__ClockName(
-    _In_ uint32_t clock)
-{
-    switch (clock) {
-        case 0: return "dsi";
-        case 1: return "dpi/smi/hdmi";
-        case 2: return "vec";
-        default: return "unknown";
-    }
-}
-
 void
 HvsProbePixelValveDescribe(
     _In_ const struct HvsProbeLog*                 log,
@@ -81,10 +69,13 @@ HvsProbePixelValveDescribe(
     uint32_t clock = (registers->Control >> HVSPROBE_PV_CONTROL_CLOCK_SHIFT) & HVSPROBE_PV_CONTROL_CLOCK_MASK;
     uint32_t format = (registers->Control >> HVSPROBE_PV_CONTROL_FORMAT_SHIFT) & HVSPROBE_PV_CONTROL_FORMAT_MASK;
 
-    HvsProbeWrite(log, "pixel valve at 0x%llx: control 0x%08x (enabled %u, clock %u %s, format %u), "
+    // The clock select value is logged without a name. What a value selects
+    // differs from one pixel valve to the next. Linux maps value 0 to the
+    // HDMI encoder on the four pixel valves this check reads.
+    HvsProbeWrite(log, "pixel valve at 0x%llx: control 0x%08x (enabled %u, clock select %u, format %u), "
         "vcontrol 0x%08x (video %u, continuous %u, interlace %u), interrupts 0x%08x, status 0x%08x",
         (unsigned long long)physicalBase, registers->Control,
-        (registers->Control & HVSPROBE_PV_CONTROL_EN) != 0 ? 1U : 0U, clock, __ClockName(clock), format,
+        (registers->Control & HVSPROBE_PV_CONTROL_EN) != 0 ? 1U : 0U, clock, format,
         registers->VControl, (registers->VControl & HVSPROBE_PV_VCONTROL_VIDEN) != 0 ? 1U : 0U,
         (registers->VControl & HVSPROBE_PV_VCONTROL_CONTINUOUS) != 0 ? 1U : 0U,
         (registers->VControl & HVSPROBE_PV_VCONTROL_INTERLACE) != 0 ? 1U : 0U,

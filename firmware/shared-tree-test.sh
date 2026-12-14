@@ -53,6 +53,27 @@ fdtput -t x "$temporary/pi4-v3d.dtb" /memory@0 reg \
 fdtoverlay -i "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" -o "$temporary/cm5-v3d.dtb" \
     "$temporary/vali-v3d.dtbo"
 "$temporary/platform" "$temporary/cm5-v3d.dtb" 0 cm5-v3d
+# The Pi 4 and the Compute Module 5 trees with their display overlay merged,
+# as an image of the read-only display check (testing/target/hvsprobe) loads
+# it. The bus must still publish, with the scaler and the HDMI pixel valves
+# on it.
+for board in pi4 pi5; do
+    dtc -@ -q -I dts -O dtb -o "$temporary/vali-display-$board.dtbo" \
+        "$root/boot/rpi/firmware/overlays/vali-display-$board.dts"
+done
+fdtoverlay -i "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" -o "$temporary/pi4-display.dtb" \
+    "$temporary/vali-display-pi4.dtbo"
+"$temporary/platform" "$temporary/pi4-display.dtb" 0 pi4-display
+fdtoverlay -i "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" -o "$temporary/cm5-display.dtb" \
+    "$temporary/vali-display-pi5.dtbo"
+"$temporary/platform" "$temporary/cm5-display.dtb" 0 cm5-display
+# The Compute Module 5 tree with only the scaler enabled. The scaler names
+# the interrupt controller "disp_intr", which stays disabled. The bus must
+# publish without the scaler, and with every other device.
+cp "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" "$temporary/cm5-scaler-only.dtb"
+fdtput -t s "$temporary/cm5-scaler-only.dtb" \
+    "$(fdtget -t s "$temporary/cm5-scaler-only.dtb" /__symbols__ hvs)" status okay
+"$temporary/platform" "$temporary/cm5-scaler-only.dtb" 0 cm5-scaler-only
 
 if [[ $mutation_check == 1 ]]; then
     python3 - "$root" "$temporary" <<'PYTHON'
@@ -234,6 +255,17 @@ mutations = {
     "platform-l2-wrong-trigger": ("services/deviced/firmware/bindings/platform.c",
                                   "        *trigger = FdtGicTriggerLevelHigh;",
                                   "        *trigger = FdtGicTriggerRisingEdge;"),
+    "platform-disabled-controller-stops-bus": ("services/deviced/firmware/bindings/platform.c",
+                                               "            if (FdtPhandleIsDisabled(tree, controller)) {",
+                                               "            if (0) {"),
+    "platform-missing-controller-skipped": ("services/deviced/firmware/tree/resources.c",
+                                            "    index = __PhandleIndexFind(tree, phandle);\n"
+                                            "    if (index == tree->PhandleCount) {\n        return 0;",
+                                            "    index = __PhandleIndexFind(tree, phandle);\n"
+                                            "    if (index == tree->PhandleCount) {\n        return 1;"),
+    "platform-disabled-parent-ignored": ("services/deviced/firmware/tree/resources.c",
+                                         "    return result->Disabled || result->ParentDisabled;",
+                                         "    return result->Disabled;"),
     "reset-release-forward": ("services/deviced/dependency/consumer/prepare.c",
         "    for (uint32_t i = preparation->Count; i > 0; i--) {\n        prepared = &preparation->Dependencies[i - 1];",
         "    for (uint32_t i = 1; i <= preparation->Count; i++) {\n        prepared = &preparation->Dependencies[i - 1];"),
@@ -348,6 +380,8 @@ PYTHON
                     pins-without-default request-without-dependency-lock controller-not-listed \
                     platform-skip-brcm-l2 platform-accept-non-controller \
                     platform-l2-unbounded-line platform-l2-wrong-cells platform-l2-wrong-trigger \
+                    platform-disabled-controller-stops-bus platform-missing-controller-skipped \
+                    platform-disabled-parent-ignored \
                     reset-release-forward reset-acquire-backward reset-touches-everything \
                     reset-takes-bus-resets reset-checks-idle reset-any-principal reset-before-prepare \
                     reset-without-entries stop-releases-twice released-not-marked failed-reset-still-prepared \
@@ -396,8 +430,11 @@ PYTHON
             reset-ddk-*) macro=DDK_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             reset-*|stop-releases-twice|released-not-marked|failed-reset-still-prepared)
                 macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            platform-accept-non-controller|platform-l2-unbounded-line|platform-l2-wrong-cells)
+            platform-accept-non-controller|platform-l2-unbounded-line|platform-l2-wrong-cells| \
+            platform-disabled-controller-stops-bus)
                 macro=PLATFORM_BINDING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            platform-missing-controller-skipped|platform-disabled-parent-ignored)
+                macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             lease-*) macro=INTERRUPT_LEASES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-lease-check-skipped|platform-line-flags-lost)
                 macro=INTERRUPTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;

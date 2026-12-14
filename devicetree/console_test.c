@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for the ARM64 device tree console choice and for the address
- * translation it uses. The real kernel/devicetree/tree.c, resources.c and
+ * translation it uses. The real kernel/firmware/devicetree/tree.c, resources.c and
  * kernel/arch/aarch64/devicetree/serial-console.c run on a DTB file.
  * test_console.py builds this file twice: as a normal build, and with
  * __OSCONFIG_RPI5_EARLY_SERIAL and an __OSCONFIG_RPI5_EARLY_SERIAL_ADDRESS. It
@@ -44,7 +44,7 @@
  * port can't be reached ("unreachable"), and nothing otherwise.
  */
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include <log.h>
 #include <stdarg.h>
 #include <stdio.h>

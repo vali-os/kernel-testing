@@ -1431,7 +1431,8 @@ unexposed reservations must succeed. Permanent controller lifetime keeps cleanup
 independent of userspace device-provider lifetime.
 
 `DeviceInterruptControllerResolve` replaces the old controller-control syscall at
-slot 78. It requires INTERRUPT_CONTROL and copies a 16-byte query plus a separate
+slot 78. It requires INTERRUPT_HOST, which only deviced holds (INTERRUPT_CONTROL
+alone is refused since 2026-12-14), and copies a 16-byte query plus a separate
 output ID. Version must be 1; Reserved must be zero. Platform selects the shared
 PCI message fabric and requires FirmwareNode = 0. DeviceTree identifies a PCI
 host by its offset in the boot FDT structure. Unknown firmware identities return

@@ -35,7 +35,20 @@
  * - The queue goes off only with translation off and every entry read.
  * - The tail moves only forward and never passes the head, and a barrier
  *   comes between the last register access and the tail write.
- * - Every queue entry has a known type and no reserved bit set.
+ * - Every queue entry has a known type and no reserved bit set. An IOTLB
+ *   invalidation of one domain never names domain ID 0.
+ *
+ * Translation (VTDModelTranslate) walks the tables as QEMU 11.1.4 does in
+ * legacy mode (vtd_do_iommu_translate, vtd_dev_to_context_entry,
+ * vtd_iova_to_sspte), through the unit's view of table memory, and keeps a
+ * context cache and an IOTLB (model.h). Two simplifications: large pages are
+ * not modelled, so bit 7 of an entry above the leaf is a reserved bit here,
+ * and output addresses in the interrupt range are not refused.
+ *
+ * Every refused access is recorded in the fault recording registers the way
+ * QEMU 11.1.4 does it (vtd_report_frcd_fault). The model also fills a freed
+ * record with other bytes, so a backend that reads a record after freeing it
+ * gets wrong values.
  */
 
 #include "model.h"
@@ -68,11 +81,39 @@ VTDModel_t g_vtdModel;
 #define __ONESHOT (__SRTP | __SFL | __WBF | __SIRTP)
 
 #define __PFO     0x01U
+#define __PPF     0x02U
+#define __FRI     0xFF00U
 #define __IQE     0x10U
 #define __ICE     0x20U
 #define __ITE     0x40U
 
 #define __QUEUE_DONE 1U
+
+// Fault recording register, as four 32-bit words: the page address in words 0
+// and 1 (bits 63:12), the requester ID in bits 15:0 of word 2, and in word 3
+// the reason (bits 7:0), T (bit 30, set for a read) and F (bit 31).
+#define __FRCD_T        0x40000000U
+#define __FRCD_F        0x80000000U
+#define __FRCD_REUSED   0x5A5A5A5AU
+
+// Table entries (legacy mode). Root entry: present bit 0, context table
+// address in bits 63:12, word 1 reserved. Context entry word 0: present bit
+// 0, fault processing disable bit 1, translation type bits 3:2, reserved bits
+// 11:4, table root in bits 63:12. Word 1: address width bits 2:0, domain ID
+// bits 23:8, reserved bit 7 and bits 63:24. Second-level entry: read bit 0,
+// write bit 1, large page bit 7, snoop bit 11, address bits 51:12, ignored
+// bits 52 to 61 and 63.
+#define __PRESENT          0x1ULL
+#define __ROOT_RESERVED    0xFFEULL
+#define __CONTEXT_FPD      0x2ULL
+#define __CONTEXT_TYPE     0xCULL
+#define __CONTEXT_RESERVED 0xFF0ULL
+#define __CONTEXT_HIGH_RSV 0xFFFFFFFFFF000080ULL
+#define __PAGE_R           0x1ULL
+#define __PAGE_W           0x2ULL
+#define __PAGE_LARGE       0x80ULL
+#define __PAGE_SNOOP       0x800ULL
+#define __PAGE_IGNORED     0xBFF0000000000000ULL
 
 static uint32_t __Get32(unsigned int offset) { return g_vtdModel.Registers[offset / 4U]; }
 static void __Set32(unsigned int offset, uint32_t value) { g_vtdModel.Registers[offset / 4U] = value; }
@@ -107,6 +148,140 @@ VTDModelReset(void)
 static uint32_t __FaultOffset(void) { return (uint32_t)((VTDModelGet64(__CAP) >> 24) & 0x3FFU) * 16U; }
 static uint32_t __FaultCount(void) { return (uint32_t)((VTDModelGet64(__CAP) >> 40) & 0xFFU) + 1U; }
 
+void
+VTDModelSetFaultRecords(
+    _In_ uint32_t count)
+{
+    const uint64_t field = 0xFFULL << 40;
+
+    // Every record must lie inside the 4 KiB register window.
+    assert(count >= 1U && __FaultOffset() + count * 16U <= VTD_MODEL_REGISTER_LENGTH);
+    VTDModelSet64(__CAP, (VTDModelGet64(__CAP) & ~field) | ((uint64_t)(count - 1U) << 40));
+}
+
+// Sets PPF while any record holds a fault, as QEMU's vtd_update_fsts_ppf does
+// after a record was set or freed.
+static void
+__UpdatePending(void)
+{
+    uint32_t pending = 0;
+
+    for (uint32_t i = 0; i < __FaultCount(); i++) {
+        if ((__Get32(__FaultOffset() + i * 16U + 12U) & __FRCD_F) != 0) {
+            pending = __PPF;
+        }
+    }
+    __Set32(__FSTS, (__Get32(__FSTS) & ~__PPF) | pending);
+}
+
+// Records one refused access as QEMU 11.1.4 does (vtd_report_frcd_fault):
+// - While PFO is set, the fault is dropped.
+// - A fault of a requester that already has a record is dropped.
+// - When the next record is in use, the fault is dropped and PFO is set.
+// - Otherwise the fault goes into the next record, in turn with wrap. FRI
+//   names that record only when PPF was clear before.
+// This happens whether the fault interrupt is masked or not.
+static void
+__RecordFault(
+    _In_ uint16_t            requesterID,
+    _In_ uint64_t            deviceAddress,
+    _In_ uint32_t            reason,
+    _In_ enum VTDModelAccess access)
+{
+    uint32_t status = __Get32(__FSTS);
+    uint32_t offset;
+
+    assert(g_vtdModel.Faults.Next < __FaultCount());
+    if ((status & __PFO) != 0) {
+        g_vtdModel.Faults.Lost++;
+        return;
+    }
+
+    for (uint32_t i = 0; i < __FaultCount(); i++) {
+        offset = __FaultOffset() + i * 16U;
+        if ((__Get32(offset + 12U) & __FRCD_F) != 0 && (__Get32(offset + 8U) & 0xFFFFU) == requesterID) {
+            g_vtdModel.Faults.Collapsed++;
+            return;
+        }
+    }
+
+    offset = __FaultOffset() + g_vtdModel.Faults.Next * 16U;
+    if ((__Get32(offset + 12U) & __FRCD_F) != 0) {
+        __Set32(__FSTS, status | __PFO);
+        g_vtdModel.Faults.Lost++;
+        return;
+    }
+
+    __Set32(offset, (uint32_t)(deviceAddress & ~0xFFFULL));
+    __Set32(offset + 4U, (uint32_t)(deviceAddress >> 32));
+    __Set32(offset + 8U, requesterID);
+    __Set32(offset + 12U, reason | (access == VTDModelRead ? __FRCD_T : 0) | __FRCD_F);
+    if ((status & __PPF) == 0) {
+        __Set32(__FSTS, (status & ~__FRI) | (g_vtdModel.Faults.Next << 8));
+    }
+    __UpdatePending();
+    g_vtdModel.Faults.Next = (g_vtdModel.Faults.Next + 1U) % __FaultCount();
+    g_vtdModel.Faults.Recorded++;
+}
+
+// Frees one fault record on a write of 1 to F. A unit may write a new fault
+// into a freed record at once, so the model fills the address and the
+// requester ID of a freed record with other bytes. A backend that reads them
+// after it freed the record gets those bytes. Word 3 becomes 0, as QEMU only
+// clears F there.
+static void
+__FreeRecord(
+    _In_ uint32_t offset)
+{
+    uint32_t record = offset - 12U;
+
+    if ((__Get32(offset) & __FRCD_F) == 0) {
+        return;
+    }
+    __Set32(record, __FRCD_REUSED);
+    __Set32(record + 4U, __FRCD_REUSED);
+    __Set32(record + 8U, __FRCD_REUSED);
+    __Set32(offset, 0);
+    __UpdatePending();
+    g_vtdModel.Faults.Freed++;
+}
+
+// Domain IDs of the unit, 2^(4 + 2 * ND) with ND in capability bits 2:0.
+static uint32_t __DomainCount(void) { return 1U << (4U + 2U * (uint32_t)(VTDModelGet64(__CAP) & 7U)); }
+
+// Caching mode, capability bit 7.
+static bool __CachingMode(void) { return (VTDModelGet64(__CAP) & 0x80U) != 0; }
+
+// Address bits the unit handles: MGAW + 1, from capability bits 21:16. QEMU
+// takes its masks of table addresses and the range check from this width
+// (aw-bits).
+static uint32_t __AddressBits(void) { return (uint32_t)((VTDModelGet64(__CAP) >> 16) & 0x3FU) + 1U; }
+static uint64_t __AddressMask(void) { return __AddressBits() >= 64U ? UINT64_MAX : (1ULL << __AddressBits()) - 1U; }
+
+// Drops every cached context entry of requesterID that carries domainID.
+static void
+__DropContext(uint16_t requesterID, uint16_t domainID)
+{
+    for (uint32_t i = 0; i < VTD_MODEL_CACHE_ENTRIES; i++) {
+        VTDModelContext_t* context = &g_vtdModel.Caches.Contexts[i];
+        if (context->Valid && context->RequesterID == requesterID && context->DomainID == domainID) {
+            context->Valid = false;
+        }
+    }
+}
+
+// Drops every cached translation of domainID.
+static void
+__DropTranslations(uint16_t domainID)
+{
+    for (uint32_t i = 0; i < VTD_MODEL_CACHE_ENTRIES; i++) {
+        VTDModelTranslation_t* translation = &g_vtdModel.Caches.Translations[i];
+        if (translation->Valid && translation->DomainID == domainID) {
+            translation->Valid = false;
+        }
+    }
+}
+
 // Checks one context cache invalidation entry. Granularity 1 (global) has no
 // domain or requester. Granularity 3 (device) names both, with function mask
 // 0. Bits 3:0 type, 5:4 granularity, 31:16 domain, 47:32 requester, 49:48
@@ -122,9 +297,12 @@ __ContextEntry(const uint64_t words[2])
         assert((words[0] >> 16) == 0);
         g_vtdModel.Caches.ContextGlobal++;
         g_vtdModel.Caches.ContextSinceRoot = true;
+        memset(g_vtdModel.Caches.Contexts, 0, sizeof(g_vtdModel.Caches.Contexts));
     } else {
         assert(granularity == 3);
+        assert(((words[0] >> 16) & 0xFFFFU) < __DomainCount());
         g_vtdModel.Caches.ContextDevice++;
+        __DropContext((uint16_t)(words[0] >> 32), (uint16_t)(words[0] >> 16));
     }
     g_vtdModel.Caches.LastContext = words[0];
 }
@@ -147,9 +325,13 @@ __IOTLBEntry(const uint64_t words[2])
         assert((words[0] >> 16) == 0);
         g_vtdModel.Caches.IOTLBGlobal++;
         g_vtdModel.Caches.IOTLBSinceRoot = true;
+        memset(g_vtdModel.Caches.Translations, 0, sizeof(g_vtdModel.Caches.Translations));
     } else {
+        // Domain ID 0 is never given to a space.
         assert(granularity == 2);
+        assert((words[0] >> 16) != 0 && (words[0] >> 16) < __DomainCount());
         g_vtdModel.Caches.IOTLBDomain++;
+        __DropTranslations((uint16_t)(words[0] >> 16));
     }
     g_vtdModel.Caches.LastIOTLB = words[0];
 }
@@ -165,7 +347,8 @@ __WaitEntry(const uint64_t words[2])
 
     assert(words[0] == (0x5ULL | 0x20ULL | ((uint64_t)__QUEUE_DONE << 32)));
     assert((words[1] & 3U) == 0);
-    if (g_vtdModel.Queue.HoldWaits) {
+    if (g_vtdModel.Queue.HoldWaits ||
+        (g_vtdModel.Queue.HoldWaitFrom != 0 && g_vtdModel.Queue.Waits + 1U >= g_vtdModel.Queue.HoldWaitFrom)) {
         return false;
     }
 
@@ -246,6 +429,9 @@ VTDTestRead32(uintptr_t base, unsigned int offset)
     if (offset > __GSTS) {
         VTDTestAssertUnitLocked(base);
     }
+    if (offset >= __FaultOffset() && offset < __FaultOffset() + __FaultCount() * 16U) {
+        g_vtdModel.Faults.Reads++;
+    }
     g_vtdModel.BarrierAfterAccess = false;
     VTDModelAdvance();
     return __Get32(offset);
@@ -254,7 +440,17 @@ VTDTestRead32(uintptr_t base, unsigned int offset)
 uint64_t
 VTDTestRead64(uintptr_t base, unsigned int offset)
 {
-    assert(base == (uintptr_t)&g_vtdModel && (offset == __CAP || offset == __ECAP));
+    uint32_t faultOffset = __FaultOffset();
+
+    // The capabilities, read by the probe, and the address half of a fault
+    // record, read with the unit mutex held.
+    assert(base == (uintptr_t)&g_vtdModel);
+    if (offset != __CAP && offset != __ECAP) {
+        assert(offset >= faultOffset && offset < faultOffset + __FaultCount() * 16U);
+        assert((offset - faultOffset) % 16U == 0);
+        VTDTestAssertUnitLocked(base);
+        g_vtdModel.Faults.Reads++;
+    }
     g_vtdModel.BarrierAfterAccess = false;
     return VTDModelGet64(offset);
 }
@@ -343,8 +539,8 @@ VTDTestWrite32(uintptr_t base, unsigned int offset, uint32_t value)
     // Fault recording registers: freeing a record is a write of 1 to bit 31
     // of its last 32-bit word.
     if (offset >= faultOffset && offset < faultOffset + __FaultCount() * 16U) {
-        assert((offset - faultOffset) % 16U == 12U && value == 0x80000000U);
-        __Set32(offset, __Get32(offset) & ~value);
+        assert((offset - faultOffset) % 16U == 12U && value == __FRCD_F);
+        __FreeRecord(offset);
         return;
     }
 
@@ -403,10 +599,265 @@ VTDTestWrite64(uintptr_t base, unsigned int offset, uint64_t value)
     VTDModelSet64(offset, value);
 }
 
+// Reads the context entry of requesterID through the root table, as the unit
+// sees table memory, without the caches. Returns 0 with the entry in words,
+// or the fault reason QEMU gives (vtd_dev_to_context_entry): root entry not
+// present, reserved bits in the root entry, context entry not present,
+// reserved bits in the context entry, or a table depth the unit does not
+// walk. The backend never turns fault processing off and only uses
+// translation type 0, so anything else stops the test.
+static uint32_t
+__ReadContext(uint16_t requesterID, uint64_t words[2])
+{
+    const uint64_t* root;
+    const uint64_t* context;
+    uint64_t        rootTable = VTDModelGet64(__RTADDR) & ~0xFFFULL;
+    uint64_t        addressMask = __AddressMask();
+    uint64_t        width;
+
+    root = VTDTestTableView(rootTable + (uint64_t)(requesterID >> 8) * 16U, 16);
+    if ((root[0] & __PRESENT) == 0) {
+        return VTD_MODEL_ROOT_NOT_PRESENT;
+    }
+    if (root[1] != 0 || (root[0] & (__ROOT_RESERVED | ~addressMask)) != 0) {
+        return VTD_MODEL_ROOT_RESERVED;
+    }
+
+    context = VTDTestTableView((root[0] & ~0xFFFULL) + (uint64_t)(requesterID & 0xFFU) * 16U, 16);
+    words[0] = context[0];
+    words[1] = context[1];
+    if ((words[0] & __PRESENT) == 0) {
+        return VTD_MODEL_CONTEXT_NOT_PRESENT;
+    }
+    if ((words[1] & __CONTEXT_HIGH_RSV) != 0 || (words[0] & (__CONTEXT_RESERVED | ~addressMask)) != 0) {
+        return VTD_MODEL_CONTEXT_RESERVED;
+    }
+
+    // Address width w means 2 + w levels. SAGAW bit w (capability bit 8 + w)
+    // says whether the unit walks that depth. SAGAW has 5 bits.
+    width = words[1] & 7U;
+    if (width > 4U || (VTDModelGet64(__CAP) & (1ULL << (8U + width))) == 0) {
+        return VTD_MODEL_CONTEXT_INVALID;
+    }
+
+    assert((words[0] & (__CONTEXT_FPD | __CONTEXT_TYPE)) == 0);
+    assert(((words[1] >> 8) & 0xFFFFU) != 0 && ((words[1] >> 8) & 0xFFFFU) < __DomainCount());
+    return VTD_MODEL_TRANSLATED;
+}
+
+static VTDModelContext_t*
+__FindContext(uint16_t requesterID)
+{
+    for (uint32_t i = 0; i < VTD_MODEL_CACHE_ENTRIES; i++) {
+        VTDModelContext_t* context = &g_vtdModel.Caches.Contexts[i];
+        if (context->Valid && context->RequesterID == requesterID) {
+            return context;
+        }
+    }
+    return NULL;
+}
+
+static void
+__StoreContext(uint16_t requesterID, uint16_t domainID, uint32_t reason, const uint64_t words[2])
+{
+    VTDModelContext_t* context = &g_vtdModel.Caches.Contexts[g_vtdModel.Caches.NextContext];
+
+    g_vtdModel.Caches.NextContext = (g_vtdModel.Caches.NextContext + 1U) % VTD_MODEL_CACHE_ENTRIES;
+    context->Valid = true;
+    context->RequesterID = requesterID;
+    context->DomainID = domainID;
+    context->Reason = reason;
+    context->Words[0] = words[0];
+    context->Words[1] = words[1];
+}
+
+static VTDModelTranslation_t*
+__FindTranslation(uint16_t requesterID, uint64_t page)
+{
+    for (uint32_t i = 0; i < VTD_MODEL_CACHE_ENTRIES; i++) {
+        VTDModelTranslation_t* translation = &g_vtdModel.Caches.Translations[i];
+        if (translation->Valid && translation->RequesterID == requesterID && translation->Page == page) {
+            return translation;
+        }
+    }
+    return NULL;
+}
+
+static void
+__StoreTranslation(const VTDModelTranslation_t* value)
+{
+    g_vtdModel.Caches.Translations[g_vtdModel.Caches.NextTranslation] = *value;
+    g_vtdModel.Caches.Translations[g_vtdModel.Caches.NextTranslation].Valid = true;
+    g_vtdModel.Caches.NextTranslation = (g_vtdModel.Caches.NextTranslation + 1U) % VTD_MODEL_CACHE_ENTRIES;
+}
+
+// The answer of a cached translation for one access.
+static uint32_t
+__CachedAnswer(const VTDModelTranslation_t* translation, uint64_t deviceAddress, enum VTDModelAccess access,
+               uint64_t* physicalOut)
+{
+    bool allowed = access == VTDModelWrite ? translation->Write : translation->Read;
+
+    if (!translation->Present || !allowed) {
+        return access == VTDModelWrite ? VTD_MODEL_WRITE_REFUSED : VTD_MODEL_READ_REFUSED;
+    }
+    *physicalOut = translation->Physical | (deviceAddress & 0xFFFU);
+    return VTD_MODEL_TRANSLATED;
+}
+
+// Walks the page table that the context entry in words names, as QEMU's
+// vtd_iova_to_sspte does: the address must lie below the smaller of the
+// entry's width and the unit's width, and every level must allow the access.
+// Reserved bits: the snoop bit, address bits at or above the unit's width,
+// and bit 7 above the leaf (no large pages in this model). A walk that ends
+// at an entry with neither permission is a "not present" answer, which a unit
+// in caching mode caches.
+static uint32_t
+__WalkPageTable(uint16_t requesterID, const uint64_t words[2], uint64_t deviceAddress,
+                enum VTDModelAccess access, uint64_t* physicalOut)
+{
+    VTDModelTranslation_t translation = { 0 };
+    uint64_t              width = words[1] & 7U;
+    uint32_t              levels = 2U + (uint32_t)width;
+    uint32_t              bits = 30U + 9U * (uint32_t)width;
+    uint64_t              needed = access == VTDModelWrite ? __PAGE_W : __PAGE_R;
+    uint64_t              addressMask = __AddressMask();
+    uint64_t              table = words[0] & ~0xFFFULL;
+    uint64_t              entry = 0;
+    uint64_t              reserved;
+
+    if (__AddressBits() < bits) {
+        bits = __AddressBits();
+    }
+    if (bits < 64U && (deviceAddress >> bits) != 0) {
+        return VTD_MODEL_ADDRESS_TOO_HIGH;
+    }
+
+    translation.RequesterID = requesterID;
+    translation.DomainID = (uint16_t)(words[1] >> 8);
+    translation.Page = deviceAddress & ~0xFFFULL;
+    translation.Read = true;
+    translation.Write = true;
+    for (uint32_t level = levels; level >= 1U; level--) {
+        uint32_t index = (uint32_t)(deviceAddress >> (12U + 9U * (level - 1U))) & 511U;
+
+        entry = *(const uint64_t*)VTDTestTableView(table + index * 8U, 8);
+        translation.Read = translation.Read && (entry & __PAGE_R) != 0;
+        translation.Write = translation.Write && (entry & __PAGE_W) != 0;
+        if ((entry & needed) == 0) {
+            if (__CachingMode() && (entry & (__PAGE_R | __PAGE_W)) == 0) {
+                translation.Present = false;
+                __StoreTranslation(&translation);
+            }
+            return access == VTDModelWrite ? VTD_MODEL_WRITE_REFUSED : VTD_MODEL_READ_REFUSED;
+        }
+
+        reserved = __PAGE_SNOOP | ~(addressMask | __PAGE_IGNORED);
+        if (level > 1U) {
+            reserved |= __PAGE_LARGE;
+        }
+        if ((entry & reserved) != 0) {
+            return VTD_MODEL_ENTRY_RESERVED;
+        }
+        table = entry & 0x000FFFFFFFFFF000ULL;
+    }
+
+    translation.Present = true;
+    translation.Physical = entry & 0x000FFFFFFFFFF000ULL & addressMask;
+    __StoreTranslation(&translation);
+    *physicalOut = translation.Physical | (deviceAddress & 0xFFFU);
+    return VTD_MODEL_TRANSLATED;
+}
+
+// The answer of VTDModelTranslate with translation on, before the fault is
+// recorded.
+static uint32_t
+__Translate(
+    _In_  uint16_t            requesterID,
+    _In_  uint64_t            deviceAddress,
+    _In_  enum VTDModelAccess access,
+    _Out_ uint64_t*           physicalOut)
+{
+    VTDModelTranslation_t* translation;
+    VTDModelContext_t*     context;
+    uint64_t               words[2] = { 0, 0 };
+    uint32_t               reason;
+
+
+    // QEMU looks in the IOTLB before the context cache.
+    translation = __FindTranslation(requesterID, deviceAddress & ~0xFFFULL);
+    if (translation != NULL) {
+        g_vtdModel.Caches.TranslationHits++;
+        return __CachedAnswer(translation, deviceAddress, access, physicalOut);
+    }
+
+    context = __FindContext(requesterID);
+    if (context != NULL) {
+        g_vtdModel.Caches.ContextHits++;
+        if (context->Reason != VTD_MODEL_TRANSLATED) {
+            return context->Reason;
+        }
+        words[0] = context->Words[0];
+        words[1] = context->Words[1];
+    } else {
+        reason = __ReadContext(requesterID, words);
+        if (reason == VTD_MODEL_ROOT_NOT_PRESENT || reason == VTD_MODEL_CONTEXT_NOT_PRESENT) {
+            // Caching mode: "not present" answers are cached with domain 0.
+            if (__CachingMode()) {
+                __StoreContext(requesterID, 0, reason, words);
+            }
+            return reason;
+        }
+        if (reason != VTD_MODEL_TRANSLATED) {
+            return reason;
+        }
+        __StoreContext(requesterID, (uint16_t)(words[1] >> 8), VTD_MODEL_TRANSLATED, words);
+    }
+    return __WalkPageTable(requesterID, words, deviceAddress, access, physicalOut);
+}
+
+uint32_t
+VTDModelTranslate(
+    _In_  uint16_t            requesterID,
+    _In_  uint64_t            deviceAddress,
+    _In_  enum VTDModelAccess access,
+    _Out_ uint64_t*           physicalOut)
+{
+    uint32_t reason;
+
+    *physicalOut = 0;
+    if ((__Get32(__GSTS) & __TE) == 0) {
+        *physicalOut = deviceAddress;
+        return VTD_MODEL_TRANSLATED;
+    }
+
+    reason = __Translate(requesterID, deviceAddress, access, physicalOut);
+    if (reason != VTD_MODEL_TRANSLATED) {
+        __RecordFault(requesterID, deviceAddress, reason, access);
+    }
+    return reason;
+}
+
+void
+VTDModelWatch(void)
+{
+    uint64_t words[2];
+    uint32_t reason;
+
+    if (!g_vtdModel.Watch || (__Get32(__GSTS) & __TE) == 0) {
+        return;
+    }
+
+    reason = __ReadContext(g_vtdModel.WatchRequester, words);
+    assert(reason == VTD_MODEL_TRANSLATED || reason == VTD_MODEL_ROOT_NOT_PRESENT ||
+           reason == VTD_MODEL_CONTEXT_NOT_PRESENT);
+}
+
 void
 VTDTestBarrier(void)
 {
     VTDTestAssertUnitLocked((uintptr_t)&g_vtdModel);
     g_vtdModel.Barriers++;
     g_vtdModel.BarrierAfterAccess = true;
+    VTDModelWatch();
 }

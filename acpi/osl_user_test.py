@@ -40,8 +40,13 @@ COMMON = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_GNU_SOURCE', '-g', '-
           '-fms-extensions', '-Wno-microsoft-anon-tag', '-DSERVICEAPI=static inline', '-DSERVICEABI=']
 COMMON += ['-I' + str(ROOT / directory) for directory in INCLUDES]
 # The layer and the test are checked strictly. ACPICA itself is built as it is.
+# osvaliuxf.c waits with usched_cnd_timedwait. osl_host_usched.h declares it
+# for the host C library and HOST_USCHED implements it. Every runner that links
+# osvaliuxf.c links HOST_USCHED too.
+HOST_USCHED = 'testing/acpi/osl_host_usched.c'
 STRICT = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-but-set-global',
-          '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-pthread']
+          '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-pthread',
+          '-include', str(ROOT / 'testing/acpi/osl_host_usched.h')]
 ACPICA_DIRECTORIES = ['dispatcher', 'events', 'executer', 'hardware', 'namespace', 'parser', 'resources',
                       'tables', 'utilities']
 
@@ -98,8 +103,10 @@ MUTATIONS = [
      '        if (Timeout == ACPI_WAIT_FOREVER || Timeout == 0) {', 'a zero time limit waits'),
     (XF, '        deadline.tv_sec  += Timeout / 1000;', '        deadline.tv_sec  += Timeout;',
      'the time limit is counted in seconds'),
-    (XF, '            status = cnd_timedwait(&semaphore->Signal, &semaphore->Lock, &deadline);',
-     '            status = cnd_wait(&semaphore->Signal, &semaphore->Lock);', 'the time limit is ignored'),
+    (XF, '        if (usched_cnd_timedwait(&semaphore->Signal, &semaphore->Lock, &deadline) != 0) {',
+     '        if (cnd_wait(&semaphore->Signal, &semaphore->Lock) != 0) {', 'the time limit is ignored'),
+    (XF, '        if (timespec_get(&deadline, TIME_MONOTONIC) != TIME_MONOTONIC) {',
+     '        if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {', 'the time limit is counted on the wall clock'),
     (XF, '    if (Units > semaphore->MaxUnits - semaphore->Units) {', '    if (0) {', 'a semaphore can be oversignalled'),
     (XF, '    if (semaphore == NULL || Units == 0 || Units > semaphore->MaxUnits) {',
      '    if (semaphore == NULL || Units == 0) {', 'a wait for more units than possible blocks'),
@@ -179,7 +186,7 @@ def build_test(temporary, archive, replace=None):
     sources[TEST].write_text(test.replace(str(ROOT / MEM), str(sources[MEM])))
     binary = Path(temporary) / 'osl-user-test'
     subprocess.run(COMMON + STRICT + [str(sources[TEST]), str(sources[XF]), str(sources[TBL]), str(sources[TABLES]),
-                                      str(archive), '-o', str(binary)], check=True)
+                                      str(ROOT / HOST_USCHED), str(archive), '-o', str(binary)], check=True)
     return binary
 
 

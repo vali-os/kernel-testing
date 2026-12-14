@@ -57,7 +57,7 @@ CpuCoreScheduler(
 }
 
 void
-SystemTimerGetWallClockTime(
+SystemTimerGetMonotonicTime(
     _In_ OSTimestamp_t* time)
 {
     *time = g_now;

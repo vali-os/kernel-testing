@@ -586,8 +586,9 @@ enum HvsProbeModeMatch {
 
 /**
  * @brief Compares a decoded plane's source size, pitch and bits per pixel
- * with the boot framebuffer's mode. A plane whose format gives no known
- * bits per pixel is compared on size and pitch only.
+ * with the boot framebuffer's mode. A plane that was not decoded (its
+ * Decode is not HvsProbePlaneDecoded, for example a format with more than
+ * one color plane) is not compared and gives HvsProbeModeNotDecoded.
  */
 __EXTERN enum HvsProbeModeMatch
 HvsProbeModeCompare(

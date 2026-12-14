@@ -83,6 +83,9 @@ typedef struct SMMUv3Model {
     uint32_t Consumed;
     uint32_t Syncs;
     uint32_t DroppedEvents;
+    // Transactions refused because the stream table entry was illegal
+    // (C_BAD_STE), as checked by SMMUv3ModelAccess.
+    uint32_t BadEntries;
     uint32_t Barriers;
     uint32_t LastProducerBarrier;
     uint32_t RemainingAckReads;

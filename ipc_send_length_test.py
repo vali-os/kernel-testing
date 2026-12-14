@@ -3,13 +3,30 @@
 The reservation fixture mutates the caller's descriptor at the point where a
 full queue would wait. This isolates the send contract from queue scheduling.
 Run with: python3 testing/ipc_send_length_test.py
+--mutation-check changes the deadline copy of IpcContextSendMultiple
+(kernel/ipc.c) in ways the test must catch.
 """
+import argparse
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+IPC = ROOT / "kernel/ipc.c"
+MUTATIONS = (
+    ("        if (asyncContext == NULL) {\n            options.deadline = &deadlineCopy;\n        }\n", "",
+     "a synchronous send reads the user deadline"),
+    ("        if (asyncContext == NULL) {\n            options.deadline = &deadlineCopy;",
+     "        if (1) {\n            options.deadline = &deadlineCopy;",
+     "a send that can fork gets a pointer into the system call's stack"),
+    ("        if (oserr != OS_EOK) {\n            return oserr;\n        }\n        if (asyncContext",
+     "        if (oserr != OS_EOK) {\n            oserr = OS_EOK;\n        }\n        if (asyncContext",
+     "a deadline that cannot be read is ignored"),
+)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--mutation-check", action="store_true")
+args = parser.parse_args()
 
 with tempfile.TemporaryDirectory(prefix="vali-ipc-send-length-") as directory:
     output = Path(directory)
@@ -32,6 +49,7 @@ typedef struct MSContextSecurity {
     uint32_t Capabilities;
 } MSContextSecurity_t;
 MSContextSecurity_t* MemorySpaceGetSecurityContext(void);
+oserr_t MemorySpaceCopyFromUser(void*, const void*, size_t);
 """,
         "ioset.h": "#define IOSETIN 1\n",
         "shm.h": """
@@ -52,7 +70,20 @@ oserr_t SHMAcquireIPCBufferReference(uuid_t, void**);
                "-I" + directory]
     command += ["-I" + str(ROOT / path) for path in
                 ("testing/include", "kernel/include", "librt/libos/include", "librt/libds/include")]
-    command += [str(ROOT / "testing/ipc_send_length_test.c"),
-                str(ROOT / "kernel/ipc.c"), "-o", str(binary)]
-    subprocess.run(command, check=True)
+    subprocess.run(command + [str(ROOT / "testing/ipc_send_length_test.c"), str(IPC), "-o", str(binary)],
+                   check=True)
     subprocess.run([str(binary)], check=True)
+    if args.mutation_check:
+        rejected = 0
+        for before, after, reason in MUTATIONS:
+            text = IPC.read_text()
+            assert text.count(before) == 1, reason
+            mutant = output / "ipc.c"
+            mutant.write_text(text.replace(before, after))
+            subprocess.run(command + [str(ROOT / "testing/ipc_send_length_test.c"), str(mutant),
+                                      "-o", str(binary)], check=True)
+            if subprocess.run([str(binary)], capture_output=True).returncode == 0:
+                raise RuntimeError("Undetected regression: " + reason)
+            rejected += 1
+            print("Rejected mutation: " + reason, flush=True)
+        print(f"{rejected} mutations rejected")

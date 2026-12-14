@@ -1,4 +1,4 @@
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

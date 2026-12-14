@@ -458,22 +458,6 @@ __TestAddressRanges(void)
     g_machine.MemoryMap = saved;
 }
 
-// System call 12 is retired. It answers OS_ENOTSUPPORTED and touches no
-// memory of the caller, whatever the pointers are.
-static void
-__TestAcpiQuery(void)
-{
-    union AcpiPciResult result;
-
-    memset(USER(2048), 0xcc, sizeof(result));
-    CHECK(ScAcpiQueryPci(NULL, NULL) == OS_ENOTSUPPORTED);
-    CHECK(ScAcpiQueryPci(USER(0), USER(2048)) == OS_ENOTSUPPORTED);
-    memcpy(&result, USER(2048), sizeof(result));
-    for (size_t i = 0; i < sizeof(result); i++) {
-        CHECK(((uint8_t*)&result)[i] == 0xcc);
-    }
-}
-
 int
 main(void)
 {
@@ -490,7 +474,6 @@ main(void)
     __TestTryCopy();
     __TestProtection();
     g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
-    __TestAcpiQuery();
     memcpy(g_bytes + 0x100, &key, sizeof(key));
     CHECK(ScFirmwareQuery(USER(0x200)) == OS_EOK);
     CHECK(ScFirmwareQuery((void*)&key) == OS_EINVALPARAMS);

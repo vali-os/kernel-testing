@@ -1,8 +1,9 @@
 """Exercise the production YAML parsers and audited driver capability masks.
 
 Set CC to a host Clang compiler. On Windows, --target selects the host ABI.
---mutation-check proves the service transition and missing driver grant regressions
-are detected, using temporary copies without changing repository sources.
+--mutation-check proves the service transition, missing driver grant and missing
+capability name regressions are detected, using temporary copies without changing
+repository sources.
 """
 import argparse
 import os
@@ -25,6 +26,7 @@ MASKS = {
     "eth/genet/genet.yaml": 0x28,
     "eth/rp1-gem/rp1-gem.yaml": 0x28,
     "serial/uart/pl011/pl011.yaml": 0x28,
+    "graphics/v3d/module/v3d.yaml": 0x28,
     "platform/brcmstb-gpio/brcmstb-gpio.yaml": 0x08,
     "platform/rpi-firmware/rpi-firmware.yaml": 0x08,
     "serial/usb/ehci/ehci.yaml": 0x28,
@@ -36,6 +38,12 @@ MASKS = {
     "storage/msd/msd.yaml": 0,
     "filesystems/mfs/mfs.yaml": 0,
     "filesystems/valifs/valifs.yaml": 0,
+}
+# Service manifests whose capabilities are audited. deviced holds grant-control,
+# firmware-access, ramdisk-access, deviceio-management (0x18) and interrupt-host
+# (0x420). interrupt-host lets it resolve interrupt sources and run the bus calls.
+SERVICE_MASKS = {
+    "services/deviced/deviced.yaml": 0x43F,
 }
 # Service manifests of test programs. powertest is the only program with
 # power-control (0x200). Its refused mode runs without it.
@@ -116,6 +124,8 @@ def main():
             subprocess.run([str(binary), str(ROOT / "testing/modules" / name), hex(mask)], check=True)
         for name, mask in TEST_SERVICE_MASKS.items():
             subprocess.run([str(binary), "--service", str(ROOT / "testing" / name), hex(mask)], check=True)
+        for name, mask in SERVICE_MASKS.items():
+            subprocess.run([str(binary), "--service", str(ROOT / name), hex(mask)], check=True)
 
         if args.mutation_check:
             source = (ROOT / "services/processd/services/parser.c").read_text()
@@ -162,6 +172,18 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Missing power-control name escaped detection")
             print("Missing power-control name mutation rejected")
+
+            # Without its entry in the name table, deviced loses interrupt-host.
+            entry = '    { "interrupt-host",          CAPABILITY_INTERRUPT_HOST },\n'
+            assert source.count(entry) == 1
+            mutant.write_text(source.replace(entry, ""))
+            subprocess.run(command, check=True)
+            subprocess.run(link, check=True)
+            result = subprocess.run([str(binary), "--service", str(ROOT / "services/deviced/deviced.yaml"),
+                                     hex(SERVICE_MASKS["services/deviced/deviced.yaml"])])
+            if result.returncode == 0:
+                raise RuntimeError("Missing interrupt-host name escaped detection")
+            print("Missing interrupt-host name mutation rejected")
 
 
 if __name__ == "__main__":

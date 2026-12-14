@@ -19,7 +19,8 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
     (output / 'internal').mkdir()
     (output / 'internal/_utils.h').write_text(
         (ROOT / 'librt/libc/include/internal/_utils.h').read_text())
-    flags = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_POSIX_C_SOURCE=200809L',
+    # The host C library defines TIME_MONOTONIC only for C23. Use Vali's value.
+    flags = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_POSIX_C_SOURCE=200809L', '-DTIME_MONOTONIC=3',
              '-DVALI', '-DMOLLENOS', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
              '-fms-extensions', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
              '-Wno-unused-parameter', '-Wno-sign-compare', '-ffunction-sections',

@@ -41,16 +41,29 @@ oserr_t OSHandleWrap(uuid_t id, enum OSHandleType type, void* payload, bool owne
     *out = (OSHandle_t){ .ID = id, .Type = type, .Payload = payload };
     return OS_EOK;
 }
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall3(number, ...) (number)
+enum __TestSyscall {
+    __SC_HANDLE_IMPORT  = Syscall_HandleImport(0, 0, 0),
+    __SC_HANDLE_DESTROY = Syscall_HandleDestroy(0)
+};
+#undef syscall1
+#undef syscall3
+
 SCTYPE syscall3(SCTYPE function, SCTYPE token, SCTYPE destination, SCTYPE out)
 {
-    CHECK(function == 63 && destination == UUID_INVALID);
+    CHECK(function == __SC_HANDLE_IMPORT && destination == UUID_INVALID);
     g_imports++;
     *(uuid_t*)(uintptr_t)out = 42;
     return OS_EOK;
 }
 SCTYPE syscall1(SCTYPE function, SCTYPE id)
 {
-    CHECK(function == 64 && id == 42);
+    CHECK(function == __SC_HANDLE_DESTROY && id == 42);
     g_drops++;
     return OS_EINCOMPLETE;
 }

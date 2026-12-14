@@ -61,7 +61,7 @@ static void __Mappings(enum DMADirection direction)
     g_smmu500Model.HeldWalks = 1;
     g_smmu500Model.TimeStep = 10000000;
     assert(SMMU500MappingRemove(space, first, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(first->Phase == SMMU500MappingInvalidate && first->Stage2.InstalledBytes == 0);
+    assert(first->Base.Phase == DMAIOMMUTableMappingInvalidate && first->Base.Table.InstalledBytes == 0);
     assert(SMMU500ModelAccess(sid, a.DeviceAddress, direction == DMAFromDevice, &physical) == OS_EOK);
     producers = g_smmu500Model.SyncWrites;
     g_smmu500Model.HeldWalks = 0;
@@ -110,10 +110,10 @@ static void __PreparationAndPartialInstall(void)
     assert(SMMU500MappingPrepare(space, &config, (void**)&mapping) == OS_EINVALPARAMS);
     extent.Length++;
     assert(SMMU500MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
-    assert(mapping->Stage2.SparePages.count == 6);
+    assert(mapping->Base.Table.SparePages.count == 6);
     g_smmu500Model.TimeStep = 40000000;
     assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(mapping->Stage2.InstalledBytes != 0 && mapping->Stage2.InstalledBytes < config.Length);
+    assert(mapping->Base.Table.InstalledBytes != 0 && mapping->Base.Table.InstalledBytes < config.Length);
     g_smmu500Model.TimeStep = 1000;
     g_noHeap = true;
     assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
@@ -193,9 +193,35 @@ static void __GenericDMA(void)
 }
 
 
+// The stage 2 fields of the context bank of space: T0SZ, SL0 and PASize in
+// CB_TCR, and CB_TTBR0 at the root of the space, aligned to the root size of
+// 4 KiB per joined page.
+static void __CheckContext(SMMU500Space_t* space, uint32_t width, uint32_t sl0, uint32_t outputEncoding,
+                           uint32_t rootPages)
+{
+    uint32_t bank = SMMU500ModelBank(space->Bank);
+    uint32_t control = g_smmu500Model.Registers[(bank + 0x30) / 4];
+    uint64_t root = g_smmu500Model.Registers[(bank + 0x20) / 4] |
+                    ((uint64_t)g_smmu500Model.Registers[(bank + 0x24) / 4] << 32);
+
+    assert((control & 63U) == 64U - width && ((control >> 6) & 3U) == sl0);
+    assert(((control >> 14) & 3U) == 0 && ((control >> 16) & 7U) == outputEncoding);
+    assert(root == space->Table.Root.PhysicalAddress && space->Table.Root.Length == rootPages * 4096U);
+    assert(root % (rootPages * 4096U) == 0);
+}
+
+// Every size the unit can report, with the same input and output size. 40
+// and 42 bits must start the walk at level 1 with a root of 2 and 8 joined
+// pages (SL0 1), as the architecture refuses a level 0 start there, and the
+// model unit refuses it. 44 bits and more start at level 0 (SL0 2). The last
+// page below the limit is mapped and read: for 40 and 42 bits it is above
+// 512 GiB, where the root index needs the extra bits.
 static void __AddressGeometry(void)
 {
     const uint32_t widths[] = {32, 36, 40, 42, 44, 48};
+    const uint32_t levels[] = {3, 3, 3, 3, 4, 4};
+    const uint32_t rootPageShifts[] = {0, 0, 1, 3, 0, 0};
+    const uint32_t sl0s[] = {1, 1, 1, 1, 2, 2};
     SMMU500Unit_t* unit;
     SMMU500Space_t* space;
     SMMU500Mapping_t* mapping;
@@ -214,7 +240,8 @@ static void __AddressGeometry(void)
         unit = SMMU500ModelStart();
         limit = (1ULL << widths[encoding]) - 1;
         assert(unit->Stage2.AddressLimit == limit && unit->InputBits == widths[encoding]);
-        assert(unit->Stage2.Format->Levels == (widths[encoding] > 39 ? 4U : 3U));
+        assert(unit->Stage2.Format->Levels == levels[encoding]);
+        assert(unit->Stage2.Format->RootPageShift == rootPageShifts[encoding]);
         space = NULL;
         mapping = NULL;
         connection = NULL;
@@ -227,8 +254,10 @@ static void __AddressGeometry(void)
         assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
         assert(SMMU500HardwareIDsPrepare(space, &sid, 1, &connection) == OS_EOK);
         assert(SMMU500HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        __CheckContext(space, widths[encoding], sl0s[encoding], encoding, 1U << rootPageShifts[encoding]);
         assert(SMMU500ModelAccess(sid, limit, true, &physical) == OS_EOK && physical == limit);
         assert(SMMU500ModelAccess(sid, limit + 1, false, &physical) == OS_EDEVFAULT);
+        assert(g_smmu500Model.BadContexts == 0);
         assert(SMMU500HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
         SMMU500HardwareIDsDestroy(space, connection);
         assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
@@ -239,6 +268,58 @@ static void __AddressGeometry(void)
         config.DeviceAddress = 0;
         extent.Address = limit + 1;
         assert(SMMU500MappingPrepare(space, &config, (void**)&mapping) == OS_EINVALPARAMS && mapping == NULL);
+        SMMU500SpaceDestroy(unit, space);
+        DMAIOMMUUnitUnlock(unit->Base.Backend);
+        assert(SMMU500UnitDestroy(&unit) == OS_EOK);
+        SMMU500ModelEnd();
+    }
+}
+
+// Wider input than output addresses, where the output size has no level 0
+// start: 48 input and 40 output bits, and 44 input and 42 output bits. The
+// device addresses are lowered to the output size, and the walk uses the
+// joined root. The page above 512 GiB translates.
+static void __WideInputJoinedRoot(void)
+{
+    const struct { uint32_t Encodings; uint32_t Width; uint32_t Output; uint32_t RootPages; } cases[] = {
+        { 0x25, 40, 2, 2 }, { 0x34, 42, 3, 8 }
+    };
+    SMMU500Unit_t* unit;
+    SMMU500Space_t* space;
+    SMMU500Mapping_t* mapping;
+    void* connection;
+    uint32_t sid = 7;
+    SHMSG_t extent = { .Address = 0x12345000, .Length = 4096 };
+    DMAIOMMUMappingConfig_t config;
+    uint64_t physical;
+    uint64_t limit;
+    unsigned int i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        SMMU500ModelBegin(false);
+        g_smmu500Model.Registers[0x28 / 4] = 0x1000 | cases[i].Encodings;
+        unit = SMMU500ModelStart();
+        limit = (1ULL << cases[i].Width) - 1;
+        assert(unit->InputBits == cases[i].Width && unit->Stage2.AddressLimit == limit);
+        assert(unit->Stage2.PhysicalLimit == limit && unit->Stage2.Format->Levels == 3);
+        space = NULL;
+        mapping = NULL;
+        connection = NULL;
+        config = (DMAIOMMUMappingConfig_t){ .DeviceAddress = limit & ~4095ULL, .Length = 4096,
+            .Direction = DMABidirectional, .Extents = &extent, .ExtentCount = 1 };
+        DMAIOMMUUnitLock(unit->Base.Backend);
+        assert(SMMU500SpaceCreate(unit, (void**)&space) == OS_EOK);
+        assert(SMMU500MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
+        assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        assert(SMMU500HardwareIDsPrepare(space, &sid, 1, &connection) == OS_EOK);
+        assert(SMMU500HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        __CheckContext(space, cases[i].Width, 1, cases[i].Output, cases[i].RootPages);
+        assert(SMMU500ModelAccess(sid, limit, false, &physical) == OS_EOK && physical == 0x12345FFFULL);
+        assert(g_smmu500Model.BadContexts == 0);
+        assert(SMMU500HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        SMMU500HardwareIDsDestroy(space, connection);
+        assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        SMMU500MappingDestroy(space, mapping);
         SMMU500SpaceDestroy(unit, space);
         DMAIOMMUUnitUnlock(unit->Base.Backend);
         assert(SMMU500UnitDestroy(&unit) == OS_EOK);
@@ -268,10 +349,10 @@ static void __DistinctLimitsAndPendingInstall(void)
     g_smmu500Model.HoldSync = true;
     g_smmu500Model.TimeStep = 10000000;
     assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(mapping->Stage2.InstalledBytes == 4096 && mapping->Sync.Ticket != 0);
+    assert(mapping->Base.Table.InstalledBytes == 4096 && mapping->Sync.Ticket != 0);
     writes = g_smmu500Model.SyncWrites;
     assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(mapping->Stage2.InstalledBytes == 4096 && g_smmu500Model.SyncWrites == writes);
+    assert(mapping->Base.Table.InstalledBytes == 4096 && g_smmu500Model.SyncWrites == writes);
     g_smmu500Model.HoldSync = false;
     g_smmu500Model.TimeStep = 1000;
     assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
@@ -305,12 +386,12 @@ static void __PartialClear(void)
     g_noHeap = true;
     g_smmu500Model.TimeStep = 40000000;
     assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(mapping->Phase == SMMU500MappingClearLeaves);
-    assert(mapping->Stage2.InstalledBytes > 0 && mapping->Stage2.InstalledBytes < config.Length);
+    assert(mapping->Base.Phase == DMAIOMMUTableMappingClearLeaves);
+    assert(mapping->Base.Table.InstalledBytes > 0 && mapping->Base.Table.InstalledBytes < config.Length);
     assert(mapping->Sync.Ticket == ticket && g_smmu500Model.SyncWrites == writes);
     g_smmu500Model.TimeStep = 1000;
     assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
-    assert(mapping->Stage2.InstalledBytes == 0 && g_smmu500Model.SyncWrites == writes + 1);
+    assert(mapping->Base.Table.InstalledBytes == 0 && g_smmu500Model.SyncWrites == writes + 1);
     SMMU500MappingDestroy(space, mapping);
     SMMU500SpaceDestroy(unit, space);
     g_noHeap = false;
@@ -419,6 +500,125 @@ static void __DoorbellMapping(void)
     SMMU500ModelEnd();
 }
 
+// An earlier global TLB sync that the model holds active blocks every table
+// change (the WaitReady call of the shared mapping steps). Install of a second
+// mapping stops on the timeout before it writes a leaf, and remove of an
+// installed mapping stops before it clears one.
+static void __HeldSyncBlocksTableChanges(void)
+{
+    SMMU500Unit_t* unit;
+    SMMU500Space_t* space = NULL;
+    SMMU500Mapping_t* installed = NULL;
+    SMMU500Mapping_t* held = NULL;
+    SMMU500Mapping_t* blocked = NULL;
+    SHMSG_t extent = {.Address = 0x12345000, .Length = 4096};
+    DMAIOMMUMappingConfig_t first = {.DeviceAddress = 0x1000,
+        .Length = 4096, .Direction = DMABidirectional, .Extents = &extent, .ExtentCount = 1};
+    DMAIOMMUMappingConfig_t second = first;
+    DMAIOMMUMappingConfig_t third = first;
+
+    second.DeviceAddress = 0x2000;
+    third.DeviceAddress = 0x3000;
+    SMMU500ModelBegin(true);
+    unit = SMMU500ModelStart();
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMU500SpaceCreate(unit, (void**)&space) == OS_EOK);
+    assert(SMMU500MappingPrepare(space, &first, (void**)&installed) == OS_EOK);
+    assert(SMMU500MappingPrepare(space, &second, (void**)&held) == OS_EOK);
+    assert(SMMU500MappingPrepare(space, &third, (void**)&blocked) == OS_EOK);
+    assert(SMMU500MappingInstall(space, installed, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+
+    // The install of held leaves its sync submitted and active.
+    g_smmu500Model.HoldSync = true;
+    assert(SMMU500MappingInstall(space, held, 1000000) == OS_ETIMEOUT);
+    assert(held->Sync.Ticket != 0 && g_smmu500Model.PendingSync);
+
+    assert(SMMU500MappingInstall(space, blocked, 1000000) == OS_ETIMEOUT);
+    assert(blocked->Base.Phase == DMAIOMMUTableMappingInstalling);
+    assert(blocked->Base.Table.InstalledBytes == 0 && blocked->Sync.Ticket == 0);
+
+    assert(SMMU500MappingRemove(space, installed, 1000000) == OS_ETIMEOUT);
+    assert(installed->Base.Phase == DMAIOMMUTableMappingInstalled);
+    assert(installed->Base.Table.InstalledBytes == 4096);
+
+    g_smmu500Model.HoldSync = false;
+    assert(SMMU500MappingRemove(space, installed, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(SMMU500MappingRemove(space, held, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(SMMU500MappingRemove(space, blocked, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    SMMU500MappingDestroy(space, installed);
+    SMMU500MappingDestroy(space, held);
+    SMMU500MappingDestroy(space, blocked);
+    SMMU500SpaceDestroy(unit, space);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(SMMU500UnitDestroy(&unit) == OS_EOK);
+    SMMU500ModelEnd();
+}
+
+// A unit failure that appears after the wait for earlier syncs, at the fault
+// check of the second leaf (the Check call of the shared mapping steps), stops
+// install with one leaf written and the mapping in Installing. The test counts
+// the GFSR reads of one wait for an idle unit to find that check. The unit
+// fails, so the scenario runs in a child process that keeps the pinned memory.
+static void __GlobalFaultDuringLeaves(void)
+{
+    SMMU500Unit_t* unit;
+    SMMU500Space_t* space = NULL;
+    SMMU500Mapping_t* mapping = NULL;
+    SHMSG_t extent = {.Address = 0x12345000, .Length = 2 * 4096};
+    DMAIOMMUMappingConfig_t config = {.DeviceAddress = 0x1000,
+        .Length = 2 * 4096, .Direction = DMABidirectional, .Extents = &extent, .ExtentCount = 1};
+    DMAIOMMUDeadline_t deadline;
+    uint32_t waitReads;
+
+    SMMU500ModelBegin(true);
+    unit = SMMU500ModelStart();
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMU500SpaceCreate(unit, (void**)&space) == OS_EOK);
+    assert(SMMU500MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
+    assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
+    waitReads = g_smmu500Model.GlobalStatusReads;
+    assert(SMMU500SyncWait(unit, &deadline) == OS_EOK);
+    waitReads = g_smmu500Model.GlobalStatusReads - waitReads;
+    assert(waitReads != 0);
+
+    // Install waits the same way, then checks once before each leaf.
+    g_smmu500Model.GlobalFaultStatus = SMMU500_GFSR_EF;
+    g_smmu500Model.GlobalFaultAtRead = g_smmu500Model.GlobalStatusReads + waitReads + 2;
+    assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
+    assert(mapping->Base.Phase == DMAIOMMUTableMappingInstalling);
+    assert(mapping->Base.Table.InstalledBytes == 4096);
+    assert(unit->Base.CompletionUnreliable);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+}
+
+// Once completion is unreliable, destroy keeps a removed mapping: its record
+// and table pages stay with the space, and the generic unit is failed.
+static void __DestroyKeepsMappingOfFailedUnit(void)
+{
+    SMMU500Unit_t* unit;
+    SMMU500Space_t* space = NULL;
+    SMMU500Mapping_t* mapping = NULL;
+    SHMSG_t extent = {.Address = 0x12345000, .Length = 4096};
+    DMAIOMMUMappingConfig_t config = {.DeviceAddress = 0x1000,
+        .Length = 4096, .Direction = DMABidirectional, .Extents = &extent, .ExtentCount = 1};
+
+    SMMU500ModelBegin(true);
+    unit = SMMU500ModelStart();
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMU500SpaceCreate(unit, (void**)&space) == OS_EOK);
+    assert(SMMU500MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
+    assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(mapping->Base.Phase == DMAIOMMUTableMappingRemoved);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
+    unit->Base.CompletionUnreliable = true;
+    SMMU500MappingDestroy(space, mapping);
+    assert(space->Table.MappingCount == 1);
+    assert(mapping->Base.Phase == DMAIOMMUTableMappingRemoved);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+}
+
 void SMMU500TableTests(void)
 {
     __Mappings(DMAToDevice);
@@ -427,9 +627,13 @@ void SMMU500TableTests(void)
     __PreparationAndPartialInstall();
     __BankCapacity();
     __AddressGeometry();
+    __WideInputJoinedRoot();
     __GenericDMA();
     __DoorbellMapping();
     __ScatterGather();
     __DistinctLimitsAndPendingInstall();
     __PartialClear();
+    __HeldSyncBlocksTableChanges();
+    SMMU500ModelPinned(__GlobalFaultDuringLeaves);
+    SMMU500ModelPinned(__DestroyKeepsMappingOfFailedUnit);
 }

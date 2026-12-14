@@ -283,10 +283,10 @@ usched_is_cancelled(
     return g_cancelMonitor;
 }
 int
-usched_job_sleep(
-    _In_ const struct timespec* until)
+usched_job_sleep_us(
+    _In_ uint64_t microseconds)
 {
-    (void)until;
+    (void)microseconds;
     // A one-shot kernel failure clears while no new client request or device
     // interrupt occurs. The real monitor must still deliver the pending reply.
     g_dmaFailEnd = 0;

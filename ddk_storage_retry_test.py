@@ -15,7 +15,8 @@ with tempfile.TemporaryDirectory(prefix='vali-ddk-storage-retry-') as directory:
         subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
                         '--service', str(ROOT / 'protocols' / (service + '.gr')),
                         '--out', directory, '--lang-c', '--client'], check=True)
-    command = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_POSIX_C_SOURCE=200809L',
+    # The host C library defines TIME_MONOTONIC only for C23. Use Vali's value.
+    command = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_POSIX_C_SOURCE=200809L', '-DTIME_MONOTONIC=3',
                '-DVALI', '-DTESTING', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
                '-fms-extensions', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-unknown-warning-option',

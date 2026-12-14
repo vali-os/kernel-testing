@@ -1675,6 +1675,105 @@ TestLateAnswer(void)
     printf("late answer after a deadline not taken for the next call: passed\n");
 }
 
+// Model time at which __ReleaseHeldLate lets the held answers go.
+static uint64_t g_releaseAtUs;
+
+// Lets held answers go once the model clock has reached g_releaseAtUs, as a
+// firmware that is slow right after boot would.
+static void
+__ReleaseHeldLate(void)
+{
+    if (atomic_load(&g_nowUs) >= g_releaseAtUs) {
+        __ReleaseHeld();
+    }
+}
+
+// Runs one request that the firmware does not answer, and checks that it
+// ended at the deadline of a request.
+static void
+__ExpectRequestDeadline(
+    _In_ oserr_t (*request)(void))
+{
+    uint64_t start = atomic_load(&g_nowUs);
+    uint64_t elapsed;
+
+    assert(request() == OS_ETIMEOUT);
+    elapsed = atomic_load(&g_nowUs) - start;
+    assert(elapsed >= RPI_MAILBOX_CALL_DEADLINE_US);
+    assert(elapsed <= RPI_MAILBOX_CALL_DEADLINE_US + RPI_MAILBOX_SLEEP_INTERVAL_US);
+}
+
+static oserr_t
+__UnansweredGpioRequest(void)
+{
+    uint32_t value;
+
+    return __GetValue(1, &value);
+}
+
+static oserr_t
+__UnansweredClockRequest(void)
+{
+    bool enabled;
+
+    return __ClockGetEnabled(12, &enabled);
+}
+
+static void
+TestSetupDeadline(void)
+{
+    // Twenty times the deadline of a request, and well within the deadline
+    // of setup.
+    const uint64_t slowAnswerUs = 20 * (uint64_t)RPI_MAILBOX_CALL_DEADLINE_US;
+    uint64_t       start;
+    uint64_t       elapsed;
+    uint32_t       value;
+
+    // The firmware answers the first call of setup late, as the Compute
+    // Module 5 did in two boots. Setup waits for it and the device comes up.
+    __Load();
+    g_holdAnswers = true;
+    start = atomic_load(&g_nowUs);
+    g_releaseAtUs = start + slowAnswerUs;
+    g_onPause = __ReleaseHeldLate;
+    __Register();
+    g_onPause = NULL;
+    elapsed = atomic_load(&g_nowUs) - start;
+    assert(__DeviceListed() && g_started);
+    assert(elapsed >= slowAnswerUs && elapsed < RPI_MAILBOX_SETUP_DEADLINE_US);
+    assert(__CountLog("no answer before the deadline") == 0);
+    assert(strstr(g_log, "board revision 0x00c03111") != NULL);
+
+    // Once the device serves, a GPIO request and a clock request still end
+    // at the short deadline. deviced waits only 100 ms for each of them.
+    g_holdAnswers = true;
+    __ExpectRequestDeadline(__UnansweredGpioRequest);
+    __ExpectRequestDeadline(__UnansweredClockRequest);
+    __ReleaseHeld();
+    assert(__GetValue(1, &value) == OS_EOK);
+    __Unload();
+
+    // The firmware answers nothing at all. The first call of setup ends at
+    // the deadline of setup, setup fails, and the page is kept until the
+    // answer has come.
+    __Load();
+    g_holdAnswers = true;
+    start = atomic_load(&g_nowUs);
+    __Register();
+    elapsed = atomic_load(&g_nowUs) - start;
+    assert(elapsed >= RPI_MAILBOX_SETUP_DEADLINE_US);
+    assert(elapsed <= RPI_MAILBOX_SETUP_DEADLINE_US + RPI_MAILBOX_SLEEP_INTERVAL_US);
+    assert(g_sentCount == 1);
+    assert(__CountLog("no answer before the deadline") == 1);
+    assert(strstr(g_log, "still owes an answer") != NULL);
+    assert(g_liveBuffers == 1);
+    __ReleaseHeld();
+    __RunCleanupPass();
+    __ExpectReleased();
+    __Unload();
+    printf("setup waits one second for a call, a request 20 ms: passed\n");
+}
+
 static void
 TestStaleAnswersAtSetup(void)
 {
@@ -2166,6 +2265,7 @@ main(void)
     TestTransport();
     TestWriteDeadline();
     TestLateAnswer();
+    TestSetupDeadline();
     TestStaleAnswersAtSetup();
     TestWrongAnswer();
     TestRequestBytes();

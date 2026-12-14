@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise both native SMMU backends through the real DMA/SHM bound fixture."""
+"""Exercise the SMMUv3, MMU-500 and VT-d backends through the real DMA/SHM bound fixture."""
 import argparse
 import os
 from pathlib import Path
@@ -21,7 +21,7 @@ def compile_source(flags, original, target, replacement=None):
     compile_flags = [flag for flag in flags if not flag.startswith('-Wl,')]
     # Vali prints uint64_t with %llx. The host typedef is unsigned long.
     # Both are 64 bits here. Keep format checks on generic DMA/SHM code.
-    if original.startswith('kernel/arch/aarch64/smmu/'):
+    if original.startswith(('kernel/arch/aarch64/smmu/', 'kernel/arch/x86/iommu/')):
         compile_flags += ['-Wno-format']
     # The fault worker cases count the worker's own warnings.
     if original == WORKER:
@@ -90,18 +90,40 @@ def run_mutations(output, flags, sources, objects, environment):
         ('bidirectional write', shared,
          'if (direction != DMAToDevice) {', 'if (direction == DMAFromDevice) {'),
     ]
-    for backend, prefix in (('v3', 'SMMUv3'), ('mmu500', 'SMMU500')):
-        path = f'kernel/arch/aarch64/smmu/{backend}/table.c'
-        if backend == 'v3':
-            mutations.append(('v3 complete removal invalidation', path,
-                              '    status = SMMUv3CommandBatchRun(space->Unit, &mapping->Batch, &deadline);\n'
-                              '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
-                              '    mapping->Phase = SMMUv3MappingRemoved;',
-                              '    mapping->Phase = SMMUv3MappingRemoved;'))
-        else:
-            mutations.append((backend + ' complete removal invalidation', path,
-                              f'mapping->Phase = {prefix}MappingInvalidate;',
-                              f'mapping->Phase = {prefix}MappingRemoved; return OS_EOK;'))
+    # Both backends run the shared mapping steps, so the two removal mutations
+    # live there now. Each name keeps the backend it was first written for.
+    mapping = 'kernel/memory/dma/iommu/mapping.c'
+    mutations += [
+        ('v3 complete removal invalidation', mapping,
+         '    status = ops->Invalidate(space, invalidation, start, &deadline);\n'
+         '    if (status != OS_EOK) {\n'
+         '        return __StepStopped("DMAIOMMUTableMappingRemove", "invalidating", table, mapping, status);\n'
+         '    }\n\n'
+         '    mapping->Phase = DMAIOMMUTableMappingRemoved;',
+         '    (void)start;\n    mapping->Phase = DMAIOMMUTableMappingRemoved;'),
+        ('mmu500 complete removal invalidation', mapping,
+         'mapping->Phase = DMAIOMMUTableMappingInvalidate;',
+         'mapping->Phase = DMAIOMMUTableMappingRemoved; return OS_EOK;'),
+    ]
+    # The VT-d backend as the third unit. Its own suite (testing/vtd) checks
+    # it in depth. These check that the shared layer sees its answers.
+    mutations += [
+        ('vtd wait for the last wait entry', 'kernel/arch/x86/iommu/vtd/queue.c',
+         'unit->QueueCompleted >= batch->EndPosition', 'unit->QueueCompleted + 2U >= batch->EndPosition'),
+        ('vtd reject duplicate requester', 'kernel/arch/x86/iommu/vtd/context.c',
+         'if (__IsReserved(unit, (uint16_t)requesterID)) {', 'if (false) {'),
+        ('vtd refused read without mapping reported as permission', 'kernel/arch/x86/iommu/vtd/fault.c',
+         '? DMAIOMMUFaultNoMapping : DMAIOMMUFaultPermission;', '? DMAIOMMUFaultPermission : DMAIOMMUFaultNoMapping;'),
+        ('vtd unknown requester reported with a mapping kind', 'kernel/arch/x86/iommu/vtd/fault.c',
+         '        case VTD_FAULT_CONTEXT_NOT_PRESENT:\n', ''),
+        ('vtd poll ignores queue errors', 'kernel/arch/x86/iommu/vtd/fault.c',
+         '    status = VTDQueueCheck(unit);\n', '    status = OS_EOK;\n'),
+    ]
+    for cache in ('Contexts', 'Translations'):
+        mutations.append(('vtd fault acknowledgement preserves ' + cache, 'testing/vtd/register_model.c',
+                          '    g_vtdModel.Faults.Freed++;',
+                          f'    g_vtdModel.Faults.Freed++; memset(g_vtdModel.Caches.{cache}, 0, sizeof(g_vtdModel.Caches.{cache}));'))
+    for backend in ('v3', 'mmu500'):
         model = 'g_smmuv3Model' if backend == 'v3' else 'g_smmu500Model'
         acknowledgement = 'case 0x100AC:' if backend == 'v3' else 'g_smmu500Model.BankRace = 0;'
         for cache in ('Routes', 'Translations'):
@@ -238,13 +260,15 @@ def main():
         sources[0] = 'testing/smmu/mixed_test.c'
         sources += ['kernel/memory/shm/shm.c', 'kernel/memory/dma/iommu/memory.c',
                     'kernel/arch/aarch64/smmu/stage2-format.c', 'kernel/memory/dma/iommu/page-table.c',
+                    'kernel/memory/dma/iommu/mapping.c',
                     'kernel/memory/dma/iommu/deadline.c',
                     'kernel/memory/dma/iommu/unit-base.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c',
-                    'librt/libds/sparse_array.c', WORKER, BOOT_UNITS]
+                    'librt/libds/sparse_array.c', WORKER, BOOT_UNITS, 'testing/vtd/register_model.c']
         for backend in ('v3', 'mmu500'):
             sources += [str(path.relative_to(ROOT)) for path in
                         sorted((ROOT / 'kernel/arch/aarch64/smmu' / backend).glob('*.c'))]
-        flags += ['-DDMA_TEST_REAL_DEVICE_BUFFER', '-DSMMUV3_TEST', '-DSMMU500_TEST',
+        sources += [str(path.relative_to(ROOT)) for path in sorted((ROOT / 'kernel/arch/x86/iommu/vtd').glob('*.c'))]
+        flags += ['-DDMA_TEST_REAL_DEVICE_BUFFER', '-DSMMUV3_TEST', '-DSMMU500_TEST', '-DVTD_TEST',
                   '-Wno-sign-compare',
                   '-Wl,--wrap=MemorySpaceMap', '-Wl,--wrap=MemorySpaceUnmap',
                   '-Wl,--wrap=GetCurrentMemorySpace', '-Wl,--wrap=GetDomainMemorySpace',

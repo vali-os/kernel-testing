@@ -1,7 +1,7 @@
 """Run deterministic production-scheduler wake/timeout interleavings with host Clang.
 
 Set CC to the compiler. On Windows pass --target=x86_64-pc-windows-msvc.
---mutation-check verifies wakeup, sleep-list and long-timeout regressions.
+--mutation-check verifies wakeup, sleep-list, long-timeout, clock and far deadline report regressions.
 """
 import argparse
 import os
@@ -47,7 +47,16 @@ def main():
             assert source.count(removal) == 1
             saturation = "if (seconds > (maximum - (uint64_t)nanoseconds) / NSEC_PER_SEC) {"
             assert source.count(saturation) == 1
+            now = "    SystemTimerGetMonotonicTime(&currentTime);"
+            assert source.count(now) == 1
+            report = "    if (!atomic_compare_exchange_strong(&g_farDeadlineReport, &expected, __FAR_DEADLINE_REPORTED)) {"
+            assert source.count(report) == 1
+            limit = "    if (deadline->Seconds - now.Seconds <= SCHEDULER_FAR_DEADLINE_SECONDS) {"
+            assert source.count(limit) == 1
             mutations = {
+                "wall-clock-now": source.replace(now, "    SystemTimerGetWallClockTime(&currentTime);"),
+                "report-every-time": source.replace(report, "    if (0) {"),
+                "report-near-deadline": source.replace(limit, "    if (deadline->Seconds - now.Seconds < 0) {"),
                 "pending-wakeup": source.replace(condition, "if (state != STATE_QUEUEING) {"),
                 "sleep-unlink": source.replace(removal, "            (void)scheduler;"),
                 "timeout-overflow": source.replace(saturation, saturation.replace(" > ", " < ")),

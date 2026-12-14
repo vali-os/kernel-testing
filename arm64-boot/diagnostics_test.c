@@ -583,6 +583,44 @@ __TestSmmuDecoders(void)
     CHECK(__SameText(text, L"linear, LOG2SIZE 5, SPLIT 0"));
 }
 
+// The GIC ITS register decoders, with known values.
+static void
+__TestItsDecoders(void)
+{
+    CHAR16 text[DIAGNOSTICS_DECODE_LENGTH];
+
+    // Physical LPIs, 8-byte ITT entries, 16 event ID bits, 20 device ID bits,
+    // redistributors named by processor number.
+    DiagnosticsDescribeItsTyper(1ULL | (7ULL << 4) | (15ULL << 8) | (19ULL << 13), text);
+    CHECK(__SameText(text, L"phys, ITT 8 B, IDbits 16, Devbits 20"));
+    // Every field set: the longest text.
+    DiagnosticsDescribeItsTyper(0xbULL | (11ULL << 4) | (31ULL << 8) | (31ULL << 13) | (1ULL << 19) |
+        (4ULL << 24) | (15ULL << 32) | (1ULL << 36), text);
+    CHECK(__SameText(text, L"phys virt CCT, ITT 12 B, IDbits 32, Devbits 32, PTA, HCC 4, CIDbits 16"));
+    // CIDbits without CIL is not valid, so it is left out.
+    DiagnosticsDescribeItsTyper(1ULL | (7ULL << 4) | (15ULL << 8) | (15ULL << 13) | (15ULL << 32), text);
+    CHECK(__SameText(text, L"phys, ITT 8 B, IDbits 16, Devbits 16"));
+
+    // A valid two-level device table of 8-byte entries in two 64 KiB pages.
+    DiagnosticsDescribeItsBaser((1ULL << 63) | (1ULL << 62) | (1ULL << 56) | (7ULL << 48) | (2ULL << 8) | 1ULL,
+        text);
+    CHECK(__SameText(text, L"valid indirect devices, entry 8 B, 64K pages x 2"));
+    // A valid flat collection table: valid does not mean indirect.
+    DiagnosticsDescribeItsBaser((1ULL << 63) | (4ULL << 56) | (15ULL << 48), text);
+    CHECK(__SameText(text, L"valid collections, entry 16 B, 4K pages x 1"));
+    // A collection table that firmware did not set up, one 4 KiB page.
+    DiagnosticsDescribeItsBaser((4ULL << 56) | (15ULL << 48), text);
+    CHECK(__SameText(text, L"not valid collections, entry 16 B, 4K pages x 1"));
+    DiagnosticsDescribeItsBaser((2ULL << 56) | (31ULL << 48) | (1ULL << 8) | 255ULL, text);
+    CHECK(__SameText(text, L"not valid vPEs, entry 32 B, 16K pages x 256"));
+    // Page size 3 is read as 64 KiB, as the architecture says.
+    DiagnosticsDescribeItsBaser((1ULL << 56) | (3ULL << 8), text);
+    CHECK(__SameText(text, L"not valid devices, entry 1 B, 64K pages x 1"));
+    // Type 0 has no table, whatever the other fields hold.
+    DiagnosticsDescribeItsBaser((1ULL << 63) | (7ULL << 48) | 3ULL, text);
+    CHECK(__SameText(text, L"unused"));
+}
+
 // Memory map lookup of one descriptor, and the attribute names.
 static void
 __TestMemoryAttributes(void)
@@ -1660,6 +1698,7 @@ _start(void)
     __TestMadt();
     __TestIort();
     __TestSmmuDecoders();
+    __TestItsDecoders();
     __TestMemoryAttributes();
     __TestMcfg();
     __TestZenbookGate();

@@ -287,6 +287,19 @@ TestIommu(void)
     ExpectLine("tlb clearing 1, bypass bit 1, invalid entry check 0, other bits 0x40000000");
     ExpectLine("write violation 1/1/0/0, invalid entry 1/0/1/0, cap exceeded 1/0/1/0");
 
+    // The bypass range is on at its end register only, as the downstream
+    // Linux driver leaves it. Each state must come from its own register.
+    registers.BypassStart = 0;
+    registers.BypassEnd = 0x80000100U;
+    LinesReset();
+    HvsProbeIommuDescribe(&g_log, "iommu2", 0x1000005100ULL, &registers);
+    ExpectLine("bypass start 0x00000000 (on 0, invert 0), bypass end 0x80000100 (on 1, value 0x100)");
+    registers.BypassStart = 0x80000000U;
+    registers.BypassEnd = 0x00000100U;
+    LinesReset();
+    HvsProbeIommuDescribe(&g_log, "iommu2", 0x1000005100ULL, &registers);
+    ExpectLine("bypass start 0x80000000 (on 1, invert 0), bypass end 0x00000100 (on 0, value 0x100)");
+
     // Every register at its largest value still fits in a line.
     memset(&registers, 0xFF, sizeof(registers));
     LinesReset();
@@ -363,7 +376,7 @@ TestPixelValve(void)
     LinesReset();
     HvsProbePixelValveDescribe(&g_log, window.PhysicalBase, &registers);
     assert(g_lines.Count == 2);
-    ExpectLine("hvsprobe: pixel valve at 0x7e20a000: control 0x00400005 (enabled 1, clock 1 dpi/smi/hdmi, format 2), "
+    ExpectLine("hvsprobe: pixel valve at 0x7e20a000: control 0x00400005 (enabled 1, clock select 1, format 2), "
         "vcontrol 0x00000003 (video 1, continuous 1, interlace 0), interrupts 0x00000080, status 0x00001234");
     ExpectLine("hvsprobe: pixel valve at 0x7e20a000: horizontal active 1920 front 88 sync 44 back 148, "
         "vertical active 1080 front 4 sync 5 back 36, hact_act 1920");
@@ -578,6 +591,19 @@ TestScaler5(void)
     ExpectLine("hvsprobe: channel 1 entry 1 differs from the boot framebuffer mode in size: plane 640x480 "
         "pitch 1280 16 bits, framebuffer 1920x1080 pitch 7680 32 bits");
 
+    // The format of generation 5 is 5 bits wide. A 10-bit RGB plane has
+    // format 16, which a 4-bit field would read as format 0 (rgb332).
+    next = PutPlane5(image, 40U, 1, 16U, 1920U, 1080U, 7680U, 0xFE000000U);
+    ImageSet(image, LIST(next), HVSPROBE_CTL0_END);
+    HvsProbeScalerWalk(&window, &scaler, 1, &walk);
+    assert(walk.End == HvsProbeWalkEndWord && walk.EntryCount == 1);
+    assert(walk.Entries[0].Decode == HvsProbePlaneDecoded && walk.Entries[0].Format == 16U);
+    assert(walk.Entries[0].BitsPerPixel == 32U);
+    assert(HvsProbeModeCompare(&walk.Entries[0], &mode) == HvsProbeModeMatches);
+    LinesReset();
+    HvsProbeWalkDescribe(&g_log, scaler.Generation, 1, &walk);
+    ExpectLine("format 16 (rgba1010102), order 2, layout 0, unity 1");
+
     // Nothing answers: both identifying registers read 0.
     memset(image->Words, 0, sizeof(image->Words));
     image->ReadCount = 0;
@@ -665,12 +691,14 @@ TestScaler6(
     assert(HvsProbeModeCompare(&walk.Entries[0], &mode) == HvsProbeModeMatches);
 
     // A scaled plane keeps position 1, so the words after it move by one.
-    next = PutPlane6(image, 16U, 0, 7U, 800U, 600U, 3200U, 0xFF00001000ULL);
+    // The pitch is bits 16:0 of its word: 76800 needs bit 16, and the line
+    // skip field above it (bits 26:24, here 5) is not part of the pitch.
+    next = PutPlane6(image, 16U, 0, 7U, 800U, 600U, (5U << 24) | 76800U, 0xFF00001000ULL);
     ImageSet(image, LIST(next), HVSPROBE_CTL0_END);
     HvsProbeScalerWalk(&window, &scaler, 0, &walk);
     assert(walk.EntryCount == 1 && !walk.Entries[0].Unity);
     assert(walk.Entries[0].Width == 800U && walk.Entries[0].Height == 600U);
-    assert(walk.Entries[0].Pitch == 3200U && walk.Entries[0].Pointer == 0xFF00001000ULL);
+    assert(walk.Entries[0].Pitch == 76800U && walk.Entries[0].Pointer == 0xFF00001000ULL);
 
     // The list memory the scaler reports is cut to what the window holds.
     ImageSet(image, HVSPROBE_HVS6_CXM_SIZE, 0x100000U);
@@ -792,6 +820,15 @@ TestWalkMalformed(void)
     ExpectLine("format 9 (yuv420-2plane), not decoded");
     ExpectLine("hvsprobe: channel 0 entry 0 words: 5400c009 00000001 00000002 00000003 00000004 00000005 00000006 "
         "00000007 00000008 00000009 0000000a 0000000b ...");
+
+    // The 10-bit YUV 4:2:0 formats (24 to 31) are named.
+    ImageSet(image, LIST(0), Control0(20U, 27U, 1));
+    HvsProbeScalerWalk(&window, &scaler, 0, &walk);
+    assert(walk.EntryCount == 1 && walk.Entries[0].Format == 27U);
+    assert(walk.Entries[0].Decode == HvsProbePlaneFormatNotDecoded);
+    LinesReset();
+    HvsProbeWalkDescribe(&g_log, scaler.Generation, 0, &walk);
+    ExpectLine("format 27 (yuv420-10bit-13-4-3plane), not decoded");
     free(image);
     printf("malformed lists: ok\n");
 }

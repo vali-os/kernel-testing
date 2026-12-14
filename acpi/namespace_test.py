@@ -108,7 +108,7 @@ GLOBAL_LOCK_FLAGS = [
 PCI_HOST = ['services/deviced/bus/pci/' + name for name in ('host-windows.c', 'acpi-query.c', 'dma.c')]
 PCI_HOST_FLAGS = ['-I' + str(ROOT / directory) for directory in ('librt/libfdt/include', 'librt/libds/include',
                                                                'librt/libgracht/include')]
-LAYER_SOURCES = [osl.XF, osl.MEM, osl.TBL]
+LAYER_SOURCES = [osl.XF, osl.MEM, osl.TBL, osl.HOST_USCHED]
 TEST = 'testing/acpi/namespace_test.c'
 # The deviced files are built for AArch64, so the AArch64 rules apply: _CCA
 # is required and PCI links are read from _CRS.

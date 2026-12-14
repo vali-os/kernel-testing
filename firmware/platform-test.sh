@@ -18,10 +18,12 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -D__time64_t=int64_t -DNDEBUG -DVALI -DMOLLENOS -Wno-macro-redefined -Wno-unused-command-line-argument
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g
        -I "$temporary")
-for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
+# deviced first: its firmware/acpi/*.h headers have the same names as the
+# kernel's headers under kernel/include/firmware/acpi.
+for include in services/deviced services/deviced/include \
+               kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
                librt/libddk/include librt/libds/include librt/libgracht/include \
-               librt/libacpi/source/include librt/libyaml/include librt/libusb/include \
-               services/deviced services/deviced/include; do
+               librt/libacpi/source/include librt/libyaml/include librt/libusb/include; do
     flags+=(-I "$root/$include")
 done
 for source in main core/publication core/devices core/dma-device core/requests core/drivers core/configparser core/match bus/rp1/child bus/rp1/publish; do

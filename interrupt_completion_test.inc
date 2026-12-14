@@ -70,18 +70,14 @@ __TestCompletionBindings(void)
     };
     resources.IoResources[0] = &g_completionIo;
     g_currentSpace = 3;
-    g_denyInterruptControl = 1;
+    // __TestInterruptHostCapability covers each bus call. Here a driver's
+    // capabilities are refused before anything is changed.
+    g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
     CHECK(DeviceInterruptBusHandlerCreate(&failed) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusAttach(&provider) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusStatus(0, 2, 42) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusClose(0, 2, 42) == OS_EPERMISSIONS);
-    g_denyInterruptControl = 0;
-    g_denyDeviceManagement = 1;
-    CHECK(DeviceInterruptBusHandlerCreate(&failed) == OS_EPERMISSIONS);
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EPERMISSIONS);
-    CHECK(DeviceInterruptBusStatus(0, 2, 42) == OS_EPERMISSIONS);
-    CHECK(DeviceInterruptBusClose(0, 2, 42) == OS_EPERMISSIONS);
-    g_denyDeviceManagement = 0;
+    g_callerCapabilities = CAPABILITY_ALL;
     CHECK(DeviceInterruptBusAttach(NULL) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptBusStatus(0, 2, 42) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptBusClose(0, 2, 42) == OS_EINVALPARAMS);
@@ -378,7 +374,7 @@ __CheckMessageRetired(
 // still exists, the kernel clones are gone afterwards, the handler is never
 // called again, and the message slots stay reserved for late device writes,
 // also for a group that was never enabled. Kernel handler groups and the
-// groups of other processes stay. System call 25 is retired.
+// groups of other processes stay.
 static void
 __TestProcessExit(void)
 {
@@ -420,10 +416,7 @@ __TestProcessExit(void)
     CHECK(ScInterruptEnable(other.Handle) == OS_EOK);
     CHECK(g_liveMappings == 3);
 
-    // System call 25 is retired. It answers OS_ENOTSUPPORTED and changes nothing.
     g_currentSpace = 2;
-    CHECK(ScInterruptReap(enabled.Handle) == OS_ENOTSUPPORTED);
-    CHECK(ScInterruptReap(UUID_INVALID) == OS_ENOTSUPPORTED);
     calls = g_handlerCalls;
     InterruptHandle(NULL, enabledMessage.Data);
     CHECK(g_handlerCalls == calls + 1);
@@ -469,7 +462,7 @@ __TestProcessExit(void)
     g_identityClone = 0;
     g_messageVectors = 0;
     __CheckEmpty();
-    puts("Process exit: groups released before the pages go, handlers waited for, slots kept, syscall 25 retired passed");
+    puts("Process exit: groups released before the pages go, handlers waited for, slots kept passed");
 }
 
 // When a bus process ends, the groups of live drivers attached to it are

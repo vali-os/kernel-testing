@@ -13,9 +13,10 @@ def main():
     entries = re.findall(r"DefineSyscall\((\d+),\s*(\w+)\)", entry)
     count = int(re.search(r"#define SYSTEM_CALL_COUNT (\d+)", entry)[1])
     assert [int(number) for number, _ in entries] == list(range(count))
-    assert dict(entries)["55"] == "ScSHMAttachToken"
+    # The kernel entry and the libc wrapper of SHMAttachToken use the same number.
+    number = {name: index for index, name in entries}["ScSHMAttachToken"]
     wrappers = (ROOT / "librt/libc/include/internal/_syscalls.h").read_text()
-    assert re.search(r"#define Syscall_SHMAttachToken[^\n]+syscall2\(55,", wrappers)
+    assert re.search(r"#define Syscall_SHMAttachToken[^\n]+syscall2\(" + number + ",", wrappers)
     with tempfile.TemporaryDirectory(prefix="vali-fs-shm-") as directory:
         for service in ("device", "file", "process", "usb", "contracts/driver",
                         "contracts/filesystem", "contracts/storage", "contracts/usbhost", "contracts/usbhub"):

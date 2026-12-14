@@ -1208,7 +1208,7 @@ TestTeardownClockError(void)
     g_clockFails = true;
     assert(SDSlotTeardownStop(&g_teardown, &g_slot) == OS_EUNKNOWN);
     assert(g_stopCount == 1 && g_waitCount == 0 && g_destroyCount == 0);
-    snprintf(line, sizeof(line), "SD slot %u: reading the UTC clock for the worker wait failed: errno %i",
+    snprintf(line, sizeof(line), "SD slot %u: reading the monotonic clock for the worker wait failed: errno %i",
              TEARDOWN_ID, EIO);
     __ExpectLogs(line, 1);
     snprintf(line, sizeof(line), "SD slot %u: the slot did not report stopped within 45000 ms: %u",

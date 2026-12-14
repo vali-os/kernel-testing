@@ -1,6 +1,9 @@
 /* Run clock selection, RTC programming and APIC/TSC calibration against fake hardware. */
 #define LIBC_KERNEL
-#include "../kernel/components/timer.c"
+#ifndef TIMER_SOURCE
+#define TIMER_SOURCE "../kernel/components/timer.c"
+#endif
+#include TIMER_SOURCE
 #include "../kernel/arch/x86/components/rtc.c"
 #include "../kernel/arch/x86/components/tsc.c"
 #include "../kernel/arch/x86/interrupts/apic/apictimer.c"
@@ -16,7 +19,13 @@ static uint8_t g_registers[128];
 static uint64_t g_referenceTick, g_referenceFrequency = 1024, g_apicStart;
 static uint32_t g_initial, g_current;
 static clock_t g_elapsed, g_deadline;
-void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
+static unsigned g_errors;
+void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)format; g_errors += level == OSSYSLOGLEVEL_ERROR; }
+// One core, whose scheduler the test turns on to model a clock change after boot.
+static Scheduler_t g_scheduler;
+static char g_core;
+SystemCpuCore_t* CpuCoreCurrent(void) { return (SystemCpuCore_t*)&g_core; }
+Scheduler_t* CpuCoreScheduler(SystemCpuCore_t* core) { CHECK(core == (SystemCpuCore_t*)&g_core); return &g_scheduler; }
 void DebugPanic(int scope, Context_t* context, const char* message, ...) { abort(); }
 void* kmalloc(size_t n) { return calloc(1, n); }
 void kfree(void* p) { free(p); }
@@ -72,6 +81,10 @@ int main(void) {
     CHECK(g_cmos.RtcEnabled && g_machine.SystemTimers.Clock->Frequency.QuadPart == 1024);
     SystemTimerGetTimestamp(&timestamp);
     CHECK(timestamp == 1500000000);
+    // The monotonic time is the same clock as the timestamp.
+    OSTimestamp_t monotonic;
+    SystemTimerGetMonotonicTime(&monotonic);
+    CHECK(monotonic.Seconds == 1 && monotonic.Nanoseconds == 500000000);
     CHECK(__FractionToNanoseconds(1499999999, 1500000000) == 999999999);
     CHECK(__FractionToNanoseconds(UINT64_MAX - 1, UINT64_MAX) == 999999999);
     CHECK(__FractionToNanoseconds(UINT64_MAX / 2, UINT64_MAX) == 499999999);
@@ -96,12 +109,49 @@ int main(void) {
     g_initial = 1536000; g_current = 0; g_deadline = 1;
     ApicTimerHandler(NULL, NULL);
     CHECK(g_elapsed == 1500000 && g_initial == 2);
+    // A stall spins on the monotonic clock until its deadline. The wall clock
+    // is far ahead after its sync, which must not end the stall early. Each
+    // read of the reference clock moves it one tick (1/1024 s).
+    reference.Frequency.QuadPart = g_referenceFrequency;
+    SystemWallClock_t wallClock = { .BaseTick = { .QuadPart = 850000000 } };
+    g_machine.SystemTimers.WallClock = &wallClock;
+    SystemTimerGetMonotonicTime(&monotonic);
+    OSTimestamp_t stallDeadline = { .Seconds = monotonic.Seconds + 1, .Nanoseconds = monotonic.Nanoseconds };
+    uint64_t stallStart = g_referenceTick;
+    SystemTimerStall(&stallDeadline);
+    CHECK(g_referenceTick - stallStart >= 1024 && g_referenceTick - stallStart <= 1026);
+    g_machine.SystemTimers.WallClock = NULL;
     g_referenceFrequency = 0;
     CHECK(__Calibrate() == OS_ENOTSUPPORTED);
+    // Every clock change so far happened during boot. A change after the
+    // scheduler started restarts the time since boot, so it is reported.
+    CHECK(g_errors == 0);
+    g_scheduler.Enabled = 1;
+    SystemTimerRefreshTimers();
+    CHECK(g_machine.SystemTimers.Clock != &reference && g_errors == 1);
+    // An RTC sync interrupt without a registered wall clock is reported and
+    // ignored.
+    CHECK(g_machine.SystemTimers.WallClock == NULL);
+    SystemTimerHandleSync();
+    CHECK(g_errors == 2 && g_machine.SystemTimers.WallClock == NULL);
+    // Days count from the first of the month, and months from 0 (December is
+    // 11). The wall clock counts seconds since 2000-01-01 00:00:00 UTC.
+    Integer64_t linear;
+    __LinearTime(&(SystemTime_t) { .Year = 2000, .Month = 0, .DayOfMonth = 1 }, &linear);
+    CHECK(linear.QuadPart == 0);
+    __LinearTime(&(SystemTime_t) { .Year = 2000, .Month = 2, .DayOfMonth = 1 }, &linear);
+    CHECK(linear.QuadPart == 60LL * 86400);
+    __LinearTime(&(SystemTime_t) { .Year = 2026, .Month = 11, .DayOfMonth = 13, .Hour = 21, .Minute = 7,
+                                    .Second = 47 }, &linear);
+    CHECK(linear.QuadPart == 850511267LL);
+    __LinearTime(&(SystemTime_t) { .Year = 1999, .Month = 11, .DayOfMonth = 31, .Hour = 23, .Minute = 59,
+                                    .Second = 59 }, &linear);
+    CHECK(linear.QuadPart == -1);
     while (g_machine.SystemTimers.Timers.head) {
         element_t* node = g_machine.SystemTimers.Timers.head;
         list_remove(&g_machine.SystemTimers.Timers, node); free(node->value);
     }
-    puts("Clock: RTC rates, retained fallback, exact timestamps, invariant TSC and APIC deadlines passed");
+    puts("Clock: RTC rates, retained fallback, exact timestamps, invariant TSC and APIC deadlines, "
+         "monotonic stalls, the late clock change report and RTC dates passed");
     return 0;
 }

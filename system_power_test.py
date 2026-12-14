@@ -26,7 +26,7 @@ X86_SOURCE = ROOT / 'kernel/arch/x86/components/power.c'
 # The builds: a name, the define that selects the hook, more defines, the
 # hook's source, the test file that builds it as its own translation unit,
 # and more sources to link.
-RPI_EXTRA_SOURCES = ('kernel/devicetree/tree.c', 'kernel/devicetree/resources.c', 'librt/libfdt/parser.c')
+RPI_EXTRA_SOURCES = ('kernel/firmware/devicetree/tree.c', 'kernel/firmware/devicetree/resources.c', 'librt/libfdt/parser.c')
 BUILDS = (('psci', 'POWER_HOOK_PSCI', (), PSCI_SOURCE, 'testing/system_power_psci.c', ()),
           ('x86', 'POWER_HOOK_X86', (), X86_SOURCE, 'testing/system_power_x86.c', ()),
           ('rpi', 'POWER_HOOK_RPI', (), RPI_SOURCE, 'testing/system_power_rpi.c', RPI_EXTRA_SOURCES))

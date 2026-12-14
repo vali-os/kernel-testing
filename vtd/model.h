@@ -24,9 +24,11 @@
  * - The invalidation queue (VTDModelQueue_t). The model reads one entry for
  *   each register read, checks its fields, and can hold entries and wait
  *   entries back or refuse an entry.
- * - What the unit caches and walks (VTDModelCaches_t). This slice only counts
- *   the global invalidations. The context cache, the IOTLB, table walks and
- *   fault records belong here later.
+ * - What the unit caches and walks (VTDModelCaches_t). A context cache and an
+ *   IOTLB keep their answers until an invalidation drops them, so a missing
+ *   invalidation shows up as a wrong answer of VTDModelTranslate.
+ * - The fault records (VTDModelFaults_t). Every access that VTDModelTranslate
+ *   refuses is recorded in the fault recording registers, as QEMU does.
  * Memory enters through the boundaries at the end of this file, which the
  * fixture (model.c) supplies.
  */
@@ -54,6 +56,76 @@
 #define VTD_MODEL_CAPABILITY         0x80D2008C222F0606ULL
 #define VTD_MODEL_EXTENDED_CAPABILITY 0xF00F4AULL
 
+// Entries of the model's context cache and of its IOTLB. A full cache drops
+// its oldest entry. The tests use far fewer, so nothing they rely on is
+// dropped.
+#define VTD_MODEL_CACHE_ENTRIES 32U
+
+// Answers of VTDModelTranslate: 0 for a translated access, otherwise the
+// fault reason QEMU 11.1.4 reports (enum VTDFaultReason in
+// hw/i386/intel_iommu_internal.h).
+#define VTD_MODEL_TRANSLATED          0x0U
+#define VTD_MODEL_ROOT_NOT_PRESENT    0x1U
+#define VTD_MODEL_CONTEXT_NOT_PRESENT 0x2U
+#define VTD_MODEL_CONTEXT_INVALID     0x3U
+#define VTD_MODEL_ADDRESS_TOO_HIGH    0x4U
+#define VTD_MODEL_WRITE_REFUSED       0x5U
+#define VTD_MODEL_READ_REFUSED        0x6U
+#define VTD_MODEL_ROOT_RESERVED       0xAU
+#define VTD_MODEL_CONTEXT_RESERVED    0xBU
+#define VTD_MODEL_ENTRY_RESERVED      0xCU
+
+// The requester ID of a PCI bus, device and function.
+#define VTD_MODEL_REQUESTER(bus, device, function) \
+    ((uint16_t)(((bus) << 8) | ((device) << 3) | (function)))
+
+// Options of VTDModelStartWith, combined with |.
+#define VTD_MODEL_COHERENT     0x1U // The coherency bit of the extended capability register is set.
+#define VTD_MODEL_CACHING_MODE 0x2U // Caching mode, as with QEMU's caching-mode=on.
+#define VTD_MODEL_39BIT        0x4U // 39-bit addresses and 3 level tables only, as with QEMU's aw-bits=39.
+
+// The direction of a device access.
+enum VTDModelAccess {
+    VTDModelRead,  // The device reads memory.
+    VTDModelWrite  // The device writes memory.
+};
+
+/**
+ * @brief One entry of the model's context cache.
+ *
+ * Words holds the context entry the unit read for RequesterID. DomainID tags
+ * the entry: the domain ID of a present entry, or 0 for a "not present"
+ * answer, which only a unit in caching mode keeps. Reason is 0 for a present
+ * entry and the cached fault reason otherwise.
+ */
+typedef struct VTDModelContext {
+    bool     Valid;
+    uint16_t RequesterID;
+    uint16_t DomainID;
+    uint32_t Reason;
+    uint64_t Words[2];
+} VTDModelContext_t;
+
+/**
+ * @brief One entry of the model's IOTLB.
+ *
+ * The translation of the page at Page for RequesterID, tagged with the domain
+ * ID of the context entry it was found through. Physical is the page it maps
+ * to, Read and Write the permissions of every level of the walk together.
+ * Present is false for a "not present" answer, which only a unit in caching
+ * mode keeps.
+ */
+typedef struct VTDModelTranslation {
+    bool     Valid;
+    bool     Present;
+    bool     Read;
+    bool     Write;
+    uint16_t RequesterID;
+    uint16_t DomainID;
+    uint64_t Page;
+    uint64_t Physical;
+} VTDModelTranslation_t;
+
 /**
  * @brief The invalidation queue as the model unit sees it.
  *
@@ -65,6 +137,9 @@
  * - HoldEntries: the unit reads no entry.
  * - HoldWaits: the unit stops at the next wait entry and does not write its
  *   status word.
+ * - HoldWaitFrom: when nonzero, the unit stops at the wait entry with this
+ *   number (counted from 1 since the model was reset) and at every later one,
+ *   so a test can let the first waits of a call finish and stop a later one.
  * - RefuseEntry: when nonzero, the entry with this number (counted from 1
  *   since the model was reset) sets the queue error bit, and the unit stops,
  *   as QEMU does for an invalid entry.
@@ -77,30 +152,70 @@ typedef struct VTDModelQueue {
     uint32_t Waits;
     bool     HoldEntries;
     bool     HoldWaits;
+    uint32_t HoldWaitFrom;
     uint32_t RefuseEntry;
 } VTDModelQueue_t;
 
 /**
- * @brief What the model unit cached, as far as this slice models it.
+ * @brief What the model unit cached.
  *
- * ContextGlobal and IOTLBGlobal count global invalidations of the context
- * cache and the IOTLB. ContextDevice and IOTLBDomain count the device and
- * domain invalidations, and LastContext and LastIOTLB keep word 0 of the
+ * Counters: ContextGlobal and IOTLBGlobal count global invalidations of the
+ * context cache and the IOTLB. ContextDevice and IOTLBDomain count the device
+ * and domain invalidations, and LastContext and LastIOTLB keep word 0 of the
  * latest ones. ClearedSinceRoot is true once a global invalidation of both
  * caches and a wait entry after them were done since the root table was set.
- * Translation may only go on after that.
+ * Translation may only go on after that. ContextHits and TranslationHits
+ * count the answers VTDModelTranslate took from the caches.
+ *
+ * Contents: Contexts is the context cache and Translations the IOTLB. An
+ * invalidation drops entries when the unit reads it from the queue, as QEMU
+ * does. A device invalidation of the context cache drops the entry of its
+ * requester only when the entry carries the domain ID the invalidation
+ * names. QEMU ignores that domain ID. The VT-d specification, read from
+ * memory, and Linux's comment in context_present_cache_flush say that a unit
+ * in caching mode tags "not present" answers with domain ID 0. The model
+ * follows the specification, so a connect that names the wrong domain leaves
+ * an old answer behind. NextContext and NextTranslation are the entries a full
+ * cache replaces next.
  */
 typedef struct VTDModelCaches {
-    uint32_t ContextGlobal;
-    uint32_t IOTLBGlobal;
-    uint32_t ContextDevice;
-    uint32_t IOTLBDomain;
-    uint64_t LastContext;
-    uint64_t LastIOTLB;
-    bool     ContextSinceRoot;
-    bool     IOTLBSinceRoot;
-    bool     ClearedSinceRoot;
+    uint32_t              ContextGlobal;
+    uint32_t              IOTLBGlobal;
+    uint32_t              ContextDevice;
+    uint32_t              IOTLBDomain;
+    uint64_t              LastContext;
+    uint64_t              LastIOTLB;
+    bool                  ContextSinceRoot;
+    bool                  IOTLBSinceRoot;
+    bool                  ClearedSinceRoot;
+    uint32_t              ContextHits;
+    uint32_t              TranslationHits;
+    VTDModelContext_t     Contexts[VTD_MODEL_CACHE_ENTRIES];
+    VTDModelTranslation_t Translations[VTD_MODEL_CACHE_ENTRIES];
+    uint32_t              NextContext;
+    uint32_t              NextTranslation;
 } VTDModelCaches_t;
+
+/**
+ * @brief How the model unit recorded the accesses it refused.
+ *
+ * The records themselves are in the register window, at the offset and in
+ * the number the capability register gives (one at 0x220 by default, more
+ * with VTDModelSetFaultRecords). Next is the record the next fault goes into,
+ * as QEMU's next_frcd_reg. Recorded counts the faults written into a record,
+ * Collapsed those dropped because their requester already had a record, Lost
+ * those dropped because the next record was in use or PFO was set, and Freed
+ * the records the backend freed. Reads counts the backend's register reads
+ * of the records.
+ */
+typedef struct VTDModelFaults {
+    uint32_t Next;
+    uint32_t Recorded;
+    uint32_t Collapsed;
+    uint32_t Lost;
+    uint32_t Freed;
+    uint32_t Reads;
+} VTDModelFaults_t;
 
 /**
  * @brief State of the model unit.
@@ -123,6 +238,11 @@ typedef struct VTDModelCaches {
  * global command register, TailWrites writes of the queue tail, and Barriers
  * the backend's barriers. BarrierAfterAccess is true when a barrier came
  * after the last register access.
+ *
+ * Watch: while Watch is true and translation is on, every barrier and every
+ * cache flush of the backend reads the context entry of WatchRequester as
+ * the unit sees it, and asserts that it is either not present or complete.
+ * A context entry that the unit could see half written stops the test.
  */
 typedef struct VTDModel {
     uint32_t         Registers[VTD_MODEL_REGISTER_LENGTH / 4U];
@@ -141,8 +261,11 @@ typedef struct VTDModel {
     uint32_t         TailWrites;
     uint32_t         Barriers;
     bool             BarrierAfterAccess;
+    bool             Watch;
+    uint16_t         WatchRequester;
     VTDModelQueue_t  Queue;
     VTDModelCaches_t Caches;
+    VTDModelFaults_t Faults;
 } VTDModel_t;
 
 extern VTDModel_t g_vtdModel;
@@ -178,6 +301,43 @@ void VTDModelSet64(unsigned int offset, uint64_t value);
 // Runs the model one step: a pending global command, then one queue entry.
 // Register reads of the backend call it.
 void VTDModelAdvance(void);
+
+// Gives the model unit count fault recording registers (NFR in the capability
+// register), from 1 up to as many as fit in the register window. Call before
+// the unit is created.
+void VTDModelSetFaultRecords(uint32_t count);
+
+/**
+ * @brief Translates one device access the way the unit would.
+ *
+ * With translation off the access passes through. Otherwise the IOTLB is
+ * looked up first, then the context cache, and on a miss the model walks the
+ * root table, the context table and the page table as the unit sees table
+ * memory (VTDTestTableView). Read and write permission are checked at every
+ * level, as QEMU does. A successful walk and its context entry are cached. A
+ * unit in caching mode also caches "not present" answers. A refused access is
+ * recorded in the fault records (VTDModelFaults_t).
+ *
+ * Asserts on a context entry the backend never writes: fault processing
+ * turned off, a translation type other than 0, or domain ID 0 or a domain ID
+ * above the unit's count.
+ *
+ * @param requesterID   PCI requester ID of the device.
+ * @param deviceAddress Address the device sends.
+ * @param access        Read or write.
+ * @param physicalOut   Receives the physical address on success.
+ * @return VTD_MODEL_TRANSLATED, or the fault reason (VTD_MODEL_*).
+ */
+uint32_t
+VTDModelTranslate(
+    _In_  uint16_t            requesterID,
+    _In_  uint64_t            deviceAddress,
+    _In_  enum VTDModelAccess access,
+    _Out_ uint64_t*           physicalOut);
+
+// Checks the context entry of the watched requester (see VTDModel_t.Watch).
+// The barrier of the register model and the fixture's cache flush call it.
+void VTDModelWatch(void);
 
 /**
  * @brief Resolves a physical range in the CPU's view of fixture memory.
@@ -216,11 +376,33 @@ void VTDModelBegin(bool cached);
 void VTDModelEnd(void);
 VTDDescription_t VTDModelDescription(void);
 VTDUnit_t* VTDModelStart(void);
+// VTDModelBegin, the options (VTD_MODEL_COHERENT and the others) applied to
+// the registers, and VTDModelStart.
+VTDUnit_t* VTDModelStartWith(unsigned int options);
 // Runs test in a child process, for a unit whose memory stays pinned.
 void VTDModelPinned(void (*test)(void));
+// Number of pages of the unit's table memory pool that are allocated.
+size_t VTDModelPoolPagesInUse(VTDUnit_t* unit);
 
-// Test groups (backend_test.c).
+// Helpers of the space and device tests. The caller holds the unit mutex.
+// Each asserts that every backend call succeeds.
+VTDSpace_t* VTDModelSpace(VTDUnit_t* unit);
+VTDConnection_t* VTDModelConnect(VTDSpace_t* space, const uint32_t* requesterIDs, uint32_t count);
+// Disconnects and destroys the connection.
+void VTDModelDisconnect(VTDSpace_t* space, VTDConnection_t* connection);
+// Prepares and installs a mapping of length bytes at deviceAddress to the
+// physical range at physicalAddress. The extent and the configuration are
+// kept in the returned record until VTDModelUnmap.
+VTDMapping_t* VTDModelMap(VTDSpace_t* space, uint64_t deviceAddress, uint64_t physicalAddress,
+                          uint64_t length, enum DMADirection direction);
+// Removes and destroys a mapping made by VTDModelMap.
+void VTDModelUnmap(VTDSpace_t* space, VTDMapping_t* mapping);
+
+// Test groups (backend_test.c, table_test.c, context_test.c, fault_test.c).
 void VTDUnitTests(void);
 void VTDQueueTests(void);
+void VTDTableTests(void);
+void VTDContextTests(void);
+void VTDFaultTests(void);
 
 #endif //!__VTD_TEST_MODEL_H__

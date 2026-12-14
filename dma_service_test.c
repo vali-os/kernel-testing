@@ -209,7 +209,7 @@ uuid_t usched_job_queue(usched_task_fn entry, void* argument)
 void usched_job_yield(void) {}
 uuid_t usched_notification_handle(void) { return UUID_INVALID; }
 oserr_t OSGetTime(enum OSTimeSource source, OSTimestamp_t* time)
-{ assert(source == OSTimeSource_UTC); *time = g_testTime; return OS_EOK; }
+{ assert(source == OSTimeSource_MONOTONIC); *time = g_testTime; return OS_EOK; }
 oserr_t OSNotificationQueueWait(OSHandle_t* queue, struct ioset_event* events, int maxEvents,
                                int pollEvents, OSTimestamp_t* deadline, int* count, OSAsyncContext_t* context)
 {

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Test the VT-d unit and invalidation queue (kernel/arch/x86/iommu/vtd) on the host.
+"""Test the VT-d backend (kernel/arch/x86/iommu/vtd) on the host.
 
 The backend runs against a register model of a VT-d unit, with the real
-generic DMA unit, table memory pool, unit lifecycle, SystemMemory and
-MemoryStack. The production sources and the tests are copied into a
-temporary tree, so a mutation never touches the working tree. The test is
-built with the address and undefined behaviour sanitizers and -Werror. Then
-every production source of the backend is compiled for amd64-uml-vali with
-the kernel's flags, and every new header is checked on its own.
-
-The backend's files join the kernel build in slice 5B.5, together with the
-ten backend callbacks (docs/iommu-patch-5b.md). Until then this runner is
-the only build of them, and unused_operations.c stands in for the callbacks.
+generic DMA unit, table memory pool, unit lifecycle, page table builder,
+mapping steps, SystemMemory and MemoryStack. The model translates device
+accesses through the tables the backend wrote, with a context cache and an
+IOTLB that keep old answers until they are invalidated. The production
+sources and the tests are copied into a temporary tree, so a mutation never
+touches the working tree. The test is built with the address and undefined
+behaviour sanitizers and -Werror. Then every production source of the
+backend is compiled for amd64-uml-vali with the kernel's flags, and every
+header is checked on its own.
 
 --mutation-check breaks the backend in copies, one change at a time. A copy
 counts as rejected only when the test stops at an assertion, with no
@@ -31,7 +30,9 @@ X86_IOMMU = Path("kernel/arch/x86/iommu")
 IOMMU = Path("kernel/memory/dma/iommu")
 DMA = Path("kernel/memory/dma")
 TESTS = Path("testing/vtd")
-TEST_SOURCES = ("model.c", "register_model.c", "backend_test.c", "unused_operations.c")
+TEST_SOURCES = ("model.c", "register_model.c", "backend_test.c", "table_test.c", "context_test.c",
+                "fault_test.c")
+BACKEND_SOURCES = ("unit.c", "queue.c", "table.c", "context.c", "fault.c")
 MUTEX = """#ifndef __VALI_MUTEX_H__
 #define __VALI_MUTEX_H__
 #include <pthread.h>
@@ -188,6 +189,192 @@ MUTATIONS = (
      "#define VTD_GLOBAL_QUEUE           (1U << 26)", "#define VTD_GLOBAL_QUEUE           (1U << 25)"),
     ("fault record offset unit", VTD / "registers.h",
      "#define VTD_FAULT_RECORD_FLAGS     12U", "#define VTD_FAULT_RECORD_FLAGS     8U"),
+    # Table format.
+    ("table entry without write", VTD / "table.c",
+     "return tableAddress | VTD_PAGE_READ | VTD_PAGE_WRITE;", "return tableAddress | VTD_PAGE_READ;"),
+    ("write-only leaf allows reads", VTD / "table.c",
+     "if (direction != DMAFromDevice) {", "if (true) {"),
+    ("read-only leaf allows writes", VTD / "table.c",
+     "if (direction != DMAToDevice) {", "if (true) {"),
+    ("page kind sets the snoop bit", VTD / "table.c",
+     "    return pageAddress | permissions;",
+     "    return pageAddress | permissions | (kind == DMAIOMMUPageDeviceRegister ? 0x800ULL : 0);"),
+    ("large page taken as a table", VTD / "table.c",
+     " &&\n           (entry & VTD_PAGE_LARGE) == 0;", ";"),
+    ("table address keeps the high bits", VTD / "table.c",
+     "return entry & VTD_PAGE_ADDRESS_MASK;", "return entry & ~0xFFFULL;"),
+    ("3 level format for every unit", VTD / "table.c",
+     "unit->TableLevels == 4U ? &g_format4Levels : &g_format3Levels;", "&g_format3Levels;"),
+    ("4 level format for every unit", VTD / "table.c",
+     "unit->TableLevels == 4U ? &g_format4Levels : &g_format3Levels;", "&g_format4Levels;"),
+    ("table flush for coherent walks", VTD / "table.c",
+     "unit->CoherentWalks ? NULL : __FlushTables;", "__FlushTables;"),
+    ("no table flush", VTD / "table.c",
+     "unit->CoherentWalks ? NULL : __FlushTables;", "NULL;"),
+    ("page address bits too narrow", VTD / "registers.h",
+     "#define VTD_PAGE_ADDRESS_MASK      0x000FFFFFFFFFF000ULL",
+     "#define VTD_PAGE_ADDRESS_MASK      0x00000000FFFFF000ULL"),
+    # Domain IDs.
+    ("domain ID 0 not marked used", VTD / "unit.c", "    unit->DomainIDs[0] = 1ULL;\n", ""),
+    ("last domain ID never used", VTD / "table.c",
+     "id < unit->DomainCount; id++", "id + 1U < unit->DomainCount; id++"),
+    ("domain ID kept after destroy", VTD / "table.c",
+     "    unit->DomainIDs[space->DomainID / 64U] &= ~(1ULL << (space->DomainID % 64U));\n", ""),
+    # Mappings.
+    ("mapping invalidates domain 1", VTD / "table.c",
+     "VTDQueueBatchPrepareDomain(space->Unit, batch, space->DomainID);",
+     "VTDQueueBatchPrepareDomain(space->Unit, batch, 1);"),
+    ("mapping invalidation not run", VTD / "table.c",
+     "    return VTDQueueBatchRun(space->Unit, batch, deadline);", "    return OS_EOK;"),
+    ("submitted batch not waiting", VTD / "table.c",
+     "return batch->State == VTDBatchSubmitted;", "return false;"),
+    ("queue not checked before leaves", VTD / "table.c",
+     "return VTDQueueCheck(space->Unit);", "return OS_EOK;"),
+    ("space with a connection freed", VTD / "table.c",
+     "if (space->Connection != NULL || space->Table.MappingCount != 0) {",
+     "if (space->Table.MappingCount != 0) {"),
+    ("space with a mapping freed", VTD / "table.c",
+     "if (space->Connection != NULL || space->Table.MappingCount != 0) {",
+     "if (space->Connection != NULL) {"),
+    # Requester reservations.
+    ("requester above 16 bits accepted", VTD / "context.c",
+     "if (requesterID > VTD_MAX_REQUESTER_ID) {", "if (false) {"),
+    ("reserved requester accepted", VTD / "context.c",
+     "if (__IsReserved(unit, (uint16_t)requesterID)) {", "if (false) {"),
+    ("listed twice accepted", VTD / "context.c",
+     "if (hardwareIDs[previous] == requesterID) {", "if (false) {"),
+    ("too many requesters accepted", VTD / "context.c",
+     "hardwareIDCount > VTD_MAX_HARDWARE_IDS) {", "hardwareIDCount > VTD_MAX_HARDWARE_IDS + 1U) {"),
+    ("failed prepare keeps its pages", VTD / "context.c",
+     "cleanupStatus = __FreeNewContextTables(unit, newBuses, newBusCount);", "cleanupStatus = OS_EOK;"),
+    ("requesters kept after destroy", VTD / "context.c",
+     "        __Release(unit, connection->RequesterIDs[index]);\n", ""),
+    ("connection kept in the space after destroy", VTD / "context.c",
+     "    space->Connection = NULL;\n", ""),
+    ("second connection of a space accepted", VTD / "context.c",
+     "    if (space->Connection != NULL) {\n        WARNING(\"VTDHardwareIDsPrepare", "    if (false) {\n        WARNING(\"VTDHardwareIDsPrepare"),
+    ("connected connection destroyed", VTD / "context.c",
+     "if ((connection->Phase != VTDConnectionPrepared && connection->Phase != VTDConnectionDisconnected) ||",
+     "if (false ||"),
+    ("connection destroyed through another space", VTD / "context.c",
+     " ||\n        space->Connection != connection) {", ") {"),
+    ("missing context table linked", VTD / "context.c",
+     "    if (table->State != VTDContextTableAllocated) {", "    if (false) {"),
+    # Root and context entries.
+    ("context table not flushed before linking", VTD / "context.c",
+     "    VTDTableFlush(unit, table->Block.VirtualAddress, table->Block.Length);\n", ""),
+    ("root entry without present bit", VTD / "context.c",
+     "root[0] = table->Block.PhysicalAddress | VTD_ROOT_ENTRY_PRESENT;", "root[0] = table->Block.PhysicalAddress;"),
+    ("root entry not flushed", VTD / "context.c",
+     "    VTDTableFlush(unit, (const void*)root, VTD_ROOT_ENTRY_WORDS * sizeof(uint64_t));\n", ""),
+    ("present bit written before word 1", VTD / "context.c",
+     "    entry[1] = VTD_CONTEXT_WIDTH(unit->TableLevels) | ((uint64_t)space->DomainID << VTD_CONTEXT_DOMAIN_SHIFT);\n"
+     "    __VTDBarrier();\n"
+     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n",
+     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n"
+     "    __VTDBarrier();\n"
+     "    entry[1] = VTD_CONTEXT_WIDTH(unit->TableLevels) | ((uint64_t)space->DomainID << VTD_CONTEXT_DOMAIN_SHIFT);\n"),
+    ("context entry not flushed", VTD / "context.c",
+     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n"
+     "    VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
+     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n"),
+    ("4 level width for every unit", VTD / "context.c",
+     "VTD_CONTEXT_WIDTH(unit->TableLevels)", "VTD_CONTEXT_WIDTH(4U)"),
+    ("width field off by one", VTD / "registers.h",
+     "#define VTD_CONTEXT_WIDTH(levels)  ((uint64_t)(levels) - 2U)",
+     "#define VTD_CONTEXT_WIDTH(levels)  ((uint64_t)(levels) - 1U)"),
+    ("domain ID in the wrong bits", VTD / "registers.h",
+     "#define VTD_CONTEXT_DOMAIN_SHIFT   8U", "#define VTD_CONTEXT_DOMAIN_SHIFT   16U"),
+    # Invalidations of connect and disconnect.
+    ("connect names the space's domain", VTD / "context.c",
+     "status = __InvalidateRequesters(space, connection, 0, &deadline);",
+     "status = __InvalidateRequesters(space, connection, space->DomainID, &deadline);"),
+    ("disconnect names domain 0", VTD / "context.c",
+     "status = __InvalidateRequesters(space, connection, space->DomainID, &deadline);",
+     "status = __InvalidateRequesters(space, connection, 0, &deadline);"),
+    ("device batch without IOTLB invalidation", VTD / "queue.c",
+     "    batch->Count = 2;\n\n    // The function mask", "    batch->Count = 1;\n\n    // The function mask"),
+    ("device batch IOTLB of the context domain", VTD / "queue.c",
+     "__DrainBits(unit) |\n        ((uint64_t)domainID << VTD_DESC_DOMAIN_SHIFT);\n}\n\noserr_t",
+     "__DrainBits(unit) |\n        ((uint64_t)contextDomainID << VTD_DESC_DOMAIN_SHIFT);\n}\n\noserr_t"),
+    ("present bits not cleared", VTD / "context.c",
+     "entry[0] = entry[0] & ~VTD_CONTEXT_PRESENT;", "entry[0] = entry[0];"),
+    ("word 1 cleared before the present bit", VTD / "context.c",
+     "entry[0] = entry[0] & ~VTD_CONTEXT_PRESENT;", "entry[1] = 0;"),
+    ("cleared present bits not flushed", VTD / "context.c",
+     "        __VTDBarrier();\n        VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
+     "        __VTDBarrier();\n"),
+    ("entries kept after disconnect", VTD / "context.c",
+     "    __ClearContextEntries(unit, connection);\n", ""),
+    ("cleared entries not flushed", VTD / "context.c",
+     "        entry[1] = 0;\n        VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
+     "        entry[1] = 0;\n"),
+    ("disconnect waits for connect's batch", VTD / "context.c",
+     "        memset(&connection->Batch, 0, sizeof(connection->Batch));\n", ""),
+    # Fault records (fault.c and its register constants).
+    ("overflow not reported", VTD / "fault.c",
+     "if ((faultStatus & VTD_FAULT_STATUS_OVERFLOW) != 0) {", "if (false) {"),
+    ("overflow not cleared", VTD / "fault.c",
+     "        __VTDWrite32(unit->Base.Registers, VTD_FAULT_STATUS, VTD_FAULT_STATUS_OVERFLOW);\n", ""),
+    ("overflow cleared with the queue error bits", VTD / "fault.c",
+     "__VTDWrite32(unit->Base.Registers, VTD_FAULT_STATUS, VTD_FAULT_STATUS_OVERFLOW);",
+     "__VTDWrite32(unit->Base.Registers, VTD_FAULT_STATUS, VTD_FAULT_STATUS_CLEAR);"),
+    ("records read without a pending fault", VTD / "fault.c",
+     "if ((faultStatus & VTD_FAULT_STATUS_PENDING) != 0) {", "if (true) {"),
+    ("walk starts at record 0", VTD / "fault.c",
+     "uint32_t           first = (faultStatus >> VTD_FAULT_STATUS_INDEX_SHIFT) & VTD_FAULT_STATUS_INDEX_MASK;",
+     "uint32_t           first = 0;"),
+    ("walk stops at the first free record", VTD / "fault.c",
+     "        if ((record.Flags & VTD_FAULT_RECORD_FAULT) == 0) {\n            continue;",
+     "        if ((record.Flags & VTD_FAULT_RECORD_FAULT) == 0) {\n            break;"),
+    ("capacity ignored", VTD / "fault.c",
+     "step < unit->FaultRecordCount && written < capacity; step++", "step < unit->FaultRecordCount; step++"),
+    ("record freed before it is read", VTD / "fault.c",
+     "        record.Source = __VTDRead32(unit->Base.Registers, offset + VTD_FAULT_RECORD_SOURCE);\n"
+     "        record.Address = __VTDRead64(unit->Base.Registers, offset + VTD_FAULT_RECORD_ADDRESS);\n"
+     "        __VTDWrite32(unit->Base.Registers, offset + VTD_FAULT_RECORD_FLAGS, VTD_FAULT_RECORD_FAULT);\n",
+     "        __VTDWrite32(unit->Base.Registers, offset + VTD_FAULT_RECORD_FLAGS, VTD_FAULT_RECORD_FAULT);\n"
+     "        record.Source = __VTDRead32(unit->Base.Registers, offset + VTD_FAULT_RECORD_SOURCE);\n"
+     "        record.Address = __VTDRead64(unit->Base.Registers, offset + VTD_FAULT_RECORD_ADDRESS);\n"),
+    ("record not freed", VTD / "fault.c",
+     "        __VTDWrite32(unit->Base.Registers, offset + VTD_FAULT_RECORD_FLAGS, VTD_FAULT_RECORD_FAULT);\n", ""),
+    ("direction swapped", VTD / "fault.c",
+     "? DMA_IOMMU_FAULT_READ : DMA_IOMMU_FAULT_WRITE;", "? DMA_IOMMU_FAULT_WRITE : DMA_IOMMU_FAULT_READ;"),
+    ("root entry reason not NoRoute", VTD / "fault.c",
+     "        case VTD_FAULT_ROOT_NOT_PRESENT:\n", ""),
+    ("context entry reason not NoRoute", VTD / "fault.c",
+     "        case VTD_FAULT_CONTEXT_NOT_PRESENT:\n", ""),
+    ("address range reason not AddressRange", VTD / "fault.c",
+     "            fault->Kind = DMAIOMMUFaultAddressRange;", "            fault->Kind = DMAIOMMUFaultOther;"),
+    ("refused write not looked up", VTD / "fault.c",
+     "        case VTD_FAULT_WRITE_REFUSED:\n", ""),
+    ("refused read not looked up", VTD / "fault.c",
+     "        case VTD_FAULT_READ_REFUSED:\n            fault->Kind", "            fault->Kind"),
+    ("unknown reason not Other", VTD / "fault.c",
+     "            fault->Kind = DMAIOMMUFaultOther;\n            break;\n    }",
+     "            fault->Kind = DMAIOMMUFaultNoMapping;\n            break;\n    }"),
+    ("lookup answer inverted", VTD / "fault.c",
+     "? DMAIOMMUFaultNoMapping : DMAIOMMUFaultPermission;", "? DMAIOMMUFaultPermission : DMAIOMMUFaultNoMapping;"),
+    ("lookup takes the first connected space", VTD / "fault.c",
+     "if (connection->RequesterIDs[index] == requesterID) {", "if (true) {"),
+    ("requester without a space is Permission", VTD / "fault.c",
+     "    if (space == NULL) {\n        return DMAIOMMUFaultNoMapping;", "    if (space == NULL) {\n        return DMAIOMMUFaultPermission;"),
+    ("failed lookup is NoMapping", VTD / "fault.c",
+     "        return DMAIOMMUFaultOther;\n    }\n    return entry", "        return DMAIOMMUFaultNoMapping;\n    }\n    return entry"),
+    ("poll ignores queue errors", VTD / "fault.c",
+     "    status = VTDQueueCheck(unit);\n", "    status = OS_EOK;\n"),
+    ("records of firmware read", VTD / "fault.c",
+     "if (unit->StartProgress < VTDFaultsCleared) {", "if (false) {"),
+    ("record index in the wrong bits", VTD / "registers.h",
+     "#define VTD_FAULT_STATUS_INDEX_SHIFT   8U", "#define VTD_FAULT_STATUS_INDEX_SHIFT   16U"),
+    ("type bit misplaced", VTD / "registers.h",
+     "#define VTD_FAULT_RECORD_READ      (1U << 30)", "#define VTD_FAULT_RECORD_READ      (1U << 29)"),
+    ("requester read from the address", VTD / "registers.h",
+     "#define VTD_FAULT_RECORD_SOURCE    8U", "#define VTD_FAULT_RECORD_SOURCE    4U"),
+    # Unit teardown.
+    ("context tables not freed with the unit", VTD / "unit.c",
+     "        status = __FreePage(unit, &unit->ContextTables[bus].Block);\n"
+     "        if (status != OS_EOK) {\n            return status;\n        }\n", ""),
 )
 
 
@@ -195,6 +382,7 @@ def prepare(output, mutation):
     paths = list((ROOT / VTD).glob("*.[ch]")) + [ROOT / X86_IOMMU / "mmio.h"]
     paths += [ROOT / TESTS / name for name in TEST_SOURCES + ("model.h",)]
     paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
+                                               "mapping.c", "mapping.h", "page-table.c", "page-table.h",
                                                "unit-base.c", "unit-base.h")]
     paths += [ROOT / DMA / name for name in ("backend.h", "private.h", "iova.h", "unit.c")]
     for source in paths:
@@ -223,9 +411,10 @@ def build(output):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
-    sources = [output / VTD / name for name in ("unit.c", "queue.c")]
+    sources = [output / VTD / name for name in BACKEND_SOURCES]
     sources += [output / TESTS / name for name in TEST_SOURCES]
-    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "unit-base.c")]
+    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
+                                                   "unit-base.c")]
     sources += [output / DMA / "unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
                                          "librt/libds/list.c")]
@@ -258,7 +447,7 @@ def compile_target(output):
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
-    for name in ("unit.c", "queue.c"):
+    for name in BACKEND_SOURCES:
         subprocess.run(flags + ["-c", str(ROOT / VTD / name), "-o", str(output / (name + ".obj"))],
                        check=True)
     headers = [ROOT / VTD / (name + ".h") for name in ("vtd", "private", "registers")]

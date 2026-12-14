@@ -26,8 +26,8 @@ for arch in i386 amd64 aarch64; do
                  kernel/arch/aarch64/rpi/interrupts.c kernel/arch/aarch64/rpi/mip.c
                  kernel/arch/aarch64/rpi/mip-firmware.c kernel/arch/aarch64/rpi/bcm2711-msi.c
                  kernel/arch/aarch64/rpi/bcm2711-msi-firmware.c
-                 kernel/arch/aarch64/devicetree/gic-interrupt.c kernel/devicetree/tree.c
-                 kernel/devicetree/resources.c)
+                 kernel/arch/aarch64/devicetree/gic-interrupt.c kernel/firmware/devicetree/tree.c
+                 kernel/firmware/devicetree/resources.c)
     else
         flags+=(-D__OSCONFIG_ACPI_SUPPORT -D__OSCONFIG_HAS_LEGACY_PCI)
         sources=(kernel/arch/x86/interrupts/api.c kernel/arch/x86/interrupts/gsiv.c kernel/arch/x86/interrupts/init.c
@@ -36,7 +36,7 @@ for arch in i386 amd64 aarch64; do
                  kernel/arch/x86/components/pit.c kernel/arch/x86/components/rtc.c
                  kernel/arch/x86/components/timers.c kernel/arch/x86/components/tsc.c
                  kernel/arch/x86/interrupts/apic/apictimer.c
-                 kernel/acpi/hpet/comparators.c)
+                 kernel/firmware/acpi/hpet/comparators.c)
     fi
     for source in kernel/interrupts/interrupts.c kernel/interrupts/group.c kernel/components/ic.c \
                   kernel/interrupts/handlers.c kernel/api/priv.c \

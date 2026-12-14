@@ -969,10 +969,17 @@ main(int argc, char** argv)
     }
     CHECK(status == expected);
     if (status == OS_EOK) {
-        if (!strcmp(argv[3], "pi4")) {
+        if (synthetic) {
+            // A device whose interrupt controller is disabled is left out.
+            // The bus and the device next to it are still there.
+            CHECK(__FindCompatible(bus, "test,irq-off") == NULL);
+            CHECK(__FindCompatible(bus, "test,irq-below-off") == NULL);
+            CHECK(__FindCompatible(bus, "test,l2-device") != NULL);
+        } else if (!strcmp(argv[3], "pi4")) {
             CHECK(__FindCompatible(bus, "brcm,bcm2711-genet-v5") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
             CHECK(__FindCompatible(bus, "brcm,2711-v3d") == NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-hvs") == NULL);
         } else if (!strcmp(argv[3], "pi4-v3d")) {
             // The overlay enables the V3D. __Exercise checks its DMA.
             CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
@@ -984,10 +991,33 @@ main(int argc, char** argv)
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);
             CHECK(__FindCompatible(bus, "brcm,2712-v3d") == NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-hvs") == NULL);
         } else if (!strcmp(argv[3], "cm5-v3d")) {
             // The overlay enables the V3D. __Exercise checks its DMA.
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,2712-v3d") != NULL);
+        } else if (!strcmp(argv[3], "pi4-display")) {
+            // The display overlay enables the scaler and the pixel valves
+            // that feed HDMI. They are only read by testing/target/hvsprobe.
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-hvs") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-pixelvalve2") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-pixelvalve4") != NULL);
+        } else if (!strcmp(argv[3], "cm5-display")) {
+            // The same on the Compute Module 5. The scaler's interrupts go
+            // through the display interrupt controller, which the overlay
+            // must enable too. With that controller disabled the scaler is
+            // left out of the bus (see "cm5-scaler-only").
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-hvs") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-pixelvalve0") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-pixelvalve1") != NULL);
+        } else if (!strcmp(argv[3], "cm5-scaler-only")) {
+            // The scaler is enabled and its interrupt controller is not, as
+            // in the first display overlay. Only the scaler is left out.
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-hvs") == NULL);
         } else if (!strcmp(argv[3], "pi5")) {
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);

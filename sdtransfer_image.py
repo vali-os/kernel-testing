@@ -96,6 +96,14 @@ import sdhci_card
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# The two kinds of program, the entry point the runtime library gives each,
+# and the ramdisk directory each is started from.
+SERVICE = 'service'
+MODULE = 'module'
+ENTRY_POINTS = {SERVICE: '__CrtServiceEntry', MODULE: '__CrtModuleEntry'}
+RAMDISK_DIRECTORIES = {SERVICE: 'services', MODULE: 'modules'}
+
+
 class Program:
     """One test program: its directory under testing/target, its sources,
     and the define that carries its argument line. The program's name is
@@ -108,7 +116,7 @@ class Program:
     from the ramdisk's services directory, deviced starts a module (a
     driver) from its modules directory when a device matches its manifest."""
 
-    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False, kind='service'):
+    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False, kind=SERVICE):
         self.name = name
         self.directory = ROOT / 'testing/target' / name
         self.sources = sources
@@ -133,16 +141,9 @@ PROGRAMS = {
     # The read-only board check of the display hardware is a driver module.
     # It takes no arguments and serves the driver contract to deviced.
     'hvsprobe': Program('hvsprobe', ('common.c', 'iommu.c', 'pixelvalve.c', 'scaler.c', 'main_vali.c'),
-                        protocol_sources=('ctt_driver_service_server.c',), kind='module'),
+                        protocol_sources=('ctt_driver_service_server.c',), kind=MODULE),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
-
-# The two kinds of program, the entry point the runtime library gives each,
-# and the ramdisk directory each is started from.
-SERVICE = 'service'
-MODULE = 'module'
-ENTRY_POINTS = {SERVICE: '__CrtServiceEntry', MODULE: '__CrtModuleEntry'}
-RAMDISK_DIRECTORIES = {SERVICE: 'services', MODULE: 'modules'}
 
 # The display overlays (boot/rpi/firmware/overlays) and the config.txt
 # section of each. --display-overlay adds them to the image's config.txt.

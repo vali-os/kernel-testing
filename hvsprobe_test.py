@@ -18,7 +18,11 @@ Steps:
    with fdtoverlay to every Pi 4 and Pi 5 board tree the firmware ships. On
    each tree the scaler and the two HDMI pixel valves must read "okay", and
    with their old status put back the tree must be the board tree again.
-   The Pi 4 overlay must fail on a Pi 5 tree.
+   The interrupt controller of every node an overlay enables must be
+   enabled too, as deviced does not publish a node whose interrupt
+   controller is disabled. On the Pi 5 that is why the overlay also enables
+   "disp_intr", the interrupt controller of the scaler. The Pi 4 overlay
+   must fail on a Pi 5 tree.
 
 With --mutation-check, each mutation in MUTATIONS is applied to a copy of
 the sources and must make an assertion of step 2 fail.
@@ -30,6 +34,7 @@ Example:
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -53,7 +58,7 @@ OVERLAYS = (
     ("vali-display-pi5", ("bcm2712-rpi-5-b", "bcm2712d0-rpi-5-b", "bcm2712-d-rpi-5-b", "bcm2712-rpi-500",
                           "bcm2712-rpi-cm5-cm4io", "bcm2712-rpi-cm5-cm5io", "bcm2712-rpi-cm5l-cm4io",
                           "bcm2712-rpi-cm5l-cm5io"),
-     ("hvs", "pixelvalve0", "pixelvalve1")),
+     ("hvs", "disp_intr", "pixelvalve0", "pixelvalve1")),
 )
 
 # Each mutation must make an assertion in hvsprobe_test.c fail. The file is
@@ -80,6 +85,9 @@ MUTATIONS = (
     ("fault flag and abort bit swapped", "iommu.c",
      "        __Bit(control, HVSPROBE_IOMMU_CTRL_PT_INVALID + 3U), __Bit(control, HVSPROBE_IOMMU_CTRL_PT_INVALID),",
      "        __Bit(control, HVSPROBE_IOMMU_CTRL_PT_INVALID + 2U), __Bit(control, HVSPROBE_IOMMU_CTRL_PT_INVALID),"),
+    ("bypass end state read from the bypass start register", "iommu.c",
+     "        __IsSet(registers->BypassEnd, HVSPROBE_IOMMU_ENABLE_BIT), registers->BypassEnd & HVSPROBE_IOMMU_VALUE_MASK,",
+     "        __IsSet(registers->BypassStart, HVSPROBE_IOMMU_ENABLE_BIT), registers->BypassEnd & HVSPROBE_IOMMU_VALUE_MASK,"),
     ("pixel valve front porch and active swapped", "pixelvalve.c",
      "        __LOW_HALF(registers->HorzB), __HIGH_HALF(registers->HorzB),",
      "        __HIGH_HALF(registers->HorzB), __LOW_HALF(registers->HorzB),"),
@@ -116,12 +124,18 @@ MUTATIONS = (
     ("generation 6 upper address bits at the wrong place", "scaler.c",
      "__HVS6_UPPER_ADDRESS(plane->Raw[pointer0]) << 32)",
      "__HVS6_UPPER_ADDRESS(plane->Raw[pointer0]) << 24)"),
+    ("generation 6 pitch cut to 16 bits", "scaler.c",
+     "#define __HVS6_PITCH(word)       ((word) & 0x1FFFFU)",
+     "#define __HVS6_PITCH(word)       ((word) & 0xFFFFU)"),
     ("generation 6 channel mode from the wrong bits", "scaler.c",
      "#define __HVS6_CHANNEL_MODE(word)   (((word) >> 13) & 0x3U)",
      "#define __HVS6_CHANNEL_MODE(word)   ((word) >> 30)"),
     ("raw words read past the entry", "scaler.c",
      "    plane->RawCount = words < HVSPROBE_RAW_WORDS ? words : HVSPROBE_RAW_WORDS;",
      "    plane->RawCount = HVSPROBE_RAW_WORDS;"),
+    ("generation 5 format read with the 4 bits of generation 4", "scaler.c",
+     "#define __HVS5_FORMAT(word)      ((word) & 0x1FU)",
+     "#define __HVS5_FORMAT(word)      ((word) & 0xFU)"),
     ("pitch not compared", "scaler.c",
      "    if (plane->Pitch != mode->Pitch) {",
      "    if (0) {"),
@@ -186,6 +200,41 @@ def node_path(tree, label):
                           capture_output=True, text=True).stdout.strip()
 
 
+def tree_nodes(tree):
+    # Reads the status, the phandle and the interrupt-parent of every node
+    # from the text form of a compiled tree. The key is the path of the node.
+    nodes = {}
+    stack = []
+    for line in dts(tree).splitlines():
+        text = line.strip()
+        if text.endswith("{"):
+            name = text[:-1].split(":")[-1].strip()
+            stack.append("" if name == "/" else name)
+            nodes["/".join(stack) or "/"] = {}
+        elif text == "};":
+            stack.pop()
+        elif stack:
+            match = re.fullmatch(r'(status) = "([^"]*)";|(phandle|interrupt-parent) = <(0x[0-9a-f]+)>;', text)
+            if match and match.group(1):
+                nodes["/".join(stack) or "/"][match.group(1)] = match.group(2)
+            elif match:
+                nodes["/".join(stack) or "/"][match.group(3)] = int(match.group(4), 16)
+    return nodes
+
+
+def interrupt_controller(nodes, path):
+    # A node without an interrupt-parent of its own uses the nearest one
+    # above it. Returns the path of the controller, or None.
+    while "interrupt-parent" not in nodes[path]:
+        if path == "/":
+            return None
+        path = path.rsplit("/", 1)[0] or "/"
+    for candidate, properties in nodes.items():
+        if properties.get("phandle") == nodes[path]["interrupt-parent"]:
+            return candidate
+    return None
+
+
 def check_overlays(output):
     # The overlays are compiled the way boot/rpi/firmware/CMakeLists.txt
     # compiles them.
@@ -202,8 +251,12 @@ def check_overlays(output):
             subprocess.run(["fdtoverlay", "-i", str(base), "-o", str(merged), str(compiled[name])], check=True)
             restored = output / (tree + "-restored.dtb")
             shutil.copyfile(merged, restored)
+            nodes = tree_nodes(merged)
             for label in labels:
                 path = node_path(base, label)
+                controller = interrupt_controller(nodes, path)
+                assert controller is not None, (tree, label)
+                assert nodes[controller].get("status") != "disabled", (tree, label, controller)
                 after = subprocess.run(["fdtget", "-t", "s", str(merged), path, "status"], check=True,
                                        capture_output=True, text=True).stdout.strip()
                 assert after == "okay", (tree, label, after)
@@ -217,7 +270,8 @@ def check_overlays(output):
             assert dts(restored) == dts(base), (tree, name)
             print("Overlay changes only the status of", ", ".join(labels), "->", tree, flush=True)
 
-    # The firmware refuses an overlay whose labels the tree does not have.
+    # fdtoverlay refuses an overlay whose labels the tree does not have,
+    # and the firmware is expected to do the same (not checked on a board).
     # The Pi 5 trees have no pixelvalve2 and pixelvalve4, so the Pi 4 overlay
     # fails there, which is why each family has its own overlay. The labels
     # of the Pi 5 overlay exist in the Pi 4 trees too (pixel valves 0 and 1

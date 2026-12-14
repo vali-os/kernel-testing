@@ -616,7 +616,7 @@ __TestRecoveryAbort(void)
     assert(__Logged("NVMe 17: CID 0x0 did not complete after its Abort"));
     assert(__Destroy() == OS_EOK);
     __ExpectAllReleased();
-    // The UTC clock for the worker's first two waits cannot be read: the
+    // The monotonic clock for the worker's first two waits cannot be read: the
     // worker scans again at once instead of waiting without a timer, warns
     // once, and the late command still gets its Abort after 30 s.
     __ResetRecovery();
@@ -626,14 +626,14 @@ __TestRecoveryAbort(void)
     __RunWorker();
     __ExpectAnswer(1, OS_ECANCELLED);
     assert(g_deadlineFailures == 0);
-    clockWarning = strstr(g_log, "NVMe 17: reading the UTC clock for the worker wait failed");
+    clockWarning = strstr(g_log, "NVMe 17: reading the monotonic clock for the worker wait failed");
     assert(clockWarning != NULL);
-    assert(strstr(clockWarning + 1, "NVMe 17: reading the UTC clock for the worker wait failed") == NULL);
+    assert(strstr(clockWarning + 1, "NVMe 17: reading the monotonic clock for the worker wait failed") == NULL);
     assert(g_aborts == 1 && g_ticks == 30 && g_disables == 0);
     assert(__Destroy() == OS_EOK);
     __ExpectAllReleased();
     puts("NVMe recovery: a lost completion and its Abort, aborted, not aborted and never completed, a new "
-         "command in the slot of an aborted one, and a worker wait whose UTC clock cannot be read passed");
+         "command in the slot of an aborted one, and a worker wait whose clock cannot be read passed");
 }
 
 static void

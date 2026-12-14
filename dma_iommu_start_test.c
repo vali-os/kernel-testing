@@ -94,6 +94,8 @@ SystemTimerGetTimestamp(
     *timestampOut = (tick_t)atomic_load(&g_monotonicNs);
 }
 
+// The production file never reads the wall clock. It is provided so that a
+// mutant that builds its deadline on the wall clock still links, and fails.
 void
 SystemTimerGetWallClockTime(
     _Out_ OSTimestamp_t* timeOut)
@@ -229,24 +231,25 @@ __StepFinishBeforeSleep(void)
     return OS_EINTERRUPTED;
 }
 
-// The sleep runs until the wall-clock deadline that was passed in.
+// The sleep runs until the monotonic deadline that was passed in.
 static oserr_t
 __StepSleepUntilDeadline(void)
 {
     int64_t deadline = g_deadlines[g_waitCalls - 1];
 
-    __Advance(deadline - atomic_load(&g_wallNs));
+    __Advance(deadline - atomic_load(&g_monotonicNs));
     return OS_ETIMEOUT;
 }
 
 // The boot-time clock sync moves the wall clock to the real date one second
-// into the sleep. The scheduler then sees the deadline as passed.
+// into the sleep. The deadline is a monotonic time, so the sleep goes on.
+// Here the waiter is woken by something else just after the jump.
 static oserr_t
 __StepWallClockJump(void)
 {
     __Advance(SECONDS(1));
     atomic_fetch_add(&g_wallNs, SECONDS(26LL * 365 * 24 * 60 * 60));
-    return OS_ETIMEOUT;
+    return OS_EOK;
 }
 
 // The sleep ends two seconds in, with start still running.
@@ -354,17 +357,14 @@ TestFinishedBeforeWait(void)
 static void
 TestWokenWithSharedDeadline(void)
 {
-    int64_t wall;
-
     __Reset();
     assert(DMAIOMMUStartBegin() == OS_EOK);
     __Advance(SECONDS(7));
-    wall = atomic_load(&g_wallNs);
 
     __Script(1, __StepWake, NULL);
     assert(DMAIOMMUStartWait() == OS_EOK);
     assert(g_waitCalls == 1);
-    assert(g_deadlines[0] == wall + SECONDS(3));
+    assert(g_deadlines[0] == atomic_load(&g_monotonicNs) + SECONDS(3));
     assert(g_errors == 0);
 }
 
@@ -391,23 +391,19 @@ TestTimeoutAndLateFinish(void)
     assert(g_waitCalls == 1 && g_errors == 0);
 }
 
-// The wall clock jumps forward 26 years during the first sleep. The waiter
-// must not give up. It sleeps again for the 9 seconds that are left, counted
-// from the new wall-clock time.
+// The wall clock jumps forward 26 years during the first sleep. Both sleeps
+// end at the same monotonic deadline, 10 seconds after start began.
 static void
 TestWallClockJump(void)
 {
-    int64_t firstWall;
-
     __Reset();
     assert(DMAIOMMUStartBegin() == OS_EOK);
-    firstWall = atomic_load(&g_wallNs);
 
     __Script(2, __StepWallClockJump, __StepWake);
     assert(DMAIOMMUStartWait() == OS_EOK);
     assert(g_waitCalls == 2);
-    assert(g_deadlines[0] == firstWall + SECONDS(10));
-    assert(g_deadlines[1] == atomic_load(&g_wallNs) + SECONDS(9));
+    assert(g_deadlines[0] == SECONDS(110));
+    assert(g_deadlines[1] == SECONDS(110));
     assert(g_errors == 0);
 }
 
@@ -421,7 +417,7 @@ TestEarlyWake(void)
     __Script(2, __StepEarlyWake, __StepWake);
     assert(DMAIOMMUStartWait() == OS_EOK);
     assert(g_waitCalls == 2);
-    assert(g_deadlines[1] == atomic_load(&g_wallNs) + SECONDS(8));
+    assert(g_deadlines[1] == SECONDS(110));
 }
 
 // Start finishes after the waiter read RUNNING but before it could sleep.

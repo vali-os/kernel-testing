@@ -23,12 +23,31 @@ static uint32_t allowed;
 static unsigned pciQueries;
 static DeviceInterruptMessage_t g_testMessage;
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+enum __TestSyscall {
+    __SC_INTERRUPT_ALLOCATE    = Syscall_InterruptAllocate(0, 0),
+    __SC_INTERRUPT_BIND        = Syscall_InterruptBind(0, 0),
+    __SC_INTERRUPT_ENABLE      = Syscall_InterruptEnable(0),
+    __SC_INTERRUPT_DISABLE     = Syscall_InterruptDisable(0),
+    __SC_INTERRUPT_RELEASE     = Syscall_InterruptRelease(0),
+    __SC_INTERRUPT_GET_MESSAGE = Syscall_InterruptGetMessage(0, 0, 0)
+};
+#undef syscall1
+#undef syscall2
+#undef syscall3
+
 SCTYPE
 syscall3(SCTYPE number, SCTYPE handle, SCTYPE index, SCTYPE output)
 {
     DeviceInterruptMessage_t* message = (void*)output;
 
-    CHECK(number == 24 && allocated && handle == 1023);
+    CHECK(number == __SC_INTERRUPT_GET_MESSAGE && allocated && handle == 1023);
     calls++;
     if (number == failCall || calls == failNth) {
         return OS_EUNKNOWN;
@@ -84,7 +103,7 @@ SCTYPE syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
 {
     calls++;
     if (number == failCall || calls == failNth) return OS_EUNKNOWN;
-    if (number == 18) {
+    if (number == __SC_INTERRUPT_ALLOCATE) {
         InterruptGroupRequest_t* request = (void*)first;
         InterruptGroupResult_t* result = (void*)second;
         CHECK(!allocated);
@@ -95,7 +114,7 @@ SCTYPE syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
         };
         allocated = 1;
     } else {
-        CHECK(number == 19 && allocated && !enabled);
+        CHECK(number == __SC_INTERRUPT_BIND && allocated && !enabled);
         bound = 1;
     }
     return OS_EOK;
@@ -105,15 +124,15 @@ SCTYPE syscall1(SCTYPE number, SCTYPE handle)
     CHECK(allocated && handle == 1023);
     calls++;
     if (number == failCall || calls == failNth) return OS_EUNKNOWN;
-    if (number == 20) {
+    if (number == __SC_INTERRUPT_ENABLE) {
         CHECK(bound);
         enabled = 1;
-    } else if (number == 21) {
+    } else if (number == __SC_INTERRUPT_DISABLE) {
         CHECK(!(readConfig(NULL, 0x42, 2) & MSI_ENABLE));
         enabled = 0;
         bound = 0;
     } else {
-        CHECK(number == 23 && pci.Stage == PciMsiUnused && !bound && !enabled);
+        CHECK(number == __SC_INTERRUPT_RELEASE && pci.Stage == PciMsiUnused && !bound && !enabled);
         allocated = 0;
     }
     return OS_EOK;
@@ -208,11 +227,11 @@ int main(void)
     CHECK(readConfig(NULL, 0x44, 4) == message.AddressLow);
     gone(&irq);
     // A failed message query must release the reservation without programming a payload.
-    irq = setup(); failCall = 24;
+    irq = setup(); failCall = __SC_INTERRUPT_GET_MESSAGE;
     CHECK(DeviceInterruptAllocatePci(&irq, 1, 1, INTERRUPT_STRATEGY_MSI, &count) == OS_EUNKNOWN);
     CHECK(count == 0 && !irq.State && !allocated && pci.Stage == PciMsiUnused);
     // Failure of the cleanup call retains the handle for a later Destroy.
-    irq = setup(); failCall = 24; failNth = 3;
+    irq = setup(); failCall = __SC_INTERRUPT_GET_MESSAGE; failNth = 3;
     CHECK(DeviceInterruptAllocatePci(&irq, 1, 1, INTERRUPT_STRATEGY_MSI, &count) == OS_EUNKNOWN);
     CHECK(count == 0 && irq.State && allocated && pci.Stage == PciMsiUnused);
     CHECK(DeviceInterruptEnable(&irq) == OS_EBUSY);
@@ -286,7 +305,7 @@ int main(void)
     CHECK(DeviceInterruptEnable(&irq) == OS_EOK);
     CHECK(bound && enabled && irq.State->Delivery == InterruptDeliveryEnabled);
     CHECK(readConfig(NULL, 0x42, 2) & MSI_ENABLE);
-    failCall = 23;
+    failCall = __SC_INTERRUPT_RELEASE;
     CHECK(DeviceInterruptDestroy(&irq) == OS_EUNKNOWN);
     CHECK(irq.State->Phase == InterruptPhaseDestroying);
     CHECK(DeviceInterruptDisable(&irq) == OS_EOK);
@@ -297,21 +316,25 @@ int main(void)
     gone(&irq);
     // Keep the state after failed allocation rollback, and reject Enable.
     irq = setup(); failOp = PciInterruptReserve; after = 1;
-    failCall = 23;
+    failCall = __SC_INTERRUPT_RELEASE;
     CHECK(DeviceInterruptAllocatePci(&irq, 1, 1, INTERRUPT_STRATEGY_MSI, &count) != OS_EOK);
     CHECK(irq.State && allocated && pci.Stage == PciMsiUnused);
     CHECK(DeviceInterruptEnable(&irq) == OS_EBUSY);
     failCall = -1; gone(&irq);
     // Fail each kernel call during setup and teardown, then retry.
-    for (int call = 19; call <= 23; call++) {
-        // Slot 22 resolves line sources; handler unmapping is part of Disable.
-        if (call == 22) {
-            continue;
-        }
+    // Bind and Enable fail an enable, Disable and Release fail a destroy.
+    // Handler unmapping is part of Disable.
+    const int lifecycleCalls[] = {
+        __SC_INTERRUPT_BIND, __SC_INTERRUPT_ENABLE, __SC_INTERRUPT_DISABLE, __SC_INTERRUPT_RELEASE
+    };
+    for (size_t i = 0; i < sizeof(lifecycleCalls) / sizeof(lifecycleCalls[0]); i++) {
+        int  call = lifecycleCalls[i];
+        bool teardown = call == __SC_INTERRUPT_DISABLE || call == __SC_INTERRUPT_RELEASE;
+
         irq = setup(); reserve(&irq);
-        if (call >= 21) CHECK(DeviceInterruptEnable(&irq) == OS_EOK);
+        if (teardown) CHECK(DeviceInterruptEnable(&irq) == OS_EOK);
         failCall = call;
-        if (call < 21) CHECK(DeviceInterruptEnable(&irq) != OS_EOK);
+        if (!teardown) CHECK(DeviceInterruptEnable(&irq) != OS_EOK);
         else CHECK(DeviceInterruptDestroy(&irq) != OS_EOK);
         CHECK(allocated);
         failCall = -1; gone(&irq);

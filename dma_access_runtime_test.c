@@ -9,6 +9,24 @@ typedef int errno_t;
 #include <os/notification_queue.h>
 #include <os/types/syscall.h>
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall3(number, ...) (number)
+#define syscall4(number, ...) (number)
+enum __TestSyscall {
+    __SC_SHM_ACCESS_CREATE = Syscall_ShmAccessCreate(0, 0, 0, 0),
+    __SC_SHM_ACCESS_END    = Syscall_ShmAccessEnd(0, 0, 0),
+    __SC_RESOURCE_RELEASE  = Syscall_ResourceRelease(0),
+    __SC_LISTEN_HANDLE_SET = Syscall_ListenHandleSet(0, 0, 0, 0),
+    __SC_SHM_ACCESS_BEGIN  = Syscall_ShmAccessBegin(0, 0, 0)
+};
+#undef syscall1
+#undef syscall3
+#undef syscall4
+
 static struct thread_storage g_tls;
 static int g_calls;
 static int g_waits;
@@ -39,18 +57,18 @@ _syscall(SCTYPE function, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
     g_calls++;
     if (g_fail) return OS_EUNKNOWN;
     switch (function) {
-        case 86:
+        case __SC_SHM_ACCESS_CREATE:
             assert(a == 99 && b == 16 && c == 64);
             *(uuid_t*)(uintptr_t)d = 7;
             return OS_EOK;
-        case 88:
+        case __SC_SHM_ACCESS_END:
             assert(a == 7 && b == SHMAccessCpu && c == 0 && d == 0 && g_active);
             g_active = false;
             return OS_EOK;
-        case 89:
+        case __SC_RESOURCE_RELEASE:
             assert(a == 7);
             return g_active ? OS_EBUSY : OS_EOK;
-        case 74:
+        case __SC_LISTEN_HANDLE_SET:
             assert(a == 55 && c != 0 && d != 0);
             async = (void*)(uintptr_t)b;
             *(int*)(uintptr_t)d = 0;
@@ -60,7 +78,7 @@ _syscall(SCTYPE function, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
             }
             assert(async == NULL);
             return OS_EOK;
-        case 87:
+        case __SC_SHM_ACCESS_BEGIN:
             async = (void*)(uintptr_t)a;
             parameters = (void*)(uintptr_t)c;
             assert(b == 7 && parameters->Kind == SHMAccessCpu && parameters->Write == g_expectedWrite);

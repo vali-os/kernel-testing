@@ -2,8 +2,8 @@
 """Run the kernel's ACPI table reader on the host against table sets this
 runner builds (docs/acpi-device-bus-design.md, D2 and stage A1).
 
-table_reader_test.c runs kernel/firmware/acpi-tables.c and
-kernel/firmware/acpi-sleep.c against fake physical memory and a fake memory
+table_reader_test.c runs kernel/firmware/acpi/tables.c and
+kernel/firmware/acpi/sleep.c against fake physical memory and a fake memory
 classifier. The x86 build links the real BIOS area search of
 kernel/arch/x86/components/acpi.c. The i386 build runs as a 32-bit program,
 where the physical address type is 32 bits wide.
@@ -35,8 +35,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-READER = 'kernel/firmware/acpi-tables.c'
-SLEEP = 'kernel/firmware/acpi-sleep.c'
+READER = 'kernel/firmware/acpi/tables.c'
+SLEEP = 'kernel/firmware/acpi/sleep.c'
 X86_SEARCH = 'kernel/arch/x86/components/acpi.c'
 TEST = 'testing/acpi/table_reader_test.c'
 
@@ -674,7 +674,7 @@ def case_x86_search(binary, directory, build):
 
 
 def case_sleep(binary, directory, build):
-    """The S5 values and the register writer of acpi-sleep.c."""
+    """The S5 values and the register writer of sleep.c."""
     scenario = base_scenario()
     scenario.step('sleep-get 5')
     scenario.step('sleep-set 3 1 1')

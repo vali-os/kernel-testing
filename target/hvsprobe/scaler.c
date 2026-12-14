@@ -36,13 +36,16 @@
 
 #include "hvsprobe.h"
 
-// Position and size fields of generation 5 (SCALER5_POS0, SCALER5_POS2).
+// Position and size fields of generation 5 (SCALER5_POS0, SCALER5_POS2),
+// and its format of control word 0 (SCALER5_CTL0_PIXEL_FORMAT, bits 4:0).
+// Generation 4 has a 4-bit format and the unity bit at bit 4, which is why
+// Linux's SCALER_CTL0_PIXEL_FORMAT is only bits 3:0.
 #define __HVS5_POS0_X(word)      ((word) & 0x3FFFU)
 #define __HVS5_POS0_Y(word)      (((word) >> 16) & 0xFFFU)
 #define __HVS5_POS2_WIDTH(word)  ((word) & 0x1FFFU)
 #define __HVS5_POS2_HEIGHT(word) (((word) >> 16) & 0x1FFFU)
 #define __HVS5_PITCH(word)       ((word) & 0xFFFFU)
-#define __HVS5_FORMAT(word)      ((word) & 0xFU)
+#define __HVS5_FORMAT(word)      ((word) & 0x1FU)
 #define __HVS5_LAYOUT(word)      (((word) >> 20) & 0x3U)
 
 // Position and size fields of generation 6 (SCALER6_POS0, SCALER6_POS2,
@@ -103,7 +106,17 @@ static const struct {
     { 14, "yuv444-rgb",   0 },
     { 15, "ayuv444-rgb",  0 },
     { 16, "rgba1010102",  32 },
-    { 17, "ycbcr-10bit",  0 }
+    { 17, "ycbcr-10bit",  0 },
+    // 10-bit YUV 4:2:0 in two or three planes, with four alignments of the
+    // samples in their 16-bit words (Linux names them 15_6, 13_4, 11_2, 9_0).
+    { 24, "yuv420-10bit-15-6-2plane", 0 },
+    { 25, "yuv420-10bit-15-6-3plane", 0 },
+    { 26, "yuv420-10bit-13-4-2plane", 0 },
+    { 27, "yuv420-10bit-13-4-3plane", 0 },
+    { 28, "yuv420-10bit-11-2-2plane", 0 },
+    { 29, "yuv420-10bit-11-2-3plane", 0 },
+    { 30, "yuv420-10bit-9-0-2plane",  0 },
+    { 31, "yuv420-10bit-9-0-3plane",  0 }
 };
 
 static const char*

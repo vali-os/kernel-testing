@@ -135,8 +135,8 @@ def prepare(output):
     paths += [ROOT / ("kernel/arch/aarch64/smmu/" + name) for name in
               ("stage2.h", "stage2-format.c", "stage2-format.h", "description.h", "mmio.h")]
     paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
-                                               "page-table.c", "page-table.h", "unit-base.c",
-                                               "unit-base.h")]
+                                               "mapping.c", "mapping.h", "page-table.c", "page-table.h",
+                                               "unit-base.c", "unit-base.h")]
     paths += [ROOT / ("kernel/memory/dma/" + name) for name in
               ("backend.h", "private.h", "iova.h", "unit.c")]
     paths += [ROOT / "kernel/arch/aarch64/common/device.h",
@@ -169,7 +169,8 @@ def host_run(output, mutation=None):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / V3).glob("*.c")) + list((output / TESTS).glob("*.c"))
     sources += [output / SHARED / "stage2-format.c"]
-    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
+    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
+                                                   "unit-base.c")]
     sources += [output / "kernel/memory/dma/unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
         "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
@@ -198,7 +199,8 @@ def compile_target(output):
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
     shared = [ROOT / SHARED / "stage2-format.c"]
-    shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "page-table.c", "unit-base.c")]
+    shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
+                                                "unit-base.c")]
     for source in list((ROOT / V3).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
     for name in ("smmuv3", "private", "registers"):
@@ -209,7 +211,7 @@ def compile_target(output):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / SHARED / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("deadline", "memory", "page-table", "unit-base"):
+    for name in ("deadline", "mapping", "memory", "page-table", "unit-base"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / IOMMU / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
@@ -343,11 +345,43 @@ def run_mutations(output):
          'mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;'),
         ('clear removed leaf', IOMMU / 'page-table.c',
          '*leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;', '(void)leaf;'),
-        ('complete removal invalidation', V3 / 'table.c',
-         '    status = SMMUv3CommandBatchRun(space->Unit, &mapping->Batch, &deadline);\n'
-         '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
-         '    mapping->Phase = SMMUv3MappingRemoved;',
-         '    mapping->Phase = SMMUv3MappingRemoved;'),
+        ('complete removal invalidation', IOMMU / 'mapping.c',
+         '    status = ops->Invalidate(space, invalidation, start, &deadline);\n'
+         '    if (status != OS_EOK) {\n'
+         '        return __StepStopped("DMAIOMMUTableMappingRemove", "invalidating", table, mapping, status);\n'
+         '    }\n\n'
+         '    mapping->Phase = DMAIOMMUTableMappingRemoved;',
+         '    (void)start;\n    mapping->Phase = DMAIOMMUTableMappingRemoved;'),
+        # The seams between the shared mapping steps and this backend.
+        ('install sets up a new invalidation', IOMMU / 'mapping.c',
+         'status = ops->Invalidate(space, invalidation, DMAIOMMUTableMappingInvalidationNew, &deadline);\n'
+         '    if (status != OS_EOK) {\n        return __StepStopped("DMAIOMMUTableMappingInstall"',
+         'status = ops->Invalidate(space, invalidation, DMAIOMMUTableMappingInvalidationContinue, &deadline);\n'
+         '    if (status != OS_EOK) {\n        return __StepStopped("DMAIOMMUTableMappingInstall"'),
+        ('remove sets up a new invalidation after the clear', IOMMU / 'mapping.c',
+         '        start = DMAIOMMUTableMappingInvalidationNew;\n', ''),
+        ('remove goes on with an invalidation an earlier call set up', IOMMU / 'mapping.c',
+         '    start = DMAIOMMUTableMappingInvalidationContinue;\n    if',
+         '    start = DMAIOMMUTableMappingInvalidationNew;\n    if'),
+        ('remove waits only when IsWaiting says so', IOMMU / 'mapping.c',
+         'if (ops->IsWaiting(invalidation)) {', 'if (true) {'),
+        ('Invalidate entry fills a new batch', V3 / 'table.c',
+         'if (start == DMAIOMMUTableMappingInvalidationNew) {', 'if (false) {'),
+        ('Invalidate entry fills only a new batch', V3 / 'table.c',
+         'if (start == DMAIOMMUTableMappingInvalidationNew) {', 'if (true) {'),
+        ('Invalidate entry runs the batch', V3 / 'table.c',
+         '    return SMMUv3CommandBatchRun(space->Unit, batch, deadline);\n}',
+         '    (void)deadline;\n    return OS_EOK;\n}'),
+        ('IsWaiting entry only for a submitted batch', V3 / 'table.c',
+         'return batch->State == SMMUv3BatchSubmitted;', 'return batch != NULL;'),
+        ('IsWaiting entry reports a submitted batch', V3 / 'table.c',
+         'return batch->State == SMMUv3BatchSubmitted;', 'return batch == NULL;'),
+        ('IsWaiting forced false', IOMMU / 'mapping.c',
+         'if (ops->IsWaiting(invalidation)) {', 'if (false) {'),
+        ('Check entry reads the global errors', V3 / 'table.c',
+         '    return SMMUv3FaultCheck(space->Unit);', '    (void)space;\n    return OS_EOK;'),
+        ('Check dropped from the write poll', IOMMU / 'mapping.c',
+         '    return poll->Ops->Check(poll->Space);', '    return OS_EOK;'),
         ('VMID zero remains unavailable', V3 / 'table.c',
          'space->VMID = vmid;', 'space->VMID = 0;'),
         ('reserve complete SID set', V3 / 'stream.c',
@@ -416,8 +450,28 @@ def run_mutations(output):
          '#define SMMUV3_IDR1_PRESET         ((1U << 30) | (1U << 29))',
          '#define SMMUV3_IDR1_PRESET         ((1U << 30) | (1U << 29) | (1U << 28))'),
         ('level-one root geometry', V3 / 'unit.c',
-         'unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->AddressBits);',
-         'unit->Stage2.Format = ArmSMMUStage2FormatGet(48U);'),
+         'unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->AddressBits, unit->AddressBits);',
+         'unit->Stage2.Format = ArmSMMUStage2FormatGet(48U, 48U);'),
+        # The fault seen on hardware: a level 0 start with 40-bit output
+        # addresses. The model unit refuses the entry with C_BAD_STE.
+        ('level 0 start with 40 output bits', SHARED / 'stage2-format.c',
+         'if (__Level0StartAllowed(outputBits)) {\n        return &g_format4Levels;',
+         'if (true) {\n        return &g_format4Levels;'),
+        ('joined root of 2 pages for 40 bits', SHARED / 'stage2-format.c',
+         'return &g_format3Levels[inputBits - ARM_SMMU_S2_LEVEL1_INPUT_BITS];',
+         'return &g_format3Levels[3];'),
+        ('S2T0SZ from the address bits', V3 / 'stream.c',
+         'control = (64U - unit->AddressBits) |', 'control = (64U - 39U) |'),
+        ('S2SL0 from the start level', V3 / 'stream.c',
+         '((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << SMMUV3_VTCR_SL0_SHIFT)',
+         '(2U << SMMUV3_VTCR_SL0_SHIFT)'),
+        ('S2PS from the output size', V3 / 'stream.c',
+         '(unit->AddressEncoding << SMMUV3_VTCR_PS_SHIFT)', '(5U << SMMUV3_VTCR_PS_SHIFT)'),
+        ('root index uses the joined pages', IOMMU / 'page-table.c',
+         'return ((uint64_t)DMA_IOMMU_PAGE_TABLE_ENTRIES << format->RootPageShift) - 1U;',
+         'return DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U;'),
+        ('root as large as the format', IOMMU / 'page-table.c',
+         'return (size_t)DMA_IOMMU_PAGE_SIZE << format->RootPageShift;', 'return DMA_IOMMU_PAGE_SIZE;'),
         ('cap output to 48 bits', V3 / 'unit.c',
          'unit->AddressEncoding = outputAddressEncoding > 5U ? 5U : outputAddressEncoding;',
          'unit->AddressEncoding = outputAddressEncoding;'),

@@ -158,10 +158,10 @@ __TestTimeGet(
     _Out_ struct timespec* value,
     _In_  int              base)
 {
-    CHECK(base == TIME_UTC);
+    CHECK(base == TIME_MONOTONIC);
     value->tv_sec = 100;
     value->tv_nsec = 0;
-    return TIME_UTC;
+    return TIME_MONOTONIC;
 }
 
 int

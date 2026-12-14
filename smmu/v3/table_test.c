@@ -61,7 +61,7 @@ static void __Mappings(enum DMADirection direction)
     g_smmuv3Model.HeldWalks = 1;
     g_smmuv3Model.TimeStep = 10000000;
     assert(SMMUv3MappingRemove(space, first, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(first->Phase == SMMUv3MappingInvalidate && first->Stage2.InstalledBytes == 0);
+    assert(first->Base.Phase == DMAIOMMUTableMappingInvalidate && first->Base.Table.InstalledBytes == 0);
     assert(SMMUv3ModelAccess(sid, a.DeviceAddress, direction == DMAFromDevice, &physical) == OS_EOK);
     producers = g_smmuv3Model.ProducerWrites;
     g_smmuv3Model.HeldWalks = 0;
@@ -110,10 +110,10 @@ static void __PreparationAndPartialInstall(void)
     assert(SMMUv3MappingPrepare(space, &config, (void**)&mapping) == OS_EINVALPARAMS);
     extent.Length++;
     assert(SMMUv3MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
-    assert(mapping->Stage2.SparePages.count == 6);
+    assert(mapping->Base.Table.SparePages.count == 6);
     g_smmuv3Model.TimeStep = 40000000;
     assert(SMMUv3MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
-    assert(mapping->Stage2.InstalledBytes != 0 && mapping->Stage2.InstalledBytes < config.Length);
+    assert(mapping->Base.Table.InstalledBytes != 0 && mapping->Base.Table.InstalledBytes < config.Length);
     g_smmuv3Model.TimeStep = 1000;
     g_noHeap = true;
     assert(SMMUv3MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
@@ -194,9 +194,34 @@ static void __GenericDMA(void)
 }
 
 
+// The stage 2 fields of the stream table entry of sid, read from the L2 page.
+// Checks S2T0SZ, S2SL0 and S2PS, and that S2TTB is the root of the space,
+// aligned to the root size of 4 KiB per joined page.
+static void __CheckStreamEntry(SMMUv3Unit_t* unit, SMMUv3Space_t* space, uint32_t sid, uint32_t width,
+                               uint32_t sl0, uint32_t ps, uint32_t rootPages)
+{
+    const uint64_t* entry = (const uint64_t*)SMMUv3ModelRecord(unit, sid >> 6)->Block.VirtualAddress + (sid % 64) * 8;
+    uint32_t control = (uint32_t)(entry[2] >> 32) & 0x7FFFFU;
+
+    assert((control & 63U) == 64U - width && ((control >> 6) & 3U) == sl0);
+    assert(((control >> 14) & 3U) == 0 && ((control >> 16) & 7U) == ps);
+    assert((entry[2] & (1ULL << 51)) != 0 && entry[3] == space->Table.Root.PhysicalAddress);
+    assert(space->Table.Root.Length == rootPages * 4096U);
+    assert(space->Table.Root.PhysicalAddress % (rootPages * 4096U) == 0);
+}
+
+// Every output size the unit can report. 40 and 42 bits must start the walk
+// at level 1 with a root of 2 and 8 joined pages (S2SL0 1), as the
+// architecture refuses a level 0 start there, and the model unit refuses it
+// with C_BAD_STE. 44 bits and more start at level 0 (S2SL0 2). 52 bits run at
+// 48. The last page below the limit is mapped and read: for 40 and 42 bits it
+// is above 512 GiB, where the root index needs the extra bits.
 static void __AddressGeometry(void)
 {
     const uint32_t widths[] = {32, 36, 40, 42, 44, 48, 48};
+    const uint32_t levels[] = {3, 3, 3, 3, 4, 4, 4};
+    const uint32_t rootPageShifts[] = {0, 0, 1, 3, 0, 0, 0};
+    const uint32_t sl0s[] = {1, 1, 1, 1, 2, 2, 2};
     SMMUv3Unit_t* unit;
     SMMUv3Space_t* space;
     SMMUv3Mapping_t* mapping;
@@ -217,7 +242,8 @@ static void __AddressGeometry(void)
         unit = SMMUv3ModelStart();
         limit = (1ULL << widths[encoding]) - 1;
         assert(unit->Stage2.AddressLimit == limit && unit->AddressBits == widths[encoding]);
-        assert(unit->Stage2.Format->Levels == (widths[encoding] > 39 ? 4U : 3U));
+        assert(unit->Stage2.Format->Levels == levels[encoding]);
+        assert(unit->Stage2.Format->RootPageShift == rootPageShifts[encoding]);
         assert(unit->VMIDCount == (encoding == 6 ? 65536U : 256U));
         space = NULL;
         mapping = NULL;
@@ -231,8 +257,11 @@ static void __AddressGeometry(void)
         assert(SMMUv3MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
         assert(SMMUv3HardwareIDsPrepare(space, &sid, 1, &connection) == OS_EOK);
         assert(SMMUv3HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        __CheckStreamEntry(unit, space, sid, widths[encoding], sl0s[encoding], encoding > 5 ? 5U : encoding,
+                           1U << rootPageShifts[encoding]);
         assert(SMMUv3ModelAccess(sid, limit, true, &physical) == OS_EOK && physical == limit);
         assert(SMMUv3ModelAccess(sid, limit + 1, false, &physical) == OS_EDEVFAULT);
+        assert(g_smmuv3Model.BadEntries == 0);
         assert(SMMUv3HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
         SMMUv3HardwareIDsDestroy(space, connection);
         assert(SMMUv3MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
@@ -317,6 +346,66 @@ static void __DoorbellMapping(void)
     SMMUv3ModelEnd();
 }
 
+// A global error raised before the first leaf stops install at the fault check
+// of that leaf (the Check call of the shared mapping steps). No leaf is
+// written and the mapping stays in Installing. The unit fails, so the scenario
+// runs in a child process that keeps the pinned memory.
+static void __GlobalErrorStopsInstall(void)
+{
+    SMMUv3Unit_t* unit;
+    SMMUv3Space_t* space = NULL;
+    SMMUv3Mapping_t* mapping = NULL;
+    SHMSG_t extent = { .Address = 0x12345000, .Length = 4096 };
+    DMAIOMMUMappingConfig_t config = { .DeviceAddress = 0x3000, .Length = 4096,
+        .Direction = DMABidirectional, .Extents = &extent, .ExtentCount = 1 };
+
+    SMMUv3ModelBegin(false);
+    unit = SMMUv3ModelStart();
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMUv3SpaceCreate(unit, (void**)&space) == OS_EOK);
+    assert(SMMUv3MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
+    g_smmuv3Model.Registers[0x60 / 4] = 1;
+    assert(SMMUv3MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
+    assert(mapping->Base.Phase == DMAIOMMUTableMappingInstalling);
+    assert(mapping->Base.Table.InstalledBytes == 0);
+    assert(unit->Base.CompletionUnreliable);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+}
+
+// Install times out after its invalidation batch was submitted, and the model
+// holds the CMD_SYNC back. While it stays held, remove must wait for that batch
+// (IsWaiting reports it) and stop in WaitInstall with every leaf still written.
+static void __HeldInstallInvalidation(void)
+{
+    SMMUv3Unit_t* unit;
+    SMMUv3Space_t* space = NULL;
+    SMMUv3Mapping_t* mapping = NULL;
+    SHMSG_t extent = { .Address = 0x12345000, .Length = 2 * 4096 };
+    DMAIOMMUMappingConfig_t config = { .DeviceAddress = 0x3000, .Length = 2 * 4096,
+        .Direction = DMABidirectional, .Extents = &extent, .ExtentCount = 1 };
+
+    SMMUv3ModelBegin(false);
+    unit = SMMUv3ModelStart();
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMUv3SpaceCreate(unit, (void**)&space) == OS_EOK);
+    assert(SMMUv3MappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
+    g_smmuv3Model.HoldSync = true;
+    assert(SMMUv3MappingInstall(space, mapping, 1000000) == OS_ETIMEOUT);
+    assert(mapping->Batch.State == SMMUv3BatchSubmitted);
+    assert(mapping->Base.Table.InstalledBytes == config.Length);
+    assert(SMMUv3MappingRemove(space, mapping, 1000000) == OS_ETIMEOUT);
+    assert(mapping->Base.Phase == DMAIOMMUTableMappingWaitInstall);
+    assert(mapping->Base.Table.InstalledBytes == config.Length);
+    g_smmuv3Model.HoldSync = false;
+    assert(SMMUv3MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(mapping->Base.Table.InstalledBytes == 0);
+    SMMUv3MappingDestroy(space, mapping);
+    SMMUv3SpaceDestroy(unit, space);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK);
+    SMMUv3ModelEnd();
+}
+
 void SMMUv3TableTests(void)
 {
     __Mappings(DMAToDevice);
@@ -327,4 +416,6 @@ void SMMUv3TableTests(void)
     __AddressGeometry();
     __GenericDMA();
     __DoorbellMapping();
+    SMMUv3ModelPinned(__GlobalErrorStopsInstall);
+    __HeldInstallInvalidation();
 }

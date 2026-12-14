@@ -94,7 +94,7 @@ class TreeTests(unittest.TestCase):
         for include in ['kernel/include', 'librt/libfdt/include', 'librt/libos/include', 'librt/libc/include']:
             command.extend(['-I', str(ROOT / include)])
         for source in ['testing/devicetree/tree_test.c', 'librt/libfdt/parser.c',
-                       'kernel/devicetree/tree.c', 'kernel/devicetree/resources.c']:
+                       'kernel/firmware/devicetree/tree.c', 'kernel/firmware/devicetree/resources.c']:
             command.append(str(ROOT / source))
         subprocess.run(command + ['-o', str(cls.binary)], check=True)
 

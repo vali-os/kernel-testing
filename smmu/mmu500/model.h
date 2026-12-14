@@ -67,10 +67,19 @@ typedef struct SMMU500Model {
     uint32_t RemainingSyncReads;
     uint32_t SyncStopAfter;
     uint32_t Writes;
+    // Transactions refused because the context bank held a stage 2 setup
+    // the architecture does not allow, as checked by SMMU500ModelAccess.
+    uint32_t BadContexts;
     uint32_t SyncWrites;
     uint32_t Syncs;
     uint32_t Barriers;
     uint32_t CompletionFault;
+    // GFSR reads so far, and the read at which GlobalFaultStatus appears in
+    // GFSR (0 means never). A test uses them to raise a unit failure in the
+    // middle of a sequence, between two fault checks.
+    uint32_t GlobalStatusReads;
+    uint32_t GlobalFaultAtRead;
+    uint32_t GlobalFaultStatus;
     uint32_t CompletionBankFault;
     uint32_t GlobalRace;
     uint32_t BankRace;

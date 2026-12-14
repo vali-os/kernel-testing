@@ -38,6 +38,8 @@ NetTestLog(
 
 #define TRACE(...)   NetTestLog("TRACE", __VA_ARGS__)
 #define WARNING(...) NetTestLog("WARN", __VA_ARGS__)
+// The tests check log lines, not how often a once-only warning repeats.
+#define WARNING_ONCE(id, ...) NetTestLog("WARN", __VA_ARGS__)
 #define ERROR(...)   NetTestLog("ERROR", __VA_ARGS__)
 
 #endif //!__NET_TEST_DDK_UTILS_H__

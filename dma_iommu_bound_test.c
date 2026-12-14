@@ -1392,6 +1392,171 @@ __TestFailurePropagation(MSContextSecurity_t* service, MSContextSecurity_t* driv
     // manufacture successful invalidation just to satisfy leak cleanup.
 }
 
+// WaitForHandleSet links the wait record path of the handle set. The failed
+// unit case only reads its queue with a zero timeout and without an async
+// context, so the record path is never taken.
+oserr_t
+FutexWaitAsync(
+    _In_ OSAsyncContext_t* async,
+    _In_ _Atomic(int)*     value,
+    _In_ int               expected,
+    _In_ int               flags)
+{
+    (void)async;
+    (void)value;
+    (void)expected;
+    (void)flags;
+    return OS_ENOTSUPPORTED;
+}
+
+// Counts the cancel passes over contexts (one SHMDeviceContextRevoke call for
+// each context). The hook is cleared before each call, so it sets itself again.
+static unsigned int g_failedUnitRevokes;
+
+static void
+__CountFailedUnitRevoke(void)
+{
+    g_failedUnitRevokes++;
+    g_afterRevokeHook = __CountFailedUnitRevoke;
+}
+
+// Reads the queued events like deviced does and acknowledges them. The read
+// must return exactly expected events.
+static void
+__ReadFailureEvents(DMAManager_t* manager, uint32_t expected)
+{
+    DMAAttachmentEventBatch_t events;
+
+    assert(DMAManagerSnapshotEvents(manager, 32, &events) == OS_EOK && events.Count == expected);
+    assert(DMAManagerFinishEvents(manager, &events, true) == OS_EOK);
+}
+
+// Takes the wakeup of the manager handle from the queue and returns true, or
+// returns false if there is none. The deadline has already passed, so the wait
+// never sleeps. Marks of the same handle add up to one wakeup.
+static bool
+__TakeWakeup(uuid_t queue, uuid_t manager)
+{
+    OSTimestamp_t      deadline = { 0 };
+    struct ioset_event event;
+    int                count = 0;
+    oserr_t            status;
+
+    status = WaitForHandleSet(queue, NULL, &event, 1, 0, &deadline, &count);
+    if (status == OS_ETIMEOUT) {
+        return false;
+    }
+    assert(status == OS_EOK && count == 1);
+    assert(event.events == IOSETIN && event.data.handle == manager);
+    return true;
+}
+
+// Every group on the failed units is settled: blocked with a finished cancel
+// pass, or stopped. Event reads and failure checks then have nothing to do.
+// They must not wake deviced, cancel again or log a warning or an error. A
+// wakeup makes deviced read events again, and that read wakes it once more,
+// so the log of a machine with a failed unit filled without end.
+static void
+__ExpectQuietFailedUnits(struct __FailureFixture* fixture, uuid_t queue)
+{
+    g_boundWarningHistory[0] = '\0';
+    g_boundErrorHistory[0] = '\0';
+    g_failedUnitRevokes = 0;
+    for (unsigned int i = 0; i < 3; i++) {
+        __ReadFailureEvents(fixture->Manager, 0);
+        assert(DMARecoveryCheckFailures(fixture->Manager) == OS_EOK);
+        assert(DMARecoveryBlockFailedUnits(fixture->Manager) == OS_EOK);
+    }
+    assert(!__TakeWakeup(queue, fixture->ManagerHandle));
+    assert(g_failedUnitRevokes == 0);
+    assert(g_boundWarningHistory[0] == '\0');
+    assert(g_boundErrorHistory[0] == '\0');
+    assert(atomic_load(&fixture->Manager->CheckedFailureSequence) == DMAIOMMUGetFailureSequence());
+}
+
+// A failed unit stays failed and its attachments stay in place until deviced
+// has stopped the hosts. The failure pass must handle each group once, retry
+// a group whose cancellation did not finish, and handle a later failure of
+// another unit. Groups: shared (devices 0, 1 and 4), peer (2 and the direct
+// device 3) and single (5, alone on the second unit).
+static void
+__TestFailedUnitQuiet(MSContextSecurity_t* service, MSContextSecurity_t* driver)
+{
+    struct __FailureFixture fixture = __PrepareFailureFixture(service, driver);
+    DMARecoveryGroup_t*     shared = fixture.Contexts[0]->Binding->Group;
+    DMARecoveryGroup_t*     peer = fixture.Contexts[2]->Binding->Group;
+    DMARecoveryGroup_t*     single = fixture.Contexts[5]->Binding->Group;
+    struct ioset_event      watch = { .events = IOSETIN, .data.handle = fixture.ManagerHandle };
+    OSDmaStopTicket_t       ticket;
+    uuid_t                  queue;
+
+    g_current = service;
+    __AckDomainEvents(fixture.Manager);
+    queue = CreateHandleSet(0);
+    assert(ControlHandleSet(queue, IOSET_ADD, fixture.ManagerHandle, &watch) == OS_EOK);
+    assert(!__TakeWakeup(queue, fixture.ManagerHandle));
+    g_afterRevokeHook = __CountFailedUnitRevoke;
+
+    // The first pass cannot take group references, so it cancels nothing. It
+    // still blocks both groups on the unit, queues their stop events and wakes
+    // deviced. The failure sequence stays unchecked.
+    g_snapshotFailureManager = fixture.Manager;
+    __LatchFailure();
+    assert(DMARecoveryCheckFailures(fixture.Manager) == OS_EOVERFLOW);
+    g_snapshotFailureManager = NULL;
+    __CheckFailureGroups(&fixture, false);
+    assert(shared->Stop.CancellationError == OS_EBUSY && peer->Stop.CancellationError == OS_EBUSY);
+    assert(g_failedUnitRevokes == 0);
+    assert(atomic_load(&fixture.Manager->CheckedFailureSequence) != DMAIOMMUGetFailureSequence());
+    assert(__TakeWakeup(queue, fixture.ManagerHandle));
+    assert(!__TakeWakeup(queue, fixture.ManagerHandle));
+
+    // The next check runs the skipped cancellation of both groups (five
+    // contexts), wakes deviced and marks the sequence as checked.
+    assert(DMARecoveryCheckFailures(fixture.Manager) == OS_EOK);
+    assert(g_failedUnitRevokes == 5);
+    assert(shared->Stop.CancellationError == OS_EOK && peer->Stop.CancellationError == OS_EOK);
+    assert(atomic_load(&fixture.Manager->CheckedFailureSequence) == DMAIOMMUGetFailureSequence());
+    assert(__TakeWakeup(queue, fixture.ManagerHandle));
+    __ReadFailureEvents(fixture.Manager, 5);
+    __ExpectQuietFailedUnits(&fixture, queue);
+
+    // Model a cancel pass that another thread is running. The failure pass
+    // asks it to run again and reports the group as busy.
+    MutexLock(&peer->Lock);
+    peer->Stop.Phase = DMARecoveryStopCancelling;
+    MutexUnlock(&peer->Lock);
+    assert(DMARecoveryBlockFailedUnits(fixture.Manager) == OS_EBUSY);
+    assert(peer->Stop.Phase == DMARecoveryStopCancelAgain && g_failedUnitRevokes == 0);
+    MutexLock(&peer->Lock);
+    peer->Stop.Phase = DMARecoveryStopIdle;
+    MutexUnlock(&peer->Lock);
+    (void)__TakeWakeup(queue, fixture.ManagerHandle);
+    __ExpectQuietFailedUnits(&fixture, queue);
+
+    // A later failure of the second unit starts a full pass again. Only the
+    // group that was still live is blocked and cancelled, and deviced wakes.
+    DMAIOMMUUnitFail(DMAIOMMUSimUnit(fixture.Sims[1]), OS_EDEVFAULT);
+    assert(DMARecoveryCheckFailures(fixture.Manager) == OS_EOK);
+    assert(single->Access.State == DMARecoveryBlocked && single->Stop.CancellationError == OS_EOK);
+    assert(g_failedUnitRevokes == 1);
+    assert(__TakeWakeup(queue, fixture.ManagerHandle));
+    __ReadFailureEvents(fixture.Manager, 1);
+    __ExpectQuietFailedUnits(&fixture, queue);
+
+    // A stop runs a real cancel pass, and its end wakes deviced, because a
+    // stop may wait for it. A cleaned group keeps the unit quiet as well.
+    assert(DMAManagerPrepareStop(fixture.Manager, fixture.Attachments[0], &ticket) == OS_EOK);
+    assert(g_failedUnitRevokes == 3);
+    assert(__TakeWakeup(queue, fixture.ManagerHandle));
+    assert(!__TakeWakeup(queue, fixture.ManagerHandle));
+    assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_EOK);
+    assert(shared->Access.State == DMARecoveryStopCleaned);
+    (void)__TakeWakeup(queue, fixture.ManagerHandle);
+    __ExpectQuietFailedUnits(&fixture, queue);
+    g_afterRevokeHook = NULL;
+}
+
 // Order the setup cases before mapping cases so the two fixture paths stay explicit.
 enum __PublicationPoint {
     __PublishCreateCallback,
@@ -2007,7 +2172,7 @@ main(void)
     __TestTranslatedBounce(&service, &driver);
     __TestDelayedStopAndContextLifetime(&service, &driver);
     __TestDeviceFaultReport(&service, &driver);
-    for (unsigned int trigger = 0; trigger < 3 + __PublicationPointCount + 8; trigger++) {
+    for (unsigned int trigger = 0; trigger < 3 + __PublicationPointCount + 9; trigger++) {
         int   status;
         pid_t child = fork();
 
@@ -2021,6 +2186,8 @@ main(void)
                 __TestInstallHealthRace(&service, &driver);
             } else if (trigger < 3 + __PublicationPointCount + 3) {
                 __TestFailedResetPeer(&service, &driver, trigger == 3 + __PublicationPointCount + 2);
+            } else if (trigger == 3 + __PublicationPointCount + 8) {
+                __TestFailedUnitQuiet(&service, &driver);
             } else {
                 __TestConnectionCallbackFailure(&service, &driver,
                     (enum __CallbackFault)(__FaultPrepareHardwareIDs + trigger - (3 + __PublicationPointCount + 3)));

@@ -57,6 +57,8 @@ add_test(NAME dma_iommu_memory_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/memory_test.py --mutation-check)
 add_test(NAME dma_iommu_page_table_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/page_table_test.py --mutation-check)
+add_test(NAME dma_iommu_table_mapping_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/table_mapping_test.py --mutation-check)
 add_test(NAME dma_iommu_unit_base_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/iommu/unit_base_test.py --mutation-check)
 add_test(NAME dma_iommu_boot_units_test
@@ -502,13 +504,13 @@ add_test(NAME interrupt_architecture_test
 add_test(NAME interrupt_qemu_runner_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/interrupt_qemu_runner_test.py)
 add_test(NAME ipc_boundary_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_boundary_test.py)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_boundary_test.py --mutation-check)
 add_test(NAME ipc_grants_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_grants_test.py)
 add_test(NAME ipc_security_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_security_test.py)
 add_test(NAME ipc_send_length_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_send_length_test.py)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_send_length_test.py --mutation-check)
 add_test(NAME kernel_stack_cache_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_stack_cache_test.py --mutation-check)
 add_test(NAME memory_space_client_test
@@ -539,6 +541,16 @@ add_test(NAME rpi5_early_serial_config_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi5_early_serial_config_test.py)
 add_test(NAME scheduler_timeout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_timeout_test.py --mutation-check)
+add_test(NAME deadline_clock_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/deadline_clock_test.py --mutation-check)
+add_test(NAME x86_timer_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_timer_test.py --mutation-check)
+add_test(NAME time_sleep_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/time_sleep_test.py --mutation-check)
+add_test(NAME semaphore_wait_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/semaphore_wait_test.py --mutation-check)
+add_test(NAME c11_timed_wait_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/c11_timed_wait_test.py --mutation-check)
 add_test(NAME sdtiming_report_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdtiming_report_test.py --mutation-check)
 add_test(NAME sdtiming_stats_test

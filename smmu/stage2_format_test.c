@@ -52,33 +52,73 @@ __TestDescriptors(void)
     assert(ARM_SMMU_MEMORY_POOL_SIZE == 512 * 4096);
 }
 
-// 32 to 39 bits use 3 levels from Arm level 1, 40 to 48 bits use 4 levels
-// from Arm level 0. The SL0 field of a translation control register is then
-// 1 or 2.
+// Checks one width pair: the level count, the start level (SL0 is 2 minus
+// it), the root size as a page shift, and that the walk covers exactly
+// inputBits when the root is joined.
+static void
+__CheckFormat(uint32_t inputBits, uint32_t outputBits, unsigned int levels, unsigned int rootLevel,
+              unsigned int rootPageShift)
+{
+    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(inputBits, outputBits);
+
+    assert(format != NULL);
+    assert(format->Levels == levels && format->RootPageShift == rootPageShift);
+    assert(ArmSMMUStage2RootLevel(format) == rootLevel);
+    if (rootPageShift != 0) {
+        assert(12 + 9 * levels + rootPageShift == inputBits);
+    }
+}
+
+// The rule of the architecture, with values written out by hand:
+// - up to 39 input bits: 3 levels from level 1, a root of one page,
+// - 40 and 42 bits with as many output bits: level 1 with a root of 2 and
+//   8 joined pages (Arm does not allow a level 0 start there),
+// - other sizes above 39 bits: 4 levels from level 0.
 static void
 __TestLevels(void)
 {
-    static const uint32_t narrow[] = { 32, 36, 39 };
-    static const uint32_t wide[] = { 40, 42, 44, 48 };
-    const DMAIOMMUPageTableFormat_t* three = ArmSMMUStage2FormatGet(39);
-    const DMAIOMMUPageTableFormat_t* four = ArmSMMUStage2FormatGet(48);
-    unsigned int                     index;
+    const DMAIOMMUPageTableFormat_t* three = ArmSMMUStage2FormatGet(39, 39);
+    const DMAIOMMUPageTableFormat_t* four = ArmSMMUStage2FormatGet(48, 48);
 
-    assert(three != NULL && four != NULL && three != four);
-    assert(three->Levels == 3 && four->Levels == 4);
-    assert(ArmSMMUStage2RootLevel(three) == 1 && ArmSMMUStage2RootLevel(four) == 0);
+    // The units SMMUv3 probes: input and output sizes are the same.
+    __CheckFormat(32, 32, 3, 1, 0);
+    __CheckFormat(36, 36, 3, 1, 0);
+    __CheckFormat(39, 39, 3, 1, 0);
+    __CheckFormat(40, 40, 3, 1, 1);
+    __CheckFormat(42, 42, 3, 1, 3);
+    __CheckFormat(44, 44, 4, 0, 0);
+    __CheckFormat(48, 48, 4, 0, 0);
+
+    // MMU-500 units can have other output sizes. A level 0 start depends on
+    // the output size, not the input size.
+    __CheckFormat(40, 44, 4, 0, 0);
+    __CheckFormat(42, 48, 4, 0, 0);
+    __CheckFormat(36, 40, 3, 1, 0);
+    __CheckFormat(40, 42, 3, 1, 1);
+    // 32 and 36 output bits keep the level 0 start for wider device
+    // addresses, as Linux does.
+    __CheckFormat(48, 32, 4, 0, 0);
+    __CheckFormat(48, 36, 4, 0, 0);
+
+    // Without a level 0 start, device addresses are no wider than the output
+    // addresses. With one, the walk reaches 48 bits.
+    assert(ArmSMMUStage2InputBitsLimit(40) == 40 && ArmSMMUStage2InputBitsLimit(42) == 42);
+    assert(ArmSMMUStage2InputBitsLimit(32) == 48 && ArmSMMUStage2InputBitsLimit(36) == 48);
+    assert(ArmSMMUStage2InputBitsLimit(44) == 48 && ArmSMMUStage2InputBitsLimit(48) == 48);
+    assert(ArmSMMUStage2FormatGet(41, 40) == NULL && ArmSMMUStage2FormatGet(44, 42) == NULL);
+    assert(ArmSMMUStage2FormatGet(48, 40) == NULL && ArmSMMUStage2FormatGet(49, 48) == NULL);
+
+    // The SL0 field of a translation control register is 2 minus the start
+    // level: 1 for level 1, 2 for level 0.
     assert(2U - ArmSMMUStage2RootLevel(three) == 1 && 2U - ArmSMMUStage2RootLevel(four) == 2);
-    for (index = 0; index < sizeof(narrow) / sizeof(narrow[0]); index++) {
-        assert(ArmSMMUStage2FormatGet(narrow[index]) == three);
-    }
-    for (index = 0; index < sizeof(wide) / sizeof(wide[0]); index++) {
-        assert(ArmSMMUStage2FormatGet(wide[index]) == four);
-    }
+    assert(2U - ArmSMMUStage2RootLevel(ArmSMMUStage2FormatGet(40, 40)) == 1);
 
-    // Both formats share the entry callbacks, because Arm uses the same
-    // descriptors at every level.
+    // Every format shares the entry callbacks, because Arm uses the same
+    // descriptors at every level and in a joined root.
     assert(three->EncodeTable == four->EncodeTable && three->EncodeLeaf == four->EncodeLeaf);
     assert(three->IsTable == four->IsTable && three->GetAddress == four->GetAddress);
+    assert(ArmSMMUStage2FormatGet(42, 42)->EncodeTable == four->EncodeTable);
+    assert(ArmSMMUStage2FormatGet(42, 42)->GetAddress == four->GetAddress);
 }
 
 // Table descriptors: type 3 with the table address in bits [47:12], the same
@@ -86,7 +126,7 @@ __TestLevels(void)
 static void
 __TestTables(void)
 {
-    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(48);
+    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(48, 48);
     unsigned int                     level;
 
     for (level = 0; level < 3; level++) {
@@ -111,7 +151,7 @@ __TestTables(void)
 static void
 __TestLeaves(void)
 {
-    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(39);
+    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(39, 39);
 
     assert(format->EncodeLeaf(0x80000000ULL, DMAToDevice, DMAIOMMUPageRam) == 0x004000008000067fULL);
     assert(format->EncodeLeaf(0x80000000ULL, DMAFromDevice, DMAIOMMUPageRam) == 0x00400000800006bfULL);
@@ -126,7 +166,7 @@ __TestLeaves(void)
 static void
 __TestDeviceRegisterLeaves(void)
 {
-    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(48);
+    const DMAIOMMUPageTableFormat_t* format = ArmSMMUStage2FormatGet(48, 48);
     uint64_t                         leaf;
 
     assert(format->EncodeLeaf(0x8090000ULL, DMAFromDevice, DMAIOMMUPageDeviceRegister) == 0x0040000008090687ULL);

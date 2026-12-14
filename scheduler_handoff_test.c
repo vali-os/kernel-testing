@@ -480,6 +480,9 @@ MutexUnlock(
     return OS_EOK;
 }
 
+// g_now is the monotonic clock, the clock of every usched deadline. The wall
+// clock runs 8.5e8 seconds ahead, as after its sync on AMD64, so a timer
+// compared with it would end at once and fail the checks of the waits.
 int
 timespec_get(
     _Out_ struct timespec* time,
@@ -488,8 +491,12 @@ timespec_get(
     if (!g_remoteTimerScan) {
         __CheckNativeStack();
     }
+    CHECK(base == TIME_MONOTONIC || base == TIME_UTC);
     g_schedulerVisits++;
     *time = g_now;
+    if (base == TIME_UTC) {
+        time->tv_sec += 850000000;
+    }
     return base;
 }
 

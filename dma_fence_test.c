@@ -11,6 +11,19 @@ typedef int errno_t;
 #include <internal/_syscalls.h>
 #include <ddk/utils.h>
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+enum __TestSyscall {
+    __SC_FUTEX_WAIT = Syscall_FutexWait(0, 0),
+    __SC_FUTEX_WAKE = Syscall_FutexWake(0)
+};
+#undef syscall1
+#undef syscall2
+
 static atomic_uint g_live;
 static atomic_uint g_logCalls;
 static unsigned int g_allocations;
@@ -122,7 +135,15 @@ __ModelFutex(OSFutexParameters_t* parameters, OSAsyncContext_t* async)
     if (FUTEX_FLAG_ACTION(parameters->Flags) == FUTEX_FLAG_WAIT) {
         atomic_fetch_add(&g_waitCalls, 1);
         assert(parameters->Flags == (FUTEX_FLAG_WAIT | FUTEX_FLAG_PRIVATE));
-        assert(async == g_tls.async_context && parameters->Deadline == g_expectedDeadline);
+        assert(async == g_tls.async_context);
+        // The kernel's ScFutexWait gives a synchronous wait a copy of the user
+        // deadline, and a wait that can fork the user pointer itself.
+        if (g_expectedDeadline == NULL || parameters->Deadline == NULL || async != NULL) {
+            assert(parameters->Deadline == g_expectedDeadline);
+        } else {
+            assert(parameters->Deadline->Seconds == g_expectedDeadline->Seconds);
+            assert(parameters->Deadline->Nanoseconds == g_expectedDeadline->Nanoseconds);
+        }
         hook = atomic_exchange(&g_beforeWait, NULL);
         if (hook != NULL) {
             hook();
@@ -202,8 +223,10 @@ oserr_t AsyncQueueWait(uuid_t handle, int expectedSequence, OSTimestamp_t* deadl
 { (void)handle; (void)expectedSequence; (void)deadline; assert(0); return OS_ENOTSUPPORTED; }
 oserr_t AsyncQueueCancel(uuid_t handle, uint64_t cookie)
 { (void)handle; (void)cookie; assert(0); return OS_ENOTSUPPORTED; }
+// ScFutexWait copies the deadline of a wait from user memory. The test's user
+// memory is the host's.
 oserr_t MemorySpaceCopyFromUser(void* kernelBuffer, const void* userBuffer, size_t length)
-{ (void)kernelBuffer; (void)userBuffer; (void)length; assert(0); return OS_ENOTSUPPORTED; }
+{ __builtin_memcpy(kernelBuffer, userBuffer, length); return OS_EOK; }
 oserr_t MemorySpaceCopyToUser(void* userBuffer, const void* kernelBuffer, size_t length)
 { (void)userBuffer; (void)kernelBuffer; (void)length; assert(0); return OS_ENOTSUPPORTED; }
 oserr_t DestroyHandle(uuid_t handle)
@@ -214,10 +237,10 @@ SCTYPE
 _syscall(SCTYPE function, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
 {
     assert(c == 0 && d == 0 && e == 0);
-    if (function == 45) {
+    if (function == __SC_FUTEX_WAIT) {
         return ScFutexWait((OSAsyncContext_t*)(uintptr_t)a, (OSFutexParameters_t*)(uintptr_t)b);
     }
-    assert(function == 46 && b == 0);
+    assert(function == __SC_FUTEX_WAKE && b == 0);
     return ScFutexWake((OSFutexParameters_t*)(uintptr_t)a);
 }
 

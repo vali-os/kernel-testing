@@ -13,6 +13,8 @@
 
 #define TRACE(...)   NetAdapterTestLog("TRACE", __VA_ARGS__)
 #define WARNING(...) NetAdapterTestLog("WARN", __VA_ARGS__)
+// The tests check log lines, not how often a once-only warning repeats.
+#define WARNING_ONCE(id, ...) NetAdapterTestLog("WARN", __VA_ARGS__)
 #define ERROR(...)   NetAdapterTestLog("ERROR", __VA_ARGS__)
 
 #endif //!__NETADAPTER_TEST_DDK_UTILS_H__

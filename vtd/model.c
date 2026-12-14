@@ -17,8 +17,8 @@
  * Standalone host fixture of the VT-d tests, with the real generic DMA unit,
  * SystemMemory and MemoryStack. It supplies the kernel calls the backend
  * makes (heap, log, mutex, timer, register mapping, cache flush, CPU
- * features, memory mapping) and the memory boundaries of model.h. Register
- * behaviour lives in register_model.c.
+ * features, memory mapping), the memory boundaries of model.h and the helpers
+ * of the space and device tests. Register behaviour lives in register_model.c.
  *
  * Fixture memory: the pool mapping is the CPU's view. A second buffer of the
  * same size holds the unit's view of table memory for units whose walks are
@@ -34,6 +34,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,6 +200,7 @@ void X86CacheFlushRange(const void* address, size_t length)
     offset = start - (uintptr_t)g_mapping;
     memcpy(g_unitView + offset, (uint8_t*)g_mapping + offset, end - start);
     g_cacheFlushes++;
+    VTDModelWatch();
 }
 
 oserr_t CpuHasFeatures(unsigned int ecx, unsigned int edx)
@@ -330,6 +332,92 @@ VTDUnit_t* VTDModelStart(void)
     assert(VTDUnitStart(unit) == OS_EOK);
     assert((g_vtdModel.Registers[0x1C / 4] & 0xC4000000U) == 0xC4000000U);
     return unit;
+}
+
+VTDUnit_t* VTDModelStartWith(unsigned int options)
+{
+    // SAGAW bits 12:8 and MGAW bits 21:16 of the capability register.
+    const uint64_t widths = (0x1FULL << 8) | (0x3FULL << 16);
+
+    VTDModelBegin(false);
+    if ((options & VTD_MODEL_COHERENT) != 0) {
+        VTDModelSet64(0x10, VTDModelGet64(0x10) | 1U);
+    }
+    if ((options & VTD_MODEL_CACHING_MODE) != 0) {
+        VTDModelSet64(0x08, VTDModelGet64(0x08) | 0x80U);
+    }
+    if ((options & VTD_MODEL_39BIT) != 0) {
+        // QEMU's aw-bits=39: SAGAW 39-bit only, MGAW 38.
+        VTDModelSet64(0x08, (VTDModelGet64(0x08) & ~widths) | (0x2ULL << 8) | (38ULL << 16));
+    }
+    return VTDModelStart();
+}
+
+size_t VTDModelPoolPagesInUse(VTDUnit_t* unit)
+{
+    size_t pages = 0;
+
+    for (size_t i = 0; i < unit->Base.Memory.PageCount; i++) {
+        if (unit->Base.Memory.BlockPages[i] != 0) pages++;
+    }
+    return pages;
+}
+
+VTDSpace_t* VTDModelSpace(VTDUnit_t* unit)
+{
+    VTDSpace_t* space = NULL;
+
+    assert(VTDSpaceCreate(unit, (void**)&space) == OS_EOK && space != NULL);
+    return space;
+}
+
+VTDConnection_t* VTDModelConnect(VTDSpace_t* space, const uint32_t* requesterIDs, uint32_t count)
+{
+    VTDConnection_t* connection = NULL;
+
+    assert(VTDHardwareIDsPrepare(space, requesterIDs, count, (void**)&connection) == OS_EOK);
+    assert(VTDHardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(connection->Phase == VTDConnectionConnected);
+    return connection;
+}
+
+void VTDModelDisconnect(VTDSpace_t* space, VTDConnection_t* connection)
+{
+    assert(VTDHardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(connection->Phase == VTDConnectionDisconnected);
+    VTDHardwareIDsDestroy(space, connection);
+}
+
+// What VTDModelMap keeps for one mapping: the backend holds a pointer to the
+// configuration until the mapping is destroyed.
+typedef struct __ModelMapping {
+    SHMSG_t                 Extent;
+    DMAIOMMUMappingConfig_t Config;
+} __ModelMapping_t;
+
+VTDMapping_t* VTDModelMap(VTDSpace_t* space, uint64_t deviceAddress, uint64_t physicalAddress,
+                          uint64_t length, enum DMADirection direction)
+{
+    __ModelMapping_t* record = malloc(sizeof(__ModelMapping_t));
+    VTDMapping_t*     mapping = NULL;
+
+    assert(record != NULL);
+    record->Extent = (SHMSG_t) { .Address = physicalAddress, .Length = length };
+    record->Config = (DMAIOMMUMappingConfig_t) { .DeviceAddress = deviceAddress, .Length = length,
+        .Direction = direction, .Kind = DMAIOMMUPageRam, .Extents = &record->Extent, .ExtentCount = 1 };
+    assert(VTDMappingPrepare(space, &record->Config, (void**)&mapping) == OS_EOK);
+    assert(VTDMappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    return mapping;
+}
+
+void VTDModelUnmap(VTDSpace_t* space, VTDMapping_t* mapping)
+{
+    __ModelMapping_t* record = (__ModelMapping_t*)((uint8_t*)mapping->Base.Table.Config -
+                                                   offsetof(__ModelMapping_t, Config));
+
+    assert(VTDMappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    VTDMappingDestroy(space, mapping);
+    free(record);
 }
 
 void VTDModelPinned(void (*test)(void))

@@ -47,9 +47,9 @@ static unsigned int    g_sleeps;
 static int
 __TestTimespecGet(struct timespec* time, int base)
 {
-    CHECK(base == TIME_UTC);
+    CHECK(base == TIME_MONOTONIC);
     *time = g_now;
-    return TIME_UTC;
+    return TIME_MONOTONIC;
 }
 
 static uint64_t

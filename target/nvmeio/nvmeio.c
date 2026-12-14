@@ -243,7 +243,8 @@ __Sleep(
 {
     struct timespec until;
 
-    if (timespec_get(&until, TIME_UTC) != TIME_UTC) {
+    // usched_job_sleep takes a time on the monotonic clock.
+    if (timespec_get(&until, TIME_MONOTONIC) != TIME_MONOTONIC) {
         ERROR("nvmeio: FAIL reading the clock for a sleep");
         return;
     }

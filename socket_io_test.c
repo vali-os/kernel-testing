@@ -279,12 +279,22 @@ OSHandleWrap(
     return OS_EOK;
 }
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+enum __TestSyscall {
+    __SC_HANDLE_DESTROY = Syscall_HandleDestroy(0)
+};
+#undef syscall1
+
 SCTYPE
 syscall1(
     _In_    SCTYPE function,
     _In_    SCTYPE id)
 {
-    CHECK(function == 64);
+    CHECK(function == __SC_HANDLE_DESTROY);
     return OS_EOK;
 }
 

@@ -82,7 +82,7 @@ ApicWriteLocal64(size_t reg, uint64_t value)
 }
 
 void
-SystemTimerGetWallClockTime(OSTimestamp_t* time)
+SystemTimerGetMonotonicTime(OSTimestamp_t* time)
 {
     g_clockReads++;
     time->Seconds = 0;

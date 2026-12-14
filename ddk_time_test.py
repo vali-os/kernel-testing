@@ -46,8 +46,8 @@ MUTATIONS = (
      '    until->tv_nsec = (long)nanoseconds;',
      'nanoseconds not carried into seconds'),
     (DEADLINE_SOURCE, 'USCHED_DEADLINE_SOURCE',
-     '    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {\n        return -1;\n    }\n',
-     '    (void)timespec_get(&now, TIME_UTC);\n',
+     '    if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {\n        return -1;\n    }\n',
+     '    (void)timespec_get(&now, TIME_MONOTONIC);\n',
      'failed clock read ignored'),
     (DEADLINE_SOURCE, 'USCHED_DEADLINE_SOURCE',
      '    if (usched_deadline_after_us(microseconds, &until) != 0) {\n        return -1;\n    }\n',
@@ -57,7 +57,8 @@ MUTATIONS = (
 
 
 def compile_command(directory, binary):
-    command = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_POSIX_C_SOURCE=200809L',
+    # The host C library defines TIME_MONOTONIC only for C23. Use Vali's value.
+    command = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_POSIX_C_SOURCE=200809L', '-DTIME_MONOTONIC=3',
                '-DVALI', '-DTESTING', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
                '-fms-extensions', '-Wall', '-Wextra', '-Werror',
                '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare',

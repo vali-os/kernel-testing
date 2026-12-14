@@ -153,7 +153,7 @@ static void __DisconnectAndReuse(void)
     assert(SMMU500HardwareIDsDisconnect(first, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
     assert(g_smmu500Model.SyncWrites == writes + 1); // Only the final bank invalidation is new.
     assert(SMMU500ModelAccess(sid, 0x1000, false, &physical) == OS_EDEVFAULT);
-    assert(mapping->Stage2.InstalledBytes == 4096); // No accidental reliance on cleared leaves.
+    assert(mapping->Base.Table.InstalledBytes == 4096); // No accidental reliance on cleared leaves.
     SMMU500HardwareIDsDestroy(first, connection);
     assert(SMMU500MappingRemove(first, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
     SMMU500MappingDestroy(first, mapping);

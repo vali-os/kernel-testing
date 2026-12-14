@@ -13,6 +13,8 @@ static SHMHandle_t g_handle;
 static OSFutexParameters_t g_parameters;
 static OSAsyncContext_t g_async;
 static unsigned int g_maps, g_waits, g_wakes;
+// When set, copies from user memory fail as for a pointer that is not mapped.
+static bool g_copyFails;
 
 static oserr_t
 __CopyBoundaryUser(
@@ -21,7 +23,7 @@ __CopyBoundaryUser(
     _In_ size_t length,
     _In_ bool   toUser)
 {
-    if (userBuffer == NULL) {
+    if (userBuffer == NULL || g_copyFails) {
         return OS_EINVALPARAMS;
     }
     if (toUser) {
@@ -111,7 +113,18 @@ FutexWait(
     assert(futex == g_parameters.Futex0 && second == g_parameters.Futex1);
     assert(expected == g_parameters.Expected0 && flags == g_parameters.Flags);
     assert(count == g_parameters.Count && operation == g_parameters.Op);
-    assert(deadline == g_parameters.Deadline);
+    // A synchronous wait gets a kernel copy of the user deadline. A wait that
+    // can fork keeps the user pointer, which outlives the forked thread's
+    // view of the system call's stack.
+    if (g_parameters.Deadline == NULL) {
+        assert(deadline == NULL);
+    } else if (async == NULL) {
+        assert(deadline != NULL && deadline != g_parameters.Deadline);
+        assert(deadline->Seconds == g_parameters.Deadline->Seconds);
+        assert(deadline->Nanoseconds == g_parameters.Deadline->Nanoseconds);
+    } else {
+        assert(deadline == g_parameters.Deadline);
+    }
     g_waits++;
     return OS_ETIMEOUT;
 }
@@ -147,7 +160,7 @@ main(void)
 {
     atomic_int first = 0;
     atomic_int second = 0;
-    OSTimestamp_t deadline = {0};
+    OSTimestamp_t deadline = { .Seconds = 12, .Nanoseconds = 345 };
 
     assert(ScSHMMap(&g_handle, 4096, 8192, SHM_ACCESS_READ) == OS_EBUSY);
     assert(g_maps == 1);
@@ -167,6 +180,13 @@ main(void)
     assert(ScFutexWait(NULL, &g_parameters) == OS_ETIMEOUT && g_waits == 2);
     assert(g_asyncWaits == 1);
     g_asyncWaits = 0;
+
+    // A deadline that cannot be read fails the call before anything waits.
+    g_copyFails = true;
+    assert(ScFutexWait(NULL, &g_parameters) == OS_EINVALPARAMS && g_waits == 2);
+    assert(ScFutexWait(&g_async, &g_parameters) == OS_EINVALPARAMS && g_waits == 2);
+    assert(g_asyncWaits == 0);
+    g_copyFails = false;
 
     // The private flag is the only flag passed on to the record.
     g_parameters.Deadline = NULL;

@@ -29,6 +29,25 @@ typedef int errno_t;
 #include <os/types/syscall.h>
 #include <internal/_syscalls.h>
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall3(number, ...) (number)
+#define syscall4(number, ...) (number)
+enum __TestSyscall {
+    __SC_DMA_MAP_SHM             = Syscall_DmaMapShm(0, 0, 0, 0),
+    __SC_DMA_GET_SEGMENTS        = Syscall_DmaGetSegments(0, 0, 0, 0),
+    __SC_DMA_REGION_SESSION_OPEN = Syscall_DmaRegionSessionOpen(0, 0, 0, 0),
+    __SC_DMA_REGION_BEGIN_USE    = Syscall_DmaRegionBeginUse(0, 0, 0, 0),
+    __SC_DMA_REGION_END_USE      = Syscall_DmaRegionEndUse(0, 0, 0),
+    __SC_RESOURCE_RELEASE        = Syscall_ResourceRelease(0)
+};
+#undef syscall1
+#undef syscall3
+#undef syscall4
+
 static unsigned int g_allocations, g_calls, g_segments, g_messages;
 static int g_failAllocation = -1;
 static oserr_t g_status, g_endStatus;
@@ -75,7 +94,7 @@ SCTYPE _syscall(SCTYPE number, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
     assert(e == 0);
     if (g_status != OS_EOK) return g_status;
     switch (number) {
-        case 84: {
+        case __SC_DMA_MAP_SHM: {
             const struct OSDmaMapParameters* request = (void*)(uintptr_t)c;
             struct OSDmaMappingResult* result = (void*)(uintptr_t)d;
             assert(a == 11 && b == 22 && request->Flags == (DMA_MAP_REQUIRE_DIRECT | DMA_MAP_REGIONS));
@@ -83,7 +102,7 @@ SCTYPE _syscall(SCTYPE number, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
             *result = (struct OSDmaMappingResult) { .Handle = 33, .SegmentCount = 2 };
             return OS_EOK;
         }
-        case 85: {
+        case __SC_DMA_GET_SEGMENTS: {
             struct DMASegment* result = (void*)(uintptr_t)b;
             assert(a == 33 && c == 2);
             result[0] = (struct DMASegment) { 0x8000, 256 };
@@ -92,7 +111,7 @@ SCTYPE _syscall(SCTYPE number, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
             g_segments++;
             return OS_EOK;
         }
-        case 102: {
+        case __SC_DMA_REGION_SESSION_OPEN: {
             OSDmaRegionSession_t* result = (void*)(uintptr_t)d;
             const OSBufferIdentity_t* identity = (void*)(uintptr_t)b;
             assert(a == 33 && c == 4 && !g_session);
@@ -102,14 +121,14 @@ SCTYPE _syscall(SCTYPE number, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
             g_generation = 0;
             return OS_EOK;
         }
-        case 103:
+        case __SC_DMA_REGION_BEGIN_USE:
             assert(a == 44 && g_session && b == 2 && c == g_generation + 1 && d == DMAFromDevice);
             g_generation++;
             return OS_EOK;
-        case 104:
+        case __SC_DMA_REGION_END_USE:
             assert(a == 44 && g_session && b == 2 && c == g_generation && d == 0);
             return g_endStatus;
-        case 89:
+        case __SC_RESOURCE_RELEASE:
             assert(b == 0 && c == 0 && d == 0);
             if (a == 44) { assert(g_session); g_session = false; }
             else { assert(a == 33 && !g_session); }

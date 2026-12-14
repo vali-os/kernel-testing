@@ -147,11 +147,22 @@ ArchThreadYield(void)
     abort();
 }
 
+// The scheduler reads only the monotonic clock. g_now is that clock. The wall
+// clock runs WALL_CLOCK_AFTER_SYNC seconds ahead, as after its sync on AMD64,
+// so a scheduler that read it would end every sleep at once.
+void
+SystemTimerGetMonotonicTime(
+    _Out_ OSTimestamp_t* time)
+{
+    *time = g_now;
+}
+
 void
 SystemTimerGetWallClockTime(
     _Out_ OSTimestamp_t* time)
 {
     *time = g_now;
+    time->Seconds += 850000000LL;
 }
 
 void
@@ -375,6 +386,101 @@ __TestPendingWakeLinks(
     CHECK(sleepers[pendingIndex].Link == NULL && g_warnings == 0);
 }
 
+// Wall clock times of the date (seconds since 2000) that a deadline built on
+// the wall clock would hold, before and after the RTC sets it.
+#define WALL_CLOCK_BEFORE_SYNC 5
+#define WALL_CLOCK_AFTER_SYNC  850000000LL
+
+// A sleeper keeps its full length on the monotonic clock. The wall clock is
+// not read at all, so its jump at the RTC sync, forward or backward, changes
+// nothing: the sleeper wakes exactly at its deadline.
+static void
+__TestMonotonicDeadline(void)
+{
+    SchedulerObject_t sleeper;
+    clock_t           nextDeadline;
+
+    __Reset();
+    __InitializeSleeper(&sleeper, NULL);
+    sleeper.WakeUpTime.Seconds = g_now.Seconds + 2;
+
+    CHECK(SchedulerAdvance(NULL, 1, 0, &nextDeadline) == NULL);
+    CHECK(nextDeadline == 2 * NSEC_PER_SEC && sleeper.State == STATE_BLOCKED);
+
+    g_now.Seconds++;
+    CHECK(SchedulerAdvance(NULL, 1, 0, &nextDeadline) == NULL);
+    CHECK(nextDeadline == NSEC_PER_SEC && sleeper.State == STATE_BLOCKED);
+
+    g_now.Nanoseconds = NSEC_PER_SEC - 1;
+    CHECK(SchedulerAdvance(NULL, 1, 0, &nextDeadline) == NULL);
+    CHECK(nextDeadline == 1 && sleeper.State == STATE_BLOCKED);
+
+    g_now.Seconds++;
+    g_now.Nanoseconds = 0;
+    CHECK(SchedulerAdvance(NULL, 1, 0, &nextDeadline) == &sleeper);
+    CHECK(sleeper.TimeoutReason == OS_ETIMEOUT && g_warnings == 0);
+}
+
+// The boost timer counts on the monotonic clock too. It boosts once
+// SCHEDULER_BOOST_MS have passed there, and not before.
+static void
+__TestBoostClock(void)
+{
+    SchedulerObject_t running;
+    clock_t           nextDeadline;
+
+    __Reset();
+    __InitializeSleeper(&running, NULL);
+    running.WakeUpTime.Seconds = 0;
+    running.WakeUpTime.Nanoseconds = 0;
+    __RemoveFromQueue(&g_scheduler.SleepQueue, &running);
+    running.State = STATE_QUEUED;
+    __AppendToQueue(&g_scheduler.Queues[1], &running, &running);
+    CHECK(SchedulerAdvance(NULL, 1, 0, &nextDeadline) == &running);
+    CHECK(g_scheduler.LastBoost.Seconds == g_now.Seconds);
+
+    running.State = STATE_RUNNING;
+    g_now.Seconds += SCHEDULER_BOOST_MS / MSEC_PER_SEC - 1;
+    CHECK(SchedulerAdvance(&running, 1, running.TimeSliceLeft, &nextDeadline) == &running);
+    CHECK(g_scheduler.LastBoost.Seconds == 1);
+
+    g_now.Seconds++;
+    running.State = STATE_RUNNING;
+    CHECK(SchedulerAdvance(&running, 1, running.TimeSliceLeft, &nextDeadline) == &running);
+    CHECK(g_scheduler.LastBoost.Seconds == g_now.Seconds);
+}
+
+// A deadline built on the wall clock after its sync is about 8.5e8 s ahead of
+// the monotonic clock. __SetDeadline reports such a deadline once per boot,
+// and still uses it as given. OS_DEADLINE_INFINITE and deadlines below the
+// limit are never reported.
+static void
+__TestFarDeadlineReport(void)
+{
+    SchedulerObject_t object;
+    OSTimestamp_t     deadline;
+
+    __Reset();
+    memset(&object, 0, sizeof(object));
+    object.Object = &object;
+
+    deadline.Seconds = g_now.Seconds + WALL_CLOCK_BEFORE_SYNC;
+    deadline.Nanoseconds = 0;
+    __SetDeadline(&object, &deadline);
+    __SetDeadline(&object, OS_DEADLINE_INFINITE);
+    deadline.Seconds = g_now.Seconds + SCHEDULER_FAR_DEADLINE_SECONDS;
+    __SetDeadline(&object, &deadline);
+    __SetDeadline(&object, NULL);
+    CHECK(g_warnings == 0 && !__HasDeadlineSet(&object));
+
+    deadline.Seconds = WALL_CLOCK_AFTER_SYNC;
+    __SetDeadline(&object, &deadline);
+    CHECK(g_warnings == 1 && object.WakeUpTime.Seconds == WALL_CLOCK_AFTER_SYNC);
+    deadline.Seconds = WALL_CLOCK_AFTER_SYNC + 1;
+    __SetDeadline(&object, &deadline);
+    CHECK(g_warnings == 1 && object.WakeUpTime.Seconds == WALL_CLOCK_AFTER_SYNC + 1);
+}
+
 static void
 __TestInvalidState(void)
 {
@@ -462,6 +568,10 @@ main(void)
     __TestPendingWakeLinks(2);
     __TestInvalidState();
     __TestLongTimeout();
-    puts("Scheduler timeout: delayed remote wake, interruption, timeout winner, repeated waits and long deadlines passed");
+    __TestMonotonicDeadline();
+    __TestBoostClock();
+    __TestFarDeadlineReport();
+    puts("Scheduler timeout: delayed remote wake, interruption, timeout winner, repeated waits, long deadlines, "
+         "monotonic deadlines and boosts, and the far deadline report passed");
     return 0;
 }

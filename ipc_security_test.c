@@ -47,6 +47,18 @@ MemorySpaceGetSecurityContext(void)
     return g_authenticated ? &g_security : NULL;
 }
 
+// IpcContextSendMultiple copies the deadline of a send from user memory. The
+// test's user memory is the host's.
+oserr_t
+MemorySpaceCopyFromUser(
+    _Out_ void*       kernelBuffer,
+    _In_  const void* userBuffer,
+    _In_  size_t      length)
+{
+    memcpy(kernelBuffer, userBuffer, length);
+    return OS_EOK;
+}
+
 oserr_t
 RegisterHandlePath(
     _In_ uuid_t      handle,

@@ -51,7 +51,7 @@ oserr_t ApicPerformIPI(uuid_t id, int assert) { CHECK(id == 3 && assert == 1); g
 oserr_t ApicPerformSIPI(uuid_t id, uintptr_t address) {
     CHECK(id == 3 && address == g_page); g_sipis++; return g_failSipi ? OS_EUNKNOWN : OS_EOK;
 }
-void SystemTimerGetWallClockTime(OSTimestamp_t* time) { memset(time, 0, sizeof(*time)); }
+void SystemTimerGetMonotonicTime(OSTimestamp_t* time) { memset(time, 0, sizeof(*time)); }
 void SystemTimerStall(OSTimestamp_t* deadline) { (void)deadline; g_stalls++; }
 static void Reset(void) {
     if (g_stacks) kfree(g_stacks);

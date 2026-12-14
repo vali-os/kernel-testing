@@ -33,7 +33,11 @@
 #define GROUP_SOURCE "../kernel/interrupts/group.c"
 #endif
 #include GROUP_SOURCE
-#include "../kernel/api/priv.c"
+// interrupt_table_test.py also swaps in mutated copies of priv.c.
+#ifndef PRIV_SOURCE
+#define PRIV_SOURCE "../kernel/api/priv.c"
+#endif
+#include PRIV_SOURCE
 #include "../kernel/sync/userevent.c"
 #include <stdio.h>
 #include <stdarg.h>
@@ -52,8 +56,13 @@ oserr_t OSDeviceIOCtl(uuid_t device, enum OSIOCtlRequest request, void* buffer, 
 
 static _Atomic(unsigned int) g_liveDescriptors;
 static unsigned int g_registryAllocations;
-static int          g_denyInterruptControl;
-static int          g_denyDeviceManagement;
+// Capabilities of the calling process. A check passes only when every
+// requested bit is held, as in the kernel. Tests lower the set to model a
+// driver, and set it back to CAPABILITY_ALL when they are done.
+static Capabilities_t g_callerCapabilities = CAPABILITY_ALL;
+// The capabilities of a driver manifest that lists deviceio-access and
+// interrupt-control.
+#define __TEST_DRIVER_CAPABILITIES (CAPABILITY_DEVICEIO_ACCESS | CAPABILITY_INTERRUPT_CONTROL)
 static uuid_t       g_testMessageDomain;
 static unsigned int g_liveMappings;
 static unsigned int g_liveIo;
@@ -183,11 +192,18 @@ kfree(void* allocation)
 
 static _Atomic(unsigned int) g_spinlocksHeld;
 
+// Set by a test to run each time the interrupt table lock is taken, with the
+// lock held. Models a handler that starts on another CPU at that moment.
+static void (*g_tableLockAction)(void);
+
 void
 SpinlockAcquireIrq(Spinlock_t* lock)
 {
     while (atomic_exchange(&lock->Current, 1) != 0) { }
     g_spinlocksHeld++;
+    if (lock == &g_interruptTableLock && g_tableLockAction != NULL) {
+        g_tableLockAction();
+    }
 }
 
 void
@@ -332,12 +348,9 @@ oserr_t
 CapabilityVerify(
     _In_ Capabilities_t capabilities)
 {
-    CHECK(capabilities == CAPABILITY_INTERRUPT_CONTROL || capabilities == CAPABILITY_DEVICEIO_ACCESS ||
-        capabilities == CAPABILITY_DEVICEIO_MANAGEMENT);
-    if (capabilities == CAPABILITY_INTERRUPT_CONTROL && g_denyInterruptControl) {
-        return OS_EPERMISSIONS;
-    }
-    if (capabilities == CAPABILITY_DEVICEIO_MANAGEMENT && g_denyDeviceManagement) {
+    CHECK(capabilities == CAPABILITY_INTERRUPT_CONTROL || capabilities == CAPABILITY_INTERRUPT_HOST ||
+        capabilities == CAPABILITY_DEVICEIO_ACCESS || capabilities == CAPABILITY_DEVICEIO_MANAGEMENT);
+    if ((g_callerCapabilities & capabilities) != capabilities) {
         return OS_EPERMISSIONS;
     }
     return OS_EOK;
@@ -816,6 +829,33 @@ MemorySpaceCopyToUser(
 
 /** Replaces only the machine trap: the real DDK requests enter the real gate. */
 #include <internal/_syscalls.h>
+
+// The numbers of the interrupt system calls, taken from the generated
+// wrappers in <internal/_syscalls.h>, so this dispatch follows syscalls.table.
+// While the constants are defined, syscallN gives only its number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+enum __TestSyscall {
+    __SC_INTERRUPT_ALLOCATE                     = Syscall_InterruptAllocate(0, 0),
+    __SC_INTERRUPT_BIND                         = Syscall_InterruptBind(0, 0),
+    __SC_INTERRUPT_ENABLE                       = Syscall_InterruptEnable(0),
+    __SC_INTERRUPT_DISABLE                      = Syscall_InterruptDisable(0),
+    __SC_INTERRUPT_LINE_SOURCE_RESOLVE          = Syscall_InterruptLineSourceResolve(0, 0),
+    __SC_INTERRUPT_RELEASE                      = Syscall_InterruptRelease(0),
+    __SC_INTERRUPT_GET_MESSAGE                  = Syscall_InterruptGetMessage(0, 0, 0),
+    __SC_INTERRUPT_BUS_HANDLER_CREATE           = Syscall_InterruptBusHandlerCreate(0),
+    __SC_INTERRUPT_BUS_HANDLER_BIND             = Syscall_InterruptBusHandlerBind(0, 0),
+    __SC_INTERRUPT_BUS_HANDLER_RELEASE          = Syscall_InterruptBusHandlerRelease(0),
+    __SC_INTERRUPT_BUS_ATTACH                   = Syscall_InterruptBusAttach(0),
+    __SC_INTERRUPT_BUS_STATUS                   = Syscall_InterruptBusStatus(0, 0, 0),
+    __SC_INTERRUPT_BUS_CLOSE                    = Syscall_InterruptBusClose(0, 0, 0),
+    __SC_INTERRUPT_MESSAGE_CONTROLLER_RESOLVE   = Syscall_InterruptMessageControllerResolve(0, 0)
+};
+#undef syscall1
+#undef syscall2
+#undef syscall3
+
 SCTYPE
 syscall3(SCTYPE number, SCTYPE handle, SCTYPE index, SCTYPE output)
 {
@@ -823,11 +863,11 @@ syscall3(SCTYPE number, SCTYPE handle, SCTYPE index, SCTYPE output)
         return OS_EUNKNOWN;
     }
     switch (number) {
-        case 24:
+        case __SC_INTERRUPT_GET_MESSAGE:
             return ScInterruptGetMessage(handle, index, (void*)(uintptr_t)output);
-        case 30:
+        case __SC_INTERRUPT_BUS_STATUS:
             return ScInterruptBusStatus(handle, index, output);
-        case 31:
+        case __SC_INTERRUPT_BUS_CLOSE:
             return ScInterruptBusClose(handle, index, output);
         default:
             CHECK(0);
@@ -839,15 +879,15 @@ SCTYPE
 syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
 {
     switch (number) {
-        case 22:
+        case __SC_INTERRUPT_LINE_SOURCE_RESOLVE:
             return ScInterruptLineSourceResolve((void*)(uintptr_t)first, (void*)(uintptr_t)second);
-        case 32:
+        case __SC_INTERRUPT_MESSAGE_CONTROLLER_RESOLVE:
             return ScInterruptMessageControllerResolve((void*)(uintptr_t)first, (void*)(uintptr_t)second);
-        case 18:
+        case __SC_INTERRUPT_ALLOCATE:
             return ScInterruptAllocate((void*)(uintptr_t)first, (void*)(uintptr_t)second);
-        case 19:
+        case __SC_INTERRUPT_BIND:
             return ScInterruptBind(first, (void*)(uintptr_t)second);
-        case 27:
+        case __SC_INTERRUPT_BUS_HANDLER_BIND:
             return ScInterruptBusHandlerBind(first, (void*)(uintptr_t)second);
         default:
             CHECK(0);
@@ -863,17 +903,17 @@ syscall1(SCTYPE number, SCTYPE handle)
         return OS_EUNKNOWN;
     }
     switch (number) {
-        case 20:
+        case __SC_INTERRUPT_ENABLE:
             return ScInterruptEnable(handle);
-        case 21:
+        case __SC_INTERRUPT_DISABLE:
             return ScInterruptDisable(handle);
-        case 23:
+        case __SC_INTERRUPT_RELEASE:
             return ScInterruptRelease(handle);
-        case 26:
+        case __SC_INTERRUPT_BUS_HANDLER_CREATE:
             return ScInterruptBusHandlerCreate((void*)(uintptr_t)handle);
-        case 28:
+        case __SC_INTERRUPT_BUS_HANDLER_RELEASE:
             return ScInterruptBusHandlerRelease(handle);
-        case 29:
+        case __SC_INTERRUPT_BUS_ATTACH:
             return ScInterruptBusAttach((void*)(uintptr_t)handle);
         default:
             CHECK(0);
@@ -1018,10 +1058,16 @@ __TestLifecycle(void)
     CHECK(InterruptUnregister(first) == OS_EOK);
     CHECK(g_liveDescriptors == g_registryAllocations + 1 && __TableEntry(g_testIndex)->Penalty == 1);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &rejected) == OS_EBUSY);
+    // A reclaim while a handler runs backs off and changes nothing.
+    CHECK(InterruptReclaimRetired() == OS_EBUSY);
+    CHECK(__TableEntry(g_testIndex)->Penalty == 1 && g_retiredInterrupts != NULL);
     InterruptReadExit();
     g_active = 0;
-    InterruptReclaimRetired();
+    // The reclaim runs. The referenced entry stays on the list, but its
+    // penalty is released.
+    CHECK(InterruptReclaimRetired() == OS_EOK);
     CHECK(g_liveDescriptors == g_registryAllocations + 1);
+    CHECK(__TableEntry(g_testIndex)->Penalty == 0 && g_retiredInterrupts != NULL);
     InterruptPut(entry);
     __CheckEmpty();
 
@@ -1056,6 +1102,61 @@ __ReserveCountingLine(
     CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
     CHECK(InterruptSetEnabled(id, 1) == OS_EOK);
     return id;
+}
+
+// Handlers that start on another CPU while a release reclaims. Each one
+// starts as the reclaim takes the table lock, after its first check of the
+// reader count, and finishes at the next ArchThreadYield.
+static unsigned int g_lateHandlerStarts;
+
+static void
+__LateHandlerFinishes(void)
+{
+    InterruptReadExit();
+}
+
+static void
+__LateHandlerStarts(void)
+{
+    if (g_retiredInterrupts == NULL || g_lateHandlerStarts == 0) {
+        return;
+    }
+    g_lateHandlerStarts--;
+    InterruptReadEnter();
+    g_yieldAction = __LateHandlerFinishes;
+}
+
+// A release outside interrupt context returns only after a reclaim has run,
+// even when a handler starts between its wait and its reclaim. The slot can
+// then be reserved exclusively at once. The reservation itself never waits.
+static void
+__TestReleaseReclaims(void)
+{
+    InterruptDescriptor_t descriptor = {0};
+    uuid_t                first;
+    uuid_t                second;
+    unsigned int          yields;
+
+    descriptor.Line = g_testIndex;
+    descriptor.ResourceTable.Handler = __CountHandler;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
+
+    // The first start hits the reclaim of InterruptPut, which backs off. The
+    // second hits the reclaim after the release waited for the first one.
+    yields = g_updateYields;
+    g_lateHandlerStarts = 2;
+    g_tableLockAction = __LateHandlerStarts;
+    CHECK(InterruptUnregister(first) == OS_EOK);
+    g_tableLockAction = NULL;
+    CHECK(g_retiredInterrupts == NULL && __TableEntry(g_testIndex)->Penalty == 0);
+    CHECK(g_liveDescriptors == g_registryAllocations);
+    CHECK(g_lateHandlerStarts == 0 && g_yieldAction == NULL);
+    CHECK(atomic_load(&g_interruptReaders) == 0 && g_updateYields == yields + 2);
+
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &second) == OS_EOK);
+    CHECK(InterruptUnregister(second) == OS_EOK);
+    __CheckEmpty();
+    puts("Release: a handler that starts before the reclaim is waited for, and the slot is free on return");
 }
 
 // The interrupt table is a sparse array: the first 256 entries are static,
@@ -1157,7 +1258,7 @@ __TestTableLeaves(void)
         CHECK(g_retiredInterrupts != NULL);
         InterruptReadExit();
         g_active = 0;
-        InterruptReclaimRetired();
+        CHECK(InterruptReclaimRetired() == OS_EOK);
         CHECK(__TableEntry(2047)->Penalty == 0 && g_retiredInterrupts == NULL);
         CHECK(InterruptUnregister(ids[3]) == OS_EOK);
         CHECK(InterruptUnregister(ids[1]) == OS_EOK);
@@ -1470,7 +1571,7 @@ __TestDdk(void)
     // reachable if both storage allocation and rollback fail.
     g_localAllocationCalls = 0;
     g_failLocalAllocation = 2;
-    g_failSyscall = 23;
+    g_failSyscall = __SC_INTERRUPT_RELEASE;
     CHECK(DeviceInterruptAllocate(&interrupt, 1, 8, &count) == OS_EOOM);
     CHECK(count == 0 && interrupt.State != NULL && interrupt.Vectors == NULL);
     CHECK(g_localAllocations == 1);
@@ -1550,7 +1651,7 @@ __TestDdk(void)
     CHECK(DeviceInterruptSetHandler(&interrupt, 0, __CountHandler) == OS_EBUSY);
     CHECK(DeviceInterruptEnable(&interrupt) == OS_EBUSY);
     CHECK(DeviceInterruptDisable(&interrupt) == OS_EOK);
-    g_failSyscall = 23;
+    g_failSyscall = __SC_INTERRUPT_RELEASE;
     CHECK(DeviceInterruptDestroy(&interrupt) == OS_EUNKNOWN);
     CHECK(interrupt.State != NULL && g_localAllocations == 2);
     g_failSyscall = -1;
@@ -1622,7 +1723,7 @@ __TestMessageQuery(void)
     CHECK(ScInterruptGetMessage(result.Handle, 0, &message) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptGetMessage(&interrupt, 0, &message) == OS_EINVALPARAMS);
     g_failCopyOut = 0;
-    g_failSyscall = 24;
+    g_failSyscall = __SC_INTERRUPT_GET_MESSAGE;
     CHECK(DeviceInterruptGetMessage(&interrupt, 0, &message) == OS_EUNKNOWN);
     g_failSyscall = -1;
     g_groups->Updating = 1;
@@ -1976,6 +2077,109 @@ __TestPciMsixRetirement(void)
     puts("PCI MSI-X retirement: all enabled vectors retained and late dispatch suppressed passed");
 }
 
+// The resolve calls and the six bus calls need interrupt-host, which only
+// deviced holds. A driver's capabilities are refused for each of them, and
+// interrupt-host alone passes, without device management. The calls on a
+// driver's own group keep needing only interrupt-control, and interrupt-host
+// includes it. A polled driver without interrupt-control is refused each of
+// those six calls, and nothing changes.
+static void
+__TestInterruptHostCapability(void)
+{
+    const InterruptMessageControllerIdentity_t messageQuery = {
+        .Version = 1, .Kind = InterruptMessageControllerKindPlatform
+    };
+    InterruptLineSourceIdentity_t lineQuery = { .Version = 1, .FirmwareController = 81 };
+    InterruptGroupRequest_t       request = {
+        .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
+    };
+    InterruptBindRequest_t        bind = { .Resources.Handler = __CountHandler };
+    InterruptResourceTable_t      resources = { .Handler = __CountHandler };
+    InterruptBusVector_t          vectors[1] = { 0 };
+    InterruptBusAttachRequest_t   attach = {
+        .Principal = 2, .Device = 42, .Count = 1, .Vectors = vectors
+    };
+    InterruptGroupResult_t        group;
+    InterruptGroupResult_t        refused = { .Handle = 0xdead };
+    DeviceInterruptMessage_t      message;
+    unsigned int                  allocations;
+    uuid_t                        controller = 0xdead;
+    uuid_t                        handler = 0xdead;
+
+    request.ControllerID = g_testMessageDomain;
+    g_messageVectors = 1;
+
+    g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
+    CHECK(DeviceInterruptMessageControllerResolve(&messageQuery, &controller) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptLineSourceResolve(&lineQuery, &controller) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusHandlerCreate(&handler) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusHandlerBind(1, &resources) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusHandlerRelease(1) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusStatus(1, 2, 42) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusClose(1, 2, 42) == OS_EPERMISSIONS);
+    CHECK(controller == 0xdead && handler == 0xdead && g_busHandlers == NULL);
+
+    // The same driver can still use its own group.
+    CHECK(ScInterruptAllocate(&request, &group) == OS_EOK);
+    CHECK(ScInterruptGetMessage(group.Handle, 0, &message) == OS_EOK);
+    CHECK(ScInterruptBind(group.Handle, &bind) == OS_EOK);
+    CHECK(ScInterruptDisable(group.Handle) == OS_EOK);
+    // Disable unbinds the handler. Enable then passes the capability check and
+    // is refused for the missing binding, so no message is enabled. An enabled
+    // message would keep its slot after the release.
+    CHECK(ScInterruptEnable(group.Handle) == OS_EINVALPARAMS);
+    CHECK(ScInterruptRelease(group.Handle) == OS_EOK);
+
+    // A polled driver (deviceio-access only, as brcmstb-gpio) is refused each
+    // call on a group. The group comes from a caller with interrupt-control.
+    CHECK(ScInterruptAllocate(&request, &group) == OS_EOK);
+    allocations = atomic_load(&g_allocationCalls);
+    memset(&message, 0xA5, sizeof(message));
+    g_callerCapabilities = CAPABILITY_DEVICEIO_ACCESS;
+    CHECK(ScInterruptAllocate(&request, &refused) == OS_EPERMISSIONS);
+    CHECK(ScInterruptGetMessage(group.Handle, 0, &message) == OS_EPERMISSIONS);
+    CHECK(ScInterruptBind(group.Handle, &bind) == OS_EPERMISSIONS);
+    CHECK(ScInterruptEnable(group.Handle) == OS_EPERMISSIONS);
+    CHECK(ScInterruptDisable(group.Handle) == OS_EPERMISSIONS);
+    CHECK(ScInterruptRelease(group.Handle) == OS_EPERMISSIONS);
+    CHECK(refused.Handle == 0xdead && message.Data == 0xA5A5A5A5U);
+    CHECK(atomic_load(&g_allocationCalls) == allocations);
+
+    // Nothing was bound or released, so the group is still usable.
+    g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
+    CHECK(ScInterruptBind(group.Handle, &bind) == OS_EOK);
+    CHECK(ScInterruptDisable(group.Handle) == OS_EOK);
+    CHECK(ScInterruptRelease(group.Handle) == OS_EOK);
+    __CheckEmpty();
+
+    // interrupt-host alone passes each check. Where a call would change
+    // state, a failed copy of its input shows that the check was passed.
+    g_callerCapabilities = CAPABILITY_INTERRUPT_HOST;
+    CHECK(DeviceInterruptMessageControllerResolve(&messageQuery, &controller) == OS_EOK);
+    CHECK(controller == g_testMessageDomain);
+    g_failCopy = 1;
+    CHECK(DeviceInterruptLineSourceResolve(&lineQuery, &controller) == OS_EINVALPARAMS);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
+    g_failCopy = 0;
+    CHECK(DeviceInterruptBusHandlerCreate(&handler) == OS_EOK);
+    g_failCopy = 1;
+    CHECK(DeviceInterruptBusHandlerBind(handler, &resources) == OS_EINVALPARAMS);
+    g_failCopy = 0;
+    CHECK(DeviceInterruptBusHandlerRelease(handler) == OS_EOK);
+    CHECK(DeviceInterruptBusStatus(0, 2, 42) == OS_EINVALPARAMS);
+    CHECK(DeviceInterruptBusClose(0, 2, 42) == OS_EINVALPARAMS);
+    CHECK(ScInterruptAllocate(&request, &group) == OS_EOK);
+    CHECK(ScInterruptRelease(group.Handle) == OS_EOK);
+
+    g_callerCapabilities = CAPABILITY_ALL;
+    g_messageVectors = 0;
+    CHECK(g_busHandlers == NULL);
+    __CheckEmpty();
+    puts("Interrupt host: resolve and bus calls refused for a driver and allowed with interrupt-host alone, "
+         "group calls refused without interrupt-control passed");
+}
+
 #include "interrupt_controller_test.inc"
 
 #include "interrupt_completion_test.inc"
@@ -2002,6 +2206,7 @@ int main(void)
     __TestIoMapSyscall();
     __TestRegistration();
     __TestLifecycle();
+    __TestReleaseReclaims();
     __TestTableLeaves();
     __TestDiagnostics();
     __TestGate();
@@ -2009,6 +2214,7 @@ int main(void)
     __TestDdkDisableRetry();
     __TestMixedControllerComponents();
     __TestControllerBoundary();
+    __TestInterruptHostCapability();
     __TestControllerBackends();
     __TestPciFunctionIdentity();
     __TestPciFunctionHook();

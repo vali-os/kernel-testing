@@ -23,6 +23,12 @@ end with its interrupt group bound and enabled, and a DMA transfer started
 whose completion message is due 100 ms later. The run requires the kernel's
 cleanup line for one group with no failures after the driver's last line, no
 error line after it, and the boot still running and logging afterwards.
+
+With --sleep-probe (and --edu) the run also requires the EDU driver's sleep
+probe: one thrd_sleep that must take its full length on the monotonic clock,
+with the kernel's wall clock sync inside it. Use it on AMD64 with -smp 1 and
+an image with kernel trace, where the driver starts before that sync. Without
+the option the probe result is only recorded in results.json.
 """
 import argparse
 import json
@@ -74,6 +80,40 @@ EDU_END_LINE = 'EDU MSI end with interrupts: ending the driver'
 RELEASE_LINE = re.compile(r'InterruptReleaseProcess: process (\d+): released (\d+) groups and (\d+) bus callbacks, '
                           r'disabled (\d+) groups of other processes, (\d+) failures')
 SERIAL_TIME = re.compile(r'^(\d{9}) \[(\w+)-', re.M)
+
+# Part of the kernel's report of a wait deadline far ahead of the monotonic
+# clock (__ReportFarDeadline in kernel/components/scheduler.c).
+WALL_CLOCK_DEADLINE_MARKER = 'was a wall clock time passed?'
+
+# The EDU driver's sleep probe (__SleepProbe), with times on the monotonic
+# clock in milliseconds, and the kernel's line for the moment it sets the wall
+# clock from the RTC (kernel/components/timer.c). The kernel prints the second
+# one only in builds with kernel trace (VALI_ENABLE_KERNEL_TRACE=ON).
+SLEEP_PROBE_LINE = re.compile(r'EDU sleep probe: asked (\d+) ms, start (\d+) ms, end (\d+) ms, status (-?\d+)')
+WALL_CLOCK_SYNC_LINE = re.compile(r'^(\d{9}) \[[^\]]+\] (?:__SynchronizeWallClockAndClocks|SystemTimerHandleSync) '
+                                  r'synced at', re.M)
+
+
+def check_sleep_probe(text):
+    """Check that the EDU sleep probe slept its full length across the wall clock sync.
+
+    The result says how long the sleep asked for and took, and when the sync
+    happened. The probe proves nothing when the sync is not inside the sleep,
+    so that case is a problem of its own and never a pass.
+    """
+    probe = SLEEP_PROBE_LINE.search(text)
+    if probe is None:
+        return {'problems': ['the EDU driver printed no sleep probe line']}
+    asked, start, end, status = (int(value) for value in probe.groups())
+    syncs = [int(match[1]) for match in WALL_CLOCK_SYNC_LINE.finditer(text)]
+    result = {'asked_ms': asked, 'start_ms': start, 'end_ms': end, 'slept_ms': end - start,
+              'status': status, 'sync_ms': syncs, 'problems': []}
+    if not any(start <= sync <= end for sync in syncs):
+        result['problems'].append('inconclusive: the wall clock sync was not inside the sleep '
+                                  f'(sleep {start}-{end} ms, sync at {syncs or "no line"})')
+    if end - start < asked:
+        result['problems'].append(f'the sleep ended early: asked {asked} ms, slept {end - start} ms')
+    return result
 
 
 def check_end_with_interrupts(text):
@@ -179,6 +219,9 @@ def main():
     parser.add_argument('--end-with-interrupts', action='store_true',
                         help='With --edu, require the kernel cleanup after the EDU driver ended with an '
                              'enabled interrupt (VALI_EDU_END_WITH_INTERRUPTS=ON images)')
+    parser.add_argument('--sleep-probe', action='store_true',
+                        help='With --edu, require that the EDU driver\'s sleep probe slept its full length '
+                             'and that the wall clock sync happened during it (AMD64, kernel trace builds)')
     parser.add_argument('--rocker', action='store_true',
                         help='Attach Rocker and require the PCI MSI-X driver self-test')
     parser.add_argument('--kernel-selftest', action='store_true',
@@ -196,6 +239,8 @@ def main():
         parser.error('--intx requires --disk to exercise storage interrupts')
     if args.end_with_interrupts and not args.edu:
         parser.error('--end-with-interrupts requires --edu')
+    if args.sleep_probe and not args.edu:
+        parser.error('--sleep-probe requires --edu')
     debug = args.debug_state or args.debug_exceptions
     if args.arch == 'arm64' and (args.no_hpet or args.kernel_selftest or debug):
         parser.error('--no-hpet, --kernel-selftest and the debug options require AMD64')
@@ -271,9 +316,12 @@ def main():
                 monitor({'execute': 'qmp_capabilities'})
             while time.monotonic() < deadline:
                 text = serial.read_text(errors='replace')
+                # The scheduler's report of a deadline far ahead of the
+                # monotonic clock means a caller passed a wall clock time.
                 if any(marker in text for marker in ('Interrupt allocation self-test FAILED',
                         'DebugPanic(', 'MSSync timeout', 'did not complete startup',
-                        'EDU MSI self-test: FAILED', 'ROCKER MSI-X self-test: FAILED')):
+                        'EDU MSI self-test: FAILED', 'ROCKER MSI-X self-test: FAILED',
+                        WALL_CLOCK_DEADLINE_MARKER)):
                     if debug:
                         monitor({'execute': 'stop'})
                         state = monitor({'execute': 'human-monitor-command',
@@ -342,8 +390,12 @@ def main():
                         modes = (['MSI'] if args.edu else []) + (['MSI-X'] if args.rocker else [])
                         its = check_its_delivery(text, modes, errors)
                     ended = check_end_with_interrupts(text) if args.end_with_interrupts else None
-                    result = {'pass': (its is None or not its['problems']) and (ended is None or not ended['problems']),
+                    probe = check_sleep_probe(text) if args.edu else None
+                    probe_failed = args.sleep_probe and bool(probe['problems'])
+                    result = {'pass': ((its is None or not its['problems']) and
+                                       (ended is None or not ended['problems']) and not probe_failed),
                               'end_with_interrupts': ended,
+                              'sleep_probe': probe,
                               'arch': args.arch, 'its': its, 'edu_claims': claims,
                               'edu_stale_message': next((match[1] for match in EDU_STALE_MESSAGE.finditer(text)),
                                                         None),
@@ -358,7 +410,8 @@ def main():
                     print(f'SMP={args.smp}: boot observation complete; serial log: {serial}', flush=True)
                     if not result['pass']:
                         raise RuntimeError(f"Checks failed: ITS {its and its['problems']}, "
-                                           f"end with interrupts {ended and ended['problems']}")
+                                           f"end with interrupts {ended and ended['problems']}, "
+                                           f"sleep probe {probe and probe['problems']}")
                     return
                 time.sleep(1)
             raise RuntimeError(f'No completed self-test boot before timeout; see {serial}')

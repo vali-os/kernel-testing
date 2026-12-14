@@ -16,7 +16,9 @@
  *
  * VT-d backend tests: probe, start, teardown and the invalidation queue,
  * against the register model. Expected register values are written out as
- * numbers, not taken from the backend's registers.h.
+ * numbers, not taken from the backend's registers.h. The tests of address
+ * spaces and mappings are in table_test.c, those of devices in
+ * context_test.c, those of fault records in fault_test.c.
  */
 
 #include "model.h"
@@ -220,8 +222,9 @@ __CreateFailures(void)
     g_failRegisters = true;
     assert(VTDUnitCreate(&description, &unit) == OS_EOOM && unit == NULL);
     g_failRegisters = false;
-    for (int i = 0; i < 2; i++) {
-        // The first allocation is the unit record, the second the generic unit.
+    for (int i = 0; i < 3; i++) {
+        // The allocations are the unit record, the domain ID bitmap and the
+        // generic unit, in this order.
         g_failHeapAfter = i;
         assert(VTDUnitCreate(&description, &unit) == OS_EOOM && unit == NULL);
         assert(g_heapCount == 0);
@@ -521,7 +524,7 @@ __BatchEncodings(void)
     VTDQueueBatchPrepareDomain(unit, &batch, 5);
     assert(batch.Count == 1 && batch.Descriptors[0].Words[0] == 0x500E2ULL);
 
-    VTDQueueBatchPrepareDevice(unit, &batch, 5, 0x0108);
+    VTDQueueBatchPrepareDevice(unit, &batch, 0x0108, 5, 5);
     assert(batch.Count == 2);
     assert(batch.Descriptors[0].Words[0] == 0x0000010800050031ULL && batch.Descriptors[0].Words[1] == 0);
     assert(batch.Descriptors[1].Words[0] == 0x500E2ULL && batch.Descriptors[1].Words[1] == 0);
@@ -529,6 +532,12 @@ __BatchEncodings(void)
     assert(VTDQueueBatchRun(unit, &batch, &deadline) == OS_EOK && batch.State == VTDBatchComplete);
     assert(g_vtdModel.Caches.ContextDevice == 1 && g_vtdModel.Caches.LastContext == 0x0000010800050031ULL);
     assert(g_vtdModel.Caches.IOTLBDomain == 1 && g_vtdModel.Caches.LastIOTLB == 0x500E2ULL);
+
+    // The domain ID of the context cache entry is its own field: domain 0
+    // there, domain 5 in the IOTLB entry.
+    VTDQueueBatchPrepareDevice(unit, &batch, 0x0108, 0, 5);
+    assert(batch.Descriptors[0].Words[0] == 0x0000010800000031ULL);
+    assert(batch.Descriptors[1].Words[0] == 0x500E2ULL);
 
     // Invalid batches are refused before anything is submitted.
     batch.Count = 0;
@@ -598,7 +607,7 @@ __TimeoutAndRetry(void)
     g_vtdModel.Queue.HoldWaits = false;
     g_vtdModel.TimeStep = 1000;
     for (int i = 0; i < 600; i++) {
-        VTDQueueBatchPrepareDevice(unit, &other, 7, (uint16_t)i);
+        VTDQueueBatchPrepareDevice(unit, &other, (uint16_t)i, 7, 7);
         __BeginDeadline(&deadline);
         assert(VTDQueueBatchRun(unit, &other, &deadline) == OS_EOK);
     }
@@ -739,6 +748,9 @@ main(void)
 {
     VTDUnitTests();
     VTDQueueTests();
-    puts("VT-d: unit and queue tests passed");
+    VTDTableTests();
+    VTDContextTests();
+    VTDFaultTests();
+    puts("VT-d: unit, queue, table, context and fault tests passed");
     return 0;
 }

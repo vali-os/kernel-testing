@@ -574,6 +574,18 @@ timespec_add(
     result->tv_sec = a->tv_sec + b->tv_sec;
     result->tv_nsec = a->tv_nsec + b->tv_nsec;
 }
+int usched_job_sleep(const struct timespec* until);
+
+// The cleanup job of main.c sleeps with a delay. The model treats it like any
+// other sleep.
+int
+usched_job_sleep_us(
+    _In_ uint64_t microseconds)
+{
+    (void)microseconds;
+    return usched_job_sleep(NULL);
+}
+
 int
 usched_job_sleep(
     _In_ const struct timespec* until)

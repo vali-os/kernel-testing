@@ -96,7 +96,7 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
 #define ARM_SMMU_FIRMWARE_STATE_SOURCE "../../kernel/arch/aarch64/smmu/mmu500/firmware-state.c"
 #endif
 #include ARM_SMMU_FIRMWARE_STATE_SOURCE
-#include "../../kernel/utils/acpi_path.c"
+#include "../../kernel/firmware/paths.c"
 
 // The decoded IORT that the fake ArmSMMUDiscoverIort hands out.
 static ArmSMMUDiscovery_t g_table;

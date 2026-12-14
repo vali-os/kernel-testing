@@ -239,6 +239,31 @@ __Raise(unsigned int source)
     }
 }
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+enum __TestSyscall {
+    __SC_INTERRUPT_ALLOCATE            = Syscall_InterruptAllocate(0, 0),
+    __SC_INTERRUPT_BIND                = Syscall_InterruptBind(0, 0),
+    __SC_INTERRUPT_ENABLE              = Syscall_InterruptEnable(0),
+    __SC_INTERRUPT_DISABLE             = Syscall_InterruptDisable(0),
+    __SC_INTERRUPT_RELEASE             = Syscall_InterruptRelease(0),
+    __SC_INTERRUPT_GET_MESSAGE         = Syscall_InterruptGetMessage(0, 0, 0),
+    __SC_INTERRUPT_BUS_HANDLER_CREATE  = Syscall_InterruptBusHandlerCreate(0),
+    __SC_INTERRUPT_BUS_HANDLER_BIND    = Syscall_InterruptBusHandlerBind(0, 0),
+    __SC_INTERRUPT_BUS_HANDLER_RELEASE = Syscall_InterruptBusHandlerRelease(0),
+    __SC_INTERRUPT_BUS_ATTACH          = Syscall_InterruptBusAttach(0),
+    __SC_INTERRUPT_BUS_STATUS          = Syscall_InterruptBusStatus(0, 0, 0),
+    __SC_INTERRUPT_BUS_CLOSE           = Syscall_InterruptBusClose(0, 0, 0)
+};
+#undef syscall1
+#undef syscall2
+#undef syscall3
+
 SCTYPE
 syscall2(SCTYPE function, SCTYPE arg0, SCTYPE arg1)
 {
@@ -247,7 +272,7 @@ syscall2(SCTYPE function, SCTYPE arg0, SCTYPE arg1)
     InterruptBindRequest_t* bind = (void*)arg1;
     unsigned int i;
 
-    if (function == 27) {
+    if (function == __SC_INTERRUPT_BUS_HANDLER_BIND) {
         CHECK(arg0 >= 1 && arg0 <= 61 && g_model.Completions[arg0 - 1].Allocated);
         if (__Fail()) {
             return OS_EUNKNOWN;
@@ -255,7 +280,7 @@ syscall2(SCTYPE function, SCTYPE arg0, SCTYPE arg1)
         g_model.Completions[arg0 - 1].Resources = *(InterruptResourceTable_t*)arg1;
         return OS_EOK;
     }
-    if (function == 18) {
+    if (function == __SC_INTERRUPT_ALLOCATE) {
         if (__Fail()) {
             return OS_EOOM;
         }
@@ -271,7 +296,7 @@ syscall2(SCTYPE function, SCTYPE arg0, SCTYPE arg1)
         *result = (InterruptGroupResult_t){ .Handle = i + 1, .Count = request->Optimal, .Kind = InterruptSourceMessage };
         return OS_EOK;
     }
-    CHECK(function == 19 && arg0 >= 1 && arg0 <= 61 && !g_model.Groups[arg0 - 1].Enabled);
+    CHECK(function == __SC_INTERRUPT_BIND && arg0 >= 1 && arg0 <= 61 && !g_model.Groups[arg0 - 1].Enabled);
     CHECK(bind->Index < g_model.Groups[arg0 - 1].Count);
     g_model.Groups[arg0 - 1].Resources = bind->Resources;
     return __Fail() || g_model.FailBind ? OS_EUNKNOWN : OS_EOK;
@@ -283,7 +308,7 @@ syscall3(SCTYPE function, SCTYPE arg0, SCTYPE arg1, SCTYPE arg2)
     DeviceInterruptMessage_t* message = (void*)arg2;
     unsigned int index = (unsigned int)arg0 - 1;
 
-    if (function == 30 || function == 31) {
+    if (function == __SC_INTERRUPT_BUS_STATUS || function == __SC_INTERRUPT_BUS_CLOSE) {
         if (index >= 61 || !g_model.Groups[index].Allocated) {
             return OS_ENOENT;
         }
@@ -300,7 +325,7 @@ syscall3(SCTYPE function, SCTYPE arg0, SCTYPE arg1, SCTYPE arg2)
         if (__Fail()) {
             return OS_EUNKNOWN;
         }
-        if (function == 30) {
+        if (function == __SC_INTERRUPT_BUS_STATUS) {
             return g_model.Groups[index].Claimed && g_model.Groups[index].Enabled &&
                 !g_model.Groups[index].Closed ? OS_EOK : OS_EBUSY;
         }
@@ -314,7 +339,7 @@ syscall3(SCTYPE function, SCTYPE arg0, SCTYPE arg1, SCTYPE arg2)
         memset(g_model.Groups[index].Completions, 0, sizeof(g_model.Groups[index].Completions));
         return OS_EOK;
     }
-    CHECK(function == 24 && arg0 >= 1 && arg0 <= 61 && arg1 < g_model.Groups[arg0 - 1].Count);
+    CHECK(function == __SC_INTERRUPT_GET_MESSAGE && arg0 >= 1 && arg0 <= 61 && arg1 < g_model.Groups[arg0 - 1].Count);
     if (__Fail()) {
         return OS_EUNKNOWN;
     }
@@ -378,7 +403,7 @@ syscall1(SCTYPE function, SCTYPE handle)
     unsigned int j;
     unsigned int k;
 
-    if (function == 26) {
+    if (function == __SC_INTERRUPT_BUS_HANDLER_CREATE) {
         if (__Fail()) {
             return OS_EOOM;
         }
@@ -389,7 +414,7 @@ syscall1(SCTYPE function, SCTYPE handle)
         *(uuid_t*)handle = i + 1;
         return OS_EOK;
     }
-    if (function == 28) {
+    if (function == __SC_INTERRUPT_BUS_HANDLER_RELEASE) {
         CHECK(i < 61 && g_model.Completions[i].Allocated);
         for (j = 0; j < 61; j++) {
             for (k = 0; k < 8; k++) {
@@ -403,7 +428,7 @@ syscall1(SCTYPE function, SCTYPE handle)
         g_model.CompletionCount--;
         return OS_EOK;
     }
-    if (function == 29) {
+    if (function == __SC_INTERRUPT_BUS_ATTACH) {
         return __ModelProviderAttach((struct InterruptBusAttachRequest*)handle);
     }
     CHECK(i < 61 && g_model.Groups[i].Allocated);
@@ -411,11 +436,11 @@ syscall1(SCTYPE function, SCTYPE handle)
         return OS_EUNKNOWN;
     }
     switch (function) {
-        case 20:
+        case __SC_INTERRUPT_ENABLE:
             CHECK(g_model.Groups[i].Resources.Handler != NULL);
             g_model.Groups[i].Enabled = 1;
             break;
-        case 21:
+        case __SC_INTERRUPT_DISABLE:
             g_model.Groups[i].Enabled = 0;
             // A failed unmap happens after dispatch stops. Retain resources so
             // the DDK must retry the combined Disable before it can rebind.
@@ -424,7 +449,7 @@ syscall1(SCTYPE function, SCTYPE handle)
             }
             memset(&g_model.Groups[i].Resources, 0, sizeof(InterruptResourceTable_t));
             break;
-        case 23:
+        case __SC_INTERRUPT_RELEASE:
             CHECK(!g_model.Groups[i].Enabled && !g_model.Groups[i].Resources.Handler);
             CHECK(handle != g_bus.Runtime->Pci.Allocation || g_model.IoCount == 0);
             g_model.Groups[i].Allocated = 0;

@@ -257,9 +257,10 @@ static uint32_t          g_joins;
 static void            (*g_onConditionWait)(bool timed);
 // Counts condition waits with a time limit.
 static uint32_t          g_timedWaits;
-// When set, the next usched_deadline_after_us fails as if the UTC clock could
-// not be read. It is cleared by that call, so later calls succeed.
-static bool              g_failNextDeadline;
+// Counts usched_deadline_after_us calls. The worker keeps its wake time on
+// the monotonic clock and passes it to the condition wait as it is, so it
+// makes none.
+static uint32_t          g_deadlineCalls;
 
 // Device model.
 static BusDevice_t       g_device;
@@ -1086,14 +1087,10 @@ usched_deadline_after_us(
     _In_  uint64_t         microseconds,
     _Out_ struct timespec* until)
 {
-    // The fake UTC clock is the fake monotonic clock.
+    // The fake clock is the monotonic clock of the usched waits.
     uint64_t untilUs = g_nowUs + microseconds;
 
-    if (g_failNextDeadline) {
-        g_failNextDeadline = false;
-        errno = EIO;
-        return -1;
-    }
+    g_deadlineCalls++;
 
     until->tv_sec = (time_t)(untilUs / 1000000ULL);
     until->tv_nsec = (long)((untilUs % 1000000ULL) * 1000ULL);
@@ -1262,7 +1259,7 @@ __Reset(void)
     g_joins = 0;
     g_onConditionWait = NULL;
     g_timedWaits = 0;
-    g_failNextDeadline = false;
+    g_deadlineCalls = 0;
 
     memset(&g_device, 0, sizeof(g_device));
     g_device.Base.Id = DEVICE_ID;

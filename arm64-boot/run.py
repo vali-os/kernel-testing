@@ -242,7 +242,12 @@ run(link, '/entry:kentry', '/subsystem:native', '/nodefaultlib', '/base:0x480000
     '/out:' + str(a.build / 'kernel.mos'), a.build / 'entry.obj', a.build / 'entry-asm.obj')
 run(a.build / 'lzss/lzss', 'c', a.build / 'kernel.mos', diagnostics_esp / 'EFI/VALI/kernel.mos')
 # The texts that must appear, in this order.
-diagnostics_markers = ['page 1: firmware', 'check 1 of 7, memory map', 'checks 2 to 7 skipped',
+# QEMU's EDK2 maps the GIC distributor and redistributors but not the ITS, so
+# the page names the ITS and skips its registers. Their decoding is checked by
+# diagnostics_test.py.
+diagnostics_markers = ['page 1: firmware', 'ITS: 1 entries, first 0x8080000',
+                       'GICR_PIDR2 = ', 'GITS skipped: firmware does not map it at its own address',
+                       'check 1 of 7, memory map', 'checks 2 to 7 skipped',
                        'Nothing was read.', 'End of diagnostics.', 'ARM64 HANDOFF PASS']
 log = a.build / 'qemu-diagnostics.log'
 with log.open('wb') as output:

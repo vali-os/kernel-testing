@@ -1,6 +1,7 @@
 """Build the interrupt registration test on the sparse interrupt table and reject mutations of the
-table, the groups, the bus callbacks, the cleanup after a process ended and the message controllers
-(their identities and their LateWrites value)."""
+table, the groups, the bus callbacks, the cleanup after a process ended, the message controllers
+(their identities and their LateWrites value), the reclaim of retired entries and the capability
+checks of the interrupt system calls."""
 import argparse
 import os
 from pathlib import Path
@@ -64,6 +65,27 @@ MUTATIONS = (
      "    *detachedOut = 1;\n    __EndInterruptUpdate(entry);"),
     ("bus detach reports nothing changed after a controller error",
      "    *detachedOut = 1;\n    __EndInterruptUpdate(entry);", "    __EndInterruptUpdate(entry);"),
+    # A release outside interrupt context returns only after a reclaim ran.
+    # The reclaim never waits, and neither do the reservation and InterruptPut.
+    ("release reclaims once and returns when it backs off",
+     "    do {\n        while (atomic_load(&g_interruptReaders) != 0) {\n            ArchThreadYield();\n        }\n"
+     "        status = InterruptReclaimRetired();\n    } while (status == OS_EBUSY);",
+     "    while (atomic_load(&g_interruptReaders) != 0) {\n        ArchThreadYield();\n    }\n"
+     "    (void)InterruptReclaimRetired();"),
+    ("reclaim reports success when a handler is running",
+     "        return OS_EBUSY;\n    }\n\n    // A handler can start",
+     "        return OS_EOK;\n    }\n\n    // A handler can start"),
+    ("reclaim reports success when a handler started under the lock",
+     "        SpinlockReleaseIrq(&g_interruptTableLock);\n        return OS_EBUSY;",
+     "        SpinlockReleaseIrq(&g_interruptTableLock);\n        return OS_EOK;"),
+    ("reservation waits for running handlers",
+     "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"__ReserveInterrupt:",
+     "    while (atomic_load(&g_interruptReaders) != 0) {\n        ArchThreadYield();\n    }\n"
+     "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"__ReserveInterrupt:"),
+    ("InterruptPut waits for running handlers",
+     "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"InterruptPut:",
+     "    while (atomic_load(&g_interruptReaders) != 0) {\n        ArchThreadYield();\n    }\n"
+     "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"InterruptPut:"),
 )
 
 # Mutations of group.c: how a group handle is told apart from an interrupt ID,
@@ -218,6 +240,43 @@ IC_MUTATIONS = (
      "    return InterruptMessageLateWritesDropped;"),
 )
 
+# Mutations of priv.c: the capability each interrupt system call checks. Each
+# entry names the function, and the change is made inside that function only.
+# The resolve calls and the bus calls need interrupt-host and nothing more.
+PRIV_SOURCE = ROOT / "kernel/api/priv.c"
+HOST_CHECK = "    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);\n"
+CONTROL_CHECK = "    status = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);\n"
+MANAGEMENT_CHECK = (HOST_CHECK + "    if (status != OS_EOK) {\n        return status;\n    }\n"
+                    "    status = CapabilityVerify(CAPABILITY_DEVICEIO_MANAGEMENT);\n")
+HOST_CALLS = ("ScInterruptMessageControllerResolve", "ScInterruptLineSourceResolve",
+              "ScInterruptBusHandlerCreate", "ScInterruptBusHandlerBind", "ScInterruptBusHandlerRelease",
+              "ScInterruptBusAttach", "ScInterruptBusStatus", "ScInterruptBusClose")
+BUS_CALLS = HOST_CALLS[2:]
+# The calls on a driver's own group need interrupt-control.
+GROUP_CALLS = ("ScInterruptAllocate", "ScInterruptGetMessage", "ScInterruptBind", "ScInterruptEnable",
+               "ScInterruptDisable", "ScInterruptRelease")
+CONTROL_REMOVED = ("    oserr = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);\n"
+                   "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n")
+PRIV_MUTATIONS = tuple(
+    [(function + " checks interrupt-control", function, HOST_CHECK, CONTROL_CHECK) for function in HOST_CALLS]
+    + [(function + " also checks device management", function, HOST_CHECK, MANAGEMENT_CHECK)
+       for function in BUS_CALLS]
+    + [(function + " checks interrupt-host", function, "    oserr = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);\n",
+        "    oserr = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);\n")
+       for function in GROUP_CALLS]
+    + [(function + " checks no capability", function, CONTROL_REMOVED, "") for function in GROUP_CALLS]
+)
+
+
+def mutate_function(source, function, before, after):
+    """Replaces before with after once, inside the body of function only."""
+    start = source.index("\n" + function + "(\n")
+    end = source.index("\n}\n", start)
+    body = source[start:end]
+    assert body.count(before) == 1, function
+    return source[:start] + body.replace(before, after, 1) + source[end:]
+
+
 # The step that must be moved for "reserve after the table lock is taken".
 LOCKED_ANCHOR = "    SpinlockAcquireIrq(&g_interruptTableLock);\n    \n    // Retired handlers"
 LOCKED_RESERVE = ("    SpinlockAcquireIrq(&g_interruptTableLock);\n    status = __ReserveTableEntry(index, &slot);\n"
@@ -239,7 +298,7 @@ def flags(size):
 
 
 def build_and_run(output, name, size, source=None, capture=False, group_source=None, ic_source=None,
-                  chain_source=None):
+                  chain_source=None, priv_source=None):
     binary = output / name
     command = flags(size)
     if source is not None:
@@ -250,6 +309,8 @@ def build_and_run(output, name, size, source=None, capture=False, group_source=N
         command.append('-DIC_SOURCE="' + ic_source.as_posix() + '"')
     if chain_source is not None:
         command.append('-DCHAIN_SOURCE="' + chain_source.as_posix() + '"')
+    if priv_source is not None:
+        command.append('-DPRIV_SOURCE="' + priv_source.as_posix() + '"')
     subprocess.run(command + [str(ROOT / "testing/interrupt_registration_test.c"), "-o", str(binary)],
                    check=True)
     environment = dict(os.environ)
@@ -313,6 +374,15 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Bus callbacks: " + name + " mutation rejected")
+        original = PRIV_SOURCE.read_text()
+        for name, function, before, after in PRIV_MUTATIONS:
+            path = output / "priv_mutant.c"
+            path.write_text(mutate_function(original, function, before, after))
+            result = build_and_run(output, "interrupt-priv-mutant", MUTATION_SIZE, capture=True,
+                                   priv_source=path)
+            if result.returncode == 0:
+                raise RuntimeError("Mutation was not detected: " + name)
+            print("Capabilities: " + name + " mutation rejected")
 
 
 if __name__ == "__main__":

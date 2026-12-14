@@ -13,7 +13,7 @@ SOURCES = ("testing/smmu/discovery_test.c", "kernel/arch/aarch64/smmu/discovery.
            "kernel/arch/aarch64/acpi/iort.c", "kernel/arch/aarch64/acpi/tables.c",
            "kernel/arch/aarch64/acpi/iort-catalogue.c", "kernel/arch/aarch64/acpi/iort-dma.c",
            "kernel/arch/aarch64/acpi/iort-msi.c", "kernel/arch/aarch64/smmu/iort.c",
-           "kernel/arch/aarch64/smmu/iommu.c", "kernel/utils/acpi_path.c")
+           "kernel/arch/aarch64/smmu/iommu.c", "kernel/firmware/paths.c")
 
 
 def host_run(output, replacement=None, mutation=None):
@@ -147,14 +147,14 @@ def main():
             ("cycle detection", "kernel/arch/aarch64/acpi/iort.c",
              "if (remaining == before) {\n            return OS_EINVALPARAMS;", "if (remaining == before) {\n            return OS_EOK;"),
             # ACPI paths in one spelling (D28) and the DMA answer for a path (D11).
-            ("path padding left out", "kernel/utils/acpi_path.c",
+            ("path padding left out", "kernel/firmware/paths.c",
              "while (segment < __ACPI_NAME_LENGTH) {", "while (0) {"),
-            ("lowercase names accepted", "kernel/utils/acpi_path.c",
+            ("lowercase names accepted", "kernel/firmware/paths.c",
              "return (character >= 'A' && character <= 'Z') || character == '_';",
              "return (character >= 'A' && character <= 'Z') || character == '_' || (character >= 'a' && character <= 'z');"),
-            ("long name segments accepted", "kernel/utils/acpi_path.c",
+            ("long name segments accepted", "kernel/firmware/paths.c",
              "if (segment == __ACPI_NAME_LENGTH ||", "if (segment == 8 ||"),
-            ("padded path without room for its NUL", "kernel/utils/acpi_path.c",
+            ("padded path without room for its NUL", "kernel/firmware/paths.c",
              "if (out >= outputLength) {", "if (out > outputLength) {"),
             ("IORT path compared as written", "kernel/arch/aarch64/smmu/discovery.c",
              "status = AcpiPathNormalize(source->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",

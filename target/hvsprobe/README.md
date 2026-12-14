@@ -27,8 +27,10 @@ What it reads:
 
 It then compares each plane with the boot framebuffer's mode (size, pitch,
 bits per pixel), which the kernel tells every program. The kernel gives
-programs no address of the boot framebuffer, so the plane addresses are
-logged and not compared with it (see "What is missing").
+programs no address of the boot framebuffer, so the probe logs the plane
+addresses and does not compare them. The kernel writes the address at the
+start of its own log, and the reader compares the two (see "Comparing the
+plane address").
 
 ## How it is built and run
 
@@ -55,8 +57,9 @@ dtoverlay=vali-display-pi5
 ```
 
 Each board family has its own overlay. The Pi 5 board trees have no
-`pixelvalve2` and `pixelvalve4` labels, and the firmware refuses an overlay
-with a label the tree lacks.
+`pixelvalve2` and `pixelvalve4` labels. `fdtoverlay` refuses an overlay
+with a label the tree lacks, and the firmware is expected to do the same
+(not checked on a board).
 
 The IOMMU units are enabled in the Pi 5 board trees already. So a Pi 5
 image without `--display-overlay` reads the IOMMU units as the stock tree
@@ -87,7 +90,7 @@ python3 testing/sdtransfer_image.py --program hvsprobe --display-overlay \
 ```
 
 A Pi 4 image without `--display-overlay` gives the probe no node at all, so
-it is not needed. Next to each image, `<image>.logs/config.txt` holds the
+it is not needed. Next to `<name>.img`, `<name>.logs/config.txt` holds the
 `config.txt` the image boots with.
 
 Write the image to an SD card, or to the eMMC of a Compute Module, and boot
@@ -104,7 +107,7 @@ on 2026-12-13.
 | Step | What happens | Where |
 | --- | --- | --- |
 | Collect | A disabled node is skipped. The scaler, the pixel valves, the IOMMU units and the cache unit are not on the managed list, so each enabled one becomes a platform device. | `bus/platform/lifecycle/collect.c:54`, `:83`, `bus/platform/lifecycle/managed-nodes.c` |
-| Interrupts | The node's interrupts are only described. The Pi 5 scaler's lines sit behind `disp_intr`, a Broadcom L2 controller that stays disabled. The description still succeeds, as it only needs the `interrupt-controller` property. Nothing is programmed. | `firmware/bindings/platform.c:141` |
+| Interrupts | The node's interrupts are only described. The Pi 5 scaler's lines sit behind `disp_intr`, a Broadcom L2 controller that the board trees mark as disabled. deviced does not publish a node whose interrupt controller is disabled (log line `uses interrupt controller ..., which is disabled`). Until 2026-12-14 it published no platform device at all in that case, which is what the first CM5 run with the overlay showed. So the Pi 5 overlay enables `disp_intr` too. No driver binds to it and nothing is programmed. | `__ReadPlatformInterrupts` in `firmware/bindings/platform.c`, `FdtPhandleIsDisabled` in `firmware/tree/resources.c` |
 | Dependency plan | The plan is read from the tree. The scaler names firmware clocks (Pi 4: clock 4, Pi 5: clocks 4 and 16). The pixel valves and the IOMMU nodes name none. | `bus/platform/lifecycle/collect.c:159` |
 | Waiting | The scaler is published but not given to a driver until the firmware clock driver (rpi-firmware) has registered as the owner of those clocks. This only asks whether an owner exists. The serial log shows `Platform: hvs@... waits for clock clocks 4` and later `has every dependency owner, binding its driver`. | `bus/platform/lifecycle/bus.c:194`, `dependency/consumer/waiting.c` |
 | DMA | The Pi 5 scaler has `iommus`, so its DMA description is refused with OS_ENOTSUPPORTED (log line `node ... is translated by an IOMMU`). deviced then records the device without a DMA route and publishes it. The probe uses no DMA. | `firmware/bindings/dma.c:351`, `core/dma.c:457`, `:470` |
@@ -153,7 +156,7 @@ The layout of a plane entry comes from `vc4_plane_mode_set` and
 
 | Word | Generation 5 | Generation 6 |
 | --- | --- | --- |
-| 0 | control word 0: bit 31 end, 30 valid, 29:24 length, 21:20 layout, 15 unity (not scaled), 14:13 pixel order, 3:0 format | the same, but 22:20 layout and 4:0 format |
+| 0 | control word 0: bit 31 end, 30 valid, 29:24 length, 21:20 layout, 15 unity (not scaled), 14:13 pixel order, 4:0 format | the same, but 22:20 layout |
 | 1 | position 0: x in 13:0, y in 27:16 | position 0: x in 12:0, y in 28:16 |
 | 2 | control word 2 (alpha) | control word 2 (alpha) |
 | 3 | position 1 (size on screen), only when the unity bit is clear | the same |
@@ -163,8 +166,12 @@ The layout of a plane entry comes from `vc4_plane_mode_set` and
 | next | pointer context | bits 31:0 of the address |
 | next | pitch in 15:0 | pitch in 16:0 |
 
-The field positions are from `vc4_regs.h`, read twice. The probe decodes
-formats with one color plane (0 to 7, and 16). The bits per pixel of each
+The field positions are from `vc4_regs.h`, read twice. Both generations
+keep the format in bits 4:0 (`SCALER5_CTL0_PIXEL_FORMAT_MASK` and
+`SCALER6_CTL0_PIXEL_FORMAT_MASK`, both `VC4_MASK(4, 0)`). The 4-bit
+`SCALER_CTL0_PIXEL_FORMAT_MASK` (bits 3:0) is generation 4, the BCM2835
+to BCM2837, whose bit 4 is the unity bit. The probe decodes formats with
+one color plane (0 to 7, and 16). The bits per pixel of each
 come from the format's name in `enum hvs_pixel_format` (for example
 `RGBA8888` is 32) and were not checked against a datasheet
 **(not verified)**. Other formats are logged with their raw words only.
@@ -186,8 +193,8 @@ with `0x`.
 | `iommu4 debug info 0x...: version, va width, pa width, big page width, super page width, bypass 4M, bypass` | `MMMU_DEBUG_INFO`, a read-only description of the unit. |
 | `iommu4 counters: hits, misses, stalls` | The unit's counters. They only count when stats is on. |
 | `iommuc at 0x1000005b00: control 0x..., enable, flush, flushing, other bits` | Register 0 of the cache unit. |
-| `pixel valve at 0x...: control 0x... (enabled, clock N name, format), vcontrol 0x... (video, continuous, interlace), interrupts 0x..., status 0x...` | `PV_CONTROL` and `PV_V_CONTROL`. Linux treats a pixel valve as running when `enabled 1` and `video 1`. Clock 1 is the HDMI clock. |
-| `pixel valve at 0x...: horizontal active A front F sync S back B, vertical active ..., hact_act N` | The display timing: active pixels and lines, front porch, sync and back porch, in pixels and lines. |
+| `pixel valve at 0x...: control 0x... (enabled, clock select N, format), vcontrol 0x... (video, continuous, interlace), interrupts 0x..., status 0x...` | `PV_CONTROL` and `PV_V_CONTROL`. Linux treats a pixel valve as running when `enabled 1` and `video 1`. What a clock select value means differs from one pixel valve to the next. On the four HDMI pixel valves this check reads, Linux maps value 0 to the HDMI encoder (`vc4_crtc.c`). Images built before 2026-12-14 print `clock 0 dsi` there, a name that only fits the older BCM2835 pixel valves. |
+| `pixel valve at 0x...: horizontal active A front F sync S back B, vertical active ..., hact_act N` | The display timing: active pixels and lines, front porch, sync and back porch, as the registers hold them. A pixel valve can count two pixels for each clock, and the horizontal values are then half the mode's. The firmware did so on the CM5 (960 for a 1920 wide mode, read on 2026-12-14). |
 | `scaler hvs5 at 0x7e400000: control 0x... (enabled), id 0x..., list memory N words` | Pi 4 scaler: `DISPCTRL` (bit 31: the scaler runs), `DISPID`, size of the list memory. |
 | `scaler hvs6 c0` or `hvs6 d0 at 0x107c580000: version 0x..., control 0x... (enabled), list memory N words` | Pi 5 scaler: the stepping from `SCALER6_VERSION`, `SCALER6_CONTROL`, `SCALER6_CXM_SIZE`. |
 | `scaler channel N: control 0x... (enabled, WxH), status 0x... (mode M), list start S, active entry A` | Pi 4 channel: `DISPCTRLx` with the size, `DISPSTATx` with the mode (disabled, init, run, end of frame), `DISPLISTx` and `DISPLACTx`. |
@@ -203,11 +210,19 @@ with `0x`.
 | `channel N entry E matches the boot framebuffer mode (WxH, pitch P, B bits)` | The plane has the boot framebuffer's size, pitch and bits per pixel. |
 | `channel N entry E differs from the boot framebuffer mode in size/pitch/depth: ...` | The first field that differs, and both values. |
 | `no scaler answers at 0x... (first word 0x...), it is not read further` | Pi 5: the version is neither C0 (0x53) nor D0 (0x54). Pi 4: `DISPCTRL` and `DISPID` both read 0. Which value tells a present Pi 4 scaler from an empty address is **(not verified)**. |
-| `the kernel gives programs no boot framebuffer address, so the plane pointers are not compared with it` | Always written just before the closing line. |
+| `the probe gets no boot framebuffer address, compare the plane pointers with the kernel's Video.FrameBuffer line at the start of the log` | Always written just before the closing line. See "Comparing the plane address". |
 | `done, N nodes, U IOMMU units, C cache units, S scalers, V pixel valves, P planes, M planes match the boot framebuffer mode, F failures` | The closing line. A full Pi 5 run with the overlay: 7 nodes, 3 IOMMU units, 1 cache unit, 1 scaler, 2 pixel valves. Without the overlay: 4 nodes. A Pi 4 run: 3 nodes. |
 
 Failures are error lines that start with `hvsprobe: ` and name the step
 (reading the resources, mapping or unmapping a window, a window too small).
+
+The same abort as on QEMU (`ARM64 crash: ESR=0x92000010` followed by
+`hvsprobe.dll: Crashed in module hvsprobe.dll`) on a board means the block
+the probe was reading did not answer, for example because its clock is
+off. The probe process ends there. The nodes that arrive after it are not
+read, and no closing line comes. The lines before the abort show which
+node it was reading. The stock image (no overlay) reads only the IOMMU
+units, so it still records them in that case.
 
 ## What to send back
 
@@ -216,24 +231,65 @@ and the Pi 4 with the overlay), from the firmware's first line to some
 seconds after the closing line, and a note whether the screen showed the
 log the whole time. The lines that matter most:
 
+- the kernel's `Video.FrameBuffer` and `Video.Mode` lines,
 - every `hvsprobe:` line,
 - the `Platform: hvs@...` lines and any line with `translated by an IOMMU`,
 - any `Crashed in module` or `Received signal` line.
 
-The address the loader got for the boot framebuffer is not in the log
-today (see "What is missing"), so the plane pointer can't be compared with
-it from these logs alone.
+## Comparing the plane address
+
+The kernel writes what the loader told it about the boot framebuffer among
+the first lines of its log, in a build with `VALI_ENABLE_KERNEL_TRACE=ON`:
+
+```text
+Video.FrameBuffer 0x3f800000
+Video.Mode        1920x1080, 16 bits, pitch 3840
+```
+
+`Video.FrameBuffer` is the physical address the Pi loader got from the
+firmware, with bits 31:30 cleared. Compare it with the `pointer` value of
+each plane line:
+
+- On the Pi 4, compare it with the `bits 29:0` value of the plane line.
+- On the Pi 5, compare it with the whole pointer. An equal value means the
+  scaler reads that memory address as it is. A different value is the case
+  the IOMMU design asks about, so read it together with the `iommu4`
+  lines (enabled or not, and the bypass range).
+
+`Video.FrameBuffer 0x0` means the loader got no framebuffer, for example
+because no screen was connected at power-on. Then the scaler has no boot
+plane to compare, and the run should be repeated with a screen connected.
 
 ## QEMU
 
 QEMU's `raspi4b` machine models no scaler and no pixel valve. QEMU 11.1.4
 maps nothing at their addresses: its monitor answers "Cannot access memory"
 at 0xfe400000 and 0xfe20a000, and a bare-metal read of 0xfe400000 on
-`raspi4b` takes a data abort (checked on 2026-12-13). The probe has no way
-to learn that before the read, so on `raspi4b` with the overlay the probe
-crashes at its first register read (ESR 0x92000010, a synchronous external
-abort). `testing/hvsprobe_boot.py` shows this. The normal Pi 4 image boots
-unchanged (`testing/hvsprobe_boot.py --plain`).
+`raspi4b` takes a data abort (checked on 2026-12-13). The probe can't learn
+that before the read. So on QEMU the probe reads no register at all. It
+crashes at its first register read, and that is the expected end of the
+run:
+
+```text
+ARM64 crash: ESR=0x92000010 FAR=0x... PSTATE=... SP=...
+hvsprobe.dll: Crashed in module hvsprobe.dll, at offset 0x... with reason 8
+Received signal 8 (Invalid memory access (segmentation fault)). Terminating application
+```
+
+ESR 0x92000010 is a data abort from user space with the fault status of a
+synchronous external abort: the bus refused the read.
+
+`testing/hvsprobe_boot.py` checks this: the cores and services come up,
+deviced binds the scaler node and starts the probe, the probe logs its
+start line, then exactly this abort follows in `hvsprobe.dll`, and nothing
+else crashes. The run proves that the image boots, that the binding works
+and that a faulting probe is contained. It proves nothing about the
+registers. The runner fails when the abort is missing, because then QEMU
+models the block and the expectation needs a new look. The normal Pi 4
+image boots unchanged (`testing/hvsprobe_boot.py --plain`).
+
+The "no scaler answers" line is for a board whose scaler reads as silent.
+QEMU never reaches it.
 
 ## Host test
 
@@ -248,23 +304,32 @@ overlays to every bundled Pi 4 and Pi 5 board tree.
 
 ## What is missing
 
-- **The boot framebuffer address.** The kernel keeps it
+- **A compare of the plane address by the probe.** The kernel keeps the
+  boot framebuffer address
   (`BootTerminal_t.FrameBufferAddressPhysical`, `kernel/output/console.c`)
-  but gives programs only the mode (`BootVideoQuery`). Neither the kernel
-  nor the Pi loader logs it. So the line "plane pointer matches the boot
-  framebuffer" cannot be written today.
-- **A no-scaler check on QEMU.** See "QEMU" above.
+  but gives programs only the mode (`BootVideoQuery`). The kernel logs the
+  address (`__DumpVBoot` in `kernel/machine.c`), so the reader compares it
+  by hand. See "Comparing the plane address".
+- **Register reads on QEMU.** QEMU models none of these blocks, so only
+  a board run reads them. See "QEMU" above.
 
 ## Facts not verified
 
 - The bits per pixel of each scaler format (taken from the format names).
 - Whether the generation 6 channel width and lines fields hold the size or
-  the size minus one.
-- Which register value tells a present Pi 4 scaler from an empty address.
+  the size minus one on stepping C0. On D0 they hold the size minus one
+  (1919 and 1079 for 1920x1080, Compute Module 5, 2026-12-14).
+- Which register value tells a present Pi 4 scaler from an empty address
+  on every board. One Pi 4 read `DISPID` 0x64647276 (2026-12-14).
 - How wide the value below the enable bit of ADDR_CAP, BYPASS_END and
   ILLEGAL_ADR is. The probe takes bits 30:0.
-- That the firmware writes its display lists in the layout Linux writes.
-  The layout is the hardware's, so it should, but the probe logs the raw
-  words of every entry so the reader can check.
+- That the firmware writes every kind of plane in the layout Linux
+  writes. It does for the one plane each board shows at boot (Compute
+  Module 5 and Pi 4, 2026-12-14): the decoded size, pitch, format and
+  address all match the boot framebuffer. The probe logs the raw words of
+  every entry so the reader can check.
+- The meaning of the plane bits the probe does not decode: bits 19:18 of
+  the control word and the fifth word on the Compute Module 5, bits 12:11
+  of the control word and the third word on the Pi 4.
 - That reading the registers above has no effect on the hardware. Linux
   reads each of them in its own register dumps.

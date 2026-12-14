@@ -16,37 +16,48 @@ def main():
     source = source[source.index("typedef size_t(*SystemCallHandlerFn)"):]
     entries = re.findall(r"DefineSyscall\((\d+), (\w+)\)", source)
     macros = (ROOT / "librt/libc/include/internal/_syscalls.h").read_text()
-    # Keep these ABI expectations independent of the generated table. New calls
-    # may extend the table. This approved cleanup removed the old open slot.
-    calls = (
-        ("DmaAllocate", "ScDmaAllocate", 83, 3),
-        ("DmaMapShm", "ScDmaMapShm", 84, 4),
-        ("DmaGetSegments", "ScDmaGetSegments", 85, 4),
-        ("ShmRegionsRegister", "ScShmRegionsRegister", 90, 3),
-        ("ShmRegionSessionOpen", "ScShmRegionSessionOpen", 91, 4),
-        ("ShmRegionBeginCpu", "ScShmRegionBeginCpu", 92, 4),
-        ("ShmRegionEndCpu", "ScShmRegionEndCpu", 93, 3),
-        ("ShmAccessBegin", "ScShmAccessBegin", 87, 3),
-        ("ShmAccessEnd", "ScShmAccessEnd", 88, 3),
-        ("ResourceRelease", "ScResourceRelease", 89, 1),
-        ("ShmAccessCreate", "ScShmAccessCreate", 86, 4),
-        ("GrantTokenCreate", "ScGrantTokenCreate", 70, 3),
-        ("GrantTokenRevoke", "ScGrantTokenRevoke", 71, 1),
-        ("SHMAttachToken", "ScSHMAttachToken", 55, 2),
-        ("HandleCreate", "ScCreateHandle", 62, 3),
-        ("HandleProviderRegister", "ScHandleRegisterProvider", 67, 2),
-        ("HandleImport", "ScHandleImport", 63, 3),
-        ("HandleValidate", "ScHandleValidate", 68, 5),
-        ("HandleProviderGetEvents", "ScHandleProviderGetEvents", 69, 4),
-        ("DmaManagerCreate", "ScDmaManagerCreate", 94, 1),
-        ("DmaAttachmentRegister", "ScDmaAttachmentRegister", 95, 3),
-        ("DmaManagerReadEvents", "ScDmaManagerReadEvents", 96, 4),
-        ("DmaAttachmentRemove", "ScDmaAttachmentRemove", 97, 2),
-        ("DmaAttachmentBind", "ScDmaAttachmentBind", 98, 3),
-        ("DmaOpenBound", "ScDmaOpenBound", 99, 3),
-        ("DmaAttachmentPrepareStop", "ScDmaAttachmentPrepareStop", 100, 3),
-        ("DmaAttachmentCompleteStop", "ScDmaAttachmentCompleteStop", 101, 2),
-    )
+    # The numbers and argument counts come from syscalls.table, the source of
+    # the generated header and table. The test checks that both match it.
+    table = {}
+    for line in (ROOT / "syscalls.table").read_text().splitlines():
+        fields = line.split(None, 4)
+        if len(fields) == 5 and fields[0].isdigit():
+            arguments = fields[4].strip()
+            arity = 0 if arguments == "-" else len(arguments.split(","))
+            table[fields[1]] = (fields[2], int(fields[0]), arity)
+    calls = []
+    for wrapper, handler in (
+        ("DmaAllocate", "ScDmaAllocate"),
+        ("DmaMapShm", "ScDmaMapShm"),
+        ("DmaGetSegments", "ScDmaGetSegments"),
+        ("ShmRegionsRegister", "ScShmRegionsRegister"),
+        ("ShmRegionSessionOpen", "ScShmRegionSessionOpen"),
+        ("ShmRegionBeginCpu", "ScShmRegionBeginCpu"),
+        ("ShmRegionEndCpu", "ScShmRegionEndCpu"),
+        ("ShmAccessBegin", "ScShmAccessBegin"),
+        ("ShmAccessEnd", "ScShmAccessEnd"),
+        ("ResourceRelease", "ScResourceRelease"),
+        ("ShmAccessCreate", "ScShmAccessCreate"),
+        ("GrantTokenCreate", "ScGrantTokenCreate"),
+        ("GrantTokenRevoke", "ScGrantTokenRevoke"),
+        ("SHMAttachToken", "ScSHMAttachToken"),
+        ("HandleCreate", "ScCreateHandle"),
+        ("HandleProviderRegister", "ScHandleRegisterProvider"),
+        ("HandleImport", "ScHandleImport"),
+        ("HandleValidate", "ScHandleValidate"),
+        ("HandleProviderGetEvents", "ScHandleProviderGetEvents"),
+        ("DmaManagerCreate", "ScDmaManagerCreate"),
+        ("DmaAttachmentRegister", "ScDmaAttachmentRegister"),
+        ("DmaManagerReadEvents", "ScDmaManagerReadEvents"),
+        ("DmaAttachmentRemove", "ScDmaAttachmentRemove"),
+        ("DmaAttachmentBind", "ScDmaAttachmentBind"),
+        ("DmaOpenBound", "ScDmaOpenBound"),
+        ("DmaAttachmentPrepareStop", "ScDmaAttachmentPrepareStop"),
+        ("DmaAttachmentCompleteStop", "ScDmaAttachmentCompleteStop"),
+    ):
+        assert wrapper in table, f"Missing row: {wrapper}"
+        assert table[wrapper][0] == handler, wrapper
+        calls.append((wrapper, handler, table[wrapper][1], table[wrapper][2]))
     assert "#define Syscall_DmaOpen(" not in macros
     assert all(handler != "ScDmaOpen" for _, handler in entries)
     assert "ScDmaOpen(" not in (ROOT / "kernel/api/dma.c").read_text()

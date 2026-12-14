@@ -1,12 +1,12 @@
-// Runs FirmwareQuery and FirmwareLocate (kernel/firmware.c) with a fake
+// Runs FirmwareQuery and FirmwareLocate (kernel/firmware/firmware.c) with a fake
 // kernel table reader and no Device Tree. deviced starts its own ACPICA table
 // manager from the RSDP address in the answer, so the address must be the
 // one the kernel's table reader found. The FADT values come from the reader's
 // FADT copy, and a table lookup keeps the instance number as it is.
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
-#include <devicetree.h>
-#include <firmware.h>
+#include <firmware/dt/devicetree.h>
+#include <firmware/firmware.h>
 #include <log.h>
 #include <assert.h>
 #include <stdio.h>

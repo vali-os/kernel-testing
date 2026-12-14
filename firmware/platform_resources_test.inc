@@ -192,6 +192,28 @@ __CheckPlatformDecoder(
     __PlatformCell(cells + 12, 1);
     __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
 
+    // A disabled interrupt controller, or one below a disabled node, makes
+    // only this node unsupported, so the bus leaves the node out. A
+    // controller phandle that no node has (999) stays an error in the tree.
+    *node = nodes[depth];
+    node->InterruptParent = 107;
+    node->Interrupts = cells;
+    node->InterruptsLength = 4;
+    __PlatformCell(cells, 2);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+    node->InterruptParent = 108;
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+    node->InterruptParent = 999;
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOENT);
+    *node = nodes[depth];
+    node->InterruptsExtended = cells;
+    node->InterruptsExtendedLength = 8;
+    __PlatformCell(cells, 107);
+    __PlatformCell(cells + 4, 2);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+    __PlatformCell(cells, 108);
+    __ExpectPlatformDecodeFailure(tree, path, depth, OS_ENOTSUPPORTED);
+
     // A node with #interrupt-cells that is not an interrupt-controller is rejected,
     // even when its compatible string matches a known L2 controller.
     *node = nodes[depth];

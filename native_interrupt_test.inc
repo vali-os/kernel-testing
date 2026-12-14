@@ -286,9 +286,9 @@ static void __TestNativeInterrupts(void)
     request.Line.Line = 65;
     // The new resolver keeps the same copied-input, privilege and read-only
     // output guarantees as message resolution. Version 1 keeps Kind zero.
-    g_denyInterruptControl = 1;
+    g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EPERMISSIONS);
-    g_denyInterruptControl = 0;
+    g_callerCapabilities = CAPABILITY_ALL;
     g_failCopy = 1;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
     g_failCopy = 0;

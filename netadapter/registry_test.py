@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory(prefix="net-registry-test-") as directory:
     # mutexes; lifecycle allocation/destruction uses the production session core.
     (out / "ddk").mkdir()
     (out / "ddk/utils.h").write_text('#define WARNING(...) ((void)0)\n#define ERROR(...) ((void)0)\n'
+                                     '#define WARNING_ONCE(id, ...) ((void)0)\n'
                                      '#define TRACE(...) ((void)0)\n')
     (out / "io.h").write_text('int write(int, const void*, unsigned int);\nint read(int, void*, unsigned int);\nint close(int);\n')
     (out / "event.h").write_text('#define EVT_RESET_EVENT 0\nint eventd(int, int);\n')

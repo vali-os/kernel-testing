@@ -295,6 +295,48 @@ static SMMUv3ModelRoute_t* __Route(uint32_t sid)
     return cached;
 }
 
+// Checks the stage 2 fields of a stream table entry as the architecture does
+// (IHI 0070 STE.S2*, Arm DDI 0487 R_SRKBC for the start level), and returns
+// false for an entry the unit treats as ILLEGAL. Written from the
+// specification, not from the driver:
+// - the 4 KiB granule (S2TG 0) is the only one modelled, SL0 3 is reserved,
+// - a level 0 start needs an output size (IDR5.OAS) of 44 bits or more,
+// - S2T0SZ must not give more input bits than the output size (the model has
+//   no stage 1, so its input size is the output size),
+// - the root at the start level indexes 1 to 9 bits, plus up to 4 more bits
+//   (16 joined tables) at level 1 and below, never at level 0,
+// - S2TTB must lie inside the effective S2PS (S2PS above OAS acts as OAS) and
+//   be aligned to the size of the root,
+// - S2HD and S2HA need hardware table updates, which the model lacks.
+// On success, *startLevelOut and *rootBitsOut describe the walk.
+static bool __Stage2EntryLegal(const uint64_t* words, uint32_t* startLevelOut, uint32_t* rootBitsOut)
+{
+    static const uint32_t sizes[] = { 32, 36, 40, 42, 44, 48, 52 };
+    uint32_t control = (uint32_t)(words[2] >> 32) & 0x7FFFFU;
+    uint32_t oas = g_smmuv3Model.Registers[0x14 / 4] & 7U;
+    uint32_t ps = (control >> 16) & 7U;
+    uint32_t inputBits = 64U - (control & 63U);
+    uint32_t sl0 = (control >> 6) & 3U;
+    uint64_t root = words[3] & 0x000FFFFFFFFFFFF0ULL;
+    uint32_t levelBits;
+    int32_t rootBits;
+
+    assert(oas < 7U);
+    if (((control >> 14) & 3U) != 0 || sl0 == 3U) return false;
+    if ((words[2] & ((1ULL << 55) | (1ULL << 56))) != 0) return false;
+    *startLevelOut = 2U - sl0;
+    if (*startLevelOut == 0 && sizes[oas] < 44U) return false;
+    if (inputBits > sizes[oas]) return false;
+    levelBits = 12U + 9U * (3U - *startLevelOut);
+    rootBits = (int32_t)inputBits - (int32_t)levelBits;
+    if (rootBits < 1 || rootBits > (*startLevelOut == 0 ? 9 : 13)) return false;
+    if (ps > oas) ps = oas;
+    if ((root >> sizes[ps]) != 0) return false;
+    if ((root & ((8ULL << rootBits) - 1)) != 0) return false;
+    *rootBitsOut = (uint32_t)rootBits;
+    return true;
+}
+
 oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* physicalOut)
 {
     SMMUv3ModelRoute_t* route;
@@ -302,9 +344,11 @@ oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* 
     uint64_t* table;
     uint64_t descriptor;
     uint64_t root;
+    uint64_t mask;
     uint32_t control;
     uint32_t vmid;
     uint32_t level;
+    uint32_t rootBits;
     unsigned int index;
 
     // A SID at or above 1 << LOG2SIZE ends in C_BAD_STREAMID on hardware.
@@ -316,6 +360,12 @@ oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* 
     assert(vmid != 0 && (route->Words[2] & (1ULL << 51)) != 0);
     assert((route->Words[2] & ((1ULL << 52) | (1ULL << 57))) == 0);
     control = (uint32_t)(route->Words[2] >> 32) & 0x7FFFFU;
+    // An illegal entry stops every transaction of the stream with C_BAD_STE.
+    if (!__Stage2EntryLegal(route->Words, &level, &rootBits)) {
+        g_smmuv3Model.BadEntries++;
+        SMMUv3ModelEvent(sid, 0x04, 0);
+        return OS_EDEVFAULT;
+    }
     if ((address >> (64 - (control & 63))) != 0) return OS_EDEVFAULT;
     for (index = 0; index < SMMUV3_MODEL_CACHE_ENTRIES; index++) {
         if (g_smmuv3Model.Translations[index].Present && g_smmuv3Model.Translations[index].VMID == vmid &&
@@ -327,11 +377,14 @@ oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* 
     }
     assert(cached != NULL);
     if (!cached->Present) {
-        level = 2 - ((control >> 6) & 3);
-        root = route->Words[3];
+        // The table at the start level has 2^rootBits entries. Above 9 bits
+        // it is a root of joined pages, read as one table.
+        root = route->Words[3] & 0x000FFFFFFFFFFFF0ULL;
+        mask = (1ULL << rootBits) - 1;
         for (;;) {
-            table = SMMUTestPhysical(root, 4096);
-            descriptor = table[(address >> (39 - level * 9)) & 511];
+            table = SMMUTestPhysical(root, (size_t)(mask + 1) * 8);
+            descriptor = table[(address >> (39 - level * 9)) & mask];
+            mask = 511;
             if ((descriptor & 3) != 3) return OS_EDEVFAULT;
             if (level == 3) break;
             root = descriptor & 0x0000FFFFFFFFF000ULL;

@@ -14,9 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Checked host boundaries for the mixed SMMUv3/MMU-500 DMA fixture.
+ * Checked host boundaries for the mixed DMA fixture of the SMMUv3, MMU-500
+ * and VT-d backends.
  */
 
+#include <arch/x86/cpu.h>
+#include <arch/x86/device.h>
 #include <component/timer.h>
 
 #define __MIXED_POOL_BASE 0x80000000ULL
@@ -26,9 +29,13 @@
 #define __MIXED_V3_BASE 0x100000ULL
 #define __MIXED_500_BASE 0x400000ULL
 
+// The fixture runs one unit of each backend. Each domain names its backend by
+// this value, which is also the unit's index in g_mixedUnits and in the boot
+// unit list of the fault worker cases.
 enum __MixedBackend {
     __MixedV3,
     __Mixed500,
+    __MixedVTD,
     __MixedBackendCount
 };
 
@@ -59,6 +66,7 @@ static uint64_t        g_mixedTime;
 static DMAIOMMUUnit_t* g_mixedUnits[__MixedBackendCount];
 static SMMUv3Unit_t*   g_mixedV3;
 static SMMU500Unit_t*  g_mixed500;
+static VTDUnit_t*      g_mixedVTD;
 static MemorySpace_t  g_mixedSpace = { .GroupGlobalHandleID = UUID_INVALID };
 
 static __MixedMemory_t*
@@ -100,6 +108,77 @@ SMMUTestAssertUnitLocked(
         unit = g_mixedUnits[__Mixed500];
     }
     assert(unit != NULL && unit->Lock.held);
+}
+
+// True while the unit mutex of any fixture unit is held.
+static bool
+__MixedAnyUnitLocked(void)
+{
+    for (unsigned int backend = 0; backend < __MixedBackendCount; backend++) {
+        if (g_mixedUnits[backend] != NULL && g_mixedUnits[backend]->Lock.held) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The VT-d unit reads its queue, its status words and its tables through the
+// same pool as the SMMU units. Its walks are coherent in this fixture (see
+// __MixedStart), so the unit's view of table memory is the CPU's view.
+void*
+VTDTestPhysical(
+    _In_ uint64_t physicalAddress,
+    _In_ size_t   length)
+{
+    return SMMUTestPhysical(physicalAddress, length);
+}
+
+const void*
+VTDTestTableView(
+    _In_ uint64_t physicalAddress,
+    _In_ size_t   length)
+{
+    return SMMUTestPhysical(physicalAddress, length);
+}
+
+void
+VTDTestAssertUnitLocked(
+    _In_ uintptr_t registers)
+{
+    assert(registers == (uintptr_t)&g_vtdModel);
+    assert(g_mixedUnits[__MixedVTD] != NULL && g_mixedUnits[__MixedVTD]->Lock.held);
+}
+
+uintptr_t
+X86MapDevice(
+    _In_ uint64_t physical,
+    _In_ uint64_t length)
+{
+    assert(physical == VTD_MODEL_REGISTER_BASE && length == VTD_MODEL_REGISTER_LENGTH);
+    return (uintptr_t)&g_vtdModel;
+}
+
+// A unit with coherent walks never flushes, and never asks for the clflush
+// feature.
+void
+X86CacheFlushRange(
+    _In_ const void* address,
+    _In_ size_t      length)
+{
+    (void)address;
+    (void)length;
+    assert(!"the VT-d unit of the mixed fixture has coherent walks");
+}
+
+oserr_t
+CpuHasFeatures(
+    unsigned int ecx,
+    unsigned int edx)
+{
+    (void)ecx;
+    (void)edx;
+    assert(!"the VT-d unit of the mixed fixture has coherent walks");
+    return OS_ENOTSUPPORTED;
 }
 
 uintptr_t
@@ -151,8 +230,7 @@ __wrap_MemorySpaceMap(
     assert(((options->Flags & MAPPING_NOCACHE) != 0) == !g_pool.Cached);
     if (options->PlacementFlags & MAPPING_PHYSICAL_CONTIGUOUS) {
         assert(options->PlacementFlags == (MAPPING_PHYSICAL_CONTIGUOUS | MAPPING_VIRTUAL_GLOBAL));
-        assert((g_mixedUnits[0] != NULL && g_mixedUnits[0]->Lock.held) ||
-               (g_mixedUnits[1] != NULL && g_mixedUnits[1]->Lock.held));
+        assert(__MixedAnyUnitLocked());
         physical = options->PhysicalStart;
     } else if (options->PlacementFlags == (MAPPING_PHYSICAL_FIXED | MAPPING_VIRTUAL_GLOBAL)) {
         // A kernel view made by SHM device code. Translated bounce storage
@@ -274,6 +352,18 @@ __wrap_SystemMemoryReleaseAllocation(
         assert(g_smmu500Model.HeldWalks == 0 && !g_smmu500Model.PendingSync);
         assert(g_smmu500Model.PostedCount == 0);
     }
+    // The VT-d unit must neither translate nor read its queue when its pool
+    // goes. Translation and queue status are bits 31 and 26 of GSTS.
+    if (g_mixedVTD != NULL && allocation == &g_mixedVTD->Base.Memory.Allocation) {
+        assert((g_vtdModel.Registers[0x1C / 4] & 0x84000000U) == 0 && !g_vtdModel.Queue.HoldEntries);
+    }
+    for (index = 0; index < VTD_MODEL_CACHE_ENTRIES; index++) {
+        const VTDModelTranslation_t* translation = &g_vtdModel.Caches.Translations[index];
+
+        if (translation->Valid && translation->Present) {
+            assert(!__MixedRangeContains(memory, translation->Physical));
+        }
+    }
     if (g_smmuv3Model.Registers[SMMUV3_CR0ACK / 4] &
         (SMMUV3_CR0_ENABLE | SMMUV3_CR0_EVENTS | SMMUV3_CR0_COMMANDS)) {
         // CMDQ_BASE.ADDR is bits [51:5]. The low bits encode queue size.
@@ -326,7 +416,12 @@ __MixedStart(void)
     ArmSMMUDescription_t description;
     size_t storageLength = MemoryStackCalculateSize(__MIXED_POOL_SIZE / __MIXED_PAGE_SIZE);
 
-    assert(g_mixedPool == NULL && g_mixedV3 == NULL && g_mixed500 == NULL);
+    VTDDescription_t vtdDescription = {
+        .RegisterBase = VTD_MODEL_REGISTER_BASE, .RegisterLength = VTD_MODEL_REGISTER_LENGTH,
+        .Segment = 0, .HostAddressWidth = 48
+    };
+
+    assert(g_mixedPool == NULL && g_mixedV3 == NULL && g_mixed500 == NULL && g_mixedVTD == NULL);
     g_mixedPool = aligned_alloc(__MIXED_PAGE_SIZE, __MIXED_POOL_SIZE);
     g_mixedStack = calloc(1, storageLength);
     assert(g_mixedPool != NULL && g_mixedStack != NULL);
@@ -348,6 +443,13 @@ __MixedStart(void)
     assert(SMMU500UnitCreate(&description, &g_mixed500) == OS_EOK);
     g_mixedUnits[__Mixed500] = SMMU500UnitGetBackend(g_mixed500);
     assert(SMMU500UnitStart(g_mixed500) == OS_EOK);
+    // QEMU's register values, with the coherency bit of the extended
+    // capability register set, as the MMU-500 above reads cached tables.
+    VTDModelReset();
+    VTDModelSet64(0x10, VTDModelGet64(0x10) | 1U);
+    assert(VTDUnitCreate(&vtdDescription, &g_mixedVTD) == OS_EOK);
+    g_mixedUnits[__MixedVTD] = VTDUnitGetBackend(g_mixedVTD);
+    assert(VTDUnitStart(g_mixedVTD) == OS_EOK);
 }
 
 static void
@@ -359,6 +461,8 @@ __MixedFinish(void)
     g_mixedUnits[__MixedV3] = NULL;
     assert(SMMU500UnitDestroy(&g_mixed500) == OS_EOK && g_mixed500 == NULL);
     g_mixedUnits[__Mixed500] = NULL;
+    assert(VTDUnitDestroy(&g_mixedVTD) == OS_EOK && g_mixedVTD == NULL);
+    g_mixedUnits[__MixedVTD] = NULL;
     for (index = 0; index < __MIXED_MAPPINGS; index++) assert(g_mixedMemory[index].Length == 0);
     assert(__PoolAllFree());
     free(g_mixedStack);

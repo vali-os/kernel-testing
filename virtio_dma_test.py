@@ -16,7 +16,9 @@ with tempfile.TemporaryDirectory(prefix='virtio-dma-') as directory:
         subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
                         "--service", str(ROOT / "protocols" / (service + ".gr")),
                         "--out", directory, "--lang-c", "--client", "--server"], check=True)
-    command = [os.environ.get('CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-DVALI', '-DTESTING',
+    # The host C library defines TIME_MONOTONIC only for C23. Use Vali's value.
+    command = [os.environ.get('CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-DTIME_MONOTONIC=3',
+               '-DVALI', '-DTESTING',
                '-DSERVICEAPI=static inline', '-DSERVICEABI=', '-fms-extensions', '-Wall', '-Wextra', '-Werror',
                '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare',
                '-ffunction-sections', '-fdata-sections']

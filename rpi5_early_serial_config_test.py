@@ -35,6 +35,8 @@ ADDRESS_DEFINE = re.compile(r'-D__OSCONFIG_RPI5_EARLY_SERIAL_ADDRESS=(\S+)')
 DEFAULT_ADDRESS = '0x1c00030000'
 # The [pi5] line that enables RP1 UART0 for the PL011 driver.
 UART0_OVERLAY = 'dtoverlay=uart0-pi5'
+# The [pi5] line that enables the V3D GPU node for the graphics driver.
+V3D_OVERLAY = 'dtoverlay=vali-v3d'
 REFUSAL = 'VALI_RPI5_EARLY_SERIAL requires VALI_ARCH=aarch64, VALI_PLATFORM=rpi and VALI_PLATFORM_VARIANT=5'
 ADDRESS_REFUSAL = 'VALI_RPI5_EARLY_SERIAL_ADDRESS must'
 
@@ -97,6 +99,14 @@ def check_staged(work, name, early_serial):
     if completed.returncode != 0:
         raise AssertionError(f'{name}: configure failed:\n{completed.stdout}{completed.stderr}')
 
+    # The rpi-firmware component installs the Vali overlays, which the
+    # build compiles from source (boot/rpi/firmware/CMakeLists.txt). They
+    # must exist before the install step, so build that one target first.
+    completed = subprocess.run(['cmake', '--build', str(build), '--target', 'rpi-firmware-overlays'],
+                               capture_output=True, text=True, timeout=600)
+    if completed.returncode != 0:
+        raise AssertionError(f'{name}: building the overlays failed:\n{completed.stdout}{completed.stderr}')
+
     completed = subprocess.run(['cmake', '--install', str(build), '--component', 'rpi-firmware'],
                                capture_output=True, text=True, timeout=600)
     if completed.returncode != 0:
@@ -111,9 +121,9 @@ def check_staged(work, name, early_serial):
     # console can reach RP1 UART0.
     expected = 'enable_rp1_uart=1' if early_serial else 'enable_rp1_uart=0'
     reset = 'pciex4_reset=0' if early_serial else 'pciex4_reset=1'
-    if pi5_section(config) != [expected, reset, UART0_OVERLAY]:
-        raise AssertionError(f'{name}: [pi5] section is {pi5_section(config)}, '
-                             f'expected [{expected!r}, {reset!r}, {UART0_OVERLAY!r}]')
+    wanted = [expected, reset, UART0_OVERLAY, V3D_OVERLAY]
+    if pi5_section(config) != wanted:
+        raise AssertionError(f'{name}: [pi5] section is {pi5_section(config)}, expected {wanted}')
     if '@' in config:
         raise AssertionError(f'{name}: config.txt still holds a template placeholder')
     if (staged / 'config.txt.in').exists():

@@ -19,9 +19,9 @@ MAX32 = (1 << 32) - 1
 SOURCES = ("testing/smmu/devicetree_test.c", "kernel/arch/aarch64/smmu/discovery.c",
            "kernel/arch/aarch64/smmu/devicetree.c", "kernel/arch/aarch64/smmu/devicetree-unit.c",
            "kernel/arch/aarch64/smmu/devicetree-route.c", "kernel/arch/aarch64/devicetree/gic-interrupt.c",
-           "kernel/devicetree/tree.c",
-           "kernel/devicetree/resources.c", "librt/libfdt/parser.c", "librt/libfdt/dma.c",
-           "kernel/utils/acpi_path.c")
+           "kernel/firmware/devicetree/tree.c",
+           "kernel/firmware/devicetree/resources.c", "librt/libfdt/parser.c", "librt/libfdt/dma.c",
+           "kernel/firmware/paths.c")
 
 
 def cells(*values):

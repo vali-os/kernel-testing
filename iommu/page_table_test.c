@@ -16,8 +16,9 @@
  *
  * IOMMU Page Table Builder Tests
  * Checks the shared page table builder against the real table memory pool
- * with two formats: the Arm stage 2 format (3 and 4 levels) and a format made
- * for this test (3, 5 and 6 levels) whose entry bits differ from Arm's. A fake
+ * with two formats: the Arm stage 2 format (3 and 4 levels, and 3 levels with
+ * a root of 2 or 8 joined pages) and a format made for this test (3, 5 and
+ * 6 levels, and roots of 4 and 16 pages) whose entry bits differ from Arm's. A fake
  * unit counts barriers and failures, and a Flush hook copies flushed bytes
  * into a shadow of the pool, which stands for what a non-coherent IOMMU sees.
  */
@@ -233,20 +234,35 @@ __TestGetAddress(uint64_t entry)
     return entry & __TEST_ADDRESS;
 }
 
-static const DMAIOMMUPageTableFormat_t g_test3 = { 3, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress };
-static const DMAIOMMUPageTableFormat_t g_test5 = { 5, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress };
-static const DMAIOMMUPageTableFormat_t g_test6 = { 6, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress };
+static const DMAIOMMUPageTableFormat_t g_test3 = { 3, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 0 };
+static const DMAIOMMUPageTableFormat_t g_test5 = { 5, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 0 };
+static const DMAIOMMUPageTableFormat_t g_test6 = { 6, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 0 };
 
-// Compares one table page in memory with the shadow (what the IOMMU sees).
+// Test formats with a joined root: 3 levels with the largest root of 16 pages
+// (43 bits), and 5 levels with a root of 4 pages (59 bits).
+static const DMAIOMMUPageTableFormat_t g_test3Root16 = {
+    3, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 4 };
+static const DMAIOMMUPageTableFormat_t g_test5Root4 = {
+    5, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 2 };
+
+// The size of the root of the current format: 4 KiB per joined page.
+static size_t
+__RootBytes(void)
+{
+    return (size_t)__PAGE << g_format->RootPageShift;
+}
+
+// Compares one table block in memory with the shadow (what the IOMMU sees).
+// The root is __RootBytes() long and every other table is one page.
 static void
-__CheckPageFlushed(const DMAIOMMUMemoryBlock_t* block)
+__CheckBlockFlushed(const DMAIOMMUMemoryBlock_t* block, size_t length)
 {
     uint64_t offset = block->PhysicalAddress - g_memory.Allocation.PhysicalBase;
 
-    assert(block->Length == __PAGE && block->PhysicalAddress >= g_memory.Allocation.PhysicalBase);
-    assert(offset <= g_memory.Allocation.Length - __PAGE);
+    assert(block->Length == length && block->PhysicalAddress >= g_memory.Allocation.PhysicalBase);
+    assert(offset <= g_memory.Allocation.Length - length);
     assert(block->VirtualAddress == (void*)(g_memory.Mapping + offset));
-    assert(memcmp(block->VirtualAddress, g_shadow + offset, __PAGE) == 0);
+    assert(memcmp(block->VirtualAddress, g_shadow + offset, length) == 0);
 }
 
 // The flush contract: at every barrier and when a call returns, every byte of
@@ -259,9 +275,9 @@ __CheckFlushed(void)
     if (!g_useFlush || g_table.Root.VirtualAddress == NULL) {
         return;
     }
-    __CheckPageFlushed(&g_table.Root);
+    __CheckBlockFlushed(&g_table.Root, __RootBytes());
     for (element = g_table.Pages.head; element != NULL; element = element->next) {
-        __CheckPageFlushed(&((struct __PageRecord*)element->value)->Block);
+        __CheckBlockFlushed(&((struct __PageRecord*)element->value)->Block, __PAGE);
     }
 }
 
@@ -279,8 +295,8 @@ __Fail(void* context, oserr_t status)
     g_lastFailure = status;
 }
 
-// Copies the flushed bytes into the shadow. The builder flushes whole pages
-// and single entries, always inside the pool.
+// Copies the flushed bytes into the shadow. The builder flushes whole pages,
+// the whole root in one call, and single entries, always inside the pool.
 static void
 __Flush(void* context, const void* entries, size_t length)
 {
@@ -290,7 +306,7 @@ __Flush(void* context, const void* entries, size_t length)
     assert(context == &g_unit && g_useFlush);
     assert(start >= base && length <= g_memory.Allocation.Length);
     assert(start - base <= g_memory.Allocation.Length - length);
-    if (length == __PAGE) {
+    if (length == __PAGE || length == __RootBytes()) {
         assert(start % __PAGE == 0);
         g_pageFlushes++;
     } else {
@@ -435,16 +451,28 @@ __End(void)
     g_shadow = NULL;
 }
 
-// The highest device address the current format translates.
+// The highest device address the current format translates. A joined root
+// adds one address bit per doubling of the root (40 bits for a 3-level walk
+// with a root of 2 pages). The runs with a joined root stay below 64 bits.
 static uint64_t
 __FormatLimit(void)
 {
+    uint64_t limit;
+
     switch (g_format->Levels) {
-        case 3: return __LIMIT_39;
-        case 4: return __LIMIT_48;
-        case 5: return __LIMIT_57;
+        case 3: limit = __LIMIT_39; break;
+        case 4: limit = __LIMIT_48; break;
+        case 5: limit = __LIMIT_57; break;
         default: return __LIMIT_64;
     }
+    return (limit << g_format->RootPageShift) | ((1ULL << g_format->RootPageShift) - 1);
+}
+
+// The number of root entries of the current format: 512 per joined page.
+static unsigned int
+__RootEntries(void)
+{
+    return 512U << g_format->RootPageShift;
 }
 
 static DMAIOMMUMappingConfig_t
@@ -528,7 +556,8 @@ __ReadLeaf(uint64_t deviceAddress)
     unsigned int        depth;
 
     for (depth = 0; depth + 1 < g_format->Levels; depth++) {
-        table = __NextTable(table[(deviceAddress >> shifts[depth]) & 511], depth);
+        table = __NextTable(table[(deviceAddress >> shifts[depth]) & (depth == 0 ? __RootEntries() - 1 : 511)],
+                            depth);
     }
     return table[(deviceAddress >> 12) & 511];
 }
@@ -670,7 +699,7 @@ __TestGeometry(const unsigned int* indices, uint64_t address)
 
     table = g_table.Root.VirtualAddress;
     for (depth = 0; depth < levels; depth++) {
-        for (index = 0, used = 0; index < 512; index++) {
+        for (index = 0, used = 0; index < (depth == 0 ? __RootEntries() : 512); index++) {
             if (table[index] != 0) {
                 assert(index == indices[depth]);
                 used++;
@@ -1130,8 +1159,11 @@ __CheckAddressLimit(const DMAIOMMUPageTableFormat_t* format, uint64_t addressLim
 static void
 __TestAddressLimitFitsLevels(void)
 {
-    const DMAIOMMUPageTableFormat_t* arm4 = ArmSMMUStage2FormatGet(48);
+    const DMAIOMMUPageTableFormat_t* arm4 = ArmSMMUStage2FormatGet(48, 48);
+    const DMAIOMMUPageTableFormat_t* arm40 = ArmSMMUStage2FormatGet(40, 40);
+    const DMAIOMMUPageTableFormat_t* arm42 = ArmSMMUStage2FormatGet(42, 42);
     DMAIOMMUPageTableFormat_t        format4 = g_test3;
+    DMAIOMMUPageTableFormat_t        root32 = g_test3;
 
     format4.Levels = 4;
     __Begin(__LIMIT_39, __LIMIT_48);
@@ -1145,6 +1177,22 @@ __TestAddressLimitFitsLevels(void)
     __CheckAddressLimit(&g_test5, __LIMIT_57, true);
     __CheckAddressLimit(&g_test5, __LIMIT_57 + 1, false);
     __CheckAddressLimit(&g_test6, __LIMIT_64, true);
+
+    // A joined root adds RootPageShift bits: 12 + 9 * 3 + 1 = 40 bits for
+    // a root of 2 pages, 42 bits for 8 pages and 43 bits for 16 pages. With
+    // 5 levels and a root of 4 pages the walk covers 59 bits.
+    __CheckAddressLimit(arm40, 0xFFFFFFFFFFULL, true);
+    __CheckAddressLimit(arm40, 0xFFFFFFFFFFULL + 1, false);
+    __CheckAddressLimit(arm42, 0x3FFFFFFFFFFULL, true);
+    __CheckAddressLimit(arm42, 0x3FFFFFFFFFFULL + 1, false);
+    __CheckAddressLimit(&g_test3Root16, 0x7FFFFFFFFFFULL, true);
+    __CheckAddressLimit(&g_test3Root16, 0x7FFFFFFFFFFULL + 1, false);
+    __CheckAddressLimit(&g_test5Root4, 0x7FFFFFFFFFFFFFFULL, true);
+    __CheckAddressLimit(&g_test5Root4, 0x7FFFFFFFFFFFFFFULL + 1, false);
+
+    // A root of 32 pages is more than any hardware joins, whatever the limit.
+    root32.RootPageShift = 5;
+    __CheckAddressLimit(&root32, __LIMIT_30, false);
     __End();
 }
 
@@ -1181,6 +1229,222 @@ __TestFlushChangesNothing(void)
     g_useFlush = false;
 }
 
+// Reads one leaf and expects status and entry. The read must change nothing:
+// no table memory, no barrier, no flush, no failure, no allocation.
+static void
+__ExpectReadLeaf(uint64_t deviceAddress, oserr_t expectedStatus, uint64_t expectedEntry)
+{
+    size_t       heapCalls = g_heapCalls;
+    size_t       blocks = g_memory.BlockCount;
+    unsigned int barriers = g_barriers;
+    unsigned int pageFlushes = g_pageFlushes;
+    unsigned int entryFlushes = g_entryFlushes;
+    unsigned int failures = g_failures;
+    uint8_t*     before;
+    uint64_t     entry = 0x5A5A5A5A5A5A5A5AULL;
+
+    before = malloc(g_memory.Allocation.Length);
+    assert(before != NULL);
+    memcpy(before, (const void*)g_memory.Mapping, g_memory.Allocation.Length);
+    assert(DMAIOMMUPageTableReadLeaf(&g_table, deviceAddress, &entry) == expectedStatus);
+    assert(entry == expectedEntry);
+    assert(memcmp(before, (const void*)g_memory.Mapping, g_memory.Allocation.Length) == 0);
+    assert(g_heapCalls == heapCalls && g_memory.BlockCount == blocks && g_barriers == barriers);
+    assert(g_pageFlushes == pageFlushes && g_entryFlushes == entryFlushes && g_failures == failures);
+    free(before);
+}
+
+// An address whose table index differs at every depth, the one of
+// __TestAllGeometry.
+static uint64_t
+__SpreadAddress(void)
+{
+    switch (g_format->Levels) {
+        case 3: return 0x180E08000ULL;
+        case 4: return 0x28180E08000ULL;
+        case 5: return 0x4028180E08000ULL;
+        default: return 0x404028180E08000ULL;
+    }
+}
+
+// DMAIOMMUPageTableReadLeaf with installed leaves of each direction, one at
+// an address whose index differs at every depth, an empty leaf, a table
+// missing at the root and one level further down, the highest address and one
+// above the limit, and a damaged path. The test format sees the depth of each
+// table the read decodes.
+static void
+__TestReadLeaf(void)
+{
+    SHMSG_t                    extents[4] = { { .Address = 0x80000000, .Length = __PAGE },
+                                              { .Address = 0x90000000, .Length = __PAGE },
+                                              { .Address = 0xA0000000, .Length = __PAGE },
+                                              { .Address = 0xB0000000, .Length = __PAGE } };
+    DMAIOMMUMappingConfig_t    configs[4] = { __Config(0x1000, __PAGE, &extents[0], 1),
+                                              __Config(0x2000, __PAGE, &extents[1], 1),
+                                              __Config(0x3000, __PAGE, &extents[2], 1),
+                                              __Config(__SpreadAddress(), __PAGE, &extents[3], 1) };
+    const enum DMADirection    directions[4] = { DMAToDevice, DMAFromDevice, DMABidirectional, DMAToDevice };
+    DMAIOMMUPageTableMapping_t mappings[4];
+    unsigned int               unlimited = UINT_MAX;
+    unsigned int               levels = g_format->Levels;
+    unsigned int               depth;
+    volatile uint64_t*         root;
+    uint64_t                   saved;
+    uint64_t                   below;
+
+    __Begin(__FormatLimit(), __LIMIT_48);
+
+    // An empty table has no leaf anywhere, up to the highest address.
+    __ExpectReadLeaf(0x1000, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __ExpectReadLeaf(__FormatLimit(), OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+
+    for (int i = 0; i < 4; i++) {
+        configs[i].Direction = directions[i];
+        __Reserve(&mappings[i], &configs[i]);
+        assert(__Write(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+    }
+
+    // The leaves, each at an address inside its page.
+    memset(g_isTableLevels, 0, sizeof(g_isTableLevels));
+    __ExpectReadLeaf(0x1000, OS_EOK, __LeafEntry(0x80000000, DMAToDevice));
+    if (!g_armBits) {
+        for (depth = 0; depth + 1 < levels; depth++) {
+            assert(g_isTableLevels[depth] == 1);
+        }
+    }
+    __ExpectReadLeaf(0x2ABC, OS_EOK, __LeafEntry(0x90000000, DMAFromDevice));
+    __ExpectReadLeaf(0x3FFF, OS_EOK, __LeafEntry(0xA0000000, DMABidirectional));
+    __ExpectReadLeaf(__SpreadAddress() + 0x10, OS_EOK, __LeafEntry(0xB0000000, DMAToDevice));
+
+    // An empty leaf in a leaf table that exists, a table missing one level
+    // above the leaf table (another 2 MiB range), and one missing at the root.
+    __ExpectReadLeaf(0x4000, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __ExpectReadLeaf(0x200000, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __ExpectReadLeaf(1ULL << __Shifts()[0], OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+
+    // An address above the limit is refused, also when it would wrap onto a
+    // mapped entry. The limit is lowered to 39 bits for the formats that
+    // reach further.
+    g_unit.AddressLimit = __LIMIT_39;
+    __ExpectReadLeaf(__LIMIT_39 + 1 + 0x1000, OS_EINVALPARAMS, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __ExpectReadLeaf(UINT64_MAX, OS_EINVALPARAMS, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    g_unit.AddressLimit = __FormatLimit();
+
+    // A damaged root entry: of the wrong type, and links below the pool. The
+    // read reports it and leaves the unit healthy.
+    root = g_table.Root.VirtualAddress;
+    saved = root[0];
+    below = g_memory.Allocation.PhysicalBase - __PAGE;
+    root[0] = g_armBits ? ((saved & ~3ULL) | 1ULL) : (saved & ~__TEST_TABLE);
+    __ExpectReadLeaf(0x1000, OS_EUNKNOWN, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    root[0] = __TableEntry(below, 0);
+    __ExpectReadLeaf(0x1000, OS_EUNKNOWN, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    root[0] = saved;
+
+    // Cleared leaves read as empty, and the tables stay.
+    for (int i = 0; i < 4; i++) {
+        assert(__Clear(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+        __Release(&mappings[i]);
+    }
+    __ExpectReadLeaf(0x1000, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __ExpectReadLeaf(0x3000, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __End();
+}
+
+// Counts the non-empty entries of the whole root.
+static unsigned int
+__RootEntriesUsed(void)
+{
+    volatile uint64_t* root = g_table.Root.VirtualAddress;
+    unsigned int       used = 0;
+    unsigned int       index;
+
+    for (index = 0; index < __RootEntries(); index++) {
+        if (root[index] != 0) {
+            used++;
+        }
+    }
+    return used;
+}
+
+// A root of several pages. The root is one block of 4 KiB per page, aligned
+// to its size. A mapping of the last page below the first root page's reach
+// and the first page above it (512 GiB for a 3-level walk) links root entries
+// 511 and 512, which sit in different root pages, and reserves 4 pages in the
+// worst case: 2 at depth 1 and 2 below them for 3 levels (one table more per
+// depth for more levels). The last device page uses the last root entry.
+static void
+__TestJoinedRoot(void)
+{
+    const unsigned int*        shifts = __Shifts();
+    uint64_t                   boundary = 512ULL << shifts[0];
+    SHMSG_t                    extents[2] = { { .Address = 0x80000000, .Length = 2 * __PAGE },
+                                              { .Address = 0x90000000, .Length = __PAGE } };
+    DMAIOMMUMappingConfig_t    crossing = __Config(boundary - __PAGE, 2 * __PAGE, &extents[0], 1);
+    DMAIOMMUMappingConfig_t    top = __Config(__FormatLimit() + 1 - __PAGE, __PAGE, &extents[1], 1);
+    DMAIOMMUPageTableMapping_t mappings[2];
+    volatile uint64_t*         root;
+    unsigned int               unlimited = UINT_MAX;
+    unsigned int               levels = g_format->Levels;
+
+    assert(g_format->RootPageShift != 0);
+    __Begin(__FormatLimit(), __LIMIT_48);
+    root = g_table.Root.VirtualAddress;
+    assert(g_table.Root.Length == __RootBytes() && g_table.Root.PhysicalAddress % __RootBytes() == 0);
+    assert(g_memory.BlockCount == 1);
+    assert(g_memory.BlockPages[(g_table.Root.PhysicalAddress - g_memory.Allocation.PhysicalBase) / __PAGE] ==
+           (1U << g_format->RootPageShift));
+
+    __Reserve(&mappings[0], &crossing);
+    assert((unsigned int)mappings[0].SparePages.count == 2 * (levels - 1));
+    assert(__Write(&mappings[0], __PollBudget, &unlimited) == OS_EOK);
+    assert(root[511] != 0 && root[512] != 0 && __RootEntriesUsed() == 2);
+    assert(__ReadLeaf(boundary - __PAGE) == __LeafEntry(0x80000000ULL, DMABidirectional));
+    assert(__ReadLeaf(boundary) == __LeafEntry(0x80001000ULL, DMABidirectional));
+    __ExpectReadLeaf(boundary + 0x10, OS_EOK, __LeafEntry(0x80001000ULL, DMABidirectional));
+    __ExpectReadLeaf(boundary + __PAGE, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+
+    // Entry 0 of the first root page stays empty: the page at the boundary
+    // did not wrap onto it.
+    assert(root[0] == 0);
+    __ExpectReadLeaf(0, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+
+    __Reserve(&mappings[1], &top);
+    assert(__Write(&mappings[1], __PollBudget, &unlimited) == OS_EOK);
+    assert(root[__RootEntries() - 1] != 0 && __RootEntriesUsed() == 3);
+    __ExpectReadLeaf(__FormatLimit(), OS_EOK, __LeafEntry(0x90000000ULL, DMABidirectional));
+
+    assert(__Clear(&mappings[1], __PollBudget, &unlimited) == OS_EOK);
+    __Release(&mappings[1]);
+    assert(__Clear(&mappings[0], __PollBudget, &unlimited) == OS_EOK);
+    __Release(&mappings[0]);
+    __ExpectReadLeaf(boundary, OS_EOK, DMA_IOMMU_PAGE_TABLE_EMPTY);
+    __End();
+}
+
+// The root must be aligned to its own size even when the next free page of
+// the pool is not. One page is taken after the first root, so the pages that
+// follow it start at an address that is not a multiple of the root size.
+static void
+__TestJoinedRootAlignment(void)
+{
+    DMAIOMMUMemoryBlock_t block;
+    DMAIOMMUPageTable_t   other;
+    size_t                rootBytes = __RootBytes();
+
+    __Begin(__FormatLimit(), __LIMIT_48);
+    assert(DMAIOMMUMemoryAllocate(&g_memory, __PAGE, 0, &block) == OS_EOK);
+    assert((block.PhysicalAddress + __PAGE) % rootBytes != 0);
+    memset(&other, 0, sizeof(other));
+    assert(DMAIOMMUPageTableCreate(&other, &g_unit) == OS_EOK);
+    assert(other.Root.Length == rootBytes && other.Root.PhysicalAddress % rootBytes == 0);
+    assert(g_memory.BlockCount == 3 && g_failures == 0);
+    assert(DMAIOMMUPageTableDestroy(&other) == OS_EOK);
+    assert(DMAIOMMUMemoryFree(&g_memory, &block) == OS_EOK);
+    assert(g_memory.BlockCount == 1);
+    __End();
+}
+
 // Every test that does not depend on one format runs once per format.
 static void
 __RunFormat(const char* name, const DMAIOMMUPageTableFormat_t* format, bool armBits, bool useFlush)
@@ -1195,23 +1459,38 @@ __RunFormat(const char* name, const DMAIOMMUPageTableFormat_t* format, bool armB
     __TestPoll();
     __TestCorruptTables();
     __TestFlushChangesNothing();
-    printf("IOMMU page tables: %s format with %u levels%s passed\n",
-           name, format->Levels, useFlush ? " and a flush hook" : "");
+    __TestReadLeaf();
+    if (format->RootPageShift != 0) {
+        __TestJoinedRoot();
+        __TestJoinedRootAlignment();
+    }
+    printf("IOMMU page tables: %s format with %u levels and a root of %u pages%s passed\n",
+           name, format->Levels, 1U << format->RootPageShift, useFlush ? " and a flush hook" : "");
 }
 
 int main(void)
 {
-    const DMAIOMMUPageTableFormat_t* arm3 = ArmSMMUStage2FormatGet(39);
-    const DMAIOMMUPageTableFormat_t* arm4 = ArmSMMUStage2FormatGet(48);
+    const DMAIOMMUPageTableFormat_t* arm3 = ArmSMMUStage2FormatGet(39, 39);
+    const DMAIOMMUPageTableFormat_t* arm4 = ArmSMMUStage2FormatGet(48, 48);
+    const DMAIOMMUPageTableFormat_t* arm40 = ArmSMMUStage2FormatGet(40, 40);
+    const DMAIOMMUPageTableFormat_t* arm42 = ArmSMMUStage2FormatGet(42, 42);
 
     assert(arm3->Levels == 3 && arm4->Levels == 4);
+    assert(arm3->RootPageShift == 0 && arm4->RootPageShift == 0);
+    assert(arm40->Levels == 3 && arm40->RootPageShift == 1);
+    assert(arm42->Levels == 3 && arm42->RootPageShift == 3);
     __RunFormat("Arm", arm3, true, false);
     __RunFormat("Arm", arm4, true, false);
     __RunFormat("Arm", arm4, true, true);
+    __RunFormat("Arm", arm40, true, false);
+    __RunFormat("Arm", arm40, true, true);
+    __RunFormat("Arm", arm42, true, true);
     __RunFormat("test", &g_test3, false, true);
     __RunFormat("test", &g_test3, false, false);
     __RunFormat("test", &g_test5, false, true);
     __RunFormat("test", &g_test6, false, true);
+    __RunFormat("test", &g_test3Root16, false, true);
+    __RunFormat("test", &g_test5Root4, false, false);
 
     // These tests check rules that do not depend on the format.
     __UseFormat(arm4, true, false);
@@ -1222,6 +1501,6 @@ int main(void)
     __UseFormat(&g_test3, false, false);
     __TestFormatValidation();
     __TestAddressLimitFitsLevels();
-    puts("IOMMU page tables: geometry, validation, leaves, shared paths, polling, corruption, flushes and failures passed");
+    puts("IOMMU page tables: geometry, validation, leaves, shared paths, polling, corruption, flushes, leaf reads and failures passed");
     return 0;
 }

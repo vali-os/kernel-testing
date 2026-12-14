@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Runs the kernel's ACPI table reader (kernel/firmware/acpi-tables.c) and its
-// S5 values and register writer (kernel/firmware/acpi-sleep.c) against fake
+// Runs the kernel's ACPI table reader (kernel/firmware/acpi/tables.c) and its
+// S5 values and register writer (kernel/firmware/acpi/sleep.c) against fake
 // physical memory. table_reader_test.py builds the memory and a scenario, runs
 // this program and checks what it prints.
 //

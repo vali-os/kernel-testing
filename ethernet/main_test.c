@@ -126,7 +126,7 @@ OSGetTime(
     enum OSTimeSource source,
     OSTimestamp_t*    time)
 {
-    assert(source == OSTimeSource_UTC);
+    assert(source == OSTimeSource_MONOTONIC);
     time->Seconds = 0;
     time->Nanoseconds = 0;
     return OS_EOK;

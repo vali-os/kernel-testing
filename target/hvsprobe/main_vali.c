@@ -46,6 +46,7 @@
 #include <os/time.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>
+#include <stdlib.h>
 
 #include "hvsprobe.h"
 
@@ -67,22 +68,27 @@ enum __SummaryState {
     __SummaryWritten
 };
 
+/** @brief The numbers the closing line reports. */
+struct __Totals {
+    uint32_t Nodes;
+    uint32_t IommuUnits;
+    uint32_t CacheUnits;
+    uint32_t Scalers;
+    uint32_t PixelValves;
+    uint32_t Planes;
+    uint32_t ModeMatches;
+    uint32_t Failures;
+};
+
 /**
- * @brief The counts of the closing line, all under Lock. LastArrival is the
- * monotonic time in seconds when the last node arrived.
+ * @brief The state of the closing line and its numbers, all under Lock.
+ * LastArrival is the monotonic time in seconds when the last node arrived.
  */
 struct __Counts {
     struct usched_mtx   Lock;
     enum __SummaryState State;
     uint64_t            LastArrival;
-    uint32_t            Nodes;
-    uint32_t            IommuUnits;
-    uint32_t            CacheUnits;
-    uint32_t            Scalers;
-    uint32_t            PixelValves;
-    uint32_t            Planes;
-    uint32_t            ModeMatches;
-    uint32_t            Failures;
+    struct __Totals     Totals;
 };
 
 static struct __Counts g_counts;
@@ -129,7 +135,7 @@ static void
 __CountFailure(void)
 {
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.Failures++;
+    g_counts.Totals.Failures++;
     usched_mtx_unlock(&g_counts.Lock);
 }
 
@@ -149,7 +155,7 @@ __ProbeIommuUnit(
     HvsProbeIommuDescribe(&g_log, HvsProbeIommuName(window->PhysicalBase), window->PhysicalBase, &registers);
 
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.IommuUnits++;
+    g_counts.Totals.IommuUnits++;
     usched_mtx_unlock(&g_counts.Lock);
 }
 
@@ -165,7 +171,7 @@ __ProbeCacheUnit(
     }
 
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.CacheUnits++;
+    g_counts.Totals.CacheUnits++;
     usched_mtx_unlock(&g_counts.Lock);
 }
 
@@ -185,7 +191,7 @@ __ProbePixelValve(
     HvsProbePixelValveDescribe(&g_log, window->PhysicalBase, &registers);
 
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.PixelValves++;
+    g_counts.Totals.PixelValves++;
     usched_mtx_unlock(&g_counts.Lock);
 }
 
@@ -220,18 +226,18 @@ __QueryFramebufferMode(
 }
 
 // Walks and logs the list of one channel and compares each plane with the
-// boot framebuffer's mode.
+// boot framebuffer's mode. walk is the caller's storage for the result.
 static void
 __ProbeChannel(
     _In_ const struct HvsProbeWindow*          window,
     _In_ const struct HvsProbeScaler*          scaler,
     _In_ uint32_t                              channel,
-    _In_ const struct HvsProbeFramebufferMode* mode)
+    _In_ const struct HvsProbeFramebufferMode* mode,
+    _In_ struct HvsProbeWalk*                  walk)
 {
-    static struct HvsProbeWalk walk;
-    enum HvsProbeModeMatch     match;
-    uint32_t                   planes = 0;
-    uint32_t                   matches = 0;
+    enum HvsProbeModeMatch match;
+    uint32_t               planes = 0;
+    uint32_t               matches = 0;
 
     // As Linux's own list dump: a channel that is off or has ended its
     // frame shows no list.
@@ -241,30 +247,27 @@ __ProbeChannel(
         return;
     }
 
-    // The walk is static, as it is large. Only the job of one register
-    // request runs at a time and nothing in here waits, so the jobs of two
-    // nodes never share it.
-    HvsProbeScalerWalk(window, scaler, channel, &walk);
-    HvsProbeWalkDescribe(&g_log, scaler->Generation, channel, &walk);
+    HvsProbeScalerWalk(window, scaler, channel, walk);
+    HvsProbeWalkDescribe(&g_log, scaler->Generation, channel, walk);
 
-    for (uint32_t i = 0; i < walk.EntryCount; i++) {
-        if (walk.Entries[i].Decode == HvsProbePlaneNotValid) {
+    for (uint32_t i = 0; i < walk->EntryCount; i++) {
+        if (walk->Entries[i].Decode == HvsProbePlaneNotValid) {
             continue;
         }
         planes++;
         if (mode == NULL) {
             continue;
         }
-        match = HvsProbeModeCompare(&walk.Entries[i], mode);
-        HvsProbeModeDescribe(&g_log, channel, i, &walk.Entries[i], mode, match);
+        match = HvsProbeModeCompare(&walk->Entries[i], mode);
+        HvsProbeModeDescribe(&g_log, channel, i, &walk->Entries[i], mode, match);
         if (match == HvsProbeModeMatches) {
             matches++;
         }
     }
 
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.Planes += planes;
-    g_counts.ModeMatches += matches;
+    g_counts.Totals.Planes += planes;
+    g_counts.Totals.ModeMatches += matches;
     usched_mtx_unlock(&g_counts.Lock);
 }
 
@@ -275,6 +278,7 @@ __ProbeScaler(
 {
     struct HvsProbeScaler          scaler;
     struct HvsProbeFramebufferMode mode;
+    struct HvsProbeWalk*           walk;
     enum HvsProbeScalerAnswer      answer;
     bool                           haveMode;
 
@@ -292,14 +296,26 @@ __ProbeScaler(
     }
 
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.Scalers++;
+    g_counts.Totals.Scalers++;
     usched_mtx_unlock(&g_counts.Lock);
 
     HvsProbeScalerDescribe(&g_log, window->PhysicalBase, &scaler);
     haveMode = __QueryFramebufferMode(&mode);
-    for (uint32_t i = 0; i < HVSPROBE_SCALER_CHANNELS; i++) {
-        __ProbeChannel(window, &scaler, i, haveMode ? &mode : NULL);
+
+    // One walk result holds up to HVSPROBE_MAX_ENTRIES planes, too large
+    // for the stack of a job. The channels are walked one after the other
+    // and share it.
+    walk = malloc(sizeof(struct HvsProbeWalk));
+    if (walk == NULL) {
+        ERROR(HVSPROBE_PREFIX "scaler at 0x%llx: allocating the walk of %u bytes failed, no list is walked",
+            (unsigned long long)window->PhysicalBase, (unsigned int)sizeof(struct HvsProbeWalk));
+        __CountFailure();
+        return;
     }
+    for (uint32_t i = 0; i < HVSPROBE_SCALER_CHANNELS; i++) {
+        __ProbeChannel(window, &scaler, i, haveMode ? &mode : NULL, walk);
+    }
+    free(walk);
 }
 
 // Steps 1, 2 and 4 of the file comment around the reads of step 3.
@@ -365,15 +381,18 @@ __ProbeNode(
     }
 }
 
+// Writes the closing lines from a copy of the totals, so no lock is held
+// while the lines go to the system log.
 static void
-__WriteSummary(void)
+__WriteSummary(
+    _In_ const struct __Totals* totals)
 {
-    HvsProbeWrite(&g_log, "the kernel gives programs no boot framebuffer address, "
-        "so the plane pointers are not compared with it");
+    HvsProbeWrite(&g_log, "the probe gets no boot framebuffer address, compare the plane pointers "
+        "with the kernel's Video.FrameBuffer line at the start of the log");
     HvsProbeWrite(&g_log, "done, %u nodes, %u IOMMU units, %u cache units, %u scalers, %u pixel valves, "
         "%u planes, %u planes match the boot framebuffer mode, %u failures",
-        g_counts.Nodes, g_counts.IommuUnits, g_counts.CacheUnits, g_counts.Scalers, g_counts.PixelValves,
-        g_counts.Planes, g_counts.ModeMatches, g_counts.Failures);
+        totals->Nodes, totals->IommuUnits, totals->CacheUnits, totals->Scalers, totals->PixelValves,
+        totals->Planes, totals->ModeMatches, totals->Failures);
 }
 
 // Writes the closing line once a node has arrived and no other followed
@@ -383,9 +402,10 @@ __SummaryJob(
     _In_ void* argument,
     _In_ void* cancellationToken)
 {
-    enum __SummaryState state = __SummaryWaiting;
-    uint64_t            now;
-    oserr_t             status;
+    struct __Totals copy = { 0 };
+    bool            writeSummary;
+    uint64_t        now;
+    oserr_t         status;
 
     (void)argument;
     while (!usched_is_cancelled(cancellationToken)) {
@@ -400,14 +420,19 @@ __SummaryJob(
             return;
         }
 
+        // The counts are copied and the state set under the lock. The
+        // lines are written after it is released.
         usched_mtx_lock(&g_counts.Lock);
-        if (g_counts.Nodes != 0 && now - g_counts.LastArrival >= __QUIET_SECONDS) {
-            __WriteSummary();
+        writeSummary = g_counts.State == __SummaryWaiting && g_counts.Totals.Nodes != 0 &&
+            now - g_counts.LastArrival >= __QUIET_SECONDS;
+        if (writeSummary) {
+            copy = g_counts.Totals;
             g_counts.State = __SummaryWritten;
         }
-        state = g_counts.State;
         usched_mtx_unlock(&g_counts.Lock);
-        if (state == __SummaryWritten) {
+
+        if (writeSummary) {
+            __WriteSummary(&copy);
             return;
         }
     }
@@ -487,7 +512,7 @@ ctt_driver_register_device_invocation(
         now = 0;
     }
     usched_mtx_lock(&g_counts.Lock);
-    g_counts.Nodes++;
+    g_counts.Totals.Nodes++;
     g_counts.LastArrival = now;
     usched_mtx_unlock(&g_counts.Lock);
 

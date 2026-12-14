@@ -140,7 +140,8 @@ static void __MachineProfile(void)
     unit = SMMUv3ModelStart();
     __CheckGeometry(unit, 20);
     assert(unit->StreamRoot.Length == 131072 && unit->AddressBits == 40);
-    assert(unit->Stage2.Format->Levels == 4 && unit->CommandBits == 8 && unit->EventBits == 7);
+    assert(unit->Stage2.Format->Levels == 3 && unit->Stage2.Format->RootPageShift == 1);
+    assert(unit->CommandBits == 8 && unit->EventBits == 7);
     assert(!unit->ATSSupported && unit->VMIDCount == 65536);
     for (uint32_t slot = 0; slot < unit->StreamTableCount; slot++) assert(SMMUv3ModelRecord(unit, slot) == NULL);
     __ConnectAndRelease(unit, sids, 5);
@@ -157,6 +158,71 @@ static void __MachineProfile(void)
     DMAIOMMUUnitFail(unit->Base.Backend, OS_EDEVFAULT);
     assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
     assert(g_releases == 1 && g_unmaps == 1 && g_heapCount == 0);
+    SMMUv3ModelEnd();
+}
+
+// The stream table entry for the NVMe drive on the machine's unit. With
+// 40-bit output addresses the architecture does not allow a stage 2 walk to
+// start at level 0, and the laptop's unit logged C_BAD_STE (event 4) for SID
+// 0x50100 when it got one. The entry must start at level 1 (S2SL0 1) with
+// S2T0SZ 24 (40 bits), S2PS 2 (40 bits), the 4 KiB granule, and S2TTB at a
+// root of 2 joined pages aligned to 8 KiB. A page above 512 GiB (root entry
+// 1023, in the second root page) and a page at 0x1000 both translate, and
+// the model unit records no illegal entry.
+static void __MachineStage2(void)
+{
+    SHMSG_t extents[2] = { { .Address = 0x400000, .Length = 4096 }, { .Address = 0x500000, .Length = 4096 } };
+    DMAIOMMUMappingConfig_t configs[2] = {
+        { .DeviceAddress = 0x1000, .Length = 4096, .Direction = DMABidirectional, .Extents = &extents[0],
+          .ExtentCount = 1 },
+        { .DeviceAddress = 0xFFFFFFF000ULL, .Length = 4096, .Direction = DMABidirectional,
+          .Extents = &extents[1], .ExtentCount = 1 } };
+    uint32_t sid = __X2_NVME_SID;
+    SMMUv3Unit_t* unit;
+    SMMUv3Space_t* space = NULL;
+    SMMUv3Mapping_t* mappings[2] = { NULL, NULL };
+    void* connection = NULL;
+    const uint64_t* entry;
+    const uint64_t* root;
+    uint32_t control;
+    uint64_t physical;
+    unsigned int i;
+
+    SMMUv3ModelBegin(false);
+    __UseMachineRegisters();
+    unit = SMMUv3ModelStart();
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMUv3SpaceCreate(unit, (void**)&space) == OS_EOK);
+    for (i = 0; i < 2; i++) {
+        assert(SMMUv3MappingPrepare(space, &configs[i], (void**)&mappings[i]) == OS_EOK);
+        assert(SMMUv3MappingInstall(space, mappings[i], DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    }
+    assert(SMMUv3HardwareIDsPrepare(space, &sid, 1, &connection) == OS_EOK);
+    assert(SMMUv3HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+
+    entry = (const uint64_t*)SMMUv3ModelRecord(unit, sid >> 6)->Block.VirtualAddress + (sid % 64) * 8;
+    control = (uint32_t)(entry[2] >> 32) & 0x7FFFFU;
+    assert((control & 63U) == 24U && ((control >> 6) & 3U) == 1U);
+    assert(((control >> 14) & 3U) == 0 && ((control >> 16) & 7U) == 2U);
+    assert(space->Table.Root.Length == 8192 && entry[3] == space->Table.Root.PhysicalAddress);
+    assert(entry[3] % 8192 == 0 && (entry[3] >> 40) == 0);
+    root = space->Table.Root.VirtualAddress;
+    assert(root[0] != 0 && root[1023] != 0);
+
+    assert(SMMUv3ModelAccess(sid, 0x1010, false, &physical) == OS_EOK && physical == 0x400010);
+    assert(SMMUv3ModelAccess(sid, 0xFFFFFFF020ULL, true, &physical) == OS_EOK && physical == 0x500020);
+    assert(SMMUv3ModelAccess(sid, 0x8000000000ULL, false, &physical) == OS_EDEVFAULT);
+    assert(g_smmuv3Model.BadEntries == 0 && DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
+
+    assert(SMMUv3HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    SMMUv3HardwareIDsDestroy(space, connection);
+    for (i = 0; i < 2; i++) {
+        assert(SMMUv3MappingRemove(space, mappings[i], DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+        SMMUv3MappingDestroy(space, mappings[i]);
+    }
+    SMMUv3SpaceDestroy(unit, space);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
     SMMUv3ModelEnd();
 }
 
@@ -355,6 +421,7 @@ static void __TeardownStopsAtFirstFailure(void)
 void SMMUv3WidthTests(void)
 {
     __MachineProfile();
+    __MachineStage2();
     __OtherWidths();
     __RelativeFlagAlone();
     __LargeRequests();

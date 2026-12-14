@@ -156,8 +156,17 @@ __ServiceCases(void)
         CAPABILITY_POWER_CONTROL,
         0
     );
-    puts("Service capability lists: following path, end of mapping, dependencies, empty, absent and "
-         "power-control passed");
+    // interrupt-host is bit 0x400 and includes interrupt-control, so its
+    // holder can also manage its own groups. processd refuses unknown bits.
+    CHECK(CAPABILITY_INTERRUPT_HOST == (0x400U | CAPABILITY_INTERRUPT_CONTROL));
+    CHECK((CAPABILITY_ALL & CAPABILITY_INTERRUPT_HOST) == CAPABILITY_INTERRUPT_HOST);
+    __CheckService(
+        "service:\n  capabilities: [interrupt-host]\n  path: /service/test\n",
+        CAPABILITY_INTERRUPT_HOST,
+        0
+    );
+    puts("Service capability lists: following path, end of mapping, dependencies, empty, absent, "
+         "power-control and interrupt-host passed");
 }
 
 // Reads a whole manifest file. The caller frees the text.

@@ -20,6 +20,23 @@ typedef int errno_t;
 #include <os/syslog.h>
 #include <os/types/syscall.h>
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+#define syscall4(number, ...) (number)
+enum __TestSyscall {
+    __SC_ASYNC_QUEUE_CREATE = Syscall_AsyncQueueCreate(0, 0),
+    __SC_ASYNC_QUEUE_WAIT   = Syscall_AsyncQueueWait(0, 0, 0),
+    __SC_ASYNC_QUEUE_CANCEL = Syscall_AsyncQueueCancel(0, 0),
+    __SC_LISTEN_HANDLE_SET  = Syscall_ListenHandleSet(0, 0, 0, 0)
+};
+#undef syscall2
+#undef syscall3
+#undef syscall4
+
 #define TEST_QUEUE_ID  0x61
 #define TEST_BUFFER_ID 0x62
 #define TEST_SET_ID    0x63
@@ -139,23 +156,23 @@ _syscall(SCTYPE function, SCTYPE a, SCTYPE b, SCTYPE c, SCTYPE d, SCTYPE e)
     (void)e;
 
     switch (function) {
-        case 105:
+        case __SC_ASYNC_QUEUE_CREATE:
             assert(a == TEST_BUFFER_ID && c == 0 && d == 0);
             if (g_createStatus == OS_EOK) {
                 *(uuid_t*)(uintptr_t)b = TEST_QUEUE_ID;
             }
             return g_createStatus;
-        case 106:
+        case __SC_ASYNC_QUEUE_WAIT:
             deadline = (OSTimestamp_t*)(uintptr_t)c;
             assert(a == TEST_QUEUE_ID && (int)b == 41 && d == 0);
             assert(deadline == NULL || (deadline->Seconds == 3 && deadline->Nanoseconds == 4));
             g_queueWaits++;
             return OS_ETIMEOUT;
-        case 107:
+        case __SC_ASYNC_QUEUE_CANCEL:
             assert(a == TEST_QUEUE_ID && b == (SCTYPE)(uintptr_t)&g_async && c == 0 && d == 0);
             g_cancels++;
             return OS_ENOENT;
-        case 74:
+        case __SC_LISTEN_HANDLE_SET:
             parameters = (HandleSetWaitParameters_t*)(uintptr_t)c;
             assert(a == TEST_SET_ID && parameters->MaxEvents == 4);
             assert(parameters->Deadline == g_expectedAwaitDeadline);

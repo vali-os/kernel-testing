@@ -220,7 +220,7 @@ WriteVolatileMemory(
 }
 
 void
-SystemTimerGetWallClockTime(
+SystemTimerGetMonotonicTime(
     _Out_ OSTimestamp_t* time)
 {
     time->Seconds = 1;

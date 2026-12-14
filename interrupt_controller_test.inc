@@ -49,10 +49,10 @@ __TestControllerBoundary(void)
     unsigned int calls = g_allocationCalls;
 
     g_messageVectors = 2;
-    g_denyInterruptControl = 1;
+    g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
     CHECK(DeviceInterruptMessageControllerResolve(&query, &domain) == OS_EPERMISSIONS);
     CHECK(domain == 0xdead);
-    g_denyInterruptControl = 0;
+    g_callerCapabilities = CAPABILITY_ALL;
     g_failCopy = 1;
     CHECK(DeviceInterruptMessageControllerResolve(&query, &domain) == OS_EINVALPARAMS);
     g_failCopy = 0;

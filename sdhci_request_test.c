@@ -2593,8 +2593,9 @@ __TestWorkerLoop(void)
     assert(g_joins == 1 && g_controller.Worker.Job == UUID_INVALID);
     assert(SDHCIWorkerStop(&g_controller) == OS_EOK && g_joins == 1);
 
-    // When the UTC clock cannot be read, the worker skips that one wait and
-    // logs it. The next pass waits as normal, so the item still runs on time.
+    // The worker waits until the wake time itself, which is a time on the
+    // monotonic clock, the clock of the condition wait. It reads no other
+    // clock for the wait (usched_deadline_after_us is never called).
     assert(SDHCIWorkerStart(&g_controller) == OS_EOK);
     g_orderLength = 0;
     memset(g_order, 0, sizeof(g_order));
@@ -2602,11 +2603,10 @@ __TestWorkerLoop(void)
     start = g_nowUs;
     assert(__Schedule(&b, 500) == OS_EOK);
     g_timedWaits = 0;
-    g_failNextDeadline = true;
+    g_deadlineCalls = 0;
     g_jobEntry(g_jobArgument, NULL);
     assert(strcmp(g_order, "B") == 0 && g_nowUs == start + 500);
-    assert(g_timedWaits == 1 && !g_failNextDeadline);
-    assert(strstr(g_log, "reading the UTC clock for the worker wait failed") != NULL);
+    assert(g_timedWaits == 1 && g_deadlineCalls == 0);
     assert(SDHCIWorkerStop(&g_controller) == OS_EOK);
 
     // A stop with a request accepted waits for its completion, and a work

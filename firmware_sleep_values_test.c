@@ -1,5 +1,5 @@
 // Runs the FirmwareSleepValuesSet system call (kernel/api/firmware.c) with
-// the kernel's real store of the S5 values (kernel/firmware/acpi-sleep.c).
+// the kernel's real store of the S5 values (kernel/firmware/acpi/sleep.c).
 // deviced reads \_S5 from AML and hands SLP_TYPa and SLP_TYPb over once, and
 // the kernel's power-off writes them to the PM1 control registers
 // (docs/acpi-device-bus-design.md, D9). The capability check and the log are

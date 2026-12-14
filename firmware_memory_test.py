@@ -16,9 +16,9 @@ destroyed registration leaves the registry at once (DestroySystemDeviceIo),
 and the overlap check refuses equal, contained, containing and partly
 overlapping ranges of memory and ports. firmware_query_test.c
 checks the RSDP address and FADT values of FirmwareQuery, and the table
-instance of FirmwareLocate (kernel/firmware.c). firmware_sleep_values_test.c
+instance of FirmwareLocate (kernel/firmware/firmware.c). firmware_sleep_values_test.c
 runs FirmwareSleepValuesSet (kernel/api/firmware.c) with the kernel's store of
-the S5 values (kernel/firmware/acpi-sleep.c).
+the S5 values (kernel/firmware/acpi/sleep.c).
 
 Set CC to the compiler. --mutation-check builds changed copies of the sources
 and fails if a test does not catch each change.
@@ -35,9 +35,9 @@ FIRMWARE = 'kernel/api/firmware.c'
 ARM64_CLASSIFIER = 'kernel/arch/aarch64/acpi/memory.c'
 X86_CLASSIFIER = 'kernel/arch/x86/components/memory-map.c'
 DEVICEIO = 'kernel/deviceio.c'
-QUERY = 'kernel/firmware.c'
-ACPI_PATH = 'kernel/utils/acpi_path.c'
-SLEEP = 'kernel/firmware/acpi-sleep.c'
+QUERY = 'kernel/firmware/firmware.c'
+ACPI_PATH = 'kernel/firmware/paths.c'
+SLEEP = 'kernel/firmware/acpi/sleep.c'
 
 FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions', '-fasm-blocks',
          '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline', '-DSERVICEABI=',

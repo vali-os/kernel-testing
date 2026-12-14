@@ -908,6 +908,36 @@ __TestNotificationRaces(
     assert(MarkHandle(handle, IOSETIN) == OS_ENOENT);
     __ExpectNoWakeup(queue);
 
+    // ListenHandleSet reads the user deadline once. A synchronous wait gets a
+    // kernel copy of it. A wait that can fork keeps the user pointer, also in
+    // the forked thread's second wait. A deadline that cannot be read fails
+    // the call before anything waits.
+    {
+        OSTimestamp_t             deadline = { .Seconds = 21, .Nanoseconds = 5 };
+        HandleSetWaitParameters_t parameters = {
+            .Events = &event, .MaxEvents = 1, .Deadline = &deadline, .PollEvents = 0
+        };
+
+        g_waitDeadlineCount = 0;
+        assert(ScListenHandleSet(queue, NULL, &parameters, &count) == OS_ETIMEOUT);
+        assert(g_waitDeadlineCount == 1 && g_waitDeadlines[0] != &deadline);
+        assert(g_waitDeadlineValues[0].Seconds == 21 && g_waitDeadlineValues[0].Nanoseconds == 5);
+
+        g_waitDeadlineCount = 0;
+        g_waitContinuation = true;
+        g_waitCalls = 0;
+        assert(ScListenHandleSet(queue, &async, &parameters, &count) == OS_ETIMEOUT);
+        g_waitContinuation = false;
+        assert(g_waitDeadlineCount == 2);
+        assert(g_waitDeadlines[0] == &deadline && g_waitDeadlines[1] == &deadline);
+
+        g_waitDeadlineCount = 0;
+        g_failCopy = 0;
+        assert(ScListenHandleSet(queue, NULL, &parameters, &count) == OS_EINVALPARAMS);
+        g_failCopy = -1;
+        assert(g_waitDeadlineCount == 0);
+    }
+
     // Model an asynchronous child resuming after another waiter consumed its
     // event. Its second wait must not create another asynchronous completion.
     references = __LookupGlobalSafe(queue)->References;

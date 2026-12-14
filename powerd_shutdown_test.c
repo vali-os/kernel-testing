@@ -17,10 +17,10 @@
 static int
 __TestTimespecGet(struct timespec* time, int base)
 {
-    CHECK(base == TIME_UTC);
+    CHECK(base == TIME_MONOTONIC);
     time->tv_sec = 5000;
     time->tv_nsec = 0;
-    return TIME_UTC;
+    return TIME_MONOTONIC;
 }
 
 #define timespec_get __TestTimespecGet

@@ -200,7 +200,7 @@ timespec_get(
     _Out_ struct timespec* ts,
     _In_  int              base)
 {
-    assert(base == TIME_UTC);
+    assert(base == TIME_MONOTONIC);
     ts->tv_sec = (time_t)(g_clockNs / NSEC_PER_SEC);
     ts->tv_nsec = (long)(g_clockNs % NSEC_PER_SEC);
     return base;

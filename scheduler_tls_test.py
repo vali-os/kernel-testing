@@ -109,6 +109,10 @@ if a.mutation_check:
         'completion-winner': ('if (wait->result != UschedWaitStatus_PENDING) {', 'if (false) {'),
         'signal-removes-timer': ('    __remove_timer_locked(wait);', '    (void)wait;'),
         'syscall-unlink': ('            *link = syscall->next;', '            link = &syscall->next;'),
+        'timers-on-wall-clock': ('    timespec_get(&now, TIME_MONOTONIC);\n\n    MutexLock(&scheduler->lock);\n    link',
+                                 '    timespec_get(&now, TIME_UTC);\n\n    MutexLock(&scheduler->lock);\n    link'),
+        'next-deadline-on-wall-clock': ('    timespec_get(&now, TIME_MONOTONIC);\n    errno = EWOULDBLOCK;',
+                                        '    timespec_get(&now, TIME_UTC);\n    errno = EWOULDBLOCK;'),
         'retire-with-waits': ('if (atomic_load(&execution->stop_requested)) {',
                               'if (atomic_load(&execution->stop_requested) && '
                               'execution->scheduler->timers == NULL && '

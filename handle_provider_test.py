@@ -85,6 +85,17 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                 for name, (before, after) in mutations.items()
             }
             mutations.update({
+                "listen reads the user deadline in a synchronous wait": (
+                    "kernel/api/handles.c", "HANDLES_API_SOURCE",
+                    "        if (asyncContext == NULL) {\n            deadline = &deadlineCopy;\n        }\n", ""),
+                "listen hands a stack copy of the deadline to a wait that can fork": (
+                    "kernel/api/handles.c", "HANDLES_API_SOURCE",
+                    "        if (asyncContext == NULL) {\n            deadline = &deadlineCopy;",
+                    "        if (1) {\n            deadline = &deadlineCopy;"),
+                "listen ignores a deadline that cannot be read": (
+                    "kernel/api/handles.c", "HANDLES_API_SOURCE",
+                    "        if (status != OS_EOK) {\n            return status;\n        }\n        if (asyncContext",
+                    "        if (status != OS_EOK) {\n            status = OS_EOK;\n        }\n        if (asyncContext"),
                 "release a reference after failed lookup": (
                     "kernel/handles/set.c", "HANDLE_SET_SOURCE",
                     ".Reference = UUID_INVALID,", ".Reference = handle,"),

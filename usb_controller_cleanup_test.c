@@ -340,14 +340,14 @@ __TestTeardownRetries(void)
 
     g_interruptFailure = 0;
     g_failStatus = OS_EUNKNOWN;
-    g_failSyscall = 89;
+    g_failSyscall = __SC_RESOURCE_RELEASE;
     __RetryControllerDestruction();
     assert(!g_interruptLive && g_mappings == 1 && g_destroyPending.count == 1);
-    g_failSyscall = 60;
+    g_failSyscall = __SC_SHM_DETACH;
     __RetryControllerDestruction();
     assert(g_mappings == 0 && g_shmOwners == 1 && g_contexts == 1);
     unmaps = g_unmaps;
-    g_failSyscall = 89;
+    g_failSyscall = __SC_RESOURCE_RELEASE;
     __RetryControllerDestruction();
     assert(g_shmOwners == 0 && g_contexts == 1 && g_unmaps == unmaps);
     g_failSyscall = -1;
@@ -384,7 +384,7 @@ __TestFailedInitialization(void)
     __CreateController(0, &g_device);
     g_controller->Base.State.Registered = false;
     g_controller->OpRegisters = NULL;
-    g_failSyscall = 99;
+    g_failSyscall = __SC_DMA_OPEN_BOUND;
     g_failStatus = OS_EOOM;
     g_releaseFailure = 1;
     assert(DMAOpen(7, UINT64_MAX, &g_controller->Base.DmaContext) == OS_EOOM);

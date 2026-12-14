@@ -98,6 +98,24 @@ spinlock_release(
     g_locked = 0;
 }
 
+// The numbers of the system calls this fixture answers, taken from the
+// generated wrappers in <internal/_syscalls.h>, so the dispatch follows
+// syscalls.table. While the constants are defined, syscallN gives only its
+// number.
+#define syscall1(number, ...) (number)
+#define syscall2(number, ...) (number)
+#define syscall3(number, ...) (number)
+enum __TestSyscall {
+    __SC_SHM_ATTACH_TOKEN = Syscall_SHMAttachToken(0, 0),
+    __SC_SHM_ATTACH       = Syscall_SHMAttach(0, 0),
+    __SC_DEBUG            = Syscall_Debug(0, 0, 0),
+    __SC_HANDLE_DESTROY   = Syscall_HandleDestroy(0),
+    __SC_SHM_DETACH       = Syscall_SHMDetach(0)
+};
+#undef syscall1
+#undef syscall2
+#undef syscall3
+
 SCTYPE
 _syscall(
     SCTYPE function,
@@ -116,27 +134,27 @@ _syscall(
     (void)arg3;
     (void)arg4;
     CHECK(!g_locked);
-    if (function == 55) {
+    if (function == __SC_SHM_ATTACH_TOKEN) {
         if (g_failTokenAttach) {
             return OS_EPERMISSIONS;
         }
         *(SHMHandle_t*)(uintptr_t)arg1 = (SHMHandle_t) { .ID = 42, .Capacity = 4096 };
         return OS_EOK;
     }
-    if (function == 56) {
+    if (function == __SC_SHM_ATTACH) {
         CHECK(arg0 == 42);
         ((SHMHandle_t*)(uintptr_t)arg1)->ID = 42;
         return OS_EOK;
     }
-    if (function == 0) {
+    if (function == __SC_DEBUG) {
         g_warnings++;
         return OS_EOK;
     }
-    if (function == 64) {
+    if (function == __SC_HANDLE_DESTROY) {
         g_drops++;
         return OS_EINCOMPLETE;
     }
-    CHECK(function == 60);
+    CHECK(function == __SC_SHM_DETACH);
     g_detaches++;
     if (g_reenter) {
         g_reenter = 0;

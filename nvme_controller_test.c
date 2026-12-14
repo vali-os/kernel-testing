@@ -114,8 +114,8 @@ OSSysLogWrite(
 static uint64_t          g_nowUs;
 // Extra time each sleep lasts, as a busy system can sleep longer than asked.
 static uint64_t          g_sleepOvershootUs;
-// How many of the next usched_deadline_after_us calls fail, as when the UTC
-// clock cannot be read.
+// How many of the next usched_deadline_after_us calls fail, as when the
+// monotonic clock cannot be read.
 static int               g_deadlineFailures;
 static bool              g_locked;
 static struct usched_mtx g_lock;
@@ -124,7 +124,7 @@ static struct usched_mtx g_lock;
 // read. Declared here, defined with the model below.
 static void __ModelAdvance(void);
 
-// The fake clock stands in for both the monotonic and the UTC clock.
+// The fake clock is the monotonic clock, the clock of the usched waits.
 uint64_t
 DDKGetTimeUs(
     _In_ enum OSTimeSource source)
@@ -1416,17 +1416,17 @@ __TestTimeouts(void)
 static void
 __TestAdminWaitClockFailure(void)
 {
-    // The UTC clock for the Identify wait cannot be read: the admin wait
+    // The monotonic clock for the Identify wait cannot be read: the admin wait
     // fails without waiting, and the bring-up tears the controller down.
     __Reset();
     g_deadlineFailures = 1;
     assert(__BringUp() == OS_EUNKNOWN);
     assert(g_deadlineFailures == 0);
-    assert(__Logged("NVMe 17: reading the UTC clock for the admin wait failed"));
+    assert(__Logged("NVMe 17: reading the monotonic clock for the admin wait failed"));
     assert(__Logged("bring-up step \"Identify Controller\" failed"));
     assert(g_controller.State == NvmeControllerFailed && !(g_cc & NVME_CC_EN));
     __ExpectReleased();
-    puts("NVMe controller: an admin wait whose UTC clock cannot be read passed");
+    puts("NVMe controller: an admin wait whose clock cannot be read passed");
 }
 
 static void
