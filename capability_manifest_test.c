@@ -165,8 +165,17 @@ __ServiceCases(void)
         CAPABILITY_INTERRUPT_HOST,
         0
     );
+    // display-control is bit 0x800 alone and is a known bit, so processd
+    // lets a granting parent give it. No manifest holds it yet.
+    CHECK(CAPABILITY_DISPLAY_CONTROL == 0x800U);
+    CHECK((CAPABILITY_ALL & CAPABILITY_DISPLAY_CONTROL) == CAPABILITY_DISPLAY_CONTROL);
+    __CheckService(
+        "service:\n  capabilities: [display-control]\n  path: /service/test\n",
+        CAPABILITY_DISPLAY_CONTROL,
+        0
+    );
     puts("Service capability lists: following path, end of mapping, dependencies, empty, absent, "
-         "power-control and interrupt-host passed");
+         "power-control, interrupt-host and display-control passed");
 }
 
 // Reads a whole manifest file. The caller frees the text.

@@ -95,6 +95,10 @@ static int g_signalFailure;
 static XhciController_t g_cancelController;
 static XhciPortRegisters_t* g_ports;
 static size_t g_portCount;
+// Port Reset (PR) is write-one-to-set on a real controller. Each write of a 1
+// starts a reset, and the model finishes it at once: PR stays 0, the port is
+// enabled and Port Reset Change is set.
+static unsigned int g_portResetWrites[4];
 static unsigned int g_portEvents[4];
 static int g_mapCalls, g_unmapCalls, g_elementGrowths;
 static int g_elementCounts, g_elementFills;
@@ -459,6 +463,10 @@ __RecordMmio(
 
 static void (*g_beforeVolatileWrite)(volatile void*, uint32_t);
 
+// A register model can take a write over: it returns true when it has stored
+// the value itself (xhci_command_model.inc models the command ring this way).
+static bool (*g_volatileWriteModel)(volatile void*, uint32_t);
+
 void WriteVolatileMemory(volatile void* destination, void* source, size_t length)
 {
     size_t i;
@@ -468,6 +476,9 @@ void WriteVolatileMemory(volatile void* destination, void* source, size_t length
     CHECK(length == 4);
     if (g_beforeVolatileWrite != NULL) {
         g_beforeVolatileWrite(destination, value);
+    }
+    if (g_volatileWriteModel != NULL && g_volatileWriteModel(destination, value)) {
+        return;
     }
     if (g_startupRegisters != NULL && destination == &g_startupRegisters->UsbCommand) {
         if (value & XHCI_OP_USBCMD_HCRESET) {
@@ -492,6 +503,12 @@ void WriteVolatileMemory(volatile void* destination, void* source, size_t length
             old = g_ports[i].StatusControl;
             g_ports[i].StatusControl = (old & ~XHCI_PORT_STATUS_RW_MASK &
                 ~(value & XHCI_PORT_STATUS_CHANGE_BITS)) | (value & XHCI_PORT_STATUS_RW_MASK);
+            if (value & XHCI_PORT_STATUS_RESET) {
+                CHECK(i < 4);
+                g_portResetWrites[i]++;
+                g_ports[i].StatusControl = (g_ports[i].StatusControl & ~XHCI_PORT_STATUS_RESET) |
+                    XHCI_PORT_STATUS_ENABLED | XHCI_PORT_STATUS_RESET_CHANGE;
+            }
             return;
         }
     }
@@ -710,6 +727,103 @@ static void __TestShortCompletion(void)
     CHECK(XhciTransferHandleEvent(&controller, &event));
     CHECK(!transfer.Dma.HardwareActive && endpoint.TransferRing.Used == 0);
     for (i = 1; i < 4; i++) CHECK(descriptors[i].BytesTransferred == 0 && endpoint.TRBOwners[i] == NULL);
+    CHECK(endpoint.LastEventCode == XHCI_TRB_COMPLETION_SHORT_PACKET && endpoint.LastEventTrb == 0);
+
+    // xHCI 1.0 and later send a success event for the last TRB after a short
+    // packet. It is dropped quietly. A babble event for a TRB that no transfer
+    // owns is dropped too, but marks the endpoint, which prints it once.
+    event.Parameter = 0x100000030ULL;
+    event.Status = XHCI_TRB_COMPLETION_SUCCESS << 24;
+    CHECK(!XhciTransferHandleEvent(&controller, &event));
+    CHECK(endpoint.Reports == 0 && endpoint.LastEventTrb == 3);
+    event.Parameter = 0x100000000ULL;
+    event.Status = (3U << 24) | 36;
+    CHECK(!XhciTransferHandleEvent(&controller, &event));
+    CHECK(endpoint.Reports == XHCI_ENDPOINT_REPORT_DROPPED_EVENT);
+    CHECK(endpoint.LastEventCode == 3 && endpoint.LastEventLength == 36 && endpoint.LastEventTrb == 0);
+}
+
+// A device may use one number for its bulk OUT and bulk IN endpoints (0x01
+// and 0x81). Each direction has a context of its own (DCI 2 and 3), so the IN
+// transfer must not be queued on the OUT endpoint's ring, where the
+// controller would send it as OUT data.
+static void __TestEndpointDirections(void)
+{
+    XhciController_t     controller = { 0 };
+    UsbManagerTransfer_t out = { .Type = USBTRANSFER_TYPE_BULK, .Direction = USBTRANSFER_DIRECTION_OUT,
+        .MaxPacketSize = 512, .Address = { .PortAddress = 1, .DeviceAddress = 1, .EndpointAddress = 1 } };
+    UsbManagerTransfer_t in = out;
+    XhciEndpoint_t*      outEndpoint;
+    XhciEndpoint_t*      inEndpoint;
+
+    in.Direction = USBTRANSFER_DIRECTION_IN;
+    controller.Base.DmaContext = (struct DMAContext*)42;
+    outEndpoint = XhciEndpointGetOrCreate(&controller, &out);
+    inEndpoint = XhciEndpointGetOrCreate(&controller, &in);
+    CHECK(outEndpoint != NULL && inEndpoint != NULL && outEndpoint != inEndpoint);
+    CHECK(outEndpoint->DeviceContextIndex == 2 && inEndpoint->DeviceContextIndex == 3);
+    CHECK(XhciEndpointGetOrCreate(&controller, &in) == inEndpoint);
+    CHECK(XhciEndpointGetForTransfer(&controller, &out) == outEndpoint);
+
+    // A reset names only the number. It goes to the halted endpoint.
+    inEndpoint->State = XHCI_ENDPOINT_HALTED;
+    CHECK(XhciEndpointGet(&controller, &in.Address) == inEndpoint);
+    inEndpoint->State = XHCI_ENDPOINT_UNCONFIGURED;
+    CHECK(XhciEndpointDestroyAll(&controller) == OS_EOK && g_maps == 0);
+    puts("xHCI endpoints: OUT 0x01 and IN 0x81 get contexts of their own passed");
+}
+
+// A bulk TD of several TRBs tells the controller in each TRB how many
+// packets follow it (TD Size, bits 21:17), as Linux does. The last TRB says 0.
+static void __TestTransferDescriptorSize(void)
+{
+    struct TransferElement elements[3] = {
+        { .Type = TRANSFERELEMENT_TYPE_IN, .Length = 100 },
+        { .Type = TRANSFERELEMENT_TYPE_IN, .Length = 512 },
+        { .Type = TRANSFERELEMENT_TYPE_IN, .Length = 36 }
+    };
+    UsbManagerTransfer_t transfer = { .Type = USBTRANSFER_TYPE_BULK, .Direction = USBTRANSFER_DIRECTION_IN,
+        .MaxPacketSize = 512, .Elements = elements, .ElementCount = 3 };
+    XhciTrb_t trb;
+
+    __BuildTrb(&transfer, 0, &trb);
+    CHECK(((trb.Status >> 17) & 0x1F) == 2 && (trb.Status & 0x1FFFF) == 100);
+    __BuildTrb(&transfer, 1, &trb);
+    CHECK(((trb.Status >> 17) & 0x1F) == 1);
+    __BuildTrb(&transfer, 2, &trb);
+    CHECK(((trb.Status >> 17) & 0x1F) == 0 && (trb.Control & XHCI_TRB_CONTROL_IOC));
+
+    transfer.ElementCount = 1;
+    __BuildTrb(&transfer, 0, &trb);
+    CHECK(trb.Status == 100);
+    puts("xHCI TD size: packets left after each TRB of a bulk TD passed");
+}
+
+// The report of a cancelled transfer reads the endpoint context that the
+// controller wrote when it stopped the endpoint. It needs a cancelled
+// transfer on the endpoint, and it is made once per endpoint.
+static void __TestCancelReport(void)
+{
+    XhciController_t         controller = { .ContextSize = 64 };
+    XhciDevice_t             device = { .SlotId = 1 };
+    XhciEndpoint_t           endpoint = { .SlotId = 1, .DeviceContextIndex = 3, .Device = &device };
+    XhciTransferDescriptor_t descriptor = { .FirstTrbIndex = 1, .TransferLength = 13 };
+    uint8_t                  context[4 * 64] = { 0 };
+    reg32_t*                 endpointContext = (reg32_t*)&context[3 * 64];
+
+    device.DeviceContext = context;
+    endpoint.TransferRing.DeviceBase = 0x100000000ULL;
+    endpointContext[0] = 2;
+    endpointContext[2] = 0x10 | 1;
+    endpointContext[3] = 1;
+    CHECK(XhciEndpointEnqueueTransfer(&endpoint, &descriptor) == OS_EOK);
+    XhciEndpointReportCancel(&controller, &endpoint, XHCI_TRB_COMPLETION_SUCCESS);
+    CHECK(endpoint.Reports == 0);
+    descriptor.Flags |= XHCI_TD_FLAG_CANCELLED;
+    XhciEndpointReportCancel(&controller, &endpoint, 19);
+    CHECK(endpoint.Reports == XHCI_ENDPOINT_REPORT_CANCEL);
+    XhciEndpointDequeueTransfer(&endpoint, &descriptor);
+    puts("xHCI cancel report: endpoint context read once, only with a cancelled transfer passed");
 }
 
 static void
@@ -743,6 +857,53 @@ __TestRootDeviceContext(void)
     CHECK(g_maps == 0);
 }
 
+// Endpoint contexts against xhci_endpoint_init in Linux: a high-speed
+// interrupt endpoint with three packets per microframe gets Max Burst 2 and
+// a Max ESIT Payload of 3072 bytes, full-speed interrupt intervals round
+// down to a power of two between 1 ms and 128 ms, and bulk endpoints have no
+// interval and no service interval payload.
+static void
+__TestEndpointContext(void)
+{
+    XhciEndpoint_t       endpoint = { 0 };
+    UsbManagerTransfer_t transfer = { .Type = USBTRANSFER_TYPE_INTERRUPT,
+        .Direction = USBTRANSFER_DIRECTION_IN, .Speed = USBSPEED_HIGH, .MaxPacketSize = 1024 };
+    reg32_t              context[8];
+
+    transfer.TData.Periodic.Bandwith = 2;
+    transfer.TData.Periodic.Interval = 4;
+    memset(context, 0, sizeof(context));
+    __BuildEndpointContext(&endpoint, &transfer, context);
+    CHECK(((context[0] >> 16) & 0xFF) == 3 && (context[0] >> 24) == 0);
+    CHECK(((context[1] >> 8) & 0xFF) == 2 && (context[1] >> 16) == 1024);
+    CHECK((context[4] >> 16) == 3072 && (context[4] & 0xFFFF) == 3072);
+
+    // A payload above 65535 bytes needs the high byte in dword 0.
+    transfer.Type = USBTRANSFER_TYPE_ISOC;
+    transfer.Speed = USBSPEED_SUPER;
+    transfer.MaxPacketSize = 1024;
+    transfer.TData.Periodic.Bandwith = 63;
+    __BuildEndpointContext(&endpoint, &transfer, context);
+    CHECK((context[0] >> 24) == 1 && (context[4] >> 16) == 0 && (context[4] & 0xFFFF) == 0xFFFF);
+
+    CHECK(__EndpointIntervalField(USBSPEED_FULL, USBTRANSFER_TYPE_INTERRUPT, 1) == 3);
+    CHECK(__EndpointIntervalField(USBSPEED_FULL, USBTRANSFER_TYPE_INTERRUPT, 10) == 6);
+    CHECK(__EndpointIntervalField(USBSPEED_LOW, USBTRANSFER_TYPE_INTERRUPT, 16) == 7);
+    CHECK(__EndpointIntervalField(USBSPEED_FULL, USBTRANSFER_TYPE_INTERRUPT, 255) == 10);
+    CHECK(__EndpointIntervalField(USBSPEED_FULL, USBTRANSFER_TYPE_ISOC, 1) == 3);
+    CHECK(__EndpointIntervalField(USBSPEED_HIGH, USBTRANSFER_TYPE_INTERRUPT, 4) == 3);
+
+    transfer.Type = USBTRANSFER_TYPE_BULK;
+    transfer.Speed = USBSPEED_HIGH;
+    transfer.MaxPacketSize = 512;
+    transfer.TData.Periodic.Bandwith = 0;
+    transfer.TData.Periodic.Interval = 0;
+    __BuildEndpointContext(&endpoint, &transfer, context);
+    CHECK(context[0] == 0 && ((context[1] >> 8) & 0xFF) == 0 && ((context[1] >> 3) & 7) == XHCI_EP_TYPE_BULK_IN);
+    CHECK((context[1] >> 16) == 512 && context[4] == 512);
+    puts("xHCI endpoint context: high-speed burst, service interval payload, frame intervals and bulk passed");
+}
+
 #include "xhci_control_stages_test.inc"
 #include "xhci_enumeration_test.inc"
 #include "xhci_dma_reuse_test.inc"
@@ -767,6 +928,7 @@ int main(void)
     __TestStartupPorts();
     __TestHubRoutes();
     __TestRootDeviceContext();
+    __TestEndpointContext();
     __TestFastHandler();
     __TestCompletedCancel();
     __TestRing();
@@ -774,6 +936,9 @@ int main(void)
     __TestControl();
     __TestControlStages();
     __TestShortCompletion();
+    __TestCancelReport();
+    __TestEndpointDirections();
+    __TestTransferDescriptorSize();
     __TestPeriodicReuse();
     __TestReuseFailures();
     __TestLinearDescriptorChain();

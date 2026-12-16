@@ -1685,12 +1685,612 @@ __TestMmu500Survey(void)
     CHECK(__SameText(text, L"  8da0/f T3"));
 }
 
+// The input pages (stage N0). The expected addresses are written out in full
+// from docs/acpi-input-design.md ("The first diagnostic step") and the
+// Linux files it names, so a typo in gDiagnosticsInputRegisters fails here.
+static const struct {
+    enum DiagnosticsInputKind Kind;
+    UINT32                    Subject;
+    UINT64                    Address;
+} g_inputExpected[DIAGNOSTICS_INPUT_REGISTERS] = {
+    { DiagnosticsInputPinControl, 3, 0xF103000 },
+    { DiagnosticsInputPinLevel, 3, 0xF103004 },
+    { DiagnosticsInputPinInterrupt, 3, 0xF103008 },
+    { DiagnosticsInputPinControl, 43, 0xF12B000 },
+    { DiagnosticsInputPinLevel, 43, 0xF12B004 },
+    { DiagnosticsInputPinInterrupt, 43, 0xF12B008 },
+    { DiagnosticsInputPinControl, 67, 0xF143000 },
+    { DiagnosticsInputPinLevel, 67, 0xF143004 },
+    { DiagnosticsInputPinInterrupt, 67, 0xF143008 },
+    { DiagnosticsInputPinControl, 92, 0xF15C000 },
+    { DiagnosticsInputPinLevel, 92, 0xF15C004 },
+    { DiagnosticsInputPinInterrupt, 92, 0xF15C008 },
+    { DiagnosticsInputPinControl, 0, 0xF100000 },
+    { DiagnosticsInputPinControl, 1, 0xF101000 },
+    { DiagnosticsInputPinControl, 40, 0xF128000 },
+    { DiagnosticsInputPinControl, 41, 0xF129000 },
+    { DiagnosticsInputPinControl, 76, 0xF14C000 },
+    { DiagnosticsInputPinControl, 77, 0xF14D000 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineI2c1, 0x128004 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc11, 0x1B327C },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc20, 0x1B4290 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineI2c1, 0x1C542C },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineI2c1, 0x1C5430 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineI2c1, 0x1C5434 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineI2c1, 0x1C5448 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc11, 0x1C517C },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc11, 0x1C5180 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc11, 0x1C5184 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc11, 0x1C5198 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc20, 0x1C52D4 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc20, 0x1C52D8 },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc20, 0x1C52DC },
+    { DiagnosticsInputClockBranch, DiagnosticsInputEngineIc20, 0x1C52F0 },
+    { DiagnosticsInputPdcVersion, 0, 0xB221000 },
+    { DiagnosticsInputPdcParameters, 0, 0xB22100C },
+    { DiagnosticsInputPdcConfig, 132, 0xB220320 },
+    { DiagnosticsInputPdcConfig, 115, 0xB2202DC },
+    { DiagnosticsInputPdcConfig, 192, 0xB220410 },
+    { DiagnosticsInputPdcConfig, 182, 0xB2203E8 },
+    { DiagnosticsInputPdcConfig, 186, 0xB2203F8 },
+    { DiagnosticsInputEngineFirmware, DiagnosticsInputEngineIc20, 0x88C068 },
+    { DiagnosticsInputEngineInterface, DiagnosticsInputEngineIc20, 0x88C064 },
+    { DiagnosticsInputEngineTxFifo, DiagnosticsInputEngineIc20, 0x88CE24 },
+    { DiagnosticsInputEngineRxFifo, DiagnosticsInputEngineIc20, 0x88CE28 },
+    { DiagnosticsInputEngineStatus, DiagnosticsInputEngineIc20, 0x88C040 },
+    { DiagnosticsInputEngineFirmware, DiagnosticsInputEngineI2c1, 0xB80068 },
+    { DiagnosticsInputEngineInterface, DiagnosticsInputEngineI2c1, 0xB80064 },
+    { DiagnosticsInputEngineTxFifo, DiagnosticsInputEngineI2c1, 0xB80E24 },
+    { DiagnosticsInputEngineRxFifo, DiagnosticsInputEngineI2c1, 0xB80E28 },
+    { DiagnosticsInputEngineStatus, DiagnosticsInputEngineI2c1, 0xB80040 },
+    { DiagnosticsInputEngineFirmware, DiagnosticsInputEngineIc11, 0xA88068 },
+    { DiagnosticsInputEngineInterface, DiagnosticsInputEngineIc11, 0xA88064 },
+    { DiagnosticsInputEngineTxFifo, DiagnosticsInputEngineIc11, 0xA88E24 },
+    { DiagnosticsInputEngineRxFifo, DiagnosticsInputEngineIc11, 0xA88E28 },
+    { DiagnosticsInputEngineStatus, DiagnosticsInputEngineIc11, 0xA88040 }
+};
+
+#define TEST_INPUT_EVENTS 256
+
+// One call the read plan made: an announce or a read of a table row.
+enum __InputEventType {
+    __InputEventAnnounce,
+    __InputEventRead
+};
+
+static struct {
+    enum __InputEventType                  Type;
+    const struct DiagnosticsInputRegister* Register;
+} g_inputEvents[TEST_INPUT_EVENTS];
+static UINT32 g_inputEventCount;
+
+// Register values the fake read returns, by address. Any other address reads
+// g_inputDefault.
+static struct {
+    UINT64 Address;
+    UINT32 Value;
+} g_inputValues[16];
+static UINT32 g_inputValueCount;
+static UINT32 g_inputDefault;
+
+static VOID
+__InputTestAnnounce(
+    VOID*                                  Context,
+    const struct DiagnosticsInputRegister* Register)
+{
+    CHECK(Context == (VOID*)g_inputEvents);
+    CHECK(g_inputEventCount < TEST_INPUT_EVENTS);
+    g_inputEvents[g_inputEventCount].Type = __InputEventAnnounce;
+    g_inputEvents[g_inputEventCount].Register = Register;
+    g_inputEventCount++;
+}
+
+static UINT32
+__InputTestRead(
+    VOID*                                  Context,
+    const struct DiagnosticsInputRegister* Register)
+{
+    UINT32 index;
+
+    CHECK(Context == (VOID*)g_inputEvents);
+    CHECK(g_inputEventCount < TEST_INPUT_EVENTS);
+    g_inputEvents[g_inputEventCount].Type = __InputEventRead;
+    g_inputEvents[g_inputEventCount].Register = Register;
+    g_inputEventCount++;
+    for (index = 0; index < g_inputValueCount; index++) {
+        if (g_inputValues[index].Address == Register->Address) {
+            return g_inputValues[index].Value;
+        }
+    }
+    return g_inputDefault;
+}
+
+static void
+__InputSetValue(
+    UINT64 address,
+    UINT32 value)
+{
+    CHECK(g_inputValueCount < sizeof(g_inputValues) / sizeof(g_inputValues[0]));
+    g_inputValues[g_inputValueCount].Address = address;
+    g_inputValues[g_inputValueCount].Value = value;
+    g_inputValueCount++;
+}
+
+static void
+__InputResetFake(
+    UINT32 value)
+{
+    g_inputEventCount = 0;
+    g_inputValueCount = 0;
+    g_inputDefault = value;
+}
+
+// Reads one block of a table through the fake and checks the order: every
+// read comes right after the announce of the same row, and every announce
+// is followed by its read. Returns the number of registers read.
+static UINT32
+__InputReadChecked(
+    const struct DiagnosticsInputRegister* table,
+    UINT32                                 count,
+    enum DiagnosticsInputBlock             block,
+    const struct DiagnosticsInputReads*    clocks,
+    struct DiagnosticsInputReads*          reads)
+{
+    UINT32 index;
+
+    g_inputEventCount = 0;
+    DiagnosticsReadInputBlock(table, count, block, clocks, __InputTestAnnounce, __InputTestRead,
+        (VOID*)g_inputEvents, reads);
+    CHECK(g_inputEventCount % 2 == 0);
+    for (index = 0; index < g_inputEventCount; index += 2) {
+        CHECK(g_inputEvents[index].Type == __InputEventAnnounce);
+        CHECK(g_inputEvents[index + 1].Type == __InputEventRead);
+        CHECK(g_inputEvents[index].Register == g_inputEvents[index + 1].Register);
+        CHECK(DiagnosticsInputBlockOf(g_inputEvents[index].Register->Kind) == block);
+    }
+    return g_inputEventCount / 2;
+}
+
+// The address table against the design, the block order and the reserved
+// pins.
+static void
+__TestInputTable(void)
+{
+    const struct DiagnosticsInputRegister* row;
+    UINT32                                 index;
+    UINT32                                 gpio;
+    UINT32                                 engine;
+    UINT32                                 clocks;
+    enum DiagnosticsInputBlock             previous = DiagnosticsInputPins;
+
+    for (index = 0; index < DIAGNOSTICS_INPUT_REGISTERS; index++) {
+        row = &gDiagnosticsInputRegisters[index];
+        CHECK(row->Kind == g_inputExpected[index].Kind);
+        CHECK(row->Subject == g_inputExpected[index].Subject);
+        CHECK(row->Address == g_inputExpected[index].Address);
+        CHECK(row->Name && __TextLength(row->Name) <= 16 && row->User);
+
+        // Blocks are read in order and each block is one stretch of rows.
+        CHECK(DiagnosticsInputBlockOf(row->Kind) >= previous);
+        previous = DiagnosticsInputBlockOf(row->Kind);
+        if (previous == DiagnosticsInputPins) {
+            CHECK(!DiagnosticsInputPinReserved(row->Subject));
+            CHECK((row->Address - 0xF100000ULL) / 0x1000U == row->Subject);
+        }
+    }
+
+    // The summary shows the first four pins: the four interrupt lines.
+    for (index = 0; index < 12; index++) {
+        CHECK(index % 3 != 0 || gDiagnosticsInputRegisters[index].Kind == DiagnosticsInputPinControl);
+        CHECK(index % 3 != 2 || gDiagnosticsInputRegisters[index].Kind == DiagnosticsInputPinInterrupt);
+    }
+
+    // Five clocks per engine: its own and four of its wrapper.
+    for (engine = 0; engine < DiagnosticsInputEngineCount; engine++) {
+        clocks = 0;
+        for (index = 0; index < DIAGNOSTICS_INPUT_REGISTERS; index++) {
+            clocks += gDiagnosticsInputRegisters[index].Kind == DiagnosticsInputClockBranch &&
+                gDiagnosticsInputRegisters[index].Subject == engine;
+        }
+        CHECK(clocks == 5);
+    }
+
+    // The reserved pins of Linux's device tree for the laptop.
+    for (gpio = 0; gpio < 251; gpio++) {
+        CHECK(DiagnosticsInputPinReserved(gpio) == ((gpio >= 4 && gpio <= 7) || gpio == 10 || gpio == 11 ||
+            (gpio >= 44 && gpio <= 47) || gpio == 65 || gpio == 90));
+    }
+    CHECK(__SameText(DiagnosticsInputEngineName(DiagnosticsInputEngineIc20), L"IC20"));
+    CHECK(__SameText(DiagnosticsInputEngineName(DiagnosticsInputEngineI2c1), L"I2C1"));
+    CHECK(__SameText(DiagnosticsInputEngineName(DiagnosticsInputEngineIc11), L"IC11"));
+}
+
+// The read plan: the announce before every read, reserved pins, the clock
+// rule of the engines and the PDC version rule.
+static void
+__TestInputReadPlan(void)
+{
+    static const struct DiagnosticsInputRegister reserved[] = {
+        { DiagnosticsInputPinControl, 5,  L"reserved", L"", 0xF105000 },
+        { DiagnosticsInputPinControl, 3,  L"page 44",  L"", 0xF12C000 },
+        { DiagnosticsInputPinLevel,   90, L"tpm",      L"", 0xF15A004 },
+        { DiagnosticsInputPinControl, 3,  L"outside",  L"", 0x10000000 },
+        { DiagnosticsInputPinControl, 3,  L"below",    L"", 0x0F0FF000 },
+        { DiagnosticsInputPinControl, 3,  L"fine",     L"", 0xF103000 }
+    };
+    struct DiagnosticsInputReads clocks;
+    struct DiagnosticsInputReads reads;
+    UINT32                       index;
+    UINT32                       count;
+
+    // The pins: 18 registers, all of the pin block and nothing else.
+    memset(&reads, 0, sizeof(reads));
+    reads.State[DIAGNOSTICS_INPUT_REGISTERS - 1] = DiagnosticsInputRead;
+    __InputResetFake(0x3);
+    count = __InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputPins,
+        NULL, &reads);
+    CHECK(count == 18);
+    for (index = 0; index < 18; index++) {
+        CHECK(reads.State[index] == DiagnosticsInputRead && reads.Value[index] == 0x3);
+    }
+    CHECK(reads.State[18] == DiagnosticsInputNotRead);
+    CHECK(reads.State[DIAGNOSTICS_INPUT_REGISTERS - 1] == DiagnosticsInputRead);
+
+    // A reserved pin by number or by address page, and addresses outside the
+    // TLMM, are never announced or read.
+    memset(&reads, 0, sizeof(reads));
+    count = __InputReadChecked(reserved, 6, DiagnosticsInputPins, NULL, &reads);
+    CHECK(count == 1 && g_inputEvents[0].Register == &reserved[5]);
+    for (index = 0; index < 5; index++) {
+        CHECK(reads.State[index] == DiagnosticsInputReservedPin);
+    }
+
+    // The clocks, all on. Then every engine is read.
+    memset(&clocks, 0, sizeof(clocks));
+    __InputResetFake(0x1);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputClocks,
+        NULL, &clocks) == 15);
+    for (index = 0; index < DiagnosticsInputEngineCount; index++) {
+        CHECK(DiagnosticsInputEngineClocking(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &clocks,
+            index) == DiagnosticsInputClocked);
+    }
+    memset(&reads, 0, sizeof(reads));
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputEngines,
+        &clocks, &reads) == 15);
+
+    // Without the clock answers no engine is read.
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputEngines,
+        NULL, &reads) == 0);
+    CHECK(reads.State[40] == DiagnosticsInputClockOff);
+
+    // IC20's core_2x off: IC20 is not read, I2C1 and IC11 are.
+    __InputResetFake(0x1);
+    __InputSetValue(0x1C52F0, 0x80000001U);
+    __InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputClocks, NULL,
+        &clocks);
+    CHECK(DiagnosticsInputEngineClocking(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &clocks,
+        DiagnosticsInputEngineIc20) == DiagnosticsInputClockIsOff);
+    count = __InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputEngines,
+        &clocks, &reads);
+    CHECK(count == 10);
+    for (index = 0; index < g_inputEventCount; index++) {
+        CHECK(g_inputEvents[index].Register->Subject != DiagnosticsInputEngineIc20);
+    }
+    for (index = 40; index < 45; index++) {
+        CHECK(reads.State[index] == DiagnosticsInputClockOff);
+    }
+    CHECK(reads.State[45] == DiagnosticsInputRead && reads.State[54] == DiagnosticsInputRead);
+
+    // The engine's own clock off, or all bits set (no answer): not read.
+    __InputResetFake(0x1);
+    __InputSetValue(0x128004, 0x80000000U);
+    __InputSetValue(0x1C5180, MAX_UINT32);
+    __InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputClocks, NULL,
+        &clocks);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputEngines,
+        &clocks, &reads) == 5);
+    CHECK(reads.State[40] == DiagnosticsInputRead && reads.State[45] == DiagnosticsInputClockOff);
+    CHECK(reads.State[50] == DiagnosticsInputClockOff);
+
+    // A clock that was not read keeps its engine unread, even when the
+    // others are on.
+    __InputResetFake(0x1);
+    __InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputClocks, NULL,
+        &clocks);
+    clocks.State[32] = DiagnosticsInputNotRead;
+    clocks.Value[32] = 0;
+    CHECK(DiagnosticsInputEngineClocking(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &clocks,
+        DiagnosticsInputEngineIc20) == DiagnosticsInputClockNotRead);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputEngines,
+        &clocks, &reads) == 10);
+    CHECK(reads.State[40] == DiagnosticsInputClockOff);
+
+    // An engine without any clock row is never read.
+    CHECK(DiagnosticsInputEngineClocking(gDiagnosticsInputRegisters, 18, &clocks, DiagnosticsInputEngineIc20) ==
+        DiagnosticsInputNoClocks);
+    CHECK(DiagnosticsInputEngineClocking(&gDiagnosticsInputRegisters[40], 15, &clocks,
+        DiagnosticsInputEngineIc20) == DiagnosticsInputNoClocks);
+
+    // The PDC: version 3.2 reads the five pins, an older version or no
+    // answer reads only the version and IRQ_PARAM.
+    memset(&reads, 0, sizeof(reads));
+    __InputResetFake(0x8);
+    __InputSetValue(0xB221000, 0x30200);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputPdc, NULL,
+        &reads) == 7);
+    __InputResetFake(0x8);
+    __InputSetValue(0xB221000, 0x30100);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputPdc, NULL,
+        &reads) == 2);
+    CHECK(reads.State[35] == DiagnosticsInputOldPdc && reads.State[39] == DiagnosticsInputOldPdc);
+    __InputResetFake(0x8);
+    __InputSetValue(0xB221000, MAX_UINT32);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputPdc, NULL,
+        &reads) == 2);
+    __InputResetFake(0x8);
+    __InputSetValue(0xB221000, 0x40000);
+    CHECK(__InputReadChecked(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, DiagnosticsInputPdc, NULL,
+        &reads) == 7);
+}
+
+static void
+__CheckInputText(
+    enum DiagnosticsInputKind kind,
+    UINT32                    value,
+    CONST CHAR16*             expected)
+{
+    struct DiagnosticsInputRegister row = { kind, 0, L"test", L"", 0 };
+    CHAR16                          text[DIAGNOSTICS_DECODE_LENGTH];
+
+    DiagnosticsDescribeInputRegister(&row, value, text);
+    CHECK(__TextLength(text) <= 79);
+    CHECK(__SameText(text, expected));
+}
+
+// The register decoders, one value for each state of each field.
+static void
+__TestInputDecoders(void)
+{
+    __CheckInputText(DiagnosticsInputPinControl, 0x3, L"func 0 (GPIO), input, pull up, 2 mA");
+    __CheckInputText(DiagnosticsInputPinControl, 0x2C7, L"func 1, output, pull up, 8 mA");
+    __CheckInputText(DiagnosticsInputPinControl, 0x1C0, L"func 0 (GPIO), input, no pull, 16 mA");
+    __CheckInputText(DiagnosticsInputPinControl, 0x3D, L"func 15, input, pull down, 2 mA");
+    __CheckInputText(DiagnosticsInputPinControl, 0x2, L"func 0 (GPIO), input, keeper, 2 mA");
+    __CheckInputText(DiagnosticsInputPinControl, 0x1803, L"func 0 (GPIO), input, pull up, 2 mA, eGPIO: apps");
+    __CheckInputText(DiagnosticsInputPinControl, 0x0803, L"func 0 (GPIO), input, pull up, 2 mA, eGPIO: island");
+    __CheckInputText(DiagnosticsInputPinControl, 0x1003, L"func 0 (GPIO), input, pull up, 2 mA");
+    __CheckInputText(DiagnosticsInputPinLevel, 0x1, L"reads 1 (high), output value 0");
+    __CheckInputText(DiagnosticsInputPinLevel, 0x2, L"reads 0 (low), output value 1");
+    __CheckInputText(DiagnosticsInputPinInterrupt, 0x61, L"enabled, level low, to apps");
+    __CheckInputText(DiagnosticsInputPinInterrupt, 0x73, L"enabled, level high, raw status on, to apps");
+    __CheckInputText(DiagnosticsInputPinInterrupt, 0x0A, L"disabled, falling edge, target 0");
+    __CheckInputText(DiagnosticsInputPinInterrupt, 0x26, L"disabled, rising edge, target 1");
+    __CheckInputText(DiagnosticsInputPinInterrupt, 0xED, L"enabled, both edges, target 7");
+    __CheckInputText(DiagnosticsInputClockBranch, 0x80000000U, L"OFF (CLK_OFF 1)");
+    __CheckInputText(DiagnosticsInputClockBranch, 0x1, L"on (CLK_OFF 0), enable bit 1");
+    __CheckInputText(DiagnosticsInputClockBranch, 0x80000002U, L"OFF (CLK_OFF 1), hardware gating (HW_CTL 1)");
+    __CheckInputText(DiagnosticsInputPdcVersion, 0x30200, L"version 3.2.0, 3.2 layout");
+    __CheckInputText(DiagnosticsInputPdcVersion, 0x30101, L"version 3.1.1, older layout: IRQ_CFG not read");
+    __CheckInputText(DiagnosticsInputPdcParameters, 0x2898, L"152 SPI lines, 40 GPIO lines");
+    __CheckInputText(DiagnosticsInputPdcConfig, 0x8, L"level low, enabled");
+    __CheckInputText(DiagnosticsInputPdcConfig, 0x2, L"falling edge, disabled");
+    __CheckInputText(DiagnosticsInputPdcConfig, 0x1C, L"level high, enabled, GPIO masked");
+    __CheckInputText(DiagnosticsInputPdcConfig, 0x2E, L"rising edge, enabled, GPIO status set");
+    __CheckInputText(DiagnosticsInputPdcConfig, 0x7, L"both edges, disabled");
+    __CheckInputText(DiagnosticsInputPdcConfig, 0x9, L"reserved type, enabled");
+    __CheckInputText(DiagnosticsInputEngineFirmware, 0x0312, L"protocol 3 (I2C), firmware 0x12");
+    __CheckInputText(DiagnosticsInputEngineFirmware, 0x0205, L"protocol 2 (UART), firmware 0x5");
+    __CheckInputText(DiagnosticsInputEngineFirmware, 0x0900, L"protocol 9 (unknown), firmware 0x0");
+    __CheckInputText(DiagnosticsInputEngineInterface, 0x0, L"FIFOs on");
+    __CheckInputText(DiagnosticsInputEngineInterface, 0x1, L"FIFOs OFF: only GPI DMA moves data");
+    __CheckInputText(DiagnosticsInputEngineTxFifo, 0x20100000U, L"TX FIFO 16 words of 32 bits");
+    __CheckInputText(DiagnosticsInputEngineTxFifo, 0x20C00000U, L"TX FIFO 0 (192 on QUP 3.10+) words of 32 bits");
+    __CheckInputText(DiagnosticsInputEngineRxFifo, 0x08400000U, L"RX FIFO 0 (64 on QUP 3.10+) words of 8 bits");
+    __CheckInputText(DiagnosticsInputEngineStatus, 0x0, L"main idle, second idle");
+    __CheckInputText(DiagnosticsInputEngineStatus, 0x1001, L"main command running, second command running");
+}
+
+// Sets every register of the table as read with the value the fake returns
+// for it, so the answer lines can be checked.
+static void
+__InputReadAll(
+    struct DiagnosticsInputReads* reads)
+{
+    UINT32 index;
+
+    for (index = 0; index < DIAGNOSTICS_INPUT_REGISTERS; index++) {
+        reads->State[index] = DiagnosticsInputRead;
+        reads->Value[index] = __InputTestRead((VOID*)g_inputEvents, &gDiagnosticsInputRegisters[index]);
+    }
+    g_inputEventCount = 0;
+}
+
+// The answer lines and the I9 answer.
+static void
+__TestInputAnswers(void)
+{
+    struct DiagnosticsInputReads reads;
+    CHAR16                       text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT32                       cursor;
+    UINT32                       lines;
+
+    // Pins: the touchpad line as firmware should leave it, ECAP's pin in
+    // function 1, the keyboard's pin as an output, the lid not read.
+    __InputResetFake(0x7);
+    __InputSetValue(0xF103000, 0x3);
+    __InputSetValue(0xF103004, 0x1);
+    __InputSetValue(0xF103008, 0x61);
+    __InputSetValue(0xF12B000, 0x7);
+    __InputSetValue(0xF12B004, 0x0);
+    __InputSetValue(0xF12B008, 0x0A);
+    __InputSetValue(0xF143000, 0x203);
+    __InputSetValue(0xF101000, 0x3);
+    __InputSetValue(0xF128000, MAX_UINT32);
+    __InputSetValue(0xF129000, 0xB);
+    __InputReadAll(&reads);
+    reads.State[9] = DiagnosticsInputNotRead;
+    reads.State[16] = DiagnosticsInputReservedPin;
+    cursor = 0;
+    lines = 0;
+    while (DiagnosticsInputPinLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads, &cursor,
+        text)) {
+        lines++;
+        CHECK(__TextLength(text) <= 79);
+        switch (lines) {
+            case 1:
+                CHECK(__SameText(text, L"GPIO 3 TCPD int: GPIO input, reads 1, pull up, int on, level low"));
+                break;
+            case 2:
+                CHECK(__SameText(text, L"GPIO 43 ECAP int: func 1, NOT GPIO, reads 0, pull up, int off, falling edge"));
+                break;
+            case 3:
+                CHECK(__SameText(text, L"GPIO 67 ECKB int: GPIO OUTPUT, reads 1, pull up, int on, rising edge"));
+                break;
+            case 4:
+                CHECK(__SameText(text, L"GPIO 92 lid int: not read"));
+                break;
+            case 5:
+                CHECK(__SameText(text, L"GPIO 0 I2C1 SDA: func 1 (I2C), pull up"));
+                break;
+            case 6:
+                CHECK(__SameText(text, L"GPIO 1 I2C1 SCL: NOT I2C: func 0, pull up"));
+                break;
+            case 7:
+                CHECK(__SameText(text, L"GPIO 40 IC11 SDA: all bits set, no answer"));
+                break;
+            case 8:
+                CHECK(__SameText(text, L"GPIO 41 IC11 SCL: NOT I2C: func 2, pull up"));
+                break;
+            case 9:
+                CHECK(__SameText(text, L"GPIO 76 IC20 SDA: not read, reserved pin"));
+                break;
+            default:
+                break;
+        }
+    }
+    CHECK(lines == 10 && cursor == DIAGNOSTICS_INPUT_REGISTERS);
+
+    // Clocks: all on, two off (one under hardware gating), one not read.
+    __InputResetFake(0x1);
+    __InputReadAll(&reads);
+    DiagnosticsInputClockLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineIc20, text);
+    CHECK(__SameText(text, L"IC20: all 5 clocks on"));
+    reads.Value[30] = 0x80000002U;
+    reads.Value[32] = 0x80000000U;
+    DiagnosticsInputClockLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineIc20, text);
+    CHECK(__SameText(text, L"IC20: OFF: s_ahb (HW_CTL), core_2x"));
+    reads.State[20] = DiagnosticsInputNotRead;
+    DiagnosticsInputClockLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineIc20, text);
+    CHECK(__SameText(text, L"IC20: OFF: s_ahb (HW_CTL), core_2x, 1 of 5 clocks not read"));
+    DiagnosticsInputClockLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineI2c1, text);
+    CHECK(__SameText(text, L"I2C1: all 5 clocks on"));
+    reads.State[21] = DiagnosticsInputNotRead;
+    DiagnosticsInputClockLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineI2c1, text);
+    CHECK(__SameText(text, L"I2C1: 1 of 5 clocks not read"));
+    DiagnosticsInputClockLine(gDiagnosticsInputRegisters, 18, &reads, DiagnosticsInputEngineI2c1, text);
+    CHECK(__SameText(text, L"I2C1: no clock in the table"));
+
+    // The PDC: the I9 answer and the line of each pin.
+    __InputResetFake(0x8);
+    __InputReadAll(&reads);
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcUsable);
+    reads.Value[36] = 0xA;
+    reads.Value[37] = 0xF;
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcUsable);
+    reads.Value[38] = 0xE;
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcNotUsable);
+    reads.Value[38] = 0x0;
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcNotUsable);
+    reads.Value[38] = 0xC;
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcNotUsable);
+    reads.Value[38] = MAX_UINT32;
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcNotUsable);
+    reads.State[39] = DiagnosticsInputOldPdc;
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads) ==
+        DiagnosticsInputPdcNotKnown);
+    CHECK(DiagnosticsInputPdcUsability(gDiagnosticsInputRegisters, 18, &reads) == DiagnosticsInputPdcNotKnown);
+    cursor = 0;
+    lines = 0;
+    while (DiagnosticsInputPdcLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads, &cursor,
+        text)) {
+        lines++;
+        CHECK(__TextLength(text) <= 79);
+        switch (lines) {
+            case 1:
+                CHECK(__SameText(text, L"ECKB GPIO 67 PDC 132: level low, enabled, usable, GIC level high"));
+                break;
+            case 2:
+                CHECK(__SameText(text, L"TCPD GPIO 3 PDC 115: falling edge, enabled, usable, GIC rising edge"));
+                break;
+            case 3:
+                CHECK(__SameText(text, L"ECAP GPIO 43 PDC 192: both edges, enabled, usable, GIC rising edge"));
+                break;
+            case 4:
+                CHECK(__SameText(text, L"lid GPIO 92 PDC 182: all bits set, no answer"));
+                break;
+            default:
+                CHECK(__SameText(text, L"ECGE GPIO 66 PDC 186: not read, PDC older than 3.2 or no answer"));
+                break;
+        }
+    }
+    CHECK(lines == 5);
+    reads.Value[35] = 0xE;
+    reads.Value[36] = 0x4;
+    cursor = 0;
+    CHECK(DiagnosticsInputPdcLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads, &cursor, text));
+    CHECK(__SameText(text, L"ECKB GPIO 67 PDC 132: rising edge, enabled, NOT usable, GIC rising edge"));
+    CHECK(DiagnosticsInputPdcLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads, &cursor, text));
+    CHECK(__SameText(text, L"TCPD GPIO 3 PDC 115: level high, DISABLED, NOT usable, GIC level high"));
+
+    // The engines: I2C with FIFOs, another protocol with FIFOs off, and one
+    // not read.
+    __InputResetFake(0x0);
+    __InputSetValue(0x88C068, 0x0312);
+    __InputSetValue(0x88CE24, 0x20100000U);
+    __InputSetValue(0x88CE28, 0x20100000U);
+    __InputSetValue(0xB80068, 0x0205);
+    __InputSetValue(0xB80064, 0x1);
+    __InputSetValue(0xB80E24, 0x08400000U);
+    __InputSetValue(0xB80E28, 0x08400000U);
+    __InputSetValue(0xB80040, 0x1);
+    __InputReadAll(&reads);
+    DiagnosticsInputEngineLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineIc20, text);
+    CHECK(__SameText(text, L"IC20: I2C, FIFOs on, TX 16, RX 16 words of 32 bits, idle"));
+    DiagnosticsInputEngineLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineI2c1, text);
+    CHECK(__TextLength(text) <= 79);
+    CHECK(__SameText(text, L"I2C1: NOT I2C (UART), FIFOs OFF, TX 0 or 64, RX 0 or 64 words of 8 bits, busy"));
+    reads.State[50] = DiagnosticsInputClockOff;
+    DiagnosticsInputEngineLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineIc11, text);
+    CHECK(__SameText(text, L"IC11: not read, a clock is off or was not read"));
+    reads.State[50] = DiagnosticsInputRead;
+    reads.Value[50] = MAX_UINT32;
+    DiagnosticsInputEngineLine(gDiagnosticsInputRegisters, DIAGNOSTICS_INPUT_REGISTERS, &reads,
+        DiagnosticsInputEngineIc11, text);
+    CHECK(__SameText(text, L"IC11: all bits set, no answer"));
+    DiagnosticsInputEngineLine(gDiagnosticsInputRegisters, 40, &reads, DiagnosticsInputEngineIc11, text);
+    CHECK(__SameText(text, L"IC11: not in the table"));
+}
+
 void
 _start(void)
 {
     static const char message[] = "UEFI loader diagnostics decoding (memory map, MADT, IORT, SMMUv3 fields, "
                                   "MCFG, Zenbook check, USB and MMU-500 fields, xHCI capabilities, "
-                                  "context banks, table walk, MMU-500 survey): PASS\n";
+                                  "context banks, table walk, MMU-500 survey, input pages): PASS\n";
 
     __TestSummary();
     __TestRanges();
@@ -1711,6 +2311,10 @@ _start(void)
     __TestTableWalk();
     __TestWalkProbes();
     __TestMmu500Survey();
+    __TestInputTable();
+    __TestInputReadPlan();
+    __TestInputDecoders();
+    __TestInputAnswers();
 
     __Syscall(SYSCALL_WRITE, STANDARD_OUTPUT, (long)message, sizeof(message) - 1);
     __Syscall(SYSCALL_EXIT, 0, 0, 0);

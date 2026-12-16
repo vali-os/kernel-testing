@@ -11,7 +11,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 temporary=$(mktemp -d -t vali-shared-tree-XXXXXX)
 trap 'rm -rf "$temporary"' EXIT
 for service in device file process contracts/driver contracts/filesystem contracts/usbhost \
-               contracts/gpio contracts/clock; do
+               contracts/gpio contracts/clock contracts/firmware; do
     python3 "$root/librt/libgracht/generator/parser.py" --service "$root/protocols/$service.gr" \
         --out "$temporary" --lang-c --client --server
 done
@@ -122,11 +122,12 @@ PYTHON
         echo "Mutation rejected: $mutation"
     done
 
-    # Controller, firmware node, hold-back, regulator, supply, device reset
-    # and interrupt lease mutations. Each one must be caught by a CHECK in
-    # platform_controller_test.inc, firmware_node_test.inc,
-    # platform_runtime_test.inc, platform_supply_test.inc or
-    # platform_reset_test.inc.
+    # Controller, firmware node, hold-back, regulator, supply, device reset,
+    # interrupt lease, clock minimum rate and firmware display stop mutations.
+    # Each one must be caught by a CHECK in platform_controller_test.inc,
+    # firmware_node_test.inc, platform_runtime_test.inc,
+    # platform_supply_test.inc, platform_reset_test.inc or
+    # platform_display_test.inc.
     python3 - "$root" "$temporary" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -228,13 +229,62 @@ mutations = {
                                        "regulator->Name, status, DmOwnerDriverResult(status));\n        return DmOwnerDriverResult(status);",
                                        "regulator->Name, status, DmOwnerDriverResult(status));\n        return status;"),
     "clock-unsupported-passed": ("services/deviced/dependency/controller/clock-owner.c",
+                                 "    status = DmControllerClockGetRate(node->Controller, state->Clock, rate);\n"
                                  "    if (status != OS_EOK) {\n        return DmOwnerDriverResult(status);\n    }",
+                                 "    status = DmControllerClockGetRate(node->Controller, state->Clock, rate);\n"
                                  "    if (status != OS_EOK) {\n        return status;\n    }"),
+    # The minimum rate request, from the libddk wrapper to the request sent
+    # to the controller driver.
+    "min-rate-unsupported-passed": ("services/deviced/dependency/controller/clock-owner.c",
+        "    status = DmControllerClockSetMinRate(node->Controller, state->Clock, minimum, rate);\n"
+        "    if (status != OS_EOK) {\n        return DmOwnerDriverResult(status);\n    }",
+        "    status = DmControllerClockSetMinRate(node->Controller, state->Clock, minimum, rate);\n"
+        "    if (status != OS_EOK) {\n        return status;\n    }"),
+    "min-rate-not-sent": ("services/deviced/dependency/controller/calls.c",
+        "    sent = ctt_clock_set_min_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock, minimum);",
+        "    sent = ctt_clock_set_min_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock, 1);"),
+    "min-rate-read-instead": ("services/deviced/dependency/consumer/prepare.c",
+        "    return prepared->Owner->Operations->ClockSetMinRate(prepared->Owner->Context, prepared->Token, minimum, rate);",
+        "    return prepared->Owner->Operations->ClockRate(prepared->Owner->Context, prepared->Token, rate);"),
+    "min-rate-zero-accepted": ("services/deviced/dependency/consumer/clock.c",
+        "        request->Reserved != 0 || request->Rate == 0) {",
+        "        request->Reserved != 0) {"),
+    "min-rate-before-prepare": ("services/deviced/dependency/consumer/clock.c",
+        "    status = DmConsumerRequirePreparedBy(consumer, principal, \"clock minimum rate request\");\n"
+        "    if (status != OS_EOK) {\n        return status;\n    }",
+        ""),
+    "min-rate-not-routed": ("services/deviced/bus/platform/requests/device.c",
+        "        case OSIOCTLREQUEST_CLOCK_MIN_RATE:\n        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:",
+        "        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:"),
+    "min-rate-ddk-wrong-request": ("librt/libddk/devices/clock.c",
+        "        OSIOCTLREQUEST_CLOCK_MIN_RATE,", "        OSIOCTLREQUEST_CLOCK_RATE,"),
+    "min-rate-ddk-slower-accepted": ("librt/libddk/devices/clock.c",
+        "    if (request.Rate < hz) {", "    if (0) {"),
     "interrupt-parent-controller-only": ("services/deviced/firmware/tree/resources.c",
                                          "        node->InterruptParent = nodes[index - 1].HasInterruptCells ?",
                                          "        node->InterruptParent = nodes[index - 1].IsInterruptController ?"),
     "request-without-dependency-lock": ("services/deviced/bus/platform/requests/device.c",
                                         "    DmDependencyLock();\n    switch (request) {", "    switch (request) {"),
+    # Controllers of the ACPI device bus (stage N3): kinds, keys, waits,
+    # route answers and connected pins as users.
+    "acpi-clock-kind-accepted": ("services/deviced/dependency/controller/controller.c",
+        "    if ((body->Kinds & ~__CONTROLLER_ACPI_KINDS) != 0) {", "    if (0) {"),
+    "acpi-any-kind-found": ("services/deviced/dependency/controller/controller.c",
+        "        if (controller->AcpiPath != NULL && (controller->Kinds & kind) != 0 &&",
+        "        if (controller->AcpiPath != NULL &&"),
+    "acpi-path-not-compared": ("services/deviced/dependency/controller/controller.c",
+        "            strcmp(controller->AcpiPath, path) == 0) {", "            1) {"),
+    "acpi-never-waits": ("services/deviced/dependency/consumer/waiting.c",
+        "    return controller == NULL || controller->State != DmControllerWorking;",
+        "    return 0;"),
+    "acpi-route-any-kind": ("services/deviced/dependency/controller/gpio.c",
+        "    if (kind != __ROUTE_DIRECT) {", "    if (0) {"),
+    "acpi-connect-no-user": ("services/deviced/dependency/controller/gpio.c",
+        "    gpio->GpioUsers++;\n    return OS_EOK;\n}\n\noserr_t\nDmGpioInterruptDisconnectAcpi(",
+        "    return OS_EOK;\n}\n\noserr_t\nDmGpioInterruptDisconnectAcpi("),
+    "acpi-route-pin-not-sent": ("services/deviced/dependency/controller/calls.c",
+        "    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, pin, flags);",
+        "    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, 0, flags);"),
     "controller-not-listed": ("services/deviced/dependency/controller/controller.c",
                               "    controller->Next = g_controllers;\n    g_controllers = controller;\n", ""),
     "manage-after-prepare": ("services/deviced/dependency/consumer/supply.c",
@@ -324,8 +374,8 @@ mutations = {
         "    uint32_t reserved = 0;",
         "    uint32_t reserved = 1;"),
     "reset-not-routed": ("services/deviced/bus/platform/requests/device.c",
-        "        case OSIOCTLREQUEST_DEVICE_RESET:\n        case OSIOCTLREQUEST_CONTROLLER_ENABLE:",
-        "        case OSIOCTLREQUEST_CONTROLLER_ENABLE:"),
+        "        case OSIOCTLREQUEST_DEVICE_RESET:\n        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:",
+        "        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:"),
     # The interrupt leases that the platform bus shares with the ACPI bus
     # (core/interrupt-leases.c), reached through the platform bus.
     "lease-conflict-ignored": ("services/deviced/core/interrupt-leases.c",
@@ -353,6 +403,46 @@ mutations = {
         "    if (status != OS_EPERMISSIONS && status != OS_ENOTSUPPORTED) {", "    if (status != OS_EPERMISSIONS) {"),
     "lease-never-in-use": ("services/deviced/core/interrupt-leases.c",
         "        if (DmInterruptLeaseInUse(&leases[i])) {", "        if (0) {"),
+    # The firmware display stop request, from the libddk wrapper through the
+    # scaler rule of the platform bus to the request sent to the firmware
+    # driver, and the firmware kind of a controller.
+    "display-not-routed": ("services/deviced/bus/platform/requests/device.c",
+        "        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:\n        case OSIOCTLREQUEST_CONTROLLER_ENABLE:",
+        "        case OSIOCTLREQUEST_CONTROLLER_ENABLE:"),
+    "display-any-device": ("services/deviced/bus/platform/requests/display.c",
+        "    if (!__IsScaler(entry)) {", "    if (0) {"),
+    "display-pi4-scaler-missing": ("services/deviced/bus/platform/requests/display.c",
+        "    \"brcm,bcm2711-hvs\",\n", ""),
+    "display-pi5-scaler-missing": ("services/deviced/bus/platform/requests/display.c",
+        "    \"brcm,bcm2712-hvs\"\n", ""),
+    "display-before-prepare": ("services/deviced/bus/platform/requests/display.c",
+        "    status = DmConsumerRequirePreparedBy(&entry->Consumer, principal, \"firmware display stop request\");\n"
+        "    if (status != OS_EOK) {\n        return status;\n    }\n",
+        ""),
+    "display-unsupported-passed": ("services/deviced/bus/platform/requests/display.c",
+        "        status = DmOwnerDriverResult(status);\n", ""),
+    "display-argument-unchecked": ("services/deviced/bus/platform/requests/display.c",
+        "    if (buffer == NULL || length != sizeof(uint32_t) || *(const uint32_t*)buffer != 0) {",
+        "    if (0) {"),
+    "firmware-ended-controller-used": ("services/deviced/dependency/controller/firmware.c",
+        "        if (controller->State == DmControllerWorking && (controller->Kinds & DEVICE_CONTROLLER_FIRMWARE)) {",
+        "        if (controller->Kinds & DEVICE_CONTROLLER_FIRMWARE) {"),
+    "firmware-kind-shared": ("services/deviced/dependency/controller/controller.c",
+        "    if ((kinds & DEVICE_CONTROLLER_FIRMWARE) && DmFirmwareFindController() != NULL) {",
+        "    if (0) {"),
+    "firmware-kind-without-client": ("services/deviced/firmware/bindings/controllers.c",
+        "    if (clients->Count == 0) {\n        WARNING(\"__FindFirmwareClient",
+        "    if (0) {\n        WARNING(\"__FindFirmwareClient"),
+    "stop-display-not-sent": ("services/deviced/dependency/controller/calls.c",
+        "    sent = ctt_firmware_stop_display(GetGrachtClient(), &msg.base, target->DeviceId);",
+        "    sent = 0;"),
+    "stop-display-lost-driver-kept": ("services/deviced/dependency/controller/calls.c",
+        "    status = __SendFirmwareStopDisplay(&controller->Target);\n    return DmControllerEndIfDriverLost(controller, status);",
+        "    return __SendFirmwareStopDisplay(&controller->Target);"),
+    "stop-display-ddk-wrong-request": ("librt/libddk/devices/display.c",
+        "        OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE,", "        OSIOCTLREQUEST_DEVICE_RESET,"),
+    "stop-display-ddk-nonzero-word": ("librt/libddk/devices/display.c",
+        "    uint32_t reserved = 0;", "    uint32_t reserved = 1;"),
     # The platform side of a reservation in requests/interrupts.c.
     "platform-lease-check-skipped": ("services/deviced/bus/platform/requests/interrupts.c",
         "    return DmInterruptLeaseCheck(lines, principal, request);", "    return OS_EOK;"),
@@ -391,7 +481,18 @@ PYTHON
                     lease-conflict-ignored lease-second-source lease-pending-freed lease-busy-attach-retried \
                     lease-failed-attach-not-closed lease-attached-as-pending lease-attach-flags-lost \
                     lease-release-keeps lease-attached-cleared-on-close-failure lease-pending-unsupported-kept \
-                    lease-never-in-use platform-lease-check-skipped platform-line-flags-lost; do
+                    lease-never-in-use platform-lease-check-skipped platform-line-flags-lost \
+                    min-rate-unsupported-passed min-rate-not-sent min-rate-read-instead \
+                    min-rate-zero-accepted min-rate-before-prepare min-rate-not-routed \
+                    min-rate-ddk-wrong-request min-rate-ddk-slower-accepted \
+                    display-not-routed display-any-device display-pi4-scaler-missing \
+                    display-pi5-scaler-missing display-before-prepare display-unsupported-passed \
+                    display-argument-unchecked firmware-ended-controller-used firmware-kind-shared \
+                    firmware-kind-without-client stop-display-not-sent stop-display-lost-driver-kept \
+                    stop-display-ddk-wrong-request stop-display-ddk-nonzero-word \
+                    acpi-clock-kind-accepted acpi-any-kind-found acpi-path-not-compared \
+                    acpi-never-waits acpi-route-any-kind acpi-connect-no-user \
+                    acpi-route-pin-not-sent; do
         case "$mutation" in
             route-wrong-clock) macro=CONTROLLERS_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             route-accepts-ambiguous|client-ignores-mboxes|client-child-accepts-ambiguous)
@@ -438,6 +539,29 @@ PYTHON
             lease-*) macro=INTERRUPT_LEASES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-lease-check-skipped|platform-line-flags-lost)
                 macro=INTERRUPTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            min-rate-unsupported-passed)
+                macro=CONTROLLER_CLOCK_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
+            min-rate-not-sent) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            min-rate-read-instead) macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            min-rate-zero-accepted|min-rate-before-prepare)
+                macro=CONSUMER_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            min-rate-not-routed) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            min-rate-ddk-*) macro=DDK_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            display-not-routed) macro=DEVICE_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            display-any-device) macro=PLATFORM_DISPLAY_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            display-pi5-scaler-missing)
+                macro=PLATFORM_DISPLAY_SOURCE; fixture=("$temporary/cm5-display.dtb" 0 cm5-display) ;;
+            display-*) macro=PLATFORM_DISPLAY_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            firmware-ended-controller-used)
+                macro=CONTROLLER_FIRMWARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            firmware-kind-shared) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            firmware-kind-without-client)
+                macro=CONTROLLERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            stop-display-ddk-*) macro=DDK_DISPLAY_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            stop-display-*) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            acpi-never-waits) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            acpi-route-any-kind|acpi-connect-no-user) macro=GPIO_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            acpi-route-pin-not-sent) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             *) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
         esac
         clang "${flags[@]}" "-D$macro=\"$temporary/$mutation.c\"" \

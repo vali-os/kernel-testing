@@ -180,11 +180,13 @@ __CommandEnd(
 }
 
 // A command block goes out, then sense data comes in for REQUEST SENSE, and
-// a status block ends each command.
+// a status block ends each command. A flush comes after the start, so its
+// transfers have no time limit.
 oserr_t
 UsbTransferQueue(
     _In_  usb_device_context_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
+    _In_  uint32_t              timeoutMs,
     _Out_ enum USBTransferCode* transferResultOut,
     _Out_ size_t*               bytesTransferredOut)
 {
@@ -194,6 +196,7 @@ UsbTransferQueue(
 
     (void)deviceContext;
     (void)transfer;
+    CHECK(timeoutMs == 0);
     *transferResultOut = USBTRANSFERCODE_SUCCESS;
     *bytesTransferredOut = g_transferLength;
 

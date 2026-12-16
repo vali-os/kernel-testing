@@ -38,6 +38,7 @@ static bool g_failCreate;
 static unsigned g_releases;
 
 #include "usb_initial_descriptor_test.inc"
+#include "usb_config_parse_test.inc"
 
 void
 OSSysLogWrite(
@@ -158,6 +159,7 @@ main(
 {
     __TestUsbPool();
     __TestInitialDescriptor();
+    __TestSuperSpeedConfiguration();
     puts("Client SHM: ordinary USB pool, no SG query, control request and failure cleanup passed");
     return 0;
 }

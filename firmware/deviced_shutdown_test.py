@@ -115,6 +115,10 @@ def main():
             "librt/libgracht/include", "librt/libacpi/source/include", "librt/libyaml/include",
             "librt/libusb/include", "services/deviced", "services/deviced/include",
             "services/deviced/core")]
+        # The included platform_device_test.c parses the xHCI and TLMM
+        # drivers' manifests itself, as in platform-test.sh.
+        flags += [f'-DXHCI_MANIFEST="{ROOT / "modules/serial/usb/xhci/xhci.yaml"}"',
+                  f'-DTLMM_MANIFEST="{ROOT / "modules/platform/qcom-tlmm/qcom-tlmm.yaml"}"']
         source = str(ROOT / "testing/firmware/deviced_shutdown_test.c")
         environment = dict(os.environ)
         environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"

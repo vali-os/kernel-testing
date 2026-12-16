@@ -47,3 +47,11 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
         if subprocess.run([directory + '/test']).returncode == 0:
             raise RuntimeError('Undetected regression: inverted pool cleanup')
         print('Rejected inverted pool-cleanup mutation', flush=True)
+        # A second alternate setting must grow the settings of its own interface.
+        anchor = '                currentInterface->settings_count = newCount;\n'
+        assert anchor in source
+        mutant.write_text(source.replace(anchor, ''))
+        subprocess.run(command + [f'-DUSB_SOURCE="{mutant}"'], check=True)
+        if subprocess.run([directory + '/test']).returncode == 0:
+            raise RuntimeError('Undetected regression: alternate setting not counted')
+        print('Rejected uncounted alternate-setting mutation', flush=True)

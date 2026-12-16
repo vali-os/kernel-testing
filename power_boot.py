@@ -112,7 +112,7 @@ DRIVER_OUTCOME = re.compile(r'DmShutdown: driver (\d+) \(([^)]*)\) (stopped|did 
 DRIVER_STOP_RECEIVED = 'ctt_driver_stop_invocation stopping the driver for a system shutdown'
 # The drivers that work as GPIO or clock controllers. deviced stops them after
 # the drivers of the devices that use them.
-CONTROLLER_DRIVERS = ('rpi-firmware', 'brcmstb-gpio')
+CONTROLLER_DRIVERS = ('rpi-firmware', 'brcmstb-gpio', 'rp1.dll')
 # powertest starts the shutdown tool, and the lines powerd logs for the
 # request and each step.
 TOOL_STARTED = re.compile(r'powertest: running /initfs/bin/shutdown\.run "([^"]*)"')

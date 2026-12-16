@@ -380,6 +380,7 @@ __TestControlStallRetry(
 
 #include "xhci_dma_recovery_test.inc"
 #include "xhci_dma_busy_test.inc"
+#include "xhci_command_test.inc"
 
 int
 main(void)
@@ -399,5 +400,6 @@ main(void)
     __TestStoppedRingInvalidation();
     puts("xHCI recovery: timer reclaim, all-payload handoff, detach release retries, slot reuse and shutdown passed");
     puts("xHCI/common manager: repeated STALL/reset/rearm, duplicate events, failed reset, cancel during reset and sync failures passed");
+    __TestCommandsAndResets();
     return 0;
 }

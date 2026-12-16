@@ -112,6 +112,25 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
             'keep half a character': (
                 'stringBytes &= ~(size_t)1;',
                 '(void)0;'),
+            'control request without a time limit': (
+                '            USB_CONTROL_TIMEOUT_MS,\n',
+                '            0,\n'),
+            'free a buffer the controller may still use': (
+                'if (bufferState == TRANSFER_BUFFER_IN_USE) {',
+                'if (0) {'),
+            'timed transfer reported free while the controller may still write': (
+                '    return bufferState == TRANSFER_BUFFER_RELEASED ? OS_ETIMEOUT : OS_EINPROGRESS;',
+                '    return OS_ETIMEOUT;'),
+            'endpoint reset without a time limit': (
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CONTROL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    if (ctt_usbhost_reset_endpoint_result(',
+                '    status = __AwaitAnswerOrForget(&msg.base, 0);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    if (ctt_usbhost_reset_endpoint_result('),
+            'loop on a zero descriptor length': (
+                'if (length < 2 || length > bytesLeft) {',
+                'if (length > bytesLeft) {'),
         }
         usb_source = (ROOT / 'librt/libusb/functions.c').read_text()
         for name, (before, after) in usb_mutations.items():

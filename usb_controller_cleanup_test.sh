@@ -24,6 +24,10 @@ clang "${flags[@]}" -I "$temporary" -DVALI "$root/testing/usb_registration_test.
 
 clang "${flags[@]}" -I "$temporary" -DVALI "$root/testing/usbd_string_test.c" -o "$temporary/strings"
 "$temporary/strings"
+clang "${flags[@]}" -I "$temporary" -DVALI "$root/testing/usbd_control_packet_test.c" -o "$temporary/control-packet"
+"$temporary/control-packet"
+clang "${flags[@]}" -I "$temporary" -DVALI "$root/testing/usbd_enumeration_steps_test.c" -o "$temporary/enumeration-steps"
+"$temporary/enumeration-steps"
 clang "${flags[@]}" -I "$temporary" -DVALI "$root/testing/usbd_hub_configuration_test.c" -o "$temporary/hubs"
 "$temporary/hubs"
 clang "${flags[@]}" -I "$temporary" -DVALI "$root/testing/hub_power_test.c" -o "$temporary/hub-power"

@@ -27,6 +27,27 @@
 //                           address fails
 //   refuse-low              the fake kernel refuses active low lines, as
 //                           AArch64 does
+//   dma-direct=<path>       FirmwareDmaQuery answers direct, non-coherent DMA
+//                           with a 40-bit limit for this device, as the
+//                           kernel's MMU-500 check does for USB3 on the
+//                           laptop (stage B3)
+//   enable=<path>:<kinds>   the driver of this device prepares it and enables
+//                           it as a controller of kinds (1 GPIO, 8 I2C), then
+//                           the queued jobs run (stage N3, see __Enable)
+//   connections=<path>      the driver of this device asks for its
+//                           connections (see __Connections)
+//   route-past-end          the GPIO controller's driver answers a resource
+//                           one past the last one (acpi_bus_connections_fake.c)
+//   windows=<path>:<a>:<l>  the driver of this device declares one register
+//                           window in its manifest (stage N4)
+//   route-timeout=<pin>     the first route request for the pin times out
+//   disconnect-fails-once   the first disconnect of a pin fails
+//   jobs-twice              every release job is queued twice
+//   io-refuse=<a>:<status>  the kernel refuses the range at address a
+//   stop=<path>             the driver of this device stops it (prints
+//                           "stop <status>")
+// The request, enable and connections options run in the order they are
+// given, after the bus started.
 //
 // It prints one line per log line ("log <level> <text>"), one line per
 // published device:
@@ -44,10 +65,13 @@
 #include <core/io.h>
 #include <core/publication.h>
 #include <ddk/devices/acpi.h>
+#include <ddk/devices/connections.h>
+#include <ddk/devices/controller.h>
 #include <ddk/firmware.h>
 #include <ddk/interrupts/bus.h>
 #include <ddk/io.h>
 #include <ddk/types/interrupt-source.h>
+#include <os/types/acpi_pci.h>
 #include <os/syslog.h>
 #include <assert.h>
 #include <stdarg.h>
@@ -154,12 +178,24 @@ FirmwareMemoryUnmap(void* address, size_t length)
     return OS_EINVALPARAMS;
 }
 
-// The PCI roots of a scenario get no DMA route. The bus does not use DMA.
+// The tables name no device, so every device gets "not in the tables",
+// except the one of dma-direct. That one gets what the kernel answers for
+// USB3 on the laptop: direct DMA, not coherent, 40 address bits.
+#define TEST_DMA_LIMIT 0xFFFFFFFFFFULL
+
+static const char* g_dmaDirect;
+
 oserr_t
 FirmwareDmaQuery(const OSFirmwareDmaQuery_t* query, OSFirmwareDmaRoute_t* routeOut)
 {
-    (void)query;
     memset(routeOut, 0, sizeof(*routeOut));
+    if (g_dmaDirect != NULL && query->Kind == OSFIRMWAREDMA_ACPI_PATH && !strcmp(query->Path, g_dmaDirect)) {
+        routeOut->Status = OS_EOK;
+        routeOut->Flags = ACPI_PCI_DMA_DIRECT;
+        routeOut->TableCoherent = 0;
+        routeOut->AddressLimit = TEST_DMA_LIMIT;
+        return OS_EOK;
+    }
     routeOut->Status = OS_ENOENT;
     return OS_EOK;
 }
@@ -188,6 +224,11 @@ DeviceIoCreateMemory(DeviceIo_t* ioSpace, uintptr_t physicalBase, size_t length)
 
 static uuid_t   g_nextIoId = 0x100;
 static uint64_t g_failIo;
+// io-refuse=<address>:<status>: the kernel refuses every registration of the
+// range at this address, as it does over RAM (OS_EPERMISSIONS) or over a
+// range another driver registered (OS_EEXISTS).
+static uint64_t g_refuseIo;
+static oserr_t  g_refuseIoStatus;
 
 oserr_t
 DeviceIoCreatePort(DeviceIo_t* ioSpace, uint16_t port, size_t length)
@@ -205,6 +246,11 @@ DeviceIoCreatePort(DeviceIo_t* ioSpace, uint16_t port, size_t length)
 oserr_t
 DmIoCreateMemory(DeviceIo_t* io, uint64_t base, uint64_t length)
 {
+    if (g_refuseIo != 0 && base == g_refuseIo) {
+        __Print("io memory base=%#llx length=%#llx refused %u\n", (unsigned long long)base,
+                (unsigned long long)length, g_refuseIoStatus);
+        return g_refuseIoStatus;
+    }
     if (g_failIo != 0 && base == g_failIo) {
         g_failIo = 0;
         __Print("io memory base=%#llx length=%#llx failed\n", (unsigned long long)base,
@@ -603,12 +649,31 @@ __Interrupt(const struct TestRegistration* device, uuid_t principal, uint32_t op
 //                                       (for each line and one past the end)
 //   control <name> <status>             (reserve, enable, disable, release of
 //                                        line 0 and the refused requests)
+//   dma <describe|prepare> <status> route=<kind> limit=<l> cache=<c> ranges=<n> <physical>+<length>@<device>
+//                                       (the DMA description DMAOpen gets)
+static void
+__PrintDma(const char* name, oserr_t status, const DmDmaDescription_t* description)
+{
+    __Print("dma %s %u", name, status);
+    if (status == OS_EOK) {
+        __Print(" route=%u limit=%#llx cache=%u ranges=%u", description->RouteKind,
+                (unsigned long long)description->AddressLimit, description->CachePolicy, description->Map.Count);
+        for (uint32_t i = 0; i < description->Map.Count && i < DM_DMA_MAX_RANGES; i++) {
+            __Print(" %#llx+%#llx@%#llx", (unsigned long long)description->Map.Ranges[i].PhysicalBase,
+                    (unsigned long long)description->Map.Ranges[i].Length,
+                    (unsigned long long)description->Map.Ranges[i].DeviceBase);
+        }
+    }
+    __Print("\n");
+}
+
 static void
 __Requests(const char* path)
 {
     const struct TestRegistration*    device = NULL;
     struct DeviceResources            resources;
     struct DeviceInterruptSourceQuery query;
+    DmDmaDescription_t                description;
     oserr_t                           status;
     uint32_t                          lines;
 
@@ -645,7 +710,7 @@ __Requests(const char* path)
     status = __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_RESOURCES, &resources, sizeof(resources) - 1);
     __Print("resources-short %u\n", status);
 
-    lines = ((const struct AcpiBusDevice*)device->Context)->Node->Resources.InterruptCount;
+    lines = AcpiBusDeviceLineCount(device->Context);
     for (uint32_t i = 0; i <= lines; i++) {
         memset(&query, 0, sizeof(query));
         query.Index = i;
@@ -657,6 +722,13 @@ __Requests(const char* path)
     query.Line.Line = 5;
     __Print("query-dirty %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_INTERRUPT_QUERY, &query,
                                           sizeof(query)));
+
+    memset(&description, 0xAB, sizeof(description));
+    status = device->Operations->DescribeDma(device->Context, &description);
+    __PrintDma("describe", status, &description);
+    memset(&description, 0xAB, sizeof(description));
+    status = device->Operations->PrepareDma(device->Context, TEST_PRINCIPAL, &description);
+    __PrintDma("prepare", status, &description);
     if (lines == 0) {
         return;
     }
@@ -713,6 +785,123 @@ __Requests(const char* path)
                                                        NULL, 0));
 }
 
+/******************************************************************************
+ * Controllers and connections (stage N3)
+ *****************************************************************************/
+
+void TestRunJobs(void);
+void TestSetWindow(const char* argument);
+extern int g_routePastEnd;
+extern uint32_t g_routeTimeoutPin;
+extern int g_disconnectFailsOnce;
+extern int g_jobsTwice;
+
+static const struct TestRegistration*
+__Registration(const char* path)
+{
+    for (size_t i = 0; i < g_registrationCount; i++) {
+        if (!strcmp(g_registrations[i].Name, path)) {
+            return &g_registrations[i];
+        }
+    }
+    return NULL;
+}
+
+// The driver of a controller's device: an enable before DevicePrepare, the
+// prepare, the enable, a stop that must be refused while it is a
+// controller, then the jobs the enable queued. Prints:
+//   enable-early <status>
+//   enable <path> <status>
+//   stop-controller <status>
+static void
+__Enable(const char* argument)
+{
+    const struct TestRegistration* device;
+    struct DeviceControllerRequest request;
+    char                           path[ACPI_DEVICE_MAX_PATH];
+    const char*                    colon = strrchr(argument, ':');
+    enum DeviceStage               stage;
+
+    assert(colon != NULL && (size_t)(colon - argument) < sizeof(path));
+    memcpy(path, argument, (size_t)(colon - argument));
+    path[colon - argument] = '\0';
+    request.Kinds = (uint32_t)strtoul(colon + 1, NULL, 0);
+    device = __Registration(path);
+    assert(device != NULL);
+
+    __Print("enable-early %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_ENABLE, &request,
+                                           sizeof(request)));
+    stage = DevicePrepare;
+    assert(__Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
+    __Print("enable %s %u\n", path, __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_ENABLE, &request,
+                                              sizeof(request)));
+    stage = DeviceStop;
+    __Print("stop-controller %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage,
+                                              sizeof(stage)));
+    TestRunJobs();
+}
+
+// The connections a driver reads: the device part, every connection and one
+// past the last, and a request of an unknown version. Prints:
+//   conn-device <path> <status> count=<n> lines=<n> flags=<f> hid=<a> clocks=<n> <row>,...
+//   conn <index> <status> kind=<k> flags=<f> pins=<first>+<count> pull=<p> address=<a> speed=<s>
+//        irq=<index|-> controller=<path|-> id=<id|-> driver=<handle|->
+//   conn-bad-version <status>
+static void
+__Connections(const char* path)
+{
+    const struct TestRegistration*  device = __Registration(path);
+    struct DeviceConnectionsRequest request;
+    const struct DeviceConnection*  connection = &request.Connection;
+    oserr_t                         status;
+    uint32_t                        count;
+
+    assert(device != NULL);
+    memset(&request, 0, sizeof(request));
+    request.Version = DEVICE_CONNECTIONS_VERSION;
+    request.Index = DEVICE_CONNECTIONS_DEVICE;
+    status = __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request, sizeof(request));
+    __Print("conn-device %s %u count=%u lines=%u flags=%u hid=%#x clocks=%u", path, status, request.ConnectionCount,
+            request.InterruptCount, request.Flags, request.HidDescriptorAddress, request.I2cClockCount);
+    for (uint32_t i = 0; i < request.I2cClockCount && i < DEVICE_CONNECTIONS_MAX_I2C_CLOCKS; i++) {
+        __Print("%s%u/%u/%u/%u/%u/%u", i == 0 ? " " : ",", request.I2cClocks[i].SourceKhz, request.I2cClocks[i].BusKhz,
+                request.I2cClocks[i].Divider, request.I2cClocks[i].Cycle, request.I2cClocks[i].High,
+                request.I2cClocks[i].Low);
+    }
+    __Print("\n");
+    count = request.ConnectionCount;
+
+    for (uint32_t i = 0; i <= count; i++) {
+        memset(&request, 0, sizeof(request));
+        request.Version = DEVICE_CONNECTIONS_VERSION;
+        request.Index = i;
+        status = __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request, sizeof(request));
+        __Print("conn %u %u", i, status);
+        if (status == OS_EOK) {
+            __Print(" kind=%u flags=%#x pins=%#x+%u pull=%u address=%#x speed=%u", connection->Kind, connection->Flags,
+                    connection->FirstPin, connection->PinCount, connection->Pull, connection->Address,
+                    connection->Speed);
+            if (connection->InterruptIndex == DEVICE_CONNECTION_NO_INTERRUPT) {
+                __Print(" irq=-");
+            } else {
+                __Print(" irq=%u", connection->InterruptIndex);
+            }
+            __Print(" controller=%s", connection->Controller[0] ? connection->Controller : "-");
+            if (connection->ControllerId == UUID_INVALID) {
+                __Print(" id=- driver=-");
+            } else {
+                __Print(" id=%u driver=%#x", connection->ControllerId, connection->ControllerDriver);
+            }
+        }
+        __Print("\n");
+    }
+
+    memset(&request, 0, sizeof(request));
+    request.Version = DEVICE_CONNECTIONS_VERSION + 1;
+    __Print("conn-bad-version %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request,
+                                               sizeof(request)));
+}
+
 int
 main(int argc, char** argv)
 {
@@ -721,6 +910,7 @@ main(int argc, char** argv)
     uint64_t               spcr = 0;
     uint64_t               dbg2 = 0;
     const char*            requests[16];
+    char                   actions[16];
     int                    requestCount = 0;
     int                    directCollect = 0;
     oserr_t                status;
@@ -742,11 +932,39 @@ main(int argc, char** argv)
         } else if (!strcmp(argv[i], "any-memory")) {
             g_anyMemory = 1;
         } else if (!strncmp(argv[i], "request=", 8) && requestCount < 16) {
+            actions[requestCount] = 'r';
             requests[requestCount++] = argv[i] + 8;
+        } else if (!strncmp(argv[i], "enable=", 7) && requestCount < 16) {
+            actions[requestCount] = 'e';
+            requests[requestCount++] = argv[i] + 7;
+        } else if (!strncmp(argv[i], "connections=", 12) && requestCount < 16) {
+            actions[requestCount] = 'c';
+            requests[requestCount++] = argv[i] + 12;
+        } else if (!strcmp(argv[i], "route-past-end")) {
+            g_routePastEnd = 1;
+        } else if (!strncmp(argv[i], "route-timeout=", 14)) {
+            g_routeTimeoutPin = (uint32_t)strtoul(argv[i] + 14, NULL, 0);
+        } else if (!strcmp(argv[i], "disconnect-fails-once")) {
+            g_disconnectFailsOnce = 1;
+        } else if (!strcmp(argv[i], "jobs-twice")) {
+            g_jobsTwice = 1;
+        } else if (!strncmp(argv[i], "io-refuse=", 10)) {
+            char* end;
+
+            g_refuseIo = strtoull(argv[i] + 10, &end, 0);
+            assert(*end == ':');
+            g_refuseIoStatus = (oserr_t)strtoul(end + 1, NULL, 0);
+        } else if (!strncmp(argv[i], "windows=", 8)) {
+            TestSetWindow(argv[i] + 8);
+        } else if (!strncmp(argv[i], "stop=", 5) && requestCount < 16) {
+            actions[requestCount] = 's';
+            requests[requestCount++] = argv[i] + 5;
         } else if (!strncmp(argv[i], "fail-io=", 8)) {
             g_failIo = strtoull(argv[i] + 8, NULL, 0);
         } else if (!strcmp(argv[i], "refuse-low")) {
             g_refuseLow = 1;
+        } else if (!strncmp(argv[i], "dma-direct=", 11)) {
+            g_dmaDirect = argv[i] + 11;
         } else {
             fprintf(stderr, "unknown option %s\n", argv[i]);
             return 2;
@@ -767,7 +985,19 @@ main(int argc, char** argv)
     __Print("again bus %u %u\n", result.Outcome, result.Status);
 
     for (int i = 0; i < requestCount; i++) {
-        __Requests(requests[i]);
+        if (actions[i] == 'e') {
+            __Enable(requests[i]);
+        } else if (actions[i] == 's') {
+            enum DeviceStage stop = DeviceStop;
+
+            assert(__Registration(requests[i]) != NULL);
+            __Print("stop %u\n", __Control(__Registration(requests[i]), TEST_PRINCIPAL,
+                                            OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)));
+        } else if (actions[i] == 'c') {
+            __Connections(requests[i]);
+        } else {
+            __Requests(requests[i]);
+        }
     }
 
     // The walk may only run on the AML thread.

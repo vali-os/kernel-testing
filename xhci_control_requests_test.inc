@@ -134,6 +134,11 @@ __TestControlRequest(
     free(transfer.Elements);
     CHECK(XhciRingDestroy(&endpoint.TransferRing) == OS_EOK);
     CHECK(g_maps == 0);
+
+    // The endpoint and the device live on this stack. Later tests share the
+    // controller and look up its endpoints, so they must not find them.
+    list_remove(&controller->XhciEndpoints, &endpoint.Header);
+    list_remove(&controller->Devices, &device.Header);
     puts(initialDescriptor ?
         "xHCI initial descriptor: TT routing, Setup/Data/Status, stall handling and DMA completion passed" :
         "xHCI port-power: Setup/Status submission, idle monitor and completion passed");

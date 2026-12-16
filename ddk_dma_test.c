@@ -449,6 +449,10 @@ __TestBuffer(void)
     assert(DMAAllocate(context, &requirements, &buffer) == OS_EOK);
     assert(g_calls == calls + 1 && g_allocations == allocations + 1);
     assert(DMABufferData(buffer) == g_buffer && DMABufferSize(buffer) == 4096);
+    // The ID of the shared memory is the one the kernel gave the allocation,
+    // read without a kernel call. A driver makes a grant token from it.
+    calls = g_calls;
+    assert(DMABufferStorageId(buffer) == 303 && g_calls == calls);
     calls = g_calls;
     g_failAfter = 0;
     segments = DMABufferSegments(buffer, &count);

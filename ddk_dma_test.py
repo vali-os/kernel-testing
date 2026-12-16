@@ -85,6 +85,12 @@ def main():
              "cleanupStatus = Syscall_SHMDetach(storage);",
              "cleanupStatus = OS_EOK;"),
         )
+        # The ID a driver shares must be the ID of the allocation's own memory.
+        mutations += (
+            ("storage ID of another object returned", "buffer.c",
+             "    return buffer->Storage.ID;",
+             "    return (uuid_t)buffer->Storage.Capacity;"),
+        )
         test_source = (ROOT / "testing/ddk_dma_test.c").read_text()
         for name, filename, old, new in mutations:
             original = (ROOT / "librt/libddk/dma" / filename).read_text()

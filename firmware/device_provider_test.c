@@ -1264,12 +1264,22 @@ oserr_t Rp1SerialCheckPrepare(const struct Rp1Child* child)
     return OS_ENOTSUPPORTED;
 }
 
-// The owners of the clock block and of the pin states are covered by
-// rp1_serial_test.c. These fixtures register none.
-oserr_t Rp1ClocksRegister(struct Rp1Bus* bus) { (void)bus; return OS_EOK; }
-oserr_t Rp1ClocksRemove(struct Rp1Bus* bus) { CHECK(bus->Clocks == NULL); return OS_EOK; }
+// The owner of the pin states is covered by rp1_serial_test.c. These
+// fixtures register none.
 oserr_t Rp1PinsRegister(struct Rp1Bus* bus) { (void)bus; return OS_EOK; }
 oserr_t Rp1PinsRemove(struct Rp1Bus* bus) { CHECK(bus->Pins == NULL); return OS_EOK; }
+
+// The controllers of RP1 children and the children that wait for them are
+// covered by rp1_serial_test.c. No child of these fixtures has a plan, so
+// none waits, and none works as a controller.
+oserr_t DmControllerControl(struct DmDependencyConsumer* consumer, uuid_t deviceId, uuid_t principal,
+    enum OSIOCtlRequest request, void* buffer, size_t length)
+{ (void)consumer; (void)deviceId; (void)principal; (void)request; (void)buffer; (void)length; CHECK(0); return OS_ENOTSUPPORTED; }
+void DmControllerEnd(struct DmDependencyConsumer* consumer) { CHECK(consumer->Controller == NULL); }
+void DmControllerCollect(void) { }
+int DmConsumerWaitingCheck(struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
+{ (void)log; CHECK(consumer->PlanCount == 0); return 0; }
+void Rp1WaitingRelease(struct Rp1Bus* bus) { (void)bus; CHECK(0); }
 
 // No child of these fixtures has a dependency plan, so nothing is decoded.
 void FdtDecodeQuietBegin(void) { }

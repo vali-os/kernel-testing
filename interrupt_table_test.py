@@ -1,7 +1,7 @@
 """Build the interrupt registration test on the sparse interrupt table and reject mutations of the
 table, the groups, the bus callbacks, the cleanup after a process ended, the message controllers
-(their identities and their LateWrites value), the reclaim of retired entries and the capability
-checks of the interrupt system calls."""
+(their identities and their LateWrites value), the cascade controllers and their lines, the reclaim
+of retired entries and the capability checks of the interrupt system calls."""
 import argparse
 import os
 from pathlib import Path
@@ -11,7 +11,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "kernel/interrupts/interrupts.c"
 GROUP_SOURCE = ROOT / "kernel/interrupts/group.c"
-SIZES = (256, 2048, 10240)
+# 1280 is the Raspberry Pi table: GIC IDs, the Pi 4 messages and the cascade lines.
+SIZES = (256, 1280, 2048, 10240)
 MUTATION_SIZE = 10240
 
 # Each mutation breaks one rule of the interrupt table. The test is built
@@ -103,6 +104,9 @@ GROUP_MUTATIONS = (
      "        group->LateWrites == InterruptMessageLateWritesDropped;"),
     ("controller value not recorded", "    group->LateWrites = lateWrites;\n", ""),
     ("controller value not read", "        lateWrites = InterruptMessageControllerLateWrites(controller);\n", ""),
+    # A fixed line of a cascade controller is reserved at its system line.
+    ("fixed line reserved without its controller's first line", "            descriptor.Line = systemLine;",
+     "            descriptor.Line = request->Line.Line;"),
     ("controller lookup failure ignored",
      "        status = InterruptMessageControllerLookup(request->ControllerID, kernelHandlers, &controller);\n"
      "        if (status != OS_EOK) {",
@@ -226,7 +230,7 @@ IC_MUTATIONS = (
     ("hook refusal changed", "                query->Line, query->AcpiConform, status);\n        return status;",
      "                query->Line, query->AcpiConform, status);\n        return OS_ENOTSUPPORTED;"),
     ("owner of the GSIV line not checked",
-     "    status = InterruptLineSourceValidate(controller->Id, line);\n    if (status != OS_EOK) {\n"
+     "    status = __ValidateLineControllerLine(controller->Id, line);\n    if (status != OS_EOK) {\n"
      "        return status;\n    }\n\n    *idOut = controller->Id;", "    *idOut = controller->Id;"),
     ("GSIV line without controller accepted", "    controller = GetInterruptControllerByLine(line);\n"
      "    if (controller == NULL) {", "    controller = GetInterruptControllerByLine(line);\n    if (0) {"),
@@ -238,6 +242,61 @@ IC_MUTATIONS = (
      "    return InterruptMessageLateWritesArrive;"),
     ("query answers Dropped", "    return controller->Message.Backend.LateWrites;",
      "    return InterruptMessageLateWritesDropped;"),
+    # Cascade controllers (docs/brcm-l2-interrupts-design.md, L2 and L3).
+    ("cascade controller with ID 0 accepted",
+     "    if (id == UUID_INVALID) {\n        WARNING(\"CreateInterruptCascadeController",
+     "    if (0) {\n        WARNING(\"CreateInterruptCascadeController"),
+    ("cascade controller without Resolve accepted", "    if (operations == NULL || operations->Resolve == NULL ||",
+     "    if (operations == NULL ||"),
+    ("cascade controller without SetEnabled or Release accepted",
+     "operations->SetEnabled == NULL || operations->Release == NULL) {", "0) {"),
+    ("cascade controller with a taken ID accepted", "        if (controller->Id == cascade->Id) {",
+     "        if (0) {"),
+    ("cascade controller over taken lines accepted",
+     "        if (first <= cascadeLast && cascadeFirst <= first + count - 1) {", "        if (0) {"),
+    ("cascade controller over the first taken line accepted",
+     "        if (first <= cascadeLast && cascadeFirst <= first + count - 1) {",
+     "        if (first < cascadeLast && cascadeFirst <= first + count - 1) {"),
+    ("cascade controller next to taken lines refused",
+     "        if (first <= cascadeLast && cascadeFirst <= first + count - 1) {",
+     "        if (first <= cascadeLast + 1 && cascadeFirst <= first + count) {"),
+    ("cascade controller owns no lines",
+     "    if (controller->Type == SystemInterruptControllerCascade) {\n        *firstLineOut",
+     "    if (0) {\n        *firstLineOut"),
+    ("cascade controller not found by its ID", "    cascade = __FindCascadeController(controllerId);",
+     "    cascade = NULL;"),
+    ("cascade line not counted from the first line",
+     "    *systemLineOut = controller->Cascade.InterruptLineBase + line;", "    *systemLineOut = line;"),
+    ("cascade line past the count accepted", "line >= controller->Cascade.NumberOfInterruptLines) {",
+     "line > controller->Cascade.NumberOfInterruptLines) {"),
+    ("negative cascade line accepted",
+     "    if (line < 0 || line >= controller->Cascade.NumberOfInterruptLines) {",
+     "    if (line >= controller->Cascade.NumberOfInterruptLines) {"),
+    ("architecture check runs for cascade lines",
+     "    if (cascade != NULL) {\n        return __ValidateCascadeLine(cascade, line, systemLineOut);",
+     "    if (cascade != NULL && InterruptValidateFixedLine(line) == OS_EOK) {\n"
+     "        return __ValidateCascadeLine(cascade, line, systemLineOut);"),
+    ("line controller check accepts a cascade line", "controller->Type != SystemInterruptControllerLine || ", ""),
+    ("cascade line resolved by the architecture",
+     "        if (controller != NULL && controller->Type == SystemInterruptControllerCascade) {\n"
+     "            cascade = controller;", "        if (0) {\n            cascade = controller;"),
+    ("software interrupt resolved by a cascade controller", "    if (!(flags & INTERRUPT_SOFT)) {\n"
+     "        controller = GetInterruptControllerByLine(descriptor->Line);", "    {\n"
+     "        controller = GetInterruptControllerByLine(descriptor->Line);"),
+    ("cascade line enabled by the architecture",
+     "    if (resource->Controller->Type == SystemInterruptControllerCascade) {\n"
+     "        return __SetCascadeLineEnabled(resource, enable);",
+     "    if (0) {\n        return __SetCascadeLineEnabled(resource, enable);"),
+    ("cascade line never released", "    if (resource->Controller->Type == SystemInterruptControllerCascade) {\n"
+     "        return __ReleaseCascadeLine(resource);", "    if (0) {\n        return __ReleaseCascadeLine(resource);"),
+    ("cascade operations given the system line",
+     "    return resource->Line - resource->Controller->Cascade.InterruptLineBase;", "    return resource->Line;"),
+    ("failed cascade enable hidden", "              resource->Controller->Id, __CascadeLine(resource), enable, status);\n"
+     "    }\n    return status;", "              resource->Controller->Id, __CascadeLine(resource), enable, status);\n"
+     "    }\n    return OS_EOK;"),
+    ("failed cascade release hidden", "              resource->Controller->Id, __CascadeLine(resource), status);\n"
+     "    }\n    return status;", "              resource->Controller->Id, __CascadeLine(resource), status);\n"
+     "    }\n    return OS_EOK;"),
 )
 
 # Mutations of priv.c: the capability each interrupt system call checks. Each

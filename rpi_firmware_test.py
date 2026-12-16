@@ -1,5 +1,5 @@
-"""Check the Raspberry Pi firmware driver: mailbox transport, property layer, GPIO and clock services,
-setup and teardown, against a fake mailbox and firmware on a POSIX host with ASan/UBSan."""
+"""Check the Raspberry Pi firmware driver: mailbox transport, property layer, GPIO, clock and display
+services, setup and teardown, against a fake mailbox and firmware on a POSIX host with ASan/UBSan."""
 import argparse
 import os
 from pathlib import Path
@@ -13,11 +13,11 @@ MODULE = ROOT / "modules/platform/rpi-firmware"
 # Sources linked into the test. main.c and device.c are included by the test
 # file, so it can reach their file-local state. The time helpers of
 # ddk/time.h and usched are replaced by the fake clock.
-TEST_SOURCES = ("clock.c", "firmware.c", "gpio.c", "log.c", "mailbox.c", "property.c", "service.c")
+TEST_SOURCES = ("clock.c", "display.c", "firmware.c", "gpio.c", "log.c", "mailbox.c", "property.c", "service.c")
 # Every module source must also build for each Vali target.
 TARGET_SOURCES = TEST_SOURCES + ("device.c", "main.c")
 HEADERS = ("device.h", "firmware.h", "log.h", "mailbox.h", "property.h")
-CONTRACTS = ("driver", "gpio", "clock")
+CONTRACTS = ("driver", "gpio", "clock", "firmware")
 
 # Each mutation must make an assertion in rpi_firmware_test.c fail. The path
 # is relative to the module directory, inside a copy of it.
@@ -124,9 +124,54 @@ MUTATIONS = (
     ("one kind missing fails the device", "device.c",
      "    if (oserr == OS_ENOENT) {\n        NOTICE(",
      "    if (false) {\n        NOTICE("),
+    ("clock rate set although it is fast enough", "clock.c",
+     "    if (request.Value[__VALUE_RATE] >= minimum) {",
+     "    if (false) {"),
+    ("rate below the asked one accepted after a set", "clock.c",
+     "    if (request.Value[__VALUE_RATE] < minimum) {",
+     "    if (false) {"),
+    ("asked rate returned, answered rate dropped", "clock.c",
+     "    *rateOut = request.Value[__VALUE_RATE];\n    return OS_EOK;\n}\n\noserr_t\nRpiClockSetMinRate(",
+     "    *rateOut = minimum;\n    return OS_EOK;\n}\n\noserr_t\nRpiClockSetMinRate("),
+    ("set clock rate answer read as a state", "clock.c",
+     "    bool         stateTag = request->Tag == RPI_TAG_GET_CLOCK_STATE || request->Tag == RPI_TAG_SET_CLOCK_STATE;",
+     "    bool         stateTag = request->Tag != RPI_TAG_GET_CLOCK_RATE;"),
+    ("minimum rate of 0 accepted", "clock.c",
+     "    if (!__ValidClock(clock) || minimum == 0 || minimum > UINT32_MAX) {",
+     "    if (!__ValidClock(clock) || minimum > UINT32_MAX) {"),
+    ("minimum rate above 32 bits cut off", "clock.c",
+     "    if (!__ValidClock(clock) || minimum == 0 || minimum > UINT32_MAX) {",
+     "    if (!__ValidClock(clock) || minimum == 0) {"),
     ("repeated failures not held back", "log.c",
      "        now - limit->LastUs < RPI_LOG_REPEAT_INTERVAL_US) {",
      "        false) {"),
+    ("display stop with the deadline of setup", "display.c",
+     "        RPI_MAILBOX_CALL_DEADLINE_US,\n",
+     "        RPI_MAILBOX_SETUP_DEADLINE_US,\n"),
+    ("display stop sends a value word", "display.c",
+     "    request.ValueWords = 0;",
+     "    request.ValueWords = 1;"),
+    ("display stop sent without CallLock", "display.c",
+     "    usched_mtx_lock(&firmware->CallLock);\n",
+     ""),
+    ("refused display stop logged as a transport failure", "display.c",
+     "RpiPropertyTagRefused(&failure) ? \"refused\" : \"failed\"",
+     "\"failed\""),
+    ("display stop failure not logged", "display.c",
+     "        if (RpiLogShouldWrite(&firmware->LogLimit, request.Tag,",
+     "        if (!RpiLogShouldWrite(&firmware->LogLimit, request.Tag,"),
+    ("unanswered tag not seen as refused", "property.c",
+     "    return failure->Reason == RpiFailureParseError || failure->Reason == RpiFailureNotAnswered;",
+     "    return failure->Reason == RpiFailureParseError;"),
+    ("firmware requests not enabled", "device.c",
+     "#define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE)",
+     "#define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)"),
+    ("firmware protocol not registered", "device.c",
+     "&ctt_firmware_server_protocol",
+     "&ctt_clock_server_protocol"),
+    ("firmware kind not tried on its own", "device.c",
+     "    oserr = __EnableKind(device, DEVICE_CONTROLLER_FIRMWARE);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n",
+     ""),
 )
 
 

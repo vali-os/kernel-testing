@@ -49,6 +49,11 @@ shares with the platform bus, core/interrupt-leases.c):
   usb3        USB3 of the Zenbook rebuilt in synthetic AML: one range of
               0xFFFFF bytes at 0xA400000, nine interrupts with GSIV 164
               first, two GpioIo pins.
+  usb3-xhci   what the xHCI driver gets for USB3 (stage B4): the identity,
+              the range, the nine lines with the flags of the design's table
+              and index 0 as GSIV 164, and the DMA description, with the
+              kernel answering direct, non-coherent DMA with a 40-bit limit.
+              USB4 is absent and the role switch host URS0 is published.
   ports       (x86 build) I/O ports and legacy IRQs are kept, and the last
               port 0xFFFF can be registered.
 
@@ -76,6 +81,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aml  # noqa: E402
 import osl_user_test as osl  # noqa: E402
 import acpi_bus_b3 as b3  # noqa: E402
+import acpi_bus_n3 as n3  # noqa: E402
 
 ROOT = osl.ROOT
 UUID_SOURCE = 'librt/libacpi/source/components/utilities/utuuid.c'
@@ -84,7 +90,7 @@ BUS = 'services/deviced/bus/acpi/bus.c'
 BUS_DEVICE = 'services/deviced/bus/acpi/device.c'
 BUS_INTERRUPTS = 'services/deviced/bus/acpi/interrupts.c'
 LEASES = 'services/deviced/core/interrupt-leases.c'
-BUS_SOURCES = [BUS, BUS_DEVICE, BUS_INTERRUPTS, b3.BUS_DMA, LEASES]
+BUS_SOURCES = [BUS, BUS_DEVICE, BUS_INTERRUPTS, b3.BUS_DMA, LEASES, n3.BUS_CONNECTIONS]
 DEVICES = FIRMWARE + 'devices.c'
 RESOURCES = FIRMWARE + 'resources.c'
 DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
@@ -709,6 +715,65 @@ def check_usb3(run):
                                 'connections 2, unsupported 0, _CRS failed 0, without _CRS 1'), run.screen()[-1]
 
 
+def dsdt_usb3_xhci():
+    """USB3 as the xHCI driver meets it on the laptop (stage B4): the
+    interrupt numbers and flags of the design's table (all shared, all but
+    the first wake capable, 164 to 585 level, 788 to 791 edge), _CCA 0, USB4
+    absent and a role switch host (PNP0CA1) next to it. Synthetic AML built
+    from the facts in the design, not from the laptop's tables."""
+    usb3_interrupts = [aml.extended_interrupt(164)]
+    usb3_interrupts += [aml.extended_interrupt(number, wake=True) for number in (345, 586, 346, 585)]
+    usb3_interrupts += [aml.extended_interrupt(number, level=False, wake=True) for number in (788, 789, 790, 791)]
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('GIO0', hid('QCOM0F0F')),
+        aml.device('USB3', hid('QCOM0FEE'), aml.name('_CID', aml.string('PNP0D15')),
+                   aml.name('_UID', aml.integer(3)), aml.name('_CCA', aml.ZERO),
+                   crs(aml.fixed_memory32(0xa400000, 0xfffff), *usb3_interrupts,
+                       aml.gpio_io('\\_SB.GIO0', 8), aml.gpio_io('\\_SB.GIO0', 184)),
+                   aml.device('RHUB', adr(0), aml.device('MP0_', adr(1)), aml.device('MP1_', adr(2)),
+                              aml.device('MP2_', adr(3)), aml.device('MP3_', adr(4)))),
+        aml.device('USB4', hid('QCOM0FEF'), aml.name('_CID', aml.string('PNP0D15')), sta(0)),
+        aml.device('URS0', hid('QCOM0F8B'), aml.name('_CID', aml.package(aml.string('PNP0CA1'),
+                                                                          aml.string('QCOMFFE1'))),
+                   aml.name('_CCA', aml.ZERO), crs(aml.fixed_memory32(0xa600000, 0xfffff)))))
+
+
+def check_usb3_xhci(run):
+    """What the xHCI driver gets for USB3: the published identity it binds
+    by, one register range, interrupt 0 (GSIV 164, level, shared) as the
+    line it asks for, and direct, non-coherent DMA with a 40-bit limit."""
+    sb = '\\_SB_.'
+    published = run.published()
+    assert published[sb + 'USB3']['ids'] == 'QCOM0FEE,PNP0D15', published[sb + 'USB3']
+    assert published[sb + 'URS0']['ids'] == 'QCOM0F8B,PNP0CA1,QCOMFFE1', published[sb + 'URS0']
+    assert sb + 'USB4' not in published and run.roles()[sb + 'USB4'] == 'A', run.roles()
+    resources = run.resources()[sb + 'USB3']
+    assert resources == {'mem': '0xa400000+0xfffff', 'io': '-',
+                         'irq': '164Ls,345Lsw,586Lsw,346Lsw,585Lsw,788Esw,789Esw,790Esw,791Esw',
+                         'conn': '2', 'unsupported': '0'}, resources
+    requests = run.requests[sb + 'USB3']
+    first = requests['resources'][0]
+    assert first[:2] == ['0', 'count=1'] and first[3].startswith('memory:0xa400000+0xfffff:'), first
+    query = requests['query']
+    assert len(query) == 10 and query[9][0] == str(ENOTSUPPORTED), query
+    lines = [164, 345, 586, 346, 585, 788, 789, 790, 791]
+    for index, line in enumerate(lines):
+        flags = PRESENT | FIXED | SHARED | (LEVEL if index < 5 else 0)
+        assert query[index] == ['0', 'kind=%d' % FIXED_LINE, 'controller=%#x' % CONTROLLER, 'line=%d' % line,
+                                'pin=-1', 'flags=%#x' % flags], (index, query[index])
+    # The driver's interrupt is index 0. Reserving and enabling it works.
+    assert requests['control']['reserve'] == '0' and requests['control']['enable'] == '0', requests['control']
+    # DMA: the description DMAOpen gets, through both bus operations. Direct
+    # (route 0), non-coherent (cache 1), one range from 0 to the 40-bit limit.
+    expected = ['0', 'route=0', 'limit=0xffffffffff', 'cache=1', 'ranges=1', '0+0x10000000000@0']
+    assert requests['dma']['describe'] == expected, requests['dma']
+    assert requests['dma']['prepare'] == expected, requests['dma']
+    dma_lines = run.log(r'^acpi: dma \\_SB_\.USB3 ', level=0)
+    assert dma_lines == ['acpi: dma \\_SB_.USB3 direct non-coherent limit=0xffffffffff'], dma_lines
+    assert run.log(r'^acpi: dma: 3 devices, direct 1 \(non-coherent 1\), ', level=1), run.log(r'^acpi: dma: ')
+
+
 # (name, DSDT, options, check)
 SCENARIOS = [
     ('status', dsdt_status, [], check_status),
@@ -724,6 +789,8 @@ SCENARIOS = [
     ('resources', dsdt_resources, ['request=\\_SB_.MEMS', 'fail-io=0x10001000'], check_memory_requests),
     ('interrupts', dsdt_resources, ['request=\\_SB_.IRQS', 'refuse-low'], check_interrupt_requests),
     ('usb3', dsdt_usb3, ['request=\\_SB_.USB3', 'refuse-low'], check_usb3),
+    ('usb3-xhci', dsdt_usb3_xhci, ['request=\\_SB_.USB3', 'refuse-low', 'dma-direct=\\_SB_.USB3'],
+     check_usb3_xhci),
 ]
 
 # The scenarios of the x86 build: I/O ports and legacy IRQs are kept there.
@@ -771,6 +838,8 @@ class Run:
                 current.setdefault('query', {})[int(parts[1])] = parts[2:]
             elif parts[0] == 'control':
                 current.setdefault('control', {})[parts[1]] = parts[2]
+            elif parts[0] == 'dma':
+                current.setdefault('dma', {})[parts[1]] = parts[2:]
         self.done = 'done' in text.splitlines()
 
     def log(self, pattern, level=None):
@@ -844,7 +913,8 @@ def _compile(temporary, path, text, arch, tag):
     output = source.with_suffix('.o')
     # The host is x86, so the x86 build needs no extra flags.
     extra = ARM64_FLAGS if path in DEVICED and arch == 'arm64' else []
-    extra += EXTRA_INCLUDES if path in BUS_SOURCES + [TEST, b3.BINDING_FAKE] else []
+    extra += EXTRA_INCLUDES if path in BUS_SOURCES + [TEST, b3.BINDING_FAKE] + n3.FAKES else []
+    extra += n3.extra_flags(path)
     subprocess.run(flags + extra + ['-c', str(source), '-o', str(output)], check=True)
     return str(output)
 
@@ -855,7 +925,7 @@ def build(temporary, archive, replace=None, arch='arm64'):
     The objects of unchanged sources are built once and reused."""
     replace = replace or {}
     objects = []
-    for path in DEVICED + LAYER_SOURCES + [TEST, SCI_FAKE, b3.BINDING_FAKE]:
+    for path in DEVICED + LAYER_SOURCES + [TEST, SCI_FAKE, b3.BINDING_FAKE] + n3.FAKES:
         if path in replace:
             objects.append(_compile(temporary, path, replace[path], arch, 'mutant'))
             continue
@@ -1039,25 +1109,27 @@ MUTATIONS = [
      '            case AcpiResourcesFailed:\n                failed++;\n                break;\n'
      '            case AcpiResourcesRefused:', 'a refused _CRS is not counted'),
     (BUS, '#define __EXTENDED_SPI_COUNT 1024U', '#define __EXTENDED_SPI_COUNT 0U', 'extended SPIs are not counted'),
-    (BUS, '    __LogResourceFailures();\n    __LogResourceSummary();', '    __LogResourceSummary();\n    __LogResourceFailures();',
+    (BUS, '    __LogResourceFailures();\n    __LogValueFailures();\n    __LogResourceSummary();',
+     '    __LogResourceSummary();\n    __LogResourceFailures();\n    __LogValueFailures();',
      'the resource summary is not the last line'),
     (BUS, '    registration.Bus.Operations = &g_acpiDeviceOperations;\n', '', 'devices get no bus operations'),
     # The requests (stage B2).
     (BUS_DEVICE, '        if (device->Io[i].Id != UUID_INVALID) {\n            continue;',
      '        if (0) {\n            continue;', 'I/O spaces are made again on every request'),
-    (BUS_DEVICE, '    answer.Count = resources->RangeCount;', '    answer.Count = 1;', 'only one range is answered'),
+    (BUS_DEVICE, '    answer.Count = resources->RangeCount + device->WindowCount;', '    answer.Count = 1;',
+     'only one range is answered'),
     (BUS_DEVICE, '    if (buffer == NULL || length != sizeof(struct DeviceResources)) {', '    if (buffer == NULL) {',
      'a short resources buffer is written'),
     (BUS_INTERRUPTS, '        .Kind = InterruptLineSourceGsiv', '        .Kind = InterruptLineSourceDeviceTree',
      'the line is resolved as a Device Tree line'),
     (BUS_INTERRUPTS, '        .AcpiConform = interrupt->AcpiConform,', '        .AcpiConform = 0,',
      'the kernel does not see the trigger and polarity'),
-    (BUS_INTERRUPTS, '    if (query->Index >= resources->InterruptCount) {', '    if (query->Index > resources->InterruptCount) {',
+    (BUS_INTERRUPTS, '    if (index < resources->InterruptCount) {', '    if (index <= resources->InterruptCount) {',
      'a query past the last line is read'),
     (BUS_INTERRUPTS, '    result.Line.AcpiConform = interrupt->AcpiConform;',
      '    result.Line.AcpiConform = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;',
      'the answer loses the trigger'),
-    (BUS_INTERRUPTS, '    line.Flags = interrupt->AcpiConform;', '    line.Flags = 0;',
+    (BUS_INTERRUPTS, '    line.Flags = interrupt.AcpiConform;', '    line.Flags = 0;',
      'the attach has no flags'),
     (LEASES, '(lease->Allocation != request->Allocation || lease->Principal != principal)) {',
      '(lease->Allocation != request->Allocation)) {', 'another process takes a held line'),
@@ -1110,7 +1182,18 @@ def run_dsdt(path, options):
 
 # Stage B3: driver binding and the DMA properties (acpi_bus_b3.py).
 SCENARIOS += b3.SCENARIOS
+# What the xHCI driver gets for USB3 (the usb3-xhci scenario, stage B4).
+MUTATIONS += [
+    (b3.BUS_DMA, '    dma.CachePolicy = coherent != 0 ? DmDmaCacheCoherent : DmDmaCacheNonCoherent;',
+     '    dma.CachePolicy = DmDmaCacheCoherent;', 'a device with _CCA 0 is described as coherent'),
+    (b3.BUS_DMA, '    result.Map.Ranges[0].Length = dma->AddressLimit == UINT64_MAX ? UINT64_MAX : dma->AddressLimit + 1;',
+     '    result.Map.Ranges[0].Length = dma->AddressLimit;', 'the DMA range ends one byte below the limit'),
+]
 MUTATIONS += b3.MUTATIONS
+# Stage N3 of docs/acpi-input-design.md: connections, waits and routed lines
+# (acpi_bus_n3.py).
+SCENARIOS += n3.SCENARIOS
+MUTATIONS += n3.MUTATIONS
 
 
 def main():

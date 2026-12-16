@@ -1,6 +1,8 @@
 // Register, unregister and register again device-backed storage through
 // filed's real sys_storage handlers, including unregister requests that
-// arrive while registration is still mounting or parsing the disk.
+// arrive while registration is still mounting or parsing the disk. Also checks
+// that partitions without a filesystem module stay registered and only get a
+// debug line each.
 //
 // Production code compiled here: storage/storage.c, filesystem.c,
 // storage/utils.c (filesystem identifiers) and the libds list, guid and
@@ -11,7 +13,8 @@
 // - VFSStorageParse (storage/layouts/detect.c). Sets up two partitions
 //   through the real VFSStorageRegisterAndSetupPartition. It can fail after
 //   the first partition, and it can run a hook between the partitions, which
-//   is where the real parse waits for disk reads.
+//   is where the real parse waits for disk reads. It can also set up
+//   partitions from GPT type GUIDs, as layouts/gpt.c does.
 // - The VFS node layer (vfs/). A flat table of directories that applies the
 //   same rules as the real code, see __TestNode.
 // - Filesystem interfaces (interfaces/modules.c). Each load allocates a new
@@ -82,6 +85,12 @@ static int               g_instancesDestroyed;
 static int               g_vfsCreated;
 static int               g_vfsDestroyed;
 static bool              g_failStat;
+
+// The serial the stat answer reports for a device, or NULL for "disk-<id>".
+static const char* (*g_statSerial)(uuid_t deviceID);
+
+// The last debug line that names a storage by a fallback name.
+static char g_nameLine[256];
 static bool              g_failDeviceDirectory;
 static bool              g_failParse;
 static int               g_failMountPartition = -1;
@@ -97,12 +106,59 @@ static bool   g_hookRan;
 // How many times a shutdown started to unmount, from its log line.
 static int g_shutdownRuns;
 
+// The log lines of the partition type tests. Messages are formatted here,
+// except those with %ms, which vsnprintf cannot print. g_warnings counts
+// warnings, g_nullStrings counts formatted lines that printed a NULL string
+// as "(null)". The debug lines of storage.c about partitions and the
+// summary line are kept in order.
+#define TEST_MAX_LOG_LINES 8
+static int  g_warnings;
+static int  g_nullStrings;
+static int  g_partitionLineCount;
+static char g_partitionLines[TEST_MAX_LOG_LINES][256];
+static char g_summaryLine[256];
+
+static bool
+__StartsWith(
+    _In_ const char* text,
+    _In_ const char* prefix)
+{
+    return !strncmp(text, prefix, strlen(prefix));
+}
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
     _In_ const char*        format,
     ...)
 {
+    char    text[512];
+    va_list arguments;
+
+    if (strstr(format, "%ms") == NULL) {
+        va_start(arguments, format);
+        vsnprintf(text, sizeof(text), format, arguments);
+        va_end(arguments);
+        if (strstr(text, "(null)") != NULL) {
+            g_nullStrings++;
+            printf("log line with a NULL string: %s\n", text);
+        }
+        if (level == OSSYSLOGLEVEL_DEBUG && __StartsWith(text, "VFSStorageRegisterAndSetupPartition storage ")) {
+            assert(g_partitionLineCount < TEST_MAX_LOG_LINES);
+            snprintf(g_partitionLines[g_partitionLineCount], sizeof(g_partitionLines[0]), "%s", text);
+            g_partitionLineCount++;
+        }
+        if (level == OSSYSLOGLEVEL_DEBUG && __StartsWith(text, "sys_storage_register_invocation storage ")) {
+            snprintf(g_summaryLine, sizeof(g_summaryLine), "%s", text);
+        }
+        if (level == OSSYSLOGLEVEL_DEBUG && strstr(text, " is named ") != NULL) {
+            snprintf(g_nameLine, sizeof(g_nameLine), "%s", text);
+        }
+    }
+
+    if (level == OSSYSLOGLEVEL_WARNING) {
+        g_warnings++;
+    }
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_errors++;
     }
@@ -547,6 +603,11 @@ __TestDestroy(
     return status;
 }
 
+// g_failModuleLoad makes the "mfs" module fail to start, as modules.c reports
+// it with OS_EUNKNOWN. "fat" has no module, which modules.c reports with
+// OS_ENOENT. No other type may arrive here, and never NULL.
+static bool g_failModuleLoad;
+
 oserr_t
 VFSInterfaceLoadInternal(
     _In_  const char*           type,
@@ -554,7 +615,14 @@ VFSInterfaceLoadInternal(
 {
     struct VFSInterface* interface;
 
-    assert(type != NULL && !strcmp(type, "mfs"));
+    assert(type != NULL);
+    if (!strcmp(type, "fat")) {
+        return OS_ENOENT;
+    }
+    assert(!strcmp(type, "mfs"));
+    if (g_failModuleLoad) {
+        return OS_EUNKNOWN;
+    }
     interface = calloc(1, sizeof(struct VFSInterface));
     assert(interface != NULL);
     interface->Operations.Initialize = __TestInitialize;
@@ -608,8 +676,41 @@ VFSStorageQueryDeviceStats(
     }
     storage->Stats.DeviceID = deviceID;
     storage->Stats.SectorSize = 512;
-    snprintf(&storage->Stats.Serial[0], sizeof(storage->Stats.Serial), "disk-%u", deviceID);
+    if (g_statSerial != NULL && g_statSerial(deviceID) != NULL) {
+        snprintf(&storage->Stats.Serial[0], sizeof(storage->Stats.Serial), "%s", g_statSerial(deviceID));
+    } else {
+        snprintf(&storage->Stats.Serial[0], sizeof(storage->Stats.Serial), "disk-%u", deviceID);
+    }
     return OS_EOK;
+}
+
+// When g_gptTypeGuids is set, VFSStorageParse sets up g_gptPartitionCount
+// partitions the way the GPT parser (layouts/gpt.c) does: no type hint, only
+// the type GUID, and the result of one partition does not stop the next one.
+// g_gptResults receives the result of each partition.
+#define TEST_MAX_GPT_PARTITIONS 4
+static const char* const* g_gptTypeGuids;
+static int                g_gptPartitionCount;
+static oserr_t            g_gptResults[TEST_MAX_GPT_PARTITIONS];
+
+static void
+__ParseGptPartitions(
+    _In_ struct VFSStorage* storage)
+{
+    guid_t uniqueGuid;
+    guid_t typeGuid;
+
+    // The unique GUID differs from every type GUID, so a debug line that
+    // shows it instead of the type GUID is found.
+    guid_parse_string(&uniqueGuid, "11111111-2222-3333-4444-555555555555");
+    assert(g_gptPartitionCount <= TEST_MAX_GPT_PARTITIONS);
+    for (int i = 0; i < g_gptPartitionCount; i++) {
+        UInteger64_t sector = { .QuadPart = 2048 * (uint64_t)(i + 1) };
+
+        guid_parse_string(&typeGuid, g_gptTypeGuids[i]);
+        g_gptResults[i] = VFSStorageRegisterAndSetupPartition(
+            storage, i, &sector, &uniqueGuid, NULL, &typeGuid, UUID_INVALID, NULL);
+    }
 }
 
 oserr_t
@@ -618,6 +719,11 @@ VFSStorageParse(
 {
     guid_t  guid = { 0 };
     oserr_t oserr;
+
+    if (g_gptTypeGuids != NULL) {
+        __ParseGptPartitions(storage);
+        return OS_EOK;
+    }
 
     for (int i = 0; i < TEST_PARTITIONS; i++) {
         UInteger64_t sector = { .QuadPart = 2048 * (uint64_t)(i + 1) };
@@ -716,6 +822,83 @@ __CheckRegistered(
         index = __FindNode(path);
         assert(index >= 0 && g_nodes[index].MountedVFS != NULL && g_nodes[index].Handles == 1);
     }
+}
+
+// Checks that a disk is registered under /storage/<name> with every
+// partition mounted below it.
+static void
+__CheckRegisteredAs(
+    _In_ uuid_t      deviceID,
+    _In_ const char* name)
+{
+    struct VFSStorage* storage = __FindDisk(deviceID);
+    char               path[96];
+    int                index;
+
+    assert(storage != NULL && storage->State == VFSSTORAGE_STATE_CONNECTED);
+    assert(!strcmp(&storage->Stats.Serial[0], name));
+    assert(list_count(&storage->Filesystems) == TEST_PARTITIONS);
+    snprintf(path, sizeof(path), "/storage/%s", name);
+    assert(__FindNode(path) >= 0);
+    for (int i = 0; i < TEST_PARTITIONS; i++) {
+        snprintf(path, sizeof(path), "/storage/%s/p%i", name, i);
+        index = __FindNode(path);
+        assert(index >= 0 && g_nodes[index].MountedVFS != NULL);
+    }
+}
+
+// Serials of the devices in __TestStorageNames. Devices 5 and 6 have none
+// (a cheap USB stick), 7 has one with a '/', 8 and 9 report the same one,
+// and 10 has one padded with spaces.
+static const char*
+__NameTestSerial(
+    _In_ uuid_t deviceID)
+{
+    switch (deviceID) {
+        case 5:  return "";
+        case 6:  return "   ";
+        case 7:  return "a/b";
+        case 8:  return "SAME";
+        case 9:  return "SAME";
+        case 10: return "  PADDED  ";
+        default: return NULL;
+    }
+}
+
+// A storage whose serial cannot name a directory, or whose serial another
+// storage already uses, is named disk-<driver>-<device>. It mounts, its
+// partitions are parsed, and one debug line says why. No warning or error is
+// printed. A usable serial is used without its padding spaces.
+static void
+__TestStorageNames(void)
+{
+    g_statSerial = __NameTestSerial;
+    g_errors = 0;
+    g_warnings = 0;
+
+    __Register(5);
+    __CheckRegisteredAs(5, "disk-1-5");
+    assert(strstr(g_nameLine, "driver 1 device 5 is named disk-1-5, as its serial cannot name a directory"));
+    __Register(6);
+    __CheckRegisteredAs(6, "disk-1-6");
+    __Register(7);
+    __CheckRegisteredAs(7, "disk-1-7");
+    __Register(8);
+    __CheckRegisteredAs(8, "SAME");
+    g_nameLine[0] = '\0';
+    __Register(9);
+    __CheckRegisteredAs(9, "disk-1-9");
+    assert(strstr(g_nameLine, "as another storage has the same serial"));
+    __Register(10);
+    __CheckRegisteredAs(10, "PADDED");
+    assert(g_errors == 0 && g_warnings == 0);
+
+    for (uuid_t deviceID = 5; deviceID <= 10; deviceID++) {
+        __Unregister(deviceID);
+    }
+    __CheckNothingLeft();
+    g_statSerial = NULL;
+    puts("filed storage lifecycle: storages without a usable or unique serial get disk-<driver>-<device> passed");
 }
 
 static void
@@ -1156,6 +1339,85 @@ __TestShutdownDuringRegistration(void)
     puts("filed shutdown: a disk that still registers is unmounted when it finishes passed");
 }
 
+// Resets the log counters of the partition type tests.
+static void
+__ResetPartitionLog(void)
+{
+    g_warnings = 0;
+    g_errors = 0;
+    g_nullStrings = 0;
+    g_partitionLineCount = 0;
+    g_summaryLine[0] = '\0';
+}
+
+// A GPT disk of another operating system, set up the way the GPT parser does
+// it. Partition 0 has a type GUID that filed does not know (Microsoft
+// reserved), partition 1 is an EFI system partition, whose type "fat" has no
+// module, and partition 2 is an MFS system partition.
+static const char* const g_otherSystemTypes[] = {
+    "E3C9E316-0B5C-4DB8-817D-F92DF00215AE",
+    "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+    "C4483A10-E3A0-4D3F-B7CC-C04A6E16612B",
+};
+
+static void
+__TestPartitionTypes(void)
+{
+    struct VFSStorage* storage;
+
+    g_gptTypeGuids = g_otherSystemTypes;
+    g_gptPartitionCount = 3;
+
+    // The partitions without a module stay registered and get one debug line
+    // each. Nothing is logged as a warning or an error, and no NULL type
+    // reaches the module loader (VFSInterfaceLoadInternal asserts) or the log.
+    __ResetPartitionLog();
+    __Register(9);
+    storage = __FindDisk(9);
+    assert(storage != NULL && storage->State == VFSSTORAGE_STATE_CONNECTED);
+    assert(list_count(&storage->Filesystems) == 3);
+    for (int i = 0; i < 3; i++) {
+        assert(g_gptResults[i] == OS_EOK);
+    }
+    assert(__FindNode("/storage/disk-9/p0") < 0 && __FindNode("/storage/disk-9/p1") < 0);
+    assert(__FindNode("/storage/disk-9/p2") >= 0);
+    assert(g_warnings == 0 && g_errors == 0 && g_nullStrings == 0);
+    assert(g_partitionLineCount == 2);
+    assert(!strcmp(g_partitionLines[0],
+                   "VFSStorageRegisterAndSetupPartition storage disk-9 partition 0 at sector 2048: "
+                   "unknown type E3C9E316-0B5C-4DB8-817D-F92DF00215AE, not mounted"));
+    assert(!strcmp(g_partitionLines[1],
+                   "VFSStorageRegisterAndSetupPartition storage disk-9 partition 1 at sector 4096: "
+                   "no module for type fat, not mounted"));
+    assert(!strcmp(g_summaryLine,
+                   "sys_storage_register_invocation storage disk-9: 3 partitions, 1 mounted, 2 not mounted"));
+    __Unregister(9);
+    __CheckNothingLeft();
+
+    // A module that exists but fails to start is a fault. It gets a warning,
+    // its partition reports the error and stays registered, and the other
+    // partitions are set up as before.
+    __ResetPartitionLog();
+    g_failModuleLoad = true;
+    __Register(10);
+    g_failModuleLoad = false;
+    storage = __FindDisk(10);
+    assert(storage != NULL && list_count(&storage->Filesystems) == 3);
+    assert(g_gptResults[0] == OS_EOK && g_gptResults[1] == OS_EOK);
+    assert(g_gptResults[2] == OS_EUNKNOWN);
+    assert(g_warnings == 1 && g_errors == 0 && g_nullStrings == 0);
+    assert(g_partitionLineCount == 2);
+    assert(!strcmp(g_summaryLine,
+                   "sys_storage_register_invocation storage disk-10: 3 partitions, 0 mounted, 3 not mounted"));
+    __Unregister(10);
+    __CheckNothingLeft();
+
+    g_gptTypeGuids = NULL;
+    g_gptPartitionCount = 0;
+    __ResetPartitionLog();
+    puts("filed storage lifecycle: partitions without a module passed");
+}
+
 int
 main(void)
 {
@@ -1167,10 +1429,12 @@ main(void)
     VFSShutdownStartup();
 
     __TestRegisterAgain();
+    __TestStorageNames();
     __TestUnregisterDuringMount();
     __TestUnregisterDuringParse();
     __TestRegistrationFailures();
     __TestUnregisterReasons();
+    __TestPartitionTypes();
     __TestShutdown();
     __TestShutdownFailure();
     __TestShutdownDuringRegistration();

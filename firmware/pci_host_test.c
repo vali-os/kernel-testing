@@ -42,8 +42,8 @@ static void* __Rp1Calloc(size_t count, size_t size);
 #include "../../services/deviced/dependency/consumer/prepare.c"
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/bus/rp1/steps.c"
-#include "../../services/deviced/bus/rp1/clocks.c"
 #include "../../services/deviced/bus/rp1/pins.c"
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
@@ -3291,6 +3291,18 @@ main(
     puts("PCI hosts: translation, BCM2711 ID/BAR, modeled DMA/INTx and driver activation passed");
     return 0;
 }
+
+// The controllers of RP1 children and the release of the children that wait
+// for them are covered by rp1_serial_test.c. No child of these fixtures works
+// as a controller, and none is released, since nothing enables one.
+oserr_t DmControllerControl(struct DmDependencyConsumer* consumer, uuid_t deviceId, uuid_t principal,
+    enum OSIOCtlRequest request, void* buffer, size_t length)
+{ (void)consumer; (void)deviceId; (void)principal; (void)request; (void)buffer; (void)length; CHECK(0); return OS_ENOTSUPPORTED; }
+void DmControllerEnd(struct DmDependencyConsumer* consumer) { CHECK(consumer->Controller == NULL); }
+void DmControllerCollect(void) { }
+struct DmController* DmControllerFindAcpi(const char* path, uint32_t kind)
+{ (void)path; (void)kind; CHECK(0); return NULL; }
+void Rp1WaitingRelease(struct Rp1Bus* bus) { (void)bus; CHECK(0); }
 
 // This fixture exercises PCI publication and shared startup callbacks. Native
 // service tests verify the lifecycle lock and blocked-host admission separately.

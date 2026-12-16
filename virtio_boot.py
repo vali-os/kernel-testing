@@ -119,6 +119,85 @@ def exercise_ps2_input(qmp, serial):
     return results
 
 
+# The keys that --usb-input presses on the USB keyboard of --xhci-devices,
+# as QEMU key codes. The first one is usage 0x4 on the HID keyboard page.
+USB_INPUT_KEYS = ['a', 'b', 'c']
+USB_INPUT_LOG_LINE = re.compile(r'^\d+ \[(trace|debug|warn|error)-\d+-(\d+)\] (.*)$', re.MULTILINE)
+USB_INPUT_START = r'HID (\d+): usb [0-9a-f]{4}:[0-9a-f]{4} interface \d+, %s, \d+ reports?, up to \d+ bytes'
+
+
+def wait_for_line(serial, pattern, seconds):
+    """Waits up to the given seconds for a line that matches the pattern in
+    the serial log, and returns the match or None."""
+    started = time.monotonic()
+    while True:
+        match = re.search(pattern, serial.read_text(errors='replace'), re.MULTILINE)
+        if match or time.monotonic() - started >= seconds:
+            return match
+        time.sleep(0.2)
+
+
+def exercise_usb_input(qmp, serial):
+    """Press keys on the USB keyboard and move the USB mouse of --xhci-devices,
+    and check the lines of the HID driver in a normal build.
+
+    Each device must log its start line, and its first-report line when its
+    first input arrives: for the keyboard with usage 0x4 (the key a). After
+    that a device logs nothing above trace level. No line of the HID driver's
+    threads may be a warning or an error. The threads are the ones that log
+    HID lines and the main thread of each hid.dll. In a build with __TRACE in
+    report_handler.c the key lines are counted too.
+    """
+    problems = []
+    keyboard = wait_for_line(serial, USB_INPUT_START % 'keyboard', 30)
+    pointer = wait_for_line(serial, USB_INPUT_START % 'pointer', 30)
+    if keyboard is None:
+        problems.append('the USB keyboard logged no start line')
+    if pointer is None:
+        problems.append('the USB mouse logged no start line')
+    if problems:
+        return {'problems': problems}
+    keyboard_id, pointer_id = keyboard[1], pointer[1]
+
+    # QEMU gives keys and motion to the input handler that was activated
+    # last. The USB devices are activated when the guest starts them.
+    qmp('send-key', {'keys': [{'type': 'qcode', 'data': USB_INPUT_KEYS[0]}]})
+    first_key = wait_for_line(serial, rf'HID {keyboard_id}: first input report, \d+ bytes, key usage 0x4\b', 5)
+    if first_key is None:
+        problems.append('the USB keyboard logged no first-report line with usage 0x4')
+    for key in USB_INPUT_KEYS[1:]:
+        qmp('send-key', {'keys': [{'type': 'qcode', 'data': key}]})
+        time.sleep(0.5)
+    for _ in range(3):
+        qmp('input-send-event', {'events': [{'type': 'rel', 'data': {'axis': 'x', 'value': 10}},
+                                            {'type': 'rel', 'data': {'axis': 'y', 'value': 5}}]})
+        time.sleep(0.5)
+    first_motion = wait_for_line(serial, rf'HID {pointer_id}: first input report, \d+ bytes$', 5)
+    if first_motion is None:
+        problems.append('the USB mouse logged no first-report line')
+    time.sleep(2)
+
+    text = serial.read_text(errors='replace')
+    lines = [(match[1], match[2], match[3]) for match in USB_INPUT_LOG_LINE.finditer(text)]
+    threads = {thread for level, thread, message in lines if re.match(r'HID \d+: ', message)}
+    threads |= set(re.findall(r'PmCreateProcess\(path=\S*/modules/hid\.dll[^\n]*\n'
+                              r'(?:[^\n]*\n){0,3}?[^\n]*registering process \d+/(\d+)', text))
+    shown = {}
+    for device in (keyboard_id, pointer_id):
+        shown[device] = [message for level, thread, message in lines
+                         if level != 'trace' and message.startswith(f'HID {device}: ')]
+        if len(shown[device]) != 2:
+            problems.append(f'HID {device} logged {len(shown[device])} lines above trace level, expected 2')
+    warnings = [message for level, thread, message in lines
+                if level in ('warn', 'error') and (thread in threads or re.match(r'HID \d+: ', message))]
+    if warnings:
+        problems.append('the HID driver logged warnings or errors: ' + '; '.join(warnings[:5]))
+    key_traces = [message for level, thread, message in lines
+                  if level == 'trace' and re.match(rf'HID {keyboard_id}: key 0x[0-9a-f]+ (?:down|up)', message)]
+    return {'problems': problems, 'lines': shown, 'hid_threads': sorted(threads),
+            'key_trace_lines': len(key_traces)}
+
+
 # The cases of --iommu smmuv3. Each one runs an SMMUv3 VM with the same image:
 # translated: the disk has ACCESS_PLATFORM and mounts /data through
 #     translated DMA.
@@ -691,6 +770,39 @@ def check_namespace_failures(text, expected_ini):
     return []
 
 
+# The line of the ACPI device bus for the device of
+# testing/acpi/input_waiting_ssdt.py, which waits for its I2C and GPIO
+# controllers (stage N3 of docs/acpi-input-design.md).
+WAITING_LINE = 'acpi: 1 device waits for controllers: TIHD'
+WAITING_SERIAL_LINE = 'acpi: wait \\_SB_.TIHD for TI2C,TGPI'
+
+
+def check_waiting_device(text):
+    """With --expect-waiting: the HID over I2C device of the test SSDT and its
+    two controllers are published, the bus names the device once as waiting
+    for both controllers, it read the device's _DSM, and nothing of the bus
+    or of the three devices is a warning or an error."""
+    problems = []
+    lines = [(match[1], match[3]) for match in USB_INPUT_LOG_LINE.finditer(text)]
+    for path in ('\\_SB_.TIHD', '\\_SB_.TI2C', '\\_SB_.TGPI'):
+        if not re.search(r'acpi: dev P %s ' % re.escape(path), text):
+            problems.append(f'{path} was not published')
+    waiting = [message for level, message in lines if re.match(r'acpi: \d+ devices? waits? for controllers', message)]
+    if waiting != [WAITING_LINE]:
+        problems.append(f'expected the one line "{WAITING_LINE}": {waiting}')
+    if any(level == 'trace' for level, message in lines if message == WAITING_LINE):
+        problems.append('the waiting line is not shown on the screen')
+    if [message for level, message in lines if message.startswith('acpi: wait \\')] != [WAITING_SERIAL_LINE]:
+        problems.append(f'expected the one serial line "{WAITING_SERIAL_LINE}"')
+    bad = [message for level, message in lines
+           if level in ('warn', 'error') and (message.startswith('acpi:') or re.search(r'TIHD|TI2C|TGPI', message))]
+    if bad:
+        problems.append('warnings or errors: ' + '; '.join(bad[:5]))
+    if re.search(r'binding its driver', text):
+        problems.append('a device was released, although no controller has a driver')
+    return problems
+
+
 # What deviced logs about ACPI on the two AMD64 machines (stage A4 of
 # docs/acpi-device-bus-design.md). Recorded from QEMU 11.1 with OVMF and the 4
 # CPUs of this runner: the event registers of the SCI (PM1a and GPE0), the
@@ -760,6 +872,41 @@ def press_power_button(qmp, serial, process):
     time.sleep(5)
     running = process.poll() is None and qmp('query-status').get('status') == 'running'
     return {'logged_after_seconds': logged, 'still_running': running}
+
+
+XHCI_IDENTITY_LINE = re.compile(r'XHCI \d+: xHCI \d+\.\d+, \d+ slots, \d+ ports, \d+ interrupters, '
+                                r'(?:32|64)-byte contexts')
+
+
+USB_REGISTERED_LINE = re.compile(r'\[usb\] \[\d+:\d+\] \S+ device [0-9a-f]{4}:[0-9a-f]{4} class [0-9a-f]{2} '
+                                 r'at address \d+, registered as device \d+')
+
+
+MSD_STARTED_LINE = re.compile(r'MSD device \d+: .*, \d+ sectors of \d+ bytes')
+
+
+def check_xhci_devices(text, high_speed=False):
+    """With --xhci-devices: the xHCI driver started, usbd registered a USB
+    device on the controller, and the USB stack enumerated both devices, so
+    deviced started the HID driver for the keyboard and the mass storage
+    driver for the disk. A device is only registered after the commands of
+    its enumeration completed, and their completions come through the
+    controller's interrupt, so the registered line also shows that the
+    interrupts of the controller arrive."""
+    problems = []
+    if not XHCI_IDENTITY_LINE.search(text):
+        problems.append('the xHCI driver logged no identity line')
+    if not USB_REGISTERED_LINE.search(text):
+        problems.append('usbd registered no USB device on the xHCI controller')
+    for module in ('hid.dll', 'msd.dll'):
+        if not re.search(r'PmCreateProcess\(path=\S*/modules/' + re.escape(module), text):
+            problems.append(f'{module} was not started, the USB device was not enumerated')
+    # The mass storage start ends with one debug line that names the disk.
+    if not MSD_STARTED_LINE.search(text):
+        problems.append('the mass storage driver logged no started line for the USB disk')
+    if high_speed and not re.search(r'\[usb\] \[\d+:\d+\] high-speed device [0-9a-f]{4}:[0-9a-f]{4} class 08', text):
+        problems.append('the USB disk was not enumerated at high speed')
+    return problems
 
 
 def check_guest_errors(path):
@@ -990,6 +1137,23 @@ def main():
     parser.add_argument('--acpitable', type=Path,
                         help='AMD64: add this ACPI table (QEMU -acpitable), for example the SSDT of '
                              'testing/acpi/failing_method_ssdt.py')
+    parser.add_argument('--xhci-devices', action='store_true',
+                        help='Add a qemu-xhci controller with a USB keyboard and a USB storage device that '
+                             'holds a blank disk, and expect the xHCI driver to start, get its interrupt and '
+                             'enumerate both devices')
+    parser.add_argument('--usb-high-speed', action='store_true',
+                        help='With --xhci-devices: give the qemu-xhci controller no USB 3 ports, so the USB '
+                             'storage device runs at high speed, as a USB 2 stick does')
+    parser.add_argument('--usb-no-serial', action='store_true',
+                        help='With --xhci-devices: give the USB storage device an empty serial string, as '
+                             'cheap USB sticks have, so filed must name its storage without one')
+    parser.add_argument('--usb-input', action='store_true',
+                        help='With --xhci-devices: also add a USB mouse, press keys on the USB keyboard and '
+                             'move the mouse through QMP, and expect the HID driver\'s start and first-report '
+                             'lines of both devices, no more lines after that and no warning or error')
+    parser.add_argument('--expect-waiting', action='store_true',
+                        help='AMD64, with --acpitable testing/acpi/input_waiting_ssdt.py: the HID over I2C device '
+                             'of that table is published and waits for its controllers, with one line and no warning')
     parser.add_argument('--expect-failed-ini', type=int,
                         help='AMD64: the number of failed _INI methods deviced must count '
                              '(1 with the SSDT of failing_method_ssdt.py). Checked when given')
@@ -1008,10 +1172,18 @@ def main():
         parser.error('--blank-ahci-disk requires AMD64')
     if args.arch == 'arm64' and args.ps2_input:
         parser.error('--ps2-input requires AMD64')
+    if args.usb_input and not args.xhci_devices:
+        parser.error('--usb-input requires --xhci-devices')
+    if args.usb_high_speed and not args.xhci_devices:
+        parser.error('--usb-high-speed requires --xhci-devices')
+    if args.usb_no_serial and not args.xhci_devices:
+        parser.error('--usb-no-serial requires --xhci-devices')
     if args.arch != 'arm64' and args.second_serial is not None:
         parser.error('--second-serial requires ARM64')
     if args.arch == 'arm64' and (args.power_button or args.acpitable or args.expect_failed_ini is not None):
         parser.error('--power-button, --acpitable and --expect-failed-ini require AMD64')
+    if args.expect_waiting and args.acpitable is None:
+        parser.error('--expect-waiting requires --acpitable with the table of testing/acpi/input_waiting_ssdt.py')
     if args.arch == 'arm64' and args.machine != 'pc':
         parser.error('--machine q35 requires AMD64')
     if args.machine == 'q35' and args.esp is not None:
@@ -1103,6 +1275,19 @@ def main():
     if legacy_devices:
         command += ['-netdev', 'hubport,id=net0,hubid=0', '-device', 'virtio-net-pci,netdev=net0',
                     '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,port=1']
+    if args.xhci_devices:
+        # The storage device supports SuperSpeed, so QEMU puts it on a USB 3
+        # port, as the boot stick of the Asus laptop is.
+        with (out / 'usb.raw').open('wb') as blank:
+            blank.truncate(16 * 1024 * 1024)
+        # Without USB 3 ports (p3=0) the storage device attaches at high speed.
+        controller = 'qemu-xhci,id=usbxhci' + (',p3=0' if args.usb_high_speed else '')
+        command += ['-device', controller, '-device', 'usb-kbd,bus=usbxhci.0,port=1',
+                    '-drive', f'if=none,id=usbdisk,format=raw,snapshot=on,file={out.as_posix()}/usb.raw',
+                    '-device', 'usb-storage,bus=usbxhci.0,port=2,drive=usbdisk' +
+                    (',serial=' if args.usb_no_serial else '')]
+        if args.usb_input:
+            command += ['-device', 'usb-mouse,bus=usbxhci.0,port=3']
     if args.blank_ahci_disk:
         with (out / 'blank.raw').open('wb') as blank:
             blank.truncate(16 * 1024 * 1024)
@@ -1193,6 +1378,8 @@ def main():
                         ready &= boot_mounted
                     if legacy_devices:
                         ready &= 'virtio-net ready device=' in text
+                    if args.xhci_devices:
+                        ready &= not check_xhci_devices(text, args.usb_high_speed)
                 if not ready:
                     ready_at = None
                 if ready and ready_at is None:
@@ -1203,6 +1390,7 @@ def main():
                 time.sleep(1)
             observed = time.monotonic() - ready_at if ready_at else 0
             ps2_input = exercise_ps2_input(qmp, out / 'serial.log') if args.ps2_input and ready_at else []
+            usb_input = exercise_usb_input(qmp, out / 'serial.log') if args.usb_input and ready_at else None
             power_button = press_power_button(qmp, out / 'serial.log', process) \
                 if args.power_button and ready_at else None
             text = (out / 'serial.log').read_text(errors='replace')
@@ -1257,9 +1445,15 @@ def main():
                 result['acpi'] = {'problems': check_acpi_x86(text, args.machine, args.acpitable is not None,
                                                              args.expect_failed_ini)}
                 result['pass'] &= not result['acpi']['problems']
+            if args.xhci_devices:
+                result['xhci'] = {'problems': check_xhci_devices(text, args.usb_high_speed)}
+                result['pass'] &= not result['xhci']['problems']
             if args.expect_failed_ini is not None:
                 result['namespace'] = {'problems': check_namespace_failures(text, args.expect_failed_ini)}
                 result['pass'] &= not result['namespace']['problems']
+            if args.expect_waiting:
+                result['waiting'] = {'problems': check_waiting_device(text)}
+                result['pass'] &= not result['waiting']['problems']
             if args.power_button:
                 result['power_button'] = power_button
                 result['pass'] &= (power_button is not None and power_button['logged_after_seconds'] is not None
@@ -1268,6 +1462,9 @@ def main():
                 result['ps2_input'] = ps2_input
                 result['pass'] &= (len(ps2_input) == len(PS2_INPUT_STEPS) and
                                    all(step['reported_seconds'] is not None for step in ps2_input))
+            if args.usb_input:
+                result['usb_input'] = usb_input
+                result['pass'] &= usb_input is not None and not usb_input['problems']
             if args.blank_ahci_disk:
                 blank = next(block['stats'] for block in blocks if block.get('device') == 'blank')
                 result['blank_disk_reads'] = blank['rd_operations']

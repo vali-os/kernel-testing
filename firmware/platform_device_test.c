@@ -168,14 +168,20 @@ OSProcessSpawn(
     return OS_EOK;
 }
 
+// Only the real xHCI manifest of __TestXhciManifest lists capabilities.
+static int g_allowCapabilities;
+
 Capabilities_t
 CapabilityParse(
     _In_ const char* name)
 {
-    // These matching fixtures do not request process capabilities.
-    (void)name;
-    CHECK(0);
-    return 0;
+    // The other matching fixtures do not request process capabilities.
+    CHECK(g_allowCapabilities);
+    if (!strcmp(name, "deviceio-access")) {
+        return CAPABILITY_DEVICEIO_ACCESS;
+    }
+    CHECK(!strcmp(name, "interrupt-control"));
+    return CAPABILITY_INTERRUPT_CONTROL;
 }
 
 oserr_t OSDeviceIOCtl2(uuid_t device, uuid_t driver, enum OSIOCtlRequest request, void* buffer, size_t length)
@@ -241,8 +247,11 @@ ctt_driver_register_device(gracht_client_t* client, struct gracht_message_contex
         deserialize_sys_device(&buffer, &decoded);
         CHECK(!buffer.error && buffer.index == buffer.limit && decoded.content_type == SYS_DEVICE_CONTENT_ACPI);
         acpi = (AcpiDevice_t*)from_sys_device(&decoded);
-        CHECK(acpi && AcpiDeviceValidate(acpi) && !strcmp(acpi->Path, "\\_SB_.USB3"));
-        CHECK(acpi->Base.Id == deviceId && acpi->Flags == 0 && !strcmp(acpi->Ids + 9, "PNP0D15"));
+        // The devices that the xHCI and the TLMM manifests bind.
+        CHECK(acpi && AcpiDeviceValidate(acpi) &&
+              (!strcmp(acpi->Path, "\\_SB_.USB3") || !strcmp(acpi->Path, "\\_SB_.GIO0")));
+        CHECK(acpi->Base.Id == deviceId && acpi->Flags == 0 &&
+              !strcmp(acpi->Ids + 9, !strcmp(acpi->Path, "\\_SB_.USB3") ? "PNP0D15" : "QCOMFFEB"));
         __FreeDescription(&acpi->Base);
         sys_device_destroy(&decoded);
         g_lastDevice = deviceId;
@@ -647,6 +656,165 @@ __TestAcpiIds(uuid_t parent)
     puts("Driver matching: acpi-ids parsing, _HID over _CID and kind separation passed");
 }
 
+#ifndef XHCI_MANIFEST
+#error XHCI_MANIFEST must name modules/serial/usb/xhci/xhci.yaml
+#endif
+
+// The xHCI driver's real manifest (stage B4 of
+// docs/acpi-device-bus-design.md). It lists the generic ACPI IDs PNP0D10 and
+// PNP0D15 next to its PCI class and compatibles. The laptop's USB3 (_HID
+// QCOM0FEE, _CID PNP0D15) goes to it, a role switch host (PNP0CA1) goes to
+// no driver.
+static void
+__TestXhciManifest(uuid_t parent)
+{
+    static const char           usb3Ids[] = "QCOM0FEE\0PNP0D15";
+    static const char           roleSwitchIds[] = "QCOM0F8B\0PNP0CA1\0QCOMFFE1";
+    struct DriverIdentification identification = { .Kind = DriverIdentityAcpi };
+    struct DmDeviceRegistration registration = { .Kind = DmDeviceDescriptionAcpi };
+    AcpiDevice_t*               usb3 = __Acpi(parent, 0);
+    AcpiDevice_t*               roleSwitch = __Acpi(parent, 0);
+    unsigned int                deliveries = g_deliveries;
+    uuid_t                      lastDevice = g_lastDevice;
+    struct DriverCompatible*    entry;
+    struct __DmDriver*          xhci;
+    uuid_t                      usb3Id;
+    uuid_t                      roleSwitchId;
+    char                        yaml[4096];
+    FILE*                       file;
+    size_t                      length;
+
+    file = fopen(XHCI_MANIFEST, "rb");
+    CHECK(file != NULL);
+    length = fread(yaml, 1, sizeof(yaml) - 1, file);
+    CHECK(length > 0 && length < sizeof(yaml) - 1 && !ferror(file));
+    fclose(file);
+    yaml[length] = '\0';
+    g_allowCapabilities = 1;
+    xhci = __Driver(yaml, "xhci", 1);
+    g_allowCapabilities = 0;
+
+    // The manifest keeps its other identities.
+    CHECK(xhci->Configuration->Class == 0xC0003 && xhci->Configuration->Subclass == 0x300000);
+    CHECK(xhci->Configuration->Compatibles.count == 2 && xhci->Configuration->AcpiIds.count == 2);
+    entry = xhci->Configuration->AcpiIds.head->value;
+    CHECK(!strcmp(entry->Name, "PNP0D10"));
+    entry = xhci->Configuration->AcpiIds.head->next->value;
+    CHECK(!strcmp(entry->Name, "PNP0D15"));
+    identification.FirmwareIds = usb3Ids;
+    identification.FirmwareIdLength = sizeof(usb3Ids);
+    CHECK(DmDriverMatchScore(xhci->Configuration, &identification) == 2);
+    identification.FirmwareIds = "PNP0D10";
+    identification.FirmwareIdLength = sizeof("PNP0D10");
+    CHECK(DmDriverMatchScore(xhci->Configuration, &identification) == 1);
+    identification.FirmwareIds = roleSwitchIds;
+    identification.FirmwareIdLength = sizeof(roleSwitchIds);
+    CHECK(DmDriverMatchScore(xhci->Configuration, &identification) == 0);
+
+    // Binding through the registry.
+    memcpy(roleSwitch->Ids, roleSwitchIds, sizeof(roleSwitchIds));
+    roleSwitch->IdLength = sizeof(roleSwitchIds);
+    strcpy(roleSwitch->Path, "\\_SB_.URS0");
+    CHECK(AcpiDeviceValidate(usb3) && AcpiDeviceValidate(roleSwitch));
+    registration.Description = &usb3->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &usb3Id) == OS_EOK);
+    registration.Description = &roleSwitch->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &roleSwitchId) == OS_EOK);
+    CHECK(DmDeviceEnableDriverBinding(roleSwitchId) == OS_EOK);
+    CHECK(g_deliveries == deliveries && DmDeviceFindLocked(roleSwitchId)->State == DmDeviceNoDriver);
+    CHECK(DmDeviceEnableDriverBinding(usb3Id) == OS_EOK);
+    CHECK(g_deliveries == deliveries + 1 && g_lastDevice == usb3Id);
+    CHECK(DmDeviceFindLocked(usb3Id)->DriverId == xhci->Handle);
+
+    CHECK(DmDeviceDestroy(usb3Id) == OS_EOK && !xhci->Devices.count);
+    CHECK(DmDeviceDestroy(roleSwitchId) == OS_EOK);
+    list_remove(&g_drivers, &xhci->ListHeader);
+    __DestroyTestDriver(xhci);
+    g_deliveries = deliveries;
+    g_lastDevice = lastDevice;
+    g_diagnosticCount = 0;
+    puts("Driver matching: the xHCI manifest binds QCOM0FEE through PNP0D15, PNP0CA1 binds nothing");
+}
+
+#ifndef TLMM_MANIFEST
+#error TLMM_MANIFEST must name modules/platform/qcom-tlmm/qcom-tlmm.yaml
+#endif
+
+// The TLMM driver's real manifest (stage N4 of docs/acpi-input-design.md,
+// I13). It lists only the _HID QCOM0F0C of the laptop's GIO0: GIO0 goes to
+// it, the keyboard (QTEC0001, PNP0C50) and an I2C controller (QCOM0F10) go
+// to no driver.
+static void
+__TestTlmmManifest(uuid_t parent)
+{
+    static const char           gio0Ids[] = "QCOM0F0C\0QCOMFFEB";
+    static const char           eckbIds[] = "QTEC0001\0PNP0C50";
+    static const char           ic20Ids[] = "QCOM0F10\0QCOMFFEA";
+    struct DriverIdentification identification = { .Kind = DriverIdentityAcpi };
+    struct DmDeviceRegistration registration = { .Kind = DmDeviceDescriptionAcpi };
+    AcpiDevice_t*               gio0 = __Acpi(parent, 0);
+    AcpiDevice_t*               eckb = __Acpi(parent, 0);
+    unsigned int                deliveries = g_deliveries;
+    uuid_t                      lastDevice = g_lastDevice;
+    struct DriverCompatible*    entry;
+    struct __DmDriver*          tlmm;
+    uuid_t                      gio0Id;
+    uuid_t                      eckbId;
+    char                        yaml[4096];
+    FILE*                       file;
+    size_t                      length;
+
+    file = fopen(TLMM_MANIFEST, "rb");
+    CHECK(file != NULL);
+    length = fread(yaml, 1, sizeof(yaml) - 1, file);
+    CHECK(length > 0 && length < sizeof(yaml) - 1 && !ferror(file));
+    fclose(file);
+    yaml[length] = '\0';
+    g_allowCapabilities = 1;
+    tlmm = __Driver(yaml, "qcom-tlmm", 1);
+    g_allowCapabilities = 0;
+
+    CHECK(tlmm->Configuration->Compatibles.count == 0 && tlmm->Configuration->AcpiIds.count == 1);
+    // The PDC, which deviced registers for the driver.
+    CHECK(tlmm->Configuration->RegisterWindows.Count == 1);
+    CHECK(tlmm->Configuration->RegisterWindows.Windows[0].Address == 0xB220000);
+    CHECK(tlmm->Configuration->RegisterWindows.Windows[0].Length == 0x2000);
+    entry = tlmm->Configuration->AcpiIds.head->value;
+    CHECK(!strcmp(entry->Name, "QCOM0F0C"));
+    identification.FirmwareIds = gio0Ids;
+    identification.FirmwareIdLength = sizeof(gio0Ids);
+    CHECK(DmDriverMatchScore(tlmm->Configuration, &identification) == 1);
+    identification.FirmwareIds = ic20Ids;
+    identification.FirmwareIdLength = sizeof(ic20Ids);
+    CHECK(DmDriverMatchScore(tlmm->Configuration, &identification) == 0);
+
+    memcpy(gio0->Ids, gio0Ids, sizeof(gio0Ids));
+    gio0->IdLength = sizeof(gio0Ids);
+    strcpy(gio0->Path, "\\_SB_.GIO0");
+    memcpy(eckb->Ids, eckbIds, sizeof(eckbIds));
+    eckb->IdLength = sizeof(eckbIds);
+    strcpy(eckb->Path, "\\_SB_.ECKB");
+    CHECK(AcpiDeviceValidate(gio0) && AcpiDeviceValidate(eckb));
+    registration.Description = &gio0->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &gio0Id) == OS_EOK);
+    registration.Description = &eckb->Base;
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &eckbId) == OS_EOK);
+    CHECK(DmDeviceEnableDriverBinding(eckbId) == OS_EOK);
+    CHECK(g_deliveries == deliveries && DmDeviceFindLocked(eckbId)->State == DmDeviceNoDriver);
+    CHECK(DmDeviceEnableDriverBinding(gio0Id) == OS_EOK);
+    CHECK(g_deliveries == deliveries + 1 && g_lastDevice == gio0Id);
+    CHECK(DmDeviceFindLocked(gio0Id)->DriverId == tlmm->Handle);
+
+    CHECK(DmDeviceDestroy(gio0Id) == OS_EOK && !tlmm->Devices.count);
+    CHECK(DmDeviceDestroy(eckbId) == OS_EOK);
+    list_remove(&g_drivers, &tlmm->ListHeader);
+    __DestroyTestDriver(tlmm);
+    g_deliveries = deliveries;
+    g_lastDevice = lastDevice;
+    g_diagnosticCount = 0;
+    puts("Driver matching: the TLMM manifest binds QCOM0F0C, PNP0C50 and QCOM0F10 bind nothing");
+}
+
 // The manifest keys "controller-compatibles" and "clock-routes": every
 // accepted and refused form, and the lookup by driver endpoint that deviced
 // uses when a driver enables its controller. Only a driver that reported its
@@ -758,6 +926,77 @@ __TestControllerManifest(void)
     CHECK(DmDriverControllerManifest(702, &copy) == OS_EOK);
     CHECK(copy.CompatibleCount == 0 && copy.ClockRouteCount == 0);
     CHECK(!g_depth);
+}
+
+// The manifest key "register-windows" (stage N4 of docs/acpi-input-design.md,
+// decision 2 of 2026-12-14): fixed register windows that deviced registers
+// for the driver's device. Every accepted and refused form, and the lookup
+// by driver endpoint.
+static void
+__TestRegisterWindowsManifest(void)
+{
+    static const char manifest[] =
+        "driver:\n"
+        "  acpi-ids: [VALI0F0C]\n"
+        "  register-windows:\n"
+        "    - address: 0xB220000\n"
+        "      length: 0x2000\n"
+        "    - length: 4096\n"
+        "      address: 0x10000000000\n";
+    const char* bad[] = {
+        // A key missing, repeated or unknown.
+        "driver:\n  register-windows:\n    - address: 0x1000\n",
+        "driver:\n  register-windows:\n    - length: 0x1000\n",
+        "driver:\n  register-windows:\n    - address: 1\n      address: 2\n      length: 3\n",
+        "driver:\n  register-windows:\n    - address: 1\n      length: 3\n      size: 4\n",
+        // Numbers that do not parse in full or are negative, an empty window
+        // and one that wraps past the end of the address space.
+        "driver:\n  register-windows:\n    - address: 0x10x\n      length: 3\n",
+        "driver:\n  register-windows:\n    - address: -1\n      length: 3\n",
+        "driver:\n  register-windows:\n    - address: 0x1000\n      length: 0\n",
+        "driver:\n  register-windows:\n    - address: 0xFFFFFFFFFFFFF000\n      length: 0x2000\n",
+        "driver:\n  register-windows:\n    - address: 0x100000000000000000\n      length: 1\n",
+        // Wrong shapes, an empty list, a second list and more windows than
+        // allowed.
+        "driver:\n  register-windows: a\n",
+        "driver:\n  register-windows: []\n",
+        "driver:\n  register-windows:\n    - address: [1]\n      length: 3\n",
+        "driver:\n  register-windows:\n    - {address: 1, length: 1}\n  register-windows:\n    - {address: 2, length: 1}\n",
+        "driver:\n  register-windows:\n"
+            "    - {address: 0x1000, length: 1}\n"
+            "    - {address: 0x2000, length: 1}\n"
+            "    - {address: 0x3000, length: 1}\n",
+    };
+    struct DriverConfiguration   invalid;
+    struct DriverRegisterWindows copy;
+    struct __DmDriver*           driver;
+
+    for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        g_diagnosticCount = 0;
+        if (DmDriverConfigParseYaml((const uint8_t*)bad[i], strlen(bad[i]), &invalid) == OS_EOK) {
+            printf("invalid register window accepted at case %u\n", i);
+            CHECK(0);
+        }
+    }
+    g_diagnosticCount = 0;
+
+    driver = __Driver(manifest, "windows", 0);
+    CHECK(driver->Configuration->RegisterWindows.Count == 2);
+    CHECK(driver->Configuration->RegisterWindows.Windows[0].Address == 0xB220000);
+    CHECK(driver->Configuration->RegisterWindows.Windows[0].Length == 0x2000);
+    CHECK(driver->Configuration->RegisterWindows.Windows[1].Address == 0x10000000000ULL);
+    CHECK(driver->Configuration->RegisterWindows.Windows[1].Length == 4096);
+
+    // The lookup finds the windows by the endpoint once the driver is ready.
+    CHECK(DmDriverRegisterWindows(704, &copy) == OS_ENOENT);
+    CHECK(DmDriverRegisterWindows(704, NULL) == OS_EINVALPARAMS);
+    driver->State = DmDriverState_LOADING;
+    driver->Process = 96;
+    driver->Principal = 0x1234567800000079ULL;
+    DmHandleNotify(driver->Principal, driver->Id, 704);
+    CHECK(DmDriverRegisterWindows(704, &copy) == OS_EOK);
+    CHECK(!memcmp(&copy, &driver->Configuration->RegisterWindows, sizeof(copy)));
+    puts("Driver manifests: register-windows parsing, every refused form and the lookup passed");
 }
 
 static void
@@ -997,6 +1236,8 @@ main(
     CHECK(g_deliveries == 2 && g_lastDevice == usbId && usb->State == DmDriverState_AVAILABLE);
     __AcpiKernelManaged(parentId, numeric);
     __TestAcpiIds(parentId);
+    __TestXhciManifest(parentId);
+    __TestTlmmManifest(parentId);
     platform = __Platform(parentId, "snps,dwc3", sizeof("snps,dwc3"));
     g_failSend = 1;
     CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, &lateId) == OS_EOK);
@@ -1022,6 +1263,7 @@ main(
     CHECK(!DmDeviceIsBindable(ethId) && DmDevicesRegister(42, 500, ethId) == OS_ENOENT);
     __ExactMatchPrecedence();
     __TestControllerManifest();
+    __TestRegisterWindowsManifest();
     CHECK(!g_depth);
     while (g_drivers.head) {
         struct __DmDriver* driver = g_drivers.head->value;

@@ -188,8 +188,12 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     PciPublishDevice(&root, &result);
     CHECK(result.Status == OS_EOK);
     CHECK(g_publicationCount == publications + count + 2);
-    CHECK(g_bindingCount == bindings + count);
+    // The Ethernet MAC waits for the owner of its clocks, which comes with
+    // the rp1 driver, so it is published and not bound. Every other child is.
+    CHECK(g_bindingCount == bindings + count - 1);
     published = attachment;
+    CHECK(__Rp1Find(published, "ethernet@100000")->Binding == Rp1ChildBindingWaiting);
+    CHECK(__Rp1Find(published, "usb@200000")->Binding == Rp1ChildBindingAllowed);
     publishedUsb = __Rp1Find(published, "usb@200000");
     CHECK(publishedUsb != NULL && publishedUsb->DeviceId != UUID_INVALID);
     description = (PlatformDevice_t*)g_published[publishedUsb->DeviceId];
@@ -204,7 +208,7 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     CHECK(description->Interrupts[0].Number == 31 && description->Interrupts[0].Type == 1);
     PciPublishDevice(&root, &result);
     CHECK(result.Status == OS_EOK);
-    CHECK(g_publicationCount == publications + count + 2 && g_bindingCount == bindings + count);
+    CHECK(g_publicationCount == publications + count + 2 && g_bindingCount == bindings + count - 1);
     g_expectedPublicationCount = 0;
     g_busyRp1Removal = 1;
     CHECK(PciUnpublishDevice(&root) == OS_EBUSY);

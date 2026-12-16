@@ -1,0 +1,490 @@
+"""Stage N3 of docs/acpi-input-design.md in acpi_bus_test.py: the connections
+of the ACPI device bus, the waits for their controllers and the interrupt
+lines of routed GpioInt pins.
+
+acpi_bus_test.py links services/deviced/bus/acpi/connections.c, the fake
+dependency layer acpi_bus_connections_fake.c and the route rule of the TLMM
+driver (modules/platform/qcom-tlmm/route.c), and runs the scenarios and
+mutations of this module with its own. The DSDT rebuilds what the design
+says of the Asus Zenbook A16's input devices in synthetic AML: GIO0 with its
+17 interrupt resources, the I2C controllers IC20, I2C1 and IC11, ECKB, TCPD
+and ECAP with their I2C and GpioInt connections and _DSM, and USB3 with its
+two GpioIo pins. Nothing comes from the laptop's tables.
+
+  input-publish  published, nothing enabled: the devices with an I2C or
+                 GpioInt connection wait and are not marked for binding,
+                 USB3 (GpioIo only) is. One line names every waiting device
+                 and what it waits for, also a device whose controller path
+                 names no object. The _DSM (good, failing, too large,
+                 missing) and CLKD (rows of seven integers ended by a row
+                 of zeroes, as the Zenbook has it, one flat package and
+                 one of six-integer rows, which are refused, and a missing
+                 one), with one warning for all bad ones of each kind and the connections request before any controller
+                 is enabled.
+  input-route    GIO0's driver enables GPIO: the GpioInt pins are routed by
+                 the TLMM rule (ECKB 751, TCPD 658, ECAP 4157, all edge
+                 high, a plain pin refused), the devices with only a GpioInt
+                 pin are bound, ECKB, TCPD and ECAP keep waiting for their
+                 I2C controller with one line each. IC20's driver enables
+                 I2C: ECKB is bound. Its connections then name both
+                 controllers and the routed line, which INTERRUPT_QUERY
+                 answers and whose reservation and release connect and
+                 disconnect the pin. An enable before DevicePrepare and a
+                 stop of a controller are refused.
+  input-past-end the GPIO controller's driver names a resource GIO0 does
+                 not have: the route is refused.
+  input-windows  the register window of the driver's manifest
+                 ("register-windows", stage N4): registered at the first
+                 resources request after the range of _CRS, reused, removed
+                 by DeviceStop and registered again.
+  input-window-refused
+                 a window the kernel refuses fails the resources request
+                 with one error line.
+
+Routed lines are edge lines (I10 as changed on 2026-12-14): a level-low pin
+is connected as a falling-edge pin.
+"""
+import re
+
+import aml
+
+BUS_CONNECTIONS = 'services/deviced/bus/acpi/connections.c'
+CONNECTIONS_FAKE = 'testing/acpi/acpi_bus_connections_fake.c'
+TLMM_ROUTE = 'modules/platform/qcom-tlmm/route.c'
+FAKES = [CONNECTIONS_FAKE, TLMM_ROUTE]
+DEVICES = 'services/deviced/firmware/acpi/devices.c'
+RESOURCES = 'services/deviced/firmware/acpi/resources.c'
+BUS = 'services/deviced/bus/acpi/bus.c'
+BUS_DEVICE = 'services/deviced/bus/acpi/device.c'
+BUS_INTERRUPTS = 'services/deviced/bus/acpi/interrupts.c'
+
+OK, EUNKNOWN, EEXISTS, ENOENT, EINVALPARAMS, ETIMEOUT, ENOTSUPPORTED, EBUSY, EPROTOCOL = 0, 1, 2, 3, 4, 6, 8, 10, 25
+PRESENT, LEVEL, SHARED, FIXED = 0x01, 0x02, 0x08, 0x10
+GPIO_LEVEL, GPIO_LOW, GPIO_WAKE = 0x01, 0x02, 0x10
+KIND_GPIO_INT, KIND_GPIO_IO, KIND_I2C = 1, 2, 3
+SB = '\\_SB_.'
+
+# The HID over I2C _DSM UUID 3cdff6f7-4267-4555-ad05-b30a3d8938de, as ToUUID
+# writes it.
+HID_DSM_UUID = bytes([0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38,
+                      0xDE])
+ARG2 = b'\x6a'
+
+
+def extra_flags(path):
+    """connections.c queues its job through a renamed call, as sci_fake.c has
+    the scheduler's queue of the SCI job."""
+    return ['-Dusched_job_queue=__TestBusJobQueue'] if path == BUS_CONNECTIONS else []
+
+
+def _hid(text):
+    return aml.name('_HID', aml.string(text))
+
+
+def _cid(text):
+    return aml.name('_CID', aml.string(text))
+
+
+def _crs(*descriptors):
+    return aml.name('_CRS', aml.resource_template(*descriptors))
+
+
+def _dsm(answer):
+    """A _DSM that answers the HID over I2C UUID: function 0 the mask 0x03,
+    function 1 the value answer."""
+    return aml.method('_DSM', 4, aml.if_(
+        aml.lequal(aml.ARG0, aml.buffer(HID_DSM_UUID)),
+        aml.if_(aml.lequal(ARG2, aml.ZERO), aml.return_(aml.buffer(b'\x03'))),
+        aml.if_(aml.lequal(ARG2, aml.ONE), aml.return_(answer))),
+        aml.return_(aml.buffer(b'\x00')))
+
+
+def _clkd(*rows):
+    """CLKD in the form of the Zenbook's DSDT: a package of rows of seven
+    integers (0, source kHz, bus kHz, divider, cycle, high, low), ended by a
+    row of zeroes."""
+    rows = [(0,) + row for row in rows] + [(0,) * 7]
+    return aml.name('CLKD', aml.package(*[aml.package(*[aml.integer(value) for value in row]) for row in rows]))
+
+
+# GIO0's interrupt resources by the design's table: four summary lines, then
+# the 13 direct lines with their flags in GIO0._CRS.
+GIO0_DIRECT = [(836, False, True), (758, False, True), (760, False, True), (285, False, True), (828, False, True),
+               (832, False, True), (842, True, True), (751, False, True), (4151, False, True), (750, False, False),
+               (658, False, True), (4157, False, True), (4147, True, True)]
+
+
+def dsdt_input():
+    gio0_lines = [aml.extended_interrupt(240, 240, 240, 240)]
+    gio0_lines += [aml.extended_interrupt(gsiv, level=level, active_high=high, shared=False)
+                   for gsiv, level, high in GIO0_DIRECT]
+    # The rows of Linux's geni_i2c_clk_map for a 19.2 MHz source, and the
+    # 400 kHz rows of IC20 and I2C1 as the design gives them.
+    ic20_rows = [(19200, 100, 7, 26, 10, 11), (19200, 400, 2, 24, 5, 12), (19200, 1000, 1, 18, 3, 9)]
+    i2c1_rows = [(19200, 400, 2, 22, 3, 10)]
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('GIO0', _hid('QCOM0F0C'), _cid('QCOMFFEB'),
+                   _crs(aml.fixed_memory32(0xF100000, 0xF00000), *gio0_lines)),
+        aml.device('IC20', _hid('QCOM0F10'), _cid('QCOMFFEA'), _clkd(*ic20_rows),
+                   _crs(aml.fixed_memory32(0x88C000, 0x4000), aml.extended_interrupt(617, shared=False))),
+        aml.device('I2C1', _hid('QCOM0F10'), _cid('QCOMFFEA'), _clkd(*i2c1_rows),
+                   _crs(aml.fixed_memory32(0xB80000, 0x4000), aml.extended_interrupt(4188, shared=False))),
+        # Seven integers in one package, and rows of six, are no table of
+        # seven-integer rows.
+        aml.device('IC11', _hid('QCOM0F10'), aml.name('CLKD', aml.package(*[aml.integer(1)] * 7)),
+                   _crs(aml.fixed_memory32(0xA88000, 0x4000), aml.extended_interrupt(387, shared=False))),
+        aml.device('I2C6', _hid('QCOM0F10'), _crs(aml.fixed_memory32(0xB94000, 0x4000))),
+        aml.device('IC21', _hid('QCOM0F10'),
+                   aml.name('CLKD', aml.package(aml.package(*[aml.integer(v) for v in (19200, 400, 2, 24, 5, 12)]))),
+                   _crs(aml.fixed_memory32(0x890000, 0x4000))),
+        aml.device('ECKB', _hid('QTEC0001'), _cid('PNP0C50'), aml.name('_UID', aml.integer(3)), _dsm(aml.ONE),
+                   _crs(aml.i2c_serial_bus('\\_SB.IC20', 0x15, 400000),
+                        aml.gpio_int('\\_SB.GIO0', 0x2C0, level=True, active_high=False, wake=True, pull=1))),
+        aml.device('TCPD', _hid('ASUF1209'), _cid('PNP0C50'), _dsm(aml.ONE),
+                   _crs(aml.i2c_serial_bus('\\_SB.I2C1', 0x15, 400000),
+                        aml.gpio_int('\\_SB.GIO0', 0x380, level=True, active_high=False, wake=True, pull=1))),
+        aml.device('ECAP', _hid('QTEC0003'), _cid('PNP0C50'), _dsm(aml.ONE),
+                   _crs(aml.i2c_serial_bus('\\_SB.IC11', 0x17, 400000),
+                        aml.gpio_int('\\_SB.GIO0', 0x3C0, active_high=False, wake=True, pull=1))),
+        aml.device('USB3', _hid('QCOM0FEE'), _cid('PNP0D15'),
+                   _crs(aml.fixed_memory32(0xA400000, 0xFFFFF), aml.gpio_io('\\_SB.GIO0', 8),
+                        aml.gpio_io('\\_SB.GIO0', 184))),
+        # A GpioInt pin named relative to the device, and a UART
+        # connection, which never makes a device wait.
+        aml.device('UART', _hid('VALI0C01'),
+                   _crs(aml.gpio_int('^GIO0', 0x340, active_high=False),
+                        aml.uart_serial_bus('\\_SB.GIO0', 115200))),
+        # A plain pin, which has no line of its own.
+        aml.device('PLNP', _hid('VALI0C02'), _crs(aml.gpio_int('\\_SB.GIO0', 0x33, level=True, active_high=False))),
+        # A controller that is no object: the device waits for good.
+        aml.device('WAIT', _hid('VALI0C03'), _cid('PNP0C50'), _dsm(aml.ONE),
+                   _crs(aml.i2c_serial_bus('\\_SB.I2CX', 0x2A, 100000, ten_bit=True))),
+        aml.device('DSMF', _hid('VALI0C04'), _cid('PNP0C50'),
+                   aml.method('_DSM', 4, aml.return_(aml.reference('\\MISS')))),
+        aml.device('DSMB', _hid('ACPI0C50'), _dsm(aml.integer(0x12345))),
+        aml.device('NODS', _hid('ACPI0C50')),
+        # A full table: eight rows and the row of zeroes, which is no table
+        # that is too long.
+        aml.device('I2C8', _hid('QCOM0F10'), _clkd(*([(19200, 400, 2, 24, 5, 12)] * 8)),
+                   _crs(aml.fixed_memory32(0xA90000, 0x4000))),
+        # A CLKD method that returns nothing.
+        aml.device('I2C9', _hid('QCOM0F10'), aml.method('CLKD', 0), _crs(aml.fixed_memory32(0xA80000, 0x4000))),
+        # Two devices on one GpioInt pin: neither gets a line, and neither
+        # waits for it.
+        aml.device('SHA1', _hid('VALI0C05'), _crs(aml.gpio_int('\\_SB.GIO0', 0x100, active_high=False))),
+        aml.device('SHA2', _hid('VALI0C06'), _crs(aml.gpio_int('\\_SB.GIO0', 0x100, active_high=False)))))
+
+
+def _lines(run, prefix):
+    return [line for line in run.text.splitlines() if line.startswith(prefix)]
+
+
+def _connections(run, path):
+    """The connections answers of one device: (device fields, {index: fields})."""
+    lines = run.text.splitlines()
+    start = lines.index(next(line for line in lines if line.startswith('conn-device %s ' % path)))
+    device = lines[start].split(' ')
+    answers = {}
+    for line in lines[start + 1:]:
+        if not line.startswith('conn '):
+            break
+        parts = line.split(' ')
+        answers[int(parts[1])] = parts[2:]
+    return device[2:], answers
+
+
+def check_input_publish(run):
+    assert run.starts['bus'] == (0, 0), run.starts
+    published = run.published()
+    waiting = {'ECKB', 'TCPD', 'ECAP', 'UART', 'PLNP', 'WAIT'}
+    allowed = sorted(int(line.split('=')[1]) for line in _lines(run, 'allow id='))
+    expected = sorted(entry['id'] for name, entry in published.items() if name[len(SB):] not in waiting)
+    assert allowed == expected, (allowed, expected)
+    # The screen gets one line with the count and the names in walk order,
+    # the serial port one line per device with the controllers it still
+    # needs. GpioIo, SPI and UART never wait.
+    assert run.log(r'wait', level=1) == [
+        'acpi: 6 devices wait for controllers: ECKB TCPD ECAP UART PLNP WAIT'], run.log(r'wait')
+    assert run.log(r'^acpi: wait \\', level=0) == [
+        'acpi: wait \\_SB_.ECKB for IC20,GIO0', 'acpi: wait \\_SB_.TCPD for I2C1,GIO0',
+        'acpi: wait \\_SB_.ECAP for IC11,GIO0', 'acpi: wait \\_SB_.UART for GIO0',
+        'acpi: wait \\_SB_.PLNP for GIO0', 'acpi: wait \\_SB_.WAIT for \\_SB.I2CX'], run.log(r'wait')
+    assert run.log(r'^acpi: binding enabled for %u devices, ' % len(expected), level=1)
+    # The controller path is resolved from a relative path, and one that
+    # names no object is a trace line.
+    assert run.log(r'^acpi: \\_SB_\.WAIT names the controller \\_SB\.I2CX, which is no object', level=0)
+    assert not run.log(r'names the controller \^GIO0'), run.log(r'names the controller')
+    # One warning for all the _DSMs and one for all the CLKDs that can't be
+    # used, with the count and the first device. Each device gets its reason
+    # on the serial port.
+    warnings = run.log(r'^acpi: .*(_DSM|CLKD)', level=2)
+    assert warnings == [
+        'acpi: the HID _DSM of 3 devices can\'t be used, the first is \\_SB_.DSMF, see the serial port',
+        'acpi: CLKD of 4 devices can\'t be used, the first is \\_SB_.IC11, see the serial port'], warnings
+    assert run.log(r'^acpi: CLKD of \\_SB_\.I2C9 failed \(AE_NULL_OBJECT\)', level=0), run.log(r'I2C9')
+    # The shared pin: one line, no route asked, both devices bound.
+    assert run.log(r'^acpi: gpio-int', level=1) == [
+        'acpi: gpio-int \\_SB_.GIO0 pin 0x100 is named 2 times, by \\_SB_.SHA1 and \\_SB_.SHA2, no device gets '
+        'a line for it'], run.log(r'gpio-int')
+    assert sorted(run.log(r'^acpi: .*(_DSM|CLKD)', level=0)) == sorted([
+        'acpi: the HID _DSM of \\_SB_.DSMF failed (AE_NOT_FOUND), the register of its HID descriptor is not known',
+        'acpi: the HID _DSM of \\_SB_.DSMB answered no 16-bit register (type 1), the register of its HID '
+        'descriptor is not known',
+        'acpi: \\_SB_.NODS has no _DSM, the register of its HID descriptor is not known',
+        'acpi: CLKD of \\_SB_.IC11 is no table of rows of seven integers, its bus speed table is not known',
+        'acpi: \\_SB_.I2C6 has no CLKD, its bus speed table is not known',
+        'acpi: CLKD of \\_SB_.IC21 is no table of rows of seven integers, its bus speed table is not known',
+        'acpi: CLKD of \\_SB_.I2C9 failed (AE_NULL_OBJECT), its bus speed table is not known']), \
+        run.log(r'_DSM|CLKD')
+
+    device, answers = _connections(run, SB + 'ECKB')
+    assert device == ['0', 'count=2', 'lines=0', 'flags=1', 'hid=0x1', 'clocks=0'], device
+    assert answers[0] == ['0', 'kind=%d' % KIND_I2C, 'flags=0', 'pins=0+0', 'pull=0', 'address=0x15',
+                          'speed=400000', 'irq=-', 'controller=\\_SB_.IC20', 'id=-', 'driver=-'], answers[0]
+    assert answers[1] == ['0', 'kind=%d' % KIND_GPIO_INT, 'flags=%#x' % (GPIO_LEVEL | GPIO_LOW | GPIO_WAKE),
+                          'pins=0x2c0+1', 'pull=1', 'address=0', 'speed=0', 'irq=-', 'controller=\\_SB_.GIO0',
+                          'id=-', 'driver=-'], answers[1]
+    assert answers[2] == [str(ENOENT)], answers
+    assert _lines(run, 'conn-bad-version') == ['conn-bad-version %d' % EINVALPARAMS] * 6, _lines(run, 'conn-bad')
+    device, _ = _connections(run, SB + 'IC20')
+    assert device == ['0', 'count=0', 'lines=1', 'flags=2', 'hid=0', 'clocks=3', '19200/100/7/26/10/11,'
+                      '19200/400/2/24/5/12,19200/1000/1/18/3/9'], device
+    device, _ = _connections(run, SB + 'I2C1')
+    assert device == ['0', 'count=0', 'lines=1', 'flags=2', 'hid=0', 'clocks=1', '19200/400/2/22/3/10'], device
+    device, _ = _connections(run, SB + 'DSMF')
+    assert device == ['0', 'count=0', 'lines=0', 'flags=0', 'hid=0', 'clocks=0'], device
+    device, answers = _connections(run, SB + 'USB3')
+    assert answers[0][1:4] == ['kind=%d' % KIND_GPIO_IO, 'flags=0', 'pins=0x8+1'], answers
+    device, answers = _connections(run, SB + 'WAIT')
+    assert answers[0] == ['0', 'kind=%d' % KIND_I2C, 'flags=0x20', 'pins=0+0', 'pull=0', 'address=0x2a',
+                          'speed=100000', 'irq=-', 'controller=-', 'id=-', 'driver=-'], answers[0]
+
+
+def _route_lines(run):
+    return run.log(r'^acpi: \\_SB_\.[A-Z0-9]{4} (gpio-int|has its)')
+
+
+def check_input_route(run):
+    published = run.published()
+    # A controller must be prepared, and can't be stopped while it is one.
+    assert _lines(run, 'enable-early') == ['enable-early %d' % EBUSY] * 2, _lines(run, 'enable-early')
+    assert _lines(run, 'stop-controller') == ['stop-controller %d' % EBUSY] * 2, _lines(run, 'stop-controller')
+    assert _lines(run, 'enable ') == ['enable \\_SB_.GIO0 0', 'enable \\_SB_.IC20 0'], _lines(run, 'enable ')
+    # GIO0 first. Each GpioInt pin is asked for once, with its flags.
+    assert _lines(run, 'route ') == [
+        'route \\_SB_.GIO0 pin=0x2c0 flags=0x13 0 resource=11',
+        'route \\_SB_.GIO0 pin=0x380 flags=0x13 0 resource=14',
+        'route \\_SB_.GIO0 pin=0x3c0 flags=0x12 0 resource=15',
+        'route \\_SB_.GIO0 pin=0x340 flags=0x2 0 resource=13',
+        'route \\_SB_.GIO0 pin=0x33 flags=0x3 %d resource=0' % ENOTSUPPORTED], _lines(run, 'route ')
+    # The waiting devices get a screen line with their line, the others a
+    # serial line as they go to their driver. Then IC20 releases ECKB.
+    assert run.log(r'^acpi: \\_SB_\.(ECKB|TCPD|ECAP) gpio-int', level=1) == [
+        'acpi: \\_SB_.ECKB gpio-int GIO0 pin 0x2c0 is GSIV 751 edge high, waits for i2c IC20',
+        'acpi: \\_SB_.TCPD gpio-int GIO0 pin 0x380 is GSIV 658 edge high, waits for i2c I2C1',
+        'acpi: \\_SB_.ECAP gpio-int GIO0 pin 0x3c0 is GSIV 4157 edge high, waits for i2c IC11'], _route_lines(run)
+    assert run.log(r'^acpi: \\_SB_\.(UART|PLNP|ECKB) (gpio-int|has)', level=0) == [
+        'acpi: \\_SB_.UART gpio-int GIO0 pin 0x340 is GSIV 750 edge high, binding its driver',
+        'acpi: \\_SB_.PLNP gpio-int GIO0 pin 0x33 has no line (%d), binding its driver' % ENOTSUPPORTED], \
+        _route_lines(run)
+    # ECKB had a line on the screen, so its release goes there too.
+    assert run.log(r'^acpi: \\_SB_\.ECKB has', level=1) == [
+        'acpi: \\_SB_.ECKB has its controllers, binding its driver'], _route_lines(run)
+    assert len(_route_lines(run)) == 6, _route_lines(run)
+    # Nothing repeats while a device waits: the second enable logs no line
+    # for TCPD and ECAP.
+    assert len(run.log(r'waits for', level=1)) == 3, run.log(r'waits for')
+    binds = [int(line.split('=')[1]) for line in _lines(run, 'bind id=')]
+    assert binds == [published[SB + name]['id'] for name in ('UART', 'PLNP', 'ECKB')], binds
+
+    # ECKB's driver now sees both controllers and its interrupt line 0.
+    device, answers = _connections(run, SB + 'ECKB')
+    gio0, ic20 = published[SB + 'GIO0']['id'], published[SB + 'IC20']['id']
+    assert answers[0][-3:] == ['controller=\\_SB_.IC20', 'id=%d' % ic20, 'driver=0x500'], answers[0]
+    assert answers[1][-4:] == ['irq=0', 'controller=\\_SB_.GIO0', 'id=%d' % gio0, 'driver=0x500'], answers[1]
+    device, answers = _connections(run, SB + 'PLNP')
+    assert answers[0][7] == 'irq=-', answers[0]
+
+    # The routed line is an edge line, active high (I10 as changed on
+    # 2026-12-14). The pin is connected as a falling-edge pin: active low and
+    # wake, without the level bit. The reservation connects it before the
+    # attach, the release disconnects it.
+    query = run.requests[SB + 'ECKB']['query']
+    assert query[0] == ['0', 'kind=2', 'controller=0x51', 'line=751', 'pin=-1',
+                        'flags=%#x' % (PRESENT | FIXED)], query[0]
+    assert query[1][0] == str(ENOTSUPPORTED), query
+    lines = run.text.splitlines()
+    connect = lines.index('connect \\_SB_.GIO0 pin=0x2c0 flags=0x12 line=751')
+    assert lines[connect + 1].startswith('attach ') and 'line=751 flags=0x11' in lines[connect + 1], lines[connect + 1]
+    assert lines.count('connect \\_SB_.GIO0 pin=0x2c0 flags=0x12 line=751') == \
+        lines.count('disconnect \\_SB_.GIO0 pin=0x2c0 0'), lines
+    assert run.requests[SB + 'ECKB']['control']['reserve'] == '0', run.requests[SB + 'ECKB']['control']
+    # PLNP's pin has no line, so its index answers nothing.
+    assert run.requests[SB + 'PLNP']['query'][0][0] == str(ENOTSUPPORTED), run.requests[SB + 'PLNP']
+
+
+def check_input_past_end(run):
+    assert run.log(r'^acpi: \\_SB_\.ECKB gpio-int', level=1) == [
+        'acpi: \\_SB_.ECKB gpio-int GIO0 pin 0x2c0 has no line (%d), waits for i2c IC20' % EPROTOCOL], \
+        _route_lines(run)
+
+
+ROUTE_OPTIONS = ['enable=\\_SB_.GIO0:1', 'enable=\\_SB_.IC20:8', 'connections=\\_SB_.ECKB',
+                 'connections=\\_SB_.PLNP', 'request=\\_SB_.ECKB', 'request=\\_SB_.PLNP', 'refuse-low']
+
+def check_input_windows(run):
+    """The register window of the driver's manifest (stage N4, decision 2):
+    registered at the first resources request and handed over after the
+    range of _CRS, reused by the next requests, removed when the driver stops
+    the device and registered again by the next resources request."""
+    requests = run.requests[SB + 'GIO0']['resources']
+    assert len(requests) == 6, requests
+    first = requests[0]
+    assert first[:3] == ['0', 'count=2', 'parent=0'], first
+    assert first[3].startswith('memory:0xf100000+0xf00000:') and first[4].startswith('memory:0xb220000+0x2000:'), first
+    assert requests[1] == first and requests[2] == first, requests
+    lines = run.text.splitlines()
+    assert lines.count('io memory base=0xb220000 length=0x2000 id=%s' % first[4].split(':')[2]) == 1, lines
+    assert _lines(run, 'stop ') == ['stop 0'], _lines(run, 'stop ')
+    assert lines.index('io destroy id=%s' % first[4].split(':')[2]) > lines.index('stop 0') - 2, lines
+    # After the stop, the next request registers it again.
+    assert requests[3][1] == 'count=2' and requests[3][4] != first[4], requests
+
+
+def check_input_window_refused(run):
+    """A window the kernel refuses (here as over another registration,
+    OS_EEXISTS) fails the resources request. Every request tries again, and
+    only the first refusal is logged."""
+    requests = run.requests[SB + 'GIO0']['resources']
+    assert requests == [[str(EEXISTS)]] * 3, requests
+    assert run.log(r'register window', level=3) == [
+        'acpi: the register window 0xb220000+0x2000 of the driver of \\_SB_.GIO0 was refused (%d), later '
+        'refusals are not logged' % EEXISTS], run.log(r'window')
+
+
+def check_input_route_timeout(run):
+    """A route request that times out is no refusal: the route stays not
+    asked, the device keeps waiting with one line, and the next enable asks
+    again."""
+    routes = [line for line in _lines(run, 'route ') if 'pin=0x2c0' in line]
+    assert routes == ['route \\_SB_.GIO0 pin=0x2c0 flags=0x13 %d resource=11' % ETIMEOUT,
+                      'route \\_SB_.GIO0 pin=0x2c0 flags=0x13 0 resource=11'], routes
+    assert run.log(r'^acpi: \\_SB_\.ECKB', level=1) == [
+        'acpi: \\_SB_.ECKB gpio-int GIO0 pin 0x2c0 got no answer (%d), asked again at the next enable, waits for '
+        'i2c IC20' % ETIMEOUT,
+        'acpi: \\_SB_.ECKB gpio-int GIO0 pin 0x2c0 is GSIV 751 edge high, binding its driver'], run.log(r'ECKB')
+    published = run.published()
+    assert published[SB + 'ECKB']['id'] in [int(line.split('=')[1]) for line in _lines(run, 'bind id=')]
+
+
+def check_input_reconnect(run):
+    """A disconnect that fails leaves the pin unknown. The next reservation
+    disconnects it again, then connects it, so the controller counts the pin
+    once."""
+    pins = [line for line in run.text.splitlines() if 'pin=0x2c0' in line and line.split(' ')[0] in
+            ('connect', 'disconnect')]
+    assert pins[:4] == ['connect \\_SB_.GIO0 pin=0x2c0 flags=0x12 line=751',
+                        'disconnect \\_SB_.GIO0 pin=0x2c0 %d' % ETIMEOUT,
+                        'disconnect \\_SB_.GIO0 pin=0x2c0 0',
+                        'connect \\_SB_.GIO0 pin=0x2c0 flags=0x12 line=751'], pins
+    assert len([p for p in pins if p.startswith('connect')]) == len([p for p in pins if p.endswith(' 0')]), pins
+    assert len(run.log(r'could not be disconnected', level=3)) == 1, run.log(r'disconnected')
+
+
+WINDOW = 'windows=\\_SB_.GIO0:0xb220000:0x2000'
+
+SCENARIOS = [
+    ('input-publish', dsdt_input, ['connections=' + SB + name for name in ('ECKB', 'IC20', 'I2C1', 'DSMF', 'USB3',
+                                                                          'WAIT')], check_input_publish),
+    ('input-route', dsdt_input, ROUTE_OPTIONS, check_input_route),
+    ('input-past-end', dsdt_input, ['enable=\\_SB_.GIO0:1', 'route-past-end'], check_input_past_end),
+    ('input-windows', dsdt_input, [WINDOW, 'request=\\_SB_.GIO0', 'stop=\\_SB_.GIO0', 'request=\\_SB_.GIO0',
+                                   'refuse-low'], check_input_windows),
+    ('input-window-refused', dsdt_input, [WINDOW, 'io-refuse=0xb220000:%d' % EEXISTS, 'request=\\_SB_.GIO0',
+                                          'refuse-low'], check_input_window_refused),
+    ('input-route-timeout', dsdt_input, ['enable=\\_SB_.GIO0:1', 'route-timeout=0x2c0', 'enable=\\_SB_.IC20:8'],
+     check_input_route_timeout),
+    ('input-reconnect', dsdt_input, ROUTE_OPTIONS + ['disconnect-fails-once'], check_input_reconnect),
+    ('input-route-twice', dsdt_input, ROUTE_OPTIONS + ['jobs-twice'], check_input_route),
+]
+
+# (source, text, replacement, reason), as MUTATIONS of acpi_bus_test.py.
+MUTATIONS = [
+    (BUS_CONNECTIONS, '    return connection->Flags & ~DEVICE_CONNECTION_GPIO_LEVEL;',
+     '    return connection->Flags;', 'a level-low pin is connected as a level pin'),
+    (BUS_CONNECTIONS, '    return INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;',
+     '    return INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED | INTERRUPT_ACPICONFORM_TRIGGERMODE;',
+     'a routed line is a level line'),
+    (BUS_CONNECTIONS, '    if (status != OS_ENOTSUPPORTED && status != OS_EPROTOCOL) {', '    if (0) {',
+     'a route that timed out is refused for good'),
+    (BUS_CONNECTIONS, '    if (route->Line == AcpiRouteLineUnknown) {', '    if (0) {',
+     'a pin whose disconnect failed is connected again without a disconnect'),
+    (BUS_CONNECTIONS, '        route->Line = AcpiRouteLineUnknown;', '        route->Line = AcpiRouteLineIdle;',
+     'a failed disconnect leaves the pin idle'),
+    (BUS_CONNECTIONS, '            if (names > 1) {', '            if (names > 100) {', 'a pin two devices name is not refused'),
+    (BUS_CONNECTIONS, '            if (device != owner && other == NULL) {', '            if (other == NULL) {',
+     'the shared pin line names one device twice'),
+    (BUS_DEVICE, '            if (device->WindowLog == AcpiBusWindowLogQuiet) {', '            if (1) {',
+     'every refused window is logged'),
+    (DEVICES, '    if (ACPI_SUCCESS(status) && buffer->Pointer == NULL) {', '    if (0) {',
+     'a method that returns nothing is read as an object'),
+    (BUS, '    AcpiConnectionsRefuseSharedPins();', '', 'shared pins are not looked for'),
+    (DEVICES, '        if (clock.SourceKhz == 0 && clock.BusKhz == 0) {\n            break;\n        }\n'
+              '        if (kept == DEVICE_CONNECTIONS_MAX_I2C_CLOCKS) {',
+     '        if (kept == DEVICE_CONNECTIONS_MAX_I2C_CLOCKS) {\n            NOTICE("acpi: CLKD of %s has more than", '
+     'node->Description.Path);\n            break;\n        }\n'
+     '        if (clock.SourceKhz == 0 && clock.BusKhz == 0) {',
+     'the row of zeroes of a full table is counted as a ninth row'),
+    (BUS_CONNECTIONS, '    if (device->WaitLog == AcpiBusWaitLogScreen) {', '    if (0) {',
+     'the release of a device whose wait was on the screen is not'),
+    (BUS, '        NOTICE("acpi: wait %s for %s", path, controllers);', '',
+     'the serial port does not name what a device waits for'),
+    (BUS_DEVICE, '    status = __RegisterWindows(device, principal, resources->RangeCount);\n    if (status != OS_EOK) {\n        return status;\n    }\n',
+     '', 'the register windows of the manifest are not handed over'),
+    (BUS_DEVICE, '    if (stage == DeviceStop) {\n        status = __RemoveWindows(device);',
+     '    if (0) {\n        status = __RemoveWindows(device);', 'a stopped driver keeps its register windows'),
+    (BUS_DEVICE, '    if (__WindowsMatch(device, &windows)) {', '    if (0) {',
+     'every resources request registers the windows again'),
+    (BUS_CONNECTIONS, '        return DmWaitingForController(connection->ControllerPath, DEVICE_CONTROLLER_I2C);',
+     '        return 0;', 'an I2C device does not wait for its controller'),
+    (BUS_CONNECTIONS, '    if (connection->Kind != AcpiConnectionGpioInterrupt) {\n        return 0;\n    }',
+     '    if (connection->Kind == AcpiConnectionGpioIo) {\n        return 1;\n    }', 'a GpioIo pin makes USB3 wait'),
+    (BUS_CONNECTIONS, '        if (controller == NULL || resource >= controller->Resources.InterruptCount) {',
+     '        if (controller == NULL) {', 'a resource past the end of GIO0 is used'),
+    (BUS_CONNECTIONS, '            answer->InterruptIndex = device->Node->Resources.InterruptCount + i;',
+     '            answer->InterruptIndex = i + 1;', 'the routed line gets the wrong index'),
+    (BUS_CONNECTIONS, '    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE && device->Stage == AcpiBusStageStopped) {',
+     '    if (0) {', 'a controller is enabled before DevicePrepare'),
+    (BUS_CONNECTIONS, '        if (changed) {\n', '        if (1) {\n', 'a waiting device logs again'),
+    (BUS, '    if (AcpiConnectionsMustWait(&g_acpiBus.Devices[index])) {\n        return;\n    }', '',
+     'a waiting device is marked for binding'),
+    (BUS_DEVICE, '    if (stage == DeviceStop && device->Consumer.Controller != NULL) {', '    if (0) {',
+     'a controller is stopped'),
+    (BUS_INTERRUPTS, '        status = AcpiConnectionsConnectLine(device, route);', '        status = OS_EOK;',
+     'a routed line is attached without connecting its pin'),
+    (BUS_INTERRUPTS, '        (void)AcpiConnectionsDisconnectLine(device, route);', '',
+     'a released line stays connected'),
+    (DEVICES, '    if (object == NULL || object->Type != ACPI_TYPE_INTEGER || object->Integer.Value > __HID_REGISTER_LIMIT) {',
+     '    if (object == NULL || object->Type != ACPI_TYPE_INTEGER) {', 'a _DSM answer above 16 bits is kept'),
+    (DEVICES, '    values[2].Integer.Value = __HID_DSM_FUNCTION;', '    values[2].Integer.Value = 0;',
+     'the _DSM asks for function 0'),
+    (DEVICES, '        if (node->I2cClocks[kept].SourceKhz == 0 && node->I2cClocks[kept].BusKhz == 0) {\n            break;',
+     '        if (0) {\n            break;', 'the row of zeroes is kept as a bus speed'),
+    (DEVICES, '    clock->SourceKhz = fields[1];', '    clock->SourceKhz = fields[0];',
+     'the first integer of a row is taken as the source clock'),
+    (DEVICES, '        if (row->Type != ACPI_TYPE_PACKAGE || row->Package.Count != __I2C_CLOCK_FIELDS) {',
+     '        if (row->Type != ACPI_TYPE_PACKAGE || row->Package.Count < 6) {', 'a row of six integers is read'),
+    (DEVICES, '        NOTICE("acpi: CLKD of %s is no table of rows of seven integers, its bus speed table is not known",',
+     '        WARNING("acpi: CLKD of %s is no table of rows of seven integers, its bus speed table is not known",',
+     'each bad CLKD takes a screen line'),
+    (BUS, '            firstClock = clock == 0 ? node->Description.Path : firstClock;',
+     '            firstClock = node->Description.Path;', 'the summary names the last bad CLKD'),
+    (DEVICES, '    if (__HasId(node, "QCOM0F10")) {', '    if (__HasId(node, "QCOM0F11")) {',
+     'CLKD is not read for QCOM0F10'),
+    (RESOURCES, '        connection->Flags |= DEVICE_CONNECTION_GPIO_LEVEL;\n', '',
+     'the trigger of a GpioInt pin is lost'),
+    (RESOURCES, '    status = AcpiGetHandle(decode->Handle, connection->Controller, &controller);',
+     '    status = AcpiGetHandle(NULL, connection->Controller, &controller);',
+     'a relative controller path is not resolved'),
+]

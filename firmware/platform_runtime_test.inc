@@ -9,9 +9,27 @@ static unsigned int g_dependencyReleases;
 static unsigned int g_dependencyFailAcquire;
 static int g_dependencyFailRelease;
 
+// An L2 controller that the kernel model has registered as a cascade
+// controller, the way kernel/arch/aarch64/rpi/brcm-l2.c registers one: its ID
+// is the phandle, and its lines are counted from 0. Phandle 0 means none.
+// Line and Flags are what the attach request must carry for it.
+static struct {
+    uint32_t     Phandle;
+    uint32_t     Line;
+    unsigned int Flags;
+    unsigned int Resolves;
+    unsigned int Attaches;
+} g_nativeCascade;
+
 oserr_t DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, uuid_t* id)
 {
     g_nativeLineResolves++;
+    if (g_nativeCascade.Phandle != 0 && identity->FirmwareController == g_nativeCascade.Phandle) {
+        CHECK(identity->Version == 1 && identity->Line == g_nativeCascade.Line);
+        g_nativeCascade.Resolves++;
+        *id = g_nativeCascade.Phandle;
+        return OS_EOK;
+    }
     if (identity->Version != 1 ||
         identity->FirmwareController != 1 || identity->Line < 32 || identity->Line >= 96) {
         return OS_ENOTSUPPORTED;
@@ -21,6 +39,13 @@ oserr_t DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* id
 }
 oserr_t DeviceInterruptBusAttach(const struct InterruptBusAttachRequest* request)
 {
+    if (g_nativeCascade.Phandle != 0 && request->ControllerID == g_nativeCascade.Phandle) {
+        CHECK(request->Count == 1 && request->Line == g_nativeCascade.Line);
+        CHECK(request->LineFlags == g_nativeCascade.Flags);
+        CHECK(request->Vectors[0].Completion == UUID_INVALID);
+        g_nativeCascade.Attaches++;
+        return g_nativeAttachStatus;
+    }
     CHECK(request->Count == 1 && request->ControllerID == 1);
     CHECK(request->Line == 72 || request->Line == 73);
     // The bus passes the flags of its line to the shared lease code, which
@@ -421,6 +446,83 @@ __NativeUnsupportedInterrupts(
     stage = DeviceStop;
     CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &stage, sizeof(stage)) == OS_EOK);
+}
+
+// Reserves and releases one source behind an L2 controller that the kernel
+// model accepts (g_nativeCascade). The query result and the attach request
+// carry the controller phandle and the bit unchanged.
+static void
+__NativeCascadeSource(
+    _In_ struct PlatformEntry* device,
+    _In_ uint32_t              index,
+    _In_ uuid_t                allocation)
+{
+    struct DeviceInterruptSourceQuery   query = { .Index = index };
+    struct DeviceInterruptSourceRequest request = {
+        .Operation = DeviceInterruptSourceReserve,
+        .Allocation = allocation,
+        .Index = index
+    };
+    unsigned int                        resolves = g_nativeCascade.Resolves;
+    unsigned int                        attaches = g_nativeCascade.Attaches;
+
+    CHECK(DmHandleIoctl(1, device->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
+        &query, sizeof(query)) == OS_EOK);
+    CHECK(query.Index == index && query.Kind == InterruptSourceFixedLine);
+    CHECK(query.ControllerID == g_nativeCascade.Phandle);
+    CHECK(query.Line.Line == (int)g_nativeCascade.Line && query.Line.Pin == INTERRUPT_NONE);
+    CHECK(query.Line.AcpiConform == g_nativeCascade.Flags);
+    CHECK(g_nativeCascade.Resolves == resolves + 1);
+
+    CHECK(DmHandleIoctl(1, device->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_EOK);
+    CHECK(g_nativeCascade.Resolves == resolves + 2 && g_nativeCascade.Attaches == attaches + 1);
+    CHECK(device->Interrupts[index].State == DmInterruptLeaseAttached);
+
+    request.Operation = DeviceInterruptSourceRelease;
+    CHECK(DmHandleIoctl(1, device->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+        &request, sizeof(request)) == OS_EOK);
+    CHECK(device->Interrupts[index].State == DmInterruptLeaseFree);
+}
+
+// The devices of __NativeUnsupportedInterrupts once the kernel has registered
+// their L2 controllers as cascade controllers. deviced changes nothing on the
+// way: the kernel adds the first line of the controller itself.
+static void
+__NativeCascadeInterrupts(
+    _In_ struct PlatformEntry* l2Device,
+    _In_ struct PlatformEntry* mixedDevice)
+{
+    enum DeviceStage stage = DevicePrepare;
+
+    g_nativeAttachStatus = g_nativeCloseStatus = OS_EOK;
+
+    // Bit 5 of the level controller (brcm,bcm7271-l2-intc, phandle 103).
+    CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+    g_nativeCascade.Phandle = 103;
+    g_nativeCascade.Line = 5;
+    g_nativeCascade.Flags = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED |
+        INTERRUPT_ACPICONFORM_SHAREABLE | INTERRUPT_ACPICONFORM_TRIGGERMODE;
+    __NativeCascadeSource(l2Device, 0, 711);
+    stage = DeviceStop;
+    CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+
+    // Bit 7 of the edge controller (brcm,l2-intc, phandle 104), next to a
+    // GIC line on the same device.
+    stage = DevicePrepare;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+    g_nativeCascade.Phandle = 104;
+    g_nativeCascade.Line = 7;
+    g_nativeCascade.Flags = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED |
+        INTERRUPT_ACPICONFORM_SHAREABLE;
+    __NativeCascadeSource(mixedDevice, 0, 712);
+    stage = DeviceStop;
+    CHECK(DmHandleIoctl(1, mixedDevice->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage)) == OS_EOK);
+    g_nativeCascade.Phandle = 0;
 }
 
 // Registers a test owner the way the owners inside deviced do: under the bus

@@ -1,6 +1,19 @@
 // Unrelated service interfaces are outside the recovery fixture.
 #include <stdlib.h>
-void OSSysLogWrite(void) { }
+#include <string.h>
+// Warning and error lines are counted, so a test can check that each event
+// prints one line. Levels 2 and 3 are OSSYSLOGLEVEL_WARNING and _ERROR.
+int g_testWarningLines;
+int g_testErrorLines;
+void OSSysLogWrite(int level, const char* format, ...)
+{
+    (void)format;
+    if (level == 2) {
+        g_testWarningLines++;
+    } else if (level == 3) {
+        g_testErrorLines++;
+    }
+}
 void hashtable_set(void) { }
 void hashtable_get(void) { abort(); }
 void hashtable_enumerate(void) { abort(); }
@@ -10,10 +23,17 @@ void hashtable_remove(void) { abort(); }
 void OSServiceWaitForUsb(void) { abort(); }
 void UsbSchedulerResetInternalData(void) { abort(); }
 void UsbSchedulerDestroy(void) { abort(); }
-void XhciHalt(void) { abort(); }
-void timespec_get(void) { abort(); }
-void timespec_add(void) { abort(); }
-void usched_job_sleep(void) { abort(); }
+// A controller that the driver gives up is halted. The model halts at once.
+int g_testHalts;
+int XhciHalt(void* controller) { (void)controller; g_testHalts++; return 0; }
+// The bounded wait for the command ring to stop sleeps between its checks.
+// The fake clock stands still and a sleep returns at once, so the wait ends
+// after its number of checks without taking real time. g_testSleeps counts
+// the sleeps. A struct timespec is 16 bytes on the hosts that run this.
+int g_testSleeps;
+int timespec_get(void* time, int base) { memset(time, 0, 16); return base; }
+void timespec_add(const void* left, const void* right, void* result) { (void)right; memmove(result, left, 16); }
+int usched_job_sleep(const void* until) { (void)until; g_testSleeps++; return 0; }
 void usched_job_queue(void) { abort(); }
 void usched_is_cancelled(void) { abort(); }
 void __errno(void) { abort(); }

@@ -17,8 +17,11 @@
 #ifndef MSD_MAIN_SOURCE
 #define MSD_MAIN_SOURCE "../modules/storage/msd/main.c"
 #endif
+#ifndef MSD_DEVICE_SOURCE
+#define MSD_DEVICE_SOURCE "../modules/storage/msd/msd.c"
+#endif
 #include MSD_MAIN_SOURCE
-#include "../modules/storage/msd/msd.c"
+#include MSD_DEVICE_SOURCE
 #include "../librt/libds/list.c"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -29,8 +32,17 @@
 #define TEST_DRIVER_HANDLE  12
 #define TEST_SECTOR_COUNT   4096
 
-// Number of WARNING and ERROR lines printed by the driver.
-static int g_logCount;
+// Number of WARNING and ERROR lines printed by the driver, and the last one.
+static int  g_logCount;
+static char g_lastLog[256];
+
+// The answer to the register request: 0 when filed answers in time, or the
+// errno of a failed wait (ETIMEDOUT when filed does not answer in time).
+static int      g_registerWaitError;
+static uint32_t g_registerWaitLimit;
+
+// The transfer code of the configuration descriptor read.
+static enum USBTransferCode g_configurationResult = USBTRANSFERCODE_SUCCESS;
 
 // The register request sent to filed.
 static int    g_registerCount;
@@ -92,12 +104,17 @@ OSSysLogWrite(
     va_list arguments;
 
     va_start(arguments, format);
+    if (level == OSSYSLOGLEVEL_WARNING || level == OSSYSLOGLEVEL_ERROR) {
+        va_list copy;
+
+        va_copy(copy, arguments);
+        vsnprintf(g_lastLog, sizeof(g_lastLog), format, copy);
+        va_end(copy);
+        g_logCount++;
+    }
     vprintf(format, arguments);
     va_end(arguments);
     putchar('\n');
-    if (level == OSSYSLOGLEVEL_WARNING || level == OSSYSLOGLEVEL_ERROR) {
-        g_logCount++;
-    }
 }
 
 BufferPool_t*
@@ -133,6 +150,9 @@ UsbGetActiveConfigDescriptor(
     _In_ usb_device_configuration_t* configuration)
 {
     (void)deviceContext;
+    if (g_configurationResult != USBTRANSFERCODE_SUCCESS) {
+        return g_configurationResult;
+    }
     memset(&g_endpoints, 0, sizeof(g_endpoints));
     g_endpoints[0].Address = USB_ENDPOINT_ADDRESS_IN | 1;
     g_endpoints[0].Attributes = USB_ENDPOINT_BULK;
@@ -171,12 +191,20 @@ MSDDeviceInitialize(
     return OS_EOK;
 }
 
+// The result of the next disk start. The real start logs its own failures
+// and logs a drive without a medium (OS_ENOENT) only at debug level, so this
+// double logs nothing.
+static oserr_t g_startResult = OS_EOK;
+
 // Replaces the disk start in functions.c. The sector size keeps the default
 // that __GetDeviceProtocol sets.
 oserr_t
 MSDDeviceStart(
     _In_ MSDDevice_t* device)
 {
+    if (g_startResult != OS_EOK) {
+        return g_startResult;
+    }
     device->Descriptor.SectorCount = TEST_SECTOR_COUNT;
     device->IsReady = 1;
     return OS_EOK;
@@ -233,8 +261,30 @@ sys_storage_register(
     return 0;
 }
 
-// filed has answered the register request and sent its stat query. The stat
-// query is handled here, before the registration job reads the answer.
+// The register request waits with a time limit. When filed answers, it has
+// also sent its stat query, which is handled here, before the registration
+// job reads the answer.
+int
+gracht_client_await_timeout(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context,
+    _In_ unsigned int                   flags,
+    _In_ uint32_t                       timeoutMs)
+{
+    (void)client;
+    (void)context;
+    (void)flags;
+    CHECK(g_registerCount != 0 && timeoutMs != 0);
+    g_registerWaitLimit = timeoutMs;
+    if (g_registerWaitError != 0) {
+        errno = g_registerWaitError;
+        return -1;
+    }
+    ctt_storage_stat_invocation(NULL, g_registeredDevice);
+    return 0;
+}
+
+// No wait of the driver is without a time limit.
 int
 gracht_client_await(
     _In_ gracht_client_t*               client,
@@ -244,9 +294,8 @@ gracht_client_await(
     (void)client;
     (void)context;
     (void)flags;
-    CHECK(g_registerCount != 0);
-    ctt_storage_stat_invocation(NULL, g_registeredDevice);
-    return 0;
+    CHECK(!"a wait without a time limit");
+    return -1;
 }
 
 int
@@ -332,11 +381,6 @@ __AddDisk(void)
     msdDevice = MsdDeviceGet(TEST_DEVICE_ID);
     CHECK(msdDevice != NULL);
 
-    // MSDDeviceDestroy does not free the endpoint copies.
-    free(msdDevice->In);
-    free(msdDevice->Out);
-    msdDevice->In = NULL;
-    msdDevice->Out = NULL;
     return msdDevice;
 }
 
@@ -399,13 +443,85 @@ __TestUnreadableDevice(void)
     CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
 }
 
+// A disk that does not start, or a drive without a medium, is freed without
+// a word to filed: it was never registered, and filed would warn about an
+// unknown disk. The driver adds no log line to the one the start printed.
+static void
+__TestStartFailed(void)
+{
+    struct sys_device sysDevice;
+    oserr_t           results[] = { OS_ENOENT, OS_EDEVFAULT, OS_ETIMEOUT };
+    size_t            i;
+
+    for (i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
+        int registerCount = g_registerCount;
+        int unregisterCount = g_unregisterCount;
+        int logCount = g_logCount;
+
+        g_startResult = results[i];
+        memset(&sysDevice, 0, sizeof(sysDevice));
+        sysDevice.content_type = SYS_DEVICE_CONTENT_USB;
+        sysDevice.content.usb.id = TEST_DEVICE_ID;
+        ctt_driver_register_device_invocation(NULL, &sysDevice);
+
+        CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
+        CHECK(g_registerCount == registerCount && g_unregisterCount == unregisterCount);
+        CHECK(g_logCount == logCount);
+    }
+    g_startResult = OS_EOK;
+}
+
+// filed does not answer the register request in time. The request is
+// abandoned, one error line names the device and the time limit, and the
+// disk stays listed.
+static void
+__TestRegisterTimeout(void)
+{
+    MSDDevice_t* msdDevice;
+    int          logCount = g_logCount;
+    int          abandonCount = g_abandonCount;
+
+    g_registerWaitError = ETIMEDOUT;
+    msdDevice = __AddDisk();
+    g_registerWaitError = 0;
+    CHECK(g_registerWaitLimit == 10000);
+    CHECK(g_logCount == logCount + 1 && g_abandonCount == abandonCount + 1);
+    CHECK(strstr(g_lastLog, "filed did not answer the register request of device 7 within 10 seconds") != NULL);
+
+    CHECK(OnUnregister(&msdDevice->Device->Base) == OS_EOK);
+}
+
+// A configuration descriptor that cannot be read ends the creation with one
+// error line that names the device.
+static void
+__TestConfigurationFailed(void)
+{
+    struct sys_device sysDevice;
+    int               registerCount = g_registerCount;
+    int               logCount = g_logCount;
+
+    g_configurationResult = USBTRANSFERCODE_STALL;
+    memset(&sysDevice, 0, sizeof(sysDevice));
+    sysDevice.content_type = SYS_DEVICE_CONTENT_USB;
+    sysDevice.content.usb.id = TEST_DEVICE_ID;
+    ctt_driver_register_device_invocation(NULL, &sysDevice);
+    g_configurationResult = USBTRANSFERCODE_SUCCESS;
+
+    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL && g_registerCount == registerCount);
+    CHECK(g_logCount == logCount + 1);
+    CHECK(strstr(g_lastLog, "MSD device 7: failed to read the configuration descriptor") != NULL);
+}
+
 int
 main(void)
 {
     __TestStatDuringRegister();
     __TestUnreadableDevice();
+    __TestStartFailed();
+    __TestRegisterTimeout();
+    __TestConfigurationFailed();
     __TestUnload();
-    puts("MSD registration: disk is listed before filed's stat query, unreadable device rejected, unregister "
-         "reasons for a detached device and an unload");
+    puts("MSD registration: disk is listed before filed's stat query, unreadable device rejected, a disk that "
+         "does not start freed quietly, unregister reasons for a detached device and an unload");
     return 0;
 }

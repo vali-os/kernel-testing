@@ -287,22 +287,26 @@ def generic_register(address, space=0):
     return b'\x82' + struct.pack('<HBBBBQ', 12, space, 32, 0, 3, address)
 
 
-def _gpio(connection_type, controller, pins, interrupt_flags):
+def _gpio(connection_type, controller, pins, interrupt_flags, pin_config=0):
     """A GPIO connection descriptor (GpioInt or GpioIo) with the pin table and
-    the controller path after the 23 byte header."""
+    the controller path after the 23 byte header. pin_config is the PinConfig
+    byte: 0 default, 1 pull up, 2 pull down, 3 no pull."""
     pin_table = b''.join(struct.pack('<H', pin) for pin in pins)
     name = controller.encode('ascii') + b'\x00'
     pin_offset = 23
     name_offset = pin_offset + len(pin_table)
     vendor_offset = name_offset + len(name)
-    body = struct.pack('<BBHHBHHHBHHH', 1, connection_type, 0x01, interrupt_flags, 0, 0, 0, pin_offset, 0,
+    body = struct.pack('<BBHHBHHHBHHH', 1, connection_type, 0x01, interrupt_flags, pin_config, 0, 0, pin_offset, 0,
                        name_offset, vendor_offset, 0) + pin_table + name
     return b'\x8c' + struct.pack('<H', len(body)) + body
 
 
-def gpio_int(controller, *pins, level=False, active_high=True, shared=False):
-    flags = (0 if level else 0x01) | (0 if active_high else 0x02) | (0x08 if shared else 0)
-    return _gpio(0, controller, pins, flags)
+def gpio_int(controller, *pins, level=False, active_high=True, shared=False, wake=False, both=False, pull=0):
+    """A GpioInt descriptor. both makes it active on both edges, and pull is
+    the PinConfig byte."""
+    polarity = 0x04 if both else (0 if active_high else 0x02)
+    flags = (0 if level else 0x01) | polarity | (0x08 if shared else 0) | (0x10 if wake else 0)
+    return _gpio(0, controller, pins, flags, pull)
 
 
 def gpio_io(controller, *pins):
@@ -317,8 +321,8 @@ def _serial_bus(bus_type, controller, type_flags, type_data):
     return b'\x8e' + struct.pack('<H', len(body)) + body
 
 
-def i2c_serial_bus(controller, address, speed):
-    return _serial_bus(1, controller, 0, struct.pack('<IH', speed, address))
+def i2c_serial_bus(controller, address, speed, ten_bit=False):
+    return _serial_bus(1, controller, 0x01 if ten_bit else 0, struct.pack('<IH', speed, address))
 
 
 def spi_serial_bus(controller, chip_select, speed):

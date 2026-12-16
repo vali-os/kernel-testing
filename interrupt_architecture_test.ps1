@@ -21,6 +21,7 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
             'kernel/arch/aarch64/rpi/interrupts.c', 'kernel/arch/aarch64/rpi/mip.c',
             'kernel/arch/aarch64/rpi/mip-firmware.c',
             'kernel/arch/aarch64/rpi/bcm2711-msi.c', 'kernel/arch/aarch64/rpi/bcm2711-msi-firmware.c',
+            'kernel/arch/aarch64/rpi/brcm-l2.c', 'kernel/arch/aarch64/rpi/brcm-l2-firmware.c',
             'kernel/arch/aarch64/devicetree/gic-interrupt.c', 'kernel/firmware/devicetree/tree.c',
             'kernel/firmware/devicetree/resources.c')
     } else {

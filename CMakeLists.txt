@@ -173,6 +173,10 @@ add_test(NAME sdhci_bcm2711_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdhci_bcm2711_test.py --mutation-check)
 add_test(NAME pl011_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/pl011_test.py --mutation-check)
+add_test(NAME qcom_geni_i2c_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/qcom_geni_i2c_test.py --mutation-check)
+add_test(NAME i2c_hid_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/i2c_hid_test.py --mutation-check)
 add_test(NAME rp1_serial_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/firmware/rp1-serial-test.sh --mutation-check)
 add_test(NAME rp1_bar_placement_test
@@ -191,6 +195,10 @@ add_test(NAME ps2_mouse_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_mouse_test.py --mutation-check)
 add_test(NAME ps2_register_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_register_test.py --mutation-check)
+add_test(NAME hid_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/hid_test.py --mutation-check)
+add_test(NAME hid_core_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/hid_core_test.py --mutation-check)
 add_test(NAME os_buffer_access_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/os_buffer_access_test.py)
 add_test(NAME dma_fence_test
@@ -376,12 +384,13 @@ FetchContent_MakeAvailable(cmocka)
 
 add_executable(hid_parser_test
         ${CMAKE_CURRENT_SOURCE_DIR}/hid_parser_test.c
-        ${CMAKE_SOURCE_DIR}/modules/input/hid/report_parser.c)
+        ${CMAKE_SOURCE_DIR}/modules/input/hid-common/hid.c
+        ${CMAKE_SOURCE_DIR}/modules/input/hid-common/report_parser.c
+        ${CMAKE_SOURCE_DIR}/modules/input/hid-common/report_handler.c)
 target_include_directories(hid_parser_test PRIVATE
         ${CMAKE_SOURCE_DIR}/testing/include
-        ${CMAKE_SOURCE_DIR}/modules/input/hid
+        ${CMAKE_SOURCE_DIR}/modules/input/hid-common
         ${CMAKE_SOURCE_DIR}/librt/libddk/include
-        ${CMAKE_SOURCE_DIR}/librt/libusb/include
         ${CMAKE_SOURCE_DIR}/librt/libos/include
         ${CMAKE_SOURCE_DIR}/librt/libds/include
         ${CMAKE_SOURCE_DIR}/boot/include)
@@ -521,6 +530,8 @@ add_test(NAME ms_context_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ms_context_test.py --mutation-check)
 add_test(NAME msd_register_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_register_test.py --mutation-check)
+add_test(NAME msd_start_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_start_test.py --mutation-check)
 add_test(NAME pci_interrupt_program_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/pci_interrupt_program_test.sh)
 add_test(NAME pci_msi_test

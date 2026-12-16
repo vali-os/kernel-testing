@@ -1,0 +1,292 @@
+"""Check the HID over I2C transport (modules/input/i2c-hid) against a model of one HID over I2C device behind the generated ctt_i2c client and server, with the HID core linked: the start, a key press to the button event, reports with and without IDs, two reports behind one edge, bad lengths, short reads, a device that never stops reporting, refused devices and a stop during a read."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "modules/input/i2c-hid"
+CORE = ROOT / "modules/input/hid-common"
+# Driver sources linked into the test. main.c only forwards to device.c.
+TEST_SOURCES = ("bus.c", "device.c", "events.c", "interrupt.c", "protocol.c")
+# Sources that must also build for every Vali target.
+TARGET_SOURCES = TEST_SOURCES + ("main.c",)
+HEADERS = ("i2c-hid.h", "interrupt.h")
+CORE_SOURCES = ("hid.c", "report_parser.c", "report_handler.c")
+
+# Each mutation must make an assertion in i2c_hid_test.c fail.
+MUTATIONS = (
+    ("one report per interrupt", "protocol.c",
+     "    for (reads = 0; reads < I2C_HID_READS_PER_INTERRUPT; reads++) {",
+     "    for (reads = 0; reads < 1; reads++) {"),
+    ("another read limit", "i2c-hid.h",
+     "#define I2C_HID_READS_PER_INTERRUPT 64U", "#define I2C_HID_READS_PER_INTERRUPT 65U"),
+    ("length 0 does not end the round", "protocol.c",
+     "        if (length == 0) {\n            return I2C_HID_READ_EMPTY;",
+     "        if (0) {\n            return I2C_HID_READ_EMPTY;"),
+    ("long report length accepted", "protocol.c",
+     "        if (length < I2C_HID_LENGTH_FIELD || length > readLength) {",
+     "        if (length < I2C_HID_LENGTH_FIELD) {"),
+    ("every bad report logged", "protocol.c",
+     "        device->Faults.BadReportLog = I2C_HID_FAULT_LOGGED;", "        (void)0;"),
+    ("every failed read logged", "protocol.c",
+     "        device->Faults.FailedReadLog = I2C_HID_FAULT_LOGGED;", "        (void)0;"),
+    ("every input stop logged", "device.c",
+     "    device->Faults.InputStopLog = I2C_HID_FAULT_LOGGED;", "    (void)0;"),
+    ("a failed read ends the round", "protocol.c",
+     "            if (failedInARow >= I2C_HID_FAILED_READS_IN_A_ROW) {",
+     "            if (1) {"),
+    ("lost buffer taken for failed reads", "protocol.c",
+     "            if (status == OS_EBUSY) {\n                return I2C_HID_READ_BUFFER_LOST;",
+     "            if (0) {\n                return I2C_HID_READ_BUFFER_LOST;"),
+    ("no retry round", "device.c",
+     "    if (*rounds < I2C_HID_RETRY_ROUNDS) {", "    if (0) {"),
+    ("another retry bound", "i2c-hid.h",
+     "#define I2C_HID_RETRY_ROUNDS   10U", "#define I2C_HID_RETRY_ROUNDS   11U"),
+    ("read count past the request accepted", "bus.c",
+     "    if (rpcStatus != 0 || result->Read > readLength) {", "    if (rpcStatus != 0) {"),
+    ("a later I2C connection replaces the first", "device.c",
+     "        if (answer.Connection.Kind == DeviceConnectionI2c && !i2cFound) {",
+     "        if (answer.Connection.Kind == DeviceConnectionI2c) {"),
+    ("reserved address accepted", "device.c",
+     "    if (connection->Address < I2C_HID_ADDRESS_FIRST || connection->Address > I2C_HID_ADDRESS_LAST) {",
+     "    if (0) {"),
+    ("shared line accepted", "device.c",
+     "    if (line.Sharing == I2C_HID_LINE_SHAREABLE) {", "    if (0) {"),
+    ("a second stop tears down too", "device.c",
+     "        } else if (device->RunState != I2C_HID_STOPPING_START && device->Teardown != I2C_HID_TEARDOWN_RUNNING) {",
+     "        } else if (device->RunState != I2C_HID_STOPPING_START) {"),
+    ("a stop does not end the reset wait", "device.c",
+     "    if (device->RunState != I2C_HID_STARTING) {\n        status = OS_ECANCELLED;\n    } else if (status == OS_EOK) {",
+     "    if (0) {\n        status = OS_ECANCELLED;\n    } else if (status == OS_EOK) {"),
+    ("a retired descriptor is passed on", "device.c",
+     "    if (__IsRetired(descriptor)) {", "    if (0) {"),
+    ("descriptor length not checked", "protocol.c",
+     "    if (descriptor->Length != I2C_HID_DESCRIPTOR_LENGTH) {", "    if (0) {"),
+    ("descriptor version not checked", "protocol.c",
+     "    if (descriptor->Version != I2C_HID_VERSION) {", "    if (0) {"),
+    ("input length not checked", "protocol.c",
+     "    if (descriptor->MaxInputLength < I2C_HID_LENGTH_FIELD || descriptor->MaxInputLength > CTT_I2C_LIMIT_READ_BYTES) {",
+     "    if (0) {"),
+    ("no read after the reset timed out", "protocol.c",
+     "    switch (I2cHidReadReports(device, I2C_HID_REPORTS_DROP)) {\n        case I2C_HID_READ_STOPPED:\n            *end = I2C_HID_RESET_STOPPED;\n            break;",
+     "    switch (I2C_HID_READ_EMPTY) {\n        case I2C_HID_READ_STOPPED:\n            *end = I2C_HID_RESET_STOPPED;\n            break;"),
+    ("SET_POWER(ON) not retried", "protocol.c",
+     "    if (status != OS_EOK && state == I2C_HID_POWER_ON && result->Call == I2C_HID_CALL_ANSWERED &&",
+     "    if (0 &&"),
+    ("no first round at start", "device.c",
+     "    device->Pending++;\n", ""),
+    ("level line accepted", "device.c",
+     "    if (trigger == I2C_HID_LINE_LEVEL) {", "    if (0) {"),
+    ("unrouted pin takes another line", "device.c",
+     "    } else if (interrupts != 0) {", "    } else if (1) {"),
+    ("no SET_POWER(SLEEP) at stop", "device.c",
+     "    if (device->Setup == I2C_HID_SETUP_POWERED) {\n        status = I2cHidSetPower(device, I2C_HID_POWER_SLEEP",
+     "    if (0) {\n        status = I2cHidSetPower(device, I2C_HID_POWER_SLEEP"),
+    ("interrupt kept after a failed start", "device.c",
+     "    status = I2cHidInterruptDestroy(&device->Interrupt, device->DeviceId);",
+     "    status = OS_EOK;"),
+    ("stop does not wait for the worker", "device.c",
+     "    usched_cnd_notify_all(&g_changed);\n    while (device->Worker == I2C_HID_WORKER_RUNNING) {\n        usched_cnd_wait(&g_changed, &g_lock);\n    }\n",
+     "    usched_cnd_notify_all(&g_changed);\n"),
+    ("worker reads on during a stop", "protocol.c",
+     "        if (I2cHidDeviceIsStopping(device)) {\n            return I2C_HID_READ_STOPPED;",
+     "        if (0) {\n            return I2C_HID_READ_STOPPED;"),
+    ("fast handler does not count", "interrupt.c",
+     "    atomic_fetch_add(&shared->Interrupts, 1);\n", ""),
+    ("interrupt before the RESET answers it", "protocol.c",
+     "    I2cHidDeviceClearInterrupts(device);\n", "    (void)0;\n"),
+)
+
+
+def generate_contracts(output):
+    # The bindings are generated the same way the build does. The test links
+    # the generated ctt_i2c client and server, so every call travels the wire
+    # form. process.gr gives the grant types, driver.gr, device.gr and
+    # input.gr what main.c and events.c need.
+    generated = output / "generated"
+    generated.mkdir()
+    for service in ("i2c", "driver", "input"):
+        subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
+                        "--service", str(ROOT / "protocols/contracts" / (service + ".gr")),
+                        "--out", str(generated), "--lang-c", "--client", "--server"],
+                       check=True, capture_output=True)
+    for service in (ROOT / "protocols/device.gr", ROOT / "protocols/process.gr"):
+        subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
+                        "--service", str(service), "--out", str(generated), "--lang-c", "--client"],
+                       check=True, capture_output=True)
+    return generated
+
+
+def host_flags(output, generated):
+    # The host may have a libevent event.h. A shim points the driver at
+    # Vali's own event.h instead.
+    shims = output / "shims"
+    shims.mkdir(exist_ok=True)
+    (shims / "event.h").write_text('#include "' + str(ROOT / "librt/libc/include/event.h") + '"\n')
+    flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-DVALI", "-DTESTING", "-pthread",
+             "-DSERVICEAPI=static inline", "-DSERVICEABI=",
+             # The event descriptor calls are faked. Renaming them keeps the
+             # host's own read, close and ioctl, which the sanitizers use.
+             "-Dread=I2cHidTestRead", "-Dclose=I2cHidTestClose", "-Dioctl=I2cHidTestIoctl",
+             "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+    flags += ["-I" + str(shims), "-isystem", str(generated)]
+    flags += ["-I" + str(ROOT / path) for path in
+              ("librt/libos/include", "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+    flags += ["-idirafter", str(ROOT / "librt/libc/include")]
+    return flags
+
+
+def check_headers(flags, output, driver):
+    # Each header must compile on its own, and twice in a row, to prove that it
+    # includes what it needs and that its include guard works.
+    for header in HEADERS:
+        probe = output / "header_probe.c"
+        include = '#include "' + str(driver / header) + '"\n'
+        probe.write_text(include + include + "int main(void) { return 0; }\n")
+        subprocess.run(flags + ["-fsyntax-only", str(probe)], check=True)
+        print("Header compiles alone and twice:", header, flush=True)
+
+
+def check_manifest():
+    # The manifest binds PNP0C50 and ACPI0C50 (I4) and asks only for the
+    # interrupt capability: the driver maps no register.
+    text = (DRIVER / "i2c-hid.yaml").read_text()
+    ids = re.findall(r"^\s+-\s+(\S+)\s*$", text.split("acpi-ids:")[1], re.MULTILINE)
+    capabilities = re.findall(r"^\s+-\s+(\S+)\s*$", text.split("capabilities:")[1].split("acpi-ids:")[0],
+                              re.MULTILINE)
+    assert ids == ["PNP0C50", "ACPI0C50"], ids
+    assert capabilities == ["interrupt-control"], capabilities
+    print("Manifest lists PNP0C50 and ACPI0C50 with interrupt-control", flush=True)
+
+
+def cross_compile(output, generated):
+    compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
+    if not Path(compiler).exists():
+        print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
+        return
+    includes = ["-isystem", str(generated)]
+    includes += ["-I" + str(ROOT / path) for path in (
+        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libds/include", "librt/libgracht/include")]
+    for arch in ("i386", "amd64", "aarch64"):
+        target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
+                        "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",
+                        "-Wall", "-Wextra", "-Werror", "-Wno-address-of-packed-member"]
+        if arch == "aarch64":
+            target_flags += ["-march=armv8-a", "-mno-outline-atomics"]
+        for source in TARGET_SOURCES:
+            subprocess.run(target_flags + includes + ["-c", str(DRIVER / source),
+                           "-o", str(output / "target.o")], check=True)
+        check_fast_handler(target_flags + includes, output, arch)
+        print("I2C HID production compilation:", arch, "passed", flush=True)
+
+
+def check_fast_handler(flags, output, arch):
+    # The kernel maps one page from the fast handler's entry and nothing of
+    # the module. The handler must call nothing but its function table, and
+    # must reach no global: no relocation inside it and no direct call.
+    objdump = shutil.which("llvm-objdump")
+    if objdump is None:
+        print("llvm-objdump not found, fast handler check skipped", flush=True)
+        return
+    obj = output / "interrupt.o"
+    subprocess.run(flags + ["-ffunction-sections", "-c", str(DRIVER / "interrupt.c"), "-o", str(obj)], check=True)
+    # COFF (i386) names C symbols with a leading underscore.
+    symbol = "_I2cHidFastInterrupt" if arch == "i386" else "I2cHidFastInterrupt"
+    listing = subprocess.run([objdump, "-d", "-r", "--disassemble-symbols=" + symbol, str(obj)],
+                             check=True, capture_output=True, text=True).stdout
+    body = listing.split("<" + symbol + ">:")[1]
+    assert body.strip(), listing
+    assert "R_" not in body, "the fast handler has a relocation on " + arch + ":\n" + body
+    for line in body.splitlines():
+        assert not re.search(r"\s(bl|call|calll|callq)\s+[0-9a-f]+ <", line), \
+            "the fast handler calls a function directly on " + arch + ":\n" + body
+
+
+def core_flags():
+    # The HID core is built the way testing/hid_core_test.py builds it: with
+    # Vali's libc headers first, which give it PRIuIN and the key codes, and
+    # with the sanitizers of the test.
+    flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-DVALI", "-DTESTING", "-DMOLLENOS",
+             "-D__time64_t=int64_t", "-fms-extensions", "-Wno-macro-redefined", "-w",
+             "-Werror=implicit-function-declaration",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+    flags += ["-I" + str(ROOT / path) for path in
+              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/include")]
+    return flags
+
+
+def run_test(flags, driver, core, generated, binary, environment):
+    sources = [str(ROOT / "testing/i2c_hid_test.c")]
+    sources += [str(driver / source) for source in TEST_SOURCES]
+    sources.append(str(ROOT / "librt/libds/list.c"))
+    for source in CORE_SOURCES:
+        objectFile = binary.parent / ("core_" + source + ".o")
+        subprocess.run(core_flags() + ["-c", str(core / source), "-o", str(objectFile)], check=True)
+        sources.append(str(objectFile))
+    # The generated bindings are not held to the driver's warning rules.
+    for name in ("ctt_i2c_service_client", "ctt_i2c_service_server"):
+        objectFile = binary.parent / (name + ".o")
+        subprocess.run(flags + ["-w", "-c", str(generated / (name + ".c")), "-o", str(objectFile)], check=True)
+        sources.append(str(objectFile))
+    subprocess.run(flags + ["-I" + str(driver), "-Wno-unused-parameter"] + sources + ["-o", str(binary)],
+                   check=True)
+    # Core files of a crashing test go to the temporary directory, if any.
+    return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=300,
+                          cwd=str(binary.parent))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutation-check", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="vali-i2c-hid-") as directory:
+        output = Path(directory)
+        binary = output / "i2c-hid"
+        environment = dict(os.environ)
+        environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
+        generated = generate_contracts(output)
+        flags = host_flags(output, generated)
+
+        check_manifest()
+        check_headers(flags, output, DRIVER)
+        completed = run_test(flags, DRIVER, CORE, generated, binary, environment)
+        print(completed.stdout.decode(), end="", flush=True)
+        if completed.returncode != 0:
+            raise AssertionError("I2C HID test failed: " + completed.stderr.decode())
+        cross_compile(output, generated)
+        if not args.mutation_check:
+            return
+
+        for name, file_name, before, after in MUTATIONS:
+            # The driver includes the core's header as ../hid-common/hid.h,
+            # so both are copied side by side.
+            mutant = output / "mutant"
+            if mutant.exists():
+                shutil.rmtree(mutant)
+            shutil.copytree(DRIVER, mutant / "i2c-hid")
+            shutil.copytree(CORE, mutant / "hid-common")
+            target = mutant / "i2c-hid" / file_name
+            original = target.read_text()
+            assert original.count(before) == 1, name
+            target.write_text(original.replace(before, after))
+            # A mutant may leave a function or variable unused. That is not
+            # what the check is about, so warnings do not stop it.
+            completed = run_test(flags + ["-Wno-error"], mutant / "i2c-hid", mutant / "hid-common", generated,
+                                 binary, environment)
+            # A sanitizer crash or an arbitrary nonzero exit is not evidence
+            # that a regression assertion detected the changed behavior.
+            sanitizer_fault = b"AddressSanitizer" in completed.stderr or b"runtime error:" in completed.stderr
+            if completed.returncode != -signal.SIGABRT or b"Assertion" not in completed.stderr or sanitizer_fault:
+                raise AssertionError(f"Mutation did not fail an assertion: {name}: {completed.stderr.decode()}")
+            print("I2C HID mutation rejected:", name, flush=True)
+
+
+if __name__ == "__main__":
+    main()

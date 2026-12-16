@@ -310,7 +310,7 @@ with (out / 'qemu.log').open('w') as log:
         result['key_cycles_per_attachment'] = args.key_cycles
         result['reconnected'] = reconnect_state == 'attached' and key_index == len(key_events)
         result['hid_report_dispatches'] = text.count('HidHandleReportEvent(')
-        result['hid_setup_failed'] = 'HidDeviceCreate failed' in text
+        result['hid_setup_failed'] = 'HIDDeviceCreate failed' in text
         result['pass'] = (result['boot_complete'] and result['observed_seconds'] >= args.observe_seconds and
                           not failure and online == args.smp and not result['virtio_net_failed'] and
                           not result['capability_denials'] and result['virtio_completions'] > 0 and

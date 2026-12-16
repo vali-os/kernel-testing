@@ -74,6 +74,11 @@ def build(case, extra, inputs, binary):
 
 def run(case, binary, **options):
     command = ['qemu-aarch64', str(binary)] if case in qemu_cases else [str(binary)]
+    if case in qemu_cases:
+        # qemu-aarch64 writes the core file of a crashing mutant
+        # (qemu_<name>_<time>_<pid>.core) into the current directory. Run it
+        # in the temporary directory, which is removed at the end.
+        options.setdefault('cwd', Path(binary).parent)
     return subprocess.run(command, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}, **options)
 
 

@@ -42,11 +42,11 @@ main(void)
     UsbPortDevice_t device = { 0 };
 
     device.Base.device_address = 5;
-    CHECK(__GetDeviceIdentification(&device) == USBTRANSFERCODE_SUCCESS);
+    CHECK(__GetDeviceIdentification(&device) == OS_EOK);
     CHECK(g_calls == 0 && device.Manufacturer == NULL && device.Product == NULL && device.Serial == NULL);
 
     device.ProductIndex = 2;
-    CHECK(__GetDeviceIdentification(&device) == USBTRANSFERCODE_SUCCESS);
+    CHECK(__GetDeviceIdentification(&device) == OS_EOK);
     CHECK(g_calls == 1 && g_indexes[0] == 2 && device.Product == (mstring_t*)2);
     CHECK(device.Manufacturer == NULL && device.Serial == NULL);
 

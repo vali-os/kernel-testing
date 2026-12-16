@@ -25,7 +25,9 @@ enum __FakeControllerMode {
 };
 
 // One fake controller driver. Each request is answered at once unless Mode
-// says otherwise. Result is the driver's answer for every request.
+// says otherwise. Result is the driver's answer for every request. A minimum
+// rate request raises Rate to the asked rate when Rate is lower, as the
+// contract says, and answers Rate.
 static struct {
     enum __FakeControllerMode Mode;
     oserr_t                   Result;
@@ -36,11 +38,20 @@ static struct {
     unsigned int              Requests;
     unsigned int              GpioRequests;
     unsigned int              SetEnabled;
+    unsigned int              MinRateRequests;
+    uint64_t                  LastMinimum;
     unsigned int              Abandoned;
     uint32_t                  LastClock;
     uuid_t                    LastDevice;
     int                       PendingEnabled;
     uint32_t                  PendingValue;
+    uint32_t                  RouteKind;
+    uint32_t                  RouteIndex;
+    uint32_t                  LastPin;
+    uint32_t                  LastFlags;
+    uint32_t                  LastLine;
+    unsigned int              Connects;
+    unsigned int              Disconnects;
 } g_fakeController;
 
 static struct timespec g_fakeNow = { .tv_sec = 1000 };
@@ -207,6 +218,35 @@ ctt_clock_get_rate_result(gracht_client_t* client, struct gracht_message_context
 }
 
 int
+ctt_clock_set_min_rate(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t clock, const uint64_t rate)
+{
+    (void)client;
+    (void)context;
+    g_fakeController.LastClock = clock;
+    g_fakeController.LastMinimum = rate;
+    g_fakeController.MinRateRequests++;
+    if (__FakeSend(deviceId) != 0) {
+        return -1;
+    }
+    if (__FakeApplies() && g_fakeController.Rate < rate) {
+        g_fakeController.Rate = rate;
+    }
+    return 0;
+}
+
+int
+ctt_clock_set_min_rate_result(gracht_client_t* client, struct gracht_message_context* context,
+    oserr_t* result, uint64_t* rate)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    *rate = g_fakeController.Rate;
+    return 0;
+}
+
+int
 ctt_gpio_set_direction(gracht_client_t* client, struct gracht_message_context* context,
     const uuid_t deviceId, const uint32_t line, const enum ctt_gpio_direction direction, const uint32_t value)
 {
@@ -281,6 +321,81 @@ ctt_gpio_get_value_result(gracht_client_t* client, struct gracht_message_context
     (void)context;
     *result = g_fakeController.Result;
     *value = g_fakeController.PendingValue;
+    return 0;
+}
+
+// The interrupt routes of the ACPI device bus (stage N3). The route request
+// answers RouteKind and RouteIndex, connect and disconnect are counted.
+int
+ctt_gpio_interrupt_route(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t pin, const uint32_t flags)
+{
+    (void)client;
+    (void)context;
+    g_fakeController.GpioRequests++;
+    g_fakeController.LastPin = pin;
+    g_fakeController.LastFlags = flags;
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_gpio_interrupt_route_result(gracht_client_t* client, struct gracht_message_context* context,
+    oserr_t* result, enum ctt_gpio_route* kind, uint32_t* resourceIndex)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    *kind = (enum ctt_gpio_route)g_fakeController.RouteKind;
+    *resourceIndex = g_fakeController.RouteIndex;
+    return 0;
+}
+
+int
+ctt_gpio_interrupt_connect(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t pin, const uint32_t flags, const uint32_t line)
+{
+    (void)client;
+    (void)context;
+    g_fakeController.GpioRequests++;
+    g_fakeController.LastPin = pin;
+    g_fakeController.LastFlags = flags;
+    g_fakeController.LastLine = line;
+    if (__FakeApplies()) {
+        g_fakeController.Connects++;
+    }
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_gpio_interrupt_connect_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    return 0;
+}
+
+int
+ctt_gpio_interrupt_disconnect(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t pin)
+{
+    (void)client;
+    (void)context;
+    g_fakeController.GpioRequests++;
+    g_fakeController.LastPin = pin;
+    if (__FakeApplies()) {
+        g_fakeController.Disconnects++;
+    }
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_gpio_interrupt_disconnect_result(gracht_client_t* client, struct gracht_message_context* context,
+    oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
     return 0;
 }
 
@@ -488,7 +603,7 @@ __ControllerDecoding(struct PlatformBus* bus)
     CHECK(FdtFindControllerNodes(bus->Tree, __Phandle(bus, 207), DEVICE_CONTROLLER_GPIO, NULL, &nodes) == OS_EINVALPARAMS);
     CHECK(FdtFindControllerNodes(bus->Tree, __Phandle(bus, 208), DEVICE_CONTROLLER_GPIO, NULL, &nodes) == OS_ENOTSUPPORTED);
     CHECK(FdtFindControllerNodes(bus->Tree, mailbox, 0, NULL, &nodes) == OS_EINVALPARAMS);
-    CHECK(FdtFindControllerNodes(bus->Tree, mailbox, 4, NULL, &nodes) == OS_EINVALPARAMS);
+    CHECK(FdtFindControllerNodes(bus->Tree, mailbox, 0x80000000U, NULL, &nodes) == OS_EINVALPARAMS);
     CHECK(!memcmp(&nodes, &saved, sizeof(nodes)));
 
     // Line references: phandle, line, flags. Entries can name different controllers.
@@ -605,7 +720,7 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
 
     // The wrappers reject bad masks without a request.
     CHECK(DeviceControllerEnable(mailbox->DeviceId, 0) == OS_EINVALPARAMS);
-    CHECK(DeviceControllerEnable(mailbox->DeviceId, 4) == OS_EINVALPARAMS);
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, 0x80000000U) == OS_EINVALPARAMS);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, 0) == OS_EINVALPARAMS);
     CHECK(g_ioctls == ioctls);
 
@@ -615,7 +730,7 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
     g_ioctlPrincipal = 1;
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EBUSY);
     CHECK(DmHandleIoctl(1, mailbox->DeviceId, OSIOCTLREQUEST_CONTROLLER_ENABLE, &body, 8) == OS_EINVALPARAMS);
-    body.Kinds = 8;
+    body.Kinds = 0x80000000U;
     CHECK(DmHandleIoctl(1, mailbox->DeviceId, OSIOCTLREQUEST_CONTROLLER_ENABLE, &body, sizeof(body)) == OS_EINVALPARAMS);
     CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_ENOENT);
@@ -669,6 +784,42 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     g_fakeController.Rate = 54000000;
     __TestLock(bus);
     CHECK(DmConsumerPreparedClockRate(&held->Consumer, 1, 0, &rate) == OS_EOK && rate == 54000000);
+
+    // A minimum rate request goes to the controller driver with the clock and
+    // the asked rate, and passes on the rate it answers. A clock that is fast
+    // enough keeps its rate. Only the device's driver may ask, and only for a
+    // clock entry.
+    g_fakeController.MinRateRequests = 0;
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 27000000, &rate) == OS_EOK && rate == 54000000);
+    CHECK(g_fakeController.LastMinimum == 27000000 && g_fakeController.LastClock == 7);
+    CHECK(g_fakeController.LastDevice == mailbox->DeviceId);
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 108000000, &rate) == OS_EOK && rate == 108000000);
+    CHECK(g_fakeController.LastMinimum == 108000000 && g_fakeController.Rate == 108000000);
+    CHECK(g_fakeController.MinRateRequests == 2);
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 2, 0, 1000, &rate) == OS_EPERMISSIONS);
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 99, 1000, &rate) == OS_EINVALPARAMS);
+    CHECK(g_fakeController.MinRateRequests == 2);
+
+    // The driver's error is passed on, and its OS_ENOTSUPPORTED is a failed
+    // request, as for the rate read. The rate output is left alone.
+    rate = 1;
+    g_fakeController.Result = OS_EDEVFAULT;
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 216000000, &rate) == OS_EDEVFAULT && rate == 1);
+    g_fakeController.Result = OS_ENOTSUPPORTED;
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 216000000, &rate) == OS_EDEVFAULT && rate == 1);
+    g_fakeController.Result = OS_EOK;
+    CHECK(g_fakeController.Rate == 108000000);
+
+    // A driver that never answers fails the request at the deadline. The
+    // request is abandoned and the controller stays enabled.
+    g_fakeController.Mode = FakeControllerSilent;
+    g_fakeController.Abandoned = 0;
+    start = g_fakeNow;
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 216000000, &rate) == OS_ETIMEOUT && rate == 1);
+    CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_CALL_DEADLINE_MS);
+    CHECK(g_fakeController.Abandoned == 1 && mailbox->Consumer.Controller->State == DmControllerWorking);
+    g_fakeController.Mode = FakeControllerAnswers;
+    g_fakeController.Rate = 54000000;
     __TestUnlock(bus);
 
     // Disabling fails while the clock is in use, and leaves GPIO enabled too.
@@ -707,6 +858,8 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
 {
     struct DmController* controller;
     uint32_t                   clockNodes;
+    unsigned int               requests;
+    uint64_t                   rate;
 
     // The registration of a clock node points into the controller record.
     // While a device holds a clock, the registration and the record both
@@ -725,6 +878,11 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     CHECK(__ControllerFree(controller) == OS_EBUSY);
     CHECK(mailbox->Consumer.Controller == controller && controller->State == DmControllerEnded);
     CHECK(controller->ClockNodeCount == clockNodes);
+
+    // An ended controller gets no more requests, also no minimum rate.
+    requests = g_fakeController.Requests;
+    CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 1000, &rate) == OS_ENOTCONNECTED);
+    CHECK(g_fakeController.Requests == requests);
     __TestUnlock(bus);
 
     // The release reaches the record through the registration. Had the record
@@ -792,6 +950,95 @@ __ControllerGpio(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     CHECK(DmGpioSetValue(expander, 4, 1) == OS_ENOENT);
     __TestUnlock(bus);
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
+}
+
+// Controllers of the ACPI device bus (stage N3 of docs/acpi-input-design.md):
+// records keyed by a namespace path, the waits for them, and the GPIO
+// interrupt routes. The mailbox device stands in for the ACPI device of the
+// controller, as only its registry entry and driver are used.
+static void
+__ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
+{
+    const char*                    path = "\\_SB_.GIO0";
+    struct DmDependencyConsumer    acpi = { .Name = path };
+    struct DeviceControllerRequest request;
+    uint32_t                       resource = 0;
+    uuid_t                         deviceId = UUID_INVALID;
+    uuid_t                         driver = UUID_INVALID;
+    unsigned int                   requests;
+
+    __TestLock(bus);
+    // Nothing enabled the path yet, and an empty path never gets a controller.
+    CHECK(DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    CHECK(DmWaitingForController("", DEVICE_CONTROLLER_I2C));
+    CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_GPIO, &deviceId, &driver) == OS_ENOENT);
+
+    // Clocks and the firmware have no ACPI description, and unknown bits are
+    // refused before anything is recorded.
+    request.Kinds = DEVICE_CONTROLLER_CLOCK;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    request.Kinds = 0x40;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EINVALPARAMS);
+    CHECK(acpi.Controller == NULL);
+
+    // GPIO first: the path stops waiting for GPIO, not for I2C.
+    request.Kinds = DEVICE_CONTROLLER_GPIO;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EOK);
+    CHECK(acpi.Controller != NULL && acpi.Controller->AcpiPath == path);
+    CHECK(!DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    CHECK(DmWaitingForController(path, DEVICE_CONTROLLER_I2C));
+    CHECK(DmWaitingForController("\\_SB_.IC20", DEVICE_CONTROLLER_GPIO));
+    CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_GPIO, &deviceId, &driver) == OS_EOK);
+    CHECK(deviceId == mailbox->DeviceId && driver != UUID_INVALID);
+    CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_I2C, &deviceId, &driver) == OS_ENOENT);
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EEXISTS);
+    request.Kinds = DEVICE_CONTROLLER_I2C;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EOK);
+    CHECK(!DmWaitingForController(path, DEVICE_CONTROLLER_I2C));
+    // A Device Tree GPIO lookup never finds the ACPI record.
+    CHECK(DmGpioFindController(__Phandle(bus, 206)) == NULL);
+
+    // The route of a pin: kind 1 (direct) is passed on with its resource,
+    // any other kind and the driver's refusal are no route.
+    g_fakeController.Result = OS_EOK;
+    g_fakeController.RouteKind = 1;
+    g_fakeController.RouteIndex = 11;
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x2C0, 0x13, &resource) == OS_EOK && resource == 11);
+    CHECK(g_fakeController.LastPin == 0x2C0 && g_fakeController.LastFlags == 0x13);
+    g_fakeController.RouteKind = 2;
+    resource = 0;
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x2C0, 0x13, &resource) == OS_ENOTSUPPORTED && resource == 0);
+    g_fakeController.RouteKind = 1;
+    g_fakeController.Result = OS_ENOTSUPPORTED;
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x33, 0x3, &resource) == OS_ENOTSUPPORTED && resource == 0);
+    g_fakeController.Result = OS_EOK;
+    requests = g_fakeController.Requests;
+    CHECK(DmGpioInterruptRouteAcpi("\\_SB_.IC20", 0x2C0, 0x3, &resource) == OS_ENOENT);
+    CHECK(g_fakeController.Requests == requests);
+
+    // A connected pin is a user of the controller until it is disconnected.
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x2C0, 0x3, 751) == OS_EOK);
+    CHECK(g_fakeController.LastLine == 751 && g_fakeController.Connects == 1);
+    request.Kinds = DEVICE_CONTROLLER_GPIO;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+                                  &request, sizeof(request)) == OS_EBUSY);
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_EOK && g_fakeController.Disconnects == 1);
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_ENOENT && g_fakeController.Disconnects == 1);
+    // A failed connect adds no user.
+    g_fakeController.Result = OS_ENOTSUPPORTED;
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x380, 0x3, 658) == OS_ENOTSUPPORTED);
+    g_fakeController.Result = OS_EOK;
+
+    request.Kinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+                                  &request, sizeof(request)) == OS_EOK);
+    CHECK(acpi.Controller == NULL && DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    __TestUnlock(bus);
 }
 
 static void
@@ -862,6 +1109,7 @@ __ControllerSynthetic(struct PlatformBus* bus)
     __ControllerClocks(bus, mailbox, held);
     __ControllerKeptRecord(bus, mailbox, held);
     __ControllerGpio(bus, mailbox);
+    __ControllerAcpi(bus, mailbox);
     __ControllerGone(bus, mailbox, held);
     CHECK(mailbox->Consumer.Controller == NULL && held->Consumer.Preparation == NULL && mailbox->Consumer.Preparation == NULL);
 }

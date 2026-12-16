@@ -16,14 +16,16 @@
  *
  * Device pool placement on ACPI machines (no Device Tree): below 2 GiB, else
  * below 4 GiB, else the free RAM entry with the lowest address that fits.
- * Runs the production device-pool.c, boot-memory.c and the shared
- * memory_region.c on built memory maps, and reads what MmuGetDevicePool logs.
+ * Runs the production device-pool.c, boot-memory.c, the generic platform's
+ * device-pool-size.c and the shared memory_region.c on built memory maps, and
+ * reads what MmuGetDevicePool logs.
  */
 
 #define _POSIX_C_SOURCE 200809L
 
 #include "../../kernel/arch/aarch64/common/device-pool.h"
 #include "../../kernel/arch/aarch64/common/boot-memory.h"
+#include "../../kernel/arch/aarch64/common/platform.h"
 #include "../../kernel/arch/aarch64/common/private.h"
 #include <arch/aarch64/arch.h>
 #include <assert.h>
@@ -33,7 +35,8 @@
 #include <os/types/syslog.h>
 
 #define TEST_MAX_ENTRIES 512
-#define POOL             ARM64_DEVICE_POOL_SIZE
+// The size the generic platform answers (common/device-pool-size.c).
+#define POOL             0x1000000ULL
 #define BLOCK            ARM64_BLOCK_SIZE
 
 static struct VBootMemoryEntry g_entries[TEST_MAX_ENTRIES];
@@ -245,13 +248,34 @@ __TestNothingFits(void)
     free(log);
 }
 
+// A pool the boot loader marked wins over the platform size and keeps its own
+// length, even where a pool of the platform size would fit higher.
+static void
+__TestLoaderPool(void)
+{
+    PlatformDevicePool_t pool;
+    char*                log;
+
+    __Reset();
+    __Add(VBootMemoryType_Available, 0x40000000, 0x60000000);
+    __Add(VBootMemoryType_DevicePool, 0x60000000, 0x60400000);
+    __Add(VBootMemoryType_Available, 0x60400000, 0x80000000);
+    log = __Select(OS_EOK, &pool);
+    assert(pool.Base == 0x60000000 && pool.Length == 0x400000 && !pool.Cached);
+    assert(strstr(log, "device pool at 0x60000000 placed below 2 GiB") != NULL);
+    free(log);
+}
+
 int
 main(void)
 {
+    assert(Arm64PlatformDevicePoolSize() == POOL);
     __TestBelow2GiB();
     __TestBelow4GiB();
     __TestLowestRam();
     __TestNothingFits();
-    puts("ACPI device pool: below 2 GiB, below 4 GiB, lowest RAM, no fit and identity limit cases passed");
+    __TestLoaderPool();
+    puts("ACPI device pool: platform size, below 2 GiB, below 4 GiB, lowest RAM, no fit, identity limit "
+         "and loader pool cases passed");
     return 0;
 }

@@ -8,12 +8,18 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-# The pool size the kernel picks when the loader marks no pool
-# (ARM64_DEVICE_POOL_SIZE, 16 MiB). Every expected base below is the top of
-# the reachable RAM minus this size, so a changed size fails the fixtures.
-# The one exception is 'marked-reachable', where the loader's own 4 MiB pool
-# is used with its own length.
-POOL = 0x1000000
+# The pool size the kernel picks when the loader marks no pool. The platform
+# answers it (Arm64PlatformDevicePoolSize). Only Raspberry Pi builds read the
+# Device Tree, so the Device Tree program links rpi/device-pool-size.c and
+# expects 48 MiB. The ACPI programs link common/device-pool-size.c and expect
+# 16 MiB. Every expected base below is the top of the reachable RAM minus the
+# size, so a changed size fails the fixtures. The one exception is
+# 'marked-reachable', where the loader's own 4 MiB pool is used with its own
+# length.
+POOL = 0x3000000
+GENERIC_POOL = 0x1000000
+RPI_SIZE_SOURCE = 'kernel/arch/aarch64/rpi/device-pool-size.c'
+GENERIC_SIZE_SOURCE = 'kernel/arch/aarch64/common/device-pool-size.c'
 
 
 def tree(body, root_properties=''):
@@ -136,9 +142,11 @@ def run(args):
                    'kernel/arch/aarch64/common/boot-memory.c',
                    'kernel/memory/memory_region.c']
         dt_sources = ['kernel/arch/aarch64/devicetree/device-pool-fdt.c',
-                      'librt/libfdt/parser.c', 'librt/libfdt/dma.c', 'librt/libfdt/board.c', 'librt/libfdt/bcm2712.c']
+                      'librt/libfdt/parser.c', 'librt/libfdt/dma.c', 'librt/libfdt/board.c', 'librt/libfdt/bcm2712.c',
+                      RPI_SIZE_SOURCE]
+        dt_flags = ['-D__OSCONFIG_DEVICETREE_SUPPORT', f'-DTEST_POOL_SIZE={hex(POOL)}']
         binary = out / 'device-pool'
-        subprocess.run(flags + ['-D__OSCONFIG_DEVICETREE_SUPPORT'] +
+        subprocess.run(flags + dt_flags +
                        [str(ROOT / path) for path in sources + dt_sources] + ['-o', str(binary)], check=True)
         environment = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
         cases = []
@@ -151,12 +159,14 @@ def run(args):
                 command.append(reasons[name])
             subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
             cases.append((name, command))
-        # Both boards end with the pool below 1 GiB. On the Pi 4 its DMA routes
-        # only reach the first 1 GiB. On the Pi 5 the VideoCore mailbox pulls
-        # the pool there.
-        for board in ('bcm2711-rpi-4-b', 'bcm2712-rpi-5-b'):
+        # Every board ends with the 48 MiB pool below 1 GiB. On the Pi 4 its
+        # DMA routes only reach the first 1 GiB. On the Pi 5 and the Compute
+        # Module 5 the VideoCore mailbox pulls the pool there.
+        for board in ('bcm2711-rpi-4-b', 'bcm2712-rpi-5-b', 'bcm2712-rpi-cm5-cm5io'):
             dtb = ROOT / 'boot/rpi/firmware' / (board + '.dtb')
-            subprocess.run([str(binary), str(dtb), hex(0x40000000 - POOL), str(ok), '0'], env=environment, check=True, timeout=10)
+            command = [str(dtb), hex(0x40000000 - POOL), str(ok), '0']
+            subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+            cases.append((board, command))
         # The tree a 4 GB Raspberry Pi 4 hands over: firmware fills the memory
         # node and moves the PCIe inbound window to PCI address 0x4_00000000.
         # Mode 8 gives the matching loader memory map. Every route reaches the
@@ -167,7 +177,23 @@ def run(args):
                         '0', '0', '0x3b400000', '0', '0x40000000', '0xbc000000'], check=True)
         subprocess.run(['fdtput', '-t', 'x', str(board), '/scb/pcie@7d500000', 'dma-ranges',
                         '0x02000000', '0x4', '0', '0', '0', '0x1', '0'], check=True)
-        subprocess.run([str(binary), str(board), hex(0x3b400000 - POOL), str(ok), '8'], env=environment, check=True, timeout=10)
+        command = [str(board), hex(0x3b400000 - POOL), str(ok), '8']
+        subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+        cases.append(('pi4-4gb', command))
+        # The tree an 8 GB Raspberry Pi 4 hands over: a third RAM range from
+        # 4 GiB to 8 GiB and an 8 GiB PCIe inbound window. Mode 9 gives the
+        # matching loader memory map. The pool still ends below the GPU's
+        # memory in the first 1 GiB.
+        board = out / 'bcm2711-rpi-4-b-8gb.dtb'
+        board.write_bytes((ROOT / 'boot/rpi/firmware/bcm2711-rpi-4-b.dtb').read_bytes())
+        subprocess.run(['fdtput', '-t', 'x', str(board), '/memory@0', 'reg',
+                        '0', '0', '0x3b400000', '0', '0x40000000', '0xbc000000',
+                        '1', '0', '1', '0'], check=True)
+        subprocess.run(['fdtput', '-t', 'x', str(board), '/scb/pcie@7d500000', 'dma-ranges',
+                        '0x02000000', '0x4', '0', '0', '0', '0x2', '0'], check=True)
+        command = [str(board), hex(0x3b400000 - POOL), str(ok), '9']
+        subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+        cases.append(('pi4-8gb', command))
         # The Pi 4 tree with the vali-v3d overlay merged: the V3D node enables
         # /v3dbus, whose one-cell dma-ranges window is 16 GiB long. The window
         # only has to start inside the child cells, so the bus keeps its
@@ -181,19 +207,22 @@ def run(args):
         command = [str(board), hex(0x40000000 - POOL), str(ok), '0']
         subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
         cases.append(('pi4-v3d', command))
-        print(f'DT pool: {len(fixtures)} fixtures, both bundled boards, the 4 GB Pi 4 tree and the Pi 4 tree '
-              'with the V3D enabled passed', flush=True)
+        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4, Pi 5 and CM5 boards, the 4 GB and 8 GB '
+              'Pi 4 trees and the Pi 4 tree with the V3D enabled passed with a 48 MiB pool', flush=True)
         acpi = out / 'acpi-pool'
-        subprocess.run(flags + [str(ROOT / path) for path in sources] + ['-o', str(acpi)], check=True)
-        subprocess.run([str(acpi), cases[0][1][0], hex(0x80000000 - POOL), str(ok), '0'], env=environment, check=True)
-        print('ACPI pool: unchanged 2 GiB placement and saved handoff passed', flush=True)
+        subprocess.run(flags + [f'-DTEST_POOL_SIZE={hex(GENERIC_POOL)}'] +
+                       [str(ROOT / path) for path in sources + [GENERIC_SIZE_SOURCE]] + ['-o', str(acpi)], check=True)
+        subprocess.run([str(acpi), cases[0][1][0], hex(0x80000000 - GENERIC_POOL), str(ok), '0'],
+                       env=environment, check=True)
+        print('ACPI pool: unchanged 2 GiB placement with a 16 MiB pool and saved handoff passed', flush=True)
         # The ACPI placement steps: below 2 GiB, below 4 GiB, then the free
         # RAM entry with the lowest address that fits, with the log line that
         # names the step.
         acpi_sources = ['testing/arm64-kernel/device_pool_acpi_test.c',
                         'kernel/arch/aarch64/common/device-pool.c',
                         'kernel/arch/aarch64/common/boot-memory.c',
-                        'kernel/memory/memory_region.c']
+                        'kernel/memory/memory_region.c',
+                        GENERIC_SIZE_SOURCE]
         acpi_steps = out / 'acpi-steps'
         subprocess.run(flags + [str(ROOT / path) for path in acpi_sources] + ['-o', str(acpi_steps)], check=True)
         subprocess.run([str(acpi_steps)], env=environment, check=True, timeout=10)
@@ -216,6 +245,16 @@ def run(args):
                 ('restore-child-cell-extent', 'librt/libfdt/dma.c',
                  '!__DmaExtentValid(window->ChildBase, window->Length, UINT64_MAX)',
                  '!__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)', 'pi4-v3d'),
+                # The Raspberry Pi answers the generic 16 MiB: the pool lands
+                # 32 MiB higher on every board.
+                ('rpi-pool-generic-size', RPI_SIZE_SOURCE,
+                 '#define __RPI_DEVICE_POOL_SIZE 0x3000000U', '#define __RPI_DEVICE_POOL_SIZE 0x1000000U',
+                 'bcm2711-rpi-4-b'),
+                ('rpi-pool-size-ignored', 'kernel/arch/aarch64/common/device-pool.c',
+                 '    poolSize = Arm64PlatformDevicePoolSize();', '    poolSize = 0x1000000;', 'pi4-4gb'),
+                ('loader-pool-ignored', 'kernel/memory/memory_region.c',
+                 '        if (entries[i].Type != VBootMemoryType_DevicePool) {', '        if (true) {',
+                 'marked-reachable'),
             ]
             for name, source, before, after, case in mutations:
                 content = (ROOT / source).read_text()
@@ -224,13 +263,14 @@ def run(args):
                 mutant.write_text(content.replace(before, after))
                 selected = [str(mutant) if path == source else str(ROOT / path) for path in sources + dt_sources]
                 target = out / name
-                subprocess.run(flags + ['-D__OSCONFIG_DEVICETREE_SUPPORT', '-I', str((ROOT / source).parent)] +
+                subprocess.run(flags + dt_flags + ['-I', str((ROOT / source).parent)] +
                                selected + ['-o', str(target)], check=True)
                 command = next(command for label, command in cases if label == case)
                 result = subprocess.run([str(target), *command], env=environment, capture_output=True, timeout=10)
                 assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
                 print('Rejected mutation:', name, flush=True)
-            # The ACPI placement steps, each checked with the ACPI step test.
+            # The ACPI placement steps and sizes, each checked with the ACPI
+            # step test.
             source = 'kernel/arch/aarch64/common/device-pool.c'
             step_mutations = [
                 ('acpi-4gib-step-first',
@@ -242,16 +282,25 @@ def run(args):
                  '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }',
                  '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow4GiB }'),
                 ('acpi-last-step-highest',
-                 '    status = __FitLowestEntry(boot, pool);',
-                 '    status = SystemMemoryFitDeviceRegion(boot, ARM64_DEVICE_POOL_SIZE, UINT64_MAX,\n'
+                 '    status = __FitLowestEntry(boot, poolSize, pool);',
+                 '    status = SystemMemoryFitDeviceRegion(boot, poolSize, UINT64_MAX,\n'
                  '                                         ARM64_BLOCK_SIZE, &pool->Base, &pool->Length);'),
                 ('acpi-highest-entry-first', 'if (next == NULL || entry->PhysicalBase < next->PhysicalBase) {',
                  'if (next == NULL || entry->PhysicalBase > next->PhysicalBase) {'),
                 ('acpi-placement-not-recorded', '            g_poolPlacement = step->Placement;', '            ;'),
                 ('acpi-lowest-ram-not-recorded', '        g_poolPlacement = DevicePoolLowestRam;', '        ;'),
                 ('acpi-no-32-bit-warning', '    if (g_poolPlacement == DevicePoolLowestRam) {', '    if (false) {'),
+                ('acpi-pool-size-ignored', '    poolSize = Arm64PlatformDevicePoolSize();', '    poolSize = 0x3000000;'),
             ]
-            for name, old, after in step_mutations:
+            # The generic platform answers the Raspberry Pi's 48 MiB, and the
+            # loader's pool is passed over.
+            step_mutations = [(name, source, old, after) for name, old, after in step_mutations] + [
+                ('generic-pool-rpi-size', GENERIC_SIZE_SOURCE,
+                 '#define __GENERIC_DEVICE_POOL_SIZE 0x1000000U', '#define __GENERIC_DEVICE_POOL_SIZE 0x3000000U'),
+                ('acpi-loader-pool-ignored', 'kernel/memory/memory_region.c',
+                 '        if (entries[i].Type != VBootMemoryType_DevicePool) {', '        if (true) {'),
+            ]
+            for name, source, old, after in step_mutations:
                 content = (ROOT / source).read_text()
                 assert content.count(old) == 1, name
                 mutant = out / (name + '.c')

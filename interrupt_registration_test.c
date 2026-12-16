@@ -2184,6 +2184,7 @@ __TestInterruptHostCapability(void)
 
 #include "interrupt_completion_test.inc"
 #include "native_interrupt_test.inc"
+#include "interrupt_cascade_test.inc"
 #include "interrupt_event_test.inc"
 
 int main(void)
@@ -2232,6 +2233,7 @@ int main(void)
     __TestProcessExitWaits();
     __TestProcessExitFailures();
     __TestNativeInterrupts();
+    __TestCascadeControllers();
     __TestInterruptEvents();
 #ifdef INTERRUPT_WINDOWS_HOST_TEST
     __TestConcurrentGroups();

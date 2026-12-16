@@ -43,6 +43,64 @@
  * Fakes
  *****************************************************************************/
 
+// The connections of a device (connections.c, stage N3) are checked by
+// acpi_bus_test.py. The devices here have none.
+oserr_t
+AcpiConnectionsInitialize(struct AcpiBusDevice* device)
+{
+    device->RouteCount = 0;
+    device->Routes = NULL;
+    return OS_EOK;
+}
+
+oserr_t
+AcpiConnectionsQuery(struct AcpiBusDevice* device, void* buffer, size_t length)
+{
+    (void)device;
+    (void)buffer;
+    (void)length;
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+AcpiConnectionsController(struct AcpiBusDevice* device, uuid_t principal, enum OSIOCtlRequest request,
+                          void* buffer, size_t length)
+{
+    (void)device;
+    (void)principal;
+    (void)request;
+    (void)buffer;
+    (void)length;
+    return OS_ENOTSUPPORTED;
+}
+
+// The register windows of a driver's manifest (stage N4): the drivers here
+// declare none.
+oserr_t
+DmDeviceGetDriver(uuid_t deviceId, uint64_t principal, uuid_t* driverHandle)
+{
+    (void)deviceId;
+    (void)principal;
+    *driverHandle = 1;
+    return OS_EOK;
+}
+
+oserr_t
+DmDriverRegisterWindows(uuid_t driverHandle, struct DriverRegisterWindows* windows)
+{
+    (void)driverHandle;
+    memset(windows, 0, sizeof(*windows));
+    return OS_EOK;
+}
+
+oserr_t
+DmIoDestroy(DeviceIo_t* spaces, size_t count)
+{
+    (void)spaces;
+    (void)count;
+    return OS_EOK;
+}
+
 static OSFirmwareDmaQuery_t g_lastQuery;
 static OSFirmwareDmaRoute_t g_answer;
 static oserr_t              g_queryStatus;

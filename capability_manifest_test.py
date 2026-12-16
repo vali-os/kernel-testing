@@ -29,10 +29,17 @@ MASKS = {
     "graphics/v3d/module/v3d.yaml": 0x28,
     "platform/brcmstb-gpio/brcmstb-gpio.yaml": 0x08,
     "platform/rpi-firmware/rpi-firmware.yaml": 0x08,
+    # The TLMM driver maps the PDC, which it writes, and installs no interrupt.
+    "platform/qcom-tlmm/qcom-tlmm.yaml": 0x08,
+    "platform/rp1/rp1.yaml": 0x08,
     "serial/usb/ehci/ehci.yaml": 0x28,
     "serial/usb/ohci/ohci.yaml": 0x28,
     "serial/usb/uhci/uhci.yaml": 0x28,
     "serial/usb/xhci/xhci.yaml": 0x28,
+    "serial/i2c/qcom-geni/qcom-geni-i2c.yaml": 0x28,
+    # The I2C HID driver reaches its device through the I2C controller's
+    # driver and only installs the handler of its interrupt line.
+    "input/i2c-hid/i2c-hid.yaml": 0x20,
     "serial/usb/hub/usbhub.yaml": 0,
     "input/hid/hid.yaml": 0,
     "storage/msd/msd.yaml": 0,
@@ -105,7 +112,9 @@ def main():
             command = flags.copy()
             if source.startswith("services/processd/"):
                 command += ["-I", str(ROOT / "services/processd/include")]
-            if source.startswith("services/deviced/"):
+            # The test includes deviced's drivers.h, which includes its
+            # neighbours with angle brackets.
+            if source.startswith("services/deviced/") or source == "testing/capability_manifest_test.c":
                 command += ["-I", str(ROOT / "services/deviced/include")]
             command += ["-c", str(ROOT / source), "-o", str(obj)]
             subprocess.run(command, check=True)
@@ -184,6 +193,19 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Missing interrupt-host name escaped detection")
             print("Missing interrupt-host name mutation rejected")
+
+            # Without its entry in the name table, a manifest that names
+            # display-control gets nothing. No manifest names it yet, so the
+            # service cases check it.
+            entry = '    { "display-control",         CAPABILITY_DISPLAY_CONTROL },\n'
+            assert source.count(entry) == 1
+            mutant.write_text(source.replace(entry, ""))
+            subprocess.run(command, check=True)
+            subprocess.run(link, check=True)
+            result = subprocess.run([str(binary)])
+            if result.returncode == 0:
+                raise RuntimeError("Missing display-control name escaped detection")
+            print("Missing display-control name mutation rejected")
 
 
 if __name__ == "__main__":

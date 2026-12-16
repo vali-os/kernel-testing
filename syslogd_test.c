@@ -16,9 +16,12 @@
  *
  * syslogd host test
  * - Built twice by syslogd_test.py.
- * - Without SYSLOGD_TEST_READER it links text.c, fb.c, font.c and console.c,
- *   plus mstr_unicode.c from libds for UTF-8 decoding. It checks the text
- *   grid, the framebuffer drawing and the console on a framebuffer in memory.
+ * - Without SYSLOGD_TEST_READER it links text.c, fb.c, font.c, console.c and
+ *   main.c, plus mstr_unicode.c from libds for UTF-8 decoding. It checks the
+ *   text grid, the framebuffer drawing and the console on a framebuffer in
+ *   memory, and the answer to inhibit. The usched mutex is replaced by a
+ *   pthread mutex that can hold a draw, so a test can send an inhibit while
+ *   a draw runs.
  * - With SYSLOGD_TEST_READER it links reader.c, and replaces the console and
  *   OSKernelLogRead with stubs that record what the reader does.
  */
@@ -36,6 +39,24 @@
 #include "fb.h"
 #include "reader.h"
 #include "text.h"
+
+#ifndef SYSLOGD_TEST_READER
+#include <ddk/service.h>
+#include <os/usched/job.h>
+#include <os/usched/mutex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <time.h>
+#include "serial.h"
+#include <internal/_utils.h>
+#include <ctt_serial_service_client.h>
+#include <sys_device_service_client.h>
+#include <sys_log_service_server.h>
+
+// Defined by main.c. The service runtime declares it the same way.
+extern void ServiceInitialize(struct ServiceStartupOptions*);
+#endif
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -557,6 +578,218 @@ __TestConsoleSetupFailures(void)
     CHECK(g_errorCount == 2);
 }
 
+// How long a test waits for another thread to reach a point, in seconds.
+#define WAIT_SECONDS 10
+
+/**
+ * The stand-in for the usched mutex of the console. One pthread mutex serves
+ * the one usched mutex that ConsoleStartup initializes. A lock or unlock of
+ * any other mutex, or before ConsoleStartup, stops the test.
+ *
+ * Draw hold: while HoldDraw is set, the thread in DrawThread stops right
+ * after it took the lock, until the test sets DrawGateOpen. Its unlock
+ * records 'D' in Order and checks that row DrawnRow shows DrawnText by
+ * then. The inhibit answer records 'A'.
+ */
+static struct {
+    pthread_mutex_t    Mutex;
+    pthread_mutex_t    StateMutex;
+    pthread_cond_t     Gate;
+    struct usched_mtx* Object;
+    atomic_int         Waiters;
+    atomic_int         HoldDraw;
+    atomic_int         DrawHolding;
+    int                DrawGateOpen;
+    pthread_t          DrawThread;
+    atomic_int         InhibitDone;
+    char               Order[8];
+    int                OrderLength;
+    void*              DrawnPixels;
+    uint32_t           DrawnRow;
+    const char*        DrawnText;
+    int                DrawnAtUnlock;
+    int                Answers;
+} g_lock = {
+    .Mutex      = PTHREAD_MUTEX_INITIALIZER,
+    .StateMutex = PTHREAD_MUTEX_INITIALIZER,
+    .Gate       = PTHREAD_COND_INITIALIZER
+};
+
+static void
+__RecordOrder(
+    _In_ char event)
+{
+    pthread_mutex_lock(&g_lock.StateMutex);
+    CHECK(g_lock.OrderLength < (int)sizeof(g_lock.Order) - 1);
+    g_lock.Order[g_lock.OrderLength++] = event;
+    g_lock.Order[g_lock.OrderLength]   = '\0';
+    pthread_mutex_unlock(&g_lock.StateMutex);
+}
+
+static bool
+__IsDrawThread(void)
+{
+    return atomic_load(&g_lock.HoldDraw) && pthread_equal(pthread_self(), g_lock.DrawThread);
+}
+
+void
+usched_mtx_init(
+    _In_ struct usched_mtx* mutex,
+    _In_ int                type)
+{
+    CHECK(type == USCHED_MUTEX_PLAIN);
+    g_lock.Object = mutex;
+}
+
+void
+usched_mtx_lock(
+    _In_ struct usched_mtx* mutex)
+{
+    CHECK(mutex != NULL && mutex == g_lock.Object);
+    atomic_fetch_add(&g_lock.Waiters, 1);
+    pthread_mutex_lock(&g_lock.Mutex);
+    atomic_fetch_sub(&g_lock.Waiters, 1);
+    if (!__IsDrawThread()) {
+        return;
+    }
+
+    atomic_store(&g_lock.DrawHolding, 1);
+    pthread_mutex_lock(&g_lock.StateMutex);
+    while (!g_lock.DrawGateOpen) {
+        pthread_cond_wait(&g_lock.Gate, &g_lock.StateMutex);
+    }
+    pthread_mutex_unlock(&g_lock.StateMutex);
+}
+
+void
+usched_mtx_unlock(
+    _In_ struct usched_mtx* mutex)
+{
+    CHECK(mutex != NULL && mutex == g_lock.Object);
+    if (__IsDrawThread()) {
+        g_lock.DrawnAtUnlock = __RowShows(
+            g_lock.DrawnPixels, &g_video, g_lock.DrawnRow, g_lock.DrawnText, 0x2ECC71
+        );
+        __RecordOrder('D');
+    }
+    pthread_mutex_unlock(&g_lock.Mutex);
+}
+
+/**
+ * @brief Waits until condition is true, or stops the test after
+ * WAIT_SECONDS.
+ */
+#define WAIT_UNTIL(condition) do { \
+    time_t __start = time(NULL); \
+    while (!(condition)) { \
+        CHECK(time(NULL) - __start < WAIT_SECONDS); \
+        sched_yield(); \
+    } \
+} while (0)
+
+static void*
+__DrawThread(
+    _In_ void* argument)
+{
+    (void)argument;
+    g_lock.DrawThread = pthread_self();
+    ConsoleDraw();
+    return NULL;
+}
+
+static void*
+__InhibitThread(
+    _In_ void* argument)
+{
+    sys_log_inhibit_invocation(argument);
+    atomic_store(&g_lock.InhibitDone, 1);
+    return NULL;
+}
+
+int
+sys_log_inhibit_response(
+    _In_ struct gracht_message* message,
+    _In_ oserr_t                result)
+{
+    (void)message;
+    CHECK(result == OS_EOK);
+    g_lock.Answers++;
+    __RecordOrder('A');
+    return 0;
+}
+
+/**
+ * @brief An inhibit that arrives while a draw runs is answered only after
+ * the draw has ended, and no draw starts after the answer until uninhibit.
+ * The answer goes through sys_log_inhibit_invocation of main.c, so the order
+ * of the inhibit and the answer there is checked too.
+ */
+static void
+__TestInhibitDuringDraw(
+    _In_ void*  pixels,
+    _In_ void*  snapshot,
+    _In_ size_t size)
+{
+    OSKernelLogRecord_t   record = { .Level = OSSYSLOGLEVEL_DEBUG, .CoreID = 1, .ThreadID = 7 };
+    struct gracht_message message = { 0 };
+    pthread_t             drawThread;
+    pthread_t             inhibitThread;
+
+    // The three lines of __TestConsole are on rows 0 to 2, so this line goes
+    // to row 3. The inhibit and uninhibit make the next draw draw every row.
+    __FillPixels(pixels, &g_video, 0x55);
+    ConsoleInhibit();
+    ConsoleUninhibit();
+    ConsoleShowRecord(&record, "drawn during the inhibit");
+
+    g_lock.DrawnPixels   = pixels;
+    g_lock.DrawnRow      = 3;
+    g_lock.DrawnText     = "000000000 [debug-1-7] drawn during the inhibit";
+    g_lock.OrderLength   = 0;
+    g_lock.Order[0]      = '\0';
+    g_lock.DrawGateOpen  = 0;
+    g_lock.Answers       = 0;
+    atomic_store(&g_lock.DrawHolding, 0);
+    atomic_store(&g_lock.InhibitDone, 0);
+    atomic_store(&g_lock.HoldDraw, 1);
+
+    // The draw takes the lock and stops. The inhibit must wait for it.
+    CHECK(pthread_create(&drawThread, NULL, __DrawThread, NULL) == 0);
+    WAIT_UNTIL(atomic_load(&g_lock.DrawHolding));
+    CHECK(pthread_create(&inhibitThread, NULL, __InhibitThread, &message) == 0);
+    WAIT_UNTIL(atomic_load(&g_lock.Waiters) == 1 || atomic_load(&g_lock.InhibitDone));
+    CHECK(!atomic_load(&g_lock.InhibitDone));
+    CHECK(g_lock.OrderLength == 0);
+
+    pthread_mutex_lock(&g_lock.StateMutex);
+    g_lock.DrawGateOpen = 1;
+    pthread_cond_broadcast(&g_lock.Gate);
+    pthread_mutex_unlock(&g_lock.StateMutex);
+    CHECK(pthread_join(drawThread, NULL) == 0);
+    CHECK(pthread_join(inhibitThread, NULL) == 0);
+    atomic_store(&g_lock.HoldDraw, 0);
+
+    // The draw ended, with its line on the screen, before the answer.
+    CHECK(g_lock.DrawnAtUnlock);
+    CHECK(strcmp(&g_lock.Order[0], "DA") == 0);
+    CHECK(g_lock.Answers == 1);
+
+    // No draw after the answer, also with new messages.
+    ConsoleShowRecord(&record, "after the answer");
+    memcpy(snapshot, pixels, size);
+    ConsoleDraw();
+    CHECK(memcmp(snapshot, pixels, size) == 0);
+
+    // Uninhibit clears the screen and draws again, as before. The newline
+    // of the fifth line scrolled the grid, so the last line is on row 3.
+    __FillPixels(pixels, &g_video, 0x55);
+    ConsoleUninhibit();
+    ConsoleDraw();
+    CHECK(*__Pixel(pixels, &g_video, 0, 0) == BGRX_BLACK);
+    CHECK(__RowShows(pixels, &g_video, 2, "000000000 [debug-1-7] drawn during the inhibit", 0x2ECC71));
+    CHECK(__RowShows(pixels, &g_video, 3, "000000000 [debug-1-7] after the answer", 0x2ECC71));
+}
+
 static void
 __TestConsole(void)
 {
@@ -575,8 +808,17 @@ __TestConsole(void)
     __FillPixels(pixels, video, 0xAA);
     g_mapping  = pixels;
     g_mapCount = 0;
+
+    // An inhibit that comes before the console is set up is kept: the
+    // screen stays as it is until the uninhibit, which clears it.
+    ConsoleInhibit();
     CHECK(ConsoleInitialize() == OS_EOK);
     CHECK(g_mapCount == 1);
+    CHECK(*__Pixel(pixels, video, 0, 0) == 0xAAAAAAAAU);
+    ConsoleDraw();
+    CHECK(*__Pixel(pixels, video, 0, 0) == 0xAAAAAAAAU);
+    ConsoleUninhibit();
+    ConsoleDraw();
     CHECK(*__Pixel(pixels, video, 0, 0) == BGRX_BLACK);
 
     // Lines use the kernel format and level color. Trace is not shown.
@@ -618,8 +860,150 @@ __TestConsole(void)
     ConsoleDraw();
     CHECK(memcmp(snapshot, pixels, size) == 0);
 
+    __TestInhibitDuringDraw(pixels, snapshot, size);
+
     free(snapshot);
     free(pixels);
+}
+
+// What ServiceInitialize of main.c calls besides the console. Nothing is
+// started: only the order of the steps is checked. The protocol table is
+// never used by the fakes, so it stays empty.
+static int g_protocolsRegistered;
+
+gracht_protocol_t sys_log_server_protocol;
+
+int
+gracht_server_register_protocol(
+    _In_ gracht_server_t*   server,
+    _In_ gracht_protocol_t* protocol)
+{
+    (void)server;
+    (void)protocol;
+
+    // The console's lock must be ready before an inhibit can arrive.
+    CHECK(g_lock.Object != NULL);
+    g_protocolsRegistered++;
+    return 0;
+}
+
+gracht_client_t*
+GetGrachtClient(void)
+{
+    return NULL;
+}
+
+int
+sys_device_client_register(
+    _In_ gracht_client_t*                      client,
+    _In_ const struct sys_device_client_events* events)
+{
+    (void)client;
+    (void)events;
+    return 0;
+}
+
+int
+ctt_serial_client_register(
+    _In_ gracht_client_t*                      client,
+    _In_ const struct ctt_serial_client_events* events)
+{
+    (void)client;
+    (void)events;
+    return 0;
+}
+
+oserr_t
+SerialOutputInitialize(void)
+{
+    return OS_EOK;
+}
+
+void
+SerialOutputJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    (void)argument;
+    (void)cancellationToken;
+}
+
+void
+SerialOutputPortFound(
+    _In_ uuid_t  deviceId,
+    _In_ uuid_t  driverId,
+    _In_ uint8_t protocolId)
+{
+    (void)deviceId;
+    (void)driverId;
+    (void)protocolId;
+}
+
+void
+SerialOutputPortRemoved(
+    _In_ uuid_t deviceId)
+{
+    (void)deviceId;
+}
+
+void
+SerialOutputTransmitReady(
+    _In_ uuid_t deviceId)
+{
+    (void)deviceId;
+}
+
+oserr_t
+LogReaderCreate(
+    _In_ LogReader_t* reader)
+{
+    (void)reader;
+    return OS_EOK;
+}
+
+void
+LogReaderDestroy(
+    _In_ LogReader_t* reader)
+{
+    (void)reader;
+}
+
+void
+LogReaderJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    (void)argument;
+    (void)cancellationToken;
+}
+
+uuid_t
+usched_job_queue(
+    _In_ usched_task_fn entry,
+    _In_ void*          argument)
+{
+    (void)entry;
+    (void)argument;
+    return 1;
+}
+
+/**
+ * ServiceInitialize prepares the console's lock before it registers the
+ * syslog protocol. The boot video query fails here, so no console is set up
+ * and the console of the tests above stays as it is.
+ */
+static void
+__TestServiceStartup(void)
+{
+    struct ServiceStartupOptions options = { 0 };
+
+    g_lock.Object         = NULL;
+    g_protocolsRegistered = 0;
+    g_videoStatus         = OS_ENOTSUPPORTED;
+    ServiceInitialize(&options);
+    g_videoStatus = OS_EOK;
+    CHECK(g_protocolsRegistered == 1);
+    CHECK(g_lock.Object != NULL);
 }
 
 int
@@ -632,8 +1016,10 @@ main(void)
     __TestFramebufferColor();
     __TestFramebufferDraw();
     __TestFramebufferDraw16();
+    ConsoleStartup();
     __TestConsoleSetupFailures();
     __TestConsole();
+    __TestServiceStartup();
     printf("syslogd console tests passed\n");
     return 0;
 }

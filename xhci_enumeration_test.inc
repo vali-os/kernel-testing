@@ -35,6 +35,23 @@ __TestStartupPorts(void)
     CHECK(g_portEvents[0] == 1 && g_portEvents[1] == 2 && g_portEvents[2] == 1);
     XhciPortScan(&controller, false);
     CHECK(g_portEvents[1] == 2 && g_portEvents[2] == 1);
+
+    // A link change arrives while port 2 is still in reset (PR reads 1). The
+    // scan clears the change, but must not write PR back as 1: on a real
+    // controller that starts the reset again.
+    memset(g_portResetWrites, 0, sizeof(g_portResetWrites));
+    ports[2].StatusControl = XHCI_PORT_STATUS_POWER | XHCI_PORT_STATUS_CONNECTED |
+        XHCI_PORT_STATUS_RESET | XHCI_PORT_STATUS_LINK_CHANGE;
+    XhciPortScan(&controller, false);
+    CHECK(g_portResetWrites[2] == 0);
+    CHECK((ports[2].StatusControl & XHCI_PORT_STATUS_LINK_CHANGE) == 0);
+
+    // HCIPortReset starts exactly one reset and clears the changes it caused.
+    ports[2].StatusControl = XHCI_PORT_STATUS_POWER | XHCI_PORT_STATUS_CONNECTED;
+    CHECK(HCIPortReset(&controller.Base, 2) == OS_EOK);
+    CHECK(g_portResetWrites[2] == 1);
+    CHECK((ports[2].StatusControl & XHCI_PORT_STATUS_CHANGE_BITS) == 0);
+    CHECK(ports[2].StatusControl & XHCI_PORT_STATUS_ENABLED);
     g_ports = NULL;
     g_portCount = 0;
 }

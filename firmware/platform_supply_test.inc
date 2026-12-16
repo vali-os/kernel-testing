@@ -2,7 +2,8 @@
  * Supplies and clocks for drivers: the regulator owners for regulator-fixed
  * and regulator-gpio against the fake GPIO controller of
  * platform_controller_test.inc, the supply rules of DevicePrepare and
- * DeviceStop, the opt-out, the clock rate request, the SD host's firmware
+ * DeviceStop, the opt-out, the clock rate and minimum rate requests, the SD
+ * host's firmware
  * node as the SDHCI driver decodes it, the libddk wrappers, quiet decoding
  * and the hold-back log levels.
  */
@@ -44,6 +45,24 @@ __AnswerBadNode(enum OSIOCtlRequest request, void* buffer, size_t length)
     ((struct DeviceFirmwareNodeRequest*)buffer)->Data[0] ^= 0xff;
 }
 
+// Lowers the rate in a minimum rate answer by 1 Hz, below the asked rate.
+static void
+__AnswerSlower(enum OSIOCtlRequest request, void* buffer, size_t length)
+{
+    CHECK(request == OSIOCTLREQUEST_CLOCK_MIN_RATE && length == sizeof(struct DeviceClockRequest));
+    ((struct DeviceClockRequest*)buffer)->Rate -= 1;
+}
+
+// Records the minimum rate request as it reached deviced.
+static struct DeviceClockRequest g_minRateWire;
+
+static void
+__AnswerRecordMinRate(enum OSIOCtlRequest request, void* buffer, size_t length)
+{
+    CHECK(request == OSIOCTLREQUEST_CLOCK_MIN_RATE && length == sizeof(struct DeviceClockRequest));
+    memcpy(&g_minRateWire, buffer, sizeof(g_minRateWire));
+}
+
 static void
 __AnswerZero(enum OSIOCtlRequest request, void* buffer, size_t length)
 {
@@ -78,6 +97,8 @@ __SupplyValidation(struct PlatformEntry* powered)
     CHECK(DeviceSupplyGetVoltage(powered->DeviceId, "vdd", NULL) == OS_EINVALPARAMS);
     CHECK(DeviceSupplySetVoltage(powered->DeviceId, "vdd", 0) == OS_EINVALPARAMS);
     CHECK(DeviceClockGetRate(powered->DeviceId, 0, NULL) == OS_EINVALPARAMS);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 1000, NULL) == OS_EINVALPARAMS);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 0, &hz) == OS_EINVALPARAMS);
     CHECK(g_ioctls == ioctls);
 
     // Names must be terminated, with zero bytes after the terminator.
@@ -111,11 +132,24 @@ __SupplyValidation(struct PlatformEntry* powered)
     clock.Rate = 5;
     CHECK(DmHandleIoctl(1, powered->DeviceId, OSIOCTLREQUEST_CLOCK_RATE, &clock, sizeof(clock)) == OS_EINVALPARAMS);
 
+    // A minimum rate request needs Reserved zero, a rate, and the exact size.
+    clock = (struct DeviceClockRequest) { .Index = 0, .Reserved = 1, .Rate = 5 };
+    CHECK(DmHandleIoctl(1, powered->DeviceId, OSIOCTLREQUEST_CLOCK_MIN_RATE, &clock, sizeof(clock)) ==
+          OS_EINVALPARAMS);
+    clock.Reserved = 0;
+    clock.Rate = 0;
+    CHECK(DmHandleIoctl(1, powered->DeviceId, OSIOCTLREQUEST_CLOCK_MIN_RATE, &clock, sizeof(clock)) ==
+          OS_EINVALPARAMS);
+    clock.Rate = 5;
+    CHECK(DmHandleIoctl(1, powered->DeviceId, OSIOCTLREQUEST_CLOCK_MIN_RATE, &clock, 8) == OS_EINVALPARAMS);
+
     // Only the assigned driver may call, before or after preparation.
     g_ioctlPrincipal = 2;
     CHECK(DeviceSupplyManage(powered->DeviceId, "vdd") == OS_EPERMISSIONS);
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EPERMISSIONS);
     CHECK(DeviceClockGetRate(powered->DeviceId, 0, &hz) == OS_EPERMISSIONS);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 1000, &hz) == OS_EPERMISSIONS);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 1, 1000, &hz) == OS_EPERMISSIONS);
     g_ioctlPrincipal = 1;
 
     // Everything except the opt-out needs a prepared device. A supply the
@@ -124,6 +158,8 @@ __SupplyValidation(struct PlatformEntry* powered)
     CHECK(DeviceSupplyGetVoltage(powered->DeviceId, "vdd", &microvolts) == OS_EBUSY);
     CHECK(DeviceSupplySetVoltage(powered->DeviceId, "vdd", 3300000) == OS_EBUSY);
     CHECK(DeviceClockGetRate(powered->DeviceId, 0, &hz) == OS_EBUSY);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 1000, &hz) == OS_EBUSY);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 1, 1000, &hz) == OS_EBUSY);
     CHECK(DeviceSupplyManage(powered->DeviceId, "vin") == OS_ENOENT);
     CHECK(DeviceSupplyManage(powered->DeviceId, "vdd-supply") == OS_ENOENT);
     CHECK(DeviceSupplyManage(powered->DeviceId, "vd") == OS_ENOENT);
@@ -306,6 +342,31 @@ __SupplyPrepare(struct PlatformBus* bus, struct PlatformEntry* powered, struct P
     g_ioctlAnswer = __AnswerZero;
     CHECK(DeviceClockGetRate(powered->DeviceId, 0, &hz) == OS_EPROTOCOL);
     g_ioctlAnswer = NULL;
+
+    // The minimum rate of clock 0 goes to the clock controller driver. The
+    // wire carries the index and the asked rate, and comes back with the
+    // rate the driver answered. A clock that is fast enough keeps its rate.
+    requests = g_fakeController.MinRateRequests;
+    g_ioctlAnswer = __AnswerRecordMinRate;
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 27000000, &hz) == OS_EOK && hz == 54000000);
+    CHECK(g_minRateWire.Index == 0 && g_minRateWire.Reserved == 0 && g_minRateWire.Rate == 54000000);
+    CHECK(g_fakeController.LastClock == 9 && g_fakeController.LastMinimum == 27000000);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 108000000, &hz) == OS_EOK && hz == 108000000);
+    CHECK(g_fakeController.LastMinimum == 108000000 && g_fakeController.MinRateRequests == requests + 2);
+    g_ioctlAnswer = NULL;
+
+    // Clock 1 is fixed and cannot change. Position 2 does not exist. Neither
+    // sends a request.
+    hz = 1;
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 1, 1000, &hz) == OS_ENOTSUPPORTED && hz == 1);
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 2, 1000, &hz) == OS_ENOENT && hz == 1);
+    CHECK(g_fakeController.MinRateRequests == requests + 2);
+
+    // An answer below the asked rate is broken.
+    g_ioctlAnswer = __AnswerSlower;
+    CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 108000000, &hz) == OS_EPROTOCOL && hz == 1);
+    g_ioctlAnswer = NULL;
+    g_fakeController.Rate = 54000000;
 }
 
 static void
@@ -614,6 +675,7 @@ __SupplyPi4(struct PlatformBus* bus)
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 0) == OS_EDEVFAULT);
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_EDEVFAULT);
     CHECK(DeviceClockGetRate(emmc->DeviceId, 0, &hz) == OS_EDEVFAULT);
+    CHECK(DeviceClockSetMinRate(emmc->DeviceId, 0, 200000000, &hz) == OS_EDEVFAULT);
     CHECK(g_fakeController.GpioRequests == requests + 4);
 
     // The always-on I/O regulator sends no request and still says it cannot
@@ -621,6 +683,7 @@ __SupplyPi4(struct PlatformBus* bus)
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vqmmc", 0) == OS_ENOTSUPPORTED);
     CHECK(g_fakeController.GpioRequests == requests + 4);
     g_fakeController.Result = OS_ETIMEOUT;
+    CHECK(DeviceClockSetMinRate(emmc->DeviceId, 0, 200000000, &hz) == OS_ETIMEOUT);
     CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_ETIMEOUT);
     CHECK(DeviceSupplySetVoltage(emmc->DeviceId, "vqmmc", 3300000) == OS_ETIMEOUT);
     g_fakeController.Result = OS_EOK;

@@ -250,8 +250,11 @@ __TestDeviceSegmentBuilder(void)
     transfer.Dma.Segments = &segments[2];
     transfer.Dma.SegmentCount = 1;
     memset(elements, 0, sizeof(elements));
-    CHECK(__BuildTransferElements(&transfer, 12, elements, &count) == OS_EOK && count == 3);
-    CHECK(elements[2].Type == TRANSFERELEMENT_TYPE_OUT && elements[2].Length == 0);
+    // The data ends with a full packet (8 bytes), and still no zero-length
+    // packet follows: a bulk-only mass storage device would read it as its
+    // next command block.
+    CHECK(__BuildTransferElements(&transfer, 12, elements, &count) == OS_EOK && count == 2);
+    CHECK(elements[1].Type == TRANSFERELEMENT_TYPE_OUT && elements[1].Length == 8);
 
     transfer.Type = USBTRANSFER_TYPE_ISOC;
     transfer.Direction = USBTRANSFER_DIRECTION_IN;

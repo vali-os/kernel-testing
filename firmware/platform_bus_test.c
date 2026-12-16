@@ -74,6 +74,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 // here makes: the bundled trees keep the V3D disabled. testing/pm_owner_test.py
 // tests the owner itself.
 #include "../../services/deviced/bus/platform/owners/pm.c"
+// The dvp owner, the same way: registered at bus creation, mapped on the
+// first acquire of an HDMI reset or clock, which no case here makes.
+// testing/dvp_owner_test.py tests the owner itself.
+#include "../../services/deviced/bus/platform/owners/dvp.c"
 #ifndef PLAN_SOURCE
 #define PLAN_SOURCE "../../services/deviced/dependency/consumer/plan.c"
 #endif
@@ -87,6 +91,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #endif
 #include PLATFORM_PREPARE_SOURCE
 #include "../../services/deviced/bus/platform/requests/ethernet.c"
+#ifndef PLATFORM_DISPLAY_SOURCE
+#define PLATFORM_DISPLAY_SOURCE "../../services/deviced/bus/platform/requests/display.c"
+#endif
+#include PLATFORM_DISPLAY_SOURCE
 #include "../../services/deviced/bus/platform/requests/dma.c"
 #ifndef INTERRUPT_LEASES_SOURCE
 #define INTERRUPT_LEASES_SOURCE "../../services/deviced/core/interrupt-leases.c"
@@ -127,7 +135,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define SUPPLY_SOURCE "../../services/deviced/dependency/consumer/supply.c"
 #endif
 #include SUPPLY_SOURCE
-#include "../../services/deviced/dependency/consumer/clock.c"
+#ifndef CONSUMER_CLOCK_SOURCE
+#define CONSUMER_CLOCK_SOURCE "../../services/deviced/dependency/consumer/clock.c"
+#endif
+#include CONSUMER_CLOCK_SOURCE
 #ifndef CONSUMER_WAITING_SOURCE
 #define CONSUMER_WAITING_SOURCE "../../services/deviced/dependency/consumer/waiting.c"
 #endif
@@ -162,6 +173,10 @@ int __TestJobSleep(const struct timespec* until);
 #define CONTROLLER_CALLS_SOURCE "../../services/deviced/dependency/controller/calls.c"
 #endif
 #include CONTROLLER_CALLS_SOURCE
+#ifndef CONTROLLER_FIRMWARE_SOURCE
+#define CONTROLLER_FIRMWARE_SOURCE "../../services/deviced/dependency/controller/firmware.c"
+#endif
+#include CONTROLLER_FIRMWARE_SOURCE
 #ifndef REGULATOR_SOURCE
 #define REGULATOR_SOURCE "../../services/deviced/bus/platform/owners/regulator.c"
 #endif
@@ -170,11 +185,18 @@ int __TestJobSleep(const struct timespec* until);
 #undef usched_job_sleep
 #include "../../librt/libddk/devices/controller.c"
 #include "../../librt/libddk/devices/supply.c"
-#include "../../librt/libddk/devices/clock.c"
+#ifndef DDK_CLOCK_SOURCE
+#define DDK_CLOCK_SOURCE "../../librt/libddk/devices/clock.c"
+#endif
+#include DDK_CLOCK_SOURCE
 #ifndef DDK_RESOURCES_SOURCE
 #define DDK_RESOURCES_SOURCE "../../librt/libddk/devices/resources.c"
 #endif
 #include DDK_RESOURCES_SOURCE
+#ifndef DDK_DISPLAY_SOURCE
+#define DDK_DISPLAY_SOURCE "../../librt/libddk/devices/display.c"
+#endif
+#include DDK_DISPLAY_SOURCE
 #ifndef DDK_FIRMWARE_NODE_SOURCE
 #define DDK_FIRMWARE_NODE_SOURCE "../../librt/libddk/devices/firmware-node.c"
 #endif
@@ -197,6 +219,7 @@ static void __TestLock(struct PlatformBus* bus);
 static void __TestUnlock(struct PlatformBus* bus);
 static int __DependencyLockHeld(void);
 #include "platform_controller_test.inc"
+#include "platform_display_test.inc"
 #include "platform_supply_test.inc"
 #include "firmware_node_test.inc"
 #include "platform_runtime_test.inc"
@@ -837,6 +860,13 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     if (entry != NULL) {
         __V3DDmaBcm2712(entry);
     }
+    // The firmware display stop request, for the scaler of each SoC.
+    if (__FindCompatible(bus, "brcm,bcm2711-hvs") != NULL) {
+        __DisplayStopBoard(bus, "brcm,bcm2711-hvs");
+    }
+    if (__FindCompatible(bus, "brcm,bcm2712-hvs") != NULL) {
+        __DisplayStopBoard(bus, "brcm,bcm2712-hvs");
+    }
     if (synthetic) {
         entry = __FindCompatible(bus, "test,device");
         CHECK(entry != NULL && g_matches == 1);
@@ -869,10 +899,15 @@ __Exercise(struct PlatformBus* bus, int synthetic)
             __FindCompatible(bus, "test,l2-device"),
             __FindCompatible(bus, "test,mixed-irq")
         );
+        __NativeCascadeInterrupts(
+            __FindCompatible(bus, "test,l2-device"),
+            __FindCompatible(bus, "test,mixed-irq")
+        );
         __NativeDependencies(bus, __FindCompatible(bus, "test,dependent"),
             __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
         __ResetRequests(bus);
         __ControllerSynthetic(bus);
+        __DisplayStopSynthetic(bus);
         __SupplySynthetic(bus);
         __FirmwareNodeSynthetic(bus);
         registered = DmDeviceFindLocked(entry->DeviceId);

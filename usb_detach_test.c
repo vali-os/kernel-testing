@@ -15,6 +15,10 @@ static unsigned int g_results;
 static int g_disable;
 static int g_transportFailure;
 static int g_abandons;
+static uint8_t g_detachAddress;
+static int g_errno;
+
+int* __errno(void) { return &g_errno; }
 
 int gracht_client_abandon(gracht_client_t* client, struct gracht_message_context* context)
 {
@@ -82,22 +86,39 @@ ctt_usbhost_device_detach(
     CHECK(message->address.Type == IPC_ADDRESS_HANDLE);
     CHECK(message->address.Data.GlobalHandleID == 73);
     CHECK(controllerDeviceId == 10);
-    CHECK(hubAddress == 2 && portAddress == 3 && deviceAddress == 7);
+    CHECK(hubAddress == 2 && portAddress == 3 && deviceAddress == g_detachAddress);
     g_calls++;
     return 0;
 }
 
+// The hub and detach requests wait with a time limit. Only the waits of
+// transfer requests, which this test does not make, have no limit.
 int
 gracht_client_await(
     _In_ gracht_client_t*               client,
     _In_ struct gracht_message_context* context,
     _In_ unsigned int                  flags)
 {
+    (void)client; (void)context; (void)flags;
+    abort();
+}
+
+int
+gracht_client_await_timeout(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context,
+    _In_ unsigned int                  flags,
+    _In_ uint32_t                      timeoutMs)
+{
     (void)context;
     CHECK(client == GetGrachtClient());
-    CHECK(flags == GRACHT_AWAIT_ASYNC && g_calls == 1);
+    CHECK(flags == GRACHT_AWAIT_ASYNC && g_calls == 1 && timeoutMs != 0);
     g_waits++;
-    return g_transportFailure == 2 ? -1 : 0;
+    if (g_transportFailure == 2) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
 }
 
 int
@@ -124,10 +145,15 @@ main(void)
     device.controller_driver_id = 73;
     device.hub_address = 2;
     device.port_address = 3;
-    UsbDetachDevice(10, &device);
-    CHECK(g_calls == 0 && g_waits == 0 && g_results == 0);
 
+    // A device that never got an address is detached too, so an xHCI
+    // controller frees the slot it set up for the first request.
+    UsbDetachDevice(10, &device);
+    CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);
+
+    g_calls = g_waits = g_results = 0;
     device.device_address = 7;
+    g_detachAddress = 7;
     UsbDetachDevice(10, &device);
     CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);
     for (stage = 1; stage <= 3; stage++) {
@@ -148,6 +174,6 @@ main(void)
     g_disable = 1;
     CHECK(UsbHubDisablePort(91, 24, 3) == OS_ETIMEOUT);
     CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);
-    puts("USB detach: driver IPC destination, controller identity and unaddressed skip passed");
+    puts("USB detach: driver IPC destination, controller identity, unaddressed detach and timed waits passed");
     return 0;
 }

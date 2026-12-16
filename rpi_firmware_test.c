@@ -52,6 +52,7 @@
 
 #include <ctt_clock_service_server.h>
 #include <ctt_driver_service_server.h>
+#include <ctt_firmware_service_server.h>
 #include <ctt_gpio_service_server.h>
 #include <ddk/devices/controller.h>
 #include <ddk/dma.h>
@@ -136,6 +137,15 @@ enum FirmwareMode {
     // Set clock state answers with the clock still on, as Linux says the
     // firmware does when a clock is switched off.
     FwClockStaysOn,
+    // Set clock rate sets and answers 2 Hz more than asked, as a firmware
+    // that rounds up to a rate its divider can make.
+    FwRateRoundsUp,
+    // Set clock rate sets and answers 1 Hz less than asked, as a firmware
+    // that cannot reach the rate.
+    FwRateTooLow,
+    // Set clock rate answers for another clock. The other tags are answered
+    // normally.
+    FwSetRateMismatch,
     // The answer the real firmware of a Pi 4 gave for set GPIO config:
     // buffer code success, tag code g_boardTagCode (0 on the board). Only
     // the tag g_boardTag gets it, the others are answered normally.
@@ -218,6 +228,11 @@ static bool              g_boardWrites;
 static struct Line       g_lines[RPI_GPIO_LINE_COUNT];
 static uint32_t          g_clockOn[32];
 static uint32_t          g_clockRate[32];
+// Answers are held back from the first message with this tag on. 0 holds
+// nothing.
+static uint32_t          g_holdFromTag;
+// Display stop tags the firmware has carried out.
+static uint32_t          g_displayStops;
 
 // Scheduler model.
 static usched_task_fn    g_jobEntry;
@@ -466,10 +481,23 @@ __AnswerClock(
         case RPI_TAG_GET_CLOCK_RATE:
             words[6] = known ? g_clockRate[clock] : 0;
             break;
+        case RPI_TAG_SET_CLOCK_RATE:
+            assert(words[6] != 0);
+            if (!known) {
+                words[6] = 0;
+                break;
+            }
+            if (g_mode == FwRateRoundsUp) {
+                words[6] += 2;
+            } else if (g_mode == FwRateTooLow) {
+                words[6] -= 1;
+            }
+            g_clockRate[clock] = words[6];
+            break;
         default:
             assert(0);
     }
-    if (g_mode == FwClockMismatch) {
+    if (g_mode == FwClockMismatch || (g_mode == FwSetRateMismatch && tag == RPI_TAG_SET_CLOCK_RATE)) {
         words[5] = clock + 1;
     }
     words[4] = 0x80000000U | 8U;
@@ -525,7 +553,15 @@ __Process(
         case RPI_TAG_GET_CLOCK_STATE:
         case RPI_TAG_SET_CLOCK_STATE:
         case RPI_TAG_GET_CLOCK_RATE:
+        case RPI_TAG_SET_CLOCK_RATE:
             __AnswerClock(words, tag);
+            break;
+        case RPI_TAG_NOTIFY_DISPLAY_DONE:
+            // Linux sends the tag with an empty value buffer. The firmware
+            // answers it with no values.
+            assert(words[3] == 0);
+            g_displayStops++;
+            words[4] = 0x80000000U;
             break;
         default:
             assert(0);
@@ -572,11 +608,16 @@ __ReleaseHeld(void)
     pthread_mutex_unlock(&g_modelLock);
 }
 
+static bool __CallLockHeld(void);
+
 static void
 __Send(
     _In_ uint32_t word)
 {
     struct SentMessage* sent;
+
+    // Every message goes out under the firmware's CallLock.
+    assert(__CallLockHeld());
 
     // A message word: property channel, 16-byte aligned address inside the
     // page, at the start of a slot.
@@ -593,6 +634,9 @@ __Send(
         sent->Words[i] = __SlotWords(word)[i];
     }
     __Record(EvSend, sent->Words[2]);
+    if (g_holdFromTag != 0 && sent->Words[2] == g_holdFromTag) {
+        g_holdAnswers = true;
+    }
 
     if (g_strayWord != 0) {
         __PushMail0(g_strayWord);
@@ -1034,6 +1078,7 @@ static gracht_server_t* const g_server = (gracht_server_t*)0x1234;
 gracht_protocol_t ctt_driver_server_protocol = { .id = 1 };
 gracht_protocol_t ctt_gpio_server_protocol = { .id = 62 };
 gracht_protocol_t ctt_clock_server_protocol = { .id = 63 };
+gracht_protocol_t ctt_firmware_server_protocol = { .id = 64 };
 
 gracht_server_t*
 __crt_get_module_server(void)
@@ -1080,6 +1125,15 @@ int ctt_gpio_get_value_response(struct gracht_message* m, oserr_t r, uint32_t v)
 int ctt_clock_get_enabled_response(struct gracht_message* m, oserr_t r, uint8_t v) { return __Answer(m, r, v); }
 int ctt_clock_set_enabled_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
 int ctt_clock_get_rate_response(struct gracht_message* m, oserr_t r, uint64_t v) { return __Answer(m, r, v); }
+int ctt_clock_set_min_rate_response(struct gracht_message* m, oserr_t r, uint64_t v) { return __Answer(m, r, v); }
+int ctt_firmware_stop_display_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_gpio_interrupt_route_response(struct gracht_message* m, oserr_t r, enum ctt_gpio_route k, uint32_t i)
+{
+    (void)k;
+    return __Answer(m, r, i);
+}
+int ctt_gpio_interrupt_connect_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_gpio_interrupt_disconnect_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
 int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, oserr_t r)
 {
     (void)d;
@@ -1092,6 +1146,25 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 
 #include RPI_FIRMWARE_DEVICE_SOURCE
 #include RPI_FIRMWARE_MAIN_SOURCE
+
+// Tells whether the CallLock of the test device is held, by this thread or
+// another one. The fake lock is a pthread mutex, so a try that succeeds
+// means nobody held it.
+static bool
+__CallLockHeld(void)
+{
+    struct __FirmwareDevice* device = list_find_value(&g_devices, (void*)(uintptr_t)DEVICE_ID);
+    pthread_mutex_t*         lock;
+
+    assert(device != NULL);
+    lock = __FindMutex(&device->Firmware.CallLock);
+    assert(lock != NULL);
+    if (pthread_mutex_trylock(lock) == 0) {
+        pthread_mutex_unlock(lock);
+        return false;
+    }
+    return true;
+}
 
 /////////////////////////////////////////////////////////////////////////////
 // Requests as deviced sends them. Each runs with the handler flag set, so
@@ -1197,6 +1270,34 @@ __ClockGetRate(
     return message.Result;
 }
 
+static oserr_t
+__ClockSetMinRate(
+    _In_  uint32_t  clock,
+    _In_  uint64_t  minimum,
+    _Out_ uint64_t* rateOut)
+{
+    struct TestMessage message = { 0 };
+
+    t_inHandler++;
+    ctt_clock_set_min_rate_invocation(&message.Base, DEVICE_ID, clock, minimum);
+    t_inHandler--;
+    assert(message.Answers == 1);
+    *rateOut = message.Value;
+    return message.Result;
+}
+
+static oserr_t
+__StopDisplay(void)
+{
+    struct TestMessage message = { 0 };
+
+    t_inHandler++;
+    ctt_firmware_stop_display_invocation(&message.Base, DEVICE_ID);
+    t_inHandler--;
+    assert(message.Answers == 1);
+    return message.Result;
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // Test setup
 
@@ -1249,6 +1350,8 @@ __ResetModel(void)
     g_clockRate[1] = 50000000U;
     g_clockRate[12] = 100000000U;
     g_clockOn[12] = 1;
+    g_holdFromTag = 0;
+    g_displayStops = 0;
     g_onPause = NULL;
 
     // The module keeps its protocol registration across devices. Each test
@@ -1352,7 +1455,7 @@ TestSetupOrder(void)
 {
     static const enum EventKind setup[] = {
         EvPrepare, EvResources, EvAcquire, EvDmaOpen, EvDmaAllocate, EvStart,
-        EvProtocol, EvProtocol, EvEnable
+        EvProtocol, EvProtocol, EvProtocol, EvEnable
     };
     static const enum EventKind teardown[] = {
         EvDisable, EvDmaFree, EvDmaClose, EvRelease, EvStop
@@ -1390,13 +1493,14 @@ TestSetupOrder(void)
     assert(sends == 4 && g_config == 0);
 
     // Events 0 to 6 are prepare to start with the interrupt switch-off, 7 to
-    // 10 the information requests. The request deviced sends during the
-    // enable comes last.
+    // 10 the information requests, 11 to 13 the gpio, clock and firmware
+    // protocols. The request deviced sends during the enable comes last.
     assert(g_events[11].Kind == EvProtocol && g_events[11].Value == 62);
     assert(g_events[12].Kind == EvProtocol && g_events[12].Value == 63);
-    assert(g_events[13].Kind == EvEnable);
-    assert(g_events[13].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK));
-    assert(g_eventCount == 15 && g_events[14].Kind == EvSend);
+    assert(g_events[13].Kind == EvProtocol && g_events[13].Value == 64);
+    assert(g_events[14].Kind == EvEnable);
+    assert(g_events[14].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE));
+    assert(g_eventCount == 16 && g_events[15].Kind == EvSend);
 
     // The DMA context limits addresses to 32 bits, and the page is one
     // 16-byte aligned segment.
@@ -1416,7 +1520,7 @@ TestSetupOrder(void)
     oserr = __Unregister();
     assert(oserr == OS_EOK);
     __ExpectLifecycle(teardown, sizeof(teardown) / sizeof(teardown[0]));
-    assert(g_events[0].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK));
+    assert(g_events[0].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE));
     __ExpectReleased();
 
     // A request for the released device is refused without a message.
@@ -1479,36 +1583,42 @@ TestEnableResults(void)
 {
     static const enum EventKind refused[] = {
         EvPrepare, EvResources, EvAcquire, EvDmaOpen, EvDmaAllocate, EvStart, EvProtocol, EvProtocol,
-        EvEnable, EvDmaFree, EvDmaClose, EvRelease, EvStop
+        EvProtocol, EvEnable, EvDmaFree, EvDmaClose, EvRelease, EvStop
     };
     uint32_t value;
     uint64_t rate;
 
-    // No clock controller behind the device: GPIO alone is enabled.
+    // No clock controller behind the device: GPIO and the firmware requests
+    // are enabled, each on its own.
     __Load();
     g_enableResults[0] = OS_ENOENT;
     g_enableResults[1] = OS_EOK;
     g_enableResults[2] = OS_ENOENT;
+    g_enableResults[3] = OS_EOK;
     __Register();
-    assert(__DeviceListed() && g_enableCalls == 3);
-    assert(g_events[g_eventCount - 2].Value == DEVICE_CONTROLLER_GPIO);
-    assert(g_events[g_eventCount - 1].Value == DEVICE_CONTROLLER_CLOCK);
+    assert(__DeviceListed() && g_enableCalls == 4);
+    assert(g_events[g_eventCount - 3].Value == DEVICE_CONTROLLER_GPIO);
+    assert(g_events[g_eventCount - 2].Value == DEVICE_CONTROLLER_CLOCK);
+    assert(g_events[g_eventCount - 1].Value == DEVICE_CONTROLLER_FIRMWARE);
     assert(strstr(g_log, "has no clock controller") != NULL);
     assert(__GetValue(0, &value) == OS_EOK);
     assert(__ClockGetRate(12, &rate) == OS_EOK);
     g_eventCount = 0;
     assert(__Unregister() == OS_EOK);
-    assert(g_events[0].Kind == EvDisable && g_events[0].Value == DEVICE_CONTROLLER_GPIO);
+    assert(g_events[0].Kind == EvDisable);
+    assert(g_events[0].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_FIRMWARE));
     __ExpectReleased();
     __Unload();
 
-    // Neither kind: the device is released.
+    // No kind at all: the device is released.
     __Load();
     g_enableResults[0] = OS_ENOENT;
     g_enableResults[1] = OS_ENOENT;
     g_enableResults[2] = OS_ENOENT;
+    g_enableResults[3] = OS_ENOENT;
     __Register();
-    assert(g_enableCalls == 3 && !__HasEvent(EvDisable));
+    assert(g_enableCalls == 4 && !__HasEvent(EvDisable));
+    assert(strstr(g_log, "has no firmware client") != NULL);
     __ExpectReleased();
     __Unload();
 
@@ -1849,6 +1959,7 @@ TestRequestBytes(void)
     const uint32_t clockState[] = { 36, 0, RPI_TAG_GET_CLOCK_STATE, 12, 0, 12, 0, 0, 0 };
     const uint32_t clockOn[] = { 36, 0, RPI_TAG_SET_CLOCK_STATE, 12, 0, 12, 1, 0, 0 };
     const uint32_t clockRate[] = { 36, 0, RPI_TAG_GET_CLOCK_RATE, 12, 0, 12, 0, 0, 0 };
+    const uint32_t setRate[] = { 36, 0, RPI_TAG_SET_CLOCK_RATE, 12, 0, 12, 250000000, 0, 0 };
     uint32_t       value;
     uint64_t       rate;
     bool           enabled;
@@ -1878,6 +1989,10 @@ TestRequestBytes(void)
     __ExpectWords(&g_sent[5], clockOn, 9);
     assert(__ClockGetRate(12, &rate) == OS_EOK);
     __ExpectWords(&g_sent[6], clockRate, 9);
+    memset(g_page, 0xAA, RPI_MAILBOX_SLOT_SIZE);
+    assert(__ClockSetMinRate(12, 250000000U, &rate) == OS_EOK);
+    __ExpectWords(&g_sent[7], clockRate, 9);
+    __ExpectWords(&g_sent[8], setRate, 9);
     __Unload();
     printf("request bytes of every tag: passed\n");
 }
@@ -2183,6 +2298,156 @@ TestClock(void)
     printf("clock service: state, on and off, rate, unknown clock: passed\n");
 }
 
+static void
+TestClockMinRate(void)
+{
+    uint64_t rate = 1;
+    uint64_t start;
+
+    // Fast enough already: one read, nothing set, the rate is kept. That
+    // holds for a lower and for the same rate.
+    __Ready();
+    assert(__ClockSetMinRate(12, 50000000U, &rate) == OS_EOK && rate == 100000000U);
+    assert(__ClockSetMinRate(12, 100000000U, &rate) == OS_EOK && rate == 100000000U);
+    assert(g_sentCount == 2 && g_sent[0].Words[2] == RPI_TAG_GET_CLOCK_RATE);
+    assert(g_sent[1].Words[2] == RPI_TAG_GET_CLOCK_RATE && g_clockRate[12] == 100000000U);
+
+    // Slower: read, then set to the asked rate, which is returned.
+    g_sentCount = 0;
+    assert(__ClockSetMinRate(12, 150000000U, &rate) == OS_EOK && rate == 150000000U);
+    assert(g_sentCount == 2 && g_sent[1].Words[2] == RPI_TAG_SET_CLOCK_RATE);
+    assert(g_clockRate[12] == 150000000U);
+
+    // The rate in the answer is returned, not the asked one. The answer of a
+    // set rate has no "does not exist" bit: 150000004 has bit 1 set.
+    g_mode = FwRateRoundsUp;
+    assert(__ClockSetMinRate(12, 150000002U, &rate) == OS_EOK && rate == 150000004U);
+    assert(__CountLog("failed") == 0);
+
+    // A rate below the asked one after the set is a failure.
+    g_mode = FwRateTooLow;
+    g_sentCount = 0;
+    assert(__ClockSetMinRate(12, 200000000U, &rate) == OS_EDEVFAULT);
+    assert(g_sentCount == 2);
+    assert(__CountLog("raising the rate of clock 12 failed: clock rate below the asked rate (0xbebc1ff)") == 1);
+
+    // An answer for another clock, to the read and to the set.
+    g_mode = FwClockMismatch;
+    g_sentCount = 0;
+    assert(__ClockSetMinRate(12, 300000000U, &rate) == OS_EPROTOCOL && g_sentCount == 1);
+    g_mode = FwSetRateMismatch;
+    assert(__ClockSetMinRate(12, 300000000U, &rate) == OS_EPROTOCOL && g_sentCount == 3);
+    assert(__CountLog("answer names another clock") == 2);
+    g_mode = FwNormal;
+
+    // A clock the firmware does not have reads 0, and the set answers 0.
+    __ClearLog();
+    g_sentCount = 0;
+    assert(__ClockSetMinRate(15, 1000000U, &rate) == OS_EDEVFAULT && g_sentCount == 2);
+    assert(__CountLog("clock rate below the asked rate (0x0)") == 1);
+
+    // Refused without a message: clock ids out of range, a minimum of 0 and
+    // a minimum the 32-bit rate word cannot carry.
+    g_sentCount = 0;
+    assert(__ClockSetMinRate(0, 1000000U, &rate) == OS_EINVALPARAMS);
+    assert(__ClockSetMinRate(RPI_CLOCK_LAST_ID + 1, 1000000U, &rate) == OS_EINVALPARAMS);
+    assert(__ClockSetMinRate(12, 0, &rate) == OS_EINVALPARAMS);
+    assert(__ClockSetMinRate(12, 0x100000000ULL + 200000000U, &rate) == OS_EINVALPARAMS);
+    assert(g_sentCount == 0);
+
+    // No answer to the read: the request ends at the deadline of one call.
+    g_holdFromTag = RPI_TAG_GET_CLOCK_RATE;
+    start = atomic_load(&g_nowUs);
+    assert(__ClockSetMinRate(12, 400000000U, &rate) == OS_ETIMEOUT && g_sentCount == 1);
+    assert(atomic_load(&g_nowUs) - start >= RPI_MAILBOX_CALL_DEADLINE_US);
+    assert(atomic_load(&g_nowUs) - start < 2 * RPI_MAILBOX_CALL_DEADLINE_US);
+    __ReleaseHeld();
+
+    // No answer to the set: two calls, and the request ends within the
+    // deadlines of both.
+    g_holdFromTag = RPI_TAG_SET_CLOCK_RATE;
+    g_sentCount = 0;
+    start = atomic_load(&g_nowUs);
+    assert(__ClockSetMinRate(12, 400000000U, &rate) == OS_ETIMEOUT && g_sentCount == 2);
+    assert(atomic_load(&g_nowUs) - start >= RPI_MAILBOX_CALL_DEADLINE_US);
+    assert(atomic_load(&g_nowUs) - start < 2 * RPI_MAILBOX_CALL_DEADLINE_US);
+    assert(__CountLog("raising the rate of clock 12 failed: no answer before the deadline") == 1);
+    g_holdFromTag = 0;
+    __ReleaseHeld();
+
+    // The late answers are drained, and the next request works.
+    assert(__ClockSetMinRate(12, 400000000U, &rate) == OS_EOK && rate == 400000000U);
+    __Unload();
+    printf("clock minimum rate: kept, raised, too low, wrong clock, unknown clock, deadline: passed\n");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Display stop
+
+static void
+TestDisplayStop(void)
+{
+    // Linux sends the tag with an empty value buffer: 24 bytes in all.
+    const uint32_t request[] = { 24, 0, RPI_TAG_NOTIFY_DISPLAY_DONE, 0, 0, 0 };
+    uint64_t       start;
+    uint64_t       elapsed;
+
+    // One message with the exact words, and success. Old bytes in the slot
+    // must not reach the firmware.
+    __Ready();
+    memset(g_page, 0xAA, RPI_MAILBOX_SLOT_SIZE);
+    assert(__StopDisplay() == OS_EOK);
+    assert(g_sentCount == 1 && g_displayStops == 1);
+    __ExpectWords(&g_sent[0], request, 6);
+    assert(__CountLog("display stop") == 0 && g_warnings == 0);
+
+    // The request is safe to repeat: the same message goes out again.
+    assert(__StopDisplay() == OS_EOK);
+    assert(g_sentCount == 2 && g_displayStops == 2);
+    __ExpectWords(&g_sent[1], request, 6);
+
+    // A firmware that refuses the tag: older firmware leaves bit 31 of the
+    // tag code clear, firmware for BCM2712 answers buffer code 0x80000001.
+    // Each is a failure, with one line that names the tag.
+    g_mode = FwNotAnswered;
+    g_sentCount = 0;
+    assert(__StopDisplay() == OS_EPROTOCOL && g_sentCount == 1);
+    assert(__CountLog("display stop tag 0x00030066 refused: tag not answered (0x0)") == 1);
+    g_mode = FwParseError;
+    assert(__StopDisplay() == OS_EDEVFAULT && g_sentCount == 2);
+    assert(__CountLog("display stop tag 0x00030066 refused: firmware could not parse the request") == 1);
+    assert(__CountLog("display stop tag") == 2);
+
+    // An answer with values the request has no room for. Linux reads no
+    // answer, but reading it here would go past the buffer.
+    g_mode = FwLong;
+    assert(__StopDisplay() == OS_EPROTOCOL && g_sentCount == 3);
+    assert(__CountLog("display stop tag 0x00030066 failed: answer longer than the buffer (0x4)") == 1);
+    g_mode = FwNormal;
+
+    // No answer: one call, which ends at the deadline of a request.
+    __ClearLog();
+    g_sentCount = 0;
+    g_holdAnswers = true;
+    start = atomic_load(&g_nowUs);
+    assert(__StopDisplay() == OS_ETIMEOUT && g_sentCount == 1);
+    elapsed = atomic_load(&g_nowUs) - start;
+    assert(elapsed >= RPI_MAILBOX_CALL_DEADLINE_US);
+    assert(elapsed <= RPI_MAILBOX_CALL_DEADLINE_US + RPI_MAILBOX_SLEEP_INTERVAL_US);
+    assert(__CountLog("display stop tag 0x00030066 failed: no answer before the deadline") == 1);
+
+    // The late answer is drained, and the next request works.
+    __ReleaseHeld();
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 2);
+
+    // A device that does not serve gets no message.
+    assert(__Unregister() == OS_EOK);
+    g_sentCount = 0;
+    assert(__StopDisplay() == OS_ENOENT && g_sentCount == 0);
+    __Unload();
+    printf("display stop: request words, repeat, refused tag, long answer, deadline: passed\n");
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // Two requests at once
 
@@ -2255,6 +2520,27 @@ TestOneCallAtATime(void)
     printf("one call at a time, a second request waits for the first: passed\n");
 }
 
+// The firmware's GPIO lines have no interrupts. The interrupt calls of the
+// contract, which only ACPI GPIO controllers serve, answer OS_ENOTSUPPORTED
+// and send nothing to the firmware.
+static void
+TestInterruptRoutes(void)
+{
+    struct TestMessage message = { 0 };
+    uint32_t           sent = g_sentCount;
+
+    t_inHandler++;
+    ctt_gpio_interrupt_route_invocation(&message.Base, DEVICE_ID, 0x2C0, 0x13);
+    assert(message.Answers == 1 && message.Result == OS_ENOTSUPPORTED);
+    ctt_gpio_interrupt_connect_invocation(&message.Base, DEVICE_ID, 0x2C0, 0x13, 751);
+    assert(message.Answers == 2 && message.Result == OS_ENOTSUPPORTED);
+    ctt_gpio_interrupt_disconnect_invocation(&message.Base, DEVICE_ID, 0x2C0);
+    assert(message.Answers == 3 && message.Result == OS_ENOTSUPPORTED);
+    t_inHandler--;
+    assert(g_sentCount == sent);
+    printf("interrupt calls of the GPIO contract: not supported: passed\n");
+}
+
 int
 main(void)
 {
@@ -2276,7 +2562,10 @@ main(void)
     TestGpio();
     TestGpioOnQemu();
     TestClock();
+    TestClockMinRate();
+    TestDisplayStop();
     TestOneCallAtATime();
+    TestInterruptRoutes();
     printf("rpi-firmware: all tests passed\n");
     return 0;
 }

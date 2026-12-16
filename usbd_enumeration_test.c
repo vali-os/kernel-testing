@@ -173,20 +173,28 @@ enum USBTransferCode UsbExecutePacket(usb_device_context_t* device, uint8_t dire
     (void)direction; (void)type; (void)low; (void)high; (void)index;
     CHECK(length == 8 && g_zeroPort == device->port_address);
     __Yield();
-    ((usb_device_descriptor_t*)data)->MaxPacketSize = 8;
+    // SuperSpeed devices report the exponent: 9 means 512 bytes.
+    ((usb_device_descriptor_t*)data)->MaxPacketSize = device->speed >= USBSPEED_SUPER ? 9 : 8;
     return g_failInitial ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS;
 }
 enum USBTransferCode UsbSetAddress(usb_device_context_t* device, int address)
 {
+    uint16_t size = device->device_mps;
     CHECK(g_zeroPort == device->port_address && address != 0);
     __Yield();
+    // A real controller refuses Address Device when the control packet size
+    // does not fit the speed.
+    if (device->speed >= USBSPEED_SUPER ? size != 512 : (size != 8 && size != 16 && size != 32 && size != 64)) {
+        return USBTRANSFERCODE_INVALID;
+    }
     return g_failAddress ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS;
 }
 enum USBTransferCode UsbGetDeviceDescriptor(usb_device_context_t* device, usb_device_descriptor_t* out)
 {
     CHECK(device->device_address != 0 && g_zeroPort == -1);
     __Yield();
-    memset(out, 0, sizeof(*out)); out->Class = 3; out->MaxPacketSize = 8;
+    memset(out, 0, sizeof(*out)); out->Class = 3;
+    out->MaxPacketSize = device->speed >= USBSPEED_SUPER ? 9 : 8;
     return USBTRANSFERCODE_SUCCESS;
 }
 enum USBTransferCode UsbGetStringDescriptor(usb_device_context_t* device, size_t language,
@@ -542,6 +550,13 @@ static void __TestRegistrationLifetime(void)
         __Finish();
     }
 }
+static void __TestSuperSpeedAddress(void)
+{
+    __Init(); g_ports[0].Speed = USBSPEED_SUPER;
+    __Run(1);
+    CHECK(g_registered == 1 && UsbCoreHubsGet(10)->Ports[0]->Device->Base.device_mps == 512);
+    __Finish();
+}
 static void __TestHubAndPortCleanup(void)
 {
     __Init();
@@ -567,6 +582,7 @@ int main(void)
     __TestJoinFailure();
     __TestRegistrationLifetime();
     __TestHubAndPortCleanup();
+    __TestSuperSpeedAddress();
     puts("usbd worker: FIFO queries/events, stack lifetimes, drain/reject, startup/join failures, cleanup and enumeration recovery passed");
     return 0;
 }

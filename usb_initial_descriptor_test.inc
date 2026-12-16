@@ -128,6 +128,41 @@ gracht_client_await(
     return 0;
 }
 
+// Control requests wait with a time limit. Here every answer arrives in time,
+// so no request is cancelled.
+int
+gracht_client_await_timeout(
+    gracht_client_t*                client,
+    struct gracht_message_context*  context,
+    unsigned int                    flags,
+    uint32_t                        timeoutMs)
+{
+    CHECK(flags == GRACHT_AWAIT_ASYNC && timeoutMs == USB_CONTROL_TIMEOUT_MS);
+    return 0;
+}
+
+int
+ctt_usbhost_dequeue(
+    gracht_client_t*                client,
+    struct gracht_message_context*  context,
+    const uuid_t                    processId,
+    const uuid_t                    deviceId,
+    const uuid_t                    transferId)
+{
+    CHECK(false);
+    return -1;
+}
+
+int
+ctt_usbhost_dequeue_result(
+    gracht_client_t*                client,
+    struct gracht_message_context*  context,
+    oserr_t*                        status_out)
+{
+    CHECK(false);
+    return -1;
+}
+
 int
 gracht_client_get_status(
     gracht_client_t*                client,

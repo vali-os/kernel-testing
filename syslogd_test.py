@@ -1,8 +1,8 @@
 """Check the syslog service in services/syslogd on a POSIX host with ASan,
 UBSan and the leak checker: the text grid, drawing on a framebuffer in
-memory, the console, the reader that walks the records returned by
-OSKernelLogRead, and the serial output that prints the log through a serial
-port driver (syslogd_serial_test.c).
+memory, the console, the answer to inhibit (main.c), the reader that walks
+the records returned by OSKernelLogRead, and the serial output that prints
+the log through a serial port driver (syslogd_serial_test.c).
 
 Set CC to the host compiler. --mutation-check builds changed copies of the
 sources and fails if the test does not catch each change. When the Vali
@@ -19,15 +19,19 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SYSLOGD = ROOT / 'services/syslogd'
 
-# Sources linked into each of the three test binaries. The reader binary
-# replaces the console and OSKernelLogRead with stubs. The serial binary
-# replaces the kernel log, deviced, the port driver and usched with fakes.
-CONSOLE_SOURCES = ('console/text.c', 'console/fb.c', 'console/font.c', 'console/console.c')
+# Sources linked into each of the three test binaries. The console binary
+# replaces the usched mutex with a pthread mutex, and everything else main.c
+# calls with fakes. The reader binary replaces the console and
+# OSKernelLogRead with stubs. The serial binary replaces the kernel log,
+# deviced, the port driver and usched with fakes.
+CONSOLE_SOURCES = ('console/text.c', 'console/fb.c', 'console/font.c', 'console/console.c', 'main.c')
 READER_SOURCES = ('reader.c',)
 SERIAL_SOURCES = ('serial.c', 'reader.c')
 
-# Contracts whose generated client headers serial.c includes.
+# Contracts whose generated client headers serial.c and main.c include.
 CONTRACTS = (ROOT / 'protocols/contracts/serial.gr', ROOT / 'protocols/device.gr')
+# The contract main.c serves. Its generated server header is included.
+SERVED_CONTRACTS = (ROOT / 'protocols/syslog.gr',)
 
 # The text grid decodes UTF-8 with mstr_next from libds. These libds sources,
 # relative to librt/libds, are linked into the console binary. The generated
@@ -98,9 +102,38 @@ MUTATIONS = (
      '    if (false ||',
      'trace messages are shown'),
     ('console/console.c',
-     '    if (state == __CONSOLE_STATE_INHIBITED) {\n        return;\n    }',
+     '    if (g_console.State == __CONSOLE_STATE_INHIBITED) {\n'
+     '        usched_mtx_unlock(&g_console.DrawLock);\n        return;\n    }\n',
      '',
      'an inhibited console still draws'),
+    ('console/console.c',
+     '    usched_mtx_lock(&g_console.DrawLock);\n    g_console.State = __CONSOLE_STATE_INHIBITED;\n'
+     '    usched_mtx_unlock(&g_console.DrawLock);',
+     '    g_console.State = __CONSOLE_STATE_INHIBITED;',
+     'an inhibit does not wait for a running draw'),
+    ('console/console.c',
+     '    FramebufferDrawGrid(&g_console.Framebuffer, &g_console.Grid);\n'
+     '    usched_mtx_unlock(&g_console.DrawLock);',
+     '    usched_mtx_unlock(&g_console.DrawLock);\n'
+     '    FramebufferDrawGrid(&g_console.Framebuffer, &g_console.Grid);',
+     'a draw lets go of the lock before it draws'),
+    ('console/console.c',
+     '    if (g_console.State != __CONSOLE_STATE_INHIBITED) {\n'
+     '        FramebufferClear(&g_console.Framebuffer);\n    }',
+     '    FramebufferClear(&g_console.Framebuffer);',
+     'setting up the console clears a screen that an inhibit gave away'),
+    ('console/console.c',
+     '    usched_mtx_init(&g_console.DrawLock, USCHED_MUTEX_PLAIN);\n    g_console.State = __CONSOLE_STATE_SHOWING;',
+     '    g_console.State = __CONSOLE_STATE_SHOWING;',
+     'the lock of the console is never prepared'),
+    ('main.c',
+     '    ConsoleInhibit();\n    result = sys_log_inhibit_response(message, OS_EOK);',
+     '    result = sys_log_inhibit_response(message, OS_EOK);\n    ConsoleInhibit();',
+     'inhibit is answered before the running draw ended'),
+    ('main.c',
+     '    ConsoleStartup();\n\n    result = gracht_server_register_protocol(',
+     '    result = gracht_server_register_protocol(',
+     'the protocol is served before the console lock is ready'),
     ('console/console.c',
      '        FramebufferClear(&g_console.Framebuffer);\n        TextGridMarkAllDirty(&g_console.Grid);',
      '        TextGridMarkAllDirty(&g_console.Grid);',
@@ -204,13 +237,17 @@ MUTATIONS = (
 
 def generate_contracts(output):
     # Generated the same way the build does. Only the headers are used: the
-    # test fakes the calls the generated client sources would make.
+    # test fakes the calls the generated client and server sources would make.
     generated = output / 'generated'
     generated.mkdir(exist_ok=True)
     for contract in CONTRACTS:
         subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
                         '--service', str(contract), '--out', str(generated),
                         '--lang-c', '--client'], check=True, capture_output=True)
+    for contract in SERVED_CONTRACTS:
+        subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
+                        '--service', str(contract), '--out', str(generated),
+                        '--lang-c', '--server'], check=True, capture_output=True)
     return generated
 
 
@@ -247,7 +284,9 @@ def build(source_directory, output, libds, generated):
     console = output / 'syslogd_console'
     reader = output / 'syslogd_reader'
     serial = output / 'syslogd_serial'
-    subprocess.run(flags + [test_source] +
+    # The generated headers are not held to the warning rules of syslogd.
+    subprocess.run(flags + ['-pthread', '-I', str(ROOT / 'librt/libgracht/include'),
+                            '-isystem', str(generated), test_source] +
                    [str(source_directory / source) for source in CONSOLE_SOURCES] +
                    libds + ['-o', str(console)], check=True)
     subprocess.run(flags + ['-DSYSLOGD_TEST_READER', test_source] +

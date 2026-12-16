@@ -3,11 +3,16 @@
 
 Builds diagnostics_test.c, which includes boot/uefi/diagnostics-data.c as it
 is, as a freestanding AArch64 program and runs it under qemu-aarch64, the way
-test_transition.py does. With --mutation-check it then breaks the decoders and
-the Zenbook check one at a time, in a copy of the source, and expects the test
-to fail each time.
+test_transition.py does. With --mutation-check it then breaks the decoders,
+the Zenbook check and the input pages' address table and read rules one at a
+time, in a copy of the source, and expects the test to fail each time.
+
+The diagnostics pages never write a register. Before the build it checks that
+none of their source files calls a register write, and --mutation-check adds
+one write at a time to make sure that check finds it.
 """
 import argparse
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -295,7 +300,169 @@ MUTATIONS = (
     ('GITS_BASER page count without the plus one',
      '__AppendNumber(Text, &used, (UINT32)(Value & 0xffU) + 1);\n}',
      '__AppendNumber(Text, &used, (UINT32)(Value & 0xffU));\n}'),
+    # The input pages (stage N0): the address table.
+    ('input: core_2x of wrap 2 at the wrong offset',
+     'INPUT_GCC_BASE + 0xC52F0U },',
+     'INPUT_GCC_BASE + 0xC52F4U },'),
+    ('input: TLMM pages 256 bytes apart',
+     '(DIAGNOSTICS_INPUT_TLMM_BASE + DIAGNOSTICS_INPUT_TLMM_PAGE * (gpio) + (offset))',
+     '(DIAGNOSTICS_INPUT_TLMM_BASE + 0x100U * (gpio) + (offset))'),
+    ('input: keyboard interrupt configuration at the status register',
+     'INPUT_TLMM(67, 0x8) },',
+     'INPUT_TLMM(67, 0xC) },'),
+    ('input: PDC IRQ_CFG from the enable bank',
+     '#define INPUT_PDC_CFG(pin)       (INPUT_PDC_BASE + 0x110U + 4U * (pin))',
+     '#define INPUT_PDC_CFG(pin)       (INPUT_PDC_BASE + 0x10U + 4U * (pin))'),
+    ('input: touchpad PDC pin off by one',
+     'L"TCPD GPIO 3",  INPUT_PDC_CFG(115) },',
+     'L"TCPD GPIO 3",  INPUT_PDC_CFG(116) },'),
+    ('input: I2C1 engine at the next engine',
+     '#define INPUT_I2C1_BASE          0x00B80000ULL',
+     '#define INPUT_I2C1_BASE          0x00B84000ULL'),
+    ('input: PDC configuration counted as an engine register',
+     '        case DiagnosticsInputPdcConfig:\n            return DiagnosticsInputPdc;',
+     '            return DiagnosticsInputPdc;'),
+    # The read plan.
+    ('input: GPIO 90 not reserved',
+     ' || Gpio == 65U || Gpio == 90U;',
+     ' || Gpio == 65U;'),
+    ('input: reserved pin page of the address not checked',
+     'return !DiagnosticsInputPinReserved((UINT32)(offset / DIAGNOSTICS_INPUT_TLMM_PAGE));',
+     'return offset < DIAGNOSTICS_INPUT_TLMM_SIZE;'),
+    ('input: address outside the TLMM accepted',
+     '        Register->Address - DIAGNOSTICS_INPUT_TLMM_BASE >= DIAGNOSTICS_INPUT_TLMM_SIZE) {',
+     '        0) {'),
+    ('input: reserved pin rule skipped',
+     'if (Block == DiagnosticsInputPins && !__InputPinAllowed(row)) {',
+     'if (Block == DiagnosticsInputPins && !__InputPinAllowed(row) && 0) {'),
+    ('input: engines read without the clock rule',
+     'DiagnosticsInputEngineClocking(Table, Count, Clocks, row->Subject) != DiagnosticsInputClocked)) {',
+     '0)) {'),
+    ('input: a clock that is off counts as on',
+     '        if (Clocks->Value[index] & GCC_CBCR_CLK_OFF) {\n            return DiagnosticsInputClockIsOff;',
+     '        if (0) {\n            return DiagnosticsInputClockIsOff;'),
+    ('input: a clock that was not read counts as on',
+     '        if (Clocks->State[index] != DiagnosticsInputRead) {\n            return DiagnosticsInputClockNotRead;',
+     '        if (0) {\n            return DiagnosticsInputClockNotRead;'),
+    ('input: an engine without clocks counts as clocked',
+     'return clocks ? DiagnosticsInputClocked : DiagnosticsInputNoClocks;',
+     'return clocks + 1U ? DiagnosticsInputClocked : DiagnosticsInputNoClocks;'),
+    ('input: CLK_OFF from bit 30',
+     '#define GCC_CBCR_CLK_OFF           (1U << 31)',
+     '#define GCC_CBCR_CLK_OFF           (1U << 30)'),
+    ('input: PDC version rule skipped',
+     'if (row->Kind == DiagnosticsInputPdcConfig && !__InputPdcLayoutKnown(Table, Count, Reads)) {',
+     'if (row->Kind == DiagnosticsInputPdcConfig && !__InputPdcLayoutKnown(Table, Count, Reads) && 0) {'),
+    ('input: PDC version with all bits set accepted',
+     'Reads->State[index] == DiagnosticsInputRead && Reads->Value[index] != MAX_UINT32 &&',
+     'Reads->State[index] == DiagnosticsInputRead &&'),
+    ('input: PDC 3.1 taken as the 3.2 layout',
+     '#define PDC_VERSION_3_2            0x00030200U',
+     '#define PDC_VERSION_3_2            0x00030100U'),
+    ('input: announce after the read',
+     '        Announce(Context, row);\n        Reads->Value[index] = Read(Context, row);',
+     '        Reads->Value[index] = Read(Context, row);\n        Announce(Context, row);'),
+    ('input: no announce',
+     '        Announce(Context, row);\n',
+     ''),
+    ('input: rows of other blocks read',
+     '        if (DiagnosticsInputBlockOf(row->Kind) != Block) {\n            continue;\n        }\n        Reads->State',
+     '        if (0) {\n            continue;\n        }\n        Reads->State'),
+    # The decoders and the answer lines.
+    ('input: pin function three bits wide',
+     '#define TLMM_CTL_FUNCTION(value)   (((value) >> 2) & 0xfU)',
+     '#define TLMM_CTL_FUNCTION(value)   (((value) >> 2) & 0x7U)'),
+    ('input: drive strength without the plus one',
+     '(TLMM_CTL_DRIVE(Value) + 1U) * 2U',
+     'TLMM_CTL_DRIVE(Value) * 2U'),
+    ('input: output enable from bit 8',
+     '#define TLMM_CTL_OUTPUT            (1U << 9)',
+     '#define TLMM_CTL_OUTPUT            (1U << 8)'),
+    ('input: pull names swapped',
+     '{ L"no pull", L"pull down", L"keeper", L"pull up" }',
+     '{ L"no pull", L"keeper", L"pull down", L"pull up" }'),
+    ('input: eGPIO owner from the present bit',
+     '#define TLMM_CTL_EGPIO_ENABLE      (1U << 12)',
+     '#define TLMM_CTL_EGPIO_ENABLE      (1U << 11)'),
+    ('input: pin level from the output bit',
+     '#define TLMM_IO_IN                 (1U << 0)',
+     '#define TLMM_IO_IN                 (1U << 1)'),
+    ('input: interrupt detection from the polarity bit',
+     '#define TLMM_INTR_DETECTION(value) (((value) >> 2) & 3U)',
+     '#define TLMM_INTR_DETECTION(value) (((value) >> 1) & 3U)'),
+    ('input: level polarity swapped',
+     '(Value & TLMM_INTR_POLARITY_HIGH) ? L"level high" : L"level low"',
+     '(Value & TLMM_INTR_POLARITY_HIGH) ? L"level low" : L"level high"'),
+    ('input: interrupt target of the apps processor wrong',
+     '#define TLMM_INTR_TARGET_APPS      3U',
+     '#define TLMM_INTR_TARGET_APPS      4U'),
+    ('input: HW_CTL from bit 2',
+     '#define GCC_CBCR_HW_CTL            (1U << 1)',
+     '#define GCC_CBCR_HW_CTL            (1U << 2)'),
+    ('input: PDC enable from the GPIO mask bit',
+     '#define PDC_CFG_ENABLE             (1U << 3)',
+     '#define PDC_CFG_ENABLE             (1U << 4)'),
+    ('input: PDC falling edge type wrong',
+     '#define PDC_TYPE_EDGE_FALLING      2U',
+     '#define PDC_TYPE_EDGE_FALLING      3U'),
+    ('input: PDC rising edge taken as usable',
+     'return type == PDC_TYPE_LEVEL_LOW || type == PDC_TYPE_EDGE_FALLING || type == PDC_TYPE_EDGE_BOTH;',
+     'return type == PDC_TYPE_LEVEL_LOW || type == PDC_TYPE_EDGE_FALLING || type == PDC_TYPE_EDGE_BOTH ||\n        type == PDC_TYPE_EDGE_RISING;'),
+    ('input: disabled PDC pin taken as usable',
+     'if (Value == MAX_UINT32 || !(Value & PDC_CFG_ENABLE)) {',
+     'if (Value == MAX_UINT32) {'),
+    ('input: PDC value with all bits set taken as usable',
+     'if (Value == MAX_UINT32 || !(Value & PDC_CFG_ENABLE)) {',
+     'if (!(Value & PDC_CFG_ENABLE)) {'),
+    ('input: unread PDC pin ignored by the I9 answer',
+     '        if (Reads->State[index] != DiagnosticsInputRead) {\n            return DiagnosticsInputPdcNotKnown;',
+     '        if (0) {\n            return DiagnosticsInputPdcNotKnown;'),
+    ('input: level high taken to an edge at the GIC',
+     'if (type == PDC_TYPE_LEVEL_LOW || type == PDC_TYPE_LEVEL_HIGH) {',
+     'if (type == PDC_TYPE_LEVEL_LOW) {'),
+    ('input: any function taken as the I2C function',
+     'if (TLMM_CTL_FUNCTION(control) == 1) {',
+     'if (TLMM_CTL_FUNCTION(control) != 0) {'),
+    ('input: GENI protocol from the wrong bits',
+     '#define GENI_PROTOCOL(value)       (((value) >> 8) & 0xffU)',
+     '#define GENI_PROTOCOL(value)       (((value) >> 4) & 0xffU)'),
+    ('input: FIFO interface bit wrong',
+     '#define GENI_FIFO_IF_DISABLE       (1U << 0)',
+     '#define GENI_FIFO_IF_DISABLE       (1U << 1)'),
+    ('input: FIFO depth always eight bits wide',
+     '#define GENI_FIFO_DEPTH(value)     (((value) >> 16) & 0x3fU)',
+     '#define GENI_FIFO_DEPTH(value)     (((value) >> 16) & 0xffU)'),
+    ('input: FIFO width from the wrong bits',
+     '#define GENI_FIFO_WIDTH(value)     (((value) >> 24) & 0x3fU)',
+     '#define GENI_FIFO_WIDTH(value)     (((value) >> 23) & 0x3fU)'),
+    ('input: second command bit wrong',
+     '#define GENI_S_CMD_ACTIVE          (1U << 12)',
+     '#define GENI_S_CMD_ACTIVE          (1U << 11)'),
 )
+
+# The diagnostics pages only read registers. These calls write one, and must
+# not appear in the files that hold the pages.
+WRITE_CALLS = re.compile(r'\b(Mmio(Write|Or|And|AndThenOr)(8|16|32|64)|MmioBitField(Write|Or|And|AndThenOr)'
+                         r'(8|16|32|64)|IoWrite(8|16|32|64)|MmioWriteBuffer(8|16|32|64))\s*\(')
+READ_ONLY_SOURCES = ('boot/uefi/arm64/diagnostics.c', 'boot/uefi/diagnostics-data.c', 'boot/uefi/diagnostics.c')
+
+# Each mutation adds a write to one of READ_ONLY_SOURCES. The check of
+# write_check must find it.
+WRITE_MUTATIONS = (
+    ('a write in the input read',
+     'boot/uefi/arm64/diagnostics.c',
+     '    value = MmioRead32((UINTN)Register->Address);\n',
+     '    value = MmioRead32((UINTN)Register->Address);\n    MmioWrite32((UINTN)Register->Address, value);\n'),
+    ('a read-modify-write in the data code',
+     'boot/uefi/diagnostics-data.c',
+     '        Reads->Value[index] = Read(Context, row);\n',
+     '        Reads->Value[index] = Read(Context, row);\n        MmioOr32((UINTN)row->Address, 1U);\n'),
+)
+
+
+def write_check(texts):
+    """Returns the files of texts (path to text) that call a register write."""
+    return [path for path, text in texts.items() if WRITE_CALLS.search(text)]
 
 
 def build_and_run(args, root, binary):
@@ -316,9 +483,27 @@ def build_and_run(args, root, binary):
     return run.returncode
 
 
+def write_mutation_check():
+    """Adds a register write to each read-only source in turn and expects
+    write_check to find it. Returns the mutations it did not find."""
+    texts = {path: (ROOT / path).read_text() for path in READ_ONLY_SOURCES}
+    failures = []
+    for name, path, before, after in WRITE_MUTATIONS:
+        if texts[path].count(before) != 1:
+            failures.append(f'{name}: the text to change occurs {texts[path].count(before)} times')
+            continue
+        mutant = dict(texts)
+        mutant[path] = texts[path].replace(before, after)
+        if path in write_check(mutant):
+            print(f'mutation caught: {name}', flush=True)
+        else:
+            failures.append(f'{name}: the write check still passes')
+    return failures
+
+
 def mutation_check(args):
     source = (ROOT / SOURCE).read_text()
-    failures = []
+    failures = write_mutation_check()
     with tempfile.TemporaryDirectory() as directory:
         tree = Path(directory)
         (tree / 'boot/uefi').mkdir(parents=True)
@@ -338,8 +523,8 @@ def mutation_check(args):
                 print(f'mutation caught: {name} (exit {code})', flush=True)
     if failures:
         print('\n'.join(failures), file=sys.stderr)
-        raise SystemExit(f'{len(failures)} of {len(MUTATIONS)} mutations not caught')
-    print(f'all {len(MUTATIONS)} mutations caught', flush=True)
+        raise SystemExit(f'{len(failures)} of {len(MUTATIONS) + len(WRITE_MUTATIONS)} mutations not caught')
+    print(f'all {len(MUTATIONS) + len(WRITE_MUTATIONS)} mutations caught', flush=True)
 
 
 def main():
@@ -352,6 +537,10 @@ def main():
     parser.add_argument('--mutation-check', action='store_true')
     args = parser.parse_args()
     args.edk2_source = args.edk2_source.resolve()
+
+    writers = write_check({path: (ROOT / path).read_text() for path in READ_ONLY_SOURCES})
+    if writers:
+        raise SystemExit(f'register writes in the read-only diagnostics sources: {", ".join(writers)}')
 
     with tempfile.TemporaryDirectory() as directory:
         build = args.build.resolve() if args.build else Path(directory)

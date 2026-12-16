@@ -20,6 +20,7 @@
 
 #include "../../kernel/arch/aarch64/common/device-pool.h"
 #include "../../kernel/arch/aarch64/common/boot-memory.h"
+#include "../../kernel/arch/aarch64/common/platform.h"
 #include "../../kernel/arch/aarch64/common/private.h"
 #include <arch/aarch64/arch.h>
 #include <assert.h>
@@ -27,6 +28,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <os/types/syslog.h>
+
+// The pool size the platform file built into this program must answer. The
+// runner passes it, as the Device Tree build links the Raspberry Pi answer and
+// the ACPI build the generic one.
+#if !defined(TEST_POOL_SIZE)
+#error "TEST_POOL_SIZE must be defined by the runner"
+#endif
 
 static _Alignas(4096) unsigned char g_blob[0x100000];
 static bool g_forbidAllocation;
@@ -164,7 +172,14 @@ main(int argc, char** argv)
         // 1 GiB, and the second RAM range ends below the SoC registers.
         entries[1].Length = 0x3a400000;
         entries[2] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x40000000, 0, 0xbc000000, 0 };
+    } else if (mode == 9) {
+        // Raspberry Pi 4 with 8 GB: as with 4 GB, plus the RAM from 4 GiB to
+        // 8 GiB.
+        entries[1].Length = 0x3a400000;
+        entries[2] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x40000000, 0, 0xbc000000, 0 };
+        entries[3] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x100000000ULL, 0, 0x100000000ULL, 0 };
     }
+    assert(Arm64PlatformDevicePoolSize() == TEST_POOL_SIZE);
     assert(Arm64ValidateBootMemory(&boot, MEMORY_LOCATION_RING3_CODE) == OS_EOK);
     g_forbidAllocation = true;
     status = Arm64PrepareDevicePool(&boot);
@@ -196,9 +211,9 @@ main(int argc, char** argv)
         return 0;
     }
     // A pool the loader marked keeps its own length. Every other pool has
-    // the kernel's default size.
+    // the size the platform answers.
     saved = Arm64SelectedDevicePool();
-    expectedLength = ARM64_DEVICE_POOL_SIZE;
+    expectedLength = TEST_POOL_SIZE;
     if ((mode == 1 || mode == 7) && expectedBase == entries[2].PhysicalBase) {
         expectedLength = entries[2].Length;
     }

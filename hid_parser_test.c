@@ -11,24 +11,50 @@ void OSSysLogWrite(int level, const char* format, ...)
     (void)format;
 }
 
-static HidDevice_t create_device(void)
+static void ignore_button(void* context, uint8_t keyCode, uint16_t modifiers)
 {
-    HidDevice_t device;
-    memset(&device, 0, sizeof(device));
+    (void)context;
+    (void)keyCode;
+    (void)modifiers;
+}
+
+static void ignore_cursor(void* context, uint16_t flags, int16_t x, int16_t y, int16_t z)
+{
+    (void)context;
+    (void)flags;
+    (void)x;
+    (void)y;
+    (void)z;
+}
+
+static HIDState_t create_device(void)
+{
+    const HIDEvents_t events = { ignore_button, ignore_cursor, NULL };
+    HIDState_t        device;
+    HIDStateInitialize(&device, 0, &events);
     return device;
 }
 
-static void destroy_collection(HidDevice_t* device)
+// The parser of the HID common library, giving the length of the longest
+// report, or 0 for a descriptor it refuses.
+static size_t HidParseReportDescriptor(HIDState_t* device, const uint8_t* descriptor, size_t length)
+{
+    if (HIDStateParseDescriptor(device, descriptor, length) != OS_EOK) {
+        return 0;
+    }
+    return device->ReportLength;
+}
+
+static void destroy_collection(HIDState_t* device)
 {
     if (device->Collection != NULL) {
-        HidCollectionCleanup(device);
-        device->Collection = NULL;
+        HIDStateDestroy(device);
     }
 }
 
 static void test_mouse_descriptor(void** state)
 {
-    HidDevice_t device = create_device();
+    HIDState_t device = create_device();
     const uint8_t descriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
         0x09, 0x01, 0xA1, 0x00, 0x05, 0x09,
@@ -49,7 +75,7 @@ static void test_mouse_descriptor(void** state)
 
 static void test_truncated_descriptor_is_rejected(void** state)
 {
-    HidDevice_t device = create_device();
+    HIDState_t device = create_device();
     const uint8_t descriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
         0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xC0,
@@ -64,7 +90,7 @@ static void test_truncated_descriptor_is_rejected(void** state)
 
 static void test_long_item_does_not_desynchronize_parser(void** state)
 {
-    HidDevice_t device = create_device();
+    HIDState_t device = create_device();
     const uint8_t descriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
         0xFE, 0x02, 0x99, 0xAA, 0xBB,
@@ -80,7 +106,7 @@ static void test_long_item_does_not_desynchronize_parser(void** state)
 
 static void test_report_id_offsets_are_independent(void** state)
 {
-    HidDevice_t device = create_device();
+    HIDState_t device = create_device();
     const uint8_t descriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
         0x85, 0x01, 0x09, 0x30, 0x15, 0x00, 0x25, 0x7F,
@@ -97,7 +123,7 @@ static void test_report_id_offsets_are_independent(void** state)
 
 static void test_report_id_zero_is_valid(void** state)
 {
-    HidDevice_t device = create_device();
+    HIDState_t device = create_device();
     const uint8_t descriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
         0x85, 0x00, 0x09, 0x30, 0x15, 0x00, 0x25, 0x7F,
@@ -112,7 +138,7 @@ static void test_report_id_zero_is_valid(void** state)
 
 static void test_oversized_report_is_bounded(void** state)
 {
-    HidDevice_t device = create_device();
+    HIDState_t device = create_device();
     const uint8_t descriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
         0x75, 0x20, 0x95, 0xFF, 0x81, 0x02, 0xC0

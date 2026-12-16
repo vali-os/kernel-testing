@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Host test of the RP1 UART setup in deviced on the bundled Raspberry Pi 5 and
-# Compute Module 5 trees: the clock owner, the pin state owner and the stage
-# requests of an RP1 child (clocks.c, pins.c, steps.c, serial.c and
-# child-resources.c in services/deviced/bus/rp1). With --mutation-check,
-# every listed change to those files must make the test fail.
+# Compute Module 5 trees: the clock block as a clock controller served by a
+# fake rp1 driver, the pin state owner, the stage and controller requests of
+# an RP1 child, the children that wait for an owner, and the removal of the
+# bus (pins.c, steps.c, serial.c, child-resources.c, child.c, publish.c,
+# waiting.c, runtime.c and rp1.c in services/deviced/bus/rp1, with the clock
+# owner and the controller code of services/deviced/dependency). The register
+# order of the clock block is tested by testing/rp1_clocks_test.py. With
+# --mutation-check, every listed change to those files must make the test
+# fail.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 temporary=$(mktemp -d -t vali-rp1-serial-XXXXXX)
@@ -19,7 +24,7 @@ for include in kernel/include boot/include librt/libc/include librt/libos/includ
 done
 trees=("$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb")
 
-for source in clocks pins steps serial ethernet child-resources; do
+for source in pins steps serial ethernet child-resources child publish waiting runtime rp1; do
     clang "${flags[@]}" "${includes[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -Wno-unused-command-line-argument \
         -fsyntax-only "$root/services/deviced/bus/rp1/$source.c"
 done
@@ -36,20 +41,20 @@ fi
 # Each mutation is: name, the file under services/deviced, the exact text in
 # that file, its replacement. Removing the prepare check of the clock rate
 # request reads setup state that does not exist yet. The sanitizer reports
-# that before any check, so it is not listed here.
+# that before any check, so it is not listed here. The check of only the
+# owned bits after a step (steps.c) is not listed either: it was reached
+# through the read-only ENABLED bit of a clock register, which deviced no
+# longer writes, and no pin register has a read-only bit. The refusal of a
+# disable while a clock has users is made twice, by the controller's clock
+# owner and by the owner list (owners.c), so a change to one of them alone
+# changes nothing and is not listed.
 mutations=(
-    "read-only bits checked after a step"
-    "bus/rp1/steps.c"
-    "    if ((readback & owned) != (value & owned)) {"
-    "    if (readback != value) {"
-    "clock not stopped before its input changes"
-    "bus/rp1/clocks.c"
-    "    __ClockAddStep(clocks, clock, RP1_CLK_UART_CTRL, RP1_CLK_CTRL_ENABLE, 0);"
-    ""
-    "clock left on the old input"
-    "bus/rp1/clocks.c"
-    "RP1_CLK_UART_CTRL, RP1_CLK_CTRL_AUXSRC_MASK, RP1_CLK_UART_AUXSRC_XOSC);"
-    "RP1_CLK_UART_CTRL, 0, 0);"
+    "clock rate not asked from the driver"
+    "bus/rp1/child-resources.c"
+    "            if (__Rp1ChildHasPlan(child)) {
+                return __Rp1ChildClockRateRequest("
+    "            if (0) {
+                return __Rp1ChildClockRateRequest("
     "pad output driver left off"
     "bus/rp1/pins.c"
     "        uint32_t             clear = RP1_PADS_OUTPUT_DISABLE;"
@@ -111,25 +116,9 @@ mutations=(
     "bus/rp1/serial.c"
     "    if (status != OS_EOK || index != RP1_SERIAL_UART_CLOCK_INDEX) {"
     "    if (0) {"
-    "clock rate for every clock"
-    "bus/rp1/clocks.c"
-    "    if (clock == &clocks->Clocks[Rp1ClockUart]) {"
-    "    if (1) {"
     "another process accepted"
     "dependency/consumer/prepare.c"
     "    if (consumer->Preparation != NULL && consumer->Preparation->Principal != principal) {"
-    "    if (0) {"
-    "clock restored under another UART"
-    "bus/rp1/clocks.c"
-    "    if (clock->Users == 1) {"
-    "    if (1) {"
-    "second UART restarts the running clock"
-    "bus/rp1/clocks.c"
-    "    if (clock->Users == 0) {"
-    "    if (1) {"
-    "stopped clock not reported"
-    "bus/rp1/clocks.c"
-    "    if (!(control & RP1_CLK_CTRL_ENABLED)) {"
     "    if (0) {"
     "chip ID not checked"
     "bus/rp1/child-resources.c"
@@ -137,6 +126,88 @@ mutations=(
         WARNING(\"__StageCheckPrepare"
     "    if (0) {
         WARNING(\"__StageCheckPrepare"
+    "controller kinds other than clock accepted"
+    "bus/rp1/child-resources.c"
+    "    if ((body->Kinds & ~DEVICE_CONTROLLER_CLOCK) != 0) {"
+    "    if (0) {"
+    "controller enable while the bus shuts down"
+    "bus/rp1/child-resources.c"
+    "    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE && Rp1BusIsShuttingDown(child->Bus)) {"
+    "    if (0) {"
+    "controller request without the dependency lock"
+    "bus/rp1/child-resources.c"
+    "    DmDependencyLock();
+    status = DmControllerControl("
+    "    status = DmControllerControl("
+    "controller enable before prepare"
+    "dependency/controller/controller.c"
+    "    status = DmConsumerRequirePreparedBy(consumer, principal, \"controller enable\");"
+    "    status = OS_EOK;"
+    "waiting children bound inside the enable request"
+    "bus/rp1/waiting.c"
+    "        job = usched_job_queue(__Rp1BindWaiting, (void*)(uintptr_t)child->DeviceId);"
+    "        __Rp1BindWaiting((void*)(uintptr_t)child->DeviceId, NULL);
+        job = 1;"
+    "waiting children not released after an enable"
+    "bus/rp1/child-resources.c"
+    "        Rp1WaitingRelease(child->Bus);"
+    "        (void)0;"
+    "child with a missing owner bound by the group"
+    "bus/rp1/publish.c"
+    "firmware->Name, !waiting, &child->DeviceId);"
+    "firmware->Name, 1, &child->DeviceId);"
+    "second UART asks the driver again"
+    "dependency/controller/clock-owner.c"
+    "    if (state->State == DmControllerClockFree) {"
+    "    if (1) {"
+    "clock stopped under another UART"
+    "dependency/controller/clock-owner.c"
+    "    if (state->Users == 1 && state->State == DmControllerClockStarted &&"
+    "    if (state->State == DmControllerClockStarted &&"
+    "failed clock start accepted"
+    "dependency/controller/clock-owner.c"
+    "            status = DmControllerClockSetEnabled(controller, clock, 1);
+            if (status != OS_EOK) {"
+    "            status = DmControllerClockSetEnabled(controller, clock, 1);
+            if (0) {"
+    "disable passed on as an enable"
+    "bus/rp1/child-resources.c"
+    "    status = DmControllerControl(&child->Consumer, child->DeviceId, principal, request, buffer, length);"
+    "    status = DmControllerControl(&child->Consumer, child->DeviceId, principal,
+                                 OSIOCTLREQUEST_CONTROLLER_ENABLE, buffer, length);"
+    "controller kept working after the clock block is removed"
+    "bus/rp1/child.c"
+    "    DmDependencyLock();
+    DmControllerEnd(&child->Consumer);"
+    "    DmDependencyLock();"
+    "removal allowed while the controller is in use"
+    "bus/rp1/runtime.c"
+    "        if (Rp1ChildControllerInUse(child)) {"
+    "        if (0) {"
+    "controller users not counted"
+    "bus/rp1/child-resources.c"
+    "            users += DmDependencyUsers(controller->ClockNodes[i].Node);"
+    "            users += 0;"
+    "destroy releases the children before the controller ends"
+    "bus/rp1/rp1.c"
+    "    __Rp1EndControllers(bus);
+    for (child"
+    "    for (child"
+    "ended controllers not freed before the children"
+    "bus/rp1/rp1.c"
+    "    DmDependencyLock();
+    DmControllerCollect();"
+    "    DmDependencyLock();"
+    "bus lock taken under the dependency lock"
+    "bus/rp1/rp1.c"
+    "    usched_mtx_lock(&bus->Lock);
+    DmDependencyLock();
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        DmControllerEnd("
+    "    DmDependencyLock();
+    usched_mtx_lock(&bus->Lock);
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        DmControllerEnd("
 )
 for ((i = 0; i < ${#mutations[@]}; i += 4)); do
     name=${mutations[i]}

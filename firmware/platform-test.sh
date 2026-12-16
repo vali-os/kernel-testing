@@ -29,7 +29,11 @@ done
 for source in main core/publication core/devices core/dma-device core/requests core/drivers core/configparser core/match bus/rp1/child bus/rp1/publish; do
     clang "${flags[@]}" -fsyntax-only "$root/services/deviced/$source.c"
 done
-clang "${flags[@]}" "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/platform"
+# The test parses the xHCI and TLMM drivers' manifests itself.
+manifest=(-DXHCI_MANIFEST="\"$root/modules/serial/usb/xhci/xhci.yaml\""
+          -DTLMM_MANIFEST="\"$root/modules/platform/qcom-tlmm/qcom-tlmm.yaml\"")
+tlmm=(-DTLMM_MANIFEST="\"$root/modules/platform/qcom-tlmm/qcom-tlmm.yaml\"")
+clang "${flags[@]}" "${manifest[@]}" "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/platform"
 "$temporary/platform"
 # The startup steps of main.c: without ACPI (Raspberry Pi), with ACPI
 # (generic AArch64) and with ACPI and the fixed legacy devices (x86), which
@@ -71,6 +75,15 @@ for name, filename, before, after in (
      "        if (strcmp(entry->Name, value) == 0) {", "        if (0) {"),
     ("acpi-id-bytes-unchecked", "services/deviced/core/configparser.c",
      "        if (value[i] < 0x21 || value[i] > 0x7E) {", "        if (0) {"),
+    # "register-windows" (stage N4): a window without a length, one that
+    # wraps, and a second list are refused.
+    ("windows-missing-key-accepted", "services/deviced/core/configparser.c",
+     "    if (s->RouteKeys != __WINDOW_KEYS_ALL) {", "    if (0) {"),
+    ("windows-wrap-accepted", "services/deviced/core/configparser.c",
+     "    if (window->Length == 0 || window->Length - 1 > UINT64_MAX - window->Address) {",
+     "    if (window->Length == 0) {"),
+    ("windows-second-list-accepted", "services/deviced/core/configparser.c",
+     "        if (s->ControllerKeys & __CONTROLLER_KEY_WINDOWS) {", "        if (0) {"),
     # An ACPI description must travel as the ACPI variant.
     ("acpi-sent-as-base", "services/deviced/core/devices.c",
      "        case DmDeviceDescriptionAcpi:     return DeviceDescriptionAcpi;",
@@ -82,13 +95,14 @@ for name, filename, before, after in (
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
     for mutation in manifest-any-driver lookup-undoes-removal acpi-kernel-managed-bound acpi-identity-dropped \
-                    acpi-sent-as-base acpi-id-repeat-accepted acpi-id-bytes-unchecked; do
+                    acpi-sent-as-base acpi-id-repeat-accepted acpi-id-bytes-unchecked \
+                    windows-missing-key-accepted windows-wrap-accepted windows-second-list-accepted; do
         macro=DISCOVER_SOURCE
         case "$mutation" in
-            acpi-id-*) macro=CONFIGPARSER_SOURCE ;;
+            acpi-id-*|windows-*) macro=CONFIGPARSER_SOURCE ;;
             lookup-undoes-removal|acpi-*) macro=DEVICES_SOURCE ;;
         esac
-        clang "${flags[@]}" -I "$root/services/deviced/core" "-D$macro=\"$temporary/$mutation.c\"" \
+        clang "${flags[@]}" "${manifest[@]}" -I "$root/services/deviced/core" "-D$macro=\"$temporary/$mutation.c\"" \
             "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/$mutation"
         if "$temporary/$mutation" > "$temporary/$mutation.log" 2>&1; then
             echo "Mutation survived: $mutation" >&2
@@ -101,6 +115,46 @@ PYTHON
         fi
         echo "Mutation rejected: $mutation"
     done
+
+    # The xHCI manifest without PNP0D15: the laptop's USB3 would bind nothing.
+    sed 's/^    - PNP0D15$//' "$root/modules/serial/usb/xhci/xhci.yaml" > "$temporary/xhci-no-cid.yaml"
+    if cmp -s "$root/modules/serial/usb/xhci/xhci.yaml" "$temporary/xhci-no-cid.yaml"; then
+        echo "mutation anchor missing: xhci-no-cid" >&2
+        exit 1
+    fi
+    clang "${flags[@]}" -DXHCI_MANIFEST="\"$temporary/xhci-no-cid.yaml\"" "${tlmm[@]}" \
+        "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/xhci-no-cid"
+    if "$temporary/xhci-no-cid" > "$temporary/xhci-no-cid.log" 2>&1; then
+        echo "Mutation survived: xhci-no-cid" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^line [0-9]+:' "$temporary/xhci-no-cid.log"; then
+        cat "$temporary/xhci-no-cid.log" >&2
+        echo "Mutation did not reach a test assertion: xhci-no-cid" >&2
+        exit 1
+    fi
+    echo "Mutation rejected: xhci-no-cid"
+
+    # The TLMM manifest with the _CID of GIO0: it would match by position 2
+    # and any other QCOMFFEB device too.
+    sed 's/^    - QCOM0F0C$/    - QCOMFFEB/' "$root/modules/platform/qcom-tlmm/qcom-tlmm.yaml" > "$temporary/tlmm-cid.yaml"
+    if cmp -s "$root/modules/platform/qcom-tlmm/qcom-tlmm.yaml" "$temporary/tlmm-cid.yaml"; then
+        echo "mutation anchor missing: tlmm-cid" >&2
+        exit 1
+    fi
+    clang "${flags[@]}" -DXHCI_MANIFEST="\"$root/modules/serial/usb/xhci/xhci.yaml\"" \
+        -DTLMM_MANIFEST="\"$temporary/tlmm-cid.yaml\"" \
+        "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/tlmm-cid"
+    if "$temporary/tlmm-cid" > "$temporary/tlmm-cid.log" 2>&1; then
+        echo "Mutation survived: tlmm-cid" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^line [0-9]+:' "$temporary/tlmm-cid.log"; then
+        cat "$temporary/tlmm-cid.log" >&2
+        echo "Mutation did not reach a test assertion: tlmm-cid" >&2
+        exit 1
+    fi
+    echo "Mutation rejected: tlmm-cid"
 
     # Build isolated copies. The working tree stays unchanged during mutation checks.
     python3 - "$root" "$temporary" <<'PYTHON'

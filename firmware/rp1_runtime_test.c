@@ -769,3 +769,11 @@ int Rp1ChildHoldsDependencies(const struct Rp1Child* child)
     CHECK(child->Consumer.Preparation == NULL);
     return 0;
 }
+
+// Controllers on RP1 children are covered by rp1_serial_test.c. None of
+// these children works as one.
+int Rp1ChildControllerInUse(const struct Rp1Child* child)
+{
+    CHECK(child->Consumer.Controller == NULL);
+    return 0;
+}
