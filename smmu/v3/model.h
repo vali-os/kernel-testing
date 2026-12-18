@@ -19,7 +19,7 @@
 #ifndef __SMMUV3_TEST_MODEL_H__
 #define __SMMUV3_TEST_MODEL_H__
 
-#include "../../../kernel/arch/aarch64/smmu/v3/private.h"
+#include "../../../kernel/arch/aarch64/iommu/smmu/v3/private.h"
 #include "../model_support.h"
 #include <assert.h>
 

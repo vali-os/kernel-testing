@@ -14,12 +14,16 @@ import pathlib
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 FIRMWARE = ROOT / 'boot/rpi/firmware'
-CONSOLE_DIRECTORY = ROOT / 'kernel/arch/aarch64/devicetree'
-DEVICETREE_DIRECTORY = ROOT / 'kernel/devicetree'
+CONSOLE_DIRECTORY = pathlib.Path(arm64_modules.module_dir('firmware-devicetree', absolute=True))
+DEVICETREE_DIRECTORY = ROOT / 'kernel/firmware/devicetree'
 
 # The early serial build gets an address that is not the default
 # 0x1c00030000, so a kernel that ignores the build setting is caught.
@@ -230,6 +234,7 @@ def build(output, console_directory, devicetree_directory, early_serial):
         command += EARLY_SERIAL_DEFINES
     for include in ['kernel/include', 'librt/libfdt/include', 'librt/libos/include', 'librt/libc/include']:
         command.extend(['-I', str(ROOT / include)])
+    command.extend(arm64_modules.include_flags())
     command.extend(['-I', str(console_directory)])
     command += [str(ROOT / 'testing/devicetree/console_test.c'), str(ROOT / 'librt/libfdt/parser.c'),
                 str(devicetree_directory / 'tree.c'), str(devicetree_directory / 'resources.c'),

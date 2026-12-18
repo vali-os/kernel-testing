@@ -39,9 +39,20 @@ typedef struct __FakeRoute {
     oserr_t        Status;
 } __FakeRoute_t;
 
-#define __FAKE_ROUTES 5
+typedef struct __FakeDtRoute {
+    uint32_t                  Phandle;
+    DMAIOMMUSim_t*            Sim;
+    uint32_t                  HardwareID;
+    uint64_t                  AddressLimit;
+    enum SHMDeviceCachePolicy CachePolicy;
+    oserr_t                   Status;
+} __FakeDtRoute_t;
+
+#define __FAKE_ROUTES    5
+#define __FAKE_DT_ROUTES 4
 
 static __FakeRoute_t           g_fakeRoutes[__FAKE_ROUTES];
+static __FakeDtRoute_t         g_fakeDtRoutes[__FAKE_DT_ROUTES];
 static oserr_t                 g_fakeWaitStatus;
 static int                     g_fakeWaitCalls;
 
@@ -76,6 +87,31 @@ ArchIommuResolvePci(
         routeOut->Unit = DMAIOMMUSimUnit(route->Sim);
         routeOut->HardwareID = route->HardwareID;
         routeOut->AddressLimit = route->AddressLimit;
+        routeOut->CachePolicy = SHMDeviceCacheCoherent;
+        return OS_EOK;
+    }
+    return OS_ENOENT;
+}
+
+oserr_t
+ArchIommuResolveDeviceTree(
+    _In_  uint32_t         phandle,
+    _Out_ DMAIOMMURoute_t* routeOut)
+{
+    assert(phandle != 0 && phandle != UINT32_MAX && routeOut != NULL);
+    for (int i = 0; i < __FAKE_DT_ROUTES; i++) {
+        const __FakeDtRoute_t* route = &g_fakeDtRoutes[i];
+
+        if (route->Phandle != phandle) {
+            continue;
+        }
+        if (route->Status != OS_EOK) {
+            return route->Status;
+        }
+        routeOut->Unit = DMAIOMMUSimUnit(route->Sim);
+        routeOut->HardwareID = route->HardwareID;
+        routeOut->AddressLimit = route->AddressLimit;
+        routeOut->CachePolicy = route->CachePolicy;
         return OS_EOK;
     }
     return OS_ENOENT;
@@ -146,6 +182,10 @@ __ResetDomainCallFakes(
     g_fakeRoutes[2] = (__FakeRoute_t) { 0x0200, otherSim, 0x20, __IOVA_LAST, OS_EOK };
     g_fakeRoutes[3] = (__FakeRoute_t) { 0x0300, sim, 0x30, __IOVA_LAST, OS_ENOTSUPPORTED };
     g_fakeRoutes[4] = (__FakeRoute_t) { 0x0101, sim, 0x10, __IOVA_LAST, OS_EOK };
+    g_fakeDtRoutes[0] = (__FakeDtRoute_t) { 100, sim, 0, __IOVA_LAST, SHMDeviceCacheNonCoherent, OS_EOK };
+    g_fakeDtRoutes[1] = (__FakeDtRoute_t) { 101, sim, 1, __IOVA_LAST, SHMDeviceCacheCoherent, OS_EOK };
+    g_fakeDtRoutes[2] = (__FakeDtRoute_t) { 102, sim, 2, __IOVA_LAST, SHMDeviceCacheUnknown, OS_EOK };
+    g_fakeDtRoutes[3] = (__FakeDtRoute_t) { 103, otherSim, 3, __IOVA_LAST, SHMDeviceCacheNonCoherent, OS_ENOTSUPPORTED };
     g_fakeWaitStatus = OS_EOK;
     g_fakeWaitCalls = 0;
 
@@ -234,7 +274,7 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.DeviceCount = DMA_DOMAIN_MAX_MEMBERS + 1;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Requesters[0].Kind = 2;
+    bad = request; bad.Requesters[0].Kind = 3;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.Requesters[0].Reserved = 1;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
@@ -724,6 +764,76 @@ __TestLeftoverDomain(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, D
 }
 
 static void
+__TestDeviceTreeRequesters(
+    _In_ DMAManager_t*  manager,
+    _In_ uuid_t         handle,
+    _In_ DMAIOMMUSim_t* sim,
+    _In_ DMAIOMMUSim_t* otherSim)
+{
+    OSDmaDomainParameters_t base;
+    OSDmaDomainParameters_t bad;
+    OSDmaDomainId_t         id = { 0 };
+    DMATranslatedDomain_t*  domain;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    memset(&base, 0, sizeof(base));
+    base.Version = DMA_ATTACHMENT_VERSION;
+    base.Host = 1;
+    base.RequesterCount = 1;
+    base.DeviceCount = 1;
+    base.AddressLimit = UINT64_MAX;
+    base.Requesters[0] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_DEVICE_TREE, .Id = 100 };
+    base.Devices[0] = 1700;
+
+    // Device Tree requesters cannot carry PCI root windows, nonzero segments,
+    // invalid phandles, or be mixed with PCI requesters.
+    bad = base;
+    bad.WindowCount = 1;
+    bad.Windows[0] = g_fakeWindows[0];
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.Requesters[0].Segment = 1;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.Requesters[0].Id = 0;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.Requesters[0].Id = UINT32_MAX;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.RequesterCount = 2;
+    bad.Requesters[1] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_PCI, .Id = 0x0100 };
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    // Unknown route cache policy, mixed cache policies across requesters, and
+    // unknown phandles are refused.
+    bad = base;
+    bad.Requesters[0].Id = 102;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
+
+    bad = base;
+    bad.RequesterCount = 2;
+    bad.Requesters[1] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_DEVICE_TREE, .Id = 101 };
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
+
+    bad = base;
+    bad.Requesters[0].Id = 999;
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOENT);
+
+    // A valid non-coherent Device Tree domain succeeds without PCI doorbells.
+    assert(ScDmaDomainCreate(handle, &base, &id) == OS_EOK && id.Value != 0);
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL && domain->CachePolicy == SHMDeviceCacheNonCoherent);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    id.Value = 0;
+    __ExpectNoDomain(manager, sim, &id);
+}
+
+static void
 __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* driver)
 {
     DMAIOMMUSim_t* sim = __CreateIOMMUSim(4096);
@@ -734,6 +844,7 @@ __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* drive
     g_current = service;
     manager = __CreateManager(&handle);
     __TestDomainCreateRefusals(manager, handle, sim, otherSim);
+    __TestDeviceTreeRequesters(manager, handle, sim, otherSim);
     __TestDomainWindows(manager, handle, sim, otherSim);
     __TestDomainLife(manager, handle, sim, otherSim);
     __TestSharedDomain(manager, handle, sim, otherSim);

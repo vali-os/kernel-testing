@@ -51,7 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "serial-console.h"
+#include <arm64/serial-console.h>
 
 // Large enough for every bundled Raspberry Pi tree.
 #define __BLOB_SIZE_MAX 262144

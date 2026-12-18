@@ -3,9 +3,12 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
 with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
     flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
              '-fasm-blocks', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
@@ -23,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
         flags += ['-isystem', str(ROOT / directory)]
     for name, hook, extra in [('shared', None, []),
                               ('x86', 'kernel/arch/x86/components/acpi.c', []),
-                              ('arm64', 'kernel/arch/aarch64/acpi/platform.c', [])]:
+                              ('arm64', arm64_modules.source('board-generic', 'board.c'), ['-D__OSCONFIG_ACPI_SUPPORT'])]:
         binary = Path(temporary) / name
         command = flags + extra + ['-DTEST_' + name.upper() + '_HOOK',
                                    str(ROOT / 'testing/acpi/early_init_test.c'),
@@ -32,7 +35,8 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
             command.append(str(ROOT / hook))
         if name == 'arm64':
             command += ['-U__amd64__', '-D__aarch64__', '-I' + str(ROOT / 'librt/libfdt/include')]
-            command += [str(ROOT / ('kernel/arch/aarch64/acpi/' + source)) for source in ['tables.c', 'madt.c', 'gtdt.c', 'fadt.c']]
+            command += arm64_modules.include_flags('cpu', 'platform', 'firmware-iort', 'firmware-acpi')
+            command += arm64_modules.sources('firmware-acpi', 'read.c', 'tables.c', 'madt.c', 'gtdt.c', 'fadt.c', absolute=True)
         subprocess.run(command + ['-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True,
                        env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})

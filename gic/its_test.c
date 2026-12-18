@@ -19,8 +19,14 @@
 #include <machine.h>
 #include <log.h>
 #include "../../kernel/components/cpu_private.h"
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/its-unit.h"
+#include <arm64/cpu.h>
+#include <arm64/gic-ids.h>
+#include <arm64/gic-its.h>
+#include <arm64/its.h>
+#include <arm64/lpi.h>
+#include <arm64/memory.h>
+#include <arm64/platform.h>
+#include "../../kernel/arch/aarch64/interrupts/gic/its/its-unit.h"
 
 #include "its_model.inc"
 
@@ -46,7 +52,7 @@ __Boot(
     if (lpisOn) {
         __ModelLpisOn();
     }
-    assert(Arm64PlatformInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
     assert(g_lockDepth == 0);
 }
 
@@ -826,7 +832,7 @@ __TestNoRecords(void)
     __ModelLpisOn();
     assert(Arm64ItsInitialize() == OS_EOOM);
     assert(g_itsUnits == NULL && g_recordCount == 0);
-    assert(Arm64PlatformInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
     assert(__LogCount(OSSYSLOGLEVEL_WARNING, "no GICv3 ITS can be used") == 1);
 }
 

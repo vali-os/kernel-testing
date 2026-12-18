@@ -17,12 +17,16 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
         '-D__OSCONFIG_ENABLE_MULTIPROCESSORS', '-D__OSCONFIG_HAS_MMIO')
     if ($arch -eq 'aarch64') {
         $flags += @('-march=armv8-a', '-mno-outline-atomics', '-D__OSCONFIG_RPI', '-D__OSCONFIG_DEVICETREE_SUPPORT')
-        $sources = @('kernel/arch/aarch64/common/interrupts.c', 'kernel/arch/aarch64/common/timer.c',
-            'kernel/arch/aarch64/rpi/interrupts.c', 'kernel/arch/aarch64/rpi/mip.c',
-            'kernel/arch/aarch64/rpi/mip-firmware.c',
-            'kernel/arch/aarch64/rpi/bcm2711-msi.c', 'kernel/arch/aarch64/rpi/bcm2711-msi-firmware.c',
-            'kernel/arch/aarch64/rpi/brcm-l2.c', 'kernel/arch/aarch64/rpi/brcm-l2-firmware.c',
-            'kernel/arch/aarch64/devicetree/gic-interrupt.c', 'kernel/firmware/devicetree/tree.c',
+        $sources = @('kernel/arch/aarch64/interrupts/interrupts.c', 'kernel/arch/aarch64/timer/timer.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/interrupts.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/mip.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/mip-firmware.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/bcm2711-msi.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/bcm2711-msi-firmware.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/brcm-l2.c',
+            'kernel/arch/aarch64/boards/rpi/interrupts/brcm-l2-firmware.c',
+            'kernel/arch/aarch64/firmware/devicetree/gic-interrupt.c',
+            'kernel/firmware/devicetree/tree.c',
             'kernel/firmware/devicetree/resources.c')
     } else {
         $flags += @('-D__OSCONFIG_ACPI_SUPPORT', '-D__OSCONFIG_HAS_LEGACY_PCI')

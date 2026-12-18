@@ -8,8 +8,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/device.h"
+#include <arm64/memory.h>
+#include <arm64/mmio.h>
+#include <arm64/platform.h>
 
 #define MODEL_FW_REVISION   0x068U
 #define MODEL_STATUS        0x040U
@@ -28,9 +29,9 @@ static void __ModelStep(void);
 
 #define __asm__ __ModelStep
 #define volatile(...) ()
-#include "../../kernel/arch/aarch64/common/output.c"
-#include "../../kernel/arch/aarch64/common/uart-pl011.c"
-#include "../../kernel/arch/aarch64/common/uart-geni.c"
+#include "../../kernel/arch/aarch64/console/output.c"
+#include "../../kernel/arch/aarch64/console/uart-pl011.c"
+#include "../../kernel/arch/aarch64/console/uart-geni.c"
 #undef volatile
 #undef __asm__
 

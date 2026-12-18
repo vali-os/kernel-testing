@@ -16,7 +16,11 @@
 #include <machine.h>
 #include <log.h>
 #include "../../kernel/components/cpu_private.h"
-#include "../../kernel/arch/aarch64/common/private.h"
+#include <arm64/cpu.h>
+#include <arm64/gic.h>
+#include <arm64/gic-ids.h>
+#include <arm64/memory.h>
+#include <arm64/platform.h>
 
 #include "gicv3_model.inc"
 

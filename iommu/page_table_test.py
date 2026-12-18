@@ -6,14 +6,18 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "testing"))
+import arm64_modules
+
 IOMMU = Path("kernel/memory/dma/iommu")
 HEADERS = Path("kernel/include/dma/iommu")
 TABLE = IOMMU / "page-table.c"
-SMMU = Path("kernel/arch/aarch64/smmu")
-FORMAT = SMMU / "stage2-format.c"
+SMMU = Path(arm64_modules.module_dir("smmu-stage2"))
+FORMAT = Path(arm64_modules.source("smmu-stage2", "stage2-format.c"))
 
 
 def prepare(output):
@@ -21,7 +25,7 @@ def prepare(output):
     # the relative includes of the sources resolve as they do in a normal build.
     paths = [IOMMU / name for name in ("page-table.c", "memory.c")]
     paths += [HEADERS / "page-table.h"]
-    paths += [SMMU / name for name in ("stage2.h", "stage2-format.c", "stage2-format.h")]
+    paths += [Path(arm64_modules.source("smmu-stage2", name)) for name in ("stage2.h", "stage2-format.c", "stage2-format.h")]
     paths += [Path("testing/iommu/page_table_test.c")]
     for source in paths:
         target = output / source
@@ -46,6 +50,7 @@ def host_run(output, mutation=None):
              "-I" + str(output / "kernel/include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / "testing/iommu/page_table_test.c", output / TABLE, output / FORMAT,
@@ -128,58 +133,58 @@ def run_mutations(output):
         ("barrier before publishing a table", TABLE,
          "unit->Barrier();", "(void)unit;"),
         ("existing leaf", TABLE,
-         "if (*leaf != DMA_IOMMU_PAGE_TABLE_EMPTY) {", "if (false) {"),
+         "if (__ReadEntry(leafTable, entrySize, leafIndex) != DMA_IOMMU_PAGE_TABLE_EMPTY) {", "if (false) {"),
         ("poll before every written page", TABLE,
-         "status = poll(pollContext);\n            if (status != OS_EOK) {\n                return status;\n            }\n\n            deviceAddress = config->DeviceAddress + mapping->InstalledBytes;\n            status = __FindLeaf(table, mapping, deviceAddress, true, &leaf);",
-         "deviceAddress = config->DeviceAddress + mapping->InstalledBytes;\n            status = __FindLeaf(table, mapping, deviceAddress, true, &leaf);"),
+         "status = poll(pollContext);\n            if (status != OS_EOK) {\n                return status;\n            }\n\n            deviceAddress = config->DeviceAddress + mapping->InstalledBytes;\n            status = __FindLeaf(table, mapping, deviceAddress, true, &leafTable, &leafIndex);",
+         "deviceAddress = config->DeviceAddress + mapping->InstalledBytes;\n            status = __FindLeaf(table, mapping, deviceAddress, true, &leafTable, &leafIndex);"),
         ("poll before every cleared page", TABLE,
          "status = poll(pollContext);\n        if (status != OS_EOK) {\n            return status;\n        }\n\n        deviceAddress = mapping->Config->DeviceAddress",
          "deviceAddress = mapping->Config->DeviceAddress"),
         ("record installed prefix", TABLE,
          "mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;", "mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;"),
         ("clear removed leaf", TABLE,
-         "*leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;", "(void)leaf;"),
+         "status = __WriteEntry(table, leafTable, entrySize, leafIndex, DMA_IOMMU_PAGE_TABLE_EMPTY);", "status = OS_EOK;"),
         ("clear from the end of the prefix", TABLE,
          "mapping->InstalledBytes - DMA_IOMMU_PAGE_SIZE;", "mapping->InstalledBytes;"),
         ("shrink installed prefix", TABLE,
          "mapping->InstalledBytes -= DMA_IOMMU_PAGE_SIZE;", "mapping->InstalledBytes = 0;"),
         ("leaf output address", TABLE,
-         "config->Extents[index].Address + extentOffset,\n", "config->Extents[index].Address,\n"),
+         "physicalAddress = config->Extents[index].Address + extentOffset;", "physicalAddress = config->Extents[index].Address;"),
 
-        # Geometry: the shift of each depth comes from the level count.
+        # Geometry: the shift of each depth comes from the level count and bits per level.
         ("shift formula", TABLE,
-         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth)",
-         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - depth)"),
+         "__FormatLevelBits(format) * (format->Levels - 1U - depth)",
+         "__FormatLevelBits(format) * (format->Levels - depth)"),
         ("shift formula of a fixed 4-level walk", TABLE,
-         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth)",
-         "DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (3U - depth)"),
+         "__FormatLevelBits(format) * (format->Levels - 1U - depth)",
+         "__FormatLevelBits(format) * (3U - depth)"),
         ("walk depth", TABLE,
-         "for (depth = 0; depth < format->Levels - 1U; depth++) {\n        entry =",
-         "for (depth = 0; depth < 3U; depth++) {\n        entry ="),
+         "for (depth = 0; depth < format->Levels - 1U; depth++) {\n        index =",
+         "for (depth = 0; depth < 3U; depth++) {\n        index ="),
         ("leaf index", TABLE,
-         "*leafOut = &current[(address >> DMA_IOMMU_PAGE_SHIFT)", "*leafOut = &current[(address >> 21U)"),
+         "*leafIndexOut = (address >> DMA_IOMMU_PAGE_SHIFT) & levelMask;", "*leafIndexOut = (address >> 21U) & levelMask;"),
 
         # The format callbacks, each ignored or given the wrong level.
         ("EncodeTable ignored", TABLE,
-         "*entry = unit->Format->EncodeTable(page->Block.PhysicalAddress, level);",
-         "*entry = page->Block.PhysicalAddress | 3ULL;"),
+         "encoded = unit->Format->EncodeTable(page->Block.PhysicalAddress, level);",
+         "encoded = page->Block.PhysicalAddress | 3ULL;"),
         ("EncodeTable with the next level", TABLE,
          "EncodeTable(page->Block.PhysicalAddress, level);", "EncodeTable(page->Block.PhysicalAddress, level + 1U);"),
         ("EncodeTable with the root level", TABLE,
          "EncodeTable(page->Block.PhysicalAddress, level);", "EncodeTable(page->Block.PhysicalAddress, 0);"),
         ("EncodeLeaf ignored", TABLE,
-         "*leaf = format->EncodeLeaf(\n                config->Extents[index].Address + extentOffset,\n"
-         "                config->Direction,\n                config->Kind\n            );",
-         "(void)format;\n            *leaf = (config->Extents[index].Address + extentOffset) | 3ULL;"),
+         "encoded = format->EncodeLeaf(\n                    physicalAddress,\n"
+         "                    config->Direction,\n                    config->Kind\n                );",
+         "(void)format;\n                encoded = physicalAddress | 3ULL;"),
         ("EncodeLeaf with the wrong direction", TABLE,
-         "                config->Direction,\n                config->Kind\n",
-         "                DMABidirectional,\n                config->Kind\n"),
+         "                    physicalAddress,\n                    config->Direction,\n                    config->Kind\n",
+         "                    physicalAddress,\n                    DMABidirectional,\n                    config->Kind\n"),
         ("EncodeLeaf with the RAM kind", TABLE,
-         "                config->Direction,\n                config->Kind\n",
-         "                config->Direction,\n                DMAIOMMUPageRam\n"),
+         "                    physicalAddress,\n                    config->Direction,\n                    config->Kind\n",
+         "                    physicalAddress,\n                    config->Direction,\n                    DMAIOMMUPageRam\n"),
         ("EncodeLeaf with the device register kind", TABLE,
-         "                config->Direction,\n                config->Kind\n",
-         "                config->Direction,\n                DMAIOMMUPageDeviceRegister\n"),
+         "                    physicalAddress,\n                    config->Direction,\n                    config->Kind\n",
+         "                    physicalAddress,\n                    config->Direction,\n                    DMAIOMMUPageDeviceRegister\n"),
         ("page kind check", TABLE,
          "if (config->Kind != DMAIOMMUPageRam && config->Kind != DMAIOMMUPageDeviceRegister) {", "if (false) {"),
         ("IsTable ignored", TABLE,
@@ -187,24 +192,40 @@ def run_mutations(output):
         ("IsTable with the root level", TABLE,
          "if (!unit->Format->IsTable(entry, level)) {", "if (!unit->Format->IsTable(entry, 0)) {"),
         ("IsTable level passed from the walk", TABLE,
-         "status = __FollowTableEntry(table, *entry, depth, &current);",
-         "status = __FollowTableEntry(table, *entry, depth + 1U, &current);"),
+         "status = __FollowTableEntry(table, entry, depth, &current);",
+         "status = __FollowTableEntry(table, entry, depth + 1U, &current);"),
         ("EncodeTable level passed from the walk", TABLE,
-         "status = __LinkSparePage(table, mapping, entry, depth);",
-         "status = __LinkSparePage(table, mapping, entry, 0);"),
+         "status = __LinkSparePage(table, mapping, current, index, depth);",
+         "status = __LinkSparePage(table, mapping, current, index, 0);"),
         ("GetAddress ignored", TABLE,
          "physical = unit->Format->GetAddress(entry);", "physical = entry & 0x0000FFFFFFFFF000ULL;"),
         ("GetAddress replaced by the raw entry", TABLE,
          "physical = unit->Format->GetAddress(entry);", "physical = entry;"),
 
-        # The Levels check at table creation.
+        # The Levels, entry width and leaf size hint checks at table creation.
         ("Levels validation", TABLE,
          "if (format->Levels < DMA_IOMMU_PAGE_TABLE_MIN_LEVELS || format->Levels > DMA_IOMMU_PAGE_TABLE_MAX_LEVELS) {",
          "if (false) {"),
         ("fewest levels", HEADERS / "page-table.h",
-         "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 3U", "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 2U"),
+         "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 2U", "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 1U"),
         ("most levels", HEADERS / "page-table.h",
          "#define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 6U", "#define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 5U"),
+        ("entry size and level bits pairing", TABLE,
+         "if ((size_t)DMA_IOMMU_PAGE_SIZE != ((size_t)1U << levelBits) * entrySize) {", "if (false) {"),
+        ("32-bit entry width", TABLE,
+         "return format->EntrySize == 0 ? 8U : format->EntrySize;", "return 8U;"),
+        ("10-bit level indexing", TABLE,
+         "return format->LevelBits == 0 ? DMA_IOMMU_PAGE_TABLE_LEVEL_BITS : format->LevelBits;",
+         "return DMA_IOMMU_PAGE_TABLE_LEVEL_BITS;"),
+        ("leaf hint device alignment", TABLE,
+         "uint64_t offsetInRun = deviceAddress & (size - 1ULL);",
+         "(void)deviceAddress;\n        uint64_t offsetInRun = 0;"),
+        ("leaf hint physical alignment", TABLE,
+         "(physicalAddress & (size - 1ULL)) == offsetInRun &&", "((void)physicalAddress, true) &&"),
+        ("leaf hint extent start", TABLE,
+         "extentOffset >= offsetInRun &&", "true &&"),
+        ("leaf hint extent end", TABLE,
+         "extentLength - (extentOffset - offsetInRun) >= size) {", "((void)extentLength, true)) {"),
         ("address limit fits the levels", TABLE,
          "if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {", "if (false) {"),
         ("address limit one bit short", TABLE,
@@ -223,11 +244,11 @@ def run_mutations(output):
          "    __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);\n    unit->Barrier();\n",
          "    unit->Barrier();\n    __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);\n"),
         ("flush the parent entry", TABLE,
-         "    __FlushEntries(table, entry, sizeof(*entry));\n", ""),
+         "    __FlushEntries(table, __EntryPointer(parentTable, entrySize, entryIndex), entrySize);\n", ""),
         ("flush a written leaf", TABLE,
-         "            __FlushEntries(table, leaf, sizeof(*leaf));\n", ""),
+         "            __FlushEntries(table, __EntryPointer(leafTable, entrySize, leafIndex), entrySize);\n", ""),
         ("flush a cleared leaf", TABLE,
-         "        __FlushEntries(table, leaf, sizeof(*leaf));\n        mapping->InstalledBytes -=",
+         "        __FlushEntries(table, __EntryPointer(leafTable, entrySize, leafIndex), entrySize);\n        mapping->InstalledBytes -=",
          "        mapping->InstalledBytes -="),
         ("flush context", TABLE,
          "unit->Flush(unit->Context, (const void*)entries, length);", "unit->Flush(NULL, (const void*)entries, length);"),
@@ -249,10 +270,11 @@ def run_mutations(output):
          "for (level = 0; level + 1U < unit->Format->Levels; level++) {",
          "for (level = 0; level + 2U < unit->Format->Levels; level++) {"),
         ("read leaf index", TABLE,
-         "*entryOut = current[(deviceAddress >> DMA_IOMMU_PAGE_SHIFT)", "*entryOut = current[(deviceAddress >> 21U)"),
+         "*entryOut = __ReadEntry(current, entrySize, (deviceAddress >> DMA_IOMMU_PAGE_SHIFT) & levelMask);",
+         "*entryOut = __ReadEntry(current, entrySize, (deviceAddress >> 21U) & levelMask);"),
         ("read leaf table index", TABLE,
-         "entry = current[(deviceAddress >> __LevelShift(unit->Format, level))",
-         "entry = current[(deviceAddress >> __LevelShift(unit->Format, 0))"),
+         "(deviceAddress >> __LevelShift(unit->Format, level)) & __IndexMask(unit->Format, level)",
+         "(deviceAddress >> __LevelShift(unit->Format, 0)) & __IndexMask(unit->Format, level)"),
 
         # The Arm format as the builder uses it. Its own test checks the bits.
         ("Arm table entry type", FORMAT,
@@ -265,13 +287,13 @@ def run_mutations(output):
 
         # A root of several joined pages.
         ("root index mask", TABLE,
-         "return ((uint64_t)DMA_IOMMU_PAGE_TABLE_ENTRIES << format->RootPageShift) - 1U;",
-         "return DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U;"),
+         "return (entries << format->RootPageShift) - 1U;",
+         "return entries - 1U;"),
         ("root index mask in the walk", TABLE,
-         "entry = &current[(address >> __LevelShift(format, depth)) & __IndexMask(format, depth)];",
-         "entry = &current[(address >> __LevelShift(format, depth)) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];"),
+         "index = (address >> __LevelShift(format, depth)) & __IndexMask(format, depth);",
+         "index = (address >> __LevelShift(format, depth)) & levelMask;"),
         ("root index mask in a leaf read", TABLE,
-         "& __IndexMask(unit->Format, level)];", "& (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];"),
+         "& __IndexMask(unit->Format, level)", "& levelMask"),
         ("root size", TABLE,
          "return (size_t)DMA_IOMMU_PAGE_SIZE << format->RootPageShift;", "return DMA_IOMMU_PAGE_SIZE;"),
         ("root aligned to its size", TABLE,

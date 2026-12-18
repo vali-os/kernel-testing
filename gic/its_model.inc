@@ -994,15 +994,20 @@ __ReadSystem(
     return 0;
 }
 
+#undef ARM64_READ_SYSTEM
+#undef ARM64_RELAX
+#define ARM64_READ_SYSTEM(name, value) ((value) = __ReadSystem(#name))
+#define ARM64_RELAX()                  ((void)0)
 #define GIC_READ_SYSTEM(name, value) ((value) = __ReadSystem(#name))
 #define GIC_RELAX()                  ((void)0)
 #define ITS_BARRIER()                __Record(ModelBarrier, -1, 0, 0)
-#include "../../kernel/arch/aarch64/common/gic-wait.c"
-#include "../../kernel/arch/aarch64/common/gicv3-lpi.c"
-#include "../../kernel/arch/aarch64/common/its.c"
-#include "../../kernel/arch/aarch64/common/its-commands.c"
-#include "../../kernel/arch/aarch64/common/its-device.c"
-#include "../../kernel/arch/aarch64/common/platform.c"
+#include "../../kernel/arch/aarch64/cpu/poll.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/lpi/lpi.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/its/its.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/its/its-commands.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/its/its-device.c"
+#include "../../kernel/arch/aarch64/platform/platform.c"
+#include "../../kernel/arch/aarch64/boards/generic/interrupts.c"
 
 // The MADT descriptions of the units.
 static Arm64ItsDescription_t g_descriptions[MODEL_ITS_UNITS];

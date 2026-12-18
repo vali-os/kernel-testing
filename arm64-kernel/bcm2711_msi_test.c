@@ -10,13 +10,12 @@
 #define INTERRUPT_MIP_HOST_TEST
 #include "../interrupt_registration_test.c"
 #undef main
-#define __VALI_AARCH64_PRIVATE_H__
-#define __VALI_AARCH64_DEVICE_H__
+#define __VALI_ARM64_MEMORY_H__
 #include <ddk/io.h>
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)
 uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
-#include "../../kernel/arch/aarch64/rpi/bcm2711-msi.c"
+#include "../../kernel/arch/aarch64/boards/rpi/interrupts/bcm2711-msi.c"
 
 static uint32_t g_registers[BCM2711_MSI_REGISTER_LENGTH / 4];
 static unsigned int g_writes;

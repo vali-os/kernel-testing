@@ -6,12 +6,16 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-SHARED = Path("kernel/arch/aarch64/smmu")
+sys.path.insert(0, str(ROOT / "testing"))
+import arm64_modules
+
+SHARED = Path(arm64_modules.module_dir("smmu-stage2"))
 IOMMU = Path("kernel/memory/dma/iommu")
-BACKEND = SHARED / "mmu500"
+BACKEND = Path(arm64_modules.module_dir("smmu-mmu500"))
 TESTS = Path("testing/smmu/mmu500")
 MUTEX = """#ifndef __VALI_MUTEX_H__
 #define __VALI_MUTEX_H__
@@ -29,16 +33,18 @@ void MutexUnlock(Mutex_t*);
 def prepare(output):
     # Mutations run on a source copy. Relative private includes retain their
     # normal layout; no build ever patches the working tree to inject a fault.
-    paths = list((ROOT / BACKEND).glob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
-    paths += [ROOT / ("kernel/arch/aarch64/smmu/" + name) for name in
-              ("stage2.h", "stage2-format.c", "stage2-format.h", "description.h", "mmio.h")]
+    paths = list((ROOT / BACKEND).rglob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
+    paths += [ROOT / arm64_modules.source("smmu-stage2", "stage2.h"),
+              ROOT / arm64_modules.source("smmu-stage2", "stage2-format.c"),
+              ROOT / arm64_modules.source("smmu-stage2", "stage2-format.h"),
+              ROOT / arm64_modules.source("platform", "smmu.h"),
+              ROOT / arm64_modules.source("cpu", "mmio.h")]
     paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
                                                "mapping.c", "page-table.c",
                                                "unit-base.c", "unit.c")]
     paths += [ROOT / ("kernel/memory/dma/" + name) for name in
               ("private.h", "iova.h")]
-    paths += [ROOT / "kernel/arch/aarch64/common/device.h",
-              ROOT / "testing/smmu/model_support.h"]
+    paths += [ROOT / "testing/smmu/model_support.h"]
     for source in paths:
         target = output / source.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -63,10 +69,11 @@ def host_run(output, mutation=None):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / BACKEND).glob("*.c")) + list((output / TESTS).glob("*.c"))
-    sources += [output / SHARED / "stage2-format.c"]
+    sources += [output / arm64_modules.source("smmu-stage2", "stage2-format.c")]
     sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
                                                    "unit-base.c", "unit.c")]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
@@ -93,18 +100,24 @@ def compile_target(output):
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
-    shared = [ROOT / SHARED / "stage2-format.c"]
+    flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
+    shared = [ROOT / arm64_modules.source("smmu-stage2", "stage2-format.c")]
     shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
                                                 "unit-base.c")]
     for source in list((ROOT / BACKEND).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
-    for name in ("smmu500", "private", "registers", "fwstate"):
+    for name in ("private", "registers"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / BACKEND / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("mmio", "stage2-format"):
+    for public_header in ("smmu500", "smmu500-fwstate"):
         header = output / "header.c"
-        header.write_text('#include "' + str(ROOT / SHARED / (name + ".h")) + '"\n')
+        header.write_text('#include <arm64/' + public_header + '.h>\n')
+        subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
+    for header_path in (arm64_modules.source("cpu", "mmio.h", absolute=True),
+                        arm64_modules.source("smmu-stage2", "stage2-format.h", absolute=True)):
+        header = output / "header.c"
+        header.write_text('#include "' + header_path + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
     for name in ("backend", "boot-units", "deadline", "mapping", "memory", "page-table", "unit-base"):
         header = output / "header.c"
@@ -270,7 +283,7 @@ def run_mutations(output):
         ('record installed prefix', IOMMU / 'page-table.c',
          'mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;'),
         ('clear removed leaf', IOMMU / 'page-table.c',
-         '*leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;', '(void)leaf;'),
+         'status = __WriteEntry(table, leafTable, entrySize, leafIndex, DMA_IOMMU_PAGE_TABLE_EMPTY);', 'status = OS_EOK;'),
         ('complete removal invalidation', IOMMU / 'mapping.c',
          'mapping->Phase = DMAIOMMUTableMappingInvalidate;',
          'mapping->Phase = DMAIOMMUTableMappingRemoved; return OS_EOK;'),
@@ -400,8 +413,8 @@ def run_mutations(output):
         ('SL0 from the start level', BACKEND / 'context.c',
          '((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << 6)', '(2U << 6)'),
         ('root index uses the joined pages', IOMMU / 'page-table.c',
-         'return ((uint64_t)DMA_IOMMU_PAGE_TABLE_ENTRIES << format->RootPageShift) - 1U;',
-         'return DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U;'),
+         'return (entries << format->RootPageShift) - 1U;',
+         'return entries - 1U;'),
     )
     for mutation in mutations:
         host_run(output, mutation)

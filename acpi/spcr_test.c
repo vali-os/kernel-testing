@@ -1,13 +1,12 @@
 #include <acpi.h>
-#include <arch/output.h>
+#include <arm64/acpi.h>
+#include <arm64/mmio.h>
+#include <arm64/platform.h>
 #include <log.h>
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/uart.h"
-#include "../../kernel/arch/aarch64/acpi/spcr.h"
 
 struct Arm64Platform g_arm64Platform;
 // ACPI_TABLE_SPCR ends in the revision 4 namespace string, a flexible array,
@@ -22,23 +21,10 @@ static union {
 #define SPCR_REVISION2_LENGTH 80
 _Static_assert(offsetof(ACPI_TABLE_SPCR, PreciseBaudrate) == SPCR_REVISION2_LENGTH, "revision 2 SPCR length");
 static unsigned int g_queries;
-static unsigned int g_serialCalls;
-static unsigned int g_flushes;
 static oserr_t g_tableStatus;
-static oserr_t g_serialStatus;
 
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
-void LogFlush(void) { g_flushes++; }
-oserr_t SerialPortInitialize(void)
-{
-    assert(g_arm64Platform.Uart == g_fixture.Table.SerialPort.Address);
-    // Each UART kind maps at least the registers its backend uses.
-    assert(g_arm64Platform.UartLength == (g_arm64Platform.UartKind == Arm64UartGeni ?
-        ARM64_GENI_REGION_MINIMUM : ARM64_UART_REGION_MINIMUM));
-    assert(g_queries == 1); // The table was read before the device setup.
-    g_serialCalls++;
-    return g_serialStatus;
-}
+
 // The kernel's table reader keeps tables mapped for good, so nothing is
 // released.
 oserr_t AcpiTableFind(const char* signature, uint32_t instance, const ACPI_TABLE_HEADER** output)
@@ -64,9 +50,8 @@ static void __Reset(void)
 {
     memset(&g_fixture, 0, sizeof(g_fixture));
     memset(&g_arm64Platform, 0, sizeof(g_arm64Platform));
-    g_queries = g_serialCalls = g_flushes = 0;
+    g_queries = 0;
     g_tableStatus = OS_EOK;
-    g_serialStatus = OS_EOK;
     memcpy(g_fixture.Table.Header.Signature, "SPCR", 4);
     g_fixture.Table.Header.Length = SPCR_REVISION2_LENGTH;
     g_fixture.Table.Header.Revision = 2;
@@ -78,27 +63,35 @@ static void __Reset(void)
     g_fixture.Table.FlowControl = 2;
     __Checksum();
 }
+static void __Accepted(enum Arm64UartKind kind, uint64_t minLength)
+{
+    assert(Arm64AcpiReadConsole(&g_arm64Platform) == OS_EOK);
+    assert(g_queries == 1);
+    assert(g_arm64Platform.Uart == g_fixture.Table.SerialPort.Address);
+    assert(g_arm64Platform.UartKind == kind);
+    assert(g_arm64Platform.UartLength == minLength);
+}
 static void __Rejected(void)
 {
-    Arm64AcpiInitializeConsole();
+    assert(Arm64AcpiReadConsole(&g_arm64Platform) != OS_EOK);
     assert(g_queries == 1);
-    assert(!g_serialCalls && !g_flushes && !g_arm64Platform.Uart);
+    assert(!g_arm64Platform.Uart && !g_arm64Platform.UartLength && g_arm64Platform.UartKind == Arm64UartPl011);
 }
 int main(void)
 {
+    assert(Arm64AcpiReadConsole(NULL) == OS_EINVALPARAMS);
     __Reset();
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_flushes == 1 && g_queries == 1);
+    __Accepted(Arm64UartPl011, ARM64_UART_REGION_MINIMUM);
     __Reset();
     g_fixture.Table.Header.Revision = 4;
     g_fixture.Table.Header.Length = sizeof(g_fixture);
     g_fixture.Table.SerialPort.AccessWidth = 0;
     g_fixture.Table.SerialPort.BitWidth = 0;
     __Checksum();
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_flushes == 1);
+    __Accepted(Arm64UartPl011, ARM64_UART_REGION_MINIMUM);
     __Reset(); g_tableStatus = OS_ENOENT;
-    Arm64AcpiInitializeConsole(); assert(g_queries == 1 && !g_serialCalls);
+    assert(Arm64AcpiReadConsole(&g_arm64Platform) == OS_ENOENT);
+    assert(g_queries == 1 && !g_arm64Platform.Uart);
     __Reset(); g_fixture.Table.Header.Length = sizeof(ACPI_TABLE_HEADER); __Rejected();
     __Reset(); g_fixture.Table.Header.Length = SPCR_REVISION2_LENGTH - 1; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.Header.Revision = 1; __Checksum(); __Rejected();
@@ -109,22 +102,13 @@ int main(void)
     // The Qualcomm GENI UART types (0x11 and 0x13, only the clock differs)
     // select the GENI backend, with the GENI register region.
     __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ; __Checksum();
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_flushes == 1 && g_arm64Platform.UartKind == Arm64UartGeni);
-    assert(g_arm64Platform.UartLength == ARM64_GENI_REGION_MINIMUM);
+    __Accepted(Arm64UartGeni, ARM64_GENI_REGION_MINIMUM);
     __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_1_8432MHZ; __Checksum();
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_arm64Platform.UartKind == Arm64UartGeni);
+    __Accepted(Arm64UartGeni, ARM64_GENI_REGION_MINIMUM);
     // The same access size mistake as on a Snapdragon laptop's GENI console.
     __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ;
     g_fixture.Table.SerialPort.AccessWidth = 32; __Checksum();
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_arm64Platform.UartKind == Arm64UartGeni);
-    // A failed setup leaves no console and goes back to the PL011 default.
-    __Reset(); g_fixture.Table.InterfaceType = ACPI_DBG2_SDM845_7_372MHZ; __Checksum();
-    g_serialStatus = OS_ETIMEOUT;
-    Arm64AcpiInitializeConsole();
-    assert(!g_flushes && !g_arm64Platform.Uart && g_arm64Platform.UartKind == Arm64UartPl011);
+    __Accepted(Arm64UartGeni, ARM64_GENI_REGION_MINIMUM);
 #else
     // Without VALI_ARM64_GENI_CONSOLE the GENI types are an unsupported
     // console: nothing is mapped, and the boot goes on without serial.
@@ -141,17 +125,13 @@ int main(void)
     // Firmware that puts the bit width (32) in the access size byte is
     // accepted, but only together with a 32-bit register.
     __Reset(); g_fixture.Table.SerialPort.AccessWidth = 32; __Checksum();
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && g_arm64Platform.Uart == 0x9000000);
+    __Accepted(Arm64UartPl011, ARM64_UART_REGION_MINIMUM);
     __Reset(); g_fixture.Table.SerialPort.AccessWidth = 32; g_fixture.Table.SerialPort.BitWidth = 8; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.AccessWidth = 32; g_fixture.Table.SerialPort.BitWidth = 0; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.AccessWidth = 4; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.BitWidth = 8; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.SerialPort.Address++; __Checksum(); __Rejected();
     __Reset(); g_fixture.Table.FlowControl = 4; __Checksum(); __Rejected();
-    __Reset(); g_serialStatus = OS_EOOM;
-    Arm64AcpiInitializeConsole();
-    assert(g_serialCalls == 1 && !g_flushes && !g_arm64Platform.Uart && !g_arm64Platform.UartLength);
     puts("SPCR validation and console publication: PASS");
     return 0;
 }

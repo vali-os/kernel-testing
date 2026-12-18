@@ -315,7 +315,7 @@ __CatalogueFailures(void)
         oserr_t status;
 
         g_failAfter = failure;
-        status = ArmIortCreate(&catalogue);
+        status = __CreateIort(&catalogue);
         if (status == OS_EOK) {
             status = ArmSMMUDiscoverIort(catalogue, &dma);
             if (status == OS_EOK) ArmSMMUDiscoveryDestroy(&dma);
@@ -329,8 +329,8 @@ __CatalogueFailures(void)
     assert(failures == 7);
     g_failAfter = -1;
     catalogue = __Catalogue();
-    assert(ArmIortCreate(&catalogue) == OS_EBUSY);
-    assert(ArmIortCreate(NULL) == OS_EINVALPARAMS);
+    assert(__CreateIort(&catalogue) == OS_EBUSY);
+    assert(__CreateIort(NULL) == OS_EINVALPARAMS);
     assert(ArmSMMUDiscoverIort(NULL, &dma) == OS_EINVALPARAMS);
     assert(ArmSMMUDiscoverIort(catalogue, NULL) == OS_EINVALPARAMS);
     assert(ArmSMMUDiscoverIort(catalogue, &dma) == OS_EOK);
@@ -362,9 +362,9 @@ __SharedCatalogue(void)
             __Finish();
             assert(ArmIortGetCatalogue(&first) == OS_ENOENT && first == NULL);
             if (missing) g_tableStatus = OS_ENOENT;
-            assert(ArmIortInitialize() == (missing ? OS_ENOENT : OS_EOK));
+            assert(__InitIort() == (missing ? OS_ENOENT : OS_EOK));
             g_tableStatus = OS_EUNKNOWN;
-            assert(ArmIortInitialize() == (missing ? OS_ENOENT : OS_EOK));
+            assert(__InitIort() == (missing ? OS_ENOENT : OS_EOK));
             assert(g_getCalls == before + 1);
             assert(ArmIortGetCatalogue(NULL) == OS_EINVALPARAMS);
             if (missing) {

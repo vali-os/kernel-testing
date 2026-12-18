@@ -22,7 +22,7 @@
 // SMMU units are faked and count their queries. The namespace half (_CCA and
 // _DMA) is deviced's, see pci_dma_walk_test.c.
 #ifndef ARM64_PCI_DMA_SOURCE
-#define ARM64_PCI_DMA_SOURCE "../../kernel/arch/aarch64/acpi/pci-dma.c"
+#define ARM64_PCI_DMA_SOURCE "../../kernel/arch/aarch64/iommu/smmu/pci-dma.c"
 #endif
 #include ARM64_PCI_DMA_SOURCE
 #include <assert.h>

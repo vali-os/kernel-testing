@@ -9,9 +9,13 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root / 'testing'))
+import arm64_modules
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
@@ -19,9 +23,9 @@ args = parser.parse_args()
 host_flags = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fms-extensions',
               '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-no-pie',
               '-DKERNELAPI=', '-DKERNELABI=']
-for include in ['boot/include', 'librt/libos/include', 'librt/libc/include',
-                'kernel/arch/aarch64/common']:
+for include in ['boot/include', 'librt/libos/include', 'librt/libc/include']:
     host_flags += ['-I', str(root / include)]
+host_flags += arm64_modules.include_flags(private=('memory',))
 # Arm64BootMemoryFirstMatch logs through <debug.h>. The test counts the messages.
 host_flags += ['-I', str(root / 'kernel/include')]
 
@@ -37,6 +41,7 @@ for include in ['librt/libfdt/include', 'kernel/include', 'boot/include', 'librt
                 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
                 'librt/libacpi/source/include']:
     qemu_flags += ['-I' + str(root / include)]
+qemu_flags += arm64_modules.include_flags(private=('memory',))
 
 mutations = [
     ('RAM above the limit accepted', '            if (end > identityLimit) {', '            if (0) {'),
@@ -99,7 +104,7 @@ def run_host(source, binary, extra=()):
 
 with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
     temporary = Path(temporary)
-    source = root / 'kernel/arch/aarch64/common/boot-memory.c'
+    source = Path(arm64_modules.source('memory', 'boot-memory.c', absolute=True))
     result = run_host(source, temporary / 'test')
     print(result.stdout.decode(), end='')
     if result.returncode:
@@ -107,7 +112,7 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
 
     tables = temporary / 'tables'
     subprocess.run(qemu_flags + [str(root / 'testing/arm64-kernel/boot_tables_test.c'), str(source),
-                                 str(root / 'kernel/arch/aarch64/common/device.c'),
+                                 arm64_modules.source('memory', 'device.c', absolute=True),
                                  '-o', str(tables)], check=True)
     subprocess.run(['qemu-aarch64', str(tables)], check=True, timeout=60)
 
@@ -116,8 +121,7 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
         for name, old, new in mutations:
             assert original.count(old) == 1, name
             mutant = temporary / 'boot-memory.c'
-            mutant.write_text(original.replace(old, new).replace(
-                '#include "boot-memory.h"', '#include "' + str(source.parent / 'boot-memory.h') + '"'))
+            mutant.write_text(original.replace(old, new))
             # A mutant may leave a parameter unused, which is not what is tested.
             result = run_host(mutant, temporary / 'mutant', ['-Wno-error'])
             assert result.returncode != 0 and b'failed at' in result.stdout, name

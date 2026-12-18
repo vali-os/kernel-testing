@@ -30,15 +30,14 @@
 #define INTERRUPT_MIP_HOST_TEST
 #include "../interrupt_registration_test.c"
 #undef main
-#define __VALI_AARCH64_PRIVATE_H__
-#define __VALI_AARCH64_DEVICE_H__
+#define __VALI_ARM64_MEMORY_H__
 #include <ddk/io.h>
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)
 uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
 // test_brcm_l2.py swaps in mutated copies of brcm-l2.c.
 #ifndef BRCM_L2_SOURCE
-#define BRCM_L2_SOURCE "../../kernel/arch/aarch64/rpi/brcm-l2.c"
+#define BRCM_L2_SOURCE "../../kernel/arch/aarch64/boards/rpi/interrupts/brcm-l2.c"
 #endif
 #include BRCM_L2_SOURCE
 

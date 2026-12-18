@@ -8,20 +8,28 @@ import re
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 
 import discovery_test
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "testing"))
+import arm64_modules
+
 OK, ABSENT, INVALID, UNSUPPORTED = 0, 3, 4, 8
 MAX64 = (1 << 64) - 1
 MAX32 = (1 << 32) - 1
-SOURCES = ("testing/smmu/devicetree_test.c", "kernel/arch/aarch64/smmu/discovery.c",
-           "kernel/arch/aarch64/smmu/devicetree.c", "kernel/arch/aarch64/smmu/devicetree-unit.c",
-           "kernel/arch/aarch64/smmu/devicetree-route.c", "kernel/arch/aarch64/devicetree/gic-interrupt.c",
+SOURCES = ("testing/smmu/devicetree_test.c",
+           arm64_modules.source("smmu-discovery", "discovery.c"),
+           arm64_modules.source("smmu-devicetree", "discover.c"),
+           arm64_modules.source("smmu-devicetree", "unit.c"),
+           arm64_modules.source("smmu-devicetree", "route.c"),
+           arm64_modules.source("firmware-devicetree", "gic-interrupt.c"),
            "kernel/firmware/devicetree/tree.c",
            "kernel/firmware/devicetree/resources.c", "librt/libfdt/parser.c", "librt/libfdt/dma.c",
-           "kernel/firmware/paths.c")
+           "kernel/firmware/paths.c",
+           arm64_modules.source("smmu-table", "table.c"))
 
 
 def cells(*values):
@@ -275,6 +283,7 @@ def build(output, replacement=None):
     for directory in ("testing/include", "kernel/include", "librt/libos/include", "librt/libfdt/include",
                       "librt/libddk/include", "librt/libds/include", "boot/include"):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags()
     sources = [str(replacement[1]) if replacement and source == replacement[0] else str(ROOT / source)
                for source in SOURCES]
     binary = output / "devicetree-test"

@@ -293,7 +293,7 @@ __TestFragmentation(void)
     g_failHeap = true;
     for (size_t i = 0; i < 512; i++) {
         assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 0, &blocks[i]) == OS_EOK);
-        assert(blocks[i].PhysicalAddress == i * __PAGE);
+        assert(blocks[i].PhysicalAddress == memory.Allocation.PhysicalBase + i * __PAGE);
         memset(blocks[i].VirtualAddress, 0x5a, __PAGE);
     }
     assert(DMAIOMMUMemoryAllocate(&memory, __PAGE, 0, &output) == OS_EOOM);

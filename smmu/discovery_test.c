@@ -19,9 +19,9 @@
 // Every lookup receives an exactly sized allocation, released before queries.
 // Fixture builders use wire offsets directly so a wrong production structure
 // size cannot silently produce matching test input. Sizes are bytes.
-#include "../../kernel/arch/aarch64/smmu/discovery.h"
-#include "../../kernel/arch/aarch64/acpi/tables.h"
-#include "../../kernel/arch/aarch64/acpi/iort.h"
+#include <arm64/smmu-discovery.h>
+#include <arm64/acpi.h>
+#include <arm64/iort.h>
 #include <dma/iommu.h>
 #include <os/types/acpi_pci.h>
 #include <os/types/interrupt.h>
@@ -314,6 +314,38 @@ __Finish(void)
 }
 
 static oserr_t
+__CreateIort(ArmIortCatalogue_t** catalogueOut)
+{
+    const ACPI_TABLE_HEADER* header = NULL;
+    oserr_t                  status;
+
+    if (catalogueOut == NULL) {
+        return ArmIortCreate(NULL, NULL);
+    }
+    if (*catalogueOut != NULL) {
+        return ArmIortCreate((const ACPI_TABLE_HEADER*)g_table, catalogueOut);
+    }
+    status = Arm64AcpiGetTable(ACPI_SIG_IORT, sizeof(ACPI_TABLE_IORT), &header);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return ArmIortCreate(header, catalogueOut);
+}
+
+static oserr_t
+__InitIort(void)
+{
+    const ACPI_TABLE_HEADER* header = NULL;
+    oserr_t                  status;
+
+    if (ArmIortIsInitialized()) {
+        return ArmIortInitialize(NULL, OS_EOK);
+    }
+    status = Arm64AcpiGetTable(ACPI_SIG_IORT, sizeof(ACPI_TABLE_IORT), &header);
+    return ArmIortInitialize(header, status);
+}
+
+static oserr_t
 __DiscoverAcpi(ArmSMMUDiscovery_t** discoveryOut)
 {
     ArmIortCatalogue_t* catalogue = NULL;
@@ -321,7 +353,7 @@ __DiscoverAcpi(ArmSMMUDiscovery_t** discoveryOut)
 
     if (discoveryOut == NULL) return OS_EINVALPARAMS;
     if (*discoveryOut != NULL) return OS_EBUSY;
-    status = ArmIortCreate(&catalogue);
+    status = __CreateIort(&catalogue);
     if (status != OS_EOK) return status;
     status = ArmSMMUDiscoverIort(catalogue, discoveryOut);
     ArmIortDestroy(&catalogue);
@@ -927,7 +959,7 @@ __Catalogue(void)
     ArmIortCatalogue_t* catalogue = NULL;
 
     __Finish();
-    assert(ArmIortCreate(&catalogue) == OS_EOK);
+    assert(__CreateIort(&catalogue) == OS_EOK);
     assert(catalogue != NULL);
     return catalogue;
 }
@@ -1400,7 +1432,7 @@ __FirmwareDmaQueryPaths(void)
     (void)__NamedPath(v3, 1, "\\_SB.USB4");
     (void)__NamedPath(its, 1, "\\_SB_.UFS0");
     __Finish();
-    assert(ArmIortInitialize() == OS_EOK);
+    assert(__InitIort() == OS_EOK);
 
     // Unpadded in the IORT, padded in the query: direct, with the node's
     // 40-bit limit and coherency.

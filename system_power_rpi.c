@@ -21,7 +21,7 @@
  */
 
 #ifndef HOOK_SOURCE
-#define HOOK_SOURCE "../kernel/arch/aarch64/rpi/power.c"
+#define HOOK_SOURCE "../kernel/arch/aarch64/boards/rpi/power.c"
 #endif
 
 #include HOOK_SOURCE

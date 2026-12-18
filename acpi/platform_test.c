@@ -27,7 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../kernel/arch/aarch64/acpi/tables.h"
+#include <arm64/acpi.h>
+#include <arm64/gic-ids.h>
+#include "../../kernel/arch/aarch64/firmware/acpi/tables.h"
 
 static SystemMachine_t g_machine;
 struct Arm64Platform g_arm64Platform;
@@ -44,7 +46,11 @@ static unsigned int g_controllers;
 static void* g_lookups[TEST_MAX_LOOKUPS];
 static unsigned int g_lookupCount;
 static unsigned int g_consoleCalls;
+static unsigned int g_serialCalls;
+static unsigned int g_flushes;
 static unsigned int g_iortCalls;
+static oserr_t g_consoleStatus = OS_ENOENT;
+static oserr_t g_serialStatus = OS_EOK;
 static oserr_t g_iortStatus;
 static unsigned int g_uma;
 static oserr_t g_controllerStatus;
@@ -110,14 +116,42 @@ LogAppendMessage(
     (void)level;
     (void)format;
 }
-void
-Arm64AcpiInitializeConsole(void)
+oserr_t
+Arm64AcpiReadConsole(
+    _InOut_ struct Arm64Platform* platform)
 {
     g_consoleCalls++;
+    if (g_consoleStatus == OS_EOK) {
+        platform->Uart = 0x9000000;
+        platform->UartLength = ARM64_GENI_REGION_MINIMUM;
+        platform->UartKind = Arm64UartGeni;
+    }
+    return g_consoleStatus;
 }
 oserr_t
-ArmIortInitialize(void)
+SerialPortInitialize(void)
 {
+    g_serialCalls++;
+    return g_serialStatus;
+}
+void
+LogFlush(void)
+{
+    g_flushes++;
+}
+bool
+ArmIortIsInitialized(void)
+{
+    return true;
+}
+
+oserr_t
+ArmIortInitialize(
+    _In_ const ACPI_TABLE_HEADER* table,
+    _In_ oserr_t                  tableStatus)
+{
+    (void)table;
+    (void)tableStatus;
     assert(!g_registered && !g_controllers);
     g_iortCalls++;
     return g_iortStatus;
@@ -230,7 +264,9 @@ __Reset(void)
     memset(&g_fadt, 0, sizeof(g_fadt));
     memset(&g_gtdt, 0, sizeof(g_gtdt));
     memset(g_madt, 0, sizeof(g_madt));
-    g_registered = g_controllers = g_consoleCalls = g_uma = 0;
+    g_registered = g_controllers = g_consoleCalls = g_serialCalls = g_flushes = g_uma = 0;
+    g_consoleStatus = OS_ENOENT;
+    g_serialStatus = OS_EOK;
     g_controllerStatus = OS_EOK;
     g_iortStatus = OS_ENOENT;
     g_iortCalls = 0;
@@ -546,10 +582,18 @@ main(void)
     // The console found from SPCR before the other tables survives as a
     // whole when the platform description is published, kind included.
     __Reset();
-    g_arm64Platform.UartKind = Arm64UartGeni;
+    g_consoleStatus = OS_EOK;
     assert(ArchAcpiInitialize() == OS_EOK);
-    assert(g_arm64Platform.Uart == 0x9000000 && g_arm64Platform.UartLength == 0x1c);
+    assert(g_serialCalls == 1 && g_flushes == 1);
+    assert(g_arm64Platform.Uart == 0x9000000 && g_arm64Platform.UartLength == ARM64_GENI_REGION_MINIMUM);
     assert(g_arm64Platform.UartKind == Arm64UartGeni);
+    // A failed console setup clears UART fields and goes back to PL011 default.
+    __Reset();
+    g_consoleStatus = OS_EOK;
+    g_serialStatus = OS_ETIMEOUT;
+    assert(ArchAcpiInitialize() == OS_EOK);
+    assert(g_serialCalls == 1 && !g_flushes);
+    assert(!g_arm64Platform.Uart && !g_arm64Platform.UartLength && g_arm64Platform.UartKind == Arm64UartPl011);
     // Boot CPU missing.
 
     __Reset();

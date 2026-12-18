@@ -226,13 +226,13 @@ SMMU_ERROR_EVENTS = ('smmuv3_translate_abort', 'smmuv3_translate_bypass', 'smmuv
 # Serial log lines of a started IOMMU unit and of the IOMMU fault worker
 # (kernel/memory/dma/iommu/boot-units.c). The list names a unit by its index.
 # The line "__ProbeUnit: SMMU at <address> is waiting to be started as IOMMU
-# unit <index>" (kernel/arch/aarch64/smmu/units.c) says which SMMU that is.
+# unit <index>" (kernel/arch/aarch64/iommu/smmu/units.c) says which SMMU that is.
 SMMU_UNIT_STARTED = re.compile(r'__StartWaitingUnits: IOMMU unit \d+ started')
 SMMU_FAULT_WORKER = 'the IOMMU fault worker polls the started units'
 
 # Serial log lines of a unit that the kernel does not start, because it has
-# no stage 2 (__CheckHardwareSupport in kernel/arch/aarch64/smmu/v3/unit.c and
-# __ProbeUnit in kernel/arch/aarch64/smmu/units.c). The second line names the
+# no stage 2 (__CheckHardwareSupport in kernel/arch/aarch64/iommu/smmu/v3/unit.c and
+# __ProbeUnit in kernel/arch/aarch64/iommu/smmu/units.c). The second line names the
 # reason, and a failed probe gives the status of SMMUv3UnitCreate.
 SMMU_UNIT_NO_STAGE2 = re.compile(r'__CheckHardwareSupport: stage-2, AArch64 tables and coherent table walks '
                                  r'are required at [0-9a-f]+')

@@ -14,13 +14,17 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 POWER_SOURCE = ROOT / 'kernel/api/power.c'
-PSCI_SOURCE = ROOT / 'kernel/arch/aarch64/common/power-psci.c'
-PSCI_HEADER = ROOT / 'kernel/arch/aarch64/common/psci-power.h'
-RPI_SOURCE = ROOT / 'kernel/arch/aarch64/rpi/power.c'
+PSCI_SOURCE = Path(arm64_modules.source('board-generic', 'power.c', absolute=True))
+PSCI_HEADER = Path(arm64_modules.source('psci', 'psci.h', absolute=True))
+RPI_SOURCE = Path(arm64_modules.source('board-rpi', 'power.c', absolute=True))
 X86_SOURCE = ROOT / 'kernel/arch/x86/components/power.c'
 
 # The builds: a name, the define that selects the hook, more defines, the
@@ -270,6 +274,7 @@ def compile_command(binary, define, defines, hook_test, extra_sources=(), fixtur
                     'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
                     'librt/libds/include', 'librt/libfdt/include', 'librt/libacpi/source/include'):
         command += ['-I', str(ROOT / include)]
+    command += arm64_modules.include_flags()
     if fixtures is not None:
         command += [f'-DRPI_FIRMWARE_DIR="{ROOT / "boot/rpi/firmware"}"', f'-DRPI_FIXTURE_DIR="{fixtures}"']
     command += [str(ROOT / 'testing/system_power_test.c'), str(ROOT / hook_test)]
@@ -303,17 +308,17 @@ def main():
             mutant = output / ('mutant-' + source.name)
             # The copy is outside the source tree, so a local include must
             # name the header's full path.
-            for header in ('private.h', 'power.h', '../common/device.h', '../common/psci-power.h'):
+            for header in ('private.h', 'power.h'):
                 text = text.replace(f'#include "{header}"', f'#include "{(source.parent / header).resolve()}"')
             mutant.write_text(text.replace(before, after))
+            extra_flags = []
             if source == PSCI_HEADER:
-                # The header is mutated in place of the real one: a copy of
-                # the generic hook next to it includes it by its plain name.
-                mutant = output / 'psci-power.h'
-                mutant.write_text(text.replace(before, after))
-                hook = output / 'mutant-power-psci.c'
-                hook.write_text(PSCI_SOURCE.read_text())
-                mutant = hook
+                mutant_inc = output / 'mutant-inc'
+                arm64_dir = mutant_inc / 'arm64'
+                arm64_dir.mkdir(parents=True, exist_ok=True)
+                (arm64_dir / 'psci.h').write_text(text.replace(before, after))
+                extra_flags = ['-I', str(mutant_inc)]
+                mutant = PSCI_SOURCE
             # The shared code is tested by every build, and each build must
             # catch the change. A hook is tested by its own builds.
             # The PSCI header is used by the generic hook and the Raspberry Pi hook.
@@ -325,7 +330,7 @@ def main():
                 builds = commands[source]
             caught = 0
             for command, binary in builds:
-                compiled = subprocess.run(command + [f'-D{macro}="{mutant}"'], capture_output=True)
+                compiled = subprocess.run([command[0], *extra_flags, *command[1:], f'-D{macro}="{mutant}"'], capture_output=True)
                 if compiled.returncode != 0:
                     raise RuntimeError('mutation does not build: ' + reason + '\n' + compiled.stderr.decode())
                 result = subprocess.run([str(binary)], capture_output=True, timeout=60)

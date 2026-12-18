@@ -15,13 +15,24 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 SOURCES = ['testing/acpi/firmware_tables.c',
-           'kernel/arch/aarch64/acpi/platform.c', 'kernel/arch/aarch64/acpi/tables.c',
-           'kernel/arch/aarch64/acpi/madt.c', 'kernel/arch/aarch64/acpi/gtdt.c',
-           'kernel/arch/aarch64/acpi/fadt.c', 'kernel/arch/aarch64/acpi/spcr.c',
-           'kernel/arch/aarch64/acpi/iort.c', 'kernel/arch/aarch64/acpi/iort-catalogue.c',
-           'kernel/arch/aarch64/acpi/iort-dma.c', 'kernel/arch/aarch64/acpi/iort-msi.c',
-           'kernel/arch/aarch64/smmu/discovery.c', 'kernel/arch/aarch64/smmu/iort.c',
+           arm64_modules.source('board-generic', 'board.c'),
+           arm64_modules.source('firmware-acpi', 'read.c'),
+           arm64_modules.source('firmware-acpi', 'tables.c'),
+           arm64_modules.source('firmware-acpi', 'madt.c'),
+           arm64_modules.source('firmware-acpi', 'gtdt.c'),
+           arm64_modules.source('firmware-acpi', 'fadt.c'),
+           arm64_modules.source('firmware-acpi', 'spcr.c'),
+           arm64_modules.source('firmware-iort', 'iort.c'),
+           arm64_modules.source('firmware-iort', 'iort-catalogue.c'),
+           arm64_modules.source('firmware-iort', 'iort-dma.c'),
+           arm64_modules.source('firmware-iort', 'iort-msi.c'),
+           arm64_modules.source('smmu-discovery', 'discovery.c'),
+           arm64_modules.source('smmu-table', 'table.c'),
+           arm64_modules.source('smmu-iort', 'iort.c'),
            'kernel/firmware/paths.c']
 
 
@@ -34,7 +45,8 @@ def main():
     args = parser.parse_args()
     flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions', '-fasm-blocks',
              '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
-             '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__', '-DTEST_ARM64', '-U__amd64__', '-D__aarch64__',
+             '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__', '-DTEST_ARM64', '-D__OSCONFIG_ACPI_SUPPORT',
+             '-U__amd64__', '-D__aarch64__',
              '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"', '-Wall', '-Wextra', '-Werror',
              '-Wno-unused-function', '-Wno-unused-parameter',
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
@@ -43,6 +55,7 @@ def main():
     for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                       'librt/libacpi/source/include', 'librt/libfdt/include']:
         flags += ['-I' + str(ROOT / directory)]
+    flags += arm64_modules.include_flags()
     for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
         flags += ['-isystem', str(ROOT / directory)]
     with tempfile.TemporaryDirectory(prefix='vali-firmware-tables-') as temporary:

@@ -23,10 +23,10 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "../../kernel/arch/aarch64/common/device-pool.h"
-#include "../../kernel/arch/aarch64/common/boot-memory.h"
-#include "../../kernel/arch/aarch64/common/platform.h"
-#include "../../kernel/arch/aarch64/common/private.h"
+#include <arm64/boot-memory.h>
+#include <arm64/board.h>
+#include <arm64/device-pool.h>
+#include <arm64/memory.h>
 #include <arch/aarch64/arch.h>
 #include <assert.h>
 #include <stdio.h>
@@ -269,7 +269,6 @@ __TestLoaderPool(void)
 int
 main(void)
 {
-    assert(Arm64PlatformDevicePoolSize() == POOL);
     __TestBelow2GiB();
     __TestBelow4GiB();
     __TestLowestRam();

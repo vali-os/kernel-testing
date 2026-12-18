@@ -346,7 +346,7 @@ TestStartWhenThreadFails(void)
     g_threadResult = OS_EOOM;
     DMAIOMMUBootUnitsStart();
     assert(g_beginCalls == 1 && g_threadCalls == 1 && g_finishCalls == 1);
-    assert(g_errors == 1 && strstr(g_lastError, "iommu-worker thread failed") != NULL);
+    assert(g_errors == 1 && strstr(g_lastError, "iommu thread failed") != NULL);
     assert(g_startCount == 0 && g_workerCalls == 0);
     assert(__State(0) == DMAIOMMUBootUnitWaiting && __State(1) == DMAIOMMUBootUnitWaiting);
 

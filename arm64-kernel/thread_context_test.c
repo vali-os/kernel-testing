@@ -1,5 +1,5 @@
 /** Exercise kernel stack commitment and relocation for asynchronous syscalls. */
-#include "../../kernel/arch/aarch64/common/thread.c"
+#include "../../kernel/arch/aarch64/thread/thread.c"
 
 static unsigned char g_original[8192] __attribute__((aligned(4096)));
 static unsigned char g_forked[8192] __attribute__((aligned(4096)));

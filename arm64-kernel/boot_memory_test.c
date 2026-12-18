@@ -1,5 +1,5 @@
 // Execute the production map validator without enabling host page tables.
-#include "boot-memory.h"
+#include <arm64/boot-memory.h>
 #include <stdlib.h>
 #include <string.h>
 // exit() flushes the message, abort() could lose it when stdout is a pipe.

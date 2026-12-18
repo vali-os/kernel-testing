@@ -14,6 +14,9 @@ for include in librt/libfdt/include kernel/include boot/include librt/libc/inclu
                librt/libacpi/source/include; do
     flags+=(-I "$root/$include")
 done
+while IFS= read -r flag; do
+    [[ -n "$flag" ]] && flags+=("$flag")
+done < <(python3 "$root/testing/arm64_modules.py" include-flags)
 "$compiler" "${flags[@]}" "$root/testing/arm64-kernel/exceptions_test.c" -o "$temporary/exceptions"
 timeout 10s qemu-aarch64 "$temporary/exceptions"
 printf 'ARM64 fault and signal-frame checks passed\n'

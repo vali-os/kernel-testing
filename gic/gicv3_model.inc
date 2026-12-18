@@ -401,13 +401,17 @@ __WriteSystem(
     }
 }
 
+#undef ARM64_READ_SYSTEM
+#undef ARM64_RELAX
+#define ARM64_READ_SYSTEM(name, value) ((value) = __ReadSystem(#name))
+#define ARM64_RELAX() ((void)0)
 #define GIC_READ_SYSTEM(name, value) ((value) = __ReadSystem(#name))
 #define GIC_WRITE_SYSTEM(name, value) __WriteSystem(#name, value)
 #define GIC_BARRIER() ((void)0)
 #define GIC_RELAX() ((void)0)
-#include "../../kernel/arch/aarch64/common/gicv3.c"
-#include "../../kernel/arch/aarch64/common/gicv3-lpi.c"
-#include "../../kernel/arch/aarch64/common/gic-wait.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/gicv3.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/lpi/lpi.c"
+#include "../../kernel/arch/aarch64/cpu/poll.c"
 
 static void
 __Reset(void)

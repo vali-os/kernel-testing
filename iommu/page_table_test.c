@@ -24,7 +24,7 @@
  */
 
 #include <dma/iommu/page-table.h>
-#include "../../kernel/arch/aarch64/smmu/stage2-format.h"
+#include <arm64/stage2-format.h>
 #include <assert.h>
 #include <limits.h>
 #include <log.h>
@@ -42,6 +42,7 @@
 #define __LIMIT_48 0xFFFFFFFFFFFFULL
 #define __LIMIT_39 0x7FFFFFFFFFULL
 #define __LIMIT_36 0xFFFFFFFFFULL
+#define __LIMIT_32 0xFFFFFFFFULL
 #define __LIMIT_30 0x3FFFFFFFULL
 
 // The Arm runs place the pool below 4 GiB. The runs of the test format place
@@ -64,6 +65,13 @@
 #define __TEST_DEVICE      (1ULL << 3)
 #define __TEST_ADDRESS     0x000FFFFFFFFFF000ULL
 
+// 32-bit 2-level format bits: valid at bit 28, write at bit 29, size code in
+// bits 31:30, PPN in bits 24:0 (25 bits -> 37-bit physical limit).
+#define __TEST32_VALID      (1ULL << 28)
+#define __TEST32_WRITE      (1ULL << 29)
+#define __TEST32_SIZE_SHIFT 30U
+#define __TEST32_SIZE_MASK  (3ULL << __TEST32_SIZE_SHIFT)
+#define __TEST32_PPN_MASK   0x01FFFFFFULL
 // The Arm page descriptor bits every leaf carries (page type 3, normal
 // write-back memory 0x3C, outer shareable 0x200, access flag 0x400 and
 // execute never bit 54), and the read (bit 6) and write (bit 7) permissions.
@@ -234,16 +242,114 @@ __TestGetAddress(uint64_t entry)
     return entry & __TEST_ADDRESS;
 }
 
-static const DMAIOMMUPageTableFormat_t g_test3 = { 3, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 0 };
-static const DMAIOMMUPageTableFormat_t g_test5 = { 5, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 0 };
-static const DMAIOMMUPageTableFormat_t g_test6 = { 6, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 0 };
+static const DMAIOMMUPageTableFormat_t g_test3 = {
+    .Levels = 3, .EncodeTable = __TestEncodeTable, .EncodeLeaf = __TestEncodeLeaf,
+    .IsTable = __TestIsTable, .GetAddress = __TestGetAddress };
+static const DMAIOMMUPageTableFormat_t g_test5 = {
+    .Levels = 5, .EncodeTable = __TestEncodeTable, .EncodeLeaf = __TestEncodeLeaf,
+    .IsTable = __TestIsTable, .GetAddress = __TestGetAddress };
+static const DMAIOMMUPageTableFormat_t g_test6 = {
+    .Levels = 6, .EncodeTable = __TestEncodeTable, .EncodeLeaf = __TestEncodeLeaf,
+    .IsTable = __TestIsTable, .GetAddress = __TestGetAddress };
 
 // Test formats with a joined root: 3 levels with the largest root of 16 pages
 // (43 bits), and 5 levels with a root of 4 pages (59 bits).
 static const DMAIOMMUPageTableFormat_t g_test3Root16 = {
-    3, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 4 };
+    .Levels = 3, .EncodeTable = __TestEncodeTable, .EncodeLeaf = __TestEncodeLeaf,
+    .IsTable = __TestIsTable, .GetAddress = __TestGetAddress, .RootPageShift = 4 };
 static const DMAIOMMUPageTableFormat_t g_test5Root4 = {
-    5, __TestEncodeTable, __TestEncodeLeaf, __TestIsTable, __TestGetAddress, 2 };
+    .Levels = 5, .EncodeTable = __TestEncodeTable, .EncodeLeaf = __TestEncodeLeaf,
+    .IsTable = __TestIsTable, .GetAddress = __TestGetAddress, .RootPageShift = 2 };
+
+// 32-bit, 2-level, 10-bit format callbacks.
+static uint64_t
+__Test32EncodeTable(uint64_t tableAddress, unsigned int level)
+{
+    assert((tableAddress & (__PAGE - 1)) == 0 && ((tableAddress >> 12) & ~__TEST32_PPN_MASK) == 0);
+    assert(level == 0);
+    g_encodeTableLevels[level]++;
+    return __TEST32_VALID | ((tableAddress >> 12) & __TEST32_PPN_MASK);
+}
+
+static uint64_t
+__Test32EncodeLeafSized(uint64_t pageAddress, uint64_t pageSize,
+                        enum DMADirection direction, enum DMAIOMMUPageKind kind)
+{
+    uint64_t sizeCode = 0;
+    uint64_t entry;
+
+    (void)kind;
+    assert((pageAddress & (__PAGE - 1)) == 0 && ((pageAddress >> 12) & ~__TEST32_PPN_MASK) == 0);
+    g_encodeLeafCalls++;
+    g_lastLeafDirection = direction;
+    g_lastLeafKind = kind;
+    if (pageSize == 1048576ULL) {
+        sizeCode = 2ULL;
+    } else if (pageSize == 65536ULL) {
+        sizeCode = 1ULL;
+    } else {
+        assert(pageSize == __PAGE);
+    }
+    entry = __TEST32_VALID | (sizeCode << __TEST32_SIZE_SHIFT) | ((pageAddress >> 12) & __TEST32_PPN_MASK);
+    if (direction != DMAToDevice) {
+        entry |= __TEST32_WRITE;
+    }
+    return entry;
+}
+
+static uint64_t
+__Test32EncodeLeaf(uint64_t pageAddress, enum DMADirection direction, enum DMAIOMMUPageKind kind)
+{
+    return __Test32EncodeLeafSized(pageAddress, __PAGE, direction, kind);
+}
+
+static bool
+__Test32IsTable(uint64_t entry, unsigned int level)
+{
+    assert(level == 0);
+    g_isTableLevels[level]++;
+    return (entry & __TEST32_VALID) != 0 && (entry & __TEST32_SIZE_MASK) != (3ULL << __TEST32_SIZE_SHIFT);
+}
+
+static uint64_t
+__Test32GetAddress(uint64_t entry)
+{
+    assert((entry & __TEST32_VALID) != 0);
+    g_getAddressCalls++;
+    return (entry & __TEST32_PPN_MASK) << 12;
+}
+
+static uint64_t
+__Test32OverflowEncodeLeaf(uint64_t pageAddress, enum DMADirection direction, enum DMAIOMMUPageKind kind)
+{
+    (void)pageAddress;
+    (void)direction;
+    (void)kind;
+    return (1ULL << 32) | __TEST32_VALID;
+}
+
+static const DMAIOMMUPageTableFormat_t g_test32 = {
+    .Levels = 2,
+    .EncodeTable = __Test32EncodeTable,
+    .EncodeLeaf = __Test32EncodeLeaf,
+    .IsTable = __Test32IsTable,
+    .GetAddress = __Test32GetAddress,
+    .EntrySize = 4,
+    .LevelBits = 10
+};
+
+static const DMAIOMMUPageTableFormat_t g_test32Sized = {
+    .Levels = 2,
+    .EncodeTable = __Test32EncodeTable,
+    .EncodeLeaf = __Test32EncodeLeaf,
+    .IsTable = __Test32IsTable,
+    .GetAddress = __Test32GetAddress,
+    .EntrySize = 4,
+    .LevelBits = 10,
+    .LeafSizeCount = 2,
+    .LeafSizes = { 1048576ULL, 65536ULL },
+    .EncodeLeafSized = __Test32EncodeLeafSized
+};
 
 // The size of the root of the current format: 4 KiB per joined page.
 static size_t
@@ -303,6 +409,8 @@ __Flush(void* context, const void* entries, size_t length)
     uintptr_t start = (uintptr_t)entries;
     uintptr_t base = (uintptr_t)g_memory.Mapping;
 
+    size_t    entryBytes = g_format->EntrySize == 0 ? sizeof(uint64_t) : g_format->EntrySize;
+
     assert(context == &g_unit && g_useFlush);
     assert(start >= base && length <= g_memory.Allocation.Length);
     assert(start - base <= g_memory.Allocation.Length - length);
@@ -310,7 +418,7 @@ __Flush(void* context, const void* entries, size_t length)
         assert(start % __PAGE == 0);
         g_pageFlushes++;
     } else {
-        assert(length == sizeof(uint64_t) && start % sizeof(uint64_t) == 0);
+        assert(length == entryBytes && start % entryBytes == 0);
         g_entryFlushes++;
     }
     memcpy(g_shadow + (start - base), entries, length);
@@ -1109,11 +1217,15 @@ __TestFormatValidation(void)
     __Begin(__LIMIT_39, __LIMIT_48);
     __RejectFormat(NULL);
 
-    // 2 levels cover 30 bits. With a 30-bit address limit only the level
-    // count can refuse them.
-    format.Levels = 2;
-    g_unit.AddressLimit = __LIMIT_30;
+    // 1 level covers 21 bits (with 9-bit tables), so with a 21-bit limit only
+    // the minimum level count can refuse it. 2 levels with 9-bit tables cover
+    // 30 bits; with 4-byte 10-bit entries they cover 32 bits.
+    format.Levels = 1;
+    g_unit.AddressLimit = (1ULL << 21) - 1ULL;
     __RejectFormat(&format);
+    g_unit.AddressLimit = __LIMIT_30;
+    format.Levels = 2;
+    __AcceptFormat(&format);
     g_unit.AddressLimit = __LIMIT_39;
     format.Levels = 7;
     __RejectFormat(&format);
@@ -1121,6 +1233,54 @@ __TestFormatValidation(void)
     __AcceptFormat(&format);
     format.Levels = 6;
     __AcceptFormat(&format);
+
+    format = g_test3;
+    format.EntrySize = 2;
+    __RejectFormat(&format);
+    format.EntrySize = 4;
+    format.LevelBits = 9;
+    __RejectFormat(&format);
+    format.EntrySize = 8;
+    format.LevelBits = 10;
+    __RejectFormat(&format);
+    format = g_test3;
+    format.LevelBits = 8;
+    __RejectFormat(&format);
+    format.LevelBits = 11;
+    __RejectFormat(&format);
+
+    format = g_test32;
+    format.LeafSizeCount = 3;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.EncodeLeafSized = NULL;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.LeafSizes[0] = 4096ULL;
+    format.LeafSizeCount = 1;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.LeafSizes[0] = 98304ULL;
+    format.LeafSizeCount = 1;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.LeafSizes[0] = 8ULL * 1024ULL * 1024ULL;
+    format.LeafSizeCount = 1;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.LeafSizes[0] = 65536ULL;
+    format.LeafSizes[1] = 1048576ULL;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.LeafSizes[1] = 1048576ULL;
+    __RejectFormat(&format);
+    format = g_test32Sized;
+    format.LeafSizeCount = 1;
+    format.LeafSizes[0] = 4194304ULL;
+    g_unit.AddressLimit = __LIMIT_32;
+    __AcceptFormat(&format);
+    g_unit.AddressLimit = __LIMIT_39;
+
     format = g_test3;
     format.EncodeTable = NULL;
     __RejectFormat(&format);
@@ -1189,6 +1349,14 @@ __TestAddressLimitFitsLevels(void)
     __CheckAddressLimit(&g_test3Root16, 0x7FFFFFFFFFFULL + 1, false);
     __CheckAddressLimit(&g_test5Root4, 0x7FFFFFFFFFFFFFFULL, true);
     __CheckAddressLimit(&g_test5Root4, 0x7FFFFFFFFFFFFFFULL + 1, false);
+    __CheckAddressLimit(&g_test32, __LIMIT_32, true);
+    __CheckAddressLimit(&g_test32, __LIMIT_32 + 1ULL, false);
+    {
+        DMAIOMMUPageTableFormat_t format2Level9 = g_test3;
+        format2Level9.Levels = 2;
+        __CheckAddressLimit(&format2Level9, __LIMIT_30, true);
+        __CheckAddressLimit(&format2Level9, __LIMIT_30 + 1, false);
+    }
 
     // A root of 32 pages is more than any hardware joins, whatever the limit.
     root32.RootPageShift = 5;
@@ -1468,6 +1636,212 @@ __RunFormat(const char* name, const DMAIOMMUPageTableFormat_t* format, bool armB
            name, format->Levels, 1U << format->RootPageShift, useFlush ? " and a flush hook" : "");
 }
 
+static uint32_t
+__Read32Leaf(uint64_t deviceAddress)
+{
+    volatile uint32_t* root = g_table.Root.VirtualAddress;
+    uint32_t           l1 = root[(deviceAddress >> 22) & 1023U];
+    volatile uint32_t* leafTable;
+    uint64_t           physical;
+
+    assert((l1 & __TEST32_VALID) != 0);
+    physical = (uint64_t)(l1 & __TEST32_PPN_MASK) << 12;
+    assert(physical >= g_memory.Allocation.PhysicalBase);
+    assert(physical - g_memory.Allocation.PhysicalBase <= g_memory.Allocation.Length - __PAGE);
+    leafTable = (volatile uint32_t*)(g_memory.Mapping + (physical - g_memory.Allocation.PhysicalBase));
+    return leafTable[(deviceAddress >> 12) & 1023U];
+}
+
+// Exercises 2-level, 10-bit, 4-byte page tables up to the 4 GiB boundary,
+// verifying flush widths, adjacent 32-bit slot preservation, leaf reads,
+// corruption handling and overflow protection.
+static void
+__Test32BitFormat(void)
+{
+    SHMSG_t                    extents[2] = {
+        { .Address = 0x80000000ULL, .Length = __PAGE },
+        { .Address = 0x81000000ULL, .Length = __PAGE }
+    };
+    SHMSG_t                    cross[1] = { { .Address = 0x90000000ULL, .Length = 2 * __PAGE } };
+    SHMSG_t                    top[1] = { { .Address = 0xA0000000ULL, .Length = __PAGE } };
+    DMAIOMMUMappingConfig_t    sparse = __Config(0x0ULL, __PAGE, &extents[0], 1);
+    DMAIOMMUMappingConfig_t    third = __Config(0x2000ULL, __PAGE, &extents[1], 1);
+    DMAIOMMUMappingConfig_t    boundary = __Config(0x3FF000ULL, 2 * __PAGE, cross, 1);
+    DMAIOMMUMappingConfig_t    last = __Config(__LIMIT_32 + 1ULL - __PAGE, __PAGE, top, 1);
+    DMAIOMMUPageTableMapping_t mappings[4];
+    volatile uint32_t*         root;
+    volatile uint32_t*         l2;
+    uint64_t                   entry;
+    unsigned int               unlimited = UINT_MAX;
+    uint32_t                   saved;
+
+    __UseFormat(&g_test32, false, true);
+    g_poolBase = __ARM_POOL_BASE;
+    __Begin(__LIMIT_32, (1ULL << 37) - 1ULL);
+
+    __Reserve(&mappings[0], &sparse);
+    __Reserve(&mappings[1], &third);
+    __Reserve(&mappings[2], &boundary);
+    __Reserve(&mappings[3], &last);
+    assert(mappings[0].SparePages.count == 1 && mappings[2].SparePages.count == 2);
+
+    third.Direction = DMAToDevice;
+    assert(__Write(&mappings[0], __PollBudget, &unlimited) == OS_EOK);
+    assert(__Write(&mappings[1], __PollBudget, &unlimited) == OS_EOK);
+    assert(g_pageFlushes == 2 && g_entryFlushes == 3);
+
+    // Adjacent 32-bit leaf slots must stay zero when index 0 and 2 are written.
+    root = g_table.Root.VirtualAddress;
+    assert((root[0] & __TEST32_VALID) != 0);
+    l2 = (volatile uint32_t*)(g_memory.Mapping + (((uint64_t)(root[0] & __TEST32_PPN_MASK) << 12) -
+                                                   g_memory.Allocation.PhysicalBase));
+    assert(l2[0] == (__TEST32_VALID | __TEST32_WRITE | (0x80000000ULL >> 12)));
+    assert(l2[1] == 0);
+    assert(l2[2] == (__TEST32_VALID | (0x81000000ULL >> 12)));
+    assert(l2[3] == 0);
+
+    // Crossing the 4 MiB L2 boundary allocates L1[0] and L1[1], and top hits L1[1023], L2[1023].
+    assert(__Write(&mappings[2], __PollBudget, &unlimited) == OS_EOK);
+    assert(__Write(&mappings[3], __PollBudget, &unlimited) == OS_EOK);
+    assert(root[0] != 0 && root[1] != 0 && root[1023] != 0);
+    assert(__Read32Leaf(0x3FF000ULL) == (__TEST32_VALID | __TEST32_WRITE | (0x90000000ULL >> 12)));
+    assert(__Read32Leaf(0x400000ULL) == (__TEST32_VALID | __TEST32_WRITE | (0x90001000ULL >> 12)));
+    assert(__Read32Leaf(0xFFFFF000ULL) == (__TEST32_VALID | __TEST32_WRITE | (0xA0000000ULL >> 12)));
+
+    assert(DMAIOMMUPageTableReadLeaf(&g_table, 0x1000ULL, &entry) == OS_EOK && entry == 0);
+    assert(DMAIOMMUPageTableReadLeaf(&g_table, 0xFFFFF123ULL, &entry) == OS_EOK &&
+           entry == (__TEST32_VALID | __TEST32_WRITE | (0xA0000000ULL >> 12)));
+    assert(DMAIOMMUPageTableReadLeaf(&g_table, __LIMIT_32 + 1ULL, &entry) == OS_EINVALPARAMS && entry == 0);
+
+    // Damaged 32-bit L1 entry returns OS_EUNKNOWN from ReadLeaf without failing the unit.
+    saved = root[1023];
+    root[1023] = (saved & ~(uint32_t)__TEST32_PPN_MASK) | 1U;
+    assert(DMAIOMMUPageTableReadLeaf(&g_table, 0xFFFFF000ULL, &entry) == OS_EUNKNOWN && entry == 0);
+    assert(g_failures == 0);
+    root[1023] = saved;
+    memcpy(g_shadow, g_table.Root.VirtualAddress, __PAGE);
+
+    for (int i = 3; i >= 0; i--) {
+        assert(__Clear(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+        __Release(&mappings[i]);
+    }
+    assert(__Read32Leaf(0x0ULL) == 0 && __Read32Leaf(0xFFFFF000ULL) == 0);
+
+    // Reject an EncodeLeaf value whose upper 32 bits are non-zero on a 4-byte table.
+    {
+        DMAIOMMUPageTableFormat_t badFormat = g_test32;
+        DMAIOMMUPageTable_t        badTable = { 0 };
+        DMAIOMMUMappingConfig_t    badConfig = __Config(0x0ULL, __PAGE, &extents[0], 1);
+        DMAIOMMUPageTableMapping_t badMapping;
+
+        badFormat.EncodeLeaf = __Test32OverflowEncodeLeaf;
+        g_unit.Format = &badFormat;
+        assert(DMAIOMMUPageTableCreate(&badTable, &g_unit) == OS_EOK);
+        memset(&badMapping, 0, sizeof(badMapping));
+        assert(DMAIOMMUPageTableMappingReserve(&badTable, &badConfig, &badMapping) == OS_EOK);
+        assert(DMAIOMMUPageTableWriteLeaves(&badTable, &badMapping, __PollBudget, &unlimited) == OS_EUNKNOWN);
+        assert(g_failures == 1 && g_lastFailure == OS_EUNKNOWN && badMapping.InstalledBytes == 0);
+        g_failures = 0;
+        assert(DMAIOMMUPageTableMappingRelease(&badTable, &badMapping) == OS_EOK);
+        assert(DMAIOMMUPageTableDestroy(&badTable) == OS_EOK);
+        g_unit.Format = &g_test32;
+    }
+
+    __End();
+    puts("IOMMU page tables: 32-bit 2-level 10-bit format passed");
+}
+
+// Exercises large-page size-code hints (64 KiB and 1 MiB) across aligned runs,
+// mixed tails, alignment mismatches, multi-extent boundaries and partial clears.
+static void
+__TestLargeLeafHints(void)
+{
+    SHMSG_t                    oneMeg = { .Address = 0x80000000ULL, .Length = 1048576ULL };
+    SHMSG_t                    sixtyFourK = { .Address = 0x80010000ULL, .Length = 65536ULL };
+    SHMSG_t                    mixed = { .Address = 0x800FC000ULL, .Length = 0x120000ULL };
+    SHMSG_t                    misalignedPhys = { .Address = 0x80001000ULL, .Length = 1048576ULL };
+    SHMSG_t                    subMegAligned64K = { .Address = 0x80020000ULL, .Length = 1048576ULL };
+    SHMSG_t                    splitExtents[2] = {
+        { .Address = 0x80000000ULL, .Length = 32768ULL },
+        { .Address = 0x80008000ULL, .Length = 32768ULL }
+    };
+    SHMSG_t                    partialRun = { .Address = 0x80040000ULL, .Length = 65536ULL };
+    DMAIOMMUMappingConfig_t    configs[6];
+    DMAIOMMUPageTableMapping_t mappings[6];
+    unsigned int               unlimited = UINT_MAX;
+    unsigned int               budget = 4;
+
+    __UseFormat(&g_test32Sized, false, true);
+    g_poolBase = __ARM_POOL_BASE;
+    __Begin(__LIMIT_32, (1ULL << 37) - 1ULL);
+
+    // 0: pure 1 MiB aligned run -> every leaf gets size code 2.
+    configs[0] = __Config(0x100000ULL, oneMeg.Length, &oneMeg, 1);
+    // 1: pure 64 KiB aligned run -> every leaf gets size code 1.
+    configs[1] = __Config(0x210000ULL, sixtyFourK.Length, &sixtyFourK, 1);
+    // 2: single contiguous extent covering 4K prefix + 1 MiB + 64 KiB + 4K tail.
+    configs[2] = __Config(0x4FC000ULL, mixed.Length, &mixed, 1);
+    // 3: physical base off by 4 KiB from device 1 MiB alignment -> stays 4 KiB.
+    configs[3] = __Config(0x700000ULL, misalignedPhys.Length, &misalignedPhys, 1);
+    // 4: device and phys share 64 KiB alignment, differ in 1 MiB slot -> gets 64 KiB.
+    configs[4] = __Config(0x810000ULL, subMegAligned64K.Length, &subMegAligned64K, 1);
+    // 5: two adjacent 32 KiB extents -> not one extent, stays 4 KiB.
+    configs[5] = __Config(0xA00000ULL, 65536ULL, splitExtents, 2);
+
+    for (int i = 0; i < 6; i++) {
+        __Reserve(&mappings[i], &configs[i]);
+        assert(__Write(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+    }
+
+    for (uint64_t off = 0; off < 1048576ULL; off += __PAGE) {
+        assert(((__Read32Leaf(0x100000ULL + off) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 2U);
+    }
+    for (uint64_t off = 0; off < 65536ULL; off += __PAGE) {
+        assert(((__Read32Leaf(0x210000ULL + off) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 1U);
+    }
+    for (uint64_t addr = 0x4FC000ULL; addr < 0x500000ULL; addr += __PAGE) {
+        assert(((__Read32Leaf(addr) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 0U);
+    }
+    for (uint64_t addr = 0x500000ULL; addr < 0x600000ULL; addr += __PAGE) {
+        assert(((__Read32Leaf(addr) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 2U);
+    }
+    for (uint64_t addr = 0x600000ULL; addr < 0x610000ULL; addr += __PAGE) {
+        assert(((__Read32Leaf(addr) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 1U);
+    }
+    for (uint64_t addr = 0x610000ULL; addr < 0x61C000ULL; addr += __PAGE) {
+        assert(((__Read32Leaf(addr) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 0U);
+    }
+    for (uint64_t off = 0; off < 1048576ULL; off += __PAGE) {
+        assert(((__Read32Leaf(0x700000ULL + off) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 0U);
+        assert(((__Read32Leaf(0x810000ULL + off) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 1U);
+    }
+    for (uint64_t off = 0; off < 65536ULL; off += __PAGE) {
+        assert(((__Read32Leaf(0xA00000ULL + off) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 0U);
+    }
+
+    for (int i = 5; i >= 0; i--) {
+        assert(__Clear(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+        __Release(&mappings[i]);
+    }
+
+    // Partial install interrupting mid-64 KiB run still clears cleanly back to 0.
+    {
+        DMAIOMMUMappingConfig_t    partialConfig = __Config(0xB40000ULL, partialRun.Length, &partialRun, 1);
+        DMAIOMMUPageTableMapping_t partial;
+
+        __Reserve(&partial, &partialConfig);
+        assert(__Write(&partial, __PollBudget, &budget) == OS_ETIMEOUT);
+        assert(partial.InstalledBytes == 4 * __PAGE);
+        assert(((__Read32Leaf(0xB40000ULL) & __TEST32_SIZE_MASK) >> __TEST32_SIZE_SHIFT) == 1U);
+        assert(__Clear(&partial, __PollBudget, &unlimited) == OS_EOK);
+        assert(partial.InstalledBytes == 0 && __Read32Leaf(0xB40000ULL) == 0);
+        __Release(&partial);
+    }
+
+    __End();
+    puts("IOMMU page tables: large-page size-code hints passed");
+}
+
 int main(void)
 {
     const DMAIOMMUPageTableFormat_t* arm3 = ArmSMMUStage2FormatGet(39, 39);
@@ -1501,6 +1875,8 @@ int main(void)
     __UseFormat(&g_test3, false, false);
     __TestFormatValidation();
     __TestAddressLimitFitsLevels();
+    __Test32BitFormat();
+    __TestLargeLeafHints();
     puts("IOMMU page tables: geometry, validation, leaves, shared paths, polling, corruption, flushes, leaf reads and failures passed");
     return 0;
 }

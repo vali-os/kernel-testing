@@ -17,11 +17,15 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 HOOKS = {
-    'arm64': ('GSIV_TEST_ARM64', 'kernel/arch/aarch64/common/interrupt-gsiv.c'),
+    'arm64': ('GSIV_TEST_ARM64', arm64_modules.source('interrupts', 'interrupt-gsiv.c')),
     'x86': ('GSIV_TEST_X86', 'kernel/arch/x86/interrupts/gsiv.c'),
 }
 
@@ -76,6 +80,7 @@ def flags():
                     'librt/libddk/include', 'librt/libds/include', 'librt/libacpi/source/include',
                     'librt/libfdt/include'):
         result += ['-I', str(ROOT / include)]
+    result += arm64_modules.include_flags()
     return result
 
 

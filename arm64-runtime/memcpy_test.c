@@ -4,8 +4,8 @@
 #include "../../librt/libc/mem/memcpy.c"
 
 #ifndef LIBC_KERNEL
-#include "../../kernel/arch/aarch64/common/exceptions.c"
-#include "../../kernel/arch/aarch64/common/cpu.c"
+#include "../../kernel/arch/aarch64/exceptions/exceptions.c"
+#include "../../kernel/arch/aarch64/cpu/cpu.c"
 #endif
 #undef memcpy
 

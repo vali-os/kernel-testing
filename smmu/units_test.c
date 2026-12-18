@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Compiles the production kernel/arch/aarch64/smmu/units.c and iommu.c with
+// Compiles the production kernel/arch/aarch64/iommu/smmu/units.c and iommu.c with
 // the real shared boot unit list (kernel/memory/dma/iommu/boot-units.c) and
 // checks how SMMU units are chosen, added to that list and looked up in
 // normal boots. Each case builds a decoded IORT by hand. Fakes stand in for
@@ -84,16 +84,16 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
 
 #define VALI_ARM64_SMMU
 #ifndef ARM_SMMU_UNITS_SOURCE
-#define ARM_SMMU_UNITS_SOURCE "../../kernel/arch/aarch64/smmu/units.c"
+#define ARM_SMMU_UNITS_SOURCE "../../kernel/arch/aarch64/iommu/smmu/units.c"
 #endif
 #ifndef ARM_SMMU_IOMMU_SOURCE
-#define ARM_SMMU_IOMMU_SOURCE "../../kernel/arch/aarch64/smmu/iommu.c"
+#define ARM_SMMU_IOMMU_SOURCE "../../kernel/arch/aarch64/iommu/smmu/iommu.c"
 #endif
 #include ARM_SMMU_UNITS_SOURCE
 #include ARM_SMMU_IOMMU_SOURCE
 #include "../../kernel/memory/dma/iommu/boot-units.c"
 #ifndef ARM_SMMU_FIRMWARE_STATE_SOURCE
-#define ARM_SMMU_FIRMWARE_STATE_SOURCE "../../kernel/arch/aarch64/smmu/mmu500/fwstate.c"
+#define ARM_SMMU_FIRMWARE_STATE_SOURCE "../../kernel/arch/aarch64/iommu/smmu/mmu500/fwstate.c"
 #endif
 #include ARM_SMMU_FIRMWARE_STATE_SOURCE
 #include "../../kernel/firmware/paths.c"
@@ -860,6 +860,7 @@ TestResolveStartedUnit(void)
     assert(route.Unit == (DMAIOMMUUnit_t*)&g_backendAnchors[1]);
     assert(route.HardwareID == 0x210);
     assert(route.AddressLimit == 0xFFFFFFFFFULL);
+    assert(route.CachePolicy == SHMDeviceCacheCoherent);
 
     // The unit's limit is the lower one.
     g_unitLimit = 0xFFFFFFFULL;

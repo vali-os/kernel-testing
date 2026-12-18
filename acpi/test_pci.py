@@ -6,9 +6,13 @@ import re
 import signal
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+ARM64_PCI_DMA = arm64_modules.source("smmu", "pci-dma.c")
 flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
          '-fasm-blocks', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
          '-DSERVICEABI=', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__',
@@ -22,6 +26,7 @@ for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                   'librt/libacpi/source/include', 'librt/libfdt/include', 'services/deviced',
                   'services/deviced/include', 'librt/libgracht/include']:
     flags += ['-I' + str(ROOT / directory)]
+flags += arm64_modules.include_flags()
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
 # deviced's AML code (services/deviced/firmware/acpi), built as for generic
@@ -88,7 +93,8 @@ _Static_assert(AcpiPciQueryInterrupt == 2, "existing query kinds");
                    str(ROOT / "services/deviced/bus/pci/hosts/ecam.c"),
                    str(ROOT / "services/deviced/bus/pci/hosts/legacy.c")]
         if arch == "aarch64":
-            sources += [str(ROOT / "kernel/arch/aarch64/acpi/pci-dma.c")]
+            command += arm64_modules.include_flags()
+            sources += [str(ROOT / ARM64_PCI_DMA)]
         else:
             sources += [str(ROOT / "kernel/arch/x86/components/acpi-pci.c")]
         for index, path in enumerate(sources):
@@ -150,16 +156,16 @@ def run_mutations(output):
          "pci_dma_walk_test.c", "level > ACPI_PCI_DMA_MAX_DEPTH", "false"),
         ("deviced tables refuse the route", "services/deviced/firmware/acpi/pci-dma.c", "ACPI_PCI_DMA_SOURCE",
          "pci_dma_walk_test.c", "    if (routeOut->Status != OS_EOK) {", "    if (0) {"),
-        ("VIOT gate", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
+        ("VIOT gate", ARM64_PCI_DMA, "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
          'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment);',
          'WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment); dmaOut->Flags = ACPI_PCI_DMA_DIRECT; return OS_EOK;'),
-        ("translated only after a refused direct route", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
+        ("translated only after a refused direct route", ARM64_PCI_DMA, "ARM64_PCI_DMA_SOURCE",
          "pci_dma_test.c", "if (status == OS_ENOTSUPPORTED) {", "if (true) {"),
-        ("translated answer ignored", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
+        ("translated answer ignored", ARM64_PCI_DMA, "ARM64_PCI_DMA_SOURCE", "pci_dma_test.c",
          "if (translatedStatus == OS_EOK) {", "if (false) {"),
-        ("translated answer marked direct", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
+        ("translated answer marked direct", ARM64_PCI_DMA, "ARM64_PCI_DMA_SOURCE",
          "pci_dma_test.c", "dmaOut->Flags = ACPI_PCI_DMA_TRANSLATED;", "dmaOut->Flags = ACPI_PCI_DMA_DIRECT;"),
-        ("translated answer for a refused unit", "kernel/arch/aarch64/acpi/pci-dma.c", "ARM64_PCI_DMA_SOURCE",
+        ("translated answer for a refused unit", ARM64_PCI_DMA, "ARM64_PCI_DMA_SOURCE",
          "pci_dma_test.c", "if (translatedStatus == OS_EOK) {", "if (true) {"),
     )
     mutations += (("legacy ACPI policy", "services/deviced/bus/pci/hosts/legacy.c", "PCI_LEGACY_DMA_SOURCE", "pci_dma_host_test.c",

@@ -14,6 +14,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--output-dir', required=True, type=Path)
 p.add_argument('--clang', default='clang')
@@ -24,7 +27,7 @@ a = p.parse_args()
 a.output_dir = a.output_dir.resolve()
 a.output_dir.mkdir(parents=True, exist_ok=True)
 objects = []
-source = ROOT / 'kernel/arch/aarch64/common/cache.S'
+source = Path(arm64_modules.source('cpu', 'cache.S', absolute=True))
 for path in [ROOT / 'testing/acpi/cache_probe.S', source]:
     obj = a.output_dir / (path.stem + '.o')
     subprocess.run([a.clang, '--target=aarch64-none-elf', '-g', '-c', str(path), '-o', str(obj)], check=True)

@@ -6,8 +6,11 @@ import pathlib
 import platform
 import struct
 import subprocess
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
 
 
 def fixture(mode):
@@ -136,9 +139,10 @@ def main():
                     'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include', 'librt/libfdt/include']:
         command += ['-I', str(ROOT / include)]
+    command += arm64_modules.include_flags()
     for source in ['testing/arm64-kernel/mip_test.c', 'testing/interrupt_host_windows.c',
-                   'kernel/arch/aarch64/rpi/mip-firmware.c',
-                   'kernel/arch/aarch64/devicetree/gic-interrupt.c',
+                   arm64_modules.source('board-rpi-interrupts', 'mip-firmware.c'),
+                   arm64_modules.source('firmware-devicetree', 'gic-interrupt.c'),
                    'kernel/firmware/devicetree/tree.c', 'kernel/firmware/devicetree/resources.c', 'librt/libfdt/parser.c']:
         command.append(str(ROOT / source))
     subprocess.run(command + ['-o', str(binary)], check=True)

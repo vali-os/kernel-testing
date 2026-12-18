@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import arm64_modules
 from dma_bound_test import ROOT, build_host_fixture
 
 WORKER = 'kernel/memory/dma/iommu/faults.c'
@@ -19,9 +20,10 @@ BOOT_UNITS = 'kernel/memory/dma/iommu/boot-units.c'
 def compile_source(flags, original, target, replacement=None):
     """Keep private includes relative to the original source during mutation."""
     compile_flags = [flag for flag in flags if not flag.startswith('-Wl,')]
+    compile_flags += arm64_modules.include_flags()
     # Vali prints uint64_t with %llx. The host typedef is unsigned long.
     # Both are 64 bits here. Keep format checks on generic DMA/SHM code.
-    if original.startswith(('kernel/arch/aarch64/smmu/', 'kernel/arch/x86/iommu/')):
+    if original.startswith((arm64_modules.module_dir('smmu') + '/', 'kernel/arch/x86/iommu/')):
         compile_flags += ['-Wno-format']
     # The fault worker cases count the worker's own warnings.
     if original == WORKER:
@@ -46,13 +48,13 @@ def run_mutations(output, flags, sources, objects, environment):
          'status = DMAAddressSpaceAcquire(space);', 'status = OS_EOK;'),
         ('keep manager-loss admission closed', 'kernel/memory/dma/binding.c',
          'if (group->Access.ManagerClosed) {', 'if (false) {'),
-        ('v3 wait for final sync', 'kernel/arch/aarch64/smmu/v3/queue.c',
+        ('v3 wait for final sync', arm64_modules.source('smmu-v3', 'queue.c'),
          'unit->CommandsCompleted >= batch->EndPosition', 'unit->CommandsCompleted + 1 >= batch->EndPosition'),
-        ('mmu500 wait for hardware idle', 'kernel/arch/aarch64/smmu/mmu500/context.c',
+        ('mmu500 wait for hardware idle', arm64_modules.source('smmu-mmu500', 'context.c'),
          'if ((active & SMMU500_SYNC_ACTIVE) == 0) {', 'if ((active & 0U) == 0) {'),
-        ('v3 reject duplicate SID', 'kernel/arch/aarch64/smmu/v3/stream.c',
+        ('v3 reject duplicate SID', arm64_modules.source('smmu-v3', 'stream.c'),
          'if (__IsHardwareIDReserved(unit, sid)) {', 'if (false) {'),
-        ('mmu500 reject duplicate SID', 'kernel/arch/aarch64/smmu/mmu500/stream.c',
+        ('mmu500 reject duplicate SID', arm64_modules.source('smmu-mmu500', 'stream.c'),
          'if (unit->Slots[slot].Reserved && unit->Slots[slot].SID == hardwareIDs[index]) {', 'if (false) {'),
     ]
     # FC.4: a device fault record from either Poll goes through
@@ -79,7 +81,7 @@ def run_mutations(output, flags, sources, objects, environment):
          '    if (fault->Kind == DMAIOMMUFaultReportsLost) {', '    if (false) {'),
     ]
     # Both backends share one leaf format, so its mutations are checked once.
-    shared = 'kernel/arch/aarch64/smmu/stage2-format.c'
+    shared = arm64_modules.source('smmu-stage2', 'stage2-format.c')
     mutations += [
         ('read-only permission', shared,
          'if (direction != DMAToDevice) {', 'if (true) {'),
@@ -254,14 +256,14 @@ def main():
         threading.write_text('#include <os/types/time.h>\n' + shim)
         sources[0] = 'testing/smmu/mixed_test.c'
         sources += ['kernel/memory/shm/shm.c', 'kernel/memory/dma/iommu/memory.c',
-                    'kernel/arch/aarch64/smmu/stage2-format.c', 'kernel/memory/dma/iommu/page-table.c',
+                    arm64_modules.source('smmu-stage2', 'stage2-format.c'), 'kernel/memory/dma/iommu/page-table.c',
                     'kernel/memory/dma/iommu/mapping.c',
                     'kernel/memory/dma/iommu/deadline.c',
                     'kernel/memory/dma/iommu/unit-base.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c',
                     'librt/libds/sparse_array.c', WORKER, BOOT_UNITS, 'testing/vtd/register_model.c']
-        for backend in ('v3', 'mmu500'):
+        for backend_module in ('smmu-v3', 'smmu-mmu500'):
             sources += [str(path.relative_to(ROOT)) for path in
-                        sorted((ROOT / 'kernel/arch/aarch64/smmu' / backend).glob('*.c'))]
+                        sorted(Path(arm64_modules.module_dir(backend_module, absolute=True)).glob('*.c'))]
         sources += [str(path.relative_to(ROOT)) for path in sorted((ROOT / 'kernel/arch/x86/iommu/vtd').glob('*.c'))]
         flags += ['-DDMA_TEST_REAL_DEVICE_BUFFER', '-DSMMUV3_TEST', '-DSMMU500_TEST', '-DVTD_TEST',
                   '-Wno-sign-compare',

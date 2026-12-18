@@ -1,5 +1,5 @@
 // Exercise the same interval conversion used to program the ARM64 timer.
-#include "../kernel/arch/aarch64/common/utils.h"
+#include "../kernel/arch/aarch64/timer/utils.h"
 #include <assert.h>
 #include <stdio.h>
 

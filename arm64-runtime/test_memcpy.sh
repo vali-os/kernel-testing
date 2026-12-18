@@ -14,6 +14,9 @@ for include in librt/libfdt/include kernel/include boot/include librt/libc/inclu
                librt/libacpi/source/include; do
     flags+=(-I "$root/$include")
 done
+while IFS= read -r flag; do
+    [[ -n "$flag" ]] && flags+=("$flag")
+done < <(python3 "$root/testing/arm64_modules.py" include-flags)
 
 run_case() {
     local name=$1 cpu=$2

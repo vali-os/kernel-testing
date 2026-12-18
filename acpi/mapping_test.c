@@ -16,9 +16,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../kernel/arch/aarch64/common/boot-memory.h"
-#include "../../kernel/arch/aarch64/common/device.h"
-#include "../../kernel/arch/aarch64/common/private.h"
+#include <arm64/boot-memory.h>
+#include <arm64/memory.h>
+#include <arm64/platform.h>
 
 // Physical pages of the fixture: four low pages, and the last page below the
 // identity limit.

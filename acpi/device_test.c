@@ -4,7 +4,7 @@
 #define main __MappingTestMain
 #include "mapping_test.c"
 #undef main
-#include "../../kernel/arch/aarch64/common/device.h"
+#include <arm64/memory.h>
 
 int main(void)
 {

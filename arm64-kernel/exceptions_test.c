@@ -1,5 +1,5 @@
 /** Exercise EL0 demand faults and signal-frame validation without privileged instructions. */
-#include "../../kernel/arch/aarch64/common/exceptions.c"
+#include "../../kernel/arch/aarch64/exceptions/exceptions.c"
 
 static MemorySpace_t g_space;
 static unsigned int g_attributes;

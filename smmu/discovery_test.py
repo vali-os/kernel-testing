@@ -6,14 +6,26 @@ import re
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCES = ("testing/smmu/discovery_test.c", "kernel/arch/aarch64/smmu/discovery.c",
-           "kernel/arch/aarch64/acpi/iort.c", "kernel/arch/aarch64/acpi/tables.c",
-           "kernel/arch/aarch64/acpi/iort-catalogue.c", "kernel/arch/aarch64/acpi/iort-dma.c",
-           "kernel/arch/aarch64/acpi/iort-msi.c", "kernel/arch/aarch64/smmu/iort.c",
-           "kernel/arch/aarch64/smmu/iommu.c", "kernel/firmware/paths.c")
+sys.path.insert(0, str(ROOT / "testing"))
+import arm64_modules
+
+SMMU_DISCOVERY = arm64_modules.source("smmu-discovery", "discovery.c")
+SMMU_TABLE = arm64_modules.source("smmu-table", "table.c")
+IORT_MAIN = arm64_modules.source("firmware-iort", "iort.c")
+ACPI_TABLES = arm64_modules.source("firmware-acpi", "tables.c")
+IORT_CAT = arm64_modules.source("firmware-iort", "iort-catalogue.c")
+IORT_DMA = arm64_modules.source("firmware-iort", "iort-dma.c")
+IORT_MSI = arm64_modules.source("firmware-iort", "iort-msi.c")
+SMMU_IORT = arm64_modules.source("smmu-iort", "iort.c")
+SMMU_IOMMU = arm64_modules.source("smmu", "iommu.c")
+
+SOURCES = ("testing/smmu/discovery_test.c", SMMU_DISCOVERY, SMMU_TABLE,
+           IORT_MAIN, ACPI_TABLES, IORT_CAT, IORT_DMA, IORT_MSI,
+           SMMU_IORT, SMMU_IOMMU, "kernel/firmware/paths.c")
 
 
 def host_run(output, replacement=None, mutation=None):
@@ -27,6 +39,7 @@ def host_run(output, replacement=None, mutation=None):
     for directory in ("testing/include", "kernel/include", "librt/libos/include",
                       "librt/libacpi/source/include", "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags()
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [str(replacement[1]) if replacement and source == replacement[0]
@@ -52,6 +65,7 @@ def compile_targets(output):
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags()
     for index, source in enumerate(SOURCES[1:]):
         subprocess.run(flags + ["-c", str(ROOT / source), "-o", str(output / f"source-{index}.obj")], check=True)
     print("Arm SMMU discovery: AArch64 production compilation passed", flush=True)
@@ -68,83 +82,83 @@ def main():
         if not args.mutation_check:
             return
         mutations = (
-            ("true revision-0 root refused", "kernel/arch/aarch64/acpi/iort.c",
+            ("true revision-0 root refused", IORT_MAIN,
              "    if (fixedEnd < IORT_ROOT_REVISION1_END) {\n        return ArmIortAddressSizeNotStated;",
              "    if (fixedEnd < IORT_ROOT_REVISION1_END) {\n        return ArmIortAddressSizeStated;"),
-            ("revision-1 layout under label 0 ignored", "kernel/arch/aarch64/acpi/iort.c",
+            ("revision-1 layout under label 0 ignored", IORT_MAIN,
              "if (fixedEnd < IORT_ROOT_REVISION1_END) {", "if (fixedEnd != 0) {"),
-            ("field read inside the mappings", "kernel/arch/aarch64/acpi/iort.c",
+            ("field read inside the mappings", IORT_MAIN,
              "if (fixedEnd < IORT_ROOT_REVISION1_END) {", "if (fixedEnd < IORT_ROOT_ADDRESS_SIZE) {"),
-            ("reserved bytes not checked", "kernel/arch/aarch64/acpi/iort.c",
+            ("reserved bytes not checked", IORT_MAIN,
              "bytes[IORT_ROOT_ADDRESS_SIZE + 3]) {", "false) {"),
-            ("unstated limit narrowed", "kernel/arch/aarch64/acpi/iort.c",
+            ("unstated limit narrowed", IORT_MAIN,
              "node->AddressLimit = ARM_IORT_UNSTATED_LIMIT;", "node->AddressLimit = 0xffffffffULL;"),
-            ("stated zero width accepted", "kernel/arch/aarch64/acpi/iort.c",
+            ("stated zero width accepted", IORT_MAIN,
              "        if (addressBits == 0) {", "        if (false) {"),
-            ("revision-1 width ignored", "kernel/arch/aarch64/acpi/iort.c",
+            ("revision-1 width ignored", IORT_MAIN,
              "if (node->Header->Revision == 0) {", "if (node->Header->Revision <= 1) {"),
-            ("address size not recorded", "kernel/arch/aarch64/acpi/iort.c",
+            ("address size not recorded", IORT_MAIN,
              "    node->AddressSize = addressSize;\n", ""),
-            ("ITS group membership", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("ITS group membership", IORT_MSI,
              "if (!member)", "if (member && false)"),
-            ("ITS MADT identity", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("ITS MADT identity", IORT_MSI,
              "gic->ItsControllers[i].Identifier == identifier", "true"),
-            ("MSI control exclusion", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI control exclusion", IORT_MSI,
              "if (mapping->IsOwnInterruptMapping)", "if (false)"),
-            ("MSI range end", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI range end", IORT_MSI,
              "input > mapping->InputLast", "input >= mapping->InputLast"),
-            ("MSI output translation", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI output translation", IORT_MSI,
              "input - mapping->InputFirst", "input"),
-            ("MSI segment identity", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI segment identity", IORT_MSI,
              "node->Segment != segment", "false"),
-            ("MSI ambiguity", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI ambiguity", IORT_MSI,
              "if (*mappingOut != NULL)", "if (false)"),
-            ("MSI single mapping", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI single mapping", IORT_MSI,
              "mapping->MapsAllInputsToOne ? 0 :", "false ? 0 :"),
-            ("MSI independent DMA policy", "kernel/arch/aarch64/acpi/iort-msi.c",
+            ("MSI independent DMA policy", IORT_MSI,
              "deviceId = __TranslateId(mapping, requesterId);",
              "if (ArmIortGetNode(catalogue, mapping->TargetIndex)->DmaStatus != OS_EOK) return OS_ENOTSUPPORTED; deviceId = __TranslateId(mapping, requesterId);"),
-            ("IORT node identity", "kernel/arch/aarch64/acpi/iort.c",
+            ("IORT node identity", IORT_MAIN,
              "node->Identifier = parsed->Header->Identifier;", "node->Identifier = i;"),
-            ("MSI ITS identifiers", "kernel/arch/aarch64/acpi/iort.c",
+            ("MSI ITS identifiers", IORT_MAIN,
              "memcpy(identifiers, bytes + node->FixedLength, its->ItsCount * sizeof(uint32_t));",
              "memset(identifiers, 0, its->ItsCount * sizeof(uint32_t)); (void)bytes;"),
-            ("direct CCA", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct CCA", IORT_DMA,
              "root->CachePolicy != SHMDeviceCacheCoherent ||", "false ||"),
-            ("direct CPM", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct CPM", IORT_DMA,
              "!root->HardwareCoherent ||", "false ||"),
-            ("direct DACS", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct DACS", IORT_DMA,
              "!root->UsesDeviceMemoryAttributes)", "false)"),
-            ("direct requester coverage", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct requester coverage", IORT_DMA,
              "covered != UINT16_MAX + 1U", "covered == 0"),
-            ("direct requester bounds", "kernel/arch/aarch64/acpi/iort.c",
+            ("direct requester bounds", IORT_MAIN,
              "(uint64_t)entry->InputBase + entry->IdCount > UINT16_MAX", "false"),
-            ("direct duplicate root", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct duplicate root", IORT_DMA,
              "if (root != NULL) {", "if (false) {"),
-            ("direct source eligibility", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct source eligibility", IORT_DMA,
              "root->DmaStatus != OS_EOK ||", "false ||"),
-            ("direct address limit", "kernel/arch/aarch64/acpi/iort-dma.c",
+            ("direct address limit", IORT_DMA,
              "*addressLimitOut = root->AddressLimit;", "*addressLimitOut = UINT64_MAX;"),
-            ("RMR descriptor budget", "kernel/arch/aarch64/acpi/iort.c",
+            ("RMR descriptor budget", IORT_MAIN,
              "rmr->RmrCount > ARM_IORT_MAX_RANGES - parser->RmrDescriptorCount", "false"),
-            ("SID inclusive upper bound", "kernel/arch/aarch64/smmu/discovery.c",
+            ("SID inclusive upper bound", SMMU_DISCOVERY,
              "input > range->InputLast", "input >= range->InputLast"),
-            ("RMR unit identity", "kernel/arch/aarch64/smmu/discovery.c",
+            ("RMR unit identity", SMMU_DISCOVERY,
              "ids->UnitIndex == unitIndex &&", "true &&"),
-            ("RMR rejection", "kernel/arch/aarch64/smmu/discovery.c",
+            ("RMR rejection", SMMU_DISCOVERY,
              "return true;", "return false;"),
-            ("single mapping arithmetic", "kernel/arch/aarch64/smmu/discovery.c",
+            ("single mapping arithmetic", SMMU_DISCOVERY,
              "if (!range->MapsToOneId)", "if (true)"),
-            ("SMMUv3 interrupt trigger", "kernel/arch/aarch64/acpi/iort.c",
+            ("SMMUv3 interrupt trigger", IORT_MAIN,
              "        smmu->EventGsiv,\n        1,\n", "        smmu->EventGsiv,\n        0,\n"),
-            ("node reference boundary", "kernel/arch/aarch64/acpi/iort.c",
+            ("node reference boundary", IORT_MAIN,
              "parser->Nodes[i].Offset == offset", "parser->Nodes[i].Offset <= offset && offset < parser->Nodes[i].Offset + parser->Nodes[i].Header->Length"),
-            ("RID overlap", "kernel/arch/aarch64/acpi/iort.c",
+            ("RID overlap", IORT_MAIN,
              "__Overlaps(left->InputFirst, left->InputLast, right->InputFirst, right->InputLast)",
              "false && __Overlaps(left->InputFirst, left->InputLast, right->InputFirst, right->InputLast)"),
-            ("wired interrupt SPI check", "kernel/arch/aarch64/acpi/iort.c",
+            ("wired interrupt SPI check", IORT_MAIN,
              "if (!Arm64GicIsSpiId(line)) {", "if (false) {"),
-            ("cycle detection", "kernel/arch/aarch64/acpi/iort.c",
+            ("cycle detection", IORT_MAIN,
              "if (remaining == before) {\n            return OS_EINVALPARAMS;", "if (remaining == before) {\n            return OS_EOK;"),
             # ACPI paths in one spelling (D28) and the DMA answer for a path (D11).
             ("path padding left out", "kernel/firmware/paths.c",
@@ -156,28 +170,28 @@ def main():
              "if (segment == __ACPI_NAME_LENGTH ||", "if (segment == 8 ||"),
             ("padded path without room for its NUL", "kernel/firmware/paths.c",
              "if (out >= outputLength) {", "if (out > outputLength) {"),
-            ("IORT path compared as written", "kernel/arch/aarch64/smmu/discovery.c",
+            ("IORT path compared as written", SMMU_DISCOVERY,
              "status = AcpiPathNormalize(source->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",
              "status = OS_EOK; strcpy(candidate, source->AcpiPath);"),
-            ("named lookup on one unit takes every unit", "kernel/arch/aarch64/smmu/discovery.c",
+            ("named lookup on one unit takes every unit", SMMU_DISCOVERY,
              "if (unitIndex != ARM_SMMU_ANY_UNIT && range->UnitIndex != unitIndex) {", "if (false) {"),
-            ("named lookup on one unit takes no unit", "kernel/arch/aarch64/smmu/discovery.c",
+            ("named lookup on one unit takes no unit", SMMU_DISCOVERY,
              "if (unitIndex != ARM_SMMU_ANY_UNIT && range->UnitIndex != unitIndex) {",
              "if (unitIndex != ARM_SMMU_ANY_UNIT) {"),
-            ("named lookup on a unit past the table", "kernel/arch/aarch64/smmu/discovery.c",
+            ("named lookup on a unit past the table", SMMU_DISCOVERY,
              "if (routeOut == NULL || discovery == NULL || unitIndex >= discovery->UnitCount) {",
              "if (routeOut == NULL || discovery == NULL) {"),
-            ("named component found as written", "kernel/arch/aarch64/smmu/iommu.c",
+            ("named component found as written", SMMU_IOMMU,
              "status = AcpiPathNormalize(node->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));",
              "status = OS_EOK; strcpy(candidate, node->AcpiPath);"),
-            ("named component behind an SMMU gets direct DMA", "kernel/arch/aarch64/smmu/iommu.c",
+            ("named component behind an SMMU gets direct DMA", SMMU_IOMMU,
              "if (__MapsToSmmu(catalogue, node)) {", "if (false) {"),
-            ("named component coherency ignored", "kernel/arch/aarch64/smmu/iommu.c",
+            ("named component coherency ignored", SMMU_IOMMU,
              "routeOut->TableCoherent = node->CachePolicy == SHMDeviceCacheCoherent ? 1 : 0;",
              "routeOut->TableCoherent = 1;"),
-            ("named component limit ignored", "kernel/arch/aarch64/smmu/iommu.c",
+            ("named component limit ignored", SMMU_IOMMU,
              "routeOut->AddressLimit = node->AddressLimit;", "routeOut->AddressLimit = UINT64_MAX;"),
-            ("unknown path answered as found", "kernel/arch/aarch64/smmu/iommu.c",
+            ("unknown path answered as found", SMMU_IOMMU,
              "    if (node == NULL) {\n        routeOut->Status = OS_ENOENT;",
              "    if (node == NULL) {\n        routeOut->Status = OS_EOK;"),
         )

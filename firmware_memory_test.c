@@ -22,7 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef TEST_ARM64
-#include "../kernel/arch/aarch64/common/boot-memory.h"
+#include <arm64/boot-memory.h>
 #else
 #include <arch/x86/memory-map.h>
 #endif

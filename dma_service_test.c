@@ -763,12 +763,69 @@ static void __TestTranslatedDescriptionChanges(void)
     right = left;
     right.RootWindowCount--;
     assert(!__SameDmaDescription(&left, &right));
+
+    right = left;
+    right.RequesterKind = DmDmaRequesterDeviceTree;
+    assert(!__SameDmaDescription(&left, &right));
     right = left;
     right.RootWindows[1].PhysicalBase++;
     assert(!__SameDmaDescription(&left, &right));
     right = left;
     right.RootWindows[DM_DMA_MAX_ROOT_WINDOWS - 1].Length = 1;
     assert(__SameDmaDescription(&left, &right));
+}
+
+static void __TestDeviceTreeTranslatedRegistration(void)
+{
+    DmDmaAttachment_t* entry;
+    DmDmaDescription_t saved = g_testRoutes[5];
+
+    __SetTranslatedRoutes();
+    g_testRoutes[5] = (DmDmaDescription_t) {
+        .HostId = 1,
+        .RouteKind = DmDmaRouteKindTranslated,
+        .RequesterKind = DmDmaRequesterDeviceTree,
+        .Segment = 0,
+        .RequesterId = 0x100,
+        .AddressLimit = UINT64_MAX,
+        .CachePolicy = DmDmaCacheNonCoherent,
+        .RootWindowCount = 0
+    };
+
+    assert(DmDmaRegisterDevice(5) == OS_EOK);
+    entry = __FindDmaDevice(5);
+    assert(entry != NULL && entry->RouteState == DmDmaRouteReady);
+    assert(g_domainCalls.LastCreate.Requesters[0].Kind == DMA_REQUESTER_DEVICE_TREE);
+    assert(g_domainCalls.LastCreate.Requesters[0].Segment == 0);
+    assert(g_domainCalls.LastCreate.Requesters[0].Id == 0x100);
+    assert(g_domainCalls.LastCreate.WindowCount == 0);
+    __RemoveTestDevice(5);
+
+    // Invalid Device Tree translated descriptions are refused before Create.
+    g_testRoutes[5].RootWindowCount = 1;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].RootWindowCount = 0;
+
+    g_testRoutes[5].Segment = 1;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].Segment = 0;
+
+    g_testRoutes[5].RequesterId = 0;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+
+    g_testRoutes[5].RequesterId = UINT32_MAX;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].RequesterId = 0x100;
+
+    g_testRoutes[5].CachePolicy = DmDmaCacheUnknown;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+
+    g_testRoutes[5] = saved;
 }
 
 // The window list of a domain request (DmDmaGatherDomainWindows). Each route
@@ -1129,6 +1186,7 @@ int main(void)
     __TestTranslatedRegistration();
     __TestTranslatedRefusals();
     __TestTranslatedDescriptionChanges();
+    __TestDeviceTreeTranslatedRegistration();
     __TestGatherDomainWindows();
     __TestBinding(&service, &driver);
     __TestTranslatedBinding(&service, &driver);

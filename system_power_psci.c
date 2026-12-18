@@ -19,7 +19,7 @@
  */
 
 #ifndef HOOK_SOURCE
-#define HOOK_SOURCE "../kernel/arch/aarch64/common/power-psci.c"
+#define HOOK_SOURCE "../kernel/arch/aarch64/boards/generic/power.c"
 #endif
 
 #include HOOK_SOURCE

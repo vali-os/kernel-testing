@@ -11,8 +11,8 @@
 // physical allocator after boot, and the layout MmuGetMemoryConfiguration
 // reports. memory.c holds AArch64 system instructions, so this is a
 // freestanding AArch64 program run under qemu-aarch64, without a C library.
-#include "../../kernel/arch/aarch64/common/memory.c"
-#include "../../kernel/arch/aarch64/common/device.h"
+#include "../../kernel/arch/aarch64/memory/memory.c"
+#include <arm64/memory.h>
 
 // Linux AArch64 system call numbers used by this freestanding program.
 #define SYSCALL_WRITE   64

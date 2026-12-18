@@ -19,7 +19,7 @@
 #ifndef __SMMU500_TEST_MODEL_H__
 #define __SMMU500_TEST_MODEL_H__
 
-#include "../../../kernel/arch/aarch64/smmu/mmu500/private.h"
+#include "../../../kernel/arch/aarch64/iommu/smmu/mmu500/private.h"
 #include "../model_support.h"
 #include <assert.h>
 

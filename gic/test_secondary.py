@@ -10,6 +10,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--build', type=Path, required=True)
 p.add_argument('--clang', default='/usr/local/valicc/bin/clang')
@@ -19,9 +22,11 @@ p.add_argument('--gdb', default='gdb')
 a = p.parse_args()
 a.build.mkdir(parents=True, exist_ok=True)
 objects = []
-for source in ['testing/gic/secondary.S', 'kernel/arch/aarch64/common/secondary.S']:
-    output = a.build / (source.replace('/', '_') + '.o')
-    subprocess.run([a.clang, '--target=aarch64-none-elf', '-g', '-c', str(ROOT / source), '-o', str(output)], check=True)
+secondary_source = Path(arm64_modules.source('smp', 'secondary.S', absolute=True))
+for source in [ROOT / 'testing/gic/secondary.S', secondary_source]:
+    output = a.build / (source.relative_to(ROOT).as_posix().replace('/', '_') + '.o')
+    subprocess.run([a.clang, '--target=aarch64-none-elf', '-g', *arm64_modules.include_flags('cpu'),
+                    '-c', str(source), '-o', str(output)], check=True)
     objects.append(output)
 elf = a.build / 'secondary.elf'
 subprocess.run([a.ld, '-T', str(ROOT / 'testing/arm64-boot/transition.ld'), *map(str, objects), '-o', str(elf)], check=True)

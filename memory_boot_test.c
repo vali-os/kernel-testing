@@ -16,6 +16,109 @@ static int g_virtualFrees;
 static size_t g_globalMetadataSize;
 static PlatformDevicePool_t g_selectedPool;
 static oserr_t g_poolStatus;
+static size_t g_kmallocLimit = SIZE_MAX;
+static size_t g_kmallocLastSize;
+static int g_kmallocLive;
+static oserr_t g_mapStatus = OS_EOK;
+static int g_mapCalls;
+static int g_unmapCalls;
+static vaddr_t g_mappedAddress;
+static size_t g_mappedLength;
+static unsigned int g_mappedFlags;
+static unsigned int g_mappedPlacement;
+static vaddr_t g_unmappedAddress;
+static size_t g_unmappedLength;
+static oserr_t g_registerStatus = OS_EOK;
+static int g_registerCalls;
+static paddr_t g_registeredBase;
+static size_t g_registeredLength;
+static bool g_registeredCached;
+static void* g_registeredStorage;
+static size_t g_registeredStorageSize;
+
+void*
+kmalloc(
+    _In_ size_t size)
+{
+    void* pointer;
+
+    g_kmallocLastSize = size;
+    if (size > g_kmallocLimit) {
+        return NULL;
+    }
+    pointer = malloc(size);
+    if (pointer != NULL) {
+        g_kmallocLive++;
+    }
+    return pointer;
+}
+
+void
+kfree(
+    _In_ void* object)
+{
+    if (object != NULL) {
+        g_kmallocLive--;
+        free(object);
+    }
+}
+
+oserr_t
+MemorySpaceMap(
+    _In_  MemorySpace_t*                memorySpace,
+    _In_  struct MemorySpaceMapOptions* options,
+    _Out_ vaddr_t*                      mappingOut)
+{
+    void* backing;
+
+    assert(memorySpace == &g_machine.SystemSpace);
+    assert(options != NULL && options->Pages != NULL && mappingOut != NULL);
+    g_mapCalls++;
+    g_mappedLength = options->Length;
+    g_mappedFlags = options->Flags;
+    g_mappedPlacement = options->PlacementFlags;
+    if (g_mapStatus != OS_EOK) {
+        return g_mapStatus;
+    }
+    backing = calloc(1, options->Length);
+    assert(backing != NULL);
+    g_mappedAddress = (vaddr_t)(uintptr_t)backing;
+    *mappingOut = g_mappedAddress;
+    return OS_EOK;
+}
+
+oserr_t
+MemorySpaceUnmap(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ vaddr_t        address,
+    _In_ size_t         size)
+{
+    assert(memorySpace == &g_machine.SystemSpace);
+    g_unmapCalls++;
+    g_unmappedAddress = address;
+    g_unmappedLength = size;
+    free((void*)(uintptr_t)address);
+    return OS_EOK;
+}
+
+oserr_t
+SystemMemoryInitializeDeviceRegion(
+    _In_ SystemMemory_t* systemMemory,
+    _In_ paddr_t         base,
+    _In_ size_t          length,
+    _In_ bool            cached,
+    _In_ void*           storage,
+    _In_ size_t          storageSize)
+{
+    assert(systemMemory == &g_machine.PhysicalMemory);
+    g_registerCalls++;
+    g_registeredBase = base;
+    g_registeredLength = length;
+    g_registeredCached = cached;
+    g_registeredStorage = storage;
+    g_registeredStorageSize = storageSize;
+    return g_registerStatus;
+}
 
 oserr_t
 MmuGetDevicePool(
@@ -380,6 +483,101 @@ __TestAddressLimitedBootAllocation(void)
     assert(MemoryStackFreeBlockCount(highStack) == 3);
 }
 
+static void
+__ResetDevicePoolStubs(void)
+{
+    g_kmallocLimit = 262144; // Real kernel heap ceiling (size262144_cache).
+    g_kmallocLastSize = 0;
+    g_kmallocLive = 0;
+    g_mapStatus = OS_EOK;
+    g_mapCalls = 0;
+    g_unmapCalls = 0;
+    g_mappedAddress = 0;
+    g_mappedLength = 0;
+    g_mappedFlags = 0;
+    g_mappedPlacement = 0;
+    g_unmappedAddress = 0;
+    g_unmappedLength = 0;
+    g_registerStatus = OS_EOK;
+    g_registerCalls = 0;
+    g_registeredBase = 0;
+    g_registeredLength = 0;
+    g_registeredCached = false;
+    g_registeredStorage = NULL;
+    g_registeredStorageSize = 0;
+}
+
+static void
+__TestDevicePoolMetadataMapping(void)
+{
+    struct MemoryBootContext      context = { 0 };
+    PlatformMemoryConfiguration_t configuration = { .PageSize = PAGE };
+    size_t                        expectedStorage;
+
+    memset(&g_machine, 0, sizeof(g_machine));
+    g_machine.MemoryGranularity = PAGE;
+
+    // Zero-length pool succeeds without allocating or mapping anything.
+    __ResetDevicePoolStubs();
+    assert(__InitializeDevicePool(&context, &configuration) == OS_EOK);
+    assert(g_mapCalls == 0 && g_registerCalls == 0 && g_kmallocLive == 0);
+
+    // A 256 MiB pool requires 512 KiB of MemoryStack metadata (> 256 KiB heap
+    // slab limit). Mapping metadata directly succeeds with only a 1 KiB page list.
+    __ResetDevicePoolStubs();
+    context.DevicePoolBase = 0x20000000;
+    context.DevicePoolLength = 0x10000000; // 256 MiB
+    context.DevicePoolCached = false;
+    expectedStorage = MemoryStackCalculateSize(context.DevicePoolLength / PAGE);
+    assert(expectedStorage == 524288);
+    assert(__InitializeDevicePool(&context, &configuration) == OS_EOK);
+    assert(g_kmallocLastSize == (expectedStorage / PAGE) * sizeof(paddr_t));
+    assert(g_kmallocLive == 0);
+    assert(g_mapCalls == 1 && g_mappedLength == expectedStorage);
+    assert(g_mappedFlags == (MAPPING_COMMIT | MAPPING_DOMAIN));
+    assert(g_mappedPlacement == MAPPING_VIRTUAL_GLOBAL);
+    assert(g_registerCalls == 1);
+    assert(g_registeredBase == context.DevicePoolBase);
+    assert(g_registeredLength == context.DevicePoolLength);
+    assert(!g_registeredCached);
+    assert(g_registeredStorage == (void*)(uintptr_t)g_mappedAddress);
+    assert(g_registeredStorageSize == expectedStorage);
+    free(g_registeredStorage);
+
+    // Non-page-multiple metadata size rounds the mapping up to whole pages
+    // while passing the exact storageSize to SystemMemoryInitializeDeviceRegion.
+    __ResetDevicePoolStubs();
+    context.DevicePoolBase = 0x100000;
+    context.DevicePoolLength = 4 * PAGE;
+    context.DevicePoolCached = true;
+    expectedStorage = MemoryStackCalculateSize(4);
+    assert(expectedStorage < PAGE);
+    assert(__InitializeDevicePool(&context, &configuration) == OS_EOK);
+    assert(g_mappedLength == PAGE);
+    assert(g_registeredStorageSize == expectedStorage && g_registeredCached);
+    free(g_registeredStorage);
+
+    // kmalloc failure for the temporary page list aborts before mapping.
+    __ResetDevicePoolStubs();
+    g_kmallocLimit = 0;
+    assert(__InitializeDevicePool(&context, &configuration) == OS_EOOM);
+    assert(g_mapCalls == 0 && g_registerCalls == 0 && g_kmallocLive == 0);
+
+    // MemorySpaceMap failure frees the page list and skips registration.
+    __ResetDevicePoolStubs();
+    g_mapStatus = OS_EOOM;
+    assert(__InitializeDevicePool(&context, &configuration) == OS_EOOM);
+    assert(g_mapCalls == 1 && g_registerCalls == 0 && g_kmallocLive == 0 && g_unmapCalls == 0);
+
+    // Registration failure unmaps the metadata mapping cleanly.
+    __ResetDevicePoolStubs();
+    g_registerStatus = OS_EBUSY;
+    assert(__InitializeDevicePool(&context, &configuration) == OS_EBUSY);
+    assert(g_mapCalls == 1 && g_registerCalls == 1 && g_unmapCalls == 1);
+    assert(g_unmappedAddress == g_mappedAddress && g_unmappedLength == PAGE);
+    assert(g_kmallocLive == 0);
+}
+
 int
 main(void)
 {
@@ -388,6 +586,7 @@ main(void)
     __TestFirstAllocatableAddress();
     __TestContiguousBootAllocation();
     __TestAddressLimitedBootAllocation();
-    puts("Memory boot: metadata, exclusions, address limits, contiguous allocation and rollback passed");
+    __TestDevicePoolMetadataMapping();
+    puts("Memory boot: metadata, exclusions, address limits, contiguous allocation, pool mapping and rollback passed");
     return 0;
 }

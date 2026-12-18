@@ -1058,6 +1058,8 @@ main(int argc, char** argv)
             CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);
             CHECK(__FindCompatible(bus, "snps,dwc3") == NULL);
             CHECK(__FindCompatible(bus, "raspberrypi,rp1-gem") == NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-iommu") == NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-iommuc") == NULL);
         }
         __StoredPlans(bus);
         __Exercise(bus, synthetic);

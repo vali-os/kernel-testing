@@ -16,16 +16,24 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 TEST = ROOT / 'testing/gic/its_test.c'
 DEVICE_TEST = ROOT / 'testing/gic/its_device_test.c'
 PCI_TEST = ROOT / 'testing/gic/its_pci_test.c'
 # The IORT reader that its_pci_test.c links. iort-catalogue.c is included by
 # the test itself, so it can drop the catalogue between cases.
-IORT_SOURCES = [ROOT / 'kernel/arch/aarch64/acpi/' / name
-                for name in ('iort.c', 'tables.c', 'iort-dma.c', 'iort-msi.c')]
+IORT_SOURCES = [Path(p) for p in [
+    arm64_modules.source('firmware-iort', 'iort.c', absolute=True),
+    arm64_modules.source('firmware-acpi', 'tables.c', absolute=True),
+    arm64_modules.source('firmware-iort', 'iort-dma.c', absolute=True),
+    arm64_modules.source('firmware-iort', 'iort-msi.c', absolute=True),
+]]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
@@ -40,6 +48,7 @@ flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                   'librt/libacpi/source/include', 'librt/libfdt/include']:
     flags += ['-I' + str(ROOT / directory)]
+flags += arm64_modules.include_flags()
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
 
@@ -70,12 +79,12 @@ def redirect_includes(path, source, mutant, directory, redirected):
     return copy
 
 
-ITS = 'kernel/arch/aarch64/common/its.c'
-COMMANDS = 'kernel/arch/aarch64/common/its-commands.c'
-WAIT = 'kernel/arch/aarch64/common/gic-wait.c'
-PLATFORM = 'kernel/arch/aarch64/common/platform.c'
-DEVICE = 'kernel/arch/aarch64/common/its-device.c'
-PCI = 'kernel/arch/aarch64/acpi/its-pci.c'
+ITS = arm64_modules.source('its', 'its.c')
+COMMANDS = arm64_modules.source('its', 'its-commands.c')
+WAIT = arm64_modules.source('cpu', 'poll.c')
+PLATFORM = arm64_modules.source('board-generic', 'interrupts.c')
+DEVICE = arm64_modules.source('its', 'its-device.c')
+PCI = arm64_modules.source('its', 'pci.c')
 
 MUTATIONS = {
     ITS: [
@@ -96,11 +105,11 @@ MUTATIONS = {
         ('busy unit not waited for', 'if (!(control & GITS_CTLR_ENABLED) && (control & GITS_CTLR_QUIESCENT)) {',
          'if (!(control & GITS_CTLR_ENABLED)) {'),
         ('quiescent wait without a time limit',
-         '        if (Arm64GicWaitExpired(&wait)) {\n            ERROR("__DisableUnit',
+         '        if (Arm64PollExpired(&wait)) {\n            ERROR("__DisableUnit',
          '        if (0) {\n            ERROR("__DisableUnit'),
         ('quiescent wait start failure ignored',
-         '    status = Arm64GicWaitStart(&wait);\n    if (status != OS_EOK) {\n        ERROR("__DisableUnit',
-         '    status = Arm64GicWaitStart(&wait);\n    if (0) {\n        ERROR("__DisableUnit'),
+         '    status = Arm64PollStart(&wait);\n    if (status != OS_EOK) {\n        ERROR("__DisableUnit',
+         '    status = Arm64PollStart(&wait);\n    if (0) {\n        ERROR("__DisableUnit'),
         # Step 3: GITS_TYPER and the target.
         ('ITT entry size one short', '& GITS_TYPER_ITT_ENTRY_SIZE_MASK) + 1;', '& GITS_TYPER_ITT_ENTRY_SIZE_MASK);'),
         ('EventID bits one short', '& GITS_TYPER_EVENT_ID_BITS_MASK) + 1;', '& GITS_TYPER_EVENT_ID_BITS_MASK);'),
@@ -329,7 +338,7 @@ MUTATIONS = {
         ('GITS_CWRITER not moved', '    __ItsWrite64(unit->Registers, GITS_CWRITER, writeOffset);', '    ;'),
         ('counter failure ignored', '    if (status != OS_EOK) {\n        return QueueNoCounter;', '    if (0) {\n        return QueueNoCounter;'),
         ('Stalled ignored', 'if (*readOut & GITS_CREADR_STALLED) {', 'if (0) {'),
-        ('queue wait without a time limit', '        if (Arm64GicWaitExpired(&wait)) {\n            return QueueTimedOut;',
+        ('queue wait without a time limit', '        if (Arm64PollExpired(&wait)) {\n            return QueueTimedOut;',
          '        if (0) {\n            return QueueTimedOut;'),
         ('queue not waited for', 'if ((*readOut & GITS_OFFSET_MASK) == writeOffset) {', 'if (1) {'),
         ('empty group accepted', 'if (count == 0 || count > ARM64_ITS_COMMAND_GROUP_LIMIT) {',
@@ -349,8 +358,8 @@ MUTATIONS = {
         ('unit not failed after a timeout', '    unit->State = Arm64ItsUnitFailed;\n    SpinlockReleaseIrq', '    SpinlockReleaseIrq'),
     ],
     WAIT: [
-        ('time limit never reached', 'if (now - wait->Start >= wait->Frequency) {', 'if (0) {'),
-        ('missing frequency accepted', '    if (!wait->Frequency) {', '    if (0) {'),
+        ('time limit never reached', 'if (now - poll->Start >= poll->Frequency) {', 'if (0) {'),
+        ('missing frequency accepted', '    if (!poll->Frequency) {', '    if (0) {'),
     ],
     DEVICE: [
         # Creating a device controller.
@@ -588,7 +597,7 @@ MUTATIONS = {
     PLATFORM: [
         ('ITS never brought up', 'status = Arm64ItsInitialize();', 'status = OS_EOK;'),
         ('missing records not logged',
-         '        WARNING("Arm64PlatformInterruptInitialize: no GICv3 ITS can be used: %u", status);\n', ''),
+         '        WARNING("Arm64BoardInterruptInitialize: no GICv3 ITS can be used: %u", status);\n', ''),
     ],
 }
 

@@ -144,7 +144,40 @@ static void __NativeFirmwareFailures(struct PlatformBus* bus, struct PlatformEnt
     node->View.Properties = &property;
     node->View.PropertyCount = 1;
     CHECK(FdtPlatformDma(bus->Tree, node->NodeOffset, &map) == OS_ENOTSUPPORTED);
+    // An IOMMU-backed platform node answers PlatformDescribeDma as translated.
+    {
+        uint32_t              phandle = 0;
+        enum DmDmaCachePolicy policy = DmDmaCacheUnknown;
+        struct FdtProperty    coherentProps[] = {
+            { "iommus", reference, 4 },
+            { "dma-coherent", reference, 0 }
+        };
+
+        node->Phandle = 0;
+        CHECK(FdtPlatformTranslatedDma(bus->Tree, node->NodeOffset, &phandle, &policy) == OS_ENOTSUPPORTED);
+        node->Phandle = 77;
+        CHECK(PlatformDescribeDma(entry, &description) == OS_EOK);
+        CHECK(description.RouteKind == DmDmaRouteKindTranslated &&
+              description.RequesterKind == DmDmaRequesterDeviceTree &&
+              description.Segment == 0 && description.RequesterId == 77 &&
+              description.AddressLimit == UINT64_MAX &&
+              description.CachePolicy == DmDmaCacheNonCoherent &&
+              description.Map.Count == 0 && description.RootWindowCount == 0);
+
+        node->View.Properties = coherentProps;
+        node->View.PropertyCount = 2;
+        CHECK(PlatformDescribeDma(entry, &description) == OS_EOK);
+        CHECK(description.RouteKind == DmDmaRouteKindTranslated &&
+              description.RequesterKind == DmDmaRequesterDeviceTree &&
+              description.RequesterId == 77 &&
+              description.CachePolicy == DmDmaCacheCoherent);
+    }
     *node = savedNode;
+    {
+        uint32_t              phandle = 0;
+        enum DmDmaCachePolicy policy = DmDmaCacheUnknown;
+        CHECK(FdtPlatformTranslatedDma(bus->Tree, node->NodeOffset, &phandle, &policy) == OS_ENOENT);
+    }
 
     memset(&dependencies, 0xa5, sizeof(dependencies));
     savedDependencies = dependencies;

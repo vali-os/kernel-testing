@@ -13,7 +13,11 @@ for include in kernel/include boot/include librt/libc/include librt/libos/includ
                librt/libddk/include librt/libds/include; do
     flags+=(-I "$root/$include")
 done
+while IFS= read -r flag; do
+    [[ -n "$flag" ]] && flags+=("$flag")
+done < <(python3 "$root/testing/arm64_modules.py" include-flags)
+usercopy_source=$(python3 "$root/testing/arm64_modules.py" source memory usercopy.S --absolute)
 "$compiler" "${flags[@]}" "$root/testing/arm64-kernel/user_copy_test.c" \
-    "$root/kernel/arch/aarch64/common/usercopy.S" -o "$temporary/user-copy"
+    "$usercopy_source" -o "$temporary/user-copy"
 timeout 10s qemu-aarch64 "$temporary/user-copy"
 printf 'ARM64 user copies: exact ranges, unaligned addresses and guard pages passed\n'

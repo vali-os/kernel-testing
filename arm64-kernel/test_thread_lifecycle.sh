@@ -14,6 +14,9 @@ for include in librt/libfdt/include kernel/include boot/include librt/libc/inclu
                librt/libacpi/source/include; do
     flags+=(-I "$root/$include")
 done
+while IFS= read -r flag; do
+    [[ -n "$flag" ]] && flags+=("$flag")
+done < <(python3 "$root/testing/arm64_modules.py" include-flags)
 for test in thread_lifecycle thread_context thread_identifier cpu_finish signal_delivery; do
     "$compiler" "${flags[@]}" "$root/testing/arm64-kernel/${test}_test.c" \
         "$root/librt/libc/arch/aarch64/_setjmp.S" -o "$temporary/$test"

@@ -31,10 +31,10 @@
 #include <component/ic.h>
 #include <machine.h>
 #include "../../kernel/components/cpu_private.h"
-#include "../../kernel/arch/aarch64/acpi/tables.h"
-#include "../../kernel/arch/aarch64/acpi/iort.h"
-#include "../../kernel/arch/aarch64/acpi/spcr.h"
-#include "../../kernel/arch/aarch64/smmu/discovery.h"
+#include <arm64/acpi.h>
+#include <arm64/iort.h>
+#include "../../kernel/arch/aarch64/firmware/acpi/tables.h"
+#include <arm64/smmu-discovery.h>
 #include <ddk/pci/mcfg.h>
 #include <log.h>
 #include <dirent.h>
@@ -59,7 +59,6 @@ static struct LoadedTable g_tables[MAX_TABLES];
 static unsigned int     g_tableCount;
 static unsigned int     g_registered;
 static uint64_t         g_controllerAddress;
-static unsigned int     g_serialCalls;
 
 void*
 kmalloc(
@@ -122,7 +121,6 @@ LogFlush(void)
 oserr_t
 SerialPortInitialize(void)
 {
-    g_serialCalls++;
     return OS_EOK;
 }
 
@@ -335,7 +333,6 @@ __ResetMachine(
     g_machine.Processor.NumberOfCores = 1;
     g_cores[0].PlatformData.Affinity = bootMpidr;
     g_registered = 0;
-    g_serialCalls = 0;
 }
 
 // Runs each mandatory reader on its own, so one refusal does not hide the
@@ -344,7 +341,7 @@ static int
 __ReadPlatformTables(
     _In_ uint64_t bootMpidr)
 {
-    struct __AcpiPlatformDescription description;
+    struct Arm64AcpiPlatformDescription description;
     oserr_t                          status;
     int                              refused = 0;
 
@@ -398,8 +395,7 @@ __ReadConsole(
     _In_ uint64_t bootMpidr)
 {
     __ResetMachine(bootMpidr);
-    Arm64AcpiInitializeConsole();
-    if (!g_serialCalls) {
+    if (Arm64AcpiReadConsole(&g_arm64Platform) != OS_EOK) {
         printf("  SPCR  no console (see the kernel lines above, if any)\n");
         return;
     }
@@ -418,7 +414,7 @@ __ReadIort(void)
     ArmSMMUDiscovery_t*  discovery = NULL;
     oserr_t              status;
 
-    status = ArmIortCreate(&catalogue);
+    status = Arm64AcpiCreateIort(&catalogue);
     printf("  IORT  %s (%u)\n", status == OS_EOK ? "accepted" : (status == OS_ENOENT ? "missing" : "REFUSED"), status);
     if (status != OS_EOK) {
         return;

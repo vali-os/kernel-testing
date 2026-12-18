@@ -3,17 +3,18 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/device.h"
+#include <arm64/memory.h>
+#include <arm64/mmio.h>
+#include <arm64/platform.h>
 
 // Replace only the CPU yield/barrier instructions in this host build. The
 // production polling, register offsets, publication and failure logic run
 // unchanged against an array standing in for volatile PL011 registers.
 #define __asm__
 #define volatile(...)
-#include "../../kernel/arch/aarch64/common/output.c"
-#include "../../kernel/arch/aarch64/common/uart-pl011.c"
-#include "../../kernel/arch/aarch64/common/uart-geni.c"
+#include "../../kernel/arch/aarch64/console/output.c"
+#include "../../kernel/arch/aarch64/console/uart-pl011.c"
+#include "../../kernel/arch/aarch64/console/uart-geni.c"
 #undef volatile
 #undef __asm__
 

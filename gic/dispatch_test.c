@@ -24,7 +24,12 @@
 #include <arch/interrupts.h>
 #include <arch/utils.h>
 #include "../../kernel/components/cpu_private.h"
-#include "../../kernel/arch/aarch64/common/private.h"
+#include <arm64/cpu.h>
+#include <arm64/gic.h>
+#include <arm64/gic-ids.h>
+#include <arm64/interrupts.h>
+#include <arm64/memory.h>
+#include <arm64/platform.h>
 
 #include "gicv3_model.inc"
 
@@ -37,10 +42,7 @@
 #define STANDARD_OUTPUT    1
 #define STANDARD_ERROR     2
 
-// Called from the IRQ vector in vectors.S, so no header declares it.
-Context_t*
-Arm64HandleInterrupt(
-    _In_ Context_t* context);
+// Called from the IRQ vector in vectors.S (declared in <arm64/interrupts.h>).
 
 const struct Arm64GicOperations g_arm64GicV2;
 struct Arm64CpuLocal            g_arm64CpuLocals[ARM64_CPU_COUNT];
@@ -154,7 +156,7 @@ ArchGetProcessorCoreId(void)
 }
 
 oserr_t
-Arm64PlatformInterruptInitialize(
+Arm64BoardInterruptInitialize(
     _In_ uint32_t interruptCount)
 {
     g_platformCount = interruptCount;

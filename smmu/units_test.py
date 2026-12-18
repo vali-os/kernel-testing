@@ -5,11 +5,15 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-UNITS = ROOT / "kernel/arch/aarch64/smmu/units.c"
-IOMMU = ROOT / "kernel/arch/aarch64/smmu/iommu.c"
+sys.path.insert(0, str(ROOT / "testing"))
+import arm64_modules
+
+UNITS = Path(arm64_modules.source("smmu", "units.c", absolute=True))
+IOMMU = Path(arm64_modules.source("smmu", "iommu.c", absolute=True))
 
 
 def host_run(output, mutant=None, mutation=None):
@@ -27,8 +31,9 @@ def host_run(output, mutant=None, mutation=None):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     for directory in ("testing/include", "kernel/include", "librt/libos/include",
                       "librt/libacpi/source/include", "librt/libfdt/include",
-                      "kernel/arch/aarch64/smmu"):
+                      arm64_modules.module_dir("smmu")):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags()
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     if mutant is not None:
@@ -57,6 +62,7 @@ def compile_targets(output):
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
+    flags += arm64_modules.include_flags()
     acpi = "-D__OSCONFIG_ACPI_SUPPORT"
     builds = (("units", UNITS, ["-DVALI_ARM64_SMMU", acpi]),
               ("iommu-on", IOMMU, ["-DVALI_ARM64_SMMU", acpi]),

@@ -17,7 +17,7 @@
  * Mixed native IOMMU backends through real manager, grants and SHM
  * operations: one unit each of SMMUv3, MMU-500 and VT-d in one process
  * (docs/iommu-patch-5b.md, D11). The fault worker cases drive the production
- * DMAIOMMUFaultWorkerRound against all three backends (docs/iommu-patch-4b.md,
+ * DMAIOMMUProcessFaults against all three backends (docs/iommu-patch-4b.md,
  * B7).
  *
  * The cases are written for any number of backends. Where VT-d differs from
@@ -1382,7 +1382,7 @@ __WorkerRound(void)
     unsigned int         backend;
 
     g_current = NULL;
-    DMAIOMMUFaultWorkerRound();
+    DMAIOMMUProcessFaults();
     g_current = current;
     for (backend = 0; backend < __MixedBackendCount; backend++) {
         assert(g_mixedUnits[backend] == NULL || !g_mixedUnits[backend]->Lock.held);
@@ -1781,7 +1781,7 @@ __TestWorkerUnexpectedStatus(
 
 // ThreadCreate, SchedulerSleep and the monotonic clock for the worker thread.
 // The fake thread is not run at once. __AddWorkerUnits runs the captured
-// iommu-worker thread until its first sleep so every unit is started, and
+// iommu thread until its first sleep so every unit is started, and
 // __TestWorkerThread drives DMAIOMMUFaultWorkerRun across three sleeps before
 // the fourth sleep jumps back out of its endless loop.
 static void          (*g_workerThreadEntry)(void*);
@@ -1804,7 +1804,7 @@ ThreadCreate(
     assert(entry != NULL && arguments == NULL && handle != NULL);
     assert(flags == THREADING_KERNELMODE && memorySpaceHandle == UUID_INVALID);
     assert(kernelMaxStackSize == 0 && userMaxStackSize == 0);
-    assert(strcmp(name, "iommu-worker") == 0);
+    assert(strcmp(name, "iommu") == 0);
     assert(g_workerThreadEntry == NULL);
     g_workerThreadEntry = entry;
     *handle = 41;
@@ -1871,7 +1871,7 @@ DMAIOMMUStartFinish(void)
 }
 
 // Adds the fixture units to the boot unit list and starts them once for the
-// whole process. The iommu-worker thread starts the units and then enters
+// whole process. The iommu thread starts the units and then enters
 // DMAIOMMUFaultWorkerRun, where the first SchedulerSleep jumps back out.
 static void
 __AddWorkerUnits(void)

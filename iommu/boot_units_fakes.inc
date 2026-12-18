@@ -20,7 +20,7 @@
 // fault worker loop and ThreadCreate. Included by the shared list test and
 // by the Arm SMMU units test, before the production sources. The fake thread
 // is not run at once. A case calls __RunStartThread when it wants the
-// iommu-worker thread to run.
+// iommu thread to run.
 //
 // The fakes check the order of the start. Begin comes before the thread is
 // created. On the thread, Finish comes after every unit record is written,
@@ -107,7 +107,7 @@ ThreadCreate(
     _In_ size_t        userMaxStackSize,
     _In_ uuid_t*       handle)
 {
-    assert(strcmp(name, "iommu-worker") == 0);
+    assert(strcmp(name, "iommu") == 0);
     assert(entry != NULL && arguments == NULL && handle != NULL);
     assert(flags == THREADING_KERNELMODE && memorySpaceHandle == UUID_INVALID);
     assert(kernelMaxStackSize == 0 && userMaxStackSize == 0);

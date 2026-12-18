@@ -13,11 +13,15 @@ import pathlib
 import platform
 import shutil
 import subprocess
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 FIRMWARE = ROOT / 'boot/rpi/firmware'
-BACKEND = 'kernel/arch/aarch64/rpi/brcm-l2.c'
-READER = 'kernel/arch/aarch64/rpi/brcm-l2-firmware.c'
+BACKEND = arm64_modules.source('board-rpi-interrupts', 'brcm-l2.c')
+READER = arm64_modules.source('board-rpi-interrupts', 'brcm-l2-firmware.c')
 
 
 def l2(name, address, compatibles, spi, trigger=4, phandle=None, length=0x30, extra=''):
@@ -228,13 +232,14 @@ def compile_test(args, binary, backend=None, reader=None):
                     'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include', 'librt/libfdt/include']:
         command += ['-I', str(ROOT / include)]
+    command += arm64_modules.include_flags()
     if backend is not None:
         # A mutated copy lives outside the source tree. Its relative includes
         # are found through the directory of the real file.
         command += [f'-DBRCM_L2_SOURCE="{backend}"', '-I', str((ROOT / BACKEND).parent)]
     command += [str(ROOT / 'testing/arm64-kernel/brcm_l2_test.c'), str(ROOT / 'testing/interrupt_host_windows.c'),
                 str(reader if reader is not None else ROOT / READER),
-                str(ROOT / 'kernel/arch/aarch64/devicetree/gic-interrupt.c'),
+                arm64_modules.source('firmware-devicetree', 'gic-interrupt.c', absolute=True),
                 str(ROOT / 'kernel/firmware/devicetree/tree.c'),
                 str(ROOT / 'kernel/firmware/devicetree/resources.c'), str(ROOT / 'librt/libfdt/parser.c')]
     if reader is not None:

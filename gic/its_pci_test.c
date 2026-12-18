@@ -5,7 +5,7 @@
 // production IORT reader, so the route the hook follows is the one firmware
 // would describe. The MADT side is the list of units in its_model.inc.
 // The SMMU state is a stub of DMAIOMMUStartWait and ArchIommuResolvePci,
-// which answers what kernel/arch/aarch64/smmu/units.c answers for a started
+// which answers what kernel/arch/aarch64/iommu/smmu/units.c answers for a started
 // unit, an unit that is listed but not started, and no SMMU at all. The
 // doorbell mapping of the function's DMA domain is the fake lookup of
 // its_model.inc. The doorbell page hook (ArchInterruptGetPciDoorbellPage) is
@@ -28,16 +28,22 @@
 #include <log.h>
 #include <dma/iommu.h>
 #include "../../kernel/components/cpu_private.h"
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/its-unit.h"
-#include "../../kernel/arch/aarch64/acpi/tables.h"
+#include <arm64/acpi.h>
+#include <arm64/cpu.h>
+#include <arm64/gic-ids.h>
+#include <arm64/gic-its.h>
+#include <arm64/its.h>
+#include <arm64/lpi.h>
+#include <arm64/memory.h>
+#include <arm64/platform.h>
+#include "../../kernel/arch/aarch64/interrupts/gic/its/its-unit.h"
 
 #include "its_model.inc"
 
 // The catalogue is included, so a test can drop the catalogue of the last
 // boot. The rest of the IORT reader is built from its own sources.
-#include "../../kernel/arch/aarch64/acpi/iort-catalogue.c"
-#include "../../kernel/arch/aarch64/acpi/its-pci.c"
+#include "../../kernel/arch/aarch64/firmware/acpi/iort/iort-catalogue.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/its/pci.c"
 
 // IORT node types and the size of one ID mapping (ACPI IORT specification).
 #define IORT_ITS_GROUP    0U
@@ -257,7 +263,12 @@ __IortRead(void)
         checksum += g_table[i];
     }
     header->Checksum = (uint8_t)-checksum;
-    ArmIortInitialize();
+    {
+        const ACPI_TABLE_HEADER* iort = NULL;
+        oserr_t                  status = Arm64AcpiGetTable(ACPI_SIG_IORT, sizeof(ACPI_TABLE_IORT), &iort);
+
+        (void)ArmIortInitialize(iort, status);
+    }
 }
 
 // Put the model, the catalogue and the SMMU stub back in their boot state.
@@ -288,7 +299,7 @@ __Boot(
     if (lpis) {
         __ModelLpisOn();
     }
-    assert(Arm64PlatformInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
 }
 
 // The usual firmware: one root whose requester IDs go to the ITS group of
@@ -429,7 +440,7 @@ __TestNoRoute(void)
     __Reset();
     __Boot(1, 1);
     g_tableStatus = OS_ENOENT;
-    ArmIortInitialize();
+    (void)ArmIortInitialize(NULL, g_tableStatus);
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
     __CheckDoorbellPage(REQUESTER_A, -1);

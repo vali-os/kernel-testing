@@ -28,11 +28,17 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 FIRMWARE = 'kernel/api/firmware.c'
-ARM64_CLASSIFIER = 'kernel/arch/aarch64/acpi/memory.c'
+ARM64_CLASSIFIER = arm64_modules.source('memory', 'firmware-memory.c')
+ARM64_DEVICE = arm64_modules.source('memory', 'device.c')
+ARM64_BOOT_MEMORY = arm64_modules.source('memory', 'boot-memory.c')
 X86_CLASSIFIER = 'kernel/arch/x86/components/memory-map.c'
 DEVICEIO = 'kernel/deviceio.c'
 QUERY = 'kernel/firmware/firmware.c'
@@ -49,6 +55,7 @@ FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include', 'librt/libacpi/source/include',
                   'librt/libfdt/include']:
     FLAGS += ['-I' + str(ROOT / directory)]
+FLAGS += arm64_modules.include_flags()
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     FLAGS += ['-isystem', str(ROOT / directory)]
 
@@ -56,8 +63,7 @@ for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']
 ARM64 = ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__']
 CASES = {
     'firmware-arm64': (ARM64, ['testing/firmware_memory_test.c', FIRMWARE, ARM64_CLASSIFIER,
-                               'kernel/arch/aarch64/common/device.c',
-                               'kernel/arch/aarch64/common/boot-memory.c', ACPI_PATH]),
+                               ARM64_DEVICE, ARM64_BOOT_MEMORY, ACPI_PATH]),
     'firmware-x86': ([], ['testing/firmware_memory_test.c', FIRMWARE, X86_CLASSIFIER, ACPI_PATH]),
     # i386: 32-bit addresses, with memory map entries above 4 GiB.
     'firmware-i386': (['-m32'], ['testing/firmware_memory_test.c', FIRMWARE, X86_CLASSIFIER, ACPI_PATH]),

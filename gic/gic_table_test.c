@@ -6,8 +6,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <log.h>
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/gic-table.h"
+#include <arm64/gic.h>
+#include <arm64/gic-ids.h>
+#include "../../kernel/arch/aarch64/interrupts/line-table.h"
 
 void
 LogAppendMessage(

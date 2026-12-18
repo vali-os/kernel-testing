@@ -40,6 +40,24 @@ __ExpectAllocation(
 }
 
 static void
+__ExpectHighAllocation(
+    _In_ MemoryStack_t* stack,
+    _In_ size_t         length,
+    _In_ size_t         alignment,
+    _In_ size_t         boundary,
+    _In_ oserr_t        expected,
+    _In_ uintptr_t      address)
+{
+    uintptr_t output = 0xfeed;
+    size_t before = MemoryStackFreeBlockCount(stack);
+
+    assert(MemoryStackPopContiguousHigh(stack, length, alignment, boundary, &output) == expected);
+    assert(output == (expected == OS_EOK ? address : 0xfeed));
+    assert(MemoryStackFreeBlockCount(stack) ==
+           (expected == OS_EOK ? before - DIVUP(length, PAGE) : before));
+}
+
+static void
 __TestConstraints(void)
 {
     MemoryStack_t stack;
@@ -94,6 +112,62 @@ __TestConstraints(void)
     address = 0xfeed;
     assert(MemoryStackPop(&stack, &count, &address) == OS_EOOM);
     assert(count == 1 && address == 0xfeed);
+}
+
+static void
+__TestHighConstraints(void)
+{
+    MemoryStack_t stack;
+    uintptr_t     storage[128];
+    uintptr_t     top = UINTPTR_MAX & ~(uintptr_t)(PAGE - 1);
+    size_t        oneEntry = MemoryStackCalculateSize(1);
+
+    // Highest aligned and boundary-compliant addresses within a single range.
+    assert(MemoryStackConstruct(&stack, PAGE, (uintptr_t)storage, sizeof(storage)) == OS_EOK);
+    assert(MemoryStackPush(&stack, 0x10000, 0x12) == OS_EOK); // [0x10000, 0x22000)
+    // 0x1f000 would cross 0x20000 for 0x3000 bytes. Highest valid start is 0x1d000.
+    __ExpectHighAllocation(&stack, 0x3000, PAGE, 0x10000, OS_EOK, 0x1d000);
+    // Remaining high range [0x20000, 0x22000) takes 0x2000 bytes cleanly.
+    __ExpectHighAllocation(&stack, 0x2000, PAGE, 0x10000, OS_EOK, 0x20000);
+    // Remaining [0x10000, 0x1d000): 0x2800 bytes aligned to 0x2000 without crossing 0x10000 -> 0x1a000.
+    __ExpectHighAllocation(&stack, 0x2800, 0x2000, 0x10000, OS_EOK, 0x1a000);
+    // Sub-page boundary smaller than block alignment still works.
+    __ExpectHighAllocation(&stack, 0x800, 0, 0x800, OS_EOK, 0x19000);
+
+    // Invalid parameters leave the stack untouched.
+    __ExpectHighAllocation(&stack, 0, 0, 0, OS_EINVALPARAMS, 0);
+    __ExpectHighAllocation(&stack, SIZE_MAX, 0, 0, OS_EINVALPARAMS, 0);
+    __ExpectHighAllocation(&stack, PAGE, 3, 0, OS_EINVALPARAMS, 0);
+    __ExpectHighAllocation(&stack, PAGE, 0, 3, OS_EINVALPARAMS, 0);
+    __ExpectHighAllocation(&stack, 0x2000, 0, PAGE, OS_EINVALPARAMS, 0);
+    __ExpectHighAllocation(&stack, 0x20000, 0, 0, OS_EOOM, 0);
+    assert(MemoryStackPopContiguousHigh(&stack, PAGE, 0, 0, NULL) == OS_EINVALPARAMS);
+
+    // Top-of-address-space and address-zero boundaries.
+    assert(MemoryStackConstruct(&stack, PAGE, (uintptr_t)storage, sizeof(storage)) == OS_EOK);
+    assert(MemoryStackPush(&stack, top, 1) == OS_EOK);
+    __ExpectHighAllocation(&stack, PAGE, 2 * PAGE, 0, OS_EOOM, 0);
+    __ExpectHighAllocation(&stack, PAGE, PAGE, PAGE, OS_EOK, top);
+    assert(MemoryStackPush(&stack, top - PAGE, 2) == OS_EOK);
+    __ExpectHighAllocation(&stack, PAGE, 2 * PAGE, 0, OS_EOK, top - PAGE);
+    __ExpectHighAllocation(&stack, PAGE, 0, 0, OS_EOK, top);
+    assert(MemoryStackPush(&stack, 0, 2) == OS_EOK);
+    __ExpectHighAllocation(&stack, 0x800, PAGE, 0x2000, OS_EOK, PAGE);
+    __ExpectHighAllocation(&stack, PAGE, PAGE, 0x2000, OS_EOK, 0);
+
+    // A range straddling a boundary where stepping down falls below item->Base
+    // must be skipped cleanly in favor of a lower range.
+    assert(MemoryStackConstruct(&stack, PAGE, (uintptr_t)storage, sizeof(storage)) == OS_EOK);
+    assert(MemoryStackPush(&stack, 0x10000, 2) == OS_EOK);
+    assert(MemoryStackPush(&stack, 0x1f000, 2) == OS_EOK);
+    __ExpectHighAllocation(&stack, 0x2000, PAGE, 0x10000, OS_EOK, 0x10000);
+
+    // With no spare metadata slot, an interior split in the top range fails
+    // without losing data, and an edge allocation still succeeds.
+    assert(MemoryStackConstruct(&stack, PAGE, (uintptr_t)storage, oneEntry) == OS_EOK);
+    assert(MemoryStackPush(&stack, 0x1000, 3) == OS_EOK);
+    __ExpectHighAllocation(&stack, PAGE, 0x2000, 0, OS_EOOM, 0);
+    __ExpectHighAllocation(&stack, PAGE, PAGE, 0, OS_EOK, 0x3000);
 }
 
 static void
@@ -246,13 +320,17 @@ __TestRandomized(void)
             }
             live[slot].Count = 0;
         } else {
+            bool high = (__Random() & 1) != 0;
+
             count = 1 + __Random() % 9;
             length = count * PAGE - __Random() % PAGE;
             alignment = PAGE << (__Random() % 5);
             boundary = (__Random() & 1) ? PAGE << (__Random() % 6) : 0;
             expected = UINTPTR_MAX;
             if (boundary == 0 || length <= boundary) {
-                for (size_t i = 0; i + count <= PAGES; i++) {
+                for (size_t step = 0; step + count <= PAGES; step++) {
+                    size_t i = high ? (PAGES - count - step) : step;
+
                     actual = BASE + i * PAGE;
                     if (actual % alignment != 0) {
                         continue;
@@ -271,7 +349,9 @@ __TestRandomized(void)
                 }
             }
             actual = 0xfeed;
-            status = MemoryStackPopContiguous(&stack, length, alignment, boundary, &actual);
+            status = high
+                ? MemoryStackPopContiguousHigh(&stack, length, alignment, boundary, &actual)
+                : MemoryStackPopContiguous(&stack, length, alignment, boundary, &actual);
             if (boundary != 0 && length > boundary) {
                 assert(status == OS_EINVALPARAMS && actual == 0xfeed);
             } else if (expected == UINTPTR_MAX) {
@@ -331,6 +411,7 @@ int
 main(void)
 {
     __TestConstraints();
+    __TestHighConstraints();
     __TestCoalescingAndCapacity();
     __TestRandomized();
     __TestWorstCaseStorage(1024);

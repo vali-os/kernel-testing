@@ -13,8 +13,11 @@
 #include <debug.h>
 #include <interrupts/interrupts.h>
 #include <machine.h>
-#include "../../kernel/arch/aarch64/common/private.h"
-#include "../../kernel/arch/aarch64/common/device.h"
+#include <arm64/cpu.h>
+#include <arm64/gic-ids.h>
+#include <arm64/memory.h>
+#include <arm64/platform.h>
+#include "../../kernel/arch/aarch64/interrupts/gic/registers-v2.h"
 
 #define TEST_SPI 127
 #define TEST_ROUNDS 4

@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "../../kernel/arch/aarch64/smmu/discovery.h"
+#include <arm64/smmu-discovery.h>
 #include <assert.h>
 #include <log.h>
 #include <stdio.h>

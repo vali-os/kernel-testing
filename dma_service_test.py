@@ -163,7 +163,8 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                 ("forget the domain ID", "dma.c", "DMA_SERVICE_SOURCE",
                  "    entry->DomainId = domain;", "    (void)domain;"),
                 ("domain without requester kind", "dma.c", "DMA_SERVICE_SOURCE",
-                 "    parameters.Requesters[0].Kind = DMA_REQUESTER_PCI;\n", ""),
+                 "    parameters.Requesters[0].Kind = description->RequesterKind == DmDmaRequesterDeviceTree ?\n"
+                 "                                    DMA_REQUESTER_DEVICE_TREE : DMA_REQUESTER_PCI;\n", ""),
                 ("domain requester segment", "dma.c", "DMA_SERVICE_SOURCE",
                  "parameters.Requesters[0].Segment = description->Segment;",
                  "parameters.Requesters[0].Segment = 0;"),
@@ -221,7 +222,12 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  '    if (status != OS_EOK) {\n        ERROR("__DestroyDmaDomain: device %u domain',
                  '    if (false) {\n        ERROR("__DestroyDmaDomain: device %u domain'),
                 ("accept translated ranges", "dma.c", "DMA_SERVICE_SOURCE",
-                 "            return description->Map.Count == 0 &&\n", "            return\n"),
+                 "            if (description->RequesterKind != DmDmaRequesterPci) {\n"
+                 "                return false;\n            }\n"
+                 "            return description->Map.Count == 0 &&\n",
+                 "            if (description->RequesterKind != DmDmaRequesterPci) {\n"
+                 "                return false;\n            }\n"
+                 "            return\n"),
                 ("accept a non-coherent translated route", "dma.c", "DMA_SERVICE_SOURCE",
                  "                description->CachePolicy == DmDmaCacheCoherent &&\n                description->RequesterId",
                  "                description->RequesterId"),
@@ -255,11 +261,30 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                 ("gather into a request with windows", "dma.c", "DMA_SERVICE_SOURCE",
                  "parameters == NULL || parameters->WindowCount != 0) {", "parameters == NULL) {"),
                 ("accept a direct route with windows", "dma.c", "DMA_SERVICE_SOURCE",
-                 "                description->RootWindowCount == 0 &&\n", ""),
+                 "return description->Map.Count != 0 && description->Map.Count <= DMA_MAX_RANGES &&\n"
+                 "                description->RootWindowCount == 0 &&\n",
+                 "return description->Map.Count != 0 && description->Map.Count <= DMA_MAX_RANGES &&\n"),
                 ("accept a translated route with too many windows", "dma.c", "DMA_SERVICE_SOURCE",
                  "                description->RootWindowCount <= DM_DMA_MAX_ROOT_WINDOWS &&\n", ""),
                 ("same window count ignored", "dma.c", "DMA_SERVICE_SOURCE",
                  "        left->RootWindowCount != right->RootWindowCount || ", "        "),
+                ("create DT domain as PCI", "dma.c", "DMA_SERVICE_SOURCE",
+                 "description->RequesterKind == DmDmaRequesterDeviceTree ?\n"
+                 "                                    DMA_REQUESTER_DEVICE_TREE : DMA_REQUESTER_PCI;",
+                 "DMA_REQUESTER_PCI;"),
+                ("accept DT route with windows", "dma.c", "DMA_SERVICE_SOURCE",
+                 "description->RootWindowCount == 0 &&\n                    description->Segment == 0",
+                 "description->Segment == 0"),
+                ("accept DT route with segment", "dma.c", "DMA_SERVICE_SOURCE",
+                 "description->Segment == 0 &&\n                    description->RequesterId != 0",
+                 "description->RequesterId != 0"),
+                ("accept DT route with phandle 0", "dma.c", "DMA_SERVICE_SOURCE",
+                 "description->RequesterId != 0 &&\n                    description->RequesterId != UINT32_MAX",
+                 "description->RequesterId != UINT32_MAX"),
+                ("accept DT route with invalid phandle", "dma.c", "DMA_SERVICE_SOURCE",
+                 "description->RequesterId != UINT32_MAX &&", "true &&"),
+                ("requester kind ignored in SameDmaDescription", "dma.c", "DMA_SERVICE_SOURCE",
+                 "        left->RequesterKind != right->RequesterKind ||\n", ""),
                 # A device without a DMA route warned once per ACPI device.
                 ("no route warns", "dma-device.c", "DMA_SERVICE_DEVICE_SOURCE",
                  "    if (status == OS_ENOTSUPPORTED) {\n        TRACE(", "    if (false) {\n        TRACE("),

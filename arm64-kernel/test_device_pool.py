@@ -5,11 +5,15 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import arm64_modules
+
 # The pool size the kernel picks when the loader marks no pool. The platform
-# answers it (Arm64PlatformDevicePoolSize). Only Raspberry Pi builds read the
+# answers it (Arm64BoardDevicePoolSize). Only Raspberry Pi builds read the
 # Device Tree, so the Device Tree program links rpi/device-pool-size.c and
 # expects 48 MiB. The ACPI programs link common/device-pool-size.c and expect
 # 16 MiB. Every expected base below is the top of the reachable RAM minus the
@@ -18,8 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 # length.
 POOL = 0x3000000
 GENERIC_POOL = 0x1000000
-RPI_SIZE_SOURCE = 'kernel/arch/aarch64/rpi/device-pool-size.c'
-GENERIC_SIZE_SOURCE = 'kernel/arch/aarch64/common/device-pool-size.c'
+RPI_SIZE_SOURCE = arm64_modules.source('board-rpi', 'device-pool.c')
+GENERIC_SIZE_SOURCE = arm64_modules.source('board-generic', 'device-pool.c')
+MEMORY_DEVICE_POOL = arm64_modules.source('memory', 'device-pool.c')
+MEMORY_BOOT = arm64_modules.source('memory', 'boot-memory.c')
+DT_DEVICE_POOL = arm64_modules.source('firmware-devicetree', 'device-pool.c')
 
 
 def tree(body, root_properties=''):
@@ -137,11 +144,12 @@ def run(args):
         for path in ('testing/include', 'kernel/include', 'librt/libos/include',
                      'librt/libfdt/include', 'boot/include', 'librt/libds/include'):
             flags += ['-I', str(ROOT / path)]
+        flags += arm64_modules.include_flags()
         sources = ['testing/arm64-kernel/device_pool_test.c',
-                   'kernel/arch/aarch64/common/device-pool.c',
-                   'kernel/arch/aarch64/common/boot-memory.c',
+                   MEMORY_DEVICE_POOL,
+                   MEMORY_BOOT,
                    'kernel/memory/memory_region.c']
-        dt_sources = ['kernel/arch/aarch64/devicetree/device-pool-fdt.c',
+        dt_sources = [DT_DEVICE_POOL,
                       'librt/libfdt/parser.c', 'librt/libfdt/dma.c', 'librt/libfdt/board.c', 'librt/libfdt/bcm2712.c',
                       RPI_SIZE_SOURCE]
         dt_flags = ['-D__OSCONFIG_DEVICETREE_SUPPORT', f'-DTEST_POOL_SIZE={hex(POOL)}']
@@ -219,8 +227,8 @@ def run(args):
         # RAM entry with the lowest address that fits, with the log line that
         # names the step.
         acpi_sources = ['testing/arm64-kernel/device_pool_acpi_test.c',
-                        'kernel/arch/aarch64/common/device-pool.c',
-                        'kernel/arch/aarch64/common/boot-memory.c',
+                        MEMORY_DEVICE_POOL,
+                        MEMORY_BOOT,
                         'kernel/memory/memory_region.c',
                         GENERIC_SIZE_SOURCE]
         acpi_steps = out / 'acpi-steps'
@@ -228,11 +236,11 @@ def run(args):
         subprocess.run([str(acpi_steps)], env=environment, check=True, timeout=10)
         if args.mutation_check:
             mutations = [
-                ('ignore-common-ranges', 'kernel/arch/aarch64/devicetree/device-pool-fdt.c',
+                ('ignore-common-ranges', DT_DEVICE_POOL,
                  'status = __IntersectRoute(scan, &node->Map);', '(void)__IntersectRoute; scan->Routes++; status = OS_EOK;', 'low-alias'),
                 ('ignore-memory-region', 'librt/libfdt/dma.c',
                  'node->HasMemoryRegion', 'false', 'memory-region'),
-                ('ignore-board-pool-limit', 'kernel/arch/aarch64/devicetree/device-pool-fdt.c',
+                ('ignore-board-pool-limit', DT_DEVICE_POOL,
                  'if (node->LimitsPool)', 'if (node->LimitsPool && node->State != __PoolNodeBoardRoute)', 'sdio-compatibility'),
                 ('ignore-videocore-limit', 'librt/libfdt/bcm2712.c',
                  'limit = __BCM2712_VIDEOCORE_DMA_LIMIT;', '(void)0;', 'soc-mailbox'),
@@ -250,8 +258,15 @@ def run(args):
                 ('rpi-pool-generic-size', RPI_SIZE_SOURCE,
                  '#define __RPI_DEVICE_POOL_SIZE 0x3000000U', '#define __RPI_DEVICE_POOL_SIZE 0x1000000U',
                  'bcm2711-rpi-4-b'),
-                ('rpi-pool-size-ignored', 'kernel/arch/aarch64/common/device-pool.c',
-                 '    poolSize = Arm64PlatformDevicePoolSize();', '    poolSize = 0x1000000;', 'pi4-4gb'),
+                ('board-find-failure-ignored', MEMORY_DEVICE_POOL,
+                 '    if (g_poolStatus != OS_EOK) {\n'
+                 '        g_poolPlacement = Arm64DevicePoolNotPlaced;\n'
+                 '        return g_poolStatus;\n'
+                 '    }',
+                 '    if (false) {\n'
+                 '        g_poolPlacement = Arm64DevicePoolNotPlaced;\n'
+                 '        return g_poolStatus;\n'
+                 '    }', 'missing'),
                 ('loader-pool-ignored', 'kernel/memory/memory_region.c',
                  '        if (entries[i].Type != VBootMemoryType_DevicePool) {', '        if (true) {',
                  'marked-reachable'),
@@ -271,30 +286,28 @@ def run(args):
                 print('Rejected mutation:', name, flush=True)
             # The ACPI placement steps and sizes, each checked with the ACPI
             # step test.
-            source = 'kernel/arch/aarch64/common/device-pool.c'
             step_mutations = [
-                ('acpi-4gib-step-first',
-                 '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow2GiB },\n'
-                 '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }',
-                 '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB },\n'
-                 '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow2GiB }'),
-                ('acpi-second-step-2gib',
-                 '    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }',
-                 '    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow4GiB }'),
-                ('acpi-last-step-highest',
-                 '    status = __FitLowestEntry(boot, poolSize, pool);',
-                 '    status = SystemMemoryFitDeviceRegion(boot, poolSize, UINT64_MAX,\n'
-                 '                                         ARM64_BLOCK_SIZE, &pool->Base, &pool->Length);'),
-                ('acpi-highest-entry-first', 'if (next == NULL || entry->PhysicalBase < next->PhysicalBase) {',
+                ('acpi-4gib-step-first', GENERIC_SIZE_SOURCE,
+                 '    { ARM64_MEMORY_MASK_LOW, Arm64DevicePoolBelow2GiB },\n'
+                 '    { ARM64_MEMORY_MASK_32,  Arm64DevicePoolBelow4GiB }',
+                 '    { ARM64_MEMORY_MASK_32,  Arm64DevicePoolBelow4GiB },\n'
+                 '    { ARM64_MEMORY_MASK_LOW, Arm64DevicePoolBelow2GiB }'),
+                ('acpi-second-step-2gib', GENERIC_SIZE_SOURCE,
+                 '    { ARM64_MEMORY_MASK_32,  Arm64DevicePoolBelow4GiB }',
+                 '    { ARM64_MEMORY_MASK_LOW, Arm64DevicePoolBelow4GiB }'),
+                ('acpi-last-step-highest', GENERIC_SIZE_SOURCE,
+                 '    status = __FitLowestEntry(boot, __GENERIC_DEVICE_POOL_SIZE, alignment, poolOut);',
+                 '    status = SystemMemoryFitDeviceRegion(boot, __GENERIC_DEVICE_POOL_SIZE, UINT64_MAX,\n'
+                 '                                         alignment, &poolOut->Base, &poolOut->Length);'),
+                ('acpi-highest-entry-first', GENERIC_SIZE_SOURCE,
+                 'if (next == NULL || entry->PhysicalBase < next->PhysicalBase) {',
                  'if (next == NULL || entry->PhysicalBase > next->PhysicalBase) {'),
-                ('acpi-placement-not-recorded', '            g_poolPlacement = step->Placement;', '            ;'),
-                ('acpi-lowest-ram-not-recorded', '        g_poolPlacement = DevicePoolLowestRam;', '        ;'),
-                ('acpi-no-32-bit-warning', '    if (g_poolPlacement == DevicePoolLowestRam) {', '    if (false) {'),
-                ('acpi-pool-size-ignored', '    poolSize = Arm64PlatformDevicePoolSize();', '    poolSize = 0x3000000;'),
-            ]
-            # The generic platform answers the Raspberry Pi's 48 MiB, and the
-            # loader's pool is passed over.
-            step_mutations = [(name, source, old, after) for name, old, after in step_mutations] + [
+                ('acpi-placement-not-recorded', GENERIC_SIZE_SOURCE,
+                 '            *placementOut = step->Placement;', '            ;'),
+                ('acpi-lowest-ram-not-recorded', GENERIC_SIZE_SOURCE,
+                 '        *placementOut = Arm64DevicePoolLowestRam;', '        ;'),
+                ('acpi-no-32-bit-warning', MEMORY_DEVICE_POOL,
+                 '    if (g_poolPlacement == Arm64DevicePoolLowestRam) {', '    if (false) {'),
                 ('generic-pool-rpi-size', GENERIC_SIZE_SOURCE,
                  '#define __GENERIC_DEVICE_POOL_SIZE 0x1000000U', '#define __GENERIC_DEVICE_POOL_SIZE 0x3000000U'),
                 ('acpi-loader-pool-ignored', 'kernel/memory/memory_region.c',

@@ -187,6 +187,58 @@ __TestOrdinaryPages(void)
     assert(SystemMemoryContainsAddress(&memory, 0x100000) != OS_EOK);
 }
 
+static void
+__TestDualEndedPlacement(void)
+{
+    const paddr_t                 poolBase = 0x20000000;
+    const size_t                  poolLength = 0x1000000; // 16 MiB
+    const size_t                  pageSize = 0x1000;
+    const size_t                  storageSize = MemoryStackCalculateSize(poolLength / pageSize);
+    SystemMemory_t                memory;
+    void*                         storage;
+    struct SystemMemoryAllocation small[16] = { 0 };
+    struct SystemMemoryAllocation largeA = { 0 };
+    struct SystemMemoryAllocation largeB = { 0 };
+    struct SystemMemoryAllocation belowThreshold = { 0 };
+
+    storage = malloc(storageSize);
+    assert(storage != NULL);
+    SystemMemoryConstruct(&memory, 0, 0, pageSize, 0);
+    assert(SystemMemoryInitializeDeviceRegion(&memory, poolBase, poolLength, false, storage, storageSize) == OS_EOK);
+
+    // Requests below 1 MiB pack from the low end. Requests of 1 MiB and larger pack from the high end.
+    assert(SystemMemoryAllocateDevice(&memory, pageSize, 0, 0, &small[0]) == OS_EOK);
+    assert(small[0].PhysicalBase == poolBase);
+    assert(SystemMemoryAllocateDevice(&memory, 0x100000 - pageSize, 0, 0, &belowThreshold) == OS_EOK);
+    assert(belowThreshold.PhysicalBase == poolBase + pageSize);
+    assert(SystemMemoryAllocateDevice(&memory, 0x100000, 0, 0, &largeA) == OS_EOK);
+    assert(largeA.PhysicalBase == poolBase + poolLength - 0x100000);
+    assert(SystemMemoryAllocateDevice(&memory, 0x800000, 0, 0, &largeB) == OS_EOK);
+    assert(largeB.PhysicalBase == poolBase + poolLength - 0x900000);
+
+    // Fragment the low end with alternating 4 KiB buffers, then free and
+    // reallocate an 8 MiB scanout-sized run. The high end stays contiguous.
+    for (int i = 1; i < 16; i++) {
+        assert(SystemMemoryAllocateDevice(&memory, pageSize, 0, 0, &small[i]) == OS_EOK);
+        assert(small[i].PhysicalBase < largeB.PhysicalBase);
+    }
+    for (int i = 0; i < 16; i += 2) {
+        assert(SystemMemoryReleaseAllocation(&small[i]) == OS_EOK);
+    }
+    assert(SystemMemoryReleaseAllocation(&largeB) == OS_EOK);
+    assert(SystemMemoryAllocateDevice(&memory, 0x800000, 0, 0, &largeB) == OS_EOK);
+    assert(largeB.PhysicalBase == poolBase + poolLength - 0x900000);
+
+    for (int i = 1; i < 16; i += 2) {
+        assert(SystemMemoryReleaseAllocation(&small[i]) == OS_EOK);
+    }
+    assert(SystemMemoryReleaseAllocation(&belowThreshold) == OS_EOK);
+    assert(SystemMemoryReleaseAllocation(&largeA) == OS_EOK);
+    assert(SystemMemoryReleaseAllocation(&largeB) == OS_EOK);
+    assert(MemoryStackFreeBlockCount(&memory.DeviceMemory.Stack) == poolLength / pageSize);
+    free(storage);
+}
+
 static SystemMemory_t g_concurrent;
 static atomic_uint    g_owned[64];
 
@@ -222,6 +274,7 @@ main(void)
 
     __TestOwnership();
     __TestOrdinaryPages();
+    __TestDualEndedPlacement();
     SystemMemoryConstruct(&g_concurrent, 0, 0, 0x1000, 0);
     assert(SystemMemoryInitializeDeviceRegion(&g_concurrent, 0x100000, 0x40000, false, deviceStorage, sizeof(deviceStorage)) == OS_EOK);
     for (size_t i = 0; i < 4; i++) {

@@ -18,16 +18,14 @@
 // AArch64 platform header, which clashes with the host platform header above
 // on x64 hosts. mip.h only needs the GIC cell count from the private header
 // (three cells per GIC interrupt in the device tree binding).
-#define __VALI_AARCH64_PRIVATE_H__
-#define __VALI_AARCH64_DEVICE_H__
-#define ARM64_DT_GIC_CELLS 3U
-#include "../../kernel/arch/aarch64/rpi/mip.h"
+#define __VALI_ARM64_MEMORY_H__
+#include "../../kernel/arch/aarch64/boards/rpi/interrupts/mip.h"
 #include <ddk/io.h>
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)
 uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
 oserr_t InterruptConfigure(const InterruptControllerResource_t* resource, int enable);
-#include "../../kernel/arch/aarch64/rpi/mip.c"
+#include "../../kernel/arch/aarch64/boards/rpi/interrupts/mip.c"
 
 static uint32_t g_mipRegisters[4][ARM64_MIP_REGISTER_LENGTH / 4];
 static unsigned int g_mipMaps;

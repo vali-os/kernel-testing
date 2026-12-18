@@ -20,7 +20,7 @@
  * written as numbers, decoded without the production masks.
  */
 
-#include "../../kernel/arch/aarch64/smmu/stage2-format.h"
+#include <arm64/stage2-format.h>
 #include <assert.h>
 #include <stdio.h>
 
