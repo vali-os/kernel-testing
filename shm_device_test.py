@@ -54,7 +54,7 @@ def run_host_test(name, header, sources, extra_flags=(), *, mutation=None, repla
             # Both modes are linked even when the fixture creates only direct
             # spaces. Keep the common dispatcher and allocator code real.
             if "kernel/memory/dma/iova.c" not in sources:
-                sources = (*sources, "kernel/memory/dma/unit.c", "kernel/memory/dma/translated.c",
+                sources = (*sources, "kernel/memory/dma/iommu/unit.c", "kernel/memory/dma/translated.c",
                            "kernel/memory/dma/iova.c", "librt/libds/rbtree.c")
                 sources = tuple(dict.fromkeys(sources))
             flags += ["-D__LIBDS_KERNEL__"]

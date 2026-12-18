@@ -19,25 +19,27 @@ ROOT = Path(__file__).resolve().parents[2]
 # stop that has to keep waiting to report so quickly.
 STOP_TIMEOUT_NANOSECONDS = "500000000ULL"
 
-# The production sources of the stack, by directory.
+# The production sources of the stack, by layer/directory.
 STACK = {
-    "types": ["netaddr"],
-    "util": ["slot", "indexlist", "ring", "timer", "scheduler"],
-    "packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum", "frame"],
-    "tables": ["interface", "route", "address"],
-    "output": ["neighbor", "output", "output-attempt", "output-select"],
-    "operations": ["engine", "operation", "endpoint", "passes"],
-    "link": ["ethernet"],
-    "ipv4": ["arp", "ipv4", "icmp"],
-    "transport": ["ports"],
-    "udp": ["udp", "send", "receive"],
-    "inet": ["inet", "control", "send", "receive"],
-    "control": ["control"],
-    "dhcp": ["dhcp", "lease", "message"],
-    "bridge": ["bridge", "ports", "rx", "tx", "tx-results"],
+    "base/types": ["netaddr"],
+    "base/util": ["slot", "indexlist", "ring", "timer", "scheduler"],
+    "base/packet": ["context", "storage", "packet", "builder", "metadata", "cursor", "checksum", "frame"],
+    "routing/tables": ["interface", "route", "address"],
+    "routing/output": ["neighbor", "output", "output-attempt", "output-select"],
+    "wire/link": ["ethernet"],
+    "wire/bridge": ["bridge", "ports", "rx", "tx", "tx-results"],
     "core": ["command-queue", "core", "pass", "ingress", "lifecycle", "command-handlers", "modules"],
-    "runtime": ["protocols", "random"],
+    "protocols/ipv4": ["arp", "ipv4", "icmp"],
+    "protocols/transport": ["ports"],
+    "protocols/udp": ["udp", "send", "receive"],
+    "api/operations": ["engine", "operation", "endpoint", "passes"],
+    "api/inet": ["inet", "control", "send", "receive"],
+    "api/control": ["control"],
 }
+RUNTIME_SOURCES = ["services/netd/runtime/protocols.c", "services/netd/runtime/random.c"]
+IFCONFIG_SOURCES = ["services/netd/ifconfig/ifconfig.c", "services/netd/ifconfig/dhcp.c",
+                    "services/netd/ifconfig/dhcp/client.c", "services/netd/ifconfig/dhcp/lease.c",
+                    "services/netd/ifconfig/dhcp/message.c"]
 # The Internet socket layer keeps its pipes in the streambuffers of libds.
 # libds_host.c has the host versions of the libds functions that the C library
 # of the target supplies.
@@ -74,11 +76,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="net-stack-adapter-test-") as name:
         directory = Path(name)
         generate_headers(directory)
-        includes = ["testing/net/include", "testing/include", "testing", "services/netd/stack",
+        includes = ["testing/net/include", "testing/include", "testing", "services/netd", "services/netd/stack",
                     "services/netd/adapters/session", "services/netd/adapters/registry", "librt/libos/include", "librt/libgracht/include",
                     "librt/libddk/include", "librt/libds/include"]
         sources = ["testing/net/stack_adapter_test.c", "testing/net_shm_mock.c"]
         sources += [f"services/netd/stack/{directory}/{core}.c" for directory, names in STACK.items() for core in names]
+        sources += RUNTIME_SOURCES
+        sources += IFCONFIG_SOURCES
         sources += [f"services/netd/adapters/session/{core}.c" for core in ADAPTER_CORE]
         sources += LIBDS_SOURCES
         executable = directory / "stack_adapter_test"

@@ -23,7 +23,7 @@
  * into a shadow of the pool, which stands for what a non-coherent IOMMU sees.
  */
 
-#include "../../kernel/memory/dma/iommu/page-table.h"
+#include <dma/iommu/page-table.h>
 #include "../../kernel/arch/aarch64/smmu/stage2-format.h"
 #include <assert.h>
 #include <limits.h>

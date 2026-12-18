@@ -56,8 +56,11 @@ WARNINGS = ['-Wall', '-Wextra', '-Werror']
 # test frameworks.
 SKIPPED_ARCHIVES = ('gtest', 'standalone')
 
-# The archives a Vali link cannot do without. Missing ones mean the archive
-# step of docs/graphics-mesa-build.md did not run.
+# The import libraries and DLL directories of a Vali DLL build of Mesa.
+VALI_IMPORT_LIBRARIES = ('src/egl/EGL.dll.lib', 'src/mesa/glapi/es2api/GLESv2.dll.lib')
+VALI_DLL_DIRS = ('src/egl', 'src/mesa/glapi/es2api', 'src/gallium/targets/dri')
+
+# The archives a static Vali link cannot do without.
 REQUIRED_ARCHIVES = ('src/egl/libEGL.a', 'src/mesa/glapi/es2api/libGLESv2.a',
                      'src/gallium/targets/dri/libgallium-26.2.6.a', 'src/util/libmesa_util.a')
 
@@ -93,6 +96,14 @@ class MesaBuild:
             if word.startswith('--sysroot='):
                 return Path(word[len('--sysroot='):])
         raise SystemExit(f'the C compiler of {self.path} has no --sysroot, see cmake/meson/vali-aarch64.ini')
+
+    def has_vali_dlls(self):
+        """True when the Mesa build produced Vali DLL import libraries."""
+        return all((self.path / name).exists() for name in VALI_IMPORT_LIBRARIES)
+
+    def vali_dll_dirs(self):
+        """Build subdirectories holding the Vali Mesa DLLs."""
+        return [self.path / subdir for subdir in VALI_DLL_DIRS]
 
     def archives(self):
         """Every static library of the build except the test frameworks."""
@@ -138,14 +149,28 @@ def build(mesa_build, output):
             run(mesa.c_compiler + compile_flags(mesa) + ['-c', source, '-o', target], log)
             objects.append(target)
 
+        link_mode = 'dll'
+        runtime_dirs = []
         if mesa.system == 'vali':
             program = output / 'glesreadback.run'
-            archives = mesa.archives()
-            libraries = [mesa.sysroot() / 'lib' / name for name in SDK_LIBRARIES]
-            # The service entry replaces the console entry the driver passes
-            # first. lld-link takes the last -entry.
-            run(mesa.cpp_compiler + ['-o', program] + objects + archives + libraries
-                + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / 'glesreadback.map')], log)
+            if mesa.has_vali_dlls():
+                archives = []
+                # __CrtServiceEntry in librt.lib calls into gracht.dll.
+                libraries = [mesa.path / name for name in VALI_IMPORT_LIBRARIES] + [
+                    mesa.sysroot() / 'lib/gracht.dll.lib'
+                ]
+                runtime_dirs = mesa.vali_dll_dirs() + [mesa.sysroot() / 'bin']
+                # The service entry replaces the console entry the driver passes
+                # first. lld-link takes the last -entry.
+                run(mesa.c_compiler + ['-o', program] + objects + libraries
+                    + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / 'glesreadback.map')], log)
+            else:
+                link_mode = 'static'
+                archives = mesa.archives()
+                libraries = [mesa.sysroot() / 'lib' / name for name in SDK_LIBRARIES]
+                runtime_dirs = [mesa.sysroot() / 'bin']
+                run(mesa.cpp_compiler + ['-o', program] + objects + archives + libraries
+                    + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / 'glesreadback.map')], log)
         else:
             program = output / 'glesreadback'
             archives = []
@@ -157,11 +182,13 @@ def build(mesa_build, output):
     description = {
         'program': str(program),
         'platform': mesa.system,
+        'link_mode': link_mode,
         'mesa_build': str(mesa.path),
         'mesa_source': str(mesa.source),
         # The SDK the Vali program was linked against. Its bin directory has
         # the DLLs the program imports that a system ramdisk does not hold.
         'sdk': str(mesa.sysroot()) if mesa.system == 'vali' else None,
+        'runtime_dirs': [str(path) for path in runtime_dirs],
         'archives': [str(path.relative_to(mesa.path)) for path in archives],
         'program_bytes': program.stat().st_size,
         'program_sha256': sha256(program),

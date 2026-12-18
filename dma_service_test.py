@@ -107,7 +107,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         # domain and IOMMU unit checks, so those sources are linked as well.
         sources = [str(ROOT / path) for path in (
             "testing/dma_service_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c",
-            "kernel/memory/dma/address.c", "kernel/memory/dma/unit.c",
+            "kernel/memory/dma/address.c", "kernel/memory/dma/iommu/unit.c",
             "kernel/memory/dma/translated.c", "kernel/memory/dma/iova.c",
             "librt/libds/hashtable.c",
             "librt/libds/queue.c", "librt/libds/list.c", "librt/libds/rbtree.c")]

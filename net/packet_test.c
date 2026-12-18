@@ -6,8 +6,8 @@
  */
 
 #include "net_test.h"
-#include "packet/packet-private.h"
-#include "packet/cursor.h"
+#include "base/packet/packet-private.h"
+#include "base/packet/cursor.h"
 
 #define MODEL_MAX 8192
 

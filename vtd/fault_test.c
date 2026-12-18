@@ -352,7 +352,7 @@ __DamagedTableAtPoll(void)
         __CheckFault(&faults[0], DMAIOMMUFaultOther, __REQUESTER, 0x7010, VTDModelRead, VTD_MODEL_READ_REFUSED);
     }
     assert(strstr(g_lastError, "looking up page 7000") != NULL);
-    assert(DMAIOMMUUnitCheck(VTDUnitGetBackend(unit)) == OS_EOK && !unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitCheck(VTDUnitGetBackend(unit)) == OS_EOK && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     root[0] = saved;
 
     __Lock(unit);
@@ -617,7 +617,7 @@ __PinnedQueueErrorAtPoll(void)
     assert(VTDUnitPoll(unit, faults, __FAULTS, &count) == OS_ECANCELLED && count == 2);
     assert(faults[0].Kind == DMAIOMMUFaultReportsLost);
     __CheckFault(&faults[1], DMAIOMMUFaultNoRoute, __FAR, 0x1000, VTDModelRead, 1);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "queue error") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "queue error") != NULL);
     assert((__FaultStatus() & (__IQE | __PFO)) == __IQE);
     assert(VTDUnitDestroy(&unit) == OS_ECANCELLED);
 }

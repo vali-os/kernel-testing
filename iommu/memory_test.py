@@ -9,25 +9,29 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 IOMMU = ROOT / "kernel/memory/dma/iommu"
+HEADERS = ROOT / "kernel/include/dma/iommu"
 
 
 def host_run(output, mutation=None):
-    files = {name: (IOMMU / name).read_text() for name in ("memory.c", "memory.h")}
+    files = {"memory.c": (IOMMU / "memory.c").read_text(),
+             "memory.h": (HEADERS / "memory.h").read_text()}
     if mutation:
         name, source, before, after = mutation
         assert files[source].count(before) == 1, name
         files[source] = files[source].replace(before, after)
-    for name, source in files.items():
-        (output / name).write_text(source)
+    (output / "memory.c").write_text(files["memory.c"])
+    header_dir = output / "include/dma/iommu"
+    header_dir.mkdir(parents=True, exist_ok=True)
+    (header_dir / "memory.h").write_text(files["memory.h"])
     test = (ROOT / "testing/iommu/memory_test.c").read_text()
-    test = test.replace('../../kernel/memory/dma/iommu/', '')
     (output / "test.c").write_text(test)
     flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
              "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
              "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
              "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+             "-I" + str(output / "include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
@@ -65,7 +69,7 @@ def compile_target(output):
                            check=True)
             # Each header must compile by itself under the production target ABI.
             header = output / "header.c"
-            header.write_text(f'#include "{IOMMU / (name + ".h")}"\n')
+            header.write_text(f'#include <dma/iommu/{name}.h>\n')
             subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
         print("IOMMU table memory:", arch, "production and standalone header compilation passed", flush=True)
 

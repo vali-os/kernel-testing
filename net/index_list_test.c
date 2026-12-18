@@ -4,7 +4,7 @@
  */
 
 #include "net_test.h"
-#include "util/indexlist.h"
+#include "base/util/indexlist.h"
 #include <stdbool.h>
 
 #define RECORDS 12

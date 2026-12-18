@@ -134,11 +134,11 @@ def prepare(output):
     paths = list((ROOT / V3).glob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
     paths += [ROOT / ("kernel/arch/aarch64/smmu/" + name) for name in
               ("stage2.h", "stage2-format.c", "stage2-format.h", "description.h", "mmio.h")]
-    paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
-                                               "mapping.c", "mapping.h", "page-table.c", "page-table.h",
-                                               "unit-base.c", "unit-base.h")]
+    paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
+                                               "mapping.c", "page-table.c",
+                                               "unit-base.c", "unit.c")]
     paths += [ROOT / ("kernel/memory/dma/" + name) for name in
-              ("backend.h", "private.h", "iova.h", "unit.c")]
+              ("private.h", "iova.h")]
     paths += [ROOT / "kernel/arch/aarch64/common/device.h",
               ROOT / "testing/smmu/model_support.h"]
     for source in paths:
@@ -170,8 +170,7 @@ def host_run(output, mutation=None):
     sources = list((output / V3).glob("*.c")) + list((output / TESTS).glob("*.c"))
     sources += [output / SHARED / "stage2-format.c"]
     sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                   "unit-base.c")]
-    sources += [output / "kernel/memory/dma/unit.c"]
+                                                   "unit-base.c", "unit.c")]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
         "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
         "kernel/memory/dma/iova.c", "librt/libds/rbtree.c", "librt/libds/list.c",
@@ -211,9 +210,9 @@ def compile_target(output):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / SHARED / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("deadline", "mapping", "memory", "page-table", "unit-base"):
+    for name in ("backend", "boot-units", "deadline", "mapping", "memory", "page-table", "unit-base"):
         header = output / "header.c"
-        header.write_text('#include "' + str(ROOT / IOMMU / (name + ".h")) + '"\n')
+        header.write_text('#include <dma/iommu/' + name + '.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
     print("SMMUv3: AArch64 production sources and standalone headers passed", flush=True)
 
@@ -249,7 +248,7 @@ def run_mutations(output):
          '        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n'
          '            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n'),
         ('preserve arena on cleanup failure', IOMMU / 'unit-base.c',
-         'if (base->CompletionUnreliable || base->Memory.State == DMAIOMMUMemoryFailed) {', 'if (false) {'),
+         'if (DMAIOMMUUnitBaseIsUnreliable(base) || base->Memory.State == DMAIOMMUMemoryFailed) {', 'if (false) {'),
         ('software-only probe destruction', V3 / 'unit.c',
          'unit->StartProgress != SMMUv3NoWrites && unit->CloseProgress != SMMUv3CloseHardwareStopped', 'unit->CloseProgress != SMMUv3CloseHardwareStopped'),
         ('failed startup poll is busy', IOMMU / 'unit-base.c',
@@ -259,7 +258,7 @@ def run_mutations(output):
         ('live spaces block destruction', IOMMU / 'unit-base.c',
          'if (base->Spaces.count != 0 ||', 'if (false ||'),
         ('failure latches unreliable completion', IOMMU / 'unit-base.c',
-         '    base->CompletionUnreliable = true;\n    DMAIOMMUUnitFail(base->Backend, status);', '    DMAIOMMUUnitFail(base->Backend, status);'),
+         '    base->Completion = DMAIOMMUCompletionUnreliable;\n    DMAIOMMUUnitFail(base->Backend, status);', '    DMAIOMMUUnitFail(base->Backend, status);'),
         ('wait for final sync', V3 / 'queue.c',
          'unit->CommandsCompleted >= batch->EndPosition', 'unit->CommandsCompleted + 1 >= batch->EndPosition'),
         ('save submitted batch', V3 / 'queue.c',
@@ -329,12 +328,12 @@ def run_mutations(output):
          '    *countOut = DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK ? count : 0;\n    return DMAIOMMUUnitCheck'),
         ('broken queue pointers fail the unit', V3 / 'fault.c',
          'if (available > queueSize) {', 'if (false) {'),
-        ('clear countOut on invalid arguments', V3 / 'unit.c',
+        ('clear countOut on NULL unit', V3 / 'unit.c',
+         '        if (countOut != NULL) {\n            *countOut = 0;\n        }\n', ''),
+        ('clear countOut on invalid arguments', IOMMU / 'unit-base.c',
          '    if (countOut != NULL) {\n        *countOut = 0;\n    }\n', ''),
-        ('reject zero capacity', V3 / 'unit.c',
+        ('reject zero capacity', IOMMU / 'unit-base.c',
          'countOut == NULL || capacity == 0) {', 'countOut == NULL) {'),
-        ('return poll record count', V3 / 'unit.c',
-         '    *countOut = request.Count;\n', ''),
         ('read-only permission', SHARED / 'stage2-format.c',
          'if (direction != DMAToDevice) {', 'if (true) {'),
         ('write-only permission', SHARED / 'stage2-format.c',
@@ -475,7 +474,7 @@ def run_mutations(output):
         ('cap output to 48 bits', V3 / 'unit.c',
          'unit->AddressEncoding = outputAddressEncoding > 5U ? 5U : outputAddressEncoding;',
          'unit->AddressEncoding = outputAddressEncoding;'),
-        ('observe generic unit failure', Path('kernel/memory/dma/unit.c'),
+        ('observe generic unit failure', Path('kernel/memory/dma/iommu/unit.c'),
          'return atomic_load(&unit->Failure) == OS_EOK ? OS_EOK : OS_ECANCELLED;', 'return OS_EOK;'),
     )
     for mutation in mutations:

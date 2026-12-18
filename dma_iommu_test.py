@@ -24,7 +24,7 @@ void MutexUnlock(Mutex_t*);
 
 SOURCES = ("testing/dma_iommu_test.c", "testing/dma_iommu_sim.c",
            "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c",
-           "kernel/memory/dma/unit.c", "kernel/memory/dma/translated.c",
+           "kernel/memory/dma/iommu/unit.c", "kernel/memory/dma/translated.c",
            "kernel/memory/dma/iova.c", "librt/libds/rbtree.c")
 
 
@@ -44,9 +44,9 @@ def compile_targets(output):
         if arch == "aarch64":
             flags += ["-march=armv8-a", "-mno-outline-atomics"]
         subprocess.run(flags + includes + ["-fsyntax-only", str(header)], check=True)
-        for name in ("address", "direct", "unit", "translated", "iova"):
+        for name in ("address", "direct", "iommu/unit", "translated", "iova"):
             subprocess.run(flags + includes + ["-c", str(ROOT / ("kernel/memory/dma/" + name + ".c")),
-                           "-o", str(output / (arch + "-" + name + ".obj"))], check=True)
+                           "-o", str(output / (arch + "-" + name.replace("/", "-") + ".obj"))], check=True)
         print("DMA IOMMU production compilation passed:", arch, flush=True)
 
 
@@ -70,13 +70,13 @@ def main():
 def run_mutations(output, header, flags):
     """Each mutation must compile and be rejected at an assertion."""
     mutations = (
-        ("accept missing requester prepare", "kernel/memory/dma/unit.c",
+        ("accept missing requester prepare", "kernel/memory/dma/iommu/unit.c",
          "ops->PrepareHardwareIDs == NULL ||", "false ||"),
-        ("accept missing requester connect", "kernel/memory/dma/unit.c",
+        ("accept missing requester connect", "kernel/memory/dma/iommu/unit.c",
          "ops->ConnectHardwareIDs == NULL ||", "false ||"),
-        ("accept missing requester disconnect", "kernel/memory/dma/unit.c",
+        ("accept missing requester disconnect", "kernel/memory/dma/iommu/unit.c",
          "ops->DisconnectHardwareIDs == NULL ||", "false ||"),
-        ("accept missing requester destroy", "kernel/memory/dma/unit.c",
+        ("accept missing requester destroy", "kernel/memory/dma/iommu/unit.c",
          "ops->DestroyHardwareIDs == NULL", "false"),
         ("release without backend removal", "kernel/memory/dma/translated.c",
          "mapping->State != DMAAddressMappingPrepared && mapping->State != DMAAddressMappingRemoved", "false"),

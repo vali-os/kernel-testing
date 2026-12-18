@@ -84,7 +84,7 @@ static void __Inject(uint32_t sid, uint32_t number, uint64_t word1, uint64_t add
 static void __AssertHealthy(SMMUv3Unit_t* unit)
 {
     assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
-    assert(!unit->Base.CompletionUnreliable);
+    assert(!DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(g_smmuv3Model.Registers[__EVTQ_CONS] == unit->EventConsumer);
 }
 
@@ -140,7 +140,7 @@ static void __UnitFailure(void)
     assert(SMMUv3UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     __AssertFault(&faults[0], DMAIOMMUFaultNoMapping, DMA_IOMMU_FAULT_ADDRESS | DMA_IOMMU_FAULT_READ,
                   5, 0x10, 0x3000);
-    assert(unit->Base.CompletionUnreliable && unit->EventConsumer == 2);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && unit->EventConsumer == 2);
     assert(snprintf(expected, sizeof(expected), "event %x, SID 9,", entry->Number) > 0);
     assert(strstr(g_firstError, "__FailForEvent: ") == g_firstError && strstr(g_firstError, expected) != NULL);
     written = 77;
@@ -164,7 +164,7 @@ static void __GlobalErrorWithEvent(void)
     assert(SMMUv3UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     __AssertFault(&faults[0], DMAIOMMUFaultPermission, DMA_IOMMU_FAULT_ADDRESS | DMA_IOMMU_FAULT_WRITE,
                   3, 0x13, 0x5000);
-    assert(unit->Base.CompletionUnreliable && unit->EventConsumer == 1);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && unit->EventConsumer == 1);
     g_smmuv3Model.Clock = false;
     assert(SMMUv3UnitDestroy(&unit) == OS_ECANCELLED && g_unmaps == 0);
 }
@@ -181,7 +181,7 @@ static void __BrokenQueuePointers(void)
     unit = SMMUv3ModelStart();
     g_smmuv3Model.Registers[__EVTQ_PROD] = (1U << unit->EventBits) + 1;
     assert(SMMUv3UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 0);
-    assert(unit->Base.CompletionUnreliable && unit->EventConsumer == 0);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && unit->EventConsumer == 0);
     assert(strstr(g_firstError, "SMMUv3FaultDrain: event queue pointers") == g_firstError);
     g_smmuv3Model.Clock = false;
     assert(SMMUv3UnitDestroy(&unit) == OS_ECANCELLED && g_unmaps == 0);
@@ -202,7 +202,7 @@ static void __AlreadyFailedUnit(void)
     assert(SMMUv3UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     __AssertFault(&faults[0], DMAIOMMUFaultNoMapping, DMA_IOMMU_FAULT_ADDRESS | DMA_IOMMU_FAULT_WRITE,
                   4, 0x10, 0x6000);
-    assert(!unit->Base.CompletionUnreliable);
+    assert(!DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
     SMMUv3ModelEnd();
 }

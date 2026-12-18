@@ -17,14 +17,14 @@
 
 // Fakes for what the shared boot unit list (kernel/memory/dma/iommu/
 // boot-units.c) calls when it starts units: the shared start state, the
-// fault worker start and ThreadCreate. Included by the shared list test and
+// fault worker loop and ThreadCreate. Included by the shared list test and
 // by the Arm SMMU units test, before the production sources. The fake thread
 // is not run at once. A case calls __RunStartThread when it wants the
-// iommu-start thread to run.
+// iommu-worker thread to run.
 //
 // The fakes check the order of the start. Begin comes before the thread is
 // created. On the thread, Finish comes after every unit record is written,
-// and the fault worker is started after Finish and only when a unit started.
+// and the fault worker runs after Finish and only when a unit started.
 
 #include <assert.h>
 #include <stdbool.h>
@@ -38,16 +38,15 @@ oserr_t ThreadCreate(const char* name, ThreadEntry_t entry, void* arguments, uns
                      uuid_t memorySpaceHandle, size_t kernelMaxStackSize, size_t userMaxStackSize,
                      uuid_t* handle);
 
-#include "../../kernel/memory/dma/iommu-faults.h"
-#include "../../kernel/memory/dma/iommu-start.h"
-#include "../../kernel/memory/dma/iommu/boot-units.h"
+#include <dma/iommu/boot-units.h>
+#include "../../kernel/memory/dma/iommu/faults.h"
+#include "../../kernel/memory/dma/iommu/start.h"
 
 static int           g_beginCalls;
 static oserr_t       g_beginResult;
 static int           g_finishCalls;
 static oserr_t       g_finishResult;
 static int           g_workerCalls;
-static oserr_t       g_workerResult;
 static int           g_threadCalls;
 static oserr_t       g_threadResult;
 static ThreadEntry_t g_threadEntry;
@@ -89,13 +88,12 @@ DMAIOMMUStartFinish(void)
     return g_finishResult;
 }
 
-oserr_t
-DMAIOMMUFaultWorkerStart(void)
+void
+DMAIOMMUFaultWorkerRun(void)
 {
     assert(g_threadRunning && g_finishCalls == 1);
     assert(__FakeAnyUnitIn(DMAIOMMUBootUnitStarted));
     g_workerCalls++;
-    return g_workerResult;
 }
 
 oserr_t
@@ -109,7 +107,7 @@ ThreadCreate(
     _In_ size_t        userMaxStackSize,
     _In_ uuid_t*       handle)
 {
-    assert(strcmp(name, "iommu-start") == 0);
+    assert(strcmp(name, "iommu-worker") == 0);
     assert(entry != NULL && arguments == NULL && handle != NULL);
     assert(flags == THREADING_KERNELMODE && memorySpaceHandle == UUID_INVALID);
     assert(kernelMaxStackSize == 0 && userMaxStackSize == 0);
@@ -142,7 +140,6 @@ __ResetStartFakes(void)
     g_finishCalls = 0;
     g_finishResult = OS_EOK;
     g_workerCalls = 0;
-    g_workerResult = OS_EOK;
     g_threadCalls = 0;
     g_threadResult = OS_EOK;
     g_threadEntry = NULL;

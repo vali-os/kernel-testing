@@ -149,7 +149,7 @@ static void __StartAndDestroy(bool cached, bool ats)
     assert(SMMUv3UnitStart(unit) == OS_ECANCELLED);
     count = 77;
     assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_ECANCELLED && count == 0);
-    assert(!unit->Base.CompletionUnreliable);
+    assert(!DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(SMMUv3UnitDestroy(&unit) == OS_EOK && unit == NULL);
     assert(g_smmuv3Model.Syncs == 2 && g_releases == 1 && g_unmaps == 1);
     SMMUv3ModelEnd();
@@ -272,7 +272,7 @@ static void __PinnedGlobalError(void)
     g_smmuv3Model.Registers[0x60 / 4] = 1;
     count = 77;
     assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_ECANCELLED && count == 0);
-    assert(unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     g_smmuv3Model.Clock = false;
     assert(SMMUv3UnitDestroy(&unit) == OS_ECANCELLED && unit != NULL);
     assert(g_unmaps == 0 && g_releases == 0);

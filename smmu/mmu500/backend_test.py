@@ -32,11 +32,11 @@ def prepare(output):
     paths = list((ROOT / BACKEND).glob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
     paths += [ROOT / ("kernel/arch/aarch64/smmu/" + name) for name in
               ("stage2.h", "stage2-format.c", "stage2-format.h", "description.h", "mmio.h")]
-    paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
-                                               "mapping.c", "mapping.h", "page-table.c", "page-table.h",
-                                               "unit-base.c", "unit-base.h")]
+    paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
+                                               "mapping.c", "page-table.c",
+                                               "unit-base.c", "unit.c")]
     paths += [ROOT / ("kernel/memory/dma/" + name) for name in
-              ("backend.h", "private.h", "iova.h", "unit.c")]
+              ("private.h", "iova.h")]
     paths += [ROOT / "kernel/arch/aarch64/common/device.h",
               ROOT / "testing/smmu/model_support.h"]
     for source in paths:
@@ -68,8 +68,7 @@ def host_run(output, mutation=None):
     sources = list((output / BACKEND).glob("*.c")) + list((output / TESTS).glob("*.c"))
     sources += [output / SHARED / "stage2-format.c"]
     sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                   "unit-base.c")]
-    sources += [output / "kernel/memory/dma/unit.c"]
+                                                   "unit-base.c", "unit.c")]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
         "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
         "kernel/memory/dma/iova.c", "librt/libds/rbtree.c", "librt/libds/list.c")]
@@ -99,7 +98,7 @@ def compile_target(output):
                                                 "unit-base.c")]
     for source in list((ROOT / BACKEND).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
-    for name in ("smmu500", "private", "registers", "firmware-state"):
+    for name in ("smmu500", "private", "registers", "fwstate"):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / BACKEND / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
@@ -107,9 +106,9 @@ def compile_target(output):
         header = output / "header.c"
         header.write_text('#include "' + str(ROOT / SHARED / (name + ".h")) + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("deadline", "mapping", "memory", "page-table", "unit-base"):
+    for name in ("backend", "boot-units", "deadline", "mapping", "memory", "page-table", "unit-base"):
         header = output / "header.c"
-        header.write_text('#include "' + str(ROOT / IOMMU / (name + ".h")) + '"\n')
+        header.write_text('#include <dma/iommu/' + name + '.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
     print("SMMU500: AArch64 production sources and standalone headers passed", flush=True)
 
@@ -256,12 +255,12 @@ def run_mutations(output):
         ('records survive a unit failure', BACKEND / 'fault.c',
          '    *countOut = count;\n    return DMAIOMMUUnitCheck',
          '    *countOut = DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK ? count : 0;\n    return DMAIOMMUUnitCheck'),
-        ('clear countOut on invalid arguments', BACKEND / 'unit.c',
+        ('clear countOut on NULL unit', BACKEND / 'unit.c',
+         '        if (countOut != NULL) {\n            *countOut = 0;\n        }\n', ''),
+        ('clear countOut on invalid arguments', IOMMU / 'unit-base.c',
          '    if (countOut != NULL) {\n        *countOut = 0;\n    }\n', ''),
-        ('reject zero capacity', BACKEND / 'unit.c',
+        ('reject zero capacity', IOMMU / 'unit-base.c',
          'countOut == NULL || capacity == 0) {', 'countOut == NULL) {'),
-        ('return poll record count', BACKEND / 'unit.c',
-         '    *countOut = request.Count;\n', ''),
         ('read-only permission', SHARED / 'stage2-format.c',
          'if (direction != DMAToDevice) {', 'if (true) {'),
         ('write-only permission', SHARED / 'stage2-format.c',
@@ -322,7 +321,7 @@ def run_mutations(output):
         ('Check dropped from the write poll', IOMMU / 'mapping.c',
          '    return poll->Ops->Check(poll->Space);', '    return OS_EOK;'),
         ('destroy keeps the mapping of a failed unit', BACKEND / 'table.c',
-         '    if (space->Unit->Base.CompletionUnreliable) {\n        ERROR("SMMU500MappingDestroy',
+         '    if (DMAIOMMUUnitBaseIsUnreliable(&space->Unit->Base)) {\n        ERROR("SMMU500MappingDestroy',
          '    if (false) {\n        ERROR("SMMU500MappingDestroy'),
         ('validate physical output range', IOMMU / 'page-table.c',
          'address > unit->PhysicalLimit', 'address > unit->AddressLimit'),
@@ -342,49 +341,49 @@ def run_mutations(output):
         # D20: the read-only check of a unit that is not started. Each change
         # would let a stream use direct DMA that the unit may translate or
         # refuse, and must be caught by firmware_state_test.c.
-        ('firmware bank with translation on passes', BACKEND / 'firmware-state.c',
+        ('firmware bank with translation on passes', BACKEND / 'fwstate.c',
          '    if ((state->Banks[bank].Control & __SCTLR_TRANSLATES) != 0) {', '    if (false) {'),
-        ('firmware stage 2 fault bank passes', BACKEND / 'firmware-state.c',
+        ('firmware stage 2 fault bank passes', BACKEND / 'fwstate.c',
          '    if (__CBAR_TYPE(state->Banks[bank].Attributes) == __CBAR_TYPE_STAGE1_STAGE2_FAULT) {',
          '    if (false) {'),
-        ('firmware conflict passes', BACKEND / 'firmware-state.c',
+        ('firmware conflict passes', BACKEND / 'fwstate.c',
          '    if (matches > 1) {', '    if (false) {'),
-        ('firmware unmatched stream ignores USFCFG', BACKEND / 'firmware-state.c',
+        ('firmware unmatched stream ignores USFCFG', BACKEND / 'fwstate.c',
          'return (state->Control & __CR0_UNMATCHED_FAULT) != 0 ? SMMU500StreamFaults : SMMU500StreamBypass;',
          'return SMMU500StreamBypass;'),
-        ('firmware reserved type passes', BACKEND / 'firmware-state.c',
+        ('firmware reserved type passes', BACKEND / 'fwstate.c',
          '        default:\n            return SMMU500StreamReservedType;',
          '        default:\n            return SMMU500StreamBypass;'),
-        ('firmware fault type passes', BACKEND / 'firmware-state.c',
+        ('firmware fault type passes', BACKEND / 'fwstate.c',
          '        case __S2CR_TYPE_FAULT:\n            return SMMU500StreamFaults;',
          '        case __S2CR_TYPE_FAULT:\n            return SMMU500StreamBypass;'),
-        ('firmware bank past the last passes', BACKEND / 'firmware-state.c',
+        ('firmware bank past the last passes', BACKEND / 'fwstate.c',
          '    if (bank >= state->BankCount) {\n        return SMMU500StreamBankOutOfRange;',
          '    if (false) {\n        return SMMU500StreamBankOutOfRange;'),
-        ('firmware extended stream IDs read', BACKEND / 'firmware-state.c',
+        ('firmware extended stream IDs read', BACKEND / 'fwstate.c',
          '    if ((stateOut->Id0 & __IDR0_EXIDS) != 0) {', '    if (false) {'),
-        ('firmware slot limit changed', BACKEND / 'firmware-state.c',
+        ('firmware slot limit changed', BACKEND / 'fwstate.c',
          'stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS;', 'stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS - 1U;'),
-        ('firmware unread slots ignored', BACKEND / 'firmware-state.c',
+        ('firmware unread slots ignored', BACKEND / 'fwstate.c',
          '        if (state->SlotsRead < state->SlotCount) {', '        if (false) {'),
-        ('firmware slot mask ignored', BACKEND / 'firmware-state.c',
+        ('firmware slot mask ignored', BACKEND / 'fwstate.c',
          '((streamId ^ __SMR_ID(match)) & ~__SMR_MASK(match) & state->StreamIdMask) == 0',
          '((streamId ^ __SMR_ID(match)) & state->StreamIdMask) == 0'),
-        ('firmware invalid slot matches', BACKEND / 'firmware-state.c',
+        ('firmware invalid slot matches', BACKEND / 'fwstate.c',
          '        if ((match & SMMU500_SMR_VALID) == 0) {\n            continue;', '        if (false) {\n            continue;'),
-        ('firmware wide stream ID passes', BACKEND / 'firmware-state.c',
+        ('firmware wide stream ID passes', BACKEND / 'fwstate.c',
          '    if ((streamId & ~state->StreamIdMask) != 0) {', '    if (false) {'),
-        ('firmware CLIENTPD ignored', BACKEND / 'firmware-state.c',
+        ('firmware CLIENTPD ignored', BACKEND / 'fwstate.c',
          '    if ((state->Control & SMMU500_CR0_CLIENTPD) != 0) {', '    if (false) {'),
-        ('firmware bank outside the window read', BACKEND / 'firmware-state.c',
+        ('firmware bank outside the window read', BACKEND / 'fwstate.c',
          'attributes + 4U > windowLength || control + 4U > windowLength', 'false'),
-        ('firmware bank page size ignored', BACKEND / 'firmware-state.c',
+        ('firmware bank page size ignored', BACKEND / 'fwstate.c',
          '(state->Id1 & __IDR1_PAGE_64K) != 0 ? 16U : 12U', '12U'),
-        ('firmware all-ones unit read', BACKEND / 'firmware-state.c',
+        ('firmware all-ones unit read', BACKEND / 'fwstate.c',
          ' || stateOut->Id1 == UINT32_MAX) {', ') {'),
-        ('firmware short window read', BACKEND / 'firmware-state.c',
+        ('firmware short window read', BACKEND / 'fwstate.c',
          'registers == 0 || windowLength < 0x1000U', 'registers == 0'),
-        ('firmware unreadable unit judged', BACKEND / 'firmware-state.c',
+        ('firmware unreadable unit judged', BACKEND / 'fwstate.c',
          '    if (state->Kind != SMMU500FirmwareUnitRead) {\n        return SMMU500StreamUnitUnreadable;',
          '    if (false) {\n        return SMMU500StreamUnitUnreadable;'),
         # The stage 2 walk the architecture allows for the context bank.

@@ -67,7 +67,7 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
            strncmp(line, "ArchIommuDiscover:", 18) == 0 ||
            strncmp(line, "DMAIOMMUBootUnits", 17) == 0 ||
            strncmp(line, "__StartWaitingUnits:", 20) == 0 ||
-           strncmp(line, "__StartUnits:", 13) == 0 ||
+           strncmp(line, "__RunWorker:", 12) == 0 ||
            strncmp(line, "__ProbeUnit:", 12) == 0);
     (*counter)++;
     if (counter == &g_warnings && g_lineCount < MAX_LINES) {
@@ -93,7 +93,7 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
 #include ARM_SMMU_IOMMU_SOURCE
 #include "../../kernel/memory/dma/iommu/boot-units.c"
 #ifndef ARM_SMMU_FIRMWARE_STATE_SOURCE
-#define ARM_SMMU_FIRMWARE_STATE_SOURCE "../../kernel/arch/aarch64/smmu/mmu500/firmware-state.c"
+#define ARM_SMMU_FIRMWARE_STATE_SOURCE "../../kernel/arch/aarch64/smmu/mmu500/fwstate.c"
 #endif
 #include ARM_SMMU_FIRMWARE_STATE_SOURCE
 #include "../../kernel/firmware/paths.c"

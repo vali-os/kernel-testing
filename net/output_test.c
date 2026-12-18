@@ -3,9 +3,9 @@
  */
 
 #include "net_test.h"
-#include "output/output.h"
-#include "output/output-private.h"
-#include "packet/checksum.h"
+#include "routing/output/output.h"
+#include "routing/output/output-private.h"
+#include "base/packet/checksum.h"
 #include <unistd.h>
 
 static NetAddress_t

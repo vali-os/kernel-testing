@@ -12,7 +12,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dma_bound_test import ROOT, build_host_fixture
 
-WORKER = 'kernel/memory/dma/iommu-faults.c'
+WORKER = 'kernel/memory/dma/iommu/faults.c'
 BOOT_UNITS = 'kernel/memory/dma/iommu/boot-units.c'
 
 
@@ -198,11 +198,6 @@ def run_mutations(output, flags, sources, objects, environment):
          '    DMAManagerRelease(&manager);\n}', '}'),
         ('worker never takes a manager reference', WORKER,
          'manager = DMAManagerReferenceCurrent();', 'manager = NULL;'),
-        ('worker starts a second thread', WORKER,
-         'if (!atomic_compare_exchange_strong(&g_workerState, &expected, __IOMMU_FAULT_WORKER_RUNNING)) {',
-         'atomic_store(&g_workerState, __IOMMU_FAULT_WORKER_RUNNING);\n    if (expected != __IOMMU_FAULT_WORKER_NONE) {'),
-        ('worker stays marked running after a failed create', WORKER,
-         '        atomic_store(&g_workerState, __IOMMU_FAULT_WORKER_NONE);\n', ''),
         ('worker sleeps for the wrong period', WORKER,
          'OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);',
          'OSTimestampAddNsec(&deadline, &deadline, 10 * DMA_IOMMU_FAULT_POLL_PERIOD_NS);'),

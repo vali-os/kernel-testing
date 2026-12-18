@@ -19,7 +19,7 @@
  * kernel allocators.
  */
 
-#include "../../kernel/memory/dma/iommu/memory.h"
+#include <dma/iommu/memory.h>
 #include <assert.h>
 #include <log.h>
 #include <machine.h>

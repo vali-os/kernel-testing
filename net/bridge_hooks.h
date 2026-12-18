@@ -8,7 +8,7 @@
 #ifndef __NET_BRIDGE_HOOKS_H__
 #define __NET_BRIDGE_HOOKS_H__
 
-#include "bridge/bridge.h"
+#include "wire/bridge/bridge.h"
 
 static inline bool
 NetTestOfferRx(

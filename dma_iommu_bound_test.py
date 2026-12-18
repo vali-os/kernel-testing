@@ -35,7 +35,7 @@ def main():
 def run_mutations(output, flags, sources, environment):
     """Compile each mutant separately and require an assertion failure."""
     mutations = (
-        ("hide IRQ failure from healthy reset peer", "kernel/memory/dma/unit.c",
+        ("hide IRQ failure from healthy reset peer", "kernel/memory/dma/iommu/unit.c",
          "!atomic_compare_exchange_weak(&g_failureSequence, &sequence, sequence + 1)", "false"),
         ("accept partial domain membership", "kernel/memory/dma/binding.c",
          "domain->Members != domain->DeviceCount", "false"),

@@ -11,7 +11,7 @@
 
 #include "net_test.h"
 #include "bridge_hooks.h"
-#include "util/ring.h"
+#include "base/util/ring.h"
 #include "core/core.h"
 #include "core_access.h"
 #include <pthread.h>

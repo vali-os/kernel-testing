@@ -118,7 +118,7 @@ static void __RefuseSID(SMMUv3Unit_t* unit, uint32_t sid)
     assert(SMMUv3SpaceCreate(unit, (void**)&space) == OS_EOK);
     freePages = MemoryStackFreeBlockCount(&unit->Base.Memory.FreePages);
     assert(SMMUv3HardwareIDsPrepare(space, &sid, 1, &connection) == OS_ENOTSUPPORTED);
-    assert(connection == NULL && !space->HasConnection);
+    assert(connection == NULL && space->Connection == NULL);
     assert(MemoryStackFreeBlockCount(&unit->Base.Memory.FreePages) == freePages);
     assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
     SMMUv3SpaceDestroy(unit, space);
@@ -352,7 +352,7 @@ static void __LargeRequests(void)
     blockCount = __FillPool(unit, blocks, 512, 200);
     heapCount = g_heapCount;
     assert(SMMUv3HardwareIDsPrepare(spaces[1], spread, SMMUV3_MAX_HARDWARE_IDS, &connections[1]) == OS_EOOM);
-    assert(connections[1] == NULL && !spaces[1]->HasConnection);
+    assert(connections[1] == NULL && spaces[1]->Connection == NULL);
     assert(MemoryStackFreeBlockCount(&unit->Base.Memory.FreePages) == 200);
     assert(g_heapCount == heapCount + 126);
     for (i = 0; i < SMMUV3_MAX_HARDWARE_IDS; i++) {
@@ -412,7 +412,7 @@ static void __TeardownStopsAtFirstFailure(void)
     assert(SMMUv3UnitDestroy(&unit) == OS_EINVALPARAMS && unit != NULL);
     assert(strstr(g_firstError, "__FreeControlBlock: freeing control block at") == g_firstError);
     assert(strstr(g_lastError, "__FreeStreamTable: freeing the L2 table of slot 0 at 100000 failed:") == g_lastError);
-    assert(unit->Base.Memory.BlockCount == blocks && unit->Base.CompletionUnreliable);
+    assert(unit->Base.Memory.BlockCount == blocks && DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(SMMUv3ModelRecord(unit, 128)->Block.Length == 4096);
     assert(SMMUv3ModelRecord(unit, 129)->Block.Length == 4096);
     assert(g_releases == 0 && g_unmaps == 0);

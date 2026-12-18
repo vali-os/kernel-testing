@@ -28,8 +28,8 @@ void MutexUnlock(Mutex_t*);
 def prepare(output):
     # Mutations run on a source copy. The copy keeps the repository layout, so
     # the relative includes of the sources resolve as they do in a normal build.
-    paths = [IOMMU / name for name in ("unit-base.c", "unit-base.h", "memory.c", "memory.h")]
-    paths += [DMA / name for name in ("backend.h", "private.h", "iova.h", "unit.c")]
+    paths = [IOMMU / name for name in ("unit-base.c", "memory.c", "unit.c")]
+    paths += [DMA / name for name in ("private.h", "iova.h")]
     paths += [Path("testing/iommu/unit_base_test.c")]
     for source in paths:
         target = output / source
@@ -58,7 +58,7 @@ def host_run(output, mutation=None):
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / "testing/iommu/unit_base_test.c", output / BASE, output / IOMMU / "memory.c",
-               output / DMA / "unit.c", ROOT / "kernel/components/memory.c",
+               output / IOMMU / "unit.c", ROOT / "kernel/components/memory.c",
                ROOT / "kernel/utils/memory_stack.c", ROOT / "librt/libds/list.c"]
     binary = output / "unit-base-test"
     subprocess.run(flags + [str(path) for path in sources] +
@@ -89,7 +89,7 @@ def compile_target(output):
         subprocess.run(flags + ["-c", str(ROOT / BASE), "-o", str(output / "unit-base.obj")], check=True)
         # The header must compile by itself under the production target ABI.
         header = output / "header.c"
-        header.write_text('#include "' + str(ROOT / IOMMU / "unit-base.h") + '"\n')
+        header.write_text('#include <dma/iommu/unit-base.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
         print("IOMMU unit lifecycle:", arch, "production and standalone header compilation passed", flush=True)
 
@@ -120,6 +120,21 @@ def run_mutations(output):
          "    status = start(unit);\n    DMAIOMMUUnitLock(base->Backend);"),
 
         # Poll.
+        ("poll rejects missing base", BASE,
+         "if (base == NULL || poll == NULL || faults == NULL || countOut == NULL || capacity == 0) {",
+         "if (base == NULL) {\n        return OS_EOK;\n    }\n"
+         "    if (poll == NULL || faults == NULL || countOut == NULL || capacity == 0) {"),
+        ("poll rejects missing callback", BASE,
+         "if (base == NULL || poll == NULL || faults == NULL || countOut == NULL || capacity == 0) {",
+         "if (base == NULL || faults == NULL || countOut == NULL || capacity == 0) {"),
+        ("poll rejects missing fault buffer", BASE,
+         "if (base == NULL || poll == NULL || faults == NULL || countOut == NULL || capacity == 0) {",
+         "if (base == NULL || poll == NULL || countOut == NULL || capacity == 0) {"),
+        ("poll rejects zero capacity", BASE,
+         "if (base == NULL || poll == NULL || faults == NULL || countOut == NULL || capacity == 0) {",
+         "if (base == NULL || poll == NULL || faults == NULL || countOut == NULL) {"),
+        ("poll clears countOut before checking", BASE,
+         "    if (countOut != NULL) {\n        *countOut = 0;\n    }\n", ""),
         ("no poll while probed", BASE,
          "if (state == DMAIOMMUUnitBaseProbed || ", "if ("),
         ("no poll while starting", BASE,
@@ -143,11 +158,11 @@ def run_mutations(output):
         ("destroy moves to closing", BASE,
          "    atomic_store(&base->State, DMAIOMMUUnitBaseClosing);\n", ""),
         ("unreliable completion pins memory", BASE,
-         "if (base->CompletionUnreliable || base->Memory.State == DMAIOMMUMemoryFailed) {",
+         "if (DMAIOMMUUnitBaseIsUnreliable(base) || base->Memory.State == DMAIOMMUMemoryFailed) {",
          "if (base->Memory.State == DMAIOMMUMemoryFailed) {"),
         ("failed pool pins memory", BASE,
-         "if (base->CompletionUnreliable || base->Memory.State == DMAIOMMUMemoryFailed) {",
-         "if (base->CompletionUnreliable) {"),
+         "if (DMAIOMMUUnitBaseIsUnreliable(base) || base->Memory.State == DMAIOMMUMemoryFailed) {",
+         "if (DMAIOMMUUnitBaseIsUnreliable(base)) {"),
         ("failed teardown keeps the generic unit", BASE,
          "    status = teardown(unit);\n    DMAIOMMUUnitUnlock(base->Backend);\n    if (status != OS_EOK) {\n        return status;\n    }\n",
          "    status = teardown(unit);\n    DMAIOMMUUnitUnlock(base->Backend);\n"),
@@ -156,7 +171,7 @@ def run_mutations(output):
 
         # Failure latch and the page table hook.
         ("failure latches unreliable completion", BASE,
-         "    base->CompletionUnreliable = true;\n", ""),
+         "    base->Completion = DMAIOMMUCompletionUnreliable;\n", ""),
         ("failure reaches the generic unit", BASE,
          "    DMAIOMMUUnitFail(base->Backend, status);\n", ""),
         ("page table hook fails the unit", BASE,

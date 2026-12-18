@@ -5,9 +5,9 @@
  */
 
 #include "net_test.h"
-#include "packet/checksum.h"
-#include "packet/cursor.h"
-#include "packet/packet-private.h"
+#include "base/packet/checksum.h"
+#include "base/packet/cursor.h"
+#include "base/packet/packet-private.h"
 #include <ddk/byteorder.h>
 
 static NetPacketContext_t*

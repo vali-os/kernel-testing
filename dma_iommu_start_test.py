@@ -6,8 +6,8 @@ import subprocess
 import tempfile
 from shm_device_test import ROOT, run_host_test
 
-SOURCE = ROOT / "kernel/memory/dma/iommu-start.c"
-HEADER = str(ROOT / "kernel/memory/dma/iommu-start.h")
+SOURCE = ROOT / "kernel/memory/dma/iommu/start.c"
+HEADER = str(ROOT / "kernel/memory/dma/iommu/start.h")
 
 
 def compile_targets(output):
@@ -72,7 +72,7 @@ def main():
             mutant = output / "iommu_start_mutant.c"
             mutant.write_text(original.replace(before, after))
             extra = ('-DDMA_IOMMU_START_SOURCE="' + str(mutant) + '"',
-                     "-I" + str(ROOT / "kernel/memory/dma"))
+                     "-I" + str(ROOT / "kernel/memory/dma/iommu"))
             run_host_test("dma-iommu-start-mutant", HEADER, sources, extra, mutation=name)
             print("Rejected DMA IOMMU start mutation:", name, flush=True)
 

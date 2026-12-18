@@ -18,7 +18,7 @@
 
 #include "net_test.h"
 #include "bridge_hooks.h"
-#include "bridge/bridge-private.h"
+#include "wire/bridge/bridge-private.h"
 #include <pthread.h>
 #include <sched.h>
 

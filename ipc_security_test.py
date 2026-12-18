@@ -30,7 +30,7 @@ void usched_wait_async(void);
     sources = ("testing/ipc_security_test.c", "kernel/ipc.c", "librt/libos/ipc.c",
                "kernel/memory/shm/shm.c", "kernel/memory/shm/device/device.c", "kernel/memory/shm/device/context.c", "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/shm/view.c",
                "kernel/memory/shm/device/layout.c", "kernel/memory/space/mapping.c",
-               "kernel/memory/dma/unit.c", "kernel/memory/dma/translated.c",
+               "kernel/memory/dma/iommu/unit.c", "kernel/memory/dma/translated.c",
                "kernel/memory/dma/iova.c", "librt/libds/rbtree.c",
                "kernel/memory/shm/device/cleanup.c", "kernel/memory/shm/device/attachment.c",
                # The device context reaches the region code through attachment

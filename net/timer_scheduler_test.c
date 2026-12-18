@@ -4,8 +4,8 @@
  */
 
 #include "net_test.h"
-#include "util/timer.h"
-#include "util/scheduler.h"
+#include "base/util/timer.h"
+#include "base/util/scheduler.h"
 
 static NetTimerEvent_t
 Event(

@@ -49,7 +49,7 @@ ALLOWED = {
     'librt/libgracht/include/thread_api.h': 'gracht deadlines are TIME_UTC on platforms other than Vali',
     'services/filed/vfs/vfs.c': 'file times are dates',
     'services/filed/vfs/memfs.c': 'file times are dates',
-    'services/netd/stack/runtime/random.c': 'mixes the date into a random seed',
+    'services/netd/runtime/random.c': 'mixes the date into a random seed',
 }
 
 WALL_CLOCK = re.compile(r'\b(TIME_UTC|TIME_TAI|OSTimeSource_UTC|SystemTimerGetWallClockTime)\b')

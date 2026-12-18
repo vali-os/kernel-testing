@@ -3,8 +3,8 @@
  */
 
 #include "net_test.h"
-#include "transport/ports.h"
-#include "util/slot.h"
+#include "protocols/transport/ports.h"
+#include "base/util/slot.h"
 
 // A random source that returns a chosen value and counts its calls, so the
 // start of an ephemeral port search is known.

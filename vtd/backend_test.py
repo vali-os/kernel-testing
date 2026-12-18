@@ -381,10 +381,10 @@ MUTATIONS = (
 def prepare(output, mutation):
     paths = list((ROOT / VTD).glob("*.[ch]")) + [ROOT / X86_IOMMU / "mmio.h"]
     paths += [ROOT / TESTS / name for name in TEST_SOURCES + ("model.h",)]
-    paths += [ROOT / IOMMU / name for name in ("memory.c", "memory.h", "deadline.c", "deadline.h",
-                                               "mapping.c", "mapping.h", "page-table.c", "page-table.h",
-                                               "unit-base.c", "unit-base.h")]
-    paths += [ROOT / DMA / name for name in ("backend.h", "private.h", "iova.h", "unit.c")]
+    paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
+                                               "mapping.c", "page-table.c",
+                                               "unit-base.c", "unit.c")]
+    paths += [ROOT / DMA / name for name in ("private.h", "iova.h")]
     for source in paths:
         target = output / source.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -414,8 +414,7 @@ def build(output):
     sources = [output / VTD / name for name in BACKEND_SOURCES]
     sources += [output / TESTS / name for name in TEST_SOURCES]
     sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                   "unit-base.c")]
-    sources += [output / DMA / "unit.c"]
+                                                   "unit-base.c", "unit.c")]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
                                          "librt/libds/list.c")]
     binary = output / "vtd-backend-test"

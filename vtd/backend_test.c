@@ -406,7 +406,7 @@ __PinnedStartQueueError(void)
     g_vtdModel.Queue.RefuseEntry = 1;
     assert(VTDUnitStart(unit) == OS_ECANCELLED);
     assert(strstr(g_firstError, "queue error") != NULL);
-    assert(unit->Base.CompletionUnreliable && (__Status() & __TES) == 0);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && (__Status() & __TES) == 0);
     assert(VTDUnitDestroy(&unit) == OS_ECANCELLED && unit != NULL);
     assert(g_unmaps == 0 && g_releases == 0);
 }
@@ -479,7 +479,7 @@ __GenericFailure(void)
     VTDModelBegin(false);
     unit = VTDModelStart();
     DMAIOMMUUnitFail(VTDUnitGetBackend(unit), OS_EDEVFAULT);
-    assert(VTDUnitStart(unit) == OS_ECANCELLED && !unit->Base.CompletionUnreliable);
+    assert(VTDUnitStart(unit) == OS_ECANCELLED && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(VTDUnitDestroy(&unit) == OS_EOK && unit == NULL);
     assert((__Status() & (__TES | __QIES)) == 0);
     VTDModelEnd();
@@ -597,7 +597,7 @@ __TimeoutAndRetry(void)
     VTDQueueBatchPrepareDomain(unit, &first, 5);
     __BeginDeadline(&deadline);
     assert(VTDQueueBatchRun(unit, &first, &deadline) == OS_ETIMEOUT);
-    assert(first.State == VTDBatchSubmitted && !unit->Base.CompletionUnreliable);
+    assert(first.State == VTDBatchSubmitted && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     end = first.EndPosition;
     tailWrites = g_vtdModel.TailWrites;
     __BeginDeadline(&deadline);
@@ -696,7 +696,7 @@ __PinnedQueueError(void)
     VTDQueueBatchPrepareDomain(unit, &batch, 3);
     __BeginDeadline(&deadline);
     assert(VTDQueueBatchRun(unit, &batch, &deadline) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "queue error") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "queue error") != NULL);
     assert(VTDQueueCheck(unit) == OS_ECANCELLED);
     DMAIOMMUUnitUnlock(VTDUnitGetBackend(unit));
     assert(VTDUnitDestroy(&unit) == OS_ECANCELLED && g_unmaps == 0);
@@ -723,7 +723,7 @@ __PinnedBadStatusWord(void)
     words[(batch.EndPosition - 1U) % VTD_QUEUE_LENGTH] = 7;
     __BeginDeadline(&deadline);
     assert(VTDQueueBatchRun(unit, &batch, &deadline) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "holds 7") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "holds 7") != NULL);
     DMAIOMMUUnitUnlock(VTDUnitGetBackend(unit));
     assert(VTDUnitDestroy(&unit) == OS_ECANCELLED);
 }

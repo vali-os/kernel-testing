@@ -4,8 +4,8 @@
  */
 
 #include "net_test.h"
-#include "link/ethernet.h"
-#include "packet/packet-private.h"
+#include "wire/link/ethernet.h"
+#include "base/packet/packet-private.h"
 
 static NetPacketContext_t*
 NewContext(void)

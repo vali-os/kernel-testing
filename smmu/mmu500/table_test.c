@@ -587,7 +587,7 @@ static void __GlobalFaultDuringLeaves(void)
     assert(SMMU500MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
     assert(mapping->Base.Phase == DMAIOMMUTableMappingInstalling);
     assert(mapping->Base.Table.InstalledBytes == 4096);
-    assert(unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     DMAIOMMUUnitUnlock(unit->Base.Backend);
 }
 
@@ -611,7 +611,7 @@ static void __DestroyKeepsMappingOfFailedUnit(void)
     assert(SMMU500MappingRemove(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
     assert(mapping->Base.Phase == DMAIOMMUTableMappingRemoved);
     assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
-    unit->Base.CompletionUnreliable = true;
+    unit->Base.Completion = DMAIOMMUCompletionUnreliable;
     SMMU500MappingDestroy(space, mapping);
     assert(space->Table.MappingCount == 1);
     assert(mapping->Base.Phase == DMAIOMMUTableMappingRemoved);

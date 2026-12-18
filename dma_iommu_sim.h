@@ -18,7 +18,7 @@
 #ifndef __DMA_IOMMU_SIM_H__
 #define __DMA_IOMMU_SIM_H__
 
-#include "../kernel/memory/dma/backend.h"
+#include <dma/iommu/backend.h>
 
 // Host-only translation model. Never linked into the kernel.
 typedef struct DMAIOMMUSim DMAIOMMUSim_t;

@@ -24,7 +24,7 @@
  * times out. Every case runs once with a WaitReady call and once without.
  */
 
-#include "../../kernel/memory/dma/iommu/mapping.h"
+#include <dma/iommu/mapping.h>
 #include <assert.h>
 #include <log.h>
 #include <stdio.h>

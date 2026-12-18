@@ -68,7 +68,7 @@ oserr_t FutexWait(OSAsyncContext_t* asyncContext, _Atomic(int)* futex, int expec
 oserr_t FutexWake(_Atomic(int)* futex, int count, int flags);
 
 #ifndef DMA_IOMMU_START_SOURCE
-#define DMA_IOMMU_START_SOURCE "../kernel/memory/dma/iommu-start.c"
+#define DMA_IOMMU_START_SOURCE "../kernel/memory/dma/iommu/start.c"
 #endif
 #include DMA_IOMMU_START_SOURCE
 

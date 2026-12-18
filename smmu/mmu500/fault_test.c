@@ -132,7 +132,7 @@ static uint32_t __BankStatus(uint32_t bank)
 static void __AssertHealthy(SMMU500Unit_t* unit)
 {
     assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_EOK);
-    assert(!unit->Base.CompletionUnreliable);
+    assert(!DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(g_lastError[0] == '\0');
 }
 
@@ -299,7 +299,7 @@ static void __UnitFailure(void)
     }
     assert(SMMU500UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     assert(faults[0].HardwareID == 5 && faults[0].DeviceAddress == 0x3000);
-    assert(unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(strstr(g_firstError, expected) == g_firstError);
     if (entry->Global) {
         assert(g_smmu500Model.Registers[__GFSR] == remaining);
@@ -411,7 +411,7 @@ static void __AlreadyFailedUnit(void)
     assert(SMMU500UnitPoll(unit, faults, 4, &written) == OS_ECANCELLED && written == 1);
     __AssertFault(&faults[0], DMAIOMMUFaultNoMapping, DMA_IOMMU_FAULT_ADDRESS | DMA_IOMMU_FAULT_READ,
                   4, __FSR_TF | __FSR_AARCH64, 0x6000);
-    assert(!unit->Base.CompletionUnreliable && (__BankStatus(2) & __FSR_FAULTS) == 0);
+    assert(!DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && (__BankStatus(2) & __FSR_FAULTS) == 0);
     assert(SMMU500UnitDestroy(&unit) == OS_EOK && unit == NULL);
     SMMU500ModelEnd();
 }

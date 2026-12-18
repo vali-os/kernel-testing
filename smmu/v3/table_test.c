@@ -368,7 +368,7 @@ static void __GlobalErrorStopsInstall(void)
     assert(SMMUv3MappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
     assert(mapping->Base.Phase == DMAIOMMUTableMappingInstalling);
     assert(mapping->Base.Table.InstalledBytes == 0);
-    assert(unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     DMAIOMMUUnitUnlock(unit->Base.Backend);
 }
 

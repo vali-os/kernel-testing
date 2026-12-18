@@ -47,7 +47,7 @@ static void __TimeoutAndWrap(void)
     assert(DMAIOMMUDeadlineBegin(0, &deadline) == OS_EINVALPARAMS);
     assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMUv3CommandBatchRun(unit, &first, &deadline) == OS_ETIMEOUT);
-    assert(first.State == SMMUv3BatchSubmitted && !unit->Base.CompletionUnreliable);
+    assert(first.State == SMMUv3BatchSubmitted && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(unit->CommandsCompleted == first.EndPosition - 1);
     end = first.EndPosition;
     producers = g_smmuv3Model.ProducerWrites;

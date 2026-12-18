@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 LIST = ROOT / "kernel/memory/dma/iommu/boot-units.c"
-HEADER = ROOT / "kernel/memory/dma/iommu/boot-units.h"
+HEADER = ROOT / "kernel/include/dma/iommu/boot-units.h"
 
 
 def host_run(output, mutant=None, mutation=None):
@@ -59,7 +59,7 @@ def compile_targets(output):
         subprocess.run(flags + ["-c", str(LIST), "-o", str(output / "boot-units.obj")], check=True)
         # The header must compile by itself under the production target ABI.
         header = output / "header.c"
-        header.write_text('#include "' + str(HEADER) + '"\n')
+        header.write_text('#include <dma/iommu/boot-units.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
         print("IOMMU boot unit list:", arch, "production and standalone header compilation passed", flush=True)
 
@@ -115,8 +115,8 @@ def run_mutations(output):
          "    __StartWaitingUnits();\n    status = DMAIOMMUStartFinish();",
          "    __StartWaitingUnits();\n    status = OS_EOK;"),
         ("hide a failed finish on the thread",
-         "if (status != OS_EOK) {\n        ERROR(\"__StartUnits: recording",
-         "if (false) {\n        ERROR(\"__StartUnits: recording"),
+         "if (status != OS_EOK) {\n        ERROR(\"__RunWorker: recording",
+         "if (false) {\n        ERROR(\"__RunWorker: recording"),
         ("start units that are not waiting",
          "if (atomic_load(&record->State) != DMAIOMMUBootUnitWaiting) {",
          "if (atomic_load(&record->State) != DMAIOMMUBootUnitWaiting && false) {"),
@@ -137,14 +137,11 @@ def run_mutations(output):
         ("look for units past the unit count",
          "for (uint32_t i = 0; i < g_bootUnitCount; i++) {\n        if (atomic_load(&g_bootUnits[i].State) == state) {",
          "for (uint32_t i = 0; i < DMA_IOMMU_MAX_UNITS; i++) {\n        if (atomic_load(&g_bootUnits[i].State) == state) {"),
-        ("never start the worker",
-         "status = DMAIOMMUFaultWorkerStart();", "status = OS_EOK;"),
-        ("start the worker before finish",
+        ("never run the worker",
+         "    DMAIOMMUFaultWorkerRun();\n", ""),
+        ("run the worker before finish",
          "    __StartWaitingUnits();\n    status = DMAIOMMUStartFinish();",
-         "    __StartWaitingUnits();\n    (void)DMAIOMMUFaultWorkerStart();\n    status = DMAIOMMUStartFinish();"),
-        ("hide a failed worker start",
-         "if (status != OS_EOK) {\n        ERROR(\"__StartUnits: starting the IOMMU fault worker",
-         "if (false) {\n        ERROR(\"__StartUnits: starting the IOMMU fault worker"),
+         "    __StartWaitingUnits();\n    DMAIOMMUFaultWorkerRun();\n    status = DMAIOMMUStartFinish();"),
 
         # The queries.
         ("read a state past the unit count",

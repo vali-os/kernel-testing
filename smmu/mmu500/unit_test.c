@@ -188,7 +188,7 @@ static void __RejectedFaultWrite(void)
     assert(SMMU500UnitCreate(&description, &unit) == OS_EOK);
     g_smmu500Model.IgnoreFault = true;
     assert(SMMU500UnitStart(unit) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
     assert(g_unmaps == 0 && g_releases == 0);
 }
 
@@ -202,7 +202,7 @@ static void __LockedCache(void)
     assert(SMMU500UnitCreate(&description, &unit) == OS_EOK);
     g_smmu500Model.LockACR = true;
     assert(SMMU500UnitStart(unit) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
 }
 
 static void __TruncatedSID(void)
@@ -215,7 +215,7 @@ static void __TruncatedSID(void)
     assert(SMMU500UnitCreate(&description, &unit) == OS_EOK);
     g_smmu500Model.SIDMask = 0x3FFF;
     assert(SMMU500UnitStart(unit) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
 }
 
 // The wait budget begins after the pool is allocated. A pool allocation that

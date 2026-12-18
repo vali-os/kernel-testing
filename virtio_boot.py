@@ -240,12 +240,12 @@ SMMU_UNIT_LEFT_ALONE = re.compile(r'__ProbeUnit: SMMU at [0-9a-f]+ is left as fi
                                   r'probing failed \(\d+\)')
 
 # Prefixes of the log lines from the fault paths of the fault worker
-# (kernel/memory/dma/iommu-faults.c), from DMAManagerReportFault
+# (kernel/memory/dma/iommu/faults.c), from DMAManagerReportFault
 # (kernel/memory/dma/domain.c), from the poll of the boot unit list
 # (kernel/memory/dma/iommu/boot-units.c) and from the SMMU poll code. A
 # healthy boot has none of them.
 SMMU_FAULT_PATHS = ('__CountNoRoute:', '__DropRecord:', '__ReportRecord:', '__HandleUnitFailure:',
-                    '__PollUnit:', '__FaultWorker:', 'DMAIOMMUFaultWorkerStart:', 'DMAManagerReportFault:',
+                    '__PollUnit:', 'DMAIOMMUFaultWorkerRun:', 'DMAManagerReportFault:',
                     'DMAIOMMUBootUnitsPoll:', 'SMMUv3UnitPoll:', 'SMMUv3FaultDrain:', 'SMMUv3FaultCheck:')
 
 # The lines the kernel logs for each created DMA domain (__LogCreatedDomain

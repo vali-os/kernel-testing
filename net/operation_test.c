@@ -5,7 +5,7 @@
  */
 
 #include "net_test.h"
-#include "operations/operations-private.h"
+#include "api/operations/operations-private.h"
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>

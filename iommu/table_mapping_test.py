@@ -16,9 +16,7 @@ MAPPING = IOMMU / "mapping.c"
 def prepare(output):
     # Mutations run on a source copy. The copy keeps the repository layout, so
     # the relative includes of the sources resolve as they do in a normal build.
-    paths = [IOMMU / name for name in ("mapping.c", "mapping.h", "deadline.h", "page-table.h", "memory.h")]
-    paths += [Path("kernel/memory/dma") / name for name in ("backend.h", "iova.h")]
-    paths += [Path("testing/iommu/table_mapping_test.c")]
+    paths = [IOMMU / "mapping.c", Path("testing/iommu/table_mapping_test.c")]
     for source in paths:
         target = output / source
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -72,7 +70,7 @@ def compile_target(output):
         subprocess.run(flags + ["-c", str(ROOT / MAPPING), "-o", str(output / "mapping.obj")], check=True)
         # The header must compile by itself under the production target ABI.
         header = output / "header.c"
-        header.write_text('#include "' + str(ROOT / IOMMU / "mapping.h") + '"\n')
+        header.write_text('#include <dma/iommu/mapping.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
         print("IOMMU mapping steps:", arch, "production and standalone header compilation passed", flush=True)
 

@@ -3,9 +3,9 @@
  */
 
 #include "net_test.h"
-#include "tables/address.h"
-#include "tables/route.h"
-#include "packet/packet.h"
+#include "routing/tables/address.h"
+#include "routing/tables/route.h"
+#include "base/packet/packet.h"
 
 static NetInterfaceConfig_t
 Config(

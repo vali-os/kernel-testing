@@ -50,7 +50,7 @@ static void __PreparationRollback(void)
     }
     heapCount = g_heapCount;
     assert(SMMUv3HardwareIDsPrepare(spaces[1], otherIDs, 3, &connections[1]) == OS_EOOM);
-    assert(connections[1] == NULL && !spaces[1]->HasConnection);
+    assert(connections[1] == NULL && spaces[1]->Connection == NULL);
     assert(g_heapCount == heapCount && MemoryStackFreeBlockCount(&unit->Base.Memory.FreePages) == 1);
     assert(SMMUv3ModelRecord(unit, 0)->Block.PhysicalAddress == sharedTable);
     assert(SMMUv3ModelRecord(unit, 0)->ReservedIDs == 1);
@@ -300,7 +300,7 @@ static void __LeafAllocationFailure(void)
     // The first leaf fails. Nothing is allocated.
     g_failHeapAfter = 0;
     assert(SMMUv3HardwareIDsPrepare(space, sids, 2, &connection) == OS_EOOM);
-    assert(connection == NULL && !space->HasConnection && g_heapCount == heapCount);
+    assert(connection == NULL && space->Connection == NULL && g_heapCount == heapCount);
     assert(strstr(g_lastError, "__ReserveStreamTables: allocating the record of slot 128 at 100000 failed") == g_lastError);
     assert(SMMUv3ModelRecord(unit, 128) == NULL && SMMUv3ModelRecord(unit, 896) == NULL);
     assert(MemoryStackFreeBlockCount(&unit->Base.Memory.FreePages) == freePages);
@@ -309,7 +309,7 @@ static void __LeafAllocationFailure(void)
     // The second leaf fails. The first leaf stays, with zeroed records.
     g_failHeapAfter = 1;
     assert(SMMUv3HardwareIDsPrepare(space, sids, 2, &connection) == OS_EOOM);
-    assert(connection == NULL && !space->HasConnection && g_heapCount == heapCount + 1);
+    assert(connection == NULL && space->Connection == NULL && g_heapCount == heapCount + 1);
     assert(strstr(g_lastError, "__ReserveStreamTables: allocating the record of slot 896 at 100000 failed") == g_lastError);
     assert(SMMUv3ModelRecord(unit, 128) != NULL && SMMUv3ModelSlotUnused(unit, 128));
     assert(SMMUv3ModelRecord(unit, 896) == NULL);
@@ -319,7 +319,7 @@ static void __LeafAllocationFailure(void)
     // Both leaves exist and the connection allocation fails.
     g_failHeapAfter = 1;
     assert(SMMUv3HardwareIDsPrepare(space, sids, 2, &connection) == OS_EOOM);
-    assert(connection == NULL && !space->HasConnection && g_heapCount == heapCount + 2);
+    assert(connection == NULL && space->Connection == NULL && g_heapCount == heapCount + 2);
     assert(SMMUv3ModelSlotUnused(unit, 128) && SMMUv3ModelSlotUnused(unit, 896));
     assert(MemoryStackFreeBlockCount(&unit->Base.Memory.FreePages) == freePages);
 
@@ -369,7 +369,7 @@ static void __MissingRecordInConnect(void)
     producers = g_smmuv3Model.ProducerWrites;
     assert(SMMUv3HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EUNKNOWN);
     assert(strstr(g_firstError, "__GetReservedStreamTable: reserved slot 1 at 100000 has no record") == g_firstError);
-    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED && unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED && DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     assert(g_smmuv3Model.ProducerWrites == producers);
     assert(((uint64_t*)unit->StreamRoot.VirtualAddress)[1] == 0);
 }
@@ -391,7 +391,7 @@ static void __MissingRecordInDisconnect(void)
     __DropLeaf(unit, 1);
     assert(SMMUv3HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EUNKNOWN);
     assert(strstr(g_firstError, "__GetReservedStreamTable: reserved slot 1 at 100000 has no record") == g_firstError);
-    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED && unit->Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED && DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
 }
 
 // Destroy of a prepared connection whose record is missing fails the unit,
@@ -413,8 +413,8 @@ static void __MissingRecordInDestroy(void)
     heapCount = g_heapCount;
     SMMUv3HardwareIDsDestroy(space, connection);
     assert(strstr(g_firstError, "__GetReservedStreamTable: reserved slot 1 at 100000 has no record") == g_firstError);
-    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED && unit->Base.CompletionUnreliable);
-    assert(!space->HasConnection && g_heapCount == heapCount - 1);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED && DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
+    assert(space->Connection == NULL && g_heapCount == heapCount - 1);
 }
 
 void SMMUv3StreamTests(void)

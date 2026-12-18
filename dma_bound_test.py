@@ -86,7 +86,7 @@ static inline void SpinlockReleaseIrq(Spinlock_t* l) { assert(atomic_exchange(&l
                "kernel/memory/shm/device/attachment.c", "kernel/memory/shm/access.c",
                "kernel/memory/shm/view.c", "kernel/memory/space/mapping.c",
                "kernel/memory/dma/address.c", "testing/shm_access_futex.c",
-               "kernel/memory/dma/unit.c", "kernel/memory/dma/translated.c",
+               "kernel/memory/dma/iommu/unit.c", "kernel/memory/dma/translated.c",
                "kernel/memory/dma/iova.c",
                "kernel/components/memory.c", "kernel/utils/memory_stack.c",
                "librt/libds/hashtable.c", "librt/libds/queue.c", "librt/libds/list.c",

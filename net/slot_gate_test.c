@@ -5,8 +5,8 @@
  */
 
 #include "net_test.h"
-#include "util/gate.h"
-#include "util/slot.h"
+#include "base/util/gate.h"
+#include "base/util/slot.h"
 #include <pthread.h>
 #include <stdbool.h>
 

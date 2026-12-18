@@ -522,7 +522,7 @@ __PinnedDestroyConnected(void)
     space = VTDModelSpace(unit);
     connection = VTDModelConnect(space, &requester, 1);
     VTDHardwareIDsDestroy(space, connection);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "is active") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "is active") != NULL);
     assert(space->Connection == connection && !__BusFree(unit, 0));
     __Unlock(unit);
 }
@@ -547,7 +547,7 @@ __PinnedDestroyThroughOtherSpace(void)
     assert(VTDHardwareIDsPrepare(space, &requester, 1, (void**)&connection) == OS_EOK);
     assert(VTDHardwareIDsPrepare(other, &otherRequester, 1, (void**)&otherConnection) == OS_EOK);
     VTDHardwareIDsDestroy(other, connection);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "belongs to another space") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "belongs to another space") != NULL);
     assert(space->Connection == connection && other->Connection == otherConnection);
     __Unlock(unit);
 }
@@ -569,7 +569,7 @@ __PinnedTableMissingAtConnect(void)
     assert(VTDHardwareIDsPrepare(space, &requester, 1, (void**)&connection) == OS_EOK);
     unit->ContextTables[0].State = VTDContextTableMissing;
     assert(VTDHardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EUNKNOWN);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "no context table to link") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "no context table to link") != NULL);
     assert(connection->Phase == VTDConnectionPrepared && __RootEntry(0)[0] == 0);
     __Unlock(unit);
 }
@@ -588,7 +588,7 @@ __PinnedSpaceWithConnection(void)
     space = VTDModelSpace(unit);
     assert(VTDHardwareIDsPrepare(space, &requester, 1, (void**)&connection) == OS_EOK);
     VTDSpaceDestroy(unit, space);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "still in use") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "still in use") != NULL);
     __Unlock(unit);
 }
 

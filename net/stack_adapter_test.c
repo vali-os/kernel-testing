@@ -30,7 +30,7 @@
 #include "registry.c"
 #include "registry-lock.c"
 #include "registry-calls.c"
-#include "bridge/bridge-private.h"
+#include "wire/bridge/bridge-private.h"
 
 // The runtime frees the stack through this function, so a test can make one
 // attempt fail the way a stack that still holds records would.

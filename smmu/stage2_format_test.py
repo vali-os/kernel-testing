@@ -19,8 +19,6 @@ def prepare(output):
     # Mutations run on a source copy. The copy keeps the repository layout, so
     # the relative includes of the sources resolve as they do in a normal build.
     paths = [SMMU / name for name in ("stage2.h", "stage2-format.c", "stage2-format.h")]
-    paths += [IOMMU / name for name in ("page-table.h", "memory.h")]
-    paths += [Path("kernel/memory/dma") / name for name in ("backend.h", "iova.h")]
     paths += [Path("testing/smmu/stage2_format_test.c")]
     for source in paths:
         target = output / source

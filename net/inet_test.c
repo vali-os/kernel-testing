@@ -15,8 +15,8 @@
 #include "bridge_hooks.h"
 #include "core_access.h"
 #include "libds_host.h"
-#include "inet/inet-private.h"
-#include "packet/storage.h"
+#include "api/inet/inet-private.h"
+#include "base/packet/storage.h"
 #include "runtime/protocols.h"
 #include <pthread.h>
 #include <sched.h>

@@ -4,7 +4,7 @@
  */
 
 #include "net_test.h"
-#include "util/ring.h"
+#include "base/util/ring.h"
 #include <pthread.h>
 
 static void

@@ -39,10 +39,10 @@
 #include "../vtd/model.h"
 #include "../../kernel/memory/dma/private.h"
 #include "mixed_support.inc"
-#include "../../kernel/memory/dma/iommu-faults.h"
-#include "../../kernel/memory/dma/iommu-start.h"
-#include "../../kernel/memory/dma/iommu/boot-units.h"
 #include <dma/iommu.h>
+#include <dma/iommu/boot-units.h>
+#include "../../kernel/memory/dma/iommu/faults.h"
+#include "../../kernel/memory/dma/iommu/start.h"
 #include <setjmp.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -644,9 +644,9 @@ __MixedCompletionUnreliable(
     _In_ unsigned int backend)
 {
     switch (backend) {
-        case __MixedV3: return g_mixedV3->Base.CompletionUnreliable;
-        case __Mixed500: return g_mixed500->Base.CompletionUnreliable;
-        default: return g_mixedVTD->Base.CompletionUnreliable;
+        case __MixedV3: return DMAIOMMUUnitBaseIsUnreliable(&g_mixedV3->Base);
+        case __Mixed500: return DMAIOMMUUnitBaseIsUnreliable(&g_mixed500->Base);
+        default: return DMAIOMMUUnitBaseIsUnreliable(&g_mixedVTD->Base);
     }
 }
 
@@ -1336,8 +1336,7 @@ static unsigned int
 __CountWorkerErrors(void)
 {
     return __CountErrors("__PollUnit:") + __CountErrors("__HandleUnitFailure:") +
-        __CountErrors("__ReportRecord:") + __CountErrors("__FaultWorker:") +
-        __CountErrors("DMAIOMMUFaultWorkerStart:");
+        __CountErrors("__ReportRecord:") + __CountErrors("DMAIOMMUFaultWorkerRun:");
 }
 
 // Checks that warning number line of the worker starts with prefix and
@@ -1780,15 +1779,14 @@ __TestWorkerUnexpectedStatus(
     assert(DMAIOMMUUnitCheck(g_mixedUnits[__Mixed500]) == OS_EOK);
 }
 
-// ThreadCreate, SchedulerSleep and the wall clock for the worker thread. The
-// fake thread is not run at once. The case runs the captured entry, and the
-// fourth sleep jumps back out of its endless loop. The iommu-start thread of
-// the boot unit list is captured apart, see __AddWorkerUnits.
-static unsigned int  g_threadCalls;
-static oserr_t       g_threadResult;
-static void          (*g_threadEntry)(void*);
-static void          (*g_startThreadEntry)(void*);
+// ThreadCreate, SchedulerSleep and the monotonic clock for the worker thread.
+// The fake thread is not run at once. __AddWorkerUnits runs the captured
+// iommu-worker thread until its first sleep so every unit is started, and
+// __TestWorkerThread drives DMAIOMMUFaultWorkerRun across three sleeps before
+// the fourth sleep jumps back out of its endless loop.
+static void          (*g_workerThreadEntry)(void*);
 static unsigned int  g_sleepCalls;
+static unsigned int  g_sleepLimit;
 static const oserr_t g_sleepResults[3] = { OS_EINTERRUPTED, OS_EOK, OS_EINVALPARAMS };
 static jmp_buf       g_sleepExit;
 
@@ -1806,19 +1804,10 @@ ThreadCreate(
     assert(entry != NULL && arguments == NULL && handle != NULL);
     assert(flags == THREADING_KERNELMODE && memorySpaceHandle == UUID_INVALID);
     assert(kernelMaxStackSize == 0 && userMaxStackSize == 0);
-    if (strcmp(name, "iommu-start") == 0) {
-        assert(g_startThreadEntry == NULL);
-        g_startThreadEntry = entry;
-        *handle = 41;
-        return OS_EOK;
-    }
-    assert(strcmp(name, "iommu-faults") == 0);
-    g_threadCalls++;
-    if (g_threadResult != OS_EOK) {
-        return g_threadResult;
-    }
-    g_threadEntry = entry;
-    *handle = 42;
+    assert(strcmp(name, "iommu-worker") == 0);
+    assert(g_workerThreadEntry == NULL);
+    g_workerThreadEntry = entry;
+    *handle = 41;
     return OS_EOK;
 }
 
@@ -1834,16 +1823,15 @@ oserr_t
 SchedulerSleep(
     _In_ OSTimestamp_t* deadline)
 {
-    // The deadline is the poll period after the wall-clock time.
+    // The deadline is the poll period after the monotonic time.
     assert(deadline->Seconds == 11 && deadline->Nanoseconds == 50000000);
-    if (g_sleepCalls == sizeof(g_sleepResults) / sizeof(g_sleepResults[0])) {
+    if (g_sleepCalls == g_sleepLimit) {
         longjmp(g_sleepExit, 1);
     }
     return g_sleepResults[g_sleepCalls++];
 }
 
-// The worker thread is created once, as iommu-faults. A failed create can be
-// tried again. The thread runs a round after every sleep, also when it was
+// The fault worker loop runs a round after every sleep, also when it was
 // woken early, and logs a failed sleep.
 static void
 __TestWorkerThread(
@@ -1855,22 +1843,17 @@ __TestWorkerThread(
     (void)driver;
     (void)unused;
     __ResetWorkerTest();
-    g_threadResult = OS_EOOM;
-    assert(DMAIOMMUFaultWorkerStart() == OS_EOOM && g_threadCalls == 1);
-    assert(__CountErrors("DMAIOMMUFaultWorkerStart: creating the iommu-faults thread failed") == 1);
-    g_threadResult = OS_EOK;
-    assert(DMAIOMMUFaultWorkerStart() == OS_EOK && g_threadCalls == 2 && g_threadEntry != NULL);
-    assert(DMAIOMMUFaultWorkerStart() == OS_EBUSY && g_threadCalls == 2);
-    assert(__CountErrors("DMAIOMMUFaultWorkerStart: the IOMMU fault worker is already running") == 1);
+    g_sleepCalls = 0;
+    g_sleepLimit = sizeof(g_sleepResults) / sizeof(g_sleepResults[0]);
 
     if (setjmp(g_sleepExit) == 0) {
-        g_threadEntry(NULL);
-        assert(!"the worker thread returned");
+        DMAIOMMUFaultWorkerRun();
+        assert(!"the worker loop returned");
     }
     assert(g_sleepCalls == 3);
     __CheckWorkerPolls(__MixedV3, 3, 3);
-    assert(__CountErrors("__FaultWorker: sleeping between two rounds failed") == 1);
-    assert(__CountWorkerErrors() == 3);
+    assert(__CountErrors("DMAIOMMUFaultWorkerRun: sleeping between two rounds failed") == 1);
+    assert(__CountWorkerErrors() == 1);
 }
 
 // The shared start state of the boot unit list. Unit start is never waited
@@ -1887,10 +1870,9 @@ DMAIOMMUStartFinish(void)
     return OS_EOK;
 }
 
-// Adds the fixture units to the boot unit list and starts them, once for
-// the whole process. The start thread ends by starting the fault worker. Its
-// thread is refused here, so every worker case begins with no worker, as
-// __TestWorkerThread needs.
+// Adds the fixture units to the boot unit list and starts them once for the
+// whole process. The iommu-worker thread starts the units and then enters
+// DMAIOMMUFaultWorkerRun, where the first SchedulerSleep jumps back out.
 static void
 __AddWorkerUnits(void)
 {
@@ -1901,14 +1883,13 @@ __AddWorkerUnits(void)
         assert(index == backend);
     }
     DMAIOMMUBootUnitsStart();
-    assert(g_startThreadEntry != NULL);
-    g_threadResult = OS_EOOM;
-    g_startThreadEntry(NULL);
-    assert(g_threadCalls == 1);
-    assert(__CountErrors("__StartUnits: starting the IOMMU fault worker failed") == 1);
-    g_threadCalls = 0;
-    g_threadResult = OS_EOK;
-    g_threadEntry = NULL;
+    assert(g_workerThreadEntry != NULL);
+    g_sleepCalls = 0;
+    g_sleepLimit = 0;
+    if (setjmp(g_sleepExit) == 0) {
+        g_workerThreadEntry(NULL);
+        assert(!"the worker thread exited with started units");
+    }
 }
 
 typedef void (*__WorkerCase_t)(MSContextSecurity_t*, MSContextSecurity_t*, unsigned int);

@@ -26,7 +26,7 @@
 #ifndef __NET_TEST_INET_LAYER_FAKE_H__
 #define __NET_TEST_INET_LAYER_FAKE_H__
 
-#include "../../services/netd/stack/inet/inet.h"
+#include "../../services/netd/stack/api/inet/inet.h"
 
 #define FAKE_INET_SOCKETS 8
 

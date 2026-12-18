@@ -22,7 +22,7 @@
 #include "bridge_hooks.h"
 #include "core/core.h"
 #include "core_access.h"
-#include "operations/operation.h"
+#include "api/operations/operation.h"
 
 #define DEVICE          1
 #define PORT            0

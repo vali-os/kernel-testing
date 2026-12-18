@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 IOMMU = Path("kernel/memory/dma/iommu")
+HEADERS = Path("kernel/include/dma/iommu")
 TABLE = IOMMU / "page-table.c"
 SMMU = Path("kernel/arch/aarch64/smmu")
 FORMAT = SMMU / "stage2-format.c"
@@ -18,9 +19,9 @@ FORMAT = SMMU / "stage2-format.c"
 def prepare(output):
     # Mutations run on a source copy. The copy keeps the repository layout, so
     # the relative includes of the sources resolve as they do in a normal build.
-    paths = [IOMMU / name for name in ("page-table.c", "page-table.h", "memory.c", "memory.h")]
+    paths = [IOMMU / name for name in ("page-table.c", "memory.c")]
+    paths += [HEADERS / "page-table.h"]
     paths += [SMMU / name for name in ("stage2.h", "stage2-format.c", "stage2-format.h")]
-    paths += [Path("kernel/memory/dma") / name for name in ("backend.h", "iova.h")]
     paths += [Path("testing/iommu/page_table_test.c")]
     for source in paths:
         target = output / source
@@ -41,7 +42,8 @@ def host_run(output, mutation=None):
              "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-DTEST_ARM64",
              "-U__amd64__", "-D__aarch64__", '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"',
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
+             "-I" + str(output / "kernel/include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
@@ -78,7 +80,7 @@ def compile_target(output):
         subprocess.run(flags + ["-c", str(ROOT / TABLE), "-o", str(output / "page-table.obj")], check=True)
         # The header must compile by itself under the production target ABI.
         header = output / "header.c"
-        header.write_text('#include "' + str(ROOT / IOMMU / "page-table.h") + '"\n')
+        header.write_text('#include <dma/iommu/page-table.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
         print("IOMMU page tables:", arch, "production and standalone header compilation passed", flush=True)
 
@@ -199,9 +201,9 @@ def run_mutations(output):
         ("Levels validation", TABLE,
          "if (format->Levels < DMA_IOMMU_PAGE_TABLE_MIN_LEVELS || format->Levels > DMA_IOMMU_PAGE_TABLE_MAX_LEVELS) {",
          "if (false) {"),
-        ("fewest levels", IOMMU / "page-table.h",
+        ("fewest levels", HEADERS / "page-table.h",
          "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 3U", "#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 2U"),
-        ("most levels", IOMMU / "page-table.h",
+        ("most levels", HEADERS / "page-table.h",
          "#define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 6U", "#define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 5U"),
         ("address limit fits the levels", TABLE,
          "if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {", "if (false) {"),
@@ -281,7 +283,7 @@ def run_mutations(output):
          " +\n                  format->RootPageShift;", ";"),
         ("root page shift validation", TABLE,
          "if (format->RootPageShift > DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT) {", "if (false) {"),
-        ("most root pages", IOMMU / "page-table.h",
+        ("most root pages", HEADERS / "page-table.h",
          "#define DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT 4U", "#define DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT 5U"),
     )
     for mutation in mutations:

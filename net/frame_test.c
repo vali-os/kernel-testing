@@ -7,7 +7,7 @@
  */
 
 #include "net_test.h"
-#include "packet/frame.h"
+#include "base/packet/frame.h"
 #include <ddk/byteorder.h>
 
 // The byte an unused buffer is filled with, standing in for an old frame.

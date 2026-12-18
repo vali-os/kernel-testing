@@ -239,7 +239,7 @@ static void __DisconnectWriteRejected(void)
     assert(SMMU500HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
     g_smmu500Model.IgnoreFault = true;
     assert(SMMU500HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && space->HasConnection && unit->Contexts[0].Space == space);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && space->Connection != NULL && unit->Contexts[0].Space == space);
     assert(unit->Slots[0].Reserved && g_unmaps == 0 && g_releases == 0);
     DMAIOMMUUnitUnlock(unit->Base.Backend);
 }

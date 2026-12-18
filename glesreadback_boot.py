@@ -125,9 +125,11 @@ def find_program(args, out):
     runtime_dirs = list(args.runtime_dir)
     description_file = program_file.parent / 'glesreadback.json'
     if not runtime_dirs and description_file.exists():
-        sdk = json.loads(description_file.read_text()).get('sdk')
-        if sdk:
-            runtime_dirs = [Path(sdk) / 'bin']
+        info = json.loads(description_file.read_text())
+        if info.get('runtime_dirs'):
+            runtime_dirs = [Path(path) for path in info['runtime_dirs']]
+        elif info.get('sdk'):
+            runtime_dirs = [Path(info['sdk']) / 'bin']
     return program_file, runtime_dirs
 
 

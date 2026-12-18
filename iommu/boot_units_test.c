@@ -48,7 +48,7 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
     // Every line must start with the name of the function that logs it.
     assert(strncmp(line, "DMAIOMMUBootUnits", 17) == 0 ||
            strncmp(line, "__StartWaitingUnits:", 20) == 0 ||
-           strncmp(line, "__StartUnits:", 13) == 0);
+           strncmp(line, "__RunWorker:", 12) == 0);
     (*counter)++;
 }
 
@@ -57,8 +57,8 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
 #define DEBUG(...)   __Log(&g_debugLines, g_lastDebug, __VA_ARGS__)
 #define TRACE(...)   ((void)0)
 
+#include <dma/iommu/backend.h>
 #include "boot_units_fakes.inc"
-#include "../../kernel/memory/dma/backend.h"
 
 #ifndef DMA_IOMMU_BOOT_UNITS_SOURCE
 #define DMA_IOMMU_BOOT_UNITS_SOURCE "../../kernel/memory/dma/iommu/boot-units.c"
@@ -257,7 +257,7 @@ TestStartRunsInThread(void)
 
     // One line for each started unit, and one for the fault worker last.
     assert(g_debugLines == 3);
-    assert(strcmp(g_lastDebug, "__StartUnits: the IOMMU fault worker polls the started units") == 0);
+    assert(strcmp(g_lastDebug, "__RunWorker: the IOMMU fault worker polls the started units") == 0);
 }
 
 // The started line names the unit by its index.
@@ -267,9 +267,9 @@ TestStartedLineNamesTheIndex(void)
     __Reset();
     __AddUnits(2);
     g_fakeUnits[0].StartResult = OS_ETIMEOUT;
-    g_workerResult = OS_EOOM;
-    DMAIOMMUBootUnitsStart();
-    __RunStartThread();
+    g_threadRunning = true;
+    __StartWaitingUnits();
+    g_threadRunning = false;
     assert(g_debugLines == 1 && strcmp(g_lastDebug, "__StartWaitingUnits: IOMMU unit 1 started") == 0);
 }
 
@@ -346,7 +346,7 @@ TestStartWhenThreadFails(void)
     g_threadResult = OS_EOOM;
     DMAIOMMUBootUnitsStart();
     assert(g_beginCalls == 1 && g_threadCalls == 1 && g_finishCalls == 1);
-    assert(g_errors == 1 && strstr(g_lastError, "iommu-start thread failed") != NULL);
+    assert(g_errors == 1 && strstr(g_lastError, "iommu-worker thread failed") != NULL);
     assert(g_startCount == 0 && g_workerCalls == 0);
     assert(__State(0) == DMAIOMMUBootUnitWaiting && __State(1) == DMAIOMMUBootUnitWaiting);
 
@@ -371,23 +371,8 @@ TestThreadWhenFinishFails(void)
     DMAIOMMUBootUnitsStart();
     __RunStartThread();
     assert(g_startCount == 2 && g_finishCalls == 1 && g_workerCalls == 1);
-    assert(g_errors == 1 && strstr(g_lastError, "__StartUnits: recording that unit start finished failed") != NULL);
+    assert(g_errors == 1 && strstr(g_lastError, "__RunWorker: recording that unit start finished failed") != NULL);
     assert(__State(0) == DMAIOMMUBootUnitStarted);
-}
-
-// A fault worker that cannot be started is logged after the units started.
-// The units stay started.
-static void
-TestThreadWhenWorkerFails(void)
-{
-    __Reset();
-    __AddUnits(2);
-    g_workerResult = OS_EOOM;
-    DMAIOMMUBootUnitsStart();
-    __RunStartThread();
-    assert(g_workerCalls == 1 && g_finishCalls == 1);
-    assert(g_errors == 1 && strstr(g_lastError, "__StartUnits: starting the IOMMU fault worker failed") != NULL);
-    assert(__State(0) == DMAIOMMUBootUnitStarted && __State(1) == DMAIOMMUBootUnitStarted);
 }
 
 // A record past the unit count is never read, even one that looks waiting or
@@ -602,7 +587,6 @@ main(void)
     TestStartWhenBeginFails();
     TestStartWhenThreadFails();
     TestThreadWhenFinishFails();
-    TestThreadWhenWorkerFails();
     TestRecordsPastTheCount();
     TestQueries();
     TestPollOnlyStartedUnits();

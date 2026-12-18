@@ -420,7 +420,7 @@ __PinnedQueueErrorStopsInstall(void)
     g_vtdModel.Registers[VTD_FAULT_STATUS / 4] |= VTD_FAULT_STATUS_QUEUE_ERROR;
     assert(VTDMappingInstall(space, mapping, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
     assert(mapping->Base.Phase == DMAIOMMUTableMappingInstalling && mapping->Base.Table.InstalledBytes == 0);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "queue error") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "queue error") != NULL);
     __Unlock(unit);
 }
 
@@ -440,7 +440,7 @@ __PinnedSpaceWithMapping(void)
     space = VTDModelSpace(unit);
     assert(VTDMappingPrepare(space, &config, (void**)&mapping) == OS_EOK);
     VTDSpaceDestroy(unit, space);
-    assert(unit->Base.CompletionUnreliable && strstr(g_firstError, "still in use") != NULL);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && strstr(g_firstError, "still in use") != NULL);
     assert(unit->DomainIDs[0] == 3ULL);
     __Unlock(unit);
 }

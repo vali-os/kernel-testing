@@ -6,7 +6,7 @@
  */
 
 #include "net_test.h"
-#include "output/neighbor.h"
+#include "routing/output/neighbor.h"
 
 #define SECOND 1000000000ULL
 #define MODULE 7

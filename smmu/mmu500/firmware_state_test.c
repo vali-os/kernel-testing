@@ -15,14 +15,14 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The read-only check of an MMU-500 that Vali does not start
- * (kernel/arch/aarch64/smmu/mmu500/firmware-state.c, D20 of
+ * (kernel/arch/aarch64/smmu/mmu500/fwstate.c, D20 of
  * docs/acpi-device-bus-design.md), against the register model. The base case
  * is the unit at 0x15000000 of the Asus Zenbook A16, as its boot loader
  * diagnostics read it on 2026-12-13. Each case changes what firmware left in
  * one place, and every case checks that nothing was written.
  */
 #include "model.h"
-#include "../../../kernel/arch/aarch64/smmu/mmu500/firmware-state.h"
+#include "../../../kernel/arch/aarch64/smmu/mmu500/fwstate.h"
 #include <stdio.h>
 #include <string.h>
 

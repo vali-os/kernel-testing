@@ -68,7 +68,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         sources = [str(ROOT / path) for path in (
             "testing/dma_attachment_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c",
-            "kernel/memory/dma/address.c", "kernel/memory/dma/unit.c",
+            "kernel/memory/dma/address.c", "kernel/memory/dma/iommu/unit.c",
             "kernel/memory/dma/translated.c", "kernel/memory/dma/iova.c",
             "librt/libds/hashtable.c",
             "librt/libds/queue.c", "librt/libds/list.c", "librt/libds/rbtree.c")]
@@ -212,7 +212,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                            "kernel/memory/shm/device/region_use.c", "kernel/api/dma_region.c",
                            "librt/libddk/dma/region.c", "testing/dma_region_abi.c",
                            "kernel/memory/shm/region.c", "kernel/memory/shm/region_usage.c",
-                           "kernel/sync/spinlock.c", "kernel/memory/dma/unit.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c", "kernel/memory/dma/address.c",
+                           "kernel/sync/spinlock.c", "kernel/memory/dma/iommu/unit.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c", "kernel/memory/dma/address.c",
                            "kernel/memory/shm/device/attachment.c", "kernel/memory/shm/device/layout.c",
                            "kernel/memory/shm/device/device.c", "kernel/memory/shm/device/context.c",
                            "kernel/memory/dma/binding.c", "kernel/memory/dma/manager.c", "kernel/memory/dma/groups.c",

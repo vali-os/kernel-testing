@@ -6,10 +6,10 @@
 
 #include "net_test.h"
 #include "bridge_hooks.h"
-#include "packet/packet-private.h"
+#include "base/packet/packet-private.h"
 #include "core/core.h"
 #include "core_access.h"
-#include "operations/operation.h"
+#include "api/operations/operation.h"
 
 #define DEVICE 1
 #define PORT   0

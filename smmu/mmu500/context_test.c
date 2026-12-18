@@ -133,7 +133,7 @@ static void __BankFaultOnCleanup(void)
     assert(SMMU500ContextEnable(space, &deadline) == OS_EOK);
     g_smmu500Model.Registers[(SMMU500ModelBank(0) + 0x58) / 4] = 0x40000402; // Stalled translation fault.
     assert(SMMU500ContextDisable(space, &deadline) == OS_ECANCELLED);
-    assert(unit->Base.CompletionUnreliable && unit->Contexts[0].Space == space);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && unit->Contexts[0].Space == space);
     assert(g_unmaps == 0 && g_releases == 0);
     DMAIOMMUUnitUnlock(unit->Base.Backend);
 }
@@ -153,7 +153,7 @@ static void __CompletionFault(void)
     g_smmu500Model.CompletionFault = 1U << 5;
     assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMU500SyncRun(unit, &sync, &deadline) == OS_ECANCELLED);
-    assert(unit->SyncsCompleted == 1 && unit->Base.CompletionUnreliable);
+    assert(unit->SyncsCompleted == 1 && DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
 }
@@ -173,7 +173,7 @@ static void __CompletionBankFault(void)
     g_smmu500Model.CompletionBankFault = 0x410;
     assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMU500SyncRun(unit, &sync, &deadline) == OS_ECANCELLED);
-    assert(unit->SyncsCompleted == 1 && unit->Base.CompletionUnreliable);
+    assert(unit->SyncsCompleted == 1 && DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
     DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
 }
@@ -192,7 +192,7 @@ static void __CounterOverflow(void)
     writes = g_smmu500Model.Writes;
     assert(DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline) == OS_EOK);
     assert(SMMU500SyncRun(unit, &sync, &deadline) == OS_ECANCELLED);
-    assert(sync.Ticket == 0 && unit->Base.CompletionUnreliable && g_smmu500Model.Writes == writes);
+    assert(sync.Ticket == 0 && DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && g_smmu500Model.Writes == writes);
     DMAIOMMUUnitUnlock(unit->Base.Backend);
     assert(SMMU500UnitDestroy(&unit) == OS_ECANCELLED);
 }

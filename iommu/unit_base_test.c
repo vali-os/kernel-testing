@@ -22,7 +22,7 @@
  * runs under the lock.
  */
 
-#include "../../kernel/memory/dma/iommu/unit-base.h"
+#include <dma/iommu/unit-base.h>
 #include <assert.h>
 #include <log.h>
 #include <machine.h>
@@ -228,10 +228,17 @@ __Start(void* unit)
 }
 
 static oserr_t
-__Poll(void* unit)
+__Poll(
+    _In_  void*            unit,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
 {
     assert(unit == &g_unit && g_lockedMutex != NULL);
+    assert(faults != NULL && capacity > 0 && countOut != NULL);
     g_pollCalls++;
+    *countOut = 1;
+    faults[0].Kind = DMAIOMMUFaultNoMapping;
     return g_pollStatus;
 }
 
@@ -292,7 +299,7 @@ __Begin(void)
     assert(g_unit.Base.RegisterBase == __REGISTER_BASE && g_unit.Base.RegisterLength == __REGISTER_LENGTH);
     assert(g_unit.Base.Registers == __MAPPED_REGISTERS);
     assert(__State() == DMAIOMMUUnitBaseProbed && !DMAIOMMUUnitBaseIsReady(&g_unit.Base));
-    assert(g_unit.Base.Spaces.count == 0 && !g_unit.Base.CompletionUnreliable);
+    assert(g_unit.Base.Spaces.count == 0 && !DMAIOMMUUnitBaseIsUnreliable(&g_unit.Base));
 
     assert(DMAIOMMUMemoryInitialize(&g_unit.Base.Memory, __ARENA, 0xFFFFFFFFFFFFULL) == OS_EOK);
     assert(DMAIOMMUUnitCreate(&config, &g_ops, &g_unit, &g_unit.Base.Backend) == OS_EOK);
@@ -357,7 +364,7 @@ __TestStartSucceeds(void)
     // A later failure of the generic unit shows in the next start call.
     DMAIOMMUUnitFail(g_unit.Base.Backend, OS_EDEVFAULT);
     assert(DMAIOMMUUnitBaseStart(&g_unit.Base, __Start, &g_unit) == OS_ECANCELLED);
-    assert(g_startCalls == 1 && __State() == DMAIOMMUUnitBaseReady && !g_unit.Base.CompletionUnreliable);
+    assert(g_startCalls == 1 && __State() == DMAIOMMUUnitBaseReady && !DMAIOMMUUnitBaseIsUnreliable(&g_unit.Base));
 
     assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_EOK);
     assert(g_teardownCalls == 1);
@@ -390,21 +397,38 @@ __TestStartFails(void)
 static void
 __ExpectPoll(enum DMAIOMMUUnitBaseState state, oserr_t pollStatus, oserr_t expected, bool runsPoll)
 {
-    unsigned int calls = g_pollCalls;
+    DMAIOMMUFault_t faults[2];
+    uint32_t        count = 99;
+    unsigned int    calls = g_pollCalls;
 
     atomic_store(&g_unit.Base.State, state);
     g_pollStatus = pollStatus;
-    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit) == expected);
+    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit, faults, 2, &count) == expected);
     assert(g_pollCalls == calls + (runsPoll ? 1U : 0U));
+    assert(count == (runsPoll ? 1U : 0U));
     assert(g_lockedMutex == NULL && __State() == state);
 }
 
-// Poll stays out while the unit is probed, starting or closing. After a
-// failed start it still runs, but a clean result reads as busy.
+// Poll validates its arguments and stays out while the unit is probed, starting
+// or closing. After a failed start it still runs, but a clean result reads as busy.
 static void
 __TestPoll(void)
 {
+    DMAIOMMUFault_t faults[2];
+    uint32_t        count;
+
     __Begin();
+    count = 7;
+    assert(DMAIOMMUUnitBasePoll(NULL, __Poll, &g_unit, faults, 2, &count) == OS_EINVALPARAMS && count == 0);
+    count = 7;
+    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, NULL, &g_unit, faults, 2, &count) == OS_EINVALPARAMS && count == 0);
+    count = 7;
+    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit, NULL, 2, &count) == OS_EINVALPARAMS && count == 0);
+    count = 7;
+    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit, faults, 0, &count) == OS_EINVALPARAMS && count == 0);
+    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit, faults, 2, NULL) == OS_EINVALPARAMS);
+    assert(g_pollCalls == 0);
+
     __ExpectPoll(DMAIOMMUUnitBaseProbed, OS_EOK, OS_EBUSY, false);
     __ExpectPoll(DMAIOMMUUnitBaseStarting, OS_EOK, OS_EBUSY, false);
     __ExpectPoll(DMAIOMMUUnitBaseClosing, OS_EOK, OS_EBUSY, false);
@@ -451,12 +475,18 @@ __TestDestroy(void)
 
     // The teardown step fails once. The unit is closing and keeps its generic
     // unit, then the retry succeeds.
-    g_teardownStatus = OS_ETIMEOUT;
-    assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_ETIMEOUT);
-    assert(g_teardownCalls == 1 && __State() == DMAIOMMUUnitBaseClosing && g_lockedMutex == NULL);
-    assert(g_unit.Base.Backend != NULL && !DMAIOMMUUnitBaseIsReady(&g_unit.Base));
-    assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit) == OS_EBUSY && g_pollCalls == 0);
-    assert(DMAIOMMUUnitBaseStart(&g_unit.Base, __Start, &g_unit) == OS_EBUSY && g_startCalls == 1);
+    {
+        DMAIOMMUFault_t faults[1];
+        uint32_t        count = 5;
+
+        g_teardownStatus = OS_ETIMEOUT;
+        assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_ETIMEOUT);
+        assert(g_teardownCalls == 1 && __State() == DMAIOMMUUnitBaseClosing && g_lockedMutex == NULL);
+        assert(g_unit.Base.Backend != NULL && !DMAIOMMUUnitBaseIsReady(&g_unit.Base));
+        assert(DMAIOMMUUnitBasePoll(&g_unit.Base, __Poll, &g_unit, faults, 1, &count) == OS_EBUSY &&
+               count == 0 && g_pollCalls == 0);
+        assert(DMAIOMMUUnitBaseStart(&g_unit.Base, __Start, &g_unit) == OS_EBUSY && g_startCalls == 1);
+    }
     g_teardownStatus = OS_EOK;
     assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_EOK);
     assert(g_teardownCalls == 2);
@@ -472,7 +502,7 @@ __TestFailureLatchPins(void)
     __Begin();
     assert(DMAIOMMUUnitBaseStart(&g_unit.Base, __Start, &g_unit) == OS_EOK);
     assert(DMAIOMMUUnitBaseFail(&g_unit.Base, OS_EDEVFAULT) == OS_EDEVFAULT);
-    assert(g_unit.Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&g_unit.Base));
     assert(DMAIOMMUUnitCheck(g_unit.Base.Backend) == OS_ECANCELLED);
 
     assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_ECANCELLED);
@@ -498,7 +528,7 @@ __TestFailedPoolPins(void)
     assert(DMAIOMMUMemoryAllocate(&g_unit.Base.Memory, __PAGE, __PAGE, &block) == OS_EOK);
     g_unit.Base.Memory.BlockCount = 0;
     assert(DMAIOMMUMemoryFree(&g_unit.Base.Memory, &block) == OS_EUNKNOWN);
-    assert(g_unit.Base.Memory.State == DMAIOMMUMemoryFailed && !g_unit.Base.CompletionUnreliable);
+    assert(g_unit.Base.Memory.State == DMAIOMMUMemoryFailed && !DMAIOMMUUnitBaseIsUnreliable(&g_unit.Base));
 
     assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_ECANCELLED);
     assert(g_teardownCalls == 0 && __State() == DMAIOMMUUnitBaseClosing && g_lockedMutex == NULL);
@@ -517,7 +547,7 @@ __TestPageTableFail(void)
     __Begin();
     assert(DMAIOMMUUnitBaseStart(&g_unit.Base, __Start, &g_unit) == OS_EOK);
     fail(&g_unit.Base, OS_EUNKNOWN);
-    assert(g_unit.Base.CompletionUnreliable);
+    assert(DMAIOMMUUnitBaseIsUnreliable(&g_unit.Base));
     assert(DMAIOMMUUnitCheck(g_unit.Base.Backend) == OS_ECANCELLED);
     assert(DMAIOMMUUnitBaseDestroy(&g_unit.Base, __Teardown, &g_unit) == OS_ECANCELLED);
     assert(g_teardownCalls == 0);
