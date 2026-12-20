@@ -187,8 +187,12 @@ add_test(NAME sdhci_platform_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdhci_platform_test.py --mutation-check)
 add_test(NAME rpi_firmware_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi_firmware_test.py --mutation-check)
-add_test(NAME pm_owner_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/pm_owner_test.py --mutation-check)
+add_test(NAME brcm_soc_pm_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/brcm_soc_pm_test.py --mutation-check)
+add_test(NAME brcm_soc_dvp_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/brcm_soc_dvp_test.py --mutation-check)
+add_test(NAME reset_controller_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/firmware/reset-controller-test.sh --mutation-check)
 add_test(NAME hvsprobe_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/hvsprobe_test.py --mutation-check)
 add_test(NAME ps2_mouse_test

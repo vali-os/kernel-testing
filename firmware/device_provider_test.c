@@ -56,6 +56,7 @@ static oserr_t __TestPublicationDma(uuid_t device)
 #include "../../services/deviced/dependency/consumer/prepare.c"
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/dependency/consumer/requests.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../librt/libds/list.c"
 #include <stdio.h>
@@ -1224,34 +1225,14 @@ oserr_t FdtEthernetConfiguration(const struct FdtTree* tree, uint32_t node,
 }
 // GEM and UART preparation are covered by ethernet_test.c and
 // rp1_serial_test.c. These registry fixtures have neither child, so their
-// children have no dependency plan and no PHY reset line.
-int Rp1EthernetIsDevice(const struct Rp1Child* child)
-{
-    CHECK(child->Ethernet == NULL);
-    return 0;
-}
-oserr_t Rp1EthernetCheckPrepare(const struct Rp1Child* child)
-{
-    (void)child;
-    CHECK(0);
-    return OS_ENOTSUPPORTED;
-}
-oserr_t Rp1EthernetResetPhy(struct Rp1Child* child)
-{
-    (void)child;
-    CHECK(0);
-    return OS_ENOTSUPPORTED;
-}
-int Rp1EthernetResetFailed(const struct Rp1Child* child)
-{
-    CHECK(child->Ethernet == NULL);
-    return 0;
-}
-oserr_t Rp1EthernetResetRelease(struct Rp1Child* child)
-{
-    CHECK(child->Ethernet == NULL);
-    return OS_EOK;
-}
+// children have no dependency plan and never pulse a PHY reset line.
+oserr_t DmPhyResetPulse(struct DmDependencyConsumer* consumer, const struct DeviceEthernetReset* reset)
+{ (void)consumer; (void)reset; CHECK(0); return OS_ENOTSUPPORTED; }
+void DmPhyResetRelease(struct DmDependencyConsumer* consumer) { CHECK(consumer->PhyReset.State == DmPhyResetIdle); }
+int DmPhyResetHasFailed(const struct DmDependencyConsumer* consumer)
+{ CHECK(consumer->PhyReset.State == DmPhyResetIdle); return 0; }
+int DmPhyResetWaits(const struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
+{ (void)consumer; (void)log; CHECK(0); return 0; }
 int Rp1SerialIsDevice(const struct Rp1Child* child)
 {
     (void)child;
@@ -1264,11 +1245,6 @@ oserr_t Rp1SerialCheckPrepare(const struct Rp1Child* child)
     return OS_ENOTSUPPORTED;
 }
 
-// The owner of the pin states is covered by rp1_serial_test.c. These
-// fixtures register none.
-oserr_t Rp1PinsRegister(struct Rp1Bus* bus) { (void)bus; return OS_EOK; }
-oserr_t Rp1PinsRemove(struct Rp1Bus* bus) { CHECK(bus->Pins == NULL); return OS_EOK; }
-
 // The controllers of RP1 children and the children that wait for them are
 // covered by rp1_serial_test.c. No child of these fixtures has a plan, so
 // none waits, and none works as a controller.
@@ -1277,9 +1253,17 @@ oserr_t DmControllerControl(struct DmDependencyConsumer* consumer, uuid_t device
 { (void)consumer; (void)deviceId; (void)principal; (void)request; (void)buffer; (void)length; CHECK(0); return OS_ENOTSUPPORTED; }
 void DmControllerEnd(struct DmDependencyConsumer* consumer) { CHECK(consumer->Controller == NULL); }
 void DmControllerCollect(void) { }
-int DmConsumerWaitingCheck(struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
-{ (void)log; CHECK(consumer->PlanCount == 0); return 0; }
+int DmControllerInUse(const struct DmDependencyConsumer* consumer) { CHECK(consumer->Controller == NULL); return 0; }
+void DmWaitingRegisterBus(struct DmWaitingBusListener* listener, DmWaitingBusReleaseFn release, void* context)
+{ (void)listener; (void)release; (void)context; }
+void DmWaitingUnregisterBus(struct DmWaitingBusListener* listener)
+{ (void)listener; }
+void DmWaitingNotifyOtherBuses(void* excludeContext)
+{ (void)excludeContext; }
+int Rp1WaitingCheck(struct Rp1Child* child, enum DmWaitingLog log)
+{ (void)log; CHECK(child->Consumer.PlanCount == 0); return 0; }
 void Rp1WaitingRelease(struct Rp1Bus* bus) { (void)bus; CHECK(0); }
+void Rp1WaitingReleaseCallback(void* context) { (void)context; CHECK(0); }
 
 // No child of these fixtures has a dependency plan, so nothing is decoded.
 void FdtDecodeQuietBegin(void) { }

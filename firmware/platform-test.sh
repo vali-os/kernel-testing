@@ -76,9 +76,11 @@ for name, filename, before, after in (
     ("acpi-id-bytes-unchecked", "services/deviced/core/configparser.c",
      "        if (value[i] < 0x21 || value[i] > 0x7E) {", "        if (0) {"),
     # "register-windows" (stage N4): a window without a length, one that
-    # wraps, and a second list are refused.
+    # wraps, a second list and a manifest without acpi-ids are refused.
     ("windows-missing-key-accepted", "services/deviced/core/configparser.c",
-     "    if (s->RouteKeys != __WINDOW_KEYS_ALL) {", "    if (0) {"),
+     "    if (s->WindowKeys != __WINDOW_KEYS_ALL) {", "    if (0) {"),
+    ("windows-without-acpi-ids-accepted", "services/deviced/core/configparser.c",
+     "    if (state.Driver.RegisterWindows.Count != 0 && state.Driver.AcpiIds.count == 0) {", "    if (0) {"),
     ("windows-wrap-accepted", "services/deviced/core/configparser.c",
      "    if (window->Length == 0 || window->Length - 1 > UINT64_MAX - window->Address) {",
      "    if (window->Length == 0) {"),
@@ -96,7 +98,8 @@ for name, filename, before, after in (
 PYTHON
     for mutation in manifest-any-driver lookup-undoes-removal acpi-kernel-managed-bound acpi-identity-dropped \
                     acpi-sent-as-base acpi-id-repeat-accepted acpi-id-bytes-unchecked \
-                    windows-missing-key-accepted windows-wrap-accepted windows-second-list-accepted; do
+                    windows-missing-key-accepted windows-wrap-accepted windows-second-list-accepted \
+                    windows-without-acpi-ids-accepted; do
         macro=DISCOVER_SOURCE
         case "$mutation" in
             acpi-id-*|windows-*) macro=CONFIGPARSER_SOURCE ;;

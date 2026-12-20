@@ -760,7 +760,7 @@ main(void)
 oserr_t Rp1ChildRequirePrepared(const struct Rp1Child* child, uuid_t principal)
 {
     (void)principal;
-    CHECK(child->Ethernet == NULL);
+    CHECK(child->Consumer.PhyReset.State == DmPhyResetIdle);
     return OS_EOK;
 }
 

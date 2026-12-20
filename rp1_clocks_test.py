@@ -12,13 +12,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/rp1"
+COMMON = ROOT / "modules/platform/common"
 # Sources linked into the test. main.c and device.c are included by the test
 # file, so it can reach their file-local state.
-TEST_SOURCES = ("clocks.c", "service.c", "steps.c")
+TEST_SOURCES = ("clocks.c", "gpio.c", "service.c", "steps.c")
 # Every module source must also build for each Vali target.
 TARGET_SOURCES = TEST_SOURCES + ("device.c", "main.c")
-HEADERS = ("clocks.h", "device.h", "registers.h", "steps.h")
-CONTRACTS = ("driver", "clock")
+HEADERS = ("clocks.h", "device.h", "gpio.h", "registers.h", "steps.h")
+CONTRACTS = ("driver", "clock", "gpio", "pins")
 # A failed CHECK exits with this status. Sanitizers exit with another one.
 CHECK_EXIT = 1
 SANITIZER_EXIT = 86
@@ -118,23 +119,17 @@ MUTATIONS = (
      "    if (registers->Type != DeviceIoMemoryBased || registers->Access.Memory.Length < RP1_CLOCKS_MINIMUM_LENGTH) {",
      "    if (registers->Type != DeviceIoMemoryBased) {"),
     ("teardown leaves the started clocks running", "device.c",
-     "        oserr = device->Type->Restore(device);",
-     "        oserr = OS_EOK;"),
-    ("busy controller disable ignored", "device.c",
-     "        if (oserr != OS_EOK && oserr != OS_ENOENT) {\n            WARNING(\"RP1 %u: disabling",
-     "        if (false) {\n            WARNING(\"RP1 %u: disabling"),
-    ("block that stopped serving still answers", "device.c",
-     "    if (device == NULL || device->Serve != __Rp1ServeOn || device->Type->Kind != __Rp1BlockClocks) {",
-     "    if (device == NULL || device->Type == NULL || device->Type->Kind != __Rp1BlockClocks) {"),
+     "    oserr = state->Type->Restore(state);",
+     "    oserr = OS_EOK;"),
+    ("clock lookup ignores block kind", "device.c",
+     "    if (state->Type == NULL || state->Type->Kind != __Rp1BlockClocks) {",
+     "    if (state->Type == NULL) {"),
     ("unknown compatible accepted", "device.c",
      "            if (strcmp(entry, g_blockTypes[i].Compatible) == 0) {",
      "            if (true) {"),
     ("parent that is not RP1 accepted", "device.c",
      "    if (resources.ParentPci.VendorId != RP1_PCI_VENDOR_ID || resources.ParentPci.ProductId != RP1_PCI_DEVICE_ID) {",
      "    if (resources.ParentPci.VendorId != RP1_PCI_VENDOR_ID) {"),
-    ("second registration of a device set up again", "device.c",
-     "    if (__FindDevice(deviceId) != NULL) {",
-     "    if (false) {"),
     ("description that is not a platform device registered", "main.c",
      "    if (description->content_type != SYS_DEVICE_CONTENT_PLATFORM) {",
      "    if (false) {"),
@@ -144,9 +139,6 @@ MUTATIONS = (
     ("failed restore after a failed step answers the step error", "clocks.c",
      "            return cleanup;\n        }\n        return oserr;",
      "            return oserr;\n        }\n        return oserr;"),
-    ("block does not serve while the enable runs", "device.c",
-     "    __SetServe(device, __Rp1ServeOn);\n",
-     "    __SetServe(device, __Rp1ServeOff);\n"),
 )
 
 
@@ -164,7 +156,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root)]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON)]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -189,7 +181,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(MODULE)]
+    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON)]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -202,6 +194,8 @@ def cross_compile(output):
         for source in TARGET_SOURCES:
             subprocess.run(target_flags + includes + ["-c", str(MODULE / source),
                            "-o", str(output / "target.o")], check=True)
+        subprocess.run(target_flags + includes + ["-c", str(COMMON / "controller-host.c"),
+                       "-o", str(output / "target.o")], check=True)
         print("rp1 production compilation:", arch, "passed", flush=True)
 
 
@@ -210,7 +204,8 @@ def run_test(output, module_root, binary, environment):
     flags.append('-DRP1_MAIN_SOURCE="' + str(module_root / "main.c") + '"')
     flags.append('-DRP1_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
-    sources += [str(ROOT / "testing/rp1_clocks_test.c"), str(ROOT / "librt/libds/list.c"),
+    sources += [str(COMMON / "controller-host.c"),
+                str(ROOT / "testing/rp1_clocks_test.c"), str(ROOT / "librt/libds/list.c"),
                 str(ROOT / "librt/libddk/devices/firmware-node.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=120)

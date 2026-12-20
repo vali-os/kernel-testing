@@ -15,27 +15,27 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for the RP1 UART setup in deviced, on a bundled Raspberry Pi 5
- * tree: the clock block as a clock controller, the pin state owner
- * (bus/rp1/pins.c), the stage requests of an RP1 child that reach them
+ * tree: the clock block as a clock controller and the GPIO block as a GPIO
+ * and pin controller, the stage requests of an RP1 child that reach them
  * through the dependency layer (bus/rp1/child-resources.c), the children
  * that wait for an owner (bus/rp1/publish.c and waiting.c), and the removal
- * of a bus whose clock block works as a controller (bus/rp1/rp1.c and
- * runtime.c). RP1 UART0 (serial@30000), its clock block, its GPIO block and
- * the Ethernet MAC become children of a modelled RP1 bus.
+ * of a bus whose blocks work as controllers (bus/rp1/rp1.c and runtime.c).
+ * RP1 UART0 (serial@30000), its clock block, its GPIO block and the Ethernet
+ * MAC become children of a modelled RP1 bus.
  *
- * The clock block is served by a fake rp1 driver, which stands in for the
- * request layer of the controller (dependency/controller/calls.c). The
- * register order of the real driver is tested in testing/rp1_clocks_test.c.
- * The GPIO block's register ranges are plain memory, and every write is
- * logged.
+ * Both blocks are served by a fake rp1 driver, which stands in for the
+ * request layer of the controllers (dependency/controller/calls.c). It logs
+ * every request in order. The register work of the real driver is tested in
+ * testing/rp1_clocks_test.c and testing/rp1_gpio_pins_test.c, and the pin
+ * owner of the dependency layer in testing/firmware/pins_controller_test.c.
+ * deviced maps no register range here, so every mapping call fails a check.
  *
- * The cases check the pin registers after DevicePrepare, the clock requests
- * to the driver, the restore on DeviceStop and after a failed write or a
- * failed driver request, the clock rate answer, the process checks, the
- * interrupt source rule, the refusal of firmware descriptions the setup does
- * not support, the controller requests of the clock block, the release of
- * the children that waited for it, and the end of its controller when the
- * clock block or the bus goes away.
+ * The cases check the requests to the driver for DevicePrepare and
+ * DeviceStop, the restore after a failed request, the clock rate answer, the
+ * process checks, the interrupt source rule, the refusal of firmware
+ * descriptions the setup does not support, the controller requests of both
+ * blocks, the release of the children that waited for them, and the end of
+ * their controllers when a block or the bus goes away.
  */
 
 #include <stdio.h>
@@ -54,7 +54,11 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
+// The board rules of a build without board knowledge: every node keeps its
+// clocks, and no range grows.
+#include "../../services/deviced/firmware/boards/none.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
+#include "../../services/deviced/firmware/bindings/pins.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
 #include "../../services/deviced/core/io.c"
 #include "../../services/deviced/dependency/owners.c"
@@ -62,12 +66,16 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/dependency/consumer/prepare.c"
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/dependency/consumer/phy-reset.c"
+#include "../../services/deviced/dependency/consumer/requests.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/dependency/controller/controller.c"
 #include "../../services/deviced/dependency/controller/clock-owner.c"
-#include "../../services/deviced/bus/rp1/steps.c"
-#include "../../services/deviced/bus/rp1/pins.c"
-#include "../../services/deviced/bus/rp1/ethernet.c"
+#include "../../services/deviced/dependency/controller/pins-owner.c"
+#include "../../services/deviced/dependency/controller/switch-owner.c"
+#include "../../services/deviced/dependency/controller/reset-owner.c"
+#include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/gpio.c"
 #include "../../services/deviced/bus/rp1/serial.c"
 // Rp1RuntimeChildHoldsSource is the real one, so the test reaches the source
 // owner check through the same code as the service.
@@ -81,22 +89,12 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
-// Register ranges by DeviceIo_t ID: 2 for the GPIO control range and 3 for
-// the pad range. Nothing maps the clock block any more, so ID 1 is unused.
-#define CLOCKS 0
-#define GPIO   1
-#define PADS   2
-#define RANGE_WORDS (0x10038 / 4)
-
 // Process IDs of the driver and of another process.
 #define DRIVER 1
 #define OTHER  2
 
-// Register steps per line of a pin state: the pad, then the control
-// register (pins.c).
-#define PIN_STEPS_PER_LINE 2U
-
 // The clocks a UART names: clk_uart, then the phase output of the SYS PLL.
+// The Ethernet MAC names clk_sys twice, clk_eth_tsu and clk_eth.
 #define CLOCK_SYS_PHASE 6U
 #define CLOCK_SYS       12U
 #define CLOCK_UART      15U
@@ -104,6 +102,9 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #define CLOCK_ETH_TSU   29U
 #define UART_RATE       50000000U
 #define PHASE_RATE      100000000U
+
+// The lines of the RP1 GPIO block.
+#define GPIO_LINES 54U
 
 // The driver endpoint of the fake rp1 driver.
 #define FAKE_DRIVER_HANDLE 77
@@ -143,23 +144,6 @@ usched_mtx_unlock(
     g_busLocks--;
 }
 
-#define WRITE_LOG_SIZE 64
-
-static uint32_t g_registers[3][RANGE_WORDS];
-static uint32_t g_original[3][RANGE_WORDS];
-static unsigned int g_ios;
-static unsigned int g_writes;
-static unsigned int g_failWrite;
-static unsigned int g_failRelease;
-// The write with this number reports success but does not land, so its
-// readback differs.
-static unsigned int g_dropWrite;
-static struct {
-    uint32_t Range;
-    uint32_t Offset;
-    uint32_t Value;
-} g_writeLog[WRITE_LOG_SIZE];
-
 // Set RP1_SERIAL_TEST_LOG in the environment to see deviced's log lines.
 void
 OSSysLogWrite(
@@ -179,79 +163,37 @@ OSSysLogWrite(
     printf("\n");
 }
 
+// deviced maps no register of RP1 any more. The rp1 driver maps the clock and
+// GPIO blocks itself.
 oserr_t
 DeviceIoCreateMemory(
     _Out_ DeviceIo_t* io,
     _In_  uintptr_t   base,
     _In_  size_t      length)
 {
-    // Only the GPIO block is mapped. deviced writes no clock register.
-    CHECK(base == 2 || base == 3);
-    *io = (DeviceIo_t) { .Id = base, .Type = DeviceIoMemoryBased };
-    io->Access.Memory.Length = length;
-    g_ios++;
-    return OS_EOK;
-}
-
-oserr_t
-DeviceIoAcquire(
-    _InOut_ DeviceIo_t* io)
-{
-    io->Access.Memory.VirtualBase = 1;
-    return OS_EOK;
-}
-
-oserr_t
-DeviceIoRelease(
-    _InOut_ DeviceIo_t* io)
-{
-    if (g_failRelease) {
-        g_failRelease--;
-        return OS_EBUSY;
-    }
-    io->Access.Memory.VirtualBase = 0;
-    return OS_EOK;
-}
-
-oserr_t
-DeviceIoDestroy(
-    _InOut_ DeviceIo_t* io)
-{
     (void)io;
-    g_ios--;
-    return OS_EOK;
+    (void)base;
+    (void)length;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
 }
 
+oserr_t DeviceIoRelease(DeviceIo_t* io) { (void)io; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t DeviceIoDestroy(DeviceIo_t* io) { (void)io; CHECK(0); return OS_ENOTSUPPORTED; }
+
+// The interrupt sources of the runtime are not started here.
 size_t
-DeviceIoRead(
-    _In_ DeviceIo_t* io,
-    _In_ size_t      offset,
-    _In_ size_t      width)
+DeviceIoRead(DeviceIo_t* io, size_t offset, size_t width)
 {
-    CHECK(width == 4 && offset < io->Access.Memory.Length && io->Access.Memory.VirtualBase == 1);
-    return g_registers[io->Id - 1][offset / 4];
+    (void)io; (void)offset; (void)width; CHECK(0); return 0;
 }
-
 oserr_t
-DeviceIoWrite(
-    _In_ DeviceIo_t* io,
-    _In_ size_t      offset,
-    _In_ size_t      value,
-    _In_ size_t      width)
+DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
 {
-    CHECK(width == 4 && offset < io->Access.Memory.Length && io->Access.Memory.VirtualBase == 1);
-    if (g_writes < WRITE_LOG_SIZE) {
-        g_writeLog[g_writes].Range = (uint32_t)io->Id - 1U;
-        g_writeLog[g_writes].Offset = (uint32_t)offset;
-        g_writeLog[g_writes].Value = (uint32_t)value;
-    }
-    g_writes++;
-    if (g_writes != g_dropWrite) {
-        g_registers[io->Id - 1][offset / 4] = (uint32_t)value;
-    }
-    return g_writes == g_failWrite ? OS_EUNKNOWN : OS_EOK;
+    (void)io; (void)offset; (void)value; (void)width; CHECK(0); return OS_ENOTSUPPORTED;
 }
 
+// The PHY reset of the MAC is tested in ethernet_test.c. No case here waits.
 static int
 __TestSleep(
     _In_  const struct timespec* interval,
@@ -259,6 +201,7 @@ __TestSleep(
 {
     (void)interval;
     (void)remaining;
+    CHECK(0);
     return 0;
 }
 
@@ -266,32 +209,74 @@ __TestSleep(
  * The fake rp1 driver.
  *****************************************************************************/
 
-// The fake rp1 driver behind the controller of the clock block. It stands in
-// for the request layer (dependency/controller/calls.c) and keeps its rules:
-// a request for an ended controller is refused with OS_ENOTCONNECTED and is
-// not sent, and a request to a driver that is gone ends the controller.
-// Running is the state of each clock as the driver reports it. The read-only
-// clocks 6 and 12 run from the start. GetEnabledStatus, StartStatus and
-// RateStatus are the driver's answer for one clock, OS_EOK unless a case
-// fails it. StopRequestWrites is g_writes when the last stop request came.
+/**
+ * @brief One request the fake rp1 driver got, in the order of arrival. Line
+ * is the clock for the two clock kinds and the GPIO line for the others.
+ * Value is the level of a GPIO request or the bias of an apply.
+ */
+enum __CallKind {
+    CallClockStart,
+    CallClockStop,
+    CallApply,
+    CallRestore
+};
+
+struct __Call {
+    enum __CallKind Kind;
+    uint32_t        Line;
+    uint32_t        Value;
+    char            Function[16];
+};
+
+#define CALL_LOG_SIZE 64
+
+// The fake rp1 driver behind the controllers of the clock block and of the
+// GPIO block. It stands in for the request layer
+// (dependency/controller/calls.c) and keeps its rules: a request for an ended
+// controller is refused with OS_ENOTCONNECTED and is not sent, and a request
+// to a driver that is gone ends the controller.
+// Clock part: Running is the state of each clock as the driver reports it.
+// The read-only clocks 6 and 12 run from the start. GetEnabledStatus,
+// StartStatus and RateStatus are the driver's answer for one clock, OS_EOK
+// unless a case fails it. Requests counts the clock requests.
+// Pin part: Applied tells which lines have a pin setting applied, with the
+// function and bias of the last apply. FailApply and FailRestore name the
+// apply or restore request, counted from 1 across the case, that answers
+// FailStatus instead. PinRequests counts the pin requests. ClockGone and
+// GpioGone make the driver gone for the requests of one block.
 static struct {
-    int          Running[32];
-    uint64_t     Rates[32];
-    oserr_t      GetEnabledStatus[32];
-    oserr_t      StartStatus[32];
-    oserr_t      RateStatus[32];
-    int          Gone;
-    unsigned int Requests;
-    unsigned int GetEnabled[32];
-    unsigned int Starts[32];
-    unsigned int Stops[32];
-    unsigned int RateReads[32];
-    unsigned int StopRequestWrites;
+    int           Running[32];
+    uint64_t      Rates[32];
+    oserr_t       GetEnabledStatus[32];
+    oserr_t       StartStatus[32];
+    oserr_t       RateStatus[32];
+    int           ClockGone;
+    unsigned int  Requests;
+    unsigned int  GetEnabled[32];
+    unsigned int  Starts[32];
+    unsigned int  Stops[32];
+    unsigned int  RateReads[32];
+
+    int           Applied[GPIO_LINES];
+    char          Functions[GPIO_LINES][16];
+    uint32_t      Biases[GPIO_LINES];
+    unsigned int  Applies;
+    unsigned int  Restores;
+    unsigned int  FailApply;
+    unsigned int  FailRestore;
+    oserr_t       FailStatus;
+    int           GpioGone;
+    unsigned int  PinRequests;
+
+    struct __Call Calls[CALL_LOG_SIZE];
+    unsigned int  CallCount;
 } g_driver;
 
-// The device ID of the clock block, which the controller sends its requests
-// for, and the one DmDeviceGetDriver knows the driver of.
+// The device IDs of the clock block and of the GPIO block, which the
+// controllers send their requests for, and the ones DmDeviceGetDriver knows
+// the driver of.
 static uuid_t g_clockDeviceId;
+static uuid_t g_gpioDeviceId;
 
 static void
 __DriverReset(void)
@@ -306,28 +291,80 @@ __DriverReset(void)
     g_driver.Rates[CLOCK_ETH_TSU] = 50000000U;
 }
 
+// Forgets the logged requests and the failures a case asked for. The state
+// of the clocks and pins stays.
+static void
+__DriverClearLog(void)
+{
+    g_driver.CallCount = 0;
+    g_driver.Applies = 0;
+    g_driver.Restores = 0;
+    g_driver.FailApply = 0;
+    g_driver.FailRestore = 0;
+    g_driver.FailStatus = OS_EOK;
+}
+
+static void
+__DriverLog(
+    _In_ enum __CallKind kind,
+    _In_ uint32_t        line,
+    _In_ uint32_t        value,
+    _In_ const char*     function)
+{
+    struct __Call* call;
+
+    CHECK(g_driver.CallCount < CALL_LOG_SIZE);
+    call = &g_driver.Calls[g_driver.CallCount++];
+    call->Kind = kind;
+    call->Line = line;
+    call->Value = value;
+    snprintf(call->Function, sizeof(call->Function), "%s", function != NULL ? function : "");
+}
+
+// Tells whether request index of the log is the given one.
+static int
+__Logged(
+    _In_ unsigned int    index,
+    _In_ enum __CallKind kind,
+    _In_ uint32_t        line)
+{
+    return index < g_driver.CallCount && g_driver.Calls[index].Kind == kind && g_driver.Calls[index].Line == line;
+}
+
 // Sends one request to the fake driver, with the rules of calls.c. Returns
-// OS_EOK when the driver handles the request.
+// OS_EOK when the driver handles the request. device is the device the
+// request belongs to, the clock block or the GPIO block.
 static oserr_t
 __DriverSend(
     _In_ struct DmController* controller,
-    _In_ uint32_t             clock)
+    _In_ uuid_t               device,
+    _In_ int                  gone)
 {
     // Every request to a controller driver is made with the dependency lock
     // held, and the lock of the asking device's bus before it.
     CHECK(g_dependencyLockHeld);
-    CHECK(clock < 32);
     if (controller->State == DmControllerEnded) {
         return OS_ENOTCONNECTED;
     }
 
     CHECK(controller->Target.DriverHandle == FAKE_DRIVER_HANDLE);
-    CHECK(controller->Target.DeviceId == g_clockDeviceId);
-    g_driver.Requests++;
-    if (g_driver.Gone) {
+    CHECK(controller->Target.DeviceId == device);
+    if (gone) {
         return DmControllerEndIfDriverLost(controller, OS_ECONNABORTED);
     }
     return OS_EOK;
+}
+
+static oserr_t
+__ClockSend(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             clock)
+{
+    CHECK(clock < 32);
+    if (controller->State == DmControllerWorking) {
+        g_driver.Requests++;
+    }
+    return __DriverSend(controller, g_clockDeviceId, g_driver.ClockGone);
 }
 
 oserr_t
@@ -336,7 +373,7 @@ DmControllerClockGetEnabled(
     _In_  uint32_t             clock,
     _Out_ int*                 enabled)
 {
-    oserr_t status = __DriverSend(controller, clock);
+    oserr_t status = __ClockSend(controller, clock);
 
     if (status != OS_EOK) {
         return status;
@@ -355,7 +392,7 @@ DmControllerClockSetEnabled(
     _In_ uint32_t             clock,
     _In_ int                  enabled)
 {
-    oserr_t status = __DriverSend(controller, clock);
+    oserr_t status = __ClockSend(controller, clock);
 
     if (status != OS_EOK) {
         return status;
@@ -363,12 +400,13 @@ DmControllerClockSetEnabled(
 
     if (!enabled) {
         g_driver.Stops[clock]++;
-        g_driver.StopRequestWrites = g_writes;
         g_driver.Running[clock] = 0;
+        __DriverLog(CallClockStop, clock, 0, NULL);
         return OS_EOK;
     }
 
     g_driver.Starts[clock]++;
+    __DriverLog(CallClockStart, clock, 0, NULL);
     if (g_driver.StartStatus[clock] != OS_EOK) {
         return g_driver.StartStatus[clock];
     }
@@ -382,7 +420,7 @@ DmControllerClockGetRate(
     _In_  uint32_t             clock,
     _Out_ uint64_t*            rate)
 {
-    oserr_t status = __DriverSend(controller, clock);
+    oserr_t status = __ClockSend(controller, clock);
 
     if (status != OS_EOK) {
         return status;
@@ -411,13 +449,159 @@ DmControllerClockSetMinRate(
     return OS_ENOTSUPPORTED;
 }
 
-// The RP1 bus accepts only the clock kind, so no device here works as a GPIO
-// controller or as the way to the firmware.
-struct DmController* DmGpioFindController(uint32_t gpioNode) { (void)gpioNode; return NULL; }
+// The RP1 bus allows no reset controller, so no reset request is ever sent.
+oserr_t
+DmControllerResetAssert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line)
+{
+    (void)controller;
+    (void)line;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+DmControllerResetDeassert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line)
+{
+    (void)controller;
+    (void)line;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+// The RP1 bus allows no power domain controller either.
+oserr_t
+DmControllerPowerDomainSetEnabled(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             domain,
+    _In_ int                  enabled)
+{
+    (void)controller;
+    (void)domain;
+    (void)enabled;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+// Reads the line of a pin name, "gpio" followed by its number. deviced
+// passes the names of the tree unchanged.
+static uint32_t
+__PinLine(
+    _In_ const char* pin)
+{
+    unsigned int line;
+    char         rest;
+
+    CHECK(sscanf(pin, "gpio%u%c", &line, &rest) == 1 && line < GPIO_LINES);
+    return line;
+}
+
+static oserr_t
+__PinSend(
+    _In_ struct DmController* controller)
+{
+    if (controller->State == DmControllerWorking) {
+        g_driver.PinRequests++;
+    }
+    return __DriverSend(controller, g_gpioDeviceId, g_driver.GpioGone);
+}
+
+oserr_t
+DmControllerPinsApply(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin,
+    _In_ const char*          function,
+    _In_ uint32_t             bias)
+{
+    uint32_t line = __PinLine(pin);
+    oserr_t  status = __PinSend(controller);
+
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    __DriverLog(CallApply, line, bias, function);
+    if (++g_driver.Applies == g_driver.FailApply) {
+        return g_driver.FailStatus;
+    }
+
+    // The pin contract refuses a pin that is applied already.
+    if (g_driver.Applied[line]) {
+        return OS_EBUSY;
+    }
+    g_driver.Applied[line] = 1;
+    g_driver.Biases[line] = bias;
+    snprintf(g_driver.Functions[line], sizeof(g_driver.Functions[line]), "%s", function);
+    return OS_EOK;
+}
+
+oserr_t
+DmControllerPinsRestore(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin)
+{
+    uint32_t line = __PinLine(pin);
+    oserr_t  status = __PinSend(controller);
+
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    __DriverLog(CallRestore, line, 0, NULL);
+    if (++g_driver.Restores == g_driver.FailRestore) {
+        return g_driver.FailStatus;
+    }
+
+    if (!g_driver.Applied[line]) {
+        return OS_ENOENT;
+    }
+    g_driver.Applied[line] = 0;
+    return OS_EOK;
+}
+
+// The GPIO line requests of the PHY reset are tested in ethernet_test.c. No
+// case here pulses a reset line or asks for an ACPI interrupt route.
+oserr_t
+DmControllerGpioSetDirection(struct DmController* controller, uint32_t line, uint32_t direction, uint32_t value)
+{
+    (void)controller; (void)line; (void)direction; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioSetValue(struct DmController* controller, uint32_t line, uint32_t value)
+{
+    (void)controller; (void)line; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioGetValue(struct DmController* controller, uint32_t line, uint32_t* value)
+{
+    (void)controller; (void)line; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioInterruptRoute(struct DmController* controller, uint32_t pin, uint32_t flags, uint32_t* kind,
+    uint32_t* resourceIndex)
+{
+    (void)controller; (void)pin; (void)flags; (void)kind; (void)resourceIndex; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioInterruptConnect(struct DmController* controller, uint32_t pin, uint32_t flags, uint32_t line)
+{
+    (void)controller; (void)pin; (void)flags; (void)line; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioInterruptDisconnect(struct DmController* controller, uint32_t pin)
+{
+    (void)controller; (void)pin; CHECK(0); return OS_ENOTSUPPORTED;
+}
+
+// No RP1 block is the way to the platform firmware.
 struct DmController* DmFirmwareFindController(void) { return NULL; }
 
-// The registry knows the fake rp1 driver as the driver of the clock block.
-// deviced asks with the bus lock and the dependency lock held.
+// The registry knows the fake rp1 driver as the driver of the clock block
+// and of the GPIO block. deviced asks with the bus lock and the dependency
+// lock held.
 oserr_t
 DmDeviceGetDriver(
     _In_  uuid_t   deviceId,
@@ -425,7 +609,7 @@ DmDeviceGetDriver(
     _Out_ uuid_t*  driverHandle)
 {
     CHECK(g_dependencyLockHeld && g_busLocks == 1);
-    if (deviceId != g_clockDeviceId || principal != DRIVER) {
+    if ((deviceId != g_clockDeviceId && deviceId != g_gpioDeviceId) || principal != DRIVER) {
         return OS_EPERMISSIONS;
     }
     *driverHandle = FAKE_DRIVER_HANDLE;
@@ -605,6 +789,7 @@ SCTYPE syscall1(SCTYPE function, SCTYPE argument)
 SCTYPE syscall2(SCTYPE function, SCTYPE first, SCTYPE second)
 { (void)function; (void)first; (void)second; CHECK(0); return 0; }
 
+
 /******************************************************************************
  * The modelled bus.
  *****************************************************************************/
@@ -728,12 +913,8 @@ __BuildBus(
     __SetFirmware(&bus->Clock, nodes->Clock);
     __SetFirmware(&bus->Gpio, nodes->Gpio);
     __SetFirmware(&bus->Mac, nodes->Mac);
-    bus->Clock.Firmware.RegisterCount = 1;
-    bus->Clock.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 1, .Length = sizeof(g_registers[0]) };
-    bus->Gpio.Firmware.RegisterCount = 3;
-    bus->Gpio.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 2, .Length = sizeof(g_registers[1]) };
-    bus->Gpio.Firmware.Registers[2] = (struct FdtRp1Range) { .Base = 3, .Length = sizeof(g_registers[2]) };
     g_clockDeviceId = bus->Clock.DeviceId;
+    g_gpioDeviceId = bus->Gpio.DeviceId;
     __DriverReset();
 }
 
@@ -803,21 +984,25 @@ __Registered(
     return 0;
 }
 
+// The waiting check of the RP1 bus, as publication and release make it.
 static int
 __Waits(
     _In_ struct Rp1Child* child)
 {
     int waits;
 
+    usched_mtx_lock(&child->Bus->Lock);
     DmDependencyLock();
-    waits = DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNone);
+    waits = Rp1WaitingCheck(child, DmWaitingLogNone);
     DmDependencyUnlock();
+    usched_mtx_unlock(&child->Bus->Lock);
     return waits;
 }
 
-// Gives the children their dependency records and registers the pin state
-// owner, as Rp1BusCreate does. The plan of the UART is decoded here, so a
-// case that changes "pinctrl-0" or enables a node does so before this call.
+// Gives the children their dependency records, as Rp1BusCreate does. The
+// plan of the UART is decoded here, so a case that changes "pinctrl-0" or
+// enables a node does so before this call. No owner is registered: the
+// blocks get theirs from the rp1 driver.
 static void
 __CollectBus(
     _InOut_ struct __Bus* bus)
@@ -825,7 +1010,7 @@ __CollectBus(
     for (struct Rp1Child* child = bus->Bus.Children; child != NULL; child = child->Next) {
         CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
     }
-    CHECK(Rp1PinsRegister(&bus->Bus) == OS_EOK && bus->Bus.Pins != NULL);
+    CHECK(g_owners == NULL);
 }
 
 // The rp1 driver prepares the clock block and enables it as a clock
@@ -839,17 +1024,47 @@ __EnableClocks(
     CHECK(bus->Clock.Consumer.Controller != NULL && __Registered(bus->Clock.Firmware.NodeOffset));
 }
 
+// The rp1 driver prepares the GPIO block and enables it as a GPIO and pin
+// controller. The GPIO node gets the pin owner, and its lines can be driven.
+static void
+__EnableGpio(
+    _InOut_ struct __Bus* bus)
+{
+    uint32_t node = bus->Gpio.Firmware.NodeOffset;
+
+    CHECK(__Stage(&bus->Gpio, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(__Controller(&bus->Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+        DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EOK);
+    CHECK(bus->Gpio.Consumer.Controller != NULL && __Registered(node));
+    DmDependencyLock();
+    CHECK(DmGpioIsReady(node));
+    DmDependencyUnlock();
+}
+
 static void
 __StartBus(
     _InOut_ struct __Bus* bus)
 {
     __CollectBus(bus);
     __EnableClocks(bus);
+    __EnableGpio(bus);
+    __DriverClearLog();
 }
 
-// Ends a bus whose children have stopped: the rp1 driver gives its
-// controller back and stops the clock block, and the pin state owner goes
-// with the register mappings it kept. Nothing may be left afterwards.
+// Tells whether the fake driver has a pin setting applied on any line.
+static int
+__AnyPinApplied(void)
+{
+    for (uint32_t line = 0; line < GPIO_LINES; line++) {
+        if (g_driver.Applied[line]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Ends a bus whose children have stopped: the rp1 driver gives both
+// controllers back and stops both blocks. Nothing may be left afterwards.
 static void
 __EndBus(
     _InOut_ struct __Bus* bus)
@@ -857,45 +1072,33 @@ __EndBus(
     if (bus->Clock.Consumer.Controller != NULL) {
         CHECK(__Controller(&bus->Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     }
+    if (bus->Gpio.Consumer.Controller != NULL) {
+        CHECK(__Controller(&bus->Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+            DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EOK);
+    }
     CHECK(bus->Clock.Consumer.Controller == NULL && !__Registered(bus->Clock.Firmware.NodeOffset));
+    CHECK(bus->Gpio.Consumer.Controller == NULL && !__Registered(bus->Gpio.Firmware.NodeOffset));
     CHECK(__Stage(&bus->Clock, DRIVER, DeviceStop) == OS_EOK);
+    CHECK(__Stage(&bus->Gpio, DRIVER, DeviceStop) == OS_EOK);
     for (struct Rp1Child* child = bus->Bus.Children; child != NULL; child = child->Next) {
         CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
     }
-    CHECK(Rp1PinsRemove(&bus->Bus) == OS_EOK && bus->Bus.Pins == NULL);
-    CHECK(g_ios == 0 && g_owners == NULL && g_controllers == NULL);
+    CHECK(g_owners == NULL && g_controllers == NULL && !__AnyPinApplied());
     CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_jobCount == 0);
 }
 
-// Register values after the firmware reset RP1, with other bits set so the
-// test sees that the setup keeps them: GPIO 14 to 17 without a function,
-// overridden outputs and disabled output drivers.
-static void
-__ResetRegisters(void)
-{
-    memset(g_registers, 0, sizeof(g_registers));
-    for (uint32_t pin = RP1_GPIO_UART0_FIRST; pin <= RP1_GPIO_UART0_LAST; pin++) {
-        g_registers[GPIO][RP1_GPIO_CTRL(0U, pin) / 4] = 0x1fU | RP1_GPIO_CTRL_OEOVER_ENABLE | 0x30000U;
-        g_registers[PADS][RP1_PADS_GPIO(0U, pin) / 4] = RP1_PADS_OUTPUT_DISABLE | RP1_PADS_PULL_DOWN | 0x2U;
-    }
-    memcpy(g_original, g_registers, sizeof(g_original));
-    g_writes = 0;
-    g_failWrite = 0;
-    g_dropWrite = 0;
-}
-
-// The device is not prepared, holds nothing, every register has the value
-// the firmware left, and clk_uart is stopped again with no user left. The
-// pin state owner keeps its mappings until __EndBus.
+// The device is not prepared and holds nothing, the driver has no pin
+// setting applied, and clk_uart is stopped again with no user left.
 static void
 __CheckUnchanged(
     _In_ struct __Bus*    bus,
     _In_ struct Rp1Child* uart)
 {
     CHECK(uart->Consumer.Preparation == NULL && !DmConsumerIsPrepared(&uart->Consumer));
-    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
+    CHECK(!__AnyPinApplied());
     CHECK(!g_driver.Running[CLOCK_UART]);
-    CHECK(DmDependencyUsers(bus->Clock.Firmware.NodeOffset) == 0);
+    CHECK(DmDependencyUsers(bus->Clock.Firmware.NodeOffset, FdtPlatformClock) == 0);
+    CHECK(DmDependencyUsers(bus->Gpio.Firmware.NodeOffset, FdtPlatformPins) == 0);
 }
 
 /******************************************************************************
@@ -908,12 +1111,9 @@ __TestPrepareAndStop(
 {
     struct __Bus bus;
     uint64_t     rate = 0;
-    uint32_t     ctrl;
-    uint32_t     pad;
 
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     CHECK(Rp1SerialIsDevice(&bus.Uart) && !Rp1SerialIsDevice(&bus.Clock));
 
     // No clock rate before prepare, and no prepare without a process.
@@ -922,35 +1122,31 @@ __TestPrepareAndStop(
     CHECK(__Stage(&bus.Uart, UUID_INVALID, DevicePrepare) == OS_EPERMISSIONS);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStart) == OS_EBUSY);
     __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_ios == 0 && g_driver.Requests == 0);
+    CHECK(g_driver.Requests == 0 && g_driver.PinRequests == 0);
 
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(DmConsumerIsPreparedBy(&bus.Uart.Consumer, DRIVER) && g_ios == 2);
+    CHECK(DmConsumerIsPreparedBy(&bus.Uart.Consumer, DRIVER));
 
     // clk_uart: the driver is asked whether it runs, and started once. The
     // phase output runs already and is only asked about.
     CHECK(g_driver.GetEnabled[CLOCK_UART] == 1 && g_driver.Starts[CLOCK_UART] == 1);
     CHECK(g_driver.GetEnabled[CLOCK_SYS_PHASE] == 1 && g_driver.Starts[CLOCK_SYS_PHASE] == 0);
     CHECK(g_driver.Running[CLOCK_UART] && g_driver.Requests == 3);
-    CHECK(DmDependencyUsers(bus.Clock.Firmware.NodeOffset) == 2);
+    CHECK(DmDependencyUsers(bus.Clock.Firmware.NodeOffset, FdtPlatformClock) == 2);
+    CHECK(DmDependencyUsers(bus.Gpio.Firmware.NodeOffset, FdtPlatformPins) == 1);
 
-    // GPIO 14 (TX, no bias) and 15 (RX, pull-up): pad first, then function
-    // 4 with the overrides back to the function. Other bits stay.
-    CHECK(g_writes == PIN_STEPS_PER_LINE * 2U);
-    CHECK(g_writeLog[0].Range == PADS && g_writeLog[0].Offset == RP1_PADS_GPIO(0U, 14U));
-    CHECK(g_writeLog[1].Range == GPIO && g_writeLog[1].Offset == RP1_GPIO_CTRL(0U, 14U));
-    CHECK(g_writeLog[2].Range == PADS && g_writeLog[2].Offset == RP1_PADS_GPIO(0U, 15U));
-    CHECK(g_writeLog[3].Range == GPIO && g_writeLog[3].Offset == RP1_GPIO_CTRL(0U, 15U));
-    pad = g_registers[PADS][RP1_PADS_GPIO(0U, 14U) / 4];
-    CHECK(pad == (RP1_PADS_INPUT_ENABLE | RP1_PADS_PULL_NONE | 0x2U));
-    pad = g_registers[PADS][RP1_PADS_GPIO(0U, 15U) / 4];
-    CHECK(pad == (RP1_PADS_INPUT_ENABLE | RP1_PADS_PULL_UP | 0x2U));
-    ctrl = g_registers[GPIO][RP1_GPIO_CTRL(0U, 14U) / 4];
-    CHECK(ctrl == (RP1_GPIO_CTRL_FUNCSEL_UART0 | 0x30000U));
-    CHECK(g_registers[GPIO][RP1_GPIO_CTRL(0U, 16U) / 4] == g_original[GPIO][RP1_GPIO_CTRL(0U, 16U) / 4]);
+    // The clocks come first in the plan, then the pin state. Its pins go to
+    // the driver in tree order with the strings of the tree: GPIO 14 (TX, no
+    // bias) and GPIO 15 (RX, pull-up), both with the function "uart0".
+    CHECK(g_driver.CallCount == 3 && g_driver.PinRequests == 2);
+    CHECK(__Logged(0, CallClockStart, CLOCK_UART));
+    CHECK(__Logged(1, CallApply, 14U) && g_driver.Calls[1].Value == FdtPinBiasNone);
+    CHECK(__Logged(2, CallApply, 15U) && g_driver.Calls[2].Value == FdtPinBiasPullUp);
+    CHECK(!strcmp(g_driver.Calls[1].Function, "uart0") && !strcmp(g_driver.Calls[2].Function, "uart0"));
+    CHECK(g_driver.Applied[14] && g_driver.Applied[15] && !g_driver.Applied[16]);
 
     // A second prepare is a no-op.
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && g_writes == 4 && g_driver.Requests == 3);
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && g_driver.CallCount == 3 && g_driver.Requests == 3);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStart) == OS_EOK);
 
     // The clock rate comes from the driver: clk_uart for clock 0 and the
@@ -969,8 +1165,9 @@ __TestPrepareAndStop(
     g_driver.RateStatus[CLOCK_UART] = OS_ETIMEOUT;
     CHECK(__AskClockRate(&bus.Uart, DRIVER, 0, &rate) == OS_ETIMEOUT && DmConsumerIsPrepared(&bus.Uart.Consumer));
     g_driver.RateStatus[CLOCK_UART] = OS_EOK;
-    // Other children have no clock rate here.
-    CHECK(__AskClockRate(&bus.Clock, DRIVER, 0, &rate) == OS_ENOTSUPPORTED);
+    // Other children have no plan, so they have no clock to name. The
+    // answer is the one a platform device without that clock gets.
+    CHECK(__AskClockRate(&bus.Clock, DRIVER, 0, &rate) == OS_ENOENT);
 
     // Interrupt reservations follow the preparing process.
     CHECK(Rp1ChildRequirePrepared(&bus.Uart, DRIVER) == OS_EOK);
@@ -984,7 +1181,7 @@ __TestPrepareAndStop(
     bus.Bus.Runtime = &bus.Runtime;
     bus.Runtime.Sources[25].Owner = &bus.Uart;
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EBUSY);
-    CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_writes == 4 && g_driver.Stops[CLOCK_UART] == 0);
+    CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_driver.CallCount == 3);
     bus.Runtime.Sources[25].Owner = NULL;
 
     // During removal, prepare and start are refused, stop still works.
@@ -992,69 +1189,89 @@ __TestPrepareAndStop(
     CHECK(Rp1ChildRequirePrepared(&bus.Uart, DRIVER) == OS_EBUSY);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStart) == OS_EBUSY);
 
-    // Stop puts every register back and stops clk_uart. The owner keeps its
-    // mappings.
+    // Stop gives back the pins in reverse order, then stops clk_uart.
     bus.Bus.Runtime = NULL;
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
     __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_ios == 2 && g_driver.Stops[CLOCK_UART] == 1 && g_driver.Stops[CLOCK_SYS_PHASE] == 0);
-
-    // Stop restored in reverse order: the pins first, the clock last.
-    CHECK(g_writes == 8 && g_driver.StopRequestWrites == 8);
-    CHECK(g_writeLog[4].Range == GPIO && g_writeLog[4].Offset == RP1_GPIO_CTRL(0U, 15U));
-    CHECK(g_writeLog[7].Range == PADS && g_writeLog[7].Offset == RP1_PADS_GPIO(0U, 14U));
+    CHECK(g_driver.Stops[CLOCK_UART] == 1 && g_driver.Stops[CLOCK_SYS_PHASE] == 0);
+    CHECK(g_driver.CallCount == 6);
+    CHECK(__Logged(3, CallRestore, 15U) && __Logged(4, CallRestore, 14U) && __Logged(5, CallClockStop, CLOCK_UART));
     bus.Bus.State = Rp1BusRunning;
-
-    // A failed unmap keeps the owner's record for a retry. The owner is
-    // unregistered by then, and the second call finishes the removal.
-    g_failRelease = 1;
-    CHECK(Rp1PinsRemove(&bus.Bus) == OS_EBUSY && bus.Bus.Pins != NULL);
-    CHECK(Rp1PinsRemove(&bus.Bus) == OS_EOK && bus.Bus.Pins == NULL);
     __EndBus(&bus);
     printf("RP1 UART prepare and stop: passed\n");
 }
 
 static void
-__TestFailedWrites(
+__TestFailedPinRequests(
     _In_ struct __SerialNodes* nodes)
 {
     struct __Bus bus;
-    unsigned int failure;
 
-    // A failed write at any step undoes every step before it, including the
-    // failed one, stops the clock again and leaves no mapping behind.
-    for (failure = 1; failure <= PIN_STEPS_PER_LINE * 2U; failure++) {
+    // A failed apply at either pin gives back the pins applied before it, in
+    // reverse order, stops the clock again and leaves no token. The error of
+    // the driver reaches the UART driver.
+    for (unsigned int failure = 1; failure <= 2; failure++) {
         __BuildBus(&bus, nodes);
         __StartBus(&bus);
-        __ResetRegisters();
-        g_failWrite = failure;
-        CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EUNKNOWN);
+        g_driver.FailApply = failure;
+        g_driver.FailStatus = OS_ETIMEOUT;
+        CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ETIMEOUT);
         __CheckUnchanged(&bus, &bus.Uart);
-        CHECK(g_driver.Stops[CLOCK_UART] == 1);
+        CHECK(g_driver.Applies == failure && g_driver.Restores == failure - 1U);
+        if (failure == 2) {
+            CHECK(__Logged(3, CallRestore, 14U));
+        }
+        CHECK(__Logged(g_driver.CallCount - 1U, CallClockStop, CLOCK_UART));
         __EndBus(&bus);
     }
 
-    // A write whose readback differs counts as failed too. The pad write of
-    // GPIO 15 (step 3) is the one that does not land.
+    // A pin the driver refuses with OS_ENOTSUPPORTED is a failed request,
+    // so the prepare reports OS_EDEVFAULT.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
-    g_dropWrite = 3;
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EUNKNOWN);
+    g_driver.FailApply = 2;
+    g_driver.FailStatus = OS_ENOTSUPPORTED;
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EDEVFAULT);
     __CheckUnchanged(&bus, &bus.Uart);
     __EndBus(&bus);
 
-    // An RP1 that is not C0 (here the chip ID of B0) is refused before
-    // anything is mapped or asked.
+    // The second apply fails and the restore of the first pin fails too.
+    // The prepare reports the error of the restore, as GPIO 14 stays applied.
+    // The next prepare restores it first and applies both pins again.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
+    g_driver.FailApply = 2;
+    g_driver.FailRestore = 1;
+    g_driver.FailStatus = OS_EUNKNOWN;
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EUNKNOWN);
+    CHECK(bus.Uart.Consumer.Preparation == NULL && g_driver.Applied[14] && !g_driver.Running[CLOCK_UART]);
+    __DriverClearLog();
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(__Logged(1, CallRestore, 14U) && __Logged(2, CallApply, 14U) && __Logged(3, CallApply, 15U));
+    CHECK(g_driver.Applied[14] && g_driver.Applied[15]);
+
+    // A stop whose restore of GPIO 15 fails keeps the pin state, and the
+    // clock with it. The next stop restores both pins, then the clock.
+    __DriverClearLog();
+    g_driver.FailRestore = 1;
+    g_driver.FailStatus = OS_ETIMEOUT;
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_ETIMEOUT);
+    CHECK(g_driver.Running[CLOCK_UART] && g_driver.Applied[15] && bus.Uart.Consumer.Preparation != NULL);
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    CHECK(__Logged(1, CallRestore, 15U) && __Logged(2, CallRestore, 14U) && __Logged(3, CallClockStop, CLOCK_UART));
+    __CheckUnchanged(&bus, &bus.Uart);
+    __EndBus(&bus);
+
+    // An RP1 that is not C0 (here the chip ID of B0) is refused before any
+    // request goes to the driver.
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
     bus.Bus.ChipId = 0x10001927;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
     __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_ios == 0 && g_driver.Requests == 0);
+    CHECK(g_driver.Requests == 0 && g_driver.PinRequests == 0);
     __EndBus(&bus);
-    printf("RP1 UART failed writes: passed\n");
+    printf("RP1 UART failed pin requests: passed\n");
 }
 
 static void
@@ -1069,7 +1286,6 @@ __TestFailedDriver(
     // controller still works, as the driver answered.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     g_driver.GetEnabledStatus[CLOCK_UART] = OS_EUNKNOWN;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EUNKNOWN);
     __CheckUnchanged(&bus, &bus.Uart);
@@ -1081,7 +1297,7 @@ __TestFailedDriver(
     g_driver.StartStatus[CLOCK_UART] = OS_ENOTSUPPORTED;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EDEVFAULT);
     __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_driver.Starts[CLOCK_UART] == 1 && g_driver.Stops[CLOCK_UART] == 0 && g_writes == 0);
+    CHECK(g_driver.Starts[CLOCK_UART] == 1 && g_driver.Stops[CLOCK_UART] == 0 && g_driver.PinRequests == 0);
     g_driver.StartStatus[CLOCK_UART] = OS_EOK;
 
     // clk_uart starts, then the phase output fails. clk_uart is stopped again.
@@ -1098,18 +1314,31 @@ __TestFailedDriver(
     __CheckUnchanged(&bus, &bus.Uart);
     __EndBus(&bus);
 
-    // The driver is gone. The first request ends the controller, the
-    // prepare fails, and the ended record, which nobody uses, is freed with
-    // the request. The UART waits for a clock owner again.
+    // The driver is gone. The first clock request ends the clock
+    // controller, the prepare fails, and the ended record, which nobody
+    // uses, is freed with the request. The UART waits for a clock owner
+    // again.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
-    g_driver.Gone = 1;
+    g_driver.ClockGone = 1;
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ECONNABORTED);
     CHECK(g_driver.Requests == 1 && bus.Uart.Consumer.Preparation == NULL);
     CHECK(bus.Clock.Consumer.Controller == NULL && !__Registered(bus.Clock.Firmware.NodeOffset));
     CHECK(__Waits(&bus.Uart));
-    g_driver.Gone = 0;
+    g_driver.ClockGone = 0;
+    __EndBus(&bus);
+
+    // The same for the GPIO block. The first pin request ends its
+    // controller, clk_uart is stopped again, and the UART waits for a pin
+    // owner.
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    g_driver.GpioGone = 1;
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ECONNABORTED);
+    CHECK(g_driver.PinRequests == 1 && bus.Uart.Consumer.Preparation == NULL && !g_driver.Running[CLOCK_UART]);
+    CHECK(bus.Gpio.Consumer.Controller == NULL && !__Registered(bus.Gpio.Firmware.NodeOffset));
+    CHECK(__Waits(&bus.Uart));
+    g_driver.GpioGone = 0;
     __EndBus(&bus);
     printf("RP1 UART failed driver requests: passed\n");
 }
@@ -1124,7 +1353,6 @@ __TestFirmwareVariants(
     struct FdtResources  savedEntry;
     struct FdtProperty   uartProperties[32];
     struct FdtProperty   entryProperties[32];
-    struct FdtResources  rxEntry;
     struct FdtResources* flowEntry;
     struct FdtResources  savedFlowEntry;
     struct __Bus         bus;
@@ -1133,7 +1361,6 @@ __TestFirmwareVariants(
     const char           names[] = "apb_pclk\0uartclk";
 
     // Locate the RX entry of the TX/RX group to change its properties.
-    memset(&rxEntry, 0, sizeof(rxEntry));
     entry = NULL;
     for (uint32_t offset = nodes->Pins->NodeOffset + 1; entry == NULL; offset++) {
         const struct FdtResources* candidate = FdtTreeNode(nodes->Tree, offset);
@@ -1156,67 +1383,35 @@ __TestFirmwareVariants(
     }
     savedFlowEntry = *flowEntry;
 
-    // Clock names in another order. Refused before anything is mapped or
-    // asked.
+    // Clock names in another order. Refused before any request.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     memcpy(uartProperties, uart->View.Properties, uart->View.PropertyCount * sizeof(*uartProperties));
     __SetProperty(uart, uartProperties, "clock-names", names, sizeof(names));
     uart->ClockNames = (const uint8_t*)names;
     uart->ClockNamesLength = sizeof(names);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
     __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_ios == 0 && g_driver.Requests == 0);
+    CHECK(g_driver.Requests == 0 && g_driver.PinRequests == 0);
     *uart = savedUart;
 
-    // Another function on the RX line. The clock that was started for the
-    // device is stopped again when its pin state is refused.
+    // TX named twice, and two biases on one entry. deviced refuses the pin
+    // state before it asks the driver, and the clock that was started for
+    // the device is stopped again.
     memcpy(entryProperties, entry->View.Properties, entry->View.PropertyCount * sizeof(*entryProperties));
-    __SetProperty(entry, entryProperties, "function", "uart1", 6);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
-    __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_driver.Starts[CLOCK_UART] == 1 && g_driver.Stops[CLOCK_UART] == 1);
-    *entry = savedEntry;
-
-    // A line outside UART0, and a name that is not gpio<number>.
-    memcpy(entryProperties, entry->View.Properties, entry->View.PropertyCount * sizeof(*entryProperties));
-    __SetProperty(entry, entryProperties, "pins", "gpio20", 7);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
-    __SetProperty(entry, entryProperties, "pins", "gpio1x", 7);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
-    __SetProperty(entry, entryProperties, "pins", "gpio015", 8);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
-
-    // The GPIO function works on any RP1 line, here GPIO 37, which is pin 3
-    // of bank 2 (the Compute Module 5 Ethernet PHY interrupt line). A line
-    // past GPIO 53 does not exist.
-    __SetProperty(entry, entryProperties, "function", "gpio", 5);
-    __SetProperty(entry, entryProperties, "pins", "gpio54", 7);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
-    __CheckUnchanged(&bus, &bus.Uart);
-    __SetProperty(entry, entryProperties, "pins", "gpio37", 7);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK((g_registers[GPIO][RP1_GPIO_CTRL(2U, 3U) / 4] & RP1_GPIO_CTRL_FUNCSEL_MASK) == RP1_GPIO_CTRL_FUNCSEL_GPIO);
-    CHECK(g_registers[PADS][RP1_PADS_GPIO(2U, 3U) / 4] & RP1_PADS_INPUT_ENABLE);
-    CHECK((g_registers[GPIO][RP1_GPIO_CTRL(0U, 14U) / 4] & RP1_GPIO_CTRL_FUNCSEL_MASK) ==
-        RP1_GPIO_CTRL_FUNCSEL_UART0);
-    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
-    __CheckUnchanged(&bus, &bus.Uart);
-    __SetProperty(entry, entryProperties, "function", "uart0", 6);
-
-    // TX named twice, and two biases on one entry.
     __SetProperty(entry, entryProperties, "pins", "gpio14", 7);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
     __SetProperty(entry, entryProperties, "pins", "gpio15", 7);
     __SetProperty(entry, entryProperties, "bias-disable", "", 0);
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
     __CheckUnchanged(&bus, &bus.Uart);
+    CHECK(g_driver.PinRequests == 0 && g_driver.Starts[CLOCK_UART] == 2 && g_driver.Stops[CLOCK_UART] == 2);
     *entry = savedEntry;
     __EndBus(&bus);
 
     // Two groups, as the overlay names with its ctsrts option: all four
-    // lines get the UART function, CTS with a pull-up.
+    // lines go to the driver in tree order, CTS with a pull-up, and come
+    // back in reverse order.
     memcpy(uartProperties, uart->View.Properties, uart->View.PropertyCount * sizeof(*uartProperties));
     memcpy(groups, FdtProperty(&uart->View, "pinctrl-0", &length), 4);
     CHECK(length == 4);
@@ -1227,25 +1422,28 @@ __TestFirmwareVariants(
     __SetProperty(uart, uartProperties, "pinctrl-0", groups, sizeof(groups));
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(g_writes == PIN_STEPS_PER_LINE * 4U);
-    for (uint32_t pin = RP1_GPIO_UART0_FIRST; pin <= RP1_GPIO_UART0_LAST; pin++) {
-        CHECK((g_registers[GPIO][RP1_GPIO_CTRL(0U, pin) / 4] & RP1_GPIO_CTRL_FUNCSEL_MASK) ==
-            RP1_GPIO_CTRL_FUNCSEL_UART0);
+    CHECK(g_driver.Applies == 4);
+    for (uint32_t pin = 14U; pin <= 17U; pin++) {
+        CHECK(__Logged(pin - 13U, CallApply, pin) && !strcmp(g_driver.Functions[pin], "uart0"));
     }
-    CHECK((g_registers[PADS][RP1_PADS_GPIO(0U, 16U) / 4] & RP1_PADS_PULL_MASK) == RP1_PADS_PULL_UP);
+    CHECK(g_driver.Biases[16] == FdtPinBiasPullUp);
+    __DriverClearLog();
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    for (uint32_t pin = 14U; pin <= 17U; pin++) {
+        CHECK(__Logged(17U - pin, CallRestore, pin));
+    }
     __CheckUnchanged(&bus, &bus.Uart);
 
     // A line that both groups name is refused: the second pin state cannot
-    // take a line the first one has set. The first state and the clock are
-    // given back.
+    // take a line the first one holds. deviced refuses it before it asks the
+    // driver, and the first state and the clock are given back.
     memcpy(entryProperties, flowEntry->View.Properties,
         flowEntry->View.PropertyCount * sizeof(*entryProperties));
     __SetProperty(flowEntry, entryProperties, "pins", "gpio15", 7);
-    __ResetRegisters();
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
+    __DriverClearLog();
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EBUSY);
+    CHECK(g_driver.Applies == 2 && g_driver.Restores == 2);
     __CheckUnchanged(&bus, &bus.Uart);
     *flowEntry = savedFlowEntry;
     __EndBus(&bus);
@@ -1256,15 +1454,14 @@ __TestFirmwareVariants(
     __SetProperty(uart, uartProperties, "pinctrl-0", groups, sizeof(groups));
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(g_writes == PIN_STEPS_PER_LINE * 2U);
+    CHECK(g_driver.Applies == 2 && DmDependencyUsers(bus.Gpio.Firmware.NodeOffset, FdtPlatformPins) == 2);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
-    CHECK(g_writes == 2U * PIN_STEPS_PER_LINE * 2U);
+    CHECK(g_driver.Restores == 2);
     __CheckUnchanged(&bus, &bus.Uart);
     __EndBus(&bus);
 
-    // Without a pin state only the clock is started, and nothing is mapped.
+    // Without a pin state only the clock is started.
     uart->View.PropertyCount = 0;
     for (uint32_t i = 0; i < savedUart.View.PropertyCount; i++) {
         if (strncmp(savedUart.View.Properties[i].Name, "pinctrl-", 8) != 0) {
@@ -1274,25 +1471,12 @@ __TestFirmwareVariants(
     uart->View.Properties = uartProperties;
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    CHECK(g_writes == 0 && g_ios == 0 && g_driver.Running[CLOCK_UART]);
+    CHECK(g_driver.PinRequests == 0 && g_driver.Running[CLOCK_UART]);
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
     __CheckUnchanged(&bus, &bus.Uart);
     __EndBus(&bus);
     *uart = savedUart;
-
-    // A GPIO block whose pad range ends just before the pad of GPIO 15 (RX)
-    // is refused after the clock was started, and the clock is stopped
-    // again. The range must reach the highest line of the pin state.
-    __BuildBus(&bus, nodes);
-    __StartBus(&bus);
-    __ResetRegisters();
-    bus.Gpio.Firmware.Registers[2].Length = RP1_PADS_GPIO(0U, 15U);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EINVALPARAMS);
-    __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_driver.Stops[CLOCK_UART] == 1);
-    __EndBus(&bus);
     printf("RP1 UART firmware variants: passed\n");
 }
 
@@ -1327,7 +1511,6 @@ __TestSharedClock(
     __SetFirmware(&second, nodes->SecondUart);
     bus.Mac.Next = &second;
     __StartBus(&bus);
-    __ResetRegisters();
 
     // Both share clk_uart. The first UART has the driver start it, and the
     // second one only joins: the driver is not asked again.
@@ -1335,14 +1518,14 @@ __TestSharedClock(
     CHECK(g_driver.GetEnabled[CLOCK_UART] == 1 && g_driver.Starts[CLOCK_UART] == 1);
     CHECK(__Stage(&second, OTHER, DevicePrepare) == OS_EOK);
     CHECK(g_driver.GetEnabled[CLOCK_UART] == 1 && g_driver.Starts[CLOCK_UART] == 1);
-    CHECK(g_writes == PIN_STEPS_PER_LINE * 2U && g_ios == 2);
-    CHECK(DmDependencyUsers(bus.Clock.Firmware.NodeOffset) == 4);
+    CHECK(g_driver.Applies == 2);
+    CHECK(DmDependencyUsers(bus.Clock.Firmware.NodeOffset, FdtPlatformClock) == 4);
     CHECK(__AskClockRate(&second, OTHER, 0, &rate) == OS_EOK && rate == UART_RATE);
 
     // When the first UART stops, its pins go back, and the clock keeps
     // running for the second one.
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
-    CHECK(g_writes == 2U * PIN_STEPS_PER_LINE * 2U);
+    CHECK(g_driver.Restores == 2);
     CHECK(g_driver.Stops[CLOCK_UART] == 0 && g_driver.Running[CLOCK_UART]);
     CHECK(__AskClockRate(&second, OTHER, 0, &rate) == OS_EOK && rate == UART_RATE);
 
@@ -1364,7 +1547,6 @@ __TestDisabledNode(
 
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOENT);
     __CheckUnchanged(&bus, &bus.Uart);
     __EndBus(&bus);
@@ -1381,11 +1563,11 @@ __TestControllerRequests(
 
     __BuildBus(&bus, nodes);
     __CollectBus(&bus);
-    __ResetRegisters();
+    __EnableGpio(&bus);
     clockNode = bus.Clock.Firmware.NodeOffset;
 
-    // Without a clock owner the UART waits, and its prepare fails before
-    // anything is mapped.
+    // The pin owner is there. Without a clock owner the UART waits, and its
+    // prepare fails before any request.
     CHECK(__Waits(&bus.Uart) && !__Waits(&bus.Clock) && !__Waits(&bus.Gpio));
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
     __CheckUnchanged(&bus, &bus.Uart);
@@ -1396,14 +1578,26 @@ __TestControllerRequests(
     CHECK(__Controller(&bus.Clock, OTHER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) ==
         OS_EPERMISSIONS);
 
-    // Only the clock kind is accepted on the RP1 bus, alone or with others.
-    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) ==
-        OS_ENOTSUPPORTED);
+    // The firmware, I2C, reset and power domain kinds are refused on the RP1
+    // bus, alone or with others. The GPIO kind passes the bus, but the clock node is no
+    // GPIO controller.
     CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE,
         DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE) == OS_ENOTSUPPORTED);
     CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_I2C) ==
         OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_RESET) ==
+        OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+        DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_RESET) == OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_POWER_DOMAIN) ==
+        OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_ENOENT);
     CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, 0) == OS_EINVALPARAMS);
+    // A bit that names no kind makes the mask invalid, with or without a
+    // kind next to it.
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, 0x80U) == OS_EINVALPARAMS);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+        DEVICE_CONTROLLER_CLOCK | 0x80U) == OS_EINVALPARAMS);
     CHECK(__Request(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, &body, 2) == OS_EINVALPARAMS);
     CHECK(__Request(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, NULL, sizeof(body)) == OS_EINVALPARAMS);
 
@@ -1425,14 +1619,14 @@ __TestControllerRequests(
     CHECK(__Stage(&bus.Clock, DRIVER, DeviceStop) == OS_EBUSY);
 
     // A disable while the UART holds clk_uart is refused, and the owner
-    // stays. Another process cannot disable it.
+    // stays. Another process cannot disable it, and a kind that is not
+    // enabled cannot be disabled.
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
     CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
     CHECK(__Registered(clockNode) && bus.Clock.Consumer.Controller != NULL);
     CHECK(__Controller(&bus.Clock, OTHER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) ==
         OS_EPERMISSIONS);
-    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) ==
-        OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) == OS_ENOENT);
 
     // During removal a disable still works, so the driver can give the
     // controller back. The UART stops first.
@@ -1452,6 +1646,103 @@ __TestControllerRequests(
 }
 
 static void
+__TestGpioControllerRequests(
+    _In_ struct __SerialNodes* nodes)
+{
+    uint32_t     gpioKinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS;
+    struct __Bus bus;
+    uint32_t     gpioNode;
+
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    __EnableClocks(&bus);
+    gpioNode = bus.Gpio.Firmware.NodeOffset;
+
+    // The clock owner is there. Without a pin owner the UART waits, and its
+    // prepare fails before any pin request, with clk_uart stopped again.
+    CHECK(__Waits(&bus.Uart) && !__Waits(&bus.Gpio));
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
+    __CheckUnchanged(&bus, &bus.Uart);
+    CHECK(g_driver.PinRequests == 0);
+
+    // The GPIO block must be prepared by the process that enables it.
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds) == OS_EBUSY);
+    CHECK(__Stage(&bus.Gpio, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(__Controller(&bus.Gpio, OTHER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds) == OS_EPERMISSIONS);
+
+    // The firmware and I2C kinds are refused, alone or with the GPIO kinds,
+    // and the enable leaves nothing behind.
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_FIRMWARE) ==
+        OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds | DEVICE_CONTROLLER_FIRMWARE) ==
+        OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_I2C) ==
+        OS_ENOTSUPPORTED);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds | DEVICE_CONTROLLER_I2C) ==
+        OS_ENOTSUPPORTED);
+    bus.Bus.State = Rp1BusRemoving;
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds) == OS_EBUSY);
+    bus.Bus.State = Rp1BusRunning;
+    CHECK(bus.Gpio.Consumer.Controller == NULL && !__Registered(gpioNode));
+    DmDependencyLock();
+    CHECK(!DmGpioIsReady(gpioNode));
+    DmDependencyUnlock();
+
+    // The driver of the GPIO block enables both kinds. The GPIO node gets
+    // the pin owner, its lines can be driven, and the UART stops waiting.
+    // No request goes to the driver yet.
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds) == OS_EOK);
+    CHECK(bus.Gpio.Consumer.Controller != NULL && bus.Gpio.Consumer.Controller->Kinds == gpioKinds);
+    CHECK(bus.Gpio.Consumer.Controller->Target.DeviceId == bus.Gpio.DeviceId);
+    CHECK(bus.Gpio.Consumer.Controller->PinsNode == gpioNode && bus.Gpio.Consumer.Controller->GpioNode == gpioNode);
+    CHECK(__Registered(gpioNode) && !__Waits(&bus.Uart) && g_driver.PinRequests == 0);
+    DmDependencyLock();
+    CHECK(DmGpioIsReady(gpioNode));
+    DmDependencyUnlock();
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EEXISTS);
+
+    // The GPIO block stays prepared while it works as a controller.
+    CHECK(__Stage(&bus.Gpio, DRIVER, DeviceStop) == OS_EBUSY);
+
+    // While the UART holds its pin state, the pin kind cannot be disabled,
+    // alone or with the GPIO kind, and the owner stays. Another process
+    // cannot disable either kind.
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(Rp1ChildControllerInUse(&bus.Gpio));
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, gpioKinds) == OS_EBUSY);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_PINS) == OS_EBUSY);
+    CHECK(__Controller(&bus.Gpio, OTHER, OSIOCTLREQUEST_CONTROLLER_DISABLE, gpioKinds) == OS_EPERMISSIONS);
+    CHECK(__Registered(gpioNode) && bus.Gpio.Consumer.Controller->Kinds == gpioKinds);
+
+    // Once the UART has stopped, the driver gives both kinds back. The UART
+    // waits for a pin owner again.
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    __CheckUnchanged(&bus, &bus.Uart);
+    CHECK(!Rp1ChildControllerInUse(&bus.Gpio));
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, gpioKinds) == OS_EOK);
+    CHECK(bus.Gpio.Consumer.Controller == NULL && !__Registered(gpioNode) && __Waits(&bus.Uart));
+    __EndBus(&bus);
+    printf("RP1 GPIO block controller requests: passed\n");
+}
+
+// Publishes the four children of a collected bus with no owner registered.
+// Every child that needs one waits.
+static void
+__PublishBus(
+    _InOut_ struct __Bus*              bus,
+    _InOut_ struct DmPublicationGroup* group)
+{
+    for (struct Rp1Child* child = bus->Bus.Children; child != NULL; child = child->Next) {
+        child->DeviceId = UUID_INVALID;
+    }
+    g_publishedCount = 0;
+    g_boundCount = 0;
+    CHECK(Rp1BusPublish(&bus->Bus, &bus->Parent, group) == OS_EOK && g_publishedCount == 4);
+    g_clockDeviceId = bus->Clock.DeviceId;
+    g_gpioDeviceId = bus->Gpio.DeviceId;
+}
+
+static void
 __TestWaitingRelease(
     _In_ struct __SerialNodes* nodes)
 {
@@ -1460,34 +1751,36 @@ __TestWaitingRelease(
 
     __BuildBus(&bus, nodes);
     __CollectBus(&bus);
-    for (struct Rp1Child* child = bus.Bus.Children; child != NULL; child = child->Next) {
-        child->DeviceId = UUID_INVALID;
-    }
-    g_publishedCount = 0;
-    g_boundCount = 0;
 
-    // Without a clock owner, the UART and the Ethernet MAC are published
-    // without a driver. The clock block and the GPIO block are bound with
-    // the rest of the group.
-    CHECK(Rp1BusPublish(&bus.Bus, &bus.Parent, &group) == OS_EOK && g_publishedCount == 4);
+    // Without any owner, the UART and the Ethernet MAC are published without
+    // a driver. The clock block and the GPIO block are bound with the rest of
+    // the group.
+    __PublishBus(&bus, &group);
     CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(bus.Uart.DeviceId));
     CHECK(bus.Mac.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(bus.Mac.DeviceId));
     CHECK(bus.Clock.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Clock.DeviceId));
     CHECK(bus.Gpio.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Gpio.DeviceId));
 
-    // The rp1 driver binds to the clock block and enables it. A job that
-    // could not be queued leaves both children waiting.
-    g_clockDeviceId = bus.Clock.DeviceId;
-    g_jobsFail = 1;
+    // The clock block comes first. The UART still misses its pin state, and
+    // the MAC the controller of its PHY reset line, so both keep waiting.
     __EnableClocks(&bus);
+    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && bus.Mac.Binding == Rp1ChildBindingWaiting);
+    CHECK(g_jobCount == 0);
+
+    // The GPIO block comes last and releases both. A job that could not be
+    // queued leaves both children waiting.
+    g_jobsFail = 1;
+    __EnableGpio(&bus);
     g_jobsFail = 0;
     CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && bus.Mac.Binding == Rp1ChildBindingWaiting);
     CHECK(g_jobCount == 0 && g_boundCount == 0);
-    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+        DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EOK);
 
     // The next enable releases them. The answer to the enable comes first:
     // the children are bound by the jobs, not inside the request.
-    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+        DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EOK);
     CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && bus.Mac.Binding == Rp1ChildBindingAllowed);
     CHECK(g_jobCount == 2 && g_boundCount == 0);
     __RunJobs();
@@ -1498,7 +1791,7 @@ __TestWaitingRelease(
     CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     CHECK(g_jobCount == 0 && g_boundCount == 2);
 
-    // Published again while the clock owner is registered, nothing waits.
+    // Published again while every owner is registered, nothing waits.
     for (struct Rp1Child* child = bus.Bus.Children; child != NULL; child = child->Next) {
         child->DeviceId = UUID_INVALID;
     }
@@ -1506,23 +1799,127 @@ __TestWaitingRelease(
     CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
     CHECK(bus.Mac.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Mac.DeviceId));
     __EndBus(&bus);
-    printf("RP1 children waiting for the clock block: passed\n");
+
+    // The other order: the GPIO block first leaves both children waiting for
+    // their clocks, and the clock block releases them.
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    __PublishBus(&bus, &group);
+    __EnableGpio(&bus);
+    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && bus.Mac.Binding == Rp1ChildBindingWaiting);
+    CHECK(g_jobCount == 0);
+    __EnableClocks(&bus);
+    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && bus.Mac.Binding == Rp1ChildBindingAllowed);
+    CHECK(g_jobCount == 2);
+    __RunJobs();
+    CHECK(g_boundCount == 2 && g_bound[0] == bus.Uart.DeviceId && g_bound[1] == bus.Mac.DeviceId);
+    __EndBus(&bus);
+
+    // Published while the clocks and the pin states have their owners but
+    // the GPIO block works as a pin controller only: the UART goes to its
+    // driver with the group, and the MAC waits for the controller of its PHY
+    // reset line, which the GPIO kind brings.
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    __EnableClocks(&bus);
+    CHECK(__Stage(&bus.Gpio, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    __PublishBus(&bus, &group);
+    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
+    CHECK(bus.Mac.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(bus.Mac.DeviceId));
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
+    CHECK(bus.Mac.Binding == Rp1ChildBindingAllowed && g_jobCount == 1);
+    __RunJobs();
+    CHECK(g_boundCount == 1 && g_bound[0] == bus.Mac.DeviceId);
+    __EndBus(&bus);
+    printf("RP1 children waiting for the clock block and the GPIO block: passed\n");
+}
+
+static unsigned int g_otherBusCalls;
+static unsigned int g_sameBusCalls;
+static void*        g_otherBusContext;
+static void*        g_sameBusContext;
+
+static void
+__OtherBusRelease(
+    _In_ void* context)
+{
+    CHECK(context == g_otherBusContext);
+    g_otherBusCalls++;
+}
+
+static void
+__SameBusRelease(
+    _In_ void* context)
+{
+    CHECK(context == g_sameBusContext);
+    g_sameBusCalls++;
+}
+
+static void
+__TestCrossBusWaitingRelease(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct DmWaitingBusListener sameListener = { 0 };
+    struct DmWaitingBusListener otherListener = { 0 };
+    struct __Bus                bus;
+    int                         otherBusMarker = 0;
+
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    g_otherBusCalls = 0;
+    g_sameBusCalls = 0;
+    g_sameBusContext = &bus.Bus;
+    g_otherBusContext = &otherBusMarker;
+    g_jobCount = 0;
+
+    DmWaitingRegisterBus(&sameListener, __SameBusRelease, &bus.Bus);
+    DmWaitingRegisterBus(&otherListener, __OtherBusRelease, &otherBusMarker);
+
+    // Enabling a controller on this bus must notify the other bus asynchronously
+    // without calling this bus's cross-bus callback.
+    __EnableClocks(&bus);
+    CHECK(g_otherBusCalls == 0 && g_sameBusCalls == 0 && g_jobCount >= 1);
+    __RunJobs();
+    CHECK(g_otherBusCalls == 1 && g_sameBusCalls == 0);
+
+    // The GPIO block notifies the other bus as well. The camera regulators
+    // of the Pi 5 are platform devices that need its lines.
+    __EnableGpio(&bus);
+    CHECK(g_otherBusCalls == 1 && g_jobCount >= 1);
+    __RunJobs();
+    CHECK(g_otherBusCalls == 2 && g_sameBusCalls == 0);
+
+    // After unregistering the other bus, only one bus remains so no extra
+    // cross-bus notification job is queued.
+    DmWaitingUnregisterBus(&otherListener);
+    CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    g_jobCount = 0;
+    __EnableClocks(&bus);
+    CHECK(g_jobCount == 0);
+    __RunJobs();
+    CHECK(g_otherBusCalls == 2 && g_sameBusCalls == 0);
+
+    DmWaitingUnregisterBus(&sameListener);
+    __EndBus(&bus);
+    printf("Cross-bus waiting release: passed\n");
 }
 
 static void
 __TestRemoval(
     _In_ struct __SerialNodes* nodes)
 {
+    uint32_t        gpioKinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS;
     struct __Bus    bus;
     struct Rp1Bus   other;
     struct Rp1Child outside;
     uint64_t        rate;
     unsigned int    requests;
 
-    // A UART of another bus uses the clock block of this one.
+    // A UART of another bus uses the clock block and the GPIO block of this
+    // one.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    __ResetRegisters();
     other = (struct Rp1Bus) {
         .Host = &bus.Host, .Parent = &bus.Parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0
     };
@@ -1532,15 +1929,42 @@ __TestRemoval(
     __SetFirmware(&outside, nodes->Uart);
     CHECK(Rp1ChildDependenciesCollect(&outside) == OS_EOK);
     CHECK(__Stage(&outside, DRIVER, DevicePrepare) == OS_EOK && g_driver.Running[CLOCK_UART]);
+    CHECK(g_driver.Applied[14] && g_driver.Applied[15]);
 
-    // The bus cannot be removed while the controller has a user, and the
-    // driver cannot disable it.
-    CHECK(Rp1ChildControllerInUse(&bus.Clock) && !Rp1ChildControllerInUse(&bus.Uart));
+    // The bus cannot be removed while either controller has a user, and the
+    // driver cannot disable them.
+    CHECK(Rp1ChildControllerInUse(&bus.Clock) && Rp1ChildControllerInUse(&bus.Gpio));
+    CHECK(!Rp1ChildControllerInUse(&bus.Uart));
     CHECK(Rp1RuntimePrepareRemoval(&bus.Bus) == OS_EBUSY && bus.Bus.State == Rp1BusRunning);
     CHECK(__Controller(&bus.Clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, gpioKinds) == OS_EBUSY);
+
+    // Once the UART of the other bus has stopped, neither controller has a
+    // user and the removal can be prepared.
     CHECK(__Stage(&outside, DRIVER, DeviceStop) == OS_EOK);
-    CHECK(!Rp1ChildControllerInUse(&bus.Clock));
+    CHECK(!Rp1ChildControllerInUse(&bus.Clock) && !Rp1ChildControllerInUse(&bus.Gpio));
     CHECK(Rp1RuntimePrepareRemoval(&bus.Bus) == OS_EOK);
+    bus.Bus.State = Rp1BusRunning;
+
+    // The registry removes the GPIO block while the UART holds its pin
+    // state. The controller ends, the UART's stop sends no restore, and the
+    // record is freed with the stop. The rp1 driver restores its pins in its
+    // own teardown.
+    CHECK(__Stage(&outside, DRIVER, DevicePrepare) == OS_EOK);
+    atomic_store(&bus.Bus.HostBusReferences, 1);
+    g_rp1ChildBusOperations.Release(&bus.Gpio);
+    CHECK(atomic_load(&bus.Bus.HostBusReferences) == 0 && !g_dependencyLockHeld && g_busLocks == 0);
+    CHECK(bus.Gpio.Consumer.Controller != NULL && bus.Gpio.Consumer.Controller->State == DmControllerEnded);
+    CHECK(Rp1ChildControllerInUse(&bus.Gpio));
+    requests = g_driver.PinRequests;
+    CHECK(__Stage(&outside, DRIVER, DeviceStop) == OS_EOK && g_driver.PinRequests == requests);
+    CHECK(bus.Gpio.Consumer.Controller == NULL && !__Registered(bus.Gpio.Firmware.NodeOffset));
+    CHECK(!Rp1ChildControllerInUse(&bus.Gpio));
+    g_driver.Applied[14] = g_driver.Applied[15] = 0;
+
+    // The UART can no longer be prepared: it waits for a pin owner.
+    CHECK(__Waits(&outside));
+    __EnableGpio(&bus);
 
     // The registry removes the clock block while the UART holds clk_uart.
     // The controller ends, so the UART's requests get an answer at once and
@@ -1548,20 +1972,19 @@ __TestRemoval(
     CHECK(__Stage(&outside, DRIVER, DevicePrepare) == OS_EOK);
     atomic_store(&bus.Bus.HostBusReferences, 1);
     g_rp1ChildBusOperations.Release(&bus.Clock);
-    CHECK(atomic_load(&bus.Bus.HostBusReferences) == 0 && !g_dependencyLockHeld && g_busLocks == 0);
     CHECK(bus.Clock.Consumer.Controller != NULL && bus.Clock.Consumer.Controller->State == DmControllerEnded);
     requests = g_driver.Requests;
     CHECK(__AskClockRate(&outside, DRIVER, 0, &rate) == OS_ENOTCONNECTED && g_driver.Requests == requests);
 
     // The ended controller still counts as in use, until the UART stops.
-    // The stop sends nothing, and the record is freed with it.
+    // The stop sends no clock request, and the record is freed with it.
     CHECK(Rp1ChildControllerInUse(&bus.Clock));
     CHECK(__Stage(&outside, DRIVER, DeviceStop) == OS_EOK && g_driver.Requests == requests);
     CHECK(bus.Clock.Consumer.Controller == NULL && !__Registered(bus.Clock.Firmware.NodeOffset));
     CHECK(!Rp1ChildControllerInUse(&bus.Clock));
     CHECK(Rp1ChildResourcesDestroy(&outside) == OS_EOK);
     __EndBus(&bus);
-    printf("RP1 clock block removal: passed\n");
+    printf("RP1 clock block and GPIO block removal: passed\n");
 }
 
 // Copies a modelled child into memory that Rp1BusDestroy frees.
@@ -1575,6 +1998,7 @@ __HeapChild(
 
     CHECK(child != NULL);
     child->Firmware = model->Firmware;
+    child->DeviceId = model->DeviceId;
     child->Bus = bus;
     child->Next = next;
     return child;
@@ -1584,38 +2008,41 @@ static void
 __TestDestroy(
     _In_ struct __SerialNodes* nodes)
 {
+    uint32_t         gpioKinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS;
     struct __Bus     model;
     struct Rp1Bus*   bus;
     struct Rp1Child* uart;
     struct Rp1Child* clock;
+    struct Rp1Child* gpio;
     struct Rp1Bus    other;
     struct Rp1Child  outside;
     unsigned int     requests;
+    unsigned int     pinRequests;
 
     for (int outsideUser = 0; outsideUser <= 1; outsideUser++) {
         // A bus that Rp1BusDestroy can free, with the UART, the clock block
-        // and the GPIO block. The rp1 driver enables the clock block, and the
+        // and the GPIO block. The rp1 driver enables both blocks, and the
         // UART driver prepares its UART and never stops it.
         __BuildBus(&model, nodes);
-        __ResetRegisters();
         bus = calloc(1, sizeof(struct Rp1Bus));
         CHECK(bus != NULL);
         *bus = model.Bus;
-        bus->Children = __HeapChild(&model.Gpio, bus, NULL);
-        clock = __HeapChild(&model.Clock, bus, bus->Children);
+        gpio = __HeapChild(&model.Gpio, bus, NULL);
+        clock = __HeapChild(&model.Clock, bus, gpio);
         uart = __HeapChild(&model.Uart, bus, clock);
         bus->Children = uart;
-        uart->DeviceId = 30;
-        clock->DeviceId = g_clockDeviceId;
         for (struct Rp1Child* child = bus->Children; child != NULL; child = child->Next) {
             CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
         }
-        CHECK(Rp1PinsRegister(bus) == OS_EOK);
         CHECK(__Stage(clock, DRIVER, DevicePrepare) == OS_EOK);
         CHECK(__Controller(clock, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+        CHECK(__Stage(gpio, DRIVER, DevicePrepare) == OS_EOK);
+        CHECK(__Controller(gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, gpioKinds) == OS_EOK);
         CHECK(__Stage(uart, DRIVER, DevicePrepare) == OS_EOK && g_driver.Running[CLOCK_UART]);
+        CHECK(g_driver.Applied[14] && g_driver.Applied[15]);
 
-        // In the second round a UART of another bus holds clk_uart as well.
+        // In the second round a UART of another bus holds clk_uart and the
+        // pin state as well.
         if (outsideUser) {
             other = (struct Rp1Bus) {
                 .Host = &model.Host, .Parent = &model.Parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0
@@ -1634,24 +2061,32 @@ __TestDestroy(
             child->DeviceId = UUID_INVALID;
         }
         requests = g_driver.Requests;
+        pinRequests = g_driver.PinRequests;
         if (outsideUser) {
-            // The controller ends before the UART gives back clk_uart, so
-            // the driver is not asked. The bus is kept for the other user.
+            // Both controllers end before the UART gives back clk_uart and
+            // its pin state, so the driver is not asked. The bus is kept for
+            // the other user.
             CHECK(Rp1BusDestroy(bus) == OS_EBUSY);
             CHECK(clock->Consumer.Controller != NULL && clock->Consumer.Controller->State == DmControllerEnded);
-            CHECK(uart->Consumer.Preparation == NULL && g_driver.Requests == requests);
-            CHECK(__Stage(&outside, DRIVER, DeviceStop) == OS_EOK && g_driver.Requests == requests);
+            CHECK(gpio->Consumer.Controller != NULL && gpio->Consumer.Controller->State == DmControllerEnded);
+            CHECK(uart->Consumer.Preparation == NULL);
+            CHECK(g_driver.Requests == requests && g_driver.PinRequests == pinRequests);
+            CHECK(__Stage(&outside, DRIVER, DeviceStop) == OS_EOK);
+            CHECK(g_driver.Requests == requests && g_driver.PinRequests == pinRequests);
             CHECK(Rp1ChildResourcesDestroy(&outside) == OS_EOK);
         }
 
-        // The controller ends before the UART gives back clk_uart, so the
-        // driver is not asked, and the record is freed before the children.
+        // Both controllers end before the UART gives back what it holds, so
+        // the driver is not asked, and the records are freed before the
+        // children. The rp1 driver restores its clocks and pins itself.
         CHECK(Rp1BusDestroy(bus) == OS_EOK);
-        CHECK(g_driver.Requests == requests && g_driver.Stops[CLOCK_UART] == 0);
-        CHECK(g_owners == NULL && g_controllers == NULL && g_ios == 0);
+        CHECK(g_driver.Requests == requests && g_driver.PinRequests == pinRequests);
+        CHECK(g_driver.Stops[CLOCK_UART] == 0 && g_driver.Restores == 0);
+        CHECK(g_owners == NULL && g_controllers == NULL);
         CHECK(!g_dependencyLockHeld && g_busLocks == 0);
+        g_driver.Applied[14] = g_driver.Applied[15] = 0;
     }
-    printf("RP1 bus destroy with a working clock block: passed\n");
+    printf("RP1 bus destroy with a working clock block and GPIO block: passed\n");
 }
 
 int
@@ -1686,12 +2121,14 @@ main(
     ((struct FdtResources*)nodes.Uart)->Disabled = 0;
 
     __TestPrepareAndStop(&nodes);
-    __TestFailedWrites(&nodes);
+    __TestFailedPinRequests(&nodes);
     __TestFailedDriver(&nodes);
     __TestFirmwareVariants(&nodes);
     __TestSharedClock(&nodes);
     __TestControllerRequests(&nodes);
+    __TestGpioControllerRequests(&nodes);
     __TestWaitingRelease(&nodes);
+    __TestCrossBusWaitingRelease(&nodes);
     __TestRemoval(&nodes);
     __TestDestroy(&nodes);
 

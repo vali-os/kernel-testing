@@ -13,7 +13,7 @@
  *   an open DMA context, as deviced's core checks it, and answers
  *   OS_ECANCELLED without one. It also needs a prepared device. DeviceStop and DevicePrepare are refused with OS_EBUSY
  *   while a DMA context is open or an interrupt line is reserved, as
- *   deviced's stage request does (PlatformDeviceSetStage). IdleCheck turns
+ *   deviced's stage request does (DmConsumerSetStage). IdleCheck turns
  *   that check off. No module test needs that. A DevicePrepare after a
  *   DeviceStop power cycles the register model.
  * - DeviceReset, as deviced's DmConsumerReset: refused with OS_EBUSY before

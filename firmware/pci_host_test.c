@@ -42,15 +42,14 @@ static void* __Rp1Calloc(size_t count, size_t size);
 #include "../../services/deviced/dependency/consumer/prepare.c"
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/dependency/consumer/requests.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
-#include "../../services/deviced/bus/rp1/steps.c"
-#include "../../services/deviced/bus/rp1/pins.c"
+#include "../../services/deviced/bus/rp1/waiting.c"
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
-#include "../../services/deviced/bus/rp1/ethernet.c"
 #include "../../services/deviced/bus/rp1/serial.c"
 #include "../../services/deviced/bus/pci/function-handlers.c"
 #include "../../services/deviced/bus/legacy/fixed.c"
@@ -3293,16 +3292,27 @@ main(
 }
 
 // The controllers of RP1 children and the release of the children that wait
-// for them are covered by rp1_serial_test.c. No child of these fixtures works
-// as a controller, and none is released, since nothing enables one.
+// for them are covered by rp1_serial_test.c, and the PHY reset by
+// ethernet_test.c. No child of these fixtures works as a controller, none is
+// released, since nothing enables one, and no GPIO controller works.
 oserr_t DmControllerControl(struct DmDependencyConsumer* consumer, uuid_t deviceId, uuid_t principal,
     enum OSIOCtlRequest request, void* buffer, size_t length)
 { (void)consumer; (void)deviceId; (void)principal; (void)request; (void)buffer; (void)length; CHECK(0); return OS_ENOTSUPPORTED; }
 void DmControllerEnd(struct DmDependencyConsumer* consumer) { CHECK(consumer->Controller == NULL); }
 void DmControllerCollect(void) { }
+int DmControllerInUse(const struct DmDependencyConsumer* consumer) { CHECK(consumer->Controller == NULL); return 0; }
 struct DmController* DmControllerFindAcpi(const char* path, uint32_t kind)
 { (void)path; (void)kind; CHECK(0); return NULL; }
-void Rp1WaitingRelease(struct Rp1Bus* bus) { (void)bus; CHECK(0); }
+uuid_t usched_job_queue(usched_task_fn entry, void* argument)
+{ (void)entry; (void)argument; CHECK(0); return UUID_INVALID; }
+int DmGpioIsReady(uint32_t controller) { (void)controller; return 0; }
+oserr_t DmPhyResetPulse(struct DmDependencyConsumer* consumer, const struct DeviceEthernetReset* reset)
+{ (void)consumer; (void)reset; CHECK(0); return OS_ENOTSUPPORTED; }
+void DmPhyResetRelease(struct DmDependencyConsumer* consumer) { CHECK(consumer->PhyReset.State == DmPhyResetIdle); }
+int DmPhyResetHasFailed(const struct DmDependencyConsumer* consumer)
+{ CHECK(consumer->PhyReset.State == DmPhyResetIdle); return 0; }
+int DmPhyResetWaits(const struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
+{ (void)consumer; (void)log; CHECK(0); return 0; }
 
 // This fixture exercises PCI publication and shared startup callbacks. Native
 // service tests verify the lifecycle lock and blocked-host admission separately.

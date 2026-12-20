@@ -137,12 +137,6 @@ with tempfile.TemporaryDirectory(prefix='vali-msd-start-') as directory:
              '        if (oserr == OS_EINPROGRESS) {\n            device->StatusBlock = NULL;\n',
              '        if (0) {\n            device->StatusBlock = NULL;\n',
              'status block the controller may still write reused'),
-            (functions, 'MSD_FUNCTIONS_SOURCE',
-             '    device->LastTransfer.Bytes = *bytesTransferredOut;\n', '',
-             'bytes of the last answered transfer not recorded'),
-            (bulk, 'MSD_BULK_SOURCE',
-             '    if ((oserr == OS_ETIMEOUT || oserr == OS_EINPROGRESS) && device->LastTransfer.Stage != NULL) {\n',
-             '    if (0) {\n', 'timeout line without the transfer answered before it'),
         ):
             text = source.read_text()
             assert text.count(before) == 1, before

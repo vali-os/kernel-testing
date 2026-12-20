@@ -115,18 +115,22 @@ __ResetStage(struct PlatformEntry* entry, enum DeviceStage stage)
     return DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage));
 }
 
-// Calls the platform handler directly, with the bus lock and the dependency
-// lock held as DmHandleIoctl holds them after its own checks of the caller,
-// so other principals and bad arguments reach it.
+// Calls the shared request handler directly with the rules of the platform
+// bus, with the bus lock held as the bus holds it after DmHandleIoctl has
+// checked the caller, so other principals and bad arguments reach it. The
+// handler takes the dependency lock itself.
 static oserr_t
 __ResetDirect(struct PlatformBus* bus, struct PlatformEntry* entry, uuid_t principal,
               const void* buffer, size_t length)
 {
-    oserr_t status;
+    struct DmConsumerRequestRules rules;
+    oserr_t                       status;
 
-    __TestLock(bus);
-    status = PlatformDeviceReset(entry, principal, buffer, length);
-    __TestUnlock(bus);
+    PlatformRequestRules(entry, &rules);
+    usched_mtx_lock(&bus->Lock);
+    status = DmConsumerRequest(&entry->Consumer, entry->DeviceId, principal, OSIOCTLREQUEST_DEVICE_RESET,
+                               (void*)buffer, length, &rules);
+    usched_mtx_unlock(&bus->Lock);
     return status;
 }
 
@@ -156,7 +160,7 @@ __ResetRequests(struct PlatformBus* bus)
     ownerNode = owner->Firmware.FirmwareNode;
     memset(&g_resetOwner, 0, sizeof(g_resetOwner));
     __TestLock(bus);
-    CHECK(DmDependencyRegister(ownerNode, &g_resetOwnerOperations, NULL) == OS_EOK);
+    CHECK(__TestRegisterKinds(ownerNode, &g_resetOwnerOperations) == OS_EOK);
     PlatformWaitingRelease(bus);
     __TestUnlock(bus);
     __ControllerJobsRun();
@@ -167,7 +171,7 @@ __ResetRequests(struct PlatformBus* bus)
 
     CHECK(__ResetStage(device, DevicePrepare) == OS_EOK);
     __ResetExpect("A9 A1 A2 A3 A4 A5");
-    CHECK(DmDependencyUsers(ownerNode) == 6);
+    CHECK(__TestOwnerUsers(ownerNode) == 6);
 
     // Another process, and a bad argument, are refused without a call.
     CHECK(__ResetDirect(bus, device, 2, &reserved, sizeof(reserved)) == OS_EPERMISSIONS);
@@ -184,7 +188,7 @@ __ResetRequests(struct PlatformBus* bus)
     __ResetExpect("");
     CHECK(__ResetRequest(device, 1) == OS_EOK);
     __ResetExpect("R5 R4 R3 A3 A4 A5");
-    CHECK(DmDependencyUsers(ownerNode) == 6);
+    CHECK(__TestOwnerUsers(ownerNode) == 6);
     CHECK(__ResetStage(device, DeviceStart) == OS_EOK);
     CHECK(__ResetRequest(device, 1) == OS_EOK);
     __ResetExpect("R5 R4 R3 A3 A4 A5");
@@ -194,25 +198,25 @@ __ResetRequests(struct PlatformBus* bus)
     g_resetOwner.FailRelease = 4;
     CHECK(__ResetRequest(device, 1) == OS_ETIMEOUT);
     __ResetExpect("R5 r4");
-    CHECK(DmDependencyUsers(ownerNode) == 5);
+    CHECK(__TestOwnerUsers(ownerNode) == 5);
     CHECK(__ResetStage(device, DeviceStart) == OS_EBUSY);
     CHECK(__ResetDirect(bus, device, 2, &reserved, sizeof(reserved)) == OS_EPERMISSIONS);
     __ResetExpect("");
     // The next reset releases what still holds a token and takes all back.
     CHECK(__ResetRequest(device, 1) == OS_EOK);
     __ResetExpect("R4 R3 A3 A4 A5");
-    CHECK(DmDependencyUsers(ownerNode) == 6);
+    CHECK(__TestOwnerUsers(ownerNode) == 6);
     CHECK(__ResetStage(device, DeviceStart) == OS_EOK);
 
     // A failed acquire after the release: resets 4 and 5 stay released.
     g_resetOwner.FailAcquire = 4;
     CHECK(__ResetRequest(device, 1) == OS_ETIMEOUT);
     __ResetExpect("R5 R4 R3 A3 a4");
-    CHECK(DmDependencyUsers(ownerNode) == 4);
+    CHECK(__TestOwnerUsers(ownerNode) == 4);
     CHECK(__ResetStage(device, DeviceStart) == OS_EBUSY);
     CHECK(__ResetRequest(device, 1) == OS_EOK);
     __ResetExpect("R3 A3 A4 A5");
-    CHECK(DmDependencyUsers(ownerNode) == 6);
+    CHECK(__TestOwnerUsers(ownerNode) == 6);
 
     // DeviceStop after a failed release releases each token once.
     g_resetOwner.FailRelease = 4;
@@ -221,7 +225,7 @@ __ResetRequests(struct PlatformBus* bus)
     __ResetInUse(device, 0);
     CHECK(__ResetStage(device, DeviceStop) == OS_EOK);
     __ResetExpect("R4 R3 R2 R1 R9");
-    CHECK(device->Consumer.Preparation == NULL && DmDependencyUsers(ownerNode) == 0);
+    CHECK(device->Consumer.Preparation == NULL && __TestOwnerUsers(ownerNode) == 0);
 
     // DeviceStop after a failed acquire releases each token once.
     CHECK(__ResetStage(device, DevicePrepare) == OS_EOK);
@@ -233,7 +237,7 @@ __ResetRequests(struct PlatformBus* bus)
     __ResetInUse(device, 0);
     CHECK(__ResetStage(device, DeviceStop) == OS_EOK);
     __ResetExpect("R3 R2 R1 R9");
-    CHECK(device->Consumer.Preparation == NULL && DmDependencyUsers(ownerNode) == 0);
+    CHECK(device->Consumer.Preparation == NULL && __TestOwnerUsers(ownerNode) == 0);
 
     // A preparation left part way by a failed DeviceStop is not prepared.
     CHECK(__ResetStage(device, DevicePrepare) == OS_EOK);
@@ -255,6 +259,6 @@ __ResetRequests(struct PlatformBus* bus)
     __ResetExpect("R2 R9");
 
     __TestLock(bus);
-    CHECK(DmDependencyUnregister(ownerNode) == OS_EOK);
+    CHECK(__TestUnregisterKinds(ownerNode) == OS_EOK);
     __TestUnlock(bus);
 }

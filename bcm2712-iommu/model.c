@@ -34,6 +34,8 @@ BCM2712Model_t g_bcm2712Model;
 char           g_lastError[512];
 char           g_firstError[512];
 char           g_lastWarning[512];
+size_t         g_warningCount;
+bool           g_interruptsDisabled;
 int            g_failHeapAfter;
 bool           g_noHeap;
 bool           g_failMap;
@@ -57,6 +59,7 @@ static unsigned int           g_mutexCount;
 
 static const DeviceTree_t*    g_activeTree;
 static DMAIOMMUUnit_t*        g_bootBackends[DMA_IOMMU_MAX_UNITS];
+static void*                  g_bootUnits[DMA_IOMMU_MAX_UNITS];
 static uint32_t               g_bootUnitCount;
 static bool                   g_bootUnitsReady;
 static oserr_t                g_bootAddStatus = OS_EOK;
@@ -108,6 +111,7 @@ void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
             memcpy(g_firstError, g_lastError, sizeof(g_firstError));
         }
     } else if (level == OSSYSLOGLEVEL_WARNING) {
+        g_warningCount++;
         va_start(arguments, format);
         length = vsnprintf(g_lastWarning, sizeof(g_lastWarning), format, arguments);
         va_end(arguments);
@@ -155,16 +159,33 @@ void SpinlockConstruct(Spinlock_t* lock)
     memset(lock, 0, sizeof(*lock));
 }
 
-void SpinlockAcquireIrq(Spinlock_t* lock)
+// The model tracks whether a spinlock holder has turned interrupts off, so a
+// test can check that the iommuc flush polls with interrupts on. A lock must be
+// released the way it was taken.
+void SpinlockAcquire(Spinlock_t* lock)
 {
     assert(g_lockedSpin == NULL && atomic_exchange(&lock->Current, 1) == 0);
     g_lockedSpin = lock;
 }
 
+void SpinlockRelease(Spinlock_t* lock)
+{
+    assert(g_lockedSpin == lock && !g_interruptsDisabled && atomic_exchange(&lock->Current, 0) == 1);
+    g_lockedSpin = NULL;
+}
+
+void SpinlockAcquireIrq(Spinlock_t* lock)
+{
+    assert(!g_interruptsDisabled);
+    SpinlockAcquire(lock);
+    g_interruptsDisabled = true;
+}
+
 void SpinlockReleaseIrq(Spinlock_t* lock)
 {
-    assert(g_lockedSpin == lock && atomic_exchange(&lock->Current, 0) == 1);
-    g_lockedSpin = NULL;
+    assert(g_interruptsDisabled);
+    g_interruptsDisabled = false;
+    SpinlockRelease(lock);
 }
 
 void SystemTimerGetClockFrequency(UInteger64_t* frequency)
@@ -319,6 +340,19 @@ void __BCM2712Write32(uintptr_t base, uint32_t offset, uint32_t value)
         uint32_t current = unit->Registers[BCM2712_REG_CTRL / 4U];
         uint32_t sticky = current & BCM2712_CTRL_STICKY_FAULTS;
 
+        if ((value & BCM2712_CTRL_ENABLE) == 0) {
+            unit->DisableWrites++;
+        }
+
+        // Record which table the unit walks from the moment translation turns on.
+        if ((value & BCM2712_CTRL_ENABLE) != 0 && (current & BCM2712_CTRL_ENABLE) == 0) {
+            unit->EnableWrites++;
+            unit->PtBaseAtEnable = unit->Registers[BCM2712_REG_PT_PA_BASE / 4U];
+            if (unit->DisableAfterEnable) {
+                unit->DisableOnNextCheck = true;
+            }
+        }
+
         // Sticky fault flags clear only when written as 1.
         sticky &= ~(value & BCM2712_CTRL_STICKY_FAULTS);
         current = (value & ~BCM2712_CTRL_STICKY_FAULTS & ~BCM2712_CTRL_TLB_CLEARING & ~BCM2712_CTRL_TLB_CLEAR) | sticky;
@@ -359,7 +393,8 @@ uint32_t __BCM2712CacheRead32(uintptr_t base, uint32_t offset)
     BCM2712ModelCache_t* cache = (BCM2712ModelCache_t*)base;
 
     assert(cache != NULL && offset == BCM2712_CACHE_REG_CTRL);
-    assert(g_lockedSpin != NULL);
+    // The flush may poll until its deadline, so interrupts must stay on.
+    assert(g_lockedSpin != NULL && !g_interruptsDisabled);
     cache->Reads++;
 
     if (cache->Ctrl != UINT32_MAX && (cache->Ctrl & BCM2712_CACHE_FLUSHING) != 0 && !cache->HoldFlush) {
@@ -404,6 +439,7 @@ oserr_t DMAIOMMUBootUnitsAdd(
     assert(ops != NULL && ops->Start != NULL && ops->Poll != NULL && ops->GetBackend != NULL);
     assert(unit != NULL && indexOut != NULL && g_bootUnitCount < DMA_IOMMU_MAX_UNITS);
     g_bootBackends[g_bootUnitCount] = ops->GetBackend(unit);
+    g_bootUnits[g_bootUnitCount] = unit;
     *indexOut = g_bootUnitCount++;
     return OS_EOK;
 }
@@ -426,9 +462,21 @@ void BCM2712ModelSetDeviceTree(const DeviceTree_t* tree)
     g_activeTree = tree;
 }
 
+uint32_t BCM2712ModelBootUnitCount(void)
+{
+    return g_bootUnitCount;
+}
+
+BCM2712IommuUnit_t* BCM2712ModelBootUnit(uint32_t index)
+{
+    assert(index < g_bootUnitCount);
+    return g_bootUnits[index];
+}
+
 void BCM2712ModelResetBootUnits(void)
 {
     memset(g_bootBackends, 0, sizeof(g_bootBackends));
+    memset(g_bootUnits, 0, sizeof(g_bootUnits));
     g_bootUnitCount = 0;
     g_bootUnitsReady = false;
     g_bootAddStatus = OS_EOK;
@@ -497,6 +545,8 @@ void BCM2712ModelBegin(bool cached)
     g_lastError[0] = '\0';
     g_firstError[0] = '\0';
     g_lastWarning[0] = '\0';
+    g_warningCount = 0;
+    g_interruptsDisabled = false;
     g_stack = malloc(bytes);
     assert(g_stack != NULL);
     SystemMemoryConstruct(&g_machine.PhysicalMemory, BCM2712_MODEL_POOL_BASE, BCM2712_MODEL_POOL_BYTES, 4096, 0);

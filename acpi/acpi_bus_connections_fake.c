@@ -197,7 +197,7 @@ DmGpioInterruptRouteAcpi(const char* controller, uint32_t pin, uint32_t flags, u
     }
     node = AcpiBusFindNode(controller);
     assert(node != NULL);
-    status = TlmmRouteResource(pin, node->Resources.InterruptCount, &resource);
+    status = TLMMRouteResource(pin, node->Resources.InterruptCount, &resource);
     if (status == OS_EOK && g_routePastEnd) {
         resource = node->Resources.InterruptCount;
     }

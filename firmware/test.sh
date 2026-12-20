@@ -43,9 +43,13 @@ for source in host host-windows discovery discovery-acpi discovery-dt discovery-
         -D__OSCONFIG_HAS_LEGACY_PCI -c \
         "$root/services/deviced/bus/pci/$source.c" -o "$temporary/${source//\//_}-legacy.o"
 done
-for source in dma rp1 interrupt child publish completion runtime runtime-pci runtime-source ethernet child-resources; do
+for source in dma rp1 interrupt child publish completion runtime runtime-pci runtime-source waiting child-resources; do
     clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI -fsyntax-only \
         "$root/services/deviced/bus/rp1/$source.c"
+done
+for source in phy-reset requests; do
+    clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI -fsyntax-only \
+        "$root/services/deviced/dependency/consumer/$source.c"
 done
 for source in boards/bcm bindings/dma tree/decode-log tree/reader tree/tree tree/resources bindings/gic \
               bindings/pci tree/shared-tree \

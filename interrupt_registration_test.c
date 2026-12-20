@@ -2131,7 +2131,7 @@ __TestInterruptHostCapability(void)
     CHECK(ScInterruptEnable(group.Handle) == OS_EINVALPARAMS);
     CHECK(ScInterruptRelease(group.Handle) == OS_EOK);
 
-    // A polled driver (deviceio-access only, as brcmstb-gpio) is refused each
+    // A polled driver (deviceio-access only, as brcm-soc) is refused each
     // call on a group. The group comes from a caller with interrupt-control.
     CHECK(ScInterruptAllocate(&request, &group) == OS_EOK);
     allocations = atomic_load(&g_allocationCalls);

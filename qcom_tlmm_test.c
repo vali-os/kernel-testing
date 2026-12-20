@@ -407,19 +407,19 @@ TestRouteRule(void)
 
     for (uint32_t k = 0; k < 4; k++) {
         resource = 99;
-        assert(TlmmRouteResource(64 * k, RESOURCES, &resource) == OS_ENOTSUPPORTED && resource == 99);
+        assert(TLMMRouteResource(64 * k, RESOURCES, &resource) == OS_ENOTSUPPORTED && resource == 99);
     }
     for (uint32_t k = 4; k < RESOURCES; k++) {
-        assert(TlmmRouteResource(64 * k, RESOURCES, &resource) == OS_EOK && resource == k);
+        assert(TLMMRouteResource(64 * k, RESOURCES, &resource) == OS_EOK && resource == k);
     }
-    assert(TlmmRouteResource(64 * RESOURCES, RESOURCES, &resource) == OS_ENOTSUPPORTED);
-    assert(TlmmRouteResource(64 * 5, 5, &resource) == OS_ENOTSUPPORTED);
+    assert(TLMMRouteResource(64 * RESOURCES, RESOURCES, &resource) == OS_ENOTSUPPORTED);
+    assert(TLMMRouteResource(64 * 5, 5, &resource) == OS_ENOTSUPPORTED);
     // The touchscreen's 0x33, the keyboard's GPIO 67, a pin next to a
     // direct one.
-    assert(TlmmRouteResource(0x33, RESOURCES, &resource) == OS_ENOTSUPPORTED);
-    assert(TlmmRouteResource(67, RESOURCES, &resource) == OS_ENOTSUPPORTED);
-    assert(TlmmRouteResource(0x2C1, RESOURCES, &resource) == OS_ENOTSUPPORTED);
-    assert(TlmmRouteResource(0x2C0, RESOURCES, &resource) == OS_EOK && resource == 11);
+    assert(TLMMRouteResource(0x33, RESOURCES, &resource) == OS_ENOTSUPPORTED);
+    assert(TLMMRouteResource(67, RESOURCES, &resource) == OS_ENOTSUPPORTED);
+    assert(TLMMRouteResource(0x2C1, RESOURCES, &resource) == OS_ENOTSUPPORTED);
+    assert(TLMMRouteResource(0x2C0, RESOURCES, &resource) == OS_EOK && resource == 11);
     printf("route rule against the 17 resources of GIO0: passed\n");
 }
 
@@ -435,15 +435,15 @@ TestPdcTable(void)
     uint32_t pin;
 
     for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
-        assert(TlmmPdcPinOfLine(lines[i][0], &pin) == OS_EOK && pin == lines[i][1]);
+        assert(TLMMPdcPinOfLine(lines[i][0], &pin) == OS_EOK && pin == lines[i][1]);
     }
     // The summary line (SPI 208), a line below the SPIs and one past the
     // last range have no PDC pin.
     pin = 999;
-    assert(TlmmPdcPinOfLine(240, &pin) == OS_ENOTSUPPORTED && pin == 999);
-    assert(TlmmPdcPinOfLine(31, &pin) == OS_ENOTSUPPORTED);
-    assert(TlmmPdcPinOfLine(4104 + 36 + 32, &pin) == OS_ENOTSUPPORTED);
-    assert(TlmmPdcPinOfLine(4104 + 35 + 32, &pin) == OS_EOK && pin == 206);
+    assert(TLMMPdcPinOfLine(240, &pin) == OS_ENOTSUPPORTED && pin == 999);
+    assert(TLMMPdcPinOfLine(31, &pin) == OS_ENOTSUPPORTED);
+    assert(TLMMPdcPinOfLine(4104 + 36 + 32, &pin) == OS_ENOTSUPPORTED);
+    assert(TLMMPdcPinOfLine(4104 + 35 + 32, &pin) == OS_EOK && pin == 206);
     printf("GIC lines to PDC pins: passed\n");
 }
 

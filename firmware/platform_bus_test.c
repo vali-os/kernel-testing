@@ -63,21 +63,15 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define DEPENDENCIES_SOURCE "../../services/deviced/firmware/bindings/dependencies.c"
 #endif
 #include DEPENDENCIES_SOURCE
-#include "../../services/deviced/dependency/owners.c"
+#ifndef DEPENDENCY_OWNERS_SOURCE
+#define DEPENDENCY_OWNERS_SOURCE "../../services/deviced/dependency/owners.c"
+#endif
+#include DEPENDENCY_OWNERS_SOURCE
 #include "../../services/deviced/firmware/boards/bcm2712-pins.c"
 #ifndef PINS_SOURCE
 #define PINS_SOURCE "../../services/deviced/bus/platform/owners/pins.c"
 #endif
 #include PINS_SOURCE
-// The pm owner registers at bus creation and only reads the tree there. Its
-// registers are mapped on the first acquire of the V3D reset, which no case
-// here makes: the bundled trees keep the V3D disabled. testing/pm_owner_test.py
-// tests the owner itself.
-#include "../../services/deviced/bus/platform/owners/pm.c"
-// The dvp owner, the same way: registered at bus creation, mapped on the
-// first acquire of an HDMI reset or clock, which no case here makes.
-// testing/dvp_owner_test.py tests the owner itself.
-#include "../../services/deviced/bus/platform/owners/dvp.c"
 #ifndef PLAN_SOURCE
 #define PLAN_SOURCE "../../services/deviced/dependency/consumer/plan.c"
 #endif
@@ -104,7 +98,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define INTERRUPTS_SOURCE "../../services/deviced/bus/platform/requests/interrupts.c"
 #endif
 #include INTERRUPTS_SOURCE
-#include "../../services/deviced/bus/platform/lifecycle/managed-nodes.c"
+#ifndef MANAGED_NODES_SOURCE
+#define MANAGED_NODES_SOURCE "../../services/deviced/bus/platform/lifecycle/managed-nodes.c"
+#endif
+#include MANAGED_NODES_SOURCE
 #ifndef COLLECT_SOURCE
 #define COLLECT_SOURCE "../../services/deviced/bus/platform/lifecycle/collect.c"
 #endif
@@ -123,6 +120,7 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #endif
 #include CONTROLLERS_SOURCE
 #include "../../services/deviced/firmware/bindings/gpio.c"
+#include "../../services/deviced/firmware/bindings/pins.c"
 #ifndef NODE_SOURCE
 #define NODE_SOURCE "../../services/deviced/firmware/tree/node.c"
 #endif
@@ -135,6 +133,21 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define SUPPLY_SOURCE "../../services/deviced/dependency/consumer/supply.c"
 #endif
 #include SUPPLY_SOURCE
+#ifndef CONSUMER_REQUESTS_SOURCE
+#define CONSUMER_REQUESTS_SOURCE "../../services/deviced/dependency/consumer/requests.c"
+#endif
+#include CONSUMER_REQUESTS_SOURCE
+#ifndef CONSUMER_PHY_RESET_SOURCE
+#define CONSUMER_PHY_RESET_SOURCE "../../services/deviced/dependency/consumer/phy-reset.c"
+#endif
+// The PHY reset pulse sleeps through this name. No fixture of this test has
+// a MAC with a PHY reset line, so no pulse is sent and nothing sleeps.
+// testing/firmware/ethernet_test.c tests the pulse.
+#include <threads.h>
+static int __TestPhyResetSleep(const struct timespec* interval, struct timespec* remaining);
+#define thrd_sleep __TestPhyResetSleep
+#include CONSUMER_PHY_RESET_SOURCE
+#undef thrd_sleep
 #ifndef CONSUMER_CLOCK_SOURCE
 #define CONSUMER_CLOCK_SOURCE "../../services/deviced/dependency/consumer/clock.c"
 #endif
@@ -155,6 +168,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define CONTROLLER_CLOCK_SOURCE "../../services/deviced/dependency/controller/clock-owner.c"
 #endif
 #include CONTROLLER_CLOCK_SOURCE
+#include "../../services/deviced/dependency/controller/pins-owner.c"
+#include "../../services/deviced/dependency/controller/switch-owner.c"
+#include "../../services/deviced/dependency/controller/reset-owner.c"
+#include "../../services/deviced/dependency/controller/power-domain-owner.c"
 #ifndef GPIO_SOURCE
 #define GPIO_SOURCE "../../services/deviced/dependency/controller/gpio.c"
 #endif
@@ -178,7 +195,7 @@ int __TestJobSleep(const struct timespec* until);
 #endif
 #include CONTROLLER_FIRMWARE_SOURCE
 #ifndef REGULATOR_SOURCE
-#define REGULATOR_SOURCE "../../services/deviced/bus/platform/owners/regulator.c"
+#define REGULATOR_SOURCE "../../services/deviced/dependency/owners/regulator.c"
 #endif
 #include REGULATOR_SOURCE
 #undef timespec_get
@@ -216,6 +233,13 @@ int __TestJobSleep(const struct timespec* until);
 #include "platform_resources_test.inc"
 // Defined below, next to the lock stubs.
 static void __TestLock(struct PlatformBus* bus);
+static int
+__TestPhyResetSleep(const struct timespec* interval, struct timespec* remaining)
+{
+    (void)interval; (void)remaining;
+    CHECK(0);
+    return -2;
+}
 static void __TestUnlock(struct PlatformBus* bus);
 static int __DependencyLockHeld(void);
 #include "platform_controller_test.inc"
@@ -719,6 +743,75 @@ __FindByName(struct PlatformBus* bus, const char* name)
     return NULL;
 }
 
+// Counts the entries of one kind in the stored plan of a device.
+static uint32_t
+__PlanKindCount(struct PlatformEntry* entry, enum FdtPlatformDependencyKind kind)
+{
+    uint32_t count = 0;
+
+    CHECK(entry->Consumer.PlanStatus == OS_EOK);
+    for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
+        if (entry->Consumer.Plan[i].Kind == kind) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// The clock rule of the board code (firmware/boards/bcm.c) on a Pi 4 tree
+// whose pm node also names a reset, and whose second node names the same
+// four clocks. Only the pm node loses its clocks. Its reset is planned.
+static void
+__PmClockRuleChecks(struct PlatformBus* bus)
+{
+    struct PlatformEntry* pm = __FindCompatible(bus, "brcm,bcm2711-pm");
+    struct PlatformEntry* twin = __FindCompatible(bus, "test,pm-twin");
+    const struct FdtNode* pmNode;
+
+    CHECK(pm != NULL && twin != NULL);
+    CHECK(__PlanKindCount(pm, FdtPlatformClock) == 0);
+    CHECK(__PlanKindCount(pm, FdtPlatformReset) == 1);
+    CHECK(__PlanKindCount(twin, FdtPlatformClock) == 4);
+    pmNode = &FdtTreeNode(bus->Tree, pm->Firmware.FirmwareNode)->View;
+    CHECK(!g_fdtPlatformBoardHooks.ClocksAreDependencies(pmNode));
+    CHECK(g_fdtPlatformBoardHooks.ClocksAreDependencies(&FdtTreeNode(bus->Tree, twin->Firmware.FirmwareNode)->View));
+}
+
+// The register ranges of the BCM2711 pm node: "pm", "asb" and "rpivid_asb".
+// The board code (firmware/boards/bcm.c) grows "rpivid_asb" to 0x24 bytes,
+// so the identity register of the V3D bus bridge at 0x20 is published. The
+// other ranges keep the tree's length. bridgeLength is the length the
+// fixture must publish for "rpivid_asb".
+static void
+__BoardRangeChecks(struct PlatformBus* bus, uint64_t bridgeLength)
+{
+    struct PlatformEntry* pm = __FindCompatible(bus, "brcm,bcm2711-pm");
+    struct PlatformEntry* emmc = __FindCompatible(bus, "brcm,bcm2711-emmc2");
+    const struct FdtNode* pmNode;
+    const struct FdtNode* emmcNode;
+
+    CHECK(pm != NULL && emmc != NULL);
+    CHECK(pm->Firmware.RegisterCount == 3);
+    CHECK(pm->Firmware.Registers[0].Length == 0x114);
+    CHECK(pm->Firmware.Registers[1].Length == 0x24);
+    CHECK(pm->Firmware.Registers[2].Length == bridgeLength);
+    CHECK((pm->Firmware.Registers[2].Base & 0xfffU) == 0 || (pm->Firmware.Registers[2].Base & 0xfffU) == 0xfe0U);
+
+    // The pm node names four clocks, which are the clocks of its power
+    // domains. The board code leaves them out of its plan, so nothing holds
+    // the node back from its driver (__PmControllerBoard sees it handed over).
+    CHECK(__PlanKindCount(pm, FdtPlatformClock) == 0);
+    CHECK(!DmConsumerWaitingCheck(&pm->Consumer, DmWaitingLogNone));
+
+    // The board code knows only that one range of that one node.
+    pmNode = &FdtTreeNode(bus->Tree, pm->Firmware.FirmwareNode)->View;
+    emmcNode = &FdtTreeNode(bus->Tree, emmc->Firmware.FirmwareNode)->View;
+    CHECK(g_fdtPlatformBoardHooks.MinimumRangeLength(pmNode, "rpivid_asb") == 0x24);
+    CHECK(g_fdtPlatformBoardHooks.MinimumRangeLength(pmNode, "asb") == 0);
+    CHECK(g_fdtPlatformBoardHooks.MinimumRangeLength(pmNode, "pm") == 0);
+    CHECK(g_fdtPlatformBoardHooks.MinimumRangeLength(emmcNode, "rpivid_asb") == 0);
+}
+
 // Verify that BCM2712's main GPIO bank (gpio@7d508500, behind the
 // brcm,bcm7271-l2-intc controller) and gio_aon (gpio@7d517c00) are both
 // published, bindable, can be enabled as GPIO controllers, and refuse direct
@@ -855,10 +948,12 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     entry = __FindCompatible(bus, "brcm,2711-v3d");
     if (entry != NULL) {
         __V3DDma(entry);
+        __PmControllerBoard(bus, "brcm,2711-v3d", "brcm,bcm2711-pm");
     }
     entry = __FindCompatible(bus, "brcm,2712-v3d");
     if (entry != NULL) {
         __V3DDmaBcm2712(entry);
+        __PmControllerBoard(bus, "brcm,2712-v3d", "brcm,bcm2712-pm");
     }
     // The firmware display stop request, for the scaler of each SoC.
     if (__FindCompatible(bus, "brcm,bcm2711-hvs") != NULL) {
@@ -866,6 +961,13 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     }
     if (__FindCompatible(bus, "brcm,bcm2712-hvs") != NULL) {
         __DisplayStopBoard(bus, "brcm,bcm2712-hvs");
+    }
+    // The HDMI nodes wait for a controller on the dvp node.
+    if (__FindCompatible(bus, "brcm,bcm2711-hdmi0") != NULL) {
+        __DvpControllerBoard(bus, "brcm,bcm2711-hdmi0", "brcm,bcm2711-hdmi1");
+    }
+    if (__FindCompatible(bus, "brcm,bcm2712-hdmi0") != NULL) {
+        __DvpControllerBoard(bus, "brcm,bcm2712-hdmi0", "brcm,bcm2712-hdmi1");
     }
     if (synthetic) {
         entry = __FindCompatible(bus, "test,device");
@@ -1015,6 +1117,18 @@ main(int argc, char** argv)
             CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
             CHECK(__FindCompatible(bus, "brcm,2711-v3d") == NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2711-hvs") == NULL);
+            // The stock Pi 4 tree keeps the dvp node disabled.
+            CHECK(__FindCompatible(bus, "brcm,brcm2711-dvp") == NULL);
+            __BoardRangeChecks(bus, 0x24);
+        } else if (!strcmp(argv[3], "pi4-asb-long")) {
+            // A bridge range the tree gives longer than 0x24 bytes is left so.
+            __BoardRangeChecks(bus, 0x30);
+        } else if (!strcmp(argv[3], "pi4-pm-other")) {
+            __PmClockRuleChecks(bus);
+        } else if (!strcmp(argv[3], "pi4-asb-page") || !strcmp(argv[3], "pi4-asb-renamed")) {
+            // A bridge range that would grow into the next page, or a range
+            // that is not named "rpivid_asb", keeps the tree's length.
+            __BoardRangeChecks(bus, 0x20);
         } else if (!strcmp(argv[3], "pi4-v3d")) {
             // The overlay enables the V3D. __Exercise checks its DMA.
             CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
@@ -1032,21 +1146,32 @@ main(int argc, char** argv)
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,2712-v3d") != NULL);
         } else if (!strcmp(argv[3], "pi4-display")) {
-            // The display overlay enables the scaler and the pixel valves
-            // that feed HDMI. They are only read by testing/target/hvsprobe.
+            // The full display overlay enables the scaler, pixel valves, dvp,
+            // aon_intr, HDMI ports and DDC controllers. aon_intr belongs to
+            // the kernel and is not published. dvp is published for the
+            // brcm-soc driver.
             CHECK(__FindCompatible(bus, "brcm,bcm2711-emmc2") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2711-hvs") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2711-pixelvalve2") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2711-pixelvalve4") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-hdmi0") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-hdmi1") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-hdmi-i2c") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,brcm2711-dvp") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-l2-intc") == NULL);
         } else if (!strcmp(argv[3], "cm5-display")) {
             // The same on the Compute Module 5. The scaler's interrupts go
-            // through the display interrupt controller, which the overlay
-            // must enable too. With that controller disabled the scaler is
-            // left out of the bus (see "cm5-scaler-only").
+            // through disp_intr, which the overlay enables too. With that
+            // controller disabled the scaler is left out ("cm5-scaler-only").
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712-hvs") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712-pixelvalve0") != NULL);
             CHECK(__FindCompatible(bus, "brcm,bcm2712-pixelvalve1") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-hdmi0") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-hdmi1") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,brcmstb-i2c") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,brcm2711-dvp") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2711-l2-intc") == NULL);
         } else if (!strcmp(argv[3], "cm5-scaler-only")) {
             // The scaler is enabled and its interrupt controller is not, as
             // in the first display overlay. Only the scaler is left out.
@@ -1055,6 +1180,13 @@ main(int argc, char** argv)
             CHECK(__FindCompatible(bus, "brcm,bcm2712-hvs") == NULL);
         } else if (!strcmp(argv[3], "pi5")) {
             CHECK(__FindCompatible(bus, "brcm,bcm2712-sdhci") != NULL);
+            // The stock Pi 5 tree enables the dvp node, so it is published.
+            CHECK(__FindCompatible(bus, "brcm,brcm2711-dvp") != NULL);
+            // The pm node of the BCM2712 is published with the one range the
+            // tree gives it, unchanged.
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-pm") != NULL);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-pm")->Firmware.RegisterCount == 1);
+            CHECK(__FindCompatible(bus, "brcm,bcm2712-pm")->Firmware.Registers[0].Length == 0x308);
             CHECK(__FindCompatible(bus, "brcm,bcm2712c0-pinctrl") != NULL);
             CHECK(__FindCompatible(bus, "snps,dwc3") == NULL);
             CHECK(__FindCompatible(bus, "raspberrypi,rp1-gem") == NULL);

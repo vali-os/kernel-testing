@@ -8,11 +8,14 @@
 //             started ones. "failures" also makes each step of the start fail
 //             once and checks that nothing is left behind.
 //   warnings  number of warning lines the start must log (refused nodes).
-//   controller phandle:address:parent:trigger:layout:flow:outcome, in tree
-//             order. trigger is the parent trigger (edge or level), layout and
-//             flow are edge or level. outcome is start (the controller starts),
-//             stuck (its mask status does not read back, so it is refused) or
-//             full (refused because every slot is in use, never mapped).
+//   controller phandle:address:parent:trigger:layout:flow:outcome[:lines], in
+//             tree order. trigger is the parent trigger (edge or level), layout
+//             and flow are edge or level. outcome is start (the controller
+//             starts), stuck (no line takes the mask write, so it is refused)
+//             or full (refused because every slot is in use, never mapped).
+//             lines is the set of lines the controller has, 0xffffffff when
+//             left out. A line outside it reads 0 in mask status and ignores
+//             writes, as on the boards.
 // A controller that is not listed must never be mapped.
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
@@ -43,7 +46,7 @@ uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
 
 #define __MODEL_MAX_CONTROLLERS 16
 #define __MODEL_MAX_EVENTS      512
-// Lines the flow checks reserve on every started controller.
+// Most lines the flow checks reserve on one started controller.
 #define __TEST_LINES            3
 
 enum __ModelEventKind {
@@ -68,7 +71,9 @@ enum __ModelOutcome {
 // One L2 controller of the model. Status and Mask are the hardware state.
 // A level layout keeps a status bit set until the device is silenced, which
 // the child handler models. An edge layout keeps it until the clear register
-// is written.
+// is written. Lines is the set of lines the controller has: a mask bit
+// outside it stays 0. Status is not limited by Lines, so a test can raise a
+// stray bit outside the set.
 struct __ModelController {
     uint32_t               Phandle;
     uint64_t               Address;
@@ -78,6 +83,7 @@ struct __ModelController {
     enum Arm64BrcmL2Flow   Flow;
     enum __ModelOutcome    Outcome;
     uint32_t               FirstSlot;
+    uint32_t               Lines;
     int                    Mapped;
     int                    FailMap;
     uint32_t               Registers[8];
@@ -102,7 +108,7 @@ struct __TestChild {
 static struct __ModelController g_models[__MODEL_MAX_CONTROLLERS];
 static unsigned int             g_modelCount;
 static struct __TestChild       g_children[__TEST_LINES];
-static const uint32_t           g_testLines[__TEST_LINES] = { 0, 5, 31 };
+static uint32_t                 g_childCount;
 
 void
 SpinlockConstruct(
@@ -212,8 +218,8 @@ WriteVolatileMemory(volatile void* pointer, void* data, size_t length)
         model->Status &= ~value;
     } else if ((model->Layout == Arm64BrcmL2LayoutEdge && offset == 0x10) ||
                (model->Layout == Arm64BrcmL2LayoutLevel && offset == 0x08)) {
-        // A stuck controller never masks line 0.
-        model->Mask |= model->Outcome == ModelStuck ? value & ~1U : value;
+        // A line the controller does not have ignores the write.
+        model->Mask |= value & model->Lines;
     } else if ((model->Layout == Arm64BrcmL2LayoutEdge && offset == 0x14) ||
                (model->Layout == Arm64BrcmL2LayoutLevel && offset == 0x0c)) {
         model->Mask &= ~value;
@@ -361,7 +367,7 @@ __ResetModels(void)
         struct __ModelController* model = &g_models[i];
         model->Mapped = 0;
         model->EventCount = 0;
-        model->Mask = (uint32_t)model->Address;
+        model->Mask = (uint32_t)model->Address & model->Lines;
         model->FirmwareMask = model->Mask;
         model->Status = 0x80000001U;
     }
@@ -404,12 +410,13 @@ __TestStart(
         slot += 32;
         snprintf(line, sizeof(line),
                  "started, phandle %u, address 0x%llx, parent interrupt %u (%s), layout %s, flow %s, "
-                 "first slot %u, mask status at start 0x%08x",
+                 "first slot %u, lines 0x%08x (%u), mask status at start 0x%08x",
                  model->Phandle, (unsigned long long)model->Address, model->Parent,
                  (model->ParentFlags & INTERRUPT_ACPICONFORM_TRIGGERMODE) ? "level high" : "rising edge",
                  model->Layout == Arm64BrcmL2LayoutEdge ? "edge" : "level",
                  model->Flow == Arm64BrcmL2FlowEdge ? "edge" : "level",
-                 model->FirstSlot, model->FirmwareMask);
+                 model->FirstSlot, model->Lines, (unsigned int)__builtin_popcount(model->Lines),
+                 model->FirmwareMask);
     }
 
     // One line per controller: the start line of the last started one must
@@ -429,7 +436,8 @@ __TestStart(
         }
 
         // Read the mask the firmware left, mask every line, clear every
-        // pending bit when the layout has a clear register, read back.
+        // pending bit when the layout has a clear register, read back. The
+        // read back shows the lines the controller has.
         CHECK(model->Mapped == 1);
         expected.Count = 0;
         __Expect(&expected, ModelRead, __ModelMaskStatusOffset(model), model->FirmwareMask);
@@ -437,8 +445,7 @@ __TestStart(
         if (model->Layout == Arm64BrcmL2LayoutEdge) {
             __Expect(&expected, ModelWrite, __Clear(model), UINT32_MAX);
         }
-        __Expect(&expected, ModelRead, __ModelMaskStatusOffset(model),
-                 model->Outcome == ModelStuck ? 0xfffffffeU : UINT32_MAX);
+        __Expect(&expected, ModelRead, __ModelMaskStatusOffset(model), model->Lines);
         __CheckEvents(model, &expected);
         CHECK(model->Status == (model->Layout == Arm64BrcmL2LayoutEdge ? 0U : 0x80000001U));
 
@@ -458,11 +465,73 @@ __TestStart(
         CHECK(cascade->Cascade.NumberOfInterruptLines == 32);
         CHECK(GetInterruptControllerByLine((int)model->FirstSlot + 31) == cascade);
         CHECK(((struct __BrcmL2Controller*)cascade->Cascade.Context)->ParentId == parent->Id);
+        CHECK(((struct __BrcmL2Controller*)cascade->Cascade.Context)->PresentLines == model->Lines);
     }
 
     // The slots of refused controllers go to the next one, so the started
     // ones fill the slots from INTERRUPT_CASCADE_BASE without a gap.
     CHECK(GetInterruptControllerByLine((int)slot) == NULL);
+}
+
+// The lowest line at or above first that is in lines, or 32 when none is.
+static uint32_t
+__NextLine(uint32_t lines, uint32_t first)
+{
+    while (first < 32 && !(lines & (1U << first))) {
+        first++;
+    }
+    return first;
+}
+
+// Picks the lines the flow checks reserve: the lowest line of the
+// controller, one in the middle and the highest, without repeats. A 2 line
+// controller gets both, a 32 line controller 0, 16 and 31.
+static void
+__PickTestLines(const struct __ModelController* model, uint32_t picked[__TEST_LINES], uint32_t* countOut)
+{
+    uint32_t count = (uint32_t)__builtin_popcount(model->Lines);
+    uint32_t wanted[__TEST_LINES] = { 0, count / 2, count - 1 };
+    uint32_t total = 0;
+    uint32_t i;
+
+    for (i = 0; i < __TEST_LINES; i++) {
+        uint32_t line = __NextLine(model->Lines, 0);
+        uint32_t index;
+
+        for (index = 0; index < wanted[i]; index++) {
+            line = __NextLine(model->Lines, line + 1);
+        }
+        CHECK(line < 32);
+        if (total == 0 || picked[total - 1] != line) {
+            picked[total++] = line;
+        }
+    }
+    *countOut = total;
+}
+
+// The lowest line the controller has that no test child uses, or 32.
+static uint32_t
+__FreeLine(const struct __ModelController* model)
+{
+    uint32_t used = 0;
+    uint32_t i;
+
+    for (i = 0; i < g_childCount; i++) {
+        used |= 1U << g_children[i].Line;
+    }
+    return __NextLine(model->Lines & ~used, 0);
+}
+
+static uint32_t
+__ChildBits(void)
+{
+    uint32_t bits = 0;
+    uint32_t i;
+
+    for (i = 0; i < g_childCount; i++) {
+        bits |= 1U << g_children[i].Line;
+    }
+    return bits;
 }
 
 static void
@@ -473,6 +542,9 @@ __ReserveChildren(struct __ModelController* model, struct __BrcmL2Controller* ba
     InterruptDescriptor_t    descriptor;
     SystemInterrupt_t*       entry;
     uuid_t                   tableIndex;
+    uint32_t                 lines[__TEST_LINES];
+    uint32_t                 missing;
+    uuid_t                   refusedId;
     int                      systemLine;
     unsigned int             i;
 
@@ -483,10 +555,33 @@ __ReserveChildren(struct __ModelController* model, struct __BrcmL2Controller* ba
     CHECK(g_brcmL2Operations.Release(backend, 32) == OS_EINVALPARAMS);
     CHECK(model->EventCount == 0);
 
-    for (i = 0; i < __TEST_LINES; i++) {
+    // A line the controller does not have is refused when a driver reserves
+    // it, with one error line that names the set, and nothing is written.
+    missing = __NextLine(~model->Lines, 0);
+    if (missing < 32) {
+        char text[96];
+
+        memset(&descriptor, 0, sizeof(descriptor));
+        CHECK(InterruptLineSourceValidate(model->Phandle, (int)missing, &systemLine) == OS_EOK);
+        descriptor.Line = systemLine;
+        descriptor.Pin = INTERRUPT_NONE;
+        descriptor.Vectors[0] = INTERRUPT_NONE;
+        snprintf(text, sizeof(text), "line %u is not one of the controller's lines (lines 0x%08x)",
+                 missing, model->Lines);
+        __CaptureDiagnostics(text, OSSYSLOGLEVEL_ERROR);
+        CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &refusedId) != OS_EOK);
+        g_captureDiagnostics = 0;
+        CHECK(g_matchingDiagnostics == 1);
+        CHECK(g_brcmL2Operations.Resolve(backend, (int)missing, &tableIndex) == OS_EINVALPARAMS);
+        CHECK(atomic_load(&__TableEntry(model->FirstSlot + missing)->Descriptor) == NULL);
+        CHECK(model->EventCount == 0);
+    }
+
+    __PickTestLines(model, lines, &g_childCount);
+    for (i = 0; i < g_childCount; i++) {
         struct __TestChild* child = &g_children[i];
 
-        *child = (struct __TestChild) { .Model = model, .Backend = backend, .Line = g_testLines[i] };
+        *child = (struct __TestChild) { .Model = model, .Backend = backend, .Line = lines[i] };
         CHECK(InterruptLineSourceValidate(model->Phandle, (int)child->Line, &systemLine) == OS_EOK);
         CHECK(systemLine == (int)(model->FirstSlot + child->Line));
 
@@ -509,7 +604,7 @@ __ReserveChildren(struct __ModelController* model, struct __BrcmL2Controller* ba
         __Expect(&expected, ModelWrite, __MaskClear(model), 1U << child->Line);
         __CheckEvents(model, &expected);
     }
-    CHECK(model->Mask == ~((1U << 0) | (1U << 5) | (1U << 31)));
+    CHECK(model->Mask == (model->Lines & ~__ChildBits()));
 }
 
 static void
@@ -517,8 +612,13 @@ __TestFlows(struct __ModelController* model)
 {
     SystemInterruptController_t* cascade = GetInterruptControllerByLine((int)model->FirstSlot);
     struct __BrcmL2Controller*   backend = cascade->Cascade.Context;
+    struct __TestChild*          focus;
     struct __Expected            expected;
     uint32_t                     enabledMask;
+    uint32_t                     focusBit;
+    uint32_t                     unowned;
+    uint32_t                     stray;
+    uint32_t                     left;
     unsigned int                 calls;
     unsigned int                 i;
 
@@ -526,68 +626,75 @@ __TestFlows(struct __ModelController* model)
     model->EventCount = 0;
     __ReserveChildren(model, backend);
     enabledMask = model->Mask;
+    focus = &g_children[g_childCount > 1 ? 1 : 0];
+    focusBit = 1U << focus->Line;
 
     // One pending line.
     expected.Count = 0;
-    model->Status = 1U << 5;
+    model->Status = focusBit;
     __ExpectSnapshot(&expected, model, enabledMask);
-    __ExpectLine(&expected, model, 5, 1);
+    __ExpectLine(&expected, model, focus->Line, 1);
     __Dispatch(model, 0);
     __CheckEvents(model, &expected);
     CHECK(model->Status == 0 && model->Mask == enabledMask);
 
-    // Several pending lines, lowest first and each once. Line 7 is masked
-    // (no owner): it stays pending and is never written.
+    // Every reserved line pending: lowest first and each once. A line of the
+    // controller with no owner is masked: it stays pending and is never
+    // written. A status bit for a line the controller does not have reads
+    // unmasked, but it has no handler: it is dropped and never written.
+    unowned = __FreeLine(model);
+    stray = __NextLine(~model->Lines, 0);
+    left = (unowned < 32 ? 1U << unowned : 0) | (stray < 32 ? 1U << stray : 0);
     expected.Count = 0;
-    model->Status = (1U << 0) | (1U << 5) | (1U << 7) | (1U << 31);
+    model->Status = __ChildBits() | left;
     __ExpectSnapshot(&expected, model, enabledMask);
-    __ExpectLine(&expected, model, 0, 1);
-    __ExpectLine(&expected, model, 5, 1);
-    __ExpectLine(&expected, model, 31, 1);
+    for (i = 0; i < g_childCount; i++) {
+        __ExpectLine(&expected, model, g_children[i].Line, 1);
+    }
     calls = g_handlerCalls;
     __Dispatch(model, 0);
     __CheckEvents(model, &expected);
-    CHECK(g_handlerCalls == calls + 3);
-    CHECK(model->Status == (1U << 7) && model->Mask == enabledMask);
+    CHECK(g_handlerCalls == calls + g_childCount);
+    CHECK(model->Status == left && model->Mask == enabledMask);
     model->Status = 0;
 
-    // A disable from another CPU while the handler of line 5 runs. The level
-    // flow must not unmask the line afterwards.
+    // A disable from another CPU while the handler of the focus line runs.
+    // The level flow must not unmask the line afterwards.
     expected.Count = 0;
-    model->Status = 1U << 5;
-    g_children[1].DisableDuringRun = 1;
+    model->Status = focusBit;
+    focus->DisableDuringRun = 1;
     __ExpectSnapshot(&expected, model, enabledMask);
-    __ExpectLine(&expected, model, 5, 0);
-    __Expect(&expected, ModelWrite, __MaskSet(model), 1U << 5);
+    __ExpectLine(&expected, model, focus->Line, 0);
+    __Expect(&expected, ModelWrite, __MaskSet(model), focusBit);
     __Dispatch(model, 0);
     __CheckEvents(model, &expected);
-    CHECK(model->Mask == (enabledMask | (1U << 5)));
+    CHECK(model->Mask == (enabledMask | focusBit));
 
     // The other CPU enables it again.
-    CHECK(g_brcmL2Operations.SetEnabled(backend, 5, 1) == OS_EOK);
+    CHECK(g_brcmL2Operations.SetEnabled(backend, (int)focus->Line, 1) == OS_EOK);
     expected.Count = 0;
-    __Expect(&expected, ModelWrite, __MaskClear(model), 1U << 5);
+    __Expect(&expected, ModelWrite, __MaskClear(model), focusBit);
     __CheckEvents(model, &expected);
 
     // Disable and enable through the interrupt core. A request that arrives
     // while the line is disabled stays pending and runs after the enable.
-    CHECK(InterruptSetEnabled(g_children[1].Id, 0) == OS_EOK);
+    CHECK(InterruptSetEnabled(focus->Id, 0) == OS_EOK);
     expected.Count = 0;
-    __Expect(&expected, ModelWrite, __MaskSet(model), 1U << 5);
+    __Expect(&expected, ModelWrite, __MaskSet(model), focusBit);
     __CheckEvents(model, &expected);
     __CaptureDiagnostics("found no pending line", OSSYSLOGLEVEL_WARNING);
     expected.Count = 0;
-    model->Status = 1U << 5;
-    __ExpectSnapshot(&expected, model, enabledMask | (1U << 5));
+    model->Status = focusBit;
+    __ExpectSnapshot(&expected, model, enabledMask | focusBit);
     __Dispatch(model, 0);
     __CheckEvents(model, &expected);
     CHECK(g_matchingDiagnostics == 1 && g_allDiagnostics == 1);
-    CHECK(model->Status == (1U << 5));
-    CHECK(InterruptSetEnabled(g_children[1].Id, 1) == OS_EOK);
+    CHECK(model->Status == focusBit);
+    CHECK(InterruptSetEnabled(focus->Id, 1) == OS_EOK);
     expected.Count = 0;
-    __Expect(&expected, ModelWrite, __MaskClear(model), 1U << 5);
+    __Expect(&expected, ModelWrite, __MaskClear(model), focusBit);
     __ExpectSnapshot(&expected, model, enabledMask);
-    __ExpectLine(&expected, model, 5, 1);
+    __ExpectLine(&expected, model, focus->Line, 1);
     __Dispatch(model, 0);
     __CheckEvents(model, &expected);
     CHECK(model->Status == 0 && model->Mask == enabledMask);
@@ -611,12 +718,12 @@ __TestFlows(struct __ModelController* model)
 
     // Removing a handler masks its line. Release writes nothing.
     expected.Count = 0;
-    for (i = 0; i < __TEST_LINES; i++) {
+    for (i = 0; i < g_childCount; i++) {
         CHECK(InterruptUnregister(g_children[i].Id) == OS_EOK);
-        __Expect(&expected, ModelWrite, __MaskSet(model), 1U << g_testLines[i]);
+        __Expect(&expected, ModelWrite, __MaskSet(model), 1U << g_children[i].Line);
     }
     __CheckEvents(model, &expected);
-    CHECK(model->Mask == UINT32_MAX && backend->EnabledLines == 0);
+    CHECK(model->Mask == model->Lines && backend->EnabledLines == 0);
 }
 
 // Makes each step of the start fail once. A failed start leaves no parent
@@ -694,19 +801,20 @@ static void
 __ParseController(char* text)
 {
     struct __ModelController* model;
-    char*                     fields[7];
+    char*                     fields[8];
     unsigned int              count;
 
     CHECK(g_modelCount < __MODEL_MAX_CONTROLLERS);
     model = &g_models[g_modelCount++];
     memset(model, 0, sizeof(*model));
     fields[0] = strtok(text, ":");
-    for (count = 1; count < 7; count++) {
+    for (count = 1; count < 8; count++) {
         fields[count] = strtok(NULL, ":");
     }
     for (count = 0; count < 7; count++) {
         CHECK(fields[count] != NULL);
     }
+    model->Lines = fields[7] != NULL ? (uint32_t)strtoul(fields[7], NULL, 0) : UINT32_MAX;
     model->Phandle = (uint32_t)strtoul(fields[0], NULL, 0);
     model->Address = strtoull(fields[1], NULL, 0);
     model->Parent = (uint32_t)strtoul(fields[2], NULL, 0);
@@ -717,11 +825,14 @@ __ParseController(char* text)
     if (!strcmp(fields[6], "start")) {
         model->Outcome = ModelStart;
     } else if (!strcmp(fields[6], "stuck")) {
+        // No line takes the mask write.
         model->Outcome = ModelStuck;
+        model->Lines = 0;
     } else {
         CHECK(!strcmp(fields[6], "full"));
         model->Outcome = ModelFull;
     }
+    CHECK(model->Outcome == ModelStuck || model->Lines != 0);
 }
 
 int

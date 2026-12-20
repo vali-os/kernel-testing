@@ -37,6 +37,8 @@ DEFAULT_ADDRESS = '0x1c00030000'
 UART0_OVERLAY = 'dtoverlay=uart0-pi5'
 # The [pi5] line that enables the V3D GPU node for the graphics driver.
 V3D_OVERLAY = 'dtoverlay=vali-v3d'
+# The [pi5] line that enables the display pipeline nodes.
+DISPLAY_OVERLAY = 'dtoverlay=vali-display-pi5'
 REFUSAL = 'VALI_RPI5_EARLY_SERIAL requires VALI_ARCH=aarch64, VALI_PLATFORM=rpi and VALI_PLATFORM_VARIANT=5'
 ADDRESS_REFUSAL = 'VALI_RPI5_EARLY_SERIAL_ADDRESS must'
 
@@ -121,7 +123,7 @@ def check_staged(work, name, early_serial):
     # console can reach RP1 UART0.
     expected = 'enable_rp1_uart=1' if early_serial else 'enable_rp1_uart=0'
     reset = 'pciex4_reset=0' if early_serial else 'pciex4_reset=1'
-    wanted = [expected, reset, UART0_OVERLAY, V3D_OVERLAY]
+    wanted = [expected, reset, UART0_OVERLAY, V3D_OVERLAY, DISPLAY_OVERLAY]
     if pi5_section(config) != wanted:
         raise AssertionError(f'{name}: [pi5] section is {pi5_section(config)}, expected {wanted}')
     if '@' in config:

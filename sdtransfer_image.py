@@ -142,6 +142,10 @@ PROGRAMS = {
     # It takes no arguments and serves the driver contract to deviced.
     'hvsprobe': Program('hvsprobe', ('common.c', 'iommu.c', 'pixelvalve.c', 'scaler.c', 'main_vali.c'),
                         protocol_sources=('ctt_driver_service_server.c',), kind=MODULE),
+    # The display board test opens a control session on bcm-display and flips
+    # between solid red and SMPTE color bars on HDMI0.
+    'displaytest': Program('displaytest', ('displaytest.c',),
+                           protocol_sources=('ctt_display_service_client.c',)),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
 
@@ -381,13 +385,18 @@ def add_display_overlay(stage):
     for _, overlay in DISPLAY_OVERLAYS:
         if not (stage / 'boot-assets/overlays' / f'{overlay}.dtbo').is_file():
             raise SystemExit(f'the build has no overlays/{overlay}.dtbo in boot-assets, run make install_prepare')
+    text = config.read_text()
+    missing = [(section, overlay) for section, overlay in DISPLAY_OVERLAYS
+               if f'dtoverlay={overlay}' not in text.splitlines()]
+    if not missing:
+        return
     lines = ['', '# Added by testing/sdtransfer_image.py --display-overlay for the read-only',
              '# display check (testing/target/hvsprobe). It enables the scaler and the',
              '# pixel valves that feed HDMI.']
-    for section, overlay in DISPLAY_OVERLAYS:
+    for section, overlay in missing:
         lines += [f'[{section}]', f'dtoverlay={overlay}']
     lines += ['[all]', '']
-    config.write_text(config.read_text() + '\n'.join(lines))
+    config.write_text(text + '\n'.join(lines))
 
 
 def stage_rpi(build, stage, initrd, log):

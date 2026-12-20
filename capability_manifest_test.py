@@ -27,7 +27,7 @@ MASKS = {
     "eth/rp1-gem/rp1-gem.yaml": 0x28,
     "serial/uart/pl011/pl011.yaml": 0x28,
     "graphics/v3d/module/v3d.yaml": 0x28,
-    "platform/brcmstb-gpio/brcmstb-gpio.yaml": 0x08,
+    "platform/brcm-soc/brcm-soc.yaml": 0x08,
     "platform/rpi-firmware/rpi-firmware.yaml": 0x08,
     # The TLMM driver maps the PDC, which it writes, and installs no interrupt.
     "platform/qcom-tlmm/qcom-tlmm.yaml": 0x08,
@@ -39,9 +39,9 @@ MASKS = {
     "serial/i2c/qcom-geni/qcom-geni-i2c.yaml": 0x28,
     # The I2C HID driver reaches its device through the I2C controller's
     # driver and only installs the handler of its interrupt line.
-    "input/i2c-hid/i2c-hid.yaml": 0x20,
+    "input/hid-i2c/i2c-hid.yaml": 0x20,
     "serial/usb/hub/usbhub.yaml": 0,
-    "input/hid/hid.yaml": 0,
+    "input/hid-usb/hid.yaml": 0,
     "storage/msd/msd.yaml": 0,
     "filesystems/mfs/mfs.yaml": 0,
     "filesystems/valifs/valifs.yaml": 0,

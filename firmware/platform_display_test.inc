@@ -7,6 +7,7 @@
  * enabled and its clocks belong to the firmware clocks behind the mailbox.
  */
 
+#include <ddk/devices/clock.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/display.h>
 
@@ -128,6 +129,7 @@ __DisplayStopBoard(struct PlatformBus* bus, const char* scalerCompatible)
     struct timespec       start;
     unsigned int          requests;
     uint32_t              word = 0;
+    uint64_t              hz;
 
     CHECK(scaler != NULL && mailbox != NULL);
     memset(&g_fakeController, 0, sizeof(g_fakeController));
@@ -205,14 +207,34 @@ __DisplayStopBoard(struct PlatformBus* bus, const char* scalerCompatible)
     g_fakeController.Result = OS_EOK;
     CHECK(g_fakeStopDisplays == 6);
 
-    // A driver that never answers fails the request at the deadline. The
-    // request is abandoned and the driver keeps serving.
-    g_fakeController.Mode = FakeControllerSilent;
+    // A firmware with a picture up can take long to answer the stop. The
+    // driver answers after 3 seconds, the whole time the Raspberry Pi
+    // firmware driver gives the firmware, and far past the 100 ms of every
+    // other request. deviced still waits for the answer and passes it on.
+    g_fakeController.Mode = FakeControllerAnswersLate;
     g_fakeController.Abandoned = 0;
     start = g_fakeNow;
+    g_fakeController.AnswerAt = g_fakeNow;
+    g_fakeController.AnswerAt.tv_sec += 3;
+    CHECK(DeviceDisplayStopFirmware(scaler->DeviceId) == OS_EOK);
+    CHECK(__FakeElapsedMs(&start) == 3000);
+    CHECK(g_fakeController.Abandoned == 0 && g_fakeStopDisplays == 7);
+
+    // A driver that never answers fails the request at the deadline of the
+    // display stop, not before. The request is abandoned and the driver
+    // keeps serving.
+    g_fakeController.Mode = FakeControllerSilent;
+    start = g_fakeNow;
     CHECK(DeviceDisplayStopFirmware(scaler->DeviceId) == OS_ETIMEOUT);
-    CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_CALL_DEADLINE_MS);
+    CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS);
     CHECK(g_fakeController.Abandoned == 1 && mailbox->Consumer.Controller->State == DmControllerWorking);
+
+    // The longer deadline is for the display stop only. A clock rate read
+    // the driver does not answer still ends after 100 ms.
+    start = g_fakeNow;
+    CHECK(DeviceClockGetRate(scaler->DeviceId, 0, &hz) == OS_ETIMEOUT);
+    CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_CALL_DEADLINE_MS);
+    CHECK(g_fakeController.Abandoned == 2);
     g_fakeController.Mode = FakeControllerAnswers;
     CHECK(DeviceDisplayStopFirmware(scaler->DeviceId) == OS_EOK);
 
@@ -232,4 +254,181 @@ __DisplayStopBoard(struct PlatformBus* bus, const char* scalerCompatible)
     CHECK(g_fakeController.Requests == requests && mailbox->Consumer.Controller == NULL);
     CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
     memset(&g_manifest, 0, sizeof(g_manifest));
+}
+
+// Counts the entries of a device's plan that name node, and of those the
+// ones without an owner. clockFirst is set when the first such entry is a
+// clock and the last one a reset.
+static void
+__DvpPlanEntries(struct PlatformEntry* entry, uint32_t node, uint32_t* count, uint32_t* missing,
+    int* clockFirst)
+{
+    const struct FdtPlatformDependency* first = NULL;
+    const struct FdtPlatformDependency* last = NULL;
+
+    *count = 0;
+    *missing = 0;
+    for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
+        const struct FdtPlatformDependency* dependency = &entry->Consumer.Plan[i];
+
+        if (dependency->NodeOffset != node) {
+            continue;
+        }
+        if (first == NULL) {
+            first = dependency;
+        }
+        last = dependency;
+        (*count)++;
+        if (DmDependencyFindOwner(dependency) == NULL) {
+            (*missing)++;
+        }
+    }
+    *clockFirst = first != NULL && first->Kind == FdtPlatformClock && last->Kind == FdtPlatformReset;
+}
+
+// The HDMI nodes of a board name the dvp node for a reset line and a clock.
+// No code in deviced serves the dvp block any more: the HDMI nodes wait
+// until a controller driver (brcm-soc, here a fake) enables the reset kind
+// and the clock kind on the dvp node, and are released then. Enabling one
+// kind alone keeps them waiting. Their firmware clocks are served by the
+// mailbox driver, as on the board.
+static void
+__DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const char* hdmi1Compatible)
+{
+    struct PlatformEntry* dvp = __FindCompatible(bus, "brcm,brcm2711-dvp");
+    struct PlatformEntry* mailbox = __FindCompatible(bus, "brcm,bcm2835-mbox");
+    struct PlatformEntry* hdmi[2] = {
+        __FindCompatible(bus, hdmi0Compatible),
+        __FindCompatible(bus, hdmi1Compatible)
+    };
+    uint32_t              node;
+    uint32_t              count;
+    uint32_t              missing;
+    int                   clockFirst;
+
+    CHECK(dvp != NULL && mailbox != NULL && hdmi[0] != NULL && hdmi[1] != NULL);
+    node = dvp->Firmware.FirmwareNode;
+    // The dvp node itself names only a fixed clock, so it waits for nothing.
+    CHECK(dvp->Binding == PlatformBindingAllowed && DmDeviceIsBindable(dvp->DeviceId));
+
+    // Each HDMI node names the dvp node twice, its clock before its reset,
+    // and neither has an owner yet.
+    for (int i = 0; i < 2; i++) {
+        __DvpPlanEntries(hdmi[i], node, &count, &missing, &clockFirst);
+        CHECK(count == 2 && missing == 2 && clockFirst);
+        CHECK(hdmi[i]->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(hdmi[i]->DeviceId));
+    }
+
+    // The firmware clocks get their owner. Only the dvp entries are left.
+    memset(&g_fakeController, 0, sizeof(g_fakeController));
+    memset(&g_manifest, 0, sizeof(g_manifest));
+    g_manifest.CompatibleCount = 2;
+    strcpy(g_manifest.Compatibles[0], "raspberrypi,firmware-gpio");
+    strcpy(g_manifest.Compatibles[1], "raspberrypi,firmware-clocks");
+    CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
+    __ControllerJobsReset();
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    memset(&g_manifest, 0, sizeof(g_manifest));
+    for (int i = 0; i < 2; i++) {
+        CHECK(hdmi[i]->Binding == PlatformBindingWaiting);
+        CHECK(DmConsumerWaitingCheck(&hdmi[i]->Consumer, DmWaitingLogNone));
+    }
+
+    // The clock kind alone, then the reset kind alone, keep them waiting.
+    CHECK(__Stage(dvp, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(dvp->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(hdmi[0]->Binding == PlatformBindingWaiting && hdmi[1]->Binding == PlatformBindingWaiting);
+    CHECK(DeviceControllerDisable(dvp->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(DeviceControllerEnable(dvp->DeviceId, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    CHECK(hdmi[0]->Binding == PlatformBindingWaiting && hdmi[1]->Binding == PlatformBindingWaiting);
+    CHECK(g_controllerJobCount == 0);
+
+    // With both kinds the HDMI nodes are released and handed to their
+    // driver from a job.
+    CHECK(DeviceControllerEnable(dvp->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    for (int i = 0; i < 2; i++) {
+        __DvpPlanEntries(hdmi[i], node, &count, &missing, &clockFirst);
+        CHECK(count == 2 && missing == 0);
+        CHECK(hdmi[i]->Binding == PlatformBindingAllowed);
+    }
+    CHECK(g_controllerJobCount == 2);
+    __ControllerJobsRun();
+    CHECK(DmDeviceIsBindable(hdmi[0]->DeviceId) && DmDeviceIsBindable(hdmi[1]->DeviceId));
+
+    CHECK(DeviceControllerDisable(dvp->DeviceId, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Stage(dvp, DeviceStop) == OS_EOK);
+    CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
+    CHECK(mailbox->Consumer.Controller == NULL && dvp->Consumer.Controller == NULL);
+}
+
+// The V3D node names the pm node for its power domain and its reset. No code
+// in deviced serves the pm block any more: the V3D waits until a controller
+// driver (brcm-soc, here a fake) enables the power domain kind and the reset
+// kind on the pm node, and is released then. One kind alone keeps it
+// waiting. Its plan lists the power domain first, then the clock, then the
+// reset, which the pm block of brcm-soc relies on. Its firmware clock is
+// served by the mailbox driver, as on the board.
+static void
+__PmControllerBoard(struct PlatformBus* bus, const char* v3dCompatible, const char* pmCompatible)
+{
+    struct PlatformEntry*               v3d = __FindCompatible(bus, v3dCompatible);
+    struct PlatformEntry*               pm = __FindCompatible(bus, pmCompatible);
+    struct PlatformEntry*               mailbox = __FindCompatible(bus, "brcm,bcm2835-mbox");
+    const struct FdtPlatformDependency* plan;
+    const struct FdtResources*          clock;
+    uint32_t                            node;
+
+    CHECK(v3d != NULL && pm != NULL && mailbox != NULL);
+    node = pm->Firmware.FirmwareNode;
+    CHECK(pm->Binding == PlatformBindingAllowed && DmDeviceIsBindable(pm->DeviceId));
+
+    // Power domain 1, then firmware clock 5, then reset 0.
+    CHECK(v3d->Consumer.PlanStatus == OS_EOK && v3d->Consumer.PlanCount == 3);
+    plan = v3d->Consumer.Plan;
+    CHECK(plan[0].Kind == FdtPlatformPower && plan[0].NodeOffset == node && plan[0].Arguments[0] == 1);
+    CHECK(plan[1].Kind == FdtPlatformClock && plan[1].Arguments[0] == 5);
+    clock = FdtTreeNode(bus->Tree, plan[1].NodeOffset);
+    CHECK(clock != NULL && FdtCompatible(&clock->View, "raspberrypi,firmware-clocks"));
+    CHECK(plan[2].Kind == FdtPlatformReset && plan[2].NodeOffset == node && plan[2].Arguments[0] == 0);
+    CHECK(DmDependencyFindOwner(&plan[0]) == NULL && DmDependencyFindOwner(&plan[2]) == NULL);
+    CHECK(v3d->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(v3d->DeviceId));
+
+    // The firmware clock gets its owner. Only the pm entries are left.
+    memset(&g_fakeController, 0, sizeof(g_fakeController));
+    memset(&g_manifest, 0, sizeof(g_manifest));
+    g_manifest.CompatibleCount = 2;
+    strcpy(g_manifest.Compatibles[0], "raspberrypi,firmware-gpio");
+    strcpy(g_manifest.Compatibles[1], "raspberrypi,firmware-clocks");
+    CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
+    __ControllerJobsReset();
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    memset(&g_manifest, 0, sizeof(g_manifest));
+    CHECK(DmDependencyFindOwner(&plan[1]) != NULL);
+    CHECK(v3d->Binding == PlatformBindingWaiting);
+    // Other devices that waited for firmware clocks are handed over first.
+    __ControllerJobsRun();
+    __ControllerJobsReset();
+
+    // The power domain kind alone, then the reset kind alone, keep it
+    // waiting.
+    CHECK(__Stage(pm, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
+    CHECK(v3d->Binding == PlatformBindingWaiting);
+    CHECK(DeviceControllerDisable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
+    CHECK(DeviceControllerEnable(pm->DeviceId, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    CHECK(v3d->Binding == PlatformBindingWaiting && g_controllerJobCount == 0);
+
+    // With both kinds the V3D is released and handed to its driver.
+    CHECK(DeviceControllerEnable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
+    CHECK(DmDependencyFindOwner(&plan[0]) != NULL && DmDependencyFindOwner(&plan[2]) != NULL);
+    CHECK(v3d->Binding == PlatformBindingAllowed && g_controllerJobCount == 1);
+    __ControllerJobsRun();
+    CHECK(DmDeviceIsBindable(v3d->DeviceId));
+
+    CHECK(DeviceControllerDisable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN | DEVICE_CONTROLLER_RESET) == OS_EOK);
+    CHECK(__Stage(pm, DeviceStop) == OS_EOK);
+    CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
+    CHECK(mailbox->Consumer.Controller == NULL && pm->Consumer.Controller == NULL);
 }

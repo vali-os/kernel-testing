@@ -11,7 +11,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 temporary=$(mktemp -d -t vali-shared-tree-XXXXXX)
 trap 'rm -rf "$temporary"' EXIT
 for service in device file process contracts/driver contracts/filesystem contracts/usbhost \
-               contracts/gpio contracts/clock contracts/firmware; do
+               contracts/gpio contracts/clock contracts/pins contracts/reset contracts/power_domain contracts/firmware; do
     python3 "$root/librt/libgracht/generator/parser.py" --service "$root/protocols/$service.gr" \
         --out "$temporary" --lang-c --client --server
 done
@@ -36,6 +36,30 @@ for fixture in bad-reg bad-tail; do
 done
 "$temporary/platform" "$temporary/missing-alias.dtb" 0 missing-alias
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4
+# The Pi 4 tree with the "rpivid_asb" range of the pm node changed: longer
+# than 0x24 bytes, starting 0x20 bytes before the end of a page, and named
+# "other". The board code grows the range only in the stock case.
+pm_path=$(fdtget -t s "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" /__symbols__ pm)
+cp "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" "$temporary/pi4-asb-long.dtb"
+fdtput -t x "$temporary/pi4-asb-long.dtb" "$pm_path" reg 7e100000 114 7e00a000 24 7ec11000 30
+"$temporary/platform" "$temporary/pi4-asb-long.dtb" 0 pi4-asb-long
+cp "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" "$temporary/pi4-asb-page.dtb"
+fdtput -t x "$temporary/pi4-asb-page.dtb" "$pm_path" reg 7e100000 114 7e00a000 24 7ec11fe0 20
+"$temporary/platform" "$temporary/pi4-asb-page.dtb" 0 pi4-asb-page
+cp "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" "$temporary/pi4-asb-renamed.dtb"
+fdtput -t s "$temporary/pi4-asb-renamed.dtb" "$pm_path" reg-names pm asb other
+"$temporary/platform" "$temporary/pi4-asb-renamed.dtb" 0 pi4-asb-renamed
+# The Pi 4 tree with a reset on the pm node, and a second node that names
+# the same four clocks as the pm node. The board code leaves the clocks out of
+# the pm node's plan only, and plans the pm node's reset.
+cp "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" "$temporary/pi4-pm-other.dtb"
+fdtput -t x "$temporary/pi4-pm-other.dtb" "$pm_path" resets \
+    "$(fdtget -t x "$temporary/pi4-pm-other.dtb" /soc/firmware/reset phandle)" 0
+fdtput -c "$temporary/pi4-pm-other.dtb" /soc/pm-twin
+fdtput -t s "$temporary/pi4-pm-other.dtb" /soc/pm-twin compatible test,pm-twin
+fdtput -t x "$temporary/pi4-pm-other.dtb" /soc/pm-twin clocks \
+    $(fdtget -t x "$temporary/pi4-pm-other.dtb" "$pm_path" clocks)
+"$temporary/platform" "$temporary/pi4-pm-other.dtb" 0 pi4-pm-other
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" 0 pi5
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 0 cm5
 # The Pi 4 tree with the vali-v3d overlay merged and the memory node of a
@@ -175,19 +199,19 @@ mutations = {
     "regulator-flag-polarity": ("services/deviced/firmware/bindings/regulators.c",
                                 "    regulator->Enable.ActiveLow = activeHigh ? 0 : 1;\n\n    return __RegulatorOptionalScalar(node, \"off-on-delay-us\"",
                                 "    (void)activeHigh;\n\n    return __RegulatorOptionalScalar(node, \"off-on-delay-us\""),
-    "regulator-no-settling": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-no-settling": ("services/deviced/dependency/owners/regulator.c",
                               "return __RegulatorWaitUs(regulator, description->SettlingTimeUs);", "return OS_EOK;"),
-    "regulator-no-off-on-delay": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-no-off-on-delay": ("services/deviced/dependency/owners/regulator.c",
                                   "if (on && description->OffOnDelayUs != 0) {", "if (0) {"),
-    "regulator-unknown-off-time-no-delay": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-unknown-off-time-no-delay": ("services/deviced/dependency/owners/regulator.c",
                                             "            return __RegulatorWaitUs(regulator, regulator->Description.OffOnDelayUs);",
                                             "            return OS_EOK;"),
-    "regulator-off-fails-without-clock": ("services/deviced/bus/platform/owners/regulator.c",
-                                          "            regulator->OffTime = PlatformRegulatorOffTimeUnknown;\n            return OS_EOK;",
-                                          "            regulator->OffTime = PlatformRegulatorOffTimeUnknown;\n            return OS_EUNKNOWN;"),
+    "regulator-off-fails-without-clock": ("services/deviced/dependency/owners/regulator.c",
+                                          "            regulator->OffTime = DmRegulatorOffTimeUnknown;\n            return OS_EOK;",
+                                          "            regulator->OffTime = DmRegulatorOffTimeUnknown;\n            return OS_EUNKNOWN;"),
     "release-without-binding-job": ("services/deviced/bus/platform/lifecycle/waiting.c",
-                                    "                  entry->DeviceId);\n            continue;\n        }",
-                                    "                  entry->DeviceId);\n        }"),
+                                    "        if (status != OS_EOK) {\n            continue;\n        }",
+                                    "        (void)status;"),
     "free-controller-with-clock-users": ("services/deviced/dependency/controller/controller.c",
                                          "        __ControllerEnd(controller, \"its clock nodes could not be unregistered\");\n        return status;\n    }",
                                          "    }"),
@@ -200,13 +224,13 @@ mutations = {
     "pins-without-default": ("services/deviced/firmware/bindings/dependencies.c",
                              "        if (names != NULL) {\n            FDT_DECODE_ERROR(\"__PlatformPins: node %u has no default pinctrl state",
                              "        if (0) {\n            FDT_DECODE_ERROR(\"__PlatformPins: node %u has no default pinctrl state"),
-    "regulator-accepts-early": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-accepts-early": ("services/deviced/dependency/owners/regulator.c",
                                 "    if (regulator->Description.Enable.Present &&\n        !DmGpioIsReady(",
                                 "    if (0 &&\n        !DmGpioIsReady("),
-    "regulator-start-up-no-rollback": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-start-up-no-rollback": ("services/deviced/dependency/owners/regulator.c",
                                        "        rollback = __RegulatorSetOutput(regulator, 0);",
                                        "        rollback = OS_EOK;"),
-    "release-leaves-on": ("services/deviced/bus/platform/owners/regulator.c",
+    "release-leaves-on": ("services/deviced/dependency/owners/regulator.c",
                           "if (regulatorToken->On && regulator->OnRequests == 1 && __RegulatorCanSwitchOff(regulator)) {", "if (0) {"),
     "loud-plan-collect": ("services/deviced/dependency/consumer/plan.c",
                           "    FdtDecodeQuietBegin();\n    status = __PlanDecode(consumer, &plan);\n    FdtDecodeQuietEnd();",
@@ -218,14 +242,14 @@ mutations = {
                           "    consumer->PlanCount = plan.Count;", "    consumer->PlanCount = plan.Count - 1;"),
     "notice-every-waiting": ("services/deviced/bus/platform/lifecycle/waiting.c",
                              "if (!DmDriverAnyMatches(&identification)) {", "if (0) {"),
-    "regulator-gpio-unsupported": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-gpio-unsupported": ("services/deviced/dependency/owners/regulator.c",
                                    "            return DmOwnerDriverResult(status);\n        }\n        return OS_EOK;\n    }\n\n"
                                    "    status = DmGpioSetValue(line->Line.Controller, line->Line.Line, value);\n"
                                    "    if (status != OS_EOK) {\n        return DmOwnerDriverResult(status);",
                                    "            return status;\n        }\n        return OS_EOK;\n    }\n\n"
                                    "    status = DmGpioSetValue(line->Line.Controller, line->Line.Line, value);\n"
                                    "    if (status != OS_EOK) {\n        return status;"),
-    "regulator-selector-unsupported": ("services/deviced/bus/platform/owners/regulator.c",
+    "regulator-selector-unsupported": ("services/deviced/dependency/owners/regulator.c",
                                        "regulator->Name, status, DmOwnerDriverResult(status));\n        return DmOwnerDriverResult(status);",
                                        "regulator->Name, status, DmOwnerDriverResult(status));\n        return status;"),
     "clock-unsupported-passed": ("services/deviced/dependency/controller/clock-owner.c",
@@ -253,9 +277,9 @@ mutations = {
         "    status = DmConsumerRequirePreparedBy(consumer, principal, \"clock minimum rate request\");\n"
         "    if (status != OS_EOK) {\n        return status;\n    }",
         ""),
-    "min-rate-not-routed": ("services/deviced/bus/platform/requests/device.c",
-        "        case OSIOCTLREQUEST_CLOCK_MIN_RATE:\n        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:",
-        "        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:"),
+    "min-rate-not-routed": ("services/deviced/dependency/consumer/requests.c",
+        "        case OSIOCTLREQUEST_CLOCK_MIN_RATE:\n            return __RequestClockMinRate(consumer, deviceId, principal, buffer, length, rules);\n",
+        ""),
     "min-rate-ddk-wrong-request": ("librt/libddk/devices/clock.c",
         "        OSIOCTLREQUEST_CLOCK_MIN_RATE,", "        OSIOCTLREQUEST_CLOCK_RATE,"),
     "min-rate-ddk-slower-accepted": ("librt/libddk/devices/clock.c",
@@ -263,8 +287,8 @@ mutations = {
     "interrupt-parent-controller-only": ("services/deviced/firmware/tree/resources.c",
                                          "        node->InterruptParent = nodes[index - 1].HasInterruptCells ?",
                                          "        node->InterruptParent = nodes[index - 1].IsInterruptController ?"),
-    "request-without-dependency-lock": ("services/deviced/bus/platform/requests/device.c",
-                                        "    DmDependencyLock();\n    switch (request) {", "    switch (request) {"),
+    "request-without-dependency-lock": ("services/deviced/dependency/consumer/requests.c",
+                                        "    DmDependencyLock();\n    status = __RequestLocked(", "    status = __RequestLocked("),
     # Controllers of the ACPI device bus (stage N3): kinds, keys, waits,
     # route answers and connected pins as users.
     "acpi-clock-kind-accepted": ("services/deviced/dependency/controller/controller.c",
@@ -282,6 +306,8 @@ mutations = {
     "acpi-connect-no-user": ("services/deviced/dependency/controller/gpio.c",
         "    gpio->GpioUsers++;\n    return OS_EOK;\n}\n\noserr_t\nDmGpioInterruptDisconnectAcpi(",
         "    return OS_EOK;\n}\n\noserr_t\nDmGpioInterruptDisconnectAcpi("),
+    "acpi-idle-pin-kept": ("services/deviced/dependency/controller/gpio.c",
+        "    if (status == OS_ENOENT) {\n        status = OS_ENOTCONNECTED;", "    if (0) {\n        status = OS_ENOTCONNECTED;"),
     "acpi-route-pin-not-sent": ("services/deviced/dependency/controller/calls.c",
         "    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, pin, flags);",
         "    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, 0, flags);"),
@@ -328,9 +354,9 @@ mutations = {
     "reset-takes-bus-resets": ("services/deviced/dependency/consumer/prepare.c",
         "    return dependency->Kind == FdtPlatformReset && dependency->Consumer == consumer->Node;",
         "    return dependency->Kind == FdtPlatformReset;"),
-    "reset-checks-idle": ("services/deviced/bus/platform/requests/prepare.c",
-        "    status = DmConsumerReset(&entry->Consumer, principal);",
-        "    status = __StageCheckIdle(entry, DeviceStop);\n    if (status == OS_EOK) {\n        status = DmConsumerReset(&entry->Consumer, principal);\n    }"),
+    "reset-checks-idle": ("services/deviced/dependency/consumer/requests.c",
+        "    status = DmConsumerReset(consumer, principal);",
+        "    status = rules->Stage.CheckIdle(rules->Stage.Context, DeviceStop);\n    if (status == OS_EOK) {\n        status = DmConsumerReset(consumer, principal);\n    }"),
     "reset-any-principal": ("services/deviced/dependency/consumer/prepare.c",
         "    if (preparation->Principal != principal) {\n        ERROR(\"DmConsumerReset",
         "    if (0) {\n        ERROR(\"DmConsumerReset"),
@@ -364,18 +390,18 @@ mutations = {
     "reset-acquire-failure-ignored": ("services/deviced/dependency/consumer/prepare.c",
         "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            return status;",
         "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            continue;"),
-    "reset-argument-unchecked": ("services/deviced/bus/platform/requests/prepare.c",
-        "    if (buffer == NULL || length != sizeof(uint32_t) || *(const uint32_t*)buffer != 0) {\n        ERROR(\"PlatformDeviceReset",
-        "    if (0) {\n        ERROR(\"PlatformDeviceReset"),
+    "reset-argument-unchecked": ("services/deviced/dependency/consumer/requests.c",
+        "    status = __CheckReservedWord(consumer, \"device reset\", buffer, length);",
+        "    status = OS_EOK;"),
     "reset-ddk-wrong-request": ("librt/libddk/devices/resources.c",
         "        OSIOCTLREQUEST_DEVICE_RESET,",
         "        OSIOCTLREQUEST_ETHERNET_PHY_RESET,"),
     "reset-ddk-nonzero-word": ("librt/libddk/devices/resources.c",
         "    uint32_t reserved = 0;",
         "    uint32_t reserved = 1;"),
-    "reset-not-routed": ("services/deviced/bus/platform/requests/device.c",
-        "        case OSIOCTLREQUEST_DEVICE_RESET:\n        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:",
-        "        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:"),
+    "reset-not-routed": ("services/deviced/dependency/consumer/requests.c",
+        "        case OSIOCTLREQUEST_DEVICE_RESET:\n            return __RequestDeviceReset(consumer, deviceId, principal, buffer, length, rules);\n",
+        ""),
     # The interrupt leases that the platform bus shares with the ACPI bus
     # (core/interrupt-leases.c), reached through the platform bus.
     "lease-conflict-ignored": ("services/deviced/core/interrupt-leases.c",
@@ -407,8 +433,22 @@ mutations = {
     # scaler rule of the platform bus to the request sent to the firmware
     # driver, and the firmware kind of a controller.
     "display-not-routed": ("services/deviced/bus/platform/requests/device.c",
-        "        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:\n        case OSIOCTLREQUEST_CONTROLLER_ENABLE:",
-        "        case OSIOCTLREQUEST_CONTROLLER_ENABLE:"),
+        "        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:\n            return __PlatformDisplayStop(entry, principal, buffer, length);\n",
+        ""),
+    # The rules the platform bus gives the shared request handler, and what
+    # the handler does with them (dependency/consumer/requests.c).
+    "platform-rules-no-waiting-release": ("services/deviced/bus/platform/requests/prepare.c",
+        "    PlatformWaitingRelease(bus);", "    (void)bus;"),
+    "platform-rules-no-kinds": ("services/deviced/bus/platform/requests/prepare.c",
+        "    rules->ControllerKinds = PLATFORM_CONTROLLER_KINDS;", "    rules->ControllerKinds = 0;"),
+    "enable-no-waiting-release": ("services/deviced/dependency/consumer/requests.c",
+        "        rules->ReleaseWaiting(rules->Bus);", "        (void)0;"),
+    "stage-not-routed": ("services/deviced/dependency/consumer/requests.c",
+        "        case OSIOCTLREQUEST_DEVICE_SET_STAGE:\n            return __RequestStage(consumer, deviceId, principal, buffer, length, rules);\n",
+        ""),
+    "supply-not-routed": ("services/deviced/dependency/consumer/requests.c",
+        "        case OSIOCTLREQUEST_SUPPLY_CONTROL:\n            return __RequestSupply(consumer, deviceId, principal, buffer, length);\n",
+        ""),
     "display-any-device": ("services/deviced/bus/platform/requests/display.c",
         "    if (!__IsScaler(entry)) {", "    if (0) {"),
     "display-pi4-scaler-missing": ("services/deviced/bus/platform/requests/display.c",
@@ -439,6 +479,14 @@ mutations = {
     "stop-display-lost-driver-kept": ("services/deviced/dependency/controller/calls.c",
         "    status = __SendFirmwareStopDisplay(&controller->Target);\n    return DmControllerEndIfDriverLost(controller, status);",
         "    return __SendFirmwareStopDisplay(&controller->Target);"),
+    # The display stop waits DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS, every
+    # other request DM_CONTROLLER_CALL_DEADLINE_MS.
+    "stop-display-default-deadline": ("services/deviced/dependency/controller/calls.c",
+        "        DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS\n    );",
+        "        DM_CONTROLLER_CALL_DEADLINE_MS\n    );"),
+    "stop-display-deadline-for-every-call": ("services/deviced/dependency/controller/calls.c",
+        "number, DM_CONTROLLER_CALL_DEADLINE_MS);",
+        "number, DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS);"),
     "stop-display-ddk-wrong-request": ("librt/libddk/devices/display.c",
         "        OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE,", "        OSIOCTLREQUEST_DEVICE_RESET,"),
     "stop-display-ddk-nonzero-word": ("librt/libddk/devices/display.c",
@@ -448,7 +496,88 @@ mutations = {
         "    return DmInterruptLeaseCheck(lines, principal, request);", "    return OS_EOK;"),
     "platform-line-flags-lost": ("services/deviced/bus/platform/requests/interrupts.c",
         "    line.Flags = __PlatformInterruptLineFlags(source);", "    line.Flags = 0;"),
+    # The owner list keys an owner by node and kind (__OwnerKindKey in
+    # platform_runtime_test.inc).
+    "owner-key-node-only": ("services/deviced/dependency/owners.c",
+        "        if (owner->Node == node && owner->Kind == kind) {", "        if (owner->Node == node) {"),
+    "owner-key-same-kind-twice": ("services/deviced/dependency/owners.c",
+        "    if (__FindOwner(hostNode, kind) != NULL) {", "    if (0) {"),
+    "owner-key-find-ignores-kind": ("services/deviced/dependency/owners.c",
+        "    owner = __FindOwner(dependency->NodeOffset, dependency->Kind);",
+        "    owner = __FindOwner(dependency->NodeOffset, FdtPlatformClock);"),
+    "owner-key-users-ignore-kind": ("services/deviced/dependency/owners.c",
+        "    owner = __FindOwner(hostNode, kind);\n    return owner == NULL ? 0 : owner->Users;",
+        "    owner = __FindOwner(hostNode, FdtPlatformClock);\n    return owner == NULL ? 0 : owner->Users;"),
+    "owner-key-unregister-any-kind": ("services/deviced/dependency/owners.c",
+        "        if (owner->Node != hostNode || owner->Kind != kind) {", "        if (owner->Node != hostNode) {"),
+    # The HDMI nodes wait for a controller on the dvp node (__DvpControllerBoard
+    # in platform_display_test.inc), on the Pi 4 tree with the display overlay.
+    "dvp-kept-from-drivers": ("services/deviced/bus/platform/lifecycle/managed-nodes.c",
+        "    \"brcm,brcmstb-reset\",\n", "    \"brcm,brcmstb-reset\",\n    \"brcm,brcm2711-dvp\",\n"),
+    "dvp-waiting-ignores-reset": ("services/deviced/dependency/consumer/waiting.c",
+        "        if (consumer->Plan[i].Fixed) {",
+        "        if (consumer->Plan[i].Fixed || consumer->Plan[i].Kind == FdtPlatformReset) {"),
+    "dvp-waiting-ignores-clock": ("services/deviced/dependency/consumer/waiting.c",
+        "        if (consumer->Plan[i].Fixed) {",
+        "        if (consumer->Plan[i].Fixed || consumer->Plan[i].Kind == FdtPlatformClock) {"),
+    "dvp-enable-skips-reset": ("services/deviced/dependency/controller/controller.c",
+        "    if (kinds & DEVICE_CONTROLLER_RESET) {\n        status = DmControllerResetsRegister(controller, &nodes);",
+        "    if (0) {\n        status = DmControllerResetsRegister(controller, &nodes);"),
+    "dvp-enable-no-release": ("services/deviced/dependency/consumer/requests.c",
+        "        rules->ReleaseWaiting(rules->Bus);", "        (void)0;"),
+    # What deviced knows about the Pi 4 trees (firmware/boards/bcm.c): the
+    # "rpivid_asb" range of the pm node grows to 0x24 bytes, and the clocks of
+    # the pm node are not its own dependencies (__BoardRangeChecks and
+    # __PmClockRuleChecks in platform_bus_test.c).
+    "board-range-not-grown": ("services/deviced/firmware/bindings/platform.c",
+        "        length = __BoardRangeLength(node, i, base, length);\n", ""),
+    "board-range-shrinks": ("services/deviced/firmware/bindings/platform.c",
+        "    if (minimum <= length) {", "    if (minimum == length) {"),
+    "board-range-page-rule-skipped": ("services/deviced/firmware/bindings/platform.c",
+        "    if (minimum - 1 > UINT64_MAX - base ||\n"
+        "        (base + length - 1) / __RANGE_PAGE_SIZE != (base + minimum - 1) / __RANGE_PAGE_SIZE) {",
+        "    if (minimum - 1 > UINT64_MAX - base) {"),
+    "board-bcm-range-any-name": ("services/deviced/firmware/boards/bcm.c",
+        "    if (FdtCompatible(node, \"brcm,bcm2711-pm\") && strcmp(rangeName, \"rpivid_asb\") == 0) {",
+        "    if (FdtCompatible(node, \"brcm,bcm2711-pm\")) {"),
+    "board-bcm-range-any-node": ("services/deviced/firmware/boards/bcm.c",
+        "    if (FdtCompatible(node, \"brcm,bcm2711-pm\") && strcmp(rangeName, \"rpivid_asb\") == 0) {",
+        "    if (strcmp(rangeName, \"rpivid_asb\") == 0) {"),
+    "board-bcm-pm-clocks-kept": ("services/deviced/firmware/boards/bcm.c",
+        "    return !FdtCompatible(node, \"brcm,bcm2711-pm\");", "    (void)node;\n    return 1;"),
+    "board-bcm-every-node-loses-clocks": ("services/deviced/firmware/boards/bcm.c",
+        "    return !FdtCompatible(node, \"brcm,bcm2711-pm\");", "    (void)node;\n    return 0;"),
+    "pm-clock-rule-ignored": ("services/deviced/firmware/bindings/dependencies.c",
+        "    if (g_fdtPlatformBoardHooks.ClocksAreDependencies(&resource->View)) {", "    if (1) {"),
+    "pm-clock-rule-drops-resets": ("services/deviced/firmware/bindings/dependencies.c",
+        "                             resource->NodeOffset, status);\n            return status;\n        }\n    }\n",
+        "                             resource->NodeOffset, status);\n            return status;\n        }\n    }\n"
+        "    if (!g_fdtPlatformBoardHooks.ClocksAreDependencies(&resource->View)) {\n        return OS_EOK;\n    }\n"),
+    # The V3D node waits for a controller on the pm node (__PmControllerBoard
+    # in platform_display_test.inc), on the Pi 4 tree with the V3D overlay.
+    "pm-kept-from-drivers": ("services/deviced/bus/platform/lifecycle/managed-nodes.c",
+        "    \"brcm,brcmstb-reset\",\n", "    \"brcm,brcmstb-reset\",\n    \"brcm,bcm2711-pm\",\n"),
+    "v3d-waiting-ignores-power": ("services/deviced/dependency/consumer/waiting.c",
+        "        if (consumer->Plan[i].Fixed) {",
+        "        if (consumer->Plan[i].Fixed || consumer->Plan[i].Kind == FdtPlatformPower) {"),
+    "v3d-enable-skips-power-domain": ("services/deviced/dependency/controller/controller.c",
+        "    if (kinds & DEVICE_CONTROLLER_POWER_DOMAIN) {\n        status = DmControllerPowerDomainsRegister(controller, &nodes);",
+        "    if (0) {\n        status = DmControllerPowerDomainsRegister(controller, &nodes);"),
 }
+# The plan order of the V3D node: power domain, clock, reset. Each mutation
+# moves one call of __PlatformRecordDependencies to another place.
+_deps = (root / "services/deviced/firmware/bindings/dependencies.c").read_text()
+_resets = _deps[_deps.index("    status = __PlatformReferences(\n        tree,\n        resource,\n        \"resets\","):]
+_resets = _resets[:_resets.index("        return status;\n    }\n") + len("        return status;\n    }\n")]
+_clocks = _deps[_deps.index("    // A board may know that the \"clocks\" of a node"):]
+_clocks = _clocks[:_clocks.index("        }\n    }\n") + len("        }\n    }\n")]
+_power = _deps[_deps.index("    status = __PlatformReferences(\n        tree,\n        resource,\n        \"power-domains\","):]
+_power = _power[:_power.index("        return status;\n    }\n") + len("        return status;\n    }\n")]
+mutations["resets-planned-before-clocks"] = ("services/deviced/firmware/bindings/dependencies.c",
+    _clocks + "\n" + _resets, _resets + "\n" + _clocks)
+mutations["power-planned-after-clocks"] = ("services/deviced/firmware/bindings/dependencies.c",
+    _power + "\n" + _deps[_deps.index(_power) + len(_power) + 1:_deps.index(_clocks)] + _clocks,
+    _deps[_deps.index(_power) + len(_power) + 1:_deps.index(_clocks)] + _clocks + "\n" + _power)
 for name, (filename, before, after) in mutations.items():
     source = (root / filename).read_text()
     if source.count(before) != 1:
@@ -489,10 +618,23 @@ PYTHON
                     display-pi5-scaler-missing display-before-prepare display-unsupported-passed \
                     display-argument-unchecked firmware-ended-controller-used firmware-kind-shared \
                     firmware-kind-without-client stop-display-not-sent stop-display-lost-driver-kept \
+                    stop-display-default-deadline stop-display-deadline-for-every-call \
                     stop-display-ddk-wrong-request stop-display-ddk-nonzero-word \
                     acpi-clock-kind-accepted acpi-any-kind-found acpi-path-not-compared \
                     acpi-never-waits acpi-route-any-kind acpi-connect-no-user \
-                    acpi-route-pin-not-sent; do
+                    acpi-route-pin-not-sent acpi-idle-pin-kept \
+                    platform-rules-no-waiting-release platform-rules-no-kinds \
+                    enable-no-waiting-release stage-not-routed supply-not-routed \
+                    owner-key-node-only owner-key-same-kind-twice owner-key-find-ignores-kind \
+                    owner-key-users-ignore-kind owner-key-unregister-any-kind \
+                    dvp-kept-from-drivers dvp-waiting-ignores-reset dvp-waiting-ignores-clock \
+                    dvp-enable-skips-reset dvp-enable-no-release \
+                    board-range-not-grown board-range-shrinks board-range-page-rule-skipped \
+                    board-bcm-range-any-name board-bcm-range-any-node board-bcm-pm-clocks-kept \
+                    board-bcm-every-node-loses-clocks pm-clock-rule-ignored pm-clock-rule-drops-resets \
+                    pm-kept-from-drivers v3d-waiting-ignores-power v3d-enable-skips-power-domain \
+                    resets-planned-before-clocks power-planned-after-clocks; do
+        bcm_source="$root/services/deviced/firmware/boards/bcm.c"
         case "$mutation" in
             route-wrong-clock) macro=CONTROLLERS_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             route-accepts-ambiguous|client-ignores-mboxes|client-child-accepts-ambiguous)
@@ -520,14 +662,15 @@ PYTHON
                 macro=PLAN_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             notice-every-waiting) macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             manage-after-prepare) macro=SUPPLY_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            request-without-dependency-lock) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            request-without-dependency-lock|enable-no-waiting-release|stage-not-routed|supply-not-routed)
+                macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            platform-rules-*) macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             interrupt-parent-controller-only)
                 macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-skip-brcm-l2|platform-l2-wrong-trigger)
                 macro=PLATFORM_BINDING_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 0 cm5) ;;
-            reset-checks-idle|reset-argument-unchecked)
-                macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            reset-not-routed) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            reset-checks-idle|reset-argument-unchecked|reset-not-routed)
+                macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             reset-ddk-*) macro=DDK_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             reset-*|stop-releases-twice|released-not-marked|failed-reset-still-prepared)
                 macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -545,7 +688,7 @@ PYTHON
             min-rate-read-instead) macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             min-rate-zero-accepted|min-rate-before-prepare)
                 macro=CONSUMER_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            min-rate-not-routed) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            min-rate-not-routed) macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             min-rate-ddk-*) macro=DDK_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             display-not-routed) macro=DEVICE_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
             display-any-device) macro=PLATFORM_DISPLAY_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -560,13 +703,43 @@ PYTHON
             stop-display-ddk-*) macro=DDK_DISPLAY_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
             stop-display-*) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
             acpi-never-waits) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            acpi-route-any-kind|acpi-connect-no-user) macro=GPIO_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            acpi-route-any-kind|acpi-connect-no-user|acpi-idle-pin-kept) macro=GPIO_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             acpi-route-pin-not-sent) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            owner-key-*) macro=DEPENDENCY_OWNERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            dvp-kept-from-drivers)
+                macro=MANAGED_NODES_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            dvp-waiting-*) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            dvp-enable-skips-reset) macro=CONTROLLER_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            dvp-enable-no-release)
+                macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            board-range-not-grown)
+                macro=PLATFORM_BINDING_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
+            board-range-shrinks)
+                macro=PLATFORM_BINDING_SOURCE; fixture=("$temporary/pi4-asb-long.dtb" 0 pi4-asb-long) ;;
+            board-range-page-rule-skipped)
+                macro=PLATFORM_BINDING_SOURCE; fixture=("$temporary/pi4-asb-page.dtb" 0 pi4-asb-page) ;;
+            board-bcm-every-node-loses-clocks)
+                macro=UNUSED_MUTATION_SOURCE; bcm_source="$temporary/$mutation.c"
+                fixture=("$temporary/pi4-pm-other.dtb" 0 pi4-pm-other) ;;
+            board-bcm-*)
+                macro=UNUSED_MUTATION_SOURCE; bcm_source="$temporary/$mutation.c"
+                fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
+            pm-clock-rule-ignored)
+                macro=DEPENDENCIES_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
+            pm-clock-rule-drops-resets)
+                macro=DEPENDENCIES_SOURCE; fixture=("$temporary/pi4-pm-other.dtb" 0 pi4-pm-other) ;;
+            pm-kept-from-drivers)
+                macro=MANAGED_NODES_SOURCE; fixture=("$temporary/pi4-v3d.dtb" 0 pi4-v3d) ;;
+            v3d-waiting-ignores-power)
+                macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/pi4-v3d.dtb" 0 pi4-v3d) ;;
+            v3d-enable-skips-power-domain) macro=CONTROLLER_SOURCE; fixture=("$temporary/pi4-v3d.dtb" 0 pi4-v3d) ;;
+            resets-planned-before-clocks|power-planned-after-clocks)
+                macro=DEPENDENCIES_SOURCE; fixture=("$temporary/pi4-v3d.dtb" 0 pi4-v3d) ;;
             *) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
         esac
         clang "${flags[@]}" "-D$macro=\"$temporary/$mutation.c\"" \
             "$root/testing/firmware/platform_bus_test.c" "$root/librt/libfdt/parser.c" \
-            "$root/services/deviced/firmware/bindings/pci.c" "$root/services/deviced/firmware/boards/bcm.c" \
+            "$root/services/deviced/firmware/bindings/pci.c" "$bcm_source" \
             -o "$temporary/$mutation"
         if "$temporary/$mutation" "${fixture[@]}" > "$temporary/$mutation.log" 2>&1; then
             echo "Mutation survived: $mutation" >&2

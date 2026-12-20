@@ -16,6 +16,14 @@ import arm64_modules
 BACKEND = Path("kernel/arch/aarch64/iommu/bcm2712")
 IOMMU = Path("kernel/memory/dma/iommu")
 TESTS = Path("testing/bcm2712-iommu")
+# The stock Compute Module 5 tree. Its hvs node is disabled, and iommu2 has two
+# enabled users (hevc_dec and pisp_be).
+CM5_TREE = Path("boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb")
+CM5_NODES = {
+    "Hvs": "/hvs@107c580000",
+    "HevcDec": "/axi/codec@800000",
+    "PispBe": "/axi/pisp_be@880000",
+}
 
 MUTEX = """#ifndef __VALI_MUTEX_H__
 #define __VALI_MUTEX_H__
@@ -98,6 +106,9 @@ def generate_fixtures():
         "phandle": cells(100), "iommus": cells(1),
     })
     pisp = node("pisp", {
+        "phandle": cells(101), "iommus": cells(2), "dma-coherent": b"",
+    })
+    pisp_on_iommu4 = node("pisp", {
         "phandle": cells(101), "iommus": cells(1), "dma-coherent": b"",
     })
     pci = node("pcie", {
@@ -152,6 +163,14 @@ def generate_fixtures():
         "ranges": b"", "dma-ranges": cells(0, 0, 0, 0x2000, 0x10, 0),
     }, [cache0, iommu4_mainline])]))
 
+    # Two enabled users of iommu4. One unit serves one domain, so it is not started.
+    dt_two_users = encode(node("", {
+        "#address-cells": cells(2), "#size-cells": cells(2),
+    }, [node("axi", {
+        "compatible": b"simple-bus\0", "#address-cells": cells(2), "#size-cells": cells(2),
+        "ranges": b"", "dma-ranges": cells(0, 0, 0, 0, 0x10, 0),
+    }, [cache0, iommu4_mainline]), hvs, pisp_on_iommu4]))
+
     return "\n".join([
         "#ifndef __BCM2712_DT_FIXTURES_H__",
         "#define __BCM2712_DT_FIXTURES_H__",
@@ -160,8 +179,29 @@ def generate_fixtures():
         c_array("g_dtDownstream", dt_downstream),
         c_array("g_dtBadVariants", dt_bad_variants),
         c_array("g_dtBadDmaRanges", dt_bad_dma_ranges),
-        "#endif",
+        c_array("g_dtTwoUsers", dt_two_users),
     ])
+
+
+def fdt_command(*arguments):
+    return subprocess.run(list(arguments), check=True, capture_output=True, text=True).stdout
+
+
+def generate_cm5_fixtures(output):
+    """Embeds the stock CM5 tree and a copy with hvs enabled, as the display overlay does."""
+    for tool in ("fdtget", "fdtput"):
+        if shutil.which(tool) is None:
+            raise FileNotFoundError(f"Missing {tool} (device-tree-compiler package)")
+    stock = (ROOT / CM5_TREE).read_bytes()
+    display = output / "cm5-display.dtb"
+    shutil.copyfile(ROOT / CM5_TREE, display)
+    fdt_command("fdtput", "-t", "s", str(display), CM5_NODES["Hvs"], "status", "okay")
+    assert fdt_command("fdtget", str(display), CM5_NODES["Hvs"], "status").strip() == "okay"
+    lines = [c_array("g_dtCm5Stock", stock), c_array("g_dtCm5Display", display.read_bytes())]
+    for name, path in CM5_NODES.items():
+        phandle = int(fdt_command("fdtget", "-t", "x", str(ROOT / CM5_TREE), path, "phandle"), 16)
+        lines.append(f"#define CM5_PHANDLE_{name.upper()} 0x{phandle:x}U")
+    return "\n".join(lines)
 
 
 def prepare(output):
@@ -175,7 +215,8 @@ def prepare(output):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     (output / "mutex.h").write_text(MUTEX)
-    (output / TESTS / "dt_fixtures.h").write_text(generate_fixtures())
+    (output / TESTS / "dt_fixtures.h").write_text(
+        generate_fixtures() + "\n" + generate_cm5_fixtures(output) + "\n#endif\n")
 
 
 def host_run(output, mutation=None):
@@ -270,8 +311,12 @@ def run_mutations(output):
          "        __BCM2712Barrier();\n"
          "        unit->HardwareState = BCM2712IommuUnitBlocking;"),
         ("disconnect leaves PT_PA_BASE unchanged", BACKEND / "table.c",
-         "__BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, blockingPpn);",
-         "(void)blockingPpn;"),
+         "__BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, blockingPpn);\n"
+         "        __BCM2712Barrier();\n"
+         "        connection->Phase = BCM2712ConnectionDisconnectingCache;",
+         "(void)blockingPpn;\n"
+         "        __BCM2712Barrier();\n"
+         "        connection->Phase = BCM2712ConnectionDisconnectingCache;"),
         ("widen DMAFromDevice to bidirectional", BACKEND / "table.c",
          "    if (config->Direction == DMAFromDevice) {\n        return OS_ENOTSUPPORTED;\n    }", ""),
         ("allow device register page kind", BACKEND / "table.c",
@@ -301,9 +346,65 @@ def run_mutations(output):
         ("fail on unexpected CTRL disable", BACKEND / "fault.c",
          "if (requireEnabled && (ctrl & BCM2712_CTRL_ENABLE) == 0) {", "if (false) {"),
         ("skip cache flush lock", BACKEND / "cache.c",
-         "    SpinlockAcquireIrq(&cache->Lock);\n"
+         "    SpinlockAcquire(&cache->Lock);\n"
          "    __BCM2712CacheWrite32(",
          "    __BCM2712CacheWrite32("),
+        ("hold interrupts off during the cache flush", BACKEND / "cache.c",
+         "    SpinlockAcquire(&cache->Lock);\n"
+         "    __BCM2712CacheWrite32(",
+         "    SpinlockAcquireIrq(&cache->Lock);\n"
+         "    __BCM2712CacheWrite32("),
+        ("turn translation on only after the first cache flush", BACKEND / "table.c",
+         "    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_CTRL, BCM2712_CTRL_OPERATING);\n"
+         "    __BCM2712Barrier();\n"
+         "    unit->HardwareState = BCM2712IommuUnitBlocking;",
+         "    unit->HardwareState = BCM2712IommuUnitBlocking;"),
+        ("turn translation on without the blocking table", BACKEND / "table.c",
+         "__BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, blockingPpn);\n"
+         "    __BCM2712Write32(\n"
+         "        unit->Base.Registers,\n"
+         "        BCM2712_REG_ILLEGAL_ADR,",
+         "(void)blockingPpn;\n"
+         "    __BCM2712Write32(\n"
+         "        unit->Base.Registers,\n"
+         "        BCM2712_REG_ILLEGAL_ADR,"),
+        ("keep Read state after the first enable", BACKEND / "table.c",
+         "    __BCM2712Barrier();\n"
+         "    unit->HardwareState = BCM2712IommuUnitBlocking;\n"
+         "    return OS_EOK;",
+         "    __BCM2712Barrier();\n"
+         "    return OS_EOK;"),
+        ("disconnect accepts a unit that reads back off", BACKEND / "table.c",
+         "        status = BCM2712CheckCtrl(unit, true, NULL);\n"
+         "        if (status != OS_EOK) {\n"
+         "            return status;\n"
+         "        }\n"
+         "\n"
+         "        // Point translation",
+         "        status = BCM2712CheckCtrl(unit, false, NULL);\n"
+         "        if (status != OS_EOK) {\n"
+         "            return status;\n"
+         "        }\n"
+         "\n"
+         "        // Point translation"),
+        ("start a unit with many users", BACKEND / "devicetree.c",
+         "} else if (unitUsers[i].Count > 1U) {", "} else if (false) {"),
+        ("log every newly latched fault", BACKEND / "fault.c",
+         "        if ((count & (count - 1)) != 0) {\n"
+         "            continue;\n"
+         "        }\n",
+         ""),
+        ("one log count for all fault kinds", BACKEND / "fault.c",
+         "        if (unit->FaultLogCounts[i] != UINT64_MAX) {\n"
+         "            unit->FaultLogCounts[i]++;\n"
+         "        }\n"
+         "\n"
+         "        count = unit->FaultLogCounts[i];",
+         "        if (unit->FaultLogCounts[0] != UINT64_MAX) {\n"
+         "            unit->FaultLogCounts[0]++;\n"
+         "        }\n"
+         "\n"
+         "        count = unit->FaultLogCounts[0];"),
         ("ignore iommuc flush loop", BACKEND / "cache.c",
          "if ((value & BCM2712_CACHE_FLUSHING) == 0) {", "if ((value & 0U) == 0) {"),
         ("ignore downstream cache property", BACKEND / "devicetree.c",

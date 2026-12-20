@@ -1,7 +1,7 @@
 // Production HID setup and report handling with a device that exposes its HID
 // descriptor only in the configuration, as QEMU and physical devices may do.
-#include "../modules/input/hid/functions.c"
-#include "../modules/input/hid/hid.c"
+#include "../modules/input/hid-usb/functions.c"
+#include "../modules/input/hid-usb/hid.c"
 #include "../modules/input/hid-common/hid.c"
 #include "../modules/input/hid-common/report_parser.c"
 #include "../modules/input/hid-common/report_handler.c"

@@ -61,6 +61,10 @@ typedef struct BCM2712ModelUnit {
     uint32_t               Reads;
     uint32_t               Writes;
     uint32_t               Barriers;
+    uint32_t               DisableWrites; // CTRL writes with ENABLE clear.
+    uint32_t               EnableWrites;  // CTRL writes that turn ENABLE on.
+    uint32_t               PtBaseAtEnable; // PT_PA_BASE at the last of those writes.
+    bool                   DisableAfterEnable; // The CTRL read after an enable write reads off.
     uint32_t               TlbClears;
     uint32_t               ShootDowns;
     uint32_t               LastShootDownPage;
@@ -86,6 +90,8 @@ extern BCM2712Model_t g_bcm2712Model;
 extern char           g_lastError[512];
 extern char           g_firstError[512];
 extern char           g_lastWarning[512];
+extern size_t         g_warningCount;
+extern bool           g_interruptsDisabled;
 extern int            g_failHeapAfter;
 extern bool           g_noHeap;
 extern bool           g_failMap;
@@ -105,6 +111,8 @@ void BCM2712ModelEnd(void);
 // Sets the active Device Tree queried by ArchIommuDiscover in hooks.c.
 void BCM2712ModelSetDeviceTree(const DeviceTree_t* tree);
 void BCM2712ModelResetBootUnits(void);
+uint32_t            BCM2712ModelBootUnitCount(void);
+BCM2712IommuUnit_t* BCM2712ModelBootUnit(uint32_t index);
 void BCM2712ModelSetBootUnitsAddStatus(oserr_t status);
 void BCM2712ModelSetStartedUnitsReady(bool ready);
 

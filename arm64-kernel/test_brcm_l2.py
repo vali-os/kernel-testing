@@ -43,8 +43,10 @@ def tree(nodes, extra_bus=''):
             ' ranges = <0x0 0x10 0x0 0x80000000>;\n' + nodes + ' };\n' + extra_bus + '};\n')
 
 
-def controller(phandle, address, parent, trigger, layout, flow, outcome='start'):
-    return f'{phandle}:{address:#x}:{parent}:{trigger}:{layout}:{flow}:{outcome}'
+def controller(phandle, address, parent, trigger, layout, flow, outcome='start', lines=None):
+    """lines is the set of lines the controller has, 32 lines when None."""
+    text = f'{phandle}:{address:#x}:{parent}:{trigger}:{layout}:{flow}:{outcome}'
+    return text if lines is None else text + f':{lines:#x}'
 
 
 def synthetic_cases():
@@ -100,6 +102,21 @@ def synthetic_cases():
         expected.append(controller(30 + index, 0x1000000000 + address, 152 + index, 'level', 'level', 'level',
                                    'start' if index < 7 else 'full'))
     cases.append(('eight', tree(nodes), 'tree', 1, expected))
+    # Controllers with fewer than 32 lines, as on the boards of 2026-12-19:
+    # 12 lines (edge layout, level flow), 2 lines (level layout), 1 line,
+    # and a controller where no line takes the mask, which is refused.
+    nodes = l2('twelve', 0x7c502000, bcm2711, 97, phandle=10)
+    nodes += l2('two', 0x7d508400, ['brcm,bcm7271-l2-intc'], 244, phandle=11, length=0x10)
+    nodes += l2('one', 0x7d600000, ['brcm,l2-intc'], 100, trigger=1, phandle=12, length=0x18)
+    nodes += l2('none', 0x7d601000, ['brcm,l2-intc'], 101, phandle=13, length=0x18)
+    nodes += l2('all', 0x7d503000, ['brcm,l2-intc'], 238, phandle=14, length=0x18)
+    cases.append(('partial', tree(nodes), 'tree', 1, [
+        controller(10, 0x107c502000, 129, 'level', 'edge', 'level', lines=0xfff),
+        controller(11, 0x107d508400, 276, 'level', 'level', 'level', lines=0x3),
+        controller(12, 0x107d600000, 132, 'edge', 'edge', 'edge', lines=0x1),
+        controller(13, 0x107d601000, 133, 'level', 'edge', 'edge', 'stuck'),
+        controller(14, 0x107d503000, 270, 'level', 'edge', 'edge'),
+    ]))
     # Each step of the start fails once.
     cases.append(('failures', tree(l2('disp', 0x7c502000, bcm2711, 97, phandle=10)), 'failures', 0, [
         controller(10, 0x107c502000, 129, 'level', 'edge', 'level'),
@@ -120,18 +137,20 @@ def board_cases(output):
     for path in ['/soc@107c000000/interrupt-controller@7c502000', '/soc@107c000000/interrupt-controller@7d510600']:
         subprocess.run(['fdtput', '-t', 's', str(cm5_display), path, 'status', 'okay'], check=True)
     # Tree order on the CM5: aon_intr, disp_intr, bsc_irq, main_irq, cpu_l2_irq.
+    # The line sets are the mask status the boards read on 2026-12-19 after
+    # every line was masked.
     cm5_always = [
-        controller(0x11, 0x107d508380, 274, 'level', 'level', 'level'),
-        controller(0x1e, 0x107d508400, 276, 'level', 'level', 'level'),
+        controller(0x11, 0x107d508380, 274, 'level', 'level', 'level', lines=0xf),
+        controller(0x1e, 0x107d508400, 276, 'level', 'level', 'level', lines=0x3),
         controller(0x59, 0x107d503000, 270, 'level', 'edge', 'edge'),
     ]
     return [
         ('pi4', pi4, []),
-        ('pi4-aon-okay', pi4_aon, [controller(0x2c, 0xfef00100, 128, 'edge', 'edge', 'level')]),
+        ('pi4-aon-okay', pi4_aon, [controller(0x2c, 0xfef00100, 128, 'edge', 'edge', 'level', lines=0xfff)]),
         ('cm5', cm5, cm5_always),
         ('cm5-display-okay', cm5_display, [
-            controller(0x13, 0x107d510600, 271, 'level', 'edge', 'level'),
-            controller(0x0f, 0x107c502000, 129, 'level', 'edge', 'level'),
+            controller(0x13, 0x107d510600, 271, 'level', 'edge', 'level', lines=0xffff),
+            controller(0x0f, 0x107c502000, 129, 'level', 'edge', 'level', lines=0x7fffff),
         ] + cm5_always),
     ]
 
@@ -143,7 +162,14 @@ MUTATIONS = [
      '    __BrcmL2Write(controller, controller->Layout->MaskSet, BRCM_L2_ALL_LINES);\n', ''),
     ('no-clear-all', BACKEND,
      '        __BrcmL2Write(controller, controller->Layout->Clear, BRCM_L2_ALL_LINES);\n', ''),
-    ('no-mask-readback', BACKEND, '    if (mask != BRCM_L2_ALL_LINES) {', '    if (0) {'),
+    ('no-mask-readback', BACKEND, '    if (mask == 0) {', '    if (0) {'),
+    ('all-lines-required', BACKEND, '    if (mask == 0) {', '    if (mask != BRCM_L2_ALL_LINES) {'),
+    ('lines-not-kept', BACKEND, '    controller->PresentLines = mask;', '    controller->PresentLines = BRCM_L2_ALL_LINES;'),
+    ('lines-taken-before-mask-write', BACKEND,
+     '    controller->PresentLines = mask;', '    controller->PresentLines = *firmwareMaskOut;'),
+    ('resolve-ignores-lines', BACKEND, '    if (!(controller->PresentLines & (1U << line))) {', '    if (0) {'),
+    ('handler-ignores-lines', BACKEND,
+     '    pending = status & ~mask & controller->PresentLines;', '    pending = status & ~mask;'),
     ('edge-mask-set-is-mask-clear', BACKEND,
      '        .MaskSet = BRCM_L2_EDGE_MASK_SET,', '        .MaskSet = BRCM_L2_EDGE_MASK_CLEAR,'),
     ('edge-mask-clear-is-mask-set', BACKEND,
@@ -152,7 +178,8 @@ MUTATIONS = [
      '        .Clear = __BRCM_L2_NO_REGISTER,', '        .Clear = BRCM_L2_EDGE_CLEAR,'),
     ('level-mask-status-at-edge-offset', BACKEND,
      '        .MaskStatus = BRCM_L2_LEVEL_MASK_STATUS,', '        .MaskStatus = BRCM_L2_EDGE_MASK_STATUS,'),
-    ('handler-ignores-mask', BACKEND, '    pending = status & ~mask;', '    pending = status;'),
+    ('handler-ignores-mask', BACKEND,
+     '    pending = status & ~mask & controller->PresentLines;', '    pending = status & controller->PresentLines;'),
     ('edge-runs-before-clear', BACKEND,
      '    __BrcmL2Write(controller, controller->Layout->Clear, 1U << line);\n'
      '    InterruptHandleDirect(controller->FirstSlot + line);',

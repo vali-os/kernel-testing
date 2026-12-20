@@ -54,11 +54,11 @@ TARGET_SOURCES = HOST_SOURCES + ("main_vali.c",)
 OVERLAYS = (
     ("vali-display-pi4", ("bcm2711-rpi-4-b", "bcm2711-rpi-400", "bcm2711-rpi-cm4", "bcm2711-rpi-cm4-io",
                           "bcm2711-rpi-cm4s"),
-     ("hvs", "pixelvalve2", "pixelvalve4")),
+     ("hvs", "pixelvalve2", "pixelvalve4", "dvp", "aon_intr", "hdmi0", "hdmi1", "ddc0", "ddc1")),
     ("vali-display-pi5", ("bcm2712-rpi-5-b", "bcm2712d0-rpi-5-b", "bcm2712-d-rpi-5-b", "bcm2712-rpi-500",
                           "bcm2712-rpi-cm5-cm4io", "bcm2712-rpi-cm5-cm5io", "bcm2712-rpi-cm5l-cm4io",
                           "bcm2712-rpi-cm5l-cm5io"),
-     ("hvs", "disp_intr", "pixelvalve0", "pixelvalve1")),
+     ("hvs", "disp_intr", "pixelvalve0", "pixelvalve1", "aon_intr", "hdmi0", "hdmi1", "ddc0", "ddc1")),
 )
 
 # Each mutation must make an assertion in hvsprobe_test.c fail. The file is

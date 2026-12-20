@@ -1,4 +1,4 @@
-"""Check the HID over I2C transport (modules/input/i2c-hid) against a model of one HID over I2C device behind the generated ctt_i2c client and server, with the HID core linked: the start, a key press to the button event, reports with and without IDs, two reports behind one edge, bad lengths, short reads, a device that never stops reporting, refused devices and a stop during a read."""
+"""Check the HID over I2C transport (modules/input/hid-i2c) against a model of one HID over I2C device behind the generated ctt_i2c client and server, with the HID core linked: the start, a key press to the button event, reports with and without IDs, two reports behind one edge, bad lengths, short reads, a device that never stops reporting, refused devices and a stop during a read."""
 import argparse
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVER = ROOT / "modules/input/i2c-hid"
+DRIVER = ROOT / "modules/input/hid-i2c"
 CORE = ROOT / "modules/input/hid-common"
 # Driver sources linked into the test. main.c only forwards to device.c.
 TEST_SOURCES = ("bus.c", "device.c", "events.c", "interrupt.c", "protocol.c")
@@ -73,33 +73,34 @@ MUTATIONS = (
      "    if (descriptor->MaxInputLength < I2C_HID_LENGTH_FIELD || descriptor->MaxInputLength > CTT_I2C_LIMIT_READ_BYTES) {",
      "    if (0) {"),
     ("no read after the reset timed out", "protocol.c",
-     "    switch (I2cHidReadReports(device, I2C_HID_REPORTS_DROP)) {\n        case I2C_HID_READ_STOPPED:\n            *end = I2C_HID_RESET_STOPPED;\n            break;",
+     "    switch (I2CHidReadReports(device, I2C_HID_REPORTS_DROP)) {\n        case I2C_HID_READ_STOPPED:\n            *end = I2C_HID_RESET_STOPPED;\n            break;",
      "    switch (I2C_HID_READ_EMPTY) {\n        case I2C_HID_READ_STOPPED:\n            *end = I2C_HID_RESET_STOPPED;\n            break;"),
     ("SET_POWER(ON) not retried", "protocol.c",
      "    if (status != OS_EOK && state == I2C_HID_POWER_ON && result->Call == I2C_HID_CALL_ANSWERED &&",
      "    if (0 &&"),
     ("no first round at start", "device.c",
-     "    device->Pending++;\n", ""),
+     "    device->Worker = I2C_HID_WORKER_RUNNING;\n    device->Pending++;\n",
+     "    device->Worker = I2C_HID_WORKER_RUNNING;\n"),
     ("level line accepted", "device.c",
-     "    if (trigger == I2C_HID_LINE_LEVEL) {", "    if (0) {"),
+     "    if (line.Trigger == I2C_HID_LINE_LEVEL) {", "    if (0) {"),
     ("unrouted pin takes another line", "device.c",
      "    } else if (interrupts != 0) {", "    } else if (1) {"),
     ("no SET_POWER(SLEEP) at stop", "device.c",
-     "    if (device->Setup == I2C_HID_SETUP_POWERED) {\n        status = I2cHidSetPower(device, I2C_HID_POWER_SLEEP",
-     "    if (0) {\n        status = I2cHidSetPower(device, I2C_HID_POWER_SLEEP"),
+     "    if (device->Setup == I2C_HID_SETUP_POWERED) {\n        status = I2CHidSetPower(device, I2C_HID_POWER_SLEEP",
+     "    if (0) {\n        status = I2CHidSetPower(device, I2C_HID_POWER_SLEEP"),
     ("interrupt kept after a failed start", "device.c",
-     "    status = I2cHidInterruptDestroy(&device->Interrupt, device->DeviceId);",
+     "    status = I2CHidInterruptDestroy(&device->Interrupt, device->DeviceId);",
      "    status = OS_EOK;"),
     ("stop does not wait for the worker", "device.c",
      "    usched_cnd_notify_all(&g_changed);\n    while (device->Worker == I2C_HID_WORKER_RUNNING) {\n        usched_cnd_wait(&g_changed, &g_lock);\n    }\n",
      "    usched_cnd_notify_all(&g_changed);\n"),
     ("worker reads on during a stop", "protocol.c",
-     "        if (I2cHidDeviceIsStopping(device)) {\n            return I2C_HID_READ_STOPPED;",
+     "        if (I2CHidDeviceIsStopping(device)) {\n            return I2C_HID_READ_STOPPED;",
      "        if (0) {\n            return I2C_HID_READ_STOPPED;"),
     ("fast handler does not count", "interrupt.c",
      "    atomic_fetch_add(&shared->Interrupts, 1);\n", ""),
     ("interrupt before the RESET answers it", "protocol.c",
-     "    I2cHidDeviceClearInterrupts(device);\n", "    (void)0;\n"),
+     "    I2CHidDeviceClearInterrupts(device);\n", "    (void)0;\n"),
 )
 
 
@@ -132,7 +133,7 @@ def host_flags(output, generated):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=",
              # The event descriptor calls are faked. Renaming them keeps the
              # host's own read, close and ioctl, which the sanitizers use.
-             "-Dread=I2cHidTestRead", "-Dclose=I2cHidTestClose", "-Dioctl=I2cHidTestIoctl",
+             "-Dread=I2CHidTestRead", "-Dclose=I2CHidTestClose", "-Dioctl=I2CHidTestIoctl",
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(shims), "-isystem", str(generated)]
@@ -198,7 +199,7 @@ def check_fast_handler(flags, output, arch):
     obj = output / "interrupt.o"
     subprocess.run(flags + ["-ffunction-sections", "-c", str(DRIVER / "interrupt.c"), "-o", str(obj)], check=True)
     # COFF (i386) names C symbols with a leading underscore.
-    symbol = "_I2cHidFastInterrupt" if arch == "i386" else "I2cHidFastInterrupt"
+    symbol = "_I2CHidFastInterrupt" if arch == "i386" else "I2CHidFastInterrupt"
     listing = subprocess.run([objdump, "-d", "-r", "--disassemble-symbols=" + symbol, str(obj)],
                              check=True, capture_output=True, text=True).stdout
     body = listing.split("<" + symbol + ">:")[1]
@@ -270,15 +271,15 @@ def main():
             mutant = output / "mutant"
             if mutant.exists():
                 shutil.rmtree(mutant)
-            shutil.copytree(DRIVER, mutant / "i2c-hid")
+            shutil.copytree(DRIVER, mutant / "hid-i2c")
             shutil.copytree(CORE, mutant / "hid-common")
-            target = mutant / "i2c-hid" / file_name
+            target = mutant / "hid-i2c" / file_name
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))
             # A mutant may leave a function or variable unused. That is not
             # what the check is about, so warnings do not stop it.
-            completed = run_test(flags + ["-Wno-error"], mutant / "i2c-hid", mutant / "hid-common", generated,
+            completed = run_test(flags + ["-Wno-error"], mutant / "hid-i2c", mutant / "hid-common", generated,
                                  binary, environment)
             # A sanitizer crash or an arbitrary nonzero exit is not evidence
             # that a regression assertion detected the changed behavior.

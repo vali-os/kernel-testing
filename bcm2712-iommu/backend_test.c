@@ -542,6 +542,9 @@ static void __RunHooksEndToEnd(void)
     BCM2712ModelSetStartedUnitsReady(false);
     assert(ArchIommuResolveDeviceTree(100, &route) == OS_ENOTSUPPORTED);
 
+    // Each unit has one user, so both are boot units.
+    assert(BCM2712ModelBootUnitCount() == 2);
+
     // Once boot thread starts the unit, route resolves with HardwareID = 0 and 4 GiB limit.
     BCM2712ModelSetStartedUnitsReady(true);
     assert(ArchIommuResolveDeviceTree(100, &route) == OS_EOK);
@@ -554,6 +557,494 @@ static void __RunHooksEndToEnd(void)
     DeviceTreeDestroy(tree);
     BCM2712ModelSetDeviceTree(NULL);
 }
+
+// First connect, from both firmware states: a unit the firmware left off, and
+// one it left translating with a fault flag set. Every return must leave the
+// unit translating, because a unit that is off passes every device address
+// straight to memory (design 6.3, a blocked route never becomes bypass).
+#define __FIRMWARE_OFF         0U
+#define __FIRMWARE_TRANSLATING (BCM2712_CTRL_ENABLE | BCM2712_CTRL_PT_INVALID)
+
+// Page number of the table a translating firmware left in PT_PA_BASE. A unit
+// the firmware left off has 0 there, as read on the CM5 (design 5.1).
+#define __FIRMWARE_TABLE_PPN 0x3F000U
+
+// Starts unit 0 with firmwareCtrl in CTRL, creates one space and prepares its
+// connection. Returns with the unit mutex held.
+static void __PrepareFirstConnect(
+    uint32_t             firmwareCtrl,
+    BCM2712IommuUnit_t** unit,
+    void**               space,
+    void**               connection)
+{
+    BCM2712IommuDescription_t description;
+    uint32_t                  hwID = 0;
+
+    BCM2712ModelBegin(false);
+    g_bcm2712Model.Units[0].Registers[BCM2712_REG_CTRL / 4U] = firmwareCtrl;
+    if ((firmwareCtrl & BCM2712_CTRL_ENABLE) != 0) {
+        g_bcm2712Model.Units[0].Registers[BCM2712_REG_PT_PA_BASE / 4U] = __FIRMWARE_TABLE_PPN;
+    }
+    description = BCM2712ModelDefaultDescription(BCM2712ModelInitCache0());
+    assert(BCM2712IommuUnitCreate(&description, unit) == OS_EOK);
+    assert(BCM2712IommuUnitStart(*unit) == OS_EOK);
+    assert(g_bcm2712Model.Units[0].Writes == 0);
+    DMAIOMMUUnitLock((*unit)->Base.Backend);
+    assert(BCM2712SpaceCreate(*unit, space) == OS_EOK);
+    assert(BCM2712HardwareIDsPrepare(*space, &hwID, 1, connection) == OS_EOK);
+}
+
+// Unit 0 must translate through the table at tablePhysical. The reset write
+// of the first connect must be the only CTRL write with ENABLE clear.
+static void __CheckTranslatingWith(uint64_t tablePhysical)
+{
+    const BCM2712ModelUnit_t* model = &g_bcm2712Model.Units[0];
+
+    assert((model->Registers[BCM2712_REG_CTRL / 4U] & BCM2712_CTRL_ENABLE) != 0);
+    assert(model->Registers[BCM2712_REG_PT_PA_BASE / 4U] == (uint32_t)(tablePhysical >> DMA_IOMMU_PAGE_SHIFT));
+    assert((model->Registers[BCM2712_REG_MISC / 4U] & BCM2712_MISC_SINGLE_TABLE) == 0);
+    assert(model->Registers[BCM2712_REG_ADDR_CAP / 4U] == BCM2712_ADDR_CAP_4G);
+    assert(model->Registers[BCM2712_REG_BYPASS_END / 4U] == 0);
+    assert((model->Registers[BCM2712_REG_ILLEGAL_ADR / 4U] & BCM2712_ILLEGAL_ADR_ENABLE) != 0);
+    assert(model->DisableWrites == 1);
+}
+
+// Translation must have been turned on exactly once, with the blocking table in
+// PT_PA_BASE at that write. Never the firmware's table or base 0.
+static void __CheckEnabledWithBlockingTable(const BCM2712IommuUnit_t* unit)
+{
+    assert(g_bcm2712Model.Units[0].EnableWrites == 1);
+    assert(g_bcm2712Model.Units[0].PtBaseAtEnable ==
+           (uint32_t)(unit->BlockingTable.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT));
+}
+
+// The cache flush of the first connect times out once, and the retry finishes
+// the connect.
+static void __FirstConnectTimeoutAndRetry(uint32_t firmwareCtrl)
+{
+    BCM2712IommuUnit_t*     unit = NULL;
+    BCM2712Space_t*         space = NULL;
+    void*                   connection = NULL;
+    void*                   map = NULL;
+    uint32_t                flushesBefore;
+    uint64_t                pa = 0;
+    SHMSG_t                 extent = { .Address = 0x90000000ULL, .Length = 0x1000U };
+    DMAIOMMUMappingConfig_t cfg = {
+        .DeviceAddress = 0x100000ULL,
+        .Length = 0x1000U,
+        .Direction = DMAToDevice,
+        .Kind = DMAIOMMUPageRam,
+        .Extents = &extent,
+        .ExtentCount = 1
+    };
+
+    __PrepareFirstConnect(firmwareCtrl, &unit, (void**)&space, &connection);
+    assert(BCM2712MappingPrepare(space, &cfg, &map) == OS_EOK);
+    assert(BCM2712MappingInstall(space, map, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+
+    g_bcm2712Model.Caches[0].HoldFlush = true;
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
+    __CheckTranslatingWith(__RootPhysical(space));
+    __CheckEnabledWithBlockingTable(unit);
+    assert(unit->ConsecutiveTimeouts == 1);
+    assert(unit->HardwareState == BCM2712IommuUnitBlocking);
+    assert(((BCM2712Connection_t*)connection)->Phase == BCM2712ConnectionCacheFlush);
+    assert((unit->PendingFaults & BCM2712_CTRL_STICKY_FAULTS) == (firmwareCtrl & BCM2712_CTRL_STICKY_FAULTS));
+
+    g_bcm2712Model.Caches[0].HoldFlush = false;
+    flushesBefore = g_bcm2712Model.Caches[0].Flushes;
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(unit->HardwareState == BCM2712IommuUnitTranslating && unit->ConsecutiveTimeouts == 0);
+    assert(g_bcm2712Model.Caches[0].Flushes == flushesBefore + 1);
+    assert(g_bcm2712Model.Units[0].TlbClears == 1);
+    assert((g_bcm2712Model.Units[0].Registers[BCM2712_REG_CTRL / 4U] & ~BCM2712_CTRL_TLB_CLEARING &
+            ~BCM2712_CTRL_STICKY_FAULTS) == BCM2712_CTRL_OPERATING);
+    __CheckTranslatingWith(__RootPhysical(space));
+    assert(BCM2712ModelAccess(0, 0x100024ULL, false, &pa) == OS_EOK && pa == 0x90000024ULL);
+
+    assert(BCM2712HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(unit->HardwareState == BCM2712IommuUnitBlocking);
+    __CheckTranslatingWith(unit->BlockingTable.PhysicalAddress);
+
+    BCM2712HardwareIDsDestroy(space, connection);
+    assert(BCM2712MappingRemove(space, map, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    BCM2712MappingDestroy(space, map);
+    BCM2712SpaceDestroy(unit, space);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(BCM2712IommuUnitDestroy(&unit) == OS_EOK);
+    BCM2712ModelEnd();
+}
+
+// The first connect times out and the domain is destroyed instead of retried.
+// Disconnect ends where a finished connect followed by disconnect ends:
+// translation on with the blocking table.
+static void __FirstConnectTimeoutThenDisconnect(uint32_t firmwareCtrl)
+{
+    BCM2712IommuUnit_t* unit = NULL;
+    BCM2712Space_t*     space = NULL;
+    void*               connection = NULL;
+
+    __PrepareFirstConnect(firmwareCtrl, &unit, (void**)&space, &connection);
+    g_bcm2712Model.Caches[0].HoldFlush = true;
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
+    g_bcm2712Model.Caches[0].HoldFlush = false;
+
+    assert(BCM2712HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    assert(unit->HardwareState == BCM2712IommuUnitBlocking && unit->ConnectedSpace == NULL);
+    __CheckTranslatingWith(unit->BlockingTable.PhysicalAddress);
+
+    BCM2712HardwareIDsDestroy(space, connection);
+    BCM2712SpaceDestroy(unit, space);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(BCM2712IommuUnitDestroy(&unit) == OS_EOK);
+    BCM2712ModelEnd();
+}
+
+// The flush stays stuck, so the second timeout fails the unit. A failed unit
+// is never written again and keeps its last table (design section 8). The
+// reviewer's probe P1: disconnect is cancelled and translation stays on.
+static void __FirstConnectFails(uint32_t firmwareCtrl)
+{
+    BCM2712IommuUnit_t* unit = NULL;
+    BCM2712Space_t*     space = NULL;
+    void*               connection = NULL;
+    uint32_t            writes;
+
+    __PrepareFirstConnect(firmwareCtrl, &unit, (void**)&space, &connection);
+    g_bcm2712Model.Caches[0].HoldFlush = true;
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED);
+    __CheckTranslatingWith(__RootPhysical(space));
+
+    writes = g_bcm2712Model.Units[0].Writes;
+    assert(BCM2712HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
+    assert(g_bcm2712Model.Units[0].Writes == writes);
+    __CheckTranslatingWith(__RootPhysical(space));
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+}
+
+// After a timed-out first connect the unit is translating, so disconnect must
+// fail the unit when it reads back with ENABLE clear, as someone else wrote it,
+// and write nothing more to it.
+static void __DisconnectRefusesDisabledUnit(void)
+{
+    BCM2712IommuUnit_t* unit = NULL;
+    BCM2712Space_t*     space = NULL;
+    void*               connection = NULL;
+    uint32_t            writes;
+
+    __PrepareFirstConnect(__FIRMWARE_OFF, &unit, (void**)&space, &connection);
+    g_bcm2712Model.Caches[0].HoldFlush = true;
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
+    g_bcm2712Model.Caches[0].HoldFlush = false;
+    g_bcm2712Model.Units[0].DisableOnNextCheck = true;
+    writes = g_bcm2712Model.Units[0].Writes;
+    assert(BCM2712HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED);
+    assert(g_bcm2712Model.Units[0].Writes == writes);
+    assert(g_bcm2712Model.Units[0].Registers[BCM2712_REG_PT_PA_BASE / 4U] ==
+           (uint32_t)(__RootPhysical(space) >> DMA_IOMMU_PAGE_SHIFT));
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+}
+
+// The unit reads back off right after the first connect turned translation on,
+// so the check that follows the enable write fails the unit. The call must
+// return with the blocking table in PT_PA_BASE, the table the unit was turned
+// on with, and write nothing more.
+static void __FirstConnectEnableCheckFails(uint32_t firmwareCtrl)
+{
+    BCM2712IommuUnit_t* unit = NULL;
+    BCM2712Space_t*     space = NULL;
+    void*               connection = NULL;
+
+    __PrepareFirstConnect(firmwareCtrl, &unit, (void**)&space, &connection);
+    g_bcm2712Model.Units[0].DisableAfterEnable = true;
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
+    assert(DMAIOMMUUnitCheck(unit->Base.Backend) == OS_ECANCELLED);
+    __CheckEnabledWithBlockingTable(unit);
+    assert(g_bcm2712Model.Units[0].Registers[BCM2712_REG_PT_PA_BASE / 4U] ==
+           (uint32_t)(unit->BlockingTable.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT));
+    assert(((BCM2712Connection_t*)connection)->Phase == BCM2712ConnectionPrepared);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+}
+
+static void __FirstConnectEnableCheckFailsFromOff(void)
+{
+    __FirstConnectEnableCheckFails(__FIRMWARE_OFF);
+}
+
+static void __FirstConnectEnableCheckFailsFromTranslating(void)
+{
+    __FirstConnectEnableCheckFails(__FIRMWARE_TRANSLATING);
+}
+
+static void __FirstConnectFailsFromOff(void)
+{
+    __FirstConnectFails(__FIRMWARE_OFF);
+}
+
+static void __FirstConnectFailsFromTranslating(void)
+{
+    __FirstConnectFails(__FIRMWARE_TRANSLATING);
+}
+
+static void BCM2712FirstConnectTests(void)
+{
+    __FirstConnectTimeoutAndRetry(__FIRMWARE_OFF);
+    __FirstConnectTimeoutAndRetry(__FIRMWARE_TRANSLATING);
+    __FirstConnectTimeoutThenDisconnect(__FIRMWARE_OFF);
+    __FirstConnectTimeoutThenDisconnect(__FIRMWARE_TRANSLATING);
+    __RunPinned(__FirstConnectFailsFromOff);
+    __RunPinned(__FirstConnectFailsFromTranslating);
+    __RunPinned(__DisconnectRefusesDisabledUnit);
+    __RunPinned(__FirstConnectEnableCheckFailsFromOff);
+    __RunPinned(__FirstConnectEnableCheckFailsFromTranslating);
+}
+
+// Sets one fault flag as the hardware would, polls once and checks the record.
+static void __PollOneFault(
+    BCM2712IommuUnit_t*    unit,
+    uint32_t               flag,
+    uint32_t               vioAddr,
+    enum DMAIOMMUFaultKind kind)
+{
+    DMAIOMMUFault_t faults[4];
+    uint32_t        count = 0;
+
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    g_bcm2712Model.Units[0].Registers[BCM2712_REG_CTRL / 4U] |= flag;
+    g_bcm2712Model.Units[0].Registers[BCM2712_REG_VIO_ADDR / 4U] = vioAddr;
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(BCM2712IommuUnitPoll(unit, faults, 4, &count) == OS_EOK);
+    assert(count == 1 && faults[0].Kind == kind);
+}
+
+// The scaler keeps reading the firmware's framebuffer after translation turns
+// on, which gives one PT_INVALID fault per Poll (design section 5.4). The log
+// must show the first fault with its address and every new kind, and then only
+// one line per doubling of a kind's count.
+static void BCM2712FaultLogLimitTests(void)
+{
+    BCM2712IommuUnit_t* unit = NULL;
+    BCM2712Space_t*     space = NULL;
+    void*               connection = NULL;
+    size_t              warnings;
+
+    __PrepareFirstConnect(__FIRMWARE_OFF, &unit, (void**)&space, &connection);
+    assert(BCM2712HardwareIDsConnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+
+    warnings = g_warningCount;
+    for (uint32_t poll = 1; poll <= 1000U; poll++) {
+        __PollOneFault(unit, BCM2712_CTRL_PT_INVALID, 0x3F80000U, DMAIOMMUFaultNoMapping);
+        if (poll == 1) {
+            assert(g_warningCount == warnings + 1);
+            assert(strstr(g_lastWarning, "latched PT_INVALID fault 1 of this unit") != NULL);
+            assert(strstr(g_lastWarning, "VIO_ADDR=0x3f80000") != NULL);
+        }
+    }
+
+    // Lines for the counts 1, 2, 4 and so on up to 512.
+    assert(g_warningCount == warnings + 10);
+    assert(strstr(g_lastWarning, "latched PT_INVALID fault 512 of this unit") != NULL);
+
+    // A new kind is logged at once, with its own address.
+    __PollOneFault(unit, BCM2712_CTRL_WRITE_VIOLATION, 0x1234U, DMAIOMMUFaultPermission);
+    assert(g_warningCount == warnings + 11);
+    assert(strstr(g_lastWarning, "latched WRITE_VIOLATION fault 1 of this unit") != NULL);
+    assert(strstr(g_lastWarning, "VIO_ADDR=0x1234") != NULL);
+
+    // The first kind keeps its own count. Fault 1001 is not a power of two.
+    __PollOneFault(unit, BCM2712_CTRL_PT_INVALID, 0x3F80000U, DMAIOMMUFaultNoMapping);
+    assert(g_warningCount == warnings + 11);
+
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(BCM2712HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    BCM2712HardwareIDsDestroy(space, connection);
+    BCM2712SpaceDestroy(unit, space);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(BCM2712IommuUnitDestroy(&unit) == OS_EOK);
+    BCM2712ModelEnd();
+}
+
+// The iommuc flush polls until the caller's deadline. It must poll with
+// interrupts on (the model asserts that on every cache read), and a timed-out
+// flush must leave the lock free and interrupts as they were.
+static void BCM2712CacheLockTests(void)
+{
+    BCM2712IommuCache_t* cache;
+    DMAIOMMUDeadline_t   deadline;
+
+    BCM2712ModelBegin(false);
+    cache = BCM2712ModelInitCache0();
+    g_bcm2712Model.Caches[0].HoldFlush = true;
+    assert(DMAIOMMUDeadlineBegin(1000000ULL, &deadline) == OS_EOK);
+    assert(BCM2712IommuCacheFlush(cache, &deadline) == OS_ETIMEOUT);
+    assert(g_bcm2712Model.Caches[0].Reads > 1);
+    assert(!g_interruptsDisabled && atomic_load(&cache->Lock.Current) == 0);
+
+    g_bcm2712Model.Caches[0].HoldFlush = false;
+    assert(DMAIOMMUDeadlineBegin(1000000ULL, &deadline) == OS_EOK);
+    assert(BCM2712IommuCacheFlush(cache, &deadline) == OS_EOK);
+    assert(!g_interruptsDisabled && atomic_load(&cache->Lock.Current) == 0);
+    BCM2712ModelEnd();
+}
+
+// Register windows of the units and the cache in the Compute Module 5 tree.
+#define __CM5_IOMMU2 0x1000005100ULL
+#define __CM5_IOMMU4 0x1000005200ULL
+#define __CM5_IOMMU5 0x1000005280ULL
+#define __CM5_IOMMUC 0x1000005b00ULL
+
+static uint32_t __FindUnit(const BCM2712IommuDiscovery_t* discovery, uint64_t base)
+{
+    for (uint32_t i = 0; i < discovery->UnitCount; i++) {
+        if (discovery->Units[i].RegisterBase == base) {
+            return i;
+        }
+    }
+    assert(!"unit not discovered");
+    return UINT32_MAX;
+}
+
+// Moves the model's register files to the addresses of the CM5 tree.
+static void __UseCm5Addresses(void)
+{
+    g_bcm2712Model.Caches[0].Base = __CM5_IOMMUC;
+    g_bcm2712Model.Caches[0].Length = 0x80U;
+    g_bcm2712Model.Units[0].Base = __CM5_IOMMU4;
+    g_bcm2712Model.Units[1].Base = __CM5_IOMMU2;
+    g_bcm2712Model.Units[2].Base = __CM5_IOMMU5;
+    g_bcm2712Model.Units[3].Base = 0;
+}
+
+static void __CheckNothingWritten(void)
+{
+    for (uint32_t i = 0; i < BCM2712_MODEL_MAX_UNITS; i++) {
+        assert(g_bcm2712Model.Units[i].Writes == 0);
+    }
+    assert(g_bcm2712Model.Caches[0].Writes == 0 && g_bcm2712Model.Caches[1].Writes == 0);
+}
+
+static void __CheckIommu2Warning(void)
+{
+    assert(strstr(g_lastWarning, "IOMMU iommu@5100 is not started, it has 2 users") != NULL);
+    assert(strstr(g_lastWarning, "codec@800000") != NULL);
+    assert(strstr(g_lastWarning, "pisp_be@880000") != NULL);
+}
+
+// One unit serves one domain, so a unit with two users is not started and
+// both users get the status that makes deviced publish them without DMA.
+static void __DiscoverTwoUsers(void)
+{
+    DeviceTree_t*             tree = NULL;
+    BCM2712IommuDiscovery_t   discovery;
+    uint32_t                  unitIndex = UINT32_MAX;
+    enum SHMDeviceCachePolicy policy = SHMDeviceCacheUnknown;
+    size_t                    warnings = g_warningCount;
+
+    assert(DeviceTreeCreate(g_dtTwoUsers, g_dtTwoUsersLength, &tree) == OS_EOK);
+    assert(BCM2712IommuDiscoverTree(tree, &discovery) == OS_EOK);
+    assert(discovery.UnitCount == 1 && discovery.Units[0].Status == BCM2712IommuNodeManyUsers);
+    assert(BCM2712IommuLookupDevice(&discovery, 100, &unitIndex, &policy) == OS_ENOTSUPPORTED);
+    assert(BCM2712IommuLookupDevice(&discovery, 101, &unitIndex, &policy) == OS_ENOTSUPPORTED);
+    assert(g_warningCount == warnings + 1);
+    assert(strstr(g_lastWarning, "IOMMU iommu@1000510000 is not started, it has 2 users") != NULL);
+    assert(strstr(g_lastWarning, "hvs@107c500000") != NULL && strstr(g_lastWarning, "pisp") != NULL);
+    DeviceTreeDestroy(tree);
+}
+
+// Stock tree: iommu2 has two users, the hvs node of iommu4 is disabled, and
+// iommu5 is out of scope. No unit is started.
+static void __DiscoverCm5Stock(void)
+{
+    DeviceTree_t*             tree = NULL;
+    BCM2712IommuDiscovery_t   discovery;
+    uint32_t                  unitIndex = UINT32_MAX;
+    enum SHMDeviceCachePolicy policy = SHMDeviceCacheUnknown;
+
+    assert(DeviceTreeCreate(g_dtCm5Stock, g_dtCm5StockLength, &tree) == OS_EOK);
+    assert(BCM2712IommuDiscoverTree(tree, &discovery) == OS_EOK);
+    assert(discovery.UnitCount == 3 && discovery.CacheCount == 1);
+    assert(discovery.Caches[0].RegisterBase == __CM5_IOMMUC);
+    assert(discovery.Units[__FindUnit(&discovery, __CM5_IOMMU2)].Status == BCM2712IommuNodeManyUsers);
+    assert(discovery.Units[__FindUnit(&discovery, __CM5_IOMMU4)].Status == BCM2712IommuNodeSkipped);
+    assert(discovery.Units[__FindUnit(&discovery, __CM5_IOMMU5)].Status == BCM2712IommuNodeSkipped);
+    __CheckIommu2Warning();
+    assert(BCM2712IommuLookupDevice(&discovery, CM5_PHANDLE_HEVCDEC, &unitIndex, &policy) == OS_ENOTSUPPORTED);
+    assert(BCM2712IommuLookupDevice(&discovery, CM5_PHANDLE_PISPBE, &unitIndex, &policy) == OS_ENOTSUPPORTED);
+    assert(BCM2712IommuLookupDevice(&discovery, CM5_PHANDLE_HVS, &unitIndex, &policy) == OS_ENOENT);
+    DeviceTreeDestroy(tree);
+}
+
+// The tree with hvs enabled, as the display overlay does: iommu4 has one user.
+static void __DiscoverCm5Display(void)
+{
+    DeviceTree_t*             tree = NULL;
+    BCM2712IommuDiscovery_t   discovery;
+    uint32_t                  unitIndex = UINT32_MAX;
+    enum SHMDeviceCachePolicy policy = SHMDeviceCacheUnknown;
+
+    assert(DeviceTreeCreate(g_dtCm5Display, g_dtCm5DisplayLength, &tree) == OS_EOK);
+    assert(BCM2712IommuDiscoverTree(tree, &discovery) == OS_EOK);
+    assert(discovery.Units[__FindUnit(&discovery, __CM5_IOMMU2)].Status == BCM2712IommuNodeManyUsers);
+    assert(discovery.Units[__FindUnit(&discovery, __CM5_IOMMU4)].Status == BCM2712IommuNodeEligible);
+    assert(discovery.Units[__FindUnit(&discovery, __CM5_IOMMU5)].Status == BCM2712IommuNodeSkipped);
+    assert(BCM2712IommuLookupDevice(&discovery, CM5_PHANDLE_HVS, &unitIndex, &policy) == OS_EOK);
+    assert(unitIndex == __FindUnit(&discovery, __CM5_IOMMU4));
+    assert(BCM2712IommuLookupDevice(&discovery, CM5_PHANDLE_PISPBE, &unitIndex, &policy) == OS_ENOTSUPPORTED);
+    DeviceTreeDestroy(tree);
+}
+
+// ArchIommuDiscover on the stock CM5 tree adds no boot unit and writes nothing.
+static void __HooksCm5Stock(void)
+{
+    DeviceTree_t*   tree = NULL;
+    DMAIOMMURoute_t route;
+
+    BCM2712ModelBegin(false);
+    __UseCm5Addresses();
+    assert(DeviceTreeCreate(g_dtCm5Stock, g_dtCm5StockLength, &tree) == OS_EOK);
+    BCM2712ModelSetDeviceTree(tree);
+    ArchIommuDiscover();
+    assert(BCM2712ModelBootUnitCount() == 0);
+    __CheckIommu2Warning();
+    __CheckNothingWritten();
+
+    BCM2712ModelSetStartedUnitsReady(true);
+    assert(ArchIommuResolveDeviceTree(CM5_PHANDLE_HEVCDEC, &route) == OS_ENOTSUPPORTED);
+    assert(ArchIommuResolveDeviceTree(CM5_PHANDLE_PISPBE, &route) == OS_ENOTSUPPORTED);
+    assert(ArchIommuResolveDeviceTree(CM5_PHANDLE_HVS, &route) == OS_ENOENT);
+}
+
+// With hvs enabled, iommu4 alone becomes a boot unit. Its Start reads and
+// writes nothing, and only the hvs resolves to it.
+static void __HooksCm5Display(void)
+{
+    DeviceTree_t*       tree = NULL;
+    DMAIOMMURoute_t     route;
+    BCM2712IommuUnit_t* unit;
+
+    BCM2712ModelBegin(false);
+    __UseCm5Addresses();
+    assert(DeviceTreeCreate(g_dtCm5Display, g_dtCm5DisplayLength, &tree) == OS_EOK);
+    BCM2712ModelSetDeviceTree(tree);
+    ArchIommuDiscover();
+    assert(BCM2712ModelBootUnitCount() == 1);
+    unit = BCM2712ModelBootUnit(0);
+    assert(unit->Description.RegisterBase == __CM5_IOMMU4 && unit->Description.SiblingCount == 2);
+    assert(BCM2712IommuUnitStart(unit) == OS_EOK);
+    assert(unit->FoundState == BCM2712IommuFoundOff && unit->HardwareState == BCM2712IommuUnitRead);
+    __CheckNothingWritten();
+
+    BCM2712ModelSetStartedUnitsReady(true);
+    assert(ArchIommuResolveDeviceTree(CM5_PHANDLE_HVS, &route) == OS_EOK);
+    assert(route.Unit == BCM2712IommuUnitGetBackend(unit));
+    assert(ArchIommuResolveDeviceTree(CM5_PHANDLE_HEVCDEC, &route) == OS_ENOTSUPPORTED);
+    assert(ArchIommuResolveDeviceTree(CM5_PHANDLE_PISPBE, &route) == OS_ENOTSUPPORTED);
+}
+
 
 void BCM2712DeviceTreeTests(void)
 {
@@ -570,10 +1061,11 @@ void BCM2712DeviceTreeTests(void)
     assert(discovery.CacheCount == 1 && discovery.UnitCount == 2);
     assert(discovery.Units[0].Status == BCM2712IommuNodeEligible && discovery.Units[0].SiblingCount == 1);
     assert(discovery.Units[0].Siblings[0].RegisterBase == BCM2712_MODEL_UNIT2_BASE);
+    assert(discovery.Units[1].Status == BCM2712IommuNodeEligible);
     assert(BCM2712IommuLookupDevice(&discovery, 100, &unitIndex, &policy) == OS_EOK);
     assert(unitIndex == 0 && policy == SHMDeviceCacheNonCoherent);
     assert(BCM2712IommuLookupDevice(&discovery, 101, &unitIndex, &policy) == OS_EOK);
-    assert(unitIndex == 0 && policy == SHMDeviceCacheCoherent);
+    assert(unitIndex == 1 && policy == SHMDeviceCacheCoherent);
     // PCI node is refused OS_ENOTSUPPORTED; unknown phandle is absent.
     assert(BCM2712IommuLookupDevice(&discovery, 102, &unitIndex, &policy) == OS_ENOTSUPPORTED);
     assert(BCM2712IommuLookupDevice(&discovery, 999, &unitIndex, &policy) == OS_ENOENT);
@@ -597,12 +1089,19 @@ void BCM2712DeviceTreeTests(void)
     DeviceTreeDestroy(tree);
     tree = NULL;
 
+    // Units with more than one user, and the real Compute Module 5 trees.
+    __DiscoverTwoUsers();
+    __DiscoverCm5Stock();
+    __DiscoverCm5Display();
+
     // End-to-end hooks.c checks run in a forked child so static boot unit
     // allocations don't trigger leak assertions in the parent fixture.
     BCM2712ModelEnd();
     __RunPinned(__FailOnTwoTimeouts);
     __RunPinned(__FailOnUnexpectedDisable);
     __RunPinned(__RunHooksEndToEnd);
+    __RunPinned(__HooksCm5Stock);
+    __RunPinned(__HooksCm5Display);
 }
 
 int main(void)
@@ -611,6 +1110,10 @@ int main(void)
     BCM2712TableTests();
     BCM2712FaultTests();
     BCM2712DeviceTreeTests();
-    puts("BCM2712 IOMMU: unit, table, size hints, shoot-down, cache flush, faults and Device Tree tests passed");
+    BCM2712FirstConnectTests();
+    BCM2712FaultLogLimitTests();
+    BCM2712CacheLockTests();
+    puts("BCM2712 IOMMU: unit, table, size hints, shoot-down, cache flush, faults, first connect, "
+         "fault log limit, cache lock and Device Tree tests passed");
     return 0;
 }

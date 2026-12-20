@@ -1,4 +1,4 @@
-"""Check the Qualcomm GENI I2C driver against a model of one engine: the line before the first read, 32-bit access inside 16 KiB, transfers, NACKs, timeouts, refused engines, two callers and stop, through the ctt_i2c wire form."""
+"""Check the Qualcomm GENI I2C driver against a model of one engine: the line before the first read, 32-bit access below 0x1000, transfers, NACKs, timeouts, refused engines, two callers and stop, through the ctt_i2c wire form."""
 import argparse
 import os
 from pathlib import Path
@@ -9,10 +9,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "modules/serial/i2c/qcom-geni"
-# Driver sources linked into the test. main.c only forwards to controller.c.
-TEST_SOURCES = ("controller.c", "engine.c", "interrupt.c", "service.c", "timing.c")
+# Driver sources linked into the test, main.c for the answer to deviced's
+# protocol request.
+TEST_SOURCES = ("controller.c", "engine.c", "interrupt.c", "main.c", "service.c", "timing.c")
 # Sources that must also build for every Vali target.
-TARGET_SOURCES = TEST_SOURCES + ("main.c",)
+TARGET_SOURCES = TEST_SOURCES
 HEADERS = ("engine.h", "geni-i2c.h", "interrupt.h", "registers.h")
 
 # Each mutation must make an assertion in qcom_geni_i2c_test.c fail.
@@ -38,27 +39,28 @@ MUTATIONS = (
      "    if (interruptTable->WriteIoSpace(registers, SE_GENI_M_IRQ_EN, 0, GENI_REGISTER_SIZE) != OS_EOK) {",
      "    if (0) {"),
     ("registers not put back", "engine.c",
-     "    return __WriteAll(engine, g_savedOffsets, engine->Saved.Values, GENI_SAVED_REGISTERS);",
+     "    return __WriteAll(engine, g_savedOffsets, engine->Saved.Values, GENI_SAVED_COUNT);",
      "    return OS_EOK;"),
     ("cancel after a NACK on the address", "controller.c",
-     "    } else if (message->Result != GENI_RESULT_SUCCESS && message->Result != GENI_RESULT_ADDRESS_NACK) {",
-     "    } else if (message->Result != GENI_RESULT_SUCCESS) {"),
+     "    return message->Result != GENI_RESULT_SUCCESS && message->Result != GENI_RESULT_ADDRESS_NACK;",
+     "    return message->Result != GENI_RESULT_SUCCESS;"),
     ("no cancel after a NACK on data", "controller.c",
-     "    } else if (message->Result != GENI_RESULT_SUCCESS && message->Result != GENI_RESULT_ADDRESS_NACK) {",
-     "    } else if (0) {"),
+     "    return message->Result != GENI_RESULT_SUCCESS && message->Result != GENI_RESULT_ADDRESS_NACK;",
+     "    return false;"),
     ("no abort after a hung cancel", "controller.c",
      "    status = GeniEngineAbort(&controller->Engine);", "    status = OS_ETIMEOUT;"),
     ("written count after a data NACK", "controller.c",
-     "                transfer->Written = messages[i].BusLength < messages[i].Length ?",
-     "                transfer->Written = messages[i].Moved < messages[i].Length ?"),
+     "        transfer->Written = message->BusLength < message->Length ? message->BusLength : message->Length;",
+     "        transfer->Written = message->Moved < message->Length ? message->Moved : message->Length;"),
     ("every failure logged", "controller.c",
-     "        controller->FailureLog = GENI_FAILURE_LOGGED;", "        (void)0;"),
+     "        __FirstTime(controller, GENI_LOGGED_FAILED_TRANSFER)) {",
+     "        (__FirstTime(controller, GENI_LOGGED_FAILED_TRANSFER) || 1)) {"),
     ("bus not held by a transfer", "controller.c",
      "        controller->Bus = GENI_BUS_BUSY;", "        (void)0;"),
     ("stop waits for the time limit", "controller.c",
-     "    while (status == OS_EOK && message->State == GENI_MESSAGE_RUNNING &&\n"
-     "           controller->State == GENI_CONTROLLER_READY) {",
-     "    while (status == OS_EOK && message->State == GENI_MESSAGE_RUNNING) {"),
+     "    while (message->State == GENI_MESSAGE_RUNNING) {\n        if (controller->State != GENI_CONTROLLER_READY) {\n"
+     "            return OS_ECANCELLED;\n        }",
+     "    while (message->State == GENI_MESSAGE_RUNNING) {"),
     ("CLKD row ignored", "timing.c",
      "        if (answer.I2cClocks[i].BusKhz == __FAST_MODE_KHZ) {", "        if (0) {"),
     ("first CLKD row taken", "timing.c",
@@ -79,7 +81,54 @@ MUTATIONS = (
      "        usched_cnd_wait(&controller->Changed, &g_lock);\n"
      "        if (controller->EngineState == GENI_ENGINE_CONNECTING && 0) {"),
     ("missed interrupt not reported", "controller.c",
-     "        __CheckMissedInterrupt(controller);\n", ""),
+     "            __CheckMissedInterrupt(controller, message);\n", ""),
+    ("arbitration lost read as a bus error", "engine.c",
+     "        message->Result = GENI_RESULT_ARBITRATION_LOST;", "        message->Result = GENI_RESULT_BUS_ERROR;"),
+    ("NACK in a read read as a refused written byte", "engine.c",
+     "        } else if (message->Kind == GENI_MESSAGE_WRITE) {\n            message->Result = GENI_RESULT_DATA_NACK;",
+     "        } else if (1) {\n            message->Result = GENI_RESULT_DATA_NACK;"),
+    ("command that ended short is a success", "engine.c",
+     "        if (message->Result == GENI_RESULT_SUCCESS && message->Moved != message->Length) {",
+     "        if (0) {"),
+    ("events of a removed interrupt taken", "controller.c",
+     "        if (controller->State == GENI_CONTROLLER_RELEASING) {\n            status = OS_EOK;\n            continue;\n        }",
+     ""),
+    ("interrupt setup job not an activity", "controller.c",
+     "    controller->Activities++;\n    if (usched_job_queue(__ConnectInterrupt, controller) == UUID_INVALID) {",
+     "    if (usched_job_queue(__ConnectInterrupt, controller) == UUID_INVALID) {"),
+    ("teardown gives the jobs no time", "controller.c",
+     "    status = __Deadline(controller, __TEARDOWN_LIMIT_US, &deadline);",
+     "    status = __Deadline(controller, 0, &deadline);"),
+    ("start not an activity", "controller.c",
+     "    controller->Activities = 1;\n    list_append(&g_controllers, &controller->Header);",
+     "    list_append(&g_controllers, &controller->Header);"),
+    ("two teardowns at once", "controller.c",
+     "    if (controller->Teardown == GENI_TEARDOWN_RUNNING) {\n        return OS_EBUSY;\n    }",
+     ""),
+    ("protocol answer does not wait for the start", "controller.c",
+     "    while (controller->State == GENI_CONTROLLER_STARTING) {\n        if (__Wait(controller, &deadline) == OS_ETIMEOUT) {",
+     "    while (0) {\n        if (__Wait(controller, &deadline) == OS_ETIMEOUT) {"),
+    ("read after a stop not ended on the bus", "controller.c",
+     "    if (message->State == GENI_MESSAGE_RUNNING) {\n        return true;\n    }",
+     "    if (message->State == GENI_MESSAGE_RUNNING) {\n        return false;\n    }"),
+    ("start error lost", "controller.c",
+     "        return stopStatus;\n    }\n    if (startStatus != OS_EOK) {\n        return startStatus;\n    }",
+     "        return stopStatus;\n    }"),
+    ("no queue bound", "controller.c",
+     "    if (controller->Waiting >= __WAITING_LIMIT) {", "    if (0) {"),
+    ("no time limit on the bus wait", "controller.c",
+     "        if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Bus == GENI_BUS_BUSY) {",
+     "        usched_cnd_wait(&controller->Changed, &g_lock);\n        if (0) {"),
+    ("waiting for the setup ignores a stop", "controller.c",
+     "    while (controller->EngineState == GENI_ENGINE_CONNECTING) {\n        if (controller->State != GENI_CONTROLLER_READY) {\n            return OS_ECANCELLED;\n        }",
+     "    while (controller->EngineState == GENI_ENGINE_CONNECTING) {"),
+    ("failed setup write ignored", "engine.c",
+     "    return __WriteAll(engine, offsets, values, i);", "    (void)__WriteAll(engine, offsets, values, i);\n    return OS_EOK;"),
+    ("watermark events not cleared before they go back on", "engine.c",
+     "        if (__Write(engine, SE_GENI_M_IRQ_CLEAR, GENI_M_WATERMARKS) != OS_EOK ||\n            ",
+     "        if ("),
+    ("failure reasons not gathered", "engine.c",
+     "    events |= message->Reasons;\n", ""),
     ("short read buffer accepted", "service.c",
      "    if (__SHMTransferLength(&transfer) < readLength) {", "    if (0) {"),
     ("reserved address accepted", "service.c",
@@ -179,13 +228,13 @@ def run_test(flags, driver, generated, binary, environment):
     sources += [str(driver / source) for source in TEST_SOURCES]
     sources.append(str(ROOT / "librt/libds/list.c"))
     # The generated bindings are not held to the driver's warning rules.
-    for name in ("ctt_i2c_service_client", "ctt_i2c_service_server"):
+    for name in ("ctt_i2c_service_client", "ctt_i2c_service_server", "ctt_driver_service_server"):
         objectFile = binary.parent / (name + ".o")
         subprocess.run(flags + ["-w", "-c", str(generated / (name + ".c")), "-o", str(objectFile)], check=True)
         sources.append(str(objectFile))
     subprocess.run(flags + ["-I" + str(driver)] + sources + ["-o", str(binary)], check=True)
     # Core files of a crashing test go to the temporary directory, if any.
-    return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=180,
+    return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=300,
                           cwd=str(binary.parent))
 
 

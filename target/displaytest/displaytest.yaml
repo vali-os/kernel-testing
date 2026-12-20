@@ -1,0 +1,10 @@
+# Service manifest of the display board test (testing/target/displaytest).
+# Only test images built by testing/sdtransfer_image.py --program displaytest
+# carry it. processd starts every service in the initial ramdisk during boot.
+service:
+  # API path registered by the service.
+  path: /service/displaytest
+
+  # Required to open a control session on the display contract.
+  capabilities:
+    - display-control

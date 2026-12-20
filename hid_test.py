@@ -1,7 +1,7 @@
 """Test the USB HID driver's setup, report handling and log lines on a POSIX host.
 
 Builds testing/hid_setup_test.c, which includes the driver's hid.c and
-functions.c (modules/input/hid) and the HID common library's hid.c,
+functions.c (modules/input/hid-usb) and the HID common library's hid.c,
 report_parser.c and report_handler.c (modules/input/hid-common), with ASan
 and UBSan. The library alone is tested by hid_core_test.py.
 """
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORIES = ('modules/input/hid', 'modules/input/hid-common')
+DIRECTORIES = ('modules/input/hid-usb', 'modules/input/hid-common')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
             'first-report line repeats': change(
                 'hid-common/report_handler.c', '        state->InputState = HID_INPUT_STARTED;\n', ''),
             # The start line is missing.
-            'no start line': change('hid/hid.c', '    __LogDeviceStart(hidDevice);\n', ''),
+            'no start line': change('hid-usb/hid.c', '    __LogDeviceStart(hidDevice);\n', ''),
             # The line of a keyboard names no key.
             'first key not recorded': change(
                 'hid-common/report_handler.c', '        state->FirstKeyUsage = keyUsage;', '        (void)0;'),
@@ -99,34 +99,34 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
                 'hid-common/report_parser.c', '            state->InputReportCount++;', ''),
             # The events of the library go nowhere.
             'button events not sent': change(
-                'hid/functions.c', '    ctt_input_event_button_event_all(\n', '    if (0) ctt_input_event_button_event_all(\n'),
+                'hid-usb/functions.c', '    ctt_input_event_button_event_all(\n', '    if (0) ctt_input_event_button_event_all(\n'),
             # The transfer ends inside a packet slot.
             'transfer not a whole number of packets': change(
-                'hid/hid.c', '    hidDevice->TransferLength = HID_INTERRUPT_BUFFER_SIZE -\n'
+                'hid-usb/hid.c', '    hidDevice->TransferLength = HID_INTERRUPT_BUFFER_SIZE -\n'
                 '            (HID_INTERRUPT_BUFFER_SIZE % hidDevice->PacketSize);',
                 '    hidDevice->TransferLength = HID_INTERRUPT_BUFFER_SIZE;'),
             # No warning for reports that are longer than a packet.
             'long reports not warned': change(
-                'hid/hid.c', '    if (hidDevice->State.ReportLength > hidDevice->PacketSize) {',
+                'hid-usb/hid.c', '    if (hidDevice->State.ReportLength > hidDevice->PacketSize) {',
                 '    if (0) {'),
             # Every failed transfer gives a warning.
             'failed transfers warned each time': change(
-                'hid/hid.c', '    if (hidDevice->FailedTransfers == 1) {', '    if (1) {'),
+                'hid-usb/hid.c', '    if (hidDevice->FailedTransfers == 1) {', '    if (1) {'),
             # A stall is not cleared.
             'stall not cleared': change(
-                'hid/hid.c', '            __RecoverStall(hidDevice);\n', ''),
+                'hid-usb/hid.c', '            __RecoverStall(hidDevice);\n', ''),
             # A refused SET_IDLE gives a warning, as before N1.
             'SET_IDLE refusal warned': change(
-                'hid/functions.c', '        TRACE("HidSetupGeneric SET_IDLE was refused: %u", osStatus);',
+                'hid-usb/functions.c', '        TRACE("HidSetupGeneric SET_IDLE was refused: %u", osStatus);',
                 '        WARNING("HidSetupGeneric SET_IDLE was refused: %u", osStatus);'),
             # A refused SET_PROTOCOL stops the device, as before N1.
             'SET_PROTOCOL refusal fatal': change(
-                'hid/functions.c', '                        hidDevice->Base->Base.Id);\n            }',
+                'hid-usb/functions.c', '                        hidDevice->Base->Base.Id);\n            }',
                 '                        hidDevice->Base->Base.Id);\n                return osStatus;\n'
                 '            }'),
             # A refused GET_PROTOCOL stops the device, as before N1.
             'GET_PROTOCOL refusal fatal': change(
-                'hid/functions.c', '            currentProtocol = HID_DEVICE_PROTOCOL_BOOT;\n        }',
+                'hid-usb/functions.c', '            currentProtocol = HID_DEVICE_PROTOCOL_BOOT;\n        }',
                 '            return osStatus;\n        }'),
             # The key trace line is missing.
             'no key trace line': change(

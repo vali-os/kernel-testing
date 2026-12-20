@@ -213,6 +213,11 @@ main(int argc, char** argv)
     // the size the platform answers.
     saved = Arm64SelectedDevicePool();
     expectedLength = TEST_POOL_SIZE;
+#if defined(TEST_PI5_POOL_SIZE)
+    if (mode == 10) {
+        expectedLength = TEST_PI5_POOL_SIZE;
+    }
+#endif
     if ((mode == 1 || mode == 7) && expectedBase == entries[2].PhysicalBase) {
         expectedLength = entries[2].Length;
     }

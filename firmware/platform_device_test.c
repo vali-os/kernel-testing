@@ -347,10 +347,10 @@ __WireValidation(uuid_t parent)
     wire.content.platform.compatibles_count = count - 1;
     CHECK(from_sys_device(&wire) == NULL);
     wire.content.platform.compatibles_count = count;
-    wire.content.platform.registers_count = 9;
+    wire.content.platform.registers_count = PLATFORM_DEVICE_MAX_REGISTERS + 1;
     CHECK(from_sys_device(&wire) == NULL);
     wire.content.platform.registers_count = 1;
-    wire.content.platform.interrupts_count = 9;
+    wire.content.platform.interrupts_count = PLATFORM_DEVICE_MAX_INTERRUPTS + 1;
     CHECK(from_sys_device(&wire) == NULL);
     wire.content.platform.interrupts_count = 1;
     wire.content.platform.registers[0].base = UINT64_MAX;
@@ -944,25 +944,29 @@ __TestRegisterWindowsManifest(void)
         "    - length: 4096\n"
         "      address: 0x10000000000\n";
     const char* bad[] = {
+        // Only the ACPI device bus hands windows over, so the key needs
+        // acpi-ids. A platform-bus driver with it is refused.
+        "driver:\n  compatibles: [vali,windows]\n  register-windows:\n    - address: 0x1000\n      length: 0x1000\n",
+        "driver:\n  register-windows:\n    - address: 0x1000\n      length: 0x1000\n",
         // A key missing, repeated or unknown.
-        "driver:\n  register-windows:\n    - address: 0x1000\n",
-        "driver:\n  register-windows:\n    - length: 0x1000\n",
-        "driver:\n  register-windows:\n    - address: 1\n      address: 2\n      length: 3\n",
-        "driver:\n  register-windows:\n    - address: 1\n      length: 3\n      size: 4\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 0x1000\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - length: 0x1000\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 1\n      address: 2\n      length: 3\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 1\n      length: 3\n      size: 4\n",
         // Numbers that do not parse in full or are negative, an empty window
         // and one that wraps past the end of the address space.
-        "driver:\n  register-windows:\n    - address: 0x10x\n      length: 3\n",
-        "driver:\n  register-windows:\n    - address: -1\n      length: 3\n",
-        "driver:\n  register-windows:\n    - address: 0x1000\n      length: 0\n",
-        "driver:\n  register-windows:\n    - address: 0xFFFFFFFFFFFFF000\n      length: 0x2000\n",
-        "driver:\n  register-windows:\n    - address: 0x100000000000000000\n      length: 1\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 0x10x\n      length: 3\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: -1\n      length: 3\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 0x1000\n      length: 0\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 0xFFFFFFFFFFFFF000\n      length: 0x2000\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: 0x100000000000000000\n      length: 1\n",
         // Wrong shapes, an empty list, a second list and more windows than
         // allowed.
-        "driver:\n  register-windows: a\n",
-        "driver:\n  register-windows: []\n",
-        "driver:\n  register-windows:\n    - address: [1]\n      length: 3\n",
-        "driver:\n  register-windows:\n    - {address: 1, length: 1}\n  register-windows:\n    - {address: 2, length: 1}\n",
-        "driver:\n  register-windows:\n"
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows: a\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows: []\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - address: [1]\n      length: 3\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n    - {address: 1, length: 1}\n  register-windows:\n    - {address: 2, length: 1}\n",
+        "driver:\n  acpi-ids: [VALI0F0C]\n  register-windows:\n"
             "    - {address: 0x1000, length: 1}\n"
             "    - {address: 0x2000, length: 1}\n"
             "    - {address: 0x3000, length: 1}\n",

@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the HID over I2C transport (modules/input/i2c-hid), linked
+ * Host test for the HID over I2C transport (modules/input/hid-i2c), linked
  * with the real bus.c, device.c, events.c, interrupt.c and protocol.c, with
  * the HID core (modules/input/hid-common) and with the generated ctt_i2c
  * client and server code, so every transfer travels the contract's wire
@@ -226,6 +226,7 @@ static struct {
     int                ReadBlocked;    // An input read waits now.
     int                Powered;
     int                Busy;           // A transfer runs.
+    uint64_t           SleepPauseUs;   // How long SET_POWER(SLEEP) takes.
     char               Tokens[MAX_TOKENS][8];
     int                TokenCount;
 } g_model = {
@@ -433,6 +434,14 @@ __Command(
     if (bytes[3] == 0x08) {
         assert(bytes[2] == 0 || bytes[2] == 1);
         __Token("P%u", bytes[2]);
+        if (bytes[2] == 1 && g_model.SleepPauseUs != 0) {
+            // A slow SET_POWER(SLEEP): the transfer stays busy while the
+            // model lock is free, so a second teardown's transfer meets the
+            // busy check of ctt_i2c_transfer_invocation.
+            pthread_mutex_unlock(&g_model.Lock);
+            __Sleep(g_model.SleepPauseUs);
+            pthread_mutex_lock(&g_model.Lock);
+        }
         g_model.Powered = bytes[2] == 0;
         if (g_model.Powered && g_model.ReportOnPower) {
             // A key pressed while the device wakes: an edge before the
@@ -809,6 +818,14 @@ static struct {
 static int g_prepares;
 static int g_stops;
 
+// The job threads (the workers) that wait on the driver's condition right
+// now, counted under the driver's lock. A worker never waits again once its
+// device is torn down, so a teardown that reaches DeviceStop with a worker
+// still waiting did not wait for it, and would free the device under it.
+static pthread_mutex_t g_driverLock;
+static __thread int    t_isJob;
+static int             g_jobsWaiting;
+
 oserr_t
 DeviceSetStage(
     _In_ uuid_t           device,
@@ -819,8 +836,13 @@ DeviceSetStage(
     if (stage == DevicePrepare) {
         g_prepares++;
     } else {
-        // The interrupt and the buffer are gone before the stop.
+        // The interrupt and the buffer are gone before the stop, and each
+        // prepare is stopped once.
         assert(!g_irqReserved && !g_shmCreated);
+        assert(g_stops < g_prepares);
+        pthread_mutex_lock(&g_driverLock);
+        assert(g_jobsWaiting == 0);
+        pthread_mutex_unlock(&g_driverLock);
         g_stops++;
     }
     return OS_EOK;
@@ -988,7 +1010,7 @@ DeviceInterruptAddMemoryResource(
     _In_    unsigned int       flags)
 {
     (void)interrupt;
-    assert(index == 0 && address != 0 && length == sizeof(I2cHidInterruptShared_t) && flags == 0);
+    assert(index == 0 && address != 0 && length == sizeof(I2CHidInterruptShared_t) && flags == 0);
     g_handlerMemory = address;
     return OS_EOK;
 }
@@ -1018,7 +1040,7 @@ DeviceInterruptDestroy(
     // the interrupt went: it must still be the device's.
     if (g_eventDuringDestroy) {
         g_eventDuringDestroy = 0;
-        result = I2cHidDevicesHandleEvent(EVENT_FD);
+        result = I2CHidDevicesHandleEvent(EVENT_FD);
         assert(result == OS_EOK);
     }
 
@@ -1050,7 +1072,7 @@ eventd(
 }
 
 int
-I2cHidTestIoctl(
+I2CHidTestIoctl(
     _In_ int           iod,
     _In_ unsigned long request,
     ...)
@@ -1071,7 +1093,7 @@ I2cHidTestIoctl(
 }
 
 int
-I2cHidTestRead(
+I2CHidTestRead(
     _In_ int          fd,
     _In_ void*        buffer,
     _In_ unsigned int length)
@@ -1082,7 +1104,7 @@ I2cHidTestRead(
 }
 
 int
-I2cHidTestClose(
+I2CHidTestClose(
     _In_ int fd)
 {
     assert(fd == EVENT_FD);
@@ -1261,7 +1283,9 @@ usched_cnd_wait(
 {
     (void)condition;
     (void)mutex;
+    g_jobsWaiting += t_isJob;
     pthread_cond_wait(&g_driverCondition, &g_driverLock);
+    g_jobsWaiting -= t_isJob;
 }
 
 int
@@ -1274,7 +1298,9 @@ usched_cnd_timedwait(
 
     (void)condition;
     (void)mutex;
+    g_jobsWaiting += t_isJob;
     result = pthread_cond_timedwait(&g_driverCondition, &g_driverLock, until);
+    g_jobsWaiting -= t_isJob;
     if (result == ETIMEDOUT) {
         errno = ETIME;
         return -1;
@@ -1329,6 +1355,7 @@ __JobThread(
     struct JobStart start = *(struct JobStart*)argument;
 
     free(argument);
+    t_isJob = 1;
     start.Entry(start.Argument, NULL);
     atomic_fetch_sub(&g_workers, 1);
     return NULL;
@@ -1384,12 +1411,12 @@ __EventLoop(
         resources.Handler = g_handler;
         resources.HandleResource = EVENT_HANDLE;
         resources.MemoryResources[0].Address = g_handlerMemory;
-        resources.MemoryResources[0].Length = sizeof(I2cHidInterruptShared_t);
+        resources.MemoryResources[0].Length = sizeof(I2CHidInterruptShared_t);
         assert(g_handler(&g_functions, &resources) == IRQSTATUS_HANDLED);
         pthread_mutex_unlock(&g_irqLock);
         // The module's event loop: never waits for a transfer. A device
         // that stops in between no longer knows the descriptor.
-        result = I2cHidDevicesHandleEvent(EVENT_FD);
+        result = I2CHidDevicesHandleEvent(EVENT_FD);
         assert(result == OS_EOK || result == OS_ENOENT);
         pthread_mutex_lock(&g_irqLock);
     }
@@ -1574,6 +1601,7 @@ __Reset(void)
     g_model.ReadBlocked = 0;
     g_model.Powered = 0;
     g_model.Busy = 0;
+    g_model.SleepPauseUs = 0;
     g_model.TokenCount = 0;
     pthread_mutex_unlock(&g_model.Lock);
     __SetDescriptor(0x0B05, 0x4B42, g_keyboard, sizeof(g_keyboard), 10);
@@ -1624,17 +1652,17 @@ __WaitWorkers(void)
 static void
 __Register(void)
 {
-    I2cHidDeviceRegister(DEVICE_ID, g_bus.Path);
+    I2CHidDeviceRegister(DEVICE_ID, g_bus.Path);
 }
 
 // Stops the device and checks that it let go of everything.
 static void
 __Unregister(void)
 {
-    assert(I2cHidDeviceUnregister(DEVICE_ID) == OS_EOK);
+    assert(I2CHidDeviceUnregister(DEVICE_ID) == OS_EOK);
     assert(!g_irqReserved && !g_shmCreated && g_tokensRevoked == 1);
     assert(g_stops == g_prepares);
-    assert(I2cHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
+    assert(I2CHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
     __WaitWorkers();
 }
 
@@ -1649,8 +1677,8 @@ __CheckRefused(
     assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 0 && __CountLevel(OSSYSLOGLEVEL_DEBUG) == 0);
     assert(g_prepares == 0 && g_stops == 0 && !g_irqReserved && !g_shmCreated);
     assert(__TokenCount() == 0);
-    assert(!I2cHidDeviceServes(DEVICE_ID));
-    assert(I2cHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
+    assert(!I2CHidDeviceServes(DEVICE_ID));
+    assert(I2CHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
 }
 
 // A device whose start failed after DevicePrepare: one error line that
@@ -1663,8 +1691,8 @@ __CheckFailed(
     assert(__CountLines(OSSYSLOGLEVEL_ERROR, text) == 1);
     assert(__CountLines(OSSYSLOGLEVEL_DEBUG, ": i2c ") == 0);
     assert(g_prepares == 1 && g_stops == 1 && !g_irqReserved && !g_shmCreated && g_tokensRevoked == 1);
-    assert(!I2cHidDeviceServes(DEVICE_ID));
-    assert(I2cHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
+    assert(!I2CHidDeviceServes(DEVICE_ID));
+    assert(I2CHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
     __WaitWorkers();
 }
 
@@ -1696,7 +1724,7 @@ __TestKeyboard(void)
            "HID 23: i2c 0b05:4b42 at 0x15 on \\_SB_.IC20, keyboard, 1 report, up to 8 bytes") == 1);
     assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 0 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
     assert(g_irqReserved && g_irqIndex == 0 && g_edgesLost == 0);
-    assert(I2cHidDeviceServes(DEVICE_ID));
+    assert(I2CHidDeviceServes(DEVICE_ID));
 
     // Key A down, then up: each report is read, then "no report".
     mark = __TokenCount();
@@ -2059,7 +2087,7 @@ __TestResetNoAnswer(void)
     __Tokens(0, tokens, sizeof(tokens));
     assert(strcmp(tokens, "D P0 R I0 P0 G I0") == 0);
     assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 1 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
-    assert(I2cHidDeviceServes(DEVICE_ID));
+    assert(I2CHidDeviceServes(DEVICE_ID));
     __QueueReport(g_pressA, sizeof(g_pressA));
     __WaitButtons(1);
     __Unregister();
@@ -2158,7 +2186,7 @@ __TestRefusals(void)
     g_bus.InterruptCount = 1;
     __Register();
     __WaitQuiet();
-    assert(I2cHidDeviceServes(DEVICE_ID) && g_irqIndex == 0);
+    assert(I2CHidDeviceServes(DEVICE_ID) && g_irqIndex == 0);
     __Unregister();
     puts("I2C HID: no route, no interrupt, a level line and no controller driver are refused with one line");
 }
@@ -2167,7 +2195,7 @@ static void*
 __UnregisterThread(
     _In_ void* argument)
 {
-    *(oserr_t*)argument = I2cHidDeviceUnregister(DEVICE_ID);
+    *(oserr_t*)argument = I2CHidDeviceUnregister(DEVICE_ID);
     return NULL;
 }
 
@@ -2299,7 +2327,7 @@ __TestConnections(void)
     g_bus.SecondI2c = 1;
     __Register();
     __WaitQuiet();
-    assert(I2cHidDeviceServes(DEVICE_ID));
+    assert(I2CHidDeviceServes(DEVICE_ID));
     __Unregister();
     puts("I2C HID: reserved and 10-bit addresses and a shared line are refused, the first I2C connection is kept");
 }
@@ -2335,7 +2363,13 @@ __TestTwoStops(void)
     pthread_t threads[2];
     oserr_t   results[2] = { OS_EUNKNOWN, OS_EUNKNOWN };
 
+    // The SET_POWER(SLEEP) of the teardown takes 100 ms, so a second
+    // teardown would send its own while the first runs, and fail the
+    // model's check of one transfer at a time.
     __Reset();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.SleepPauseUs = 100000;
+    pthread_mutex_unlock(&g_model.Lock);
     __Register();
     __WaitQuiet();
     pthread_mutex_lock(&g_model.Lock);
@@ -2378,7 +2412,7 @@ __TestEventDuringRelease(void)
     g_eventDuringDestroy = 1;
     __Unregister();
     assert(g_eventDuringDestroy == 0);
-    assert(I2cHidDevicesHandleEvent(EVENT_FD) == OS_EOK);
+    assert(I2CHidDevicesHandleEvent(EVENT_FD) == OS_EOK);
     assert(g_closes == closes);
     puts("I2C HID: events of a stopping device's descriptor are swallowed, never passed on");
 }
@@ -2411,7 +2445,7 @@ __TestStopDuringStart(void)
     }
 
     start = __Now();
-    assert(I2cHidDeviceUnregister(DEVICE_ID) == OS_EOK);
+    assert(I2CHidDeviceUnregister(DEVICE_ID) == OS_EOK);
     assert(__Now() - start < 0.5);
     assert(pthread_join(thread, NULL) == 0);
     __Tokens(0, tokens, sizeof(tokens));
@@ -2419,7 +2453,7 @@ __TestStopDuringStart(void)
     assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "HID 23: \\_SB_.ECKB 0b05:4b42: stopped while it started") == 1);
     assert(__CountLevel(OSSYSLOGLEVEL_ERROR) == 0 && __CountLevel(OSSYSLOGLEVEL_WARNING) == 0);
     assert(!g_irqReserved && !g_shmCreated && g_stops == 1 && g_prepares == 1);
-    assert(I2cHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
+    assert(I2CHidDeviceUnregister(DEVICE_ID) == OS_ENOENT);
     puts("I2C HID: a stop during the reset wait ends the start at once and cleans up");
 }
 
@@ -2429,7 +2463,7 @@ main(void)
     pthread_t eventLoop;
     int       closes;
 
-    I2cHidDevicesInitialize();
+    I2CHidDevicesInitialize();
     assert(pthread_create(&eventLoop, NULL, __EventLoop, NULL) == 0);
 
     __TestKeyboard();
@@ -2460,7 +2494,7 @@ main(void)
 
     // The unload closes the descriptors of stopped devices.
     closes = g_closes;
-    I2cHidDevicesReleaseAll();
+    I2CHidDevicesReleaseAll();
     assert(g_closes > closes);
 
     pthread_mutex_lock(&g_irqLock);

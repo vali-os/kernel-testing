@@ -19,6 +19,8 @@ static unsigned int                    g_manifestLookups;
 
 enum __FakeControllerMode {
     FakeControllerAnswers,
+    // The answer comes once the fake clock has reached AnswerAt.
+    FakeControllerAnswersLate,
     FakeControllerSilent,
     FakeControllerSendFails,
     FakeControllerTransportError
@@ -52,6 +54,15 @@ static struct {
     uint32_t                  LastLine;
     unsigned int              Connects;
     unsigned int              Disconnects;
+    // The reset requests: the last line, and the asserts and deasserts sent.
+    uint32_t                  LastResetLine;
+    unsigned int              ResetAsserts;
+    unsigned int              ResetDeasserts;
+    // The power domain requests: the last domain and the requests sent.
+    uint32_t                  LastPowerDomain;
+    unsigned int              PowerDomainRequests;
+    // Time of the answer in FakeControllerAnswersLate.
+    struct timespec           AnswerAt;
 } g_fakeController;
 
 static struct timespec g_fakeNow = { .tv_sec = 1000 };
@@ -84,6 +95,12 @@ gracht_client_get_status(gracht_client_t* client, struct gracht_message_context*
     (void)client;
     (void)context;
     if (g_fakeController.Mode == FakeControllerSilent) {
+        return GRACHT_MESSAGE_INPROGRESS;
+    }
+    if (g_fakeController.Mode == FakeControllerAnswersLate &&
+        (g_fakeNow.tv_sec < g_fakeController.AnswerAt.tv_sec ||
+         (g_fakeNow.tv_sec == g_fakeController.AnswerAt.tv_sec &&
+          g_fakeNow.tv_nsec < g_fakeController.AnswerAt.tv_nsec))) {
         return GRACHT_MESSAGE_INPROGRESS;
     }
     if (g_fakeController.Mode == FakeControllerTransportError) {
@@ -214,6 +231,107 @@ ctt_clock_get_rate_result(gracht_client_t* client, struct gracht_message_context
     (void)context;
     *result = g_fakeController.Result;
     *rate = g_fakeController.Rate;
+    return 0;
+}
+
+int
+ctt_pins_apply(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const char* pin, const char* function, const enum ctt_pin_bias bias)
+{
+    (void)client;
+    (void)context;
+    (void)pin;
+    (void)function;
+    (void)bias;
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_pins_apply_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    return 0;
+}
+
+int
+ctt_pins_restore(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const char* pin)
+{
+    (void)client;
+    (void)context;
+    (void)pin;
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_pins_restore_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    return 0;
+}
+
+int
+ctt_reset_assert(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t line)
+{
+    (void)client;
+    (void)context;
+    g_fakeController.LastResetLine = line;
+    g_fakeController.ResetAsserts++;
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_reset_assert_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    return 0;
+}
+
+int
+ctt_reset_deassert(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t line)
+{
+    (void)client;
+    (void)context;
+    g_fakeController.LastResetLine = line;
+    g_fakeController.ResetDeasserts++;
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_reset_deassert_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
+    return 0;
+}
+
+int
+ctt_power_domain_set_enabled(gracht_client_t* client, struct gracht_message_context* context,
+    const uuid_t deviceId, const uint32_t domain, const uint8_t enabled)
+{
+    (void)client;
+    (void)context;
+    (void)enabled;
+    g_fakeController.LastPowerDomain = domain;
+    g_fakeController.PowerDomainRequests++;
+    return __FakeSend(deviceId);
+}
+
+int
+ctt_power_domain_set_enabled_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* result)
+{
+    (void)client;
+    (void)context;
+    *result = g_fakeController.Result;
     return 0;
 }
 
@@ -851,6 +969,36 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_CALL_DEADLINE_MS);
     CHECK(g_fakeController.Abandoned == 1 && mailbox->Consumer.Controller != NULL);
     g_fakeController.Mode = FakeControllerAnswers;
+
+    // The reset requests take the same path through calls.c as the clock
+    // requests: the line and the device go to the driver, its answer comes
+    // back unchanged, and a driver that never answers fails the request at
+    // the deadline while the controller stays enabled.
+    __TestLock(bus);
+    CHECK(DmControllerResetDeassert(mailbox->Consumer.Controller, 5) == OS_EOK);
+    CHECK(g_fakeController.ResetDeasserts == 1 && g_fakeController.LastResetLine == 5);
+    CHECK(g_fakeController.LastDevice == mailbox->DeviceId);
+    g_fakeController.Result = OS_EDEVFAULT;
+    CHECK(DmControllerResetAssert(mailbox->Consumer.Controller, 6) == OS_EDEVFAULT);
+    CHECK(g_fakeController.ResetAsserts == 1 && g_fakeController.LastResetLine == 6);
+    g_fakeController.Result = OS_EOK;
+    g_fakeController.Mode = FakeControllerSilent;
+    g_fakeController.Abandoned = 0;
+    start = g_fakeNow;
+    CHECK(DmControllerResetAssert(mailbox->Consumer.Controller, 6) == OS_ETIMEOUT);
+    CHECK(__FakeElapsedMs(&start) == DM_CONTROLLER_CALL_DEADLINE_MS && g_fakeController.Abandoned == 1);
+    CHECK(mailbox->Consumer.Controller->State == DmControllerWorking);
+    g_fakeController.Mode = FakeControllerAnswers;
+
+    // The power domain request takes the same path.
+    CHECK(DmControllerPowerDomainSetEnabled(mailbox->Consumer.Controller, 1, 1) == OS_EOK);
+    CHECK(g_fakeController.PowerDomainRequests == 1 && g_fakeController.LastPowerDomain == 1);
+    CHECK(g_fakeController.LastDevice == mailbox->DeviceId);
+    g_fakeController.Result = OS_EDEVFAULT;
+    CHECK(DmControllerPowerDomainSetEnabled(mailbox->Consumer.Controller, 2, 0) == OS_EDEVFAULT);
+    CHECK(g_fakeController.PowerDomainRequests == 2 && g_fakeController.LastPowerDomain == 2);
+    g_fakeController.Result = OS_EOK;
+    __TestUnlock(bus);
 }
 
 static void
@@ -873,7 +1021,7 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     CHECK(DmControllerClocksUnregister(controller) == OS_EBUSY);
     CHECK(controller->ClockNodeCount == clockNodes);
     for (uint32_t i = 0; i < clockNodes; i++) {
-        CHECK(__FindNodeOwner(controller->ClockNodes[i].Node) != NULL);
+        CHECK(__FindOwner(controller->ClockNodes[i].Node, FdtPlatformClock) != NULL);
     }
     CHECK(__ControllerFree(controller) == OS_EBUSY);
     CHECK(mailbox->Consumer.Controller == controller && controller->State == DmControllerEnded);
@@ -903,11 +1051,11 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     CHECK(controller->ClockNodeCount == 2);
     CHECK(__Stage(held, DevicePrepare) == OS_EOK);
     __TestLock(bus);
-    CHECK(DmDependencyUsers(controller->ClockNodes[0].Node) == 1);
-    CHECK(DmDependencyUsers(controller->ClockNodes[1].Node) == 0);
+    CHECK(DmDependencyUsers(controller->ClockNodes[0].Node, FdtPlatformClock) == 1);
+    CHECK(DmDependencyUsers(controller->ClockNodes[1].Node, FdtPlatformClock) == 0);
     CHECK(DmControllerClocksUnregister(controller) == OS_EBUSY);
     CHECK(controller->ClockNodeCount == 2);
-    CHECK(__FindNodeOwner(controller->ClockNodes[1].Node) != NULL);
+    CHECK(__FindOwner(controller->ClockNodes[1].Node, FdtPlatformClock) != NULL);
     __TestUnlock(bus);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
     CHECK(__Stage(held, DeviceStop) == OS_EOK);
@@ -973,12 +1121,18 @@ __ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     CHECK(DmWaitingForController("", DEVICE_CONTROLLER_I2C));
     CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_GPIO, &deviceId, &driver) == OS_ENOENT);
 
-    // Clocks and the firmware have no ACPI description, and unknown bits are
-    // refused before anything is recorded.
+    // Clocks, reset lines, power domains and the firmware have no ACPI
+    // description, and unknown bits are refused before anything is recorded.
     request.Kinds = DEVICE_CONTROLLER_CLOCK;
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_ENOTSUPPORTED);
-    request.Kinds = 0x40;
+    request.Kinds = DEVICE_CONTROLLER_RESET;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    request.Kinds = DEVICE_CONTROLLER_POWER_DOMAIN;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    request.Kinds = 0x80;
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_EINVALPARAMS);
     CHECK(acpi.Controller == NULL);
@@ -1033,6 +1187,40 @@ __ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     g_fakeController.Result = OS_ENOTSUPPORTED;
     CHECK(DmGpioInterruptConnectAcpi(path, 0x380, 0x3, 658) == OS_ENOTSUPPORTED);
     g_fakeController.Result = OS_EOK;
+
+    // Two consumers of one controller: each connected pin is one user, and
+    // the controller stays busy until the last one is disconnected.
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x2C0, 0x3, 751) == OS_EOK);
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x380, 0x3, 658) == OS_EOK);
+    CHECK(acpi.Controller->GpioUsers == 2);
+    // A disconnect without an answer keeps the user. The retry finds the pin
+    // idle in the driver (OS_ENOENT), which counts as disconnected.
+    g_fakeController.Result = OS_ETIMEOUT;
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_ETIMEOUT && acpi.Controller->GpioUsers == 2);
+    g_fakeController.Result = OS_ENOENT;
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_ENOTCONNECTED && acpi.Controller->GpioUsers == 1);
+    g_fakeController.Result = OS_EOK;
+    request.Kinds = DEVICE_CONTROLLER_GPIO;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+                                  &request, sizeof(request)) == OS_EBUSY);
+
+    // The controller ends with a user: a request that can't reach the driver
+    // ends it. Its pin then counts down without a request, as nothing can be
+    // undone, and the path waits again.
+    g_fakeController.Result = OS_ECONNABORTED;
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x400, 0x3, 4147) == OS_ECONNABORTED);
+    CHECK(acpi.Controller->State == DmControllerEnded && acpi.Controller->GpioUsers == 1);
+    CHECK(DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    g_fakeController.Result = OS_EOK;
+    requests = g_fakeController.Requests;
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x380) == OS_ENOTCONNECTED && acpi.Controller->GpioUsers == 0);
+    CHECK(g_fakeController.Requests == requests);
+    // A new run of the driver enables the path again.
+    request.Kinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C;
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EOK);
+    CHECK(acpi.Controller != NULL && acpi.Controller->State == DmControllerWorking);
+    CHECK(!DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
 
     request.Kinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C;
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,

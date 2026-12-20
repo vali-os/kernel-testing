@@ -47,6 +47,8 @@
 
 #include <ctt_clock_service_server.h>
 #include <ctt_driver_service_server.h>
+#include <ctt_gpio_service_server.h>
+#include <ctt_pins_service_server.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
@@ -671,6 +673,8 @@ void spinlock_release(spinlock_t* lock) { (void)lock; }
 static gracht_server_t* const g_server = (gracht_server_t*)0x1234;
 gracht_protocol_t ctt_driver_server_protocol = { .id = 1 };
 gracht_protocol_t ctt_clock_server_protocol = { .id = 63 };
+gracht_protocol_t ctt_gpio_server_protocol = { .id = 64 };
+gracht_protocol_t ctt_pins_server_protocol = { .id = 65 };
 static uint32_t g_protocolIds[4];
 static uint32_t g_protocolCount;
 
@@ -723,6 +727,17 @@ int ctt_clock_get_enabled_response(struct gracht_message* m, oserr_t r, uint8_t 
 int ctt_clock_set_enabled_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
 int ctt_clock_get_rate_response(struct gracht_message* m, oserr_t r, uint64_t v) { return __Answer(m, r, v); }
 int ctt_clock_set_min_rate_response(struct gracht_message* m, oserr_t r, uint64_t v) { return __Answer(m, r, v); }
+int ctt_gpio_set_direction_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_gpio_set_value_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_gpio_get_value_response(struct gracht_message* m, oserr_t r, uint32_t v) { return __Answer(m, r, v); }
+int ctt_gpio_interrupt_route_response(struct gracht_message* m, oserr_t r, enum ctt_gpio_route k, uint32_t idx)
+{
+    (void)k; (void)idx; return __Answer(m, r, 0);
+}
+int ctt_gpio_interrupt_connect_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_gpio_interrupt_disconnect_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_pins_apply_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
+int ctt_pins_restore_response(struct gracht_message* m, oserr_t r) { return __Answer(m, r, 0); }
 int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, oserr_t r)
 {
     (void)d;
@@ -739,7 +754,7 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 static bool
 __ServiceLockHeld(void)
 {
-    bool* held = __MutexHeld(&g_serviceLock);
+    bool* held = __MutexHeld(&g_host.ServiceLock);
 
     return held != NULL && *held;
 }
@@ -836,7 +851,7 @@ static void
 __ResetModel(void)
 {
     // The module must have released every device before the next test.
-    CHECK(g_devices.head == NULL);
+    CHECK(g_host.Devices.head == NULL);
     g_eventCount = 0;
     g_writeCount = 0;
     g_knobBase = 0;
@@ -894,7 +909,7 @@ __Unregister(void)
 static bool
 __Listed(void)
 {
-    return list_find_value(&g_devices, (void*)(uintptr_t)DEVICE_ID) != NULL;
+    return list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID) != NULL;
 }
 
 // Registers the device with the bundled tree and a working model, and
@@ -1075,7 +1090,7 @@ TestSetupFailures(void)
     // the device stopped and removed.
     __ResetModel();
     g_enableResult = OS_ENOTSUPPORTED;
-    __ExpectSetupFails("enabling the controller of the raspberrypi,rp1-clocks block failed", true);
+    __ExpectSetupFails("enabling controller kinds 0x", true);
     CHECK(__HasEvent(EvRelease) && __HasEvent(EvStop));
     CHECK(__GetEnabled(RP1_CLOCK_UART, &enabled) == OS_ENOENT);
     printf("setup failures: passed\n");
@@ -1630,12 +1645,14 @@ static Rp1ClockRow_t*
 __Row(
     _In_ uint32_t clock)
 {
-    struct __Rp1Device* device = list_find_value(&g_devices, (void*)(uintptr_t)DEVICE_ID);
+    PlatformControllerDevice_t* device = list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID);
+    struct __Rp1State*          state;
 
     CHECK(device != NULL);
+    state = device->State;
     for (uint32_t i = 0; i < RP1_CLOCK_ROWS; i++) {
-        if (device->Block.Clocks.Rows[i].Description->Clock == clock) {
-            return &device->Block.Clocks.Rows[i];
+        if (state->Block.Clocks.Rows[i].Description->Clock == clock) {
+            return &state->Block.Clocks.Rows[i];
         }
     }
     CHECK(false);
@@ -1693,13 +1710,27 @@ TestRegisterTwice(void)
     CHECK(g_eventCount == 0);
     CHECK(g_writeCount == 0);
     CHECK(__Logged("device is already registered"));
-    for (element_t* element = g_devices.head; element != NULL; element = element->next) {
+    for (element_t* element = g_host.Devices.head; element != NULL; element = element->next) {
         count++;
     }
     CHECK(count == 1);
     CHECK(__Enabled(RP1_CLOCK_SYS));
     CHECK(__SetEnabled(RP1_CLOCK_UART, true) == OS_EOK);
     CHECK(__SetEnabled(RP1_CLOCK_UART, false) == OS_EOK);
+    // Verify Rp1DeviceLockClocks refuses a device with another block kind.
+    {
+        PlatformControllerDevice_t* device = list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID);
+        struct __Rp1State*          state = device->State;
+        const struct __Rp1BlockType* savedType = state->Type;
+        struct __Rp1BlockType        otherType = *savedType;
+
+        otherType.Kind = __Rp1BlockKindCount;
+        state->Type = &otherType;
+        CHECK(Rp1DeviceLockClocks(DEVICE_ID) == NULL);
+        Rp1DeviceUnlock();
+        state->Type = savedType;
+    }
+
     __Release();
     __ExpectFound();
     printf("second registration: passed\n");

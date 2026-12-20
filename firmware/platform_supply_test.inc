@@ -25,12 +25,12 @@ __ElapsedUs(const struct timespec* start)
            (uint64_t)((g_fakeNow.tv_nsec - start->tv_nsec) / 1000);
 }
 
-static const struct PlatformRegulator*
+static const struct DmRegulator*
 __RegulatorNamed(struct PlatformBus* bus, const char* name)
 {
-    const struct PlatformRegulator* regulator;
+    const struct DmRegulator* regulator;
 
-    for (regulator = bus->Regulators; regulator != NULL; regulator = regulator->Next) {
+    for (regulator = bus->Regulators.Head; regulator != NULL; regulator = regulator->Next) {
         if (!strcmp(regulator->Name, name)) {
             return regulator;
         }
@@ -464,7 +464,7 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     g_fakeClockFailIn = 3;
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EUNKNOWN);
     CHECK(g_fakeClockFailIn == 0 && g_fakeController.Lines[10] == 0);
-    CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OutputState == PlatformRegulatorOutputDrivenOff);
+    CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OutputState == DmRegulatorOutputDrivenOff);
     CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OnRequests == 0);
 
     // The retry waits the off-on delay from that switch-off, then the whole

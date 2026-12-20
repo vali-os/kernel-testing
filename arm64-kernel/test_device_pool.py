@@ -12,15 +12,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'testing'))
 import arm64_modules
 
-# The pool size the kernel picks when the loader marks no pool. The platform
-# answers it (Arm64BoardDevicePoolSize). Only Raspberry Pi builds read the
-# Device Tree, so the Device Tree program links rpi/device-pool-size.c and
-# expects 48 MiB. The ACPI programs link common/device-pool-size.c and expect
-# 16 MiB. Every expected base below is the top of the reachable RAM minus the
-# size, so a changed size fails the fixtures. The one exception is
-# 'marked-reachable', where the loader's own 4 MiB pool is used with its own
-# length.
+# The pool sizes the kernel picks when the loader marks no pool:
+# - Raspberry Pi 4 (BCM2711): 48 MiB (contiguous scanbuffers).
+# - Raspberry Pi 5 / CM5 (BCM2712): 24 MiB (iommu4 scattered scanbuffers).
+# - Generic ACPI ARM64: 16 MiB.
 POOL = 0x3000000
+PI5_POOL = 0x1800000
 GENERIC_POOL = 0x1000000
 RPI_SIZE_SOURCE = arm64_modules.source('board-rpi', 'device-pool.c')
 GENERIC_SIZE_SOURCE = arm64_modules.source('board-generic', 'device-pool.c')
@@ -93,33 +90,34 @@ def run(args):
         ('pci-disabled-child', tree('pci { device_type = "pci"; #address-cells = <3>; #size-cells = <2>; '
                      'dma-ranges = <0x02000000 0 0xc0000000 0 0 0 0x40000000>; '
                      'device { status = "disabled"; }; };' + bus('bus', '')), 0x40000000 - POOL, ok, 0),
-        ('sdio-compatibility', tree(sdio + bus('bus', ''), pi5), 0x100000000 - POOL, ok, 0),
+        ('sdio-compatibility', tree(sdio + bus('bus', ''), pi5), 0x100000000 - PI5_POOL, ok, 10),
         ('sdio-other-board', tree(sdio + bus('bus', '')), 0x200000000 - POOL, ok, 0),
+        ('pi4-compatible', tree(low, 'compatible = "raspberrypi,4-model-b", "brcm,bcm2711";'), 0x40000000 - POOL, ok, 0),
         # Any device on the BCM2712 peripheral bus gets the route, whatever its
         # register offset. A register block outside the bus window gets none.
-        ('sdio-other-register', tree(sdio.replace('reg = <0x1000', 'reg = <0x1004') + bus('bus', ''), pi5), 0x100000000 - POOL, ok, 0),
+        ('sdio-other-register', tree(sdio.replace('reg = <0x1000', 'reg = <0x1004') + bus('bus', ''), pi5), 0x100000000 - PI5_POOL, ok, 10),
         ('sdio-outside-window', tree(sdio.replace('0x10 0xfff000 0x1000', '0x10 0x80000000 0x1000') + bus('bus', ''), pi5),
-         0x200000000 - POOL, ok, 0),
+         0x200000000 - PI5_POOL, ok, 10),
         # The VideoCore mailbox only reaches the first 1 GiB, so an active
         # mailbox pulls the pool below 1 GiB.
-        ('soc-mailbox', tree(sdio.replace('brcm,bcm2712-sdhci', 'brcm,bcm2835-mbox') + bus('bus', ''), pi5), 0x40000000 - POOL, ok, 0),
-        ('sdio-explicit-route', tree(sdio.replace('ranges = ', 'dma-ranges = <0 0 0 0x20000000>; ranges = '), pi5), 0x20000000 - POOL, ok, 0),
-        ('sdio-disabled', tree(sdio.replace('reg = ', 'status = "disabled"; reg = ') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+        ('soc-mailbox', tree(sdio.replace('brcm,bcm2712-sdhci', 'brcm,bcm2835-mbox') + bus('bus', ''), pi5), 0x40000000 - PI5_POOL, ok, 10),
+        ('sdio-explicit-route', tree(sdio.replace('ranges = ', 'dma-ranges = <0 0 0 0x20000000>; ranges = '), pi5), 0x20000000 - PI5_POOL, ok, 10),
+        ('sdio-disabled', tree(sdio.replace('reg = ', 'status = "disabled"; reg = ') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
         ('sdio-inactive-children', tree(sdio.replace('reg = <0x1000 0x260>;',
-            'reg = <0x1000 0x260>; child { status = "disabled"; };') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
-        ('sdio-memory-region', tree(sdio.replace('reg = ', 'memory-region = <1>; reg = ') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
-        ('sdio-nested', tree(bus('outer', '', sdio) + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
-        ('sdio-mmio-truncated', tree(sdio.replace('0xfff000 0x1000>', '0xfff000>') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+            'reg = <0x1000 0x260>; child { status = "disabled"; };') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
+        ('sdio-memory-region', tree(sdio.replace('reg = ', 'memory-region = <1>; reg = ') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
+        ('sdio-nested', tree(bus('outer', '', sdio) + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
+        ('sdio-mmio-truncated', tree(sdio.replace('0xfff000 0x1000>', '0xfff000>') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
         ('sdio-mmio-parent-overflow', tree(sdio.replace('0x10 0xfff000 0x1000',
-            '0xffffffff 0xfffffff0 0x1000') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+            '0xffffffff 0xfffffff0 0x1000') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
         ('sdio-mmio-child-overflow', tree(sdio.replace('ranges = <0x1000',
-            'ranges = <0xfffffff0') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+            'ranges = <0xfffffff0') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
         ('sdio-mmio-ambiguous', tree(sdio.replace('0xfff000 0x1000>',
-            '0xfff000 0x1000 0x1000 0x10 0xfff000 0x1000>') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+            '0xfff000 0x1000 0x1000 0x10 0xfff000 0x1000>') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
         ('sdio-mmio-partial-overlap', tree(sdio.replace('0xfff000 0x1000>',
-            '0xfff000 0x1000 0x1100 0 0x2000 0x100>') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
-        ('sdio-pci-device', tree(sdio.replace('reg = ', 'device_type = "pci"; reg = ') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
-        ('sdio-pci-bus', tree(sdio.replace('soc {', 'soc { device_type = "pci";') + bus('bus', ''), pi5), 0x200000000 - POOL, ok, 0),
+            '0xfff000 0x1000 0x1100 0 0x2000 0x100>') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
+        ('sdio-pci-device', tree(sdio.replace('reg = ', 'device_type = "pci"; reg = ') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
+        ('sdio-pci-bus', tree(sdio.replace('soc {', 'soc { device_type = "pci";') + bus('bus', ''), pi5), 0x200000000 - PI5_POOL, ok, 10),
         ('bad-root-cells', '/dts-v1/; / { #address-cells = <3>; #size-cells = <2>; };', 0, unsupported, 0),
         ('window-capacity', tree(bus('bus', ' '.join(
             f'0 {i * 0x400000} 0 {i * 0x400000} 0 0x400000' for i in range(17)))), 0, unsupported, 0),
@@ -152,7 +150,8 @@ def run(args):
         dt_sources = [DT_DEVICE_POOL,
                       'librt/libfdt/parser.c', 'librt/libfdt/dma.c', 'librt/libfdt/board.c', 'librt/libfdt/bcm2712.c',
                       RPI_SIZE_SOURCE]
-        dt_flags = ['-D__OSCONFIG_DEVICETREE_SUPPORT', f'-DTEST_POOL_SIZE={hex(POOL)}']
+        dt_flags = ['-D__OSCONFIG_DEVICETREE_SUPPORT', f'-DTEST_POOL_SIZE={hex(POOL)}',
+                    f'-DTEST_PI5_POOL_SIZE={hex(PI5_POOL)}']
         binary = out / 'device-pool'
         subprocess.run(flags + dt_flags +
                        [str(ROOT / path) for path in sources + dt_sources] + ['-o', str(binary)], check=True)
@@ -167,12 +166,13 @@ def run(args):
                 command.append(reasons[name])
             subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
             cases.append((name, command))
-        # Every board ends with the 48 MiB pool below 1 GiB. On the Pi 4 its
-        # DMA routes only reach the first 1 GiB. On the Pi 5 and the Compute
-        # Module 5 the VideoCore mailbox pulls the pool there.
-        for board in ('bcm2711-rpi-4-b', 'bcm2712-rpi-5-b', 'bcm2712-rpi-cm5-cm5io'):
+        # Every board ends below 1 GiB: Pi 4 gets 48 MiB, Pi 5 and CM5 get 24 MiB.
+        for board, size, mode in (
+                ('bcm2711-rpi-4-b', POOL, '0'),
+                ('bcm2712-rpi-5-b', PI5_POOL, '10'),
+                ('bcm2712-rpi-cm5-cm5io', PI5_POOL, '10')):
             dtb = ROOT / 'boot/rpi/firmware' / (board + '.dtb')
-            command = [str(dtb), hex(0x40000000 - POOL), str(ok), '0']
+            command = [str(dtb), hex(0x40000000 - size), str(ok), mode]
             subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
             cases.append((board, command))
         # The tree a 4 GB Raspberry Pi 4 hands over: firmware fills the memory
@@ -215,8 +215,8 @@ def run(args):
         command = [str(board), hex(0x40000000 - POOL), str(ok), '0']
         subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
         cases.append(('pi4-v3d', command))
-        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4, Pi 5 and CM5 boards, the 4 GB and 8 GB '
-              'Pi 4 trees and the Pi 4 tree with the V3D enabled passed with a 48 MiB pool', flush=True)
+        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4 (48 MiB), Pi 5 and CM5 (24 MiB) boards, '
+              'the 4 GB and 8 GB Pi 4 trees and the Pi 4 tree with the V3D enabled passed', flush=True)
         acpi = out / 'acpi-pool'
         subprocess.run(flags + [f'-DTEST_POOL_SIZE={hex(GENERIC_POOL)}'] +
                        [str(ROOT / path) for path in sources + [GENERIC_SIZE_SOURCE]] + ['-o', str(acpi)], check=True)
@@ -253,11 +253,18 @@ def run(args):
                 ('restore-child-cell-extent', 'librt/libfdt/dma.c',
                  '!__DmaExtentValid(window->ChildBase, window->Length, UINT64_MAX)',
                  '!__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)', 'pi4-v3d'),
-                # The Raspberry Pi answers the generic 16 MiB: the pool lands
-                # 32 MiB higher on every board.
+                # The Raspberry Pi 4 answers the generic 16 MiB: the pool lands
+                # 32 MiB higher.
                 ('rpi-pool-generic-size', RPI_SIZE_SOURCE,
-                 '#define __RPI_DEVICE_POOL_SIZE 0x3000000U', '#define __RPI_DEVICE_POOL_SIZE 0x1000000U',
+                 '#define __RPI4_DEVICE_POOL_SIZE 0x3000000U', '#define __RPI4_DEVICE_POOL_SIZE 0x1000000U',
                  'bcm2711-rpi-4-b'),
+                ('rpi5-pool-pi4-size', RPI_SIZE_SOURCE,
+                 '#define __RPI5_DEVICE_POOL_SIZE 0x1800000U', '#define __RPI5_DEVICE_POOL_SIZE 0x3000000U',
+                 'bcm2712-rpi-5-b'),
+                ('rpi5-compatible-ignored', RPI_SIZE_SOURCE,
+                 'if (FdtStringListContains(value, valueLength, "brcm,bcm2712")) {',
+                 '(void)value; (void)valueLength; if (false) {',
+                 'bcm2712-rpi-cm5-cm5io'),
                 ('board-find-failure-ignored', MEMORY_DEVICE_POOL,
                  '    if (g_poolStatus != OS_EOK) {\n'
                  '        g_poolPlacement = Arm64DevicePoolNotPlaced;\n'

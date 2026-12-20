@@ -22,6 +22,9 @@ extern int g_testSleeps;
 #define MODEL_SLOT     1
 #define MODEL_CONTEXT  64
 
+// Slot Not Enabled Error (xHCI 6.4.5), the answer to a command for slot 0.
+#define MODEL_SLOT_NOT_ENABLED 11
+
 struct __ModelEndpoint {
     int State;
     int HostToggle;
@@ -36,10 +39,24 @@ static struct {
     int       AbortWorks;
     int       AbortBeforeStart;
     int       AbortSilent;
+    // The command at Hang finishes just as the abort is written: Success with
+    // a slot ID instead of Command Aborted.
+    int       AbortAfterSuccess;
+    // The Command Ring Stopped event carries a pointer of 0, as QEMU sends it.
+    int       StopPointerZero;
+    // The ring stops past the stuck command without completing it.
+    int       AbortSkipsCommand;
+    // With AbortBeforeStart and the stuck command at entry 0: the ring stops
+    // on the Link TRB before it, and Command Ring Stopped names the Link TRB.
+    int       StopAtLink;
     int       Aborts;
     int       Doorbells;
     int       ContextStateErrors;
     int       Executed[64];
+    // The add flags (input control dword 1) of the input context, read when
+    // each Address Device or Configure Endpoint runs.
+    uint32_t  InputAdd[8];
+    int       InputAddCount;
     XhciTrb_t Events[64];
     int       EventCount;
     struct __ModelEndpoint Endpoints[32];
@@ -54,6 +71,15 @@ static XhciDevice_t               g_modelOther;
 static XhciEndpoint_t             g_modelOut;
 static XhciEndpoint_t             g_modelIn;
 
+// The two halves of CRCR in the register model. The register is a packed
+// member, so its address is taken from the offset.
+static volatile reg32_t*
+__ModelCrcr(void)
+{
+    return (volatile reg32_t*)((volatile uint8_t*)&g_modelRegisters +
+        offsetof(struct XhciOperationalRegisters, CommandRingControl));
+}
+
 // Writes the endpoint states of the model to the output device context.
 static void
 __ModelPublish(void)
@@ -64,17 +90,39 @@ __ModelPublish(void)
     }
 }
 
+// Queues a Command Completion event with a raw TRB pointer and slot ID.
+static void
+__ModelEventRaw(
+    _In_ uint64_t parameter,
+    _In_ uint32_t code,
+    _In_ uint8_t  slot)
+{
+    CHECK(g_model.EventCount < 64);
+    g_model.Events[g_model.EventCount++] = (XhciTrb_t) {
+        .Parameter = parameter,
+        .Status = code << 24,
+        .Control = XHCI_TRB_CONTROL_SLOT_ID(slot) | XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_COMMAND_COMPLETION)
+    };
+}
+
+// Queues the completion of the command TRB at index. The slot ID is the one
+// a real controller reports: MODEL_SLOT for a command of the slot, 0 for a
+// No Op, an aborted command and Command Ring Stopped.
+static void
+__ModelEventSlot(
+    _In_ uint16_t index,
+    _In_ uint32_t code,
+    _In_ uint8_t  slot)
+{
+    __ModelEventRaw(g_cancelController.CommandRing.DeviceBase + (uint64_t)index * sizeof(XhciTrb_t), code, slot);
+}
+
 static void
 __ModelEvent(
     _In_ uint16_t index,
     _In_ uint32_t code)
 {
-    CHECK(g_model.EventCount < 64);
-    g_model.Events[g_model.EventCount++] = (XhciTrb_t) {
-        .Parameter = g_cancelController.CommandRing.DeviceBase + (uint64_t)index * sizeof(XhciTrb_t),
-        .Status = code << 24,
-        .Control = XHCI_TRB_CONTROL_SLOT_ID(MODEL_SLOT) | XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_COMMAND_COMPLETION)
-    };
+    __ModelEventSlot(index, code, MODEL_SLOT);
 }
 
 static uint32_t
@@ -108,7 +156,18 @@ __ModelExecute(
                 code = XHCI_TRB_COMPLETION_CONTEXT_STATE_ERROR;
             }
             break;
+        case XHCI_TRB_TYPE_ADDRESS_DEVICE:
+            CHECK(g_model.InputAddCount < 8);
+            g_model.InputAdd[g_model.InputAddCount++] = input[1];
+            break;
+        case XHCI_TRB_TYPE_DISABLE_SLOT:
+            if (XHCI_TRB_SLOT_ID(control) == 0) {
+                code = MODEL_SLOT_NOT_ENABLED;
+            }
+            break;
         case XHCI_TRB_TYPE_CONFIGURE_ENDPOINT:
+            CHECK(g_model.InputAddCount < 8);
+            g_model.InputAdd[g_model.InputAddCount++] = input[1];
             for (int dci = 2; dci < 32; dci++) {
                 if (input[1] & (1U << dci)) {
                     g_model.Endpoints[dci].State = XHCI_EP_CONTEXT_STATE_RUNNING;
@@ -152,7 +211,8 @@ __ModelRun(void)
         if (g_model.Dequeue == g_model.Hang && (type != XHCI_TRB_TYPE_NOOP_COMMAND || g_model.NoopHangs)) {
             break;
         }
-        __ModelEvent(g_model.Dequeue, __ModelExecute(control));
+        __ModelEventSlot(g_model.Dequeue, __ModelExecute(control),
+            type == XHCI_TRB_TYPE_NOOP_COMMAND ? 0 : MODEL_SLOT);
         g_model.Dequeue++;
     }
 }
@@ -162,7 +222,7 @@ __ModelWrite(
     _In_ volatile void* destination,
     _In_ uint32_t       value)
 {
-    volatile reg32_t* crcr = (volatile reg32_t*)&g_modelRegisters.CommandRingControl;
+    volatile reg32_t* crcr = __ModelCrcr();
 
     if (destination == &g_modelDoorbells[0]) {
         g_model.Doorbells++;
@@ -190,14 +250,25 @@ __ModelWrite(
     // The ring stops after the command that runs now, which completes with
     // Command Aborted, or before it, which then runs when the ring restarts.
     if (g_model.Dequeue == g_model.Hang && !g_model.AbortBeforeStart) {
-        if (!g_model.AbortSilent) {
-            __ModelEvent(g_model.Dequeue, XHCI_TRB_COMPLETION_COMMAND_ABORTED);
+        if (g_model.AbortSkipsCommand) {
+            // No completion for the stuck command.
+        } else if (g_model.AbortAfterSuccess) {
+            g_model.Executed[XHCI_TRB_CONTROL_TYPE_GET(g_cancelController.CommandRing.Trbs[g_model.Dequeue].Control)]++;
+            __ModelEventSlot(g_model.Dequeue, XHCI_TRB_COMPLETION_SUCCESS, MODEL_SLOT);
+        } else if (!g_model.AbortSilent) {
+            __ModelEventSlot(g_model.Dequeue, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);
         }
         g_model.Dequeue++;
         g_model.Hang = -1;
     }
-    if (!g_model.AbortSilent) {
-        __ModelEvent(g_model.Dequeue, XHCI_TRB_COMPLETION_COMMAND_RING_STOPPED);
+    if (g_model.StopPointerZero) {
+        __ModelEventRaw(0, XHCI_TRB_COMPLETION_COMMAND_RING_STOPPED, 0);
+    } else if (g_model.StopAtLink && g_model.Dequeue == 0) {
+        __ModelEventSlot(g_cancelController.CommandRing.TrbCount - 1, XHCI_TRB_COMPLETION_COMMAND_RING_STOPPED, 0);
+    } else if (!g_model.AbortSilent) {
+        // The pointer is the controller's dequeue pointer: the Link TRB when
+        // the aborted command was the last one before it.
+        __ModelEventSlot(g_model.Dequeue, XHCI_TRB_COMPLETION_COMMAND_RING_STOPPED, 0);
     }
     crcr[0] = value & ~(uint32_t)XHCI_OP_CRCR_RING_RUNNING;
     return true;
@@ -223,7 +294,7 @@ __ModelSetup(void)
 
     memset(controller, 0, sizeof(*controller));
     memset(&g_model, 0, sizeof(g_model));
-    memset(&g_modelRegisters, 0, sizeof(g_modelRegisters));
+    memset((void*)&g_modelRegisters, 0, sizeof(g_modelRegisters));
     memset(g_modelDoorbells, 0, sizeof(g_modelDoorbells));
     memset(g_modelDeviceContext, 0, sizeof(g_modelDeviceContext));
     memset(g_modelInputContext, 0, sizeof(g_modelInputContext));
@@ -342,7 +413,7 @@ __TestCommandTimeoutEachType(void)
         CHECK(g_model.Aborts == 0 && g_testErrorLines == 0);
         __Tick(1);
         CHECK(g_model.Aborts == 1 && g_testErrorLines == 1);
-        crcr = (volatile reg32_t*)&g_modelRegisters.CommandRingControl;
+        crcr = __ModelCrcr();
         CHECK((crcr[0] & XHCI_OP_CRCR_COMMAND_ABORT) && !(crcr[0] & XHCI_OP_CRCR_RING_RUNNING));
         CHECK((crcr[0] & ~0x3FU) == (uint32_t)(controller->CommandRing.DeviceBase + hang * sizeof(XhciTrb_t)));
         CHECK(controller->Commands[hang].Type == XHCI_COMMAND_TIMED_OUT);
@@ -615,6 +686,9 @@ __TestEndpointResetRefused(void)
     CHECK(XhciEndpointEnqueueTransfer(&g_modelOut, &descriptor) == OS_EOK);
     CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EBUSY);
     CHECK(g_testWarningLines == 1 && controller->CommandRing.Used == 0);
+    // A client that asks again gets the same answer, and no second line.
+    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EBUSY);
+    CHECK(g_testWarningLines == 1);
     CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING);
     XhciEndpointDequeueTransfer(&g_modelOut, &descriptor);
 
@@ -639,6 +713,381 @@ __TestEndpointResetRefused(void)
          "its direction passed");
 }
 
+// The Command Ring Stopped event names the Link TRB (the aborted command was
+// the last before it) or carries a pointer of 0. Either way the ring starts
+// again and the command behind the aborted one completes normally, without
+// waiting for a time limit of its own.
+static void
+__TestCommandRingStoppedPointers(void)
+{
+    XhciController_t* controller = &g_cancelController;
+
+    for (int zero = 0; zero < 2; zero++) {
+        __ModelSetup();
+        g_model.StopPointerZero = zero;
+        if (!zero) {
+            // Move the ring so the aborted command is the last before the
+            // Link TRB, and the command behind it wraps to entry 0.
+            // The entries before it hold the first lap's TRBs, with cycle
+            // bit 1, which is old once the ring has wrapped.
+            for (uint16_t i = 0; i < controller->CommandRing.TrbCount - 2; i++) {
+                controller->CommandRing.Trbs[i].Control = XHCI_TRB_CONTROL_CYCLE |
+                    XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_NOOP_COMMAND);
+            }
+            controller->CommandRing.EnqueueIndex = controller->CommandRing.TrbCount - 2;
+            controller->CommandRing.DequeueIndex = controller->CommandRing.TrbCount - 2;
+            g_model.Dequeue = controller->CommandRing.TrbCount - 2;
+        }
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_CONFIGURE_HUB, XHCI_TRB_TYPE_CONFIGURE_ENDPOINT, 0);
+        g_modelDevice.HubConfiguration.Pending = true;
+        __SubmitCommandBehind();
+        __Tick(6);
+        CHECK(g_model.Aborts == 1 && g_testErrorLines == 1);
+        __ModelDeliver();
+        CHECK(controller->CommandRing.Used == 0);
+        CHECK(!g_modelOther.HubConfiguration.Pending && g_modelOther.HubConfiguration.Status == OS_EOK);
+        __Tick(10);
+        CHECK(g_model.Aborts == 1 && g_testErrorLines == 1 && controller->State == XHCI_CONTROLLER_RUNNING);
+        __ModelTeardown();
+    }
+    puts("xHCI commands: Command Ring Stopped at the Link TRB or with pointer 0 starts the ring again passed");
+}
+
+// The ring stops past the stuck command without completing it. Its entry is
+// freed by the Command Ring Stopped event that names the Link TRB after it,
+// or, when that event carries pointer 0, by the completion of the command
+// behind it.
+static void
+__TestSkippedAbortedCommand(void)
+{
+    XhciController_t* controller = &g_cancelController;
+
+    for (int zero = 0; zero < 2; zero++) {
+        __ModelSetup();
+        g_model.AbortSkipsCommand = 1;
+        g_model.StopPointerZero = zero;
+        for (uint16_t i = 0; i < controller->CommandRing.TrbCount - 2; i++) {
+            controller->CommandRing.Trbs[i].Control = XHCI_TRB_CONTROL_CYCLE |
+                XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_NOOP_COMMAND);
+        }
+        controller->CommandRing.EnqueueIndex = controller->CommandRing.TrbCount - 2;
+        controller->CommandRing.DequeueIndex = controller->CommandRing.TrbCount - 2;
+        g_model.Dequeue = controller->CommandRing.TrbCount - 2;
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_CONFIGURE_HUB, XHCI_TRB_TYPE_CONFIGURE_ENDPOINT, 0);
+        g_modelDevice.HubConfiguration.Pending = true;
+        if (zero) {
+            __SubmitCommandBehind();
+        }
+        __Tick(6);
+        CHECK(g_model.Aborts == 1);
+        __ModelDeliver();
+        CHECK(controller->CommandRing.Used == 0);
+        CHECK(!zero || (!g_modelOther.HubConfiguration.Pending && g_modelOther.HubConfiguration.Status == OS_EOK));
+        __ModelTeardown();
+    }
+    puts("xHCI commands: an aborted command the ring passed without a completion is freed passed");
+}
+
+// The ring stops on the Link TRB, before the stuck command at entry 0 that
+// it has not started, and Command Ring Stopped names the Link TRB. The
+// controller goes on at entry 0, so that entry is kept until its No Op
+// completes. The command behind it then runs.
+static void
+__TestCommandRingStoppedAtLink(void)
+{
+    XhciController_t* controller = &g_cancelController;
+    int               events;
+
+    __ModelSetup();
+    g_model.AbortBeforeStart = 1;
+    g_model.StopAtLink = 1;
+    for (uint16_t i = 0; i < controller->CommandRing.TrbCount - 2; i++) {
+        controller->CommandRing.Trbs[i].Control = XHCI_TRB_CONTROL_CYCLE |
+            XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_NOOP_COMMAND);
+    }
+    controller->CommandRing.EnqueueIndex = controller->CommandRing.TrbCount - 2;
+    controller->CommandRing.DequeueIndex = controller->CommandRing.TrbCount - 2;
+    g_model.Dequeue = controller->CommandRing.TrbCount - 2;
+
+    // The last command before the Link TRB completes. The next one wraps to
+    // entry 0 and gets no completion.
+    __SubmitCommandBehind();
+    __ModelDeliver();
+    CHECK(controller->CommandRing.Used == 0 && controller->CommandRing.DequeueIndex == 0);
+    CHECK(g_modelOther.HubConfiguration.Status == OS_EOK);
+    g_model.Hang = 0;
+    __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_CONFIGURE_HUB, XHCI_TRB_TYPE_CONFIGURE_ENDPOINT, 0);
+    g_modelDevice.HubConfiguration.Pending = true;
+    __SubmitCommandBehind();
+    __Tick(6);
+    CHECK(g_model.Aborts == 1 && g_model.EventCount == 1);
+
+    // Command Ring Stopped alone: entry 0 is kept, and the doorbell runs the
+    // No Op and the command behind it.
+    events = g_model.EventCount;
+    XhciCommandHandleCompletion(controller, &g_model.Events[0]);
+    CHECK(controller->CommandRing.Used == 2 && controller->Commands[0].Type == XHCI_COMMAND_TIMED_OUT);
+    CHECK(g_model.EventCount == events + 2);
+    memmove(&g_model.Events[0], &g_model.Events[1], (size_t)(g_model.EventCount - 1) * sizeof(XhciTrb_t));
+    g_model.EventCount--;
+    __ModelDeliver();
+    CHECK(controller->CommandRing.Used == 0);
+    CHECK(!g_modelOther.HubConfiguration.Pending && g_modelOther.HubConfiguration.Status == OS_EOK);
+    __ModelTeardown();
+    puts("xHCI commands: Command Ring Stopped at the Link TRB keeps the entry the ring goes to next passed");
+}
+
+// An Enable Slot finishes just as the abort is written: its Success with a
+// slot ID arrives after the waiter was told it failed. The slot is given
+// back with Disable Slot, whose completion frees its entry.
+static void
+__TestLateEnableSlot(void)
+{
+    XhciController_t* controller = &g_cancelController;
+
+    __ModelSetup();
+    g_model.AbortAfterSuccess = 1;
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    g_modelDevice.State = XHCI_DEVICE_ENABLE_PENDING;
+    __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_ENABLE_SLOT, XHCI_TRB_TYPE_ENABLE_SLOT, 0);
+    __Tick(6);
+    CHECK(g_model.Aborts == 1 && g_modelDevice.State == XHCI_DEVICE_FAILED && g_modelDevice.SlotId == MODEL_SLOT);
+    __ModelDeliver();
+    CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 1);
+    CHECK(controller->CommandRing.Used == 0 && g_testErrorLines == 1);
+
+    // A second command of the same device that times out (a detach retries
+    // its Disable Slot) is aborted too, without a second line.
+    g_model.AbortAfterSuccess = 0;
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    g_modelDevice.DetachPending = 0xFF;
+    __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_DISABLE_SLOT, XHCI_TRB_TYPE_DISABLE_SLOT, 0);
+    __Tick(6);
+    CHECK(g_model.Aborts == 2 && g_testErrorLines == 1 && g_modelDevice.DetachPending == 0);
+    __ModelDeliver();
+    CHECK(controller->CommandRing.Used == 0);
+    __ModelTeardown();
+    puts("xHCI commands: a late Success of a timed-out Enable Slot gives its slot back passed");
+}
+
+// The Stop Endpoint of a toggle reset times out. Its failure marks the
+// endpoint FAILED and fails what waits for it. The Configure Endpoint queued
+// behind it still runs, and its Success leaves the endpoint running with the
+// toggle at 0, as the controller reports it.
+static void
+__TestToggleResetStopTimeout(void)
+{
+    XhciController_t* controller = &g_cancelController;
+    USBAddress_t      out = { .DeviceAddress = 5, .EndpointAddress = 0x01 };
+
+    __SetupBulkPair();
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EOK);
+    CHECK(g_modelOut.State == XHCI_ENDPOINT_TOGGLE_RESET_PENDING && controller->CommandRing.Used == 2);
+    __Tick(6);
+    CHECK(g_model.Aborts == 1 && g_modelOut.State == XHCI_ENDPOINT_FAILED);
+    __ModelDeliver();
+    CHECK(controller->CommandRing.Used == 0 && g_modelOut.State == XHCI_ENDPOINT_RUNNING);
+    CHECK(g_model.Endpoints[2].HostToggle == 0 && g_model.ContextStateErrors == 0);
+    __TeardownBulkPair();
+    puts("xHCI endpoint reset: a timed-out Stop Endpoint, then the Configure Endpoint runs the endpoint again passed");
+}
+
+// The controller is given up while an endpoint has a transfer queued: the
+// abort of a stuck command does not stop the ring. The transfer is answered
+// with an error, its buffer is given back to the CPU and the endpoint holds
+// nothing.
+static void
+__TestControllerFailedPendingTransfers(void)
+{
+    struct __RecoveryFixture fixture;
+    UsbManagerTransfer_t     transfer;
+    XhciController_t*        controller = &g_cancelController;
+    XhciTrb_t                trb = {
+        .Control = XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_CONFIGURE_ENDPOINT) | XHCI_TRB_CONTROL_SLOT_ID(1)
+    };
+
+    __InitializeRecovery(&fixture, &transfer, false);
+    memset(&g_model, 0, sizeof(g_model));
+    memset((void*)&g_modelRegisters, 0, sizeof(g_modelRegisters));
+    g_model.Hang = -1;
+    controller->OpRegisters = &g_modelRegisters;
+    g_volatileWriteModel = __ModelWrite;
+    g_testErrorLines = 0;
+
+    // The fixture's doorbell is not the model's, so the command never runs.
+    fixture.Device.HubConfiguration.Pending = true;
+    CHECK(XhciCommandSubmit(controller, &fixture.Device, NULL, XHCI_COMMAND_CONFIGURE_HUB, &trb) == OS_EOK);
+    CHECK(fixture.Endpoint.Pending.head != NULL && transfer.Dma.HardwareActive);
+    __Tick(6);
+    CHECK(controller->State == XHCI_CONTROLLER_HALTED && g_testErrorLines == 2);
+    CHECK(fixture.Endpoint.Pending.head == NULL && fixture.Endpoint.State == XHCI_ENDPOINT_FAILED);
+    CHECK(!transfer.Dma.HardwareActive && !transfer.Dma.DeviceOwned);
+    CHECK(g_notifications == 1 && g_lastResult == USBTRANSFERCODE_INVALID);
+    g_volatileWriteModel = NULL;
+    __DestroyRecovery(&fixture);
+    puts("xHCI commands: a controller given up answers the queued transfers and gives their buffers back passed");
+}
+
+// A reset of a running endpoint while an Address Device or a Configure
+// Endpoint of the same device waits on the ring is refused with OS_EBUSY and
+// one line. The input context of the queued command is the one the
+// controller reads when it runs it.
+static void
+__TestResetInputContextBusy(void)
+{
+    static const struct {
+        enum XhciCommandType Type;
+        uint32_t             TrbType;
+    } commands[] = {
+        { XHCI_COMMAND_ADDRESS_DEVICE, XHCI_TRB_TYPE_ADDRESS_DEVICE },
+        { XHCI_COMMAND_CONFIGURE_ENDPOINT, XHCI_TRB_TYPE_CONFIGURE_ENDPOINT }
+    };
+    XhciController_t* controller = &g_cancelController;
+    USBAddress_t      out = { .DeviceAddress = 5, .EndpointAddress = 0x01 };
+    const uint32_t    queuedAdd = XHCI_INPUT_ADD_SLOT | XHCI_INPUT_ADD_DCI(4);
+
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        __SetupBulkPair();
+        ((reg32_t*)g_modelInputContext)[1] = queuedAdd;
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        __SubmitCommand(&g_modelDevice, NULL, commands[i].Type, commands[i].TrbType, 0);
+
+        CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EBUSY);
+        CHECK(g_testWarningLines == 1 && controller->CommandRing.Used == 1);
+        CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING);
+
+        // The controller gets to the queued command now.
+        g_model.Hang = -1;
+        __ModelRun();
+        CHECK(g_model.InputAddCount == 1 && g_model.InputAdd[0] == queuedAdd);
+        __ModelDeliver();
+        CHECK(controller->CommandRing.Used == 0 && g_model.Executed[XHCI_TRB_TYPE_STOP_ENDPOINT] == 0);
+        __TeardownBulkPair();
+    }
+    puts("xHCI endpoint reset: refused while a queued command of the device uses its input context passed");
+}
+
+// Two endpoints of one device are configured back to back. The second waits
+// while the controller has not run the first, which reads its own input
+// context. After the first completes, the second is configured with its own.
+static void
+__TestConfigureEndpointsInTurn(void)
+{
+    XhciController_t*    controller = &g_cancelController;
+    UsbManagerTransfer_t outTransfer = {
+        .Type = USBTRANSFER_TYPE_BULK, .Direction = USBTRANSFER_DIRECTION_OUT,
+        .Speed = USBSPEED_HIGH, .MaxPacketSize = 512
+    };
+    UsbManagerTransfer_t inTransfer = outTransfer;
+
+    inTransfer.Direction = USBTRANSFER_DIRECTION_IN;
+    __SetupBulkPair();
+    g_modelOut.State = XHCI_ENDPOINT_UNCONFIGURED;
+    g_modelIn.State = XHCI_ENDPOINT_UNCONFIGURED;
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+
+    CHECK(XhciDeviceConfigureEndpoint(controller, &g_modelDevice, &g_modelOut, &outTransfer) == OS_EINCOMPLETE);
+    CHECK(g_modelOut.State == XHCI_ENDPOINT_CONFIGURE_PENDING);
+    CHECK(XhciDeviceConfigureEndpoint(controller, &g_modelDevice, &g_modelIn, &inTransfer) == OS_EINCOMPLETE);
+    CHECK(g_modelIn.State == XHCI_ENDPOINT_UNCONFIGURED && controller->CommandRing.Used == 1);
+
+    g_model.Hang = -1;
+    __ModelRun();
+    CHECK(g_model.InputAddCount == 1 && g_model.InputAdd[0] == (XHCI_INPUT_ADD_SLOT | XHCI_INPUT_ADD_DCI(2)));
+    __ModelDeliver();
+    CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING && controller->CommandRing.Used == 0);
+
+    CHECK(XhciDeviceConfigureEndpoint(controller, &g_modelDevice, &g_modelIn, &inTransfer) == OS_EINCOMPLETE);
+    CHECK(g_model.InputAddCount == 2 && g_model.InputAdd[1] == (XHCI_INPUT_ADD_SLOT | XHCI_INPUT_ADD_DCI(3)));
+    __ModelDeliver();
+    CHECK(g_modelIn.State == XHCI_ENDPOINT_RUNNING && controller->CommandRing.Used == 0);
+    CHECK(g_model.ContextStateErrors == 0 && g_testErrorLines == 0);
+    __TeardownBulkPair();
+    puts("xHCI commands: a second Configure Endpoint of a device waits for the first passed");
+}
+
+// A device whose Enable Slot timed out has no slot. Its detach sends no
+// Disable Slot and releases the device at once. While the Enable Slot is
+// still queued the device is kept, as the command's completion uses it.
+static void
+__TestDetachWithoutSlot(void)
+{
+    XhciController_t* controller = &g_cancelController;
+    USBAddress_t      address = { .PortAddress = 3 };
+    XhciDevice_t*     device;
+
+    for (int queued = 0; queued < 2; queued++) {
+        __ModelSetup();
+        device = calloc(1, sizeof(*device));
+        CHECK(device != NULL);
+        device->PortAddress = 3;
+        device->State = XHCI_DEVICE_ENABLE_PENDING;
+        ELEMENT_INIT(&device->Header, 0, device);
+        list_append(&controller->Devices, &device->Header);
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        __SubmitCommand(device, NULL, XHCI_COMMAND_ENABLE_SLOT, XHCI_TRB_TYPE_ENABLE_SLOT, 0);
+
+        if (queued) {
+            CHECK(HCIDeviceDetach(&controller->Base, &address) == OS_EOK);
+            CHECK(controller->Devices.head == &device->Header && device->SlotId == 0);
+            list_remove(&controller->Devices, &device->Header);
+            free(device);
+            __ModelTeardown();
+            continue;
+        }
+
+        __Tick(6);
+        CHECK(g_model.Aborts == 1 && device->State == XHCI_DEVICE_FAILED && device->SlotId == 0);
+        __ModelDeliver();
+        CHECK(controller->CommandRing.Used == 0);
+        CHECK(HCIDeviceDetach(&controller->Base, &address) == OS_EOK);
+        CHECK(controller->Devices.head == NULL && controller->CommandRing.Used == 0);
+        CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 0);
+        __ModelTeardown();
+    }
+    puts("xHCI commands: a device without a slot is released at its detach, not while its Enable Slot is queued "
+         "passed");
+}
+
+// A device is detached while the reset of one of its endpoints waits on the
+// ring. The detach goes on when the Configure Endpoint of the reset
+// completes: the driver then queues Disable Slot.
+static void
+__TestDetachDuringToggleReset(void)
+{
+    XhciController_t* controller = &g_cancelController;
+    USBAddress_t      out = { .DeviceAddress = 5, .EndpointAddress = 0x01 };
+    USBAddress_t      port = { 0 };
+    reg64_t           dcbaa[2] = { 0 };
+
+    __SetupBulkPair();
+    controller->DCBaa = dcbaa;
+    ELEMENT_INIT(&g_modelDevice.Header, 0, &g_modelDevice);
+    list_append(&controller->Devices, &g_modelDevice.Header);
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EOK);
+    CHECK(g_modelOut.State == XHCI_ENDPOINT_TOGGLE_RESET_PENDING && controller->CommandRing.Used == 2);
+
+    CHECK(HCIDeviceDetach(&controller->Base, &port) == OS_EOK);
+    CHECK(g_modelDevice.State == XHCI_DEVICE_DETACHING && g_modelDevice.DetachPending == 1);
+    CHECK(controller->CommandRing.Used == 2);
+
+    // The Disable Slot that follows stays on the ring, so the device and its
+    // endpoints are not destroyed here.
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    __ModelRun();
+    __ModelDeliver();
+    CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING && g_modelDevice.DetachPending == 0xFF);
+    CHECK(controller->CommandRing.Used == 1);
+    CHECK(controller->Commands[controller->CommandRing.DequeueIndex].Type == XHCI_COMMAND_DISABLE_SLOT);
+    list_remove(&controller->Devices, &g_modelDevice.Header);
+    __TeardownBulkPair();
+    puts("xHCI endpoint reset: a detach waits for the reset and goes on when it completes passed");
+}
+
 static void
 __TestCommandsAndResets(void)
 {
@@ -646,6 +1095,16 @@ __TestCommandsAndResets(void)
     __TestCommandTimeoutFromCurrent();
     __TestCommandAbortVariants();
     __TestCommandAbortFails();
+    __TestCommandRingStoppedPointers();
+    __TestSkippedAbortedCommand();
+    __TestCommandRingStoppedAtLink();
+    __TestLateEnableSlot();
     __TestBulkResetRecovery();
     __TestEndpointResetRefused();
+    __TestToggleResetStopTimeout();
+    __TestControllerFailedPendingTransfers();
+    __TestResetInputContextBusy();
+    __TestConfigureEndpointsInTurn();
+    __TestDetachWithoutSlot();
+    __TestDetachDuringToggleReset();
 }

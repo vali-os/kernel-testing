@@ -1017,34 +1017,14 @@ __TestNoAnswer(void)
         snprintf(expected, sizeof(expected),
                  "MSD device 7: %s: no answer from the controller within 5 seconds, the transfer was cancelled",
                  steps[i]);
-        // From the second transfer on, the line also names the transfer the
-        // controller answered before.
-        if (strncmp(g_lastProblem, expected, strlen(expected)) != 0) {
+        if (strcmp(g_lastProblem, expected) != 0) {
             printf("transfer %i: expected \"%s\", got \"%s\"\n", i + 1, expected, g_lastProblem);
         }
-        CHECK(strncmp(g_lastProblem, expected, strlen(expected)) == 0);
-        CHECK(i == 0 ? strlen(g_lastProblem) == strlen(expected) : strstr(g_lastProblem, " (before it: ") != NULL);
+        CHECK(strcmp(g_lastProblem, expected) == 0);
         CHECK(g_problems == 1 && g_debugLines == 0 && g_timedTransfers == i + 1);
         CHECK(g_device.TransferTimeoutMs == 0 && g_bufferCount == 0);
         CHECK(g_device.CommandBlock == g_commandBlock && g_device.StatusBlock == g_statusBlock);
     }
-
-    // The status block of INQUIRY gets no answer: the line says that the data
-    // stage before it moved all 36 bytes. On the laptop this tells a data
-    // stage that ended early from a device that never sends its status.
-    __SetupDevice(ProtocolBulk);
-    g_hangAt = 3;
-    CHECK(MSDDeviceStart(&g_device) == OS_ETIMEOUT);
-    CHECK(strcmp(g_lastProblem, "MSD device 7: INQUIRY status stage: no answer from the controller within 5 "
-                 "seconds, the transfer was cancelled (before it: INQUIRY data stage moved 36 of 36 bytes, "
-                 "success)") == 0);
-
-    // A short INQUIRY answer shows in the same place.
-    __SetupDevice(ProtocolBulk);
-    g_inquiryLength = 0;
-    g_hangAt = 3;
-    CHECK(MSDDeviceStart(&g_device) == OS_ETIMEOUT);
-    CHECK(strstr(g_lastProblem, "(before it: INQUIRY data stage moved 0 of 36 bytes, success)") != NULL);
 
     // The controller does not confirm the cancel either. The buffer of that
     // transfer may still be written, so it never goes back to the pool.

@@ -15,17 +15,18 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for the Qualcomm GENI I2C driver (modules/serial/i2c/qcom-geni),
- * linked with the real controller.c, engine.c, interrupt.c, service.c and
- * timing.c, and with the generated ctt_i2c client and server code, so every
- * transfer travels the contract's wire form. main.c only forwards to
- * controller.c and is not linked.
+ * linked with the real controller.c, engine.c, interrupt.c, main.c,
+ * service.c and timing.c, and with the generated ctt_i2c client and server
+ * and ctt_driver server code, so every transfer travels the contract's wire
+ * form and the protocol request goes through main.c.
  *
  * No QEMU machine has a GENI engine, so the engine is a model, based on
  * Linux's i2c-qcom-geni.c and qcom-geni-se.c (the register layout, the
  * packing, the order of the events) and on what the laptop's engines read
  * in the loader (I2C firmware 0x304, FIFO on, 32 words of 32 bits):
  * - A 16 KiB register range. Every access must be 32 bits wide, aligned and
- *   inside it, and reads of the engine count from the first one.
+ *   below GENI_REGISTERS_END (the driver promises no access above it), and
+ *   reads of the engine count from the first one.
  * - The primary sequencer runs one command at a time. A new command while
  *   one runs fails the test. A command checks that the driver set up the
  *   packing, the byte granularity, FIFO mode, the engine's line routing and
@@ -50,9 +51,35 @@
  *   its register pointer, later bytes are stored, and a read returns the
  *   bytes at the pointer. It can refuse its address, refuse a written byte
  *   or hold the clock low.
+ * - It can also report a protocol error, a lost arbitration or an overrun
+ *   at one byte (the reason event first, CMD_FAILURE and CMD_DONE one tick
+ *   later), end a read short with CMD_DONE alone, or NACK inside a read.
  * - The bus is written down as tokens: S (START), Sr (repeated START),
- *   A15w/A15r (address and direction), N (NACK), w<n> and r<n> (bytes),
- *   P (STOP).
+ *   A15w/A15r (address and direction), N (NACK), E (an error), w<n> and r<n>
+ *   (bytes), P (STOP).
+ * - A second controller, which is only started and stopped, has its own
+ *   register range and event descriptor, so events go by descriptor.
+ *
+ * Where the model is easier than the hardware, or shares the driver's
+ * guesses:
+ * - The watermark events are set again on every tick while their level
+ *   holds, which is how the driver reads them too. Whether the hardware
+ *   latches them on the level or on the change is not known.
+ * - SE_GENI_M_GP_LENGTH after a NACK on data counts the refused byte. That
+ *   is a guess, and the case that checks written after a NACK pins it.
+ * - The RFR watermark is only checked to be set to the FIFO depth. The model
+ *   does not use it to stop the engine.
+ * - The order of the reason event before CMD_FAILURE is chosen so that a
+ *   driver which loses a reason taken with an earlier event fails. The
+ *   hardware may set them together.
+ * - Bytes move up to eight per tick of 20 us, far faster than 400 kHz, so
+ *   time limits are reached only where a case holds the clock.
+ *
+ * The module's event loop is one thread. It hands interrupt events and
+ * deviced's answers to the driver in order, and before every answer it
+ * hands over an event of another descriptor, so a driver that holds its
+ * lock while it waits for deviced hangs, as it did on the laptop. Jobs of
+ * usched are threads.
  * deviced, the register mapping, the DeviceInterrupt calls, the event
  * descriptor, the shared memory calls, the log and the usched lock and
  * condition (backed by pthreads, so transfers really run at the same time)
@@ -90,6 +117,7 @@
 #include <os/usched/mutex.h>
 #include <os/usched/usched.h>
 
+#include <ctt_driver_service_server.h>
 #include <ctt_i2c_service_client.h>
 #include <ctt_i2c_service_server.h>
 
@@ -101,6 +129,12 @@
 #define RANGE_BASE    0x88C000U
 #define RANGE_LENGTH  0x4000U
 #define EVENT_FD      77
+#define EVENT_FD_2    78
+#define OTHER_FD      99
+#define DEVICE_ID_2   42U
+#define RANGE_ID_2    8U
+#define DEVICE_PATH_2 "\\_SB_.I2C1"
+#define NO_FAILURE    0xFFFFFFFFU
 #define AIO_HANDLE    5
 #define EVENT_HANDLE  0x4242U
 #define DEVICE_PATH   "\\_SB_.IC20"
@@ -237,6 +271,9 @@ struct Model {
     int      Absent;
     int      NackAt;
     int      StretchAfter;
+    int      Fault;
+    int      FaultOpcode;
+    uint32_t FaultAt;
     int      CancelHangs;
     int      AbortHangs;
 
@@ -250,6 +287,21 @@ struct Model {
 };
 
 static struct Model g_model;
+
+// A fault the engine reports at one data byte of one kind of command. The
+// reason event (GP_IRQ_3, GP_IRQ_4 or CMD_OVERRUN) is set first, then
+// CMD_FAILURE and CMD_DONE with a STOP one tick later, as for a NACK.
+// FaultShortDone ends a read with CMD_DONE and no error before its last byte.
+// FaultReadNack is a NACK in a read after data (GP_IRQ_1 with GP_LENGTH not
+// 0), which only a broken target or engine gives.
+enum ModelFault {
+    FaultNone,
+    FaultProtocol,
+    FaultArbitration,
+    FaultOverrun,
+    FaultShortDone,
+    FaultReadNack
+};
 
 // What the bus hands over as the controller's CLKD, and the SCL timing the
 // engine must then get.
@@ -324,6 +376,7 @@ __ResetModel(void)
     g_model.MStatus = GENI_M_CMD_DONE;
     g_model.NackAt = -1;
     g_model.StretchAfter = -1;
+    g_model.Fault = FaultNone;
     for (i = 0; i < TARGET_MEMORY; i++) {
         g_model.Memory[i] = (uint8_t)(i * 13U + 7U);
     }
@@ -389,6 +442,7 @@ __StartCommand(
     assert(__Reg(GENI_SER_M_CLK_CFG) == ((g_expectDivider << 4) | 1U));
     assert(__Reg(SE_I2C_SCL_COUNTERS) == ((g_expectHigh << 20) | (g_expectLow << 10) | g_expectCycle));
     assert(__Reg(SE_GENI_RX_WATERMARK_REG) >= 1 && __Reg(SE_GENI_RX_WATERMARK_REG) < FIFO_WORDS);
+    assert(__Reg(SE_GENI_RX_RFR_WATERMARK_REG) == FIFO_WORDS);
     assert((parameters & ~(GENI_I2C_STOP_STRETCH | (GENI_I2C_ADDRESS_MASK << GENI_I2C_ADDRESS_SHIFT))) == 0);
 
     g_model.Opcode = value >> GENI_M_OPCODE_SHIFT;
@@ -525,8 +579,10 @@ __Access(
     _In_ size_t offset,
     _In_ size_t length)
 {
+    // The driver promises nothing above GENI_REGISTERS_END, which is
+    // stricter than the 16 KiB of the engine.
     assert(length == GENI_REGISTER_SIZE);
-    assert(offset % 4 == 0 && offset + 4 <= RANGE_LENGTH);
+    assert(offset % 4 == 0 && offset + 4 <= GENI_REGISTERS_END);
 }
 
 // Moves up to a few bytes, as the engine would in the time of one tick.
@@ -576,6 +632,29 @@ __Step(void)
     for (i = 0; i < 8; i++) {
         if (g_model.StretchAfter >= 0 && g_model.Done >= (uint32_t)g_model.StretchAfter) {
             // The target holds the clock low.
+            return;
+        }
+
+        if (g_model.Fault != FaultNone && (uint32_t)g_model.FaultOpcode == g_model.Opcode &&
+            g_model.Done == g_model.FaultAt) {
+            if (g_model.Fault == FaultShortDone) {
+                if (g_model.RxWordBytes != 0) {
+                    g_model.RxFifo[g_model.RxCount++] = g_model.RxWord;
+                    g_model.RxWord = 0;
+                    g_model.RxWordBytes = 0;
+                }
+                __Stop(GENI_M_CMD_DONE);
+                return;
+            }
+            __Bus("E");
+            if (g_model.Fault == FaultReadNack) {
+                g_model.GpLength = g_model.Done;
+                g_model.MStatus |= GENI_M_GP_IRQ_1;
+            } else {
+                g_model.MStatus |= g_model.Fault == FaultProtocol ? GENI_M_GP_IRQ_3 :
+                                   g_model.Fault == FaultArbitration ? GENI_M_GP_IRQ_4 : GENI_M_CMD_OVERRUN;
+            }
+            g_model.Phase = PhaseNackEnd;
             return;
         }
 
@@ -672,6 +751,9 @@ static int               g_irqReserved;
 static int               g_irqEnabled;
 static atomic_int        g_eventCounter;
 static atomic_int        g_signaled;
+static int               g_enabledFd = -1;
+static uint32_t          g_failWriteOffset = NO_FAILURE;
+static unsigned          g_failedWrites;
 static atomic_int        g_running = 1;
 static unsigned          g_handlerCalls;
 
@@ -708,6 +790,12 @@ DeviceIoWrite(
     // Nothing is written before the engine has been read.
     assert(g_model.Reads != 0);
     g_model.Writes++;
+    if (offset == g_failWriteOffset) {
+        // A write the DDK refuses changes nothing.
+        g_failedWrites++;
+        pthread_mutex_unlock(&g_model.Lock);
+        return OS_EINVALPARAMS;
+    }
     __ModelWrite((uint32_t)offset, (uint32_t)value);
     pthread_mutex_unlock(&g_model.Lock);
     return OS_EOK;
@@ -753,10 +841,11 @@ __HandlerSignal(
 // reads the answers of deviced to the module's gracht client. A call of the
 // driver to deviced (DeviceSetStage, DeviceInterruptEnable and so on) is
 // answered only when this thread gets to the answer, after every item queued
-// before it. Before it answers, deviced asks the driver for its protocols
-// (ctt_driver), as a request from deviced to the driver's endpoint that this
-// thread serves. A driver that holds its lock while it
-// waits for deviced therefore hangs here, as it did on the laptop.
+// before it. Before every answer this thread handles an event of another
+// descriptor (OTHER_FD), as the event loop of a module with more than one
+// controller does, and the driver takes its lock for it. A driver that holds
+// its lock while it waits for deviced therefore hangs here, as it did on the
+// laptop.
 
 enum ItemKind {
     ItemInterrupt,
@@ -769,6 +858,7 @@ enum ItemKind {
 static pthread_mutex_t g_loopLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_loopChanged = PTHREAD_COND_INITIALIZER;
 static enum ItemKind   g_items[MAX_ITEMS];
+static int             g_itemFds[MAX_ITEMS];
 static unsigned        g_itemHead;
 static unsigned        g_itemTail;
 static unsigned        g_answersPosted;
@@ -776,14 +866,23 @@ static unsigned        g_answersDone;
 static int             g_interruptLost;
 
 static void
-__Post(
-    _In_ enum ItemKind kind)
+__PostEvent(
+    _In_ enum ItemKind kind,
+    _In_ int           descriptor)
 {
     pthread_mutex_lock(&g_loopLock);
     assert(g_itemTail - g_itemHead < MAX_ITEMS);
+    g_itemFds[g_itemTail % MAX_ITEMS] = descriptor;
     g_items[g_itemTail++ % MAX_ITEMS] = kind;
     pthread_cond_broadcast(&g_loopChanged);
     pthread_mutex_unlock(&g_loopLock);
+}
+
+static void
+__Post(
+    _In_ enum ItemKind kind)
+{
+    __PostEvent(kind, kind == ItemDriverRequest ? OTHER_FD : g_enabledFd);
 }
 
 // A call to deviced: the answer is queued behind everything the event loop
@@ -818,6 +917,7 @@ __EventLoop(
     _In_ void* argument)
 {
     enum ItemKind kind;
+    int           descriptor;
 
     (void)argument;
     for (;;) {
@@ -829,13 +929,14 @@ __EventLoop(
             pthread_mutex_unlock(&g_loopLock);
             return NULL;
         }
+        descriptor = g_itemFds[g_itemHead % MAX_ITEMS];
         kind = g_items[g_itemHead++ % MAX_ITEMS];
         pthread_mutex_unlock(&g_loopLock);
 
         if (kind == ItemInterrupt) {
-            (void)GeniControllersHandleEvent(EVENT_FD);
+            (void)GeniControllersHandleEvent(descriptor);
         } else if (kind == ItemDriverRequest) {
-            (void)GeniControllerServes(DEVICE_ID);
+            assert(GeniControllersHandleEvent(descriptor) == OS_ENOENT);
         } else {
             pthread_mutex_lock(&g_loopLock);
             g_answersDone++;
@@ -937,10 +1038,56 @@ usched_job_queue(
     return 1;
 }
 
+// The second controller is only started and stopped. It never gets a
+// transfer, so its registers are never mapped for access by the model, and
+// its interrupt is never turned on.
+struct SecondDevice {
+    int      Mapped;
+    int      Reserved;
+    unsigned Stops;
+    unsigned Enables;
+    unsigned Disables;
+};
+
+static struct SecondDevice g_second;
+static DeviceIo_t*         g_secondRange;
+static int                 g_fdOpen[2];
+static atomic_int          g_holdResources;
+static atomic_int          g_resourcesHeld;
+static atomic_int          g_destroyInside;
+static atomic_int          g_gateDestroy;
+static atomic_int          g_startReturned;
+
+// The resources of the first controller go only after its start has
+// finished. A teardown that comes while the start still asks deviced would
+// free what the start writes.
+static void
+__CheckTeardownAfterStart(void)
+{
+    assert(!atomic_load(&g_resourcesHeld) && "a teardown gave resources back while the start ran");
+}
+static atomic_int          g_enableInProgress;
+static oserr_t             g_interruptEnableStatus = OS_EOK;
+static atomic_int          g_interruptReleasing;
+
+static int
+__IsSecond(
+    _In_ uuid_t device)
+{
+    assert(device == DEVICE_ID || device == DEVICE_ID_2);
+    return device == DEVICE_ID_2;
+}
+
 oserr_t
 DeviceIoAcquire(
     _InOut_ DeviceIo_t* ioSpace)
 {
+    if (ioSpace->Id == RANGE_ID_2) {
+        assert(!g_second.Mapped);
+        g_secondRange = ioSpace;
+        g_second.Mapped = 1;
+        return OS_EOK;
+    }
     assert(ioSpace->Id == RANGE_ID && !g_mapped);
     g_range = ioSpace;
     g_mapped = 1;
@@ -951,7 +1098,13 @@ oserr_t
 DeviceIoRelease(
     _InOut_ DeviceIo_t* ioSpace)
 {
+    if (ioSpace->Id == RANGE_ID_2) {
+        assert(ioSpace == g_secondRange && g_second.Mapped && !g_second.Reserved);
+        g_second.Mapped = 0;
+        return OS_EOK;
+    }
     assert(ioSpace == g_range && g_mapped);
+    __CheckTeardownAfterStart();
     // The interrupt is gone before the range.
     assert(!g_irqReserved);
     g_mapped = 0;
@@ -963,13 +1116,20 @@ DeviceSetStage(
     _In_ uuid_t           device,
     _In_ enum DeviceStage stage)
 {
-    assert(device == DEVICE_ID);
+    int second = __IsSecond(device);
+
     __AskDeviced();
     // No DMA, so never DeviceStart.
     assert(stage != DeviceStart);
     if (stage == DeviceStop) {
-        assert(!g_irqReserved);
-        g_stops++;
+        if (second) {
+            assert(!g_second.Reserved);
+            g_second.Stops++;
+        } else {
+            __CheckTeardownAfterStart();
+            assert(!g_irqReserved);
+            g_stops++;
+        }
     }
     return OS_EOK;
 }
@@ -979,13 +1139,22 @@ DeviceGetResources(
     _In_  uuid_t                  device,
     _Out_ struct DeviceResources* resources)
 {
-    assert(device == DEVICE_ID);
+    int second = __IsSecond(device);
+
     __AskDeviced();
+    // deviced may take its time. A teardown that comes meanwhile must wait.
+    if (!second && atomic_load(&g_holdResources)) {
+        atomic_store(&g_resourcesHeld, 1);
+        while (atomic_load(&g_holdResources)) {
+            __Sleep(1000);
+        }
+        atomic_store(&g_resourcesHeld, 0);
+    }
     memset(resources, 0, sizeof(*resources));
     resources->Count = 1;
-    resources->Registers[0].Id = RANGE_ID;
+    resources->Registers[0].Id = second ? RANGE_ID_2 : RANGE_ID;
     resources->Registers[0].Type = DeviceIoMemoryBased;
-    resources->Registers[0].Access.Memory.PhysicalBase = RANGE_BASE;
+    resources->Registers[0].Access.Memory.PhysicalBase = second ? 0xB80000U : RANGE_BASE;
     resources->Registers[0].Access.Memory.Length = RANGE_LENGTH;
     return OS_EOK;
 }
@@ -1006,7 +1175,8 @@ DeviceConnectionsQuery(
         { 19200, 1000, 1, 18, 2, 8 }
     };
 
-    assert(device == DEVICE_ID && index == DEVICE_CONNECTIONS_DEVICE);
+    (void)__IsSecond(device);
+    assert(index == DEVICE_CONNECTIONS_DEVICE);
     __AskDeviced();
     if (g_clkd == ClkdNoConnections) {
         return OS_ENOTSUPPORTED;
@@ -1038,8 +1208,14 @@ DeviceControllerEnable(
     _In_ uuid_t   device,
     _In_ uint32_t kinds)
 {
-    assert(device == DEVICE_ID && kinds == DEVICE_CONTROLLER_I2C);
+    int second = __IsSecond(device);
+
+    assert(kinds == DEVICE_CONTROLLER_I2C);
     __AskDeviced();
+    if (second) {
+        g_second.Enables++;
+        return OS_EOK;
+    }
     g_controllerEnables++;
     return g_enableStatus;
 }
@@ -1049,8 +1225,18 @@ DeviceControllerDisable(
     _In_ uuid_t   device,
     _In_ uint32_t kinds)
 {
-    assert(device == DEVICE_ID && kinds == DEVICE_CONTROLLER_I2C);
+    int second = __IsSecond(device);
+
+    assert(kinds == DEVICE_CONTROLLER_I2C);
     __AskDeviced();
+    if (second) {
+        assert(g_second.Disables < g_second.Enables);
+        g_second.Disables++;
+        return OS_EOK;
+    }
+    // The kind is let go only after it was taken.
+    __CheckTeardownAfterStart();
+    assert(g_controllerDisables < g_controllerEnables);
     g_controllerDisables++;
     return OS_EOK;
 }
@@ -1060,7 +1246,7 @@ DeviceInterruptInitialize(
     _Out_ DeviceInterrupt_t* interrupt,
     _In_  Device_t*          device)
 {
-    assert(device->Id == DEVICE_ID);
+    (void)__IsSecond(device->Id);
     memset(interrupt, 0, sizeof(*interrupt));
     interrupt->DeviceId = device->Id;
 }
@@ -1082,10 +1268,16 @@ DeviceInterruptAllocate(
     _In_    uint32_t           optimal,
     _Out_   uint32_t*          countOut)
 {
-    assert(min == 1 && optimal == 1 && !g_irqReserved);
+    assert(min == 1 && optimal == 1);
     __AskDeviced();
+    if (__IsSecond(interrupt->DeviceId)) {
+        assert(!g_second.Reserved);
+        g_second.Reserved = 1;
+    } else {
+        assert(!g_irqReserved);
+        g_irqReserved = 1;
+    }
     interrupt->Count = 1;
-    g_irqReserved = 1;
     *countOut = 1;
     return OS_EOK;
 }
@@ -1096,8 +1288,10 @@ DeviceInterruptSetDescriptor(
     _In_    uint32_t           index,
     _In_    int                descriptor)
 {
-    (void)interrupt;
-    assert(g_irqReserved && index == 0 && descriptor == EVENT_FD);
+    assert(!__IsSecond(interrupt->DeviceId));
+    assert(g_irqReserved && index == 0 && (descriptor == EVENT_FD || descriptor == EVENT_FD_2));
+    g_enabledFd = descriptor;
+    atomic_store(&g_eventCounter, 0);
     return OS_EOK;
 }
 
@@ -1107,7 +1301,7 @@ DeviceInterruptSetHandler(
     _In_    uint32_t           index,
     _In_    InterruptHandler_t handler)
 {
-    (void)interrupt;
+    assert(!__IsSecond(interrupt->DeviceId));
     assert(g_irqReserved && index == 0);
     g_handler = handler;
     return OS_EOK;
@@ -1119,7 +1313,7 @@ DeviceInterruptAddIoResource(
     _In_    uint32_t           index,
     _In_    DeviceIo_t*        ioSpace)
 {
-    (void)interrupt;
+    assert(!__IsSecond(interrupt->DeviceId));
     assert(index == 0 && ioSpace == g_range);
     g_handlerIo = ioSpace;
     return OS_EOK;
@@ -1133,7 +1327,7 @@ DeviceInterruptAddMemoryResource(
     _In_    size_t             length,
     _In_    unsigned int       flags)
 {
-    (void)interrupt;
+    assert(!__IsSecond(interrupt->DeviceId));
     assert(index == 0 && address != 0 && length == sizeof(GeniInterruptShared_t) && flags == 0);
     g_handlerMemory = address;
     return OS_EOK;
@@ -1143,14 +1337,19 @@ oserr_t
 DeviceInterruptEnable(
     _InOut_ DeviceInterrupt_t* interrupt)
 {
-    (void)interrupt;
+    assert(!__IsSecond(interrupt->DeviceId));
     assert(g_irqReserved && g_handler != NULL && g_handlerIo != NULL && g_handlerMemory != 0);
-    // The bus may not answer at all for a while. The case lets it answer
-    // after two calls of 2 s each. A driver that keeps its client waiting
-    // for the answer is caught here.
+    // The bus may not answer at all for a while. The cases let it answer
+    // after at most about 10 s. A driver that keeps its client waiting for
+    // the answer is caught here.
+    atomic_store(&g_enableInProgress, 1);
     for (int waited = 0; atomic_load(&g_holdEnable); waited++) {
-        assert(waited < 8000 && "a client waited for the bus without a time limit");
+        assert(waited < 20000 && "a client waited for the bus without a time limit");
         __Sleep(1000);
+    }
+    if (g_interruptEnableStatus != OS_EOK) {
+        atomic_store(&g_enableInProgress, 0);
+        return g_interruptEnableStatus;
     }
     pthread_mutex_lock(&g_model.Lock);
     // The engine's events must be off and cleared before delivery starts.
@@ -1162,6 +1361,7 @@ DeviceInterruptEnable(
     // The kernel delivers from here on, then the bus is asked to enable the
     // line.
     __AskDeviced();
+    atomic_store(&g_enableInProgress, 0);
     return OS_EOK;
 }
 
@@ -1169,6 +1369,35 @@ oserr_t
 DeviceInterruptDestroy(
     _InOut_ DeviceInterrupt_t* interrupt)
 {
+    if (__IsSecond(interrupt->DeviceId)) {
+        __AskDeviced();
+        g_second.Reserved = 0;
+        interrupt->Count = 0;
+        return OS_EOK;
+    }
+
+    // Removing an interrupt that another job still turns on frees what that
+    // job uses.
+    assert(!atomic_load(&g_enableInProgress) && "the interrupt was removed while its setup ran");
+    __CheckTeardownAfterStart();
+
+    // One teardown of a controller at a time. When a case gates it, the
+    // first teardown stays here until the start's job has returned, so a
+    // second teardown of the same controller always meets it here, before
+    // the first can free the record.
+    assert(atomic_fetch_add(&g_destroyInside, 1) == 0 && "two teardowns of one controller at once");
+    for (int waited = 0; atomic_load(&g_gateDestroy) && !atomic_load(&g_startReturned); waited++) {
+        assert(waited < 20000 && "the start never returned");
+        __Sleep(1000);
+    }
+
+    // An event of the interrupt comes while it is removed. The event work
+    // must leave its descriptor alone from now on.
+    atomic_store(&g_interruptReleasing, 1);
+    if (g_enabledFd >= 0) {
+        __PostEvent(ItemInterrupt, g_enabledFd);
+    }
+
     // Waits for a running handler, as the kernel does, then the bus releases
     // the line.
     __AskDeviced();
@@ -1178,19 +1407,37 @@ DeviceInterruptDestroy(
     g_handler = NULL;
     g_handlerIo = NULL;
     g_handlerMemory = 0;
+    g_enabledFd = -1;
     pthread_mutex_unlock(&g_irqLock);
+    atomic_store(&g_interruptReleasing, 0);
+    atomic_fetch_sub(&g_destroyInside, 1);
     interrupt->Count = 0;
     return OS_EOK;
 }
 
+// Event descriptors: the lowest of EVENT_FD and EVENT_FD_2 that is free.
+// Only the descriptor of the turned-on interrupt gets signals.
 int
 eventd(
     _In_ unsigned int initialValue,
     _In_ unsigned int flags)
 {
     assert(initialValue == 0 && flags == EVT_RESET_EVENT);
-    atomic_store(&g_eventCounter, 0);
-    return EVENT_FD;
+    if (!g_fdOpen[0]) {
+        g_fdOpen[0] = 1;
+        return EVENT_FD;
+    }
+    assert(!g_fdOpen[1]);
+    g_fdOpen[1] = 1;
+    return EVENT_FD_2;
+}
+
+static void
+__CheckDescriptor(
+    _In_ int descriptor)
+{
+    assert(descriptor == EVENT_FD || descriptor == EVENT_FD_2);
+    assert(g_fdOpen[descriptor - EVENT_FD]);
 }
 
 int
@@ -1202,12 +1449,13 @@ GeniTestIoctl(
     va_list arguments;
     int*    value;
 
-    assert(iod == EVENT_FD);
+    __CheckDescriptor(iod);
+    assert(!(iod == g_enabledFd && atomic_load(&g_interruptReleasing)) && "event work while the interrupt goes");
     va_start(arguments, request);
     value = va_arg(arguments, int*);
     va_end(arguments);
     if (request == FIONREAD) {
-        *value = atomic_load(&g_eventCounter);
+        *value = iod == g_enabledFd ? atomic_load(&g_eventCounter) : 0;
     } else {
         assert(request == FIONBIO && *value == 1);
     }
@@ -1220,7 +1468,8 @@ GeniTestRead(
     _In_ void*        buffer,
     _In_ unsigned int length)
 {
-    assert(fd == EVENT_FD && length == sizeof(unsigned int));
+    __CheckDescriptor(fd);
+    assert(fd == g_enabledFd && length == sizeof(unsigned int));
     *(unsigned int*)buffer = (unsigned int)atomic_exchange(&g_eventCounter, 0);
     return (int)length;
 }
@@ -1229,7 +1478,8 @@ int
 GeniTestClose(
     _In_ int fd)
 {
-    assert(fd == EVENT_FD);
+    __CheckDescriptor(fd);
+    g_fdOpen[fd - EVENT_FD] = 0;
     return 0;
 }
 
@@ -1240,7 +1490,8 @@ ioset_ctrl(
     _In_ int                 iod,
     _In_ struct ioset_event* event)
 {
-    assert(setIod == AIO_HANDLE && iod == EVENT_FD && event->data.iod == EVENT_FD && event->events == IOSETSYN);
+    assert(setIod == AIO_HANDLE && event->data.iod == iod && event->events == IOSETSYN);
+    __CheckDescriptor(iod);
     (void)op;
     return 0;
 }
@@ -1294,6 +1545,13 @@ spinlock_release(
 // ---------------------------------------------------------------------------
 
 static pthread_mutex_t g_driverLock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int    t_slowWakeups;
+// A thread that marks its waits tells the cases that it waits on the
+// driver's condition, for example a teardown that waits for the start.
+static __thread int    t_markWaits;
+static atomic_int      g_markedWait;
+static atomic_int      g_jobWoken;
+static atomic_int      g_jobGo;
 static pthread_cond_t  g_conditions[64];
 static void*           g_conditionOwners[64];
 static int             g_conditionCount;
@@ -1364,6 +1622,9 @@ usched_cnd_wait(
     _In_ struct usched_mtx* mutex)
 {
     (void)mutex;
+    if (t_markWaits) {
+        atomic_store(&g_markedWait, 1);
+    }
     pthread_cond_wait(__Condition(condition), &g_driverLock);
 }
 
@@ -1376,12 +1637,28 @@ usched_cnd_timedwait(
     int result;
 
     (void)mutex;
+    if (t_markWaits) {
+        atomic_store(&g_markedWait, 1);
+    }
     result = pthread_cond_timedwait(__Condition(condition), &g_driverLock, until);
     if (result == ETIMEDOUT) {
         errno = ETIME;
         return -1;
     }
     assert(result == 0);
+
+    // A job that is woken but runs only later, as usched may do: others take
+    // the lock meanwhile. The first wake-up of such a job waits until the
+    // case lets it go on.
+    if (t_slowWakeups) {
+        t_slowWakeups = 0;
+        pthread_mutex_unlock(&g_driverLock);
+        atomic_store(&g_jobWoken, 1);
+        while (!atomic_load(&g_jobGo)) {
+            __Sleep(1000);
+        }
+        pthread_mutex_lock(&g_driverLock);
+    }
     return 0;
 }
 
@@ -1548,6 +1825,46 @@ gracht_server_respond(
     return 0;
 }
 
+// The answers to deviced's protocol request (main.c) go out as events.
+static atomic_int g_protocolEvents;
+
+int
+gracht_server_send_event(
+    _In_ gracht_server_t* server,
+    _In_ gracht_conn_t    client,
+    _In_ gracht_buffer_t* buffer,
+    _In_ unsigned int     flags)
+{
+    (void)client;
+    (void)flags;
+    assert(server == (gracht_server_t*)&g_serverMarker && buffer->error == 0);
+    assert(memmem(buffer->data, buffer->index, "i2c", 3) != NULL);
+    atomic_fetch_add(&g_protocolEvents, 1);
+    return 0;
+}
+
+int
+gracht_server_broadcast_event(
+    _In_ gracht_server_t* server,
+    _In_ gracht_buffer_t* buffer,
+    _In_ unsigned int     flags)
+{
+    (void)server;
+    (void)buffer;
+    (void)flags;
+    assert(!"the driver answers the protocol request of one client");
+    return -1;
+}
+
+// The module runtime answers the stop request of the driver contract.
+void
+ctt_driver_stop_invocation(
+    _In_ struct gracht_message* message)
+{
+    (void)message;
+    assert(!"not used");
+}
+
 // ---------------------------------------------------------------------------
 // Calls
 // ---------------------------------------------------------------------------
@@ -1700,7 +2017,7 @@ __TestStartReadsNothing(void)
     assert(g_mapped && g_irqReserved && !g_irqEnabled && g_controllerEnables == 1);
     assert(g_model.Reads == 0 && g_model.Writes == 0);
     assert(g_lineCount == 0);
-    assert(GeniControllerServes(DEVICE_ID));
+    assert(GeniControllerWaitReady(DEVICE_ID));
     __Finish();
     assert(g_controllerDisables == 1);
     assert(g_model.Reads == 0 && g_model.Writes == 0 && g_lineCount == 0);
@@ -1716,7 +2033,7 @@ __TestEnableRefused(void)
     g_stops = 0;
     GeniControllerRegister(DEVICE_ID, DEVICE_PATH);
     g_enableStatus = OS_EOK;
-    assert(!GeniControllerServes(DEVICE_ID) && !g_mapped && !g_irqReserved && g_stops == 1);
+    assert(!GeniControllerWaitReady(DEVICE_ID) && !g_mapped && !g_irqReserved && g_stops == 1);
     assert(__CountLines(OSSYSLOGLEVEL_ERROR, "deviced did not accept the I2C controller") == 1);
     assert(GeniControllerUnregister(DEVICE_ID) == OS_ENOENT);
     assert(g_model.Reads == 0);
@@ -1768,6 +2085,7 @@ __TestFirstTransfer(void)
 static void
 __TestLongMessages(void)
 {
+    unsigned      calls;
     uint8_t       data[1024];
     struct Answer answer;
     uint32_t      i;
@@ -1808,7 +2126,14 @@ __TestLongMessages(void)
     for (i = 2; i < sizeof(data); i++) {
         data[i] = (uint8_t)(0xA5U ^ i);
     }
+    calls = g_handlerCalls;
     answer = __Call(TARGET, data, sizeof(data), 0, 0);
+    calls = g_handlerCalls - calls;
+    // 256 words in fills of up to 32, then CMD_DONE: about 9 interrupts. A
+    // watermark event that was set before a fill and not cleared after it
+    // would raise one more interrupt for every fill.
+    printf("  interrupts of the 1024-byte write: %u\n", calls);
+    assert(calls <= 13);
     assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_SUCCESS && answer.Written == 1024);
     __ExpectBus("S A15w w1024 P");
     for (i = 2; i < sizeof(data); i++) {
@@ -1996,7 +2321,7 @@ __TestTiming(void)
         g_expectCycle = 22;
         __Start();
         assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
-        assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "400 kHz from Linux's table") == 1);
+        assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "400 kHz from System's table") == 1);
         __Finish();
     }
 
@@ -2004,8 +2329,8 @@ __TestTiming(void)
     __ResetModel();
     g_stops = 0;
     GeniControllerRegister(DEVICE_ID, DEVICE_PATH);
-    assert(!GeniControllerServes(DEVICE_ID) && !g_mapped && g_stops == 1);
-    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "reading the bus speed failed") == 1);
+    assert(!GeniControllerWaitReady(DEVICE_ID) && !g_mapped && g_stops == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "start failed, reading the bus speed") == 1);
 
     g_clkd = ClkdIc20;
     g_expectLow = 12;
@@ -2027,7 +2352,7 @@ __TestLostInterrupt(void)
     answer = __Call(TARGET, reg, 2, 4, 4);
     assert(answer.Result == OS_EDEVFAULT);
     assert(answer.Seconds >= 2.29 && answer.Seconds < 3.0);
-    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "no interrupt arrived although events wait (M_IRQ_STATUS 0x") == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "although events wait (M_IRQ_STATUS 0x") == 1);
     assert(__CountLines(OSSYSLOGLEVEL_ERROR, "did not stop its command after a cancel and an abort") == 1);
     assert(__CountLines(OSSYSLOGLEVEL_ERROR, "") == 2);
     g_interruptLost = 0;
@@ -2156,6 +2481,465 @@ __TestStopDuringTransfer(void)
     puts("Stop during a transfer: cancelled on the bus, answered, interrupt gone, registers put back");
 }
 
+
+// A thread that runs one call and keeps its answer.
+struct Background {
+    pthread_t     Thread;
+    uint8_t       Register[2];
+    uint32_t      ReadLength;
+    int           SlowWakeups;
+    struct Answer Answer;
+};
+
+static void*
+__BackgroundCall(
+    _In_ void* argument)
+{
+    struct Background* call = argument;
+
+    t_slowWakeups = call->SlowWakeups;
+    call->Answer = __Call(TARGET, call->Register, 2, call->ReadLength, call->ReadLength);
+    return NULL;
+}
+
+static void
+__StartBackground(
+    _InOut_ struct Background* call,
+    _In_    uint32_t           readLength)
+{
+    call->Register[0] = 0x01;
+    call->Register[1] = 0x00;
+    call->ReadLength = readLength;
+    call->SlowWakeups = 0;
+    assert(pthread_create(&call->Thread, NULL, __BackgroundCall, call) == 0);
+}
+
+// Item 1: a stop while the bus never answers the interrupt setup. The client
+// that waits for the setup is answered at once, the teardown waits its limit
+// and keeps the controller with one line, and a later teardown finishes once
+// the setup job has ended.
+static void
+__TestStopWhileSetupStuck(void)
+{
+    struct Background call;
+    double            start;
+    oserr_t           status;
+
+    __Start();
+    atomic_store(&g_holdEnable, 1);
+    __StartBackground(&call, 4);
+    __Sleep(300000);
+
+    start = __Now();
+    status = GeniControllerUnregister(DEVICE_ID);
+    assert(status == OS_ETIMEOUT);
+    assert(__Now() - start >= 5.9 && __Now() - start < 7.0);
+    assert(pthread_join(call.Thread, NULL) == 0);
+    assert(call.Answer.Result == OS_ECANCELLED && call.Answer.Seconds < 1.0);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR,
+           "teardown waited 6000 ms for the interrupt setup through the bus, the controller is kept") == 1);
+    assert(g_mapped && g_irqReserved && g_stops == 0);
+
+    // A transfer is refused while the controller stops.
+    assert(__Call(TARGET, call.Register, 2, 4, 4).Result == OS_ENOENT);
+
+    atomic_store(&g_holdEnable, 0);
+    for (int i = 0; i < 100 && atomic_load(&g_enableInProgress); i++) {
+        __Sleep(10000);
+    }
+    __Sleep(50000);
+    __Finish();
+    puts("Stop while the interrupt setup hangs: client answered at once, controller kept with one line, "
+         "freed by the next teardown");
+}
+
+// The module's unload: every controller goes, also one in use, and one whose
+// setup hangs is kept with one line and does not hold up the others.
+static void
+__TestReleaseAll(void)
+{
+    static const uint8_t reg[2] = { 0x01, 0x00 };
+    struct Background    call;
+
+    __Start();
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
+    GeniControllersReleaseAll();
+    assert(!g_mapped && !g_irqReserved && g_stops == 1 && g_controllerDisables == 1);
+    assert(GeniControllerUnregister(DEVICE_ID) == OS_ENOENT);
+
+    __Start();
+    memset(&g_second, 0, sizeof(g_second));
+    GeniControllerRegister(DEVICE_ID_2, DEVICE_PATH_2);
+    atomic_store(&g_holdEnable, 1);
+    __StartBackground(&call, 4);
+    __Sleep(300000);
+    GeniControllersReleaseAll();
+    assert(!g_second.Mapped && g_second.Stops == 1);
+    assert(g_mapped && __CountLines(OSSYSLOGLEVEL_ERROR, "teardown waited 6000 ms") == 1);
+    assert(pthread_join(call.Thread, NULL) == 0);
+    atomic_store(&g_holdEnable, 0);
+    for (int i = 0; i < 100 && atomic_load(&g_enableInProgress); i++) {
+        __Sleep(10000);
+    }
+    __Sleep(50000);
+    GeniControllersReleaseAll();
+    assert(!g_mapped && !g_irqReserved && g_stops == 1);
+    puts("Release of every controller: one in use goes, one whose setup hangs is kept, the next pass frees it");
+}
+
+// Lets deviced answer the resource request again once the main thread
+// waits on the driver's condition (a teardown that waits for the start, or
+// the protocol answer that waits for it). A driver that does not wait meets
+// the held start in a fake first, which fails an assertion.
+static void*
+__ReleaseResourcesLater(
+    _In_ void* argument)
+{
+    (void)argument;
+    for (int waited = 0; !atomic_load(&g_markedWait); waited++) {
+        assert(waited < 20000 && "the main thread never waited for the start");
+        __Sleep(1000);
+    }
+    __Sleep(20000);
+    atomic_store(&g_holdResources, 0);
+    return NULL;
+}
+
+struct Starter {
+    pthread_t Thread;
+    uuid_t    Device;
+};
+
+static void*
+__StartThread(
+    _In_ void* argument)
+{
+    struct Starter* starter = argument;
+
+    GeniControllerRegister(starter->Device, DEVICE_PATH);
+    atomic_store(&g_startReturned, 1);
+    return NULL;
+}
+
+// Item 2: a stop during the start waits for the start, so no record is
+// freed while the start writes it, and the kind is let go only after it was
+// taken. A start that fails meanwhile does not tear down a second time.
+static void
+__TestStartRacesStop(void)
+{
+    struct Starter starter = { .Device = DEVICE_ID };
+    int            failing;
+
+    for (failing = 0; failing < 2; failing++) {
+        __ResetModel();
+        g_controllerEnables = 0;
+        g_controllerDisables = 0;
+        g_stops = 0;
+        g_enableStatus = failing ? OS_EINVALPARAMS : OS_EOK;
+        atomic_store(&g_holdResources, 1);
+        atomic_store(&g_startReturned, 0);
+        atomic_store(&g_markedWait, 0);
+        atomic_store(&g_gateDestroy, 1);
+        assert(pthread_create(&starter.Thread, NULL, __StartThread, &starter) == 0);
+        while (!atomic_load(&g_resourcesHeld)) {
+            __Sleep(1000);
+        }
+
+        // The release of deviced's answer comes from another thread once
+        // the teardown waits.
+        {
+            pthread_t releaser;
+            assert(pthread_create(&releaser, NULL, __ReleaseResourcesLater, NULL) == 0);
+            t_markWaits = 1;
+            assert(GeniControllerUnregister(DEVICE_ID) == OS_EOK);
+            t_markWaits = 0;
+            assert(pthread_join(releaser, NULL) == 0);
+        }
+        assert(pthread_join(starter.Thread, NULL) == 0);
+        atomic_store(&g_gateDestroy, 0);
+        assert(!g_mapped && !g_irqReserved && g_stops == 1);
+        assert(g_controllerDisables == (failing ? 0U : 1U));
+        assert(GeniControllerUnregister(DEVICE_ID) == OS_ENOENT);
+    }
+    g_enableStatus = OS_EOK;
+    puts("Start racing a stop: the stop waits for the start, one teardown only, also when the start fails");
+}
+
+// Item 9: deviced asks for the protocols right after it gives the device,
+// while the start still runs. The answer comes once the start has finished.
+static void
+__TestProtocolAnnouncement(void)
+{
+    struct Starter        starter = { .Device = DEVICE_ID };
+    struct gracht_message message = { .server = (gracht_server_t*)&g_serverMarker };
+
+    __ResetModel();
+    g_stops = 0;
+    atomic_store(&g_protocolEvents, 0);
+    atomic_store(&g_holdResources, 1);
+    atomic_store(&g_markedWait, 0);
+    assert(pthread_create(&starter.Thread, NULL, __StartThread, &starter) == 0);
+    while (!atomic_load(&g_resourcesHeld)) {
+        __Sleep(1000);
+    }
+    {
+        pthread_t releaser;
+        assert(pthread_create(&releaser, NULL, __ReleaseResourcesLater, NULL) == 0);
+        t_markWaits = 1;
+        ctt_driver_get_device_protocols_invocation(&message, DEVICE_ID);
+        t_markWaits = 0;
+        assert(pthread_join(releaser, NULL) == 0);
+    }
+    assert(pthread_join(starter.Thread, NULL) == 0);
+    assert(atomic_load(&g_protocolEvents) == 1);
+
+    // A device the driver does not serve gets no answer.
+    ctt_driver_get_device_protocols_invocation(&message, DEVICE_ID_2);
+    assert(atomic_load(&g_protocolEvents) == 1);
+    __Finish();
+    puts("Protocol request during the start: answered once the start has finished");
+}
+
+// Events go by descriptor. The second controller, listed first, has its own
+// descriptor and never touches the engine of the first.
+static void
+__TestSecondController(void)
+{
+    static const uint8_t reg[2] = { 0x01, 0x00 };
+    struct Answer        answer;
+
+    memset(&g_second, 0, sizeof(g_second));
+    GeniControllerRegister(DEVICE_ID_2, DEVICE_PATH_2);
+    assert(g_second.Mapped && g_second.Reserved && g_second.Enables == 1);
+    __Start();
+    answer = __Call(TARGET, reg, 2, 30, 30);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_SUCCESS);
+    __CheckRead(0x0001, 30);
+    assert(g_enabledFd == EVENT_FD_2);
+
+    // An event of the second controller's descriptor is its own.
+    assert(GeniControllersHandleEvent(EVENT_FD) == OS_EOK);
+    assert(GeniControllersHandleEvent(OTHER_FD) == OS_ENOENT);
+    __Finish();
+    assert(GeniControllerUnregister(DEVICE_ID_2) == OS_EOK);
+    assert(!g_second.Mapped && !g_second.Reserved && g_second.Stops == 1 && g_second.Disables == 1);
+    puts("Second controller: events go by descriptor, each controller keeps to its own");
+}
+
+// Register writes the DDK refuses: the setup, the start of a command and
+// putting the registers back at stop. Each failure gives one line.
+static void
+__TestWriteFailures(void)
+{
+    static const uint8_t reg[2] = { 0x01, 0x00 };
+    struct Answer        answer;
+
+    __Start();
+    g_failedWrites = 0;
+    g_failWriteOffset = SE_GENI_BYTE_GRAN;
+    answer = __Call(TARGET, reg, 2, 4, 4);
+    assert(answer.Result == OS_EDEVFAULT && g_failedWrites == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "setting the engine up failed") == 1);
+    g_failWriteOffset = NO_FAILURE;
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EDEVFAULT);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "") == 1);
+    __Finish();
+
+    // Item 8: the error of the start reaches the client, once logged.
+    __Start();
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
+    g_failWriteOffset = SE_I2C_TX_TRANS_LEN;
+    answer = __Call(TARGET, reg, 2, 4, 4);
+    assert(answer.Result == OS_EINVALPARAMS && answer.Status == CTT_I2C_STATUS_BUS_ERROR);
+    answer = __Call(TARGET, reg, 2, 4, 4);
+    assert(answer.Result == OS_EINVALPARAMS);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "starting a command failed (") == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "") == 1);
+    g_failWriteOffset = NO_FAILURE;
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
+
+    // Putting the registers back fails: one warning, the teardown goes on.
+    g_failWriteOffset = SE_GENI_TX_PACKING_CFG0;
+    __Finish();
+    g_failWriteOffset = NO_FAILURE;
+    assert(__CountLines(OSSYSLOGLEVEL_WARNING, "putting the engine's registers back failed") == 1);
+    puts("Refused register writes: setup, command start and restore, one line each");
+}
+
+// The bus refuses to turn on the interrupt: the engine is refused with one
+// line.
+static void
+__TestInterruptEnableRefused(void)
+{
+    static const uint8_t reg[2] = { 0x01, 0x00 };
+
+    __Start();
+    g_interruptEnableStatus = OS_ETIMEOUT;
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EDEVFAULT);
+    g_interruptEnableStatus = OS_EOK;
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "turning on the interrupt through the bus failed") == 1);
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EDEVFAULT);
+    __Finish();
+    puts("Interrupt refused by the bus: the engine is refused with one line");
+}
+
+// Items 4 to 6 and the counts: the reason of a failed command, a command
+// that ends short, a NACK in a read, and what written says after a good
+// write and a failed read.
+static void
+__TestFaults(void)
+{
+    static const struct {
+        int                 Fault;
+        int                 Opcode;
+        enum ctt_i2c_status Status;
+        const char*         Bus;
+    } cases[] = {
+        { FaultProtocol, GENI_I2C_WRITE, CTT_I2C_STATUS_BUS_ERROR, "S A15w w2 E P" },
+        { FaultArbitration, GENI_I2C_WRITE, CTT_I2C_STATUS_ARBITRATION_LOST, "S A15w w2 E P" },
+        { FaultOverrun, GENI_I2C_WRITE, CTT_I2C_STATUS_BUS_ERROR, "S A15w w2 E P" },
+        { FaultProtocol, GENI_I2C_READ, CTT_I2C_STATUS_BUS_ERROR, "S A15w w2 Sr A15r r4 E P" },
+        { FaultReadNack, GENI_I2C_READ, CTT_I2C_STATUS_BUS_ERROR, "S A15w w2 Sr A15r r4 E P" },
+        { FaultShortDone, GENI_I2C_READ, CTT_I2C_STATUS_BUS_ERROR, "S A15w w2 Sr A15r r4 P" }
+    };
+    static const uint8_t data[6] = { 0x00, 0x01, 1, 2, 3, 4 };
+    struct Answer        answer;
+    size_t               i;
+
+    __Start();
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        g_model.Fault = cases[i].Fault;
+        g_model.FaultOpcode = cases[i].Opcode;
+        g_model.FaultAt = cases[i].Opcode == GENI_I2C_WRITE ? 2 : 4;
+        answer = __Call(TARGET, data, cases[i].Opcode == GENI_I2C_WRITE ? 6 : 2,
+                        cases[i].Opcode == GENI_I2C_READ ? 10 : 0, 10);
+        assert(answer.Result == OS_EOK && answer.Status == cases[i].Status);
+        if (cases[i].Opcode == GENI_I2C_READ) {
+            // The write went through, and four bytes came back.
+            assert(answer.Written == 2 && answer.Read == 4);
+        } else {
+            assert(answer.Written == 0 && answer.Read == 0);
+        }
+        __ExpectBus(cases[i].Bus);
+    }
+    g_model.Fault = FaultNone;
+    answer = __Call(TARGET, data, 2, 10, 10);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_SUCCESS && answer.Written == 2);
+    __Finish();
+    puts("Faults: protocol error, arbitration, overrun, a short read and a NACK in a read, written after a good write");
+}
+
+// A stop from its own thread, as deviced's request comes on its own job.
+static void*
+__UnregisterThread(
+    _In_ void* argument)
+{
+    (void)argument;
+    assert(GeniControllerUnregister(DEVICE_ID) == OS_EOK);
+    return NULL;
+}
+
+// Item 7: a stop during the write of a write and read starts no read, and
+// the client hears OS_ECANCELLED with what reached the bus.
+static void
+__TestStopBetweenMessages(void)
+{
+    struct Background call;
+
+    __Start();
+    g_model.StretchAfter = 1;
+    __StartBackground(&call, 10);
+    __Sleep(80000);
+    assert(GeniControllerUnregister(DEVICE_ID) == OS_EOK);
+    assert(pthread_join(call.Thread, NULL) == 0);
+    assert(call.Answer.Result == OS_ECANCELLED && call.Answer.Written == 0 && call.Answer.Read == 0);
+    assert(g_model.Commands == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "") == 0);
+
+    // The stop comes after the write ended, while the transfer's job has not
+    // run yet. The write kept the bus, so the read is started and cancelled
+    // at once, which sends the STOP. No timeout and no missed interrupt.
+    __Start();
+    assert(__Call(TARGET, call.Register, 2, 4, 4).Result == OS_EOK);
+    (void)__BusText();
+    call.Register[0] = 0x01;
+    call.Register[1] = 0x00;
+    call.ReadLength = 4096;
+    call.SlowWakeups = 1;
+    atomic_store(&g_jobWoken, 0);
+    atomic_store(&g_jobGo, 0);
+    assert(pthread_create(&call.Thread, NULL, __BackgroundCall, &call) == 0);
+    while (!atomic_load(&g_jobWoken)) {
+        __Sleep(1000);
+    }
+    {
+        pthread_t stopper;
+        assert(pthread_create(&stopper, NULL, __UnregisterThread, NULL) == 0);
+        __Sleep(100000);
+        atomic_store(&g_jobGo, 1);
+        assert(pthread_join(stopper, NULL) == 0);
+    }
+    assert(pthread_join(call.Thread, NULL) == 0);
+    assert(call.Answer.Result == OS_ECANCELLED && call.Answer.Written == 2);
+    assert(call.Answer.Status != CTT_I2C_STATUS_TIMEOUT && call.Answer.Read < 4096);
+    {
+        const char* bus = __BusText();
+        size_t      length = strlen(bus);
+
+        // The cancel may come before the engine has sent the repeated START.
+        // Either way the transaction ends with a STOP.
+        assert(strncmp(bus, "S A15w w2", 9) == 0 && length > 0 && bus[length - 1] == 'P');
+    }
+    assert(g_model.Commands == 4 && g_model.Cancels == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "") == 0);
+    puts("Stop during the write: no read is started. Stop after it: the read is cancelled with a STOP");
+}
+
+// The queue: at most 8 callers wait for the bus of a controller, and a
+// caller waits at most 4 s. Each answer comes within its bound.
+static void
+__TestQueueBound(void)
+{
+    static const uint8_t reg[2] = { 0x01, 0x00 };
+    struct Background    holder;
+    struct Background    waiters[8];
+    struct Answer        extra;
+    int                  refusedByTime = 0;
+    int                  i;
+
+    __Start();
+    atomic_store(&g_holdEnable, 1);
+    __StartBackground(&holder, 4);
+    __Sleep(200000);
+    for (i = 0; i < 8; i++) {
+        __StartBackground(&waiters[i], 4);
+    }
+    __Sleep(200000);
+    extra = __Call(TARGET, reg, 2, 4, 4);
+    assert(extra.Result == OS_EBUSY && extra.Seconds < 0.1);
+
+    assert(pthread_join(holder.Thread, NULL) == 0);
+    assert(holder.Answer.Result == OS_ETIMEOUT);
+    for (i = 0; i < 8; i++) {
+        assert(pthread_join(waiters[i].Thread, NULL) == 0);
+        assert(waiters[i].Answer.Result == OS_ETIMEOUT || waiters[i].Answer.Result == OS_EBUSY);
+        assert(waiters[i].Answer.Seconds < 6.5);
+        if (waiters[i].Answer.Result == OS_EBUSY) {
+            assert(waiters[i].Answer.Seconds >= 3.9);
+            refusedByTime++;
+        }
+    }
+    assert(refusedByTime > 0);
+    atomic_store(&g_holdEnable, 0);
+    for (i = 0; i < 100 && atomic_load(&g_enableInProgress); i++) {
+        __Sleep(10000);
+    }
+    __Sleep(50000);
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
+    __Finish();
+    puts("Queue: a ninth waiting caller is refused at once, a caller waits at most 4 s for the bus");
+}
+
 int
 main(void)
 {
@@ -2182,6 +2966,16 @@ main(void)
     __TestSlowInterruptSetup();
     __TestTwoCallers();
     __TestStopDuringTransfer();
+    __TestStopBetweenMessages();
+    __TestFaults();
+    __TestWriteFailures();
+    __TestInterruptEnableRefused();
+    __TestSecondController();
+    __TestProtocolAnnouncement();
+    __TestStartRacesStop();
+    __TestStopWhileSetupStuck();
+    __TestReleaseAll();
+    __TestQueueBound();
 
     atomic_store(&g_running, 0);
     assert(pthread_join(hardware, NULL) == 0);

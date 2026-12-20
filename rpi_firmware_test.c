@@ -148,7 +148,8 @@ enum FirmwareMode {
     FwSetRateMismatch,
     // The answer the real firmware of a Pi 4 gave for set GPIO config:
     // buffer code success, tag code g_boardTagCode (0 on the board). Only
-    // the tag g_boardTag gets it, the others are answered normally.
+    // the tag g_boardTag gets it, the others are answered normally. A
+    // g_boardTag that is not a GPIO tag gets no values.
     // g_boardClears says whether the gpio field is cleared, g_boardWrites
     // whether the request is carried out and the value fields written. A
     // gpio field that is left means the request was not carried out.
@@ -524,6 +525,15 @@ __Process(
         case FwBadCode:     return;
         case FwNotAnswered: words[1] = 0x80000000U; return;
         default:            break;
+    }
+
+    // A board answer to a tag that is not a GPIO tag: the message was read,
+    // the tag was not answered and no value was written.
+    if (g_mode == FwBoard && tag == g_boardTag && tag != RPI_TAG_GET_GPIO_STATE &&
+        tag != RPI_TAG_SET_GPIO_STATE && tag != RPI_TAG_GET_GPIO_CONFIG && tag != RPI_TAG_SET_GPIO_CONFIG) {
+        words[4] = g_boardTagCode;
+        words[1] = 0x80000000U;
+        return;
     }
 
     switch (tag) {
@@ -2030,6 +2040,18 @@ TestAnswerChecks(void)
     assert(__CountLog("reading the firmware revision 0 failed: tag not answered (0x0)") == 1);
     assert(__CountLog("setup failed") == 1);
     __Unload();
+
+    // An optional information tag without bit 31 counts as refused: setup
+    // goes on without the board model.
+    __Load();
+    g_mode = FwBoard;
+    g_boardTag = RPI_TAG_GET_BOARD_MODEL;
+    __Register();
+    assert(__DeviceListed() && g_started);
+    assert(__CountLog("the firmware does not answer reading the board model (tag 0x00010001, tag not answered 0x0)") == 1);
+    assert(__CountLog("board model not given") == 1);
+    assert(__CountLog("failed") == 0);
+    __Unload();
     printf("answer checks: buffer code, tag code bit, oversized answer: passed\n");
 }
 
@@ -2391,6 +2413,7 @@ TestDisplayStop(void)
     const uint32_t request[] = { 24, 0, RPI_TAG_NOTIFY_DISPLAY_DONE, 0, 0, 0 };
     uint64_t       start;
     uint64_t       elapsed;
+    uint64_t       rate;
 
     // One message with the exact words, and success. Old bytes in the slot
     // must not reach the firmware.
@@ -2399,53 +2422,117 @@ TestDisplayStop(void)
     assert(__StopDisplay() == OS_EOK);
     assert(g_sentCount == 1 && g_displayStops == 1);
     __ExpectWords(&g_sent[0], request, 6);
-    assert(__CountLog("display stop") == 0 && g_warnings == 0);
+    // The answer came at once. One NOTICE line gives the time, and nothing
+    // else is logged.
+    assert(__CountLog("RPI-FW 9: the firmware answered display stop tag 0x00030066 after 0 ms") == 1);
+    assert(__CountLog("display stop") == 1 && g_warnings == 0);
 
     // The request is safe to repeat: the same message goes out again.
     assert(__StopDisplay() == OS_EOK);
     assert(g_sentCount == 2 && g_displayStops == 2);
     __ExpectWords(&g_sent[1], request, 6);
 
-    // A firmware that refuses the tag: older firmware leaves bit 31 of the
-    // tag code clear, firmware for BCM2712 answers buffer code 0x80000001.
-    // Each is a failure, with one line that names the tag.
+    // The answer of the Pi 4 on 2026-12-19: buffer code success, tag code 0.
+    // Only the buffer code decides for this tag, as in Linux. One WARNING
+    // line the first time, none after, and no error line.
+    __ClearLog();
     g_mode = FwNotAnswered;
     g_sentCount = 0;
-    assert(__StopDisplay() == OS_EPROTOCOL && g_sentCount == 1);
-    assert(__CountLog("display stop tag 0x00030066 refused: tag not answered (0x0)") == 1);
-    g_mode = FwParseError;
-    assert(__StopDisplay() == OS_EDEVFAULT && g_sentCount == 2);
-    assert(__CountLog("display stop tag 0x00030066 refused: firmware could not parse the request") == 1);
-    assert(__CountLog("display stop tag") == 2);
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 1);
+    __ExpectWords(&g_sent[0], request, 6);
+    assert(__CountLog("RPI-FW 9: display stop tag 0x00030066 has tag code 0x00000000 (bit 31 clear), "
+                      "accepted as only the buffer code decides") == 1);
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 2);
+    assert(__CountLog("accepted as only the buffer code decides") == 1 && g_warnings == 1);
+    assert(__CountLog("the firmware answered display stop tag 0x00030066 after 0 ms") == 2);
+    assert(__CountLog("refused") == 0 && __CountLog("failed") == 0);
 
-    // An answer with values the request has no room for. Linux reads no
-    // answer, but reading it here would go past the buffer.
+    // The answer of the CM5 on 2026-12-19: buffer code success, bit 31 set
+    // and 4 bytes the request has no room for. Accepted with its own note.
+    __ClearLog();
     g_mode = FwLong;
-    assert(__StopDisplay() == OS_EPROTOCOL && g_sentCount == 3);
-    assert(__CountLog("display stop tag 0x00030066 failed: answer longer than the buffer (0x4)") == 1);
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 3);
+    __ExpectWords(&g_sent[2], request, 6);
+    assert(__CountLog("RPI-FW 9: display stop tag 0x00030066 answered 4 bytes with room for 0, "
+                      "accepted as only the buffer code decides") == 1);
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 4);
+    assert(__CountLog("accepted as only the buffer code decides") == 1 && g_warnings == 1);
+    assert(__CountLog("the firmware answered display stop tag 0x00030066 after 0 ms") == 2);
+    assert(__CountLog("refused") == 0 && __CountLog("failed") == 0);
+
+    // The same answer to another tag is still judged as before: a clock tag
+    // without bit 31 or with a long answer fails.
+    __ClearLog();
+    g_mode = FwNotAnswered;
+    assert(__ClockGetRate(12, &rate) == OS_EPROTOCOL);
+    assert(__CountLog("tag not answered") == 1);
+    g_mode = FwLong;
+    assert(__ClockGetRate(12, &rate) == OS_EPROTOCOL);
+    assert(__CountLog("answer longer than the buffer") == 1);
+
+    // A buffer code that is not success still fails. Firmware for BCM2712
+    // refuses an unknown tag with 0x80000001, and an unknown code is a
+    // failure too. One error line each, and no note.
+    __ClearLog();
+    g_sentCount = 0;
+    g_mode = FwParseError;
+    assert(__StopDisplay() == OS_EDEVFAULT && g_sentCount == 1);
+    assert(__CountLog("display stop tag 0x00030066 refused: firmware could not parse the request") == 1);
+    g_mode = FwBadCode;
+    assert(__StopDisplay() == OS_EPROTOCOL && g_sentCount == 2);
+    assert(__CountLog("display stop tag 0x00030066 failed: unknown buffer code (0x0)") == 1);
+    assert(__CountLog("display stop tag") == 2 && g_warnings == 0);
+    assert(__CountLog("the firmware answered") == 0);
     g_mode = FwNormal;
 
-    // No answer: one call, which ends at the deadline of a request.
+    // A late answer, as from the Pi 4 with a screen on 2026-12-20. The
+    // firmware answers after 2 seconds, far past the 20 ms of a GPIO or
+    // clock request and within the 3 seconds of the display stop. The stop
+    // succeeds, and the NOTICE line gives the time the firmware took.
+    __ClearLog();
+    g_sentCount = 0;
+    g_holdAnswers = true;
+    start = atomic_load(&g_nowUs);
+    g_releaseAtUs = start + 2000000U;
+    g_onPause = __ReleaseHeldLate;
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 1);
+    g_onPause = NULL;
+    elapsed = atomic_load(&g_nowUs) - start;
+    assert(elapsed >= 2000000U && elapsed < RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US);
+    assert(__CountLog("RPI-FW 9: the firmware answered display stop tag 0x00030066 after 2000 ms") == 1);
+    assert(__CountLog("failed") == 0 && __CountLog("no answer before the deadline") == 0);
+
+    // No answer: one call, which ends at the deadline of the display stop
+    // and not before.
     __ClearLog();
     g_sentCount = 0;
     g_holdAnswers = true;
     start = atomic_load(&g_nowUs);
     assert(__StopDisplay() == OS_ETIMEOUT && g_sentCount == 1);
     elapsed = atomic_load(&g_nowUs) - start;
-    assert(elapsed >= RPI_MAILBOX_CALL_DEADLINE_US);
-    assert(elapsed <= RPI_MAILBOX_CALL_DEADLINE_US + RPI_MAILBOX_SLEEP_INTERVAL_US);
+    assert(elapsed >= RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US);
+    assert(elapsed <= RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US + RPI_MAILBOX_SLEEP_INTERVAL_US);
     assert(__CountLog("display stop tag 0x00030066 failed: no answer before the deadline") == 1);
+    assert(__CountLog("accepted as only the buffer code decides") == 0);
+    assert(__CountLog("the firmware answered") == 0);
 
-    // The late answer is drained, and the next request works.
+    // The longer deadline is for the display stop only. A clock request and
+    // a GPIO request the firmware does not answer still end after 20 ms.
+    __ExpectRequestDeadline(__UnansweredClockRequest);
+    __ExpectRequestDeadline(__UnansweredGpioRequest);
+
+    // The late answers are drained, and the next request works.
     __ReleaseHeld();
-    assert(__StopDisplay() == OS_EOK && g_sentCount == 2);
+    g_sentCount = 0;
+    assert(__StopDisplay() == OS_EOK && g_sentCount == 1);
 
     // A device that does not serve gets no message.
     assert(__Unregister() == OS_EOK);
     g_sentCount = 0;
     assert(__StopDisplay() == OS_ENOENT && g_sentCount == 0);
     __Unload();
-    printf("display stop: request words, repeat, refused tag, long answer, deadline: passed\n");
+    printf("display stop: request words, repeat, both board answers, refused tag, bad code, late answer, "
+           "3 second deadline, 20 ms for other requests: passed\n");
 }
 
 /////////////////////////////////////////////////////////////////////////////

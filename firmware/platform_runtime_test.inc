@@ -558,6 +558,64 @@ __NativeCascadeInterrupts(
     g_nativeCascade.Phandle = 0;
 }
 
+// The test owners serve every kind of dependency their node is named for.
+// The owner list keys an owner by node and kind, so a test owner registers
+// once for each of these kinds, with the same operations.
+static const enum FdtPlatformDependencyKind g_testOwnerKinds[] = {
+    FdtPlatformPower, FdtPlatformSupply, FdtPlatformClock, FdtPlatformReset, FdtPlatformPins, FdtPlatformPhy
+};
+#define TEST_OWNER_KIND_COUNT (sizeof(g_testOwnerKinds) / sizeof(g_testOwnerKinds[0]))
+
+// Registers operations for every kind of g_testOwnerKinds on node. Either all
+// registrations are made or none. Expects the dependency lock to be held.
+static oserr_t
+__TestRegisterKinds(uint32_t node, const struct DmDependencyOperations* operations)
+{
+    oserr_t status;
+
+    for (uint32_t i = 0; i < TEST_OWNER_KIND_COUNT; i++) {
+        status = DmDependencyRegister(node, g_testOwnerKinds[i], operations, NULL);
+        if (status != OS_EOK) {
+            while (i-- > 0) {
+                CHECK(DmDependencyUnregister(node, g_testOwnerKinds[i]) == OS_EOK);
+            }
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// The tokens of every registration that __TestRegisterKinds made on node.
+static uint32_t
+__TestOwnerUsers(uint32_t node)
+{
+    uint32_t users = 0;
+
+    for (uint32_t i = 0; i < TEST_OWNER_KIND_COUNT; i++) {
+        users += DmDependencyUsers(node, g_testOwnerKinds[i]);
+    }
+    return users;
+}
+
+// Removes every registration that __TestRegisterKinds made on node. A token
+// of any kind keeps all of them. Expects the dependency lock to be held.
+static oserr_t
+__TestUnregisterKinds(uint32_t node)
+{
+    oserr_t status;
+
+    if (__TestOwnerUsers(node) != 0) {
+        return OS_EBUSY;
+    }
+    for (uint32_t i = 0; i < TEST_OWNER_KIND_COUNT; i++) {
+        status = DmDependencyUnregister(node, g_testOwnerKinds[i]);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
 // Registers a test owner the way the owners inside deviced do: under the bus
 // lock, and with the waiting devices released once the registration is done.
 static oserr_t
@@ -566,7 +624,7 @@ __TestRegisterOwner(struct PlatformBus* bus, uint32_t node)
     oserr_t status;
 
     __TestLock(bus);
-    status = DmDependencyRegister(node, &g_testDependencyOperations, NULL);
+    status = __TestRegisterKinds(node, &g_testDependencyOperations);
     if (status == OS_EOK) {
         PlatformWaitingRelease(bus);
     }
@@ -580,9 +638,65 @@ __TestUnregisterOwner(struct PlatformBus* bus, uint32_t node)
     oserr_t status;
 
     __TestLock(bus);
-    status = DmDependencyUnregister(node);
+    status = __TestUnregisterKinds(node);
     __TestUnlock(bus);
     return status;
+}
+
+static oserr_t __KindOwnerAcquire(void* context, const struct FdtPlatformDependency* dependency, void** token)
+{
+    (void)context; (void)dependency;
+    *token = (void*)(uintptr_t)1;
+    return OS_EOK;
+}
+static oserr_t __KindOwnerRelease(void* context, void* token)
+{
+    (void)context; (void)token;
+    return OS_EOK;
+}
+static const struct DmDependencyOperations g_kindOwnerOperations = {
+    .Acquire = __KindOwnerAcquire, .Release = __KindOwnerRelease
+};
+
+// The owner list keys an owner by node and kind (dependency/owners.c). Two
+// owners of different kinds on one node are each found only by their own
+// kind, the same kind twice is refused, users are counted per registration,
+// and removing one kind leaves the other.
+static void __OwnerKindKey(uint32_t node)
+{
+    struct FdtPlatformDependency clock = { .Kind = FdtPlatformClock, .NodeOffset = node, .ArgumentCount = 1 };
+    struct FdtPlatformDependency reset = { .Kind = FdtPlatformReset, .NodeOffset = node, .ArgumentCount = 1 };
+    struct FdtPlatformDependency power = { .Kind = FdtPlatformPower, .NodeOffset = node, .ArgumentCount = 1 };
+    struct DmDependencyOwner*    clockOwner;
+    struct DmDependencyOwner*    resetOwner;
+    int                          clockContext;
+    int                          resetContext;
+
+    DmDependencyLock();
+    CHECK(DmDependencyRegister(node, FdtPlatformClock, &g_kindOwnerOperations, &clockContext) == OS_EOK);
+    CHECK(DmDependencyRegister(node, FdtPlatformReset, &g_kindOwnerOperations, &resetContext) == OS_EOK);
+    CHECK(DmDependencyRegister(node, FdtPlatformReset, &g_kindOwnerOperations, &clockContext) == OS_EEXISTS);
+
+    clockOwner = DmDependencyFindOwner(&clock);
+    resetOwner = DmDependencyFindOwner(&reset);
+    CHECK(clockOwner != NULL && clockOwner->Context == &clockContext && clockOwner->Kind == FdtPlatformClock);
+    CHECK(resetOwner != NULL && resetOwner->Context == &resetContext && resetOwner->Kind == FdtPlatformReset);
+    CHECK(DmDependencyFindOwner(&power) == NULL);
+
+    clockOwner->Users = 2;
+    resetOwner->Users = 1;
+    CHECK(DmDependencyUsers(node, FdtPlatformClock) == 2 && DmDependencyUsers(node, FdtPlatformReset) == 1);
+    CHECK(DmDependencyUsers(node, FdtPlatformPower) == 0);
+    CHECK(DmDependencyUnregister(node, FdtPlatformClock) == OS_EBUSY);
+    clockOwner->Users = 0;
+    CHECK(DmDependencyUnregister(node, FdtPlatformClock) == OS_EOK);
+    CHECK(DmDependencyUnregister(node, FdtPlatformClock) == OS_ENOENT);
+    CHECK(DmDependencyFindOwner(&clock) == NULL && DmDependencyFindOwner(&reset) == resetOwner);
+    CHECK(DmDependencyUsers(node, FdtPlatformReset) == 1);
+    resetOwner->Users = 0;
+    CHECK(DmDependencyUnregister(node, FdtPlatformReset) == OS_EOK);
+    CHECK(DmDependencyFindOwner(&reset) == NULL);
+    DmDependencyUnlock();
 }
 
 static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* entry, uint32_t provider)
@@ -592,6 +706,8 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
 
     uint64_t rate;
     uint32_t microvolts;
+
+    __OwnerKindKey(provider);
 
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_ENOTSUPPORTED);

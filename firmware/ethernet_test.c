@@ -1,3 +1,18 @@
+/**
+ * Host test of the Ethernet MAC descriptions on the bundled Raspberry Pi 4,
+ * Pi 5 and Compute Module 5 trees, and of the RP1 Ethernet MAC as a child of
+ * the RP1 bus: its configuration and firmware node requests, its prepare and
+ * stop through the shared request handler (dependency/consumer/requests.c),
+ * the PHY reset as GPIO requests and the wait for the GPIO controller of its
+ * reset line (dependency/consumer/phy-reset.c, bus/rp1/waiting.c).
+ *
+ * A fake rp1 driver serves the clock block and the GPIO block. It stands in
+ * for the request layer of the controllers (dependency/controller/calls.c)
+ * and logs the GPIO and pin requests and the waits between them in order.
+ * The register work of the real driver is tested in
+ * testing/rp1_clocks_test.c and testing/rp1_gpio_pins_test.c.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +29,11 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
+// The board rules of a build without board knowledge: every node keeps its
+// clocks, and no range grows.
+#include "../../services/deviced/firmware/boards/none.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
+#include "../../services/deviced/firmware/bindings/pins.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
 #include "../../services/deviced/core/io.c"
 #include "../../services/deviced/dependency/owners.c"
@@ -22,12 +41,16 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/dependency/consumer/prepare.c"
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
+#include "../../services/deviced/dependency/consumer/phy-reset.c"
+#include "../../services/deviced/dependency/consumer/requests.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/dependency/controller/controller.c"
 #include "../../services/deviced/dependency/controller/clock-owner.c"
-#include "../../services/deviced/bus/rp1/steps.c"
-#include "../../services/deviced/bus/rp1/pins.c"
-#include "../../services/deviced/bus/rp1/ethernet.c"
+#include "../../services/deviced/dependency/controller/pins-owner.c"
+#include "../../services/deviced/dependency/controller/switch-owner.c"
+#include "../../services/deviced/dependency/controller/reset-owner.c"
+#include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/gpio.c"
 #include "../../services/deviced/bus/rp1/serial.c"
 // Rp1RuntimeChildHoldsSource is the real one, so the test reaches the source
 // owner check through the same code as the service.
@@ -43,22 +66,13 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
-static uint32_t g_registers[3][0x10038 / 4];
-static uint32_t g_original[3][0x10038 / 4];
-static unsigned int g_ios;
-
 // The lock calls of the dependency layer. The test runs on one thread. Only
-// the dependency lock is followed, for the fake rp1 driver below.
+// the dependency lock is followed, for the fake rp1 driver and the waits of
+// the PHY reset below.
 static int g_dependencyLockHeld;
 void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
 void usched_mtx_lock(struct usched_mtx* mutex) { if (mutex == &g_dependencyLock) { g_dependencyLockHeld = 1; } }
 void usched_mtx_unlock(struct usched_mtx* mutex) { if (mutex == &g_dependencyLock) { g_dependencyLockHeld = 0; } }
-static unsigned int g_writes;
-static unsigned int g_failWrite;
-static unsigned int g_failRelease;
-// Which of the three register ranges (DeviceIo_t ID 1 to 3) are registered.
-static int g_live[4];
-static uint64_t g_delayUs;
 static struct Rp1Child* g_clientChild;
 static int g_badVersion;
 oserr_t
@@ -95,80 +109,28 @@ OSSysLogWrite(
     va_end(arguments);
     printf("\n");
 }
+
+// deviced maps no register of RP1 any more. The interrupt sources of the
+// runtime are not started here.
 oserr_t
 DeviceIoCreateMemory(
     _Out_ DeviceIo_t* io,
     _In_  uintptr_t   base,
     _In_  size_t      length)
 {
-    CHECK(base >= 1 && base <= 3);
-
-    // The kernel refuses a register range that is registered already
-    // (__DetectIoOverlaps), so a second mapping of one GPIO range fails.
-    if (g_live[base]) {
-        return OS_EBUSY;
-    }
-    g_live[base] = 1;
-    *io = (DeviceIo_t) { .Id = base, .Type = DeviceIoMemoryBased };
-    io->Access.Memory.Length = length;
-    g_ios++;
-    return OS_EOK;
+    (void)io; (void)base; (void)length; CHECK(0); return OS_ENOTSUPPORTED;
 }
-oserr_t
-DeviceIoAcquire(
-    _InOut_ DeviceIo_t* io)
-{
-    io->Access.Memory.VirtualBase = 1;
-    return OS_EOK;
-}
-oserr_t
-DeviceIoRelease(
-    _InOut_ DeviceIo_t* io)
-{
-    if (g_failRelease) {
-        g_failRelease--;
-        return OS_EBUSY;
-    }
-    io->Access.Memory.VirtualBase = 0;
-    return OS_EOK;
-}
-oserr_t
-DeviceIoDestroy(
-    _InOut_ DeviceIo_t* io)
-{
-    CHECK(io->Id >= 1 && io->Id <= 3 && g_live[io->Id]);
-    g_live[io->Id] = 0;
-    g_ios--;
-    return OS_EOK;
-}
+oserr_t DeviceIoRelease(DeviceIo_t* io) { (void)io; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t DeviceIoDestroy(DeviceIo_t* io) { (void)io; CHECK(0); return OS_ENOTSUPPORTED; }
 size_t
-DeviceIoRead(
-    _In_ DeviceIo_t* io,
-    _In_ size_t      offset,
-    _In_ size_t      width)
+DeviceIoRead(DeviceIo_t* io, size_t offset, size_t width)
 {
-    CHECK(width == 4 && offset < io->Access.Memory.Length);
-    return g_registers[io->Id - 1][offset / 4];
+    (void)io; (void)offset; (void)width; CHECK(0); return 0;
 }
 oserr_t
-DeviceIoWrite(
-    _In_ DeviceIo_t* io,
-    _In_ size_t      offset,
-    _In_ size_t      value,
-    _In_ size_t      width)
+DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
 {
-    CHECK(width == 4 && offset < io->Access.Memory.Length);
-    g_registers[io->Id - 1][offset / 4] = (uint32_t)value;
-    return ++g_writes == g_failWrite ? OS_EUNKNOWN : OS_EOK;
-}
-static int
-__TestSleep(
-    _In_  const struct timespec* interval,
-    _Out_ struct timespec*       remaining)
-{
-    (void)remaining;
-    g_delayUs += (uint64_t)interval->tv_sec * 1000000 + interval->tv_nsec / 1000;
-    return 0;
+    (void)io; (void)offset; (void)value; (void)width; CHECK(0); return OS_ENOTSUPPORTED;
 }
 
 // The clocks of the MAC: pclk and hclk are clk_sys, then clk_eth_tsu and
@@ -180,27 +142,74 @@ __TestSleep(
 #define CLOCK_ETH_RATE  125000000U
 #define CLOCK_TSU_RATE  50000000U
 
-// The device ID of the clock block, the process of its driver and that
-// driver's endpoint.
+// The device IDs of the clock block and of the GPIO block, the process of
+// their driver and that driver's endpoint.
 #define CLOCK_DEVICE       18
+#define GPIO_DEVICE        13
 #define FAKE_DRIVER        1
 #define FAKE_DRIVER_HANDLE 77
 
-// The fake rp1 driver behind the controller of the clock block. It stands in
-// for the request layer (dependency/controller/calls.c), which refuses an
-// ended controller without sending anything. Running is the state of each
-// clock as the driver reports it, and clk_sys runs from the start.
-// GetEnabledStatus and StartStatus are the driver's answers for one clock,
-// OS_EOK unless a case fails them. The register order of the real driver is
-// tested in testing/rp1_clocks_test.c.
+// The PHY reset line of the bundled trees: active-low GPIO 32, held for
+// 5 ms (phy-reset-duration), without a delay after the release.
+#define RESET_LINE     32U
+#define RESET_ASSERT   5000U
+
+// The lines of the RP1 GPIO block.
+#define GPIO_LINES 54U
+
+/**
+ * @brief One GPIO or pin request of the fake rp1 driver, or a wait of the
+ * PHY reset between them, in the order they came. Line is the GPIO line, and
+ * Value the level of a direction or value request, the bias of an apply or
+ * the microseconds of a wait.
+ */
+enum __CallKind {
+    CallDirection,
+    CallValue,
+    CallApply,
+    CallRestore,
+    CallSleep
+};
+
+struct __Call {
+    enum __CallKind Kind;
+    uint32_t        Line;
+    uint32_t        Value;
+};
+
+#define CALL_LOG_SIZE 32
+
+// The fake rp1 driver behind the controllers of the clock block and of the
+// GPIO block. It stands in for the request layer
+// (dependency/controller/calls.c), which refuses an ended controller without
+// sending anything.
+// Clock part: Running is the state of each clock as the driver reports it,
+// and clk_sys runs from the start. GetEnabledStatus and StartStatus are the
+// driver's answers for one clock, OS_EOK unless a case fails them.
+// GPIO part: Applied tells which lines have a pin setting, Output and Level
+// the state of each line after the GPIO requests. FailGpio names the GPIO
+// line request, counted from 1 across the case, that answers FailStatus
+// instead. FailSleep makes the wait with that number fail.
 static struct {
-    int          Running[32];
-    uint64_t     Rates[32];
-    oserr_t      GetEnabledStatus[32];
-    oserr_t      StartStatus[32];
-    unsigned int GetEnabled[32];
-    unsigned int Starts[32];
-    unsigned int Stops[32];
+    int           Running[32];
+    uint64_t      Rates[32];
+    oserr_t       GetEnabledStatus[32];
+    oserr_t       StartStatus[32];
+    unsigned int  GetEnabled[32];
+    unsigned int  Starts[32];
+    unsigned int  Stops[32];
+
+    int           Applied[GPIO_LINES];
+    int           Output[GPIO_LINES];
+    uint32_t      Level[GPIO_LINES];
+    unsigned int  GpioRequests;
+    unsigned int  FailGpio;
+    oserr_t       FailStatus;
+    unsigned int  Sleeps;
+    unsigned int  FailSleep;
+
+    struct __Call Calls[CALL_LOG_SIZE];
+    unsigned int  CallCount;
 } g_driver;
 
 static void
@@ -213,16 +222,69 @@ __DriverReset(void)
     g_driver.Rates[CLOCK_ETH_TSU] = CLOCK_TSU_RATE;
 }
 
+// Forgets the logged requests and the failures a case asked for. The state
+// of the clocks and lines stays.
+static void
+__DriverClearLog(void)
+{
+    g_driver.CallCount = 0;
+    g_driver.GpioRequests = 0;
+    g_driver.FailGpio = 0;
+    g_driver.FailStatus = OS_EOK;
+    g_driver.Sleeps = 0;
+    g_driver.FailSleep = 0;
+}
+
+static void
+__DriverLog(
+    _In_ enum __CallKind kind,
+    _In_ uint32_t        line,
+    _In_ uint32_t        value)
+{
+    CHECK(g_driver.CallCount < CALL_LOG_SIZE);
+    g_driver.Calls[g_driver.CallCount++] = (struct __Call) { .Kind = kind, .Line = line, .Value = value };
+}
+
+// Tells whether request index of the log is the given one.
+static int
+__Logged(
+    _In_ unsigned int    index,
+    _In_ enum __CallKind kind,
+    _In_ uint32_t        line,
+    _In_ uint32_t        value)
+{
+    return index < g_driver.CallCount && g_driver.Calls[index].Kind == kind &&
+        g_driver.Calls[index].Line == line && g_driver.Calls[index].Value == value;
+}
+
+// The waits of the PHY reset. The dependency lock is never held across one,
+// so other devices are not held up for the length of the pulse.
+static int
+__TestSleep(
+    _In_  const struct timespec* interval,
+    _Out_ struct timespec*       remaining)
+{
+    (void)remaining;
+    CHECK(!g_dependencyLockHeld);
+    __DriverLog(CallSleep, 0, (uint32_t)(interval->tv_sec * 1000000 + interval->tv_nsec / 1000));
+    if (++g_driver.Sleeps == g_driver.FailSleep) {
+        return -2;
+    }
+    return 0;
+}
+
+// Sends one request to the fake driver, with the rules of calls.c. device is
+// the block the request belongs to.
 static oserr_t
 __DriverSend(
     _In_ struct DmController* controller,
-    _In_ uint32_t             clock)
+    _In_ uuid_t               device)
 {
-    CHECK(g_dependencyLockHeld && clock < 32);
+    CHECK(g_dependencyLockHeld);
     if (controller->State == DmControllerEnded) {
         return OS_ENOTCONNECTED;
     }
-    CHECK(controller->Target.DriverHandle == FAKE_DRIVER_HANDLE && controller->Target.DeviceId == CLOCK_DEVICE);
+    CHECK(controller->Target.DriverHandle == FAKE_DRIVER_HANDLE && controller->Target.DeviceId == device);
     return OS_EOK;
 }
 
@@ -232,8 +294,9 @@ DmControllerClockGetEnabled(
     _In_  uint32_t             clock,
     _Out_ int*                 enabled)
 {
-    oserr_t status = __DriverSend(controller, clock);
+    oserr_t status = __DriverSend(controller, CLOCK_DEVICE);
 
+    CHECK(clock < 32);
     if (status != OS_EOK) {
         return status;
     }
@@ -251,8 +314,9 @@ DmControllerClockSetEnabled(
     _In_ uint32_t             clock,
     _In_ int                  enabled)
 {
-    oserr_t status = __DriverSend(controller, clock);
+    oserr_t status = __DriverSend(controller, CLOCK_DEVICE);
 
+    CHECK(clock < 32);
     if (status != OS_EOK) {
         return status;
     }
@@ -275,8 +339,9 @@ DmControllerClockGetRate(
     _In_  uint32_t             clock,
     _Out_ uint64_t*            rate)
 {
-    oserr_t status = __DriverSend(controller, clock);
+    oserr_t status = __DriverSend(controller, CLOCK_DEVICE);
 
+    CHECK(clock < 32);
     if (status != OS_EOK) {
         return status;
     }
@@ -300,19 +365,184 @@ DmControllerClockSetMinRate(
     return OS_ENOTSUPPORTED;
 }
 
-// Only the clock kind is accepted on the RP1 bus.
-struct DmController* DmGpioFindController(uint32_t gpioNode) { (void)gpioNode; return NULL; }
+// The RP1 bus allows no reset controller, so no reset request is ever sent.
+oserr_t
+DmControllerResetAssert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line)
+{
+    (void)controller;
+    (void)line;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+DmControllerResetDeassert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line)
+{
+    (void)controller;
+    (void)line;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+// The RP1 bus allows no power domain controller either.
+oserr_t
+DmControllerPowerDomainSetEnabled(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             domain,
+    _In_ int                  enabled)
+{
+    (void)controller;
+    (void)domain;
+    (void)enabled;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+// Reads the line of a pin name, "gpio" followed by its number.
+static uint32_t
+__PinLine(
+    _In_ const char* pin)
+{
+    unsigned int line;
+    char         rest;
+
+    CHECK(sscanf(pin, "gpio%u%c", &line, &rest) == 1 && line < GPIO_LINES);
+    return line;
+}
+
+oserr_t
+DmControllerPinsApply(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin,
+    _In_ const char*          function,
+    _In_ uint32_t             bias)
+{
+    uint32_t line = __PinLine(pin);
+    oserr_t  status = __DriverSend(controller, GPIO_DEVICE);
+
+    if (status != OS_EOK) {
+        return status;
+    }
+    __DriverLog(CallApply, line, bias);
+    CHECK(!g_driver.Applied[line] && !strcmp(function, "gpio"));
+    g_driver.Applied[line] = 1;
+    return OS_EOK;
+}
+
+oserr_t
+DmControllerPinsRestore(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin)
+{
+    uint32_t line = __PinLine(pin);
+    oserr_t  status = __DriverSend(controller, GPIO_DEVICE);
+
+    if (status != OS_EOK) {
+        return status;
+    }
+    __DriverLog(CallRestore, line, 0);
+    CHECK(g_driver.Applied[line]);
+    g_driver.Applied[line] = 0;
+    return OS_EOK;
+}
+
+// Counts a GPIO line request, and answers the failure a case asked for.
+static oserr_t
+__GpioRequest(
+    _In_ struct DmController* controller,
+    _In_ enum __CallKind      kind,
+    _In_ uint32_t             line,
+    _In_ uint32_t             value)
+{
+    oserr_t status = __DriverSend(controller, GPIO_DEVICE);
+
+    if (status != OS_EOK) {
+        return status;
+    }
+    CHECK(line < GPIO_LINES);
+    __DriverLog(kind, line, value);
+    if (++g_driver.GpioRequests == g_driver.FailGpio) {
+        return g_driver.FailStatus;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DmControllerGpioSetDirection(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line,
+    _In_ uint32_t             direction,
+    _In_ uint32_t             value)
+{
+    oserr_t status;
+
+    CHECK(direction == DM_GPIO_OUTPUT);
+    status = __GpioRequest(controller, CallDirection, line, value);
+    if (status != OS_EOK) {
+        return status;
+    }
+    g_driver.Output[line] = 1;
+    g_driver.Level[line] = value;
+    return OS_EOK;
+}
+
+oserr_t
+DmControllerGpioSetValue(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line,
+    _In_ uint32_t             value)
+{
+    oserr_t status = __GpioRequest(controller, CallValue, line, value);
+
+    if (status != OS_EOK) {
+        return status;
+    }
+    // The GPIO contract refuses a level for a line that is no output.
+    CHECK(g_driver.Output[line]);
+    g_driver.Level[line] = value;
+    return OS_EOK;
+}
+
+// deviced never reads the reset line, and no device here asks for an ACPI
+// interrupt route.
+oserr_t
+DmControllerGpioGetValue(struct DmController* controller, uint32_t line, uint32_t* value)
+{
+    (void)controller; (void)line; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioInterruptRoute(struct DmController* controller, uint32_t pin, uint32_t flags, uint32_t* kind,
+    uint32_t* resourceIndex)
+{
+    (void)controller; (void)pin; (void)flags; (void)kind; (void)resourceIndex; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioInterruptConnect(struct DmController* controller, uint32_t pin, uint32_t flags, uint32_t line)
+{
+    (void)controller; (void)pin; (void)flags; (void)line; CHECK(0); return OS_ENOTSUPPORTED;
+}
+oserr_t
+DmControllerGpioInterruptDisconnect(struct DmController* controller, uint32_t pin)
+{
+    (void)controller; (void)pin; CHECK(0); return OS_ENOTSUPPORTED;
+}
+
+// No RP1 block is the way to the platform firmware.
 struct DmController* DmFirmwareFindController(void) { return NULL; }
 
-// The registry knows the fake rp1 driver as the driver of the clock block,
-// and its manifest has no controller keys.
+// The registry knows the fake rp1 driver as the driver of the clock block
+// and of the GPIO block, and its manifest has no controller keys.
 oserr_t
 DmDeviceGetDriver(
     _In_  uuid_t   deviceId,
     _In_  uint64_t principal,
     _Out_ uuid_t*  driverHandle)
 {
-    if (deviceId != CLOCK_DEVICE || principal != FAKE_DRIVER) {
+    if ((deviceId != CLOCK_DEVICE && deviceId != GPIO_DEVICE) || principal != FAKE_DRIVER) {
         return OS_EPERMISSIONS;
     }
     *driverHandle = FAKE_DRIVER_HANDLE;
@@ -329,9 +559,11 @@ DmDriverControllerManifest(
     return OS_EOK;
 }
 
-// The children here are never published, so none waits for an owner and no
-// release queues a job. rp1_serial_test.c covers the waiting children.
-uuid_t usched_job_queue(usched_task_fn entry, void* argument) { (void)entry; (void)argument; CHECK(0); return UUID_INVALID; }
+// The waiting case releases the MAC through Rp1WaitingRelease, which queues
+// a job that binds it. The jobs are only counted, as rp1_serial_test.c runs
+// them.
+static unsigned int g_jobCount;
+uuid_t usched_job_queue(usched_task_fn entry, void* argument) { (void)entry; (void)argument; return ++g_jobCount; }
 oserr_t DmDeviceEnableDriverBinding(uuid_t deviceId) { (void)deviceId; CHECK(0); return OS_ENOTSUPPORTED; }
 
 /** @brief Inventory nodes used to exercise the bundled Ethernet descriptions. */
@@ -552,6 +784,23 @@ __FirmwareNodeRp1(
     DeviceFirmwareNodeDestroy(&node);
 }
 
+// Checks the requests of a prepared MAC while its bus shuts down. A request
+// that sets something up is refused. A clock rate is only read, so it is
+// still answered.
+static void
+__CheckShutdownRequests(
+    _In_ struct Rp1Child* mac)
+{
+    struct DeviceClockRequest rate = { .Index = 0 };
+    struct DeviceClockRequest minimum = { .Index = 0, .Rate = 1 };
+    uint32_t                  reserved = 0;
+
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_MIN_RATE, &minimum, sizeof(minimum)) == OS_EBUSY);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_DEVICE_RESET, &reserved, sizeof(reserved)) == OS_EBUSY);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &rate, sizeof(rate)) == OS_EOK);
+    CHECK(rate.Rate == CLOCK_SYS_RATE);
+}
+
 // Checks the clock rate answers of a GEM child. Before DevicePrepare every
 // request is refused as busy. After it, each clock reports the rate the rp1
 // driver gives it: pclk and hclk are clk_sys, then clk_eth_tsu and clk_eth.
@@ -590,65 +839,190 @@ __ClockRateRp1(
     CHECK(request.Rate == 0);
 }
 
-// The rp1 driver prepares the clock block and enables it as a clock
-// controller, as modules/platform/rp1 does.
-static void
-__EnableClocks(
-    _InOut_ struct Rp1Child* clock)
-{
-    struct DeviceControllerRequest controller = { .Kinds = DEVICE_CONTROLLER_CLOCK };
-    enum DeviceStage               stage = DevicePrepare;
+// A modelled RP1 bus with the three children the MAC cases use.
+struct __Rp1Model {
+    struct FdtPciHost Host;
+    PciNativeHeader_t Header;
+    struct PciDevice  Parent;
+    struct Rp1Bus     Bus;
+    struct Rp1Child   Mac;
+    struct Rp1Child   Clock;
+    struct Rp1Child   Gpio;
+};
 
-    clock->DeviceId = CLOCK_DEVICE;
-    CHECK(Rp1ChildResourceControl(clock, FAKE_DRIVER, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) ==
-        OS_EOK);
-    CHECK(Rp1ChildResourceControl(clock, FAKE_DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, &controller,
-        sizeof(controller)) == OS_EOK);
-    CHECK(clock->Consumer.Controller != NULL);
+static void
+__SetFirmware(
+    _Out_ struct Rp1Child*           child,
+    _In_  const struct FdtResources* node)
+{
+    child->Firmware.NodeOffset = node->NodeOffset;
+    child->Firmware.Name = node->Name;
+    child->Firmware.Compatible = (const char*)node->Compatible;
+    child->Firmware.CompatibleLength = node->CompatibleLength;
 }
 
-// The rp1 driver gives its controller back and stops the clock block.
+// Builds the bus and gives the children their dependency records, as
+// Rp1BusCreate does. No owner is registered yet.
 static void
-__DisableClocks(
-    _InOut_ struct Rp1Child* clock)
+__BuildRp1(
+    _Out_ struct __Rp1Model*      model,
+    _In_  struct __EthernetNodes* nodes)
 {
-    struct DeviceControllerRequest controller = { .Kinds = DEVICE_CONTROLLER_CLOCK };
-    enum DeviceStage               stage = DeviceStop;
-
-    CHECK(Rp1ChildResourceControl(clock, FAKE_DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE, &controller,
-        sizeof(controller)) == OS_EOK);
-    CHECK(Rp1ChildResourceControl(clock, FAKE_DRIVER, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) ==
-        OS_EOK);
-    CHECK(clock->Consumer.Controller == NULL);
+    memset(model, 0, sizeof(*model));
+    model->Host.Tree = nodes->Tree;
+    model->Parent.Header = &model->Header;
+    model->Bus = (struct Rp1Bus) {
+        .Host = &model->Host, .Parent = &model->Parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0
+    };
+    model->Bus.Children = &model->Mac;
+    model->Mac.Next = &model->Clock;
+    model->Clock.Next = &model->Gpio;
+    model->Mac.Bus = model->Clock.Bus = model->Gpio.Bus = &model->Bus;
+    model->Mac.DeviceId = 42;
+    model->Clock.DeviceId = CLOCK_DEVICE;
+    model->Gpio.DeviceId = GPIO_DEVICE;
+    __SetFirmware(&model->Mac, nodes->Mac);
+    __SetFirmware(&model->Clock, nodes->Clock);
+    __SetFirmware(&model->Gpio, nodes->Gpio);
+    __DriverReset();
+    for (struct Rp1Child* child = model->Bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
+    }
+    g_clientChild = &model->Mac;
 }
 
-// The MAC holds no clock: clk_eth and clk_eth_tsu are stopped again, and the
-// clock owner has no user.
-static void
-__CheckClocksReleased(
-    _In_ const struct Rp1Child* mac,
-    _In_ const struct Rp1Child* clock)
+static oserr_t
+__Stage(
+    _In_ struct Rp1Child*  child,
+    _In_ uuid_t            principal,
+    _In_ enum DeviceStage  stage)
 {
+    return Rp1ChildResourceControl(child, principal, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage));
+}
+
+static oserr_t
+__Controller(
+    _In_ struct Rp1Child*    child,
+    _In_ enum OSIOCtlRequest request,
+    _In_ uint32_t            kinds)
+{
+    struct DeviceControllerRequest body = { .Kinds = kinds };
+
+    return Rp1ChildResourceControl(child, FAKE_DRIVER, request, &body, sizeof(body));
+}
+
+// The rp1 driver prepares a block and enables it as a controller of kinds,
+// as modules/platform/rp1 does.
+static void
+__Enable(
+    _InOut_ struct Rp1Child* block,
+    _In_    uint32_t         kinds)
+{
+    CHECK(__Stage(block, FAKE_DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(__Controller(block, OSIOCTLREQUEST_CONTROLLER_ENABLE, kinds) == OS_EOK);
+    CHECK(block->Consumer.Controller != NULL);
+}
+
+// The rp1 driver gives the controllers of both blocks back and stops them,
+// and the children are destroyed. Nothing may be left afterwards.
+static void
+__EndRp1(
+    _InOut_ struct __Rp1Model* model)
+{
+    if (model->Clock.Consumer.Controller != NULL) {
+        CHECK(__Controller(&model->Clock, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    }
+    if (model->Gpio.Consumer.Controller != NULL) {
+        CHECK(__Controller(&model->Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+            model->Gpio.Consumer.Controller->Kinds) == OS_EOK);
+    }
+    CHECK(__Stage(&model->Clock, FAKE_DRIVER, DeviceStop) == OS_EOK);
+    CHECK(__Stage(&model->Gpio, FAKE_DRIVER, DeviceStop) == OS_EOK);
+    for (struct Rp1Child* child = model->Bus.Children; child != NULL; child = child->Next) {
+        CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
+    }
+    CHECK(g_owners == NULL && g_controllers == NULL && !g_dependencyLockHeld);
+}
+
+// The users of the GPIO lines of the GPIO block's controller.
+static uint32_t
+__GpioUsers(
+    _In_ const struct Rp1Child* gpio)
+{
+    return gpio->Consumer.Controller != NULL ? gpio->Consumer.Controller->GpioUsers : 0;
+}
+
+// The MAC holds nothing: clk_eth and clk_eth_tsu are stopped again, the
+// clock owner has no user, and the MAC is no user of its reset line.
+static void
+__CheckReleased(
+    _In_ const struct __Rp1Model* model)
+{
+    const struct Rp1Child* mac = &model->Mac;
+
     CHECK(mac->Consumer.Preparation == NULL && !DmConsumerIsPrepared(&mac->Consumer));
     CHECK(!g_driver.Running[CLOCK_ETH] && !g_driver.Running[CLOCK_ETH_TSU] && g_driver.Running[CLOCK_SYS]);
-    CHECK(DmDependencyUsers(clock->Firmware.NodeOffset) == 0);
+    CHECK(DmDependencyUsers(model->Clock.Firmware.NodeOffset, FdtPlatformClock) == 0);
+    CHECK(mac->Consumer.PhyReset.State == DmPhyResetIdle && __GpioUsers(&model->Gpio) == 0);
+}
+
+// Checks one complete pulse in the log from index on: line 32 becomes an
+// output at the asserted level 0, the reset is held 5 ms, the line is
+// released to 1, and no wait follows, as the tree gives none.
+static void
+__CheckPulse(
+    _In_ unsigned int index)
+{
+    CHECK(g_driver.CallCount == index + 4U);
+    CHECK(__Logged(index, CallDirection, RESET_LINE, 0));
+    CHECK(__Logged(index + 1U, CallSleep, 0, RESET_ASSERT));
+    CHECK(__Logged(index + 2U, CallValue, RESET_LINE, 1));
+    CHECK(__Logged(index + 3U, CallSleep, 0, 0));
+    CHECK(g_driver.Output[RESET_LINE] && g_driver.Level[RESET_LINE] == 1);
+}
+
+// A failed pulse makes the MAC count as not prepared: no DMA, no
+// interrupts, no start, no clock rate and no second pulse. The MAC stays a
+// user of the line, so the GPIO controller cannot be disabled, until its
+// driver stops it.
+static void
+__CheckFailedPulse(
+    _In_ struct __Rp1Model* model)
+{
+    struct DeviceClockRequest  request = { .Index = 0 };
+    struct DeviceClockRequest  minimum = { .Index = 0, .Rate = 1 };
+    struct DeviceSupplyRequest supply = { 0 };
+    uint32_t                   reserved = 0;
+    struct Rp1Child*           mac = &model->Mac;
+
+    // Every request that needs a prepared device is refused, the ones the
+    // MAC has nothing of included.
+    CHECK(mac->Consumer.PhyReset.State == DmPhyResetFailed && __GpioUsers(&model->Gpio) == 1);
+    CHECK(Rp1ChildRequirePrepared(mac, 1) == OS_EBUSY);
+    CHECK(__Stage(mac, 1, DeviceStart) == OS_EBUSY);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_RATE, &request, sizeof(request)) == OS_EBUSY);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_CLOCK_MIN_RATE, &minimum, sizeof(minimum)) == OS_EBUSY);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_SUPPLY_CONTROL, &supply, sizeof(supply)) == OS_EBUSY);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_DEVICE_RESET, &reserved, sizeof(reserved)) == OS_EBUSY);
+    CHECK(DeviceEthernetResetPhy(42) == OS_EBUSY);
+    CHECK(__Controller(&model->Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) == OS_EBUSY);
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EOK);
+    __CheckReleased(model);
 }
 
 static void
 __PrepareRp1(
     _In_ struct __EthernetNodes* nodes)
 {
-    struct FdtPciHost host = { .Tree = nodes->Tree };
-    PciNativeHeader_t header = { .Revision = 0 };
-    struct PciDevice parent = { .Header = &header };
-    struct Rp1Bus bus = { .Host = &host, .Parent = &parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0 };
-    struct Rp1Child mac = { .Bus = &bus };
-    struct Rp1Child clock = { .Bus = &bus };
-    struct Rp1Child gpio = { .Bus = &bus };
-    enum DeviceStage stage;
+    struct FdtResources*               macNode = (void*)nodes->Mac;
+    struct FdtResources                savedMac = *macNode;
+    struct FdtProperty                 macProperties[32];
+    const char                         names[] = "hclk\0pclk\0tsu_clk\0tx_clk";
+    struct __Rp1Model                  model;
+    struct Rp1Child*                   mac = &model.Mac;
     struct DeviceEthernetConfiguration config;
-    struct Rp1Runtime runtime = { .Bus = &bus };
-    uint32_t reserved = 0;
+    struct Rp1Runtime                  runtime;
+    uint32_t                           reserved = 0;
     // The driver requests of a MAC prepare that fail, in the order they are
     // sent: clk_sys is asked about once, as its two entries share it, then
     // clk_eth_tsu and clk_eth are asked about and started.
@@ -659,48 +1033,23 @@ __PrepareRp1(
         { CLOCK_SYS, 0 }, { CLOCK_ETH_TSU, 0 }, { CLOCK_ETH_TSU, 1 }, { CLOCK_ETH, 0 }, { CLOCK_ETH, 1 }
     };
 
-    bus.Children = &mac;
-    mac.Next = &clock;
-    clock.Next = &gpio;
-    mac.Firmware.NodeOffset = nodes->Mac->NodeOffset;
-    mac.Firmware.Compatible = (const char*)nodes->Mac->Compatible;
-    mac.Firmware.CompatibleLength = nodes->Mac->CompatibleLength;
-    clock.Firmware.NodeOffset = nodes->Clock->NodeOffset;
-    clock.Firmware.Compatible = (const char*)nodes->Clock->Compatible;
-    clock.Firmware.CompatibleLength = nodes->Clock->CompatibleLength;
-    gpio.Firmware.NodeOffset = nodes->Gpio->NodeOffset;
-    gpio.Firmware.Compatible = (const char*)nodes->Gpio->Compatible;
-    gpio.Firmware.CompatibleLength = nodes->Gpio->CompatibleLength;
-    clock.Firmware.RegisterCount = 1;
-    clock.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 1, .Length = sizeof(g_registers[0]) };
-    gpio.Firmware.RegisterCount = 3;
-    gpio.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 2, .Length = sizeof(g_registers[1]) };
-    gpio.Firmware.Registers[2] = (struct FdtRp1Range) { .Base = 3, .Length = sizeof(g_registers[2]) };
-    memcpy(g_original, g_registers, sizeof(g_original));
-    __DriverReset();
+    __BuildRp1(&model, nodes);
+    memset(&runtime, 0, sizeof(runtime));
+    runtime.Bus = &model.Bus;
+    __Enable(&model.Clock, DEVICE_CONTROLLER_CLOCK);
+    __Enable(&model.Gpio, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS);
 
-    // The children get their dependency records and the GPIO block its pin
-    // state owner, as Rp1BusCreate does. The rp1 driver then enables the
-    // clock block.
-    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
-        CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
-    }
-    CHECK(Rp1PinsRegister(&bus) == OS_EOK && bus.Pins != NULL);
-    __EnableClocks(&clock);
-
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_ETHERNET_CONFIG, &config, sizeof(config)) == OS_EOK);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_ETHERNET_CONFIG, &config, sizeof(config)) == OS_EOK);
     CHECK(config.Mode == DeviceEthernetRgmiiId);
-    g_clientChild = &mac;
     CHECK(DeviceEthernetGetConfiguration(42, &config) == OS_EOK);
-    CHECK(config.Mode == DeviceEthernetRgmiiId && config.Reset.Pin == 32);
+    CHECK(config.Mode == DeviceEthernetRgmiiId && config.Reset.Pin == RESET_LINE);
     g_badVersion = 1;
     CHECK(DeviceEthernetGetConfiguration(42, &config) == OS_EPROTOCOL);
     CHECK(config.Version == 1);
     g_badVersion = 0;
-    __FirmwareNodeRp1(&mac);
-    __ClockRateRp1(&mac, 0);
-    stage = DevicePrepare;
-    CHECK(Rp1ChildResourceControl(&mac, 0, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EPERMISSIONS);
+    __FirmwareNodeRp1(mac);
+    __ClockRateRp1(mac, 0);
+    CHECK(__Stage(mac, 0, DevicePrepare) == OS_EPERMISSIONS);
 
     // A driver request that fails at any clock fails the prepare and gives
     // back every clock started before it.
@@ -710,9 +1059,8 @@ __PrepareRp1(
         } else {
             g_driver.GetEnabledStatus[failures[i].Clock] = OS_EUNKNOWN;
         }
-        CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EUNKNOWN);
-        CHECK(mac.Ethernet == NULL && g_ios == 0);
-        __CheckClocksReleased(&mac, &clock);
+        CHECK(__Stage(mac, 1, DevicePrepare) == OS_EUNKNOWN);
+        __CheckReleased(&model);
         g_driver.StartStatus[failures[i].Clock] = OS_EOK;
         g_driver.GetEnabledStatus[failures[i].Clock] = OS_EOK;
     }
@@ -723,193 +1071,246 @@ __PrepareRp1(
     memset(g_driver.Stops, 0, sizeof(g_driver.Stops));
 
     // clk_sys runs already and is never started. clk_eth_tsu and clk_eth are
-    // started once each. Nothing is mapped for the clocks.
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(DmConsumerIsPreparedBy(&mac.Consumer, 1) && g_ios == 0);
+    // started once each. Nothing is sent for the reset line yet.
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    CHECK(DmConsumerIsPreparedBy(&mac->Consumer, 1) && g_driver.CallCount == 0);
     CHECK(g_driver.GetEnabled[CLOCK_SYS] == 1 && g_driver.Starts[CLOCK_SYS] == 0);
     CHECK(g_driver.Starts[CLOCK_ETH_TSU] == 1 && g_driver.Running[CLOCK_ETH_TSU]);
     CHECK(g_driver.Starts[CLOCK_ETH] == 1 && g_driver.Running[CLOCK_ETH]);
-    CHECK(Rp1ChildResourceControl(&mac, 2, OSIOCTLREQUEST_ETHERNET_PHY_RESET, &reserved, 4) == OS_EPERMISSIONS);
-    // The first pulse maps the control and pad registers of the reset line.
-    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
-    CHECK(g_delayUs == 5000 && (g_registers[1][0x4024 / 4] & 0xf000) == 0xf000 && g_ios == 2);
-    __ClockRateRp1(&mac, 1);
-    CHECK(Rp1ChildRequirePrepared(&mac, 2) == OS_EPERMISSIONS);
-    CHECK(Rp1ChildRequirePrepared(&mac, 1) == OS_EOK);
-    stage = DeviceStop;
-    mac.Resources.DmaReferences = 1;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(DmConsumerIsPrepared(&mac.Consumer) && mac.Ethernet != NULL);
-    mac.Resources.DmaReferences = 0;
-    bus.Runtime = &runtime;
-    runtime.Sources[6].Owner = &mac;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(DmConsumerIsPrepared(&mac.Consumer) && mac.Ethernet != NULL);
-    runtime.Sources[6].Owner = NULL;
-    bus.State = Rp1BusRemoving;
-    CHECK(Rp1ChildRequirePrepared(&mac, 1) == OS_EBUSY);
-    stage = DevicePrepare;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    // Children other than GEM also refuse prepare and start during removal,
-    // and still accept stop.
-    CHECK(Rp1ChildResourceControl(&gpio, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    CHECK(!DmConsumerIsPrepared(&gpio.Consumer));
-    stage = DeviceStart;
-    CHECK(Rp1ChildResourceControl(&gpio, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-    stage = DeviceStop;
-    CHECK(Rp1ChildResourceControl(&gpio, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    bus.State = Rp1BusRunning;
-    stage = DevicePrepare;
-    CHECK(Rp1ChildResourceControl(&gpio, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(DmConsumerIsPrepared(&gpio.Consumer));
-    stage = DeviceStop;
-    CHECK(Rp1ChildResourceControl(&gpio, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(!DmConsumerIsPrepared(&gpio.Consumer));
-    bus.Runtime = NULL;
-    // Stop restores the reset line through the pin owner's mappings of the
-    // GPIO block, which stay until the owner is removed with the bus, and
-    // stops the two clocks that were started.
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(g_ios == 2 && !mac.Ethernet);
-    __CheckClocksReleased(&mac, &clock);
-    CHECK(g_driver.Stops[CLOCK_ETH_TSU] == 1 && g_driver.Stops[CLOCK_ETH] == 1 && g_driver.Stops[CLOCK_SYS] == 0);
-    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
+    CHECK(Rp1ChildResourceControl(mac, 2, OSIOCTLREQUEST_ETHERNET_PHY_RESET, &reserved, 4) == OS_EPERMISSIONS);
+    // Only the MAC has a PHY. For any other child the request is refused
+    // before the caller is looked at.
+    CHECK(Rp1ChildResourceControl(&model.Gpio, 2, OSIOCTLREQUEST_ETHERNET_PHY_RESET, &reserved, 4) ==
+          OS_ENOTSUPPORTED);
+    CHECK(Rp1ChildResourceControl(mac, 1, OSIOCTLREQUEST_ETHERNET_PHY_RESET, &reserved, 2) == OS_EINVALPARAMS);
 
-    for (unsigned int failure = 1; failure <= 3; failure++) {
-        stage = DevicePrepare;
-        CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-        g_writes = 0;
-        g_failWrite = failure;
-        CHECK(DeviceEthernetResetPhy(42) == OS_EUNKNOWN);
-        // A failed pulse blocks DMA and interrupts until the next prepare.
-        CHECK(Rp1EthernetResetFailed(&mac) && mac.Ethernet != NULL);
-        CHECK(Rp1ChildRequirePrepared(&mac, 1) == OS_EBUSY);
-        stage = DeviceStart;
-        CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EBUSY);
-        stage = DeviceStop;
-        CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-        CHECK(g_ios == 2 && !mac.Ethernet);
-        __CheckClocksReleased(&mac, &clock);
-        CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
-        g_failWrite = 0;
+    // The pulse goes to the GPIO block's driver as two GPIO requests, and
+    // the MAC becomes a user of the line. A second pulse sends the same
+    // requests, and the MAC stays one user.
+    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
+    __CheckPulse(0);
+    CHECK(mac->Consumer.PhyReset.State == DmPhyResetPulsed && mac->Consumer.PhyReset.Controller == nodes->Gpio->NodeOffset);
+    CHECK(__GpioUsers(&model.Gpio) == 1 && Rp1ChildControllerInUse(&model.Gpio));
+    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
+    __CheckPulse(4);
+    CHECK(__GpioUsers(&model.Gpio) == 1);
+    __ClockRateRp1(mac, 1);
+    CHECK(Rp1ChildRequirePrepared(mac, 2) == OS_EPERMISSIONS);
+    CHECK(Rp1ChildRequirePrepared(mac, 1) == OS_EOK);
+
+    // While the MAC is a user of its reset line, the driver cannot disable
+    // the GPIO kind.
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) == OS_EBUSY);
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+        DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EBUSY);
+    CHECK(model.Gpio.Consumer.Controller->Kinds == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS));
+
+    // A stop is refused while DMA or an interrupt source is in use, and the
+    // MAC stays a user of the line.
+    mac->Resources.DmaReferences = 1;
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EBUSY);
+    CHECK(DmConsumerIsPrepared(&mac->Consumer) && __GpioUsers(&model.Gpio) == 1);
+    mac->Resources.DmaReferences = 0;
+    model.Bus.Runtime = &runtime;
+    runtime.Sources[6].Owner = mac;
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EBUSY);
+    CHECK(DmConsumerIsPrepared(&mac->Consumer) && __GpioUsers(&model.Gpio) == 1);
+    runtime.Sources[6].Owner = NULL;
+    model.Bus.State = Rp1BusRemoving;
+    CHECK(Rp1ChildRequirePrepared(mac, 1) == OS_EBUSY);
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EBUSY);
+    CHECK(DeviceEthernetResetPhy(42) == OS_EBUSY);
+    __CheckShutdownRequests(mac);
+    model.Bus.State = Rp1BusRunning;
+    model.Bus.Runtime = NULL;
+
+    // Stop gives back the clocks and ends the MAC's use of the line. The
+    // line stays an output at the released level, and nothing is sent.
+    g_driver.CallCount = 0;
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EOK);
+    __CheckReleased(&model);
+    CHECK(g_driver.Stops[CLOCK_ETH_TSU] == 1 && g_driver.Stops[CLOCK_ETH] == 1 && g_driver.Stops[CLOCK_SYS] == 0);
+    CHECK(g_driver.CallCount == 0 && g_driver.Output[RESET_LINE] && g_driver.Level[RESET_LINE] == 1);
+    CHECK(!Rp1ChildControllerInUse(&model.Gpio));
+
+    // A failed request at either step of the pulse. When the first one
+    // fails, nothing more is sent.
+    for (unsigned int failure = 1; failure <= 2; failure++) {
+        CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+        __DriverClearLog();
+        g_driver.FailGpio = failure;
+        g_driver.FailStatus = OS_ETIMEOUT;
+        CHECK(DeviceEthernetResetPhy(42) == OS_ETIMEOUT);
+        CHECK(g_driver.GpioRequests == failure && g_driver.Sleeps == failure - 1U);
+        __CheckFailedPulse(&model);
     }
+
+    // A failed wait fails the pulse the same way.
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    __DriverClearLog();
+    g_driver.FailSleep = 1;
+    CHECK(DeviceEthernetResetPhy(42) == OS_EUNKNOWN);
+    CHECK(g_driver.GpioRequests == 1 && g_driver.Sleeps == 1);
+    __CheckFailedPulse(&model);
+
+    // OS_ENOTSUPPORTED from the driver is a failed request, so the pulse
+    // reports OS_EDEVFAULT.
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    __DriverClearLog();
+    g_driver.FailGpio = 2;
+    g_driver.FailStatus = OS_ENOTSUPPORTED;
+    CHECK(DeviceEthernetResetPhy(42) == OS_EDEVFAULT);
+    __CheckFailedPulse(&model);
+
+    // A prepare after a failed pulse undoes the old one first, the use of
+    // the reset line included, and the MAC can be used again.
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    __DriverClearLog();
+    g_driver.FailGpio = 2;
+    g_driver.FailStatus = OS_EUNKNOWN;
+    CHECK(DeviceEthernetResetPhy(42) == OS_EUNKNOWN && mac->Consumer.PhyReset.State == DmPhyResetFailed);
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    CHECK(mac->Consumer.PhyReset.State == DmPhyResetIdle && __GpioUsers(&model.Gpio) == 0);
+    CHECK(Rp1ChildRequirePrepared(mac, 1) == OS_EOK);
+    __DriverClearLog();
+    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
+    __CheckPulse(0);
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EOK);
+    __CheckReleased(&model);
+
+    // Without a working GPIO controller the pulse fails before anything is
+    // sent, and the MAC stays usable.
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    __DriverClearLog();
+    CHECK(DeviceEthernetResetPhy(42) == OS_ENOENT);
+    CHECK(g_driver.CallCount == 0 && mac->Consumer.PhyReset.State == DmPhyResetIdle);
+    CHECK(Rp1ChildRequirePrepared(mac, 1) == OS_EOK);
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EOK);
+    __CheckReleased(&model);
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
 
     // The driver refuses clk_eth. OS_ENOTSUPPORTED from a driver is a failed
     // request, so the prepare reports OS_EDEVFAULT, and clk_eth_tsu is given
     // back.
     g_driver.GetEnabledStatus[CLOCK_ETH] = OS_ENOTSUPPORTED;
-    stage = DevicePrepare;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EDEVFAULT);
-    CHECK(g_ios == 2 && !mac.Ethernet);
-    __CheckClocksReleased(&mac, &clock);
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EDEVFAULT);
+    __CheckReleased(&model);
     g_driver.GetEnabledStatus[CLOCK_ETH] = OS_EOK;
 
-    // A prepare after a failed pulse undoes the old one first, the reset
-    // line included, and the MAC can be used again.
-    stage = DevicePrepare;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    g_writes = 0;
-    g_failWrite = 2;
-    CHECK(DeviceEthernetResetPhy(42) == OS_EUNKNOWN && Rp1EthernetResetFailed(&mac));
-    g_failWrite = 0;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(!Rp1EthernetResetFailed(&mac) && Rp1ChildRequirePrepared(&mac, 1) == OS_EOK);
-    CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
-    stage = DeviceStop;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    __CheckClocksReleased(&mac, &clock);
-    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
+    // Clock names in another order: the MAC driver relies on the order, so
+    // the prepare is refused before any clock is asked about.
+    memset(g_driver.GetEnabled, 0, sizeof(g_driver.GetEnabled));
+    memcpy(macProperties, macNode->View.Properties, macNode->View.PropertyCount * sizeof(*macProperties));
+    __SetProperty(macNode, macProperties, "clock-names", names, sizeof(names));
+    macNode->ClockNames = (const uint8_t*)names;
+    macNode->ClockNamesLength = sizeof(names);
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_ENOTSUPPORTED);
+    CHECK(g_driver.GetEnabled[CLOCK_SYS] == 0);
+    __CheckReleased(&model);
+    *macNode = savedMac;
 
-    // The bus ends: the rp1 driver gives its controller back, and the pin
-    // state owner goes with the last mapping.
-    __DisableClocks(&clock);
-    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
-        CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
-    }
-    CHECK(Rp1PinsRemove(&bus) == OS_EOK);
-    CHECK(g_ios == 0 && g_owners == NULL && g_controllers == NULL);
+    // The MAC leaves the registry without its driver stopping it. Its
+    // clocks and its use of the reset line are given back.
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    CHECK(DeviceEthernetResetPhy(42) == OS_EOK && __GpioUsers(&model.Gpio) == 1);
+    CHECK(Rp1ChildResourcesDestroy(mac) == OS_EOK);
+    __CheckReleased(&model);
+    __EndRp1(&model);
+}
+
+// Asks the waiting check of the RP1 bus about the MAC.
+static int
+__MacWaits(
+    _In_ struct Rp1Child* mac)
+{
+    int waits;
+
+    DmDependencyLock();
+    waits = Rp1WaitingCheck(mac, DmWaitingLogNone);
+    DmDependencyUnlock();
+    return waits;
+}
+
+// The Compute Module 5 MAC waits for its pin state (eth0_irq_pins on the
+// GPIO block), its clocks and the GPIO controller of its PHY reset line, and
+// is released only when all three are there. The GPIO block enables its
+// GPIO kind and its pin kind with separate requests here, so each of the
+// three comes on its own.
+static void
+__WaitingRp1Cm5(
+    _In_ struct __EthernetNodes* nodes)
+{
+    struct __Rp1Model model;
+    struct Rp1Child*  mac = &model.Mac;
+
+    __BuildRp1(&model, nodes);
+    mac->Binding = Rp1ChildBindingWaiting;
+    g_jobCount = 0;
+    CHECK(__MacWaits(mac));
+
+    // The controller of the reset line comes first, then the clocks. The
+    // pin state still has no owner.
+    __Enable(&model.Gpio, DEVICE_CONTROLLER_GPIO);
+    CHECK(__MacWaits(mac) && mac->Binding == Rp1ChildBindingWaiting);
+    __Enable(&model.Clock, DEVICE_CONTROLLER_CLOCK);
+    CHECK(__MacWaits(mac) && mac->Binding == Rp1ChildBindingWaiting && g_jobCount == 0);
+
+    // The pin owner comes last and the enable releases the MAC.
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    CHECK(!__MacWaits(mac) && mac->Binding == Rp1ChildBindingAllowed && g_jobCount == 1);
+
+    // Without the controller of its reset line the MAC waits again, even
+    // with every owner of its plan there.
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
+    CHECK(__MacWaits(mac));
+    mac->Binding = Rp1ChildBindingWaiting;
+    CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(mac->Binding == Rp1ChildBindingWaiting && g_jobCount == 1);
+    CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
+    CHECK(!__MacWaits(mac) && mac->Binding == Rp1ChildBindingAllowed && g_jobCount == 2);
+
+    // Without the clocks it waits as well.
+    CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__MacWaits(mac));
+    CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(!__MacWaits(mac));
+    __EndRp1(&model);
 }
 
 // The Compute Module 5 MAC: four clocks and eth0_irq_pins, which makes
-// GPIO 37 (pin 3 of bank 2) a GPIO input with a pull-up. Prepare applies the
-// pin state through the RP1 pin owner and has the rp1 driver start the
-// clocks, and stop writes every register back and stops them again.
+// GPIO 37 a GPIO input with a pull-up. Prepare sends the pin state to the
+// rp1 driver and has it start the clocks. The PHY reset goes to the same
+// driver, and stop gives the pin back.
 static void
 __PrepareRp1Cm5(
     _In_ struct __EthernetNodes* nodes)
 {
-    struct FdtPciHost host = { .Tree = nodes->Tree };
-    PciNativeHeader_t header = { .Revision = 0 };
-    struct PciDevice parent = { .Header = &header };
-    struct Rp1Bus bus = { .Host = &host, .Parent = &parent, .State = Rp1BusRunning, .ChipId = RP1_CHIP_ID_C0 };
-    struct Rp1Child mac = { .Bus = &bus };
-    struct Rp1Child clock = { .Bus = &bus };
-    struct Rp1Child gpio = { .Bus = &bus };
-    enum DeviceStage stage;
-    uint32_t control = RP1_GPIO_CTRL(2U, 3U) / 4;
-    uint32_t pad = RP1_PADS_GPIO(2U, 3U) / 4;
+    struct __Rp1Model model;
+    struct Rp1Child*  mac = &model.Mac;
 
-    bus.Children = &mac;
-    mac.Next = &clock;
-    clock.Next = &gpio;
-    mac.Firmware.NodeOffset = nodes->Mac->NodeOffset;
-    mac.Firmware.Compatible = (const char*)nodes->Mac->Compatible;
-    mac.Firmware.CompatibleLength = nodes->Mac->CompatibleLength;
-    clock.Firmware.NodeOffset = nodes->Clock->NodeOffset;
-    clock.Firmware.Compatible = (const char*)nodes->Clock->Compatible;
-    clock.Firmware.CompatibleLength = nodes->Clock->CompatibleLength;
-    gpio.Firmware.NodeOffset = nodes->Gpio->NodeOffset;
-    gpio.Firmware.Compatible = (const char*)nodes->Gpio->Compatible;
-    gpio.Firmware.CompatibleLength = nodes->Gpio->CompatibleLength;
-    clock.Firmware.RegisterCount = 1;
-    clock.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 1, .Length = sizeof(g_registers[0]) };
-    gpio.Firmware.RegisterCount = 3;
-    gpio.Firmware.Registers[0] = (struct FdtRp1Range) { .Base = 2, .Length = sizeof(g_registers[1]) };
-    gpio.Firmware.Registers[2] = (struct FdtRp1Range) { .Base = 3, .Length = sizeof(g_registers[2]) };
-    memset(g_registers, 0, sizeof(g_registers));
+    __BuildRp1(&model, nodes);
+    CHECK(mac->Consumer.PlanCount == 5);
+    __Enable(&model.Clock, DEVICE_CONTROLLER_CLOCK);
+    __Enable(&model.Gpio, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS);
 
-    // GPIO 37 as RP1 leaves it after reset: no function (31), output driver
-    // off, pull-down.
-    g_registers[1][control] = 0x1fU;
-    g_registers[2][pad] = RP1_PADS_OUTPUT_DISABLE | RP1_PADS_PULL_DOWN;
-    memcpy(g_original, g_registers, sizeof(g_original));
-    g_writes = 0;
-    g_failWrite = 0;
-    __DriverReset();
-
-    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
-        CHECK(Rp1ChildDependenciesCollect(child) == OS_EOK);
-    }
-    CHECK(mac.Consumer.PlanCount == 5);
-    CHECK(Rp1PinsRegister(&bus) == OS_EOK && bus.Pins != NULL);
-    __EnableClocks(&clock);
-
-    stage = DevicePrepare;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(DmConsumerIsPreparedBy(&mac.Consumer, 1));
+    CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
+    CHECK(DmConsumerIsPreparedBy(&mac->Consumer, 1));
     CHECK(g_driver.Running[CLOCK_ETH] && g_driver.Running[CLOCK_ETH_TSU]);
-    CHECK((g_registers[1][control] & RP1_GPIO_CTRL_FUNCSEL_MASK) == RP1_GPIO_CTRL_FUNCSEL_GPIO);
-    CHECK(g_registers[2][pad] == (RP1_PADS_INPUT_ENABLE | RP1_PADS_PULL_UP));
+    CHECK(g_driver.CallCount == 1 && __Logged(0, CallApply, 37U, FdtPinBiasPullUp) && g_driver.Applied[37]);
 
-    // The pin state mapped the GPIO block. The PHY reset on GPIO 32 uses the
-    // same mappings, as the kernel refuses a second registration of a range
-    // (which failed on a Compute Module 5 with OS_EBUSY).
-    g_clientChild = &mac;
+    // The pin state and the reset line share the GPIO block, and its pin
+    // owner and its GPIO lines count their users apart.
     CHECK(DeviceEthernetResetPhy(42) == OS_EOK);
-    CHECK((g_registers[1][RP1_GPIO32_CTRL / 4] & 0xf000) == 0xf000 && g_ios == 2);
+    __CheckPulse(1);
+    CHECK(__GpioUsers(&model.Gpio) == 1 && DmDependencyUsers(nodes->Gpio->NodeOffset, FdtPlatformPins) == 1);
 
-    stage = DeviceStop;
-    CHECK(Rp1ChildResourceControl(&mac, 1, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
-    CHECK(!DmConsumerIsPrepared(&mac.Consumer) && mac.Ethernet == NULL);
-    __CheckClocksReleased(&mac, &clock);
-    CHECK(!memcmp(g_original, g_registers, sizeof(g_original)));
-
-    __DisableClocks(&clock);
-    for (struct Rp1Child* child = bus.Children; child != NULL; child = child->Next) {
-        CHECK(Rp1ChildResourcesDestroy(child) == OS_EOK);
-    }
-    CHECK(Rp1PinsRemove(&bus) == OS_EOK);
-    CHECK(g_ios == 0 && g_owners == NULL && g_controllers == NULL);
+    CHECK(__Stage(mac, 1, DeviceStop) == OS_EOK);
+    CHECK(g_driver.CallCount == 6 && __Logged(5, CallRestore, 37U, 0) && !g_driver.Applied[37]);
+    __CheckReleased(&model);
+    CHECK(DmDependencyUsers(nodes->Gpio->NodeOffset, FdtPlatformPins) == 0);
+    __EndRp1(&model);
 }
 
 int
@@ -936,6 +1337,7 @@ main(
     if (atoi(argv[2]) == TEST_MODE_PI5) {
         __PrepareRp1(&nodes);
     } else if (atoi(argv[2]) == TEST_MODE_CM5) {
+        __WaitingRp1Cm5(&nodes);
         __PrepareRp1Cm5(&nodes);
     }
     FdtTreeRelease(nodes.Tree);

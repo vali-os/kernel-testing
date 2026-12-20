@@ -31,6 +31,9 @@
 #define DEPENDENCIES_SOURCE "../../services/deviced/firmware/bindings/dependencies.c"
 #endif
 #include DEPENDENCIES_SOURCE
+// The board rules of a build without board knowledge: every node keeps its
+// clocks, and no range grows.
+#include "../../services/deviced/firmware/boards/none.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
 #include "../../services/deviced/firmware/tree/node.c"
