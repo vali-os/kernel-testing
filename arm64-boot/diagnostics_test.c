@@ -2285,12 +2285,839 @@ __TestInputAnswers(void)
     CHECK(__SameText(text, L"IC11: not in the table"));
 }
 
+// The PMIC pages (stage 0 of docs/x2-pmic-design.md). The test builds a
+// model of a version 8 arbiter with made-up values: the core registers, bus
+// 0's APID table and owner table, EE 0's observer channels and a PMIC at SID
+// 0 behind them, plus any other register by address. The model checks the
+// rules as the code uses it: a write channel is only read for an APID whose
+// owner register says EE 0, a command is only written to the CMD register of
+// one of EE 0's observer channels and only as a one-byte read, commands run
+// at TPL_HIGH_LEVEL, and STATUS is read at most 1000 times per command.
+#define TEST_PMIC_EVENTS      2304U
+#define TEST_PMIC_GICD        0x17000000ULL
+#define TEST_PMIC_EE_OBSERVER 0x40000U
+#define TEST_PMIC_READ        0x08000000U
+
+// One call that the code under test made on the model.
+enum __PmicEventType {
+    __PmicEventRead,
+    __PmicEventTable,
+    __PmicEventQuiet,
+    __PmicEventWrite,
+    __PmicEventStall,
+    __PmicEventRaise,
+    __PmicEventRestore
+};
+
+static struct {
+    enum __PmicEventType Type;
+    UINT64               Address;
+    UINT32               Value;
+} g_pmicEvents[TEST_PMIC_EVENTS];
+static UINT32 g_pmicEventCount;
+
+// The model. Status is the STATUS value once a command is done, which
+// happens at poll DoneAt (counted from 1). A DoneAt of 0 never finishes.
+// RDATA0 may only be read after a STATUS of exactly DataStatus, the value
+// the test expects to complete the read.
+static struct {
+    UINT32  Version;
+    UINT32  Counts[DIAGNOSTICS_PMIC_BUSES];
+    UINT32  Map[DIAGNOSTICS_PMIC_APID_LIMIT];
+    UINT32  Owners[DIAGNOSTICS_PMIC_APID_LIMIT];
+    UINT8   Pmic[0x10000];
+    UINT32  Status;
+    UINT32  DataStatus;
+    UINT32  DoneAt;
+    UINT32  Polls;
+    UINT64  Channel;
+    UINT32  Command;
+    BOOLEAN RefuseWrite;
+    EFI_TPL Level;
+    UINT64  OtherAddress[16];
+    UINT32  OtherValue[16];
+    UINT32  OtherCount;
+} g_pmic;
+
+static VOID
+__PmicEvent(
+    enum __PmicEventType type,
+    UINT64               address,
+    UINT32               value)
+{
+    CHECK(g_pmicEventCount < TEST_PMIC_EVENTS);
+    g_pmicEvents[g_pmicEventCount].Type = type;
+    g_pmicEvents[g_pmicEventCount].Address = address;
+    g_pmicEvents[g_pmicEventCount].Value = value;
+    g_pmicEventCount++;
+}
+
+static void
+__PmicSetOther(
+    UINT64 address,
+    UINT32 value)
+{
+    CHECK(g_pmic.OtherCount < 16);
+    g_pmic.OtherAddress[g_pmic.OtherCount] = address;
+    g_pmic.OtherValue[g_pmic.OtherCount] = value;
+    g_pmic.OtherCount++;
+}
+
+static UINT32
+__PmicModelValue(
+    UINT64 address)
+{
+    UINT32 index;
+
+    if (address >= DIAGNOSTICS_PMIC_CORE && address < DIAGNOSTICS_PMIC_CORE + 0x14U) {
+        return address == DIAGNOSTICS_PMIC_CORE ? g_pmic.Version :
+            g_pmic.Counts[(address - DIAGNOSTICS_PMIC_CORE - 4U) / 4U];
+    }
+    if (address >= DIAGNOSTICS_PMIC_OWNERS && address < DIAGNOSTICS_PMIC_OWNERS + 4U * DIAGNOSTICS_PMIC_APID_LIMIT) {
+        return g_pmic.Owners[(address - DIAGNOSTICS_PMIC_OWNERS) / 4U];
+    }
+    for (index = 0; index < g_pmic.OtherCount; index++) {
+        if (g_pmic.OtherAddress[index] == address) {
+            return g_pmic.OtherValue[index];
+        }
+    }
+    return 0;
+}
+
+// An announced read. Never while the priority is raised, never of an
+// observer channel, and a write channel only for an APID of EE 0.
+static UINT32
+__PmicTestRead(
+    VOID*         Context,
+    CONST CHAR16* Name,
+    UINT64        Address)
+{
+    UINT32 apid;
+
+    CHECK(Context == (VOID*)&g_pmic);
+    CHECK(Name && __TextLength(Name) <= 24);
+    CHECK(g_pmic.Level == TPL_APPLICATION);
+    CHECK(Address < DIAGNOSTICS_PMIC_OBSERVER || Address >= DIAGNOSTICS_PMIC_OBSERVER + 0x400000U);
+    if (Address >= DIAGNOSTICS_PMIC_CHANNELS && Address < DIAGNOSTICS_PMIC_CHANNELS + 0x400000U) {
+        apid = (UINT32)((Address - DIAGNOSTICS_PMIC_CHANNELS) / DIAGNOSTICS_PMIC_WRITE_CHANNEL_SIZE);
+        CHECK(apid < DIAGNOSTICS_PMIC_APID_LIMIT && (g_pmic.Owners[apid] & 7U) == 0);
+    }
+    __PmicEvent(__PmicEventRead, Address, 0);
+    return __PmicModelValue(Address);
+}
+
+static VOID
+__PmicTestReadTable(
+    VOID*         Context,
+    CONST CHAR16* Name,
+    UINT64        Address,
+    UINT32        Count,
+    UINT32*       Values)
+{
+    UINT32 index;
+
+    CHECK(Context == (VOID*)&g_pmic && Name);
+    CHECK(g_pmic.Level == TPL_APPLICATION);
+    CHECK(Address == DIAGNOSTICS_PMIC_MAP && Count && Count <= DIAGNOSTICS_PMIC_APID_LIMIT);
+    __PmicEvent(__PmicEventTable, Address, Count);
+    for (index = 0; index < Count; index++) {
+        Values[index] = g_pmic.Map[index];
+    }
+}
+
+// STATUS and RDATA0 of the channel of the last command, only while raised.
+// RDATA0 answers with the PMIC byte that the channel's APID and the
+// command's address byte select, as the arbiter does.
+static UINT32
+__PmicTestReadQuiet(
+    VOID*  Context,
+    UINT64 Address)
+{
+    UINT32 apid;
+    UINT32 ppid;
+
+    CHECK(Context == (VOID*)&g_pmic);
+    CHECK(g_pmic.Level == TPL_HIGH_LEVEL);
+    __PmicEvent(__PmicEventQuiet, Address, 0);
+    if (Address == g_pmic.Channel + 0x8U) {
+        g_pmic.Polls++;
+        CHECK(g_pmic.Polls <= DIAGNOSTICS_PMIC_POLL_LIMIT);
+        if (g_pmic.DoneAt && g_pmic.Polls >= g_pmic.DoneAt) {
+            return g_pmic.Status;
+        }
+        return 0;
+    }
+    CHECK(Address == g_pmic.Channel + 0x18U);
+    CHECK(g_pmic.DoneAt && g_pmic.Polls >= g_pmic.DoneAt && g_pmic.Status == g_pmic.DataStatus);
+    apid = (UINT32)((g_pmic.Channel - DIAGNOSTICS_PMIC_OBSERVER) / 0x20U);
+    ppid = g_pmic.Map[apid] & 0x1FFFU;
+    return 0xA5A5A500U | g_pmic.Pmic[(ppid << 8) | ((g_pmic.Command >> 4) & 0xFFU)];
+}
+
+static BOOLEAN
+__PmicTestWriteCommand(
+    VOID*  Context,
+    UINT64 Address,
+    UINT32 Command)
+{
+    CHECK(Context == (VOID*)&g_pmic);
+    CHECK(g_pmic.Level == TPL_HIGH_LEVEL);
+    CHECK(Address >= DIAGNOSTICS_PMIC_OBSERVER && Address < DIAGNOSTICS_PMIC_OBSERVER + TEST_PMIC_EE_OBSERVER);
+    CHECK((Address - DIAGNOSTICS_PMIC_OBSERVER) % 0x20U == 0);
+    CHECK((Command & ~0xFF0U) == TEST_PMIC_READ);
+    __PmicEvent(__PmicEventWrite, Address, Command);
+    if (g_pmic.RefuseWrite) {
+        return FALSE;
+    }
+    g_pmic.Channel = Address;
+    g_pmic.Command = Command;
+    g_pmic.Polls = 0;
+    return TRUE;
+}
+
+static VOID
+__PmicTestStall(
+    VOID*  Context,
+    UINT32 Microseconds)
+{
+    CHECK(Context == (VOID*)&g_pmic && Microseconds == 1);
+    CHECK(g_pmic.Level == TPL_HIGH_LEVEL);
+    __PmicEvent(__PmicEventStall, 0, Microseconds);
+}
+
+static EFI_TPL
+__PmicTestRaise(
+    VOID*   Context,
+    EFI_TPL Level)
+{
+    CHECK(Context == (VOID*)&g_pmic);
+    CHECK(Level == TPL_HIGH_LEVEL && g_pmic.Level == TPL_APPLICATION);
+    __PmicEvent(__PmicEventRaise, 0, (UINT32)Level);
+    g_pmic.Level = Level;
+    return TPL_APPLICATION;
+}
+
+static VOID
+__PmicTestRestore(
+    VOID*   Context,
+    EFI_TPL Previous)
+{
+    CHECK(Context == (VOID*)&g_pmic);
+    CHECK(Previous == TPL_APPLICATION && g_pmic.Level == TPL_HIGH_LEVEL);
+    __PmicEvent(__PmicEventRestore, 0, (UINT32)Previous);
+    g_pmic.Level = Previous;
+}
+
+static const struct DiagnosticsPmicAccess g_pmicAccess = {
+    (VOID*)&g_pmic, __PmicTestRead, __PmicTestReadTable, __PmicTestReadQuiet, __PmicTestWriteCommand,
+    __PmicTestStall, __PmicTestRaise, __PmicTestRestore
+};
+
+static struct DiagnosticsPmicCore g_pmicCore;
+static struct DiagnosticsPmicMap  g_pmicMap;
+static struct DiagnosticsPmicCore g_pmicCoreAgain;
+static struct DiagnosticsPmicMap  g_pmicMapAgain;
+
+// A version 8 arbiter with 300 APIDs on bus 0. The PON block (PPID 0x013)
+// has APID 5 (an EE 3 write owner, the interrupt owner) and APID 9 (EE 0;
+// its owner register reads 0x8, and bits above 2 are not the EE). The PBS
+// block (PPID 0x008) has APID 20 of EE 0. APID 30 is PPID 0x113 (SID 1), and
+// APID 31 is PPID 0x1013 (SID 16, peripheral 0x13), which is not PON.
+static void
+__PmicResetModel(void)
+{
+    UINT32 apid;
+
+    memset(&g_pmic, 0, sizeof(g_pmic));
+    g_pmic.Level = TPL_APPLICATION;
+    g_pmic.Version = 0x80000000U;
+    g_pmic.Counts[0] = 0xE12CU;
+    g_pmic.Counts[1] = 0x1050U;
+    g_pmic.Counts[2] = 0x20U;
+    g_pmic.Counts[3] = 0;
+    for (apid = 40; apid < 60; apid++) {
+        g_pmic.Map[apid] = 0x200U + apid;
+    }
+    g_pmic.Map[5] = 0x80000013U;
+    g_pmic.Map[9] = 0x00000013U;
+    g_pmic.Map[20] = 0x80000008U;
+    g_pmic.Map[30] = 0x80000113U;
+    g_pmic.Map[31] = 0x00001013U;
+    g_pmic.Owners[5] = 3;
+    g_pmic.Owners[9] = 0x8;
+    g_pmic.Owners[20] = 0;
+    g_pmic.Pmic[0x1304] = 0x21;
+    g_pmic.Pmic[0x1305] = 0x09;
+    g_pmic.Pmic[0x1310] = 0x80;
+    g_pmic.Pmic[0x1315] = 0xC0;
+    g_pmic.Pmic[0x0871] = 0x07;
+    g_pmic.Status = 1;
+    g_pmic.DataStatus = 1;
+    g_pmic.DoneAt = 3;
+    g_pmicEventCount = 0;
+}
+
+// Runs steps 1, 4 and 5 against the model.
+static void
+__PmicPartA(void)
+{
+    DiagnosticsPmicReadCore(&g_pmicAccess, &g_pmicCore);
+    DiagnosticsPmicReadMap(&g_pmicAccess, &g_pmicCore, &g_pmicMap);
+    DiagnosticsPmicReadOwners(&g_pmicAccess, &g_pmicMap);
+}
+
+// The addresses against the design and Linux's sources, written out in full.
+static void
+__TestPmicTable(void)
+{
+    static const struct {
+        enum DiagnosticsPmicRegisterKind Kind;
+        UINT32                           Step;
+        UINT32                           Address;
+    } expected[DiagnosticsPmicRegisterCount] = {
+        { DiagnosticsPmicPonType, 7, 0x1304 },
+        { DiagnosticsPmicPonSubtype, 7, 0x1305 },
+        { DiagnosticsPmicPonSetType, 8, 0x1311 },
+        { DiagnosticsPmicPonPolarityHigh, 8, 0x1312 },
+        { DiagnosticsPmicPonPolarityLow, 8, 0x1313 },
+        { DiagnosticsPmicPonEnableSet, 8, 0x1315 },
+        { DiagnosticsPmicPonLatchedStatus, 8, 0x1318 },
+        { DiagnosticsPmicPbsDebounce, 9, 0x0871 },
+        { DiagnosticsPmicPonRealTimeStatus, 10, 0x1310 }
+    };
+    UINT32 index;
+
+    CHECK(DIAGNOSTICS_PMIC_CORE == 0x0C400000ULL && DIAGNOSTICS_PMIC_MAP == 0x0C403000ULL);
+    CHECK(DIAGNOSTICS_PMIC_OBSERVER == 0x0C4C0000ULL && DIAGNOSTICS_PMIC_CHANNELS == 0x0C900000ULL);
+    CHECK(DIAGNOSTICS_PMIC_OWNERS == 0x0C42A000ULL && DIAGNOSTICS_PMIC_INTERRUPTS == 0x0C8C0000ULL);
+    CHECK(DIAGNOSTICS_PMIC_PDC == 0x0B220000ULL);
+    CHECK(DIAGNOSTICS_PMIC_PON_PPID == 0x013 && DIAGNOSTICS_PMIC_PBS_PPID == 0x008);
+    CHECK(DIAGNOSTICS_PMIC_POLL_LIMIT == 1000 && DIAGNOSTICS_PMIC_APID_LIMIT == 2048);
+    for (index = 0; index < DiagnosticsPmicRegisterCount; index++) {
+        CHECK(gDiagnosticsPmicRegisters[index].Kind == expected[index].Kind);
+        CHECK(gDiagnosticsPmicRegisters[index].Step == expected[index].Step);
+        CHECK(gDiagnosticsPmicRegisters[index].Address == expected[index].Address);
+        CHECK(__TextLength(gDiagnosticsPmicRegisters[index].Name) <= 16);
+    }
+    CHECK(gDiagnosticsPmicLines[0].Bus == 0 && gDiagnosticsPmicLines[0].PdcPin == 1 &&
+        gDiagnosticsPmicLines[0].Gsiv == 778);
+    CHECK(gDiagnosticsPmicLines[1].Bus == 1 && gDiagnosticsPmicLines[1].PdcPin == 3 &&
+        gDiagnosticsPmicLines[1].Gsiv == 780);
+    CHECK(gDiagnosticsPmicLines[2].Bus == 2 && gDiagnosticsPmicLines[2].PdcPin == 72 &&
+        gDiagnosticsPmicLines[2].Gsiv == 580);
+}
+
+// Step 1 and the version rule.
+static void
+__TestPmicCore(void)
+{
+    CHAR16 text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT32 index;
+
+    CHECK(DiagnosticsPmicArbiterOf(0x80000000U) == DiagnosticsPmicArbiterV8);
+    CHECK(DiagnosticsPmicArbiterOf(0x8004FFFFU) == DiagnosticsPmicArbiterV8);
+    CHECK(DiagnosticsPmicArbiterOf(0x80050000U) == DiagnosticsPmicArbiterV8p5);
+    CHECK(DiagnosticsPmicArbiterOf(0x8FFFFFFFU) == DiagnosticsPmicArbiterV8p5);
+    CHECK(DiagnosticsPmicArbiterOf(0x7FFFFFFFU) == DiagnosticsPmicArbiterOther);
+    CHECK(DiagnosticsPmicArbiterOf(0x90000000U) == DiagnosticsPmicArbiterOther);
+    CHECK(DiagnosticsPmicArbiterOf(MAX_UINT32) == DiagnosticsPmicArbiterOther);
+
+    __PmicResetModel();
+    memset(&g_pmicCore, 0, sizeof(g_pmicCore));
+    DiagnosticsPmicVersionLine(&g_pmicCore, text);
+    CHECK(__SameText(text, L"Arbiter version: not read"));
+    CHECK(DiagnosticsPmicApidCount(&g_pmicCore, 0) == 0);
+    DiagnosticsPmicReadCore(&g_pmicAccess, &g_pmicCore);
+    CHECK(g_pmicEventCount == 5);
+    for (index = 0; index < 5; index++) {
+        CHECK(g_pmicEvents[index].Type == __PmicEventRead);
+        CHECK(g_pmicEvents[index].Address == 0x0C400000ULL + 4U * index);
+    }
+    CHECK(DiagnosticsPmicApidCount(&g_pmicCore, 0) == 0x12C);
+    CHECK(DiagnosticsPmicApidCount(&g_pmicCore, 1) == 0x1050);
+    CHECK(DiagnosticsPmicApidCount(&g_pmicCore, 4) == 0);
+    DiagnosticsPmicVersionLine(&g_pmicCore, text);
+    CHECK(__SameText(text, L"Arbiter version 0x80000000: v8"));
+    DiagnosticsPmicCountsLine(&g_pmicCore, text);
+    CHECK(__SameText(text, L"APIDs: bus 0 300, bus 1 4176, bus 2 32, bus 3 0"));
+    g_pmicCore.Version = 0x80050001U;
+    DiagnosticsPmicVersionLine(&g_pmicCore, text);
+    CHECK(__SameText(text, L"Arbiter version 0x80050001: v8.5"));
+    g_pmicCore.Version = MAX_UINT32;
+    DiagnosticsPmicVersionLine(&g_pmicCore, text);
+    CHECK(__TextLength(text) <= 79);
+    CHECK(__SameText(text, L"Arbiter version 0xffffffff: NOT v8 or v8.5, steps 4 to 10 do not run"));
+}
+
+// Steps 2 and 3: the GIC words and the PDC rule.
+static void
+__TestPmicLines(void)
+{
+    static const UINT64 gic[] = { 0x160, 0x148, 0x260, 0x248, 0xCC0, 0xC90 };
+    struct DiagnosticsPmicLines lines;
+    CHAR16                      text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT32                      index;
+
+    __PmicResetModel();
+    memset(&lines, 0, sizeof(lines));
+    DiagnosticsPmicGicLine(&lines, 0, text);
+    CHECK(__SameText(text, L"GSIV 778 (bus 0): GIC not read"));
+
+    // 778 is bit 10 of word 24 and its edge bit is 21 of ICFGR48, 780 bit 12
+    // and edge bit 25, 580 bit 4 of word 18 and edge bit 9 of ICFGR36.
+    __PmicSetOther(TEST_PMIC_GICD + 0x160, 1U << 10);
+    __PmicSetOther(TEST_PMIC_GICD + 0x148, 1U << 4);
+    __PmicSetOther(TEST_PMIC_GICD + 0x260, 1U << 12);
+    __PmicSetOther(TEST_PMIC_GICD + 0xCC0, 1U << 25);
+    __PmicSetOther(TEST_PMIC_GICD + 0xC90, 1U << 9);
+    DiagnosticsPmicReadGic(&g_pmicAccess, TEST_PMIC_GICD, &lines);
+    CHECK(g_pmicEventCount == 6);
+    for (index = 0; index < 6; index++) {
+        CHECK(g_pmicEvents[index].Address == TEST_PMIC_GICD + gic[index]);
+    }
+    DiagnosticsPmicGicLine(&lines, 0, text);
+    CHECK(__SameText(text, L"GSIV 778 (bus 0): GIC enabled, not pending, level"));
+    DiagnosticsPmicGicLine(&lines, 1, text);
+    CHECK(__SameText(text, L"GSIV 780 (bus 1): GIC disabled, PENDING, edge"));
+    DiagnosticsPmicGicLine(&lines, 2, text);
+    CHECK(__SameText(text, L"GSIV 580 (bus 2): GIC enabled, not pending, edge"));
+
+    // PDC 3.2: the version, then pins 1, 3 and 72.
+    __PmicResetModel();
+    __PmicSetOther(0x0B221000, 0x30200);
+    __PmicSetOther(0x0B220114, 0xC);
+    __PmicSetOther(0x0B22011C, 0x4);
+    __PmicSetOther(0x0B220230, 0xA);
+    DiagnosticsPmicReadPdc(&g_pmicAccess, &lines);
+    CHECK(g_pmicEventCount == 4 && lines.PdcState == DiagnosticsPmicStepDone);
+    CHECK(g_pmicEvents[0].Address == 0x0B221000 && g_pmicEvents[1].Address == 0x0B220114);
+    CHECK(g_pmicEvents[2].Address == 0x0B22011C && g_pmicEvents[3].Address == 0x0B220230);
+    DiagnosticsPmicPdcLine(&lines, 0, text);
+    CHECK(__SameText(text, L"PDC pin 1 (bus 0): level high, enabled, as Linux sets it up"));
+    DiagnosticsPmicPdcLine(&lines, 1, text);
+    CHECK(__SameText(text, L"PDC pin 3 (bus 1): level high, DISABLED, NOT as Linux sets it up"));
+    DiagnosticsPmicPdcLine(&lines, 2, text);
+    CHECK(__SameText(text, L"PDC pin 72 (bus 2): falling edge, enabled, NOT as Linux sets it up"));
+
+    // Older than 3.2, or no answer: only the version.
+    __PmicResetModel();
+    __PmicSetOther(0x0B221000, 0x30100);
+    DiagnosticsPmicReadPdc(&g_pmicAccess, &lines);
+    CHECK(g_pmicEventCount == 1 && lines.PdcState == DiagnosticsPmicStepRefused);
+    DiagnosticsPmicPdcLine(&lines, 0, text);
+    CHECK(__SameText(text, L"PDC pin 1 (bus 0): not read, PDC older than 3.2 or no answer"));
+    __PmicResetModel();
+    __PmicSetOther(0x0B221000, MAX_UINT32);
+    DiagnosticsPmicReadPdc(&g_pmicAccess, &lines);
+    CHECK(g_pmicEventCount == 1 && lines.PdcState == DiagnosticsPmicStepRefused);
+}
+
+// Steps 4 and 5, Linux's choice of APID, and step 6 with the write channel
+// rule.
+static void
+__TestPmicMap(void)
+{
+    struct DiagnosticsPmicArbiterInterrupt interrupt;
+    CHAR16                                 text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT32                                 apid;
+
+    __PmicResetModel();
+    __PmicPartA();
+    CHECK(g_pmicMap.State == DiagnosticsPmicStepDone && g_pmicMap.Count == 300);
+    CHECK(g_pmicEvents[5].Type == __PmicEventTable && g_pmicEvents[5].Value == 300);
+    CHECK(g_pmicMap.Valid == 25 && g_pmicMap.Sid0 == 3);
+    CHECK(g_pmicMap.Pon.Found == 2 && g_pmicMap.Pon.Apid[0] == 5 && g_pmicMap.Pon.Apid[1] == 9);
+    CHECK(g_pmicMap.Pbs.Found == 1 && g_pmicMap.Pbs.Apid[0] == 20);
+
+    // Owners: 0x0C42A000 + 4 * apid, in the order PON then PBS.
+    CHECK(g_pmicEventCount == 9);
+    CHECK(g_pmicEvents[6].Address == 0x0C42A014 && g_pmicEvents[7].Address == 0x0C42A024);
+    CHECK(g_pmicEvents[8].Address == 0x0C42A050);
+    CHECK(g_pmicMap.Pon.Owner[0] == 3 && g_pmicMap.Pon.Owner[1] == 0 && g_pmicMap.Pbs.Owner[0] == 0);
+    CHECK(DiagnosticsPmicChannel(&g_pmicMap.Pon) == 1 && DiagnosticsPmicChannel(&g_pmicMap.Pbs) == 0);
+
+    DiagnosticsPmicBlockLine(&g_pmicMap, &g_pmicMap.Pon, L"PON", text);
+    CHECK(__SameText(text, L"PON (PPID 0x013): 2 APIDs"));
+    DiagnosticsPmicApidLine(&g_pmicMap.Pon, 0, text);
+    CHECK(__SameText(text, L"  APID 5: write owner EE 3, interrupt owner"));
+    DiagnosticsPmicApidLine(&g_pmicMap.Pon, 1, text);
+    CHECK(__SameText(text, L"  APID 9: write owner EE 0, not interrupt owner, used for reads"));
+    DiagnosticsPmicBlockLine(&g_pmicMap, &g_pmicMap.Pbs, L"PBS", text);
+    CHECK(__SameText(text, L"PBS (PPID 0x008): 1 APID"));
+
+    // Linux's choice: the last APID of EE 0, otherwise the first.
+    g_pmicMap.Pon.Owner[0] = 0;
+    CHECK(DiagnosticsPmicChannel(&g_pmicMap.Pon) == 1);
+    g_pmicMap.Pon.Owner[1] = 2;
+    CHECK(DiagnosticsPmicChannel(&g_pmicMap.Pon) == 0);
+    g_pmicMap.Pon.Owner[0] = 1;
+    CHECK(DiagnosticsPmicChannel(&g_pmicMap.Pon) == 0);
+    g_pmicMap.Pon.OwnerState[0] = DiagnosticsPmicStepNotRun;
+    g_pmicMap.Pon.Owner[0] = 0;
+    CHECK(DiagnosticsPmicChannel(&g_pmicMap.Pon) == 0);
+
+    // Step 6 for APID 9 (EE 0): ACC_ENABLE, IRQ_STATUS, the summary word.
+    __PmicResetModel();
+    __PmicSetOther(0x0C901300, 1);
+    __PmicSetOther(0x0C901304, 0x80);
+    __PmicSetOther(0x0C8C0000, 1U << 9);
+    __PmicPartA();
+    CHECK(DiagnosticsPmicWriteChannelReadable(&g_pmicMap, &apid) && apid == 9);
+    g_pmicEventCount = 0;
+    DiagnosticsPmicReadArbiterInterrupt(&g_pmicAccess, &g_pmicMap, &interrupt);
+    CHECK(interrupt.State == DiagnosticsPmicStepDone && interrupt.Apid == 9 && g_pmicEventCount == 3);
+    CHECK(g_pmicEvents[0].Address == 0x0C901300 && g_pmicEvents[1].Address == 0x0C901304);
+    CHECK(g_pmicEvents[2].Address == 0x0C8C0000);
+    DiagnosticsPmicInterruptLine(&interrupt, text);
+    CHECK(__SameText(text, L"PON at the arbiter: APID 9, ACC_ENABLE on, IRQ_STATUS 0x80, summary bit SET"));
+
+    // A PON APID of EE 0 past the first 32 uses the next summary word.
+    __PmicResetModel();
+    g_pmic.Map[9] = 0;
+    g_pmic.Map[40] = 0x13;
+    __PmicPartA();
+    g_pmicEventCount = 0;
+    DiagnosticsPmicReadArbiterInterrupt(&g_pmicAccess, &g_pmicMap, &interrupt);
+    CHECK(interrupt.Apid == 40 && g_pmicEvents[0].Address == 0x0C900000 + 0x200U * 40 + 0x100);
+    CHECK(g_pmicEvents[2].Address == 0x0C8C0004);
+
+    // No PON APID of EE 0: nothing is read.
+    __PmicResetModel();
+    g_pmic.Owners[9] = 2;
+    __PmicPartA();
+    CHECK(!DiagnosticsPmicWriteChannelReadable(&g_pmicMap, &apid));
+    g_pmicEventCount = 0;
+    DiagnosticsPmicReadArbiterInterrupt(&g_pmicAccess, &g_pmicMap, &interrupt);
+    CHECK(interrupt.State == DiagnosticsPmicStepRefused && g_pmicEventCount == 0);
+    DiagnosticsPmicInterruptLine(&interrupt, text);
+    CHECK(__SameText(text, L"PON at the arbiter: not read, no PON APID whose write owner is EE 0"));
+
+    // Owners not read: nothing is read either.
+    __PmicResetModel();
+    DiagnosticsPmicReadCore(&g_pmicAccess, &g_pmicCore);
+    DiagnosticsPmicReadMap(&g_pmicAccess, &g_pmicCore, &g_pmicMap);
+    g_pmicEventCount = 0;
+    DiagnosticsPmicReadArbiterInterrupt(&g_pmicAccess, &g_pmicMap, &interrupt);
+    CHECK(interrupt.State == DiagnosticsPmicStepRefused && g_pmicEventCount == 0);
+
+    // An arbiter that is not version 8 or 8.5, or no APIDs on bus 0: the
+    // table is not read.
+    __PmicResetModel();
+    g_pmic.Version = 0x70000000U;
+    __PmicPartA();
+    CHECK(g_pmicMap.State == DiagnosticsPmicStepRefused && g_pmicEventCount == 5);
+    DiagnosticsPmicBlockLine(&g_pmicMap, &g_pmicMap.Pon, L"PON", text);
+    CHECK(__SameText(text, L"PON (PPID 0x013): table not read"));
+    __PmicResetModel();
+    g_pmic.Counts[0] = 0xE000U;
+    __PmicPartA();
+    CHECK(g_pmicMap.State == DiagnosticsPmicStepRefused && g_pmicEventCount == 5);
+
+    // A count above the limit reads only the first 2048 entries.
+    __PmicResetModel();
+    g_pmic.Counts[0] = 0x1FFFU;
+    __PmicPartA();
+    CHECK(g_pmicMap.Count == DIAGNOSTICS_PMIC_APID_LIMIT && g_pmicEvents[5].Value == DIAGNOSTICS_PMIC_APID_LIMIT);
+
+    // No PON APID at all.
+    __PmicResetModel();
+    g_pmic.Map[5] = 0;
+    g_pmic.Map[9] = 0;
+    __PmicPartA();
+    DiagnosticsPmicBlockLine(&g_pmicMap, &g_pmicMap.Pon, L"PON", text);
+    CHECK(__SameText(text, L"PON (PPID 0x013): NO APID in bus 0's table"));
+    CHECK(DiagnosticsPmicChannel(&g_pmicMap.Pon) == DIAGNOSTICS_PMIC_KEPT);
+}
+
+// The command rules.
+static void
+__TestPmicCommand(void)
+{
+    UINT64 address;
+
+    CHECK(DiagnosticsPmicReadCommand(0x1310) == 0x08000100U);
+    CHECK(DiagnosticsPmicReadCommand(0x1304) == 0x08000040U);
+    CHECK(DiagnosticsPmicReadCommand(0x0871) == 0x08000710U);
+    CHECK(DiagnosticsPmicCommandAllowed(0x0C4C0120, 0x08000100U));
+    CHECK(DiagnosticsPmicCommandAllowed(0x0C4FFFE0, 0x08000FF0U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0128, 0x08000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0138, 0x08000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C500120, 0x08000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4BFFE0, 0x08000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C901300, 0x08000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0120, 0x00000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0120, 0x10000100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0120, 0x08000101U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0120, 0x08100100U));
+    CHECK(!DiagnosticsPmicCommandAllowed(0x0C4C0120, 0x28000100U));
+
+    __PmicResetModel();
+    __PmicPartA();
+    CHECK(DiagnosticsPmicObserverCommand(&g_pmicMap, 0x1310, &address) && address == 0x0C4C0120);
+    CHECK(DiagnosticsPmicObserverCommand(&g_pmicMap, 0x0871, &address) && address == 0x0C4C0280);
+    CHECK(!DiagnosticsPmicObserverCommand(&g_pmicMap, 0x1410, &address));
+    CHECK(!DiagnosticsPmicObserverCommand(&g_pmicMap, 0x11310, &address));
+}
+
+// Checks that one transfer went: raise, one write, polls with a stall
+// between, the RDATA0 read when done, restore. Returns the STATUS reads.
+static UINT32
+__PmicCheckTransfer(
+    UINT64  command,
+    BOOLEAN done)
+{
+    UINT32 index = 2;
+    UINT32 polls = 0;
+
+    CHECK(g_pmicEventCount >= 3);
+    CHECK(g_pmicEvents[0].Type == __PmicEventRaise);
+    CHECK(g_pmicEvents[1].Type == __PmicEventWrite && g_pmicEvents[1].Address == command);
+    while (index < g_pmicEventCount && g_pmicEvents[index].Type == __PmicEventQuiet &&
+        g_pmicEvents[index].Address == command + 8U) {
+        polls++;
+        index++;
+        if (index < g_pmicEventCount && g_pmicEvents[index].Type == __PmicEventStall) {
+            index++;
+        }
+    }
+    if (done) {
+        CHECK(g_pmicEvents[index].Type == __PmicEventQuiet && g_pmicEvents[index].Address == command + 0x18U);
+        index++;
+    }
+    CHECK(index == g_pmicEventCount - 1 && g_pmicEvents[index].Type == __PmicEventRestore);
+    CHECK(g_pmic.Level == TPL_APPLICATION);
+    return polls;
+}
+
+// Part B: the rule, the transfer and each STATUS answer.
+static void
+__TestPmicTransfer(void)
+{
+    UINT32 status;
+    UINT32 value;
+    UINT32 index;
+
+    // A read of PON_RT_STS through APID 9: done at the third poll.
+    __PmicResetModel();
+    __PmicPartA();
+    CHECK(DiagnosticsPmicPartBCheck(&g_pmicCore, &g_pmicMap) == DiagnosticsPmicPartBAllowed);
+    g_pmicEventCount = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1310, &status, &value) ==
+        DiagnosticsPmicDone);
+    CHECK(value == 0x80 && status == 1);
+    CHECK(g_pmicEvents[1].Value == 0x08000100U);
+    CHECK(__PmicCheckTransfer(0x0C4C0120, TRUE) == 3);
+    for (index = 0; index < g_pmicEventCount; index++) {
+        CHECK(g_pmicEvents[index].Type != __PmicEventRead && g_pmicEvents[index].Type != __PmicEventTable);
+    }
+
+    // The PBS block goes through its own APID.
+    g_pmicEventCount = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x0871, &status, &value) ==
+        DiagnosticsPmicDone);
+    CHECK(value == 0x07 && g_pmicEvents[1].Value == 0x08000710U);
+    __PmicCheckTransfer(0x0C4C0280, TRUE);
+
+    // Never done: exactly 1000 polls, then a time out, no data read.
+    g_pmic.DoneAt = 0;
+    g_pmicEventCount = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicTimedOut);
+    CHECK(value == 0 && status == 0);
+    CHECK(__PmicCheckTransfer(0x0C4C0120, FALSE) == DIAGNOSTICS_PMIC_POLL_LIMIT);
+
+    // Version 8 errors.
+    g_pmic.DoneAt = 1;
+    g_pmic.Status = 0x5;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicDenied);
+    CHECK(status == 0x5 && value == 0);
+    g_pmic.Status = 0x3;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicFailed);
+    g_pmic.Status = 0x9;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicDropped);
+    g_pmic.Status = 0x21;
+    g_pmic.DataStatus = 0x21;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicDone);
+    g_pmic.DataStatus = 1;
+
+    // Version 8.5 errors.
+    g_pmicCore.Version = 0x80050000U;
+    g_pmic.Status = 0x21;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicDenied);
+    g_pmic.Status = 0x5;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicCrcError);
+    g_pmic.Status = 0x9;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicParityError);
+    g_pmic.Status = 0x11;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicNack);
+    g_pmic.Status = 0x41;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicDropped);
+    g_pmic.Status = 0x3;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicFailed);
+
+    // A write refused at the last moment: no poll, the priority restored.
+    g_pmic.Status = 1;
+    g_pmic.RefuseWrite = TRUE;
+    g_pmicEventCount = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1304, &status, &value) ==
+        DiagnosticsPmicWriteRefused);
+    CHECK(g_pmicEventCount == 3 && g_pmicEvents[2].Type == __PmicEventRestore);
+    g_pmic.RefuseWrite = FALSE;
+
+    // Another block, or no PBS APID: nothing happens.
+    g_pmicEventCount = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1410, &status, &value) ==
+        DiagnosticsPmicNoChannel);
+    g_pmicMap.Pbs.Found = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x0871, &status, &value) ==
+        DiagnosticsPmicNoChannel);
+    CHECK(g_pmicEventCount == 0);
+
+    // Part B needs version 8 or 8.5 and a PON APID, checked in the transfer
+    // itself too.
+    __PmicResetModel();
+    __PmicPartA();
+    g_pmicCore.Version = 0x70000000U;
+    CHECK(DiagnosticsPmicPartBCheck(&g_pmicCore, &g_pmicMap) == DiagnosticsPmicPartBNoVersion);
+    g_pmicEventCount = 0;
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1310, &status, &value) ==
+        DiagnosticsPmicNotAllowed);
+    g_pmicCore.State = DiagnosticsPmicStepNotRun;
+    g_pmicCore.Version = 0x80000000U;
+    CHECK(DiagnosticsPmicPartBCheck(&g_pmicCore, &g_pmicMap) == DiagnosticsPmicPartBNoVersion);
+    g_pmicCore.State = DiagnosticsPmicStepDone;
+    g_pmicMap.Pon.Found = 0;
+    CHECK(DiagnosticsPmicPartBCheck(&g_pmicCore, &g_pmicMap) == DiagnosticsPmicPartBNoPon);
+    CHECK(DiagnosticsPmicTransfer(&g_pmicAccess, &g_pmicCore, &g_pmicMap, 0x1310, &status, &value) ==
+        DiagnosticsPmicNotAllowed);
+    g_pmicMap.Pon.Found = 2;
+    g_pmicMap.State = DiagnosticsPmicStepRefused;
+    CHECK(DiagnosticsPmicPartBCheck(&g_pmicCore, &g_pmicMap) == DiagnosticsPmicPartBNoPon);
+    CHECK(g_pmicEventCount == 0);
+    CHECK(__SameText(DiagnosticsPmicResultText(DiagnosticsPmicTimedOut), L"TIMED OUT after 1000 polls"));
+}
+
+static void
+__CheckPmicText(
+    enum DiagnosticsPmicRegisterKind kind,
+    UINT32                           value,
+    UINT32                           subtype,
+    CONST CHAR16*                    expected)
+{
+    CHAR16 text[DIAGNOSTICS_DECODE_LENGTH];
+
+    DiagnosticsDescribePmicRegister(&gDiagnosticsPmicRegisters[kind], value, subtype, text);
+    CHECK(__TextLength(text) <= 79);
+    CHECK(__SameText(text, expected));
+}
+
+// The PMIC decoders, the key watch and the comparison of two passes.
+static void
+__TestPmicAnswers(void)
+{
+    struct DiagnosticsPmicKeyWatch watch;
+    CHAR16                         text[DIAGNOSTICS_DECODE_LENGTH];
+    UINT32                         index;
+
+    __CheckPmicText(DiagnosticsPmicPonType, 0x21, MAX_UINT32, L"type 0x21");
+    __CheckPmicText(DiagnosticsPmicPonSubtype, 0x09, MAX_UINT32, L"subtype 0x9 (GEN3_HLOS)");
+    __CheckPmicText(DiagnosticsPmicPonSubtype, 0x0A, MAX_UINT32, L"subtype 0xa (not named by Linux)");
+    __CheckPmicText(DiagnosticsPmicPonSetType, 0x80, MAX_UINT32, L"power key edge, RESIN level");
+    __CheckPmicText(DiagnosticsPmicPonPolarityHigh, 0x40, MAX_UINT32, L"power key off, RESIN high or rising");
+    __CheckPmicText(DiagnosticsPmicPonPolarityLow, 0xC0, MAX_UINT32,
+        L"power key low or falling, RESIN low or falling");
+    __CheckPmicText(DiagnosticsPmicPonEnableSet, 0x80, MAX_UINT32, L"power key enabled, RESIN disabled");
+    __CheckPmicText(DiagnosticsPmicPonLatchedStatus, 0x00, MAX_UINT32, L"power key not latched, RESIN not latched");
+    __CheckPmicText(DiagnosticsPmicPonRealTimeStatus, 0x80, MAX_UINT32, L"power key DOWN, RESIN up");
+    __CheckPmicText(DiagnosticsPmicPonRealTimeStatus, 0xC3, MAX_UINT32,
+        L"power key DOWN, RESIN DOWN, other bits 0x3");
+    __CheckPmicText(DiagnosticsPmicPbsDebounce, 0x07, 0x09, L"debounce 7812 us by Linux's rule");
+    __CheckPmicText(DiagnosticsPmicPbsDebounce, 0x0F, MAX_UINT32, L"debounce 2000000 us by Linux's rule");
+    __CheckPmicText(DiagnosticsPmicPbsDebounce, 0x07, 0x02, L"debounce 2000000 us by Linux's rule");
+    CHECK(DiagnosticsPmicDebounceMicroseconds(0x0, 0x09) == 61);
+    CHECK(DiagnosticsPmicDebounceMicroseconds(0x37, 0x04) == 7812);
+    CHECK(DiagnosticsPmicDebounceMicroseconds(0x37, 0x03) == 2000000);
+
+    // A press and a release: two change lines, confirmed.
+    DiagnosticsPmicKeyStart(&watch, 0x00);
+    CHECK(!DiagnosticsPmicKeySample(&watch, 0x00, 100, text));
+    CHECK(!DiagnosticsPmicKeySample(&watch, 0x01, 200, text));
+    CHECK(DiagnosticsPmicKeySample(&watch, 0x80, 300, text));
+    CHECK(__SameText(text, L"0.3 s: RT_STS 0x80, power key DOWN, RESIN up"));
+    CHECK(!DiagnosticsPmicKeySample(&watch, 0x80, 400, text));
+    CHECK(DiagnosticsPmicKeySample(&watch, 0x00, 1500, text));
+    CHECK(__SameText(text, L"1.5 s: RT_STS 0x0, power key up, RESIN up"));
+    CHECK(watch.Samples == 5 && watch.PressedSamples == 2 && watch.Releases == 1 && watch.Held == 0x80);
+    CHECK(DiagnosticsPmicKeyResult(&watch) == DiagnosticsPmicKeyConfirmed);
+
+    // RESIN alone gives a line and no press.
+    DiagnosticsPmicKeyStart(&watch, 0x00);
+    CHECK(DiagnosticsPmicKeySample(&watch, 0x40, 100, text));
+    CHECK(DiagnosticsPmicKeyResult(&watch) == DiagnosticsPmicKeyNeverDown);
+
+    // Still down at the end, down before the watch, not watched.
+    DiagnosticsPmicKeyStart(&watch, 0x00);
+    DiagnosticsPmicKeySample(&watch, 0x80, 100, text);
+    CHECK(DiagnosticsPmicKeyResult(&watch) == DiagnosticsPmicKeyStillDown);
+    DiagnosticsPmicKeyStart(&watch, 0x80);
+    DiagnosticsPmicKeySample(&watch, 0x00, 100, text);
+    CHECK(DiagnosticsPmicKeyResult(&watch) == DiagnosticsPmicKeyDownBefore);
+    memset(&watch, 0, sizeof(watch));
+    CHECK(DiagnosticsPmicKeyResult(&watch) == DiagnosticsPmicKeyNotWatched);
+
+    // Two passes of steps 1, 4 and 5.
+    __PmicResetModel();
+    __PmicPartA();
+    DiagnosticsPmicReadCore(&g_pmicAccess, &g_pmicCoreAgain);
+    DiagnosticsPmicReadMap(&g_pmicAccess, &g_pmicCoreAgain, &g_pmicMapAgain);
+    DiagnosticsPmicReadOwners(&g_pmicAccess, &g_pmicMapAgain);
+    CHECK(DiagnosticsPmicChanges(&g_pmicCore, &g_pmicMap, &g_pmicCoreAgain, &g_pmicMapAgain) == 0);
+    g_pmicMapAgain.Entries[100] = 0x77;
+    CHECK(DiagnosticsPmicChanges(&g_pmicCore, &g_pmicMap, &g_pmicCoreAgain, &g_pmicMapAgain) == 1);
+    g_pmicMapAgain.Entries[100] = 0;
+    g_pmicMapAgain.Pon.Owner[1] = 4;
+    CHECK(DiagnosticsPmicChanges(&g_pmicCore, &g_pmicMap, &g_pmicCoreAgain, &g_pmicMapAgain) == 1);
+    g_pmicMapAgain.Pon.Owner[1] = 0;
+    g_pmicCoreAgain.Version = 0x80000001U;
+    CHECK(DiagnosticsPmicChanges(&g_pmicCore, &g_pmicMap, &g_pmicCoreAgain, &g_pmicMapAgain) == 1);
+    g_pmicCoreAgain.Version = 0x80000000U;
+    g_pmicMapAgain.Pbs.Found = 2;
+    CHECK(DiagnosticsPmicChanges(&g_pmicCore, &g_pmicMap, &g_pmicCoreAgain, &g_pmicMapAgain) == 1);
+
+    // Every line fits the screen.
+    for (index = 0; index < DIAGNOSTICS_PMIC_LINES; index++) {
+        struct DiagnosticsPmicLines lines;
+
+        memset(&lines, 0, sizeof(lines));
+        lines.GicState = DiagnosticsPmicStepDone;
+        lines.PdcState = DiagnosticsPmicStepDone;
+        lines.Enable[index] = MAX_UINT32;
+        lines.Pending[index] = MAX_UINT32;
+        lines.Trigger[index] = MAX_UINT32;
+        lines.PdcConfig[index] = 0x3E;
+        DiagnosticsPmicGicLine(&lines, index, text);
+        CHECK(__TextLength(text) <= 79);
+        DiagnosticsPmicPdcLine(&lines, index, text);
+        CHECK(__TextLength(text) <= 79);
+    }
+}
+
 void
 _start(void)
 {
     static const char message[] = "UEFI loader diagnostics decoding (memory map, MADT, IORT, SMMUv3 fields, "
                                   "MCFG, Zenbook check, USB and MMU-500 fields, xHCI capabilities, "
-                                  "context banks, table walk, MMU-500 survey, input pages): PASS\n";
+                                  "context banks, table walk, MMU-500 survey, input pages, PMIC pages): PASS\n";
 
     __TestSummary();
     __TestRanges();
@@ -2315,6 +3142,13 @@ _start(void)
     __TestInputReadPlan();
     __TestInputDecoders();
     __TestInputAnswers();
+    __TestPmicTable();
+    __TestPmicCore();
+    __TestPmicLines();
+    __TestPmicMap();
+    __TestPmicCommand();
+    __TestPmicTransfer();
+    __TestPmicAnswers();
 
     __Syscall(SYSCALL_WRITE, STANDARD_OUTPUT, (long)message, sizeof(message) - 1);
     __Syscall(SYSCALL_EXIT, 0, 0, 0);

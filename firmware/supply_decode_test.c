@@ -13,8 +13,8 @@
  * bundled <dtb>: prints what every enabled regulator and SD host decodes to,
  * one line each, and the controller nodes behind every mailbox, for the
  * runner to compare with the expected files.
- * synthetic <dtb>: checks every fixture node by name, the plan rule for GPIO
- * lines a driver only reads (cd-gpios and wp-gpios), and quiet decoding.
+ * synthetic <dtb>: checks every fixture node by name, the GPIO line entries
+ * of the plan (cd-gpios and wp-gpios among them), and quiet decoding.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +25,6 @@
 #include "../../services/deviced/firmware/tree/tree.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../services/deviced/firmware/tree/shared-tree.c"
-#include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #ifndef DEPENDENCIES_SOURCE
 #define DEPENDENCIES_SOURCE "../../services/deviced/firmware/bindings/dependencies.c"
@@ -63,8 +62,8 @@ OSDeviceIOCtl(
 {
     struct DeviceFirmwareNodeRequest* body = buffer;
 
-    CHECK(request == OSIOCTLREQUEST_FIRMWARE_NODE && length == sizeof(*body) && body->Reserved == 0);
-    return FdtNodeDescriptionRead(g_tree, device, body->Offset, &body->Data[0], sizeof(body->Data),
+    CHECK(request == OSIOCTLREQUEST_FIRMWARE_NODE && length == sizeof(*body) && body->Depth == 0);
+    return FdtNodeDescriptionRead(g_tree, device, body->Depth, body->Offset, &body->Data[0], sizeof(body->Data),
                                   &body->Length, &body->Count);
 }
 
@@ -430,17 +429,30 @@ __Plans(struct FdtTree* tree)
     struct FdtPlatformDependencies plan;
     unsigned int                   lines;
 
-    // The plan accepts cd-gpios and wp-gpios on any node whose references
-    // decode, and acquires nothing for them. It does not decode the SD
-    // binding, so contradictions and unsupported flags are left to the driver.
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@300"), &plan) == OS_EOK && plan.Count == 0);
+    // Every "-gpios" property of the node becomes one GPIO line entry for
+    // each line, cd-gpios and wp-gpios included, on any node whose
+    // references decode. The entry keeps the line and the flags cell, and
+    // acquires nothing. The plan does not decode the SD binding, so
+    // contradictions, unsupported flags and two detect lines are left to the
+    // driver.
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@300"), &plan) == OS_EOK && plan.Count == 2);
+    CHECK(plan.Entries[0].Kind == FdtPlatformGpio && !strcmp(plan.Entries[0].Property, "cd-gpios"));
+    CHECK(plan.Entries[0].NodeOffset == __Node(tree, "gpio") && plan.Entries[0].Consumer == __Node(tree, "mmc@300"));
+    CHECK(plan.Entries[0].ArgumentCount == 2 && plan.Entries[0].Arguments[0] == 7 && plan.Entries[0].Arguments[1] == 1);
+    CHECK(!plan.Entries[0].Fixed);
+    CHECK(plan.Entries[1].Kind == FdtPlatformGpio && !strcmp(plan.Entries[1].Property, "wp-gpios"));
+    CHECK(plan.Entries[1].Arguments[0] == 8 && plan.Entries[1].Arguments[1] == 0);
     CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1400"), &plan) == OS_EOK && plan.Count == 1);
     CHECK(plan.Entries[0].Kind == FdtPlatformSupply && !strcmp(plan.Entries[0].Property, "vmmc-supply"));
     CHECK(plan.Entries[0].Consumer == __Node(tree, "mmc@1400"));
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "serial@1100"), &plan) == OS_EOK && plan.Count == 0);
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@600"), &plan) == OS_EOK && plan.Count == 0);
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@e00"), &plan) == OS_EOK && plan.Count == 0);
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@d00"), &plan) == OS_EOK && plan.Count == 0);
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "serial@1100"), &plan) == OS_EOK && plan.Count == 1);
+    CHECK(plan.Entries[0].Kind == FdtPlatformGpio && plan.Entries[0].Arguments[0] == 7);
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@600"), &plan) == OS_EOK && plan.Count == 1);
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@e00"), &plan) == OS_EOK && plan.Count == 1);
+    CHECK(plan.Entries[0].Arguments[1] == 0x10);
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@d00"), &plan) == OS_EOK && plan.Count == 2);
+    CHECK(plan.Entries[0].Arguments[0] == 7 && plan.Entries[1].Arguments[0] == 8);
+    CHECK(!strcmp(plan.Entries[1].Property, "cd-gpios"));
 
     // A reference that does not decode is refused: an unsupported controller,
     // a truncated entry, and an empty property.
@@ -448,8 +460,9 @@ __Plans(struct FdtTree* tree)
     CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1500"), &plan) == OS_EINVALPARAMS);
     CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1600"), &plan) == OS_EINVALPARAMS);
 
-    // Every other GPIO line property still needs a driver that sets it up.
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1700"), &plan) == OS_ENOTSUPPORTED);
+    // Every other GPIO line property is a line entry as well.
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1700"), &plan) == OS_EOK && plan.Count == 1);
+    CHECK(plan.Entries[0].Kind == FdtPlatformGpio && !strcmp(plan.Entries[0].Property, "reset-gpios"));
 
     // Quiet decoding logs nothing for the same failures, and nests.
     lines = g_logLines;
@@ -457,7 +470,7 @@ __Plans(struct FdtTree* tree)
     FdtDecodeQuietBegin();
     CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1500"), &plan) == OS_EINVALPARAMS);
     FdtDecodeQuietEnd();
-    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1700"), &plan) == OS_ENOTSUPPORTED);
+    CHECK(FdtPlatformDependencies(tree, __Node(tree, "mmc@1300"), &plan) == OS_ENOTSUPPORTED);
     CHECK(g_logLines == lines);
     FdtDecodeQuietEnd();
     CHECK(!FdtDecodeIsQuiet());

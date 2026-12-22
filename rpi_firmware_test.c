@@ -15,8 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test of the Raspberry Pi firmware driver (modules/platform/rpi-firmware).
- * main.c and device.c are included below, and the other module sources are
- * linked in.
+ * device.c is included below, and the other module sources and the shared
+ * controller host with its module part and contract adapters
+ * (modules/platform/common) are linked in.
  * Everything outside the module is faked here:
  *
  * - The mailbox registers, with a small firmware behind them. The firmware
@@ -31,7 +32,7 @@
  *   asserts that no GPIO or clock request is being handled on the calling
  *   thread, since those calls reach deviced.
  * - The usched lock over pthread mutexes, so two requests can run on two
- *   threads, and the usched job calls.
+ *   threads.
  * - The time helpers the driver uses (DDKGetTimeUs, DDKStallUs and
  *   usched_job_sleep_us), over a fake clock that only moves when the driver
  *   waits.
@@ -55,11 +56,13 @@
 #include <ctt_firmware_service_server.h>
 #include <ctt_gpio_service_server.h>
 #include <ddk/devices/controller.h>
+#include <ddk/devices/firmware-node.h>
 #include <ddk/dma.h>
 #include <ddk/devices/resources.h>
 #include <ddk/time.h>
 #include <ddk/utils.h>
 #include <os/usched/job.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 
 #include "firmware.h"
@@ -236,7 +239,6 @@ static uint32_t          g_holdFromTag;
 static uint32_t          g_displayStops;
 
 // Scheduler model.
-static usched_task_fn    g_jobEntry;
 static void            (*g_onPause)(void);
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1022,49 +1024,7 @@ usched_mtx_unlock(
     assert(pthread_mutex_unlock(lock) == 0);
 }
 
-uuid_t
-usched_job_queue(
-    _In_ usched_task_fn entry,
-    _In_ void*          argument)
-{
-    (void)argument;
-    g_jobEntry = entry;
-    return 5;
-}
-
-int
-usched_job_cancel(
-    _In_ uuid_t jobID)
-{
-    assert(jobID == 5);
-    return 0;
-}
-
-int
-usched_job_join(
-    _In_  uuid_t jobID,
-    _Out_ int*   exitCode)
-{
-    assert(jobID == 5);
-    *exitCode = 0;
-    return 0;
-}
-
-// The cancellation token of the cleanup job is a pass counter.
-bool
-usched_is_cancelled(
-    _In_ const void* cancellationToken)
-{
-    int* passes = (int*)cancellationToken;
-
-    if (*passes == 0) {
-        return true;
-    }
-    (*passes)--;
-    return false;
-}
-
-// The list in device.c takes its own spinlock. One process-wide lock is
+// The device list of the shared host takes its own spinlock. One process-wide lock is
 // enough here.
 static pthread_mutex_t g_spinlock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1072,13 +1032,22 @@ void spinlock_init(spinlock_t* lock) { (void)lock; }
 void spinlock_acquire(spinlock_t* lock) { (void)lock; pthread_mutex_lock(&g_spinlock); }
 void spinlock_release(spinlock_t* lock) { (void)lock; pthread_mutex_unlock(&g_spinlock); }
 
-static void
-__RunCleanupPass(void)
-{
-    int passes = 1;
+// The host's UsersDone over a pthread condition, as two requests can run on
+// two threads.
+static pthread_cond_t g_usersDone = PTHREAD_COND_INITIALIZER;
 
-    assert(g_jobEntry != NULL);
-    g_jobEntry(NULL, &passes);
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; pthread_cond_broadcast(&g_usersDone); }
+void
+usched_cnd_wait(
+    struct usched_cnd* condition,
+    struct usched_mtx* mutex)
+{
+    pthread_mutex_t* lock = __FindMutex(mutex);
+
+    (void)condition;
+    assert(lock != NULL);
+    pthread_cond_wait(&g_usersDone, lock);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1155,7 +1124,43 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 // The module
 
 #include RPI_FIRMWARE_DEVICE_SOURCE
-#include RPI_FIRMWARE_MAIN_SOURCE
+
+// The host of the module, which the module part of the shared host keeps.
+#define g_host (*PlatformControllerModuleHost())
+
+// The driver's only block type has no compatible, so the shared host never
+// reads the firmware node.
+oserr_t
+DeviceFirmwareNodeRead(
+    _In_  uuid_t                device,
+    _Out_ DeviceFirmwareNode_t* node)
+{
+    (void)device;
+    (void)node;
+    assert(0);
+    return OS_ENOTSUPPORTED;
+}
+
+void
+DeviceFirmwareNodeDestroy(
+    _In_ DeviceFirmwareNode_t* node)
+{
+    (void)node;
+    assert(0);
+}
+
+const uint8_t*
+DeviceFirmwareNodeProperty(
+    _In_      const DeviceFirmwareNode_t* node,
+    _In_      const char*                 name,
+    _Out_Opt_ uint32_t*                   length)
+{
+    (void)node;
+    (void)name;
+    (void)length;
+    assert(0);
+    return NULL;
+}
 
 // Tells whether the CallLock of the test device is held, by this thread or
 // another one. The fake lock is a pthread mutex, so a try that succeeds
@@ -1163,11 +1168,13 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 static bool
 __CallLockHeld(void)
 {
-    struct __FirmwareDevice* device = list_find_value(&g_devices, (void*)(uintptr_t)DEVICE_ID);
-    pthread_mutex_t*         lock;
+    PlatformControllerDevice_t* device = list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID);
+    RpiFirmware_t*              firmware;
+    pthread_mutex_t*            lock;
 
     assert(device != NULL);
-    lock = __FindMutex(&device->Firmware.CallLock);
+    firmware = device->State;
+    lock = __FindMutex(&firmware->CallLock);
     assert(lock != NULL);
     if (pthread_mutex_trylock(lock) == 0) {
         pthread_mutex_unlock(lock);
@@ -1363,19 +1370,15 @@ __ResetModel(void)
     g_holdFromTag = 0;
     g_displayStops = 0;
     g_onPause = NULL;
-
-    // The module keeps its protocol registration across devices. Each test
-    // starts as a freshly loaded module.
-    g_protocolsRegistered = false;
-    g_jobEntry = NULL;
 }
 
 static void
 __Load(void)
 {
+    // Each test starts as a freshly loaded module, which registers its
+    // contracts again.
     __ResetModel();
     assert(OnLoad() == OS_EOK);
-    assert(g_jobEntry != NULL);
     g_eventCount = 0;
 }
 
@@ -1388,21 +1391,16 @@ __Register(void)
     memset(&description, 0, sizeof(description));
     description.content_type = SYS_DEVICE_CONTENT_PLATFORM;
     description.content.platform.id = DEVICE_ID;
+    // deviced sends the compatible list of the mailbox node with the device.
+    description.content.platform.compatibles = (uint8_t*)"brcm,bcm2835-mbox";
+    description.content.platform.compatibles_count = sizeof("brcm,bcm2835-mbox");
     ctt_driver_register_device_invocation(&message.Base, &description);
-}
-
-static oserr_t
-__Unregister(void)
-{
-    Device_t device = { .Id = DEVICE_ID };
-
-    return OnUnregister(&device);
 }
 
 static bool
 __DeviceListed(void)
 {
-    return list_find_value(&g_devices, (void*)(uintptr_t)DEVICE_ID) != NULL;
+    return list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID) != NULL;
 }
 
 static void
@@ -1425,6 +1423,9 @@ __Ready(void)
     __ClearLog();
 }
 
+// Stops the module, whose stop tears every device down, and checks that
+// everything was released. A module stops only once, so a test that left a
+// device behind on purpose calls this a second time to free it.
 static void
 __Unload(void)
 {
@@ -1476,7 +1477,6 @@ TestSetupOrder(void)
     };
     uint32_t sends = 0;
     uint32_t value;
-    oserr_t  oserr;
 
     __Load();
     g_requestDuringEnable = true;
@@ -1527,17 +1527,14 @@ TestSetupOrder(void)
     assert(__CountLog("failed") == 0);
 
     g_eventCount = 0;
-    oserr = __Unregister();
-    assert(oserr == OS_EOK);
+    __Unload();
     __ExpectLifecycle(teardown, sizeof(teardown) / sizeof(teardown[0]));
     assert(g_events[0].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE));
-    __ExpectReleased();
 
     // A request for the released device is refused without a message.
     g_sentCount = 0;
     assert(__GetValue(1, &value) == OS_ENOENT);
     assert(g_sentCount == 0);
-    __Unload();
     printf("setup order and teardown order: passed\n");
 }
 
@@ -1614,11 +1611,9 @@ TestEnableResults(void)
     assert(__GetValue(0, &value) == OS_EOK);
     assert(__ClockGetRate(12, &rate) == OS_EOK);
     g_eventCount = 0;
-    assert(__Unregister() == OS_EOK);
+    __Unload();
     assert(g_events[0].Kind == EvDisable);
     assert(g_events[0].Value == (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_FIRMWARE));
-    __ExpectReleased();
-    __Unload();
 
     // No kind at all: the device is released.
     __Load();
@@ -1642,46 +1637,51 @@ TestEnableResults(void)
     printf("controller enable results: passed\n");
 }
 
+// The module stop runs each step of the teardown once. A step that fails
+// ends the teardown of the device, which keeps what was not released.
 static void
-TestTeardownRetry(void)
+TestTeardownAtStop(void)
 {
     uint32_t value;
 
-    __Ready();
-    g_disableResults[0] = OS_EBUSY;
-    g_disableResults[1] = OS_EBUSY;
-
     // Another device still uses a clock: nothing is released, and the
     // device keeps serving.
-    assert(__Unregister() == OS_EBUSY);
-    assert(__DeviceListed() && g_started && g_liveBuffers == 1);
+    __Ready();
+    g_disableResults[0] = OS_EBUSY;
+    OnUnload();
+    assert(__DeviceListed() && g_started && g_liveBuffers == 1 && g_disableCalls == 1);
+    assert(strstr(g_log, "keeping device serving") != NULL);
     assert(__GetValue(2, &value) == OS_EOK);
+    __Unload();
 
-    __RunCleanupPass();
-    assert(__DeviceListed() && g_disableCalls == 2);
-
-    // Disable succeeds, then the free fails once: the next pass goes on at
-    // the free and does not disable again.
+    // The free fails: the device no longer serves and keeps its page, its
+    // context and its window, and is not stopped.
+    __Ready();
     g_failFrees = 1;
-    __RunCleanupPass();
-    assert(__DeviceListed() && g_disableCalls == 3 && g_liveBuffers == 1);
+    OnUnload();
+    assert(__DeviceListed() && g_liveBuffers == 1 && g_liveContexts == 1 && g_acquired && g_started);
+    assert(!__HasEvent(EvDmaClose) && !__HasEvent(EvRelease) && !__HasEvent(EvStop));
+    assert(strstr(g_log, "freeing the message page failed") != NULL);
     assert(__GetValue(2, &value) == OS_ENOENT);
+    // The second stop of the test disables nothing again.
     g_eventCount = 0;
+    __Unload();
+    assert(!__HasEvent(EvDisable) && g_disableCalls == 1);
+
+    // The stop fails: everything else is released.
+    __Ready();
     g_failStops = 1;
-    __RunCleanupPass();
-    assert(!__HasEvent(EvDisable) && __HasEvent(EvDmaFree) && __HasEvent(EvStop) && __DeviceListed());
+    OnUnload();
+    assert(__DeviceListed() && g_liveBuffers == 0 && g_liveContexts == 0 && !g_acquired && g_prepared);
     g_eventCount = 0;
-    __RunCleanupPass();
+    __Unload();
     assert(g_eventCount == 1 && g_events[0].Kind == EvStop);
-    __ExpectReleased();
 
     // deviced has already ended the controller (device removed).
     __Ready();
     g_disableResults[0] = OS_ENOENT;
-    assert(__Unregister() == OS_EOK);
-    __ExpectReleased();
     __Unload();
-    printf("teardown retry while Disable is busy: passed\n");
+    printf("teardown at the module stop: passed\n");
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1781,16 +1781,14 @@ TestLateAnswer(void)
     assert(g_sent[4].Word == __SlotWord(0));
     assert(g_mail0Count == 0);
 
-    // Teardown keeps the page while the firmware owes an answer, and frees
-    // it once the answer came.
+    // Teardown keeps the page while the firmware owes an answer. The test
+    // frees it once the answer came.
     g_holdAnswers = true;
     assert(__GetValue(5, &value) == OS_ETIMEOUT);
-    assert(__Unregister() == OS_EBUSY);
+    OnUnload();
     assert(g_liveBuffers == 1 && g_acquired && __DeviceListed());
     assert(strstr(g_log, "still owes an answer") != NULL);
     __ReleaseHeld();
-    __RunCleanupPass();
-    __ExpectReleased();
     __Unload();
     printf("late answer after a deadline not taken for the next call: passed\n");
 }
@@ -1874,8 +1872,8 @@ TestSetupDeadline(void)
     __Unload();
 
     // The firmware answers nothing at all. The first call of setup ends at
-    // the deadline of setup, setup fails, and the page is kept until the
-    // answer has come.
+    // the deadline of setup, setup fails, and the page is kept. The module
+    // stop tries once more, and frees it once the answer has come.
     __Load();
     g_holdAnswers = true;
     start = atomic_load(&g_nowUs);
@@ -1886,10 +1884,8 @@ TestSetupDeadline(void)
     assert(g_sentCount == 1);
     assert(__CountLog("no answer before the deadline") == 1);
     assert(strstr(g_log, "still owes an answer") != NULL);
-    assert(g_liveBuffers == 1);
+    assert(g_liveBuffers == 1 && __DeviceListed());
     __ReleaseHeld();
-    __RunCleanupPass();
-    __ExpectReleased();
     __Unload();
     printf("setup waits one second for a call, a request 20 ms: passed\n");
 }
@@ -2527,10 +2523,9 @@ TestDisplayStop(void)
     assert(__StopDisplay() == OS_EOK && g_sentCount == 1);
 
     // A device that does not serve gets no message.
-    assert(__Unregister() == OS_EOK);
+    __Unload();
     g_sentCount = 0;
     assert(__StopDisplay() == OS_ENOENT && g_sentCount == 0);
-    __Unload();
     printf("display stop: request words, repeat, both board answers, refused tag, bad code, late answer, "
            "3 second deadline, 20 ms for other requests: passed\n");
 }
@@ -2609,13 +2604,16 @@ TestOneCallAtATime(void)
 
 // The firmware's GPIO lines have no interrupts. The interrupt calls of the
 // contract, which only ACPI GPIO controllers serve, answer OS_ENOTSUPPORTED
-// and send nothing to the firmware.
+// for the device and send nothing to the firmware. A device the driver does
+// not have gets OS_ENOENT, as for every other request.
 static void
 TestInterruptRoutes(void)
 {
     struct TestMessage message = { 0 };
-    uint32_t           sent = g_sentCount;
+    uint32_t           sent;
 
+    __Ready();
+    sent = g_sentCount;
     t_inHandler++;
     ctt_gpio_interrupt_route_invocation(&message.Base, DEVICE_ID, 0x2C0, 0x13);
     assert(message.Answers == 1 && message.Result == OS_ENOTSUPPORTED);
@@ -2623,8 +2621,11 @@ TestInterruptRoutes(void)
     assert(message.Answers == 2 && message.Result == OS_ENOTSUPPORTED);
     ctt_gpio_interrupt_disconnect_invocation(&message.Base, DEVICE_ID, 0x2C0);
     assert(message.Answers == 3 && message.Result == OS_ENOTSUPPORTED);
+    ctt_gpio_interrupt_route_invocation(&message.Base, DEVICE_ID + 1, 0x2C0, 0x13);
+    assert(message.Answers == 4 && message.Result == OS_ENOENT);
     t_inHandler--;
     assert(g_sentCount == sent);
+    __Unload();
     printf("interrupt calls of the GPIO contract: not supported: passed\n");
 }
 
@@ -2634,7 +2635,7 @@ main(void)
     TestSetupOrder();
     TestSetupFailures();
     TestEnableResults();
-    TestTeardownRetry();
+    TestTeardownAtStop();
     TestTransport();
     TestWriteDeadline();
     TestLateAnswer();

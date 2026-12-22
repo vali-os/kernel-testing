@@ -218,7 +218,9 @@ __TestRp1Providers(void)
     lockEntries = g_rp1LockEntries;
     CHECK(__Rp1BusControl(first, 700, OSIOCTLREQUEST_INTERRUPT_QUERY,
         &support, sizeof(support)) == OS_EOK);
-    CHECK(g_rp1LockEntries == lockEntries + 1 && g_rp1LockDepth == 1);
+    // Three short sections under the bus lock: the request gate marks the
+    // child busy, the query reads the runtime, and the gate marks it idle.
+    CHECK(g_rp1LockEntries == lockEntries + 3 && g_rp1LockDepth == 1);
     CHECK(__Rp1BusControl(first, 700, OSIOCTLREQUEST_INTERRUPT_CONTROL,
         &interrupt, sizeof(interrupt)) == OS_ENOTSUPPORTED);
     CHECK(g_pciLocks == 0 && g_rp1LockDepth == 1);
@@ -291,6 +293,9 @@ __TestRp1DmaLease(void)
     CHECK(DmDevicePrepareDmaForPrincipal(child->DeviceId, 1, &lease) == OS_EOK);
     CHECK(child->Resources.DmaReferences == 1);
     CHECK(DmDmaLeaseGetDescription(lease)->DeviceId == child->DeviceId);
+    // The children's DMA host is the RP1 function, so a stop of their group
+    // reaches no other function of the PCI host.
+    CHECK(DmDmaLeaseGetDescription(lease)->HostId == parent.DeviceId && parent.DeviceId != root.DeviceId);
     CHECK(((PlatformDevice_t*)DmDeviceFindLocked(child->DeviceId)->Device)->Pending == 0);
     CHECK(DmPublicationRemove(&group) == OS_EBUSY);
     CHECK(child->DeviceId != UUID_INVALID && parent.HostBusReferences != 0);

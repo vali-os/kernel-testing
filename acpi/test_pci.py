@@ -205,6 +205,9 @@ def run_mutations(output):
     mutations += tuple(("deviced " + name, deviced_routing, "ACPI_PCI_IRQ_SOURCE", "pci_prt_test.c", before, after)
                        for name, before, after in deviced_links)
     deviced_configs = (
+        ("config after an abandoned load", "    if (AcpiNamespaceLoadAbandoned()) {", "    if (0) {"),
+        ("config refusal logged every time", "        if (g_abandonedRefusal == __RefusalNotLogged) {",
+         "        if (1) {"),
         ("config release dropped", "    status = DeviceIoRelease(&io);\n    if (status != OS_EOK) {\n"
          "        ERROR(\"ACPI PCI: %u:%u:%u.%u register 0x%x: unmapping",
          "    status = OS_EOK;\n    if (status != OS_EOK) {\n"

@@ -62,3 +62,12 @@ Rp1RuntimeControl(struct Rp1Child* child, uuid_t principal, struct DeviceInterru
     (void)request;
     return OS_ENOTSUPPORTED;
 }
+
+// These fixtures never reserve a source, so a child whose driver ended has
+// none to release.
+void
+Rp1RuntimeReleaseChildSources(struct Rp1Child* child)
+{
+    __CheckRp1RuntimeLock(child->Bus, 0);
+    CHECK(!Rp1RuntimeChildHoldsSource(child));
+}

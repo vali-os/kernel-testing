@@ -30,7 +30,12 @@ def compile_source(flags, original, target, replacement=None):
         compile_flags += ['-DDMA_WARNING_LOG_TEST']
     source = ROOT / original
     if replacement is not None:
-        compile_flags += ['-I' + str(source.parent)]
+        # The copy lives outside the tree. -iquote makes its quoted includes,
+        # such as "../utils.h", search the directory of the original first.
+        # With -I the AArch64 include directories come first, and
+        # kernel/arch/aarch64/timer/utils.h would stand in for
+        # kernel/memory/utils.h.
+        compile_flags += ['-iquote', str(source.parent)]
         source = replacement
     subprocess.run(compile_flags + ['-c', str(source), '-o', str(target)], check=True)
 
@@ -200,16 +205,18 @@ def run_mutations(output, flags, sources, objects, environment):
          '    DMAManagerRelease(&manager);\n}', '}'),
         ('worker never takes a manager reference', WORKER,
          'manager = DMAManagerReferenceCurrent();', 'manager = NULL;'),
-        ('worker sleeps for the wrong period', WORKER,
+        # The sleep between two rounds is in the loop of the iommu thread
+        # in boot-units.c.
+        ('worker sleeps for the wrong period', BOOT_UNITS,
          'OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);',
          'OSTimestampAddNsec(&deadline, &deadline, 10 * DMA_IOMMU_FAULT_POLL_PERIOD_NS);'),
-        ('worker skips the round after an early wake', WORKER,
+        ('worker skips the round after an early wake', BOOT_UNITS,
          '        status = SchedulerSleep(&deadline);\n',
          '        status = SchedulerSleep(&deadline);\n'
          '        if (status == OS_EINTERRUPTED) {\n            continue;\n        }\n'),
-        ('worker logs an early wake', WORKER,
+        ('worker logs an early wake', BOOT_UNITS,
          'if (status != OS_EOK && status != OS_EINTERRUPTED) {', 'if (status != OS_EOK) {'),
-        ('worker hides a failed sleep', WORKER,
+        ('worker hides a failed sleep', BOOT_UNITS,
          'if (status != OS_EOK && status != OS_EINTERRUPTED) {', 'if (false) {'),
     ]
     for name, path, before, after in mutations:

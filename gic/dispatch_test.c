@@ -345,6 +345,56 @@ __CheckResolveAndConfigure(void)
     assert(__ConfigureLine(4096 + 64, 1) == OS_EINVALPARAMS);
 }
 
+// The line hooks of a one-shot line (docs/interrupt-oneshot-design.md, O7
+// and O8). Only a level SPI, classic or extended, that this GIC has can be
+// one-shot. A PPI is private to one CPU, an edge needs no hold, and software
+// and message interrupts have no line. Mask and unmask change only the
+// line's enable bit and keep its trigger.
+static void
+__CheckOneShotHooks(void)
+{
+    InterruptControllerResource_t resource;
+
+    memset(&resource, 0, sizeof(resource));
+    resource.AcpiConform = INTERRUPT_ACPICONFORM_TRIGGERMODE;
+    resource.Line = 45;
+    assert(InterruptLineCheckOneShot(&resource) == OS_EOK);
+    resource.Line = 4096 + 37;
+    assert(InterruptLineCheckOneShot(&resource) == OS_EOK);
+    resource.Line = 30;
+    assert(InterruptLineCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+    resource.Line = 128;
+    assert(InterruptLineCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+    resource.Line = 4096 + 64;
+    assert(InterruptLineCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+    resource.Line = 45;
+    resource.Flags = INTERRUPT_SOFT;
+    assert(InterruptLineCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+    resource.Flags = INTERRUPT_MSI;
+    assert(InterruptLineCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+    resource.Flags = 0;
+    resource.AcpiConform = 0;
+    assert(InterruptLineCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+
+    // ID 45 is bit 13 of the second enable word and bits 27:26 of the third
+    // ICFGR word. ID 4133 is bit 5 of the second extended enable word.
+    resource.AcpiConform = INTERRUPT_ACPICONFORM_TRIGGERMODE;
+    assert(InterruptConfigure(&resource, 1) == OS_EOK);
+    assert(__Dist32(0x104) & (1U << 13));
+    assert(!(__Dist32(0xc08) & (3U << 26)));
+    InterruptLineMask(&resource);
+    assert(!(__Dist32(0x104) & (1U << 13)) && !(__Dist32(0xc08) & (3U << 26)));
+    InterruptLineUnmask(&resource);
+    assert(__Dist32(0x104) & (1U << 13));
+    resource.Line = 4096 + 37;
+    assert(InterruptConfigure(&resource, 1) == OS_EOK);
+    InterruptLineMask(&resource);
+    assert(__Dist32(MODEL_ISENABLER_E + 4) == 0);
+    InterruptLineUnmask(&resource);
+    assert(__Dist32(MODEL_ISENABLER_E + 4) == (1U << 5));
+    assert(InterruptConfigure(&resource, 0) == OS_EOK);
+}
+
 static void
 __CheckDispatch(void)
 {
@@ -468,6 +518,7 @@ _start(void)
     __CheckFixedLines();
     __Boot(64, 0);
     __CheckResolveAndConfigure();
+    __CheckOneShotHooks();
     __CheckDispatch();
     __CheckFullRange();
     __CheckLpis();

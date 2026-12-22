@@ -14,3 +14,7 @@ endif ()
 if (VALI_PCI_INTX_SELFTEST)
     add_subdirectory(edu-intx)
 endif ()
+
+if (VALI_X86_IO_MAP_SELFTEST)
+    add_subdirectory(io-map)
+endif ()

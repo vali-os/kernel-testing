@@ -20,7 +20,14 @@ static void __TestFree(void* allocation);
 #define calloc __TestCalloc
 #define strdup __TestStrdup
 #define free __TestFree
+// devices.c is the first source to include include/time-point.h, so the
+// DmTimeFromNow of every later source, the controller calls too, reads the
+// clock that devices.c sees. That is the fake clock of the test.
+#include <time.h>
+int __TestTimespecGet(struct timespec* time, int base);
+#define timespec_get __TestTimespecGet
 #include "../../services/deviced/core/devices.c"
+#undef timespec_get
 #include "../../services/deviced/core/dma-device.c"
 // Kernel registration is exercised by dma_service_test. This fixture keeps
 // publication/registry failure injection independent of the manager transport.
@@ -54,7 +61,6 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #include "../../librt/libfdt/board.c"
 #include FDT_BCM2712_SOURCE
 #include "../../services/deviced/firmware/bindings/dma.c"
-#include "../../services/deviced/firmware/bindings/ethernet.c"
 #ifndef BOARD_DMA_SOURCE
 #define BOARD_DMA_SOURCE "../../services/deviced/firmware/bindings/board-dma.c"
 #endif
@@ -84,12 +90,14 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define PLATFORM_PREPARE_SOURCE "../../services/deviced/bus/platform/requests/prepare.c"
 #endif
 #include PLATFORM_PREPARE_SOURCE
-#include "../../services/deviced/bus/platform/requests/ethernet.c"
 #ifndef PLATFORM_DISPLAY_SOURCE
 #define PLATFORM_DISPLAY_SOURCE "../../services/deviced/bus/platform/requests/display.c"
 #endif
 #include PLATFORM_DISPLAY_SOURCE
-#include "../../services/deviced/bus/platform/requests/dma.c"
+#ifndef PLATFORM_DMA_SOURCE
+#define PLATFORM_DMA_SOURCE "../../services/deviced/bus/platform/requests/dma.c"
+#endif
+#include PLATFORM_DMA_SOURCE
 #ifndef INTERRUPT_LEASES_SOURCE
 #define INTERRUPT_LEASES_SOURCE "../../services/deviced/core/interrupt-leases.c"
 #endif
@@ -109,7 +117,17 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #ifndef DEVICE_SOURCE
 #define DEVICE_SOURCE "../../services/deviced/bus/platform/requests/device.c"
 #endif
+// The request gate of the bus is watched by the test (__TestRequestBegin),
+// so a fake driver can tell that a request runs.
+struct DmDependencyConsumer;
+static oserr_t __TestRequestBegin(struct DmDependencyConsumer*, struct usched_mtx*, struct usched_cnd*,
+                                  DmConsumerBusCheckFn, void*);
+static void __TestRequestEnd(struct DmDependencyConsumer*, struct usched_mtx*, struct usched_cnd*);
+#define DmConsumerRequestBegin __TestRequestBegin
+#define DmConsumerRequestEnd __TestRequestEnd
 #include DEVICE_SOURCE
+#undef DmConsumerRequestBegin
+#undef DmConsumerRequestEnd
 #ifndef BUS_SOURCE
 #define BUS_SOURCE "../../services/deviced/bus/platform/lifecycle/bus.c"
 #endif
@@ -137,17 +155,6 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define CONSUMER_REQUESTS_SOURCE "../../services/deviced/dependency/consumer/requests.c"
 #endif
 #include CONSUMER_REQUESTS_SOURCE
-#ifndef CONSUMER_PHY_RESET_SOURCE
-#define CONSUMER_PHY_RESET_SOURCE "../../services/deviced/dependency/consumer/phy-reset.c"
-#endif
-// The PHY reset pulse sleeps through this name. No fixture of this test has
-// a MAC with a PHY reset line, so no pulse is sent and nothing sleeps.
-// testing/firmware/ethernet_test.c tests the pulse.
-#include <threads.h>
-static int __TestPhyResetSleep(const struct timespec* interval, struct timespec* remaining);
-#define thrd_sleep __TestPhyResetSleep
-#include CONSUMER_PHY_RESET_SOURCE
-#undef thrd_sleep
 #ifndef CONSUMER_CLOCK_SOURCE
 #define CONSUMER_CLOCK_SOURCE "../../services/deviced/dependency/consumer/clock.c"
 #endif
@@ -198,6 +205,10 @@ int __TestJobSleep(const struct timespec* until);
 #define REGULATOR_SOURCE "../../services/deviced/dependency/owners/regulator.c"
 #endif
 #include REGULATOR_SOURCE
+#ifndef CONSUMER_GPIO_LINE_SOURCE
+#define CONSUMER_GPIO_LINE_SOURCE "../../services/deviced/dependency/consumer/gpio-line.c"
+#endif
+#include CONSUMER_GPIO_LINE_SOURCE
 #undef timespec_get
 #undef usched_job_sleep
 #include "../../librt/libddk/devices/controller.c"
@@ -218,6 +229,10 @@ int __TestJobSleep(const struct timespec* until);
 #define DDK_FIRMWARE_NODE_SOURCE "../../librt/libddk/devices/firmware-node.c"
 #endif
 #include DDK_FIRMWARE_NODE_SOURCE
+#ifndef DDK_GPIO_LINE_SOURCE
+#define DDK_GPIO_LINE_SOURCE "../../librt/libddk/devices/gpio-line.c"
+#endif
+#include DDK_GPIO_LINE_SOURCE
 #include "../../modules/storage/sd/firmware.c"
 #include "../../librt/libds/list.c"
 #undef realloc
@@ -233,20 +248,25 @@ int __TestJobSleep(const struct timespec* until);
 #include "platform_resources_test.inc"
 // Defined below, next to the lock stubs.
 static void __TestLock(struct PlatformBus* bus);
-static int
-__TestPhyResetSleep(const struct timespec* interval, struct timespec* remaining)
-{
-    (void)interval; (void)remaining;
-    CHECK(0);
-    return -2;
-}
 static void __TestUnlock(struct PlatformBus* bus);
 static int __DependencyLockHeld(void);
+static void __CheckOwnerCallLocks(const struct usched_mtx* operationLock);
+static int __TestLockHeld(const struct usched_mtx* mutex);
+static int __IsOperationLock(const struct usched_mtx* mutex);
+static int __IsRegulatorLock(const struct usched_mtx* mutex);
+static int __BusLockHeld(void);
+static struct DmController* __ControllerOfDevice(uuid_t deviceId);
+static void __RunAsOtherJob(void (*work)(void));
+static int __SetAsideLockHeld(const struct usched_mtx* mutex);
+static struct usched_mtx* g_locks[8];
+static unsigned int g_idleWaits;
+static void (*g_onIdleWait)(void);
 #include "platform_controller_test.inc"
 #include "platform_display_test.inc"
 #include "platform_supply_test.inc"
 #include "firmware_node_test.inc"
 #include "platform_runtime_test.inc"
+#include "platform_gpio_line_test.inc"
 static struct PlatformEntry* __FindCompatible(struct PlatformBus* bus, const char* compatible);
 #include "platform_reset_test.inc"
 #include "bcm2712_dma_test.inc"
@@ -335,6 +355,10 @@ static unsigned int g_failIo;
 static int g_failDestroy;
 static struct usched_mtx* g_locks[8];
 static unsigned int g_lockCount;
+// The locks of the job that __RunAsOtherJob set aside. Another job that took
+// one of them would wait for the first job, which never runs again here.
+static struct usched_mtx* g_setAsideLocks[8];
+static unsigned int g_setAsideLockCount;
 static const void* g_blob;
 static size_t g_blobLength;
 static unsigned int g_maps;
@@ -448,6 +472,24 @@ usched_mtx_lock(struct usched_mtx* mutex)
         CHECK(g_locks[i] != mutex);
     }
     CHECK(g_lockCount < 8);
+    for (i = 0; i < g_setAsideLockCount; i++) {
+        CHECK(g_setAsideLocks[i] != mutex);
+    }
+
+    // A bus lock is never taken while the dependency lock is held. Only the
+    // registry lock is, for the driver lookup of a controller enable.
+    CHECK(!__DependencyLockHeld() || mutex == &g_dmDevicesLock);
+
+    // The order of dependency/owners.h: a regulator list lock before the
+    // operation lock of a controller, and neither while a bus lock is held.
+    if (__IsOperationLock(mutex) || __IsRegulatorLock(mutex)) {
+        CHECK(!__BusLockHeld());
+    }
+    if (__IsRegulatorLock(mutex)) {
+        for (i = 0; i < g_lockCount; i++) {
+            CHECK(!__IsOperationLock(g_locks[i]));
+        }
+    }
     g_locks[g_lockCount++] = mutex;
 }
 
@@ -457,11 +499,153 @@ usched_mtx_unlock(struct usched_mtx* mutex)
     CHECK(g_lockCount && g_locks[--g_lockCount] == mutex);
 }
 
+// Runs work as another job of the scheduler would: with no lock held, while
+// the locks of the current job stay held and may not be taken. The test runs
+// on one thread, so this is how it lets a second request run while the first
+// one waits for a driver.
+static void
+__RunAsOtherJob(void (*work)(void))
+{
+    struct usched_mtx* held[8];
+    unsigned int       heldCount = g_lockCount;
+
+    CHECK(g_setAsideLockCount == 0);
+    memcpy(held, g_locks, sizeof(held));
+    memcpy(g_setAsideLocks, g_locks, sizeof(held));
+    g_setAsideLockCount = heldCount;
+    g_lockCount = 0;
+    work();
+    CHECK(g_lockCount == 0);
+    g_setAsideLockCount = 0;
+    memcpy(g_locks, held, sizeof(held));
+    g_lockCount = heldCount;
+}
+
+// Tells whether the job that __RunAsOtherJob set aside holds a lock.
+static int
+__SetAsideLockHeld(const struct usched_mtx* mutex)
+{
+    for (unsigned int i = 0; i < g_setAsideLockCount; i++) {
+        if (g_setAsideLocks[i] == mutex) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The bus condition of the request gate, for a test that runs on one thread.
+// A request that finds its device busy would sleep until the request that
+// runs marks the device idle. Here usched_cnd_wait runs that other request's
+// end in place of the scheduler: the test sets g_onIdleWait to a function
+// that ends it (and may change the bus), and the wait checks that the other
+// request woke it. A wait that nothing would ever end fails the test.
+static unsigned int g_idleWaits;
+static unsigned int g_idleWakeups;
+static void       (*g_onIdleWait)(void);
+
+void
+usched_cnd_init(struct usched_cnd* condition)
+{
+    memset(condition, 0, sizeof(*condition));
+}
+
+void
+usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* mutex)
+{
+    void       (*otherRequest)(void) = g_onIdleWait;
+    unsigned int wakeups = g_idleWakeups;
+
+    (void)condition;
+    CHECK(g_lockCount != 0 && g_locks[g_lockCount - 1] == mutex);
+    CHECK(otherRequest != NULL);
+    g_idleWaits++;
+    g_onIdleWait = NULL;
+    usched_mtx_unlock(mutex);
+    __RunAsOtherJob(otherRequest);
+    usched_mtx_lock(mutex);
+    CHECK(g_idleWakeups != wakeups);
+}
+
+void
+usched_cnd_notify_all(struct usched_cnd* condition)
+{
+    (void)condition;
+    CHECK(g_lockCount != 0);
+    g_idleWakeups++;
+}
+
+// The bus locks the test has seen last: the buses whose lock a request gate
+// or __TestLock took. A call to an owner or a driver must hold none of them.
+// The cases create and free many buses, so only the latest ones are kept.
+#define BUS_LOCKS_SEEN 8
+static struct usched_mtx* g_busLocksSeen[BUS_LOCKS_SEEN];
+static unsigned int       g_busLocksSeenCount;
+static unsigned int       g_busLocksSeenNext;
+
+static void
+__SeeBusLock(struct usched_mtx* lock)
+{
+    for (unsigned int i = 0; i < g_busLocksSeenCount; i++) {
+        if (g_busLocksSeen[i] == lock) {
+            return;
+        }
+    }
+    g_busLocksSeen[g_busLocksSeenNext] = lock;
+    g_busLocksSeenNext = (g_busLocksSeenNext + 1) % BUS_LOCKS_SEEN;
+    if (g_busLocksSeenCount < BUS_LOCKS_SEEN) {
+        g_busLocksSeenCount++;
+    }
+}
+
+// Tells whether a lock is the operation lock of a controller record.
+static int
+__IsOperationLock(const struct usched_mtx* mutex)
+{
+    for (struct DmController* controller = DmControllerNext(NULL); controller != NULL;
+         controller = DmControllerNext(controller)) {
+        if (&controller->OperationLock == mutex) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Tells whether a lock is the regulator list lock of a bus the test has seen.
+// Only addresses are compared, so a bus that is gone does no harm.
+static int
+__IsRegulatorLock(const struct usched_mtx* mutex)
+{
+    for (unsigned int i = 0; i < g_busLocksSeenCount; i++) {
+        const char* bus = (const char*)g_busLocksSeen[i] - offsetof(struct PlatformBus, Lock);
+
+        if ((const char*)mutex == bus + offsetof(struct PlatformBus, Regulators.OperationLock)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Tells whether the job that runs holds the lock of a bus the test has seen.
+static int
+__BusLockHeld(void)
+{
+    for (unsigned int i = 0; i < g_lockCount; i++) {
+        for (unsigned int j = 0; j < g_busLocksSeenCount; j++) {
+            if (g_locks[i] == g_busLocksSeen[j]) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // The lock of the bus and the dependency lock, in the order deviced takes
-// them. The tests hold both where they call the dependency layer directly.
+// them. The tests hold both where they read or change the dependency layer
+// directly. Nothing that calls an owner or a driver runs under them.
 static void
 __TestLock(struct PlatformBus* bus)
 {
+    __SeeBusLock(&bus->Lock);
     usched_mtx_lock(&bus->Lock);
     DmDependencyLock();
 }
@@ -473,17 +657,101 @@ __TestUnlock(struct PlatformBus* bus)
     usched_mtx_unlock(&bus->Lock);
 }
 
-// Owners and controller drivers are only reached with the dependency lock
-// held. The fake owners and the fake driver check it with this.
+// Tells whether the job that runs holds a lock.
 static int
-__DependencyLockHeld(void)
+__TestLockHeld(const struct usched_mtx* mutex)
 {
     for (unsigned int i = 0; i < g_lockCount; i++) {
-        if (g_locks[i] == &g_dependencyLock) {
+        if (g_locks[i] == mutex) {
             return 1;
         }
     }
     return 0;
+}
+
+// Owners and controller drivers are reached without the dependency lock.
+// The fake owners and the fake driver check it with this.
+static int
+__DependencyLockHeld(void)
+{
+    return __TestLockHeld(&g_dependencyLock);
+}
+
+// The requests of devices that run now, innermost last. A request of another
+// device may run inside the controller call of the first one.
+static struct DmDependencyConsumer* g_runningRequests[4];
+static unsigned int                 g_runningRequestCount;
+
+static oserr_t
+__TestRequestBegin(
+    struct DmDependencyConsumer* consumer,
+    struct usched_mtx*           busLock,
+    struct usched_cnd*           busIdle,
+    DmConsumerBusCheckFn         checkBus,
+    void*                        context)
+{
+    oserr_t status;
+
+    __SeeBusLock(busLock);
+    status = DmConsumerRequestBegin(consumer, busLock, busIdle, checkBus, context);
+    if (status == OS_EOK) {
+        CHECK(g_runningRequestCount < 4 && DmConsumerIsBusy(consumer));
+        g_runningRequests[g_runningRequestCount++] = consumer;
+    }
+    return status;
+}
+
+static void
+__TestRequestEnd(
+    struct DmDependencyConsumer* consumer,
+    struct usched_mtx*           busLock,
+    struct usched_cnd*           busIdle)
+{
+    CHECK(g_runningRequestCount != 0 && g_runningRequests[g_runningRequestCount - 1] == consumer);
+    g_runningRequestCount--;
+    DmConsumerRequestEnd(consumer, busLock, busIdle);
+    CHECK(!DmConsumerIsBusy(consumer));
+}
+
+// A call to an owner or a controller driver runs without the dependency lock
+// and without any bus lock. Only the DMA lock of a request that turns DMA on
+// and operation locks (of a controller or a regulator list) may be held.
+// operationLock, when not NULL, is the operation lock that must be held: the
+// one of the controller whose driver is called. A call from a device request
+// runs with that device busy.
+static void
+__CheckOwnerCallLocks(const struct usched_mtx* operationLock)
+{
+    int held = operationLock == NULL;
+
+    CHECK(!__DependencyLockHeld());
+    for (unsigned int i = 0; i < g_lockCount; i++) {
+        CHECK(g_locks[i] != &g_dmDevicesLock);
+        for (unsigned int j = 0; j < g_busLocksSeenCount; j++) {
+            CHECK(g_locks[i] != g_busLocksSeen[j]);
+        }
+        if (g_locks[i] == operationLock) {
+            held = 1;
+        }
+    }
+    CHECK(held);
+    if (g_runningRequestCount != 0) {
+        CHECK(DmConsumerIsBusy(g_runningRequests[g_runningRequestCount - 1]));
+    }
+}
+
+// The controller whose driver gets requests for a device ID. The test runs
+// on one thread, so it walks the list without the dependency lock.
+static struct DmController*
+__ControllerOfDevice(uuid_t deviceId)
+{
+    for (struct DmController* controller = DmControllerNext(NULL); controller != NULL;
+         controller = DmControllerNext(controller)) {
+        if (controller->Target.DeviceId == deviceId) {
+            return controller;
+        }
+    }
+    return NULL;
 }
 
 struct usched_mtx g_dmDmaLock;
@@ -511,15 +779,13 @@ OSDeviceIOCtl2(
 }
 
 // This suite isolates platform callbacks. The native service suite exercises
-// kernel binding checks. Keep assignment validation at the control boundary.
-oserr_t DmDmaCheckControlLocked(uuid_t id, uint64_t principal, bool enableDma)
+// kernel binding checks. Keep assignment validation at the control boundary:
+// a request that turns DMA on gets the driver check of devices.c only, and
+// must hold the DMA lock for it.
+oserr_t DmDmaCheckControlLocked(uuid_t id, uint64_t principal)
 {
-    DmDevice_t* device = DmDeviceFindLocked(id);
-    (void)enableDma;
-    if (device == NULL) return OS_ENOENT;
-    if (device->State == DmDeviceRemoving) return OS_EBUSY;
-    return device->DriverPrincipal == principal && device->DriverId != UUID_INVALID
-        ? OS_EOK : OS_EPERMISSIONS;
+    CHECK(g_lockCount == 1 && g_locks[0] == &g_dmDmaLock);
+    return DmDeviceCheckDriver(id, principal);
 }
 oserr_t DmDmaCheckAssignmentLocked(uuid_t id, uint64_t principal)
 { (void)id; (void)principal; return OS_EOK; }
@@ -548,10 +814,11 @@ DmDriverFind(uuid_t id, struct DriverIdentification* identification)
 oserr_t
 DmDriverControllerManifest(uuid_t driverHandle, struct DriverControllerManifest* manifest)
 {
-    // deviced takes this lookup with the DMA lock, the bus lock and the
-    // dependency lock held. It must not need any other lock, and it is only
-    // asked about a known driver.
-    CHECK(g_lockCount == 3 && g_locks[0] == &g_dmDmaLock && g_locks[2] == &g_dependencyLock);
+    // deviced takes this lookup during a controller enable, with the device
+    // busy and only the dependency lock held: not the bus lock, and not the
+    // DMA lock, as the enable does not turn DMA on. The lookup must not need
+    // any other lock, and it is only asked about a known driver.
+    CHECK(g_lockCount == 1 && g_locks[0] == &g_dependencyLock);
     CHECK(driverHandle != UUID_INVALID && manifest != NULL);
     g_manifestLookups++;
     if (g_manifestStatus != OS_EOK) {
@@ -576,7 +843,10 @@ DmDriverAnyMatches(const struct DriverIdentification* identification)
 oserr_t
 DeviceIoCreateMemory(DeviceIo_t* io, uintptr_t physical, size_t length)
 {
-    CHECK(g_lockCount == 2 && g_locks[0] == &g_dmDmaLock && g_locks[1] != &g_dmDevicesLock);
+    // The resources request maps the registers with its device busy and no
+    // lock held: not the bus lock, and not the DMA lock, as it does not turn
+    // DMA on.
+    CHECK(g_lockCount == 0);
     if (++g_ioCreated == g_failIo) {
         return OS_EOOM;
     }
@@ -904,8 +1174,6 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     unsigned int          bindings;
     unsigned int          created;
     enum DeviceStage activation = DevicePrepare;
-    struct DeviceEthernetConfiguration ethernet;
-    uint32_t reset = 0;
 
     g_expectedDevices = __InventoryCount(bus);
     CHECK(PlatformBusPublish(bus) == OS_EOK);
@@ -922,16 +1190,14 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     }
     __ControllerMatchedDevices(bus);
     entry = __FindCompatible(bus, "brcm,bcm2711-genet-v5");
-    if (entry != NULL) {
-        CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_ETHERNET_CONFIG,
-            &ethernet, sizeof(ethernet)) == OS_EOK);
-        CHECK(ethernet.Mode == DeviceEthernetRgmiiRxId && ethernet.PhyAddress == 1);
+    if (entry != NULL && entry->Binding == PlatformBindingWaiting) {
+        // Only the variant with a reset line on the PHY makes GENET wait.
+        __GenetResetLine(bus, entry);
+    } else if (entry != NULL) {
+        // GENET has no plan, so it prepares and stops without asking an
+        // owner. Its driver reads its PHY from its own firmware node.
         CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
             &activation, sizeof(activation)) == OS_EOK);
-        CHECK(DmHandleIoctl(2, entry->DeviceId, OSIOCTLREQUEST_ETHERNET_PHY_RESET,
-            &reset, sizeof(reset)) == OS_EPERMISSIONS);
-        CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_ETHERNET_PHY_RESET,
-            &reset, sizeof(reset)) == OS_EOK);
         activation = DeviceStop;
         CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
             &activation, sizeof(activation)) == OS_EOK);
@@ -1012,6 +1278,11 @@ __Exercise(struct PlatformBus* bus, int synthetic)
         __DisplayStopSynthetic(bus);
         __SupplySynthetic(bus);
         __FirmwareNodeSynthetic(bus);
+        __GpioLineSynthetic(bus);
+        __NativeRequestGate(bus, __FindCompatible(bus, "test,dependent"), entry,
+            __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
+        __NativeDriverLost(bus, entry, __FindCompatible(bus, "test,dependent"),
+            __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
         registered = DmDeviceFindLocked(entry->DeviceId);
         registered->ActiveRequests++;
         CHECK(PlatformBusDestroy(bus) == OS_EBUSY);

@@ -3,10 +3,13 @@
 
 Compiles the BCM2711 backend, BCM2712 backend, AVI/mode helpers and module
 storage.c directly with Clang, AddressSanitizer and UndefinedBehaviorSanitizer.
-The module's platform.c, service.c and interrupt.c are built unchanged against
-the stand-ins of module_host.c. Their syslog client header is made by the local
-gracht generator from protocols/syslog.gr. Also checks AArch64 cross-compilation
-of the hardware sources and of those module files when VALICC is available.
+The module's platform.c, service.c, interrupt.c, render.c, render_wait.c,
+record_futex.c and session_handle.c are built unchanged against the
+stand-ins of module_host.c, once with module_test.c, once with render_test.c
+and once with session_handle_test.c. Their client headers (syslog, deviced, the graphics
+contract and the process service that os/convert/grants.h needs) are made by
+the local gracht generator. Also checks AArch64 cross-compilation of the
+hardware sources and of those module files when VALICC is available.
 With --mutation-check, injects targeted faults into a temporary copy and
 verifies that the named test fails for each fault.
 """
@@ -35,6 +38,18 @@ MODULE_SOURCES = [
     'module/platform.c',
     'module/service.c',
     'module/interrupt.c',
+    'module/render.c',
+    'module/render_wait.c',
+    'module/record_futex.c',
+    'module/session_handle.c',
+]
+
+# The protocols whose client headers the module files include.
+CLIENT_PROTOCOLS = [
+    'protocols/syslog.gr',
+    'protocols/device.gr',
+    'protocols/process.gr',
+    'protocols/contracts/graphics.gr',
 ]
 
 HW_SOURCES = [
@@ -190,6 +205,76 @@ MUTATIONS = {
         'new': '0U;',
         'fails': ['bcm2712'],
     },
+    'hdmi5-second-vid-ctl-write-not-read-again': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hd, HDMI5_HD_VID_CTL, &vidctl)) {\n'
+               '        return __Failed(hw, "video start", OS_EDEVFAULT);\n'
+               '    }\n'
+               '    vidctl &= ~HDMI5_HD_VID_CTL_BLANKPIX;\n',
+        'new': '    vidctl &= ~HDMI5_HD_VID_CTL_BLANKPIX;\n',
+        'fails': ['bcm2711'],
+    },
+    'hdmi6-second-vid-ctl-write-not-read-again': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hd, HDMI6_HD_VID_CTL, &vidctl)) {\n'
+               '        return __Failed(hw, "video start", OS_EDEVFAULT);\n'
+               '    }\n'
+               '    vidctl &= ~HDMI6_HD_VID_CTL_BLANKPIX;\n',
+        'new': '    vidctl &= ~HDMI6_HD_VID_CTL_BLANKPIX;\n',
+        'fails': ['bcm2712'],
+    },
+    'hdmi5-avi-written-while-slot-sends': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
+        'new': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n    }',
+        'fails': ['bcm2711'],
+    },
+    'hdmi5-avi-busy-slot-fails-start': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
+        'new': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
+        'fails': ['bcm2711'],
+    },
+    'hdmi5-avi-not-sent-fails-start': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'did not send the AVI packet within %u ms, going on",\n'
+               '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n    }',
+        'new': 'did not send the AVI packet within %u ms, going on",\n'
+               '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
+        'fails': ['bcm2711'],
+    },
+    'hdmi5-avi-wait-reads-packet-word': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'HDMI5_RAM_PACKET_STATUS, &status)',
+        'new': 'HDMI5_RAM_PACKET_CONFIG, &status)',
+        'fails': ['bcm2711'],
+    },
+    'hdmi6-avi-written-while-slot-sends': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_EOK;\n    }',
+        'new': '                      __HDMI6_PACKET_TIMEOUT_MS);\n    }',
+        'fails': ['bcm2712'],
+    },
+    'hdmi6-avi-busy-slot-fails-start': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_EOK;\n    }',
+        'new': '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_ETIMEOUT;\n    }',
+        'fails': ['bcm2712'],
+    },
+    'hdmi6-avi-not-sent-fails-start': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'did not send the AVI packet within %u ms, going on",\n'
+               '                      __HDMI6_PACKET_TIMEOUT_MS);\n    }',
+        'new': 'did not send the AVI packet within %u ms, going on",\n'
+               '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_ETIMEOUT;\n    }',
+        'fails': ['bcm2712'],
+    },
+    'hdmi6-avi-wait-reads-packet-word': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'HDMI6_RAM_PACKET_STATUS, &status)',
+        'new': 'HDMI6_RAM_PACKET_CONFIG, &status)',
+        'fails': ['bcm2712'],
+    },
     'hdmi6-clears-enable-hang-bug': {
         'file': 'hardware/bcm2712/hdmi6.c',
         'old': 'vidctl | HDMI6_HD_VID_CTL_CLRRGB | HDMI6_HD_VID_CTL_BLANKPIX)) {',
@@ -225,6 +310,45 @@ MUTATIONS = {
         'old': 'if (receiver == UUID_INVALID || receiver > UINT32_MAX) {',
         'new': 'if (receiver > UINT32_MAX) {',
         'fails': ['storage'],
+    },
+    'storage-share-specific-target': {
+        'file': 'module/storage.c',
+        'old': '.TargetType = GrantTokenTargetTypeAny,',
+        'new': '.TargetType = GrantTokenTargetTypeSpecific,',
+        'fails': ['storage'],
+    },
+    'storage-share-read-only': {
+        'file': 'module/storage.c',
+        'old': ('        .TargetGlobalHandleID = UUID_INVALID,\n'
+                '        .Scope = GrantTokenScopeRead | GrantTokenScopeWrite,'),
+        'new': '        .TargetGlobalHandleID = UUID_INVALID,\n        .Scope = GrantTokenScopeRead,',
+        'fails': ['storage'],
+    },
+    'storage-share-wrong-storage': {
+        'file': 'module/storage.c',
+        'old': '    return DMABufferStorageId(image->Buffer);\n}',
+        'new': '    return image->ShmHandle.ID;\n}',
+        'fails': ['storage'],
+    },
+    'storage-share-after-release': {
+        'file': 'module/storage.c',
+        'old': 'if (image == NULL || tokenOut == NULL || image->ReleaseStep != BcmDisplayImageLive) {',
+        'new': 'if (image == NULL || tokenOut == NULL) {',
+        'fails': ['storage'],
+    },
+    'storage-unshare-hides-failure': {
+        'file': 'module/storage.c',
+        'old': ('              token->ExportGlobalHandleID, status);\n'
+                '        return status;'),
+        'new': '              token->ExportGlobalHandleID, status);',
+        'fails': ['storage'],
+    },
+    'module-share-skips-check': {
+        'file': 'module/service.c',
+        'old': ('    if (storage == NULL || storage->Storage == NULL) {\n        return OS_EINVALPARAMS;\n    }\n'
+                '    return BcmDisplayStorageShare('),
+        'new': '    return BcmDisplayStorageShare(',
+        'fails': ['module'],
     },
     'storage-skip-revoke-on-destroy': {
         'file': 'module/storage.c',
@@ -310,8 +434,8 @@ MUTATIONS = {
     # Fix 2: the two HDMI waits warn and go on.
     'hdmi5-active-timeout-fails': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': '                      __HDMI5_ACTIVE_TIMEOUT_MS);\n    }',
-        'new': '                      __HDMI5_ACTIVE_TIMEOUT_MS);\n        return OS_ETIMEOUT;\n    }',
+        'old': '            __HDMI5_ACTIVE_TIMEOUT_MS\n        );\n    }',
+        'new': '            __HDMI5_ACTIVE_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
         'fails': ['bcm2711'],
     },
     'hdmi5-recenter-timeout-fails': {
@@ -645,19 +769,806 @@ MUTATIONS = {
         'new': 'vsnprintf(text + used, size, format, args);',
         'fails': ['bcm2711'],
     },
+    # Stage 4 of the render wait design: the render sources of render.c.
+    'render-attach-calls-graphics': {
+        'file': 'module/render.c',
+        'old': ('    usched_cnd_notify_all(&device->Render.Changed);\n'
+                '    usched_mtx_unlock(&device->Render.Lock);\n    return OS_EOK;\n}'),
+        'new': ('    usched_cnd_notify_all(&device->Render.Changed);\n'
+                '    usched_mtx_unlock(&device->Render.Lock);\n'
+                '    (void)BcmDisplayRenderSetupNext(device);\n    return OS_EOK;\n}'),
+        'fails': ['render'],
+    },
+    'render-attach-after-stop': {
+        'file': 'module/render.c',
+        'old': ('    if (device->Render.State != BcmDisplaySetupRunning) {\n'
+                '        usched_mtx_unlock(&device->Render.Lock);\n'
+                '        WARNING(__SOURCE_FORMAT "the module unloads, the render source is refused"'),
+        'new': ('    if (false) {\n'
+                '        usched_mtx_unlock(&device->Render.Lock);\n'
+                '        WARNING(__SOURCE_FORMAT "the module unloads, the render source is refused"'),
+        'fails': ['render'],
+    },
+    'render-report-without-module-lock': {
+        'file': 'module/render.c',
+        'old': '    usched_mtx_lock(device->ModuleLock);\n    if (device->Display == NULL) {',
+        'new': '    if (device->Display == NULL) {',
+        'fails': ['render'],
+    },
+    'render-failure-not-reported': {
+        'file': 'module/render.c',
+        'old': '        result = DisplayServiceRenderSourceDone(device->Display, &key, NULL, 0, status);',
+        'new': '        result = OS_EOK;',
+        'fails': ['render'],
+    },
+    'render-report-without-generation': {
+        'file': 'module/render.c',
+        'old': 'result = DisplayServiceRenderSourceDone(device->Display, &key, source, generation, OS_EOK);',
+        'new': 'result = DisplayServiceRenderSourceDone(device->Display, &key, source, 0, OS_EOK);',
+        'fails': ['render'],
+    },
+    'render-device-events-not-asked': {
+        'file': 'module/render.c',
+        'old': '    status = __AskForDeviceEvents(device, source);\n',
+        'new': '    (void)__AskForDeviceEvents;\n    status = OS_EOK;\n',
+        'fails': ['render'],
+    },
+    'render-device-events-asked-each-time': {
+        'file': 'module/render.c',
+        'old': ('    if (device->Render.DeviceEvents == BcmDisplayDeviceEventsAsked) {\n'
+                '        return OS_EOK;\n'
+                '    }\n'),
+        'new': '',
+        'fails': ['render'],
+    },
+    'render-device-events-failure-remembered-as-asked': {
+        'file': 'module/render.c',
+        'old': ('    result = sys_device_subscribe(GetGrachtClient(), &msg.base);\n'
+                '    if (result != 0) {\n'),
+        'new': ('    result = sys_device_subscribe(GetGrachtClient(), &msg.base);\n'
+                '    device->Render.DeviceEvents = BcmDisplayDeviceEventsAsked;\n'
+                '    if (result != 0) {\n'),
+        'fails': ['render'],
+    },
+    'render-device-events-failure-ignored': {
+        'file': 'module/render.c',
+        'old': ('        ERROR(__SOURCE_FORMAT "asking deviced for its device events failed: %i", '
+                '__SOURCE_ARGS(source), result);\n'
+                '        return OS_EPROTOCOL;\n'),
+        'new': ('        ERROR(__SOURCE_FORMAT "asking deviced for its device events failed: %i", '
+                '__SOURCE_ARGS(source), result);\n'
+                '        return OS_EOK;\n'),
+        'fails': ['render'],
+    },
+    'render-search-noted-after-send': {
+        'file': 'module/render.c',
+        'old': ('    usched_mtx_lock(&device->Render.Lock);\n'
+                '    device->Render.Search = BcmDisplaySearchWaiting;\n'
+                '    device->Render.SearchDeviceId = source->GraphicsDeviceId;\n'
+                '    device->Render.FoundDriverId = UUID_INVALID;\n'
+                '    usched_mtx_unlock(&device->Render.Lock);\n\n'
+                '    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &msg.base, SERVICE_CTT_GRAPHICS_ID);\n'),
+        'new': ('    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &msg.base, SERVICE_CTT_GRAPHICS_ID);\n'
+                '    usched_mtx_lock(&device->Render.Lock);\n'
+                '    device->Render.Search = BcmDisplaySearchWaiting;\n'
+                '    device->Render.SearchDeviceId = source->GraphicsDeviceId;\n'
+                '    device->Render.FoundDriverId = UUID_INVALID;\n'
+                '    usched_mtx_unlock(&device->Render.Lock);\n'),
+        'fails': ['render'],
+    },
+    'render-event-any-device': {
+        'file': 'module/render.c',
+        'old': 'if (device->Render.Search == BcmDisplaySearchWaiting && device->Render.SearchDeviceId == deviceId) {',
+        'new': 'if (device->Render.Search == BcmDisplaySearchWaiting) {',
+        'fails': ['render'],
+    },
+    'render-late-event-taken': {
+        'file': 'module/render.c',
+        'old': 'if (device->Render.Search == BcmDisplaySearchWaiting && device->Render.SearchDeviceId == deviceId) {',
+        'new': 'if (device->Render.SearchDeviceId == deviceId) {',
+        'fails': ['render'],
+    },
+    'render-other-protocol-taken': {
+        'file': 'module/render.c',
+        'old': '    if (protocolId != SERVICE_CTT_GRAPHICS_ID) {\n        return;\n    }\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'render-await-without-limit': {
+        'file': 'module/render.c',
+        'old': '                                         BCM_DISPLAY_GRAPHICS_CALL_TIMEOUT_MS);',
+        'new': '                                         0);',
+        'fails': ['render'],
+    },
+    'render-late-answer-kept': {
+        'file': 'module/render.c',
+        'old': '    RequestAbandon(context, request);\n',
+        'new': '    (void)request;\n',
+        'fails': ['render'],
+    },
+    'render-new-session-each-attach': {
+        'file': 'module/render.c',
+        'old': ('        if (session->State == BcmDisplayGraphicsSessionOpen && session->DeviceId == graphicsDeviceId) {\n'
+                '            return session;\n        }\n'),
+        'new': '',
+        'fails': ['render'],
+    },
+    'render-session-never-closed': {
+        'file': 'module/render.c',
+        'old': '        if (session->State != BcmDisplayGraphicsSessionOpen) {\n            continue;\n        }\n',
+        'new': '        if (true) {\n            continue;\n        }\n',
+        'fails': ['render'],
+    },
+    'render-zero-generation-accepted': {
+        'file': 'module/render.c',
+        'old': '    if (generation == 0) {',
+        'new': '    if (false) {',
+        'fails': ['render'],
+    },
+    'render-short-token-accepted': {
+        'file': 'module/render.c',
+        'old': '    if (token.Options.Data.SHM.Length < sizeof(GraphicsProgressRecord_t)) {',
+        'new': '    if (false) {',
+        'fails': ['render'],
+    },
+    'render-record-mapped-writable': {
+        'file': 'module/render.c',
+        'old': 'sizeof(GraphicsProgressRecord_t), SHM_ACCESS_READ);',
+        'new': 'sizeof(GraphicsProgressRecord_t), SHM_ACCESS_READ | SHM_ACCESS_WRITE);',
+        'fails': ['render'],
+    },
+    'render-map-failure-keeps-attachment': {
+        'file': 'module/render.c',
+        'old': ('        ERROR(__SOURCE_FORMAT "mapping the progress record failed: %u", __SOURCE_ARGS(source), status);\n'
+                '        __ReleaseRecord(device, source);\n'),
+        'new': '        ERROR(__SOURCE_FORMAT "mapping the progress record failed: %u", __SOURCE_ARGS(source), status);\n',
+        'fails': ['render'],
+    },
+    'render-stopped-display-keeps-record': {
+        'file': 'module/render.c',
+        'old': '        if (source->Record != NULL) {\n            __ReleaseRecord(device, source);\n        }\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'render-no-address-keeps-attachment': {
+        'file': 'module/render.c',
+        'old': ('after the mapping", __SOURCE_ARGS(source));\n'
+                '        __ReleaseRecord(device, source);\n'),
+        'new': 'after the mapping", __SOURCE_ARGS(source));\n',
+        'fails': ['render'],
+    },
+    'render-wrong-version-keeps-attachment': {
+        'file': 'module/render.c',
+        'old': ('              __SOURCE_ARGS(source), record->Version, GRAPHICS_PROGRESS_RECORD_VERSION);\n'
+                '        __ReleaseRecord(device, source);\n'),
+        'new': '              __SOURCE_ARGS(source), record->Version, GRAPHICS_PROGRESS_RECORD_VERSION);\n',
+        'fails': ['render'],
+    },
+    'render-wrong-generation-keeps-attachment': {
+        'file': 'module/render.c',
+        'old': ('(unsigned long long)record->SessionGeneration, (unsigned long long)generation);\n'
+                '        __ReleaseRecord(device, source);\n'),
+        'new': '(unsigned long long)record->SessionGeneration, (unsigned long long)generation);\n',
+        'fails': ['render'],
+    },
+    'render-stopped-display-releases-twice': {
+        'file': 'module/render.c',
+        'old': '        if (source->Record != NULL) {\n            __ReleaseRecord(device, source);\n        }\n',
+        'new': ('        if (source->Record != NULL) {\n            __ReleaseRecord(device, source);\n'
+                '            __ReleaseRecord(device, source);\n        }\n'),
+        'fails': ['render'],
+    },
+    'render-version-unchecked': {
+        'file': 'module/render.c',
+        'old': '    if (record->Version != GRAPHICS_PROGRESS_RECORD_VERSION) {\n        ERROR(__SOURCE_FORMAT "the progress record has layout',
+        'new': '    if (false) {\n        ERROR(__SOURCE_FORMAT "the progress record has layout',
+        'fails': ['render'],
+    },
+    'render-generation-unchecked': {
+        'file': 'module/render.c',
+        'old': '    if (record->SessionGeneration != generation) {',
+        'new': '    if (false) {',
+        'fails': ['render'],
+    },
+    'render-read-ignores-version': {
+        'file': 'module/render.c',
+        'old': '    if (record->Version != GRAPHICS_PROGRESS_RECORD_VERSION) {\n        ERROR(__SOURCE_FORMAT "the progress record changed',
+        'new': '    if (false) {\n        ERROR(__SOURCE_FORMAT "the progress record changed',
+        'fails': ['render'],
+    },
+    'render-read-wrong-field': {
+        'file': 'module/render.c',
+        'old': 'progressOut->EndedThrough = atomic_load_explicit(&record->EndedThrough, memory_order_acquire);',
+        'new': 'progressOut->EndedThrough = atomic_load_explicit(&record->AcceptedThrough, memory_order_acquire);',
+        'fails': ['render'],
+    },
+    'render-destroy-keeps-record': {
+        'file': 'module/render.c',
+        'old': '    __ReleaseRecord(device, source);\n    free(source);\n}',
+        'new': '    (void)device;\n    free(source);\n}',
+        'fails': ['render'],
+    },
+    'render-stop-not-checked': {
+        'file': 'module/render.c',
+        'old': '    if (!__Stopping(device)) {\n        return OS_EOK;\n    }',
+        'new': '    if (true || !__Stopping(device)) {\n        return OS_EOK;\n    }',
+        'fails': ['render'],
+    },
+    'render-stop-leaves-queue': {
+        'file': 'module/render.c',
+        'old': '        done = device->Render.QueueHead == NULL;',
+        'new': '        done = device->Render.State != BcmDisplaySetupRunning;',
+        'fails': ['render'],
+    },
+    'render-search-ignores-stop': {
+        'file': 'module/render.c',
+        'old': 'while (device->Render.Search == BcmDisplaySearchWaiting && device->Render.State == BcmDisplaySetupRunning) {',
+        'new': 'while (device->Render.Search == BcmDisplaySearchWaiting) {',
+        'fails': ['render'],
+    },
+    'render-held-no-wake': {
+        'file': 'module/render.c',
+        'old': '    if (device->WakeWorker != NULL) {\n        device->WakeWorker();\n    }\n}\n\nstatic const',
+        'new': '    (void)device;\n}\n\nstatic const',
+        'fails': ['render'],
+    },
+    # Stage 4: the worker report of service.c.
+    'service-no-render-sources': {
+        'file': 'module/service.c',
+        'old': '        .RenderSources = BcmDisplayRenderSourceOps(),\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'service-no-render-progress': {
+        'file': 'module/service.c',
+        'old': '    status = DisplayServiceRenderProgress(device->Display, now);\n',
+        'new': '    status = OS_EOK;\n',
+        'fails': ['render'],
+    },
+    'service-render-progress-wrong-time': {
+        'file': 'module/service.c',
+        'old': '    status = DisplayServiceRenderProgress(device->Display, now);\n',
+        'new': '    status = DisplayServiceRenderProgress(device->Display, now - BCM_DISPLAY_POLL_PERIOD_NS);\n',
+        'fails': ['render'],
+    },
+    'service-render-progress-before-list-report': {
+        'file': 'module/service.c',
+        'old': '    __CountFrames(device, frames, now);\n',
+        'new': '    __CountFrames(device, frames, now);\n    (void)DisplayServiceRenderProgress(device->Display, now);\n',
+        'fails': ['render'],
+    },
+    # Stage 5 changed these two: the worker polls a held present only when
+    # the render wait job does not work.
+    'service-no-poll-while-held': {
+        'file': 'module/service.c',
+        'old': '    return !BcmDisplayRenderWaitWorks(device);',
+        'new': '    return false;',
+        'fails': ['render'],
+    },
+    'service-poll-always': {
+        'file': 'module/service.c',
+        'old': ('    if (!DisplayServiceRenderWaiting(device->Display, &wait)) {\n'
+                '        return false;\n'
+                '    }\n'
+                '    return !BcmDisplayRenderWaitWorks(device);'),
+        'new': '    (void)DisplayServiceRenderWaiting(device->Display, &wait);\n    return true;',
+        'fails': ['render'],
+    },
+    # Stage 5 of the render wait design: the render wait job (render_wait.c)
+    # and the futex calls on the record (record_futex.c).
+    'futex-wait-private': {
+        'file': 'module/record_futex.c',
+        'old': '    parameters.Flags = FUTEX_FLAG_WAIT;',
+        'new': '    parameters.Flags = FUTEX_FLAG_WAIT | FUTEX_FLAG_PRIVATE;',
+        'fails': ['render'],
+    },
+    'futex-wait-reads-again': {
+        'file': 'module/record_futex.c',
+        'old': '    parameters.Expected0 = (int)seen;',
+        'new': '    parameters.Expected0 = (int)atomic_load(&record->Changes);\n    (void)seen;',
+        'fails': ['render'],
+    },
+    'futex-wait-without-deadline': {
+        'file': 'module/record_futex.c',
+        'old': '    parameters.Deadline = &until;',
+        'new': '    parameters.Deadline = NULL;\n    (void)until;',
+        'fails': ['render'],
+    },
+    'futex-wake-private': {
+        'file': 'module/record_futex.c',
+        'old': '    parameters.Flags = FUTEX_FLAG_WAKE;',
+        'new': '    parameters.Flags = FUTEX_FLAG_WAKE | FUTEX_FLAG_PRIVATE;',
+        'fails': ['render'],
+    },
+    'wait-blocks-unit': {
+        'file': 'module/render_wait.c',
+        'old': 'wait.Changes, wait.Deadline, __tls_current()->async_context);',
+        'new': 'wait.Changes, wait.Deadline, NULL);',
+        'fails': ['render'],
+    },
+    'wait-stale-value': {
+        'file': 'module/render_wait.c',
+        'old': 'status = BcmDisplayRecordWait(record, wait.Changes, wait.Deadline,',
+        'new': 'status = BcmDisplayRecordWait(record, wait.Changes - 1U, wait.Deadline,',
+        'fails': ['render'],
+    },
+    'wait-wrong-deadline': {
+        'file': 'module/render_wait.c',
+        'old': 'status = BcmDisplayRecordWait(record, wait.Changes, wait.Deadline,',
+        'new': 'status = BcmDisplayRecordWait(record, wait.Changes, wait.Deadline + BCM_DISPLAY_POLL_PERIOD_NS,',
+        'fails': ['render'],
+    },
+    'wait-holds-module-lock': {
+        'file': 'module/render_wait.c',
+        'old': ('    usched_mtx_unlock(device->ModuleLock);\n\n'
+                '    // No lock is held while the job waits'),
+        'new': '\n    // No lock is held while the job waits',
+        'fails': ['render'],
+    },
+    'wait-no-worker-wake': {
+        'file': 'module/render_wait.c',
+        'old': '    job->State = BcmDisplayRenderWaitIdle;\n    __WakeWorker(device);\n}',
+        'new': '    job->State = BcmDisplayRenderWaitIdle;\n}',
+        'fails': ['render'],
+    },
+    'wait-unseen-present-no-worker-wake': {
+        'file': 'module/render_wait.c',
+        'old': '        job->State = BcmDisplayRenderWaitIdle;\n        __WakeWorker(device);\n',
+        'new': '        job->State = BcmDisplayRenderWaitIdle;\n',
+        'fails': ['render'],
+    },
+    'wait-failure-keeps-futex': {
+        'file': 'module/render_wait.c',
+        'old': '        device->RenderWait.State = BcmDisplayRenderWaitFailed;\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-failure-logged-twice': {
+        'file': 'module/render_wait.c',
+        'old': ('    if (device->RenderWait.State == BcmDisplayRenderWaitFailed) {\n'
+                '        return;\n'
+                '    }\n'
+                '    ERROR('),
+        'new': '    ERROR(',
+        'fails': ['render'],
+    },
+    'wait-failure-no-worker-wake': {
+        'file': 'module/render_wait.c',
+        'old': ('    if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '        __WakeWorker(device);\n'
+                '        return;\n'
+                '    }\n'),
+        'new': ('    if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '        return;\n'
+                '    }\n'),
+        'fails': ['render'],
+    },
+    'wait-ended-ignores-stop': {
+        'file': 'module/render_wait.c',
+        'old': ('    // The unload ended the wait.\n'
+                '    if (job->State == BcmDisplayRenderWaitStopping) {\n'
+                '        return;\n'
+                '    }\n'),
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-new-look-wakes-worker': {
+        'file': 'module/render_wait.c',
+        'old': '    if (job->State == BcmDisplayRenderWaitLooking) {\n        return;\n    }\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-released-source-wakes-worker': {
+        'file': 'module/render_wait.c',
+        'old': ('    if (job->Source == NULL) {\n'
+                '        if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '            __WakeWorker(device);\n'
+                '        } else {\n'
+                '            job->State = BcmDisplayRenderWaitLooking;\n'
+                '        }\n'
+                '        return;\n'
+                '    }\n'),
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-error-before-released-source': {
+        'file': 'module/render_wait.c',
+        'old': ('    if (job->Source == NULL) {\n'
+                '        if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '            __WakeWorker(device);\n'
+                '        } else {\n'
+                '            job->State = BcmDisplayRenderWaitLooking;\n'
+                '        }\n'
+                '        return;\n'
+                '    }\n'
+                '    if (status != OS_EOK && status != OS_EINTERRUPTED && status != OS_ETIMEOUT) {\n'
+                '        __Fail(device, name, "waiting on the progress record", status);\n'
+                '    }\n'),
+        'new': ('    if (status != OS_EOK && status != OS_EINTERRUPTED && status != OS_ETIMEOUT) {\n'
+                '        __Fail(device, name, "waiting on the progress record", status);\n'
+                '    }\n'
+                '    if (job->Source == NULL) {\n'
+                '        if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '            __WakeWorker(device);\n'
+                '        } else {\n'
+                '            job->State = BcmDisplayRenderWaitLooking;\n'
+                '        }\n'
+                '        return;\n'
+                '    }\n'),
+        'fails': ['render'],
+    },
+    'wait-released-failed-no-worker-wake': {
+        'file': 'module/render_wait.c',
+        'old': ('        if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '            __WakeWorker(device);\n'
+                '        } else {\n'),
+        'new': ('        if (job->State == BcmDisplayRenderWaitFailed) {\n'
+                '        } else {\n'),
+        'fails': ['render'],
+    },
+    'wait-fail-leaves-stopping': {
+        'file': 'module/render_wait.c',
+        'old': ('    if (device->RenderWait.State != BcmDisplayRenderWaitStopping) {\n'
+                '        device->RenderWait.State = BcmDisplayRenderWaitFailed;\n'
+                '    }\n'),
+        'new': '    device->RenderWait.State = BcmDisplayRenderWaitFailed;\n',
+        'fails': ['render'],
+    },
+    'wait-wake-without-waiter-fails': {
+        'file': 'module/render_wait.c',
+        'old': '    if (status != OS_EOK && status != OS_ENOENT) {\n        __Fail(device, &name, call, status);',
+        'new': '    if (status != OS_EOK) {\n        __Fail(device, &name, call, status);',
+        'fails': ['render'],
+    },
+    'wait-stepped-ignores-source': {
+        'file': 'module/render_wait.c',
+        'old': 'if (held && wait.Source == job->Source && wait.Deadline == job->Deadline) {',
+        'new': 'if (held && wait.Deadline == job->Deadline) {',
+        'fails': ['render'],
+    },
+    'wait-note-every-wake': {
+        'file': 'module/render_wait.c',
+        'old': '        job->WakeNote = BcmDisplayRecordWakeLogged;\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-no-note': {
+        'file': 'module/render_wait.c',
+        'old': '    if (status == OS_EOK && job->WakeNote == BcmDisplayRecordWakeNotLogged) {',
+        'new': '    if (false && job->WakeNote == BcmDisplayRecordWakeNotLogged) {',
+        'fails': ['render'],
+    },
+    'wait-stepped-no-look': {
+        'file': 'module/render_wait.c',
+        'old': '            job->State = BcmDisplayRenderWaitLooking;\n            usched_cnd_notify_one(&job->Changed);\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-stepped-no-wake': {
+        'file': 'module/render_wait.c',
+        'old': '    __WakeJob(device, job->Source, "waking the job for a new look");\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-stepped-wakes-same-present': {
+        'file': 'module/render_wait.c',
+        'old': '    if (held && wait.Source == job->Source && wait.Deadline == job->Deadline) {',
+        'new': '    if (false) {',
+        'fails': ['render'],
+    },
+    'wait-forget-no-wake': {
+        'file': 'module/render_wait.c',
+        'old': '    __WakeJob(device, source, "waking the job before the record is released");\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-forget-keeps-source': {
+        'file': 'module/render_wait.c',
+        'old': '    __WakeJob(device, source, "waking the job before the record is released");\n    job->Source = NULL;\n',
+        'new': '    __WakeJob(device, source, "waking the job before the record is released");\n',
+        'fails': ['render'],
+    },
+    'wait-forget-any-record': {
+        'file': 'module/render_wait.c',
+        'old': '    if (job->Source != source) {\n        return;\n    }',
+        'new': '    if (job->Source == NULL) {\n        return;\n    }',
+        'fails': ['render'],
+    },
+    'wait-stop-no-wake': {
+        'file': 'module/render_wait.c',
+        'old': '        status = BcmDisplayRecordWake(job->Source->Record);\n',
+        'new': '        status = OS_EOK;\n',
+        'fails': ['render'],
+    },
+    'wait-stop-not-noted': {
+        'file': 'module/render_wait.c',
+        'old': '    job->State = BcmDisplayRenderWaitStopping;\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    'wait-works-after-failure': {
+        'file': 'module/render_wait.c',
+        'old': ('    return device->RenderWait.State != BcmDisplayRenderWaitFailed &&\n'
+                '           device->RenderWait.State != BcmDisplayRenderWaitStopping;'),
+        'new': '    return device->RenderWait.State != BcmDisplayRenderWaitStopping;',
+        'fails': ['render'],
+    },
+    'render-release-before-forget': {
+        'file': 'module/render.c',
+        'old': ('    if (source->Record != NULL) {\n'
+                '        BcmDisplayRenderWaitForget(device, source);\n'
+                '    }\n'
+                '    source->Record = NULL;\n'
+                '    status = SHMRelease(&source->RecordHandle);\n'),
+        'new': ('    status = SHMRelease(&source->RecordHandle);\n'
+                '    if (source->Record != NULL) {\n'
+                '        BcmDisplayRenderWaitForget(device, source);\n'
+                '    }\n'
+                '    source->Record = NULL;\n'),
+        'fails': ['render'],
+    },
+    'service-no-stepped': {
+        'file': 'module/service.c',
+        'old': '    BcmDisplayRenderWaitStepped(device);\n',
+        'new': '',
+        'fails': ['render'],
+    },
+    # The session handles (docs/display-session-end-design.md, stage 2).
+    'handles-token-after-release': {
+        'file': 'module/session_handle.c',
+        'old': '    status = OSGrantTokenCreate(resourceId, &options, &token);',
+        'new': ('    (void)OSHandleRelease(&firstReference);\n'
+                '    status = OSGrantTokenCreate(resourceId, &options, &token);'),
+        'fails': ['handles'],
+    },
+    'handles-first-reference-kept': {
+        'file': 'module/session_handle.c',
+        'old': '    status = OSHandleRelease(&firstReference);',
+        'new': '    status = OS_EOK;',
+        'fails': ['handles'],
+    },
+    'handles-token-reusable': {
+        'file': 'module/session_handle.c',
+        'old': '    options.Flags = GrantTokenFlagsSingleUse;',
+        'new': '    options.Flags = 0;',
+        'fails': ['handles'],
+    },
+    'handles-token-any-group': {
+        'file': 'module/session_handle.c',
+        'old': '    options.TargetGlobalHandleID = (uuid_t)principal;',
+        'new': '    options.TargetGlobalHandleID = (uuid_t)principal + 1U;',
+        'fails': ['handles'],
+    },
+    'handles-wide-principal': {
+        'file': 'module/session_handle.c',
+        'old': '    if (principal == 0 || principal > UINT32_MAX) {',
+        'new': '    if (principal == 0) {',
+        'fails': ['handles'],
+    },
+    'handles-failed-token-keeps-reference': {
+        'file': 'module/session_handle.c',
+        'old': '        undoStatus = OSHandleRelease(&firstReference);',
+        'new': '        undoStatus = OS_EOK;',
+        'fails': ['handles'],
+    },
+    'handles-failed-release-keeps-token': {
+        'file': 'module/session_handle.c',
+        'old': '        undoStatus = OSGrantTokenRevoke(token.ControlHandleID);',
+        'new': '        undoStatus = OS_EOK;',
+        'fails': ['handles'],
+    },
+    'handles-made-after-stop': {
+        'file': 'module/session_handle.c',
+        'old': ('    if (service->State != BcmDisplayHandleServiceRunning) {\n'
+                '        return OS_EBUSY;\n'
+                '    }'),
+        'new': '    (void)service;',
+        'fails': ['handles'],
+    },
+    'handles-revoke-nothing': {
+        'file': 'module/session_handle.c',
+        'old': '    return OSGrantTokenRevoke(handle->Token.ControlHandleID);',
+        'new': '    (void)handle;\n    return OS_EOK;',
+        'fails': ['handles'],
+    },
+    'handles-calls-without-device': {
+        'file': 'module/session_handle.c',
+        'old': '        .Context = device',
+        'new': '        .Context = NULL',
+        'fails': ['handles'],
+    },
+    'start-keeps-queue': {
+        'file': 'module/session_handle.c',
+        'old': ('        OSHandleDestroy(&service->CleanupQueue);\n'
+                '        return status;'),
+        'new': '        return status;',
+        'fails': ['handles'],
+    },
+    'start-keeps-registration': {
+        'file': 'module/session_handle.c',
+        'old': ('        OSHandleDestroy(&service->Registration);\n'
+                '        OSHandleDestroy(&service->CleanupQueue);\n'
+                '        return OS_EOOM;'),
+        'new': ('        OSHandleDestroy(&service->CleanupQueue);\n'
+                '        return OS_EOOM;'),
+        'fails': ['handles'],
+    },
+    'start-keeps-running': {
+        'file': 'module/session_handle.c',
+        'old': '        service->State = BcmDisplayHandleServiceNone;\n',
+        'new': '',
+        'fails': ['handles'],
+    },
+    'cleanup-one-read': {
+        'file': 'module/session_handle.c',
+        'old': '    } while (count != 0);',
+        'new': '    } while (false);',
+        'fails': ['handles'],
+    },
+    'cleanup-waits-with-lock': {
+        'file': 'module/session_handle.c',
+        'old': '    status = OSNotificationQueueWait(&service->CleanupQueue, &event, 1, 0, NULL, &eventCount, asyncContext);',
+        'new': ('    usched_mtx_lock(device->ModuleLock);\n'
+                '    status = OSNotificationQueueWait(&service->CleanupQueue, &event, 1, 0, NULL, &eventCount, asyncContext);\n'
+                '    usched_mtx_unlock(device->ModuleLock);'),
+        'fails': ['handles'],
+    },
+    'cleanup-blocking-wait': {
+        'file': 'module/session_handle.c',
+        'old': '&eventCount, asyncContext);',
+        'new': '&eventCount, NULL);',
+        'fails': ['handles'],
+    },
+    'cleanup-without-lock': {
+        'file': 'module/session_handle.c',
+        'old': ('    usched_mtx_lock(device->ModuleLock);\n'
+                '    if (device->SessionHandles.State != BcmDisplayHandleServiceRunning) {\n'
+                '        usched_mtx_unlock(device->ModuleLock);\n'
+                '        return false;\n'
+                '    }\n'
+                '    for (i = 0; i < count; i++) {'),
+        'new': ('    usched_mtx_lock(device->ModuleLock);\n'
+                '    if (device->SessionHandles.State != BcmDisplayHandleServiceRunning) {\n'
+                '        usched_mtx_unlock(device->ModuleLock);\n'
+                '        return false;\n'
+                '    }\n'
+                '    usched_mtx_unlock(device->ModuleLock);\n'
+                '    for (i = 0; i < count; i++) {'),
+        'fails': ['handles'],
+    },
+    'cleanup-read-failure-ends-job': {
+        'file': 'module/session_handle.c',
+        'old': ('            ERROR("bcm-display: reading the closed session handles failed: %u", status);\n'
+                '            return true;'),
+        'new': ('            ERROR("bcm-display: reading the closed session handles failed: %u", status);\n'
+                '            return false;'),
+        'fails': ['handles'],
+    },
+    'cleanup-wait-failure-ends-job': {
+        'file': 'module/session_handle.c',
+        'old': ('        }\n'
+                '        return true;\n'
+                '    }\n'
+                '\n'
+                '    // A wakeup only says'),
+        'new': ('        }\n'
+                '        return false;\n'
+                '    }\n'
+                '\n'
+                '    // A wakeup only says'),
+        'fails': ['handles'],
+    },
+    'cleanup-no-pause-after-failed-wait': {
+        'file': 'module/session_handle.c',
+        'old': '            if (usched_job_sleep_us(BCM_DISPLAY_POLL_PERIOD_NS / NSEC_PER_USEC) != 0) {',
+        'new': '            if (false) {',
+        'fails': ['handles'],
+    },
+    'cleanup-interrupt-is-failure': {
+        'file': 'module/session_handle.c',
+        'old': '        if (status != OS_EINTERRUPTED) {',
+        'new': '        if (true) {',
+        'fails': ['handles'],
+    },
+    'cleanup-logs-unknown-id': {
+        'file': 'module/session_handle.c',
+        'old': '        } else if (status != OS_EOK && status != OS_ENOENT) {',
+        'new': '        } else if (status != OS_EOK) {',
+        'fails': ['handles'],
+    },
+    'cleanup-ignores-errors': {
+        'file': 'module/session_handle.c',
+        'old': '        } else if (status != OS_EOK && status != OS_ENOENT) {',
+        'new': '        } else if (false) {',
+        'fails': ['handles'],
+    },
+    'cleanup-ends-sessions-after-stop': {
+        'file': 'module/session_handle.c',
+        'old': ('    if (device->SessionHandles.State != BcmDisplayHandleServiceRunning) {\n'
+                '        usched_mtx_unlock(device->ModuleLock);\n'
+                '        return false;'),
+        'new': ('    if (false) {\n'
+                '        usched_mtx_unlock(device->ModuleLock);\n'
+                '        return false;'),
+        'fails': ['handles'],
+    },
+    'cleanup-reads-after-stop': {
+        'file': 'module/session_handle.c',
+        'old': '    if (__Stopping(device)) {\n        return false;\n    }',
+        'new': '    (void)__Stopping;',
+        'fails': ['handles'],
+    },
+    'cleanup-no-display-guard': {
+        'file': 'module/session_handle.c',
+        'old': ('        if (device->Display == NULL) {\n'
+                '            break;\n'
+                '        }'),
+        'new': '',
+        'fails': ['handles'],
+    },
+    'stop-no-wake': {
+        'file': 'module/session_handle.c',
+        'old': '    status = OSNotificationQueuePost(&service->Registration, IOSETIN);',
+        'new': '    status = OS_EOK;',
+        'fails': ['handles'],
+    },
+    'stop-no-state': {
+        'file': 'module/session_handle.c',
+        'old': '    service->State = BcmDisplayHandleServiceStopping;\n',
+        'new': '',
+        'fails': ['handles'],
+    },
+    'close-queue-first': {
+        'file': 'module/session_handle.c',
+        'old': ('    OSHandleDestroy(&service->Registration);\n'
+                '    OSHandleDestroy(&service->CleanupQueue);'),
+        'new': ('    OSHandleDestroy(&service->CleanupQueue);\n'
+                '    OSHandleDestroy(&service->Registration);'),
+        'fails': ['handles'],
+    },
+    'cleanup-busy-is-error': {
+        'file': 'module/session_handle.c',
+        'old': '        if (status == OS_EBUSY) {',
+        'new': '        if (false) {',
+        'fails': ['handles'],
+    },
+    'close-while-job-runs': {
+        'file': 'module/session_handle.c',
+        'old': ('    if (service->State != BcmDisplayHandleServiceStopping) {\n'
+                '        return;\n'
+                '    }\n\n'
+                '    // The registration goes first.'),
+        'new': ('    if (service->State == BcmDisplayHandleServiceNone) {\n'
+                '        return;\n'
+                '    }\n\n'
+                '    // The registration goes first.'),
+        'fails': ['handles'],
+    },
+    'close-while-running': {
+        'file': 'module/session_handle.c',
+        'old': ('    if (service->State != BcmDisplayHandleServiceStopping) {\n'
+                '        return;\n'
+                '    }\n'
+                '\n'
+                '    // The registration goes first.'),
+        'new': '    // The registration goes first.',
+        'fails': ['handles'],
+    },
 }
 
 
-def generate_syslog_client(work_dir: Path) -> Path:
-    """Generates sys_log_service_client.h with the local gracht generator."""
+def generate_clients(work_dir: Path) -> Path:
+    """Generates the client headers of CLIENT_PROTOCOLS with the local gracht
+    generator."""
     gen_dir = work_dir / 'gen'
     gen_dir.mkdir(exist_ok=True)
-    cmd = [sys.executable, str(ROOT / 'librt/libgracht/generator/parser.py'),
-           '--service', str(ROOT / 'protocols/syslog.gr'),
-           '--out', str(gen_dir), '--lang-c', '--client']
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f'gracht generator failed:\n{res.stdout}\n{res.stderr}')
+    for protocol in CLIENT_PROTOCOLS:
+        cmd = [sys.executable, str(ROOT / 'librt/libgracht/generator/parser.py'),
+               '--service', str(ROOT / protocol),
+               '--out', str(gen_dir), '--lang-c', '--client']
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f'gracht generator failed for {protocol}:\n{res.stdout}\n{res.stderr}')
     return gen_dir
 
 
@@ -674,10 +1585,18 @@ def include_flags(bcm_dir: Path) -> list[str]:
 
 
 def module_flags(gen_dir: Path) -> list[str]:
-    """Extra flags for the module files: gracht, the generated syslog client
-    and the libc headers the host lacks (internal/_utils.h)."""
+    """Extra flags for the module files: gracht, the generated client headers
+    and the libc headers the host lacks (internal/_utils.h, internal/_tls.h).
+    internal/_tls.h keeps a struct tm. The Vali build compiles it without
+    time.h, as services/deviced/core/dma-recovery.c does, while the host's
+    wchar.h only declares struct tm, so time.h comes first here.
+    session_handle.c waits on a notification queue, which needs the event
+    flags and struct ioset_event of the Vali ioset.h. testing/include holds a
+    stand-in with the same include guard that only declares the structure,
+    so the Vali header is included first."""
     return [
-        '-D_DEFAULT_SOURCE', '-Derrno_t=int',
+        '-D_DEFAULT_SOURCE', '-Derrno_t=int', '-include', 'time.h',
+        '-include', f'{ROOT}/librt/libc/include/ioset.h',
         f'-I{ROOT}/librt/libgracht/include',
         '-isystem', str(gen_dir),
         '-idirafter', f'{ROOT}/librt/libc/include',
@@ -694,13 +1613,17 @@ def build_and_run(bcm_dir: Path, work_dir: Path, clang: str, gen_dir: Path,
         'storage': [str(bcm_dir / 'module/storage.c'), str(HERE / 'storage_test.c')],
         'module': [str(bcm_dir / s) for s in MODULE_SOURCES] +
                   [str(HERE / 'module_host.c'), str(HERE / 'module_test.c')],
+        'render': [str(bcm_dir / s) for s in MODULE_SOURCES] +
+                  [str(HERE / 'module_host.c'), str(HERE / 'render_test.c')],
+        'handles': [str(bcm_dir / s) for s in MODULE_SOURCES] +
+                   [str(HERE / 'module_host.c'), str(HERE / 'session_handle_test.c')],
     }
     results = {}
     for name, srcs in targets.items():
         if only_tests and name not in only_tests:
             continue
         binary = work_dir / f'{name}_test'
-        extra = module_flags(gen_dir) if name == 'module' else []
+        extra = module_flags(gen_dir) if name in ('module', 'render', 'handles') else []
         cmd = [clang, *COMMON_FLAGS, *incs, *extra, *srcs, '-o', str(binary)]
         build = subprocess.run(cmd, capture_output=True, text=True)
         if build.returncode != 0:
@@ -767,7 +1690,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix='bcm-display-test-') as tmp:
         work = Path(tmp)
-        gen_dir = generate_syslog_client(work)
+        gen_dir = generate_clients(work)
         results = build_and_run(BCM_DIR, work, clang, gen_dir)
         for name, ok in results.items():
             if not ok:

@@ -101,6 +101,27 @@ MUTATIONS = (
      "    atomic_fetch_add(&shared->Interrupts, 1);\n", ""),
     ("interrupt before the RESET answers it", "protocol.c",
      "    I2CHidDeviceClearInterrupts(device);\n", "    (void)0;\n"),
+    # The _DSM evaluation (stage S6b of the deviced work that reversed I7).
+    ("the _DSM answer is not range checked", "device.c",
+     "    if (status != OS_EOK || value > UINT16_MAX) {", "    if (status != OS_EOK) {"),
+    ("the _DSM answer type is not checked", "device.c",
+     "    status = DeviceAcpiValueInteger(&result, &value);\n",
+     "    status = OS_EOK;\n    value = result.Length;\n"),
+    ("the wrong UUID", "device.c",
+     "    0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE\n};",
+     "    0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDF\n};"),
+    ("the wrong revision", "device.c",
+     "#define __HID_DSM_REVISION 1U", "#define __HID_DSM_REVISION 2U"),
+    ("the wrong function", "device.c",
+     "#define __HID_DSM_FUNCTION 1U", "#define __HID_DSM_FUNCTION 0U"),
+    ("a missing _DSM is not refused", "device.c",
+     "            free(call);\n            return OS_ENOTSUPPORTED;\n        case OS_EDEVFAULT:",
+     "            free(call);\n            device->DescriptorRegister = 1;\n            return OS_EOK;\n"
+     "        case OS_EDEVFAULT:"),
+    ("the evaluation comes after the first transfer", "device.c",
+     "    if (status == OS_EOK) {\n        status = __ReadReportDescriptor(device);",
+     "    if (status == OS_EOK) {\n        status = __ReadDescriptorRegister(device);\n    }\n"
+     "    if (status == OS_EOK) {\n        status = __ReadReportDescriptor(device);"),
 )
 
 
@@ -227,6 +248,9 @@ def run_test(flags, driver, core, generated, binary, environment):
     sources = [str(ROOT / "testing/i2c_hid_test.c")]
     sources += [str(driver / source) for source in TEST_SOURCES]
     sources.append(str(ROOT / "librt/libds/list.c"))
+    # The builders and readers of the _DSM evaluation, used by the driver and
+    # by the test's answer.
+    sources.append(str(ROOT / "librt/libddk/devices/acpi-evaluate.c"))
     for source in CORE_SOURCES:
         objectFile = binary.parent / ("core_" + source + ".o")
         subprocess.run(core_flags() + ["-c", str(core / source), "-o", str(objectFile)], check=True)

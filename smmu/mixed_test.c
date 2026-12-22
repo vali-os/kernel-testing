@@ -17,8 +17,8 @@
  * Mixed native IOMMU backends through real manager, grants and SHM
  * operations: one unit each of SMMUv3, MMU-500 and VT-d in one process
  * (docs/iommu-patch-5b.md, D11). The fault worker cases drive the production
- * DMAIOMMUProcessFaults against all three backends (docs/iommu-patch-4b.md,
- * B7).
+ * DMAIOMMUProcessFaults against all three backends, and the fault loop of the
+ * production iommu thread in boot-units.c (docs/iommu-patch-4b.md, B7).
  *
  * The cases are written for any number of backends. Where VT-d differs from
  * the SMMU models by design, the difference sits in one function each:
@@ -1373,8 +1373,8 @@ __ResetWorkerTest(void)
     g_boundErrorHistory[0] = '\0';
 }
 
-// Runs one worker round the way the iommu-faults thread does: a kernel
-// thread without a security context, with no lock held.
+// Runs one worker round the way the iommu thread does: a kernel thread
+// without a security context, with no lock held.
 static void
 __WorkerRound(void)
 {
@@ -1781,9 +1781,10 @@ __TestWorkerUnexpectedStatus(
 
 // ThreadCreate, SchedulerSleep and the monotonic clock for the worker thread.
 // The fake thread is not run at once. __AddWorkerUnits runs the captured
-// iommu thread until its first sleep so every unit is started, and
-// __TestWorkerThread drives DMAIOMMUFaultWorkerRun across three sleeps before
-// the fourth sleep jumps back out of its endless loop.
+// iommu thread until its first sleep so every unit is started.
+// __TestWorkerThread enters the same thread again in its child and drives the
+// fault loop across three sleeps before the fourth sleep jumps back out of
+// the endless loop.
 static void          (*g_workerThreadEntry)(void*);
 static unsigned int  g_sleepCalls;
 static unsigned int  g_sleepLimit;
@@ -1831,8 +1832,12 @@ SchedulerSleep(
     return g_sleepResults[g_sleepCalls++];
 }
 
-// The fault worker loop runs a round after every sleep, also when it was
-// woken early, and logs a failed sleep.
+// The fault loop of the iommu thread runs a round after every sleep, also
+// when it was woken early, and logs a failed sleep. The units were all
+// started by __AddWorkerUnits, so this second entry of the thread finds no
+// waiting unit, finishes start again (the fake only succeeds) and goes
+// straight to the loop. Only the loop is checked here. The order of the
+// start on the thread is checked by testing/iommu/boot_units_test.py.
 static void
 __TestWorkerThread(
     _In_ MSContextSecurity_t* service,
@@ -1847,7 +1852,7 @@ __TestWorkerThread(
     g_sleepLimit = sizeof(g_sleepResults) / sizeof(g_sleepResults[0]);
 
     if (setjmp(g_sleepExit) == 0) {
-        DMAIOMMUFaultWorkerRun();
+        g_workerThreadEntry(NULL);
         assert(!"the worker loop returned");
     }
     assert(g_sleepCalls == 3);
@@ -1871,8 +1876,8 @@ DMAIOMMUStartFinish(void)
 }
 
 // Adds the fixture units to the boot unit list and starts them once for the
-// whole process. The iommu thread starts the units and then enters
-// DMAIOMMUFaultWorkerRun, where the first SchedulerSleep jumps back out.
+// whole process. The iommu thread starts the units and then enters its fault
+// loop, where the first SchedulerSleep jumps back out.
 static void
 __AddWorkerUnits(void)
 {

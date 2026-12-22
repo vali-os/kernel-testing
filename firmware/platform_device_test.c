@@ -35,11 +35,19 @@ static int g_failSend;
 // A device whose removal starts while its driver is being started.
 static uuid_t g_removeDuringSpawn = UUID_INVALID;
 static uuid_t g_lastDevice;
+// The identity that OSProcessSpawn hands out, and the principal that the
+// driver send double expects. A test that starts more drivers changes both
+// and puts them back.
+static uuid_t g_spawnProcess = 99;
+static uint64_t g_spawnPrincipal = 0x123456780000002aULL;
+// Runs inside OSProcessSpawn, while discovery holds g_driversLock.
+static void (*g_spawnHook)(void);
 
 // The process API keeps options opaque; this fixture records only fields it uses.
 struct OSProcessOptions {
     const char* Arguments;
     Capabilities_t Capabilities;
+    bool ExitEvent;
 };
 
 OSProcessOptions_t*
@@ -71,12 +79,54 @@ OSProcessOptionsSetCapabilities(
     options->Capabilities = capabilities;
 }
 
+void
+OSProcessOptionsSetExitEvent(
+    _In_ OSProcessOptions_t* options,
+    _In_ bool enabled)
+{
+    options->ExitEvent = enabled;
+}
+
+// Jobs that deviced queues (the job of a driver exit). They are only recorded,
+// and a test runs them with __RunQueuedJobs at the point it wants them to run.
+static struct {
+    usched_task_fn Entry;
+    void* Argument;
+} g_queuedJobs[8];
+static unsigned int g_queuedJobCount;
+
+uuid_t
+usched_job_queue(
+    _In_ usched_task_fn entry,
+    _In_ void* argument)
+{
+    CHECK(g_queuedJobCount < sizeof(g_queuedJobs) / sizeof(g_queuedJobs[0]));
+    g_queuedJobs[g_queuedJobCount].Entry = entry;
+    g_queuedJobs[g_queuedJobCount].Argument = argument;
+    g_queuedJobCount++;
+    return g_queuedJobCount;
+}
+
+// Runs the queued jobs in the order they were queued, and empties the queue.
+static void
+__RunQueuedJobs(void)
+{
+    unsigned int count = g_queuedJobCount;
+
+    g_queuedJobCount = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        g_queuedJobs[i].Entry(g_queuedJobs[i].Argument, NULL);
+    }
+}
 // Keep failure diagnostics alongside the existing delivery and ownership checks.
 static struct {
     enum OSSysLogLevel Level;
     char Text[256];
 } g_diagnostics[32];
 static unsigned int g_diagnosticCount;
+// NOTICE lines (OSSYSLOGLEVEL_TRACE without __TRACE) are only kept for a
+// test that sets this. The other tests count warnings and errors alone.
+static int g_recordNotices;
 
 void
 OSSysLogWrite(
@@ -86,7 +136,8 @@ OSSysLogWrite(
 {
     va_list arguments;
 
-    if (level != OSSYSLOGLEVEL_WARNING && level != OSSYSLOGLEVEL_ERROR) {
+    if (level != OSSYSLOGLEVEL_WARNING && level != OSSYSLOGLEVEL_ERROR &&
+        !(g_recordNotices && level == OSSYSLOGLEVEL_TRACE)) {
         return;
     }
     CHECK(g_diagnosticCount < sizeof(g_diagnostics) / sizeof(g_diagnostics[0]));
@@ -149,7 +200,14 @@ OSProcessSpawn(
     CHECK(g_depth == 1 && g_locks[0] == &g_driversLock);
     CHECK(options != NULL && options->Capabilities == 0);
     CHECK(path && options->Arguments);
+    // processd sends the exit event only to a spawner that asked for it.
+    CHECK(options->ExitEvent);
     g_spawns++;
+    if (g_spawnHook != NULL) {
+        void (*hook)(void) = g_spawnHook;
+        g_spawnHook = NULL;
+        hook();
+    }
     if (g_removeDuringSpawn != UUID_INVALID) {
         // The lookup runs without the registry lock, so a removal can start
         // here. A request that is still running keeps the record in place.
@@ -162,8 +220,8 @@ OSProcessSpawn(
     }
 
     *identityOut = (OSProcessIdentity_t) {
-        .Process = 99,
-        .Principal = 0x123456780000002aULL
+        .Process = g_spawnProcess,
+        .Principal = g_spawnPrincipal
     };
     return OS_EOK;
 }
@@ -226,7 +284,7 @@ ctt_driver_register_device(gracht_client_t* client, struct gracht_message_contex
     // assignment must already be visible, even when the send later fails.
     assigned = DmDeviceFindLocked(deviceId);
     CHECK(assigned != NULL && assigned->DriverId != UUID_INVALID);
-    CHECK(assigned->DriverPrincipal == 0x123456780000002aULL);
+    CHECK(assigned->DriverPrincipal == g_spawnPrincipal);
     if (g_failSend) { g_failSend = 0; return -1; }
     // Numeric matching tests use real bus descriptions; platform tests below
     // continue to exercise the full platform message round trip.
@@ -1293,8 +1351,18 @@ oserr_t DMAAttachmentRegisterTranslated(uuid_t manager, const OSDmaTranslatedAtt
                                         OSDmaAttachmentId_t* attachmentOut)
 { (void)manager; (void)parameters; (void)attachmentOut; CHECK(0); return OS_EUNKNOWN; }
 
+// A test that places its own DMA record sets this hook, which stands in for
+// the kernel's events of that record. Every other fixture has no record.
+static oserr_t (*g_dmaDrainHook)(void);
+
 oserr_t DmDmaDrainEventsLocked(void)
-{ CHECK(g_dmDmaState.Devices == NULL); return OS_EOK; }
+{
+    if (g_dmaDrainHook != NULL) {
+        return g_dmaDrainHook();
+    }
+    CHECK(g_dmDmaState.Devices == NULL);
+    return OS_EOK;
+}
 
 oserr_t DMAAttachmentBind(uuid_t manager, const OSDmaBindParameters_t* request, OSDmaBindingResult_t* result)
 { (void)manager; (void)request; (void)result; CHECK(0); return OS_ENOTSUPPORTED; }

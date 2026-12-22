@@ -28,6 +28,7 @@ MEMORY_BOOT = arm64_modules.source('memory', 'boot-memory.c')
 MEMORY_FIRMWARE = arm64_modules.source('memory', 'firmware-memory.c')
 INTERRUPTS_CORE = arm64_modules.source('interrupts', 'interrupts.c')
 GIC_V3 = arm64_modules.source('gic', 'gicv3.c')
+GIC_V2 = arm64_modules.source('gic', 'gicv2.c')
 GIC_LPI = arm64_modules.source('gic-lpi', 'lpi.c')
 CONSOLE_OUT = arm64_modules.source('console', 'output.c')
 CONSOLE_GENI = arm64_modules.source('console', 'uart-geni.c')
@@ -54,6 +55,7 @@ for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']
 arm = ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__']
 cases = [
     ('gicv3', arm, ['testing/gic/gicv3_test.c']),
+    ('gicv2', arm, ['testing/gic/gicv2_test.c']),
     ('gic-table', arm, ['testing/gic/gic_table_test.c', GIC_TABLE]),
     ('gic-table-rpi', arm + ['-D__OSCONFIG_RPI'],
      ['testing/gic/gic_table_test.c', GIC_TABLE]),
@@ -217,6 +219,48 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('VLPI frames outside the region', '            if (step > remaining) {', '            if (0) {'),
             ('classic registers for extended lines', 'location->Registers    = range->Registers;',
              'location->Registers    = &g_classicRegisters;'),
+            # The line operations of a one-shot line (docs/interrupt-oneshot-design.md, K8).
+            ('mask does not wait for RWP',
+             '    return __WaitClear(location.ControlFrame, ARM64_GICD_CTLR, location.WritePending);\n}\n\n'
+             '// Sets the enable bit',
+             '    return OS_EOK;\n}\n\n// Sets the enable bit'),
+            ('mask writes ISENABLER',
+             '__ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),\n'
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return __WaitClear',
+             '__ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),\n'
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return __WaitClear'),
+            ('unmask writes ICENABLER',
+             '__ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),\n'
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    GIC_BARRIER();\n    return OS_EOK;',
+             '__ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),\n'
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    GIC_BARRIER();\n    return OS_EOK;'),
+            ('mask clears the whole word',
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return __WaitClear',
+             '        0xffffffff\n    );\n    return __WaitClear'),
+            ('mask accepts a private line',
+             '    oserr_t                   status;\n\n    if (line < ARM64_GIC_SPI_BASE) {\n        return OS_EINVALPARAMS;\n'
+             '    }\n\n    status = __FindLineRegisters(line, &location);\n    if (status != OS_EOK) {\n'
+             '        return status;\n    }\n\n    __GicWrite32(',
+             '    oserr_t                   status;\n\n    if (0) {\n        return OS_EINVALPARAMS;\n'
+             '    }\n\n    status = __FindLineRegisters(line, &location);\n    if (status != OS_EOK) {\n'
+             '        return status;\n    }\n\n    __GicWrite32('),
+        ])
+        check_mutations('gicv2', GIC_V2, 'GICv2 line mask', [
+            ('mask writes ISENABLER',
+             '    __WriteDistributor(\n        ARM64_GICD_ICENABLER + (line / ARM64_GIC_BITS_PER_REGISTER)',
+             '    __WriteDistributor(\n        ARM64_GICD_ISENABLER + (line / ARM64_GIC_BITS_PER_REGISTER)'),
+            ('unmask writes ICENABLER',
+             '    __WriteDistributor(\n        ARM64_GICD_ISENABLER + (line / ARM64_GIC_BITS_PER_REGISTER)',
+             '    __WriteDistributor(\n        ARM64_GICD_ICENABLER + (line / ARM64_GIC_BITS_PER_REGISTER)'),
+            ('mask accepts a private line',
+             'static oserr_t\n__Mask(\n    _In_ unsigned int line)\n{\n    if (line < ARM64_GIC_SPI_BASE ||',
+             'static oserr_t\n__Mask(\n    _In_ unsigned int line)\n{\n    if (0 ||'),
+            ('unmask accepts a line past the count',
+             'static oserr_t\n__Unmask(\n    _In_ unsigned int line)\n{\n    if (line < ARM64_GIC_SPI_BASE || line >= g_interruptCount) {',
+             'static oserr_t\n__Unmask(\n    _In_ unsigned int line)\n{\n    if (line < ARM64_GIC_SPI_BASE) {'),
+            ('mask writes the wrong word',
+             '        ARM64_GICD_ICENABLER + (line / ARM64_GIC_BITS_PER_REGISTER) * ARM64_GIC_REGISTER_SIZE,',
+             '        ARM64_GICD_ICENABLER + (line % ARM64_GIC_BITS_PER_REGISTER) * ARM64_GIC_REGISTER_SIZE,'),
         ])
         check_mutations('gicv3', GIC_V3, 'GICv3 LPI setup', [
             ('LPIs without an ITS', 'if (!g_arm64Platform.Gic.ItsCount) {', 'if (0) {'),
@@ -317,6 +361,21 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('fixed line not checked as an SPI', 'line < 0 || !Arm64GicIsSpiId((uint32_t)line)', 'line < 0'),
             ('special IDs not skipped',
              'if (line >= ARM64_GIC_SPECIAL_ID_BASE && line <= ARM64_GIC_SPECIAL_ID_LAST) {', 'if (0) {'),
+            # The one-shot line hooks (docs/interrupt-oneshot-design.md, O7 and O8).
+            ('one-shot accepted for a private line',
+             'if (resource->Line < 0 || !Arm64GicIsSpiId((uint32_t)resource->Line) ||', 'if (resource->Line < 0 ||'),
+            ('one-shot accepted for a line without a slot',
+             ' ||\n        __ValidateDeviceLine(resource->Line) != OS_EOK) {', ') {'),
+            ('one-shot accepted for an edge',
+             '    if (!(resource->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE)) {\n        return OS_ENOTSUPPORTED;',
+             '    if (0) {\n        return OS_ENOTSUPPORTED;'),
+            ('one-shot accepted for software and message interrupts',
+             '    if (resource->Flags & (INTERRUPT_SOFT | INTERRUPT_MSI)) {\n        return OS_ENOTSUPPORTED;',
+             '    if (0) {\n        return OS_ENOTSUPPORTED;'),
+            ('line mask unmasks', '    status = g_gic->Mask((unsigned int)resource->Line);',
+             '    status = g_gic->Unmask((unsigned int)resource->Line);'),
+            ('line unmask masks', '    status = g_gic->Unmask((unsigned int)resource->Line);',
+             '    status = g_gic->Mask((unsigned int)resource->Line);'),
         ])
         check_mutations('output', 'kernel/output/console.c', 'boot video', [
             ('missing framebuffer described', '\tif (!video->FrameBuffer) {', '\tif (0) {'),

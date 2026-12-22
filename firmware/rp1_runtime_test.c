@@ -760,13 +760,21 @@ main(void)
 oserr_t Rp1ChildRequirePrepared(const struct Rp1Child* child, uuid_t principal)
 {
     (void)principal;
-    CHECK(child->Consumer.PhyReset.State == DmPhyResetIdle);
+    CHECK(child->Consumer.PlanCount == 0);
     return OS_EOK;
 }
 
 int Rp1ChildHoldsDependencies(const struct Rp1Child* child)
 {
     CHECK(child->Consumer.Preparation == NULL);
+    return 0;
+}
+
+// The request gate is covered by rp1_serial_test.c. No request of these
+// children runs while the runtime is stopped.
+int DmConsumerIsBusy(const struct DmDependencyConsumer* consumer)
+{
+    CHECK(consumer->RequestState == DmConsumerIdle);
     return 0;
 }
 

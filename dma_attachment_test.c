@@ -654,6 +654,7 @@ __TestBindingRequests(
     OSDmaBindParameters_t parameters;
     OSDmaBindingResult_t result = { .Handle = 123, .Generation = 456 };
     OSDmaBindingResult_t first;
+    OSDmaBindingResult_t serviceBinding;
     uint64_t id;
     uint64_t next;
     uuid_t handle;
@@ -773,11 +774,45 @@ __TestBindingRequests(
     parameters.RequestId = 42;
     assert(DMAManagerPrepareBinding(manager, &parameters, &registration, &result) == OS_EBUSY);
     __ConsumeBindingIdle(manager, id, first.Generation);
+
+    // The binding is gone, so the attachment has no owner. The history stays
+    // with the receiver, and its late retry is answered as before.
+    assert(attachment->Binding.OwnerSecurityID == 0);
+    assert(attachment->Binding.RequestSecurityID == receiver->GlobalHandleID);
+    parameters.RequestId = 41;
+    assert(DMAManagerPrepareBinding(manager, &parameters, &registration, &result) == OS_ECANCELLED);
+    parameters.RequestId = 40;
+    assert(DMAManagerPrepareBinding(manager, &parameters, &registration, &result) == OS_ECANCELLED);
+
+    // Another principal starts a history of its own, with a request ID below
+    // the receiver's, and becomes the owner.
     parameters.Principal = service->GlobalHandleID;
-    assert(DMAManagerPrepareBinding(manager, &parameters, &registration, &result) == OS_EPERMISSIONS);
+    parameters.RequestId = 1;
+    serviceBinding = __BindAttachment(manager, &parameters);
+    assert(serviceBinding.Generation > first.Generation);
+    assert(attachment->Binding.OwnerSecurityID == service->GlobalHandleID);
+    assert(attachment->Binding.RequestSecurityID == service->GlobalHandleID);
+    assert(attachment->Binding.RequestId == 1);
+
+    // While that binding exists, the receiver is refused, whatever its ID.
     parameters.Principal = receiver->GlobalHandleID;
+    parameters.RequestId = 41;
+    assert(DMAManagerPrepareBinding(manager, &parameters, &registration, &result) == OS_EPERMISSIONS);
+    parameters.RequestId = 42;
+    assert(DMAManagerPrepareBinding(manager, &parameters, &registration, &result) == OS_EPERMISSIONS);
+    assert(DestroyHandleInContext(service, serviceBinding.Handle) == OS_EOK);
+    __Drain();
+    __ExpectWakeup(queue, handle);
+    __ConsumeBindingIdle(manager, id, serviceBinding.Generation);
+
+    // The history now belongs to the service, so the receiver's stale retry
+    // of request 41 starts a new history and gets a new binding. Only deviced
+    // calls bind, and it refuses a principal that is not the assigned driver.
+    parameters.RequestId = 41;
     result = __BindAttachment(manager, &parameters);
-    assert(result.Generation > first.Generation);
+    assert(result.Generation > serviceBinding.Generation);
+    assert(attachment->Binding.OwnerSecurityID == receiver->GlobalHandleID);
+    assert(attachment->Binding.RequestSecurityID == receiver->GlobalHandleID);
     assert(DestroyHandleInContext(receiver, result.Handle) == OS_EOK);
     __Drain();
     __ExpectWakeup(queue, handle);

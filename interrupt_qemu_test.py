@@ -22,7 +22,25 @@ VALI_EDU_END_WITH_INTERRUPTS=ON. The EDU driver then ends its process at the
 end with its interrupt group bound and enabled, and a DMA transfer started
 whose completion message is due 100 ms later. The run requires the kernel's
 cleanup line for one group with no failures after the driver's last line, no
-error line after it, and the boot still running and logging afterwards.
+error line after it, and the boot still running and logging afterwards. It
+also requires deviced's cleanup after the exit event of the driver: one exit
+line, the PCI line with bus mastering off and the MSI reservation released,
+and the device unbound with its requests returned and its DMA lease released
+after the PCI bus stopped the EDU function (one __PciStopDma line, no line
+that keeps a lease or the bus guards).
+
+With --disk-after-exit (and --end-with-interrupts) the runner builds its own
+image from --build, an EDU self-test build after make install_prepare: the
+staged EFI tree and a system disk with a vali-data partition, both with a
+ramdisk that also holds the disk check of testing/target/disktouch. The
+check waits --disk-touch-seconds (20), so the EDU driver has ended, then
+writes a file of 4 MiB to /data, flushes it, reads it back and compares it.
+The disk is a virtio-blk function on the same PCI host as EDU. The run
+requires, after the EDU driver's last line, the check's PASS line, virtio-blk
+completions, and no warning or error line of virtio, filed or DMA recovery.
+It fails on a tree where every function of a PCI host shares one DMA recovery
+group: the end of the EDU driver then closes the disk's DMA binding too.
+The image is deleted after the run.
 
 With --sleep-probe (and --edu) the run also requires the EDU driver's sleep
 probe: one thrd_sleep that must take its full length on the monotonic clock,
@@ -81,6 +99,28 @@ RELEASE_LINE = re.compile(r'InterruptReleaseProcess: process (\d+): released (\d
                           r'disabled (\d+) groups of other processes, (\d+) failures')
 SERIAL_TIME = re.compile(r'^(\d{9}) \[(\w+)-', re.M)
 
+# deviced's lines for the exit of the EDU driver (services/deviced): the exit
+# event of processd handled (__DriverExitJob in core/drivers.c), the PCI side
+# of the cleanup (__PciDriverLost in bus/pci/device.c) and the device left
+# without a driver (DmDeviceDriverLost in core/devices.c).
+DRIVER_EXIT_LINE = re.compile(r'__DriverExitJob: driver (\d+) \((\S*edu-msi\S*)\) process (\d+) ended '
+                              r'with exit code 0, (\d+) devices')
+PCI_STOP_LINE = re.compile(r'__PciStopDma: \d+:\d+:\d+\.\d+ bus mastering off, its DMA is stopped')
+GUARDS_KEPT_MARKERS = ('keeping its bus guards', 'keeps the DMA lease')
+PCI_LOST_LINE = re.compile(r'__PciDriverLost: \d+:\d+:\d+\.\d+ bus mastering (\S+), MSI (\S+), MSI-X (\S+)')
+DEVICE_LOST_LINE = re.compile(r'DmDeviceDriverLost: device (\d+) \((\w+)\) is unbound: requests ([\w ]+), '
+                              r'DMA lease ([\w ]+), bus state (\w+)')
+
+# The result lines of the disk check (testing/target/disktouch), a virtio
+# completion, and the parts of warning and error lines that name the storage
+# path or DMA recovery. A serial line starts with the time and the level.
+DISKTOUCH_PASS = re.compile(r'disktouch: PASS (\d+)')
+DISKTOUCH_FAILED = re.compile(r'disktouch: FAILED [^\n]*')
+VIRTIO_COMPLETION = 'VirtioSplitQueuePoll queue='
+STORAGE_FAULT = re.compile(r'^\d{9} \[(?:warn|error)-[^\]]*\] [^\n]*(?:[Vv]irtio|filed|VFS|[Ss]torage|DMA recovery)'
+                           r'[^\n]*', re.M)
+DISK_TOUCH_MIB = 4
+
 # Part of the kernel's report of a wait deadline far ahead of the monotonic
 # clock (__ReportFarDeadline in kernel/components/scheduler.c).
 WALL_CLOCK_DEADLINE_MARKER = 'was a wall clock time passed?'
@@ -116,6 +156,120 @@ def check_sleep_probe(text):
     return result
 
 
+def __check_driver_exit(text, end, problems):
+    """deviced's side of the end of the EDU driver, from position end on.
+    Adds each problem to problems and returns the lines found."""
+    exits = list(DRIVER_EXIT_LINE.finditer(text, end))
+    pci = list(PCI_LOST_LINE.finditer(text, end))
+    unbound = list(DEVICE_LOST_LINE.finditer(text, end))
+    found = {'exit': exits[0][0] if exits else None, 'pci': pci[0][0] if pci else None,
+             'unbound': unbound[0][0] if unbound else None}
+    if len(exits) != 1:
+        problems.append(f'expected one exit line of deviced for the EDU driver, found {len(exits)}')
+        return found
+    if exits[0][4] != '1':
+        problems.append('the EDU driver should have one device: ' + exits[0][0])
+    if len(pci) != 1 or pci[0].groups() != ('off', 'released', 'unused'):
+        problems.append('expected one PCI cleanup line with bus mastering off and MSI released, found '
+                        + str([match[0] for match in pci]))
+    # The driver ends with its DMA context open, so the kernel asks deviced to
+    # stop its recovery group, which is the EDU function alone. The PCI bus
+    # turns its bus mastering off, and the lease is released after the stop.
+    stops = list(PCI_STOP_LINE.finditer(text, end))
+    found['stop'] = stops[0][0] if stops else None
+    if len(stops) != 1:
+        problems.append(f'expected one __PciStopDma line for the EDU function, found {len(stops)}')
+    kept = [marker for marker in GUARDS_KEPT_MARKERS if marker in text[end:]]
+    if kept:
+        problems.append('a lease or the bus guards were kept: ' + ', '.join(kept))
+    if (len(unbound) != 1 or unbound[0][3] != 'returned' or unbound[0][4] != 'released' or
+            unbound[0][5] != 'released'):
+        problems.append('expected one device unbound with its requests returned and its DMA lease and bus '
+                        'state released, found ' + str([match[0] for match in unbound]))
+    elif pci and not exits[0].start() < pci[0].start() < unbound[0].start():
+        problems.append('the deviced cleanup lines are out of order')
+    return found
+
+
+def check_disk_after_exit(text):
+    """Check that the disk on the PCI host of EDU still works after the EDU
+    driver ended with its DMA open.
+
+    Requires, after the driver's last line, one PASS line of the disk check
+    for its file, no FAILED line, at least one virtio completion, and no
+    warning or error line of virtio, filed or DMA recovery. Returns what was
+    found and the problems.
+    """
+    problems = []
+    end = text.find(EDU_END_LINE)
+    if end < 0:
+        return {'problems': ['the EDU driver never ended, so the disk was not checked after it']}
+    after = text[end:]
+    passes = DISKTOUCH_PASS.findall(after)
+    failures = DISKTOUCH_FAILED.findall(text)
+    completions = after.count(VIRTIO_COMPLETION)
+    faults = STORAGE_FAULT.findall(after)
+    if passes != [str(DISK_TOUCH_MIB * 1024 * 1024)]:
+        problems.append(f'expected one disktouch PASS line of {DISK_TOUCH_MIB} MiB after the EDU driver ended, '
+                        f'found {passes}')
+    if failures:
+        problems.append('the disk check failed: ' + failures[0])
+    if completions == 0:
+        problems.append('no virtio completion after the EDU driver ended')
+    if faults:
+        problems.append(f'{len(faults)} storage or DMA recovery warnings after the EDU driver ended, '
+                        f'the first: {faults[0]}')
+    return {'passes': passes, 'failures': failures, 'virtio_completions_after_end': completions,
+            'storage_faults': faults[:5], 'problems': problems}
+
+
+def build_disk_touch_image(build, output, arch, seconds, mkcdk):
+    """Stage the EFI tree and build the system disk for --disk-after-exit.
+
+    Both hold the build's ramdisk with the disk check added as a service.
+    Returns the EFI tree and the disk image, both in output.
+    """
+    import sdhci_card
+    import sdtransfer_image
+
+    cache = sdtransfer_image.read_cache(build)
+    if (cache['VALI_ARCH'] == 'aarch64') != (arch == 'arm64'):
+        raise SystemExit(f'--build {build} is a {cache["VALI_ARCH"]} build, the run is {arch}')
+    program = sdtransfer_image.PROGRAMS['disktouch']
+    logs = output / 'logs'
+    logs.mkdir(exist_ok=True)
+    work = output / 'disktouch-work'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    dll = sdtransfer_image.build_program(build, work, f'{seconds} {DISK_TOUCH_MIB} /data',
+                                         logs / 'disktouch-program.log', program)
+    initrd = sdtransfer_image.build_initrd(build, work, dll, arch, logs / 'disktouch-mkvafs.log', program)
+
+    esp = output / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    (esp / 'EFI/vali').mkdir(parents=True)
+    loader = 'BOOTAA64.EFI' if arch == 'arm64' else 'BOOTX64.EFI'
+    shutil.copyfile(build / 'boot-assets/boot/EFI/BOOT' / loader, esp / 'EFI/BOOT' / loader)
+    for name in ('kernel.mos', 'phoenix.mos'):
+        shutil.copyfile(build / 'deploy/hdd/boot' / name, esp / 'EFI/vali' / name)
+    shutil.copyfile(initrd, esp / 'EFI/vali/initrd.mos')
+
+    stage = work / 'stage'
+    stage.mkdir()
+    sdtransfer_image.stage_generic(build, stage, initrd)
+    model = work / 'model.yaml'
+    model.write_text((sdtransfer_image.ROOT / ('cmake/models/vali-arm64-gpt.yaml' if arch == 'arm64' else
+                              'cmake/models/vali-gpt.yaml')).read_text())
+    disk = output / 'system.img'
+    sdhci_card.run_mkcdk(stage, disk, sdtransfer_image.GENERIC_IMAGE_SIZE, model, logs / 'disktouch-mkcdk.log',
+                         sdhci_card.find_mkcdk(mkcdk))
+    if not disk.exists() or disk.stat().st_size == 0:
+        raise SystemExit(f'mkcdk did not build {disk}, see {logs}')
+    shutil.rmtree(work)
+    return esp, disk
+
+
 def check_end_with_interrupts(text):
     """Check the cleanup after the EDU driver ended with an enabled interrupt.
 
@@ -123,6 +277,10 @@ def check_end_with_interrupts(text):
     kernel for one group, no bus callbacks, no groups of other processes and
     no failures, no error line from the driver's last line on, and at least
     one log line after the cleanup line, as a sign that the system still runs.
+    deviced must then handle the exit event of the driver once, for one
+    device: bus mastering off and the MSI reservation released on the PCI
+    side, the EDU function stopped by turning its bus mastering off, and the
+    device unbound with its requests returned and its DMA lease released.
     Returns the measured times and the problems found.
     """
     problems = []
@@ -145,7 +303,8 @@ def check_end_with_interrupts(text):
     later = [position for position in times if position > release_line]
     if not later:
         problems.append('no log line after the cleanup line')
-    return {'process': int(release[1]), 'driver_end_ms': times[end][0],
+    deviced = __check_driver_exit(text, end, problems)
+    return {'process': int(release[1]), 'driver_end_ms': times[end][0], 'deviced': deviced,
             'cleanup_ms': times[release_line][0], 'cleanup_delay_ms': times[release_line][0] - times[end][0],
             'lines_after_cleanup': len(later), 'problems': problems}
 
@@ -208,7 +367,8 @@ def main():
     parser.add_argument('--qemu', type=Path, required=True)
     parser.add_argument('--code', type=Path, required=True)
     parser.add_argument('--vars', type=Path, required=True)
-    parser.add_argument('--esp', type=Path, required=True)
+    parser.add_argument('--esp', type=Path,
+                        help='Staged EFI tree. Not with --disk-after-exit, which stages its own')
     parser.add_argument('--disk', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--smp', type=int, default=1)
@@ -219,6 +379,15 @@ def main():
     parser.add_argument('--end-with-interrupts', action='store_true',
                         help='With --edu, require the kernel cleanup after the EDU driver ended with an '
                              'enabled interrupt (VALI_EDU_END_WITH_INTERRUPTS=ON images)')
+    parser.add_argument('--disk-after-exit', action='store_true',
+                        help='With --end-with-interrupts, build an image from --build with the disk check of '
+                             'testing/target/disktouch, and require that the disk on the PCI host of EDU '
+                             'still works after the EDU driver ended')
+    parser.add_argument('--build', type=Path,
+                        help='EDU self-test build directory after make install_prepare, for --disk-after-exit')
+    parser.add_argument('--disk-touch-seconds', type=int, default=20,
+                        help='How long the disk check waits before it writes, for --disk-after-exit')
+    parser.add_argument('--mkcdk', type=Path, help='mkcdk executable for --disk-after-exit (default: from PATH)')
     parser.add_argument('--sleep-probe', action='store_true',
                         help='With --edu, require that the EDU driver\'s sleep probe slept its full length '
                              'and that the wall clock sync happened during it (AMD64, kernel trace builds)')
@@ -241,10 +410,20 @@ def main():
         parser.error('--end-with-interrupts requires --edu')
     if args.sleep_probe and not args.edu:
         parser.error('--sleep-probe requires --edu')
+    if args.disk_after_exit:
+        if not args.end_with_interrupts:
+            parser.error('--disk-after-exit requires --end-with-interrupts')
+        if args.build is None or args.esp is not None or args.disk is not None:
+            parser.error('--disk-after-exit takes --build, and builds its own EFI tree and disk')
+    elif args.esp is None:
+        parser.error('--esp is required')
     debug = args.debug_state or args.debug_exceptions
     if args.arch == 'arm64' and (args.no_hpet or args.kernel_selftest or debug):
         parser.error('--no-hpet, --kernel-selftest and the debug options require AMD64')
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.disk_after_exit:
+        args.esp, args.disk = build_disk_touch_image(args.build.resolve(), args.output.resolve(), args.arch,
+                                                     args.disk_touch_seconds, args.mkcdk)
     variables = args.output / 'vars.fd'
     serial = args.output / 'serial.log'
     # Reusing an output directory must not leave a previous acceptance result
@@ -378,7 +557,11 @@ def main():
                 ready = (kernel_ready and intx_ready and len(online) == args.smp - 1 and
                         (not args.edu or 'EDU MSI self-test: PASS' in text) and all(claims.values()) and
                         (not args.rocker or 'ROCKER MSI-X self-test: PASS' in text) and
-                        args.require in text)
+                        args.require in text and
+                        # The disk check waits on purpose, so its result line
+                        # also starts the observation window.
+                        (not args.disk_after_exit or DISKTOUCH_PASS.search(text) or
+                         DISKTOUCH_FAILED.search(text)))
                 # Slow userspace startup must not consume the observation window.
                 # The overall deadline still bounds startup plus observation.
                 if ready and ready_since is None:
@@ -390,11 +573,14 @@ def main():
                         modes = (['MSI'] if args.edu else []) + (['MSI-X'] if args.rocker else [])
                         its = check_its_delivery(text, modes, errors)
                     ended = check_end_with_interrupts(text) if args.end_with_interrupts else None
+                    touched = check_disk_after_exit(text) if args.disk_after_exit else None
                     probe = check_sleep_probe(text) if args.edu else None
                     probe_failed = args.sleep_probe and bool(probe['problems'])
                     result = {'pass': ((its is None or not its['problems']) and
-                                       (ended is None or not ended['problems']) and not probe_failed),
+                                       (ended is None or not ended['problems']) and
+                                       (touched is None or not touched['problems']) and not probe_failed),
                               'end_with_interrupts': ended,
+                              'disk_after_exit': touched,
                               'sleep_probe': probe,
                               'arch': args.arch, 'its': its, 'edu_claims': claims,
                               'edu_stale_message': next((match[1] for match in EDU_STALE_MESSAGE.finditer(text)),
@@ -411,6 +597,7 @@ def main():
                     if not result['pass']:
                         raise RuntimeError(f"Checks failed: ITS {its and its['problems']}, "
                                            f"end with interrupts {ended and ended['problems']}, "
+                                           f"disk after exit {touched and touched['problems']}, "
                                            f"sleep probe {probe and probe['problems']}")
                     return
                 time.sleep(1)
@@ -426,6 +613,9 @@ def main():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+            # The disk image of --disk-after-exit is 4 GB on disk.
+            if args.disk_after_exit:
+                args.disk.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

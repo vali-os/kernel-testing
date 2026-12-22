@@ -329,6 +329,32 @@ V3dCallCreateBuffer(
 }
 
 oserr_t
+V3dCallImportBuffer(
+    _In_  struct V3dTestRun*            run,
+    _In_  uint64_t                      creationId,
+    _In_  const struct sys_grant_token* token,
+    _Out_ struct ctt_graphicsobjectref* bufferOut,
+    _Out_ uint64_t*                     sizeOut)
+{
+    union V3dTestMessage message;
+    oserr_t              answer;
+    oserr_t              status;
+
+    __Prepare(run, &message);
+    if (ctt_graphics_import_buffer(__Client(run), &message.Base, &run->Session, creationId, token) != 0) {
+        return __SendFailed(run, "import_buffer");
+    }
+    status = __AwaitReply(run, "import_buffer", &message.Base);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (ctt_graphics_import_buffer_result(__Client(run), &message.Base, &answer, bufferOut, sizeOut) != 0) {
+        return __ReadFailed(run, "import_buffer", &message.Base);
+    }
+    return answer;
+}
+
+oserr_t
 V3dCallCreateMapping(
     _In_  struct V3dTestRun*                  run,
     _In_  uint64_t                            creationId,
@@ -403,6 +429,35 @@ V3dCallSubmit(
     }
     if (ctt_graphics_v3d_submit_cl_result(__Client(run), &message.Base, &answer, completionOut) != 0) {
         return __ReadFailed(run, "submit_cl", &message.Base);
+    }
+    return answer;
+}
+
+oserr_t
+V3dCallWaitJobs(
+    _In_ struct V3dTestRun* run,
+    _In_ uint64_t           requestId,
+    _In_ uint64_t           deadline)
+{
+    union V3dTestMessage message;
+    oserr_t              answer;
+    oserr_t              status;
+
+    __Prepare(run, &message);
+    if (ctt_graphics_wait_jobs(__Client(run), &message.Base, &run->Session, requestId, deadline) != 0) {
+        return __SendFailed(run, "wait_jobs");
+    }
+    status = __AwaitReply(run, "wait_jobs", &message.Base);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (ctt_graphics_wait_jobs_result(__Client(run), &message.Base, &answer) != 0) {
+        return __ReadFailed(run, "wait_jobs", &message.Base);
+    }
+
+    // OS_EOK means every job up to the request ID ended, failed ones too.
+    if (answer == OS_EOK) {
+        __BarrierAfterJob();
     }
     return answer;
 }

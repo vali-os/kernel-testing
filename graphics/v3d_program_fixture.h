@@ -160,6 +160,14 @@ enum V3dProgramFeatures {
 };
 
 /** Which feature bit 3 get_device answers. */
+/** Which feature bit 5 get_device answers. */
+enum V3dProgramImportBit {
+    // As the driver reports it. Its SHM storage imports tokens.
+    V3dProgramImportBitOfTheDriver,
+    // Clear, as a driver without imported buffers reports it.
+    V3dProgramImportBitClear
+};
+
 enum V3dProgramViewsBit {
     // As the driver reports it. The hardware library's device storage sets it.
     V3dProgramViewsBitOfTheDriver,
@@ -201,6 +209,7 @@ struct V3dProgramHooks {
  * Identity: What describe_gpu answers.
  * Features: Which features describe_gpu answers.
  * ViewsBit: Which feature bit 3 get_device answers.
+ * ImportBit: Which feature bit 5 get_device answers.
  * MaxBuffersAnswer: When not zero, get_resource_limits answers this many
  *          buffers for each session. The driver keeps its own limit.
  * StepsBeforeExport: Worker steps that run before each export_buffer_view
@@ -247,6 +256,7 @@ struct V3dProgramFixture {
     enum V3dProgramIdentity           Identity;
     enum V3dProgramFeatures           Features;
     enum V3dProgramViewsBit           ViewsBit;
+    enum V3dProgramImportBit          ImportBit;
     uint32_t                          MaxBuffersAnswer;
     uint32_t                          StepsBeforeExport;
     struct V3dProgramCounts           Before;

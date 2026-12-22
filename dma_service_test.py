@@ -40,6 +40,10 @@ def main():
         subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
                         "--service", str(ROOT / "protocols/contracts/driver.gr"), "--out", directory,
                         "--lang-c", "--client"], check=True)
+        # requests.c also holds deviced's table of the processd events.
+        subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
+                        "--service", str(ROOT / "protocols/process.gr"), "--out", directory,
+                        "--lang-c", "--client"], check=True)
         shims = dict(SHIMS)
         # ERROR must use its arguments, since some kernel error paths compute
         # values only for the log line. The lines are not printed.
@@ -118,14 +122,50 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         subprocess.run([str(binary)], check=True, env=environment, timeout=20)
         if args.mutation_check:
             mutations = [
-                ("truncate control principal", "dma.c", "DMA_SERVICE_SOURCE",
-                 "registered->DriverPrincipal != principal", "(uint32_t)registered->DriverPrincipal != (uint32_t)principal"),
+                # The driver check itself lives in devices.c. platform-test.sh
+                # truncates its principal.
                 ("skip live-binding admission", "dma.c", "DMA_SERVICE_SOURCE",
-                 "if (!enableDma) {", "if (true) {"),
+                 "        return status;\n    }\n\n    entry = __FindDmaDevice(device);\n    if (g_dmDmaState.ManagerState",
+                 "        return status;\n    }\n    return OS_EOK;\n\n    entry = __FindDmaDevice(device);\n"
+                 "    if (g_dmDmaState.ManagerState"),
+                ("skip the driver check of a binding check", "dma.c", "DMA_SERVICE_SOURCE",
+                 "    status = DmDeviceCheckDriver(device, principal);\n    if (status != OS_EOK) {\n        return status;",
+                 "    status = OS_EOK;\n    if (status != OS_EOK) {\n        return status;"),
+                # The DMA step of the cleanup after a driver's exit.
+                ("forget the binding while the lease is held", "dma.c", "DMA_SERVICE_SOURCE",
+                 "    if (entry->Binding.Lease != NULL) {\n        status = entry->Host != NULL",
+                 "    if (false) {\n        status = entry->Host != NULL"),
+                ("keep the binding of an ended driver after a late release", "dma-recovery.c",
+                 "DMA_SERVICE_RECOVERY_SOURCE",
+                 "        if (entry->Binding.Principal != 0 && __BindingDriverGone(entry)) {",
+                 "        if (false) {"),
+                ("forget the binding of a driver that is still bound", "dma-recovery.c",
+                 "DMA_SERVICE_RECOVERY_SOURCE",
+                 "    gone = device == NULL || device->DriverPrincipal != entry->Binding.Principal;",
+                 "    gone = device == NULL || device->DriverPrincipal != 0;"),
+                ("wait for a host that cannot stop", "dma.c", "DMA_SERVICE_SOURCE",
+                 "            OS_ENOTSUPPORTED : OS_EBUSY;", "            OS_EBUSY : OS_EBUSY;"),
+                ("forget the binding of another driver", "dma.c", "DMA_SERVICE_SOURCE",
+                 "    if (entry->Binding.Principal == principal) {", "    if (true) {"),
+                ("forget without reading the events", "dma.c", "DMA_SERVICE_SOURCE",
+                 "    if (entry != NULL && entry->Binding.Lease != NULL) {\n        status = DmDmaDrainEventsLocked();",
+                 "    if (false) {\n        status = DmDmaDrainEventsLocked();"),
+                ("keep the request ID of an ended driver", "dma.c", "DMA_SERVICE_SOURCE",
+                 "        entry->Binding.RequestId = 0;\n        entry->Binding.Result = (OSDmaBindingResult_t) { 0 };",
+                 "        entry->Binding.Result = (OSDmaBindingResult_t) { 0 };"),
                 ("forget retired request", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
                  "entry->Binding.Idle = false;", "entry->Binding.Idle = false; entry->Binding.RequestId = 0;"),
                 ("release idle before stop", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
                  "entry->Host->State != DmDmaHostReady && entry->Host->State != DmDmaHostStopped", "false"),
+                # One recovery group per PCI function (__TestFunctionGroups
+                # and __TestRp1Group).
+                ("release idle while the stop is pending", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "entry->Host->State != DmDmaHostReady && entry->Host->State != DmDmaHostStopped",
+                 "entry->Host->State != DmDmaHostReady && entry->Host->State != DmDmaHostStopped &&\n"
+                 "             entry->Host->State != DmDmaHostStopPending && entry->Host->State != DmDmaHostStopPrepared"),
+                ("bind a stopped host", "dma.c", "DMA_SERVICE_SOURCE",
+                 "    if (host->State != DmDmaHostReady) {\n        return false;",
+                 "    if (host->State != DmDmaHostReady && host->State != DmDmaHostStopped) {\n        return false;"),
                 ("skip removal admission", "dma.c", "DMA_SERVICE_SOURCE",
                  "registered == NULL || registered->State != DmDeviceRemoving", "registered == NULL"),
                 ("split host grouping", "dma.c", "DMA_SERVICE_SOURCE",

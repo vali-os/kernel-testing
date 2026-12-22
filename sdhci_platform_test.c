@@ -334,7 +334,7 @@ OSDeviceIOCtl(
     }
 
     __BuildNode();
-    assert(body->Offset == 0 && body->Reserved == 0);
+    assert(body->Offset == 0 && body->Depth == 0);
     body->Length = g_node.Length;
     body->Count = g_node.Length;
     memcpy(&body->Data[0], &g_node.Data[0], g_node.Length);

@@ -57,6 +57,69 @@ static unsigned int   g_conditionNotifies;
 // Tests that check the log set this. It gets every formatted log line.
 static void (*g_logHook)(enum OSSysLogLevel level, const char* line);
 
+// The child_exited events processd sends. Each send is counted and the last
+// one is kept. g_exitEventFails makes the send fail the way it fails for a
+// spawner that has ended: its IPC context is gone.
+struct __ExitEvent {
+    gracht_server_t* Server;
+    gracht_conn_t    Client;
+    uuid_t           Handle;
+    uint64_t         Principal;
+    int              ExitCode;
+    uint8_t          Crashed;
+};
+static int                g_serviceServer;
+static struct __ExitEvent g_exitEvent;
+static unsigned int       g_exitEvents;
+static bool               g_exitEventFails;
+
+// gracht_server_register_client: every registered client, and a failure
+// with ENOMEM while g_registerFails is set.
+static unsigned int  g_registeredClients;
+static gracht_conn_t g_registeredClient;
+static bool          g_registerFails;
+
+// The options the last spawn passed to PmCreateProcess.
+static struct ProcessOptions g_spawnOptions;
+
+gracht_server_t*
+__crt_get_service_server(void)
+{
+    return (gracht_server_t*)&g_serviceServer;
+}
+
+int
+sys_process_event_child_exited_single(
+    _In_ gracht_server_t*    server,
+    _In_ const gracht_conn_t client,
+    _In_ const uuid_t        handle,
+    _In_ const uint64_t      principal,
+    _In_ const int           exitCode,
+    _In_ const uint8_t       crashed)
+{
+    g_exitEvents++;
+    g_exitEvent = (struct __ExitEvent) { server, client, handle, principal, exitCode, crashed };
+    if (g_exitEventFails) {
+        errno = ENOENT;
+        return -1;
+    }
+    return 0;
+}
+
+int
+gracht_server_register_client(
+    _In_ const struct gracht_message* message)
+{
+    assert(message != NULL);
+    if (g_registerFails) {
+        errno = ENOMEM;
+        return -1;
+    }
+    g_registeredClients++;
+    g_registeredClient = message->client;
+    return 0;
+}
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
@@ -305,6 +368,7 @@ __TestCreateProcess(
     assert(options->EnvironmentBlockLength == sizeof(g_environment));
     assert(memcmp(options->DataBuffer, g_environment, sizeof(g_environment)) == 0);
     g_creates++;
+    g_spawnOptions = *options;
     *identityOut = (OSProcessIdentity_t) { .Process = 77, .Principal = 0x123456780000002aULL };
     return __ValidateProcessInput(path, arguments, options);
 }
@@ -573,6 +637,12 @@ main(void)
     __TestInput();
     __TestOutput();
     __TestJoinTermination();
+    // No spawn above asked for the child_exited event, so processd registered
+    // no client and sent no event.
+    assert(g_spawnOptions.ExitEvent == ProcessExitEvent_NONE);
+    assert(g_spawnOptions.ExitEventClient == GRACHT_CONN_INVALID);
+    assert(g_registeredClients == 0 && g_registeredClient == 0);
+    assert(g_exitEvents == 0 && g_exitEvent.Handle == 0);
     hashtable_destroy(&g_threadmappings);
     hashtable_destroy(&g_processes);
     hashtable_destroy(&g_processHistory);

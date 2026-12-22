@@ -112,6 +112,10 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
                 ("truncate spawn principal", "        *identityOut = identity;",
                  "        identity.Principal = (uint32_t)identity.Principal;\n"
                  "        *identityOut = identity;"),
+                ("drop the exit event request", "    out->exit_event = in->ExitEvent ? 1 : 0;",
+                 "    out->exit_event = 0;"),
+                ("ask for the exit event by default", "    options->ExitEvent = false;",
+                 "    options->ExitEvent = true;"),
                 ("publish failed spawn result", """    if (oserr == OS_EOK) {
         *identityOut = identity;
     }""", """    if (oserr != OS_EOK) {
@@ -158,6 +162,23 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
                 result = subprocess.run([str(binary)], capture_output=True, env=environment, timeout=10)
                 if result.returncode == 0 or b"Assertion" not in result.stderr:
                     raise AssertionError("Startup mutation escaped: " + name)
+                print("mutation rejected:", name)
+
+            original = (ROOT / "librt/libcrt/crt/crtinit.c").read_text()
+            for name, before, after in (
+                ("split the command line of the process itself",
+                 "        line = strdup(__crt_cmdline());", "        line = (char*)__crt_cmdline();"),
+            ):
+                assert original.count(before) == 1
+                mutant = output / "crtinit-mutant.c"
+                mutant.write_text(original.replace(before, after))
+                binary = output / "crtinit-client-mutant"
+                subprocess.run(flags + [f'-DCRT_INIT_SOURCE="{mutant}"'] +
+                               [str(ROOT / source) for source in cases["client"]] +
+                               ["-o", str(binary)], check=True)
+                result = subprocess.run([str(binary)], capture_output=True, env=environment, timeout=10)
+                if result.returncode == 0 or b"Assertion" not in result.stderr:
+                    raise AssertionError("Runtime start mutation escaped: " + name)
                 print("mutation rejected:", name)
 
 

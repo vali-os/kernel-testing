@@ -35,10 +35,10 @@ manifest=(-DXHCI_MANIFEST="\"$root/modules/serial/usb/xhci/xhci.yaml\""
 tlmm=(-DTLMM_MANIFEST="\"$root/modules/platform/qcom-tlmm/qcom-tlmm.yaml\"")
 clang "${flags[@]}" "${manifest[@]}" "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/platform"
 "$temporary/platform"
-# The startup steps of main.c: without ACPI (Raspberry Pi), with ACPI
-# (generic AArch64) and with ACPI and the fixed legacy devices (x86), which
-# follow the ACPI device bus.
-clang "${flags[@]}" "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup"
+# The startup steps of main.c: without ACPI (Raspberry Pi, with the define
+# that cmake sets for it), with ACPI (generic AArch64) and with ACPI and the
+# fixed legacy devices (x86), which follow the ACPI device bus.
+clang "${flags[@]}" -D__OSCONFIG_RPI "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup"
 "$temporary/startup"
 clang "${flags[@]}" -I "$root/librt/libacpi/source/include/platform" -D__OSCONFIG_ACPI_SUPPORT \
     "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup-acpi"
@@ -60,7 +60,7 @@ root = Path(sys.argv[1])
 output = Path(sys.argv[2])
 for name, filename, before, after in (
     ("manifest-any-driver", "services/deviced/core/drivers.c",
-     "        if (driver->Handle == driverHandle) {", "        if (1) {"),
+     "        if (driver->Handle == driverHandle && driver->State != DmDriverState_EXITED) {", "        if (1) {"),
     # A failed lookup must not undo a removal that started while it ran.
     ("lookup-undoes-removal", "services/deviced/core/devices.c",
      "if (device != NULL && device->State == DmDeviceDriverRequested &&", "if (device != NULL &&"),
@@ -180,11 +180,37 @@ for name, filename, before, after in (
     ("allow-header", "services/deviced/bus/pci/device.c",
      "if (reg < PCI_STANDARD_HEADER_SIZE)", "if (0)"),
     ("skip-dma-enable", "services/deviced/core/devices.c",
-     "if (enableDma)", "if (0)"),
-    ("reject-ethernet-slots", "services/deviced/core/devices.c",
+     "if (turnsDmaOn) {", "if (0) {"),
+    ("reject-bus-requests", "services/deviced/core/devices.c",
      "if (request == OSIOCTLREQUEST_BUS_CONTROL)",
-     "if (request == (7 | __IOCTL_IN) || request == 8) { status = OS_ENOTSUPPORTED; goto done; }\n"
+     "if (request == OSIOCTLREQUEST_FIRMWARE_NODE || request == OSIOCTLREQUEST_DEVICE_RESET) { return OS_ENOTSUPPORTED; }\n"
      "    if (request == OSIOCTLREQUEST_BUS_CONTROL)"),
+    # Only a request that turns DMA on runs under the DMA lock
+    # (__TestRequestDmaLock in device_provider_test.c).
+    ("dma-lock-every-request", "services/deviced/core/devices.c",
+     "    } else {\n        status = __RunBusControl(principal, deviceId, request, buffer, length);",
+     "    } else {\n        usched_mtx_lock(&g_dmDmaLock);\n"
+     "        status = __RunBusControl(principal, deviceId, request, buffer, length);\n"
+     "        usched_mtx_unlock(&g_dmDmaLock);"),
+    ("start-without-dma-lock", "services/deviced/core/devices.c",
+     "*turnsDmaOnOut = *(const enum DeviceStage*)buffer == DeviceStart;",
+     "*turnsDmaOnOut = *(const enum DeviceStage*)buffer == DeviceStart && 0;"),
+    ("unlocked-driver-check-dropped", "services/deviced/core/devices.c",
+     "    status = DmDeviceCheckDriver(deviceId, principal);\n    if (status != OS_EOK) {\n        goto done;\n    }\n\n"
+     "    if (principal > UINT32_MAX) {\n        status = OS_EOVERFLOW;\n        goto done;\n    }\n\n"
+     "    status = __RequestTurnsDmaOn(",
+     "    if (principal > UINT32_MAX) {\n        status = OS_EOVERFLOW;\n        goto done;\n    }\n\n"
+     "    status = __RequestTurnsDmaOn("),
+    ("unlocked-request-reads-events", "services/deviced/core/devices.c",
+     "    } else {\n        status = __RunBusControl(principal, deviceId, request, buffer, length);",
+     "    } else {\n        (void)DmDmaDrainEventsLocked();\n"
+     "        status = __RunBusControl(principal, deviceId, request, buffer, length);"),
+    ("register-access-under-dma-lock", "services/deviced/core/devices.c",
+     "    if (operations == NULL || operations->AccessRegister == NULL) {",
+     "    usched_mtx_lock(&g_dmDmaLock);\n    if (operations == NULL || operations->AccessRegister == NULL) {"),
+    ("truncate-driver-principal", "services/deviced/core/devices.c",
+     "device->DriverId == UUID_INVALID || device->DriverPrincipal != principal) {",
+     "device->DriverId == UUID_INVALID || (uint32_t)device->DriverPrincipal != (uint32_t)principal) {"),
     ("remove-active-request", "services/deviced/core/devices.c",
      "if (device->ActiveRequests != 1)", "if (0)"),
     # Translated PCI routes in __PciDescribeDma.
@@ -247,13 +273,97 @@ for name, filename, before, after in (
     ("controller-allowed-by-host-id", "services/deviced/bus/pci/device.c",
      "PciIsMsiAvailable() && device->InterruptControllerId != UUID_INVALID &&",
      "PciIsMsiAvailable() && device->Host->InterruptControllerId != UUID_INVALID &&"),
+    # The cleanup after a lost driver in __PciDriverLost (__TestPciDriverLost
+    # in device_provider_test.c).
+    ("lost-not-in-table", "services/deviced/bus/pci/device.c",
+     "    .StopDma = __PciStopDma,\n    .DriverLost = __PciDriverLost\n",
+     "    .StopDma = __PciStopDma\n"),
+    ("lost-bus-control-kept", "services/deviced/bus/pci/device.c",
+     "    status = __PciSetBusControl(device, &stopped);",
+     "    status = OS_EOK;"),
+    ("lost-bus-control-after-release", "services/deviced/bus/pci/device.c",
+     "    status = __PciSetBusControl(device, &stopped);\n    if (status != OS_EOK) {\n"
+     "        ERROR(\"__PciDriverLost: bus mastering and decoding of %u:%u:%u.%u stay as the driver left them (%u)\",\n"
+     "            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);\n"
+     "    }\n    __PciReleaseMessageInterrupts(device, &access);",
+     "    __PciReleaseMessageInterrupts(device, &access);\n    status = __PciSetBusControl(device, &stopped);\n"
+     "    if (status != OS_EOK) {\n"
+     "        ERROR(\"__PciDriverLost: bus mastering and decoding of %u:%u:%u.%u stay as the driver left them (%u)\",\n"
+     "            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);\n"
+     "    }"),
+    ("lost-outside-lock", "services/deviced/bus/pci/device.c",
+     "    PciCriticalSectionEnter();\n    msiReserved = device->Msi.Stage != PciMsiUnused;\n"
+     "    msixReserved = device->Msix != NULL;\n    status = __PciSetBusControl(device, &stopped);",
+     "    msiReserved = device->Msi.Stage != PciMsiUnused;\n"
+     "    msixReserved = device->Msix != NULL;\n    status = __PciSetBusControl(device, &stopped);\n"
+     "    PciCriticalSectionEnter();"),
+    ("lost-stops-after-bus-control", "services/deviced/bus/pci/device.c",
+     "            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);\n"
+     "    }\n    __PciReleaseMessageInterrupts(device, &access);",
+     "            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);\n"
+     "        PciCriticalSectionLeave();\n        return;\n    }\n    __PciReleaseMessageInterrupts(device, &access);"),
+    ("lost-msix-kept", "services/deviced/bus/pci/device.c",
+     "    if (device->Msix != NULL) {\n        request.Strategy = INTERRUPT_STRATEGY_MSIX;",
+     "    if (0) {\n        request.Strategy = INTERRUPT_STRATEGY_MSIX;"),
+    ("lost-msix-not-disabled", "services/deviced/bus/pci/device.c",
+     "        request.Operation = PciInterruptDisable;\n        status = PciMsixDeviceControl(device, &request);",
+     "        request.Operation = PciInterruptRelease;\n        status = PciMsixDeviceControl(device, &request);"),
+    ("lost-msix-other-allocation", "services/deviced/bus/pci/device.c",
+     "        request.Allocation = PciMsixGetAllocation(device->Msix);",
+     "        request.Allocation = 1;"),
+    ("lost-msi-kept", "services/deviced/bus/pci/device.c",
+     "    if (device->Msi.Stage != PciMsiUnused) {\n        request.Strategy = INTERRUPT_STRATEGY_MSI;",
+     "    if (0) {\n        request.Strategy = INTERRUPT_STRATEGY_MSI;"),
+    ("lost-msi-other-allocation", "services/deviced/bus/pci/device.c",
+     "        request.Allocation = device->Msi.Allocation;",
+     "        request.Allocation = 1;"),
+    ("lost-msi-only-disabled", "services/deviced/bus/pci/device.c",
+     "            request.Operation = PciInterruptRelease;\n            status = PciMsiControl(access, &device->Msi, &request);",
+     "            status = OS_EOK;"),
+    # One recovery group per PCI function: the DMA host of a route in
+    # __PciDescribeDma and the stop in __PciStopDma (__TestPciStopDma and
+    # __TestPciProvider in device_provider_test.c).
+    ("host-id-root", "services/deviced/bus/pci/device.c",
+     "    result.HostId = device->DeviceId;", "    result.HostId = device->Host->RootDevice->DeviceId;"),
+    ("host-id-unset-accepted", "services/deviced/bus/pci/device.c",
+     "    if (device->DeviceId == UUID_INVALID) {\n        return OS_EBUSY;\n    }\n\n    result.HostId",
+     "    if (0) {\n        return OS_EBUSY;\n    }\n\n    result.HostId"),
+    ("stop-not-in-table", "services/deviced/bus/pci/device.c",
+     "    .StopDma = __PciStopDma,\n", ""),
+    ("stop-bus-master-kept", "services/deviced/bus/pci/device.c",
+     "        settings & (uint16_t)~PCI_COMMAND_BUSMASTER);", "        settings);"),
+    ("stop-other-bits-cleared", "services/deviced/bus/pci/device.c",
+     "        settings & (uint16_t)~PCI_COMMAND_BUSMASTER);", "        0);"),
+    ("stop-ok-while-bus-master-on", "services/deviced/bus/pci/device.c",
+     "    if (settings == 0xFFFF || (settings & PCI_COMMAND_BUSMASTER)) {", "    if (settings == 0xFFFF) {"),
+    ("stop-unreadable-written", "services/deviced/bus/pci/device.c",
+     "    if (settings == 0xFFFF) {\n        PciCriticalSectionLeave();",
+     "    if (0) {\n        PciCriticalSectionLeave();"),
+    ("stop-outside-lock", "services/deviced/bus/pci/device.c",
+     "    PciCriticalSectionEnter();\n"
+     "    settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);\n"
+     "    if (settings == 0xFFFF) {",
+     "    settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);\n"
+     "    PciCriticalSectionEnter();\n"
+     "    if (settings == 0xFFFF) {"),
+    ("stop-root-accepted", "services/deviced/bus/pci/device.c",
+     "    if (device == device->Host->RootDevice || device->IsBridge || device->Handler != NULL) {",
+     "    if (device->IsBridge || device->Handler != NULL) {"),
+    ("stop-bridge-accepted", "services/deviced/bus/pci/device.c",
+     "    if (device == device->Host->RootDevice || device->IsBridge || device->Handler != NULL) {",
+     "    if (device == device->Host->RootDevice || device->Handler != NULL) {"),
+    ("stop-handler-function-accepted", "services/deviced/bus/pci/device.c",
+     "    if (device == device->Host->RootDevice || device->IsBridge || device->Handler != NULL) {",
+     "    if (device == device->Host->RootDevice || device->IsBridge) {"),
 ):
     source = (root / filename).read_text()
     if source.count(before) != 1:
         raise SystemExit(f"mutation anchor missing: {name}")
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
-    for mutation in skip-removal lose-address-limit allow-header skip-dma-enable reject-ethernet-slots remove-active-request \
+    for mutation in skip-removal lose-address-limit allow-header skip-dma-enable reject-bus-requests remove-active-request \
+                    dma-lock-every-request start-without-dma-lock unlocked-driver-check-dropped \
+                    unlocked-request-reads-events register-access-under-dma-lock truncate-driver-principal \
                     translated-isolation-skipped translated-root-checked translated-route-outside-lock \
                     translated-kind-dropped translated-as-direct translated-limit-dropped \
                     translated-segment-dropped requester-function-dropped requester-slot-shift \
@@ -261,11 +371,19 @@ PYTHON
                     controller-requester-dropped controller-never-asked controller-bridge-ignored \
                     controller-firmware-host-asks controller-bridge-outside-lock controller-no-fallback \
                     controller-error-hidden controller-own-id-dropped controller-id-not-kept \
-                    controller-query-host-id controller-allowed-by-host-id; do
+                    controller-query-host-id controller-allowed-by-host-id \
+                    lost-not-in-table lost-bus-control-kept lost-bus-control-after-release lost-outside-lock \
+                    lost-stops-after-bus-control lost-msix-kept lost-msix-not-disabled lost-msix-other-allocation \
+                    lost-msi-kept lost-msi-other-allocation lost-msi-only-disabled \
+                    host-id-root host-id-unset-accepted stop-not-in-table stop-bus-master-kept \
+                    stop-other-bits-cleared stop-ok-while-bus-master-on stop-unreadable-written stop-outside-lock \
+                    stop-root-accepted stop-bridge-accepted stop-handler-function-accepted; do
         macro=DMA_DEVICE_SOURCE
         case "$mutation" in
-            allow-header|translated-*|requester-*|controller-*) macro=PCI_DEVICE_SOURCE ;;
-            skip-dma-enable|reject-ethernet-slots|remove-active-request) macro=DMA_REGISTRY_SOURCE ;;
+            allow-header|translated-*|requester-*|controller-*|lost-*|host-id-*|stop-*) macro=PCI_DEVICE_SOURCE ;;
+            skip-dma-enable|reject-bus-requests|remove-active-request|dma-lock-every-request| \
+            start-without-dma-lock|unlocked-driver-check-dropped|unlocked-request-reads-events| \
+            register-access-under-dma-lock|truncate-driver-principal) macro=DMA_REGISTRY_SOURCE ;;
         esac
         clang "${flags[@]}" -I "$root/services/deviced/core" -I "$root/services/deviced/bus/pci" \
             "-D$macro=\"$temporary/$mutation.c\"" \

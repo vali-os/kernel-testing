@@ -2,9 +2,10 @@
  * Copyright 2026, Philip Meulengracht
  *
  * Host stand-ins for the calls that modules/graphics/bcm-display/module
- * platform.c, service.c and interrupt.c make into libddk, libos, gracht,
- * syslogd, display-common, storage.c and the hardware backend. They behave as
- * the real calls do for what the module relies on:
+ * platform.c, service.c, interrupt.c and render.c make into libddk, libos,
+ * usched, gracht, syslogd, deviced, the graphics service, display-common,
+ * storage.c and the hardware backend. They behave as the real calls do for
+ * what the module relies on:
  * - DeviceSetStage(DeviceStop) is refused with OS_EBUSY while the node still
  *   has an open DMA context (scaler node) or a reserved interrupt line (pixel
  *   valve node), as deviced's __StageCheckIdle does.
@@ -15,6 +16,70 @@
  *   read. Each DumpState answers with a scaler line one higher than the last,
  *   so two readings differ.
  * - OSGetTime answers with the time set by ModuleHostSetClock.
+ * - usched: a mutex counts how often it is held, and a second lock of a held
+ *   mutex stops the test, as it would wait for ever. usched_cnd_timedwait
+ *   answers at once with a timeout. usched_cnd_wait stops the test, as no
+ *   test may wait without a limit.
+ * - deviced: it sends events only after sys_device_subscribe, as the real
+ *   one does. get_devices_by_protocol delivers the protocol_device event of
+ *   the device set with ModuleHostSetGraphicsDevice at once, through
+ *   BcmDisplayRenderDeviceFound, or none.
+ * - The graphics service: open, open_progress and close answer with the
+ *   status set by ModuleHostSetGraphicsAnswer. open_progress gives a record
+ *   token of ModuleHostSetRecordLength bytes and the generation of the
+ *   record. SHMBuffer of the attached record token gives the record of
+ *   ModuleHostRecord. gracht_client_await_timeout fails with ETIMEDOUT when
+ *   armed with ModuleHostFailCall(HostGraphicsAwait, ...). Each await counts
+ *   a fault when the module lock or the setup lock is held.
+ * - display-common: DisplayServiceRenderSourceDone answers with the status
+ *   set by ModuleHostSetDoneAnswer, and on an error ends the source with
+ *   Destroy as display-common does. It notes whether the module lock was
+ *   held. DisplayServiceRenderProgress notes the time and, when armed with
+ *   ModuleHostGiveOnProgress, gives a list to the backend's Present as a
+ *   held present does. DisplayServiceRenderWaiting answers as set by
+ *   ModuleHostSetWaiting.
+ * - The futex (OSFutex), as kernel/sync/futex.c answers: a wait whose word
+ *   does not hold the expected value returns OS_EINTERRUPTED at once. A wait
+ *   that is queued ends with OS_EOK when the word is woken during it, and
+ *   otherwise as set by ModuleHostSetFutexEnd: a wake of the graphics
+ *   service (OS_EOK), the deadline (OS_ETIMEOUT) or a failure. A wake
+ *   answers OS_EOK when a wait on its word is queued, and OS_ENOENT when none
+ *   is. ModuleHostDuringFutexWait runs an action while the next wait is
+ *   queued, as another job would while the render wait job waits. Each wait
+ *   counts a fault when it is not asynchronous or a lock of the module is
+ *   held.
+ * - DisplayServiceRenderWaiting answers with the present set by
+ *   ModuleHostSetHeld, or with a present not yet seen (deadline zero, no
+ *   source) after ModuleHostSetWaiting(true).
+ * - The handle service of the session handles (session_handle.c), as
+ *   kernel/handles/provider.c, kernel/handles/grants.c and the libos calls
+ *   answer: OSNotificationQueueCreate, OSHandleRegisterProvider (only with a
+ *   live queue, else OS_ENOENT), OSHandleCreate (only with the live
+ *   registration, else OS_ENOENT, or OS_ECANCELLED once it is closed),
+ *   OSGrantTokenCreate (checks the flags, the target and the data words as
+ *   GrantTokenCreate does, needs the module's own reference of the resource,
+ *   else OS_ENOENT, and a scope inside the access mask, else
+ *   OS_EPERMISSIONS), OSHandleRelease, OSGrantTokenRevoke (OS_ENOENT once
+ *   the token is gone), OSHandleReadCleanup (OS_EINVALPARAMS for a capacity
+ *   of zero, IDs in the order they were queued, nothing removed on failure,
+ *   and a new wakeup while IDs are left) and OSHandleDestroy. A resource
+ *   whose last reference goes joins the queue of its registration, and the
+ *   cleanup queue gets a wakeup when that queue was empty, as
+ *   __DeleteProviderReference does. A closed registration frees its queued
+ *   IDs and queues no more. OSNotificationQueuePost of the registration
+ *   gives the cleanup queue a wakeup, other handles answer OS_ENOENT.
+ *   OSNotificationQueueWait answers a waiting wakeup at once, and otherwise
+ *   runs the action of ModuleHostDuringQueueWait first. A wait that would
+ *   still wait for ever stops the test. Each wait counts a fault when it is
+ *   not asynchronous or the module lock is held. usched_job_queue answers
+ *   with a job ID, or UUID_INVALID when armed with ModuleHostFailCall.
+ * - DisplayServiceSessionHandleClosed records the ID and answers with the
+ *   status of ModuleHostSetHandleClosedAnswer. It counts a fault when the
+ *   module lock is not held.
+ * - ModuleHostStopDuring(call) makes that call run BcmDisplayRenderStop, as
+ *   an unload would while the setup job waits for it.
+ *   ModuleHostDropDisplayDuring(call) makes that call clear the device's
+ *   display service, as a stopped service would.
  * Every call is logged in order (struct ModuleHostEvent), and the n-th call of
  * one kind can be made to fail (ModuleHostFailCall). Every log line of the
  * module is kept (ModuleHostLogContains).
@@ -65,7 +130,41 @@ enum ModuleHostCall {
     HostListTaken,
     HostStorageBeginUse,
     HostStorageEndUse,
+    HostStorageShare,
+    HostStorageUnshare,
     HostGetTime,
+    HostDeviceSubscribe,
+    HostDeviceLookup,
+    HostGraphicsOpen,
+    HostGraphicsOpenResult,
+    HostGraphicsOpenProgress,
+    HostGraphicsOpenProgressResult,
+    HostGraphicsClose,
+    HostGraphicsCloseResult,
+    HostGraphicsAwait,
+    HostRequestAbandon,
+    HostShmAttach,
+    HostShmMap,
+    HostShmRelease,
+    HostRenderDone,
+    HostRenderProgress,
+    HostRenderWaiting,
+    HostSetupWait,
+    HostFutexWait,
+    HostFutexWake,
+    HostQueueCreate,
+    HostQueueDestroy,
+    HostRegister,
+    HostRegistrationDestroy,
+    HostHandleCreate,
+    HostHandleRelease,
+    HostTokenCreate,
+    HostTokenRevoke,
+    HostQueueWait,
+    HostQueuePost,
+    HostReadCleanup,
+    HostJobQueue,
+    HostSessionHandleClosed,
     HostCallKinds
 };
 
@@ -73,7 +172,13 @@ enum ModuleHostCall {
  * One logged call.
  * Call: Which call.
  * Value: The node ID of the stage calls, of DMAOpen and of the firmware stop,
- *        the physical base of the register calls, and 0 otherwise.
+ *        the physical base of the register calls, the driver of the graphics
+ *        calls, the status of a render source report, the time of
+ *        DisplayServiceRenderProgress, the address of the word of a futex
+ *        call, the resource ID of OSHandleCreate, OSGrantTokenCreate,
+ *        OSHandleRelease, a revoke and DisplayServiceSessionHandleClosed,
+ *        the handle of a queue post, the count of IDs a cleanup read gives,
+ *        and 0 otherwise.
  */
 struct ModuleHostEvent {
     enum ModuleHostCall Call;
@@ -139,5 +244,245 @@ void ModuleHostPrint(void);
 
 /** The display backend that service.c gave to DisplayServiceCreate. */
 const struct DisplayBackend* ModuleHostDisplayBackend(void);
+
+/////////////////////////////////////////////////////////////////////////////
+// Render sources (render.c) and the worker report (service.c).
+
+// The device ID that OSServiceGetDevice answers with.
+#define MODULE_HOST_DEVICED_ID 2U
+
+/**
+ * The last render source report the module made.
+ * Image: The image key it named.
+ * Source: The source, NULL for a failed attach.
+ * Generation: The session generation it named.
+ * Status: Its status.
+ * ModuleLockHeld: Whether the module lock was held during the report.
+ * SetupLockHeld: Whether the setup lock was held during the report.
+ */
+struct ModuleHostReport {
+    struct DisplayImageKey Image;
+    void*                  Source;
+    uint64_t               Generation;
+    oserr_t                Status;
+    bool                   ModuleLockHeld;
+    bool                   SetupLockHeld;
+};
+
+/**
+ * @brief Makes device ready for render source tests: the module lock of the
+ * stand-ins, the state of the setup job, and the device the deviced
+ * stand-in reports to.
+ */
+void ModuleHostRenderReset(struct BcmDisplayDevice* device);
+
+/**
+ * @brief Sets the device and driver that deviced names for the graphics
+ * protocol. A device of UUID_INVALID makes deviced name none.
+ */
+void ModuleHostSetGraphicsDevice(uuid_t deviceId, uuid_t driverId);
+
+/** Sets the status the graphics service answers call (Open, OpenProgress or Close) with. */
+void ModuleHostSetGraphicsAnswer(enum ModuleHostCall call, oserr_t status);
+
+/** Sets the session generation open_progress names. */
+void ModuleHostSetOpenProgressGeneration(uint64_t generation);
+
+/** Sets the length of the record token that open_progress gives. */
+void ModuleHostSetRecordLength(uint32_t length);
+
+/** The record the attached record token maps to. */
+GraphicsProgressRecord_t* ModuleHostRecord(void);
+
+/** Number of record attachments not released. */
+uint32_t ModuleHostRecordAttachments(void);
+
+/** Sets the answer of DisplayServiceRenderSourceDone. */
+void ModuleHostSetDoneAnswer(oserr_t status);
+
+/** The last report of DisplayServiceRenderSourceDone. */
+const struct ModuleHostReport* ModuleHostLastReport(void);
+
+/**
+ * Number of graphics awaits that were not asynchronous, had no time limit,
+ * or were made while the module lock or the setup lock was held.
+ */
+uint32_t ModuleHostWaitFaults(void);
+
+/** Makes the next call of kind call run BcmDisplayRenderStop first. */
+void ModuleHostStopDuring(enum ModuleHostCall call);
+
+/**
+ * Makes the next call of kind call clear the display service of the device,
+ * as a stop of the service would while the setup job waits for that call.
+ */
+void ModuleHostDropDisplayDuring(enum ModuleHostCall call);
+
+/** Makes SHMBuffer of the record give no address after a successful mapping. */
+void ModuleHostSetRecordAddressless(void);
+
+/** Makes the next DisplayServiceRenderProgress give a list to the backend. */
+void ModuleHostGiveOnProgress(void);
+
+/**
+ * Makes DisplayServiceRenderWaiting answer true with a present that
+ * display-common has not seen yet (deadline zero, no source), or false.
+ */
+void ModuleHostSetWaiting(bool waiting);
+
+/**
+ * Makes DisplayServiceRenderWaiting answer true with the held present of
+ * source, the Changes value of its last reading and its deadline.
+ */
+void ModuleHostSetHeld(void* source, uint32_t changes, uint64_t deadline);
+
+/** How a queued futex wait ends when the module does not wake its word. */
+enum ModuleHostFutexEnd {
+    // The graphics service woke the word: OS_EOK.
+    HostFutexServiceWake,
+    // The deadline passed: OS_ETIMEOUT.
+    HostFutexDeadline,
+    // The call failed with the status given to ModuleHostSetFutexEnd.
+    HostFutexFailure
+};
+
+/**
+ * One futex wait of the module.
+ * Word: The address it waited on.
+ * Expected: The value it named.
+ * Deadline: Its deadline in nanoseconds, 0 without one.
+ * Flags: Its flags.
+ * Status: What the stand-in answered.
+ */
+struct ModuleHostFutexWait {
+    const void* Word;
+    int         Expected;
+    uint64_t    Deadline;
+    int         Flags;
+    oserr_t     Status;
+};
+
+/** Sets how the next queued futex waits end. failure is used for HostFutexFailure. */
+void ModuleHostSetFutexEnd(enum ModuleHostFutexEnd end, oserr_t failure);
+
+/** Runs action(context) once, while the next futex wait is queued. */
+void ModuleHostDuringFutexWait(void (*action)(void* context), void* context);
+
+/** The last futex wait of the module. */
+const struct ModuleHostFutexWait* ModuleHostLastFutexWait(void);
+
+/** The shared token of an image whose export ID is exportId. */
+GrantToken_t ModuleHostSharedToken(uuid_t exportId);
+
+/////////////////////////////////////////////////////////////////////////////
+// The handle service of the session handles (session_handle.c).
+
+/** Whether the stand-in queue or registration exists. */
+enum ModuleHostObjectState {
+    HostObjectNone = 0,
+    HostObjectLive,
+    HostObjectDestroyed
+};
+
+/** Whether one party holds a reference of a resource. */
+enum ModuleHostReference {
+    HostReferenceNone = 0,
+    HostReferenceHeld
+};
+
+/**
+ * The token of a resource.
+ * None: OSGrantTokenCreate made none.
+ * Active: The unused token holds the module's first reference.
+ * Used: An import used it up and took its reference. The control handle
+ *       stays until a revoke.
+ * Gone: A revoke destroyed its control handle.
+ */
+enum ModuleHostTokenState {
+    HostTokenNone = 0,
+    HostTokenActive,
+    HostTokenUsed,
+    HostTokenGone
+};
+
+/**
+ * Live: The resource has a reference.
+ * Queued: Its last reference went, and its ID waits for OSHandleReadCleanup.
+ * Read: OSHandleReadCleanup gave its ID out.
+ * Freed: Its registration was closed, so no ID is given out for it.
+ */
+enum ModuleHostResourceState {
+    HostResourceLive = 0,
+    HostResourceQueued,
+    HostResourceRead,
+    HostResourceFreed
+};
+
+/**
+ * The kernel side of one session handle resource.
+ * Module: The module's first reference (OSHandleCreate).
+ * Client: The reference an import made.
+ */
+struct ModuleHostResource {
+    uuid_t                       Id;
+    enum ModuleHostResourceState State;
+    enum ModuleHostReference     Module;
+    enum ModuleHostReference     Client;
+    enum ModuleHostTokenState    Token;
+    GrantToken_t                 TokenValue;
+};
+
+/** The resource with this ID, or NULL. */
+struct ModuleHostResource* ModuleHostFindResource(uuid_t resourceId);
+
+/** Whether the cleanup queue and the registration exist. */
+enum ModuleHostObjectState ModuleHostQueueState(void);
+enum ModuleHostObjectState ModuleHostRegistrationState(void);
+
+/** The number of IDs queued for cleanup and not read yet. */
+uint32_t ModuleHostPendingCleanups(void);
+
+/** Whether the cleanup queue holds a wakeup. */
+bool ModuleHostQueuePosted(void);
+
+/** Gives the cleanup queue a wakeup with no ID behind it, as a stale one. */
+void ModuleHostPostQueue(void);
+
+/**
+ * Makes count resources whose last reference is gone at once, so their IDs
+ * wait for cleanup, as when count clients ended.
+ * @return The ID of the first. The others follow it in order.
+ */
+uuid_t ModuleHostEndClients(uint32_t count);
+
+/**
+ * Imports the token of a resource for its group, as the client does. The
+ * token must be unused. @return The answer of the import.
+ */
+oserr_t ModuleHostClientImport(const GrantToken_t* token, uuid_t group);
+
+/** Closes the client's reference of a resource, as the end of its process does. */
+void ModuleHostClientRelease(uuid_t resourceId);
+
+/** Runs action(context) once, while the next queue wait has no wakeup. */
+void ModuleHostDuringQueueWait(void (*action)(void* context), void* context);
+
+/** Runs action(context) once, after the next cleanup read that succeeds. */
+void ModuleHostDuringCleanupRead(void (*action)(void* context), void* context);
+
+/** Sets the answer of DisplayServiceSessionHandleClosed. */
+void ModuleHostSetHandleClosedAnswer(oserr_t status);
+
+/**
+ * Number of DisplayServiceSessionHandleClosed calls made without the module
+ * lock, and of queue waits made with it or without an asynchronous context.
+ */
+uint32_t ModuleHostHandleFaults(void);
+
+/** Number of usched_job_sleep_us calls. */
+uint32_t ModuleHostSleeps(void);
+
+/** The session handle calls service.c gave to DisplayServiceCreate. */
+const struct DisplaySessionHandleOps* ModuleHostDisplayHandles(void);
 
 #endif //!__BCM_DISPLAY_TEST_MODULE_HOST_H__

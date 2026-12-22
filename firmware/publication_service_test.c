@@ -12,6 +12,9 @@
 
 gracht_protocol_t sys_device_server_protocol;
 const struct ctt_driver_client_events g_dmDriverEvents;
+// The table of the processd events lives in core/requests.c, which this
+// test does not build. Startup only registers it.
+const struct sys_process_client_events g_dmProcessEvents;
 
 // The default job stack of the real scheduler (usched_job_parameters_init).
 #define TEST_DEFAULT_STACK_BYTES (4096U * 4U)
@@ -105,14 +108,22 @@ PlatformEnumerate(
     *result = g_platformResult;
 }
 
+#ifdef __OSCONFIG_RPI
 const struct PciFunctionHandler g_rp1PciHandler = { 0 };
+#endif
 
+// main.c hands PCI the RP1 handler only in a Raspberry Pi build
+// (__OSCONFIG_RPI). Every other build has no function handlers.
 void
 PciInitialize(
     _In_ const struct PciFunctionHandler* const* handlers,
     _In_ size_t                                handlerCount)
 {
+#ifdef __OSCONFIG_RPI
     CHECK(handlerCount == 1 && handlers[0] == &g_rp1PciHandler);
+#else
+    CHECK(handlerCount == 0 && handlers == NULL);
+#endif
 }
 
 void
@@ -222,6 +233,15 @@ ctt_driver_client_register(
     _In_ const struct ctt_driver_client_events* events)
 {
     CHECK(events == &g_dmDriverEvents);
+    return 0;
+}
+
+int
+sys_process_client_register(
+    _In_ gracht_client_t*                        client,
+    _In_ const struct sys_process_client_events* events)
+{
+    CHECK(events == &g_dmProcessEvents);
     return 0;
 }
 

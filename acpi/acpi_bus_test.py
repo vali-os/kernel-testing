@@ -66,6 +66,10 @@ as zeroed memory) and prints the bus lines the screen would show, then the
 resource lines of the serial log. It is meant as a local check against real
 firmware. Never commit such a file.
 
+The evaluation of an object of a device for its driver
+(OSIOCTLREQUEST_ACPI_EVALUATE, firmware/acpi/evaluate.c, the libddk calls of
+ddk/devices/acpi-evaluate.h) is in acpi_bus_evaluate.py.
+
 Set CC to the compiler. --mutation-check builds changed copies of the deviced
 sources and fails if a scenario does not catch each change.
 """
@@ -82,6 +86,7 @@ import aml  # noqa: E402
 import osl_user_test as osl  # noqa: E402
 import acpi_bus_b3 as b3  # noqa: E402
 import acpi_bus_n3 as n3  # noqa: E402
+import acpi_bus_evaluate as s6  # noqa: E402
 
 ROOT = osl.ROOT
 UUID_SOURCE = 'librt/libacpi/source/components/utilities/utuuid.c'
@@ -95,7 +100,8 @@ DEVICES = FIRMWARE + 'devices.c'
 RESOURCES = FIRMWARE + 'resources.c'
 DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
                                         'pci-dma.c', 'pci-roots.c', 'pci-routing.c', 'devices.c',
-                                        'resources.c', 'sci.c', 'sci-registers.c', 'sleep.c')] + BUS_SOURCES
+                                        'resources.c', 'sci.c', 'sci-registers.c', 'sleep.c',
+                                        'evaluate.c')] + BUS_SOURCES
 # The FADT here is hardware-reduced, so deviced sets up no SCI. sci.c is
 # linked, as the OS layer calls it, and sci_fake.c stands in for sci-event.c
 # and the device interrupt calls.
@@ -913,8 +919,8 @@ def _compile(temporary, path, text, arch, tag):
     output = source.with_suffix('.o')
     # The host is x86, so the x86 build needs no extra flags.
     extra = ARM64_FLAGS if path in DEVICED and arch == 'arm64' else []
-    extra += EXTRA_INCLUDES if path in BUS_SOURCES + [TEST, b3.BINDING_FAKE] + n3.FAKES else []
-    extra += n3.extra_flags(path)
+    extra += EXTRA_INCLUDES if path in BUS_SOURCES + [TEST, b3.BINDING_FAKE] + n3.FAKES + s6.FAKES else []
+    extra += n3.extra_flags(path) + s6.extra_flags(path)
     subprocess.run(flags + extra + ['-c', str(source), '-o', str(output)], check=True)
     return str(output)
 
@@ -925,7 +931,7 @@ def build(temporary, archive, replace=None, arch='arm64'):
     The objects of unchanged sources are built once and reused."""
     replace = replace or {}
     objects = []
-    for path in DEVICED + LAYER_SOURCES + [TEST, SCI_FAKE, b3.BINDING_FAKE] + n3.FAKES:
+    for path in DEVICED + LAYER_SOURCES + [TEST, SCI_FAKE, b3.BINDING_FAKE] + n3.FAKES + s6.FAKES:
         if path in replace:
             objects.append(_compile(temporary, path, replace[path], arch, 'mutant'))
             continue
@@ -1041,8 +1047,10 @@ MUTATIONS = [
      'the console is never found'),
     # The AML thread (D12).
     (DEVICES, '    if (!AcpiAmlThreadIsCurrent()) {', '    if (0) {', 'the walk runs outside the AML thread'),
-    (FIRMWARE + 'namespace.c', '            request->Status = AcpiDevicesCollect(request->Devices);',
+    (FIRMWARE + 'namespace.c', '            request->Status = AcpiDevicesCollect(&request->Devices);',
      '            request->Status = OS_EOK;', 'the walk is never run'),
+    (FIRMWARE + 'namespace.c', '            memset(&request->Devices, 0, sizeof(request->Devices));\n', '',
+     'the nodes stay in the request when the bus takes them, and are freed with it'),
     (FIRMWARE + 'namespace.c', '        case __NamespaceFailed:\n            return g_namespaceFailure;\n'
                                '        case __NamespaceNotLoaded:',
      '        case __NamespaceFailed:\n            return OS_ENOENT;\n        case __NamespaceNotLoaded:',
@@ -1109,8 +1117,8 @@ MUTATIONS = [
      '            case AcpiResourcesFailed:\n                failed++;\n                break;\n'
      '            case AcpiResourcesRefused:', 'a refused _CRS is not counted'),
     (BUS, '#define __EXTENDED_SPI_COUNT 1024U', '#define __EXTENDED_SPI_COUNT 0U', 'extended SPIs are not counted'),
-    (BUS, '    __LogResourceFailures();\n    __LogValueFailures();\n    __LogResourceSummary();',
-     '    __LogResourceSummary();\n    __LogResourceFailures();\n    __LogValueFailures();',
+    (BUS, '    __LogResourceFailures();\n    __LogResourceSummary();',
+     '    __LogResourceSummary();\n    __LogResourceFailures();',
      'the resource summary is not the last line'),
     (BUS, '    registration.Bus.Operations = &g_acpiDeviceOperations;\n', '', 'devices get no bus operations'),
     # The requests (stage B2).
@@ -1194,6 +1202,143 @@ MUTATIONS += b3.MUTATIONS
 # (acpi_bus_n3.py).
 SCENARIOS += n3.SCENARIOS
 MUTATIONS += n3.MUTATIONS
+
+
+# The cleanup after a driver whose process ended (__AcpiDriverLost in
+# services/deviced/bus/acpi/device.c). ECKB has one routed GpioInt line,
+# GIO0 is a GPIO controller with a register window, and the driver of each
+# reserves two lines at most (allocations 300 and 301 of process 7).
+LOST_ECKB, LOST_GIO0 = n3.SB + 'ECKB', n3.SB + 'GIO0'
+LOST_SETUP = [n3.WINDOW, 'enable=' + LOST_GIO0 + ':1', 'enable=\\_SB_.IC20:8', 'driver=' + LOST_ECKB,
+              'driver=' + LOST_GIO0, 'refuse-low']
+
+
+def _lost_events(run, first, last):
+    """The kernel closes, the pin requests, the controller ends and the
+    window removals between two printed lines."""
+    lines = run.text.splitlines()
+    return [line for line in lines[lines.index(first) + 1:lines.index(last)]
+            if line.split(' ')[0] in ('close', 'disconnect', 'connect', 'controller', 'io')]
+
+
+def _lost_window(run):
+    """The ID of GIO0's register window, which its driver's resources
+    request registered."""
+    lines = run.text.splitlines()
+    return [line for line in lines if line.startswith('io memory base=0xb220000 ')][0].split('id=')[1]
+
+
+def check_lost_driver(run):
+    """The kernel has removed the groups of the ended process, so every
+    close answers OS_ENOENT, which counts as released. ECKB's line goes and
+    its pin is disconnected. GIO0's controller ends, its lines go, its window
+    is removed, and both devices are back in the stopped stage. Nothing is
+    logged as an error."""
+    published = run.published()
+    eckb, gio0 = published[LOST_ECKB]['id'], published[LOST_GIO0]['id']
+    lines = run.text.splitlines()
+    assert 'driver %s stage=0 resources=0' % LOST_ECKB in lines, lines
+    assert 'driver-reserve %s 0 0' % LOST_ECKB in lines, lines
+    assert 'driver-reserve %s 1 0' % LOST_GIO0 in lines, lines
+    lost_eckb = 'lost %s stage=0 windows=0 leases=0' % LOST_ECKB
+    lost_gio0 = 'lost %s stage=0 windows=0 leases=0' % LOST_GIO0
+    assert _lost_events(run, 'driver-reserve %s 1 0' % LOST_GIO0, lost_eckb) == [
+        'close allocation=300 principal=7 device=%d' % eckb, 'disconnect \\_SB_.GIO0 pin=0x2c0 0'], \
+        _lost_events(run, 'driver-reserve %s 1 0' % LOST_GIO0, lost_eckb)
+    assert lines[lines.index(lost_eckb) + 1] == 'lost-route %s 0 line=0' % LOST_ECKB, lines
+    assert _lost_events(run, lost_eckb, lost_gio0) == [
+        'controller end \\_SB_.GIO0', 'close allocation=300 principal=7 device=%d' % gio0,
+        'close allocation=301 principal=7 device=%d' % gio0, 'io destroy id=%s' % _lost_window(run)], \
+        _lost_events(run, lost_eckb, lost_gio0)
+    assert run.log(r'', level=3) == [], run.log(r'', level=3)
+
+
+def check_lost_driver_refused(run):
+    """The kernel refuses every close (OS_EBUSY). Each lease stays and is
+    logged, the next one is still tried, and a line that is still leased
+    keeps its pin connected. The controller still ends, the window is still
+    removed and the stage is still stopped. The driver's own release later
+    frees the lines and disconnects the pin."""
+    published = run.published()
+    gio0 = published[LOST_GIO0]['id']
+    lines = run.text.splitlines()
+    lost_eckb = 'lost %s stage=0 windows=0 leases=1' % LOST_ECKB
+    lost_gio0 = 'lost %s stage=0 windows=0 leases=2' % LOST_GIO0
+    assert lines[lines.index(lost_eckb) + 1] == 'lost-route %s 0 line=1' % LOST_ECKB, lines
+    assert [event for event in _lost_events(run, 'driver-reserve %s 1 0' % LOST_GIO0, lost_eckb)
+            if not event.startswith('close ')] == [], lines
+    assert _lost_events(run, lost_eckb, lost_gio0) == [
+        'controller end \\_SB_.GIO0', 'close allocation=300 principal=7 device=%d' % gio0,
+        'close allocation=301 principal=7 device=%d' % gio0, 'io destroy id=%s' % _lost_window(run)], \
+        _lost_events(run, lost_eckb, lost_gio0)
+    assert run.log(r'stays reserved', level=3) == [
+        'acpi: line 0 of %s, allocation 300 of process 7, stays reserved (%d)' % (LOST_ECKB, EBUSY),
+        'acpi: line 0 of %s, allocation 300 of process 7, stays reserved (%d)' % (LOST_GIO0, EBUSY),
+        'acpi: line 1 of %s, allocation 301 of process 7, stays reserved (%d)' % (LOST_GIO0, EBUSY)], \
+        run.log(r'stays reserved')
+    assert 'driver-release %s 0 0' % LOST_ECKB in lines, lines
+    assert _lost_events(run, lost_gio0, 'driver-release %s 0 0' % LOST_ECKB)[-1] == \
+        'disconnect \\_SB_.GIO0 pin=0x2c0 0', lines
+
+
+def check_lost_driver_unknown_pin(run):
+    """The driver released its line, but the disconnect of its pin failed,
+    so the pin is in the unknown state with no lease. The cleanup
+    disconnects it again."""
+    lines = run.text.splitlines()
+    lost = 'lost %s stage=0 windows=0 leases=0' % LOST_ECKB
+    assert _lost_events(run, 'driver-reserve %s 0 0' % LOST_ECKB, 'driver-release %s 0 0' % LOST_ECKB)[-2:] == [
+        'close allocation=300 principal=7 device=%d' % run.published()[LOST_ECKB]['id'],
+        'disconnect \\_SB_.GIO0 pin=0x2c0 %d' % n3.ETIMEOUT], lines
+    assert _lost_events(run, 'driver-release %s 0 0' % LOST_ECKB, lost) == [
+        'disconnect \\_SB_.GIO0 pin=0x2c0 0'], _lost_events(run, 'driver-release %s 0 0' % LOST_ECKB, lost)
+    assert lines[lines.index(lost) + 1] == 'lost-route %s 0 line=0' % LOST_ECKB, lines
+
+
+SCENARIOS += [
+    ('lost-driver', n3.dsdt_input, LOST_SETUP + ['close=%d' % ENOENT, 'lost=' + LOST_ECKB, 'lost=' + LOST_GIO0],
+     check_lost_driver),
+    ('lost-driver-refused', n3.dsdt_input, LOST_SETUP + ['close=%d' % EBUSY, 'lost=' + LOST_ECKB,
+                                                         'lost=' + LOST_GIO0, 'close=0', 'release=' + LOST_ECKB],
+     check_lost_driver_refused),
+    ('lost-driver-unknown-pin', n3.dsdt_input, ['enable=' + LOST_GIO0 + ':1', 'enable=\\_SB_.IC20:8',
+                                                'disconnect-fails-once', 'driver=' + LOST_ECKB,
+                                                'release=' + LOST_ECKB, 'lost=' + LOST_ECKB, 'refuse-low'],
+     check_lost_driver_unknown_pin),
+]
+MUTATIONS += [
+    (BUS_DEVICE, '    .PrepareDma = __AcpiPrepareDma,\n    .DriverLost = __AcpiDriverLost\n',
+     '    .PrepareDma = __AcpiPrepareDma\n', 'the bus has no cleanup after a lost driver'),
+    (BUS_DEVICE, '    DmDependencyLock();\n    DmControllerEnd(&device->Consumer);\n    DmDependencyUnlock();\n',
+     '', 'the controller of a lost driver keeps working'),
+    (BUS_DEVICE, '    DmDependencyLock();\n    DmControllerEnd(&device->Consumer);\n    DmDependencyUnlock();\n',
+     '    DmControllerEnd(&device->Consumer);\n', 'the controller of a lost driver ends without the dependency lock'),
+    (BUS_DEVICE, '    AcpiInterruptsRelease(device);\n', '', 'the lines of a lost driver stay reserved'),
+    (BUS_DEVICE, '    status = __RemoveWindows(device);\n    if (status != OS_EOK) {\n        ERROR("acpi: %s keeps',
+     '    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR("acpi: %s keeps',
+     'the register windows of a lost driver stay'),
+    (BUS_DEVICE, '    device->Stage = AcpiBusStageStopped;\n    usched_mtx_unlock(&device->Lock);\n}',
+     '    usched_mtx_unlock(&device->Lock);\n}', 'a device whose driver was lost stays prepared'),
+    (BUS_INTERRUPTS, '                  i, device->Node->Description.Path, request.Allocation, principal, status);\n        }',
+     '                  i, device->Node->Description.Path, request.Allocation, principal, status);\n'
+     '            return;\n        }', 'the release of the lines of a lost driver stops at the first failure'),
+    (BUS_INTERRUPTS, '        principal = device->Leases[i].Principal;', '        principal = *device->DeviceId;',
+     'the lines of a lost driver are released for another process'),
+    (BUS_INTERRUPTS, '        if (device->Routes[r].Line == AcpiRouteLineIdle || DmInterruptLeaseInUse(&device->Leases[first + r])) {',
+     '        if (first + r < UINT32_MAX) {', 'a pin whose disconnect failed stays connected after its driver was lost'),
+    (BUS_INTERRUPTS, '        if (device->Routes[r].Line == AcpiRouteLineIdle || DmInterruptLeaseInUse(&device->Leases[first + r])) {',
+     '        if (device->Routes[r].Line == AcpiRouteLineIdle || first + r == UINT32_MAX) {',
+     'the pin of a line that is still leased is disconnected'),
+    (LEASES, '    if (status == OS_EOK || status == OS_ENOENT) {\n        if (status == OS_ENOENT) {',
+     '    if (status == OS_EOK) {\n        if (status == OS_ENOENT) {',
+     'a group the kernel removed with the process counts as still attached'),
+]
+
+# The evaluation of an object of a device for its driver
+# (acpi_bus_evaluate.py). Its scenarios come last, as they wait for AML that
+# sleeps.
+SCENARIOS += s6.SCENARIOS
+MUTATIONS += s6.MUTATIONS
 
 
 def main():

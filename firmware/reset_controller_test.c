@@ -62,12 +62,105 @@ OSSysLogWrite(
     (void)format;
 }
 
+// The locks of this test, which runs on one thread: the dependency lock
+// and the operation locks of the controller records. Nothing is taken while
+// the dependency lock is held, and an operation lock is never taken twice.
+// The locks of the job that __RunAsOtherJob set aside may not be taken by the
+// other job: it would wait for a job that never runs again here. A job that
+// must wait for such a lock is run by __RunWhenFree once it is given back.
+static struct usched_mtx* g_heldLocks[4];
+static unsigned int       g_heldLockCount;
+static struct usched_mtx* g_setAsideLocks[4];
+static unsigned int       g_setAsideLockCount;
+static struct usched_mtx* g_dependencyLockAddress;
+
+// The job that waits for a lock of the job that runs, and that lock.
+static struct usched_mtx* g_waitedLock;
+static void             (*g_waitingJob)(void);
+
+static void __RunAsOtherJob(void (*work)(void));
+
 void
 usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+
+static int
+__LockIn(const struct usched_mtx* mutex, struct usched_mtx* const* locks, unsigned int count)
+{
+    for (unsigned int i = 0; i < count; i++) {
+        if (locks[i] == mutex) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+__LockHeld(const struct usched_mtx* mutex)
+{
+    return __LockIn(mutex, g_heldLocks, g_heldLockCount);
+}
+
 void
-usched_mtx_lock(struct usched_mtx* mutex) { (void)mutex; }
+usched_mtx_lock(struct usched_mtx* mutex)
+{
+    CHECK(!__LockHeld(mutex) && g_heldLockCount < 4);
+    CHECK(!__LockIn(mutex, g_setAsideLocks, g_setAsideLockCount));
+    CHECK(g_dependencyLockAddress == NULL || !__LockHeld(g_dependencyLockAddress));
+    g_heldLocks[g_heldLockCount++] = mutex;
+}
+
 void
-usched_mtx_unlock(struct usched_mtx* mutex) { (void)mutex; }
+usched_mtx_unlock(struct usched_mtx* mutex)
+{
+    void (*waitingJob)(void) = g_waitingJob;
+
+    CHECK(g_heldLockCount != 0 && g_heldLocks[g_heldLockCount - 1] == mutex);
+    g_heldLockCount--;
+
+    // The job that waited for this lock runs now, as the scheduler would
+    // wake it.
+    if (waitingJob != NULL && g_waitedLock == mutex) {
+        g_waitingJob = NULL;
+        g_waitedLock = NULL;
+        __RunAsOtherJob(waitingJob);
+    }
+}
+
+// Runs work as another job of the scheduler would, while the current job
+// waits for a driver: with no lock held, while the locks of the current job
+// stay held and may not be taken.
+static void
+__RunAsOtherJob(void (*work)(void))
+{
+    struct usched_mtx* held[4];
+    unsigned int       heldCount = g_heldLockCount;
+
+    CHECK(g_setAsideLockCount == 0);
+    memcpy(held, g_heldLocks, sizeof(held));
+    memcpy(g_setAsideLocks, g_heldLocks, sizeof(held));
+    g_setAsideLockCount = heldCount;
+    g_heldLockCount = 0;
+    work();
+    CHECK(g_heldLockCount == 0);
+    g_setAsideLockCount = 0;
+    memcpy(g_heldLocks, held, sizeof(held));
+    g_heldLockCount = heldCount;
+}
+
+// Called by another job (see __RunAsOtherJob) that is about to take lock.
+// When the job that waits for the driver holds lock, work waits until that
+// job gives it back. Otherwise work runs now.
+static void
+__RunWhenFree(struct usched_mtx* lock, void (*work)(void))
+{
+    if (__LockIn(lock, g_setAsideLocks, g_setAsideLockCount)) {
+        CHECK(g_waitingJob == NULL);
+        g_waitedLock = lock;
+        g_waitingJob = work;
+        return;
+    }
+    work();
+}
 
 oserr_t
 DmDeviceGetDriver(
@@ -129,6 +222,14 @@ DmConsumerSupplyChoicesFor(
 
 struct DmController*
 DmGpioFindController(uint32_t gpioNode) { (void)gpioNode; return NULL; }
+// The GPIO line owner (controller/gpio.c) is not built here. This test enables
+// no GPIO kind that a plan would name.
+oserr_t
+DmGpioLinesRegister(struct DmController* c, uint32_t gpioNode) { (void)c; (void)gpioNode; return OS_EOK; }
+oserr_t
+DmGpioLinesUnregister(struct DmController* c) { (void)c; return OS_EOK; }
+uint32_t
+DmGpioLinesUsers(const struct DmController* c) { (void)c; return 0; }
 struct DmController*
 DmFirmwareFindController(void) { return NULL; }
 
@@ -165,7 +266,15 @@ static struct {
     enum __FakeAnswer PowerAnswer;
     oserr_t           PowerStatus;
     int               Running[32];
+    uint32_t          ClockReads;
+    // The next deassert answers ResetStatus, whatever ResetAnswer says.
+    int               DeassertFails;
 } g_driver;
+
+// Runs once inside the next request to the driver, after the request has
+// gone out and before its answer comes back, as another job would run
+// while the request waits.
+static void (*g_duringDriverCall)(void);
 
 static void
 __DriverLog(char kind, uint32_t number)
@@ -202,9 +311,17 @@ __DriverAnswer(
     _In_    oserr_t              status)
 {
     enum __FakeAnswer next = *answer;
+    void            (*duringCall)(void) = g_duringDriverCall;
 
-    if (controller->State == DmControllerEnded) {
+    // A request goes to the driver with the controller's operation lock held,
+    // and without the dependency lock.
+    CHECK(__LockHeld(&controller->OperationLock) && !__LockHeld(&g_dependencyLock));
+    if (!DmControllerIsWorking(controller)) {
         return OS_ENOTCONNECTED;
+    }
+    if (duringCall != NULL) {
+        g_duringDriverCall = NULL;
+        __RunAsOtherJob(duringCall);
     }
     CHECK(controller->Target.DriverHandle == FAKE_DRIVER_HANDLE);
     CHECK(controller->Target.DeviceId == FAKE_DEVICE_ID);
@@ -239,6 +356,10 @@ DmControllerResetDeassert(
 {
     oserr_t status = __DriverAnswer(controller, &g_driver.ResetAnswer, g_driver.ResetStatus);
 
+    if (status == OS_EOK && g_driver.DeassertFails) {
+        g_driver.DeassertFails = 0;
+        return g_driver.ResetStatus;
+    }
     if (status == OS_EOK) {
         __DriverLog('D', line);
     }
@@ -265,8 +386,10 @@ DmControllerClockGetEnabled(
     _In_  uint32_t             clock,
     _Out_ int*                 enabled)
 {
-    oserr_t status = __DriverAnswer(controller, &g_driver.ClockAnswer, g_driver.ClockStatus);
+    oserr_t status;
 
+    g_driver.ClockReads++;
+    status = __DriverAnswer(controller, &g_driver.ClockAnswer, g_driver.ClockStatus);
     CHECK(clock < 32);
     if (status == OS_EOK) {
         *enabled = g_driver.Running[clock];
@@ -411,11 +534,16 @@ __Enable(
 {
     struct DeviceControllerRequest request = { .Kinds = kinds };
 
+    oserr_t                        status;
+
     if (consumer->Preparation == NULL) {
         CHECK(DmConsumerSetStage(consumer, FAKE_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
     }
-    return DmControllerControl(consumer, FAKE_DEVICE_ID, FAKE_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_ENABLE,
-                               &request, sizeof(request));
+    DmDependencyLock();
+    status = DmControllerControl(consumer, FAKE_DEVICE_ID, FAKE_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                 &request, sizeof(request));
+    DmDependencyUnlock();
+    return status;
 }
 
 static oserr_t
@@ -424,9 +552,25 @@ __Disable(
     _In_    uint32_t                     kinds)
 {
     struct DeviceControllerRequest request = { .Kinds = kinds };
+    oserr_t                        status;
 
-    return DmControllerControl(consumer, FAKE_DEVICE_ID, FAKE_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_DISABLE,
-                               &request, sizeof(request));
+    DmDependencyLock();
+    status = DmControllerControl(consumer, FAKE_DEVICE_ID, FAKE_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+                                 &request, sizeof(request));
+    DmDependencyUnlock();
+    return status;
+}
+
+// Ends the controller of a device as the release of a device that leaves
+// the registry does, and frees what can be freed.
+static void
+__EndController(
+    _InOut_ struct DmDependencyConsumer* consumer)
+{
+    DmDependencyLock();
+    DmControllerEnd(consumer);
+    DmControllerCollect();
+    DmDependencyUnlock();
 }
 
 // Stops the controller's device once its controller is gone.
@@ -434,7 +578,9 @@ static void
 __StopController(
     _InOut_ struct DmDependencyConsumer* consumer)
 {
+    DmDependencyLock();
     DmControllerCollect();
+    DmDependencyUnlock();
     CHECK(consumer->Controller == NULL);
     CHECK(DmConsumerSetStage(consumer, FAKE_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
 }
@@ -724,7 +870,9 @@ __FailureOutcome(
     if (outcome.NextAcquire == OS_EOK) {
         CHECK(__ReleaseTo(owner, token) == OS_EOK);
     }
+    DmDependencyLock();
     DmControllerEnd(&controller);
+    DmDependencyUnlock();
     CHECK(controller.Controller == NULL);
 
     // A failure on the last release. The token is released again when it
@@ -741,7 +889,9 @@ __FailureOutcome(
     if (outcome.FirstRelease != OS_EOK) {
         outcome.NextRelease = __ReleaseTo(owner, token);
     }
+    DmDependencyLock();
     DmControllerEnd(&controller);
+    DmDependencyUnlock();
     CHECK(controller.Controller == NULL);
     __StopController(&controller);
     return outcome;
@@ -944,7 +1094,9 @@ TestEndedAndLimits(void)
     // every registration, the clock node too, until the line is released.
     owner = DmDependencyFindOwner(&reset);
     CHECK(owner != NULL);
+    DmDependencyLock();
     DmControllerEnd(&controller);
+    DmDependencyUnlock();
     CHECK(controller.Controller != NULL && controller.Controller->State == DmControllerEnded);
     CHECK(DmDependencyFindOwner(&reset) == NULL);
     CHECK(controller.Controller->ClockNodeCount == 1 && __FindOwner(controller.Node, FdtPlatformClock) != NULL);
@@ -952,10 +1104,17 @@ TestEndedAndLimits(void)
     CHECK(__Enable(&controller, DEVICE_CONTROLLER_RESET) == OS_EBUSY);
     CHECK(controller.Controller->ClockNodeCount == 1);
 
+    // A device that kept the owner gets no token for the held line from the
+    // ended controller, although the line needs no request to the driver.
+    CHECK(__AcquireFrom(owner, &reset, &unused) == OS_ENOTCONNECTED && unused == NULL);
+    __Expect("");
+
     // The release finishes without a request, and the record goes.
     CHECK(__ReleaseTo(owner, token) == OS_EOK);
     __Expect("");
+    DmDependencyLock();
     DmControllerCollect();
+    DmDependencyUnlock();
     CHECK(controller.Controller == NULL);
     __StopController(&controller);
     printf("ended controller and the user count limit: passed\n");
@@ -1055,13 +1214,17 @@ TestPowerDomains(void)
     CHECK(__Disable(&controller, DEVICE_CONTROLLER_POWER_DOMAIN | DEVICE_CONTROLLER_RESET) == OS_EBUSY);
     CHECK(DmDependencyFindOwner(&reset) == resetOwner);
     owner = DmDependencyFindOwner(&domain);
+    DmDependencyLock();
     DmControllerEnd(&controller);
+    DmDependencyUnlock();
     CHECK(controller.Controller != NULL && DmDependencyFindOwner(&domain) == NULL);
     CHECK(controller.Controller->Resets.Node == controller.Node);
     CHECK(__Enable(&controller, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EBUSY);
     CHECK(__ReleaseTo(owner, first) == OS_EOK);
     __Expect("");
+    DmDependencyLock();
     DmControllerCollect();
+    DmDependencyUnlock();
     CHECK(controller.Controller == NULL);
     __StopController(&controller);
     printf("power domain kind and owner: passed\n");
@@ -1116,6 +1279,198 @@ TestDeviceReset(void)
     printf("device reset through the reset owner: passed\n");
 }
 
+/******************************************************************************
+ * Requests to drivers without the dependency lock (stage 3 of the deviced
+ * lock rework).
+ *****************************************************************************/
+
+// The devices of the cases below. A job that runs while another waits for a
+// driver works on these.
+static struct DmDependencyConsumer g_jobController;
+static struct DmDependencyConsumer g_jobOtherController;
+static struct DmDependencyConsumer g_jobDevice;
+static struct DmDependencyConsumer g_jobSibling;
+static struct FdtPlatformDependency g_jobDevicePlan[2];
+static struct FdtPlatformDependency g_jobSiblingPlan[1];
+static unsigned int                g_jobsRun;
+
+static void
+__JobPlan(
+    _InOut_ struct DmDependencyConsumer*  consumer,
+    _In_    const char*                   name,
+    _In_    struct FdtPlatformDependency* plan,
+    _In_    uint32_t                      count)
+{
+    __Consumer(consumer, name);
+    for (uint32_t i = 0; i < count; i++) {
+        plan[i].Consumer = consumer->Node;
+    }
+    consumer->Plan = plan;
+    consumer->PlanCount = count;
+}
+
+// The sibling uses only the other controller. It prepares and stops while
+// the device's request to the first controller is out.
+static void
+__JobOtherControllerDevice(void)
+{
+    CHECK(DmConsumerSetStage(&g_jobSibling, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(DmConsumerSetStage(&g_jobSibling, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    g_jobsRun++;
+}
+
+// The sibling acquires the clock that the device is acquiring. It waits for
+// the controller's operation lock, so it runs once the device's acquire is
+// done: the clock was read once and started once, and only counted now.
+static void
+__JobSameClock(void)
+{
+    CHECK(g_driver.ClockReads == 1 && g_driver.Count == 1 && !strcmp(g_driver.Log[0], "C7"));
+    CHECK(DmConsumerSetStage(&g_jobSibling, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(g_driver.ClockReads == 1);
+    g_jobsRun++;
+}
+
+// Runs as another job during the first request of the device's clock
+// acquire (the read of the clock). The sibling's acquire takes the same
+// operation lock first.
+static void
+__JobSameClockStart(void)
+{
+    __RunWhenFree(&g_jobController.Controller->OperationLock, __JobSameClock);
+}
+
+// While the device's acquire is out, its reservation keeps the owner: the
+// reset kind cannot be disabled.
+static void
+__JobDisableReserved(void)
+{
+    CHECK(DmDependencyUsers(g_jobController.Node, FdtPlatformReset) == 1);
+    CHECK(__Disable(&g_jobController, DEVICE_CONTROLLER_RESET) == OS_EBUSY);
+    g_jobsRun++;
+}
+
+// The controller's device goes away while the device's acquire is out. The
+// record stays for the acquire, which reads it when the answer comes.
+static void
+__JobEndDuringCall(void)
+{
+    struct DmController* record = g_jobController.Controller;
+
+    __EndController(&g_jobController);
+    CHECK(g_jobController.Controller == record && record->State == DmControllerEnded);
+    g_jobsRun++;
+}
+
+static void
+TestOperationLocks(void)
+{
+    struct DmController* record;
+
+    // Case 1: a request to one controller does not hold up a device that
+    // uses only another one.
+    __ResetDriver();
+    __Consumer(&g_jobController, "resets@1000");
+    CHECK(__Enable(&g_jobController, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    __Consumer(&g_jobOtherController, "domains@a000");
+    CHECK(__Enable(&g_jobOtherController, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
+    g_jobDevicePlan[0] = __Dependency(FdtPlatformReset, g_jobController.Node, 3);
+    __JobPlan(&g_jobDevice, "device@7000", g_jobDevicePlan, 1);
+    g_jobSiblingPlan[0] = __Dependency(FdtPlatformPower, g_jobOtherController.Node, 1);
+    __JobPlan(&g_jobSibling, "sibling@8000", g_jobSiblingPlan, 1);
+    g_jobsRun = 0;
+    g_duringDriverCall = __JobOtherControllerDevice;
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(g_jobsRun == 1 && g_duringDriverCall == NULL);
+    __Expect("P1 O1 D3");
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    __Expect("A3");
+    printf("a request to one controller holds up no device of another: passed\n");
+
+    // Case 2: a failed acquire takes its reservation back, on the entry that
+    // failed and on the entries after it. The owner can go afterwards.
+    g_jobDevicePlan[1] = __Dependency(FdtPlatformPower, g_jobOtherController.Node, 2);
+    __JobPlan(&g_jobDevice, "device@7000", g_jobDevicePlan, 2);
+    g_driver.ResetAnswer = FakeAnswerFails;
+    g_driver.ResetStatus = OS_EDEVFAULT;
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EDEVFAULT);
+    CHECK(g_jobDevice.Preparation == NULL);
+    CHECK(DmDependencyUsers(g_jobController.Node, FdtPlatformReset) == 0);
+    CHECK(DmDependencyUsers(g_jobOtherController.Node, FdtPlatformPower) == 0);
+    __Expect("");
+    // A device reset whose acquire fails takes its reservation back too.
+    __JobPlan(&g_jobDevice, "device@7000", g_jobDevicePlan, 1);
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    __Expect("D3");
+    g_driver.DeassertFails = 1;
+    g_driver.ResetStatus = OS_EDEVFAULT;
+    CHECK(DmConsumerReset(&g_jobDevice, CONSUMER_PRINCIPAL) == OS_EDEVFAULT);
+    __Expect("A3");
+    CHECK(DmDependencyUsers(g_jobController.Node, FdtPlatformReset) == 0);
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    __Expect("");
+    printf("a failed acquire takes its reservation back: passed\n");
+
+    // Case 3: an acquire that is out holds a reservation. The owner cannot
+    // be unregistered meanwhile, and can be once the device has stopped.
+    g_jobsRun = 0;
+    g_duringDriverCall = __JobDisableReserved;
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(g_jobsRun == 1);
+    __Expect("D3");
+    CHECK(DmDependencyUsers(g_jobController.Node, FdtPlatformReset) == 1);
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    __Expect("A3");
+    CHECK(__Disable(&g_jobController, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    CHECK(__Enable(&g_jobController, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    printf("an acquire that is out keeps its owner: passed\n");
+
+    // Case 4: the controller ends while the acquire is out. The acquire
+    // finishes with the answer it got, the record is kept for it and for
+    // the token, and the release later completes without a request. The
+    // record goes after that.
+    g_jobsRun = 0;
+    g_duringDriverCall = __JobEndDuringCall;
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(g_jobsRun == 1);
+    __Expect("D3");
+    record = g_jobController.Controller;
+    CHECK(record != NULL && record->State == DmControllerEnded && record->CallsInFlight == 0);
+    CHECK(DmDependencyUsers(g_jobController.Node, FdtPlatformReset) == 1);
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    __Expect("");
+    __StopController(&g_jobController);
+    printf("a controller that ends while an acquire is out: passed\n");
+
+    // Case 5: two devices acquire the same clock at the same time. The clock
+    // is read once and started once. The second device gets its token after
+    // the first device's request has returned.
+    __ResetDriver();
+    __Consumer(&g_jobController, "dvp@2000");
+    CHECK(__Enable(&g_jobController, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    g_jobDevicePlan[0] = __Dependency(FdtPlatformClock, g_jobController.Node, 7);
+    __JobPlan(&g_jobDevice, "device@7000", g_jobDevicePlan, 1);
+    g_jobSiblingPlan[0] = __Dependency(FdtPlatformClock, g_jobController.Node, 7);
+    __JobPlan(&g_jobSibling, "sibling@8000", g_jobSiblingPlan, 1);
+    g_jobsRun = 0;
+    g_duringDriverCall = __JobSameClockStart;
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(g_jobsRun == 1 && g_waitingJob == NULL);
+    __Expect("C7");
+    CHECK(DmDependencyUsers(g_jobController.Node, FdtPlatformClock) == 2);
+    CHECK(DmConsumerSetStage(&g_jobSibling, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    __Expect("");
+    CHECK(DmConsumerSetStage(&g_jobDevice, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    __Expect("S7");
+    CHECK(__Disable(&g_jobController, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    __StopController(&g_jobController);
+
+    // The power domain controller of case 1 goes last.
+    CHECK(__Disable(&g_jobOtherController, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
+    __StopController(&g_jobOtherController);
+    printf("two devices that acquire one clock at once: passed\n");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1124,6 +1479,7 @@ main(int argc, char** argv)
     CHECK(argc == 2);
     g_tree = __LoadTree(argv[1], &blob);
     DmDependencyInitialize();
+    g_dependencyLockAddress = &g_dependencyLock;
     TestLookup();
     TestEnable();
     TestUseCounts();
@@ -1133,6 +1489,7 @@ main(int argc, char** argv)
     TestEndedAndLimits();
     TestPowerDomains();
     TestDeviceReset();
+    TestOperationLocks();
     CHECK(g_owners == NULL && g_controllers == NULL);
     FdtTreeRelease(g_tree);
     free(blob);

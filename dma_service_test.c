@@ -19,10 +19,41 @@
  */
 
 // Use the real kernel manager, grants, grouping and binding implementation.
-// Only scheduler, hardware and the syscall transport are replaced here.
+// Only scheduler, hardware and the syscall transport are replaced here. The
+// SHM contexts are the small fakes below, so a binding can have a DMA context
+// open (__BindWithContext).
+#define DMA_BOUND_REAL_SHM
 #include "dma_attachment_support.inc"
 #include <stdarg.h>
 #include <stdio.h>
+
+// The SHM device contexts of the recovery group cases. A context is one byte
+// of g_testContexts, and has no mappings. The kernel takes a reference on it
+// for a cancel pass and for the stop cleanup, revokes it when its recovery
+// group is blocked and cleans it when the stop completes. The counts tell the
+// cases which of those happened.
+static char         g_testContexts[16];
+static unsigned int g_contextReferences;
+static unsigned int g_contextRevokes;
+static unsigned int g_contextStops;
+
+static void __CheckTestContext(SHMDeviceContext_t* context)
+{
+    assert((char*)context >= g_testContexts && (char*)context < g_testContexts + sizeof(g_testContexts));
+}
+oserr_t SHMDeviceContextAcquire(SHMDeviceContext_t* context)
+{ __CheckTestContext(context); g_contextReferences++; return OS_EOK; }
+void SHMDeviceContextRelease(SHMDeviceContext_t** context)
+{
+    __CheckTestContext(*context);
+    assert(g_contextReferences != 0);
+    g_contextReferences--;
+    *context = NULL;
+}
+oserr_t SHMDeviceContextRevoke(SHMDeviceContext_t* context)
+{ __CheckTestContext(context); g_contextRevokes++; return OS_EOK; }
+oserr_t SHMDeviceContextCompleteStop(SHMDeviceContext_t* context)
+{ __CheckTestContext(context); g_contextStops++; return OS_EOK; }
 
 oserr_t CapabilityVerify(Capabilities_t capability)
 { (void)capability; return OS_EOK; }
@@ -128,8 +159,12 @@ static int __ReplyBinding(struct gracht_message* message, oserr_t result, uuid_t
 
 // requests.c holds the table of the driver events, so its handler is linked.
 // No driver event reaches this test.
-void DmHandleRegisterProtocol(uuid_t deviceID, const char* protocolName, uint8_t protocolID)
+void DmHandleRegisterProtocol(uuid_t deviceID, const char* protocolName, uint16_t protocolID)
 { (void)deviceID; (void)protocolName; (void)protocolID; abort(); }
+// requests.c also holds the table of the processd events. No driver exit
+// reaches this test. Its tests are in testing/firmware/deviced_shutdown_test.c.
+void DmHandleDriverExit(uuid_t process, uint64_t principal, int exitCode, bool crashed)
+{ (void)process; (void)principal; (void)exitCode; (void)crashed; abort(); }
 static bool g_failBindingReply;
 static oserr_t g_bindingReplyStatus;
 static OSDmaBindingResult_t g_bindingReply;
@@ -169,8 +204,17 @@ void TestDmaError(const char* format, ...)
 }
 
 // Device 1 is the host root. Devices 2 and 3 have direct routes, and devices
-// 4 and 5 have translated routes.
-#define TEST_DEVICE_COUNT 6
+// 4 and 5 have translated routes. Devices 6 to 10 are the PCI functions of
+// the recovery group cases (__TestFunctionGroups and __TestRp1Group): two
+// functions that are each their own DMA host, the RP1 function, and two RP1
+// children whose DMA host is the RP1 function.
+#define TEST_TRANSLATED_END   6
+#define TEST_FIRST_FUNCTION   6
+#define TEST_SECOND_FUNCTION  7
+#define TEST_RP1_FUNCTION     8
+#define TEST_RP1_FIRST_CHILD  9
+#define TEST_RP1_SECOND_CHILD 10
+#define TEST_DEVICE_COUNT     11
 struct usched_mtx g_dmDevicesLock;
 static DmDevice_t g_testDevices[TEST_DEVICE_COUNT];
 static Device_t g_testDescriptions[TEST_DEVICE_COUNT];
@@ -270,6 +314,24 @@ oserr_t DmDeviceRequestAcquire(uuid_t id, DmDevice_t** output)
 }
 void DmDeviceRequestRelease(DmDevice_t* device)
 { assert(device->ActiveRequests != 0); device->ActiveRequests--; }
+// The registry check of devices.c, whose own tests are the device provider
+// tests of testing/firmware/platform-test.sh. Compares the full principal.
+oserr_t DmDeviceCheckDriver(uuid_t id, uint64_t principal)
+{
+    DmDevice_t* device;
+    oserr_t status = OS_EOK;
+    usched_mtx_lock(&g_dmDevicesLock);
+    device = DmDeviceFindLocked(id);
+    if (device == NULL) {
+        status = OS_ENOENT;
+    } else if (device->State == DmDeviceRemoving) {
+        status = OS_EBUSY;
+    } else if (principal == 0 || device->DriverId == UUID_INVALID || device->DriverPrincipal != principal) {
+        status = OS_EPERMISSIONS;
+    }
+    usched_mtx_unlock(&g_dmDevicesLock);
+    return status;
+}
 
 static oserr_t __Describe(void* context, DmDmaDescription_t* description)
 {
@@ -448,7 +510,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     assert(DmDmaBind(principal, 2, UINT64_MAX, &result, &flags) == OS_EOVERFLOW);
     assert(DmDmaBind(principal + (1ULL << 32), 2, 1, &result, &flags) == OS_EPERMISSIONS);
     usched_mtx_lock(&g_dmDmaLock);
-    assert(DmDmaCheckControlLocked(2, principal + (1ULL << 32), false) == OS_EPERMISSIONS);
+    assert(DmDmaCheckControlLocked(2, principal + (1ULL << 32)) == OS_EPERMISSIONS);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(g_prepares == prepares && entry->Binding.RequestId == 0);
     // An assigned full-width identity must fail the narrow bus boundary, never
@@ -464,7 +526,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     assert(entry->Binding.Lease == NULL && entry->Binding.RequestId == 0);
     assert(g_prepares == prepares + 1 && g_releases == releases + 1);
     usched_mtx_lock(&g_dmDmaLock);
-    assert(DmDmaCheckControlLocked(2, principal, true) == OS_ECANCELLED);
+    assert(DmDmaCheckControlLocked(2, principal) == OS_ECANCELLED);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(DmDmaBeginHostStart(1) == OS_EOK && g_dmDmaLock.references == 1);
     DmDmaEndHostStart();
@@ -492,7 +554,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     assert(DmDmaBind(principal, 2, 2, &result, &flags) == OS_EBUSY);
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaCheckAssignmentLocked(2, principal + 1) == OS_EPERMISSIONS);
-    assert(DmDmaCheckControlLocked(2, principal, true) == OS_EOK);
+    assert(DmDmaCheckControlLocked(2, principal) == OS_EOK);
     usched_mtx_unlock(&g_dmDmaLock);
 
     // Close in the driver security group. The next bind must drain idle itself,
@@ -502,7 +564,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     g_current = service;
     __Drain();
     usched_mtx_lock(&g_dmDmaLock);
-    assert(DmDmaCheckControlLocked(2, principal, true) != OS_EOK);
+    assert(DmDmaCheckControlLocked(2, principal) != OS_EOK);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(DmDmaBind(principal, 2, 1, &result, &flags) == OS_ECANCELLED);
     assert(entry->Binding.Lease == NULL && entry->Binding.RequestId == 1);
@@ -514,7 +576,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     g_current = service;
     __Drain();
     usched_mtx_lock(&g_dmDmaLock);
-    assert(DmDmaCheckControlLocked(2, principal, true) != OS_EOK);
+    assert(DmDmaCheckControlLocked(2, principal) != OS_EOK);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(DmDmaBind(principal, 2, 1, &result, &flags) == OS_ECANCELLED);
     g_testRoutes[2].AddressLimit++;
@@ -528,13 +590,170 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     g_testDevices[1].State = DmDeviceRemoving;
 }
 
+// The DMA step of the cleanup after a driver's process has ended
+// (DmDmaForgetDriver, called by DmDeviceDriverLost). While the binding handle
+// is open the lease is held, and the saved binding stays. Once the kernel's
+// idle event is read, the lease is released through the bus's ReleaseDma, and
+// the saved principal, request ID and result are cleared. The next driver of
+// the device may then bind it, even with the same request ID.
+static void __TestForgetDriver(MSContextSecurity_t* service, MSContextSecurity_t* driver,
+                               MSContextSecurity_t* next)
+{
+    OSDmaBindingResult_t result = { 0 };
+    uint32_t flags = 0;
+    DmDmaAttachment_t* entry;
+    uint64_t principal = driver->GlobalHandleID;
+    uint64_t nextPrincipal = next->GlobalHandleID;
+    unsigned int releases;
+
+    g_testDevices[1].State = DmDeviceNoDriver;
+    g_testDevices[2].State = DmDeviceNoDriver;
+    g_testDevices[2].DriverId = 99;
+    g_testDevices[2].DriverPrincipal = principal;
+    assert(DmDmaRegisterDevice(2) == OS_EOK);
+    entry = __FindDmaDevice(2);
+    assert(DmDmaBind(principal, 2, 5, &result, &flags) == OS_EOK && entry->Binding.Lease != NULL);
+    releases = g_releases;
+
+    // The driver has ended, and its device turns new requests away. The
+    // binding handle is not closed yet.
+    g_testDevices[2].State = DmDeviceDriverEnded;
+    assert(DmDmaForgetDriver(2, principal) == OS_EBUSY);
+    assert(entry->Binding.Lease != NULL && entry->Binding.Principal == principal);
+    assert(entry->Binding.RequestId == 5 && entry->Binding.Result.Generation == result.Generation);
+    assert(g_releases == releases && g_testDevices[2].DmaLeases == 1);
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EPERMISSIONS);
+    usched_mtx_unlock(&g_dmDmaLock);
+
+    // A host that cannot stop its hardware keeps its bus guards, the lease
+    // included, so the answer says that waiting cannot help.
+    entry->Host->State = DmDmaHostStopUnsupported;
+    assert(DmDmaForgetDriver(2, principal) == OS_ENOTSUPPORTED);
+    assert(entry->Binding.Lease != NULL && entry->Binding.Principal == principal && g_releases == releases);
+    entry->Host->State = DmDmaHostReady;
+
+    // The kernel closes the handles of the dead process, which queues the
+    // idle event of the binding.
+    g_current = driver;
+    assert(DestroyHandle(result.Handle) == OS_EOK);
+    g_current = service;
+    __Drain();
+    assert(DmDmaForgetDriver(2, principal) == OS_EOK);
+    assert(entry->Binding.Lease == NULL && g_releases == releases + 1 && g_testDevices[2].DmaLeases == 0);
+    assert(entry->Binding.Principal == 0 && entry->Binding.RequestId == 0);
+    assert(entry->Binding.Result.Handle == UUID_INVALID && entry->Binding.Result.Generation == 0);
+    assert(!entry->Binding.Idle);
+    // A second look finds nothing left to do.
+    assert(DmDmaForgetDriver(2, principal) == OS_EOK && g_releases == releases + 1);
+
+    // The device gets the next driver.
+    g_testDevices[2].State = DmDeviceNoDriver;
+    g_testDevices[2].DriverId = 100;
+    g_testDevices[2].DriverPrincipal = nextPrincipal;
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EOK);
+    usched_mtx_unlock(&g_dmDmaLock);
+    flags = UINT32_MAX;
+    assert(DmDmaBind(nextPrincipal, 2, 5, &result, &flags) == OS_EOK && flags == 0);
+    assert(entry->Binding.Principal == nextPrincipal && entry->Binding.Lease != NULL);
+
+    // A binding saved for another principal is left as it is.
+    assert(DmDmaForgetDriver(2, principal) == OS_EBUSY);
+    g_current = next;
+    assert(DestroyHandle(result.Handle) == OS_EOK);
+    g_current = service;
+    __Drain();
+    assert(DmDmaForgetDriver(2, principal) == OS_EOK);
+    assert(entry->Binding.Lease == NULL && entry->Binding.Principal == nextPrincipal);
+    assert(entry->Binding.RequestId == 5);
+
+    g_testDevices[2].State = DmDeviceRemoving;
+    assert(DmDmaRemoveDevice(2) == OS_EOK);
+    g_testDevices[2].DriverId = 99;
+    g_testDevices[2].DriverPrincipal = principal;
+    g_testDevices[1].State = DmDeviceRemoving;
+}
+
+// A lease that the cleanup after a driver's exit could not release, because
+// the host could not stop its hardware, is released later by DMA recovery.
+// The device was unbound since, so the saved binding of the ended driver is
+// cleared with it and the next driver passes the assignment check. The idle
+// lease of a driver that is still bound keeps its saved binding.
+static void __TestLateLeaseRelease(MSContextSecurity_t* service, MSContextSecurity_t* driver,
+                                   MSContextSecurity_t* next)
+{
+    OSDmaBindingResult_t result = { 0 };
+    uint32_t flags = 0;
+    DmDmaAttachment_t* entry;
+    uint64_t principal = driver->GlobalHandleID;
+    uint64_t nextPrincipal = next->GlobalHandleID;
+    unsigned int releases;
+
+    g_testDevices[1].State = DmDeviceNoDriver;
+    g_testDevices[2].State = DmDeviceNoDriver;
+    g_testDevices[2].DriverId = 99;
+    g_testDevices[2].DriverPrincipal = principal;
+    assert(DmDmaRegisterDevice(2) == OS_EOK);
+    entry = __FindDmaDevice(2);
+    assert(DmDmaBind(principal, 2, 7, &result, &flags) == OS_EOK && entry->Binding.Lease != NULL);
+    releases = g_releases;
+
+    // The driver is still bound when its binding goes idle. The lease goes,
+    // and the saved binding stays, so no other driver can bind meanwhile.
+    g_current = driver;
+    assert(DestroyHandle(result.Handle) == OS_EOK);
+    g_current = service;
+    __Drain();
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaDrainEventsLocked() == OS_EOK);
+    assert(entry->Binding.Lease == NULL && g_releases == releases + 1);
+    assert(entry->Binding.Principal == principal && entry->Binding.RequestId == 7);
+    assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EPERMISSIONS);
+    usched_mtx_unlock(&g_dmDmaLock);
+
+    // The driver binds again, ends, and its host cannot stop its hardware,
+    // so the cleanup is told the lease is kept and unbinds the device anyway.
+    assert(DmDmaBind(principal, 2, 8, &result, &flags) == OS_EOK && entry->Binding.Lease != NULL);
+    g_testDevices[2].State = DmDeviceDriverEnded;
+    entry->Host->State = DmDmaHostStopUnsupported;
+    assert(DmDmaForgetDriver(2, principal) == OS_ENOTSUPPORTED);
+    g_testDevices[2].DriverId = UUID_INVALID;
+    g_testDevices[2].DriverPrincipal = 0;
+    g_testDevices[2].State = DmDeviceNoDriver;
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EPERMISSIONS);
+    usched_mtx_unlock(&g_dmDmaLock);
+
+    // Later the lease is released after all. The saved binding of the ended
+    // driver goes with it, and the next driver is accepted.
+    entry->Host->State = DmDmaHostReady;
+    g_current = driver;
+    assert(DestroyHandle(result.Handle) == OS_EOK);
+    g_current = service;
+    __Drain();
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaDrainEventsLocked() == OS_EOK);
+    assert(entry->Binding.Lease == NULL && g_releases == releases + 2);
+    assert(entry->Binding.Principal == 0 && entry->Binding.RequestId == 0);
+    assert(entry->Binding.Result.Generation == 0);
+    assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EOK);
+    usched_mtx_unlock(&g_dmDmaLock);
+
+    g_testDevices[2].State = DmDeviceRemoving;
+    assert(DmDmaRemoveDevice(2) == OS_EOK);
+    g_testDevices[2].DriverId = 99;
+    g_testDevices[2].DriverPrincipal = principal;
+    g_testDevices[1].State = DmDeviceRemoving;
+}
+
 // Gives devices 4 and 5 the translated routes a PCI function on segment 2
 // would get. Their requester IDs are 03:02.0 and 03:03.0.
 static void __SetTranslatedRoutes(void)
 {
     unsigned int i;
 
-    for (i = 4; i < TEST_DEVICE_COUNT; i++) {
+    for (i = 4; i < TEST_TRANSLATED_END; i++) {
         g_testDescriptions[i].Id = i;
         g_testDevices[i].Device = &g_testDescriptions[i];
         g_testDevices[i].Bus.Operations = &g_testOperations;
@@ -1125,6 +1344,376 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL);
 }
 
+/*
+ * The recovery groups of PCI functions. Each PCI function reports itself as
+ * its DMA host (__PciDescribeDma in bus/pci/device.c), so it is a kernel
+ * recovery group of its own, and its bus stops it by turning its bus
+ * mastering off (__PciStopDma). The children of the RP1 report the RP1
+ * function as their host (__Rp1BusDescribeDma in bus/rp1/child.c), and that
+ * function cannot be stopped. The functions here are modelled with test bus
+ * operations. The real PCI code is tested in
+ * testing/firmware/device_provider_test.c and the real RP1 host in
+ * testing/firmware/rp1_serial_test.c.
+ */
+
+// Bus master enable and memory decoding in the PCI command register.
+#define TEST_COMMAND_BUSMASTER 0x4
+#define TEST_COMMAND_MEMORY    0x2
+
+// The command register of each modelled function. A stuck register keeps its
+// bus master bit when it is written. A function with a handler is served by
+// deviced itself, as the RP1 function is, and refuses the stop.
+static uint16_t     g_commandRegisters[TEST_DEVICE_COUNT];
+static bool         g_commandStuck[TEST_DEVICE_COUNT];
+static bool         g_functionHandler[TEST_DEVICE_COUNT];
+static unsigned int g_functionStops[TEST_DEVICE_COUNT];
+
+// The binding and the address space of the DMA context that a driver opened
+// on its binding (__BindWithContext).
+static DMABinding_t*             g_contextBindings[TEST_DEVICE_COUNT];
+static DMABindingContextConfig_t g_contextConfigs[TEST_DEVICE_COUNT];
+
+// StopDma of a modelled function, as __PciStopDma does it: refuse a function
+// with a handler, clear the bus master bit, read it back, and answer OS_EOK
+// only when it reads clear. DMA recovery calls it with the DMA lock held.
+static oserr_t __StopFunction(void* context)
+{
+    unsigned int index = (unsigned int)(uintptr_t)context;
+
+    assert(g_dmDmaLock.references == 1 && g_dmDevicesLock.references == 0);
+    assert(index < TEST_DEVICE_COUNT && g_testDevices[index].ActiveRequests != 0);
+    g_stopCalls++;
+    g_functionStops[index]++;
+    if (g_functionHandler[index]) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (!g_commandStuck[index]) {
+        g_commandRegisters[index] &= (uint16_t)~TEST_COMMAND_BUSMASTER;
+    }
+    return (g_commandRegisters[index] & TEST_COMMAND_BUSMASTER) ? OS_EDEVFAULT : OS_EOK;
+}
+static const DmDeviceBusOperations_t g_functionOperations = {
+    .DescribeDma = __Describe, .PrepareDma = __Prepare, .ReleaseDma = __Release, .StopDma = __StopFunction
+};
+
+// Registers device as a modelled PCI function whose DMA host is host, with
+// bus mastering and memory decoding on, bound to the driver with principal.
+static void __SetFunction(uuid_t device, uuid_t host, uint64_t principal)
+{
+    g_testDescriptions[device].Id = device;
+    g_testDevices[device].Device = &g_testDescriptions[device];
+    g_testDevices[device].Bus.Operations = &g_functionOperations;
+    g_testDevices[device].Bus.Context = (void*)(uintptr_t)device;
+    g_testDevices[device].State = DmDeviceNoDriver;
+    g_testDevices[device].DriverId = 99;
+    g_testDevices[device].DriverPrincipal = principal;
+    g_testRoutes[device] = (DmDmaDescription_t) {
+        .HostId = host, .AddressLimit = 0x2fff, .CachePolicy = DmDmaCacheNonCoherent,
+        .Map = { .Count = 1, .Ranges = {{ .PhysicalBase = 0x1000, .DeviceBase = 0x2000, .Length = 0x1000 }} }
+    };
+    g_commandRegisters[device] = TEST_COMMAND_BUSMASTER | TEST_COMMAND_MEMORY;
+    g_commandStuck[device] = false;
+    g_functionHandler[device] = false;
+    g_functionStops[device] = 0;
+}
+
+// Binds device for its driver and opens a DMA context on the binding, as the
+// driver does before it starts DMA. With a context open, the close of the
+// binding handle makes the kernel block the recovery group of the device and
+// ask deviced to stop it.
+static OSDmaBindingResult_t __BindWithContext(MSContextSecurity_t* service, MSContextSecurity_t* owner,
+                                              uuid_t device, uint64_t requestId)
+{
+    OSDmaBoundOpenParameters_t open;
+    OSDmaBindingResult_t       result = { 0 };
+    uint32_t                   flags = UINT32_MAX;
+
+    assert(DmDmaBind(owner->GlobalHandleID, device, requestId, &result, &flags) == OS_EOK && flags == 0);
+    open = (OSDmaBoundOpenParameters_t) { .Generation = result.Generation, .AddressLimit = UINT64_MAX };
+    g_current = owner;
+    assert(DMABindingAttachContext(result.Handle, &open, (SHMDeviceContext_t*)&g_testContexts[device],
+                                   &g_contextBindings[device], &g_contextConfigs[device]) == OS_EOK);
+    assert(DMABindingPublishContext(g_contextBindings[device]) == OS_EOK);
+    g_current = service;
+    return result;
+}
+
+// The process of the driver releases its SHM context, as it does when it
+// ends: the context gives up its address space and leaves the binding.
+static void __CloseContext(uuid_t device)
+{
+    DMAAddressSpaceRelease(&g_contextConfigs[device].AddressSpace);
+    DMABindingDetachContext(&g_contextBindings[device], (SHMDeviceContext_t*)&g_testContexts[device]);
+    assert(g_contextBindings[device] == NULL);
+}
+
+// The process of the driver ends with DMA open: the kernel closes its binding
+// handle while the context is still open, which blocks the recovery group,
+// and then the context goes.
+static void __EndDriver(MSContextSecurity_t* service, MSContextSecurity_t* owner, uuid_t device,
+                        const OSDmaBindingResult_t* binding)
+{
+    g_current = owner;
+    assert(DestroyHandle(binding->Handle) == OS_EOK);
+    g_current = service;
+    __CloseContext(device);
+    __Drain();
+}
+
+// The driver stops its DMA in order: it closes its context first and its
+// binding handle after that, so its recovery group stays live.
+static void __CloseDriver(MSContextSecurity_t* service, MSContextSecurity_t* owner, uuid_t device,
+                          const OSDmaBindingResult_t* binding)
+{
+    __CloseContext(device);
+    g_current = owner;
+    assert(DestroyHandle(binding->Handle) == OS_EOK);
+    g_current = service;
+    __Drain();
+}
+
+// Whether the driver of device may still do DMA: deviced's binding check
+// passes and the kernel lets the binding start a DMA operation.
+static oserr_t __DmaOperation(uuid_t device, uint64_t principal)
+{
+    oserr_t status;
+    bool    stopped = true;
+
+    usched_mtx_lock(&g_dmDmaLock);
+    status = DmDmaCheckControlLocked(device, principal);
+    usched_mtx_unlock(&g_dmDmaLock);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = DMABindingBeginOperation(g_contextBindings[device], false, &stopped);
+    if (status == OS_EOK) {
+        assert(!stopped);
+        DMABindingEndOperation(g_contextBindings[device]);
+    }
+    return status;
+}
+
+static DMARecoveryGroup_t* __KernelGroup(uuid_t device)
+{
+    return __FindTestAttachment(g_manager, __FindDmaDevice(device)->Id.Value)->RecoveryGroup;
+}
+
+// (a) Two functions of one PCI host, each its own recovery group, both bound
+// with a DMA context open. The driver of the first ends. Only its group is
+// blocked and stopped: the bus mastering of the first function goes off, the
+// kernel cleans the group, and the lease of the ended driver is released only
+// after that. The second function keeps its binding and its DMA all along.
+// The stopped function refuses every later bind.
+static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity_t* driver,
+                                 MSContextSecurity_t* next, MSContextSecurity_t* other)
+{
+    OSDmaBindingResult_t firstBinding;
+    OSDmaBindingResult_t secondBinding;
+    OSDmaBindingResult_t result = { 0 };
+    DmDmaAttachment_t*   first;
+    DmDmaAttachment_t*   second;
+    uint64_t             principal = driver->GlobalHandleID;
+    uint64_t             otherPrincipal = other->GlobalHandleID;
+    uint32_t             flags = 0;
+    unsigned int         releases;
+    unsigned int         revokes;
+
+    __SetFunction(TEST_FIRST_FUNCTION, TEST_FIRST_FUNCTION, principal);
+    __SetFunction(TEST_SECOND_FUNCTION, TEST_SECOND_FUNCTION, otherPrincipal);
+    assert(DmDmaRegisterDevice(TEST_FIRST_FUNCTION) == OS_EOK);
+    assert(DmDmaRegisterDevice(TEST_SECOND_FUNCTION) == OS_EOK);
+    first = __FindDmaDevice(TEST_FIRST_FUNCTION);
+    second = __FindDmaDevice(TEST_SECOND_FUNCTION);
+    assert(first->Host != second->Host);
+    assert(first->Host->Device == TEST_FIRST_FUNCTION && second->Host->Device == TEST_SECOND_FUNCTION);
+    assert(__KernelGroup(TEST_FIRST_FUNCTION) != __KernelGroup(TEST_SECOND_FUNCTION));
+
+    firstBinding = __BindWithContext(service, driver, TEST_FIRST_FUNCTION, 1);
+    secondBinding = __BindWithContext(service, other, TEST_SECOND_FUNCTION, 1);
+    assert(__DmaOperation(TEST_FIRST_FUNCTION, principal) == OS_EOK);
+    assert(__DmaOperation(TEST_SECOND_FUNCTION, otherPrincipal) == OS_EOK);
+    releases = g_releases;
+    revokes = g_contextRevokes;
+
+    // The driver of the first function ends. Its whole process goes at once,
+    // so the idle event of its binding is read together with the stop event.
+    g_testDevices[TEST_FIRST_FUNCTION].State = DmDeviceDriverEnded;
+    __EndDriver(service, driver, TEST_FIRST_FUNCTION, &firstBinding);
+    assert(g_contextRevokes == revokes + 1);
+    assert(__KernelGroup(TEST_FIRST_FUNCTION)->Access.State == DMARecoveryBlocked);
+    assert(__KernelGroup(TEST_SECOND_FUNCTION)->Access.State == DMARecoveryLive);
+
+    // The cleanup waits: the lease stays until the stop has completed.
+    assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EBUSY);
+    assert(first->Host->State == DmDmaHostStopPending && first->Binding.Idle);
+    assert(first->Binding.Lease != NULL && g_releases == releases);
+    assert(second->Host->State == DmDmaHostReady && second->Binding.Lease != NULL);
+    assert(__DmaOperation(TEST_SECOND_FUNCTION, otherPrincipal) == OS_EOK);
+
+    // A bus master bit that stays set is a failed stop. It is tried again
+    // later, and the lease stays meanwhile.
+    g_commandStuck[TEST_FIRST_FUNCTION] = true;
+    usched_mtx_lock(&g_dmDmaLock);
+    __ProcessDmaStops(&g_testTime);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(g_functionStops[TEST_FIRST_FUNCTION] == 1 && first->Host->State == DmDmaHostStopPrepared);
+    assert(first->Host->RetryDelay == 1 && strstr(g_lastWarning, "host 6 physical stop failed") != NULL);
+    assert(first->Binding.Lease != NULL && g_releases == releases);
+    assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EBUSY);
+    assert(__KernelGroup(TEST_FIRST_FUNCTION)->Access.State == DMARecoveryBlocked);
+
+    // The next try turns the bus mastering off. The kernel cleans the group,
+    // and only then is the lease released.
+    g_commandStuck[TEST_FIRST_FUNCTION] = false;
+    g_testTime.Seconds++;
+    usched_mtx_lock(&g_dmDmaLock);
+    __ProcessDmaStops(&g_testTime);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(g_functionStops[TEST_FIRST_FUNCTION] == 2 && first->Host->State == DmDmaHostStopped);
+    assert(g_commandRegisters[TEST_FIRST_FUNCTION] == TEST_COMMAND_MEMORY);
+    assert(__KernelGroup(TEST_FIRST_FUNCTION)->Access.State == DMARecoveryStopCleaned);
+    // The context of the ended driver was gone already, so the kernel had
+    // none left to clean.
+    assert(g_contextStops == 0 && g_contextReferences == 0);
+    assert(first->Binding.Lease == NULL && g_releases == releases + 1);
+    assert(first->Binding.Principal == principal);
+    assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EOK);
+    assert(first->Binding.Principal == 0 && first->Binding.RequestId == 0);
+
+    // The second function was never stopped and keeps its DMA.
+    assert(g_functionStops[TEST_SECOND_FUNCTION] == 0);
+    assert(g_commandRegisters[TEST_SECOND_FUNCTION] & TEST_COMMAND_BUSMASTER);
+    assert(second->Host->State == DmDmaHostReady && second->Binding.Lease != NULL);
+    assert(__KernelGroup(TEST_SECOND_FUNCTION)->Access.State == DMARecoveryLive);
+    assert(__DmaOperation(TEST_SECOND_FUNCTION, otherPrincipal) == OS_EOK);
+
+    // The first function gets the next driver. The function may still hold
+    // the programming of the driver that ended, so it stays stopped.
+    g_testDevices[TEST_FIRST_FUNCTION].State = DmDeviceNoDriver;
+    g_testDevices[TEST_FIRST_FUNCTION].DriverPrincipal = next->GlobalHandleID;
+    assert(DmDmaBind(next->GlobalHandleID, TEST_FIRST_FUNCTION, 1, &result, &flags) == OS_ECANCELLED);
+    assert(DmDmaBeginHostStart(TEST_FIRST_FUNCTION) == OS_ECANCELLED);
+    assert(first->Binding.Lease == NULL && first->Host->State == DmDmaHostStopped);
+    assert(DmDmaBeginHostStart(TEST_SECOND_FUNCTION) == OS_EOK);
+    DmDmaEndHostStart();
+
+    __CloseDriver(service, other, TEST_SECOND_FUNCTION, &secondBinding);
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaDrainEventsLocked() == OS_EOK);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(second->Binding.Lease == NULL && g_releases == releases + 2);
+    __RemoveTestDevice(TEST_FIRST_FUNCTION);
+    __RemoveTestDevice(TEST_SECOND_FUNCTION);
+    assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL && g_contextReferences == 0);
+}
+
+// (c) Two RP1 children name the RP1 function as their DMA host, so they are
+// one recovery group, and a function elsewhere on the same PCI host is a
+// group of its own. The driver of a child ends with DMA open. The RP1
+// function cannot be stopped, so its group keeps the leases and blocks only
+// the RP1 children. The other function keeps its DMA.
+static void __TestRp1Group(MSContextSecurity_t* service, MSContextSecurity_t* driver,
+                           MSContextSecurity_t* next, MSContextSecurity_t* other)
+{
+    OSDmaBindingResult_t childBinding;
+    OSDmaBindingResult_t siblingBinding;
+    OSDmaBindingResult_t functionBinding;
+    OSDmaBindingResult_t result = { 0 };
+    DmDmaAttachment_t*   child;
+    DmDmaAttachment_t*   sibling;
+    DmDmaAttachment_t*   function;
+    DmDmaHost_t*         rp1;
+    uint64_t             principal = driver->GlobalHandleID;
+    uint64_t             nextPrincipal = next->GlobalHandleID;
+    uint64_t             otherPrincipal = other->GlobalHandleID;
+    uint32_t             flags = 0;
+    unsigned int         releases;
+
+    // The RP1 function is a registered device with a handler. It has no DMA
+    // binding of its own here.
+    __SetFunction(TEST_RP1_FUNCTION, TEST_RP1_FUNCTION, 0);
+    g_testDevices[TEST_RP1_FUNCTION].DriverId = UUID_INVALID;
+    g_functionHandler[TEST_RP1_FUNCTION] = true;
+    __SetFunction(TEST_RP1_FIRST_CHILD, TEST_RP1_FUNCTION, principal);
+    __SetFunction(TEST_RP1_SECOND_CHILD, TEST_RP1_FUNCTION, nextPrincipal);
+    __SetFunction(TEST_SECOND_FUNCTION, TEST_SECOND_FUNCTION, otherPrincipal);
+    assert(DmDmaRegisterDevice(TEST_RP1_FIRST_CHILD) == OS_EOK);
+    assert(DmDmaRegisterDevice(TEST_RP1_SECOND_CHILD) == OS_EOK);
+    assert(DmDmaRegisterDevice(TEST_SECOND_FUNCTION) == OS_EOK);
+    child = __FindDmaDevice(TEST_RP1_FIRST_CHILD);
+    sibling = __FindDmaDevice(TEST_RP1_SECOND_CHILD);
+    function = __FindDmaDevice(TEST_SECOND_FUNCTION);
+    rp1 = child->Host;
+    assert(sibling->Host == rp1 && rp1->Device == TEST_RP1_FUNCTION && rp1->Devices == 2);
+    assert(function->Host != rp1);
+    assert(__KernelGroup(TEST_RP1_FIRST_CHILD) == __KernelGroup(TEST_RP1_SECOND_CHILD));
+    assert(__KernelGroup(TEST_RP1_FIRST_CHILD) != __KernelGroup(TEST_SECOND_FUNCTION));
+
+    childBinding = __BindWithContext(service, driver, TEST_RP1_FIRST_CHILD, 1);
+    siblingBinding = __BindWithContext(service, next, TEST_RP1_SECOND_CHILD, 1);
+    functionBinding = __BindWithContext(service, other, TEST_SECOND_FUNCTION, 1);
+    releases = g_releases;
+
+    // The driver of the first child ends with DMA open. The kernel closes the
+    // bindings of both children.
+    g_testDevices[TEST_RP1_FIRST_CHILD].State = DmDeviceDriverEnded;
+    __EndDriver(service, driver, TEST_RP1_FIRST_CHILD, &childBinding);
+    assert(__KernelGroup(TEST_RP1_FIRST_CHILD)->Access.State == DMARecoveryBlocked);
+    assert(DmDmaForgetDriver(TEST_RP1_FIRST_CHILD, principal) == OS_EBUSY);
+    assert(rp1->State == DmDmaHostStopPending);
+
+    // The stop of the RP1 function is refused. The group keeps its leases,
+    // which DMA recovery logs once, and the cleanup is told that waiting
+    // cannot help.
+    usched_mtx_lock(&g_dmDmaLock);
+    __ProcessDmaStops(&g_testTime);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(g_functionStops[TEST_RP1_FUNCTION] == 1 && rp1->State == DmDmaHostStopUnsupported);
+    assert(strstr(g_lastWarning, "host 8 cannot stop its hardware; keeping its bus guards") != NULL);
+    assert(g_commandRegisters[TEST_RP1_FUNCTION] & TEST_COMMAND_BUSMASTER);
+    assert(DmDmaForgetDriver(TEST_RP1_FIRST_CHILD, principal) == OS_ENOTSUPPORTED);
+    assert(child->Binding.Lease != NULL && child->Binding.Principal == principal);
+    assert(sibling->Binding.Lease != NULL && g_releases == releases);
+    usched_mtx_lock(&g_dmDmaLock);
+    __ProcessDmaStops(&g_testTime);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(g_functionStops[TEST_RP1_FUNCTION] == 1);
+
+    // The other child lost its DMA with the group, and cannot bind again.
+    assert(__DmaOperation(TEST_RP1_SECOND_CHILD, nextPrincipal) == OS_ECANCELLED);
+    assert(DmDmaBind(nextPrincipal, TEST_RP1_SECOND_CHILD, 2, &result, &flags) == OS_ECANCELLED);
+    assert(DmDmaBeginHostStart(TEST_RP1_FUNCTION) == OS_ECANCELLED);
+
+    // The function elsewhere on the PCI host is not touched.
+    assert(g_functionStops[TEST_SECOND_FUNCTION] == 0 && function->Host->State == DmDmaHostReady);
+    assert(__KernelGroup(TEST_SECOND_FUNCTION)->Access.State == DMARecoveryLive);
+    assert(__DmaOperation(TEST_SECOND_FUNCTION, otherPrincipal) == OS_EOK);
+
+    __EndDriver(service, next, TEST_RP1_SECOND_CHILD, &siblingBinding);
+    __CloseDriver(service, other, TEST_SECOND_FUNCTION, &functionBinding);
+    usched_mtx_lock(&g_dmDmaLock);
+    assert(DmDmaDrainEventsLocked() == OS_EOK);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(function->Binding.Lease == NULL && g_releases == releases + 1);
+    assert(child->Binding.Lease != NULL && sibling->Binding.Lease != NULL);
+
+    // Permit the fake stop for the fixture teardown. Production never leaves
+    // StopUnsupported, and keeps the leases until the devices are removed.
+    g_functionHandler[TEST_RP1_FUNCTION] = false;
+    rp1->State = DmDmaHostStopPrepared;
+    usched_mtx_lock(&g_dmDmaLock);
+    __ProcessDmaStops(&g_testTime);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(rp1->State == DmDmaHostStopped && child->Binding.Lease == NULL && sibling->Binding.Lease == NULL);
+    assert(g_releases == releases + 3);
+    __RemoveTestDevice(TEST_RP1_FIRST_CHILD);
+    __RemoveTestDevice(TEST_RP1_SECOND_CHILD);
+    __RemoveTestDevice(TEST_SECOND_FUNCTION);
+    assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL && g_contextReferences == 0);
+}
+
 static void __TestRepeatedEvent(void)
 {
     DMAAttachment_t* native;
@@ -1173,10 +1762,14 @@ int main(void)
 {
     MSContextSecurity_t service;
     MSContextSecurity_t driver;
+    MSContextSecurity_t nextDriver;
+    MSContextSecurity_t otherDriver;
     assert(InitializeHandles() == OS_EOK);
     assert(HandleSetsInitialize() == OS_EOK);
     __NewGroup(&service);
     __NewGroup(&driver);
+    __NewGroup(&nextDriver);
+    __NewGroup(&otherDriver);
     g_current = &service;
     usched_mtx_init(&g_dmDmaLock, USCHED_MUTEX_PLAIN);
     usched_mtx_init(&g_dmDevicesLock, USCHED_MUTEX_PLAIN);
@@ -1189,8 +1782,12 @@ int main(void)
     __TestDeviceTreeTranslatedRegistration();
     __TestGatherDomainWindows();
     __TestBinding(&service, &driver);
+    __TestForgetDriver(&service, &driver, &nextDriver);
+    __TestLateLeaseRelease(&service, &driver, &nextDriver);
     __TestTranslatedBinding(&service, &driver);
     __TestRecovery(&service, &driver);
+    __TestFunctionGroups(&service, &driver, &nextDriver, &otherDriver);
+    __TestRp1Group(&service, &driver, &nextDriver, &otherDriver);
     // Repeated readiness must sleep. A sleep failure closes the manager.
     __TestRepeatedEvent();
     assert(g_dmDmaState.ManagerState == DmDmaManagerUnavailable && g_dmDmaState.Manager == UUID_INVALID);
@@ -1198,10 +1795,15 @@ int main(void)
     g_current = NULL;
     DestroyHandleGrantsTable(service.HandleTable);
     DestroyHandleGrantsTable(driver.HandleTable);
+    DestroyHandleGrantsTable(nextDriver.HandleTable);
+    DestroyHandleGrantsTable(otherDriver.HandleTable);
     ReleaseGlobalHandle(service.GlobalHandleID);
     ReleaseGlobalHandle(driver.GlobalHandleID);
+    ReleaseGlobalHandle(nextDriver.GlobalHandleID);
+    ReleaseGlobalHandle(otherDriver.GlobalHandleID);
     __Drain();
     assert(g_handles.element_count == 0 && g_allocations == 0);
-    puts("DMA service: registration, translated domains, root windows, grouping, retry history, idle generations and confirmed-stop ordering passed");
+    puts("DMA service: registration, translated domains, root windows, grouping, retry history, idle generations, "
+         "confirmed-stop ordering and one recovery group per PCI function passed");
     return 0;
 }

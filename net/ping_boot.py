@@ -7,7 +7,7 @@ The guest is a normal image. The script first answers the DHCP client of
 netd (dhcp_server.py), which gives the guest 10.0.2.15/24 with the router
 10.0.2.2.
 
-The script checks four things:
+The script checks five things:
   1. The guest answers an ARP request for its address.
   2. The guest answers ICMP echo requests ("ping") of several sizes from a
      host whose link address it learned from that ARP request.
@@ -18,6 +18,14 @@ The script checks four things:
      destination unreachable, code 3 (port unreachable). The answer comes from
      10.0.2.15, has a right checksum and quotes the IPv4 header and the first
      8 bytes of the datagram. A datagram with a wrong checksum gets no answer.
+  5. A TCP segment to a port of the guest that no connection has is answered
+     with a reset (RFC 9293 section 3.10.7.1). A SYN, with and without text,
+     gets <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>, and an ACK or a FIN with
+     ACK gets <SEQ=SEG.ACK><CTL=RST>. The reset comes from 10.0.2.15 with both
+     ports swapped, a right checksum, no options and no text. So does the
+     answer to a SYN for port 68, where the DHCP client has a UDP socket, since
+     TCP and UDP ports are apart. A reset and a SYN with a wrong checksum get
+     no answer.
 """
 import argparse
 import json
@@ -41,6 +49,8 @@ BROADCAST = b"\xff" * 6
 
 ETHERTYPE_ARP = 0x0806
 ETHERTYPE_IPV4 = 0x0800
+IP_PROTOCOL_ICMP = 1
+IP_PROTOCOL_TCP = 6
 IP_PROTOCOL_UDP = 17
 ECHO_SIZES = [0, 1, 56, 600, 1472]
 # The UDP check sends from the known host to a port of the guest that no socket
@@ -49,6 +59,35 @@ ECHO_SIZES = [0, 1, 56, 600, 1472]
 CLOSED_PORT = 9
 UDP_SOURCE_PORT = 40000
 UDP_PAYLOAD = b"vali udp check"
+# The TCP check sends from the known host to the same closed port, each case
+# from its own source port. Port 68 has the UDP socket of the DHCP client of
+# netd for as long as the guest runs.
+TCP_SOURCE_PORT = 41000
+UDP_OPEN_PORT = 68
+TCP_FIN = 0x01
+TCP_SYN = 0x02
+TCP_RST = 0x04
+TCP_ACK = 0x10
+# The window of the segments that the script sends. The guest does not read it
+# for a port without a connection.
+TCP_WINDOW = 8192
+# The cases of the TCP check: a name, the flags, the sequence and
+# acknowledgment numbers, the text, the destination port, the checksum and
+# whether the guest must answer. The second SYN starts 2 below the wrap of the
+# sequence numbers, so the acknowledgment of the reset wraps. netd sends at
+# most 10 resets at once and then 100 per second (RepliesPerSecond and
+# ReplyBurst of TCP in services/netd/runtime/protocols.c). The 5 resets asked
+# for here stay within that burst, so a missing reset is a fault and not the
+# limit.
+TCP_CASES = [
+    ("SYN", TCP_SYN, 0x12345678, 0, b"", CLOSED_PORT, "right", True),
+    ("SYN with text", TCP_SYN, 0xFFFFFFFE, 0, b"vali", CLOSED_PORT, "right", True),
+    ("ACK", TCP_ACK, 0x01020304, 0xA0B0C0D0, b"", CLOSED_PORT, "right", True),
+    ("FIN with ACK", TCP_FIN | TCP_ACK, 0x11223344, 0x55667788, b"", CLOSED_PORT, "right", True),
+    ("RST", TCP_RST, 0x22334455, 0, b"", CLOSED_PORT, "right", False),
+    ("SYN with a wrong checksum", TCP_SYN, 0x33445566, 0, b"", CLOSED_PORT, "wrong", False),
+    ("SYN to the port of a UDP socket", TCP_SYN, 0x44556677, 0, b"", UDP_OPEN_PORT, "right", True),
+]
 # How long the script waits for an answer that must come, and for one that must
 # not come.
 ANSWER_TIMEOUT = 5.0
@@ -107,6 +146,49 @@ def udp_packet(source_ip, source_port, destination_port, payload, checksum_mode,
     return header + segment
 
 
+def tcp_packet(source_ip, source_port, destination_port, sequence, acknowledgment, flags, text,
+               checksum_mode, identification):
+    """Return the IPv4 packet of a TCP segment to the guest, without options.
+
+    checksum_mode is "right" or "wrong". A wrong checksum differs from the
+    right one in its low byte, so it is never the other form of zero (0 and
+    0xFFFF are the same number in the sum).
+    """
+    segment = struct.pack("!HHIIBBHHH", source_port, destination_port, sequence, acknowledgment,
+                          5 << 4, flags, TCP_WINDOW, 0, 0) + text
+    pseudo_header = source_ip + GUEST_IP + struct.pack("!BBH", 0, IP_PROTOCOL_TCP, len(segment))
+    value = checksum(pseudo_header + segment)
+    if checksum_mode == "wrong":
+        value ^= 0x00FF
+    segment = segment[:16] + struct.pack("!H", value) + segment[18:]
+    header = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(segment), identification, 0, 64, IP_PROTOCOL_TCP, 0)
+    header += source_ip + GUEST_IP
+    header = header[:10] + struct.pack("!H", checksum(header)) + header[12:]
+    return header + segment
+
+
+def parse_tcp(frame, header, total):
+    """Describe the TCP segment of an IPv4 frame from the guest, or return None.
+
+    header is the IPv4 header without options and total its total length. The
+    segment ends where the IPv4 packet ends, so the padding of a short frame is
+    not part of it.
+    """
+    segment = frame[34:14 + total]
+    if len(segment) < 20:
+        return None
+    source_port, destination_port, sequence, acknowledgment = struct.unpack("!HHII", segment[:12])
+    window, value, urgent = struct.unpack("!HHH", segment[14:20])
+    pseudo_header = header[12:16] + header[16:20] + struct.pack("!BBH", 0, IP_PROTOCOL_TCP, len(segment))
+    return {"kind": "tcp", "destination": frame[0:6], "source_ip": header[12:16],
+            "destination_ip": header[16:20], "ttl": header[8], "header_ok": checksum(header) == 0,
+            "source_port": source_port, "destination_port": destination_port,
+            "sequence": sequence, "acknowledgment": acknowledgment,
+            "data_offset": segment[12] >> 4, "reserved": segment[12] & 0x0F, "flags": segment[13],
+            "window": window, "checksum": value, "urgent": urgent,
+            "checksum_ok": checksum(pseudo_header + segment) == 0, "segment": segment}
+
+
 def parse(frame):
     """Describe a frame from the guest as a dictionary, or None if it is unknown."""
     if len(frame) < 14 or frame[6:12] != GUEST_MAC:
@@ -122,7 +204,11 @@ def parse(frame):
     if ethertype == ETHERTYPE_IPV4 and len(frame) >= 34:
         header = frame[14:34]
         total = struct.unpack("!H", header[2:4])[0]
-        if header[0] != 0x45 or header[9] != 1 or 14 + total > len(frame) or total < 28:
+        if header[0] != 0x45 or 14 + total > len(frame):
+            return None
+        if header[9] == IP_PROTOCOL_TCP:
+            return parse_tcp(frame, header, total)
+        if header[9] != IP_PROTOCOL_ICMP or total < 28:
             return None
         message = frame[34:14 + total]
         kind, code, _, identifier, sequence = struct.unpack("!BBHHH", message[:8])
@@ -280,6 +366,91 @@ def send_to_closed_port(link, checksum_mode, index):
     return outcome
 
 
+def expected_reset(flags, sequence, acknowledgment, text_length):
+    """Return the sequence number, acknowledgment number and flags of the reset
+    that answers a segment for no connection (RFC 9293 section 3.10.7.1), or
+    None for a reset, which is never answered.
+
+    A segment with ACK gets <SEQ=SEG.ACK><CTL=RST>. One without gets
+    <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>, where SEG.LEN counts the text
+    and one each for SYN and FIN. netd writes zero into the acknowledgment
+    field of a reset without ACK.
+    """
+    if flags & TCP_RST:
+        return None
+    if flags & TCP_ACK:
+        return acknowledgment, 0, TCP_RST
+    length = text_length + (1 if flags & TCP_SYN else 0) + (1 if flags & TCP_FIN else 0)
+    return 0, (sequence + length) & 0xFFFFFFFF, TCP_RST | TCP_ACK
+
+
+def check_reset(reply, source_port, destination_port, sequence, acknowledgment, flags):
+    """Return the list of things that are wrong with a reset from the guest.
+
+    source_port and destination_port are the ports of the segment the script
+    sent, so the reset must have them the other way round. parse only takes
+    frames whose source link address is the guest's.
+    """
+    wrong = []
+    if reply["destination"] != KNOWN_MAC:
+        wrong.append("sent to the wrong link address")
+    if reply["source_ip"] != GUEST_IP or reply["destination_ip"] != KNOWN_IP:
+        wrong.append("wrong IPv4 addresses")
+    if not reply["header_ok"]:
+        wrong.append("wrong IPv4 header checksum")
+    if reply["ttl"] != 64:
+        wrong.append(f"time to live {reply['ttl']} instead of 64")
+    if not reply["checksum_ok"]:
+        wrong.append("wrong TCP checksum")
+    if reply["source_port"] != destination_port or reply["destination_port"] != source_port:
+        wrong.append(f"ports {reply['source_port']} to {reply['destination_port']} instead of "
+                     f"{destination_port} to {source_port}")
+    if reply["data_offset"] != 5 or reply["reserved"] != 0:
+        wrong.append(f"data offset {reply['data_offset']} or reserved bits {reply['reserved']}, "
+                     "instead of 5 and 0")
+    if len(reply["segment"]) != 20:
+        wrong.append(f"segment of {len(reply['segment'])} bytes instead of a bare header")
+    if reply["sequence"] != sequence:
+        wrong.append(f"sequence number {reply['sequence']:#x} instead of {sequence:#x}")
+    if reply["acknowledgment"] != acknowledgment:
+        wrong.append(f"acknowledgment number {reply['acknowledgment']:#x} instead of {acknowledgment:#x}")
+    if reply["flags"] != flags:
+        wrong.append(f"flags {reply['flags']:#04x} instead of {flags:#04x}")
+    # netd sends a reset with a zero window and no urgent data.
+    if reply["window"] != 0 or reply["urgent"] != 0:
+        wrong.append(f"window {reply['window']} or urgent pointer {reply['urgent']}, instead of 0 and 0")
+    return wrong
+
+
+def send_tcp_segment(link, case, index):
+    """Send the TCP segment of one entry of TCP_CASES and check the answer.
+
+    A case without an answer must get none within SILENCE_TIMEOUT. Return a
+    result dictionary.
+    """
+    name, flags, sequence, acknowledgment, text, port, checksum_mode, expected = case
+    source_port = TCP_SOURCE_PORT + index
+    packet = tcp_packet(KNOWN_IP, source_port, port, sequence, acknowledgment, flags, text,
+                        checksum_mode, 0x5600 + index)
+    link.send(pad(GUEST_MAC + KNOWN_MAC + struct.pack("!H", ETHERTYPE_IPV4) + packet))
+
+    def answers(frame):
+        return frame["kind"] == "tcp" and frame["destination_port"] == source_port
+
+    reply = link.wait_for(answers, ANSWER_TIMEOUT if expected else SILENCE_TIMEOUT)
+    outcome = {"case": name, "port": port, "answered": reply is not None, "wrong": []}
+    if not expected:
+        if reply is not None:
+            outcome["wrong"].append("the segment was answered")
+        return outcome
+    if reply is None:
+        outcome["wrong"].append("no reset")
+        return outcome
+    reset = expected_reset(flags, sequence, acknowledgment, len(text))
+    outcome["wrong"] = check_reset(reply, source_port, port, *reset)
+    return outcome
+
+
 def qemu_command(args, out, link):
     machine = "virt,gic-version=3" if args.arch == "arm64" else "pc"
     command = [str(args.qemu), "-machine", machine, "-accel", "tcg", "-smp", "4", "-m", "4096",
@@ -326,7 +497,8 @@ def main():
     link = dhcp_server.Link()
     command = qemu_command(args, out, link)
     (out / "command.json").write_text(json.dumps(command, indent=2))
-    result = {"arch": args.arch, "configured": False, "arp_reply": False, "pings": [], "udp": [], "failures": []}
+    result = {"arch": args.arch, "configured": False, "arp_reply": False, "pings": [], "udp": [], "tcp": [],
+              "failures": []}
     with (out / "qemu.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=log)
         try:
@@ -370,6 +542,12 @@ def main():
                 for outcome in result["udp"]:
                     for wrong in outcome["wrong"]:
                         result["failures"].append(f"UDP datagram with a {outcome['checksum']} checksum: {wrong}")
+
+                for index, case in enumerate(TCP_CASES):
+                    result["tcp"].append(send_tcp_segment(link, case, index))
+                for outcome in result["tcp"]:
+                    for wrong in outcome["wrong"]:
+                        result["failures"].append(f"TCP {outcome['case']}: {wrong}")
         finally:
             if process.poll() is None:
                 process.terminate()

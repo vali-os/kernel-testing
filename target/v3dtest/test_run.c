@@ -433,6 +433,33 @@ V3dTestCreateBuffer(
 }
 
 oserr_t
+V3dTestImportBuffer(
+    _InOut_ struct V3dTestRun*            run,
+    _In_    const struct sys_grant_token* token,
+    _In_    const char*                   name,
+    _Out_   struct ctt_graphicsobjectref* bufferOut,
+    _Out_   uint64_t*                     sizeOut)
+{
+    char    heldName[V3D_TEST_NAME_BYTES];
+    oserr_t status;
+
+    // An import takes its creation ID from the sequence of create_buffer.
+    status = V3dCallImportBuffer(run, run->NextBufferId, token, bufferOut, sizeOut);
+    if (status != OS_EOK) {
+        V3dTestFail(&run->Result, V3dTestStepCreateBuffers, status, "import_buffer for the %s answered %u", name,
+                    status);
+        return status;
+    }
+    run->NextBufferId++;
+    snprintf(heldName, sizeof(heldName), "%s buffer", name);
+    status = __Hold(run, V3dTestObjectBuffer, bufferOut, heldName);
+    if (status != OS_EOK) {
+        V3dTestFail(&run->Result, V3dTestStepCreateBuffers, status, "the %s cannot be held", heldName);
+    }
+    return status;
+}
+
+oserr_t
 V3dTestCreateMapping(
     _InOut_ struct V3dTestRun*                  run,
     _In_    const struct ctt_graphicsobjectref* buffer,
@@ -566,6 +593,36 @@ V3dTestWait(
     NOTICE("%s: job: ok", run->Result.Prefix);
     NOTICE("%s: job: it ended %llu us after it was sent", run->Result.Prefix,
            (unsigned long long)(run->JobNs / V3D_TEST_NS_PER_US));
+    return OS_EOK;
+}
+
+oserr_t
+V3dTestWaitJobs(
+    _InOut_ struct V3dTestRun* run)
+{
+    uint64_t newest = run->NextRequestId - 1U;
+    uint64_t deadline;
+    oserr_t  status;
+
+    if (run->Job != V3dTestJobPending || newest == 0) {
+        V3dTestFail(&run->Result, V3dTestStepWait, OS_EINVALPARAMS, "no job was sent to wait for");
+        return OS_EINVALPARAMS;
+    }
+    deadline = run->Transport->Now(run->Transport->Context) + run->WaitNs;
+    status = V3dCallWaitJobs(run, newest, deadline);
+    if (status == OS_ETIMEOUT) {
+        V3dTestFail(&run->Result, V3dTestStepWait, status, "the jobs up to request %llu did not end within %llu ms",
+                    (unsigned long long)newest, (unsigned long long)(run->WaitNs / 1000000U));
+        return status;
+    }
+    if (status != OS_EOK) {
+        V3dTestFail(&run->Result, V3dTestStepWait, status, "wait_jobs answered %u", status);
+        return status;
+    }
+    run->Job = V3dTestJobEnded;
+    run->JobNs = run->Transport->Now(run->Transport->Context) - run->SubmittedAt;
+    NOTICE("%s: wait: ok, every job up to request %llu ended %llu us after the last one was sent",
+           run->Result.Prefix, (unsigned long long)newest, (unsigned long long)(run->JobNs / V3D_TEST_NS_PER_US));
     return OS_EOK;
 }
 

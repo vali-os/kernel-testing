@@ -16,7 +16,7 @@
  *
  * Display test log
  * - Stands in for the Vali log call. Prints each line, so a failing test
- *   shows what display-common logged, and counts the errors.
+ *   shows what display-common logged, and counts the errors and warnings.
  */
 
 #include <os/syslog.h>
@@ -25,6 +25,7 @@
 #include "fixture.h"
 
 uint32_t g_displayTestErrors;
+uint32_t g_displayTestWarnings;
 
 void
 OSSysLogWrite(
@@ -35,6 +36,9 @@ OSSysLogWrite(
 
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_displayTestErrors++;
+    }
+    if (level == OSSYSLOGLEVEL_WARNING) {
+        g_displayTestWarnings++;
     }
     va_start(arguments, format);
     vfprintf(stderr, format, arguments);

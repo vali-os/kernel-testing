@@ -11,9 +11,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/brcm-soc"
 COMMON = ROOT / "modules/platform/common"
-TEST_SOURCES = ("dvp.c", "gio.c", "pm.c", "service.c")
-TARGET_SOURCES = TEST_SOURCES + ("device.c", "main.c")
-HEADERS = ("device.h", "dvp.h", "gio.h", "pm.h")
+TEST_SOURCES = ("dvp.c", "gio.c", "pm.c")
+TARGET_SOURCES = TEST_SOURCES + ("device.c",)
+# The shared host, the module and the adapters of the contracts the module
+# serves, linked from the copy next to the module.
+COMMON_SOURCES = ("controller-host.c", "controller-module.c", "contract-clock.c", "contract-gpio.c",
+                  "contract-power-domain.c", "contract-reset.c")
+HEADERS = ("dvp.h", "gio.h", "pm.h")
 CONTRACTS = ("driver", "clock", "gpio", "power_domain", "reset")
 CHECK_EXIT = 1
 SANITIZER_EXIT = 86
@@ -31,7 +35,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON)]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -72,11 +76,10 @@ def cross_compile(output):
 
 def run_test(output, module_root, test_file, binary, environment):
     flags = host_flags(output, module_root)
-    flags.append('-DBRCM_SOC_MAIN_SOURCE="' + str(module_root / "main.c") + '"')
     flags.append('-DBRCM_SOC_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
-    sources += [str(COMMON / "controller-host.c"),
-                str(ROOT / "testing" / test_file),
+    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str(ROOT / "testing" / test_file),
                 str(ROOT / "librt/libds/list.c"),
                 str(ROOT / "librt/libddk/devices/firmware-node.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
@@ -108,13 +111,16 @@ def run(description, test_file, label, mutations, mutation_check):
             mutant_root = output / "mutant"
             if mutant_root.exists():
                 shutil.rmtree(mutant_root)
-            shutil.copytree(MODULE, mutant_root)
-            target = mutant_root / file_name
+            # The shared host is copied next to the module, so a mutation
+            # may name "../common/controller-host.c".
+            shutil.copytree(MODULE, mutant_root / MODULE.name)
+            shutil.copytree(COMMON, mutant_root / "common")
+            target = mutant_root / MODULE.name / file_name
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))
             try:
-                completed = run_test(output, mutant_root, test_file, binary, environment)
+                completed = run_test(output, mutant_root / MODULE.name, test_file, binary, environment)
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"Mutation hung instead of failing a CHECK: {name}")
             stderr = completed.stderr

@@ -1,7 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 /**
- * export_buffer_view through the generated codecs, with the native SHM adapter
- * over the host kernel model. The test process is both the server and the
+ * export_buffer_view and import_buffer through the generated codecs, with the
+ * native SHM adapter over the host kernel model. The test process is both the server and the
  * client. Its client calls run as its own security group, which is its PID,
  * the principal that the host transport reports.
  */
@@ -13,6 +13,7 @@
 #include <ctt_graphics_test_service_client.h>
 #include <graphics/shm_storage.h>
 #include <os/convert/grants.h>
+#include <os/grants.h>
 #include <os/memory.h>
 #include <aio.h>
 #include <assert.h>
@@ -308,6 +309,140 @@ __ExportChecks(
     return native;
 }
 
+// Security group of the exporter in the import case, as the display module
+// would run.
+#define TEST_EXPORTER_GROUP 0x4400U
+
+/** Send open_progress and take its reply. */
+static oserr_t
+__OpenProgress(
+    _InOut_ struct __Peer*                       peer,
+    _In_    const struct ctt_graphicssessionref* session,
+    _In_    const struct sys_grant_token*        imageToken,
+    _Out_   struct sys_grant_token*              recordOut,
+    _Out_   uint64_t*                            generationOut)
+{
+    oserr_t status;
+
+    assert(ctt_graphics_open_progress(peer->Client, &peer->Call, session, imageToken) == 0);
+    __Exchange(peer);
+    assert(ctt_graphics_open_progress_result(peer->Client, &peer->Call, &status, recordOut, generationOut) == 0);
+    return status;
+}
+
+/**
+ * open_progress through the codecs, from the second peer for the first
+ * peer's import: a token that the wire conversion refuses gets an empty
+ * reply, a good one a read-only record token and the importer's session
+ * generation, and a repeat the same token. The reader's close revokes it.
+ */
+static void
+__OpenProgressOverWire(
+    _InOut_ struct __Peer*                       reader,
+    _In_    const struct ctt_graphicssessionref* readerSession,
+    _In_    const struct ctt_graphicssessionref* importerSession,
+    _In_    const struct sys_grant_token*        imageToken)
+{
+    struct sys_grant_token wire = *imageToken;
+    struct sys_grant_token record;
+    struct sys_grant_token again;
+    GrantToken_t           native;
+    uint64_t               generation;
+    uint32_t               exports = g_graphicsShmHost.LiveExports;
+    oserr_t                status;
+
+    wire.version = 0;
+    assert(__OpenProgress(reader, readerSession, &wire, &record, &generation) == OS_EINVALPARAMS);
+    assert(__EmptyReply(&record, generation));
+
+    assert(__OpenProgress(reader, readerSession, imageToken, &record, &generation) == OS_EOK);
+    assert(generation == importerSession->Generation);
+    assert(__FromSysGrantToken(&record, &native) == OS_EOK);
+    assert(native.Options.Scope == GrantTokenScopeRead);
+    assert(native.Options.TargetType == GrantTokenTargetTypeSpecific);
+    assert(native.Options.TargetGlobalHandleID == (uuid_t)getpid());
+    assert(g_graphicsShmHost.LiveExports == exports + 1U);
+    assert(__OpenProgress(reader, readerSession, imageToken, &again, &generation) == OS_EOK);
+    assert(__SameToken(&record, &again));
+
+    assert(ctt_graphics_close(reader->Client, &reader->Call, readerSession) == 0);
+    __Exchange(reader);
+    assert(ctt_graphics_close_result(reader->Client, &reader->Call, &status) == 0);
+    assert(status == OS_EOK && g_graphicsShmHost.LiveExports == exports);
+}
+
+/**
+ * import_buffer through the codecs: the reply carries the buffer and the
+ * token length, a token that the wire conversion refuses gets an empty
+ * reply, and an imported buffer has no client view. The exporter runs as its
+ * own group and shares one page with any receiver. The second peer asks for
+ * the record of the import (__OpenProgressOverWire), which closes its
+ * session.
+ */
+static void
+__ImportOverWire(
+    _InOut_ struct __Peer*                       peer,
+    _In_    const struct ctt_graphicssessionref* session,
+    _InOut_ struct __Peer*                       reader,
+    _In_    const struct ctt_graphicssessionref* readerSession)
+{
+    struct ctt_graphicsobjectref buffer;
+    struct sys_grant_token       wire;
+    struct sys_grant_token       viewToken;
+    GrantTokenOptions_t          options = { 0 };
+    GrantToken_t                 token;
+    OSHandle_t                   storage;
+    size_t                       page = MemoryPageSize();
+    SHM_t                        parameters = {
+        .Key = NULL,
+        .Flags = SHM_COMMIT | SHM_CLEAN,
+        .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE,
+        .Size = page
+    };
+    uint64_t                     size;
+    uuid_t                       previous;
+    oserr_t                      status;
+
+    previous = GraphicsShmHostSwitchGroup(TEST_EXPORTER_GROUP);
+    assert(SHMCreate(&parameters, &storage) == OS_EOK);
+    options.ResourceType = GrantTokenResourceTypeSHM;
+    options.TargetType = GrantTokenTargetTypeAny;
+    options.Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
+    options.Data.SHM.Length = (uint32_t)page;
+    assert(OSGrantTokenCreate(storage.ID, &options, &token) == OS_EOK);
+    GraphicsShmHostSwitchGroup(previous);
+    assert(__ToSysGrantToken(&token, &wire) == OS_EOK);
+
+    // A token that the wire conversion refuses never reaches the core.
+    wire.version = 0;
+    assert(ctt_graphics_import_buffer(peer->Client, &peer->Call, session, 50, &wire) == 0);
+    __Exchange(peer);
+    assert(ctt_graphics_import_buffer_result(peer->Client, &peer->Call, &status, &buffer, &size) == 0);
+    assert(status == OS_EINVALPARAMS && buffer.Slot == 0 && buffer.Generation == 0 && size == 0);
+    assert(g_graphicsShmHost.LiveTokenAttachments == 0);
+
+    wire.version = token.Version;
+    assert(ctt_graphics_import_buffer(peer->Client, &peer->Call, session, 50, &wire) == 0);
+    __Exchange(peer);
+    assert(ctt_graphics_import_buffer_result(peer->Client, &peer->Call, &status, &buffer, &size) == 0);
+    assert(status == OS_EOK && buffer.Type == CTT_GRAPHICSOBJECTTYPE_BUFFER && size == page);
+    assert(g_graphicsShmHost.LiveTokenAttachments == 1);
+    __OpenProgressOverWire(reader, readerSession, session, &wire);
+
+    assert(__Export(peer, session, &buffer, CTT_GRAPHICSVIEWACCESS_READ, &viewToken, &size) == OS_ENOTSUPPORTED);
+    assert(__EmptyReply(&viewToken, size));
+
+    assert(ctt_graphics_release_buffer(peer->Client, &peer->Call, session, &buffer) == 0);
+    __Exchange(peer);
+    assert(ctt_graphics_release_buffer_result(peer->Client, &peer->Call, &status) == 0);
+    assert(status == OS_EOK && g_graphicsShmHost.LiveTokenAttachments == 0);
+
+    previous = GraphicsShmHostSwitchGroup(TEST_EXPORTER_GROUP);
+    assert(OSGrantTokenRevoke(token.ControlHandleID) == OS_EOK);
+    assert(SHMRelease(&storage) == OS_EOK);
+    GraphicsShmHostSwitchGroup(previous);
+}
+
 int
 main(void)
 {
@@ -317,13 +452,15 @@ main(void)
     struct __Peer second;
     struct ctt_graphicsdeviceinfo device;
     struct ctt_graphicssessionref session;
+    struct ctt_graphicssessionref secondSession;
     struct ctt_graphicsobjectref buffer;
     struct GraphicsTestView view;
     struct GraphicsTestView late;
     GrantToken_t token;
     gracht_server_t* server;
     uint8_t bytes[TEST_BUFFER_SIZE];
-    uint64_t features = GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS | GRAPHICS_FEATURE_CLIENT_VIEWS;
+    uint64_t features = GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS | GRAPHICS_FEATURE_CLIENT_VIEWS |
+        GRAPHICS_FEATURE_IMPORT | GRAPHICS_FEATURE_PROGRESS;
     oserr_t status;
     char name[80];
     int listener;
@@ -344,10 +481,11 @@ main(void)
     assert(ctt_graphics_get_device_result(first.Client, &first.Call, &status, &device) == 0);
     assert(status == OS_EOK && device.Features == features);
     session = __Open(&first, features);
-    (void)__Open(&second, features);
+    secondSession = __Open(&second, features);
     buffer = __CreateBuffer(&first, &session, 1);
     token = __ExportChecks(&first, &second, &session, &buffer);
     __UnconvertibleToken(&first, &session);
+    __ImportOverWire(&first, &session, &second, &secondSession);
 
     // The client writes through its own mapping. The service's own read is
     // refused while the client writes, and sees the bytes afterwards.
@@ -380,6 +518,6 @@ main(void)
     (void)gracht_server_handle_event(server, listener, 0);
     assert(GraphicsServiceDestroy(service) == OS_EOK);
     assert(g_graphicsShmHost.LiveBuffers == 0 && g_graphicsShmHost.LiveStorage == 0);
-    puts("graphics protocol client views: export, retries, rejected requests and revoke passed");
+    puts("graphics protocol client views: export, retries, rejected requests, revoke and import passed");
     return 0;
 }

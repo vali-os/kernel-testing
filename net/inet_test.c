@@ -1618,7 +1618,7 @@ TestReceive(void)
     Offer(fixture, frame, frameLength);
     CHECK(atomic_load(&NetTestDsWakes) == wakes);
     CHECK(ClientReceive(&socket, &source, received, &length));
-    atomic_store(&socket.Receive->consumer_count, 1);
+    atomic_store(&socket.Receive->consumer_wait_word, 1);
     Offer(fixture, frame, frameLength);
     CHECK(atomic_load(&NetTestDsWakes) == wakes + 1);
     CHECK(ClientReceive(&socket, &source, received, &length));

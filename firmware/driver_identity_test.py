@@ -30,6 +30,10 @@ def main():
             "librt/libfdt/include", "librt/libddk/include", "librt/libds/include",
             "librt/libgracht/include", "librt/libacpi/source/include", "librt/libyaml/include",
             "librt/libusb/include", "services/deviced", "services/deviced/include")]
+        # The included platform_device_test.c parses the xHCI and TLMM
+        # drivers' manifests itself, as in platform-test.sh.
+        flags += [f'-DXHCI_MANIFEST="{ROOT / "modules/serial/usb/xhci/xhci.yaml"}"',
+                  f'-DTLMM_MANIFEST="{ROOT / "modules/platform/qcom-tlmm/qcom-tlmm.yaml"}"']
         source = str(ROOT / "testing/firmware/driver_identity_test.c")
         environment = dict(os.environ)
         environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
@@ -58,6 +62,23 @@ def main():
                 ("queue device for failed driver", "services/deviced/core/drivers.c", "DISCOVER_SOURCE",
                  "    if (selected->State == DmDriverState_FAILED) {",
                  "    if (0) {"),
+                # Protocol IDs are 16 bits wide. Each mutation cuts one of
+                # deviced's views of the ID to its low byte.
+                ("protocol ID stored as 8 bits", "services/deviced/core/devices.c", "DEVICES_SOURCE",
+                 "ELEMENT_INIT(&protocol->Header, (uintptr_t)protocolID, protocol);",
+                 "ELEMENT_INIT(&protocol->Header, (uintptr_t)(uint8_t)protocolID, protocol);"),
+                ("protocol query compares 8 bits", "services/deviced/core/devices.c", "DEVICES_SOURCE",
+                 "            if (id == protocolID) {",
+                 "            if ((uint8_t)id == (uint8_t)protocolID) {"),
+                ("protocol copy check compares 8 bits", "services/deviced/core/devices.c", "DEVICES_SOURCE",
+                 "if ((uint16_t)(uintptr_t)protocol->Header.key == protocolID) {",
+                 "if ((uint8_t)(uintptr_t)protocol->Header.key == (uint8_t)protocolID) {"),
+                ("announced protocol cut to 8 bits", "services/deviced/core/requests.c", "REQUESTS_SOURCE",
+                 "DmHandleRegisterProtocol(deviceId, protocolName, protocolId);",
+                 "DmHandleRegisterProtocol(deviceId, protocolName, (uint8_t)protocolId);"),
+                ("queried protocol cut to 8 bits", "services/deviced/core/requests.c", "REQUESTS_SOURCE",
+                 "DmHandleGetDevicesByProtocol(message, protocolId);",
+                 "DmHandleGetDevicesByProtocol(message, (uint8_t)protocolId);"),
             ):
                 original = (ROOT / path).read_text()
                 assert original.count(before) >= 1

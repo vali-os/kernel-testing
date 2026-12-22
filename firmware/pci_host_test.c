@@ -45,12 +45,10 @@ static void* __Rp1Calloc(size_t count, size_t size);
 #include "../../services/deviced/dependency/consumer/requests.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/bus/rp1/waiting.c"
-#include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
 #include "../../services/deviced/firmware/bindings/controllers.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
-#include "../../services/deviced/bus/rp1/serial.c"
 #include "../../services/deviced/bus/pci/function-handlers.c"
 #include "../../services/deviced/bus/legacy/fixed.c"
 static void* __PciCalloc(size_t count, size_t size);
@@ -608,6 +606,16 @@ usched_mtx_unlock(struct usched_mtx* mutex)
     g_lockDepth--;
     g_lockedMutex = g_lockDepth != 0 ? g_lockStack[g_lockDepth - 1] : NULL;
 }
+
+// The request gate of the RP1 bus. No case here sends two requests for one
+// child at once, so no request ever waits. A wait would never end.
+void usched_cnd_init(struct usched_cnd* condition) { memset(condition, 0, sizeof(*condition)); }
+void usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* mutex)
+{
+    (void)condition; (void)mutex;
+    CHECK(0);
+}
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; CHECK(g_lockDepth != 0); }
 
 int*
 __errno(void)
@@ -1743,6 +1751,8 @@ __FirmwareMemoryFixup(const struct FdtResources* nodes, int depth, void* context
 static void __Bcm2712Model(void);
 static void __BcmCleanupRecovery(const struct FdtPciHost* firmware);
 static void __Rp1ConfiguredDma(const struct FdtPciHost* description);
+// The last DMA host that a startup asked for (DmDmaBeginHostStart below).
+static uuid_t g_lastDmaHostStart = UUID_INVALID;
 
 #include "rp1_test.inc"
 #include "pci_dma_test.inc"
@@ -3306,16 +3316,17 @@ struct DmController* DmControllerFindAcpi(const char* path, uint32_t kind)
 uuid_t usched_job_queue(usched_task_fn entry, void* argument)
 { (void)entry; (void)argument; CHECK(0); return UUID_INVALID; }
 int DmGpioIsReady(uint32_t controller) { (void)controller; return 0; }
-oserr_t DmPhyResetPulse(struct DmDependencyConsumer* consumer, const struct DeviceEthernetReset* reset)
-{ (void)consumer; (void)reset; CHECK(0); return OS_ENOTSUPPORTED; }
-void DmPhyResetRelease(struct DmDependencyConsumer* consumer) { CHECK(consumer->PhyReset.State == DmPhyResetIdle); }
-int DmPhyResetHasFailed(const struct DmDependencyConsumer* consumer)
-{ CHECK(consumer->PhyReset.State == DmPhyResetIdle); return 0; }
-int DmPhyResetWaits(const struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
-{ (void)consumer; (void)log; CHECK(0); return 0; }
+// No device of these fixtures names a GPIO line its driver sets.
+oserr_t DmConsumerGpioLine(struct DmDependencyConsumer* consumer, uuid_t deviceId, uuid_t principal, void* buffer,
+    size_t length, const struct DmConsumerRequestRules* rules)
+{
+    (void)consumer; (void)deviceId; (void)principal; (void)buffer; (void)length; (void)rules;
+    return OS_ENOTSUPPORTED;
+}
 
 // This fixture exercises PCI publication and shared startup callbacks. Native
 // service tests verify the lifecycle lock and blocked-host admission separately.
+// The host is kept in g_lastDmaHostStart for __Rp1Acceptance.
 oserr_t DmDmaBeginHostStart(uuid_t host)
-{ CHECK(host != UUID_INVALID); return OS_EOK; }
+{ CHECK(host != UUID_INVALID); g_lastDmaHostStart = host; return OS_EOK; }
 void DmDmaEndHostStart(void) {}

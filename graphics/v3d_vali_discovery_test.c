@@ -1,9 +1,10 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 /**
- * The driver search of the V3D device layer of Mesa
- * (librt/mesa/src/broadcom/vali/v3d_vali_discovery.c) against a stand-in for
- * the device manager (v3d_vali_deviced.h), over a real host connection with
- * the generated sys_device bindings.
+ * The driver search of Mesa for Vali (librt/mesa/src/vali/vali_driver_search.c)
+ * against a stand-in for the device manager (v3d_vali_deviced.h), over a real
+ * host connection with the generated sys_device bindings. The V3D device
+ * layer searches with it for the graphics protocol, and the display client
+ * for the display protocol. Both searches are run here.
  *
  * The program links with --wrap for the five sys_device client functions the
  * search calls. The wrappers record the order of the calls and can make one
@@ -12,8 +13,9 @@
  */
 #include "v3d_vali_deviced.h"
 #include "v3d_vali_fixture.h"
+#include <ctt_display_service.h>
 #include <sys_device_service_client.h>
-#include <v3d_vali_discovery.h>
+#include <vali_driver_search.h>
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -22,10 +24,13 @@
 #include <time.h>
 
 // The protocol the search looks for: the graphics protocol, as on Vali.
-#define __GRAPHICS ((uint8_t)(SERVICE_CTT_GRAPHICS_ID & 0xFF))
-// Two other protocols.
-#define __OTHER    ((uint8_t)(__GRAPHICS + 1))
-#define __NETWORK  ((uint8_t)0x10)
+#define __GRAPHICS SERVICE_CTT_GRAPHICS_ID
+// Two other protocols. The first has the same low byte as the graphics
+// protocol, so a search that compares only 8 bits takes its device.
+#define __OTHER    ((uint16_t)(__GRAPHICS ^ 0x0100))
+#define __NETWORK  ((uint16_t)0x10)
+// The protocol the display client of Mesa looks for.
+#define __DISPLAY  SERVICE_CTT_DISPLAY_ID
 
 #define __NSEC_PER_MSEC UINT64_C(1000000)
 // The deadline of a search that is expected to find a device. Long enough
@@ -65,7 +70,7 @@ void __real_sys_device_client_unregister(gracht_client_t* client);
 int  __real_sys_device_subscribe(gracht_client_t* client, struct gracht_message_context* context);
 int  __real_sys_device_unsubscribe(gracht_client_t* client, struct gracht_message_context* context);
 int  __real_sys_device_get_devices_by_protocol(gracht_client_t* client, struct gracht_message_context* context,
-    const uint8_t protocolId);
+    const uint16_t protocolId);
 
 static void
 __RecordCall(
@@ -126,7 +131,7 @@ int
 __wrap_sys_device_get_devices_by_protocol(
     _In_ gracht_client_t*               client,
     _In_ struct gracht_message_context* context,
-    _In_ const uint8_t                  protocolId)
+    _In_ const uint16_t                 protocolId)
 {
     __RecordCall('Q');
     if (g_calls.FailQuestion) {
@@ -144,7 +149,7 @@ __CountEvent(
     _In_ void*            context,
     _In_ const uuid_t     device,
     _In_ const uuid_t     driver,
-    _In_ const uint8_t    protocol)
+    _In_ const uint16_t   protocol)
 {
     (void)client;
     (void)context;
@@ -177,17 +182,30 @@ __Start(
     V3DTestDevicedStart(name);
 }
 
-/** Run one search for the graphics protocol on client, whose context is search. */
+/** Run one search for a protocol on client, whose context is search. */
+static int
+__SearchFor(
+    _In_  struct vali_driver_search* search,
+    _In_  gracht_client_t*           client,
+    _In_  uint16_t                   protocol,
+    _In_  uint64_t                   timeoutNs,
+    _Out_ uuid_t*                    device,
+    _Out_ uuid_t*                    driver)
+{
+    return vali_driver_search_run(search, client, &V3DTestDevicedOps, &g_v3dTestDeviced, protocol,
+        __Now() + timeoutNs, device, driver);
+}
+
+/** Run one search for the graphics protocol, as the V3D device layer does. */
 static int
 __Search(
-    _In_  struct v3d_vali_discovery* search,
+    _In_  struct vali_driver_search* search,
     _In_  gracht_client_t*           client,
     _In_  uint64_t                   timeoutNs,
     _Out_ uuid_t*                    device,
     _Out_ uuid_t*                    driver)
 {
-    return v3d_vali_discovery_run(search, client, &V3DTestDevicedOps, &g_v3dTestDeviced, __GRAPHICS,
-        __Now() + timeoutNs, device, driver);
+    return __SearchFor(search, client, __GRAPHICS, timeoutNs, device, driver);
 }
 
 /** Pump the stand-in and the client a few times, so whatever was sent arrives. */
@@ -209,7 +227,7 @@ __Settle(
 static void
 __FindsOneDevice(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uint64_t                  started;
     uuid_t                    device = UUID_INVALID;
@@ -226,7 +244,7 @@ __FindsOneDevice(void)
     assert(strcmp(g_calls.Calls, "RSQXU") == 0);
     assert(g_v3dTestDeviced.Questions == 1 && g_v3dTestDeviced.LastProtocol == __GRAPHICS);
     assert(g_v3dTestDeviced.Prepares == 3);
-    assert(search.state == V3D_VALI_DISCOVERY_ENDED);
+    assert(search.state == VALI_DRIVER_SEARCH_ENDED);
 
     V3DTestDevicedDisconnect(client);
     V3DTestDevicedStop();
@@ -236,7 +254,7 @@ __FindsOneDevice(void)
 static void
 __TakesTheFirstOfTwo(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uuid_t                    device = UUID_INVALID;
     uuid_t                    driver = UUID_INVALID;
@@ -263,7 +281,7 @@ __TakesTheFirstOfTwo(void)
 static void
 __NoDeviceEndsAtTheDeadline(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uint64_t                  started;
     uint64_t                  elapsed;
@@ -296,7 +314,7 @@ __NoDeviceEndsAtTheDeadline(void)
 static void
 __OtherProtocolsComeFirst(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uuid_t                    device = UUID_INVALID;
     uuid_t                    driver = UUID_INVALID;
@@ -324,7 +342,7 @@ __OtherProtocolsComeFirst(void)
 static void
 __AnnouncedDuringTheSearch(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uuid_t                    device = UUID_INVALID;
     uuid_t                    driver = UUID_INVALID;
@@ -352,8 +370,8 @@ __AnnouncedDuringTheSearch(void)
 static void
 __LateEventsAreDropped(void)
 {
-    struct v3d_vali_discovery* search;
-    unsigned char              poisoned[sizeof(struct v3d_vali_discovery)];
+    struct vali_driver_search* search;
+    unsigned char              poisoned[sizeof(struct vali_driver_search)];
     gracht_client_t*           client;
     uuid_t                     device = UUID_INVALID;
     uuid_t                     driver = UUID_INVALID;
@@ -403,7 +421,7 @@ __LateEventsAreDropped(void)
 static void
 __SubscribeFails(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uuid_t                    device = UUID_INVALID;
     uuid_t                    driver = UUID_INVALID;
@@ -438,7 +456,7 @@ __SubscribeFails(void)
 static void
 __QuestionFails(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uint64_t                  started;
     uuid_t                    device = UUID_INVALID;
@@ -468,7 +486,7 @@ __QuestionFails(void)
 static void
 __ReceiveFails(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uuid_t                    device = UUID_INVALID;
     uuid_t                    driver = UUID_INVALID;
@@ -494,7 +512,7 @@ __ReceiveFails(void)
 static void
 __RegisterFails(void)
 {
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     gracht_client_t*          client;
     uuid_t                    device = UUID_INVALID;
     uuid_t                    driver = UUID_INVALID;
@@ -509,7 +527,7 @@ __RegisterFails(void)
     assert(errno == EINVAL);
     assert(strcmp(g_calls.Calls, "R") == 0);
     assert(g_v3dTestDeviced.Prepares == 0);
-    assert(search.state == V3D_VALI_DISCOVERY_ENDED);
+    assert(search.state == VALI_DRIVER_SEARCH_ENDED);
 
     V3DTestDevicedDisconnect(client);
     V3DTestDevicedStop();
@@ -531,7 +549,7 @@ __OpensTheFoundDriver(void)
     } routes[] = {
         { 42, g_v3dTest.Name }
     };
-    struct v3d_vali_discovery search;
+    struct vali_driver_search search;
     struct V3DTestDevice      opened;
     gracht_client_t*          client;
     const char*               route = NULL;
@@ -563,6 +581,69 @@ __OpensTheFoundDriver(void)
     V3DTestStop();
 }
 
+/**
+ * The search of the display client: the device manager knows a graphics
+ * device and a display device. The search for the display protocol asks for
+ * it, takes the display device, never the graphics one, and cleans up.
+ */
+static void
+__FindsTheDisplayDriver(void)
+{
+    struct vali_driver_search search;
+    gracht_client_t*          client;
+    uuid_t                    device = UUID_INVALID;
+    uuid_t                    driver = UUID_INVALID;
+
+    __Start("display");
+    V3DTestDevicedAddDevice(71, 701, __GRAPHICS);
+    V3DTestDevicedAddDevice(72, 702, __DISPLAY);
+    client = V3DTestDevicedConnect(&search);
+
+    assert(__SearchFor(&search, client, __DISPLAY, __FIND_DEADLINE_NS, &device, &driver) == 0);
+    assert(device == 72 && driver == 702);
+    assert(strcmp(g_calls.Calls, "RSQXU") == 0);
+    assert(g_v3dTestDeviced.Questions == 1 && g_v3dTestDeviced.LastProtocol == __DISPLAY);
+    assert(search.protocol == __DISPLAY && search.state == VALI_DRIVER_SEARCH_ENDED);
+
+    V3DTestDevicedDisconnect(client);
+    V3DTestDevicedStop();
+}
+
+/**
+ * The display client finds no display driver within its limit: the device
+ * manager only knows a graphics device. The search fails with ENODEV at the
+ * deadline and cleans up, as the open of the display client expects.
+ */
+static void
+__NoDisplayDriverEndsAtTheDeadline(void)
+{
+    struct vali_driver_search search;
+    gracht_client_t*          client;
+    uint64_t                  started;
+    uint64_t                  elapsed;
+    uuid_t                    device = UUID_INVALID;
+    uuid_t                    driver = UUID_INVALID;
+
+    __Start("no-display");
+    V3DTestDevicedAddDevice(73, 703, __GRAPHICS);
+    client = V3DTestDevicedConnect(&search);
+
+    started = __Now();
+    errno = 0;
+    assert(__SearchFor(&search, client, __DISPLAY, __EMPTY_DEADLINE_NS, &device, &driver) == -1);
+    elapsed = __Now() - started;
+    assert(errno == ENODEV);
+    assert(elapsed >= __EMPTY_DEADLINE_NS);
+    assert(device == UUID_INVALID && driver == UUID_INVALID);
+    assert(strcmp(g_calls.Calls, "RSQXU") == 0);
+    assert(g_v3dTestDeviced.LastProtocol == __DISPLAY);
+    // The device manager answers with devices of the protocol asked for only.
+    assert(search.events == 0);
+
+    V3DTestDevicedDisconnect(client);
+    V3DTestDevicedStop();
+}
+
 int
 main(void)
 {
@@ -577,6 +658,8 @@ main(void)
     __ReceiveFails();
     __RegisterFails();
     __OpensTheFoundDriver();
+    __FindsTheDisplayDriver();
+    __NoDisplayDriverEndsAtTheDeadline();
     printf("v3d vali discovery tests passed\n");
     return 0;
 }

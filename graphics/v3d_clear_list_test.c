@@ -154,6 +154,60 @@ __CompareWithMesa(
         program.RenderLength, program.TileListLength);
 }
 
+/**
+ * A tile stored into a larger image, as the gpu-present mode of the display
+ * board test does: the same lists with the image's row length in the store,
+ * equal to Mesa's packer, and the row lengths the store cannot take refused.
+ */
+static void
+__CompareStrideWithMesa(
+    _In_ enum V3dClearVersion version)
+{
+    static const uint32_t       rows[] = { V3D_CLEAR_ROW_BYTES, 1920U * V3D_CLEAR_BYTES_PER_PIXEL,
+                                           V3D_CLEAR_MAX_ROW_BYTES - 3U };
+    static struct V3dClearLists program;
+    static uint8_t              mesa[V3D_CLEAR_LIST_BYTES];
+    struct V3dClearMesaFrame    frame = {
+        .ListAddress = 0x10000U,
+        .TargetAddress = 0x200000U + 412U * 7680U + 832U * 4U,
+        .Width = V3D_CLEAR_WIDTH,
+        .Height = V3D_CLEAR_HEIGHT,
+        .Color = V3D_CLEAR_COLOR,
+        .SupertileRuns = V3D_CLEAR_SUPERTILE_ONCE,
+        .RenderListOffset = V3D_CLEAR_RENDER_LIST_OFFSET,
+        .TileListOffset = V3D_CLEAR_TILE_LIST_OFFSET,
+        .TileListBaseOffset = V3D_CLEAR_TILE_LIST_BASE_OFFSET
+    };
+    struct __Addresses          addresses = { frame.ListAddress, frame.TargetAddress };
+    uint32_t                    renderLength;
+    uint32_t                    tileListLength;
+    size_t                      i;
+
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        frame.RowBytes = rows[i];
+        assert(V3dClearBuildListsWithStride(version, frame.ListAddress, frame.TargetAddress, frame.RowBytes,
+            frame.Color, frame.SupertileRuns, &program) == OS_EOK);
+        memset(mesa, 0, sizeof(mesa));
+        if (version == V3dClearVersion42) {
+            v3d42_clear_mesa_pack(&frame, mesa, &renderLength, &tileListLength);
+        } else {
+            v3d71_clear_mesa_pack(&frame, mesa, &renderLength, &tileListLength);
+        }
+        __ExpectEqual(version, &addresses, &program, mesa, renderLength, tileListLength);
+    }
+
+    // The tile does not fit a shorter row, a row of part of a pixel cannot
+    // be stored, and the stride field of the store has 20 bits.
+    assert(V3dClearBuildListsWithStride(version, frame.ListAddress, frame.TargetAddress, V3D_CLEAR_ROW_BYTES - 4U,
+        frame.Color, frame.SupertileRuns, &program) == OS_EINVALPARAMS);
+    assert(V3dClearBuildListsWithStride(version, frame.ListAddress, frame.TargetAddress, V3D_CLEAR_ROW_BYTES + 2U,
+        frame.Color, frame.SupertileRuns, &program) == OS_EINVALPARAMS);
+    assert(V3dClearBuildListsWithStride(version, frame.ListAddress, frame.TargetAddress, V3D_CLEAR_MAX_ROW_BYTES + 1U,
+        frame.Color, frame.SupertileRuns, &program) == OS_EINVALPARAMS);
+    printf("V3D %u: a tile in a larger image, row lengths up to %u bytes, equal to Mesa's packer\n",
+        (uint32_t)version, V3D_CLEAR_MAX_ROW_BYTES - 3U);
+}
+
 static void
 __VersionChoice(void)
 {
@@ -285,6 +339,8 @@ main(void)
     __HangList(V3dClearVersion71);
     __CompareWithMesa(V3dClearVersion42);
     __CompareWithMesa(V3dClearVersion71);
+    __CompareStrideWithMesa(V3dClearVersion42);
+    __CompareStrideWithMesa(V3dClearVersion71);
     __SupertileRunLimits(V3dClearVersion42, TEST_RENDER_BYTES_42);
     __SupertileRunLimits(V3dClearVersion71, TEST_RENDER_BYTES_71);
     puts("graphics v3d clear list: the program's render lists for V3D 4.2 and 7.1 equal Mesa's packer byte "

@@ -216,7 +216,7 @@ __StoredPlans(struct PlatformBus* bus)
 static void
 __SupplyLogging(struct PlatformBus* bus)
 {
-    struct PlatformEntry* broken = __EntryNamed(bus, "reg-select");
+    struct PlatformEntry* broken = __EntryNamed(bus, "odd-line@4200");
     struct PlatformEntry* stuck = __EntryNamed(bus, "stuck@5200");
     struct PlatformEntry* entry;
     unsigned int          problems = __LogProblems();
@@ -224,8 +224,9 @@ __SupplyLogging(struct PlatformBus* bus)
     unsigned int          waiting = 0;
     char                  summary[128];
 
-    // reg-select's own plan has "gpios", which no driver sets up. Collecting
-    // it again decodes the plan again, keeps the error and logs nothing.
+    // odd-line@4200 names a line of a controller with three GPIO cells, which
+    // deviced cannot name, so its plan does not decode. Collecting it again
+    // decodes the plan again, keeps the error and logs nothing.
     CHECK(broken->Consumer.PlanStatus == OS_ENOTSUPPORTED && broken->Consumer.Plan == NULL);
     DmConsumerPlanFree(&broken->Consumer);
     CHECK(broken->Consumer.PlanStatus == OS_EOK);
@@ -426,8 +427,14 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     CHECK(__Stage(shared, DeviceStop) == OS_EOK && g_fakeController.Lines[10] == 0);
 
     // Back on: the off-on delay since the switch-off, then the start-up time.
+    // Both are waited out with only the regulator list lock held. The GPIO
+    // request in between holds the GPIO controller's lock as well.
     start = g_fakeNow;
+    g_regulatorSleepLock = &powered->Bus->Regulators.OperationLock;
+    g_regulatorSleeps = 0;
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(g_regulatorSleeps == 2);
+    g_regulatorSleepLock = NULL;
     CHECK(__ElapsedUs(&start) == 21000);
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK);
 
@@ -494,9 +501,11 @@ __SupplyStopping(struct PlatformBus* bus, struct PlatformEntry* powered, struct 
     CHECK(__Stage(powered, DevicePrepare) == OS_EOK);
     CHECK(g_fakeController.GpioRequests == requests + 1 && g_fakeController.Lines[10] == 1);
     CHECK(powered->Consumer.SupplyManaged != 0);
-    __TestLock(bus);
+    // The release marks the device busy and holds no lock, as
+    // __PlatformRelease does: switching the supply off sends GPIO requests.
+    CHECK(__TestRequestBegin(&powered->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, powered) == OS_EOK);
     PlatformPreparationEnd(powered);
-    __TestUnlock(bus);
+    __TestRequestEnd(&powered->Consumer, &bus->Lock, &bus->Idle);
     CHECK(powered->Consumer.Preparation == NULL && powered->Consumer.SupplyManaged == 0 && g_fakeController.Lines[10] == 0);
     CHECK(gpio->Consumer.Controller->GpioUsers == 0);
 
@@ -554,7 +563,11 @@ __SupplySynthetic(struct PlatformBus* bus)
     CHECK(__Stage(gpio, DevicePrepare) == OS_EOK);
     CHECK(DeviceControllerEnable(gpio->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
     CHECK(powered->Binding == PlatformBindingAllowed && shared->Binding == PlatformBindingAllowed);
-    CHECK(stuck->Binding == PlatformBindingWaiting && g_controllerJobCount == 2);
+    // The regulator nodes reg-switched and reg-select are devices too, and
+    // their own "gpios" and "enable-gpios" made them wait for the controller.
+    CHECK(__EntryNamed(bus, "reg-switched")->Binding == PlatformBindingAllowed);
+    CHECK(__EntryNamed(bus, "reg-select")->Binding == PlatformBindingAllowed);
+    CHECK(stuck->Binding == PlatformBindingWaiting && g_controllerJobCount == 4);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(powered->DeviceId) && !DmDeviceIsBindable(stuck->DeviceId));
     __TestLock(bus);

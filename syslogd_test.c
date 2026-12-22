@@ -930,9 +930,9 @@ SerialOutputJob(
 
 void
 SerialOutputPortFound(
-    _In_ uuid_t  deviceId,
-    _In_ uuid_t  driverId,
-    _In_ uint8_t protocolId)
+    _In_ uuid_t   deviceId,
+    _In_ uuid_t   driverId,
+    _In_ uint16_t protocolId)
 {
     (void)deviceId;
     (void)driverId;

@@ -36,6 +36,7 @@
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
 #include <os/device.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 
 #include "gpio.h"
@@ -46,7 +47,7 @@
 #define DEVICE_ID    31U
 #define RANGE_WORDS  (0xc000U / 4U)
 #define MAX_EVENTS   64U
-#define MAX_MUTEXES  8U
+#define MAX_MUTEXES  1024U
 
 enum EventKind {
     EvPrepare,
@@ -146,6 +147,20 @@ usched_mtx_unlock(
 void spinlock_init(spinlock_t* lock) { (void)lock; }
 void spinlock_acquire(spinlock_t* lock) { (void)lock; }
 void spinlock_release(spinlock_t* lock) { (void)lock; }
+
+// The test runs on one thread, so no request holds a device while it is
+// removed, and a wait for one would never end.
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; }
+void
+usched_cnd_wait(
+    struct usched_cnd* condition,
+    struct usched_mtx* mutex)
+{
+    (void)condition;
+    (void)mutex;
+    CHECK(false);
+}
 
 static void
 __Record(
@@ -429,7 +444,9 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 }
 
 #include RP1_DEVICE_SOURCE
-#include RP1_MAIN_SOURCE
+
+// The host of the module, which the module part of the shared host keeps.
+#define g_host (*PlatformControllerModuleHost())
 
 static void
 __Reset(void)
@@ -461,6 +478,15 @@ __Reset(void)
     CHECK(OnLoad() == OS_EOK);
 }
 
+// Stops the module. Its stop tears every block down, and the block must be
+// gone afterwards.
+static void
+__Unload(void)
+{
+    OnUnload();
+    CHECK(g_host.Devices.head == NULL);
+}
+
 static void
 __Register(void)
 {
@@ -469,6 +495,9 @@ __Register(void)
 
     description.content_type = SYS_DEVICE_CONTENT_PLATFORM;
     description.content.platform.id = DEVICE_ID;
+    // deviced sends the compatible list of the node with the device.
+    description.content.platform.compatibles = (uint8_t*)"raspberrypi,rp1-gpio";
+    description.content.platform.compatibles_count = sizeof("raspberrypi,rp1-gpio");
     ctt_driver_register_device_invocation(&message.Base, &description);
 }
 
@@ -526,7 +555,6 @@ __PinRestore(const char* pin)
 static void
 TestSetupAndRangeValidation(void)
 {
-    Device_t dev = { .Id = DEVICE_ID };
 
     __Reset();
     g_rangeCount = 2U;
@@ -550,14 +578,13 @@ TestSetupAndRangeValidation(void)
     CHECK(g_protocolIds[0] == ctt_driver_server_protocol.id);
     CHECK(g_protocolIds[1] == ctt_gpio_server_protocol.id);
     CHECK(g_protocolIds[2] == ctt_pins_server_protocol.id);
-    CHECK(OnUnregister(&dev) == OS_EOK);
+    __Unload();
     printf("setup and range validation: passed\n");
 }
 
 static void
 TestGpioOperations(void)
 {
-    Device_t           dev = { .Id = DEVICE_ID };
     struct TestMessage m = { 0 };
     uint32_t           val = 0;
 
@@ -610,14 +637,13 @@ TestGpioOperations(void)
     ctt_gpio_interrupt_disconnect_invocation(&m.Base, DEVICE_ID, 0U);
     CHECK(m.Result == OS_ENOTSUPPORTED);
 
-    CHECK(OnUnregister(&dev) == OS_EOK);
+    __Unload();
     printf("gpio operations: passed\n");
 }
 
 static void
 TestPinOperationsAndTeardown(void)
 {
-    Device_t dev = { .Id = DEVICE_ID };
     uint32_t origPad14 = RP1_PADS_OUTPUT_DISABLE | RP1_PADS_PULL_DOWN;
     uint32_t origCtrl14 = RP1_GPIO_CTRL_OUTOVER_MASK | 0x1fU;
     uint32_t origPad42 = RP1_PADS_PULL_UP;
@@ -672,7 +698,7 @@ TestPinOperationsAndTeardown(void)
     CHECK(__PinApply("gpio42", "vbus1", CTT_PIN_BIAS_PULL_DOWN) == OS_EOK);
     CHECK((g_ctrlRegs[RP1_GPIO_CTRL(2U, 8U) / 4U] & 0x1fU) == RP1_GPIO_CTRL_FUNCSEL_VBUS1);
     g_recordWrites = 1;
-    CHECK(OnUnregister(&dev) == OS_EOK);
+    __Unload();
     g_recordWrites = 0;
     CHECK(g_writeSeq[0] == ((RP1_GPIO_CONTROL_RANGE << 24) | RP1_GPIO_CTRL(2U, 8U)));
     CHECK(g_padRegs[RP1_PADS_GPIO(0U, 14U) / 4U] == origPad14);
@@ -680,12 +706,16 @@ TestPinOperationsAndTeardown(void)
     CHECK(g_padRegs[RP1_PADS_GPIO(2U, 8U) / 4U] == origPad42);
     CHECK(g_ctrlRegs[RP1_GPIO_CTRL(2U, 8U) / 4U] == origCtrl42);
 
-    // Clock lookup rejects GPIO device.
+    // The GPIO block has no clock table, so a clock request to it is refused.
     __Reset();
     __Register();
-    CHECK(Rp1DeviceLockClocks(DEVICE_ID) == NULL);
-    Rp1DeviceUnlock();
-    CHECK(OnUnregister(&dev) == OS_EOK);
+    {
+        struct TestMessage message = { 0 };
+
+        ctt_clock_get_rate_invocation(&message.Base, DEVICE_ID, 15);
+        CHECK(message.Answers == 1 && message.Result == OS_ENOTSUPPORTED);
+    }
+    __Unload();
     printf("pin operations and teardown: passed\n");
 }
 

@@ -25,6 +25,7 @@ enum GraphicsShmHostCpuCache {
  * Fault controls and counters of the host model of the kernel SHM and grant
  * boundary. Faults apply at the kernel boundary. Counters include the calls of
  * every security group.
+ * FailMap: The next SHMMap of a token attachment fails with OS_EOOM, once.
  * Live counters:
  * - LiveBuffers: Attachments made by SHMCreate that are not fully released.
  * - LiveStorage: SHM storage still alive. Attachments and exports that are
@@ -57,6 +58,7 @@ struct GraphicsShmHostState {
     bool FailReleaseAfterUnmap;
     bool FailExport;
     bool FailRevoke;
+    bool FailMap;
     uint32_t LiveBuffers;
     uint32_t LiveStorage;
     uint32_t LiveExports;

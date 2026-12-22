@@ -64,6 +64,8 @@
 //                                          an interrupt query. <bridges> is a
 //                                          '/'-separated list of dev.fn, or -.
 //   read=<path>                            print an integer of the namespace
+//   wait=<ms>                              sleep, so a request the test gave
+//                                          up on can finish on the AML thread
 //
 // It prints one line per log line ("log <level> <text>") and per result:
 //   start tables <outcome> <status>, start namespace <outcome> <status>
@@ -92,6 +94,9 @@
 //   pm1 <status> <enable>                    PM1a status and enable after a
 //                                            power button press
 //   global lock <value>                      what \GLCK returned
+//   jobs <detached> <shared>                 the jobs deviced queued: the AML
+//                                            thread must be detached, the SCI
+//                                            job not
 #include <firmware/acpi/acpica.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/tables.h>
@@ -1076,7 +1081,16 @@ main(int argc, char** argv)
             AcpiOsWaitEventsComplete();
         } else if (!strcmp(argv[i], "gl-firmware")) {
             __GlobalLock();
+        } else if (!strncmp(argv[i], "wait=", 5)) {
+            usleep((useconds_t)atoi(argv[i] + 5) * 1000U);
         }
+    }
+    {
+        int detached;
+        int shared;
+
+        TestJobsQueued(&detached, &shared);
+        __Print("jobs %d %d\n", detached, shared);
     }
     {
         unsigned int flags;

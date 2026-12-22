@@ -55,12 +55,81 @@ OSSysLogWrite(
     (void)format;
 }
 
+// The locks of this test, which runs on one thread: the dependency lock
+// and the operation locks of the controller records. Nothing is taken while
+// the dependency lock is held, and a lock is never taken twice. The locks of
+// the job that __RunAsOtherJob set aside may not be taken by the other job,
+// which would wait for a job that never runs again here.
+static struct usched_mtx* g_heldLocks[4];
+static unsigned int       g_heldLockCount;
+static struct usched_mtx* g_setAsideLocks[4];
+static unsigned int       g_setAsideLockCount;
+static struct usched_mtx* g_dependencyLockAddress;
+
 void
 usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+
+static int
+__LockHeld(const struct usched_mtx* mutex)
+{
+    for (unsigned int i = 0; i < g_heldLockCount; i++) {
+        if (g_heldLocks[i] == mutex) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void
-usched_mtx_lock(struct usched_mtx* mutex) { (void)mutex; }
+usched_mtx_lock(struct usched_mtx* mutex)
+{
+    CHECK(!__LockHeld(mutex) && g_heldLockCount < 4);
+    for (unsigned int i = 0; i < g_setAsideLockCount; i++) {
+        CHECK(g_setAsideLocks[i] != mutex);
+    }
+    CHECK(g_dependencyLockAddress == NULL || !__LockHeld(g_dependencyLockAddress));
+    g_heldLocks[g_heldLockCount++] = mutex;
+}
+
 void
-usched_mtx_unlock(struct usched_mtx* mutex) { (void)mutex; }
+usched_mtx_unlock(struct usched_mtx* mutex)
+{
+    CHECK(g_heldLockCount != 0 && g_heldLocks[g_heldLockCount - 1] == mutex);
+    g_heldLockCount--;
+}
+
+// A request goes to the driver with the controller's operation lock held,
+// and without the dependency lock.
+static void
+__CheckDriverCallLocks(const struct DmController* controller)
+{
+    CHECK(__LockHeld(&controller->OperationLock) && !__LockHeld(g_dependencyLockAddress));
+}
+
+// Runs work as another job of the scheduler would, while the current job
+// waits for the driver: with no lock held, while the locks of the current
+// job stay held and may not be taken.
+static void
+__RunAsOtherJob(void (*work)(void))
+{
+    struct usched_mtx* held[4];
+    unsigned int       heldCount = g_heldLockCount;
+
+    CHECK(g_setAsideLockCount == 0);
+    memcpy(held, g_heldLocks, sizeof(held));
+    memcpy(g_setAsideLocks, g_heldLocks, sizeof(held));
+    g_setAsideLockCount = heldCount;
+    g_heldLockCount = 0;
+    work();
+    CHECK(g_heldLockCount == 0);
+    g_setAsideLockCount = 0;
+    memcpy(g_heldLocks, held, sizeof(held));
+    g_heldLockCount = heldCount;
+}
+
+// Runs once inside the next restore request, after it has gone out and
+// before its answer comes back, as another job would run meanwhile.
+static void (*g_duringRestore)(void);
 
 oserr_t
 DmDeviceGetDriver(
@@ -170,6 +239,14 @@ DmControllerPowerDomainSetEnabled(struct DmController* c, uint32_t domain, int e
 }
 struct DmController*
 DmGpioFindController(uint32_t gpioNode) { (void)gpioNode; return NULL; }
+// The GPIO line owner (controller/gpio.c) is not built here. This test enables
+// no GPIO kind that a plan would name.
+oserr_t
+DmGpioLinesRegister(struct DmController* c, uint32_t gpioNode) { (void)c; (void)gpioNode; return OS_EOK; }
+oserr_t
+DmGpioLinesUnregister(struct DmController* c) { (void)c; return OS_EOK; }
+uint32_t
+DmGpioLinesUsers(const struct DmController* c) { (void)c; return 0; }
 struct DmController*
 DmFirmwareFindController(void) { return NULL; }
 
@@ -182,6 +259,7 @@ DmControllerPinsApply(
 {
     (void)function;
     (void)bias;
+    __CheckDriverCallLocks(controller);
     if (controller->State == DmControllerEnded) {
         return OS_ENOTCONNECTED;
     }
@@ -205,8 +283,15 @@ DmControllerPinsRestore(
     _In_ struct DmController* controller,
     _In_ const char*          pin)
 {
-    if (controller->State == DmControllerEnded) {
+    void (*duringRestore)(void) = g_duringRestore;
+
+    __CheckDriverCallLocks(controller);
+    if (!DmControllerIsWorking(controller)) {
         return OS_ENOTCONNECTED;
+    }
+    if (duringRestore != NULL) {
+        g_duringRestore = NULL;
+        __RunAsOtherJob(duringRestore);
     }
     g_driver.RestoreCalls++;
     if (g_driver.FailRestoreOnce) {
@@ -395,6 +480,7 @@ TestOwnerLifecycle(
     uint32_t                      stateConflict = __FindNode(tree, "state_conflict");
 
     DmDependencyInitialize();
+    g_dependencyLockAddress = &g_dependencyLock;
     memset(&consumer, 0, sizeof(consumer));
     consumer.Tree = tree;
     consumer.Node = pinctrl;
@@ -478,6 +564,162 @@ TestOwnerLifecycle(
     printf("pin controller owner lifecycle: passed\n");
 }
 
+// The controller requests of a driver, with the dependency lock that
+// DmConsumerRequest holds for them.
+static oserr_t
+__Control(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    enum OSIOCtlRequest          request,
+    _In_    uint32_t                     kinds)
+{
+    struct DeviceControllerRequest body = { .Kinds = kinds };
+    oserr_t                        status;
+
+    DmDependencyLock();
+    status = DmControllerControl(consumer, FAKE_DEVICE_ID, FAKE_PRINCIPAL, request, &body, sizeof(body));
+    DmDependencyUnlock();
+    return status;
+}
+
+// The controller's device during the case below, and its record.
+static struct DmDependencyConsumer* g_pendingConsumer;
+static struct DmController*         g_pendingRecord;
+static unsigned int                 g_pendingJobs;
+
+// The controller's device goes away while the disable restores a pin. The
+// restore is counted as a call in flight, so the record stays for it.
+static void
+__JobEndDuringRestore(void)
+{
+    DmDependencyLock();
+    CHECK(g_pendingRecord->CallsInFlight == 1);
+    DmControllerEnd(g_pendingConsumer);
+    DmControllerCollect();
+    CHECK(g_pendingConsumer->Controller == g_pendingRecord && g_pendingRecord->State == DmControllerEnded);
+    DmDependencyUnlock();
+    g_pendingJobs++;
+}
+
+// Only checks the count while the restore is out.
+static void
+__JobCheckRestoreCounted(void)
+{
+    DmDependencyLock();
+    CHECK(g_pendingRecord->CallsInFlight == 1);
+    DmDependencyUnlock();
+    g_pendingJobs++;
+}
+
+// Leaves the uart state applied without users, as a failed rollback does:
+// the second pin fails to apply, and the restore of the first pin fails.
+static void
+__LeavePendingState(
+    _In_ struct DmDependencyOwner*           owner,
+    _In_ const struct FdtPlatformDependency* dependency)
+{
+    void* token = NULL;
+
+    __ResetDriver();
+    g_driver.FailApplyAt = 1;
+    g_driver.ApplyStatus = OS_EDEVFAULT;
+    g_driver.FailRestoreOnce = 1;
+    g_driver.RestoreStatus = OS_EDEVFAULT;
+    CHECK(owner->Operations->Acquire(owner->Context, dependency, &token) == OS_EDEVFAULT);
+    CHECK(g_pendingRecord->PinStates != NULL && g_pendingRecord->PinStates->Users == 0);
+    CHECK(g_pendingRecord->PinStates->AppliedCount == 1);
+    __ResetDriver();
+}
+
+// A disable of the pin kind restores the pins that a failed rollback left
+// applied, without the dependency lock. The record counts the restore as a
+// call in flight on every path, and is not freed while it is out.
+static void
+TestPendingRestore(
+    _In_ const char* synthDtb)
+{
+    uint8_t*                     blob = NULL;
+    struct FdtTree*              tree = __LoadTree(synthDtb, &blob);
+    struct DmDependencyConsumer  consumer;
+    struct FdtPlatformDependency depUart;
+    struct DmDependencyOwner*    owner;
+    void*                        held = NULL;
+    void*                        other = NULL;
+    uint32_t                     pinctrl = __FindNode(tree, "pinctrl@1000");
+
+    memset(&consumer, 0, sizeof(consumer));
+    consumer.Tree = tree;
+    consumer.Node = pinctrl;
+    consumer.Name = "pinctrl@1000";
+    memset(&depUart, 0, sizeof(depUart));
+    depUart.Kind = FdtPlatformPins;
+    depUart.NodeOffset = pinctrl;
+    depUart.ArgumentCount = 1;
+    depUart.Arguments[0] = __FindNode(tree, "state_uart");
+    g_pendingConsumer = &consumer;
+
+    __ResetDriver();
+    CHECK(__Control(&consumer, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    g_pendingRecord = consumer.Controller;
+    owner = DmDependencyFindOwner(&depUart);
+    CHECK(owner != NULL);
+
+    // Failure path: the restore fails, the disable fails with it, the state
+    // stays, and the count is back to zero.
+    __LeavePendingState(owner, &depUart);
+    g_driver.FailRestoreOnce = 1;
+    g_driver.RestoreStatus = OS_EDEVFAULT;
+    g_pendingJobs = 0;
+    g_duringRestore = __JobCheckRestoreCounted;
+    CHECK(__Control(&consumer, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_PINS) == OS_EDEVFAULT);
+    CHECK(g_pendingJobs == 1 && g_pendingRecord->CallsInFlight == 0);
+    CHECK(consumer.Controller == g_pendingRecord && g_pendingRecord->PinStates != NULL);
+
+    // Success path: the restore runs, the count is back to zero, and the pin
+    // kind goes.
+    g_pendingJobs = 0;
+    g_duringRestore = __JobCheckRestoreCounted;
+    CHECK(__Control(&consumer, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    CHECK(g_pendingJobs == 1 && g_driver.RestoreCalls == 2 && consumer.Controller == NULL);
+    printf("pin restore of a disable counted on every path: passed\n");
+
+    // The controller ends while the restore is out. Collect keeps the record
+    // for the restore. Once the restore has returned, nothing uses the
+    // record any more and the disable frees it.
+    CHECK(__Control(&consumer, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    g_pendingRecord = consumer.Controller;
+    owner = DmDependencyFindOwner(&depUart);
+    CHECK(owner != NULL);
+    __LeavePendingState(owner, &depUart);
+    g_pendingJobs = 0;
+    g_duringRestore = __JobEndDuringRestore;
+    CHECK(__Control(&consumer, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    CHECK(g_pendingJobs == 1 && consumer.Controller == NULL && DmControllerNext(NULL) == NULL);
+    g_pendingRecord = NULL;
+    printf("a record with a pin restore in flight outlives its end: passed\n");
+
+    // A device that kept the owner gets no token from an ended controller,
+    // also for a state that another device holds and that needs no request.
+    // The holder's release then restores nothing.
+    __ResetDriver();
+    CHECK(__Control(&consumer, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    owner = DmDependencyFindOwner(&depUart);
+    CHECK(owner != NULL);
+    CHECK(__TestAcquire(owner, &depUart, &held) == OS_EOK && g_driver.ApplyCalls == 2);
+    DmDependencyLock();
+    DmControllerEnd(&consumer);
+    DmDependencyUnlock();
+    CHECK(__TestAcquire(owner, &depUart, &other) == OS_ENOTCONNECTED && other == NULL);
+    CHECK(__TestRelease(owner, held) == OS_EOK && g_driver.RestoreCalls == 0);
+    DmDependencyLock();
+    DmControllerCollect();
+    DmDependencyUnlock();
+    CHECK(consumer.Controller == NULL && DmControllerNext(NULL) == NULL);
+
+    FdtTreeRelease(tree);
+    free(blob);
+    printf("an ended pin controller hands out no token: passed\n");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -485,6 +727,7 @@ main(int argc, char** argv)
     TestBundledDtbs(argv[1], argv[2]);
     TestSyntheticStates(argv[3]);
     TestOwnerLifecycle(argv[3]);
+    TestPendingRestore(argv[3]);
     printf("pins controller tests: passed\n");
     return 0;
 }

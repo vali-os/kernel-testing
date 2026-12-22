@@ -18,8 +18,9 @@
  * Compiles the production kernel/memory/dma/iommu/boot-units.c and checks
  * how units are added, started and polled, and what the list answers about
  * a unit. Fake units stand in for the architecture's units, and the fakes of
- * boot_units_fakes.inc stand in for the shared start state, the fault worker
- * start and ThreadCreate, so the cases control every input and see every call.
+ * boot_units_fakes.inc stand in for the shared start state, ThreadCreate, and
+ * the clock, the sleep and the fault round of the fault loop, so the cases
+ * control every input and see every call.
  */
 
 #include <os/osdefs.h>

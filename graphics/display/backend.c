@@ -24,6 +24,12 @@
 // The first export ID of the fake grant tokens. Each storage adds its index.
 #define __TOKEN_EXPORT_BASE 1000U
 
+// The first export ID of the fake shared tokens. Each storage adds its index
+// times __SHARE_EXPORT_STEP and the number of its earlier shares, so a new
+// shared token differs from a revoked one.
+#define __SHARE_EXPORT_BASE 2000U
+#define __SHARE_EXPORT_STEP 100U
+
 static oserr_t
 __TakeFailure(
     _InOut_ oserr_t* failure)
@@ -122,6 +128,7 @@ __CreateImage(
     storageOut->Storage = storage;
     storageOut->Size = storage->Size;
     __FakeToken(backend->StorageCount, receiver, storage->Size, &storageOut->Token);
+    storage->Token = storageOut->Token;
     backend->StorageCount++;
     return OS_EOK;
 }
@@ -165,7 +172,71 @@ __DestroyImage(
     if (__HardwareReads(backend, storage)) {
         storage->FreedWhileShown++;
     }
+    if (storage->Share == DisplayTestShared) {
+        storage->FreedWhileShared++;
+    }
     storage->State = DisplayTestStorageFreed;
+    return OS_EOK;
+}
+
+/**
+ * @brief Makes a fake shared token: receiver Any, read and write, for the
+ * whole storage. Like __FakeToken it passes the field checks and grants
+ * nothing.
+ */
+static oserr_t
+__ShareImage(
+    _In_  void*                             device,
+    _In_  const struct DisplayImageStorage* imageStorage,
+    _Out_ GrantToken_t*                     tokenOut)
+{
+    struct DisplayTestBackend* backend = device;
+    struct DisplayTestStorage* storage = imageStorage->Storage;
+    uint32_t                   index = (uint32_t)(storage - backend->Storages);
+    GrantToken_t               token;
+    oserr_t                    status;
+
+    storage->ShareCalls++;
+    status = __TakeFailure(&backend->FailShare);
+    if (status != OS_EOK) {
+        return status;
+    }
+    assert(storage->State == DisplayTestStorageLive && storage->Share == DisplayTestNotShared);
+    memset(&token, 0, sizeof(token));
+    token.Version = GRANT_TOKEN_VERSION;
+    token.ExportGlobalHandleID = __SHARE_EXPORT_BASE + index * __SHARE_EXPORT_STEP + storage->ShareCalls;
+    token.ControlHandleID = token.ExportGlobalHandleID;
+    token.Options.ResourceType = GrantTokenResourceTypeSHM;
+    token.Options.TargetType = GrantTokenTargetTypeAny;
+    token.Options.TargetGlobalHandleID = UUID_INVALID;
+    token.Options.Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
+    token.Options.Data.SHM.Length = (uint32_t)storage->Size;
+    memset(token.Secret, (int)(0x80U + index), sizeof(token.Secret));
+    storage->SharedToken = token;
+    storage->Share = DisplayTestShared;
+    *tokenOut = token;
+    return OS_EOK;
+}
+
+static oserr_t
+__UnshareImage(
+    _In_ void*                             device,
+    _In_ const struct DisplayImageStorage* imageStorage,
+    _In_ const GrantToken_t*               token)
+{
+    struct DisplayTestBackend* backend = device;
+    struct DisplayTestStorage* storage = imageStorage->Storage;
+    oserr_t                    status;
+
+    storage->UnshareCalls++;
+    status = __TakeFailure(&backend->FailUnshare);
+    if (status != OS_EOK) {
+        return status;
+    }
+    // Only the token ShareImage made can be revoked, and only once.
+    assert(storage->Share == DisplayTestShared);
+    assert(token->ControlHandleID == storage->SharedToken.ControlHandleID);
+    storage->Share = DisplayTestNotShared;
     return OS_EOK;
 }
 
@@ -186,6 +257,27 @@ __AddList(
     list->ModeIndex = scanout != NULL ? scanout->ModeIndex : 0;
 }
 
+/**
+ * @brief Tells whether the backend refuses a new list of an output, see
+ * enum DisplayTestPendingRule.
+ */
+static bool
+__RefusesWhilePending(
+    _In_ struct DisplayTestBackend* backend,
+    _In_ uint32_t                   output)
+{
+    const struct DisplayTestOutput* hardware = &backend->Hardware[output];
+
+    if (backend->PendingRule != DisplayTestPendingRefused || hardware->ListCount == 0) {
+        return false;
+    }
+    if (hardware->Lists[hardware->ListCount - 1].Sequence <= hardware->TakenSequence) {
+        return false;
+    }
+    backend->BusyRefusals++;
+    return true;
+}
+
 static oserr_t
 __Apply(
     _In_ void*                        device,
@@ -200,6 +292,10 @@ __Apply(
     status = __TakeFailure(&backend->FailApply);
     if (status != OS_EOK) {
         return status;
+    }
+    assert(output < DISPLAY_TEST_OUTPUTS);
+    if (__RefusesWhilePending(backend, output)) {
+        return OS_EBUSY;
     }
     __AddList(backend, output, scanout, sequence);
     return OS_EOK;
@@ -220,16 +316,81 @@ __Present(
     if (status != OS_EOK) {
         return status;
     }
-    assert(scanout != NULL);
+    assert(scanout != NULL && output < DISPLAY_TEST_OUTPUTS);
+    if (__RefusesWhilePending(backend, output)) {
+        return OS_EBUSY;
+    }
     __AddList(backend, output, scanout, sequence);
     return OS_EOK;
 }
+
+static oserr_t
+__AttachRenderSource(
+    _In_ void*                                    device,
+    _In_ const struct DisplayRenderSourceRequest* request)
+{
+    struct DisplayTestBackend* backend = device;
+    oserr_t                    status;
+
+    status = __TakeFailure(&backend->FailAttach);
+    if (status != OS_EOK) {
+        return status;
+    }
+    backend->AttachCalls++;
+    backend->LastAttach = *request;
+    return OS_EOK;
+}
+
+static void
+__ReadRenderSource(
+    _In_  void*                         device,
+    _In_  void*                         context,
+    _Out_ struct DisplayRenderProgress* progressOut)
+{
+    struct DisplayTestSource* source = context;
+
+    (void)device;
+    assert(source->State == DisplayTestSourceLive);
+    source->ReadCalls++;
+    *progressOut = source->Progress;
+}
+
+static void
+__DestroyRenderSource(
+    _In_ void* device,
+    _In_ void* context)
+{
+    struct DisplayTestSource* source = context;
+
+    (void)device;
+    assert(source->State == DisplayTestSourceLive);
+    source->DestroyCalls++;
+    source->State = DisplayTestSourceDestroyed;
+}
+
+static void
+__PresentHeld(
+    _In_ void* device)
+{
+    struct DisplayTestBackend* backend = device;
+
+    backend->HeldCalls++;
+}
+
+static const struct DisplayRenderSourceOps g_renderOps = {
+    .Attach      = __AttachRenderSource,
+    .Read        = __ReadRenderSource,
+    .Destroy     = __DestroyRenderSource,
+    .PresentHeld = __PresentHeld
+};
 
 static const struct DisplayBackendOps g_backendOps = {
     .DescribeOutput = __DescribeOutput,
     .DescribeMode   = __DescribeMode,
     .CreateImage    = __CreateImage,
     .DestroyImage   = __DestroyImage,
+    .ShareImage     = __ShareImage,
+    .UnshareImage   = __UnshareImage,
     .Apply          = __Apply,
     .Present        = __Present
 };
@@ -254,9 +415,54 @@ DisplayTestBackendCalls(
 {
     struct DisplayBackend calls = {
         .Ops = &g_backendOps,
+        .RenderSources = &g_renderOps,
         .Device = backend
     };
     return calls;
+}
+
+struct DisplayTestSource*
+DisplayTestNewSource(
+    _In_ struct DisplayTestBackend* backend,
+    _In_ uint64_t                   sessionGeneration)
+{
+    struct DisplayTestSource* source;
+
+    assert(backend->SourceCount < DISPLAY_TEST_SOURCES);
+    source = &backend->Sources[backend->SourceCount++];
+    source->State = DisplayTestSourceLive;
+    source->Progress = (struct DisplayRenderProgress) {
+        .Changes = 1,
+        .State = DisplayRenderSessionOpen,
+        .SessionGeneration = sessionGeneration
+    };
+    return source;
+}
+
+void
+DisplayTestSourceSet(
+    _In_ struct DisplayTestSource* source,
+    _In_ uint64_t                  acceptedThrough,
+    _In_ uint64_t                  endedThrough)
+{
+    source->Progress.AcceptedThrough = acceptedThrough;
+    source->Progress.EndedThrough = endedThrough;
+    source->Progress.Changes++;
+}
+
+uint32_t
+DisplayTestLiveSources(
+    _In_ const struct DisplayTestBackend* backend)
+{
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = 0; i < backend->SourceCount; i++) {
+        if (backend->Sources[i].State == DisplayTestSourceLive) {
+            count++;
+        }
+    }
+    return count;
 }
 
 static oserr_t
@@ -321,6 +527,7 @@ DisplayTestBackendTake(
         hardware->Lists[i - taken] = hardware->Lists[i];
     }
     hardware->ListCount -= taken;
+    hardware->TakenSequence = sequence;
 }
 
 const struct DisplayTestList*
@@ -359,5 +566,6 @@ DisplayTestCheckStorages(
 
     for (i = 0; i < backend->StorageCount; i++) {
         assert(backend->Storages[i].FreedWhileShown == 0);
+        assert(backend->Storages[i].FreedWhileShared == 0);
     }
 }

@@ -19,7 +19,9 @@
  *   call, can fail each kind of call on request, and keeps a record of each
  *   storage it made, so a test can check that storage is freed exactly once
  *   and never while a list may still read it.
- * - Also the test double of the control check.
+ * - Also the test double of the control check, and a fake render source:
+ *   a progress record the test writes, which the backend's render source
+ *   calls read.
  */
 
 #ifndef __DISPLAY_TEST_BACKEND_H__
@@ -50,18 +52,36 @@ enum DisplayTestStorageState {
     DisplayTestStorageFreed
 };
 
+enum DisplayTestShareState {
+    DisplayTestNotShared,
+    DisplayTestShared
+};
+
 /**
  * One storage the backend made.
  * DestroyCalls: Every DestroyImage call for it, failed ones included.
  * FreedWhileShown: Counts the frees while a list of the hardware model could
  *                  still read it.
+ * Share: Whether its shared token exists. ShareImage makes it, UnshareImage
+ *        revokes it.
+ * ShareCalls, UnshareCalls: Every call for it, failed ones included.
+ * SharedToken: The last shared token ShareImage made for it.
+ * FreedWhileShared: Counts the frees while its shared token still existed.
+ * Token: The token CreateImage made for it, which only its receiver can
+ *        attach.
  */
 struct DisplayTestStorage {
     enum DisplayTestStorageState State;
     uint64_t                     Size;
     uint64_t                     Receiver;
+    GrantToken_t                 Token;
     uint32_t                     DestroyCalls;
     uint32_t                     FreedWhileShown;
+    enum DisplayTestShareState   Share;
+    uint32_t                     ShareCalls;
+    uint32_t                     UnshareCalls;
+    GrantToken_t                 SharedToken;
+    uint32_t                     FreedWhileShared;
 };
 
 // Lists the model of an output keeps: the one shown and those not taken.
@@ -81,10 +101,51 @@ struct DisplayTestList {
  * The model of the hardware of one output. Lists holds the list the
  * hardware shows first, then the lists it was given and has not taken, in
  * order. The hardware may read the storage of every one of them.
+ * TakenSequence: The sequence of the last list the hardware took, 0 before
+ *                the first.
  */
 struct DisplayTestOutput {
     struct DisplayTestList Lists[DISPLAY_TEST_LISTS];
     uint32_t               ListCount;
+    uint64_t               TakenSequence;
+};
+
+/**
+ * What the backend does with a list while the hardware has not taken the
+ * list before it.
+ * DisplayTestPendingAccepted: It accepts the list. The model keeps both.
+ * DisplayTestPendingRefused: Apply and Present answer OS_EBUSY, as
+ *     bcm-display does while its PendingAction is set
+ *     (modules/graphics/bcm-display/module/service.c). display-common sends
+ *     no list of a client while one is pending, so only the list of close
+ *     that turns the output off meets this.
+ */
+enum DisplayTestPendingRule {
+    DisplayTestPendingAccepted,
+    DisplayTestPendingRefused
+};
+
+// Fake render sources one test can make.
+#define DISPLAY_TEST_SOURCES 16U
+
+enum DisplayTestSourceState {
+    DisplayTestSourceUnused,
+    DisplayTestSourceLive,
+    DisplayTestSourceDestroyed
+};
+
+/**
+ * One fake render source: the progress record of a graphics session, as the
+ * test sets it.
+ * Progress: What Read returns.
+ * ReadCalls: Every Read of it. Read of a destroyed source stops the test.
+ * DestroyCalls: Every Destroy of it. A second Destroy stops the test.
+ */
+struct DisplayTestSource {
+    enum DisplayTestSourceState  State;
+    struct DisplayRenderProgress Progress;
+    uint32_t                     ReadCalls;
+    uint32_t                     DestroyCalls;
 };
 
 /**
@@ -93,23 +154,39 @@ struct DisplayTestOutput {
  * ShortStorage: When set, CreateImage makes storage one byte smaller than
  *               it was asked for, once.
  * Hardware: The model of each output.
+ * Sources: The fake render sources, made with DisplayTestNewSource.
+ * AttachCalls, LastAttach: Every successful Attach, and its last request.
+ * HeldCalls: Every PresentHeld.
+ * PendingRule: See enum DisplayTestPendingRule. Accepted after
+ *              DisplayTestBackendInitialize.
+ * BusyRefusals: Every list refused by PendingRule.
  */
 struct DisplayTestBackend {
-    struct DisplayOutputInfo  Outputs[DISPLAY_TEST_OUTPUTS];
-    struct DisplayMode        Modes[DISPLAY_TEST_OUTPUTS][DISPLAY_TEST_MODES];
-    struct DisplayTestStorage Storages[DISPLAY_TEST_STORAGES];
-    uint32_t                  StorageCount;
-    struct DisplayTestOutput  Hardware[DISPLAY_TEST_OUTPUTS];
-    uint32_t                  DescribeCalls;
-    uint32_t                  CreateCalls;
-    uint32_t                  ApplyCalls;
-    uint32_t                  PresentCalls;
-    oserr_t                   FailDescribe;
-    oserr_t                   FailCreate;
-    oserr_t                   FailDestroy;
-    oserr_t                   FailApply;
-    oserr_t                   FailPresent;
-    uint32_t                  ShortStorage;
+    struct DisplayOutputInfo          Outputs[DISPLAY_TEST_OUTPUTS];
+    struct DisplayMode                Modes[DISPLAY_TEST_OUTPUTS][DISPLAY_TEST_MODES];
+    struct DisplayTestStorage         Storages[DISPLAY_TEST_STORAGES];
+    uint32_t                          StorageCount;
+    struct DisplayTestOutput          Hardware[DISPLAY_TEST_OUTPUTS];
+    uint32_t                          DescribeCalls;
+    uint32_t                          CreateCalls;
+    uint32_t                          ApplyCalls;
+    uint32_t                          PresentCalls;
+    oserr_t                           FailDescribe;
+    oserr_t                           FailCreate;
+    oserr_t                           FailDestroy;
+    oserr_t                           FailShare;
+    oserr_t                           FailUnshare;
+    oserr_t                           FailApply;
+    oserr_t                           FailPresent;
+    uint32_t                          ShortStorage;
+    struct DisplayTestSource          Sources[DISPLAY_TEST_SOURCES];
+    uint32_t                          SourceCount;
+    uint32_t                          AttachCalls;
+    struct DisplayRenderSourceRequest LastAttach;
+    oserr_t                           FailAttach;
+    uint32_t                          HeldCalls;
+    enum DisplayTestPendingRule       PendingRule;
+    uint32_t                          BusyRefusals;
 };
 
 /**
@@ -132,11 +209,37 @@ DisplayTestBackendInitialize(
     _Out_ struct DisplayTestBackend* backend);
 
 /**
- * @brief The backend calls with backend as their device.
+ * @brief The backend calls with backend as their device, the render source
+ * calls included.
  */
 struct DisplayBackend
 DisplayTestBackendCalls(
     _In_ struct DisplayTestBackend* backend);
+
+/**
+ * @brief Makes a live fake render source of a graphics session with this
+ * generation. Its state is Open and no job was accepted yet.
+ */
+struct DisplayTestSource*
+DisplayTestNewSource(
+    _In_ struct DisplayTestBackend* backend,
+    _In_ uint64_t                   sessionGeneration);
+
+/**
+ * @brief Sets the request IDs of a fake source, and counts one change.
+ */
+void
+DisplayTestSourceSet(
+    _In_ struct DisplayTestSource* source,
+    _In_ uint64_t                  acceptedThrough,
+    _In_ uint64_t                  endedThrough);
+
+/**
+ * @brief Counts the fake render sources that are live.
+ */
+uint32_t
+DisplayTestLiveSources(
+    _In_ const struct DisplayTestBackend* backend);
 
 /**
  * @brief The control check with control as its context.
@@ -179,7 +282,8 @@ DisplayTestLiveStorages(
 
 /**
  * @brief Checks every storage: freed at most once, never while a list
- * showed it. Aborts the test otherwise.
+ * showed it and never while its shared token existed. Aborts the test
+ * otherwise.
  */
 void
 DisplayTestCheckStorages(

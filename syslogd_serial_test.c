@@ -56,7 +56,7 @@
 #define PORT_A_DRIVER 41
 #define PORT_B        50
 #define PORT_B_DRIVER 51
-#define SERIAL_ID     ((uint8_t)(SERVICE_CTT_SERIAL_ID & 0xFF))
+#define SERIAL_ID     SERVICE_CTT_SERIAL_ID
 
 #define MAX_READS 16
 #define WIRE_SIZE 8192
@@ -231,7 +231,7 @@ int
 sys_device_get_devices_by_protocol(
     _In_ gracht_client_t*               client,
     _In_ struct gracht_message_context* context,
-    _In_ const uint8_t                  protocolId)
+    _In_ const uint16_t                 protocolId)
 {
     CHECK(client == GetGrachtClient());
     CHECK(__Target(context) == DEVICED_ID);
@@ -480,9 +480,10 @@ usched_cnd_timedwait(
 
     switch (event) {
         case WAIT_EVENT_OTHER_PROTOCOL:
-            // A device of another contract is never taken as a port. The
-            // device is port A, so a mistake shows up as writes to it.
-            SerialOutputPortFound(PORT_A, PORT_A_DRIVER, (uint8_t)(SERIAL_ID + 1));
+            // A device of another contract is never taken as a port, also
+            // when its ID has the same low byte as the serial ID. The device
+            // is port A, so a mistake shows up as writes to it.
+            SerialOutputPortFound(PORT_A, PORT_A_DRIVER, (uint16_t)(SERIAL_ID ^ 0x0100));
             break;
         case WAIT_EVENT_PORT_B:
             SerialOutputPortFound(PORT_B, PORT_B_DRIVER, SERIAL_ID);

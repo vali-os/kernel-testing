@@ -3,7 +3,8 @@
  *
  * Host tests compiling modules/graphics/bcm-display/module/storage.c unchanged
  * against mock DDK and OS stubs. Covers both scattered IOMMU backing and
- * contiguous device-pool backing, grant tokens, rollback and retryable free.
+ * contiguous device-pool backing, grant tokens, the shared token of
+ * share_image, rollback and retryable free.
  */
 
 #include <assert.h>
@@ -402,12 +403,82 @@ __TestContiguousLifecycleAndRollback(void)
     assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, BCM_DISPLAY_MAX_IMAGE_BYTES + 1ULL, 77U, &storage) == OS_EINVALPARAMS);
 }
 
+/**
+ * The shared token of an image: receiver Any, read and write, the whole
+ * storage, made from the storage of either backing. A failed create leaves
+ * the output alone, an image whose release started is refused, and the
+ * revoke passes on its result.
+ */
+static void
+__TestShare(void)
+{
+    struct DMAContext          dma = { .Flags = DMA_CONTEXT_TRANSLATED };
+    struct DisplayImageStorage scattered = { 0 };
+    struct DisplayImageStorage contiguous = { 0 };
+    struct BcmDisplayImage*    image;
+    GrantToken_t               token;
+    GrantToken_t               untouched;
+    uint32_t                   creates;
+
+    __ResetMock();
+    assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, 5000U, 42U, &scattered) == OS_EOK);
+    image = scattered.Storage;
+    creates = g_mock.GrantCreateCalls;
+    assert(BcmDisplayStorageShare(image, &token) == OS_EOK);
+    assert(g_mock.GrantCreateCalls == creates + 1U);
+    assert(g_mock.LastGrantHandle == 101U);
+    assert(g_mock.LastGrantOptions.ResourceType == GrantTokenResourceTypeSHM);
+    assert(g_mock.LastGrantOptions.TargetType == GrantTokenTargetTypeAny);
+    assert(g_mock.LastGrantOptions.TargetGlobalHandleID == UUID_INVALID);
+    assert(g_mock.LastGrantOptions.Scope == (GrantTokenScopeRead | GrantTokenScopeWrite));
+    assert(g_mock.LastGrantOptions.Data.SHM.Offset == 0U);
+    assert(g_mock.LastGrantOptions.Data.SHM.Length == scattered.Size);
+    assert(g_mock.LastGrantOptions.Flags == 0U);
+    assert(token.ControlHandleID == 303U);
+
+    // The revoke passes on its result. The token stays valid on failure.
+    g_mock.GrantRevokeStatus = OS_EUNKNOWN;
+    assert(BcmDisplayStorageUnshare(&token) == OS_EUNKNOWN);
+    g_mock.GrantRevokeStatus = OS_EOK;
+    assert(BcmDisplayStorageUnshare(&token) == OS_EOK);
+    assert(BcmDisplayStorageUnshare(NULL) == OS_EINVALPARAMS);
+
+    // A failed create writes nothing to the output.
+    memset(&untouched, 0x5C, sizeof(untouched));
+    token = untouched;
+    g_mock.GrantCreateStatus = OS_EOOM;
+    assert(BcmDisplayStorageShare(image, &token) == OS_EOOM);
+    assert(memcmp(&token, &untouched, sizeof(token)) == 0);
+    g_mock.GrantCreateStatus = OS_EOK;
+    assert(BcmDisplayStorageShare(NULL, &token) == OS_EINVALPARAMS);
+    assert(BcmDisplayStorageShare(image, NULL) == OS_EINVALPARAMS);
+
+    // An image whose release has started gets no new token.
+    g_mock.ShmReleaseStatus = OS_EUNKNOWN;
+    assert(BcmDisplayStorageDestroy(image) == OS_EUNKNOWN);
+    creates = g_mock.GrantCreateCalls;
+    assert(BcmDisplayStorageShare(image, &token) == OS_EINVALPARAMS);
+    assert(g_mock.GrantCreateCalls == creates);
+    g_mock.ShmReleaseStatus = OS_EOK;
+    assert(BcmDisplayStorageDestroy(image) == OS_EOK);
+
+    // Device pool storage is shared through the storage of its buffer.
+    dma.Flags = 0U;
+    assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingContiguous, 4096U, 42U, &contiguous) == OS_EOK);
+    assert(BcmDisplayStorageShare(contiguous.Storage, &token) == OS_EOK);
+    assert(g_mock.LastGrantHandle == 202U);
+    assert(g_mock.LastGrantOptions.TargetType == GrantTokenTargetTypeAny);
+    assert(BcmDisplayStorageUnshare(&token) == OS_EOK);
+    assert(BcmDisplayStorageDestroy(contiguous.Storage) == OS_EOK);
+}
+
 int
 main(void)
 {
     __TestSelectBacking();
     __TestScatteredLifecycleAndRetry();
     __TestContiguousLifecycleAndRollback();
+    __TestShare();
     printf("storage_test: PASSED\n");
     return 0;
 }

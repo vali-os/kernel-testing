@@ -12,6 +12,10 @@
 //   Context State Error. Reset Endpoint and a Configure Endpoint that drops
 //   and adds an endpoint set its toggle back to 0. The endpoint state is
 //   written to the output device context, where the driver reads it.
+// - Enable Slot gives slot MODEL_SLOT. Disable Slot for slot 0 is answered
+//   with Slot Not Enabled Error. Enable Slot, Address Device and Disable Slot
+//   can be made to fail with a chosen completion code, and every Disable
+//   Slot can be made to get no completion (HangDisableSlot).
 // Included by xhci_dma_manager_test.c, which runs the real common manager.
 
 extern int g_testWarningLines;
@@ -22,8 +26,13 @@ extern int g_testSleeps;
 #define MODEL_SLOT     1
 #define MODEL_CONTEXT  64
 
-// Slot Not Enabled Error (xHCI 6.4.5), the answer to a command for slot 0.
-#define MODEL_SLOT_NOT_ENABLED 11
+// Completion codes (xHCI 6.4.5): USB Transaction Error, TRB Error, No Slots
+// Available Error, and Slot Not Enabled Error, the answer to a command for
+// slot 0.
+#define MODEL_TRANSACTION_ERROR 4
+#define MODEL_TRB_ERROR         5
+#define MODEL_NO_SLOTS          9
+#define MODEL_SLOT_NOT_ENABLED  11
 
 struct __ModelEndpoint {
     int State;
@@ -49,6 +58,15 @@ static struct {
     // With AbortBeforeStart and the stuck command at entry 0: the ring stops
     // on the Link TRB before it, and Command Ring Stopped names the Link TRB.
     int       StopAtLink;
+    // Every Disable Slot gets no completion, wherever it is on the ring.
+    int       HangDisableSlot;
+    // When not 0, the completion code of every Enable Slot, Address Device
+    // or Disable Slot of a slot that is not 0.
+    uint32_t  EnableSlotCode;
+    uint32_t  AddressDeviceCode;
+    uint32_t  DisableSlotCode;
+    // The slot ID of the last Disable Slot the model ran.
+    uint8_t   LastDisabledSlot;
     int       Aborts;
     int       Doorbells;
     int       ContextStateErrors;
@@ -156,13 +174,24 @@ __ModelExecute(
                 code = XHCI_TRB_COMPLETION_CONTEXT_STATE_ERROR;
             }
             break;
+        case XHCI_TRB_TYPE_ENABLE_SLOT:
+            if (g_model.EnableSlotCode != 0) {
+                code = g_model.EnableSlotCode;
+            }
+            break;
         case XHCI_TRB_TYPE_ADDRESS_DEVICE:
             CHECK(g_model.InputAddCount < 8);
             g_model.InputAdd[g_model.InputAddCount++] = input[1];
+            if (g_model.AddressDeviceCode != 0) {
+                code = g_model.AddressDeviceCode;
+            }
             break;
         case XHCI_TRB_TYPE_DISABLE_SLOT:
+            g_model.LastDisabledSlot = (uint8_t)XHCI_TRB_SLOT_ID(control);
             if (XHCI_TRB_SLOT_ID(control) == 0) {
                 code = MODEL_SLOT_NOT_ENABLED;
+            } else if (g_model.DisableSlotCode != 0) {
+                code = g_model.DisableSlotCode;
             }
             break;
         case XHCI_TRB_TYPE_CONFIGURE_ENDPOINT:
@@ -208,13 +237,25 @@ __ModelRun(void)
             g_model.Dequeue = 0;
             continue;
         }
-        if (g_model.Dequeue == g_model.Hang && (type != XHCI_TRB_TYPE_NOOP_COMMAND || g_model.NoopHangs)) {
+        if ((g_model.Dequeue == g_model.Hang || (g_model.HangDisableSlot && type == XHCI_TRB_TYPE_DISABLE_SLOT)) &&
+            (type != XHCI_TRB_TYPE_NOOP_COMMAND || g_model.NoopHangs)) {
             break;
         }
         __ModelEventSlot(g_model.Dequeue, __ModelExecute(control),
             type == XHCI_TRB_TYPE_NOOP_COMMAND ? 0 : MODEL_SLOT);
         g_model.Dequeue++;
     }
+}
+
+// Whether the command at the model's dequeue position is a published Disable
+// Slot that gets no completion (HangDisableSlot).
+static bool
+__ModelDisableSlotHangs(void)
+{
+    uint32_t control = g_cancelController.CommandRing.Trbs[g_model.Dequeue].Control;
+
+    return g_model.HangDisableSlot && ((control & XHCI_TRB_CONTROL_CYCLE) ? 1 : 0) == g_model.Cycle &&
+        XHCI_TRB_CONTROL_TYPE_GET(control) == XHCI_TRB_TYPE_DISABLE_SLOT;
 }
 
 static bool
@@ -249,7 +290,7 @@ __ModelWrite(
 
     // The ring stops after the command that runs now, which completes with
     // Command Aborted, or before it, which then runs when the ring restarts.
-    if (g_model.Dequeue == g_model.Hang && !g_model.AbortBeforeStart) {
+    if ((g_model.Dequeue == g_model.Hang || __ModelDisableSlotHangs()) && !g_model.AbortBeforeStart) {
         if (g_model.AbortSkipsCommand) {
             // No completion for the stuck command.
         } else if (g_model.AbortAfterSuccess) {
@@ -388,8 +429,12 @@ __TestCommandTimeoutEachType(void)
     XhciController_t* controller = &g_cancelController;
     volatile reg32_t* crcr;
     uint16_t          hang;
+    int               lines;
 
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        // A Disable Slot prints no line of its own: its detach prints one
+        // when it gives up.
+        lines = commands[i].Type == XHCI_COMMAND_DISABLE_SLOT ? 0 : 1;
         __ModelSetup();
         memset(&g_modelOut, 0, sizeof(g_modelOut));
         g_modelOut.SlotId = MODEL_SLOT;
@@ -412,7 +457,7 @@ __TestCommandTimeoutEachType(void)
         __Tick(5);
         CHECK(g_model.Aborts == 0 && g_testErrorLines == 0);
         __Tick(1);
-        CHECK(g_model.Aborts == 1 && g_testErrorLines == 1);
+        CHECK(g_model.Aborts == 1 && g_testErrorLines == lines);
         crcr = __ModelCrcr();
         CHECK((crcr[0] & XHCI_OP_CRCR_COMMAND_ABORT) && !(crcr[0] & XHCI_OP_CRCR_RING_RUNNING));
         CHECK((crcr[0] & ~0x3FU) == (uint32_t)(controller->CommandRing.DeviceBase + hang * sizeof(XhciTrb_t)));
@@ -430,7 +475,7 @@ __TestCommandTimeoutEachType(void)
                 break;
             case XHCI_COMMAND_DISABLE_SLOT:
                 // The detach tries the Disable Slot again from the monitor.
-                CHECK(g_modelDevice.DetachPending == 0);
+                CHECK(g_modelDevice.DetachPending == 0 && g_modelDevice.DisableSlotFailures == 1);
                 break;
             default:
                 CHECK(g_modelOut.State == XHCI_ENDPOINT_FAILED);
@@ -442,9 +487,9 @@ __TestCommandTimeoutEachType(void)
         __ModelDeliver();
         CHECK(controller->CommandRing.Used == 0 && controller->Commands[hang].Type == XHCI_COMMAND_NONE);
         CHECK(!g_modelOther.HubConfiguration.Pending && g_modelOther.HubConfiguration.Status == OS_EOK);
-        CHECK(g_testErrorLines == 1 && controller->State == XHCI_CONTROLLER_RUNNING);
+        CHECK(g_testErrorLines == lines && controller->State == XHCI_CONTROLLER_RUNNING);
         __Tick(10);
-        CHECK(g_model.Aborts == 1 && g_testErrorLines == 1);
+        CHECK(g_model.Aborts == 1 && g_testErrorLines == lines);
         __ModelTeardown();
     }
     puts("xHCI commands: every command type without a completion is aborted after 5 ticks, the next one runs passed");
@@ -858,14 +903,23 @@ __TestLateEnableSlot(void)
     CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 1);
     CHECK(controller->CommandRing.Used == 0 && g_testErrorLines == 1);
 
-    // A second command of the same device that times out (a detach retries
-    // its Disable Slot) is aborted too, without a second line.
+    // A Disable Slot of the same device that times out is aborted too,
+    // without a line: its detach prints one only when it gives up.
     g_model.AbortAfterSuccess = 0;
     g_model.Hang = controller->CommandRing.EnqueueIndex;
     g_modelDevice.DetachPending = 0xFF;
     __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_DISABLE_SLOT, XHCI_TRB_TYPE_DISABLE_SLOT, 0);
     __Tick(6);
     CHECK(g_model.Aborts == 2 && g_testErrorLines == 1 && g_modelDevice.DetachPending == 0);
+    __ModelDeliver();
+    CHECK(controller->CommandRing.Used == 0);
+
+    // Another command of the same device that times out prints no second
+    // line: the device has printed its line.
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    __SubmitCommand(&g_modelDevice, NULL, XHCI_COMMAND_STOP_ENDPOINT, XHCI_TRB_TYPE_STOP_ENDPOINT, 2);
+    __Tick(6);
+    CHECK(g_model.Aborts == 3 && g_testErrorLines == 1);
     __ModelDeliver();
     CHECK(controller->CommandRing.Used == 0);
     __ModelTeardown();
@@ -1088,6 +1142,324 @@ __TestDetachDuringToggleReset(void)
     puts("xHCI endpoint reset: a detach waits for the reset and goes on when it completes passed");
 }
 
+static reg64_t             g_modelDcbaa[2];
+static XhciPortRegisters_t g_modelPorts[8];
+
+// Creates a device the way the first transfer to root port 3 does
+// (XhciDeviceEnsure): its contexts and its default endpoint are allocated,
+// Enable Slot is queued, and the transfer is the device's first transfer.
+// The transfer is kept out of the manager's queues, so only the driver
+// answers it. Port 3 is connected and enabled, so a detach would stop the
+// endpoints of a device that has a slot. Slot MODEL_SLOT is free.
+static XhciDevice_t*
+__ModelEnsureDevice(
+    _Out_ UsbManagerTransfer_t* transfer)
+{
+    XhciController_t* controller = &g_cancelController;
+    XhciEndpoint_t*   endpoint;
+    XhciDevice_t*     device = NULL;
+
+    memset(g_modelDcbaa, 0, sizeof(g_modelDcbaa));
+    memset((void*)g_modelPorts, 0, sizeof(g_modelPorts));
+    g_modelPorts[3].StatusControl = XHCI_PORT_STATUS_CONNECTED | XHCI_PORT_STATUS_ENABLED;
+    controller->Slots[MODEL_SLOT] = NULL;
+    controller->DCBaa = g_modelDcbaa;
+    controller->Ports = g_modelPorts;
+    controller->Base.PortCount = 8;
+    *transfer = (UsbManagerTransfer_t) {
+        .Type = USBTRANSFER_TYPE_CONTROL, .Direction = USBTRANSFER_DIRECTION_IN,
+        .Speed = USBSPEED_FULL, .MaxPacketSize = 8, .Address = { .PortAddress = 3 }
+    };
+    endpoint = XhciEndpointGetOrCreate(controller, transfer);
+    CHECK(endpoint != NULL && endpoint->DeviceContextIndex == 1);
+    CHECK(XhciDeviceEnsure(controller, transfer, endpoint, &device) == OS_EINCOMPLETE);
+    CHECK(device != NULL && device->InitTransfer == transfer && device->State == XHCI_DEVICE_ENABLE_PENDING);
+    return device;
+}
+
+// A device is detached while its Enable Slot is queued. The detach answers
+// the first transfer at once and queues nothing: no Disable Slot for slot 0,
+// and no Stop Endpoint, though the port is still enabled. The device stays
+// DETACHING until the Enable Slot completes. With Success the slot is
+// recorded, no Address Device is sent, and Disable Slot is queued for that
+// slot, after which the device is released. When the Enable Slot fails,
+// times out or names a slot that another device holds, the device has no
+// slot and is released at once, without Disable Slot.
+static void
+__TestDetachDuringEnableSlot(void)
+{
+    XhciController_t*    controller = &g_cancelController;
+    UsbManagerTransfer_t transfer;
+    XhciDevice_t*        device;
+    int                  maps;
+
+    for (int result = 0; result < 4; result++) {
+        __ModelSetup();
+        maps = g_maps;
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        g_model.HangDisableSlot = 1;
+        device = __ModelEnsureDevice(&transfer);
+        CHECK(g_maps == maps + 3 && controller->CommandRing.Used == 1);
+
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        CHECK(device->State == XHCI_DEVICE_DETACHING && device->SlotId == 0 && device->InitTransfer == NULL);
+        CHECK(transfer.State == USBTRANSFER_STATE_CLEANUP && transfer.ResultCode == USBTRANSFERCODE_INVALID);
+        UsbManagerForgetTransferWork(&transfer);
+        CHECK(controller->CommandRing.Used == 1 && controller->Devices.head == &device->Header);
+
+        if (result == 0) {
+            g_model.Hang = -1;
+            __ModelRun();
+            __ModelDeliver();
+            CHECK(device->State == XHCI_DEVICE_DETACHING && device->SlotId == MODEL_SLOT);
+            CHECK(controller->Slots[MODEL_SLOT] == device && g_model.Executed[XHCI_TRB_TYPE_ADDRESS_DEVICE] == 0);
+            CHECK(controller->CommandRing.Used == 1);
+            CHECK(controller->Commands[controller->CommandRing.DequeueIndex].Type == XHCI_COMMAND_DISABLE_SLOT);
+            g_model.HangDisableSlot = 0;
+            __ModelRun();
+            __ModelDeliver();
+            CHECK(g_model.LastDisabledSlot == MODEL_SLOT && controller->Slots[MODEL_SLOT] == NULL);
+        } else if (result == 1) {
+            g_model.EnableSlotCode = MODEL_NO_SLOTS;
+            g_model.Hang = -1;
+            __ModelRun();
+            __ModelDeliver();
+        } else if (result == 2) {
+            __Tick(6);
+            CHECK(g_model.Aborts == 1 && controller->Devices.head == NULL);
+            __ModelDeliver();
+        } else {
+            controller->Slots[MODEL_SLOT] = &g_modelOther;
+            g_model.Hang = -1;
+            __ModelRun();
+            __ModelDeliver();
+            CHECK(controller->Slots[MODEL_SLOT] == &g_modelOther);
+        }
+        CHECK(controller->Devices.head == NULL && controller->XhciEndpoints.head == NULL);
+        CHECK(controller->CommandRing.Used == 0 && g_maps == maps);
+        CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == (result == 0 ? 1 : 0));
+        CHECK(g_model.Executed[XHCI_TRB_TYPE_STOP_ENDPOINT] == 0 && g_model.Executed[XHCI_TRB_TYPE_ADDRESS_DEVICE] == 0);
+        CHECK(g_testErrorLines == (result == 1 || result == 2 ? 1 : 0));
+        __ModelTeardown();
+    }
+    puts("xHCI detach: held while Enable Slot is queued, then Disable Slot for the real slot or release at once "
+         "passed");
+}
+
+// A device is detached while its Address Device (SET_ADDRESS) is queued, and
+// the port is gone, so Disable Slot is queued behind it at once. The
+// SET_ADDRESS transfer is answered at the detach. Whether the Address Device
+// then succeeds or fails, the device stays DETACHING. The first Disable Slot
+// fails, and the monitor sends it again, which it only does for a device that
+// is still DETACHING. A failed Disable Slot prints no line.
+static void
+__TestDetachDuringAddressDevice(void)
+{
+    XhciController_t*    controller = &g_cancelController;
+    UsbManagerTransfer_t transfer;
+    UsbManagerTransfer_t setAddress;
+    XhciDevice_t*        device;
+    int                  maps;
+
+    for (int fail = 0; fail < 2; fail++) {
+        __ModelSetup();
+        maps = g_maps;
+        device = __ModelEnsureDevice(&transfer);
+        __ModelDeliver();
+        CHECK(device->State == XHCI_DEVICE_DEFAULT && device->SlotId == MODEL_SLOT && device->InitTransfer == NULL);
+
+        g_modelPorts[3].StatusControl = 0;
+        setAddress = transfer;
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        CHECK(XhciDeviceSetAddress(controller, device, &setAddress, 5) == OS_EINCOMPLETE);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        CHECK(device->AddressTransfer == NULL && setAddress.State == USBTRANSFER_STATE_CLEANUP &&
+              setAddress.ResultCode == USBTRANSFERCODE_INVALID);
+        UsbManagerForgetTransferWork(&setAddress);
+        CHECK(controller->CommandRing.Used == 2);
+
+        g_model.AddressDeviceCode = fail ? MODEL_TRANSACTION_ERROR : 0;
+        g_model.DisableSlotCode = MODEL_TRB_ERROR;
+        g_model.Hang = -1;
+        __ModelRun();
+        __ModelDeliver();
+        CHECK(device->State == XHCI_DEVICE_DETACHING && device->DisableSlotFailures == 1);
+        CHECK(controller->CommandRing.Used == 0 && controller->RecoveryPending);
+
+        g_model.DisableSlotCode = 0;
+        __Tick(1);
+        __ModelDeliver();
+        CHECK(controller->Devices.head == NULL && g_maps == maps);
+        CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 2 && g_testErrorLines == fail);
+        __ModelTeardown();
+    }
+    puts("xHCI detach: a completion of Address Device leaves the device DETACHING passed");
+}
+
+// Slot Not Enabled Error on Disable Slot means the slot is off already. The
+// detach counts it as done: the device is released, without a retry or a
+// line.
+static void
+__TestDisableSlotNotEnabled(void)
+{
+    XhciController_t*    controller = &g_cancelController;
+    UsbManagerTransfer_t transfer;
+    XhciDevice_t*        device;
+    int                  maps;
+
+    __ModelSetup();
+    maps = g_maps;
+    device = __ModelEnsureDevice(&transfer);
+    __ModelDeliver();
+    CHECK(device->State == XHCI_DEVICE_DEFAULT);
+    g_modelPorts[3].StatusControl = 0;
+    g_model.DisableSlotCode = MODEL_SLOT_NOT_ENABLED;
+    CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+    __ModelDeliver();
+    CHECK(controller->Devices.head == NULL && controller->Slots[MODEL_SLOT] == NULL && g_maps == maps);
+    CHECK(!controller->RecoveryPending && g_testErrorLines == 0);
+    __Tick(2);
+    CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 1);
+    __ModelTeardown();
+    puts("xHCI detach: Slot Not Enabled on Disable Slot counts as done passed");
+}
+
+// Moves the device and endpoint of a recovery fixture to the heap, as the
+// release of a device frees them, and gives the device its contexts.
+static XhciDevice_t*
+__RecoveryDeviceOnHeap(
+    _In_ struct __RecoveryFixture* fixture,
+    _In_ UsbManagerTransfer_t*     transfer,
+    _In_ reg64_t*                  dcbaa)
+{
+    XhciController_t*         controller = &g_cancelController;
+    XhciDevice_t*             device = malloc(sizeof(*device));
+    XhciEndpoint_t*           endpoint = malloc(sizeof(*endpoint));
+    XhciTransferDescriptor_t* descriptor = transfer->RootElement;
+
+    CHECK(device != NULL && endpoint != NULL);
+    *device = fixture->Device;
+    *endpoint = fixture->Endpoint;
+    endpoint->Device = device;
+    device->Endpoints[3] = endpoint;
+    descriptor->Endpoint = endpoint;
+    list_construct(&controller->Devices);
+    list_construct(&controller->XhciEndpoints);
+    ELEMENT_INIT(&device->Header, 0, device);
+    ELEMENT_INIT(&endpoint->Header, 0, endpoint);
+    list_append(&controller->Devices, &device->Header);
+    list_append(&controller->XhciEndpoints, &endpoint->Header);
+    controller->Slots[1] = device;
+    controller->DCBaa = dcbaa;
+    CHECK(XhciDmaAllocate((struct DMAContext*)42, 4096, &device->DeviceContextDMA,
+        &device->DeviceContextDeviceAddress, NULL) == OS_EOK);
+    CHECK(XhciDmaAllocate((struct DMAContext*)42, 4096, &device->InputContextDMA,
+        &device->InputContextDeviceAddress, NULL) == OS_EOK);
+    dcbaa[1] = device->DeviceContextDeviceAddress;
+    return device;
+}
+
+// Disable Slot keeps failing: XHCI_DISABLE_SLOT_ATTEMPTS attempts, one per
+// monitor tick, then the detach gives up with one error line, whether the
+// command fails with an error code or times out. The slot stays reserved,
+// no command reaches it again, and the lookups by address no longer find
+// the device or its endpoint. A transfer the controller cannot reach (it
+// stalled before the detach) is answered at once. A transfer still on the
+// hardware keeps its buffer until the controller is given up. Teardown then
+// frees the contexts and the ring of the device.
+static void
+__TestDisableSlotGivenUp(void)
+{
+    struct __RecoveryFixture fixture;
+    UsbManagerTransfer_t     transfer;
+    XhciController_t*        controller = &g_cancelController;
+    XhciDevice_t*            device;
+    XhciEndpoint_t*          endpoint;
+    reg64_t                  dcbaa[2] = { 0 };
+    XhciTrb_t                trb = { 0 };
+    unsigned int             notifications;
+
+    for (int timeouts = 0; timeouts < 2; timeouts++) {
+        __InitializeRecovery(&fixture, &transfer, false);
+        if (!timeouts) {
+            // The transfer stalls: the endpoint halts, and the controller
+            // has no TRB of it to run.
+            __CompleteRecoveryTransfer(&transfer, 6);
+            CHECK(transfer.State == USBTRANSFER_STATE_STALLED && !transfer.Dma.HardwareActive);
+        }
+        device = __RecoveryDeviceOnHeap(&fixture, &transfer, dcbaa);
+        endpoint = device->Endpoints[3];
+        memset(&g_model, 0, sizeof(g_model));
+        memset((void*)&g_modelRegisters, 0, sizeof(g_modelRegisters));
+        g_model.Hang = -1;
+        g_model.AbortWorks = 1;
+        controller->OpRegisters = &g_modelRegisters;
+        g_volatileWriteModel = __ModelWrite;
+        g_testErrorLines = 0;
+        g_testWarningLines = 0;
+        notifications = g_notifications;
+
+        // The port is gone (RootPort 0), so no endpoint is stopped and
+        // Disable Slot is queued at once.
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        for (unsigned int attempt = 1; attempt <= 3; attempt++) {
+            CHECK(controller->CommandRing.Used == 1);
+            CHECK(controller->Commands[controller->CommandRing.DequeueIndex].Type == XHCI_COMMAND_DISABLE_SLOT);
+            if (timeouts) {
+                // The fixture's doorbell is not the model's, so the command
+                // never runs. The abort's Command Aborted frees its entry.
+                __Tick(6);
+                CHECK(g_model.Aborts == (int)attempt);
+                __CompleteRecoveryCommand(XHCI_TRB_COMPLETION_COMMAND_ABORTED);
+                g_model.EventCount = 0;
+            } else {
+                __CompleteRecoveryCommand(MODEL_TRB_ERROR);
+            }
+            CHECK(device->DisableSlotFailures == attempt && g_testErrorLines == (attempt == 3 ? 1 : 0));
+            if (attempt < 3) {
+                CHECK(device->State == XHCI_DEVICE_DETACHING);
+                if (!timeouts) {
+                    CHECK(controller->CommandRing.Used == 0 && controller->RecoveryPending);
+                    __Tick(1);
+                }
+            }
+        }
+
+        CHECK(device->State == XHCI_DEVICE_DETACH_FAILED && controller->CommandRing.Used == 0);
+        CHECK(controller->Slots[1] == device && dcbaa[1] == device->DeviceContextDeviceAddress);
+        __Tick(10);
+        CHECK(controller->CommandRing.Used == 0 && g_testErrorLines == 1 && g_testWarningLines == 0);
+        CHECK(XhciCommandSubmit(controller, device, NULL, XHCI_COMMAND_DISABLE_SLOT, &trb) == OS_EBUSY);
+        CHECK(__DeviceGet(controller, &transfer.Address) == NULL);
+        CHECK(__DeviceGetByUsbAddress(controller, device->UsbAddress) == NULL);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_ENOENT);
+        CHECK(XhciEndpointGetForTransfer(controller, &transfer) == NULL);
+        CHECK(XhciEndpointGet(controller, &transfer.Address) == NULL);
+        controller->Base.State.Phase = USB_CONTROLLER_READY;
+        CHECK(HCIConfigureHub(&controller->Base, device->UsbAddress, 4, 0) == OS_ENOENT);
+        controller->Base.State.Phase = 0;
+
+        if (timeouts) {
+            // The controller may still write to the buffer of the transfer
+            // on the hardware, so it is kept until the controller stops.
+            CHECK(transfer.Dma.HardwareActive && transfer.Dma.DeviceOwned);
+            CHECK(endpoint->Pending.head != NULL && g_notifications == notifications);
+            __ControllerFailed(controller, "the test gives the controller up");
+            CHECK(g_testErrorLines == 2);
+        }
+        CHECK(endpoint->Pending.head == NULL && !transfer.Dma.HardwareActive && !transfer.Dma.DeviceOwned);
+        CHECK(g_notifications == notifications + 1 && g_lastResult == USBTRANSFERCODE_CANCELLED && g_destroyed == 1);
+
+        CHECK(XhciEndpointDestroyAll(controller) == OS_EOK && XhciDeviceDestroyAll(controller) == OS_EOK);
+        CHECK(controller->Devices.head == NULL && controller->Slots[1] == NULL);
+        g_volatileWriteModel = NULL;
+        CHECK(XhciRingDestroy(&controller->CommandRing) == OS_EOK);
+        CHECK(g_maps == 0 && g_bounceBuffers == 0);
+    }
+    puts("xHCI detach: Disable Slot tried 3 times then given up with one line, slot and memory kept until "
+         "teardown passed");
+}
+
 static void
 __TestCommandsAndResets(void)
 {
@@ -1107,4 +1479,8 @@ __TestCommandsAndResets(void)
     __TestConfigureEndpointsInTurn();
     __TestDetachWithoutSlot();
     __TestDetachDuringToggleReset();
+    __TestDetachDuringEnableSlot();
+    __TestDetachDuringAddressDevice();
+    __TestDisableSlotNotEnabled();
+    __TestDisableSlotGivenUp();
 }

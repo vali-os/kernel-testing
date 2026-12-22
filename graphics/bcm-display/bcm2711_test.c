@@ -26,7 +26,7 @@ __TestProbeRejectsZeroAndShortWindow(void)
     struct BcmDisplayHw*          hw = NULL;
     enum BcmDisplayScalerStepping stepping = 0;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
     TestRegModelFillConfig(&model, &cfg);
     assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
 
@@ -82,7 +82,7 @@ __TestFullLifecycle(void)
     uint32_t active = 0;
     uint32_t dlistBase;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
     model.Scaler.Words[HVS5_DISPCTRL / 4U] = HVS5_DISPCTRL_ENABLE;
     model.Scaler.Words[HVS5_DISPID / 4U] = 0x00000050U;
     // Simulate active boot firmware pipeline on PV2 -> channel 0.
@@ -139,9 +139,12 @@ __TestFullLifecycle(void)
     assert((__Rd(&model.Pv, PV2_INTEN) & PV2_INT_VFP_START) != 0U);
     assert((__Rd(&model.Pv, PV2_VCONTROL) & PV2_VCONTROL_VIDEN) != 0U);
 
-    // Verify AVI InfoFrame was written into slot 2 (0x48) and enabled.
+    // Verify AVI InfoFrame was written into slot 2 (0x48) and enabled. The
+    // slot was idle before the write and sends the packet after it, so
+    // neither wait for the slot logs a line.
     assert((__Rd(&model.Packet, 0x48U) & 0xFFU) == BCM_DISPLAY_AVI_INFOFRAME_TYPE);
     assert((__Rd(&model.Hdmi, HDMI5_RAM_PACKET_CONFIG) & (1U << 2)) != 0U);
+    assert(!TestRegModelLogContains(&model, "AVI packet"));
 
     // Present second frame on alternate slot with ARGB8888 and >32-bit rejected.
     plane.DeviceAddress = 0x100000000ULL;
@@ -189,7 +192,7 @@ __TestIdleBootPipelineAndWaitsOnlyWarn(void)
     };
     uint32_t slot = 0;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
     model.AutoReady = false;
     TestRegModelFillConfig(&model, &cfg);
     assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
@@ -203,15 +206,17 @@ __TestIdleBootPipelineAndWaitsOnlyWarn(void)
     // Present while off must return OS_EBUSY.
     assert(hw->Ops->Present(hw, &plane, &slot) == OS_EBUSY);
 
-    // Without AutoReady neither the HDMI active bit nor the FIFO recenter
-    // done bit is ever set. Linux only warns about both and goes on, so the
-    // output must come up, with the AVI InfoFrame written and one warning
-    // line for each wait.
+    // Without AutoReady the HDMI active bit, the status bit of the AVI
+    // packet slot and the FIFO recenter done bit are never set. Linux only
+    // warns about each and goes on, so the output must come up, with the AVI
+    // InfoFrame written and one warning line for each wait.
     assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOn);
     assert(model.Packet.WriteCount != 0U);
     assert((__Rd(&model.Hdmi, HDMI5_RAM_PACKET_CONFIG) & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0U);
     assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 scheduler did not report active"));
+    assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 did not send the AVI packet within 100 ms"));
+    assert(!TestRegModelLogContains(&model, "still sends the old AVI packet"));
     assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 FIFO recenter did not report done"));
     assert(hw->Ops->DisableOutput(hw) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOff);
@@ -234,6 +239,102 @@ __TestIdleBootPipelineAndWaitsOnlyWarn(void)
     TestRegModelDestroy(&model);
 }
 
+// The video start writes HD_VID_CTL twice. The first write sets the video
+// enable bit together with the colour clear bit (CLRRGB) and the frame
+// counter reset. Both act once and read back as 0 on the BCM2711. The second
+// write only clears the blank pixel bit. It must not carry CLRRGB or the
+// frame counter reset again: on the Pi 4 a second CLRRGB with the video
+// enable bit set stops the output for good (board runs of 2026-12-20).
+static void
+__TestVideoStartWritesPulseBitsOnce(void)
+{
+    struct TestRegModel           model;
+    struct BcmDisplayHwConfig     cfg;
+    struct BcmDisplayHw*          hw = NULL;
+    enum BcmDisplayScalerStepping stepping = 0;
+    struct BcmDisplayPlane        plane = {
+        .Format = DisplayFormatXrgb8888,
+        .Width = 1920U,
+        .Height = 1080U,
+        .Stride = 1920U * 4U,
+        .DeviceAddress = 0x3E400000ULL
+    };
+    const uint32_t pulseBits = HDMI5_HD_VID_CTL_CLRRGB | HDMI5_HD_VID_CTL_FRAME_RST;
+    uint32_t       slot = 0;
+
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
+    model.Scaler.Words[HVS5_DISPCTRL / 4U] = HVS5_DISPCTRL_ENABLE;
+    model.Scaler.Words[HVS5_DISPID / 4U] = 0x00000050U;
+    // The encoder is stopped and its blank pixel bit is set, as a stop
+    // leaves it.
+    model.Hd.Words[HDMI5_HD_VID_CTL / 4U] = HDMI5_HD_VID_CTL_BLANKPIX;
+    model.HdVidCtlPulseBits = pulseBits;
+
+    TestRegModelFillConfig(&model, &cfg);
+    assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
+    assert(hw->Ops->ProbeScaler(hw, &stepping) == OS_EOK);
+    assert(hw->Ops->DisableBootPipeline(hw) == OS_EOK);
+    assert(hw->Ops->InitScaler(hw) == OS_EOK);
+    assert(model.HdVidCtlWriteCount == 0U);
+
+    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(model.HdVidCtlWriteCount == 2U);
+    assert((model.HdVidCtlWrites[0] & HDMI5_HD_VID_CTL_ENABLE) != 0U);
+    assert((model.HdVidCtlWrites[0] & pulseBits) == pulseBits);
+    assert((model.HdVidCtlWrites[1] & HDMI5_HD_VID_CTL_ENABLE) != 0U);
+    assert((model.HdVidCtlWrites[1] & pulseBits) == 0U);
+    assert((model.HdVidCtlWrites[1] & HDMI5_HD_VID_CTL_BLANKPIX) == 0U);
+    assert((__Rd(&model.Hd, HDMI5_HD_VID_CTL) & HDMI5_HD_VID_CTL_BLANKPIX) == 0U);
+    assert(!TestRegModelAnyOutOfBounds(&model));
+
+    assert(hw->Ops->DisableOutput(hw) == OS_EOK);
+    hw->Ops->Destroy(hw);
+    TestRegModelDestroy(&model);
+}
+
+// The HDMI block keeps sending the old packet of the AVI slot after the slot
+// was switched off. The packet memory must not change under it, so the
+// InfoFrame is not written and the slot stays off. As in Linux
+// (vc4_hdmi_write_infoframe) the start goes on and the output comes up.
+static void
+__TestBusyPacketSlotGetsNoInfoFrame(void)
+{
+    struct TestRegModel           model;
+    struct BcmDisplayHwConfig     cfg;
+    struct BcmDisplayHw*          hw = NULL;
+    enum BcmDisplayScalerStepping stepping = 0;
+    struct BcmDisplayPlane        plane = {
+        .Format = DisplayFormatXrgb8888,
+        .Width = 1920U,
+        .Height = 1080U,
+        .Stride = 1920U * 4U,
+        .DeviceAddress = 0x3E400000ULL
+    };
+    uint32_t slot = 0;
+
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
+    model.Scaler.Words[HVS5_DISPCTRL / 4U] = HVS5_DISPCTRL_ENABLE;
+    model.Scaler.Words[HVS5_DISPID / 4U] = 0x00000050U;
+    model.PacketSlotsStuck = true;
+
+    TestRegModelFillConfig(&model, &cfg);
+    assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
+    assert(hw->Ops->ProbeScaler(hw, &stepping) == OS_EOK);
+    assert(hw->Ops->DisableBootPipeline(hw) == OS_EOK);
+    assert(hw->Ops->InitScaler(hw) == OS_EOK);
+
+    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->OutputState == BcmDisplayOutputOn);
+    assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 still sends the old AVI packet after 100 ms"));
+    assert(model.Packet.WriteCount == 0U);
+    assert(__Rd(&model.Hdmi, HDMI5_RAM_PACKET_CONFIG) == HDMI5_RAM_PACKET_ENABLE);
+    assert(!TestRegModelAnyOutOfBounds(&model));
+
+    assert(hw->Ops->DisableOutput(hw) == OS_EOK);
+    hw->Ops->Destroy(hw);
+    TestRegModelDestroy(&model);
+}
+
 static void
 __TestGrantedClockRatesAreLogged(void)
 {
@@ -250,7 +351,7 @@ __TestGrantedClockRatesAreLogged(void)
     char     expected[TEST_LOG_LINE_BYTES];
     uint32_t slot = 0;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
     model.ClockExtraHz = 1234U;
     TestRegModelFillConfig(&model, &cfg);
     assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
@@ -279,7 +380,7 @@ __CreateReadyBackend(
     struct BcmDisplayHw*          hw = NULL;
     enum BcmDisplayScalerStepping stepping = 0;
 
-    TestRegModelInit(model);
+    TestRegModelInit(model, BcmDisplaySoCBcm2711);
     model->Scaler.Words[HVS5_DISPCTRL / 4U] = HVS5_DISPCTRL_ENABLE;
     model->Scaler.Words[HVS5_DISPID / 4U] = 0x00000050U;
     model->Pv.Words[PV2_CONTROL / 4U] = PV2_CONTROL_EN;
@@ -475,7 +576,7 @@ __TestDumpStateOnlyReads(void)
     struct BcmDisplayHwState  state;
     uint32_t                  writes;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2711);
     model.AutoReady = false;
     model.Scaler.Words[HVS5_DISPCTRLX(0) / 4U] = 0x87800438U;
     model.Scaler.Words[HVS5_DISPSTATX(0) / 4U] = 0x20000000U;
@@ -577,6 +678,8 @@ main(void)
     __TestAviChecksumAndFields();
     __TestFullLifecycle();
     __TestIdleBootPipelineAndWaitsOnlyWarn();
+    __TestVideoStartWritesPulseBitsOnce();
+    __TestBusyPacketSlotGetsNoInfoFrame();
     __TestGrantedClockRatesAreLogged();
     __TestFailedEnableStopsOutput();
     __TestFailedStopKeepsStarting();

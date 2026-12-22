@@ -16,6 +16,8 @@
 #include <ddk/time.h>
 #include <stdbool.h>
 
+#include "reset_fake.h"
+
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 // Model of the GEM register file.
@@ -267,15 +269,21 @@ PhyReadLink(
     return OS_EOK;
 }
 
+// PHY setups, each of which checks that the reset pulse came first.
+static unsigned g_phyResets;
+
 oserr_t
 PhyInitialize(
     _InOut_ PhyDevice_t*                              phy,
     _In_    MdioBus_t*                                bus,
-    _In_    const struct DeviceEthernetConfiguration* configuration)
+    _In_    const EthernetFirmware_t* configuration)
 {
     uint16_t value;
 
     // The PHY is reached through the GEM's MDIO port, so it must work here.
+    // Its reset pulse, 5 ms on the Pi 5 tree, must have ended before.
+    CHECK(g_resetSleepFails || ResetFakeIsPulse(5000, 0));
+    g_phyResets++;
     phy->Bus = bus;
     CHECK(MdioRead(bus, PHY_ID1, &value) == OS_EOK);
     CHECK(bus->Address == configuration->PhyAddress);
@@ -300,6 +308,9 @@ struct __Property {
 };
 static struct __Property g_properties[4];
 static unsigned          g_propertyCount;
+// The position of "pclk" in clock-names, or UINT32_MAX when the node names
+// no pclk.
+static uint32_t          g_pclkPosition;
 static const uint8_t     g_eight[] = { 8 };
 static const uint8_t     g_word[] = { 0, 0, 0, 8 };
 
@@ -319,6 +330,24 @@ __SetProperties(
     if (writeFill) {
         g_properties[g_propertyCount++] = (struct __Property) { RP1_GEM_AXI_WRITE_FILL_PROPERTY, g_eight, 0 };
     }
+}
+
+oserr_t
+DeviceFirmwareNodeStringIndex(
+    _In_  const DeviceFirmwareNode_t* node,
+    _In_  const char*                 name,
+    _In_  const char*                 entry,
+    _Out_ uint32_t*                   index,
+    _Out_ uint32_t*                   count)
+{
+    (void)node;
+    CHECK(!strcmp(name, "clock-names") && !strcmp(entry, "pclk"));
+    if (g_pclkPosition == UINT32_MAX) {
+        return OS_ENOENT;
+    }
+    *index = g_pclkPosition;
+    *count = 4;
+    return OS_EOK;
 }
 
 const uint8_t*
@@ -372,11 +401,10 @@ enum __Failure {
 };
 
 static enum __Failure g_failure;
-static struct DeviceEthernetConfiguration g_configuration;
+static EthernetFirmware_t g_configuration;
 static uint64_t g_pclkHz = 200000000U;
 static unsigned g_prepares;
 static unsigned g_stops;
-static unsigned g_phyResets;
 static unsigned g_maps;
 static unsigned g_unmaps;
 static unsigned g_nodeReads;
@@ -385,12 +413,15 @@ static int      g_stopFails;
 static int      g_unmapFails;
 static unsigned g_deviceStarts;
 
+// The GEM reads one level below its node, where its PHY sits, and has no
+// MDIO node between them.
 oserr_t
-DeviceEthernetGetConfiguration(
-    _In_  uuid_t                              device,
-    _Out_ struct DeviceEthernetConfiguration* configuration)
+EthernetFirmwareRead(
+    _In_  uuid_t                         device,
+    _In_  const EthernetFirmwareRules_t* rules,
+    _Out_ EthernetFirmware_t*            configuration)
 {
-    CHECK(device == 7);
+    CHECK(device == 7 && rules != NULL && rules->Depth == 1 && rules->MdioCompatible == NULL);
     if (g_failure == FailConfiguration) {
         return OS_EPROTOCOL;
     }
@@ -456,7 +487,7 @@ DeviceClockGetRate(
     _In_  uint32_t  index,
     _Out_ uint64_t* hz)
 {
-    CHECK(device == 7 && index == RP1_GEM_PCLK_INDEX && g_prepares > g_stops);
+    CHECK(device == 7 && index == g_pclkPosition && g_prepares > g_stops);
     if (g_failure == FailClock) {
         return OS_ENOTSUPPORTED;
     }
@@ -504,16 +535,11 @@ DeviceIoRelease(
     return OS_EOK;
 }
 
-oserr_t
-DeviceEthernetResetPhy(
-    _In_ uuid_t device)
+// The line requests need a prepared device.
+static int
+__LinePrepared(void)
 {
-    CHECK(device == 7 && g_prepares > g_stops);
-    if (g_failure == FailPhyReset) {
-        return OS_EDEVFAULT;
-    }
-    g_phyResets++;
-    return OS_EOK;
+    return g_prepares > g_stops;
 }
 
 // Device addresses in the model are CPU addresses moved up by this offset,
@@ -976,14 +1002,24 @@ __ResetFixture(void)
     g_device.CompatibleLength = sizeof(compatibles);
     memcpy(g_device.Compatibles, compatibles, sizeof(compatibles));
 
-    g_configuration = (struct DeviceEthernetConfiguration) {
-        .Version = 1,
+    // The Pi 5 tree: phy-reset-gpios of the MAC with phy-reset-duration 5
+    // (ms), and no post delay.
+    g_configuration = (EthernetFirmware_t) {
         .PhyAddress = 1,
-        .Mode = DeviceEthernetRgmiiId,
+        .Mode = EthernetPhyModeRgmiiId,
         .MacPresent = 1,
-        .Mac = { 0x2c, 0xcf, 0x67, 0x01, 0x02, 0x03 }
+        .Mac = { 0x2c, 0xcf, 0x67, 0x01, 0x02, 0x03 },
+        .Reset = {
+            .Source = EthernetResetMacNode,
+            .Line = { .Device = 7, .Depth = 1, .NodeIndex = 0, .Property = "phy-reset-gpios" },
+            .AssertUs = 5000,
+            .DeassertUs = 0
+        }
     };
+    ResetFakeClear();
+    g_resetLineAllowed = __LinePrepared;
     __SetProperties(1, 1, 1);
+    g_pclkPosition = 0;
     g_failure = FailNone;
     g_pclkHz = 200000000U;
     g_prepares = g_stops = g_phyResets = g_maps = g_unmaps = 0;
@@ -1387,6 +1423,8 @@ __TestCreate(void)
     CHECK(controller->Axi.Fields == (RP1_GEM_AXI_READ_PIPE | RP1_GEM_AXI_WRITE_PIPE | RP1_GEM_AXI_WRITE_FILL));
     CHECK(g_nodeReads == 1 && g_nodeDestroys == 1);
     CHECK(g_prepares == 1 && g_maps == 1 && g_phyResets == 1);
+    CHECK(g_resetLine.Device == 7 && g_resetLine.Depth == 1 && g_resetLine.NodeIndex == 0);
+    CHECK(g_resetLine.Entry == 0 && !strcmp(g_resetLine.Property, "phy-reset-gpios"));
     CHECK(!memcmp(controller->Mac, g_configuration.Mac, sizeof(controller->Mac)));
     CHECK(g_registers[RP1_GEM_NCR / 4] == RP1_GEM_NCR_MPE);
     CHECK(g_registers[RP1_GEM_AMP / 4] == (0x0808 | RP1_GEM_AMP_AW2B_FILL));
@@ -1417,10 +1455,13 @@ static void
 __TestCreateFailures(void)
 {
     Rp1GemController_t* controller;
+    uint64_t            start;
 
     for (enum __Failure failure = FailConfiguration; failure < FailCount; failure++) {
         __ResetFixture();
         g_failure = failure;
+        // The pulse's first line request fails.
+        g_resetOutputStatus = failure == FailPhyReset ? OS_EDEVFAULT : OS_EOK;
         controller = calloc(1, sizeof(Rp1GemController_t));
         CHECK(controller != NULL);
         CHECK(Rp1GemControllerCreate(controller, &g_device.Base) != OS_EOK);
@@ -1435,9 +1476,67 @@ __TestCreateFailures(void)
         free(controller);
     }
 
+    // The bundled trees name pclk first. A tree that names it third has its
+    // rate read from clock 2, the clock that is pclk.
+    __ResetFixture();
+    g_pclkPosition = 2;
+    controller = calloc(1, sizeof(Rp1GemController_t));
+    CHECK(controller != NULL);
+    CHECK(Rp1GemControllerCreate(controller, &g_device.Base) == OS_EOK);
+    CHECK(controller->PclkIndex == 2 && controller->MdcDivider == RP1_GEM_MDC_DIV96);
+    CHECK(Rp1GemControllerDestroy(controller) == OS_EOK);
+    free(controller);
+
+    // A node without pclk in clock-names is refused before the device is
+    // prepared.
+    __ResetFixture();
+    g_pclkPosition = UINT32_MAX;
+    controller = calloc(1, sizeof(Rp1GemController_t));
+    CHECK(controller != NULL);
+    CHECK(Rp1GemControllerCreate(controller, &g_device.Base) == OS_ENOENT && g_prepares == 0);
+    CHECK(g_nodeReads == g_nodeDestroys);
+    CHECK(Rp1GemControllerDestroy(controller) == OS_EOK);
+    free(controller);
+
+    // A failed release of the line fails the start the same way, after the
+    // assert wait, and the PHY is not touched.
+    __ResetFixture();
+    g_resetSetStatus = OS_ETIMEOUT;
+    controller = calloc(1, sizeof(Rp1GemController_t));
+    CHECK(controller != NULL);
+    CHECK(Rp1GemControllerCreate(controller, &g_device.Base) == OS_ETIMEOUT);
+    CHECK(g_resetEventCount == 3 && g_resetEvents[2].Call == ResetFakeSet && g_phyResets == 0);
+    CHECK(Rp1GemControllerDestroy(controller) == OS_EOK && g_stops == g_prepares);
+    free(controller);
+
+    // Without a reset line nothing is sent, and the PHY is set up all the
+    // same.
+    __ResetFixture();
+    g_configuration.Reset.Source = EthernetResetNone;
+    controller = calloc(1, sizeof(Rp1GemController_t));
+    CHECK(controller != NULL);
+    g_resetSleepFails = 1;
+    CHECK(Rp1GemControllerCreate(controller, &g_device.Base) == OS_EOK);
+    CHECK(g_resetEventCount == 0 && g_phyResets == 1);
+    CHECK(Rp1GemControllerDestroy(controller) == OS_EOK);
+    free(controller);
+
+    // When the job cannot sleep, the pulse busy-waits the whole 5 ms between
+    // the two line levels instead.
+    __ResetFixture();
+    g_resetSleepFails = 1;
+    controller = calloc(1, sizeof(Rp1GemController_t));
+    CHECK(controller != NULL);
+    start = g_time;
+    CHECK(Rp1GemControllerCreate(controller, &g_device.Base) == OS_EOK);
+    CHECK(g_resetEventCount == 2 && g_resetEvents[0].Call == ResetFakeOutput && g_resetEvents[1].Call == ResetFakeSet);
+    CHECK(g_time - start >= 5000 && g_phyResets == 1);
+    CHECK(Rp1GemControllerDestroy(controller) == OS_EOK);
+    free(controller);
+
     // Wiring the driver cannot run is refused before the device is prepared.
     __ResetFixture();
-    g_configuration.Mode = DeviceEthernetRgmii;
+    g_configuration.Mode = EthernetPhyModeRgmii;
     controller = calloc(1, sizeof(Rp1GemController_t));
     CHECK(Rp1GemControllerCreate(controller, &g_device.Base) == OS_ENOTSUPPORTED && g_prepares == 0);
     CHECK(Rp1GemControllerDestroy(controller) == OS_EOK);

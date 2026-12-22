@@ -62,9 +62,9 @@ MUTATIONS = (
      "            return OS_ECANCELLED;\n        }",
      "    while (message->State == GENI_MESSAGE_RUNNING) {"),
     ("CLKD row ignored", "timing.c",
-     "        if (answer.I2cClocks[i].BusKhz == __FAST_MODE_KHZ) {", "        if (0) {"),
+     "        if (rows[i].BusKhz == __FAST_MODE_KHZ) {", "        if (0) {"),
     ("first CLKD row taken", "timing.c",
-     "        if (answer.I2cClocks[i].BusKhz == __FAST_MODE_KHZ) {", "        if (1) {"),
+     "        if (rows[i].BusKhz == __FAST_MODE_KHZ) {", "        if (1) {"),
     ("unusable CLKD row taken", "timing.c",
      "            if (GeniTimingValid(&candidate)) {", "            if (1) {"),
     ("interrupt setup holds the lock", "controller.c",
@@ -114,8 +114,30 @@ MUTATIONS = (
     ("start error lost", "controller.c",
      "        return stopStatus;\n    }\n    if (startStatus != OS_EOK) {\n        return startStatus;\n    }",
      "        return stopStatus;\n    }"),
-    ("no queue bound", "controller.c",
-     "    if (controller->Waiting >= __WAITING_LIMIT) {", "    if (0) {"),
+    # The places are an array of GENI_WAITING_LIMIT entries, so a removed
+    # check would write past it, which the sanitizer reports first. A limit
+    # far above what the case fills stands for no limit.
+    ("no queue bound", "geni-i2c.h",
+     "#define GENI_WAITING_LIMIT      8U", "#define GENI_WAITING_LIMIT      64U"),
+    ("queue bound one too high", "geni-i2c.h",
+     "#define GENI_WAITING_LIMIT      8U", "#define GENI_WAITING_LIMIT      9U"),
+    ("no bound per caller", "controller.c",
+     "        __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER) {", "        0) {"),
+    ("bound per caller one too high", "geni-i2c.h",
+     "#define GENI_WAITING_PER_CALLER 4U", "#define GENI_WAITING_PER_CALLER 5U"),
+    ("bound per caller one too low", "geni-i2c.h",
+     "#define GENI_WAITING_PER_CALLER 4U", "#define GENI_WAITING_PER_CALLER 3U"),
+    ("callers without credentials not counted", "controller.c",
+     "        __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER) {",
+     "        (transfer->Caller != 0 && __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER)) {"),
+    ("caller not read from the message", "service.c",
+     "    return security->principal;", "    return 0;"),
+    ("place not given back when the call gets the bus", "controller.c",
+     "    __StopWaiting(controller, caller);\n",
+     "    if (status != OS_EOK) {\n        __StopWaiting(controller, caller);\n    }\n"),
+    ("place not given back when the wait runs out", "controller.c",
+     "    __StopWaiting(controller, caller);\n",
+     "    if (status != OS_EBUSY) {\n        __StopWaiting(controller, caller);\n    }\n"),
     ("no time limit on the bus wait", "controller.c",
      "        if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Bus == GENI_BUS_BUSY) {",
      "        usched_cnd_wait(&controller->Changed, &g_lock);\n        if (0) {"),
@@ -133,6 +155,36 @@ MUTATIONS = (
      "    if (__SHMTransferLength(&transfer) < readLength) {", "    if (0) {"),
     ("reserved address accepted", "service.c",
      "    if (address < __ADDRESS_FIRST || address > __ADDRESS_LAST) {", "    if (0) {"),
+)
+
+# The CLKD evaluation (stage S6b of the deviced work that reversed I11).
+MUTATIONS += (
+    ("CLKD fields in the wrong order", "timing.c",
+     "#define __CLKD_HIGH        5U\n#define __CLKD_LOW         6U",
+     "#define __CLKD_HIGH        6U\n#define __CLKD_LOW         5U"),
+    ("CLKD fields counted from 0", "timing.c",
+     "#define __CLKD_SOURCE_KHZ  1U\n#define __CLKD_BUS_KHZ     2U",
+     "#define __CLKD_SOURCE_KHZ  0U\n#define __CLKD_BUS_KHZ     1U"),
+    ("the row of zeroes does not end the table", "timing.c",
+     "        if (row.SourceKhz == 0 && row.BusKhz == 0) {\n            break;",
+     "        if (row.SourceKhz == 0 && row.BusKhz == 0) {\n            continue;"),
+    ("a row of eight integers is read", "timing.c",
+     "package->Length != __CLKD_FIELDS) {", "package->Length < __CLKD_FIELDS) {"),
+    ("an integer over 32 bits is read", "timing.c",
+     "        if (status != OS_EOK || value > UINT32_MAX) {", "        if (status != OS_EOK) {"),
+    ("a missing CLKD fails the start", "timing.c",
+     "            DEBUG(\"geni-i2c: %s: the device has no CLKD, Linux's row is used\", path);\n"
+     "            status = OS_EOK;",
+     "            DEBUG(\"geni-i2c: %s: the device has no CLKD, Linux's row is used\", path);"),
+    ("a timed out CLKD fails the start", "timing.c",
+     "        case OS_ETIMEOUT:\n        case OS_EBUSY:\n", "        case OS_EBUSY:\n"),
+    ("a refused request keeps the defaults", "timing.c",
+     "        default:\n            break;\n    }\n    free(call);",
+     "        default:\n            status = OS_EOK;\n            break;\n    }\n    free(call);"),
+    ("the evaluation comes after the first register read", "controller.c",
+     "    GeniEngineReadIdentity(&controller->Registers, identity);\n",
+     "    GeniEngineReadIdentity(&controller->Registers, identity);\n"
+     "    (void)GeniTimingQuery(controller->DeviceId, controller->Path, &controller->Timing);\n"),
 )
 
 
@@ -161,7 +213,9 @@ def host_flags(output, generated):
     shims = output / "shims"
     shims.mkdir(exist_ok=True)
     (shims / "event.h").write_text('#include "' + str(ROOT / "librt/libc/include/event.h") + '"\n')
-    flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-DVALI", "-DTESTING", "-pthread",
+    # MOLLENOS selects the Vali security context in gracht/types.h, whose
+    # principal the driver reads as the caller of a transfer.
+    flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-DVALI", "-DMOLLENOS", "-DTESTING", "-pthread",
              "-DSERVICEAPI=static inline", "-DSERVICEABI=",
              # The event descriptor calls are faked. Renaming them keeps the
              # host's own read, close and ioctl, which the sanitizers use.
@@ -227,6 +281,9 @@ def run_test(flags, driver, generated, binary, environment):
     sources = [str(ROOT / "testing/qcom_geni_i2c_test.c")]
     sources += [str(driver / source) for source in TEST_SOURCES]
     sources.append(str(ROOT / "librt/libds/list.c"))
+    # The builders and readers of the CLKD evaluation, used by the driver and
+    # by the test's answer.
+    sources.append(str(ROOT / "librt/libddk/devices/acpi-evaluate.c"))
     # The generated bindings are not held to the driver's warning rules.
     for name in ("ctt_i2c_service_client", "ctt_i2c_service_server", "ctt_driver_service_server"):
         objectFile = binary.parent / (name + ".o")

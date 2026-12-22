@@ -68,11 +68,12 @@ add_dependencies(display-clients contract_servers)
 target_include_directories(display-clients SYSTEM PUBLIC ${DISPLAY_GENERATED_DIR})
 target_link_libraries(display-clients PUBLIC gracht_static Threads::Threads)
 
-# The test backend, the host transport and the client side of the tests.
-add_library(display-test-fixture STATIC backend.c transport.c fixture.c log.c)
+# The test backend, the fake session handles, the host transport and the
+# client side of the tests.
+add_library(display-test-fixture STATIC backend.c handles.c transport.c fixture.c log.c)
 target_link_libraries(display-test-fixture PUBLIC display-common display-clients)
 
-set(DISPLAY_TESTS sessions images states lifetime)
+set(DISPLAY_TESTS sessions images states lifetime shares renders handles)
 foreach(TEST ${DISPLAY_TESTS})
     add_executable(display-${TEST}-test ${TEST}_test.c)
     target_link_libraries(display-${TEST}-test PRIVATE display-test-fixture)
@@ -81,7 +82,51 @@ foreach(TEST ${DISPLAY_TESTS})
     list(APPEND DISPLAY_TARGETS display-${TEST}-test)
 endforeach()
 
-foreach(TARGET display-common display-test-fixture ${DISPLAY_TARGETS})
+# The display client of Mesa for Vali (librt/mesa/src/vali), built for the
+# host and run against display-common over the fixture's socket. Its sources
+# are compiled unchanged, except vali_display_link.c and vali_link.c, which
+# need the Vali IPC link: mesa_transport.c supplies the transport, and
+# os_host.c the libos calls the client makes. VALI_DIR may point at a copy of
+# the sources, so the mutation check of display_test.py can change the copy.
+set(MESA_ROOT ${VALI_ROOT}/librt/mesa)
+set(VALI_DIR ${MESA_ROOT}/src/vali CACHE PATH "Sources of Mesa's shared Vali client code")
+add_library(display-mesa-client STATIC
+    ${VALI_DIR}/vali_clock.c
+    ${VALI_DIR}/vali_display.c
+    ${VALI_DIR}/vali_display_event.c
+    ${VALI_DIR}/vali_display_service.c)
+# Mesa's headers are not held to this harness's warning rules, so they are
+# system headers here. The client's own headers are not.
+target_include_directories(display-mesa-client PUBLIC ${VALI_DIR})
+target_include_directories(display-mesa-client SYSTEM PUBLIC ${MESA_ROOT}/include ${MESA_ROOT}/src)
+target_compile_definitions(display-mesa-client PUBLIC HAVE_PTHREAD HAVE_STRUCT_TIMESPEC)
+target_link_libraries(display-mesa-client PUBLIC display-clients display-mesa-pieces)
+
+# The Mesa pieces the client uses: its time functions, and the logging
+# stand-in of the V3D device layer's tests, which counts the errors. They are
+# not held to this harness's warning rules.
+add_library(display-mesa-pieces STATIC
+    ${MESA_ROOT}/src/c11/impl/time.c
+    ${VALI_ROOT}/testing/graphics/v3d_vali_log.c)
+target_include_directories(display-mesa-pieces PUBLIC ${MESA_ROOT}/include ${MESA_ROOT}/src)
+target_compile_definitions(display-mesa-pieces PUBLIC HAVE_PTHREAD HAVE_STRUCT_TIMESPEC)
+
+add_executable(display-mesa-client-test mesa_client_test.c mesa_transport.c os_host.c)
+target_link_libraries(display-mesa-client-test PRIVATE display-test-fixture display-mesa-client)
+# The subscribe rule of the Vali link (mesa_transport.h) and the reply of an
+# older display module (mesa_client_test.c) sit between Gracht, the service
+# and the wire.
+target_link_options(display-mesa-client-test PRIVATE
+    -Wl,--wrap=gracht_control_subscribe_invocation
+    -Wl,--wrap=gracht_control_unsubscribe_invocation
+    -Wl,--wrap=gracht_server_send_event
+    -Wl,--wrap=DisplayProtocolDisconnected
+    -Wl,--wrap=ctt_display_get_device_response)
+add_test(NAME display-mesa-client COMMAND display-mesa-client-test)
+set_tests_properties(display-mesa-client PROPERTIES TIMEOUT 60)
+list(APPEND DISPLAY_TARGETS display-mesa-client-test)
+
+foreach(TARGET display-common display-test-fixture display-mesa-client ${DISPLAY_TARGETS})
     target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Werror)
 endforeach()
 # The tests check with assert, so Release builds must keep the assertions.

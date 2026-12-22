@@ -74,6 +74,25 @@ AcpiConnectionsController(struct AcpiBusDevice* device, uuid_t principal, enum O
     return OS_ENOTSUPPORTED;
 }
 
+// The evaluation of an object of a device (firmware/acpi/evaluate.h) is
+// checked by acpi_bus_test.py. No driver here asks for one.
+oserr_t
+AcpiEvaluateCheckRequest(const char* path, const struct DeviceAcpiEvaluateRequest* request)
+{
+    (void)path;
+    (void)request;
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+AcpiNamespaceEvaluate(void* device, const char* path, struct DeviceAcpiEvaluateRequest* call)
+{
+    (void)device;
+    (void)path;
+    (void)call;
+    return OS_ENOTSUPPORTED;
+}
+
 // The register windows of a driver's manifest (stage N4): the drivers here
 // declare none.
 oserr_t
@@ -164,6 +183,19 @@ AcpiInterruptControl(struct AcpiBusDevice* device, uuid_t principal, void* buffe
     (void)device; (void)principal; (void)buffer; (void)length;
     return OS_ENOTSUPPORTED;
 }
+
+// The cleanup after a lost driver (__AcpiDriverLost) is checked by
+// acpi_bus_test.py. No case here runs it.
+void
+AcpiInterruptsRelease(struct AcpiBusDevice* device)
+{
+    (void)device;
+    CHECK(0);
+}
+
+void DmDependencyLock(void) { CHECK(0); }
+void DmDependencyUnlock(void) { CHECK(0); }
+void DmControllerEnd(struct DmDependencyConsumer* consumer) { (void)consumer; CHECK(0); }
 
 /******************************************************************************
  * Cases

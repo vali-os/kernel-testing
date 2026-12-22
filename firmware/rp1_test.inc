@@ -110,6 +110,7 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     struct Rp1Child* publishedUsb;
     PlatformDevice_t* description;
     unsigned int failure;
+    unsigned int waiting;
     unsigned int publications = g_publicationCount;
     unsigned int bindings = g_bindingCount;
 
@@ -185,15 +186,26 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     CHECK(result.Status == OS_EOOM);
     CHECK(g_publicationCount == publications + count + 2);
     CHECK(g_bindingCount == bindings + 1);
+    g_lastDmaHostStart = UUID_INVALID;
     PciPublishDevice(&root, &result);
     CHECK(result.Status == OS_EOK);
     CHECK(g_publicationCount == publications + count + 2);
-    // The Ethernet MAC waits for the owner of its clocks, which comes with
-    // the rp1 driver, so it is published and not bound. Every other child is.
-    CHECK(g_bindingCount == bindings + count - 1);
+    // The start of the RP1 runtime is admitted by the DMA host of the
+    // children, which is the RP1 function.
+    CHECK(g_lastDmaHostStart == endpoint.DeviceId && endpoint.DeviceId != root.DeviceId);
+    // Every child has the plan of its own node. A child that names a clock or
+    // a pin state of the rp1 driver's blocks waits for those owners, so it is
+    // published and not bound. A child whose plan is empty, such as
+    // usb@300000, is bound at once.
     published = attachment;
+    waiting = 0;
+    for (struct Rp1Child* child = published->Children; child != NULL; child = child->Next) {
+        CHECK(child->Binding == Rp1ChildBindingAllowed || child->Consumer.PlanCount != 0);
+        waiting += child->Binding == Rp1ChildBindingWaiting;
+    }
+    CHECK(g_bindingCount == bindings + count - waiting);
     CHECK(__Rp1Find(published, "ethernet@100000")->Binding == Rp1ChildBindingWaiting);
-    CHECK(__Rp1Find(published, "usb@200000")->Binding == Rp1ChildBindingAllowed);
+    CHECK(__Rp1Find(published, "usb@300000")->Binding == Rp1ChildBindingAllowed);
     publishedUsb = __Rp1Find(published, "usb@200000");
     CHECK(publishedUsb != NULL && publishedUsb->DeviceId != UUID_INVALID);
     description = (PlatformDevice_t*)g_published[publishedUsb->DeviceId];
@@ -208,7 +220,7 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     CHECK(description->Interrupts[0].Number == 31 && description->Interrupts[0].Type == 1);
     PciPublishDevice(&root, &result);
     CHECK(result.Status == OS_EOK);
-    CHECK(g_publicationCount == publications + count + 2 && g_bindingCount == bindings + count - 1);
+    CHECK(g_publicationCount == publications + count + 2 && g_bindingCount == bindings + count - waiting);
     g_expectedPublicationCount = 0;
     g_busyRp1Removal = 1;
     CHECK(PciUnpublishDevice(&root) == OS_EBUSY);

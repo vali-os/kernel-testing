@@ -27,6 +27,7 @@
 // When the user has nothing to do and the line is still asserted, the
 // interrupt must fire, so the scheduler runs the fast handler. The end
 // checks:
+//   - no writer still waits for a fast handler (Active is left above 0);
 //   - the line is not asserted;
 //   - every register has Masked 0 and hardware enable equal to Shadow;
 //   - no signal is left;
@@ -769,6 +770,14 @@ __CheckEnd(void)
     const struct AcpiSciRegister* reg;
     uint32_t                      shadow;
 
+    // A writer that still waits for Active to reach 0 waits for ever: no
+    // fast handler runs, so nothing lowers Active. It also holds the write
+    // lock, and the next schedule would block on that lock on this same
+    // thread.
+    if (g_userWaiting) {
+        __Fail("a writer waits for a fast handler that is not running (Active %u)",
+               (unsigned int)atomic_load(&g_shared.Active));
+    }
     if (__LineAsserted()) {
         __Fail("the line is still asserted at the end");
     }

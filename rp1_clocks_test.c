@@ -54,6 +54,7 @@
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
 #include <os/device.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 
 #include "clocks.h"
@@ -148,7 +149,7 @@ __ClearLog(void)
 static bool __ServiceLockHeld(void);
 
 // Every call that reaches deviced must come from registration or teardown,
-// never from a clock request, and never with the service lock held.
+// never from a clock request, and never with a lock of the requests held.
 static void
 __DevicedCall(
     _In_ enum EventKind kind)
@@ -607,7 +608,7 @@ DeviceControllerDisable(
 // usched and libds fakes. The test runs on one thread, so a lock only
 // records whether it is held.
 
-#define MAX_MUTEXES 8
+#define MAX_MUTEXES 1024
 
 static struct {
     struct usched_mtx* Mutex;
@@ -666,6 +667,20 @@ usched_mtx_unlock(
 void spinlock_init(spinlock_t* lock) { (void)lock; }
 void spinlock_acquire(spinlock_t* lock) { (void)lock; }
 void spinlock_release(spinlock_t* lock) { (void)lock; }
+
+// The test runs on one thread, so no request holds a device while it is
+// removed, and a wait for one would never end.
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; }
+void
+usched_cnd_wait(
+    struct usched_cnd* condition,
+    struct usched_mtx* mutex)
+{
+    (void)condition;
+    (void)mutex;
+    CHECK(false);
+}
 
 /////////////////////////////////////////////////////////////////////////////
 // gracht fakes
@@ -749,14 +764,21 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 // The module
 
 #include RP1_DEVICE_SOURCE
-#include RP1_MAIN_SOURCE
 
+// The host of the module, which the module part of the shared host keeps.
+#define g_host (*PlatformControllerModuleHost())
+
+// Whether a lock of the requests is held: the host's list lock or the
+// ServeLock of a device. The host's Lock does not count.
 static bool
 __ServiceLockHeld(void)
 {
-    bool* held = __MutexHeld(&g_host.ServiceLock);
-
-    return held != NULL && *held;
+    for (uint32_t i = 0; i < g_mutexCount; i++) {
+        if (g_mutexes[i].Held && g_mutexes[i].Mutex != &g_host.Lock) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -895,15 +917,18 @@ __RegisterDevice(void)
 
     description.content_type = SYS_DEVICE_CONTENT_PLATFORM;
     description.content.platform.id = DEVICE_ID;
+    // deviced sends the compatible list of the node with the device.
+    description.content.platform.compatibles = (uint8_t*)g_compatible;
+    description.content.platform.compatibles_count = g_compatibleLength;
     ctt_driver_register_device_invocation(&message.Base, &description);
 }
 
-static oserr_t
-__Unregister(void)
+// Stops the module. Its stop tears every block down. A module stops only
+// once, so a second call only frees what a test left behind.
+static void
+__Unload(void)
 {
-    Device_t device = { .Id = DEVICE_ID };
-
-    return OnUnregister(&device);
+    OnUnload();
 }
 
 static bool
@@ -926,11 +951,11 @@ __Ready(void)
     __ClearLog();
 }
 
-// Unregisters a working device and checks that it is gone.
+// Stops the module with a working device and checks that it is gone.
 static void
 __Release(void)
 {
-    CHECK(__Unregister() == OS_EOK);
+    __Unload();
     CHECK(!__Listed());
     CHECK(!g_acquired && !g_prepared);
 }
@@ -1589,52 +1614,55 @@ TestTeardown(void)
     CHECK(__SetEnabled(RP1_CLOCK_UART, true) == OS_EOK);
     first = g_writeCount;
     g_disableResult = OS_EBUSY;
-    CHECK(__Unregister() == OS_EBUSY);
+    __Unload();
     CHECK(__Listed() && g_acquired && g_writeCount == first);
+    CHECK(__Logged("keeping device serving"));
     CHECK(__Enabled(RP1_CLOCK_UART));
     g_disableResult = OS_EOK;
     CHECK(__SetEnabled(RP1_CLOCK_UART, false) == OS_EOK);
     __Release();
     __ExpectFound();
 
-    // A restore that fails keeps the block, which no longer serves. The next
-    // teardown finishes the restore and releases it.
+    // A restore that fails keeps the block and its range, and the block no
+    // longer serves. A second stop finishes the restore and frees it.
     __Ready();
     CHECK(__SetEnabled(RP1_CLOCK_UART, true) == OS_EOK);
     g_disableResult = OS_ENOENT;
     __ArmWrites();
     g_dropWrites[0] = 1;
-    CHECK(__Unregister() == OS_EUNKNOWN);
+    __Unload();
     CHECK(__Listed() && g_acquired && !__HasEvent(EvRelease));
+    CHECK(__Logged("restoring device state failed"));
     CHECK(__GetEnabled(RP1_CLOCK_UART, &enabled) == OS_ENOENT);
     g_dropWrites[0] = 0;
     __Release();
     __ExpectFound();
 
-    // A failed release is retried, without writing the clocks again.
+    // A failed release keeps the block and its range. The clocks are back,
+    // so a second stop writes none of them again.
     __Ready();
     CHECK(__SetEnabled(RP1_CLOCK_UART, true) == OS_EOK);
     g_releaseResult = OS_EBUSY;
-    CHECK(__Unregister() == OS_EBUSY);
-    CHECK(__Listed());
+    __Unload();
+    CHECK(__Listed() && g_acquired);
     __ExpectFound();
     first = g_writeCount;
     g_releaseResult = OS_EOK;
     __Release();
     CHECK(g_writeCount == first);
 
-    // A failed stop is retried as well.
+    // A failed stop keeps the block, with its range released.
     __Ready();
     g_stopResult = OS_EBUSY;
-    CHECK(__Unregister() == OS_EBUSY);
-    CHECK(__Listed());
+    __Unload();
+    CHECK(__Listed() && !g_acquired && g_prepared);
     g_stopResult = OS_EOK;
     __Release();
 
-    // The module unload tears every block down.
+    // The module stop tears every block down.
     __Ready();
     CHECK(__SetEnabled(RP1_CLOCK_ETH, true) == OS_EOK);
-    OnUnload();
+    __Unload();
     CHECK(!__Listed());
     __ExpectFound();
     printf("teardown: passed\n");
@@ -1646,13 +1674,13 @@ __Row(
     _In_ uint32_t clock)
 {
     PlatformControllerDevice_t* device = list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID);
-    struct __Rp1State*          state;
+    Rp1ClockBlock_t*            block;
 
     CHECK(device != NULL);
-    state = device->State;
+    block = device->State;
     for (uint32_t i = 0; i < RP1_CLOCK_ROWS; i++) {
-        if (state->Block.Clocks.Rows[i].Description->Clock == clock) {
-            return &state->Block.Clocks.Rows[i];
+        if (block->Rows[i].Description->Clock == clock) {
+            return &block->Rows[i];
         }
     }
     CHECK(false);
@@ -1704,6 +1732,7 @@ static void
 TestRegisterTwice(void)
 {
     uint32_t count = 0;
+    uint32_t first;
 
     __Ready();
     __RegisterDevice();
@@ -1717,18 +1746,16 @@ TestRegisterTwice(void)
     CHECK(__Enabled(RP1_CLOCK_SYS));
     CHECK(__SetEnabled(RP1_CLOCK_UART, true) == OS_EOK);
     CHECK(__SetEnabled(RP1_CLOCK_UART, false) == OS_EOK);
-    // Verify Rp1DeviceLockClocks refuses a device with another block kind.
+    // The clock block has no GPIO table, so a GPIO request to it is refused
+    // without a register access.
     {
-        PlatformControllerDevice_t* device = list_find_value(&g_host.Devices, (void*)(uintptr_t)DEVICE_ID);
-        struct __Rp1State*          state = device->State;
-        const struct __Rp1BlockType* savedType = state->Type;
-        struct __Rp1BlockType        otherType = *savedType;
+        struct TestMessage message = { 0 };
 
-        otherType.Kind = __Rp1BlockKindCount;
-        state->Type = &otherType;
-        CHECK(Rp1DeviceLockClocks(DEVICE_ID) == NULL);
-        Rp1DeviceUnlock();
-        state->Type = savedType;
+        first = g_writeCount;
+        g_inHandler = 1;
+        ctt_gpio_get_value_invocation(&message.Base, DEVICE_ID, 4);
+        g_inHandler = 0;
+        CHECK(message.Answers == 1 && message.Result == OS_ENOTSUPPORTED && g_writeCount == first);
     }
 
     __Release();

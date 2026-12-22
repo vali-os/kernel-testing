@@ -3,8 +3,9 @@
 #define __GRAPHICS_V3D_VALI_DEVICED_H__
 
 /**
- * A stand-in for the device manager (deviced) for the driver search of the
- * V3D device layer of Mesa (librt/mesa/src/broadcom/vali/v3d_vali_discovery.c).
+ * A stand-in for the device manager (deviced) for the driver search of Mesa
+ * for Vali (librt/mesa/src/vali/vali_driver_search.c), which the V3D device
+ * layer and the display client share.
  *
  * It serves the real sys_device contract (protocols/device.gr) through the
  * generated server bindings, on a Linux abstract socket of the host
@@ -27,16 +28,16 @@
 #include <os/osdefs.h>
 #include <gracht/client.h>
 #include <gracht/server.h>
-#include <v3d_vali_discovery.h>
+#include <vali_driver_search.h>
 
 // Events the stand-in can hold in each of its lists.
 #define V3D_TEST_DEVICED_MAX_EVENTS 4U
 
 /** One protocol_device event: a device, the IPC handle of its driver and a protocol. */
 struct V3DTestDevicedEvent {
-    uuid_t  Device;
-    uuid_t  Driver;
-    uint8_t Protocol;
+    uuid_t   Device;
+    uuid_t   Driver;
+    uint16_t Protocol;
 };
 
 /** Where the client of the stand-in stands. */
@@ -78,7 +79,7 @@ struct V3DTestDeviced {
     uint32_t                         LateBroadcastCount;
     uint32_t                         LateAfterMs;
     uint32_t                         Questions;
-    uint8_t                          LastProtocol;
+    uint16_t                         LastProtocol;
     uint64_t                         QuestionTime;
     uint32_t                         Prepares;
     uint32_t                         FailPrepares;
@@ -94,7 +95,7 @@ extern struct V3DTestDeviced g_v3dTestDeviced;
  * fail it, receive runs the stand-in's server and handles what arrived on
  * the client, until a message was handled or the deadline passed.
  */
-extern const struct v3d_vali_discovery_ops V3DTestDevicedOps;
+extern const struct vali_driver_search_ops V3DTestDevicedOps;
 
 /**
  * @brief Listen on a new socket name. Failures abort the test.
@@ -124,16 +125,16 @@ V3DTestDevicedDisconnect(
 /** @brief Add a device the stand-in knows. Failures abort the test. */
 void
 V3DTestDevicedAddDevice(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol);
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol);
 
 /** @brief Add an event to broadcast before the answer to a question. */
 void
 V3DTestDevicedAddEarlyBroadcast(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol);
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol);
 
 /**
  * @brief Add an event to broadcast while the search waits, afterMs
@@ -143,22 +144,22 @@ void
 V3DTestDevicedAddLateBroadcast(
     _In_ uuid_t   device,
     _In_ uuid_t   driver,
-    _In_ uint8_t  protocol,
+    _In_ uint16_t protocol,
     _In_ uint32_t afterMs);
 
 /** @brief Broadcast one event to every subscriber now. */
 void
 V3DTestDevicedBroadcast(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol);
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol);
 
 /** @brief Send one event to the client now, whatever it subscribed to. */
 void
 V3DTestDevicedSendToClient(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol);
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol);
 
 /**
  * @brief Let the stand-in handle what arrived, then let the client handle

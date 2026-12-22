@@ -27,7 +27,7 @@ __TestProbeSteppings(void)
     struct BcmDisplayHw*          hw = NULL;
     enum BcmDisplayScalerStepping stepping = 0;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2712);
     TestRegModelFillConfig(&model, &cfg);
     assert(BcmDisplayBcm2712Create(&cfg, &hw) == OS_EOK);
 
@@ -68,7 +68,7 @@ __TestSteppingLifecycle(bool isD0)
     uint32_t active = 0;
     uint32_t dlistBase;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2712);
     model.Scaler.Words[HVS6_VERSION / 4U] = isD0 ? HVS6_VERSION_D0 : HVS6_VERSION_C0;
     model.Scaler.Words[HVS6_CXM_SIZE / 4U] = 4096U;
     // Active boot pipeline with HD_VID_CTL_ENABLE set.
@@ -159,7 +159,7 @@ __TestWaitsOnlyWarnAndClockRates(void)
     char     expected[TEST_LOG_LINE_BYTES];
     uint32_t slot = 0;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2712);
     model.AutoReady = false;
     model.ClockExtraHz = 4321U;
     model.Scaler.Words[HVS6_VERSION / 4U] = HVS6_VERSION_D0;
@@ -175,12 +175,14 @@ __TestWaitsOnlyWarnAndClockRates(void)
     // The BCM2712 start keeps the pulse of the HDMI0 reset line.
     assert(model.ResetCount == 0U);
 
-    // Neither wait ever sees its bit. As in Linux both only warn.
+    // No wait ever sees its bit. As in Linux each only warns.
     assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOn);
     assert(model.ResetCount == 1U);
     assert((__Rd(&model.Hdmi, HDMI6_RAM_PACKET_CONFIG) & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0U);
     assert(TestRegModelLogContains(&model, "bcm2712: HDMI0 scheduler did not report active"));
+    assert(TestRegModelLogContains(&model, "bcm2712: HDMI0 did not send the AVI packet within 100 ms"));
+    assert(!TestRegModelLogContains(&model, "still sends the old AVI packet"));
     assert(TestRegModelLogContains(&model, "bcm2712: HDMI0 FIFO recenter did not report done"));
 
     snprintf(expected, sizeof(expected),
@@ -206,7 +208,7 @@ __CreateReadyBackend(
     struct BcmDisplayHw*          hw = NULL;
     enum BcmDisplayScalerStepping stepping = 0;
 
-    TestRegModelInit(model);
+    TestRegModelInit(model, BcmDisplaySoCBcm2712);
     model->Scaler.Words[HVS6_VERSION / 4U] = HVS6_VERSION_D0;
     model->Scaler.Words[HVS6_CXM_SIZE / 4U] = 4096U;
     model->Pv.Words[PV0_CONTROL / 4U] = PV0_CONTROL_EN;
@@ -346,6 +348,82 @@ __TestFailedEnableStopsOutput(void)
     }
 }
 
+// The video start writes HD_VID_CTL twice, as on the BCM2711. The second
+// write only clears the blank pixel bit and must not carry the colour clear
+// bit (CLRRGB) or the frame counter reset of the first write again. The
+// model reads both bits back as 0, as the BCM2711 does. The boot pipeline
+// stop writes the word once before the start.
+static void
+__TestVideoStartWritesPulseBitsOnce(void)
+{
+    struct TestRegModel       model;
+    struct BcmDisplayHwConfig cfg;
+    struct BcmDisplayHw*      hw;
+    struct BcmDisplayPlane    plane = {
+        .Format = DisplayFormatXrgb8888,
+        .Width = 1920U,
+        .Height = 1080U,
+        .Stride = 1920U * 4U,
+        .DeviceAddress = 0x1256789000ULL
+    };
+    const uint32_t pulseBits = HDMI6_HD_VID_CTL_CLRRGB | HDMI6_HD_VID_CTL_FRAME_RST;
+    uint32_t       writesBefore;
+    uint32_t       slot = 0;
+
+    hw = __CreateReadyBackend(&model, &cfg);
+    model.HdVidCtlPulseBits = pulseBits;
+    writesBefore = model.HdVidCtlWriteCount;
+    assert(writesBefore + 2U <= TEST_MAX_VID_CTL_WRITES);
+
+    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(model.HdVidCtlWriteCount == writesBefore + 2U);
+    assert((model.HdVidCtlWrites[writesBefore] & pulseBits) == pulseBits);
+    assert((model.HdVidCtlWrites[writesBefore + 1U] & HDMI6_HD_VID_CTL_ENABLE) != 0U);
+    assert((model.HdVidCtlWrites[writesBefore + 1U] & pulseBits) == 0U);
+    assert((model.HdVidCtlWrites[writesBefore + 1U] & HDMI6_HD_VID_CTL_BLANKPIX) == 0U);
+    assert(!TestRegModelAnyOutOfBounds(&model));
+
+    assert(hw->Ops->DisableOutput(hw) == OS_EOK);
+    hw->Ops->Destroy(hw);
+    TestRegModelDestroy(&model);
+}
+
+// The HDMI block keeps sending the old packet of the AVI slot after the slot
+// was switched off. The packet memory must not change under it, so the
+// InfoFrame is not written and the slot stays off. As in Linux
+// (vc4_hdmi_write_infoframe) the start goes on and the output comes up.
+static void
+__TestBusyPacketSlotGetsNoInfoFrame(void)
+{
+    struct TestRegModel       model;
+    struct BcmDisplayHwConfig cfg;
+    struct BcmDisplayHw*      hw;
+    struct BcmDisplayPlane    plane = {
+        .Format = DisplayFormatXrgb8888,
+        .Width = 1920U,
+        .Height = 1080U,
+        .Stride = 1920U * 4U,
+        .DeviceAddress = 0x1256789000ULL
+    };
+    uint32_t packetWritesBefore;
+    uint32_t slot = 0;
+
+    hw = __CreateReadyBackend(&model, &cfg);
+    model.PacketSlotsStuck = true;
+    packetWritesBefore = model.Packet.WriteCount;
+
+    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->OutputState == BcmDisplayOutputOn);
+    assert(TestRegModelLogContains(&model, "bcm2712: HDMI0 still sends the old AVI packet after 100 ms"));
+    assert(model.Packet.WriteCount == packetWritesBefore);
+    assert(__Rd(&model.Hdmi, HDMI6_RAM_PACKET_CONFIG) == HDMI6_RAM_PACKET_ENABLE);
+    assert(!TestRegModelAnyOutOfBounds(&model));
+
+    assert(hw->Ops->DisableOutput(hw) == OS_EOK);
+    hw->Ops->Destroy(hw);
+    TestRegModelDestroy(&model);
+}
+
 static void
 __TestFailedStopKeepsStarting(void)
 {
@@ -395,7 +473,7 @@ __TestDumpStateOnlyReads(bool isD0)
     uint32_t                  dl = isD0 ? HVS6D_DISP0_DL : HVS6C_DISP0_DL;
     uint32_t                  writes;
 
-    TestRegModelInit(&model);
+    TestRegModelInit(&model, BcmDisplaySoCBcm2712);
     model.AutoReady = false;
     model.Scaler.Words[ctrl0 / 4U] = 0x877F0437U;
     // Mode RUN, the EMPTY bit (22) above the frame counter, frame 9, line 291.
@@ -453,6 +531,8 @@ main(void)
     __TestSteppingLifecycle(true);
     __TestWaitsOnlyWarnAndClockRates();
     __TestFailedEnableStopsOutput();
+    __TestVideoStartWritesPulseBitsOnce();
+    __TestBusyPacketSlotGetsNoInfoFrame();
     __TestFailedStopKeepsStarting();
     __TestDumpStateOnlyReads(false);
     __TestDumpStateOnlyReads(true);

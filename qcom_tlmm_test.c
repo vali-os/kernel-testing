@@ -23,9 +23,11 @@
 #include <ctt_gpio_service_server.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
+#include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/io.h>
 #include <ddk/utils.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 
 #include "route.h"
@@ -41,7 +43,6 @@
 // Driver entry points of main.c.
 oserr_t OnLoad(void);
 void    OnUnload(void);
-oserr_t OnUnregister(Device_t* device);
 
 /////////////////////////////////////////////////////////////////////////////
 // The log
@@ -91,6 +92,7 @@ static unsigned g_writeCount;
 
 static unsigned g_registrations;
 static int      g_noWindow;
+static int      g_failAcquire;
 
 // The kernel refuses a window registration from a process without
 // deviceio-management, which only deviced holds. The driver must take the
@@ -130,6 +132,9 @@ oserr_t
 DeviceIoAcquire(DeviceIo_t* io)
 {
     assert(io->Id == PDC_WINDOW_ID && g_pdcRegistered && !g_pdcMapped);
+    if (g_failAcquire) {
+        return OS_EPERMISSIONS;
+    }
     g_pdcMapped = 1;
     return OS_EOK;
 }
@@ -254,6 +259,43 @@ DeviceControllerDisable(uuid_t device, uint32_t kinds)
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// The firmware node
+
+// The driver's only block type has no compatible, so the shared host never
+// reads the firmware node.
+oserr_t
+DeviceFirmwareNodeRead(
+    _In_  uuid_t                device,
+    _Out_ DeviceFirmwareNode_t* node)
+{
+    (void)device;
+    (void)node;
+    assert(0);
+    return OS_ENOTSUPPORTED;
+}
+
+void
+DeviceFirmwareNodeDestroy(
+    _In_ DeviceFirmwareNode_t* node)
+{
+    (void)node;
+    assert(0);
+}
+
+const uint8_t*
+DeviceFirmwareNodeProperty(
+    _In_      const DeviceFirmwareNode_t* node,
+    _In_      const char*                 name,
+    _Out_Opt_ uint32_t*                   length)
+{
+    (void)node;
+    (void)name;
+    (void)length;
+    assert(0);
+    return NULL;
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // gracht and usched
 
 gracht_protocol_t ctt_driver_server_protocol = { .id = 61 };
@@ -290,6 +332,26 @@ usched_mtx_unlock(struct usched_mtx* mutex)
 {
     assert(mutex->references == 1);
     mutex->references = 0;
+}
+
+// The device list of the shared host takes its own spinlock. The test runs
+// on one thread.
+void spinlock_init(spinlock_t* lock) { (void)lock; }
+void spinlock_acquire(spinlock_t* lock) { (void)lock; }
+void spinlock_release(spinlock_t* lock) { (void)lock; }
+
+// The test runs on one thread, so no request holds a device while it is
+// removed, and a wait for one would never end.
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; }
+void
+usched_cnd_wait(
+    struct usched_cnd* condition,
+    struct usched_mtx* mutex)
+{
+    (void)condition;
+    (void)mutex;
+    assert(0);
 }
 
 // The answers of the handlers. The message ends in a flexible array, so it
@@ -383,15 +445,19 @@ __Register(uuid_t device)
     description.content_type = SYS_DEVICE_CONTENT_ACPI;
     description.content.acpi.id = device;
     description.content.acpi.path = "\\_SB_.GIO0";
+    // The _HID deviced matched the manifest with.
+    description.content.acpi.ids = (uint8_t*)"QCOM0F0C";
+    description.content.acpi.ids_count = sizeof("QCOM0F0C");
     ctt_driver_register_device_invocation(NULL, &description);
 }
 
+// Stops the module, whose stop tears every TLMM down. A module stops only
+// once, so a test that left a TLMM behind on purpose calls this a second
+// time to free it.
 static void
-__Unregister(uuid_t device)
+__Unload(void)
 {
-    Device_t description = { .Id = device };
-
-    assert(OnUnregister(&description) == OS_EOK);
+    OnUnload();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -524,10 +590,11 @@ TestDriver(void)
     assert(g_accesses == accesses && g_errors == 1);
     assert(__Logged("qcom-tlmm: \\_SB_.GIO0: pin 0x200 is GSIV 828, a connect for GSIV 658 is refused"));
 
-    // A connected pin keeps the TLMM serving at teardown. The driver's own
-    // bookkeeping says so, before it asks deviced for anything.
+    // A connected pin keeps the TLMM serving at the module stop. The
+    // driver's own bookkeeping says so, before it asks deviced for anything.
     disables = g_disables;
-    assert(OnUnregister(&(Device_t){ .Id = DEVICE_ID }) == OS_EBUSY && g_pdcMapped);
+    __Unload();
+    assert(g_pdcMapped && g_stage == DevicePrepare && __Logged("qcom-tlmm 7: the device refuses to stop"));
     assert(g_disables == disables && g_controllerKinds == DEVICE_CONTROLLER_GPIO);
 
     // Disconnect clears the enable and keeps the type.
@@ -554,7 +621,7 @@ TestDriver(void)
     g_inHandler = 0;
     assert(g_accesses == accesses);
 
-    __Unregister(DEVICE_ID);
+    __Unload();
     assert(!g_pdcMapped && g_stage == DeviceStop && g_controllerKinds == 0 && g_registrations == 0);
     assert(g_versionReads == 1 && g_errors == 1);
     printf("routes and PDC writes on a version 3.8 PDC: passed\n");
@@ -579,7 +646,7 @@ TestRestart(void)
     assert(__Connect(DEVICE_ID, 0x2C0, CTT_GPIO_INTERRUPT_FLAGS_ACTIVE_LOW, 751) == OS_EOK);
     assert(g_pdcCfg[132] == 0xA && g_writeCount == writes + 2);
     assert(__Disconnect(DEVICE_ID, 0x2C0) == OS_EOK && g_pdcCfg[132] == 0x2);
-    __Unregister(DEVICE_ID);
+    __Unload();
     printf("a restart with PDC enables left set: passed\n");
 }
 
@@ -594,7 +661,7 @@ TestLineWithoutPdcPin(void)
     __Register(OTHER_ID);
     assert(__Route(OTHER_ID, 0x100, &resource) == OS_ENOTSUPPORTED);
     assert(__Route(OTHER_ID, 0x140, &resource) == OS_EOK && resource == 5);
-    __Unregister(OTHER_ID);
+    __Unload();
     g_gsivOverride = 0;
     printf("a resource without a PDC pin has no route: passed\n");
 }
@@ -616,7 +683,7 @@ TestUnknownVersion(uint32_t version)
     assert(__Route(OTHER_ID, 0x100, &resource) == OS_ENOTSUPPORTED);
     assert(__Connect(OTHER_ID, 0x100, 0, 836) == OS_ENOTSUPPORTED);
     assert(g_writeCount == writes);
-    __Unregister(OTHER_ID);
+    __Unload();
     printf("PDC version 0x%x refused: passed\n", version);
 }
 
@@ -634,9 +701,30 @@ TestNoWindow(void)
     assert(g_errors == 1 && __Logged("the device has no PDC window at 0xb220000"));
     assert(g_versionReads == 0 && !g_pdcMapped && g_registrations == 0);
     assert(__Route(OTHER_ID, 0x100, &resource) == OS_ENOTSUPPORTED);
-    __Unregister(OTHER_ID);
+    __Unload();
     g_noWindow = 0;
     printf("a manifest without the PDC window: passed\n");
+}
+
+// A PDC window that can't be mapped: one error line, the TLMM still serves,
+// every route is refused, and nothing is read or released.
+static void
+TestPdcNotMapped(void)
+{
+    uint32_t resource = 0;
+
+    g_errors = 0;
+    g_versionReads = 0;
+    g_failAcquire = 1;
+    __Register(OTHER_ID);
+    assert(g_errors == 1 && __Logged("qcom-tlmm 8: acquiring register range 0 failed") &&
+           __Logged("the device serves without it"));
+    assert(g_versionReads == 0 && !g_pdcMapped && g_controllerKinds == DEVICE_CONTROLLER_GPIO);
+    assert(__Route(OTHER_ID, 0x100, &resource) == OS_ENOTSUPPORTED);
+    __Unload();
+    assert(g_stage == DeviceStop && g_controllerKinds == 0);
+    g_failAcquire = 0;
+    printf("a PDC window that can't be mapped: passed\n");
 }
 
 int
@@ -649,9 +737,9 @@ main(void)
     TestUnknownVersion(0x00030100U);
     TestUnknownVersion(0x00040200U);
     TestNoWindow();
+    TestPdcNotMapped();
     TestRestart();
     TestLineWithoutPdcPin();
-    OnUnload();
     printf("qcom-tlmm: all tests passed\n");
     return 0;
 }

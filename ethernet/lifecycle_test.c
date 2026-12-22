@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include "../../modules/eth/genet/genet.h"
 #include <ddk/utils.h>
+#include <string.h>
+
+#include "reset_fake.h"
 
 static unsigned g_stops;
 static unsigned g_cleanups;
@@ -44,6 +47,15 @@ enum __CreateFailure {
 };
 
 static enum __CreateFailure g_createFailure;
+
+// The reset line the firmware stub gives the PHY, unless g_noResetLine is
+// set. The two times differ, so a swap shows. g_macInitialized tells the
+// fake line request that the MAC reset has run, which the pulse must follow.
+#define TEST_RESET_ASSERT_US   10U
+#define TEST_RESET_DEASSERT_US 30U
+static int g_noResetLine;
+static int g_macInitialized;
+static unsigned g_mdioInitializations;
 
 // Order in which GenetControllerCreate and GenetControllerDestroy reach the platform and the interrupt.
 enum Step {
@@ -262,16 +274,46 @@ GenetWrapperMatchesDevice(
     return g_createFailure != CreateDevice;
 }
 
+// GENET reads two levels below the MAC, as the PHY sits below mdio@e14,
+// and the MDIO node must be the GENET MDIO block.
 oserr_t
-DeviceEthernetGetConfiguration(
-    _In_  uuid_t                              device,
-    _Out_ struct DeviceEthernetConfiguration* configuration)
+EthernetFirmwareRead(
+    _In_  uuid_t                         device,
+    _In_  const EthernetFirmwareRules_t* rules,
+    _Out_ EthernetFirmware_t*            configuration)
 {
+    assert(device == 42 && rules->Depth == 2);
+    assert(rules->MdioCompatible != NULL && !strcmp(rules->MdioCompatible, "brcm,genet-mdio-v5"));
+    if (g_createFailure == CreateConfiguration) {
+        return OS_EDEVFAULT;
+    }
     memset(configuration, 0, sizeof(*configuration));
     configuration->MacPresent = 1;
     configuration->Mac[0] = g_createFailure == CreateMac ? 1 : 2;
     configuration->Mac[5] = 1;
-    return g_createFailure == CreateConfiguration ? OS_EDEVFAULT : OS_EOK;
+    if (!g_noResetLine) {
+        configuration->Reset = (EthernetReset_t) {
+            .Source = EthernetResetPhyNode,
+            .Line = { .Device = 42, .Depth = 2, .NodeIndex = 2, .Property = "reset-gpios" },
+            .AssertUs = TEST_RESET_ASSERT_US,
+            .DeassertUs = TEST_RESET_DEASSERT_US
+        };
+    }
+    return OS_EOK;
+}
+
+// The pulse runs after the MAC reset, as the firmware PHY reset did.
+static int
+__LineAllowed(void)
+{
+    return g_macInitialized;
+}
+
+oserr_t
+DDKStallUs(
+    _In_ uint32_t microseconds)
+{
+    return OS_EOK;
 }
 
 oserr_t
@@ -295,7 +337,7 @@ oserr_t
 GenetWrapperConfigurePhy(
     _InOut_ GenetWrapper_t*                           state,
     _In_    DeviceIo_t*                               registers,
-    _In_    const struct DeviceEthernetConfiguration* configuration)
+    _In_    const EthernetFirmware_t* configuration)
 {
     if (g_createFailure == CreateWrapperValidation) {
         return OS_ENOTSUPPORTED;
@@ -316,14 +358,11 @@ oserr_t
 GenetMacInitialize(
     _In_ GenetController_t* controller)
 {
-    return g_createFailure == CreateHardware ? OS_EDEVFAULT : OS_EOK;
-}
-
-oserr_t
-DeviceEthernetResetPhy(
-    _In_ uuid_t device)
-{
-    return g_createFailure == CreatePhyReset ? OS_EDEVFAULT : OS_EOK;
+    if (g_createFailure == CreateHardware) {
+        return OS_EDEVFAULT;
+    }
+    g_macInitialized = 1;
+    return OS_EOK;
 }
 
 oserr_t
@@ -333,6 +372,9 @@ MdioInitialize(
     _In_  void*                        context,
     _In_  uint32_t                     address)
 {
+    // MDIO is used only once the PHY has left its reset.
+    assert(g_noResetLine ? g_resetEventCount == 0 : ResetFakeIsPulse(TEST_RESET_ASSERT_US, TEST_RESET_DEASSERT_US));
+    g_mdioInitializations++;
     return g_createFailure == CreateMdio ? OS_EDEVFAULT : OS_EOK;
 }
 
@@ -340,7 +382,7 @@ oserr_t
 PhyInitialize(
     _Out_ PhyDevice_t*                          phy,
     _In_  MdioBus_t*                            bus,
-    _In_  const struct DeviceEthernetConfiguration* configuration)
+    _In_  const EthernetFirmware_t* configuration)
 {
     // Production PhyInitialize records the bus before any fallible step.
     phy->Bus = bus;
@@ -393,14 +435,37 @@ __Create(void)
     };
     const unsigned stuck[] = { StepPrepare, StepInterruptRegister, StepInterruptUnregister };
 
-    // The platform expects interrupt handlers before the device starts.
+    // The platform expects interrupt handlers before the device starts. The
+    // PHY reset line is pulsed once, with the line of the PHY node: the MDIO
+    // stub checks that the whole pulse came before it.
     memset(&controller, 0, sizeof(controller));
     g_stepCount = 0;
+    g_macInitialized = 0;
+    g_mdioInitializations = 0;
+    ResetFakeClear();
+    g_resetLineAllowed = __LineAllowed;
     assert(GenetControllerCreate(&controller, &device) == OS_EOK);
     assert(controller.State == GENET_STATE_READY);
     __ExpectSteps(ready, 4);
+    assert(g_mdioInitializations == 1);
+    assert(ResetFakeIsPulse(TEST_RESET_ASSERT_US, TEST_RESET_DEASSERT_US));
+    assert(g_resetLine.Device == 42 && g_resetLine.Depth == 2 && g_resetLine.NodeIndex == 2);
+    assert(g_resetLine.Entry == 0 && !strcmp(g_resetLine.Property, "reset-gpios"));
     assert(GenetControllerCreate(&controller, &device) == OS_EBUSY);
     __ExpectSteps(ready, 4);
+    assert(g_resetEventCount == 4);
+
+    // The Pi 4 tree gives the PHY no reset line, and nothing is sent.
+    memset(&controller, 0, sizeof(controller));
+    g_stepCount = 0;
+    g_macInitialized = 0;
+    g_noResetLine = 1;
+    ResetFakeClear();
+    assert(GenetControllerCreate(&controller, &device) == OS_EOK);
+    assert(controller.State == GENET_STATE_READY && g_resetEventCount == 0);
+    g_noResetLine = 0;
+
+    ResetFakeClear();
 
     // A missing interrupt is not fatal. The partial setup is released and the
     // driver keeps polling.
@@ -415,6 +480,7 @@ __Create(void)
     // the device must not start.
     memset(&controller, 0, sizeof(controller));
     g_stepCount = 0;
+    ResetFakeClear();
     g_interruptUnregisterFails = 1;
     assert(GenetControllerCreate(&controller, &device) == OS_EBUSY);
     assert(controller.State != GENET_STATE_READY);
@@ -546,6 +612,9 @@ __CreateFailures(void)
         g_platformStops = 0;
         g_unpublishes = 0;
         g_createFailure = cases[i].Failure;
+        g_macInitialized = 0;
+        ResetFakeClear();
+        g_resetOutputStatus = cases[i].Failure == CreatePhyReset ? OS_EDEVFAULT : OS_EOK;
         logs = g_logs;
         assert(GenetControllerCreate(&controller, &device) != OS_EOK);
         assert(controller.State == cases[i].State);

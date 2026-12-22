@@ -3,7 +3,7 @@
 # Compute Module 5 trees: the clock block as a clock controller and the GPIO
 # block as a GPIO and pin controller, both served by a fake rp1 driver, the
 # stage and controller requests of an RP1 child, the children that wait for
-# an owner, and the removal of the bus (serial.c, child-resources.c, child.c,
+# an owner, and the removal of the bus (child-resources.c, child.c,
 # publish.c, waiting.c, runtime.c and rp1.c in services/deviced/bus/rp1, with
 # the clock owner, the pin owner and the controller code of
 # services/deviced/dependency). The register work of the driver is tested by
@@ -25,8 +25,9 @@ for include in kernel/include boot/include librt/libc/include librt/libos/includ
 done
 trees=("$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb")
 
-for source in bus/rp1/serial bus/rp1/child-resources bus/rp1/child bus/rp1/publish bus/rp1/waiting \
-              bus/rp1/runtime bus/rp1/rp1 dependency/consumer/phy-reset dependency/consumer/requests; do
+for source in bus/rp1/child-resources bus/rp1/child bus/rp1/publish bus/rp1/waiting \
+              bus/rp1/runtime bus/rp1/rp1 dependency/consumer/requests \
+              dependency/consumer/gpio-line; do
     clang "${flags[@]}" "${includes[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -Wno-unused-command-line-argument \
         -fsyntax-only "$root/services/deviced/$source.c"
 done
@@ -35,6 +36,14 @@ clang "${flags[@]}" "${includes[@]}" "$root/testing/firmware/rp1_serial_test.c" 
 for tree in "${trees[@]}"; do
     "$temporary/rp1-serial" "$tree"
 done
+
+# The Raspberry Pi 5 tree with one more GPIO line on the UART that the test
+# enables: "test-gpios", line 9 of the RP1 GPIO block, active low.
+uart_path=$(fdtget -t s "${trees[0]}" /__symbols__ uart0)
+gpio_phandle=$(fdtget -t x "${trees[0]}" "${uart_path%/*}/gpio@d0000" phandle)
+cp "${trees[0]}" "$temporary/pi5-uart-line.dtb"
+fdtput -t x "$temporary/pi5-uart-line.dtb" "$uart_path" test-gpios "$gpio_phandle" 9 1
+"$temporary/rp1-serial" "$temporary/pi5-uart-line.dtb" line
 
 if [[ "${1:-}" != "--mutation-check" ]]; then
     exit 0
@@ -51,24 +60,38 @@ fi
 mutations=(
     "clock rate request not handled"
     "dependency/consumer/requests.c"
-    "        case OSIOCTLREQUEST_CLOCK_RATE:
-            return __RequestClockRate(consumer, deviceId, principal, buffer, length);"
-    "        case OSIOCTLREQUEST_CLOCK_RATE:
-            return OS_ENOTSUPPORTED;"
+    "            return DmConsumerClockRate(consumer, principal, buffer, length);"
+    "            return OS_ENOTSUPPORTED;"
     "stop with an interrupt source held"
     "bus/rp1/child-resources.c"
     "    if (__Rp1ChildInUse(child)) {
         WARNING(\"__StageCheckIdle"
     "    if (0) {
         WARNING(\"__StageCheckIdle"
-    "clock names not checked"
-    "bus/rp1/serial.c"
-    "    if (status != OS_EOK || index != RP1_SERIAL_UART_CLOCK_INDEX) {"
-    "    if (0) {"
     "another process accepted"
     "dependency/consumer/prepare.c"
     "    if (consumer->Preparation != NULL && consumer->Preparation->Principal != principal) {"
     "    if (0) {"
+    "children get no plan"
+    "bus/rp1/child-resources.c"
+    "    status = DmConsumerPlanCollect(&child->Consumer);"
+    "    status = OS_EOK;"
+    "DMA and interrupts given to a child with owned entries before its prepare"
+    "bus/rp1/child-resources.c"
+    "    if (!__Rp1ChildHasOwnedEntries(child)) {
+        return OS_EOK;
+    }
+
+    // A bus that is shutting down"
+    "    if (1) {
+        return OS_EOK;
+    }
+
+    // A bus that is shutting down"
+    "fixed entries counted as owned"
+    "bus/rp1/child-resources.c"
+    "        if (!child->Consumer.Plan[i].Fixed) {"
+    "        if (1) {"
     "chip ID not checked"
     "bus/rp1/child-resources.c"
     "    if (child->Bus->ChipId != RP1_CHIP_ID_C0) {
@@ -95,14 +118,14 @@ mutations=(
     "bus/rp1/child-resources.c"
     "#define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS)"
     "#define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_FIRMWARE)"
-    "owners of the plan not asked by the RP1 waiting check"
+    "owners of the plan not asked by the RP1 waiting release"
     "bus/rp1/waiting.c"
-    "    if (DmConsumerWaitingCheck(&child->Consumer, log)) {"
-    "    if (0) {"
-    "publication does not use the RP1 waiting check"
+    "DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNone)"
+    "0"
+    "publication does not use the waiting check"
     "bus/rp1/publish.c"
-    "    if (Rp1WaitingCheck(child, DmWaitingLogNotice)) {"
     "    if (DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNotice)) {"
+    "    if (0) {"
     "pins applied in reverse order"
     "dependency/controller/pins-owner.c"
     "        const struct FdtPinSetting* setting = &state->State.Pins[i];"
@@ -117,10 +140,10 @@ mutations=(
     "            cleanup = OS_EOK;"
     "users of pin states not counted as controller users"
     "dependency/controller/controller.c"
-    "    users = controller->GpioUsers;
+    "    users = controller->GpioUsers + DmGpioLinesUsers(controller);
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);"
-    "    users = controller->GpioUsers;
+    "    users = controller->GpioUsers + DmGpioLinesUsers(controller);
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += 0;"
     "controller enable while the bus shuts down"
@@ -135,11 +158,12 @@ mutations=(
     "dependency/consumer/requests.c"
     "    status = __RequireRunningBus(rules, deviceId, \"stage request\");"
     "    status = OS_EOK;"
-    "controller request without the dependency lock"
+    "child request under the dependency lock"
     "dependency/consumer/requests.c"
+    "    status = __RequestDependencies(consumer, deviceId, principal, request, buffer, length, rules);
+    DmDependencyLock();"
     "    DmDependencyLock();
-    status = __RequestLocked("
-    "    status = __RequestLocked("
+    status = __RequestDependencies(consumer, deviceId, principal, request, buffer, length, rules);"
     "controller enable before prepare"
     "dependency/controller/controller.c"
     "    status = DmConsumerRequirePreparedBy(consumer, principal, \"controller enable\");"
@@ -153,10 +177,10 @@ mutations=(
     "dependency/consumer/requests.c"
     "        rules->ReleaseWaiting(rules->Bus);"
     "        (void)0;"
-    "RP1 rules release no waiting children"
-    "bus/rp1/child-resources.c"
-    "    Rp1WaitingRelease(bus);"
-    "    (void)bus;"
+    "RP1 waiting callback releases no children"
+    "bus/rp1/waiting.c"
+    "        Rp1WaitingRelease(bus);"
+    "        (void)bus;"
     "other buses not notified on enable"
     "dependency/consumer/requests.c"
     "        DmWaitingNotifyOtherBuses(rules->Bus);"
@@ -187,8 +211,12 @@ mutations=(
     "controller kept working after the clock block is removed"
     "bus/rp1/child.c"
     "    DmDependencyLock();
-    DmControllerEnd(&child->Consumer);"
-    "    DmDependencyLock();"
+    DmControllerEnd(&child->Consumer);
+    DmDependencyUnlock();
+    usched_mtx_unlock(&bus->Lock);"
+    "    DmDependencyLock();
+    DmDependencyUnlock();
+    usched_mtx_unlock(&bus->Lock);"
     "removal allowed while the controller is in use"
     "bus/rp1/runtime.c"
     "        if (Rp1ChildControllerInUse(child)) {"
@@ -221,6 +249,169 @@ mutations=(
     usched_mtx_lock(&bus->Lock);
     for (child = bus->Children; child != NULL; child = child->Next) {
         DmControllerEnd("
+    "child request keeps the bus lock"
+    "bus/rp1/child.c"
+    "    status = __Rp1BusRequest(child, principal, request, buffer, length);"
+    "    usched_mtx_lock(&child->Bus->Lock);
+    status = __Rp1BusRequest(child, principal, request, buffer, length);
+    usched_mtx_unlock(&child->Bus->Lock);"
+    "child left busy after a failed request"
+    "bus/rp1/child.c"
+    "    DmConsumerRequestEnd(&child->Consumer, &child->Bus->Lock, &child->Bus->Idle);
+    return status;"
+    "    if (status == OS_EOK) {
+        DmConsumerRequestEnd(&child->Consumer, &child->Bus->Lock, &child->Bus->Idle);
+    }
+    return status;"
+    "DMA preparation ignores a busy child"
+    "bus/rp1/child.c"
+    "    if (DmConsumerIsBusy(&child->Consumer)) {
+        TRACE(\"__Rp1BusPrepareDma"
+    "    if (0) {
+        TRACE(\"__Rp1BusPrepareDma"
+    "removal of the runtime ignores a busy child"
+    "bus/rp1/runtime.c"
+    "        if (DmConsumerIsBusy(&child->Consumer)) {"
+    "        if (0) {"
+    "gate does not check the bus again after a wait"
+    "dependency/consumer/requests.c"
+    "        usched_cnd_wait(busIdle, busLock);
+"
+    "        usched_cnd_wait(busIdle, busLock);
+        if (consumer->RequestState == DmConsumerIdle) {
+            break;
+        }
+"
+    "gate does not wake the waiting requests"
+    "dependency/consumer/requests.c"
+    "    usched_cnd_notify_all(busIdle);
+"
+    ""
+    "child dependencies released under the dependency lock"
+    "bus/rp1/child-resources.c"
+    "        // held for them. No request of the child runs any more.
+        status = DmConsumerRelease(&child->Consumer);"
+    "        // held for them. No request of the child runs any more.
+        DmDependencyLock();
+        status = DmConsumerRelease(&child->Consumer);
+        DmDependencyUnlock();"
+    "clock acquire without the operation lock"
+    "dependency/controller/clock-owner.c"
+    "    usched_mtx_lock(&node->Controller->OperationLock);
+    status = __ClockAcquireLocked(node, dependency, token);
+    usched_mtx_unlock(&node->Controller->OperationLock);"
+    "    status = __ClockAcquireLocked(node, dependency, token);"
+    "waiting children released under the dependency lock"
+    "dependency/consumer/requests.c"
+    "        rules->ReleaseWaiting(rules->Bus);"
+    "        DmDependencyLock();
+        rules->ReleaseWaiting(rules->Bus);
+        DmDependencyUnlock();"
+    "lost driver cleanup not in the operations"
+    "bus/rp1/child.c"
+    "    .Control = __Rp1BusControl,
+    .DriverLost = __Rp1BusDriverLost
+"
+    "    .Control = __Rp1BusControl
+"
+    "lost driver cleanup skips the request gate"
+    "bus/rp1/child.c"
+    "    status = DmConsumerRequestBegin(&child->Consumer, &bus->Lock, &bus->Idle, __Rp1CheckDriverLost, child);
+    if (status != OS_EOK) {
+        ERROR(\"__Rp1BusDriverLost: device %u could not be marked busy, its driver's setup stays (%u)\",
+              child->DeviceId, status);
+        return;
+    }
+"
+    "    (void)status;
+"
+    "lost driver cleanup keeps the controller"
+    "bus/rp1/child.c"
+    "    // No more requests go to the ended driver.
+    DmDependencyLock();
+    DmControllerEnd(&child->Consumer);
+"
+    "    // No more requests go to the ended driver.
+    DmDependencyLock();
+"
+    "lost driver cleanup keeps the interrupt sources"
+    "bus/rp1/child.c"
+    "    Rp1RuntimeReleaseChildSources(child);
+"
+    ""
+    "interrupt sources of a lost driver released without the bus lock"
+    "bus/rp1/child.c"
+    "    usched_mtx_lock(&bus->Lock);
+    Rp1RuntimeReleaseChildSources(child);
+    usched_mtx_unlock(&bus->Lock);"
+    "    Rp1RuntimeReleaseChildSources(child);"
+    "lost driver cleanup keeps the preparation"
+    "bus/rp1/child.c"
+    "    Rp1ChildPreparationEnd(child);
+"
+    ""
+    "release of the sources stops at the first failure"
+    "bus/rp1/runtime-source.c"
+    "\"stays reserved (%u)\", child->DeviceId, i, request.Allocation, principal, status);
+        }"
+    "\"stays reserved (%u)\", child->DeviceId, i, request.Allocation, principal, status);
+            return;
+        }"
+    "sources of a lost driver released for another process"
+    "bus/rp1/runtime-source.c"
+    "        principal = source->Principal;"
+    "        principal = child->DeviceId;"
+    "group the kernel removed with the process kept as reserved"
+    "bus/rp1/runtime-source.c"
+    "    if (status != OS_EOK && status != OS_ENOENT) {
+        if (source->State != Rp1SourceUnattached"
+    "    if (status != OS_EOK) {
+        if (source->State != Rp1SourceUnattached"
+    "lost driver preparation released while a source or DMA uses the child"
+    "bus/rp1/child-resources.c"
+    "        inUse = __Rp1ChildHasOwnedEntries(child) && __Rp1ChildInUse(child);
+        references"
+    "        inUse = 0;
+        references"
+    "GPIO line entry of a child acquires no user"
+    "dependency/controller/gpio.c"
+    "    } else {
+        controller->GpioUsers++;
+    }"
+    "    }"
+    "GPIO line request not routed"
+    "dependency/consumer/requests.c"
+    "        case OSIOCTLREQUEST_GPIO_LINE:"
+    "        case OSIOCTLREQUEST_GPIO_LINE + 1:"
+    "firmware node depth not passed on"
+    "bus/rp1/child-resources.c"
+    "        child->Firmware.NodeOffset,
+        request->Depth,"
+    "        child->Firmware.NodeOffset,
+        0,"
+    "lost driver supply choices kept"
+    "bus/rp1/child-resources.c"
+    "    DmConsumerSupplyChoicesClear(&child->Consumer);
+"
+    ""
+    "lost driver preparation released under the dependency lock"
+    "bus/rp1/child-resources.c"
+    "        // held for them.
+        status = DmConsumerRelease(&child->Consumer);"
+    "        // held for them.
+        DmDependencyLock();
+        status = DmConsumerRelease(&child->Consumer);
+        DmDependencyUnlock();"
+    "children keyed by the root of the PCI host"
+    "bus/rp1/child.c"
+    "    hostId = child->Bus->Parent->DeviceId;"
+    "    hostId = PciHostGetRootDeviceId(child->Bus->Parent->Host);"
+    "route without the registry ID of the RP1 function"
+    "bus/rp1/child.c"
+    "    if (hostId == UUID_INVALID) {
+        return OS_EBUSY;"
+    "    if (0) {
+        return OS_EBUSY;"
 )
 for ((i = 0; i < ${#mutations[@]}; i += 4)); do
     name=${mutations[i]}
@@ -246,8 +437,10 @@ open(path, "w").write(text.replace(os.environ["BEFORE"], os.environ["AFTER"]))
     clang "${flags[@]}" "${mutant_includes[@]}" "$mutant/testing/firmware/rp1_serial_test.c" \
         "$root/librt/libfdt/parser.c" -o "$temporary/mutant-test" 2>/dev/null
     failed=0
-    for tree in "${trees[@]}"; do
-        if ! output=$("$temporary/mutant-test" "$tree" 2>&1); then
+    # The variant tree runs its GPIO line case only ("line").
+    for run in "${trees[@]}" "$temporary/pi5-uart-line.dtb line"; do
+        # shellcheck disable=SC2086
+        if ! output=$("$temporary/mutant-test" $run 2>&1); then
             # Only a failed check counts. A sanitizer report is not evidence
             # that a check saw the change.
             if grep -q "^line [0-9]*:" <<<"$output" && ! grep -q "Sanitizer\|runtime error:" <<<"$output"; then

@@ -11,9 +11,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/rp1"
 COMMON = ROOT / "modules/platform/common"
-TEST_SOURCES = ("clocks.c", "gpio.c", "service.c", "steps.c")
-TARGET_SOURCES = TEST_SOURCES + ("device.c", "main.c")
-HEADERS = ("clocks.h", "device.h", "gpio.h", "registers.h", "steps.h")
+TEST_SOURCES = ("clocks.c", "gpio.c", "steps.c")
+TARGET_SOURCES = TEST_SOURCES + ("device.c",)
+# The shared host, the module and the adapters of the contracts the module
+# serves, linked from the copy next to the module.
+COMMON_SOURCES = ("controller-host.c", "controller-module.c", "contract-clock.c", "contract-gpio.c",
+                  "contract-pins.c")
+HEADERS = ("clocks.h", "gpio.h", "registers.h", "steps.h")
 CONTRACTS = ("driver", "clock", "gpio", "pins")
 CHECK_EXIT = 1
 SANITIZER_EXIT = 86
@@ -81,17 +85,24 @@ MUTATIONS = (
      "        uint32_t       line = block->ApplyOrder[block->ApplyOrderCount - 1U];",
      "        uint32_t       line = block->ApplyOrder[0];"),
     ("teardown skips restoring pins", "device.c",
-     "    return Rp1GpioRestoreAll(&state->Block.Gpio);",
-     "    (void)state; return OS_EOK;"),
+     "    return Rp1GpioRestoreAll(device->State);",
+     "    (void)device; return OS_EOK;"),
     ("GPIO block skips PINS controller kind", "device.c",
-     "        .ControllerKinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS,",
-     "        .ControllerKinds = DEVICE_CONTROLLER_GPIO,"),
+     "        .Gpio = &g_gpioOperations,\n        .Pins = &g_pinsOperations\n",
+     "        .Gpio = &g_gpioOperations\n"),
     ("clock lookup accepts GPIO device", "device.c",
-     "    if (state->Type == NULL || state->Type->Kind != __Rp1BlockClocks) {",
-     "    if (state->Type == NULL) {"),
-    ("interrupt route answers OS_EOK", "service.c",
-     "    result = ctt_gpio_interrupt_route_response(message, OS_ENOTSUPPORTED, CTT_GPIO_ROUTE_DIRECT, 0);",
-     "    result = ctt_gpio_interrupt_route_response(message, OS_EOK, CTT_GPIO_ROUTE_DIRECT, 0);"),
+     "        .Gpio = &g_gpioOperations,\n        .Pins = &g_pinsOperations\n",
+     "        .Gpio = &g_gpioOperations,\n        .Pins = &g_pinsOperations,\n        .Clock = &g_clockOperations\n"),
+    ("interrupt route answers OS_EOK", "../common/contract-gpio.c",
+     "        if (operations->InterruptRoute == NULL) {\n            oserr = OS_ENOTSUPPORTED;",
+     "        if (operations->InterruptRoute == NULL) {\n            oserr = OS_EOK;"),
+    ("GPIO table without its read", "device.c",
+     "    .GetValue = __GpioGetValue\n", ""),
+    ("pin table without its restore", "device.c",
+     "    .Restore = __PinsRestore\n", ""),
+    ("pin bias passed unchanged as none", "device.c",
+     "    return Rp1PinsApply(state, pin, function, (enum Rp1PinBias)bias);",
+     "    (void)bias;\n    return Rp1PinsApply(state, pin, function, Rp1PinBiasNone);"),
 )
 
 
@@ -107,7 +118,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON)]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -148,11 +159,10 @@ def cross_compile(output):
 
 def run_test(output, module_root, binary, environment):
     flags = host_flags(output, module_root)
-    flags.append('-DRP1_MAIN_SOURCE="' + str(module_root / "main.c") + '"')
     flags.append('-DRP1_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
-    sources += [str(COMMON / "controller-host.c"),
-                str(ROOT / "testing/rp1_gpio_pins_test.c"),
+    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str(ROOT / "testing/rp1_gpio_pins_test.c"),
                 str(ROOT / "librt/libds/list.c"),
                 str(ROOT / "librt/libddk/devices/firmware-node.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
@@ -185,13 +195,16 @@ def main():
             mutant_root = output / "mutant"
             if mutant_root.exists():
                 shutil.rmtree(mutant_root)
-            shutil.copytree(MODULE, mutant_root)
-            target = mutant_root / file_name
+            # The shared host is copied next to the module, so a mutation
+            # may name "../common/controller-host.c".
+            shutil.copytree(MODULE, mutant_root / MODULE.name)
+            shutil.copytree(COMMON, mutant_root / "common")
+            target = mutant_root / MODULE.name / file_name
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))
             try:
-                completed = run_test(output, mutant_root, binary, environment)
+                completed = run_test(output, mutant_root / MODULE.name, binary, environment)
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"Mutation hung instead of failing a CHECK: {name}")
             stderr = completed.stderr

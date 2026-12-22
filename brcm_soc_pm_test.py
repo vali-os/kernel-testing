@@ -137,18 +137,26 @@ MUTATIONS = (
      "        if (strcmp(names + offset, name) == 0) {",
      "        if ((strcmp(name, \"pm\") == 0 && position == 0) || (strcmp(name, \"pm\") != 0 && position == 2)) {"),
     ("pm block without the power domain kind", "device.c",
-     "        .Compatible = \"brcm,bcm2711-pm\",\n"
-     "        .ControllerKinds = DEVICE_CONTROLLER_POWER_DOMAIN | DEVICE_CONTROLLER_RESET,",
-     "        .Compatible = \"brcm,bcm2711-pm\",\n        .ControllerKinds = DEVICE_CONTROLLER_RESET,"),
+     "            .Describe = __Pm2711Describe,\n            .SelectRanges = __PmSelectRanges,\n"
+     "            .Check = __PmCheck,\n            .Restore = __PmRestore\n        },\n"
+     "        .Reset = &g_pmResetOperations,\n        .PowerDomain = &g_pmPowerDomainOperations\n",
+     "            .Describe = __Pm2711Describe,\n            .SelectRanges = __PmSelectRanges,\n"
+     "            .Check = __PmCheck,\n            .Restore = __PmRestore\n        },\n"
+     "        .Reset = &g_pmResetOperations\n"),
     ("pm block without the power domain contract", "device.c",
      "        .Describe = __Pm2711Describe,", "        .Describe = __Pm2712Describe,"),
     ("pm lookup accepts a dvp block", "device.c",
-     "        (state->Type->Kind != __BrcmSocBlockPm2711 && state->Type->Kind != __BrcmSocBlockPm2712)) {",
-     "        (state->Type->Kind == __BrcmSocBlockGpio)) {"),
-    ("pm reset assert powers on", "service.c",
-     "        oserr = PmResetSet(block.Pm, line, 1);", "        oserr = PmResetSet(block.Pm, line, 0);"),
-    ("pm reset deassert powers off", "service.c",
-     "        oserr = PmResetSet(block.Pm, line, 0);", "        oserr = PmResetSet(block.Pm, line, 1);"),
+     "        .Clock = &g_dvpClockOperations,\n        .Reset = &g_dvpResetOperations\n",
+     "        .Clock = &g_dvpClockOperations,\n        .Reset = &g_dvpResetOperations,\n"
+     "        .PowerDomain = &g_pmPowerDomainOperations\n"),
+    ("pm reset assert powers on", "device.c",
+     "    return PmResetSet(state, line, asserted ? 1 : 0);", "    return PmResetSet(state, line, asserted ? 0 : 0);"),
+    ("pm reset deassert powers off", "device.c",
+     "    return PmResetSet(state, line, asserted ? 1 : 0);", "    return PmResetSet(state, line, asserted ? 1 : 1);"),
+    ("pm reset table without its function", "device.c",
+     "    .Set = __PmResetSet\n", ""),
+    ("pm power domain table without its function", "device.c",
+     "    .SetEnabled = __PmDomainSetEnabled\n", ""),
 )
 
 

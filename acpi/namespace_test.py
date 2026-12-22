@@ -32,6 +32,16 @@ answered:
                  with one line.
   host-other-bus the host covers other buses: AML maps per access.
   no-tables the table step could not start: no namespace, no roots.
+  timeout        the first _PRT of a root waits 3 seconds, longer than the
+                 PCI query may take (1 second in the test build). That query
+                 gives up with OS_ETIMEOUT, a query queued behind it gives up
+                 on its own deadline without ever running, the late _PRT ends
+                 and its request is freed by the AML thread (LeakSanitizer is
+                 on), and a query after that is answered as usual.
+  load-timeout   an _INI waits 6 seconds, longer than the namespace load may
+                 take (4 seconds in the test build). The load fails with
+                 OS_ETIMEOUT, and once the AML thread goes on, the PCI
+                 configuration access of the next _INI is refused.
 
 The x86 scenarios build the same files for x86, with a full FADT (PM1 and
 GPE blocks in I/O ports) and a DSDT shaped like QEMU q35's:
@@ -57,6 +67,12 @@ GPE blocks in I/O ports) and a DSDT shaped like QEMU q35's:
                  255 and segment 1 are not covered.
   x86-ports-host no MCFG, and the legacy host covers the bus: AML goes
                  through the host and never registers the ports.
+  x86-pts-timeout _PTS waits 3 seconds, longer than the power-off
+                 preparation may take (1 second in the test build): it gives
+                 up with OS_ETIMEOUT.
+
+Every scenario checks that deviced queued the AML thread as a detached job
+and the SCI job (x86) as a job of the main unit, both with a 64 KiB stack.
 
 --dsdt <file> loads a DSDT from a firmware dump instead (any address maps as
 zeroed memory) and prints the summary line. It is meant for a local
@@ -89,7 +105,12 @@ FIRMWARE = 'services/deviced/firmware/acpi/'
 # here too. testing/acpi/acpi_bus_test.py tests them.
 DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
                                         'pci-dma.c', 'pci-roots.c', 'pci-routing.c', 'devices.c', 'resources.c',
-                                        'sci.c', 'sci-registers.c', 'sleep.c')]
+                                        'sci.c', 'sci-registers.c', 'sleep.c', 'evaluate.c')]
+# namespace.c runs the evaluation of evaluate.c, which checks the packed
+# values with the readers of libddk. The libddk file also sends requests, so
+# device_ioctl_stub.c stands in for OSDeviceIOCtl. acpi_bus_test.py tests the
+# evaluation.
+EVALUATE_SOURCES = ['librt/libddk/devices/acpi-evaluate.c', 'testing/acpi/device_ioctl_stub.c']
 # sci-event.c waits on a real I/O set, so sci_fake.c takes its place, and
 # that of the device interrupt calls and the job of the SCI.
 SCI_FAKE = 'testing/acpi/sci_fake.c'
@@ -113,11 +134,16 @@ TEST = 'testing/acpi/namespace_test.c'
 # The deviced files are built for AArch64, so the AArch64 rules apply: _CCA
 # is required and PCI links are read from _CRS.
 DEVICED_FLAGS = ['-D__OSCONFIG_ACPI_SUPPORT']
+# Shorter deadlines of the AML requests (namespace.c), so the timeout
+# scenarios run in seconds. The other scenarios stay far below them.
+DEADLINE_FLAGS = ['-D__AML_LOAD_DEADLINE_MS=4000U', '-D__AML_PCI_QUERY_DEADLINE_MS=1000U',
+                  '-D__AML_DEVICE_LIST_DEADLINE_MS=4000U', '-D__AML_POWER_OFF_DEADLINE_MS=1000U']
 ARM64_FLAGS = ['-U__amd64__', '-D__aarch64__']
 
 # Conform flags (os/types/interrupt.h): present, level, shared, fixed line.
 LEVEL_SHARED_FIXED = 0x1b
-OK, ENOENT, EINVALPARAMS, ENOTSUPPORTED = 0, 3, 4, 8
+OK, ENOENT, EINVALPARAMS, ETIMEOUT, ENOTSUPPORTED = 0, 3, 4, 6, 8
+STARTUP_FAILED = 2
 COHERENT = 2
 DIRECT, TRANSLATED = 1, 2
 
@@ -314,8 +340,15 @@ class Run:
         return tuple(int(value) for value in match.groups())
 
 
+def check_jobs(run, sci=False):
+    """The AML thread was queued as a detached job, the SCI job (with sci)
+    as a job of the main unit."""
+    assert run.all('jobs') == ['1 1' if sci else '1 0'], run.all('jobs')
+
+
 def check_pci(run):
     assert run.log(r'^acpi: 3 tables from RSDP 0x7f000000, 0 unreadable$')
+    check_jobs(run)
     assert run.starts['start namespace'] == (0, OK), run.starts
     assert run.starts['again namespace'] == (0, OK)
     tables, devices, ini, sta, other = run.summary()
@@ -510,6 +543,72 @@ PCI_QUERIES = ['irq=1,-,1,0,1', 'irq=1,-,2,3,2', 'irq=1,-,2,0,1', 'irq=1,-,4,0,1
                'irq=1,9.0,0,0,1', 'irq=1,-,1,0,5', 'irq=3,-,1,0,1', 'read=\\_SB.PCI0.RP1.VIDV']
 
 # (name, DSDT, options, check)
+def dsdt_timeout():
+    """A root whose _PRT counts its calls in PRTC and waits 3 seconds on the
+    first one."""
+    prt = aml.method('_PRT', 0,
+                     aml.increment(aml.reference('PRTC')),
+                     aml.if_(aml.lequal(aml.reference('PRTC'), aml.ONE), aml.sleep(1500), aml.sleep(1500)),
+                     aml.return_(aml.package(aml.prt_entry(1, 0, 'GSI0', 0))))
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        link('GSI0', 35),
+        pci_root('PCI0', 0, 0, 0xff, aml.name('PRTC', aml.ZERO), prt)))
+
+
+TIMEOUT_QUERY = 'irq=1,-,1,0,1'
+
+
+def check_timeout(run):
+    assert run.starts['start namespace'] == (0, OK), run.starts
+    check_jobs(run)
+    # The first query gives up while its _PRT runs, the second while it is
+    # still queued behind it. Neither touches the caller's result. The third
+    # comes after the slow _PRT ended and is answered.
+    queries = run.all('irq')
+    assert queries == [f'1,-,1,0,1 {ETIMEOUT} 0 0x0', f'1,-,1,0,1 {ETIMEOUT} 0 0x0',
+                       f'1,-,1,0,1 {OK} 35 0x{LEVEL_SHARED_FIXED:x}'], queries
+    running = run.log(r'^acpi: the PCI query did not finish within 1000 ms \(it ran for \d+ ms\), '
+                      r'its caller gives up$', level=3)
+    queued = run.log(r'^acpi: the PCI query did not start within 1000 ms, the AML thread is still busy with an '
+                     r'earlier request$', level=3)
+    late = run.log(r'^acpi: the PCI query finished after \d+ ms, after its caller gave up, and its result is '
+                   r'dropped \(0\)$', level=2)
+    assert len(running) == 1 and len(queued) == 1 and len(late) == 1, run.logs
+    # The queued query never ran: _PRT ran for the first and the third.
+    assert run.reads['\\_SB.PCI0.PRTC'] == (0, 2), run.reads
+
+
+def dsdt_load_timeout():
+    """A device whose _INI waits 6 seconds, then a PCI device whose _INI
+    reads its IDs through PCI configuration space."""
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('SLOW', aml.name('_HID', aml.string('VALI0003')),
+                   aml.method('_INI', 0, aml.sleep(2000), aml.sleep(2000), aml.sleep(2000))),
+        pci_root('PCI0', 0, 0, 0xff, config_device('RP1'))))
+
+
+def check_load_timeout(run):
+    check_jobs(run)
+    assert run.starts['start namespace'] == (STARTUP_FAILED, ETIMEOUT), run.starts
+    assert run.starts['again namespace'] == (STARTUP_FAILED, ETIMEOUT), run.starts
+    assert run.log(r'^acpi: the namespace load did not finish within 4000 ms \(it ran for \d+ ms\), '
+                   r'its caller gives up$', level=3), run.logs
+    assert run.log(r'^acpi: the namespace load finished after \d+ ms, after its caller gave up, and its result is '
+                   r'dropped \(0\)$', level=2), run.logs
+    # RP1's _INI ran after the load was abandoned: its access was refused
+    # with one line, and nothing reached configuration space.
+    refused = run.log(r'^ACPI PCI: 0:0:1.0 register 0x[0-9a-f]+: the namespace load was abandoned, PCI configuration '
+                      r'access is refused from now on: AE_ACCESS$', level=2)
+    assert len(refused) == 1, run.logs
+    assert run.ecam == (0, 0, 0), run.ecam
+    assert run.pages == (0,), run.pages
+    # The namespace is failed, so there are no roots and no answers.
+    assert run.roots == [], run.roots
+    assert run.all('irq') == [f'1,-,1,0,1 {ENOENT} 0 0x0'], run.all('irq')
+
+
 SCENARIOS = [
     ('pci', dsdt_pci, ['dma=direct'] + PCI_QUERIES, check_pci),
     ('translated', dsdt_pci, ['dma=translated'], check_translated),
@@ -524,7 +623,14 @@ SCENARIOS = [
     ('host-limit', dsdt_config, ['dma=direct', 'host=0,0,255,legacy'] + CONFIG_READS, check_host_limit),
     ('host-other-bus', dsdt_config, ['dma=direct', 'host=0,1,255,ecam'] + CONFIG_READS, check_host_other_bus),
     ('no-tables', dsdt_bad_root, ['dma=direct', 'query-fails'], check_no_tables),
+    ('timeout', dsdt_timeout, ['dma=direct', TIMEOUT_QUERY, TIMEOUT_QUERY, 'wait=3000', TIMEOUT_QUERY,
+                               'read=\\_SB.PCI0.PRTC'], check_timeout),
+    ('load-timeout', dsdt_load_timeout, ['dma=direct', 'wait=4000', TIMEOUT_QUERY], check_load_timeout),
 ]
+
+# Scenarios that run with LeakSanitizer on, so a request that is never
+# freed fails them.
+LEAK_CHECKED = {'timeout'}
 
 
 def dsdt_incoherent():
@@ -572,9 +678,10 @@ def x86_link(path, uid, possible, current=None):
                                  aml.increment(aml.reference('SRSC'))))
 
 
-def dsdt_x86(s5=True, bad_s5=False):
+def dsdt_x86(s5=True, bad_s5=False, slow_pts=False):
     """A DSDT shaped like QEMU q35's: \\_PIC picks the _PRT routes, links of
-    both kinds, \\_S5 and _PTS."""
+    both kinds, \\_S5 and _PTS. With slow_pts, _PTS waits 3 seconds before
+    it stores its argument."""
     sleep = []
     if bad_s5:
         sleep = [aml.name('_S5', aml.package())]
@@ -598,7 +705,8 @@ def dsdt_x86(s5=True, bad_s5=False):
                      aml.method('_PIC', 1, aml.store(aml.ARG0, aml.reference('PICM')),
                                 aml.increment(aml.reference('PICC'))),
                      aml.name('PTSV', aml.ZERO),
-                     aml.method('_PTS', 1, aml.store(aml.ARG0, aml.reference('PTSV'))),
+                     aml.method('_PTS', 1, *([aml.sleep(1500), aml.sleep(1500)] if slow_pts else []),
+                                aml.store(aml.ARG0, aml.reference('PTSV'))),
                      *sleep,
                      aml.scope('\\_SB',
                                osc_method(),
@@ -631,6 +739,7 @@ def check_x86_load(run, sci=True):
     active low, shared), or with sci=False events off, the enable bits the
     firmware left cleared, \\_PIC(1) before any _PRT."""
     assert run.starts['start namespace'] == (0, OK), run.starts
+    check_jobs(run, sci)
     if sci:
         check_x86_sci_reserved(run)
     else:
@@ -694,6 +803,18 @@ def check_x86_no_values(sleep_log):
         assert run.all('poweroff') == ['begin', str(OK)], run.all('poweroff')
         assert run.reads['\\PTSV'] == (0, 0), run.reads
     return check
+
+
+def check_x86_pts_timeout(run):
+    check_x86_sci_reserved(run)
+    check_jobs(run, sci=True)
+    # The preparation gave up while _PTS still ran, and _PTS ended later on
+    # the AML thread.
+    assert run.all('poweroff') == ['begin', str(ETIMEOUT)], run.all('poweroff')
+    assert run.log(r'^acpi: the power-off preparation did not finish within 1000 ms \(it ran for \d+ ms\), '
+                   r'its caller gives up$', level=3), run.logs
+    assert run.log(r'^acpi: the power-off preparation finished after \d+ ms, after its caller gave up, and its '
+                   r'result is dropped \(0\)$', level=2), run.logs
 
 
 def dsdt_x86_events():
@@ -867,16 +988,19 @@ X86_SCENARIOS = [
     ('x86-ports', lambda: dsdt_config(cca=None), ['x86', 'dma=direct', 'no-mcfg'] + CONFIG_READS, check_x86_ports),
     ('x86-ports-host', lambda: dsdt_config(cca=None), ['x86', 'dma=direct', 'no-mcfg', 'host=0,0,255,legacy'] +
      CONFIG_READS, check_x86_ports_host),
+    ('x86-pts-timeout', lambda: dsdt_x86(slow_pts=True), ['x86', 'dma=direct', 'poweroff', 'wait=3000'],
+     check_x86_pts_timeout),
 ]
 
 
-def build(temporary, archive, replace=None, arch='arm64'):
+def build(temporary, archive, replace=None, arch='arm64', short_deadlines=True):
     """Builds the test, with the deviced files built for arch ('arm64' or
-    'x86', the host). replace maps a source path to its changed text."""
+    'x86', the host). replace maps a source path to its changed text.
+    short_deadlines builds namespace.c with DEADLINE_FLAGS."""
     replace = replace or {}
     objects = []
-    flags = osl.COMMON + osl.STRICT + DEVICED_FLAGS
-    for path in DEVICED + PCI_HOST + LAYER_SOURCES + [TEST, SCI_FAKE]:
+    flags = osl.COMMON + osl.STRICT + DEVICED_FLAGS + (DEADLINE_FLAGS if short_deadlines else [])
+    for path in DEVICED + PCI_HOST + LAYER_SOURCES + [TEST, SCI_FAKE] + EVALUATE_SOURCES:
         text = osl.absolute_includes(replace.get(path, (ROOT / path).read_text()), path)
         source = Path(temporary) / ('ns-' + arch + '-' + Path(path).name)
         source.write_text(text)
@@ -903,11 +1027,11 @@ def build_all(temporary, archive, replace=None):
     return {arch: build(temporary, archive, replace, arch) for arch in ('arm64', 'x86')}
 
 
-def run_binary(binary, dsdt, options, temporary, timeout=60):
+def run_binary(binary, dsdt, options, temporary, timeout=60, leaks=False):
     path = Path(temporary) / 'dsdt.aml'
     path.write_bytes(dsdt)
     result = subprocess.run([str(binary), str(path)] + options, capture_output=True, text=True, timeout=timeout,
-                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=' + ('1' if leaks else '0')})
     return result
 
 
@@ -916,7 +1040,7 @@ def run_scenarios(binaries, temporary, check=True):
         [('x86',) + scenario for scenario in X86_SCENARIOS]
     for arch, name, dsdt, options, checker in scenarios:
         try:
-            result = run_binary(binaries[arch], dsdt(), options, temporary)
+            result = run_binary(binaries[arch], dsdt(), options, temporary, leaks=name in LEAK_CHECKED)
         except subprocess.TimeoutExpired:
             if check:
                 raise SystemExit(f'scenario {name} did not finish')
@@ -956,11 +1080,41 @@ MUTATIONS = [
      '    status = AcpiInitializeObjects(ACPI_NO_DEVICE_INIT);', '_INI is not run'),
     (FIRMWARE + 'namespace.c', '        case __NamespaceLoaded:\n        case __NamespaceAbsent:\n            __DmStartupFromStatus(OS_EOK, result);\n            return;',
      '        case __NamespaceLoaded:\n        case __NamespaceAbsent:\n            break;', 'the namespace is loaded twice'),
-    (FIRMWARE + 'namespace.c', '    if (g_namespaceState != __NamespaceLoaded) {\n        return OS_ENOENT;',
+    (FIRMWARE + 'namespace.c', '    // kernel answered on a system without them.\n'
+                               '    if (g_namespaceState != __NamespaceLoaded) {\n        return OS_ENOENT;',
+     '    // kernel answered on a system without them.\n'
      '    if (g_namespaceState == __NamespaceAbsent) {\n        return OS_ENOENT;',
      'queries run without a namespace'),
-    (FIRMWARE + 'namespace.c', '        request->State = __AmlRequestDone;\n', '',
+    (FIRMWARE + 'namespace.c', '    request->State = __AmlRequestDone;\n', '',
      'a request is never finished'),
+    # Deadlines of the AML requests.
+    (FIRMWARE + 'namespace.c', 'usched_cnd_timedwait(&g_aml.Signal, &g_aml.Lock, &deadline)',
+     'usched_cnd_timedwait(&g_aml.Signal, &g_aml.Lock, NULL)', 'a request has no deadline'),
+    (FIRMWARE + 'namespace.c', '    [__AmlOperationPowerOffPrepare] = { "power-off preparation", __AML_POWER_OFF_DEADLINE_MS }',
+     '    [__AmlOperationPowerOffPrepare] = { "power-off preparation", __AML_LOAD_DEADLINE_MS }',
+     'the power-off preparation waits as long as the load'),
+    (FIRMWARE + 'namespace.c', '                (unsigned long long)__MillisecondsSince(&request->Started), request->Status);\n'
+     '        __FreeRequest(request);\n',
+     '                (unsigned long long)__MillisecondsSince(&request->Started), request->Status);\n',
+     'an abandoned request is never freed'),
+    (FIRMWARE + 'namespace.c', '          kind->Name, kind->DeadlineMs, (unsigned long long)ranMs);\n}',
+     '          kind->Name, kind->DeadlineMs, (unsigned long long)ranMs);\n    __FreeRequest(request);\n}',
+     'the caller frees a request the AML thread still runs'),
+    (FIRMWARE + 'namespace.c', '        __RemoveQueued(request);\n', '',
+     'a request that gave up stays on the queue after it is freed'),
+    (FIRMWARE + 'namespace.c', '    if (request->State == __AmlRequestQueued) {\n        __RemoveQueued(request);',
+     '    if (0) {\n        __RemoveQueued(request);', 'a request that gave up before it started still runs'),
+    (FIRMWARE + 'namespace.c', '        g_aml.Load = __AmlLoadAbandoned;\n', '',
+     'an abandoned load is not recorded'),
+    (FIRMWARE + 'namespace.c', '            *(union AcpiPciResult*)output = request->PciResult;\n', '',
+     'the answer of a PCI query is not given to the caller'),
+    (FIRMWARE + 'namespace.c', '    usched_job_parameters_set_detached(&parameters, true);\n', '',
+     'the AML thread runs on the main unit'),
+    (FIRMWARE + 'pci-config.c', '    if (AcpiNamespaceLoadAbandoned()) {', '    if (0) {',
+     'PCI configuration is accessed after the load was abandoned'),
+    (FIRMWARE + 'namespace.c', "    if (!AcpiGbl_ReducedHardware) {\n        sciStatus = AcpiSciPrepare();\n    }\n\n    // A timed out load is not tried again. The AML thread may still be\n    // running it, so a new request would wait behind it, and ACPICA can't\n    // load a namespace twice.\n    status = __StartAmlThread();\n",
+     '    status = __StartAmlThread();\n    if (!AcpiGbl_ReducedHardware) {\n        sciStatus = AcpiSciPrepare();\n    }\n',
+     'the SCI is prepared after the AML thread started'),
     (FIRMWARE + 'pci-roots.c', "    if ((value & 3) != 3) {\n        return AE_OK;", "    if (0) {\n        return AE_OK;",
      'a root that _STA hides is listed'),
     (FIRMWARE + 'pci-roots.c', '            goto invalid;\n        }\n    }\n\n    root->Value.Id',
@@ -1112,7 +1266,7 @@ def run_dsdt(path):
     """Loads a DSDT of a firmware dump and prints the counts."""
     with tempfile.TemporaryDirectory(prefix='vali-acpi-namespace-') as temporary:
         archive = osl.compile_acpica(temporary)
-        binary = build(temporary, archive)
+        binary = build(temporary, archive, short_deadlines=False)
         result = run_binary(binary, Path(path).read_bytes(), ['dma=translated', 'any-memory'], temporary,
                             timeout=600)
         run = Run(result.stdout)

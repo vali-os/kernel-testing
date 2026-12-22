@@ -8,6 +8,11 @@
 // crashed afterwards got OS_ENOENT for its crash report and nothing was
 // printed. The process now stays TERMINATING until its primary thread is gone,
 // or until PROCESS_EXIT_TIMEOUT_MS has passed.
+//
+// A spawner can ask for one child_exited event (exit_event in
+// process_configuration). processd sends it to the spawning client when the
+// exit watcher removes the process from the table, with the crashed field set
+// when the process sent a crash report.
 #define main __StartupServerTestMain
 #include "process_startup_server_test.c"
 #undef main
@@ -25,6 +30,7 @@ static unsigned int g_signals;
 static unsigned int g_crashLines;
 static unsigned int g_watcherWarnings;
 static unsigned int g_lookupWarnings;
+static unsigned int g_eventWarnings;
 static uintptr_t    g_stack[4];
 
 static void
@@ -40,6 +46,9 @@ __CountLogLines(
     }
     if (level == OSSYSLOGLEVEL_WARNING && strstr(line, "failed to look up thread") != NULL) {
         g_lookupWarnings++;
+    }
+    if (level == OSSYSLOGLEVEL_WARNING && strstr(line, "failed to send the exit event") != NULL) {
+        g_eventWarnings++;
     }
 }
 
@@ -119,6 +128,46 @@ MemoryFree(
     return OS_EOK;
 }
 
+// What __ProcessNew needs to name a new process. The test's mstrings are
+// plain C strings.
+oserr_t
+PEImageLoadContextModulePath(
+    _In_  struct PEImageLoadContext* loadContext,
+    _In_  mstring_t*                 moduleName,
+    _Out_ mstring_t**                modulePathOut)
+{
+    *modulePathOut = (mstring_t*)"/test/test";
+    return OS_EOK;
+}
+
+mstring_t*
+mstr_new_u8(
+    _In_ const char* string)
+{
+    return (mstring_t*)strdup(string);
+}
+
+mstring_t*
+mstr_path_basename(
+    _In_ mstring_t* path)
+{
+    return (mstring_t*)strdup("test");
+}
+
+mstring_t*
+mstr_path_dirname(
+    _In_ mstring_t* path)
+{
+    return (mstring_t*)strdup("/test");
+}
+
+void
+usched_cnd_init(
+    _In_ struct usched_cnd* condition)
+{
+    memset(condition, 0, sizeof(*condition));
+}
+
 // Lists a process with handle id, primary thread id + 11 (88 for process 77)
 // and the name "test", the way __CreateProcess does after the primary thread
 // started. The test's mstrings are plain C strings.
@@ -140,6 +189,20 @@ __AddProcess(
     process->load_context->RootModule = (mstring_t*)"test";
     hashtable_set(&g_processes, &(struct process_entry) { id, process });
     hashtable_set(&g_threadmappings, &(struct thread_mapping) { id, id + 11 });
+    return process;
+}
+
+// Lists a process whose spawner, client 7, asked for the child_exited event.
+// The principal is the security group of its load context.
+static Process_t*
+__AddWatchedProcess(
+    _In_ uuid_t id)
+{
+    Process_t* process = __AddProcess(id);
+
+    process->exit_event = ProcessExitEvent_REQUESTED;
+    process->exit_event_client = 7;
+    process->load_context->SecurityGroupID = 0x40 + id;
     return process;
 }
 
@@ -318,6 +381,134 @@ __TestWatcher(void)
     g_threadLookupStatus = OS_EOK;
 }
 
+// The spawn request: exit_event registers the sending client with gracht and
+// gives its handle to PmCreateProcess. Without it no client is registered.
+static void
+__TestSpawnRequest(void)
+{
+    struct sys_process_configuration configuration = { 0 };
+    SHMTransfer_t                    transfer = __Transfer();
+    struct gracht_message            message = { .client = 7 };
+    unsigned int                     registered = g_registeredClients;
+    unsigned int                     creates = g_creates;
+
+    configuration.environ_block_length = sizeof(g_environment);
+    transfer.Token.Options.Scope = GrantTokenScopeRead;
+    assert(__ToSysSHMTransfer(&transfer, &configuration.data_buffer) == OS_EOK);
+    memcpy(g_storage, g_environment, sizeof(g_environment));
+
+    sys_process_spawn_invocation(&message, "/test", "", &configuration);
+    assert(g_response == OS_EOK && g_creates == creates + 1);
+    assert(g_registeredClients == registered);
+    assert(g_spawnOptions.ExitEvent == ProcessExitEvent_NONE);
+    assert(g_spawnOptions.ExitEventClient == GRACHT_CONN_INVALID);
+
+    configuration.exit_event = 1;
+    sys_process_spawn_invocation(&message, "/test", "", &configuration);
+    assert(g_response == OS_EOK && g_creates == creates + 2);
+    assert(g_registeredClients == registered + 1 && g_registeredClient == 7);
+    assert(g_spawnOptions.ExitEvent == ProcessExitEvent_REQUESTED);
+    assert(g_spawnOptions.ExitEventClient == 7);
+
+    // A client that cannot be registered could never get its event, so the
+    // spawn fails before a child exists.
+    g_registerFails = true;
+    sys_process_spawn_invocation(&message, "/test", "", &configuration);
+    assert(g_response == OS_EOOM && g_creates == creates + 2);
+    g_registerFails = false;
+}
+
+// __ProcessNew copies the request for the event from the spawn options into
+// the record, and every record starts with no crash.
+static void
+__TestProcessRecord(void)
+{
+    struct ProcessOptions      options = { .ExitEvent = ProcessExitEvent_REQUESTED, .ExitEventClient = 9 };
+    struct PEImageLoadContext* loadContext = calloc(1, sizeof(*loadContext));
+    OSHandle_t                 handle = { .ID = 96 };
+    Process_t*                 process;
+
+    assert(loadContext != NULL);
+    assert(__ProcessNew(&options, &handle, loadContext, &process) == OS_EOK);
+    assert(process->exit_event == ProcessExitEvent_REQUESTED && process->exit_event_client == 9);
+    assert(process->ending == ProcessEnding_EXIT);
+    DestroyProcess(process);
+
+    options = (struct ProcessOptions) { .ExitEvent = ProcessExitEvent_NONE, .ExitEventClient = GRACHT_CONN_INVALID };
+    loadContext = calloc(1, sizeof(*loadContext));
+    assert(loadContext != NULL);
+    assert(__ProcessNew(&options, &handle, loadContext, &process) == OS_EOK);
+    assert(process->exit_event == ProcessExitEvent_NONE);
+    DestroyProcess(process);
+}
+
+// The child_exited event: sent once to the spawner when the watcher removes
+// the process, never for a process that did not ask, with the crash mark, on
+// the removal after the deadline, and harmless when the spawner has ended.
+static void
+__TestExitEvent(void)
+{
+    Process_t*   process;
+    unsigned int events = g_exitEvents;
+    unsigned int deleted;
+
+    // A normal exit. Nothing is sent while the thread runs, one event once it
+    // is gone, and nothing more from later passes.
+    __AddWatchedProcess(90);
+    assert(PmTerminateProcess(90, 3) == OS_EOK);
+    assert(PmRemoveExitedProcesses() == 1 && g_exitEvents == events);
+    __ThreadsGone();
+    assert(g_exitEvents == events + 1);
+    assert(g_exitEvent.Server == __crt_get_service_server() && g_exitEvent.Client == 7);
+    assert(g_exitEvent.Handle == 90 && g_exitEvent.Principal == 0x40 + 90);
+    assert(g_exitEvent.ExitCode == 3 && g_exitEvent.Crashed == 0);
+    assert(PmRemoveExitedProcesses() == 0 && g_exitEvents == events + 1);
+
+    // A process that did not ask gets no event.
+    __AddProcess(91);
+    assert(PmTerminateProcess(91, 0) == OS_EOK);
+    __ThreadsGone();
+    assert(g_exitEvents == events + 1);
+
+    // A crash: the C library sends the report, then reports EXIT_FAILURE.
+    __AddWatchedProcess(92);
+    __ReportCrash(92);
+    assert(g_crashResponse == OS_EOK);
+    assert(PmTerminateProcess(92, EXIT_FAILURE) == OS_EOK);
+    __ThreadsGone();
+    assert(g_exitEvents == events + 2 && g_exitEvent.Handle == 92);
+    assert(g_exitEvent.ExitCode == EXIT_FAILURE && g_exitEvent.Crashed == 1);
+
+    // A crash in an exit handler, after the exit code was reported. The first
+    // exit code stays, and the event still says crashed.
+    __AddWatchedProcess(93);
+    assert(PmTerminateProcess(93, 4) == OS_EOK);
+    __ReportCrash(93);
+    assert(g_crashResponse == OS_EOK);
+    __ThreadsGone();
+    assert(g_exitEvents == events + 3 && g_exitEvent.Handle == 93);
+    assert(g_exitEvent.ExitCode == 4 && g_exitEvent.Crashed == 1);
+
+    // The thread never ends. The removal after the deadline sends the event.
+    process = __AddWatchedProcess(94);
+    assert(PmTerminateProcess(94, 6) == OS_EOK);
+    process->exit_deadline = (struct timespec) { 0 };
+    assert(PmRemoveExitedProcesses() == 0 && g_exitEvents == events + 4);
+    assert(g_exitEvent.Handle == 94 && g_exitEvent.ExitCode == 6 && g_exitEvent.Crashed == 0);
+
+    // The spawner has ended, so the send fails. It is tried once and logged
+    // once, and the process is still removed and freed.
+    deleted = g_deleted;
+    __AddWatchedProcess(95);
+    assert(PmTerminateProcess(95, 0) == OS_EOK);
+    g_exitEventFails = true;
+    __ThreadsGone();
+    g_exitEventFails = false;
+    assert(g_exitEvents == events + 5 && g_exitEvent.Handle == 95 && g_eventWarnings == 1);
+    assert(g_deleted == deleted + 1 && PmGetProcessByHandle(95) == NULL);
+    assert(PmRemoveExitedProcesses() == 0 && g_exitEvents == events + 5 && g_eventWarnings == 1);
+}
+
 int
 main(void)
 {
@@ -326,10 +517,16 @@ main(void)
     __TestCrashAfterTerminate();
     __TestLookups();
     __TestWatcher();
+    // None of the processes above asked for the child_exited event.
+    assert(g_exitEvents == 0 && g_eventWarnings == 0);
+    __TestSpawnRequest();
+    __TestProcessRecord();
+    __TestExitEvent();
     assert(g_processes.element_count == 0);
     hashtable_destroy(&g_threadmappings);
     hashtable_destroy(&g_processes);
     hashtable_destroy(&g_processHistory);
-    puts("processd exit: crash report after terminate, joins, signals, lookups and the exit watcher passed");
+    puts("processd exit: crash report after terminate, joins, signals, lookups, the exit watcher "
+         "and the exit event passed");
     return 0;
 }

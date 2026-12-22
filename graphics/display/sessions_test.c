@@ -37,7 +37,7 @@ __TestDevice(
     assert(DisplayTestGetDevice(fixture, peer, 0, &info) == OS_EOK);
     assert(info.DeviceId == DISPLAY_TEST_DEVICE_ID && info.DeviceGeneration == DISPLAY_TEST_GENERATION);
     assert(info.CommonVersion == DISPLAY_COMMON_VERSION && info.Backend == CTT_DISPLAYBACKEND_TEST);
-    assert(info.Features == 0);
+    assert(info.Features == DISPLAY_FEATURE_RENDER_WAIT);
     assert(info.MaxSessions == DISPLAY_TEST_SESSIONS && info.OutputCount == DISPLAY_TEST_OUTPUTS);
     assert(info.MaxImagesPerSession == DISPLAY_TEST_IMAGES);
     assert(info.MaxImageBytes == DISPLAY_TEST_MAX_IMAGE_BYTES);
@@ -56,6 +56,7 @@ __TestOpenChecks(
 {
     struct gracht_message_context call = { 0 };
     struct ctt_displaysessionref  session;
+    struct sys_grant_token        token;
     oserr_t                       status;
 
     assert(DisplayTestOpen(fixture, peer, DISPLAY_COMMON_VERSION + 1, 0, &session) == OS_ENOTSUPPORTED);
@@ -67,8 +68,8 @@ __TestOpenChecks(
     assert(ctt_display_open(peer->Client, &call, DISPLAY_TEST_DEVICE_ID + 1, DISPLAY_COMMON_VERSION, 0) == 0);
     assert(gracht_server_handle_event(fixture->Server, peer->Endpoint, 0) == 0);
     assert(gracht_client_await(peer->Client, &call, GRACHT_AWAIT_ALL) == 0);
-    assert(ctt_display_open_result(peer->Client, &call, &status, &session) == 0);
-    assert(status == OS_ENOENT && session.Slot == 0);
+    assert(ctt_display_open_result(peer->Client, &call, &status, &session, &token) == 0);
+    assert(status == OS_ENOENT && session.Slot == 0 && token.export_id == 0);
 }
 
 /**
@@ -303,26 +304,51 @@ __TestCapabilityControl(
 static void
 __TestInvalidService(void)
 {
-    struct DisplayTestBackend  backend;
-    struct DisplayTestControl  control = { 0 };
-    struct DisplayDeviceInfo   info = DisplayTestDeviceInfo();
-    struct DisplayBackend      calls;
-    struct DisplayControlCheck check = DisplayTestControlCheck(&control);
-    struct DisplayService*     service;
+    struct DisplayTestBackend      backend;
+    struct DisplayTestControl      control = { 0 };
+    struct DisplayTestHandles      handles = { 0 };
+    struct DisplayDeviceInfo       info = DisplayTestDeviceInfo();
+    struct DisplayBackend          calls;
+    struct DisplayControlCheck     check = DisplayTestControlCheck(&control);
+    struct DisplaySessionHandleOps handleCalls = DisplayTestHandleCalls(&handles);
+    struct DisplayService*         service = NULL;
 
     DisplayTestBackendInitialize(&backend);
     calls = DisplayTestBackendCalls(&backend);
     info.Formats |= 1U << 5;
-    assert(DisplayServiceCreate(&info, &calls, &check, DisplayProtocolEvents(), &service) == OS_EINVALPARAMS);
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+           OS_EINVALPARAMS);
     info = DisplayTestDeviceInfo();
     info.StrideAlignment = 0;
-    assert(DisplayServiceCreate(&info, &calls, &check, DisplayProtocolEvents(), &service) == OS_EINVALPARAMS);
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+           OS_EINVALPARAMS);
     info = DisplayTestDeviceInfo();
     info.OutputCount = DISPLAY_MAX_OUTPUTS + 1;
-    assert(DisplayServiceCreate(&info, &calls, &check, DisplayProtocolEvents(), &service) == OS_EINVALPARAMS);
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+           OS_EINVALPARAMS);
     info = DisplayTestDeviceInfo();
     check.Check = NULL;
-    assert(DisplayServiceCreate(&info, &calls, &check, DisplayProtocolEvents(), &service) == OS_EINVALPARAMS);
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+           OS_EINVALPARAMS);
+    check = DisplayTestControlCheck(&control);
+
+    // Every session gets a handle, so a service without the session handle
+    // calls, or with one of them missing, is not created.
+    assert(DisplayServiceCreate(&info, &calls, &check, NULL, DisplayProtocolEvents(), &service) == OS_EINVALPARAMS);
+    handleCalls.Create = NULL;
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+           OS_EINVALPARAMS);
+    handleCalls = DisplayTestHandleCalls(&handles);
+    handleCalls.Revoke = NULL;
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+           OS_EINVALPARAMS);
+    assert(service == NULL);
+
+    // With both calls the same arguments make a service.
+    handleCalls = DisplayTestHandleCalls(&handles);
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) == OS_EOK);
+    assert(DisplayServiceDestroy(service) == OS_EOK);
+    assert(handles.CreateCalls == 0);
 }
 
 int

@@ -18,4 +18,8 @@ int TestSciFire(void);
 // Waits until the SCI job has handled every signal and waits again.
 void TestSciSettle(void);
 
+// The jobs queued so far: detached ones (the AML thread) and ones on the
+// main unit (the SCI job), 0 or 1 each.
+void TestJobsQueued(int* detached, int* shared);
+
 #endif //!__TEST_SCI_FAKE_H__

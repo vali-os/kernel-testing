@@ -10,17 +10,25 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/rpi-firmware"
-# Sources linked into the test. main.c and device.c are included by the test
-# file, so it can reach their file-local state. The time helpers of
+COMMON = ROOT / "modules/platform/common"
+# Sources linked into the test. device.c is included by the test file, so it
+# can reach its file-local state. The shared controller host, its module part
+# and the adapters of the module's contracts (modules/platform/common) are
+# linked in as well. The time helpers of
 # ddk/time.h and usched are replaced by the fake clock.
-TEST_SOURCES = ("clock.c", "display.c", "firmware.c", "gpio.c", "log.c", "mailbox.c", "property.c", "service.c")
+TEST_SOURCES = ("clock.c", "display.c", "firmware.c", "gpio.c", "log.c", "mailbox.c", "property.c")
 # Every module source must also build for each Vali target.
-TARGET_SOURCES = TEST_SOURCES + ("device.c", "main.c")
-HEADERS = ("device.h", "firmware.h", "log.h", "mailbox.h", "property.h")
+TARGET_SOURCES = TEST_SOURCES + ("device.c",)
+# The shared host, the module and the adapters of the contracts the module
+# serves, linked from the copy next to the module.
+COMMON_SOURCES = ("controller-host.c", "controller-module.c", "contract-clock.c", "contract-firmware.c",
+                  "contract-gpio.c")
+HEADERS = ("firmware.h", "log.h", "mailbox.h", "property.h")
 CONTRACTS = ("driver", "gpio", "clock", "firmware")
 
 # Each mutation must make an assertion in rpi_firmware_test.c fail. The path
-# is relative to the module directory, inside a copy of it.
+# is relative to the module directory, inside a copy of it. The shared host
+# is copied next to it, as ../common.
 MUTATIONS = (
     ("slot of a timed-out call used again before its answer", "mailbox.c",
      "        mailbox->WaitingSlots |= 1ULL << slot;\n",
@@ -115,15 +123,19 @@ MUTATIONS = (
     ("cleanup-only DMA context not closed", "firmware.c",
      "    if (firmware->Dma != NULL) {\n        oserr = DMAClose(&firmware->Dma);",
      "    if (firmware->Dma != NULL && firmware->Buffer != NULL) {\n        oserr = DMAClose(&firmware->Dma);"),
-    ("device served only after the enable returned", "device.c",
-     "    __SetState(device, __FirmwareDeviceServing);\n    oserr = __EnableControllers(device);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n",
-     "    oserr = __EnableControllers(device);\n    __SetState(device, __FirmwareDeviceServing);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n"),
-    ("busy Disable ignored", "device.c",
-     "    if (oserr != OS_EOK && oserr != OS_ENOENT) {\n        if (RpiLogShouldWrite(&device->DisableLimit",
-     "    if (false) {\n        if (RpiLogShouldWrite(&device->DisableLimit"),
-    ("one kind missing fails the device", "device.c",
-     "    if (oserr == OS_ENOENT) {\n        NOTICE(",
-     "    if (false) {\n        NOTICE("),
+    ("device served only after the enable returned", "../common/controller-host.c",
+     "    __SetServe(device, PlatformControllerServeOn);\n\n    if (device->ControllerKinds != 0) {\n"
+     "        oserr = __EnableController(host, device);\n        if (oserr != OS_EOK) {\n            return oserr;\n"
+     "        }\n    }\n",
+     "    if (device->ControllerKinds != 0) {\n        oserr = __EnableController(host, device);\n"
+     "        if (oserr != OS_EOK) {\n            return oserr;\n        }\n    }\n"
+     "    __SetServe(device, PlatformControllerServeOn);\n"),
+    ("busy Disable ignored", "../common/controller-host.c",
+     "        if (oserr != OS_EOK && oserr != OS_ENOENT) {",
+     "        if (false) {"),
+    ("one kind missing fails the device", "../common/controller-host.c",
+     "        if (oserr == OS_ENOENT) {\n            NOTICE(",
+     "        if (false) {\n            NOTICE("),
     ("clock rate set although it is fast enough", "clock.c",
      "    if (request.Value[__VALUE_RATE] >= minimum) {",
      "    if (false) {"),
@@ -210,14 +222,29 @@ MUTATIONS = (
      "    return failure->Reason == RpiFailureParseError || failure->Reason == RpiFailureNotAnswered;",
      "    return failure->Reason == RpiFailureParseError;"),
     ("firmware requests not enabled", "device.c",
-     "#define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE)",
-     "#define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)"),
+     "        .Clock = &g_clockOperations,\n        .Firmware = &g_firmwareOperations\n",
+     "        .Clock = &g_clockOperations\n"),
     ("firmware protocol not registered", "device.c",
-     "&ctt_firmware_server_protocol",
-     "&ctt_clock_server_protocol"),
-    ("firmware kind not tried on its own", "device.c",
-     "    oserr = __EnableKind(device, DEVICE_CONTROLLER_FIRMWARE);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n",
-     ""),
+     "    PLATFORM_FIRMWARE_PROTOCOL,",
+     "    PLATFORM_CLOCK_PROTOCOL,"),
+    ("firmware kind not tried on its own", "../common/controller-host.c",
+     "kind != 0 && kind <= wanted;",
+     "kind != 0 && kind * 2 <= wanted;"),
+    ("device that does DMA never started", "device.c",
+     "        .StartMode = PlatformControllerStartDma,",
+     "        .StartMode = PlatformControllerStartNone,"),
+    ("message page kept after the teardown", "device.c",
+     "            .CloseDma = __CloseDma\n",
+     "            .CloseDma = NULL\n"),
+    ("kinds tried on their own only for a set", "device.c",
+     "        .EnableMode = PlatformControllerEnableEachKind,",
+     "        .EnableMode = PlatformControllerEnableAll,"),
+    ("firmware table without the display stop", "device.c",
+     "    .StopDisplay = __FirmwareStopDisplay\n", ""),
+    ("clock table without its rate", "device.c",
+     "    .GetRate = __FirmwareClockGetRate,\n", ""),
+    ("GPIO table without its read", "device.c",
+     "    .GetValue = __GpioGetValue\n", ""),
 )
 
 
@@ -235,7 +262,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread",
-             "-I" + str(output), "-I" + str(module_root)]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -260,7 +287,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(MODULE)]
+    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON)]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -278,9 +305,9 @@ def cross_compile(output):
 
 def run_test(output, module_root, binary, environment):
     flags = host_flags(output, module_root)
-    flags.append('-DRPI_FIRMWARE_MAIN_SOURCE="' + str(module_root / "main.c") + '"')
     flags.append('-DRPI_FIRMWARE_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
+    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
     sources += [str(ROOT / "testing/rpi_firmware_test.c"), str(ROOT / "librt/libds/list.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=120)
@@ -310,13 +337,14 @@ def main():
             mutant_root = output / "mutant"
             if mutant_root.exists():
                 shutil.rmtree(mutant_root)
-            shutil.copytree(MODULE, mutant_root)
-            target = mutant_root / file_name
+            shutil.copytree(MODULE, mutant_root / MODULE.name)
+            shutil.copytree(COMMON, mutant_root / "common")
+            target = mutant_root / MODULE.name / file_name
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))
             try:
-                completed = run_test(output, mutant_root, binary, environment)
+                completed = run_test(output, mutant_root / MODULE.name, binary, environment)
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"Mutation hung instead of failing an assertion: {name}")
             # A sanitizer crash or an arbitrary nonzero exit is not evidence

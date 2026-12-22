@@ -1,7 +1,9 @@
-"""Check the shared platform controller host (modules/platform/common):
-setup and teardown order, ServiceLock discipline, protocol deduplication and
-bounds, partial setup rollback, resumable teardown failures, ReleaseAll, and
-driver protocol registration on a POSIX host with ASan/UBSan."""
+"""Check the shared platform controller host (modules/platform/common): the
+block table and its lookup, setup and teardown order, ServiceLock discipline,
+protocol deduplication and bounds, partial setup rollback, the module stop
+(ReleaseAll), driver protocol registration and the four options of a block
+type (DeviceStart with DMA memory, enabling each kind on its own, a hook that
+refuses a stop, optional register ranges) on a POSIX host with ASan/UBSan."""
 import argparse
 import os
 from pathlib import Path
@@ -29,8 +31,8 @@ MUTATIONS = (
      "    if (host->RegisteredProtocolCount >= PLATFORM_CONTROLLER_MAX_PROTOCOLS) {",
      "    if (host->RegisteredProtocolCount >= PLATFORM_CONTROLLER_MAX_PROTOCOLS - 1) {"),
     ("device does not serve while enable runs", "controller-host.c",
-     "    __SetServe(host, device, PlatformControllerServeOn);",
-     "    __SetServe(host, device, PlatformControllerServeOff);"),
+     "    __SetServe(device, PlatformControllerServeOn);",
+     "    __SetServe(device, PlatformControllerServeOff);"),
     ("busy controller disable ignored", "controller-host.c",
      "        if (oserr != OS_EOK && oserr != OS_ENOENT) {",
      "        if (false) {"),
@@ -38,8 +40,11 @@ MUTATIONS = (
      "        if (oserr != OS_EOK && oserr != OS_ENOENT) {",
      "        if (oserr != OS_EOK) {"),
     ("restore hook skipped on teardown", "controller-host.c",
-     "    if (host->Operations.Restore != NULL) {",
+     "    if (device->Stage >= PlatformControllerStageDescribed && type->Operations.Restore != NULL) {",
      "    if (false) {"),
+    ("restore hook run after a failed describe", "controller-host.c",
+     "    if (device->Stage >= PlatformControllerStageDescribed && type->Operations.Restore != NULL) {",
+     "    if (type->Operations.Restore != NULL) {"),
     ("ranges released forward instead of reverse", "controller-host.c",
      "        oserr = DeviceIoRelease(&device->Ranges[device->RangesAcquired - 1]);",
      "        oserr = DeviceIoRelease(&device->Ranges[0]);"),
@@ -52,17 +57,109 @@ MUTATIONS = (
      "            device->RangesAcquired--;\n"
      "            return oserr;"),
     ("DeviceStop skipped on teardown", "controller-host.c",
-     "    if (device->Stage == PlatformControllerStagePrepared) {",
-     "    if (false) {"),
+     "    if (device->Stage >= PlatformControllerStagePrepared) {\n        oserr = DeviceSetStage(deviceId, DeviceStop);",
+     "    if (false) {\n        oserr = DeviceSetStage(deviceId, DeviceStop);"),
     ("LockServing ignores serve state", "controller-host.c",
-     "    if (device == NULL || device->Serve != PlatformControllerServeOn) {",
-     "    if (device == NULL) {"),
+     "    if (device->Serve != PlatformControllerServeOn) {", "    if (false) {"),
     ("driver protocol failure returned as OS_EOK", "controller-host.c",
      "        return OS_EUNKNOWN;\n    }\n    return OS_EOK;\n}",
      "        return OS_EOK;\n    }\n    return OS_EOK;\n}"),
     ("ControllerKinds zero still enables controller", "controller-host.c",
      "    if (device->ControllerKinds != 0) {",
      "    if (true) {"),
+    ("GPIO table gives no GPIO kind", "controller-host.c",
+     "        kinds |= DEVICE_CONTROLLER_GPIO;\n", ""),
+    ("firmware table gives no firmware kind", "controller-host.c",
+     "        kinds |= DEVICE_CONTROLLER_FIRMWARE;\n", ""),
+    ("contract table without a protocol accepted", "controller-host.c",
+     "        if (contracts[i].Protocol == NULL) {", "        if (false) {"),
+    ("only the first compatible entry is looked at", "controller-host.c",
+     "        offset += (uint32_t)strlen(entry) + 1;",
+     "        break;"),
+    ("unknown compatible accepted", "controller-host.c",
+     "            if (strcmp(entry, key) == 0) {",
+     "            if (true) {"),
+    ("identity list without its last NUL byte read", "controller-host.c",
+     "    if (list == NULL || length == 0 || list[length - 1] != '\\0') {",
+     "    if (list == NULL || length == 0) {"),
+    ("lookup still reads the node", "controller-host.c",
+     "    uint32_t offset = 0;\n\n    if (list == NULL",
+     "    uint32_t offset = 0;\n    extern oserr_t DeviceFirmwareNodeRead(uuid_t device, void* node);\n"
+     "    uint64_t node[8];\n\n    (void)DeviceFirmwareNodeRead(deviceId, node);\n"
+     "    if (list == NULL"),
+    ("ACPI identity matched with the compatible", "controller-host.c",
+     "    if (identity == PlatformControllerIdentityAcpi) {", "    if (identity == 99) {"),
+    ("check failure ignored", "controller-host.c",
+     "        oserr = type->Operations.Check(device);\n        if (oserr != OS_EOK) {",
+     "        oserr = type->Operations.Check(device);\n        if (false) {"),
+    ("DMA device never started", "controller-host.c",
+     "    if (type->StartMode == PlatformControllerStartDma) {\n        oserr = __StartDma(host, device);",
+     "    if (false) {\n        oserr = __StartDma(host, device);"),
+    ("device without DMA started", "controller-host.c",
+     "    if (type->StartMode == PlatformControllerStartDma) {\n        oserr = __StartDma(host, device);",
+     "    if (true) {\n        oserr = __StartDma(host, device);"),
+    ("DMA memory set up after DeviceStart", "controller-host.c",
+     "    if (device->Type->Operations.OpenDma != NULL) {\n        oserr = device->Type->Operations.OpenDma(device);\n"
+     "        if (oserr != OS_EOK) {\n            return oserr;\n        }\n    }\n\n"
+     "    oserr = DeviceSetStage(device->DeviceId, DeviceStart);\n    if (oserr != OS_EOK) {\n"
+     "        ERROR(\"%s %u: starting the device failed: %u\", host->LogTag, device->DeviceId, oserr);\n"
+     "        return oserr;\n    }\n",
+     "    oserr = DeviceSetStage(device->DeviceId, DeviceStart);\n    if (oserr != OS_EOK) {\n"
+     "        ERROR(\"%s %u: starting the device failed: %u\", host->LogTag, device->DeviceId, oserr);\n"
+     "        return oserr;\n    }\n"
+     "    if (device->Type->Operations.OpenDma != NULL) {\n        oserr = device->Type->Operations.OpenDma(device);\n"
+     "        if (oserr != OS_EOK) {\n            return oserr;\n        }\n    }\n\n"),
+    ("DMA memory not freed in teardown", "controller-host.c",
+     "    if (device->Stage >= PlatformControllerStagePrepared && type->StartMode == PlatformControllerStartDma &&",
+     "    if (false &&"),
+    ("DMA memory freed for a device never prepared", "controller-host.c",
+     "    if (device->Stage >= PlatformControllerStagePrepared && type->StartMode == PlatformControllerStartDma &&",
+     "    if (type->StartMode == PlatformControllerStartDma &&"),
+    ("each kind not tried on its own", "controller-host.c",
+     "    if (oserr == OS_ENOENT && device->Type->EnableMode == PlatformControllerEnableEachKind) {",
+     "    if (false) {"),
+    ("each kind tried on its own without the option", "controller-host.c",
+     "    if (oserr == OS_ENOENT && device->Type->EnableMode == PlatformControllerEnableEachKind) {",
+     "    if (oserr == OS_ENOENT) {"),
+    ("one kind missing fails the device", "controller-host.c",
+     "        if (oserr == OS_ENOENT) {\n            NOTICE(",
+     "        if (false) {\n            NOTICE("),
+    ("the last kind not tried on its own", "controller-host.c",
+     "kind != 0 && kind <= wanted;",
+     "kind != 0 && kind * 2 <= wanted;"),
+    ("kinds deviced refused still disabled", "controller-host.c",
+     "    device->ControllerKinds = accepted;\n",
+     ""),
+    ("no kind accepted counts as success", "controller-host.c",
+     "    if (accepted == 0) {",
+     "    if (false) {"),
+    ("enabled kinds not disabled after a refused kind", "controller-host.c",
+     "    if (accepted != 0) {\n        device->Enabled = PlatformControllerEnableOn;",
+     "    if (false) {\n        device->Enabled = PlatformControllerEnableOn;"),
+    ("stop hook ignored", "controller-host.c",
+     "    if (device->Type->Operations.CanStop == NULL) {",
+     "    if (true) {"),
+    ("stop hook run without the device lock", "controller-host.c",
+     "    usched_mtx_lock(&device->ServeLock);\n    oserr = device->Type->Operations.CanStop(device);\n"
+     "    usched_mtx_unlock(&device->ServeLock);\n",
+     "    oserr = device->Type->Operations.CanStop(device);\n"),
+    ("optional range failure ends the setup", "controller-host.c",
+     "            if (device->Type->RangeMode == PlatformControllerRangesOptional) {",
+     "            if (false) {"),
+    ("required range failure ignored", "controller-host.c",
+     "            if (device->Type->RangeMode == PlatformControllerRangesOptional) {",
+     "            if (true) {"),
+    ("ranges after an unmapped optional range kept", "controller-host.c",
+     "                device->RangeCount = device->RangesAcquired;\n",
+     ""),
+    ("module stop ends at the first device that does not stop", "controller-host.c",
+     "        (void)__ReleaseDevice(host, element->value);",
+     "        if (__ReleaseDevice(host, element->value) != OS_EOK) {\n            break;\n        }"),
+    ("stop hook run with the list lock", "controller-host.c",
+     "    usched_mtx_lock(&device->ServeLock);\n    oserr = device->Type->Operations.CanStop(device);\n"
+     "    usched_mtx_unlock(&device->ServeLock);\n",
+     "    usched_mtx_lock(&host->ListLock);\n    oserr = device->Type->Operations.CanStop(device);\n"
+     "    usched_mtx_unlock(&host->ListLock);\n"),
 )
 
 

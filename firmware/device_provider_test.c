@@ -77,6 +77,15 @@ static void __CheckRp1RuntimeLock(struct Rp1Bus* bus, int needsPci);
 static bool g_pauseStopRequest;
 static DmDevice_t* g_pausedStopDevice;
 
+// Counts the event reads of the DMA service. __TestRequestDmaLock checks that
+// a request that does not turn DMA on reads no events.
+static unsigned int g_drainCalls;
+// Set while __TestRequestDmaLock has installed a DMA binding by hand. The
+// kernel binding check then answers with g_bindingCheckResult.
+static int g_bindingChecksAllowed;
+static OSDmaBindParameters_t g_bindingCheckRequest;
+static OSDmaBindingResult_t g_bindingCheckResult;
+
 static oserr_t __TestRemoveDeviceDma(uuid_t deviceId)
 {
     oserr_t status = DmDmaRemoveDevice(deviceId);
@@ -154,15 +163,42 @@ PciMsixDeviceProbe(
     return OS_ENOTSUPPORTED;
 }
 
+// The MSI-X engine as the cleanup after a lost driver reaches it
+// (__TestPciDriverLost). Only that case lets a request reach it. It records
+// each operation, its allocation and the command register at that time, and
+// answers with Answers in order. A released reservation restores the command
+// bits it saved, as __MsixRestoreConfiguration does, and is freed.
+static struct {
+    int          Allowed;
+    unsigned int Calls;
+    uint32_t     Operations[4];
+    uuid_t       Allocations[4];
+    uint16_t     Commands[4];
+    oserr_t      Answers[4];
+} g_lostMsix;
+static uint8_t g_lostConfig[256];
+
 oserr_t
 PciMsixDeviceControl(
     _In_ struct PciDevice* device,
     _In_ const struct PciInterruptRequest* request)
 {
-    (void)device;
-    (void)request;
-    CHECK(0);
-    return OS_ENOTSUPPORTED;
+    uint16_t* command = (uint16_t*)&g_lostConfig[PCI_COMMAND_OFFSET];
+    oserr_t   status;
+
+    CHECK(g_lostMsix.Allowed && g_lostMsix.Calls < 4 && g_pciLocks == 1);
+    CHECK(request->Strategy == INTERRUPT_STRATEGY_MSIX && request->Count == 0 && request->Reserved == 0);
+    g_lostMsix.Operations[g_lostMsix.Calls] = request->Operation;
+    g_lostMsix.Allocations[g_lostMsix.Calls] = request->Allocation;
+    g_lostMsix.Commands[g_lostMsix.Calls] = *command;
+    status = g_lostMsix.Answers[g_lostMsix.Calls++];
+    // Like the real engine, a second release finds nothing left to restore.
+    if (status == OS_EOK && request->Operation == PciInterruptRelease && device->Msix != NULL) {
+        *command = (uint16_t)((*command & ~MSIX_COMMAND_BITS) | (device->Msix->Command & MSIX_COMMAND_BITS));
+        free(device->Msix);
+        device->Msix = NULL;
+    }
+    return status;
 }
 
 // Capture only the operation being asserted; unrelated fixtures may also warn.
@@ -292,6 +328,16 @@ usched_mtx_unlock(
     CHECK(g_rp1LockDepth != 0 && g_rp1Locks[g_rp1LockDepth - 1] == mutex);
     g_rp1LockDepth--;
 }
+
+// The request gate of the RP1 bus. No case here sends two requests for one
+// child at once, so no request ever waits. A wait would never end.
+void usched_cnd_init(struct usched_cnd* condition) { memset(condition, 0, sizeof(*condition)); }
+void usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* mutex)
+{
+    (void)condition; (void)mutex;
+    CHECK(0);
+}
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; CHECK(g_rp1LockDepth != 0); }
 
 void
 spinlock_init(
@@ -524,17 +570,16 @@ __TestProviders(void)
         12, 99, 4, &value) == OS_EOK && first.Value == 99);
     CHECK(DmHandleIoctl2(700, second.DeviceId, 0, 0, 55, 4, &value) == OS_ENOTSUPPORTED);
     CHECK(value == 55 && second.RegisterRequests == 0);
-    // Retired DMA ioctl slots now carry Ethernet requests. Both must reach the
-    // assigned device's bus callback, whose status is returned unchanged.
-    CHECK(OSIOCTLREQUEST_ETHERNET_CONFIG == (7 | __IOCTL_IN));
-    CHECK(OSIOCTLREQUEST_ETHERNET_PHY_RESET == 8);
-    CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_ETHERNET_CONFIG,
+    // A request that the device manager does not answer itself reaches the
+    // assigned device's bus callback, whose status is returned unchanged:
+    // one with and one without __IOCTL_IN.
+    CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE,
         &value, sizeof(value)) == OS_ENOTSUPPORTED);
     CHECK(second.Controls == 20);
-    CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_ETHERNET_PHY_RESET,
+    CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_DEVICE_RESET,
         &value, sizeof(value)) == OS_ENOTSUPPORTED);
     CHECK(second.Controls == 30);
-    CHECK(DmHandleIoctl(701, second.DeviceId, OSIOCTLREQUEST_ETHERNET_CONFIG,
+    CHECK(DmHandleIoctl(701, second.DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE,
         &value, sizeof(value)) == OS_EPERMISSIONS);
     CHECK(second.Controls == 30);
     CHECK(DmDeviceDestroy(second.DeviceId) == OS_EOK);
@@ -568,6 +613,164 @@ __TestProviders(void)
         CHECK(first.References == 0 && first.Releases == 1);
         CHECK(DmHandleIoctl2(700, first.DeviceId, 0, 0, 0, 4, &value) == OS_ENOENT);
     }
+}
+
+// Bus callbacks of __TestRequestDmaLock. Each records whether the DMA lock was
+// held while it ran.
+static int          g_callbackSawDmaLock;
+static unsigned int g_lockProbeControls;
+static unsigned int g_lockProbeRegisters;
+
+static oserr_t
+__LockProbeControl(
+    _In_ void* context,
+    _In_ uuid_t principal,
+    _In_ enum OSIOCtlRequest request,
+    _In_ void* buffer,
+    _In_ size_t length)
+{
+    (void)context; (void)request; (void)buffer; (void)length;
+    CHECK(g_registryLocks == 0 && principal == 700);
+    g_callbackSawDmaLock = g_dmDmaLock.references;
+    g_lockProbeControls++;
+    return OS_EOK;
+}
+
+static oserr_t
+__LockProbeAccessRegister(
+    _In_ void* context,
+    _In_ int direction,
+    _In_ unsigned int reg,
+    _InOut_ size_t* value,
+    _In_ size_t width)
+{
+    (void)context; (void)direction; (void)reg; (void)value; (void)width;
+    CHECK(g_registryLocks == 0);
+    g_callbackSawDmaLock = g_dmDmaLock.references;
+    g_lockProbeRegisters++;
+    return OS_EOK;
+}
+
+static const struct DmDeviceBusOperations g_lockProbeOperations = {
+    .AddReference = __ProviderRetain,
+    .Release = __ProviderRelease,
+    .Control = __LockProbeControl,
+    .AccessRegister = __LockProbeAccessRegister
+};
+
+// Only a request that turns DMA on (bus mastering or the DeviceStart stage)
+// runs under the DMA lock. Every other request, and every register access,
+// reaches the bus with the DMA lock free and reads no DMA events. Both kinds
+// still refuse a caller that is not the driver, and a device in removal. The
+// DMA binding of the device is set up by hand: the kernel side of it is
+// covered by dma_service_test.
+static void
+__TestRequestDmaLock(void)
+{
+    static struct DmDmaLease lease;
+    struct __TestProvider provider = { 0 };
+    struct DmDeviceRegistration registration = {
+        .Description = __NewDescription(),
+        .Kind = DmDeviceDescriptionGeneric,
+        .Bus = { .Operations = &g_lockProbeOperations, .Context = &provider }
+    };
+    struct OSIOCtlBusControl noMaster = { .Flags = DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_MMIO_ENABLE };
+    struct OSIOCtlBusControl master = { .Flags = DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE };
+    enum DeviceStage prepare = DevicePrepare;
+    enum DeviceStage start = DeviceStart;
+    enum DeviceStage stop = DeviceStop;
+    enum DmDmaManagerState managerState = g_dmDmaState.ManagerState;
+    DmDmaHost_t host = { 0 };
+    DmDmaAttachment_t attachment = { 0 };
+    uuid_t id;
+    size_t value = 0;
+    unsigned int drains;
+
+    CHECK(DmDeviceCreateWithBus(&registration, 0, &provider.DeviceId) == OS_EOK);
+    id = provider.DeviceId;
+    __AssignDriver(id, 700);
+
+    // Requests that do not turn DMA on.
+    drains = g_drainCalls;
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_BUS_CONTROL, &noMaster, sizeof(noMaster)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 0);
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &prepare, sizeof(prepare)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 0);
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 0);
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_RESOURCES, &value, sizeof(value)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 0);
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl2(700, id, DEVICEMANAGER_IOCTL_EXT_READ, 0x40, 0, 4, &value) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 0 && g_lockProbeRegisters == 1);
+    CHECK(g_lockProbeControls == 4 && g_drainCalls == drains);
+
+    // Without a DMA manager, a request that turns DMA on is refused before
+    // it reaches the bus.
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_BUS_CONTROL, &master, sizeof(master)) == OS_ENOTSUPPORTED);
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &start, sizeof(start)) == OS_ENOTSUPPORTED);
+    CHECK(g_lockProbeControls == 4 && g_drainCalls == drains + 2 && g_dmDmaLock.references == 0);
+
+    // A live binding on a ready host: both requests that turn DMA on reach
+    // the bus with the DMA lock held.
+    host.Device = id;
+    host.Devices = 1;
+    host.State = DmDmaHostReady;
+    attachment.Device = id;
+    attachment.RouteState = DmDmaRouteReady;
+    attachment.Id.Value = 41;
+    attachment.Host = &host;
+    attachment.Binding.Principal = 700;
+    attachment.Binding.RequestId = 1;
+    attachment.Binding.Lease = &lease;
+    attachment.Binding.Result = (OSDmaBindingResult_t) { .Handle = 77, .Generation = 3 };
+    g_dmDmaState.ManagerState = DmDmaManagerReady;
+    g_dmDmaState.Devices = &attachment;
+    g_dmDmaState.Hosts = &host;
+    g_bindingChecksAllowed = 1;
+    g_bindingCheckRequest = (OSDmaBindParameters_t) { .Attachment = 41, .Principal = 700, .RequestId = 1 };
+    g_bindingCheckResult = attachment.Binding.Result;
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_BUS_CONTROL, &master, sizeof(master)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 1);
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &start, sizeof(start)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 1);
+    CHECK(g_lockProbeControls == 6 && g_dmDmaLock.references == 0);
+    // A request that does not turn DMA on still runs without the lock.
+    g_callbackSawDmaLock = -1;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)) == OS_EOK);
+    CHECK(g_callbackSawDmaLock == 0 && g_lockProbeControls == 7);
+
+    // Another caller is refused on both paths before the bus sees the request,
+    // also one whose low 32 bits match the driver.
+    CHECK(DmHandleIoctl(701, id, OSIOCTLREQUEST_BUS_CONTROL, &noMaster, sizeof(noMaster)) == OS_EPERMISSIONS);
+    CHECK(DmHandleIoctl(701, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)) == OS_EPERMISSIONS);
+    CHECK(DmHandleIoctl((1ULL << 32) | 700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stop, sizeof(stop)) == OS_EPERMISSIONS);
+    CHECK(DmHandleIoctl(701, id, OSIOCTLREQUEST_BUS_CONTROL, &master, sizeof(master)) == OS_EPERMISSIONS);
+    CHECK(DmHandleIoctl(701, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &start, sizeof(start)) == OS_EPERMISSIONS);
+    CHECK(DmHandleIoctl2(701, id, DEVICEMANAGER_IOCTL_EXT_READ, 0x40, 0, 4, &value) == OS_EPERMISSIONS);
+    CHECK(g_lockProbeControls == 7 && g_lockProbeRegisters == 1);
+
+    // A device in removal is refused on both paths.
+    DmDeviceFindLocked(id)->State = DmDeviceRemoving;
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_BUS_CONTROL, &noMaster, sizeof(noMaster)) == OS_EBUSY);
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)) == OS_EBUSY);
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_BUS_CONTROL, &master, sizeof(master)) == OS_EBUSY);
+    CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_DEVICE_SET_STAGE, &start, sizeof(start)) == OS_EBUSY);
+    CHECK(DmHandleIoctl2(700, id, DEVICEMANAGER_IOCTL_EXT_READ, 0x40, 0, 4, &value) == OS_EBUSY);
+    CHECK(g_lockProbeControls == 7 && g_lockProbeRegisters == 1 && g_dmDmaLock.references == 0);
+
+    g_bindingChecksAllowed = 0;
+    g_dmDmaState.Devices = NULL;
+    g_dmDmaState.Hosts = NULL;
+    g_dmDmaState.ManagerState = managerState;
+    CHECK(DmDeviceDestroy(id) == OS_EOK && provider.References == 0);
 }
 
 static void
@@ -777,8 +980,10 @@ __TestPciProvider(void)
 
     // Route queries read the host's configured translation without touching
     // device registers. Active preparation must return the same description.
+    // The function is the DMA host of its own route, so it is a recovery
+    // group of its own (__PciStopDma).
     CHECK(DmDeviceDescribeDma(first.DeviceId, &route) == OS_EOK);
-    CHECK(route.DeviceId == first.DeviceId && route.HostId == 117);
+    CHECK(route.DeviceId == first.DeviceId && route.HostId == first.DeviceId && route.HostId != root.DeviceId);
     CHECK(route.AddressLimit == UINT64_MAX && route.CachePolicy == DmDmaCacheCoherent);
     CHECK(route.Map.Count == 1 && route.Map.Ranges[0].PhysicalBase == 0x4000);
     CHECK(route.Map.Ranges[0].DeviceBase == 0x1000 && route.Map.Ranges[0].Length == 0x2000);
@@ -818,9 +1023,9 @@ __TestPciProvider(void)
             &enable, sizeof(enable)) == OS_ENOTSUPPORTED);
         CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
             &stage, sizeof(stage)) == OS_ENOTSUPPORTED);
-        CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_ETHERNET_CONFIG,
+        CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE,
             &value, sizeof(value)) == OS_ENOTSUPPORTED && value == 42);
-        CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_ETHERNET_PHY_RESET,
+        CHECK(DmHandleIoctl(700, second.DeviceId, OSIOCTLREQUEST_DEVICE_RESET,
             &value, sizeof(value)) == OS_ENOTSUPPORTED && value == 42);
         CHECK(secondRegisters.Writes == before);
     }
@@ -936,6 +1141,282 @@ __CreateTranslatedFunction(PciDevice_t* device)
     return device->DeviceId;
 }
 
+/*
+ * The cleanup after a driver whose process ended (__PciDriverLost in
+ * bus/pci/device.c). The function's configuration space is g_lostConfig.
+ */
+
+static size_t
+__ReadLostConfig(
+    _In_ PciHost_t* host,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t reg,
+    _In_ size_t width)
+{
+    size_t value = 0;
+
+    (void)host; (void)bus; (void)slot; (void)function;
+    CHECK(g_pciLocks == 1 && g_registryLocks == 0);
+    CHECK(reg + width <= sizeof(g_lostConfig));
+    for (size_t i = 0; i < width; i++) {
+        value |= (size_t)g_lostConfig[reg + i] << (i * 8);
+    }
+    return value;
+}
+
+static void
+__WriteLostConfig(
+    _In_ PciHost_t* host,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t reg,
+    _In_ size_t value,
+    _In_ size_t width)
+{
+    (void)host; (void)bus; (void)slot; (void)function;
+    CHECK(g_pciLocks == 1 && g_registryLocks == 0);
+    CHECK(reg + width <= sizeof(g_lostConfig));
+    for (size_t i = 0; i < width; i++) {
+        g_lostConfig[reg + i] = (uint8_t)(value >> (i * 8));
+    }
+}
+
+// The command register of the function.
+static uint16_t
+__LostCommand(void)
+{
+    return (uint16_t)(g_lostConfig[PCI_COMMAND_OFFSET] | (g_lostConfig[PCI_COMMAND_OFFSET + 1] << 8));
+}
+
+// The function as its driver left it: bus mastering, memory and I/O decoding
+// on, and an enabled 32-bit MSI capability at 0x50 whose saved registers are
+// all zero.
+static void
+__LostSetUp(
+    _Out_ PciDevice_t* function,
+    _In_  PciHost_t*   host)
+{
+    memset(g_lostConfig, 0, sizeof(g_lostConfig));
+    g_lostConfig[PCI_COMMAND_OFFSET] = PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO;
+    g_lostConfig[0x52] = 0x01;
+    g_lostConfig[0x54] = 0xF0;
+    g_lostConfig[0x58] = 0x41;
+    memset(function, 0, sizeof(*function));
+    function->Host = host;
+    function->Bus = 1;
+    function->Slot = 2;
+    function->Msi = (struct PciMsiState) {
+        .Allocation = 77, .Stage = PciMsiMayDeliver, .Capability = 0x50
+    };
+    memset(&g_lostMsix, 0, sizeof(g_lostMsix));
+}
+
+// Runs DriverLost as the device manager does: through the operations of the
+// bus, with no lock held before and none left held after.
+static void
+__LostRun(
+    _In_ PciDevice_t* function)
+{
+    CHECK(g_pciDeviceBusOperations.DriverLost != NULL);
+    CHECK(g_pciLocks == 0 && g_registryLocks == 0);
+    g_pciDeviceBusOperations.DriverLost(function);
+    CHECK(g_pciLocks == 0 && g_registryLocks == 0);
+}
+
+/**
+ * The function stops writing memory and sending message interrupts: bus
+ * mastering and decoding go off, and the MSI or MSI-X reservation of the
+ * ended driver is disabled and released with its own allocation, so a later
+ * driver may write configuration space again. Nothing asks the kernel: the
+ * allocation went with the driver's process. A failed step is logged and the
+ * next one still runs.
+ */
+static void
+__TestPciDriverLost(void)
+{
+    static const struct PciHostOperations operations = {
+        .Read = __ReadLostConfig,
+        .Write = __WriteLostConfig
+    };
+    static const struct PciFunctionHandler locked = { .LockPciSettings = 1 };
+    PciHost_t   host = { .Identification = { .HostId = 31, .BusEnd = 8 }, .Operations = &operations };
+    PciDevice_t function;
+    size_t      value = 0x12345678;
+
+    // MSI: stopped, then its saved registers come back, and INTx stays off.
+    __LostSetUp(&function, &host);
+    CHECK(__PciIoctlDevice(&function, DEVICEMANAGER_IOCTL_EXT_WRITE, 0x40, &value, 4) == OS_EBUSY);
+    __CaptureDiagnostics();
+    __LostRun(&function);
+    CHECK(__LostCommand() == PCI_COMMAND_INTDISABLE);
+    CHECK(function.Msi.Stage == PciMsiUnused && g_lostConfig[0x52] == 0);
+    CHECK(g_lostConfig[0x54] == 0 && g_lostConfig[0x58] == 0);
+    CHECK(g_diagnosticCount == 0);
+    g_captureDiagnostics = 0;
+    g_pciLocks++;
+    CHECK(__PciIoctlDevice(&function, DEVICEMANAGER_IOCTL_EXT_WRITE, 0x40, &value, 4) == OS_EOK);
+    g_pciLocks--;
+
+    // MSI-X: bus mastering is off before the table is touched, and memory
+    // decoding stays on for the table until the release restores the
+    // command bits that bus control asked for last.
+    __LostSetUp(&function, &host);
+    function.Msi.Stage = PciMsiUnused;
+    g_lostConfig[0x52] = 0;
+    function.Msix = calloc(1, sizeof(struct PciMsixState));
+    CHECK(function.Msix != NULL);
+    function.Msix->Allocation = 66;
+    g_lostMsix.Allowed = 1;
+    __LostRun(&function);
+    CHECK(g_lostMsix.Calls == 2 && function.Msix == NULL);
+    CHECK(g_lostMsix.Operations[0] == PciInterruptDisable && g_lostMsix.Operations[1] == PciInterruptRelease);
+    CHECK(g_lostMsix.Allocations[0] == 66 && g_lostMsix.Allocations[1] == 66);
+    CHECK(!(g_lostMsix.Commands[0] & PCI_COMMAND_BUSMASTER) && (g_lostMsix.Commands[0] & PCI_COMMAND_MMIO));
+    CHECK(__LostCommand() == PCI_COMMAND_INTDISABLE);
+
+    // A failed step is logged, and the next one still runs. The settings of
+    // a function whose handler locks them stay, the MSI-X reservation that
+    // refuses its disable stays, and the MSI reservation is released anyway.
+    __LostSetUp(&function, &host);
+    function.Handler = &locked;
+    function.Msix = calloc(1, sizeof(struct PciMsixState));
+    CHECK(function.Msix != NULL);
+    function.Msix->Allocation = 66;
+    g_lostMsix.Allowed = 1;
+    g_lostMsix.Answers[0] = OS_EBUSY;
+    __CaptureDiagnostics();
+    __LostRun(&function);
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_ERROR, "stay as the driver left them"));
+    CHECK(__HasDiagnostic(OSSYSLOGLEVEL_ERROR, "MSI-X allocation 66"));
+    CHECK(g_lostMsix.Calls == 1 && function.Msix != NULL && function.Msix->Allocation == 66);
+    CHECK(function.Msi.Stage == PciMsiUnused && g_lostConfig[0x52] == 0);
+    CHECK(__LostCommand() & PCI_COMMAND_BUSMASTER);
+    g_captureDiagnostics = 0;
+    free(function.Msix);
+    g_lostMsix.Allowed = 0;
+    printf("PCI cleanup after a lost driver: passed\n");
+}
+
+/*
+ * The DMA stop of a PCI function (__PciStopDma in bus/pci/device.c), which DMA
+ * recovery runs when a driver of the function ended with DMA open. The
+ * function's configuration space is g_lostConfig.
+ */
+
+// A register write that the function ignores, so its command register keeps
+// the bus master bit.
+static void
+__IgnoreConfigWrite(
+    _In_ PciHost_t* host,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t reg,
+    _In_ size_t value,
+    _In_ size_t width)
+{
+    (void)host; (void)bus; (void)slot; (void)function; (void)reg; (void)value; (void)width;
+    CHECK(g_pciLocks == 1 && g_registryLocks == 0);
+}
+
+static void
+__SetLostCommand(
+    _In_ uint16_t command)
+{
+    g_lostConfig[PCI_COMMAND_OFFSET] = (uint8_t)command;
+    g_lostConfig[PCI_COMMAND_OFFSET + 1] = (uint8_t)(command >> 8);
+}
+
+/**
+ * Every function of a PCI host is the DMA host of its own route, so each is a
+ * recovery group of its own. Its stop turns its bus mastering off, keeps the
+ * other command bits, and reads the register back: OS_EOK only when the bit
+ * reads clear. The host root, a bridge and a function that deviced serves
+ * itself (a function handler, as the RP1 has) refuse the stop with
+ * OS_ENOTSUPPORTED and touch no register.
+ */
+static void
+__TestPciStopDma(void)
+{
+    static const struct PciHostOperations operations = {
+        .Read = __ReadLostConfig,
+        .Write = __WriteLostConfig,
+        .GetDmaDescription = __TestPciDmaRoute
+    };
+    static const struct PciHostOperations stuck = {
+        .Read = __ReadLostConfig,
+        .Write = __IgnoreConfigWrite
+    };
+    static const struct PciFunctionHandler handler = { .LockPciSettings = 1 };
+    const uint16_t     running = PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO |
+                                 PCI_COMMAND_INTDISABLE;
+    PciHost_t          host = { .Identification = { .HostId = 32, .Segment = 3, .BusEnd = 8 }, .Operations = &operations };
+    PciDevice_t        root = { .Host = &host };
+    PciDevice_t        bridge = { .Host = &host, .Parent = &root, .Bus = 1, .IsBridge = 1 };
+    PciDevice_t        first = { .Host = &host, .Parent = &root, .Bus = 2 };
+    PciDevice_t        second = { .Host = &host, .Parent = &root, .Bus = 2, .Function = 1 };
+    PciDevice_t        unregistered = { .Host = &host, .Parent = &root, .Bus = 2, .Function = 2 };
+    DmDmaDescription_t route;
+
+    host.RootDevice = &root;
+    __CreateTranslatedFunction(&root);
+    __CreateTranslatedFunction(&first);
+    __CreateTranslatedFunction(&second);
+
+    // Two functions of one host name two different DMA hosts, themselves.
+    CHECK(DmDeviceDescribeDma(first.DeviceId, &route) == OS_EOK && route.HostId == first.DeviceId);
+    CHECK(DmDeviceDescribeDma(second.DeviceId, &route) == OS_EOK && route.HostId == second.DeviceId);
+    CHECK(first.DeviceId != second.DeviceId && route.HostId != root.DeviceId);
+    // A function without a registry ID has no DMA host yet.
+    CHECK(g_pciDeviceBusOperations.DescribeDma(&unregistered, &route) == OS_EBUSY);
+
+    // The stop goes through the bus operations, as DMA recovery calls it.
+    memset(g_lostConfig, 0, sizeof(g_lostConfig));
+    __SetLostCommand(running);
+    __CaptureDiagnostics();
+    CHECK(DmDeviceStopDma(first.DeviceId) == OS_EOK);
+    CHECK(__LostCommand() == (running & ~PCI_COMMAND_BUSMASTER));
+    CHECK(g_diagnosticCount == 0 && g_pciLocks == 0);
+    // A function that is stopped already is stopped again.
+    CHECK(DmDeviceStopDma(first.DeviceId) == OS_EOK);
+    CHECK(__LostCommand() == (running & ~PCI_COMMAND_BUSMASTER));
+
+    // A register that keeps the bit is a failed stop, with one error.
+    host.Operations = &stuck;
+    __SetLostCommand(running);
+    CHECK(DmDeviceStopDma(first.DeviceId) == OS_EDEVFAULT);
+    CHECK(__LostCommand() == running && g_pciLocks == 0);
+    CHECK(__CountDiagnostics("bus mastering of 3:2:0.0 is still on") == 1);
+    host.Operations = &operations;
+
+    // A function that answers all ones is not written.
+    __CaptureDiagnostics();
+    __SetLostCommand(0xFFFF);
+    CHECK(DmDeviceStopDma(first.DeviceId) == OS_EDEVFAULT);
+    CHECK(__LostCommand() == 0xFFFF && g_pciLocks == 0);
+    CHECK(__CountDiagnostics("command register of 3:2:0.0 could not be read") == 1);
+
+    // The root, a bridge and a function that deviced serves itself refuse.
+    __SetLostCommand(running);
+    __CaptureDiagnostics();
+    CHECK(DmDeviceStopDma(root.DeviceId) == OS_ENOTSUPPORTED);
+    CHECK(g_pciDeviceBusOperations.StopDma(&bridge) == OS_ENOTSUPPORTED);
+    second.Handler = &handler;
+    CHECK(DmDeviceStopDma(second.DeviceId) == OS_ENOTSUPPORTED);
+    second.Handler = NULL;
+    CHECK(__LostCommand() == running && g_pciLocks == 0);
+    CHECK(__CountDiagnostics("cannot be stopped by turning its bus mastering off") == 3);
+    g_captureDiagnostics = 0;
+
+    CHECK(DmDeviceDestroy(second.DeviceId) == OS_EOK);
+    CHECK(DmDeviceDestroy(first.DeviceId) == OS_EOK);
+    CHECK(DmDeviceDestroy(root.DeviceId) == OS_EOK);
+    printf("PCI DMA stop of one function: passed\n");
+}
+
 /**
  * A translated route names the function by segment and requester ID, keeps
  * the root's address limit and has no ranges. Only functions that pass the
@@ -979,7 +1460,7 @@ __TestPciTranslatedRoute(void)
     g_translatedReads = 0;
     memset(&route, 0xa5, sizeof(route));
     CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_EOK);
-    CHECK(route.DeviceId == function.DeviceId && route.HostId == root.DeviceId);
+    CHECK(route.DeviceId == function.DeviceId && route.HostId == function.DeviceId);
     CHECK(route.RouteKind == DmDmaRouteKindTranslated && route.CachePolicy == DmDmaCacheCoherent);
     CHECK(route.AddressLimit == 0xFFFFFFFFFFULL && route.Map.Count == 0);
     CHECK(route.Segment == 4 && route.RequesterId == 0x032E);
@@ -1187,10 +1668,13 @@ main(void)
     DmDevicesInitialize();
     __TestRemovalStopOverlap();
     __TestProviders();
+    __TestRequestDmaLock();
     __TestRegistrationFailures();
     __TestDescriptionsWithoutProviders();
     __TestPciProvider();
     __TestPciTranslatedRoute();
+    __TestPciDriverLost();
+    __TestPciStopDma();
     __TestPciInterruptController();
     __TestPublicationFailures();
     __TestPublicationCopies();
@@ -1206,44 +1690,28 @@ main(void)
     return 0;
 }
 
-// Ethernet hardware and firmware behavior is covered by ethernet_test.c.
-// These registry fixtures have neither a firmware tree nor GEM hardware.
-// Firmware node answers are covered by ethernet_test.c for the same reason.
-oserr_t FdtNodeDescriptionRead(const struct FdtTree* tree, uint32_t node, uint32_t offset,
-    uint8_t* buffer, uint32_t capacity, uint32_t* length, uint32_t* count)
+// GPIO line requests are covered by platform_bus_test.c and rp1_serial_test.c.
+oserr_t DmConsumerGpioLine(struct DmDependencyConsumer* consumer, uuid_t deviceId, uuid_t principal, void* buffer,
+    size_t length, const struct DmConsumerRequestRules* rules)
 {
-    (void)tree; (void)node; (void)offset; (void)buffer; (void)capacity; (void)length; (void)count;
+    (void)consumer; (void)deviceId; (void)principal; (void)buffer; (void)length; (void)rules;
     CHECK(0);
     return OS_ENOTSUPPORTED;
 }
-oserr_t FdtEthernetConfiguration(const struct FdtTree* tree, uint32_t node,
-    struct DeviceEthernetConfiguration* config)
+
+// Ethernet hardware and firmware behavior is covered by ethernet_test.c.
+// These registry fixtures have neither a firmware tree nor GEM hardware.
+// Firmware node answers are covered by ethernet_test.c for the same reason.
+oserr_t FdtNodeDescriptionRead(const struct FdtTree* tree, uint32_t node, uint32_t depth, uint32_t offset,
+    uint8_t* buffer, uint32_t capacity, uint32_t* length, uint32_t* count)
 {
-    (void)tree; (void)node; (void)config;
+    (void)tree; (void)node; (void)depth; (void)offset; (void)buffer; (void)capacity; (void)length; (void)count;
     CHECK(0);
     return OS_ENOTSUPPORTED;
 }
 // GEM and UART preparation are covered by ethernet_test.c and
 // rp1_serial_test.c. These registry fixtures have neither child, so their
-// children have no dependency plan and never pulse a PHY reset line.
-oserr_t DmPhyResetPulse(struct DmDependencyConsumer* consumer, const struct DeviceEthernetReset* reset)
-{ (void)consumer; (void)reset; CHECK(0); return OS_ENOTSUPPORTED; }
-void DmPhyResetRelease(struct DmDependencyConsumer* consumer) { CHECK(consumer->PhyReset.State == DmPhyResetIdle); }
-int DmPhyResetHasFailed(const struct DmDependencyConsumer* consumer)
-{ CHECK(consumer->PhyReset.State == DmPhyResetIdle); return 0; }
-int DmPhyResetWaits(const struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
-{ (void)consumer; (void)log; CHECK(0); return 0; }
-int Rp1SerialIsDevice(const struct Rp1Child* child)
-{
-    (void)child;
-    return 0;
-}
-oserr_t Rp1SerialCheckPrepare(const struct Rp1Child* child)
-{
-    (void)child;
-    CHECK(0);
-    return OS_ENOTSUPPORTED;
-}
+// children have no dependency plan.
 
 // The controllers of RP1 children and the children that wait for them are
 // covered by rp1_serial_test.c. No child of these fixtures has a plan, so
@@ -1260,8 +1728,8 @@ void DmWaitingUnregisterBus(struct DmWaitingBusListener* listener)
 { (void)listener; }
 void DmWaitingNotifyOtherBuses(void* excludeContext)
 { (void)excludeContext; }
-int Rp1WaitingCheck(struct Rp1Child* child, enum DmWaitingLog log)
-{ (void)log; CHECK(child->Consumer.PlanCount == 0); return 0; }
+int DmConsumerWaitingCheck(struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
+{ (void)log; CHECK(consumer->PlanCount == 0); return 0; }
 void Rp1WaitingRelease(struct Rp1Bus* bus) { (void)bus; CHECK(0); }
 void Rp1WaitingReleaseCallback(void* context) { (void)context; CHECK(0); }
 
@@ -1292,7 +1760,15 @@ oserr_t DMAAttachmentRegisterTranslated(uuid_t manager, const OSDmaTranslatedAtt
 { (void)manager; (void)parameters; (void)attachmentOut; CHECK(0); return OS_EUNKNOWN; }
 
 oserr_t DmDmaDrainEventsLocked(void)
-{ CHECK(g_dmDmaState.Devices == NULL); return OS_EOK; }
+{ CHECK(g_dmDmaState.Devices == NULL || g_bindingChecksAllowed); g_drainCalls++; return OS_EOK; }
 
 oserr_t DMAAttachmentBind(uuid_t manager, const OSDmaBindParameters_t* request, OSDmaBindingResult_t* result)
-{ (void)manager; (void)request; (void)result; CHECK(0); return OS_ENOTSUPPORTED; }
+{
+    (void)manager;
+    CHECK(g_bindingChecksAllowed && g_dmDmaLock.references == 1);
+    CHECK(request->Attachment == g_bindingCheckRequest.Attachment &&
+          request->Principal == g_bindingCheckRequest.Principal &&
+          request->RequestId == g_bindingCheckRequest.RequestId);
+    *result = g_bindingCheckResult;
+    return OS_EOK;
+}

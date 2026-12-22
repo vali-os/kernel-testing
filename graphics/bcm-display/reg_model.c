@@ -97,6 +97,19 @@ __ReadHdmi(void* context, uint32_t offset)
             val |= (1U << 14);
         }
     }
+
+    // RAM_PACKET_STATUS: 0x0C4 on VC5 with RAM_PACKET_CONFIG at 0x0BC, 0x0CC
+    // on VC6 with RAM_PACKET_CONFIG at 0x0C4. The low 16 bits of both words
+    // are the packet slots.
+    if (offset == (model->Soc == BcmDisplaySoCBcm2712 ? 0x0CCU : 0x0C4U)) {
+        uint32_t configOffset = model->Soc == BcmDisplaySoCBcm2712 ? 0x0C4U : 0x0BCU;
+
+        if (model->PacketSlotsStuck) {
+            val = 0xFFFFU;
+        } else if (model->AutoReady) {
+            val = bank->Words[configOffset / 4U] & 0xFFFFU;
+        }
+    }
     return val;
 }
 
@@ -111,6 +124,12 @@ __WriteHd(void* context, uint32_t offset, uint32_t value)
         if ((previous & (1U << 31)) != 0 && (value & (1U << 31)) == 0) {
             model->SawHdVidCtlEnableCleared = true;
         }
+        if (model->HdVidCtlWriteCount < TEST_MAX_VID_CTL_WRITES) {
+            model->HdVidCtlWrites[model->HdVidCtlWriteCount] = value;
+        }
+        model->HdVidCtlWriteCount++;
+        // The bits that act once are not kept, so they read back as 0.
+        value &= ~model->HdVidCtlPulseBits;
     }
     __WriteBank(bank, offset, value);
 }
@@ -214,9 +233,10 @@ __InitBank(struct TestRegModel* model, struct TestRegBank* bank, uint32_t sizeBy
 }
 
 void
-TestRegModelInit(struct TestRegModel* model)
+TestRegModelInit(struct TestRegModel* model, enum BcmDisplaySoC soc)
 {
     memset(model, 0, sizeof(*model));
+    model->Soc = soc;
     __InitBank(model, &model->Scaler, TEST_SCALER_BYTES);
     __InitBank(model, &model->Pv, TEST_PV_BYTES);
     __InitBank(model, &model->Hdmi, TEST_HDMI_BYTES);

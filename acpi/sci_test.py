@@ -11,6 +11,12 @@ the protocol (struct AcpiSciShared in sci.h), and fails if a scenario does not
 catch each change. --only <text> runs only the mutations whose reason holds
 the text.
 
+Every run of a scenario has a time limit. A plain scenario that does not
+finish within PLAIN_LIMIT seconds fails the run. A mutant's scenario gets
+MUTANT_MARGIN times the time the same plain scenario took, and at least
+MUTANT_MIN_LIMIT seconds. A mutant whose scenario is stopped at its limit
+counts as rejected, and its line names the scenario and the limit.
+
 Set CC to the compiler (clang by default)."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +24,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = 'services/deviced/firmware/acpi/sci-registers.c'
@@ -70,6 +77,17 @@ MUTATIONS = [
      'a write of ACPICA does not update Shadow'),
 ]
 
+# The time limits, in seconds. On this workstation at a load of 15 the
+# longest plain scenario (fine-pm1) takes about 30 s and the whole plain run
+# about 1 minute, with four scenarios at once. A load of 40 to 60 makes that
+# a few times slower. A mutant that still passes a scenario can walk more
+# schedules than the plain code (about 5 times as many seen so far), so the
+# margin is wide: a mutant that passes but is slow must not be counted as
+# stopped.
+PLAIN_LIMIT = 900
+MUTANT_MARGIN = 20
+MUTANT_MIN_LIMIT = 120
+
 STEP = ['-D__SCI_STEP()=do { extern void TestStep(void); TestStep(); } while (0)',
         '-D__SCI_WAIT_STEP()=do { extern void TestWaitStep(void); TestWaitStep(); } while (0)']
 
@@ -91,27 +109,36 @@ def build(temporary, text):
     return binary
 
 
-def run(binary, scenario, check):
-    # A scenario that does not finish counts as failed: a mutant can make the
-    # schedules endless.
+def run(binary, scenario, check, limit):
+    """Runs one scenario. Returns (passed, seconds, stopped).
+
+    A scenario that does not finish within limit seconds is stopped and
+    counts as failed: a mutant can make the schedules endless.
+    """
+    start = time.monotonic()
     try:
-        result = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=900)
+        result = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         if check:
-            raise SystemExit(f'scenario {scenario} did not finish')
-        return False
+            raise SystemExit(f'scenario {scenario} did not finish: stopped after {limit:.0f} s')
+        return False, time.monotonic() - start, True
+    seconds = time.monotonic() - start
     if check:
         print(result.stdout, end='')
         if result.returncode != 0:
             print(result.stderr, end='')
             raise SystemExit(f'scenario {scenario} failed ({result.returncode})')
-    return result.returncode == 0
+    return result.returncode == 0, seconds, False
 
 
-def run_all(binary, check):
+def run_all(binary, check, limits):
+    """Runs every scenario, four at once. limits maps a scenario to its time
+    limit. Returns (all passed, seconds of each scenario, stopped scenarios)."""
     with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda scenario: run(binary, scenario, check), SCENARIOS))
-    return all(results)
+        results = list(pool.map(lambda scenario: run(binary, scenario, check, limits[scenario]), SCENARIOS))
+    seconds = {scenario: result[1] for scenario, result in zip(SCENARIOS, results)}
+    stopped = [scenario for scenario, result in zip(SCENARIOS, results) if result[2]]
+    return all(result[0] for result in results), seconds, stopped
 
 
 def main():
@@ -122,9 +149,11 @@ def main():
 
     original = (ROOT / SOURCE).read_text()
     with tempfile.TemporaryDirectory() as temporary:
-        run_all(build(temporary, original), check=True)
+        _, seconds, _ = run_all(build(temporary, original), True, {scenario: PLAIN_LIMIT for scenario in SCENARIOS})
     if not args.mutation_check:
         return
+
+    limits = {scenario: max(MUTANT_MIN_LIMIT, MUTANT_MARGIN * seconds[scenario]) for scenario in SCENARIOS}
 
     survived = []
     for text, replacement, reason in MUTATIONS:
@@ -138,8 +167,12 @@ def main():
             mutated = mutated.replace(old, new)
         with tempfile.TemporaryDirectory() as temporary:
             binary = build(temporary, mutated)
-            if run_all(binary, check=False):
+            passed, _, stopped = run_all(binary, False, limits)
+            if passed:
                 survived.append(reason)
+            elif stopped:
+                print(f'mutation rejected: {reason} (stopped after the time limit: '
+                      + ', '.join(f'{scenario} at {limits[scenario]:.0f} s' for scenario in stopped) + ')')
             else:
                 print(f'mutation rejected: {reason}')
     if survived:

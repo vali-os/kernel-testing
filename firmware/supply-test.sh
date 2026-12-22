@@ -113,9 +113,20 @@ mutations = {
     "sd-strobe-property-ignored": ("modules/storage/sd/firmware.c",
                                    "    { \"mmc-hs400-enhanced-strobe\", SD_FIRMWARE_TIMING_MMC_HS400_STROBE }",
                                    "    { \"mmc-hs400-enhanced-strobe\", 0 }"),
-    "plan-input-line-unchecked": ("services/deviced/firmware/bindings/dependencies.c",
-                                  "            status = __PlatformInputLine(tree, resource, name);",
-                                  "            status = OS_EOK;"),
+    "plan-gpio-line-unchecked": ("services/deviced/firmware/bindings/dependencies.c",
+                                 "    if (status != OS_ENOENT) {\n        FDT_DECODE_ERROR(\"__PlatformGpioProperty",
+                                 "    if (0) {\n        FDT_DECODE_ERROR(\"__PlatformGpioProperty"),
+    "plan-gpio-empty-property": ("services/deviced/firmware/bindings/dependencies.c",
+                                 "    if (index == 0) {\n        FDT_DECODE_ERROR(\"__PlatformGpioProperty",
+                                 "    if (0) {\n        FDT_DECODE_ERROR(\"__PlatformGpioProperty"),
+    "plan-gpio-flags-lost": ("services/deviced/firmware/bindings/dependencies.c",
+                             "            dependency.Arguments[1] = line.Flags;", "            dependency.Arguments[1] = 0;"),
+    "plan-gpio-one-entry": ("services/deviced/firmware/bindings/dependencies.c",
+                            "        index++;\n        status = FdtGpioReference(walk->Tree, node, property, index, &line);",
+                            "        index++;\n        status = OS_ENOENT;"),
+    "plan-gpio-only-gpios": ("services/deviced/firmware/bindings/dependencies.c",
+                             "    return !strcmp(name, \"gpios\") || (length > 6 && !strcmp(name + length - 6, \"-gpios\"));",
+                             "    return !strcmp(name, \"gpios\");"),
     "regulator-accept-anything": ("services/deviced/firmware/bindings/regulators.c",
                                   "                         node->Name, name);\n        return OS_ENOTSUPPORTED;",
                                   "                         node->Name, name);\n        continue;"),
@@ -130,7 +141,8 @@ for name, (filename, before, after) in mutations.items():
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
     for mutation in sd-allow-contradiction sd-width-absent-filled-in sd-ignore-function sd-disabled-function \
-                    sd-second-line sd-hs400-property-ignored sd-strobe-property-ignored plan-input-line-unchecked \
+                    sd-second-line sd-hs400-property-ignored sd-strobe-property-ignored plan-gpio-line-unchecked \
+                    plan-gpio-empty-property plan-gpio-flags-lost plan-gpio-one-entry plan-gpio-only-gpios \
                     regulator-accept-anything regulator-flag-polarity; do
         case "$mutation" in
             sd-*) macro=BINDING_SOURCE ;;

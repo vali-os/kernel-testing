@@ -29,9 +29,11 @@
 #include <ctt_display_service_client.h>
 #include <display/protocol.h>
 #include "backend.h"
+#include "handles.h"
 
-// Errors display-common logged since the test started.
+// Errors and warnings display-common logged since the test started.
 extern uint32_t g_displayTestErrors;
+extern uint32_t g_displayTestWarnings;
 
 #define DISPLAY_TEST_EVENTS 16U
 
@@ -47,32 +49,51 @@ struct DisplayTestChanged {
     enum ctt_displayoutputstate State;
 };
 
+struct DisplayTestSourceReady {
+    struct ctt_displayobjectref Image;
+    oserr_t                     Status;
+};
+
 /**
  * The events one client received.
  * Order: One letter for each event in the order they came: P for presented,
- *        R for released and C for output_changed.
+ *        R for released, C for output_changed and S for render_source_ready.
  */
 struct DisplayTestEvents {
-    char                        Order[DISPLAY_TEST_EVENTS * 3 + 1];
-    uint32_t                    OrderLength;
-    struct DisplayTestPresented Presented[DISPLAY_TEST_EVENTS];
-    uint32_t                    PresentedCount;
-    struct ctt_displayobjectref Released[DISPLAY_TEST_EVENTS];
-    uint32_t                    ReleasedCount;
-    struct DisplayTestChanged   Changed[DISPLAY_TEST_EVENTS];
-    uint32_t                    ChangedCount;
+    char                          Order[DISPLAY_TEST_EVENTS * 4 + 1];
+    uint32_t                      OrderLength;
+    struct DisplayTestPresented   Presented[DISPLAY_TEST_EVENTS];
+    uint32_t                      PresentedCount;
+    struct ctt_displayobjectref   Released[DISPLAY_TEST_EVENTS];
+    uint32_t                      ReleasedCount;
+    struct DisplayTestChanged     Changed[DISPLAY_TEST_EVENTS];
+    uint32_t                      ChangedCount;
+    struct DisplayTestSourceReady Ready[DISPLAY_TEST_EVENTS];
+    uint32_t                      ReadyCount;
 };
 
-/** The client side and the server side of one connection. */
+/**
+ * The client side and the server side of one connection.
+ * SessionToken: The token of the session handle of the last open that
+ *               succeeded (DisplayTestOpen).
+ * SessionHandle: The resource of the session handle the client imported
+ *                last (DisplayTestImportSessionToken).
+ */
 struct DisplayTestPeer {
     gracht_client_t*         Client;
     gracht_conn_t            Endpoint;
     struct DisplayTestEvents Events;
+    struct sys_grant_token   SessionToken;
+    uuid_t                   SessionHandle;
 };
 
+/**
+ * Handles: The fake session handles of the module and the kernel.
+ */
 struct DisplayTestFixture {
     struct DisplayTestBackend Backend;
     struct DisplayTestControl Control;
+    struct DisplayTestHandles Handles;
     struct DisplayService*    Service;
     gracht_server_t*          Server;
     int                       Listener;
@@ -109,10 +130,20 @@ DisplayTestStartWithCheck(
     _In_  const struct DisplayControlCheck* control);
 
 /**
+ * @brief DisplayTestStart with a backend that has no render source calls,
+ * as a module that cannot wait on rendering.
+ */
+void
+DisplayTestStartWithoutRender(
+    _Out_ struct DisplayTestFixture* fixture,
+    _In_  const char*                suite);
+
+/**
  * @brief Detaches the contract and destroys the service. While scanout
  * still reads images, it lets the hardware model take its newest lists.
  * Checks that every storage was freed exactly once, and never while the
- * hardware model could read it.
+ * hardware model could read it, that every fake render source was
+ * destroyed, and that the token of every session handle was revoked once.
  */
 void
 DisplayTestStop(
@@ -174,6 +205,10 @@ DisplayTestGetDevice(
     _In_  uint32_t                       index,
     _Out_ struct ctt_displaydeviceinfo*  infoOut);
 
+/**
+ * @brief Calls open. On success the token of the session handle goes to
+ * peer->SessionToken. An error answer must carry a zero token.
+ */
 oserr_t
 DisplayTestOpen(
     _In_  struct DisplayTestFixture*     fixture,
@@ -181,6 +216,38 @@ DisplayTestOpen(
     _In_  uint32_t                       version,
     _In_  uint32_t                       flags,
     _Out_ struct ctt_displaysessionref*  sessionOut);
+
+/**
+ * @brief Imports peer->SessionToken for the group of the test process, as a
+ * client does after open, and keeps the resource in peer->SessionHandle.
+ * @return The answer of the import (DisplayTestHandleImport).
+ */
+oserr_t
+DisplayTestImportSessionToken(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct DisplayTestPeer*    peer);
+
+/**
+ * @brief Closes the handle in peer->SessionHandle, as the client or the end
+ * of its process does. The kernel must report exactly that resource, and
+ * the test gives it to DisplayServiceSessionHandleClosed, as the module's
+ * cleanup job does.
+ * @return The answer of DisplayServiceSessionHandleClosed.
+ */
+oserr_t
+DisplayTestCloseSessionHandle(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct DisplayTestPeer*    peer);
+
+/**
+ * @brief Gives every reported resource ID the test has not given yet to
+ * DisplayServiceSessionHandleClosed. Each one must get the answer expected.
+ * @return The number of IDs given.
+ */
+uint32_t
+DisplayTestDeliverReported(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ oserr_t                    expected);
 
 oserr_t
 DisplayTestClose(
@@ -224,6 +291,14 @@ DisplayTestReleaseImage(
     _In_ const struct ctt_displayobjectref*  image);
 
 oserr_t
+DisplayTestShareImage(
+    _In_  struct DisplayTestFixture*          fixture,
+    _In_  struct DisplayTestPeer*             peer,
+    _In_  const struct ctt_displaysessionref* session,
+    _In_  const struct ctt_displayobjectref*  image,
+    _Out_ struct sys_grant_token*             tokenOut);
+
+oserr_t
 DisplayTestCheckState(
     _In_ struct DisplayTestFixture*          fixture,
     _In_ struct DisplayTestPeer*             peer,
@@ -247,6 +322,24 @@ DisplayTestPresent(
     _In_ uint32_t                            output,
     _In_ const struct ctt_displayobjectref*  image,
     _In_ uint64_t                            requestId);
+
+oserr_t
+DisplayTestAttachRenderSource(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ uuid_t                              graphicsDeviceId);
+
+oserr_t
+DisplayTestPresentRendered(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ uint32_t                            output,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ uint64_t                            requestId,
+    _In_ uint64_t                            renderPoint);
 
 /**
  * @brief Creates one 64x32 image with the given creation ID. It must

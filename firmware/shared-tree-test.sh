@@ -60,6 +60,14 @@ fdtput -t s "$temporary/pi4-pm-other.dtb" /soc/pm-twin compatible test,pm-twin
 fdtput -t x "$temporary/pi4-pm-other.dtb" /soc/pm-twin clocks \
     $(fdtget -t x "$temporary/pi4-pm-other.dtb" "$pm_path" clocks)
 "$temporary/platform" "$temporary/pi4-pm-other.dtb" 0 pi4-pm-other
+# The Pi 4 tree with a reset line on the GENET PHY: line 1 of the firmware
+# GPIO expander, active low. GENET waits for the expander's GPIO kind, and its
+# driver sets the line itself.
+phy_path=$(fdtget -t s "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" /__symbols__ phy1)
+expgpio=$(fdtget -t x "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" /soc/firmware/gpio phandle)
+cp "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" "$temporary/pi4-genet-reset.dtb"
+fdtput -t x "$temporary/pi4-genet-reset.dtb" "$phy_path" reset-gpios "$expgpio" 1 1
+"$temporary/platform" "$temporary/pi4-genet-reset.dtb" 0 pi4-genet-reset
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" 0 pi5
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb" 0 cm5
 # The Pi 4 tree with the vali-v3d overlay merged and the memory node of a
@@ -183,14 +191,152 @@ mutations = {
     "parse-accepts-duplicates": ("librt/libddk/devices/firmware-node.c",
                                  "            if (!strcmp(__RecordName(&result, earlier), __RecordName(&result, offset))) {",
                                  "            if (0) {"),
+    "node-set-depth-unlimited": ("services/deviced/firmware/tree/node.c",
+                                 "    if (level > walk->Depth) {", "    if (0) {"),
+    "node-set-depth-unchecked": ("services/deviced/firmware/tree/node.c",
+                                 "    if (visit == NULL || depth > DEVICE_FIRMWARE_NODE_MAX_DEPTH) {",
+                                 "    if (visit == NULL) {"),
+    "node-set-disabled-enabled": ("services/deviced/firmware/tree/node.c",
+                                  "    if (!node->Disabled && !node->ParentDisabled) {", "    if (1) {"),
+    "node-set-parent-disabled-ignored": ("services/deviced/firmware/tree/node.c",
+                                         "    if (!node->Disabled && !node->ParentDisabled) {",
+                                         "    if (!node->Disabled) {"),
+    "node-set-wrong-parent": ("services/deviced/firmware/tree/node.c",
+                              "walk->Indexes[level - 1]", "walk->Indexes[0]"),
+    "node-set-malformed-kept": ("services/deviced/firmware/tree/node.c",
+                                "    if (node->Malformed) {", "    if (0) {"),
+    "node-set-no-reg-flag": ("services/deviced/firmware/tree/node.c",
+                             "    if (node->Reg != NULL) {", "    if (0) {"),
+    "node-set-answers-version-1": ("services/deviced/firmware/tree/node.c",
+                                   "    if (depth == 0) {\n        return __EmitNode(",
+                                   "    if (1) {\n        return __EmitNode("),
+    "firmware-node-depth-dropped": ("services/deviced/bus/platform/requests/device.c",
+                                    "        entry->Firmware.FirmwareNode,\n        request->Depth,",
+                                    "        entry->Firmware.FirmwareNode,\n        0,"),
+    "plan-refuses-phy-handle": ("services/deviced/firmware/bindings/dependencies.c",
+                                "    return __PlatformRecordDependencies(tree, resource, plan);\n}",
+                                "    uint32_t length;\n    if (FdtProperty(&resource->View, \"phy-handle\", &length) != NULL) {\n        return OS_ENOTSUPPORTED;\n    }\n    return __PlatformRecordDependencies(tree, resource, plan);\n}"),
+    "plan-refuses-phys": ("services/deviced/firmware/bindings/dependencies.c",
+                          "    return __PlatformRecordDependencies(tree, resource, plan);\n}",
+                          "    uint32_t length;\n    if (FdtProperty(&resource->View, \"phys\", &length) != NULL) {\n        return OS_ENOTSUPPORTED;\n    }\n    return __PlatformRecordDependencies(tree, resource, plan);\n}"),
+    "plan-refuses-assigned-clocks": ("services/deviced/firmware/bindings/dependencies.c",
+                                     "    return __PlatformRecordDependencies(tree, resource, plan);\n}",
+                                     "    uint32_t length;\n    if (FdtProperty(&resource->View, \"assigned-clocks\", &length) != NULL) {\n        return OS_ENOTSUPPORTED;\n    }\n    return __PlatformRecordDependencies(tree, resource, plan);\n}"),
+    "plan-gpio-self-line": ("services/deviced/firmware/bindings/dependencies.c",
+                            "        if (!__PlatformInSubtree(walk->Tree, walk->Device, line.Controller)) {",
+                            "        if (1) {"),
+    "plan-gpio-hog-decoded": ("services/deviced/firmware/bindings/dependencies.c",
+                              "    if (node->Disabled || node->ParentDisabled || FdtProperty(&node->View, \"gpio-hog\", &length) != NULL) {",
+                              "    if (node->Disabled || node->ParentDisabled) {"),
+    "plan-gpio-disabled-node": ("services/deviced/firmware/bindings/dependencies.c",
+                                "    if (node->Disabled || node->ParentDisabled || FdtProperty(&node->View, \"gpio-hog\", &length) != NULL) {",
+                                "    if (FdtProperty(&node->View, \"gpio-hog\", &length) != NULL) {"),
+    "plan-gpio-short-depth": ("services/deviced/firmware/bindings/dependencies.c",
+                              "FdtNodeSetVisit(tree, device->NodeOffset, DEVICE_FIRMWARE_NODE_MAX_DEPTH, __PlatformGpioNode",
+                              "FdtNodeSetVisit(tree, device->NodeOffset, 2, __PlatformGpioNode"),
+    "plan-gpio-not-planned": ("services/deviced/firmware/bindings/dependencies.c",
+                              "    // The GPIO lines of the device and the nodes below it come last.\n    status = __PlatformGpioLines(tree, FdtTreeNode(tree, node), &ldeps);",
+                              "    // The GPIO lines of the device and the nodes below it come last.\n    status = OS_EOK;"),
+    "lines-owner-accepts-ended": ("services/deviced/dependency/controller/gpio.c",
+                                  "    return controller->State == DmControllerWorking && dependency->Kind == FdtPlatformGpio;",
+                                  "    return dependency->Kind == FdtPlatformGpio;"),
+    "lines-acquire-no-user": ("services/deviced/dependency/controller/gpio.c",
+                              "    } else {\n        controller->GpioUsers++;\n    }", "    }"),
+    "lines-release-keeps-user": ("services/deviced/dependency/controller/gpio.c",
+                                 "    } else {\n        controller->GpioUsers--;\n    }", "    }"),
+    "lines-kind-no-owner": ("services/deviced/dependency/controller/controller.c",
+                            "        status = DmGpioLinesRegister(controller, nodes.GpioNode);",
+                            "        status = OS_EOK;"),
+    "lines-disable-keeps-owner": ("services/deviced/dependency/controller/controller.c",
+                                  "    if (kinds & DEVICE_CONTROLLER_GPIO) {\n        status = DmGpioLinesUnregister(controller);\n        if (status != OS_EOK) {\n            return status;\n        }",
+                                  "    if (kinds & DEVICE_CONTROLLER_GPIO) {\n        status = OS_EOK;\n        if (status != OS_EOK) {\n            return status;\n        }"),
+    "line-not-routed": ("services/deviced/dependency/consumer/requests.c",
+                        "        case OSIOCTLREQUEST_GPIO_LINE:\n            // DmConsumerGpioLine",
+                        "        case OSIOCTLREQUEST_GPIO_LINE + 1:\n            // DmConsumerGpioLine"),
+    "line-polarity-ignored": ("services/deviced/dependency/consumer/gpio-line.c",
+                              "DM_GPIO_OUTPUT, request->Level ^ activeLow);", "DM_GPIO_OUTPUT, request->Level);"),
+    "line-set-polarity-ignored": ("services/deviced/dependency/consumer/gpio-line.c",
+                                  "            return DmGpioSetValue(line->Controller, line->Line, request->Level ^ activeLow);",
+                                  "            return DmGpioSetValue(line->Controller, line->Line, request->Level);"),
+    "line-read-polarity-ignored": ("services/deviced/dependency/consumer/gpio-line.c",
+                                   "                request->Level = level ^ activeLow;", "                request->Level = level;"),
+    "line-regulator-allowed": ("services/deviced/dependency/consumer/gpio-line.c",
+                               "    if (regulator) {", "    if (0) {"),
+    "line-disabled-node-allowed": ("services/deviced/dependency/consumer/gpio-line.c",
+                                   "    if (search.State != __GpioLineNodeFound || !search.Enabled) {",
+                                   "    if (search.State != __GpioLineNodeFound) {"),
+    "line-any-property": ("services/deviced/dependency/consumer/gpio-line.c",
+                          "        !__GpioLineIsProperty(&request->Property[0])) {", "        0) {"),
+    "line-version-unchecked": ("services/deviced/dependency/consumer/gpio-line.c",
+                               "    if (request == NULL || length != sizeof(struct DeviceGpioLineRequest) ||\n        request->Version != DEVICE_GPIO_LINE_VERSION) {",
+                               "    if (request == NULL || length != sizeof(struct DeviceGpioLineRequest)) {"),
+    "line-operation-unchecked": ("services/deviced/dependency/consumer/gpio-line.c",
+                                 "        case DeviceGpioLineGetLevel:\n            return OS_EOK;\n        default:",
+                                 "        default:\n            return OS_EOK;\n        case DeviceGpioLineGetLevel:"),
+    "line-entry-not-required": ("services/deviced/dependency/consumer/prepare.c",
+                                "          \"device (%u)\", consumer->Node, line, controller, property, node, OS_EPERMISSIONS);\n    return OS_EPERMISSIONS;",
+                                "          \"device (%u)\", consumer->Node, line, controller, property, node, OS_EPERMISSIONS);\n    return OS_EOK;"),
+    "line-regulator-unknown": ("services/deviced/dependency/owners/regulator.c",
+                               "                __RegulatorLineIs(&regulator->Description.Selector, controller, line)) {\n                return 1;",
+                               "                __RegulatorLineIs(&regulator->Description.Selector, controller, line)) {\n                return 0;"),
+    "line-ddk-wrong-request": ("librt/libddk/devices/gpio-line.c",
+                               "        OSIOCTLREQUEST_GPIO_LINE,", "        OSIOCTLREQUEST_CLOCK_RATE,"),
+    "line-ddk-depth-not-sent": ("librt/libddk/devices/gpio-line.c",
+                                "    request->Depth = line->Depth;\n", ""),
+    "line-ddk-entry-not-sent": ("librt/libddk/devices/gpio-line.c",
+                                "    request->Entry = line->Entry;\n", ""),
+    "read-sends-no-depth": ("librt/libddk/devices/firmware-node.c",
+                            "        request->Depth = depth;\n", ""),
+    "read-tree-depth-unchecked": ("librt/libddk/devices/firmware-node.c",
+                                  "    if (depth == 0 || depth > DEVICE_FIRMWARE_NODE_MAX_DEPTH) {", "    if (0) {"),
+    "parse-tree-accepts-wrong-parent": ("librt/libddk/devices/firmware-node.c",
+                                        "        record->Parent != walk->LastAtDepth[record->Depth - 1] ||\n", ""),
+    "parse-tree-accepts-deep-node": ("librt/libddk/devices/firmware-node.c",
+                                     "    if (record->Depth == 0 || record->Depth > walk->Depth ||",
+                                     "    if (record->Depth == 0 ||"),
+    "parse-tree-accepts-first-parent": ("librt/libddk/devices/firmware-node.c",
+                                        "        if (record->Parent != DEVICE_FIRMWARE_NODE_NO_PARENT || record->Depth != 0) {",
+                                        "        if (0) {"),
+    "parse-tree-branch-kept": ("librt/libddk/devices/firmware-node.c",
+                               "        walk->LastAtDepth[level] = DEVICE_FIRMWARE_NODE_NO_PARENT;\n    }\n    walk->Offset",
+                               "    }\n    walk->Offset"),
+    "parse-tree-accepts-trailing": ("librt/libddk/devices/firmware-node.c",
+                                    "    if (walk.Offset != header.Length) {", "    if (0) {"),
+    "parse-tree-unterminated-name": ("librt/libddk/devices/firmware-node.c",
+                                     "    if (memchr(name, 0, record.NameLength) != name + record.NameLength - 1) {",
+                                     "    if (0) {"),
+    "parse-tree-node-description-unchecked": ("librt/libddk/devices/firmware-node.c",
+                                              "    status = DeviceFirmwareNodeParse(name + nameSize, record.Length, &description);\n    if (status != OS_EOK) {",
+                                              "    status = DeviceFirmwareNodeParse(name + nameSize, record.Length, &description);\n    if (0) {"),
+    "parse-find-accepts-twins": ("librt/libddk/devices/firmware-node.c",
+                                 "            if (found && result.Index != candidate.Index) {", "            if (0) {"),
+    "parse-find-zero-phandle": ("librt/libddk/devices/firmware-node.c",
+                                "    if (phandle == 0 || phandle == 0xFFFFFFFFU) {", "    if (0) {"),
+    "parse-find-first-name-only": ("librt/libddk/devices/firmware-node.c",
+                                   "    static const char* const names[] = { \"phandle\", \"linux,phandle\" };",
+                                   "    static const char* const names[] = { \"phandle\" };"),
+    "parse-node-at-first": ("librt/libddk/devices/firmware-node.c",
+                            "    } while (result.Index != index);", "    } while (0);"),
+    "parse-reg-size-from-address": ("librt/libddk/devices/firmware-node.c",
+                                    "    *size = __ReadCells(reg + node->ParentAddressCells * 4, node->ParentSizeCells);",
+                                    "    *size = __ReadCells(reg, node->ParentSizeCells);"),
+    "parse-reg-no-length-check": ("librt/libddk/devices/firmware-node.c",
+                                  "    if (length == 0 || length % entrySize != 0) {", "    if (0) {"),
+    "parse-reg-wide-cells": ("librt/libddk/devices/firmware-node.c",
+                             "    if (node->ParentAddressCells == 0 || node->ParentAddressCells > 2 || node->ParentSizeCells > 2) {",
+                             "    if (node->ParentAddressCells == 0) {"),
+    "parse-reg-high-half-lost": ("librt/libddk/devices/firmware-node.c",
+                                 "        value = (value << 32) | DDKReadBe32(bytes + 4 * i);",
+                                 "        value = DDKReadBe32(bytes + 4 * i);"),
     "no-hold-back": ("services/deviced/dependency/consumer/waiting.c",
                      "    return missing != 0;\n}", "    return 0;\n}"),
     "disable-ignores-users": ("services/deviced/dependency/controller/controller.c",
-                              "    if ((kinds & DEVICE_CONTROLLER_GPIO) && controller->GpioUsers != 0) {", "    if (0) {"),
+                              "    if ((kinds & DEVICE_CONTROLLER_GPIO) &&\n        (controller->GpioUsers != 0 || DmGpioLinesUsers(controller) != 0)) {",
+                              "    if (0) {"),
     "stop-running-clock": ("services/deviced/dependency/controller/clock-owner.c",
                            "        if (!enabled) {", "        if (1) {"),
     "call-ended-controller": ("services/deviced/dependency/controller/calls.c",
-                              "    if (controller->State == DmControllerEnded) {\n        return OS_ENOTCONNECTED;\n    }\n    return OS_EOK;",
+                              "    if (!DmControllerIsWorking(controller)) {\n        return OS_ENOTCONNECTED;\n    }\n    return OS_EOK;",
                               "    return OS_EOK;"),
     "no-deadline": ("librt/libddk/ipc/request-wait.c",
                     "if (!__TimeBefore(&now, deadline)) {", "if (0) {"),
@@ -254,15 +400,19 @@ mutations = {
                                        "regulator->Name, status, DmOwnerDriverResult(status));\n        return status;"),
     "clock-unsupported-passed": ("services/deviced/dependency/controller/clock-owner.c",
                                  "    status = DmControllerClockGetRate(node->Controller, state->Clock, rate);\n"
+                                 "    usched_mtx_unlock(&node->Controller->OperationLock);\n"
                                  "    if (status != OS_EOK) {\n        return DmOwnerDriverResult(status);\n    }",
                                  "    status = DmControllerClockGetRate(node->Controller, state->Clock, rate);\n"
+                                 "    usched_mtx_unlock(&node->Controller->OperationLock);\n"
                                  "    if (status != OS_EOK) {\n        return status;\n    }"),
     # The minimum rate request, from the libddk wrapper to the request sent
     # to the controller driver.
     "min-rate-unsupported-passed": ("services/deviced/dependency/controller/clock-owner.c",
         "    status = DmControllerClockSetMinRate(node->Controller, state->Clock, minimum, rate);\n"
+        "    usched_mtx_unlock(&node->Controller->OperationLock);\n"
         "    if (status != OS_EOK) {\n        return DmOwnerDriverResult(status);\n    }",
         "    status = DmControllerClockSetMinRate(node->Controller, state->Clock, minimum, rate);\n"
+        "    usched_mtx_unlock(&node->Controller->OperationLock);\n"
         "    if (status != OS_EOK) {\n        return status;\n    }"),
     "min-rate-not-sent": ("services/deviced/dependency/controller/calls.c",
         "    sent = ctt_clock_set_min_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock, minimum);",
@@ -287,8 +437,44 @@ mutations = {
     "interrupt-parent-controller-only": ("services/deviced/firmware/tree/resources.c",
                                          "        node->InterruptParent = nodes[index - 1].HasInterruptCells ?",
                                          "        node->InterruptParent = nodes[index - 1].IsInterruptController ?"),
-    "request-without-dependency-lock": ("services/deviced/dependency/consumer/requests.c",
-                                        "    DmDependencyLock();\n    status = __RequestLocked(", "    status = __RequestLocked("),
+    # Stage 3 of the deviced lock rework: no request to a driver and no sleep
+    # with the dependency lock or a bus lock held.
+    "request-under-dependency-lock": ("services/deviced/dependency/consumer/requests.c",
+        "    status = __RequestDependencies(consumer, deviceId, principal, request, buffer, length, rules);\n    DmDependencyLock();",
+        "    DmDependencyLock();\n    status = __RequestDependencies(consumer, deviceId, principal, request, buffer, length, rules);"),
+    "firmware-stop-not-counted": ("services/deviced/dependency/controller/firmware.c",
+        "    status = DmControllerCallBegin(controller);\n    DmDependencyUnlock();\n    if (status != OS_EOK) {\n        return status;\n    }\n",
+        "    DmDependencyUnlock();\n"),
+    "firmware-stop-count-kept-on-failure": ("services/deviced/dependency/controller/firmware.c",
+        "    DmDependencyLock();\n    DmControllerCallEnd(controller);\n    DmDependencyUnlock();\n    return status;",
+        "    DmDependencyLock();\n    if (status == OS_EOK) {\n        DmControllerCallEnd(controller);\n    }\n    DmDependencyUnlock();\n    return status;"),
+    "firmware-stop-under-dependency-lock": ("services/deviced/dependency/controller/firmware.c",
+        "    usched_mtx_lock(&controller->OperationLock);\n    status = DmControllerFirmwareStopDisplay(controller);\n    usched_mtx_unlock(&controller->OperationLock);\n\n    DmDependencyLock();",
+        "    DmDependencyLock();\n    status = DmControllerFirmwareStopDisplay(controller);"),
+    "acpi-call-not-counted": ("services/deviced/dependency/controller/gpio.c",
+        "    status = DmControllerCallBegin(gpio);\n    DmDependencyUnlock();",
+        "    status = OS_EOK;\n    DmDependencyUnlock();"),
+    "acpi-route-count-kept-on-failure": ("services/deviced/dependency/controller/gpio.c",
+        "    DmDependencyLock();\n    DmControllerCallEnd(gpio);\n    DmDependencyUnlock();\n    if (status != OS_EOK) {",
+        "    DmDependencyLock();\n    if (status == OS_EOK) {\n        DmControllerCallEnd(gpio);\n    }\n    DmDependencyUnlock();\n    if (status != OS_EOK) {"),
+    "acpi-connect-count-kept-on-failure": ("services/deviced/dependency/controller/gpio.c",
+        "    DmControllerCallEnd(gpio);\n    DmDependencyUnlock();\n    return status;",
+        "    if (status == OS_EOK) {\n        DmControllerCallEnd(gpio);\n    }\n    DmDependencyUnlock();\n    return status;"),
+    "collect-ignores-calls-in-flight": ("services/deviced/dependency/controller/controller.c",
+        "    return controller->State == DmControllerEnded && __ControllerUsers(controller) == 0 &&\n           controller->CallsInFlight == 0;",
+        "    return controller->State == DmControllerEnded && __ControllerUsers(controller) == 0;"),
+    "gpio-line-without-operation-lock": ("services/deviced/dependency/controller/gpio.c",
+        "    usched_mtx_lock(&gpio->OperationLock);\n    status = DmControllerGpioSetValue(gpio, line, value);\n    usched_mtx_unlock(&gpio->OperationLock);",
+        "    status = DmControllerGpioSetValue(gpio, line, value);"),
+    "regulator-delay-under-dependency-lock": ("services/deviced/dependency/owners/regulator.c",
+        "    return __RegulatorWaitUntil(regulator, &deadline);\n}",
+        "    {\n        oserr_t waited;\n\n        DmDependencyLock();\n        waited = __RegulatorWaitUntil(regulator, &deadline);\n"
+        "        DmDependencyUnlock();\n        return waited;\n    }\n}"),
+    "regulator-switch-without-list-lock": ("services/deviced/dependency/owners/regulator.c",
+        "    usched_mtx_lock(&regulator->List->OperationLock);\n    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
+        "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }\n    usched_mtx_unlock(&regulator->List->OperationLock);",
+        "    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
+        "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }"),
     # Controllers of the ACPI device bus (stage N3): kinds, keys, waits,
     # route answers and connected pins as users.
     "acpi-clock-kind-accepted": ("services/deviced/dependency/controller/controller.c",
@@ -304,8 +490,8 @@ mutations = {
     "acpi-route-any-kind": ("services/deviced/dependency/controller/gpio.c",
         "    if (kind != __ROUTE_DIRECT) {", "    if (0) {"),
     "acpi-connect-no-user": ("services/deviced/dependency/controller/gpio.c",
-        "    gpio->GpioUsers++;\n    return OS_EOK;\n}\n\noserr_t\nDmGpioInterruptDisconnectAcpi(",
-        "    return OS_EOK;\n}\n\noserr_t\nDmGpioInterruptDisconnectAcpi("),
+        "        } else {\n            gpio->GpioUsers++;\n        }",
+        "        }"),
     "acpi-idle-pin-kept": ("services/deviced/dependency/controller/gpio.c",
         "    if (status == OS_ENOENT) {\n        status = OS_ENOTCONNECTED;", "    if (0) {\n        status = OS_ENOTCONNECTED;"),
     "acpi-route-pin-not-sent": ("services/deviced/dependency/controller/calls.c",
@@ -379,23 +565,25 @@ mutations = {
         "    preparation->State = DmPreparationComplete;\n    return OS_EOK;\n}\n\nstatic oserr_t\n__PreparedDependencyFind",
         "    return OS_EOK;\n}\n\nstatic oserr_t\n__PreparedDependencyFind"),
     "reset-release-keeps-user": ("services/deviced/dependency/consumer/prepare.c",
-        "        prepared->Owner->Users--;\n        prepared->Token = NULL;",
+        "        DmDependencyLock();\n        prepared->Owner->Users--;\n        DmDependencyUnlock();\n        prepared->Token = NULL;",
         "        prepared->Token = NULL;"),
     "reset-acquire-no-user": ("services/deviced/dependency/consumer/prepare.c",
-        "        prepared->Owner->Users++;\n        prepared->Token = token;",
-        "        prepared->Token = token;"),
+        "        owner->Users++;\n        prepared->Owner = owner;",
+        "        prepared->Owner = owner;"),
     "reset-release-failure-ignored": ("services/deviced/dependency/consumer/prepare.c",
         "could not be released (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            return status;",
         "could not be released (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            continue;"),
     "reset-acquire-failure-ignored": ("services/deviced/dependency/consumer/prepare.c",
-        "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            return status;",
-        "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n            continue;"),
+        "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n"
+        "            DmDependencyLock();\n            prepared->Owner->Users--;\n            DmDependencyUnlock();\n            return status;",
+        "could not be acquired again (%u)\",\n                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);\n"
+        "            DmDependencyLock();\n            prepared->Owner->Users--;\n            DmDependencyUnlock();\n            continue;"),
     "reset-argument-unchecked": ("services/deviced/dependency/consumer/requests.c",
         "    status = __CheckReservedWord(consumer, \"device reset\", buffer, length);",
         "    status = OS_EOK;"),
     "reset-ddk-wrong-request": ("librt/libddk/devices/resources.c",
         "        OSIOCTLREQUEST_DEVICE_RESET,",
-        "        OSIOCTLREQUEST_ETHERNET_PHY_RESET,"),
+        "        OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE,"),
     "reset-ddk-nonzero-word": ("librt/libddk/devices/resources.c",
         "    uint32_t reserved = 0;",
         "    uint32_t reserved = 1;"),
@@ -429,6 +617,62 @@ mutations = {
         "    if (status != OS_EPERMISSIONS && status != OS_ENOTSUPPORTED) {", "    if (status != OS_EPERMISSIONS) {"),
     "lease-never-in-use": ("services/deviced/core/interrupt-leases.c",
         "        if (DmInterruptLeaseInUse(&leases[i])) {", "        if (0) {"),
+    # The cleanup after a driver whose process ended (__NativeDriverLost in
+    # platform_runtime_test.inc and __ControllerDriverLost in
+    # platform_controller_test.inc).
+    "lease-gone-group-kept": ("services/deviced/core/interrupt-leases.c",
+        "    if (status == OS_EOK || status == OS_ENOENT) {\n        if (status == OS_ENOENT) {",
+        "    if (status == OS_EOK) {\n        if (status == OS_ENOENT) {"),
+    "lost-not-in-table": ("services/deviced/bus/platform/requests/device.c",
+        "    .Control = __PlatformControl,\n    .DriverLost = __PlatformDriverLost\n",
+        "    .Control = __PlatformControl\n"),
+    "lost-without-gate": ("services/deviced/bus/platform/requests/device.c",
+        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
+        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost",
+        "    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost"),
+    "lost-gate-never-ended": ("services/deviced/bus/platform/requests/device.c",
+        "    PlatformPreparationEnd(entry);\n    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);\n}",
+        "    PlatformPreparationEnd(entry);\n}"),
+    "lost-gate-skipped": ("services/deviced/bus/platform/requests/device.c",
+        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
+        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost: node %u could not be marked busy, its driver's setup stays (%u)\",\n"
+        "              entry->Firmware.FirmwareNode, status);\n        return;\n    }\n\n"
+        "    DmDependencyLock();\n    DmControllerEnd(&entry->Consumer);\n    DmDependencyUnlock();\n"
+        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);\n"
+        "    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);\n",
+        "    (void)status;\n    (void)bus;\n"
+        "    DmDependencyLock();\n    DmControllerEnd(&entry->Consumer);\n    DmDependencyUnlock();\n"
+        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);\n"),
+    "lost-refused-during-removal": ("services/deviced/bus/platform/requests/device.c",
+        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
+        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost",
+        "    if (bus->State == PlatformBusRemoving) {\n        return;\n    }\n"
+        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
+        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost"),
+    "lost-controller-kept": ("services/deviced/bus/platform/requests/device.c",
+        "    DmControllerEnd(&entry->Consumer);\n    DmDependencyUnlock();\n    PlatformInterruptsRelease(entry);",
+        "    DmDependencyUnlock();\n    PlatformInterruptsRelease(entry);"),
+    "lost-lines-kept": ("services/deviced/bus/platform/requests/device.c",
+        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);",
+        "    PlatformPreparationEnd(entry);"),
+    "lost-preparation-kept": ("services/deviced/bus/platform/requests/device.c",
+        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);",
+        "    PlatformInterruptsRelease(entry);"),
+    "lost-preparation-under-bus-lock": ("services/deviced/bus/platform/requests/device.c",
+        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);",
+        "    PlatformInterruptsRelease(entry);\n    usched_mtx_lock(&bus->Lock);\n"
+        "    PlatformPreparationEnd(entry);\n    usched_mtx_unlock(&bus->Lock);"),
+    "lost-lines-stop-at-failure": ("services/deviced/bus/platform/requests/interrupts.c",
+        "request.Allocation, lines.Leases[i].Principal, status);\n        }",
+        "request.Allocation, lines.Leases[i].Principal, status);\n            return;\n        }"),
+    "lost-lines-without-process": ("services/deviced/bus/platform/requests/interrupts.c",
+        "        status = DmInterruptLeaseControl(&lines, lines.Leases[i].Principal, &request);",
+        "        status = DmInterruptLeaseControl(&lines, entry->DeviceId, &request);"),
+    "lost-supply-choices-kept": ("services/deviced/bus/platform/requests/prepare.c",
+        "    DmConsumerSupplyChoicesClear(&entry->Consumer);\n", ""),
+    "lost-dma-ignored": ("services/deviced/bus/platform/requests/prepare.c",
+        "        inUse = PlatformDmaInUse(entry) || PlatformInterruptsInUse(entry, NULL);",
+        "        inUse = PlatformInterruptsInUse(entry, NULL);"),
     # The firmware display stop request, from the libddk wrapper through the
     # scaler rule of the platform bus to the request sent to the firmware
     # driver, and the firmware kind of a controller.
@@ -437,18 +681,47 @@ mutations = {
         ""),
     # The rules the platform bus gives the shared request handler, and what
     # the handler does with them (dependency/consumer/requests.c).
-    "platform-rules-no-waiting-release": ("services/deviced/bus/platform/requests/prepare.c",
-        "    PlatformWaitingRelease(bus);", "    (void)bus;"),
+    # The rules hand PlatformWaitingReleaseCallback to the shared handler.
+    "platform-waiting-callback-skips": ("services/deviced/bus/platform/lifecycle/waiting.c",
+        "        PlatformWaitingRelease(bus);", "        (void)bus;"),
     "platform-rules-no-kinds": ("services/deviced/bus/platform/requests/prepare.c",
         "    rules->ControllerKinds = PLATFORM_CONTROLLER_KINDS;", "    rules->ControllerKinds = 0;"),
     "enable-no-waiting-release": ("services/deviced/dependency/consumer/requests.c",
         "        rules->ReleaseWaiting(rules->Bus);", "        (void)0;"),
+    # The request gate (__NativeRequestGate in platform_runtime_test.inc and
+    # the lock checks of the fake owners and drivers).
+    "gate-bus-lock-kept": ("services/deviced/bus/platform/requests/device.c",
+        "    status = __PlatformRequest(entry, principal, request, buffer, length);\n    DmConsumerRequestEnd(",
+        "    usched_mtx_lock(&bus->Lock);\n    status = __PlatformRequest(entry, principal, request, buffer, length);\n"
+        "    usched_mtx_unlock(&bus->Lock);\n    DmConsumerRequestEnd("),
+    "gate-idle-only-on-success": ("services/deviced/bus/platform/requests/device.c",
+        "    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);\n    return status;",
+        "    if (status == OS_EOK) {\n        DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);\n    }\n    return status;"),
+    "gate-no-wakeup": ("services/deviced/dependency/consumer/requests.c",
+        "    usched_cnd_notify_all(busIdle);\n", ""),
+    "gate-no-wait": ("services/deviced/dependency/consumer/requests.c",
+        "        if (consumer->RequestState == DmConsumerIdle) {\n            break;\n        }",
+        "        if (1) {\n            break;\n        }"),
+    "gate-no-recheck-after-wait": ("services/deviced/dependency/consumer/requests.c",
+        "        usched_cnd_wait(busIdle, busLock);\n",
+        "        usched_cnd_wait(busIdle, busLock);\n        if (consumer->RequestState == DmConsumerIdle) {\n            break;\n        }\n"),
+    "gate-release-waiting-under-dependency-lock": ("services/deviced/dependency/consumer/requests.c",
+        "        rules->ReleaseWaiting(rules->Bus);",
+        "        DmDependencyLock();\n        rules->ReleaseWaiting(rules->Bus);\n        DmDependencyUnlock();"),
+    "gate-idle-check-under-dependency-lock": ("services/deviced/dependency/consumer/prepare.c",
+        "        status = checks->CheckIdle(checks->Context, stage);",
+        "        DmDependencyLock();\n        status = checks->CheckIdle(checks->Context, stage);\n        DmDependencyUnlock();"),
+    "gate-prepare-dma-ignores-busy": ("services/deviced/bus/platform/requests/dma.c",
+        "    if (DmConsumerIsBusy(&entry->Consumer)) {", "    if (0) {"),
+    "gate-destroy-ignores-busy": ("services/deviced/bus/platform/lifecycle/bus.c",
+        "        if (DmConsumerIsBusy(&entry->Consumer)) {\n            TRACE(\"PlatformBusDestroy",
+        "        if (0) {\n            TRACE(\"PlatformBusDestroy"),
     "stage-not-routed": ("services/deviced/dependency/consumer/requests.c",
         "        case OSIOCTLREQUEST_DEVICE_SET_STAGE:\n            return __RequestStage(consumer, deviceId, principal, buffer, length, rules);\n",
         ""),
     "supply-not-routed": ("services/deviced/dependency/consumer/requests.c",
-        "        case OSIOCTLREQUEST_SUPPLY_CONTROL:\n            return __RequestSupply(consumer, deviceId, principal, buffer, length);\n",
-        ""),
+        "            return DmConsumerSupplyControl(consumer, principal, buffer, length);\n",
+        "            return OS_ENOTSUPPORTED;\n"),
     "display-any-device": ("services/deviced/bus/platform/requests/display.c",
         "    if (!__IsScaler(entry)) {", "    if (0) {"),
     "display-pi4-scaler-missing": ("services/deviced/bus/platform/requests/display.c",
@@ -587,7 +860,24 @@ PYTHON
     for mutation in route-wrong-clock route-accepts-ambiguous client-ignores-mboxes \
                     client-child-accepts-ambiguous node-offset-unchecked node-no-size-limit \
                     node-disabled-child-enabled read-accepts-length-change read-keeps-failed-description \
-                    parse-accepts-duplicates no-hold-back disable-ignores-users stop-running-clock \
+                    parse-accepts-duplicates node-set-depth-unlimited node-set-depth-unchecked \
+                    node-set-disabled-enabled node-set-parent-disabled-ignored node-set-wrong-parent \
+                    node-set-malformed-kept node-set-no-reg-flag node-set-answers-version-1 \
+                    firmware-node-depth-dropped read-sends-no-depth read-tree-depth-unchecked \
+                    plan-refuses-phy-handle plan-refuses-phys plan-refuses-assigned-clocks plan-gpio-self-line plan-gpio-hog-decoded plan-gpio-disabled-node plan-gpio-short-depth \
+                    plan-gpio-not-planned lines-owner-accepts-ended lines-acquire-no-user lines-release-keeps-user \
+                    lines-kind-no-owner lines-disable-keeps-owner line-not-routed line-polarity-ignored \
+                    line-set-polarity-ignored line-read-polarity-ignored line-regulator-allowed \
+                    line-disabled-node-allowed line-any-property line-version-unchecked line-operation-unchecked \
+                    line-entry-not-required line-regulator-unknown line-ddk-wrong-request line-ddk-depth-not-sent \
+                    line-ddk-entry-not-sent \
+                    parse-tree-accepts-wrong-parent \
+                    parse-tree-accepts-deep-node parse-tree-accepts-first-parent parse-tree-branch-kept \
+                    parse-tree-accepts-trailing parse-tree-unterminated-name \
+                    parse-tree-node-description-unchecked parse-find-accepts-twins parse-find-zero-phandle \
+                    parse-find-first-name-only parse-node-at-first parse-reg-size-from-address \
+                    parse-reg-no-length-check parse-reg-wide-cells parse-reg-high-half-lost \
+                    no-hold-back disable-ignores-users stop-running-clock \
                     call-ended-controller no-deadline supply-ignore-opt-out regulator-flag-polarity \
                     regulator-no-settling regulator-no-off-on-delay regulator-accepts-early \
                     release-leaves-on regulator-start-up-no-rollback regulator-gpio-unsupported regulator-selector-unsupported \
@@ -596,7 +886,12 @@ PYTHON
                     regulator-unknown-off-time-no-delay regulator-off-fails-without-clock \
                     release-without-binding-job free-controller-with-clock-users \
                     unregister-ignores-clock-users fixed-clock-zero-rate fixed-clock-any-node \
-                    pins-without-default request-without-dependency-lock controller-not-listed \
+                    pins-without-default request-under-dependency-lock controller-not-listed \
+                    firmware-stop-not-counted firmware-stop-count-kept-on-failure \
+                    firmware-stop-under-dependency-lock acpi-call-not-counted \
+                    acpi-route-count-kept-on-failure acpi-connect-count-kept-on-failure \
+                    collect-ignores-calls-in-flight gpio-line-without-operation-lock \
+                    regulator-delay-under-dependency-lock regulator-switch-without-list-lock \
                     platform-skip-brcm-l2 platform-accept-non-controller \
                     platform-l2-unbounded-line platform-l2-wrong-cells platform-l2-wrong-trigger \
                     platform-disabled-controller-stops-bus platform-missing-controller-skipped \
@@ -611,6 +906,10 @@ PYTHON
                     lease-failed-attach-not-closed lease-attached-as-pending lease-attach-flags-lost \
                     lease-release-keeps lease-attached-cleared-on-close-failure lease-pending-unsupported-kept \
                     lease-never-in-use platform-lease-check-skipped platform-line-flags-lost \
+                    lease-gone-group-kept lost-not-in-table lost-without-gate lost-gate-never-ended lost-gate-skipped lost-refused-during-removal \
+                    lost-controller-kept lost-lines-kept lost-preparation-kept lost-preparation-under-bus-lock \
+                    lost-lines-stop-at-failure lost-lines-without-process lost-supply-choices-kept \
+                    lost-dma-ignored \
                     min-rate-unsupported-passed min-rate-not-sent min-rate-read-instead \
                     min-rate-zero-accepted min-rate-before-prepare min-rate-not-routed \
                     min-rate-ddk-wrong-request min-rate-ddk-slower-accepted \
@@ -623,8 +922,12 @@ PYTHON
                     acpi-clock-kind-accepted acpi-any-kind-found acpi-path-not-compared \
                     acpi-never-waits acpi-route-any-kind acpi-connect-no-user \
                     acpi-route-pin-not-sent acpi-idle-pin-kept \
-                    platform-rules-no-waiting-release platform-rules-no-kinds \
+                    platform-waiting-callback-skips platform-rules-no-kinds \
                     enable-no-waiting-release stage-not-routed supply-not-routed \
+                    gate-bus-lock-kept gate-idle-only-on-success gate-no-wakeup gate-no-wait \
+                    gate-no-recheck-after-wait gate-release-waiting-under-dependency-lock \
+                    gate-idle-check-under-dependency-lock gate-prepare-dma-ignores-busy \
+                    gate-destroy-ignores-busy \
                     owner-key-node-only owner-key-same-kind-twice owner-key-find-ignores-kind \
                     owner-key-users-ignore-kind owner-key-unregister-any-kind \
                     dvp-kept-from-drivers dvp-waiting-ignores-reset dvp-waiting-ignores-clock \
@@ -641,6 +944,19 @@ PYTHON
                 macro=CONTROLLERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             node-*) macro=NODE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             read-*|parse-*) macro=DDK_FIRMWARE_NODE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            firmware-node-depth-dropped) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            plan-refuses-phy-handle)
+                macro=DEPENDENCIES_SOURCE; fixture=("$temporary/pi4-genet-reset.dtb" 0 pi4-genet-reset) ;;
+            plan-refuses-phys|plan-refuses-assigned-clocks)
+                macro=DEPENDENCIES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            plan-gpio-*) macro=DEPENDENCIES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            lines-owner-*|lines-acquire-*|lines-release-*) macro=GPIO_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            lines-kind-*|lines-disable-*) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            line-not-routed) macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            line-entry-not-required) macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            line-regulator-unknown) macro=REGULATOR_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            line-ddk-*) macro=DDK_GPIO_LINE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            line-*) macro=CONSUMER_GPIO_LINE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             stop-running-clock) macro=CONTROLLER_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             call-ended-controller) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             no-hold-back) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -662,9 +978,18 @@ PYTHON
                 macro=PLAN_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             notice-every-waiting) macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             manage-after-prepare) macro=SUPPLY_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            request-without-dependency-lock|enable-no-waiting-release|stage-not-routed|supply-not-routed)
+            request-under-dependency-lock|enable-no-waiting-release|stage-not-routed|supply-not-routed)
                 macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-rules-*) macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            platform-waiting-callback-skips) macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            gate-bus-lock-kept|gate-idle-only-on-success)
+                macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            gate-no-*|gate-release-waiting-under-dependency-lock)
+                macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            gate-idle-check-under-dependency-lock)
+                macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            gate-prepare-dma-ignores-busy) macro=PLATFORM_DMA_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            gate-destroy-ignores-busy) macro=BUS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             interrupt-parent-controller-only)
                 macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-skip-brcm-l2|platform-l2-wrong-trigger)
@@ -680,8 +1005,12 @@ PYTHON
             platform-missing-controller-skipped|platform-disabled-parent-ignored)
                 macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             lease-*) macro=INTERRUPT_LEASES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            platform-lease-check-skipped|platform-line-flags-lost)
+            platform-lease-check-skipped|platform-line-flags-lost|lost-lines-stop-at-failure| \
+            lost-lines-without-process)
                 macro=INTERRUPTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            lost-supply-choices-kept|lost-dma-ignored)
+                macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            lost-*) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             min-rate-unsupported-passed)
                 macro=CONTROLLER_CLOCK_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             min-rate-not-sent) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -695,8 +1024,11 @@ PYTHON
             display-pi5-scaler-missing)
                 macro=PLATFORM_DISPLAY_SOURCE; fixture=("$temporary/cm5-display.dtb" 0 cm5-display) ;;
             display-*) macro=PLATFORM_DISPLAY_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
-            firmware-ended-controller-used)
+            firmware-ended-controller-used|firmware-stop-*)
                 macro=CONTROLLER_FIRMWARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            acpi-call-not-counted|acpi-route-count-kept-on-failure|acpi-connect-count-kept-on-failure| \
+            gpio-line-without-operation-lock)
+                macro=GPIO_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             firmware-kind-shared) macro=CONTROLLER_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             firmware-kind-without-client)
                 macro=CONTROLLERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;

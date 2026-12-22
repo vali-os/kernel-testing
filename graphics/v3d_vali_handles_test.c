@@ -2,7 +2,8 @@
 /**
  * The V3D device layer of Mesa against the real service: requests that are
  * not connected yet, and wrong, stale and malformed handles and arguments for
- * every call. None of them may reach the service or change anything.
+ * every call, the import, the render point and the device ID included. None
+ * of them may reach the service or change anything.
  */
 #include "v3d_vali_fixture.h"
 #include "shm_host.h"
@@ -26,7 +27,6 @@
     } while (0)
 
 static const unsigned long g_unconnected[] = {
-    DRM_IOCTL_V3D_GET_BO_OFFSET,
     DRM_IOCTL_GEM_OPEN,
     DRM_IOCTL_GEM_FLINK,
     DRM_IOCTL_V3D_SUBMIT_TFU,
@@ -85,12 +85,18 @@ __WrongDevices(
     struct drm_v3d_wait_bo wait = { .handle = 1 };
     struct drm_gem_close close = { .handle = 1 };
     struct drm_v3d_get_param param = { .param = DRM_V3D_PARAM_V3D_CORE0_IDENT0 };
+    struct drm_v3d_get_bo_offset offset = { .handle = 1 };
+    GrantToken_t token = { 0 };
     uint32_t handles[1] = { 1 };
     struct drm_v3d_submit_cl submit = {
         .bo_handles = (uintptr_t)handles,
         .bo_handle_count = 1
     };
     uint32_t syncobj = 0x10001;
+    uint32_t imported = 0;
+    uint32_t size = 0;
+    uint32_t deviceId = 0;
+    uint64_t renderPoint = 0;
     int file;
     size_t i;
 
@@ -106,6 +112,11 @@ __WrongDevices(
         EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &map), EBADF);
         EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_WAIT_BO, &wait), EBADF);
         EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close), EBADF);
+        EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_GET_BO_OFFSET, &offset), EBADF);
+        EXPECT_FAILURE(v3d_vali_buffer_import_token(fd, &token, &imported, &size), EBADF);
+        EXPECT_FAILURE(v3d_vali_buffer_render_point(fd, 1, &renderPoint), EBADF);
+        EXPECT_FAILURE(v3d_vali_device_id(fd, &deviceId), EBADF);
+        assert(offset.offset == 0 && imported == 0 && size == 0 && renderPoint == 0 && deviceId == 0);
         errno = 0;
         assert(v3d_vali_mmap(fd, 1, TEST_SIZE) == NULL && errno == EBADF);
         EXPECT_FAILURE(v3d_vali_syncobj_create(fd, 0, &syncobj), EBADF);
@@ -132,6 +143,11 @@ __WrongBuffers(
     struct drm_v3d_mmap_bo map = { 0 };
     struct drm_v3d_wait_bo wait = { 0 };
     struct drm_gem_close close = { 0 };
+    struct drm_v3d_get_bo_offset offset = { 0 };
+    GrantToken_t token = { 0 };
+    uint32_t imported = 0;
+    uint32_t size = 0;
+    uint64_t renderPoint = 0;
     uint32_t wrong[5];
     uint32_t stale;
     uint32_t fresh;
@@ -160,6 +176,10 @@ __WrongBuffers(
         errno = 0;
         assert(v3d_vali_mmap(fd, wrong[i], TEST_SIZE) == NULL && errno == EINVAL);
         EXPECT_FAILURE(v3d_vali_buffer_references(fd, wrong[i], &buffer, &mapping), EINVAL);
+        offset.handle = wrong[i];
+        EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_GET_BO_OFFSET, &offset), ENOENT);
+        EXPECT_FAILURE(v3d_vali_buffer_render_point(fd, wrong[i], &renderPoint), EINVAL);
+        assert(offset.offset == 0 && renderPoint == 0);
     }
 
     // Malformed structures and arguments.
@@ -177,6 +197,13 @@ __WrongBuffers(
     wait.pad = 1;
     EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_WAIT_BO, &wait), EINVAL);
     EXPECT_FAILURE(v3d_vali_buffer_references(fd, fresh, NULL, &mapping), EINVAL);
+    EXPECT_FAILURE(v3d_vali_ioctl(fd, DRM_IOCTL_V3D_GET_BO_OFFSET, NULL), EFAULT);
+    EXPECT_FAILURE(v3d_vali_buffer_render_point(fd, fresh, NULL), EINVAL);
+    EXPECT_FAILURE(v3d_vali_device_id(fd, NULL), EINVAL);
+    EXPECT_FAILURE(v3d_vali_buffer_import_token(fd, NULL, &imported, &size), EINVAL);
+    EXPECT_FAILURE(v3d_vali_buffer_import_token(fd, &token, NULL, &size), EINVAL);
+    EXPECT_FAILURE(v3d_vali_buffer_import_token(fd, &token, &imported, NULL), EINVAL);
+    assert(imported == 0 && size == 0);
 
     // v3d_vali_mmap needs the offset from MMAP_BO, and no more than the buffer.
     errno = 0;

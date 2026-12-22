@@ -5,11 +5,16 @@ Builds diagnostics_test.c, which includes boot/uefi/diagnostics-data.c as it
 is, as a freestanding AArch64 program and runs it under qemu-aarch64, the way
 test_transition.py does. With --mutation-check it then breaks the decoders,
 the Zenbook check and the input pages' address table and read rules one at a
-time, in a copy of the source, and expects the test to fail each time.
+time, in a copy of the source, and expects the test to fail each time. The
+PMIC pages' rules (stage 0 of docs/x2-pmic-design.md) are broken the same way.
 
-The diagnostics pages never write a register. Before the build it checks that
-none of their source files calls a register write, and --mutation-check adds
-one write at a time to make sure that check finds it.
+The diagnostics pages write one register only: Part B of the PMIC pages writes
+a read command into the CMD register of an observer channel of the SPMI
+arbiter, in __PmicWriteCommand, right after DiagnosticsPmicCommandAllowed.
+Before the build it checks that this is the only register write in the
+source files of the pages and that its check is in place, and
+--mutation-check adds one write at a time, or drops the check, to make sure
+that check finds it.
 """
 import argparse
 import re
@@ -438,16 +443,158 @@ MUTATIONS = (
     ('input: second command bit wrong',
      '#define GENI_S_CMD_ACTIVE          (1U << 12)',
      '#define GENI_S_CMD_ACTIVE          (1U << 11)'),
+    # The PMIC pages (stage 0 of docs/x2-pmic-design.md): the addresses.
+    ('pmic: bus 0 line at GSIV 779',
+     '    { 0, 1,  778 },',
+     '    { 0, 1,  779 },'),
+    ('pmic: PDC pin 73 for bus 2',
+     '    { 2, 72, 580 }',
+     '    { 2, 73, 580 }'),
+    ('pmic: RT_STS at the latched status register',
+     '0x1310U, L"PON RT_STS" }',
+     '0x1318U, L"PON RT_STS" }'),
+    ('pmic: debounce read from the PON block',
+     '0x0871U, L"PBS DBC_CTL" }',
+     '0x1371U, L"PBS DBC_CTL" }'),
+    ('pmic: APID count mask 12 bits',
+     '#define PMIC_ARB_COUNT_MASK        0x1FFFU',
+     '#define PMIC_ARB_COUNT_MASK        0xFFFU'),
+    ('pmic: PPID mask 12 bits',
+     '#define PMIC_ENTRY_PPID(value)     ((value) & 0x1FFFU)',
+     '#define PMIC_ENTRY_PPID(value)     ((value) & 0xFFFU)'),
+    ('pmic: owner EE from four bits',
+     '#define PMIC_OWNER_EE(value)       ((value) & 7U)',
+     '#define PMIC_OWNER_EE(value)       ((value) & 0xFU)'),
+    ('pmic: owner register by the kept index',
+     'DIAGNOSTICS_PMIC_OWNERS + 4U * Block->Apid[index]));',
+     'DIAGNOSTICS_PMIC_OWNERS + 4U * index));'),
+    ('pmic: ACC_ENABLE at IRQ_STATUS',
+     '#define PMIC_ACC_ENABLE            0x100U',
+     '#define PMIC_ACC_ENABLE            0x104U'),
+    ('pmic: summary word per APID',
+     '4U * (Interrupt->Apid / 32U));',
+     '4U * Interrupt->Apid);'),
+    ('pmic: observer channel of EE 1',
+     '*Address = DIAGNOSTICS_PMIC_OBSERVER + (UINT64)PMIC_OBSERVER_EE_SIZE * PMIC_EE +',
+     '*Address = DIAGNOSTICS_PMIC_OBSERVER + (UINT64)PMIC_OBSERVER_EE_SIZE * 1U +'),
+    ('pmic: ICFGR words of 32 IDs',
+     'GICD_ICFGR_FIRST, 16U, Lines->Trigger);',
+     'GICD_ICFGR_FIRST, 32U, Lines->Trigger);'),
+    ('pmic: edge bit of the wrong ID',
+     '#define GICD_ICFGR_EDGE(id)        (1U << (2U * ((id) % 16U) + 1U))',
+     '#define GICD_ICFGR_EDGE(id)        (1U << (2U * ((id) % 16U)))'),
+    ('pmic: a shared GIC word read twice',
+     '        if (earlier < line) {\n            Values[line] = Values[earlier];',
+     '        if (0) {\n            Values[line] = Values[earlier];'),
+    # The rules.
+    ('pmic: write channel read for an APID of another EE',
+     '        pon->Owner[index] != PMIC_EE) {\n        return FALSE;',
+     '        0) {\n        return FALSE;'),
+    ('pmic: write channel read before the owner was read',
+     'if (index == DIAGNOSTICS_PMIC_KEPT || pon->OwnerState[index] != DiagnosticsPmicStepDone ||',
+     'if (index == DIAGNOSTICS_PMIC_KEPT ||'),
+    ('pmic: the first APID used for reads',
+     '            chosen = index;\n',
+     '            chosen = 0;\n'),
+    ('pmic: no poll limit',
+     'for (poll = 0; poll < DIAGNOSTICS_PMIC_POLL_LIMIT; poll++) {',
+     'for (poll = 0; poll < MAX_UINT32; poll++) {'),
+    ('pmic: one poll too many',
+     'for (poll = 0; poll < DIAGNOSTICS_PMIC_POLL_LIMIT; poll++) {',
+     'for (poll = 0; poll <= DIAGNOSTICS_PMIC_POLL_LIMIT; poll++) {'),
+    ('pmic: Part B without the version check',
+     '        DiagnosticsPmicArbiterOf(Core->Version) == DiagnosticsPmicArbiterOther) {\n'
+     '        return DiagnosticsPmicPartBNoVersion;',
+     '        0) {\n        return DiagnosticsPmicPartBNoVersion;'),
+    ('pmic: Part B without a PON APID',
+     'if (Map->State != DiagnosticsPmicStepDone || !Map->Pon.Found) {',
+     'if (Map->State != DiagnosticsPmicStepDone) {'),
+    ('pmic: transfer without the Part B check',
+     'if (DiagnosticsPmicPartBCheck(Core, Map) != DiagnosticsPmicPartBAllowed) {\n        return DiagnosticsPmicNotAllowed;',
+     'if (0) {\n        return DiagnosticsPmicNotAllowed;'),
+    ('pmic: version 9 taken as 8',
+     'if ((Version >> 28) != (PMIC_ARB_V8 >> 28)) {',
+     'if (Version < PMIC_ARB_V8) {'),
+    ('pmic: APID table read for an unknown version',
+     '        DiagnosticsPmicArbiterOf(Core->Version) == DiagnosticsPmicArbiterOther) {\n        return;\n    }\n    count',
+     '        0) {\n        return;\n    }\n    count'),
+    ('pmic: APID table read past the limit',
+     '    if (count > DIAGNOSTICS_PMIC_APID_LIMIT) {\n        count = DIAGNOSTICS_PMIC_APID_LIMIT;',
+     '    if (0) {\n        count = DIAGNOSTICS_PMIC_APID_LIMIT;'),
+    ('pmic: write opcode in the command',
+     '#define PMIC_COMMAND_EXT_READL     1U',
+     '#define PMIC_COMMAND_EXT_READL     0U'),
+    ('pmic: two bytes in the command',
+     'return PMIC_COMMAND_OPCODE(PMIC_COMMAND_EXT_READL) | PMIC_COMMAND_ADDRESS(Register);',
+     'return PMIC_COMMAND_OPCODE(PMIC_COMMAND_EXT_READL) | PMIC_COMMAND_ADDRESS(Register) | 1U;'),
+    ('pmic: register byte at bit 3',
+     '#define PMIC_COMMAND_ADDRESS(reg)  (((reg) & 0xFFU) << 4)',
+     '#define PMIC_COMMAND_ADDRESS(reg)  (((reg) & 0xFFU) << 3)'),
+    ('pmic: any command allowed',
+     'return (Command & ~PMIC_COMMAND_ADDRESS_MASK) == PMIC_COMMAND_OPCODE(PMIC_COMMAND_EXT_READL);',
+     'return TRUE;'),
+    ('pmic: command allowed at any channel offset',
+     'if (offset % PMIC_OBSERVER_CHANNEL != PMIC_CMD) {',
+     'if (offset % PMIC_OBSERVER_CHANNEL != PMIC_CMD && 0) {'),
+    ('pmic: command allowed for another EE',
+     'Address - DIAGNOSTICS_PMIC_OBSERVER >= PMIC_OBSERVER_EE_SIZE) {',
+     '0) {'),
+    ('pmic: command written to STATUS',
+     'if (!Access->WriteCommand(Access->Context, channel + PMIC_CMD, command)) {',
+     'if (!Access->WriteCommand(Access->Context, channel + PMIC_STATUS, command)) {'),
+    ('pmic: command below TPL_HIGH_LEVEL',
+     'previous = Access->Raise(Access->Context, TPL_HIGH_LEVEL);',
+     'previous = Access->Raise(Access->Context, TPL_NOTIFY);'),
+    ('pmic: data read after an error',
+     '    if (result == DiagnosticsPmicDone) {\n        *Value = ',
+     '    if (1) {\n        *Value = '),
+    ('pmic: version 8.5 status bits for version 8',
+     'if (Arbiter == DiagnosticsPmicArbiterV8p5) {',
+     'if (Arbiter != DiagnosticsPmicArbiterOther) {'),
+    ('pmic: version 8.5 denied from bit 2',
+     '#define PMIC_V8P5_STATUS_DENIED    (1U << 5)',
+     '#define PMIC_V8P5_STATUS_DENIED    (1U << 2)'),
+    ('pmic: PDC pins read below 3.2',
+     'if (Lines->PdcVersion == MAX_UINT32 || Lines->PdcVersion < PDC_VERSION_3_2) {',
+     'if (Lines->PdcVersion == MAX_UINT32) {'),
+    # The decoders and the answers.
+    ('pmic: power key from bit 0',
+     '#define PON_KEY_BIT                (1U << 7)',
+     '#define PON_KEY_BIT                (1U << 0)'),
+    ('pmic: three bit debounce for PON generation 3',
+     'if (Subtype != MAX_UINT32 && Subtype < PON_SUBTYPE_GEN2_PRIMARY) {',
+     'if (Subtype != MAX_UINT32) {'),
+    ('pmic: a key still down taken as confirmed',
+     '    if (Watch->Last & PON_KEY_BIT) {\n        return DiagnosticsPmicKeyStillDown;',
+     '    if (0) {\n        return DiagnosticsPmicKeyStillDown;'),
+    ('pmic: a key down before the watch taken as confirmed',
+     '    if (Watch->KeyUp & PON_KEY_BIT) {',
+     '    if (0) {'),
+    ('pmic: PDC level low taken as Linux',
+     'if ((value & PDC_CFG_ENABLE) && PDC_CFG_TYPE(value) == PDC_TYPE_LEVEL_HIGH) {',
+     'if (value & PDC_CFG_ENABLE) {'),
+    ('pmic: table changes not counted',
+     'changes += MapBefore->Entries[index] != MapAfter->Entries[index];',
+     'changes += 0;'),
 )
 
-# The diagnostics pages only read registers. These calls write one, and must
-# not appear in the files that hold the pages.
+# These calls write a register. Apart from ALLOWED_WRITE they must not appear
+# in the files that hold the pages.
 WRITE_CALLS = re.compile(r'\b(Mmio(Write|Or|And|AndThenOr)(8|16|32|64)|MmioBitField(Write|Or|And|AndThenOr)'
                          r'(8|16|32|64)|IoWrite(8|16|32|64)|MmioWriteBuffer(8|16|32|64))\s*\(')
 READ_ONLY_SOURCES = ('boot/uefi/arm64/diagnostics.c', 'boot/uefi/diagnostics-data.c', 'boot/uefi/diagnostics.c')
 
-# Each mutation adds a write to one of READ_ONLY_SOURCES. The check of
-# write_check must find it.
+# The one register write of the pages: the read command of the PMIC pages'
+# Part B (__PmicWriteCommand), right after the check of its address and
+# value. It must occur exactly once, in this form.
+ALLOWED_WRITE = ('boot/uefi/arm64/diagnostics.c',
+                 '    if (!DiagnosticsPmicCommandAllowed(Address, Command)) {\n'
+                 '        return FALSE;\n'
+                 '    }\n'
+                 '    MmioWrite32((UINTN)Address, Command);\n')
+
+# Each mutation adds a write to one of READ_ONLY_SOURCES, or drops the check
+# of the allowed write. The check of write_check must find it.
 WRITE_MUTATIONS = (
     ('a write in the input read',
      'boot/uefi/arm64/diagnostics.c',
@@ -457,12 +604,36 @@ WRITE_MUTATIONS = (
      'boot/uefi/diagnostics-data.c',
      '        Reads->Value[index] = Read(Context, row);\n',
      '        Reads->Value[index] = Read(Context, row);\n        MmioOr32((UINTN)row->Address, 1U);\n'),
+    ('a second write in the PMIC command',
+     'boot/uefi/arm64/diagnostics.c',
+     '    MmioWrite32((UINTN)Address, Command);\n',
+     '    MmioWrite32((UINTN)Address, Command);\n    MmioWrite32((UINTN)Address + 8U, 0U);\n'),
+    ('the PMIC command written without its check',
+     'boot/uefi/arm64/diagnostics.c',
+     '    if (!DiagnosticsPmicCommandAllowed(Address, Command)) {\n        return FALSE;\n    }\n'
+     '    MmioWrite32((UINTN)Address, Command);\n',
+     '    MmioWrite32((UINTN)Address, Command);\n'),
+    ('a write to ACC_ENABLE in the data code',
+     'boot/uefi/diagnostics-data.c',
+     '    Interrupt->State = DiagnosticsPmicStepDone;\n',
+     '    Interrupt->State = DiagnosticsPmicStepDone;\n    MmioWrite32((UINTN)channel + PMIC_ACC_ENABLE, 0U);\n'),
 )
 
 
 def write_check(texts):
-    """Returns the files of texts (path to text) that call a register write."""
-    return [path for path, text in texts.items() if WRITE_CALLS.search(text)]
+    """Returns the files of texts (path to text) that call a register write
+    other than ALLOWED_WRITE, or where ALLOWED_WRITE is missing, changed or
+    there twice."""
+    writers = []
+    for path, text in texts.items():
+        if path == ALLOWED_WRITE[0]:
+            if text.count(ALLOWED_WRITE[1]) != 1:
+                writers.append(path)
+                continue
+            text = text.replace(ALLOWED_WRITE[1], '')
+        if WRITE_CALLS.search(text):
+            writers.append(path)
+    return writers
 
 
 def build_and_run(args, root, binary):
@@ -540,7 +711,7 @@ def main():
 
     writers = write_check({path: (ROOT / path).read_text() for path in READ_ONLY_SOURCES})
     if writers:
-        raise SystemExit(f'register writes in the read-only diagnostics sources: {", ".join(writers)}')
+        raise SystemExit(f'register writes other than the PMIC read command in: {", ".join(writers)}')
 
     with tempfile.TemporaryDirectory() as directory:
         build = args.build.resolve() if args.build else Path(directory)

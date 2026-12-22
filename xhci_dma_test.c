@@ -727,20 +727,18 @@ static void __TestShortCompletion(void)
     CHECK(XhciTransferHandleEvent(&controller, &event));
     CHECK(!transfer.Dma.HardwareActive && endpoint.TransferRing.Used == 0);
     for (i = 1; i < 4; i++) CHECK(descriptors[i].BytesTransferred == 0 && endpoint.TRBOwners[i] == NULL);
-    CHECK(endpoint.LastEventCode == XHCI_TRB_COMPLETION_SHORT_PACKET && endpoint.LastEventTrb == 0);
 
     // xHCI 1.0 and later send a success event for the last TRB after a short
-    // packet. It is dropped quietly. A babble event for a TRB that no transfer
-    // owns is dropped too, but marks the endpoint, which prints it once.
+    // packet. It is dropped. A babble event for a TRB that no transfer owns
+    // is dropped too. Neither changes the ring, the transfer or the endpoint.
     event.Parameter = 0x100000030ULL;
     event.Status = XHCI_TRB_COMPLETION_SUCCESS << 24;
     CHECK(!XhciTransferHandleEvent(&controller, &event));
-    CHECK(endpoint.Reports == 0 && endpoint.LastEventTrb == 3);
     event.Parameter = 0x100000000ULL;
     event.Status = (3U << 24) | 36;
     CHECK(!XhciTransferHandleEvent(&controller, &event));
-    CHECK(endpoint.Reports == XHCI_ENDPOINT_REPORT_DROPPED_EVENT);
-    CHECK(endpoint.LastEventCode == 3 && endpoint.LastEventLength == 36 && endpoint.LastEventTrb == 0);
+    CHECK(endpoint.TransferRing.Used == 0 && !transfer.Dma.HardwareActive && endpoint.State != XHCI_ENDPOINT_HALTED);
+    for (i = 0; i < 4; i++) CHECK(!(descriptors[i].Flags & XHCI_TD_FLAG_FAILED));
 }
 
 // A device may use one number for its bulk OUT and bulk IN endpoints (0x01
@@ -797,33 +795,6 @@ static void __TestTransferDescriptorSize(void)
     __BuildTrb(&transfer, 0, &trb);
     CHECK(trb.Status == 100);
     puts("xHCI TD size: packets left after each TRB of a bulk TD passed");
-}
-
-// The report of a cancelled transfer reads the endpoint context that the
-// controller wrote when it stopped the endpoint. It needs a cancelled
-// transfer on the endpoint, and it is made once per endpoint.
-static void __TestCancelReport(void)
-{
-    XhciController_t         controller = { .ContextSize = 64 };
-    XhciDevice_t             device = { .SlotId = 1 };
-    XhciEndpoint_t           endpoint = { .SlotId = 1, .DeviceContextIndex = 3, .Device = &device };
-    XhciTransferDescriptor_t descriptor = { .FirstTrbIndex = 1, .TransferLength = 13 };
-    uint8_t                  context[4 * 64] = { 0 };
-    reg32_t*                 endpointContext = (reg32_t*)&context[3 * 64];
-
-    device.DeviceContext = context;
-    endpoint.TransferRing.DeviceBase = 0x100000000ULL;
-    endpointContext[0] = 2;
-    endpointContext[2] = 0x10 | 1;
-    endpointContext[3] = 1;
-    CHECK(XhciEndpointEnqueueTransfer(&endpoint, &descriptor) == OS_EOK);
-    XhciEndpointReportCancel(&controller, &endpoint, XHCI_TRB_COMPLETION_SUCCESS);
-    CHECK(endpoint.Reports == 0);
-    descriptor.Flags |= XHCI_TD_FLAG_CANCELLED;
-    XhciEndpointReportCancel(&controller, &endpoint, 19);
-    CHECK(endpoint.Reports == XHCI_ENDPOINT_REPORT_CANCEL);
-    XhciEndpointDequeueTransfer(&endpoint, &descriptor);
-    puts("xHCI cancel report: endpoint context read once, only with a cancelled transfer passed");
 }
 
 static void
@@ -936,7 +907,6 @@ int main(void)
     __TestControl();
     __TestControlStages();
     __TestShortCompletion();
-    __TestCancelReport();
     __TestEndpointDirections();
     __TestTransferDescriptorSize();
     __TestPeriodicReuse();

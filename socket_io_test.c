@@ -18,6 +18,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// The test builds against the headers of Vali's C library, which has no
+// pthread.h, and links against the host's. These are the two host calls the
+// race check needs, with the glibc types (pthread_t is an unsigned long).
+typedef unsigned long host_thread_t;
+extern int pthread_create(host_thread_t* thread, const void* attributes,
+    void* (*entry)(void*), void* argument);
+extern int pthread_join(host_thread_t thread, void** result);
+
 #define CHECK(condition) do { \
     if (!(condition)) { \
         printf("line %d: %s\n", __LINE__, #condition); \
@@ -678,6 +686,136 @@ __TestStreamPair(void)
     __SocketDestroy(&receiver);
 }
 
+// A non-blocking stream send into a nearly full send pipe writes what fits of
+// the first iovec and stops there. After the pipe has room again, the rest is
+// sent and every byte is in the pipe once and in order.
+static void
+__TestShortStreamSend(void)
+{
+    streambuffer_t*           stream = g_sockets[0].Send.Stream;
+    streambuffer_rw_options_t drain = { .flags = STREAMBUFFER_NO_BLOCK | STREAMBUFFER_ALLOW_PARTIAL };
+    size_t                    room = 5;
+    size_t                    fillLength;
+    uint8_t*                  fill;
+    uint8_t*                  output;
+    struct iovec              parts[3] = {
+        { .iov_base = "abcdefgh", .iov_len = 8 },
+        { .iov_base = "XYZ", .iov_len = 3 },
+        { .iov_base = "12", .iov_len = 2 }
+    };
+    struct msghdr             outgoing = { .msg_iov = parts, .msg_iovlen = 3 };
+    OSHandle_t                sender;
+    size_t                    available;
+    size_t                    count = 0;
+
+    g_sockets[0].Type = SOCK_STREAM;
+    CHECK(OSSocketAcquire(1, &sender) == OS_EOK);
+
+    // Empty the pipe, then fill it up to the room the test wants.
+    fillLength = stream->capacity - room;
+    fill = malloc(stream->capacity);
+    output = malloc(stream->capacity + 16);
+    CHECK(fill != NULL && output != NULL);
+    while (streambuffer_stream_in(stream, output, stream->capacity, &drain) != 0) {
+    }
+    memset(fill, '.', fillLength);
+    CHECK(streambuffer_stream_out(stream, fill, fillLength, &drain) == fillLength);
+
+    CHECK(OSSocketSend(&sender, &outgoing, MSG_DONTWAIT, &count) == OS_EOK && count == room);
+    streambuffer_get_bytes_available_in(stream, &available);
+    CHECK(available == fillLength + room);
+    CHECK(streambuffer_stream_in(stream, output, fillLength, &drain) == fillLength);
+    CHECK(memcmp(output, fill, fillLength) == 0);
+
+    // The pipe now holds "abcde" only. Send what was left: "fgh", "XYZ", "12".
+    parts[0].iov_base = (char*)parts[0].iov_base + room;
+    parts[0].iov_len -= room;
+    count = 0;
+    CHECK(OSSocketSend(&sender, &outgoing, MSG_DONTWAIT, &count) == OS_EOK && count == 8);
+    streambuffer_get_bytes_available_in(stream, &available);
+    CHECK(available == 13);
+    CHECK(streambuffer_stream_in(stream, output, 13, &drain) == 13);
+    CHECK(memcmp(output, "abcdefghXYZ12", 13) == 0);
+
+    free(fill);
+    free(output);
+    CHECK(__SocketRelease(&sender) == OS_EOK);
+    __SocketDestroy(&sender);
+}
+
+// A client sends a pattern with non-blocking stream sends of three iovecs and
+// sends again from the count it got back. A reader takes bytes from the send
+// pipe at the same time, as netd does. When a send is cut in the first iovec
+// and the reader makes room before the next iovec is written, bytes of that
+// iovec must not follow the cut, or the reader sees a hole in the pattern. The
+// pipe is made 8 bytes small so it stays nearly full.
+#define SHORT_SEND_BYTES 300000
+
+static streambuffer_t* g_shortSendStream;
+static uint8_t         g_shortSendPattern[SHORT_SEND_BYTES];
+
+static void*
+__ShortSendReader(
+    _In_ void* argument)
+{
+    streambuffer_rw_options_t drain = { .flags = STREAMBUFFER_NO_BLOCK | STREAMBUFFER_ALLOW_PARTIAL };
+    uint8_t                   buffer[3];
+    size_t                    received = 0;
+    size_t                    count;
+    (void)argument;
+
+    while (received < SHORT_SEND_BYTES) {
+        count = streambuffer_stream_in(g_shortSendStream, buffer, sizeof(buffer), &drain);
+        CHECK(count <= SHORT_SEND_BYTES - received);
+        CHECK(memcmp(buffer, g_shortSendPattern + received, count) == 0);
+        received += count;
+    }
+    return NULL;
+}
+
+static void
+__TestShortStreamSendRace(void)
+{
+    streambuffer_t* stream = g_sockets[0].Send.Stream;
+    size_t          capacity = stream->capacity;
+    unsigned int    options = atomic_load(&stream->options);
+    static const size_t lengths[3] = { 2, 3, 4 };
+    struct iovec    parts[3];
+    struct msghdr   outgoing = { .msg_iov = parts, .msg_iovlen = 3 };
+    OSHandle_t      sender;
+    host_thread_t   reader;
+    size_t          offset = 0;
+    size_t          position;
+    size_t          count;
+    int             i;
+
+    for (position = 0; position < SHORT_SEND_BYTES; position++) {
+        g_shortSendPattern[position] = (uint8_t)(position * 31 + 7);
+    }
+    g_sockets[0].Type = SOCK_STREAM;
+    CHECK(OSSocketAcquire(1, &sender) == OS_EOK);
+    streambuffer_construct(stream, 8, options);
+    g_shortSendStream = stream;
+    CHECK(pthread_create(&reader, NULL, __ShortSendReader, NULL) == 0);
+
+    while (offset < SHORT_SEND_BYTES) {
+        position = offset;
+        for (i = 0; i < 3; i++) {
+            parts[i].iov_base = g_shortSendPattern + position;
+            parts[i].iov_len = lengths[i] < SHORT_SEND_BYTES - position ? lengths[i] : SHORT_SEND_BYTES - position;
+            position += parts[i].iov_len;
+        }
+        count = 0;
+        CHECK(OSSocketSend(&sender, &outgoing, MSG_DONTWAIT, &count) == OS_EOK);
+        offset += count;
+    }
+    CHECK(pthread_join(reader, NULL) == 0);
+
+    streambuffer_construct(stream, capacity, options);
+    CHECK(__SocketRelease(&sender) == OS_EOK);
+    __SocketDestroy(&sender);
+}
+
 static void
 __TestReceiveAddresses(
     _In_    OSHandle_t* parent,
@@ -988,6 +1126,8 @@ main(void)
     __TestGatheredSend();
     __TestDestinationDomain();
     __TestStreamPair();
+    __TestShortStreamSend();
+    __TestShortStreamSendRace();
     for (i = 0; i < 3; i++) {
         DomainLocalFreeAddress(&g_sockets[i]);
         __SocketPipeDestroy(&g_sockets[i].Send);
@@ -996,6 +1136,6 @@ main(void)
     for (i = 0; i < 6; i++) {
         CHECK(g_buffers[i].References == 0);
     }
-    puts("Socket I/O: inherited peers, reconnects, packet destinations, bounded addresses, pipe options, credit, transfer errors, gathered sends and local destinations passed");
+    puts("Socket I/O: inherited peers, reconnects, packet destinations, bounded addresses, pipe options, credit, transfer errors, gathered sends, short stream sends and local destinations passed");
     return 0;
 }

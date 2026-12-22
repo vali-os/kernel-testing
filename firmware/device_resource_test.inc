@@ -20,7 +20,9 @@ DeviceIoCreateMemory(
     _In_ uintptr_t   base,
     _In_ size_t      length)
 {
-    CHECK(g_pciLocks == 0 && g_rp1LockDepth == 1);
+    // The resources request registers the ranges with its child busy and no
+    // lock held.
+    CHECK(g_pciLocks == 0 && g_rp1LockDepth == 0 && g_registryLocks == 0);
     memset(io, 0, sizeof(*io));
     io->Type = DeviceIoMemoryBased;
     io->Access.Memory.PhysicalBase = base;
@@ -50,7 +52,7 @@ __TestRp1ResourcePath(void)
 {
     PciNativeHeader_t header = { .VendorId = 0x1de4, .DeviceId = 1, .Revision = 2 };
     struct PciDevice parent = { .Header = &header };
-    struct Rp1Bus bus = { .State = Rp1BusRunning, .Parent = &parent };
+    struct Rp1Bus bus = { .State = Rp1BusRunning, .Parent = &parent, .ChipId = RP1_CHIP_ID_C0 };
     struct Rp1Child child = { .Bus = &bus };
     struct DeviceResources resources;
     struct DeviceResources unchanged;

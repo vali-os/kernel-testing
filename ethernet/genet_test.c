@@ -414,8 +414,8 @@ __Integration(void)
 {
     GenetWrapper_t integration = {0};
     DeviceIo_t registers = { .Type = DeviceIoMemoryBased };
-    struct DeviceEthernetConfiguration config = {
-        .Version = 1, .Mode = DeviceEthernetRgmiiRxId,
+    EthernetFirmware_t config = {
+        .Mode = EthernetPhyModeRgmiiRxId,
         .MdioOffset = 0xe14, .MdioLength = 8
     };
     const struct {
@@ -440,9 +440,9 @@ __Integration(void)
     assert(GenetWrapperRestorePhy(&integration) == OS_EOK);
     assert(g_registers[1] == 0x123 && g_registers[0x8c / 4] == 0x10030);
     assert(g_registers[0xe18 / 4] == 0x1000);
-    config.Mode = DeviceEthernetRgmiiId;
+    config.Mode = EthernetPhyModeRgmiiId;
     assert(GenetWrapperConfigurePhy(&integration, &registers, &config) == OS_ENOTSUPPORTED);
-    config.Mode = DeviceEthernetRgmiiRxId;
+    config.Mode = EthernetPhyModeRgmiiRxId;
     config.MdioOffset = 0;
     assert(GenetWrapperConfigurePhy(&integration, &registers, &config) == OS_ENOTSUPPORTED);
     config.MdioOffset = 0xe14;
@@ -1411,8 +1411,8 @@ __WrapperRejections(void)
 {
     GenetWrapper_t wrapper = {0};
     DeviceIo_t registers = { .Type = DeviceIoMemoryBased };
-    struct DeviceEthernetConfiguration config = {
-        .Version = 1, .Mode = DeviceEthernetRgmiiRxId,
+    EthernetFirmware_t config = {
+        .Mode = EthernetPhyModeRgmiiRxId,
         .MdioOffset = GENET_MDIO_COMMAND, .MdioLength = GENET_MDIO_WINDOW_SIZE
     };
     unsigned logs;
@@ -1429,13 +1429,6 @@ __WrapperRejections(void)
     assert(GenetWrapperConfigurePhy(&wrapper, &registers, &config) == OS_ENOTSUPPORTED);
     assert(g_diagnosticLogs == logs + 1 && !GenetWrapperIsVerified(&wrapper));
     registers.Access.Memory.Length = GENET_REGISTER_WINDOW_SIZE;
-
-    // A configuration version from a newer firmware interface.
-    config.Version = 2;
-    logs = g_diagnosticLogs;
-    assert(GenetWrapperConfigurePhy(&wrapper, &registers, &config) == OS_ENOTSUPPORTED);
-    assert(g_diagnosticLogs == logs + 1 && !GenetWrapperIsVerified(&wrapper));
-    config.Version = 1;
 
     // An MDIO block of the wrong length.
     config.MdioLength = GENET_MDIO_WINDOW_SIZE + 4;

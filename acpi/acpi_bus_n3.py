@@ -15,12 +15,13 @@ two GpioIo pins. Nothing comes from the laptop's tables.
                  GpioInt connection wait and are not marked for binding,
                  USB3 (GpioIo only) is. One line names every waiting device
                  and what it waits for, also a device whose controller path
-                 names no object. The _DSM (good, failing, too large,
-                 missing) and CLKD (rows of seven integers ended by a row
-                 of zeroes, as the Zenbook has it, one flat package and
-                 one of six-integer rows, which are refused, and a missing
-                 one), with one warning for all bad ones of each kind and the connections request before any controller
-                 is enabled.
+                 names no object. The devices keep their _DSM and CLKD
+                 (good and bad ones, as before 2026-12-21), but the walk
+                 evaluates neither: the drivers do (I7 and I11 as amended).
+                 A _DSM and a CLKD that would log an ACPICA error if they
+                 ran show it. The connections request before any
+                 controller is enabled, with version 2 of the answer, and
+                 requests of version 1 and 3 refused.
   input-route    GIO0's driver enables GPIO: the GpioInt pins are routed by
                  the TLMM rule (ECKB 751, TCPD 658, ECAP 4157, all edge
                  high, a plain pin refused), the devices with only a GpioInt
@@ -40,6 +41,10 @@ two GpioIo pins. Nothing comes from the laptop's tables.
   input-window-refused
                  a window the kernel refuses fails the resources request
                  with one error line.
+  shared-pins    RPT1 names one pin twice in its own _CRS: its first route
+                 is routed, the later one is refused (OS_EEXISTS) and no
+                 line is logged. SHB1 names a pin twice and SHB2 names it
+                 too: every route is refused, with one line naming both.
 
 Routed lines are edge lines (I10 as changed on 2026-12-14): a level-low pin
 is connected as a falling-edge pin.
@@ -168,12 +173,35 @@ def dsdt_input():
         # that is too long.
         aml.device('I2C8', _hid('QCOM0F10'), _clkd(*([(19200, 400, 2, 24, 5, 12)] * 8)),
                    _crs(aml.fixed_memory32(0xA90000, 0x4000))),
-        # A CLKD method that returns nothing.
-        aml.device('I2C9', _hid('QCOM0F10'), aml.method('CLKD', 0), _crs(aml.fixed_memory32(0xA80000, 0x4000))),
+        # A CLKD method that reads a name the DSDT never defines: ACPICA
+        # would log an error if the walk ran it.
+        aml.device('I2C9', _hid('QCOM0F10'), aml.method('CLKD', 0, aml.return_(aml.reference('\\NOCK'))),
+                   _crs(aml.fixed_memory32(0xA80000, 0x4000))),
+        # A _UID method that returns nothing, which the walk must not read as
+        # an object (it read I2C9's CLKD for that before 2026-12-21).
+        aml.device('NUID', _hid('VALI0C0A'), aml.method('_UID', 0)),
         # Two devices on one GpioInt pin: neither gets a line, and neither
         # waits for it.
         aml.device('SHA1', _hid('VALI0C05'), _crs(aml.gpio_int('\\_SB.GIO0', 0x100, active_high=False))),
         aml.device('SHA2', _hid('VALI0C06'), _crs(aml.gpio_int('\\_SB.GIO0', 0x100, active_high=False)))))
+
+
+def dsdt_shared_pins():
+    """GIO0 and devices that name one GpioInt pin more than once. RPT1 names
+    pin 0x2c0 twice in its own _CRS and no other device names it. SHB1 names
+    pin 0x380 twice and SHB2 names it once."""
+    gio0_lines = [aml.extended_interrupt(240, 240, 240, 240)]
+    gio0_lines += [aml.extended_interrupt(gsiv, level=level, active_high=high, shared=False)
+                   for gsiv, level, high in GIO0_DIRECT]
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('GIO0', _hid('QCOM0F0C'), _cid('QCOMFFEB'),
+                   _crs(aml.fixed_memory32(0xF100000, 0xF00000), *gio0_lines)),
+        aml.device('RPT1', _hid('VALI0C07'), _crs(aml.gpio_int('\\_SB.GIO0', 0x2C0, active_high=False),
+                                                  aml.gpio_int('\\_SB.GIO0', 0x2C0, active_high=False))),
+        aml.device('SHB1', _hid('VALI0C08'), _crs(aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False),
+                                                  aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False))),
+        aml.device('SHB2', _hid('VALI0C09'), _crs(aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False)))))
 
 
 def _lines(run, prefix):
@@ -215,45 +243,30 @@ def check_input_publish(run):
     # names no object is a trace line.
     assert run.log(r'^acpi: \\_SB_\.WAIT names the controller \\_SB\.I2CX, which is no object', level=0)
     assert not run.log(r'names the controller \^GIO0'), run.log(r'names the controller')
-    # One warning for all the _DSMs and one for all the CLKDs that can't be
-    # used, with the count and the first device. Each device gets its reason
-    # on the serial port.
-    warnings = run.log(r'^acpi: .*(_DSM|CLKD)', level=2)
-    assert warnings == [
-        'acpi: the HID _DSM of 3 devices can\'t be used, the first is \\_SB_.DSMF, see the serial port',
-        'acpi: CLKD of 4 devices can\'t be used, the first is \\_SB_.IC11, see the serial port'], warnings
-    assert run.log(r'^acpi: CLKD of \\_SB_\.I2C9 failed \(AE_NULL_OBJECT\)', level=0), run.log(r'I2C9')
+    # The walk runs no _DSM and no CLKD (the drivers evaluate them): no line
+    # names either, and the _DSM of DSMF and the CLKD of I2C9, which read
+    # names the DSDT never defines, never ran.
+    assert not run.log(r'_DSM|CLKD|MISS|NOCK'), run.log(r'_DSM|CLKD|MISS|NOCK')
     # The shared pin: one line, no route asked, both devices bound.
     assert run.log(r'^acpi: gpio-int', level=1) == [
         'acpi: gpio-int \\_SB_.GIO0 pin 0x100 is named 2 times, by \\_SB_.SHA1 and \\_SB_.SHA2, no device gets '
         'a line for it'], run.log(r'gpio-int')
-    assert sorted(run.log(r'^acpi: .*(_DSM|CLKD)', level=0)) == sorted([
-        'acpi: the HID _DSM of \\_SB_.DSMF failed (AE_NOT_FOUND), the register of its HID descriptor is not known',
-        'acpi: the HID _DSM of \\_SB_.DSMB answered no 16-bit register (type 1), the register of its HID '
-        'descriptor is not known',
-        'acpi: \\_SB_.NODS has no _DSM, the register of its HID descriptor is not known',
-        'acpi: CLKD of \\_SB_.IC11 is no table of rows of seven integers, its bus speed table is not known',
-        'acpi: \\_SB_.I2C6 has no CLKD, its bus speed table is not known',
-        'acpi: CLKD of \\_SB_.IC21 is no table of rows of seven integers, its bus speed table is not known',
-        'acpi: CLKD of \\_SB_.I2C9 failed (AE_NULL_OBJECT), its bus speed table is not known']), \
-        run.log(r'_DSM|CLKD')
 
     device, answers = _connections(run, SB + 'ECKB')
-    assert device == ['0', 'count=2', 'lines=0', 'flags=1', 'hid=0x1', 'clocks=0'], device
+    assert device == ['0', 'count=2', 'lines=0'], device
     assert answers[0] == ['0', 'kind=%d' % KIND_I2C, 'flags=0', 'pins=0+0', 'pull=0', 'address=0x15',
                           'speed=400000', 'irq=-', 'controller=\\_SB_.IC20', 'id=-', 'driver=-'], answers[0]
     assert answers[1] == ['0', 'kind=%d' % KIND_GPIO_INT, 'flags=%#x' % (GPIO_LEVEL | GPIO_LOW | GPIO_WAKE),
                           'pins=0x2c0+1', 'pull=1', 'address=0', 'speed=0', 'irq=-', 'controller=\\_SB_.GIO0',
                           'id=-', 'driver=-'], answers[1]
     assert answers[2] == [str(ENOENT)], answers
+    # Version 2 is the only one deviced answers.
     assert _lines(run, 'conn-bad-version') == ['conn-bad-version %d' % EINVALPARAMS] * 6, _lines(run, 'conn-bad')
+    assert _lines(run, 'conn-old-version') == ['conn-old-version %d' % EINVALPARAMS] * 6, _lines(run, 'conn-old')
     device, _ = _connections(run, SB + 'IC20')
-    assert device == ['0', 'count=0', 'lines=1', 'flags=2', 'hid=0', 'clocks=3', '19200/100/7/26/10/11,'
-                      '19200/400/2/24/5/12,19200/1000/1/18/3/9'], device
-    device, _ = _connections(run, SB + 'I2C1')
-    assert device == ['0', 'count=0', 'lines=1', 'flags=2', 'hid=0', 'clocks=1', '19200/400/2/22/3/10'], device
+    assert device == ['0', 'count=0', 'lines=1'], device
     device, _ = _connections(run, SB + 'DSMF')
-    assert device == ['0', 'count=0', 'lines=0', 'flags=0', 'hid=0', 'clocks=0'], device
+    assert device == ['0', 'count=0', 'lines=0'], device
     device, answers = _connections(run, SB + 'USB3')
     assert answers[0][1:4] == ['kind=%d' % KIND_GPIO_IO, 'flags=0', 'pins=0x8+1'], answers
     device, answers = _connections(run, SB + 'WAIT')
@@ -392,6 +405,41 @@ def check_input_reconnect(run):
     assert len(run.log(r'could not be disconnected', level=3)) == 1, run.log(r'disconnected')
 
 
+ROUTE_NOT_ASKED, ROUTE_ROUTED, ROUTE_REFUSED = 0, 1, 2
+
+
+def check_shared_pins(run):
+    """A device's own repeats of a pin are one pin: its first route is routed
+    and the later one is refused with OS_EEXISTS, without a log line. A pin
+    that two devices name is refused on every route, the repeats included,
+    with one line that names both devices."""
+    states = ['route-state %s%s %d state=%d status=%d' % (SB, name, index, state, status)
+              for name, index, state, status in (
+                  ('RPT1', 0, ROUTE_NOT_ASKED, OK), ('RPT1', 1, ROUTE_REFUSED, EEXISTS),
+                  ('SHB1', 0, ROUTE_REFUSED, EEXISTS), ('SHB1', 1, ROUTE_REFUSED, EEXISTS),
+                  ('SHB2', 0, ROUTE_REFUSED, EEXISTS),
+                  ('RPT1', 0, ROUTE_ROUTED, OK), ('RPT1', 1, ROUTE_REFUSED, EEXISTS))]
+    assert _lines(run, 'route-state ') == states, _lines(run, 'route-state ')
+    assert run.log(r'is named') == [
+        'acpi: gpio-int \\_SB_.GIO0 pin 0x380 is named 3 times, by \\_SB_.SHB1 and \\_SB_.SHB2, no device gets '
+        'a line for it'], run.log(r'is named')
+    assert run.log(r'is named', level=1) == run.log(r'is named'), run.log(r'is named')
+    # SHB1 and SHB2 wait for nothing. RPT1 waits for the route of its first
+    # pin, which is asked for once, and is bound with its line.
+    published = run.published()
+    allowed = [int(line.split('=')[1]) for line in _lines(run, 'allow id=')]
+    assert published[SB + 'SHB1']['id'] in allowed and published[SB + 'SHB2']['id'] in allowed, allowed
+    assert published[SB + 'RPT1']['id'] not in allowed, allowed
+    assert _lines(run, 'route ') == ['route \\_SB_.GIO0 pin=0x2c0 flags=0x2 0 resource=11'], _lines(run, 'route ')
+    assert run.log(r'^acpi: \\_SB_\.RPT1 ', level=0) == [
+        'acpi: \\_SB_.RPT1 gpio-int GIO0 pin 0x2c0 is GSIV 751 edge high, binding its driver'], run.log(r'RPT1')
+    binds = [int(line.split('=')[1]) for line in _lines(run, 'bind id=')]
+    assert binds == [published[SB + 'RPT1']['id']], binds
+    # The first connection is interrupt line 0, the repeat has none.
+    _, answers = _connections(run, SB + 'RPT1')
+    assert answers[0][7] == 'irq=0' and answers[1][7] == 'irq=-', answers
+
+
 WINDOW = 'windows=\\_SB_.GIO0:0xb220000:0x2000'
 
 SCENARIOS = [
@@ -407,9 +455,18 @@ SCENARIOS = [
      check_input_route_timeout),
     ('input-reconnect', dsdt_input, ROUTE_OPTIONS + ['disconnect-fails-once'], check_input_reconnect),
     ('input-route-twice', dsdt_input, ROUTE_OPTIONS + ['jobs-twice'], check_input_route),
+    ('shared-pins', dsdt_shared_pins, ['routes=' + SB + name for name in ('RPT1', 'SHB1', 'SHB2')] +
+     ['enable=\\_SB_.GIO0:1', 'routes=' + SB + 'RPT1', 'connections=' + SB + 'RPT1'], check_shared_pins),
 ]
 
 # (source, text, replacement, reason), as MUTATIONS of acpi_bus_test.py.
+# The end of the walk's visit of one device, and a read of one object of the
+# device put back in front of it.
+WALK_END = ('        node->Reason = "console";\n    }\n    return AE_OK;\n}')
+_READ_BACK = ('    {\n        ACPI_BUFFER        read;\n        enum __ObjectState state;\n\n'
+              '        if (ACPI_SUCCESS(__Evaluate(handle, "%s", &read, &state))) {\n'
+              '            ACPI_FREE(read.Pointer);\n        }\n    }\n    return AE_OK;')
+
 MUTATIONS = [
     (BUS_CONNECTIONS, '    return connection->Flags & ~DEVICE_CONNECTION_GPIO_LEVEL;',
      '    return connection->Flags;', 'a level-low pin is connected as a level pin'),
@@ -422,7 +479,15 @@ MUTATIONS = [
      'a pin whose disconnect failed is connected again without a disconnect'),
     (BUS_CONNECTIONS, '        route->Line = AcpiRouteLineUnknown;', '        route->Line = AcpiRouteLineIdle;',
      'a failed disconnect leaves the pin idle'),
-    (BUS_CONNECTIONS, '            if (names > 1) {', '            if (names > 100) {', 'a pin two devices name is not refused'),
+    (BUS_CONNECTIONS, '            if (__DevicesNamingPin(pin) > 1) {', '            if (__DevicesNamingPin(pin) > 100) {',
+     'a pin two devices name is not refused'),
+    (BUS_CONNECTIONS, '        count += __RoutesNamingPin(device, pin) != 0;',
+     '        count += __RoutesNamingPin(device, pin);', 'a device\'s own repeats of a pin count as sharing'),
+    (BUS_CONNECTIONS, '        count += __RoutesNamingPin(device, pin) != 0;',
+     '        count += __RoutesNamingPin(device, pin) == 1;',
+     'a pin two devices name is not refused when one of them repeats it'),
+    (BUS_CONNECTIONS, '            if (__NamedEarlier(device, j)) {', '            if (0) {',
+     'the later repeat of a pin by one device is not refused'),
     (BUS_CONNECTIONS, '            if (device != owner && other == NULL) {', '            if (other == NULL) {',
      'the shared pin line names one device twice'),
     (BUS_DEVICE, '            if (device->WindowLog == AcpiBusWindowLogQuiet) {', '            if (1) {',
@@ -430,12 +495,6 @@ MUTATIONS = [
     (DEVICES, '    if (ACPI_SUCCESS(status) && buffer->Pointer == NULL) {', '    if (0) {',
      'a method that returns nothing is read as an object'),
     (BUS, '    AcpiConnectionsRefuseSharedPins();', '', 'shared pins are not looked for'),
-    (DEVICES, '        if (clock.SourceKhz == 0 && clock.BusKhz == 0) {\n            break;\n        }\n'
-              '        if (kept == DEVICE_CONNECTIONS_MAX_I2C_CLOCKS) {',
-     '        if (kept == DEVICE_CONNECTIONS_MAX_I2C_CLOCKS) {\n            NOTICE("acpi: CLKD of %s has more than", '
-     'node->Description.Path);\n            break;\n        }\n'
-     '        if (clock.SourceKhz == 0 && clock.BusKhz == 0) {',
-     'the row of zeroes of a full table is counted as a ninth row'),
     (BUS_CONNECTIONS, '    if (device->WaitLog == AcpiBusWaitLogScreen) {', '    if (0) {',
      'the release of a device whose wait was on the screen is not'),
     (BUS, '        NOTICE("acpi: wait %s for %s", path, controllers);', '',
@@ -465,26 +524,14 @@ MUTATIONS = [
      'a routed line is attached without connecting its pin'),
     (BUS_INTERRUPTS, '        (void)AcpiConnectionsDisconnectLine(device, route);', '',
      'a released line stays connected'),
-    (DEVICES, '    if (object == NULL || object->Type != ACPI_TYPE_INTEGER || object->Integer.Value > __HID_REGISTER_LIMIT) {',
-     '    if (object == NULL || object->Type != ACPI_TYPE_INTEGER) {', 'a _DSM answer above 16 bits is kept'),
-    (DEVICES, '    values[2].Integer.Value = __HID_DSM_FUNCTION;', '    values[2].Integer.Value = 0;',
-     'the _DSM asks for function 0'),
-    (DEVICES, '        if (clock.SourceKhz == 0 && clock.BusKhz == 0) {\n            break;',
-     '        if (0) {\n            break;', 'the row of zeroes is kept as a bus speed'),
-    (DEVICES, '    clock->SourceKhz = fields[1];', '    clock->SourceKhz = fields[0];',
-     'the first integer of a row is taken as the source clock'),
-    (DEVICES, '        if (row->Type != ACPI_TYPE_PACKAGE || row->Package.Count != __I2C_CLOCK_FIELDS) {',
-     '        if (row->Type != ACPI_TYPE_PACKAGE || row->Package.Count < 6) {', 'a row of six integers is read'),
-    (DEVICES, '        NOTICE("acpi: CLKD of %s is no table of rows of seven integers, its bus speed table is not known",',
-     '        WARNING("acpi: CLKD of %s is no table of rows of seven integers, its bus speed table is not known",',
-     'each bad CLKD takes a screen line'),
-    (BUS, '            firstClock = clock == 0 ? node->Description.Path : firstClock;',
-     '            firstClock = node->Description.Path;', 'the summary names the last bad CLKD'),
-    (DEVICES, '    if (AcpiDeviceHasId(&node->Description, "QCOM0F10")) {',
-     '    if (AcpiDeviceHasId(&node->Description, "QCOM0F11")) {',
-     'CLKD is not read for QCOM0F10'),
     (RESOURCES, '        connection->Flags |= DEVICE_CONNECTION_GPIO_LEVEL;\n', '',
      'the trigger of a GpioInt pin is lost'),
+    # The walk reads neither _DSM nor CLKD since 2026-12-21: putting a read
+    # back is seen.
+    (DEVICES, WALK_END, WALK_END.replace('    return AE_OK;', _READ_BACK % 'CLKD'),
+     'the walk runs CLKD again'),
+    (DEVICES, WALK_END, WALK_END.replace('    return AE_OK;', _READ_BACK % '_DSM'),
+     'the walk runs _DSM again'),
     (RESOURCES, '    status = AcpiGetHandle(decode->Handle, connection->Controller, &controller);',
      '    status = AcpiGetHandle(NULL, connection->Controller, &controller);',
      'a relative controller path is not resolved'),

@@ -3,8 +3,10 @@
 #include <internal/_tls.h>
 #include <os/futex.h>
 #include <assert.h>
+#include "sync_host.h"
 
 static _Thread_local struct thread_storage g_tls;
+static GraphicsHostFutexFn                 g_futex;
 
 struct thread_storage*
 __tls_current(void)
@@ -21,15 +23,32 @@ usched_notification_handle(void)
     return UUID_INVALID;
 }
 
+void
+GraphicsHostSetFutex(
+    _In_ GraphicsHostFutexFn futex)
+{
+    g_futex = futex;
+}
+
 oserr_t
 OSFutex(
     _In_    OSFutexParameters_t* parameters,
     _In_    OSAsyncContext_t*    async)
 {
-    (void)parameters;
-    (void)async;
+    if (g_futex != NULL) {
+        return g_futex(parameters, async);
+    }
+
+    // The progress records wake their readers after each change that ends a
+    // job. No reader waits in these tests, and the kernel answers a wake
+    // without a queued waiter with OS_ENOENT.
+    if (FUTEX_FLAG_ACTION(parameters->Flags) == FUTEX_FLAG_WAKE) {
+        return OS_ENOENT;
+    }
+
     // No client can bind this private pool or add a waiter. Keep unexpected OS
     // calls observable instead of replacing fence behavior with a fake success.
+    (void)async;
     assert(0 && "graphics acceptance must not wait on the service executor");
     return OS_ENOTSUPPORTED;
 }

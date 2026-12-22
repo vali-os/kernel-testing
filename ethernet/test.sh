@@ -47,7 +47,8 @@ clang "${flags[@]}" "$root/testing/ethernet/session_test.c" "$root/testing/ether
     -Wl,--gc-sections -Wl,--wrap=calloc -Wl,--wrap=free -o "$temporary/session"
 "$temporary/session"
 clang "${flags[@]}" "$root/testing/ethernet/lifecycle_test.c" \
-    "$root/modules/eth/genet/controller.c" \
+    "$root/modules/eth/genet/controller.c" "$root/modules/eth/common/firmware-reset.c" \
+    "$root/testing/ethernet/reset_fake.c" \
     -Wl,--gc-sections -o "$temporary/lifecycle"
 "$temporary/lifecycle"
 # main.c and service.c run against stubs for the controller, the adapter, the

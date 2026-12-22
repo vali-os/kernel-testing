@@ -22,6 +22,12 @@
  *   behind, and the next creation works.
  * - The storage is released only after the device mapping is gone: a buffer
  *   released while mapped keeps its storage until the mapping is released.
+ * - Storage of another process imported from a grant token (import_buffer),
+ *   as a display image is, with a token that starts one page into the
+ *   exporter's storage: create_mapping binds it, the GPU page table reaches
+ *   the token's pages from its first byte on, a job that names the mapping begins a
+ *   device use of it, and the release unmaps it and lets go of the
+ *   attachment while the exporter keeps its storage.
  * - The plain SHM table of graphics-shm still creates storage with SHMCreate
  *   and never calls the DMA layer. GraphicsShmDeviceStorageCreate refuses a
  *   size of zero before it calls DMACreateStorage, and passes on the error
@@ -32,6 +38,7 @@
 #include "view_client.h"
 #include <graphics/client_view.h>
 #include <graphics/shm_storage.h>
+#include <os/grants.h>
 #include <os/memory.h>
 #include <assert.h>
 #include <stdio.h>
@@ -284,6 +291,112 @@ __DestroyAfterUnmap(void)
     V3dHwStop(&fixture);
 }
 
+// Security group of the exporter of the import case, as the display module
+// runs as its own process.
+#define TEST_EXPORTER_GROUP 0x4400U
+
+/**
+ * Imported storage reaches the GPU like the backend's own: the V3D renders
+ * into a display image through the same Bind and the same device uses.
+ */
+static void
+__ImportedStorage(void)
+{
+    struct V3dHwFixture              fixture;
+    struct GraphicsV3dScene          scene;
+    struct GraphicsV3dTestJob        job;
+    struct GraphicsObjectRef         buffer;
+    struct GraphicsObjectRef         mapping;
+    struct GraphicsObjectRef         completion;
+    const struct GraphicsTestClient* client;
+    GrantTokenOptions_t              options = { 0 };
+    GrantToken_t                     token;
+    OSHandle_t                       exported;
+    SHM_t                            parameters = {
+        .Key = NULL,
+        .Flags = SHM_COMMIT | SHM_CLEAN,
+        .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE,
+        .Size = TEST_BUFFER_BYTES + 4096U
+    };
+    uint8_t*                         storage;
+    uint8_t*                         bytes;
+    uint8_t*                         gpuByte;
+    uint64_t                         size;
+    uint32_t                         address;
+    uint32_t                         mappings;
+    uint32_t                         creates;
+    uint32_t                         begins;
+    uuid_t                           previous;
+
+    V3dHwStart(&fixture, V3dModelV42);
+    client = &fixture.Clients[0];
+    assert((GraphicsServiceFeatures(fixture.Service) & GRAPHICS_FEATURE_IMPORT) != 0);
+
+    previous = GraphicsShmHostSwitchGroup(TEST_EXPORTER_GROUP);
+    assert(SHMCreate(&parameters, &exported) == OS_EOK);
+
+    // The token starts one page into the storage, so the buffer's byte 0 is
+    // the exporter's byte 4096. The page before it holds another value.
+    storage = SHMBuffer(&exported);
+    memset(storage, 0x7A, 4096U);
+    bytes = storage + 4096U;
+    memset(bytes, 0x7B, TEST_BUFFER_BYTES);
+    options.ResourceType = GrantTokenResourceTypeSHM;
+    options.TargetType = GrantTokenTargetTypeAny;
+    options.Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
+    options.Data.SHM.Offset = 4096U;
+    options.Data.SHM.Length = TEST_BUFFER_BYTES;
+    assert(OSGrantTokenCreate(exported.ID, &options, &token) == OS_EOK);
+    GraphicsShmHostSwitchGroup(previous);
+
+    // The import makes no storage for the buffer through the DMA layer. The
+    // only storage it makes is the session's progress record, one page made
+    // before the first import, and no mapping for the device.
+    mappings = g_graphicsDmaHost.LiveMappings;
+    creates = g_graphicsDmaHost.CreateStorageCalls;
+    assert(GraphicsBufferImport(fixture.Service, &client->Caller, &client->Session, 1, &token, &buffer,
+        &size) == OS_EOK);
+    assert(size == TEST_BUFFER_BYTES && g_graphicsDmaHost.CreateStorageCalls == creates + 1U);
+    assert(g_graphicsDmaHost.LiveMappings == mappings);
+    mapping = GraphicsTestMapBuffer(fixture.Service, client, 1, &buffer);
+    assert(g_graphicsDmaHost.LiveMappings == mappings + 1);
+
+    // The page table reaches the exporter's pages: a byte the GPU writes
+    // through it is a byte of the exporter's storage.
+    address = V3dHwAddress(&fixture, 0, &mapping);
+    gpuByte = V3dModelTranslate(&fixture.Model, address);
+    assert(gpuByte != NULL && *gpuByte == 0x7B);
+    gpuByte = V3dModelTranslate(&fixture.Model, address + 4096U + 5U);
+    assert(gpuByte != NULL && *gpuByte == 0x7B);
+    *gpuByte = 0x3D;
+    assert(bytes[4096U + 5U] == 0x3D);
+
+    // A job with the imported mapping as its target begins and ends a device
+    // use of it, as of the scene's own mappings.
+    GraphicsV3dTestCreateScene(fixture.Service, client, 2, &scene);
+    scene.Target = mapping;
+    GraphicsV3dTestSceneJob(&scene, 1, &client->Contexts[0], &job);
+    begins = g_graphicsDmaHost.BeginCalls;
+    assert(V3dHwSubmit(&fixture, 0, &job, &completion) == OS_EOK);
+    assert(V3dHwWait(&fixture, 0, &completion, 32) == OS_EOK);
+    assert(g_graphicsDmaHost.BeginCalls == begins + 4);
+
+    // The release unmaps the storage and lets go of the attachment. The
+    // exporter keeps its storage and its bytes.
+    assert(GraphicsCompletionRelease(fixture.Service, &client->Caller, &client->Session, &completion) == OS_EOK);
+    assert(GraphicsMappingRelease(fixture.Service, &client->Caller, &client->Session, &mapping) == OS_EOK);
+    assert(GraphicsBufferRelease(fixture.Service, &client->Caller, &client->Session, &buffer) == OS_EOK);
+    V3dHwSteps(&fixture, 2);
+    assert(g_graphicsShmHost.LiveTokenAttachments == 0);
+    assert(bytes[4096U + 5U] == 0x3D && bytes[0] == 0x7B && storage[0] == 0x7A);
+
+    previous = GraphicsShmHostSwitchGroup(TEST_EXPORTER_GROUP);
+    assert(OSGrantTokenRevoke(token.ControlHandleID) == OS_EOK);
+    assert(SHMRelease(&exported) == OS_EOK);
+    GraphicsShmHostSwitchGroup(previous);
+    V3dHwStop(&fixture);
+}
+
 /**
  * The plain table never reaches the DMA layer, and the device creation
  * checks its arguments.
@@ -328,6 +441,7 @@ main(void)
 {
     __StorageFromOwnContext();
     __SameBehaviourForBothPolicies();
+    __ImportedStorage();
     __ClientViewOfDeviceStorage();
     __CreateFails();
     __DestroyAfterUnmap();

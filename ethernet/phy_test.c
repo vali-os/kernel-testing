@@ -124,7 +124,7 @@ __Initialize(
 static void
 __Modes(void)
 {
-    struct DeviceEthernetConfiguration config = { .Version = 1, .PhyAddress = 1 };
+    EthernetFirmware_t config = { .PhyAddress = 1 };
     struct __PhyModel model;
     MdioBus_t bus;
     PhyDevice_t phy;
@@ -134,15 +134,15 @@ __Modes(void)
     unsigned failure;
     uint16_t value;
 
-    for (mode = DeviceEthernetRgmii; mode <= DeviceEthernetRgmiiTxId; mode++) {
+    for (mode = EthernetPhyModeRgmii; mode <= EthernetPhyModeRgmiiTxId; mode++) {
         __Initialize(&model, &bus);
         config.Mode = mode;
         assert(PhyInitialize(&phy, &bus, &config) == OS_EOK);
         assert(phy.Id == 0x600d84a2 && phy.Ready);
         assert(!!(model.Aux[7] & 0x100) ==
-            (mode == DeviceEthernetRgmiiId || mode == DeviceEthernetRgmiiRxId));
+            (mode == EthernetPhyModeRgmiiId || mode == EthernetPhyModeRgmiiRxId));
         assert(!!(model.Shadows[3] & 0x200) ==
-            (mode == DeviceEthernetRgmiiId || mode == DeviceEthernetRgmiiTxId));
+            (mode == EthernetPhyModeRgmiiId || mode == EthernetPhyModeRgmiiTxId));
         assert((model.Shadows[3] & ~0x200) == 0xa5);
         assert(model.Registers[4] == 0x1e1 && model.Registers[9] == 0x200);
         assert(model.Registers[0] == 0x1200 && model.Registers[14] == 0);
@@ -154,7 +154,7 @@ __Modes(void)
         assert(model.ResetReads == 2 && model.Delay == 20000);
     }
     transactions = model.Transactions;
-    config.Mode = DeviceEthernetRgmiiRxId;
+    config.Mode = EthernetPhyModeRgmiiRxId;
     for (failure = 1; failure <= transactions; failure++) {
         __Initialize(&model, &bus);
         model.FailAt = failure;
@@ -187,8 +187,8 @@ __Modes(void)
 static void
 __Negotiation(void)
 {
-    struct DeviceEthernetConfiguration config = {
-        .Version = 1, .PhyAddress = 1, .Mode = DeviceEthernetRgmiiRxId
+    EthernetFirmware_t config = {
+        .PhyAddress = 1, .Mode = EthernetPhyModeRgmiiRxId
     };
     struct __PhyModel model;
     MdioBus_t bus;
@@ -231,7 +231,7 @@ __Negotiation(void)
     assert(PhyInitialize(&phy, &bus, &config) == OS_EOK && model.Registers[4] == 0x61);
     __Initialize(&model, &bus);
     config.MaxSpeed = 0;
-    config.Mode = DeviceEthernetMii;
+    config.Mode = EthernetPhyModeMii;
     model.Registers[2] = 0x1234;
     model.Registers[3] = 0x5678;
     assert(PhyInitialize(&phy, &bus, &config) == OS_EOK && model.Registers[9] == 0);

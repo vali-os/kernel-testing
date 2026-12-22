@@ -390,6 +390,25 @@ V3dTestCreateBuffer(
     _Out_   struct ctt_graphicsobjectref* bufferOut);
 
 /**
+ * @brief Imports the storage of another process, shared through a grant
+ * token, as a buffer and holds it. The release lets go of it like a created
+ * buffer. A failure is recorded at the create-buffers step.
+ * @param run The run.
+ * @param token The token, in its wire form.
+ * @param name How the output names the buffer, for example "image".
+ * @param bufferOut Receives the buffer's reference.
+ * @param sizeOut Receives the size of the buffer, the token length.
+ * @return OS_EOK, or the error.
+ */
+__EXTERN oserr_t
+V3dTestImportBuffer(
+    _InOut_ struct V3dTestRun*            run,
+    _In_    const struct sys_grant_token* token,
+    _In_    const char*                   name,
+    _Out_   struct ctt_graphicsobjectref* bufferOut,
+    _Out_   uint64_t*                     sizeOut);
+
+/**
  * @brief Maps a buffer for the GPU and holds the mapping. The lists and the
  * job take 32 bit GPU addresses, so the whole buffer must lie below 4 GiB.
  * A failure is recorded at the map-buffers step.
@@ -465,6 +484,17 @@ V3dTestWaitJob(
  */
 __EXTERN oserr_t
 V3dTestWait(
+    _InOut_ struct V3dTestRun* run);
+
+/**
+ * @brief The wait step for every job the run sent: waits with wait_jobs for
+ * the newest request ID, with run->WaitNs as the deadline. wait_jobs reports
+ * no job results, so a failed job shows only in what it did not write.
+ * Logs the step. Every held completion stays held for the release.
+ * @return OS_EOK when every job ended, or the error, which the result names.
+ */
+__EXTERN oserr_t
+V3dTestWaitJobs(
     _InOut_ struct V3dTestRun* run);
 
 /**

@@ -1,7 +1,9 @@
 """Build the interrupt registration test on the sparse interrupt table and reject mutations of the
 table, the groups, the bus callbacks, the cleanup after a process ended, the message controllers
 (their identities and their LateWrites value), the cascade controllers and their lines, the reclaim
-of retired entries and the capability checks of the interrupt system calls."""
+of retired entries, the capability checks of the interrupt system calls and the one-shot line
+(docs/interrupt-oneshot-design.md): its dispatch, the acknowledge, the end of a hold and the
+kernel's default handler."""
 import argparse
 import os
 from pathlib import Path
@@ -14,6 +16,106 @@ GROUP_SOURCE = ROOT / "kernel/interrupts/group.c"
 # 1280 is the Raspberry Pi table: GIC IDs, the Pi 4 messages and the cascade lines.
 SIZES = (256, 1280, 2048, 10240)
 MUTATION_SIZE = 10240
+
+# Mutations of the one-shot line in interrupts.c (docs/interrupt-oneshot-design.md,
+# K2 to K5 and K14). Each breaks one rule that interrupt_oneshot_test.inc checks.
+ONESHOT_MUTATIONS = (
+    ("one-shot: unmask before the slot is idle",
+     "    atomic_store(&slot->HoldState, __HOLD_IDLE);\n    InterruptLineUnmask(&entry->Routing);\n"
+     "    SpinlockReleaseIrq(&g_interruptTableLock);",
+     "    InterruptLineUnmask(&entry->Routing);\n    atomic_store(&slot->HoldState, __HOLD_IDLE);\n"
+     "    SpinlockReleaseIrq(&g_interruptTableLock);"),
+    ("one-shot: acknowledge does not wait for a running dispatch",
+     "    state = __WaitForDispatch(slot);\n    if (LOWORD(state) != __HoldHeld",
+     "    state = atomic_load(&slot->HoldState);\n    if (LOWORD(state) != __HoldHeld"),
+    ("one-shot: enable and disable do not wait for a running dispatch",
+     "        state = __WaitForDispatch(slot);\n    } while",
+     "        state = atomic_load(&slot->HoldState);\n    } while"),
+    ("one-shot: enable and disable run beside the dispatch",
+     "    holdState = __BeginHoldChange(slot);\n",
+     "    holdState = atomic_load(&slot->HoldState);\n"),
+    ("one-shot: no end of hold on disable", "    if (status != OS_EOK || !heldByEntry) {", "    if (1) {"),
+    ("one-shot: a failed disable ends the hold", "    if (status != OS_EOK || !heldByEntry) {",
+     "    if (!heldByEntry) {"),
+    ("one-shot: unmask after the last disable",
+     "    if (slot->EnabledCount != 0) {\n        InterruptLineUnmask(&entry->Routing);\n    }\n}",
+     "    InterruptLineUnmask(&entry->Routing);\n}"),
+    ("one-shot: mask after the handlers",
+     "    InterruptLineMask(&first->Routing);\n    interruptSource = __RunHandlers(first, &holder);",
+     "    interruptSource = __RunHandlers(first, &holder);\n    InterruptLineMask(&first->Routing);"),
+    ("one-shot: a held slot runs handlers",
+     "    if (!atomic_compare_exchange_strong(&slot->HoldState, &idle, __HOLD_RUNNING)) {\n"
+     "        return first->Routing.Source;\n    }",
+     "    atomic_store(&slot->HoldState, __HOLD_RUNNING);"),
+    ("one-shot: a delivery nobody handled leaves the line masked",
+     "    if (slot->EnabledCount != 0) {\n        InterruptLineUnmask(&first->Routing);\n    }\n", ""),
+    ("one-shot: a delivery on a switched off line unmasks it",
+     "    if (slot->EnabledCount != 0) {\n        InterruptLineUnmask(&first->Routing);",
+     "    if (1) {\n        InterruptLineUnmask(&first->Routing);"),
+    ("one-shot: the hold records no holder",
+     "        atomic_store(&slot->HoldState, __HOLD_STATE(__HoldHeld, holder->Id));",
+     "        atomic_store(&slot->HoldState, __HOLD_STATE(__HoldHeld, 0));"),
+    ("one-shot: dispatch never takes the one-shot path",
+     "    if (entry != NULL && atomic_load(&slot->OneShot)) {", "    if (0) {"),
+    ("one-shot: a mismatch of the users is accepted",
+     "    if (slot->Penalty > 0 && atomic_load(&slot->OneShot) != !!(flags & INTERRUPT_ONESHOT)) {",
+     "    if (0) {"),
+    ("one-shot: the first reservation does not decide",
+     "        atomic_store(&slot->OneShot, !!(flags & INTERRUPT_ONESHOT));\n", ""),
+    ("one-shot: the choice outlives the last reservation",
+     "        atomic_store(&tableEntry->OneShot, 0);\n", ""),
+    ("one-shot: the arch check is skipped",
+     "    if (flags & INTERRUPT_ONESHOT) {\n        status = __CheckOneShotLine(&entry->Routing, flags);",
+     "    if (0) {\n        status = __CheckOneShotLine(&entry->Routing, flags);"),
+    ("one-shot: kernel reservations accepted",
+     "    if (flags & INTERRUPT_KERNEL) {\n        WARNING(\"__CheckOneShotLine", "    if (0) {\n        WARNING(\"__CheckOneShotLine"),
+    # Software interrupts, messages and cascade lines are refused by the
+    # controller of their routing, which is no native line controller.
+    ("one-shot: cascade, software and message lines accepted",
+     "routing->Controller == NULL || routing->Controller->Type != SystemInterruptControllerLine) {",
+     "routing->Controller == NULL) {"),
+    ("one-shot: acknowledge skips the owner check",
+     "    if ((entry->Flags & INTERRUPT_KERNEL) || entry->Owner != InterruptCurrentOwner()) {", "    if (0) {"),
+    ("one-shot: acknowledge of a released reservation fails",
+     "        TRACE(\"InterruptEndHold: id %u is gone, nothing is held\", id);\n        return OS_EOK;",
+     "        TRACE(\"InterruptEndHold: id %u is gone, nothing is held\", id);\n        return OS_ENOENT;"),
+    ("one-shot: acknowledge with nothing held fails",
+     "        TRACE(\"InterruptEndHold: id %u holds nothing\", id);\n        return OS_EOK;",
+     "        TRACE(\"InterruptEndHold: id %u holds nothing\", id);\n        return OS_ENOENT;"),
+    ("one-shot: acknowledge ends the hold of another reservation",
+     "    if (LOWORD(state) != __HoldHeld || HIWORD(state) != HIWORD(entry->Id)) {",
+     "    if (LOWORD(state) != __HoldHeld) {"),
+    ("default handler accepted without the one-shot flag",
+     "    if ((entry->Flags & INTERRUPT_KERNEL) || !(entry->Flags & INTERRUPT_ONESHOT)) {",
+     "    if (entry->Flags & INTERRUPT_KERNEL) {"),
+    ("default handler accepted without the exclusive flag",
+     "    if (!(entry->Flags & INTERRUPT_EXCLUSIVE)) {\n        WARNING(\"InterruptBind: id %u has no handler",
+     "    if (0) {\n        WARNING(\"InterruptBind: id %u has no handler"),
+    ("default handler accepted without an event",
+     "    if (resources->HandleResource == UUID_INVALID) {\n        WARNING(\"InterruptBind: id %u has no handler",
+     "    if (0) {\n        WARNING(\"InterruptBind: id %u has no handler"),
+    ("default handler accepted with an I/O resource",
+     "        if (resources->IoResources[i] != NULL) {\n            WARNING(\"InterruptBind: id %u has no handler",
+     "        if (0) {\n            WARNING(\"InterruptBind: id %u has no handler"),
+    ("default handler accepted with a memory resource",
+     "resources->MemoryResources[i].Length != 0 ||", "0 ||"),
+    ("default handler takes no event reference",
+     "    status = AcquireHandleReference(resources->HandleResource, HandleTypeUserEvent, NULL);\n"
+     "    if (status != OS_EOK) {\n        WARNING(\"InterruptBind: id %u can't use event",
+     "    status = OS_EOK;\n    if (status != OS_EOK) {\n        WARNING(\"InterruptBind: id %u can't use event"),
+    ("default handler signals nothing",
+     "    status = table->EventSignal(resources->HandleResource);\n", "    status = OS_EOK;\n"),
+    ("default handler answers not handled",
+     "    TRACE(\"__InterruptDefaultHandler: event %u signalled\", resources->HandleResource);\n"
+     "    return IRQSTATUS_HANDLED;",
+     "    TRACE(\"__InterruptDefaultHandler: event %u signalled\", resources->HandleResource);\n"
+     "    return IRQSTATUS_NOT_HANDLED;"),
+    ("default handler's code window unmapped", "    if (entry->HandlerKind == InterruptHandlerDefault) {",
+     "    if (0) {"),
+    ("handler kind not recorded", "    entry->HandlerKind = handlerKind;\n", ""),
+    ("handler kind kept after the unbind",
+     "    entry->Handler = NULL;\n    entry->HandlerKind = InterruptHandlerDriver;\n", "    entry->Handler = NULL;\n"),
+)
 
 # Each mutation breaks one rule of the interrupt table. The test is built
 # with the generic AArch64 table size (10240), where leaves past the first
@@ -87,7 +189,7 @@ MUTATIONS = (
      "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"InterruptPut:",
      "    while (atomic_load(&g_interruptReaders) != 0) {\n        ArchThreadYield();\n    }\n"
      "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"InterruptPut:"),
-)
+) + ONESHOT_MUTATIONS
 
 # Mutations of group.c: how a group handle is told apart from an interrupt ID,
 # and whether a released message keeps its table slot (the LateWrites value
@@ -146,6 +248,25 @@ GROUP_MUTATIONS = (
      "    }\n\n    // Close the attachment", "    }\n\n    // Close the attachment"),
     ("bus detach leaves the attachment open", "    group->Bus.Closed = 1;\n    return status;", "    return status;"),
     ("closed attachment can be enabled", "    if (group->Bus.Closed) {\n        return OS_EPERMISSIONS;\n    }\n", ""),
+    # The one-shot group (docs/interrupt-oneshot-design.md, K1 and K5).
+    ("one-shot flag refused for a line group",
+     "    if ((request->Flags & ~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)) != 0) {",
+     "    if ((request->Flags & ~INTERRUPT_EXCLUSIVE) != 0) {"),
+    ("one-shot flag accepted for a message group",
+     "    if (request->Kind == InterruptSourceMessage && (request->Flags & INTERRUPT_ONESHOT)) {", "    if (0) {"),
+    ("one-shot not recorded in the group", "    group->OneShot = (request->Flags & INTERRUPT_ONESHOT) != 0;\n", ""),
+    ("acknowledge takes the Updating mark",
+     "    if (enable && __FindHeldVector(handle, &heldVector)) {\n        return InterruptEndHold(heldVector);\n    }",
+     "    if (enable && __FindHeldVector(handle, &heldVector)) {\n        status = __BeginGroup(handle, &group);\n"
+     "        if (status != OS_EOK) {\n            return status;\n        }\n        __EndGroup(group);\n"
+     "        return InterruptEndHold(heldVector);\n    }"),
+    ("acknowledge path for a disabled one-shot group",
+     "group->OneShot && atomic_load(&group->Enabled)) {", "group->OneShot) {"),
+    ("acknowledge path for a group that is not one-shot",
+     "!group->KernelHandlers && group->OneShot && atomic_load(&group->Enabled)) {",
+     "!group->KernelHandlers && atomic_load(&group->Enabled)) {"),
+    ("acknowledge path for a disable", "    if (enable && __FindHeldVector(handle, &heldVector)) {",
+     "    if (__FindHeldVector(handle, &heldVector)) {"),
     ("summary for a process that held nothing",
      "    if (groupsReleased == 0 && groupsDetached == 0 && callbacksReleased == 0 && failures == 0) {\n"
      "        return;\n    }\n", ""),
@@ -324,6 +445,31 @@ PRIV_MUTATIONS = tuple(
         "    oserr = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);\n")
        for function in GROUP_CALLS]
     + [(function + " checks no capability", function, CONTROL_REMOVED, "") for function in GROUP_CALLS]
+    # The acknowledge of a one-shot line goes through the owner check of row
+    # 19, and the system call accepts the flag (docs/interrupt-oneshot-design.md).
+    + [("ScInterruptEnable skips the owner check", "ScInterruptEnable",
+        "    oserr = __CheckInterruptOwner(handle);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n", ""),
+       ("allocation refuses the one-shot flag", "__CopyAndVerifyGroupRequest",
+        "~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)", "~INTERRUPT_EXCLUSIVE")]
+)
+
+# Mutations of libddk's interrupt.c: the flag and DeviceInterruptAcknowledge.
+DDK_SOURCE = ROOT / "librt/libddk/interrupts/interrupt.c"
+DDK_MUTATIONS = (
+    ("libddk refuses the one-shot flag", "    if (interrupt->Flags & ~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)) {",
+     "    if (interrupt->Flags & ~INTERRUPT_EXCLUSIVE) {"),
+    ("acknowledge of an object that is not enabled",
+     "        interrupt->State->Delivery != InterruptDeliveryEnabled) {", "        0) {"),
+    ("acknowledge makes no system call", "    status = Syscall_InterruptEnable(interrupt->State->Handle);\n"
+     "    if (status != OS_EOK) {\n        ERROR(\"DeviceInterruptAcknowledge",
+     "    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR(\"DeviceInterruptAcknowledge"),
+    ("missing handler accepted on a shared one-shot object",
+     "            (interrupt->Flags & (INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE)) !=\n"
+     "                (INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE)) {",
+     "            !(interrupt->Flags & INTERRUPT_ONESHOT)) {"),
+    ("missing handler refused on a one-shot exclusive object",
+     "(INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE)) !=\n                (INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE)) {",
+     "0) != 1) {"),
 )
 
 
@@ -357,9 +503,12 @@ def flags(size):
 
 
 def build_and_run(output, name, size, source=None, capture=False, group_source=None, ic_source=None,
-                  chain_source=None, priv_source=None):
+                  chain_source=None, priv_source=None, ddk_source=None):
     binary = output / name
     command = flags(size)
+    if ddk_source is not None:
+        # The copy includes "private.h" from the folder of the original.
+        command += ["-I", str(DDK_SOURCE.parent), '-DDDK_INTERRUPT_SOURCE="' + ddk_source.as_posix() + '"']
     if source is not None:
         command.append('-DINTERRUPTS_SOURCE="' + source.as_posix() + '"')
     if group_source is not None:
@@ -442,6 +591,16 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Capabilities: " + name + " mutation rejected")
+        original = DDK_SOURCE.read_text()
+        for name, before, after in DDK_MUTATIONS:
+            assert original.count(before) == 1, name
+            path = output / "ddk_interrupt_mutant.c"
+            path.write_text(original.replace(before, after, 1))
+            result = build_and_run(output, "interrupt-ddk-mutant", MUTATION_SIZE, capture=True,
+                                   ddk_source=path)
+            if result.returncode == 0:
+                raise RuntimeError("Mutation was not detected: " + name)
+            print("libddk interrupts: " + name + " mutation rejected")
 
 
 if __name__ == "__main__":

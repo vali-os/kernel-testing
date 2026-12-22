@@ -36,6 +36,8 @@
 //                           the queued jobs run (stage N3, see __Enable)
 //   connections=<path>      the driver of this device asks for its
 //                           connections (see __Connections)
+//   routes=<path>           print the state and status of each GpioInt route
+//                           of this device (see __Routes)
 //   route-past-end          the GPIO controller's driver answers a resource
 //                           one past the last one (acpi_bus_connections_fake.c)
 //   windows=<path>:<a>:<l>  the driver of this device declares one register
@@ -46,8 +48,18 @@
 //   io-refuse=<a>:<status>  the kernel refuses the range at address a
 //   stop=<path>             the driver of this device stops it (prints
 //                           "stop <status>")
-// The request, enable and connections options run in the order they are
-// given, after the bus started.
+//   driver=<path>           the driver of this device prepares it, asks for
+//                           its resources and reserves every interrupt line
+//                           (see __Driver)
+//   release=<path>          that driver releases every line it reserved
+//   close=<status>          the kernel answers every later close with status
+//   lost=<path>             the process of the device's driver ended: the
+//                           bus cleans up after it (see __Lost)
+//   evaluate=<case>         the driver of \_SB_.PRNT.EVL0 evaluates objects
+//                           of its device (acpi_bus_evaluate_test.c)
+// The request, enable, connections, routes, stop, driver, release, close,
+// lost and evaluate options run in the order they are given, after the bus
+// started.
 //
 // It prints one line per log line ("log <level> <text>"), one line per
 // published device:
@@ -807,6 +819,33 @@ __Registration(const char* path)
     return NULL;
 }
 
+// Finds a published device by its path, or by its ID when path is NULL, for
+// acpi_bus_evaluate_test.c. Each output may be NULL. Returns 0 when there is
+// no such device.
+int
+TestDeviceFind(const char* path, uuid_t id, uuid_t* idOut, const DmDeviceBusOperations_t** operationsOut,
+               void** contextOut)
+{
+    for (size_t i = 0; i < g_registrationCount; i++) {
+        if (path != NULL ? strcmp(g_registrations[i].Name, path) != 0 : g_registrations[i].Id != id) {
+            continue;
+        }
+        if (idOut != NULL) {
+            *idOut = g_registrations[i].Id;
+        }
+        if (operationsOut != NULL) {
+            *operationsOut = g_registrations[i].Operations;
+        }
+        if (contextOut != NULL) {
+            *contextOut = g_registrations[i].Context;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void TestEvaluate(const char* name);
+
 // The driver of a controller's device: an enable before DevicePrepare, the
 // prepare, the enable, a stop that must be refused while it is a
 // controller, then the jobs the enable queued. Prints:
@@ -842,11 +881,13 @@ __Enable(const char* argument)
 }
 
 // The connections a driver reads: the device part, every connection and one
-// past the last, and a request of an unknown version. Prints:
-//   conn-device <path> <status> count=<n> lines=<n> flags=<f> hid=<a> clocks=<n> <row>,...
+// past the last, and requests of the version before and after the current
+// one. Prints:
+//   conn-device <path> <status> count=<n> lines=<n>
 //   conn <index> <status> kind=<k> flags=<f> pins=<first>+<count> pull=<p> address=<a> speed=<s>
 //        irq=<index|-> controller=<path|-> id=<id|-> driver=<handle|->
 //   conn-bad-version <status>
+//   conn-old-version <status>
 static void
 __Connections(const char* path)
 {
@@ -861,14 +902,7 @@ __Connections(const char* path)
     request.Version = DEVICE_CONNECTIONS_VERSION;
     request.Index = DEVICE_CONNECTIONS_DEVICE;
     status = __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request, sizeof(request));
-    __Print("conn-device %s %u count=%u lines=%u flags=%u hid=%#x clocks=%u", path, status, request.ConnectionCount,
-            request.InterruptCount, request.Flags, request.HidDescriptorAddress, request.I2cClockCount);
-    for (uint32_t i = 0; i < request.I2cClockCount && i < DEVICE_CONNECTIONS_MAX_I2C_CLOCKS; i++) {
-        __Print("%s%u/%u/%u/%u/%u/%u", i == 0 ? " " : ",", request.I2cClocks[i].SourceKhz, request.I2cClocks[i].BusKhz,
-                request.I2cClocks[i].Divider, request.I2cClocks[i].Cycle, request.I2cClocks[i].High,
-                request.I2cClocks[i].Low);
-    }
-    __Print("\n");
+    __Print("conn-device %s %u count=%u lines=%u\n", path, status, request.ConnectionCount, request.InterruptCount);
     count = request.ConnectionCount;
 
     for (uint32_t i = 0; i <= count; i++) {
@@ -900,6 +934,102 @@ __Connections(const char* path)
     request.Version = DEVICE_CONNECTIONS_VERSION + 1;
     __Print("conn-bad-version %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request,
                                                sizeof(request)));
+    memset(&request, 0, sizeof(request));
+    request.Version = DEVICE_CONNECTIONS_VERSION - 1;
+    __Print("conn-old-version %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request,
+                                               sizeof(request)));
+}
+
+// The routes of a device's GpioInt pins as the bus keeps them, so a check
+// can see a refused route and its status, which no request answers.
+// Prints:
+//   route-state <path> <route> state=<AcpiRouteState> status=<status>
+static void
+__Routes(const char* path)
+{
+    const struct TestRegistration* registration = __Registration(path);
+    const struct AcpiBusDevice*    device;
+
+    assert(registration != NULL);
+    device = registration->Context;
+    for (uint32_t i = 0; i < device->RouteCount; i++) {
+        __Print("route-state %s %u state=%u status=%u\n", path, i, device->Routes[i].State,
+                device->Routes[i].Status);
+    }
+}
+
+/******************************************************************************
+ * A driver whose process ends
+ *****************************************************************************/
+
+#define TEST_LOST_ALLOCATION 300
+
+int TestDependencyLocked(void);
+
+// The driver of a device leaves it set up: prepared, its resources asked for
+// (which registers the windows of its manifest) and its first two interrupt
+// lines reserved, line i with allocation 300 + i. Prints:
+//   driver <path> stage=<status> resources=<status>
+//   driver-reserve <path> <line> <status>
+static void
+__Driver(const char* path)
+{
+    const struct TestRegistration* device = __Registration(path);
+    struct DeviceResources         resources;
+    enum DeviceStage               stage = DevicePrepare;
+    oserr_t                        status;
+    uint32_t                       lines;
+
+    assert(device != NULL);
+    status = __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage));
+    __Print("driver %s stage=%u resources=%u\n", path, status,
+            __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_RESOURCES, &resources, sizeof(resources)));
+    lines = AcpiBusDeviceLineCount(device->Context);
+    for (uint32_t i = 0; i < lines && i < 2; i++) {
+        __Print("driver-reserve %s %u %u\n", path, i, __Interrupt(device, TEST_PRINCIPAL,
+                DeviceInterruptSourceReserve, TEST_LOST_ALLOCATION + i, i));
+    }
+}
+
+// The driver releases the lines that __Driver reserved. Prints:
+//   driver-release <path> <line> <status>
+static void
+__DriverRelease(const char* path)
+{
+    const struct TestRegistration* device = __Registration(path);
+    uint32_t                       lines;
+
+    assert(device != NULL);
+    lines = AcpiBusDeviceLineCount(device->Context);
+    for (uint32_t i = 0; i < lines && i < 2; i++) {
+        __Print("driver-release %s %u %u\n", path, i, __Interrupt(device, TEST_PRINCIPAL,
+                DeviceInterruptSourceRelease, TEST_LOST_ALLOCATION + i, 0));
+    }
+}
+
+// Runs DriverLost as the device manager does: with no lock held before and
+// none left held after. Prints what the bus keeps afterwards:
+//   lost <path> stage=<AcpiBusStage> windows=<n> leases=<lines still leased>
+//   lost-route <path> <route> line=<AcpiRouteLine>
+static void
+__Lost(const char* path)
+{
+    const struct TestRegistration* registration = __Registration(path);
+    struct AcpiBusDevice*          device;
+    uint32_t                       leased = 0;
+
+    assert(registration != NULL && registration->Operations->DriverLost != NULL);
+    device = registration->Context;
+    assert(!TestDependencyLocked() && device->Lock.references == 0);
+    registration->Operations->DriverLost(device);
+    assert(!TestDependencyLocked() && device->Lock.references == 0);
+    for (uint32_t i = 0; i < AcpiBusDeviceLineCount(device); i++) {
+        leased += DmInterruptLeaseInUse(&device->Leases[i]) ? 1 : 0;
+    }
+    __Print("lost %s stage=%u windows=%u leases=%u\n", path, device->Stage, device->WindowCount, leased);
+    for (uint32_t i = 0; i < device->RouteCount; i++) {
+        __Print("lost-route %s %u line=%u\n", path, i, device->Routes[i].Line);
+    }
 }
 
 int
@@ -940,6 +1070,9 @@ main(int argc, char** argv)
         } else if (!strncmp(argv[i], "connections=", 12) && requestCount < 16) {
             actions[requestCount] = 'c';
             requests[requestCount++] = argv[i] + 12;
+        } else if (!strncmp(argv[i], "routes=", 7) && requestCount < 16) {
+            actions[requestCount] = 'o';
+            requests[requestCount++] = argv[i] + 7;
         } else if (!strcmp(argv[i], "route-past-end")) {
             g_routePastEnd = 1;
         } else if (!strncmp(argv[i], "route-timeout=", 14)) {
@@ -959,6 +1092,21 @@ main(int argc, char** argv)
         } else if (!strncmp(argv[i], "stop=", 5) && requestCount < 16) {
             actions[requestCount] = 's';
             requests[requestCount++] = argv[i] + 5;
+        } else if (!strncmp(argv[i], "driver=", 7) && requestCount < 16) {
+            actions[requestCount] = 'd';
+            requests[requestCount++] = argv[i] + 7;
+        } else if (!strncmp(argv[i], "release=", 8) && requestCount < 16) {
+            actions[requestCount] = 'x';
+            requests[requestCount++] = argv[i] + 8;
+        } else if (!strncmp(argv[i], "close=", 6) && requestCount < 16) {
+            actions[requestCount] = 'k';
+            requests[requestCount++] = argv[i] + 6;
+        } else if (!strncmp(argv[i], "lost=", 5) && requestCount < 16) {
+            actions[requestCount] = 'l';
+            requests[requestCount++] = argv[i] + 5;
+        } else if (!strncmp(argv[i], "evaluate=", 9) && requestCount < 16) {
+            actions[requestCount] = 'v';
+            requests[requestCount++] = argv[i] + 9;
         } else if (!strncmp(argv[i], "fail-io=", 8)) {
             g_failIo = strtoull(argv[i] + 8, NULL, 0);
         } else if (!strcmp(argv[i], "refuse-low")) {
@@ -995,6 +1143,18 @@ main(int argc, char** argv)
                                             OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)));
         } else if (actions[i] == 'c') {
             __Connections(requests[i]);
+        } else if (actions[i] == 'o') {
+            __Routes(requests[i]);
+        } else if (actions[i] == 'd') {
+            __Driver(requests[i]);
+        } else if (actions[i] == 'x') {
+            __DriverRelease(requests[i]);
+        } else if (actions[i] == 'k') {
+            g_closeStatus = (oserr_t)strtoul(requests[i], NULL, 0);
+        } else if (actions[i] == 'l') {
+            __Lost(requests[i]);
+        } else if (actions[i] == 'v') {
+            TestEvaluate(requests[i]);
         } else {
             __Requests(requests[i]);
         }

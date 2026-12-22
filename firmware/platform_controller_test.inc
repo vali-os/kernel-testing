@@ -129,9 +129,24 @@ __TestTimespecGet(struct timespec* time, int base)
     return TIME_MONOTONIC;
 }
 
+// When set, a sleep must be a delay of a regulator: the regulator list lock
+// is held, and no operation lock of a controller.
+static struct usched_mtx* g_regulatorSleepLock;
+static unsigned int       g_regulatorSleeps;
+
 int
 __TestJobSleep(const struct timespec* until)
 {
+    // No sleep happens with the dependency lock or a bus lock held.
+    CHECK(!__DependencyLockHeld() && !__BusLockHeld());
+    if (g_regulatorSleepLock != NULL) {
+        CHECK(__TestLockHeld(g_regulatorSleepLock));
+        for (unsigned int i = 0; i < g_lockCount; i++) {
+            CHECK(!__IsOperationLock(g_locks[i]));
+        }
+        g_regulatorSleeps++;
+    }
+
     // A wait without a deadline would sleep forever. Fail instead of hanging.
     CHECK(++g_fakeSleeps < 10000);
     CHECK(until->tv_sec > g_fakeNow.tv_sec ||
@@ -147,11 +162,38 @@ __FakeElapsedMs(const struct timespec* start)
            (uint64_t)((g_fakeNow.tv_nsec - start->tv_nsec) / 1000000);
 }
 
+// Runs once inside the next request to the fake driver, after it has gone
+// out and before its answer comes back, as another job would run while the
+// request waits.
+static void (*g_duringDriverCall)(void);
+
 static int
 __FakeSend(uuid_t deviceId)
 {
-    // Requests are only sent with the dependency lock held.
-    CHECK(__DependencyLockHeld());
+    struct DmController* controller = __ControllerOfDevice(deviceId);
+    void               (*duringCall)(void) = g_duringDriverCall;
+
+    // A request goes to a driver with the controller's operation lock held,
+    // and without the dependency lock and any bus lock. A device request
+    // sends it with its device busy. Two records may send to one device (a
+    // tree record and a path record), so the record whose lock is held is
+    // looked for.
+    CHECK(controller != NULL);
+    while (controller != NULL && !__TestLockHeld(&controller->OperationLock)) {
+        controller = DmControllerNext(controller);
+        while (controller != NULL && controller->Target.DeviceId != deviceId) {
+            controller = DmControllerNext(controller);
+        }
+    }
+    CHECK(controller != NULL);
+    __CheckOwnerCallLocks(&controller->OperationLock);
+    if (g_regulatorSleepLock != NULL) {
+        CHECK(__TestLockHeld(g_regulatorSleepLock));
+    }
+    if (duringCall != NULL && g_fakeController.Mode != FakeControllerSendFails) {
+        g_duringDriverCall = NULL;
+        __RunAsOtherJob(duringCall);
+    }
     g_fakeController.Requests++;
     g_fakeController.LastDevice = deviceId;
     return g_fakeController.Mode == FakeControllerSendFails ? -1 : 0;
@@ -650,9 +692,24 @@ static const struct DmDependencyOperations g_testSupplyOperations = {
     .Acquire = __SupplyAcquire, .Release = __SupplyRelease
 };
 
+// Tells whether the plan of a device names a GPIO line, whose controller the
+// device then waits for.
+static int
+__NamesGpioLine(const struct PlatformEntry* entry)
+{
+    for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
+        if (entry->Consumer.Plan[i].Kind == FdtPlatformGpio) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Every platform device that a driver matches today must reach its driver as
 // before. GENET is the only one on the Pi 4. The Pi 5 xHCI and Ethernet
-// controllers are RP1 children and are not on this bus.
+// controllers are RP1 children and are not on this bus. A tree that gives
+// GENET's PHY a reset line (pi4-genet-reset) makes it wait for the line's
+// controller instead.
 static void
 __ControllerMatchedDevices(struct PlatformBus* bus)
 {
@@ -661,8 +718,13 @@ __ControllerMatchedDevices(struct PlatformBus* bus)
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         for (unsigned int i = 0; i < sizeof(matched) / sizeof(matched[0]); i++) {
-            if (FdtStringListContains((const uint8_t*)entry->Firmware.Compatibles,
+            if (!FdtStringListContains((const uint8_t*)entry->Firmware.Compatibles,
                 entry->Firmware.CompatibleLength, matched[i])) {
+                continue;
+            }
+            if (__NamesGpioLine(entry)) {
+                CHECK(entry->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(entry->DeviceId));
+            } else {
                 CHECK(entry->Binding == PlatformBindingAllowed && DmDeviceIsBindable(entry->DeviceId));
             }
         }
@@ -900,7 +962,8 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     CHECK(g_fakeController.SetEnabled == 1 && g_fakeController.Clocks[7] == 1);
     CHECK(g_fakeController.LastDevice == mailbox->DeviceId && g_fakeController.LastClock == 7);
     g_fakeController.Rate = 54000000;
-    __TestLock(bus);
+    // The owner operations run without the dependency lock and without a
+    // bus lock, and take the controller's operation lock themselves.
     CHECK(DmConsumerPreparedClockRate(&held->Consumer, 1, 0, &rate) == OS_EOK && rate == 54000000);
 
     // A minimum rate request goes to the controller driver with the clock and
@@ -938,7 +1001,6 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     CHECK(g_fakeController.Abandoned == 1 && mailbox->Consumer.Controller->State == DmControllerWorking);
     g_fakeController.Mode = FakeControllerAnswers;
     g_fakeController.Rate = 54000000;
-    __TestUnlock(bus);
 
     // Disabling fails while the clock is in use, and leaves GPIO enabled too.
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EBUSY);
@@ -973,8 +1035,9 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     // The reset requests take the same path through calls.c as the clock
     // requests: the line and the device go to the driver, its answer comes
     // back unchanged, and a driver that never answers fails the request at
-    // the deadline while the controller stays enabled.
-    __TestLock(bus);
+    // the deadline while the controller stays enabled. A request to the
+    // driver is made with the controller's operation lock held.
+    usched_mtx_lock(&mailbox->Consumer.Controller->OperationLock);
     CHECK(DmControllerResetDeassert(mailbox->Consumer.Controller, 5) == OS_EOK);
     CHECK(g_fakeController.ResetDeasserts == 1 && g_fakeController.LastResetLine == 5);
     CHECK(g_fakeController.LastDevice == mailbox->DeviceId);
@@ -998,7 +1061,7 @@ __ControllerClocks(struct PlatformBus* bus, struct PlatformEntry* mailbox, struc
     CHECK(DmControllerPowerDomainSetEnabled(mailbox->Consumer.Controller, 2, 0) == OS_EDEVFAULT);
     CHECK(g_fakeController.PowerDomainRequests == 2 && g_fakeController.LastPowerDomain == 2);
     g_fakeController.Result = OS_EOK;
-    __TestUnlock(bus);
+    usched_mtx_unlock(&mailbox->Consumer.Controller->OperationLock);
 }
 
 static void
@@ -1026,12 +1089,12 @@ __ControllerKeptRecord(struct PlatformBus* bus, struct PlatformEntry* mailbox, s
     CHECK(__ControllerFree(controller) == OS_EBUSY);
     CHECK(mailbox->Consumer.Controller == controller && controller->State == DmControllerEnded);
     CHECK(controller->ClockNodeCount == clockNodes);
+    __TestUnlock(bus);
 
     // An ended controller gets no more requests, also no minimum rate.
     requests = g_fakeController.Requests;
     CHECK(DmConsumerPreparedClockSetMinRate(&held->Consumer, 1, 0, 1000, &rate) == OS_ENOTCONNECTED);
     CHECK(g_fakeController.Requests == requests);
-    __TestUnlock(bus);
 
     // The release reaches the record through the registration. Had the record
     // been freed, the address sanitizer would stop the test here. With the
@@ -1073,7 +1136,7 @@ __ControllerGpio(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     uint32_t expander = __Phandle(bus, 203);
     uint32_t value = 7;
 
-    __TestLock(bus);
+    // The line requests take the locks they need themselves.
     CHECK(DmGpioSetDirection(expander, 4, DM_GPIO_OUTPUT, 1) == OS_EOK);
     CHECK(g_fakeController.Directions[4] == DM_GPIO_OUTPUT && g_fakeController.Lines[4] == 1);
     CHECK(DmGpioSetValue(expander, 4, 0) == OS_EOK && g_fakeController.Lines[4] == 0);
@@ -1085,6 +1148,7 @@ __ControllerGpio(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     g_fakeController.Result = OS_EDEVFAULT;
     CHECK(DmGpioGetValue(expander, 4, &value) == OS_EDEVFAULT);
     g_fakeController.Result = OS_EOK;
+    __TestLock(bus);
     CHECK(DmGpioAddUser(expander) == OS_EOK);
     __TestUnlock(bus);
 
@@ -1094,9 +1158,7 @@ __ControllerGpio(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     DmGpioRemoveUser(expander);
     __TestUnlock(bus);
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    __TestLock(bus);
     CHECK(DmGpioSetValue(expander, 4, 1) == OS_ENOENT);
-    __TestUnlock(bus);
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
 }
 
@@ -1115,47 +1177,82 @@ __ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     uuid_t                         driver = UUID_INVALID;
     unsigned int                   requests;
 
-    __TestLock(bus);
+    // The record of a path is read and changed under the dependency lock.
+    // The interrupt requests take the locks they need themselves.
     // Nothing enabled the path yet, and an empty path never gets a controller.
+    DmDependencyLock();
     CHECK(DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(DmWaitingForController("", DEVICE_CONTROLLER_I2C));
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_GPIO, &deviceId, &driver) == OS_ENOENT);
+    DmDependencyUnlock();
 
     // Clocks, reset lines, power domains and the firmware have no ACPI
     // description, and unknown bits are refused before anything is recorded.
     request.Kinds = DEVICE_CONTROLLER_CLOCK;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    DmDependencyUnlock();
     request.Kinds = DEVICE_CONTROLLER_RESET;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    DmDependencyUnlock();
     request.Kinds = DEVICE_CONTROLLER_POWER_DOMAIN;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_ENOTSUPPORTED);
+    DmDependencyUnlock();
     request.Kinds = 0x80;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_EINVALPARAMS);
+    DmDependencyUnlock();
     CHECK(acpi.Controller == NULL);
 
     // GPIO first: the path stops waiting for GPIO, not for I2C.
     request.Kinds = DEVICE_CONTROLLER_GPIO;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_EOK);
+    DmDependencyUnlock();
     CHECK(acpi.Controller != NULL && acpi.Controller->AcpiPath == path);
+    DmDependencyLock();
     CHECK(!DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(DmWaitingForController(path, DEVICE_CONTROLLER_I2C));
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(DmWaitingForController("\\_SB_.IC20", DEVICE_CONTROLLER_GPIO));
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_GPIO, &deviceId, &driver) == OS_EOK);
+    DmDependencyUnlock();
     CHECK(deviceId == mailbox->DeviceId && driver != UUID_INVALID);
+    DmDependencyLock();
     CHECK(DmControllerAcpiTarget(path, DEVICE_CONTROLLER_I2C, &deviceId, &driver) == OS_ENOENT);
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_EEXISTS);
+    DmDependencyUnlock();
     request.Kinds = DEVICE_CONTROLLER_I2C;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_EOK);
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(!DmWaitingForController(path, DEVICE_CONTROLLER_I2C));
+    DmDependencyUnlock();
     // A Device Tree GPIO lookup never finds the ACPI record.
+    DmDependencyLock();
     CHECK(DmGpioFindController(__Phandle(bus, 206)) == NULL);
+    DmDependencyUnlock();
 
     // The route of a pin: kind 1 (direct) is passed on with its resource,
     // any other kind and the driver's refusal are no route.
@@ -1179,8 +1276,10 @@ __ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     CHECK(DmGpioInterruptConnectAcpi(path, 0x2C0, 0x3, 751) == OS_EOK);
     CHECK(g_fakeController.LastLine == 751 && g_fakeController.Connects == 1);
     request.Kinds = DEVICE_CONTROLLER_GPIO;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,
                                   &request, sizeof(request)) == OS_EBUSY);
+    DmDependencyUnlock();
     CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_EOK && g_fakeController.Disconnects == 1);
     CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_ENOENT && g_fakeController.Disconnects == 1);
     // A failed connect adds no user.
@@ -1201,8 +1300,10 @@ __ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     CHECK(DmGpioInterruptDisconnectAcpi(path, 0x2C0) == OS_ENOTCONNECTED && acpi.Controller->GpioUsers == 1);
     g_fakeController.Result = OS_EOK;
     request.Kinds = DEVICE_CONTROLLER_GPIO;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,
                                   &request, sizeof(request)) == OS_EBUSY);
+    DmDependencyUnlock();
 
     // The controller ends with a user: a request that can't reach the driver
     // ends it. Its pin then counts down without a request, as nothing can be
@@ -1210,23 +1311,203 @@ __ControllerAcpi(struct PlatformBus* bus, struct PlatformEntry* mailbox)
     g_fakeController.Result = OS_ECONNABORTED;
     CHECK(DmGpioInterruptConnectAcpi(path, 0x400, 0x3, 4147) == OS_ECONNABORTED);
     CHECK(acpi.Controller->State == DmControllerEnded && acpi.Controller->GpioUsers == 1);
+    DmDependencyLock();
     CHECK(DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    DmDependencyUnlock();
     g_fakeController.Result = OS_EOK;
     requests = g_fakeController.Requests;
     CHECK(DmGpioInterruptDisconnectAcpi(path, 0x380) == OS_ENOTCONNECTED && acpi.Controller->GpioUsers == 0);
     CHECK(g_fakeController.Requests == requests);
     // A new run of the driver enables the path again.
     request.Kinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
                                   &request, sizeof(request)) == OS_EOK);
+    DmDependencyUnlock();
     CHECK(acpi.Controller != NULL && acpi.Controller->State == DmControllerWorking);
+    DmDependencyLock();
     CHECK(!DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
+    DmDependencyUnlock();
 
     request.Kinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C;
+    DmDependencyLock();
     CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_DISABLE,
                                   &request, sizeof(request)) == OS_EOK);
+    DmDependencyUnlock();
+    DmDependencyLock();
     CHECK(acpi.Controller == NULL && DmWaitingForController(path, DEVICE_CONTROLLER_GPIO));
-    __TestUnlock(bus);
+    DmDependencyUnlock();
+}
+
+// The record whose driver calls the cases below watch, and what the job
+// that runs during a call saw.
+static struct DmDependencyConsumer* g_flightConsumer;
+static struct DmController*         g_flightRecord;
+static unsigned int                 g_flightJobs;
+
+// Checks that the call that is out is counted, while another job runs.
+static void
+__FlightCounted(void)
+{
+    DmDependencyLock();
+    CHECK(g_flightRecord->CallsInFlight == 1);
+    DmDependencyUnlock();
+    g_flightJobs++;
+}
+
+// The record's device goes away while the call is out. Collect keeps the
+// record, because the call is counted.
+static void
+__FlightEnded(void)
+{
+    DmDependencyLock();
+    CHECK(g_flightRecord->CallsInFlight == 1);
+    DmControllerEnd(g_flightConsumer);
+    DmControllerCollect();
+    CHECK(g_flightConsumer->Controller == g_flightRecord && g_flightRecord->State == DmControllerEnded);
+    DmDependencyUnlock();
+    g_flightJobs++;
+}
+
+// Starts watching the next call to the record of consumer.
+static void
+__FlightWatch(struct DmDependencyConsumer* consumer, void (*job)(void))
+{
+    g_flightConsumer = consumer;
+    g_flightRecord = consumer->Controller;
+    g_flightJobs = 0;
+    g_duringDriverCall = job;
+}
+
+// Checks that the watched call ran the job and left the count at zero.
+static void
+__FlightDone(void)
+{
+    CHECK(g_flightJobs == 1 && g_duringDriverCall == NULL);
+    DmDependencyLock();
+    CHECK(g_flightRecord->CallsInFlight == 0);
+    DmDependencyUnlock();
+}
+
+// Frees what can be freed, and checks that the watched record is gone.
+static void
+__FlightCollected(void)
+{
+    DmDependencyLock();
+    DmControllerCollect();
+    DmDependencyUnlock();
+    CHECK(g_flightConsumer->Controller == NULL);
+    g_flightRecord = NULL;
+}
+
+// The calls to drivers that no user of the record covers: the display stop,
+// and the interrupt route and connect of the ACPI bus. Each counts itself as
+// a call in flight on every path, and the record stays while it is out.
+static void
+__ControllerCallsInFlight(struct PlatformBus* bus, struct PlatformEntry* mailbox)
+{
+    const char*                    path = "\\_SB_.GIO1";
+    struct DmDependencyConsumer    acpi = { .Name = path };
+    struct DeviceControllerRequest request = { .Kinds = DEVICE_CONTROLLER_GPIO };
+    uint32_t                       resource;
+
+    (void)bus;
+
+    // The display stop: an answer, a driver error, a timeout and a gone
+    // driver.
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_FIRMWARE) == OS_EOK);
+    __FlightWatch(&mailbox->Consumer, __FlightCounted);
+    CHECK(DmFirmwareStopDisplay() == OS_EOK);
+    __FlightDone();
+    __FlightWatch(&mailbox->Consumer, __FlightCounted);
+    g_fakeController.Result = OS_EDEVFAULT;
+    CHECK(DmFirmwareStopDisplay() == OS_EDEVFAULT);
+    g_fakeController.Result = OS_EOK;
+    __FlightDone();
+    __FlightWatch(&mailbox->Consumer, __FlightCounted);
+    g_fakeController.Mode = FakeControllerSilent;
+    CHECK(DmFirmwareStopDisplay() == OS_ETIMEOUT);
+    g_fakeController.Mode = FakeControllerAnswers;
+    __FlightDone();
+    // The device goes away while the stop is out. The stop finishes, and the
+    // record is freed by the next collect.
+    __FlightWatch(&mailbox->Consumer, __FlightEnded);
+    CHECK(DmFirmwareStopDisplay() == OS_EOK);
+    __FlightDone();
+    __FlightCollected();
+    // A gone driver ends the controller on the request that finds it gone.
+    CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
+    CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_FIRMWARE) == OS_EOK);
+    __FlightWatch(&mailbox->Consumer, NULL);
+    g_fakeController.Mode = FakeControllerSendFails;
+    CHECK(DmFirmwareStopDisplay() == OS_ECONNABORTED);
+    g_fakeController.Mode = FakeControllerAnswers;
+    CHECK(g_flightRecord->State == DmControllerEnded && g_flightRecord->CallsInFlight == 0);
+    __FlightCollected();
+    printf("display stop counted as a call in flight: passed\n");
+
+    // The interrupt route of a pin: a route, no route from the driver, a
+    // route kind deviced does not know, and a gone driver.
+    DmDependencyLock();
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EOK);
+    DmDependencyUnlock();
+    g_fakeController.RouteKind = 1;
+    g_fakeController.RouteIndex = 0;
+    __FlightWatch(&acpi, __FlightCounted);
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x10, 0x3, &resource) == OS_EOK);
+    __FlightDone();
+    __FlightWatch(&acpi, __FlightCounted);
+    g_fakeController.Result = OS_ENOTSUPPORTED;
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x10, 0x3, &resource) == OS_ENOTSUPPORTED);
+    g_fakeController.Result = OS_EOK;
+    __FlightDone();
+    __FlightWatch(&acpi, __FlightCounted);
+    g_fakeController.RouteKind = 2;
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x10, 0x3, &resource) == OS_ENOTSUPPORTED);
+    g_fakeController.RouteKind = 1;
+    __FlightDone();
+    // The device goes away while the route request is out.
+    __FlightWatch(&acpi, __FlightEnded);
+    CHECK(DmGpioInterruptRouteAcpi(path, 0x10, 0x3, &resource) == OS_EOK);
+    __FlightDone();
+    __FlightCollected();
+    printf("interrupt route counted as a call in flight: passed\n");
+
+    // The connect of a pin: a connect, a refusal, and the device going away
+    // while the connect is out. A connected pin counts as a GPIO user once
+    // the call returns, so the record stays until its disconnect.
+    DmDependencyLock();
+    CHECK(DmControllerControlAcpi(&acpi, path, mailbox->DeviceId, g_ioctlPrincipal, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                                  &request, sizeof(request)) == OS_EOK);
+    DmDependencyUnlock();
+    __FlightWatch(&acpi, __FlightCounted);
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x10, 0x3, 700) == OS_EOK);
+    __FlightDone();
+    CHECK(acpi.Controller->GpioUsers == 1);
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x10) == OS_EOK && acpi.Controller->GpioUsers == 0);
+    __FlightWatch(&acpi, __FlightCounted);
+    g_fakeController.Result = OS_ENOTSUPPORTED;
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x10, 0x3, 700) == OS_ENOTSUPPORTED);
+    g_fakeController.Result = OS_EOK;
+    __FlightDone();
+    CHECK(acpi.Controller->GpioUsers == 0);
+    __FlightWatch(&acpi, __FlightEnded);
+    CHECK(DmGpioInterruptConnectAcpi(path, 0x10, 0x3, 700) == OS_EOK);
+    __FlightDone();
+    CHECK(acpi.Controller == g_flightRecord && g_flightRecord->GpioUsers == 1);
+    DmDependencyLock();
+    DmControllerCollect();
+    DmDependencyUnlock();
+    CHECK(acpi.Controller == g_flightRecord);
+    CHECK(DmGpioInterruptDisconnectAcpi(path, 0x10) == OS_ENOTCONNECTED);
+    __FlightCollected();
+    printf("interrupt connect counted as a call in flight: passed\n");
+
+    // The cases after this one expect the mailbox as a GPIO and clock
+    // controller.
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
 }
 
 static void
@@ -1239,14 +1520,16 @@ __ControllerGone(struct PlatformBus* bus, struct PlatformEntry* mailbox, struct 
     // A request that cannot be sent means the driver is gone. The controller
     // ends, and later requests fail inside deviced without being sent.
     g_fakeController.Mode = FakeControllerSendFails;
-    __TestLock(bus);
     CHECK(DmGpioGetValue(expander, 4, &value) == OS_ECONNABORTED);
+    __TestLock(bus);
     CHECK(!DmGpioIsReady(expander));
+    __TestUnlock(bus);
     requests = g_fakeController.Requests;
     CHECK(DmGpioSetValue(expander, 4, 1) == OS_ENOTCONNECTED);
+    __TestLock(bus);
     CHECK(DmGpioAddUser(expander) == OS_ENOTCONNECTED);
-    CHECK(g_fakeController.Requests == requests);
     __TestUnlock(bus);
+    CHECK(g_fakeController.Requests == requests);
 
     // The ended clock owner no longer counts, and the record is freed by the
     // next request because nothing uses it.
@@ -1283,6 +1566,33 @@ __ControllerGone(struct PlatformBus* bus, struct PlatformEntry* mailbox, struct 
     CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
 }
 
+// The process of a controller's driver ended (__PlatformDriverLost). The
+// controller ends at once, so no request goes to the ended driver, and the
+// dependencies of its device are released. A consumer that still holds a
+// clock keeps the ended record, until it gives the clock back.
+static void
+__ControllerDriverLost(struct PlatformEntry* mailbox, struct PlatformEntry* held)
+{
+    struct DmController* controller;
+
+    CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    g_fakeController.Clocks[7] = 0;
+    CHECK(__Stage(held, DevicePrepare) == OS_EOK && g_fakeController.Clocks[7] == 1);
+    controller = mailbox->Consumer.Controller;
+    CHECK(controller != NULL && controller->State == DmControllerWorking);
+
+    CHECK(g_platformDeviceOperations.DriverLost != NULL && g_lockCount == 0);
+    g_platformDeviceOperations.DriverLost(mailbox);
+    CHECK(g_lockCount == 0 && !DmConsumerIsBusy(&mailbox->Consumer));
+    CHECK(mailbox->Consumer.Controller == controller && controller->State == DmControllerEnded);
+    CHECK(mailbox->Consumer.Preparation == NULL);
+
+    // The last user frees the ended record.
+    CHECK(__Stage(held, DeviceStop) == OS_EOK);
+    CHECK(mailbox->Consumer.Controller == NULL && DmControllerNext(NULL) == NULL);
+}
+
 static void
 __ControllerSynthetic(struct PlatformBus* bus)
 {
@@ -1298,6 +1608,8 @@ __ControllerSynthetic(struct PlatformBus* bus)
     __ControllerKeptRecord(bus, mailbox, held);
     __ControllerGpio(bus, mailbox);
     __ControllerAcpi(bus, mailbox);
+    __ControllerCallsInFlight(bus, mailbox);
     __ControllerGone(bus, mailbox, held);
+    __ControllerDriverLost(mailbox, held);
     CHECK(mailbox->Consumer.Controller == NULL && held->Consumer.Preparation == NULL && mailbox->Consumer.Preparation == NULL);
 }

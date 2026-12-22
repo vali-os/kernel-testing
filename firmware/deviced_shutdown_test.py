@@ -1,9 +1,13 @@
-"""Exercise deviced's part of a system shutdown against production deviced code.
+"""Exercise deviced's part of a system shutdown and the exit of a driver
+process against production deviced code.
 
 The test builds testing/firmware/deviced_shutdown_test.c, which includes the
 device registry, the driver list, the request handlers, the shared request
-wait and the shutdown itself. With --mutation-check, each mutation below is
-applied to a copy of one source and must make the test fail at a check.
+wait and the shutdown itself. The exit cases run the job that handles the
+child_exited event of processd and the cleanup of each device of the driver
+(services/deviced/README.md, "When a driver ends"). With --mutation-check,
+each mutation below is applied to a copy of one source and must make the test
+fail at a check.
 """
 import argparse
 import os
@@ -18,6 +22,27 @@ DRIVERS = "services/deviced/core/drivers.c"
 DEVICES = "services/deviced/core/devices.c"
 REQUESTS = "services/deviced/core/requests.c"
 REQUEST_WAIT = "librt/libddk/ipc/request-wait.c"
+
+# The steps 3 and 4 of DmDeviceDriverLost, in production order and swapped.
+DMA_STEP = (
+    "    // Step 3. The DMA record is left as it is when the lease stays. A host\n"
+    "    // that cannot stop its hardware keeps the lease on purpose, as DMA\n"
+    "    // recovery logs, so no driver can bind the device until it is removed.\n"
+    "    dmaStatus = __WaitForDriverDma(deviceId, principal);\n"
+    "    if (dmaStatus == OS_ENOTSUPPORTED) {\n"
+    "        WARNING(\"DmDeviceDriverLost: device %u keeps the DMA lease of its driver, its host cannot stop DMA\",\n"
+    "                deviceId);\n"
+    "    } else if (dmaStatus != OS_EOK) {\n"
+    "        ERROR(\"DmDeviceDriverLost: device %u still holds the DMA lease of its driver after %u ms: %u\",\n"
+    "              deviceId, __DRIVER_LOST_WAIT_MS, dmaStatus);\n"
+    "    }\n"
+    "\n")
+LOST_STEP = (
+    "    // Step 4, with no lock held. The request count keeps Bus.Context alive.\n"
+    "    operations = device->Bus.Operations;\n"
+    "    if (operations != NULL && operations->DriverLost != NULL) {\n"
+    "        operations->DriverLost(device->Bus.Context);\n"
+    "    }\n\n")
 
 # name, source, macro that selects the source, text, replacement
 MUTATIONS = (
@@ -89,6 +114,74 @@ MUTATIONS = (
      "            WARNING(\"RequestWait: %s got no answer before its deadline\", request);"),
     ("transport failure waited for", REQUEST_WAIT, "REQUEST_WAIT_SOURCE",
      "        if (status != GRACHT_MESSAGE_INPROGRESS) {", "        if (0) {"),
+    # The exit of a driver process (DmHandleDriverExit, DmDeviceDriverLost).
+    ("exit event not asked for", DRIVERS, "DISCOVER_SOURCE",
+     "    OSProcessOptionsSetExitEvent(options, true);", "    OSProcessOptionsSetExitEvent(options, false);"),
+    ("exit with another principal handled", DRIVERS, "DISCOVER_SOURCE",
+     "    if (driver->Principal != driverExit->Principal) {", "    if (0) {"),
+    ("second exit event handled again", DRIVERS, "DISCOVER_SOURCE",
+     "    // A second event for the same process changes nothing.\n    if (driver->State == DmDriverState_EXITED) {",
+     "    // A second event for the same process changes nothing.\n    if (0) {"),
+    ("ended driver started again", DRIVERS, "DISCOVER_SOURCE",
+     "    if (selected->State == DmDriverState_EXITED) {", "    if (0) {"),
+    ("ended driver listed as started", DRIVERS, "DISCOVER_SOURCE",
+     "        if (((struct __DmDriver*)i->value)->State != DmDriverState_EXITED) {\n            count++;\n        }",
+     "        count++;"),
+    ("ended driver keeps its controller manifest", DRIVERS, "DISCOVER_SOURCE",
+     "driver->Handle == driverHandle && driver->State != DmDriverState_EXITED", "driver->Handle == driverHandle"),
+    ("ended driver keeps its register windows", DRIVERS, "DISCOVER_SOURCE",
+     "driverHandle == driver->Handle && driver->State != DmDriverState_EXITED", "driverHandle == driver->Handle"),
+    ("cleanup during the shutdown", DRIVERS, "DISCOVER_SOURCE",
+     "    if (shutdown != DmShutdownNone) {", "    if (0) {"),
+    ("crash with exit code 0 is a notice", DRIVERS, "DISCOVER_SOURCE",
+     "    if (driverExit->ExitCode == 0 && !driverExit->Crashed) {", "    if (driverExit->ExitCode == 0) {"),
+    ("requests not turned away in the cleanup", DEVICES, "DEVICES_SOURCE",
+     "    if (device->State != DmDeviceRemoving) {\n        device->State = DmDeviceDriverEnded;\n    }\n"
+     "    device->ActiveRequests++;",
+     "    device->ActiveRequests++;"),
+    ("driver check accepts an ended driver", DEVICES, "DEVICES_SOURCE",
+     "    } else if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {\n"
+     "        status = OS_EBUSY;",
+     "    } else if (device->State == DmDeviceRemoving) {\n        status = OS_EBUSY;"),
+    ("request taken for an ended driver", DEVICES, "DEVICES_SOURCE",
+     "    if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {\n"
+     "        TRACE(\"DmDeviceRequestAcquire",
+     "    if (device->State == DmDeviceRemoving) {\n        TRACE(\"DmDeviceRequestAcquire"),
+    ("requests not waited for", DEVICES, "DEVICES_SOURCE",
+     "    requestStatus = __WaitForDriverRequests(device, deviceId, &running);",
+     "    requestStatus = OS_EOK;\n    running = 0;"),
+    ("DriverLost before the DMA wait", DEVICES, "DEVICES_SOURCE",
+     DMA_STEP + LOST_STEP, LOST_STEP + DMA_STEP),
+    ("driver cleared before DriverLost", DEVICES, "DEVICES_SOURCE",
+     LOST_STEP, "    device->DriverId = UUID_INVALID;\n" + LOST_STEP),
+    ("device left with an ended driver", DEVICES, "DEVICES_SOURCE",
+     "    if (device->State == DmDeviceDriverEnded) {\n        device->State = DmDeviceNoDriver;\n    }\n"
+     "    device->ActiveRequests--;",
+     "    device->ActiveRequests--;"),
+    ("queued device kept requested", DEVICES, "DEVICES_SOURCE",
+     "        if (device->State == DmDeviceDriverRequested) {\n            device->State = DmDeviceNoDriver;\n        }",
+     ""),
+    ("cleanup of another driver's device", DEVICES, "DEVICES_SOURCE",
+     "    if (device->DriverPrincipal != principal) {", "    if (0) {"),
+    ("cleanup carries on after the request bound", DEVICES, "DEVICES_SOURCE",
+     "        DmDeviceRequestRelease(device);\n        return OS_ETIMEOUT;\n", ""),
+    ("no bound on the request wait", DEVICES, "DEVICES_SOURCE",
+     "        if (waited >= __DRIVER_LOST_WAIT_MS || __DriverLostSleep(deviceId) != OS_EOK) {\n"
+     "            return OS_ETIMEOUT;",
+     "        if (__DriverLostSleep(deviceId) != OS_EOK) {\n            return OS_ETIMEOUT;"),
+    ("no bound on the DMA wait", DEVICES, "DEVICES_SOURCE",
+     "        if (waited >= __DRIVER_LOST_WAIT_MS || __DriverLostSleep(deviceId) != OS_EOK) {\n"
+     "            return status;",
+     "        if (__DriverLostSleep(deviceId) != OS_EOK) {\n            return status;"),
+    # A DMA host that cannot stop its hardware keeps the lease for good
+    # (__TestExitHostCannotStop).
+    ("kept lease waited for", DEVICES, "DEVICES_SOURCE",
+     "        if (status != OS_EBUSY && status != OS_EINTERRUPTED) {\n            return status;",
+     "        if (status != OS_EBUSY && status != OS_EINTERRUPTED && status != OS_ENOTSUPPORTED) {\n"
+     "            return status;"),
+    ("kept lease logged as an error", DEVICES, "DEVICES_SOURCE",
+     "    if (dmaStatus == OS_ENOTSUPPORTED) {\n        WARNING(",
+     "    if (0) {\n        WARNING("),
 )
 
 

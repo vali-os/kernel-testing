@@ -1,4 +1,4 @@
-"""Test how processd ends a process: terminate, exit watcher, joins and crash reports."""
+"""Test how processd ends a process: terminate, exit watcher, joins, crash reports and exit events."""
 import argparse
 import os
 from pathlib import Path
@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PASSED = 'processd exit: crash report after terminate, joins, signals, lookups and the exit watcher passed'
+PASSED = ('processd exit: crash report after terminate, joins, signals, lookups, the exit watcher '
+          'and the exit event passed')
 PROCESS = 'services/processd/process.c'
 REQUESTS = 'services/processd/requests.c'
 
@@ -51,6 +52,31 @@ MUTATIONS = {
         '    if (oserr == OS_EOK && process->state != ProcessState_RUNNING) {\n'
         '        PmReleaseProcess(process);\n        oserr = OS_ENOENT;\n    }\n    if (oserr != OS_EOK) {\n'
         '        ERROR("sys_process_report_crash_invocation no process'),
+    'no exit event is sent': (
+        PROCESS, '        __SendExitEvent(sweep.Exited[i]);\n', ''),
+    'the exit event is sent twice': (
+        PROCESS, '        __SendExitEvent(sweep.Exited[i]);\n',
+        '        __SendExitEvent(sweep.Exited[i]);\n        __SendExitEvent(sweep.Exited[i]);\n'),
+    'the exit event is sent without the flag': (
+        PROCESS, '    if (process->exit_event != ProcessExitEvent_REQUESTED) {\n        return;',
+        '    if (false) {\n        return;'),
+    'the exit event never says crashed': (
+        PROCESS, '        process->ending == ProcessEnding_CRASH ? 1 : 0', '        0'),
+    'the record ignores the exit event request': (
+        PROCESS, '    process->exit_event = procOpts->ExitEvent;\n', ''),
+    'the record keeps no client': (
+        PROCESS, '    process->exit_event_client = procOpts->ExitEventClient;\n', ''),
+    'a crash report does not mark the process': (
+        REQUESTS, '    PmMarkProcessCrashed(process);\n', ''),
+    'the spawn drops the exit event flag': (
+        REQUESTS, '    out->ExitEvent = in->exit_event ? ProcessExitEvent_REQUESTED : ProcessExitEvent_NONE;',
+        '    out->ExitEvent = ProcessExitEvent_NONE;'),
+    'the spawn does not register the client': (
+        REQUESTS, '    status = gracht_server_register_client(message);', '    status = 0;'),
+    'a failed registration still spawns': (
+        REQUESTS, '        return errno == ENOMEM ? OS_EOOM : OS_EUNKNOWN;', '        return OS_EOK;'),
+    'the spawn keeps no client': (
+        REQUESTS, '    options->ExitEventClient = message->client;\n', ''),
     'crash report keeps its reference': (
         REQUESTS, '    PmReleaseProcess(process);\n    if (oserr != OS_EOK) {\n        ERROR("sys_process_report_crash_invocation failed',
         '    if (oserr != OS_EOK) {\n        ERROR("sys_process_report_crash_invocation failed'),

@@ -15,10 +15,14 @@ MODULE = ROOT / "modules/platform/rp1"
 COMMON = ROOT / "modules/platform/common"
 # Sources linked into the test. main.c and device.c are included by the test
 # file, so it can reach their file-local state.
-TEST_SOURCES = ("clocks.c", "gpio.c", "service.c", "steps.c")
+TEST_SOURCES = ("clocks.c", "gpio.c", "steps.c")
 # Every module source must also build for each Vali target.
-TARGET_SOURCES = TEST_SOURCES + ("device.c", "main.c")
-HEADERS = ("clocks.h", "device.h", "gpio.h", "registers.h", "steps.h")
+TARGET_SOURCES = TEST_SOURCES + ("device.c",)
+# The shared host, the module and the adapters of the contracts the module
+# serves, linked from the copy next to the module.
+COMMON_SOURCES = ("controller-host.c", "controller-module.c", "contract-clock.c", "contract-gpio.c",
+                  "contract-pins.c")
+HEADERS = ("clocks.h", "gpio.h", "registers.h", "steps.h")
 CONTRACTS = ("driver", "clock", "gpio", "pins")
 # A failed CHECK exits with this status. Sanitizers exit with another one.
 CHECK_EXIT = 1
@@ -26,7 +30,8 @@ SANITIZER_EXIT = 86
 
 # Each mutation changes one line of the production source and must make a
 # CHECK line of rp1_clocks_test.c fail. The path is relative to the module
-# directory, inside a copy of it.
+# directory, inside a copy of it. The shared host is copied next to it, as
+# ../common.
 MUTATIONS = (
     ("readback checks bits the step does not own, such as ENABLED", "steps.c",
      "    uint32_t owned = step->Clear | step->Set;",
@@ -119,26 +124,30 @@ MUTATIONS = (
      "    if (registers->Type != DeviceIoMemoryBased || registers->Access.Memory.Length < RP1_CLOCKS_MINIMUM_LENGTH) {",
      "    if (registers->Type != DeviceIoMemoryBased) {"),
     ("teardown leaves the started clocks running", "device.c",
-     "    oserr = state->Type->Restore(state);",
-     "    oserr = OS_EOK;"),
+     "    return Rp1ClocksRestoreAll(device->State);",
+     "    (void)device;\n    return OS_EOK;"),
     ("clock lookup ignores block kind", "device.c",
-     "    if (state->Type == NULL || state->Type->Kind != __Rp1BlockClocks) {",
-     "    if (state->Type == NULL) {"),
-    ("unknown compatible accepted", "device.c",
-     "            if (strcmp(entry, g_blockTypes[i].Compatible) == 0) {",
+     "        .Clock = &g_clockOperations\n    },",
+     "        .Clock = &g_clockOperations,\n        .Gpio = &g_gpioOperations\n    },"),
+    ("unknown compatible accepted", "../common/controller-host.c",
+     "            if (strcmp(entry, key) == 0) {",
      "            if (true) {"),
     ("parent that is not RP1 accepted", "device.c",
-     "    if (resources.ParentPci.VendorId != RP1_PCI_VENDOR_ID || resources.ParentPci.ProductId != RP1_PCI_DEVICE_ID) {",
-     "    if (resources.ParentPci.VendorId != RP1_PCI_VENDOR_ID) {"),
-    ("description that is not a platform device registered", "main.c",
+     "    if (resources->ParentPci.VendorId != RP1_PCI_VENDOR_ID || resources->ParentPci.ProductId != RP1_PCI_DEVICE_ID) {",
+     "    if (resources->ParentPci.VendorId != RP1_PCI_VENDOR_ID) {"),
+    ("description that is not a platform device registered", "../common/controller-module.c",
      "    if (description->content_type != SYS_DEVICE_CONTENT_PLATFORM) {",
      "    if (false) {"),
-    ("driver ioctl answered with OS_EOK", "main.c",
+    ("driver ioctl answered with OS_EOK", "../common/controller-module.c",
      "    result = ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);",
      "    result = ctt_driver_ioctl_response(message, NULL, 0, OS_EOK);"),
     ("failed restore after a failed step answers the step error", "clocks.c",
      "            return cleanup;\n        }\n        return oserr;",
      "            return oserr;\n        }\n        return oserr;"),
+    ("clock table without its minimum rate", "device.c",
+     "    .SetMinRate = __ClocksSetMinRate\n", ""),
+    ("clock table without its switch", "device.c",
+     "    .SetEnabled = __ClocksSetEnabled,\n", ""),
 )
 
 
@@ -156,7 +165,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON)]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -201,11 +210,10 @@ def cross_compile(output):
 
 def run_test(output, module_root, binary, environment):
     flags = host_flags(output, module_root)
-    flags.append('-DRP1_MAIN_SOURCE="' + str(module_root / "main.c") + '"')
     flags.append('-DRP1_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
-    sources += [str(COMMON / "controller-host.c"),
-                str(ROOT / "testing/rp1_clocks_test.c"), str(ROOT / "librt/libds/list.c"),
+    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str(ROOT / "testing/rp1_clocks_test.c"), str(ROOT / "librt/libds/list.c"),
                 str(ROOT / "librt/libddk/devices/firmware-node.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=120)
@@ -237,13 +245,16 @@ def main():
             mutant_root = output / "mutant"
             if mutant_root.exists():
                 shutil.rmtree(mutant_root)
-            shutil.copytree(MODULE, mutant_root)
-            target = mutant_root / file_name
+            # The shared host is copied next to the module, so a mutation
+            # may name "../common/controller-host.c".
+            shutil.copytree(MODULE, mutant_root / MODULE.name)
+            shutil.copytree(COMMON, mutant_root / "common")
+            target = mutant_root / MODULE.name / file_name
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))
             try:
-                completed = run_test(output, mutant_root, binary, environment)
+                completed = run_test(output, mutant_root / MODULE.name, binary, environment)
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"Mutation hung instead of failing a CHECK: {name}")
             # A sanitizer fault or another nonzero exit is not evidence that a

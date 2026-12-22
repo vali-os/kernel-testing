@@ -51,7 +51,6 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../services/deviced/firmware/tree/shared-tree.c"
 #include "../../services/deviced/firmware/tree/node.c"
-#include "../../services/deviced/firmware/bindings/ethernet.c"
 #include "../../services/deviced/firmware/bindings/board-dma.c"
 #include "../../services/deviced/firmware/bindings/dependencies.c"
 // The board rules of a build without board knowledge: every node keeps its
@@ -66,7 +65,6 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/dependency/consumer/prepare.c"
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
-#include "../../services/deviced/dependency/consumer/phy-reset.c"
 #include "../../services/deviced/dependency/consumer/requests.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/dependency/controller/controller.c"
@@ -76,18 +74,71 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/dependency/controller/reset-owner.c"
 #include "../../services/deviced/dependency/controller/power-domain-owner.c"
 #include "../../services/deviced/dependency/controller/gpio.c"
-#include "../../services/deviced/bus/rp1/serial.c"
+#include "../../services/deviced/dependency/consumer/gpio-line.c"
+// No regulator owner is built here, so no line is a regulator's.
+int DmRegulatorDrivesLine(uint32_t controller, uint32_t line) { (void)controller; (void)line; return 0; }
 // Rp1RuntimeChildHoldsSource is the real one, so the test reaches the source
 // owner check through the same code as the service.
 #include "../../services/deviced/bus/rp1/runtime-source.c"
 #include "../../services/deviced/bus/rp1/child-resources.c"
+// The request gate of the bus is watched by the test (__TestRequestBegin),
+// so a fake driver can tell that a request runs.
+static oserr_t __TestRequestBegin(struct DmDependencyConsumer*, struct usched_mtx*, struct usched_cnd*,
+                                  DmConsumerBusCheckFn, void*);
+static void __TestRequestEnd(struct DmDependencyConsumer*, struct usched_mtx*, struct usched_cnd*);
+#define DmConsumerRequestBegin __TestRequestBegin
+#define DmConsumerRequestEnd __TestRequestEnd
 #include "../../services/deviced/bus/rp1/child.c"
+#undef DmConsumerRequestBegin
+#undef DmConsumerRequestEnd
 #include "../../services/deviced/bus/rp1/publish.c"
 #include "../../services/deviced/bus/rp1/waiting.c"
 #include "../../services/deviced/bus/rp1/runtime.c"
 #include "../../services/deviced/bus/rp1/rp1.c"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+// The requests of children that run now, innermost last. A request of
+// another child may run inside the driver call of the first one.
+static struct DmDependencyConsumer* g_runningRequests[4];
+static unsigned int                 g_runningRequestCount;
+// Run once by the next driver call, as another job (__TestRequestGate).
+static void                       (*g_duringDriverCall)(void);
+
+static oserr_t
+__TestRequestBegin(
+    struct DmDependencyConsumer* consumer,
+    struct usched_mtx*           busLock,
+    struct usched_cnd*           busIdle,
+    DmConsumerBusCheckFn         checkBus,
+    void*                        context)
+{
+    oserr_t status = DmConsumerRequestBegin(consumer, busLock, busIdle, checkBus, context);
+
+    if (status == OS_EOK) {
+        CHECK(g_runningRequestCount < 4 && DmConsumerIsBusy(consumer));
+        g_runningRequests[g_runningRequestCount++] = consumer;
+    }
+    return status;
+}
+
+static void
+__TestRequestEnd(
+    struct DmDependencyConsumer* consumer,
+    struct usched_mtx*           busLock,
+    struct usched_cnd*           busIdle)
+{
+    CHECK(g_runningRequestCount != 0 && g_runningRequests[g_runningRequestCount - 1] == consumer);
+    g_runningRequestCount--;
+    DmConsumerRequestEnd(consumer, busLock, busIdle);
+    CHECK(!DmConsumerIsBusy(consumer));
+}
+
+// A driver call that a child request makes runs with that child busy and
+// without the bus lock. Calls outside a request (the test's own releases)
+// are not checked.
+static void
+__CheckDriverCallLocks(struct DmController* controller);
 
 // Process IDs of the driver and of another process.
 #define DRIVER 1
@@ -109,25 +160,69 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 // The driver endpoint of the fake rp1 driver.
 #define FAKE_DRIVER_HANDLE 77
 
-// The locks of this test: the dependency lock and the lock of each RP1 bus.
-// The test runs on one thread. The lock calls check the lock order of
-// dependency/owners.h: one bus lock first, then the dependency lock, and no
-// bus lock while the dependency lock is held.
-static int          g_dependencyLockHeld;
-static unsigned int g_busLocks;
+// The locks of this test: the dependency lock, the operation lock of each
+// controller record and the lock of each RP1 bus. The test runs on one
+// thread. The lock calls check the lock order of dependency/owners.h: a bus
+// lock or an operation lock first, never both, then the dependency lock, and
+// nothing taken while the dependency lock is held. The locks of a job that
+// __RunAsOtherJob set aside may not be taken by the other job, which would
+// wait for them forever.
+static int                g_dependencyLockHeld;
+static unsigned int       g_busLocks;
+static struct usched_mtx* g_operationLocks[4];
+static unsigned int       g_operationLockCount;
+static int                g_setAsideDependencyLock;
+static unsigned int       g_setAsideBusLocks;
+static struct usched_mtx* g_setAsideOperationLocks[4];
+static unsigned int       g_setAsideOperationLockCount;
 
 void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+
+// Tells whether a lock is the operation lock of a controller record.
+static int
+__IsOperationLock(
+    _In_ const struct usched_mtx* mutex)
+{
+    for (struct DmController* controller = DmControllerNext(NULL); controller != NULL;
+         controller = DmControllerNext(controller)) {
+        if (&controller->OperationLock == mutex) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+__OperationLockHeld(
+    _In_ const struct usched_mtx* mutex,
+    _In_ struct usched_mtx* const* locks,
+    _In_ unsigned int              count)
+{
+    for (unsigned int i = 0; i < count; i++) {
+        if (locks[i] == mutex) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 void
 usched_mtx_lock(
     _In_ struct usched_mtx* mutex)
 {
     if (mutex == &g_dependencyLock) {
-        CHECK(!g_dependencyLockHeld);
+        CHECK(!g_dependencyLockHeld && !g_setAsideDependencyLock);
         g_dependencyLockHeld = 1;
         return;
     }
-    CHECK(!g_dependencyLockHeld && g_busLocks == 0);
+    if (__IsOperationLock(mutex)) {
+        CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_operationLockCount < 4);
+        CHECK(!__OperationLockHeld(mutex, g_operationLocks, g_operationLockCount));
+        CHECK(!__OperationLockHeld(mutex, g_setAsideOperationLocks, g_setAsideOperationLockCount));
+        g_operationLocks[g_operationLockCount++] = mutex;
+        return;
+    }
+    CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_setAsideBusLocks == 0 && g_operationLockCount == 0);
     g_busLocks++;
 }
 
@@ -140,11 +235,102 @@ usched_mtx_unlock(
         g_dependencyLockHeld = 0;
         return;
     }
+    if (g_operationLockCount != 0 && g_operationLocks[g_operationLockCount - 1] == mutex) {
+        g_operationLockCount--;
+        return;
+    }
     CHECK(g_busLocks == 1);
     g_busLocks--;
 }
 
+// A request to a controller driver runs with that controller's operation
+// lock held, and without the dependency lock and any bus lock. A call from
+// a child request runs with that child busy.
+static void
+__CheckDriverCallLocks(
+    _In_ struct DmController* controller)
+{
+    CHECK(!g_dependencyLockHeld && g_busLocks == 0);
+    CHECK(__OperationLockHeld(&controller->OperationLock, g_operationLocks, g_operationLockCount));
+    if (g_runningRequestCount != 0) {
+        CHECK(DmConsumerIsBusy(g_runningRequests[g_runningRequestCount - 1]));
+    }
+}
+
+// Runs work as another job of the scheduler would: with no lock held, while
+// the locks of the current job stay held. The test runs on one thread, so
+// this is how a second request runs while the first one waits.
+static void
+__RunAsOtherJob(
+    _In_ void (*work)(void))
+{
+    int          dependencyLock = g_dependencyLockHeld;
+    unsigned int busLocks = g_busLocks;
+    unsigned int operationLocks = g_operationLockCount;
+
+    CHECK(!g_setAsideDependencyLock && g_setAsideBusLocks == 0 && g_setAsideOperationLockCount == 0);
+    g_setAsideDependencyLock = dependencyLock;
+    g_setAsideBusLocks = busLocks;
+    memcpy(g_setAsideOperationLocks, g_operationLocks, sizeof(g_operationLocks));
+    g_setAsideOperationLockCount = operationLocks;
+    g_dependencyLockHeld = 0;
+    g_busLocks = 0;
+    g_operationLockCount = 0;
+    work();
+    CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_operationLockCount == 0);
+    g_setAsideDependencyLock = 0;
+    g_setAsideBusLocks = 0;
+    g_setAsideOperationLockCount = 0;
+    memcpy(g_operationLocks, g_setAsideOperationLocks, sizeof(g_operationLocks));
+    g_dependencyLockHeld = dependencyLock;
+    g_busLocks = busLocks;
+    g_operationLockCount = operationLocks;
+}
+
+// The bus condition of the request gate. A request that finds its child busy
+// would sleep until the request that runs marks the child idle. Here
+// usched_cnd_wait runs the end of that other request, as another job: the
+// test sets g_onIdleWait to a function that ends it, and the wait checks that
+// it woke the waiting request. A wait that nothing would ever end fails.
+static unsigned int g_idleWaits;
+static unsigned int g_idleWakeups;
+static void       (*g_onIdleWait)(void);
+
+void usched_cnd_init(struct usched_cnd* condition) { memset(condition, 0, sizeof(*condition)); }
+
+void
+usched_cnd_wait(
+    _In_ struct usched_cnd* condition,
+    _In_ struct usched_mtx* mutex)
+{
+    void       (*otherRequest)(void) = g_onIdleWait;
+    unsigned int wakeups = g_idleWakeups;
+
+    (void)condition;
+    CHECK(mutex != &g_dependencyLock && g_busLocks == 1 && !g_dependencyLockHeld);
+    CHECK(otherRequest != NULL);
+    g_idleWaits++;
+    g_onIdleWait = NULL;
+    usched_mtx_unlock(mutex);
+    __RunAsOtherJob(otherRequest);
+    usched_mtx_lock(mutex);
+    CHECK(g_idleWakeups != wakeups);
+}
+
+void
+usched_cnd_notify_all(
+    _In_ struct usched_cnd* condition)
+{
+    (void)condition;
+    CHECK(g_busLocks == 1);
+    g_idleWakeups++;
+}
+
 // Set RP1_SERIAL_TEST_LOG in the environment to see deviced's log lines.
+// g_errorLines counts the error lines, so a case can tell that a failure was
+// logged.
+static unsigned int g_errorLines;
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
@@ -153,7 +339,9 @@ OSSysLogWrite(
 {
     va_list arguments;
 
-    (void)level;
+    if (level == OSSYSLOGLEVEL_ERROR) {
+        g_errorLines++;
+    }
     if (getenv("RP1_SERIAL_TEST_LOG") == NULL) {
         return;
     }
@@ -340,9 +528,16 @@ __DriverSend(
     _In_ uuid_t               device,
     _In_ int                  gone)
 {
-    // Every request to a controller driver is made with the dependency lock
-    // held, and the lock of the asking device's bus before it.
-    CHECK(g_dependencyLockHeld);
+    void (*duringCall)(void) = g_duringDriverCall;
+
+    // Every request to a controller driver is made with the controller's
+    // operation lock held, and without the dependency lock and a bus lock. A
+    // child request makes it with its child busy.
+    __CheckDriverCallLocks(controller);
+    if (duringCall != NULL) {
+        g_duringDriverCall = NULL;
+        __RunAsOtherJob(duringCall);
+    }
     if (controller->State == DmControllerEnded) {
         return OS_ENOTCONNECTED;
     }
@@ -562,22 +757,46 @@ DmControllerPinsRestore(
     return OS_EOK;
 }
 
-// The GPIO line requests of the PHY reset are tested in ethernet_test.c. No
-// case here pulses a reset line or asks for an ACPI interrupt route.
+// The lines of the GPIO block that a driver set with a GPIO line request
+// (__TestGpioLine). The requests of the PHY reset are tested in
+// ethernet_test.c. No case here asks for an ACPI interrupt route.
+static uint32_t     g_gpioLevels[64];
+static uint32_t     g_gpioOutputs[64];
+static unsigned int g_gpioCalls;
+
+// A line request reaches the driver with only the operation lock of the
+// GPIO block held.
+static void
+__GpioCall(uint32_t line)
+{
+    CHECK(line < 64 && g_operationLockCount == 1 && !g_dependencyLockHeld && g_busLocks == 0);
+    g_gpioCalls++;
+}
+
 oserr_t
 DmControllerGpioSetDirection(struct DmController* controller, uint32_t line, uint32_t direction, uint32_t value)
 {
-    (void)controller; (void)line; (void)direction; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+    (void)controller;
+    __GpioCall(line);
+    g_gpioOutputs[line] = direction == DM_GPIO_OUTPUT;
+    g_gpioLevels[line] = value;
+    return OS_EOK;
 }
 oserr_t
 DmControllerGpioSetValue(struct DmController* controller, uint32_t line, uint32_t value)
 {
-    (void)controller; (void)line; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+    (void)controller;
+    __GpioCall(line);
+    g_gpioLevels[line] = value;
+    return OS_EOK;
 }
 oserr_t
 DmControllerGpioGetValue(struct DmController* controller, uint32_t line, uint32_t* value)
 {
-    (void)controller; (void)line; (void)value; CHECK(0); return OS_ENOTSUPPORTED;
+    (void)controller;
+    __GpioCall(line);
+    *value = g_gpioLevels[line];
+    return OS_EOK;
 }
 oserr_t
 DmControllerGpioInterruptRoute(struct DmController* controller, uint32_t pin, uint32_t flags, uint32_t* kind,
@@ -600,15 +819,15 @@ DmControllerGpioInterruptDisconnect(struct DmController* controller, uint32_t pi
 struct DmController* DmFirmwareFindController(void) { return NULL; }
 
 // The registry knows the fake rp1 driver as the driver of the clock block
-// and of the GPIO block. deviced asks with the bus lock and the dependency
-// lock held.
+// and of the GPIO block. deviced asks from the enable request, with the
+// dependency lock held and the bus lock free.
 oserr_t
 DmDeviceGetDriver(
     _In_  uuid_t   deviceId,
     _In_  uint64_t principal,
     _Out_ uuid_t*  driverHandle)
 {
-    CHECK(g_dependencyLockHeld && g_busLocks == 1);
+    CHECK(g_dependencyLockHeld && g_busLocks == 0);
     if ((deviceId != g_clockDeviceId && deviceId != g_gpioDeviceId) || principal != DRIVER) {
         return OS_EPERMISSIONS;
     }
@@ -622,7 +841,7 @@ DmDriverControllerManifest(
     _In_  uuid_t                           driverHandle,
     _Out_ struct DriverControllerManifest* manifest)
 {
-    CHECK(g_dependencyLockHeld && g_busLocks == 1);
+    CHECK(g_dependencyLockHeld && g_busLocks == 0);
     CHECK(driverHandle == FAKE_DRIVER_HANDLE);
     memset(manifest, 0, sizeof(*manifest));
     return OS_EOK;
@@ -751,12 +970,21 @@ DmDeviceEnableDriverBinding(
 
 oserr_t PciDeviceAddReference(PciDevice_t* device) { (void)device; CHECK(0); return OS_ENOTSUPPORTED; }
 void PciDeviceRelease(PciDevice_t* device) { (void)device; }
-uuid_t PciHostGetRootDeviceId(const PciHost_t* host) { (void)host; CHECK(0); return UUID_INVALID; }
+// Set by __TestRequestGate, so a DMA preparation can read a route.
+static int g_dmaRoutesAllowed;
+uuid_t PciHostGetRootDeviceId(const PciHost_t* host) { (void)host; CHECK(g_dmaRoutesAllowed); return 9; }
 uuid_t PciHostGetInterruptControllerId(const PciHost_t* host) { (void)host; CHECK(0); return UUID_INVALID; }
 const struct PciHostIdentification* PciHostGetIdentification(const PciHost_t* host)
 { (void)host; CHECK(0); return NULL; }
 oserr_t Rp1GetDmaDescription(const struct PciDevice* parent, uint32_t childNode, struct PciDmaDescription* description)
-{ (void)parent; (void)childNode; (void)description; CHECK(0); return OS_ENOTSUPPORTED; }
+{
+    (void)parent; (void)childNode;
+    CHECK(g_dmaRoutesAllowed);
+    memset(description, 0, sizeof(*description));
+    description->Host.HostId = 3;
+    description->CachePolicy = DmDmaCacheCoherent;
+    return OS_EOK;
+}
 oserr_t FdtEnumerateRp1Children(const struct FdtPciHost* host, const struct FdtRp1Range* ranges,
     uint32_t rangeCount, FdtRp1DeviceFn callback, void* context)
 { (void)host; (void)ranges; (void)rangeCount; (void)callback; (void)context; CHECK(0); return OS_ENOTSUPPORTED; }
@@ -775,15 +1003,40 @@ oserr_t Rp1InterruptConfigure(struct Rp1InterruptController* controller, unsigne
 { (void)controller; (void)source; (void)type; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t Rp1InterruptEnable(struct Rp1InterruptController* controller, unsigned int source)
 { (void)controller; (void)source; CHECK(0); return OS_ENOTSUPPORTED; }
+// The release of an interrupt source after its driver ended
+// (__TestDriverLost). Only that case links a runtime with reserved sources.
+// It stops delivery of the source in the RP1 and closes the kernel
+// attachment, both under the bus lock. Closes holds the answers of the next
+// closes, in order.
+static struct {
+    int          Allowed;
+    unsigned int Disables;
+    unsigned int Closes;
+    oserr_t      Answers[4];
+    uuid_t       Allocations[4];
+} g_sourceRelease;
+
 oserr_t Rp1InterruptDisable(struct Rp1InterruptController* controller, unsigned int source)
-{ (void)controller; (void)source; CHECK(0); return OS_ENOTSUPPORTED; }
+{
+    (void)controller;
+    CHECK(g_sourceRelease.Allowed && (source == 25 || source == 26));
+    CHECK(g_busLocks == 1 && !g_dependencyLockHeld && g_operationLockCount == 0);
+    g_sourceRelease.Disables++;
+    return OS_EOK;
+}
 oserr_t Rp1InterruptDestroy(struct Rp1InterruptController* controller) { (void)controller; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t DeviceInterruptBusAttach(const InterruptBusAttachRequest_t* request)
 { (void)request; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t DeviceInterruptBusStatus(uuid_t handle, uuid_t principal, uuid_t device)
 { (void)handle; (void)principal; (void)device; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t DeviceInterruptBusClose(uuid_t handle, uuid_t principal, uuid_t device)
-{ (void)handle; (void)principal; (void)device; CHECK(0); return OS_ENOTSUPPORTED; }
+{
+    CHECK(g_sourceRelease.Allowed && g_sourceRelease.Closes < 4);
+    CHECK(principal == DRIVER && device == 30);
+    CHECK(g_busLocks == 1 && !g_dependencyLockHeld && g_operationLockCount == 0);
+    g_sourceRelease.Allocations[g_sourceRelease.Closes] = handle;
+    return g_sourceRelease.Answers[g_sourceRelease.Closes++];
+}
 SCTYPE syscall1(SCTYPE function, SCTYPE argument)
 { (void)function; (void)argument; CHECK(0); return 0; }
 SCTYPE syscall2(SCTYPE function, SCTYPE first, SCTYPE second)
@@ -802,6 +1055,8 @@ struct __SerialNodes {
     const struct FdtResources* Clock;
     const struct FdtResources* Gpio;
     const struct FdtResources* Mac;
+    const struct FdtResources* Usb;
+    const struct FdtResources* SecondUsb;
     const struct FdtResources* Pins;
     const struct FdtResources* FlowPins;
 };
@@ -829,6 +1084,12 @@ __Find(
     }
     if (FdtCompatible(&node->View, "raspberrypi,rp1-gem")) {
         found->Mac = node;
+    }
+    if (FdtCompatible(&node->View, "snps,dwc3") && !strcmp(node->Name, "usb@200000")) {
+        found->Usb = node;
+    }
+    if (FdtCompatible(&node->View, "snps,dwc3") && !strcmp(node->Name, "usb@300000")) {
+        found->SecondUsb = node;
     }
     if (!strcmp(node->Name, "rp1_uart0_14_15")) {
         found->Pins = node;
@@ -993,7 +1254,7 @@ __Waits(
 
     usched_mtx_lock(&child->Bus->Lock);
     DmDependencyLock();
-    waits = Rp1WaitingCheck(child, DmWaitingLogNone);
+    waits = DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNone);
     DmDependencyUnlock();
     usched_mtx_unlock(&child->Bus->Lock);
     return waits;
@@ -1114,7 +1375,10 @@ __TestPrepareAndStop(
 
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    CHECK(Rp1SerialIsDevice(&bus.Uart) && !Rp1SerialIsDevice(&bus.Clock));
+    // Every child has the plan of its own node. The UART names its clocks
+    // and pin states. The clock block names only its fixed crystal, so it
+    // never waits.
+    CHECK(bus.Uart.Consumer.PlanCount != 0 && !__Waits(&bus.Clock));
 
     // No clock rate before prepare, and no prepare without a process.
     CHECK(__AskClockRate(&bus.Uart, DRIVER, 0, &rate) == OS_EBUSY);
@@ -1165,15 +1429,20 @@ __TestPrepareAndStop(
     g_driver.RateStatus[CLOCK_UART] = OS_ETIMEOUT;
     CHECK(__AskClockRate(&bus.Uart, DRIVER, 0, &rate) == OS_ETIMEOUT && DmConsumerIsPrepared(&bus.Uart.Consumer));
     g_driver.RateStatus[CLOCK_UART] = OS_EOK;
-    // Other children have no plan, so they have no clock to name. The
-    // answer is the one a platform device without that clock gets.
-    CHECK(__AskClockRate(&bus.Clock, DRIVER, 0, &rate) == OS_ENOENT);
+    // The GPIO block names no clock, so the answer is the one a platform
+    // device without that clock gets. The clock block names the fixed
+    // crystal, whose rate comes from the tree.
+    CHECK(__AskClockRate(&bus.Gpio, DRIVER, 0, &rate) == OS_ENOENT);
+    CHECK(__AskClockRate(&bus.Clock, DRIVER, 0, &rate) == OS_EOK && rate == 50000000U);
 
     // Interrupt reservations follow the preparing process.
     CHECK(Rp1ChildRequirePrepared(&bus.Uart, DRIVER) == OS_EOK);
     CHECK(Rp1ChildRequirePrepared(&bus.Uart, UUID_INVALID) == OS_EOK);
     CHECK(Rp1ChildRequirePrepared(&bus.Uart, OTHER) == OS_EPERMISSIONS);
+    // The clock block names only its fixed crystal, and the GPIO block
+    // names nothing, so neither needs a preparation for DMA or interrupts.
     CHECK(Rp1ChildRequirePrepared(&bus.Clock, OTHER) == OS_EOK);
+    CHECK(Rp1ChildRequirePrepared(&bus.Gpio, OTHER) == OS_EOK);
     CHECK(__Stage(&bus.Uart, OTHER, DeviceStop) == OS_EPERMISSIONS);
 
     // While the driver holds the interrupt source, stop is refused and
@@ -1383,17 +1652,8 @@ __TestFirmwareVariants(
     }
     savedFlowEntry = *flowEntry;
 
-    // Clock names in another order. Refused before any request.
     __BuildBus(&bus, nodes);
     __StartBus(&bus);
-    memcpy(uartProperties, uart->View.Properties, uart->View.PropertyCount * sizeof(*uartProperties));
-    __SetProperty(uart, uartProperties, "clock-names", names, sizeof(names));
-    uart->ClockNames = (const uint8_t*)names;
-    uart->ClockNamesLength = sizeof(names);
-    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_ENOTSUPPORTED);
-    __CheckUnchanged(&bus, &bus.Uart);
-    CHECK(g_driver.Requests == 0 && g_driver.PinRequests == 0);
-    *uart = savedUart;
 
     // TX named twice, and two biases on one entry. deviced refuses the pin
     // state before it asks the driver, and the clock that was started for
@@ -1407,6 +1667,16 @@ __TestFirmwareVariants(
     __CheckUnchanged(&bus, &bus.Uart);
     CHECK(g_driver.PinRequests == 0 && g_driver.Starts[CLOCK_UART] == 2 && g_driver.Stops[CLOCK_UART] == 2);
     *entry = savedEntry;
+
+    // Clock names in another order. The names are the driver's to read, so
+    // deviced prepares the UART with the clocks of its plan.
+    memcpy(uartProperties, uart->View.Properties, uart->View.PropertyCount * sizeof(*uartProperties));
+    __SetProperty(uart, uartProperties, "clock-names", names, sizeof(names));
+    uart->ClockNames = (const uint8_t*)names;
+    uart->ClockNamesLength = sizeof(names);
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && g_driver.Starts[CLOCK_UART] == 3);
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK && g_driver.Stops[CLOCK_UART] == 3);
+    *uart = savedUart;
     __EndBus(&bus);
 
     // Two groups, as the overlay names with its ctsrts option: all four
@@ -1740,6 +2010,80 @@ __PublishBus(
     CHECK(Rp1BusPublish(&bus->Bus, &bus->Parent, group) == OS_EOK && g_publishedCount == 4);
     g_clockDeviceId = bus->Clock.DeviceId;
     g_gpioDeviceId = bus->Gpio.DeviceId;
+}
+
+// Runs the cleanup after the end of a driver's process (below).
+static void __LostRun(struct Rp1Child* child);
+
+// The two DWC3 USB controllers, whose driver is xhci. usb@200000 names the
+// pin state usb_vbus_pins (GPIO 42 and 43 with the function "vbus1"), so it
+// waits for the GPIO block's pin owner and is released by its enable.
+// usb@300000 names nothing on the Pi 5 trees and is bound at once. The pin
+// state goes back with a stop and with the end of the driver's process.
+static void
+__TestUsbControllers(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct DmPublicationGroup group = { 0 };
+    struct __Bus              bus;
+    struct Rp1Child           usb = { 0 };
+    struct Rp1Child           secondUsb = { 0 };
+
+    if (nodes->Usb == NULL || nodes->SecondUsb == NULL || nodes->SecondUsb->Disabled) {
+        return;
+    }
+
+    __BuildBus(&bus, nodes);
+    bus.Mac.Next = &usb;
+    usb.Next = &secondUsb;
+    usb.Bus = secondUsb.Bus = &bus.Bus;
+    __SetFirmware(&usb, nodes->Usb);
+    __SetFirmware(&secondUsb, nodes->SecondUsb);
+    __CollectBus(&bus);
+    CHECK(usb.Consumer.PlanCount == 1 && usb.Consumer.Plan[0].Kind == FdtPlatformPins);
+    CHECK(secondUsb.Consumer.PlanCount == 0);
+
+    for (struct Rp1Child* child = bus.Bus.Children; child != NULL; child = child->Next) {
+        child->DeviceId = UUID_INVALID;
+    }
+    g_publishedCount = 0;
+    g_boundCount = 0;
+    CHECK(Rp1BusPublish(&bus.Bus, &bus.Parent, &group) == OS_EOK && g_publishedCount == 6);
+    g_clockDeviceId = bus.Clock.DeviceId;
+    g_gpioDeviceId = bus.Gpio.DeviceId;
+    CHECK(usb.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(usb.DeviceId));
+    CHECK(secondUsb.Binding == Rp1ChildBindingAllowed && __BindingAllowed(secondUsb.DeviceId));
+
+    // The clock block does not release it, the GPIO block does.
+    __EnableClocks(&bus);
+    CHECK(usb.Binding == Rp1ChildBindingWaiting);
+    __EnableGpio(&bus);
+    CHECK(usb.Binding == Rp1ChildBindingAllowed);
+    // The UART and the MAC wait for the same blocks and are released with it.
+    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && bus.Mac.Binding == Rp1ChildBindingAllowed);
+    __RunJobs();
+    CHECK(g_boundCount == 3 && g_bound[2] == usb.DeviceId);
+    __DriverClearLog();
+
+    // Prepare applies the pin state, stop restores it.
+    CHECK(Rp1ChildRequirePrepared(&usb, OTHER) == OS_EBUSY);
+    CHECK(__Stage(&usb, OTHER, DevicePrepare) == OS_EOK);
+    CHECK(Rp1ChildRequirePrepared(&usb, OTHER) == OS_EOK);
+    CHECK(g_driver.Applied[42] && g_driver.Applied[43]);
+    CHECK(!strcmp(g_driver.Functions[42], "vbus1") && !strcmp(g_driver.Functions[43], "vbus1"));
+    CHECK(__Stage(&usb, OTHER, DeviceStop) == OS_EOK);
+    CHECK(!g_driver.Applied[42] && !g_driver.Applied[43] && !DmConsumerIsPrepared(&usb.Consumer));
+
+    // The process of the driver ends while the controller is prepared. The
+    // cleanup gives the pin state back.
+    CHECK(__Stage(&usb, OTHER, DevicePrepare) == OS_EOK && g_driver.Applied[42]);
+    __LostRun(&usb);
+    CHECK(!g_driver.Applied[42] && !g_driver.Applied[43] && !DmConsumerIsPrepared(&usb.Consumer));
+
+    // The second controller needs no preparation for DMA or interrupts.
+    CHECK(Rp1ChildRequirePrepared(&secondUsb, OTHER) == OS_EOK);
+    __EndBus(&bus);
+    printf("RP1 USB controllers: passed\n");
 }
 
 static void
@@ -2089,6 +2433,393 @@ __TestDestroy(
     printf("RP1 bus destroy with a working clock block and GPIO block: passed\n");
 }
 
+/******************************************************************************
+ * The request gate: a child request marks its child busy and runs without the
+ * bus lock (DmConsumerRequestBegin and DmConsumerRequestEnd).
+ *****************************************************************************/
+
+static struct __Bus* g_gateBus;
+static unsigned int  g_gateServed;
+static unsigned int  g_gateEnded;
+
+// The MAC is served while the UART's request waits for the rp1 driver. The
+// UART stays busy, and its job holds the operation lock of the clock block,
+// but neither the dependency lock nor a bus lock.
+static void
+__GateServeMac(void)
+{
+    struct DeviceFirmwareNodeRequest request = { 0 };
+
+    CHECK(DmConsumerIsBusy(&g_gateBus->Uart.Consumer));
+    CHECK(!g_setAsideDependencyLock && g_setAsideBusLocks == 0 && g_setAsideOperationLockCount == 1);
+    CHECK(g_rp1ChildBusOperations.Control(&g_gateBus->Mac, DRIVER, OSIOCTLREQUEST_FIRMWARE_NODE,
+        &request, sizeof(request)) == OS_EOK);
+    CHECK(!DmConsumerIsBusy(&g_gateBus->Mac.Consumer));
+    g_gateServed++;
+}
+
+// Ends the request that another job started for the UART.
+static void
+__GateEndUart(void)
+{
+    CHECK(DmConsumerIsBusy(&g_gateBus->Uart.Consumer));
+    DmConsumerRequestEnd(&g_gateBus->Uart.Consumer, &g_gateBus->Bus.Lock, &g_gateBus->Bus.Idle);
+    g_gateEnded++;
+}
+
+// Like __GateEndUart, after the stop of the runtime has started.
+static void
+__GateEndUartWhileStopping(void)
+{
+    usched_mtx_lock(&g_gateBus->Bus.Lock);
+    g_gateBus->Bus.State = Rp1BusStopping;
+    usched_mtx_unlock(&g_gateBus->Bus.Lock);
+    __GateEndUart();
+}
+
+// Starts a request for the UART as another job would.
+static void
+__GateStartUart(void)
+{
+    CHECK(DmConsumerRequestBegin(&g_gateBus->Uart.Consumer, &g_gateBus->Bus.Lock, &g_gateBus->Bus.Idle,
+        __Rp1CheckBus, &g_gateBus->Uart) == OS_EOK);
+}
+
+static void
+__TestRequestGate(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus            bus;
+    struct DmDmaDescription dma;
+    struct DeviceClockRequest bad = { .Index = 0, .Reserved = 1 };
+    uint64_t                rate = 0;
+    unsigned int            waits;
+
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    g_gateBus = &bus;
+    g_gateServed = g_gateEnded = 0;
+
+    // The driver calls of a prepare run with the UART busy and the bus lock
+    // free, and the MAC is served meanwhile.
+    g_duringDriverCall = __GateServeMac;
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(g_gateServed == 1 && g_duringDriverCall == NULL);
+    CHECK(!DmConsumerIsBusy(&bus.Uart.Consumer) && DmConsumerIsPrepared(&bus.Uart.Consumer));
+
+    // A second request for a busy UART waits, and runs once the first ended.
+    __GateStartUart();
+    waits = g_idleWaits;
+    g_onIdleWait = __GateEndUart;
+    CHECK(__AskClockRate(&bus.Uart, DRIVER, 0, &rate) == OS_EOK && rate == UART_RATE);
+    CHECK(g_idleWaits == waits + 1 && g_gateEnded == 1 && g_onIdleWait == NULL);
+    CHECK(!DmConsumerIsBusy(&bus.Uart.Consumer));
+
+    // DMA preparation does not wait for a busy child: it answers OS_EBUSY
+    // and takes no reference. Once the child is idle it is granted.
+    g_dmaRoutesAllowed = 1;
+    __GateStartUart();
+    CHECK(g_rp1ChildBusOperations.PrepareDma(&bus.Uart, DRIVER, &dma) == OS_EBUSY);
+    CHECK(bus.Uart.Resources.DmaReferences == 0);
+    __GateEndUart();
+    CHECK(g_rp1ChildBusOperations.PrepareDma(&bus.Uart, DRIVER, &dma) == OS_EOK);
+    CHECK(bus.Uart.Resources.DmaReferences == 1);
+    g_rp1ChildBusOperations.ReleaseDma(&bus.Uart);
+    CHECK(bus.Uart.Resources.DmaReferences == 0);
+    g_dmaRoutesAllowed = 0;
+
+    // A request woken after the stop of the runtime started is refused, and
+    // the UART stays idle.
+    __GateStartUart();
+    g_onIdleWait = __GateEndUartWhileStopping;
+    CHECK(__AskClockRate(&bus.Uart, DRIVER, 0, &rate) == OS_EBUSY);
+    CHECK(g_idleWaits == waits + 2 && !DmConsumerIsBusy(&bus.Uart.Consumer));
+    bus.Bus.State = Rp1BusRunning;
+
+    // The UART is idle again after a request that failed.
+    CHECK(__Request(&bus.Uart, DRIVER, OSIOCTLREQUEST_CLOCK_RATE, &bad, sizeof(bad)) == OS_EINVALPARAMS);
+    CHECK(!DmConsumerIsBusy(&bus.Uart.Consumer));
+    CHECK(__Stage(&bus.Uart, OTHER, DeviceStop) == OS_EPERMISSIONS && !DmConsumerIsBusy(&bus.Uart.Consumer));
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK && !DmConsumerIsBusy(&bus.Uart.Consumer));
+
+    // The removal of the runtime waits for a running request, also when the
+    // child holds nothing else.
+    __GateStartUart();
+    usched_mtx_lock(&bus.Bus.Lock);
+    CHECK(Rp1RuntimePrepareRemoval(&bus.Bus) == OS_EBUSY && bus.Bus.State == Rp1BusRunning);
+    usched_mtx_unlock(&bus.Bus.Lock);
+    __GateEndUart();
+    __EndBus(&bus);
+    printf("RP1 request gate: passed\n");
+}
+
+// The DMA host of the RP1 children (__Rp1BusDescribeDma). Every child DMAs
+// through the RP1 PCI function, so all children name that function, by its
+// registry ID, as their DMA host. They are one recovery group, and a stop of
+// it reaches no other function of the PCI host, whose root is device 9 here
+// (PciHostGetRootDeviceId above). A function without a registry ID yet gives
+// no route.
+static void
+__TestDmaHost(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus            bus;
+    struct DmDmaDescription uart;
+    struct DmDmaDescription mac;
+
+    __BuildBus(&bus, nodes);
+    g_dmaRoutesAllowed = 1;
+    CHECK(g_rp1ChildBusOperations.DescribeDma(&bus.Uart, &uart) == OS_EOK);
+    CHECK(g_rp1ChildBusOperations.DescribeDma(&bus.Mac, &mac) == OS_EOK);
+    CHECK(uart.HostId == bus.Parent.DeviceId && mac.HostId == bus.Parent.DeviceId);
+    CHECK(uart.HostId != PciHostGetRootDeviceId(bus.Parent.Host));
+
+    // The refused description is left as it was.
+    bus.Parent.DeviceId = UUID_INVALID;
+    CHECK(g_rp1ChildBusOperations.DescribeDma(&bus.Uart, &uart) == OS_EBUSY);
+    CHECK(uart.HostId == 5);
+    g_dmaRoutesAllowed = 0;
+    CHECK(bus.Uart.Resources.DmaReferences == 0 && bus.Mac.Resources.DmaReferences == 0);
+}
+
+// The RP1 bus answers a firmware node request with a depth the same way as
+// the platform bus: depth 1 describes the MAC and its PHY, the one node below
+// it in the bundled trees, and a depth above the limit is refused.
+static void
+__TestFirmwareNodeDepth(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus                        bus;
+    struct DeviceFirmwareNodeRequest    request = { .Depth = 1 };
+    struct DeviceFirmwareTreeHeader     header;
+    struct DeviceFirmwareTreeNodeHeader record;
+
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    CHECK(g_rp1ChildBusOperations.Control(&bus.Mac, DRIVER, OSIOCTLREQUEST_FIRMWARE_NODE,
+        &request, sizeof(request)) == OS_EOK);
+    CHECK(request.Count == request.Length && request.Length <= DEVICE_FIRMWARE_NODE_CHUNK_SIZE);
+    memcpy(&header, &request.Data[0], sizeof(header));
+    CHECK(header.Version == DEVICE_FIRMWARE_TREE_VERSION && header.Length == request.Length);
+    CHECK(header.Depth == 1 && header.NodeCount == 2);
+    memcpy(&record, &request.Data[sizeof(header)], sizeof(record));
+    CHECK(record.Parent == DEVICE_FIRMWARE_NODE_NO_PARENT && record.Depth == 0);
+    CHECK(!strcmp((const char*)&request.Data[sizeof(header) + sizeof(record)], "ethernet@100000"));
+
+    request = (struct DeviceFirmwareNodeRequest) { .Depth = DEVICE_FIRMWARE_NODE_MAX_DEPTH + 1 };
+    CHECK(g_rp1ChildBusOperations.Control(&bus.Mac, DRIVER, OSIOCTLREQUEST_FIRMWARE_NODE,
+        &request, sizeof(request)) == OS_EINVALPARAMS);
+    __EndBus(&bus);
+    printf("RP1 firmware node depth: passed\n");
+}
+
+/*
+ * The cleanup after a driver whose process ended (__Rp1BusDriverLost in
+ * bus/rp1/child.c). The device manager calls it once per child, with no lock
+ * held, after every request of the driver has returned and its DMA lease is
+ * released.
+ */
+
+// Runs DriverLost as the device manager does: through the operations of the
+// bus, with no lock held before and none left held after.
+static void
+__LostRun(
+    _In_ struct Rp1Child* child)
+{
+    CHECK(g_rp1ChildBusOperations.DriverLost != NULL);
+    CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_operationLockCount == 0);
+    g_rp1ChildBusOperations.DriverLost(child);
+    CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_operationLockCount == 0);
+    CHECK(!DmConsumerIsBusy(&child->Consumer));
+}
+
+// Prepares the UART for the driver and gives it the two reserved sources 25
+// and 26 of a linked runtime, as two reservations of the driver leave them.
+// The next closes answer first and second.
+static void
+__LostPrepareUart(
+    _InOut_ struct __Bus* bus,
+    _In_    oserr_t       first,
+    _In_    oserr_t       second)
+{
+    CHECK(__Stage(&bus->Uart, DRIVER, DevicePrepare) == OS_EOK);
+    bus->Bus.Runtime = &bus->Runtime;
+    bus->Uart.Firmware.InterruptCount = 2;
+    bus->Uart.Firmware.Interrupts[0].Number = 25;
+    bus->Uart.Firmware.Interrupts[1].Number = 26;
+    for (unsigned int i = 0; i < 2; i++) {
+        bus->Runtime.Sources[25 + i] = (struct Rp1Source) {
+            .Allocation = 901 + i, .Owner = &bus->Uart, .Principal = DRIVER, .State = Rp1SourceProgrammed
+        };
+    }
+    memset(&g_sourceRelease, 0, sizeof(g_sourceRelease));
+    g_sourceRelease.Allowed = 1;
+    g_sourceRelease.Answers[0] = first;
+    g_sourceRelease.Answers[1] = second;
+}
+
+// Ends the request that another job started for the UART. The cleanup has
+// not touched the UART yet: it waits for this request.
+static void
+__LostEndUart(void)
+{
+    CHECK(DmConsumerIsPrepared(&g_gateBus->Uart.Consumer));
+    CHECK(Rp1RuntimeChildHoldsSource(&g_gateBus->Uart) && g_sourceRelease.Closes == 0);
+    __GateEndUart();
+}
+
+static void
+__TestDriverLost(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus bus;
+    unsigned int errors;
+    unsigned int waits;
+    unsigned int stops;
+
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+
+    // Both sources are released with the process that reserved them:
+    // delivery stops in the RP1, then the kernel attachment is closed. The
+    // kernel has removed the group of the first one with the ended process
+    // (OS_ENOENT), which counts as released. Then the clock and the pins go
+    // back, and the supply choices of the driver end.
+    __LostPrepareUart(&bus, OS_ENOENT, OS_EOK);
+    bus.Uart.Consumer.SupplyManaged = 1U;
+    bus.Uart.Consumer.SupplyPrincipal = DRIVER;
+    errors = g_errorLines;
+    __LostRun(&bus.Uart);
+    CHECK(g_sourceRelease.Disables == 2 && g_sourceRelease.Closes == 2);
+    CHECK(g_sourceRelease.Allocations[0] == 901 && g_sourceRelease.Allocations[1] == 902);
+    CHECK(!Rp1RuntimeChildHoldsSource(&bus.Uart));
+    CHECK(bus.Uart.Consumer.SupplyManaged == 0 && bus.Uart.Consumer.SupplyPrincipal == UUID_INVALID);
+    __CheckUnchanged(&bus, &bus.Uart);
+    CHECK(g_driver.Stops[CLOCK_UART] == 1 && !g_driver.Running[CLOCK_UART]);
+    CHECK(g_errorLines == errors);
+
+    // A source whose close fails stays with the UART, and that is logged.
+    // The next source is released anyway. The clock and the pins stay,
+    // because an interrupt still uses the UART.
+    __LostPrepareUart(&bus, OS_EBUSY, OS_EOK);
+    errors = g_errorLines;
+    __LostRun(&bus.Uart);
+    CHECK(g_sourceRelease.Closes == 2);
+    CHECK(bus.Runtime.Sources[25].Owner == &bus.Uart && bus.Runtime.Sources[25].Allocation == 901);
+    CHECK(bus.Runtime.Sources[26].Owner == NULL);
+    CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_driver.Running[CLOCK_UART]);
+    CHECK(g_errorLines > errors);
+    g_sourceRelease.Answers[2] = OS_EOK;
+    __LostRun(&bus.Uart);
+    CHECK(g_sourceRelease.Closes == 3 && !Rp1RuntimeChildHoldsSource(&bus.Uart));
+    __CheckUnchanged(&bus, &bus.Uart);
+
+    // The cleanup goes through the request gate: a request of the UART that
+    // still runs is waited for, and the cleanup runs after it.
+    __LostPrepareUart(&bus, OS_EOK, OS_EOK);
+    g_gateBus = &bus;
+    g_gateEnded = 0;
+    __GateStartUart();
+    waits = g_idleWaits;
+    g_onIdleWait = __LostEndUart;
+    __LostRun(&bus.Uart);
+    CHECK(g_idleWaits == waits + 1 && g_gateEnded == 1 && g_onIdleWait == NULL);
+    CHECK(g_sourceRelease.Closes == 2 && !Rp1RuntimeChildHoldsSource(&bus.Uart));
+    __CheckUnchanged(&bus, &bus.Uart);
+
+    // Should a DMA reference be left, the clock and the pins stay, as DMA
+    // may still need them, and that is logged.
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    bus.Uart.Resources.DmaReferences = 1;
+    errors = g_errorLines;
+    __LostRun(&bus.Uart);
+    CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_errorLines > errors);
+    bus.Uart.Resources.DmaReferences = 0;
+    __LostRun(&bus.Uart);
+    __CheckUnchanged(&bus, &bus.Uart);
+    g_sourceRelease.Allowed = 0;
+    bus.Uart.Firmware.InterruptCount = 0;
+    bus.Bus.Runtime = NULL;
+
+    // The driver of the clock block ended while the UART holds a clock. The
+    // controller ends at once and keeps its record until the UART gives the
+    // clock back. No request goes to the ended driver then.
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
+    __LostRun(&bus.Clock);
+    CHECK(bus.Clock.Consumer.Controller != NULL && bus.Clock.Consumer.Controller->State == DmControllerEnded);
+    CHECK(bus.Clock.Consumer.Preparation == NULL);
+    stops = g_driver.Stops[CLOCK_UART];
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
+    CHECK(g_driver.Stops[CLOCK_UART] == stops && g_driver.Running[CLOCK_UART]);
+    CHECK(bus.Clock.Consumer.Controller == NULL && !__Registered(bus.Clock.Firmware.NodeOffset));
+    // The clock block keeps nothing of its driver, so the end of the bus
+    // only stops it again as the real driver would have. The clock was
+    // left running by the ended driver.
+    g_driver.Running[CLOCK_UART] = 0;
+    __EndBus(&bus);
+    printf("RP1 cleanup after a lost driver: passed\n");
+}
+
+// A variant of the tree names one more line on the UART: "test-gpios", line
+// 9 of the GPIO block, active low (rp1-serial-test.sh makes it). The UART
+// then waits for the GPIO kind of the block, not only for its pin states,
+// is a GPIO user of the block while it is prepared, and its driver sets the
+// line through the RP1 bus.
+static void
+__TestGpioLine(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus                 bus;
+    struct DeviceGpioLineRequest request = {
+        .Version = DEVICE_GPIO_LINE_VERSION,
+        .Operation = DeviceGpioLineOutput,
+        .Level = DEVICE_GPIO_LINE_ASSERTED,
+        .Property = "test-gpios"
+    };
+    struct DmPublicationGroup    group = { 0 };
+    struct DmController*         gpio;
+    uint32_t                     users;
+
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    CHECK(bus.Uart.Consumer.PlanCount != 0);
+    CHECK(bus.Uart.Consumer.Plan[bus.Uart.Consumer.PlanCount - 1].Kind == FdtPlatformGpio);
+    __PublishBus(&bus, &group);
+    __EnableClocks(&bus);
+
+    // The pin states alone do not release the UART.
+    CHECK(__Stage(&bus.Gpio, DRIVER, DevicePrepare) == OS_EOK);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
+    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting);
+    CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
+    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed);
+    __RunJobs();
+    gpio = bus.Gpio.Consumer.Controller;
+    users = gpio->GpioUsers;
+
+    // Nothing is set before the UART is prepared. Then the line is set, with
+    // its active-low flag applied, and read back.
+    CHECK(__Request(&bus.Uart, DRIVER, OSIOCTLREQUEST_GPIO_LINE, &request, sizeof(request)) == OS_EBUSY);
+    CHECK(g_gpioCalls == 0);
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && gpio->GpioUsers == users + 1);
+    CHECK(__Request(&bus.Uart, DRIVER, OSIOCTLREQUEST_GPIO_LINE, &request, sizeof(request)) == OS_EOK);
+    CHECK(g_gpioOutputs[9] && g_gpioLevels[9] == 0 && g_gpioCalls == 1);
+    request.Operation = DeviceGpioLineGetLevel;
+    request.Level = 0;
+    g_gpioLevels[9] = 1;
+    CHECK(__Request(&bus.Uart, DRIVER, OSIOCTLREQUEST_GPIO_LINE, &request, sizeof(request)) == OS_EOK);
+    CHECK(request.Level == DEVICE_GPIO_LINE_RELEASED);
+    CHECK(__Request(&bus.Uart, OTHER, OSIOCTLREQUEST_GPIO_LINE, &request, sizeof(request)) == OS_EPERMISSIONS);
+
+    // The stop and the cleanup after the driver ended give the use back.
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK && gpio->GpioUsers == users);
+    CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK && gpio->GpioUsers == users + 1);
+    __LostRun(&bus.Uart);
+    CHECK(gpio->GpioUsers == users);
+    __EndBus(&bus);
+    printf("RP1 GPIO line: passed\n");
+}
+
 int
 main(
     _In_ int    argc,
@@ -2099,7 +2830,7 @@ main(
     long                 length;
     void*                blob;
 
-    CHECK(argc == 2);
+    CHECK(argc == 2 || (argc == 3 && !strcmp(argv[2], "line")));
     file = fopen(argv[1], "rb");
     CHECK(file != NULL && fseek(file, 0, SEEK_END) == 0);
     length = ftell(file);
@@ -2120,7 +2851,18 @@ main(
     __TestDisabledNode(&nodes);
     ((struct FdtResources*)nodes.Uart)->Disabled = 0;
 
+    if (argc == 3) {
+        __TestGpioLine(&nodes);
+        FdtTreeRelease(nodes.Tree);
+        free(blob);
+        return 0;
+    }
+
     __TestPrepareAndStop(&nodes);
+    __TestRequestGate(&nodes);
+    __TestDmaHost(&nodes);
+    __TestFirmwareNodeDepth(&nodes);
+    __TestDriverLost(&nodes);
     __TestFailedPinRequests(&nodes);
     __TestFailedDriver(&nodes);
     __TestFirmwareVariants(&nodes);
@@ -2128,6 +2870,7 @@ main(
     __TestControllerRequests(&nodes);
     __TestGpioControllerRequests(&nodes);
     __TestWaitingRelease(&nodes);
+    __TestUsbControllers(&nodes);
     __TestCrossBusWaitingRelease(&nodes);
     __TestRemoval(&nodes);
     __TestDestroy(&nodes);

@@ -100,7 +100,7 @@
 #include <string.h>
 #include <time.h>
 
-#include <ddk/devices/connections.h>
+#include <ddk/devices/acpi-evaluate.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
@@ -111,6 +111,7 @@
 #include <ioctl.h>
 #include <ioset.h>
 #include <os/convert/grants.h>
+#include <os/device.h>
 #include <os/shm.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>
@@ -303,18 +304,28 @@ enum ModelFault {
     FaultReadNack
 };
 
-// What the bus hands over as the controller's CLKD, and the SCL timing the
-// engine must then get.
+// What deviced answers when the driver has it evaluate the controller's
+// CLKD (OSIOCTLREQUEST_ACPI_EVALUATE), and so the SCL timing the engine must
+// then get. Only ClkdIc20 gives the CLKD row. ClkdFails fails the start.
+// Every other answer gives Linux's row.
 enum ClkdAnswer {
-    ClkdIc20,
-    ClkdWithout400,
-    ClkdBadRow,
-    ClkdMissing,
-    ClkdNoConnections,
-    ClkdFails
+    ClkdIc20,          // the rows of \_SB.IC20 and the row of zeroes
+    ClkdWithout400,    // no 400 kHz row
+    ClkdBadRow,        // a 400 kHz row with divider 0, which the engine can't take
+    ClkdMissing,       // the device has no CLKD: OS_ENOENT
+    ClkdRefused,       // deviced refuses the object or its result: OS_ENOTSUPPORTED
+    ClkdNineRows,      // nine rows do not fit the request: OS_ENOTSUPPORTED
+    ClkdMalformedRow,  // a 400 kHz row of eight integers
+    ClkdRowAfterEnd,   // a good 400 kHz row after the row of zeroes
+    ClkdWideValue,     // a 400 kHz row whose high count has bit 32 set
+    ClkdAmlFails,      // the AML of CLKD fails: OS_EDEVFAULT
+    ClkdTimeout,       // the AML thread did not answer in time: OS_ETIMEOUT
+    ClkdBusy,          // another evaluation of the device runs: OS_EBUSY
+    ClkdFails          // the request is not transported: OS_EPROTOCOL
 };
 
 static enum ClkdAnswer g_clkd = ClkdIc20;
+static int             g_clkdEvaluations;
 static uint32_t        g_expectDivider = 2;
 static uint32_t        g_expectHigh = 5;
 static uint32_t        g_expectLow = 12;
@@ -1159,48 +1170,132 @@ DeviceGetResources(
     return OS_EOK;
 }
 
-// The CLKD of \\_SB.IC20 as the decision table of docs/acpi-input-design.md
-// gives it: source 19200 kHz, rows for 100, 400 and 1000 kHz. Only the
-// 400 kHz row is from the tables (divider 2, cycle 24, high 5, low 12). The
-// other rows are made up so that a wrong pick shows.
-oserr_t
-DeviceConnectionsQuery(
-    _In_  uuid_t                           device,
-    _In_  uint32_t                         index,
-    _Out_ struct DeviceConnectionsRequest* answer)
+// Adds one CLKD row of seven integers: 0, then the six values.
+static oserr_t
+__AddClkdRow(
+    _InOut_ DeviceAcpiCall_t* answer,
+    _In_    const uint32_t*   values,
+    _In_    uint32_t          count)
 {
-    static const struct DeviceI2cClock rows[3] = {
+    oserr_t status;
+
+    status = DeviceAcpiCallAddPackage(answer, count + 1);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DeviceAcpiCallAddInteger(answer, 0);
+    for (uint32_t i = 0; status == OS_EOK && i < count; i++) {
+        status = DeviceAcpiCallAddInteger(answer, values[i]);
+    }
+    return status;
+}
+
+// The CLKD of \\_SB.IC20 as the decision table of docs/acpi-input-design.md
+// gives it: source 19200 kHz, rows for 100, 400 and 1000 kHz, then the row
+// of zeroes. Only the 400 kHz row is from the tables (divider 2, cycle 24,
+// high 5, low 12). The other rows are made up so that a wrong pick shows.
+// The answer is built with the builders of libddk, in the packed form
+// deviced writes, and deviced refuses an answer that does not fit
+// (OS_ENOTSUPPORTED). The evaluation must come before any register read.
+static oserr_t
+__AnswerClkd(
+    _In_    uuid_t                            device,
+    _InOut_ struct DeviceAcpiEvaluateRequest* request,
+    _In_    size_t                            length)
+{
+    static const uint32_t rows[3][6] = {
         { 19200, 100, 7, 26, 10, 12 },
         { 19200, 400, 2, 24, 5, 12 },
         { 19200, 1000, 1, 18, 2, 8 }
     };
+    static const uint32_t zeroes[6] = { 0 };
+    DeviceAcpiCall_t      answer;
+    uint32_t              row[7];
+    uint32_t              count;
+    oserr_t               status = OS_EOK;
+    int                   second = __IsSecond(device);
 
-    (void)__IsSecond(device);
-    assert(index == DEVICE_CONNECTIONS_DEVICE);
+    assert(length == sizeof(*request));
+    assert(request->Version == DEVICE_ACPI_EVALUATE_VERSION && !memcmp(request->Name, "CLKD", 4));
+    assert(request->Count == 0 && request->Length == 0);
+    // The model is the engine of the first device. The second device starts
+    // while the first may already run transfers.
+    if (!second) {
+        pthread_mutex_lock(&g_model.Lock);
+        assert(g_model.Reads == 0 && g_model.Writes == 0);
+        pthread_mutex_unlock(&g_model.Lock);
+    }
     __AskDeviced();
-    if (g_clkd == ClkdNoConnections) {
+    if (!second) {
+        g_clkdEvaluations++;
+    }
+
+    switch (second ? ClkdIc20 : g_clkd) {
+        case ClkdMissing:  return OS_ENOENT;
+        case ClkdRefused:  return OS_ENOTSUPPORTED;
+        case ClkdAmlFails: return OS_EDEVFAULT;
+        case ClkdTimeout:  return OS_ETIMEOUT;
+        case ClkdBusy:     return OS_EBUSY;
+        case ClkdFails:    return OS_EPROTOCOL;
+        default:           break;
+    }
+
+    assert(DeviceAcpiCallInitialize(&answer, "CLKD") == OS_EOK);
+    count = second || g_clkd != ClkdNineRows ? 4 : 9;
+    status = DeviceAcpiCallAddPackage(&answer, count);
+    for (uint32_t i = 0; status == OS_EOK && i < count; i++) {
+        if (i + 1 == count) {
+            status = __AddClkdRow(&answer, zeroes, 6);
+            break;
+        }
+        memcpy(row, rows[i % 3], sizeof(rows[0]));
+        if (!second && g_clkd == ClkdWithout400 && row[1] == 400) {
+            row[1] = 1000;
+        }
+        if (!second && g_clkd == ClkdBadRow && row[1] == 400) {
+            row[2] = 0;
+        }
+        if (!second && g_clkd == ClkdRowAfterEnd && i == 1) {
+            // The 400 kHz row comes after the row of zeroes.
+            status = __AddClkdRow(&answer, zeroes, 6);
+            if (status == OS_EOK) {
+                status = __AddClkdRow(&answer, row, 6);
+            }
+            i++;
+            continue;
+        }
+        if (!second && g_clkd == ClkdWideValue && i == 1) {
+            // Cut to 32 bits, the row would read as a good 400 kHz row.
+            status = DeviceAcpiCallAddPackage(&answer, 7);
+            for (uint32_t j = 0; status == OS_EOK && j < 7; j++) {
+                status = DeviceAcpiCallAddInteger(&answer, j == 0 ? 0 : j == 5 ? 0x100000005ULL : row[j - 1]);
+            }
+            continue;
+        }
+        // A row with one integer too many, after which the values would
+        // still read as a good 400 kHz row.
+        row[6] = 0;
+        status = __AddClkdRow(&answer, row, !second && g_clkd == ClkdMalformedRow && i == 1 ? 7 : 6);
+    }
+    if (status == OS_EBUFFER) {
         return OS_ENOTSUPPORTED;
     }
-    if (g_clkd == ClkdFails) {
-        return OS_ETIMEOUT;
-    }
-    memset(answer, 0, sizeof(*answer));
-    answer->Version = DEVICE_CONNECTIONS_VERSION;
-    answer->Index = index;
-    answer->InterruptCount = 1;
-    if (g_clkd == ClkdMissing) {
-        return OS_EOK;
-    }
-    answer->Flags = DEVICE_CONNECTIONS_I2C_CLOCKS;
-    answer->I2cClockCount = 3;
-    memcpy(answer->I2cClocks, rows, sizeof(rows));
-    if (g_clkd == ClkdWithout400) {
-        answer->I2cClocks[1].BusKhz = 1000;
-    }
-    if (g_clkd == ClkdBadRow) {
-        answer->I2cClocks[1].Divider = 0;
-    }
+    assert(status == OS_EOK && answer.OpenCount == 0);
+    request->Count = answer.Request.Count;
+    request->Length = answer.Request.Length;
+    memcpy(request->Data, answer.Request.Data, answer.Request.Length);
     return OS_EOK;
+}
+
+oserr_t
+OSDeviceIOCtl(
+    _In_ uuid_t              deviceID,
+    _In_ enum OSIOCtlRequest request,
+    _In_ void*               buffer,
+    _In_ size_t              length)
+{
+    assert(request == OSIOCTLREQUEST_ACPI_EVALUATE);
+    return __AnswerClkd(deviceID, buffer, length);
 }
 
 oserr_t
@@ -1550,6 +1645,9 @@ static __thread int    t_slowWakeups;
 // driver's condition, for example a teardown that waits for the start.
 static __thread int    t_markWaits;
 static atomic_int      g_markedWait;
+// A call on a thread of its own may point this at a flag of its own. The
+// flag is set when the call first waits on the driver's condition.
+static __thread atomic_int* t_seenWaiting;
 static atomic_int      g_jobWoken;
 static atomic_int      g_jobGo;
 static pthread_cond_t  g_conditions[64];
@@ -1625,6 +1723,9 @@ usched_cnd_wait(
     if (t_markWaits) {
         atomic_store(&g_markedWait, 1);
     }
+    if (t_seenWaiting != NULL) {
+        atomic_store(t_seenWaiting, 1);
+    }
     pthread_cond_wait(__Condition(condition), &g_driverLock);
 }
 
@@ -1639,6 +1740,9 @@ usched_cnd_timedwait(
     (void)mutex;
     if (t_markWaits) {
         atomic_store(&g_markedWait, 1);
+    }
+    if (t_seenWaiting != NULL) {
+        atomic_store(t_seenWaiting, 1);
     }
     result = pthread_cond_timedwait(__Condition(condition), &g_driverLock, until);
     if (result == ETIMEDOUT) {
@@ -1751,6 +1855,21 @@ static __thread char     t_request[GRACHT_DEFAULT_MESSAGE_SIZE];
 static __thread uint32_t t_requestLength;
 static __thread char     t_response[GRACHT_DEFAULT_MESSAGE_SIZE];
 static __thread uint32_t t_responseLength;
+// The credentials the kernel puts on the calls of this thread. All zero is a
+// message without credentials.
+static __thread struct gracht_security_context t_security;
+
+// As Vali's gracht runtime: no context for a message without credentials.
+const struct gracht_security_context*
+gracht_server_get_security_context(
+    _In_ const struct gracht_message* request)
+{
+    if (request == NULL || request->security.source == GRACHT_SECURITY_NONE ||
+        request->security.principal == 0) {
+        return NULL;
+    }
+    return &request->security;
+}
 
 int
 gracht_client_get_buffer(
@@ -1897,7 +2016,7 @@ __Call(
     _In_ uint32_t       bufferLength)
 {
     struct gracht_message_context context;
-    struct gracht_message         message = { .server = (gracht_server_t*)&g_serverMarker };
+    struct gracht_message         message = { .server = (gracht_server_t*)&g_serverMarker, .security = t_security };
     struct sys_shm_transfer       wire = { 0 };
     SHMTransfer_t                 transfer = {
         .Token = {
@@ -2306,24 +2425,57 @@ __CountText(
     return count;
 }
 
-// The bus speed: the 400 kHz row of CLKD, Linux's row without one, and a
-// failed connections request.
+// The bus speed: the 400 kHz row of CLKD, Linux's row for every answer
+// without a usable one, and a request that is not transported. The
+// evaluation runs once, in the start (__AnswerClkd checks that no register
+// was read before it).
 static void
 __TestTiming(void)
 {
     static const uint8_t reg[2] = { 0x01, 0x00 };
-    enum ClkdAnswer      answers[4] = { ClkdWithout400, ClkdBadRow, ClkdMissing, ClkdNoConnections };
-    int                  i;
+    static const struct {
+        enum ClkdAnswer Answer;
+        const char*     Line;
+    } answers[] = {
+        { ClkdWithout400, "CLKD has no row for 400 kHz (3 rows), Linux's row is used" },
+        { ClkdBadRow, "the CLKD row for 400 kHz does not fit the engine (divider 0, cycle 24, high 5, low 12)" },
+        { ClkdMissing, "the device has no CLKD, Linux's row is used" },
+        { ClkdRefused, "evaluating CLKD gave no table (8), Linux's row is used" },
+        { ClkdNineRows, "evaluating CLKD gave no table (8), Linux's row is used" },
+        { ClkdMalformedRow, "CLKD is no table of rows of seven integers, Linux's row is used" },
+        { ClkdRowAfterEnd, "CLKD has no row for 400 kHz (1 rows), Linux's row is used" },
+        { ClkdWideValue, "CLKD is no table of rows of seven integers, Linux's row is used" },
+        { ClkdAmlFails, "evaluating CLKD gave no table (24), Linux's row is used" },
+        { ClkdTimeout, "evaluating CLKD gave no table (6), Linux's row is used" },
+        { ClkdBusy, "evaluating CLKD gave no table (10), Linux's row is used" }
+    };
+    size_t               i;
 
-    for (i = 0; i < 4; i++) {
-        g_clkd = answers[i];
+    for (i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+        g_clkd = answers[i].Answer;
+        g_clkdEvaluations = 0;
         g_expectLow = 11;
         g_expectCycle = 22;
         __Start();
+        assert(GeniControllerWaitReady(DEVICE_ID));
+        assert(g_clkdEvaluations == 1);
+        assert(__CountLines(OSSYSLOGLEVEL_DEBUG, answers[i].Line) == 1);
         assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
         assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "400 kHz from System's table") == 1);
+        assert(g_clkdEvaluations == 1);
         __Finish();
     }
+
+    // The row of \\_SB.IC20, from the one evaluation in the start.
+    g_clkd = ClkdIc20;
+    g_clkdEvaluations = 0;
+    g_expectLow = 12;
+    g_expectCycle = 24;
+    __Start();
+    assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
+    assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "400 kHz from CLKD") == 1);
+    assert(g_clkdEvaluations == 1);
+    __Finish();
 
     g_clkd = ClkdFails;
     __ResetModel();
@@ -2482,13 +2634,18 @@ __TestStopDuringTransfer(void)
 }
 
 
-// A thread that runs one call and keeps its answer.
+// A thread that runs one call and keeps its answer. The call is made with
+// the credentials of the thread that starts it. Waited is set when the call
+// first waits on the driver's condition, Done when it has its answer.
 struct Background {
-    pthread_t     Thread;
-    uint8_t       Register[2];
-    uint32_t      ReadLength;
-    int           SlowWakeups;
-    struct Answer Answer;
+    pthread_t                      Thread;
+    uint8_t                        Register[2];
+    uint32_t                       ReadLength;
+    int                            SlowWakeups;
+    struct gracht_security_context Security;
+    atomic_int                     Waited;
+    atomic_int                     Done;
+    struct Answer                  Answer;
 };
 
 static void*
@@ -2498,7 +2655,10 @@ __BackgroundCall(
     struct Background* call = argument;
 
     t_slowWakeups = call->SlowWakeups;
+    t_security = call->Security;
+    t_seenWaiting = &call->Waited;
     call->Answer = __Call(TARGET, call->Register, 2, call->ReadLength, call->ReadLength);
+    atomic_store(&call->Done, 1);
     return NULL;
 }
 
@@ -2511,6 +2671,9 @@ __StartBackground(
     call->Register[1] = 0x00;
     call->ReadLength = readLength;
     call->SlowWakeups = 0;
+    call->Security = t_security;
+    atomic_store(&call->Waited, 0);
+    atomic_store(&call->Done, 0);
     assert(pthread_create(&call->Thread, NULL, __BackgroundCall, call) == 0);
 }
 
@@ -2895,29 +3058,89 @@ __TestStopBetweenMessages(void)
     puts("Stop during the write: no read is started. Stop after it: the read is cancelled with a STOP");
 }
 
-// The queue: at most 8 callers wait for the bus of a controller, and a
-// caller waits at most 4 s. Each answer comes within its bound.
+// Principals of the callers in the queue case.
+#define CALLER_HOLDER 0x101U
+#define CALLER_A      0x102U
+#define CALLER_B      0x103U
+#define CALLER_C      0x104U
+
+// Sets the credentials the kernel puts on the calls of this thread, and on
+// the background calls it starts.
+static void
+__SetCaller(
+    _In_ enum gracht_security_source source,
+    _In_ uint64_t                    principal)
+{
+    t_security = (struct gracht_security_context) { .source = source, .principal = principal };
+}
+
+// Starts a call of the current caller and returns once the driver has it
+// waiting on its condition. A call that is answered at once fails the case.
+static void
+__StartWaiting(
+    _InOut_ struct Background* call)
+{
+    int waited;
+
+    __StartBackground(call, 4);
+    for (waited = 0; !atomic_load(&call->Waited); waited++) {
+        assert((atomic_load(&call->Waited) || !atomic_load(&call->Done)) && "the call was answered at once");
+        assert(waited < 5000 && "the call never waited");
+        __Sleep(1000);
+    }
+}
+
+// A call of the current caller that must be refused at once.
+static void
+__ExpectRefused(void)
+{
+    static const uint8_t reg[2] = { 0x01, 0x00 };
+    struct Answer        answer;
+
+    answer = __Call(TARGET, reg, 2, 4, 4);
+    assert(answer.Result == OS_EBUSY && answer.Seconds < 0.1);
+}
+
+// The queue: at most 8 calls wait for the bus of a controller, at most 4 of
+// them from one caller, and callers without credentials count as one. A call
+// waits at most 4 s. A caller gets its place back when its call stops
+// waiting, whether the call got the bus or ran out of time. Each answer comes
+// within its bound. The bus is held by a call that waits for the interrupt
+// setup, which the bus does not answer, and each step goes on only once the
+// driver has the call before it waiting.
 static void
 __TestQueueBound(void)
 {
     static const uint8_t reg[2] = { 0x01, 0x00 };
     struct Background    holder;
     struct Background    waiters[8];
-    struct Answer        extra;
+    int                  tookBus = 0;
     int                  refusedByTime = 0;
     int                  i;
 
     __Start();
     atomic_store(&g_holdEnable, 1);
-    __StartBackground(&holder, 4);
-    __Sleep(200000);
-    for (i = 0; i < 8; i++) {
-        __StartBackground(&waiters[i], 4);
-    }
-    __Sleep(200000);
-    extra = __Call(TARGET, reg, 2, 4, 4);
-    assert(extra.Result == OS_EBUSY && extra.Seconds < 0.1);
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_HOLDER);
+    __StartWaiting(&holder);
 
+    // A fills its 4 places. Its fifth call is refused while 4 places are free.
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_A);
+    for (i = 0; i < 4; i++) {
+        __StartWaiting(&waiters[i]);
+    }
+    __ExpectRefused();
+
+    // B still gets places, up to 8 in all. Then a new caller is refused too.
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_B);
+    for (i = 4; i < 8; i++) {
+        __StartWaiting(&waiters[i]);
+    }
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_C);
+    __ExpectRefused();
+
+    // The holder runs out of time on the setup after 2 s. A waiting call
+    // gets the bus and waits for the setup in turn, the others run out of
+    // time on the bus after 4 s.
     assert(pthread_join(holder.Thread, NULL) == 0);
     assert(holder.Answer.Result == OS_ETIMEOUT);
     for (i = 0; i < 8; i++) {
@@ -2927,17 +3150,49 @@ __TestQueueBound(void)
         if (waiters[i].Answer.Result == OS_EBUSY) {
             assert(waiters[i].Answer.Seconds >= 3.9);
             refusedByTime++;
+        } else {
+            tookBus++;
         }
     }
-    assert(refusedByTime > 0);
+    assert(tookBus > 0 && refusedByTime > 0);
+
+    // Every place came back. Callers without credentials share one count:
+    // no source, the kernel's source without a principal, and a principal
+    // without the kernel's source.
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_HOLDER);
+    __StartWaiting(&holder);
+    __SetCaller(GRACHT_SECURITY_NONE, 0);
+    __StartWaiting(&waiters[0]);
+    __StartWaiting(&waiters[1]);
+    __SetCaller(GRACHT_SECURITY_KERNEL, 0);
+    __StartWaiting(&waiters[2]);
+    __SetCaller(GRACHT_SECURITY_NONE, CALLER_C);
+    __StartWaiting(&waiters[3]);
+    __SetCaller(GRACHT_SECURITY_NONE, 0);
+    __ExpectRefused();
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_A);
+    for (i = 4; i < 8; i++) {
+        __StartWaiting(&waiters[i]);
+    }
+    __SetCaller(GRACHT_SECURITY_KERNEL, CALLER_B);
+    __ExpectRefused();
+    __SetCaller(GRACHT_SECURITY_NONE, 0);
+
+    // The bus answers the setup, and every call runs.
     atomic_store(&g_holdEnable, 0);
+    assert(pthread_join(holder.Thread, NULL) == 0);
+    assert(holder.Answer.Result == OS_EOK);
+    for (i = 0; i < 8; i++) {
+        assert(pthread_join(waiters[i].Thread, NULL) == 0);
+        assert(waiters[i].Answer.Result == OS_EOK);
+    }
     for (i = 0; i < 100 && atomic_load(&g_enableInProgress); i++) {
         __Sleep(10000);
     }
-    __Sleep(50000);
     assert(__Call(TARGET, reg, 2, 4, 4).Result == OS_EOK);
     __Finish();
-    puts("Queue: a ninth waiting caller is refused at once, a caller waits at most 4 s for the bus");
+    puts("Queue: 8 waiting calls, 4 per caller, callers without credentials as one, "
+         "places come back after the bus or the time limit, a call waits at most 4 s");
 }
 
 int

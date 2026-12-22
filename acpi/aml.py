@@ -147,6 +147,12 @@ def release(mutex):
     return b'\x5b\x27' + mutex
 
 
+def sleep(milliseconds):
+    """Sleep: the method waits milliseconds. ACPICA sleeps at most 2 seconds
+    per Sleep (ACPI_MAX_SLEEP), so a longer wait takes several."""
+    return b'\x5b\x22' + integer(milliseconds)
+
+
 def reference(path):
     """A name used as a value, for example a link device in a _PRT entry or a
     named object that Store reads."""

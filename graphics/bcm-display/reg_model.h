@@ -22,9 +22,10 @@
 #define TEST_CSC_BYTES    0x40U
 #define TEST_HD_BYTES     0x80U
 
-#define TEST_MAX_CLOCK_CALLS 16U
-#define TEST_MAX_LOG_LINES   64U
-#define TEST_LOG_LINE_BYTES  200U
+#define TEST_MAX_CLOCK_CALLS   16U
+#define TEST_MAX_VID_CTL_WRITES 8U
+#define TEST_MAX_LOG_LINES     64U
+#define TEST_LOG_LINE_BYTES    200U
 
 struct TestRegModel;
 
@@ -90,12 +91,32 @@ struct TestRegModel {
     uint64_t             ClockExtraHz;
     bool                 PvVideoStuck;
 
+    // The SoC whose register layout the model follows (TestRegModelInit).
+    // The packet word and the packet status word of the HDMI block sit at
+    // different offsets on the two SoCs. With AutoReady the status word
+    // shows the slots the packet word switched on, so a wait for a packet
+    // slot ends at once. PacketSlotsStuck makes every slot read as still
+    // sending, whatever the packet word says, so the wait for an idle slot
+    // runs out.
+    enum BcmDisplaySoC   Soc;
+    bool                 PacketSlotsStuck;
+
+    // HD_VID_CTL (offset 0x44 of the HD block). HdVidCtlPulseBits holds the
+    // bits that act once when written and read back as 0, as the colour
+    // clear bit and the frame counter reset do on the BCM2711. With 0 the
+    // word keeps every written bit. HdVidCtlWrites holds the first
+    // TEST_MAX_VID_CTL_WRITES values written to the word, in order, and
+    // HdVidCtlWriteCount counts every write.
+    uint32_t             HdVidCtlPulseBits;
+    uint32_t             HdVidCtlWrites[TEST_MAX_VID_CTL_WRITES];
+    uint32_t             HdVidCtlWriteCount;
+
     struct TestWindowFault Fault;
     char                   LogLines[TEST_MAX_LOG_LINES][TEST_LOG_LINE_BYTES];
     uint32_t               LogCount;
 };
 
-void TestRegModelInit(struct TestRegModel* model);
+void TestRegModelInit(struct TestRegModel* model, enum BcmDisplaySoC soc);
 void TestRegModelDestroy(struct TestRegModel* model);
 void TestRegModelFillConfig(struct TestRegModel* model, struct BcmDisplayHwConfig* config);
 void TestRegModelLatchBcm2711(struct TestRegModel* model, uint32_t channel);

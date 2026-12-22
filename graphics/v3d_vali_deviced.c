@@ -1,7 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 /**
- * A stand-in for the device manager for the driver search of the V3D device
- * layer. See v3d_vali_deviced.h.
+ * A stand-in for the device manager for the driver search of Mesa for Vali.
+ * See v3d_vali_deviced.h.
  */
 #include "v3d_vali_deviced.h"
 #include "transport.h"
@@ -63,7 +63,7 @@ __AddEvent(
     _InOut_ uint32_t*                   count,
     _In_    uuid_t                      device,
     _In_    uuid_t                      driver,
-    _In_    uint8_t                     protocol)
+    _In_    uint16_t                    protocol)
 {
     assert(*count < V3D_TEST_DEVICED_MAX_EVENTS);
     list[*count].Device = device;
@@ -153,18 +153,18 @@ V3DTestDevicedDisconnect(
 
 void
 V3DTestDevicedAddDevice(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol)
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol)
 {
     __AddEvent(g_v3dTestDeviced.Devices, &g_v3dTestDeviced.DeviceCount, device, driver, protocol);
 }
 
 void
 V3DTestDevicedAddEarlyBroadcast(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol)
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol)
 {
     __AddEvent(g_v3dTestDeviced.EarlyBroadcasts, &g_v3dTestDeviced.EarlyBroadcastCount, device, driver, protocol);
 }
@@ -173,7 +173,7 @@ void
 V3DTestDevicedAddLateBroadcast(
     _In_ uuid_t   device,
     _In_ uuid_t   driver,
-    _In_ uint8_t  protocol,
+    _In_ uint16_t protocol,
     _In_ uint32_t afterMs)
 {
     __AddEvent(g_v3dTestDeviced.LateBroadcasts, &g_v3dTestDeviced.LateBroadcastCount, device, driver, protocol);
@@ -182,18 +182,18 @@ V3DTestDevicedAddLateBroadcast(
 
 void
 V3DTestDevicedBroadcast(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol)
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol)
 {
     assert(sys_device_event_protocol_device_all(g_v3dTestDeviced.Server, device, driver, protocol) == 0);
 }
 
 void
 V3DTestDevicedSendToClient(
-    _In_ uuid_t  device,
-    _In_ uuid_t  driver,
-    _In_ uint8_t protocol)
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint16_t protocol)
 {
     assert(g_v3dTestDeviced.ClientState == V3DTestDevicedClientConnected);
     assert(sys_device_event_protocol_device_single(g_v3dTestDeviced.Server, g_v3dTestDeviced.Client,
@@ -218,8 +218,8 @@ __BroadcastList(
 
 static int
 __Prepare(
-    _In_    void*                   data,
-    _InOut_ union v3d_vali_message* message)
+    _In_    void*               data,
+    _InOut_ union vali_message* message)
 {
     struct V3DTestDeviced* deviced = data;
 
@@ -273,7 +273,7 @@ __Receive(
     }
 }
 
-const struct v3d_vali_discovery_ops V3DTestDevicedOps = {
+const struct vali_driver_search_ops V3DTestDevicedOps = {
     .prepare = __Prepare,
     .receive = __Receive
 };
@@ -294,7 +294,7 @@ __Unexpected(
 void
 sys_device_get_devices_by_protocol_invocation(
     _In_ struct gracht_message* message,
-    _In_ const uint8_t          protocolId)
+    _In_ const uint16_t         protocolId)
 {
     uint32_t i;
 

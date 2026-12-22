@@ -63,6 +63,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <ddk/devices/acpi-evaluate.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
@@ -799,10 +800,27 @@ ctt_input_event_stats_single(
 // deviced and libddk fakes
 // ---------------------------------------------------------------------------
 
+// What the device's HID over I2C _DSM answers when the driver has deviced
+// evaluate it (OSIOCTLREQUEST_ACPI_EVALUATE). The firmware answers the
+// register only for the HID UUID, revision 1 and function 1, and a buffer
+// with a 0 byte for anything else, as the Zenbook's _DSM does.
+enum TestDsm {
+    DsmRegister,  // the integer REG_DESCRIPTOR
+    DsmMissing,   // the device has no _DSM: OS_ENOENT
+    DsmFails,     // the AML of the _DSM fails: OS_EDEVFAULT
+    DsmBuffer,    // a buffer, no integer
+    DsmTooLarge,  // the integer 0x10000
+    DsmNothing,   // the method returns nothing
+    DsmTimeout,   // the AML thread did not answer in time: OS_ETIMEOUT
+    DsmBusy       // another evaluation of the device runs: OS_EBUSY
+};
+
+static int g_dsmEvaluations;
+
 static struct {
     const char* Path;
     const char* Controller;
-    int         HasDescriptorRegister;
+    enum TestDsm Dsm;
     int         HasGpioPin;
     int         Routed;
     uint32_t    InterruptCount;
@@ -862,10 +880,6 @@ DeviceConnectionsQuery(
     answer->Index = index;
     answer->ConnectionCount = 1 + (g_bus.HasGpioPin ? 1 : 0) + (g_bus.SecondI2c ? 1 : 0);
     answer->InterruptCount = g_bus.InterruptCount;
-    if (g_bus.HasDescriptorRegister) {
-        answer->Flags = DEVICE_CONNECTIONS_HID_DESCRIPTOR;
-        answer->HidDescriptorAddress = REG_DESCRIPTOR;
-    }
     if (index == DEVICE_CONNECTIONS_DEVICE) {
         return OS_EOK;
     }
@@ -906,6 +920,69 @@ DeviceConnectionsQuery(
     return OS_EOK;
 }
 
+static int __TokenCount(void);
+
+// Answers the _DSM evaluation as deviced and the firmware would. The answer
+// is built with the builders of libddk, so it has the packed form deviced
+// writes, and the driver reads it with the real readers of libddk.
+static oserr_t
+__AnswerDsm(
+    _InOut_ struct DeviceAcpiEvaluateRequest* request,
+    _In_    size_t                            length)
+{
+    static const uint8_t hidUuid[16] = {
+        0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE
+    };
+    static const uint8_t zero = 0;
+    DeviceAcpiCall_t     answer;
+    DeviceAcpiValue_t    arguments[4];
+    const uint8_t*       uuid;
+    uint32_t             uuidLength;
+    uint64_t             revision;
+    uint64_t             function;
+    uint32_t             offset = 0;
+    int                  hidCall;
+
+    // The evaluation is part of the refusal checks: no transfer, no
+    // prepare and no interrupt line before it.
+    assert(length == sizeof(*request));
+    assert(__TokenCount() == 0 && g_prepares == 0 && !g_irqReserved);
+    g_dsmEvaluations++;
+
+    assert(request->Version == DEVICE_ACPI_EVALUATE_VERSION && !memcmp(request->Name, "_DSM", 4));
+    assert(request->Count == 4 && DeviceAcpiValuesCheck(request->Data, request->Length, 4) == OS_EOK);
+    for (int i = 0; i < 4; i++) {
+        assert(DeviceAcpiValueParse(&request->Data[offset], request->Length - offset, 1, &arguments[i]) == OS_EOK);
+        offset += arguments[i].Size;
+    }
+    assert(DeviceAcpiValueBuffer(&arguments[0], &uuid, &uuidLength) == OS_EOK);
+    assert(DeviceAcpiValueInteger(&arguments[1], &revision) == OS_EOK);
+    assert(DeviceAcpiValueInteger(&arguments[2], &function) == OS_EOK);
+    assert(arguments[3].Type == DEVICE_ACPI_VALUE_PACKAGE);
+    hidCall = uuidLength == 16 && !memcmp(uuid, hidUuid, 16) && revision == 1 && function == 1;
+
+    switch (g_bus.Dsm) {
+        case DsmMissing: return OS_ENOENT;
+        case DsmFails:   return OS_EDEVFAULT;
+        case DsmTimeout: return OS_ETIMEOUT;
+        case DsmBusy:    return OS_EBUSY;
+        default:         break;
+    }
+
+    assert(DeviceAcpiCallInitialize(&answer, "_DSM") == OS_EOK);
+    if (!hidCall || g_bus.Dsm == DsmBuffer) {
+        assert(DeviceAcpiCallAddBuffer(&answer, &zero, 1) == OS_EOK);
+    } else if (g_bus.Dsm == DsmTooLarge) {
+        assert(DeviceAcpiCallAddInteger(&answer, 0x10000) == OS_EOK);
+    } else if (g_bus.Dsm == DsmRegister) {
+        assert(DeviceAcpiCallAddInteger(&answer, REG_DESCRIPTOR) == OS_EOK);
+    }
+    request->Count = answer.Request.Count;
+    request->Length = answer.Request.Length;
+    memcpy(request->Data, answer.Request.Data, answer.Request.Length);
+    return OS_EOK;
+}
+
 oserr_t
 OSDeviceIOCtl(
     _In_ uuid_t              deviceID,
@@ -915,7 +992,11 @@ OSDeviceIOCtl(
 {
     struct DeviceInterruptSourceQuery* query = buffer;
 
-    assert(deviceID == DEVICE_ID && request == OSIOCTLREQUEST_INTERRUPT_QUERY && length == sizeof(*query));
+    assert(deviceID == DEVICE_ID);
+    if (request == OSIOCTLREQUEST_ACPI_EVALUATE) {
+        return __AnswerDsm(buffer, length);
+    }
+    assert(request == OSIOCTLREQUEST_INTERRUPT_QUERY && length == sizeof(*query));
     // The bus refuses a query with fields set.
     assert(query->Kind == 0 && query->ControllerID == 0 && query->Line.Line == 0 && query->Line.AcpiConform == 0);
     assert(query->Index < g_bus.InterruptCount + (g_bus.Routed ? 1U : 0U));
@@ -1608,7 +1689,8 @@ __Reset(void)
 
     g_bus.Path = "\\_SB_.ECKB";
     g_bus.Controller = "\\_SB_.IC20";
-    g_bus.HasDescriptorRegister = 1;
+    g_bus.Dsm = DsmRegister;
+    g_dsmEvaluations = 0;
     g_bus.HasGpioPin = 1;
     g_bus.Routed = 1;
     g_bus.InterruptCount = 0;
@@ -1712,6 +1794,10 @@ __TestKeyboard(void)
     __Reset();
     __Register();
     __WaitQuiet();
+
+    // The driver had deviced evaluate the _DSM once, before any transfer
+    // (__AnswerDsm checks that), and read the register it answered.
+    assert(g_dsmEvaluations == 1);
 
     // HID descriptor, SET_POWER(ON), RESET and its answer, SET_POWER(ON)
     // again, the report descriptor, then the first round of reads, which
@@ -2170,10 +2256,47 @@ __TestRefusals(void)
     __Register();
     __CheckRefused("interrupt line 0 (GSIV 751) is level triggered");
 
+    // The _DSM answers that give no register (as the walk of the bus left
+    // the register out before) and the answers about the request itself.
+    // Each is refused with one line before anything is taken.
     __Reset();
-    g_bus.HasDescriptorRegister = 0;
+    g_bus.Dsm = DsmMissing;
     __Register();
-    __CheckRefused("the bus has no HID descriptor register for it");
+    __CheckRefused("HID 23: \\_SB_.ECKB: it has no _DSM, so the register of its HID descriptor is not known");
+    assert(g_dsmEvaluations == 1);
+
+    __Reset();
+    g_bus.Dsm = DsmFails;
+    __Register();
+    __CheckRefused("its HID _DSM failed (deviced logs the AML error)");
+
+    __Reset();
+    g_bus.Dsm = DsmBuffer;
+    __Register();
+    __CheckRefused("its HID _DSM answered no 16-bit register (value type 3)");
+
+    __Reset();
+    g_bus.Dsm = DsmTooLarge;
+    __Register();
+    __CheckRefused("its HID _DSM answered no 16-bit register (value type 1)");
+
+    __Reset();
+    g_bus.Dsm = DsmNothing;
+    __Register();
+    __CheckRefused("its HID _DSM answered no 16-bit register (value type 0)");
+
+    // No retry: the start refuses the device, as for a failed connections
+    // request.
+    __Reset();
+    g_bus.Dsm = DsmTimeout;
+    __Register();
+    __CheckRefused("evaluating its HID _DSM failed (6)");
+    assert(g_dsmEvaluations == 1);
+
+    __Reset();
+    g_bus.Dsm = DsmBusy;
+    __Register();
+    __CheckRefused("evaluating its HID _DSM failed (10)");
 
     __Reset();
     g_bus.ControllerDriver = UUID_INVALID;
@@ -2188,7 +2311,8 @@ __TestRefusals(void)
     __WaitQuiet();
     assert(I2CHidDeviceServes(DEVICE_ID) && g_irqIndex == 0);
     __Unregister();
-    puts("I2C HID: no route, no interrupt, a level line and no controller driver are refused with one line");
+    puts("I2C HID: no route, no interrupt, a level line, no usable _DSM answer and no controller driver are "
+         "refused with one line");
 }
 
 static void*

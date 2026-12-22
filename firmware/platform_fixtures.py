@@ -148,6 +148,13 @@ def controllers(t):
     t.prop('reg', cells(0x4100, 0x40))
     t.prop('resets', cells(210, 1))
     t.end()
+    # Names a GPIO line of a controller with three cells, which deviced cannot
+    # name, so its plan does not decode.
+    t.begin('odd-line@4200')
+    t.prop('compatible', string('test,odd-line'))
+    t.prop('reg', cells(0x4200, 0x40))
+    t.prop('reset-gpios', cells(208, 1, 2, 3))
+    t.end()
     # GPIO line references. "lines" has no compatible, so it is not published.
     t.begin('lines')
     t.prop('enable-gpios', cells(203, 4, 1))
@@ -258,6 +265,161 @@ def firmware_nodes(t):
     t.prop('compatible', string('test,huge'))
     t.prop('reg', cells(0x6100, 0x40))
     t.prop('blob', bytes(33000))
+    t.end()
+    firmware_subtrees(t)
+
+
+def firmware_subtrees(t):
+    """Nodes for descriptions with the nodes below the device (depth 1 to 3).
+
+    mac-direct@6200 is shaped like the RP1 Ethernet MAC of the Raspberry Pi 5:
+    its PHY is a direct child, named by phy-handle, and a second PHY is
+    disabled. mac-mdio@6300 is shaped like the GENET of the Raspberry Pi 4:
+    its PHY sits below an MDIO child, and the PHY has two levels of nodes
+    below it, so depth 3 stops one level short of the last. A disabled child
+    has a child of its own. wide@6400 fits the limit alone but not with its
+    children. bad-cells@6500 has a child whose "#address-cells" is not one
+    cell. Both children of twins@6600 hold the same phandle.
+    """
+    t.begin('mac-direct@6200')
+    t.prop('compatible', string('test,mac-direct'))
+    t.prop('reg', cells(0x6200, 0x40))
+    t.prop('#address-cells', cells(1))
+    t.prop('#size-cells', cells(0))
+    t.prop('phy-mode', string('rgmii-id'))
+    t.prop('phy-handle', cells(240))
+    t.prop('local-mac-address', bytes([2, 0, 0, 0, 0, 1]))
+    t.begin('ethernet-phy@1')
+    t.prop('reg', cells(1))
+    t.prop('max-speed', cells(100))
+    t.prop('phandle', cells(240))
+    t.end()
+    t.begin('ethernet-phy@3')
+    t.prop('reg', cells(3))
+    t.prop('status', string('disabled'))
+    t.end()
+    t.end()
+    t.begin('mac-mdio@6300')
+    t.prop('compatible', string('test,mac-mdio'))
+    t.prop('reg', cells(0x6300, 0x80))
+    t.prop('#address-cells', cells(1))
+    t.prop('#size-cells', cells(1))
+    t.prop('phy-mode', string('rgmii-rxid'))
+    t.prop('phy-handle', cells(241))
+    t.begin('mdio@14')
+    t.prop('compatible', string('test,mdio'))
+    t.prop('reg', cells(0x14, 0x8))
+    t.prop('#address-cells', cells(1))
+    t.prop('#size-cells', cells(0))
+    t.begin('ethernet-phy@1')
+    t.prop('reg', cells(1))
+    t.prop('linux,phandle', cells(241))
+    t.begin('leds')
+    t.prop('#address-cells', cells(1))
+    t.prop('#size-cells', cells(0))
+    t.begin('led@0')
+    t.prop('reg', cells(0))
+    t.end()
+    t.end()
+    t.end()
+    t.end()
+    t.begin('off')
+    t.prop('status', string('disabled'))
+    t.begin('inner')
+    t.prop('status', string('okay'))
+    t.end()
+    t.end()
+    t.end()
+    t.begin('wide@6400')
+    t.prop('compatible', string('test,wide'))
+    t.prop('reg', cells(0x6400, 0x40))
+    for i in range(3):
+        t.begin(f'part@{i}')
+        t.prop('reg', cells(i, 4))
+        t.prop('blob', bytes(12000))
+        t.end()
+    t.end()
+    t.begin('bad-cells@6500')
+    t.prop('compatible', string('test,bad-cells'))
+    t.prop('reg', cells(0x6500, 0x40))
+    t.begin('broken')
+    t.prop('#address-cells', bytes(3))
+    t.end()
+    t.end()
+    t.begin('twins@6600')
+    t.prop('compatible', string('test,twins'))
+    t.prop('reg', cells(0x6600, 0x40))
+    for name in ['a', 'b']:
+        t.begin(name)
+        t.prop('phandle', cells(242))
+        t.end()
+    t.end()
+    gpio_lines(t)
+
+
+def gpio_lines(t):
+    """Nodes for the GPIO lines that a driver sets itself.
+
+    gpio@6700 is a GPIO controller (phandle 243). It names a line of its own
+    and has a hog, so its own plan has no line. lined@6800 names lines of it
+    on its own node (one active high, one active low, one that the regulator
+    reg-line drives), on its child phy@1 and three levels down on c. The line
+    of the disabled child off, the line of d four levels down and the line of
+    its own controller sub@0 are no lines of its plan.
+    """
+    t.begin('gpio@6700')
+    t.prop('compatible', string('test,line-gpio'))
+    t.prop('reg', cells(0x6700, 0x40))
+    t.prop('gpio-controller', b'')
+    t.prop('#gpio-cells', cells(2))
+    t.prop('ready-gpios', cells(243, 9, 0))
+    t.prop('phandle', cells(243))
+    t.begin('hog')
+    t.prop('gpio-hog', b'')
+    t.prop('gpios', cells(4, 0))
+    t.prop('output-high', b'')
+    t.end()
+    t.end()
+    t.begin('reg-line')
+    t.prop('compatible', string('regulator-fixed'))
+    t.prop('regulator-name', string('line'))
+    t.prop('gpios', cells(243, 10, 0))
+    t.prop('enable-active-high', b'')
+    t.prop('phandle', cells(245))
+    t.end()
+    t.begin('lined@6800')
+    t.prop('compatible', string('test,lined'))
+    t.prop('reg', cells(0x6800, 0x40))
+    t.prop('#address-cells', cells(1))
+    t.prop('#size-cells', cells(0))
+    t.prop('reset-gpios', cells(243, 1, 0))
+    t.prop('enable-gpios', cells(243, 2, 1))
+    t.prop('power-gpios', cells(243, 10, 0))
+    t.prop('relay-gpios', cells(244, 0, 0))
+    t.begin('phy@1')
+    t.prop('reg', cells(1))
+    t.prop('reset-gpios', cells(243, 3, 1))
+    t.end()
+    t.begin('off')
+    t.prop('status', string('disabled'))
+    t.prop('reset-gpios', cells(243, 5, 0))
+    t.end()
+    t.begin('sub@0')
+    t.prop('reg', cells(0))
+    t.prop('gpio-controller', b'')
+    t.prop('#gpio-cells', cells(2))
+    t.prop('phandle', cells(244))
+    t.end()
+    t.begin('a')
+    t.begin('b')
+    t.begin('c')
+    t.prop('y-gpios', cells(243, 7, 0))
+    t.begin('d')
+    t.prop('x-gpios', cells(243, 6, 0))
+    t.end()
+    t.end()
+    t.end()
+    t.end()
     t.end()
 
 

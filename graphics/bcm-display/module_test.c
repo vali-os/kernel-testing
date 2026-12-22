@@ -473,6 +473,34 @@ __TestFrameInterruptsAreCounted(void)
     ModuleHostDestroy(&device);
 }
 
+/**
+ * The backend's share calls reach the storage functions with the module's
+ * image record and the token display-common kept, and refuse a missing
+ * record without a call.
+ */
+static void
+__TestShareCallsReachStorage(void)
+{
+    struct BcmDisplayDevice      device;
+    struct BcmDisplayImage       image = { 0 };
+    struct DisplayImageStorage   storage = { .Storage = &image };
+    struct DisplayImageStorage   empty = { 0 };
+    const struct DisplayBackend* backend;
+    GrantToken_t                 token;
+
+    __ServiceSetUp(&device);
+    backend = ModuleHostDisplayBackend();
+    assert(backend->Ops->ShareImage(backend->Device, &empty, &token) == OS_EINVALPARAMS);
+    assert(ModuleHostCount(HostStorageShare, false, 0) == 0U);
+    assert(backend->Ops->ShareImage(backend->Device, &storage, &token) == OS_EOK);
+    assert(ModuleHostCount(HostStorageShare, true, (uint64_t)(uintptr_t)&image) == 1U);
+    assert(token.ControlHandleID == 404U);
+    assert(backend->Ops->UnshareImage(backend->Device, &storage, &token) == OS_EOK);
+    assert(ModuleHostCount(HostStorageUnshare, true, 404U) == 1U);
+    assert(BcmDisplayServiceStop(&device) == OS_EOK);
+    ModuleHostDestroy(&device);
+}
+
 int
 main(void)
 {
@@ -482,6 +510,7 @@ main(void)
     __TestStopRetryStopsEachNodeOnce();
     __TestUntakenListIsReported();
     __TestFrameInterruptsAreCounted();
+    __TestShareCallsReachStorage();
     printf("module_test: PASSED\n");
     return 0;
 }

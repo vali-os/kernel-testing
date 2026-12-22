@@ -8,6 +8,28 @@ python3 testing/sdtransfer_image.py --program displaytest \
     --build build/rpi4 --output build/rpi4-displaytest.img
 ```
 
+A service gets no command line, so `--arguments` builds the mode into the
+program as the text `DISPLAYTEST_ARGUMENTS`. There are four modes.
+
+In every mode the reply of `open` carries the token of the session handle
+(`docs/display-session-end-design.md`). The program imports it at once and
+keeps the handle until it ends, so the display module ends its session when
+the program is gone. The log shows one line for it after the line that
+found the device:
+
+```text
+displaytest: session handle <id> imported, the session ends with this process
+```
+
+A token that cannot be converted ends the run with `displaytest: FAIL
+converting the session token of export <id>: <status>`, a failed import with
+`displaytest: FAIL OSHandleImport of the session token of export <id>:
+<status>`. In both cases the program then closes the session again.
+
+## color-bars (the default)
+
+`--arguments color-bars`, or no `--arguments` at all.
+
 On boot, `displaytest` finds the `display` protocol through `deviced`, opens a control session, creates two 1920x1080 `XRGB8888` images, paints image 0 solid red and image 1 with 8-bar SMPTE color bars, applies image 0, flips to image 1, waits for `presented` and `released` events, and keeps the color bars visible on HDMI0.
 
 Expected serial log line on success:
@@ -15,3 +37,325 @@ Expected serial log line on success:
 ```text
 displaytest: PASS color bars active on HDMI0
 ```
+
+## gpu-present
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments gpu-present \
+    --build build/rpi4 --output build/rpi4-displaytest-gpu.img
+```
+
+This mode checks stage 1 of `docs/display-render-wait-design.md`: the
+graphics service attaches a display image and the V3D renders into it. It
+runs on the Raspberry Pi 4 and on the Compute Module 5. It cannot run in
+QEMU, which has neither a scaler nor a V3D.
+
+1. As above, up to image 0 shown solid red.
+2. The CPU paints image 1 dark blue (`0x00102040`). The program asks the
+   display module for the shared token of image 1 (`share_image`).
+3. The program finds the `graphics` protocol through `deviced`, opens a
+   graphics session, checks feature bit 5 (imported buffers) and imports the
+   shared token (`import_buffer`). It maps the image for the GPU.
+4. It sends 16 list jobs. Each clears one tile of 64 by 64 pixels to
+   `0x8040C020`, which an `XRGB8888` pixel shows as green. Together they make
+   a square of 256 by 256 pixels in the middle of the image, at (832,384) on
+   1920x1080.
+5. It waits for all jobs itself with one `wait_jobs`, the client wait of the
+   earlier proposal (section 5.0 of the render wait design). The display
+   module does not wait for rendering yet.
+6. It checks every pixel through its own mapping of image 1: green inside the
+   square, dark blue outside. Then it closes the graphics session.
+7. It presents image 1 and waits for `presented` and `released`, as the
+   color bars mode does.
+
+The GPU part is in `gpu_present.c`. It uses the calls, the result lines and
+the release of the V3D board test (`testing/target/v3dtest`), and the render
+list of its clear test written for a tile inside a larger image
+(`V3dClearBuildListsWithStride`). Its lines start with `displaytest-gpu:`.
+
+Expected serial log lines on success, in this order (the addresses and
+numbers in the middle lines vary):
+
+```text
+displaytest: starting, arguments "gpu-present"
+displaytest: image 0 (solid red) presented
+displaytest: image 1 shared, token export <id>
+displaytest: found graphics device <id> on driver <id>
+displaytest-gpu: describe-device: ...
+displaytest-gpu: create-buffers: ok, imported image of 8294400 bytes, lists 131072 bytes
+displaytest-gpu: map-buffers: ok, image at GPU address 0x..., lists at 0x..., square at (832,384)
+displaytest-gpu: write-list: ok, 16 tiles, render list ... bytes and tile list ... bytes each
+displaytest-gpu: submit: ok, 16 list jobs, requests 1 to 16
+displaytest-gpu: wait: ok, every job up to request 16 ended ... us after the last one was sent
+displaytest-gpu: compare: square corners 0x8040c020 0x8040c020 0x8040c020 0x8040c020, outside 0x00102040, ...
+displaytest-gpu: compare: ok, the square of 256x256 pixels holds 0x8040c020 and the other 2008064 pixels 0x00102040
+displaytest-gpu: PASS
+displaytest: PASS gpu-present image rendered by the V3D active on HDMI0
+```
+
+The screen then shows a green square in the middle of a dark blue picture.
+
+A failure ends with `displaytest-gpu: FAIL at <step>: <reason>` and
+`displaytest: FAIL gpu-present: the GPU did not render image 1`, or with a
+`displaytest: FAIL` line of the display steps. Each step logs why. A
+`compare` failure names the first wrong pixel. When the square is missing
+altogether, the V3D did not write the image. When it is there but in the
+wrong place or with stripes, the stride or the address of the store is
+wrong.
+
+The host test `graphics-displaytest-gpu` (`testing/graphics`) runs the GPU
+part unchanged against the V3D module on the register model, with a GPU
+stand-in that checks each job's lists and writes the tile.
+
+## gpu-render-wait
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments gpu-render-wait \
+    --build build/rpi4 --output build/rpi4-displaytest-render-wait.img
+```
+
+This mode checks stage 4 of `docs/display-render-wait-design.md`: the
+display module waits for the GPU jobs that render an image, and the program
+does not. It runs on the Raspberry Pi 4 and on the Compute Module 5, and not
+in QEMU.
+
+1. The program opens the display with contract version 2 and reads the
+   device (`get_device`). The device must report version 2 or later and
+   bit 0 of `Features`, the wait on rendering. Since the session handle the
+   display module reports version 3.
+2. As in gpu-present: image 0 is shown solid red, the CPU paints image 1
+   dark blue, the program asks for the shared token of image 1, finds the
+   `graphics` protocol, opens a graphics session, imports the token, maps the
+   image for the GPU and writes the lists of the 16 tiles. No job is sent
+   yet.
+3. It ties image 1 to the graphics device (`attach_render_source`) and
+   waits for `render_source_ready` with status 0. The display module has
+   then mapped the progress record of the program's graphics session.
+4. It sends the 16 list jobs and does not wait for them.
+5. It presents image 1 at once with `present_rendered` and the request ID of
+   the last job as the render point. The display module holds the present
+   while a job runs, and its worker gives it to the scaler once every job up
+   to that request has ended.
+6. When `presented` comes for image 1, the program asks the graphics driver
+   without waiting whether every job up to the render point has ended
+   (`wait_jobs` with a deadline of zero), then checks every pixel through its
+   own mapping, as gpu-present does. Then it closes the graphics session.
+
+Expected serial log lines on success, in this order (numbers vary):
+
+```text
+displaytest: starting, arguments "gpu-render-wait"
+displaytest: found device <id> on driver <id>
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: the display waits on rendering: version 3, features 0x1
+displaytest: image 0 (solid red) presented
+displaytest: image 1 shared, token export <id>
+displaytest: found graphics device <id> on driver <id>
+displaytest-gpu: describe-device: ...
+displaytest-gpu: create-buffers: ok, imported image of 8294400 bytes, lists 131072 bytes
+displaytest-gpu: map-buffers: ok, image at GPU address 0x..., lists at 0x..., square at (832,384)
+displaytest-gpu: write-list: ok, 16 tiles, render list ... bytes and tile list ... bytes each
+bcm-display: image 2 of session 1 follows the progress record of graphics device <id> (session generation <n>)
+displaytest: image 1 follows the jobs of graphics device <id>
+displaytest-gpu: submit: ok, 16 list jobs, requests 1 to 16
+displaytest: image 1 presented with render point 16, <n> us after present_rendered answered
+displaytest-gpu: ended: ok, every job up to request 16 had ended when the image was shown
+displaytest-gpu: compare: square corners 0x8040c020 0x8040c020 0x8040c020 0x8040c020, outside 0x00102040, ...
+displaytest-gpu: compare: ok, the square of 256x256 pixels holds 0x8040c020 and the other 2008064 pixels 0x00102040
+displaytest-gpu: release: ...
+displaytest-gpu: PASS
+displaytest: PASS gpu-render-wait image shown by the display module after the V3D jobs ended
+```
+
+The line of `bcm-display` comes from the display module. As two programs
+write to the log, it may also come just after the line that follows it
+above. Since stage 5 the module logs one more line when it held the present
+and a wake of the progress record ended its wait, before the `presented`
+line, once for the life of the module:
+
+```text
+bcm-display: render wait for image 2 of session 1, graphics device <id>: a wake of the progress record ended the wait, held presents follow the record from now on
+```
+
+That line shows that the futex path ran. It is missing when the jobs ended
+before the present came, and when the record changed between the module's
+reading and its wait, which ends the wait at once. No line of the module may
+say `the worker polls held presents every 16 ms from now on`, which means
+that a futex call failed and the module went back to polling. The image and session numbers in it are the slots display-common gave
+the images. No line
+of the display module may say that an image was shown before its jobs ended
+(`display: image ... is shown on output 0 before job ... ended`). That
+warning means the module waited 2 seconds or found the graphics session no
+longer open, and showed the image anyway. The screen then shows a green
+square in the middle of a dark blue picture, as in gpu-present.
+
+A failure ends with `displaytest-gpu: FAIL at <step>: <reason>` and
+`displaytest: FAIL gpu-render-wait: the display module did not show the
+finished image 1`, or with a `displaytest: FAIL` line of the display steps.
+A device without the wait on rendering fails at once with `displaytest: FAIL
+the display cannot wait on rendering`. A failed attach gives `displaytest:
+FAIL render_source_ready for image slot <n> returned <status>`, and the
+display module logs why, with a line that starts `bcm-display: image`.
+
+What the checks can prove:
+
+- `ended: ok` shows that every job had ended at the moment the program
+  asked, which is after `presented`. The graphics service answers this
+  question from the same knowledge as the progress record. A display module
+  that showed the image too early is caught only when a job still ran when
+  the program asked. The 16 jobs take far less than a frame, so an early
+  present is likely to go unseen. A failure of this line always means an
+  early present.
+- `compare: ok` shows that the image the program checks holds every tile
+  the GPU wrote. It does not show what the scaler read when it took the
+  list. Only the screen shows that.
+- The time in the `presented` line counts from the answer to
+  `present_rendered` to the frame time of the list the scaler took. When
+  the jobs had not ended at the present, it included up to one worker
+  period (16 ms) of polling in stage 4 (26199 us on the Compute Module 5).
+  Since stage 5 the record's wake ends the module's wait, so it holds the
+  rest of the rendering, the wake and up to one frame.
+- That the display module held the present at all can only be seen from
+  that time: the jobs can end before the present arrives, and the module
+  then shows the image in the request as `present` would.
+
+The host test `graphics-displaytest-gpu` (`testing/graphics`) runs the parts
+of this mode unchanged against the V3D module on the register model. It
+checks that the preparation sends no job, that the jobs go out without a
+wait of the program, and that the check of the ended jobs fails when it is
+asked before the jobs ended.
+
+## session-end
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments session-end \
+    --build build/rpi4 --output build/rpi4-displaytest-session-end.img
+```
+
+This mode checks E5 of `docs/display-session-end-design.md`: the control
+session of a client that ends without `close` goes to the next client. It
+runs on the Raspberry Pi 4 and on the Compute Module 5, and not in QEMU,
+which has no scaler, so the display module serves no session there.
+
+The program starts a second process of itself, the child, from
+`/initfs/services/displaytest.dll` with the arguments `--api-path
+/service/displaytest-child-<case> --session-end-child <case>`. It gives the child
+`display-control` and asks processd for its `child_exited` event. processd
+gives a capability to a child only when the spawner holds `grant-control`
+(`PmAuthorizeSpawn` in `services/processd/process.c`), so the image of this
+mode holds `displaytest-session-end.yaml` as the program's manifest, which
+gives both. The other modes keep `displaytest.yaml`.
+
+Two cases run one after the other:
+
+1. Case `exit`. The child finds the display, opens the control session with
+   version 3, imports its session handle, shows a blue picture
+   (`0x000000FF`) and ends with `exit(0)`, without `close` and with its
+   handle open.
+2. The program waits for `child_exited` (40 seconds at most) and checks that
+   the child exited with code 0 and no crash report. Then it tries to open
+   the control session every 20 ms, while `open` answers `EBUSY`, for 3
+   seconds at most. It imports its handle, shows a green picture
+   (`0x0000FF00`), then closes its session and its handle.
+3. Case `crash`. As case `exit`, but the child shows a magenta picture
+   (`0x00FF00FF`) and ends with `abort()`. The C library sends processd a
+   crash report and then reports exit code 1, so `child_exited` must say
+   `crashed`.
+4. The program opens again as in step 2, shows its green picture and keeps
+   it.
+
+The program never opens while the child runs, as an open before the
+child's would take control from it.
+
+Expected serial log lines on success, in this order. The lines of the
+child come from another process and can come between the program's lines.
+The child's steps that it shares with the program (finding the device, the
+session handle, the mode, the picture) log with `displaytest:` as well.
+
+```text
+displaytest: starting, arguments "session-end"
+displaytest: found device <id> on driver <id>
+displaytest: session-end case exit: starting the child
+displaytest: started the child as process <id>, group <id>
+displaytest-child: case exit: starting
+displaytest: found device <id> on driver <id>
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: picture 0x000000ff presented
+displaytest-child: case exit: picture shown, ending with exit(0) and without close
+display: session 1 ends, its client closed the session handle
+displaytest: session-end case exit: processd reported the end of the child: exit code 0, exited
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: session-end case exit: control session open <n> ms after the child ended (<n> tries)
+displaytest: picture 0x0000ff00 presented
+displaytest: session-end case exit: passed, the program shows its picture
+displaytest: control session closed, and its handle
+displaytest: session-end case crash: starting the child
+displaytest: started the child as process <id>, group <id>
+displaytest-child: case crash: starting
+displaytest: found device <id> on driver <id>
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: picture 0x00ff00ff presented
+displaytest-child: case crash: picture shown, ending with abort() and without close
+display: session <n> ends, its client closed the session handle
+displaytest: session-end case crash: processd reported the end of the child: exit code 1, crashed
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: session-end case crash: control session open <n> ms after the child ended (<n> tries)
+displaytest: picture 0x0000ff00 presented
+displaytest: session-end case crash: passed, the program shows its picture
+displaytest: PASS session-end: the control session of a child that ended by exit and by a crash went to the program
+```
+
+The `display:` lines come from display-common in the display module. In
+the case `exit` that line can also come before the `child_exited` line,
+when the C library closes the child's handles before processd sends the
+event. After `abort()` the crash handler of the C library logs its own lines
+and processd writes a crash report of the child, which belong to a pass of
+this case. The screen shows blue, green, magenta and green, and keeps green.
+
+A failure ends with one `FAIL` line that names the case:
+
+- `displaytest: FAIL session-end case <case>: starting the child returned
+  <status>`, after `displaytest: starting /initfs/services/displaytest.dll
+  with "<arguments>" failed: <status>`. `OS_EPERMISSIONS` there means that
+  the program does not hold `grant-control`: the image was built with
+  `displaytest.yaml`.
+- `displaytest: FAIL session-end case <case>: no child_exited for process
+  <id> within 40 s: <status>`. processd never reported the child's end.
+- `displaytest: FAIL session-end case exit: the child ended with exit code
+  <n>, not with exit(0) after its picture` and `displaytest: FAIL
+  session-end case crash: the child ended with exit code <n> and no crash
+  report, not with abort() after its picture`. The child failed before its
+  picture, and its own `displaytest-child: FAIL` line says why.
+- `displaytest: FAIL session-end case <case>: the control session of the
+  child still lived <n> ms after it ended`. The display module did not end
+  the session of the closed handle. This is the line a module without the
+  session handle gives.
+- `displaytest: FAIL session-end case <case>: open returned <status>`,
+  `...: showing the program's picture returned <status>` and `displaytest:
+  FAIL session-end: closing the program's session returned <status>`.
+
+What the checks can prove:
+
+- The `control session open` line shows that the display module ended the
+  child's session after the child was gone, without `close` and without a
+  disconnect, as gracht sees no disconnect on Vali. The time in it counts
+  from the `child_exited` event, which processd sends just before it lets go
+  of the child's process, which closes the child's handles.
+- The case `crash` shows that a child that ends by `abort()` reaches
+  processd's reported state and loses its handles, as `child_exited` came
+  with `crashed`. A process that the kernel ends without the C library, or
+  that fails before the C library knows its process ID, never reaches it
+  (`protocols/process.gr`), and this test does not cover that.
+
+The host test `graphics-displaytest-session-end` (`testing/graphics`) runs
+`session_end.c` unchanged against a script that stands in for processd, the
+child and the display module. It checks the order of the steps, that the
+program does not open before `child_exited`, the pause and the limit of the
+tries, every `FAIL` line, the child's end of each case and its command line.
+It cannot show that processd reports a crash, that the kernel closes the
+child's handles, or that the display module ends the session.

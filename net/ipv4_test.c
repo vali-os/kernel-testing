@@ -887,12 +887,16 @@ TestIpv4Drops(void)
     NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
     CHECK(icmp.EchoRequests == 1 && icmp.EchoToBroadcast == 1 && icmp.RepliesAccepted == 0);
 
-    // TCP has no handler yet.
+    // TCP gets it, and drops it without an answer since it is no TCP segment.
     length = MakeIpv4(frame, g_peerAddress, g_ourAddress, NET_IP_PROTOCOL_TCP, 0, message, messageLength);
     Offer(fixture, frame, length);
 
+    // SCTP (132) has no handler.
+    length = MakeIpv4(frame, g_peerAddress, g_ourAddress, 132, 0, message, messageLength);
+    Offer(fixture, frame, length);
+
     NetIpv4GetStats(fixture->Modules.Ipv4, &stats);
-    CHECK(stats.Received == 15 && stats.Delivered == 1);
+    CHECK(stats.Received == 16 && stats.Delivered == 2);
     CHECK(stats.Dropped[NET_IPV4_DROP_TRUNCATED] == 2);
     CHECK(stats.Dropped[NET_IPV4_DROP_VERSION] == 1);
     CHECK(stats.Dropped[NET_IPV4_DROP_LENGTH] == 2);

@@ -707,13 +707,36 @@ __TestDomainMembership(MSContextSecurity_t* service, MSContextSecurity_t* driver
     secondBinding = __BindAttachment(manager, &request);
     assert(__FindTestAttachment(manager, first)->RecoveryGroup == __FindTestAttachment(manager, second)->RecoveryGroup);
     assert(DMAManagerRemoveAttachment(manager, second) == OS_EBUSY);
+
+    // The first member's binding goes. The second member is still bound, so
+    // the domain keeps its owner and another principal is refused on the
+    // first member, which has no owner of its own any more.
     assert(DestroyHandleInContext(driver, firstBinding.Handle) == OS_EOK);
+    __Drain();
+    __AckDomainEvents(manager);
+    assert(__FindTestAttachment(manager, first)->Binding.OwnerSecurityID == 0);
+    assert(domain->OwnerSecurityID == driver->GlobalHandleID);
+    request.Attachment = first;
+    request.Principal = otherDriver->GlobalHandleID;
+    assert(DMAManagerPrepareBinding(manager, &request, &registration, &result) == OS_EPERMISSIONS);
+
+    // The last bound member's binding goes, and the domain forgets its owner.
+    // Another principal then binds and becomes the owner of both.
     assert(DestroyHandleInContext(driver, secondBinding.Handle) == OS_EOK);
     __Drain();
     __AckDomainEvents(manager);
-    request.Principal = otherDriver->GlobalHandleID;
+    assert(domain->OwnerSecurityID == 0);
+    request.Attachment = second;
+    secondBinding = __BindAttachment(manager, &request);
+    assert(domain->OwnerSecurityID == otherDriver->GlobalHandleID);
+    request.Attachment = first;
+    request.Principal = driver->GlobalHandleID;
     request.RequestId++;
     assert(DMAManagerPrepareBinding(manager, &request, &registration, &result) == OS_EPERMISSIONS);
+    assert(DestroyHandleInContext(otherDriver, secondBinding.Handle) == OS_EOK);
+    __Drain();
+    __AckDomainEvents(manager);
+    assert(domain->OwnerSecurityID == 0);
     assert(DMAManagerRemoveAttachment(manager, second) == OS_EOK && domain->Members == 1);
     request.Principal = driver->GlobalHandleID;
     request.Attachment = first;

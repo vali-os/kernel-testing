@@ -24,6 +24,7 @@ driver="$root/modules/eth/rp1-gem"
 clang "${flags[@]}" "$root/testing/ethernet/rp1_gem_test.c" "$root/testing/ethernet/logging.c" \
     "$root/modules/eth/common/mdio.c" "$driver/axi.c" "$driver/controller.c" "$driver/diagnostics.c" "$driver/link.c" \
     "$driver/mac.c" "$driver/mdio.c" "$driver/process.c" "$driver/queues.c" "$driver/transfer.c" \
+    "$root/modules/eth/common/firmware-reset.c" "$root/testing/ethernet/reset_fake.c" \
     -Wl,--gc-sections -o "$temporary/rp1-gem"
 "$temporary/rp1-gem"
 # The interrupt code reads the real I/O set and descriptor headers, which the

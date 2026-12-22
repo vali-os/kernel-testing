@@ -1,0 +1,15 @@
+# Service manifest of the display board test in its session-end mode
+# (testing/target/displaytest/README.md). testing/sdtransfer_image.py puts it
+# into the image in place of displaytest.yaml for --arguments session-end
+# only, under the name displaytest.yaml.
+service:
+  # API path registered by the service.
+  path: /service/displaytest
+
+  capabilities:
+    # Required to open a control session on the display contract.
+    - display-control
+    # Required to start the child with display-control. processd gives a
+    # capability to a child only when the spawner holds grant-control
+    # (PmAuthorizeSpawn in services/processd/process.c).
+    - grant-control

@@ -12,6 +12,7 @@
 #include <v3d_vali.h>
 #include <graphics/shm_storage.h>
 #include <graphics/v3d_protocol.h>
+#include <os/memory.h>
 #include <aio.h>
 #include <assert.h>
 #include <errno.h>
@@ -122,8 +123,9 @@ static const struct GraphicsMemoryOps g_memory = {
     .Unbind = __Unbind
 };
 
-/** The SHM storage table without client view callbacks. */
+/** The SHM storage table without client view callbacks, or without Import. */
 static struct GraphicsStorageOps g_storageWithoutViews;
+static struct GraphicsStorageOps g_storageWithoutImport;
 
 /**
  * Limits of the next V3D core. NULL selects the usual V3D test limits.
@@ -174,7 +176,7 @@ static oserr_t
 __CreateHardwareService(void)
 {
     struct GraphicsDeviceInfo      info = {
-        .DeviceId = 1,
+        .DeviceId = V3D_TEST_DEVICE_ID,
         .DeviceGeneration = 1,
         .Backend = GraphicsBackendV3d,
         .MaxSessions = 2,
@@ -234,7 +236,7 @@ __CreateV3dService(
     _In_    enum V3DTestServiceKind kind)
 {
     struct GraphicsDeviceInfo info = {
-        .DeviceId = 1,
+        .DeviceId = V3D_TEST_DEVICE_ID,
         .DeviceGeneration = 1,
         .Backend = GraphicsBackendV3d,
         .MaxSessions = 2,
@@ -265,7 +267,7 @@ __CreateService(
     _In_    enum V3DTestServiceKind kind)
 {
     struct GraphicsDeviceInfo info = {
-        .DeviceId = 1,
+        .DeviceId = V3D_TEST_DEVICE_ID,
         .DeviceGeneration = 1,
         .Backend = GraphicsBackendTest,
         .MaxSessions = 2,
@@ -299,6 +301,10 @@ __CreateService(
         g_storageWithoutViews = *GraphicsShmStorageOperations();
         g_storageWithoutViews.ClientViews = NULL;
         operations.Storage = &g_storageWithoutViews;
+    } else if (kind == V3DTestServiceNoImport) {
+        g_storageWithoutImport = *GraphicsShmStorageOperations();
+        g_storageWithoutImport.Import = NULL;
+        operations.Storage = &g_storageWithoutImport;
     }
     g_v3dTest.Backend.Storage = operations.Storage;
     return GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
@@ -354,6 +360,26 @@ __wrap_ctt_graphics_export_buffer_view_response(
         reply.data1 = (uint32_t)size - 1;
     }
     return __real_ctt_graphics_export_buffer_view_response(message, status, &reply, size);
+}
+
+int
+__real_ctt_graphics_import_buffer_response(
+    _In_    struct gracht_message*        message,
+    _In_    oserr_t                       status,
+    _In_    struct ctt_graphicsobjectref* buffer,
+    _In_    uint64_t                      size);
+
+int
+__wrap_ctt_graphics_import_buffer_response(
+    _In_    struct gracht_message*        message,
+    _In_    oserr_t                       status,
+    _In_    struct ctt_graphicsobjectref* buffer,
+    _In_    uint64_t                      size)
+{
+    if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyWrongImportSize) {
+        size += (uint64_t)MemoryPageSize();
+    }
+    return __real_ctt_graphics_import_buffer_response(message, status, buffer, size);
 }
 
 int

@@ -137,6 +137,25 @@ V3dCallCreateBuffer(
     _Out_ struct ctt_graphicsobjectref* bufferOut);
 
 /**
+ * @brief import_buffer: attaches the storage of another process, shared
+ * through a grant token, as a buffer of the session (feature bit 5).
+ *
+ * @param run The run.
+ * @param creationId The creation ID, from the sequence of create_buffer.
+ * @param token The token, in its wire form.
+ * @param bufferOut Receives the buffer's reference.
+ * @param sizeOut Receives the size of the buffer, the token length.
+ * @return The driver's answer, or a transport error.
+ */
+__EXTERN oserr_t
+V3dCallImportBuffer(
+    _In_  struct V3dTestRun*            run,
+    _In_  uint64_t                      creationId,
+    _In_  const struct sys_grant_token* token,
+    _Out_ struct ctt_graphicsobjectref* bufferOut,
+    _Out_ uint64_t*                     sizeOut);
+
+/**
  * @brief create_mapping: maps a buffer for the GPU.
  *
  * @param run The run.
@@ -189,6 +208,24 @@ V3dCallSubmit(
     _In_  uint64_t                                 requestId,
     _In_  const struct ctt_graphicsv3dcommandlist* commands,
     _Out_ struct ctt_graphicsobjectref*            completionOut);
+
+/**
+ * @brief wait_jobs: waits until no job of the session with a request ID up
+ * to requestId is pending, or the deadline passed. When the answer says the
+ * jobs ended, it makes a read barrier before it returns, as V3dCallWait does.
+ *
+ * @param run The run.
+ * @param requestId The highest request ID the wait covers. Not zero, and
+ *                  not above the newest accepted request ID.
+ * @param deadline The monotonic time in nanoseconds to wait until.
+ * @return The driver's answer: OS_EOK when the jobs ended, OS_ETIMEOUT, or
+ *         another error, or a transport error.
+ */
+__EXTERN oserr_t
+V3dCallWaitJobs(
+    _In_ struct V3dTestRun* run,
+    _In_ uint64_t           requestId,
+    _In_ uint64_t           deadline);
 
 /**
  * @brief wait_completion: waits until a job ended or the deadline passed.

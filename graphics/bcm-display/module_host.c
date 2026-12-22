@@ -4,12 +4,25 @@
  * Host stand-ins for the calls of the bcm-display module (module_host.h).
  */
 
+#include <assert.h>
+#include <ctt_graphics_service_client.h>
 #include <ddk/devices/clock.h>
 #include <ddk/devices/display.h>
 #include <ddk/devices/resources.h>
+#include <ddk/request-wait.h>
+#include <errno.h>
 #include <gracht/client.h>
+#include <gracht/link/vali.h>
+#include <internal/_tls.h>
 #include <internal/_utils.h>
+#include <limits.h>
+#include <os/convert/grants.h>
+#include <os/futex.h>
+#include <os/grants.h>
+#include <os/handle.h>
+#include <os/notification_queue.h>
 #include <os/services/lookup.h>
+#include <os/shm.h>
 #include <os/syslog.h>
 #include <os/time.h>
 #include <os/usched/job.h>
@@ -17,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys_device_service_client.h>
 #include <sys_log_service_client.h>
 
 #include "module_host.h"
@@ -33,11 +47,34 @@ enum __DmaState {
     __DmaOpen
 };
 
+// Whether the deviced stand-in sends its events to the module.
+enum __DeviceEventsState {
+    __DeviceEventsLost = 0,
+    __DeviceEventsSent
+};
+
 // How far the pixel valve interrupt line is set up.
 enum __LineState {
     __LineUnused = 0,
     __LineReserved,
     __LineEnabled
+};
+
+// Resources the handle service stand-in can hold.
+#define __HOST_RESOURCES 64U
+
+// The IDs of the handle service stand-in: the cleanup queue, the
+// registration, the first resource and the first token. Each resource and
+// token adds its index.
+#define __HOST_QUEUE_ID        7100U
+#define __HOST_REGISTRATION_ID 7200U
+#define __HOST_RESOURCE_BASE   7300U
+#define __HOST_TOKEN_BASE      7600U
+
+// Whether the cleanup queue holds a wakeup.
+enum __QueueWakeup {
+    __QueueQuiet = 0,
+    __QueuePosted
 };
 
 struct __Host {
@@ -61,15 +98,68 @@ struct __Host {
     struct DisplayBackend  Backend;
     char                   Lines[MODULE_HOST_MAX_LINES][MODULE_HOST_LINE_BYTES];
     uint32_t               LineCount;
+
+    // Render sources and the worker report.
+    struct BcmDisplayDevice* Device;
+    struct usched_mtx        ModuleLock;
+    enum __DeviceEventsState DeviceEvents;
+    uuid_t                   GraphicsDeviceId;
+    uuid_t                   GraphicsDriverId;
+    oserr_t                  OpenAnswer;
+    oserr_t                  OpenProgressAnswer;
+    oserr_t                  CloseAnswer;
+    uint64_t                 OpenProgressGeneration;
+    uint32_t                 RecordLength;
+    GraphicsProgressRecord_t Record;
+    uint32_t                 RecordAttachments;
+    oserr_t                  DoneAnswer;
+    struct ModuleHostReport  Report;
+    uint32_t                 WaitFaults;
+    enum ModuleHostCall      StopCall;
+    enum ModuleHostCall      DropDisplayCall;
+    bool                     RecordAddressless;
+    bool                     GiveOnProgress;
+    bool                     Waiting;
+    struct DisplayRenderWait Held;
+    bool                     HeldSet;
+
+    // The handle service of the session handles and the kernel behind it.
+    struct DisplaySessionHandleOps Handles;
+    enum ModuleHostObjectState     Queue;
+    enum ModuleHostObjectState     Registration;
+    enum __QueueWakeup             Wakeup;
+    struct ModuleHostResource      Resources[__HOST_RESOURCES];
+    uint32_t                       ResourceCount;
+    uuid_t                         Pending[__HOST_RESOURCES];
+    uint32_t                       PendingCount;
+    void                           (*QueueAction)(void* context);
+    void*                          QueueActionContext;
+    void                           (*ReadAction)(void* context);
+    void*                          ReadActionContext;
+    oserr_t                        HandleClosedAnswer;
+    uint32_t                       HandleFaults;
+    uint32_t                       Sleeps;
+
+    // The futex.
+    enum ModuleHostFutexEnd    FutexEnd;
+    oserr_t                    FutexFailure;
+    void                       (*FutexAction)(void* context);
+    void*                      FutexActionContext;
+    const void*                FutexQueued;
+    int                        FutexQueuedFlags;
+    bool                       FutexWoken;
+    struct ModuleHostFutexWait LastFutexWait;
 };
 
 struct DMAContext {
     uint32_t Flags;
 };
 
-static struct __Host     g_host;
-static struct DMAContext g_dmaContext;
-static int               g_displayService;
+static struct __Host          g_host;
+static struct DMAContext      g_dmaContext;
+static int                    g_displayService;
+static OSAsyncContext_t       g_asyncContext;
+static struct thread_storage  g_tls = { .async_context = &g_asyncContext };
 
 // Logs a call and returns the status the call must answer with: the failure
 // armed by ModuleHostFailCall, or OS_EOK.
@@ -84,6 +174,14 @@ __Record(
         g_host.EventCount++;
     }
     g_host.CallCounts[call]++;
+    if (g_host.StopCall == call) {
+        g_host.StopCall = HostCallKinds;
+        BcmDisplayRenderStop(g_host.Device);
+    }
+    if (g_host.DropDisplayCall == call) {
+        g_host.DropDisplayCall = HostCallKinds;
+        g_host.Device->Display = NULL;
+    }
     if (g_host.FailCall == call && g_host.CallCounts[call] == g_host.FailOccurrence) {
         return g_host.FailStatus;
     }
@@ -115,6 +213,8 @@ ModuleHostReset(struct BcmDisplayDevice* device)
 
     memset(&g_host, 0, sizeof(g_host));
     g_host.FailCall = HostCallKinds;
+    g_host.StopCall = HostCallKinds;
+    g_host.DropDisplayCall = HostCallKinds;
     g_host.InhibitResult = OS_EOK;
     g_host.SysLogId = 77U;
 
@@ -301,6 +401,7 @@ int
 usched_job_sleep_us(uint64_t microseconds)
 {
     (void)microseconds;
+    g_host.Sleeps++;
     return 0;
 }
 
@@ -664,6 +765,27 @@ BcmDisplayStorageDestroy(struct BcmDisplayImage* image)
 }
 
 oserr_t
+BcmDisplayStorageShare(struct BcmDisplayImage* image, GrantToken_t* tokenOut)
+{
+    oserr_t status;
+
+    status = __Record(HostStorageShare, (uint64_t)(uintptr_t)image);
+    if (status != OS_EOK) {
+        return status;
+    }
+    memset(tokenOut, 0, sizeof(*tokenOut));
+    tokenOut->ControlHandleID = 404U;
+    tokenOut->ExportGlobalHandleID = 404U;
+    return OS_EOK;
+}
+
+oserr_t
+BcmDisplayStorageUnshare(const GrantToken_t* token)
+{
+    return __Record(HostStorageUnshare, token->ControlHandleID);
+}
+
+oserr_t
 BcmDisplayStorageBeginUse(struct BcmDisplayImage* image, struct DMAUse* use)
 {
     (void)image;
@@ -705,18 +827,42 @@ DisplayProtocolEvents(void)
 
 oserr_t
 DisplayServiceCreate(
-    const struct DisplayDeviceInfo*   info,
-    const struct DisplayBackend*      backend,
-    const struct DisplayControlCheck* control,
-    const struct DisplayEventOps*     events,
-    struct DisplayService**           serviceOut)
+    const struct DisplayDeviceInfo*       info,
+    const struct DisplayBackend*          backend,
+    const struct DisplayControlCheck*     control,
+    const struct DisplaySessionHandleOps* handles,
+    const struct DisplayEventOps*         events,
+    struct DisplayService**               serviceOut)
 {
     (void)info;
     (void)control;
     (void)events;
     g_host.Backend = *backend;
+    g_host.Handles = *handles;
     *serviceOut = (struct DisplayService*)&g_displayService;
     return OS_EOK;
+}
+
+oserr_t
+DisplayServiceSessionHandleClosed(struct DisplayService* service, uuid_t resourceId)
+{
+    oserr_t status;
+
+    (void)service;
+    if (g_host.ModuleLock.references == 0) {
+        g_host.HandleFaults++;
+    }
+    status = __Record(HostSessionHandleClosed, resourceId);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return g_host.HandleClosedAnswer;
+}
+
+const struct DisplaySessionHandleOps*
+ModuleHostDisplayHandles(void)
+{
+    return &g_host.Handles;
 }
 
 oserr_t
@@ -938,4 +1084,1136 @@ BcmDisplayFixedMode1080p60(void)
         .RefreshMillihertz = 60000U
     };
     return &mode;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Render sources: test controls.
+
+// The session reference the graphics service stand-in hands out.
+#define __SESSION_DEVICE_GENERATION 5U
+#define __SESSION_SLOT              1U
+#define __SESSION_GENERATION        9U
+
+// The export ID of the record token open_progress gives.
+#define __RECORD_EXPORT_ID 900U
+
+void
+ModuleHostRenderReset(struct BcmDisplayDevice* device)
+{
+    g_host.Device = device;
+    usched_mtx_init(&g_host.ModuleLock, USCHED_MUTEX_PLAIN);
+    g_host.DeviceEvents = __DeviceEventsLost;
+    g_host.GraphicsDeviceId = 300U;
+    g_host.GraphicsDriverId = 301U;
+    g_host.OpenAnswer = OS_EOK;
+    g_host.OpenProgressAnswer = OS_EOK;
+    g_host.CloseAnswer = OS_EOK;
+    g_host.OpenProgressGeneration = 7U;
+    g_host.RecordLength = 4096U;
+    memset(&g_host.Record, 0, sizeof(g_host.Record));
+    g_host.Record.Version = GRAPHICS_PROGRESS_RECORD_VERSION;
+    g_host.Record.SessionGeneration = 7U;
+    atomic_store(&g_host.Record.State, GraphicsProgressOpen);
+    g_host.DoneAnswer = OS_EOK;
+    g_host.FutexEnd = HostFutexServiceWake;
+    device->ModuleLock = &g_host.ModuleLock;
+    BcmDisplayRenderInitialize(device);
+    BcmDisplayRenderWaitInitialize(device);
+}
+
+void
+ModuleHostSetGraphicsDevice(uuid_t deviceId, uuid_t driverId)
+{
+    g_host.GraphicsDeviceId = deviceId;
+    g_host.GraphicsDriverId = driverId;
+}
+
+void
+ModuleHostSetGraphicsAnswer(enum ModuleHostCall call, oserr_t status)
+{
+    if (call == HostGraphicsOpen) {
+        g_host.OpenAnswer = status;
+    } else if (call == HostGraphicsOpenProgress) {
+        g_host.OpenProgressAnswer = status;
+    } else {
+        g_host.CloseAnswer = status;
+    }
+}
+
+void
+ModuleHostSetOpenProgressGeneration(uint64_t generation)
+{
+    g_host.OpenProgressGeneration = generation;
+}
+
+void
+ModuleHostSetRecordLength(uint32_t length)
+{
+    g_host.RecordLength = length;
+}
+
+GraphicsProgressRecord_t*
+ModuleHostRecord(void)
+{
+    return &g_host.Record;
+}
+
+uint32_t
+ModuleHostRecordAttachments(void)
+{
+    return g_host.RecordAttachments;
+}
+
+void
+ModuleHostSetDoneAnswer(oserr_t status)
+{
+    g_host.DoneAnswer = status;
+}
+
+const struct ModuleHostReport*
+ModuleHostLastReport(void)
+{
+    return &g_host.Report;
+}
+
+uint32_t
+ModuleHostWaitFaults(void)
+{
+    return g_host.WaitFaults;
+}
+
+void
+ModuleHostStopDuring(enum ModuleHostCall call)
+{
+    g_host.StopCall = call;
+}
+
+void
+ModuleHostDropDisplayDuring(enum ModuleHostCall call)
+{
+    g_host.DropDisplayCall = call;
+}
+
+void
+ModuleHostSetRecordAddressless(void)
+{
+    g_host.RecordAddressless = true;
+}
+
+void
+ModuleHostGiveOnProgress(void)
+{
+    g_host.GiveOnProgress = true;
+}
+
+void
+ModuleHostSetWaiting(bool waiting)
+{
+    g_host.Waiting = waiting;
+    g_host.HeldSet = false;
+}
+
+void
+ModuleHostSetHeld(void* source, uint32_t changes, uint64_t deadline)
+{
+    g_host.Waiting = true;
+    g_host.HeldSet = true;
+    g_host.Held.Source = source;
+    g_host.Held.Changes = changes;
+    g_host.Held.Deadline = deadline;
+}
+
+void
+ModuleHostSetFutexEnd(enum ModuleHostFutexEnd end, oserr_t failure)
+{
+    g_host.FutexEnd = end;
+    g_host.FutexFailure = failure;
+}
+
+void
+ModuleHostDuringFutexWait(void (*action)(void* context), void* context)
+{
+    g_host.FutexAction = action;
+    g_host.FutexActionContext = context;
+}
+
+const struct ModuleHostFutexWait*
+ModuleHostLastFutexWait(void)
+{
+    return &g_host.LastFutexWait;
+}
+
+GrantToken_t
+ModuleHostSharedToken(uuid_t exportId)
+{
+    GrantToken_t token = { 0 };
+
+    token.Version = GRANT_TOKEN_VERSION;
+    token.ControlHandleID = exportId;
+    token.ExportGlobalHandleID = exportId;
+    token.Options.ResourceType = GrantTokenResourceTypeSHM;
+    token.Options.TargetType = GrantTokenTargetTypeAny;
+    token.Options.TargetGlobalHandleID = UUID_INVALID;
+    token.Options.Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
+    token.Options.Data.SHM.Offset = 0;
+    token.Options.Data.SHM.Length = 8294400U;
+    return token;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Render sources: usched.
+
+void
+usched_mtx_init(struct usched_mtx* mutex, int type)
+{
+    memset(mutex, 0, sizeof(*mutex));
+    mutex->type = type;
+}
+
+void
+usched_mtx_lock(struct usched_mtx* mutex)
+{
+    if (mutex->references != 0) {
+        printf("module_host: a held usched mutex was locked again, which waits for ever\n");
+        abort();
+    }
+    mutex->references++;
+}
+
+void
+usched_mtx_unlock(struct usched_mtx* mutex)
+{
+    assert(mutex->references == 1);
+    mutex->references--;
+}
+
+void
+usched_cnd_init(struct usched_cnd* condition)
+{
+    memset(condition, 0, sizeof(*condition));
+}
+
+void
+usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* mutex)
+{
+    (void)condition;
+    (void)mutex;
+    printf("module_host: usched_cnd_wait would wait for ever\n");
+    abort();
+}
+
+int
+usched_cnd_timedwait(struct usched_cnd* condition, struct usched_mtx* mutex, const struct timespec* until)
+{
+    (void)condition;
+    (void)until;
+    assert(mutex->references == 1);
+    if (g_host.ModuleLock.references != 0) {
+        g_host.WaitFaults++;
+    }
+    (void)__Record(HostSetupWait, 0);
+    return -1;
+}
+
+void
+usched_cnd_notify_one(struct usched_cnd* condition)
+{
+    (void)condition;
+}
+
+void
+usched_cnd_notify_all(struct usched_cnd* condition)
+{
+    (void)condition;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Render sources: deviced and the graphics service.
+
+static uuid_t
+__Destination(struct gracht_message_context* context)
+{
+    return ((struct vali_link_message*)context)->address.Data.GlobalHandleID;
+}
+
+uuid_t
+OSServiceGetDevice(void)
+{
+    return MODULE_HOST_DEVICED_ID;
+}
+
+int
+sys_device_subscribe(gracht_client_t* client, struct gracht_message_context* context)
+{
+    (void)client;
+    if (__Record(HostDeviceSubscribe, __Destination(context)) != OS_EOK) {
+        return -1;
+    }
+    g_host.DeviceEvents = __DeviceEventsSent;
+    return 0;
+}
+
+int
+sys_device_get_devices_by_protocol(gracht_client_t* client, struct gracht_message_context* context,
+                                   const uint16_t protocolId)
+{
+    (void)client;
+    if (__Record(HostDeviceLookup, __Destination(context)) != OS_EOK) {
+        return -1;
+    }
+
+    // deviced knows only a client that subscribed. Its events for any other
+    // client are lost, and the question itself still succeeds.
+    if (g_host.DeviceEvents != __DeviceEventsSent || g_host.GraphicsDeviceId == UUID_INVALID) {
+        return 0;
+    }
+
+    // deviced names every device of the protocol, the wanted one last.
+    BcmDisplayRenderDeviceFound(g_host.Device, g_host.GraphicsDeviceId + 50U, g_host.GraphicsDriverId + 50U,
+                                protocolId);
+    BcmDisplayRenderDeviceFound(g_host.Device, g_host.GraphicsDeviceId, g_host.GraphicsDriverId, protocolId);
+    return 0;
+}
+
+int
+gracht_client_await_timeout(gracht_client_t* client, struct gracht_message_context* context, unsigned int flags,
+                            uint32_t timeoutMs)
+{
+    (void)client;
+    (void)context;
+    if (!(flags & GRACHT_AWAIT_ASYNC) || timeoutMs == 0) {
+        g_host.WaitFaults++;
+    }
+    if (g_host.ModuleLock.references != 0 ||
+        (g_host.Device != NULL && g_host.Device->Render.Lock.references != 0)) {
+        g_host.WaitFaults++;
+    }
+    if (__Record(HostGraphicsAwait, 0) != OS_EOK) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return 0;
+}
+
+void
+RequestAbandon(struct gracht_message_context* context, const char* request)
+{
+    (void)request;
+    (void)__Record(HostRequestAbandon, __Destination(context));
+}
+
+int
+ctt_graphics_open(gracht_client_t* client, struct gracht_message_context* context, const uuid_t DeviceId,
+                  const uint32_t Version, const uint64_t RequiredFeatures)
+{
+    (void)client;
+    assert(DeviceId == g_host.GraphicsDeviceId);
+    assert(Version == 1U && RequiredFeatures == (UINT64_C(1) << 4));
+    return __Record(HostGraphicsOpen, __Destination(context)) == OS_EOK ? 0 : -1;
+}
+
+int
+ctt_graphics_open_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* Status_out,
+                         struct ctt_graphicssessionref* Session_out)
+{
+    (void)client;
+    if (__Record(HostGraphicsOpenResult, __Destination(context)) != OS_EOK) {
+        return -1;
+    }
+    *Status_out = g_host.OpenAnswer;
+    memset(Session_out, 0, sizeof(*Session_out));
+    if (g_host.OpenAnswer == OS_EOK) {
+        Session_out->DeviceGeneration = __SESSION_DEVICE_GENERATION;
+        Session_out->Slot = __SESSION_SLOT;
+        Session_out->Generation = __SESSION_GENERATION;
+    }
+    return 0;
+}
+
+static void
+__CheckSession(const struct ctt_graphicssessionref* Session)
+{
+    assert(Session->DeviceGeneration == __SESSION_DEVICE_GENERATION);
+    assert(Session->Slot == __SESSION_SLOT);
+    assert(Session->Generation == __SESSION_GENERATION);
+}
+
+int
+ctt_graphics_open_progress(gracht_client_t* client, struct gracht_message_context* context,
+                           const struct ctt_graphicssessionref* Session, const struct sys_grant_token* ImageToken)
+{
+    GrantToken_t token;
+
+    (void)client;
+    __CheckSession(Session);
+    assert(__FromSysGrantToken(ImageToken, &token) == OS_EOK);
+    return __Record(HostGraphicsOpenProgress, token.ExportGlobalHandleID) == OS_EOK ? 0 : -1;
+}
+
+int
+ctt_graphics_open_progress_result(gracht_client_t* client, struct gracht_message_context* context,
+                                  oserr_t* Status_out, struct sys_grant_token* Record_out,
+                                  uint64_t* SessionGeneration_out)
+{
+    GrantToken_t token = { 0 };
+
+    (void)client;
+    if (__Record(HostGraphicsOpenProgressResult, __Destination(context)) != OS_EOK) {
+        return -1;
+    }
+    *Status_out = g_host.OpenProgressAnswer;
+    memset(Record_out, 0, sizeof(*Record_out));
+    *SessionGeneration_out = 0;
+    if (g_host.OpenProgressAnswer != OS_EOK) {
+        return 0;
+    }
+
+    // The record token is bound to the caller's group and allows reading.
+    token.Version = GRANT_TOKEN_VERSION;
+    token.ControlHandleID = __RECORD_EXPORT_ID;
+    token.ExportGlobalHandleID = __RECORD_EXPORT_ID;
+    token.Options.ResourceType = GrantTokenResourceTypeSHM;
+    token.Options.TargetType = GrantTokenTargetTypeSpecific;
+    token.Options.TargetGlobalHandleID = 0x5500U;
+    token.Options.Scope = GrantTokenScopeRead;
+    token.Options.Data.SHM.Length = g_host.RecordLength;
+    assert(__ToSysGrantToken(&token, Record_out) == OS_EOK);
+    *SessionGeneration_out = g_host.OpenProgressGeneration;
+    return 0;
+}
+
+int
+ctt_graphics_close(gracht_client_t* client, struct gracht_message_context* context,
+                   const struct ctt_graphicssessionref* Session)
+{
+    (void)client;
+    __CheckSession(Session);
+    return __Record(HostGraphicsClose, __Destination(context)) == OS_EOK ? 0 : -1;
+}
+
+int
+ctt_graphics_close_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* Status_out)
+{
+    (void)client;
+    if (__Record(HostGraphicsCloseResult, __Destination(context)) != OS_EOK) {
+        return -1;
+    }
+    *Status_out = g_host.CloseAnswer;
+    return 0;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Render sources: SHM.
+
+oserr_t
+SHMAttachToken(const GrantToken_t* token, OSHandle_t* handleOut)
+{
+    oserr_t status;
+
+    status = __Record(HostShmAttach, token->ExportGlobalHandleID);
+    if (status != OS_EOK) {
+        return status;
+    }
+    assert(token->ExportGlobalHandleID == __RECORD_EXPORT_ID);
+    memset(handleOut, 0, sizeof(*handleOut));
+    handleOut->ID = __RECORD_EXPORT_ID;
+    g_host.RecordAttachments++;
+    return OS_EOK;
+}
+
+oserr_t
+SHMMap(OSHandle_t* handle, size_t offset, size_t length, unsigned int flags)
+{
+    oserr_t status;
+
+    status = __Record(HostShmMap, length);
+    if (status != OS_EOK) {
+        return status;
+    }
+    assert(handle->ID == __RECORD_EXPORT_ID);
+    assert(offset == 0 && length >= sizeof(GraphicsProgressRecord_t));
+
+    // The record token allows reading only, so a writable mapping fails.
+    if (flags != SHM_ACCESS_READ) {
+        return OS_EPERMISSIONS;
+    }
+    handle->Payload = g_host.RecordAddressless ? NULL : &g_host.Record;
+    return OS_EOK;
+}
+
+void*
+SHMBuffer(OSHandle_t* handle)
+{
+    return handle->Payload;
+}
+
+oserr_t
+SHMRelease(OSHandle_t* handle)
+{
+    oserr_t status;
+
+    status = __Record(HostShmRelease, handle->ID);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (handle->ID == __RECORD_EXPORT_ID) {
+        assert(g_host.RecordAttachments > 0);
+        g_host.RecordAttachments--;
+    }
+    memset(handle, 0, sizeof(*handle));
+    return OS_EOK;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Render sources: display-common.
+
+oserr_t
+DisplayServiceRenderSourceDone(
+    struct DisplayService*        service,
+    const struct DisplayImageKey* image,
+    void*                         source,
+    uint64_t                      sessionGeneration,
+    oserr_t                       status)
+{
+    (void)service;
+    (void)__Record(HostRenderDone, (uint64_t)status);
+    g_host.Report.Image = *image;
+    g_host.Report.Source = source;
+    g_host.Report.Generation = sessionGeneration;
+    g_host.Report.Status = status;
+    g_host.Report.ModuleLockHeld = g_host.ModuleLock.references != 0;
+    g_host.Report.SetupLockHeld = g_host.Device->Render.Lock.references != 0;
+
+    // display-common ends the source of an image that is gone at once.
+    if (g_host.DoneAnswer != OS_EOK && source != NULL) {
+        g_host.Backend.RenderSources->Destroy(g_host.Backend.Device, source);
+    }
+    return g_host.DoneAnswer;
+}
+
+oserr_t
+DisplayServiceRenderProgress(struct DisplayService* service, uint64_t now)
+{
+    static struct BcmDisplayImage         image = { .DeviceAddress = 0x20000000ULL };
+    static struct DisplayImageDescription description = {
+        .Format = DisplayFormatXrgb8888,
+        .Width = 1920U,
+        .Height = 1080U,
+        .Stride = 1920U * 4U
+    };
+    struct DisplayScanout scanout = { .ModeIndex = 0, .Storage = &image, .Description = &description };
+
+    (void)service;
+    (void)__Record(HostRenderProgress, now);
+    if (g_host.GiveOnProgress) {
+        g_host.GiveOnProgress = false;
+        return g_host.Backend.Ops->Present(g_host.Backend.Device, 0U, &scanout, 99U);
+    }
+    return OS_EOK;
+}
+
+bool
+DisplayServiceRenderWaiting(const struct DisplayService* service, struct DisplayRenderWait* waitOut)
+{
+    (void)service;
+    (void)__Record(HostRenderWaiting, 0);
+    if (!g_host.Waiting) {
+        return false;
+    }
+    if (g_host.HeldSet) {
+        *waitOut = g_host.Held;
+        return true;
+    }
+    waitOut->Deadline = 0;
+    waitOut->Source = NULL;
+    waitOut->Changes = 0;
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The futex and the TLS of a usched job.
+
+struct thread_storage*
+__tls_current(void)
+{
+    return &g_tls;
+}
+
+uuid_t
+usched_notification_handle(void)
+{
+    return 66U;
+}
+
+// A wait, as FutexWaitAsync and __SyscallAwaitForkUntil answer it: the value
+// check first, then the end of the queued wait. A wake of the word while the
+// wait is queued ends it with OS_EOK.
+static oserr_t
+__FutexWait(OSFutexParameters_t* parameters, OSAsyncContext_t* async)
+{
+    void    (*action)(void* context) = g_host.FutexAction;
+    oserr_t status;
+
+    // A usched job must not block its execution unit, and must not hold a
+    // lock of the module while it waits.
+    if (async == NULL || async->ErrorCode != OS_ESCSTARTED ||
+        g_host.ModuleLock.references != 0 ||
+        (g_host.Device != NULL && g_host.Device->Render.Lock.references != 0)) {
+        g_host.WaitFaults++;
+    }
+    g_host.LastFutexWait = (struct ModuleHostFutexWait) {
+        .Word = parameters->Futex0,
+        .Expected = parameters->Expected0,
+        .Deadline = parameters->Deadline == NULL ? 0 :
+            (uint64_t)parameters->Deadline->Seconds * UINT64_C(1000000000) +
+            (uint64_t)parameters->Deadline->Nanoseconds,
+        .Flags = parameters->Flags
+    };
+    status = __Record(HostFutexWait, (uint64_t)(uintptr_t)parameters->Futex0);
+    if (status != OS_EOK) {
+        g_host.LastFutexWait.Status = status;
+        return status;
+    }
+    if (atomic_load(parameters->Futex0) != parameters->Expected0) {
+        g_host.LastFutexWait.Status = OS_EINTERRUPTED;
+        return OS_EINTERRUPTED;
+    }
+
+    g_host.FutexQueued = parameters->Futex0;
+    g_host.FutexQueuedFlags = parameters->Flags;
+    g_host.FutexWoken = false;
+    if (action != NULL) {
+        g_host.FutexAction = NULL;
+        action(g_host.FutexActionContext);
+    }
+    g_host.FutexQueued = NULL;
+    // The graphics service is another process. Its wake finds only a shared
+    // futex, which the kernel keys by the physical page. A private one is
+    // keyed by the module's own address space, and stays until its deadline.
+    if (g_host.FutexWoken) {
+        status = OS_EOK;
+    } else if (g_host.FutexEnd == HostFutexServiceWake) {
+        status = (parameters->Flags & FUTEX_FLAG_PRIVATE) ? OS_ETIMEOUT : OS_EOK;
+    } else if (g_host.FutexEnd == HostFutexDeadline) {
+        status = OS_ETIMEOUT;
+    } else {
+        status = g_host.FutexFailure;
+    }
+    g_host.LastFutexWait.Status = status;
+    return status;
+}
+
+// A wake, as FutexWake answers it: OS_ENOENT without a queued waiter.
+static oserr_t
+__FutexWake(OSFutexParameters_t* parameters)
+{
+    oserr_t status;
+
+    assert(parameters->Expected0 == INT_MAX);
+    status = __Record(HostFutexWake, (uint64_t)(uintptr_t)parameters->Futex0);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (g_host.FutexQueued == NULL || g_host.FutexQueued != parameters->Futex0 ||
+        (g_host.FutexQueuedFlags & FUTEX_FLAG_PRIVATE) != (parameters->Flags & FUTEX_FLAG_PRIVATE)) {
+        return OS_ENOENT;
+    }
+    g_host.FutexWoken = true;
+    return OS_EOK;
+}
+
+oserr_t
+OSFutex(OSFutexParameters_t* parameters, OSAsyncContext_t* async)
+{
+    if (FUTEX_FLAG_ACTION(parameters->Flags) == FUTEX_FLAG_WAIT) {
+        return __FutexWait(parameters, async);
+    }
+    assert(async == NULL);
+    return __FutexWake(parameters);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The handle service of the session handles: the notification queue, the
+// registration, its resources and their tokens, as kernel/handles/provider.c
+// and kernel/handles/grants.c keep them.
+
+static struct ModuleHostResource*
+__ResourceOfToken(uuid_t tokenId)
+{
+    for (uint32_t i = 0; i < g_host.ResourceCount; i++) {
+        if (g_host.Resources[i].Token != HostTokenNone &&
+            g_host.Resources[i].TokenValue.ControlHandleID == tokenId) {
+            return &g_host.Resources[i];
+        }
+    }
+    return NULL;
+}
+
+struct ModuleHostResource*
+ModuleHostFindResource(uuid_t resourceId)
+{
+    for (uint32_t i = 0; i < g_host.ResourceCount; i++) {
+        if (g_host.Resources[i].Id == resourceId) {
+            return &g_host.Resources[i];
+        }
+    }
+    return NULL;
+}
+
+// The kernel queues a resource once nothing holds its first reference and
+// no import holds another (__DeleteProviderReference). The first ID in an
+// empty queue posts the cleanup queue. A closed registration frees it.
+static void
+__CheckLastReference(struct ModuleHostResource* resource)
+{
+    if (resource->State != HostResourceLive || resource->Module == HostReferenceHeld ||
+        resource->Token == HostTokenActive || resource->Client == HostReferenceHeld) {
+        return;
+    }
+    if (g_host.Registration != HostObjectLive) {
+        resource->State = HostResourceFreed;
+        return;
+    }
+    resource->State = HostResourceQueued;
+    assert(g_host.PendingCount < __HOST_RESOURCES);
+    g_host.Pending[g_host.PendingCount++] = resource->Id;
+    if (g_host.PendingCount == 1) {
+        g_host.Wakeup = __QueuePosted;
+    }
+}
+
+enum ModuleHostObjectState
+ModuleHostQueueState(void)
+{
+    return g_host.Queue;
+}
+
+enum ModuleHostObjectState
+ModuleHostRegistrationState(void)
+{
+    return g_host.Registration;
+}
+
+uint32_t
+ModuleHostPendingCleanups(void)
+{
+    return g_host.PendingCount;
+}
+
+bool
+ModuleHostQueuePosted(void)
+{
+    return g_host.Wakeup == __QueuePosted;
+}
+
+void
+ModuleHostPostQueue(void)
+{
+    g_host.Wakeup = __QueuePosted;
+}
+
+uuid_t
+ModuleHostEndClients(uint32_t count)
+{
+    struct ModuleHostResource* resource;
+    uuid_t                     first = __HOST_RESOURCE_BASE + g_host.ResourceCount;
+
+    for (uint32_t i = 0; i < count; i++) {
+        assert(g_host.ResourceCount < __HOST_RESOURCES);
+        resource = &g_host.Resources[g_host.ResourceCount];
+        memset(resource, 0, sizeof(*resource));
+        resource->Id = __HOST_RESOURCE_BASE + g_host.ResourceCount;
+        g_host.ResourceCount++;
+        __CheckLastReference(resource);
+    }
+    return first;
+}
+
+oserr_t
+ModuleHostClientImport(const GrantToken_t* token, uuid_t group)
+{
+    struct ModuleHostResource* resource = __ResourceOfToken(token->ExportGlobalHandleID);
+
+    // GrantTokenImport: the record, then the group, then the status.
+    if (resource == NULL || resource->Token == HostTokenGone) {
+        return OS_EINVALPARAMS;
+    }
+    if (resource->TokenValue.Options.TargetGlobalHandleID != group) {
+        return OS_EPERMISSIONS;
+    }
+    if (resource->Token != HostTokenActive) {
+        return OS_ECANCELLED;
+    }
+    resource->Token = HostTokenUsed;
+    resource->Client = HostReferenceHeld;
+    return OS_EOK;
+}
+
+void
+ModuleHostClientRelease(uuid_t resourceId)
+{
+    struct ModuleHostResource* resource = ModuleHostFindResource(resourceId);
+
+    assert(resource != NULL && resource->Client == HostReferenceHeld);
+    resource->Client = HostReferenceNone;
+    __CheckLastReference(resource);
+}
+
+void
+ModuleHostDuringQueueWait(void (*action)(void* context), void* context)
+{
+    g_host.QueueAction = action;
+    g_host.QueueActionContext = context;
+}
+
+void
+ModuleHostDuringCleanupRead(void (*action)(void* context), void* context)
+{
+    g_host.ReadAction = action;
+    g_host.ReadActionContext = context;
+}
+
+void
+ModuleHostSetHandleClosedAnswer(oserr_t status)
+{
+    g_host.HandleClosedAnswer = status;
+}
+
+uint32_t
+ModuleHostHandleFaults(void)
+{
+    return g_host.HandleFaults;
+}
+
+uint32_t
+ModuleHostSleeps(void)
+{
+    return g_host.Sleeps;
+}
+
+oserr_t
+OSNotificationQueueCreate(unsigned int flags, OSHandle_t* handleOut)
+{
+    oserr_t status;
+
+    (void)flags;
+    if (handleOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    status = __Record(HostQueueCreate, 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+    assert(g_host.Queue == HostObjectNone);
+    g_host.Queue = HostObjectLive;
+    memset(handleOut, 0, sizeof(*handleOut));
+    handleOut->ID = __HOST_QUEUE_ID;
+    handleOut->Type = OSHANDLE_HQUEUE;
+    return OS_EOK;
+}
+
+oserr_t
+OSHandleRegisterProvider(OSHandle_t* notificationQueue, OSHandle_t* registrationOut)
+{
+    oserr_t status;
+
+    if (notificationQueue == NULL || registrationOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    status = __Record(HostRegister, 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // HandleProviderRegister needs a grant for a live queue.
+    if (notificationQueue->ID != __HOST_QUEUE_ID || g_host.Queue != HostObjectLive) {
+        return OS_ENOENT;
+    }
+    assert(g_host.Registration == HostObjectNone);
+    g_host.Registration = HostObjectLive;
+    memset(registrationOut, 0, sizeof(*registrationOut));
+    registrationOut->ID = __HOST_REGISTRATION_ID;
+    registrationOut->Type = OSHANDLE_NULL;
+    return OS_EOK;
+}
+
+oserr_t
+OSHandleCreate(OSHandle_t* registration, uint32_t accessMask, OSHandle_t* resourceOut)
+{
+    struct ModuleHostResource* resource;
+    oserr_t                    status;
+
+    if (resourceOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    assert(registration != NULL && accessMask == 0);
+    status = __Record(HostHandleCreate, __HOST_RESOURCE_BASE + g_host.ResourceCount);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (registration->ID != __HOST_REGISTRATION_ID || g_host.Registration == HostObjectNone) {
+        return OS_ENOENT;
+    }
+    if (g_host.Registration != HostObjectLive) {
+        return OS_ECANCELLED;
+    }
+
+    assert(g_host.ResourceCount < __HOST_RESOURCES);
+    resource = &g_host.Resources[g_host.ResourceCount];
+    memset(resource, 0, sizeof(*resource));
+    resource->Id = __HOST_RESOURCE_BASE + g_host.ResourceCount;
+    resource->Module = HostReferenceHeld;
+    g_host.ResourceCount++;
+    memset(resourceOut, 0, sizeof(*resourceOut));
+    resourceOut->ID = resource->Id;
+    resourceOut->Type = OSHANDLE_NULL;
+    return OS_EOK;
+}
+
+oserr_t
+OSGrantTokenCreate(uuid_t handleID, const GrantTokenOptions_t* options, GrantToken_t* tokenOut)
+{
+    struct ModuleHostResource* resource;
+    oserr_t                    status;
+
+    if (options == NULL || tokenOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    status = __Record(HostTokenCreate, handleID);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // GrantTokenCreate and HandleProviderReferenceForExport, in their order.
+    if (options->Flags & ~(uint32_t)GrantTokenFlagsSingleUse) {
+        return OS_EINVALPARAMS;
+    }
+    if (options->TargetType == GrantTokenTargetTypeAny) {
+        if (options->TargetGlobalHandleID != UUID_INVALID) {
+            return OS_EINVALPARAMS;
+        }
+    } else if (options->TargetType != GrantTokenTargetTypeSpecific || options->TargetGlobalHandleID == UUID_INVALID) {
+        return OS_EINVALPARAMS;
+    }
+    if (options->ResourceType != GrantTokenResourceTypeProvider) {
+        return OS_ENOTSUPPORTED;
+    }
+    if (options->Data.Words[0] != 0 || options->Data.Words[1] != 0) {
+        return OS_EINVALPARAMS;
+    }
+    resource = ModuleHostFindResource(handleID);
+    if (resource == NULL || resource->Module != HostReferenceHeld) {
+        return OS_ENOENT;
+    }
+    if (g_host.Registration != HostObjectLive) {
+        return OS_ECANCELLED;
+    }
+    if ((uint32_t)options->Scope != 0) {
+        return OS_EPERMISSIONS;
+    }
+
+    memset(tokenOut, 0, sizeof(*tokenOut));
+    tokenOut->Version = GRANT_TOKEN_VERSION;
+    tokenOut->Options = *options;
+    tokenOut->ExportGlobalHandleID = __HOST_TOKEN_BASE + (uuid_t)(resource - g_host.Resources);
+    tokenOut->ControlHandleID = tokenOut->ExportGlobalHandleID;
+    memset(tokenOut->Secret, 0x5A, sizeof(tokenOut->Secret));
+    resource->Token = HostTokenActive;
+    resource->TokenValue = *tokenOut;
+    return OS_EOK;
+}
+
+oserr_t
+OSGrantTokenRevoke(uuid_t controlHandleID)
+{
+    struct ModuleHostResource* resource;
+    oserr_t                    status;
+
+    resource = __ResourceOfToken(controlHandleID);
+    status = __Record(HostTokenRevoke, resource != NULL ? resource->Id : 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // GrantTokenRevoke needs the control handle, which a revoke destroys.
+    if (resource == NULL || resource->Token == HostTokenGone) {
+        return OS_ENOENT;
+    }
+    resource->Token = HostTokenGone;
+    __CheckLastReference(resource);
+    return OS_EOK;
+}
+
+oserr_t
+OSHandleRelease(OSHandle_t* handle)
+{
+    struct ModuleHostResource* resource;
+    oserr_t                    status;
+
+    if (handle == NULL || handle->ID == UUID_INVALID) {
+        return OS_EOK;
+    }
+    status = __Record(HostHandleRelease, handle->ID);
+    if (status != OS_EOK) {
+        return status;
+    }
+    resource = ModuleHostFindResource(handle->ID);
+    if (resource == NULL || resource->Module != HostReferenceHeld) {
+        return OS_ENOENT;
+    }
+    resource->Module = HostReferenceNone;
+    handle->ID = UUID_INVALID;
+    __CheckLastReference(resource);
+    return OS_EOK;
+}
+
+void
+OSHandleDestroy(OSHandle_t* handle)
+{
+    if (handle == NULL || handle->ID == UUID_INVALID) {
+        return;
+    }
+    if (handle->ID == __HOST_REGISTRATION_ID) {
+        (void)__Record(HostRegistrationDestroy, 0);
+        assert(g_host.Registration == HostObjectLive);
+
+        // __CloseProviderLocked frees every queued resource.
+        g_host.Registration = HostObjectDestroyed;
+        for (uint32_t i = 0; i < g_host.ResourceCount; i++) {
+            if (g_host.Resources[i].State == HostResourceQueued) {
+                g_host.Resources[i].State = HostResourceFreed;
+            }
+        }
+        g_host.PendingCount = 0;
+    } else {
+        assert(handle->ID == __HOST_QUEUE_ID && g_host.Queue == HostObjectLive);
+        (void)__Record(HostQueueDestroy, 0);
+        g_host.Queue = HostObjectDestroyed;
+    }
+    handle->ID = UUID_INVALID;
+}
+
+oserr_t
+OSHandleReadCleanup(OSHandle_t* registration, uuid_t* resourceIDs, uint32_t capacity, uint32_t* countOut)
+{
+    uint32_t count;
+    oserr_t  status;
+
+    if (registration == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    count = g_host.PendingCount < capacity ? g_host.PendingCount : capacity;
+    status = __Record(HostReadCleanup, count);
+    if (status == OS_EOK) {
+        if (registration->ID != __HOST_REGISTRATION_ID || g_host.Registration == HostObjectNone) {
+            status = OS_ENOENT;
+        } else if (g_host.Registration != HostObjectLive) {
+            status = OS_ECANCELLED;
+        } else if (capacity == 0) {
+            status = OS_EINVALPARAMS;
+        }
+    }
+    if (status == OS_EOK) {
+        for (uint32_t i = 0; i < count; i++) {
+            resourceIDs[i] = g_host.Pending[i];
+            ModuleHostFindResource(g_host.Pending[i])->State = HostResourceRead;
+        }
+        memmove(g_host.Pending, g_host.Pending + count, (g_host.PendingCount - count) * sizeof(uuid_t));
+        g_host.PendingCount -= count;
+        *countOut = count;
+        if (g_host.ReadAction != NULL) {
+            void (*action)(void* context) = g_host.ReadAction;
+
+            g_host.ReadAction = NULL;
+            action(g_host.ReadActionContext);
+        }
+    }
+
+    // HandleProviderGetEvents posts again while IDs are left, also after a
+    // failed read.
+    if (g_host.Registration == HostObjectLive && g_host.PendingCount != 0) {
+        g_host.Wakeup = __QueuePosted;
+    }
+    return status;
+}
+
+oserr_t
+OSNotificationQueuePost(OSHandle_t* handle, unsigned int flags)
+{
+    oserr_t status;
+
+    if (handle == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    status = __Record(HostQueuePost, handle->ID);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // MarkHandle reaches the sets a handle was added to. Only the
+    // registration is on the cleanup queue, with IOSETIN.
+    if (handle->ID != __HOST_REGISTRATION_ID || g_host.Registration != HostObjectLive ||
+        g_host.Queue != HostObjectLive || !(flags & IOSETIN)) {
+        return OS_ENOENT;
+    }
+    g_host.Wakeup = __QueuePosted;
+    return OS_EOK;
+}
+
+oserr_t
+OSNotificationQueueWait(
+    OSHandle_t*         setHandle,
+    struct ioset_event* events,
+    int                 maxEvents,
+    int                 pollEvents,
+    OSTimestamp_t*      deadline,
+    int*                numEventsOut,
+    OSAsyncContext_t*   asyncContext)
+{
+    void    (*action)(void* context) = g_host.QueueAction;
+    oserr_t status;
+
+    (void)pollEvents;
+    if (setHandle == NULL || events == NULL || numEventsOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // A usched job must not block its execution unit, and must not hold the
+    // module lock while it waits.
+    if (asyncContext == NULL || asyncContext->ErrorCode != OS_ESCSTARTED || g_host.ModuleLock.references != 0) {
+        g_host.HandleFaults++;
+    }
+    assert(maxEvents >= 1 && deadline == NULL);
+    *numEventsOut = 0;
+    status = __Record(HostQueueWait, 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (setHandle->ID != __HOST_QUEUE_ID || g_host.Queue != HostObjectLive) {
+        return OS_ENOENT;
+    }
+    if (g_host.Wakeup != __QueuePosted && action != NULL) {
+        g_host.QueueAction = NULL;
+        action(g_host.QueueActionContext);
+    }
+    if (g_host.Wakeup != __QueuePosted) {
+        printf("module_host: the cleanup queue wait would wait for ever\n");
+        abort();
+    }
+    g_host.Wakeup = __QueueQuiet;
+    events[0].events = IOSETIN;
+    events[0].data.handle = __HOST_REGISTRATION_ID;
+    *numEventsOut = 1;
+    return OS_EOK;
+}
+
+uuid_t
+usched_job_queue(usched_task_fn function, void* argument)
+{
+    (void)function;
+    (void)argument;
+    if (__Record(HostJobQueue, 0) != OS_EOK) {
+        return UUID_INVALID;
+    }
+    return 88U;
 }

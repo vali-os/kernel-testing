@@ -16,17 +16,22 @@
  */
 
 // Fakes for what the shared boot unit list (kernel/memory/dma/iommu/
-// boot-units.c) calls when it starts units: the shared start state, the
-// fault worker loop and ThreadCreate. Included by the shared list test and
-// by the Arm SMMU units test, before the production sources. The fake thread
-// is not run at once. A case calls __RunStartThread when it wants the
-// iommu thread to run.
+// boot-units.c) calls when it starts units: the shared start state,
+// ThreadCreate, and the monotonic clock, SchedulerSleep and the fault round
+// that the fault loop of the iommu thread uses. Included by the shared list
+// test and by the Arm SMMU units test, before the production sources. The
+// fake thread is not run at once. A case calls __RunStartThread when it wants
+// the iommu thread to run.
 //
 // The fakes check the order of the start. Begin comes before the thread is
 // created. On the thread, Finish comes after every unit record is written,
-// and the fault worker runs after Finish and only when a unit started.
+// and the fault loop runs after Finish and only when a unit started. The
+// loop sleeps one poll period before each fault round. It never ends, so
+// the fakes let it run __FAULT_LOOP_ROUNDS rounds and then jump back out to
+// __RunStartThread from the last round.
 
 #include <assert.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -51,6 +56,14 @@ static int           g_threadCalls;
 static oserr_t       g_threadResult;
 static ThreadEntry_t g_threadEntry;
 static bool          g_threadRunning;
+
+// The fault loop. g_workerCalls counts the runs of the thread that entered
+// the loop and reached its last round. g_sleepCalls and g_faultRounds count
+// the sleeps and rounds of the current run.
+#define __FAULT_LOOP_ROUNDS 2U
+static unsigned int  g_sleepCalls;
+static unsigned int  g_faultRounds;
+static jmp_buf       g_threadExit;
 
 // Tells whether a unit in the list is in state. Reads the list through its
 // public call, so the check does not depend on how the list keeps its records.
@@ -88,12 +101,47 @@ DMAIOMMUStartFinish(void)
     return g_finishResult;
 }
 
+// The monotonic time is fixed, so the sleep can check its deadline. The
+// nanoseconds are close to a full second, so the deadline has to carry into
+// the seconds.
 void
-DMAIOMMUFaultWorkerRun(void)
+SystemTimerGetMonotonicTime(
+    _Out_ OSTimestamp_t* time)
 {
+    time->Seconds = 10;
+    time->Nanoseconds = 950000000;
+}
+
+oserr_t
+SchedulerSleep(
+    _In_ OSTimestamp_t* deadline)
+{
+    // Only the fault loop sleeps, after Finish. Each sleep comes before a
+    // round, so two sleeps never follow each other without a round between.
+    assert(g_threadRunning && g_finishCalls == 1);
+    assert(g_sleepCalls == g_faultRounds);
+
+    // The deadline is one poll period (100 ms) after the monotonic time.
+    assert(deadline != NULL && deadline->Seconds == 11 && deadline->Nanoseconds == 50000000);
+    g_sleepCalls++;
+
+    // The first sleep is woken early, the next one lasts until its deadline.
+    // The loop must run a round after both.
+    return g_sleepCalls == 1 ? OS_EINTERRUPTED : OS_EOK;
+}
+
+void
+DMAIOMMUProcessFaults(void)
+{
+    // A round runs on the thread after Finish, only when a unit started, and
+    // only after a sleep.
     assert(g_threadRunning && g_finishCalls == 1);
     assert(__FakeAnyUnitIn(DMAIOMMUBootUnitStarted));
-    g_workerCalls++;
+    assert(g_sleepCalls == g_faultRounds + 1);
+    g_faultRounds++;
+    if (g_faultRounds == __FAULT_LOOP_ROUNDS) {
+        longjmp(g_threadExit, 1);
+    }
 }
 
 oserr_t
@@ -121,13 +169,24 @@ ThreadCreate(
     return OS_EOK;
 }
 
-// Runs the captured iommu-start thread to its end.
+// Runs the captured iommu thread. The thread either ends by itself, which
+// it may only do when no unit started, or it enters the fault loop and the
+// last fake round jumps back here.
 static void
 __RunStartThread(void)
 {
     assert(g_threadEntry != NULL);
     g_threadRunning = true;
-    g_threadEntry(NULL);
+    g_sleepCalls = 0;
+    g_faultRounds = 0;
+    if (setjmp(g_threadExit) == 0) {
+        g_threadEntry(NULL);
+        assert(!__FakeAnyUnitIn(DMAIOMMUBootUnitStarted));
+        assert(g_sleepCalls == 0 && g_faultRounds == 0);
+    } else {
+        assert(g_sleepCalls == __FAULT_LOOP_ROUNDS && g_faultRounds == __FAULT_LOOP_ROUNDS);
+        g_workerCalls++;
+    }
     g_threadRunning = false;
 }
 
@@ -144,4 +203,6 @@ __ResetStartFakes(void)
     g_threadResult = OS_EOK;
     g_threadEntry = NULL;
     g_threadRunning = false;
+    g_sleepCalls = 0;
+    g_faultRounds = 0;
 }

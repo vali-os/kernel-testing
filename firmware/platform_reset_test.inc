@@ -47,7 +47,7 @@ static oserr_t
 __ResetOwnerAcquire(void* context, const struct FdtPlatformDependency* dependency, void** token)
 {
     (void)context;
-    CHECK(__DependencyLockHeld());
+    __CheckOwnerCallLocks(NULL);
     CHECK(dependency->ArgumentCount == 1);
     // A failed call is logged in lower case, so a test can see it was made.
     if (dependency->Arguments[0] == g_resetOwner.FailAcquire) {
@@ -66,7 +66,7 @@ __ResetOwnerRelease(void* context, void* token)
     uint32_t selector = (uint32_t)((uintptr_t)token - 1000);
 
     (void)context;
-    CHECK(__DependencyLockHeld());
+    __CheckOwnerCallLocks(NULL);
     CHECK((uintptr_t)token > 1000 && selector < 10);
     if (selector == g_resetOwner.FailRelease) {
         g_resetOwner.FailRelease = 0;
@@ -155,8 +155,9 @@ __ResetRequests(struct PlatformBus* bus)
     uint32_t              ownerNode;
 
     CHECK(device != NULL && sibling != NULL && owner != NULL);
-    // The request number is ABI. It follows the firmware node request.
-    CHECK(OSIOCTLREQUEST_DEVICE_RESET == 14);
+    // The request number comes from the header. It follows the firmware
+    // node request and carries no __IOCTL_IN.
+    CHECK(OSIOCTLREQUEST_DEVICE_RESET == (OSIOCTLREQUEST_FIRMWARE_NODE & ~__IOCTL_IN) + 1);
     ownerNode = owner->Firmware.FirmwareNode;
     memset(&g_resetOwner, 0, sizeof(g_resetOwner));
     __TestLock(bus);

@@ -253,6 +253,10 @@ GraphicsShmHostMapView(
     if ((attachment->Scope & scope) != scope) {
         return OS_EPERMISSIONS;
     }
+    if (g_graphicsShmHost.FailMap) {
+        g_graphicsShmHost.FailMap = false;
+        return OS_EOOM;
+    }
     start = attachment->Offset + offset;
     first = start - start % pageSize;
     span = ((start + length - first + pageSize - 1) / pageSize) * pageSize;

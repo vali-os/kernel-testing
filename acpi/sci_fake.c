@@ -1,13 +1,19 @@
 // A fake of what deviced's SCI (services/deviced/firmware/acpi/sci.c) needs
 // from the system, for the host tests that build deviced's namespace code:
 // the device interrupt calls of libddk, the SCI event (sci-event.c) and the
-// job of the userspace scheduler. namespace_test.c and acpi_bus_test.c link
+// jobs of the userspace scheduler. namespace_test.c and acpi_bus_test.c link
 // it. The test's own DeviceIoRead and DeviceIoWrite are the hardware.
 //
 // The fake keeps the fast handler and its resources that sci.c gave, and
-// TestSciFire runs that handler as the kernel would on an interrupt. The SCI
-// job runs on a thread of its own. The event is a counter and a condition
-// variable.
+// TestSciFire runs that handler as the kernel would on an interrupt. The
+// event is a counter and a condition variable.
+//
+// Two jobs are queued: the AML thread (namespace.c), which must be detached,
+// and the SCI job, which must stay on the main unit. Both need the stack of
+// the jobs that run ACPICA. Each runs on a host thread of its own, so the
+// AML thread runs at the same time as the test's main thread and the SCI
+// job, as a detached job does on Vali. The SCI job does too, which is more
+// than the main unit of deviced allows and so covers it.
 #include <ddk/interrupts/interrupt.h>
 #include <firmware/acpi/sci.h>
 #include <os/usched/job.h>
@@ -31,10 +37,22 @@ static pthread_cond_t  g_eventSignal = PTHREAD_COND_INITIALIZER;
 static int             g_eventRaised;
 static int             g_jobWaiting;
 
-// The SCI job. Its ID is what usched_job_current answers on its thread.
-#define TEST_SCI_JOB 77
-static pthread_t g_jobThread;
-static int       g_jobStarted;
+// The jobs. Their IDs are what usched_job_current answers on their threads,
+// and every other thread gets TEST_MAIN_JOB.
+#define TEST_MAIN_JOB 1
+#define TEST_SCI_JOB  77
+#define TEST_AML_JOB  78
+
+struct __TestJob {
+    uuid_t         Id;
+    pthread_t      Thread;
+    int            Started;
+    usched_task_fn Entry;
+    void*          Argument;
+};
+
+static struct __TestJob g_sciJob = { .Id = TEST_SCI_JOB };
+static struct __TestJob g_amlJob = { .Id = TEST_AML_JOB };
 
 void
 TestSciRefuse(oserr_t status)
@@ -153,6 +171,9 @@ DeviceInterruptDestroy(DeviceInterrupt_t* interrupt)
 oserr_t
 AcpiSciEventCreate(struct AcpiSciEvent* event)
 {
+    // The SCI is prepared on the main unit before the AML thread exists, so
+    // the AML thread never creates a descriptor and sees the SCI's ports.
+    assert(usched_job_current() == TEST_MAIN_JOB && !g_amlJob.Started);
     event->Descriptor = 100;
     event->Set = 101;
     return OS_EOK;
@@ -161,6 +182,7 @@ AcpiSciEventCreate(struct AcpiSciEvent* event)
 void
 AcpiSciEventDestroy(struct AcpiSciEvent* event)
 {
+    assert(usched_job_current() == TEST_MAIN_JOB);
     event->Descriptor = -1;
     event->Set = -1;
 }
@@ -189,40 +211,66 @@ AcpiSciEventTake(struct AcpiSciEvent* event)
     pthread_mutex_unlock(&g_eventLock);
 }
 
-struct __JobStart {
-    usched_task_fn Entry;
-    void*          Argument;
-};
-
-static struct __JobStart g_jobStart;
-
 static void*
 __JobThread(void* argument)
 {
-    (void)argument;
-    g_jobStart.Entry(g_jobStart.Argument, NULL);
+    struct __TestJob* job = argument;
+
+    job->Entry(job->Argument, NULL);
     return NULL;
 }
 
-uuid_t
-usched_job_queue(usched_task_fn entry, void* argument)
+void
+usched_job_parameters_init(struct usched_job_parameters* params)
 {
-    // Only the SCI job is queued through here.
-    assert(!g_jobStarted);
-    g_jobStart.Entry = entry;
-    g_jobStart.Argument = argument;
-    if (pthread_create(&g_jobThread, NULL, __JobThread, NULL) != 0) {
+    params->stack_size = 4096 * 4;
+    params->detached = false;
+    params->affinity_mask = NULL;
+}
+
+void
+usched_job_parameters_set_detached(struct usched_job_parameters* params, bool detached)
+{
+    params->detached = detached;
+}
+
+uuid_t
+usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job_parameters* params)
+{
+    // The detached job is the AML thread, the other one the SCI job. Each is
+    // queued once.
+    struct __TestJob* job = params->detached ? &g_amlJob : &g_sciJob;
+
+    assert(params->stack_size == 64U * 1024U);
+    assert(!job->Started);
+    job->Entry = entry;
+    job->Argument = argument;
+    job->Started = 1;
+    if (pthread_create(&job->Thread, NULL, __JobThread, job) != 0) {
+        job->Started = 0;
         return UUID_INVALID;
     }
-    pthread_detach(g_jobThread);
-    g_jobStarted = 1;
-    return TEST_SCI_JOB;
+    pthread_detach(job->Thread);
+    return job->Id;
+}
+
+void
+TestJobsQueued(int* detached, int* shared)
+{
+    *detached = g_amlJob.Started;
+    *shared = g_sciJob.Started;
 }
 
 uuid_t
 usched_job_current(void)
 {
-    return g_jobStarted && pthread_equal(pthread_self(), g_jobThread) ? TEST_SCI_JOB : 1;
+    if (g_sciJob.Started && pthread_equal(pthread_self(), g_sciJob.Thread)) {
+        return TEST_SCI_JOB;
+    }
+    if (g_amlJob.Started && pthread_equal(pthread_self(), g_amlJob.Thread)) {
+        return TEST_AML_JOB;
+    }
+    return TEST_MAIN_JOB;
 }
 
 /******************************************************************************

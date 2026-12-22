@@ -32,6 +32,7 @@ STACK = {
     "protocols/ipv4": ["arp", "ipv4", "icmp"],
     "protocols/transport": ["ports"],
     "protocols/udp": ["udp", "send", "receive"],
+    "protocols/tcp": ["tcp", "input", "output", "timer", "congestion", "assembly", "options"],
     "api/operations": ["engine", "operation", "endpoint", "passes"],
     "api/inet": ["inet", "control", "send", "receive"],
     "api/control": ["control"],
@@ -40,10 +41,11 @@ RUNTIME_SOURCES = ["services/netd/runtime/protocols.c", "services/netd/runtime/r
 IFCONFIG_SOURCES = ["services/netd/ifconfig/ifconfig.c", "services/netd/ifconfig/dhcp.c",
                     "services/netd/ifconfig/dhcp/client.c", "services/netd/ifconfig/dhcp/lease.c",
                     "services/netd/ifconfig/dhcp/message.c"]
-# The Internet socket layer keeps its pipes in the streambuffers of libds.
-# libds_host.c has the host versions of the libds functions that the C library
-# of the target supplies.
-LIBDS_SOURCES = ["librt/libds/streambuffer.c", "testing/net/libds_host.c"]
+# The Internet socket layer keeps its pipes in the streambuffers of libds, and
+# TCP draws its first sequence numbers with SipHash of libds. libds_host.c has
+# the host versions of the libds functions that the C library of the target
+# supplies.
+LIBDS_SOURCES = ["librt/libds/streambuffer.c", "librt/libds/hash_sip.c", "testing/net/libds_host.c"]
 ADAPTER_CORE = ["session", "buffers", "leases", "batches", "rx", "tx", "request-scheduler", "events"]
 
 

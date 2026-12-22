@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='vali-socket-io-') as directory:
              '-DMOLLENOS', '-D__time64_t=int64_t', '-DNDEBUG', '-fms-extensions',
              '-Wno-macro-redefined', '-ffunction-sections', '-fdata-sections',
              '-Wl,--gc-sections', '-fsanitize=address,undefined',
-             '-fno-sanitize-recover=all', '-mllvm', '-asan-globals=0', '-g', '-I' + directory]
+             '-fno-sanitize-recover=all', '-mllvm', '-asan-globals=0', '-g', '-pthread', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
                'librt/libddk/include', 'librt/libgracht/include', 'services/netd')]
@@ -96,6 +96,9 @@ with tempfile.TemporaryDirectory(prefix='vali-socket-io-') as directory:
             'write into the pipe of any socket': (
                 'services/netd/sockets/domains/local.c', 'SOCKET_LOCAL_SOURCE',
                 'if (TargetSocket != NULL && TargetSocket->DomainType != AF_LOCAL) {', 'if (false) {'),
+            'go on after a short stream send': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '        if (bytes_streamed < iov->iov_len) {\n            break;\n        }\n', ''),
             'forget truncated address length': (
                 'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
                 'message->msg_name != NULL ? packet.addresslen : 0', 'addressBytes'),

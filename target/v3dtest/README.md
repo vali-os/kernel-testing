@@ -49,7 +49,7 @@ clear test and was named `v3dclear`.
 | --- | --- |
 | `v3dtest.c` | The service entry, the search for the driver through deviced, the Vali transport, the order of the tests and the last line. |
 | `test_run.c`, `test_run.h` | What every test shares: the result and its summary line, the objects a run holds, the first steps, buffers and mappings, the submit, the wait, the job time, the release, and the program's last line from the results. |
-| `test_calls.c`, `test_calls.h` | One function for each call to the driver. |
+| `test_calls.c`, `test_calls.h` | One function for each call to the driver. `import_buffer` and `wait_jobs` are only used by the gpu-present mode of `testing/target/displaytest`. |
 | `test_views.c`, `test_views.h` | Writing and reading a buffer through a client view. |
 | `clear.c`, `clear.h` | The steps of the clear test, which the reset test also uses. |
 | `render_list.c`, `render_list.h` | The clear test's target layout and its render list, written packet by packet. |
@@ -684,6 +684,15 @@ that tile. The generic tile list stores the tile buffer into the target and
 clears it again. `render_list.c` lists every packet with its fields. The
 layouts come from Mesa's `src/broadcom/cle/v3d_packet.xml`, and the order
 from Mesa's render list code (`src/gallium/drivers/v3d/v3dx_rcl.c`).
+
+`V3dClearBuildListsWithStride` writes the same lists for a tile that lies
+inside a larger raster image: only the row length in the store packet
+changes, so the store writes 64 rows of 64 pixels at the given address,
+with the image's rows apart, and leaves the other pixels alone. The row must
+hold the tile and fit the 20 bit stride field. The gpu-present mode of
+`testing/target/displaytest` clears 16 tiles of a display image this way,
+together with `V3dTestImportBuffer` and `V3dTestWaitJobs` of `test_run.c`.
+`graphics-v3d-clear-list` compares these lists with Mesa's packer too.
 
 ## The triangle test's recorded job
 

@@ -55,9 +55,27 @@ oserr_t DeviceInterruptBusAttach(const struct InterruptBusAttachRequest* request
     CHECK(request->Vectors[0].Completion == UUID_INVALID);
     return g_nativeAttachStatus;
 }
+// The answers of the next closes, in order, for the cases of a lost driver
+// (__NativeDriverLost). After them, g_nativeCloseStatus answers again.
+// g_nativeCloses counts every close, and g_nativeClosePrincipal is the
+// process of the last one.
+static oserr_t      g_nativeCloseAnswers[4];
+static unsigned int g_nativeCloseAnswerCount;
+static unsigned int g_nativeCloseAnswerNext;
+static unsigned int g_nativeCloses;
+static uuid_t       g_nativeClosePrincipal;
+
 oserr_t DeviceInterruptBusClose(uuid_t allocation, uuid_t principal, uuid_t device)
 {
     CHECK(allocation && principal && device);
+    // A close is a kernel call: it runs without the dependency lock and
+    // without any bus lock.
+    CHECK(!__DependencyLockHeld() && !__BusLockHeld());
+    g_nativeCloses++;
+    g_nativeClosePrincipal = principal;
+    if (g_nativeCloseAnswerNext < g_nativeCloseAnswerCount) {
+        return g_nativeCloseAnswers[g_nativeCloseAnswerNext++];
+    }
     return g_nativeCloseStatus;
 }
 oserr_t DeviceInterruptBusStatus(uuid_t allocation, uuid_t principal, uuid_t device)
@@ -66,9 +84,19 @@ oserr_t DeviceInterruptBusStatus(uuid_t allocation, uuid_t principal, uuid_t dev
     return OS_EOK;
 }
 
+// Run once by the next owner call, as another job: __NativeRequestGate uses
+// it to send a request for a second device while the first one waits.
+static void (*g_duringOwnerCall)(void);
+
 static oserr_t __DependencyAcquire(void* context, const struct FdtPlatformDependency* dependency, void** token)
 {
-    CHECK(__DependencyLockHeld());
+    void (*duringCall)(void) = g_duringOwnerCall;
+
+    __CheckOwnerCallLocks(NULL);
+    if (duringCall != NULL) {
+        g_duringOwnerCall = NULL;
+        __RunAsOtherJob(duringCall);
+    }
     CHECK(dependency->Kind == (enum FdtPlatformDependencyKind)g_dependencyAcquires);
     g_dependencyAcquires++;
     if (g_dependencyAcquires == g_dependencyFailAcquire) {
@@ -79,7 +107,7 @@ static oserr_t __DependencyAcquire(void* context, const struct FdtPlatformDepend
 }
 static oserr_t __DependencyRelease(void* context, void* token)
 {
-    CHECK(__DependencyLockHeld());
+    __CheckOwnerCallLocks(NULL);
     if (g_dependencyFailRelease) {
         return OS_EBUSY;
     }
@@ -110,7 +138,6 @@ static void __NativeFirmwareFailures(struct PlatformBus* bus, struct PlatformEnt
     struct FdtPlatformDependencies savedDependencies;
     const uint8_t reference[] = { 0, 0, 0, 100, 0, 0, 0, 22 };
     struct FdtProperty property = { "iommus", reference, 4 };
-    struct PlatformEntry missing;
     const uint8_t hertz[] = { 0x01, 0x6e, 0x36, 0x00 };
     const uint8_t zeroHertz[] = { 0, 0, 0, 0 };
     struct FdtProperty fixedProperties[] = {
@@ -181,11 +208,16 @@ static void __NativeFirmwareFailures(struct PlatformBus* bus, struct PlatformEnt
 
     memset(&dependencies, 0xa5, sizeof(dependencies));
     savedDependencies = dependencies;
+    // The assigned-clock properties are left to the device's driver. The
+    // plan decodes, and holds no entry for them.
     property.Name = "assigned-clocks";
     node->View.Properties = &property;
     node->View.PropertyCount = 1;
-    CHECK(FdtPlatformDependencies(bus->Tree, node->NodeOffset, &dependencies) == OS_ENOTSUPPORTED);
-    CHECK(!memcmp(&dependencies, &savedDependencies, sizeof(dependencies)));
+    CHECK(FdtPlatformDependencies(bus->Tree, node->NodeOffset, &dependencies) == OS_EOK);
+    for (uint32_t i = 0; i < dependencies.Count; i++) {
+        CHECK(dependencies.Entries[i].Consumer != node->NodeOffset);
+    }
+    dependencies = savedDependencies;
     *node = savedNode;
     CHECK(FdtFindResources(bus->Tree, 10, &provider) == OS_EOK);
     clock = (void*)FdtTreeNode(bus->Tree, provider.NodeOffset);
@@ -233,14 +265,6 @@ static void __NativeFirmwareFailures(struct PlatformBus* bus, struct PlatformEnt
     CHECK(FdtPlatformDependencies(bus->Tree, node->NodeOffset, &dependencies) == OS_EINVALPARAMS);
     CHECK(!memcmp(&dependencies, &savedDependencies, sizeof(dependencies)));
     *node = savedNode;
-
-    // The Ethernet check before DevicePrepare looks the device's node up in
-    // the tree. A record that names no node is refused before anything is
-    // read from it.
-    missing = *entry;
-    missing.Firmware.FirmwareNode = UINT32_MAX;
-    CHECK(PlatformEthernetCheckPrepare(&missing) == OS_ENOENT);
-    CHECK(PlatformEthernetCheckPrepare(entry) == OS_EOK);
 }
 
 static void
@@ -562,7 +586,7 @@ __NativeCascadeInterrupts(
 // The owner list keys an owner by node and kind, so a test owner registers
 // once for each of these kinds, with the same operations.
 static const enum FdtPlatformDependencyKind g_testOwnerKinds[] = {
-    FdtPlatformPower, FdtPlatformSupply, FdtPlatformClock, FdtPlatformReset, FdtPlatformPins, FdtPlatformPhy
+    FdtPlatformPower, FdtPlatformSupply, FdtPlatformClock, FdtPlatformReset, FdtPlatformPins
 };
 #define TEST_OWNER_KIND_COUNT (sizeof(g_testOwnerKinds) / sizeof(g_testOwnerKinds[0]))
 
@@ -719,7 +743,9 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(entry->DeviceId));
     CHECK(__TestRegisterOwner(bus, provider) == OS_EEXISTS);
-    for (failure = 1; failure <= 6; failure++) {
+    // Five entries: power, supply, clock, reset and pin state. "phys" gets
+    // none, its driver handles it.
+    for (failure = 1; failure <= 5; failure++) {
         g_dependencyAcquires = g_dependencyReleases = 0;
         g_dependencyFailAcquire = failure;
         CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
@@ -729,12 +755,12 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     g_dependencyAcquires = g_dependencyReleases = g_dependencyFailAcquire = 0;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
-    CHECK(g_dependencyAcquires == 6);
+    CHECK(g_dependencyAcquires == 5);
     CHECK(__TestUnregisterOwner(bus, provider) == OS_EBUSY);
 
     // The owner leaves every optional operation NULL. deviced answers
     // OS_ENOTSUPPORTED for them. Plan order: power 0, supply 1, clock 2.
-    __TestLock(bus);
+    // Owner operations are called without the dependency lock and a bus lock.
     CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 1, 2, &rate) == OS_ENOTSUPPORTED);
     CHECK(DmConsumerPreparedSupplySwitch(&entry->Consumer, 1, 1, 0) == OS_ENOTSUPPORTED);
     CHECK(DmConsumerPreparedSupplyVoltage(&entry->Consumer, 1, 1, &microvolts) == OS_ENOTSUPPORTED);
@@ -744,7 +770,6 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     CHECK(DmConsumerPreparedSupplySwitch(&entry->Consumer, 1, 2, 1) == OS_EINVALPARAMS);
     CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 2, 2, &rate) == OS_EPERMISSIONS);
     CHECK(DmConsumerPreparedClockRate(&entry->Consumer, 1, 99, &rate) == OS_EINVALPARAMS);
-    __TestUnlock(bus);
     activation = DeviceStart;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
@@ -756,6 +781,336 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     g_dependencyFailRelease = 0;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
-    CHECK(g_dependencyReleases == 6);
+    CHECK(g_dependencyReleases == 5);
     CHECK(__TestUnregisterOwner(bus, provider) == OS_EOK);
+}
+
+/*
+ * The request gate of the platform bus (DmConsumerRequestBegin and
+ * DmConsumerRequestEnd): a request marks its device busy and runs without
+ * the bus lock.
+ */
+
+// The devices of __NativeRequestGate. g_gateDevice is the one whose request
+// waits for an owner, g_gateOther a second device of the same bus.
+static struct PlatformBus*   g_gateBus;
+static struct PlatformEntry* g_gateDevice;
+static struct PlatformEntry* g_gateOther;
+static unsigned int          g_gateOtherServed;
+static unsigned int          g_gateOtherEnded;
+
+// A second device of the bus is served while the first one's request waits
+// for its owner. The first device stays busy, and its job holds neither the
+// dependency lock nor the bus lock.
+static void
+__GateServeOther(void)
+{
+    struct DeviceFirmwareNodeRequest request = { 0 };
+
+    CHECK(DmConsumerIsBusy(&g_gateDevice->Consumer));
+    CHECK(!__SetAsideLockHeld(&g_dependencyLock) && !__SetAsideLockHeld(&g_gateBus->Lock));
+    CHECK(DmHandleIoctl(1, g_gateOther->DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE,
+        &request, sizeof(request)) == OS_EOK);
+    CHECK(!DmConsumerIsBusy(&g_gateOther->Consumer));
+    g_gateOtherServed++;
+}
+
+// Ends the request that another job started for g_gateDevice, as that job
+// would once its driver answered.
+static void
+__GateEndOther(void)
+{
+    CHECK(DmConsumerIsBusy(&g_gateDevice->Consumer));
+    DmConsumerRequestEnd(&g_gateDevice->Consumer, &g_gateBus->Lock, &g_gateBus->Idle);
+    g_gateOtherEnded++;
+}
+
+// Like __GateEndOther, but the bus starts its removal before the request ends.
+static void
+__GateEndOtherDuringRemoval(void)
+{
+    usched_mtx_lock(&g_gateBus->Lock);
+    g_gateBus->State = PlatformBusRemoving;
+    usched_mtx_unlock(&g_gateBus->Lock);
+    __GateEndOther();
+}
+
+// Like __GateEndOther, for a waiting request that turns DMA on: that request
+// keeps the DMA lock while it waits.
+static void
+__GateEndOtherUnderDmaLock(void)
+{
+    CHECK(__SetAsideLockHeld(&g_dmDmaLock) && !__SetAsideLockHeld(&g_gateBus->Lock));
+    __GateEndOther();
+}
+
+// Starts a request for g_gateDevice as another job would, so the next request
+// of the test finds the device busy.
+static void
+__GateStartOther(void)
+{
+    CHECK(DmConsumerRequestBegin(&g_gateDevice->Consumer, &g_gateBus->Lock, &g_gateBus->Idle,
+        __PlatformCheckBus, g_gateDevice) == OS_EOK);
+    CHECK(DmConsumerIsBusy(&g_gateDevice->Consumer));
+}
+
+static void __NativeRequestGate(struct PlatformBus* bus, struct PlatformEntry* entry,
+    struct PlatformEntry* other, uint32_t provider)
+{
+    struct DeviceFirmwareNodeRequest node = { 0 };
+    struct DmDmaDescription          dma;
+    struct DmDmaLease*               lease = NULL;
+    enum DeviceStage                 activation = DevicePrepare;
+    DmDevice_t*                      registered;
+    unsigned int                     waits;
+
+    g_gateBus = bus;
+    g_gateDevice = entry;
+    g_gateOther = other;
+    g_gateOtherServed = g_gateOtherEnded = 0;
+    CHECK(__TestRegisterOwner(bus, provider) == OS_EOK);
+
+    // The owner call of a prepare runs with the device busy and the bus lock
+    // free, and a request for another device of the bus is served meanwhile.
+    g_dependencyAcquires = g_dependencyReleases = g_dependencyFailAcquire = 0;
+    g_duringOwnerCall = __GateServeOther;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    CHECK(g_gateOtherServed == 1 && g_duringOwnerCall == NULL);
+    CHECK(!DmConsumerIsBusy(&entry->Consumer) && DmConsumerIsPrepared(&entry->Consumer));
+
+    // A second request for a busy device waits, and runs once the first has
+    // ended.
+    __GateStartOther();
+    waits = g_idleWaits;
+    g_onIdleWait = __GateEndOther;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE, &node, sizeof(node)) == OS_EOK);
+    CHECK(g_idleWaits == waits + 1 && g_gateOtherEnded == 1 && g_onIdleWait == NULL);
+    CHECK(!DmConsumerIsBusy(&entry->Consumer));
+
+    // A request that turns DMA on waits with the DMA lock held.
+    __GateStartOther();
+    activation = DeviceStart;
+    g_onIdleWait = __GateEndOtherUnderDmaLock;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    CHECK(g_idleWaits == waits + 2 && g_gateOtherEnded == 2 && !DmConsumerIsBusy(&entry->Consumer));
+
+    // DMA preparation does not wait for a busy device: it answers OS_EBUSY
+    // and takes no reference.
+    __GateStartOther();
+    CHECK(PlatformPrepareDma(entry, 1, &dma) == OS_EBUSY && entry->DmaReferences == 0);
+    CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
+    CHECK(entry->DmaReferences == 0);
+
+    // A request woken after the bus started its removal is refused, and its
+    // device stays idle.
+    g_onIdleWait = __GateEndOtherDuringRemoval;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE, &node, sizeof(node)) == OS_EBUSY);
+    CHECK(g_idleWaits == waits + 3 && g_gateOtherEnded == 3 && !DmConsumerIsBusy(&entry->Consumer));
+    bus->State = PlatformBusActive;
+
+    // The device is idle again after a request that failed: a bad buffer,
+    // a refused caller, an owner that fails and a refused stop.
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_FIRMWARE_NODE,
+        &node, sizeof(node) - 1) == OS_EINVALPARAMS);
+    CHECK(!DmConsumerIsBusy(&entry->Consumer));
+    activation = DevicePrepare;
+    CHECK(DmHandleIoctl(2, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EPERMISSIONS);
+    CHECK(!DmConsumerIsBusy(&entry->Consumer));
+    activation = DeviceStop;
+    g_dependencyFailRelease = 1;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EBUSY);
+    CHECK(!DmConsumerIsBusy(&entry->Consumer));
+    g_dependencyFailRelease = 0;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+
+    // Removal refuses a bus while a device request runs, also when the
+    // device holds nothing else. The request holds its registry request
+    // count, as a real one does.
+    registered = DmDeviceFindLocked(entry->DeviceId);
+    registered->ActiveRequests++;
+    __GateStartOther();
+    CHECK(PlatformBusDestroy(bus) == OS_EBUSY && bus->State == PlatformBusActive);
+    __GateEndOther();
+    registered->ActiveRequests--;
+
+    activation = DevicePrepare;
+    g_dependencyAcquires = g_dependencyReleases = 0;
+    g_dependencyFailAcquire = 2;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EUNKNOWN);
+    CHECK(!DmConsumerIsBusy(&entry->Consumer) && entry->Consumer.Preparation == NULL);
+    g_dependencyAcquires = g_dependencyReleases = g_dependencyFailAcquire = 0;
+    CHECK(__TestUnregisterOwner(bus, provider) == OS_EOK);
+}
+
+/*
+ * The cleanup after a driver whose process ended (__PlatformDriverLost in
+ * requests/device.c). The device manager calls it once per device, with no
+ * lock held, after every request of the driver has returned and its DMA
+ * lease is released. The controller case is __ControllerDriverLost in
+ * platform_controller_test.inc.
+ */
+
+// Log lines per level, kept by OSSysLogWrite in platform_bus_test.c.
+static unsigned int g_logCounts[8];
+static unsigned int __LogProblems(void);
+
+// Runs DriverLost as the device manager does: through the operations of the
+// bus, with no lock held before and none left held after.
+static void
+__LostRun(struct PlatformEntry* entry)
+{
+    CHECK(g_platformDeviceOperations.DriverLost != NULL);
+    CHECK(g_lockCount == 0);
+    g_platformDeviceOperations.DriverLost(entry);
+    CHECK(g_lockCount == 0 && !DmConsumerIsBusy(&entry->Consumer));
+}
+
+// Prepares a device for process 1 and reserves both of its interrupt lines.
+static void
+__LostPrepareWithLines(struct PlatformEntry* entry)
+{
+    struct DeviceInterruptSourceRequest irq = { .Operation = DeviceInterruptSourceReserve };
+    enum DeviceStage                    activation = DevicePrepare;
+
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    g_nativeAttachStatus = g_nativeCloseStatus = OS_EOK;
+    for (uint32_t i = 0; i < 2; i++) {
+        irq.Allocation = 801 + i;
+        irq.Index = i;
+        CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL,
+            &irq, sizeof(irq)) == OS_EOK);
+    }
+    CHECK(entry->Interrupts[0].Allocation == 801 && entry->Interrupts[1].Allocation == 802);
+}
+
+// Sets the answers of the next closes of the kernel model.
+static void
+__LostCloseAnswers(oserr_t first, oserr_t second)
+{
+    g_nativeCloseAnswers[0] = first;
+    g_nativeCloseAnswers[1] = second;
+    g_nativeCloseAnswerCount = 2;
+    g_nativeCloseAnswerNext = 0;
+    g_nativeCloses = 0;
+}
+
+// Ends the request that another job started for g_gateDevice, as that job
+// would once its driver answered. The cleanup has not touched the device
+// yet: it waits for this request.
+static void
+__LostEndOther(void)
+{
+    CHECK(DmConsumerIsPrepared(&g_gateDevice->Consumer));
+    CHECK(PlatformInterruptsInUse(g_gateDevice, NULL) && g_nativeCloses == 0);
+    __GateEndOther();
+}
+
+static void __NativeDriverLost(struct PlatformBus* bus, struct PlatformEntry* entry,
+    struct PlatformEntry* dependent, uint32_t provider)
+{
+    struct DeviceInterruptSourceRequest irq = { .Operation = DeviceInterruptSourceRelease };
+    enum DeviceStage                    activation;
+    unsigned int                        errors;
+    unsigned int                        waits;
+
+    // Both lines are released with the process that holds them. The kernel
+    // has removed the group of the first one with the ended process
+    // (OS_ENOENT), which counts as released. Then the dependencies go. The
+    // cleanup also runs while the bus is being removed, which refuses every
+    // request.
+    __LostPrepareWithLines(entry);
+    __LostCloseAnswers(OS_ENOENT, OS_EOK);
+    errors = g_logCounts[OSSYSLOGLEVEL_ERROR];
+    bus->State = PlatformBusRemoving;
+    __LostRun(entry);
+    bus->State = PlatformBusActive;
+    CHECK(g_nativeCloses == 2 && g_nativeClosePrincipal == 1);
+    CHECK(!PlatformInterruptsInUse(entry, NULL));
+    CHECK(entry->Consumer.Preparation == NULL && !DmConsumerIsPrepared(&entry->Consumer));
+    CHECK(g_logCounts[OSSYSLOGLEVEL_ERROR] == errors);
+
+    // A line whose close fails keeps its lease, and that is logged. The next
+    // line is released anyway. The dependencies stay, because an interrupt
+    // still uses the device.
+    __LostPrepareWithLines(entry);
+    __LostCloseAnswers(OS_EBUSY, OS_EOK);
+    errors = g_logCounts[OSSYSLOGLEVEL_ERROR];
+    __LostRun(entry);
+    CHECK(g_nativeCloses == 2);
+    CHECK(entry->Interrupts[0].Allocation == 801 && entry->Interrupts[0].State == DmInterruptLeaseAttached);
+    CHECK(!DmInterruptLeaseInUse(&entry->Interrupts[1]));
+    CHECK(entry->Consumer.Preparation != NULL);
+    CHECK(g_logCounts[OSSYSLOGLEVEL_ERROR] > errors);
+    g_nativeCloseAnswerCount = 0;
+    irq.Allocation = 801;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_CONTROL, &irq, sizeof(irq)) == OS_EOK);
+    activation = DeviceStop;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+
+    // The cleanup goes through the request gate: a request of the device that
+    // still runs is waited for, and the cleanup runs after it.
+    __LostPrepareWithLines(entry);
+    __LostCloseAnswers(OS_EOK, OS_EOK);
+    g_gateBus = bus;
+    g_gateDevice = entry;
+    g_gateOtherEnded = 0;
+    __GateStartOther();
+    waits = g_idleWaits;
+    g_onIdleWait = __LostEndOther;
+    __LostRun(entry);
+    CHECK(g_idleWaits == waits + 1 && g_gateOtherEnded == 1 && g_onIdleWait == NULL);
+    CHECK(g_nativeCloses == 2 && !PlatformInterruptsInUse(entry, NULL));
+    CHECK(entry->Consumer.Preparation == NULL);
+    g_nativeCloseAnswerCount = 0;
+
+    // Every dependency of the plan is given back through its owner, whatever
+    // process prepared it, and the supply choices of the driver end. A
+    // dependency whose release fails keeps its token, and that is logged.
+    CHECK(__TestRegisterOwner(bus, provider) == OS_EOK);
+    g_dependencyAcquires = g_dependencyReleases = g_dependencyFailAcquire = 0;
+    activation = DevicePrepare;
+    CHECK(DmHandleIoctl(1, dependent->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    CHECK(g_dependencyAcquires == 5);
+    g_dependencyFailRelease = 1;
+    errors = g_logCounts[OSSYSLOGLEVEL_ERROR];
+    __LostRun(dependent);
+    CHECK(dependent->Consumer.Preparation != NULL && g_dependencyReleases == 0);
+    CHECK(g_logCounts[OSSYSLOGLEVEL_ERROR] > errors);
+    g_dependencyFailRelease = 0;
+    dependent->Consumer.SupplyManaged = 1U << 1;
+    dependent->Consumer.SupplyPrincipal = 1;
+    __LostRun(dependent);
+    CHECK(dependent->Consumer.Preparation == NULL && g_dependencyReleases == 5);
+    CHECK(dependent->Consumer.SupplyManaged == 0 && dependent->Consumer.SupplyPrincipal == UUID_INVALID);
+    CHECK(__TestUnregisterOwner(bus, provider) == OS_EOK);
+
+    // The device manager releases the DMA lease before the cleanup. Should
+    // a DMA reference be left anyway, the dependencies stay, as DMA may
+    // still need the clocks, and that is logged.
+    activation = DevicePrepare;
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    entry->DmaReferences = 1;
+    errors = __LogProblems();
+    __LostRun(entry);
+    CHECK(entry->Consumer.Preparation != NULL && __LogProblems() > errors);
+    entry->DmaReferences = 0;
+    __LostRun(entry);
+    CHECK(entry->Consumer.Preparation == NULL);
+
+    // A device that its driver left with nothing set up stays as it is.
+    errors = __LogProblems();
+    g_nativeCloses = 0;
+    __LostRun(entry);
+    CHECK(g_nativeCloses == 0 && entry->Consumer.Preparation == NULL);
+    CHECK(__LogProblems() == errors);
 }

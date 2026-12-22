@@ -19,6 +19,7 @@
 
 #include <aio.h>
 #include <assert.h>
+#include <os/convert/grants.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -105,10 +106,29 @@ __OnOutputChanged(
     };
 }
 
+static void
+__OnRenderSourceReady(
+    _In_ gracht_client_t*                   client,
+    _In_ void*                              context,
+    _In_ const struct ctt_displayobjectref* image,
+    _In_ const oserr_t                      status)
+{
+    struct DisplayTestEvents* events = context;
+
+    (void)client;
+    __RecordOrder(events, 'S');
+    assert(events->ReadyCount < DISPLAY_TEST_EVENTS);
+    events->Ready[events->ReadyCount++] = (struct DisplayTestSourceReady) {
+        .Image = *image,
+        .Status = status
+    };
+}
+
 static const struct ctt_display_client_events g_events = {
-    .presented      = __OnPresented,
-    .released       = __OnReleased,
-    .output_changed = __OnOutputChanged
+    .presented           = __OnPresented,
+    .released            = __OnReleased,
+    .output_changed      = __OnOutputChanged,
+    .render_source_ready = __OnRenderSourceReady
 };
 
 void
@@ -121,6 +141,12 @@ DisplayTestStart(
     DisplayTestStartWith(fixture, suite, &info);
 }
 
+// How the test service gets its render source calls.
+enum __RenderCalls {
+    __WithRenderCalls,
+    __WithoutRenderCalls
+};
+
 // Creates the service with these limits and this control check, and serves
 // it. The fixture is cleared first, so a check whose context lies in the
 // fixture keeps a valid context.
@@ -129,17 +155,25 @@ __Start(
     _Out_ struct DisplayTestFixture*        fixture,
     _In_  const char*                       suite,
     _In_  const struct DisplayDeviceInfo*   info,
-    _In_  const struct DisplayControlCheck* control)
+    _In_  const struct DisplayControlCheck* control,
+    _In_  enum __RenderCalls                render)
 {
-    struct DisplayBackend backend;
+    struct DisplayBackend          backend;
+    struct DisplaySessionHandleOps handles;
 
     memset(fixture, 0, sizeof(*fixture));
     g_displayTestErrors = 0;
+    g_displayTestWarnings = 0;
     DisplayHostSetCapabilities(0, 0);
     DisplayTestBackendInitialize(&fixture->Backend);
     backend = DisplayTestBackendCalls(&fixture->Backend);
+    if (render == __WithoutRenderCalls) {
+        backend.RenderSources = NULL;
+    }
+    handles = DisplayTestHandleCalls(&fixture->Handles);
     snprintf(fixture->Name, sizeof(fixture->Name), "vali-display-%s-%ld", suite, (long)getpid());
-    assert(DisplayServiceCreate(info, &backend, control, DisplayProtocolEvents(), &fixture->Service) == OS_EOK);
+    assert(DisplayServiceCreate(info, &backend, control, &handles, DisplayProtocolEvents(), &fixture->Service) ==
+           OS_EOK);
     fixture->Server = DisplayHostListen(fixture->Name, __Connected, &fixture->Listener);
     assert(DisplayProtocolAttach(fixture->Server, fixture->Service, DisplayHostAuthenticate) == OS_EOK);
 }
@@ -152,7 +186,18 @@ DisplayTestStartWith(
 {
     struct DisplayControlCheck control = DisplayTestControlCheck(&fixture->Control);
 
-    __Start(fixture, suite, info, &control);
+    __Start(fixture, suite, info, &control, __WithRenderCalls);
+}
+
+void
+DisplayTestStartWithoutRender(
+    _Out_ struct DisplayTestFixture* fixture,
+    _In_  const char*                suite)
+{
+    struct DisplayControlCheck control = DisplayTestControlCheck(&fixture->Control);
+    struct DisplayDeviceInfo   info = DisplayTestDeviceInfo();
+
+    __Start(fixture, suite, &info, &control, __WithoutRenderCalls);
 }
 
 void
@@ -163,7 +208,7 @@ DisplayTestStartWithCheck(
 {
     struct DisplayDeviceInfo info = DisplayTestDeviceInfo();
 
-    __Start(fixture, suite, &info, control);
+    __Start(fixture, suite, &info, control, __WithRenderCalls);
 }
 
 void
@@ -192,7 +237,9 @@ DisplayTestStop(
     }
     assert(status == OS_EOK);
     assert(DisplayTestLiveStorages(&fixture->Backend) == 0);
+    assert(DisplayTestLiveSources(&fixture->Backend) == 0);
     DisplayTestCheckStorages(&fixture->Backend);
+    DisplayTestCheckHandles(&fixture->Handles);
     gracht_server_request_shutdown(fixture->Server);
     (void)gracht_server_handle_event(fixture->Server, fixture->Listener, 0);
 }
@@ -338,12 +385,64 @@ DisplayTestOpen(
     _Out_ struct ctt_displaysessionref* sessionOut)
 {
     struct gracht_message_context call = { 0 };
+    struct sys_grant_token        token;
     oserr_t                       status;
 
     assert(ctt_display_open(peer->Client, &call, DISPLAY_TEST_DEVICE_ID, version, flags) == 0);
     __Exchange(fixture, peer, &call);
-    assert(ctt_display_open_result(peer->Client, &call, &status, sessionOut) == 0);
+    assert(ctt_display_open_result(peer->Client, &call, &status, sessionOut, &token) == 0);
+    if (status == OS_EOK) {
+        peer->SessionToken = token;
+    } else {
+        assert(token.export_id == 0 && token.version == 0);
+    }
     return status;
+}
+
+oserr_t
+DisplayTestImportSessionToken(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct DisplayTestPeer*    peer)
+{
+    GrantToken_t token;
+    uuid_t       resource;
+    oserr_t      status;
+
+    assert(__FromSysGrantToken(&peer->SessionToken, &token) == OS_EOK);
+    status = DisplayTestHandleImport(&fixture->Handles, &token, (uint64_t)getpid(), &resource);
+    if (status == OS_EOK) {
+        peer->SessionHandle = resource;
+    }
+    return status;
+}
+
+oserr_t
+DisplayTestCloseSessionHandle(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct DisplayTestPeer*    peer)
+{
+    uuid_t reported;
+
+    DisplayTestHandleRelease(&fixture->Handles, peer->SessionHandle);
+    assert(DisplayTestNextReported(&fixture->Handles, &reported));
+    assert(reported == peer->SessionHandle);
+    assert(!DisplayTestNextReported(&fixture->Handles, &reported));
+    return DisplayServiceSessionHandleClosed(fixture->Service, reported);
+}
+
+uint32_t
+DisplayTestDeliverReported(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ oserr_t                    expected)
+{
+    uuid_t   reported;
+    uint32_t count = 0;
+
+    while (DisplayTestNextReported(&fixture->Handles, &reported)) {
+        assert(DisplayServiceSessionHandleClosed(fixture->Service, reported) == expected);
+        count++;
+    }
+    return count;
 }
 
 oserr_t
@@ -433,6 +532,23 @@ DisplayTestReleaseImage(
 }
 
 oserr_t
+DisplayTestShareImage(
+    _In_  struct DisplayTestFixture*          fixture,
+    _In_  struct DisplayTestPeer*             peer,
+    _In_  const struct ctt_displaysessionref* session,
+    _In_  const struct ctt_displayobjectref*  image,
+    _Out_ struct sys_grant_token*             tokenOut)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t                       status;
+
+    assert(ctt_display_share_image(peer->Client, &call, session, image) == 0);
+    __Exchange(fixture, peer, &call);
+    assert(ctt_display_share_image_result(peer->Client, &call, &status, tokenOut) == 0);
+    return status;
+}
+
+oserr_t
 DisplayTestCheckState(
     _In_ struct DisplayTestFixture*          fixture,
     _In_ struct DisplayTestPeer*             peer,
@@ -481,6 +597,42 @@ DisplayTestPresent(
     assert(ctt_display_present(peer->Client, &call, session, output, image, requestId) == 0);
     __Exchange(fixture, peer, &call);
     assert(ctt_display_present_result(peer->Client, &call, &status) == 0);
+    return status;
+}
+
+oserr_t
+DisplayTestAttachRenderSource(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ uuid_t                              graphicsDeviceId)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t                       status;
+
+    assert(ctt_display_attach_render_source(peer->Client, &call, session, image, graphicsDeviceId) == 0);
+    __Exchange(fixture, peer, &call);
+    assert(ctt_display_attach_render_source_result(peer->Client, &call, &status) == 0);
+    return status;
+}
+
+oserr_t
+DisplayTestPresentRendered(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ uint32_t                            output,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ uint64_t                            requestId,
+    _In_ uint64_t                            renderPoint)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t                       status;
+
+    assert(ctt_display_present_rendered(peer->Client, &call, session, output, image, requestId, renderPoint) == 0);
+    __Exchange(fixture, peer, &call);
+    assert(ctt_display_present_rendered_result(peer->Client, &call, &status) == 0);
     return status;
 }
 

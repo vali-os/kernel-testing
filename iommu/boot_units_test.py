@@ -138,10 +138,24 @@ def run_mutations(output):
          "for (uint32_t i = 0; i < g_bootUnitCount; i++) {\n        if (atomic_load(&g_bootUnits[i].State) == state) {",
          "for (uint32_t i = 0; i < DMA_IOMMU_MAX_UNITS; i++) {\n        if (atomic_load(&g_bootUnits[i].State) == state) {"),
         ("never run the worker",
-         "    DMAIOMMUFaultWorkerRun();\n", ""),
+         "        DMAIOMMUProcessFaults();\n", ""),
         ("run the worker before finish",
          "    __StartWaitingUnits();\n    status = DMAIOMMUStartFinish();",
-         "    __StartWaitingUnits();\n    DMAIOMMUFaultWorkerRun();\n    status = DMAIOMMUStartFinish();"),
+         "    __StartWaitingUnits();\n    DMAIOMMUProcessFaults();\n    status = DMAIOMMUStartFinish();"),
+
+        # The fault loop on the thread.
+        ("end the fault loop after one round",
+         "    for (;;) {\n        // SchedulerSleep takes a deadline",
+         "    for (int round = 0; round < 1; round++) {\n        // SchedulerSleep takes a deadline"),
+        ("poll without sleeping",
+         "status = SchedulerSleep(&deadline);", "status = OS_EOK;"),
+        ("sleep for the wrong period",
+         "OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);",
+         "OSTimestampAddNsec(&deadline, &deadline, 10 * DMA_IOMMU_FAULT_POLL_PERIOD_NS);"),
+        ("skip the round after an early wake",
+         "        status = SchedulerSleep(&deadline);\n",
+         "        status = SchedulerSleep(&deadline);\n"
+         "        if (status == OS_EINTERRUPTED) {\n            continue;\n        }\n"),
 
         # The queries.
         ("read a state past the unit count",

@@ -1,6 +1,6 @@
 """Build an SD test program and a test image that starts it.
 
-Five test programs can go into an image, chosen with --program:
+Seven test programs can go into an image, chosen with --program:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -34,6 +34,22 @@ Five test programs can go into an image, chosen with --program:
   the vali-display overlay, which enables the scaler and the pixel valves.
   Without it the board trees leave them disabled, and on the Pi 5 only the
   IOMMU units are read.
+- displaytest: the board test of the display module in
+  testing/target/displaytest, for a Raspberry Pi build. It shows a red image
+  on HDMI0 and flips to a second image. --arguments picks what the second
+  image holds: "color-bars" (the default, also for no arguments), painted by
+  the CPU, or "gpu-present", a square the V3D renders into the image after
+  the graphics service imported it. "gpu-render-wait" renders the same
+  square, and the display module waits for the GPU jobs before it shows the
+  image. "session-end" starts a second process of the program that takes
+  the control session and ends without close, and the program must get
+  control after it. That mode's image holds displaytest-session-end.yaml as
+  the manifest, which also gives grant-control. Its README lists the result
+  lines.
+- disktouch: the disk check in testing/target/disktouch. It waits, then
+  writes a file to a directory, flushes it, reads it back and compares it.
+  testing/interrupt_qemu_test.py --disk-after-exit builds it with its own
+  image, next to the EDU self-test driver.
 
 The programs are never part of the normal build or install tree. This script
 builds the chosen one against a configured and built OS build directory, puts
@@ -47,7 +63,8 @@ so the program runs on every boot of the test image. A module program
 (hvsprobe) runs when deviced finds a device its manifest names. It gets no command line
 (services only get their API path), so its arguments are built into it as
 one text line, --arguments here. The top of the program's main source file
-(sdtransfer.c or sdtiming.c) lists the options and the result lines.
+(sdtransfer.c, sdtiming.c or displaytest.c) lists the options and the result
+lines.
 
 Images:
 
@@ -75,6 +92,8 @@ Examples:
         --runtime-dir build/valisdk/aarch64/bin --output build/rpi4-glesreadback.img
     python3 testing/sdtransfer_image.py --program hvsprobe --display-overlay \\
         --build build/hvsprobe-rpi5 --output build/v3d-work/stage1/cm5-hvsprobe-display.img
+    python3 testing/sdtransfer_image.py --program displaytest --build build/rpi4 \\
+        --arguments gpu-present --output build/rpi4-displaytest-gpu.img
 
 The script refuses to write build/disk.img or any disk.img directly in a
 build directory. Next to the image it writes <image>.json with the program
@@ -114,9 +133,13 @@ class Program:
     prebuilt program has no sources here: it is built elsewhere and given
     with --prebuilt. kind is SERVICE or MODULE: processd starts a service
     from the ramdisk's services directory, deviced starts a module (a
-    driver) from its modules directory when a device matches its manifest."""
+    driver) from its modules directory when a device matches its manifest.
+    mode_manifests names, for an argument line, a manifest in the program's
+    directory that the image holds in place of <name>.yaml, for a mode that
+    needs other capabilities."""
 
-    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False, kind=SERVICE):
+    def __init__(self, name, sources, arguments_define=None, protocol_sources=(), prebuilt=False, kind=SERVICE,
+                 mode_manifests=None):
         self.name = name
         self.directory = ROOT / 'testing/target' / name
         self.sources = sources
@@ -124,6 +147,11 @@ class Program:
         self.protocol_sources = protocol_sources
         self.prebuilt = prebuilt
         self.kind = kind
+        self.mode_manifests = mode_manifests or {}
+
+    def manifest(self, arguments):
+        """The manifest the image holds for this argument line."""
+        return self.directory / self.mode_manifests.get(arguments, f'{self.name}.yaml')
 
 
 PROGRAMS = {
@@ -143,9 +171,28 @@ PROGRAMS = {
     'hvsprobe': Program('hvsprobe', ('common.c', 'iommu.c', 'pixelvalve.c', 'scaler.c', 'main_vali.c'),
                         protocol_sources=('ctt_driver_service_server.c',), kind=MODULE),
     # The display board test opens a control session on bcm-display and flips
-    # between solid red and SMPTE color bars on HDMI0.
-    'displaytest': Program('displaytest', ('displaytest.c',),
-                           protocol_sources=('ctt_display_service_client.c',)),
+    # from solid red to SMPTE color bars on HDMI0. Its argument line picks
+    # the mode: "color-bars" (also an empty line), "gpu-present", where the
+    # V3D renders into the second image, "gpu-render-wait", where the
+    # display module also waits for the GPU jobs, or "session-end", where a
+    # child process of the program takes control and ends without close
+    # (testing/target/displaytest/README.md).
+    # The GPU part uses the calls and the render list of the V3D board test.
+    # The session-end mode gets the child_exited event of processd, so the
+    # program builds the client of the process contract, and it gives its
+    # child display-control, which needs grant-control, so its image holds
+    # displaytest-session-end.yaml.
+    'displaytest': Program('displaytest', ('../v3dtest/test_run.c', '../v3dtest/test_calls.c',
+                                           '../v3dtest/test_views.c', '../v3dtest/render_list.c',
+                                           'gpu_present.c', 'session_end.c', 'displaytest.c'),
+                           'DISPLAYTEST_ARGUMENTS',
+                           protocol_sources=('ctt_display_service_client.c', 'ctt_graphics_service_client.c',
+                                             'ctt_graphics_v3d_service_client.c', 'sys_process_service_client.c'),
+                           mode_manifests={'session-end': 'displaytest-session-end.yaml'}),
+    # The disk check after a driver ended (testing/target/disktouch). Only
+    # testing/interrupt_qemu_test.py --disk-after-exit builds it. Its argument
+    # line is "<seconds> <mib> <directory>".
+    'disktouch': Program('disktouch', ('disktouch.c',), 'DISKTOUCH_ARGUMENTS'),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
 
@@ -473,7 +520,7 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
         else:
             dll = build_program(build, work, arguments, logs / 'program.log', program)
         initrd = build_initrd(build, work, dll, ramdisk_arch, logs / 'mkvafs.log', program,
-                              extra_files=extra_files)
+                              manifest=program.manifest(arguments), extra_files=extra_files)
         stage = work / 'stage'
         stage.mkdir()
         model = work / 'model.yaml'
@@ -505,6 +552,7 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
             'arch': arch,
             'platform': cache['VALI_PLATFORM'] + cache.get('VALI_PLATFORM_VARIANT', ''),
             'arguments': arguments,
+            'program_manifest': program.manifest(arguments).name,
             'program_sha256': sha256(dll),
             'prebuilt': str(Path(prebuilt).resolve()) if prebuilt is not None else None,
             'runtime_files': [{'source': str(source), 'ramdisk': '/' + str(target)} for source, target in extra_files],

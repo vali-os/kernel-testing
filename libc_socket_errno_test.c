@@ -574,7 +574,9 @@ __CheckErrorCodes(void)
         { OS_ENETUNREACH,   ENETUNREACH },
         { OS_EMSGSIZE,      EMSGSIZE },
         { OS_EAFNOSUPPORT,  EAFNOSUPPORT },
-        { OS_EWOULDBLOCK,   EAGAIN }
+        { OS_EWOULDBLOCK,   EAGAIN },
+        { OS_ECONNRESET,    ECONNRESET },
+        { OS_EPIPE,         EPIPE }
     };
     int    code;
     size_t i;

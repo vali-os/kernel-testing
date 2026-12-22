@@ -16,41 +16,131 @@
  *
  * Board test service for the native Raspberry Pi 4 and 5 display driver.
  * Finds the display driver through deviced, opens a control session, creates
- * two 1920x1080 XRGB8888 images, paints red on image 0 and SMPTE color bars
- * on image 1, displays image 0, flips to image 1, verifies presented and
- * released events, and leaves the color bars visible on HDMI0.
+ * two 1920x1080 XRGB8888 images, paints image 0 red, displays it, flips to
+ * image 1, verifies presented and released events, and leaves image 1
+ * visible on HDMI0.
+ *
+ * A service gets no command line, so the mode is built into the program as
+ * the text DISPLAYTEST_ARGUMENTS (testing/sdtransfer_image.py --arguments):
+ * - "" or "color-bars": the CPU paints SMPTE color bars into image 1.
+ * - "gpu-present": the program shares image 1 with the graphics service
+ *   (share_image), and the V3D renders a square into it (gpu_present.c).
+ *   The program waits for the GPU jobs itself, then presents image 1. That
+ *   is stage 1 of docs/display-render-wait-design.md, where the display
+ *   module does not wait for rendering yet.
+ * - "gpu-render-wait": as gpu-present, but the display module waits for the
+ *   GPU jobs (stage 4 of the render wait design). The program opens the
+ *   display with version 2, checks feature bit 0, ties image 1 to the
+ *   graphics device (attach_render_source) and waits for
+ *   render_source_ready. It sends the jobs and presents image 1 at once with
+ *   present_rendered and the newest request ID as the render point, without
+ *   a wait of its own. Only after presented does it ask the driver whether
+ *   the jobs ended and check the pixels.
+ * - "session-end": the program starts a second process of itself, which
+ *   takes the control session and ends without close, once by exit(0) and
+ *   once by abort(). Each time the program must get control afterwards
+ *   (session_end.c, E5 of docs/display-session-end-design.md).
+ *
+ * In every mode the program imports the session handle the reply of open
+ * carries, and keeps it until it ends (docs/display-session-end-design.md).
  */
 
 #include <ctt_display_service_client.h>
 #include <ddk/service.h>
 #include <ddk/utils.h>
+#include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/convert/grants.h>
+#include <os/handle.h>
 #include <os/services/lookup.h>
+#include <os/services/process.h>
 #include <os/shm.h>
 #include <os/time.h>
+#include <os/types/capabilities.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys_device_service_client.h>
+#include <sys_process_service_client.h>
 
-#define __DISPLAY_PROTOCOL_ID  ((uint8_t)(SERVICE_CTT_DISPLAY_ID & 0xFF))
+#include "gpu_present.h"
+#include "session_end.h"
+
 #define __DISPLAY_VERSION      1U
 #define __DISPLAY_OPEN_CONTROL 1U
 #define __DEVICED_WAIT_MS      10000U
 #define __DEVICE_WAIT_SECONDS  10U
 #define __EVENT_WAIT_SECONDS   5U
 
+// How long the gpu-present mode waits for the GPU jobs. The 16 clears of one
+// tile each take far less. The driver's hang check resets a GPU that does
+// not move for a second, so the jobs have ended either way within this time.
+#define __GPU_WAIT_NS (UINT64_C(3) * 1000000000U)
+
+// The longest summary line of the GPU part.
+#define __SUMMARY_BYTES (V3D_TEST_REASON_BYTES + 64U)
+
+// The contract version of the gpu-render-wait mode, the first with
+// attach_render_source and present_rendered, and bit 0 of
+// DisplayDeviceInfo.Features: the display can wait on rendering (display.gr).
+#define __DISPLAY_RENDER_WAIT_VERSION 2U
+#define __DISPLAY_FEATURE_RENDER_WAIT UINT64_C(1)
+
+// The request ID of the present of image 1. apply_state of image 0 takes
+// none.
+#define __PRESENT_REQUEST_ID 1ULL
+
+// The contract version of the session-end mode, the newest one. Every
+// version carries the token of the session handle in the reply of open.
+#define __DISPLAY_SESSION_END_VERSION 3U
+
+// The path processd starts the program from (services/processd/services/
+// discover.c), which the session-end mode starts its child from as well.
+#define __PROGRAM_PATH "/initfs/services/displaytest.dll"
+
+// The longest command line the program reads, and the child's arguments.
+#define __COMMAND_LINE_BYTES 256U
+
+// The child_exited events the session-end mode keeps.
+#define __CHILD_EXITS 4U
+
+// The mode, built in by testing/sdtransfer_image.py. A build without it runs
+// the color bars.
+#ifndef DISPLAYTEST_ARGUMENTS
+#define DISPLAYTEST_ARGUMENTS ""
+#endif
+
+static_assert(sizeof(struct vali_link_message) <= sizeof(union V3dTestMessage),
+              "union V3dTestMessage has no room for a Vali link message");
+
+/** What the program shows on image 1, picked from DISPLAYTEST_ARGUMENTS. */
+enum __Mode {
+    __ModeUnknown = 0,
+    __ModeColorBars,
+    __ModeGpuPresent,
+    __ModeGpuRenderWait,
+    __ModeSessionEnd
+};
+
 enum __SearchState {
     __SearchWaiting = 0,
     __SearchFound
 };
 
+/**
+ * The search for the driver of one protocol, shared between the main job
+ * and the event handler, which runs on the job of the Gracht server.
+ * ProtocolId: The protocol the search waits for.
+ * Name: How the log lines name the device.
+ */
 struct __DeviceSearch {
     struct usched_mtx  Lock;
     struct usched_cnd  Changed;
+    uint16_t           ProtocolId;
+    const char*        Name;
     enum __SearchState State;
     uuid_t             DeviceId;
     uuid_t             DriverId;
@@ -62,8 +152,12 @@ struct __DisplayEvents {
     uint32_t                 PresentedCount;
     struct ctt_displayobjectref LastPresented;
     uint64_t                 LastSequence;
+    uint64_t                 LastPresentedTime;
     uint32_t                 ReleasedCount;
     struct ctt_displayobjectref LastReleased;
+    uint32_t                 ReadyCount;
+    struct ctt_displayobjectref LastReady;
+    oserr_t                  LastReadyStatus;
 };
 
 struct __TestImage {
@@ -76,8 +170,52 @@ struct __TestImage {
     uint32_t                    Stride;
 };
 
-static struct __DeviceSearch  g_search;
+/** Whether an entry of struct __ChildExits holds an event. */
+enum __ChildExitState {
+    __ChildExitFree = 0,
+    __ChildExitReported
+};
+
+/**
+ * The child_exited events of the session-end mode, from the event handler,
+ * which runs on the job of the Gracht server. An event can come before the
+ * answer to the spawn, so they are kept by process and looked up later.
+ */
+struct __ChildExits {
+    struct usched_mtx Lock;
+    struct usched_cnd Changed;
+    struct {
+        enum __ChildExitState          State;
+        uuid_t                         Process;
+        struct DisplaySessionEndReport Report;
+    } Entries[__CHILD_EXITS];
+};
+
+static struct __DeviceSearch  g_displaySearch;
+static struct __DeviceSearch  g_graphicsSearch;
 static struct __DisplayEvents g_events;
+static struct __ChildExits    g_childExits;
+
+// The run of the GPU part. It keeps the list image of a tile, so it lives
+// here and not on the stack of the main job.
+static struct DisplayGpuRun g_gpu;
+
+/** Records the first device of a search's protocol. */
+static void
+__RecordDevice(
+    _In_ struct __DeviceSearch* search,
+    _In_ uuid_t                 deviceId,
+    _In_ uuid_t                 driverId)
+{
+    usched_mtx_lock(&search->Lock);
+    if (search->State == __SearchWaiting) {
+        search->DeviceId = deviceId;
+        search->DriverId = driverId;
+        search->State = __SearchFound;
+        usched_cnd_notify_all(&search->Changed);
+    }
+    usched_mtx_unlock(&search->Lock);
+}
 
 static void
 __OnProtocolDevice(
@@ -85,22 +223,18 @@ __OnProtocolDevice(
     _In_ void*            context,
     _In_ const uuid_t     deviceId,
     _In_ const uuid_t     driverId,
-    _In_ const uint8_t    protocolId)
+    _In_ const uint16_t   protocolId)
 {
     _CRT_UNUSED(client);
     _CRT_UNUSED(context);
-    if (protocolId != __DISPLAY_PROTOCOL_ID) {
-        return;
-    }
 
-    usched_mtx_lock(&g_search.Lock);
-    if (g_search.State == __SearchWaiting) {
-        g_search.DeviceId = deviceId;
-        g_search.DriverId = driverId;
-        g_search.State = __SearchFound;
-        usched_cnd_notify_all(&g_search.Changed);
+    // Both the answer to the question and the broadcast can report the same
+    // device. The program uses the first one of each protocol.
+    if (protocolId == g_displaySearch.ProtocolId) {
+        __RecordDevice(&g_displaySearch, deviceId, driverId);
+    } else if (protocolId == g_graphicsSearch.ProtocolId) {
+        __RecordDevice(&g_graphicsSearch, deviceId, driverId);
     }
-    usched_mtx_unlock(&g_search.Lock);
 }
 
 static void
@@ -115,12 +249,12 @@ __OnPresented(
     _CRT_UNUSED(client);
     _CRT_UNUSED(context);
     _CRT_UNUSED(output);
-    _CRT_UNUSED(time);
 
     usched_mtx_lock(&g_events.Lock);
     g_events.PresentedCount++;
     g_events.LastPresented = *image;
     g_events.LastSequence = sequence;
+    g_events.LastPresentedTime = time;
     usched_cnd_notify_all(&g_events.Changed);
     usched_mtx_unlock(&g_events.Lock);
 }
@@ -141,13 +275,68 @@ __OnReleased(
     usched_mtx_unlock(&g_events.Lock);
 }
 
+static void
+__OnRenderSourceReady(
+    _In_ gracht_client_t*                  client,
+    _In_ void*                             context,
+    _In_ const struct ctt_displayobjectref* image,
+    _In_ const oserr_t                     status)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+
+    usched_mtx_lock(&g_events.Lock);
+    g_events.ReadyCount++;
+    g_events.LastReady = *image;
+    g_events.LastReadyStatus = status;
+    usched_cnd_notify_all(&g_events.Changed);
+    usched_mtx_unlock(&g_events.Lock);
+}
+
+static void
+__OnChildExited(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     handle,
+    _In_ const uint64_t   principal,
+    _In_ const int        exitCode,
+    _In_ const uint8_t    crashed)
+{
+    uint32_t i;
+
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    _CRT_UNUSED(principal);
+
+    usched_mtx_lock(&g_childExits.Lock);
+    for (i = 0; i < __CHILD_EXITS; i++) {
+        if (g_childExits.Entries[i].State == __ChildExitFree) {
+            g_childExits.Entries[i].State = __ChildExitReported;
+            g_childExits.Entries[i].Process = handle;
+            g_childExits.Entries[i].Report.ExitCode = exitCode;
+            g_childExits.Entries[i].Report.Ending = crashed ? DisplaySessionEndCrashed : DisplaySessionEndExited;
+            usched_cnd_notify_all(&g_childExits.Changed);
+            break;
+        }
+    }
+    usched_mtx_unlock(&g_childExits.Lock);
+    if (i == __CHILD_EXITS) {
+        ERROR("displaytest: no room for the child_exited event of process %u", handle);
+    }
+}
+
 static const struct sys_device_client_events g_deviceEvents = {
     .protocol_device = __OnProtocolDevice
 };
 
+static const struct sys_process_client_events g_processEvents = {
+    .child_exited = __OnChildExited
+};
+
 static const struct ctt_display_client_events g_displayEvents = {
     .presented = __OnPresented,
-    .released = __OnReleased
+    .released = __OnReleased,
+    .render_source_ready = __OnRenderSourceReady
 };
 
 static bool
@@ -175,13 +364,14 @@ __DeadlineAfterSeconds(
     return OS_EOK;
 }
 
+/**
+ * @brief Waits for deviced and subscribes to its device events. Called once,
+ * before the first search.
+ */
 static oserr_t
-__FindDisplayDriver(
-    _Out_ uuid_t* deviceIdOut,
-    _Out_ uuid_t* driverIdOut)
+__SubscribeToDevices(void)
 {
     struct vali_link_message msg;
-    struct timespec          deadline;
     oserr_t                  status;
     int                      result;
 
@@ -197,11 +387,28 @@ __FindDisplayDriver(
         ERROR("displaytest: FAIL sys_device_subscribe: %i", result);
         return OS_EPROTOCOL;
     }
+    return OS_EOK;
+}
+
+/**
+ * @brief Asks deviced for the devices of a search's protocol and waits for
+ * the first one, at most __DEVICE_WAIT_SECONDS.
+ */
+static oserr_t
+__FindDriver(
+    _In_  struct __DeviceSearch* search,
+    _Out_ uuid_t*                deviceIdOut,
+    _Out_ uuid_t*                driverIdOut)
+{
+    struct vali_link_message msg;
+    struct timespec          deadline;
+    oserr_t                  status;
+    int                      result;
 
     msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
-    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &msg.base, __DISPLAY_PROTOCOL_ID);
+    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &msg.base, search->ProtocolId);
     if (result != 0) {
-        ERROR("displaytest: FAIL sys_device_get_devices_by_protocol: %i", result);
+        ERROR("displaytest: FAIL sys_device_get_devices_by_protocol for the %s device: %i", search->Name, result);
         return OS_EPROTOCOL;
     }
 
@@ -211,20 +418,20 @@ __FindDisplayDriver(
         return status;
     }
 
-    usched_mtx_lock(&g_search.Lock);
-    while (g_search.State == __SearchWaiting) {
-        if (usched_cnd_timedwait(&g_search.Changed, &g_search.Lock, &deadline) != 0) {
+    usched_mtx_lock(&search->Lock);
+    while (search->State == __SearchWaiting) {
+        if (usched_cnd_timedwait(&search->Changed, &search->Lock, &deadline) != 0) {
             break;
         }
     }
-    if (g_search.State != __SearchFound) {
-        usched_mtx_unlock(&g_search.Lock);
-        ERROR("displaytest: FAIL no display device found within %u s", __DEVICE_WAIT_SECONDS);
+    if (search->State != __SearchFound) {
+        usched_mtx_unlock(&search->Lock);
+        ERROR("displaytest: FAIL no %s device found within %u s", search->Name, __DEVICE_WAIT_SECONDS);
         return OS_ETIMEOUT;
     }
-    *deviceIdOut = g_search.DeviceId;
-    *driverIdOut = g_search.DriverId;
-    usched_mtx_unlock(&g_search.Lock);
+    *deviceIdOut = search->DeviceId;
+    *driverIdOut = search->DriverId;
+    usched_mtx_unlock(&search->Lock);
     return OS_EOK;
 }
 
@@ -398,140 +605,1023 @@ __WaitForReleased(
     return OS_EOK;
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// The transport of the GPU part: the process client, with every call
+// addressed to the IPC handle of the graphics driver.
+
 static void
-__DisplayTestMain(
-    _In_ void* argument,
-    _In_ void* cancellationToken)
+__GraphicsPrepare(
+    _In_  void*                 context,
+    _Out_ union V3dTestMessage* message)
 {
-    struct vali_link_message    msg;
-    struct ctt_displaysessionref session = { 0 };
-    struct ctt_displayoutputinfo outputInfo = { 0 };
-    struct ctt_displaymode      mode = { 0 };
-    struct ctt_displaystate     state = { 0 };
-    struct __TestImage          images[2];
-    uuid_t                      deviceId = UUID_INVALID;
-    uuid_t                      driverId = UUID_INVALID;
-    oserr_t                     status = OS_EOK;
-    int                         result;
+    uuid_t*                  driver = context;
+    struct vali_link_message link = VALI_MSG_INIT_HANDLE(*driver);
 
-    _CRT_UNUSED(argument);
-    _CRT_UNUSED(cancellationToken);
-    memset(images, 0, sizeof(images));
+    memcpy(message->Bytes, &link, sizeof(link));
+}
 
-    NOTICE("displaytest: starting");
-    status = __FindDisplayDriver(&deviceId, &driverId);
-    if (status != OS_EOK) {
-        return;
+static oserr_t
+__GraphicsAwait(
+    _In_ void*                          context,
+    _In_ struct gracht_message_context* message)
+{
+    _CRT_UNUSED(context);
+
+    // The asynchronous wait lets the Gracht server job receive the reply on
+    // the process client while this job waits.
+    if (gracht_client_await(GetGrachtClient(), message, GRACHT_AWAIT_ASYNC) != 0) {
+        return OS_EPROTOCOL;
     }
-    NOTICE("displaytest: found device %u on driver %u", deviceId, driverId);
+    return OS_EOK;
+}
 
-    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(driverId);
+static uint64_t
+__GraphicsNow(
+    _In_ void* context)
+{
+    OSTimestamp_t now;
+    _CRT_UNUSED(context);
+
+    // A failed read gives a deadline of 0 plus the wait, which has passed:
+    // the driver then answers the wait at once with a timeout.
+    if (OSGetTime(OSTimeSource_MONOTONIC, &now) != OS_EOK) {
+        ERROR("displaytest: reading the monotonic clock failed");
+        return 0;
+    }
+    return (uint64_t)now.Seconds * 1000000000U + (uint64_t)now.Nanoseconds;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The steps of both modes.
+
+/**
+ * The display session and what the program learned about output 0.
+ * SessionHandle: The session handle the program imported from the reply of
+ *                open. The session ends when the handle is closed, also by
+ *                the end of the process.
+ * NextCreationId: The creation ID of the next image of the session.
+ */
+struct __Display {
+    uuid_t                       DeviceId;
+    uuid_t                       DriverId;
+    struct ctt_displaysessionref Session;
+    OSHandle_t                   SessionHandle;
+    struct ctt_displaymode       Mode;
+    uint64_t                     NextCreationId;
+};
+
+static enum __Mode
+__ParseMode(
+    _In_ const char* arguments)
+{
+    if (strcmp(arguments, "") == 0 || strcmp(arguments, "color-bars") == 0) {
+        return __ModeColorBars;
+    }
+    if (strcmp(arguments, "gpu-present") == 0) {
+        return __ModeGpuPresent;
+    }
+    if (strcmp(arguments, "gpu-render-wait") == 0) {
+        return __ModeGpuRenderWait;
+    }
+    if (strcmp(arguments, "session-end") == 0) {
+        return __ModeSessionEnd;
+    }
+    return __ModeUnknown;
+}
+
+/**
+ * @brief Finds the display driver and subscribes to its events.
+ */
+static oserr_t
+__FindDisplay(
+    _Out_ struct __Display* display)
+{
+    struct vali_link_message msg;
+    oserr_t                  status;
+    int                      result;
+
+    memset(display, 0, sizeof(*display));
+    status = __FindDriver(&g_displaySearch, &display->DeviceId, &display->DriverId);
+    if (status != OS_EOK) {
+        return status;
+    }
+    NOTICE("displaytest: found device %u on driver %u", display->DeviceId, display->DriverId);
+
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
     result = ctt_display_subscribe(GetGrachtClient(), &msg.base);
     if (result != 0) {
         ERROR("displaytest: FAIL ctt_display_subscribe: %i", result);
-        return;
+        return OS_EPROTOCOL;
     }
+    return OS_EOK;
+}
 
-    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(driverId);
-    result = ctt_display_open(GetGrachtClient(), &msg.base, deviceId, __DISPLAY_VERSION, __DISPLAY_OPEN_CONTROL);
+/**
+ * @brief Closes a session whose handle could not be imported, as it would
+ * never end with the program. A failure is logged.
+ */
+static void
+__CloseWithoutHandle(
+    _In_ struct __Display* display)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(display->DriverId);
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    result = ctt_display_close(GetGrachtClient(), &msg.base, &display->Session);
     if (result != 0 ||
         gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
-        ctt_display_open_result(GetGrachtClient(), &msg.base, &status, &session) != 0 ||
+        ctt_display_close_result(GetGrachtClient(), &msg.base, &status) != 0 ||
         status != OS_EOK) {
-        ERROR("displaytest: FAIL open returned status=%u ipc=%i", status, result);
-        return;
+        ERROR("displaytest: closing the session without a handle failed: status=%u ipc=%i", status, result);
+    }
+}
+
+/**
+ * @brief Imports the token of the session handle from the reply of open. A
+ * session whose handle cannot be imported is closed again.
+ */
+static oserr_t
+__ImportSessionHandle(
+    _In_ struct __Display*             display,
+    _In_ const struct sys_grant_token* wireToken)
+{
+    GrantToken_t token;
+    oserr_t      status;
+
+    status = __FromSysGrantToken(wireToken, &token);
+    if (status != OS_EOK) {
+        ERROR("displaytest: FAIL converting the session token of export %u: %u", wireToken->export_id, status);
+        __CloseWithoutHandle(display);
+        return status;
     }
 
-    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(driverId);
-    result = ctt_display_get_output(GetGrachtClient(), &msg.base, &session, 0U);
+    status = OSHandleImport(&token, &display->SessionHandle);
+    if (status != OS_EOK) {
+        ERROR("displaytest: FAIL OSHandleImport of the session token of export %u: %u", wireToken->export_id,
+              status);
+        __CloseWithoutHandle(display);
+        return status;
+    }
+    NOTICE("displaytest: session handle %u imported, the session ends with this process",
+           display->SessionHandle.ID);
+    return OS_EOK;
+}
+
+/**
+ * @brief Opens a control session with the contract version given, imports
+ * its session handle and reads mode 0 of output 0.
+ * @return OS_EOK, the status of open, or another failure (logged). An
+ *         OS_EBUSY of open is logged only with quiet set to false.
+ */
+static oserr_t
+__OpenControl(
+    _In_ struct __Display* display,
+    _In_ uint32_t          version,
+    _In_ bool              quiet)
+{
+    struct vali_link_message     msg;
+    struct ctt_displayoutputinfo outputInfo = { 0 };
+    struct sys_grant_token       token = { 0 };
+    oserr_t                      status = OS_EOK;
+    int                          result;
+
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
+    result = ctt_display_open(GetGrachtClient(), &msg.base, display->DeviceId, version, __DISPLAY_OPEN_CONTROL);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_open_result(GetGrachtClient(), &msg.base, &status, &display->Session, &token) != 0 ||
+        status != OS_EOK) {
+        if (!quiet || status != OS_EBUSY) {
+            ERROR("displaytest: FAIL open returned status=%u ipc=%i", status, result);
+        }
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+    display->NextCreationId = 1ULL;
+    status = __ImportSessionHandle(display, &token);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
+    result = ctt_display_get_output(GetGrachtClient(), &msg.base, &display->Session, 0U);
     if (result != 0 ||
         gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
         ctt_display_get_output_result(GetGrachtClient(), &msg.base, &status, &outputInfo) != 0 ||
         status != OS_EOK || outputInfo.ModeCount == 0U) {
         ERROR("displaytest: FAIL get_output status=%u modes=%u", status, outputInfo.ModeCount);
-        return;
+        return status != OS_EOK ? status : OS_EPROTOCOL;
     }
 
-    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(driverId);
-    result = ctt_display_get_mode(GetGrachtClient(), &msg.base, &session, 0U, 0U);
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
+    result = ctt_display_get_mode(GetGrachtClient(), &msg.base, &display->Session, 0U, 0U);
     if (result != 0 ||
         gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
-        ctt_display_get_mode_result(GetGrachtClient(), &msg.base, &status, &mode) != 0 ||
+        ctt_display_get_mode_result(GetGrachtClient(), &msg.base, &status, &display->Mode) != 0 ||
         status != OS_EOK) {
         ERROR("displaytest: FAIL get_mode status=%u", status);
-        return;
+        return status != OS_EOK ? status : OS_EPROTOCOL;
     }
     NOTICE("displaytest: output 0 mode 0 is %ux%u @ %u mHz",
-           mode.Width, mode.Height, mode.RefreshRate);
+           display->Mode.Width, display->Mode.Height, display->Mode.RefreshRate);
+    return OS_EOK;
+}
 
-    status = __CreateImage(driverId, &session, 1ULL, mode.Width, mode.Height, &images[0]);
-    if (status != OS_EOK) {
-        return;
-    }
-    status = __CreateImage(driverId, &session, 2ULL, mode.Width, mode.Height, &images[1]);
-    if (status != OS_EOK) {
-        return;
-    }
+/**
+ * @brief Finds the display driver, subscribes to its events, opens a control
+ * session with the contract version given and reads mode 0 of output 0.
+ */
+static oserr_t
+__OpenDisplay(
+    _In_  uint32_t          version,
+    _Out_ struct __Display* display)
+{
+    oserr_t status;
 
+    status = __FindDisplay(display);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __OpenControl(display, version, false);
+}
+
+/**
+ * @brief Creates both images, paints image 0 red and shows it with
+ * apply_state. The output then runs on the module's own lists.
+ */
+static oserr_t
+__ShowFirstImage(
+    _In_  const struct __Display* display,
+    _Out_ struct __TestImage*     images)
+{
+    struct vali_link_message msg;
+    struct ctt_displaystate  state = { 0 };
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    status = __CreateImage(display->DriverId, &display->Session, 1ULL, display->Mode.Width, display->Mode.Height,
+                           &images[0]);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = __CreateImage(display->DriverId, &display->Session, 2ULL, display->Mode.Width, display->Mode.Height,
+                           &images[1]);
+    if (status != OS_EOK) {
+        return status;
+    }
     __PaintSolid(&images[0], 0x00FF0000U);
-    __PaintColorBars(&images[1]);
 
     state.Kind = CTT_DISPLAYSTATEKIND_IMAGE;
     state.Mode = 0U;
     state.Image = images[0].Ref;
-    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(driverId);
-    result = ctt_display_apply_state(GetGrachtClient(), &msg.base, &session, 0U, &state);
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
+    result = ctt_display_apply_state(GetGrachtClient(), &msg.base, &display->Session, 0U, &state);
     if (result != 0 ||
         gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
         ctt_display_apply_state_result(GetGrachtClient(), &msg.base, &status) != 0 ||
         status != OS_EOK) {
         ERROR("displaytest: FAIL apply_state status=%u ipc=%i", status, result);
-        return;
+        return status != OS_EOK ? status : OS_EPROTOCOL;
     }
 
     status = __WaitForPresented(1U, &images[0].Ref);
     if (status != OS_EOK) {
         ERROR("displaytest: FAIL waiting for presented event of image 0: %u", status);
-        return;
+        return status;
     }
     NOTICE("displaytest: image 0 (solid red) presented");
+    return OS_EOK;
+}
 
-    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(driverId);
-    result = ctt_display_present(GetGrachtClient(), &msg.base, &session, 0U, &images[1].Ref, 1ULL);
+/**
+ * @brief Presents image 1 and waits until the hardware shows it and let go
+ * of image 0.
+ */
+static oserr_t
+__FlipToSecondImage(
+    _In_ const struct __Display*  display,
+    _In_ const struct __TestImage* images)
+{
+    struct vali_link_message msg;
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
+    result = ctt_display_present(GetGrachtClient(), &msg.base, &display->Session, 0U, &images[1].Ref, 1ULL);
     if (result != 0 ||
         gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
         ctt_display_present_result(GetGrachtClient(), &msg.base, &status) != 0 ||
         status != OS_EOK) {
         ERROR("displaytest: FAIL present status=%u ipc=%i", status, result);
-        return;
+        return status != OS_EOK ? status : OS_EPROTOCOL;
     }
 
     status = __WaitForPresented(2U, &images[1].Ref);
     if (status != OS_EOK) {
         ERROR("displaytest: FAIL waiting for presented event of image 1: %u", status);
-        return;
+        return status;
     }
     status = __WaitForReleased(1U, &images[0].Ref);
     if (status != OS_EOK) {
         ERROR("displaytest: FAIL waiting for released event of image 0: %u", status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Asks the display module for the shared token of an image
+ * (share_image), which the graphics service can attach.
+ */
+static oserr_t
+__ShareImage(
+    _In_  const struct __Display*  display,
+    _In_  const struct __TestImage* image,
+    _Out_ struct sys_grant_token*  tokenOut)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(display->DriverId);
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    result = ctt_display_share_image(GetGrachtClient(), &msg.base, &display->Session, &image->Ref);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_share_image_result(GetGrachtClient(), &msg.base, &status, tokenOut) != 0 ||
+        status != OS_EOK) {
+        ERROR("displaytest: FAIL share_image status=%u ipc=%i", status, result);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+    NOTICE("displaytest: image 1 shared, token export %u", tokenOut->export_id);
+    return OS_EOK;
+}
+
+static void
+__RunColorBars(
+    _In_ const struct __Display* display)
+{
+    struct __TestImage images[2];
+
+    memset(images, 0, sizeof(images));
+    if (__ShowFirstImage(display, images) != OS_EOK) {
+        return;
+    }
+    __PaintColorBars(&images[1]);
+    if (__FlipToSecondImage(display, images) != OS_EOK) {
+        return;
+    }
+    NOTICE("displaytest: PASS color bars active on HDMI0");
+}
+
+/**
+ * @brief The gpu-present mode. Image 1 gets its background from the CPU and
+ * a square from the V3D. The GPU part waits for its jobs before it returns,
+ * so the image is complete when it is presented.
+ */
+static void
+__RunGpuPresent(
+    _In_ const struct __Display* display)
+{
+    struct __TestImage      images[2];
+    struct sys_grant_token  token = { 0 };
+    struct V3dTestTransport transport = { 0 };
+    struct DisplayGpuImage  gpuImage = { 0 };
+    char                    summary[__SUMMARY_BYTES];
+    uuid_t                  graphicsDeviceId = UUID_INVALID;
+    uuid_t                  graphicsDriverId = UUID_INVALID;
+
+    memset(images, 0, sizeof(images));
+    if (__ShowFirstImage(display, images) != OS_EOK) {
+        return;
+    }
+    gpuImage.Token = &token;
+    gpuImage.Width = images[1].Width;
+    gpuImage.Height = images[1].Height;
+    gpuImage.Stride = images[1].Stride;
+    gpuImage.Pixels = images[1].Pixels;
+    DisplayGpuPaintBackground(&gpuImage);
+    if (__ShareImage(display, &images[1], &token) != OS_EOK) {
         return;
     }
 
-    NOTICE("displaytest: PASS color bars active on HDMI0");
+    if (__FindDriver(&g_graphicsSearch, &graphicsDeviceId, &graphicsDriverId) != OS_EOK) {
+        return;
+    }
+    NOTICE("displaytest: found graphics device %u on driver %u", graphicsDeviceId, graphicsDriverId);
+    transport.Client = GetGrachtClient();
+    transport.Context = &graphicsDriverId;
+    transport.Prepare = __GraphicsPrepare;
+    transport.Await = __GraphicsAwait;
+    transport.Now = __GraphicsNow;
+
+    DisplayGpuRender(&g_gpu, &transport, &gpuImage, __GPU_WAIT_NS);
+    V3dTestSummary(&g_gpu.Run.Result, summary, sizeof(summary));
+    if (g_gpu.Run.Result.Verdict != V3dTestPassed) {
+        ERROR("%s", summary);
+        ERROR("displaytest: FAIL gpu-present: the GPU did not render image 1");
+        return;
+    }
+    NOTICE("%s", summary);
+
+    if (__FlipToSecondImage(display, images) != OS_EOK) {
+        return;
+    }
+    NOTICE("displaytest: PASS gpu-present image rendered by the V3D active on HDMI0");
+}
+
+/**
+ * @brief Checks that the display device can wait on rendering: contract
+ * version 2 or later and feature bit 0 (get_device).
+ */
+static oserr_t
+__CheckRenderWait(
+    _In_ const struct __Display* display)
+{
+    struct vali_link_message     msg = VALI_MSG_INIT_HANDLE(display->DriverId);
+    struct ctt_displaydeviceinfo info = { 0 };
+    oserr_t                      status = OS_EOK;
+    int                          result;
+
+    result = ctt_display_get_device(GetGrachtClient(), &msg.base, 0U);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_get_device_result(GetGrachtClient(), &msg.base, &status, &info) != 0 ||
+        status != OS_EOK) {
+        ERROR("displaytest: FAIL get_device status=%u ipc=%i", status, result);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+    if (info.CommonVersion < __DISPLAY_RENDER_WAIT_VERSION || (info.Features & __DISPLAY_FEATURE_RENDER_WAIT) == 0) {
+        ERROR("displaytest: FAIL the display cannot wait on rendering: version %u, features 0x%llx",
+              info.CommonVersion, (unsigned long long)info.Features);
+        return OS_ENOTSUPPORTED;
+    }
+    NOTICE("displaytest: the display waits on rendering: version %u, features 0x%llx", info.CommonVersion,
+           (unsigned long long)info.Features);
+    return OS_EOK;
+}
+
+/**
+ * @brief Ties image 1 to the graphics device (attach_render_source) and
+ * waits for render_source_ready with EOK.
+ */
+static oserr_t
+__AttachRenderSource(
+    _In_ const struct __Display*   display,
+    _In_ const struct __TestImage* image,
+    _In_ uuid_t                    graphicsDeviceId)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(display->DriverId);
+    struct timespec          deadline;
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    result = ctt_display_attach_render_source(GetGrachtClient(), &msg.base, &display->Session, &image->Ref,
+                                              graphicsDeviceId);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_attach_render_source_result(GetGrachtClient(), &msg.base, &status) != 0 ||
+        status != OS_EOK) {
+        ERROR("displaytest: FAIL attach_render_source status=%u ipc=%i", status, result);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+
+    status = __DeadlineAfterSeconds(__EVENT_WAIT_SECONDS, &deadline);
+    if (status != OS_EOK) {
+        ERROR("displaytest: FAIL reading monotonic clock: %u", status);
+        return status;
+    }
+    usched_mtx_lock(&g_events.Lock);
+    while (g_events.ReadyCount == 0) {
+        if (usched_cnd_timedwait(&g_events.Changed, &g_events.Lock, &deadline) != 0) {
+            break;
+        }
+    }
+    if (g_events.ReadyCount == 0) {
+        usched_mtx_unlock(&g_events.Lock);
+        ERROR("displaytest: FAIL no render_source_ready within %u s", __EVENT_WAIT_SECONDS);
+        return OS_ETIMEOUT;
+    }
+    status = g_events.LastReadyStatus;
+    if (!__SameObject(&g_events.LastReady, &image->Ref) || status != OS_EOK) {
+        usched_mtx_unlock(&g_events.Lock);
+        ERROR("displaytest: FAIL render_source_ready for image slot %u returned %u", g_events.LastReady.Slot, status);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+    usched_mtx_unlock(&g_events.Lock);
+    NOTICE("displaytest: image 1 follows the jobs of graphics device %u", graphicsDeviceId);
+    return OS_EOK;
+}
+
+/**
+ * @brief Presents image 1 with present_rendered and renderPoint, without a
+ * wait for the jobs, and waits until the hardware shows it and let go of
+ * image 0. Logs how long after the answer the image was shown.
+ */
+static oserr_t
+__PresentRendered(
+    _In_ const struct __Display*   display,
+    _In_ const struct __TestImage* images,
+    _In_ uint64_t                  renderPoint)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(display->DriverId);
+    uint64_t                 answeredAt;
+    uint64_t                 presentedAt;
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    result = ctt_display_present_rendered(GetGrachtClient(), &msg.base, &display->Session, 0U, &images[1].Ref,
+                                          __PRESENT_REQUEST_ID, renderPoint);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_present_rendered_result(GetGrachtClient(), &msg.base, &status) != 0 ||
+        status != OS_EOK) {
+        ERROR("displaytest: FAIL present_rendered status=%u ipc=%i", status, result);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+    answeredAt = __GraphicsNow(NULL);
+
+    status = __WaitForPresented(2U, &images[1].Ref);
+    if (status != OS_EOK) {
+        ERROR("displaytest: FAIL waiting for presented event of image 1: %u", status);
+        return status;
+    }
+    usched_mtx_lock(&g_events.Lock);
+    presentedAt = g_events.LastPresentedTime;
+    usched_mtx_unlock(&g_events.Lock);
+    NOTICE("displaytest: image 1 presented with render point %llu, %lld us after present_rendered answered",
+           (unsigned long long)renderPoint, ((long long)presentedAt - (long long)answeredAt) / 1000);
+
+    status = __WaitForReleased(1U, &images[0].Ref);
+    if (status != OS_EOK) {
+        ERROR("displaytest: FAIL waiting for released event of image 0: %u", status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief The steps of the gpu-render-wait mode between the GPU part's
+ * preparation and its release. Each step logs its failure.
+ */
+static oserr_t
+__RenderWaitSteps(
+    _In_ const struct __Display*       display,
+    _In_ const struct __TestImage*     images,
+    _In_ const struct DisplayGpuImage* gpuImage,
+    _In_ uuid_t                        graphicsDeviceId)
+{
+    uint64_t newest = 0;
+    oserr_t  status;
+
+    status = __AttachRenderSource(display, &images[1], graphicsDeviceId);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DisplayGpuSubmit(&g_gpu, &newest);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // No wait of the program between the jobs and the present: the display
+    // module holds the present until the jobs ended.
+    status = __PresentRendered(display, images, newest);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DisplayGpuCheckEnded(&g_gpu);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return DisplayGpuCompare(&g_gpu, gpuImage);
+}
+
+/**
+ * @brief The gpu-render-wait mode. As gpu-present, but the display module
+ * waits for the jobs, not the program.
+ */
+static void
+__RunGpuRenderWait(
+    _In_ const struct __Display* display)
+{
+    struct __TestImage      images[2];
+    struct sys_grant_token  token = { 0 };
+    struct V3dTestTransport transport = { 0 };
+    struct DisplayGpuImage  gpuImage = { 0 };
+    char                    summary[__SUMMARY_BYTES];
+    uuid_t                  graphicsDeviceId = UUID_INVALID;
+    uuid_t                  graphicsDriverId = UUID_INVALID;
+    oserr_t                 status;
+
+    memset(images, 0, sizeof(images));
+    if (__CheckRenderWait(display) != OS_EOK) {
+        return;
+    }
+    if (__ShowFirstImage(display, images) != OS_EOK) {
+        return;
+    }
+    gpuImage.Token = &token;
+    gpuImage.Width = images[1].Width;
+    gpuImage.Height = images[1].Height;
+    gpuImage.Stride = images[1].Stride;
+    gpuImage.Pixels = images[1].Pixels;
+    DisplayGpuPaintBackground(&gpuImage);
+    if (__ShareImage(display, &images[1], &token) != OS_EOK) {
+        return;
+    }
+
+    if (__FindDriver(&g_graphicsSearch, &graphicsDeviceId, &graphicsDriverId) != OS_EOK) {
+        return;
+    }
+    NOTICE("displaytest: found graphics device %u on driver %u", graphicsDeviceId, graphicsDriverId);
+    transport.Client = GetGrachtClient();
+    transport.Context = &graphicsDriverId;
+    transport.Prepare = __GraphicsPrepare;
+    transport.Await = __GraphicsAwait;
+    transport.Now = __GraphicsNow;
+
+    // The session that imports the image stays open until the image was
+    // shown, so its progress record keeps telling about the jobs.
+    status = DisplayGpuPrepare(&g_gpu, &transport, &gpuImage, __GPU_WAIT_NS);
+    if (status == OS_EOK) {
+        status = __RenderWaitSteps(display, images, &gpuImage, graphicsDeviceId);
+    }
+    DisplayGpuRelease(&g_gpu);
+    V3dTestSummary(&g_gpu.Run.Result, summary, sizeof(summary));
+    if (status != OS_EOK || g_gpu.Run.Result.Verdict != V3dTestPassed) {
+        ERROR("%s", summary);
+        ERROR("displaytest: FAIL gpu-render-wait: the display module did not show the finished image 1");
+        return;
+    }
+    NOTICE("%s", summary);
+    NOTICE("displaytest: PASS gpu-render-wait image shown by the display module after the V3D jobs ended");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The calls of the session-end mode on Vali (session_end.h). Their context
+// is the struct __Display of the process.
+
+static oserr_t
+__SessionEndSpawnChild(
+    _In_  void*                      context,
+    _In_  enum DisplaySessionEndCase which,
+    _Out_ uuid_t*                    childOut)
+{
+    OSProcessIdentity_t identity;
+    OSProcessOptions_t* options;
+    char                arguments[__COMMAND_LINE_BYTES];
+    oserr_t             status;
+
+    _CRT_UNUSED(context);
+    status = DisplaySessionEndChildArguments(which, arguments, sizeof(arguments));
+    if (status != OS_EOK) {
+        ERROR("displaytest: the arguments of the child do not fit: %u", status);
+        return status;
+    }
+    options = OSProcessOptionsNew();
+    if (options == NULL) {
+        ERROR("displaytest: no memory for the options of the child");
+        return OS_EOOM;
+    }
+
+    // The child needs display-control for its control session. processd
+    // gives a capability only to a spawner that holds grant-control
+    // (PmAuthorizeSpawn in services/processd/process.c), which the manifest
+    // of this mode gives the program (displaytest-session-end.yaml).
+    OSProcessOptionsSetArguments(options, arguments);
+    OSProcessOptionsSetCapabilities(options, CAPABILITY_DISPLAY_CONTROL);
+    OSProcessOptionsSetExitEvent(options, true);
+    status = OSProcessSpawn(__PROGRAM_PATH, options, &identity);
+    OSProcessOptionsDelete(options);
+    if (status != OS_EOK) {
+        ERROR("displaytest: starting %s with \"%s\" failed: %u", __PROGRAM_PATH, arguments, status);
+        return status;
+    }
+    NOTICE("displaytest: started the child as process %u, group %llu", identity.Process,
+           (unsigned long long)identity.Principal);
+    *childOut = identity.Process;
+    return OS_EOK;
+}
+
+/** Takes the child_exited event of child. Requires g_childExits.Lock. */
+static bool
+__TakeChildExit(
+    _In_  uuid_t                          child,
+    _Out_ struct DisplaySessionEndReport* reportOut)
+{
+    for (uint32_t i = 0; i < __CHILD_EXITS; i++) {
+        if (g_childExits.Entries[i].State == __ChildExitReported && g_childExits.Entries[i].Process == child) {
+            *reportOut = g_childExits.Entries[i].Report;
+            g_childExits.Entries[i].State = __ChildExitFree;
+            return true;
+        }
+    }
+    return false;
+}
+
+static oserr_t
+__SessionEndWaitChild(
+    _In_  void*                           context,
+    _In_  uuid_t                          child,
+    _In_  uint64_t                        deadline,
+    _Out_ struct DisplaySessionEndReport* reportOut)
+{
+    struct timespec until;
+    bool            found;
+
+    _CRT_UNUSED(context);
+    until.tv_sec = (time_t)(deadline / 1000000000U);
+    until.tv_nsec = (long)(deadline % 1000000000U);
+
+    usched_mtx_lock(&g_childExits.Lock);
+    found = __TakeChildExit(child, reportOut);
+    while (!found) {
+        if (usched_cnd_timedwait(&g_childExits.Changed, &g_childExits.Lock, &until) != 0) {
+            found = __TakeChildExit(child, reportOut);
+            break;
+        }
+        found = __TakeChildExit(child, reportOut);
+    }
+    usched_mtx_unlock(&g_childExits.Lock);
+    return found ? OS_EOK : OS_ETIMEOUT;
+}
+
+static oserr_t
+__SessionEndOpenControl(
+    _In_ void* context)
+{
+    // An open that finds the child's session answers OS_EBUSY, which the
+    // program tries again. session_end.c logs every other answer.
+    return __OpenControl(context, __DISPLAY_SESSION_END_VERSION, true);
+}
+
+static oserr_t
+__SessionEndShowColor(
+    _In_ void*    context,
+    _In_ uint32_t color)
+{
+    struct __Display*        display = context;
+    struct __TestImage       image;
+    struct vali_link_message msg;
+    struct ctt_displaystate  state = { 0 };
+    uint32_t                 presented;
+    oserr_t                  status = OS_EOK;
+    oserr_t                  releaseStatus;
+    int                      result;
+
+    status = __CreateImage(display->DriverId, &display->Session, display->NextCreationId,
+                           display->Mode.Width, display->Mode.Height, &image);
+    if (status != OS_EOK) {
+        return status;
+    }
+    display->NextCreationId++;
+    __PaintSolid(&image, color);
+
+    usched_mtx_lock(&g_events.Lock);
+    presented = g_events.PresentedCount;
+    usched_mtx_unlock(&g_events.Lock);
+    state.Kind = CTT_DISPLAYSTATEKIND_IMAGE;
+    state.Mode = 0U;
+    state.Image = image.Ref;
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->DriverId);
+    result = ctt_display_apply_state(GetGrachtClient(), &msg.base, &display->Session, 0U, &state);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_apply_state_result(GetGrachtClient(), &msg.base, &status) != 0 ||
+        status != OS_EOK) {
+        ERROR("displaytest: FAIL apply_state of the picture 0x%08x: status=%u ipc=%i", color, status, result);
+        status = status != OS_EOK ? status : OS_EPROTOCOL;
+    } else {
+        status = __WaitForPresented(presented + 1U, &image.Ref);
+        if (status != OS_EOK) {
+            ERROR("displaytest: FAIL waiting for the presented event of the picture 0x%08x: %u", color, status);
+        } else {
+            NOTICE("displaytest: picture 0x%08x presented", color);
+        }
+    }
+
+    // The program draws nothing more into the image. The display module
+    // keeps its storage while the image is shown.
+    releaseStatus = SHMRelease(&image.Handle);
+    if (releaseStatus != OS_EOK) {
+        ERROR("displaytest: releasing the mapping of the picture 0x%08x failed: %u", color, releaseStatus);
+    }
+    return status;
+}
+
+static oserr_t
+__SessionEndCloseControl(
+    _In_ void* context)
+{
+    struct __Display*        display = context;
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(display->DriverId);
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    result = ctt_display_close(GetGrachtClient(), &msg.base, &display->Session);
+    if (result != 0 ||
+        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
+        ctt_display_close_result(GetGrachtClient(), &msg.base, &status) != 0 ||
+        status != OS_EOK) {
+        ERROR("displaytest: FAIL close status=%u ipc=%i", status, result);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+
+    // close revoked the token. The handle is the program's own to close.
+    status = OSHandleRelease(&display->SessionHandle);
+    if (status != OS_EOK) {
+        ERROR("displaytest: FAIL closing the session handle after close: %u", status);
+        return status;
+    }
+    NOTICE("displaytest: control session closed, and its handle");
+    return OS_EOK;
+}
+
+static void
+__SessionEndEndProcess(
+    _In_ void*                        context,
+    _In_ enum DisplaySessionEndEnding how,
+    _In_ int                          exitCode)
+{
+    _CRT_UNUSED(context);
+    if (how == DisplaySessionEndCrashed) {
+        abort();
+    }
+    exit(exitCode);
+}
+
+static uint64_t
+__SessionEndNow(
+    _In_ void* context)
+{
+    return __GraphicsNow(context);
+}
+
+static void
+__SessionEndSleep(
+    _In_ void*    context,
+    _In_ uint64_t nanoseconds)
+{
+    _CRT_UNUSED(context);
+    if (usched_job_sleep_us(nanoseconds / 1000U) != 0) {
+        ERROR("displaytest: sleeping between two opens failed: %i", errno);
+    }
+}
+
+static struct DisplaySessionEndCalls
+__SessionEndCalls(
+    _In_ struct __Display* display)
+{
+    struct DisplaySessionEndCalls calls = {
+        .Context = display,
+        .SpawnChild = __SessionEndSpawnChild,
+        .WaitChildExit = __SessionEndWaitChild,
+        .OpenControl = __SessionEndOpenControl,
+        .ShowColor = __SessionEndShowColor,
+        .CloseControl = __SessionEndCloseControl,
+        .EndProcess = __SessionEndEndProcess,
+        .Now = __SessionEndNow,
+        .Sleep = __SessionEndSleep
+    };
+    return calls;
+}
+
+/**
+ * @brief The session-end mode of the program. It found the display and has
+ * no session: the child takes control first.
+ */
+static void
+__RunSessionEnd(
+    _In_ struct __Display* display)
+{
+    struct DisplaySessionEndCalls calls = __SessionEndCalls(display);
+    int                           result;
+
+    // processd sends the child_exited event to the client that sent the
+    // spawn, which is this one (OSProcessOptionsSetExitEvent).
+    result = sys_process_client_register(GetGrachtClient(), &g_processEvents);
+    if (result != 0) {
+        ERROR("displaytest: FAIL sys_process_client_register: %i", result);
+        return;
+    }
+    (void)DisplaySessionEndRun(&calls);
+}
+
+// The case of the child, read from its command line by ServiceInitialize.
+static enum DisplaySessionEndCase g_childCase;
+
+/**
+ * @brief The main job of the child of the session-end mode. A child that
+ * cannot find the display ends with exit(1), which the program sees.
+ */
+static void
+__DisplayTestChildMain(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    struct __Display              display;
+    struct DisplaySessionEndCalls calls = __SessionEndCalls(&display);
+
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+    if (__SubscribeToDevices() != OS_EOK || __FindDisplay(&display) != OS_EOK) {
+        ERROR("displaytest-child: FAIL case %s: the display was not found", DisplaySessionEndCaseName(g_childCase));
+        exit(1);
+    }
+    DisplaySessionEndChildRun(&calls, g_childCase);
+}
+
+static void
+__DisplayTestMain(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    struct __Display display;
+    enum __Mode      mode = __ParseMode(DISPLAYTEST_ARGUMENTS);
+
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+
+    NOTICE("displaytest: starting, arguments \"%s\"", DISPLAYTEST_ARGUMENTS);
+    if (mode == __ModeUnknown) {
+        ERROR("displaytest: FAIL unknown mode \"%s\", use color-bars, gpu-present, gpu-render-wait or session-end",
+              DISPLAYTEST_ARGUMENTS);
+        return;
+    }
+    if (__SubscribeToDevices() != OS_EOK) {
+        return;
+    }
+
+    // The child of the session-end mode opens the control session first.
+    if (mode == __ModeSessionEnd) {
+        if (__FindDisplay(&display) == OS_EOK) {
+            __RunSessionEnd(&display);
+        }
+        return;
+    }
+    if (__OpenDisplay(mode == __ModeGpuRenderWait ? __DISPLAY_RENDER_WAIT_VERSION : __DISPLAY_VERSION,
+                      &display) != OS_EOK) {
+        return;
+    }
+    if (mode == __ModeColorBars) {
+        __RunColorBars(&display);
+    } else if (mode == __ModeGpuPresent) {
+        __RunGpuPresent(&display);
+    } else {
+        __RunGpuRenderWait(&display);
+    }
+}
+
+/**
+ * @brief Tells whether this process is the child of the session-end mode,
+ * from its command line, and which case it runs.
+ * @return true for the child, false for the program itself.
+ */
+static bool
+__IsSessionEndChild(
+    _Out_ enum DisplaySessionEndCase* whichOut)
+{
+    char    commandLine[__COMMAND_LINE_BYTES] = { 0 };
+    size_t  length = sizeof(commandLine) - 1U;
+    oserr_t status;
+
+    status = OSProcessCommandLine(commandLine, &length);
+    if (status != OS_EOK) {
+        ERROR("displaytest: reading the command line failed: %u", status);
+        return false;
+    }
+    commandLine[sizeof(commandLine) - 1U] = '\0';
+    status = DisplaySessionEndChildCase(commandLine, whichOut);
+    if (status == OS_EINVALPARAMS) {
+        ERROR("displaytest-child: FAIL unknown case in \"%s\"", commandLine);
+        exit(1);
+    }
+    return status == OS_EOK;
 }
 
 void
 ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
-    int result;
+    usched_task_fn job = __DisplayTestMain;
+    int            result;
 
     _CRT_UNUSED(startupOptions);
-    usched_mtx_init(&g_search.Lock, USCHED_MUTEX_PLAIN);
-    usched_cnd_init(&g_search.Changed);
-    g_search.State = __SearchWaiting;
+    usched_mtx_init(&g_displaySearch.Lock, USCHED_MUTEX_PLAIN);
+    usched_cnd_init(&g_displaySearch.Changed);
+    g_displaySearch.ProtocolId = SERVICE_CTT_DISPLAY_ID;
+    g_displaySearch.Name = "display";
+    g_displaySearch.State = __SearchWaiting;
+    usched_mtx_init(&g_graphicsSearch.Lock, USCHED_MUTEX_PLAIN);
+    usched_cnd_init(&g_graphicsSearch.Changed);
+    g_graphicsSearch.ProtocolId = SERVICE_CTT_GRAPHICS_ID;
+    g_graphicsSearch.Name = "graphics";
+    g_graphicsSearch.State = __SearchWaiting;
     usched_mtx_init(&g_events.Lock, USCHED_MUTEX_PLAIN);
     usched_cnd_init(&g_events.Changed);
+    usched_mtx_init(&g_childExits.Lock, USCHED_MUTEX_PLAIN);
+    usched_cnd_init(&g_childExits.Changed);
+    if (__IsSessionEndChild(&g_childCase)) {
+        job = __DisplayTestChildMain;
+    }
 
     result = sys_device_client_register(GetGrachtClient(), &g_deviceEvents);
     if (result != 0) {
@@ -543,7 +1633,7 @@ ServiceInitialize(
         ERROR("displaytest: FAIL ctt_display_client_register: %i", result);
         return;
     }
-    if (usched_job_queue(__DisplayTestMain, NULL) == UUID_INVALID) {
+    if (usched_job_queue(job, NULL) == UUID_INVALID) {
         ERROR("displaytest: FAIL queueing worker job");
     }
 }

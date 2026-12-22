@@ -35,6 +35,10 @@ static struct {
     size_t       Register, Width, Value;
 } g_hostAccess;
 
+// What AcpiNamespaceLoadAbandoned answers: 1 once the caller of the
+// namespace load gave up.
+static int g_loadAbandoned;
+
 // The ports: the address last written to 0xCF8, and whether they are
 // registered and acquired.
 static uint32_t g_portAddress;
@@ -93,6 +97,11 @@ oserr_t PciConfigWrite(unsigned int segment, unsigned int bus, unsigned int slot
                        size_t reg, size_t width, size_t value)
 {
     return __HostAccess(segment, bus, slot, function, reg, width, value);
+}
+
+int AcpiNamespaceLoadAbandoned(void)
+{
+    return g_loadAbandoned;
 }
 
 oserr_t DeviceIoCreateMemory(DeviceIo_t* io, uintptr_t physical, size_t length)
@@ -245,6 +254,26 @@ __TestHost(void)
     puts("AML PCI_Config in deviced: through the registered host, refusals logged: PASS");
 }
 
+// After the caller of the namespace load gave up, nothing is accessed: not
+// the host, not a page, not the ports. Only the first refusal is logged.
+static void
+__TestAbandonedLoad(void)
+{
+    ACPI_PCI_ID id = { .Segment = 7, .Bus = 32, .Device = 3, .Function = 2 };
+    UINT64 value = 0x1234;
+
+    g_errors = 0;
+    g_loadAbandoned = 1;
+    __CheckAccess(&id, 16, &value, 32, 0, AE_ACCESS, "");
+    __CheckAccess(&id, 16, &value, 32, 1, AE_ACCESS, "");
+    id.Segment = 0;
+    __CheckAccess(&id, 0x60, &value, 32, 0, AE_ACCESS, "");
+    assert(value == 0x1234 && g_errors == 1);
+    g_loadAbandoned = 0;
+    g_errors = 0;
+    puts("AML PCI_Config in deviced: refused after the namespace load was abandoned: PASS");
+}
+
 #if defined(__i386__) || defined(__amd64__)
 // x86 without an MCFG entry: segment 0 goes through the ports, one
 // registration per access, with the kernel's address format and the byte
@@ -353,6 +382,7 @@ int main(void)
     puts("AML PCI_Config in deviced: segment, width, bounds and device I/O lifecycle: PASS");
 
     __TestHost();
+    __TestAbandonedLoad();
 #if defined(__i386__) || defined(__amd64__)
     __TestPorts();
 #else

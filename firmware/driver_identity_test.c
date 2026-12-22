@@ -14,13 +14,51 @@ static int __TestIoctlReply(struct gracht_message* message, uint8_t* in, uint32_
 #undef DmHandleIoctl
 #undef sys_device_ioctl_response
 
-// requests.c holds the table of the driver events, so its handler keeps the
-// protocol broadcast of DmHandleRegisterProtocol linked. This test never
-// reaches it.
-gracht_server_t* __crt_get_service_server(void) { abort(); }
-int sys_device_event_protocol_device_all(gracht_server_t* server, const uuid_t deviceId,
-                                         const uuid_t driverId, const uint8_t protocolId)
-{ (void)server; (void)deviceId; (void)driverId; (void)protocolId; abort(); }
+// Protocol events: deviced broadcasts each protocol a driver announces, and
+// answers a query with one event per device that serves the protocol. The
+// doubles record the device and the protocol ID of each event.
+static uuid_t       g_protocolDevices[8];
+static uint16_t     g_protocolIds[8];
+static unsigned int g_protocolEvents;
+static unsigned int g_protocolBroadcasts;
+
+static void
+__RecordProtocolEvent(uuid_t deviceId, uint16_t protocolId)
+{
+    CHECK(g_protocolEvents < sizeof(g_protocolIds) / sizeof(g_protocolIds[0]));
+    g_protocolDevices[g_protocolEvents] = deviceId;
+    g_protocolIds[g_protocolEvents] = protocolId;
+    g_protocolEvents++;
+}
+
+gracht_server_t* __crt_get_service_server(void) { return NULL; }
+
+// requests.c holds the table of the processd events, so the cleanup after a
+// driver's exit is linked. Its tests are in deviced_shutdown_test.c, and no
+// driver exit reaches this test.
+int usched_job_sleep(const struct timespec* until) { (void)until; CHECK(0); return -1; }
+
+int
+sys_device_event_protocol_device_all(gracht_server_t* server, const uuid_t deviceId,
+                                     const uuid_t driverId, const uint16_t protocolId)
+{
+    (void)server;
+    CHECK(driverId == 600);
+    g_protocolBroadcasts++;
+    __RecordProtocolEvent(deviceId, protocolId);
+    return 0;
+}
+
+int
+sys_device_event_protocol_device_single(gracht_server_t* server, const gracht_conn_t client,
+                                        const uuid_t deviceId, const uuid_t driverId,
+                                        const uint16_t protocolId)
+{
+    (void)server;
+    CHECK(client == 77 && driverId == 600);
+    __RecordProtocolEvent(deviceId, protocolId);
+    return 0;
+}
 
 // Input requests: the handler sees the request body, which carries selectors
 // such as a supply name, and the reply carries the handler's answer.
@@ -72,6 +110,84 @@ __InputRequest(void)
     sys_device_ioctl_invocation(&message, 3, OSIOCTLREQUEST_SUPPLY_CONTROL, body, 0);
     CHECK(g_ioctlHandled == 1);
     CHECK(g_ioctlReplyResult == OS_EINVALPARAMS && g_ioctlReplyCount == 0);
+}
+
+// Two protocol IDs with the same low byte (0xC7) and different high bytes.
+// The first is the service ID of the input contract. Both are 16 bits wide
+// in the contracts, so deviced must keep them apart.
+#define __PROTOCOL_INPUT 0x61C7
+#define __PROTOCOL_OTHER 0x62C7
+
+// A device in the registry whose driver has the IPC handle 600.
+static uuid_t
+__ProtocolDevice(void)
+{
+    Device_t* device = calloc(1, sizeof(*device));
+    uuid_t    id;
+
+    CHECK(device != NULL);
+    device->Length = sizeof(*device);
+    device->ParentId = UUID_INVALID;
+    device->Identification.Description = strdup("protocol test device");
+    CHECK(DmDeviceCreate(device, 0, &id) == OS_EOK);
+    DmDeviceFindLocked(id)->DriverId = 600;
+    return id;
+}
+
+// Asks deviced for the devices of a protocol, the way a client does, and
+// returns how many events came back. Every event must carry the protocol
+// that was asked for.
+static unsigned int
+__QueryProtocol(uint16_t protocolId)
+{
+    struct gracht_message message = { 0 };
+
+    message.client = 77;
+    g_protocolEvents = 0;
+    sys_device_get_devices_by_protocol_invocation(&message, protocolId);
+    for (unsigned int i = 0; i < g_protocolEvents; i++) {
+        CHECK(g_protocolIds[i] == protocolId);
+    }
+    return g_protocolEvents;
+}
+
+// Protocol IDs are the full 16-bit service IDs of the contracts. Two IDs that
+// share the low byte must stay apart in the registry, in the broadcast and in
+// the answer to a query.
+static void
+__TestProtocolIds(void)
+{
+    uuid_t inputId = __ProtocolDevice();
+    uuid_t otherId = __ProtocolDevice();
+    uuid_t bothId = __ProtocolDevice();
+
+    // The drivers announce through the event handler of requests.c. A device
+    // may serve both protocols: the second is not a copy of the first.
+    __OnDeviceProtocol(NULL, NULL, inputId, "input", __PROTOCOL_INPUT);
+    __OnDeviceProtocol(NULL, NULL, otherId, "other", __PROTOCOL_OTHER);
+    __OnDeviceProtocol(NULL, NULL, bothId, "input", __PROTOCOL_INPUT);
+    __OnDeviceProtocol(NULL, NULL, bothId, "other", __PROTOCOL_OTHER);
+    CHECK(g_protocolBroadcasts == 4 && g_protocolEvents == 4);
+    CHECK(g_protocolDevices[0] == inputId && g_protocolIds[0] == __PROTOCOL_INPUT);
+    CHECK(g_protocolDevices[1] == otherId && g_protocolIds[1] == __PROTOCOL_OTHER);
+    CHECK(g_protocolDevices[2] == bothId && g_protocolIds[2] == __PROTOCOL_INPUT);
+    CHECK(g_protocolDevices[3] == bothId && g_protocolIds[3] == __PROTOCOL_OTHER);
+
+    // The same announcement twice is ignored.
+    __OnDeviceProtocol(NULL, NULL, bothId, "other", __PROTOCOL_OTHER);
+    CHECK(g_protocolBroadcasts == 4);
+
+    CHECK(__QueryProtocol(__PROTOCOL_INPUT) == 2);
+    CHECK(g_protocolDevices[0] == inputId && g_protocolDevices[1] == bothId);
+    CHECK(__QueryProtocol(__PROTOCOL_OTHER) == 2);
+    CHECK(g_protocolDevices[0] == otherId && g_protocolDevices[1] == bothId);
+
+    // The low byte alone names no protocol.
+    CHECK(__QueryProtocol(__PROTOCOL_INPUT & 0xFF) == 0);
+
+    CHECK(DmDeviceDestroy(bothId) == OS_EOK);
+    CHECK(DmDeviceDestroy(otherId) == OS_EOK);
+    CHECK(DmDeviceDestroy(inputId) == OS_EOK);
 }
 
 static struct __DmDriver* g_startingDriver;
@@ -126,6 +242,7 @@ main(void)
     DmDevicesInitialize();
     usched_mtx_init(&g_driversLock, USCHED_MUTEX_PLAIN);
     __InputRequest();
+    __TestProtocolIds();
     driver = __Driver("driver:\n  vendors:\n  - 0x1234:\n    - 0x5678\n", "verified", 0);
     unstarted = __Driver("driver:\n  vendors:\n  - 0x1234:\n    - 0x9999\n", "unstarted", 0);
     __RegisterMatchingBus(&group, 0x5678, &deviceId);
@@ -243,6 +360,6 @@ main(void)
         __DestroyTestDriver(driver);
     }
     CHECK(g_devices.count == 0 && g_depth == 0);
-    puts("Driver identity: authenticated readiness, publication ordering, duplicates and lost replies passed");
+    puts("Driver identity: authenticated readiness, publication ordering, duplicates, lost replies and 16-bit protocol IDs passed");
     return 0;
 }

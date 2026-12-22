@@ -25,7 +25,9 @@ file(GLOB GRAPHICS_GENERATOR_SOURCES CONFIGURE_DEPENDS
     ${VALI_ROOT}/librt/libgracht/generator/*.py
     ${VALI_ROOT}/librt/libgracht/generator/languages/*.py)
 set(GRAPHICS_BINDINGS "")
-foreach(CONTRACT graphics graphics_v3d graphics_test)
+# The display contract is generated for its protocol ID, which the driver
+# search of the display client looks for (v3d_vali_discovery_test.c).
+foreach(CONTRACT graphics graphics_v3d graphics_test display)
     set(CONTRACT_INPUT ${VALI_ROOT}/protocols/contracts/${CONTRACT}.gr)
     if(CONTRACT STREQUAL "graphics_test")
         set(CONTRACT_INPUT ${CMAKE_CURRENT_SOURCE_DIR}/graphics_test.gr)
@@ -42,6 +44,7 @@ foreach(CONTRACT graphics graphics_v3d graphics_test)
             --out ${GRAPHICS_GENERATED_DIR} --lang-c --client --server
         DEPENDS ${CONTRACT_INPUT}
             ${VALI_ROOT}/protocols/contracts/graphics_types.gr
+            ${VALI_ROOT}/protocols/contracts/display_types.gr
             ${VALI_ROOT}/protocols/types.gr ${GRAPHICS_GENERATOR_SOURCES})
     list(APPEND GRAPHICS_BINDINGS ${OUTPUTS})
 endforeach()
@@ -59,8 +62,8 @@ add_custom_command(OUTPUT ${PROCESS_OUTPUTS}
         --out ${GRAPHICS_GENERATED_DIR} --lang-c --client --server
     DEPENDS ${VALI_ROOT}/protocols/process.gr ${VALI_ROOT}/protocols/types.gr ${GRAPHICS_GENERATOR_SOURCES})
 list(APPEND GRAPHICS_BINDINGS ${PROCESS_OUTPUTS})
-# The device manager's contract, for the driver search of the Mesa device
-# layer and the stand-in for the device manager that serves it.
+# The device manager's contract, for the driver search of Mesa for Vali
+# and the stand-in for the device manager that serves it.
 set(DEVICE_OUTPUTS
     ${GRAPHICS_GENERATED_DIR}/sys_device_service.h
     ${GRAPHICS_GENERATED_DIR}/sys_device_service_client.h
@@ -94,6 +97,8 @@ target_compile_options(graphics-host-sync PRIVATE
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_compile_definitions(graphics-host-sync PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_link_libraries(graphics-core PUBLIC graphics-host-sync)
+# The layout of the progress record is a DDK header (ddk/graphics/progress-record.h).
+target_include_directories(graphics-core PUBLIC ${VALI_ROOT}/librt/libddk/include)
 add_library(graphics-test-backend STATIC backend.c storage.c jobs.c gpu_memory.c)
 target_link_libraries(graphics-test-backend PUBLIC graphics-core)
 
@@ -248,6 +253,30 @@ target_link_libraries(graphics-protocol-client-views-test PRIVATE graphics-host-
 target_compile_options(graphics-protocol-client-views-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-protocol-client-views COMMAND graphics-protocol-client-views-test)
 set_tests_properties(graphics-client-views graphics-client-view-jobs graphics-protocol-client-views PROPERTIES TIMEOUT 20)
+
+# Imported buffers (import_buffer). An exporter runs as its own security
+# group and shares storage through the real libos SHM and grant functions.
+add_executable(graphics-import-test import_test.c)
+target_link_libraries(graphics-import-test PRIVATE graphics-job-fixture graphics-shm graphics-host-shm)
+target_compile_options(graphics-import-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-import COMMAND graphics-import-test)
+set_tests_properties(graphics-import PROPERTIES TIMEOUT 20)
+
+# Progress records and open_progress (feature bit 4), and the rule of one
+# live import per token. A reader attaches its record token as its own
+# security group and reads the record through that mapping. The wake of the
+# readers (stage 5) is checked with a second process that waits on the record
+# with the futex calls of the display module (record_futex.c), over Linux
+# futexes. BCM_DISPLAY_MODULE_DIR may point to a copy of the module's
+# sources, so a mutation check can change the copy and leave the tree alone.
+set(BCM_DISPLAY_MODULE_DIR ${VALI_ROOT}/modules/graphics/bcm-display/module CACHE PATH
+    "Sources of the bcm-display module")
+add_executable(graphics-progress-record-test progress_record_test.c ${BCM_DISPLAY_MODULE_DIR}/record_futex.c)
+target_include_directories(graphics-progress-record-test PRIVATE ${BCM_DISPLAY_MODULE_DIR})
+target_link_libraries(graphics-progress-record-test PRIVATE graphics-wait-fixture graphics-shm graphics-host-shm)
+target_compile_options(graphics-progress-record-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-progress-record COMMAND graphics-progress-record-test)
+set_tests_properties(graphics-progress-record PROPERTIES TIMEOUT 20)
 
 # The buffer limits at their upper bounds: full buffer and mapping tables with
 # the test backend, and a buffer larger than 16 MiB in native SHM storage.
@@ -409,16 +438,21 @@ target_link_options(graphics-v3d-module-service-test PRIVATE -Wl,--wrap=Graphics
 # layer's own sources are compiled unchanged, except the Vali transport, which
 # needs the Vali IPC link. The fixture supplies a transport of its own.
 # V3D_VALI_DIR may point to a copy of the layer's sources, so a mutation check
-# can change the copy and leave the tree alone.
+# can change the copy and leave the tree alone. The clock and the driver
+# search the layer shares with the display client (librt/mesa/src/vali) are
+# compiled in as well, without vali_link.c, which needs the Vali IPC link.
+# VALI_DIR may point to a copy of those sources.
 set(MESA_ROOT ${VALI_ROOT}/librt/mesa)
 set(V3D_VALI_DIR ${MESA_ROOT}/src/broadcom/vali CACHE PATH "Sources of Mesa's V3D device layer for Vali")
+set(VALI_DIR ${MESA_ROOT}/src/vali CACHE PATH "Sources of Mesa's shared Vali client code")
 add_library(graphics-v3d-vali STATIC
     ${V3D_VALI_DIR}/v3d_vali_buffer.c
     ${V3D_VALI_DIR}/v3d_vali_call.c
     ${V3D_VALI_DIR}/v3d_vali_completion.c
     ${V3D_VALI_DIR}/v3d_vali_convert.c
     ${V3D_VALI_DIR}/v3d_vali_device.c
-    ${V3D_VALI_DIR}/v3d_vali_discovery.c
+    ${VALI_DIR}/vali_clock.c
+    ${VALI_DIR}/vali_driver_search.c
     ${V3D_VALI_DIR}/v3d_vali_handles.c
     ${V3D_VALI_DIR}/v3d_vali_ioctl.c
     ${V3D_VALI_DIR}/v3d_vali_param.c
@@ -430,7 +464,7 @@ add_library(graphics-v3d-vali STATIC
 add_dependencies(graphics-v3d-vali contract_servers)
 # Mesa's headers are not held to this harness's warning rules, so they are
 # system headers here. The layer's own headers are not.
-target_include_directories(graphics-v3d-vali PUBLIC ${V3D_VALI_DIR})
+target_include_directories(graphics-v3d-vali PUBLIC ${V3D_VALI_DIR} ${VALI_DIR})
 target_include_directories(graphics-v3d-vali SYSTEM PUBLIC ${MESA_ROOT}/include ${MESA_ROOT}/src)
 # Mesa's C11 thread and time functions use pthreads and clock_gettime on Linux.
 target_compile_definitions(graphics-v3d-vali PUBLIC HAVE_PTHREAD HAVE_STRUCT_TIMESPEC)
@@ -453,7 +487,7 @@ target_link_libraries(graphics-v3d-vali-fixture PUBLIC graphics-v3d-vali graphic
     graphics-test-backend graphics-test-protocol graphics-shm graphics-host-shm graphics-v3d-double
     graphics-v3d-model)
 target_compile_options(graphics-v3d-vali-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-# The fixture writes wrong answers into three replies of the service, between
+# The fixture writes wrong answers into four replies of the service, between
 # the service and the wire. See V3DTestReplyFault in v3d_vali_fixture.h. It
 # can set or clear feature bit 3 in the get_device reply (V3DTestViewsBit). It
 # also copies what the layer sends with submit_cl and the completion it gets
@@ -462,12 +496,13 @@ target_link_options(graphics-v3d-vali-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_get_device_response
     -Wl,--wrap=ctt_graphics_create_mapping_response
     -Wl,--wrap=ctt_graphics_export_buffer_view_response
+    -Wl,--wrap=ctt_graphics_import_buffer_response
     -Wl,--wrap=ctt_graphics_v3d_describe_gpu_response
     -Wl,--wrap=ctt_graphics_v3d_submit_cl
     -Wl,--wrap=ctt_graphics_v3d_submit_cl_result)
 
 foreach(TEST device handles buffer sync sync_file param submit submit_lifetime many_buffers session wait
-        cpu_access hardware)
+        cpu_access hardware import)
     string(REPLACE "_" "-" TEST_NAME ${TEST})
     add_executable(graphics-v3d-vali-${TEST_NAME}-test v3d_vali_${TEST}_test.c)
     target_link_libraries(graphics-v3d-vali-${TEST_NAME}-test PRIVATE graphics-v3d-vali-fixture)
@@ -476,9 +511,9 @@ foreach(TEST device handles buffer sync sync_file param submit submit_lifetime m
     set_tests_properties(graphics-v3d-vali-${TEST_NAME} PROPERTIES TIMEOUT 60)
 endforeach()
 
-# The driver search of the layer (v3d_vali_discovery.c) against a stand-in
-# for the device manager that serves the sys_device contract over a host
-# socket. The test wraps the five sys_device client functions the search
+# The driver search that the layer and the display client share
+# (librt/mesa/src/vali/vali_driver_search.c) against a stand-in for the device
+# manager that serves the sys_device contract over a host socket. The test wraps the five sys_device client functions the search
 # calls, to record their order and to make one of them fail.
 add_library(graphics-v3d-vali-deviced STATIC v3d_vali_deviced.c
     ${GRAPHICS_GENERATED_DIR}/sys_device_service_server.c)
@@ -664,6 +699,40 @@ add_executable(graphics-v3d-clear-test v3d_clear_test.c)
 target_link_libraries(graphics-v3d-clear-test PRIVATE graphics-v3d-clear graphics-v3d-program-fixture)
 target_compile_options(graphics-v3d-clear-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-v3d-clear COMMAND graphics-v3d-clear-test)
+
+# The GPU part of the gpu-present mode of the display board test
+# (testing/target/displaytest/gpu_present.c), built unchanged, against the V3D
+# module on the register model with the same fixture. It uses the calls and
+# the render list of the V3D board test. DISPLAY_TEST_DIR may point to a copy
+# of the display board test's sources, so a mutation check can change it.
+set(DISPLAY_TEST_DIR ${VALI_ROOT}/testing/target/displaytest CACHE PATH "Sources of the display board test program")
+add_library(graphics-displaytest-gpu STATIC ${DISPLAY_TEST_DIR}/gpu_present.c ${V3D_TEST_DIR}/render_list.c)
+target_include_directories(graphics-displaytest-gpu PUBLIC ${DISPLAY_TEST_DIR})
+target_compile_options(graphics-displaytest-gpu PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-displaytest-gpu PUBLIC graphics-v3d-test-run)
+
+add_executable(graphics-displaytest-gpu-test displaytest_gpu_test.c)
+target_link_libraries(graphics-displaytest-gpu-test PRIVATE graphics-displaytest-gpu graphics-v3d-program-fixture)
+target_compile_options(graphics-displaytest-gpu-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-gpu COMMAND graphics-displaytest-gpu-test)
+set_tests_properties(graphics-displaytest-gpu PROPERTIES TIMEOUT 120)
+
+# The steps of the session-end mode of the display board test
+# (testing/target/displaytest/session_end.c), built unchanged against a
+# script of their calls that stands in for processd, the child and the
+# display module. The test supplies the log.
+add_library(graphics-displaytest-session-end STATIC ${DISPLAY_TEST_DIR}/session_end.c)
+target_include_directories(graphics-displaytest-session-end PUBLIC ${DISPLAY_TEST_DIR}
+    ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(graphics-displaytest-session-end PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(graphics-displaytest-session-end PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include)
+target_compile_options(graphics-displaytest-session-end PRIVATE -Wall -Wextra -Werror)
+
+add_executable(graphics-displaytest-session-end-test displaytest_session_end_test.c)
+target_link_libraries(graphics-displaytest-session-end-test PRIVATE graphics-displaytest-session-end)
+target_compile_options(graphics-displaytest-session-end-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-session-end COMMAND graphics-displaytest-session-end-test)
+set_tests_properties(graphics-displaytest-session-end PROPERTIES TIMEOUT 20)
 
 # The reset test of the board test program against the V3D module on the
 # register model, with the same fixture.

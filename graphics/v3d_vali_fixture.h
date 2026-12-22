@@ -54,6 +54,10 @@ enum V3DTestServiceKind {
     V3DTestServiceNoMappings,
     // Storage without client view callbacks: no client views (feature bit 2).
     V3DTestServiceNoClientViews,
+    // Storage without the Import callback: no import_buffer (feature bit 5).
+    // The service answers OS_ENOTSUPPORTED to an import and leaves the bit
+    // clear in get_device.
+    V3DTestServiceNoImport,
     // The V3D backend kind with the V3D extension and the double of a V3D
     // 4.2 (Raspberry Pi 4). Limits: see V3D_TEST_V3D_MAX_BUFFERS.
     V3DTestServiceV3d42,
@@ -95,7 +99,9 @@ enum V3DTestReplyFault {
     V3DTestReplyAllFeatures,
     // describe_gpu reports no session jobs: feature bit 9 is clear, so the
     // layer sends list jobs.
-    V3DTestReplyNoSessionJobs
+    V3DTestReplyNoSessionJobs,
+    // import_buffer reports a size one page larger than the token.
+    V3DTestReplyWrongImportSize
 };
 
 /**
@@ -219,6 +225,13 @@ struct V3DTestFixture {
 };
 
 extern struct V3DTestFixture g_v3dTest;
+
+// Error lines the layer logged (mesa_loge), counted by v3d_vali_log.c.
+extern unsigned int g_v3dValiLogErrors;
+
+// The device ID of every service kind (DeviceId of get_device). It differs
+// from the device generation and the versions, which are 1.
+#define V3D_TEST_DEVICE_ID 0x3d71U
 
 // Test service limits. Two sessions, each with these limits.
 #define V3D_TEST_MAX_BUFFERS      4U

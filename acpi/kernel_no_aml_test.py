@@ -14,8 +14,8 @@ table layouts. The runner checks:
 3. In deviced only the AML thread files (services/deviced/firmware/acpi)
    call ACPICA (D12). No other deviced source calls a function of ACPICA's
    interface or includes an ACPICA header, and the headers of firmware/acpi
-   that other code may include (devices.h, resources.h, tables.h) include no
-   ACPICA. Only main.c, bus/pci/acpi-query.c and core/shutdown.c may include
+   that other code may include (devices.h, evaluate.h, resources.h,
+   tables.h) include no ACPICA. Only main.c, bus/pci/acpi-query.c and core/shutdown.c may include
    namespace.h, to start the namespace, to queue PCI queries and to prepare
    a power-off.
 
@@ -43,7 +43,8 @@ KERNEL_ACPI_FILES = ['init.c', 'madt.c', 'sleep.c', 'tables.c']
 # Where deviced calls ACPICA, and the headers of that folder that other
 # deviced code may include. The plain headers hold no ACPICA.
 DEVICED_ACPI_FOLDER = 'services/deviced/firmware/acpi/'
-PLAIN_HEADERS = [DEVICED_ACPI_FOLDER + 'devices.h', DEVICED_ACPI_FOLDER + 'resources.h', DEVICED_ACPI_FOLDER + 'tables.h']
+PLAIN_HEADERS = [DEVICED_ACPI_FOLDER + 'devices.h', DEVICED_ACPI_FOLDER + 'evaluate.h', DEVICED_ACPI_FOLDER + 'resources.h',
+                 DEVICED_ACPI_FOLDER + 'tables.h']
 NAMESPACE_USERS = ['services/deviced/main.c', 'services/deviced/bus/pci/acpi-query.c',
                    'services/deviced/core/shutdown.c']
 ACPICA_INTERFACES = ['librt/libacpi/source/include/acpixf.h', 'librt/libacpi/source/include/acpiosxf.h']
@@ -220,6 +221,11 @@ MUTATIONS = [
      '#include <firmware/acpi/devices.h>\n#include <firmware/acpi/namespace.h>\n', 'the bus includes ACPICA'),
     ('services/deviced/firmware/acpi/devices.h', '#include <ddk/devices/acpi.h>\n',
      '#include <ddk/devices/acpi.h>\n#include <firmware/acpi/acpica.h>\n', 'the bus list header includes ACPICA'),
+    ('services/deviced/firmware/acpi/evaluate.h', '#include <ddk/devices/acpi.h>\n',
+     '#include <ddk/devices/acpi.h>\n#include <firmware/acpi/acpica.h>\n', 'the evaluation header includes ACPICA'),
+    ('services/deviced/bus/acpi/device.c', '#include <firmware/acpi/evaluate.h>\n',
+     '#include <firmware/acpi/evaluate.h>\n#include <firmware/acpi/namespace.h>\n',
+     'the bus device includes the namespace header'),
     ('services/deviced/bus/pci/discovery-acpi.c', '#include <ddk/acpi.h>\n', '#include <ddk/acpi.h>\n#include <acpi.h>\n',
      'the PCI code includes ACPICA'),
 ]

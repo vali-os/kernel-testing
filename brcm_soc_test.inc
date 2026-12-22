@@ -40,6 +40,7 @@
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
 #include <os/device.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 
 #include "dvp.h"
@@ -67,7 +68,7 @@
 #define DVP_WORDS  4U
 #define GPIO_WORDS 16U
 #define MAX_EVENTS 64U
-#define MAX_MUTEXES 8U
+#define MAX_MUTEXES 1024U
 
 #define PARENT_RATE 108000000ULL
 
@@ -214,6 +215,20 @@ usched_mtx_unlock(
 void spinlock_init(spinlock_t* lock) { (void)lock; }
 void spinlock_acquire(spinlock_t* lock) { (void)lock; }
 void spinlock_release(spinlock_t* lock) { (void)lock; }
+
+// The test runs on one thread, so no request holds a device while it is
+// removed, and a wait for one would never end.
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; }
+void
+usched_cnd_wait(
+    struct usched_cnd* condition,
+    struct usched_mtx* mutex)
+{
+    (void)condition;
+    (void)mutex;
+    CHECK(false);
+}
 
 static void
 __Record(
@@ -467,6 +482,37 @@ __Property(
     return cursor;
 }
 
+// The compatible list of each test device, as its node has it.
+static const char*
+__CompatibleOf(
+    _In_  uuid_t    deviceID,
+    _Out_ uint32_t* lengthOut)
+{
+    // "brcm,bcm2711-hdmi0", then "brcm,brcm2711-dvp": the block is named
+    // by the second entry of the list.
+    static const char second[] = "brcm,bcm2711-hdmi0\0brcm,brcm2711-dvp";
+    const char*       compatible;
+
+    if (deviceID == SECOND_ID) {
+        *lengthOut = sizeof(second);
+        return second;
+    }
+    if (deviceID == DVP_ID) {
+        compatible = "brcm,brcm2711-dvp";
+    } else if (deviceID == GPIO_ID) {
+        compatible = "brcm,brcmstb-gpio";
+    } else if (deviceID == PM2711_ID) {
+        compatible = "brcm,bcm2711-pm";
+    } else if (deviceID == PM2712_ID) {
+        compatible = "brcm,bcm2712-pm";
+    } else {
+        CHECK(deviceID == UNKNOWN_ID);
+        compatible = "brcm,bcm2711-hvs";
+    }
+    *lengthOut = (uint32_t)strlen(compatible) + 1U;
+    return compatible;
+}
+
 oserr_t
 OSDeviceIOCtl(
     _In_ uuid_t              deviceID,
@@ -488,29 +534,7 @@ OSDeviceIOCtl(
     header = (struct DeviceFirmwareNodeHeader*)node;
     header->Version = DEVICE_FIRMWARE_NODE_VERSION;
     cursor = node + sizeof(*header);
-    if (deviceID == DVP_ID) {
-        compatible = "brcm,brcm2711-dvp";
-    } else if (deviceID == GPIO_ID) {
-        compatible = "brcm,brcmstb-gpio";
-    } else if (deviceID == SECOND_ID) {
-        compatible = "brcm,bcm2711-hdmi0";
-    } else if (deviceID == PM2711_ID) {
-        compatible = "brcm,bcm2711-pm";
-    } else if (deviceID == PM2712_ID) {
-        compatible = "brcm,bcm2712-pm";
-    } else {
-        CHECK(deviceID == UNKNOWN_ID);
-        compatible = "brcm,bcm2711-hvs";
-    }
-    compatibleLength = (uint32_t)strlen(compatible) + 1U;
-    if (deviceID == SECOND_ID) {
-        // "brcm,bcm2711-hdmi0", then "brcm,brcm2711-dvp": the block is named
-        // by the second entry of the list.
-        static const char list[] = "brcm,bcm2711-hdmi0\0brcm,brcm2711-dvp";
-
-        compatible = list;
-        compatibleLength = sizeof(list);
-    }
+    compatible = __CompatibleOf(deviceID, &compatibleLength);
     cursor = __Property(cursor, "compatible", compatible, compatibleLength);
     header->PropertyCount = 1U;
     if (deviceID == GPIO_ID) {
@@ -690,7 +714,9 @@ int ctt_driver_ioctl_response(struct gracht_message* m, uint8_t* d, uint32_t c, 
 }
 
 #include BRCM_SOC_DEVICE_SOURCE
-#include BRCM_SOC_MAIN_SOURCE
+
+// The host of the module, which the module part of the shared host keeps.
+#define g_host (*PlatformControllerModuleHost())
 
 static void
 __Reset(void)
@@ -725,16 +751,20 @@ __Register(
 
     description.content_type = SYS_DEVICE_CONTENT_PLATFORM;
     description.content.platform.id = deviceId;
+    // deviced sends the compatible list of the node with the device.
+    description.content.platform.compatibles = (uint8_t*)__CompatibleOf(deviceId, &description.content.platform.compatibles_count);
     ctt_driver_register_device_invocation(&message.Base, &description);
 }
 
+// Stops the module, whose stop tears every block down, and checks that the
+// block is gone. A module stops only once, so a second call finds nothing
+// left to do.
 static void
-__Unregister(
+__Unload(
     _In_ uuid_t deviceId)
 {
-    Device_t device = { .Id = deviceId };
-
-    CHECK(OnUnregister(&device) == OS_EOK);
+    OnUnload();
+    CHECK(list_find_value(&g_host.Devices, (void*)(uintptr_t)deviceId) == NULL);
 }
 
 static oserr_t

@@ -42,6 +42,7 @@
 
 #include <ddk/devices/clock.h>
 #include <ddk/devices/device.h>
+#include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/time.h>
@@ -135,6 +136,19 @@ static uint32_t         g_windowLength = WINDOW_LENGTH;
 static uint32_t         g_windowCount = 1;
 static enum DeviceStage g_failStage = (enum DeviceStage)NO_FAILURE;
 static oserr_t          g_clockStatus = OS_EOK;
+
+// The "clock-names" of the port's firmware node: as in the bundled trees
+// ("uartclk", "apb_pclk"), the other way round, absent, or without
+// "uartclk". g_nodeReads and g_nodeDestroys count the node reads.
+enum ClockNames {
+    ClockNamesUartFirst,
+    ClockNamesUartSecond,
+    ClockNamesNone,
+    ClockNamesNoUart
+};
+static enum ClockNames  g_clockNames = ClockNamesUartFirst;
+static unsigned         g_nodeReads;
+static unsigned         g_nodeDestroys;
 static uint32_t         g_failWriteOffset = NO_FAILURE;
 // The next write to this offset fails, and later ones land.
 static uint32_t         g_failWriteOnceOffset = NO_FAILURE;
@@ -455,12 +469,68 @@ DeviceGetResources(
 }
 
 oserr_t
+DeviceFirmwareNodeRead(
+    _In_  uuid_t                device,
+    _Out_ DeviceFirmwareNode_t* node)
+{
+    assert(device == DEVICE_ID);
+    memset(node, 0, sizeof(*node));
+    g_nodeReads++;
+    return OS_EOK;
+}
+
+void
+DeviceFirmwareNodeDestroy(
+    _In_ DeviceFirmwareNode_t* node)
+{
+    (void)node;
+    g_nodeDestroys++;
+}
+
+const uint8_t*
+DeviceFirmwareNodeProperty(
+    _In_      const DeviceFirmwareNode_t* node,
+    _In_      const char*                 name,
+    _Out_Opt_ uint32_t*                   length)
+{
+    static const uint8_t names[] = "uartclk";
+
+    (void)node;
+    assert(!strcmp(name, "clock-names"));
+    if (g_clockNames == ClockNamesNone) {
+        return NULL;
+    }
+    if (length != NULL) {
+        *length = sizeof(names);
+    }
+    return names;
+}
+
+oserr_t
+DeviceFirmwareNodeStringIndex(
+    _In_  const DeviceFirmwareNode_t* node,
+    _In_  const char*                 name,
+    _In_  const char*                 entry,
+    _Out_ uint32_t*                   index,
+    _Out_ uint32_t*                   count)
+{
+    (void)node;
+    assert(!strcmp(name, "clock-names") && !strcmp(entry, "uartclk") && g_clockNames != ClockNamesNone);
+    if (g_clockNames == ClockNamesNoUart) {
+        return OS_ENOENT;
+    }
+    *index = g_clockNames == ClockNamesUartSecond ? 1 : 0;
+    *count = 2;
+    return OS_EOK;
+}
+
+oserr_t
 DeviceClockGetRate(
     _In_  uuid_t    device,
     _In_  uint32_t  index,
     _Out_ uint64_t* hz)
 {
-    assert(device == DEVICE_ID && index == 0);
+    assert(device == DEVICE_ID && index == (g_clockNames == ClockNamesUartSecond ? 1U : 0U));
     __Record(EventClockRate, 0, 0);
     if (g_clockStatus != OS_EOK) {
         return g_clockStatus;
@@ -904,6 +974,9 @@ __ResetCase(void)
     g_windowCount = 1;
     g_failStage = (enum DeviceStage)NO_FAILURE;
     g_clockStatus = OS_EOK;
+    g_clockNames = ClockNamesUartFirst;
+    g_nodeReads = 0;
+    g_nodeDestroys = 0;
     g_failWriteOffset = NO_FAILURE;
     g_failWriteOnceOffset = NO_FAILURE;
     g_stallArrivals = 0;
@@ -1374,11 +1447,44 @@ __TestAcpiSetup(void)
     Pl011PortUnlock();
     assert(port != NULL && port->State == PL011_PORT_READY);
     assert(__Count(EventClockRate, ANY) == 0 && __Count(EventPrepare, ANY) == 1);
+    assert(g_nodeReads == 0);
     assert(port->Hardware.Rate == PL011_RATE_FIXED && port->Hardware.ClockRate == 0);
     assert(__Count(EventWrite, PL011_IBRD) == 0 && __Count(EventWrite, PL011_LCR_H) == 0);
     assert(port->Hardware.Line.BaudRate == PL011_DEFAULT_BAUD_RATE);
     __Unregister();
     printf("PL011 ACPI setup: passed\n");
+}
+
+// A Device Tree port finds its reference clock by the name "uartclk". A
+// node that names it second has its rate read from clock 1, a node without
+// "clock-names" uses clock 0, and a node that names its clocks but not
+// "uartclk" is refused before the rate is asked for.
+static void
+__TestClockNames(void)
+{
+    Pl011Port_t* port;
+
+    __ResetCase();
+    g_clockNames = ClockNamesUartSecond;
+    port = __Register();
+    assert(port != NULL && port->State == PL011_PORT_READY && port->Hardware.ClockRate == CLOCK_HZ);
+    assert(g_nodeReads == 1 && g_nodeDestroys == 1);
+    __Unregister();
+
+    __ResetCase();
+    g_clockNames = ClockNamesNone;
+    port = __Register();
+    assert(port != NULL && port->State == PL011_PORT_READY && port->Hardware.ClockRate == CLOCK_HZ);
+    assert(g_nodeReads == 1 && g_nodeDestroys == 1);
+    __Unregister();
+
+    __ResetCase();
+    g_clockNames = ClockNamesNoUart;
+    assert(__Register() == NULL);
+    assert(__Count(EventClockRate, ANY) == 0 && __Count(EventStop, ANY) == 1 && !g_mapped);
+    assert(g_nodeReads == 1 && g_nodeDestroys == 1);
+    assert(Pl011PortUnregister(DEVICE_ID) == OS_ENOENT);
+    printf("PL011 reference clock by name: passed\n");
 }
 
 static void
@@ -1752,6 +1858,7 @@ main(void)
     __TestFixedRate();
     __TestSetup();
     __TestAcpiSetup();
+    __TestClockNames();
     __TestSetupFailures();
     __TestTeardownRetry();
     __TestFastInterrupt();

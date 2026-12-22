@@ -26,8 +26,12 @@ static void __TestFree(void*);
 #undef strndup
 #undef free
 #define main __TestProgramMain
-#include "../librt/libcrt/crt/crtinit.c"
+#ifndef CRT_INIT_SOURCE
+#define CRT_INIT_SOURCE "../librt/libcrt/crt/crtinit.c"
+#endif
+#include CRT_INIT_SOURCE
 #undef main
+#include "../librt/libcrt/crt/argparse.c"
 
 static bool g_inBootstrapJob;
 static usched_task_fn g_bootstrapEntry;
@@ -515,6 +519,7 @@ __TestSpawn(void)
     assert(g_spawnArguments == NULL && g_spawnConfiguration.working_directory == NULL);
     assert(g_spawnConfiguration.scope == UUID_INVALID && g_spawnConfiguration.memory_limit == 0);
     assert(g_spawnConfiguration.capabilities == 0 && g_spawnConfiguration.inherit_block_length == 0);
+    assert(g_spawnConfiguration.exit_event == 0);
     assert(g_spawnConfiguration.environ_block_length == sizeof("SPAWN_DEFAULT=test\0"));
     assert(memcmp(g_spawnEnvironment, "SPAWN_DEFAULT=test\0", sizeof("SPAWN_DEFAULT=test\0")) == 0);
     g_environment = NULL;
@@ -535,6 +540,7 @@ __TestSpawn(void)
     OSProcessOptionsSetScope(&options, 42);
     OSProcessOptionsSetMemoryLimit(&options, 0x12345678);
     OSProcessOptionsSetCapabilities(&options, CAPABILITY_DEVICEIO_ACCESS);
+    OSProcessOptionsSetExitEvent(&options, true);
     sends = g_sends;
     assert(OSProcessSpawn("/test", &options, &identity) == OS_EOK);
     assert(g_sends == sends + 1 && identity.Process == 77);
@@ -543,6 +549,7 @@ __TestSpawn(void)
     assert(strcmp(g_spawnConfiguration.working_directory, "/work") == 0);
     assert(g_spawnConfiguration.scope == 42 && g_spawnConfiguration.memory_limit == 0x12345678);
     assert(g_spawnConfiguration.capabilities == CAPABILITY_DEVICEIO_ACCESS);
+    assert(g_spawnConfiguration.exit_event == 1);
     assert(g_spawnConfiguration.environ_block_length == sizeof("LDPATH=/boot\0"));
     assert(memcmp(g_spawnEnvironment, "LDPATH=/boot\0", sizeof("LDPATH=/boot\0")) == 0);
     assert(OSProcessSpawn("/test", &options, NULL) == OS_EINVALPARAMS);
@@ -712,6 +719,46 @@ __TestStartupBounds(
     __ResetFailure();
 }
 
+// The runtime splits the command line into the words of argv. It must split a
+// copy of the line: a program that asks for its command line afterwards
+// (OSProcessCommandLine) gets the whole line, and not only its first word.
+static void
+__TestCommandLineStaysWhole(void)
+{
+    static const char line[] = "--api-path /service/test --option \"two words\" last";
+    char              raw[sizeof(line)];
+    char              buffer[sizeof(line) + 8] = { 0 };
+    size_t            length = sizeof(buffer) - 1;
+    char**            argv;
+    int               argc = 0;
+
+    memcpy(raw, line, sizeof(line));
+    g_rawCommandLine = raw;
+    argv = __crt_argv(&argc);
+    assert(argv != NULL && argc == 5);
+    assert(strcmp(argv[0], "--api-path") == 0 && strcmp(argv[1], "/service/test") == 0);
+    assert(strcmp(argv[2], "--option") == 0 && strcmp(argv[3], "two words") == 0);
+    assert(strcmp(argv[4], "last") == 0 && argv[5] == NULL);
+
+    // The line of the process is untouched, and the words are in a copy.
+    assert(memcmp(raw, line, sizeof(line)) == 0);
+    assert(argv[0] < raw || argv[0] >= raw + sizeof(raw));
+    assert(OSProcessCommandLine(buffer, &length) == OS_EOK);
+    assert(length == strlen(line) && strcmp(buffer, line) == 0);
+
+    // The first word starts the copy, as the line has no leading space.
+    free(argv[0]);
+    free(argv);
+    g_rawCommandLine = NULL;
+
+    // An empty line gives no words and no copy.
+    raw[0] = '\0';
+    g_rawCommandLine = raw;
+    argc = 7;
+    assert(__crt_argv(&argc) == NULL && argc == 0);
+    g_rawCommandLine = NULL;
+}
+
 static void
 __ResetBootstrap(
     _In_ int pendingError)
@@ -787,6 +834,7 @@ main(void)
     __TestMalformedPayloads();
     __TestStartupBounds();
     assert(g_abandons == 3);
+    __TestCommandLineStaysWhole();
     __TestBootstrap(EWOULDBLOCK, false);
     __TestBootstrap(ENOENT, false);
     __TestBootstrap(0, false);

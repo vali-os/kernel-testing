@@ -17,11 +17,16 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/qcom-tlmm"
-SOURCES = ("device.c", "main.c", "route.c")
+COMMON = ROOT / "modules/platform/common"
+SOURCES = ("device.c", "route.c")
+# The shared host, the module and the GPIO adapter, linked from the copy next
+# to the module.
+COMMON_SOURCES = ("controller-host.c", "controller-module.c", "contract-gpio.c")
 CONTRACTS = ("driver", "gpio")
 
 # Each mutation must make an assertion of qcom_tlmm_test.c fail. The path is
-# relative to the module directory, inside a copy of it.
+# relative to the module directory, inside a copy of it. The shared
+# controller host is copied next to it, as ../common.
 MUTATIONS = (
     ("summary resources routed", "route.c",
      "    if (resource < TLMM_SUMMARY_RESOURCES || resource >= resourceCount || resource >= TLMM_MAX_RESOURCES) {",
@@ -66,7 +71,10 @@ MUTATIONS = (
      "        if (oserr == OS_EINVALPARAMS && device->PinLog[resource] == __TlmmPinLogQuiet) {",
      "        if (oserr == OS_EINVALPARAMS) {"),
     ("teardown with a connected pin", "device.c",
-     "    if (__ConnectedCount(device) != 0) {\n        return OS_EBUSY;", "    if (0) {\n        return OS_EBUSY;"),
+     "    if (__ConnectedCount(device) != 0) {\n        return OS_EBUSY;",
+     "    if (__ConnectedCount(device) != 0 && 0) {\n        return OS_EBUSY;"),
+    ("teardown with a connected pin, no stop hook", "device.c",
+     "            .CanStop = __TlmmCanStop,\n", ""),
     ("a pin connected twice", "device.c",
      "    } else if (device->Pins[resource] == __TlmmPinConnected) {", "    } else if (0) {"),
     ("disconnect of a pin never connected", "device.c",
@@ -78,14 +86,27 @@ MUTATIONS = (
     ("summary resources counted as routable", "device.c",
      "    return device->ResourceCount > TLMM_SUMMARY_RESOURCES ? device->ResourceCount - TLMM_SUMMARY_RESOURCES : 0;",
      "    return device->ResourceCount;"),
-    ("teardown leaves the PDC mapped", "device.c",
-     "        oserr = DeviceIoRelease(&device->Pdc.Registers);", "        oserr = OS_EOK;"),
+    ("teardown leaves the PDC mapped", "../common/controller-host.c",
+     "        oserr = DeviceIoRelease(&device->Ranges[device->RangesAcquired - 1]);", "        oserr = OS_EOK;"),
+    ("PDC that can't be mapped refuses the TLMM", "device.c",
+     "        .RangeMode = PlatformControllerRangesOptional,\n", ""),
+    ("unmapped PDC identified", "device.c",
+     "    if (record->RangesAcquired == 0) {\n        return OS_EOK;\n    }\n", ""),
+    ("TLMM refused without a PDC window", "device.c",
+     "    oserr = __FindPdcWindow(record->DeviceId, device, &record->Ranges[0]);\n    if (oserr != OS_EOK) {\n"
+     "        return OS_EOK;",
+     "    oserr = __FindPdcWindow(record->DeviceId, device, &record->Ranges[0]);\n    if (oserr != OS_EOK) {\n"
+     "        return oserr;"),
     ("PDC window taken by position", "device.c",
      "        if (io->Type == DeviceIoMemoryBased && io->Access.Memory.PhysicalBase == TLMM_PDC_BASE &&",
      "        if (io->Type == DeviceIoMemoryBased &&"),
-    ("GPIO line calls served", "main.c",
-     "    result = ctt_gpio_get_value_response(message, OS_ENOTSUPPORTED, 0);",
-     "    result = ctt_gpio_get_value_response(message, OS_EOK, 0);"),
+    ("GPIO line calls served", "../common/contract-gpio.c",
+     "        if (operations->GetValue == NULL) {\n            oserr = OS_ENOTSUPPORTED;",
+     "        if (operations->GetValue == NULL) {\n            oserr = OS_EOK;"),
+    ("GPIO table without its connect", "device.c",
+     "    .InterruptConnect = __TlmmConnect,\n", ""),
+    ("GPIO table without its route", "device.c",
+     "    .InterruptRoute = __TlmmRoute,\n", ""),
 )
 
 
@@ -101,7 +122,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root)]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -111,7 +132,9 @@ def host_flags(output, module_root):
 
 def run_test(output, module_root, binary):
     flags = host_flags(output, module_root)
-    sources = [str(module_root / source) for source in SOURCES] + [str(ROOT / "testing/qcom_tlmm_test.c")]
+    sources = [str(module_root / source) for source in SOURCES]
+    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str(ROOT / "testing/qcom_tlmm_test.c"), str(ROOT / "librt/libds/list.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     environment = dict(os.environ)
     environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
@@ -123,7 +146,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(MODULE)]
+    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON)]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -157,13 +180,15 @@ def main():
         for name, filename, before, after in MUTATIONS:
             copy = output / "mutant"
             shutil.rmtree(copy, ignore_errors=True)
-            shutil.copytree(MODULE, copy)
-            source = (copy / filename).read_text()
+            shutil.copytree(MODULE, copy / MODULE.name)
+            shutil.copytree(COMMON, copy / "common")
+            target = copy / MODULE.name / filename
+            source = target.read_text()
             if source.count(before) != 1:
                 raise SystemExit("mutation anchor missing: " + name)
-            (copy / filename).write_text(source.replace(before, after))
+            target.write_text(source.replace(before, after))
             try:
-                completed = run_test(output, copy, output / "mutant-binary")
+                completed = run_test(output, copy / MODULE.name, output / "mutant-binary")
             except subprocess.CalledProcessError:
                 raise SystemExit("mutation does not build: " + name)
             if completed.returncode == 0:

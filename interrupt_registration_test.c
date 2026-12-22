@@ -91,6 +91,10 @@ static uuid_t       g_testResolveIndex = g_testIndex;
 static uint32_t     g_messageVectors;
 static unsigned int g_failEnableCall;
 static int          g_dispatchOnConfigure;
+// The test line's delivery bit (interrupt_oneshot_test.inc): set by an enable
+// of InterruptConfigure and by InterruptLineUnmask, cleared by a disable and
+// by InterruptLineMask.
+static int          g_lineOpen;
 static _Atomic(unsigned int) g_allocationCalls;
 static unsigned int g_failAllocationCall;
 static int          g_failIoMap;
@@ -632,7 +636,13 @@ InterruptConfigure(
     } else {
         g_disableCalls++;
     }
-    return g_failConfigure ? OS_EUNKNOWN : OS_EOK;
+    if (g_failConfigure) {
+        return OS_EUNKNOWN;
+    }
+    if (interrupt->TableIndex == g_testResolveIndex) {
+        g_lineOpen = enable;
+    }
+    return OS_EOK;
 }
 
 static void
@@ -642,6 +652,8 @@ __CheckEmpty(void)
     CHECK(__TableEntry(g_testIndex)->Penalty == 0);
     CHECK(__TableEntry(g_testIndex)->EnabledCount == 0);
     CHECK(__TableEntry(g_testIndex)->Sharable == 0);
+    CHECK(atomic_load(&__TableEntry(g_testIndex)->OneShot) == 0);
+    CHECK(atomic_load(&__TableEntry(g_testIndex)->HoldState) == __HOLD_IDLE);
     CHECK(g_retiredInterrupts == NULL);
     CHECK(g_liveDescriptors == g_registryAllocations + 0 && g_liveMappings == 0 && g_liveIo == 0);
 }
@@ -948,7 +960,11 @@ static void __TestFree(void* value)
 }
 #define calloc __TestCalloc
 #define free __TestFree
-#include "../librt/libddk/interrupts/interrupt.c"
+// interrupt_table_test.py also swaps in mutated copies of libddk's interrupt.c.
+#ifndef DDK_INTERRUPT_SOURCE
+#define DDK_INTERRUPT_SOURCE "../librt/libddk/interrupts/interrupt.c"
+#endif
+#include DDK_INTERRUPT_SOURCE
 #include "../librt/libddk/interrupts/pci.c"
 #undef calloc
 #undef free
@@ -2186,6 +2202,7 @@ __TestInterruptHostCapability(void)
 #include "native_interrupt_test.inc"
 #include "interrupt_cascade_test.inc"
 #include "interrupt_event_test.inc"
+#include "interrupt_oneshot_test.inc"
 
 int main(void)
 {
@@ -2235,6 +2252,7 @@ int main(void)
     __TestNativeInterrupts();
     __TestCascadeControllers();
     __TestInterruptEvents();
+    __TestOneShotLines();
 #ifdef INTERRUPT_WINDOWS_HOST_TEST
     __TestConcurrentGroups();
 #endif

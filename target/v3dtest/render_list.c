@@ -313,7 +313,9 @@ __SupertileCoordinates(
 //   18, 1 bit    Clear buffer being stored (0)
 //   19, 1 bit    Channel Reverse (0)
 //   20, 1 bit    R/B swap (0)
-//   28, 20 bits  Height in UB or Stride: the row length in bytes for Raster
+//   28, 20 bits  Height in UB or Stride: the row length in bytes for Raster.
+//                The clear target has rows of V3D_CLEAR_ROW_BYTES. A tile
+//                stored into a larger image gets the image's rows.
 //   48, 16 bits  Height (0, only used to flip the image)
 //   64, 32 bits  Address
 // A store of no buffer writes nothing and leaves every other field zero, as
@@ -330,14 +332,15 @@ __StoreNothing(
 static void
 __StoreRenderTarget(
     _In_ struct __ListWriter* writer,
-    _In_ uint32_t             targetAddress)
+    _In_ uint32_t             targetAddress,
+    _In_ uint32_t             rowBytes)
 {
     uint8_t* fields = __Packet(writer, V3D_OPCODE_STORE_TILE_BUFFER_GENERAL, 12);
 
     __PutBits(fields, 0, 4, V3D_STORE_RENDER_TARGET_0);
     __PutBits(fields, 4, 3, V3D_MEMORY_FORMAT_RASTER);
     __PutBits(fields, 12, 6, V3D_OUTPUT_IMAGE_FORMAT_RGBA8);
-    __PutBits(fields, 28, 20, V3D_CLEAR_ROW_BYTES);
+    __PutBits(fields, 28, 20, rowBytes);
     __PutBits(fields, 64, 32, targetAddress);
 }
 
@@ -538,11 +541,12 @@ static void
 __WriteTileList(
     _In_ struct __ListWriter* writer,
     _In_ enum V3dClearVersion version,
-    _In_ uint32_t             targetAddress)
+    _In_ uint32_t             targetAddress,
+    _In_ uint32_t             rowBytes)
 {
     __TileCoordinatesImplicit(writer);
     __EndOfLoads(writer);
-    __StoreRenderTarget(writer, targetAddress);
+    __StoreRenderTarget(writer, targetAddress, rowBytes);
     __ClearTileBuffers(writer, version);
     __EndOfTileMarker(writer);
     __ReturnFromSubList(writer);
@@ -646,6 +650,20 @@ V3dClearBuildLists(
     _In_  uint32_t              supertileRuns,
     _Out_ struct V3dClearLists* listsOut)
 {
+    return V3dClearBuildListsWithStride(version, listAddress, targetAddress, V3D_CLEAR_ROW_BYTES, color,
+                                        supertileRuns, listsOut);
+}
+
+oserr_t
+V3dClearBuildListsWithStride(
+    _In_  enum V3dClearVersion  version,
+    _In_  uint32_t              listAddress,
+    _In_  uint32_t              targetAddress,
+    _In_  uint32_t              rowBytes,
+    _In_  uint32_t              color,
+    _In_  uint32_t              supertileRuns,
+    _Out_ struct V3dClearLists* listsOut)
+{
     struct __ListWriter tileList = {
         .Bytes = listsOut->Bytes,
         .Offset = V3D_CLEAR_TILE_LIST_OFFSET,
@@ -671,10 +689,15 @@ V3dClearBuildLists(
         ERROR("v3d-clear: a render list must run the supertile at least once");
         return OS_EINVALPARAMS;
     }
+    if (rowBytes < V3D_CLEAR_ROW_BYTES || rowBytes > V3D_CLEAR_MAX_ROW_BYTES ||
+        (rowBytes % V3D_CLEAR_BYTES_PER_PIXEL) != 0) {
+        ERROR("v3d-clear: a row of %u bytes does not hold the tile or does not fit the store packet", rowBytes);
+        return OS_EINVALPARAMS;
+    }
 
     // The tile list is written first, because the render list needs its end.
     memset(listsOut, 0, sizeof(*listsOut));
-    __WriteTileList(&tileList, version, targetAddress);
+    __WriteTileList(&tileList, version, targetAddress, rowBytes);
     status = __Finish(&tileList, "generic tile list");
     if (status != OS_EOK) {
         return status;

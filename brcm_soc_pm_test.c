@@ -63,10 +63,11 @@ TestPmSetup(void)
     CHECK(__EventsAre(setup2711, sizeof(setup2711) / sizeof(setup2711[0])));
     CHECK(g_reads == 0 && g_writes == 0);
     CHECK(g_enableKinds[PM2711_ID - DVP_ID] == (DEVICE_CONTROLLER_POWER_DOMAIN | DEVICE_CONTROLLER_RESET));
-    CHECK(g_protocolIds[1] == ctt_power_domain_server_protocol.id);
-    CHECK(g_protocolIds[2] == ctt_reset_server_protocol.id);
+    // The host registers the contracts in the order of the kind bits.
+    CHECK(g_protocolIds[1] == ctt_reset_server_protocol.id);
+    CHECK(g_protocolIds[2] == ctt_power_domain_server_protocol.id);
     g_eventCount = 0;
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
     CHECK(__EventsAre(teardown2711, sizeof(teardown2711) / sizeof(teardown2711[0])));
     CHECK(g_reads == 0 && g_writes == 0);
 
@@ -74,7 +75,7 @@ TestPmSetup(void)
     __Register(PM2712_ID);
     CHECK(__EventsAre(setup2712, sizeof(setup2712) / sizeof(setup2712[0])));
     CHECK(g_reads == 0 && g_writes == 0);
-    __Unregister(PM2712_ID);
+    __Unload(PM2712_ID);
 
     // The ranges are found by name, not by position.
     __Reset();
@@ -83,7 +84,7 @@ TestPmSetup(void)
     __Register(PM2711_ID);
     CHECK(g_host.Devices.head != NULL);
     CHECK(__Reset_(PM2711_ID, 0, 0) == OS_EOK && __PmLogIs("G+ M+ S+"));
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
 
     // Without "rpivid_asb", a bridge range shorter than 0x24 bytes (the
     // tree's 0x20 without deviced's fix-up), or a "pm" range that does not
@@ -123,7 +124,7 @@ TestPmNumbers(void)
     CHECK(__Reset_(PM2711_ID, 1, 0) == OS_EINVALPARAMS);
     CHECK(__Reset_(PM2711_ID, 1, 1) == OS_EINVALPARAMS);
     CHECK(g_reads == 0 && g_writes == 0 && __PmLogIs(""));
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
     printf("pm serves power domain 1 and reset 0 only: passed\n");
 }
 
@@ -147,7 +148,7 @@ TestPmPower(void)
     CHECK(__Reset_(PM2711_ID, 0, 0) == OS_EOK && __PmLogIs("G+ M+ S+"));
     CHECK(g_eventCount == 0);
     CHECK(__Reset_(PM2711_ID, 0, 1) == OS_EOK && __PmLogIs("S- M- G-"));
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
 
     // The BCM2712 has no bridge, and its GRAFX register is at 0x304.
     __Reset();
@@ -158,7 +159,7 @@ TestPmPower(void)
     CHECK(g_pm.ControlReads[0] == 0 && g_pm.ControlReads[1] == 0);
     CHECK(__Reset_(PM2712_ID, 0, 1) == OS_EOK && __PmLogIs("G-"));
     CHECK(g_pm.PmRegs[MODEL_GRAFX_2712 / 4U] == g_runningGrafx);
-    __Unregister(PM2712_ID);
+    __Unload(PM2712_ID);
     printf("pm power on and power off: passed\n");
 }
 
@@ -174,7 +175,7 @@ TestPmIdentity(void)
     g_pm.Identity = MODEL_IDENTITY_VALUE;
     CHECK(__Reset_(PM2711_ID, 0, 0) == OS_EOK && __PmLogIs("G+ M+ S+"));
     CHECK(__Reset_(PM2711_ID, 0, 1) == OS_EOK && __PmLogIs("S- M- G-"));
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
     printf("pm bridge identity checked before any write: passed\n");
 }
 
@@ -218,7 +219,7 @@ TestPmTimeouts(void)
     CHECK(__Reset_(PM2711_ID, 0, 0) == OS_EDEVFAULT);
     CHECK(__PmLogIs("G-"));
     CHECK(g_pm.PmRegs[MODEL_GRAFX_2711 / 4U] == g_runningGrafx);
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
     printf("pm bridge timeouts are undone in full: passed\n");
 }
 
@@ -258,7 +259,7 @@ TestPmFault(void)
     CHECK(__PmLogIs("S- M- M+ S+"));
     CHECK(__Reset_(PM2711_ID, 0, 0) == OS_EDEVFAULT);
     CHECK(__Reset_(PM2711_ID, 0, 1) == OS_EOK && __PmLogIs("S- M- G-"));
-    __Unregister(PM2711_ID);
+    __Unload(PM2711_ID);
     printf("pm undo failures fault the GPU until a full power off: passed\n");
 }
 
@@ -269,7 +270,9 @@ TestPmKinds(void)
 {
     __Pm2711();
     __Register(DVP_ID);
-    CHECK(__PowerDomain(DVP_ID, 1, 1) == OS_ENOENT);
+    // A block without a power domain table answers OS_ENOTSUPPORTED, a
+    // device the driver does not have OS_ENOENT.
+    CHECK(__PowerDomain(DVP_ID, 1, 1) == OS_ENOTSUPPORTED);
     CHECK(__PowerDomain(GPIO_ID, 1, 1) == OS_ENOENT);
     g_dvpRegs[1] = 0;
     CHECK(__Reset_(DVP_ID, 0, 1) == OS_EOK && g_dvpRegs[1] == 1U);
@@ -277,8 +280,8 @@ TestPmKinds(void)
     CHECK(__Reset_(PM2711_ID, 0, 0) == OS_EOK && __PmLogIs("G+ M+ S+"));
     CHECK(g_dvpRegs[1] == 1U);
     CHECK(__Reset_(PM2711_ID, 0, 1) == OS_EOK && __PmLogIs("S- M- G-"));
-    __Unregister(DVP_ID);
-    __Unregister(PM2711_ID);
+    __Unload(DVP_ID);
+    __Unload(PM2711_ID);
     printf("pm request kinds: passed\n");
 }
 

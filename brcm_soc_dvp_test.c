@@ -40,12 +40,13 @@ TestDvpSetup(void)
     CHECK(g_reads == 0 && g_writes == 0);
     CHECK(g_enableKinds[0] == (DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_CLOCK));
     CHECK(g_protocolIds[0] == ctt_driver_server_protocol.id);
-    CHECK(g_protocolIds[1] == ctt_reset_server_protocol.id);
-    CHECK(g_protocolIds[2] == ctt_clock_server_protocol.id);
+    // The host registers the contracts in the order of the kind bits.
+    CHECK(g_protocolIds[1] == ctt_clock_server_protocol.id);
+    CHECK(g_protocolIds[2] == ctt_reset_server_protocol.id);
 
     // Teardown touches no register either.
     g_eventCount = 0;
-    __Unregister(DVP_ID);
+    __Unload(DVP_ID);
     CHECK(__EventsAre(teardown, sizeof(teardown) / sizeof(teardown[0])));
     CHECK(g_reads == 0 && g_writes == 0);
 
@@ -63,7 +64,7 @@ TestDvpSetup(void)
     g_dvpLength = 0x0cU;
     __Register(DVP_ID);
     CHECK(g_host.Devices.head != NULL && g_enableKinds[0] != 0);
-    __Unregister(DVP_ID);
+    __Unload(DVP_ID);
 
     // A window that is not memory is refused.
     __Reset();
@@ -88,14 +89,14 @@ TestDvpParent(void)
     CHECK(__ClockRate(DVP_ID, 0, &value) == OS_EINVALPARAMS);
     CHECK(g_reads == 0 && g_writes == 0);
     CHECK(__Reset_(DVP_ID, 0, 0) == OS_EOK);
-    __Unregister(DVP_ID);
+    __Unload(DVP_ID);
 
     __Reset();
     g_parentRate = 0;
     __Register(DVP_ID);
     CHECK(g_enableKinds[0] == DEVICE_CONTROLLER_RESET);
     CHECK(__ClockSet(DVP_ID, 1, 1) == OS_EINVALPARAMS);
-    __Unregister(DVP_ID);
+    __Unload(DVP_ID);
     printf("dvp parent clock without a rate serves the reset lines only: passed\n");
 }
 
@@ -130,7 +131,7 @@ TestDvpResets(void)
     // A failed write is the answer.
     g_failWriteArmed = 1;
     CHECK(__Reset_(DVP_ID, 2, 1) == OS_EDEVFAULT);
-    __Unregister(DVP_ID);
+    __Unload(DVP_ID);
     printf("dvp reset lines: passed\n");
 }
 
@@ -184,7 +185,7 @@ TestDvpClocks(void)
 
     g_failWriteArmed = 1;
     CHECK(__ClockSet(DVP_ID, 1, 1) == OS_EDEVFAULT);
-    __Unregister(DVP_ID);
+    __Unload(DVP_ID);
     printf("dvp clock gates: passed\n");
 }
 
@@ -216,25 +217,26 @@ TestBlockTable(void)
     // a rate read touches no register.
     g_reads = 0;
     g_writes = 0;
-    CHECK(__GpioSet(DVP_ID, 100, 1) == OS_ENOENT);
-    CHECK(__ClockRate(GPIO_ID, 0, &value) == OS_ENOENT);
-    CHECK(__GpioSet(DVP_ID, 4, 1) == OS_ENOENT);
-    CHECK(__Reset_(GPIO_ID, 0, 1) == OS_ENOENT);
-    CHECK(__Reset_(GPIO_ID, 0, 0) == OS_ENOENT);
-    CHECK(__ClockSet(GPIO_ID, 0, 1) == OS_ENOENT);
-    CHECK(__ClockGet(GPIO_ID, 0, &value) == OS_ENOENT);
-    CHECK(__ClockRate(GPIO_ID, 0, &value) == OS_ENOENT);
-    CHECK(__ClockMinRate(GPIO_ID, 0, 1, &value) == OS_ENOENT);
+    // A block without the table of a contract answers OS_ENOTSUPPORTED.
+    CHECK(__GpioSet(DVP_ID, 100, 1) == OS_ENOTSUPPORTED);
+    CHECK(__ClockRate(GPIO_ID, 0, &value) == OS_ENOTSUPPORTED);
+    CHECK(__GpioSet(DVP_ID, 4, 1) == OS_ENOTSUPPORTED);
+    CHECK(__Reset_(GPIO_ID, 0, 1) == OS_ENOTSUPPORTED);
+    CHECK(__Reset_(GPIO_ID, 0, 0) == OS_ENOTSUPPORTED);
+    CHECK(__ClockSet(GPIO_ID, 0, 1) == OS_ENOTSUPPORTED);
+    CHECK(__ClockGet(GPIO_ID, 0, &value) == OS_ENOTSUPPORTED);
+    CHECK(__ClockRate(GPIO_ID, 0, &value) == OS_ENOTSUPPORTED);
+    CHECK(__ClockMinRate(GPIO_ID, 0, 1, &value) == OS_ENOTSUPPORTED);
     CHECK(__Reset_(UNKNOWN_ID, 0, 1) == OS_ENOENT);
     CHECK(g_reads == 0 && g_writes == 0);
 
-    __Unregister(DVP_ID);
-    __Unregister(GPIO_ID);
+    __Unload(DVP_ID);
+    __Unload(GPIO_ID);
 
     // Every entry of the compatible list counts, not only the first.
     __Register(SECOND_ID);
     CHECK(g_enableKinds[3] == (DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_CLOCK));
-    __Unregister(SECOND_ID);
+    __Unload(SECOND_ID);
     printf("block table and request kinds: passed\n");
 }
 

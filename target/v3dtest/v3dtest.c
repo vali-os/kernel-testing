@@ -55,9 +55,10 @@
  *    later. The V3D module announces it once the GPU serves.
  * 3. The event carries the IPC handle of the driver. Every graphics call is
  *    sent there, on the process's own Gracht client.
- * The protocol ID is the low byte of the graphics contract's service ID,
- * which is the ID the V3D module announces. Every test uses the driver found
- * once. When none is found, every test fails at the find-device step.
+ * The protocol ID is the graphics contract's service ID
+ * (SERVICE_CTT_GRAPHICS_ID), which is the ID the V3D module announces. Every
+ * test uses the driver found once. When none is found, every test fails at
+ * the find-device step.
  */
 
 #include <ddk/service.h>
@@ -81,9 +82,6 @@
 #include "stale.h"
 #include "triangle.h"
 #include "view_cache.h"
-
-// The protocol ID the V3D module announces for the graphics protocol.
-#define __GRAPHICS_PROTOCOL_ID ((uint8_t)(SERVICE_CTT_GRAPHICS_ID & 0xFF))
 
 // How long the program waits for deviced, and then for the graphics device.
 // The V3D module announces the device once the GPU serves, which on a board
@@ -203,11 +201,11 @@ __OnProtocolDevice(
     _In_ void*            context,
     _In_ const uuid_t     deviceId,
     _In_ const uuid_t     driverId,
-    _In_ const uint8_t    protocolId)
+    _In_ const uint16_t   protocolId)
 {
     _CRT_UNUSED(client);
     _CRT_UNUSED(context);
-    if (protocolId != __GRAPHICS_PROTOCOL_ID) {
+    if (protocolId != SERVICE_CTT_GRAPHICS_ID) {
         return;
     }
 
@@ -309,7 +307,7 @@ __AskForGraphicsDevices(void)
     struct vali_link_message context = VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
     int                      result;
 
-    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &context.base, __GRAPHICS_PROTOCOL_ID);
+    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &context.base, SERVICE_CTT_GRAPHICS_ID);
     if (result != 0) {
         ERROR("v3d-test: asking deviced for graphics devices failed: %i", result);
         return OS_EPROTOCOL;

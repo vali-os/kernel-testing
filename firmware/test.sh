@@ -47,13 +47,13 @@ for source in dma rp1 interrupt child publish completion runtime runtime-pci run
     clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI -fsyntax-only \
         "$root/services/deviced/bus/rp1/$source.c"
 done
-for source in phy-reset requests; do
+for source in requests; do
     clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI -fsyntax-only \
         "$root/services/deviced/dependency/consumer/$source.c"
 done
 for source in boards/bcm bindings/dma tree/decode-log tree/reader tree/tree tree/resources bindings/gic \
               bindings/pci tree/shared-tree \
-              bindings/platform boards/rp1 bindings/ethernet bindings/dependencies bindings/gpio; do
+              bindings/platform boards/rp1 bindings/dependencies bindings/gpio; do
     clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI -fsyntax-only \
         "$root/services/deviced/firmware/$source.c"
 done

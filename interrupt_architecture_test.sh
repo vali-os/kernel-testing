@@ -38,6 +38,7 @@ for arch in i386 amd64 aarch64; do
         flags+=(-D__OSCONFIG_ACPI_SUPPORT -D__OSCONFIG_HAS_LEGACY_PCI)
         sources=(kernel/arch/x86/interrupts/api.c kernel/arch/x86/interrupts/gsiv.c kernel/arch/x86/interrupts/init.c
                  kernel/arch/x86/interrupts/apic/apicinit.c kernel/arch/x86/interrupts/apic/apicio.c
+                 kernel/arch/x86/interrupts/apic/apichelpers.c kernel/arch/x86/interrupts/pic/pic.c
                  kernel/arch/x86/components/smp.c kernel/arch/x86/interrupts/apic/apicipi.c
                  kernel/arch/x86/components/pit.c kernel/arch/x86/components/rtc.c
                  kernel/arch/x86/components/timers.c kernel/arch/x86/components/tsc.c
@@ -55,6 +56,10 @@ for arch in i386 amd64 aarch64; do
         if [[ "$source" == kernel/arch/x86/interrupts/apic/apicinit.c ]]; then
             # Existing PIC routing state is recorded but not yet consumed.
             source_flags+=(-Wno-unused-but-set-global)
+        fi
+        if [[ "$source" == kernel/arch/x86/interrupts/apic/apichelpers.c ]]; then
+            # ApicSetTaskPriority computes a value that it does not write.
+            source_flags+=(-Wno-unused-but-set-variable)
         fi
         "$compiler" "${flags[@]}" "${source_flags[@]}" "${includes[@]}" -DLIBC_KERNEL -D__LIBDS_KERNEL__ \
             -c "$root/$source" -o "$temporary/$arch-${source//\//_}.o"

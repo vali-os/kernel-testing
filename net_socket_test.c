@@ -157,15 +157,24 @@ static int TestReceiveCredit(int type)
     socklen_t addressLength = sizeof(destination);
     CHECK(getsockname(fds[1], (struct sockaddr*)&destination, &addressLength) == 0);
     for (int attempt = 0; sent < total && attempt < 1000; attempt++) {
-        for (size_t j = 0; j < sizeof(block); j++) {
+        // A stream send on a nearly full pipe can write fewer bytes than asked.
+        // After that, sent is no longer a multiple of the block size, so a
+        // stream send asks only for what is left of total. Datagram and
+        // packet sends always use whole blocks, as total is a multiple of
+        // the block size and a packet is never cut.
+        size_t length = sizeof(block);
+        if (type == SOCK_STREAM && total - sent < length) {
+            length = total - sent;
+        }
+        for (size_t j = 0; j < length; j++) {
             block[j] = (char)((sent + j) % 251);
         }
         intmax_t count = type == SOCK_DGRAM
-                ? sendto(fds[0], block, sizeof(block), MSG_DONTWAIT,
+                ? sendto(fds[0], block, length, MSG_DONTWAIT,
                          (struct sockaddr*)&destination, addressLength)
-                : send(fds[0], block, sizeof(block), MSG_DONTWAIT);
+                : send(fds[0], block, length, MSG_DONTWAIT);
         if (count > 0) {
-            CHECK(count <= sizeof(block));
+            CHECK(count <= length);
             CHECK(type == SOCK_STREAM || count == sizeof(block));
             sent += count;
         } else {

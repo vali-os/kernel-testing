@@ -208,7 +208,7 @@ ctt_driver_event_device_protocol_single(
     const gracht_conn_t client,
     const uuid_t        deviceId,
     const char*         protocolName,
-    const uint8_t       protocolId)
+    const uint16_t      protocolId)
 {
     return 0;
 }

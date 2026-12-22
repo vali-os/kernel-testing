@@ -53,7 +53,7 @@ MUTATIONS = [
      '    AcpiBusDmaDirect = 0,\n    AcpiBusDmaNotResolved,', 'a zeroed context has DMA'),
     (DEVICE, '    if (stage != DevicePrepare && stage != DeviceStart && stage != DeviceStop) {', '    if (0) {',
      'an unknown stage is accepted'),
-    (DEVICE, '    .PrepareDma = __AcpiPrepareDma\n', '', 'PrepareDma is missing'),
+    (DEVICE, '    .PrepareDma = __AcpiPrepareDma,\n', '', 'PrepareDma is missing'),
 ]
 
 

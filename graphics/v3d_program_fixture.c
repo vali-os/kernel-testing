@@ -33,6 +33,8 @@
 #define FIXTURE_FEATURE_SESSION_JOBS (UINT64_C(1) << 9)
 // Feature bit 3 of get_device (graphics.gr): client views without access calls.
 #define FIXTURE_FEATURE_VIEWS_ANY_TIME (UINT64_C(1) << 3)
+// Feature bit 5 of get_device: imported buffers.
+#define FIXTURE_FEATURE_IMPORT (UINT64_C(1) << 5)
 
 struct V3dProgramFixture g_v3dProgram;
 
@@ -173,7 +175,7 @@ __real_ctt_graphics_get_device_response(
     _In_    oserr_t                        status,
     _In_    struct ctt_graphicsdeviceinfo* info);
 
-/** get_device as the driver answers it, or with feature bit 3 clear. */
+/** get_device as the driver answers it, or with feature bit 3 or 5 clear. */
 int
 __wrap_ctt_graphics_get_device_response(
     _In_    struct gracht_message*         message,
@@ -184,6 +186,9 @@ __wrap_ctt_graphics_get_device_response(
 
     if (status == OS_EOK && g_v3dProgram.ViewsBit == V3dProgramViewsBitClear) {
         reply.Features &= ~FIXTURE_FEATURE_VIEWS_ANY_TIME;
+    }
+    if (status == OS_EOK && g_v3dProgram.ImportBit == V3dProgramImportBitClear) {
+        reply.Features &= ~FIXTURE_FEATURE_IMPORT;
     }
     return __real_ctt_graphics_get_device_response(message, status, &reply);
 }
@@ -685,6 +690,7 @@ V3dProgramStart(
     g_v3dProgram.Identity = V3dProgramIdentityOfTheModel;
     g_v3dProgram.Features = V3dProgramFeaturesOfTheDriver;
     g_v3dProgram.ViewsBit = V3dProgramViewsBitOfTheDriver;
+    g_v3dProgram.ImportBit = V3dProgramImportBitOfTheDriver;
     g_v3dProgram.RefusedRelease = V3dProgramReleasedNone;
     g_v3dProgram.RefusedStatus = OS_EUNKNOWN;
     __TakeCounts(&g_v3dProgram.Before);

@@ -31,6 +31,7 @@ SEARCHED = (
     'librt/libusb', 'librt/libgracht/runtime', 'librt/libgracht/include',
     'librt/libacpi/source/os_specific',
     'librt/mesa/src/broadcom/vali', 'librt/mesa/src/gallium/winsys/v3d/vali',
+    'librt/mesa/src/vali',
     'librt/mesa/src/util/vali', 'librt/mesa/src/util/cnd_monotonic_vali.c',
     'testing/target', 'testing/modules',
 )

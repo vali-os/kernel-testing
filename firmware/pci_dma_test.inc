@@ -217,6 +217,8 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     parent.Handler = &g_rp1PciHandler;
     CHECK(parent.Handler->Attach(&parent, &resources, &parent.Attachment) == OS_EOK);
     host->RootDevice->DeviceId = 700;
+    // The children's DMA host is the RP1 function itself.
+    parent.DeviceId = 701;
     inventory = parent.Attachment;
     usb0 = __Rp1Find(inventory, "usb@200000");
     usb1 = __Rp1Find(inventory, "usb@300000");
@@ -236,22 +238,28 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     // cannot enable hardware or take the guard used by active preparation.
     CHECK(inventory->State == Rp1BusStopped && usb0->Resources.DmaReferences == 0);
     CHECK(g_rp1ChildBusOperations.DescribeDma(usb0, &prepared) == OS_EOK);
-    CHECK(prepared.AddressLimit == UINT64_MAX && prepared.HostId == 700);
+    CHECK(prepared.AddressLimit == UINT64_MAX && prepared.HostId == 701);
     CHECK(memcmp(&prepared.Map, &result.Map, sizeof(result.Map)) == 0);
     CHECK(inventory->State == Rp1BusStopped && usb0->Resources.DmaReferences == 0 && g_bcmWrites == writes);
-    // DMA grants require a ready bus and keep its runtime available until release.
-    CHECK(g_rp1ChildBusOperations.PrepareDma(usb0, UUID_INVALID, &prepared) == OS_EBUSY);
+    // DMA grants require a ready bus and keep its runtime available until
+    // release. usb@300000 has an empty plan, so it needs no preparation.
+    // usb@200000 names a pin state, so it is refused until its driver has
+    // prepared it.
+    CHECK(usb1->Consumer.PlanCount == 0 && usb0->Consumer.PlanCount != 0);
+    CHECK(g_rp1ChildBusOperations.PrepareDma(usb1, UUID_INVALID, &prepared) == OS_EBUSY);
     inventory->State = Rp1BusRunning;
-    CHECK(g_rp1ChildBusOperations.PrepareDma(usb0, UUID_INVALID, &prepared) == OS_EOK);
-    CHECK(usb0->Resources.DmaReferences == 1);
-    CHECK(prepared.HostId == 700 && prepared.CachePolicy == result.CachePolicy);
-    CHECK(memcmp(&prepared.Map, &result.Map, sizeof(result.Map)) == 0);
-    g_rp1ChildBusOperations.ReleaseDma(usb0);
+    CHECK(g_rp1ChildBusOperations.PrepareDma(usb0, UUID_INVALID, &prepared) == OS_EBUSY);
     CHECK(usb0->Resources.DmaReferences == 0);
+    CHECK(g_rp1ChildBusOperations.PrepareDma(usb1, UUID_INVALID, &prepared) == OS_EOK);
+    CHECK(usb1->Resources.DmaReferences == 1);
+    CHECK(prepared.HostId == 701 && prepared.CachePolicy == result.CachePolicy);
+    CHECK(memcmp(&prepared.Map, &result.Map, sizeof(result.Map)) == 0);
+    g_rp1ChildBusOperations.ReleaseDma(usb1);
+    CHECK(usb1->Resources.DmaReferences == 0);
     inventory->Runtime = &dmaRuntime;
     inventory->State = Rp1BusRemoving;
-    CHECK(g_rp1ChildBusOperations.PrepareDma(usb0, UUID_INVALID, &prepared) == OS_EBUSY);
-    CHECK(usb0->Resources.DmaReferences == 0);
+    CHECK(g_rp1ChildBusOperations.PrepareDma(usb1, UUID_INVALID, &prepared) == OS_EBUSY);
+    CHECK(usb1->Resources.DmaReferences == 0);
     inventory->Runtime = NULL;
     inventory->State = Rp1BusStopped;
 

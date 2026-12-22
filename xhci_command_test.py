@@ -72,12 +72,16 @@ MUTATIONS = [
      '    if (0) {\n        ERROR("XHCI-Failure: command %s',
      'no handling of a failed abort'),
     ('command.c',
-     '    if (command->Device != NULL) {\n'
-     '        __CommandApply(controller, command, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);\n    }\n',
+     '    if (aborted.Device != NULL) {\n'
+     '        __CommandApply(controller, &aborted, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);\n    }\n',
      '', 'the waiter of an aborted command is not told'),
     ('command.c',
-     '    if (command->Device == NULL || !(command->Device->Reports & XHCI_DEVICE_REPORT_COMMAND_TIMEOUT)) {',
-     '    if (1) {', 'the time limit line printed for every command of a device'),
+     '!(command->Device->Reports & XHCI_DEVICE_REPORT_COMMAND_TIMEOUT)', '1',
+     'the time limit line printed for every command of a device'),
+    ('command.c',
+     '    if (command->Type != XHCI_COMMAND_DISABLE_SLOT &&\n        (command->Device == NULL',
+     '    if (1 &&\n        (command->Device == NULL',
+     'a timed-out Disable Slot prints the time limit line'),
 
     # Command Ring Stopped and the restart of the ring.
     ('command.c',
@@ -121,10 +125,8 @@ MUTATIONS = [
 
     # A controller that is given up.
     ('command.c',
-     '            __CommandApply(controller, command, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);\n'
-     '        }\n        __CommandRelease(controller, command);',
-     '        }\n        __CommandRelease(controller, command);',
-     'a controller given up leaves the queued commands unanswered'),
+     '            __CommandApply(controller, &aborted, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);\n',
+     '', 'a controller given up leaves the queued commands unanswered'),
     ('command.c',
      '        if (endpoint->Pending.head != NULL && __FailAllPending(controller, endpoint) != OS_EOK) {',
      '        if (0) {',
@@ -168,9 +170,88 @@ MUTATIONS = [
      '    if (0) {\n        return OS_EINCOMPLETE;',
      'a Configure Endpoint changes the input context of a queued command of the device'),
     ('command.c',
-     '        if (device->SlotId == 0 && !__DeviceHasCommands(controller, device)) {',
-     '        if (0) {',
+     '    if (device->SlotId == 0) {\n        if (!__DeviceHasCommands(controller, device)) {',
+     '    if (0) {\n        if (!__DeviceHasCommands(controller, device)) {',
      'a device without a slot gets Disable Slot at its detach'),
+
+    # A detach while Enable Slot is queued, and completions on a detaching device.
+    ('command.c',
+     '            __DetachComplete(controller, device);\n        }\n        return;\n    }\n',
+     '            __DetachComplete(controller, device);\n            return;\n        }\n    }\n',
+     'a detach sends Disable Slot for slot 0 while Enable Slot is queued'),
+    ('command.c',
+     '    device->DefaultEndpoint->SlotId = slotId;\n'
+     '    if (device->State == XHCI_DEVICE_DETACHING) {\n'
+     '        __DetachMaybeDisable(controller, device);\n        return;\n    }\n',
+     '    device->DefaultEndpoint->SlotId = slotId;\n',
+     'Address Device sent to a detaching device after its Enable Slot'),
+    ('command.c',
+     '        controller->Slots[slotId] != NULL) {\n        if (device->State == XHCI_DEVICE_DETACHING) {',
+     '        controller->Slots[slotId] != NULL) {\n        if (0) {',
+     'a failed Enable Slot takes a detaching device to FAILED instead of releasing it'),
+    ('command.c',
+     '    if (code != XHCI_TRB_COMPLETION_SUCCESS || slotId == 0',
+     '    device->SlotId = slotId;\n    if (code != XHCI_TRB_COMPLETION_SUCCESS || slotId == 0',
+     'an unusable slot ID is kept, and its slot disabled at the detach'),
+    ('command.c',
+     '    completed = *command;\n    __CommandRelease(controller, command);\n'
+     '    __CommandApply(controller, &completed, code, slotId);',
+     '    completed = *command;\n    __CommandApply(controller, &completed, code, slotId);\n'
+     '    __CommandRelease(controller, command);',
+     'a completion is applied while its command still counts as queued'),
+    ('command.c',
+     '    aborted = *command;\n    command->AbortedType = command->Type;\n    command->Type = XHCI_COMMAND_TIMED_OUT;\n'
+     '    command->Device = NULL;\n    command->Endpoint = NULL;\n    if (aborted.Device != NULL) {\n'
+     '        __CommandApply(controller, &aborted, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);\n    }\n',
+     '    aborted = *command;\n    if (aborted.Device != NULL) {\n'
+     '        __CommandApply(controller, &aborted, XHCI_TRB_COMPLETION_COMMAND_ABORTED, 0);\n    }\n'
+     '    command->AbortedType = aborted.Type;\n    command->Type = XHCI_COMMAND_TIMED_OUT;\n'
+     '    command->Device = NULL;\n    command->Endpoint = NULL;\n',
+     'a timed-out command is applied while it still names its device'),
+    ('command.c',
+     '        } else if (device->State == XHCI_DEVICE_DEFAULT_PENDING || device->State == XHCI_DEVICE_ADDRESS_PENDING) {',
+     '        } else {',
+     'a failed Address Device takes a detaching device out of DETACHING'),
+    ('command.c',
+     '    __AnswerSetupTransfer(controller, &device->InitTransfer);\n'
+     '    __AnswerSetupTransfer(controller, &device->AddressTransfer);\n\n',
+     '\n', 'a detach leaves the setup transfers unanswered'),
+    ('command.c', 'device->RootPort != 0 && device->SlotId != 0', 'device->RootPort != 0',
+     'a detach stops the endpoints of a device without a slot'),
+
+    # A Disable Slot that keeps failing.
+    ('command.c',
+     '    if (command->Type == XHCI_COMMAND_DISABLE_SLOT && code == XHCI_TRB_COMPLETION_SLOT_NOT_ENABLED) {',
+     '    if (0) {', 'Slot Not Enabled on Disable Slot counted as a failure'),
+    ('xhci.h', '#define XHCI_DISABLE_SLOT_ATTEMPTS 3\n', '#define XHCI_DISABLE_SLOT_ATTEMPTS 2\n',
+     'Disable Slot tried 2 times'),
+    ('xhci.h', '#define XHCI_DISABLE_SLOT_ATTEMPTS 3\n', '#define XHCI_DISABLE_SLOT_ATTEMPTS 4\n',
+     'Disable Slot tried 4 times'),
+    ('command.c',
+     '        command->Type != XHCI_COMMAND_DISABLE_SLOT &&\n        !(command->Type == XHCI_COMMAND_STOP_ENDPOINT',
+     '        !(command->Type == XHCI_COMMAND_STOP_ENDPOINT',
+     'each failed Disable Slot prints the generic failure line'),
+    ('command.c', '    device->State = XHCI_DEVICE_DETACH_FAILED;\n',
+     '    device->State = XHCI_DEVICE_DETACH_FAILED;\n    controller->Slots[device->SlotId] = NULL;\n',
+     'the slot of a detach given up is handed out again'),
+    ('command.c',
+     '            device->PortAddress == address->PortAddress &&\n'
+     '            device->State != XHCI_DEVICE_DETACH_FAILED) {',
+     '            device->PortAddress == address->PortAddress) {',
+     'a device whose detach was given up is still found by its port'),
+    ('endpoint.c',
+     '    return endpoint->Device != NULL && endpoint->Device->State == XHCI_DEVICE_DETACH_FAILED;',
+     '    return false;', 'an endpoint of a device whose detach was given up is still found by its address'),
+    ('hub.c', ' && device->State != XHCI_DEVICE_DETACH_FAILED) {', ') {',
+     'a device whose detach was given up is found as a hub'),
+    ('command.c', '                            device->State == XHCI_DEVICE_DETACH_FAILED))) {',
+     '                            0))) {', 'commands still reach a slot whose detach was given up'),
+    ('command.c', '        if (onHardware) {\n            continue;\n        }',
+     '        if (1) {\n            continue;\n        }',
+     'a detach given up leaves transfers the controller cannot reach unanswered'),
+    ('command.c', '        if (onHardware) {\n            continue;\n        }',
+     '        if (0) {\n            continue;\n        }',
+     'a detach given up gives back buffers the controller may still write'),
 ]
 
 

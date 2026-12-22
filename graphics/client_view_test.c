@@ -531,9 +531,13 @@ __FeatureBits(void)
     assert(GRAPHICS_FEATURE_BUFFERS == UINT64_C(1) && GRAPHICS_FEATURE_MAPPINGS == UINT64_C(2));
     assert(GRAPHICS_FEATURE_CLIENT_VIEWS == UINT64_C(4));
 
+    // The SHM storage also imports tokens (bit 5, graphics-import checks it),
+    // and with client views that gives progress records (bit 4,
+    // graphics-progress-record checks it).
     service = __CreateService(&backend);
     assert(GraphicsServiceFeatures(service) ==
-        (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS | GRAPHICS_FEATURE_CLIENT_VIEWS));
+        (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS | GRAPHICS_FEATURE_CLIENT_VIEWS |
+         GRAPHICS_FEATURE_IMPORT | GRAPHICS_FEATURE_PROGRESS));
     // The fixture opens its session with every feature bit the service reports.
     GraphicsTestOpenClient(service, 42, &client);
     __Destroy(service, &backend);
@@ -543,7 +547,9 @@ __FeatureBits(void)
     backend.Storage = GraphicsShmStorageOperations();
     backend.Gpu.Disabled = true;
     assert(GraphicsTestCreate(&backend, 72, &service) == OS_EOK);
-    assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_CLIENT_VIEWS));
+    assert(GraphicsServiceFeatures(service) ==
+        (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_IMPORT |
+         GRAPHICS_FEATURE_PROGRESS));
     __Destroy(service, &backend);
 }
 
@@ -586,7 +592,8 @@ __ViewsAnyTimeBit(void)
     backend.Storage = &storage;
     assert(GraphicsTestCreate(&backend, 73, &service) == OS_EOK);
     assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS |
-        GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME));
+        GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME | GRAPHICS_FEATURE_IMPORT |
+        GRAPHICS_FEATURE_PROGRESS));
     assert(GraphicsSessionOpen(service, &(struct GraphicsCaller) { 43, 430 }, 1, 1,
         GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME, &session) == OS_EOK);
     __Destroy(service, &backend);
@@ -597,7 +604,8 @@ __ViewsAnyTimeBit(void)
     memset(&backend, 0, sizeof(backend));
     backend.Storage = &storage;
     assert(GraphicsTestCreate(&backend, 74, &service) == OS_EOK);
-    assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS));
+    assert(GraphicsServiceFeatures(service) ==
+        (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS | GRAPHICS_FEATURE_IMPORT));
     __Destroy(service, &backend);
 
     service = NULL;

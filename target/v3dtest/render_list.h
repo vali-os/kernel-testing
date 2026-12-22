@@ -50,6 +50,9 @@
 #define V3D_CLEAR_ROW_BYTES       (V3D_CLEAR_WIDTH * V3D_CLEAR_BYTES_PER_PIXEL)
 #define V3D_CLEAR_TARGET_BYTES    (V3D_CLEAR_ROW_BYTES * V3D_CLEAR_HEIGHT)
 
+// The largest row the store packet can name: its stride field is 20 bits.
+#define V3D_CLEAR_MAX_ROW_BYTES   ((1U << 20) - 1U)
+
 // The clear colour as the GPU keeps it for an 8 bit RGBA target: red in bits
 // 0 to 7, green in 8 to 15, blue in 16 to 23 and alpha in 24 to 31. A store
 // in the RGBA8 format writes the bytes in that order, so each pixel in memory
@@ -119,6 +122,28 @@ V3dClearBuildLists(
     _In_  enum V3dClearVersion   version,
     _In_  uint32_t               listAddress,
     _In_  uint32_t               targetAddress,
+    _In_  uint32_t               color,
+    _In_  uint32_t               supertileRuns,
+    _Out_ struct V3dClearLists*  listsOut);
+
+/**
+ * @brief V3dClearBuildLists for a tile that lies in a larger raster image,
+ * such as a display image: the store writes the 64 by 64 pixels of the tile
+ * at targetAddress, with rows rowBytes apart. The pixels outside the tile
+ * stay as they are.
+ *
+ * @param rowBytes Bytes from one row of the image to the next. At least
+ *                 V3D_CLEAR_ROW_BYTES, at most V3D_CLEAR_MAX_ROW_BYTES and a
+ *                 multiple of V3D_CLEAR_BYTES_PER_PIXEL.
+ * @return As V3dClearBuildLists, and OS_EINVALPARAMS for a row length that
+ *         breaks the rule above.
+ */
+__EXTERN oserr_t
+V3dClearBuildListsWithStride(
+    _In_  enum V3dClearVersion   version,
+    _In_  uint32_t               listAddress,
+    _In_  uint32_t               targetAddress,
+    _In_  uint32_t               rowBytes,
     _In_  uint32_t               color,
     _In_  uint32_t               supertileRuns,
     _Out_ struct V3dClearLists*  listsOut);

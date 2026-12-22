@@ -169,6 +169,27 @@ DmControllerCollect(void)
     assert(g_dependencyLocked);
 }
 
+// The end of a controller whose driver ended (__AcpiDriverLost in
+// bus/acpi/device.c). The record is kept, as the real one is while users
+// are left, and only the call is printed.
+void
+DmControllerEnd(struct DmDependencyConsumer* consumer)
+{
+    assert(g_dependencyLocked);
+    if (consumer->Controller == NULL) {
+        return;
+    }
+    __Print("controller end %s\n", ((struct TestController*)consumer->Controller)->Path);
+}
+
+// Tells the cases of a lost driver (__Lost in acpi_bus_test.c) whether the
+// dependency lock is held.
+int
+TestDependencyLocked(void)
+{
+    return g_dependencyLocked;
+}
+
 oserr_t
 DmControllerAcpiTarget(const char* path, uint32_t kind, uuid_t* deviceId, uuid_t* driverHandle)
 {
@@ -191,7 +212,9 @@ DmGpioInterruptRouteAcpi(const char* controller, uint32_t pin, uint32_t flags, u
     uint32_t               resource = 0;
     oserr_t                status;
 
-    assert(g_dependencyLocked);
+    // The GPIO requests take the dependency lock themselves, only to find
+    // the controller, and send the request to the driver without it.
+    assert(!g_dependencyLocked);
     if (__Find(controller, DEVICE_CONTROLLER_GPIO) == NULL) {
         return OS_ENOENT;
     }
@@ -217,7 +240,7 @@ DmGpioInterruptConnectAcpi(const char* controller, uint32_t pin, uint32_t flags,
 {
     struct TestController* record;
 
-    assert(g_dependencyLocked);
+    assert(!g_dependencyLocked);
     record = __Find(controller, DEVICE_CONTROLLER_GPIO);
     assert(record != NULL);
     record->Users++;
@@ -230,7 +253,7 @@ DmGpioInterruptDisconnectAcpi(const char* controller, uint32_t pin)
 {
     struct TestController* record;
 
-    assert(g_dependencyLocked);
+    assert(!g_dependencyLocked);
     record = __Find(controller, DEVICE_CONTROLLER_GPIO);
     assert(record != NULL && record->Users != 0);
     if (g_disconnectFailsOnce) {

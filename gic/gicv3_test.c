@@ -809,6 +809,60 @@ __TestLpiAllocator(void)
     assert(g_lockDepth == 0);
 }
 
+// The line operations of a one-shot line (docs/interrupt-oneshot-design.md,
+// K8). Mask clears only the line's ICENABLER bit and waits for RWP, as
+// Linux's gic_mask_irq does. Unmask sets only its ISENABLER bit. Both work
+// for classic and extended SPIs and keep the trigger. A private line, or one
+// that the GIC does not have, is refused.
+static void
+__TestLineMask(void)
+{
+    struct Arm64GicInterruptCounts counts;
+    InterruptControllerResource_t  line = {.Line = 45, .AcpiConform = INTERRUPT_ACPICONFORM_TRIGGERMODE};
+    InterruptControllerResource_t  neighbour = {.Line = 44};
+    InterruptControllerResource_t  extended = {.Line = 4096 + 37, .AcpiConform = INTERRUPT_ACPICONFORM_TRIGGERMODE};
+    uint32_t                       configuration;
+    uint64_t                       counter;
+
+    __Reset();
+    __SetExtendedRange(64);
+    assert(g_arm64GicV3.Initialize(&counts) == OS_EOK);
+    assert(g_arm64GicV3.Configure(&line, 1) == OS_EOK);
+    assert(g_arm64GicV3.Configure(&neighbour, 1) == OS_EOK);
+    assert(g_arm64GicV3.Configure(&extended, 1) == OS_EOK);
+    configuration = __GicRead32((uintptr_t)g_dist, 0xc08);
+    assert(__GicRead32((uintptr_t)g_dist, 0x104) == ((1U << 12) | (1U << 13)));
+
+    // ID 45 is bit 13 of the second enable word. The RWP wait reads the CPU
+    // counter, so the counter moves.
+    counter = g_counter;
+    assert(g_arm64GicV3.Mask(45) == OS_EOK);
+    assert(g_counter > counter);
+    assert(__GicRead32((uintptr_t)g_dist, 0x104) == (1U << 12));
+    assert(__GicRead32((uintptr_t)g_dist, 0xc08) == configuration);
+    assert(g_arm64GicV3.Unmask(45) == OS_EOK);
+    assert(__GicRead32((uintptr_t)g_dist, 0x104) == ((1U << 12) | (1U << 13)));
+    assert(__GicRead32((uintptr_t)g_dist, 0xc08) == configuration);
+
+    // ID 4133 is bit 5 of the second extended enable word.
+    assert(g_arm64GicV3.Mask(4096 + 37) == OS_EOK);
+    assert(__Dist32(MODEL_ISENABLER_E + 4) == 0);
+    assert(__GicRead32((uintptr_t)g_dist, 0x104) == ((1U << 12) | (1U << 13)));
+    assert(g_arm64GicV3.Unmask(4096 + 37) == OS_EOK);
+    assert(__Dist32(MODEL_ISENABLER_E + 4) == (1U << 5));
+
+    // A distributor that never clears RWP makes the mask report the timeout.
+    g_stuckRwp = 1;
+    assert(g_arm64GicV3.Mask(45) != OS_EOK);
+    g_stuckRwp = 0;
+
+    // Private lines and lines the GIC does not have are refused.
+    assert(g_arm64GicV3.Mask(30) == OS_EINVALPARAMS);
+    assert(g_arm64GicV3.Unmask(30) == OS_EINVALPARAMS);
+    assert(g_arm64GicV3.Mask(128) == OS_EINVALPARAMS);
+    assert(g_arm64GicV3.Unmask(4096 + 64) == OS_EINVALPARAMS);
+}
+
 int
 main(void)
 {
@@ -914,6 +968,7 @@ main(void)
     __TestLpiCachedPool();
     __TestLpiFailures();
     __TestLpiAllocator();
+    __TestLineMask();
     puts("GICv3 discovery, register sequencing, timeout and affinity, extended SPI, GICv4, extended PPI and LPI tests: PASS");
     return 0;
 }
