@@ -84,7 +84,10 @@ The clear test:
 
 1. It reads the device description and checks for a V3D service with
    buffers, GPU mappings and client views. It logs how it will use its views
-   (see "Client views and barriers"). Then it opens a session.
+   (see "Client views and barriers"). Then it opens a session and imports
+   its session handle from the token in the reply. The driver ends the
+   session when the handle is closed, also by the end of the program
+   (`docs/display-session-end-design.md`).
 2. It reads the GPU description (`describe_gpu`) and picks the packet layout
    for V3D 4.2 (Pi 4) or V3D 7.1 (Pi 5). The major version sits in
    CORE0_IDENT0 bits 24 to 31, the minor version in CORE0_IDENT1 bits 0 to 3.
@@ -102,8 +105,8 @@ The clear test:
    logs the shortest, the median and the longest time from the submit to the
    end of the job.
 9. It releases the completion, the two mappings, the two buffers, the
-   context and the session, in that order. This also happens after a failed
-   step.
+   context and the session, in that order, and then closes the session handle.
+   This also happens after a failed step.
 
 The triangle test:
 

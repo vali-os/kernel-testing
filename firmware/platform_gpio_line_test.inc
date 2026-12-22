@@ -86,7 +86,7 @@ __GpioLineWaiting(struct PlatformBus* bus, struct PlatformEntry* lined, struct P
 {
     struct FdtPlatformDependency line = { .Kind = FdtPlatformGpio, .NodeOffset = __Phandle(bus, 243) };
 
-    CHECK(lined->Binding == PlatformBindingWaiting && gpio->Binding == PlatformBindingAllowed);
+    CHECK(lined->Consumer.Binding == DmConsumerBindingWaiting && gpio->Consumer.Binding == DmConsumerBindingAllowed);
     __TestLock(bus);
     CHECK(DmDependencyFindOwner(&line) == NULL);
     CHECK(DmConsumerWaitingCheck(&lined->Consumer, DmWaitingLogNone));
@@ -95,7 +95,7 @@ __GpioLineWaiting(struct PlatformBus* bus, struct PlatformEntry* lined, struct P
     CHECK(__Stage(gpio, DevicePrepare) == OS_EOK);
     __ControllerJobsReset();
     CHECK(DeviceControllerEnable(gpio->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    CHECK(lined->Binding == PlatformBindingAllowed && g_controllerJobCount >= 1);
+    CHECK(lined->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount >= 1);
     __ControllerJobsRun();
     __TestLock(bus);
     CHECK(DmDependencyFindOwner(&line) != NULL && DmDependencyUsers(line.NodeOffset, FdtPlatformGpio) == 0);
@@ -345,7 +345,7 @@ __GenetResetLine(struct PlatformBus* bus, struct PlatformEntry* genet)
     DeviceGpioLine_t                    reset = __Line(genet, 2, 2, "reset-gpios", 0);
 
     memset(&g_fakeController, 0, sizeof(g_fakeController));
-    CHECK(mailbox != NULL && genet->Binding == PlatformBindingWaiting);
+    CHECK(mailbox != NULL && genet->Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(genet->Consumer.PlanCount != 0);
     line = &genet->Consumer.Plan[genet->Consumer.PlanCount - 1];
     CHECK(line->Kind == FdtPlatformGpio && line->Arguments[0] == 1 && line->Arguments[1] == 1);
@@ -356,7 +356,7 @@ __GenetResetLine(struct PlatformBus* bus, struct PlatformEntry* genet)
     __ControllerJobsReset();
     memset(&g_manifest, 0, sizeof(g_manifest));
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    CHECK(genet->Binding == PlatformBindingAllowed);
+    CHECK(genet->Consumer.Binding == DmConsumerBindingAllowed);
     __ControllerJobsRun();
 
     CHECK(__Stage(genet, DevicePrepare) == OS_EOK);

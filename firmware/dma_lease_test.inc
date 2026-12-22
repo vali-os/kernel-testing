@@ -1,7 +1,6 @@
 // Exercise the real registry with controlled callback failures and removal.
 static oserr_t g_dmaStatus;
 static unsigned int g_dmaCalls;
-static unsigned int g_dmaGuards;
 
 static oserr_t
 __TestPrepareDma(
@@ -10,6 +9,12 @@ __TestPrepareDma(
     _Out_ struct DmDmaDescription* description)
 {
     struct __TestProvider* provider = context;
+    DmDevice_t*            device = DmDeviceFindLocked(provider->DeviceId);
+
+    // The lease is counted before the bus is asked, and the request count is
+    // held until it has answered.
+    CHECK(device != NULL && device->ActiveRequests == 1 && device->DmaLeases >= 1);
+    CHECK(DmDeviceDmaInUse(provider->DeviceId));
 
     // Removal inside the callback reproduces the point where another request
     // can mark the entry removing, without depending on thread scheduling.
@@ -26,23 +31,14 @@ __TestPrepareDma(
     if (provider->RemoveDuringRequest) {
         CHECK(DmDeviceDestroy(provider->DeviceId) == OS_EBUSY);
     }
-    if (g_dmaStatus == OS_EOK) {
-        g_dmaGuards++;
-    }
     return g_dmaStatus;
-}
-
-static void __TestReleaseDma(void* context)
-{
-    struct __TestProvider* provider = context;
-    DmDevice_t* device = DmDeviceFindLocked(provider->DeviceId);
-    CHECK(g_registryLocks == 0 && provider->References == 1 && g_dmaGuards != 0);
-    CHECK(device != NULL && (device->ActiveRequests || device->DmaLeases));
-    g_dmaGuards--;
 }
 
 static unsigned int g_dmaDescriptionCalls;
 static oserr_t      g_dmaDescriptionStatus;
+// Set while a description must see the process of the device's driver end
+// before the bus answers.
+static int          g_dmaDescriptionDriverEnds;
 
 static oserr_t
 __TestDescribeDma(
@@ -70,6 +66,11 @@ __TestDescribeDma(
     if (busState->RemoveDuringRequest) {
         CHECK(DmDeviceDestroy(busState->DeviceId) == OS_EBUSY);
     }
+    if (g_dmaDescriptionDriverEnds) {
+        usched_mtx_lock(&g_dmDevicesLock);
+        device->State = DmDeviceDriverEnded;
+        usched_mtx_unlock(&g_dmDevicesLock);
+    }
     return g_dmaDescriptionStatus;
 }
 
@@ -79,8 +80,7 @@ __TestDmaDescriptions(void)
     struct DmDeviceBusOperations operations = {
         .AddReference = __ProviderRetain,
         .Release = __ProviderRelease,
-        .PrepareDma = __TestPrepareDma,
-        .ReleaseDma = __TestReleaseDma
+        .PrepareDma = __TestPrepareDma
     };
     struct __TestProvider busState = { 0 };
     DmDeviceRegistration_t registration = {
@@ -93,6 +93,7 @@ __TestDmaDescriptions(void)
     DmDevice_t*        device;
     unsigned int       prepareCalls = g_dmaCalls;
     unsigned int       describeCalls;
+    enum DmDeviceState stateBefore;
 
     memset(&description, 0xa5, sizeof(description));
     unchanged = description;
@@ -102,7 +103,7 @@ __TestDmaDescriptions(void)
     CHECK(DmDeviceCreateWithBus(&registration, 0, &busState.DeviceId) == OS_EOK);
     // Never substitute active preparation when static description is absent.
     CHECK(DmDeviceDescribeDma(busState.DeviceId, &description) == OS_ENOTSUPPORTED);
-    CHECK(g_dmaCalls == prepareCalls && g_dmaGuards == 0);
+    CHECK(g_dmaCalls == prepareCalls && !DmDeviceDmaInUse(busState.DeviceId));
     CHECK(memcmp(&description, &unchanged, sizeof(description)) == 0);
 
     operations.DescribeDma = __TestDescribeDma;
@@ -116,7 +117,7 @@ __TestDmaDescriptions(void)
     CHECK(description.Map.Ranges[0].DeviceBase == 0x1000);
     CHECK(description.Map.Ranges[0].Length == 0x2000);
     CHECK(description.CachePolicy == DmDmaCacheNonCoherent);
-    CHECK(g_dmaCalls == prepareCalls && g_dmaGuards == 0);
+    CHECK(g_dmaCalls == prepareCalls && !DmDeviceDmaInUse(busState.DeviceId));
 
     // Inspect counts with the registry lock, then make the callback fail after
     // it writes data. The public output and active guard count must not change.
@@ -136,6 +137,20 @@ __TestDmaDescriptions(void)
     CHECK(g_dmaDescriptionCalls == describeCalls);
     device->ActiveRequests = 0;
 
+    // The process of the driver ends while the bus answers: the description
+    // is not copied out. The state is put back for the cases below.
+    usched_mtx_lock(&g_dmDevicesLock);
+    stateBefore = device->State;
+    usched_mtx_unlock(&g_dmDevicesLock);
+    g_dmaDescriptionDriverEnds = 1;
+    CHECK(DmDeviceDescribeDma(busState.DeviceId, &description) == OS_EBUSY);
+    g_dmaDescriptionDriverEnds = 0;
+    CHECK(memcmp(&description, &unchanged, sizeof(description)) == 0);
+    usched_mtx_lock(&g_dmDevicesLock);
+    CHECK(device->State == DmDeviceDriverEnded && device->ActiveRequests == 0 && device->DmaLeases == 0);
+    device->State = stateBefore;
+    usched_mtx_unlock(&g_dmDevicesLock);
+
     busState.RemoveDuringRequest = 1;
     CHECK(DmDeviceDescribeDma(busState.DeviceId, &description) == OS_EBUSY);
     CHECK(memcmp(&description, &unchanged, sizeof(description)) == 0);
@@ -144,8 +159,8 @@ __TestDmaDescriptions(void)
     CHECK(DmDeviceDescribeDma(busState.DeviceId, &description) == OS_EBUSY);
     CHECK(g_dmaDescriptionCalls == describeCalls);
     CHECK(DmDeviceDestroy(busState.DeviceId) == OS_EOK && busState.Releases == 1);
-    CHECK(g_dmaCalls == prepareCalls && g_dmaGuards == 0);
-    puts("DMA descriptions: pre-start snapshots, no active guards, output rollback and removal races passed");
+    CHECK(g_dmaCalls == prepareCalls && !DmDeviceDmaInUse(busState.DeviceId));
+    puts("DMA descriptions: pre-start snapshots, no active guards, output rollback, an ended driver and removal races passed");
 }
 
 static void
@@ -154,8 +169,7 @@ __TestDmaLeases(void)
     const struct DmDeviceBusOperations operations = {
         .AddReference = __ProviderRetain,
         .Release = __ProviderRelease,
-        .PrepareDma = __TestPrepareDma,
-        .ReleaseDma = __TestReleaseDma
+        .PrepareDma = __TestPrepareDma
     };
     struct __TestProvider provider = { 0 };
     struct DmDeviceRegistration registration = {
@@ -205,6 +219,7 @@ __TestDmaLeases(void)
     g_dmaStatus = OS_EUNKNOWN;
     CHECK(DmDevicePrepareDmaForPrincipal(provider.DeviceId, 1, &first) == OS_EUNKNOWN);
     CHECK(first == NULL && entry->ActiveRequests == 0 && entry->DmaLeases == 0);
+    CHECK(!DmDeviceDmaInUse(provider.DeviceId) && !DmDeviceDmaInUse(UUID_INVALID));
     g_dmaStatus = OS_EOK;
     entry->ActiveRequests = UINT_MAX;
     CHECK(DmDevicePrepareDmaForPrincipal(provider.DeviceId, 1, &first) == OS_EOVERFLOW);
@@ -226,13 +241,16 @@ __TestDmaLeases(void)
     CHECK(DmDmaLeaseGetDescription(first) == description);
     CHECK(DmDevicePrepareDmaForPrincipal(provider.DeviceId, 1, &second) == OS_EOK);
     CHECK(provider.Retains == 1 && provider.References == 1);
+    CHECK(entry->DmaLeases == 2 && entry->ActiveRequests == 0);
     CHECK(DmDeviceDestroy(provider.DeviceId) == OS_EBUSY);
     DmDmaLeaseRelease(&second);
     DmDmaLeaseRelease(&second);
+    CHECK(entry->DmaLeases == 1 && DmDeviceDmaInUse(provider.DeviceId));
     CHECK(DmDevicePrepareDmaForPrincipal(provider.DeviceId, 1, &second) == OS_EBUSY);
     CHECK(DmDeviceDestroy(provider.DeviceId) == OS_EBUSY);
     CHECK(description->Map.Ranges[0].Length == 0x2000 && provider.Releases == 0);
     DmDmaLeaseRelease(&first);
+    CHECK(entry->DmaLeases == 0 && !DmDeviceDmaInUse(provider.DeviceId));
     CHECK(DmDeviceDestroy(provider.DeviceId) == OS_EOK && provider.Releases == 1);
 
     // Even successful callback data must be discarded when removal has begun.
@@ -247,8 +265,9 @@ __TestDmaLeases(void)
         CHECK(DmDevicePrepareDmaForPrincipal(provider.DeviceId, 1, &first) ==
             (mode == 0 ? OS_EBUSY : OS_EUNKNOWN));
         CHECK(first == NULL && provider.Releases == 0);
+        entry = DmDeviceFindLocked(provider.DeviceId);
+        CHECK(entry->DmaLeases == 0 && entry->ActiveRequests == 0);
         CHECK(DmDeviceDestroy(provider.DeviceId) == OS_EOK && provider.Releases == 1);
     }
-    CHECK(g_dmaGuards == 0);
-    puts("DMA leases: paired provider guards, rollback, removal races, owners and overflow passed");
+    puts("DMA leases: count before the bus is asked, rollback, removal races, owners and overflow passed");
 }

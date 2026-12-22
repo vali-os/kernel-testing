@@ -79,9 +79,10 @@ __Connect(
     peer->Client = GraphicsHostConnectSized(name, maxMessageBytes);
     assert(gracht_server_handle_event(server, listener, 0) == 0);
     peer->Endpoint = g_accepted;
-    assert(ctt_graphics_open(peer->Client, &call, 1, 1, 0) == 0);
+    assert(ctt_graphics_open(peer->Client, &call, 1, GRAPHICS_COMMON_VERSION, 0) == 0);
     __Exchange(server, peer, &call);
-    assert(ctt_graphics_open_result(peer->Client, &call, &status, &peer->Session) == 0);
+    assert(ctt_graphics_open_result(peer->Client, &call, &status, &peer->Session,
+        &(struct sys_grant_token) { 0 }) == 0);
     assert(status == OS_EOK);
 }
 

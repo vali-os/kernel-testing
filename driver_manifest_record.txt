@@ -1,0 +1,1171 @@
+# What the parser of driver manifests makes of each input. See
+# driver_manifest_test.py.
+#
+# An entry is a line with the input and, two spaces in, its result: the log
+# lines in order, accepted or refused, and the parsed fields of an accepted
+# manifest. "manifest" names a file of the tree. "input" is the text itself, with
+# the escapes \n, \t, \\ and \xNN, and <c*N> for N times the character c.
+# The state numbers in the log lines are part of the record.
+
+# The manifests of the tree.
+manifest modules/eth/e1000e/e1000e.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x8086: 0x10d3 0x10f6 0x150c
+manifest modules/eth/genet/genet.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  compatible brcm,bcm2711-genet-v5
+manifest modules/eth/rp1-gem/rp1-gem.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  compatible raspberrypi,rp1-gem
+manifest modules/filesystems/mfs/mfs.yaml
+  accepted
+  class 0x1010101, subclass 0x8, capabilities 0x0
+manifest modules/filesystems/valifs/valifs.yaml
+  accepted
+  class 0x1010101, subclass 0x21, capabilities 0x0
+manifest modules/graphics/bcm-display/module/bcm-display.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  compatible brcm,bcm2711-hvs
+  compatible brcm,bcm2711-pixelvalve2
+  compatible brcm,bcm2711-hdmi0
+  compatible brcm,bcm2712-hvs
+  compatible brcm,bcm2712-pixelvalve0
+  compatible brcm,bcm2712-hdmi0
+manifest modules/graphics/v3d/module/v3d.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  compatible brcm,2711-v3d
+  compatible brcm,2712-v3d
+manifest modules/input/hid-i2c/i2c-hid.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x20
+  acpi-id PNP0C50
+  acpi-id ACPI0C50
+manifest modules/input/hid-usb/hid.yaml
+  accepted
+  class 0xcabb, subclass 0x30000, capabilities 0x0
+manifest modules/input/ps2/ps2.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  acpi-id PNP0303
+  acpi-id PNP0F13
+  vendor 0xffef: 0x30
+manifest modules/platform/brcm-soc/brcm-soc.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  compatible brcm,brcmstb-gpio
+  compatible brcm,brcm2711-dvp
+  compatible brcm,bcm2711-pm
+  compatible brcm,bcm2712-pm
+manifest modules/platform/qcom-tlmm/qcom-tlmm.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  acpi-id QCOM0F0C
+  register-window 0xb220000, length 0x2000
+manifest modules/platform/rp1/rp1.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  compatible raspberrypi,rp1-clocks
+  compatible raspberrypi,rp1-gpio
+manifest modules/platform/rpi-firmware/rpi-firmware.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  compatible brcm,bcm2835-mbox
+  controller-compatible raspberrypi,firmware-gpio
+  controller-compatible raspberrypi,firmware-clocks
+  clock-route brcm,bcm2711-cprman 51 to 12
+manifest modules/serial/i2c/brcmstb/brcmstb-i2c.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  compatible brcm,bcm2711-hdmi-i2c
+  compatible brcm,brcmstb-i2c
+manifest modules/serial/i2c/qcom-geni/qcom-geni-i2c.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  acpi-id QCOM0F10
+manifest modules/serial/uart/pl011/pl011.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  compatible arm,pl011-axi
+  acpi-id ARMH0011
+manifest modules/serial/usb/ehci/ehci.yaml
+  accepted
+  class 0xc0003, subclass 0x200000, capabilities 0x28
+manifest modules/serial/usb/hub/usbhub.yaml
+  accepted
+  class 0xcabb, subclass 0x90000, capabilities 0x0
+manifest modules/serial/usb/ohci/ohci.yaml
+  accepted
+  class 0xc0003, subclass 0x100000, capabilities 0x28
+manifest modules/serial/usb/uhci/uhci.yaml
+  accepted
+  class 0xc0003, subclass 0x0, capabilities 0x28
+manifest modules/serial/usb/xhci/xhci.yaml
+  accepted
+  class 0xc0003, subclass 0x300000, capabilities 0x28
+  compatible generic-xhci
+  compatible snps,dwc3
+  acpi-id PNP0D10
+  acpi-id PNP0D15
+manifest modules/storage/ahci/ahci.yaml
+  accepted
+  class 0x10006, subclass 0x10000, capabilities 0x28
+manifest modules/storage/msd/msd.yaml
+  accepted
+  class 0xcabb, subclass 0x80000, capabilities 0x0
+manifest modules/storage/nvme/nvme.yaml
+  accepted
+  class 0x10008, subclass 0x20000, capabilities 0x28
+manifest modules/storage/sdhci/sdhci.yaml
+  accepted
+  class 0x80005, subclass 0x10000, capabilities 0x28
+  compatible brcm,bcm2711-emmc2
+  compatible brcm,bcm2712-sdhci
+manifest modules/virtio/blk/virtio-blk.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x1af4: 0x1001 0x1042
+manifest modules/virtio/net/virtio-net.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x1af4: 0x1000 0x1041
+manifest testing/modules/edu/edu-msi.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x1234: 0x11e8
+manifest testing/modules/edu-intx/edu-intx.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x1234: 0x11e8
+manifest testing/modules/edu-next/edu-next.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x8086: 0x100e
+manifest testing/modules/io-map/io-map.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  vendor 0x10ec: 0x8139
+manifest testing/modules/rocker/rocker-msix.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x1b36: 0x6
+
+# Documents, the "driver" key and unknown keys.
+input 
+  warning: DmDriverConfigParseYaml: missing input or output, length 0
+  refused, OS_EINVALPARAMS
+input \x00
+  error: DmDriverConfigParseYaml: YAML parser failed in state 0 at line 1, column 1: control characters are not allowed
+  refused, OS_EUNKNOWN
+input \tdriver:\n
+  error: DmDriverConfigParseYaml: YAML parser failed in state 1 at line 1, column 1: found character that cannot start any token
+  refused, OS_EUNKNOWN
+input [driver]\n
+  error: __UnexpectedEvent: unexpected event 7 in state 2.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 2 at line 1, column 1 (-1)
+  refused, OS_EUNKNOWN
+input a
+  error: __UnexpectedEvent: unexpected event 6 in state 2.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 2 at line 1, column 1 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n
+  error: __UnexpectedEvent: unexpected event 6 in state 4.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 4 at line 1, column 8 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  *x : 1\n
+  error: __UnexpectedEvent: unexpected event 5 in state 5.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 5 at line 2, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  ? {a: b}\n  : c\n
+  error: __UnexpectedEvent: unexpected event 9 in state 5.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 5 at line 2, column 5 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  Type: []\n
+  error: __ConsumeDriverKey: unexpected key: Type
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 2, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  [a]: b\n
+  error: __UnexpectedEvent: unexpected event 7 in state 5.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 5 at line 2, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  bogus: \n
+  error: __ConsumeDriverKey: unexpected key: bogus
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 2, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles:\n    - a\n   - b\n
+  error: DmDriverConfigParseYaml: YAML parser failed in state 5 at line 4, column 4: did not find expected key
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a
+  error: DmDriverConfigParseYaml: YAML parser failed in state 24 at line 3, column 1: did not find expected ',' or ']'
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a, "b
+  error: DmDriverConfigParseYaml: YAML parser failed in state 24 at line 2, column 22: found unexpected end of stream
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a]\n---\ndriver:\n  compatibles: [b]\n
+  error: __ConsumeDriverKey: duplicate compatibles list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 5, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type:\n\t- class: 1\n
+  error: DmDriverConfigParseYaml: YAML parser failed in state 6 at line 3, column 1: found character that cannot start any token
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: 1}]\ndriver:\n  type: [{subclass: 2}]\n
+  error: __UnexpectedEvent: unexpected event 6 in state 4.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 4 at line 3, column 1 (-1)
+  refused, OS_EUNKNOWN
+input driver: []\n
+  error: __UnexpectedEvent: unexpected event 7 in state 4.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 4 at line 1, column 9 (-1)
+  refused, OS_EUNKNOWN
+input driver: {compatibles: [a]}
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  compatible a
+input other: {}\n
+  error: __ConsumeFraming: unexpected scalar: other, expected 'driver'
+  error: DmDriverConfigParseYaml: event 6 rejected in state 3 at line 1, column 1 (-1)
+  refused, OS_EUNKNOWN
+input {driver: {type: [{class: 1
+  error: DmDriverConfigParseYaml: YAML parser failed in state 8 at line 2, column 1: did not find expected ',' or '}'
+  refused, OS_EUNKNOWN
+input \xff\xfe
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+
+# "capabilities".
+input driver:\n  capabilities: \n
+  error: __ConsumeCapabilities: capabilities must be a sequence, event 6 in state 27
+  error: DmDriverConfigParseYaml: event 6 rejected in state 27 at line 2, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: *x\n
+  error: __ConsumeCapabilities: capabilities must be a sequence, event 5 in state 27
+  error: DmDriverConfigParseYaml: event 5 rejected in state 27 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [*x]\n
+  error: __ConsumeCapabilities: capability must be a name, event 5 in state 28
+  error: DmDriverConfigParseYaml: event 5 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [Deviceio-access]\n
+  error: __ConsumeCapabilities: unknown driver capability: Deviceio-access
+  error: DmDriverConfigParseYaml: event 6 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [PNP0303, PNP0303]\n
+  error: __ConsumeCapabilities: unknown driver capability: PNP0303
+  error: DmDriverConfigParseYaml: event 6 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [[a]]\n
+  error: __ConsumeCapabilities: capability must be a name, event 7 in state 28
+  error: DmDriverConfigParseYaml: event 7 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: []\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+input driver:\n  capabilities: [a\n
+  error: __ConsumeCapabilities: unknown driver capability: a
+  error: DmDriverConfigParseYaml: event 6 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [deviceio-access, interrupt-control, deviceio-access]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+input driver:\n  capabilities: [deviceio-access]\n  capabilities: [power-control]\n
+  error: __ConsumeDriverKey: duplicate capabilities list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: []\n  capabilities: []\n
+  error: __ConsumeDriverKey: duplicate capabilities list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [<q*300>]\n
+  error: __ConsumeCapabilities: unknown driver capability: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+  error: DmDriverConfigParseYaml: event 6 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [{a: 1}]\n
+  error: __ConsumeCapabilities: capability must be a name, event 9 in state 28
+  error: DmDriverConfigParseYaml: event 9 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: [{}]\n
+  error: __ConsumeCapabilities: capability must be a name, event 9 in state 28
+  error: DmDriverConfigParseYaml: event 9 rejected in state 28 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  capabilities: {}\n
+  error: __ConsumeCapabilities: capabilities must be a sequence, event 9 in state 27
+  error: DmDriverConfigParseYaml: event 9 rejected in state 27 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+
+# "compatibles".
+input driver:\n  acpi-ids: [Z1]\n  compatibles: [a]\n  compatibles: [a]\n
+  error: __ConsumeDriverKey: duplicate compatibles list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 4, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: \n
+  error: __UnexpectedEvent: unexpected event 6 in state 23.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 23 at line 2, column 15 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: *x\n
+  error: __UnexpectedEvent: unexpected event 5 in state 23.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 23 at line 2, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: ["a\\0b"]\n
+  warning: __AddCompatible: compatible contains an embedded NUL
+  error: DmDriverConfigParseYaml: event 6 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [*x]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 24.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [[a]]\n
+  error: __UnexpectedEvent: unexpected event 7 in state 24.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: []\n
+  error: __ConsumeCompatibles: compatibles list is empty
+  error: DmDriverConfigParseYaml: event 8 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a\n
+  error: DmDriverConfigParseYaml: YAML parser failed in state 24 at line 3, column 1: did not find expected ',' or ']'
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a, a]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  compatible a
+  compatible a
+input driver:\n  compatibles: [a]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  compatible a
+input driver:\n  compatibles: [{a: 1}]\n
+  error: __UnexpectedEvent: unexpected event 9 in state 24.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [{}]\n
+  error: __UnexpectedEvent: unexpected event 9 in state 24.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: {}\n
+  error: __UnexpectedEvent: unexpected event 9 in state 23.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 23 at line 2, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [<q*511>]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  compatible qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+input driver:\n  compatibles: [<q*512>]\n
+  warning: __AddCompatible: invalid compatible length 512
+  error: DmDriverConfigParseYaml: event 6 rejected in state 24 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+
+# "acpi-ids".
+input driver:\n  acpi-ids: \n
+  error: __ConsumeAcpiIds: acpi-ids must be a sequence, event 6 in state 25
+  error: DmDriverConfigParseYaml: event 6 rejected in state 25 at line 2, column 12 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: *x\n
+  error: __ConsumeAcpiIds: acpi-ids must be a sequence, event 5 in state 25
+  error: DmDriverConfigParseYaml: event 5 rejected in state 25 at line 2, column 13 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: ["PNP 0303"]\n
+  error: __AddAcpiId: the ACPI ID PNP 0303 holds byte 0x20 at 3, only visible ASCII is allowed
+  error: DmDriverConfigParseYaml: event 6 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: ["a\\0b"]\n
+  error: __AddAcpiId: the ACPI ID a holds byte 0x0 at 1, only visible ASCII is allowed
+  error: DmDriverConfigParseYaml: event 6 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: ["\xc3\xa9"]\n
+  error: __AddAcpiId: the ACPI ID \xc3\xa9 holds byte 0xc3 at 0, only visible ASCII is allowed
+  error: DmDriverConfigParseYaml: event 6 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [*x]\n
+  error: __ConsumeAcpiIds: an ACPI ID must be a string, event 5 in state 26
+  error: DmDriverConfigParseYaml: event 5 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [PNP0303, PNP0303]\n
+  error: __AddAcpiId: the ACPI ID PNP0303 is listed twice
+  error: DmDriverConfigParseYaml: event 6 rejected in state 26 at line 2, column 23 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  acpi-ids: []\n  acpi-ids: []\n
+  error: __ConsumeDriverKey: duplicate acpi-ids list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [[a]]\n
+  error: __ConsumeAcpiIds: an ACPI ID must be a string, event 7 in state 26
+  error: DmDriverConfigParseYaml: event 7 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: []\n
+  error: __ConsumeAcpiIds: acpi-ids list is empty
+  error: DmDriverConfigParseYaml: event 8 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [a\n
+  error: DmDriverConfigParseYaml: YAML parser failed in state 26 at line 3, column 1: did not find expected ',' or ']'
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [pnp0303, PNP0303]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id pnp0303
+  acpi-id PNP0303
+input driver:\n  acpi-ids: [<q*63>]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+input driver:\n  acpi-ids: [<q*64>]\n
+  error: __AddAcpiId: an ACPI ID has length 64, the limit is 63
+  error: DmDriverConfigParseYaml: event 6 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [<q*300>]\n
+  error: __AddAcpiId: an ACPI ID has length 300, the limit is 63
+  error: DmDriverConfigParseYaml: event 6 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [{a: 1}]\n
+  error: __ConsumeAcpiIds: an ACPI ID must be a string, event 9 in state 26
+  error: DmDriverConfigParseYaml: event 9 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [{}]\n
+  error: __ConsumeAcpiIds: an ACPI ID must be a string, event 9 in state 26
+  error: DmDriverConfigParseYaml: event 9 rejected in state 26 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: {}\n
+  error: __ConsumeAcpiIds: acpi-ids must be a sequence, event 9 in state 25
+  error: DmDriverConfigParseYaml: event 9 rejected in state 25 at line 2, column 13 (-1)
+  refused, OS_EUNKNOWN
+
+# "type".
+
+# A class and a subclass in one mapping are refused. The parser reads one field
+# from each mapping.
+input driver:\n  type:\n    - {class: 1, subclass: 2}\n
+  error: __ConsumeType: type mapping at line 3 has a second field (subclass), each field needs its own mapping
+  error: DmDriverConfigParseYaml: event 6 rejected in state 8 at line 3, column 18 (-1)
+  refused, OS_EUNKNOWN
+
+# The other forms of "type".
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {class: "", class: "", x: ""}\n
+  warning: __ConsumeType: invalid class value ; keeping conversion result
+  error: __ConsumeType: type mapping at line 4 has a second field (class), each field needs its own mapping
+  error: DmDriverConfigParseYaml: event 6 rejected in state 8 at line 4, column 19 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {class: 5x, subclass: 5x}\n
+  warning: __ConsumeType: invalid class value 5x; keeping conversion result
+  error: __ConsumeType: type mapping at line 4 has a second field (subclass), each field needs its own mapping
+  error: DmDriverConfigParseYaml: event 6 rejected in state 8 at line 4, column 19 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {class: [1]}\n
+  error: __UnexpectedEvent: unexpected event 7 in state 8.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 8 at line 4, column 15 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {class: {b: 1}}\n
+  error: __UnexpectedEvent: unexpected event 9 in state 8.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 8 at line 4, column 15 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {subclass: "", class: "", x: ""}\n
+  warning: __ConsumeType: invalid subclass value ; keeping conversion result
+  error: __ConsumeType: type mapping at line 4 has a second field (class), each field needs its own mapping
+  error: DmDriverConfigParseYaml: event 6 rejected in state 9 at line 4, column 22 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {subclass: 5x, subclass: 5x}\n
+  warning: __ConsumeType: invalid subclass value 5x; keeping conversion result
+  error: __ConsumeType: type mapping at line 4 has a second field (subclass), each field needs its own mapping
+  error: DmDriverConfigParseYaml: event 6 rejected in state 9 at line 4, column 22 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {subclass: [1]}\n
+  error: __UnexpectedEvent: unexpected event 7 in state 9.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 9 at line 4, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {subclass: {b: 1}}\n
+  error: __UnexpectedEvent: unexpected event 9 in state 9.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 9 at line 4, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type:\n    - {x: 1}\n
+  error: __ConsumeType: unexpected key: x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 4, column 8 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  type: [{address: 1, length: 1}]\n  type: [{address: 1, length: 1}]\n
+  error: __ConsumeType: unexpected key: address
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 3, column 11 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: \n
+  error: __ConsumeType: unexpected key: 
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 8 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: *x\n
+  error: __UnexpectedEvent: unexpected event 5 in state 6.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 6 at line 2, column 9 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: -1\n
+  error: __ConsumeType: unexpected key: -1
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 9 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: 0x10\n
+  error: __ConsumeType: unexpected key: 0x10
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 9 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: 1\n
+  error: __ConsumeType: unexpected key: 1
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 9 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [PNP0303, PNP0303]\n
+  error: __ConsumeType: unexpected key: PNP0303
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 10 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [[{class: 1}]]\n
+  error: __UnexpectedEvent: unexpected event 8 in state 5.
+  error: DmDriverConfigParseYaml: event 8 rejected in state 5 at line 2, column 22 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [deviceio-access]\n
+  error: __ConsumeType: unexpected key: deviceio-access
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 10 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [<q*300>]\n
+  error: __ConsumeType: unexpected key: qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 10 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: ""}, {subclass: ""}]\n
+  warning: __ConsumeType: invalid class value ; keeping conversion result
+  warning: __ConsumeType: invalid subclass value ; keeping conversion result
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+input driver:\n  type: [{class: *x}]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 8.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 8 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: -1}, {subclass: -1}]\n
+  accepted
+  class 0xffffffff, subclass 0xffffffff, capabilities 0x0
+input driver:\n  type: [{class: 0x120003}, {subclass: 0x120003}]\n
+  accepted
+  class 0x120003, subclass 0x120003, capabilities 0x0
+input driver:\n  type: [{class: 0x1FFFFFFFF}, {subclass: 0x1FFFFFFFF}]\n
+  accepted
+  class 0xffffffff, subclass 0xffffffff, capabilities 0x0
+input driver:\n  type: [{class: 1}, *x]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 6.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 6 at line 2, column 22 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: 1}, {class: 2}]\n
+  error: __ConsumeType: type mapping at line 2 repeats a field (class), each field may be given once
+  error: DmDriverConfigParseYaml: event 6 rejected in state 8 at line 2, column 23 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: 1}, {subclass: 2}, {class: 1}]\n
+  error: __ConsumeType: type mapping at line 2 repeats a field (class), each field may be given once
+  error: DmDriverConfigParseYaml: event 6 rejected in state 8 at line 2, column 38 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: 1}]\n
+  accepted
+  class 0x1, subclass 0x0, capabilities 0x0
+input driver:\n  type: [{subclass: 1}, {class: 2}]\n
+  accepted
+  class 0x2, subclass 0x1, capabilities 0x0
+input driver:\n  type: [{subclass: 1}, {subclass: 2}]\n
+  error: __ConsumeType: type mapping at line 2 repeats a field (subclass), each field may be given once
+  error: DmDriverConfigParseYaml: event 6 rejected in state 9 at line 2, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{subclass: 1}]\n
+  accepted
+  class 0x0, subclass 0x1, capabilities 0x0
+input driver:\n  type: [{class: 1}]\n  type: [{class: 2}]\n
+  error: __ConsumeDriverKey: duplicate type list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: 1}]\n  type: [{subclass: 2}]\n
+  error: __ConsumeDriverKey: duplicate type list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: []\n  type: []\n
+  error: __ConsumeDriverKey: duplicate type list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: [{class: 5x}, {subclass: 5x}]\n
+  warning: __ConsumeType: invalid class value 5x; keeping conversion result
+  warning: __ConsumeType: invalid subclass value 5x; keeping conversion result
+  accepted
+  class 0x5, subclass 0x5, capabilities 0x0
+input driver:\n  type: [{class: x}, {subclass: x}]\n
+  warning: __ConsumeType: invalid class value x; keeping conversion result
+  warning: __ConsumeType: invalid subclass value x; keeping conversion result
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+input driver:\n  type: [{subclass: *x}]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 9.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 9 at line 2, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: a\n
+  error: __ConsumeType: unexpected key: a
+  error: DmDriverConfigParseYaml: event 6 rejected in state 6 at line 2, column 9 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: {class: 1}\n
+  error: __UnexpectedEvent: unexpected event 10 in state 6.
+  error: DmDriverConfigParseYaml: event 10 rejected in state 6 at line 3, column 1 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  type: {}\n
+  error: __UnexpectedEvent: unexpected event 10 in state 6.
+  error: DmDriverConfigParseYaml: event 10 rejected in state 6 at line 2, column 10 (-1)
+  refused, OS_EUNKNOWN
+
+# "vendors".
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {0x1234: ""}\n
+  error: __ConsumeVendors: vendor 0x1234 has a second key or a value that is not a product list ()
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {0x1234: 1}\n
+  error: __ConsumeVendors: vendor 0x1234 has a second key or a value that is not a product list (1)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {0x1234: 5x}\n
+  error: __ConsumeVendors: vendor 0x1234 has a second key or a value that is not a product list (5x)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {0x1234: [1], 0x1234: [1]}\n
+  error: __ConsumeVendors: vendor 0x1234 has a second key or a value that is not a product list (0x1234)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {0x1234: [1], x: [1]}\n
+  error: __ConsumeVendors: vendor 0x1234 has a second key or a value that is not a product list (x)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {x: ""}\n
+  warning: __ConsumeVendors: invalid vendor value x; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list ()
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 11 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {x: 5x}\n
+  warning: __ConsumeVendors: invalid vendor value x; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list (5x)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 11 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {x: [1], 0x1234: [1]}\n
+  warning: __ConsumeVendors: invalid vendor value x; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list (0x1234)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {x: [1], x: [1]}\n
+  warning: __ConsumeVendors: invalid vendor value x; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list (x)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {x: [1]}\n
+  warning: __ConsumeVendors: invalid vendor value x; keeping conversion result
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  vendor 0x0: 0x1
+input driver:\n  acpi-ids: [Z1]\n  vendors:\n    - {x: {b: 1}}\n
+  warning: __ConsumeVendors: invalid vendor value x; keeping conversion result
+  error: __UnexpectedEvent: unexpected event 9 in state 10.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 10 at line 4, column 11 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors: [{address: 1, length: 1}]\n  vendors: [{address: 1, length: 1}]\n
+  warning: __ConsumeVendors: invalid vendor value address; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list (1)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 3, column 23 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  vendors: [{class: 1}]\n  vendors: [{class: 1}]\n
+  warning: __ConsumeVendors: invalid vendor value class; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list (1)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 3, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: \n
+  error: __UnexpectedEvent: unexpected event 6 in state 7.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 7 at line 2, column 11 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: *x\n
+  error: __UnexpectedEvent: unexpected event 5 in state 7.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 7 at line 2, column 12 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [*x]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 7.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 7 at line 2, column 13 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{*x : 1}]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 10.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 10 at line 2, column 14 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x1: [*x]}]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 11.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 11 at line 2, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x1: [0x2], 0x3: [0x4]}]\n
+  error: __ConsumeVendors: vendor 0x1 has a second key or a value that is not a product list (0x3)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 2, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x1: [0x2]}, {0x1: [0x3]}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  vendor 0x1: 0x2
+  vendor 0x1: 0x3
+input driver:\n  vendors: [{0x1: [[1]]}]\n
+  error: __UnexpectedEvent: unexpected event 7 in state 11.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 11 at line 2, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x1: [{a: 1}]}]\n
+  error: __UnexpectedEvent: unexpected event 9 in state 11.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 11 at line 2, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x8086: [0, x, 5x]}, {zz: [1]}]\n
+  warning: __ConsumeVendors: failed to parse product id: 0
+  warning: __ConsumeVendors: invalid product value x; keeping conversion result
+  warning: __ConsumeVendors: failed to parse product id: x
+  warning: __ConsumeVendors: invalid product value 5x; keeping conversion result
+  warning: __ConsumeVendors: invalid vendor value zz; keeping conversion result
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  vendor 0x8086: 0x5
+  vendor 0x0: 0x1
+input driver:\n  vendors: [{0x8086: [0x1234, 0x5678]}, {0x10de: []}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  vendor 0x8086: 0x1234 0x5678
+  vendor 0x10de:
+input driver:\n  vendors: [{0x1: [0x2]}]\n  vendors: [{0x3: [0x4]}]\n
+  error: __ConsumeDriverKey: duplicate vendors list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x1: [0x2]}]\n  vendors: [{0x1: [0x5]}]\n
+  error: __ConsumeDriverKey: duplicate vendors list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: []\n  vendors: []\n
+  error: __ConsumeDriverKey: duplicate vendors list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: [{0x1: [0x2]}, {0x1: [0x5]}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  vendor 0x1: 0x2
+  vendor 0x1: 0x5
+input driver:\n  vendors: {0x1: [0x2]}\n
+  error: __UnexpectedEvent: unexpected event 10 in state 7.
+  error: DmDriverConfigParseYaml: event 10 rejected in state 7 at line 3, column 1 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: {a: 1}\n
+  warning: __ConsumeVendors: invalid vendor value a; keeping conversion result
+  error: __ConsumeVendors: vendor 0x0 has a second key or a value that is not a product list (1)
+  error: DmDriverConfigParseYaml: event 6 rejected in state 10 at line 2, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  vendors: {}\n
+  error: __ConsumeVendors: vendor mapping at line 2 ends without a vendor ID
+  error: DmDriverConfigParseYaml: event 10 rejected in state 10 at line 2, column 13 (-1)
+  refused, OS_EUNKNOWN
+
+# "resources" was a key until 2026-12-22. It is an unknown key now.
+input driver:\n  resources:\n
+  error: __ConsumeDriverKey: unexpected key: resources
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 2, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  resources:\n    - type: 1\n      base: 0x70\n      length: 2\n
+  error: __ConsumeDriverKey: unexpected key: resources
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 2, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a]\n  resources: []\n  acpi-ids: [Z1]\n
+  error: __ConsumeDriverKey: unexpected key: resources
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 3, column 3 (-1)
+  refused, OS_EUNKNOWN
+
+# "controller-compatibles".
+input driver:\n  acpi-ids: [Z1]\n  controller-compatibles: [a]\n  controller-compatibles: [a]\n
+  error: __ConsumeDriverKey: duplicate controller-compatibles list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 4, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: \n
+  error: __ConsumeControllerCompatibles: controller-compatibles must be a sequence, event 6 in state 12
+  error: DmDriverConfigParseYaml: event 6 rejected in state 12 at line 2, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: *x\n
+  error: __ConsumeControllerCompatibles: controller-compatibles must be a sequence, event 5 in state 12
+  error: DmDriverConfigParseYaml: event 5 rejected in state 12 at line 2, column 27 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: ["a\\0b"]\n
+  error: __CopyControllerCompatible: compatible contains an embedded NUL
+  error: DmDriverConfigParseYaml: event 6 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [*x]\n
+  error: __ConsumeControllerCompatibles: controller compatible must be a string, event 5 in state 13
+  error: DmDriverConfigParseYaml: event 5 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [[a]]\n
+  error: __ConsumeControllerCompatibles: controller compatible must be a string, event 7 in state 13
+  error: DmDriverConfigParseYaml: event 7 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: []\n
+  error: __ConsumeControllerCompatibles: controller-compatibles list is empty
+  error: DmDriverConfigParseYaml: event 8 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [a\n
+  error: DmDriverConfigParseYaml: YAML parser failed in state 13 at line 3, column 1: did not find expected ',' or ']'
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [a, b, c, d, e]\n
+  error: __ConsumeControllerCompatibles: more than 4 controller compatibles
+  error: DmDriverConfigParseYaml: event 6 rejected in state 13 at line 2, column 40 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [a, b, c, d]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  controller-compatible a
+  controller-compatible b
+  controller-compatible c
+  controller-compatible d
+input driver:\n  controller-compatibles: [a,b,c,d,e,f,g,h,i,j]\n
+  error: __ConsumeControllerCompatibles: more than 4 controller compatibles
+  error: DmDriverConfigParseYaml: event 6 rejected in state 13 at line 2, column 36 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [a]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  controller-compatible a
+input driver:\n  controller-compatibles: [<q*63>]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  controller-compatible qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+input driver:\n  controller-compatibles: [<q*64>]\n
+  error: __CopyControllerCompatible: compatible has length 64, the limit is 63
+  error: DmDriverConfigParseYaml: event 6 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [<q*300>]\n
+  error: __CopyControllerCompatible: compatible has length 300, the limit is 63
+  error: DmDriverConfigParseYaml: event 6 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [{a: 1}]\n
+  error: __ConsumeControllerCompatibles: controller compatible must be a string, event 9 in state 13
+  error: DmDriverConfigParseYaml: event 9 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: [{}]\n
+  error: __ConsumeControllerCompatibles: controller compatible must be a string, event 9 in state 13
+  error: DmDriverConfigParseYaml: event 9 rejected in state 13 at line 2, column 28 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  controller-compatibles: {}\n
+  error: __ConsumeControllerCompatibles: controller-compatibles must be a sequence, event 9 in state 12
+  error: DmDriverConfigParseYaml: event 9 rejected in state 12 at line 2, column 27 (-1)
+  refused, OS_EUNKNOWN
+
+# "clock-routes".
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {clock: ""}\n
+  error: __ParseRouteNumber: invalid clock route number 
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 4, column 15 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {clock: 1, clock: 1}\n
+  error: __RouteKey: clock route 0 repeats the key clock
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 4, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {clock: [1]}\n
+  error: __ConsumeClockRoutes: clock route number must be a scalar, event 7
+  error: DmDriverConfigParseYaml: event 7 rejected in state 17 at line 4, column 15 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {clock: {b: 1}}\n
+  error: __ConsumeClockRoutes: clock route number must be a scalar, event 9
+  error: DmDriverConfigParseYaml: event 9 rejected in state 17 at line 4, column 15 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {compatible: ""}\n
+  error: __CopyControllerCompatible: compatible has length 0, the limit is 63
+  error: DmDriverConfigParseYaml: event 6 rejected in state 16 at line 4, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {compatible: 1, compatible: 1}\n
+  error: __RouteKey: clock route 0 repeats the key compatible
+  error: DmDriverConfigParseYaml: event 6 rejected in state 16 at line 4, column 23 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {compatible: [1]}\n
+  error: __ConsumeClockRoutes: clock route compatible must be a string, event 7
+  error: DmDriverConfigParseYaml: event 7 rejected in state 16 at line 4, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {compatible: {b: 1}}\n
+  error: __ConsumeClockRoutes: clock route compatible must be a string, event 9
+  error: DmDriverConfigParseYaml: event 9 rejected in state 16 at line 4, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {controller-clock: 1, controller-clock: 1}\n
+  error: __RouteKey: clock route 0 repeats the key controller-clock
+  error: DmDriverConfigParseYaml: event 6 rejected in state 18 at line 4, column 29 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {controller-clock: 5x}\n
+  error: __ParseRouteNumber: invalid clock route number 5x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 18 at line 4, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {controller-clock: [1]}\n
+  error: __ConsumeClockRoutes: clock route number must be a scalar, event 7
+  error: DmDriverConfigParseYaml: event 7 rejected in state 18 at line 4, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {controller-clock: {b: 1}}\n
+  error: __ConsumeClockRoutes: clock route number must be a scalar, event 9
+  error: DmDriverConfigParseYaml: event 9 rejected in state 18 at line 4, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes:\n    - {x: 1}\n
+  error: __ConsumeClockRoutes: unexpected clock route key: x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 15 at line 4, column 8 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes: []\n  clock-routes: []\n
+  error: __ConsumeDriverKey: duplicate clock-routes list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 4, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes: [{address: 1, length: 1}]\n  clock-routes: [{address: 1, length: 1}]\n
+  error: __ConsumeClockRoutes: unexpected clock route key: address
+  error: DmDriverConfigParseYaml: event 6 rejected in state 15 at line 3, column 19 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes: [{class: 1}]\n  clock-routes: [{class: 1}]\n
+  error: __ConsumeClockRoutes: unexpected clock route key: class
+  error: DmDriverConfigParseYaml: event 6 rejected in state 15 at line 3, column 19 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes: [{compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}]\n
+  error: __ConsumeClockRoutes: more than 4 clock routes
+  error: DmDriverConfigParseYaml: event 9 rejected in state 14 at line 3, column 210 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  clock-routes: [{compatible: a, clock: 1, controller-clock: 2}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  clock-route a 1 to 2
+input driver:\n  clock-routes: *x\n
+  error: __UnexpectedEvent: unexpected event 5 in state 14.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 14 at line 2, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [a\n
+  error: __UnexpectedEvent: unexpected event 6 in state 14.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 14 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{*x : 1}]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 15.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 15 at line 2, column 19 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{? [a] : 1}]\n
+  error: __UnexpectedEvent: unexpected event 7 in state 15.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 15 at line 2, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{? {a: 1} : 1}]\n
+  error: __UnexpectedEvent: unexpected event 9 in state 15.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 15 at line 2, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{clock: *x}]\n
+  error: __ConsumeClockRoutes: clock route number must be a scalar, event 5
+  error: DmDriverConfigParseYaml: event 5 rejected in state 17 at line 2, column 26 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{clock: 1, clock: 2, compatible: a, controller-clock: 2}]\n
+  error: __RouteKey: clock route 0 repeats the key clock
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 2, column 29 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: *x}]\n
+  error: __ConsumeClockRoutes: clock route compatible must be a string, event 5
+  error: DmDriverConfigParseYaml: event 5 rejected in state 16 at line 2, column 31 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: a, clock: "", controller-clock: 2}]\n
+  error: __ParseRouteNumber: invalid clock route number 
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 2, column 41 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: a, clock: -1, controller-clock: 2}]\n
+  error: __ParseRouteNumber: invalid clock route number -1
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 2, column 41 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: a, clock: 010, controller-clock: 2}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  clock-route a 8 to 2
+input driver:\n  clock-routes: [{compatible: a, clock: 0x100000000, controller-clock: 2}]\n
+  error: __ParseRouteNumber: invalid clock route number 0x100000000
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 2, column 41 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: a, clock: 0xFFFFFFFF, controller-clock: 2}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  clock-route a 4294967295 to 2
+input driver:\n  clock-routes: [{compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}]\n
+  error: __ConsumeClockRoutes: more than 4 clock routes
+  error: DmDriverConfigParseYaml: event 9 rejected in state 14 at line 2, column 210 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}, {compatible: a, clock: 1, controller-clock: 2}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  clock-route a 1 to 2
+  clock-route a 1 to 2
+  clock-route a 1 to 2
+  clock-route a 1 to 2
+input driver:\n  clock-routes: [{compatible: a, clock: 5x, controller-clock: 2}]\n
+  error: __ParseRouteNumber: invalid clock route number 5x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 17 at line 2, column 41 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{compatible: <q*63>, clock: 1, controller-clock: 2}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  clock-route qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq 1 to 2
+input driver:\n  clock-routes: [{compatible: <q*64>, clock: 1, controller-clock: 2}]\n
+  error: __CopyControllerCompatible: compatible has length 64, the limit is 63
+  error: DmDriverConfigParseYaml: event 6 rejected in state 16 at line 2, column 31 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: [{controller-clock: *x}]\n
+  error: __ConsumeClockRoutes: clock route number must be a scalar, event 5
+  error: DmDriverConfigParseYaml: event 5 rejected in state 18 at line 2, column 37 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: {a: 1}\n
+  error: __ConsumeClockRoutes: unexpected clock route key: a
+  error: DmDriverConfigParseYaml: event 6 rejected in state 15 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: {compatible: a, clock: 1, controller-clock: 2}\n
+  error: __UnexpectedEvent: unexpected event 10 in state 14.
+  error: DmDriverConfigParseYaml: event 10 rejected in state 14 at line 3, column 1 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  clock-routes: {}\n
+  error: __ConsumeClockRoutes: clock route 0 lacks compatible, clock or controller-clock
+  error: DmDriverConfigParseYaml: event 10 rejected in state 15 at line 2, column 18 (-1)
+  refused, OS_EUNKNOWN
+
+# "register-windows".
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {address: 1, address: 1}\n
+  error: __ConsumeWindows: register window 0 repeats the key address
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 4, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {address: 5x}\n
+  error: __ParseWindowNumber: invalid register window number 5x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 4, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {address: [1]}\n
+  error: __ConsumeWindows: register window number must be a scalar, event 7
+  error: DmDriverConfigParseYaml: event 7 rejected in state 21 at line 4, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {address: {b: 1}}\n
+  error: __ConsumeWindows: register window number must be a scalar, event 9
+  error: DmDriverConfigParseYaml: event 9 rejected in state 21 at line 4, column 17 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {length: ""}\n
+  error: __ParseWindowNumber: invalid register window number 
+  error: DmDriverConfigParseYaml: event 6 rejected in state 22 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {length: 1, length: 1}\n
+  error: __ConsumeWindows: register window 0 repeats the key length
+  error: DmDriverConfigParseYaml: event 6 rejected in state 22 at line 4, column 19 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {length: [1]}\n
+  error: __ConsumeWindows: register window number must be a scalar, event 7
+  error: DmDriverConfigParseYaml: event 7 rejected in state 22 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {length: {b: 1}}\n
+  error: __ConsumeWindows: register window number must be a scalar, event 9
+  error: DmDriverConfigParseYaml: event 9 rejected in state 22 at line 4, column 16 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows:\n    - {x: 1}\n
+  error: __ConsumeWindows: unexpected register window key: x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 20 at line 4, column 8 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: "", length: 1}]\n
+  error: __ParseWindowNumber: invalid register window number 
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 3, column 32 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: -1, length: 1}]\n
+  error: __ParseWindowNumber: invalid register window number -1
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 3, column 32 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: -4096, length: 1}]\n
+  error: __ParseWindowNumber: invalid register window number -4096
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 3, column 32 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0, length: 0xFFFFFFFFFFFFFFFE}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  register-window 0x0, length 0xfffffffffffffffe
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0, length: 0xFFFFFFFFFFFFFFFF}]\n
+  error: __ParseWindowNumber: invalid register window number 0xFFFFFFFFFFFFFFFF
+  error: DmDriverConfigParseYaml: event 6 rejected in state 22 at line 3, column 43 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0x1000, length: 0x1000}, {address: 0x1000, length: 0x1000}, {address: 0x1000, length: 0x1000}]\n
+  error: __ConsumeWindows: more than 2 register windows
+  error: DmDriverConfigParseYaml: event 9 rejected in state 19 at line 3, column 92 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0x1000, length: 0x1000}, {address: 0x1000, length: 0x1000}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  register-window 0x1000, length 0x1000
+  register-window 0x1000, length 0x1000
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0x1000, length: 0}]\n
+  error: __CheckWindow: register window 0 at 0x1000 of 0x0 bytes is empty or wraps
+  error: DmDriverConfigParseYaml: event 10 rejected in state 20 at line 3, column 49 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0x10000000000000000, length: 1}]\n
+  error: __ParseWindowNumber: invalid register window number 0x10000000000000000
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 3, column 32 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0x10x, length: 1}]\n
+  error: __ParseWindowNumber: invalid register window number 0x10x
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 3, column 32 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0xFFFFFFFFFFFFF000, length: 0x1000}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  register-window 0xfffffffffffff000, length 0x1000
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 0xFFFFFFFFFFFFF000, length: 0x1001}]\n
+  error: __CheckWindow: register window 0 at 0xfffffffffffff000 of 0x1001 bytes is empty or wraps
+  error: DmDriverConfigParseYaml: event 10 rejected in state 20 at line 3, column 66 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 1, address: 2, length: 1}]\n
+  error: __ConsumeWindows: register window 0 repeats the key address
+  error: DmDriverConfigParseYaml: event 6 rejected in state 21 at line 3, column 35 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 1, length: 1}, {address: 1, length: 1}, {address: 1, length: 1}, {address: 1, length: 1}]\n
+  error: __ConsumeWindows: more than 2 register windows
+  error: DmDriverConfigParseYaml: event 9 rejected in state 19 at line 3, column 72 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 1, length: 1}]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  register-window 0x1, length 0x1
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{address: 1, length: 1}]\n  register-windows: [{address: 1, length: 1}]\n
+  error: __ConsumeDriverKey: duplicate register-windows list
+  error: DmDriverConfigParseYaml: event 6 rejected in state 5 at line 4, column 3 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  acpi-ids: [Z1]\n  register-windows: [{class: 1}]\n  register-windows: [{class: 1}]\n
+  error: __ConsumeWindows: unexpected register window key: class
+  error: DmDriverConfigParseYaml: event 6 rejected in state 20 at line 3, column 23 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  compatibles: [a]\n  register-windows: [{address: 0x1000, length: 0x1000}]\n
+  error: DmDriverConfigParseYaml: register-windows needs acpi-ids, only the ACPI device bus hands them over
+  refused, OS_EINVALPARAMS
+input driver:\n  register-windows: \n
+  error: __UnexpectedEvent: unexpected event 6 in state 19.
+  error: DmDriverConfigParseYaml: event 6 rejected in state 19 at line 2, column 20 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: *x\n
+  error: __UnexpectedEvent: unexpected event 5 in state 19.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 19 at line 2, column 21 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: []\n
+  error: __ConsumeWindows: register-windows is empty
+  error: DmDriverConfigParseYaml: event 8 rejected in state 19 at line 2, column 22 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: [{*x : 1}]\n
+  error: __UnexpectedEvent: unexpected event 5 in state 20.
+  error: DmDriverConfigParseYaml: event 5 rejected in state 20 at line 2, column 23 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: [{? [a] : 1}]\n
+  error: __UnexpectedEvent: unexpected event 7 in state 20.
+  error: DmDriverConfigParseYaml: event 7 rejected in state 20 at line 2, column 25 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: [{? {a: 1} : 1}]\n
+  error: __UnexpectedEvent: unexpected event 9 in state 20.
+  error: DmDriverConfigParseYaml: event 9 rejected in state 20 at line 2, column 25 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: [{address: *x}]\n
+  error: __ConsumeWindows: register window number must be a scalar, event 5
+  error: DmDriverConfigParseYaml: event 5 rejected in state 21 at line 2, column 32 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: [{address: 0x1000, length: 0x1000}]\n
+  error: DmDriverConfigParseYaml: register-windows needs acpi-ids, only the ACPI device bus hands them over
+  refused, OS_EINVALPARAMS
+input driver:\n  register-windows: [{address: 0x1000, length: 0x1000}]\n  acpi-ids: [Z1]\n
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x0
+  acpi-id Z1
+  register-window 0x1000, length 0x1000
+input driver:\n  register-windows: [{length: *x}]\n
+  error: __ConsumeWindows: register window number must be a scalar, event 5
+  error: DmDriverConfigParseYaml: event 5 rejected in state 22 at line 2, column 31 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: {a: 1}\n
+  error: __ConsumeWindows: unexpected register window key: a
+  error: DmDriverConfigParseYaml: event 6 rejected in state 20 at line 2, column 22 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: {address: 1, length: 1}\n
+  error: __UnexpectedEvent: unexpected event 10 in state 19.
+  error: DmDriverConfigParseYaml: event 10 rejected in state 19 at line 3, column 1 (-1)
+  refused, OS_EUNKNOWN
+input driver:\n  register-windows: {}\n
+  error: __CheckWindow: register window 0 lacks address or length
+  error: DmDriverConfigParseYaml: event 10 rejected in state 20 at line 2, column 22 (-1)
+  refused, OS_EUNKNOWN

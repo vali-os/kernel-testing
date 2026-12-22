@@ -1464,6 +1464,11 @@ __TestPciTranslatedRoute(void)
     CHECK(route.RouteKind == DmDmaRouteKindTranslated && route.CachePolicy == DmDmaCacheCoherent);
     CHECK(route.AddressLimit == 0xFFFFFFFFFFULL && route.Map.Count == 0);
     CHECK(route.Segment == 4 && route.RequesterId == 0x032E);
+    // The function is on the root bus, so its path is the function alone.
+    CHECK(route.RootBus == 3 && route.PathLength == 1 && route.Path[0] == 0x2E);
+    for (unsigned int i = 1; i < DMA_PCI_PATH_MAX; i++) {
+        CHECK(route.Path[i] == 0);
+    }
     CHECK(g_translatedReads != 0 && g_diagnosticCount == 0);
 
     // ACS reports source validation but it is off, so the function is refused
@@ -1494,6 +1499,89 @@ __TestPciTranslatedRoute(void)
 
     CHECK(DmDeviceDestroy(function.DeviceId) == OS_EOK);
     CHECK(DmDeviceDestroy(root.DeviceId) == OS_EOK);
+}
+
+/**
+ * The PCI path of a translated route: the root bus, one step for each bridge
+ * from the root down and the function as the last step. A function with more
+ * bridges above it than a path can hold is refused with one warning.
+ */
+static void
+__TestPciDmaPath(void)
+{
+    static const struct PciHostOperations operations = {
+        .Read = __ReadTranslatedConfig,
+        .Write = __WriteTranslatedConfig,
+        .GetDmaDescription = __TestTranslatedDmaRoute
+    };
+    PciNativeHeader_t header = { 0 };
+    PciHost_t host = {
+        .Identification = { .HostId = 23, .Segment = 4, .BusStart = 0x40, .BusEnd = 0x60 },
+        .Operations = &operations,
+        .IsExtended = 1
+    };
+    PciDevice_t root = { .Host = &host };
+    PciDevice_t bridges[DMA_PCI_PATH_MAX];
+    PciDevice_t function = { .Host = &host, .Bus = 0x50, .Slot = 5, .Function = 6 };
+    DmDmaDescription_t route;
+    DmDmaDescription_t before;
+    unsigned int depth;
+    unsigned int i;
+
+    // Every bridge reads as a Root Port with an ACS capability that reports no
+    // bits, so each of them passes the bridge rule and the ACS rule.
+    memset(g_translatedConfig, 0, sizeof(g_translatedConfig));
+    g_translatedConfig[0x00] = 0x34;
+    g_translatedConfig[0x01] = 0x12;
+    g_translatedConfig[0x06] = PCI_STATUS_CAPABILITIES_LIST;
+    g_translatedConfig[0x34] = 0x40;
+    g_translatedConfig[0x40] = PCI_CAPABILITY_ID_EXPRESS;
+    g_translatedConfig[0x42] = (PCI_EXPRESS_TYPE_ROOT_PORT << PCI_EXPRESS_TYPE_SHIFT) | 2;
+    g_translatedConfig[0x100] = PCI_EXTENDED_CAPABILITY_ID_ACS;
+    g_translatedConfig[0x102] = 0x01;
+
+    // Bridge i is on bus 0x40 + i, so the root bus is 0x40. It is function 1
+    // of device i + 1. The first bridge is directly below the root.
+    host.RootDevice = &root;
+    for (i = 0; i < DMA_PCI_PATH_MAX; i++) {
+        bridges[i] = (PciDevice_t) {
+            .Host = &host, .Parent = i == 0 ? &root : &bridges[i - 1],
+            .Bus = 0x40 + i, .Slot = i + 1, .Function = 1, .IsBridge = 1, .Header = &header
+        };
+    }
+    function.Parent = &bridges[0];
+    __CreateTranslatedFunction(&function);
+
+    // One bridge above the function, two, and so on up to the most that a path
+    // can hold.
+    for (depth = 1; depth < DMA_PCI_PATH_MAX; depth++) {
+        function.Parent = &bridges[depth - 1];
+        __CaptureDiagnostics();
+        memset(&route, 0xa5, sizeof(route));
+        CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_EOK);
+        CHECK(route.Segment == 4 && route.RequesterId == 0x502E);
+        CHECK(route.RootBus == 0x40 && route.PathLength == depth + 1);
+        for (i = 0; i < depth; i++) {
+            CHECK(route.Path[i] == (((i + 1) << 3) | 1));
+        }
+        CHECK(route.Path[depth] == 0x2E);
+        for (i = depth + 1; i < DMA_PCI_PATH_MAX; i++) {
+            CHECK(route.Path[i] == 0);
+        }
+        CHECK(g_diagnosticCount == 0);
+    }
+
+    // One bridge more than a path can hold.
+    function.Parent = &bridges[DMA_PCI_PATH_MAX - 1];
+    __CaptureDiagnostics();
+    before = route;
+    CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_ENOTSUPPORTED);
+    CHECK(!memcmp(&route, &before, sizeof(route)));
+    CHECK(__CountDiagnostics("4:80:5.6 gets no translated DMA, it has 8 bridges above it") == 1);
+    CHECK(__CountDiagnostics("__PciReadDmaPath") == 1);
+    g_captureDiagnostics = 0;
+
+    CHECK(DmDeviceDestroy(function.DeviceId) == OS_EOK);
 }
 
 // Ask for the message interrupt controller of a function, as the publish
@@ -1673,6 +1761,7 @@ main(void)
     __TestDescriptionsWithoutProviders();
     __TestPciProvider();
     __TestPciTranslatedRoute();
+    __TestPciDmaPath();
     __TestPciDriverLost();
     __TestPciStopDma();
     __TestPciInterruptController();
@@ -1683,6 +1772,7 @@ main(void)
     __TestDmaDescriptions();
     __TestDmaLeases();
     __TestRp1DmaLease();
+    __TestRp1DmaLeaseStop();
     __TestRp1ResourcePath();
     CHECK(g_devices.count == 0 && g_registryLocks == 0 && g_pciLocks == 0);
     CHECK(g_rp1LockDepth == 0);
@@ -1728,8 +1818,10 @@ void DmWaitingUnregisterBus(struct DmWaitingBusListener* listener)
 { (void)listener; }
 void DmWaitingNotifyOtherBuses(void* excludeContext)
 { (void)excludeContext; }
-int DmConsumerWaitingCheck(struct DmDependencyConsumer* consumer, enum DmWaitingLog log)
-{ (void)log; CHECK(consumer->PlanCount == 0); return 0; }
+int DmConsumerWaitingMark(struct DmDependencyConsumer* consumer, struct usched_mtx* busLock, enum DmWaitingLog log)
+{ (void)busLock; (void)log; CHECK(consumer->PlanCount == 0); return 0; }
+int DmConsumerIsWaiting(const struct DmDependencyConsumer* consumer, struct usched_mtx* busLock)
+{ (void)consumer; (void)busLock; CHECK(0); return 0; }
 void Rp1WaitingRelease(struct Rp1Bus* bus) { (void)bus; CHECK(0); }
 void Rp1WaitingReleaseCallback(void* context) { (void)context; CHECK(0); }
 

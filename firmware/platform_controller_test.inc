@@ -723,9 +723,9 @@ __ControllerMatchedDevices(struct PlatformBus* bus)
                 continue;
             }
             if (__NamesGpioLine(entry)) {
-                CHECK(entry->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(entry->DeviceId));
+                CHECK(entry->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(entry->DeviceId));
             } else {
-                CHECK(entry->Binding == PlatformBindingAllowed && DmDeviceIsBindable(entry->DeviceId));
+                CHECK(entry->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(entry->DeviceId));
             }
         }
     }
@@ -894,9 +894,10 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
     unsigned int                   lookups;
 
     // Devices wait for their missing owners. Devices without any stay bindable.
-    CHECK(held->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(held->DeviceId));
-    CHECK(never->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(never->DeviceId));
-    CHECK(mailbox->Binding == PlatformBindingAllowed && __FindCompatible(bus, "test,device")->Binding == PlatformBindingAllowed);
+    CHECK(held->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(held->DeviceId));
+    CHECK(never->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(never->DeviceId));
+    CHECK(mailbox->Consumer.Binding == DmConsumerBindingAllowed &&
+        __FindCompatible(bus, "test,device")->Consumer.Binding == DmConsumerBindingAllowed);
 
     // The wrappers reject bad masks without a request.
     CHECK(DeviceControllerEnable(mailbox->DeviceId, 0) == OS_EINVALPARAMS);
@@ -931,7 +932,8 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
     __ControllerJobsReset();
     g_controllerJobsFail = 1;
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(held->Binding == PlatformBindingWaiting && g_controllerJobCount == 0 && !DmDeviceIsBindable(held->DeviceId));
+    CHECK(held->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 0 &&
+        !DmDeviceIsBindable(held->DeviceId));
     g_controllerJobsFail = 0;
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
 
@@ -939,10 +941,11 @@ __ControllerRules(struct PlatformBus* bus, struct PlatformEntry* mailbox,
     // whose reset controller never gets an owner keeps waiting.
     __ControllerJobsReset();
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(held->Binding == PlatformBindingAllowed && g_controllerJobCount == 1 && !DmDeviceIsBindable(held->DeviceId));
+    CHECK(held->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 1 &&
+        !DmDeviceIsBindable(held->DeviceId));
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(held->DeviceId));
-    CHECK(never->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(never->DeviceId));
+    CHECK(never->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(never->DeviceId));
 
     // Enabling twice fails. The controller's device cannot stop while enabled.
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EEXISTS);
@@ -1583,7 +1586,9 @@ __ControllerDriverLost(struct PlatformEntry* mailbox, struct PlatformEntry* held
     CHECK(controller != NULL && controller->State == DmControllerWorking);
 
     CHECK(g_platformDeviceOperations.DriverLost != NULL && g_lockCount == 0);
+    g_lostConsumer = &mailbox->Consumer;
     g_platformDeviceOperations.DriverLost(mailbox);
+    g_lostConsumer = NULL;
     CHECK(g_lockCount == 0 && !DmConsumerIsBusy(&mailbox->Consumer));
     CHECK(mailbox->Consumer.Controller == controller && controller->State == DmControllerEnded);
     CHECK(mailbox->Consumer.Preparation == NULL);

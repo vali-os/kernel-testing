@@ -80,8 +80,7 @@ static oserr_t      g_iommuWaitStatus;
 static oserr_t      g_iommuRouteStatus;
 static int          g_iommuWaited;
 static unsigned int g_iommuRoutes;
-static uint32_t     g_iommuSegment;
-static uint16_t     g_iommuRequesterId;
+static OSDmaRequester_t g_iommuRequester;
 
 oserr_t
 DMAIOMMUStartWait(void)
@@ -92,17 +91,15 @@ DMAIOMMUStartWait(void)
 
 oserr_t
 ArchIommuResolvePci(
-    _In_  uint32_t         segment,
-    _In_  uint16_t         requesterId,
-    _Out_ DMAIOMMURoute_t* routeOut)
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMURoute_t*        routeOut)
 {
-    assert(g_iommuWaited && routeOut != NULL);
+    assert(g_iommuWaited && requester != NULL && routeOut != NULL);
     g_iommuRoutes++;
-    g_iommuSegment = segment;
-    g_iommuRequesterId = requesterId;
+    g_iommuRequester = *requester;
     if (g_iommuRouteStatus == OS_EOK) {
         routeOut->Unit = NULL;
-        routeOut->HardwareID = requesterId;
+        routeOut->HardwareID = requester->Id;
         routeOut->AddressLimit = UINT64_MAX;
     }
     return g_iommuRouteStatus;
@@ -395,6 +392,11 @@ static void
 __TestRouteFound(void)
 {
     const uint32_t                        units[] = { 0 };
+    // The path of the function is not known to the interrupt code, so it is
+    // left at zero.
+    const OSDmaRequester_t                requester = {
+        .Kind = DMA_REQUESTER_PCI, .Segment = SEGMENT, .Id = REQUESTER_A
+    };
     const struct InterruptMessageBackend* backend;
     InterruptControllerResource_t         resource = { 0 };
     uuid_t                                id;
@@ -405,7 +407,7 @@ __TestRouteFound(void)
     assert(__Create(REQUESTER_A, &id) == OS_EOK);
     assert(g_controllerCount == 1);
     __CheckController(id, REQUESTER_A, REQUESTER_A, 0);
-    assert(g_iommuRoutes == 1 && g_iommuSegment == SEGMENT && g_iommuRequesterId == REQUESTER_A);
+    assert(g_iommuRoutes == 1 && !memcmp(&g_iommuRequester, &requester, sizeof(requester)));
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG,
         "GICv3 ITS PCI function: segment=1 requester=0110 its=0 device-id=272 controller=1 doorbell=physical") == 1);
     assert(__Device(id)->DoorbellAddress == Arm64ItsDoorbellPhysical && g_doorbellLookups == 0);

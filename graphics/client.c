@@ -41,7 +41,8 @@ main(
     assert(status == OS_EOK && device.Backend == CTT_GRAPHICSBACKEND_TEST);
     assert(ctt_graphics_open(client, &call, device.DeviceId, device.CommonVersion, 0) == 0);
     assert(gracht_client_await(client, &call, GRACHT_AWAIT_ALL) == 0);
-    assert(ctt_graphics_open_result(client, &call, &status, &session) == 0);
+    assert(ctt_graphics_open_result(client, &call, &status, &session,
+        &(struct sys_grant_token) { 0 }) == 0);
     assert(status == OS_EOK);
 
     assert(ctt_graphics_create_context(client, &call, &session, 1, 0) == 0);

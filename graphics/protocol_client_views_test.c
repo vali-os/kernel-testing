@@ -135,9 +135,10 @@ __Open(
     struct ctt_graphicssessionref session;
     oserr_t status;
 
-    assert(ctt_graphics_open(peer->Client, &peer->Call, 1, 1, features) == 0);
+    assert(ctt_graphics_open(peer->Client, &peer->Call, 1, GRAPHICS_COMMON_VERSION, features) == 0);
     __Exchange(peer);
-    assert(ctt_graphics_open_result(peer->Client, &peer->Call, &status, &session) == 0);
+    assert(ctt_graphics_open_result(peer->Client, &peer->Call, &status, &session,
+        &(struct sys_grant_token) { 0 }) == 0);
     assert(status == OS_EOK);
     return session;
 }

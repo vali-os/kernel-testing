@@ -25,6 +25,8 @@ static FILE           g_stream;
 static FILE           g_cleanStream;
 static FILE*          g_flushed[MAX_FLUSHES];
 static unsigned int   g_flushCount;
+static int            g_enumerating;
+static int            g_uses;
 
 int*
 __errno(void)
@@ -53,15 +55,56 @@ dsfree(void* memory)
     free(memory);
 }
 
-hashtable_t*
-stdio_get_handles(void)
+// The real function holds the table lock while it calls match.
+stdio_handle_t*
+stdio_handle_find(int after, stdio_handle_matchfn match, unsigned int flags)
 {
-    return &g_handles;
+    struct stdio_object_entry* entry;
+    stdio_handle_t*            handle = NULL;
+    int                        iod;
+
+    CHECK(g_uses == 0);
+    g_enumerating = 1;
+    for (iod = after + 1; iod < 16 && handle == NULL; iod++) {
+        entry = hashtable_get(&g_handles, &(struct stdio_object_entry) { .id = iod });
+        if (entry != NULL && match(entry->handle, flags)) {
+            handle = entry->handle;
+            g_uses++;
+        }
+    }
+    g_enumerating = 0;
+    return handle;
+}
+
+void
+stdio_handle_release(stdio_handle_t* handle)
+{
+    if (handle == NULL) {
+        return;
+    }
+    CHECK(g_uses == 1);
+    g_uses--;
+}
+
+FILE*
+stdio_handle_stream(stdio_handle_t* handle)
+{
+    CHECK(g_uses == 1);
+    return handle->Stream;
+}
+
+void
+OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
+{
+    (void)level;
+    (void)format;
+    abort();
 }
 
 int
 fflush(FILE* stream)
 {
+    CHECK(!g_enumerating && g_uses == 1);
     CHECK(g_flushCount < MAX_FLUSHES);
     g_flushed[g_flushCount++] = stream;
     return 0;
@@ -99,12 +142,16 @@ usched_mtx_trylock(struct usched_mtx* mutex)
 }
 
 stdio_handle_t*
-stdio_handle_get(int iod)
+stdio_handle_acquire(int iod)
 {
     struct stdio_object_entry* entry;
 
     entry = hashtable_get(&g_handles, &(struct stdio_object_entry) { .id = iod });
-    return entry != NULL ? entry->handle : NULL;
+    if (entry == NULL) {
+        return NULL;
+    }
+    g_uses++;
+    return entry->handle;
 }
 
 unsigned int
@@ -168,6 +215,9 @@ main(void)
     // A modified stream, a stream without changes, and an event descriptor
     // without a stream.
     g_stream.Flags = _IOMOD;
+    g_streamHandle.IOD = 3;
+    g_cleanHandle.IOD = 4;
+    g_eventHandle.IOD = 5;
     g_streamHandle.Stream = &g_stream;
     g_cleanHandle.Stream = &g_cleanStream;
     g_eventHandle.Stream = NULL;
@@ -178,6 +228,7 @@ main(void)
     // fflush(NULL) flushes modified streams only.
     io_buffer_flush_all(_IOMOD);
     CHECK(g_flushCount == 1 && g_flushed[0] == &g_stream);
+    CHECK(g_uses == 0);
 
     // exit() flushes every stream with any flag set, and skips the event
     // descriptor. It used to read the flags of its NULL stream and crash the
@@ -190,6 +241,7 @@ main(void)
           (g_flushed[0] == &g_cleanStream && g_flushed[1] == &g_stream));
 
     test_buffer_sizes();
+    CHECK(g_uses == 0);
     hashtable_destroy(&g_handles);
     puts("io_buffer_flush_all: streams flushed, descriptors without a stream skipped passed");
     puts("io_buffer_allocate: file streams, other streams, strange and unbuffered streams sized passed");

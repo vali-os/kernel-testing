@@ -20,8 +20,8 @@ GraphicsTestOpenClient(
     memset(clientOut, 0, sizeof(*clientOut));
     clientOut->Caller.Principal = identity;
     clientOut->Caller.Endpoint = identity * 10;
-    assert(GraphicsSessionOpen(service, &clientOut->Caller, 1, 1, features,
-        &clientOut->Session) == OS_EOK);
+    assert(GraphicsSessionOpen(service, &clientOut->Caller, 1, GRAPHICS_COMMON_VERSION, features,
+        &clientOut->Session, &(GrantToken_t) { 0 }) == OS_EOK);
     for (i = 0; i < 2; i++) {
         assert(GraphicsContextCreate(service, &clientOut->Caller, &clientOut->Session,
             i + 1, 0, &clientOut->Contexts[i]) == OS_EOK);

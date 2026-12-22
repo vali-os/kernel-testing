@@ -53,6 +53,12 @@ enum __DeviceEventsState {
     __DeviceEventsSent
 };
 
+// Whether the graphics service stand-in has a session of the module.
+enum __GraphicsSession {
+    __GraphicsSessionNone = 0,
+    __GraphicsSessionOpen
+};
+
 // How far the pixel valve interrupt line is set up.
 enum __LineState {
     __LineUnused = 0,
@@ -105,6 +111,11 @@ struct __Host {
     enum __DeviceEventsState DeviceEvents;
     uuid_t                   GraphicsDeviceId;
     uuid_t                   GraphicsDriverId;
+    enum __GraphicsSession   GraphicsSession;
+    uint64_t                 GraphicsGeneration;
+    enum ModuleHostTokenState GraphicsToken;
+    bool                     BadSessionToken;
+    uint32_t                 GraphicsHandles;
     oserr_t                  OpenAnswer;
     oserr_t                  OpenProgressAnswer;
     oserr_t                  CloseAnswer;
@@ -1092,7 +1103,12 @@ BcmDisplayFixedMode1080p60(void)
 // The session reference the graphics service stand-in hands out.
 #define __SESSION_DEVICE_GENERATION 5U
 #define __SESSION_SLOT              1U
-#define __SESSION_GENERATION        9U
+
+// The first export ID of the session tokens of the graphics service, and the
+// first ID of the handles their imports give. Each session adds its
+// generation.
+#define __GRAPHICS_TOKEN_BASE  7800U
+#define __GRAPHICS_HANDLE_BASE 7900U
 
 // The export ID of the record token open_progress gives.
 #define __RECORD_EXPORT_ID 900U
@@ -1138,6 +1154,24 @@ ModuleHostSetGraphicsAnswer(enum ModuleHostCall call, oserr_t status)
     } else {
         g_host.CloseAnswer = status;
     }
+}
+
+void
+ModuleHostRestartGraphics(void)
+{
+    g_host.GraphicsSession = __GraphicsSessionNone;
+}
+
+void
+ModuleHostSetBadSessionToken(void)
+{
+    g_host.BadSessionToken = true;
+}
+
+uint32_t
+ModuleHostGraphicsHandles(void)
+{
+    return g_host.GraphicsHandles;
 }
 
 void
@@ -1408,26 +1442,89 @@ ctt_graphics_open(gracht_client_t* client, struct gracht_message_context* contex
 {
     (void)client;
     assert(DeviceId == g_host.GraphicsDeviceId);
-    assert(Version == 1U && RequiredFeatures == (UINT64_C(1) << 4));
+    assert(Version == 2U && RequiredFeatures == (UINT64_C(1) << 4));
     return __Record(HostGraphicsOpen, __Destination(context)) == OS_EOK ? 0 : -1;
+}
+
+// The token of the current session of the graphics service, as its module
+// makes it for the security group of the display module.
+static GrantToken_t
+__GraphicsSessionToken(void)
+{
+    GrantToken_t token = { 0 };
+
+    token.Version = GRANT_TOKEN_VERSION;
+    token.ExportGlobalHandleID = __GRAPHICS_TOKEN_BASE + (uuid_t)g_host.GraphicsGeneration;
+    token.ControlHandleID = token.ExportGlobalHandleID;
+    token.Options.ResourceType = GrantTokenResourceTypeProvider;
+    token.Options.TargetType = GrantTokenTargetTypeSpecific;
+    token.Options.TargetGlobalHandleID = 0x5500U;
+    token.Options.Flags = GrantTokenFlagsSingleUse;
+    memset(token.Secret, 0x33, sizeof(token.Secret));
+    return token;
 }
 
 int
 ctt_graphics_open_result(gracht_client_t* client, struct gracht_message_context* context, oserr_t* Status_out,
-                         struct ctt_graphicssessionref* Session_out)
+                         struct ctt_graphicssessionref* Session_out, struct sys_grant_token* Token_out)
 {
+    GrantToken_t token;
+
     (void)client;
     if (__Record(HostGraphicsOpenResult, __Destination(context)) != OS_EOK) {
         return -1;
     }
     *Status_out = g_host.OpenAnswer;
     memset(Session_out, 0, sizeof(*Session_out));
+    memset(Token_out, 0, sizeof(*Token_out));
     if (g_host.OpenAnswer == OS_EOK) {
+        if (g_host.GraphicsSession == __GraphicsSessionNone) {
+            g_host.GraphicsSession = __GraphicsSessionOpen;
+            g_host.GraphicsGeneration++;
+            g_host.GraphicsToken = HostTokenActive;
+        }
+        token = __GraphicsSessionToken();
+        assert(__ToSysGrantToken(&token, Token_out) == OS_EOK);
+        if (g_host.BadSessionToken) {
+            g_host.BadSessionToken = false;
+            Token_out->version++;
+        }
         Session_out->DeviceGeneration = __SESSION_DEVICE_GENERATION;
         Session_out->Slot = __SESSION_SLOT;
-        Session_out->Generation = __SESSION_GENERATION;
+        Session_out->Generation = g_host.GraphicsGeneration;
     }
     return 0;
+}
+
+oserr_t
+OSHandleImport(const GrantToken_t* token, OSHandle_t* handleOut)
+{
+    GrantToken_t expected = __GraphicsSessionToken();
+    oserr_t      status;
+
+    status = __Record(HostGraphicsHandleImport, token->ExportGlobalHandleID);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // GrantTokenImport: the record and every field, then the status. A
+    // session that ended took its token with it.
+    if (g_host.GraphicsSession != __GraphicsSessionOpen || token->Version != expected.Version ||
+        token->ExportGlobalHandleID != expected.ExportGlobalHandleID ||
+        token->ControlHandleID != expected.ControlHandleID ||
+        memcmp(&token->Options, &expected.Options, sizeof(expected.Options)) != 0 ||
+        memcmp(token->Secret, expected.Secret, sizeof(expected.Secret)) != 0) {
+        return OS_EINVALPARAMS;
+    }
+    if (g_host.GraphicsToken != HostTokenActive) {
+        return OS_ECANCELLED;
+    }
+    g_host.GraphicsToken = HostTokenUsed;
+    g_host.GraphicsHandles++;
+    memset(handleOut, 0, sizeof(*handleOut));
+    handleOut->ID = __GRAPHICS_HANDLE_BASE + (uuid_t)g_host.GraphicsGeneration;
+    handleOut->Type = OSHANDLE_NULL;
+    return OS_EOK;
 }
 
 static void
@@ -1435,7 +1532,8 @@ __CheckSession(const struct ctt_graphicssessionref* Session)
 {
     assert(Session->DeviceGeneration == __SESSION_DEVICE_GENERATION);
     assert(Session->Slot == __SESSION_SLOT);
-    assert(Session->Generation == __SESSION_GENERATION);
+    assert(g_host.GraphicsSession == __GraphicsSessionOpen);
+    assert(Session->Generation == g_host.GraphicsGeneration);
 }
 
 int
@@ -1499,6 +1597,9 @@ ctt_graphics_close_result(gracht_client_t* client, struct gracht_message_context
         return -1;
     }
     *Status_out = g_host.CloseAnswer;
+    if (g_host.CloseAnswer == OS_EOK) {
+        g_host.GraphicsSession = __GraphicsSessionNone;
+    }
     return 0;
 }
 
@@ -2051,6 +2152,22 @@ OSHandleRelease(OSHandle_t* handle)
     oserr_t                    status;
 
     if (handle == NULL || handle->ID == UUID_INVALID) {
+        return OS_EOK;
+    }
+    if (handle->ID > __GRAPHICS_HANDLE_BASE &&
+        handle->ID <= __GRAPHICS_HANDLE_BASE + g_host.GraphicsGeneration) {
+        status = __Record(HostGraphicsHandleRelease, handle->ID - __GRAPHICS_HANDLE_BASE);
+        if (status != OS_EOK) {
+            return status;
+        }
+
+        // The graphics service ends the session of a closed handle.
+        if (handle->ID == __GRAPHICS_HANDLE_BASE + g_host.GraphicsGeneration) {
+            g_host.GraphicsSession = __GraphicsSessionNone;
+        }
+        assert(g_host.GraphicsHandles != 0);
+        g_host.GraphicsHandles--;
+        handle->ID = UUID_INVALID;
         return OS_EOK;
     }
     status = __Record(HostHandleRelease, handle->ID);

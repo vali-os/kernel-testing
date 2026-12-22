@@ -1299,7 +1299,7 @@ __wrap_DMAManagerReportFault(
 }
 
 // The warnings of the worker. The runner routes WARNING to this function
-// only in iommu-faults.c.
+// only in faults.c.
 static char         g_workerWarnings[__WORKER_LINES][256];
 static unsigned int g_workerWarningCount;
 
@@ -1336,7 +1336,7 @@ static unsigned int
 __CountWorkerErrors(void)
 {
     return __CountErrors("__PollUnit:") + __CountErrors("__HandleUnitFailure:") +
-        __CountErrors("__ReportRecord:") + __CountErrors("DMAIOMMUFaultWorkerRun:");
+        __CountErrors("__ReportRecord:") + __CountErrors("__RunWorker:");
 }
 
 // Checks that warning number line of the worker starts with prefix and
@@ -1857,7 +1857,7 @@ __TestWorkerThread(
     }
     assert(g_sleepCalls == 3);
     __CheckWorkerPolls(__MixedV3, 3, 3);
-    assert(__CountErrors("DMAIOMMUFaultWorkerRun: sleeping between two rounds failed") == 1);
+    assert(__CountErrors("__RunWorker: sleeping between two rounds failed") == 1);
     assert(__CountWorkerErrors() == 1);
 }
 

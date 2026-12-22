@@ -28,8 +28,8 @@ with tempfile.TemporaryDirectory(prefix='vali-stdio-flush-') as directory:
             # The old check read the flags of every descriptor's stream, also
             # when the descriptor had none.
             ('descriptor without a stream flushed',
-             'if (object->Stream != NULL && (object->Stream->Flags & flags)) {',
-             'if (object->Stream->Flags & flags) {'),
+             'return handle->Stream != NULL && (handle->Stream->Flags & flags) != 0;',
+             'return (handle->Stream->Flags & flags) != 0;'),
             ('file stream gets BUFSIZ',
              '        return FILE_STREAM_BUFFER_SIZE;\n',
              '        return BUFSIZ;\n'),

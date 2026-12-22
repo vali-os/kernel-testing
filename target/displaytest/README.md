@@ -9,7 +9,7 @@ python3 testing/sdtransfer_image.py --program displaytest \
 ```
 
 A service gets no command line, so `--arguments` builds the mode into the
-program as the text `DISPLAYTEST_ARGUMENTS`. There are four modes.
+program as the text `DISPLAYTEST_ARGUMENTS`. There are five modes.
 
 In every mode the reply of `open` carries the token of the session handle
 (`docs/display-session-end-design.md`). The program imports it at once and
@@ -25,6 +25,12 @@ A token that cannot be converted ends the run with `displaytest: FAIL
 converting the session token of export <id>: <status>`, a failed import with
 `displaytest: FAIL OSHandleImport of the session token of export <id>:
 <status>`. In both cases the program then closes the session again.
+
+The modes that use the GPU open a graphics session as well, whose reply of
+`open` carries a session handle too. The V3D board test code imports it and
+closes it after the session. Its line is `<prefix>: open-session: ok, session
+handle <id> imported`. A handle that cannot be imported fails the run at
+`open-session`.
 
 ## color-bars (the default)
 
@@ -327,9 +333,9 @@ A failure ends with one `FAIL` line that names the case:
 - `displaytest: FAIL session-end case <case>: no child_exited for process
   <id> within 40 s: <status>`. processd never reported the child's end.
 - `displaytest: FAIL session-end case exit: the child ended with exit code
-  <n>, not with exit(0) after its picture` and `displaytest: FAIL
+  <n>, not with exit(0) after its last step` and `displaytest: FAIL
   session-end case crash: the child ended with exit code <n> and no crash
-  report, not with abort() after its picture`. The child failed before its
+  report, not with abort() after its last step`. The child failed before its
   picture, and its own `displaytest-child: FAIL` line says why.
 - `displaytest: FAIL session-end case <case>: the control session of the
   child still lived <n> ms after it ended`. The display module did not end
@@ -359,3 +365,96 @@ program does not open before `child_exited`, the pause and the limit of the
 tries, every `FAIL` line, the child's end of each case and its command line.
 It cannot show that processd reports a crash, that the kernel closes the
 child's handles, or that the display module ends the session.
+
+## graphics-end
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments graphics-end \
+    --build build/rpi4 --output build/rpi4-displaytest-graphics-end.img
+```
+
+This mode checks stage 4 of `docs/display-session-end-design.md`: the
+graphics session of a client that ends without `close` goes with everything
+it held. It runs on the Raspberry Pi 4 and on the Compute Module 5, and not
+in QEMU, which has neither a scaler nor a V3D.
+
+What it observes: a grant token has one live import in the whole graphics
+service. A second `import_buffer` of the same token answers `OS_EBUSY`, in any
+session, until the storage of the first import is gone, which needs its
+buffer, its mapping and so its session to be gone. The child imports the
+image and never releases it. So the program can import the image only when
+the service ended the child's session.
+
+1. The program opens the display, shows image 0 solid red, paints image 1
+   green and asks the display module for its shared token (`share_image`).
+2. Case `exit`. It starts a second process of itself, the child, with the
+   arguments `--api-path /service/displaytest-graphics-child-<case>
+   --graphics-end-child <case> --image-token <token>`. The token is written as
+   the hexadecimal digits of its 13 words. The child needs no capability: it
+   talks to `deviced` and to the graphics driver only. So the program needs no
+   `grant-control`, and the image of this mode holds `displaytest.yaml` as the
+   other modes do.
+3. The child finds the graphics driver, opens a graphics session, imports its
+   session handle, imports the image, maps it for the GPU, creates a buffer of
+   1 MiB and ends with `exit(0)`, without a release or `close` and with its
+   handle open.
+4. The program waits for `child_exited` (40 seconds at most) and checks that
+   the child exited with code 0 and no crash report. A child that failed
+   before its import ends with `exit(1)`, so the case fails and the import
+   below cannot pass for the wrong reason.
+5. The program opens a graphics session and tries to import the image every
+   20 ms, while `import_buffer` answers `EBUSY`, for 3 seconds at most. Then
+   it closes its session and its handle, so the next child can import.
+6. Case `crash`: the same, but the child ends with `abort()`, and
+   `child_exited` must say `crashed`.
+7. The program shows image 1.
+
+Expected serial log lines on success, in this order. The lines of the child
+come from another process and can come between the program's lines.
+
+```text
+displaytest: starting, arguments "graphics-end"
+displaytest: image 0 (solid red) presented
+displaytest: image 1 shared, token export <id>
+displaytest: found graphics device <id> on driver <id>
+displaytest: graphics-end case exit: starting the child
+displaytest: started the child as process <id>, group <id>
+displaytest: found graphics device <id> on driver <id>
+displaytest-graphics-child: case exit: starting
+displaytest-graphics-child: describe-device: ...
+displaytest-graphics-child: open-session: ok, session handle <id> imported
+displaytest-graphics-child: describe-gpu: ...
+displaytest-graphics-child: case exit: image imported and mapped, ending with exit(0) and without close
+graphics: session <n> ends, its client closed the session handle
+displaytest: graphics-end case exit: processd reported the end of the child: exit code 0, exited
+displaytest-graphics-end: open-session: ok, session handle <id> imported
+displaytest: graphics-end case exit: image imported <n> ms after the child ended (<n> tries), the session of the child is gone
+displaytest-graphics-end: release: session ok
+displaytest: graphics-end case crash: starting the child
+...
+displaytest-graphics-child: case crash: image imported and mapped, ending with abort() and without close
+graphics: session <n> ends, its client closed the session handle
+displaytest: graphics-end case crash: processd reported the end of the child: exit code <n>, crashed
+...
+displaytest: graphics-end case crash: image imported <n> ms after the child ended (<n> tries), the session of the child is gone
+displaytest-graphics-end: release: session ok
+displaytest: PASS graphics-end: the graphics session of a child that ended by exit and by a crash is gone
+displaytest: image 1 (solid green) presented
+```
+
+The `graphics:` lines come from the graphics core in the V3D module and can
+come before or after the `child_exited` line. The screen shows red during the
+cases and green after the pass.
+
+A failure ends with one `FAIL` line that names the case. `displaytest: FAIL
+graphics-end case <case>: the import of the child still lived <n> ms after it
+ended` is the line a graphics service without the session handle gives. The
+others name the call that failed, as in the session-end mode, or are lines of
+the V3D board test code with the prefixes above.
+
+The host test `graphics-displaytest-graphics-end` (`testing/graphics`) runs
+`graphics_end.c` unchanged against the V3D module on the register model, the
+child with a connection of its own. The child's handle is closed some pauses
+after its end, and the program's import must be refused until then. It cannot
+show that processd starts the child without capabilities and reports its end,
+or that the kernel closes the handles of a process that ended.

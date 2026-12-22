@@ -1187,9 +1187,8 @@ main(
         "driver:\n  compatibles: snps,dwc3\n", "driver:\n  compatibles: []\n",
         "driver:\n  compatibles: [\"\"]\n", "driver:\n  compatibles: [ok]\n  compatibles: [again]\n",
         "driver:\n  compatibles: [\"bad\\0tail\"]\n", "driver:\n  compatibles: [broken\n",
-        // A vendor and a resource that are still being built when parsing stops.
-        "driver:\n  vendors:\n    - 0x1af4: {}\n",
-        "driver:\n  resources:\n    - {type: 1, bogus: 2}\n"
+        // A vendor that is still being built when parsing stops.
+        "driver:\n  vendors:\n    - 0x1af4: {}\n"
     };
     // A vendor mapping without a key, with a second key or with a scalar
     // value, and a product sequence that comes before the vendor key.

@@ -64,10 +64,20 @@ mutations=(
     "            return OS_ENOTSUPPORTED;"
     "stop with an interrupt source held"
     "bus/rp1/child-resources.c"
-    "    if (__Rp1ChildInUse(child)) {
-        WARNING(\"__StageCheckIdle"
+    "    if (holdsSource) {"
+    "    if (0) {"
+    "DMA and interrupts keep the preparation of a child without owned entries"
+    "bus/rp1/child-resources.c"
+    "    if (!__Rp1ChildHasOwnedEntries(child)) {
+        return 0;"
     "    if (0) {
-        WARNING(\"__StageCheckIdle"
+        return 0;"
+    "stop of a child in use not refused"
+    "dependency/consumer/prepare.c"
+    "        if (inUse) {
+            WARNING(\"DmConsumerSetStage"
+    "        if (0) {
+            WARNING(\"DmConsumerSetStage"
     "another process accepted"
     "dependency/consumer/prepare.c"
     "    if (consumer->Preparation != NULL && consumer->Preparation->Principal != principal) {"
@@ -118,14 +128,72 @@ mutations=(
     "bus/rp1/child-resources.c"
     "#define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS)"
     "#define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_FIRMWARE)"
+    "I2C kind accepted"
+    "bus/rp1/child-resources.c"
+    "#define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS)"
+    "#define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_I2C)"
     "owners of the plan not asked by the RP1 waiting release"
-    "bus/rp1/waiting.c"
-    "DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNone)"
+    "dependency/consumer/waiting.c"
+    "DmConsumerWaitingCheck(consumer, DmWaitingLogNone)"
     "0"
     "publication does not use the waiting check"
     "bus/rp1/publish.c"
-    "    if (DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNotice)) {"
+    "    waiting = DmConsumerWaitingMark(&child->Consumer, &child->Bus->Lock, DmWaitingLogNotice);"
+    "    waiting = 0;"
+    "waiting child not named at NOTICE level"
+    "bus/rp1/publish.c"
+    "&child->Bus->Lock, DmWaitingLogNotice);"
+    "&child->Bus->Lock, DmWaitingLogTrace);"
+    "owner of a child that has no ID yet ignored"
+    "bus/rp1/publish.c"
+    "    if (DmConsumerIsWaiting(&child->Consumer, &child->Bus->Lock)) {"
+    "    if (1) {"
+    "child that still waits bound after its publication"
+    "bus/rp1/publish.c"
+    "    if (DmConsumerIsWaiting(&child->Consumer, &child->Bus->Lock)) {"
     "    if (0) {"
+    "RP1 waiting callback runs while the bus shuts down"
+    "bus/rp1/waiting.c"
+    "    if (!Rp1BusIsShuttingDown(bus)) {"
+    "    if (1) {"
+    "child marked without the bus lock"
+    "dependency/consumer/waiting.c"
+    "    usched_mtx_lock(busLock);
+
+    // The check asks"
+    "    // The check asks"
+    "mark of a waiting child not kept"
+    "dependency/consumer/waiting.c"
+    "    consumer->Binding = waiting ? DmConsumerBindingWaiting : DmConsumerBindingAllowed;"
+    "    consumer->Binding = DmConsumerBindingAllowed;"
+    "marked child read as not waiting"
+    "dependency/consumer/waiting.c"
+    "    waiting = consumer->Binding == DmConsumerBindingWaiting;"
+    "    waiting = 0;"
+    "child that is not marked released"
+    "dependency/consumer/waiting.c"
+    "consumer->Binding != DmConsumerBindingWaiting || "
+    ""
+    "job queued for a child without an ID"
+    "dependency/consumer/waiting.c"
+    "    if (deviceId == UUID_INVALID) {"
+    "    if (0) {"
+    "child without a binding job no longer waits"
+    "dependency/consumer/waiting.c"
+    "              deviceId);
+        return;
+    }"
+    "              deviceId);
+    }"
+    "released child keeps its mark"
+    "dependency/consumer/waiting.c"
+    "__BusName(consumer), consumer->Name);
+    consumer->Binding = DmConsumerBindingAllowed;"
+    "__BusName(consumer), consumer->Name);"
+    "release logged for the platform bus"
+    "dependency/consumer/waiting.c"
+    "    return consumer->BusName != NULL ? consumer->BusName : \"Platform\";"
+    "    return \"Platform\";"
     "pins applied in reverse order"
     "dependency/controller/pins-owner.c"
     "        const struct FdtPinSetting* setting = &state->State.Pins[i];"
@@ -140,10 +208,12 @@ mutations=(
     "            cleanup = OS_EOK;"
     "users of pin states not counted as controller users"
     "dependency/controller/controller.c"
-    "    users = controller->GpioUsers + DmGpioLinesUsers(controller);
+    "    uint32_t users = controller->GpioUsers + DmGpioLinesUsers(controller);
+
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);"
-    "    users = controller->GpioUsers + DmGpioLinesUsers(controller);
+    "    uint32_t users = controller->GpioUsers + DmGpioLinesUsers(controller);
+
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += 0;"
     "controller enable while the bus shuts down"
@@ -225,10 +295,10 @@ mutations=(
     "dependency/controller/controller.c"
     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);
     }
-    return users != 0;"
+    return users;"
     "        users += 0;
     }
-    return users != 0;"
+    return users;"
     "destroy releases the children before the controller ends"
     "bus/rp1/rp1.c"
     "    __Rp1EndControllers(bus);
@@ -289,9 +359,9 @@ mutations=(
     ""
     "child dependencies released under the dependency lock"
     "bus/rp1/child-resources.c"
-    "        // held for them. No request of the child runs any more.
+    "        // here, and their release sends nothing to a driver.
         status = DmConsumerRelease(&child->Consumer);"
-    "        // held for them. No request of the child runs any more.
+    "        // here, and their release sends nothing to a driver.
         DmDependencyLock();
         status = DmConsumerRelease(&child->Consumer);
         DmDependencyUnlock();"
@@ -315,41 +385,52 @@ mutations=(
     "    .Control = __Rp1BusControl
 "
     "lost driver cleanup skips the request gate"
-    "bus/rp1/child.c"
-    "    status = DmConsumerRequestBegin(&child->Consumer, &bus->Lock, &bus->Idle, __Rp1CheckDriverLost, child);
-    if (status != OS_EOK) {
-        ERROR(\"__Rp1BusDriverLost: device %u could not be marked busy, its driver's setup stays (%u)\",
-              child->DeviceId, status);
-        return;
-    }
-"
-    "    (void)status;
-"
+    "dependency/consumer/requests.c"
+    "    status = DmConsumerRequestBegin(consumer, rules->Lock, rules->Idle, NULL, NULL);"
+    "    status = OS_EOK;"
     "lost driver cleanup keeps the controller"
-    "bus/rp1/child.c"
+    "dependency/consumer/requests.c"
     "    // No more requests go to the ended driver.
     DmDependencyLock();
-    DmControllerEnd(&child->Consumer);
+    DmControllerEnd(consumer);
 "
     "    // No more requests go to the ended driver.
     DmDependencyLock();
 "
     "lost driver cleanup keeps the interrupt sources"
-    "bus/rp1/child.c"
-    "    Rp1RuntimeReleaseChildSources(child);
+    "dependency/consumer/requests.c"
+    "    rules->ReleaseInterrupts(rules->Stage.Context);
 "
     ""
     "interrupt sources of a lost driver released without the bus lock"
-    "bus/rp1/child.c"
-    "    usched_mtx_lock(&bus->Lock);
+    "bus/rp1/child-resources.c"
+    "    usched_mtx_lock(&child->Bus->Lock);
     Rp1RuntimeReleaseChildSources(child);
-    usched_mtx_unlock(&bus->Lock);"
+    usched_mtx_unlock(&child->Bus->Lock);"
     "    Rp1RuntimeReleaseChildSources(child);"
     "lost driver cleanup keeps the preparation"
-    "bus/rp1/child.c"
-    "    Rp1ChildPreparationEnd(child);
+    "dependency/consumer/requests.c"
+    "    DmConsumerPreparationEnd(consumer, &rules->Stage);
 "
     ""
+    "interrupt sources of a lost driver released after its preparation"
+    "dependency/consumer/requests.c"
+    "    rules->ReleaseInterrupts(rules->Stage.Context);
+    DmConsumerPreparationEnd(consumer, &rules->Stage);
+"
+    "    DmConsumerPreparationEnd(consumer, &rules->Stage);
+    rules->ReleaseInterrupts(rules->Stage.Context);
+"
+    "users of a lost driver's child asked for under the dependency lock"
+    "dependency/consumer/prepare.c"
+    "    inUse = checks->InUse(checks->Context);
+    if (inUse) {
+        ERROR"
+    "    DmDependencyLock();
+    inUse = checks->InUse(checks->Context);
+    DmDependencyUnlock();
+    if (inUse) {
+        ERROR"
     "release of the sources stops at the first failure"
     "bus/rp1/runtime-source.c"
     "\"stays reserved (%u)\", child->DeviceId, i, request.Allocation, principal, status);
@@ -368,11 +449,19 @@ mutations=(
     "    if (status != OS_EOK) {
         if (source->State != Rp1SourceUnattached"
     "lost driver preparation released while a source or DMA uses the child"
+    "dependency/consumer/prepare.c"
+    "    if (inUse) {
+        ERROR"
+    "    if (0) {
+        ERROR"
+    "stop with a DMA lease held"
     "bus/rp1/child-resources.c"
-    "        inUse = __Rp1ChildHasOwnedEntries(child) && __Rp1ChildInUse(child);
-        references"
-    "        inUse = 0;
-        references"
+    "    if (DmDeviceDmaInUse(child->DeviceId)) {"
+    "    if (0) {"
+    "runtime removed with a DMA lease held"
+    "bus/rp1/runtime.c"
+    "        if (Rp1ChildHoldsDependencies(child) || DmDeviceDmaInUse(child->DeviceId)) {"
+    "        if (Rp1ChildHoldsDependencies(child)) {"
     "GPIO line entry of a child acquires no user"
     "dependency/controller/gpio.c"
     "    } else {
@@ -383,25 +472,66 @@ mutations=(
     "dependency/consumer/requests.c"
     "        case OSIOCTLREQUEST_GPIO_LINE:"
     "        case OSIOCTLREQUEST_GPIO_LINE + 1:"
-    "firmware node depth not passed on"
-    "bus/rp1/child-resources.c"
-    "        child->Firmware.NodeOffset,
+    "firmware node request not routed"
+    "dependency/consumer/requests.c"
+    "        case OSIOCTLREQUEST_FIRMWARE_NODE:"
+    "        case OSIOCTLREQUEST_FIRMWARE_NODE + 1:"
+    "firmware node buffer of another size accepted"
+    "dependency/consumer/requests.c"
+    "    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {"
+    "    if (buffer == NULL) {"
+    "bytes of the driver kept behind the firmware node"
+    "dependency/consumer/requests.c"
+    "    memset(&request->Data[0], 0, sizeof(request->Data));
+"
+    ""
+    "firmware node outside the device answered"
+    "dependency/consumer/requests.c"
+    "        consumer->Node,
         request->Depth,"
-    "        child->Firmware.NodeOffset,
+    "        0,
+        request->Depth,"
+    "firmware node offset not passed on"
+    "dependency/consumer/requests.c"
+    "        request->Offset,
+        &request->Data[0],"
+    "        0,
+        &request->Data[0],"
+    "firmware node refused before prepare"
+    "dependency/consumer/requests.c"
+    "            return __RequestFirmwareNode(consumer, deviceId, buffer, length);"
+    "            if (!DmConsumerIsPrepared(consumer)) {
+                return OS_EBUSY;
+            }
+            return __RequestFirmwareNode(consumer, deviceId, buffer, length);"
+    "firmware node refused while the removal of the bus is prepared"
+    "dependency/consumer/requests.c"
+    "            return __RequestFirmwareNode(consumer, deviceId, buffer, length);"
+    "            if (__RequireRunningBus(rules, deviceId, \"firmware node request\") != OS_EOK) {
+                return OS_EBUSY;
+            }
+            return __RequestFirmwareNode(consumer, deviceId, buffer, length);"
+    "firmware node depth not passed on"
+    "dependency/consumer/requests.c"
+    "        consumer->Node,
+        request->Depth,"
+    "        consumer->Node,
         0,"
     "lost driver supply choices kept"
-    "bus/rp1/child-resources.c"
-    "    DmConsumerSupplyChoicesClear(&child->Consumer);
+    "dependency/consumer/prepare.c"
+    "    DmConsumerSupplyChoicesClear(consumer);
 "
     ""
     "lost driver preparation released under the dependency lock"
-    "bus/rp1/child-resources.c"
-    "        // held for them.
-        status = DmConsumerRelease(&child->Consumer);"
-    "        // held for them.
-        DmDependencyLock();
-        status = DmConsumerRelease(&child->Consumer);
-        DmDependencyUnlock();"
+    "dependency/consumer/prepare.c"
+    "    status = DmConsumerRelease(consumer);
+    if (status != OS_EOK) {
+        ERROR"
+    "    DmDependencyLock();
+    status = DmConsumerRelease(consumer);
+    DmDependencyUnlock();
+    if (status != OS_EOK) {
+        ERROR"
     "children keyed by the root of the PCI host"
     "bus/rp1/child.c"
     "    hostId = child->Bus->Parent->DeviceId;"

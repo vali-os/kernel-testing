@@ -9,9 +9,14 @@
 // used for translation, so the high physical addresses in the map are never
 // touched. It also checks the mask that __AllocateTable passes to the
 // physical allocator after boot, and the layout MmuGetMemoryConfiguration
-// reports. memory.c holds AArch64 system instructions, so this is a
-// freestanding AArch64 program run under qemu-aarch64, without a C library.
-#include "../../kernel/arch/aarch64/memory/memory.c"
+// reports. The last part maps, commits and protects pages of a process and
+// checks which frames get a code sync, and when. memory.c holds AArch64 system
+// instructions, so this is a freestanding AArch64 program run under
+// qemu-aarch64, without a C library.
+#ifndef MEMORY_SOURCE
+#define MEMORY_SOURCE "../../kernel/arch/aarch64/memory/memory.c"
+#endif
+#include MEMORY_SOURCE
 #include <arm64/memory.h>
 
 // Linux AArch64 system call numbers used by this freestanding program.
@@ -57,8 +62,19 @@ __Syscall(
     return x0;
 }
 
-// Ends the program with a non-zero exit code taken from the failed line.
-#define CHECK(value) do { if (!(value)) { __Syscall(SYSCALL_EXIT, 1 + __LINE__ % 250, 0, 0); } } while (0)
+static void
+__WriteText(
+    _In_ const char* text);
+
+// Names the failed line and ends the program with a non-zero exit code.
+#define TEXT_OF(value)  #value
+#define LINE_TEXT(line) TEXT_OF(line)
+#define CHECK(value) do { \
+        if (!(value)) { \
+            __WriteText("failed at line " LINE_TEXT(__LINE__) ": " #value "\n"); \
+            __Syscall(SYSCALL_EXIT, 1, 0, 0); \
+        } \
+    } while (0)
 
 void*
 memset(
@@ -124,9 +140,11 @@ Arm64SelectedDevicePool(void)
 }
 
 // Arm64GetRangeContent reads the system space page tables through the
-// machine structure, under the page table lock. This
-// program runs on one CPU, so the lock does nothing and logging is dropped.
+// machine structure, under the page table lock. This program runs on one CPU,
+// so the lock only records that it is held. Taking it twice would hang a real
+// CPU. Logging is dropped.
 static SystemMachine_t g_machine;
+static unsigned int    g_tableLockHeld;
 
 SystemMachine_t*
 GetMachine(void)
@@ -138,14 +156,16 @@ void
 SpinlockAcquireIrq(
     _In_ Spinlock_t* spinlock)
 {
-    (void)spinlock;
+    CHECK(spinlock == &g_tableLock && !g_tableLockHeld);
+    g_tableLockHeld = 1;
 }
 
 void
 SpinlockReleaseIrq(
     _In_ Spinlock_t* spinlock)
 {
-    (void)spinlock;
+    CHECK(spinlock == &g_tableLock && g_tableLockHeld);
+    g_tableLockHeld = 0;
 }
 
 // Arm64MapDevice (device.c) checks a range and then maps it. The mapping
@@ -619,6 +639,342 @@ __TestCloneSlots(void)
     g_failAllocation = 0;
 }
 
+// The code sync (cpu.c) is replaced by a log. code_sync_test.c tests the real
+// one. Frames below are RAM of the laptop map, and are only named in tables.
+#define TEST_SYNC_LIMIT 16
+#define TEST_CODE       MEMORY_LOCATION_RING3_CODE
+#define TEST_FRAME_A    0x880005000ULL
+#define TEST_FRAME_B    0x8800000000ULL
+#define TEST_FRAME_C    0x880001000ULL
+#define TEST_USER_CODE  (MAPPING_USERSPACE | MAPPING_EXECUTABLE | MAPPING_COMMIT)
+
+struct CodeSync {
+    uintptr_t Address;
+    size_t    Length;
+};
+
+static MemorySpace_t   g_process;
+static struct CodeSync g_syncs[TEST_SYNC_LIMIT];
+static unsigned int    g_syncCount;
+static unsigned int    g_finishCount;
+
+// Tells whether user mode can execute the page at an address of the process.
+static int
+__ProcessExecutes(
+    _In_ uintptr_t address)
+{
+    const unsigned int code = TEST_USER_CODE;
+    unsigned int       attributes = 0;
+    int                retrieved = 0;
+
+    CHECK(ArchMmuGetPageAttributes(&g_process, address, 1, &attributes, &retrieved) == OS_EOK);
+    return (attributes & code) == code;
+}
+
+// The real function touches the memory, so the address must be mapped in the
+// kernel. It also works through a whole page, so it must run without the page
+// table lock, which masks interrupts.
+void
+Arm64CodeSyncRange(
+    _In_ uintptr_t address,
+    _In_ size_t    length)
+{
+    CHECK(!g_tableLockHeld && !g_finishCount);
+    CHECK(length != 0 && (address & (ARM64_PAGE_SIZE - 1)) + length <= ARM64_PAGE_SIZE);
+    CHECK(address < ARM64_BOOT_IDENTITY_LIMIT && __IdentityMapped(address));
+    CHECK(g_syncCount < TEST_SYNC_LIMIT);
+    g_syncs[g_syncCount++] = (struct CodeSync){ .Address = address, .Length = length };
+}
+
+// No page of the process may be executable before the sync has completed. The
+// test sets g_firstExecutable to the first page that a call makes executable.
+static uintptr_t g_firstExecutable;
+
+void
+Arm64CodeSyncFinish(void)
+{
+    CHECK(!g_tableLockHeld);
+    CHECK(!g_firstExecutable || !__ProcessExecutes(g_firstExecutable));
+    g_finishCount++;
+}
+
+static void
+__BeginSyncs(
+    _In_ uintptr_t firstExecutable)
+{
+    g_firstExecutable = firstExecutable;
+    g_syncCount = 0;
+    g_finishCount = 0;
+}
+
+// Expects one sync of whole frames, in order, completed once.
+static void
+__ExpectSyncedFrames(
+    _In_ const paddr_t* frames,
+    _In_ unsigned int   count)
+{
+    CHECK(g_syncCount == count && g_finishCount == 1);
+    for (unsigned int i = 0; i < count; i++) {
+        CHECK(g_syncs[i].Address == frames[i] && g_syncs[i].Length == ARM64_PAGE_SIZE);
+    }
+}
+
+static void
+__ExpectNoSync(void)
+{
+    CHECK(g_syncCount == 0 && g_finishCount == 0);
+}
+
+static void
+__SetPages(
+    _In_ uintptr_t      address,
+    _In_ const paddr_t* frames,
+    _In_ int            count,
+    _In_ unsigned int   flags)
+{
+    int updated = 0;
+
+    CHECK(ArchMmuSetVirtualPages(&g_process, address, frames, count, flags, &updated) == OS_EOK);
+    CHECK(updated == count);
+}
+
+static void
+__ClearPages(
+    _In_ uintptr_t address,
+    _In_ int       count)
+{
+    paddr_t frames[8];
+    int     freed;
+    int     cleared;
+
+    CHECK(count <= 8);
+    CHECK(ArchMmuClearVirtualPages(&g_process, address, count, frames, &freed, &cleared) == OS_EOK);
+}
+
+static void
+__TestSyncOnSet(void)
+{
+    static const paddr_t      frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
+    static const paddr_t      pool = TEST_POOL_BASE;
+    static const paddr_t      notRam = 0x81bc0000;
+    static const paddr_t      aboveRam = ARM64_BOOT_IDENTITY_LIMIT;
+    static const paddr_t      nothing[] = { 0, 0 };
+    static const unsigned int otherFlags[] = {
+        MAPPING_USERSPACE | MAPPING_COMMIT,
+        MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_READONLY,
+        MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_WRITES_CODE,
+        TEST_USER_CODE | MAPPING_DEVICE,
+        TEST_USER_CODE | MAPPING_DEVICE | MAPPING_NOCACHE
+    };
+    int updated;
+
+    __BeginSyncs(TEST_CODE);
+    __SetPages(TEST_CODE, frames, 3, TEST_USER_CODE | MAPPING_READONLY);
+    __ExpectSyncedFrames(frames, 3);
+    CHECK(__ProcessExecutes(TEST_CODE) && __ProcessExecutes(TEST_CODE + 0x2000));
+    __ClearPages(TEST_CODE, 3);
+
+    // Uncached RAM needs it too, as the instruction cache may still hold lines.
+    __BeginSyncs(TEST_CODE);
+    __SetPages(TEST_CODE, &pool, 1, TEST_USER_CODE | MAPPING_NOCACHE);
+    __ExpectSyncedFrames(&pool, 1);
+    __ClearPages(TEST_CODE, 1);
+
+    for (unsigned int i = 0; i < sizeof(otherFlags) / sizeof(otherFlags[0]); i++) {
+        __BeginSyncs(0);
+        __SetPages(TEST_CODE, frames, 3, otherFlags[i]);
+        __ExpectNoSync();
+        __ClearPages(TEST_CODE, 3);
+    }
+
+    // Kernel code, a reservation, and an empty call.
+    __BeginSyncs(0);
+    __SetPages(MEMORY_LOCATION_SHARED_START, frames, 1, MAPPING_EXECUTABLE | MAPPING_COMMIT);
+    __ExpectNoSync();
+    __ClearPages(MEMORY_LOCATION_SHARED_START, 1);
+    __SetPages(TEST_CODE, nothing, 2, TEST_USER_CODE & ~MAPPING_COMMIT);
+    __ExpectNoSync();
+    __ClearPages(TEST_CODE, 2);
+    CHECK(ArchMmuSetVirtualPages(&g_process, TEST_CODE, frames, 0, TEST_USER_CODE, &updated) == OS_EOK);
+    __ExpectNoSync();
+
+    // A frame the kernel has no mapping for is mapped but not touched.
+    __BeginSyncs(0);
+    __SetPages(TEST_CODE, &notRam, 1, TEST_USER_CODE);
+    __SetPages(TEST_CODE + 0x1000, &aboveRam, 1, TEST_USER_CODE);
+    CHECK(g_syncCount == 0);
+    __ClearPages(TEST_CODE, 2);
+
+    // The consecutive form goes through the same path.
+    __BeginSyncs(0);
+    CHECK(ArchMmuSetContiguousVirtualPages(&g_process, TEST_CODE, TEST_FRAME_C, 1, TEST_USER_CODE,
+                                           &updated) == OS_EOK);
+    __ExpectSyncedFrames(&frames[2], 1);
+    __ClearPages(TEST_CODE, 1);
+}
+
+static void
+__TestSyncOnCommit(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
+    static const paddr_t executable[] = { TEST_FRAME_A, TEST_FRAME_C };
+    int                  reserved;
+    int                  committed;
+
+    // The middle page is data. Its frame gets no sync.
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, 3, TEST_USER_CODE, &reserved) == OS_EOK);
+    __ClearPages(TEST_CODE + 0x1000, 1);
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE + 0x1000, 1, MAPPING_USERSPACE, &reserved) == OS_EOK);
+    __BeginSyncs(TEST_CODE);
+    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 3, &committed) == OS_EOK && committed == 3);
+    __ExpectSyncedFrames(executable, 2);
+    CHECK(__ProcessExecutes(TEST_CODE) && !__ProcessExecutes(TEST_CODE + 0x1000));
+
+    // Pages that are committed already are refused, and not synced again.
+    __BeginSyncs(0);
+    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 1, &committed) == OS_ENOENT);
+    __ExpectNoSync();
+    __ClearPages(TEST_CODE, 3);
+    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 1, &committed) == OS_ENOENT);
+    __ExpectNoSync();
+
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, 2, MAPPING_USERSPACE, &reserved) == OS_EOK);
+    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 2, &committed) == OS_EOK);
+    __ExpectNoSync();
+    __ClearPages(TEST_CODE, 2);
+}
+
+static void
+__UpdatePages(
+    _In_ int          count,
+    _In_ unsigned int flags)
+{
+    unsigned int attributes = flags;
+    int          updated;
+
+    CHECK(ArchMmuUpdatePageAttributes(&g_process, TEST_CODE, count, &attributes, &updated) == OS_EOK);
+    CHECK(updated == count);
+}
+
+static void
+__TestSyncOnUpdate(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_B, TEST_FRAME_A };
+    int                  reserved;
+
+    __SetPages(TEST_CODE, frames, 2, MAPPING_USERSPACE | MAPPING_COMMIT);
+    __BeginSyncs(TEST_CODE);
+    __UpdatePages(2, TEST_USER_CODE | MAPPING_READONLY);
+    __ExpectSyncedFrames(frames, 2);
+    CHECK(__ProcessExecutes(TEST_CODE) && __ProcessExecutes(TEST_CODE + 0x1000));
+
+    __BeginSyncs(0);
+    __UpdatePages(2, MAPPING_USERSPACE | MAPPING_COMMIT);
+    __ExpectNoSync();
+    __ClearPages(TEST_CODE, 2);
+
+    // A reservation has no frame. The sync comes with its commit.
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, 1, MAPPING_USERSPACE, &reserved) == OS_EOK);
+    __UpdatePages(1, TEST_USER_CODE & ~MAPPING_COMMIT);
+    __ExpectNoSync();
+    __ClearPages(TEST_CODE, 1);
+}
+
+// The hook that shared code uses. The process is not the active memory space
+// here, so only the frame addresses can work.
+static void
+__TestSyncOfRange(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
+
+    __SetPages(TEST_CODE, frames, 3, MAPPING_USERSPACE | MAPPING_COMMIT);
+
+    // From the end of the first page into the second one.
+    __BeginSyncs(0);
+    ArchMmuSyncCode(&g_process, TEST_CODE + 0xf10, 0x200);
+    CHECK(g_syncCount == 2 && g_finishCount == 1);
+    CHECK(g_syncs[0].Address == TEST_FRAME_A + 0xf10 && g_syncs[0].Length == 0xf0);
+    CHECK(g_syncs[1].Address == TEST_FRAME_B && g_syncs[1].Length == 0x110);
+
+    __BeginSyncs(0);
+    ArchMmuSyncCode(&g_process, TEST_CODE, 0x3000);
+    __ExpectSyncedFrames(frames, 3);
+
+    __BeginSyncs(0);
+    ArchMmuSyncCode(&g_process, TEST_CODE, 0);
+    __ExpectNoSync();
+
+    // A hole in the range is skipped, and the page after it is still synced.
+    __ClearPages(TEST_CODE + 0x1000, 1);
+    ArchMmuSyncCode(&g_process, TEST_CODE, 0x3000);
+    CHECK(g_syncCount == 2 && g_finishCount == 1);
+    CHECK(g_syncs[0].Address == TEST_FRAME_A && g_syncs[1].Address == TEST_FRAME_C);
+    __ClearPages(TEST_CODE, 1);
+    __ClearPages(TEST_CODE + 0x2000, 1);
+}
+
+// memory.c invalidates cached translations after each table change, with an
+// instruction that is not allowed in user mode. There are no translations to
+// invalidate in this program, so the fault handler steps over that one
+// instruction. Every other illegal instruction fails the test.
+#define SYSCALL_SIGACTION   134
+#define SIGNAL_ILLEGAL      4
+#define SIGNAL_WITH_CONTEXT 4UL
+#define INSTRUCTION_TLBI    0xd508831fU // tlbi vmalle1is
+#define CONTEXT_PC_OFFSET   440         // Offset of the PC in struct ucontext
+
+struct SignalAction {
+    void          (*Handler)(int, void*, void*);
+    unsigned long Flags;
+    void*         Restorer;
+    unsigned long Mask;
+};
+
+static void
+__HandleIllegalInstruction(
+    _In_ int   signal,
+    _In_ void* information,
+    _In_ void* context)
+{
+    uint64_t* pc = (uint64_t*)((uint8_t*)context + CONTEXT_PC_OFFSET);
+
+    (void)information;
+    CHECK(signal == SIGNAL_ILLEGAL);
+    CHECK(*(const uint32_t*)*pc == INSTRUCTION_TLBI);
+    *pc += ARM64_INSTRUCTION_SIZE;
+}
+
+static void
+__TestCodeSyncs(void)
+{
+    static struct SignalAction action = {
+        .Handler = __HandleIllegalInstruction, .Flags = SIGNAL_WITH_CONTEXT
+    };
+    register long x0 __asm__("x0") = SIGNAL_ILLEGAL;
+    register long x1 __asm__("x1") = (long)&action;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = sizeof(action.Mask);
+    register long x8 __asm__("x8") = SYSCALL_SIGACTION;
+
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+    CHECK(x0 == 0);
+
+    g_bootAllocating = 0;
+    g_allocatedCount = 0;
+    g_failAllocation = 0;
+    CHECK(MmuCloneVirtualSpace(NULL, &g_process, 0) == OS_EOK);
+
+    // The page tables do not know the flag of a loader's mapping.
+    CHECK(__EncodeAttributes(MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_WRITES_CODE) ==
+          __EncodeAttributes(MAPPING_USERSPACE | MAPPING_COMMIT));
+
+    __TestSyncOnSet();
+    __TestSyncOnCommit();
+    __TestSyncOnUpdate();
+    __TestSyncOfRange();
+    CHECK(!g_tableLockHeld);
+}
+
 void
 _start(void)
 {
@@ -666,6 +1022,8 @@ _start(void)
     __WriteText("ARM64 table allocation from any page: PASS\n");
     __TestCloneSlots();
     __WriteText("ARM64 root slots of a new address space: PASS\n");
+    __TestCodeSyncs();
+    __WriteText("ARM64 code sync of executable user pages: PASS\n");
     __Syscall(SYSCALL_EXIT, 0, 0, 0);
     __builtin_unreachable();
 }

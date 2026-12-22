@@ -705,8 +705,11 @@ __TestQualcomm(void)
     CHECK(line >= 0 && g_log[line].Level == OSSYSLOGLEVEL_DEBUG);
     CHECK(line > __FindLine("reading them now"));
 
-    // A normal start prints three lines.
-    CHECK(g_logCount == 3);
+    // A normal start prints four lines. The last one names the interrupt
+    // moderation the driver set and the value the controller had before.
+    CHECK(g_logCount == 4);
+    line = __FindLine("XHCI 12: interrupt moderation set to 160 units of 250 ns, it was ");
+    CHECK(line == 3 && g_log[line].Level == OSSYSLOGLEVEL_DEBUG);
 
     // An interrupt reads the waiting port event from the event ring, scans
     // the ports and adds no line.
@@ -723,7 +726,7 @@ __TestQualcomm(void)
     puts("xHCI on ACPI: QCOM0FEE starts as plain xHCI, DWC3 read once, nothing written outside xHCI");
 }
 
-// The generic ID PNP0D10 reads no DWC3 register and prints two lines.
+// The generic ID PNP0D10 reads no DWC3 register and prints three lines.
 static void
 __TestGeneric(void)
 {
@@ -735,7 +738,7 @@ __TestGeneric(void)
     device = __AcpiDevice(ids, sizeof(ids), "\\_SB_.XHC0");
     controller = __StartAcpi(device);
     CHECK(g_dwc3Reads == 0 && __FindLine("DWC3") < 0);
-    CHECK(g_logCount == 2);
+    CHECK(g_logCount == 3);
     __Stop(controller);
     free(device);
     puts("xHCI on ACPI: PNP0D10 starts as plain xHCI, no DWC3 read");
@@ -774,7 +777,8 @@ __TestPci(void)
     CHECK(controller != NULL);
     CHECK(__FindLine("reading them now") < 0 && g_dwc3Reads == 0);
     CHECK(__FindLine("XHCI 12: xHCI 1.20, 64 slots, 4 ports, 3 interrupters, 64-byte contexts") == 0);
-    CHECK(g_logCount == 1);
+    CHECK(__FindLine("XHCI 12: interrupt moderation set to 160 units of 250 ns, it was ") == 1);
+    CHECK(g_logCount == 2);
     __Stop(controller);
     free(device);
     puts("xHCI on PCI: no ACPI line, no DWC3 read");

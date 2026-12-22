@@ -5,6 +5,10 @@
 
 if (VALI_EDU_SELFTEST)
     add_subdirectory(edu)
+    # The driver that uses the EDU line after the EDU driver ended with it held.
+    if (VALI_EDU_ONESHOT AND VALI_EDU_END_WITH_INTERRUPTS)
+        add_subdirectory(edu-next)
+    endif ()
 endif ()
 
 if (VALI_ROCKER_SELFTEST)

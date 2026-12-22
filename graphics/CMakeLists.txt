@@ -99,8 +99,13 @@ target_compile_definitions(graphics-host-sync PRIVATE TESTING "SERVICEAPI=static
 target_link_libraries(graphics-core PUBLIC graphics-host-sync)
 # The layout of the progress record is a DDK header (ddk/graphics/progress-record.h).
 target_include_directories(graphics-core PUBLIC ${VALI_ROOT}/librt/libddk/include)
+# The kernel's handle service for the session handles. A core without a
+# module gets the calls of GraphicsHandleHostOps.
+add_library(graphics-host-handles STATIC handle_host.c)
+target_link_libraries(graphics-host-handles PUBLIC graphics-core)
+target_compile_options(graphics-host-handles PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_library(graphics-test-backend STATIC backend.c storage.c jobs.c gpu_memory.c)
-target_link_libraries(graphics-test-backend PUBLIC graphics-core)
+target_link_libraries(graphics-test-backend PUBLIC graphics-core graphics-host-handles)
 
 add_library(graphics-clients STATIC
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_service_client.c
@@ -197,11 +202,14 @@ set(GRAPHICS_SHM_DIR ${VALI_ROOT}/modules/graphics/shm CACHE PATH "Sources of th
 add_subdirectory(${GRAPHICS_SHM_DIR} ${CMAKE_CURRENT_BINARY_DIR}/shm)
 # memory_host.c stands in for the libos memory calls of the board test
 # program's cache tests, and answers memory queries from the SHM model.
-add_library(graphics-host-shm STATIC shm_host.c shm_host_tokens.c memory_host.c
+# handle_host_os.c holds the libos calls of the session handles.
+add_library(graphics-host-shm STATIC shm_host.c shm_host_tokens.c memory_host.c handle_host_os.c
     ${VALI_ROOT}/librt/libos/shm.c
     ${VALI_ROOT}/librt/libos/shm_access.c
     ${VALI_ROOT}/librt/libos/grants.c
     ${VALI_ROOT}/librt/libos/syscalls.c)
+set_source_files_properties(handle_host_os.c PROPERTIES
+    COMPILE_OPTIONS "-include;${VALI_ROOT}/librt/libc/include/ioset.h")
 target_compile_options(graphics-host-shm PRIVATE
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int
     -Wall -Wextra -Werror -UNDEBUG)
@@ -213,7 +221,7 @@ target_compile_options(graphics-shm PRIVATE -Wall -Wextra -Werror)
 target_include_directories(graphics-shm PRIVATE ${VALI_ROOT}/librt/libddk/include)
 target_compile_definitions(graphics-shm PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(graphics-shm PRIVATE -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
-target_link_libraries(graphics-host-shm PUBLIC graphics-host-sync)
+target_link_libraries(graphics-host-shm PUBLIC graphics-host-sync graphics-host-handles)
 
 add_executable(graphics-shm-test shm_test.c)
 target_link_libraries(graphics-shm-test PRIVATE
@@ -336,6 +344,15 @@ target_compile_options(graphics-session-job-test PRIVATE -Wall -Wextra -Werror -
 add_test(NAME graphics-session-jobs COMMAND graphics-session-job-test)
 set_tests_properties(graphics-session-jobs PROPERTIES TIMEOUT 20)
 
+# The session handle of each session, and the end of a session whose client
+# closed it (docs/display-session-end-design.md, stage 4).
+add_executable(graphics-session-handle-test session_handle_test.c)
+target_link_libraries(graphics-session-handle-test PRIVATE graphics-host-transport
+    graphics-test-backend graphics-test-protocol graphics-wait-fixture)
+target_compile_options(graphics-session-handle-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-session-handle COMMAND graphics-session-handle-test)
+set_tests_properties(graphics-session-handle PROPERTIES TIMEOUT 20)
+
 add_executable(graphics-protocol-waits-test protocol_waits_test.c)
 target_link_libraries(graphics-protocol-waits-test PRIVATE graphics-host-transport
     graphics-test-backend graphics-test-protocol graphics-wait-fixture)
@@ -405,25 +422,42 @@ foreach(TEST bring_up memory jobs reset dma storage session)
     set_tests_properties(graphics-v3d-hardware-${TEST_NAME} PROPERTIES TIMEOUT 60)
 endforeach()
 
-# The V3D module (modules/graphics/v3d/module). Its platform.c, interrupt.c
-# and service.c are built unchanged. The DDK calls the register and DMA
+# The V3D module (modules/graphics/v3d/module). Its platform.c, interrupt.c,
+# service.c and session_handle.c are built unchanged. The DDK calls the register and DMA
 # models do not have come from the stand-ins in v3d_module_host.c. main.c
 # needs the module runtime and is not built here. V3D_MODULE_DIR may point to
 # a copy of the module's sources, so a mutation check can change the copy.
 set(V3D_MODULE_DIR ${VALI_ROOT}/modules/graphics/v3d/module CACHE PATH "Sources of the V3D module")
+# The kernel handle service of the session handles, which the bcm-display
+# module uses too (modules/graphics/session-handle), built unchanged. Its
+# kernel calls come from handle_host_os.c. SESSION_HANDLE_DIR may point to a
+# copy of its sources.
+set(SESSION_HANDLE_DIR ${VALI_ROOT}/modules/graphics/session-handle CACHE PATH "Sources of the session handle service")
+add_subdirectory(${SESSION_HANDLE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/session-handle)
+target_include_directories(session-handle PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(session-handle PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
+# internal/_tls.h needs struct tm, and the queue wait needs the event flags of
+# the Vali ioset.h. testing/include holds a stand-in with the same include
+# guard that only declares the structure, so the Vali header comes first.
+set(VALI_IOSET_OPTIONS "SHELL:-include time.h" "SHELL:-include ${VALI_ROOT}/librt/libc/include/ioset.h")
+target_compile_options(session-handle PRIVATE -Wall -Wextra -Werror ${VALI_IOSET_OPTIONS}
+    -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
+target_link_libraries(session-handle PUBLIC graphics-host-shm)
+
 add_library(graphics-v3d-module STATIC
     ${V3D_MODULE_DIR}/interrupt.c
     ${V3D_MODULE_DIR}/platform.c
-    ${V3D_MODULE_DIR}/service.c)
+    ${V3D_MODULE_DIR}/service.c
+    ${V3D_MODULE_DIR}/session_handle.c)
 target_include_directories(graphics-v3d-module PUBLIC ${V3D_MODULE_DIR})
-target_link_libraries(graphics-v3d-module PUBLIC graphics-v3d-hardware graphics-common)
+target_link_libraries(graphics-v3d-module PUBLIC graphics-v3d-hardware graphics-common session-handle)
 target_compile_options(graphics-v3d-module PRIVATE -Wall -Wextra -Werror)
 add_library(graphics-v3d-module-fixture STATIC v3d_module_host.c v3d_module_fixture.c)
 target_link_libraries(graphics-v3d-module-fixture PUBLIC graphics-v3d-module graphics-v3d-model
     graphics-v3d-double graphics-shm graphics-host-transport)
 target_compile_options(graphics-v3d-module-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 
-foreach(TEST start interrupt service reset)
+foreach(TEST start interrupt service reset session)
     add_executable(graphics-v3d-module-${TEST}-test v3d_module_${TEST}_test.c)
     target_link_libraries(graphics-v3d-module-${TEST}-test PRIVATE graphics-v3d-module-fixture)
     target_compile_options(graphics-v3d-module-${TEST}-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
@@ -487,13 +521,14 @@ target_link_libraries(graphics-v3d-vali-fixture PUBLIC graphics-v3d-vali graphic
     graphics-test-backend graphics-test-protocol graphics-shm graphics-host-shm graphics-v3d-double
     graphics-v3d-model)
 target_compile_options(graphics-v3d-vali-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-# The fixture writes wrong answers into four replies of the service, between
+# The fixture writes wrong answers into five replies of the service, between
 # the service and the wire. See V3DTestReplyFault in v3d_vali_fixture.h. It
 # can set or clear feature bit 3 in the get_device reply (V3DTestViewsBit). It
 # also copies what the layer sends with submit_cl and the completion it gets
 # back, on the client side. See V3DTestSubmitRecord.
 target_link_options(graphics-v3d-vali-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_get_device_response
+    -Wl,--wrap=ctt_graphics_open_response
     -Wl,--wrap=ctt_graphics_create_mapping_response
     -Wl,--wrap=ctt_graphics_export_buffer_view_response
     -Wl,--wrap=ctt_graphics_import_buffer_response
@@ -502,7 +537,7 @@ target_link_options(graphics-v3d-vali-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_v3d_submit_cl_result)
 
 foreach(TEST device handles buffer sync sync_file param submit submit_lifetime many_buffers session wait
-        cpu_access hardware import)
+        cpu_access hardware import session_handle time_limit)
     string(REPLACE "_" "-" TEST_NAME ${TEST})
     add_executable(graphics-v3d-vali-${TEST_NAME}-test v3d_vali_${TEST}_test.c)
     target_link_libraries(graphics-v3d-vali-${TEST_NAME}-test PRIVATE graphics-v3d-vali-fixture)
@@ -510,6 +545,11 @@ foreach(TEST device handles buffer sync sync_file param submit submit_lifetime m
     add_test(NAME graphics-v3d-vali-${TEST_NAME} COMMAND graphics-v3d-vali-${TEST_NAME}-test)
     set_tests_properties(graphics-v3d-vali-${TEST_NAME} PROPERTIES TIMEOUT 60)
 endforeach()
+
+# The same test program once more, with the whole time limit of the layer (10
+# seconds) in place of a short wait.
+add_test(NAME graphics-v3d-vali-time-limit-full COMMAND graphics-v3d-vali-time-limit-test full)
+set_tests_properties(graphics-v3d-vali-time-limit-full PROPERTIES TIMEOUT 60)
 
 # The driver search that the layer and the display client share
 # (librt/mesa/src/vali/vali_driver_search.c) against a stand-in for the device
@@ -734,6 +774,21 @@ target_compile_options(graphics-displaytest-session-end-test PRIVATE -Wall -Wext
 add_test(NAME graphics-displaytest-session-end COMMAND graphics-displaytest-session-end-test)
 set_tests_properties(graphics-displaytest-session-end PROPERTIES TIMEOUT 20)
 
+# The steps of the graphics-end mode of the display board test
+# (testing/target/displaytest/graphics_end.c), built unchanged against the
+# V3D module on the register model with the same fixture. The test stands in
+# for processd and for the end of the child's process.
+add_library(graphics-displaytest-graphics-end STATIC ${DISPLAY_TEST_DIR}/graphics_end.c)
+target_compile_options(graphics-displaytest-graphics-end PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-displaytest-graphics-end PUBLIC graphics-displaytest-session-end graphics-v3d-test-run)
+
+add_executable(graphics-displaytest-graphics-end-test displaytest_graphics_end_test.c)
+target_link_libraries(graphics-displaytest-graphics-end-test PRIVATE graphics-displaytest-graphics-end
+    graphics-v3d-program-fixture)
+target_compile_options(graphics-displaytest-graphics-end-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-graphics-end COMMAND graphics-displaytest-graphics-end-test)
+set_tests_properties(graphics-displaytest-graphics-end PROPERTIES TIMEOUT 60)
+
 # The reset test of the board test program against the V3D module on the
 # register model, with the same fixture.
 add_executable(graphics-v3d-reset-test v3d_reset_test.c)
@@ -781,6 +836,65 @@ target_link_libraries(graphics-v3d-triangle-tiling-test PRIVATE graphics-v3d-tri
     graphics-v3d-triangle-mesa)
 target_compile_options(graphics-v3d-triangle-tiling-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-v3d-triangle-tiling COMMAND graphics-v3d-triangle-tiling-test)
+
+# The import of a grant token in Mesa's V3D driver: v3d_bufmgr.c and
+# v3d_resource.c (librt/mesa/src/gallium/drivers/v3d), compiled for the host
+# as if for Vali and run on the device layer against the service core. See
+# v3d_vali_driver.h. V3D_DRIVER_DIR may point to a copy of the driver's
+# sources, so a mutation check can change the copy and leave the tree alone.
+# The Mesa pieces the two files use are built as they are. These files are
+# Mesa's code, so the warning rules of this harness do not apply to them.
+set(V3D_DRIVER_DIR ${MESA_ROOT}/src/gallium/drivers/v3d CACHE PATH "Sources of Mesa's V3D driver")
+set(V3D_DRIVER_PACK_HEADER ${V3D_CLEAR_PACK_DIR}/broadcom/cle/v3d_packet_v42_pack.h)
+add_custom_command(OUTPUT ${V3D_DRIVER_PACK_HEADER}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${V3D_CLEAR_PACK_DIR}/broadcom/cle
+    COMMAND ${Python3_EXECUTABLE} ${MESA_ROOT}/src/broadcom/cle/gen_pack_header.py
+        ${MESA_ROOT}/src/broadcom/cle/v3d_packet.xml 42 > ${V3D_DRIVER_PACK_HEADER}
+    DEPENDS ${MESA_ROOT}/src/broadcom/cle/gen_pack_header.py ${MESA_ROOT}/src/broadcom/cle/v3d_packet.xml)
+add_library(graphics-v3d-vali-driver STATIC
+    v3d_vali_driver.c
+    ${V3D_DRIVER_PACK_HEADER}
+    ${MESA_ROOT}/src/util/hash_table.c
+    ${MESA_ROOT}/src/util/ralloc.c
+    ${MESA_ROOT}/src/util/simple_mtx.c
+    ${MESA_ROOT}/src/util/slab.c
+    ${MESA_ROOT}/src/util/u_call_once.c
+    ${MESA_ROOT}/src/util/u_hash_table.c
+    ${MESA_ROOT}/src/gallium/auxiliary/util/u_resource.c)
+# The library with Mesa's tiling code generates the format header.
+add_dependencies(graphics-v3d-vali-driver graphics-v3d-triangle-mesa)
+set_source_files_properties(v3d_vali_driver.c PROPERTIES
+    COMPILE_DEFINITIONS DETECT_OS_VALI=1
+    OBJECT_DEPENDS "${V3D_DRIVER_DIR}/v3d_bufmgr.c;${V3D_DRIVER_DIR}/v3d_resource.c")
+set_target_properties(graphics-v3d-vali-driver PROPERTIES C_EXTENSIONS ON)
+target_include_directories(graphics-v3d-vali-driver SYSTEM PRIVATE ${V3D_DRIVER_DIR}
+    ${V3D_CLEAR_PACK_DIR} ${V3D_CLEAR_PACK_DIR}/broadcom ${V3D_TRIANGLE_FORMAT_DIR}
+    ${MESA_ROOT}/include ${MESA_ROOT}/src ${MESA_ROOT}/src/gallium/include
+    ${MESA_ROOT}/src/gallium/auxiliary ${MESA_ROOT}/src/broadcom)
+target_compile_definitions(graphics-v3d-vali-driver PRIVATE USE_V3D_SIMULATOR=0
+    UTIL_ARCH_LITTLE_ENDIAN=${V3D_VALI_LITTLE_ENDIAN}
+    UTIL_ARCH_BIG_ENDIAN=${V3D_VALI_BIG_ENDIAN})
+target_compile_options(graphics-v3d-vali-driver PRIVATE -UNDEBUG)
+target_link_libraries(graphics-v3d-vali-driver PUBLIC graphics-v3d-vali PRIVATE graphics-v3d-triangle-mesa)
+# Functions the driver code names and the test never reaches.
+foreach(FUNCTION debug_describe_reference debug_describe_resource u_default_buffer_subdata
+        u_default_texture_subdata u_default_transfer_flush_region u_printf_length
+        util_resource_copy_region u_transfer_helper_create u_transfer_helper_resource_create
+        u_transfer_helper_resource_destroy u_transfer_helper_transfer_flush_region
+        u_transfer_helper_transfer_map u_transfer_helper_transfer_unmap _util_debug_message
+        v3d42_create_texture_shader_state_bo v3d71_create_texture_shader_state_bo v3d_blit
+        v3d_flag_dirty_sampler_state v3d_flush_jobs_reading_resource v3d_flush_jobs_writing_resource
+        v3d_generate_mipmap)
+    target_link_options(graphics-v3d-vali-driver INTERFACE -Wl,--defsym=${FUNCTION}=V3DDriverUnreached)
+endforeach()
+
+add_executable(graphics-v3d-vali-resource-test v3d_vali_resource_test.c)
+target_link_libraries(graphics-v3d-vali-resource-test PRIVATE graphics-v3d-vali-driver graphics-v3d-vali-fixture)
+target_compile_options(graphics-v3d-vali-resource-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+# The test makes one request of the driver fail before it reaches the layer.
+target_link_options(graphics-v3d-vali-resource-test PRIVATE -Wl,--wrap=v3d_vali_ioctl)
+add_test(NAME graphics-v3d-vali-resource COMMAND graphics-v3d-vali-resource-test)
+set_tests_properties(graphics-v3d-vali-resource PROPERTIES TIMEOUT 60)
 
 add_executable(graphics-v3d-triangle-test v3d_triangle_test.c)
 target_link_libraries(graphics-v3d-triangle-test PRIVATE graphics-v3d-triangle graphics-v3d-program-fixture

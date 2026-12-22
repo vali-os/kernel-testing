@@ -1,10 +1,13 @@
-"""Check the TCP frame code of ping_boot.py without QEMU.
+"""Check the TCP frame code and the --nic option of ping_boot.py without QEMU.
 
 ping_boot.py builds the TCP segments it sends to the guest, parses the frames
 the guest sends back and checks each reset. This script feeds those functions
 frames built by hand: a reset as netd writes it must pass, and a reset with one
-field wrong must fail. Run from anywhere.
+field wrong must fail. It also checks the QEMU command that each network device
+gives, and the cable pull against a stand-in for the guest and for QEMU's
+monitor. Run from anywhere.
 """
+import argparse
 from pathlib import Path
 import struct
 import sys
@@ -147,12 +150,118 @@ def test_other_frames():
     check(ping_boot.parse(from_host) is None, "a frame that the guest did not send is not parsed")
 
 
+def test_nic_option():
+    """VirtIO is the default, and only the device of the NIC differs between the two commands."""
+
+    class NoLink:
+        host_port = 1
+        guest_port = 2
+
+    parser = argparse.ArgumentParser()
+    ping_boot.add_nic_argument(parser)
+    commands = {}
+    for name, options in (("default", []), ("virtio", ["--nic", "virtio"]), ("e1000e", ["--nic", "e1000e"])):
+        args = parser.parse_args(options)
+        args.arch, args.qemu, args.firmware, args.disk = "amd64", Path("qemu"), Path("code.fd"), Path("disk.img")
+        commands[name] = ping_boot.qemu_command(args, Path("out"), NoLink())
+    virtio = "virtio-net-pci,netdev=net0,disable-legacy=on,mac=52:54:00:12:34:56"
+    check(commands["default"] == commands["virtio"] and virtio in commands["default"], "VirtIO is the default NIC")
+    changed = [pair for pair in zip(commands["virtio"], commands["e1000e"]) if pair[0] != pair[1]]
+    check(changed == [(virtio, "e1000e,netdev=net0,mac=52:54:00:12:34:56")], "--nic only changes the NIC")
+    for module in ("virtio-net", "e1000e"):
+        check(f"{module}.dll: Crashed" in ping_boot.FAILURES, f"a crash of {module} fails the run")
+
+
+class FakeGuest:
+    """A guest for pull_cable: the link, the monitor and the serial log in one object.
+
+    It answers two echo requests of a burst and every later request, and logs
+    the changes of its link. fault names the one thing it does wrong.
+    """
+
+    def __init__(self, fault=None):
+        self.fault = fault
+        self.up = True
+        self.frames = []
+        self.waiting = []
+        self.log = "link up"
+        self.commands = []
+
+    def send(self, frame):
+        identifier, sequence = struct.unpack("!HH", frame[38:42])
+        reply = {"kind": "icmp", "type": 0, "code": 0, "destination": frame[6:12], "source_ip": ping_boot.GUEST_IP,
+                 "destination_ip": frame[26:30], "header_ok": True, "message_ok": True, "identifier": identifier,
+                 "sequence": sequence, "data": frame[42:14 + struct.unpack("!H", frame[16:18])[0]],
+                 "frame_length": 98}
+        in_burst = ping_boot.is_burst_reply(reply)
+        if in_burst and len(self.frames) == 2:
+            self.waiting.append(reply)
+        elif in_burst or self.fault != "dead":
+            self.frames.append(reply)
+
+    def receive(self, timeout):
+        return self.frames.pop(0) if self.frames else None
+
+    def wait_for(self, predicate, timeout):
+        while self.frames:
+            frame = self.frames.pop(0)
+            if predicate(frame):
+                return frame
+        return None
+
+    def command(self, execute, name, up):
+        self.commands.append((execute, name, up))
+        self.up = up
+        if up:
+            self.log += "" if self.fault == "up not logged" else "\nlink up"
+            self.log += "\nno TX progress" if self.fault == "stalled" else ""
+            self.frames += self.waiting if self.fault == "kept frames" else []
+        else:
+            self.log += "" if self.fault == "down not logged" else "\nlink down"
+
+    def read_text(self, errors):
+        # A frame that comes after the change was logged came without a cable.
+        if self.fault == "leak" and not self.up:
+            self.frames = [{"kind": "arp"}]
+        return self.log
+
+
+def test_cable_pull():
+    """pull_cable accepts a guest that follows the link, and names each thing that goes wrong."""
+    timeouts = ping_boot.LINK_LOG_TIMEOUT, ping_boot.time.monotonic
+    ping_boot.LINK_LOG_TIMEOUT = 0
+    expected = {None: "", "kept frames": "", "down not logged": "went down", "up not logged": "came back",
+                "leak": "while the cable was out", "stalled": "stalled transmit", "dead": "no reply"}
+    # A dead guest is waited for by the clock, which runs fast here.
+    clock = iter(range(1, 10 ** 9))
+    ping_boot.time.monotonic = lambda: next(clock)
+    try:
+        for fault, message in expected.items():
+            guest = FakeGuest(fault)
+            outcome = ping_boot.pull_cable(guest, guest, guest)
+            check(guest.commands == [("set_link", "net0", False), ("set_link", "net0", True)],
+                  f"cable pull ({fault}): the cable goes out and in")
+            check(outcome["replies_before"] == 2, f"cable pull ({fault}): two replies before the pull")
+            kept = ping_boot.CABLE_BURST - 2 if fault == "kept frames" else 0
+            check(outcome["late_replies"] == kept, f"cable pull ({fault}): late replies")
+            check(len(outcome["pings"]) == 2, f"cable pull ({fault}): two pings afterwards")
+            if message:
+                check(outcome["wrong"] and all(message in wrong for wrong in outcome["wrong"]),
+                      f"cable pull ({fault}): reported as {outcome['wrong']}")
+            else:
+                check(outcome["wrong"] == [], f"cable pull ({fault}): {outcome['wrong']}")
+    finally:
+        ping_boot.LINK_LOG_TIMEOUT, ping_boot.time.monotonic = timeouts
+
+
 def main():
     test_expected_reset()
     test_sent_segment()
     test_good_resets()
     test_bad_resets()
     test_other_frames()
+    test_nic_option()
+    test_cable_pull()
     if FAILURES:
         for failure in FAILURES:
             print(f"ping_boot_test: {failure}", file=sys.stderr)

@@ -25,6 +25,8 @@ static int                 g_kernelOperation;
 static OSHandle_t*         g_kernelHandle;
 static struct ioset_event* g_kernelEvent;
 static oserr_t             g_kernelResult = OS_EOK;
+// Uses that ioset_ctrl took and has not given back yet.
+static int                 g_uses;
 
 int*
 __errno(void)
@@ -35,16 +37,28 @@ __errno(void)
 }
 
 stdio_handle_t*
-stdio_handle_get(
+stdio_handle_acquire(
     _In_ int iod)
 {
     if (iod == SET_DESCRIPTOR) {
+        g_uses++;
         return &g_setObject;
     }
     if (iod >= IO_DESCRIPTOR && iod < IO_DESCRIPTOR + IO_OBJECT_COUNT) {
+        g_uses++;
         return &g_ioObjects[iod - IO_DESCRIPTOR];
     }
     return NULL;
+}
+
+void
+stdio_handle_release(
+    _In_ stdio_handle_t* handle)
+{
+    if (handle != NULL) {
+        CHECK(g_uses > 0);
+        g_uses--;
+    }
 }
 
 unsigned int
@@ -260,6 +274,7 @@ main(void)
 
     __TestEntryLookup();
     __TestKernelRefusal();
+    CHECK(g_uses == 0);
     puts("ioset_ctrl: NULL event accepted for removal, rejected for add and modify passed");
     return 0;
 }

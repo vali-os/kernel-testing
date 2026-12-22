@@ -388,7 +388,7 @@ TestShortConfiguration(void)
     usb_device_configuration_t configuration = { 0 };
 
     alarm(5);
-    ParseConfigurationDescriptor((usb_config_descriptor_t*)bytes, &configuration);
+    assert(ParseConfigurationDescriptor(bytes, sizeof(bytes), &configuration) == OS_EOK);
     alarm(0);
     assert(configuration.interfaces[0].settings[0].endpoints[0].Address == 0x81);
     UsbFreeConfigDescriptor(&configuration);

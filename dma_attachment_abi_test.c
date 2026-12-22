@@ -28,19 +28,23 @@ _Static_assert(sizeof(OSDmaAttachmentId_t) == 8, "attachment ID size");
 
 // Translated domains. Every 64-bit field sits on an 8-byte offset by
 // explicit layout, so the 32-bit and 64-bit ABIs need no hidden padding.
-_Static_assert(sizeof(OSDmaRequester_t) == 16, "requester size");
+_Static_assert(sizeof(OSDmaRequester_t) == 24, "requester size");
 _Static_assert(offsetof(OSDmaRequester_t, Segment) == 4, "requester segment offset");
 _Static_assert(offsetof(OSDmaRequester_t, Id) == 8, "requester ID offset");
-_Static_assert(offsetof(OSDmaRequester_t, Reserved) == 12, "requester reserved offset");
-_Static_assert(sizeof(OSDmaDomainParameters_t) == 1696, "domain request size");
+_Static_assert(offsetof(OSDmaRequester_t, RootBus) == 12, "requester root bus offset");
+_Static_assert(offsetof(OSDmaRequester_t, PathLength) == 13, "requester path length offset");
+_Static_assert(offsetof(OSDmaRequester_t, Reserved) == 14, "requester reserved offset");
+_Static_assert(offsetof(OSDmaRequester_t, Path) == 16, "requester path offset");
+_Static_assert(DMA_PCI_PATH_MAX == 8, "requester path limit");
+_Static_assert(sizeof(OSDmaDomainParameters_t) == 1952, "domain request size");
 _Static_assert(offsetof(OSDmaDomainParameters_t, Host) == 8, "domain host offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, RequesterCount) == 12, "domain requester count offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, DeviceCount) == 16, "domain device count offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, WindowCount) == 20, "domain window count offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, AddressLimit) == 24, "domain limit offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, Requesters) == 32, "domain requesters offset");
-_Static_assert(offsetof(OSDmaDomainParameters_t, Devices) == 544, "domain devices offset");
-_Static_assert(offsetof(OSDmaDomainParameters_t, Windows) == 672, "domain windows offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, Devices) == 800, "domain devices offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, Windows) == 928, "domain windows offset");
 _Static_assert(DMA_DOMAIN_MAX_WINDOWS == 32, "domain window limit");
 _Static_assert(sizeof(struct PciAddressWindow) == 32, "window size");
 _Static_assert(offsetof(struct PciAddressWindow, Attributes) == 4, "window attributes offset");

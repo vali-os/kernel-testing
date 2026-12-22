@@ -582,8 +582,9 @@ MUTATIONS = {
         ('doorbell page written on failure',
          '    status = __FindPciUnit(segment, requesterId, &route, &unit);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n    *doorbellPageOut',
          '    status = __FindPciUnit(segment, requesterId, &route, &unit);\n    if (status != OS_EOK) {\n        *doorbellPageOut = 0;\n        return status;\n    }\n\n    *doorbellPageOut'),
-        ('SMMU checked for another function', 'status = ArchIommuResolvePci(segment, requesterId, &route);',
-         'status = ArchIommuResolvePci(segment, requesterId + 1, &route);'),
+        ('SMMU checked for another function', '        .Id         = requesterId,', '        .Id         = requesterId + 1,'),
+        ('SMMU checked for another segment', '        .Segment    = segment,', '        .Segment    = 0,'),
+        ('SMMU checked with a path', '        .PathLength = 0\n', '        .PathLength = 1\n'),
         # Step 4: the controller.
         ('DeviceID not translated', 'Arm64ItsCreateDeviceController(unit, route.DeviceId, &identity, address, idOut);',
          'Arm64ItsCreateDeviceController(unit, requesterId, &identity, address, idOut);'),

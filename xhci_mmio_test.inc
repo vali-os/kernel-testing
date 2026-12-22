@@ -23,6 +23,7 @@ __TestMmio64(void)
     XhciEventRingSegmentTableEntry_t erst = { 0 };
     XhciTrb_t commands[XHCI_COMMAND_RING_ENTRIES] = { 0 };
     XhciTrb_t events[XHCI_EVENT_RING_ENTRIES] = { 0 };
+    Device_t device = { .Id = 12 };
     uint64_t values[] = { 0, UINT64_MAX, 0x000000047fc21001ULL, 0x89abcdef01234008ULL };
     uint64_t value;
     unsigned int i;
@@ -42,6 +43,7 @@ __TestMmio64(void)
         __CheckMmioPair(0, &operational.CommandRingControl, values[i], false);
     }
 
+    controller.Base.Device = &device;
     controller.OpRegisters = &operational;
     controller.RuntimeRegisters = &runtime;
     controller.InterrupterRegisters = &interrupter;
@@ -60,9 +62,16 @@ __TestMmio64(void)
     g_mmioRegisters[3] = &interrupter.EventRingSegmentTableBaseAddress;
     g_mmioRegisterCount = 4;
 
+    // The controller starts with a moderation interval of 4000 units (1 ms)
+    // and its down counter running.
+    interrupter.Moderation = 0x12340FA0;
+
     // Execute production startup, not a second implementation of its writes.
     g_mmioAccessCount = 0;
     CHECK(XhciRun(&controller) == OS_EOK);
+    // The interval is 160 units of 250 ns (40 microseconds), written whole,
+    // so nothing of the old value is left.
+    CHECK(interrupter.Moderation == 160);
     CHECK(g_mmioAccessCount == 8);
     __CheckMmioPair(0, g_mmioRegisters[0], controller.DCBaaDeviceAddress, true);
     __CheckMmioPair(2, g_mmioRegisters[1], controller.CommandRing.DeviceBase | 1, true);
@@ -79,5 +88,5 @@ __TestMmio64(void)
         (controller.EventRingDeviceAddress + 7 * sizeof(XhciTrb_t)) | 8, true);
 
     g_mmioRegisterCount = 0;
-    puts("xHCI MMIO: 32-bit low/high access order, full addresses, startup and ERDP passed");
+    puts("xHCI MMIO: 32-bit low/high access order, full addresses, startup, interrupt moderation and ERDP passed");
 }

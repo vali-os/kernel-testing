@@ -137,15 +137,34 @@ void usched_wait(void)
     g_bootstrapWaits++;
 }
 
+// The descriptor of the startup client. Its use is given back once it is marked.
+static char g_clientHandle;
+static int  g_clientUses;
+static bool g_clientMarked;
+
 void StdioConfigureStandardHandles(void)
 {
+    assert(g_clientMarked && g_clientUses == 0);
     assert(g_bootstrapAdopted || g_isPhoenix);
     assert(g_inBootstrapJob && g_testTLS->async_context == NULL);
     assert(g_gclient != NULL);
     g_standardHandlesConfigured = true;
 }
-stdio_handle_t* stdio_handle_get(int fd) { return NULL; }
-void stdio_handle_set_flags(stdio_handle_t* handle, unsigned int flags) {}
+stdio_handle_t* stdio_handle_acquire(int fd)
+{
+    g_clientUses++;
+    return (stdio_handle_t*)&g_clientHandle;
+}
+void stdio_handle_release(stdio_handle_t* handle)
+{
+    assert(handle == (stdio_handle_t*)&g_clientHandle && g_clientUses == 1);
+    g_clientUses--;
+}
+void stdio_handle_set_flags(stdio_handle_t* handle, unsigned int flags)
+{
+    assert(g_clientUses == 1 && flags == __IO_PRIORITY);
+    g_clientMarked = true;
+}
 struct thread_storage* __tls_current(void) { return g_testTLS; }
 int __tls_update_environment(void)
 {

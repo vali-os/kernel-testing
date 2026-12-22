@@ -648,6 +648,18 @@ MSSync(
     (void)size;
 }
 
+void
+ArchMmuSyncCode(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ vaddr_t        address,
+    _In_ size_t         length)
+{
+    (void)memorySpace;
+    (void)address;
+    (void)length;
+    assert(!"no mapping of this test is written by a program loader");
+}
+
 size_t
 CpuDataCacheLineSize(void)
 {

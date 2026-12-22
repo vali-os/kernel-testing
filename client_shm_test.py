@@ -29,7 +29,10 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
     command = [os.environ.get('CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
                '-DVALI', '-DTESTING', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
                '-fms-extensions', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-               '-Wno-unused-parameter', '-Wno-sign-compare', '-ffunction-sections', '-fdata-sections']
+               '-Wno-unused-parameter', '-Wno-sign-compare', '-ffunction-sections', '-fdata-sections',
+               # The descriptor tests feed the parser bytes a broken device could send. The
+               # sanitizers turn a read or write outside those bytes, and a leak, into a failure.
+               '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     command += ['-I' + directory] + ['-I' + str(ROOT / path) for path in includes]
     command += [str(ROOT / 'testing/client_shm_test.c'), str(ROOT / 'librt/libds/list.c'),
                 '-Wl,--gc-sections', '-o', directory + '/test']
@@ -48,10 +51,122 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
             raise RuntimeError('Undetected regression: inverted pool cleanup')
         print('Rejected inverted pool-cleanup mutation', flush=True)
         # A second alternate setting must grow the settings of its own interface.
-        anchor = '                currentInterface->settings_count = newCount;\n'
+        anchor = '        interface->settings_count = newCount;\n'
         assert anchor in source
         mutant.write_text(source.replace(anchor, ''))
         subprocess.run(command + [f'-DUSB_SOURCE="{mutant}"'], check=True)
         if subprocess.run([directory + '/test']).returncode == 0:
             raise RuntimeError('Undetected regression: alternate setting not counted')
         print('Rejected uncounted alternate-setting mutation', flush=True)
+        # The configuration descriptor code of libusb. Each entry is a name, the text to
+        # find once in functions.c and its replacement.
+        mutations = [
+            ('header read ignores the configuration position',
+             'USBPACKET_TYPE_GET_DESC, configurationIndex, USB_DESCRIPTOR_CONFIG, 0,\n'
+             '            sizeof(usb_config_descriptor_t), &header);',
+             'USBPACKET_TYPE_GET_DESC, 0, USB_DESCRIPTOR_CONFIG, 0,\n'
+             '            sizeof(usb_config_descriptor_t), &header);'),
+            ('full read ignores the configuration position',
+             'USBPACKET_TYPE_GET_DESC, configurationIndex, USB_DESCRIPTOR_CONFIG, 0,\n'
+             '        length, bytes);',
+             'USBPACKET_TYPE_GET_DESC, 0, USB_DESCRIPTOR_CONFIG, 0,\n'
+             '        length, bytes);'),
+            ('configuration position sent in wIndex',
+             'USBPACKET_TYPE_GET_DESC, configurationIndex, USB_DESCRIPTOR_CONFIG, 0,\n'
+             '        length, bytes);',
+             'USBPACKET_TYPE_GET_DESC, 0, USB_DESCRIPTOR_CONFIG, configurationIndex,\n'
+             '        length, bytes);'),
+            ('stored length used for another configuration',
+             'if (isSelected && deviceContext->configuration_length > sizeof(usb_config_descriptor_t)) {',
+             'if (deviceContext->configuration_length > sizeof(usb_config_descriptor_t)) {'),
+            ('length stored for a configuration that is not selected',
+             '    if (isSelected) {\n        deviceContext->configuration_length = length;',
+             '    if (true) {\n        deviceContext->configuration_length = length;'),
+            ('header total length not checked',
+             'header.TotalLength < sizeof(usb_config_descriptor_t)) {\n            TRACE(',
+             'false) {\n            TRACE('),
+            ('header type not checked',
+             'if (header.Type != USB_DESCRIPTOR_CONFIG ||',
+             'if (false ||'),
+            ('active configuration read from position 0',
+             'return UsbGetConfigDescriptor(deviceContext, deviceContext->configuration_index, configuration);',
+             'return UsbGetConfigDescriptor(deviceContext, 0, configuration);'),
+            ('position outside one byte accepted',
+             'if (configurationIndex < 0 || configurationIndex > UINT8_MAX) {',
+             'if (false) {'),
+            ('interface number not checked',
+             'if (descriptor->NumInterface >= configuration->base.NumInterfaces) {',
+             'if (false) {'),
+            ('endpoint count not checked',
+             'if (currentSetting == NULL || endpointIndex >= (int)currentSetting->base.NumEndpoints) {',
+             'if (currentSetting == NULL) {'),
+            ('endpoint without an interface accepted',
+             'if (currentSetting == NULL || endpointIndex >= (int)currentSetting->base.NumEndpoints) {',
+             'if (endpointIndex >= (int)currentSetting->base.NumEndpoints) {'),
+            ('repeated setting replaces the first',
+             'if (setting->base.Length != 0) {',
+             'if (false) {'),
+            ('total length does not end the configuration',
+             'if (configuration->base.TotalLength < length) {',
+             'if (false) {'),
+            ('short input accepted',
+             '    if (length < sizeof(usb_config_descriptor_t)) {\n        memset(',
+             '    if (false) {\n        memset('),
+            ('descriptor may run past the end',
+             'if (length < 2 || length > bytesLeft) {',
+             'if (length < 2) {'),
+            ('descriptor length of one accepted',
+             'if (length < 2 || length > bytesLeft) {',
+             'if (length < 1 || length > bytesLeft) {'),
+            ('end of the bytes not checked',
+             '    if (bytesLeft < 2) {\n        return NULL;',
+             '    if (false) {\n        return NULL;'),
+            ('SET_INTERFACE with its two numbers swapped',
+             'USBPACKET_TYPE_SET_INTERFACE, alternateSetting, 0, interfaceNumber, 0, NULL);',
+             'USBPACKET_TYPE_SET_INTERFACE, interfaceNumber, 0, alternateSetting, 0, NULL);'),
+            # The pipe calls.
+            ('an IN pipe gives read access and an OUT pipe write access',
+             'isIn ? GrantTokenScopeWrite : GrantTokenScopeRead,',
+             'isIn ? GrantTokenScopeRead : GrantTokenScopeWrite,'),
+            ('a pipe gives the controller read and write access',
+             'isIn ? GrantTokenScopeWrite : GrantTokenScopeRead,',
+             'GrantTokenScopeWrite | GrantTokenScopeRead,'),
+            ('the token of a pipe is never taken away',
+             '    OSGrantTokenRevoke(pool.Token.ControlHandleID);\n    return status;\n}\n\noserr_t\nUsbPipeSubmit(',
+             '    return status;\n}\n\noserr_t\nUsbPipeSubmit('),
+            ('the endpoint of a pipe keeps its direction bit',
+             'pipe.endpoint_address = USB_ENDPOINT_ADDRESS(description->EndpointAddress);',
+             'pipe.endpoint_address = description->EndpointAddress;'),
+            ('the burst size of a pipe is not passed on',
+             '    pipe.max_burst        = description->MaxBurst;\n', ''),
+            ('a refused pipe looks open',
+             '    if (status == OS_EOK) {\n        *pipeOut = (UsbPipe_t) {',
+             '    if (true) {\n        *pipeOut = (UsbPipe_t) {'),
+            ('more than 32 requests in one message',
+             '    if (count == 0 || count > USB_PIPE_REQUESTS_MAX) {',
+             '    if (count == 0) {'),
+            ('a failed flush leaves a round number behind',
+             '    *roundOut = 0;\n    if (ctt_usbhost_flush_pipe(',
+             '    if (ctt_usbhost_flush_pipe('),
+            ('the answer of a close is not passed on',
+             '    if (ctt_usbhost_close_pipe_result(GetGrachtClient(), &msg.base, &status) != 0) {\n'
+             '        return OS_EPROTOCOL;\n    }\n    return status;',
+             '    if (ctt_usbhost_close_pipe_result(GetGrachtClient(), &msg.base, &status) != 0) {\n'
+             '        return OS_EPROTOCOL;\n    }\n    return OS_EOK;'),
+            ('free walks a configuration without interfaces',
+             'if (!configuration || !configuration->interfaces) {',
+             'if (!configuration) {'),
+        ]
+        for name, old, new in mutations:
+            assert source.count(old) == 1, name
+            mutant.write_text(source.replace(old, new))
+            subprocess.run(command + [f'-DUSB_SOURCE="{mutant}"'], check=True)
+            # A mutant may loop forever, which counts as a failure of the test too.
+            try:
+                survived = subprocess.run([directory + '/test'], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+            except subprocess.TimeoutExpired:
+                survived = False
+            if survived:
+                raise RuntimeError('Undetected regression: ' + name)
+            print('Rejected mutation: ' + name, flush=True)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Host test of the reset and power domain controller kinds: their node
+# Host test of the reset, power domain and I2C controller kinds: their node
 # lookup, the reset owner and the power domain owner of a controller with the
-# counting they share, and DeviceReset through the reset owner
+# counting they share, its I2C owner, and DeviceReset through the reset owner
 # (reset_controller_test.c).
 set -euo pipefail
 mutation_check=0
@@ -52,6 +52,21 @@ cat > "$temporary/synth.dts" <<'DTS'
         compatible = "test,pm";
         #power-domain-cells = <1>;
         #reset-cells = <1>;
+    };
+    expander@c000 {
+        compatible = "test,expander";
+        gpio-controller;
+        #gpio-cells = <2>;
+        #mbox-cells = <0>;
+        phandle = <12>;
+    };
+    expander-client {
+        compatible = "test,expander-client";
+        mboxes = <12>;
+    };
+    off@d000 {
+        compatible = "test,off";
+        status = "disabled";
     };
     mailbox@5000 {
         compatible = "test,mailbox";
@@ -147,9 +162,10 @@ fi
 # that file, its replacement. The refusal of a disable while a reset line or
 # power domain has users is made by DmControllerSwitchesUnregister and again
 # by the owner list (owners.c), so a change to one of them alone changes
-# nothing and is not listed. The check before any change in
-# __ControllerDisable is listed: a disable of two kinds would take the owner
-# of the other kind away first.
+# nothing and is not listed. The same goes for the I2C users in
+# DmI2cUnregister. The check before any change in __ControllerDisable is
+# listed: a disable of two kinds would take the owner of the other kind away
+# first.
 python3 - "$root" "$temporary" <<'PY' > "$temporary/mutations.txt"
 import sys
 mutations = [
@@ -207,31 +223,17 @@ mutations = [
      "    return DmControllerPowerDomainSetEnabled(controller, domain, on);",
      "    return DmControllerPowerDomainSetEnabled(controller, domain, !on);"),
     ("reset users not counted as controller users", "dependency/controller/controller.c",
-     "    users += DmControllerSwitchesUsers(&controller->Resets);\n    users += DmControllerSwitchesUsers(&controller->PowerDomains);\n"
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users != 0;",
-     "    users += DmControllerSwitchesUsers(&controller->PowerDomains);\n"
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users != 0;"),
+     "    return consumer->Controller != NULL && __ControllerUsers(consumer->Controller) != 0;",
+     "    return consumer->Controller != NULL && __ControllerUsers(consumer->Controller) -\n           DmControllerSwitchesUsers(&consumer->Controller->Resets) != 0;"),
     ("power domain users not counted as controller users", "dependency/controller/controller.c",
-     "    users += DmControllerSwitchesUsers(&controller->PowerDomains);\n"
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users != 0;",
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users != 0;"),
+     "    return consumer->Controller != NULL && __ControllerUsers(consumer->Controller) != 0;",
+     "    return consumer->Controller != NULL && __ControllerUsers(consumer->Controller) -\n           DmControllerSwitchesUsers(&consumer->Controller->PowerDomains) != 0;"),
     ("reset users not counted for ended records", "dependency/controller/controller.c",
-     "    users += DmControllerSwitchesUsers(&controller->Resets);\n    users += DmControllerSwitchesUsers(&controller->PowerDomains);\n"
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users;",
-     "    users += DmControllerSwitchesUsers(&controller->PowerDomains);\n"
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users;"),
+     "    return controller->State == DmControllerEnded && __ControllerUsers(controller) == 0 &&",
+     "    return controller->State == DmControllerEnded && __ControllerUsers(controller) -\n           DmControllerSwitchesUsers(&controller->Resets) == 0 &&"),
     ("power domain users not counted for ended records", "dependency/controller/controller.c",
-     "    users += DmControllerSwitchesUsers(&controller->PowerDomains);\n"
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users;",
-     "    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {\n"
-     "        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);\n    }\n    return users;"),
+     "    return controller->State == DmControllerEnded && __ControllerUsers(controller) == 0 &&",
+     "    return controller->State == DmControllerEnded && __ControllerUsers(controller) -\n           DmControllerSwitchesUsers(&controller->PowerDomains) == 0 &&"),
     ("disable checks reset users too late", "dependency/controller/controller.c",
      "    if ((kinds & DEVICE_CONTROLLER_RESET) && DmControllerSwitchesUsers(&controller->Resets) != 0) {",
      "    if (0) {"),
@@ -297,6 +299,58 @@ mutations = [
     ("collect frees a record that has users", "dependency/controller/controller.c",
      "    return controller->State == DmControllerEnded && __ControllerUsers(controller) == 0 &&",
      "    return controller->State == DmControllerEnded &&"),
+    # The I2C kind (stage 1c of docs/display-modes-hotplug-design.md).
+    ("I2C kind refused for a tree device", "dependency/controller/controller.h",
+     "DEVICE_CONTROLLER_FIRMWARE | DEVICE_CONTROLLER_I2C | \\\n",
+     "DEVICE_CONTROLLER_FIRMWARE | \\\n"),
+    ("I2C kind refused by the node lookup", "firmware/bindings/controllers.c",
+     "                                 DEVICE_CONTROLLER_I2C | DEVICE_CONTROLLER_PINS |",
+     "                                 DEVICE_CONTROLLER_PINS |"),
+    ("I2C node not recorded by the lookup", "firmware/bindings/controllers.c",
+     "        result.I2cNode = node;\n", ""),
+    ("I2C node recorded without the kind", "firmware/bindings/controllers.c",
+     "    if (kinds & DEVICE_CONTROLLER_I2C) {\n        result.I2cNode = node;",
+     "    if (1) {\n        result.I2cNode = node;"),
+    ("enable skips the I2C owner", "dependency/controller/controller.c",
+     "        status = DmI2cRegister(controller, &nodes);",
+     "        status = OS_EOK;"),
+    ("enable does not record the I2C node", "dependency/controller/i2c-owner.c",
+     "    controller->I2cNode = nodes->I2cNode;\n", ""),
+    ("failed enable keeps the I2C owner", "dependency/controller/controller.c",
+     "    if (registered & DEVICE_CONTROLLER_I2C) {",
+     "    if (0) {"),
+    ("I2C registration not recorded", "dependency/controller/controller.c",
+     "        registered |= DEVICE_CONTROLLER_I2C;\n", ""),
+    ("disable checks I2C users too late", "dependency/controller/controller.c",
+     "    if ((kinds & DEVICE_CONTROLLER_I2C) && DmI2cUsers(controller) != 0) {",
+     "    if (0) {"),
+    ("disable keeps the I2C owner", "dependency/controller/controller.c",
+     "    if (kinds & DEVICE_CONTROLLER_I2C) {\n        status = DmI2cUnregister(controller);",
+     "    if (0) {\n        status = DmI2cUnregister(controller);"),
+    ("I2C users not counted as controller users", "dependency/controller/controller.c",
+     "    users += DmI2cUsers(controller);\n", ""),
+    ("freed record keeps the I2C owner", "dependency/controller/controller.c",
+     "    status = DmI2cUnregister(controller);\n    if (status != OS_EOK) {\n        ERROR(\"__ControllerFree",
+     "    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR(\"__ControllerFree"),
+    ("ended I2C controller found as owner", "dependency/controller/i2c-owner.c",
+     "    return controller->State == DmControllerWorking && dependency->Kind == FdtPlatformI2c;",
+     "    return dependency->Kind == FdtPlatformI2c;"),
+    ("I2C owner accepts another kind", "dependency/controller/i2c-owner.c",
+     "    return controller->State == DmControllerWorking && dependency->Kind == FdtPlatformI2c;",
+     "    return controller->State == DmControllerWorking;"),
+    ("ended I2C controller hands out a token", "dependency/controller/i2c-owner.c",
+     "    if (!DmControllerIsWorking(controller)) {",
+     "    if (0) {"),
+    ("I2C owner registered for the clock kind", "dependency/controller/i2c-owner.c",
+     "    status = DmDependencyRegister(nodes->I2cNode, FdtPlatformI2c, &g_i2cOperations, controller);",
+     "    status = DmDependencyRegister(nodes->I2cNode, FdtPlatformClock, &g_i2cOperations, controller);"),
+    ("ACPI record starts with node 0", "dependency/controller/controller.c",
+     "    controller->I2cNode = FDT_CONTROLLER_NONE;\n    DmControllerResetsInitialize",
+     "    DmControllerResetsInitialize"),
+    ("users of an ACPI record looked up without a node", "dependency/controller/i2c-owner.c",
+     "    if (controller->I2cNode == FDT_CONTROLLER_NONE) {\n        return 0;\n    }\n", ""),
+    ("ACPI record unregistered without a node", "dependency/controller/i2c-owner.c",
+     "    if (node == FDT_CONTROLLER_NONE) {\n        return OS_EOK;\n    }\n", ""),
 ]
 for name, path, before, after in mutations:
     print(repr((name, path, before, after)))

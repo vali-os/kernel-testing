@@ -543,6 +543,25 @@ __UnknownVersionCase(void)
     V3dProgramFinish();
 }
 
+/**
+ * The session handle cannot be imported: the run fails at open-session, and
+ * the program closes the session again, as it would outlive the program.
+ */
+static void
+__HandleImportFailsCase(void)
+{
+    struct V3dProgramRelease release = { V3dProgramReleasedSession, OS_EOK };
+
+    __Start(V3dModelV42);
+    g_graphicsHandleHost.FailImport = OS_EOOM;
+    __Run(TEST_LONG_WAIT_NS);
+    __ExpectFailure(V3dTestStepOpenSession, OS_EOOM);
+    V3dProgramExpectReleases(&release, 1);
+    assert(g_graphicsHandleHost.LiveReferences == 0);
+    __ExpectNothingLeft();
+    V3dProgramFinish();
+}
+
 static void
 __ExportFailsCase(void)
 {
@@ -877,6 +896,7 @@ main(void)
     __JobFailsCase();
     __WaitTimesOutCase();
     __UnknownVersionCase();
+    __HandleImportFailsCase();
     __ExportFailsCase();
     __CreateFailsCase();
     __ReleaseRefusedCase();
@@ -889,7 +909,7 @@ main(void)
     __ViewAccessCallsCase(V3dModelV71);
     puts("graphics v3d clear: the clear test program against the V3D module on V3D 4.2 and 7.1 reports PASS "
          "for a cleared target and the right failure for an untouched or wrong target, a failed job, a wait "
-         "that timed out, an unknown version, a failed export, a failed buffer and a refused release, times 16 more "
+         "that timed out, an unknown version, a session handle that cannot be imported, a failed export, a failed buffer and a refused release, times 16 more "
          "jobs after a pass and keeps the PASS when a timed job fails, refuses a busy release after the job and a "
          "mapping outside 32 bit addresses, makes CPU access calls on its views only without feature bit 3, and "
          "leaves nothing behind");

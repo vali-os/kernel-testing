@@ -376,7 +376,7 @@ __TryLimits(
         operations.Storage = &g_graphicsTestStorage;
         operations.Jobs = &g_graphicsTestJobs;
     }
-    status = GraphicsServiceCreate(&info, &operations, &service);
+    status = GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &service);
     if (status == OS_EOK) {
         assert(GraphicsServiceDestroy(service) == OS_EOK);
     } else {

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Run the actual early ARM64 memory policy with ASan/UBSan, and count the boot
 tables the identity map uses for a laptop-shaped memory map under qemu-aarch64.
+The program under qemu-aarch64 also checks which pages get a code sync.
 
 --mutation-check also checks that the host test rejects deliberate breakage of
-boot-memory.c. Each mutant is a private copy, the source is never edited.
+boot-memory.c, and the qemu-aarch64 program breakage of the code sync in
+memory.c. Each mutant is a private copy, the source is never edited.
 """
 import argparse
 import os
@@ -95,6 +97,85 @@ mutations = [
 ]
 
 
+# Breakage of the code sync in memory.c. boot_tables_test.c must reject it.
+table_mutations = [
+    ('no code sync for new pages', 'if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {', 'if (0) {'),
+    ('code sync for reservations', 'if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {',
+     'if (__IsUserCode(attributes) && count > 0) {'),
+    ('code sync for an empty call', '__IsUserCode(attributes) && count > 0) {', '__IsUserCode(attributes)) {'),
+    ('code sync for pages that are not executable', 'return (value & PAGE_USER) && !(value & PAGE_UXN);',
+     'return (value & PAGE_USER) != 0;'),
+    ('only the first new page synced', '        for (int i = 0; i < count; i++) {\n            __SyncCodeInFrame(physical[i]',
+     '        for (int i = 0; i < 1; i++) {\n            __SyncCodeInFrame(physical[i]'),
+    ('code sync completed for each page', '            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);\n        }\n        Arm64CodeSyncFinish();',
+     '            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);\n            Arm64CodeSyncFinish();\n        }'),
+    ('code sync of new pages not completed',
+     '            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);\n        }\n        Arm64CodeSyncFinish();',
+     '            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);\n        }'),
+    ('frame touched without a kernel mapping', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {', 'if (0) {'),
+    ('uncached RAM left out', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {',
+     'if (content != Arm64RangeCachedRam) {'),
+    ('no code sync on commit', '    __SyncReservedCode(space, address, physical, count);\n\n', ''),
+    ('code sync on commit under the table lock',
+     '    __SyncReservedCode(space, address, physical, count);\n\n    SpinlockAcquireIrq(&g_tableLock);',
+     '    SpinlockAcquireIrq(&g_tableLock);\n    __SyncReservedCode(space, address, physical, count);\n'),
+    ('code sync of committed data pages', 'if ((attributes & (userCode | MAPPING_COMMIT)) == userCode) {', 'if (attributes) {'),
+    ('committed page synced again', 'if ((attributes & (userCode | MAPPING_COMMIT)) == userCode) {',
+     'if ((attributes & userCode) == userCode) {'),
+    ('code sync on commit not completed', '    if (synced != 0) {', '    if (0) {'),
+    ('code sync on commit always completed', '    if (synced != 0) {', '    if (1) {'),
+    ('commit looks at the first page only', '            synced++;\n        }\n        address += ARM64_PAGE_SIZE;',
+     '            synced++;\n        }'),
+    ('no code sync on update', 'if ((replacement & TABLE_VALID) && __IsUserCode(replacement) && count > 0) {', 'if (0) {'),
+    ('code sync on every update', 'if ((replacement & TABLE_VALID) && __IsUserCode(replacement) && count > 0) {', 'if (1) {'),
+    ('only the first updated page synced', 'ArchMmuSyncCode(space, address, (size_t)count * ARM64_PAGE_SIZE);',
+     'ArchMmuSyncCode(space, address, ARM64_PAGE_SIZE);'),
+    ('range syncs whole pages', '            __SyncCodeInFrame(physical, step);',
+     '            __SyncCodeInFrame(physical & ~(ARM64_PAGE_SIZE - 1ULL), ARM64_PAGE_SIZE);'),
+    ('range steps from an unaligned address', 'step = ARM64_PAGE_SIZE - (address & (ARM64_PAGE_SIZE - 1));', 'step = ARM64_PAGE_SIZE;'),
+    ('range goes past its end', '        if (step > length) {\n            step = length;\n        }\n',
+     '        if (step > length) {\n            length = step;\n        }\n'),
+    ('virtual address used for the sync', '            __SyncCodeInFrame(physical, step);',
+     '            Arm64CodeSyncRange(address, step);'),
+    ('empty range synced', '    if (length == 0) {\n        return;\n    }\n\n    while (length != 0) {', '    while (length != 0) {'),
+]
+
+# The end of the function that installs, commits or updates pages, up to the
+# comment of the function after it.
+SET_END = ('    SpinlockReleaseIrq(&g_tableLock);\n    return status;\n}\n', '\n/**\n * @brief Maps a consecutive')
+COMMIT_END = (SET_END[0], '\n/**\n * @brief Reads mapping attributes')
+UPDATE_END = (SET_END[0], '\n/**\n * @brief Removes page entries')
+
+
+def sync_after(end, sync):
+    """Return the replacement that does a sync after the entries are written."""
+    return ''.join(end), end[0].replace('    return status;', sync + '    return status;') + end[1]
+
+
+# Breakage that needs two changes: the sync moves behind the entries.
+order_mutations = [
+    ('new pages mapped before their sync',
+     [('if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {', 'if (0) {'),
+      sync_after(SET_END, '    if (__IsUserCode(attributes)) {\n        __SyncCodeInFrame(physical[0], ARM64_PAGE_SIZE);\n'
+                          '        Arm64CodeSyncFinish();\n    }\n')]),
+    ('reserved pages committed before their sync',
+     [('    __SyncReservedCode(space, address, physical, count);\n\n', ''),
+      sync_after(COMMIT_END, '    __SyncCodeInFrame(physical[0], ARM64_PAGE_SIZE);\n    Arm64CodeSyncFinish();\n')]),
+    ('pages made executable before their sync',
+     [('if ((replacement & TABLE_VALID) && __IsUserCode(replacement) && count > 0) {', 'if (0) {'),
+      sync_after(UPDATE_END, '    if (__IsUserCode(replacement)) {\n'
+                             '        ArchMmuSyncCode(space, address - count * ARM64_PAGE_SIZE, count * ARM64_PAGE_SIZE);\n    }\n')]),
+]
+
+
+def run_tables(memory, source, binary, extra=()):
+    subprocess.run(qemu_flags + list(extra) + [f'-DMEMORY_SOURCE="{memory}"',
+                                               str(root / 'testing/arm64-kernel/boot_tables_test.c'), str(source),
+                                               arm64_modules.source('memory', 'device.c', absolute=True),
+                                               '-o', str(binary)], check=True)
+    return subprocess.run(['qemu-aarch64', str(binary)], capture_output=True, timeout=60)
+
+
 def run_host(source, binary, extra=()):
     subprocess.run(host_flags + list(extra) + [str(root / 'testing/arm64-kernel/boot_memory_test.c'),
                                                str(source), '-o', str(binary)], check=True)
@@ -110,11 +191,11 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
     if result.returncode:
         raise SystemExit(result.stderr.decode())
 
-    tables = temporary / 'tables'
-    subprocess.run(qemu_flags + [str(root / 'testing/arm64-kernel/boot_tables_test.c'), str(source),
-                                 arm64_modules.source('memory', 'device.c', absolute=True),
-                                 '-o', str(tables)], check=True)
-    subprocess.run(['qemu-aarch64', str(tables)], check=True, timeout=60)
+    memory = Path(arm64_modules.source('memory', 'memory.c', absolute=True))
+    result = run_tables(memory, source, temporary / 'tables')
+    print(result.stdout.decode(), end='')
+    if result.returncode:
+        raise SystemExit(result.stderr.decode() or 1)
 
     if args.mutation_check:
         original = source.read_text()
@@ -126,3 +207,17 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
             result = run_host(mutant, temporary / 'mutant', ['-Wno-error'])
             assert result.returncode != 0 and b'failed at' in result.stdout, name
             print('Rejected boot memory mutation:', name, flush=True)
+
+        original = memory.read_text()
+        code_mutations = [(name, [(old, new)]) for name, old, new in table_mutations] + order_mutations
+        for name, replacements in code_mutations:
+            mutated = original
+            for old, new in replacements:
+                assert mutated.count(old) == 1, name
+                mutated = mutated.replace(old, new)
+            mutant = temporary / 'memory.c'
+            mutant.write_text(mutated)
+            result = run_tables(mutant, source, temporary / 'mutant', ['-w'])
+            assert result.returncode != 0 and b'failed at' in result.stdout, name
+            print('Rejected code sync mutation:', name, flush=True)
+        print(f'Rejected {len(mutations)} boot memory and {len(code_mutations)} code sync mutations')

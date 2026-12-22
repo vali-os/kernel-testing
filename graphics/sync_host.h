@@ -16,6 +16,10 @@ typedef oserr_t (*GraphicsHostFutexFn)(
     _In_ OSFutexParameters_t* parameters,
     _In_ OSAsyncContext_t*    async);
 
+// The notification handle of a usched job of the tests, see
+// usched_notification_handle in sync_host.c.
+#define GRAPHICS_HOST_JOB_NOTIFICATION 66U
+
 /** Sets the function the stand-in of OSFutex calls, or NULL for the default. */
 void
 GraphicsHostSetFutex(

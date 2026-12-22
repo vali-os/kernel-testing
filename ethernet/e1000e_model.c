@@ -1,0 +1,1675 @@
+// Model of the cards for the host tests of the e1000e driver. See
+// e1000e_model.h.
+
+#include "e1000e_model.h"
+
+#include <event.h>
+#include <io.h>
+#include <ioctl.h>
+
+// Device addresses differ from CPU addresses by this much, so a register or a
+// descriptor that holds a CPU address, or only half of a device address, is
+// seen.
+#define DEVICE_OFFSET 0x1200000000000000ULL
+
+gracht_protocol_t ctt_driver_server_protocol;
+
+struct Card    g_cards[2];
+uint64_t       g_time;
+bool           g_locked;
+EthernetSlot_t g_slots[MODEL_SLOTS];
+
+unsigned     g_writes, g_failWrite;
+size_t       g_failedOffset;
+uint32_t     g_failedValue;
+unsigned     g_waits, g_failWait;
+bool         g_sleepFails, g_stallFails;
+unsigned     g_stalls;
+enum Failure g_failure;
+DeviceIo_t   g_window;
+unsigned     g_beginFails, g_endFails;
+
+uint32_t     g_offeredModes = INTERRUPT_STRATEGY_MSI | INTERRUPT_STRATEGY_INTx;
+struct Event g_events[MODEL_EVENTS];
+unsigned     g_releaseFails;
+bool         g_handlerWriteFails, g_signalFails;
+bool         g_eventQueryFails, g_eventReadFails, g_loopRemoveFails, g_eventCloseFails;
+void       (*g_afterPoll)(void);
+
+unsigned g_configs, g_failConfig;
+bool     g_configWriteIgnored;
+unsigned g_configWrites;
+
+char     g_log[65536];
+unsigned g_errors, g_warnings;
+
+void
+OSSysLogWrite(
+    enum OSSysLogLevel level,
+    const char*        format, ...)
+{
+    size_t  used = strlen(g_log);
+    va_list arguments;
+
+    if (level == OSSYSLOGLEVEL_ERROR) {
+        g_errors++;
+    } else if (level == OSSYSLOGLEVEL_WARNING) {
+        g_warnings++;
+    }
+    CHECK(sizeof(g_log) - used > 1024);
+    va_start(arguments, format);
+    vsnprintf(g_log + used, 1000, format, arguments);
+    va_end(arguments);
+    strcat(g_log, "\n");
+}
+
+void
+ClearLog(void)
+{
+    g_log[0] = 0;
+    g_errors = 0;
+    g_warnings = 0;
+}
+
+bool
+Logged(const char* text)
+{
+    return strstr(g_log, text) != NULL;
+}
+
+static struct Card*
+CardOf(uuid_t id)
+{
+    for (int i = 0; i < 2; i++) {
+        if (g_cards[i].Id == id) {
+            return &g_cards[i];
+        }
+    }
+    CHECK(!"unknown card");
+    return NULL;
+}
+
+uint32_t*
+Reg(struct Card* card, size_t offset)
+{
+    return &card->Registers[offset / 4];
+}
+
+// The register values after a reset. The fixes must turn the marked bits.
+static void
+SetDefaults(struct Card* card)
+{
+    memset(card->Registers, 0, sizeof(card->Registers));
+    *Reg(card, CTRL) = BIT(29) | BIT(11) | BIT(12) | BIT(27) | BIT(28) | BIT(0);
+    *Reg(card, CTRL_EXT) = BIT(23) | BIT(3);
+    *Reg(card, TXDCTL) = BIT(20) | BIT(3);
+    *Reg(card, TXDCTL1) = BIT(20) | BIT(3);
+    *Reg(card, TARC0) = (0xFU << 27) | BIT(3);
+    *Reg(card, GCR) = BIT(3);
+    *Reg(card, GCR2) = BIT(3);
+    *Reg(card, RCTL) = card->ReceiverStaysOn ? BIT(1) : 0;
+    *Reg(card, TCTL) = card->TransmitterStaysOn ? BIT(1) : BIT(28) | BIT(11) | BIT(21);
+    *Reg(card, ICR) = BIT(2);
+    *Reg(card, RAL0) = card->NvmLow;
+    *Reg(card, RAH0) = card->NvmHigh;
+    // The ring registers and the multicast table hold rubbish.
+    for (size_t offset = RDBAL; offset <= RDT; offset += 4) {
+        *Reg(card, offset) = 0x5A5A5A50;
+        *Reg(card, offset + TDBAL - RDBAL) = 0x5A5A5A50;
+    }
+    memset(Reg(card, MTA), 0xFF, 128 * 4);
+}
+
+void
+SetConfig16(struct Card* card, unsigned offset, uint16_t value)
+{
+    memcpy(&card->Config[offset], &value, sizeof(value));
+}
+
+uint16_t
+GetConfig16(struct Card* card, unsigned offset)
+{
+    uint16_t value;
+
+    memcpy(&value, &card->Config[offset], sizeof(value));
+    return value;
+}
+
+// A card that the firmware left running: engines on, interrupts enabled.
+static void
+InitializeCard(struct Card* card, uuid_t id, uint16_t productId)
+{
+    memset(card, 0, sizeof(*card));
+    card->Id = id;
+    card->ProductId = productId;
+    card->NvmLow = 0x01005452;
+    card->NvmHigh = 0x80000000 | 0x0200 | (uint32_t)id;
+    SetDefaults(card);
+    *Reg(card, RCTL) = BIT(1) | BIT(15);
+    *Reg(card, TCTL) = BIT(1) | BIT(3);
+    *Reg(card, IMS) = BIT(2);
+
+    SetConfig16(card, 0x06, 0x0010);
+    card->Config[0x34] = CAP_POWER;
+    SetConfig16(card, CAP_POWER, CAP_MSI << 8 | 0x01);
+    SetConfig16(card, CAP_MSI, CAP_EXPRESS << 8 | 0x05);
+    SetConfig16(card, CAP_EXPRESS, 0x0010);
+    SetConfig16(card, LINK_CONTROL, 0x0043);
+
+    card->Phy[1] = 0x7949;
+    card->Phy[2] = PHY_ID_82574 >> 16;
+    card->Phy[3] = PHY_ID_82574 & 0xFFFF;
+    card->Phy[15] = 0x3000;
+    card->LinkBits = BIT(0) | BIT(1) | BIT(7);
+}
+
+void
+ResetModel(void)
+{
+    InitializeCard(&g_cards[0], 7, 0x10D3);
+    InitializeCard(&g_cards[1], 8, 0x150C);
+    g_writes = g_failWrite = g_waits = g_failWait = 0;
+    g_failedOffset = SIZE_MAX;
+    g_failedValue = 0;
+    g_sleepFails = g_stallFails = false;
+    g_stalls = 0;
+    g_failure = FailNone;
+    g_beginFails = g_endFails = 0;
+    g_releaseFails = 0;
+    g_handlerWriteFails = g_signalFails = false;
+    g_eventQueryFails = g_eventReadFails = g_loopRemoveFails = g_eventCloseFails = false;
+    g_afterPoll = NULL;
+    memset(g_events, 0, sizeof(g_events));
+    memset(g_slots, 0, sizeof(g_slots));
+    memset(&g_window, 0, sizeof(g_window));
+    g_window.Type = DeviceIoMemoryBased;
+    g_window.Access.Memory.Length = WINDOW_SIZE;
+    g_configs = g_failConfig = g_configWrites = 0;
+    g_configWriteIgnored = false;
+    ClearLog();
+}
+
+// INT_ASSERTED follows the enabled causes. When it goes from clear to set the
+// card raises its interrupt, which runs the fast handler at once. An INTx line
+// must be quiet when the handler returns, or it would run again for ever.
+static void
+UpdateInterrupt(struct Card* card)
+{
+    bool before = (*Reg(card, ICR) & ASSERTED) != 0;
+    bool now = (*Reg(card, ICR) & *Reg(card, IMS) & ~ASSERTED) != 0;
+
+    *Reg(card, ICR) = now ? *Reg(card, ICR) | ASSERTED : *Reg(card, ICR) & ~ASSERTED;
+    if (now && !before && card->Delivering) {
+        CHECK(ModelRunHandler(card) == IRQSTATUS_HANDLED);
+        CHECK(g_handlerWriteFails || !(*Reg(card, ICR) & ASSERTED));
+    }
+}
+
+void
+ModelCause(struct Card* card, uint32_t causes)
+{
+    *Reg(card, ICR) |= causes;
+    UpdateInterrupt(card);
+}
+
+void
+ModelSetLink(struct Card* card, uint32_t linkBits)
+{
+    card->LinkBits = linkBits;
+    ModelCause(card, LSC);
+}
+
+static uint32_t
+TakeCauses(struct Card* card)
+{
+    uint32_t value = *Reg(card, ICR);
+
+    *Reg(card, ICR) = 0;
+    return value;
+}
+
+// The function table of the fast handler. The handler may use nothing else.
+static size_t
+HandlerRead(DeviceIo_t* io, size_t offset, size_t length)
+{
+    struct Card* card = CardOf(io->Id);
+    size_t       used = strlen(card->HandlerLog);
+
+    CHECK(io == card->HandlerRegisters && length == 4 && card->Mapped);
+    snprintf(card->HandlerLog + used, sizeof(card->HandlerLog) - used, "r%zX ", offset);
+    if (card->Gone) {
+        return UINT32_MAX;
+    }
+    CHECK(offset == ICR || offset == STATUS);
+    return offset == ICR ? TakeCauses(card) : *Reg(card, offset);
+}
+
+static oserr_t
+HandlerWrite(DeviceIo_t* io, size_t offset, size_t value, size_t length)
+{
+    struct Card* card = CardOf(io->Id);
+    size_t       used = strlen(card->HandlerLog);
+
+    CHECK(io == card->HandlerRegisters && length == 4 && card->Mapped);
+    snprintf(card->HandlerLog + used, sizeof(card->HandlerLog) - used, "w%zX ", offset);
+    CHECK(offset == IMC && value == UINT32_MAX);
+    if (g_handlerWriteFails) {
+        return OS_EDEVFAULT;
+    }
+    *Reg(card, IMS) = 0;
+    UpdateInterrupt(card);
+    return OS_EOK;
+}
+
+static struct Event*
+EventOf(int descriptor)
+{
+    CHECK(descriptor >= EVENT_DESCRIPTOR && descriptor < EVENT_DESCRIPTOR + MODEL_EVENTS);
+    CHECK(g_events[descriptor - EVENT_DESCRIPTOR].Open);
+    return &g_events[descriptor - EVENT_DESCRIPTOR];
+}
+
+// The kernel answers OS_EINCOMPLETE when the signal raised the event, and OS_EOK
+// when it was raised already.
+static oserr_t
+HandlerSignal(uuid_t handle)
+{
+    struct Event* event = EventOf((int)handle);
+
+    // The service can run as soon as the event is raised. The causes must be
+    // off and recorded by then.
+    for (int i = 0; i < 2; i++) {
+        if (g_cards[i].Descriptor == (int)handle) {
+            CHECK(*Reg(&g_cards[i], IMS) == 0 || g_handlerWriteFails);
+            CHECK(atomic_load(&((E1000eInterruptShared_t*)g_cards[i].HandlerMemory)->Causes) & ASSERTED);
+        }
+    }
+    if (g_signalFails) {
+        return OS_EDEVFAULT;
+    }
+    if (event->Raised) {
+        return OS_EOK;
+    }
+    event->Raised = true;
+    return OS_EINCOMPLETE;
+}
+
+// Message text lives outside the memory the handler can reach.
+static void
+HandlerTrace(const char* format, ...)
+{
+    CHECK(!"the fast handler must not log");
+}
+
+irqstatus_t
+ModelRunHandler(struct Card* card)
+{
+    InterruptFunctionTable_t table = {
+        .ReadIoSpace = HandlerRead,
+        .WriteIoSpace = HandlerWrite,
+        .EventSignal = HandlerSignal,
+        .Trace = HandlerTrace
+    };
+    InterruptResourceTable_t resources = { .HandleResource = (uuid_t)card->Descriptor };
+
+    resources.IoResources[0] = card->HandlerRegisters;
+    resources.MemoryResources[0].Address = card->HandlerMemory;
+    card->HandlerRuns++;
+    card->HandlerLog[0] = 0;
+    return card->Handler(&table, &resources);
+}
+
+bool
+ModelWakeUp(struct Card* card)
+{
+    struct ioset_event event = { .events = IOSETSYN, .data.iod = card->Descriptor };
+
+    if (card->Descriptor == 0 || !EventOf(card->Descriptor)->Raised) {
+        return false;
+    }
+    CHECK(OnEvent(&event) == OS_EOK && !g_locked);
+    return true;
+}
+
+void
+CheckNoEvents(void)
+{
+    for (int i = 0; i < MODEL_EVENTS; i++) {
+        CHECK(!g_events[i].Open && !g_events[i].InLoop);
+    }
+}
+
+size_t
+DeviceIoRead(
+    DeviceIo_t* io,
+    size_t      offset,
+    size_t      width)
+{
+    struct Card* card = CardOf(io->Id);
+    uint32_t     value;
+
+    CHECK(width == 4 && !(offset & 3) && offset < WINDOW_SIZE);
+    CHECK(card->Prepared && card->Mapped);
+    card->Reads++;
+    card->AddressLowPosted = false;
+    if (card->Gone) {
+        return UINT32_MAX;
+    }
+
+    value = *Reg(card, offset);
+    switch (offset) {
+        case CTRL:
+            return card->ResetNeverEnds && card->Resets ? value | BIT(26) : value;
+        case STATUS:
+            if (!(*Reg(card, CTRL) & BIT(2)) || card->DmaStuck || g_time < card->DmaQuietAt) {
+                value |= BIT(19);
+            }
+            // The MAC takes the link of the PHY with SLU, and with forced
+            // speed and duplex off.
+            if (card->Negotiated && (*Reg(card, CTRL) & (BIT(6) | BIT(11) | BIT(12))) == BIT(6)) {
+                value |= card->LinkBits;
+            }
+            return value;
+        case RCTL:
+            return card->ReceiverStaysOff ? value & ~BIT(1) : value;
+        case TCTL:
+            return card->TransmitterStaysOff ? value & ~BIT(1) : value;
+        case EECD:
+            return g_time >= card->LoadedAt ? value | BIT(9) : value;
+        case ICR:
+            // With an interrupt the causes of a running card belong to the
+            // handler. Only the reset may read them away.
+            CHECK(!card->Delivering || (!(*Reg(card, RCTL) & BIT(1)) && !(*Reg(card, TCTL) & BIT(1))));
+            card->IcrAfterReset++;
+            return TakeCauses(card);
+        case MDIC:
+            return !card->MdicStuck && g_time >= card->MdicReadyAt ? value | BIT(28) : value;
+        case RAL0:
+        case RAH0:
+            // The address is only there once the settings are loaded.
+            CHECK(g_time >= card->LoadedAt);
+            return value;
+        default:
+            return value;
+    }
+}
+
+static void*
+FromDevice(uint64_t address)
+{
+    CHECK(address > DEVICE_OFFSET);
+    return (void*)(uintptr_t)(address - DEVICE_OFFSET);
+}
+
+static uint64_t
+RingAddress(struct Card* card, size_t base)
+{
+    return (uint64_t)*Reg(card, base + 4) << 32 | *Reg(card, base);
+}
+
+// The slot whose open range holds these device bytes. The card may touch
+// nothing else than its rings.
+static EthernetSlot_t*
+SlotAt(uint64_t address, uint32_t length)
+{
+    uint8_t* bytes = FromDevice(address);
+
+    for (int i = 0; i < MODEL_SLOTS; i++) {
+        if (g_slots[i].RangeOpen && bytes == g_slots[i].Bytes) {
+            CHECK(length <= g_slots[i].RangeLength);
+            return &g_slots[i];
+        }
+    }
+    CHECK(!"the card was given memory outside an open slot");
+    return NULL;
+}
+
+static bool
+DmaAllowed(struct Card* card)
+{
+    return card->Started && !card->Gone && !(*Reg(card, CTRL) & BIT(2));
+}
+
+void
+ModelTransmit(struct Card* card)
+{
+    uint32_t        head;
+    uint8_t*        ring;
+    uint64_t        address;
+    uint32_t        command, status;
+    EthernetSlot_t* slot;
+
+    // The transmitter needs a link.
+    if (!DmaAllowed(card) || card->TxJam || !(*Reg(card, TCTL) & BIT(1)) ||
+        !card->Negotiated || !(card->LinkBits & BIT(1))) {
+        return;
+    }
+
+    ring = FromDevice(RingAddress(card, TDBAL));
+    CHECK(ring == card->Rings && *Reg(card, TDH) < RING_COUNT);
+    while (*Reg(card, TDH) != *Reg(card, TDT)) {
+        head = *Reg(card, TDH);
+        memcpy(&address, ring + head * 16, 8);
+        memcpy(&command, ring + head * 16 + 8, 4);
+        memcpy(&status, ring + head * 16 + 12, 4);
+
+        // End of packet, append the CRC and report status, nothing else.
+        CHECK(command >> 16 == 0x0B00 && status == 0);
+        slot = SlotAt(address, command & 0xFFFF);
+        CHECK(!slot->Receive && (command & 0xFFFF) == slot->RangeLength);
+        memcpy(card->Sent[card->SentCount % RING_COUNT], slot->Bytes, command & 0xFFFF);
+        card->SentLength[card->SentCount % RING_COUNT] = command & 0xFFFF;
+        card->SentCount++;
+        status = 1;
+        memcpy(ring + head * 16 + 12, &status, 4);
+        *Reg(card, TDH) = (head + 1) % RING_COUNT;
+        ModelCause(card, TXDW);
+    }
+}
+
+bool
+ModelReceive(struct Card* card, const uint8_t* frame, uint32_t length, uint8_t status, uint8_t errors)
+{
+    uint32_t        head = *Reg(card, RDH);
+    uint16_t        length16 = (uint16_t)length;
+    uint8_t*        descriptor;
+    uint64_t        address;
+    EthernetSlot_t* slot;
+
+    CHECK(DmaAllowed(card) && (*Reg(card, RCTL) & BIT(1)) && head < RING_COUNT);
+    if (head == *Reg(card, RDT)) {
+        ModelCause(card, RXO);
+        return false;
+    }
+
+    CHECK(FromDevice(RingAddress(card, RDBAL)) == card->Rings + RING_BYTES);
+    descriptor = card->Rings + RING_BYTES + head * 16;
+    memcpy(&address, descriptor, 8);
+    CHECK(descriptor[12] == 0);
+    slot = SlotAt(address, 0);
+    CHECK(slot->Receive);
+    if (length <= slot->RangeLength) {
+        memcpy(slot->Bytes, frame, length);
+    }
+    memcpy(descriptor + 8, &length16, 2);
+    descriptor[12] = status;
+    descriptor[13] = errors;
+    *Reg(card, RDH) = (head + 1) % RING_COUNT;
+    ModelCause(card, RXT0);
+    return true;
+}
+
+static void
+WriteControl(struct Card* card, uint32_t value)
+{
+    uint32_t previous = *Reg(card, CTRL);
+
+    // RST is an action. DeviceIoRead shows it while a reset does not end.
+    *Reg(card, CTRL) = value & ~BIT(26);
+    if (!(previous & BIT(2)) && (value & BIT(2))) {
+        card->DmaQuietAt = g_time + 300;
+    }
+    // A reset that never ends keeps its bit set, so writing it back starts
+    // nothing.
+    if (!(value & BIT(26)) || (card->ResetNeverEnds && card->Resets)) {
+        return;
+    }
+
+    // Before the reset: interrupts off, both engines off for 10 ms, and no
+    // DMA request left.
+    CHECK(*Reg(card, IMS) == 0);
+    CHECK(!(*Reg(card, RCTL) & BIT(1)) && !(*Reg(card, TCTL) & BIT(1)));
+    CHECK(g_time - card->EnginesOffAt >= 10000);
+    CHECK(value & BIT(2));
+    CHECK(card->DmaStuck ? g_time - card->DmaQuietAt >= 79000 : g_time >= card->DmaQuietAt);
+    card->DriverBitAtReset = (*Reg(card, CTRL_EXT) & BIT(28)) != 0;
+    card->FlagHeldAtReset = (*Reg(card, EXTCNF_CTRL) & BIT(5)) != 0;
+
+    SetDefaults(card);
+    *Reg(card, EXTCNF_CTRL) = card->FlagHeldAtReset ? BIT(5) : 0;
+    card->Resets++;
+    card->LoadedAt = g_time + 3500;
+    if (card->StuckResets) {
+        card->StuckResets--;
+        card->LoadedAt = UINT64_MAX;
+    }
+    card->PhyUsableAt = card->LoadedAt == UINT64_MAX ? UINT64_MAX : card->LoadedAt + 25000;
+    card->ImcAfterReset = 0;
+    card->IcrAfterReset = 0;
+}
+
+static void
+WriteMdic(struct Card* card, uint32_t value)
+{
+    unsigned reg = (value >> 16) & 31;
+    uint32_t result = value & 0x03FFFFFF;
+
+    // Every transaction needs the flag, a finished reset and an idle port.
+    CHECK(*Reg(card, EXTCNF_CTRL) & BIT(5));
+    CHECK(g_time >= card->PhyUsableAt && g_time >= card->MdicReadyAt);
+    CHECK(((value >> 21) & 31) == 1);
+    CHECK(!(value & (BIT(28) | BIT(30))));
+    card->Transactions++;
+    card->MdicReadyAt = g_time + 120;
+
+    if ((value & (BIT(26) | BIT(27))) == BIT(27)) {
+        CHECK(!(value & 0xFFFF));
+        result |= card->Phy[reg];
+        if (reg == 0) {
+            card->Phy[0] &= ~0x8000U;
+        }
+    } else {
+        CHECK((value & (BIT(26) | BIT(27))) == BIT(26));
+        card->Phy[reg] = (uint16_t)value;
+        if (reg == 0 && (value & 0x0C00)) {
+            card->PhyIsolatedOrDown = true;
+        }
+        if (reg == 0 && (value & 0x1200) == 0x1200) {
+            card->Negotiated = true;
+        }
+    }
+    if (card->Transactions == card->MdicErrorAt) {
+        result |= BIT(30);
+    }
+    if (card->Transactions == card->MdicWrongRegisterAt) {
+        result ^= BIT(16);
+    }
+    *Reg(card, MDIC) = result;
+}
+
+oserr_t
+DeviceIoWrite(
+    DeviceIo_t* io,
+    size_t      offset,
+    size_t      value,
+    size_t      width)
+{
+    struct Card* card = CardOf(io->Id);
+    bool         enginesOn;
+    bool         engineOn;
+
+    CHECK(width == 4 && !(offset & 3) && offset < WINDOW_SIZE);
+    CHECK(card->Prepared && card->Mapped);
+    if (++g_writes == g_failWrite) {
+        g_failedOffset = offset;
+        g_failedValue = (uint32_t)value;
+        return OS_EDEVFAULT;
+    }
+    card->Writes++;
+    if (card->Gone) {
+        return OS_EOK;
+    }
+
+    if (offset >= MTA && offset < MTA + 128 * 4) {
+        CHECK(value == 0 && !(*Reg(card, RCTL) & BIT(1)));
+        *Reg(card, offset) = 0;
+        return OS_EOK;
+    }
+
+    switch (offset) {
+        case CTRL:
+            WriteControl(card, (uint32_t)value);
+            break;
+        case IMC:
+            CHECK(value == UINT32_MAX);
+            *Reg(card, IMS) = 0;
+            UpdateInterrupt(card);
+            card->ImcAfterReset++;
+            break;
+        case IMS:
+            // Causes are only enabled for a handler, and while both engines run.
+            CHECK(value == ALL_CAUSES && card->Delivering);
+            CHECK((*Reg(card, RCTL) & BIT(1)) && (*Reg(card, TCTL) & BIT(1)));
+            *Reg(card, IMS) |= (uint32_t)value;
+            UpdateInterrupt(card);
+            break;
+        case RCTL:
+        case TCTL:
+            enginesOn = (*Reg(card, RCTL) & BIT(1)) || (*Reg(card, TCTL) & BIT(1));
+            // Only a reset may follow once the receiver goes off, so turning an
+            // engine on needs its ring and a card that may do DMA.
+            engineOn = !(*Reg(card, offset) & BIT(1)) && (value & BIT(1));
+            CHECK(!engineOn || (card->Started && *Reg(card, offset == RCTL ? RDLEN : TDLEN) == RING_BYTES));
+            *Reg(card, offset) = (uint32_t)value;
+            if (enginesOn && !(*Reg(card, RCTL) & BIT(1)) && !(*Reg(card, TCTL) & BIT(1))) {
+                card->EnginesOffAt = g_time;
+            }
+            break;
+        case EXTCNF_CTRL:
+            if (value & BIT(5)) {
+                card->FlagRequests++;
+                if (card->FlagRefusals) {
+                    card->FlagRefusals--;
+                    value &= ~(size_t)BIT(5);
+                }
+            }
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        case MDIC:
+            WriteMdic(card, (uint32_t)value);
+            break;
+        case RDBAL:
+        case RDBAH:
+        case RDLEN:
+        case RDH:
+            CHECK(!(*Reg(card, RCTL) & BIT(1)));
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        case TDBAL:
+        case TDBAH:
+        case TDLEN:
+        case TDH:
+            CHECK(!(*Reg(card, TCTL) & BIT(1)));
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        case RDT:
+            CHECK(value < RING_COUNT);
+            card->ReceiveTails++;
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        case TDT:
+            CHECK(value < RING_COUNT);
+            card->TransmitTails++;
+            *Reg(card, offset) = (uint32_t)value;
+            ModelTransmit(card);
+            break;
+        case RAL0:
+            card->AddressLowPosted = true;
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        case RAH0:
+            // A read must separate the two address writes.
+            CHECK(!card->AddressLowPosted);
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        case ITR:
+        case CTRL_EXT:
+        case TXDCTL:
+        case TXDCTL1:
+        case TARC0:
+        case GCR:
+        case GCR2:
+            *Reg(card, offset) = (uint32_t)value;
+            break;
+        default:
+            // The driver writes no other register.
+            CHECK(!"unexpected register write");
+    }
+    return OS_EOK;
+}
+
+// The rules of deviced (__PciIoctlDevice).
+oserr_t
+DeviceIoctlEx(
+    uuid_t       deviceId,
+    int          direction,
+    unsigned int offset,
+    size_t*      value,
+    size_t       width)
+{
+    struct Card* card = CardOf(deviceId);
+
+    CHECK((width == 1 || width == 2 || width == 4) && offset + width <= 256 && !(offset & (width - 1)));
+    if (++g_configs == g_failConfig) {
+        return OS_EBUSY;
+    }
+    if (direction == (int)DEVICEMANAGER_IOCTL_EXT_READ) {
+        memcpy(value, &card->Config[offset], width);
+        return OS_EOK;
+    }
+    // deviced refuses writes while an MSI is reserved.
+    CHECK(card->Source == NULL);
+    CHECK(direction == DEVICEMANAGER_IOCTL_EXT_WRITE && offset == LINK_CONTROL && width == 2);
+    g_configWrites++;
+    if (!g_configWriteIgnored) {
+        SetConfig16(card, offset, (uint16_t)*value);
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DDKStallUs(uint32_t microseconds)
+{
+    g_stalls++;
+    if (g_stallFails || ++g_waits == g_failWait) {
+        return OS_EDEVFAULT;
+    }
+    g_time += microseconds;
+    return OS_EOK;
+}
+
+// Waits with the adapter lock held are waits for the hardware. The others
+// are the periods of the poll worker and of the unload loop.
+uint64_t g_periods[256];
+unsigned g_periodCount;
+
+int
+usched_job_sleep_us(uint64_t microseconds)
+{
+    CHECK(microseconds >= 1000);
+    if (g_sleepFails) {
+        errno = EIO;
+        return -1;
+    }
+    if (!g_locked && g_periodCount < 256) {
+        g_periods[g_periodCount++] = microseconds;
+    } else if (++g_waits == g_failWait) {
+        // The busy-wait that takes over fails as well.
+        g_failWait = g_waits + 1;
+        errno = EIO;
+        return -1;
+    }
+    g_time += microseconds;
+    return 0;
+}
+
+uint64_t
+DDKGetTimeMs(enum OSTimeSource source)
+{
+    CHECK(source == OSTimeSource_MONOTONIC);
+    return g_time / 1000;
+}
+
+oserr_t
+DeviceSetStage(
+    uuid_t           device,
+    enum DeviceStage stage)
+{
+    struct Card* card = CardOf(device);
+
+    if (stage == DevicePrepare) {
+        card->Prepares++;
+        if (g_failure == FailPrepare) {
+            return OS_EDEVFAULT;
+        }
+        card->Prepared = true;
+    } else if (stage == DeviceStart) {
+        // The card must be reset, or it could go on with old DMA.
+        CHECK(card->Prepared && card->Resets && !(*Reg(card, RCTL) & BIT(1)) && !(*Reg(card, TCTL) & BIT(1)));
+        card->Starts++;
+        if (g_failure == FailStart) {
+            return OS_EDEVFAULT;
+        }
+        card->Started = true;
+    } else {
+        // A card that was set up must be reset before the device stops, and its
+        // memory released. Only a card that is gone keeps its memory.
+        CHECK(card->Gone || !card->Resets || (*Reg(card, IMS) == 0 && !(*Reg(card, RCTL) & BIT(1))));
+        CHECK(card->Gone || (!card->DmaOpen && card->Rings == NULL && card->Common == NULL));
+        CHECK(card->Gone || card->Source == NULL);
+        strcat(card->Events, "stop ");
+        card->Stops++;
+        if (g_failure == FailStop) {
+            return OS_EBUSY;
+        }
+        card->Prepared = false;
+        card->Started = false;
+        card->StoppedAt = g_time;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DeviceGetResources(
+    uuid_t                  device,
+    struct DeviceResources* resources)
+{
+    if (g_failure == FailResources) {
+        return OS_EDEVFAULT;
+    }
+
+    // BAR0 is not the first window in the list.
+    memset(resources, 0, sizeof(*resources));
+    resources->Count = 2;
+    resources->Registers[0].Id = 1000;
+    resources->Registers[1] = g_window;
+    resources->Registers[1].Id = g_failure == FailMissingBar ? 1001 : device;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceIoAcquire(DeviceIo_t* io)
+{
+    struct Card* card = CardOf(io->Id);
+
+    CHECK(card->Prepared && !card->Mapped);
+    if (g_failure == FailMap) {
+        return OS_EDEVFAULT;
+    }
+    card->Mapped = true;
+    card->Maps++;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceIoRelease(DeviceIo_t* io)
+{
+    struct Card* card = CardOf(io->Id);
+
+    CHECK(card->Mapped && !card->Prepared);
+    if (g_failure == FailUnmap) {
+        return OS_EBUSY;
+    }
+    card->Mapped = false;
+    card->Unmaps++;
+    strcat(card->Events, "unmap");
+    return OS_EOK;
+}
+
+// The list of controllers takes its own spinlock, which has no contender here.
+void
+spinlock_acquire(spinlock_t* lock)
+{
+}
+
+void
+spinlock_release(spinlock_t* lock)
+{
+}
+
+// Module runtime stubs.
+usched_task_fn g_worker;
+unsigned       g_passes;
+unsigned       g_failCalloc;
+
+void* __real_calloc(size_t count, size_t size);
+
+void*
+__wrap_calloc(
+    size_t count,
+    size_t size)
+{
+    if (g_failCalloc && size == sizeof(E1000eController_t)) {
+        g_failCalloc--;
+        return NULL;
+    }
+    return __real_calloc(count, size);
+}
+
+oserr_t
+EthernetServiceInitialize(void)
+{
+    return OS_EOK;
+}
+
+gracht_server_t*
+EthernetServer(void)
+{
+    return (gracht_server_t*)1;
+}
+
+// Event descriptors and the I/O set of the module loop.
+#define LOOP_HANDLE 99
+
+int
+eventd(
+    unsigned int initialValue,
+    unsigned int flags)
+{
+    CHECK(initialValue == 0 && flags == EVT_RESET_EVENT);
+    if (g_failure == FailEventCreate) {
+        return -1;
+    }
+    for (int i = 0; i < MODEL_EVENTS; i++) {
+        if (!g_events[i].Open) {
+            memset(&g_events[i], 0, sizeof(g_events[i]));
+            g_events[i].Open = true;
+            return EVENT_DESCRIPTOR + i;
+        }
+    }
+    CHECK(!"no free event descriptor");
+    return -1;
+}
+
+int
+__wrap_ioctl(
+    int           descriptor,
+    unsigned long request,
+    ...)
+{
+    struct Event* event = EventOf(descriptor);
+    va_list       arguments;
+    int*          value;
+
+    va_start(arguments, request);
+    value = va_arg(arguments, int*);
+    va_end(arguments);
+    if (request == FIONREAD) {
+        *value = event->Raised;
+        return g_eventQueryFails ? -1 : 0;
+    }
+    CHECK(request == FIONBIO && *value == 1);
+    if (g_failure == FailEventNonBlocking) {
+        return -1;
+    }
+    event->NonBlocking = true;
+    return 0;
+}
+
+int
+__wrap_read(
+    int          descriptor,
+    void*        buffer,
+    unsigned int length)
+{
+    struct Event* event = EventOf(descriptor);
+
+    // The driver reads only a raised event, with the lock held.
+    CHECK(event->NonBlocking && event->Raised && length == sizeof(unsigned int));
+    event->Reads++;
+    if (g_eventReadFails) {
+        return -1;
+    }
+    memset(buffer, 0, length);
+    event->Raised = false;
+    return (int)length;
+}
+
+int
+__wrap_close(int descriptor)
+{
+    struct Event* event = EventOf(descriptor);
+
+    // Nothing may signal the event any more.
+    for (int i = 0; i < 2; i++) {
+        CHECK(g_cards[i].Source == NULL || g_cards[i].Descriptor != descriptor);
+    }
+    event->Open = false;
+    return g_eventCloseFails ? -1 : 0;
+}
+
+gracht_handle_t
+gracht_server_get_aio_handle(gracht_server_t* server)
+{
+    CHECK(server == EthernetServer());
+    return LOOP_HANDLE;
+}
+
+int
+ioset_ctrl(
+    int                 set,
+    int                 operation,
+    int                 descriptor,
+    struct ioset_event* event)
+{
+    struct Event* state = EventOf(descriptor);
+
+    CHECK(set == LOOP_HANDLE && event->events == IOSETSYN && event->data.iod == descriptor);
+    if (operation == IOSET_ADD) {
+        if (g_failure == FailLoopAdd) {
+            return -1;
+        }
+        CHECK(!state->InLoop);
+        state->InLoop = true;
+        return 0;
+    }
+    CHECK(operation == IOSET_DEL && state->InLoop);
+    state->InLoop = false;
+    return g_loopRemoveFails ? -1 : 0;
+}
+
+// Interrupt calls of the DDK.
+static struct Card*
+CardOfInterrupt(DeviceInterrupt_t* interrupt)
+{
+    struct Card* card = CardOf(interrupt->DeviceId);
+
+    CHECK(card->Source == interrupt);
+    return card;
+}
+
+void
+DeviceInterruptInitialize(
+    DeviceInterrupt_t* interrupt,
+    Device_t*          device)
+{
+    memset(interrupt, 0, sizeof(*interrupt));
+    interrupt->DeviceId = device->Id;
+    CHECK(device->Length == sizeof(BusDevice_t));
+}
+
+oserr_t
+DeviceInterruptAllocatePci(
+    DeviceInterrupt_t* interrupt,
+    uint32_t           min,
+    uint32_t           optimal,
+    uint32_t           modes,
+    uint32_t*          countOut)
+{
+    struct Card* card = CardOf(interrupt->DeviceId);
+
+    // The setup comes after the DMA context and before the card may do DMA. The
+    // card was reset, so it cannot raise anything yet.
+    CHECK(min == 1 && optimal == 1 && modes == E1000E_INTERRUPT_MODES && card->Source == NULL);
+    CHECK(!(modes & INTERRUPT_STRATEGY_MSIX));
+    CHECK(card->DmaOpen && !card->Started && *Reg(card, IMS) == 0);
+    *countOut = 0;
+    if (g_failure == FailInterruptAllocate || !(modes & g_offeredModes)) {
+        return OS_ENOTSUPPORTED;
+    }
+    card->Source = interrupt;
+    card->Mode = (modes & g_offeredModes & INTERRUPT_STRATEGY_MSI) ? INTERRUPT_STRATEGY_MSI : INTERRUPT_STRATEGY_INTx;
+    *countOut = 1;
+    return OS_EOK;
+}
+
+uint32_t
+DeviceInterruptGetPciMode(const DeviceInterrupt_t* interrupt)
+{
+    return CardOf(interrupt->DeviceId)->Mode;
+}
+
+oserr_t
+DeviceInterruptSetDescriptor(
+    DeviceInterrupt_t* interrupt,
+    uint32_t           index,
+    int                descriptor)
+{
+    struct Card* card = CardOfInterrupt(interrupt);
+
+    CHECK(index == 0 && EventOf(descriptor)->InLoop);
+    if (g_failure == FailSetEvent) {
+        return OS_EBUSY;
+    }
+    card->Descriptor = descriptor;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceInterruptSetHandler(
+    DeviceInterrupt_t* interrupt,
+    uint32_t           index,
+    InterruptHandler_t handler)
+{
+    CHECK(index == 0 && handler == E1000eFastInterrupt);
+    if (g_failure == FailSetHandler) {
+        return OS_EBUSY;
+    }
+    CardOfInterrupt(interrupt)->Handler = handler;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceInterruptAddIoResource(
+    DeviceInterrupt_t* interrupt,
+    uint32_t           index,
+    DeviceIo_t*        ioSpace)
+{
+    CHECK(index == 0 && CardOf(ioSpace->Id)->Mapped);
+    if (g_failure == FailAddRegisters) {
+        return OS_EOOM;
+    }
+    CardOfInterrupt(interrupt)->HandlerRegisters = ioSpace;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceInterruptAddMemoryResource(
+    DeviceInterrupt_t* interrupt,
+    uint32_t           index,
+    uintptr_t          address,
+    size_t             length,
+    unsigned int       flags)
+{
+    CHECK(index == 0 && flags == 0 && length == sizeof(E1000eInterruptShared_t));
+    if (g_failure == FailAddShared) {
+        return OS_EOOM;
+    }
+    CardOfInterrupt(interrupt)->HandlerMemory = address;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceInterruptEnable(DeviceInterrupt_t* interrupt)
+{
+    struct Card* card = CardOfInterrupt(interrupt);
+
+    CHECK(card->Descriptor && card->Handler && card->HandlerRegisters && card->HandlerMemory);
+    // The handler can run from here on, so it must know its mode.
+    CHECK(((E1000eInterruptShared_t*)card->HandlerMemory)->Mode == card->Mode);
+    if (g_failure == FailInterruptEnable) {
+        return OS_EBUSY;
+    }
+    card->Delivering = true;
+    return OS_EOK;
+}
+
+oserr_t
+DeviceInterruptDestroy(DeviceInterrupt_t* interrupt)
+{
+    struct Card* card = CardOf(interrupt->DeviceId);
+
+    if (card->Source == NULL) {
+        return OS_EOK;
+    }
+    CHECK(card->Source == interrupt && *Reg(card, IMS) == 0 && card->Mapped);
+    if (g_releaseFails) {
+        g_releaseFails--;
+        return OS_EBUSY;
+    }
+    if (card->Delivering) {
+        strcat(card->Events, "interrupt ");
+    }
+    card->Source = NULL;
+    card->Delivering = false;
+    card->Descriptor = 0;
+    card->Handler = NULL;
+    card->HandlerRegisters = NULL;
+    card->HandlerMemory = 0;
+    return OS_EOK;
+}
+
+void
+EthernetLock(void)
+{
+    CHECK(!g_locked);
+    g_locked = true;
+}
+
+void
+EthernetUnlock(void)
+{
+    CHECK(g_locked);
+    g_locked = false;
+}
+
+int
+gracht_server_register_protocol(
+    gracht_server_t*   server,
+    gracht_protocol_t* protocol)
+{
+    CHECK(protocol == &ctt_driver_server_protocol);
+    return 0;
+}
+
+uuid_t
+usched_job_queue(
+    usched_task_fn entry,
+    void*          argument)
+{
+    g_worker = entry;
+    return 7;
+}
+
+int
+usched_job_cancel(uuid_t jobID)
+{
+    CHECK(jobID == 7);
+    return 0;
+}
+
+int
+usched_job_join(
+    uuid_t jobID,
+    int*   exitCode)
+{
+    CHECK(jobID == 7);
+    *exitCode = 0;
+    return 0;
+}
+
+bool
+usched_is_cancelled(const void* cancellationToken)
+{
+    if (g_passes == 0) {
+        return true;
+    }
+    g_passes--;
+    return false;
+}
+
+unsigned g_protocolEvents;
+uuid_t   g_protocolDevice;
+
+int
+ctt_driver_event_device_protocol_single(
+    gracht_server_t*    server,
+    const gracht_conn_t client,
+    const uuid_t        deviceId,
+    const char*         protocolName,
+    const uint16_t      protocolId)
+{
+    CHECK(!strcmp(protocolName, "netadapter") && protocolId == SERVICE_CTT_NETADAPTER_ID);
+    g_protocolEvents++;
+    g_protocolDevice = deviceId;
+    return 0;
+}
+
+int
+ctt_driver_ioctl_response(
+    struct gracht_message* message,
+    uint8_t*               in,
+    uint32_t               inCount,
+    oserr_t                result)
+{
+    CHECK(result == OS_ENOTSUPPORTED);
+    return 0;
+}
+
+BusDevice_t
+Describe(const struct Card* card)
+{
+    BusDevice_t device;
+
+    memset(&device, 0, sizeof(device));
+    device.Base.Id = card->Id;
+    device.Base.Length = sizeof(device);
+    device.Base.VendorId = 0x8086;
+    device.Base.ProductId = card->ProductId;
+    device.Type = BusTypePci;
+    device.IoSpaces[0] = g_window;
+    device.IoSpaces[0].Id = card->Id;
+    return device;
+}
+
+// Common adapter code. The real one is tested in session_test.c.
+EthernetDevice_t*
+EthernetFindDevice(uuid_t deviceId)
+{
+    for (int i = 0; i < 2; i++) {
+        if (g_cards[i].Id == deviceId && g_cards[i].Adapter != NULL && g_cards[i].Common->Registered) {
+            return g_cards[i].Adapter;
+        }
+    }
+    return NULL;
+}
+
+oserr_t
+EthernetRegister(
+    EthernetDevice_t*                        device,
+    uuid_t                                   deviceId,
+    const uint8_t*                           mac,
+    const struct EthernetRegistrationConfig* config)
+{
+    struct Card* card = CardOf(deviceId);
+
+    CHECK(card->Started && device->Dma == (struct DMAContext*)&card->Token && device->Common == NULL);
+    CHECK(device->Operations != NULL && device->Controller != NULL);
+    CHECK(mac[0] == (uint8_t)card->NvmLow && mac[4] == (uint8_t)card->NvmHigh);
+    CHECK(config->Headroom == 0 && config->Tailroom == 8 && config->BufferAlignment <= 1);
+    CHECK(config->MinRxSlots == 0 && config->Features == 0);
+    if (g_failure == FailRegister) {
+        return OS_EOOM;
+    }
+    card->Common = __real_calloc(1, sizeof(*card->Common));
+    CHECK(card->Common != NULL);
+    card->Common->DeviceId = deviceId;
+    card->Common->Registered = true;
+    card->Adapter = device;
+    device->Common = card->Common;
+    return OS_EOK;
+}
+
+void
+EthernetUnregister(EthernetDevice_t* device)
+{
+    if (device->Common != NULL) {
+        device->Common->Registered = false;
+    }
+}
+
+oserr_t
+EthernetCleanup(EthernetDevice_t* device)
+{
+    struct Card* card;
+
+    if (device->Common == NULL) {
+        return OS_EOK;
+    }
+
+    // The card must have let go of every slot before the pools are unmapped.
+    card = CardOf(device->Common->DeviceId);
+    CHECK(!device->Common->Registered && !device->Common->QueuesPrepared && !card->Gone && card->DmaOpen);
+    if (g_failure == FailCleanup) {
+        return OS_EBUSY;
+    }
+    strcat(card->Events, "cleanup ");
+    free(card->Common);
+    card->Common = NULL;
+    card->Adapter = NULL;
+    device->Common = NULL;
+    return OS_EOK;
+}
+
+oserr_t
+EthernetQueuesReset(EthernetDevice_t* device)
+{
+    oserr_t status = device->Operations->Stop(device);
+
+    if (status != OS_EOK || device->Common == NULL) {
+        return status;
+    }
+    device->Common->QueuesPrepared = false;
+    for (int i = 0; i < MODEL_SLOTS; i++) {
+        if (g_slots[i].Accepted && g_slots[i].Device == device) {
+            EthernetComplete(device, &g_slots[i], OS_ECANCELLED, 0);
+        }
+    }
+    return OS_EOK;
+}
+
+void
+EthernetPoll(EthernetDevice_t* device)
+{
+    void (*afterPoll)(void) = g_afterPoll;
+
+    if (device->Common->QueuesPrepared && !device->Common->Faulted) {
+        device->Operations->Poll(device);
+    }
+    g_afterPoll = NULL;
+    if (afterPoll != NULL) {
+        afterPoll();
+    }
+}
+
+oserr_t
+EthernetReadConfiguration(EthernetDevice_t* device)
+{
+    struct PhyLink link;
+    oserr_t        status;
+
+    status = device->Operations->ReadLink(device, &link);
+    if (status != OS_EOK) {
+        EthernetFault(device, status);
+        return status;
+    }
+    device->Common->Link = link;
+    return OS_EOK;
+}
+
+void
+EthernetFault(EthernetDevice_t* device, oserr_t status)
+{
+    if (!device->Common->Faulted) {
+        device->Common->Faulted = true;
+        device->Common->LastFault = status;
+    }
+    device->Common->Faults++;
+}
+
+void
+EthernetReportReceiveDrop(EthernetDevice_t* device, enum EthernetReceiveDrop reason)
+{
+    device->Common->Drops[reason]++;
+}
+
+// Packet slots.
+void*
+EthernetPacketBytes(EthernetSlot_t* slot)
+{
+    return slot->Bytes;
+}
+
+uint32_t
+EthernetPacketSpace(const EthernetSlot_t* slot)
+{
+    return slot->Space;
+}
+
+uint32_t
+EthernetPacketLength(const EthernetSlot_t* slot)
+{
+    return slot->Length;
+}
+
+bool
+EthernetPacketIsReceive(const EthernetSlot_t* slot)
+{
+    return slot->Receive;
+}
+
+bool
+EthernetPacketHasDma(const EthernetSlot_t* slot)
+{
+    return slot->Mapped;
+}
+
+oserr_t
+EthernetPacketBeginDma(
+    EthernetSlot_t* slot,
+    uint32_t        headroom,
+    uint32_t        length,
+    uint64_t*       addressOut)
+{
+    CHECK(slot->Mapped && !slot->RangeOpen && !headroom && length && length <= slot->Space);
+    if (g_beginFails) {
+        g_beginFails--;
+        return OS_EOOM;
+    }
+    slot->RangeOpen = true;
+    slot->RangeLength = length;
+    *addressOut = (uint64_t)(uintptr_t)slot->Bytes + DEVICE_OFFSET;
+    return OS_EOK;
+}
+
+oserr_t
+EthernetPacketEndDma(EthernetSlot_t* slot, uint32_t completed)
+{
+    CHECK(slot->RangeOpen && completed <= slot->RangeLength);
+    if (g_endFails) {
+        g_endFails--;
+        return OS_EDEVFAULT;
+    }
+    slot->RangeOpen = false;
+    return OS_EOK;
+}
+
+void
+EthernetComplete(
+    EthernetDevice_t* device,
+    EthernetSlot_t*   slot,
+    oserr_t           status,
+    uint32_t          length)
+{
+    CHECK(slot->Accepted && slot->Device == device);
+    // The CPU may only use a received frame after the card gave it back.
+    CHECK(!slot->Receive || status != OS_EOK || !slot->RangeOpen);
+    slot->Accepted = false;
+    slot->RangeOpen = false;
+    slot->Completions++;
+    slot->Status = status;
+    slot->CompletedLength = length;
+}
+
+// DMA context and ring memory.
+oserr_t
+DMAOpen(
+    uuid_t              device,
+    uint64_t            addressLimit,
+    struct DMAContext** contextOut)
+{
+    struct Card* card = CardOf(device);
+
+    CHECK(card->Prepared && !card->DmaOpen && addressLimit == UINT64_MAX && *contextOut == NULL);
+    if (g_failure == FailDmaOpen) {
+        return OS_EPERMISSIONS;
+    }
+    card->DmaOpen = true;
+    *contextOut = (struct DMAContext*)&card->Token;
+    return OS_EOK;
+}
+
+static struct Card*
+CardOfToken(struct DMAContext* context)
+{
+    for (int i = 0; i < 2; i++) {
+        if (context == (struct DMAContext*)&g_cards[i].Token) {
+            return &g_cards[i];
+        }
+    }
+    CHECK(!"unknown DMA context");
+    return NULL;
+}
+
+oserr_t
+DMAClose(struct DMAContext** context)
+{
+    struct Card* card;
+
+    if (*context == NULL) {
+        return OS_EOK;
+    }
+    card = CardOfToken(*context);
+    CHECK(card->Rings == NULL && card->Common == NULL && !card->Gone);
+    if (g_failure == FailClose) {
+        return OS_EBUSY;
+    }
+    strcat(card->Events, "close ");
+    card->DmaOpen = false;
+    *context = NULL;
+    return OS_EOK;
+}
+
+oserr_t
+EthernetDmaAllocate(
+    struct DMAContext*  context,
+    size_t              length,
+    struct EthernetDma* storage)
+{
+    struct Card* card = CardOfToken(context);
+
+    CHECK(card->DmaOpen && card->Rings == NULL && storage->Buffer == NULL && length == 2 * RING_BYTES);
+    if (g_failure == FailAllocate) {
+        return OS_EOOM;
+    }
+    card->Rings = aligned_alloc(4096, length);
+    CHECK(card->Rings != NULL);
+    memset(card->Rings, 0xFF, length);
+    card->Allocations++;
+    storage->Buffer = (struct DMABuffer*)card->Rings;
+    storage->Data = card->Rings;
+    storage->Address = (uint64_t)(uintptr_t)card->Rings + DEVICE_OFFSET;
+    return OS_EOK;
+}
+
+oserr_t
+DMAFree(struct DMABuffer** buffer)
+{
+    struct Card* card;
+
+    if (*buffer == NULL) {
+        return OS_EOK;
+    }
+    card = *buffer == (struct DMABuffer*)g_cards[0].Rings ? &g_cards[0] : &g_cards[1];
+    CHECK(*buffer == (struct DMABuffer*)card->Rings && card->Common == NULL && !card->Gone);
+    CHECK(!(*Reg(card, RCTL) & BIT(1)) && !(*Reg(card, TCTL) & BIT(1)));
+    if (g_failure == FailFree) {
+        return OS_EBUSY;
+    }
+    strcat(card->Events, "free ");
+    free(card->Rings);
+    card->Rings = NULL;
+    *buffer = NULL;
+    return OS_EOK;
+}
+
+void
+DestroyAndCheck(E1000eController_t* controller, struct Card* card)
+{
+    CHECK(E1000eControllerDestroy(controller) == OS_EOK);
+    CHECK(controller->State == E1000E_STATE_DESTROYED);
+    CHECK(!card->Prepared && !card->Mapped && card->Maps == card->Unmaps);
+    CHECK(!card->DmaOpen && card->Rings == NULL && card->Common == NULL && card->Source == NULL);
+    CHECK(controller->Interrupt.State == E1000E_INTERRUPT_NONE);
+}
+
+oserr_t
+CreateWith(E1000eController_t* controller, BusDevice_t* device, struct Card* card)
+{
+    memset(controller, 0, sizeof(*controller));
+    *device = Describe(card);
+    return E1000eControllerCreate(controller, device);
+}
+
+void
+Register(struct Card* card)
+{
+    BusDevice_t       device = Describe(card);
+    struct sys_device description;
+
+    CHECK(to_sys_device(&device.Base, &description) == OS_EOK);
+    ctt_driver_register_device_invocation(NULL, &description);
+    sys_device_destroy(&description);
+    CHECK(!g_locked);
+}
+
+void
+Run(unsigned passes)
+{
+    g_periodCount = 0;
+    g_passes = passes;
+    g_worker(NULL, (void*)1);
+    CHECK(!g_locked);
+}
+
+// A client slot. The bytes hold a pattern, so stray writes are seen.
+EthernetSlot_t*
+NewSlot(bool receive, uint32_t length)
+{
+    for (int i = 0; i < MODEL_SLOTS; i++) {
+        EthernetSlot_t* slot = &g_slots[i];
+
+        if (slot->Space == 0) {
+            slot->Receive = receive;
+            slot->Mapped = true;
+            slot->Length = length;
+            slot->Space = 2048;
+            memset(slot->Bytes, 0xEE, sizeof(slot->Bytes));
+            return slot;
+        }
+    }
+    CHECK(!"no free slot");
+    return NULL;
+}
+
+// Submit a slot like the admission of the common code does.
+oserr_t
+Submit(E1000eController_t* controller, EthernetSlot_t* slot)
+{
+    oserr_t status;
+
+    CHECK(!slot->Accepted);
+    slot->Device = &controller->Adapter;
+    slot->Accepted = true;
+    status = controller->Adapter.Operations->Submit(&controller->Adapter, slot);
+    if (status != OS_EOK && status != OS_EINPROGRESS) {
+        // A refused slot must be left as it was.
+        CHECK(slot->Accepted && !slot->RangeOpen);
+        slot->Accepted = false;
+    }
+    return status;
+}
+
+oserr_t
+Prepare(E1000eController_t* controller)
+{
+    controller->Adapter.Common->QueuesPrepared = true;
+    return controller->Adapter.Operations->Prepare(&controller->Adapter);
+}
+
+oserr_t
+Start(E1000eController_t* controller)
+{
+    return controller->Adapter.Operations->Start(&controller->Adapter);
+}
+
+void
+MakeFrame(uint8_t* frame, const uint8_t* destination, uint32_t length, unsigned seed)
+{
+    for (uint32_t i = 0; i < length; i++) {
+        frame[i] = (uint8_t)(seed + i * 7);
+    }
+    memcpy(frame, destination, 6);
+}
+
+void
+DropKeptMemory(struct Card* card)
+{
+    free(card->Rings);
+    free(card->Common);
+    card->Rings = NULL;
+    card->Common = NULL;
+    card->Adapter = NULL;
+    card->Source = NULL;
+    card->Delivering = false;
+}

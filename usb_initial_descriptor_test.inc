@@ -9,6 +9,11 @@ static unsigned int g_tokens;
 static unsigned int g_revokes;
 static const uint8_t g_descriptorBytes[8] = { 18, 1, 0x10, 1, 0, 0, 0, 8 };
 
+// When set, the fake host controller hands every control request to this
+// function in place of answering with g_descriptorBytes. The function fills
+// the data stage and sets g_receivedBytes.
+static void (*g_packetHook)(const usb_packet_t* packet, uint8_t* data);
+
 gracht_client_t*
 GetGrachtClient(void)
 {
@@ -74,6 +79,12 @@ ctt_usbhost_queue(
     packet = (usb_packet_t*)(g_bytes + offset);
     data = g_bytes + offset + sizeof(usb_packet_t);
     CHECK(packet->Length == request.Length - sizeof(usb_packet_t));
+    if (g_packetHook != NULL) {
+        g_replyReady = false;
+        g_packetHook(packet, data);
+        CHECK(g_receivedBytes <= packet->Length);
+        return 0;
+    }
     CHECK(g_receivedBytes <= packet->Length);
     g_replyReady = false;
     memcpy(data, g_descriptorBytes, g_receivedBytes);

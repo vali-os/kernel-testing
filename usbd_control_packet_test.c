@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../services/usbd/devices.c"
+#include "../services/usbd/configuration.c"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -201,6 +202,19 @@ UsbGetActiveConfigDescriptor(
     memset(configuration, 0, sizeof(*configuration));
     configuration->base.ConfigurationValue = 1;
     return USBTRANSFERCODE_SUCCESS;
+}
+
+// The fake device has one configuration, so usbd has no choice to make and
+// reads no configuration by its position.
+enum USBTransferCode
+UsbGetConfigDescriptor(
+    _In_ usb_device_context_t*       deviceContext,
+    _In_ int                         configurationIndex,
+    _In_ usb_device_configuration_t* configuration)
+{
+    (void)deviceContext; (void)configurationIndex; (void)configuration;
+    CHECK(false);
+    return USBTRANSFERCODE_STALL;
 }
 
 void

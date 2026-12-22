@@ -155,7 +155,7 @@ static void __NativeFirmwareFailures(struct PlatformBus* bus, struct PlatformEnt
     savedDescription = description;
     CHECK(PlatformDescribeDma(entry, &description) == OS_ENOTSUPPORTED);
     CHECK(!memcmp(&description, &savedDescription, sizeof(description)));
-    CHECK(entry->DmaReferences == 0);
+    CHECK(!DmDeviceDmaInUse(entry->DeviceId));
     CHECK(FdtPlatformDma(bus->Tree, node->NodeOffset, &map) == OS_ENOTSUPPORTED);
     CHECK(!memcmp(&map, &before, sizeof(map)));
     *parent = savedParent;
@@ -330,10 +330,10 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
 
     __NativeFirmwareFailures(bus, entry);
     // Static firmware routing is readable before clock/power preparation. It
-    // must not create preparation state or an active DMA reference.
-    CHECK(!DmConsumerIsPrepared(&entry->Consumer) && entry->DmaReferences == 0);
+    // must not create preparation state or a DMA lease.
+    CHECK(!DmConsumerIsPrepared(&entry->Consumer) && !DmDeviceDmaInUse(entry->DeviceId));
     CHECK(DmDeviceDescribeDma(entry->DeviceId, &staticDma) == OS_EOK);
-    CHECK(!DmConsumerIsPrepared(&entry->Consumer) && entry->DmaReferences == 0);
+    CHECK(!DmConsumerIsPrepared(&entry->Consumer) && !DmDeviceDmaInUse(entry->DeviceId));
     CHECK(staticDma.DeviceId == entry->DeviceId && staticDma.HostId == bus->DeviceId);
     CHECK(staticDma.AddressLimit == UINT64_MAX && staticDma.CachePolicy == DmDmaCacheNonCoherent);
     CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
@@ -359,10 +359,10 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EBUSY);
     DmDmaLeaseRelease(&lease);
-    CHECK(entry->DmaReferences == 0);
-    // A release without a reference is logged and leaves the count at zero.
-    PlatformReleaseDma(entry);
-    CHECK(entry->DmaReferences == 0);
+    CHECK(!DmDeviceDmaInUse(entry->DeviceId));
+    // A second release of the empty slot leaves the count at zero.
+    DmDmaLeaseRelease(&lease);
+    CHECK(!DmDeviceDmaInUse(entry->DeviceId) && DmDeviceFindLocked(entry->DeviceId)->DmaLeases == 0);
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
         &support, sizeof(support)) == OS_EOK);
     CHECK(support.Index == 1 && support.Line.Line == 73);
@@ -736,10 +736,10 @@ static void __NativeDependencies(struct PlatformBus* bus, struct PlatformEntry* 
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_ENOTSUPPORTED);
     // Every dependency has an owner node without callbacks, so the device waits.
-    CHECK(entry->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(entry->DeviceId));
+    CHECK(entry->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(entry->DeviceId));
     __ControllerJobsReset();
     CHECK(__TestRegisterOwner(bus, provider) == OS_EOK);
-    CHECK(entry->Binding == PlatformBindingAllowed && g_controllerJobCount == 1);
+    CHECK(entry->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 1);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(entry->DeviceId));
     CHECK(__TestRegisterOwner(bus, provider) == OS_EEXISTS);
@@ -897,11 +897,11 @@ static void __NativeRequestGate(struct PlatformBus* bus, struct PlatformEntry* e
     CHECK(g_idleWaits == waits + 2 && g_gateOtherEnded == 2 && !DmConsumerIsBusy(&entry->Consumer));
 
     // DMA preparation does not wait for a busy device: it answers OS_EBUSY
-    // and takes no reference.
+    // and leaves no lease.
     __GateStartOther();
-    CHECK(PlatformPrepareDma(entry, 1, &dma) == OS_EBUSY && entry->DmaReferences == 0);
+    CHECK(PlatformPrepareDma(entry, 1, &dma) == OS_EBUSY && !DmDeviceDmaInUse(entry->DeviceId));
     CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
-    CHECK(entry->DmaReferences == 0);
+    CHECK(!DmDeviceDmaInUse(entry->DeviceId));
 
     // A request woken after the bus started its removal is refused, and its
     // device stays idle.
@@ -967,7 +967,9 @@ __LostRun(struct PlatformEntry* entry)
 {
     CHECK(g_platformDeviceOperations.DriverLost != NULL);
     CHECK(g_lockCount == 0);
+    g_lostConsumer = &entry->Consumer;
     g_platformDeviceOperations.DriverLost(entry);
+    g_lostConsumer = NULL;
     CHECK(g_lockCount == 0 && !DmConsumerIsBusy(&entry->Consumer));
 }
 
@@ -1094,16 +1096,16 @@ static void __NativeDriverLost(struct PlatformBus* bus, struct PlatformEntry* en
     CHECK(__TestUnregisterOwner(bus, provider) == OS_EOK);
 
     // The device manager releases the DMA lease before the cleanup. Should
-    // a DMA reference be left anyway, the dependencies stay, as DMA may
+    // the lease be left anyway, the dependencies stay, as DMA may
     // still need the clocks, and that is logged.
     activation = DevicePrepare;
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &activation, sizeof(activation)) == OS_EOK);
-    entry->DmaReferences = 1;
+    DmDeviceFindLocked(entry->DeviceId)->DmaLeases = 1;
     errors = __LogProblems();
     __LostRun(entry);
     CHECK(entry->Consumer.Preparation != NULL && __LogProblems() > errors);
-    entry->DmaReferences = 0;
+    DmDeviceFindLocked(entry->DeviceId)->DmaLeases = 0;
     __LostRun(entry);
     CHECK(entry->Consumer.Preparation == NULL);
 
@@ -1113,4 +1115,144 @@ static void __NativeDriverLost(struct PlatformBus* bus, struct PlatformEntry* en
     __LostRun(entry);
     CHECK(g_nativeCloses == 0 && entry->Consumer.Preparation == NULL);
     CHECK(__LogProblems() == errors);
+}
+
+// The bus operations of a platform device with a DMA preparation that lets
+// other jobs run at chosen points. The registry has counted the lease by the
+// time the bus is asked.
+static struct DmDeviceBusOperations g_leaseOperations;
+static struct PlatformEntry*        g_leaseDevice;
+static oserr_t                      g_leaseStopStatus;
+
+// Another job of the driver stops the device.
+static void
+__LeaseStop(void)
+{
+    enum DeviceStage activation = DeviceStop;
+
+    g_leaseStopStatus = DmHandleIoctl(1, g_leaseDevice->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation));
+    CHECK(!DmConsumerIsBusy(&g_leaseDevice->Consumer));
+}
+
+// The bus grants DMA, and the stop runs before the registry continues.
+static oserr_t
+__LeaseGrantThenStop(void* context, uuid_t principal, struct DmDmaDescription* description)
+{
+    oserr_t status = PlatformPrepareDma(context, principal, description);
+
+    CHECK(status == OS_EOK && DmDeviceDmaInUse(g_leaseDevice->DeviceId));
+    __RunAsOtherJob(__LeaseStop);
+    return status;
+}
+
+// The stop runs between the count of the lease and the question to the bus.
+static oserr_t
+__LeaseStopThenGrant(void* context, uuid_t principal, struct DmDmaDescription* description)
+{
+    CHECK(DmDeviceDmaInUse(g_leaseDevice->DeviceId));
+    __RunAsOtherJob(__LeaseStop);
+    return PlatformPrepareDma(context, principal, description);
+}
+
+// The stop has marked the device busy when the bus is asked, so the bus
+// refuses. The stop then finds the lease that was counted for this request.
+static oserr_t
+__LeaseRefusedDuringStop(void* context, uuid_t principal, struct DmDmaDescription* description)
+{
+    struct DmConsumerRequestRules rules;
+    oserr_t                       status;
+
+    __GateStartOther();
+    status = PlatformPrepareDma(context, principal, description);
+    PlatformRequestRules(g_leaseDevice, &rules);
+    g_leaseStopStatus = rules.Stage.InUse(rules.Stage.Context) ? OS_EBUSY : OS_EOK;
+    __GateEndOther();
+    return status;
+}
+
+// The in-use answer of the platform bus, asked through this one so that the test
+// sees the locks of the caller. The dependency layer asks without any lock held
+// (InUse in dependency/consumer/consumer.h).
+static unsigned int g_leaseIdleChecks;
+
+static int
+__LeaseInUse(void* context)
+{
+    struct DmConsumerRequestRules rules;
+
+    CHECK(g_lockCount == 0 && DmConsumerIsBusy(&g_leaseDevice->Consumer));
+    g_leaseIdleChecks++;
+    PlatformRequestRules(g_leaseDevice, &rules);
+    return rules.Stage.InUse(context);
+}
+
+// A stop of a device against its DMA leases. The stop is refused while a lease
+// is held or a request for one runs, and a request that fails holds nothing up.
+static void
+__NativeDmaLeaseStop(struct PlatformBus* bus, struct PlatformEntry* entry)
+{
+    DmDevice_t*                   registered = DmDeviceFindLocked(entry->DeviceId);
+    struct DmConsumerRequestRules rules;
+    struct DmDmaLease*            lease = NULL;
+    enum DeviceStage              activation = DevicePrepare;
+
+    g_gateBus = bus;
+    g_gateDevice = g_leaseDevice = entry;
+    g_leaseOperations = g_platformDeviceOperations;
+    registered->Bus.Operations = &g_leaseOperations;
+    CHECK(registered->DmaLeases == 0 && registered->ActiveRequests == 0);
+
+    // A refused preparation gives the lease back, and the stop then passes.
+    CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
+    CHECK(registered->DmaLeases == 0 && registered->ActiveRequests == 0);
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    __LeaseStop();
+    CHECK(g_leaseStopStatus == OS_EOK && !DmConsumerIsPrepared(&entry->Consumer));
+
+    // The dependency layer holds no lock when it asks whether the device is in
+    // use, and it releases nothing when the answer is yes.
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    PlatformRequestRules(entry, &rules);
+    rules.Stage.InUse = __LeaseInUse;
+    registered->DmaLeases = 1;
+    __GateStartOther();
+    CHECK(DmConsumerSetStage(&entry->Consumer, 1, DeviceStop, &rules.Stage) == OS_EBUSY);
+    CHECK(g_leaseIdleChecks == 1 && DmConsumerIsPrepared(&entry->Consumer));
+    registered->DmaLeases = 0;
+    CHECK(DmConsumerSetStage(&entry->Consumer, 1, DeviceStop, &rules.Stage) == OS_EOK);
+    CHECK(g_leaseIdleChecks == 2 && entry->Consumer.Preparation == NULL);
+    __GateEndOther();
+
+    // The stop runs after the bus has granted DMA and before the registry
+    // continues. It is refused, and the device stays prepared for the driver
+    // that now holds the lease. The stop passes once the lease is released.
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &activation, sizeof(activation)) == OS_EOK);
+    g_leaseOperations.PrepareDma = __LeaseGrantThenStop;
+    CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EOK && lease != NULL);
+    CHECK(g_leaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&entry->Consumer));
+    CHECK(registered->DmaLeases == 1 && registered->ActiveRequests == 0);
+    __LeaseStop();
+    CHECK(g_leaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&entry->Consumer));
+    DmDmaLeaseRelease(&lease);
+
+    // The stop runs just before the bus is asked. It is refused too, and the
+    // driver gets its lease.
+    g_leaseOperations.PrepareDma = __LeaseStopThenGrant;
+    CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EOK && lease != NULL);
+    CHECK(g_leaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&entry->Consumer));
+    DmDmaLeaseRelease(&lease);
+
+    // Both are refused when the stop marks the device busy in between. Nothing
+    // is released, no count stays raised, and the same stop then passes.
+    g_leaseOperations.PrepareDma = __LeaseRefusedDuringStop;
+    CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
+    CHECK(g_leaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&entry->Consumer));
+    CHECK(registered->DmaLeases == 0 && registered->ActiveRequests == 0);
+    __LeaseStop();
+    CHECK(g_leaseStopStatus == OS_EOK && entry->Consumer.Preparation == NULL);
+    registered->Bus.Operations = &g_platformDeviceOperations;
 }

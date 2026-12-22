@@ -340,7 +340,7 @@ GraphicsV3dDoubleCreateService(
 
     // The test storage callbacks read their table from the test backend.
     device->Test.Storage = &g_graphicsTestStorage;
-    assert(GraphicsServiceCreate(&info, &backend, serviceOut) == OS_EOK);
+    assert(GraphicsServiceCreate(&info, &backend, GraphicsHandleHostOps(), serviceOut) == OS_EOK);
 }
 
 void

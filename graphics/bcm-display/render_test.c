@@ -241,13 +241,22 @@ __TestSessionIsKept(void)
     }
     assert(open == 1U);
 
-    // The sources end with their images, and the session with the module.
+    // The first open gave the session handle. The second one returned the
+    // same token, which is used up, so it is not imported again.
+    assert(ModuleHostCount(HostGraphicsOpen, false, 0) == 2U);
+    assert(ModuleHostCount(HostGraphicsHandleImport, false, 0) == 1U && ModuleHostGraphicsHandles() == 1U);
+    assert(ModuleHostCount(HostGraphicsHandleRelease, false, 0) == 0U);
+
+    // The sources end with their images, and the session with the module. The
+    // handle goes after the close.
     __Sources()->Destroy(&device, first);
     __Sources()->Destroy(&device, second);
     assert(ModuleHostCount(HostGraphicsClose, false, 0) == 0U);
     BcmDisplayRenderCloseSessions(&device);
     assert(ModuleHostCount(HostGraphicsClose, true, __DRIVER_ID) == 1U);
     assert(ModuleHostCount(HostGraphicsCloseResult, false, 0) == 1U);
+    assert(ModuleHostGraphicsHandles() == 0U);
+    assert(ModuleHostFind(HostGraphicsHandleRelease, 0) > ModuleHostFind(HostGraphicsCloseResult, 0));
     for (uint32_t i = 0; i < BCM_DISPLAY_GRAPHICS_SESSIONS; i++) {
         assert(device.Render.Sessions[i].State == BcmDisplayGraphicsSessionFree);
     }
@@ -255,6 +264,72 @@ __TestSessionIsKept(void)
     assert(ModuleHostCount(HostGraphicsClose, false, 0) == 1U);
     assert(ModuleHostWaitFaults() == 0U);
     ModuleHostDestroy(&device);
+}
+
+/**
+ * The graphics service restarted between two attaches: open gives another
+ * session, so the handle of the old one is closed and the new token is
+ * imported.
+ */
+static void
+__TestSessionAfterRestart(void)
+{
+    struct BcmDisplayDevice device;
+    void*                   first;
+    void*                   second;
+
+    __SetUp(&device);
+    assert(__Attach(&device, 1U) == OS_EOK);
+    assert(BcmDisplayRenderSetupNext(&device));
+    first = ModuleHostLastReport()->Source;
+    ModuleHostRestartGraphics();
+    assert(__Attach(&device, 2U) == OS_EOK);
+    assert(BcmDisplayRenderSetupNext(&device));
+    second = ModuleHostLastReport()->Source;
+    assert(ModuleHostLastReport()->Status == OS_EOK && second != NULL);
+    assert(ModuleHostCount(HostGraphicsHandleImport, false, 0) == 2U);
+    assert(ModuleHostCount(HostGraphicsHandleRelease, false, 0) == 1U && ModuleHostGraphicsHandles() == 1U);
+    __Sources()->Destroy(&device, first);
+    __Sources()->Destroy(&device, second);
+    BcmDisplayRenderCloseSessions(&device);
+    assert(ModuleHostGraphicsHandles() == 0U && ModuleHostCount(HostGraphicsClose, false, 0) == 1U);
+    ModuleHostDestroy(&device);
+}
+
+/**
+ * A session whose handle cannot be imported is closed again, and the attach
+ * fails. The next attach opens a new session.
+ */
+static void
+__TestImportFailures(void)
+{
+    struct BcmDisplayDevice device;
+
+    for (uint32_t i = 0; i < 2U; i++) {
+        __SetUp(&device);
+        assert(__Attach(&device, 1U) == OS_EOK);
+        if (i == 0) {
+            ModuleHostFailCall(HostGraphicsHandleImport, 1, OS_EOOM);
+        } else {
+            ModuleHostSetBadSessionToken();
+        }
+        assert(BcmDisplayRenderSetupNext(&device));
+        assert(ModuleHostLastReport()->Status != OS_EOK && ModuleHostLastReport()->Source == NULL);
+        assert(ModuleHostLogContains("importing the session token (export 7801) of graphics driver 301 failed") +
+               ModuleHostLogContains("converting the session token (export 7801) of graphics driver 301 failed") == 1U);
+        assert(ModuleHostCount(HostGraphicsClose, true, __DRIVER_ID) == 1U);
+        assert(ModuleHostCount(HostGraphicsOpenProgress, false, 0) == 0U);
+        assert(ModuleHostGraphicsHandles() == 0U && ModuleHostWaitFaults() == 0U);
+        assert(device.Render.Sessions[0].State == BcmDisplayGraphicsSessionFree);
+
+        assert(__Attach(&device, 2U) == OS_EOK);
+        assert(BcmDisplayRenderSetupNext(&device));
+        assert(ModuleHostLastReport()->Status == OS_EOK && ModuleHostGraphicsHandles() == 1U);
+        __Sources()->Destroy(&device, ModuleHostLastReport()->Source);
+        BcmDisplayRenderCloseSessions(&device);
+        assert(ModuleHostGraphicsHandles() == 0U);
+        ModuleHostDestroy(&device);
+    }
 }
 
 /** How one failure of the setup is caused, and what the module reports. */
@@ -626,6 +701,10 @@ __TestCloseFailures(void)
         }
         BcmDisplayRenderCloseSessions(&device);
         assert(device.Render.Sessions[0].State == BcmDisplayGraphicsSessionFree);
+
+        // The handle goes also then. Its end tells the service to end the
+        // session.
+        assert(ModuleHostGraphicsHandles() == 0U);
         assert(ModuleHostLogContains("bcm-display: sending close to graphics driver 301 (graphics device 300) failed") +
                ModuleHostLogContains("bcm-display: graphics driver 301 (graphics device 300) did not answer close") +
                ModuleHostLogContains("bcm-display: reading the answer to close from graphics driver 301 failed") +
@@ -1200,6 +1279,8 @@ main(void)
     __TestAttachOnlyQueues();
     __TestSetupSucceeds();
     __TestSessionIsKept();
+    __TestSessionAfterRestart();
+    __TestImportFailures();
     __TestSetupFailures();
     __TestDeviceEventsAskedAgain();
     __TestImageGoneDuringSetup();

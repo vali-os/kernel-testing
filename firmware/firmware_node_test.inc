@@ -73,7 +73,9 @@ __FirmwareNodeRequests(struct PlatformEntry* described, struct PlatformEntry* hu
     length = request.Length;
 
     // The last chunk is short, the end itself is empty, and past it is refused.
+    // What the driver left behind the last chunk is cleared.
     request = (struct DeviceFirmwareNodeRequest) { .Offset = length - 5 };
+    memset(&request.Data[0], 0xa5, sizeof(request.Data));
     CHECK(__NodeRaw(described, &request, sizeof(request)) == OS_EOK && request.Count == 5);
     CHECK(request.Data[5] == 0 && request.Data[DEVICE_FIRMWARE_NODE_CHUNK_SIZE - 1] == 0);
     request = (struct DeviceFirmwareNodeRequest) { .Offset = length };

@@ -83,7 +83,7 @@ GraphicsTestCreateWithLimits(
     if (!backend->Gpu.Disabled) {
         operations.Memory = &g_graphicsTestMemory;
     }
-    return GraphicsServiceCreate(&info, &operations, serviceOut);
+    return GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), serviceOut);
 }
 
 oserr_t

@@ -1,0 +1,347 @@
+"""Check the EGL platform of Vali (librt/mesa/src/egl/drivers/dri2/platform_vali.c)
+and the board program gleswindow on a Linux host.
+
+The harness in this directory builds Mesa's EGL with the platform vali and
+runs it on the real display client (librt/mesa/src/vali) and the real
+display-common with its test backend. README.md says what is a stand-in. The
+build uses AddressSanitizer and UndefinedBehaviorSanitizer, and any report
+stops the test. The function type check of UBSan is left out, because the
+Gracht runtime calls its link functions through a pointer of another type.
+
+--mutation-check puts each fault below into a copy of src/egl or of the
+program's sources, builds the harness against the copies and runs the tests.
+Each fault must make every test named for it fail. The tree is only read.
+
+Run it in a memory limited scope, as the build runs several compilers:
+
+    systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 \\
+        python3 testing/egl-window/egl_window_test.py --mutation-check
+
+--work keeps the build directories in the given directory, which must not
+exist. Without it they go into a temporary directory under TMPDIR. --only runs
+the named faults only.
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+HARNESS = Path(__file__).resolve().parent
+ROOT = HARNESS.parents[1]
+EGL = ROOT / 'librt/mesa/src/egl'
+PROGRAM = ROOT / 'testing/target/gleswindow'
+SOURCES = {'egl': EGL, 'program': PROGRAM}
+
+SANITIZERS = ('-fsanitize=address,undefined -fno-sanitize=function '
+              '-fno-sanitize-recover=all -fno-omit-frame-pointer')
+
+TESTS = ('egl-window-platform', 'egl-window-program')
+TARGETS = ('egl-window-platform-test', 'egl-window-program-test')
+
+PLATFORM = 'drivers/dri2/platform_vali.c'
+HEADER = 'drivers/dri2/egl_dri2.h'
+
+
+def fault(old, new, file=PLATFORM, source='egl', fails=('egl-window-platform',)):
+    """A fault: the text to replace (found exactly once), the new text, the
+    file and its source directory, and the tests that must fail."""
+    return {'old': old, 'new': new, 'file': file, 'source': source, 'fails': fails}
+
+
+def program_fault(old, new, file='gleswindow.c'):
+    return fault(old, new, file, 'program', ('egl-window-program',))
+
+
+MUTATIONS = {
+    # The order of a frame.
+    'swap-throttles': fault('__DRI2_NOTHROTTLE_SWAPBUFFER);', '__DRI2_THROTTLE_SWAPBUFFER);'),
+    'no-flush': fault('''   dri2_flush_drawable_for_swapbuffers_flags(disp, draw,
+                                             __DRI2_NOTHROTTLE_SWAPBUFFER);
+
+''', ''),
+    'render-point-ignored': fault('''back->display_image, render_point,
+                                          deadline);''', '''back->display_image, 0,
+                                          deadline);'''),
+    'no-pacing': fault('''   } else if (!dri2_vali_wait_presented(dri2_surf)) {''', '''   } else if (false) {'''),
+    'no-invalidate': fault('''   error = dri2_vali_choose_back(dri2_surf);
+   dri_invalidate_drawable(dri2_surf->dri_drawable);
+   if (error''', '''   error = dri2_vali_choose_back(dri2_surf);
+   if (error'''),
+
+    # The buffers.
+    'presented-is-free': fault('buffer->state = DRI2_VALI_BUFFER_SHOWN;', 'buffer->state = DRI2_VALI_BUFFER_FREE;'),
+    'five-buffers': fault('#define DRI2_VALI_BUFFERS 4', '#define DRI2_VALI_BUFFERS 5', HEADER),
+    'three-buffers': fault('#define DRI2_VALI_BUFFERS 4', '#define DRI2_VALI_BUFFERS 3', HEADER),
+    'new-buffer-before-released': fault('''      if (!dri2_vali_read_arrived(dri2_surf))
+         return EGL_BAD_NATIVE_WINDOW;
+      buffer = ''', '''      buffer = '''),
+    'attach-other-device': fault('                                              device_id, deadline);',
+                                 '                                              device_id + 1, deadline);'),
+    'failed-buffer-kept': fault('''fail:
+   dri2_vali_release_buffer(dri2_dpy, buffer);
+''', '''fail:
+'''),
+    'buffer-failure-hidden': fault('return dri2_vali_error(dri2_dpy, EGL_BAD_ALLOC);',
+                                   'return dri2_vali_error(dri2_dpy, EGL_BAD_SURFACE);'),
+    'dropped-frame-ignored': fault('                 event->image);\n      buffer->state = DRI2_VALI_BUFFER_FREE;',
+                                   '                 event->image);\n'
+                                   '      if (buffer->state == DRI2_VALI_BUFFER_SHOWN)\n'
+                                   '         buffer->state = DRI2_VALI_BUFFER_FREE;'),
+
+    # The first picture.
+    'first-picture-not-black': fault('   memset(info.pixels, 0, (size_t)info.stride * info.height);\n', ''),
+    'first-picture-half': fault('(size_t)info.stride * info.height);', '(size_t)info.stride * info.height / 2);'),
+    'first-buffer-drawn-into': fault('''      return false;
+   }
+   buffer->state = DRI2_VALI_BUFFER_PRESENTED;
+   return true;''', '''      return false;
+   }
+   return true;'''),
+
+    # Deadlines.
+    'event-deadline-short': fault('#define VALI_EVENT_NS (3 * VALI_NSEC_PER_SEC)',
+                                  '#define VALI_EVENT_NS (1 * VALI_NSEC_PER_SEC)'),
+    'event-deadline-long': fault('#define VALI_EVENT_NS (3 * VALI_NSEC_PER_SEC)',
+                                 '#define VALI_EVENT_NS (30 * VALI_NSEC_PER_SEC)'),
+    'deadline-moves': fault('''   while (dri2_vali_find_state(dri2_surf, DRI2_VALI_BUFFER_PRESENTED)) {
+      if (''', '''   for (unsigned tries = 0; dri2_vali_find_state(dri2_surf, DRI2_VALI_BUFFER_PRESENTED);) {
+      if (tries++ < 2 && dri2_vali_deadline(VALI_EVENT_NS, &deadline) && !dri2_vali_wait_event(dri2_surf, deadline, "again"))
+         continue;
+      if ('''),
+    'deadline-ignored': fault('''   } else if (!dri2_vali_wait_presented(dri2_surf)) {''',
+                              '''   } else if (!dri2_vali_wait_presented(dri2_surf) && false) {'''),
+    'deadline-not-logged': fault('''      _eglLog(_EGL_WARNING, "vali: %s within %u ms", missing,
+              (unsigned)(VALI_EVENT_NS / 1000000));
+''', ''),
+    'back-lost-at-deadline': fault('''         dri2_dpy->vali_state = DRI2_VALI_DISPLAY_SILENT;
+      return dri2_vali_error''', '''         dri2_dpy->vali_state = DRI2_VALI_DISPLAY_SILENT;
+      dri2_surf->vali_back = NULL;
+      return dri2_vali_error'''),
+    'refused-frame-hidden': fault('''   return dri2_vali_error(dri2_dpy, EGL_BAD_SURFACE);
+}
+
+/**
+ * Called via eglSwapBuffers()''', '''   return EGL_SUCCESS;
+}
+
+/**
+ * Called via eglSwapBuffers()'''),
+
+    # Lost answers (rule 6).
+    'lost-frame-drawn-into': fault('''      back->state = DRI2_VALI_BUFFER_PRESENTED;
+      dri2_surf->vali_back = NULL;
+      dri2_vali_check_failure''', '''      dri2_vali_check_failure'''),
+    'lost-frame-not-invalidated': fault('''      if (!dri2_surf->vali_back)
+         dri_invalidate_drawable(dri2_surf->dri_drawable);
+''', ''),
+    'lost-frame-waited-for': fault('''   if (dri2_dpy->vali_state == DRI2_VALI_DISPLAY_SILENT) {
+      if (!dri2''', '''   if (false) {
+      if (!dri2'''),
+    'busy-display-not-asked-again': fault('''   if (status == OS_EBUSY &&
+''', '''   if (false && status == OS_EBUSY &&
+'''),
+    'lost-frame-never-free': fault('''      settle = dri2_vali_find_state(dri2_surf, DRI2_VALI_BUFFER_PRESENTED);
+''',
+                                   '''      settle = false;
+'''),
+    'lost-frame-free-while-shown': fault('''   if (!dri2_vali_read_arrived(dri2_surf))
+      return false;
+
+   for''', '''   for'''),
+    'silence-lasts': fault('''      back->state = DRI2_VALI_BUFFER_PRESENTED;
+      dri2_dpy->vali_state = DRI2_VALI_DISPLAY_WORKS;
+''', '''      back->state = DRI2_VALI_BUFFER_PRESENTED;
+'''),
+    'lost-first-picture-forgotten': fault('''      if (status == OS_ETIMEOUT)
+         buffer->state = DRI2_VALI_BUFFER_PRESENTED;
+''', ''),
+
+    # A window that fails after its first picture (rule 7).
+    'failed-window-does-not-wait': fault('''cleanup_buffers:
+   (void)dri2_vali_wait_presented(dri2_surf);
+''', '''cleanup_buffers:
+'''),
+
+    # Drawing without a back buffer (rule 8).
+    'no-spare-image': fault('      else\n         buffers->back = dri2_vali_get_spare(dri2_surf);\n',
+                            '      else if (dri2_vali_get_spare(dri2_surf))\n         return 0;\n'),
+    'spare-image-for-each-draw': fault('   if (!dri2_surf->vali_spare) {\n', '   if (true) {\n'),
+    'spare-image-kept': fault('''   dri2_surf->vali_back = NULL;
+   dri2_vali_release_spare(dri2_surf);
+''', '''   dri2_surf->vali_back = NULL;
+'''),
+
+    # Lost windows (rule 9).
+    'unexpected-presented-ignored': fault('      if (buffer->state != DRI2_VALI_BUFFER_PRESENTED) {\n',
+                                          '      if (false) {\n'),
+    'lost-events-not-final': fault('   case OS_EBUFFER:\n', '   case OS_EOVERFLOW:\n'),
+    'gone-display-not-final': fault('   case OS_ECONNABORTED:\n', '   case OS_EOVERFLOW:\n'),
+    'hanging-display-not-final': fault('''      if (dri2_dpy->vali_state == DRI2_VALI_DISPLAY_SILENT)
+         dri2_vali_lose_display(dri2_dpy,
+                                "the display driver does not answer");
+      else if''', '''      if'''),
+    'gone-graphics-not-final': fault('''      if (dri2_dpy->vali_state == DRI2_VALI_DISPLAY_REFUSED)
+''', '''      if (false)
+'''),
+    'one-lost-job-is-final': fault('''      if (dri2_dpy->vali_state == DRI2_VALI_DISPLAY_REFUSED)
+''', '''      if (true)
+'''),
+    'lost-source-not-final': fault('   case OS_ENOTSUPPORTED:\n', '   case OS_EOVERFLOW:\n'),
+    'lost-surface-not-marked': fault('      dri2_dpy->vali_window->base.Lost = EGL_TRUE;', '      (void)reason;'),
+    'loss-not-logged': fault('''   _eglLog(_EGL_WARNING,
+           "vali: the window is lost''', '''   _eglLog(_EGL_DEBUG,
+           "vali: the window is lost'''),
+    'new-window-on-lost-display': fault('''   if (dri2_dpy->vali_state == DRI2_VALI_DISPLAY_LOST) {
+      _eglError''', '''   if (false) {
+      _eglError'''),
+    'lost-window-waits-at-the-end': fault('''   if (dri2_dpy->vali_state != DRI2_VALI_DISPLAY_LOST &&
+       dri2_vali_deadline''', '''   if (dri2_vali_deadline'''),
+
+    # The swap interval (rule 12).
+    'interval-0-offered': fault('''   dri2_setup_screen(disp);
+''', '''   dri2_setup_screen(disp);
+   dri2_dpy->min_swap_interval = 0;
+'''),
+    'no-back-not-chosen': fault('''      error = dri2_vali_choose_back(dri2_surf);
+      dri_invalidate''', '''      error = EGL_SUCCESS;
+      dri_invalidate'''),
+
+    # The start.
+    'other-renderers-tried': fault('   if (disp->Options.ForceSoftware || disp->Options.Zink)\n', '   if (false)\n'),
+    'every-format-offered': fault('gl_config->color_format != PIPE_FORMAT_BGRX8888_UNORM ||', 'false ||'),
+    'multisampling-offered': fault('          gl_config->samples > 1)\n', '          false)\n'),
+    'native-window-unchecked': fault('   if ((uintptr_t)native_window != VALI_NATIVE_WINDOW) {', '   if (false) {'),
+    'second-window': fault('   if (dri2_dpy->vali_window) {', '   if (false) {'),
+    'sync-counts-first-picture': fault('      if (dri2_surf->vali_sequence != 0)\n', ''),
+
+    # The end.
+    'driver-image-kept': fault('''   if (buffer->dri_image)
+      dri2_destroy_image(buffer->dri_image);
+''', ''),
+    'last-frame-not-shown': fault('''    */
+   (void)dri2_vali_wait_presented(dri2_surf);
+
+''', '''    */
+'''),
+    'images-kept': fault('''   driDestroyDrawable(dri2_surf->dri_drawable);
+   dri2_vali_release_buffers(dri2_surf);
+   dri2_dpy''', '''   driDestroyDrawable(dri2_surf->dri_drawable);
+   dri2_dpy'''),
+    'window-kept': fault('   dri2_dpy->vali_window = NULL;\n', ''),
+    'display-kept': fault('   (void)vali_display_close(dri2_dpy->vali_dpy, deadline);\n', ''),
+    'teardown-missing': fault('      dri2_teardown_vali(dri2_dpy);\n', '', 'drivers/dri2/egl_dri2.c'),
+
+    # The checks of the board program.
+    'program-ignores-pixels': program_fault('        if (color != points[i].Color) {', '        if (false) {'),
+    'program-ignores-pace': program_fault('    if (mean < __MEAN_MIN_US || mean > __MEAN_MAX_US) {', '    if (false) {'),
+    'program-draws-upside-down': program_fault(
+        '(GLint)(scene->Height - square.Top - GLES_WINDOW_CORNER)', '(GLint)square.Top'),
+    'program-triangle-points-down': program_fault('{ 0.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f }',
+                                                  '{ 0.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f }'),
+    'program-skips-second-round': program_fault('round <= __ROUNDS && result', 'round < __ROUNDS && result'),
+    'program-skips-the-end': program_fault('        (void)__EndSteps(&window, result, plan->End);\n',
+                                           '        (void)__EndSteps;\n        (void)plan->End;\n'),
+    'program-keeps-numbers': program_fault('    window->Scene.Frame = 0;\n', ''),
+    'program-wants-a-new-frame-each-swap': program_fault(
+        '    newFrames = after.Frames - before.Frames;\n',
+        '    newFrames = after.Frames - before.Frames;\n'
+        '    if (newFrames == 0) {\n'
+        '        __Fail(result, window, step, "the swap did not wait");\n'
+        '        return false;\n'
+        '    }\n'),
+    'program-accepts-an-early-swap': program_fault('after.Frames < window->Scene.Frame || ', ''),
+    'program-tries-once': program_fault('#define __START_TRIES    8U', '#define __START_TRIES    1U'),
+}
+
+
+def run(command, log):
+    """Runs a command with its output in log. Returns True on success."""
+    with open(log, 'a') as output:
+        output.write('$ ' + ' '.join(str(part) for part in command) + '\n')
+        output.flush()
+        result = subprocess.run([str(part) for part in command], stdout=output, stderr=subprocess.STDOUT,
+                                timeout=900)
+    return result.returncode == 0
+
+
+def configure(build, egl, program, log):
+    command = ['cmake', '-S', HARNESS, '-B', build, '-DCMAKE_BUILD_TYPE=Debug',
+               '-DCMAKE_C_COMPILER=' + os.environ.get('CC', 'clang'),
+               '-DCMAKE_C_FLAGS=' + SANITIZERS, '-DEGL_DIR=' + str(egl), '-DPROGRAM_DIR=' + str(program)]
+    if not run(command, log):
+        raise RuntimeError('configuring the harness failed, see ' + str(log))
+
+
+def build_and_test(build, log, tests=TESTS):
+    """Builds the harness and runs the tests.
+    Returns None when the build failed, otherwise the names of the failed tests."""
+    if not run(['cmake', '--build', build, '-j4', '--target', *TARGETS], log):
+        return None
+    return [test for test in tests
+            if not run(['ctest', '--test-dir', build, '-R', '^' + test + '$', '--output-on-failure'], log)]
+
+
+def mutation_check(work, names):
+    copies = {key: work / ('mutant-' + key) for key in SOURCES}
+    build = work / 'mutant-build'
+    log = work / 'mutations.log'
+    for key, directory in SOURCES.items():
+        shutil.copytree(directory, copies[key])
+    configure(build, copies['egl'], copies['program'], log)
+    problems = []
+    for name in names:
+        mutation = MUTATIONS[name]
+        original = SOURCES[mutation['source']] / mutation['file']
+        copy = copies[mutation['source']] / mutation['file']
+        text = original.read_text()
+        assert text.count(mutation['old']) == 1, name
+        copy.write_text(text.replace(mutation['old'], mutation['new']))
+        # The program test draws full pictures and takes longer, so it only
+        # runs for the faults that name it.
+        failed = build_and_test(build, log, mutation['fails'])
+        copy.write_text(text)
+        if failed is None:
+            print('Did not build:', name, flush=True)
+            problems.append(name + ' did not build')
+        elif set(mutation['fails']) - set(failed):
+            print('Not detected:', name, flush=True)
+            problems.append(name + ' was not detected')
+        else:
+            print('Rejected mutation:', name, flush=True)
+    if problems:
+        raise RuntimeError('; '.join(problems) + ', see ' + str(log))
+    print(len(names), 'mutations rejected', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--mutation-check', action='store_true')
+    parser.add_argument('--only', nargs='+', choices=sorted(MUTATIONS), metavar='FAULT')
+    parser.add_argument('--work', type=Path)
+    args = parser.parse_args()
+
+    cleanup = None
+    if args.work is not None:
+        args.work.mkdir(parents=True)
+        work = args.work.resolve()
+    else:
+        cleanup = tempfile.TemporaryDirectory(prefix='vali-egl-window-')
+        work = Path(cleanup.name)
+    try:
+        log = work / 'tree.log'
+        configure(work / 'tree-build', EGL, PROGRAM, log)
+        failed = build_and_test(work / 'tree-build', log)
+        if failed is None or failed:
+            raise RuntimeError('EGL window tests failed, see ' + str(log))
+        print('EGL window tests passed:', ', '.join(TESTS), flush=True)
+        if args.mutation_check or args.only:
+            mutation_check(work, args.only or list(MUTATIONS))
+    finally:
+        if cleanup is not None:
+            cleanup.cleanup()
+
+
+if __name__ == '__main__':
+    main()

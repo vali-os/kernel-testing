@@ -158,7 +158,6 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     // the endpoint and can roll back every partial RP1 child publication.
     PciDevice_t root = { .Host = &pciHost, .IsBridge = 1 };
     list_construct(&root.Children);
-    // RP1 startup asks for DMA admission of its host by the root device's ID.
     pciHost.RootDevice = &root;
     endpoint.Parent = &root;
     ELEMENT_INIT(&endpoint.ChildHeader, 0, &endpoint);
@@ -200,12 +199,12 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     published = attachment;
     waiting = 0;
     for (struct Rp1Child* child = published->Children; child != NULL; child = child->Next) {
-        CHECK(child->Binding == Rp1ChildBindingAllowed || child->Consumer.PlanCount != 0);
-        waiting += child->Binding == Rp1ChildBindingWaiting;
+        CHECK(child->Consumer.Binding == DmConsumerBindingAllowed || child->Consumer.PlanCount != 0);
+        waiting += child->Consumer.Binding == DmConsumerBindingWaiting;
     }
     CHECK(g_bindingCount == bindings + count - waiting);
-    CHECK(__Rp1Find(published, "ethernet@100000")->Binding == Rp1ChildBindingWaiting);
-    CHECK(__Rp1Find(published, "usb@300000")->Binding == Rp1ChildBindingAllowed);
+    CHECK(__Rp1Find(published, "ethernet@100000")->Consumer.Binding == DmConsumerBindingWaiting);
+    CHECK(__Rp1Find(published, "usb@300000")->Consumer.Binding == DmConsumerBindingAllowed);
     publishedUsb = __Rp1Find(published, "usb@200000");
     CHECK(publishedUsb != NULL && publishedUsb->DeviceId != UUID_INVALID);
     description = (PlatformDevice_t*)g_published[publishedUsb->DeviceId];

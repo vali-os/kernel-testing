@@ -205,15 +205,14 @@ LogAppendMessage(
 }
 
 oserr_t
-TxuMessageSend(
-    _In_ uuid_t                  coreId,
-    _In_ SystemCpuFunctionType_t type,
-    _In_ TxuFunction_t           function,
-    _In_ void*                   argument,
-    _In_ int                     asynchronous)
+TxuMessageSendStored(
+    _In_ uuid_t        coreId,
+    _In_ TxuMessage_t* message,
+    _In_ TxuFunction_t function,
+    _In_ void*         argument)
 {
     CHECK(g_currentCore == 1 && coreId == 0);
-    CHECK(type == CpuFunctionCustom && asynchronous);
+    CHECK(message == &((SchedulerObject_t*)argument)->WakeMessage);
     CHECK(g_pendingWake == NULL);
     g_pendingWake = function;
     g_pendingObject = argument;

@@ -101,6 +101,12 @@ static size_t g_portCount;
 static unsigned int g_portResetWrites[4];
 static unsigned int g_portEvents[4];
 static int g_mapCalls, g_unmapCalls, g_elementGrowths;
+// The calls that start and end the device access of a mapping, and the SHM
+// releases. A slot of a pipe starts inside its mapping, which only the pipe
+// tests allow. The offset and length of the last start are kept.
+static int g_beginCalls, g_endCalls, g_shmReleases;
+static bool g_allowMappingOffset;
+static size_t g_lastBeginOffset, g_lastBeginLength;
 static int g_elementCounts, g_elementFills;
 static int g_descriptorAllocations, g_descriptorFrees;
 static int g_chainWalks;
@@ -164,6 +170,11 @@ DMAMapSHM(
     g_maps++;
     g_mappedOffset = offset;
     g_deviceSegment = (struct DMASegment) { 0x10000ff00ULL + offset, length };
+    // The slots of a pipe lie within one page each, and a page has a device
+    // address on a page boundary, so no slot crosses a 64 KiB boundary.
+    if (g_allowMappingOffset) {
+        g_deviceSegment.Address = 0x100000000ULL + offset;
+    }
     if (shm->ID == 92) {
         CHECK(offset == 0 && length == 4096);
         g_deviceSegment.Address = 0x300010000ULL;
@@ -226,7 +237,12 @@ oserr_t DMABeginTransfer(struct DMAMapping* m, size_t offset, size_t length,
     _In_ const OSTimestamp_t* deadline)
 {
     CHECK(mode == SHMWaitNonBlocking && deadline == NULL);
-    CHECK(m != NULL && !m->Owned && offset == 0 && length > 0);
+    CHECK(m != NULL && !m->Owned && length > 0);
+    CHECK(offset == 0 || g_allowMappingOffset);
+    CHECK(offset + length <= m->Segment.Length);
+    g_beginCalls++;
+    g_lastBeginOffset = offset;
+    g_lastBeginLength = length;
     if (g_failSync || m == g_failMappingSync) return OS_EUNKNOWN;
     if (m == g_busyMapping) return OS_EBUSY;
     if (g_enforceDmaReservations) {
@@ -252,6 +268,7 @@ oserr_t DMABeginTransfer(struct DMAMapping* m, size_t offset, size_t length,
 oserr_t DMAEndTransfer(struct DMAMapping* m, size_t length)
 {
     CHECK(m != NULL && m->Owned);
+    g_endCalls++;
     if (g_failSync || m == g_failMappingSync) return OS_EUNKNOWN;
     if (g_enforceDmaReservations) {
         unsigned int i;
@@ -303,6 +320,12 @@ void* SHMBuffer(OSHandle_t* handle)
 void OSHandleDestroy(OSHandle_t* handle)
 {
     if (handle->ID == UUID_INVALID) return;
+    // The pool of a pipe is the client's memory (handle 17). Only a pipe
+    // test releases the driver's view of it, and nothing is freed for it.
+    if (handle->ID == 17) {
+        CHECK(g_allowMappingOffset);
+        return;
+    }
     CHECK(handle->ID == 91 || handle->ID == 92);
     if (handle->ID == 92) {
         CHECK(handle->Payload == g_releasedBounce || g_bounceMaps == 0);
@@ -322,6 +345,7 @@ SHMRelease(
     }
     OSHandleDestroy(handle);
     memset(handle, 0, sizeof(*handle));
+    g_shmReleases++;
     return OS_EOK;
 }
 

@@ -124,7 +124,7 @@ __Initialize(
 static void
 __Modes(void)
 {
-    EthernetFirmware_t config = { .PhyAddress = 1 };
+    PhyConfiguration_t config = { .Address = 1 };
     struct __PhyModel model;
     MdioBus_t bus;
     PhyDevice_t phy;
@@ -187,8 +187,8 @@ __Modes(void)
 static void
 __Negotiation(void)
 {
-    EthernetFirmware_t config = {
-        .PhyAddress = 1, .Mode = EthernetPhyModeRgmiiRxId
+    PhyConfiguration_t config = {
+        .Address = 1, .Mode = EthernetPhyModeRgmiiRxId
     };
     struct __PhyModel model;
     MdioBus_t bus;

@@ -32,11 +32,14 @@
 #define __RTADDR 0x20U
 #define __FSTS   0x34U
 #define __FECTL  0x38U
+#define __PMEN   0x64U
 #define __IQA    0x90U
 #define __TES    0x80000000U
 #define __RTPS   0x40000000U
 #define __QIES   0x04000000U
 #define __IRES   0x02000000U
+#define __EPM    0x80000000U
+#define __PRS    0x00000001U
 
 // A time step that uses up the 100 ms budget in ten timer reads.
 #define __SLOW_STEP 10000000ULL
@@ -63,8 +66,10 @@ __BeginDeadline(DMAIOMMUDeadline_t* deadline)
 static void
 __ProbeDefaults(void)
 {
-    VTDUnit_t* unit;
-    uint64_t   limit;
+    const DMAIOMMUReservedRange_t* ranges = NULL;
+    VTDUnit_t*                     unit;
+    uint64_t                       limit;
+    uint32_t                       count = 77;
 
     VTDModelBegin(false);
     unit = __Create();
@@ -76,6 +81,11 @@ __ProbeDefaults(void)
     assert(DMAIOMMUUnitGetAddressLimit(VTDUnitGetBackend(unit), &limit) == OS_EOK);
     assert(limit == 0xFFFFFFFFFFFFULL);
     assert(VTDUnitGetBackend(NULL) == NULL);
+
+    // The unit keeps one range out of its address spaces: the interrupt
+    // address range.
+    assert(DMAIOMMUUnitGetReservedRanges(VTDUnitGetBackend(unit), &ranges, &count) == OS_EOK);
+    assert(count == 1 && ranges[0].First == 0xFEE00000ULL && ranges[0].Last == 0xFEEFFFFFULL);
 
     // A unit that never started is freed without the clock and without a write.
     g_vtdModel.Clock = false;
@@ -305,6 +315,72 @@ __FirmwareLeftOn(void)
     }
 }
 
+// What VTDReadFirmwareState answers for each thing firmware can leave on. It
+// writes nothing, and it works for a unit that VTDUnitCreate refuses.
+static void
+__FirmwareState(void)
+{
+    const struct { uint32_t Status; uint32_t Protected; enum VTDFirmwareState State; } cases[] = {
+        { 0, 0, VTDFirmwareIdle },
+        // The root pointer and other status bits turn nothing on by themselves.
+        { __RTPS | 0x01800000U, 0, VTDFirmwareIdle },
+        // Reserved bits of the protected memory register do not count.
+        { 0, 0x7FFFFFFEU, VTDFirmwareIdle },
+        { __QIES, 0, VTDFirmwareInUse },
+        { __IRES, 0, VTDFirmwareInUse },
+        { 0, __EPM, VTDFirmwareInUse },
+        { 0, __PRS, VTDFirmwareInUse },
+        { 0, UINT32_MAX, VTDFirmwareInUse },
+        { __TES, 0, VTDFirmwareTranslating },
+        { __TES | __RTPS | __QIES | __IRES, __EPM | __PRS, VTDFirmwareTranslating },
+    };
+    VTDDescription_t      description = VTDModelDescription();
+    enum VTDFirmwareState state;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        VTDModelBegin(false);
+        VTDModelSet64(__ECAP, 0);
+        g_vtdModel.Registers[__GSTS / 4U] = cases[i].Status;
+        g_vtdModel.Registers[__PMEN / 4U] = cases[i].Protected;
+        state = (enum VTDFirmwareState)77;
+        assert(VTDReadFirmwareState(&description, &state) == OS_EOK);
+        assert(state == cases[i].State);
+        assert(g_vtdModel.Writes == 0 && g_heapCount == 0 && g_firstError[0] == '\0');
+        VTDModelEnd();
+    }
+}
+
+// VTDReadFirmwareState refuses missing arguments, a description that is wrong,
+// a window that can't be mapped and a status register of all ones. The output
+// keeps its value.
+static void
+__FirmwareStateFailures(void)
+{
+    VTDDescription_t      description = VTDModelDescription();
+    enum VTDFirmwareState state = (enum VTDFirmwareState)77;
+
+    VTDModelBegin(false);
+    assert(VTDReadFirmwareState(NULL, &state) == OS_EINVALPARAMS);
+    assert(VTDReadFirmwareState(&description, NULL) == OS_EINVALPARAMS);
+    assert(strstr(g_lastError, "missing description") != NULL);
+
+    description.RegisterLength = 0x800;
+    assert(VTDReadFirmwareState(&description, &state) == OS_EINVALPARAMS);
+    assert(strstr(g_lastError, "invalid register window") != NULL);
+
+    description = VTDModelDescription();
+    g_failRegisters = true;
+    assert(VTDReadFirmwareState(&description, &state) == OS_EOOM);
+    assert(strstr(g_lastError, "mapping registers") != NULL);
+    g_failRegisters = false;
+
+    g_vtdModel.Registers[__GSTS / 4U] = UINT32_MAX;
+    assert(VTDReadFirmwareState(&description, &state) == OS_ENOTSUPPORTED);
+    assert(strstr(g_lastError, "reads as all ones") != NULL);
+    assert(state == (enum VTDFirmwareState)77 && g_vtdModel.Writes == 0);
+    VTDModelEnd();
+}
+
 // Failures before the first register write: no clock, a failed allocation
 // of the pool, a failed mapping of the pool.
 static void
@@ -495,6 +571,8 @@ VTDUnitTests(void)
     __StartAndDestroy(false, false);
     __StartAndDestroy(true, true);
     __FirmwareLeftOn();
+    __FirmwareState();
+    __FirmwareStateFailures();
     __PreWriteFailures();
     __StatusTimeouts();
     __StartQueueTimeout();

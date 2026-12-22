@@ -6,6 +6,12 @@
 #define UsbManagerGetController __UnusedManagerGetController
 #include "../modules/serial/usb/common/manager.c"
 #undef UsbManagerGetController
+// The pipes send their results through the module's server. The tests take
+// the events in xhci_pipe_test.inc.
+static gracht_server_t* __PipeTestServer(void) { return (gracht_server_t*)0x5E; }
+#define __crt_get_module_server __PipeTestServer
+#include "../modules/serial/usb/common/transfer/pipe.c"
+#undef __crt_get_module_server
 
 static unsigned int g_notifications;
 static unsigned int g_destroyed;
@@ -381,6 +387,7 @@ __TestControlStallRetry(
 #include "xhci_dma_recovery_test.inc"
 #include "xhci_dma_busy_test.inc"
 #include "xhci_command_test.inc"
+#include "xhci_pipe_test.inc"
 
 int
 main(void)
@@ -401,5 +408,6 @@ main(void)
     puts("xHCI recovery: timer reclaim, all-payload handoff, detach release retries, slot reuse and shutdown passed");
     puts("xHCI/common manager: repeated STALL/reset/rearm, duplicate events, failed reset, cancel during reset and sync failures passed");
     __TestCommandsAndResets();
+    __TestPipes();
     return 0;
 }

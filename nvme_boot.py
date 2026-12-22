@@ -43,6 +43,13 @@ its disk, and filed must unmount it (FileSystemDestroy). QEMU traces its
 asynchronous events (pci_nvme_enqueue_event, pci_nvme_aer*) and Get Log Page
 (pci_nvme_get_log) to trace.log. The checks above then also hold for the
 third disk, and its image is checked on the host too.
+
+With --iommu intel (AMD64 on --machine q35) the runner adds an Intel VT-d unit,
+and both the system disk and the NVMe controller use device addresses. The
+checks above then also need that the kernel starts the unit, that the unit
+translates the controller's transfers at device addresses of its domain without
+a fault, and that the driver uses MSI-X and the controller sent messages. The
+unit does not translate the messages, because they go to the interrupt range.
 """
 import argparse
 import hashlib
@@ -58,6 +65,7 @@ import time
 
 import sdhci_card
 import sdtransfer_image
+import virtio_boot
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -244,18 +252,69 @@ def build_system_image(build, work, logs, output, arguments, mkcdk):
     return arch
 
 
-def count_flushes(trace_text):
-    """Flush commands and flushed namespaces per namespace ID, from trace.log."""
+def count_flushes(trace_lines):
+    """Flush commands and flushed namespaces per namespace ID, from the lines of trace.log."""
     commands = {}
     flushed = {}
-    for match in re.finditer(r"pci_nvme_io_cmd cid \d+ nsid 0x([0-9a-f]+) sqid \d+ opc 0x([0-9a-f]+)", trace_text):
-        if int(match.group(2), 16) == 0:
+    for line in trace_lines:
+        match = re.search(r'pci_nvme_io_cmd cid \d+ nsid 0x([0-9a-f]+) sqid \d+ opc 0x([0-9a-f]+)', line)
+        if match and int(match.group(2), 16) == 0:
             namespace = int(match.group(1), 16)
             commands[namespace] = commands.get(namespace, 0) + 1
-    for match in re.finditer(r'pci_nvme_flush_ns nsid 0x([0-9a-f]+)', trace_text):
-        namespace = int(match.group(1), 16)
-        flushed[namespace] = flushed.get(namespace, 0) + 1
+        match = re.search(r'pci_nvme_flush_ns nsid 0x([0-9a-f]+)', line)
+        if match:
+            namespace = int(match.group(1), 16)
+            flushed[namespace] = flushed.get(namespace, 0) + 1
     return commands, flushed
+
+
+def check_vtd(text, trace_path, qemu_log):
+    """What the serial log and the QEMU trace show of a run behind the VT-d unit.
+
+    Uses the checks of virtio_boot.py for the unit, the domains and the
+    translations. The controller must be in one domain and have translated
+    transfers there. Its driver must select MSI-X, and the controller must have
+    sent messages. A message that does not arrive leaves a command without a
+    completion, which the driver reports as a warning.
+    """
+    domains, problems = virtio_boot.parse_domain_lines(text)
+    unit = virtio_boot.check_vtd_unit_started(text)
+    problems += unit['problems']
+    with trace_path.open(errors='replace') as trace:
+        events = virtio_boot.read_trace_events(trace)
+    translations = virtio_boot.check_vtd_translations(events, domains)
+    problems += translations['problems']
+    controller = virtio_boot.find_requester(events, 'nvme')
+    own_domains = [domain['domain'] for domain in domains
+                   if any(requester['hardware_id'] == controller for requester in domain['requesters'])]
+    if controller is None:
+        problems.append('the trace has no configuration write to the NVMe controller')
+    if len(own_domains) != 1:
+        problems.append(f'the NVMe controller is in {len(own_domains)} domains, not one')
+    if not translations['translations_by_function'].get(f'{controller or 0:#x}'):
+        problems.append('no translation for the NVMe controller')
+    if 'coherent translated DMA limit=' not in text:
+        problems.append('deviced did not describe the root as translated')
+
+    vectors = re.search(r'NVMe \d+: \d+ (\S+) vector\(s\), I/O queue on vector \d+', text)
+    if vectors is None or vectors.group(1) != 'MSI-X':
+        problems.append('the NVMe driver did not select MSI-X')
+    with trace_path.open(errors='replace') as trace:
+        messages = sum('pci_nvme_irq_msix ' in line for line in trace)
+    if not messages:
+        problems.append('the NVMe controller sent no MSI-X message')
+
+    unit_errors = virtio_boot.find_unit_errors(qemu_log)
+    fault_lines = [line for line in text.splitlines()
+                   if any(prefix in line for prefix in virtio_boot.VTD_FAULT_PATHS)]
+    if unit_errors:
+        problems.append('QEMU reported errors of the unit')
+    if fault_lines:
+        problems.append('the serial log has lines from the fault paths')
+    return {'unit': unit, 'domains': domains, 'translations': translations,
+            'controller_requester': None if controller is None else f'{controller:#x}',
+            'controller_domains': own_domains, 'vectors_line': vectors.group(0) if vectors else None,
+            'messages': messages, 'unit_errors': unit_errors, 'fault_lines': fault_lines, 'problems': problems}
 
 
 class Monitor:
@@ -303,6 +362,11 @@ def main():
     parser.add_argument('--build', type=Path, required=True, help='OS build directory after make install_prepare')
     parser.add_argument('--output', type=Path, required=True, help='New directory for the images and run artifacts')
     parser.add_argument('--qemu', type=Path, help='QEMU executable (default: /usr/bin/qemu-system-<arch>)')
+    parser.add_argument('--machine', choices=['pc', 'q35'],
+                        help='AMD64: the QEMU machine, pc by default. q35 has the ICH9 chipset and a PCI Express '
+                             'root complex')
+    parser.add_argument('--iommu', choices=['none', 'intel'], default='none',
+                        help='AMD64 with --machine q35: intel puts an Intel VT-d unit in front of the PCI devices')
     parser.add_argument('--firmware', type=Path, required=True, help='Read-only UEFI code image')
     parser.add_argument('--firmware-vars', type=Path, required=True, help='UEFI variables template, copied')
     parser.add_argument('--mkcdk', type=Path, help='mkcdk executable. Defaults to mkcdk from PATH')
@@ -317,8 +381,12 @@ def main():
     args = parser.parse_args()
     if args.timeout <= args.observe_seconds:
         parser.error('The timeout must be longer than the observation')
+    if args.iommu == 'intel' and args.machine != 'q35':
+        parser.error('--iommu=intel requires --machine=q35')
 
     build = args.build.resolve()
+    if args.machine is not None and sdtransfer_image.read_cache(build)['VALI_ARCH'] != 'amd64':
+        parser.error('--machine requires an AMD64 build')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     logs = out / 'logs'
@@ -354,7 +422,7 @@ def main():
     (out / 'qemu-version.txt').write_text(version)
     shutil.copyfile(args.firmware_vars, out / 'vars.fd')
 
-    machine = 'virt-11.1,gic-version=3,iommu=none' if arch == 'aarch64' else 'pc'
+    machine = 'virt-11.1,gic-version=3,iommu=none' if arch == 'aarch64' else args.machine or 'pc'
     command = [str(executable), '-machine', machine, '-accel', 'tcg',
                '-smp', '4', '-m', '4096', '-display', 'none',
                '-monitor', 'unix:mon.sock,server,nowait' if args.hotplug else 'none',
@@ -365,8 +433,17 @@ def main():
                '-drive', f'if=pflash,format=raw,file={out.as_posix()}/vars.fd']
     if arch == 'aarch64':
         command += ['-cpu', 'cortex-a57']
+    system_device = 'virtio-blk-pci,drive=storage,bootindex=1'
+    if args.iommu == 'intel':
+        # QEMU only puts a unit in front of the devices that come after it on
+        # the command line. The system disk needs ACCESS_PLATFORM to use device
+        # addresses, which QEMU offers without the legacy interface only.
+        for event in virtio_boot.VTD_TRACE_EVENTS + ['pci_nvme_irq_msix']:
+            command += ['-trace', event]
+        command += ['-device', 'intel-iommu']
+        system_device += ',disable-legacy=on,iommu_platform=on'
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={system.as_posix()}',
-                '-device', 'virtio-blk-pci,drive=storage,bootindex=1']
+                '-device', system_device]
     # A namespace can only be added and removed while the controller is
     # in a subsystem.
     if args.hotplug:
@@ -384,7 +461,8 @@ def main():
                     f'logical_block_size={disk["sector_size"]},physical_block_size={disk["sector_size"]}']
     (out / 'command.json').write_text(json.dumps(command, indent=2))
 
-    result = {'arch': arch, 'serial': args.serial, 'program_arguments': arguments, 'ready': False,
+    result = {'arch': arch, 'machine': machine, 'iommu': args.iommu, 'serial': args.serial,
+              'program_arguments': arguments, 'ready': False,
               'program_result': None, 'observed_seconds': 0, 'driver_warnings': [], 'failures': [],
               'mkcdk': mkcdk, 'mkcdk_version': sdhci_card.mkcdk_version(mkcdk)}
     hotplug = {'stage': 'off'}
@@ -474,7 +552,10 @@ def main():
     program = re.search(r'nvmeio: result (PASS|FAIL)[^\n]*', text)
     result['program_result'] = program.group(0) if program else None
     trace_path = out / 'trace.log'
-    commands, flushed = count_flushes(trace_path.read_text(errors='replace') if trace_path.exists() else '')
+    commands, flushed = {}, {}
+    if trace_path.exists():
+        with trace_path.open(errors='replace') as trace:
+            commands, flushed = count_flushes(trace)
 
     # Each namespace: its disk line, filed's mount, the hashes the program
     # logged, the flushes that reached it, and the host check of its image.
@@ -506,11 +587,14 @@ def main():
     if args.hotplug:
         hotplug.update(check_hotplug(text, trace_path, hotplug, disks[3]))
     result['hotplug'] = hotplug
+    if args.iommu == 'intel':
+        result['vtd'] = check_vtd(text, trace_path, out / 'qemu.log')
     result['pass'] = (result['ready'] and not result['failures'] and not result['driver_warnings']
                       and result['mdts'] == args.expect_mdts and result['observed_seconds'] >= args.observe_seconds
                       and result['program_result'] is not None and 'PASS' in result['program_result']
                       and all(disk['pass'] for disk in disks.values())
-                      and (not args.hotplug or hotplug['pass']))
+                      and (not args.hotplug or hotplug['pass'])
+                      and (args.iommu == 'none' or not result['vtd']['problems']))
     (out / 'results.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2), flush=True)
     if not args.keep_images:

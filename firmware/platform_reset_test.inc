@@ -134,13 +134,13 @@ __ResetDirect(struct PlatformBus* bus, struct PlatformEntry* entry, uuid_t princ
     return status;
 }
 
-// Makes the device look busy to the stop check: one DMA reference and one
+// Makes the device look busy to the stop check: one DMA lease and one
 // attached interrupt line.
 static void
 __ResetInUse(struct PlatformEntry* entry, int inUse)
 {
     CHECK(entry->Firmware.InterruptCount == 1);
-    entry->DmaReferences = inUse ? 1 : 0;
+    DmDeviceFindLocked(entry->DeviceId)->DmaLeases = inUse ? 1 : 0;
     entry->Interrupts[0].State = inUse ? DmInterruptLeaseAttached : DmInterruptLeaseFree;
 }
 

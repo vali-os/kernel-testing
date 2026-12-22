@@ -2,10 +2,11 @@
  * Copyright 2026, Philip Meulengracht
  *
  * Host tests of the session handles of the bcm-display module
- * (session_handle.c), stage 2 of docs/display-session-end-design.md. They
- * compile the module files unchanged against the stand-ins of
- * module_host.c, which answer for the kernel's handle service calls as
- * kernel/handles/provider.c and grants.c do.
+ * (session_handle.c) and of the handle service it shares with the V3D module
+ * (modules/graphics/session-handle), stages 2 and 4 of
+ * docs/display-session-end-design.md. They compile the files unchanged
+ * against the stand-ins of module_host.c, which answer for the kernel's
+ * handle service calls as kernel/handles/provider.c and grants.c do.
  *
  * Cases:
  * - The start makes the cleanup queue, the registration with that queue and
@@ -63,14 +64,14 @@ __StartHandles(struct BcmDisplayDevice* device)
     assert(BcmDisplaySessionHandlesStart(device, &job) == OS_EOK);
     usched_mtx_unlock(device->ModuleLock);
     assert(job != UUID_INVALID);
-    assert(device->SessionHandles.State == BcmDisplayHandleServiceRunning);
+    assert(device->SessionHandles.State == SessionHandleServiceRunning);
 }
 
 static void
 __StopHandles(struct BcmDisplayDevice* device)
 {
     usched_mtx_lock(device->ModuleLock);
-    BcmDisplaySessionHandlesStop(device);
+    SessionHandleServiceStop(&device->SessionHandles);
     usched_mtx_unlock(device->ModuleLock);
 }
 
@@ -118,7 +119,7 @@ __TestStart(void)
     assert(BcmDisplaySessionHandlesStart(&device, &job) == OS_EOOM);
     usched_mtx_unlock(device.ModuleLock);
     assert(ModuleHostCount(HostRegister, false, 0) == 0 && ModuleHostCount(HostJobQueue, false, 0) == 0);
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceNone);
+    assert(device.SessionHandles.State == SessionHandleServiceNone);
     assert(ModuleHostLogContains("creating the cleanup queue of the session handles failed") == 1);
     ModuleHostDestroy(&device);
 
@@ -129,7 +130,7 @@ __TestStart(void)
     assert(BcmDisplaySessionHandlesStart(&device, &job) == OS_EPERMISSIONS);
     usched_mtx_unlock(device.ModuleLock);
     assert(ModuleHostQueueState() == HostObjectDestroyed && ModuleHostCount(HostJobQueue, false, 0) == 0);
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceNone);
+    assert(device.SessionHandles.State == SessionHandleServiceNone);
     assert(ModuleHostLogContains("registering as the handle service of the session handles failed") == 1);
     ModuleHostDestroy(&device);
 
@@ -141,14 +142,14 @@ __TestStart(void)
     usched_mtx_unlock(device.ModuleLock);
     assert(ModuleHostRegistrationState() == HostObjectDestroyed && ModuleHostQueueState() == HostObjectDestroyed);
     assert(ModuleHostFind(HostRegistrationDestroy, 0) < ModuleHostFind(HostQueueDestroy, 0));
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceNone);
+    assert(device.SessionHandles.State == SessionHandleServiceNone);
     assert(ModuleHostLogContains("queueing the cleanup job of the session handles failed") == 1);
 
     // A stop or close of a handle service that never started does nothing.
     __StopHandles(&device);
-    BcmDisplaySessionHandlesClose(&device);
+    SessionHandleServiceClose(&device.SessionHandles);
     assert(ModuleHostCount(HostQueuePost, false, 0) == 0);
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceNone);
+    assert(device.SessionHandles.State == SessionHandleServiceNone);
     ModuleHostDestroy(&device);
 }
 
@@ -283,7 +284,7 @@ __TestCreateFailures(void)
 
 /**
  * Twenty clients ended. The job reads them in batches of
- * BCM_DISPLAY_CLEANUP_BATCH until a read gives none, gives each ID to
+ * SESSION_HANDLE_CLEANUP_BATCH until a read gives none, gives each ID to
  * display-common once under the module lock, in order, and waits without a
  * lock.
  */
@@ -302,11 +303,11 @@ __TestBatches(void)
     assert(ModuleHostQueuePosted());
     ModuleHostSetHandleClosedAnswer(OS_ENOENT);
 
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     events = ModuleHostEvents(&count);
     for (uint32_t i = 0; i < count; i++) {
         if (events[i].Call == HostReadCleanup) {
-            assert(events[i].Value == (reads == 0 ? BCM_DISPLAY_CLEANUP_BATCH : reads == 1 ? 4U : 0U));
+            assert(events[i].Value == (reads == 0 ? SESSION_HANDLE_CLEANUP_BATCH : reads == 1 ? 4U : 0U));
             reads++;
         } else if (events[i].Call == HostSessionHandleClosed) {
             assert(events[i].Value == first + ended);
@@ -323,7 +324,7 @@ __TestBatches(void)
     // The partial first read left a wakeup on the queue with no ID behind
     // it any more. It costs one empty read.
     assert(ModuleHostQueuePosted());
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostReadCleanup, false, 0) == 4 && ModuleHostCount(HostSessionHandleClosed, false, 0) == 20);
     ModuleHostDestroy(&device);
 }
@@ -341,26 +342,26 @@ __TestEdges(void)
 
     __SetUpServing(&device);
     ModuleHostPostQueue();
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostReadCleanup, false, 0) == 1 && ModuleHostCount(HostSessionHandleClosed, false, 0) == 0);
 
     (void)ModuleHostEndClients(2);
     ModuleHostFailCall(HostReadCleanup, 2, OS_EOOM);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostSessionHandleClosed, false, 0) == 0 && ModuleHostPendingCleanups() == 2);
     assert(ModuleHostLogContains("reading the closed session handles failed") == 1);
     assert(ModuleHostQueuePosted());
     ModuleHostSetHandleClosedAnswer(OS_EDEVFAULT);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostSessionHandleClosed, false, 0) == 2 && ModuleHostPendingCleanups() == 0);
     assert(ModuleHostLogContains("ending the session of closed handle") == 2);
 
     ModuleHostFailCall(HostQueueWait, ModuleHostCount(HostQueueWait, false, 0) + 1, OS_EUNKNOWN);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostLogContains("waiting on the cleanup queue of the session handles failed") == 1);
     assert(ModuleHostSleeps() == 1);
     ModuleHostFailCall(HostQueueWait, ModuleHostCount(HostQueueWait, false, 0) + 1, OS_EINTERRUPTED);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostLogContains("waiting on the cleanup queue of the session handles failed") == 1);
     assert(ModuleHostSleeps() == 1);
 
@@ -370,14 +371,14 @@ __TestEdges(void)
     // module logs that at a lower level and no error.
     ModuleHostSetHandleClosedAnswer(OS_EBUSY);
     (void)ModuleHostEndClients(1);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostLogContains("waits for the scaler to take its last list, a later worker step ends it") == 1);
     assert(ModuleHostLogContains("ending the session of closed handle") == 2);
 
     // The job still works after all of that.
     ModuleHostSetHandleClosedAnswer(OS_EOK);
     (void)ModuleHostEndClients(1);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostSessionHandleClosed, false, 0) == 4);
     assert(ModuleHostHandleFaults() == 0);
     ModuleHostDestroy(&device);
@@ -413,14 +414,14 @@ __TestStop(void)
 
     // A close while the job runs would take the registration and the queue
     // from under it: it does nothing.
-    BcmDisplaySessionHandlesClose(&device);
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceRunning);
+    SessionHandleServiceClose(&device.SessionHandles);
+    assert(device.SessionHandles.State == SessionHandleServiceRunning);
     assert(ModuleHostRegistrationState() == HostObjectLive && ModuleHostQueueState() == HostObjectLive);
     assert(ModuleHostCount(HostRegistrationDestroy, false, 0) == 0 && ModuleHostCount(HostQueueDestroy, false, 0) == 0);
 
     ModuleHostDuringQueueWait(__StopDuringWait, &device);
-    BcmDisplaySessionCleanupJob(&device, NULL);
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceStopping);
+    SessionHandleCleanupJob(&device.SessionHandles, NULL);
+    assert(device.SessionHandles.State == SessionHandleServiceStopping);
     events = ModuleHostEvents(&count);
     assert(ModuleHostCount(HostQueuePost, false, 0) == 1);
     assert(events[ModuleHostFind(HostQueuePost, 0)].Value == device.SessionHandles.Registration.ID);
@@ -428,15 +429,15 @@ __TestStop(void)
     assert(ModuleHostCount(HostSessionHandleClosed, false, 0) == 0);
     assert(ModuleHostHandleFaults() == 0);
 
-    BcmDisplaySessionHandlesClose(&device);
+    SessionHandleServiceClose(&device.SessionHandles);
     assert(ModuleHostFind(HostRegistrationDestroy, 0) < ModuleHostFind(HostQueueDestroy, 0));
     assert(ModuleHostRegistrationState() == HostObjectDestroyed && ModuleHostQueueState() == HostObjectDestroyed);
     assert(ModuleHostFindResource(g_lateClient)->State == HostResourceFreed && ModuleHostPendingCleanups() == 0);
-    assert(device.SessionHandles.State == BcmDisplayHandleServiceClosed);
+    assert(device.SessionHandles.State == SessionHandleServiceClosed);
 
     // A second stop or close does nothing.
     __StopHandles(&device);
-    BcmDisplaySessionHandlesClose(&device);
+    SessionHandleServiceClose(&device.SessionHandles);
     assert(ModuleHostCount(HostQueuePost, false, 0) == 1 && ModuleHostCount(HostRegistrationDestroy, false, 0) == 1);
     ModuleHostDestroy(&device);
 }
@@ -453,7 +454,7 @@ __TestStopBeforeWait(void)
     __SetUpServing(&device);
     __StopHandles(&device);
     assert(ModuleHostQueuePosted());
-    BcmDisplaySessionCleanupJob(&device, NULL);
+    SessionHandleCleanupJob(&device.SessionHandles, NULL);
     assert(ModuleHostCount(HostQueueWait, false, 0) == 1 && ModuleHostCount(HostReadCleanup, false, 0) == 0);
     ModuleHostDestroy(&device);
 }
@@ -476,7 +477,7 @@ __TestStopDuringRead(void)
     __SetUpServing(&device);
     (void)ModuleHostEndClients(3);
     ModuleHostDuringCleanupRead(__StopAfterRead, &device);
-    assert(!BcmDisplaySessionHandlesNext(&device));
+    assert(!SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostReadCleanup, false, 0) == 1);
     assert(ModuleHostCount(HostSessionHandleClosed, false, 0) == 0);
     ModuleHostDestroy(&device);
@@ -494,7 +495,7 @@ __TestNoDisplay(void)
     __SetUpServing(&device);
     (void)ModuleHostEndClients(2);
     ModuleHostDropDisplayDuring(HostReadCleanup);
-    assert(BcmDisplaySessionHandlesNext(&device));
+    assert(SessionHandleServiceNext(&device.SessionHandles));
     assert(ModuleHostCount(HostSessionHandleClosed, false, 0) == 0 && ModuleHostPendingCleanups() == 0);
     ModuleHostDestroy(&device);
 }

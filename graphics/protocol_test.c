@@ -62,9 +62,9 @@ __Open(
     struct ctt_graphicssessionref session;
     oserr_t status;
 
-    assert(ctt_graphics_open(peer->Client, &call, 1, 1, 0) == 0);
+    assert(ctt_graphics_open(peer->Client, &call, 1, GRAPHICS_COMMON_VERSION, 0) == 0);
     __Exchange(server, peer, &call);
-    assert(ctt_graphics_open_result(peer->Client, &call, &status, &session) == 0);
+    assert(ctt_graphics_open_result(peer->Client, &call, &status, &session, &(struct sys_grant_token) { 0 }) == 0);
     assert(status == OS_EOK);
     return session;
 }
@@ -202,9 +202,10 @@ main(void)
     __Exchange(server, &first, &call);
     assert(ctt_graphics_get_device_result(first.Client, &call, &status, &device) == 0);
     assert(status == OS_ENOENT && device.DeviceId == 0);
-    assert(ctt_graphics_open(first.Client, &call, 1, 2, 0) == 0);
+    assert(ctt_graphics_open(first.Client, &call, 1, GRAPHICS_COMMON_VERSION + 1U, 0) == 0);
     __Exchange(server, &first, &call);
-    assert(ctt_graphics_open_result(first.Client, &call, &status, &invalidSession) == 0);
+    assert(ctt_graphics_open_result(first.Client, &call, &status, &invalidSession,
+        &(struct sys_grant_token) { 0 }) == 0);
     assert(status == OS_ENOTSUPPORTED && invalidSession.Slot == 0);
 
     firstSession = __Open(server, &first);

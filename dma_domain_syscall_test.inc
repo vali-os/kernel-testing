@@ -56,6 +56,9 @@ static __FakeDtRoute_t         g_fakeDtRoutes[__FAKE_DT_ROUTES];
 static oserr_t                 g_fakeWaitStatus;
 static int                     g_fakeWaitCalls;
 
+// The requester of the last ArchIommuResolvePci call.
+static OSDmaRequester_t        g_fakeRequester;
+
 // The memory windows of the PCI root above bus 1 and bus 2. __DomainRequest
 // passes them, once, as deviced does.
 static struct PciAddressWindow g_fakeWindows[2];
@@ -70,15 +73,16 @@ DMAIOMMUStartWait(void)
 
 oserr_t
 ArchIommuResolvePci(
-    _In_  uint32_t         segment,
-    _In_  uint16_t         requesterId,
-    _Out_ DMAIOMMURoute_t* routeOut)
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMURoute_t*        routeOut)
 {
-    assert(segment == 0 && routeOut != NULL);
+    assert(requester != NULL && requester->Kind == DMA_REQUESTER_PCI && requester->Segment == 0);
+    assert(routeOut != NULL);
+    g_fakeRequester = *requester;
     for (int i = 0; i < __FAKE_ROUTES; i++) {
         const __FakeRoute_t* route = &g_fakeRoutes[i];
 
-        if (route->Id != requesterId) {
+        if (route->Id != requester->Id) {
             continue;
         }
         if (route->Status != OS_EOK) {
@@ -117,6 +121,16 @@ ArchIommuResolveDeviceTree(
     return OS_ENOENT;
 }
 
+// A PCI requester on the root bus, so its path has only the last step.
+static OSDmaRequester_t
+__PciRequester(
+    _In_ uint16_t id)
+{
+    return (OSDmaRequester_t) {
+        .Kind = DMA_REQUESTER_PCI, .Id = id, .RootBus = (uint8_t)(id >> 8), .PathLength = 1, .Path = { (uint8_t)id }
+    };
+}
+
 static OSDmaDomainParameters_t
 __DomainRequest(
     _In_ const uint16_t* requesters,
@@ -133,7 +147,7 @@ __DomainRequest(
     parameters.DeviceCount = deviceCount;
     parameters.AddressLimit = UINT64_MAX;
     for (uint32_t i = 0; i < requesterCount; i++) {
-        parameters.Requesters[i] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_PCI, .Id = requesters[i] };
+        parameters.Requesters[i] = __PciRequester(requesters[i]);
     }
     for (uint32_t i = 0; i < deviceCount; i++) {
         parameters.Devices[i] = devices[i];
@@ -247,7 +261,6 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
 {
     const uint16_t          one[] = { 0x0100 };
     const uint16_t          twoUnits[] = { 0x0100, 0x0200 };
-    const uint16_t          twins[] = { 0x0100, 0x0100 };
     const uuid_t            devices[] = { 1700, 1701 };
     OSDmaDomainParameters_t request = __DomainRequest(one, 1, devices, 1);
     OSDmaDomainParameters_t bad;
@@ -265,8 +278,7 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     // Every entry is valid and distinct, so only the count is wrong.
     bad = request;
     for (uint32_t i = 0; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
-        bad.Requesters[i].Kind = DMA_REQUESTER_PCI;
-        bad.Requesters[i].Id = (uint16_t)(0x0100 + i);
+        bad.Requesters[i] = __PciRequester((uint16_t)(0x0100 + i));
     }
     bad.RequesterCount = DMA_DOMAIN_MAX_MEMBERS + 1;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
@@ -274,19 +286,7 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.DeviceCount = DMA_DOMAIN_MAX_MEMBERS + 1;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Requesters[0].Kind = 3;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Requesters[0].Reserved = 1;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Requesters[0].Id = 0x10000;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Requesters[1].Segment = 1;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = request; bad.Requesters[DMA_DOMAIN_MAX_MEMBERS - 1].Id = 1;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.Devices[1] = 1701;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    bad = __DomainRequest(twins, 2, devices, 1);
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     assert(strstr(g_lastBoundError, "ScDmaDomainCreate: invalid request") != NULL);
     g_failCopy = 0;
@@ -304,9 +304,9 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     g_fakeWaitStatus = OS_EOK;
 
     // Refused routes and requesters on two units.
-    bad = request; bad.Requesters[0].Id = 0x0300;
+    bad = request; bad.Requesters[0] = __PciRequester(0x0300);
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
-    bad = request; bad.Requesters[0].Id = 0x0400;
+    bad = request; bad.Requesters[0] = __PciRequester(0x0400);
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOENT);
     bad = __DomainRequest(twoUnits, 2, devices, 2);
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_ENOTSUPPORTED);
@@ -325,11 +325,11 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     __ExpectNoDomain(manager, otherSim, &id);
 }
 
-// Calls ScDmaDomainCreate with a window list that must be refused. The call
-// must log exactly one error line that holds expected, and must neither wait
-// for the units nor take a domain ID.
+// Calls ScDmaDomainCreate with a requester or window list that must be refused.
+// The call must log exactly one error line that holds expected, and must
+// neither wait for the units nor take a domain ID.
 static void
-__ExpectWindowsRefused(
+__ExpectListRefused(
     _In_ DMAManager_t*                  manager,
     _In_ uuid_t                         handle,
     _In_ const OSDmaDomainParameters_t* request,
@@ -348,6 +348,104 @@ __ExpectWindowsRefused(
     assert(lines == 1);
     assert(strstr(g_boundErrorHistory, expected) != NULL);
     assert(g_fakeWaitCalls == waits && manager->NextDomainID == nextID && id.Value == 0);
+}
+
+// The requester entries of a request: each kind of bad entry is refused with one
+// log line that names the entry and the reason. A valid path reaches the
+// architecture hook unchanged.
+static void
+__TestDomainRequesters(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t          one[] = { 0x0108 };
+    const uint16_t          twins[] = { 0x0108, 0x0108 };
+    const uuid_t            devices[] = { 1700 };
+    OSDmaDomainId_t         id = { 0 };
+    OSDmaDomainParameters_t request;
+    OSDmaDomainParameters_t behindBridge;
+    OSDmaDomainParameters_t bad;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    request = __DomainRequest(one, 1, devices, 1);
+
+    // The same function behind the bridge 00:02.1.
+    behindBridge = request;
+    behindBridge.Requesters[0].RootBus = 0;
+    behindBridge.Requesters[0].PathLength = 2;
+    behindBridge.Requesters[0].Path[0] = 0x11;
+    behindBridge.Requesters[0].Path[1] = 0x08;
+
+    // The kind, the reserved bytes and the requester ID.
+    bad = request; bad.Requesters[0].Kind = 3;
+    __ExpectListRefused(manager, handle, &bad, "requester 0 of manager");
+    __ExpectListRefused(manager, handle, &bad, "its kind is unknown: kind 3, segment 0, ID 0x108");
+    bad = request; bad.Requesters[0].Reserved[0] = 1;
+    __ExpectListRefused(manager, handle, &bad, "a reserved byte is not zero");
+    bad = request; bad.Requesters[0].Reserved[1] = 1;
+    __ExpectListRefused(manager, handle, &bad, "a reserved byte is not zero");
+    bad = behindBridge; bad.Requesters[0].Id = 0x10108;
+    __ExpectListRefused(manager, handle, &bad, "its requester ID is wider than 16 bits");
+    bad = __DomainRequest(twins, 2, devices, 1);
+    __ExpectListRefused(manager, handle, &bad, "requester 1 of manager");
+    __ExpectListRefused(manager, handle, &bad, "it repeats an earlier entry");
+
+    // The length of the path and its unused steps.
+    bad = request; bad.Requesters[0].PathLength = 0; bad.Requesters[0].Path[0] = 0;
+    __ExpectListRefused(manager, handle, &bad, "it has no path");
+    bad = request; bad.Requesters[0].PathLength = DMA_PCI_PATH_MAX + 1;
+    __ExpectListRefused(manager, handle, &bad, "its path is too long");
+    __ExpectListRefused(manager, handle, &bad, "root bus 0x1, path of 9 steps");
+    bad = request; bad.Requesters[0].Path[1] = 0x08;
+    __ExpectListRefused(manager, handle, &bad, "an unused path step is not zero");
+    bad = behindBridge; bad.Requesters[0].Path[DMA_PCI_PATH_MAX - 1] = 0x08;
+    __ExpectListRefused(manager, handle, &bad, "an unused path step is not zero");
+
+    // The last step is the function, and only a function without a bridge
+    // above it is on the root bus.
+    bad = request; bad.Requesters[0].Path[0] = 0x09;
+    __ExpectListRefused(manager, handle, &bad, "its path does not end at the function");
+    bad = behindBridge; bad.Requesters[0].Path[0] = 0x08; bad.Requesters[0].Path[1] = 0x11;
+    __ExpectListRefused(manager, handle, &bad, "its path does not end at the function");
+    bad = request; bad.Requesters[0].RootBus = 0;
+    __ExpectListRefused(manager, handle, &bad, "its path has no bridge but starts on another bus");
+    bad = behindBridge; bad.Requesters[0].RootBus = 1;
+    __ExpectListRefused(manager, handle, &bad, "its path has a bridge but starts on the bus of the function");
+
+    // An unused entry is zero in every field.
+    bad = request; bad.Requesters[1].Kind = DMA_REQUESTER_PCI;
+    __ExpectListRefused(manager, handle, &bad, "requester 1 of manager");
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Requesters[1].Segment = 1;
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Requesters[1].RootBus = 1;
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Requesters[1].PathLength = 1;
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Requesters[1].Path[0] = 1;
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Requesters[1].Path[DMA_PCI_PATH_MAX - 1] = 1;
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
+    bad = request; bad.Requesters[1].Reserved[0] = 1;
+    __ExpectListRefused(manager, handle, &bad, "a reserved byte is not zero");
+    bad = request; bad.Requesters[DMA_DOMAIN_MAX_MEMBERS - 1].Id = 1;
+    __ExpectListRefused(manager, handle, &bad, "requester 31 of manager");
+
+    // The hook gets the path of the request: no bridge, one bridge, and as
+    // many bridges as a path can hold.
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
+    assert(!memcmp(&g_fakeRequester, &request.Requesters[0], sizeof(g_fakeRequester)));
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    assert(ScDmaDomainCreate(handle, &behindBridge, &id) == OS_EOK);
+    assert(!memcmp(&g_fakeRequester, &behindBridge.Requesters[0], sizeof(g_fakeRequester)));
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    for (uint32_t i = 0; i < DMA_PCI_PATH_MAX - 1; i++) {
+        behindBridge.Requesters[0].Path[i] = (uint8_t)(0x10 + i);
+    }
+    behindBridge.Requesters[0].Path[DMA_PCI_PATH_MAX - 1] = 0x08;
+    behindBridge.Requesters[0].PathLength = DMA_PCI_PATH_MAX;
+    assert(ScDmaDomainCreate(handle, &behindBridge, &id) == OS_EOK);
+    assert(!memcmp(&g_fakeRequester, &behindBridge.Requesters[0], sizeof(g_fakeRequester)));
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    assert(manager->DomainCount == 0);
 }
 
 // Creates a domain for requester 0x0100 and hands out 4 KiB device addresses
@@ -404,32 +502,32 @@ __TestDomainWindows(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DM
 
     // One bad entry each. Window 0 is at 0x180000, window 1 at 0x40000000.
     bad = request; bad.WindowCount = DMA_DOMAIN_MAX_WINDOWS + 1;
-    __ExpectWindowsRefused(manager, handle, &bad, "lists 33 windows, at most 32 are allowed");
+    __ExpectListRefused(manager, handle, &bad, "lists 33 windows, at most 32 are allowed");
     bad = request; bad.Windows[0].Space = PciAddressIo;
-    __ExpectWindowsRefused(manager, handle, &bad, "window 0 of manager");
-    __ExpectWindowsRefused(manager, handle, &bad, "it is not a memory window: space 1");
+    __ExpectListRefused(manager, handle, &bad, "window 0 of manager");
+    __ExpectListRefused(manager, handle, &bad, "it is not a memory window: space 1");
     bad = request; bad.Windows[1].Space = 0;
-    __ExpectWindowsRefused(manager, handle, &bad, "window 1 of manager");
+    __ExpectListRefused(manager, handle, &bad, "window 1 of manager");
     bad = request; bad.Windows[1].Space = PciAddressMemory64 + 1;
-    __ExpectWindowsRefused(manager, handle, &bad, "it is not a memory window: space 4");
+    __ExpectListRefused(manager, handle, &bad, "it is not a memory window: space 4");
     bad = request; bad.Windows[0].Attributes = 0x1;
-    __ExpectWindowsRefused(manager, handle, &bad, "window 0 of manager");
-    __ExpectWindowsRefused(manager, handle, &bad, "it has unknown attributes: space 2, attributes 0x1");
+    __ExpectListRefused(manager, handle, &bad, "window 0 of manager");
+    __ExpectListRefused(manager, handle, &bad, "it has unknown attributes: space 2, attributes 0x1");
     bad = request; bad.Windows[1].Length = 0;
-    __ExpectWindowsRefused(manager, handle, &bad, "window 1 of manager");
-    __ExpectWindowsRefused(manager, handle, &bad, "its length is zero");
+    __ExpectListRefused(manager, handle, &bad, "window 1 of manager");
+    __ExpectListRefused(manager, handle, &bad, "its length is zero");
     bad = request; bad.Windows[1].BusBase = UINT64_MAX - 0xFFFF;
-    __ExpectWindowsRefused(manager, handle, &bad, "it wraps past the end of the bus addresses");
+    __ExpectListRefused(manager, handle, &bad, "it wraps past the end of the bus addresses");
     bad = request; bad.Windows[1].PhysicalBase = UINT64_MAX - 0xFFFF;
-    __ExpectWindowsRefused(manager, handle, &bad, "it wraps past the end of the CPU addresses");
+    __ExpectListRefused(manager, handle, &bad, "it wraps past the end of the CPU addresses");
     bad = request; bad.Windows[1] = bad.Windows[0];
-    __ExpectWindowsRefused(manager, handle, &bad, "window 1 of manager");
-    __ExpectWindowsRefused(manager, handle, &bad, "it repeats an earlier entry");
+    __ExpectListRefused(manager, handle, &bad, "window 1 of manager");
+    __ExpectListRefused(manager, handle, &bad, "it repeats an earlier entry");
     bad = request; bad.Windows[2] = bad.Windows[0];
-    __ExpectWindowsRefused(manager, handle, &bad, "window 2 of manager");
-    __ExpectWindowsRefused(manager, handle, &bad, "an unused entry is not zero");
+    __ExpectListRefused(manager, handle, &bad, "window 2 of manager");
+    __ExpectListRefused(manager, handle, &bad, "an unused entry is not zero");
     bad = request; bad.Windows[DMA_DOMAIN_MAX_WINDOWS - 1].Space = PciAddressMemory32;
-    __ExpectWindowsRefused(manager, handle, &bad, "window 31 of manager");
+    __ExpectListRefused(manager, handle, &bad, "window 31 of manager");
 
     // A window that ends on the last bus and CPU address does not wrap.
     bad = request; bad.Windows[1].BusBase = UINT64_MAX - 0xFFFFF; bad.Windows[1].PhysicalBase = UINT64_MAX - 0xFFFFF;
@@ -467,6 +565,56 @@ __TestDomainWindows(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DM
     bad.Windows[4].PhysicalBase = 0x90120000;
     assert(__CountFreeGranules(manager, handle, &bad) == 256 - 1 - 3 - 16);
     assert(manager->DomainCount == 0);
+}
+
+// The reserved ranges of the unit stay out of the device addresses of a
+// domain. The unit has one range inside the domain bounds and one above them.
+static void
+__TestUnitReservedRanges(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* otherSim)
+{
+    const uint16_t          one[] = { 0x0100 };
+    const uuid_t            devices[] = { 1700 };
+    DMAIOMMUSimConfig_t     config = {
+        .Unit = { .Granularity = 4096, .AddressLimit = __IOVA_LAST, .PhysicalLimit = UINT64_MAX,
+                  .CompletionTimeoutNs = 100, .ReservedRangeCount = 2,
+                  .ReservedRanges = { { 0xFEE00000, 0xFEEFFFFF }, { 0x140000, 0x142FFF } } },
+        .QueueCapacity = 128
+    };
+    DMAIOVARequest_t        below = { .Length = 0x40000, .Limit = __IOVA_LAST };
+    DMAIOVARequest_t        granule = { .Length = 0x1000, .Limit = __IOVA_LAST };
+    DMAIOVAAllocation_t*    first = NULL;
+    DMAIOVAAllocation_t*    second = NULL;
+    DMAIOMMUSim_t*          sim = NULL;
+    OSDmaDomainId_t         id = { 0 };
+    DMATranslatedDomain_t*  domain;
+    OSDmaDomainParameters_t request;
+
+    assert(DMAIOMMUSimCreate(&config, &sim) == OS_EOK);
+    __ResetDomainCallFakes(sim, otherSim);
+    request = __DomainRequest(one, 1, devices, 1);
+    request.WindowCount = 0;
+    memset(request.Windows, 0, sizeof(request.Windows));
+    assert(__CountFreeGranules(manager, handle, &request) == 256 - 3);
+
+    // Fill the space below the range. The next address lies right above it.
+    assert(ScDmaDomainCreate(handle, &request, &id) == OS_EOK);
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL);
+    assert(DMAIOVAAllocate(domain->AddressSpace->Translated.Allocator, &below, &first) == OS_EOK);
+    assert(DMAIOVAAllocationRange(first)->First == 0x100000);
+    assert(DMAIOVAAllocate(domain->AddressSpace->Translated.Allocator, &granule, &second) == OS_EOK);
+    assert(DMAIOVAAllocationRange(second)->First == 0x143000);
+    assert(DMAIOVAAllocationRelease(&second) == OS_EOK);
+    assert(DMAIOVAAllocationRelease(&first) == OS_EOK);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+
+    // A window that overlaps the range is kept out together with it.
+    request.WindowCount = 1;
+    request.Windows[0] = (struct PciAddressWindow) { .Space = PciAddressMemory32,
+        .BusBase = 0x142000, .PhysicalBase = 0x142000, .Length = 0x3000 };
+    assert(__CountFreeGranules(manager, handle, &request) == 256 - 5);
+    assert(manager->DomainCount == 0);
+    assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
 }
 
 // The normal life of one domain: create, register, refusals on it, overlap,
@@ -786,7 +934,7 @@ __TestDeviceTreeRequesters(
     base.Devices[0] = 1700;
 
     // Device Tree requesters cannot carry PCI root windows, nonzero segments,
-    // invalid phandles, or be mixed with PCI requesters.
+    // invalid phandles or a PCI path, or be mixed with PCI requesters.
     bad = base;
     bad.WindowCount = 1;
     bad.Windows[0] = g_fakeWindows[0];
@@ -794,20 +942,32 @@ __TestDeviceTreeRequesters(
 
     bad = base;
     bad.Requesters[0].Segment = 1;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    __ExpectListRefused(manager, handle, &bad, "a Device Tree node cannot have a segment");
 
     bad = base;
     bad.Requesters[0].Id = 0;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    __ExpectListRefused(manager, handle, &bad, "its phandle is invalid");
 
     bad = base;
     bad.Requesters[0].Id = UINT32_MAX;
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    __ExpectListRefused(manager, handle, &bad, "its phandle is invalid");
+
+    bad = base;
+    bad.Requesters[0].RootBus = 1;
+    __ExpectListRefused(manager, handle, &bad, "a Device Tree node cannot have a PCI path");
+
+    bad = base;
+    bad.Requesters[0].PathLength = 1;
+    __ExpectListRefused(manager, handle, &bad, "a Device Tree node cannot have a PCI path");
+
+    bad = base;
+    bad.Requesters[0].Path[DMA_PCI_PATH_MAX - 1] = 1;
+    __ExpectListRefused(manager, handle, &bad, "a Device Tree node cannot have a PCI path");
 
     bad = base;
     bad.RequesterCount = 2;
-    bad.Requesters[1] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_PCI, .Id = 0x0100 };
-    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+    bad.Requesters[1] = __PciRequester(0x0100);
+    __ExpectListRefused(manager, handle, &bad, "its kind differs from the first requester");
 
     // Unknown route cache policy, mixed cache policies across requesters, and
     // unknown phandles are refused.
@@ -844,8 +1004,10 @@ __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* drive
     g_current = service;
     manager = __CreateManager(&handle);
     __TestDomainCreateRefusals(manager, handle, sim, otherSim);
+    __TestDomainRequesters(manager, handle, sim, otherSim);
     __TestDeviceTreeRequesters(manager, handle, sim, otherSim);
     __TestDomainWindows(manager, handle, sim, otherSim);
+    __TestUnitReservedRanges(manager, handle, otherSim);
     __TestDomainLife(manager, handle, sim, otherSim);
     __TestSharedDomain(manager, handle, sim, otherSim);
     __TestMemberLimits(manager, handle, sim, otherSim, service, driver);
@@ -855,5 +1017,5 @@ __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* drive
     assert(DMAIOMMUSimDestroy(&otherSim) == OS_EOK);
     assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
     __FinishDomainManager(&manager, handle, service);
-    puts("Translated domain system calls: create, root windows, register, member limits, destroy, overlap and undo passed");
+    puts("Translated domain system calls: create, requester paths, root windows, unit ranges, register, member limits, destroy, overlap and undo passed");
 }

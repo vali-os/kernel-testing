@@ -214,6 +214,19 @@ ctt_usbhost_unsubscribe(
     return 0;
 }
 
+// Every test device has its HID interface in alternate setting 0, which the
+// driver uses without selecting it.
+enum USBTransferCode
+UsbSetInterface(
+    _In_ usb_device_context_t* context,
+    _In_ uint8_t               interfaceNumber,
+    _In_ uint8_t               alternateSetting)
+{
+    (void)context; (void)interfaceNumber; (void)alternateSetting;
+    CHECK(false);
+    return USBTRANSFERCODE_STALL;
+}
+
 // The parsed configuration holds the one interface of the configuration
 // bytes in g_device, with its interrupt endpoint.
 enum USBTransferCode

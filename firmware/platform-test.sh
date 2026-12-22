@@ -85,7 +85,7 @@ for name, filename, before, after in (
      "    if (window->Length == 0 || window->Length - 1 > UINT64_MAX - window->Address) {",
      "    if (window->Length == 0) {"),
     ("windows-second-list-accepted", "services/deviced/core/configparser.c",
-     "        if (s->ControllerKeys & __CONTROLLER_KEY_WINDOWS) {", "        if (0) {"),
+     "        if (s->SingleKeys & __SINGLE_KEY_WINDOWS) {", "        if (0) {"),
     # An ACPI description must travel as the ACPI variant.
     ("acpi-sent-as-base", "services/deviced/core/devices.c",
      "        case DmDeviceDescriptionAcpi:     return DeviceDescriptionAcpi;",
@@ -168,7 +168,10 @@ root = Path(sys.argv[1])
 source = (root / "services/deviced/core/dma-device.c").read_text()
 output = Path(sys.argv[2])
 mutations = {
-    "skip-removal": ("if (device->State == DmDeviceRemoving)", "if (0)"),
+    "skip-removal": ("if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {\n        status = OS_EBUSY;",
+                     "if (device->State == DmDeviceDriverEnded) {\n        status = OS_EBUSY;"),
+    "skip-driver-ended": ("if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {\n        status = OS_EBUSY;",
+                          "if (device->State == DmDeviceRemoving) {\n        status = OS_EBUSY;"),
     "lose-address-limit": ("*descriptionOut = description;",
                            "description.AddressLimit = UINT64_MAX; *descriptionOut = description;"),
 }
@@ -176,6 +179,31 @@ for name, (before, after) in mutations.items():
     if before not in source:
         raise SystemExit(f"mutation anchor missing: {name}")
     (output / f"{name}.c").write_text(source.replace(before, after, 1))
+# The order of the lease count around the question to the bus
+# (__DevicePrepareDma). Each of these needs one or two changes.
+lease_mutations = {
+    "lease-counted-after-prepare": (
+        ("    device->DmaLeases++;\n    usched_mtx_unlock", "    usched_mtx_unlock"),
+        ("        lease->Device = device;\n", "        device->DmaLeases++;\n        lease->Device = device;\n"),
+        ("    } else {\n        device->DmaLeases--;\n    }\n", "    }\n")),
+    "lease-kept-after-failed-prepare": (
+        ("    } else {\n        device->DmaLeases--;\n    }\n", "    }\n"),),
+    "lease-prepare-under-registry-lock": (
+        ("    device->DmaLeases++;\n    usched_mtx_unlock(&g_dmDevicesLock);\n", "    device->DmaLeases++;\n"),
+        ("    // bus keeps nothing for a grant, so there is nothing to undo there.\n"
+         "    usched_mtx_lock(&g_dmDevicesLock);\n", "")),
+    "lease-not-released": (
+        ("    current->Device->DmaLeases--;\n", ""),),
+    "lease-answer-ignores-count": (
+        ("    inUse = device != NULL && device->DmaLeases != 0;", "    inUse = 0;"),),
+}
+for name, edits in lease_mutations.items():
+    text = source
+    for before, after in edits:
+        if text.count(before) != 1:
+            raise SystemExit(f"mutation anchor missing: {name}")
+        text = text.replace(before, after)
+    (output / f"{name}.c").write_text(text)
 for name, filename, before, after in (
     ("allow-header", "services/deviced/bus/pci/device.c",
      "if (reg < PCI_STANDARD_HEADER_SIZE)", "if (0)"),
@@ -238,6 +266,30 @@ for name, filename, before, after in (
      "#define PCI_REQUESTER_SLOT_SHIFT 3", "#define PCI_REQUESTER_SLOT_SHIFT 4"),
     ("requester-bus-shift", "services/deviced/bus/pci/device.c",
      "#define PCI_REQUESTER_BUS_SHIFT  8", "#define PCI_REQUESTER_BUS_SHIFT  7"),
+    # The PCI path of a translated route (__PciReadDmaPath).
+    ("path-not-read", "services/deviced/bus/pci/device.c",
+     "        status = __PciReadDmaPath(device, &result);\n", "        status = OS_EOK;\n"),
+    ("path-refusal-ignored", "services/deviced/bus/pci/device.c",
+     "        status = __PciReadDmaPath(device, &result);\n        if (status != OS_EOK) {",
+     "        status = __PciReadDmaPath(device, &result);\n        if (0) {"),
+    ("path-length-dropped", "services/deviced/bus/pci/device.c",
+     "    description->PathLength = (uint8_t)length;\n", ""),
+    ("path-root-bus-of-function", "services/deviced/bus/pci/device.c",
+     "description->RootBus = (uint8_t)current->Bus;", "description->RootBus = (uint8_t)device->Bus;"),
+    ("path-root-bus-of-host", "services/deviced/bus/pci/device.c",
+     "description->RootBus = (uint8_t)current->Bus;", "description->RootBus = (uint8_t)root->Bus;"),
+    ("path-from-function-up", "services/deviced/bus/pci/device.c",
+     "description->Path[length] = ", "description->Path[description->PathLength - 1 - length] = "),
+    ("path-step-function-dropped", "services/deviced/bus/pci/device.c",
+     "((current->Slot << PCI_REQUESTER_SLOT_SHIFT) | current->Function)",
+     "(current->Slot << PCI_REQUESTER_SLOT_SHIFT)"),
+    ("path-step-of-function", "services/deviced/bus/pci/device.c",
+     "((current->Slot << PCI_REQUESTER_SLOT_SHIFT) | current->Function)",
+     "((device->Slot << PCI_REQUESTER_SLOT_SHIFT) | device->Function)"),
+    ("path-longest-refused", "services/deviced/bus/pci/device.c",
+     "if (length > DMA_PCI_PATH_MAX) {", "if (length >= DMA_PCI_PATH_MAX) {"),
+    ("path-refusal-silent", "services/deviced/bus/pci/device.c",
+     "WARNING(\"__PciReadDmaPath:", "TRACE(\"__PciReadDmaPath:"),
     # The message interrupt controller of a function in
     # PciDeviceResolveInterruptController and the interrupt query.
     ("controller-kind-dropped", "services/deviced/bus/pci/device.c",
@@ -361,13 +413,18 @@ for name, filename, before, after in (
         raise SystemExit(f"mutation anchor missing: {name}")
     (output / f"{name}.c").write_text(source.replace(before, after))
 PYTHON
-    for mutation in skip-removal lose-address-limit allow-header skip-dma-enable reject-bus-requests remove-active-request \
+    for mutation in skip-removal skip-driver-ended lose-address-limit lease-counted-after-prepare \
+                    lease-kept-after-failed-prepare lease-prepare-under-registry-lock lease-not-released \
+                    lease-answer-ignores-count allow-header skip-dma-enable reject-bus-requests remove-active-request \
                     dma-lock-every-request start-without-dma-lock unlocked-driver-check-dropped \
                     unlocked-request-reads-events register-access-under-dma-lock truncate-driver-principal \
                     translated-isolation-skipped translated-root-checked translated-route-outside-lock \
                     translated-kind-dropped translated-as-direct translated-limit-dropped \
                     translated-segment-dropped requester-function-dropped requester-slot-shift \
-                    requester-bus-shift controller-kind-dropped controller-segment-dropped \
+                    requester-bus-shift path-not-read path-refusal-ignored path-length-dropped \
+                    path-root-bus-of-function path-root-bus-of-host path-from-function-up \
+                    path-step-function-dropped path-step-of-function path-longest-refused path-refusal-silent \
+                    controller-kind-dropped controller-segment-dropped \
                     controller-requester-dropped controller-never-asked controller-bridge-ignored \
                     controller-firmware-host-asks controller-bridge-outside-lock controller-no-fallback \
                     controller-error-hidden controller-own-id-dropped controller-id-not-kept \
@@ -380,7 +437,7 @@ PYTHON
                     stop-root-accepted stop-bridge-accepted stop-handler-function-accepted; do
         macro=DMA_DEVICE_SOURCE
         case "$mutation" in
-            allow-header|translated-*|requester-*|controller-*|lost-*|host-id-*|stop-*) macro=PCI_DEVICE_SOURCE ;;
+            allow-header|translated-*|requester-*|path-*|controller-*|lost-*|host-id-*|stop-*) macro=PCI_DEVICE_SOURCE ;;
             skip-dma-enable|reject-bus-requests|remove-active-request|dma-lock-every-request| \
             start-without-dma-lock|unlocked-driver-check-dropped|unlocked-request-reads-events| \
             register-access-under-dma-lock|truncate-driver-principal) macro=DMA_REGISTRY_SOURCE ;;

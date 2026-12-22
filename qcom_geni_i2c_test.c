@@ -51,6 +51,10 @@
  *   its register pointer, later bytes are stored, and a read returns the
  *   bytes at the pointer. It can refuse its address, refuse a written byte
  *   or hold the clock low.
+ * - A monitor with an EDID at two more addresses: a write to 0x30 sets the
+ *   segment, a write to 0x50 the offset, and a read from 0x50 returns the
+ *   bytes. A STOP sets the segment back to 0. One of its addresses can stay
+ *   unanswered, for reads and writes or for reads only.
  * - It can also report a protocol error, a lost arbitration or an overrun
  *   at one byte (the reason event first, CMD_FAILURE and CMD_DONE one tick
  *   later), end a read short with CMD_DONE alone, or NACK inside a read.
@@ -140,6 +144,10 @@
 #define EVENT_HANDLE  0x4242U
 #define DEVICE_PATH   "\\_SB_.IC20"
 #define TARGET        0x15U
+// The two addresses of a monitor on the same bus.
+#define EDID_SEGMENT  0x30U
+#define EDID_DATA     0x50U
+#define EDID_BYTES    1024U
 #define FIFO_WORDS    32U
 #define TARGET_MEMORY 8192U
 #define CLIENT_BUFFER 8192U
@@ -271,10 +279,19 @@ struct Model {
     uint32_t WriteIndex;
     int      Absent;
     int      NackAt;
+    // With NackAt: only writes to this address are refused. 0 is any.
+    uint32_t NackAddress;
     int      StretchAfter;
     int      Fault;
     int      FaultOpcode;
     uint32_t FaultAt;
+
+    // The monitor.
+    uint32_t Segment;
+    uint32_t Offset;
+    uint32_t AbsentAddress;
+    int      AbsentForReads;
+
     int      CancelHangs;
     int      AbortHangs;
 
@@ -486,6 +503,7 @@ __Stop(
     }
     g_model.Phase = PhaseIdle;
     g_model.BusHeld = 0;
+    g_model.Segment = 0;
     g_model.TxCount = 0;
     g_model.TxWordBytes = 0;
     g_model.MStatus |= event;
@@ -596,6 +614,53 @@ __Access(
     assert(offset % 4 == 0 && offset + 4 <= GENI_REGISTERS_END);
 }
 
+static uint8_t
+__EdidByte(
+    _In_ uint32_t index)
+{
+    return (uint8_t)((index % EDID_BYTES) * 7U + (index % EDID_BYTES) / 256U + 3U);
+}
+
+// Tells whether a device answers the address of the running command.
+static int
+__AddressAnswers(void)
+{
+    if (g_model.Address == TARGET) {
+        return !g_model.Absent;
+    }
+    if (g_model.Address != EDID_SEGMENT && g_model.Address != EDID_DATA) {
+        return 0;
+    }
+    return g_model.Address != g_model.AbsentAddress ||
+           (g_model.AbsentForReads && g_model.Opcode == GENI_I2C_WRITE);
+}
+
+// A written byte that the addressed device takes.
+static void
+__DeviceTakesByte(
+    _In_ uint8_t byte)
+{
+    if (g_model.Address == EDID_SEGMENT) {
+        g_model.Segment = byte;
+    } else if (g_model.Address == EDID_DATA) {
+        g_model.Offset = byte;
+    } else if (g_model.WriteIndex < 2) {
+        g_model.Pointer = g_model.WriteIndex == 0 ? byte : (g_model.Pointer | ((uint32_t)byte << 8));
+    } else {
+        g_model.Memory[g_model.Pointer++ % TARGET_MEMORY] = byte;
+    }
+    g_model.WriteIndex++;
+}
+
+static uint8_t
+__DeviceGivesByte(void)
+{
+    if (g_model.Address == EDID_DATA) {
+        return __EdidByte(g_model.Segment * 256U + g_model.Offset++);
+    }
+    return g_model.Memory[g_model.Pointer++ % TARGET_MEMORY];
+}
+
 // Moves up to a few bytes, as the engine would in the time of one tick.
 static void
 __Step(void)
@@ -629,7 +694,7 @@ __Step(void)
         __Bus(g_model.BusHeld ? "Sr" : "S");
         snprintf(token, sizeof(token), "A%02x%c", g_model.Address, g_model.Opcode == GENI_I2C_READ ? 'r' : 'w');
         __Bus(token);
-        if (g_model.Absent || g_model.Address != TARGET) {
+        if (!__AddressAnswers()) {
             __Bus("N");
             g_model.GpLength = 0;
             g_model.MStatus |= GENI_M_GP_IRQ_1;
@@ -687,19 +752,15 @@ __Step(void)
                 g_model.TxWordBytes = 0;
             }
             __BusByte('w');
-            if (g_model.NackAt >= 0 && g_model.Done == (uint32_t)g_model.NackAt) {
+            if (g_model.NackAt >= 0 && g_model.Done == (uint32_t)g_model.NackAt &&
+                (g_model.NackAddress == 0 || g_model.NackAddress == g_model.Address)) {
                 __Bus("N");
                 g_model.GpLength = g_model.Done + 1;
                 g_model.MStatus |= GENI_M_GP_IRQ_1;
                 g_model.Phase = PhaseNackEnd;
                 return;
             }
-            if (g_model.WriteIndex < 2) {
-                g_model.Pointer = g_model.WriteIndex == 0 ? byte : (g_model.Pointer | (byte << 8));
-            } else {
-                g_model.Memory[g_model.Pointer++ % TARGET_MEMORY] = (uint8_t)byte;
-            }
-            g_model.WriteIndex++;
+            __DeviceTakesByte((uint8_t)byte);
             g_model.Done++;
             if (g_model.Done == g_model.Length) {
                 if (g_model.StopStretch) {
@@ -715,7 +776,7 @@ __Step(void)
             if (g_model.RxCount == FIFO_WORDS) {
                 break;
             }
-            byte = g_model.Memory[g_model.Pointer++ % TARGET_MEMORY];
+            byte = __DeviceGivesByte();
             __BusByte('r');
             g_model.RxWord |= byte << (g_model.RxWordBytes * 8U);
             g_model.RxWordBytes++;
@@ -1639,7 +1700,14 @@ spinlock_release(
 // usched on pthreads
 // ---------------------------------------------------------------------------
 
-static pthread_mutex_t g_driverLock = PTHREAD_MUTEX_INITIALIZER;
+// The driver and the shared I2C library have one lock each. Each usched mutex
+// gets a mutex of its own here, found by its address, so a transfer or a stop
+// that takes them in the wrong order hangs, as it would on Vali.
+#define MAX_MUTEXES 8
+
+static pthread_mutex_t g_mutexes[MAX_MUTEXES];
+static void*           g_mutexOwners[MAX_MUTEXES];
+static int             g_mutexCount;
 static __thread int    t_slowWakeups;
 // A thread that marks its waits tells the cases that it waits on the
 // driver's condition, for example a teardown that waits for the start.
@@ -1650,8 +1718,11 @@ static atomic_int      g_markedWait;
 static __thread atomic_int* t_seenWaiting;
 static atomic_int      g_jobWoken;
 static atomic_int      g_jobGo;
-static pthread_cond_t  g_conditions[64];
-static void*           g_conditionOwners[64];
+// A controller has two: its own and that of its record in the I2C library.
+#define MAX_CONDITIONS 256
+
+static pthread_cond_t  g_conditions[MAX_CONDITIONS];
+static void*           g_conditionOwners[MAX_CONDITIONS];
 static int             g_conditionCount;
 
 void
@@ -1659,24 +1730,38 @@ usched_mtx_init(
     _In_ struct usched_mtx* mutex,
     _In_ int                type)
 {
-    (void)mutex;
-    assert(type == USCHED_MUTEX_PLAIN);
+    assert(type == USCHED_MUTEX_PLAIN && g_mutexCount < MAX_MUTEXES);
+    pthread_mutex_init(&g_mutexes[g_mutexCount], NULL);
+    g_mutexOwners[g_mutexCount++] = mutex;
+}
+
+static pthread_mutex_t*
+__Mutex(
+    _In_ struct usched_mtx* mutex)
+{
+    int i;
+
+    for (i = 0; i < g_mutexCount; i++) {
+        if (g_mutexOwners[i] == mutex) {
+            return &g_mutexes[i];
+        }
+    }
+    assert(!"a mutex that was not initialized");
+    return NULL;
 }
 
 void
 usched_mtx_lock(
     _In_ struct usched_mtx* mutex)
 {
-    (void)mutex;
-    assert(pthread_mutex_lock(&g_driverLock) == 0);
+    assert(pthread_mutex_lock(__Mutex(mutex)) == 0);
 }
 
 void
 usched_mtx_unlock(
     _In_ struct usched_mtx* mutex)
 {
-    (void)mutex;
-    assert(pthread_mutex_unlock(&g_driverLock) == 0);
+    assert(pthread_mutex_unlock(__Mutex(mutex)) == 0);
 }
 
 static pthread_cond_t*
@@ -1707,7 +1792,7 @@ usched_cnd_init(
             return;
         }
     }
-    assert(g_conditionCount < 64);
+    assert(g_conditionCount < MAX_CONDITIONS);
     pthread_condattr_init(&attributes);
     pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
     pthread_cond_init(&g_conditions[g_conditionCount], &attributes);
@@ -1719,14 +1804,13 @@ usched_cnd_wait(
     _In_ struct usched_cnd* condition,
     _In_ struct usched_mtx* mutex)
 {
-    (void)mutex;
     if (t_markWaits) {
         atomic_store(&g_markedWait, 1);
     }
     if (t_seenWaiting != NULL) {
         atomic_store(t_seenWaiting, 1);
     }
-    pthread_cond_wait(__Condition(condition), &g_driverLock);
+    pthread_cond_wait(__Condition(condition), __Mutex(mutex));
 }
 
 int
@@ -1737,14 +1821,13 @@ usched_cnd_timedwait(
 {
     int result;
 
-    (void)mutex;
     if (t_markWaits) {
         atomic_store(&g_markedWait, 1);
     }
     if (t_seenWaiting != NULL) {
         atomic_store(t_seenWaiting, 1);
     }
-    result = pthread_cond_timedwait(__Condition(condition), &g_driverLock, until);
+    result = pthread_cond_timedwait(__Condition(condition), __Mutex(mutex), until);
     if (result == ETIMEDOUT) {
         errno = ETIME;
         return -1;
@@ -1752,16 +1835,15 @@ usched_cnd_timedwait(
     assert(result == 0);
 
     // A job that is woken but runs only later, as usched may do: others take
-    // the lock meanwhile. The first wake-up of such a job waits until the
-    // case lets it go on.
-    if (t_slowWakeups) {
-        t_slowWakeups = 0;
-        pthread_mutex_unlock(&g_driverLock);
+    // the lock meanwhile. Wake-up number t_slowWakeups of such a job waits
+    // until the case lets it go on.
+    if (t_slowWakeups != 0 && --t_slowWakeups == 0) {
+        pthread_mutex_unlock(__Mutex(mutex));
         atomic_store(&g_jobWoken, 1);
         while (!atomic_load(&g_jobGo)) {
             __Sleep(1000);
         }
-        pthread_mutex_lock(&g_driverLock);
+        pthread_mutex_lock(__Mutex(mutex));
     }
     return 0;
 }
@@ -1991,6 +2073,7 @@ ctt_driver_stop_invocation(
 struct Answer {
     oserr_t             Result;
     enum ctt_i2c_status Status;
+    uint32_t            Completed;
     uint32_t            Written;
     uint32_t            Read;
     double              Seconds;
@@ -2005,20 +2088,13 @@ __Now(void)
     return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
-// Encodes a call with the generated client, dispatches it through the
-// generated server to the driver, and decodes the answer.
-static struct Answer
-__Call(
-    _In_ uint16_t       address,
-    _In_ const uint8_t* writeData,
-    _In_ uint32_t       writeLength,
-    _In_ uint32_t       readLength,
-    _In_ uint32_t       bufferLength)
+// Describes the first bytes of this thread's client buffer for a call.
+static void
+__DescribeBuffer(
+    _In_  uint32_t                 length,
+    _Out_ struct sys_shm_transfer* wire)
 {
-    struct gracht_message_context context;
-    struct gracht_message         message = { .server = (gracht_server_t*)&g_serverMarker, .security = t_security };
-    struct sys_shm_transfer       wire = { 0 };
-    SHMTransfer_t                 transfer = {
+    SHMTransfer_t transfer = {
         .Token = {
             .Version = GRANT_TOKEN_VERSION,
             .ControlHandleID = 0x1234,
@@ -2033,39 +2109,109 @@ __Call(
         },
         .RangeMode = SHMTransferRangeSubrange,
         .RelativeOffset = 0,
-        .RequestedLength = bufferLength
+        .RequestedLength = length
     };
-    gracht_buffer_t buffer;
-    struct Answer   answer;
-    double          start;
-    void (*dispatch)(struct gracht_message*, gracht_buffer_t*);
 
-    if (bufferLength != 0) {
-        assert(__ToSysSHMTransfer(&transfer, &wire) == OS_EOK);
+    memset(wire, 0, sizeof(*wire));
+    if (length != 0) {
+        assert(__ToSysSHMTransfer(&transfer, wire) == OS_EOK);
     }
-    memset(t_client, 0xEE, sizeof(t_client));
-    assert(ctt_i2c_transfer(NULL, &context, DEVICE_ID, address, writeData, writeLength,
-                            readLength, &wire) == 0);
+}
+
+// Sends the encoded request of this thread through the generated server to
+// the driver, and decodes the answer. function is the number of the call.
+static struct Answer
+__Dispatch(
+    _In_ uint8_t function)
+{
+    struct gracht_message message = { .server = (gracht_server_t*)&g_serverMarker, .security = t_security };
+    gracht_buffer_t       buffer;
+    struct Answer         answer = { 0 };
+    double                start;
+    uint32_t              i;
+    void (*dispatch)(struct gracht_message*, gracht_buffer_t*) = NULL;
+
     assert(t_requestLength <= GRACHT_DEFAULT_MESSAGE_SIZE);
+    for (i = 0; i < ctt_i2c_server_protocol.num_functions; i++) {
+        if (ctt_i2c_server_protocol.functions[i].id == function) {
+            dispatch = ctt_i2c_server_protocol.functions[i].address;
+        }
+    }
+    assert(dispatch != NULL);
 
     start = __Now();
     t_responseLength = 0;
-    dispatch = ctt_i2c_server_protocol.functions[0].address;
     buffer = (gracht_buffer_t) { .data = t_request, .index = GRACHT_MESSAGE_HEADER_SIZE, .limit = t_requestLength };
     dispatch(&message, &buffer);
     answer.Seconds = __Now() - start;
 
-    // The answer: the header, then result, status, written and read.
-    assert(t_responseLength == GRACHT_MESSAGE_HEADER_SIZE + 16);
+    // The answer: the header, then result, status, completed (only for a
+    // list), written and read.
+    assert(t_responseLength == GRACHT_MESSAGE_HEADER_SIZE + (function == SERVICE_CTT_I2C_TRANSFER_LIST_ID ? 20U : 16U));
     buffer = (gracht_buffer_t) { .data = t_response, .index = GRACHT_MESSAGE_HEADER_SIZE, .limit = t_responseLength };
     answer.Result = deserialize_oserr_t(&buffer);
     answer.Status = (enum ctt_i2c_status)deserialize_int(&buffer);
+    if (function == SERVICE_CTT_I2C_TRANSFER_LIST_ID) {
+        answer.Completed = deserialize_uint32(&buffer);
+    }
     answer.Written = deserialize_uint32(&buffer);
     answer.Read = deserialize_uint32(&buffer);
     assert(buffer.error == 0);
     // Every mapping of the read buffer is gone when the answer is sent.
     assert(t_mappings == 0);
     return answer;
+}
+
+// One transfer call, through the generated client and server.
+static struct Answer
+__Call(
+    _In_ uint16_t       address,
+    _In_ const uint8_t* writeData,
+    _In_ uint32_t       writeLength,
+    _In_ uint32_t       readLength,
+    _In_ uint32_t       bufferLength)
+{
+    struct gracht_message_context context;
+    struct sys_shm_transfer       wire;
+
+    __DescribeBuffer(bufferLength, &wire);
+    memset(t_client, 0xEE, sizeof(t_client));
+    assert(ctt_i2c_transfer(NULL, &context, DEVICE_ID, address, writeData, writeLength,
+                            readLength, &wire) == 0);
+    return __Dispatch(SERVICE_CTT_I2C_TRANSFER_ID);
+}
+
+#define WRITE_TO(a, n)  { .address = (a), .direction = CTT_I2C_DIRECTION_WRITE, .length = (n) }
+#define READ_FROM(a, n) { .address = (a), .direction = CTT_I2C_DIRECTION_READ, .length = (n) }
+
+// One transfer_list call to a device.
+static struct Answer
+__CallListOn(
+    _In_ uuid_t                        device,
+    _In_ const struct ctt_i2c_message* messages,
+    _In_ uint32_t                      count,
+    _In_ const uint8_t*                writeData,
+    _In_ uint32_t                      writeLength,
+    _In_ uint32_t                      bufferLength)
+{
+    struct gracht_message_context context;
+    struct sys_shm_transfer       wire;
+
+    __DescribeBuffer(bufferLength, &wire);
+    memset(t_client, 0xEE, sizeof(t_client));
+    assert(ctt_i2c_transfer_list(NULL, &context, device, messages, count, writeData, writeLength, &wire) == 0);
+    return __Dispatch(SERVICE_CTT_I2C_TRANSFER_LIST_ID);
+}
+
+static struct Answer
+__CallList(
+    _In_ const struct ctt_i2c_message* messages,
+    _In_ uint32_t                      count,
+    _In_ const uint8_t*                writeData,
+    _In_ uint32_t                      writeLength,
+    _In_ uint32_t                      bufferLength)
+{
+    return __CallListOn(DEVICE_ID, messages, count, writeData, writeLength, bufferLength);
 }
 
 // The bytes the target returns from a register.
@@ -2634,11 +2780,19 @@ __TestStopDuringTransfer(void)
 }
 
 
+// The read of block 2 of an EDID: segment 1, offset 0, 128 bytes.
+static const struct ctt_i2c_message g_edidRead[3] = {
+    WRITE_TO(EDID_SEGMENT, 1), WRITE_TO(EDID_DATA, 1), READ_FROM(EDID_DATA, 128)
+};
+static const uint8_t g_edidWrites[2] = { 0x01, 0x00 };
+
 // A thread that runs one call and keeps its answer. The call is made with
 // the credentials of the thread that starts it. Waited is set when the call
 // first waits on the driver's condition, Done when it has its answer.
 struct Background {
     pthread_t                      Thread;
+    // Reads block 2 of the EDID with a list instead of a register.
+    int                            ReadsEdid;
     uint8_t                        Register[2];
     uint32_t                       ReadLength;
     int                            SlowWakeups;
@@ -2657,7 +2811,11 @@ __BackgroundCall(
     t_slowWakeups = call->SlowWakeups;
     t_security = call->Security;
     t_seenWaiting = &call->Waited;
-    call->Answer = __Call(TARGET, call->Register, 2, call->ReadLength, call->ReadLength);
+    if (call->ReadsEdid) {
+        call->Answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    } else {
+        call->Answer = __Call(TARGET, call->Register, 2, call->ReadLength, call->ReadLength);
+    }
     atomic_store(&call->Done, 1);
     return NULL;
 }
@@ -2670,6 +2828,7 @@ __StartBackground(
     call->Register[0] = 0x01;
     call->Register[1] = 0x00;
     call->ReadLength = readLength;
+    call->ReadsEdid = 0;
     call->SlowWakeups = 0;
     call->Security = t_security;
     atomic_store(&call->Waited, 0);
@@ -3028,6 +3187,7 @@ __TestStopBetweenMessages(void)
     call.Register[0] = 0x01;
     call.Register[1] = 0x00;
     call.ReadLength = 4096;
+    call.ReadsEdid = 0;
     call.SlowWakeups = 1;
     atomic_store(&g_jobWoken, 0);
     atomic_store(&g_jobGo, 0);
@@ -3056,6 +3216,321 @@ __TestStopBetweenMessages(void)
     assert(g_model.Commands == 4 && g_model.Cancels == 1);
     assert(__CountLines(OSSYSLOGLEVEL_ERROR, "") == 0);
     puts("Stop during the write: no read is started. Stop after it: the read is cancelled with a STOP");
+}
+
+// The bytes of the EDID at a place of the client's buffer.
+static void
+__CheckEdid(
+    _In_ uint32_t place,
+    _In_ uint32_t index,
+    _In_ uint32_t length)
+{
+    uint32_t i;
+
+    for (i = 0; i < length; i++) {
+        assert(t_client[place + i] == __EdidByte(index + i));
+    }
+}
+
+// Lists that work: the EDID read, one message, and eight messages with reads
+// and writes in any order, each with its bytes in the right place.
+static void
+__TestLists(void)
+{
+    static const struct ctt_i2c_message eight[8] = {
+        WRITE_TO(EDID_DATA, 1), READ_FROM(EDID_DATA, 3), WRITE_TO(TARGET, 2), READ_FROM(TARGET, 40),
+        READ_FROM(TARGET, 5), WRITE_TO(EDID_SEGMENT, 1), WRITE_TO(EDID_DATA, 1), READ_FROM(EDID_DATA, 9)
+    };
+    static const uint8_t         eightWrites[5] = { 0x10, 0x00, 0x02, 0x02, 0x20 };
+    static const struct ctt_i2c_message one = READ_FROM(EDID_DATA, 4);
+    static const struct ctt_i2c_message full[8] = {
+        WRITE_TO(TARGET, 1017), WRITE_TO(EDID_DATA, 1), WRITE_TO(EDID_DATA, 1), WRITE_TO(EDID_DATA, 1),
+        WRITE_TO(EDID_DATA, 1), WRITE_TO(EDID_DATA, 1), WRITE_TO(EDID_DATA, 1), WRITE_TO(EDID_DATA, 1)
+    };
+    uint8_t       fullWrites[1024] = { 0 };
+    struct Answer answer;
+    uint32_t      i;
+
+    __Start();
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_SUCCESS);
+    assert(answer.Completed == 3 && answer.Written == 2 && answer.Read == 128);
+    __CheckEdid(0, 256, 128);
+    assert(t_client[128] == 0xEE);
+    __ExpectBus("S A30w w1 Sr A50w w1 Sr A50r r128 P");
+
+    answer = __CallList(&one, 1, NULL, 0, 4);
+    assert(answer.Result == OS_EOK && answer.Completed == 1 && answer.Written == 0 && answer.Read == 4);
+    // The STOP has set the segment back, and the offset goes on.
+    __CheckEdid(0, 128, 4);
+    __ExpectBus("S A50r r4 P");
+
+    answer = __CallList(eight, 8, eightWrites, 5, 57);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_SUCCESS);
+    assert(answer.Completed == 8 && answer.Written == 5 && answer.Read == 57);
+    __ExpectBus("S A50w w1 Sr A50r r3 Sr A15w w2 Sr A15r r40 Sr A15r r5 Sr A30w w1 Sr A50w w1 Sr A50r r9 P");
+    __CheckEdid(0, 0x10, 3);
+    for (i = 0; i < 45; i++) {
+        assert(t_client[3 + i] == (uint8_t)((0x0200U + i) * 13U + 7U));
+    }
+    __CheckEdid(48, 2U * 256U + 0x20U, 9);
+    assert(t_client[57] == 0xEE);
+
+    // The largest call that the contract allows.
+    fullWrites[1] = 0x04;
+    fullWrites[1023] = 0x55;
+    answer = __CallList(full, 8, fullWrites, 1024, 0);
+    assert(t_requestLength == 1192);
+    assert(answer.Result == OS_EOK && answer.Completed == 8 && answer.Written == 1024 && answer.Read == 0);
+    assert(g_model.Offset == 0x55);
+    assert(g_model.Cancels == 0 && g_model.Aborts == 0);
+    __Finish();
+    puts("Lists: the EDID read, one message, eight messages in mixed order, the largest call");
+}
+
+// A list ends at the message that fails. completed names it, and nothing after
+// it is sent.
+static void
+__TestListFailures(void)
+{
+    static const struct ctt_i2c_message readFirst[3] = {
+        READ_FROM(EDID_DATA, 64), WRITE_TO(TARGET, 2), READ_FROM(TARGET, 8)
+    };
+    struct Answer answer;
+
+    __Start();
+    g_model.AbsentAddress = EDID_SEGMENT;
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_ADDRESS_NACK);
+    assert(answer.Completed == 0 && answer.Written == 0 && answer.Read == 0);
+    __ExpectBus("S A30w N P");
+
+    g_model.AbsentAddress = EDID_DATA;
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_ADDRESS_NACK);
+    assert(answer.Completed == 1 && answer.Written == 1 && answer.Read == 0);
+    __ExpectBus("S A30w w1 Sr A50w N P");
+
+    g_model.AbsentForReads = 1;
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_ADDRESS_NACK);
+    assert(answer.Completed == 2 && answer.Written == 2 && answer.Read == 0);
+    assert(t_client[0] == 0xEE);
+    __ExpectBus("S A30w w1 Sr A50w w1 Sr A50r N P");
+    g_model.AbsentAddress = 0;
+    assert(g_model.Cancels == 0);
+    // The one line names the address that failed first.
+    assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "address 0x30: no answer to the address (NACK) (the first failed") == 1);
+
+    // The second write refuses its byte, which counts as sent.
+    g_model.NackAt = 0;
+    g_model.NackAddress = EDID_DATA;
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_DATA_NACK);
+    assert(answer.Completed == 1 && answer.Written == 2 && answer.Read == 0);
+    __ExpectBus("S A30w w1 Sr A50w w1 N P");
+    assert(g_model.Cancels == 1);
+    g_model.NackAt = -1;
+
+    // A device holds the clock in the last read.
+    g_model.StretchAfter = 40;
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_TIMEOUT);
+    assert(answer.Completed == 2 && answer.Written == 2 && answer.Read <= 40);
+    assert(answer.Seconds >= 0.29 && answer.Seconds < 1.0);
+    __CheckEdid(0, 256, answer.Read);
+    (void)__BusText();
+
+    // The same in the first message: the two after it are not sent.
+    answer = __CallList(readFirst, 3, g_edidWrites, 2, 72);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_TIMEOUT);
+    assert(answer.Completed == 0 && answer.Written == 0 && answer.Read <= 40);
+    assert(strstr(__BusText(), "A15") == NULL);
+    g_model.StretchAfter = -1;
+
+    answer = __CallList(g_edidRead, 3, g_edidWrites, 2, 128);
+    assert(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_SUCCESS && answer.Completed == 3);
+    __Finish();
+    puts("Lists that fail: each address, a refused byte, a time limit, nothing sent after it, the next list works");
+}
+
+// A stop after the second message of three: the third is started and
+// cancelled at once, which sends the STOP.
+static void
+__TestStopInsideList(void)
+{
+    struct Background call = { .ReadsEdid = 1, .SlowWakeups = 2 };
+    pthread_t         stopper;
+    const char*       bus;
+
+    __Start();
+    assert(__CallList(g_edidRead, 3, g_edidWrites, 2, 128).Result == OS_EOK);
+    (void)__BusText();
+    atomic_store(&g_jobWoken, 0);
+    atomic_store(&g_jobGo, 0);
+    assert(pthread_create(&call.Thread, NULL, __BackgroundCall, &call) == 0);
+    while (!atomic_load(&g_jobWoken)) {
+        __Sleep(1000);
+    }
+    assert(pthread_create(&stopper, NULL, __UnregisterThread, NULL) == 0);
+    __Sleep(100000);
+    atomic_store(&g_jobGo, 1);
+    assert(pthread_join(stopper, NULL) == 0);
+    assert(pthread_join(call.Thread, NULL) == 0);
+    assert(call.Answer.Result == OS_ECANCELLED && call.Answer.Completed == 2 && call.Answer.Written == 2);
+    assert(call.Answer.Read < 128);
+    bus = __BusText();
+    assert(strncmp(bus, "S A30w w1 Sr A50w w1", 20) == 0 && bus[strlen(bus) - 1] == 'P');
+    assert(g_model.Commands == 6 && g_model.Cancels == 1);
+    puts("Stop between the second and the third message: the third is cancelled with a STOP");
+}
+
+// Lists that never reach a register.
+static void
+__TestRefusedLists(void)
+{
+    static uint8_t         data[1200];
+    struct ctt_i2c_message messages[9];
+    uint32_t               i;
+
+    __Start();
+    for (i = 0; i < 9; i++) {
+        messages[i] = (struct ctt_i2c_message)READ_FROM(EDID_DATA, 1);
+    }
+    assert(__CallList(NULL, 0, NULL, 0, 16).Result == OS_EINVALPARAMS);
+    assert(__CallList(messages, 9, NULL, 0, 16).Result == OS_EINVALPARAMS);
+
+    messages[1].address = 0x07;
+    assert(__CallList(messages, 2, NULL, 0, 16).Result == OS_EINVALPARAMS);
+    messages[1].address = 0x78;
+    assert(__CallList(messages, 2, NULL, 0, 16).Result == OS_EINVALPARAMS);
+    messages[1].address = EDID_DATA;
+    messages[1].direction = (enum ctt_i2c_direction)2;
+    assert(__CallList(messages, 2, NULL, 0, 16).Result == OS_EINVALPARAMS);
+    messages[1].direction = CTT_I2C_DIRECTION_READ;
+    messages[1].length = 0;
+    assert(__CallList(messages, 2, NULL, 0, 16).Result == OS_EINVALPARAMS);
+
+    // The reads together: over the buffer, over the limit, past 32 bits.
+    messages[0].length = 40;
+    messages[1].length = 40;
+    assert(__CallList(messages, 2, NULL, 0, 64).Result == OS_EINVALPARAMS);
+    messages[0].length = 3000;
+    messages[1].length = 3000;
+    assert(__CallList(messages, 2, NULL, 0, CLIENT_BUFFER).Result == OS_EINVALPARAMS);
+    messages[1].length = UINT32_MAX;
+    assert(__CallList(messages, 2, NULL, 0, CLIENT_BUFFER).Result == OS_EINVALPARAMS);
+
+    // The writes together: writeData that is too long, too short, or over
+    // the limit.
+    messages[0] = (struct ctt_i2c_message)WRITE_TO(TARGET, 2);
+    messages[1] = (struct ctt_i2c_message)WRITE_TO(TARGET, 2);
+    assert(__CallList(messages, 2, data, 5, 0).Result == OS_EINVALPARAMS);
+    assert(__CallList(messages, 2, data, 3, 0).Result == OS_EINVALPARAMS);
+    messages[0].length = 600;
+    messages[1].length = 600;
+    assert(__CallList(messages, 2, data, 1200, 0).Result == OS_EINVALPARAMS);
+
+    assert(__CallListOn(DEVICE_ID_2, g_edidRead, 3, g_edidWrites, 2, 128).Result == OS_ENOENT);
+    assert(g_model.Reads == 0 && g_model.Writes == 0);
+    __Finish();
+    puts("Refused lists: no message, nine, an address, a direction, no bytes, the sums, an unknown device");
+}
+
+// A controller of the I2C library without a driver behind it. Its transfer
+// takes as long as the case wants.
+struct Bare {
+    I2CController_t Contract;
+    atomic_int      Entered;
+    atomic_int      Go;
+};
+
+static oserr_t
+__BareTransfer(
+    _In_    void*          context,
+    _InOut_ I2CTransfer_t* transfer)
+{
+    struct Bare* bare = context;
+
+    assert(transfer->Count == 1 && transfer->Completed == 0);
+    atomic_fetch_add(&bare->Entered, 1);
+    while (!atomic_load(&bare->Go)) {
+        __Sleep(1000);
+    }
+    transfer->Completed = 1;
+    return OS_EOK;
+}
+
+struct BareCall {
+    pthread_t     Thread;
+    atomic_int    Waited;
+    atomic_int    Done;
+    struct Answer Answer;
+};
+
+static void*
+__BareCallThread(
+    _In_ void* argument)
+{
+    static const struct ctt_i2c_message read = READ_FROM(EDID_DATA, 1);
+    struct BareCall*                    call = argument;
+
+    t_seenWaiting = &call->Waited;
+    call->Answer = __CallListOn(DEVICE_ID_2, &read, 1, NULL, 0, 1);
+    atomic_store(&call->Done, 1);
+    return NULL;
+}
+
+static void
+__WaitForFlag(
+    _In_ atomic_int* flag)
+{
+    int waited;
+
+    for (waited = 0; !atomic_load(flag); waited++) {
+        assert(waited < 2000 && "nothing happened in 2 seconds");
+        __Sleep(1000);
+    }
+}
+
+// The removal of a controller from the library while one call runs and one
+// waits: the waiting call is answered at once, new calls are refused, and the
+// removal succeeds only once the running call has returned.
+static void
+__TestRemoveWhileBusy(void)
+{
+    static struct Bare bare;
+    struct BareCall    running = { 0 };
+    struct BareCall    waiting = { 0 };
+    struct timespec    deadline;
+
+    assert(usched_deadline_after_us(0, &deadline) == 0);
+    assert(I2CControllerRemove(&bare.Contract, &deadline) == OS_EOK);
+    I2CControllerAdd(&bare.Contract, DEVICE_ID_2, "bare", __BareTransfer, &bare);
+    assert(pthread_create(&running.Thread, NULL, __BareCallThread, &running) == 0);
+    __WaitForFlag(&bare.Entered);
+    assert(pthread_create(&waiting.Thread, NULL, __BareCallThread, &waiting) == 0);
+    __WaitForFlag(&waiting.Waited);
+
+    assert(usched_deadline_after_us(300000, &deadline) == 0);
+    assert(I2CControllerRemove(&bare.Contract, &deadline) == OS_ETIMEOUT);
+    __WaitForFlag(&waiting.Done);
+    assert(waiting.Answer.Result == OS_ECANCELLED && waiting.Answer.Seconds < 1.0);
+    assert(__CallListOn(DEVICE_ID_2, g_edidRead, 3, g_edidWrites, 2, 128).Result == OS_ENOENT);
+
+    atomic_store(&bare.Go, 1);
+    assert(usched_deadline_after_us(2000000, &deadline) == 0);
+    assert(I2CControllerRemove(&bare.Contract, &deadline) == OS_EOK);
+    assert(pthread_join(running.Thread, NULL) == 0 && pthread_join(waiting.Thread, NULL) == 0);
+    assert(running.Answer.Result == OS_EOK && running.Answer.Completed == 1);
+    assert(atomic_load(&bare.Entered) == 1);
+
+    // The record can be used again.
+    I2CControllerAdd(&bare.Contract, DEVICE_ID_2, "bare", __BareTransfer, &bare);
+    assert(pthread_create(&running.Thread, NULL, __BareCallThread, &running) == 0);
+    assert(pthread_join(running.Thread, NULL) == 0 && running.Answer.Result == OS_EOK);
+    assert(I2CControllerRemove(&bare.Contract, &deadline) == OS_EOK);
+    puts("Removal from the library: a waiting call is answered at once, a running one is waited for");
 }
 
 // Principals of the callers in the queue case.
@@ -3204,10 +3679,13 @@ main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     pthread_mutex_init(&g_model.Lock, NULL);
     GeniControllersInitialize();
-    assert(GeniServiceRegister() == OS_EOK);
+    assert(I2CServiceRegister("geni-i2c") == OS_EOK);
     assert(pthread_create(&hardware, NULL, __Hardware, NULL) == 0);
     assert(pthread_create(&loop, NULL, __EventLoop, NULL) == 0);
 
+    // The library on its own first: a fault in its waits must show here, before
+    // a driver frees a record that a call still uses.
+    __TestRemoveWhileBusy();
     __TestStartReadsNothing();
     __TestEnableRefused();
     __TestFirstTransfer();
@@ -3231,6 +3709,10 @@ main(void)
     __TestStopWhileSetupStuck();
     __TestReleaseAll();
     __TestQueueBound();
+    __TestLists();
+    __TestListFailures();
+    __TestStopInsideList();
+    __TestRefusedLists();
 
     atomic_store(&g_running, 0);
     assert(pthread_join(hardware, NULL) == 0);

@@ -9,6 +9,9 @@
 // on one thread. A dispatch that runs on another CPU is modelled by setting
 // the hold state to Running, and MemorySpaceSyncProcessPending, which the
 // kernel calls while it waits for that dispatch, finishes it.
+//
+// __TestActiveLineEnable also covers ordinary lines and message groups: the
+// order in which InterruptGroupSetEnabled turns a group on.
 
 static unsigned int g_lineMasks;
 static unsigned int g_lineUnmasks;
@@ -589,6 +592,145 @@ __TestOneShotDdk(void)
     puts("One-shot lines: DeviceInterruptAcknowledge and the default handler through libddk passed");
 }
 
+// A device that raises the test line until its handler silences it. The model
+// of one CPU: the interrupt is taken as soon as the table lock is dropped, and
+// again and again while the line is open and active. The bound turns an endless
+// loop into a failure.
+static int          g_lineActive;
+static unsigned int g_activeDeliveries;
+static unsigned int g_activeCalls;
+
+static void
+__TakeActiveLine(void)
+{
+    while (g_lineActive && g_lineOpen) {
+        CHECK(++g_activeDeliveries < 8);
+        InterruptHandle(NULL, g_testResolveIndex);
+    }
+}
+
+// Silences the device, as a driver with an ordinary level line does.
+static irqstatus_t
+__SilencingHandler(
+    _In_ InterruptFunctionTable_t* table,
+    _In_ void*                     context)
+{
+    (void)table;
+    (void)context;
+    g_activeCalls++;
+    g_lineActive = 0;
+    return IRQSTATUS_HANDLED;
+}
+
+static void
+__RaiseActiveLine(void)
+{
+    g_lineActive = 1;
+    g_activeDeliveries = 0;
+    g_activeCalls = 0;
+    g_tableUnlockAction = __TakeActiveLine;
+}
+
+static void
+__StopActiveLine(void)
+{
+    g_tableUnlockAction = NULL;
+    g_lineActive = 0;
+}
+
+// The order of the enable of a group (__EnableGroup). A line that is active
+// when it is turned on fires before the enable returns. In a group of one line
+// that delivery must run the handler, or the line fires without end. A message
+// group keeps its handlers off until all of its vectors are on.
+static void
+__TestActiveLineEnable(void)
+{
+    InterruptGroupRequest_t  message = {
+        .ControllerID = g_testMessageDomain, .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
+    };
+    InterruptResourceTable_t resources = { .Handler = __CountHandler, .HandleResource = UUID_INVALID };
+    InterruptGroupResult_t   result;
+    uuid_t                   handle;
+    uuid_t                   vector;
+    unsigned int             calls;
+    unsigned int             yields;
+
+    g_identityClone = 1;
+
+    // An ordinary level line: one delivery, and the handler silences it.
+    handle = __EnableOneShotGroup(0, __SilencingHandler);
+    CHECK(ScInterruptDisable(handle) == OS_EOK && !g_lineOpen);
+    CHECK(ScInterruptBind(handle, &(InterruptBindRequest_t) {
+        .Index = 0, .Resources.Handler = __SilencingHandler, .Resources.HandleResource = UUID_INVALID
+    }) == OS_EOK);
+    __RaiseActiveLine();
+    CHECK(ScInterruptEnable(handle) == OS_EOK);
+    CHECK(g_activeDeliveries == 1 && g_activeCalls == 1 && g_lineOpen);
+    __StopActiveLine();
+    CHECK(ScInterruptRelease(handle) == OS_EOK);
+    __CheckEmpty();
+
+    // A one-shot line: one delivery, and the line is held, not unmasked again
+    // and again. The device is silenced later, by the driver's thread.
+    handle = __EnableOneShotGroup(INTERRUPT_ONESHOT, __OneShotHandler);
+    vector = __GroupVector(handle);
+    CHECK(ScInterruptDisable(handle) == OS_EOK && !g_lineOpen);
+    CHECK(ScInterruptBind(handle, &(InterruptBindRequest_t) {
+        .Index = 0, .Resources.Handler = __OneShotHandler, .Resources.HandleResource = UUID_INVALID
+    }) == OS_EOK);
+    g_oneShotAnswer = IRQSTATUS_HANDLED;
+    calls = g_oneShotCalls;
+    __RaiseActiveLine();
+    CHECK(ScInterruptEnable(handle) == OS_EOK);
+    CHECK(g_activeDeliveries == 1 && g_oneShotCalls == calls + 1);
+    CHECK(!g_lineOpen && __HoldState() == __HOLD_STATE(__HoldHeld, vector));
+    g_lineActive = 0;
+    CHECK(ScInterruptEnable(handle) == OS_EOK);
+    CHECK(g_lineOpen && __HoldState() == __HOLD_IDLE && g_activeDeliveries == 1);
+    __StopActiveLine();
+
+    // An enable that the controller refuses leaves the flag clear and the
+    // entry disabled, after it has waited for a handler on another CPU. A
+    // delivery after it runs no handler.
+    CHECK(ScInterruptDisable(handle) == OS_EOK);
+    CHECK(ScInterruptBind(handle, &(InterruptBindRequest_t) {
+        .Index = 0, .Resources.Handler = __OneShotHandler, .Resources.HandleResource = UUID_INVALID
+    }) == OS_EOK);
+    calls = g_oneShotCalls;
+    yields = g_yields;
+    g_failEnableCall = g_enableCalls + 1;
+    g_holdReader = 1;
+    atomic_fetch_add(&g_interruptReaders, 1);
+    CHECK(ScInterruptEnable(handle) == OS_EUNKNOWN);
+    g_failEnableCall = 0;
+    CHECK(!g_holdReader && g_yields == yields + 1);
+    CHECK(atomic_load(&__FindGroup(handle)->Enabled) == 0);
+    CHECK(atomic_load(&atomic_load(&__TableEntry(g_testIndex)->Descriptor)->Enabled) == 0);
+    CHECK(__TableEntry(g_testIndex)->EnabledCount == 0 && !g_lineOpen);
+    __Deliver();
+    CHECK(g_oneShotCalls == calls && __HoldState() == __HOLD_IDLE);
+    CHECK(ScInterruptEnable(handle) == OS_EOK && g_lineOpen);
+    CHECK(ScInterruptRelease(handle) == OS_EOK);
+    __CheckEmpty();
+
+    // A message group with one vector is no line, and keeps the old order.
+    // InterruptConfigure delivers during the enable and checks that no handler
+    // runs. __TestGroups does the same with four vectors.
+    g_messageVectors = 1;
+    CHECK(InterruptGroupCreate(&message, 1, &result) == OS_EOK && result.Count == 1);
+    CHECK(InterruptGroupBind(result.Handle, 0, &resources) == OS_EOK);
+    g_dispatchOnConfigure = 1;
+    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
+    g_dispatchOnConfigure = 0;
+    CHECK(InterruptGroupSetEnabled(result.Handle, 0) == OS_EOK);
+    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    g_messageVectors = 0;
+    __CheckEmpty();
+    g_identityClone = 0;
+    puts("Active lines: the handler runs for a delivery during the enable, a refused enable leaves the group "
+         "off, and message groups keep their order passed");
+}
+
 static void
 __TestOneShotLines(void)
 {
@@ -597,4 +739,5 @@ __TestOneShotLines(void)
     __TestOneShotEndOfHold();
     __TestOneShotDefaultHandler();
     __TestOneShotDdk();
+    __TestActiveLineEnable();
 }

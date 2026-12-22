@@ -92,7 +92,7 @@ __TestRp1ResourcePath(void)
         CHECK(__Rp1BusControl(&child, 700, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage)) == OS_EOK);
         g_failIoDestroy = 1;
         CHECK(Rp1ChildResourcesDestroy(&child) == OS_EBUSY);
-        CHECK(child.Resources.Published.Registers[0].Id == published && g_ioCount == 1);
+        CHECK(child.Resources.Registers[0].Id == published && g_ioCount == 1);
         g_failIoDestroy = 0;
         CHECK(Rp1ChildResourcesDestroy(&child) == OS_EOK);
         CHECK(g_ioCount == 0);
@@ -111,8 +111,8 @@ __TestRp1ResourcePath(void)
     CHECK(__Rp1BusControl(&child, 700, OSIOCTLREQUEST_DEVICE_RESOURCES,
         &resources, sizeof(resources)) == OS_EOOM);
     CHECK(memcmp(&resources, &unchanged, sizeof(resources)) == 0);
-    CHECK(g_ioCount == 1 && child.Resources.Published.Registers[1].Type == DeviceIoInvalid);
-    published = child.Resources.Published.Registers[0].Id;
+    CHECK(g_ioCount == 1 && child.Resources.Registers[1].Type == DeviceIoInvalid);
+    published = child.Resources.Registers[0].Id;
     CHECK(__Rp1BusControl(&child, 700, OSIOCTLREQUEST_DEVICE_RESOURCES,
         &resources, sizeof(resources)) == OS_EOK);
     CHECK(resources.Registers[0].Id == published && g_ioCount == 2);

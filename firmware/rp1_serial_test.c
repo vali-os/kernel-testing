@@ -73,6 +73,7 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/dependency/controller/switch-owner.c"
 #include "../../services/deviced/dependency/controller/reset-owner.c"
 #include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/i2c-owner.c"
 #include "../../services/deviced/dependency/controller/gpio.c"
 #include "../../services/deviced/dependency/consumer/gpio-line.c"
 // No regulator owner is built here, so no line is a regulator's.
@@ -102,6 +103,9 @@ static void __TestRequestEnd(struct DmDependencyConsumer*, struct usched_mtx*, s
 // another child may run inside the driver call of the first one.
 static struct DmDependencyConsumer* g_runningRequests[4];
 static unsigned int                 g_runningRequestCount;
+// The child whose driver is being cleaned up (DmConsumerDriverLost), or NULL. The
+// dependency layer marks it busy itself, unseen by __TestRequestBegin.
+static struct DmDependencyConsumer* g_lostConsumer;
 // Run once by the next driver call, as another job (__TestRequestGate).
 static void                       (*g_duringDriverCall)(void);
 
@@ -243,6 +247,20 @@ usched_mtx_unlock(
     g_busLocks--;
 }
 
+// The device whose driver holds a DMA lease, or UUID_INVALID. The real count is in
+// the registry (core/dma-device.c), which device_provider_test.c covers.
+static uuid_t g_dmaLeaseDevice = UUID_INVALID;
+
+int
+DmDeviceDmaInUse(
+    _In_ uuid_t deviceId)
+{
+    // The registry lock may follow a bus lock, but no caller holds the
+    // dependency lock or an operation lock here.
+    CHECK(!g_dependencyLockHeld && g_operationLockCount == 0);
+    return deviceId != UUID_INVALID && deviceId == g_dmaLeaseDevice;
+}
+
 // A request to a controller driver runs with that controller's operation
 // lock held, and without the dependency lock and any bus lock. A call from
 // a child request runs with that child busy.
@@ -254,6 +272,9 @@ __CheckDriverCallLocks(
     CHECK(__OperationLockHeld(&controller->OperationLock, g_operationLocks, g_operationLockCount));
     if (g_runningRequestCount != 0) {
         CHECK(DmConsumerIsBusy(g_runningRequests[g_runningRequestCount - 1]));
+    }
+    if (g_lostConsumer != NULL) {
+        CHECK(DmConsumerIsBusy(g_lostConsumer));
     }
 }
 
@@ -328,8 +349,11 @@ usched_cnd_notify_all(
 
 // Set RP1_SERIAL_TEST_LOG in the environment to see deviced's log lines.
 // g_errorLines counts the error lines, so a case can tell that a failure was
-// logged.
+// logged. g_waitsLines counts the NOTICE lines that say what a child waits
+// for, and g_releaseLine keeps the last line about a released child.
 static unsigned int g_errorLines;
+static unsigned int g_waitsLines;
+static char         g_releaseLine[128];
 
 void
 OSSysLogWrite(
@@ -341,6 +365,17 @@ OSSysLogWrite(
 
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_errorLines++;
+    }
+    if (strstr(format, "waits for") != NULL) {
+        // The child is marked under the bus lock, and its owners are asked
+        // under the dependency lock.
+        CHECK(level == OSSYSLOGLEVEL_TRACE && g_busLocks == 1 && g_dependencyLockHeld);
+        g_waitsLines++;
+    }
+    if (strstr(format, "has every dependency owner") != NULL) {
+        va_start(arguments, format);
+        vsnprintf(g_releaseLine, sizeof(g_releaseLine), format, arguments);
+        va_end(arguments);
     }
     if (getenv("RP1_SERIAL_TEST_LOG") == NULL) {
         return;
@@ -861,6 +896,10 @@ static struct {
 static unsigned int g_publishedCount;
 static uuid_t       g_nextDeviceId = 100;
 
+// Called for every child on its way to the registry, before it has an ID.
+// Set by the case that registers owners in that moment.
+static void (*g_publishHook)(struct Rp1Child* child);
+
 oserr_t
 DmPublicationAddCopy(
     _InOut_ struct DmPublicationGroup*    group,
@@ -875,6 +914,9 @@ DmPublicationAddCopy(
     CHECK(!g_dependencyLockHeld && g_busLocks == 0);
     CHECK(registration->Bus.Operations == &g_rp1ChildBusOperations && *deviceId == UUID_INVALID);
     CHECK(g_publishedCount < PUBLISHED_MAX);
+    if (g_publishHook != NULL) {
+        g_publishHook(registration->Bus.Context);
+    }
     *deviceId = g_nextDeviceId++;
     g_published[g_publishedCount].DeviceId = *deviceId;
     g_published[g_publishedCount].BindingAllowed = allowBinding;
@@ -988,8 +1030,6 @@ oserr_t Rp1GetDmaDescription(const struct PciDevice* parent, uint32_t childNode,
 oserr_t FdtEnumerateRp1Children(const struct FdtPciHost* host, const struct FdtRp1Range* ranges,
     uint32_t rangeCount, FdtRp1DeviceFn callback, void* context)
 { (void)host; (void)ranges; (void)rangeCount; (void)callback; (void)context; CHECK(0); return OS_ENOTSUPPORTED; }
-oserr_t DmDmaBeginHostStart(uuid_t host) { (void)host; CHECK(0); return OS_ENOTSUPPORTED; }
-void DmDmaEndHostStart(void) { CHECK(0); }
 oserr_t Rp1PciMessagesStart(struct Rp1Runtime* runtime) { (void)runtime; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t Rp1PciMessagesQuiesce(struct Rp1Runtime* runtime) { (void)runtime; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t Rp1PciMessagesStop(struct Rp1Runtime* runtime) { (void)runtime; CHECK(0); return OS_ENOTSUPPORTED; }
@@ -2051,16 +2091,17 @@ __TestUsbControllers(
     CHECK(Rp1BusPublish(&bus.Bus, &bus.Parent, &group) == OS_EOK && g_publishedCount == 6);
     g_clockDeviceId = bus.Clock.DeviceId;
     g_gpioDeviceId = bus.Gpio.DeviceId;
-    CHECK(usb.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(usb.DeviceId));
-    CHECK(secondUsb.Binding == Rp1ChildBindingAllowed && __BindingAllowed(secondUsb.DeviceId));
+    CHECK(usb.Consumer.Binding == DmConsumerBindingWaiting && !__BindingAllowed(usb.DeviceId));
+    CHECK(secondUsb.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(secondUsb.DeviceId));
 
     // The clock block does not release it, the GPIO block does.
     __EnableClocks(&bus);
-    CHECK(usb.Binding == Rp1ChildBindingWaiting);
+    CHECK(usb.Consumer.Binding == DmConsumerBindingWaiting);
     __EnableGpio(&bus);
-    CHECK(usb.Binding == Rp1ChildBindingAllowed);
+    CHECK(usb.Consumer.Binding == DmConsumerBindingAllowed);
     // The UART and the MAC wait for the same blocks and are released with it.
-    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && bus.Mac.Binding == Rp1ChildBindingAllowed);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed &&
+        bus.Mac.Consumer.Binding == DmConsumerBindingAllowed);
     __RunJobs();
     CHECK(g_boundCount == 3 && g_bound[2] == usb.DeviceId);
     __DriverClearLog();
@@ -2100,15 +2141,16 @@ __TestWaitingRelease(
     // a driver. The clock block and the GPIO block are bound with the rest of
     // the group.
     __PublishBus(&bus, &group);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(bus.Uart.DeviceId));
-    CHECK(bus.Mac.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(bus.Mac.DeviceId));
-    CHECK(bus.Clock.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Clock.DeviceId));
-    CHECK(bus.Gpio.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Gpio.DeviceId));
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting && !__BindingAllowed(bus.Uart.DeviceId));
+    CHECK(bus.Mac.Consumer.Binding == DmConsumerBindingWaiting && !__BindingAllowed(bus.Mac.DeviceId));
+    CHECK(bus.Clock.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Clock.DeviceId));
+    CHECK(bus.Gpio.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Gpio.DeviceId));
 
     // The clock block comes first. The UART still misses its pin state, and
     // the MAC the controller of its PHY reset line, so both keep waiting.
     __EnableClocks(&bus);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && bus.Mac.Binding == Rp1ChildBindingWaiting);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting &&
+        bus.Mac.Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(g_jobCount == 0);
 
     // The GPIO block comes last and releases both. A job that could not be
@@ -2116,7 +2158,8 @@ __TestWaitingRelease(
     g_jobsFail = 1;
     __EnableGpio(&bus);
     g_jobsFail = 0;
-    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && bus.Mac.Binding == Rp1ChildBindingWaiting);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting &&
+        bus.Mac.Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(g_jobCount == 0 && g_boundCount == 0);
     CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_DISABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EOK);
@@ -2125,7 +2168,8 @@ __TestWaitingRelease(
     // the children are bound by the jobs, not inside the request.
     CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS) == OS_EOK);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && bus.Mac.Binding == Rp1ChildBindingAllowed);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed &&
+        bus.Mac.Consumer.Binding == DmConsumerBindingAllowed);
     CHECK(g_jobCount == 2 && g_boundCount == 0);
     __RunJobs();
     CHECK(g_boundCount == 2 && g_bound[0] == bus.Uart.DeviceId && g_bound[1] == bus.Mac.DeviceId);
@@ -2140,8 +2184,8 @@ __TestWaitingRelease(
         child->DeviceId = UUID_INVALID;
     }
     CHECK(Rp1BusPublish(&bus.Bus, &bus.Parent, &group) == OS_EOK && g_publishedCount == 8);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
-    CHECK(bus.Mac.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Mac.DeviceId));
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
+    CHECK(bus.Mac.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Mac.DeviceId));
     __EndBus(&bus);
 
     // The other order: the GPIO block first leaves both children waiting for
@@ -2150,10 +2194,12 @@ __TestWaitingRelease(
     __CollectBus(&bus);
     __PublishBus(&bus, &group);
     __EnableGpio(&bus);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting && bus.Mac.Binding == Rp1ChildBindingWaiting);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting &&
+        bus.Mac.Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(g_jobCount == 0);
     __EnableClocks(&bus);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && bus.Mac.Binding == Rp1ChildBindingAllowed);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed &&
+        bus.Mac.Consumer.Binding == DmConsumerBindingAllowed);
     CHECK(g_jobCount == 2);
     __RunJobs();
     CHECK(g_boundCount == 2 && g_bound[0] == bus.Uart.DeviceId && g_bound[1] == bus.Mac.DeviceId);
@@ -2169,14 +2215,118 @@ __TestWaitingRelease(
     CHECK(__Stage(&bus.Gpio, DRIVER, DevicePrepare) == OS_EOK);
     CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
     __PublishBus(&bus, &group);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
-    CHECK(bus.Mac.Binding == Rp1ChildBindingWaiting && !__BindingAllowed(bus.Mac.DeviceId));
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
+    CHECK(bus.Mac.Consumer.Binding == DmConsumerBindingWaiting && !__BindingAllowed(bus.Mac.DeviceId));
     CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    CHECK(bus.Mac.Binding == Rp1ChildBindingAllowed && g_jobCount == 1);
+    CHECK(bus.Mac.Consumer.Binding == DmConsumerBindingAllowed && g_jobCount == 1);
     __RunJobs();
     CHECK(g_boundCount == 1 && g_bound[0] == bus.Mac.DeviceId);
     __EndBus(&bus);
     printf("RP1 children waiting for the clock block and the GPIO block: passed\n");
+}
+
+// The bus of the running case and the blocks that __EnableWhileUnpublished
+// enables.
+static struct __Bus* g_hookBus;
+static int           g_hookEnablesGpio;
+
+// Enables the clock block, and the GPIO block when the case asks for it, while
+// the UART has its mark but no device ID yet.
+static void
+__EnableWhileUnpublished(
+    _In_ struct Rp1Child* child)
+{
+    if (child != &g_hookBus->Uart) {
+        return;
+    }
+
+    CHECK(child->Consumer.Binding == DmConsumerBindingWaiting && child->DeviceId == UUID_INVALID);
+    g_clockDeviceId = g_hookBus->Clock.DeviceId;
+    g_gpioDeviceId = g_hookBus->Gpio.DeviceId;
+    __EnableClocks(g_hookBus);
+    if (g_hookEnablesGpio) {
+        __EnableGpio(g_hookBus);
+    }
+}
+
+// The owners of the UART register while the bus publishes it. A release then
+// finds no device ID, so it queues no job, and the group binds the UART.
+static void
+__TestWaitingDuringPublication(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct DmPublicationGroup group = { 0 };
+    struct __Bus              bus;
+
+    // Both blocks come in time. The MAC is published after that, so it never
+    // waits.
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    g_hookBus = &bus;
+    g_hookEnablesGpio = 1;
+    g_publishHook = __EnableWhileUnpublished;
+    g_waitsLines = 0;
+    g_jobCount = 0;
+    __PublishBus(&bus, &group);
+    CHECK(g_jobCount == 0 && g_waitsLines == 1);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Uart.DeviceId));
+    CHECK(bus.Mac.Consumer.Binding == DmConsumerBindingAllowed && __BindingAllowed(bus.Mac.DeviceId));
+    __EndBus(&bus);
+
+    // Only the clock block comes in time. The UART still misses its pin state
+    // and stays unbound, until the GPIO block releases it with a job.
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    g_hookEnablesGpio = 0;
+    __PublishBus(&bus, &group);
+    g_publishHook = NULL;
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting && !__BindingAllowed(bus.Uart.DeviceId));
+    __EnableGpio(&bus);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed && g_jobCount == 2);
+    __RunJobs();
+    CHECK(g_boundCount == 2 && g_bound[0] == bus.Uart.DeviceId && g_bound[1] == bus.Mac.DeviceId);
+    __EndBus(&bus);
+    printf("RP1 owners registered during the publication: passed\n");
+}
+
+// The callback of the bus releases nothing while the bus shuts down.
+static void
+__TestWaitingWhileShuttingDown(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct DmPublicationGroup group = { 0 };
+    struct __Bus              bus;
+    enum Rp1BusState          state;
+    char                      line[128];
+
+    // Every owner is there, but the binding jobs could not be queued, so the
+    // UART and the MAC still wait.
+    __BuildBus(&bus, nodes);
+    __CollectBus(&bus);
+    g_waitsLines = 0;
+    __PublishBus(&bus, &group);
+    CHECK(g_waitsLines == 2);
+    g_jobsFail = 1;
+    __EnableClocks(&bus);
+    __EnableGpio(&bus);
+    g_jobsFail = 0;
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting && g_jobCount == 0);
+
+    state = bus.Bus.State;
+    bus.Bus.State = Rp1BusRemoving;
+    Rp1WaitingReleaseCallback(&bus.Bus);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting && g_jobCount == 0);
+
+    bus.Bus.State = state;
+    g_releaseLine[0] = '\0';
+    Rp1WaitingReleaseCallback(&bus.Bus);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed && g_jobCount == 2);
+    snprintf(line, sizeof(line), "RP1: %s has every dependency owner, binding its driver", bus.Mac.Firmware.Name);
+    CHECK(!strcmp(g_releaseLine, line));
+    __RunJobs();
+    CHECK(g_boundCount == 2);
+    __EndBus(&bus);
+    printf("RP1 waiting release while the bus shuts down: passed\n");
 }
 
 static unsigned int g_otherBusCalls;
@@ -2516,17 +2666,19 @@ __TestRequestGate(
     CHECK(!DmConsumerIsBusy(&bus.Uart.Consumer));
 
     // DMA preparation does not wait for a busy child: it answers OS_EBUSY
-    // and takes no reference. Once the child is idle it is granted.
+    // and the registry gives the lease back. Once the child is idle it is granted.
     g_dmaRoutesAllowed = 1;
     __GateStartUart();
     CHECK(g_rp1ChildBusOperations.PrepareDma(&bus.Uart, DRIVER, &dma) == OS_EBUSY);
-    CHECK(bus.Uart.Resources.DmaReferences == 0);
     __GateEndUart();
     CHECK(g_rp1ChildBusOperations.PrepareDma(&bus.Uart, DRIVER, &dma) == OS_EOK);
-    CHECK(bus.Uart.Resources.DmaReferences == 1);
-    g_rp1ChildBusOperations.ReleaseDma(&bus.Uart);
-    CHECK(bus.Uart.Resources.DmaReferences == 0);
     g_dmaRoutesAllowed = 0;
+
+    // With a lease held, the stop is refused and the clock keeps running.
+    g_dmaLeaseDevice = bus.Uart.DeviceId;
+    CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EBUSY);
+    CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_driver.Running[CLOCK_UART]);
+    g_dmaLeaseDevice = UUID_INVALID;
 
     // A request woken after the stop of the runtime started is refused, and
     // the UART stays idle.
@@ -2549,6 +2701,16 @@ __TestRequestGate(
     CHECK(Rp1RuntimePrepareRemoval(&bus.Bus) == OS_EBUSY && bus.Bus.State == Rp1BusRunning);
     usched_mtx_unlock(&bus.Bus.Lock);
     __GateEndUart();
+
+    // A DMA lease keeps the runtime as well. The bus asks the registry with
+    // the bus lock held.
+    g_dmaLeaseDevice = bus.Mac.DeviceId;
+    usched_mtx_lock(&bus.Bus.Lock);
+    CHECK(Rp1RuntimePrepareRemoval(&bus.Bus) == OS_EBUSY && bus.Bus.State == Rp1BusRunning);
+    g_dmaLeaseDevice = UUID_INVALID;
+    CHECK(Rp1RuntimePrepareRemoval(&bus.Bus) == OS_EOK);
+    usched_mtx_unlock(&bus.Bus.Lock);
+    bus.Bus.State = Rp1BusRunning;
     __EndBus(&bus);
     printf("RP1 request gate: passed\n");
 }
@@ -2579,7 +2741,6 @@ __TestDmaHost(
     CHECK(g_rp1ChildBusOperations.DescribeDma(&bus.Uart, &uart) == OS_EBUSY);
     CHECK(uart.HostId == 5);
     g_dmaRoutesAllowed = 0;
-    CHECK(bus.Uart.Resources.DmaReferences == 0 && bus.Mac.Resources.DmaReferences == 0);
 }
 
 // The RP1 bus answers a firmware node request with a depth the same way as
@@ -2613,6 +2774,78 @@ __TestFirmwareNodeDepth(
     printf("RP1 firmware node depth: passed\n");
 }
 
+// Asks for the firmware node of a child, with every data byte set, so a byte
+// that the answer did not write is seen.
+static oserr_t
+__ReadFirmwareNode(
+    _In_  struct Rp1Child*                  child,
+    _In_  uint32_t                          depth,
+    _In_  uint32_t                          offset,
+    _In_  size_t                            length,
+    _Out_ struct DeviceFirmwareNodeRequest* request)
+{
+    memset(request, 0, sizeof(*request));
+    request->Depth = depth;
+    request->Offset = offset;
+    memset(&request->Data[0], 0xa5, sizeof(request->Data));
+    return g_rp1ChildBusOperations.Control(child, DRIVER, OSIOCTLREQUEST_FIRMWARE_NODE, request, length);
+}
+
+// What a child gets of the firmware tree: its own node and the nodes below
+// it, in every state of the bus that takes requests. No child is prepared.
+static void
+__TestFirmwareNodeRequest(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus                        bus;
+    struct DeviceFirmwareNodeRequest    request;
+    struct DeviceFirmwareTreeHeader     header;
+    struct DeviceFirmwareTreeNodeHeader record;
+    enum Rp1BusState                    state;
+    unsigned int                        errors;
+    uint32_t                            length;
+
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    CHECK(!DmConsumerIsPrepared(&bus.Mac.Consumer));
+
+    // The deepest set of the MAC holds its PHY and no node beside it, and
+    // starts with the MAC. The UART gets its own node.
+    CHECK(__ReadFirmwareNode(&bus.Mac, DEVICE_FIRMWARE_NODE_MAX_DEPTH, 0, sizeof(request), &request) == OS_EOK);
+    memcpy(&header, &request.Data[0], sizeof(header));
+    CHECK(header.NodeCount == 2);
+    CHECK(__ReadFirmwareNode(&bus.Uart, 1, 0, sizeof(request), &request) == OS_EOK);
+    memcpy(&header, &request.Data[0], sizeof(header));
+    memcpy(&record, &request.Data[sizeof(header)], sizeof(record));
+    CHECK(header.NodeCount == 1 && record.Parent == DEVICE_FIRMWARE_NODE_NO_PARENT);
+    CHECK(!strcmp((const char*)&request.Data[sizeof(header) + sizeof(record)], bus.Uart.Firmware.Name));
+
+    // The rest of the buffer is cleared behind a short window.
+    length = request.Length;
+    CHECK(__ReadFirmwareNode(&bus.Uart, 1, length - 4, sizeof(request), &request) == OS_EOK && request.Count == 4);
+    for (uint32_t i = 4; i < sizeof(request.Data); i++) {
+        CHECK(request.Data[i] == 0);
+    }
+
+    // A buffer of another size and an offset past the end are refused, and
+    // each refusal is logged.
+    errors = g_errorLines;
+    CHECK(__ReadFirmwareNode(&bus.Uart, 0, 0, sizeof(request) - 1, &request) == OS_EINVALPARAMS);
+    CHECK(g_errorLines >= errors + 1);
+    CHECK(__ReadFirmwareNode(&bus.Uart, 1, length + 1, sizeof(request), &request) == OS_EINVALPARAMS);
+
+    // The node is only read, so it is answered while the removal of the bus is
+    // prepared. A bus whose stop has started takes no request.
+    state = bus.Bus.State;
+    bus.Bus.State = Rp1BusRemoving;
+    CHECK(__ReadFirmwareNode(&bus.Mac, 0, 0, sizeof(request), &request) == OS_EOK);
+    bus.Bus.State = Rp1BusStopping;
+    CHECK(__ReadFirmwareNode(&bus.Mac, 0, 0, sizeof(request), &request) == OS_EBUSY);
+    bus.Bus.State = state;
+    __EndBus(&bus);
+    printf("RP1 firmware node request: passed\n");
+}
+
 /*
  * The cleanup after a driver whose process ended (__Rp1BusDriverLost in
  * bus/rp1/child.c). The device manager calls it once per child, with no lock
@@ -2628,7 +2861,9 @@ __LostRun(
 {
     CHECK(g_rp1ChildBusOperations.DriverLost != NULL);
     CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_operationLockCount == 0);
+    g_lostConsumer = &child->Consumer;
     g_rp1ChildBusOperations.DriverLost(child);
+    g_lostConsumer = NULL;
     CHECK(!g_dependencyLockHeld && g_busLocks == 0 && g_operationLockCount == 0);
     CHECK(!DmConsumerIsBusy(&child->Consumer));
 }
@@ -2727,14 +2962,14 @@ __TestDriverLost(
     CHECK(g_sourceRelease.Closes == 2 && !Rp1RuntimeChildHoldsSource(&bus.Uart));
     __CheckUnchanged(&bus, &bus.Uart);
 
-    // Should a DMA reference be left, the clock and the pins stay, as DMA
+    // Should a DMA lease be left, the clock and the pins stay, as DMA
     // may still need them, and that is logged.
     CHECK(__Stage(&bus.Uart, DRIVER, DevicePrepare) == OS_EOK);
-    bus.Uart.Resources.DmaReferences = 1;
+    g_dmaLeaseDevice = bus.Uart.DeviceId;
     errors = g_errorLines;
     __LostRun(&bus.Uart);
     CHECK(DmConsumerIsPrepared(&bus.Uart.Consumer) && g_errorLines > errors);
-    bus.Uart.Resources.DmaReferences = 0;
+    g_dmaLeaseDevice = UUID_INVALID;
     __LostRun(&bus.Uart);
     __CheckUnchanged(&bus, &bus.Uart);
     g_sourceRelease.Allowed = 0;
@@ -2752,6 +2987,18 @@ __TestDriverLost(
     CHECK(__Stage(&bus.Uart, DRIVER, DeviceStop) == OS_EOK);
     CHECK(g_driver.Stops[CLOCK_UART] == stops && g_driver.Running[CLOCK_UART]);
     CHECK(bus.Clock.Consumer.Controller == NULL && !__Registered(bus.Clock.Firmware.NodeOffset));
+    // The plan of the clock block holds only fixed entries, so its preparation
+    // holds nothing that DMA or an interrupt could need. A lease keeps neither
+    // a stop nor the cleanup after a lost driver from ending it.
+    g_dmaLeaseDevice = bus.Clock.DeviceId;
+    CHECK(__Stage(&bus.Clock, DRIVER, DevicePrepare) == OS_EOK && DmConsumerIsPrepared(&bus.Clock.Consumer));
+    CHECK(__Stage(&bus.Clock, DRIVER, DeviceStop) == OS_EOK && bus.Clock.Consumer.Preparation == NULL);
+    CHECK(__Stage(&bus.Clock, DRIVER, DevicePrepare) == OS_EOK);
+    errors = g_errorLines;
+    __LostRun(&bus.Clock);
+    CHECK(bus.Clock.Consumer.Preparation == NULL && g_errorLines == errors);
+    g_dmaLeaseDevice = UUID_INVALID;
+
     // The clock block keeps nothing of its driver, so the end of the bus
     // only stops it again as the real driver would have. The clock was
     // left running by the ended driver.
@@ -2790,9 +3037,9 @@ __TestGpioLine(
     // The pin states alone do not release the UART.
     CHECK(__Stage(&bus.Gpio, DRIVER, DevicePrepare) == OS_EOK);
     CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingWaiting);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(__Controller(&bus.Gpio, DRIVER, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    CHECK(bus.Uart.Binding == Rp1ChildBindingAllowed);
+    CHECK(bus.Uart.Consumer.Binding == DmConsumerBindingAllowed);
     __RunJobs();
     gpio = bus.Gpio.Consumer.Controller;
     users = gpio->GpioUsers;
@@ -2862,6 +3109,7 @@ main(
     __TestRequestGate(&nodes);
     __TestDmaHost(&nodes);
     __TestFirmwareNodeDepth(&nodes);
+    __TestFirmwareNodeRequest(&nodes);
     __TestDriverLost(&nodes);
     __TestFailedPinRequests(&nodes);
     __TestFailedDriver(&nodes);
@@ -2870,6 +3118,8 @@ main(
     __TestControllerRequests(&nodes);
     __TestGpioControllerRequests(&nodes);
     __TestWaitingRelease(&nodes);
+    __TestWaitingDuringPublication(&nodes);
+    __TestWaitingWhileShuttingDown(&nodes);
     __TestUsbControllers(&nodes);
     __TestCrossBusWaitingRelease(&nodes);
     __TestRemoval(&nodes);

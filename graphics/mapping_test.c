@@ -19,8 +19,8 @@ __OpenClient(
 {
     struct __Client client = { .Caller = { identity, identity * 10 } };
 
-    assert(GraphicsSessionOpen(service, &client.Caller, 1, 1,
-        GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS, &client.Session) == OS_EOK);
+    assert(GraphicsSessionOpen(service, &client.Caller, 1, GRAPHICS_COMMON_VERSION,
+        GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS, &client.Session, &(GrantToken_t) { 0 }) == OS_EOK);
     return client;
 }
 
@@ -547,7 +547,8 @@ __CloseAndDisconnect(void)
     assert(GraphicsServiceDisconnect(service, second.Caller.Endpoint) == OS_EDEVFAULT);
     assert(GraphicsSessionQuery(service, &second.Caller, &second.Session,
         &sessionInfo) == OS_EOK && sessionInfo.Closing);
-    assert(GraphicsSessionOpen(service, &second.Caller, 1, 1, 0, &unused) == OS_EBUSY);
+    assert(GraphicsSessionOpen(service, &second.Caller, 1, GRAPHICS_COMMON_VERSION, 0, &unused,
+        &(GrantToken_t) { 0 }) == OS_EBUSY);
     assert(backend.Gpu.LiveMappings == 2 && backend.Memory.LiveBuffers == 2);
     backend.Gpu.FailUnbind = false;
     assert(GraphicsServiceCollect(service) == OS_EOK);
@@ -686,7 +687,7 @@ __InvalidMemoryConfiguration(void)
     struct GraphicsService* service = NULL;
 
     // A mapping always binds buffer storage, so memory needs storage callbacks.
-    assert(GraphicsServiceCreate(&info, &operations, &service) == OS_EINVALPARAMS);
+    assert(GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &service) == OS_EINVALPARAMS);
 
     // Both memory callbacks are required.
     info.Resources.MaxBuffers = 1;
@@ -696,7 +697,7 @@ __InvalidMemoryConfiguration(void)
     operations.Storage = &g_graphicsTestStorage;
     operations.Jobs = &g_graphicsTestJobs;
     operations.Memory = &partial;
-    assert(GraphicsServiceCreate(&info, &operations, &service) == OS_EINVALPARAMS);
+    assert(GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &service) == OS_EINVALPARAMS);
     assert(service == NULL);
 }
 
@@ -714,10 +715,11 @@ __WithoutMemoryCallbacks(void)
 
     assert(GraphicsTestCreate(&backend, 71, &service) == OS_EOK);
     assert(GraphicsServiceFeatures(service) == GRAPHICS_FEATURE_BUFFERS);
-    assert(GraphicsSessionOpen(service, &client.Caller, 1, 1,
-        GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS, &client.Session) == OS_ENOTSUPPORTED);
-    assert(GraphicsSessionOpen(service, &client.Caller, 1, 1,
-        GRAPHICS_FEATURE_BUFFERS, &client.Session) == OS_EOK);
+    assert(GraphicsSessionOpen(service, &client.Caller, 1, GRAPHICS_COMMON_VERSION,
+        GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS, &client.Session,
+        &(GrantToken_t) { 0 }) == OS_ENOTSUPPORTED);
+    assert(GraphicsSessionOpen(service, &client.Caller, 1, GRAPHICS_COMMON_VERSION,
+        GRAPHICS_FEATURE_BUFFERS, &client.Session, &(GrantToken_t) { 0 }) == OS_EOK);
     buffer = __CreateBuffer(service, &client, 1, 64);
 
     assert(GraphicsMappingCreate(service, &client.Caller, &client.Session,

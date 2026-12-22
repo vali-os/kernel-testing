@@ -10,6 +10,7 @@
 #include <ctt_graphics_v3d_service.h>
 #include <drm-uapi/v3d_drm.h>
 #include <v3d_vali.h>
+#include <v3d_vali_convert.h>
 #include <graphics/shm_storage.h>
 #include <graphics/v3d_protocol.h>
 #include <os/memory.h>
@@ -57,6 +58,9 @@ __CreateContext(
     uint32_t* context;
 
     backend->CreateCalls++;
+    if (backend->FailCreate) {
+        return OS_EOOM;
+    }
     context = malloc(sizeof(*context));
     if (context == NULL) {
         return OS_EOOM;
@@ -209,7 +213,7 @@ __CreateHardwareService(void)
     }
     assert(GraphicsV3dBackendState(g_v3dTest.Hardware) == GraphicsV3dDeviceRunning);
     operations = GraphicsV3dBackendCallbacks(g_v3dTest.Hardware);
-    status = GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
+    status = GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &g_v3dTest.Service);
     if (status != OS_EOK) {
         return status;
     }
@@ -254,7 +258,7 @@ __CreateV3dService(
     g_v3dTest.Gpu.JobTicks = __V3D_JOB_TICKS;
     operations = GraphicsV3dDoubleBackend(&g_v3dTest.Gpu, GraphicsShmStorageOperations());
     g_v3dTest.Gpu.Test.Storage = operations.Storage;
-    status = GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
+    status = GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &g_v3dTest.Service);
     if (status != OS_EOK) {
         return status;
     }
@@ -307,7 +311,7 @@ __CreateService(
         operations.Storage = &g_storageWithoutImport;
     }
     g_v3dTest.Backend.Storage = operations.Storage;
-    return GraphicsServiceCreate(&info, &operations, &g_v3dTest.Service);
+    return GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &g_v3dTest.Service);
 }
 
 /*
@@ -315,6 +319,28 @@ __CreateService(
  * below, so these run between the service and the wire. They write the
  * wrong answers that ReplyFault asks for.
  */
+int
+__real_ctt_graphics_open_response(
+    _In_    struct gracht_message*         message,
+    _In_    oserr_t                        status,
+    _In_    struct ctt_graphicssessionref* session,
+    _In_    struct sys_grant_token*        token);
+
+int
+__wrap_ctt_graphics_open_response(
+    _In_    struct gracht_message*         message,
+    _In_    oserr_t                        status,
+    _In_    struct ctt_graphicssessionref* session,
+    _In_    struct sys_grant_token*        token)
+{
+    struct sys_grant_token reply = *token;
+
+    if (status == OS_EOK && g_v3dTest.ReplyFault == V3DTestReplyBadSessionToken) {
+        reply.version++;
+    }
+    return __real_ctt_graphics_open_response(message, status, session, &reply);
+}
+
 int
 __real_ctt_graphics_create_mapping_response(
     _In_    struct gracht_message*          message,
@@ -521,6 +547,26 @@ V3DTestNow(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
+/**
+ * What the cleanup job of the V3D module does: give the ID of each closed
+ * session handle to the service. An ID of a session that closed first names
+ * none, and a session with jobs stays closing.
+ */
+static void
+__EndClosedSessions(void)
+{
+    uuid_t  resourceID;
+    oserr_t status;
+
+    while (GraphicsHandleHostRead(&resourceID, 1) != 0) {
+        status = GraphicsProtocolSessionHandleClosed(g_v3dTest.Server, resourceID);
+        assert(status == OS_EOK || status == OS_ENOENT || status == OS_EBUSY);
+        if (status != OS_ENOENT) {
+            g_v3dTest.SessionsEndedByHandle++;
+        }
+    }
+}
+
 /** Handle the server events that arrive within timeoutMs, as the service group. */
 static void
 __PumpServer(
@@ -531,12 +577,16 @@ __PumpServer(
     int count;
     int i;
 
+    // A handle that was closed before a request was sent may end its session
+    // before the service sees the request, so it does here.
     previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    __EndClosedSessions();
     count = epoll_wait(gracht_server_get_aio_handle(g_v3dTest.Server), events, 8, timeoutMs);
     assert(count >= 0 || errno == EINTR);
     for (i = 0; i < count; i++) {
         assert(gracht_server_handle_event(g_v3dTest.Server, events[i].data.fd, events[i].events) == 0);
     }
+    __EndClosedSessions();
     GraphicsShmHostSwitchGroup(previous);
 }
 
@@ -547,7 +597,7 @@ __Progress(void)
     uuid_t previous;
 
     previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
-    V3DTestBackend()->Now = V3DTestNow();
+    V3DTestBackend()->Now = V3DTestNow() + g_v3dTest.ServiceAheadNs;
     if (__IsHardwareKind(g_v3dTest.Kind)) {
         // What the module does: the interrupt event, then the timer job.
         if (g_v3dTest.Mode == V3DTestDeviceRunning) {
@@ -593,6 +643,21 @@ __Exchange(
     abort();
 }
 
+/** Run the device until every job has ended, for the kinds with a test backend. */
+static void
+__EndJobs(void)
+{
+    enum V3DTestDeviceMode mode = g_v3dTest.Mode;
+    uint32_t               i;
+
+    g_v3dTest.Mode = V3DTestDeviceRunning;
+    for (i = 0; i < __MAX_SETTLE_TICKS && V3DTestBackend()->Execution.LiveJobs > 0; i++) {
+        __Progress();
+    }
+    assert(V3DTestBackend()->Execution.LiveJobs == 0);
+    g_v3dTest.Mode = mode;
+}
+
 static int
 __TransportPrepare(
     _In_    void*                   data,
@@ -601,6 +666,9 @@ __TransportPrepare(
     (void)data;
     (void)message;
     g_v3dTest.Calls++;
+    if (g_v3dTest.EndJobsAtCall > 0 && --g_v3dTest.EndJobsAtCall == 0) {
+        __EndJobs();
+    }
     if (g_v3dTest.FailPrepares > 0) {
         g_v3dTest.FailPrepares--;
         errno = ECONNRESET;
@@ -609,13 +677,41 @@ __TransportPrepare(
     return 0;
 }
 
+/**
+ * Wait for a reply while the service does nothing. This is the wait of the
+ * Vali transport (v3d_vali_link_await in v3d_vali_transport.c).
+ * @return 0, or -1 with errno ETIMEDOUT once the time limit has passed.
+ */
+static int
+__AwaitSilentService(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _In_    uint64_t                       deadline)
+{
+    uint64_t now = V3DTestNow();
+    uint32_t timeoutMs;
+
+    g_v3dTest.SilentMessage = *context;
+    if (g_v3dTest.SilentWaitNs != 0 && deadline > now + g_v3dTest.SilentWaitNs) {
+        deadline = now + g_v3dTest.SilentWaitNs;
+    }
+    assert(v3d_vali_timeout_until(deadline, &timeoutMs) == 0);
+    return gracht_client_await_timeout(client, context, 0, timeoutMs);
+}
+
 static int
 __TransportAwait(
     _In_    void*                          data,
     _In_    gracht_client_t*               client,
-    _In_    struct gracht_message_context* context)
+    _In_    struct gracht_message_context* context,
+    _In_    uint64_t                       deadline)
 {
     (void)data;
+    g_v3dTest.ReplyDeadline = deadline;
+    if (g_v3dTest.SilentCalls > 0 && g_v3dTest.SkipReplies == 0) {
+        g_v3dTest.SilentCalls--;
+        return __AwaitSilentService(client, context, deadline);
+    }
     if (g_v3dTest.IncompleteReplies > 0) {
         // Report success without running the server. The reply is missing.
         g_v3dTest.IncompleteReplies--;
@@ -676,7 +772,9 @@ static void
 __Disconnected(
     _In_    gracht_conn_t endpoint)
 {
-    GraphicsProtocolDisconnected(endpoint);
+    // Not passed on to the service. The Vali link gives a server no notice
+    // of a client that is gone, so only the session handle may end a session.
+    (void)endpoint;
     g_v3dTest.Disconnects++;
 }
 
@@ -802,6 +900,7 @@ V3DTestOpen(
     transport.client = device->Client;
     transport.ops = &g_transport;
     transport.data = device;
+    transport.state = g_v3dTest.PassedState;
     device->Fd = v3d_vali_device_open_transport(&transport);
     if (device->Fd >= 0) {
         assert(v3d_vali_device_references(device->Fd, &device->Session, &device->Context) == 0);
@@ -851,6 +950,12 @@ V3DTestSettle(void)
         __PumpServer(0);
     }
     assert(V3DTestBackend()->Execution.LiveJobs == 0);
+}
+
+void
+V3DTestServe(void)
+{
+    __PumpServer(10);
 }
 
 void

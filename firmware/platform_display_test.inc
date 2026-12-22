@@ -15,6 +15,8 @@
 static unsigned int g_fakeStopDisplays;
 // Wire checks of the libddk wrapper, see __CheckStopWire.
 static unsigned int g_stopWireChecks;
+// The last log line, defined in platform_bus_test.c.
+static char         g_logLast[256];
 
 int
 ctt_firmware_stop_display(gracht_client_t* client, struct gracht_message_context* context,
@@ -153,7 +155,7 @@ __DisplayStopBoard(struct PlatformBus* bus, const char* scalerCompatible)
     CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
     __ControllerJobsReset();
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(scaler->Binding == PlatformBindingAllowed);
+    CHECK(scaler->Consumer.Binding == DmConsumerBindingAllowed);
     __ControllerJobsRun();
     CHECK(__Stage(scaler, DevicePrepare) == OS_EOK);
     CHECK(g_fakeController.Clocks[4] == 1);
@@ -309,14 +311,14 @@ __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const
     CHECK(dvp != NULL && mailbox != NULL && hdmi[0] != NULL && hdmi[1] != NULL);
     node = dvp->Firmware.FirmwareNode;
     // The dvp node itself names only a fixed clock, so it waits for nothing.
-    CHECK(dvp->Binding == PlatformBindingAllowed && DmDeviceIsBindable(dvp->DeviceId));
+    CHECK(dvp->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(dvp->DeviceId));
 
     // Each HDMI node names the dvp node twice, its clock before its reset,
     // and neither has an owner yet.
     for (int i = 0; i < 2; i++) {
         __DvpPlanEntries(hdmi[i], node, &count, &missing, &clockFirst);
         CHECK(count == 2 && missing == 2 && clockFirst);
-        CHECK(hdmi[i]->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(hdmi[i]->DeviceId));
+        CHECK(hdmi[i]->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(hdmi[i]->DeviceId));
     }
 
     // The firmware clocks get their owner. Only the dvp entries are left.
@@ -330,17 +332,19 @@ __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     memset(&g_manifest, 0, sizeof(g_manifest));
     for (int i = 0; i < 2; i++) {
-        CHECK(hdmi[i]->Binding == PlatformBindingWaiting);
+        CHECK(hdmi[i]->Consumer.Binding == DmConsumerBindingWaiting);
         CHECK(DmConsumerWaitingCheck(&hdmi[i]->Consumer, DmWaitingLogNone));
     }
 
     // The clock kind alone, then the reset kind alone, keep them waiting.
     CHECK(__Stage(dvp, DevicePrepare) == OS_EOK);
     CHECK(DeviceControllerEnable(dvp->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(hdmi[0]->Binding == PlatformBindingWaiting && hdmi[1]->Binding == PlatformBindingWaiting);
+    CHECK(hdmi[0]->Consumer.Binding == DmConsumerBindingWaiting &&
+        hdmi[1]->Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(DeviceControllerDisable(dvp->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     CHECK(DeviceControllerEnable(dvp->DeviceId, DEVICE_CONTROLLER_RESET) == OS_EOK);
-    CHECK(hdmi[0]->Binding == PlatformBindingWaiting && hdmi[1]->Binding == PlatformBindingWaiting);
+    CHECK(hdmi[0]->Consumer.Binding == DmConsumerBindingWaiting &&
+        hdmi[1]->Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(g_controllerJobCount == 0);
 
     // With both kinds the HDMI nodes are released and handed to their
@@ -349,7 +353,7 @@ __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const
     for (int i = 0; i < 2; i++) {
         __DvpPlanEntries(hdmi[i], node, &count, &missing, &clockFirst);
         CHECK(count == 2 && missing == 0);
-        CHECK(hdmi[i]->Binding == PlatformBindingAllowed);
+        CHECK(hdmi[i]->Consumer.Binding == DmConsumerBindingAllowed);
     }
     CHECK(g_controllerJobCount == 2);
     __ControllerJobsRun();
@@ -360,6 +364,64 @@ __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
     CHECK(mailbox->Consumer.Controller == NULL && dvp->Consumer.Controller == NULL);
+}
+
+// The I2C controller that reads the description of the monitor on HDMI0 (ddc0)
+// works as an I2C controller for deviced. Nothing depends on it yet: deviced
+// does not read the "ddc" property of the HDMI nodes, so no plan of the board
+// names an I2C controller, and enabling the kind releases no device. The
+// decode of "ddc" (part B of stage 1c in docs/display-modes-hotplug-design.md)
+// changes that, and must change this test with it.
+static void
+__DdcControllerBoard(struct PlatformBus* bus, const char* ddcName, const char* hdmi0Compatible)
+{
+    struct PlatformEntry*        ddc = __EntryNamed(bus, ddcName);
+    struct PlatformEntry*        hdmi = __FindCompatible(bus, hdmi0Compatible);
+    struct FdtPlatformDependency dependency = { .Kind = FdtPlatformI2c, .Property = "ddc" };
+    struct DmDependencyConsumer  consumer;
+    char                         waits[96];
+
+    CHECK(hdmi != NULL && ddc->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(ddc->DeviceId));
+    for (struct PlatformEntry* entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
+            CHECK(entry->Consumer.Plan[i].Kind != FdtPlatformI2c);
+        }
+    }
+
+    // A made-up device whose plan names the controller waits for it, and the
+    // log line names the kind.
+    dependency.NodeOffset = ddc->Firmware.FirmwareNode;
+    consumer = ddc->Consumer;
+    consumer.Plan = &dependency;
+    consumer.PlanCount = 1;
+    snprintf(waits, sizeof(waits), "waits for I2C controller %s before", ddcName);
+    __TestLock(bus);
+    CHECK(DmConsumerWaitingCheck(&consumer, DmWaitingLogNotice));
+    __TestUnlock(bus);
+    CHECK(strstr(g_logLast, waits) != NULL);
+
+    // The driver of the controller must have prepared it.
+    __ControllerJobsReset();
+    CHECK(DeviceControllerEnable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+    CHECK(__Stage(ddc, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(ddc->Consumer.Controller->I2cNode == ddc->Firmware.FirmwareNode);
+    __TestLock(bus);
+    CHECK(!DmConsumerWaitingCheck(&consumer, DmWaitingLogNone));
+    __TestUnlock(bus);
+
+    // The HDMI node still waits for its other controllers, and no device was
+    // handed to a driver.
+    CHECK(hdmi->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 0);
+
+    // An enabled controller cannot be stopped. Disabled, its owner is gone.
+    CHECK(__Stage(ddc, DeviceStop) == OS_EBUSY);
+    CHECK(DeviceControllerDisable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(ddc->Consumer.Controller == NULL);
+    __TestLock(bus);
+    CHECK(DmConsumerWaitingCheck(&consumer, DmWaitingLogNone));
+    __TestUnlock(bus);
+    CHECK(__Stage(ddc, DeviceStop) == OS_EOK);
 }
 
 // The V3D node names the pm node for its power domain and its reset. No code
@@ -381,7 +443,7 @@ __PmControllerBoard(struct PlatformBus* bus, const char* v3dCompatible, const ch
 
     CHECK(v3d != NULL && pm != NULL && mailbox != NULL);
     node = pm->Firmware.FirmwareNode;
-    CHECK(pm->Binding == PlatformBindingAllowed && DmDeviceIsBindable(pm->DeviceId));
+    CHECK(pm->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(pm->DeviceId));
 
     // Power domain 1, then firmware clock 5, then reset 0.
     CHECK(v3d->Consumer.PlanStatus == OS_EOK && v3d->Consumer.PlanCount == 3);
@@ -392,7 +454,7 @@ __PmControllerBoard(struct PlatformBus* bus, const char* v3dCompatible, const ch
     CHECK(clock != NULL && FdtCompatible(&clock->View, "raspberrypi,firmware-clocks"));
     CHECK(plan[2].Kind == FdtPlatformReset && plan[2].NodeOffset == node && plan[2].Arguments[0] == 0);
     CHECK(DmDependencyFindOwner(&plan[0]) == NULL && DmDependencyFindOwner(&plan[2]) == NULL);
-    CHECK(v3d->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(v3d->DeviceId));
+    CHECK(v3d->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(v3d->DeviceId));
 
     // The firmware clock gets its owner. Only the pm entries are left.
     memset(&g_fakeController, 0, sizeof(g_fakeController));
@@ -405,7 +467,7 @@ __PmControllerBoard(struct PlatformBus* bus, const char* v3dCompatible, const ch
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     memset(&g_manifest, 0, sizeof(g_manifest));
     CHECK(DmDependencyFindOwner(&plan[1]) != NULL);
-    CHECK(v3d->Binding == PlatformBindingWaiting);
+    CHECK(v3d->Consumer.Binding == DmConsumerBindingWaiting);
     // Other devices that waited for firmware clocks are handed over first.
     __ControllerJobsRun();
     __ControllerJobsReset();
@@ -414,15 +476,15 @@ __PmControllerBoard(struct PlatformBus* bus, const char* v3dCompatible, const ch
     // waiting.
     CHECK(__Stage(pm, DevicePrepare) == OS_EOK);
     CHECK(DeviceControllerEnable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
-    CHECK(v3d->Binding == PlatformBindingWaiting);
+    CHECK(v3d->Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(DeviceControllerDisable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
     CHECK(DeviceControllerEnable(pm->DeviceId, DEVICE_CONTROLLER_RESET) == OS_EOK);
-    CHECK(v3d->Binding == PlatformBindingWaiting && g_controllerJobCount == 0);
+    CHECK(v3d->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 0);
 
     // With both kinds the V3D is released and handed to its driver.
     CHECK(DeviceControllerEnable(pm->DeviceId, DEVICE_CONTROLLER_POWER_DOMAIN) == OS_EOK);
     CHECK(DmDependencyFindOwner(&plan[0]) != NULL && DmDependencyFindOwner(&plan[2]) != NULL);
-    CHECK(v3d->Binding == PlatformBindingAllowed && g_controllerJobCount == 1);
+    CHECK(v3d->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 1);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(v3d->DeviceId));
 

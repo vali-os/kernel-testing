@@ -1,5 +1,6 @@
 // Exercise the shared legacy completion path with failures at ownership steps.
 #include "../modules/serial/usb/common/manager.c"
+#include "usb_pipe_none.inc"
 #include "../librt/libds/list.c"
 #include <stdio.h>
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)

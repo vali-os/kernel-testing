@@ -193,8 +193,10 @@ AcpiInterruptsRelease(struct AcpiBusDevice* device)
     CHECK(0);
 }
 
-void DmDependencyLock(void) { CHECK(0); }
-void DmDependencyUnlock(void) { CHECK(0); }
+// A stop takes the dependency lock for the controller field of its device.
+static int g_dependencyLocked;
+void DmDependencyLock(void) { CHECK(!g_dependencyLocked); g_dependencyLocked = 1; }
+void DmDependencyUnlock(void) { CHECK(g_dependencyLocked); g_dependencyLocked = 0; }
 void DmControllerEnd(struct DmDependencyConsumer* consumer) { (void)consumer; CHECK(0); }
 
 /******************************************************************************
@@ -362,7 +364,6 @@ __TestDescription(void)
     // A context that bus.c has not filled in has no DMA.
     CHECK(g_acpiDeviceOperations.DescribeDma(&device, &description) == OS_ENOTSUPPORTED);
     CHECK(g_acpiDeviceOperations.PrepareDma(&device, 500, &description) == OS_ENOTSUPPORTED);
-    CHECK(g_acpiDeviceOperations.ReleaseDma == NULL);
 
     __Answer(OS_EOK, ACPI_PCI_DMA_DIRECT, 0, LIMIT_40_BITS);
     AcpiBusDmaResolve(&node, &device.Dma);

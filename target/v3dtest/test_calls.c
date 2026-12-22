@@ -167,15 +167,16 @@ V3dCallGetDevice(
 
 oserr_t
 V3dCallOpen(
-    _InOut_ struct V3dTestRun* run,
-    _In_    uint64_t           features)
+    _InOut_ struct V3dTestRun*      run,
+    _In_    uint64_t                features,
+    _Out_   struct sys_grant_token* tokenOut)
 {
     union V3dTestMessage message;
     oserr_t              answer;
     oserr_t              status;
 
     __Prepare(run, &message);
-    if (ctt_graphics_open(__Client(run), &message.Base, run->Device.DeviceId, run->Device.CommonVersion,
+    if (ctt_graphics_open(__Client(run), &message.Base, run->Device.DeviceId, V3D_TEST_COMMON_VERSION,
             features) != 0) {
         return __SendFailed(run, "open");
     }
@@ -183,7 +184,7 @@ V3dCallOpen(
     if (status != OS_EOK) {
         return status;
     }
-    if (ctt_graphics_open_result(__Client(run), &message.Base, &answer, &run->Session) != 0) {
+    if (ctt_graphics_open_result(__Client(run), &message.Base, &answer, &run->Session, tokenOut) != 0) {
         return __ReadFailed(run, "open", &message.Base);
     }
     return answer;

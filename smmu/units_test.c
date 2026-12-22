@@ -829,10 +829,11 @@ __Resolve(
     _In_  uint16_t         requesterId,
     _Out_ DMAIOMMURoute_t* routeOut)
 {
-    oserr_t status;
+    const OSDmaRequester_t requester = { .Kind = DMA_REQUESTER_PCI, .Segment = 1, .Id = requesterId };
+    oserr_t                status;
 
     *routeOut = g_untouched;
-    status = ArchIommuResolvePci(1, requesterId, routeOut);
+    status = ArchIommuResolvePci(&requester, routeOut);
     if (status != OS_EOK) {
         assert(memcmp(routeOut, &g_untouched, sizeof(*routeOut)) == 0);
     }
@@ -844,6 +845,10 @@ __Resolve(
 static void
 TestResolveStartedUnit(void)
 {
+    // The function 01:01.0 behind the bridge 00:02.0.
+    const OSDmaRequester_t behindBridge = {
+        .Kind = DMA_REQUESTER_PCI, .Segment = 1, .Id = 0x0108, .PathLength = 2, .Path = { 0x10, 0x08 }
+    };
     DMAIOMMURoute_t route;
     uint32_t        first;
     uint32_t        second;
@@ -866,6 +871,12 @@ TestResolveStartedUnit(void)
     g_unitLimit = 0xFFFFFFFULL;
     assert(__Resolve(0x0108, &route) == OS_EOK);
     assert(route.AddressLimit == 0xFFFFFFFULL);
+
+    // A path changes nothing.
+    route = g_untouched;
+    assert(ArchIommuResolvePci(&behindBridge, &route) == OS_EOK);
+    assert(g_lookupSegment == 1 && g_lookupRequester == 0x0108);
+    assert(route.Unit == (DMAIOMMUUnit_t*)&g_backendAnchors[1] && route.HardwareID == 0x210);
     assert(g_errors == 0 && g_warnings == 0);
 }
 
@@ -924,11 +935,13 @@ TestResolveRefusals(void)
     assert(__Resolve(0x0100, &route) == OS_EINVALPARAMS);
     assert(g_errors == 2);
 
-    // A missing output is refused before anything else.
+    // A missing requester or output is refused before anything else.
     g_unitLimitStatus = OS_EOK;
-    assert(ArchIommuResolvePci(1, 0x0100, NULL) == OS_EINVALPARAMS);
+    assert(ArchIommuResolvePci(NULL, &route) == OS_EINVALPARAMS);
+    assert(ArchIommuResolvePci(&(OSDmaRequester_t) { .Kind = DMA_REQUESTER_PCI, .Segment = 1, .Id = 0x0100 },
+                               NULL) == OS_EINVALPARAMS);
     assert(ArmSMMUUnitsResolvePci(1, 0x0100, NULL) == OS_EINVALPARAMS);
-    assert(g_errors == 4);
+    assert(g_errors == 5);
 }
 
 // Only a started unit gives a route. Pending, skipped and failed units do not.

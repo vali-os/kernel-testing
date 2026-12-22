@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Test the x86 IOMMU unit list (kernel/arch/x86/iommu/units.c) on the host.
+
+The unit list runs with the real DMAR decoder, the real VT-d backend on the
+register model of backend_test.py, the real shared boot unit list and the x86
+hooks in components/iommu.c and components/acpi-pci.c. The production sources
+and the tests are copied into a temporary tree, so a mutation never touches the
+working tree. The test is built with the address and undefined behaviour
+sanitizers and -Werror, once with VALI_X86_IOMMU and once without. Then units.c
+and both hook files are compiled for amd64-uml-vali with the kernel's flags, and
+units.h is checked on its own. The hook file iommu.c is also compiled for i386,
+where the option does not exist.
+
+--mutation-check breaks the unit list and the hooks in copies, one change at a
+time. A copy counts as rejected only when the test stops at an assertion, with
+no sanitizer report.
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+
+import backend_test
+
+ROOT = backend_test.ROOT
+UNITS = Path("kernel/arch/x86/iommu/units.c")
+HOOKS = Path("kernel/arch/x86/components/iommu.c")
+SEGMENT_HOOK = Path("kernel/arch/x86/components/acpi-pci.c")
+BOOT_UNITS = Path("kernel/memory/dma/iommu/boot-units.c")
+OPTION = "-DVALI_X86_IOMMU"
+# What the test builds next to the files that backend_test.py copies.
+EXTRA_FILES = (UNITS, Path("kernel/arch/x86/iommu/units.h"), Path("kernel/arch/x86/iommu/dmar.c"),
+               Path("kernel/arch/x86/iommu/dmar.h"), HOOKS, SEGMENT_HOOK, BOOT_UNITS,
+               Path("kernel/memory/dma/iommu/faults.h"), Path("kernel/memory/dma/iommu/start.h"),
+               Path("testing/iommu/boot_units_fakes.inc"), Path("testing/vtd/units_test.c"))
+# Calls that units_test.c sends to the register model or to a plain window.
+WRAPPED = ("SystemMemoryReleaseAllocation", "LogAppendMessage", "X86MapDevice", "VTDTestRead32",
+           "VTDTestRead64", "MutexConstruct", "MutexDestruct")
+
+# (name, path, before, after). "before" must occur exactly once.
+MUTATIONS = (
+    # Decoding the table.
+    ("table decoded twice", UNITS,
+     "if (g_catalogue.State != X86DmarCatalogueEmpty) {", "if (false) {"),
+    ("refused table reported as decoded", UNITS,
+     "    if (status != OS_EOK) {\n        return status;\n    }\n\n    for (uint32_t i = 0;",
+     "    if (status != OS_EOK) {\n        return OS_EOK;\n    }\n\n    for (uint32_t i = 0;"),
+    ("missing table reported as decoded", UNITS,
+     "has no DMAR table\");\n        return status;", "has no DMAR table\");\n        return OS_EOK;"),
+    ("host address width not passed", UNITS,
+     ".HostAddressWidth = g_catalogue.HostAddressWidth", ".HostAddressWidth = 48"),
+    ("segment not passed", UNITS,
+     ".Segment = entry->Segment,", ".Segment = 7,"),
+    # Start rules.
+    ("unreadable unit not refused", UNITS,
+     "    if (status != OS_EOK) {\n        return __UnitUnreadable;\n    }\n", ""),
+    ("unreadable unit takes the DMA of its segment", UNITS,
+     "        return __UnitUnreadable;", "        record->FirmwareState = VTDFirmwareTranslating;\n"
+     "        return __UnitUnreadable;"),
+    ("translating unit named as in use", UNITS,
+     "    if (record->FirmwareState == VTDFirmwareTranslating) {\n        return __UnitTranslating;\n    }\n", ""),
+    ("unit in use started", UNITS,
+     "    if (record->FirmwareState != VTDFirmwareIdle) {\n        return __UnitInUse;\n    }\n", ""),
+    ("reserved memory ignored", UNITS,
+     "if (reservedMemory != 0) {", "if (false) {"),
+    ("namespace device ignored", UNITS,
+     "    if (record->NamespaceDevices != 0) {", "    if (false) {"),
+    ("refused create ignored", UNITS,
+     "    if (status != OS_EOK) {\n        return __UnitCreateFailed;\n    }\n", ""),
+    ("rules checked for the first unit only", UNITS,
+     "g_units[i].Result = __CheckUnit(i);", "g_units[i].Result = __CheckUnit(0);"),
+    # The segment rule.
+    ("bad unit does not keep its segment back", UNITS,
+     "        if (g_units[i].Result != __UnitCreated && blocking == __NO_UNIT) {\n            blocking = i;\n        }\n",
+     ""),
+    ("translating unit does not decide first", UNITS,
+     "        if (g_units[i].Result == __UnitTranslating) {\n            return i;\n        }\n", ""),
+    ("bad unit of another segment keeps a segment back", UNITS,
+     "    uint32_t blocking = __NO_UNIT;\n\n    for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {\n"
+     "        if (g_catalogue.Units[i].Segment != segment) {",
+     "    uint32_t blocking = __NO_UNIT;\n\n    for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {\n"
+     "        if (false) {"),
+    ("created unit of a kept back segment not freed", UNITS,
+     "        __DestroyUnit(i);\n        g_units[i].Result = __UnitSegmentKeptBack;",
+     "        g_units[i].Result = __UnitSegmentKeptBack;"),
+    ("units of other segments freed", UNITS,
+     "if (g_catalogue.Units[i].Segment != segment || g_units[i].Result != __UnitCreated) {",
+     "if (g_units[i].Result != __UnitCreated) {"),
+    ("rule of a bad unit overwritten", UNITS,
+     "if (g_catalogue.Units[i].Segment != segment || g_units[i].Result != __UnitCreated) {",
+     "if (g_catalogue.Units[i].Segment != segment) {"),
+    ("no line for a segment that is kept back", UNITS,
+     "    WARNING(\"__KeepSegmentBack: PCI segment %u gets %s, because of the unit at %llx: %s\",\n"
+     "            segment, reason == __UnitTranslating ? \"no DMA route\" : \"direct DMA\",\n"
+     "            (unsigned long long)g_catalogue.Units[blockingIndex].RegisterBase, __ResultText(reason));\n", ""),
+    ("line of a kept back segment names the wrong answer", UNITS,
+     "reason == __UnitTranslating ? \"no DMA route\" : \"direct DMA\"",
+     "reason != __UnitTranslating ? \"no DMA route\" : \"direct DMA\""),
+    ("unit added to another segment", UNITS,
+     "        if (g_catalogue.Units[i].Segment != segment) {\n            continue;\n        }\n\n        status = DMA",
+     "        if (g_units[i].Result != __UnitCreated) {\n            continue;\n        }\n\n        status = DMA"),
+    ("refused add ignored", UNITS,
+     "            __DestroyUnit(i);\n            g_units[i].Result = __UnitAddFailed;\n            continue;\n", ""),
+    ("refused unit not freed", UNITS,
+     "            __DestroyUnit(i);\n            g_units[i].Result = __UnitAddFailed;",
+     "            g_units[i].Result = __UnitAddFailed;"),
+    ("segment decided for each of its units", UNITS,
+     "if (!__IsSegmentDecided(i)) {", "if (true) {"),
+    ("only the first segment decided", UNITS,
+     "if (!__IsSegmentDecided(i)) {", "if (i == 0) {"),
+    # Log lines of the units.
+    ("table index logged as the list index", UNITS,
+     "entry->Segment, record->BootIndex);", "entry->Segment, unitIndex);"),
+    ("rule of a unit not logged", UNITS,
+     "entry->Segment, __ResultText(record->Result));", "entry->Segment, \"\");"),
+    # The answer for a segment.
+    ("other segments count", UNITS,
+     "        if (g_catalogue.Units[i].Segment != segment) {\n            continue;\n        }\n\n        units++;",
+     "        units++;"),
+    ("segment number cut to 16 bits", UNITS,
+     "        if (g_catalogue.Units[i].Segment != segment) {\n            continue;\n        }\n\n        units++;",
+     "        if (g_catalogue.Units[i].Segment != (uint16_t)segment) {\n            continue;\n        }\n\n"
+     "        units++;"),
+    ("translating unit gives direct DMA", UNITS,
+     "            translating = true;\n", ""),
+    ("unit that was not added counts", UNITS,
+     "        if (g_units[i].Result != __UnitAdded) {\n            continue;\n        }\n\n        status = DMAIOMMUUnitGet",
+     "        if (g_units[i].Unit == NULL) {\n            addedUnits++;\n            continue;\n        }\n\n"
+     "        status = DMAIOMMUUnitGet"),
+    ("first limit wins", UNITS,
+     "if (unitLimit < lowestLimit) {", "if (lowestLimit == UINT64_MAX) {"),
+    ("last limit wins", UNITS,
+     "if (unitLimit < lowestLimit) {", "if (true) {"),
+    ("partly added segment stays direct or translated", UNITS,
+     "if (translating || (addedUnits != 0 && addedUnits != units)) {", "if (translating) {"),
+    ("segment without an added unit gets no route", UNITS,
+     "if (translating || (addedUnits != 0 && addedUnits != units)) {",
+     "if (translating || addedUnits != units) {"),
+    ("translated segment called direct", UNITS,
+     "addedUnits != 0 ? ACPI_PCI_DMA_TRANSLATED : ACPI_PCI_DMA_DIRECT", "ACPI_PCI_DMA_DIRECT"),
+    ("direct segment called translated", UNITS,
+     "addedUnits != 0 ? ACPI_PCI_DMA_TRANSLATED : ACPI_PCI_DMA_DIRECT", "ACPI_PCI_DMA_TRANSLATED"),
+    ("segment not coherent", UNITS,
+     "    route.TableCoherent = 1;\n", ""),
+    ("translated segment without a limit", UNITS,
+     "route.AddressLimit = lowestLimit;", "route.AddressLimit = UINT64_MAX;"),
+    ("missing segment output accepted", UNITS,
+     "    if (routeOut == NULL) {\n        ERROR(\"X86IommuUnitsGetPciSegmentRoute: missing route output for segment %u\", segment);\n",
+     "    if (routeOut == NULL) {\n"),
+    # The lookup of a function.
+    ("missing lookup arguments accepted", UNITS,
+     "        ERROR(\"X86IommuUnitsResolvePci: missing requester or route output\");\n", ""),
+    ("unknown path looked up", UNITS,
+     "if (requester->PathLength == 0) {", "if (false) {"),
+    ("long path called unsupported", UNITS,
+     "requester->Segment, requester->Id, requester->PathLength, DMA_PCI_PATH_MAX);\n        return OS_EINVALPARAMS;",
+     "requester->Segment, requester->Id, requester->PathLength, DMA_PCI_PATH_MAX);\n        return OS_ENOTSUPPORTED;"),
+    ("function without a table refused", UNITS,
+     "if (g_catalogue.State != X86DmarCatalogueDecoded || requester->Segment > UINT16_MAX) {",
+     "if (requester->Segment > UINT16_MAX) {"),
+    ("segment of a function cut to 16 bits", UNITS,
+     "if (g_catalogue.State != X86DmarCatalogueDecoded || requester->Segment > UINT16_MAX) {",
+     "if (g_catalogue.State != X86DmarCatalogueDecoded) {"),
+    ("device number of a step in the wrong bits", UNITS,
+     "#define __PATH_DEVICE_SHIFT  3U", "#define __PATH_DEVICE_SHIFT  4U"),
+    ("function number of a step dropped", UNITS,
+     "requester->Path[i] & __PATH_FUNCTION_MASK", "0"),
+    ("first step used for every step", UNITS,
+     "path[i].Device = requester->Path[i] >> __PATH_DEVICE_SHIFT;",
+     "path[i].Device = requester->Path[requester->PathLength - 1] >> __PATH_DEVICE_SHIFT;"),
+    ("lookup in segment 0 only", UNITS,
+     "(uint16_t)requester->Segment,\n", "0,\n"),
+    ("lookup on root bus 0 only", UNITS,
+     "requester->RootBus,\n", "0,\n"),
+    ("lookup with one step only", UNITS,
+     "        requester->PathLength,\n        &unitIndex", "        1,\n        &unitIndex"),
+    ("function no unit names called unsupported", UNITS,
+     "TRACE(\"X86IommuUnitsResolvePci: no unit serves %u:%04x\", requester->Segment, requester->Id);\n        return status;",
+     "return OS_ENOTSUPPORTED;"),
+    ("unit that was not added looked up in the list", UNITS,
+     "    if (g_units[unitIndex].Result != __UnitAdded) {", "    if (false) {"),
+    ("unit that has not started called missing", UNITS,
+     "is behind a unit that has not started\",\n              requester->Segment, requester->Id);\n"
+     "        return OS_ENOTSUPPORTED;",
+     "is behind a unit that has not started\",\n              requester->Segment, requester->Id);\n"
+     "        return OS_ENOENT;"),
+    ("table index used as the list index", UNITS,
+     "DMAIOMMUBootUnitsGetStartedUnit(g_units[unitIndex].BootIndex, &backend);",
+     "DMAIOMMUBootUnitsGetStartedUnit(unitIndex, &backend);"),
+    ("route without the unit", UNITS,
+     "    routeOut->Unit = backend;\n", ""),
+    ("hardware ID of more than 16 bits", UNITS,
+     "routeOut->HardwareID = (uint16_t)requester->Id;", "routeOut->HardwareID = requester->Id;"),
+    ("hardware ID without the bus", UNITS,
+     "routeOut->HardwareID = (uint16_t)requester->Id;", "routeOut->HardwareID = (uint8_t)requester->Id;"),
+    ("route without a limit", UNITS,
+     "routeOut->AddressLimit = unitLimit;", "routeOut->AddressLimit = UINT64_MAX;"),
+    ("route without a cache policy", UNITS,
+     "    routeOut->CachePolicy = SHMDeviceCacheCoherent;\n", ""),
+    # ACPI namespace devices.
+    ("namespace device of a translating unit ignored", UNITS,
+     "== __NO_UNIT ? OS_EOK : OS_ENOTSUPPORTED;", "== __NO_UNIT ? OS_EOK : OS_EOK;"),
+    ("namespace devices refused behind a unit that does not translate", UNITS,
+     "if (g_units[i].FirmwareState == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {",
+     "if (g_units[i].NamespaceDevices != 0) {"),
+    ("namespace devices refused for every translating unit", UNITS,
+     "if (g_units[i].FirmwareState == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {",
+     "if (g_units[i].FirmwareState == VTDFirmwareTranslating) {"),
+    ("no line for the namespace devices", UNITS,
+     "    if (namespaceIndex != __NO_UNIT) {", "    if (false) {"),
+    # The calls the boot unit list makes.
+    ("start without the backend", UNITS,
+     "return VTDUnitStart(unit);", "(void)unit;\n    return OS_EOK;"),
+    ("poll without the backend", UNITS,
+     "return VTDUnitPoll(unit, faults, capacity, countOut);",
+     "(void)unit;\n    (void)faults;\n    (void)capacity;\n    *countOut = 0;\n    return OS_EOK;"),
+    ("no generic unit handed out", UNITS,
+     "return VTDUnitGetBackend(unit);", "(void)unit;\n    return NULL;"),
+    # The hooks.
+    ("hook does not discover", HOOKS,
+     "status = X86IommuUnitsDiscover();", "status = OS_EOK;"),
+    ("missing table logged by the hook", HOOKS,
+     "if (status != OS_EOK && status != OS_ENOENT) {", "if (status != OS_EOK) {"),
+    ("refused table not logged by the hook", HOOKS,
+     "if (status != OS_EOK && status != OS_ENOENT) {", "if (false) {"),
+    ("hook does not resolve functions", HOOKS,
+     "return X86IommuUnitsResolvePci(requester, routeOut);", "return OS_ENOTSUPPORTED;"),
+    ("hook ignores the namespace answer", HOOKS,
+     "if (X86IommuUnitsCheckNamespaceDevices() != OS_EOK) {", "if (false) {"),
+    ("refused namespace device keeps its flags", HOOKS,
+     "    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));\n", ""),
+    ("segment hook stays direct", SEGMENT_HOOK,
+     "return X86IommuUnitsGetPciSegmentRoute(segment, routeOut);",
+     "(void)segment;\n    *routeOut = (OSFirmwareDmaRoute_t) { .Status = OS_EOK, .Flags = ACPI_PCI_DMA_DIRECT,\n"
+     "        .TableCoherent = 1, .AddressLimit = UINT64_MAX };\n    return OS_EOK;"),
+)
+# Mutations that only the build without the option can reject.
+MUTATIONS_OFF = (
+    ("option off calls the unit list", HOOKS,
+     "#else\n    TRACE(\"ArchIommuDiscover: no IOMMU unit is started in this build\");",
+     "#else\n    extern oserr_t X86IommuUnitsDiscover(void);\n    (void)X86IommuUnitsDiscover();"),
+    ("option off reports a function without a unit", HOOKS,
+     "requester->Segment, requester->Id);\n    return OS_ENOTSUPPORTED;",
+     "requester->Segment, requester->Id);\n    return OS_ENOENT;"),
+    ("option off without direct DMA for a segment", SEGMENT_HOOK,
+     "routeOut->Flags = ACPI_PCI_DMA_DIRECT;", "routeOut->Flags = ACPI_PCI_DMA_TRANSLATED;"),
+)
+
+
+def prepare(output, mutation):
+    backend_test.prepare(output, None)
+    for path in EXTRA_FILES:
+        target = output / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, target)
+    if mutation:
+        name, path, before, after = mutation
+        source = (output / path).read_text()
+        assert source.count(before) == 1, (name, source.count(before))
+        (output / path).write_text(source.replace(before, after))
+
+
+def build(output, options):
+    flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI", "-fms-extensions",
+             "-fasm-blocks", "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=static inline",
+             "-DSERVICEABI=", "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-D__amd64__",
+             '-DPRIuIN="zu"', '-DPRIiIN="zi"', '-DPRIxIN="zx"', "-DVTD_TEST",
+             "-D__OSCONFIG_ACPI_SUPPORT", "-D_POSIX_C_SOURCE=200809L",
+             "-include", str(output / "mutex.h"),
+             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+             # A mutation can leave a local variable or a helper unused.
+             "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-unused-function",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
+    for directory in ("testing/include", "kernel/include", "librt/libos/include",
+                      "librt/libacpi/source/include"):
+        flags += ["-I" + str(ROOT / directory)]
+    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+        flags += ["-isystem", str(ROOT / directory)]
+    sources = [output / backend_test.VTD / name for name in backend_test.BACKEND_SOURCES]
+    sources += [output / backend_test.TESTS / name for name in ("model.c", "register_model.c", "units_test.c")]
+    sources += [output / "kernel/arch/x86/iommu/dmar.c"]
+    sources += [output / backend_test.IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c",
+                                                                "page-table.c", "unit-base.c", "unit.c")]
+    sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
+                                         "librt/libds/list.c")]
+    binary = output / "x86-units-test"
+    subprocess.run(flags + options + [str(path) for path in sources] +
+                   ["-Wl,--wrap=" + name for name in WRAPPED] + ["-o", str(binary)], check=True)
+    return binary
+
+
+def host_run(output, options, mutation=None):
+    prepare(output, mutation)
+    binary = build(output, options)
+    result = subprocess.run([str(binary)], timeout=120, capture_output=mutation is not None,
+                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+    if mutation is None:
+        result.check_returncode()
+        return
+    text = result.stdout + result.stderr
+    if (result.returncode != -signal.SIGABRT or b"Assertion" not in result.stderr
+            or b"AddressSanitizer" in text or b"runtime error:" in text):
+        raise AssertionError(f"Mutation did not fail cleanly at an assertion: {mutation[0]}\n"
+                             + text.decode(errors="replace"))
+
+
+def compile_target(output):
+    """Build the production files with the Vali compiler, as each kernel build does."""
+    amd64 = "--target=amd64-uml-vali"
+    i386 = "--target=i386-uml-vali"
+    flags = [os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang"),
+             "-std=gnu11", "-fms-extensions", "-ffreestanding",
+             "-nostdlibinc", "-O2", "-Wall", "-Werror", "-mno-sse", "-Wno-address-of-packed-member",
+             "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT"]
+    for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
+                      "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include"):
+        flags += ["-I" + str(ROOT / directory)]
+    builds = ((amd64, UNITS, []), (amd64, HOOKS, []), (amd64, SEGMENT_HOOK, []),
+              (amd64, UNITS, [OPTION]), (amd64, HOOKS, [OPTION]), (amd64, SEGMENT_HOOK, [OPTION]),
+              (i386, HOOKS, []), (i386, SEGMENT_HOOK, []))
+    for target, source, options in builds:
+        subprocess.run(flags + [target] + options + ["-c", str(ROOT / source), "-o", str(output / "units.obj")],
+                       check=True)
+    header = output / "header.c"
+    header.write_text('#include "' + str(ROOT / "kernel/arch/x86/iommu/units.h") + '"\n')
+    subprocess.run(flags + [amd64, "-fsyntax-only", str(header)], check=True)
+    print("x86 IOMMU units: AMD64 and i386 production compilation and standalone header passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutation-check", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="vali-x86-units-") as temporary:
+        host_run(Path(temporary) / "option-on", [OPTION])
+        host_run(Path(temporary) / "option-off", [])
+        compile_target(Path(temporary))
+        if args.mutation_check:
+            mutations = [([OPTION], mutation) for mutation in MUTATIONS]
+            mutations += [([], mutation) for mutation in MUTATIONS_OFF]
+            for index, (options, mutation) in enumerate(mutations):
+                output = Path(temporary) / f"mutation-{index}"
+                host_run(output, options, mutation)
+                shutil.rmtree(output)
+                print(f"Rejected mutation: {mutation[0]}", flush=True)
+            print(f"x86 IOMMU units: {len(mutations)} mutations rejected", flush=True)
+
+
+if __name__ == "__main__":
+    main()

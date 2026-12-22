@@ -7,6 +7,12 @@
 #endif
 #include USER_COPY_SOURCE
 #include "../../kernel/api/priv.c"
+#undef __MODULE
+#ifndef SYSTEM_CALL_SOURCE
+#define SYSTEM_CALL_SOURCE "../../kernel/api/misc.c"
+#endif
+#include SYSTEM_CALL_SOURCE
+#include <os/mollenos.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -39,6 +45,9 @@ static int g_protecting;
 static unsigned int g_logCalls;
 static int g_untracked;
 static oserr_t g_attributeStatus;
+static unsigned int g_codeSyncCalls;
+static uintptr_t g_codeSyncAddress;
+static size_t g_codeSyncLength;
 static uint8_t g_table[] = { 1, 2, 3, 4 };
 
 SystemMachine_t* GetMachine(void) { return &g_machine; }
@@ -174,6 +183,36 @@ ArchCopyToUser(
     _In_  size_t      length)
 {
     ArchCopyFromUser(destination, source, length);
+}
+
+// The real AArch64 hook looks up the frame of every page. It must only see
+// checked pages, and the lock must keep them mapped until it is done.
+void
+ArchMmuSyncCode(
+    _In_ MemorySpace_t* space,
+    _In_ vaddr_t        address,
+    _In_ size_t         length)
+{
+    unsigned int required = MAPPING_USERSPACE | MAPPING_COMMIT;
+    uintptr_t    page;
+
+    CHECK(g_locked && space == &g_space && g_allocation.References == (g_untracked ? 1 : 2));
+    CHECK(length != 0 && address >= USER_BASE && address < USER_END && length <= USER_END - address);
+    for (page = (address - USER_BASE) / 4096; page <= (address + length - 1 - USER_BASE) / 4096; page++) {
+        CHECK((g_attributes[page] & required) == required && !(g_freed & (1U << page)));
+        CHECK(!(g_attributes[page] & (MAPPING_DEVICE | MAPPING_TRAPPAGE)));
+    }
+    g_codeSyncCalls++;
+    g_codeSyncAddress = address;
+    g_codeSyncLength = length;
+}
+
+void
+CpuInvalidateMemoryCache(
+    _In_ void*  start,
+    _In_ size_t length)
+{
+    CHECK(!"a code sync does not flush translations");
 }
 
 oserr_t
@@ -458,6 +497,75 @@ __TestAddressRanges(void)
     g_machine.MemoryMap = saved;
 }
 
+// Expects the system call to refuse a range, log it once and sync nothing.
+static void
+__ExpectRefusedSync(
+    _In_ void*  start,
+    _In_ size_t length)
+{
+    unsigned int calls = g_codeSyncCalls;
+    unsigned int logs = g_logCalls;
+
+    CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, start, length) == OS_EINVALPARAMS);
+    CHECK(g_codeSyncCalls == calls && g_logCalls == logs + 1);
+    CHECK(!g_locked && g_allocation.References == 1);
+}
+
+// The flush of the instruction cache only accepts mapped memory of the caller.
+static void
+__TestCodeSync(void)
+{
+    const unsigned int refused[] = {
+        0,                                                        // No mapping
+        MAPPING_USERSPACE,                                        // Reserved, never touched
+        MAPPING_COMMIT,                                           // Kernel page
+        MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_DEVICE,      // Device registers
+        MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_TRAPPAGE     // Guard page
+    };
+    uint8_t      kernelBytes[16];
+    unsigned int copies = g_copyCalls;
+    unsigned int calls = g_codeSyncCalls;
+
+    // A good range over two pages is passed on as it is. Code is often mapped
+    // read-only when it is synced.
+    g_attributes[0] = MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_EXECUTABLE;
+    g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_EXECUTABLE | MAPPING_READONLY;
+    CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, USER(4000), 200) == OS_EOK);
+    CHECK(g_codeSyncCalls == calls + 1);
+    CHECK(g_codeSyncAddress == USER_BASE + 4000 && g_codeSyncLength == 200);
+    CHECK(!g_locked && g_allocation.References == 1);
+
+    // Code that the loader placed has no allocation record.
+    g_untracked = 1;
+    CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, USER(0), sizeof(g_bytes)) == OS_EOK);
+    CHECK(g_codeSyncCalls == calls + 2 && g_codeSyncLength == sizeof(g_bytes));
+    g_untracked = 0;
+
+    // Kernel memory, a missing address, an empty range, and ranges that leave
+    // user memory at the end or wrap around.
+    __ExpectRefusedSync(kernelBytes, sizeof(kernelBytes));
+    __ExpectRefusedSync(NULL, 0);
+    __ExpectRefusedSync(NULL, 16);
+    __ExpectRefusedSync(USER(0), 0);
+    __ExpectRefusedSync(USER(8191), 2);
+    __ExpectRefusedSync(USER(0), SIZE_MAX);
+    __ExpectRefusedSync((void*)UINTPTR_MAX, 16);
+
+    // One bad page at the end refuses the whole range.
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        g_attributes[1] = refused[i];
+        __ExpectRefusedSync(USER(0), 4097);
+    }
+    g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
+    g_freed = 2;
+    __ExpectRefusedSync(USER(0), 4097);
+    g_freed = 0;
+
+    CHECK(ScFlushHardwareCache(3, USER(0), 16) == OS_EUNKNOWN);
+    CHECK(g_copyCalls == copies && g_codeSyncCalls == calls + 2);
+    g_attributes[0] = MAPPING_USERSPACE | MAPPING_COMMIT;
+}
+
 int
 main(void)
 {
@@ -473,6 +581,7 @@ main(void)
     __TestAddressRanges();
     __TestTryCopy();
     __TestProtection();
+    __TestCodeSync();
     g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
     memcpy(g_bytes + 0x100, &key, sizeof(key));
     CHECK(ScFirmwareQuery(USER(0x200)) == OS_EOK);

@@ -132,6 +132,10 @@ def run_mutations(output):
          '    TRACE("__Probe:', '    idr0 |= SMMU500_IDR0_STAGE2;\n    TRACE("__Probe:'),
         ('require coherent firmware', BACKEND / 'unit.c',
          'description->TableCoherent &&', 'true &&'),
+        ('reserve no device addresses', BACKEND / 'unit.c',
+         '.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS\n',
+         '.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS,\n        .ReservedRangeCount = 1,\n'
+         '        .ReservedRanges = { { 0xFEE00000ULL, 0xFEEFFFFFULL } }\n'),
         ('reject extended SIDs', BACKEND / 'unit.c',
          '(idr0 & SMMU500_IDR0_EXTENDED) != 0', 'false'),
         ('geometry from IDR1', BACKEND / 'unit.c',

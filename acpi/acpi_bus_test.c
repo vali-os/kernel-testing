@@ -116,6 +116,7 @@ static int                   g_anyMemory;
 static int                   g_notPrimary;
 static int                   g_failQueries;
 static const char*           g_publishFails;
+static int                   g_finishFails;
 
 static void
 __Print(const char* format, ...)
@@ -457,6 +458,9 @@ DmPublicationAddCopy(
     if (registration->Kind == DmDeviceDescriptionGeneric) {
         assert(registration->Bus.Operations == NULL && registration->Bus.Context == NULL);
         assert(registration->Description->Length == sizeof(Device_t));
+        if (g_publishFails != NULL && !strcmp(name, g_publishFails)) {
+            return OS_EOOM;
+        }
         *deviceId = g_nextId++;
         __Print("publish id=%u parent=%d kind=generic flags=0 sta=0 uid=- ids=- name=%s\n", *deviceId,
                 registration->Description->ParentId == UUID_INVALID ? -1 : (int)registration->Description->ParentId,
@@ -502,6 +506,9 @@ oserr_t
 DmPublicationFinish(struct DmPublicationGroup* group)
 {
     assert(group->State == DmPublicationCollecting && !g_finished);
+    if (g_finishFails) {
+        return OS_EOOM;
+    }
     group->State = DmPublicationReady;
     g_finished = 1;
     __Print("finish\n");
@@ -852,6 +859,10 @@ void TestEvaluate(const char* name);
 //   enable-early <status>
 //   enable <path> <status>
 //   stop-controller <status>
+// The stop must read the controller field under the dependency lock, which
+// the fake counts (acpi_bus_connections_fake.c).
+unsigned int TestDependencyLockTakes(void);
+
 static void
 __Enable(const char* argument)
 {
@@ -860,6 +871,8 @@ __Enable(const char* argument)
     char                           path[ACPI_DEVICE_MAX_PATH];
     const char*                    colon = strrchr(argument, ':');
     enum DeviceStage               stage;
+    unsigned int                   takes;
+    oserr_t                        status;
 
     assert(colon != NULL && (size_t)(colon - argument) < sizeof(path));
     memcpy(path, argument, (size_t)(colon - argument));
@@ -875,8 +888,10 @@ __Enable(const char* argument)
     __Print("enable %s %u\n", path, __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_CONTROLLER_ENABLE, &request,
                                               sizeof(request)));
     stage = DeviceStop;
-    __Print("stop-controller %u\n", __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage,
-                                              sizeof(stage)));
+    takes = TestDependencyLockTakes();
+    status = __Control(device, TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage));
+    assert(TestDependencyLockTakes() == takes + 1);
+    __Print("stop-controller %u\n", status);
     TestRunJobs();
 }
 
@@ -1057,6 +1072,8 @@ main(int argc, char** argv)
             g_failQueries = 1;
         } else if (!strncmp(argv[i], "publish-fails=", 14)) {
             g_publishFails = argv[i] + 14;
+        } else if (!strcmp(argv[i], "finish-fails")) {
+            g_finishFails = 1;
         } else if (!strcmp(argv[i], "direct-collect")) {
             directCollect = 1;
         } else if (!strcmp(argv[i], "any-memory")) {
@@ -1137,10 +1154,14 @@ main(int argc, char** argv)
             __Enable(requests[i]);
         } else if (actions[i] == 's') {
             enum DeviceStage stop = DeviceStop;
+            unsigned int     takes = TestDependencyLockTakes();
+            oserr_t          status;
 
             assert(__Registration(requests[i]) != NULL);
-            __Print("stop %u\n", __Control(__Registration(requests[i]), TEST_PRINCIPAL,
-                                            OSIOCTLREQUEST_DEVICE_SET_STAGE, &stop, sizeof(stop)));
+            status = __Control(__Registration(requests[i]), TEST_PRINCIPAL, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+                               &stop, sizeof(stop));
+            assert(TestDependencyLockTakes() == takes + 1);
+            __Print("stop %u\n", status);
         } else if (actions[i] == 'c') {
             __Connections(requests[i]);
         } else if (actions[i] == 'o') {

@@ -6,3 +6,4 @@
 #define UsbManagerProcessTransfers __UnusedManagerProcessTransfers
 #define UsbManagerClearTransfers __UnusedManagerClearTransfers
 #include "../modules/serial/usb/common/manager.c"
+#include "usb_pipe_none.inc"

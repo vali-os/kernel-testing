@@ -13,6 +13,8 @@
  *   any I/O.
  *   The legacy host holds the lock of its port pair from the address write
  *   until the data access is done, also outside the critical section.
+ *   Each host says what a read across a link that is down returns. Only the
+ *   two hosts of a PC say "all ones".
  */
 
 static void
@@ -117,6 +119,55 @@ __ConfigAccessLegacyHost(void)
 }
 #endif
 
+// Finds a host by discovery and checks what it says about a link that is down.
+static void
+__CheckDiscoveredDownLinkRead(
+    _In_ const struct FdtPciHost* firmware,
+    _In_ enum PciHostDownLinkRead expected)
+{
+    PciHost_t* host;
+
+    PciDiscoverEcamHost(9, 4, 5, 0xc0400000, firmware, NULL, NULL);
+    CHECK(g_pciRoots.count == 1);
+    host = ((PciDevice_t*)g_pciRoots.head->value)->Host;
+    CHECK(host->DownLinkRead == expected);
+    CHECK(PciHostDestroy(host) == OS_EOK);
+}
+
+static void
+__ConfigDownLinkReads(void)
+{
+    struct PciEcamHostConfiguration configuration = {
+        .Identification = { .Segment = 9, .BusStart = 4, .BusEnd = 5 },
+        .Base = 0xc0400000,
+        .IoResourcePolicy = PciIoResourceMemory
+    };
+    struct FdtPciHost firmware = { .Type = FdtPciHostEcam, .Segment = 9, .BusStart = 4, .BusEnd = 5 };
+    PciHost_t*        host;
+
+    // The ECAM host takes the answer from its configuration.
+    CHECK(PciEcamHostCreate(&configuration, &host) == OS_EOK);
+    CHECK(host->DownLinkRead == PciHostDownLinkUnknown);
+    CHECK(PciHostDestroy(host) == OS_EOK);
+    configuration.DownLinkRead = PciHostDownLinkReadsOnes;
+    CHECK(PciEcamHostCreate(&configuration, &host) == OS_EOK);
+    CHECK(host->DownLinkRead == PciHostDownLinkReadsOnes);
+    CHECK(PciHostDestroy(host) == OS_EOK);
+
+    // No device answers, so the scan of a discovered host adds nothing.
+    g_defaultConfigValue = UINT32_MAX;
+    __CheckDiscoveredDownLinkRead(&firmware, PciHostDownLinkUnknown);
+#ifdef __OSCONFIG_HAS_LEGACY_PCI
+    __CheckDiscoveredDownLinkRead(NULL, PciHostDownLinkReadsOnes);
+    CHECK(PciLegacyHostCreate(&host) == OS_EOK);
+    CHECK(host->DownLinkRead == PciHostDownLinkReadsOnes);
+    CHECK(PciHostDestroy(host) == OS_EOK);
+#else
+    __CheckDiscoveredDownLinkRead(NULL, PciHostDownLinkUnknown);
+#endif
+    g_defaultConfigValue = 0x1234;
+}
+
 static void
 __ConfigAccessByAddress(void)
 {
@@ -128,6 +179,8 @@ __ConfigAccessByAddress(void)
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
     __ConfigAccessLegacyHost();
 #endif
+    __ConfigDownLinkReads();
     CHECK(g_pciRoots.count == 0);
-    puts("PCI configuration by address: registered hosts only, critical section, refusals and port lock passed");
+    puts("PCI configuration by address: registered hosts only, critical section, refusals, port lock and "
+         "down link answers passed");
 }

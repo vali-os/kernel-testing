@@ -156,6 +156,12 @@ def run_mutations(output):
          "        status = SchedulerSleep(&deadline);\n",
          "        status = SchedulerSleep(&deadline);\n"
          "        if (status == OS_EINTERRUPTED) {\n            continue;\n        }\n"),
+        ("hide a failed sleep",
+         "if (status != OS_EOK && status != OS_EINTERRUPTED) {", "if (false) {"),
+        ("log an early wake as a failed sleep",
+         "if (status != OS_EOK && status != OS_EINTERRUPTED) {", "if (status != OS_EOK) {"),
+        ("log a failed sleep under another function's name",
+         'ERROR("__RunWorker: sleeping between', 'ERROR("DMAIOMMUProcessFaults: sleeping between'),
 
         # The queries.
         ("read a state past the unit count",

@@ -63,6 +63,33 @@ mutations = (
      "            status = PciDeviceResolveInterruptController(child);\n            if (status != OS_EOK) {\n"
      "                return status;\n            }\n",
      "            status = PciDeviceResolveInterruptController(child);\n"),
+    # The locks around the preparation of shared hardware
+    # (__PciPrepareAttachment): the DMA lock, then the PCI critical section.
+    ("admission-inside-pci-section",
+     "    status = DmDmaBeginHostStart(device->DeviceId);\n    if (status != OS_EOK) {\n",
+     "    PciCriticalSectionEnter();\n    status = DmDmaBeginHostStart(device->DeviceId);\n"
+     "    PciCriticalSectionLeave();\n    if (status != OS_EOK) {\n"),
+    ("failed-preparation-keeps-admission",
+     "    DmDmaEndHostStart();\n",
+     "    if (result->Outcome == DmStartupComplete) {\n        DmDmaEndHostStart();\n    }\n"),
+    ("admission-ended-inside-pci-section",
+     "    PciCriticalSectionLeave();\n    DmDmaEndHostStart();\n",
+     "    DmDmaEndHostStart();\n    PciCriticalSectionLeave();\n"),
+    ("handler-without-preparation-admitted",
+     "    if (device->Attachment != NULL && device->Handler->PrepareHardware != NULL) {\n",
+     "    if (device->Attachment != NULL && device->Handler->PrepareHardware == NULL &&\n"
+     "        DmDmaBeginHostStart(device->DeviceId) == OS_EOK) {\n        DmDmaEndHostStart();\n    }\n"
+     "    if (device->Attachment != NULL && device->Handler->PrepareHardware != NULL) {\n"),
+    ("refused-admission-ignored",
+     "    if (status != OS_EOK) {\n        WARNING(\"__PciPrepareAttachment",
+     "    if (0) {\n        WARNING(\"__PciPrepareAttachment"),
+    ("admission-of-the-host-root",
+     "    status = DmDmaBeginHostStart(device->DeviceId);",
+     "    status = DmDmaBeginHostStart(device->Host->RootDevice->DeviceId);"),
+    ("preparation-outside-pci-section",
+     "    PciCriticalSectionEnter();\n    device->Handler->PrepareHardware(device->Attachment, result);\n"
+     "    PciCriticalSectionLeave();\n",
+     "    device->Handler->PrepareHardware(device->Attachment, result);\n"),
 )
 for name, before, after in mutations:
     if source.count(before) != 1:

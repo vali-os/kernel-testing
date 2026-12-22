@@ -597,6 +597,24 @@ ctt_i2c_transfer_invocation(
     assert(ctt_i2c_transfer_response(message, result, answer.Status, answer.Written, answer.Read) == 0);
 }
 
+// The generated server names a function for every call of the contract. HID
+// over I2C needs one write and one read to one address, so the driver never
+// sends a list.
+void
+ctt_i2c_transfer_list_invocation(
+    _In_ struct gracht_message*         message,
+    _In_ const uuid_t                   deviceId,
+    _In_ const struct ctt_i2c_message*  messages,
+    _In_ const uint32_t                 messages_count,
+    _In_ const uint8_t*                 writeData,
+    _In_ const uint32_t                 writeData_count,
+    _In_ const struct sys_shm_transfer* readBuffer)
+{
+    (void)message; (void)deviceId; (void)messages; (void)messages_count;
+    (void)writeData; (void)writeData_count; (void)readBuffer;
+    assert(!"the driver sent a list of messages");
+}
+
 // ---------------------------------------------------------------------------
 // The gracht client and server, per thread
 // ---------------------------------------------------------------------------

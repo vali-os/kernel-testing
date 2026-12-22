@@ -315,6 +315,7 @@ main(void)
     CHECK(stdio_handle_create(-1, 0, 0, FILE_SIGNATURE, NULL, &descriptor) == 0);
     descriptor->Shared = true;
     CHECK(stdio_handle_set_handle(descriptor, &file) == 0);
+    stdio_handle_release(descriptor);
     duplicate = test_dup(descriptor->IOD);
     CHECK(duplicate >= 0 && stdio_handle_get(duplicate) != NULL);
     CHECK(stdio_handle_get(duplicate)->OSHandle.ID == 300);
@@ -334,7 +335,10 @@ main(void)
     descriptor->OSHandle.ID = 301;
     CHECK(test_dup(descriptor->IOD) == -1);
     CHECK(g_stdioObjects.element_count == 1 && g_drops == 1);
-    stdio_handle_delete(descriptor);
+
+    // 301 is not a registered handle, so there is nothing to release.
+    descriptor->OSHandle.ID = UUID_INVALID;
+    CHECK(stdio_handle_close(descriptor) == 0);
 
     directory = test_opendir("/directory");
     CHECK(directory != NULL && (g_openFlags & __FILE_READ_ACCESS));

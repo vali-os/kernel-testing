@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Run the host tests of the USB pipes, and with --mutation-check make sure
+they catch the regressions listed below.
+
+The tests are the cases of testing/xhci_pipe_test.inc. They run the pipes of
+the usbhost contract (modules/serial/usb/common/transfer/pipe.c) with the
+real xHCI transfer, command and endpoint code and the real USB manager,
+against the command ring model of testing/xhci_command_test.inc. The program
+is xhci_dma_manager_test.c, which testing/xhci_mmio_test.sh and
+testing/xhci_command_test.py build as well.
+
+With --mutation-check, each mutation of the driver sources must make the
+program fail with a check line or a sanitizer report. The working tree is
+never changed: the xHCI driver, the common USB code and the test sources are
+copied to a temporary directory, one file there is changed, and the test is
+built from that copy. A mutation text that is missing from its file, or
+found more than once, stops the runner with an error before anything is
+built.
+
+Set CC to the compiler (default clang). Needs Python 3 and Clang with the
+address and undefined behaviour sanitizers.
+"""
+import argparse
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import xhci_command_test as harness  # noqa: E402
+
+ROOT = harness.ROOT
+USB = ROOT / 'modules/serial/usb'
+SOURCES = ('xhci_dma_manager_test.c', 'xhci_dma_manager_host.c', 'usb_transfer_bounce_host.c')
+
+PIPE = 'common/transfer/pipe.c'
+MANAGER = 'common/manager.c'
+TRANSFER = 'xhci/transfer.c'
+COMMAND = 'xhci/command.c'
+
+# (file under modules/serial/usb, the exact text, its replacement, what the mutation breaks)
+MUTATIONS = [
+    # Who may use a pipe, and what a request may name.
+    (PIPE, 'if (pipe->ID == pipeId && pipe->Client == client) {', 'if (pipe->ID == pipeId) {',
+     'another client can use the pipe'),
+    (PIPE, '    if (slot->State != USB_PIPE_SLOT_IDLE) {\n        if (!(pipe->Reports & USB_PIPE_REPORT_SLOT_QUEUED)) {',
+     '    if (false) {\n        if (!(pipe->Reports & USB_PIPE_REPORT_SLOT_QUEUED)) {',
+     'a slot that is in a transfer is queued again'),
+    (PIPE, '    if (request->slot >= pipe->SlotCount) {', '    if (false) {',
+     'a slot the pipe does not have is used'),
+    # The range check of a request has no mutation here: the element builder
+    # of the xHCI driver refuses the same requests, so the test cannot tell.
+    (PIPE, 'if (!(pipe->Reports & USB_PIPE_REPORT_SLOT_QUEUED)) {\n            pipe->Reports |= USB_PIPE_REPORT_SLOT_QUEUED;',
+     'if (true) {\n            pipe->Reports |= USB_PIPE_REPORT_SLOT_QUEUED;',
+     'the line for a queued slot is printed every time'),
+    (PIPE, '__SubmitRequest(pipe, &requests[i], i < USB_PIPE_BATCH_MAX ? refusal : OS_EINVALPARAMS);',
+     '__SubmitRequest(pipe, &requests[i], refusal);', 'a message may carry more than 32 requests'),
+    (PIPE, '    if (__IsGone(pipe)) {\n        refusal = OS_ENOENT;', '    if (false) {\n        refusal = OS_ENOENT;',
+     'a request for a pulled device is queued'),
+    (PIPE, '    } else if (__IsFlushing(pipe)) {\n        refusal = OS_EBUSY;',
+     '    } else if (false) {\n        refusal = OS_EBUSY;', 'a request is queued during a flush'),
+    (PIPE, '    HCITransferBatchBegin(controller);\n', '', 'every request writes the doorbell'),
+
+    # Results.
+    (PIPE, '        count = MIN(pipe->DoneCount, USB_PIPE_BATCH_MAX);', '        count = pipe->DoneCount;',
+     'an event carries more than 32 results'),
+    (PIPE, '            for (i = 0; i < count; i++) {\n'
+           '                index = pipe->DoneQueue[(pipe->DoneHead + i) % pipe->SlotCount];\n'
+           '                pipe->Slots[index].State = USB_PIPE_SLOT_DONE;\n            }\n',
+     '', 'a slot is free although its result was not sent'),
+    (PIPE, '        pipe->DoneHead = (pipe->DoneHead + count) % pipe->SlotCount;\n        pipe->DoneCount -= count;\n',
+     '        pipe->DoneHead = (pipe->DoneHead + count) % pipe->SlotCount;\n        pipe->DoneCount = 0;\n',
+     'results beyond the first event are lost'),
+    (PIPE, '        transfer->TData.Async.BytesTransferred);\n}', '        0);\n}',
+     'a result carries no length'),
+    (PIPE, '    __StoreResult(pipe, transfer->PipeSlot, OS_EOK, transfer->ResultCode,',
+     '    __StoreResult(pipe, transfer->PipeSlot, OS_EOK, USBTRANSFERCODE_SUCCESS,',
+     'a stalled transfer is reported as a success'),
+
+    # Flush.
+    (PIPE, '    if (!__IsFlushing(pipe) || pipe->QueuedCount != 0) {', '    if (!__IsFlushing(pipe)) {',
+     'a flush answers while slots are with the controller'),
+    (PIPE, '    __DropResults(pipe);\n    pipe->Round++;\n    pipe->State = pipe->State == USB_PIPE_GONE_FLUSHING',
+     '    pipe->Round++;\n    pipe->State = pipe->State == USB_PIPE_GONE_FLUSHING',
+     'a flush keeps the results that were not sent'),
+    (PIPE, '    __DropResults(pipe);\n    pipe->Round++;\n    pipe->State = pipe->State == USB_PIPE_GONE_FLUSHING',
+     '    __DropResults(pipe);\n    pipe->State = pipe->State == USB_PIPE_GONE_FLUSHING',
+     'a flush that waited starts no new round'),
+    (PIPE, '        __DropResults(pipe);\n        pipe->Round++;\n        ctt_usbhost_flush_pipe_response(message, OS_EOK, pipe->Round);',
+     '        __DropResults(pipe);\n        ctt_usbhost_flush_pipe_response(message, OS_EOK, pipe->Round);',
+     'a flush of an empty pipe starts no new round'),
+    (PIPE, '    if (__IsFlushing(pipe)) {\n        // The client asked for its slots back.',
+     '    if (false) {\n        // The client asked for its slots back.',
+     'a transfer that ends during a flush does not count for it'),
+    (PIPE, '    if (__IsFlushing(pipe)) {\n        ctt_usbhost_flush_pipe_response(message, OS_EBUSY, pipe->Round);',
+     '    if (false) {\n        ctt_usbhost_flush_pipe_response(message, OS_EBUSY, pipe->Round);',
+     'a second flush is started while the first waits'),
+
+    # A pulled device.
+    (PIPE, '        pipe->State = pipe->State == USB_PIPE_FLUSHING ? USB_PIPE_GONE_FLUSHING : USB_PIPE_GONE;\n\n'
+           '        // A transfer that still waits',
+     '        // A transfer that still waits', 'a pulled device leaves its pipes open'),
+    (PIPE, '            if (slot->State != USB_PIPE_SLOT_QUEUED || !__IsOffHardware(slot->Transfer)) {\n                continue;',
+     '            if (true) {\n                continue;', 'slots that wait for a pulled device are not taken back'),
+    (PIPE, '            __StoreResult(pipe, transfer->PipeSlot, OS_ENOENT, USBTRANSFERCODE_INVALID, 0);\n            break;\n'
+           '        case USB_PIPE_OPEN:',
+     '            __StoreResult(pipe, transfer->PipeSlot, OS_EDEVFAULT, USBTRANSFERCODE_INVALID, 0);\n            break;\n'
+     '        case USB_PIPE_OPEN:', 'a slot of a pulled device does not say OS_ENOENT'),
+    (PIPE, '            pipe->Direction == (enum USBTransferDirection)description->direction && !__IsGone(pipe)) {',
+     '            pipe->Direction == (enum USBTransferDirection)description->direction) {',
+     'the pipe of a pulled device blocks the endpoint for a new device'),
+
+    # Open and close.
+    (PIPE, '    if (pageSize % description->slot_size != 0 || pool->RelativeOffset % description->slot_size != 0) {',
+     '    if (pageSize % description->slot_size != 0) {', 'the first slot may cross a page'),
+    (PIPE, '    if (pageSize % description->slot_size != 0 || pool->RelativeOffset % description->slot_size != 0) {',
+     '    if (pool->RelativeOffset % description->slot_size != 0) {', 'slots may cross pages'),
+    (PIPE, '    if ((pool->Token.Options.Scope & scope) != scope) {', '    if (false) {',
+     'the access of the token is not checked'),
+    (PIPE, '        GrantTokenScopeWrite : GrantTokenScopeRead;\n    if ((pool',
+     '        GrantTokenScopeRead : GrantTokenScopeWrite;\n    if ((pool',
+     'an IN pipe asks for read access and an OUT pipe for write access'),
+    (PIPE, '    if (bytes > __SHMTransferLength(pool)) {', '    if (false) {',
+     'the slots may be more than the pool holds'),
+    (PIPE, '        description->slot_count == 0 || description->slot_count > USB_PIPE_SLOTS_MAX) {',
+     '        description->slot_count == 0) {', 'no limit on the number of slots'),
+    (PIPE, '    if (description->max_packet_size == 0 || (description->endpoint_address & 0x0F) == 0) {',
+     '    if (description->max_packet_size == 0) {', 'a pipe on the control endpoint'),
+    (PIPE, '    if ((unsigned int)description->speed > CTT_USB_SPEED_SUPER_PLUS) {', '    if (false) {',
+     'a speed the contract does not have is accepted'),
+    (PIPE, '    if (__EndpointHasPipe(controller, description)) {', '    if (false) {',
+     'two pipes on one endpoint'),
+    (PIPE, '    if (pipe->QueuedCount != 0 || __IsFlushing(pipe)) {\n        ctt_usbhost_close_pipe_response(message, OS_EBUSY);',
+     '    if (__IsFlushing(pipe)) {\n        ctt_usbhost_close_pipe_response(message, OS_EBUSY);',
+     'a close with slots queued shuts the pipe'),
+    (PIPE, '    pipe->State = USB_PIPE_GONE;\n    for (i = 0; pipe->Slots != NULL && i < pipe->SlotCount; i++) {',
+     '    for (i = 0; pipe->Slots != NULL && i < pipe->SlotCount; i++) {',
+     'a pipe whose close failed takes requests'),
+    (PIPE, '        oserr = SHMRelease(&pipe->Pool);\n', '        oserr = OS_EOK;\n',
+     'a closed pipe keeps the pool'),
+    (PIPE, '    oserr = UsbTransferDmaDestroy(transfer);\n', '    oserr = OS_EOK;\n',
+     'a closed pipe keeps its mappings'),
+    (PIPE, '                __StoreResult(pipe, i, OS_ENOENT, USBTRANSFERCODE_INVALID, 0);\n            }\n        }\n'
+           '        __SendResults(pipe);\n',
+     '                __StoreResult(pipe, i, OS_ENOENT, USBTRANSFERCODE_INVALID, 0);\n            }\n        }\n',
+     'the client is not told when the controller is taken down'),
+
+    # The hooks of the manager.
+    (MANAGER, '    if (transfer->Pipe != NULL) {\n        UsbPipeTransferEnded(transfer);\n        return ITERATOR_CONTINUE;\n    }\n',
+     '', 'the manager answers and destroys a slot transfer that ended'),
+    (MANAGER, '    if (transfer->Pipe != NULL) {\n        UsbPipeTransferRetired(transfer);\n        return ITERATOR_CONTINUE;\n    }\n',
+     '', 'the manager answers and destroys a slot transfer that was taken back'),
+    (MANAGER, '    UsbPipesSendResults(controller);\n\n    controller->State.OperationsInFlight--;\n'
+              '    controller->State.ProcessingTransfers = false;',
+     '    controller->State.OperationsInFlight--;\n    controller->State.ProcessingTransfers = false;',
+     'no results event after a pass over finished transfers'),
+    (MANAGER, '        if (transfer->Pipe != NULL) {\n            if (UsbPipeDestroyForTransfer(controller, transfer) != OS_EOK) {\n'
+              '                return;\n            }\n            continue;\n        }\n',
+     '', 'controller teardown treats a slot transfer like any other'),
+
+    # The xHCI driver.
+    (TRANSFER, '    uint64_t                      offset = transfer->Dma.MappingOffset;',
+     '    uint64_t                      offset = 0;', 'the controller is pointed at the start of the slot'),
+    (TRANSFER, '            transfer->Dma.Mapping,\n            transfer->Dma.MappingOffset,\n',
+     '            transfer->Dma.Mapping,\n            0,\n', 'the device access starts at the start of the slot'),
+    (TRANSFER, '    if (code == XHCI_TRB_COMPLETION_STOPPED || code == XHCI_TRB_COMPLETION_STOPPED_LENGTH_INVALID ||',
+     '    if (code == XHCI_TRB_COMPLETION_STOPPED_LENGTH_INVALID ||',
+     'a Stopped event ends its transfer and halts the endpoint'),
+    (TRANSFER, '    if (code == XHCI_TRB_COMPLETION_STOPPED || code == XHCI_TRB_COMPLETION_STOPPED_LENGTH_INVALID ||',
+     '    if (code == XHCI_TRB_COMPLETION_STOPPED ||',
+     'a Stopped - Length Invalid event ends its transfer and halts the endpoint'),
+    (TRANSFER, '        code == XHCI_TRB_COMPLETION_STOPPED_SHORT_PACKET) {', '        false) {',
+     'a Stopped - Short Packet event ends its transfer and halts the endpoint'),
+    (TRANSFER, '    if (controller->DoorbellMode == XHCI_DOORBELL_WRITE_AT_ONCE) {\n        controller->DoorbellMode = XHCI_DOORBELL_HELD;',
+     '    if (false) {\n        controller->DoorbellMode = XHCI_DOORBELL_HELD;', 'a batch does not hold the doorbell'),
+    (TRANSFER, '    if (controller->DoorbellMode == XHCI_DOORBELL_HELD_AND_OWED) {\n'
+               '        __WriteDoorbell(controller, controller->OwedDoorbellSlot, controller->OwedDoorbellTarget);\n    }\n'
+               '    controller->DoorbellMode = XHCI_DOORBELL_WRITE_AT_ONCE;',
+     '    controller->DoorbellMode = XHCI_DOORBELL_WRITE_AT_ONCE;', 'the doorbell of a batch is never written'),
+    (TRANSFER, '    }\n    controller->DoorbellMode = XHCI_DOORBELL_WRITE_AT_ONCE;\n}', '    }\n}',
+     'the doorbell stays held after a batch'),
+    (TRANSFER, '        (controller->OwedDoorbellSlot != slotId || controller->OwedDoorbellTarget != target)) {',
+     '        false) {', 'the doorbell of the first endpoint of a batch is lost'),
+    (TRANSFER, '    *slotLimitOut = XHCI_RING_TRB_COUNT - 1;', '    *slotLimitOut = XHCI_RING_TRB_COUNT;',
+     'the slot limit counts the link entry of the ring'),
+    (COMMAND, '        maxBurst = transfer->MaxBurst;', '        maxBurst = 0;',
+     'the burst size does not reach the endpoint context'),
+    (COMMAND, '    } else if (transfer->Type == USBTRANSFER_TYPE_BULK && transfer->Speed >= USBSPEED_SUPER) {',
+     '    } else if (transfer->Type == USBTRANSFER_TYPE_BULK) {', 'a burst size below SuperSpeed'),
+    (COMMAND, '    if (endpoint->State == XHCI_ENDPOINT_HALTED) {\n        return __SubmitResetEndpoint(controller, endpoint);\n    }\n'
+              '    return __SubmitStopEndpoint(controller, endpoint);',
+     '    return __SubmitStopEndpoint(controller, endpoint);', 'a cancel on a halted endpoint sends Stop Endpoint'),
+    (COMMAND, '    XhciTransferMarkCancelled(controller, transfer);\n\n'
+              '    if (endpoint->State == XHCI_ENDPOINT_RESET_PENDING ||\n        endpoint->State == XHCI_ENDPOINT_STOP_PENDING ||',
+     '    XhciTransferMarkCancelled(controller, transfer);\n\n    if (endpoint->State == XHCI_ENDPOINT_STOP_PENDING ||',
+     'a cancel during a Reset Endpoint sends a second command'),
+]
+
+
+def copy_tree(directory):
+    """A copy of the xHCI driver, the common USB code and the test sources,
+    at the same relative places. librt is linked from the working tree."""
+    tree = Path(directory) / 'tree'
+    if tree.exists():
+        shutil.rmtree(tree)
+    for part in ('xhci', 'common'):
+        shutil.copytree(USB / part, tree / 'modules/serial/usb' / part)
+    (tree / 'librt').symlink_to(ROOT / 'librt')
+    testing = tree / 'testing'
+    testing.mkdir()
+    for path in (ROOT / 'testing').iterdir():
+        if path.is_file() and path.name.startswith(('xhci_', 'usb_')) and path.suffix in ('.c', '.inc', '.h'):
+            shutil.copy(path, testing / path.name)
+    return tree
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mutation-check', action='store_true')
+    args = parser.parse_args()
+
+    for name, before, _, reason in MUTATIONS:
+        count = (USB / name).read_text().count(before)
+        if count != 1:
+            raise SystemExit(f'mutation "{reason}": its text is found {count} times in {name}')
+
+    with tempfile.TemporaryDirectory(prefix='vali-usb-pipe-') as directory:
+        harness.generate_protocols(directory)
+        binary = harness.build(directory, SOURCES, Path(directory) / 'manager')
+        result = harness.run(binary)
+        print('\n'.join(line for line in result.stdout.splitlines() if line.startswith('USB pipes')))
+        if result.returncode != 0:
+            print(result.stdout[-2000:], result.stderr[-4000:], sep='')
+            raise SystemExit(f'the pipe tests failed with {result.returncode}')
+        if not args.mutation_check:
+            return
+
+        survivors = []
+        for name, before, after, reason in MUTATIONS:
+            tree = copy_tree(directory)
+            source = tree / 'modules/serial/usb' / name
+            source.write_text(source.read_text().replace(before, after))
+            binary = harness.build(directory, SOURCES, Path(directory) / 'mutant', tree)
+            try:
+                result = harness.run(binary)
+            except harness.subprocess.TimeoutExpired:
+                # A mutant that never ends has failed too.
+                print(f'Rejected mutation: {reason} (the test did not end)', flush=True)
+                continue
+            if result.returncode == 0:
+                survivors.append(reason)
+                print(f'SURVIVED: {reason}', flush=True)
+                continue
+            if 'line ' not in result.stdout and 'Sanitizer' not in result.stderr and \
+                    'runtime error' not in result.stderr:
+                raise SystemExit(f'Mutation "{reason}" failed without a check line:\n'
+                                 f'{result.stdout[-1000:]}{result.stderr[-2000:]}')
+            print(f'Rejected mutation: {reason}', flush=True)
+        if survivors:
+            raise SystemExit(f'{len(survivors)} mutations survived: ' + '; '.join(survivors))
+        print(f'USB pipes: {len(MUTATIONS)} mutations rejected')
+
+
+if __name__ == '__main__':
+    main()

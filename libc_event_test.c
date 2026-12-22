@@ -123,24 +123,16 @@ OSNotificationQueuePost(
     return g_postResult;
 }
 
+// Uses that write() took and has not given back yet.
+static int g_uses;
+
 stdio_handle_t*
-stdio_handle_get(
+stdio_handle_acquire(
     _In_ int iod)
 {
     CHECK(iod == g_handle.IOD);
+    g_uses++;
     return &g_handle;
-}
-
-long
-lseek(
-    _In_ int  fd,
-    _In_ long offset,
-    _In_ int  origin)
-{
-    (void)fd;
-    (void)offset;
-    (void)origin;
-    abort();
 }
 
 int
@@ -159,6 +151,14 @@ stdio_handle_create(
     (void)opsContext;
     (void)handleOut;
     abort();
+}
+
+void
+stdio_handle_release(
+    _In_ stdio_handle_t* handle)
+{
+    CHECK(handle == &g_handle && g_uses == 1);
+    g_uses--;
 }
 
 int
@@ -313,5 +313,6 @@ main(void)
     __TestResetEvent();
     __TestSemaphoreEvent();
     __TestFailures();
+    CHECK(g_uses == 0);
     return 0;
 }

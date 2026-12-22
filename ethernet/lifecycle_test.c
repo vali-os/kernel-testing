@@ -288,6 +288,9 @@ EthernetFirmwareRead(
         return OS_EDEVFAULT;
     }
     memset(configuration, 0, sizeof(*configuration));
+    configuration->Mode = EthernetPhyModeRgmiiRxId;
+    configuration->PhyAddress = 1;
+    configuration->MaxSpeed = 100;
     configuration->MacPresent = 1;
     configuration->Mac[0] = g_createFailure == CreateMac ? 1 : 2;
     configuration->Mac[5] = 1;
@@ -382,8 +385,12 @@ oserr_t
 PhyInitialize(
     _Out_ PhyDevice_t*                          phy,
     _In_  MdioBus_t*                            bus,
-    _In_  const EthernetFirmware_t* configuration)
+    _In_  const PhyConfiguration_t* configuration)
 {
+    // GENET copies the three values the PHY layer needs from the firmware.
+    assert(configuration->Mode == EthernetPhyModeRgmiiRxId);
+    assert(configuration->Address == 1 && configuration->MaxSpeed == 100);
+
     // Production PhyInitialize records the bus before any fallible step.
     phy->Bus = bus;
     return g_createFailure == CreatePhy ? OS_EDEVFAULT : OS_EOK;

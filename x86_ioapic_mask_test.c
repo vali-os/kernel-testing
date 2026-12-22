@@ -1,5 +1,5 @@
 // Checks the x86 line hooks of a one-shot line (docs/interrupt-oneshot-design.md,
-// K9 and K10): InterruptLineCheckOneShot, InterruptLineMask and
+// K9 and K10) and the disable of every x86 line: InterruptLineCheckOneShot, InterruptLineMask and
 // InterruptLineUnmask in kernel/arch/x86/interrupts/api.c, the I/O APIC entry
 // functions and the controller lock in apicio.c, the IMR changes of the
 // legacy PIC in pic.c and the EOI of old I/O APICs in apichelpers.c.
@@ -380,9 +380,99 @@ __TestIoApicMask(void)
     CHECK(InterruptConfigure(&resource, 1) == OS_EOK);
     CHECK(__EntryLow(20) == low);
     CHECK(InterruptConfigure(&resource, 0) == OS_EOK);
-    CHECK(__EntryLow(20) == APIC_MASKED);
+    CHECK(__EntryLow(20) == (low | APIC_MASKED) && __EntryHigh(20) == high);
+    CHECK(g_lastWindowWasRead);
     CHECK(g_ioApicRegisters[0x10 + 2 * 19] == 0x12345 && g_ioApicRegisters[0x10 + 2 * 21] == 0x6789A);
     puts("x86 one-shot mask: only the mask bit changes, read back, under the controller lock passed");
+}
+
+// The request bit of a pin, as QEMU's ioapic_set_irq keeps it. A level pin
+// follows its line, also while it is masked. An edge pin ignores a line that
+// falls, and a line that rises while the pin is masked.
+static uint32_t g_pinRequests;
+
+static void
+__SetPin(
+    _In_ int pin,
+    _In_ int level)
+{
+    if (__EntryLow(pin) & APIC_LEVEL_TRIGGER) {
+        g_pinRequests = level ? (g_pinRequests | (1U << pin)) : (g_pinRequests & ~(1U << pin));
+    } else if (level && !(__EntryLow(pin) & APIC_MASKED)) {
+        g_pinRequests |= 1U << pin;
+    }
+}
+
+static int
+__PinDelivers(
+    _In_ int pin)
+{
+    return !(__EntryLow(pin) & APIC_MASKED) && (g_pinRequests & (1U << pin));
+}
+
+// InterruptConfigure turns a pin off with its mask bit alone, for every line.
+// The I/O APIC then still follows a level line, and the next enable finds the
+// state that the device is in now. A later reservation replaces the entry.
+static void
+__TestIoApicDisable(void)
+{
+    InterruptControllerResource_t resource = __Line(20, INTERRUPT_NONE, 0);
+    InterruptControllerResource_t level = __Line(11, 1,
+        INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY);
+    InterruptControllerResource_t edge = __Line(11, 1, INTERRUPT_ACPICONFORM_PRESENT);
+    uint32_t                      low;
+
+    // A cause that is raised while the line is off is delivered by the enable.
+    g_ioApicRegisters[0x10 + 2 * 20] = APIC_MASKED;
+    CHECK(InterruptConfigure(&resource, 1) == OS_EOK);
+    low = __EntryLow(20);
+    CHECK(InterruptConfigure(&resource, 0) == OS_EOK);
+    CHECK(__EntryLow(20) == (low | APIC_MASKED));
+    __SetPin(20, 1);
+    CHECK(!__PinDelivers(20));
+    CHECK(InterruptConfigure(&resource, 1) == OS_EOK);
+    CHECK(__EntryLow(20) == low && __PinDelivers(20));
+
+    // A cause that the device takes back while the line is off is gone.
+    CHECK(InterruptConfigure(&resource, 0) == OS_EOK);
+    __SetPin(20, 0);
+    CHECK(InterruptConfigure(&resource, 1) == OS_EOK);
+    CHECK(!__PinDelivers(20));
+
+    // A disable of a line that a one-shot hold has masked keeps it masked, and
+    // the next enable opens it.
+    InterruptLineMask(&resource);
+    CHECK(InterruptConfigure(&resource, 0) == OS_EOK);
+    CHECK(__EntryLow(20) == (low | APIC_MASKED));
+    CHECK(InterruptConfigure(&resource, 1) == OS_EOK && __EntryLow(20) == low);
+
+    // The EOI of an old I/O APIC for a line that was turned off meanwhile
+    // keeps the entry as the disable left it.
+    CHECK(InterruptConfigure(&resource, 0) == OS_EOK);
+    g_localApic[APIC_VERSION / 4] = 0x01;
+    ApicSendEoi(20, INTERRUPT_PHYSICAL_BASE + 20);
+    g_localApic[APIC_VERSION / 4] = 0x14;
+    CHECK(__EntryLow(20) == (low | APIC_MASKED));
+
+    // A new reservation of a released pin gets its own trigger and polarity,
+    // in both directions, and its own vector.
+    g_ioApicRegisters[0x10 + 2 * 11] = APIC_MASKED;
+    CHECK(InterruptConfigure(&level, 1) == OS_EOK);
+    low = __EntryLow(11);
+    CHECK(!(low & APIC_MASKED) && (low & APIC_LEVEL_TRIGGER) && (low & APIC_ACTIVE_LOW));
+    CHECK(InterruptConfigure(&level, 0) == OS_EOK);
+    edge.TableIndex = INTERRUPT_PHYSICAL_BASE + 12;
+    CHECK(InterruptConfigure(&edge, 1) == OS_EOK);
+    low = __EntryLow(11);
+    CHECK(!(low & (APIC_MASKED | APIC_LEVEL_TRIGGER | APIC_ACTIVE_LOW)));
+    CHECK((low & 0xFF) == INTERRUPT_PHYSICAL_BASE + 12);
+    CHECK(InterruptConfigure(&edge, 0) == OS_EOK && __EntryLow(11) == (low | APIC_MASKED));
+    CHECK(InterruptConfigure(&level, 1) == OS_EOK);
+    CHECK((__EntryLow(11) & APIC_LEVEL_TRIGGER) && (__EntryLow(11) & 0xFF) == INTERRUPT_PHYSICAL_BASE + 11);
+    CHECK(InterruptConfigure(&level, 0) == OS_EOK);
+    CHECK(g_controllerLockDepth == 0);
+    puts("x86 disable: the trigger and the vector stay, the state of a level line is followed, and a new "
+         "reservation gets its own entry passed");
 }
 
 // An old I/O APIC (version below 0x10) takes no EOI from the local APIC. The
@@ -431,6 +521,14 @@ __TestPicMask(void)
     CHECK(g_primaryMask == 0xA0 && g_secondaryMask == 0x45);
     InterruptLineUnmask(&secondary);
     CHECK(g_primaryMask == 0xA0 && g_secondaryMask == 0x41);
+
+    // A disable in PIC mode also changes only the IMR bit, not the ELCR.
+    g_elcrLow = 0x08;
+    CHECK(InterruptConfigure(&primary, 0) == OS_EOK);
+    CHECK(g_primaryMask == 0xA8 && g_secondaryMask == 0x41 && g_elcrLow == 0x08);
+    CHECK(InterruptConfigure(&primary, 1) == OS_EOK);
+    CHECK(g_primaryMask == 0xA0 && g_elcrLow == 0x08);
+    g_elcrLow = 0;
     CHECK(g_controllerLockDepth == 0);
     g_testMode = InterruptMode_APIC;
     puts("x86 one-shot PIC mask: only the line's IMR bit changes, under the controller lock passed");
@@ -452,6 +550,7 @@ main(void)
 
     __TestCheck();
     __TestIoApicMask();
+    __TestIoApicDisable();
     __TestOldIoApicEoi();
     __TestPicMask();
     return 0;

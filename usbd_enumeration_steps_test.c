@@ -4,10 +4,14 @@
 // and the device removed, and must not try again after a request that ran out
 // of time. A device that enumerates gives one debug line with its port, speed,
 // vendor and product ID, class, address and device id.
+//
+// The last part gives the device several configurations and checks which one
+// usbd reads, selects and passes on to the class driver.
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "../services/usbd/devices.c"
+#include "../services/usbd/configuration.c"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -35,6 +39,33 @@ static unsigned int         g_warnings;
 static unsigned int         g_debugs;
 static char                 g_errorLine[256];
 static char                 g_debugLine[256];
+static char                 g_choiceLine[256];
+static char                 g_warningLine[256];
+
+// One configuration of the fake device, for the tests of the choice.
+struct __TestConfiguration {
+    uint8_t              Value;          // bConfigurationValue
+    uint8_t              InterfaceCount;
+    uint8_t              Class;          // Of the first interface
+    uint8_t              Subclass;
+    uint8_t              Protocol;
+    enum USBTransferCode ReadResult;     // What a read by position answers
+};
+
+#define TEST_READS_MAX 16
+
+// With g_configurationCount 0 the device descriptor reports no count and the
+// device behaves as before: one mass storage configuration with value 1.
+static const struct __TestConfiguration* g_configurations;
+static uint8_t      g_configurationCount;
+static uint8_t      g_deviceClass;
+static unsigned int g_expectedWarnings;
+static uint8_t      g_readPositions[TEST_READS_MAX];
+static unsigned int g_readCount;
+static uint8_t      g_activePosition;
+static int          g_selectedValue;
+static unsigned int g_registeredSubclass;
+static uint8_t      g_registeredPosition;
 
 void
 OSSysLogWrite(
@@ -52,7 +83,14 @@ OSSysLogWrite(
         snprintf(g_errorLine, sizeof(g_errorLine), "%s", line);
     } else if (level == OSSYSLOGLEVEL_WARNING) {
         g_warnings++;
+        snprintf(g_warningLine, sizeof(g_warningLine), "%s", line);
     } else if (level == OSSYSLOGLEVEL_DEBUG) {
+        // The line about the choice of a configuration comes before the
+        // line of the registered device and is kept apart from it.
+        if (strstr(line, " configurations, number ") != NULL) {
+            snprintf(g_choiceLine, sizeof(g_choiceLine), "%s", line);
+            return;
+        }
         g_debugs++;
         snprintf(g_debugLine, sizeof(g_debugLine), "%s", line);
     }
@@ -189,7 +227,8 @@ UsbGetDeviceDescriptor(
 {
     CHECK(deviceContext->device_address == 5);
     memset(deviceDescriptor, 0, sizeof(*deviceDescriptor));
-    deviceDescriptor->Class = USB_CLASS_INTERFACE;
+    deviceDescriptor->Class = g_deviceClass;
+    deviceDescriptor->ConfigurationCount = g_configurationCount;
     deviceDescriptor->VendorId = 0x0781;
     deviceDescriptor->ProductId = 0x5581;
     deviceDescriptor->StringIndexProduct = 2;
@@ -218,15 +257,72 @@ UsbGetActiveConfigDescriptor(
     static usb_device_interface_setting_t setting;
     static usb_device_interface_t         interface;
 
-    (void)deviceContext;
+    // The length of a configuration that the choice read must not be used
+    // for the selected one.
+    CHECK(deviceContext->configuration_length == 0);
+    g_activePosition = deviceContext->configuration_index;
     memset(configuration, 0, sizeof(*configuration));
+    memset(&setting, 0, sizeof(setting));
     configuration->base.ConfigurationValue = 1;
     configuration->base.NumInterfaces = 1;
     setting.base.Class = USB_CLASS_MSD;
+    if (g_configurationCount != 0) {
+        const struct __TestConfiguration* source;
+
+        CHECK(deviceContext->configuration_index < g_configurationCount);
+        source = &g_configurations[deviceContext->configuration_index];
+        configuration->base.ConfigurationValue = source->Value;
+        configuration->base.NumInterfaces = source->InterfaceCount;
+        setting.base.Class    = source->Class;
+        setting.base.Subclass = source->Subclass;
+        setting.base.Protocol = source->Protocol;
+    }
     interface.settings = &setting;
     interface.settings_count = 1;
-    configuration->interfaces = &interface;
+    configuration->interfaces = configuration->base.NumInterfaces != 0 ? &interface : NULL;
     return __Answer(STEP_CONFIGURATION);
+}
+
+// A read by position, which only the choice between configurations makes.
+enum USBTransferCode
+UsbGetConfigDescriptor(
+    _In_ usb_device_context_t*       deviceContext,
+    _In_ int                         configurationIndex,
+    _In_ usb_device_configuration_t* configuration)
+{
+    static usb_device_interface_setting_t setting;
+    static usb_device_interface_t         interface;
+    const struct __TestConfiguration*     source;
+
+    CHECK(deviceContext->device_address == 5);
+    CHECK(configurationIndex >= 0 && configurationIndex < g_configurationCount);
+    CHECK(g_readCount < TEST_READS_MAX);
+    g_readPositions[g_readCount++] = (uint8_t)configurationIndex;
+
+    // A failed read leaves no interfaces behind, and its header is not valid.
+    source = &g_configurations[configurationIndex];
+    memset(configuration, 0, sizeof(*configuration));
+    if (source->ReadResult != USBTRANSFERCODE_SUCCESS) {
+        configuration->base.NumInterfaces = 1;
+        return source->ReadResult;
+    }
+
+    // A real read stores the length when the position is the selected one,
+    // which is position 0 during the choice. usbd must clear it before it
+    // reads the configuration it picked.
+    if (configurationIndex == deviceContext->configuration_index) {
+        deviceContext->configuration_length = 32;
+    }
+    memset(&setting, 0, sizeof(setting));
+    configuration->base.ConfigurationValue = source->Value;
+    configuration->base.NumInterfaces = source->InterfaceCount;
+    setting.base.Class    = source->Class;
+    setting.base.Subclass = source->Subclass;
+    setting.base.Protocol = source->Protocol;
+    interface.settings = &setting;
+    interface.settings_count = 1;
+    configuration->interfaces = source->InterfaceCount != 0 ? &interface : NULL;
+    return USBTRANSFERCODE_SUCCESS;
 }
 
 void UsbFreeConfigDescriptor(_In_ usb_device_configuration_t* configuration) { (void)configuration; }
@@ -237,7 +333,7 @@ UsbSetConfiguration(
     _In_ int                   configurationIndex)
 {
     (void)deviceContext;
-    CHECK(configurationIndex == 1);
+    g_selectedValue = configurationIndex;
     return __Answer(STEP_SET_CONFIGURATION);
 }
 
@@ -246,8 +342,12 @@ DeviceRegister(
     _In_ Device_t*    device,
     _In_ unsigned int flags)
 {
-    (void)device; (void)flags;
+    (void)flags;
     g_calls[STEP_REGISTRATION]++;
+    // The class driver gets the class in the subclass field and the position
+    // of the selected configuration in the device context.
+    g_registeredSubclass = device->Subclass;
+    g_registeredPosition = ((UsbDevice_t*)device)->DeviceContext.configuration_index;
     return g_failAt == STEP_REGISTRATION ? UUID_INVALID : 100;
 }
 
@@ -290,18 +390,22 @@ __Enumerate(
     g_failCode = failCode;
     memset(g_calls, 0, sizeof(g_calls));
     g_disables = g_detaches = g_errors = g_warnings = g_debugs = 0;
-    g_errorLine[0] = g_debugLine[0] = 0;
+    g_errorLine[0] = g_debugLine[0] = g_choiceLine[0] = g_warningLine[0] = 0;
+    g_readCount = 0;
+    g_activePosition = 0xFF;
+    g_selectedValue = -1;
 
     oserr = UsbCoreDevicesCreate(&controller, &hub, &port);
     CHECK(!controller.EnumerationRecovery.Pending);
     if (oserr == OS_EOK) {
-        CHECK(port.Device != NULL && g_disables == 0 && g_errors == 0 && g_warnings == 0);
+        CHECK(port.Device != NULL && g_disables == 0 && g_errors == 0);
+        CHECK(g_warnings == g_expectedWarnings);
         CHECK(UsbCoreDevicesDestroy(&controller, &port) == OS_EOK);
     } else {
         // A clean port: disabled, device removed from the controller and usbd.
         CHECK(port.Device == NULL && port.Connected == 0 && port.Enabled == 0);
         CHECK(g_disables == 1 && g_detaches == 1);
-        CHECK(g_errors == 1 && g_warnings == 0 && g_debugs == 0);
+        CHECK(g_errors == 1 && g_warnings == g_expectedWarnings && g_debugs == 0);
         CHECK(strncmp(g_errorLine, "[usb] [0:3] enumeration stopped at ", 35) == 0);
     }
     return oserr;
@@ -326,14 +430,198 @@ __ExpectStop(
     }
 }
 
+// Enumerates a device with the given configurations and checks which
+// positions were read for the choice, which position was read as the selected
+// one, which value went into SET_CONFIGURATION and what the class driver got.
+static void
+__ExpectChoice(
+    _In_ uint8_t                           deviceClass,
+    _In_ const struct __TestConfiguration* configurations,
+    _In_ uint8_t                           count,
+    _In_ unsigned int                      expectedReads,
+    _In_ unsigned int                      expectedWarnings,
+    _In_ uint8_t                           expectedPosition)
+{
+    unsigned int i;
+
+    g_deviceClass        = deviceClass;
+    g_configurations     = configurations;
+    g_configurationCount = count;
+    g_expectedWarnings   = expectedWarnings;
+    CHECK(__Enumerate(USBSPEED_HIGH, STEP_NONE, USBTRANSFERCODE_SUCCESS) == OS_EOK);
+
+    // The positions are read once each, in order.
+    CHECK(g_readCount == expectedReads);
+    for (i = 0; i < g_readCount; i++) {
+        CHECK(g_readPositions[i] == i);
+    }
+    CHECK(g_activePosition == expectedPosition && g_registeredPosition == expectedPosition);
+    CHECK(g_selectedValue == configurations[expectedPosition].Value);
+    CHECK(g_calls[STEP_CONFIGURATION] == 1 && g_calls[STEP_SET_CONFIGURATION] == 1);
+
+    g_deviceClass        = USB_CLASS_INTERFACE;
+    g_configurations     = NULL;
+    g_configurationCount = 0;
+    g_expectedWarnings   = 0;
+}
+
+static void
+__TestConfigurationChoice(void)
+{
+    // QEMU's usb-net: communications device class, RNDIS first with value 2,
+    // CDC-ECM second with value 1.
+    static const struct __TestConfiguration usbNet[] = {
+        { 2, 1, USB_CLASS_CDC, 0x02, 0xFF, USBTRANSFERCODE_SUCCESS },
+        { 1, 2, USB_CLASS_CDC, 0x06, 0x00, USBTRANSFERCODE_SUCCESS }
+    };
+    // A Realtek RTL8153: device class 0, vendor mode first, CDC-ECM second.
+    static const struct __TestConfiguration realtek[] = {
+        { 1, 1, USB_CLASS_VENDOR_SPEC, 0xFF, 0x00, USBTRANSFERCODE_SUCCESS },
+        { 2, 2, USB_CLASS_CDC, 0x06, 0x00, USBTRANSFERCODE_SUCCESS }
+    };
+    // The second configuration cannot be read.
+    static const struct __TestConfiguration unreadable[] = {
+        { 1, 1, USB_CLASS_MSD, 0x06, 0x50, USBTRANSFERCODE_SUCCESS },
+        { 2, 1, USB_CLASS_HID, 0x00, 0x00, USBTRANSFERCODE_STALL }
+    };
+    // The first configuration has no interfaces.
+    static const struct __TestConfiguration emptyFirst[] = {
+        { 1, 0, 0, 0, 0, USBTRANSFERCODE_SUCCESS },
+        { 2, 1, USB_CLASS_HID, 0x01, 0x01, USBTRANSFERCODE_SUCCESS }
+    };
+    // The only configuration has no interfaces.
+    static const struct __TestConfiguration emptyOnly[] = {
+        { 1, 0, 0, 0, 0, USBTRANSFERCODE_SUCCESS }
+    };
+    // No configuration can be read by position.
+    static const struct __TestConfiguration noneReadable[] = {
+        { 1, 1, USB_CLASS_MSD, 0x06, 0x50, USBTRANSFERCODE_STALL },
+        { 2, 1, USB_CLASS_HID, 0x00, 0x00, USBTRANSFERCODE_STALL }
+    };
+    static struct __TestConfiguration many[12];
+    unsigned int                      i;
+
+    // One configuration: no read by position, position 0, no choice line.
+    static const struct __TestConfiguration single[] = {
+        { 1, 1, USB_CLASS_CDC, 0x02, 0xFF, USBTRANSFERCODE_SUCCESS }
+    };
+    __ExpectChoice(USB_CLASS_CDC, single, 1, 0, 0, 0);
+    CHECK(g_choiceLine[0] == 0);
+
+    __ExpectChoice(USB_CLASS_CDC, usbNet, 2, 2, 0, 1);
+    CHECK(strcmp(g_choiceLine,
+        "[usb] [0:3] device 0781:5581 has 2 configurations, number 1 is selected") == 0);
+    // The class driver is matched on class 0x02 in the upper half.
+    CHECK(g_registeredSubclass == 0x20000);
+    CHECK(strstr(g_debugLine, "class 02 at address 5") != NULL);
+
+    // Device class 0 takes the class of the first interface of the selected
+    // configuration, not of the first configuration.
+    __ExpectChoice(USB_CLASS_INTERFACE, realtek, 2, 2, 0, 1);
+    CHECK(g_registeredSubclass == 0x20000);
+
+    // A configuration that cannot be read is left out with one warning.
+    __ExpectChoice(USB_CLASS_INTERFACE, unreadable, 2, 2, 1, 0);
+    CHECK(strcmp(g_warningLine,
+        "[usb] [0:3] configuration 1 of 2 could not be read and is left out: device stalled the request") == 0);
+    CHECK(g_registeredSubclass == 0x80000);
+    __ExpectChoice(USB_CLASS_INTERFACE, noneReadable, 2, 2, 2, 0);
+
+    // A configuration without interfaces has no first interface to look at.
+    __ExpectChoice(USB_CLASS_INTERFACE, emptyFirst, 2, 2, 0, 1);
+    CHECK(g_registeredSubclass == 0x30000);
+    __ExpectChoice(USB_CLASS_INTERFACE, emptyOnly, 1, 0, 0, 0);
+    CHECK(g_registeredSubclass == 0);
+
+    // Twelve vendor configurations: eight are read, the first is selected.
+    for (i = 0; i < 12; i++) {
+        many[i] = (struct __TestConfiguration) {
+            (uint8_t)(i + 1), 1, USB_CLASS_VENDOR_SPEC, 0, 0, USBTRANSFERCODE_SUCCESS };
+    }
+    __ExpectChoice(USB_CLASS_INTERFACE, many, 12, 8, 0, 0);
+
+    // The selected configuration cannot be read as the active one: one error
+    // line of the configuration step, and the warning stays out of it.
+    g_deviceClass = USB_CLASS_CDC; g_configurations = usbNet; g_configurationCount = 2;
+    __ExpectStop(USBSPEED_HIGH, STEP_CONFIGURATION, USBTRANSFERCODE_TIMEOUT,
+        "configuration descriptor: no answer from the controller within 5 seconds");
+    CHECK(g_readCount == 2 && g_activePosition == 1);
+    g_deviceClass = USB_CLASS_INTERFACE; g_configurations = NULL; g_configurationCount = 0;
+}
+
+// The rule itself, without any request.
+static void
+__TestConfigurationRule(void)
+{
+    static const UsbConfigurationSummary_t rndis     = { 0, 1, USB_CLASS_CDC, 0x02, 0xFF };
+    static const UsbConfigurationSummary_t rndisAt1  = { 1, 1, USB_CLASS_CDC, 0x02, 0xFF };
+    static const UsbConfigurationSummary_t sync      = { 0, 1, USB_CLASS_MISC, 0x01, 0x01 };
+    static const UsbConfigurationSummary_t modem     = { 0, 2, USB_CLASS_CDC, 0x02, 0x01 };
+    UsbConfigurationSummary_t              list[3];
+
+    // RNDIS first is passed over for ECM, and for a vendor configuration too.
+    list[0] = rndis;
+    list[1] = (UsbConfigurationSummary_t) { 1, 2, USB_CLASS_CDC, 0x06, 0x00 };
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_CDC, list, 2) == 1);
+    list[1] = (UsbConfigurationSummary_t) { 1, 1, USB_CLASS_VENDOR_SPEC, 0x00, 0x00 };
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_CDC, list, 2) == 1);
+
+    // RNDIS as the only configuration that could be read is taken.
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_CDC, list, 1) == 0);
+    // Only the first configuration of the device is passed over. RNDIS at
+    // position 1 counts as an ordinary class configuration.
+    list[0] = (UsbConfigurationSummary_t) { 0, 1, USB_CLASS_VENDOR_SPEC, 0x00, 0x00 };
+    list[1] = rndisAt1;
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 2) == 1);
+    // The answer is the position in the device, not in the list.
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, &list[1], 1) == 1);
+
+    // ActiveSync first is passed over like RNDIS.
+    list[0] = sync;
+    list[1] = (UsbConfigurationSummary_t) { 1, 1, USB_CLASS_MSD, 0x06, 0x50 };
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_MISC, list, 2) == 1);
+
+    // A serial modem has the class and subclass of RNDIS and another
+    // protocol. It is not passed over.
+    list[0] = modem;
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_CDC, list, 2) == 0);
+
+    // Vendor, NCM, ECM: the first class configuration wins, not the last.
+    list[0] = (UsbConfigurationSummary_t) { 0, 1, USB_CLASS_VENDOR_SPEC, 0xFF, 0x00 };
+    list[1] = (UsbConfigurationSummary_t) { 1, 2, USB_CLASS_CDC, 0x0D, 0x00 };
+    list[2] = (UsbConfigurationSummary_t) { 2, 2, USB_CLASS_CDC, 0x06, 0x00 };
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 3) == 1);
+
+    // A vendor specific device class keeps the first configuration, whatever
+    // its interfaces say.
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_VENDOR_SPEC, list, 3) == 0);
+
+    // All vendor specific: the first one.
+    list[1] = (UsbConfigurationSummary_t) { 1, 1, USB_CLASS_VENDOR_SPEC, 0x00, 0x00 };
+    list[2] = (UsbConfigurationSummary_t) { 2, 1, USB_CLASS_VENDOR_SPEC, 0x00, 0x00 };
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 3) == 0);
+
+    // A configuration without interfaces is only taken when nothing else is
+    // there. Its class fields are 0 and mean nothing.
+    list[0] = (UsbConfigurationSummary_t) { 0, 0, 0, 0, 0 };
+    list[1] = (UsbConfigurationSummary_t) { 1, 1, USB_CLASS_HID, 0x01, 0x01 };
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 2) == 1);
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 1) == 0);
+
+    // Nothing could be read.
+    CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 0) == 0);
+}
+
 int
 main(void)
 {
+    g_deviceClass = USB_CLASS_INTERFACE;
+
     // A SuperSpeed stick: one reset, SET_ADDRESS, descriptors, one debug line.
     CHECK(__Enumerate(USBSPEED_SUPER, STEP_NONE, USBTRANSFERCODE_SUCCESS) == OS_EOK);
     CHECK(g_calls[STEP_FIRST_RESET] == 1 && g_calls[STEP_SECOND_RESET] == 0);
     CHECK(g_calls[STEP_INITIAL_DESCRIPTOR] == 0 && g_calls[STEP_SET_ADDRESS] == 1);
-    CHECK(g_debugs == 1);
+    CHECK(g_debugs == 1 && g_readCount == 0 && g_activePosition == 0 && g_selectedValue == 1);
     CHECK(strcmp(g_debugLine,
         "[usb] [0:3] super-speed device 0781:5581 class 08 at address 5, registered as device 100") == 0);
 
@@ -372,5 +660,10 @@ main(void)
         "device descriptor: no response from the device");
     CHECK(g_calls[STEP_DEVICE_DESCRIPTOR] == 2);
     puts("usbd enumeration steps: one named error line per stopped step, no retry after a timeout, clean port, one debug line per device");
+
+    __TestConfigurationRule();
+    __TestConfigurationChoice();
+    puts("usbd configuration choice: RNDIS and vendor modes passed over, position and value kept apart, "
+         "unreadable configurations left out, at most eight read");
     return 0;
 }

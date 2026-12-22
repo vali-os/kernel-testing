@@ -1,5 +1,8 @@
 """Build the GLES read-back test (testing/target/glesreadback) against a Mesa build directory.
 
+testing/gleswindow_build.py builds the GLES window test with the functions of
+this file. class Program below says what differs between the two.
+
 One command builds the program for the platform the Mesa build is for:
 
 - A Vali build of Mesa (the configure command of docs/graphics-mesa-build.md,
@@ -36,6 +39,7 @@ Examples:
         --output build/glesreadback-host
 """
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -49,6 +53,27 @@ V3D_TEST_DIR = ROOT / 'testing/target/v3dtest'
 COMMON_SOURCES = (PROGRAM_DIR / 'glesreadback.c', PROGRAM_DIR / 'readback_check.c',
                   V3D_TEST_DIR / 'triangle_image.c', V3D_TEST_DIR / 'tiling.c')
 ENTRY_SOURCES = {'vali': PROGRAM_DIR / 'main_vali.c', 'linux': PROGRAM_DIR / 'main_host.c'}
+
+
+@dataclass(frozen=True)
+class Program:
+    """A test program that is linked with Mesa.
+    name: The name of the program, of its files in the output directory and
+          of its service.
+    directory: Its sources. main_vali.c and main_host.c in it are the entry
+               files of the two platforms.
+    sources: The sources every platform builds.
+    include_dirs: More directories with headers of the program."""
+    name: str
+    directory: Path
+    sources: tuple
+    include_dirs: tuple = ()
+
+    def entry(self, system):
+        return self.directory / ('main_vali.c' if system == 'vali' else 'main_host.c')
+
+
+GLES_READBACK = Program('glesreadback', PROGRAM_DIR, COMMON_SOURCES, (V3D_TEST_DIR,))
 
 WARNINGS = ['-Wall', '-Wextra', '-Werror']
 
@@ -123,36 +148,37 @@ def run(command, log):
         raise SystemExit(f'{Path(command[0]).name} failed with {result.returncode}, see {log.name}')
 
 
-def compile_flags(mesa):
+def compile_flags(mesa, program=GLES_READBACK):
     """Flags for the program's sources. Each platform gets the OS headers it
     needs: the SDK through --sysroot on Vali, the source tree's libos and
     libc headers on Linux, after the host's own (only os/osdefs.h and the
     SAL macros are used from them)."""
     flags = ['-std=c11', '-O2', '-g'] + WARNINGS + [
-        '-I' + str(mesa.source / 'include'), '-I' + str(PROGRAM_DIR), '-I' + str(V3D_TEST_DIR)]
+        '-I' + str(mesa.source / 'include'), '-I' + str(program.directory)] + [
+        '-I' + str(path) for path in program.include_dirs]
     if mesa.system == 'linux':
         flags += ['-D_POSIX_C_SOURCE=200809L', '-idirafter', str(ROOT / 'librt/libos/include'),
                   '-idirafter', str(ROOT / 'librt/libc/include')]
     return flags
 
 
-def build(mesa_build, output):
-    """Compile and link the program. Returns the description that is also
-    written to <output>/glesreadback.json."""
+def build(mesa_build, output, source=GLES_READBACK):
+    """Compile and link a program. Returns the description that is also
+    written to <output>/<name>.json."""
     mesa = MesaBuild(mesa_build)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     objects = []
     with (output / 'build.log').open('w') as log:
-        for source in COMMON_SOURCES + (ENTRY_SOURCES[mesa.system],):
-            target = output / (source.stem + '.o')
-            run(mesa.c_compiler + compile_flags(mesa) + ['-c', source, '-o', target], log)
+        for path in source.sources + (source.entry(mesa.system),):
+            target = output / (path.stem + '.o')
+            run(mesa.c_compiler + compile_flags(mesa, source) + ['-c', path, '-o', target], log)
             objects.append(target)
 
         link_mode = 'dll'
         runtime_dirs = []
         if mesa.system == 'vali':
-            program = output / 'glesreadback.run'
+            program = output / f'{source.name}.run'
             if mesa.has_vali_dlls():
                 archives = []
                 # __CrtServiceEntry in librt.lib calls into gracht.dll.
@@ -163,16 +189,16 @@ def build(mesa_build, output):
                 # The service entry replaces the console entry the driver passes
                 # first. lld-link takes the last -entry.
                 run(mesa.c_compiler + ['-o', program] + objects + libraries
-                    + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / 'glesreadback.map')], log)
+                    + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / f'{source.name}.map')], log)
             else:
                 link_mode = 'static'
                 archives = mesa.archives()
                 libraries = [mesa.sysroot() / 'lib' / name for name in SDK_LIBRARIES]
                 runtime_dirs = [mesa.sysroot() / 'bin']
                 run(mesa.cpp_compiler + ['-o', program] + objects + archives + libraries
-                    + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / 'glesreadback.map')], log)
+                    + ['-Wl,-entry:__CrtServiceEntry', '-Wl,-lldmap:' + str(output / f'{source.name}.map')], log)
         else:
-            program = output / 'glesreadback'
+            program = output / source.name
             archives = []
             libraries = [mesa.path / 'src/egl', mesa.path / 'src/mesa/glapi/es2api']
             run(mesa.c_compiler + ['-o', program] + objects
@@ -193,7 +219,7 @@ def build(mesa_build, output):
         'program_bytes': program.stat().st_size,
         'program_sha256': sha256(program),
     }
-    (output / 'glesreadback.json').write_text(json.dumps(description, indent=2) + '\n')
+    (output / f'{source.name}.json').write_text(json.dumps(description, indent=2) + '\n')
     return description
 
 

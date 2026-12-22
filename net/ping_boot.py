@@ -1,8 +1,9 @@
 """Boot Vali in QEMU and ping it over a virtual Ethernet link.
 
-QEMU carries the frames of the guest's VirtIO network device over UDP on the
-loopback interface, one Ethernet frame per datagram. This script is the only
-other host on that link. It needs no root rights and no host network setup.
+QEMU carries the frames of the guest's network device over UDP on the loopback
+interface, one Ethernet frame per datagram. This script is the only other host
+on that link. It needs no root rights and no host network setup. The network
+device is VirtIO, or an Intel 82574L with --nic e1000e.
 The guest is a normal image. The script first answers the DHCP client of
 netd (dhcp_server.py), which gives the guest 10.0.2.15/24 with the router
 10.0.2.2.
@@ -26,6 +27,14 @@ The script checks five things:
      answer to a SYN for port 68, where the DHCP client has a UDP socket, since
      TCP and UDP ports are apart. A reset and a SYN with a wrong checksum get
      no answer.
+
+With --cable-pull the script then pulls the virtual cable out in the middle of
+a burst of echo requests, and plugs it in again. The driver must log both
+changes, nothing may arrive while the cable is out, and the pings of check 2
+and 3 must work again afterwards. The replies of the burst that arrive only
+after the cable is back are counted in the result as late_replies. QEMU takes
+frames out of the TX ring without a link too, reports them as sent and drops
+them, so the count is normally zero. A real card keeps them in the ring.
 """
 import argparse
 import json
@@ -92,7 +101,17 @@ TCP_CASES = [
 # not come.
 ANSWER_TIMEOUT = 5.0
 SILENCE_TIMEOUT = 2.0
-FAILURES = ["FATAL EXCEPTION OCCURRED", "DebugPanic(", "netd.dll: Crashed", "virtio-net.dll: Crashed"]
+# The cable pull: the echo requests sent at once before it, and how long the
+# guest may take to log a change of the link. The driver reads the link once a
+# second at the latest, and the log itself takes a moment.
+CABLE_BURST = 32
+CABLE_SEQUENCE = 1000
+LINK_LOG_TIMEOUT = 10.0
+FAILURES = ["FATAL EXCEPTION OCCURRED", "DebugPanic(", "netd.dll: Crashed", "virtio-net.dll: Crashed",
+            "e1000e.dll: Crashed"]
+# The network devices of --nic, as the QEMU device with its options.
+NIC_DEVICES = {"virtio": "virtio-net-pci,netdev=net0,disable-legacy=on",
+               "e1000e": "e1000e,netdev=net0"}
 
 
 def checksum(data):
@@ -295,9 +314,10 @@ def check_echo_reply(reply, sender_mac, sender_ip, identifier, sequence, data):
 def ping(link, sender_mac, sender_ip, sequence, size, answer_arp):
     """Send one echo request and wait for its reply. Return a result dictionary."""
     data = bytes((sequence + i * 7) & 0xFF for i in range(size))
+    start = time.monotonic()
     link.send(echo_frame(sender_mac, sender_ip, 0x5641, sequence, data))
     arp_requests = 0
-    deadline = time.monotonic() + 5.0
+    deadline = start + 5.0
     while time.monotonic() < deadline:
         frame = link.receive(0.5)
         if frame is None:
@@ -311,7 +331,8 @@ def ping(link, sender_mac, sender_ip, sequence, size, answer_arp):
             continue
         if frame["kind"] == "icmp" and frame["type"] == 0 and frame["sequence"] == sequence:
             wrong = check_echo_reply(frame, sender_mac, sender_ip, 0x5641, sequence, data)
-            return {"size": size, "replied": True, "wrong": wrong, "arp_requests": arp_requests}
+            return {"size": size, "replied": True, "wrong": wrong, "arp_requests": arp_requests,
+                    "milliseconds": round((time.monotonic() - start) * 1000, 1)}
     return {"size": size, "replied": False, "wrong": ["no reply"], "arp_requests": arp_requests}
 
 
@@ -451,6 +472,94 @@ def send_tcp_segment(link, case, index):
     return outcome
 
 
+class Monitor:
+    """The QMP connection to QEMU, on the pipes of its process."""
+
+    def __init__(self, process):
+        self.process = process
+        # QEMU sends its greeting first, and takes no command before this one.
+        self.process.stdout.readline()
+        self.command("qmp_capabilities")
+
+    def command(self, execute, **arguments):
+        request = {"execute": execute, "arguments": arguments}
+        self.process.stdin.write((json.dumps(request) + "\n").encode())
+        self.process.stdin.flush()
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"QEMU closed its monitor during {execute}")
+            reply = json.loads(line)
+            if "error" in reply:
+                raise RuntimeError(f"{execute}: {reply['error']}")
+            if "return" in reply:
+                return reply["return"]
+
+
+def wait_for_log(serial, text, count, timeout):
+    """Wait until the guest log holds text more than count times. Return False after timeout seconds."""
+    deadline = time.monotonic() + timeout
+    while serial.read_text(errors="replace").count(text) <= count:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def is_burst_reply(frame):
+    return (frame["kind"] == "icmp" and frame["type"] == 0 and
+            CABLE_SEQUENCE <= frame["sequence"] < CABLE_SEQUENCE + CABLE_BURST)
+
+
+def count_burst_replies(link, timeout):
+    """Count the replies of the burst until none has come for timeout seconds."""
+    replies = 0
+    while link.wait_for(is_burst_reply, timeout) is not None:
+        replies += 1
+    return replies
+
+
+def pull_cable(link, monitor, serial):
+    """Pull the cable out during a burst of echo requests and plug it in again.
+
+    Return a result dictionary. set_link changes the netdev and with it the
+    link of the network card, and QEMU drops every frame in between.
+    """
+    before = serial.read_text(errors="replace")
+    outcome = {"wrong": [], "replies_before": 0, "late_replies": 0, "pings": []}
+    for index in range(CABLE_BURST):
+        link.send(echo_frame(KNOWN_MAC, KNOWN_IP, 0x5641, CABLE_SEQUENCE + index, b"cable"))
+    if link.wait_for(is_burst_reply, ANSWER_TIMEOUT) is None:
+        outcome["wrong"].append("no reply to the burst before the cable pull")
+    monitor.command("set_link", name="net0", up=False)
+
+    # Replies that left before the pull can still be on their way to the script.
+    outcome["replies_before"] = 1 + count_burst_replies(link, 0.5)
+    if not wait_for_log(serial, "link down", before.count("link down"), LINK_LOG_TIMEOUT):
+        outcome["wrong"].append("the guest did not log that the link went down")
+    if link.wait_for(lambda frame: True, SILENCE_TIMEOUT) is not None:
+        outcome["wrong"].append("a frame arrived while the cable was out")
+
+    monitor.command("set_link", name="net0", up=True)
+    if not wait_for_log(serial, "link up", before.count("link up"), LINK_LOG_TIMEOUT):
+        outcome["wrong"].append("the guest did not log that the link came back")
+    outcome["late_replies"] = count_burst_replies(link, SILENCE_TIMEOUT)
+
+    for sequence, (mac, ip) in enumerate([(KNOWN_MAC, KNOWN_IP), (QUIET_MAC, QUIET_IP)], start=200):
+        reply = ping(link, mac, ip, sequence, 56, answer_arp=True)
+        outcome["pings"].append(reply)
+        outcome["wrong"] += [f"ping {sequence} after the cable came back: {wrong}" for wrong in reply["wrong"]]
+    if "no TX progress" in serial.read_text(errors="replace"):
+        outcome["wrong"].append("the driver found a stalled transmit")
+    return outcome
+
+
+def add_nic_argument(parser):
+    """Add the --nic option, which qemu_command reads, to the parser of a runner."""
+    parser.add_argument("--nic", choices=list(NIC_DEVICES), default="virtio",
+                        help="Network device of the guest: virtio (default) or e1000e, an Intel 82574L")
+
+
 def qemu_command(args, out, link):
     machine = "virt,gic-version=3" if args.arch == "arm64" else "pc"
     command = [str(args.qemu), "-machine", machine, "-accel", "tcg", "-smp", "4", "-m", "4096",
@@ -462,7 +571,7 @@ def qemu_command(args, out, link):
                "-device", "virtio-blk-pci,drive=storage,bootindex=1",
                "-netdev", f"socket,id=net0,udp=127.0.0.1:{link.host_port},"
                           f"localaddr=127.0.0.1:{link.guest_port}",
-               "-device", f"virtio-net-pci,netdev=net0,disable-legacy=on,mac={GUEST_MAC.hex(':')}"]
+               "-device", f"{NIC_DEVICES[args.nic]},mac={GUEST_MAC.hex(':')}"]
     if args.arch == "arm64":
         command += ["-cpu", "cortex-a57"]
     return command
@@ -476,9 +585,15 @@ def main():
     parser.add_argument("--firmware", type=Path, required=True, help="Read-only UEFI code image")
     parser.add_argument("--firmware-vars", type=Path, required=True, help="UEFI variables template")
     parser.add_argument("--arch", choices=["amd64", "arm64"], default="amd64")
+    add_nic_argument(parser)
+    parser.add_argument("--cable-pull", action="store_true",
+                        help="Pull the cable out and plug it in again after the other checks. Needs --nic e1000e, "
+                             "whose driver logs the link")
     parser.add_argument("--timeout", type=int, default=240,
                         help="Seconds to wait for the DHCP exchange and the first ARP reply")
     args = parser.parse_args()
+    if args.cable_pull and args.nic != "e1000e":
+        parser.error("--cable-pull needs --nic e1000e")
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):
         if not path.is_file():
             parser.error(f"file not found: {path}")
@@ -496,12 +611,17 @@ def main():
 
     link = dhcp_server.Link()
     command = qemu_command(args, out, link)
+    streams = {}
+    if args.cable_pull:
+        command += ["-qmp", "stdio"]
+        streams = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
     (out / "command.json").write_text(json.dumps(command, indent=2))
     result = {"arch": args.arch, "configured": False, "arp_reply": False, "pings": [], "udp": [], "tcp": [],
               "failures": []}
     with (out / "qemu.log").open("w") as log:
-        process = subprocess.Popen(command, stdout=log, stderr=log)
+        process = subprocess.Popen(command, **{"stdout": log, "stderr": log, **streams})
         try:
+            monitor = Monitor(process) if args.cable_pull else None
             deadline = time.monotonic() + args.timeout
             lease = dhcp_server.serve_until_bound(link, deadline)
             result["configured"] = not lease
@@ -548,6 +668,10 @@ def main():
                 for outcome in result["tcp"]:
                     for wrong in outcome["wrong"]:
                         result["failures"].append(f"TCP {outcome['case']}: {wrong}")
+
+                if monitor is not None:
+                    result["cable"] = pull_cable(link, monitor, serial)
+                    result["failures"] += [f"cable pull: {wrong}" for wrong in result["cable"]["wrong"]]
         finally:
             if process.poll() is None:
                 process.terminate()

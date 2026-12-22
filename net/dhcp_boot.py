@@ -2,7 +2,7 @@
 
 The guest is a normal image, whose netd configures the interface with its
 DHCP client. The link is the one of
-ping_boot.py: QEMU carries the frames of the guest's VirtIO network device
+ping_boot.py: QEMU carries the frames of the guest's network device (--nic)
 over UDP on the loopback interface, and this script is the only other host
 on it. It is the DHCP server and the router, 10.0.2.2 (see dhcp_server.py).
 It needs no root rights and no host network setup.
@@ -251,6 +251,7 @@ def main():
     parser.add_argument("--firmware", type=Path, required=True, help="Read-only UEFI code image")
     parser.add_argument("--firmware-vars", type=Path, required=True, help="UEFI variables template")
     parser.add_argument("--arch", choices=["amd64", "arm64"], default="amd64")
+    ping_boot.add_nic_argument(parser)
     parser.add_argument("--timeout", type=int, default=240, help="Seconds to wait for the first DISCOVER")
     args = parser.parse_args()
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):

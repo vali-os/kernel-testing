@@ -62,7 +62,29 @@ __Memory(
 
 static const DMADomainLayout_t g_untouched = { .AddressLimit = 0x55, .ReservedCount = 99 };
 
-// Builds and checks that a failure leaves the output as it was.
+// Builds with reserved ranges of the unit, and checks that a failure leaves the
+// output as it was.
+static oserr_t
+__BuildWithUnitRanges(
+    _In_  uint64_t                       id,
+    _In_  uint64_t                       limit,
+    _In_  const struct PciAddressWindow* windows,
+    _In_  uint32_t                       count,
+    _In_  const DMAIOMMUReservedRange_t* unitRanges,
+    _In_  uint32_t                       unitRangeCount,
+    _Out_ DMADomainLayout_t*             layout)
+{
+    oserr_t status;
+
+    *layout = g_untouched;
+    status = DMADomainLayoutBuild(id, limit, windows, count, unitRanges, unitRangeCount, layout);
+    if (status != OS_EOK) {
+        assert(memcmp(layout, &g_untouched, sizeof(*layout)) == 0);
+    }
+    return status;
+}
+
+// Builds for a unit that has no reserved ranges.
 static oserr_t
 __Build(
     _In_  uint64_t                       id,
@@ -71,14 +93,7 @@ __Build(
     _In_  uint32_t                       count,
     _Out_ DMADomainLayout_t*             layout)
 {
-    oserr_t status;
-
-    *layout = g_untouched;
-    status = DMADomainLayoutBuild(id, limit, windows, count, layout);
-    if (status != OS_EOK) {
-        assert(memcmp(layout, &g_untouched, sizeof(*layout)) == 0);
-    }
-    return status;
+    return __BuildWithUnitRanges(id, limit, windows, count, NULL, 0, layout);
 }
 
 static void
@@ -141,13 +156,17 @@ TestInvalidInput(void)
     assert(__Build(0, UINT64_MAX, NULL, 0, &layout) == OS_EINVALPARAMS);
     assert(__Build(1ULL << 63, UINT64_MAX, NULL, 0, &layout) == OS_EINVALPARAMS);
     assert(__Build(1, UINT64_MAX, NULL, 1, &layout) == OS_EINVALPARAMS);
-    assert(DMADomainLayoutBuild(1, UINT64_MAX, NULL, 0, NULL) == OS_EINVALPARAMS);
+    assert(DMADomainLayoutBuild(1, UINT64_MAX, NULL, 0, NULL, 0, NULL) == OS_EINVALPARAMS);
+
+    // The limit is wrong too, so the answer shows that the missing list of
+    // unit ranges is refused before the limit is looked at.
+    assert(__BuildWithUnitRanges(1, 0, NULL, 0, NULL, 1, &layout) == OS_EINVALPARAMS);
 
     window.Length = 0;
     assert(__Build(1, UINT64_MAX, &window, 1, &layout) == OS_EINVALPARAMS);
     window = __Memory(UINT64_MAX - 0xFFF, 0x2000);
     assert(__Build(1, UINT64_MAX, &window, 1, &layout) == OS_EINVALPARAMS);
-    assert(g_errors == 6);
+    assert(g_errors == 7);
     g_errors = 0;
 }
 
@@ -237,6 +256,92 @@ TestTooManyRanges(void)
     assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
 }
 
+// The reserved ranges of the unit are cut to the bounds like windows. A range
+// outside the bounds is left out.
+static void
+TestUnitRangesAreCut(void)
+{
+    const DMAIOMMUReservedRange_t interrupts = { 0xFEE00000ULL, 0xFEEFFFFFULL };
+    const DMAIOMMUReservedRange_t edges[] = { { 0x80000, 0x17FFFF }, { 0xFFFF0000ULL, 0x10000FFFFULL } };
+    const DMAIOMMUReservedRange_t outside[] = { { 0, 0xFFFFF }, { 0x100000000ULL, 0x100000FFFULL } };
+    DMADomainLayout_t             layout;
+
+    // Inside the bounds: the range is taken as it is.
+    assert(__BuildWithUnitRanges(6, UINT64_MAX, NULL, 0, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 1);
+    __ExpectReserved(&layout, 0, 0xFEE00000ULL, 0xFEEFFFFFULL);
+
+    // A limit inside the range cuts it. A limit right below it leaves it out.
+    assert(__BuildWithUnitRanges(6, 0xFEE7FFFFULL, NULL, 0, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 1);
+    __ExpectReserved(&layout, 0, 0xFEE00000ULL, 0xFEE7FFFFULL);
+    assert(__BuildWithUnitRanges(6, 0xFEDFFFFFULL, NULL, 0, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 0);
+
+    assert(__BuildWithUnitRanges(6, 0xFFFFFFFFULL, NULL, 0, edges, 2, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, MIB, 0x17FFFFULL);
+    __ExpectReserved(&layout, 1, 0xFFFF0000ULL, 0xFFFFFFFFULL);
+
+    assert(__BuildWithUnitRanges(6, 0xFFFFFFFFULL, NULL, 0, outside, 2, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 0);
+    assert(g_errors == 0);
+}
+
+// The ranges of the unit and the windows end up in one sorted list, and a
+// range that overlaps a window is merged with it.
+static void
+TestUnitRangesMergeWithWindows(void)
+{
+    const DMAIOMMUReservedRange_t interrupts = { 0xFEE00000ULL, 0xFEEFFFFFULL };
+    struct PciAddressWindow       windows[2];
+    DMADomainLayout_t             layout;
+
+    windows[0] = __Memory(0x100000000ULL, 0x1000);
+    windows[1] = __Memory(0xC0000000ULL, 0x1000);
+    assert(__BuildWithUnitRanges(8, UINT64_MAX, windows, 2, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 3);
+    __ExpectReserved(&layout, 0, 0xC0000000ULL, 0xC0000FFFULL);
+    __ExpectReserved(&layout, 1, 0xFEE00000ULL, 0xFEEFFFFFULL);
+    __ExpectReserved(&layout, 2, 0x100000000ULL, 0x100000FFFULL);
+
+    windows[1] = __Memory(0xFE000000ULL, 0xE80000);
+    assert(__BuildWithUnitRanges(8, UINT64_MAX, windows, 2, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, 0xFE000000ULL, 0xFEEFFFFFULL);
+    __ExpectReserved(&layout, 1, 0x100000000ULL, 0x100000FFFULL);
+    assert(g_errors == 0);
+}
+
+// A unit range that finds the list full is refused like a window, unless it
+// overlaps an entry of the list or lies outside the bounds.
+static void
+TestUnitRangeInFullList(void)
+{
+    const DMAIOMMUReservedRange_t interrupts = { 0xFEE00000ULL, 0xFEEFFFFFULL };
+    const DMAIOMMUReservedRange_t overlapping = { 0x10000000ULL, 0x10001FFFULL };
+    struct PciAddressWindow       windows[DMA_DOMAIN_MAX_RESERVED];
+    DMADomainLayout_t             layout;
+
+    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_RESERVED; i++) {
+        windows[i] = __Memory(0x10000000ULL + i * 0x10000ULL, 0x1000);
+    }
+    assert(__BuildWithUnitRanges(9, UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED - 1, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+
+    assert(__BuildWithUnitRanges(9, UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED, &interrupts, 1, &layout) ==
+           OS_ENOTSUPPORTED);
+    assert(g_errors == 1);
+    g_errors = 0;
+
+    assert(__BuildWithUnitRanges(9, UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED, &overlapping, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+    __ExpectReserved(&layout, 0, 0x10000000ULL, 0x10001FFFULL);
+    assert(__BuildWithUnitRanges(9, 0x7FFFFFFFULL, windows, DMA_DOMAIN_MAX_RESERVED, &interrupts, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+    assert(g_errors == 0);
+}
+
 int
 main(void)
 {
@@ -246,6 +351,9 @@ main(void)
     TestWindowsAreWidenedAndCut();
     TestMerging();
     TestTooManyRanges();
+    TestUnitRangesAreCut();
+    TestUnitRangesMergeWithWindows();
+    TestUnitRangeInFullList();
     printf("DMA domain layout tests passed\n");
     return 0;
 }

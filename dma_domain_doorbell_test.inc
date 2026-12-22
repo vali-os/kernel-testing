@@ -192,6 +192,11 @@ __TestDoorbellLife(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMA
     // a function whose route is refused find nothing.
     assert(DMADoorbellGetPciDeviceAddress(0, 0x0100, __DOORBELL_A, &address) == OS_EOK);
     assert(address == DMA_DOMAIN_FIRST_ADDRESS);
+
+    // The interrupt code does not know the path of the function, so the hook
+    // gets none.
+    assert(!memcmp(&g_fakeRequester, &(OSDmaRequester_t) { .Kind = DMA_REQUESTER_PCI, .Id = 0x0100 },
+                   sizeof(g_fakeRequester)));
     address = 77;
     assert(DMADoorbellGetPciDeviceAddress(0, 0x0100, __DOORBELL_B, &address) == OS_ENOENT && address == 77);
     assert(DMADoorbellGetPciDeviceAddress(0, 0x0108, __DOORBELL_A, &address) == OS_ENOENT && address == 77);

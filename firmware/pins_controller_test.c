@@ -187,6 +187,7 @@ __ResetDriver(void)
 #include "../../services/deviced/dependency/controller/switch-owner.c"
 #include "../../services/deviced/dependency/controller/reset-owner.c"
 #include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/i2c-owner.c"
 
 // Satisfy linker for unused waiting/consumer helpers referenced by owners.c.
 void DmWaitingInitialize(void) {}

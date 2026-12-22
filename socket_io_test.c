@@ -50,6 +50,7 @@ static SocketDomain_t     g_domains[3];
 static struct thread_storage g_tls;
 static uuid_t             g_requestSocket;
 static oserr_t            g_connectStatus;
+static oserr_t            g_acceptStatus;
 static unsigned int       g_rpcCount;
 static unsigned int       g_creditPosts;
 
@@ -398,6 +399,64 @@ sys_socket_connect_result(
     _Out_   oserr_t*                       status)
 {
     *status = g_connectStatus;
+    return 0;
+}
+
+// No test accepts a connection, so no socket reference is imported.
+SCTYPE
+syscall3(
+    _In_    SCTYPE function,
+    _In_    SCTYPE token,
+    _In_    SCTYPE memorySpace,
+    _In_    SCTYPE id)
+{
+    abort();
+}
+
+int
+sys_socket_listen(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _In_    const uuid_t                   id,
+    _In_    const int                      count)
+{
+    g_rpcCount++;
+    return 0;
+}
+
+int
+sys_socket_listen_result(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _Out_   oserr_t*                       status)
+{
+    *status = OS_EOK;
+    return 0;
+}
+
+int
+sys_socket_accept(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _In_    const uuid_t                   id)
+{
+    CHECK(NetworkManagerSocketGetUnsafe(id) != NULL);
+    g_rpcCount++;
+    return 0;
+}
+
+int
+sys_socket_accept_result(
+    _In_    gracht_client_t*               client,
+    _In_    struct gracht_message_context* context,
+    _Out_   oserr_t*                       status,
+    _Out_   uint8_t*                       address,
+    _InOut_ uint32_t*                      length,
+    _Out_   struct sys_grant_token*        reference,
+    _Out_   struct sys_socket_info*        info)
+{
+    CHECK(g_acceptStatus != OS_EOK);
+    *status = g_acceptStatus;
     return 0;
 }
 
@@ -907,6 +966,33 @@ __TestCreditByDomain(void)
     __SocketDestroy(&internet);
 }
 
+// accept() of libc passes a copy of the handle, and another thread can free the
+// local state of the socket during the call. So OSSocketAccept may use the ID
+// and the type of the handle only, and it returns the answer of netd. A listen
+// of a datagram socket never reaches netd, so no such socket can accept.
+static void
+__TestAcceptUsesOnlyID(void)
+{
+    OSHandle_t   handle;
+    OSHandle_t   copy;
+    OSHandle_t   accepted;
+    unsigned int rpcCount;
+
+    CHECK(OSSocketAcquire(1, &handle) == OS_EOK);
+    rpcCount = g_rpcCount;
+    CHECK(OSSocketListen(&handle, 1) == OS_ENOTSUPPORTED && g_rpcCount == rpcCount);
+
+    copy = handle;
+    copy.Payload = NULL;
+    g_acceptStatus = OS_ENOTSUPPORTED;
+    CHECK(OSSocketAccept(&copy, NULL, NULL, &accepted) == OS_ENOTSUPPORTED && g_rpcCount == rpcCount + 1);
+    g_acceptStatus = OS_ECONNABORTED;
+    CHECK(OSSocketAccept(&copy, NULL, NULL, &accepted) == OS_ECONNABORTED && g_rpcCount == rpcCount + 2);
+
+    CHECK(__SocketRelease(&handle) == OS_EOK);
+    __SocketDestroy(&handle);
+}
+
 // Reads and ends every packet in a pipe.
 static void
 __DrainPipe(
@@ -1122,6 +1208,7 @@ main(void)
     CHECK(__SocketRelease(&b) == OS_EOK);
     __SocketDestroy(&b);
     __TestCreditByDomain();
+    __TestAcceptUsesOnlyID();
     __TestTransferErrors();
     __TestGatheredSend();
     __TestDestinationDomain();

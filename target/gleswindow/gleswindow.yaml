@@ -1,0 +1,12 @@
+# Service manifest of the GLES window test (testing/target/gleswindow).
+# Only test images built by testing/sdtransfer_image.py --program gleswindow
+# or by testing/gleswindow_boot.py carry it. processd starts every service in
+# the initial ramdisk during boot, which is how the test program gets started.
+service:
+  # The API path the service registers. The test offers no API, but every
+  # service needs a path of its own.
+  path: /service/gleswindow
+
+  # EGL opens a control session on the display contract for its window.
+  capabilities:
+    - display-control

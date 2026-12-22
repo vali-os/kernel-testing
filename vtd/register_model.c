@@ -65,6 +65,7 @@ VTDModel_t g_vtdModel;
 #define __RTADDR  0x20U
 #define __FSTS    0x34U
 #define __FECTL   0x38U
+#define __PMEN    0x64U
 #define __IQH     0x80U
 #define __IQT     0x88U
 #define __IQA     0x90U
@@ -425,8 +426,10 @@ VTDTestRead32(uintptr_t base, unsigned int offset)
 {
     assert(base == (uintptr_t)&g_vtdModel && offset < VTD_MODEL_REGISTER_LENGTH && offset % 4 == 0);
     // The probe reads version, capabilities and status without the unit
-    // mutex. Every other register needs it.
-    if (offset > __GSTS) {
+    // mutex, and VTDReadFirmwareState reads the status and the protected
+    // memory enable register before a unit exists. Every other register needs
+    // the mutex.
+    if (offset > __GSTS && offset != __PMEN) {
         VTDTestAssertUnitLocked(base);
     }
     if (offset >= __FaultOffset() && offset < __FaultOffset() + __FaultCount() * 16U) {

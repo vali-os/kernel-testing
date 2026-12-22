@@ -14,11 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test of the reset and power domain controller kinds: the lookup of
+ * Host test of the reset, power domain and I2C controller kinds: the lookup of
  * their nodes (bindings/controllers.c), the reset owner and the power domain
  * owner of a controller (dependency/controller/reset-owner.c,
  * power-domain-owner.c and the counting they share in switch-owner.c, with
- * controller.c), and DeviceReset through the reset owner (DmConsumerReset in
+ * controller.c), its I2C owner (i2c-owner.c), and DeviceReset through the reset owner (DmConsumerReset in
  * dependency/consumer/prepare.c).
  *
  * The real owner list, controller code, clock owner and preparation code run
@@ -199,6 +199,7 @@ DmDriverControllerManifest(
 #include "../../services/deviced/dependency/controller/switch-owner.c"
 #include "../../services/deviced/dependency/controller/reset-owner.c"
 #include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/i2c-owner.c"
 
 void DmWaitingInitialize(void) {}
 
@@ -223,9 +224,12 @@ DmConsumerSupplyChoicesFor(
 struct DmController*
 DmGpioFindController(uint32_t gpioNode) { (void)gpioNode; return NULL; }
 // The GPIO line owner (controller/gpio.c) is not built here. This test enables
-// no GPIO kind that a plan would name.
+// no GPIO kind that a plan would name. The GPIO kind is registered last, so
+// a failure here fails an enable after every other kind was registered.
+static oserr_t g_gpioRegisterStatus = OS_EOK;
+
 oserr_t
-DmGpioLinesRegister(struct DmController* c, uint32_t gpioNode) { (void)c; (void)gpioNode; return OS_EOK; }
+DmGpioLinesRegister(struct DmController* c, uint32_t gpioNode) { (void)c; (void)gpioNode; return g_gpioRegisterStatus; }
 oserr_t
 DmGpioLinesUnregister(struct DmController* c) { (void)c; return OS_EOK; }
 uint32_t
@@ -498,16 +502,15 @@ __FindNode(
     return search.Offset;
 }
 
-static oserr_t
-__CheckIdle(void* context, enum DeviceStage stage)
+static int
+__InUse(void* context)
 {
     (void)context;
-    (void)stage;
-    return OS_EOK;
+    return 0;
 }
 
 static const struct DmConsumerStageChecks g_checks = {
-    .CheckIdle = __CheckIdle
+    .InUse = __InUse
 };
 
 static struct FdtTree* g_tree;
@@ -1280,6 +1283,297 @@ TestDeviceReset(void)
 }
 
 /******************************************************************************
+ * The I2C kind (stage 1c of docs/display-modes-hotplug-design.md).
+ *****************************************************************************/
+
+// A plan entry of the I2C kind. The decoder makes none yet, so the test
+// builds it: the controller node, no arguments, named by the device itself.
+static struct FdtPlatformDependency
+__I2cDependency(
+    _In_ uint32_t node,
+    _In_ uint32_t consumer)
+{
+    struct FdtPlatformDependency dependency;
+
+    memset(&dependency, 0, sizeof(dependency));
+    dependency.Kind = FdtPlatformI2c;
+    dependency.NodeOffset = node;
+    dependency.Consumer = consumer;
+    dependency.Property = "ddc";
+    return dependency;
+}
+
+// The I2C node is always the device's own node. No property is needed, and a
+// child of a client node is never taken.
+static void
+TestI2cLookup(void)
+{
+    struct FdtControllerNodes nodes;
+    uint32_t                  plain = __FindNode(g_tree, "plain@3000");
+    uint32_t                  resets = __FindNode(g_tree, "resets@1000");
+    uint32_t                  mailbox = __FindNode(g_tree, "mailbox@5000");
+
+    CHECK(FdtFindControllerNodes(g_tree, plain, DEVICE_CONTROLLER_I2C, NULL, &nodes) == OS_EOK);
+    CHECK(nodes.I2cNode == plain);
+    CHECK(nodes.GpioNode == FDT_CONTROLLER_NONE && nodes.ClockNode == FDT_CONTROLLER_NONE &&
+          nodes.ResetNode == FDT_CONTROLLER_NONE && nodes.PowerDomainNode == FDT_CONTROLLER_NONE &&
+          nodes.PinsNode == FDT_CONTROLLER_NONE && nodes.RouteCount == 0);
+    CHECK(FdtFindControllerNodes(g_tree, mailbox, DEVICE_CONTROLLER_I2C, NULL, &nodes) == OS_EOK);
+    CHECK(nodes.I2cNode == mailbox);
+
+    // Next to another kind, and not found when it was not asked for.
+    CHECK(FdtFindControllerNodes(g_tree, resets, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C, NULL,
+                                 &nodes) == OS_EOK);
+    CHECK(nodes.I2cNode == resets && nodes.ResetNode == resets);
+    CHECK(FdtFindControllerNodes(g_tree, resets, DEVICE_CONTROLLER_RESET, NULL, &nodes) == OS_EOK);
+    CHECK(nodes.I2cNode == FDT_CONTROLLER_NONE);
+
+    // A disabled node is no controller, and a missing second kind fails the
+    // lookup as a whole.
+    CHECK(FdtFindControllerNodes(g_tree, __FindNode(g_tree, "off@d000"), DEVICE_CONTROLLER_I2C, NULL,
+                                 &nodes) == OS_ENOENT);
+    CHECK(FdtFindControllerNodes(g_tree, plain, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C, NULL,
+                                 &nodes) == OS_ENOENT);
+    printf("I2C node lookup: passed\n");
+}
+
+// The I2C owner beside a reset owner on one node. Two devices use the I2C
+// controller, and none of it reaches the driver. The controller cannot
+// disable the kind while a device is prepared, and a disable of both kinds
+// changes nothing then.
+static void
+TestI2cOwner(void)
+{
+    struct DmDependencyConsumer  controller;
+    struct DmDependencyConsumer  device;
+    struct DmDependencyConsumer  sibling;
+    struct FdtPlatformDependency devicePlan[1];
+    struct FdtPlatformDependency siblingPlan[1];
+    struct FdtPlatformDependency reset;
+    struct DmDependencyOwner*    owner;
+    struct DmDependencyOwner*    resetOwner;
+
+    __ResetDriver();
+    __Consumer(&controller, "resets@1000");
+    __Consumer(&device, "device@7000");
+    __Consumer(&sibling, "sibling@8000");
+    devicePlan[0] = __I2cDependency(controller.Node, device.Node);
+    siblingPlan[0] = __I2cDependency(controller.Node, sibling.Node);
+    device.Plan = devicePlan;
+    device.PlanCount = 1;
+    sibling.Plan = siblingPlan;
+    sibling.PlanCount = 1;
+    reset = __Dependency(FdtPlatformReset, controller.Node, 3);
+
+    // Without the owner the device cannot be prepared.
+    CHECK(DmConsumerSetStage(&device, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_ENOTSUPPORTED);
+
+    // The enable records the node and registers one owner of each kind.
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(controller.Controller != NULL && controller.Controller->I2cNode == controller.Node);
+    CHECK(controller.Controller->Kinds == (DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C));
+    owner = DmDependencyFindOwner(&devicePlan[0]);
+    resetOwner = DmDependencyFindOwner(&reset);
+    CHECK(owner != NULL && resetOwner != NULL && owner != resetOwner);
+    CHECK(owner->Kind == FdtPlatformI2c && owner->Context == controller.Controller);
+    CHECK(owner->Operations->Accepts(owner->Context, &devicePlan[0]));
+    CHECK(!owner->Operations->Accepts(owner->Context, &reset));
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_I2C) == OS_EEXISTS);
+    CHECK(!DmControllerInUse(&controller));
+
+    // Every prepared device is one user.
+    CHECK(DmConsumerSetStage(&device, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(DmI2cUsers(controller.Controller) == 1 && DmControllerInUse(&controller));
+    CHECK(DmConsumerSetStage(&sibling, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    CHECK(DmI2cUsers(controller.Controller) == 2);
+    CHECK(DmConsumerSetStage(&sibling, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    CHECK(DmI2cUsers(controller.Controller) == 1);
+
+    // One device is left. The I2C kind stays, and so does the reset kind when
+    // both are disabled together, although no reset line is held.
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+    CHECK(DmDependencyFindOwner(&reset) == resetOwner && DmDependencyFindOwner(&devicePlan[0]) == owner);
+    CHECK(controller.Controller->Kinds == (DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C));
+
+    // The reset kind has no users and can go alone.
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    CHECK(DmDependencyFindOwner(&reset) == NULL && DmDependencyFindOwner(&devicePlan[0]) == owner);
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_RESET) == OS_EOK);
+
+    // Once the last device has stopped, the I2C kind goes and the reset kind
+    // stays.
+    CHECK(DmConsumerSetStage(&device, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    CHECK(!DmControllerInUse(&controller));
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(__FindOwner(controller.Node, FdtPlatformI2c) == NULL && DmDependencyFindOwner(&reset) != NULL);
+    CHECK(controller.Controller->I2cNode == FDT_CONTROLLER_NONE);
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_RESET) == OS_EOK);
+    __StopController(&controller);
+
+    // No step sent the driver a request.
+    __Expect("");
+    printf("I2C owner and reset owner on one node: passed\n");
+}
+
+// An enable that fails takes the I2C owner back, and one whose I2C
+// registration fails takes the others back. The device works as the way to
+// the firmware already, so its record stays and shows what is left.
+static void
+TestI2cEnableUndo(void)
+{
+    static const struct DmDependencyOperations foreign = {
+        .Acquire = __ForeignAcquire,
+        .Release = __ForeignRelease
+    };
+    struct DmDependencyConsumer  controller;
+    struct FdtPlatformDependency reset;
+
+    // The GPIO kind is registered after the I2C kind, and fails.
+    __ResetDriver();
+    __Consumer(&controller, "expander@c000");
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_FIRMWARE) == OS_EOK);
+    g_gpioRegisterStatus = OS_EOOM;
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C) == OS_EOOM);
+    g_gpioRegisterStatus = OS_EOK;
+    CHECK(__FindOwner(controller.Node, FdtPlatformI2c) == NULL);
+    CHECK(controller.Controller != NULL && controller.Controller->I2cNode == FDT_CONTROLLER_NONE);
+    CHECK(controller.Controller->Kinds == DEVICE_CONTROLLER_FIRMWARE);
+
+    // Nothing is left behind: the same enable works now.
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(controller.Controller->I2cNode == controller.Node);
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C |
+                                 DEVICE_CONTROLLER_FIRMWARE) == OS_EOK);
+    __StopController(&controller);
+
+    // Another owner has the I2C kind of the node, so its registration fails.
+    __Consumer(&controller, "dvp@2000");
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_FIRMWARE) == OS_EOK);
+    CHECK(DmDependencyRegister(controller.Node, FdtPlatformI2c, &foreign, NULL) == OS_EOK);
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_I2C) == OS_EEXISTS);
+    reset = __Dependency(FdtPlatformReset, controller.Node, 1);
+    CHECK(DmDependencyFindOwner(&reset) == NULL);
+    CHECK(controller.Controller->I2cNode == FDT_CONTROLLER_NONE);
+    CHECK(controller.Controller->Kinds == DEVICE_CONTROLLER_FIRMWARE);
+    CHECK(__FindOwner(controller.Node, FdtPlatformI2c)->Operations == &foreign);
+    CHECK(DmDependencyUnregister(controller.Node, FdtPlatformI2c) == OS_EOK);
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_FIRMWARE) == OS_EOK);
+    __StopController(&controller);
+    __Expect("");
+    printf("failed enable with the I2C kind: passed\n");
+}
+
+// The controller ends while a device uses it: it takes no new user, its
+// record stays until the device has stopped, and its owner goes with it.
+static void
+TestI2cEnded(void)
+{
+    struct DmDependencyConsumer  controller;
+    struct DmDependencyConsumer  device;
+    struct FdtPlatformDependency plan[1];
+    struct DmDependencyOwner*    owner;
+    void*                        unused = NULL;
+
+    __ResetDriver();
+    __Consumer(&controller, "plain@3000");
+    __Consumer(&device, "device@7000");
+    plan[0] = __I2cDependency(controller.Node, device.Node);
+    device.Plan = plan;
+    device.PlanCount = 1;
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(DmConsumerSetStage(&device, CONSUMER_PRINCIPAL, DevicePrepare, &g_checks) == OS_EOK);
+    owner = DmDependencyFindOwner(&plan[0]);
+    CHECK(owner != NULL && owner->Users == 1);
+
+    __EndController(&controller);
+    CHECK(controller.Controller != NULL && controller.Controller->State == DmControllerEnded);
+    CHECK(DmDependencyFindOwner(&plan[0]) == NULL);
+    // A prepare that found the owner before the end gets no token.
+    CHECK(__AcquireFrom(owner, &plan[0], &unused) == OS_ENOTCONNECTED && unused == NULL);
+    // A new run of the driver has to wait for the device as well.
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+
+    // The device can stop. Then the record goes, and its registration.
+    CHECK(DmConsumerSetStage(&device, CONSUMER_PRINCIPAL, DeviceStop, &g_checks) == OS_EOK);
+    DmDependencyLock();
+    DmControllerCollect();
+    DmDependencyUnlock();
+    CHECK(__FindOwner(controller.Node, FdtPlatformI2c) == NULL);
+    CHECK(controller.Controller == NULL);
+    CHECK(__Enable(&controller, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(__Disable(&controller, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    __StopController(&controller);
+    __Expect("");
+    printf("ended I2C controller: passed\n");
+}
+
+static oserr_t
+__ControlAcpi(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    enum OSIOCtlRequest          request,
+    _In_    uint32_t                     kinds)
+{
+    struct DeviceControllerRequest body = { .Kinds = kinds };
+    oserr_t                        status;
+
+    DmDependencyLock();
+    status = DmControllerControlAcpi(consumer, consumer->Name, FAKE_DEVICE_ID, FAKE_PRINCIPAL, request,
+                                     &body, sizeof(body));
+    DmDependencyUnlock();
+    return status;
+}
+
+// An I2C controller of the ACPI device bus has no node and no owner. The
+// disable and the free of its record are shared with the tree devices and must
+// leave the owner list alone. An owner registered for the value that means
+// "no node" stands in for anything they could touch by mistake.
+static void
+TestI2cAcpi(void)
+{
+    static const struct DmDependencyOperations foreign = {
+        .Acquire = __ForeignAcquire,
+        .Release = __ForeignRelease
+    };
+    struct DmDependencyConsumer controller;
+    struct DmDependencyOwner*   owner;
+
+    __ResetDriver();
+    memset(&controller, 0, sizeof(controller));
+    controller.Name = "\\_SB_.IC21";
+    CHECK(DmDependencyRegister(FDT_CONTROLLER_NONE, FdtPlatformI2c, &foreign, NULL) == OS_EOK);
+    owner = __FindOwner(FDT_CONTROLLER_NONE, FdtPlatformI2c);
+    owner->Users = 1;
+
+    // Enabled, it is found by its path and registers nothing.
+    CHECK(__ControlAcpi(&controller, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(controller.Controller != NULL && controller.Controller->I2cNode == FDT_CONTROLLER_NONE);
+    CHECK(DmControllerFindAcpi(controller.Name, DEVICE_CONTROLLER_I2C) == controller.Controller);
+    CHECK(g_owners == owner && owner->Next == NULL);
+    CHECK(!DmControllerInUse(&controller));
+
+    // Disabled, and disabled together with the GPIO kind.
+    CHECK(__ControlAcpi(&controller, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(controller.Controller == NULL && g_controllers == NULL);
+    CHECK(__ControlAcpi(&controller, OSIOCTLREQUEST_CONTROLLER_ENABLE,
+                        DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(__ControlAcpi(&controller, OSIOCTLREQUEST_CONTROLLER_DISABLE,
+                        DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(controller.Controller == NULL && g_controllers == NULL);
+
+    // Ended, its record is freed at once.
+    CHECK(__ControlAcpi(&controller, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    __EndController(&controller);
+    CHECK(controller.Controller == NULL && g_controllers == NULL);
+
+    CHECK(g_owners == owner && owner->Users == 1);
+    owner->Users = 0;
+    CHECK(DmDependencyUnregister(FDT_CONTROLLER_NONE, FdtPlatformI2c) == OS_EOK);
+    __Expect("");
+    printf("ACPI I2C controller without a node: passed\n");
+}
+
+/******************************************************************************
  * Requests to drivers without the dependency lock (stage 3 of the deviced
  * lock rework).
  *****************************************************************************/
@@ -1489,6 +1783,11 @@ main(int argc, char** argv)
     TestEndedAndLimits();
     TestPowerDomains();
     TestDeviceReset();
+    TestI2cLookup();
+    TestI2cOwner();
+    TestI2cEnableUndo();
+    TestI2cEnded();
+    TestI2cAcpi();
     TestOperationLocks();
     CHECK(g_owners == NULL && g_controllers == NULL);
     FdtTreeRelease(g_tree);

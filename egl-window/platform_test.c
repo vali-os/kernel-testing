@@ -1,0 +1,1446 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * EGL platform test
+ * - Mesa's EGL with the platform vali, called through the EGL API, on the
+ *   real display client and the real display-common. The DRI frontend is a
+ *   stand-in (dri_frontend.h), and machine.h describes the rest.
+ * - The start and each of its failures, the window values, the first picture,
+ *   the order of the calls in a frame, the pacing on the presented event, the
+ *   choice of the next buffer and the limit of four, passed deadlines, frames
+ *   the display refuses or drops, failures while a buffer is made, the sync
+ *   values, the swap interval, and the end of a window and of the display,
+ *   with a new start.
+ * - Lost answers of the display, events that are lost or fit no frame, a
+ *   display or graphics driver that ends or hangs, drawing without a back
+ *   buffer, and eglTerminate in the middle of it all.
+ */
+
+#include <assert.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <EGL/eglext_angle.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dri_frontend.h"
+#include "machine.h"
+#include "private.h"
+
+#define __WINDOW ((EGLNativeWindowType)1)
+
+#define __NSEC_PER_MSEC UINT64_C(1000000)
+
+// The display shows a held frame at the latest 2 seconds after it began to
+// wait. A deadline of the platform must leave room for that, and must still
+// end soon after.
+#define __DEADLINE_MIN_NS (UINT64_C(2100) * __NSEC_PER_MSEC)
+#define __DEADLINE_MAX_NS (UINT64_C(4000) * __NSEC_PER_MSEC)
+
+// Errors the display client logged (testing/graphics/v3d_vali_log.c).
+extern unsigned int g_v3dValiLogErrors;
+
+/** What an application holds. */
+struct __Application {
+    EGLDisplay Display;
+    EGLConfig  Config;
+    EGLContext Context;
+    EGLSurface Surface;
+};
+
+/////////////////////////////////////////////////////////////////////////////
+// Steps the tests share.
+
+static void
+__Initialize(
+    _Out_ struct __Application* application)
+{
+    static const EGLint attributes[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE
+    };
+    EGLint count = 0;
+
+    memset(application, 0, sizeof(*application));
+    application->Display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    assert(application->Display != EGL_NO_DISPLAY);
+    assert(eglInitialize(application->Display, NULL, NULL));
+    assert(eglBindAPI(EGL_OPENGL_ES_API));
+    assert(eglChooseConfig(application->Display, attributes, &application->Config, 1, &count) && count == 1);
+}
+
+static void
+__CreateContext(
+    _InOut_ struct __Application* application)
+{
+    static const EGLint attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+
+    application->Context = eglCreateContext(application->Display, application->Config, EGL_NO_CONTEXT, attributes);
+    assert(application->Context != EGL_NO_CONTEXT);
+}
+
+static void
+__CreateWindow(
+    _InOut_ struct __Application* application)
+{
+    application->Surface = eglCreateWindowSurface(application->Display, application->Config, __WINDOW, NULL);
+    assert(application->Surface != EGL_NO_SURFACE);
+    assert(eglMakeCurrent(application->Display, application->Surface, application->Surface, application->Context));
+}
+
+/** A machine that runs, and an application with a window that is current. */
+static void
+__Start(
+    _Out_ struct __Application* application,
+    _In_  const char*           suite)
+{
+    MachineStart(suite);
+    __Initialize(application);
+    __CreateContext(application);
+    __CreateWindow(application);
+}
+
+static void
+__DestroyWindow(
+    _InOut_ struct __Application* application)
+{
+    assert(eglMakeCurrent(application->Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    assert(eglDestroySurface(application->Display, application->Surface));
+    application->Surface = EGL_NO_SURFACE;
+}
+
+/** Ends the application in the plain order. Nothing may be left. */
+static void
+__End(
+    _InOut_ struct __Application* application)
+{
+    __DestroyWindow(application);
+    assert(eglDestroyContext(application->Display, application->Context));
+    assert(eglTerminate(application->Display));
+    assert(g_machine.WrongDraws == 0 && g_machine.ClientWaits == 0);
+    MachineStop();
+}
+
+/** EGL logged one line since the counts were read, and the client none. */
+static void
+__ExpectOneLine(
+    _In_ uint32_t warningsBefore,
+    _In_ uint32_t errorsBefore)
+{
+    assert(g_machine.EglWarnings == warningsBefore + 1U);
+    assert(g_v3dValiLogErrors == errorsBefore);
+}
+
+static void
+__Draw(void)
+{
+    assert(DriFrontendDraw() != NULL);
+}
+
+static void
+__Swap(
+    _In_ const struct __Application* application)
+{
+    assert(eglSwapBuffers(application->Display, application->Surface));
+    assert(eglGetError() == EGL_SUCCESS);
+}
+
+static void
+__SwapFails(
+    _In_ const struct __Application* application,
+    _In_ EGLint                      expected)
+{
+    assert(!eglSwapBuffers(application->Display, application->Surface));
+    assert(eglGetError() == expected);
+}
+
+/** The storage of the newest frame that the display got. */
+static const struct DisplayTestStorage*
+__NewestShown(void)
+{
+    return DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0)->Storage;
+}
+
+static uint32_t
+__Count(
+    _In_ char letter)
+{
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = 0; i < g_machine.TraceLength; i++) {
+        count += g_machine.Trace[i] == letter;
+    }
+    return count;
+}
+
+static void
+__ExpectTrace(
+    _In_ const char* expected)
+{
+    if (strcmp(g_machine.Trace, expected) != 0) {
+        fprintf(stderr, "trace \"%s\", expected \"%s\"\n", g_machine.Trace, expected);
+        abort();
+    }
+}
+
+struct __SyncValues {
+    EGLuint64KHR Time;
+    EGLuint64KHR Sequence;
+    EGLuint64KHR Frames;
+};
+
+static struct __SyncValues
+__ReadSync(
+    _In_ const struct __Application* application)
+{
+    PFNEGLGETSYNCVALUESCHROMIUMPROC getSyncValues =
+        (PFNEGLGETSYNCVALUESCHROMIUMPROC)eglGetProcAddress("eglGetSyncValuesCHROMIUM");
+    struct __SyncValues values = { 0 };
+
+    assert(getSyncValues != NULL);
+    assert(getSyncValues(application->Display, application->Surface, &values.Time, &values.Sequence, &values.Frames));
+    return values;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The start.
+
+/**
+ * eglInitialize opens one screen and one control session. Every configuration
+ * draws XRGB8888 into a window, without multisampling, with swap interval 1.
+ */
+static void
+__TestInitialize(void)
+{
+    struct __Application application;
+    EGLConfig            configs[32];
+    EGLint               count = 0;
+    EGLint               value;
+    EGLint               i;
+
+    MachineStart("egl-initialize");
+    __Initialize(&application);
+    assert(g_machine.ScreenCreates == 1 && g_machine.Fixture.Handles.Count == 1);
+    assert(strstr(eglQueryString(application.Display, EGL_EXTENSIONS), "EGL_CHROMIUM_sync_control") != NULL);
+
+    assert(eglGetConfigs(application.Display, configs, 32, &count));
+    // One without and one with a depth and stencil buffer.
+    assert(count == 2);
+    for (i = 0; i < count; i++) {
+        assert(eglGetConfigAttrib(application.Display, configs[i], EGL_SURFACE_TYPE, &value));
+        assert(value == EGL_WINDOW_BIT);
+        assert(eglGetConfigAttrib(application.Display, configs[i], EGL_BUFFER_SIZE, &value) && value == 24);
+        assert(eglGetConfigAttrib(application.Display, configs[i], EGL_ALPHA_SIZE, &value) && value == 0);
+        assert(eglGetConfigAttrib(application.Display, configs[i], EGL_SAMPLES, &value) && value == 0);
+        assert(eglGetConfigAttrib(application.Display, configs[i], EGL_MIN_SWAP_INTERVAL, &value) && value == 1);
+        assert(eglGetConfigAttrib(application.Display, configs[i], EGL_MAX_SWAP_INTERVAL, &value) && value == 1);
+    }
+
+    // The output stays as it was until a window exists.
+    assert(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0) == NULL);
+    MachineTraceClear();
+    assert(eglTerminate(application.Display));
+    // The driver lets go of the images before the display session ends.
+    __ExpectTrace("ZX");
+    MachineStop();
+}
+
+/** A failed start leaves nothing behind, and is not tried with other renderers. */
+static void
+__TestInitializeFails(void)
+{
+    EGLDisplay           display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    struct __Application other;
+    struct DisplayTestPeer       peer;
+    struct ctt_displaysessionref session;
+
+    // No graphics driver.
+    MachineStart("egl-no-graphics");
+    g_machine.Graphics = OS_ENOENT;
+    assert(!eglInitialize(display, NULL, NULL) && eglGetError() == EGL_NOT_INITIALIZED);
+    assert(g_machine.ScreenCreates == 1 && g_machine.Fixture.Handles.Count == 0);
+
+    // No display driver. The screen is destroyed again.
+    g_machine.Graphics = OS_EOK;
+    g_machine.DisplayDriver = OS_ENOENT;
+    assert(!eglInitialize(display, NULL, NULL) && eglGetError() == EGL_NOT_INITIALIZED);
+    assert(g_machine.ScreenCreates == 2);
+    DriFrontendCheckReleased();
+
+    // Another client controls the display.
+    g_machine.DisplayDriver = OS_EOK;
+    DisplayTestConnect(&g_machine.Fixture, &peer);
+    assert(DisplayTestOpen(&g_machine.Fixture, &peer, DISPLAY_COMMON_VERSION, DISPLAY_OPEN_CONTROL, &session) ==
+           OS_EOK);
+    assert(!eglInitialize(display, NULL, NULL) && eglGetError() == EGL_NOT_INITIALIZED);
+    DriFrontendCheckReleased();
+    assert(DisplayTestClose(&g_machine.Fixture, &peer, &session) == OS_EOK);
+    DisplayTestDisconnect(&g_machine.Fixture, &peer);
+    (void)DisplayTestDeliverReported(&g_machine.Fixture, OS_ENOENT);
+
+    // The next try works.
+    __Initialize(&other);
+    assert(eglTerminate(other.Display));
+    MachineStop();
+
+    // A display module that cannot wait on rendering.
+    MachineStart("egl-no-wait");
+    g_machine.Fixture.Service->Info.Features = 0;
+    assert(!eglInitialize(display, NULL, NULL) && eglGetError() == EGL_NOT_INITIALIZED);
+    MachineStop();
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The window.
+
+/** The native window is the output index plus one, and an output has one window. */
+static void
+__TestNativeWindow(void)
+{
+    struct __Application application;
+    EGLint               value;
+
+    MachineStart("egl-native-window");
+    __Initialize(&application);
+    __CreateContext(&application);
+    assert(eglCreateWindowSurface(application.Display, application.Config, 0, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_NATIVE_WINDOW);
+    assert(eglCreateWindowSurface(application.Display, application.Config, 2, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_NATIVE_WINDOW);
+    assert(g_machine.Fixture.Backend.CreateCalls == 0);
+    assert(eglCreatePbufferSurface(application.Display, application.Config, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_MATCH);
+
+    __CreateWindow(&application);
+    assert(eglQuerySurface(application.Display, application.Surface, EGL_WIDTH, &value) && value == MACHINE_WIDTH);
+    assert(eglQuerySurface(application.Display, application.Surface, EGL_HEIGHT, &value) && value == MACHINE_HEIGHT);
+
+    // A second window is refused, also when the first one was destroyed but
+    // is still current.
+    MachineTraceClear();
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_ALLOC);
+    assert(eglDestroySurface(application.Display, application.Surface));
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_ALLOC);
+    __ExpectTrace("");
+    assert(MachineLiveImages() == 2);
+
+    assert(eglMakeCurrent(application.Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    // The black picture stays on the screen until the display is closed.
+    assert(MachineLiveImages() == 1);
+    __CreateWindow(&application);
+    __End(&application);
+}
+
+/**
+ * The first picture is black, although the memory of a new image is not, and
+ * it is shown without the GPU. Each buffer is shared, imported and attached in
+ * this order, and the application gets another buffer than the one on the
+ * screen.
+ */
+static void
+__TestFirstPicture(void)
+{
+    struct __Application application;
+
+    MachineStart("egl-first-picture");
+    __Initialize(&application);
+    __CreateContext(&application);
+    MachineTraceClear();
+    __CreateWindow(&application);
+    // Create, share, import, the device ID and attach, apply_state, and the
+    // same steps for the back buffer, after a look at what arrived.
+    __ExpectTrace("CsiqaApCsiqa");
+    assert(g_machine.FirstPictureBlack == 1);
+    assert(g_machine.Accepted == 0 && g_machine.Fixture.Backend.ApplyCalls == 1);
+    assert(g_machine.Fixture.Backend.AttachCalls == 2);
+
+    __Draw();
+    assert(g_machine.WrongDraws == 0);
+    __End(&application);
+}
+
+/** Each step of a buffer that fails is given back, and the window is refused. */
+static void
+__TestWindowFails(void)
+{
+    struct __Application application;
+    uint32_t             step;
+
+    MachineStart("egl-window-fails");
+    __Initialize(&application);
+    __CreateContext(&application);
+    for (step = 0; step < 6; step++) {
+        switch (step) {
+            case 0: g_machine.Fixture.Backend.FailCreate = OS_EOOM; break;
+            case 1: g_machine.Fixture.Backend.FailShare = OS_EOOM; break;
+            case 2: g_driFrontendFault = DriFrontendFaultImport; break;
+            case 3: g_driFrontendFault = DriFrontendFaultRenderPoint; break;
+            case 4: g_machine.AttachStatus = OS_ETIMEOUT; break;
+            case 5: g_machine.Fixture.Backend.FailApply = OS_EUNKNOWN; break;
+        }
+        assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+        assert(eglGetError() == EGL_BAD_ALLOC);
+        assert(MachineLiveImages() == 0 && g_displayOsHost.LiveAttachments == 0);
+        g_machine.AttachStatus = OS_EOK;
+    }
+    __CreateWindow(&application);
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// A frame.
+
+/**
+ * The order of a frame: flush, the render point, the wait for the frame before,
+ * the present, and the next buffer. The render point is the job of the frame.
+ */
+static void
+__TestFrameOrder(void)
+{
+    struct __Application application;
+
+    __Start(&application, "egl-frame-order");
+    __Draw();
+    MachineTraceClear();
+    __Swap(&application);
+    // One wait for the black picture. The release of its buffer cannot have
+    // come, so a third buffer is made.
+    __ExpectTrace("FqWPpCsiqav");
+    assert(g_machine.Accepted == 1);
+
+    __Draw();
+    MachineTraceClear();
+    __Swap(&application);
+    // The wait brought the presented event of the first frame. The release of
+    // the black picture came with it and is read before a buffer is made.
+    __ExpectTrace("FqWPppv");
+
+    __Draw();
+    MachineTraceClear();
+    __Swap(&application);
+    __ExpectTrace("FqWPppv");
+    __End(&application);
+}
+
+/**
+ * 200 frames of a fast GPU: one refresh for each frame, the sequence grows by
+ * one, three buffers are enough, and none is drawn into while it is shown.
+ */
+static void
+__TestPacing(void)
+{
+    struct __Application application;
+    struct __SyncValues  before;
+    struct __SyncValues  after;
+    uint64_t             refreshes;
+    uint32_t             i;
+
+    __Start(&application, "egl-pacing");
+    for (i = 0; i < 200; i++) {
+        refreshes = g_machine.Refreshes;
+        before = __ReadSync(&application);
+        __Draw();
+        __Swap(&application);
+        after = __ReadSync(&application);
+        assert(after.Sequence == before.Sequence + 1);
+        if (i == 0) {
+            // The black picture is a picture of the display and no frame.
+            assert(before.Sequence == 0 && before.Time == 0 && after.Frames == 0);
+        } else {
+            assert(after.Frames == before.Frames + 1);
+            // Making the third buffer in the first swap took a refresh, so the
+            // second swap finds the first frame shown already.
+            assert(g_machine.Refreshes == refreshes + (i == 1 ? 0 : 1));
+            assert(after.Time - before.Time >= MACHINE_REFRESH_NS / 1000U);
+        }
+    }
+    assert(g_machine.Fixture.Backend.CreateCalls == 3);
+    assert(g_machine.Fixture.Backend.PresentCalls == 200);
+    __End(&application);
+}
+
+/**
+ * The application is held up inside a swap, after the display got the frame. The
+ * swap may find that frame shown already when it looks for the next buffer. The
+ * next swap then waits for nothing. In every case the frame before is on the
+ * screen when a swap returns.
+ */
+static void
+__TestHeldUpSwap(void)
+{
+    struct __Application application;
+    struct __SyncValues  sync;
+    uint32_t             early = 0;
+    uint32_t             i;
+
+    __Start(&application, "egl-held-up");
+    g_machine.StallEvery = 7;
+    g_machine.StallRefreshes = 2;
+    for (i = 0; i < 100; i++) {
+        __Draw();
+        __Swap(&application);
+        sync = __ReadSync(&application);
+        assert(sync.Frames == i || sync.Frames == i + 1U);
+        early += sync.Frames == i + 1U;
+    }
+    assert(early >= 14);
+    assert(g_machine.Fixture.Backend.CreateCalls <= 4);
+    __End(&application);
+}
+
+/**
+ * A GPU that takes three refreshes for a frame: the swap returns while the job
+ * still runs, and the display holds the frame until it ended.
+ */
+static void
+__TestSlowRendering(void)
+{
+    struct __Application application;
+    uint32_t             returnedEarly = 0;
+    uint32_t             i;
+
+    __Start(&application, "egl-slow");
+    g_machine.JobRefreshes = 3;
+    for (i = 0; i < 40; i++) {
+        __Draw();
+        __Swap(&application);
+        returnedEarly += g_machine.Ended < g_machine.Accepted;
+    }
+    assert(returnedEarly == 40);
+    assert(g_machine.Fixture.Backend.HeldCalls == 40);
+    // No frame was shown before its job ended, so no warning of the service.
+    assert(g_displayTestWarnings == 0);
+    assert(g_machine.Fixture.Backend.CreateCalls <= 4);
+    __End(&application);
+}
+
+/** A frame that the display holds is shown once its job ended, not before. */
+static void
+__TestRenderPoint(void)
+{
+    struct __Application             application;
+    const struct DisplayTestStorage* black;
+
+    __Start(&application, "egl-render-point");
+    g_machine.JobRefreshes = 10;
+    __Draw();
+    __Swap(&application);
+    black = MachineOnScreen();
+    assert(black != NULL && g_machine.Ended == 0);
+    while (g_machine.Ended == 0) {
+        assert(MachineOnScreen() == black);
+        MachineRefresh(1);
+    }
+    // The scaler takes the frame at the next refresh.
+    assert(MachineOnScreen() == black);
+    MachineRefresh(1);
+    assert(MachineOnScreen() != black);
+    assert(MachineOnScreen() == __NewestShown());
+    __End(&application);
+}
+
+/** A swap without drawing shows the back buffer, whatever it holds. */
+static void
+__TestSwapWithoutDrawing(void)
+{
+    struct __Application application;
+    uint32_t             i;
+
+    __Start(&application, "egl-no-drawing");
+    for (i = 0; i < 8; i++) {
+        __Swap(&application);
+    }
+    assert(g_machine.Accepted == 0 && g_machine.Fixture.Backend.PresentCalls == 8);
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The buffers.
+
+/**
+ * When the display does not release buffers, a window makes four and no more.
+ * The next swap waits, and goes on with a buffer once one is released.
+ */
+static void
+__TestBufferLimit(void)
+{
+    struct __Application application;
+    uint64_t             start;
+    uint32_t             warnings;
+    uint32_t             errors;
+    unsigned int         i;
+
+    __Start(&application, "egl-limit");
+    g_machine.Releases = MachineReleasesHeld;
+    // The black picture, and three frames on top of it.
+    for (i = 0; i < 2; i++) {
+        __Draw();
+        __Swap(&application);
+    }
+    assert(g_machine.Fixture.Backend.CreateCalls == 4);
+
+    // Every buffer is presented or shown. The swap shows the frame, and then
+    // finds no buffer before its deadline.
+    __Draw();
+    start = MachineNow();
+    warnings = g_machine.EglWarnings;
+    errors = g_v3dValiLogErrors;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __ExpectOneLine(warnings, errors);
+    assert(MachineNow() - start >= __DEADLINE_MIN_NS && MachineNow() - start <= __DEADLINE_MAX_NS);
+    assert(g_machine.Fixture.Backend.CreateCalls == 4 && g_machine.Fixture.Backend.PresentCalls == 3);
+
+    // Once buffers come back, the window goes on. The next drawing gets a
+    // buffer that the display no longer uses.
+    MachineSendReleases();
+    __Draw();
+    assert(g_machine.WrongDraws == 0 && __Count(MachineTraceSpare) == 0);
+    __Swap(&application);
+    __Draw();
+    __Swap(&application);
+    assert(g_machine.Fixture.Backend.CreateCalls == 4 && g_machine.Fixture.Backend.PresentCalls == 5);
+    __End(&application);
+}
+
+/** A swap that found no buffer, and a swap without drawing after it. */
+static void
+__TestNoBackBuffer(void)
+{
+    struct __Application application;
+    unsigned int         i;
+
+    __Start(&application, "egl-no-back");
+    g_machine.Releases = MachineReleasesHeld;
+    for (i = 0; i < 2; i++) {
+        __Draw();
+        __Swap(&application);
+    }
+    __Draw();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    MachineSendReleases();
+    // There is no frame to show, but the window has a buffer again.
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    assert(g_machine.Fixture.Backend.PresentCalls == 3);
+    __Swap(&application);
+    __Draw();
+    __Swap(&application);
+    assert(g_machine.Fixture.Backend.PresentCalls == 5);
+    __End(&application);
+}
+
+/**
+ * Drawing while the window has no back buffer goes into the spare image. The
+ * frame is not shown, and no drawing reaches a buffer that the display holds.
+ */
+static void
+__TestSpareImage(void)
+{
+    struct __Application application;
+    unsigned int         i;
+
+    __Start(&application, "egl-spare");
+    g_machine.Releases = MachineReleasesHeld;
+    for (i = 0; i < 2; i++) {
+        __Draw();
+        __Swap(&application);
+    }
+    __Draw();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    MachineTraceClear();
+    __Draw();
+    __Draw();
+    assert(__Count(MachineTraceSpare) == 1 && g_machine.WrongDraws == 0);
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    // Also after that swap, which found no buffer either.
+    __Draw();
+    assert(__Count(MachineTraceSpare) == 1 && g_machine.WrongDraws == 0);
+    assert(__Count(MachineTracePresent) == 0);
+
+    MachineSendReleases();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __Draw();
+    __Swap(&application);
+    assert(g_machine.Fixture.Backend.PresentCalls == 4);
+    __End(&application);
+}
+
+/** A third buffer that cannot be made fails the swap that needed it. */
+static void
+__TestBufferFails(void)
+{
+    struct __Application application;
+
+    __Start(&application, "egl-buffer-fails");
+    __Draw();
+    g_machine.Fixture.Backend.FailCreate = OS_EOOM;
+    __SwapFails(&application, EGL_BAD_ALLOC);
+    // The frame itself was shown.
+    assert(g_machine.Fixture.Backend.PresentCalls == 1);
+    __Draw();
+    __Swap(&application);
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Deadlines and refused frames.
+
+/**
+ * The scaler stops: the swap fails at its deadline and gives nothing to the
+ * display. When the scaler runs again, a later swap shows the same frame. It
+ * asks the display first, which still has the frame before.
+ */
+static void
+__TestPresentedDeadline(void)
+{
+    struct __Application application;
+    uint64_t             start;
+    uint32_t             frames;
+    uint32_t             warnings;
+    uint32_t             errors;
+
+    __Start(&application, "egl-deadline");
+    __Draw();
+    __Swap(&application);
+    MachineRefresh(2);
+    __Draw();
+    __Swap(&application);
+    g_machine.Scaler = MachineScalerStopped;
+
+    __Draw();
+    MachineTraceClear();
+    start = MachineNow();
+    warnings = g_machine.EglWarnings;
+    errors = g_v3dValiLogErrors;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __ExpectOneLine(warnings, errors);
+    assert(MachineNow() - start >= __DEADLINE_MIN_NS && MachineNow() - start <= __DEADLINE_MAX_NS);
+    assert(__Count(MachineTracePresent) == 0 && __Count(MachineTraceInvalidate) == 0);
+
+    g_machine.Scaler = MachineScalerRuns;
+    frames = g_machine.Fixture.Backend.PresentCalls;
+    MachineTraceClear();
+    __Swap(&application);
+    __ExpectTrace("FqpPWPppv");
+    assert(g_machine.Fixture.Backend.PresentCalls == frames + 1);
+
+    // From here on a swap waits first again.
+    __Draw();
+    MachineTraceClear();
+    __Swap(&application);
+    __ExpectTrace("FqWPppv");
+    __End(&application);
+}
+
+/** A frame whose job the graphics service never got is refused by the display. */
+static void
+__TestRefusedFrame(void)
+{
+    struct __Application application;
+
+    __Start(&application, "egl-refused");
+    __Draw();
+    g_driFrontendFault = DriFrontendFaultSubmitLost;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    assert(g_machine.Fixture.Backend.PresentCalls == 0);
+
+    // The buffer stays the back buffer, and the next frame replaces it.
+    __Draw();
+    __Swap(&application);
+    assert(g_machine.Fixture.Backend.PresentCalls == 1);
+
+    __Draw();
+    g_driFrontendFault = DriFrontendFaultRenderPoint;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __Swap(&application);
+    __End(&application);
+}
+
+/**
+ * The hardware refuses a frame that the display held. The display releases the
+ * buffer without a presented event, and the window goes on.
+ */
+static void
+__TestDroppedFrame(void)
+{
+    struct __Application application;
+    struct __SyncValues  before;
+    struct __SyncValues  after;
+
+    __Start(&application, "egl-dropped");
+    g_machine.JobRefreshes = 2;
+    __Draw();
+    __Swap(&application);
+    __Draw();
+    __Swap(&application);
+    before = __ReadSync(&application);
+    g_machine.Fixture.Backend.FailPresent = OS_EUNKNOWN;
+    __Draw();
+    __Swap(&application);
+    after = __ReadSync(&application);
+    // The dropped frame has no sequence number and counts as no frame.
+    assert(after.Sequence == before.Sequence && after.Frames == before.Frames);
+    __Draw();
+    __Swap(&application);
+    assert(__ReadSync(&application).Sequence == before.Sequence + 1);
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Lost answers.
+
+/** Three frames, so the window has three buffers and the display runs. */
+static void
+__StartFrames(
+    _Out_ struct __Application* application,
+    _In_  const char*           suite)
+{
+    uint32_t i;
+
+    __Start(application, suite);
+    for (i = 0; i < 3; i++) {
+        __Draw();
+        __Swap(application);
+    }
+}
+
+/** 20 frames of a window that works, one after each refresh. */
+static void
+__ExpectWorks(
+    _In_ const struct __Application* application)
+{
+    struct __SyncValues before;
+    struct __SyncValues after;
+    uint32_t            i;
+
+    for (i = 0; i < 20; i++) {
+        before = __ReadSync(application);
+        __Draw();
+        MachineTraceClear();
+        __Swap(application);
+        assert(__Count(MachineTracePresent) == 1);
+        after = __ReadSync(application);
+        // The first swap of a window sees the black picture, which is no frame.
+        assert(before.Sequence == 0 || after.Sequence - before.Sequence == after.Frames - before.Frames);
+    }
+    assert(g_machine.WrongDraws == 0 && g_machine.ClientWaits == 0);
+    assert(MachineLiveImages() <= 4);
+}
+
+/** A window that is lost: one line gave the reason, and nothing waits. */
+static void
+__ExpectLost(
+    _In_ struct __Application* application,
+    _In_ uint32_t              warnings)
+{
+    uint64_t now = MachineNow();
+    uint32_t i;
+
+    assert(g_machine.EglWarnings == warnings + 1U);
+    MachineTraceClear();
+    for (i = 0; i < 3; i++) {
+        __Draw();
+        __SwapFails(application, EGL_BAD_NATIVE_WINDOW);
+    }
+    // Neither the drawing nor the swap calls the display. EGL refuses the
+    // swap before the platform sees it.
+    assert(__Count(MachineTraceFlush) == 0);
+    assert(__Count(MachineTracePresent) + __Count(MachineTraceWait) + __Count(MachineTracePoll) +
+           __Count(MachineTraceCreate) == 0);
+    assert(MachineNow() == now && g_machine.WrongDraws == 0);
+}
+
+/**
+ * Ends the application of a lost window. Both calls return, in the time the
+ * close may take, and a new start works.
+ */
+static void
+__EndLost(
+    _InOut_ struct __Application* application)
+{
+    uint64_t start = MachineNow();
+    uint32_t warnings = g_machine.EglWarnings;
+
+    assert(eglMakeCurrent(application->Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    assert(eglDestroySurface(application->Display, application->Surface));
+    // The display stays lost for a new window.
+    assert(eglCreateWindowSurface(application->Display, application->Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_NATIVE_WINDOW);
+    assert(eglDestroyContext(application->Display, application->Context));
+    assert(eglTerminate(application->Display));
+    assert(MachineNow() - start <= __DEADLINE_MAX_NS);
+    assert(g_machine.EglWarnings == warnings);
+}
+
+/** The program starts again, on the same machine. */
+static void
+__StartAgain(
+    _InOut_ struct __Application* application)
+{
+    __Initialize(application);
+    __CreateContext(application);
+    __CreateWindow(application);
+    __ExpectWorks(application);
+}
+
+/** When a frame whose answer was lost gets on the screen. */
+enum __LostFrameShown {
+    /** After the display refused the next frame because of it. */
+    __LostFrameShownLater,
+    /** Before the next swap. */
+    __LostFrameShownBefore,
+    /** While the next frame is on its way to the display. */
+    __LostFrameShownMeanwhile
+};
+
+static void
+__RefreshOnce(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ void*                      context)
+{
+    (void)fixture;
+    (void)context;
+    MachineRefresh(1);
+}
+
+/**
+ * The display takes a frame, but hangs so long that the client gives up on the
+ * answer. The swap fails, and the application draws into another buffer. The
+ * display shows the frame later.
+ */
+static void
+__LostPresentTaken(
+    _In_ enum __LostFrameShown shown)
+{
+    struct __Application             application;
+    const struct DisplayTestStorage* lost;
+    uint32_t                         presents;
+
+    __StartFrames(&application, "egl-lost-taken");
+    __Draw();
+    presents = g_machine.Fixture.Backend.PresentCalls;
+    g_machine.HangAt = MachineTracePresent;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    assert(g_machine.Fixture.Backend.PresentCalls == presents);
+
+    // The driver runs again and handles the call.
+    MachineSetDriver(MachineDisplayDriverRuns);
+    DisplayMesaPumpServer(100);
+    assert(g_machine.Fixture.Backend.PresentCalls == presents + 1);
+    lost = __NewestShown();
+    __Draw();
+    assert(g_machine.WrongDraws == 0);
+    if (shown == __LostFrameShownBefore) {
+        MachineRefresh(3);
+        assert(MachineOnScreen() == lost);
+    } else if (shown == __LostFrameShownMeanwhile) {
+        g_displayMesa.BeforeServe = __RefreshOnce;
+    }
+    MachineTraceClear();
+    __Swap(&application);
+    // The second swap asks first. A frame that waits is waited for.
+    assert(__Count(MachineTracePresent) == (shown == __LostFrameShownLater ? 2 : 1));
+    assert(__NewestShown() != lost);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/** The display hangs, and refuses the frame when it handles the call. */
+static void
+__TestLostPresentRefused(void)
+{
+    struct __Application application;
+    uint32_t             presents;
+
+    __StartFrames(&application, "egl-lost-refused");
+    __Draw();
+    presents = g_machine.Fixture.Backend.PresentCalls;
+    g_driFrontendFault = DriFrontendFaultSubmitLost;
+    g_machine.HangAt = MachineTracePresent;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    MachineSetDriver(MachineDisplayDriverRuns);
+    DisplayMesaPumpServer(100);
+    assert(g_machine.Fixture.Backend.PresentCalls == presents);
+
+    // No presented event ever comes for it. The next swap does not wait for
+    // one, and the buffer is used again.
+    __Draw();
+    MachineTraceClear();
+    __Swap(&application);
+    assert(__Count(MachineTracePresent) == 1 && __Count(MachineTraceWait) == 0);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/**
+ * The answer to the first picture is lost. The display takes the picture 1.5
+ * seconds after the call, so there is no window. The next try works at once.
+ */
+static void
+__TestLostFirstPicture(void)
+{
+    struct __Application application;
+
+    MachineStart("egl-lost-apply");
+    __Initialize(&application);
+    __CreateContext(&application);
+    g_machine.HangAt = MachineTraceApply;
+    g_machine.HangRefreshes = 90;
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_ALLOC);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 1);
+    __CreateWindow(&application);
+    __ExpectWorks(&application);
+    __End(&application);
+
+    // A driver that does not answer the release either is given up.
+    MachineStart("egl-lost-apply-2");
+    __Initialize(&application);
+    __CreateContext(&application);
+    g_machine.HangAt = MachineTraceApply;
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_NATIVE_WINDOW);
+    assert(eglDestroyContext(application.Display, application.Context));
+    assert(eglTerminate(application.Display));
+    MachineStop();
+}
+
+/**
+ * The window fails after the first picture was given to the display. The next
+ * try comes at once, and the display takes its first picture.
+ */
+static void
+__TestWindowAgain(void)
+{
+    struct __Application application;
+
+    MachineStart("egl-window-again");
+    __Initialize(&application);
+    __CreateContext(&application);
+    g_machine.FailCreateAt = 2;
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_ALLOC);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 1);
+    __CreateWindow(&application);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 2);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Lost windows.
+
+/**
+ * Presents that the platform did not make, with the test as a second caller of
+ * the platform's display. The service and the client are the real ones.
+ */
+static void
+__PresentBehindThePlatform(
+    _In_ uint32_t image)
+{
+    MachineRefresh(1);
+    assert(vali_display_present_rendered(g_machine.Client, image, 0, MachineNow() + UINT64_C(1000000000)) == OS_EOK);
+    MachineRefresh(1);
+}
+
+/**
+ * The client keeps 32 events and loses the next one. The platform reads them in
+ * every swap, so only another caller of its display makes that many.
+ */
+static void
+__TestLostEvents(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+    uint32_t             i;
+
+    __StartFrames(&application, "egl-lost-events");
+    MachineRefresh(2);
+    for (i = 0; i < VALI_DISPLAY_EVENTS; i++) {
+        __PresentBehindThePlatform(1U + i % 2U);
+    }
+    // The client learns of the events in its next call.
+    warnings = g_machine.EglWarnings;
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    __ExpectLost(&application, warnings);
+    __EndLost(&application);
+    __StartAgain(&application);
+    __End(&application);
+}
+
+/**
+ * The display shows the back buffer, which the platform did not give to it. The
+ * platform never causes that: a call that may show a buffer moves it out of the
+ * state BACK. So a presented event comes for a buffer that is not in the state
+ * PRESENTED, and the window no longer knows what the screen shows. It is lost
+ * when a swap reads that event, which takes a few swaps.
+ */
+static void
+__TestUnexpectedEvent(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+    uint32_t             swaps;
+
+    __StartFrames(&application, "egl-unexpected");
+    MachineRefresh(2);
+    __Draw();
+    __PresentBehindThePlatform(DriFrontendBackImage());
+    warnings = g_machine.EglWarnings;
+    for (swaps = 0; eglSwapBuffers(application.Display, application.Surface) ||
+                    eglGetError() != EGL_BAD_NATIVE_WINDOW; swaps++) {
+        assert(swaps < 3);
+        MachineRefresh(1);
+        __Draw();
+    }
+    __ExpectLost(&application, warnings);
+    __EndLost(&application);
+    __StartAgain(&application);
+    __End(&application);
+}
+
+/** The process of the display driver ends while a window draws. */
+static void
+__TestDisplayDriverEnds(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+
+    // The last frame was shown, so the swap finds out at its call.
+    __StartFrames(&application, "egl-display-ends");
+    MachineRefresh(2);
+    DisplayMesaPumpServer(0);
+    __Draw();
+    __Swap(&application);
+    MachineRefresh(2);
+    __Draw();
+    MachineSetDriver(MachineDisplayDriverGone);
+    warnings = g_machine.EglWarnings;
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    __ExpectLost(&application, warnings);
+    __EndLost(&application);
+    MachineStop();
+
+    // The last frame was not shown. The first swap waits for its event until
+    // the deadline, and the second one finds out.
+    __StartFrames(&application, "egl-display-ends-2");
+    MachineSetDriver(MachineDisplayDriverGone);
+    __Draw();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    warnings = g_machine.EglWarnings;
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    __ExpectLost(&application, warnings);
+    __EndLost(&application);
+    MachineStop();
+
+    // A new driver has a new service. The program starts again.
+    MachineStart("egl-display-new");
+    __StartAgain(&application);
+    __End(&application);
+}
+
+/** A display driver that hangs and never answers again. */
+static void
+__TestDisplayDriverHangs(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+    uint64_t             start;
+
+    __StartFrames(&application, "egl-display-hangs");
+    MachineRefresh(2);
+    __Draw();
+    g_machine.HangAt = MachineTracePresent;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __Draw();
+    warnings = g_machine.EglWarnings;
+    start = MachineNow();
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    assert(MachineNow() - start <= __DEADLINE_MAX_NS);
+    __ExpectLost(&application, warnings);
+    g_machine.CloseAnswer = OS_EBUSY;
+    __EndLost(&application);
+    MachineStop();
+}
+
+/** The graphics driver ends: the display refuses frames that it cannot know. */
+static void
+__TestGraphicsDriverEnds(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+
+    __StartFrames(&application, "egl-graphics-ends");
+    g_machine.Graphics = OS_ENOENT;
+    __Draw();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __Draw();
+    warnings = g_machine.EglWarnings;
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    assert(g_machine.EglWarnings == warnings + 1U);
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    __EndLost(&application);
+    MachineRestartGraphics();
+    __StartAgain(&application);
+    __End(&application);
+}
+
+/**
+ * The record of the graphics session tells of another session, which is what the
+ * display module reports for a record that is broken (BcmDisplay Read in
+ * bcm-display/module/render.c). The display drops the source for good.
+ */
+static void
+__TestRenderSourceLost(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+    uint32_t             i;
+
+    __StartFrames(&application, "egl-source-lost");
+    __Draw();
+    for (i = 0; i < g_machine.Fixture.Backend.SourceCount; i++) {
+        g_machine.Fixture.Backend.Sources[i].Progress.SessionGeneration = 0;
+    }
+    warnings = g_machine.EglWarnings;
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    __ExpectLost(&application, warnings);
+    __EndLost(&application);
+    __StartAgain(&application);
+    __End(&application);
+}
+
+/** eglSwapInterval takes every value and keeps 1. */
+static void
+__TestSwapInterval(void)
+{
+    static const EGLint  intervals[] = { 0, 1, 2, 1000, -1 };
+    struct __Application application;
+    uint64_t             refreshes;
+    uint32_t             i;
+    uint32_t             j;
+
+    __StartFrames(&application, "egl-interval");
+    for (i = 0; i < sizeof(intervals) / sizeof(intervals[0]); i++) {
+        assert(eglSwapInterval(application.Display, intervals[i]) && eglGetError() == EGL_SUCCESS);
+        for (j = 0; j < 5; j++) {
+            refreshes = g_machine.Refreshes;
+            __Draw();
+            __Swap(&application);
+            assert(g_machine.Refreshes == refreshes + 1);
+        }
+    }
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The end.
+
+/**
+ * Destroying a window shows its last frame, then gives the images back: in the
+ * driver first. A new window of the same display works.
+ */
+static void
+__TestDestroyWindow(void)
+{
+    struct __Application             application;
+    const struct DisplayTestStorage* last;
+
+    __Start(&application, "egl-destroy");
+    __Draw();
+    __Swap(&application);
+    __Draw();
+    __Swap(&application);
+    last = __NewestShown();
+    MachineTraceClear();
+    __DestroyWindow(&application);
+    __ExpectTrace("WDRDRDR");
+    assert(MachineOnScreen() == last && MachineLiveImages() == 1);
+
+    __CreateWindow(&application);
+    __Draw();
+    __Swap(&application);
+    __Draw();
+    __Swap(&application);
+    __End(&application);
+}
+
+/** eglTerminate with a window that still exists and a frame that is held. */
+static void
+__TestTerminate(void)
+{
+    struct __Application             application;
+    const struct DisplayTestList*    newest;
+    uint32_t                         round;
+
+    for (round = 0; round < 3; round++) {
+        __Start(&application, "egl-terminate");
+        g_machine.JobRefreshes = 4;
+        __Draw();
+        __Swap(&application);
+        assert(eglMakeCurrent(application.Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+        assert(eglTerminate(application.Display));
+
+        // The last list turned the output off, and the session is gone.
+        newest = DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0);
+        assert(newest->Storage == NULL);
+        assert(g_machine.Fixture.Backend.PresentCalls == 1);
+        assert(g_machine.Fixture.Handles.Handles[0].Resource == DisplayTestResourceReported);
+        MachineStop();
+    }
+}
+
+/**
+ * eglTerminate while the scaler takes nothing any more. It ends within its
+ * deadlines. The end of the session handle then ends the session, once the
+ * scaler took the frame, and a new start works.
+ */
+static void
+__TestTerminateUnshown(void)
+{
+    struct __Application application;
+    uint64_t             start;
+
+    __StartFrames(&application, "egl-terminate-unshown");
+    g_machine.Scaler = MachineScalerStopped;
+    assert(eglMakeCurrent(application.Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    start = MachineNow();
+    assert(eglTerminate(application.Display));
+    assert(MachineNow() - start >= __DEADLINE_MIN_NS && MachineNow() - start <= 2U * __DEADLINE_MAX_NS);
+    assert(g_machine.Client == NULL);
+    DisplayOsHostCheckReleased();
+    DriFrontendCheckReleased();
+
+    g_machine.Scaler = MachineScalerRuns;
+    MachineRefresh(1);
+    assert(DisplayServiceCollect(g_machine.Fixture.Service) == OS_EOK);
+    MachineRefresh(1);
+    assert(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0)->Storage == NULL);
+    __StartAgain(&application);
+    __End(&application);
+}
+
+/**
+ * eglTerminate with a window that is current. EGL keeps the window until it is
+ * released, by eglMakeCurrent or by eglReleaseThread. The display closes then.
+ */
+static void
+__TestTerminateCurrent(void)
+{
+    struct __Application application;
+    uint32_t             round;
+
+    MachineStart("egl-terminate-current");
+    for (round = 0; round < 2; round++) {
+        __Initialize(&application);
+        __CreateContext(&application);
+        __CreateWindow(&application);
+        __ExpectWorks(&application);
+        MachineTraceClear();
+        assert(eglTerminate(application.Display));
+        __ExpectTrace("");
+        assert(!eglSwapBuffers(application.Display, application.Surface));
+        assert(eglGetError() == EGL_NOT_INITIALIZED);
+        __Draw();
+        if (round == 0) {
+            assert(eglMakeCurrent(application.Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+        } else {
+            assert(eglReleaseThread());
+        }
+        assert(__Count(MachineTraceClose) == 1 && g_machine.Client == NULL);
+        MachineRefresh(2);
+        assert(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0)->Storage == NULL);
+    }
+    assert(g_machine.WrongDraws == 0);
+    MachineStop();
+}
+
+/**
+ * The context still holds the last buffer of a destroyed window in the driver.
+ * The display has let go of it. A new window works all the same, and the old
+ * buffer goes when the context gets the new window.
+ */
+static void
+__TestContextHoldsBuffer(void)
+{
+    struct __Application application;
+
+    __StartFrames(&application, "egl-context-holds");
+    __Draw();
+    __DestroyWindow(&application);
+    assert(DriFrontendImports() == 1);
+    // Only the picture on the screen is left in the display.
+    assert(MachineLiveImages() == 1);
+    application.Surface = eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL);
+    assert(application.Surface != EGL_NO_SURFACE && DriFrontendImports() == 3);
+    assert(eglMakeCurrent(application.Display, application.Surface, application.Surface, application.Context));
+    assert(DriFrontendImports() == 2);
+    __ExpectWorks(&application);
+
+    // Without a new window the context's end frees it.
+    __DestroyWindow(&application);
+    assert(DriFrontendImports() == 1);
+    assert(eglDestroyContext(application.Display, application.Context));
+    assert(DriFrontendImports() == 0);
+    assert(eglTerminate(application.Display));
+    MachineStop();
+}
+
+int
+main(void)
+{
+    __TestInitialize();
+    __TestInitializeFails();
+    __TestNativeWindow();
+    __TestFirstPicture();
+    __TestWindowFails();
+    __TestFrameOrder();
+    __TestPacing();
+    __TestHeldUpSwap();
+    __TestSlowRendering();
+    __TestRenderPoint();
+    __TestSwapWithoutDrawing();
+    __TestBufferLimit();
+    __TestNoBackBuffer();
+    __TestSpareImage();
+    __TestBufferFails();
+    __TestPresentedDeadline();
+    __TestRefusedFrame();
+    __TestDroppedFrame();
+    __LostPresentTaken(__LostFrameShownLater);
+    __LostPresentTaken(__LostFrameShownBefore);
+    __LostPresentTaken(__LostFrameShownMeanwhile);
+    __TestLostPresentRefused();
+    __TestLostFirstPicture();
+    __TestWindowAgain();
+    __TestLostEvents();
+    __TestUnexpectedEvent();
+    __TestDisplayDriverEnds();
+    __TestDisplayDriverHangs();
+    __TestGraphicsDriverEnds();
+    __TestRenderSourceLost();
+    __TestSwapInterval();
+    __TestDestroyWindow();
+    __TestTerminate();
+    __TestTerminateUnshown();
+    __TestTerminateCurrent();
+    __TestContextHoldsBuffer();
+    printf("egl-window-platform: all tests passed\n");
+    return 0;
+}

@@ -457,10 +457,12 @@ __FailedExportLeavesNoTrace(void)
     struct GraphicsTestBackend backend;
     struct GraphicsService*    service = __CreateService(&backend);
     struct GraphicsTestClient  client;
-    struct GraphicsTestClient  wide;
+    struct GraphicsCaller      wide = { UINT64_C(0x100000000), 430 };
+    struct GraphicsSessionRef  wideSession;
     struct GraphicsObjectRef   buffer;
-    struct GraphicsObjectRef   wideBuffer;
     struct GraphicsClientView  info;
+    GrantToken_t               token;
+    void*                      storage;
     uint32_t                   fences;
 
     GraphicsTestOpenClient(service, 42, &client);
@@ -482,12 +484,15 @@ __FailedExportLeavesNoTrace(void)
     assert(g_graphicsShmHost.ExportCalls == 2 && g_graphicsShmHost.LiveExports == 1);
 
     // A principal wider than a security group ID cannot be a token receiver.
-    // The adapter refuses it before it reaches the kernel.
-    GraphicsTestOpenClient(service, UINT64_C(0x100000000), &wide);
-    wideBuffer = __CreateBuffer(service, &wide, 1);
-    assert(__Export(service, &wide, &wideBuffer, GraphicsClientViewRead, &info) == OS_EPERMISSIONS);
+    // It gets no session, as its session handle needs a token. The adapter
+    // refuses it as well, before it reaches the kernel.
+    assert(GraphicsSessionOpen(service, &wide, 1, GRAPHICS_COMMON_VERSION, 0, &wideSession, &token) ==
+           OS_EPERMISSIONS);
+    assert(GraphicsShmStorageOperations()->Create(&backend, 64, &storage) == OS_EOK);
+    assert(GraphicsShmStorageOperations()->ClientViews->Export(&backend, storage, GraphicsClientViewRead,
+        wide.Principal, &token) == OS_EPERMISSIONS);
+    assert(GraphicsShmStorageOperations()->Destroy(&backend, storage) == OS_EOK);
     assert(g_graphicsShmHost.ExportCalls == 2 && g_graphicsShmHost.LiveExports == 1);
-    assert(GraphicsBufferRelease(service, &wide.Caller, &wide.Session, &wideBuffer) == OS_EOK);
     assert(g_graphicsShmHost.RevokeCalls == 0);
     __Destroy(service, &backend);
 }
@@ -506,8 +511,8 @@ __WithoutClientViewCallbacks(void)
     assert(GraphicsTestCreate(&backend, 71, &service) == OS_EOK);
     assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS));
     GraphicsTestOpenClient(service, 42, &client);
-    assert(GraphicsSessionOpen(service, &(struct GraphicsCaller) { 43, 430 }, 1, 1,
-        GRAPHICS_FEATURE_CLIENT_VIEWS, &session) == OS_ENOTSUPPORTED);
+    assert(GraphicsSessionOpen(service, &(struct GraphicsCaller) { 43, 430 }, 1, GRAPHICS_COMMON_VERSION,
+        GRAPHICS_FEATURE_CLIENT_VIEWS, &session, &(GrantToken_t) { 0 }) == OS_ENOTSUPPORTED);
     buffer = GraphicsTestCreateBuffer(service, &client, 1, 64, 0x17);
 
     memset(&info, 0x6b, sizeof(info));
@@ -594,8 +599,9 @@ __ViewsAnyTimeBit(void)
     assert(GraphicsServiceFeatures(service) == (GRAPHICS_FEATURE_BUFFERS | GRAPHICS_FEATURE_MAPPINGS |
         GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME | GRAPHICS_FEATURE_IMPORT |
         GRAPHICS_FEATURE_PROGRESS));
-    assert(GraphicsSessionOpen(service, &(struct GraphicsCaller) { 43, 430 }, 1, 1,
-        GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME, &session) == OS_EOK);
+    assert(GraphicsSessionOpen(service, &(struct GraphicsCaller) { 43, 430 }, 1, GRAPHICS_COMMON_VERSION,
+        GRAPHICS_FEATURE_CLIENT_VIEWS | GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME, &session,
+        &(GrantToken_t) { 0 }) == OS_EOK);
     __Destroy(service, &backend);
 
     // The bit describes views, so it needs them.

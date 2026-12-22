@@ -28,8 +28,8 @@ __CreateFixture(
     fixture->Backend.Storage = GraphicsShmStorageOperations();
     fixture->Caller = (struct GraphicsCaller) { 42, 420 };
     assert(GraphicsTestCreate(&fixture->Backend, 71, &fixture->Service) == OS_EOK);
-    assert(GraphicsSessionOpen(fixture->Service, &fixture->Caller, 1, 1,
-        GRAPHICS_FEATURE_BUFFERS, &fixture->Session) == OS_EOK);
+    assert(GraphicsSessionOpen(fixture->Service, &fixture->Caller, 1, GRAPHICS_COMMON_VERSION,
+        GRAPHICS_FEATURE_BUFFERS, &fixture->Session, &(GrantToken_t) { 0 }) == OS_EOK);
     assert(GraphicsContextCreate(fixture->Service, &fixture->Caller, &fixture->Session,
         1, 0, &fixture->Context) == OS_EOK);
     assert(GraphicsBufferCreate(fixture->Service, &fixture->Caller, &fixture->Session,

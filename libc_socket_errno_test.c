@@ -156,6 +156,16 @@ io_buffer_flush_all(uint16_t flags)
     (void)flags;
 }
 
+// The exit closes streams with this. The test exits without the exit handlers
+// finding a stream.
+int
+stdio_handle_close_stream(stdio_handle_t* handle, FILE* stream)
+{
+    (void)handle;
+    (void)stream;
+    __Fail(__LINE__, "stdio_handle_close_stream called");
+}
+
 oserr_t
 io_buffer_flush(FILE* file)
 {
@@ -475,7 +485,7 @@ __CheckNotSocket(void)
     // The calls leave the descriptor as it was.
     CHECK(stdio_handle_get(iod) == handle);
     CHECK(handle->Signature == FILE_SIGNATURE);
-    stdio_handle_delete(handle);
+    CHECK(stdio_handle_close(handle) == 0);
     CHECK(__OpenDescriptors() == 0);
 }
 

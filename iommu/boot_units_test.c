@@ -89,7 +89,7 @@ __FakeStart(
 {
     __FakeUnit_t* fake = unit;
 
-    // Start runs on the iommu-start thread, and once for each unit.
+    // Start runs on the iommu thread, and once for each unit.
     assert(g_threadRunning);
     assert(g_startCount <= DMA_IOMMU_MAX_UNITS);
     fake->StartCalls++;
@@ -376,6 +376,21 @@ TestThreadWhenFinishFails(void)
     assert(__State(0) == DMAIOMMUBootUnitStarted);
 }
 
+// A failed sleep of the fault loop is logged with its status, and the round
+// still runs. A sleep that is only woken early is not logged
+// (TestStartRunsInThread, which allows no error).
+static void
+TestFaultLoopWhenSleepFails(void)
+{
+    __Reset();
+    __AddUnits(1);
+    g_sleepResults[1] = OS_EINVALPARAMS;
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(g_workerCalls == 1 && g_errors == 1);
+    assert(strcmp(g_lastError, "__RunWorker: sleeping between two rounds failed: 4") == 0);
+}
+
 // A record past the unit count is never read, even one that looks waiting or
 // started.
 static void
@@ -588,6 +603,7 @@ main(void)
     TestStartWhenBeginFails();
     TestStartWhenThreadFails();
     TestThreadWhenFinishFails();
+    TestFaultLoopWhenSleepFails();
     TestRecordsPastTheCount();
     TestQueries();
     TestPollOnlyStartedUnits();

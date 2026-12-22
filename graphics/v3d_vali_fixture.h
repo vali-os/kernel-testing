@@ -101,7 +101,9 @@ enum V3DTestReplyFault {
     // layer sends list jobs.
     V3DTestReplyNoSessionJobs,
     // import_buffer reports a size one page larger than the token.
-    V3DTestReplyWrongImportSize
+    V3DTestReplyWrongImportSize,
+    // open sends a session token with a version no client knows.
+    V3DTestReplyBadSessionToken
 };
 
 /**
@@ -190,10 +192,30 @@ struct V3DTestDevice {
  *                  failure, as if they were lost.
  * IncompleteReplies: The wait of the next IncompleteReplies calls reports
  *                  success while the reply has not arrived.
+ * SilentCalls: After SkipReplies more replies, the next SilentCalls calls get
+ *                  no answer: the server does not run while the transport
+ *                  waits for the reply with Gracht, until the time limit of
+ *                  the layer passes. The request stays on the connection, so
+ *                  V3DTestServe lets the service answer it too late.
+ * SilentWaitNs: When not 0, a silent call waits at most this long, so a test
+ *                  need not wait for the layer's whole limit.
+ * SilentMessage: The message context of the last silent call.
+ * ReplyDeadline: The deadline the layer gave for the last reply.
+ * ServiceAheadNs: The service clock runs this far ahead of the layer's clock,
+ *                  so a deadline of the layer passes at the next progress
+ *                  call and a test need not wait for it. The core takes no
+ *                  time that goes back, so it only ever grows for a service.
+ * EndJobsAtCall: When not 0, every job ends right before the call with this
+ *                  number is sent (1 is the next call).
+ * PassedState: The transport state that V3DTestOpen passes to the layer.
  * FailPrepares: The next FailPrepares calls fail before they are sent.
  * Calls: Calls the layer sent. ProgressSteps: Progress calls made while a
  *        call waited for its reply.
  * TransportsClosed: Transports the layer has closed.
+ * Disconnects: Connections that ended. The service hears nothing of them, as
+ *              on the Vali link.
+ * SessionsEndedByHandle: Sessions the service still had when the kernel
+ *              reported their closed handle.
  * Submits: What the layer sent with submit_cl.
  */
 struct V3DTestFixture {
@@ -210,6 +232,7 @@ struct V3DTestFixture {
     char                       Name[80];
     gracht_conn_t              Accepted;
     uint32_t                   Disconnects;
+    uint32_t                   SessionsEndedByHandle;
     enum V3DTestDeviceMode     Mode;
     enum V3DTestAddressFault   AddressFault;
     enum V3DTestReplyFault     ReplyFault;
@@ -218,6 +241,13 @@ struct V3DTestFixture {
     uint32_t                   LoseReplies;
     uint32_t                   FailPrepares;
     uint32_t                   IncompleteReplies;
+    uint32_t                   SilentCalls;
+    uint64_t                   SilentWaitNs;
+    struct gracht_message_context SilentMessage;
+    uint64_t                   ReplyDeadline;
+    uint64_t                   ServiceAheadNs;
+    uint32_t                   EndJobsAtCall;
+    enum v3d_vali_transport_state PassedState;
     uint32_t                   Calls;
     uint32_t                   ProgressSteps;
     uint32_t                   TransportsClosed;
@@ -226,8 +256,12 @@ struct V3DTestFixture {
 
 extern struct V3DTestFixture g_v3dTest;
 
-// Error lines the layer logged (mesa_loge), counted by v3d_vali_log.c.
+// Error lines the layer logged (mesa_loge), counted by v3d_vali_log.c, and the
+// text of the last one.
 extern unsigned int g_v3dValiLogErrors;
+extern char         g_v3dValiLastError[256];
+// Lines of every level the layer logged, also those that are not shown.
+extern unsigned int g_v3dValiLogLines;
 
 // The device ID of every service kind (DeviceId of get_device). It differs
 // from the device generation and the versions, which are 1.
@@ -333,6 +367,13 @@ V3DTestNow(void);
  */
 void
 V3DTestSettle(void);
+
+/**
+ * @brief Let the service handle the requests that wait on its connections.
+ *        A call that was given up gets its reply this way, too late.
+ */
+void
+V3DTestServe(void);
 
 /** @brief Reset the counters of the last calls: Calls and ProgressSteps. */
 void

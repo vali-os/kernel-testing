@@ -69,6 +69,7 @@ struct TestController {
 
 static struct TestController g_controllers[TEST_MAX_CONTROLLERS];
 static int                   g_dependencyLocked;
+static unsigned int          g_dependencyLockTakes;
 static usched_task_fn        g_jobs[TEST_MAX_JOBS];
 static unsigned int          g_jobCount;
 int                          g_routePastEnd;
@@ -98,6 +99,7 @@ DmDependencyLock(void)
 {
     assert(!g_dependencyLocked);
     g_dependencyLocked = 1;
+    g_dependencyLockTakes++;
 }
 
 void
@@ -188,6 +190,14 @@ int
 TestDependencyLocked(void)
 {
     return g_dependencyLocked;
+}
+
+// Tells the stop cases (acpi_bus_test.c) how often the dependency lock was
+// taken so far. A stop reads the controller field of its device under it.
+unsigned int
+TestDependencyLockTakes(void)
+{
+    return g_dependencyLockTakes;
 }
 
 oserr_t

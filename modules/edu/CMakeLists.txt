@@ -3,7 +3,15 @@ include_directories(${CMAKE_BINARY_DIR}/protocols
     ${CMAKE_SOURCE_DIR}/librt/libds/include ${CMAKE_SOURCE_DIR}/librt/libc/include)
 set(EDU_PROTOCOL ${CMAKE_BINARY_DIR}/protocols/ctt_driver_service_server.c)
 set_source_files_properties(${EDU_PROTOCOL} PROPERTIES GENERATED TRUE)
-add_module_target(edu-msi "" main.c ${EDU_PROTOCOL})
+
+# Checks the one-shot interrupt line on the INTx pin of EDU instead of MSI, for
+# testing/interrupt_qemu_test.py --oneshot.
+option(VALI_EDU_ONESHOT "Build the EDU self-test driver for the one-shot interrupt line" OFF)
+set(EDU_SOURCE main.c)
+if (VALI_EDU_ONESHOT)
+    set(EDU_SOURCE oneshot.c)
+endif ()
+add_module_target(edu-msi "" ${EDU_SOURCE} ${EDU_PROTOCOL})
 add_dependencies(edu-msi contract_servers)
 deploy_file_to_initrd(edu-msi "modules" edu-msi.yaml)
 

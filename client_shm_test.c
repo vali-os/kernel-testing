@@ -39,6 +39,8 @@ static unsigned g_releases;
 
 #include "usb_initial_descriptor_test.inc"
 #include "usb_config_parse_test.inc"
+#include "usb_config_read_test.inc"
+#include "usb_pipe_client_test.inc"
 
 void
 OSSysLogWrite(
@@ -160,6 +162,11 @@ main(
     __TestUsbPool();
     __TestInitialDescriptor();
     __TestSuperSpeedConfiguration();
+    __TestDescriptorWalk();
+    __TestEcmConfiguration();
+    __TestBrokenConfigurations();
+    __TestConfigurationRead();
+    __TestPipeClient();
     puts("Client SHM: ordinary USB pool, no SG query, control request and failure cleanup passed");
     return 0;
 }

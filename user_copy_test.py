@@ -42,6 +42,20 @@ def main():
             }
             mutations["busy lock"] = ("} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK) {",
                                       "} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK && false) {")
+            mutations.update({
+                "code sync outside the lock": (
+                    "    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);\n    __EndUserAccess(context, allocation);",
+                    "    __EndUserAccess(context, allocation);\n    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);"),
+                "code sync left out": (
+                    "    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);\n", ""),
+                "code sync of a read-only page": (
+                    "    bool                 toUser = false;", "    bool                 toUser = true;"),
+                "uncommitted pages": (
+                    "if ((attributes & (MAPPING_USERSPACE | MAPPING_COMMIT)) != (MAPPING_USERSPACE | MAPPING_COMMIT) ||",
+                    "if (!(attributes & MAPPING_USERSPACE) ||"),
+                "lock kept after a refused range": (
+                    "error:\n    __EndUserAccess(context, allocation);", "error:"),
+            })
             check_mutations(flags, test, binary, environment, output, source, mutations,
                               "USER_COPY_SOURCE", "usercopy-mutant.c")
 
@@ -60,6 +74,18 @@ def main():
             }
             check_mutations(flags, test, binary, environment, output, source, mutations,
                               "MEMORY_UTILS_SOURCE", "utils-mutant.c")
+
+            source = (ROOT / "kernel/api/misc.c").read_text()
+            mutations = {
+                "code sync without a check": (
+                    "        status = MemorySpaceSyncUserCode(Start, Length);",
+                    "        status = OS_EOK;\n        ArchMmuSyncCode(GetCurrentMemorySpace(), (vaddr_t)Start, Length);"),
+                "refused code sync reported as done": (
+                    "bytes failed: %u\",\n                    (uintptr_t)Start, Length, status);\n        }\n        return status;",
+                    "bytes failed: %u\",\n                    (uintptr_t)Start, Length, status);\n        }\n        return OS_EOK;"),
+            }
+            check_mutations(flags, test, binary, environment, output, source, mutations,
+                              "SYSTEM_CALL_SOURCE", "misc-mutant.c")
 
 
 def check_mutations(flags, test, binary, environment, output, source, mutations, macro, name):

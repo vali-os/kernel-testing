@@ -27,7 +27,13 @@
  * - The graphics service: open, open_progress and close answer with the
  *   status set by ModuleHostSetGraphicsAnswer. open_progress gives a record
  *   token of ModuleHostSetRecordLength bytes and the generation of the
- *   record. SHMBuffer of the attached record token gives the record of
+ *   record. The stand-in keeps one session, as the service keeps one for
+ *   each caller: a repeated open answers with the same reference and the same
+ *   token of its session handle. OSHandleImport checks every field of that
+ *   token, uses it up (a second import answers OS_ECANCELLED) and gives a
+ *   handle of its own. An open after a close, or after
+ *   ModuleHostRestartGraphics, makes a new session with a new token.
+ *   SHMBuffer of the attached record token gives the record of
  *   ModuleHostRecord. gracht_client_await_timeout fails with ETIMEDOUT when
  *   armed with ModuleHostFailCall(HostGraphicsAwait, ...). Each await counts
  *   a fault when the module lock or the setup lock is held.
@@ -137,6 +143,8 @@ enum ModuleHostCall {
     HostDeviceLookup,
     HostGraphicsOpen,
     HostGraphicsOpenResult,
+    HostGraphicsHandleImport,
+    HostGraphicsHandleRelease,
     HostGraphicsOpenProgress,
     HostGraphicsOpenProgressResult,
     HostGraphicsClose,
@@ -284,6 +292,18 @@ void ModuleHostSetGraphicsDevice(uuid_t deviceId, uuid_t driverId);
 
 /** Sets the status the graphics service answers call (Open, OpenProgress or Close) with. */
 void ModuleHostSetGraphicsAnswer(enum ModuleHostCall call, oserr_t status);
+
+/**
+ * Ends the session of the graphics service stand-in, as a restart of the
+ * service does. The next open makes a new one.
+ */
+void ModuleHostRestartGraphics(void);
+
+/** Makes the next session token of the graphics service carry a wrong version. */
+void ModuleHostSetBadSessionToken(void);
+
+/** Session handles of the graphics service that the module holds. */
+uint32_t ModuleHostGraphicsHandles(void);
 
 /** Sets the session generation open_progress names. */
 void ModuleHostSetOpenProgressGeneration(uint64_t generation);

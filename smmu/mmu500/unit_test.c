@@ -26,6 +26,7 @@ static void __Probe(void)
     const uint32_t revisions[] = {0x00, 0x10, 0x20, 0x21, 0x22, 0x24};
     ArmSMMUDescription_t description;
     DMAIOMMUFault_t faults[1];
+    const DMAIOMMUReservedRange_t* ranges = NULL;
     uint32_t count;
     SMMU500Unit_t* unit = NULL;
     void* space = NULL;
@@ -42,6 +43,9 @@ static void __Probe(void)
         assert(unit->Stage2Count == 0 && unit->ContextCount == 4 && unit->SlotCount == 8);
         assert(unit->SIDMask == 0x7FFF && unit->Revision == revisions[index]);
         assert(SMMU500UnitGetBackend(unit) == unit->Base.Backend);
+        count = 77;
+        // The unit translates every device address up to its limit.
+        assert(DMAIOMMUUnitGetReservedRanges(unit->Base.Backend, &ranges, &count) == OS_EOK && count == 0);
         assert(SMMU500UnitCreate(&description, &unit) == OS_EBUSY);
         assert(SMMU500UnitPoll(unit, faults, 1, &count) == OS_EBUSY && count == 0);
         DMAIOMMUUnitLock(unit->Base.Backend);

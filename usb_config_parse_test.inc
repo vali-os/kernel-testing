@@ -33,7 +33,7 @@ __TestSuperSpeedConfiguration(void)
 
     CHECK(sizeof(g_superSpeedConfig) == 105);
     memcpy(bytes, g_superSpeedConfig, sizeof(bytes));
-    ParseConfigurationDescriptor((usb_config_descriptor_t*)bytes, &configuration);
+    CHECK(ParseConfigurationDescriptor(bytes, sizeof(bytes), &configuration) == OS_EOK);
 
     // Both settings belong to interface 0, which is the only interface entry.
     interface = &configuration.interfaces[0];

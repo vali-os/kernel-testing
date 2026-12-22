@@ -2,6 +2,7 @@
 #ifndef __GRAPHICS_TEST_BACKEND_H__
 #define __GRAPHICS_TEST_BACKEND_H__
 #include <graphics/job.h>
+#include "handle_host.h"
 
 /** Allocation counters and failures, independent of already accepted work. */
 struct GraphicsTestMemory {

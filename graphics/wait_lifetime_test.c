@@ -456,8 +456,9 @@ __ContextOnlyService(void)
 
     // A service without buffers has no wait table. Waits find nothing, and
     // progress, disconnect and destroy have no waits to look at.
-    assert(GraphicsServiceCreate(&info, &operations, &service) == OS_EOK);
-    assert(GraphicsSessionOpen(service, &caller, 1, 1, 0, &session) == OS_EOK);
+    assert(GraphicsServiceCreate(&info, &operations, GraphicsHandleHostOps(), &service) == OS_EOK);
+    assert(GraphicsSessionOpen(service, &caller, 1, GRAPHICS_COMMON_VERSION, 0, &session,
+        &(GrantToken_t) { 0 }) == OS_EOK);
     assert(GraphicsWaitCapacity(service) == 0);
     assert(GraphicsCompletionWait(service, &caller, &session, &reference,
         GRAPHICS_WAIT_NO_DEADLINE, &waitIndex, &result) == OS_ENOENT);

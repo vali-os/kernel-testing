@@ -199,11 +199,30 @@ MUTATIONS = (
     ("reserved memory counted for every unit", DMAR,
      "if (foundIndex == unitIndex) {", "if (1) {"),
     ("unit index past the units accepted", DMAR,
-     "catalogue->State != X86DmarCatalogueDecoded || unitIndex >= catalogue->UnitCount) {",
-     "catalogue->State != X86DmarCatalogueDecoded) {"),
+     "unitIndex >= catalogue->UnitCount) {\n        return OS_EINVALPARAMS;\n    }\n\n    for (uint32_t i",
+     "0) {\n        return OS_EINVALPARAMS;\n    }\n\n    for (uint32_t i"),
     ("I/O APIC of reserved memory counted", DMAR,
      "            if (!__IsPciDevice(device)) {\n                continue;\n            }\n\n            status",
      "            status"),
+    # Namespace device count.
+    ("every device entry counted as a namespace device", DMAR,
+     "if (catalogue->Devices[unit->FirstDevice + i].Type == X86DmarDeviceNamespace) {", "if (true) {"),
+    ("no namespace device counted", DMAR,
+     "if (catalogue->Devices[unit->FirstDevice + i].Type == X86DmarDeviceNamespace) {", "if (false) {"),
+    ("namespace devices counted from the first device entry", DMAR,
+     "catalogue->Devices[unit->FirstDevice + i].Type", "catalogue->Devices[i].Type"),
+    ("namespace devices of every entry counted", DMAR,
+     "i < unit->DeviceCount; i++) {\n        if (catalogue->Devices[unit->FirstDevice + i]",
+     "unit->FirstDevice + i < catalogue->DeviceCount; i++) {\n        if (catalogue->Devices[unit->FirstDevice + i]"),
+    ("only one namespace device counted", DMAR,
+     "X86DmarDeviceNamespace) {\n            count++;", "X86DmarDeviceNamespace) {\n            count = 1;"),
+    ("namespace count of a unit index past the units accepted", DMAR,
+     "unitIndex >= catalogue->UnitCount) {\n        return OS_EINVALPARAMS;\n    }\n\n    unit =",
+     "0) {\n        return OS_EINVALPARAMS;\n    }\n\n    unit ="),
+    ("namespace count of a catalogue that is not decoded", DMAR,
+     "catalogue->State != X86DmarCatalogueDecoded || unitIndex >= catalogue->UnitCount) {\n"
+     "        return OS_EINVALPARAMS;\n    }\n\n    unit =",
+     "unitIndex >= catalogue->UnitCount) {\n        return OS_EINVALPARAMS;\n    }\n\n    unit ="),
 )
 
 

@@ -4,7 +4,7 @@
 acpi_bus_test.c is linked with the ACPICA core from librt/libacpi, the
 userspace OS layer (osvaliu*.c), deviced's namespace files
 (services/deviced/firmware/acpi, the walk in devices.c included) and the bus
-(services/deviced/bus/acpi/bus.c), built as for generic AArch64. The kernel
+(services/deviced/bus/acpi/bus.c, bus-log.c), built as for generic AArch64. The kernel
 and the device registry are faked. The runner writes a synthetic DSDT with
 aml.py for each scenario, runs the test with it and checks the devices that
 were published and the log (docs/acpi-device-bus-design.md, stage B1):
@@ -28,6 +28,9 @@ were published and the log (docs/acpi-device-bus-design.md, stage B1):
   not-primary ACPI is not the primary firmware: no bus.
   no-namespace the namespace step failed: the bus fails with its error.
   publish-fails one device can't be published: its child goes to its parent.
+  root-fails  the root can't be published: the bus fails, but still logs the
+              devices of the walk and both summaries, and nothing after them.
+  finish-fails the same when the publication can't be finished.
   off-thread  the walk refuses to run outside the AML thread.
 
 The resources of _CRS and the requests of a driver (stage B2, resources.c,
@@ -92,10 +95,11 @@ ROOT = osl.ROOT
 UUID_SOURCE = 'librt/libacpi/source/components/utilities/utuuid.c'
 FIRMWARE = 'services/deviced/firmware/acpi/'
 BUS = 'services/deviced/bus/acpi/bus.c'
+BUS_LOG = n3.BUS_LOG
 BUS_DEVICE = 'services/deviced/bus/acpi/device.c'
 BUS_INTERRUPTS = 'services/deviced/bus/acpi/interrupts.c'
 LEASES = 'services/deviced/core/interrupt-leases.c'
-BUS_SOURCES = [BUS, BUS_DEVICE, BUS_INTERRUPTS, b3.BUS_DMA, LEASES, n3.BUS_CONNECTIONS]
+BUS_SOURCES = [BUS, BUS_LOG, BUS_DEVICE, BUS_INTERRUPTS, b3.BUS_DMA, LEASES, n3.BUS_CONNECTIONS]
 DEVICES = FIRMWARE + 'devices.c'
 RESOURCES = FIRMWARE + 'resources.c'
 DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
@@ -113,7 +117,7 @@ TEST = 'testing/acpi/acpi_bus_test.c'
 DEVICED_FLAGS = ['-D__OSCONFIG_ACPI_SUPPORT']
 ARM64_FLAGS = ['-U__amd64__', '-D__aarch64__']
 
-OK, ENOENT, EPERMISSIONS = 0, 3, 5
+OK, ENOENT, EPERMISSIONS, EOOM = 0, 3, 5, 9
 COMPLETE, FAILED = 0, 2
 KERNEL_MANAGED = 1
 
@@ -478,6 +482,31 @@ def check_publish_fails(run):
     assert run.log(r'^acpi: \\_SB_\.COM0 could not be published', level=3)
 
 
+def _check_failed_publication(run, error):
+    """The bus failed while it published. It still logs what the walk found,
+    in the usual order, and nothing of the steps after the publication."""
+    assert run.starts['bus'] == run.starts['again bus'] and run.starts['bus'][0] == FAILED, run.starts
+    lines = [text for level, text in run.logs]
+    lines = lines[lines.index(error):]
+    starts = [' '.join(text.split(' ')[:2]) for text in lines]
+    assert starts == [' '.join(error.split(' ')[:2]), 'acpi: dev', 'acpi: dev', 'acpi: res', 'acpi: res',
+                      'acpi: devices', 'acpi: COM0:ARMH0011:P', 'acpi: bus:', 'acpi: resources:'], lines
+    assert 'prepare-dma' not in run.text.splitlines() and 'enable-binding' not in run.text.splitlines()
+
+
+def check_root_fails(run):
+    _check_failed_publication(run, 'acpi: the root device of the bus could not be published (%u)' % EOOM)
+    assert not run.publications, run.publications
+    # Nothing is published, so each parent is the device above in the
+    # namespace.
+    assert run.trace('\\_SB_.COM0.KID0')['parent'] == '\\_SB_.COM0', run.traces()
+
+
+def check_finish_fails(run):
+    _check_failed_publication(run, 'acpi: the publication of the bus could not be finished (%u)' % EOOM)
+    assert set(run.published()) == {'\\_SB_.COM0', '\\_SB_.COM0.KID0'}, run.publications
+
+
 def check_off_thread(run):
     assert run.direct == (EPERMISSIONS, 0), run.direct
     assert run.log(r'^acpi: the namespace walk was called outside the AML thread$', level=3)
@@ -791,6 +820,8 @@ SCENARIOS = [
     ('not-primary', dsdt_simple, ['not-primary'], check_not_primary),
     ('no-namespace', dsdt_simple, ['tables-fail'], check_no_namespace),
     ('publish-fails', dsdt_simple, ['publish-fails=\\_SB_.COM0'], check_publish_fails),
+    ('root-fails', dsdt_simple, ['publish-fails=ACPI namespace'], check_root_fails),
+    ('finish-fails', dsdt_simple, ['finish-fails'], check_finish_fails),
     ('off-thread', dsdt_simple, ['direct-collect'], check_off_thread),
     ('resources', dsdt_resources, ['request=\\_SB_.MEMS', 'fail-io=0x10001000'], check_memory_requests),
     ('interrupts', dsdt_resources, ['request=\\_SB_.IRQS', 'refuse-low'], check_interrupt_requests),
@@ -1065,14 +1096,14 @@ MUTATIONS = [
     (BUS, '        description.Flags |= ACPI_DEVICE_KERNEL_MANAGED;', '', 'kernel-managed devices are not marked'),
     (BUS, '        if (role == AcpiNodePublished || role == AcpiNodeKernelManaged) {',
      '        if (role == AcpiNodePublished) {', 'kernel-managed devices are not published'),
-    (BUS, '        if (node->Role == AcpiNodeStatusFailed) {\n            WARNING(',
+    (BUS_LOG, '        if (node->Role == AcpiNodeStatusFailed) {\n            WARNING(',
      '        if (node->Role == AcpiNodeStatusFailed) {\n            DEBUG(', 'a failed _STA is not a warning'),
-    (BUS, '          counts[AcpiNodeHidden] + counts[AcpiNodeAbsent], counts[AcpiNodeBelowAbsent],',
+    (BUS_LOG, '          counts[AcpiNodeHidden] + counts[AcpiNodeAbsent], counts[AcpiNodeBelowAbsent],',
      '          counts[AcpiNodeHidden], counts[AcpiNodeBelowAbsent],', 'absent devices are not counted'),
-    (BUS, '    if (line->Used != 0 && line->Used + 1 + length > space) {',
+    (BUS_LOG, '    if (line->Used != 0 && line->Used + 1 + length > space) {',
      '    if (line->Used != 0 && line->Used + 1 + length > space + 100) {',
      'device lines are not wrapped'),
-    (BUS, '    __LogKernelManaged();\n    __LogSummary();', '    __LogSummary();\n    __LogKernelManaged();',
+    (BUS_LOG, '    __LogKernelManaged(nodes);\n    __LogSummary(nodes);', '    __LogSummary(nodes);\n    __LogKernelManaged(nodes);',
      'the summary is not the last line'),
     # The resources of _CRS (stage B2).
     (RESOURCES, '(uint64_t)resource->Data.Memory24.Minimum << 8,', '(uint64_t)resource->Data.Memory24.Minimum,',
@@ -1111,15 +1142,19 @@ MUTATIONS = [
      '    if (node->Role != AcpiNodePublished) {\n        return AE_OK;', 'kernel-managed devices have no resources'),
     (DEVICES, '    if (node->Role != AcpiNodePublished && node->Role != AcpiNodeKernelManaged) {\n        return AE_OK;',
      '    if (0) {\n        return AE_OK;', 'hidden devices run _CRS'),
-    (BUS, '            WARNING("acpi: _CRS of %s failed', '            DEBUG("acpi: _CRS of %s failed',
+    (BUS_LOG, '            WARNING("acpi: _CRS of %s failed', '            DEBUG("acpi: _CRS of %s failed',
      'a failed _CRS is not a warning'),
-    (BUS, '            case AcpiResourcesFailed:\n            case AcpiResourcesRefused:\n                failed++;',
+    (BUS_LOG, '            case AcpiResourcesFailed:\n            case AcpiResourcesRefused:\n                failed++;',
      '            case AcpiResourcesFailed:\n                failed++;\n                break;\n'
      '            case AcpiResourcesRefused:', 'a refused _CRS is not counted'),
-    (BUS, '#define __EXTENDED_SPI_COUNT 1024U', '#define __EXTENDED_SPI_COUNT 0U', 'extended SPIs are not counted'),
-    (BUS, '    __LogResourceFailures();\n    __LogResourceSummary();',
-     '    __LogResourceSummary();\n    __LogResourceFailures();',
+    (BUS_LOG, '#define __EXTENDED_SPI_COUNT 1024U', '#define __EXTENDED_SPI_COUNT 0U', 'extended SPIs are not counted'),
+    (BUS_LOG, '    __LogResourceFailures(nodes);\n    __LogResourceSummary(nodes);',
+     '    __LogResourceSummary(nodes);\n    __LogResourceFailures(nodes);',
      'the resource summary is not the last line'),
+    (BUS, '    AcpiBusLogDevices(&g_acpiBus.Nodes);\n    if (status != OS_EOK) {\n        __Fail(status, result);\n'
+          '        return;\n    }\n',
+     '    if (status != OS_EOK) {\n        __Fail(status, result);\n        return;\n    }\n'
+     '    AcpiBusLogDevices(&g_acpiBus.Nodes);\n', 'a failed publication logs no devices'),
     (BUS, '    registration.Bus.Operations = &g_acpiDeviceOperations;\n', '', 'devices get no bus operations'),
     # The requests (stage B2).
     (BUS_DEVICE, '        if (device->Io[i].Id != UUID_INVALID) {\n            continue;',

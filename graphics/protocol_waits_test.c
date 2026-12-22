@@ -137,9 +137,10 @@ __Open(
     struct gracht_message_context call = { 0 };
     oserr_t status;
 
-    assert(ctt_graphics_open(peer->Client, &call, 1, 1, GRAPHICS_FEATURE_BUFFERS) == 0);
+    assert(ctt_graphics_open(peer->Client, &call, 1, GRAPHICS_COMMON_VERSION, GRAPHICS_FEATURE_BUFFERS) == 0);
     __Exchange(peer, &call);
-    assert(ctt_graphics_open_result(peer->Client, &call, &status, &peer->Session) == 0);
+    assert(ctt_graphics_open_result(peer->Client, &call, &status, &peer->Session,
+        &(struct sys_grant_token) { 0 }) == 0);
     assert(status == OS_EOK);
     assert(ctt_graphics_create_context(peer->Client, &call, &peer->Session, 1, 0) == 0);
     __Exchange(peer, &call);

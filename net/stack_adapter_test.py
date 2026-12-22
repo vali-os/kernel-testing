@@ -34,7 +34,7 @@ STACK = {
     "protocols/udp": ["udp", "send", "receive"],
     "protocols/tcp": ["tcp", "input", "output", "timer", "congestion", "assembly", "options"],
     "api/operations": ["engine", "operation", "endpoint", "passes"],
-    "api/inet": ["inet", "control", "send", "receive"],
+    "api/inet": ["inet", "control", "send", "receive", "stream"],
     "api/control": ["control"],
 }
 RUNTIME_SOURCES = ["services/netd/runtime/protocols.c", "services/netd/runtime/random.c"]

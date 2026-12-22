@@ -1,5 +1,6 @@
-"""Mutation check of imported buffers (import_buffer in graphics.gr) and of the
-board test program that uses them (displaytest gpu-present).
+"""Mutation check of imported buffers (import_buffer in graphics.gr), of the
+session handles of the graphics service, and of the board test program that
+uses them (displaytest).
 
 The graphics core (modules/graphics/common) attaches a grant token of
 another process as a buffer of a session (GraphicsBufferImport in buffer.c),
@@ -99,6 +100,27 @@ The two faults below are seen by graphics-v3d-vali-handles:
 - vali-render-point-unknown-errno: the render point answers ENOENT instead of
   EINVAL for an unknown handle.
 
+The faults of the import in Mesa's V3D driver
+(librt/mesa/src/gallium/drivers/v3d, v3d_resource.c and v3d_bufmgr.c), which
+graphics-v3d-vali-resource checks:
+- driver-layout-unchecked: a layout other than raster order is taken.
+- driver-short-row: a row shorter than the width of the image is taken.
+- driver-full-row-refused: a row that the pixels fill without unused bytes is
+  refused, which is the row of every image of the display.
+- driver-partial-pixel: a row that is no whole number of pixels is taken.
+- driver-size-unchecked: an image longer than the shared memory is taken.
+- driver-size-32-bits: the length of the image is computed in 32 bits, so a
+  length of 4 GiB counts as 0.
+- driver-offset-ignored: the offset of the first row does not count in the
+  length.
+- driver-refused-image-kept: an image refused for its length keeps the
+  imported buffer.
+- driver-handle-kept: the buffer stays open when its GPU address cannot be
+  read.
+- driver-render-point-32-bits: the render point loses its upper 32 bits.
+- driver-device-id-wrong: the device ID is the handle of the device in the
+  layer.
+
 The faults of the driver search that Mesa's V3D device layer and display
 client share (librt/mesa/src/vali/vali_driver_search.c), which
 graphics-v3d-vali-discovery checks for the graphics and the display
@@ -128,9 +150,139 @@ graphics-displaytest-session-end checks:
 - session-end-name-prefix: a case name on the command line that only begins
   with a known name is taken.
 
+The faults of the session handles in the graphics core and its protocol
+(session.c, service.c, requests.c and protocol.c, stage 4 of
+docs/display-session-end-design.md), which graphics-session-handle checks:
+- handle-calls-unchecked: a service without the handle calls is created.
+- handle-version-1-served: an open with version 1, whose reply had no token,
+  is served.
+- handle-repeat-new-token: a repeated open answers without the token of the
+  first one.
+- handle-repeat-first-slot: a repeated open answers with the token of the
+  session in the first slot.
+- handle-made-for-refused-open: the handle is made before the open found a
+  free slot.
+- handle-failed-create-opens: a session opens although its handle could not be
+  made.
+- handle-token-not-revoked: the token stays when its session has closed.
+- handle-token-revoked-early: the token is revoked while the session still
+  waits for its jobs, and again when it has closed.
+- handle-revoke-failure-silent: a failed revoke is not logged.
+- handle-bad-token-keeps-session: a session whose token cannot be encoded
+  stays open.
+- closed-handle-any-session: a closed handle ends the first session, whatever
+  its ID.
+- closed-handle-of-free-slot: the ID of a session that closed before still
+  names its slot.
+- closed-handle-still-active: the session of a closed handle keeps taking
+  work.
+- closed-handle-waits-answered: the pending waits of the client that is gone
+  get a reply.
+- closed-handle-not-collected: the session is only marked, so it stays until
+  the next progress.
+- closed-handle-status-of-others: the answer is the first error of any
+  session.
+- closed-handle-requests-kept: the kept wait requests of the client are not
+  freed.
+- closed-handle-of-any-server: a closed handle is taken for a server that is
+  not attached.
+
+The faults of the session handles in the V3D module
+(modules/graphics/v3d/module, session_handle.c and service.c), which
+graphics-v3d-module-session checks. The faults of the handle service it
+shares with the display module are in bcm-display/bcm_display_test.py:
+- module-handles-after-service: the graphics service starts before the handle
+  service.
+- module-handles-failure-ignored: the device serves although the handle
+  service did not start.
+- module-handles-run-on: the cleanup job is not told to end when the graphics
+  service failed to start.
+- module-handles-own-device: the calls of the core get no device.
+- module-token-kept: the revoke does nothing.
+- module-closed-handle-ignored: the ID of a closed handle does not reach the
+  core.
+
+The faults of the session handle in Mesa's V3D device layer
+(librt/mesa/src/broadcom/vali, v3d_vali_device.c and v3d_vali_service.c),
+which graphics-v3d-vali-session-handle checks:
+- vali-handle-not-imported: the layer opens a session and leaves its token.
+- vali-handle-failure-ignored: the device opens although the import failed.
+- vali-failed-import-keeps-session: a session without a handle is not closed.
+- vali-handle-not-released: the layer keeps the handle after the close.
+- vali-handle-before-close: the handle goes before the close, so the close
+  finds no session.
+- vali-refused-context-keeps-handle: the handle stays open when the service
+  refuses the context after the import.
+- vali-release-without-handle: a device whose import failed releases a handle
+  it never got.
+- vali-old-version: the layer opens with version 1.
+
+The faults of the time limit of a reply in Mesa's V3D device layer
+(librt/mesa/src/broadcom/vali, v3d_vali_call.c, v3d_vali_convert.c,
+v3d_vali_service.c and v3d_vali_submit.c), which graphics-v3d-vali-time-limit
+checks:
+- vali-reply-no-limit: the wait for a reply has no time limit.
+- vali-wait-limit-fixed: the limit of a wait does not count from the deadline
+  of its caller.
+- vali-endless-wait-limited: a deadline so late that its limit would pass
+  the largest time gets the limit of a short call.
+- vali-wait-jobs-deadline-lost, vali-wait-completion-deadline-lost: the
+  service call does not pass on the deadline of its caller.
+- vali-slice-no-limit: the calls of a wait without a deadline have no time
+  limit.
+- vali-endless-wait-one-call: a wait without a deadline is one call without
+  a deadline.
+- vali-slice-timeout-returned: the caller of a wait without a deadline gets
+  the timeout of a slice.
+- vali-slice-timeout-logged: the timeout of a slice is logged.
+- vali-slice-keeps-deadline: every slice has the deadline of the first one.
+- vali-real-deadline-asked-again: a wait with a deadline goes on after it.
+- vali-slice-length: a slice takes 5 seconds.
+- vali-endless-fence-one-call: a fence wait without a timeout is one call
+  with a deadline that never comes.
+- vali-passed-state-read: the layer reads the state of the transport that the
+  caller passed.
+- vali-timeout-repeated: a call that was not answered in time is sent again.
+- vali-timeout-not-lost: the device goes on after a call without an answer.
+- vali-lost-still-sends: a lost device sends its later calls.
+- vali-timeout-not-dropped: the call stays in the Gracht client, which then
+  takes the late reply.
+- vali-timeout-not-logged: the timeout gives no error line.
+- vali-render-point-not-after-timeout: the buffers of a submission that was
+  not answered in time count as idle.
+- vali-limit-rounded-down: a limit below one millisecond becomes 0, which
+  Gracht takes as no limit.
+- vali-long-limit-cut: a limit that 32 bits of milliseconds cannot hold is
+  made shorter.
+
+The faults of the session handle in the V3D board test code
+(testing/target/v3dtest), which graphics-v3d-clear checks:
+- test-handle-not-released: the run keeps the handle after its session.
+- test-handle-failure-ignored: the run goes on although the import failed.
+- test-handle-failure-keeps-session: a session without a handle is not closed.
+
+The faults of the graphics-end mode of the display board test
+(testing/target/displaytest/graphics_end.c), which
+graphics-displaytest-graphics-end checks:
+- graphics-end-busy-fails: an import that finds the child's ends the case at
+  once.
+- graphics-end-no-limit: the program tries the import for longer than its
+  limit.
+- graphics-end-busy-passes: an import that is still refused at the limit
+  passes.
+- graphics-end-report-unchecked: the program imports also after a child that
+  failed.
+- graphics-end-child-closes: the child releases everything before its end.
+- graphics-end-child-failure-crashes: a child that fails ends with abort().
+- graphics-end-release-unchecked: a failed close of the program's session
+  passes.
+- graphics-end-token-length: a token of another length on the command line is
+  taken.
+- graphics-end-token-digits: a letter that is no digit is taken.
+
 The copies go to --work, and the harness options GRAPHICS_COMMON_DIR,
-GRAPHICS_SHM_DIR, DISPLAY_TEST_DIR, V3D_TEST_DIR, V3D_VALI_DIR and VALI_DIR
-point at them. The tree is only read. Each build directory
+GRAPHICS_SHM_DIR, DISPLAY_TEST_DIR, V3D_TEST_DIR, V3D_MODULE_DIR,
+V3D_VALI_DIR, V3D_DRIVER_DIR and VALI_DIR point at them. The tree is only read. Each build directory
 is new, so run it in a memory limited scope:
 
     systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 \\
@@ -160,13 +312,22 @@ TESTS = {
     'graphics-v3d-vali-import': 'graphics-v3d-vali-import-test',
     'graphics-v3d-vali-handles': 'graphics-v3d-vali-handles-test',
     'graphics-v3d-vali-discovery': 'graphics-v3d-vali-discovery-test',
+    'graphics-v3d-vali-resource': 'graphics-v3d-vali-resource-test',
+    'graphics-session-handle': 'graphics-session-handle-test',
+    'graphics-v3d-module-session': 'graphics-v3d-module-session-test',
+    'graphics-v3d-vali-session-handle': 'graphics-v3d-vali-session-handle-test',
+    'graphics-v3d-vali-time-limit': 'graphics-v3d-vali-time-limit-test',
+    'graphics-v3d-clear': 'graphics-v3d-clear-test',
+    'graphics-displaytest-graphics-end': 'graphics-displaytest-graphics-end-test',
 }
 
 COMMON = {'option': 'GRAPHICS_COMMON_DIR', 'directory': 'modules/graphics/common'}
 SHM = {'option': 'GRAPHICS_SHM_DIR', 'directory': 'modules/graphics/shm'}
 DISPLAY_TEST = {'option': 'DISPLAY_TEST_DIR', 'directory': 'testing/target/displaytest'}
 V3D_TEST = {'option': 'V3D_TEST_DIR', 'directory': 'testing/target/v3dtest'}
+V3D_MODULE = {'option': 'V3D_MODULE_DIR', 'directory': 'modules/graphics/v3d/module'}
 V3D_VALI = {'option': 'V3D_VALI_DIR', 'directory': 'librt/mesa/src/broadcom/vali'}
+V3D_DRIVER = {'option': 'V3D_DRIVER_DIR', 'directory': 'librt/mesa/src/gallium/drivers/v3d'}
 VALI = {'option': 'VALI_DIR', 'directory': 'librt/mesa/src/vali'}
 
 # Each fault: the harness option whose sources it changes, the source
@@ -429,7 +590,7 @@ MUTATIONS = {
     }),
     'vali-render-point-not-after-eio': dict(V3D_VALI, **{
         'file': 'v3d_vali_submit.c',
-        'old': ('      if (errno == EIO)\n'
+        'old': ('      if (errno == EIO || errno == ETIMEDOUT)\n'
                 '         v3d_vali_submit_note_job(&job, device->last_request_id);'),
         'new': '      (void)0;',
         'fails': ['graphics-v3d-vali-import'],
@@ -538,6 +699,563 @@ MUTATIONS = {
         'new': '        if (length != 0 && strncmp(name, g_caseNames[i], strlen(g_caseNames[i])) == 0) {',
         'fails': ['graphics-displaytest-session-end'],
     }),
+    'driver-layout-unchecked': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': '        if (whandle->modifier != DRM_FORMAT_MOD_LINEAR) {',
+        'new': '        if (false) {',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-short-row': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': 'whandle->stride < row_size || ',
+        'new': '',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-full-row-refused': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': 'whandle->stride < row_size || ',
+        'new': 'whandle->stride <= row_size || ',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-partial-pixel': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': ' || whandle->stride % rsc->cpp != 0',
+        'new': '',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-size-unchecked': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': '        if (end > bo->size) {',
+        'new': '        if (false) {',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-size-32-bits': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': '(uint64_t)whandle->stride * prsc->height0;',
+        'new': 'whandle->stride * prsc->height0;',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-offset-ignored': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': '        uint64_t end = whandle->offset +\n',
+        'new': '        uint64_t end =\n',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-refused-image-kept': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': '(unsigned long long)end, bo->size);\n                v3d_bo_unreference(&bo);\n',
+        'new': '(unsigned long long)end, bo->size);\n',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-handle-kept': dict(V3D_DRIVER, **{
+        'file': 'v3d_bufmgr.c',
+        'old': '                ret = v3d_ioctl(screen->fd, DRM_IOCTL_GEM_CLOSE, &close);\n',
+        'new': '                ret = close.handle == 0;\n',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-render-point-32-bits': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': ('                                  rsc->bo->handle, strerror(errno));\n'
+                '                        return false;\n                }\n'),
+        'new': ('                                  rsc->bo->handle, strerror(errno));\n'
+                '                        return false;\n                }\n'
+                '                *value = (uint32_t)*value;\n'),
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'driver-device-id-wrong': dict(V3D_DRIVER, **{
+        'file': 'v3d_resource.c',
+        'old': '                *value = device_id;',
+        'new': '                *value = v3d_screen(pscreen)->fd;',
+        'fails': ['graphics-v3d-vali-resource'],
+    }),
+    'handle-calls-unchecked': dict(COMMON, **{
+        'file': 'service.c',
+        'old': '    if (handles == NULL || handles->Create == NULL || handles->Revoke == NULL) {',
+        'new': '    if (handles == NULL) {',
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-version-1-served': dict(COMMON, **{
+        'file': 'session.c',
+        'old': 'version != GRAPHICS_COMMON_VERSION ||',
+        'new': 'version > GRAPHICS_COMMON_VERSION ||',
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-repeat-new-token': dict(COMMON, **{
+        'file': 'session.c',
+        'old': '            *tokenOut = session->Handle.Token;\n',
+        'new': ('            *tokenOut = service->Sessions[0].Handle.Token;\n'
+                '            tokenOut->ExportGlobalHandleID++;\n'
+                '            tokenOut->ControlHandleID++;\n'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-repeat-first-slot': dict(COMMON, **{
+        'file': 'session.c',
+        'old': '            *tokenOut = session->Handle.Token;\n',
+        'new': '            *tokenOut = service->Sessions[0].Handle.Token;\n',
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-made-for-refused-open': dict(COMMON, **{
+        'file': 'session.c',
+        'old': ('    if (freeIndex == service->Info.MaxSessions) {\n'
+                '        return OS_EBUSY;\n'
+                '    }\n'),
+        'new': ('    if (freeIndex == service->Info.MaxSessions) {\n'
+                '        (void)service->SessionHandles.Create(service->SessionHandles.Context, caller->Principal, &handle);\n'
+                '        return OS_EBUSY;\n'
+                '    }\n'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-failed-create-opens': dict(COMMON, **{
+        'file': 'session.c',
+        'old': ('              (unsigned long long)caller->Principal, status);\n'
+                '        return status;'),
+        'new': ('              (unsigned long long)caller->Principal, status);\n'
+                '        handle = (struct GraphicsSessionHandle) { 0 };'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-token-not-revoked': dict(COMMON, **{
+        'file': 'session.c',
+        'old': '    __RevokeSessionToken(service, session);\n',
+        'new': '    (void)__RevokeSessionToken;\n',
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-token-revoked-early': dict(COMMON, **{
+        'file': 'session.c',
+        'old': ('    session->State = GraphicsSlotClosing;\n'
+                '    // Drop'),
+        'new': ('    session->State = GraphicsSlotClosing;\n'
+                '    __RevokeSessionToken(service, session);\n'
+                '    // Drop'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-revoke-failure-silent': dict(COMMON, **{
+        'file': 'session.c',
+        'old': ('    if (status != OS_EOK) {\n'
+                '        // The kernel disables'),
+        'new': ('    if (false) {\n'
+                '        // The kernel disables'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'handle-bad-token-keeps-session': dict(COMMON, **{
+        'file': 'requests.c',
+        'old': '        closeStatus = GraphicsSessionClose(request.Service, &request.Caller, &session);',
+        'new': '        closeStatus = OS_EOK;',
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-any-session': dict(COMMON, **{
+        'file': 'service.c',
+        'old': 'if (session->State == GraphicsSlotFree || session->Handle.ResourceId != resourceId) {',
+        'new': 'if (session->State == GraphicsSlotFree || resourceId == UINT32_MAX) {',
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-of-free-slot': dict(COMMON, **{
+        'file': 'service.c',
+        'old': 'if (session->State == GraphicsSlotFree || session->Handle.ResourceId != resourceId) {',
+        'new': 'if (session->Handle.ResourceId != resourceId) {',
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-still-active': dict(COMMON, **{
+        'file': 'service.c',
+        'old': ('    session->State = GraphicsSlotClosing;\n'
+                '    GraphicsEndWaitsWithoutReply(service, session);'),
+        'new': '    GraphicsEndWaitsWithoutReply(service, session);',
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-waits-answered': dict(COMMON, **{
+        'file': 'service.c',
+        'old': ('    session->State = GraphicsSlotClosing;\n'
+                '    GraphicsEndWaitsWithoutReply(service, session);'),
+        'new': ('    session->State = GraphicsSlotClosing;\n'
+                '    (void)service;'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-not-collected': dict(COMMON, **{
+        'file': 'service.c',
+        'old': ('        __MarkClientGone(service, session);\n'
+                '        status = GraphicsServiceCollect(service);'),
+        'new': ('        __MarkClientGone(service, session);\n'
+                '        status = OS_EBUSY;'),
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-status-of-others': dict(COMMON, **{
+        'file': 'service.c',
+        'old': '        return session->State == GraphicsSlotFree ? OS_EOK : status;',
+        'new': '        return status;',
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-requests-kept': dict(COMMON, **{
+        'file': 'protocol.c',
+        'old': ('    // requests kept for them, also while the session still closes.\n'
+                '    GraphicsWaitRepliesAnswer();'),
+        'new': '    // requests kept for them, also while the session still closes.',
+        'fails': ['graphics-session-handle'],
+    }),
+    'closed-handle-of-any-server': dict(COMMON, **{
+        'file': 'protocol.c',
+        'old': ('    if (g_binding.Server == NULL || g_binding.Server != server) {\n'
+                '        return OS_ENOENT;\n'
+                '    }\n'
+                '    status = GraphicsServiceSessionHandleClosed('),
+        'new': ('    if (g_binding.Server == NULL) {\n'
+                '        return OS_ENOENT;\n'
+                '    }\n'
+                '    (void)server;\n'
+                '    status = GraphicsServiceSessionHandleClosed('),
+        'fails': ['graphics-session-handle'],
+    }),
+    'module-handles-after-service': dict(V3D_MODULE, **{
+        'file': 'service.c',
+        'old': ('    status = V3dSessionHandlesStart(device);\n'
+                '    if (status != OS_EOK) {\n'
+                '        return status;\n'
+                '    }\n'
+                '    status = V3dServiceStart(device, now);\n'),
+        'new': ('    status = V3dServiceStart(device, now);\n'
+                '    if (status != OS_EOK) {\n'
+                '        return status;\n'
+                '    }\n'
+                '    status = V3dSessionHandlesStart(device);\n'),
+        'fails': ['graphics-v3d-module-session'],
+    }),
+    'module-handles-failure-ignored': dict(V3D_MODULE, **{
+        'file': 'service.c',
+        'old': ('    status = V3dSessionHandlesStart(device);\n'
+                '    if (status != OS_EOK) {'),
+        'new': ('    status = V3dSessionHandlesStart(device);\n'
+                '    if (false) {'),
+        'fails': ['graphics-v3d-module-session'],
+    }),
+    'module-handles-run-on': dict(V3D_MODULE, **{
+        'file': 'service.c',
+        'old': '        SessionHandleServiceStop(&device->SessionHandles);\n',
+        'new': '',
+        'fails': ['graphics-v3d-module-session'],
+    }),
+    'module-handles-own-device': dict(V3D_MODULE, **{
+        'file': 'session_handle.c',
+        'old': ('        .Revoke = __RevokeSessionHandle,\n'
+                '        .Context = device'),
+        'new': ('        .Revoke = __RevokeSessionHandle,\n'
+                '        .Context = (void*)(uintptr_t)(device == NULL)'),
+        'fails': ['graphics-v3d-module-session'],
+    }),
+    'module-token-kept': dict(V3D_MODULE, **{
+        'file': 'session_handle.c',
+        'old': '    return SessionHandleRevoke(&handle->Token);',
+        'new': ('    (void)handle;\n'
+                '    return OS_EOK;'),
+        'fails': ['graphics-v3d-module-session'],
+    }),
+    'module-closed-handle-ignored': dict(V3D_MODULE, **{
+        'file': 'session_handle.c',
+        'old': '    status = GraphicsProtocolSessionHandleClosed(device->Server, resourceId);',
+        'new': '    status = OS_ENOENT;',
+        'fails': ['graphics-v3d-module-session'],
+    }),
+    'vali-handle-not-imported': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': ('   if (v3d_vali_service_import_session(&token, &device->session.handle) != 0)\n'
+                '      return -1;'),
+        'new': '   (void)token;',
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-handle-failure-ignored': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': ('      errno = v3d_vali_errno_from_status(status);\n'
+                '      return -1;\n'
+                '   }\n'
+                '   return 0;\n'
+                '}\n'
+                '\n'
+                'int\n'
+                'v3d_vali_service_release_session('),
+        'new': ('      return 0;\n'
+                '   }\n'
+                '   return 0;\n'
+                '}\n'
+                '\n'
+                'int\n'
+                'v3d_vali_service_release_session('),
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-failed-import-keeps-session': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': ('   if (device->state != V3D_VALI_DEVICE_CLOSED) {\n'
+                '      if (v3d_vali_service_close(&device->session) != 0) {'),
+        'new': ('   if (device->state != V3D_VALI_DEVICE_CLOSED) {\n'
+                '      if (device->state == V3D_VALI_DEVICE_SESSION_HELD &&\n'
+                '          v3d_vali_service_close(&device->session) != 0) {'),
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-handle-not-released': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': ('          v3d_vali_service_release_session(&device->session.handle) != 0 &&\n'
+                '          error == 0)'),
+        'new': '          error == ENOTSUP)',
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-handle-before-close': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': '   if (device->state != V3D_VALI_DEVICE_CLOSED) {\n',
+        'new': ('   if (device->state == V3D_VALI_DEVICE_SESSION_HELD)\n'
+                '      (void)v3d_vali_service_release_session(&device->session.handle);\n'
+                '   if (device->state != V3D_VALI_DEVICE_CLOSED) {\n'),
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-refused-context-keeps-handle': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': ('   device->state = V3D_VALI_DEVICE_SESSION_HELD;\n'
+                '\n'
+                '   if (v3d_vali_service_create_context('),
+        'new': '   if (v3d_vali_service_create_context(',
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-release-without-handle': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': ('      if (device->state == V3D_VALI_DEVICE_SESSION_HELD &&\n'
+                '          v3d_vali_service_release_session('),
+        'new': '      if (v3d_vali_service_release_session(',
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-old-version': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.h',
+        'old': '#define V3D_VALI_GRAPHICS_VERSION 2',
+        'new': '#define V3D_VALI_GRAPHICS_VERSION 1',
+        'fails': ['graphics-v3d-vali-session-handle'],
+    }),
+    'vali-reply-no-limit': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': ('   if (v3d_vali_deadline_after(V3D_VALI_ANSWER_NS, deadline) != 0)\n'
+                '      return -1;\n'),
+        'new': '   *deadline = V3D_VALI_NO_DEADLINE;\n',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-wait-limit-fixed': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': ('   if (after_wait > *deadline)\n'
+                '      *deadline = after_wait;\n'),
+        'new': '   (void)after_wait;\n',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-endless-wait-limited': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': '   uint64_t after_wait = V3D_VALI_NO_DEADLINE;',
+        'new': '   uint64_t after_wait = 0;',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-wait-jobs-deadline-lost': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': ('&v3d_vali_wait_jobs_call, &args,\n'
+                '                             &args.deadline, &args.status, deadline)'),
+        'new': ('&v3d_vali_wait_jobs_call, &args,\n'
+                '                             &args.deadline, &args.status, 0)'),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-wait-completion-deadline-lost': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': ('&v3d_vali_wait_completion_call, &args,\n'
+                '                             &args.deadline, &args.status, deadline)'),
+        'new': ('&v3d_vali_wait_completion_call, &args,\n'
+                '                             &args.deadline, &args.status, 0)'),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-slice-no-limit': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': '                                 *sent_deadline, &attempts)',
+        'new': '                                 deadline, &attempts)',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-endless-wait-one-call': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': ('      if (deadline == V3D_VALI_NO_DEADLINE &&\n'
+                '          v3d_vali_deadline_after('),
+        'new': ('      if (false &&\n'
+                '          v3d_vali_deadline_after('),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-slice-timeout-returned': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': '      if (deadline == V3D_VALI_NO_DEADLINE && *status == OS_ETIMEOUT)',
+        'new': '      if (false)',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-slice-timeout-logged': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': '         continue;\n',
+        'new': ('      {\n'
+                '         (void)v3d_vali_call_status(call, *status);\n'
+                '         continue;\n'
+                '      }\n'),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-slice-keeps-deadline': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': ('   for (;;) {\n'
+                '      *sent_deadline = deadline;\n'
+                '      if (deadline == V3D_VALI_NO_DEADLINE &&\n'),
+        'new': ('   *sent_deadline = deadline;\n'
+                '   for (;;) {\n'
+                '      if (*sent_deadline == V3D_VALI_NO_DEADLINE &&\n'),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-real-deadline-asked-again': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': '      if (deadline == V3D_VALI_NO_DEADLINE && *status == OS_ETIMEOUT)',
+        'new': '      if (*status == OS_ETIMEOUT)',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-slice-length': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.h',
+        'old': '#define V3D_VALI_WAIT_SLICE_NS UINT64_C(1000000000)',
+        'new': '#define V3D_VALI_WAIT_SLICE_NS UINT64_C(5000000000)',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-endless-fence-one-call': dict(V3D_VALI, **{
+        'file': 'v3d_vali_convert.c',
+        'old': '   if (time_ns == INT64_MAX) {',
+        'new': '   if (false) {',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-passed-state-read': dict(V3D_VALI, **{
+        'file': 'v3d_vali_device.c',
+        'old': '   device->session.transport.state = V3D_VALI_TRANSPORT_USABLE;\n',
+        'new': '',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-timeout-repeated': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': ('      if (transport->state == V3D_VALI_TRANSPORT_LOST) {\n'
+                '         errno = ETIMEDOUT;'),
+        'new': ('      if (false) {\n'
+                '         errno = ETIMEDOUT;'),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-timeout-not-lost': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': '         transport->state = V3D_VALI_TRANSPORT_LOST;\n',
+        'new': '',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-lost-still-sends': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': ('   if (transport->state == V3D_VALI_TRANSPORT_LOST) {\n'
+                '      mesa_logd('),
+        'new': ('   if (false) {\n'
+                '      mesa_logd('),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-timeout-not-dropped': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': ('                   call->name, errno);\n'
+                '      }\n'
+                '      v3d_vali_call_abandon(transport, call, &message.base);\n'),
+        'new': ('                   call->name, errno);\n'
+                '      }\n'),
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-timeout-not-logged': dict(V3D_VALI, **{
+        'file': 'v3d_vali_call.c',
+        'old': '         mesa_loge("v3d-vali: %s: the graphics service did not answer in time, "',
+        'new': '         mesa_logd("v3d-vali: %s: the graphics service did not answer in time, "',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-render-point-not-after-timeout': dict(V3D_VALI, **{
+        'file': 'v3d_vali_submit.c',
+        'old': '      if (errno == EIO || errno == ETIMEDOUT)',
+        'new': '      if (errno == EIO)',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-limit-rounded-down': dict(V3D_VALI, **{
+        'file': 'v3d_vali_convert.c',
+        'old': '      milliseconds = (deadline - now) / V3D_VALI_NSEC_PER_MSEC + 1;',
+        'new': '      milliseconds = (deadline - now) / V3D_VALI_NSEC_PER_MSEC;',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'vali-long-limit-cut': dict(V3D_VALI, **{
+        'file': 'v3d_vali_convert.c',
+        'old': 'milliseconds > UINT32_MAX ? 0 : (uint32_t)milliseconds',
+        'new': 'milliseconds > UINT32_MAX ? UINT32_MAX : (uint32_t)milliseconds',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
+    'test-handle-not-released': dict(V3D_TEST, **{
+        'file': 'test_run.c',
+        'old': ('    if (object->Kind == V3dTestObjectSession) {\n'
+                '        handleStatus'),
+        'new': ('    if (false) {\n'
+                '        handleStatus'),
+        'fails': ['graphics-v3d-clear'],
+    }),
+    'test-handle-failure-ignored': dict(V3D_TEST, **{
+        'file': 'test_run.c',
+        'old': ('    status = OSHandleImport(&token, &run->SessionHandle);\n'
+                '    if (status != OS_EOK) {'),
+        'new': ('    status = OSHandleImport(&token, &run->SessionHandle);\n'
+                '    if (false) {'),
+        'fails': ['graphics-v3d-clear'],
+    }),
+    'test-handle-failure-keeps-session': dict(V3D_TEST, **{
+        'file': 'test_run.c',
+        'old': '        closeStatus = V3dCallClose(run);',
+        'new': '        closeStatus = OS_EOK;',
+        'fails': ['graphics-v3d-clear'],
+    }),
+    'graphics-end-busy-fails': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': '        if (status != OS_EBUSY) {',
+        'new': '        if (true) {',
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-no-limit': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': 'if (now - start >= DISPLAY_GRAPHICS_END_IMPORT_WAIT_NS) {',
+        'new': 'if (now - start >= 2U * DISPLAY_GRAPHICS_END_IMPORT_WAIT_NS) {',
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-busy-passes': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': '            return OS_ETIMEOUT;',
+        'new': '            return OS_EOK;',
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-report-unchecked': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': ('    status = DisplaySessionEndCheckReport(DISPLAY_GRAPHICS_END_MODE, which, &report);\n'
+                '    if (status != OS_EOK) {'),
+        'new': ('    status = DisplaySessionEndCheckReport(DISPLAY_GRAPHICS_END_MODE, which, &report);\n'
+                '    if (false) {'),
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-child-closes': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': '    // No release and no close, and',
+        'new': ('    V3dTestReleaseAll(run);\n'
+                '    // No release and no close, and'),
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-child-failure-crashes': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': 'calls->EndProcess(calls->Context, DisplaySessionEndExited, 1);',
+        'new': 'calls->EndProcess(calls->Context, DisplaySessionEndCrashed, 0);',
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-release-unchecked': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': '    if (status == OS_EOK && run->ReleaseFailures != 0) {',
+        'new': '    if (false) {',
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-token-length': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': '    if (value == NULL || length != __TOKEN_WORDS * __WORD_DIGITS) {',
+        'new': '    if (value == NULL || length < __TOKEN_WORDS * __WORD_DIGITS) {',
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
+    'graphics-end-token-digits': dict(DISPLAY_TEST, **{
+        'file': 'graphics_end.c',
+        'old': "digits[i] >= 'a' && digits[i] <= 'f'",
+        'new': "digits[i] >= 'a'",
+        'fails': ['graphics-displaytest-graphics-end'],
+    }),
 }
 
 # Seconds each step may take.
@@ -596,7 +1314,11 @@ def mutate(work, name, mutation):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--work', type=Path, required=True, help='New directory for the copies and the builds')
+    parser.add_argument('--only', action='append', default=[], help='Run only this fault (repeatable)')
     args = parser.parse_args()
+    unknown = [name for name in args.only if name not in MUTATIONS]
+    if unknown:
+        raise SystemExit(f'unknown faults: {", ".join(unknown)}')
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
 
@@ -604,6 +1326,8 @@ def main():
     baseline = build_and_test(work, 'baseline', {})
     results['baseline'] = {'failed': baseline, 'ok': baseline == []}
     for name, mutation in MUTATIONS.items():
+        if args.only and name not in args.only:
+            continue
         failed = build_and_test(work, name, mutate(work, name, mutation))
         caught = failed is not None and all(test in failed for test in mutation['fails'])
         results[name] = {'failed': failed, 'must_fail': mutation['fails'], 'ok': caught}

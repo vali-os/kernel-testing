@@ -20,8 +20,8 @@ __OpenClient(
 {
     struct __Client client = { .Caller = { identity, identity * 10 } };
 
-    assert(GraphicsSessionOpen(service, &client.Caller, 1, 1, GRAPHICS_FEATURE_BUFFERS,
-        &client.Session) == OS_EOK);
+    assert(GraphicsSessionOpen(service, &client.Caller, 1, GRAPHICS_COMMON_VERSION, GRAPHICS_FEATURE_BUFFERS,
+        &client.Session, &(GrantToken_t) { 0 }) == OS_EOK);
     assert(GraphicsContextCreate(service, &client.Caller, &client.Session, 1, 0,
         &client.Context) == OS_EOK);
     assert(GraphicsBufferCreate(service, &client.Caller, &client.Session, 1, 64,

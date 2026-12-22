@@ -218,6 +218,8 @@ struct __HwNode {
     int          FaultOnExtendedRead;
     int          IgnoreBusNumberWrites;
     int          DeadCapabilityReads;
+    // Offset of the PCI Express capability, or 0 without one.
+    uint8_t      ExpressOffset;
     uint8_t      Config[PCI_EXPRESS_CONFIG_SPACE_SIZE];
 };
 
@@ -225,6 +227,8 @@ static struct __HwNode g_hw[MAX_NODES];
 static PciHost_t       g_host;
 static PciDevice_t     g_root;
 static unsigned int    g_configReads;
+// Reads that touch the link status or slot status register of a function.
+static unsigned int    g_portStatusReads;
 
 static uint16_t
 __ReadLe16(
@@ -335,6 +339,22 @@ __RouteConfig(
     );
 }
 
+static int
+__IsPortStatusRead(
+    _In_ const struct __HwNode* node,
+    _In_ size_t                 reg,
+    _In_ size_t                 width)
+{
+    size_t linkStatus = (size_t)node->ExpressOffset + PCI_EXPRESS_LINK_STATUS_OFFSET;
+    size_t slotStatus = (size_t)node->ExpressOffset + PCI_EXPRESS_SLOT_STATUS_OFFSET;
+
+    if (node->ExpressOffset == 0) {
+        return 0;
+    }
+    return (reg < linkStatus + sizeof(uint16_t) && reg + width > linkStatus) ||
+        (reg < slotStatus + sizeof(uint16_t) && reg + width > slotStatus);
+}
+
 static size_t
 __HwRead(
     _In_ PciHost_t*   host,
@@ -356,6 +376,9 @@ __HwRead(
     }
     if (node->DeadCapabilityReads && reg >= PCI_CAPABILITY_LIST_MIN_OFFSET) {
         return (size_t)-1;
+    }
+    if (__IsPortStatusRead(node, reg, width)) {
+        g_portStatusReads++;
     }
 
     if (width == 1) {
@@ -431,6 +454,7 @@ __ResetModel(
     g_allocations = 0;
     g_failAllocationAt = 0;
     g_configReads = 0;
+    g_portStatusReads = 0;
     g_warnings = 0;
     g_traces = 0;
     g_warningSubstring = NULL;
@@ -512,6 +536,7 @@ __AddPcieCapability(
     uint16_t pcieCap = 2U | ((uint16_t)portType << PCI_EXPRESS_TYPE_SHIFT) |
         (slotImplemented ? PCI_EXPRESS_SLOT_IMPLEMENTED : 0U);
 
+    g_hw[node].ExpressOffset = offset;
     __WriteLe16(&g_hw[node].Config[PCI_STATUS_OFFSET], status | PCI_STATUS_CAPABILITIES_LIST);
     g_hw[node].Config[PCI_CAPABILITY_POINTER_OFFSET] = offset;
     g_hw[node].Config[offset + PCI_CAPABILITY_ID_OFFSET] = PCI_CAPABILITY_ID_EXPRESS;
@@ -730,6 +755,80 @@ __TestLinkAndSlotScan(void)
     PciCheckBus(&g_root, 0);
     CHECK(g_pciDevices.count == 1);
     CHECK(g_warnings == 1);
+}
+
+// Adds Root Port 00:01.0 with the registers of a pcie-root-port on QEMU q35,
+// which plugs PCI devices through ACPI by default. The port reports a link
+// that is down and an empty slot, whether or not a device sits behind it.
+static int
+__AddQ35RootPort(void)
+{
+    int rootPort;
+
+    rootPort = __AddFunction(-1, 1, 0, 0x2050, 1, 0);
+    g_hw[rootPort].AliasNonZeroSlots = 1;
+    __AddPcieCapability(rootPort, 0x54, PCI_EXPRESS_TYPE_ROOT_PORT, 1, 0x00300606U, 0x0011U, 0x0000U);
+    CHECK(__ReadLe16(&g_hw[rootPort].Config[0x54 + PCI_EXPRESS_CAPABILITIES_OFFSET]) == 0x0142U);
+    return rootPort;
+}
+
+// A host that reads all ones across a link that is down. The scan asks for
+// device 0 behind every port and reads no link or slot status.
+static void
+__TestDownLinkReadsOnes(void)
+{
+    int          rootPort;
+    PciDevice_t* port;
+
+    // The device behind the port is found although its link reads as down.
+    __ResetModel(0, 4);
+    g_host.DownLinkRead = PciHostDownLinkReadsOnes;
+    rootPort = __AddQ35RootPort();
+    __SetBridgeBuses(rootPort, 0, 1, 1, 0);
+    (void)__AddFunction(rootPort, 0, 0, 0x2051, 0, 0);
+    PciCheckBus(&g_root, 0);
+    CHECK(g_pciDevices.count == 2);
+    CHECK(PciFindDevice(0, 1, 0, 0) != NULL && PciFindDevice(0, 1, 0, 0)->Header->DeviceId == 0x2051);
+    CHECK(g_warnings == 0);
+    CHECK(g_portStatusReads == 0);
+
+    // The same machine on a host that does not know. The scan reads both
+    // status registers and leaves the bus alone.
+    __ResetModel(0, 4);
+    rootPort = __AddQ35RootPort();
+    __SetBridgeBuses(rootPort, 0, 1, 1, 0);
+    (void)__AddFunction(rootPort, 0, 0, 0x2051, 0, 0);
+    PciCheckBus(&g_root, 0);
+    CHECK(g_pciDevices.count == 1);
+    CHECK(g_portStatusReads == 2);
+
+    // Nothing sits behind the port.
+    __ResetModel(0, 4);
+    g_host.DownLinkRead = PciHostDownLinkReadsOnes;
+    rootPort = __AddQ35RootPort();
+    __SetBridgeBuses(rootPort, 0, 1, 1, 0);
+    PciCheckBus(&g_root, 0);
+    PciNumberPendingBridges(&g_host);
+    CHECK(g_pciDevices.count == 1);
+    CHECK(__ReadLe32(&g_hw[rootPort].Config[PCI_BRIDGE_BUS_NUMBERS_OFFSET]) == 0x00010100U);
+    CHECK(g_warnings == 0);
+    CHECK(g_portStatusReads == 0);
+
+    // Nothing sits behind the port, and firmware gave it no bus numbers. It
+    // gets the lowest free bus. Its range first covers buses 1 to 4 and
+    // shrinks to bus 1, as no bridge was found behind it.
+    __ResetModel(0, 4);
+    g_host.DownLinkRead = PciHostDownLinkReadsOnes;
+    rootPort = __AddQ35RootPort();
+    PciCheckBus(&g_root, 0);
+    port = PciFindDevice(0, 0, 1, 0);
+    CHECK(port != NULL && port->BusNumbers == PciBridgeBusesPending);
+    PciNumberPendingBridges(&g_host);
+    CHECK(port->BusNumbers == PciBridgeBusesAssigned);
+    CHECK(__ReadLe32(&g_hw[rootPort].Config[PCI_BRIDGE_BUS_NUMBERS_OFFSET]) == 0x00010100U);
+    CHECK(g_pciDevices.count == 1);
+    CHECK(g_warnings == 0);
+    CHECK(g_portStatusReads == 0);
 }
 
 static void
@@ -1160,11 +1259,13 @@ main(void)
 {
     __TestFindCapability();
     __TestLinkAndSlotScan();
+    __TestDownLinkReadsOnes();
     __TestPendingBridgeNumbering();
     __TestScanRecovery();
     __TestTranslatedHostPreparation();
     __TestAttachAfterPlacement();
-    puts("PCI link scan: capabilities, link checks, slot limits, bridge numbering, scan recovery, "
+    puts("PCI link scan: capabilities, link checks, down links that read as all ones, slot limits, "
+         "bridge numbering, scan recovery, "
          "translated host preparation and attach after BAR placement passed");
     return 0;
 }

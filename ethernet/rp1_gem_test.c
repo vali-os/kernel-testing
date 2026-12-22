@@ -276,7 +276,7 @@ oserr_t
 PhyInitialize(
     _InOut_ PhyDevice_t*                              phy,
     _In_    MdioBus_t*                                bus,
-    _In_    const EthernetFirmware_t* configuration)
+    _In_    const PhyConfiguration_t* configuration)
 {
     uint16_t value;
 
@@ -286,7 +286,9 @@ PhyInitialize(
     g_phyResets++;
     phy->Bus = bus;
     CHECK(MdioRead(bus, PHY_ID1, &value) == OS_EOK);
-    CHECK(bus->Address == configuration->PhyAddress);
+    // The GEM copies the three values the PHY layer needs from the firmware.
+    CHECK(bus->Address == configuration->Address);
+    CHECK(configuration->Mode == EthernetPhyModeRgmiiId && configuration->MaxSpeed == 100);
     phy->Id = 0x600d84a2;
     return g_phyInitializeStatus;
 }
@@ -1007,6 +1009,7 @@ __ResetFixture(void)
     g_configuration = (EthernetFirmware_t) {
         .PhyAddress = 1,
         .Mode = EthernetPhyModeRgmiiId,
+        .MaxSpeed = 100,
         .MacPresent = 1,
         .Mac = { 0x2c, 0xcf, 0x67, 0x01, 0x02, 0x03 },
         .Reset = {

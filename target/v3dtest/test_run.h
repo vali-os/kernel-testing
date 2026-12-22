@@ -39,6 +39,7 @@
 #include <gracht/client.h>
 #include <ctt_graphics_service_client.h>
 #include <ctt_graphics_v3d_service_client.h>
+#include <os/types/handle.h>
 
 // Room for the message context of one call. Gracht reads the context through
 // its first member. The Vali link keeps the address of the receiver right
@@ -230,6 +231,10 @@ enum V3dTestJobState {
  *        bit 3 of Device.
  * Gpu: The identity registers and the service features (describe_gpu).
  * Session: The session, valid while Held holds it.
+ * SessionHandle: The session handle, imported from the token of open and
+ *                valid while Held holds the session. The driver ends the
+ *                session when it is closed, also by the end of the process
+ *                (docs/display-session-end-design.md).
  * Context: The context, valid while Held holds it.
  * Held, HeldCount: The objects the run holds, in the order of creation. The
  *                  release lets go of them from the last one back.
@@ -255,6 +260,7 @@ struct V3dTestRun {
     enum V3dTestViewRule           Views;
     struct ctt_graphicsv3dinfo     Gpu;
     struct ctt_graphicssessionref  Session;
+    OSHandle_t                     SessionHandle;
     struct ctt_graphicsobjectref   Context;
     struct V3dTestObject           Held[V3D_TEST_MAX_HELD];
     uint32_t                       HeldCount;

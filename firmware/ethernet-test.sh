@@ -86,10 +86,8 @@ mutations=(
     "        if (consumer->Plan[i].Kind == FdtPlatformGpio || DmDependencyFindOwner(&consumer->Plan[i]) != NULL) {"
     "users of the GPIO lines not counted as controller users"
     "dependency/controller/controller.c"
-    "    users = controller->GpioUsers + DmGpioLinesUsers(controller);
-    if"
-    "    users = 0;
-    if"
+    "    uint32_t users = controller->GpioUsers + DmGpioLinesUsers(controller);"
+    "    uint32_t users = 0;"
 )
 for ((i = 0; i < ${#mutations[@]}; i += 4)); do
     name=${mutations[i]}

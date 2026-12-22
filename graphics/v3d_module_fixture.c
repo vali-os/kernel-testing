@@ -22,6 +22,15 @@ __Connected(
     g_accepted = endpoint;
 }
 
+static void
+__Disconnected(
+    _In_    gracht_conn_t endpoint)
+{
+    // The module sets no callback, and the Vali link gives no notice of a
+    // client that is gone. Only a session handle may end its session.
+    (void)endpoint;
+}
+
 void
 V3dModuleSetCompatible(
     _InOut_ PlatformDevice_t* platform,
@@ -56,12 +65,14 @@ V3dModulePrepare(
 
     snprintf(fixture->Name, sizeof(fixture->Name), "vali-graphics-v3d-module-%ld-%u", (long)getpid(),
         g_servers++);
-    fixture->Server = GraphicsHostListen(fixture->Name, __Connected, NULL, &fixture->Listener);
+    fixture->Server = GraphicsHostListen(fixture->Name, __Connected, __Disconnected, &fixture->Listener);
 
     fixture->Device.Platform = &fixture->Platform;
     fixture->Device.EventDescriptor = V3D_MODULE_EVENT;
     fixture->Device.Server = fixture->Server;
     fixture->Device.Authenticate = GraphicsHostAuthenticate;
+    usched_mtx_init(&fixture->Lock, USCHED_MUTEX_PLAIN);
+    fixture->Device.ModuleLock = &fixture->Lock;
 }
 
 oserr_t
@@ -98,7 +109,54 @@ V3dModuleStep(
         }
     }
     fixture->Now += __STEP_NS;
+    usched_mtx_lock(&fixture->Lock);
     V3dDeviceStep(&fixture->Device, fixture->Now);
+    usched_mtx_unlock(&fixture->Lock);
+    V3dModuleRunCleanup(fixture);
+}
+
+void
+V3dModuleRunCleanup(
+    _InOut_ struct V3dModuleFixture* fixture)
+{
+    uuid_t previous;
+
+    if (fixture->Device.CleanupJob == UUID_INVALID || fixture->Cleanup == V3dModuleJobEnded) {
+        return;
+    }
+    previous = GraphicsShmHostSwitchGroup(GRAPHICS_SHM_HOST_SERVICE_GROUP);
+    GraphicsHandleHostEnterJob();
+    while (GraphicsHandleHostPosted() && fixture->Cleanup == V3dModuleJobRunning) {
+        if (!SessionHandleServiceNext(&fixture->Device.SessionHandles)) {
+            fixture->Cleanup = V3dModuleJobEnded;
+        }
+    }
+    GraphicsHandleHostLeaveJob();
+    GraphicsShmHostSwitchGroup(previous);
+}
+
+void
+V3dModuleStopHandles(
+    _InOut_ struct V3dModuleFixture* fixture)
+{
+    struct SessionHandleService* handles = &fixture->Device.SessionHandles;
+
+    if (fixture->Device.CleanupJob != UUID_INVALID) {
+        usched_mtx_lock(&fixture->Lock);
+        SessionHandleServiceStop(handles);
+        usched_mtx_unlock(&fixture->Lock);
+
+        // The join of main.c returns once the job has ended. It may have
+        // ended before, when the start of the graphics service failed.
+        if (fixture->Cleanup == V3dModuleJobRunning) {
+            GraphicsHandleHostEnterJob();
+            SessionHandleCleanupJob(handles, NULL);
+            GraphicsHandleHostLeaveJob();
+            fixture->Cleanup = V3dModuleJobEnded;
+        }
+        fixture->Device.CleanupJob = UUID_INVALID;
+    }
+    SessionHandleServiceClose(handles);
 }
 
 void
@@ -146,9 +204,9 @@ V3dModuleConnect(
     peer->Client = GraphicsHostConnect(fixture->Name);
     assert(gracht_server_handle_event(fixture->Server, fixture->Listener, 0) == 0);
     peer->Endpoint = g_accepted;
-    assert(ctt_graphics_open(peer->Client, &call, V3D_MODULE_DEVICE_ID, 1, 0) == 0);
+    assert(ctt_graphics_open(peer->Client, &call, V3D_MODULE_DEVICE_ID, GRAPHICS_COMMON_VERSION, 0) == 0);
     V3dModuleExchange(fixture, peer, &call);
-    assert(ctt_graphics_open_result(peer->Client, &call, &status, &peer->Session) == 0);
+    assert(ctt_graphics_open_result(peer->Client, &call, &status, &peer->Session, &peer->Token) == 0);
     assert(status == OS_EOK);
 }
 
@@ -170,6 +228,7 @@ V3dModuleFinish(
     oserr_t           status;
     uint32_t          i;
 
+    V3dModuleStopHandles(fixture);
     for (i = 0; (status = V3dServiceStop(device)) == OS_EBUSY; i++) {
         assert(i < __UNLOAD_STEPS);
         V3dModuleStep(fixture);

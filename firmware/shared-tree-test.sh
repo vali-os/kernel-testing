@@ -210,9 +210,27 @@ mutations = {
     "node-set-answers-version-1": ("services/deviced/firmware/tree/node.c",
                                    "    if (depth == 0) {\n        return __EmitNode(",
                                    "    if (1) {\n        return __EmitNode("),
-    "firmware-node-depth-dropped": ("services/deviced/bus/platform/requests/device.c",
-                                    "        entry->Firmware.FirmwareNode,\n        request->Depth,",
-                                    "        entry->Firmware.FirmwareNode,\n        0,"),
+    "firmware-node-depth-dropped": ("services/deviced/dependency/consumer/requests.c",
+                                    "        consumer->Node,\n        request->Depth,",
+                                    "        consumer->Node,\n        0,"),
+    "firmware-node-not-routed": ("services/deviced/dependency/consumer/requests.c",
+        "        case OSIOCTLREQUEST_FIRMWARE_NODE:",
+        "        case OSIOCTLREQUEST_FIRMWARE_NODE + 1:"),
+    "firmware-node-size-unchecked": ("services/deviced/dependency/consumer/requests.c",
+        "    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {",
+        "    if (buffer == NULL) {"),
+    "firmware-node-data-kept": ("services/deviced/dependency/consumer/requests.c",
+        "    memset(&request->Data[0], 0, sizeof(request->Data));\n",
+        ""),
+    "firmware-node-of-tree-root": ("services/deviced/dependency/consumer/requests.c",
+        "        consumer->Node,\n        request->Depth,",
+        "        0,\n        request->Depth,"),
+    "firmware-node-offset-dropped": ("services/deviced/dependency/consumer/requests.c",
+        "        request->Offset,\n        &request->Data[0],",
+        "        0,\n        &request->Data[0],"),
+    "firmware-node-needs-prepare": ("services/deviced/dependency/consumer/requests.c",
+        "            return __RequestFirmwareNode(consumer, deviceId, buffer, length);",
+        "            if (!DmConsumerIsPrepared(consumer)) {\n                return OS_EBUSY;\n            }\n            return __RequestFirmwareNode(consumer, deviceId, buffer, length);"),
     "plan-refuses-phy-handle": ("services/deviced/firmware/bindings/dependencies.c",
                                 "    return __PlatformRecordDependencies(tree, resource, plan);\n}",
                                 "    uint32_t length;\n    if (FdtProperty(&resource->View, \"phy-handle\", &length) != NULL) {\n        return OS_ENOTSUPPORTED;\n    }\n    return __PlatformRecordDependencies(tree, resource, plan);\n}"),
@@ -336,8 +354,8 @@ mutations = {
     "stop-running-clock": ("services/deviced/dependency/controller/clock-owner.c",
                            "        if (!enabled) {", "        if (1) {"),
     "call-ended-controller": ("services/deviced/dependency/controller/calls.c",
-                              "    if (!DmControllerIsWorking(controller)) {\n        return OS_ENOTCONNECTED;\n    }\n    return OS_EOK;",
-                              "    return OS_EOK;"),
+                              "    if (!DmControllerIsWorking(controller)) {\n        return OS_ENOTCONNECTED;\n    }\n\n    *request",
+                              "    *request"),
     "no-deadline": ("librt/libddk/ipc/request-wait.c",
                     "if (!__TimeBefore(&now, deadline)) {", "if (0) {"),
     "supply-ignore-opt-out": ("services/deviced/dependency/consumer/prepare.c",
@@ -355,9 +373,9 @@ mutations = {
     "regulator-off-fails-without-clock": ("services/deviced/dependency/owners/regulator.c",
                                           "            regulator->OffTime = DmRegulatorOffTimeUnknown;\n            return OS_EOK;",
                                           "            regulator->OffTime = DmRegulatorOffTimeUnknown;\n            return OS_EUNKNOWN;"),
-    "release-without-binding-job": ("services/deviced/bus/platform/lifecycle/waiting.c",
-                                    "        if (status != OS_EOK) {\n            continue;\n        }",
-                                    "        (void)status;"),
+    "release-without-binding-job": ("services/deviced/dependency/consumer/waiting.c",
+                                    "              deviceId);\n        return;\n    }",
+                                    "              deviceId);\n    }"),
     "free-controller-with-clock-users": ("services/deviced/dependency/controller/controller.c",
                                          "        __ControllerEnd(controller, \"its clock nodes could not be unregistered\");\n        return status;\n    }",
                                          "    }"),
@@ -415,8 +433,8 @@ mutations = {
         "    usched_mtx_unlock(&node->Controller->OperationLock);\n"
         "    if (status != OS_EOK) {\n        return status;\n    }"),
     "min-rate-not-sent": ("services/deviced/dependency/controller/calls.c",
-        "    sent = ctt_clock_set_min_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock, minimum);",
-        "    sent = ctt_clock_set_min_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock, 1);"),
+        "    sent = ctt_clock_set_min_rate(\n        GetGrachtClient(),\n        &request.Message.base,\n        controller->Target.DeviceId,\n        clock,\n        minimum\n    );",
+        "    sent = ctt_clock_set_min_rate(\n        GetGrachtClient(),\n        &request.Message.base,\n        controller->Target.DeviceId,\n        clock,\n        1\n    );"),
     "min-rate-read-instead": ("services/deviced/dependency/consumer/prepare.c",
         "    return prepared->Owner->Operations->ClockSetMinRate(prepared->Owner->Context, prepared->Token, minimum, rate);",
         "    return prepared->Owner->Operations->ClockRate(prepared->Owner->Context, prepared->Token, rate);"),
@@ -495,8 +513,8 @@ mutations = {
     "acpi-idle-pin-kept": ("services/deviced/dependency/controller/gpio.c",
         "    if (status == OS_ENOENT) {\n        status = OS_ENOTCONNECTED;", "    if (0) {\n        status = OS_ENOTCONNECTED;"),
     "acpi-route-pin-not-sent": ("services/deviced/dependency/controller/calls.c",
-        "    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, pin, flags);",
-        "    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, 0, flags);"),
+        "    sent = ctt_gpio_interrupt_route(\n        GetGrachtClient(),\n        &request.Message.base,\n        controller->Target.DeviceId,\n        pin,\n        flags\n    );",
+        "    sent = ctt_gpio_interrupt_route(\n        GetGrachtClient(),\n        &request.Message.base,\n        controller->Target.DeviceId,\n        0,\n        flags\n    );"),
     "controller-not-listed": ("services/deviced/dependency/controller/controller.c",
                               "    controller->Next = g_controllers;\n    g_controllers = controller;\n", ""),
     "manage-after-prepare": ("services/deviced/dependency/consumer/supply.c",
@@ -542,7 +560,7 @@ mutations = {
         "    return dependency->Kind == FdtPlatformReset;"),
     "reset-checks-idle": ("services/deviced/dependency/consumer/requests.c",
         "    status = DmConsumerReset(consumer, principal);",
-        "    status = rules->Stage.CheckIdle(rules->Stage.Context, DeviceStop);\n    if (status == OS_EOK) {\n        status = DmConsumerReset(consumer, principal);\n    }"),
+        "    status = rules->Stage.InUse(rules->Stage.Context) ? OS_EBUSY : OS_EOK;\n    if (status == OS_EOK) {\n        status = DmConsumerReset(consumer, principal);\n    }"),
     "reset-any-principal": ("services/deviced/dependency/consumer/prepare.c",
         "    if (preparation->Principal != principal) {\n        ERROR(\"DmConsumerReset",
         "    if (0) {\n        ERROR(\"DmConsumerReset"),
@@ -626,53 +644,68 @@ mutations = {
     "lost-not-in-table": ("services/deviced/bus/platform/requests/device.c",
         "    .Control = __PlatformControl,\n    .DriverLost = __PlatformDriverLost\n",
         "    .Control = __PlatformControl\n"),
-    "lost-without-gate": ("services/deviced/bus/platform/requests/device.c",
-        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
-        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost",
-        "    status = OS_EOK;\n    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost"),
-    "lost-gate-never-ended": ("services/deviced/bus/platform/requests/device.c",
-        "    PlatformPreparationEnd(entry);\n    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);\n}",
-        "    PlatformPreparationEnd(entry);\n}"),
-    "lost-gate-skipped": ("services/deviced/bus/platform/requests/device.c",
-        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
-        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost: node %u could not be marked busy, its driver's setup stays (%u)\",\n"
-        "              entry->Firmware.FirmwareNode, status);\n        return;\n    }\n\n"
-        "    DmDependencyLock();\n    DmControllerEnd(&entry->Consumer);\n    DmDependencyUnlock();\n"
-        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);\n"
-        "    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);\n",
-        "    (void)status;\n    (void)bus;\n"
-        "    DmDependencyLock();\n    DmControllerEnd(&entry->Consumer);\n    DmDependencyUnlock();\n"
-        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);\n"),
+    "lost-without-gate": ("services/deviced/dependency/consumer/requests.c",
+        "    status = DmConsumerRequestBegin(consumer, rules->Lock, rules->Idle, NULL, NULL);",
+        "    status = OS_EOK;"),
+    "lost-gate-never-ended": ("services/deviced/dependency/consumer/requests.c",
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n    DmConsumerRequestEnd(consumer, rules->Lock, rules->Idle);\n",
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n"),
+    "lost-gate-skipped": ("services/deviced/dependency/consumer/requests.c",
+        "    status = DmConsumerRequestBegin(consumer, rules->Lock, rules->Idle, NULL, NULL);\n"
+        "    if (status != OS_EOK) {\n"
+        "        ERROR(\"DmConsumerDriverLost: node %u could not be marked busy, its driver's setup stays (%u)\",\n"
+        "              consumer->Node, status);\n        return;\n    }\n\n"
+        "    // No more requests go to the ended driver.\n"
+        "    DmDependencyLock();\n    DmControllerEnd(consumer);\n    DmDependencyUnlock();\n\n"
+        "    // Both log what they could not release. The interrupts go first, because\n"
+        "    // the preparation is kept while one of them still uses the device.\n"
+        "    rules->ReleaseInterrupts(rules->Stage.Context);\n"
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n"
+        "    DmConsumerRequestEnd(consumer, rules->Lock, rules->Idle);\n",
+        "    (void)status;\n"
+        "    DmDependencyLock();\n    DmControllerEnd(consumer);\n    DmDependencyUnlock();\n"
+        "    rules->ReleaseInterrupts(rules->Stage.Context);\n"
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n"),
     "lost-refused-during-removal": ("services/deviced/bus/platform/requests/device.c",
-        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
-        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost",
-        "    if (bus->State == PlatformBusRemoving) {\n        return;\n    }\n"
-        "    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);\n"
-        "    if (status != OS_EOK) {\n        ERROR(\"__PlatformDriverLost"),
-    "lost-controller-kept": ("services/deviced/bus/platform/requests/device.c",
-        "    DmControllerEnd(&entry->Consumer);\n    DmDependencyUnlock();\n    PlatformInterruptsRelease(entry);",
-        "    DmDependencyUnlock();\n    PlatformInterruptsRelease(entry);"),
-    "lost-lines-kept": ("services/deviced/bus/platform/requests/device.c",
-        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);",
-        "    PlatformPreparationEnd(entry);"),
-    "lost-preparation-kept": ("services/deviced/bus/platform/requests/device.c",
-        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);",
-        "    PlatformInterruptsRelease(entry);"),
-    "lost-preparation-under-bus-lock": ("services/deviced/bus/platform/requests/device.c",
-        "    PlatformInterruptsRelease(entry);\n    PlatformPreparationEnd(entry);",
-        "    PlatformInterruptsRelease(entry);\n    usched_mtx_lock(&bus->Lock);\n"
-        "    PlatformPreparationEnd(entry);\n    usched_mtx_unlock(&bus->Lock);"),
+        "    PlatformRequestRules(entry, &rules);\n    DmConsumerDriverLost(&entry->Consumer, &rules);",
+        "    if (entry->Bus->State == PlatformBusRemoving) {\n        return;\n    }\n"
+        "    PlatformRequestRules(entry, &rules);\n    DmConsumerDriverLost(&entry->Consumer, &rules);"),
+    "lost-controller-kept": ("services/deviced/dependency/consumer/requests.c",
+        "    DmDependencyLock();\n    DmControllerEnd(consumer);\n    DmDependencyUnlock();",
+        "    DmDependencyLock();\n    DmDependencyUnlock();"),
+    "lost-lines-kept": ("services/deviced/dependency/consumer/requests.c",
+        "    rules->ReleaseInterrupts(rules->Stage.Context);\n", ""),
+    "lost-preparation-kept": ("services/deviced/dependency/consumer/requests.c",
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n", ""),
+    "lost-preparation-under-bus-lock": ("services/deviced/dependency/consumer/requests.c",
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n",
+        "    usched_mtx_lock(rules->Lock);\n    DmConsumerPreparationEnd(consumer, &rules->Stage);\n"
+        "    usched_mtx_unlock(rules->Lock);\n"),
+    # The leases go before the preparation, which is kept while one is held.
+    "lost-lines-after-preparation": ("services/deviced/dependency/consumer/requests.c",
+        "    rules->ReleaseInterrupts(rules->Stage.Context);\n"
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n",
+        "    DmConsumerPreparationEnd(consumer, &rules->Stage);\n"
+        "    rules->ReleaseInterrupts(rules->Stage.Context);\n"),
     "lost-lines-stop-at-failure": ("services/deviced/bus/platform/requests/interrupts.c",
         "request.Allocation, lines.Leases[i].Principal, status);\n        }",
         "request.Allocation, lines.Leases[i].Principal, status);\n            return;\n        }"),
     "lost-lines-without-process": ("services/deviced/bus/platform/requests/interrupts.c",
         "        status = DmInterruptLeaseControl(&lines, lines.Leases[i].Principal, &request);",
         "        status = DmInterruptLeaseControl(&lines, entry->DeviceId, &request);"),
-    "lost-supply-choices-kept": ("services/deviced/bus/platform/requests/prepare.c",
-        "    DmConsumerSupplyChoicesClear(&entry->Consumer);\n", ""),
-    "lost-dma-ignored": ("services/deviced/bus/platform/requests/prepare.c",
-        "        inUse = PlatformDmaInUse(entry) || PlatformInterruptsInUse(entry, NULL);",
-        "        inUse = PlatformInterruptsInUse(entry, NULL);"),
+    "lost-supply-choices-kept": ("services/deviced/dependency/consumer/prepare.c",
+        "    DmConsumerSupplyChoicesClear(consumer);\n", ""),
+    "lost-dma-ignored": ("services/deviced/dependency/consumer/prepare.c",
+        "    if (inUse) {\n        ERROR(\"DmConsumerPreparationEnd", "    if (0) {\n        ERROR(\"DmConsumerPreparationEnd"),
+    # A stop looks at the DMA leases that the registry counts.
+    "stop-ignores-dma-lease": ("services/deviced/bus/platform/requests/prepare.c",
+        "    if (DmDeviceDmaInUse(entry->DeviceId)) {\n        WARNING(\"__PlatformInUse",
+        "    if (0) {\n        WARNING(\"__PlatformInUse"),
+    "stop-ignores-interrupt-lease": ("services/deviced/bus/platform/requests/prepare.c",
+        "    if (PlatformInterruptsInUse(entry, &i)) {", "    if (0) {"),
+    "stop-ignores-in-use": ("services/deviced/dependency/consumer/prepare.c",
+        "        if (inUse) {\n            WARNING(\"DmConsumerSetStage",
+        "        if (0) {\n            WARNING(\"DmConsumerSetStage"),
     # The firmware display stop request, from the libddk wrapper through the
     # scaler rule of the platform bus to the request sent to the firmware
     # driver, and the firmware kind of a controller.
@@ -682,6 +715,43 @@ mutations = {
     # The rules the platform bus gives the shared request handler, and what
     # the handler does with them (dependency/consumer/requests.c).
     # The rules hand PlatformWaitingReleaseCallback to the shared handler.
+    # The waiting state of a device (__WaitingStates in platform_bus_test.c).
+    "waiting-publish-ignores-owners": ("services/deviced/bus/platform/lifecycle/bus.c",
+        "        waiting = DmConsumerWaitingMark(&entry->Consumer, &bus->Lock, DmWaitingLogTrace);",
+        "        waiting = 0;"),
+    "waiting-publish-names-every-device": ("services/deviced/bus/platform/lifecycle/bus.c",
+        "&bus->Lock, DmWaitingLogTrace);",
+        "&bus->Lock, DmWaitingLogNotice);"),
+    "waiting-publish-late-owner-ignored": ("services/deviced/bus/platform/lifecycle/bus.c",
+        "    if (DmConsumerIsWaiting(&entry->Consumer, &bus->Lock)) {",
+        "    if (1) {"),
+    "waiting-publish-binds-waiting": ("services/deviced/bus/platform/lifecycle/bus.c",
+        "    if (DmConsumerIsWaiting(&entry->Consumer, &bus->Lock)) {",
+        "    if (0) {"),
+    "waiting-callback-during-removal": ("services/deviced/bus/platform/lifecycle/waiting.c",
+        "    if (bus->State != PlatformBusRemoving) {",
+        "    if (1) {"),
+    "waiting-report-counts-every-device": ("services/deviced/bus/platform/lifecycle/waiting.c",
+        "entry->Consumer.Binding == DmConsumerBindingWaiting && !entry->IsBus;",
+        "!entry->IsBus;"),
+    "waiting-mark-not-kept": ("services/deviced/dependency/consumer/waiting.c",
+        "    consumer->Binding = waiting ? DmConsumerBindingWaiting : DmConsumerBindingAllowed;",
+        "    consumer->Binding = DmConsumerBindingAllowed;"),
+    "waiting-read-always-held": ("services/deviced/dependency/consumer/waiting.c",
+        "    waiting = consumer->Binding == DmConsumerBindingWaiting;",
+        "    waiting = 1;"),
+    "waiting-release-without-owners": ("services/deviced/dependency/consumer/waiting.c",
+        "DmConsumerWaitingCheck(consumer, DmWaitingLogNone)",
+        "0"),
+    "waiting-release-unmarked-device": ("services/deviced/dependency/consumer/waiting.c",
+        "consumer->Binding != DmConsumerBindingWaiting || ",
+        ""),
+    "waiting-release-job-without-id": ("services/deviced/dependency/consumer/waiting.c",
+        "    if (deviceId == UUID_INVALID) {",
+        "    if (0) {"),
+    "waiting-release-keeps-mark": ("services/deviced/dependency/consumer/waiting.c",
+        "__BusName(consumer), consumer->Name);\n    consumer->Binding = DmConsumerBindingAllowed;",
+        "__BusName(consumer), consumer->Name);"),
     "platform-waiting-callback-skips": ("services/deviced/bus/platform/lifecycle/waiting.c",
         "        PlatformWaitingRelease(bus);", "        (void)bus;"),
     "platform-rules-no-kinds": ("services/deviced/bus/platform/requests/prepare.c",
@@ -709,8 +779,8 @@ mutations = {
         "        rules->ReleaseWaiting(rules->Bus);",
         "        DmDependencyLock();\n        rules->ReleaseWaiting(rules->Bus);\n        DmDependencyUnlock();"),
     "gate-idle-check-under-dependency-lock": ("services/deviced/dependency/consumer/prepare.c",
-        "        status = checks->CheckIdle(checks->Context, stage);",
-        "        DmDependencyLock();\n        status = checks->CheckIdle(checks->Context, stage);\n        DmDependencyUnlock();"),
+        "        inUse = checks->InUse(checks->Context);",
+        "        DmDependencyLock();\n        inUse = checks->InUse(checks->Context);\n        DmDependencyUnlock();"),
     "gate-prepare-dma-ignores-busy": ("services/deviced/bus/platform/requests/dma.c",
         "    if (DmConsumerIsBusy(&entry->Consumer)) {", "    if (0) {"),
     "gate-destroy-ignores-busy": ("services/deviced/bus/platform/lifecycle/bus.c",
@@ -747,11 +817,11 @@ mutations = {
         "    if (clients->Count == 0) {\n        WARNING(\"__FindFirmwareClient",
         "    if (0) {\n        WARNING(\"__FindFirmwareClient"),
     "stop-display-not-sent": ("services/deviced/dependency/controller/calls.c",
-        "    sent = ctt_firmware_stop_display(GetGrachtClient(), &msg.base, target->DeviceId);",
+        "    sent = ctt_firmware_stop_display(GetGrachtClient(), &request.Message.base, controller->Target.DeviceId);",
         "    sent = 0;"),
     "stop-display-lost-driver-kept": ("services/deviced/dependency/controller/calls.c",
-        "    status = __SendFirmwareStopDisplay(&controller->Target);\n    return DmControllerEndIfDriverLost(controller, status);",
-        "    return __SendFirmwareStopDisplay(&controller->Target);"),
+        "    return DmControllerEndIfDriverLost(request->Controller, status);",
+        "    return status;"),
     # The display stop waits DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS, every
     # other request DM_CONTROLLER_CALL_DEADLINE_MS.
     "stop-display-default-deadline": ("services/deviced/dependency/controller/calls.c",
@@ -785,6 +855,14 @@ mutations = {
         "        if (owner->Node != hostNode || owner->Kind != kind) {", "        if (owner->Node != hostNode) {"),
     # The HDMI nodes wait for a controller on the dvp node (__DvpControllerBoard
     # in platform_display_test.inc), on the Pi 4 tree with the display overlay.
+    # The I2C kind of a tree device, on the DDC controller of HDMI0.
+    "ddc-lookup-refuses-i2c": ("services/deviced/firmware/bindings/controllers.c",
+        "                                 DEVICE_CONTROLLER_I2C | DEVICE_CONTROLLER_PINS |",
+        "                                 DEVICE_CONTROLLER_PINS |"),
+    "ddc-enable-skips-owner": ("services/deviced/dependency/controller/controller.c",
+        "        status = DmI2cRegister(controller, &nodes);", "        status = OS_EOK;"),
+    "ddc-waiting-kind-unnamed": ("services/deviced/dependency/consumer/waiting.c",
+        "        case FdtPlatformI2c:    return \"I2C controller\";\n", ""),
     "dvp-kept-from-drivers": ("services/deviced/bus/platform/lifecycle/managed-nodes.c",
         "    \"brcm,brcmstb-reset\",\n", "    \"brcm,brcmstb-reset\",\n    \"brcm,brcm2711-dvp\",\n"),
     "dvp-waiting-ignores-reset": ("services/deviced/dependency/consumer/waiting.c",
@@ -863,6 +941,8 @@ PYTHON
                     parse-accepts-duplicates node-set-depth-unlimited node-set-depth-unchecked \
                     node-set-disabled-enabled node-set-parent-disabled-ignored node-set-wrong-parent \
                     node-set-malformed-kept node-set-no-reg-flag node-set-answers-version-1 \
+                    firmware-node-not-routed firmware-node-size-unchecked firmware-node-data-kept \
+                    firmware-node-of-tree-root firmware-node-offset-dropped firmware-node-needs-prepare \
                     firmware-node-depth-dropped read-sends-no-depth read-tree-depth-unchecked \
                     plan-refuses-phy-handle plan-refuses-phys plan-refuses-assigned-clocks plan-gpio-self-line plan-gpio-hog-decoded plan-gpio-disabled-node plan-gpio-short-depth \
                     plan-gpio-not-planned lines-owner-accepts-ended lines-acquire-no-user lines-release-keeps-user \
@@ -909,7 +989,7 @@ PYTHON
                     lease-gone-group-kept lost-not-in-table lost-without-gate lost-gate-never-ended lost-gate-skipped lost-refused-during-removal \
                     lost-controller-kept lost-lines-kept lost-preparation-kept lost-preparation-under-bus-lock \
                     lost-lines-stop-at-failure lost-lines-without-process lost-supply-choices-kept \
-                    lost-dma-ignored \
+                    lost-dma-ignored lost-lines-after-preparation stop-ignores-dma-lease stop-ignores-interrupt-lease stop-ignores-in-use \
                     min-rate-unsupported-passed min-rate-not-sent min-rate-read-instead \
                     min-rate-zero-accepted min-rate-before-prepare min-rate-not-routed \
                     min-rate-ddk-wrong-request min-rate-ddk-slower-accepted \
@@ -922,6 +1002,12 @@ PYTHON
                     acpi-clock-kind-accepted acpi-any-kind-found acpi-path-not-compared \
                     acpi-never-waits acpi-route-any-kind acpi-connect-no-user \
                     acpi-route-pin-not-sent acpi-idle-pin-kept \
+                    waiting-publish-ignores-owners waiting-publish-names-every-device \
+                    waiting-publish-late-owner-ignored waiting-publish-binds-waiting \
+                    waiting-callback-during-removal waiting-report-counts-every-device \
+                    waiting-mark-not-kept waiting-read-always-held \
+                    waiting-release-without-owners waiting-release-unmarked-device \
+                    waiting-release-job-without-id waiting-release-keeps-mark \
                     platform-waiting-callback-skips platform-rules-no-kinds \
                     enable-no-waiting-release stage-not-routed supply-not-routed \
                     gate-bus-lock-kept gate-idle-only-on-success gate-no-wakeup gate-no-wait \
@@ -930,6 +1016,7 @@ PYTHON
                     gate-destroy-ignores-busy \
                     owner-key-node-only owner-key-same-kind-twice owner-key-find-ignores-kind \
                     owner-key-users-ignore-kind owner-key-unregister-any-kind \
+                    ddc-lookup-refuses-i2c ddc-enable-skips-owner ddc-waiting-kind-unnamed \
                     dvp-kept-from-drivers dvp-waiting-ignores-reset dvp-waiting-ignores-clock \
                     dvp-enable-skips-reset dvp-enable-no-release \
                     board-range-not-grown board-range-shrinks board-range-page-rule-skipped \
@@ -944,7 +1031,7 @@ PYTHON
                 macro=CONTROLLERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             node-*) macro=NODE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             read-*|parse-*) macro=DDK_FIRMWARE_NODE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            firmware-node-depth-dropped) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            firmware-node-*) macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             plan-refuses-phy-handle)
                 macro=DEPENDENCIES_SOURCE; fixture=("$temporary/pi4-genet-reset.dtb" 0 pi4-genet-reset) ;;
             plan-refuses-phys|plan-refuses-assigned-clocks)
@@ -959,9 +1046,8 @@ PYTHON
             line-*) macro=CONSUMER_GPIO_LINE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             stop-running-clock) macro=CONTROLLER_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             call-ended-controller) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            no-hold-back) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            release-without-binding-job)
-                macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            no-hold-back|release-without-binding-job)
+                macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             unregister-ignores-clock-users)
                 macro=CONTROLLER_CLOCK_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             fixed-clock-zero-rate|fixed-clock-any-node|pins-without-default)
@@ -981,6 +1067,9 @@ PYTHON
             request-under-dependency-lock|enable-no-waiting-release|stage-not-routed|supply-not-routed)
                 macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-rules-*) macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            waiting-publish-*) macro=BUS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            waiting-callback-*|waiting-report-*) macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            waiting-*) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             platform-waiting-callback-skips) macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             gate-bus-lock-kept|gate-idle-only-on-success)
                 macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -1008,7 +1097,13 @@ PYTHON
             platform-lease-check-skipped|platform-line-flags-lost|lost-lines-stop-at-failure| \
             lost-lines-without-process)
                 macro=INTERRUPTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            stop-ignores-in-use) macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            lost-without-gate|lost-gate-never-ended|lost-gate-skipped|lost-controller-kept|lost-lines-kept| \
+            lost-preparation-kept|lost-preparation-under-bus-lock|lost-lines-after-preparation)
+                macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             lost-supply-choices-kept|lost-dma-ignored)
+                macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            stop-ignores-dma-lease|stop-ignores-interrupt-lease)
                 macro=PLATFORM_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             lost-*) macro=DEVICE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             min-rate-unsupported-passed)
@@ -1038,6 +1133,10 @@ PYTHON
             acpi-route-any-kind|acpi-connect-no-user|acpi-idle-pin-kept) macro=GPIO_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             acpi-route-pin-not-sent) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             owner-key-*) macro=DEPENDENCY_OWNERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            ddc-lookup-refuses-i2c) macro=CONTROLLERS_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            ddc-waiting-kind-unnamed)
+                macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/cm5-display.dtb" 0 cm5-display) ;;
+            ddc-*) macro=CONTROLLER_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
             dvp-kept-from-drivers)
                 macro=MANAGED_NODES_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
             dvp-waiting-*) macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;

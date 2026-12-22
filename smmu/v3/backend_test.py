@@ -235,6 +235,10 @@ def run_mutations(output):
          '    TRACE("__ProbeHardware: unit', '    id0 |= SMMUV3_IDR0_STAGE2;\n    TRACE("__ProbeHardware: unit'),
         ('require coherence', V3 / 'unit.c',
          '    TRACE("__ProbeHardware: unit', '    id0 |= SMMUV3_IDR0_COHERENT;\n    TRACE("__ProbeHardware: unit'),
+        ('reserve no device addresses', V3 / 'unit.c',
+         '.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS\n',
+         '.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS,\n        .ReservedRangeCount = 1,\n'
+         '        .ReservedRanges = { { 0xFEE00000ULL, 0xFEEFFFFFULL } }\n'),
         ('reject reserved command geometry', V3 / 'unit.c',
          'unit->CommandBits > 19U', 'false'),
         ('reject reserved event geometry', V3 / 'unit.c',

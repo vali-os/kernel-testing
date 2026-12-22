@@ -99,6 +99,16 @@ with tempfile.TemporaryDirectory(prefix='vali-socket-io-') as directory:
             'go on after a short stream send': (
                 'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
                 '        if (bytes_streamed < iov->iov_len) {\n            break;\n        }\n', ''),
+            'accept reads the local state of the socket': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '    if (sys_socket_accept(GetGrachtClient(), &msg.base, handle->ID) != 0) {',
+                '    if (((struct Socket*)handle->Payload)->Type == SOCK_DGRAM) {\n'
+                '        return OS_ENOTSUPPORTED;\n    }\n'
+                '    if (sys_socket_accept(GetGrachtClient(), &msg.base, handle->ID) != 0) {'),
+            'listen of a datagram socket reaches netd': (
+                'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
+                '    socket = handle->Payload;\n    if (socket->Type != SOCK_SEQPACKET && socket->Type != SOCK_STREAM) {',
+                '    socket = handle->Payload;\n    if (false) {'),
             'forget truncated address length': (
                 'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
                 'message->msg_name != NULL ? packet.addresslen : 0', 'addressBytes'),

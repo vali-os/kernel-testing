@@ -236,11 +236,11 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     CHECK(result.Map.Count == 1 && result.Map.Ranges[0].Length == 0x2000);
     // Static RP1 routing must be available before runtime startup. Reading it
     // cannot enable hardware or take the guard used by active preparation.
-    CHECK(inventory->State == Rp1BusStopped && usb0->Resources.DmaReferences == 0);
+    CHECK(inventory->State == Rp1BusStopped);
     CHECK(g_rp1ChildBusOperations.DescribeDma(usb0, &prepared) == OS_EOK);
     CHECK(prepared.AddressLimit == UINT64_MAX && prepared.HostId == 701);
     CHECK(memcmp(&prepared.Map, &result.Map, sizeof(result.Map)) == 0);
-    CHECK(inventory->State == Rp1BusStopped && usb0->Resources.DmaReferences == 0 && g_bcmWrites == writes);
+    CHECK(inventory->State == Rp1BusStopped && g_bcmWrites == writes);
     // DMA grants require a ready bus and keep its runtime available until
     // release. usb@300000 has an empty plan, so it needs no preparation.
     // usb@200000 names a pin state, so it is refused until its driver has
@@ -249,17 +249,12 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     CHECK(g_rp1ChildBusOperations.PrepareDma(usb1, UUID_INVALID, &prepared) == OS_EBUSY);
     inventory->State = Rp1BusRunning;
     CHECK(g_rp1ChildBusOperations.PrepareDma(usb0, UUID_INVALID, &prepared) == OS_EBUSY);
-    CHECK(usb0->Resources.DmaReferences == 0);
     CHECK(g_rp1ChildBusOperations.PrepareDma(usb1, UUID_INVALID, &prepared) == OS_EOK);
-    CHECK(usb1->Resources.DmaReferences == 1);
     CHECK(prepared.HostId == 701 && prepared.CachePolicy == result.CachePolicy);
     CHECK(memcmp(&prepared.Map, &result.Map, sizeof(result.Map)) == 0);
-    g_rp1ChildBusOperations.ReleaseDma(usb1);
-    CHECK(usb1->Resources.DmaReferences == 0);
     inventory->Runtime = &dmaRuntime;
     inventory->State = Rp1BusRemoving;
     CHECK(g_rp1ChildBusOperations.PrepareDma(usb1, UUID_INVALID, &prepared) == OS_EBUSY);
-    CHECK(usb1->Resources.DmaReferences == 0);
     inventory->Runtime = NULL;
     inventory->State = Rp1BusStopped;
 
@@ -276,7 +271,6 @@ __Rp1ConfiguredDma(const struct FdtPciHost* description)
     savedDescription = prepared;
     CHECK(g_rp1ChildBusOperations.DescribeDma(usb0, &prepared) == OS_ENOTSUPPORTED);
     CHECK(!memcmp(&prepared, &savedDescription, sizeof(prepared)));
-    CHECK(usb0->Resources.DmaReferences == 0);
     CHECK(g_rp1ChildBusOperations.PrepareDma(usb0, UUID_INVALID, &prepared) == OS_ENOTSUPPORTED);
     parent.Handler->Destroy(parent.Attachment);
     CHECK(PciHostDestroy(host) == OS_EOK);

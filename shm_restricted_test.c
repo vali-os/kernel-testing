@@ -360,6 +360,16 @@ MSSync(
 {
 }
 
+// Only the mapping of a program loader needs this, and no test here has one.
+void
+ArchMmuSyncCode(
+    _In_ MemorySpace_t* space,
+    _In_ vaddr_t        address,
+    _In_ size_t         length)
+{
+    abort();
+}
+
 oserr_t
 ArchMmuSetVirtualPages(
     _In_ MemorySpace_t* space,

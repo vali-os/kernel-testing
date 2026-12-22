@@ -427,6 +427,7 @@ __OpenDescriptors(int count)
                 break;
         }
         CHECK(handle != NULL);
+        stdio_handle_release(handle);
     }
     g_expectedPriorityCloses = priority;
     return priority;
@@ -475,6 +476,7 @@ main(int argc, char** argv)
             CHECK(stdio_handle_create(-1, 0, 0, NULL_SIGNATURE, NULL, &handle) == 0);
             stdio_handle_set_shared(handle);
             g_stuckIod = handle->IOD;
+            stdio_handle_release(handle);
         }
 
         if (strcmp(argv[1], "exit") == 0 || strcmp(argv[1], "exit-stuck") == 0) {
@@ -534,7 +536,9 @@ main(int argc, char** argv)
     CHECK(stdio_handle_clone(stdio_handle_get(STDOUT_FILENO), &copy) == 0);
     CHECK(copy->Ops == stdio_handle_get(STDOUT_FILENO)->Ops);
     CHECK(write(copy->IOD, "copy", 4) == 4);
-    CHECK(close(copy->IOD) == 0);
+    iod = copy->IOD;
+    stdio_handle_release(copy);
+    CHECK(close(iod) == 0);
     CHECK(stdio_handle_get(STDOUT_FILENO) != NULL);
 
     // Leave something in the stdout buffer for the exit handler to flush.

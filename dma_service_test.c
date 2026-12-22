@@ -24,6 +24,7 @@
 // open (__BindWithContext).
 #define DMA_BOUND_REAL_SHM
 #include "dma_attachment_support.inc"
+#include <sanitizer/asan_interface.h>
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -222,7 +223,9 @@ static DmDmaDescription_t g_testRoutes[TEST_DEVICE_COUNT];
 // What __Describe answers per device. OS_EOK gives the route in g_testRoutes.
 static oserr_t g_describeStatus[TEST_DEVICE_COUNT];
 static unsigned int g_prepares;
-static unsigned int g_releases;
+// The DMA uses that __Prepare granted. A grant whose lease is no longer counted
+// in DmaLeases was released (__LeasesReleased).
+static unsigned int g_grants;
 static bool g_subscription;
 static unsigned int g_describes;
 static oserr_t g_queueCreateStatus;
@@ -346,14 +349,31 @@ static oserr_t __Describe(void* context, DmDmaDescription_t* description)
 }
 static oserr_t __Prepare(void* context, uuid_t principal, DmDmaDescription_t* description)
 {
+    unsigned int index = (unsigned int)(uintptr_t)context;
+    oserr_t      status;
     assert(principal != UUID_INVALID);
+    // The lease is counted before the bus is asked (__DevicePrepareDma).
+    assert(DmDeviceDmaInUse(index));
     g_prepares++;
-    return __Describe(context, description);
+    status = __Describe(context, description);
+    if (status == OS_EOK) {
+        g_grants++;
+    }
+    return status;
 }
-static void __Release(void* context)
-{ (void)context; g_releases++; }
+// The number of granted leases that the DMA service has released again, read
+// from the lease counts of the registry.
+static unsigned int __LeasesReleased(void)
+{
+    unsigned int held = 0;
+    for (unsigned int i = 0; i < TEST_DEVICE_COUNT; i++) {
+        held += g_testDevices[i].DmaLeases;
+    }
+    assert(held <= g_grants);
+    return g_grants - held;
+}
 static const DmDeviceBusOperations_t g_testOperations = {
-    .DescribeDma = __Describe, .PrepareDma = __Prepare, .ReleaseDma = __Release
+    .DescribeDma = __Describe, .PrepareDma = __Prepare
 };
 
 // A device without a DMA route (OS_ENOTSUPPORTED from DescribeDma, as the
@@ -441,11 +461,13 @@ static void __TestRegistration(void)
     assert(__FindDmaDevice(1)->RouteState == DmDmaRouteUnavailable && g_manager->Registry.Attachments.count == 0);
     assert(DmDmaRegisterDevice(2) == OS_EOK);
     entry = __FindDmaDevice(2);
+    // Only a translated route has a domain record.
+    assert(__FindDmaDevice(1)->Domain == NULL && entry->Domain == NULL);
     first = entry->Id;
     native = __FindTestAttachment(g_manager, first.Value);
     assert(native != NULL && native->Configuration.AddressLimit == 0x2fff);
     assert(DmDmaRegisterDevice(2) == OS_EOK && entry->Id.Value == first.Value);
-    assert(g_manager->Registry.Attachments.count == 1 && g_prepares == 0 && g_releases == 0);
+    assert(g_manager->Registry.Attachments.count == 1 && g_prepares == 0 && __LeasesReleased() == 0);
     g_failAllocation = 0;
     assert(DmDmaRegisterDevice(3) == OS_EOOM);
     assert(__FindDmaDevice(3)->Id.Value == 0);
@@ -497,7 +519,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     uint64_t principal = driver->GlobalHandleID;
     struct gracht_message message = { 0 };
     unsigned int prepares = g_prepares;
-    unsigned int releases = g_releases;
+    unsigned int releases = __LeasesReleased();
 
     g_testDevices[1].State = DmDeviceNoDriver;
     g_testDevices[2].State = DmDeviceNoDriver;
@@ -524,7 +546,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
     assert(DmDmaBind(principal, 2, 1, &result, &flags) == OS_EOOM);
     g_failAllocation = -1;
     assert(entry->Binding.Lease == NULL && entry->Binding.RequestId == 0);
-    assert(g_prepares == prepares + 1 && g_releases == releases + 1);
+    assert(g_prepares == prepares + 1 && __LeasesReleased() == releases + 1);
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaCheckControlLocked(2, principal) == OS_ECANCELLED);
     usched_mtx_unlock(&g_dmDmaLock);
@@ -593,7 +615,7 @@ static void __TestBinding(MSContextSecurity_t* service, MSContextSecurity_t* dri
 // The DMA step of the cleanup after a driver's process has ended
 // (DmDmaForgetDriver, called by DmDeviceDriverLost). While the binding handle
 // is open the lease is held, and the saved binding stays. Once the kernel's
-// idle event is read, the lease is released through the bus's ReleaseDma, and
+// idle event is read, the lease is released, and
 // the saved principal, request ID and result are cleared. The next driver of
 // the device may then bind it, even with the same request ID.
 static void __TestForgetDriver(MSContextSecurity_t* service, MSContextSecurity_t* driver,
@@ -613,7 +635,7 @@ static void __TestForgetDriver(MSContextSecurity_t* service, MSContextSecurity_t
     assert(DmDmaRegisterDevice(2) == OS_EOK);
     entry = __FindDmaDevice(2);
     assert(DmDmaBind(principal, 2, 5, &result, &flags) == OS_EOK && entry->Binding.Lease != NULL);
-    releases = g_releases;
+    releases = __LeasesReleased();
 
     // The driver has ended, and its device turns new requests away. The
     // binding handle is not closed yet.
@@ -621,7 +643,7 @@ static void __TestForgetDriver(MSContextSecurity_t* service, MSContextSecurity_t
     assert(DmDmaForgetDriver(2, principal) == OS_EBUSY);
     assert(entry->Binding.Lease != NULL && entry->Binding.Principal == principal);
     assert(entry->Binding.RequestId == 5 && entry->Binding.Result.Generation == result.Generation);
-    assert(g_releases == releases && g_testDevices[2].DmaLeases == 1);
+    assert(__LeasesReleased() == releases && g_testDevices[2].DmaLeases == 1);
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EPERMISSIONS);
     usched_mtx_unlock(&g_dmDmaLock);
@@ -630,7 +652,7 @@ static void __TestForgetDriver(MSContextSecurity_t* service, MSContextSecurity_t
     // included, so the answer says that waiting cannot help.
     entry->Host->State = DmDmaHostStopUnsupported;
     assert(DmDmaForgetDriver(2, principal) == OS_ENOTSUPPORTED);
-    assert(entry->Binding.Lease != NULL && entry->Binding.Principal == principal && g_releases == releases);
+    assert(entry->Binding.Lease != NULL && entry->Binding.Principal == principal && __LeasesReleased() == releases);
     entry->Host->State = DmDmaHostReady;
 
     // The kernel closes the handles of the dead process, which queues the
@@ -640,12 +662,12 @@ static void __TestForgetDriver(MSContextSecurity_t* service, MSContextSecurity_t
     g_current = service;
     __Drain();
     assert(DmDmaForgetDriver(2, principal) == OS_EOK);
-    assert(entry->Binding.Lease == NULL && g_releases == releases + 1 && g_testDevices[2].DmaLeases == 0);
+    assert(entry->Binding.Lease == NULL && __LeasesReleased() == releases + 1 && g_testDevices[2].DmaLeases == 0);
     assert(entry->Binding.Principal == 0 && entry->Binding.RequestId == 0);
     assert(entry->Binding.Result.Handle == UUID_INVALID && entry->Binding.Result.Generation == 0);
     assert(!entry->Binding.Idle);
     // A second look finds nothing left to do.
-    assert(DmDmaForgetDriver(2, principal) == OS_EOK && g_releases == releases + 1);
+    assert(DmDmaForgetDriver(2, principal) == OS_EOK && __LeasesReleased() == releases + 1);
 
     // The device gets the next driver.
     g_testDevices[2].State = DmDeviceNoDriver;
@@ -697,7 +719,7 @@ static void __TestLateLeaseRelease(MSContextSecurity_t* service, MSContextSecuri
     assert(DmDmaRegisterDevice(2) == OS_EOK);
     entry = __FindDmaDevice(2);
     assert(DmDmaBind(principal, 2, 7, &result, &flags) == OS_EOK && entry->Binding.Lease != NULL);
-    releases = g_releases;
+    releases = __LeasesReleased();
 
     // The driver is still bound when its binding goes idle. The lease goes,
     // and the saved binding stays, so no other driver can bind meanwhile.
@@ -707,7 +729,7 @@ static void __TestLateLeaseRelease(MSContextSecurity_t* service, MSContextSecuri
     __Drain();
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaDrainEventsLocked() == OS_EOK);
-    assert(entry->Binding.Lease == NULL && g_releases == releases + 1);
+    assert(entry->Binding.Lease == NULL && __LeasesReleased() == releases + 1);
     assert(entry->Binding.Principal == principal && entry->Binding.RequestId == 7);
     assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EPERMISSIONS);
     usched_mtx_unlock(&g_dmDmaLock);
@@ -734,7 +756,7 @@ static void __TestLateLeaseRelease(MSContextSecurity_t* service, MSContextSecuri
     __Drain();
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaDrainEventsLocked() == OS_EOK);
-    assert(entry->Binding.Lease == NULL && g_releases == releases + 2);
+    assert(entry->Binding.Lease == NULL && __LeasesReleased() == releases + 2);
     assert(entry->Binding.Principal == 0 && entry->Binding.RequestId == 0);
     assert(entry->Binding.Result.Generation == 0);
     assert(DmDmaCheckAssignmentLocked(2, nextPrincipal) == OS_EOK);
@@ -748,7 +770,8 @@ static void __TestLateLeaseRelease(MSContextSecurity_t* service, MSContextSecuri
 }
 
 // Gives devices 4 and 5 the translated routes a PCI function on segment 2
-// would get. Their requester IDs are 03:02.0 and 03:03.0.
+// would get. Their requester IDs are 03:02.0 and 03:03.0, behind the bridge
+// 01:01.0 on root bus 1.
 static void __SetTranslatedRoutes(void)
 {
     unsigned int i;
@@ -762,6 +785,7 @@ static void __SetTranslatedRoutes(void)
         g_testRoutes[i] = (DmDmaDescription_t) {
             .HostId = 1, .RouteKind = DmDmaRouteKindTranslated, .AddressLimit = 0x2fff,
             .CachePolicy = DmDmaCacheCoherent, .Segment = 2, .RequesterId = 0x0300 | ((i - 2) << 3),
+            .RootBus = 1, .PathLength = 2, .Path = { 0x08, (uint8_t)((i - 2) << 3) },
             .RootWindowCount = 2, .RootWindows = {
                 { .Space = PciAddressMemory32, .BusBase = 0x10000000, .PhysicalBase = 0x10000000,
                   .Length = 0x1000000 },
@@ -778,6 +802,36 @@ static void __RemoveTestDevice(uuid_t device)
     g_testDevices[device].State = DmDeviceNoDriver;
 }
 
+// Tells whether deviced has freed a domain record. The runner always builds
+// with AddressSanitizer, which marks freed memory as unusable. Ask right after
+// the removal, before the memory can be used again.
+static bool __DomainRecordIsFreed(const DmDmaDomain_t* domain)
+{ return __asan_address_is_poisoned(domain) != 0; }
+
+// The domain record is made with the device record, before the kernel is asked
+// for a domain. An invalid route never gets as far as the kernel, so its record
+// stays as it was made. Removing the device frees it without a destroy.
+static void __TestDomainRecordBeforeCreate(void)
+{
+    DmDmaAttachment_t* entry;
+    DmDmaDomain_t* domain;
+    unsigned int creates = g_domainCalls.Creates;
+    unsigned int destroys = g_domainCalls.Destroys;
+
+    __SetTranslatedRoutes();
+    g_testRoutes[5].RequesterId = 0x10318;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    entry = __FindDmaDevice(5);
+    assert(entry->RouteState == DmDmaRouteReady && entry->Domain != NULL);
+    domain = entry->Domain;
+    assert(domain->State == DmDmaDomainNotCreated && domain->Members == 1 && domain->Id.Value == 0);
+    assert(g_domainCalls.Creates == creates);
+
+    __RemoveTestDevice(5);
+    assert(__DomainRecordIsFreed(domain) && g_domainCalls.Destroys == destroys);
+    __SetTranslatedRoutes();
+}
+
 // A direct route never reaches the domain calls. A translated route creates a
 // domain with exactly one requester and one device, then registers the device
 // into it with the host as reset group.
@@ -786,6 +840,7 @@ static void __TestTranslatedRegistration(void)
     static const OSDmaRequester_t noRequester = { 0 };
     static const struct PciAddressWindow noWindow = { 0 };
     DmDmaAttachment_t* entry;
+    DmDmaDomain_t* record;
     OSDmaDomainId_t domain;
     unsigned int i;
 
@@ -802,7 +857,13 @@ static void __TestTranslatedRegistration(void)
     assert(g_domainCalls.LastCreate.Requesters[0].Kind == DMA_REQUESTER_PCI);
     assert(g_domainCalls.LastCreate.Requesters[0].Segment == 2);
     assert(g_domainCalls.LastCreate.Requesters[0].Id == 0x0310);
-    assert(g_domainCalls.LastCreate.Requesters[0].Reserved == 0);
+    assert(g_domainCalls.LastCreate.Requesters[0].RootBus == 1);
+    assert(g_domainCalls.LastCreate.Requesters[0].PathLength == 2);
+    assert(!memcmp(g_domainCalls.LastCreate.Requesters[0].Path, g_testRoutes[4].Path, DMA_PCI_PATH_MAX));
+    assert(g_domainCalls.LastCreate.Requesters[0].Path[0] == 0x08);
+    assert(g_domainCalls.LastCreate.Requesters[0].Path[1] == 0x10);
+    assert(g_domainCalls.LastCreate.Requesters[0].Reserved[0] == 0);
+    assert(g_domainCalls.LastCreate.Requesters[0].Reserved[1] == 0);
     assert(g_domainCalls.LastCreate.Devices[0] == 4);
     for (i = 1; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
         assert(!memcmp(&g_domainCalls.LastCreate.Requesters[i], &noRequester, sizeof(noRequester)));
@@ -814,17 +875,18 @@ static void __TestTranslatedRegistration(void)
     for (i = 2; i < DMA_DOMAIN_MAX_WINDOWS; i++) {
         assert(!memcmp(&g_domainCalls.LastCreate.Windows[i], &noWindow, sizeof(noWindow)));
     }
-    assert(entry->DomainId.Value != 0 && entry->Id.Value != 0);
+    assert(entry->Domain->Id.Value != 0 && entry->Id.Value != 0);
+    assert(entry->Domain->State == DmDmaDomainCreated && entry->Domain->Members == 1);
     assert(g_domainCalls.LastRegister.Version == DMA_ATTACHMENT_VERSION);
     assert(g_domainCalls.LastRegister.Device == 4 && g_domainCalls.LastRegister.ResetGroup == 1);
-    assert(g_domainCalls.LastRegister.Domain.Value == entry->DomainId.Value);
+    assert(g_domainCalls.LastRegister.Domain.Value == entry->Domain->Id.Value);
     assert(g_domainCalls.LastRegister.AddressLimit == 0x2fff);
     assert(__FindTestAttachment(g_manager, entry->Id.Value) != NULL);
-    domain = entry->DomainId;
+    domain = entry->Domain->Id;
 
     // A registered device is not registered again.
     assert(DmDmaRegisterDevice(4) == OS_EOK);
-    assert(g_domainCalls.Creates == 1 && g_domainCalls.Registers == 1 && entry->DomainId.Value == domain.Value);
+    assert(g_domainCalls.Creates == 1 && g_domainCalls.Registers == 1 && entry->Domain->Id.Value == domain.Value);
 
     // A failed step 2 keeps the domain. The retry repeats only step 2, in the
     // same domain, because a second create would find the requester taken.
@@ -832,29 +894,35 @@ static void __TestTranslatedRegistration(void)
     assert(DmDmaRegisterDevice(5) == OS_EOOM);
     entry = __FindDmaDevice(5);
     assert(g_domainCalls.Creates == 2 && g_domainCalls.Registers == 2);
-    assert(entry->DomainId.Value != 0 && entry->DomainId.Value != domain.Value && entry->Id.Value == 0);
+    assert(entry->Domain->Id.Value != 0 && entry->Domain->Id.Value != domain.Value && entry->Id.Value == 0);
+    assert(entry->Domain->State == DmDmaDomainCreated && entry->Domain->Members == 1);
+    record = entry->Domain;
     assert(g_domainCalls.LastCreate.Requesters[0].Id == 0x0318 && g_domainCalls.LastCreate.Devices[0] == 5);
-    domain = entry->DomainId;
+    domain = entry->Domain->Id;
     g_domainCalls.RegisterStatus = OS_EOK;
     assert(DmDmaRegisterDevice(5) == OS_EOK);
     assert(g_domainCalls.Creates == 2 && g_domainCalls.Registers == 3);
-    assert(g_domainCalls.LastRegister.Domain.Value == domain.Value && entry->DomainId.Value == domain.Value);
+    assert(g_domainCalls.LastRegister.Domain.Value == domain.Value && entry->Domain->Id.Value == domain.Value);
+    assert(entry->Domain == record && record->State == DmDmaDomainCreated && record->Members == 1);
     assert(entry->Id.Value != 0 && entry->Host->Devices == 2);
 
     // Removal takes the attachment away first and destroys the domain after it.
     __RemoveTestDevice(5);
     assert(g_domainCalls.Destroys == 1 && g_domainCalls.LastDestroy.Value == domain.Value);
     assert(!g_domainCalls.AttachmentLiveAtDestroy && g_dmDmaState.Hosts->Devices == 1);
+    assert(__DomainRecordIsFreed(record));
 
     // A destroy that fails is logged as an error with the domain ID, and the
     // record is removed anyway. The last device of the host frees its record.
-    domain = __FindDmaDevice(4)->DomainId;
+    record = __FindDmaDevice(4)->Domain;
+    domain = record->Id;
     g_domainCalls.DestroyStatus = OS_EBUSY;
     g_errors = 0;
     __RemoveTestDevice(4);
     g_domainCalls.DestroyStatus = OS_EOK;
     assert(g_domainCalls.Destroys == 2 && g_domainCalls.LastDestroy.Value == domain.Value);
     assert(g_errors == 1 && strstr(g_lastError, "device 4 domain") != NULL);
+    assert(__DomainRecordIsFreed(record));
     assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL);
 
     // A record with a domain but no attachment still destroys the domain, and
@@ -862,7 +930,7 @@ static void __TestTranslatedRegistration(void)
     g_domainCalls.RegisterStatus = OS_EINVALPARAMS;
     assert(DmDmaRegisterDevice(4) == OS_EINVALPARAMS);
     g_domainCalls.RegisterStatus = OS_EOK;
-    domain = __FindDmaDevice(4)->DomainId;
+    domain = __FindDmaDevice(4)->Domain->Id;
     assert(domain.Value != 0 && __FindDmaDevice(4)->Id.Value == 0);
     i = g_manager->Registry.Attachments.count;
     __RemoveTestDevice(4);
@@ -876,8 +944,10 @@ static void __TestTranslatedRegistration(void)
 static void __ExpectDomainRefused(oserr_t status, bool lastOfHost)
 {
     DmDmaAttachment_t* entry;
+    DmDmaDomain_t* domain;
     unsigned int creates = g_domainCalls.Creates;
     unsigned int registers = g_domainCalls.Registers;
+    unsigned int destroys = g_domainCalls.Destroys;
     char code[16];
 
     if (!lastOfHost) {
@@ -891,7 +961,11 @@ static void __ExpectDomainRefused(oserr_t status, bool lastOfHost)
     g_domainCalls.CreateStatus = OS_EOK;
     entry = __FindDmaDevice(5);
     assert(entry != NULL && entry->RouteState == DmDmaRouteUnavailable && entry->Host == NULL);
-    assert(entry->DomainId.Value == 0 && entry->Id.Value == 0);
+    // The device keeps its domain record, which remembers the refusal.
+    assert(entry->Domain != NULL);
+    domain = entry->Domain;
+    assert(domain->State == DmDmaDomainRefused && domain->Members == 1);
+    assert(entry->Domain->Id.Value == 0 && entry->Id.Value == 0);
     assert(g_domainCalls.Creates == creates + 1 && g_domainCalls.Registers == registers);
     snprintf(code, sizeof(code), ": %u", status);
     assert(g_warnings == 1 && strstr(g_lastWarning, "device 5 gets no DMA") != NULL);
@@ -908,8 +982,13 @@ static void __ExpectDomainRefused(oserr_t status, bool lastOfHost)
         assert(DmDmaRegisterDevice(4) == OS_EOK && g_dmDmaState.Hosts->Devices == 1);
     }
     assert(__FindDmaDevice(4)->Id.Value != 0);
+    assert(entry->Domain == domain && domain->State == DmDmaDomainRefused);
+
+    // The kernel has no domain for device 5, so there is none to destroy.
     __RemoveTestDevice(5);
+    assert(__DomainRecordIsFreed(domain) && g_domainCalls.Destroys == destroys);
     __RemoveTestDevice(4);
+    assert(g_domainCalls.Destroys == destroys + 1);
     assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL);
 }
 
@@ -917,7 +996,9 @@ static void __TestTranslatedRefusals(void)
 {
     static const oserr_t refusals[] = { OS_ENOTSUPPORTED, OS_ENOENT, OS_ETIMEOUT, OS_EBUSY };
     DmDmaAttachment_t* entry;
+    DmDmaDomain_t* domain;
     unsigned int creates;
+    unsigned int destroys;
     unsigned int i;
 
     __SetTranslatedRoutes();
@@ -933,11 +1014,25 @@ static void __TestTranslatedRefusals(void)
     assert(DmDmaRegisterDevice(5) == OS_EOOM);
     g_domainCalls.CreateStatus = OS_EOK;
     entry = __FindDmaDevice(5);
-    assert(entry->RouteState == DmDmaRouteReady && entry->DomainId.Value == 0 && entry->Id.Value == 0);
+    assert(entry->RouteState == DmDmaRouteReady && entry->Domain->Id.Value == 0 && entry->Id.Value == 0);
+    domain = entry->Domain;
+    assert(domain->State == DmDmaDomainNotCreated && domain->Members == 1);
     assert(entry->Host != NULL && entry->Host->Devices == 1 && g_domainCalls.Creates == creates + 1);
     assert(DmDmaRegisterDevice(5) == OS_EOK && g_domainCalls.Creates == creates + 2);
-    assert(entry->DomainId.Value != 0 && entry->Id.Value != 0);
+    assert(entry->Domain->Id.Value != 0 && entry->Id.Value != 0);
+    assert(entry->Domain == domain && domain->State == DmDmaDomainCreated && domain->Members == 1);
     __RemoveTestDevice(5);
+
+    // A device can be removed before its domain was created. There is nothing
+    // to destroy then.
+    destroys = g_domainCalls.Destroys;
+    g_domainCalls.CreateStatus = OS_EOOM;
+    assert(DmDmaRegisterDevice(5) == OS_EOOM);
+    g_domainCalls.CreateStatus = OS_EOK;
+    domain = __FindDmaDevice(5)->Domain;
+    assert(domain->State == DmDmaDomainNotCreated);
+    __RemoveTestDevice(5);
+    assert(__DomainRecordIsFreed(domain) && g_domainCalls.Destroys == destroys);
 
     // Each kind is checked for what it needs before the kernel is called. A
     // translated route has no ranges, is coherent and has a 16-bit requester ID.
@@ -950,15 +1045,181 @@ static void __TestTranslatedRefusals(void)
     assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
     __RemoveTestDevice(5);
     g_testRoutes[5].CachePolicy = DmDmaCacheCoherent;
-    g_testRoutes[5].RequesterId = 0x10000;
+    g_testRoutes[5].RequesterId = 0x10318;
     assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
     __RemoveTestDevice(5);
     g_testRoutes[5].RequesterId = 0x0318;
     assert(g_domainCalls.Creates == creates && g_dmDmaState.Hosts == NULL);
 }
 
+// Removing a device whose domain exists in the kernel needs a manager that is
+// Ready. Otherwise every record is kept, and the removal can be tried again. A
+// domain record without a domain in the kernel does not need the manager.
+static void __TestDomainRemovalWithoutManager(void)
+{
+    static const oserr_t failures[] = { OS_EOOM, OS_ENOENT };
+    DmDmaAttachment_t* entry;
+    DmDmaDomain_t* domain;
+    OSDmaDomainId_t id;
+    unsigned int destroys = g_domainCalls.Destroys;
+    unsigned int i;
+
+    // Step 2 fails, so device 4 has a domain and no attachment.
+    __SetTranslatedRoutes();
+    g_domainCalls.RegisterStatus = OS_EOOM;
+    assert(DmDmaRegisterDevice(4) == OS_EOOM);
+    g_domainCalls.RegisterStatus = OS_EOK;
+    entry = __FindDmaDevice(4);
+    domain = entry->Domain;
+    id = domain->Id;
+
+    g_testDevices[4].State = DmDeviceRemoving;
+    g_dmDmaState.ManagerState = DmDmaManagerUnavailable;
+    assert(DmDmaRemoveDevice(4) == OS_ECANCELLED);
+    assert(__FindDmaDevice(4) == entry && entry->Domain == domain && entry->Host->Devices == 1);
+    assert(!__DomainRecordIsFreed(domain) && domain->State == DmDmaDomainCreated && domain->Members == 1);
+    assert(domain->Id.Value == id.Value && g_domainCalls.Destroys == destroys);
+    g_dmDmaState.ManagerState = DmDmaManagerReady;
+    __RemoveTestDevice(4);
+    assert(__DomainRecordIsFreed(domain));
+    assert(g_domainCalls.Destroys == destroys + 1 && g_domainCalls.LastDestroy.Value == id.Value);
+
+    // The record is NotCreated after OS_EOOM and Refused after OS_ENOENT.
+    for (i = 0; i < SIZEOF_ARRAY(failures); i++) {
+        g_domainCalls.CreateStatus = failures[i];
+        assert(DmDmaRegisterDevice(5) == (failures[i] == OS_ENOENT ? OS_EOK : failures[i]));
+        g_domainCalls.CreateStatus = OS_EOK;
+        domain = __FindDmaDevice(5)->Domain;
+        assert(domain->State == (failures[i] == OS_ENOENT ? DmDmaDomainRefused : DmDmaDomainNotCreated));
+        g_dmDmaState.ManagerState = DmDmaManagerUnavailable;
+        __RemoveTestDevice(5);
+        g_dmDmaState.ManagerState = DmDmaManagerReady;
+        assert(__DomainRecordIsFreed(domain) && g_domainCalls.Destroys == destroys + 1);
+    }
+    assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL);
+}
+
+// Only the last device to leave a domain record destroys the domain. deviced
+// never makes a record with two members yet, so the second one is made here.
+static void __TestLastMemberDestroysDomain(void)
+{
+    DmDmaAttachment_t second = { .Device = 5 };
+    DmDmaDomain_t* domain;
+    OSDmaDomainId_t id;
+    unsigned int destroys = g_domainCalls.Destroys;
+
+    __SetTranslatedRoutes();
+    assert(DmDmaRegisterDevice(4) == OS_EOK);
+    domain = __FindDmaDevice(4)->Domain;
+    id = domain->Id;
+    second.Domain = domain;
+    domain->Members++;
+
+    __RemoveTestDevice(4);
+    assert(!__DomainRecordIsFreed(domain) && g_domainCalls.Destroys == destroys);
+    assert(domain->State == DmDmaDomainCreated && domain->Members == 1 && domain->Id.Value == id.Value);
+
+    usched_mtx_lock(&g_dmDmaLock);
+    __LeaveDmaDomain(&second);
+    usched_mtx_unlock(&g_dmDmaLock);
+    assert(second.Domain == NULL && __DomainRecordIsFreed(domain));
+    assert(g_domainCalls.Destroys == destroys + 1 && g_domainCalls.LastDestroy.Value == id.Value);
+}
+
+// Device 5 has a route with a wrong PCI path. It is refused before the kernel
+// is asked for a domain or an attachment. Restores the valid routes.
+static void __ExpectPathRefused(void)
+{
+    unsigned int creates = g_domainCalls.Creates;
+
+    g_errors = 0;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    assert(g_errors == 1 && strstr(g_lastError, "device 5 has an invalid route") != NULL);
+    assert(g_domainCalls.Creates == creates && __FindDmaDevice(5)->Id.Value == 0);
+    __RemoveTestDevice(5);
+    __SetTranslatedRoutes();
+}
+
+// The PCI path of a route, checked with the rules of the kernel. A translated
+// PCI route needs one, and every other route must not have one.
+static void __TestTranslatedPaths(void)
+{
+    static const DmDmaDescription_t direct = {
+        .HostId = 1, .AddressLimit = 0x2fff, .CachePolicy = DmDmaCacheCoherent,
+        .Map = { .Count = 1, .Ranges = {{ .PhysicalBase = 0x1000, .DeviceBase = 0x2000, .Length = 0x1000 }} }
+    };
+    static const DmDmaDescription_t deviceTree = {
+        .HostId = 1, .RouteKind = DmDmaRouteKindTranslated, .RequesterKind = DmDmaRequesterDeviceTree,
+        .RequesterId = 0x100, .AddressLimit = UINT64_MAX, .CachePolicy = DmDmaCacheCoherent
+    };
+    const DmDmaDescription_t* others[] = { &direct, &deviceTree };
+    DmDmaDescription_t*       route = &g_testRoutes[5];
+    unsigned int              i;
+
+    __SetTranslatedRoutes();
+
+    // The length and the unused steps.
+    route->PathLength = 0;
+    memset(route->Path, 0, sizeof(route->Path));
+    __ExpectPathRefused();
+    route->PathLength = DMA_PCI_PATH_MAX + 1;
+    __ExpectPathRefused();
+    route->Path[2] = 0x08;
+    __ExpectPathRefused();
+    route->Path[DMA_PCI_PATH_MAX - 1] = 0x08;
+    __ExpectPathRefused();
+
+    // The last step is the function 03:03.0. Behind a bridge it is not on the
+    // root bus, and without a bridge it is.
+    route->Path[1] = 0x10;
+    __ExpectPathRefused();
+    route->RootBus = 3;
+    __ExpectPathRefused();
+    route->PathLength = 1;
+    route->Path[0] = 0x18;
+    route->Path[1] = 0;
+    __ExpectPathRefused();
+
+    // The function on root bus 3, and behind as many bridges as a path holds.
+    route->RootBus = 3;
+    route->PathLength = 1;
+    route->Path[0] = 0x18;
+    route->Path[1] = 0;
+    assert(DmDmaRegisterDevice(5) == OS_EOK);
+    assert(g_domainCalls.LastCreate.Requesters[0].RootBus == 3);
+    assert(g_domainCalls.LastCreate.Requesters[0].PathLength == 1);
+    __RemoveTestDevice(5);
+    __SetTranslatedRoutes();
+    for (i = 0; i < DMA_PCI_PATH_MAX - 1; i++) {
+        route->Path[i] = (uint8_t)(0x20 + i);
+    }
+    route->Path[DMA_PCI_PATH_MAX - 1] = 0x18;
+    route->PathLength = DMA_PCI_PATH_MAX;
+    assert(DmDmaRegisterDevice(5) == OS_EOK);
+    assert(!memcmp(g_domainCalls.LastCreate.Requesters[0].Path, route->Path, DMA_PCI_PATH_MAX));
+    __RemoveTestDevice(5);
+
+    // A direct route and a Device Tree route leave every field at zero.
+    for (i = 0; i < SIZEOF_ARRAY(others); i++) {
+        *route = *others[i];
+        assert(DmDmaRegisterDevice(5) == OS_EOK);
+        __RemoveTestDevice(5);
+        *route = *others[i];
+        route->RootBus = 1;
+        __ExpectPathRefused();
+        *route = *others[i];
+        route->PathLength = 1;
+        __ExpectPathRefused();
+        *route = *others[i];
+        route->Path[DMA_PCI_PATH_MAX - 1] = 1;
+        __ExpectPathRefused();
+    }
+    assert(g_dmDmaState.Hosts == NULL);
+}
+
 // __SameDmaDescription decides whether a route changed between registration
-// and binding. The kind, the segment and the requester ID are part of it.
+// and binding. The kind, the segment, the requester ID and the PCI path are
+// part of it.
 static void __TestTranslatedDescriptionChanges(void)
 {
     DmDmaDescription_t left;
@@ -976,6 +1237,24 @@ static void __TestTranslatedDescriptionChanges(void)
     right = left;
     right.RouteKind = DmDmaRouteKindDirect;
     assert(!__SameDmaDescription(&left, &right));
+
+    // The domain was built with the saved PCI path, so another path makes
+    // another route. Unused steps do not count.
+    right = left;
+    right.RootBus++;
+    assert(!__SameDmaDescription(&left, &right));
+    right = left;
+    right.PathLength++;
+    assert(!__SameDmaDescription(&left, &right));
+    right = left;
+    right.Path[0]++;
+    assert(!__SameDmaDescription(&left, &right));
+    right = left;
+    right.Path[1]++;
+    assert(!__SameDmaDescription(&left, &right));
+    right = left;
+    right.Path[DMA_PCI_PATH_MAX - 1]++;
+    assert(__SameDmaDescription(&left, &right));
 
     // The domain was built with the saved root windows, so other windows make
     // another route. Unused window entries do not count.
@@ -1017,6 +1296,8 @@ static void __TestDeviceTreeTranslatedRegistration(void)
     assert(g_domainCalls.LastCreate.Requesters[0].Kind == DMA_REQUESTER_DEVICE_TREE);
     assert(g_domainCalls.LastCreate.Requesters[0].Segment == 0);
     assert(g_domainCalls.LastCreate.Requesters[0].Id == 0x100);
+    assert(g_domainCalls.LastCreate.Requesters[0].RootBus == 0);
+    assert(g_domainCalls.LastCreate.Requesters[0].PathLength == 0);
     assert(g_domainCalls.LastCreate.WindowCount == 0);
     __RemoveTestDevice(5);
 
@@ -1069,7 +1350,8 @@ static void __TestGatherDomainWindows(void)
     memset(routes, 0, sizeof(routes));
     for (unsigned int i = 0; i < 3; i++) {
         routes[i] = (DmDmaDescription_t) { .HostId = 1, .RouteKind = DmDmaRouteKindTranslated,
-            .CachePolicy = DmDmaCacheCoherent, .Segment = i == 2 ? 3 : 2, .RequesterId = 0x0100 + i * 8 };
+            .CachePolicy = DmDmaCacheCoherent, .Segment = i == 2 ? 3 : 2, .RequesterId = 0x0100 + i * 8,
+            .RootBus = 1, .PathLength = 1, .Path = { (uint8_t)(i * 8) } };
     }
     routes[0].RootWindowCount = 2;
     memcpy(routes[0].RootWindows, firstRoot, sizeof(firstRoot));
@@ -1219,7 +1501,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     DmDmaHost_t* host;
     unsigned int i;
     unsigned int calls;
-    unsigned int releases = g_releases;
+    unsigned int releases = __LeasesReleased();
     uint64_t oldGeneration;
 
     for (i = 2; i < 4; i++) {
@@ -1247,7 +1529,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     assert(DmDmaDrainEventsLocked() == OS_EOK);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(entry->Binding.Lease == NULL && entry->Binding.Result.Generation == 0);
-    assert(entry->Binding.RequestId == 1 && g_releases == releases + 1);
+    assert(entry->Binding.RequestId == 1 && __LeasesReleased() == releases + 1);
 
     request.RequestId = 2;
     assert(DmDevicePrepareDmaForPrincipal(2, driver->GlobalHandleID, &entry->Binding.Lease) == OS_EOK);
@@ -1336,7 +1618,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaDrainEventsLocked() == OS_EOK && entry->Binding.Lease == NULL);
     usched_mtx_unlock(&g_dmDmaLock);
-    assert(g_releases == releases + 2 && g_testDevices[1].ActiveRequests == 0);
+    assert(__LeasesReleased() == releases + 2 && g_testDevices[1].ActiveRequests == 0);
     for (i = 2; i < 4; i++) {
         g_testDevices[i].State = DmDeviceRemoving;
         assert(DmDmaRemoveDevice(i) == OS_EOK);
@@ -1394,7 +1676,7 @@ static oserr_t __StopFunction(void* context)
     return (g_commandRegisters[index] & TEST_COMMAND_BUSMASTER) ? OS_EDEVFAULT : OS_EOK;
 }
 static const DmDeviceBusOperations_t g_functionOperations = {
-    .DescribeDma = __Describe, .PrepareDma = __Prepare, .ReleaseDma = __Release, .StopDma = __StopFunction
+    .DescribeDma = __Describe, .PrepareDma = __Prepare, .StopDma = __StopFunction
 };
 
 // Registers device as a modelled PCI function whose DMA host is host, with
@@ -1534,7 +1816,7 @@ static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity
     secondBinding = __BindWithContext(service, other, TEST_SECOND_FUNCTION, 1);
     assert(__DmaOperation(TEST_FIRST_FUNCTION, principal) == OS_EOK);
     assert(__DmaOperation(TEST_SECOND_FUNCTION, otherPrincipal) == OS_EOK);
-    releases = g_releases;
+    releases = __LeasesReleased();
     revokes = g_contextRevokes;
 
     // The driver of the first function ends. Its whole process goes at once,
@@ -1548,7 +1830,7 @@ static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity
     // The cleanup waits: the lease stays until the stop has completed.
     assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EBUSY);
     assert(first->Host->State == DmDmaHostStopPending && first->Binding.Idle);
-    assert(first->Binding.Lease != NULL && g_releases == releases);
+    assert(first->Binding.Lease != NULL && __LeasesReleased() == releases);
     assert(second->Host->State == DmDmaHostReady && second->Binding.Lease != NULL);
     assert(__DmaOperation(TEST_SECOND_FUNCTION, otherPrincipal) == OS_EOK);
 
@@ -1560,7 +1842,7 @@ static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity
     usched_mtx_unlock(&g_dmDmaLock);
     assert(g_functionStops[TEST_FIRST_FUNCTION] == 1 && first->Host->State == DmDmaHostStopPrepared);
     assert(first->Host->RetryDelay == 1 && strstr(g_lastWarning, "host 6 physical stop failed") != NULL);
-    assert(first->Binding.Lease != NULL && g_releases == releases);
+    assert(first->Binding.Lease != NULL && __LeasesReleased() == releases);
     assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EBUSY);
     assert(__KernelGroup(TEST_FIRST_FUNCTION)->Access.State == DMARecoveryBlocked);
 
@@ -1577,7 +1859,7 @@ static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity
     // The context of the ended driver was gone already, so the kernel had
     // none left to clean.
     assert(g_contextStops == 0 && g_contextReferences == 0);
-    assert(first->Binding.Lease == NULL && g_releases == releases + 1);
+    assert(first->Binding.Lease == NULL && __LeasesReleased() == releases + 1);
     assert(first->Binding.Principal == principal);
     assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EOK);
     assert(first->Binding.Principal == 0 && first->Binding.RequestId == 0);
@@ -1603,7 +1885,7 @@ static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaDrainEventsLocked() == OS_EOK);
     usched_mtx_unlock(&g_dmDmaLock);
-    assert(second->Binding.Lease == NULL && g_releases == releases + 2);
+    assert(second->Binding.Lease == NULL && __LeasesReleased() == releases + 2);
     __RemoveTestDevice(TEST_FIRST_FUNCTION);
     __RemoveTestDevice(TEST_SECOND_FUNCTION);
     assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL && g_contextReferences == 0);
@@ -1654,7 +1936,7 @@ static void __TestRp1Group(MSContextSecurity_t* service, MSContextSecurity_t* dr
     childBinding = __BindWithContext(service, driver, TEST_RP1_FIRST_CHILD, 1);
     siblingBinding = __BindWithContext(service, next, TEST_RP1_SECOND_CHILD, 1);
     functionBinding = __BindWithContext(service, other, TEST_SECOND_FUNCTION, 1);
-    releases = g_releases;
+    releases = __LeasesReleased();
 
     // The driver of the first child ends with DMA open. The kernel closes the
     // bindings of both children.
@@ -1675,7 +1957,7 @@ static void __TestRp1Group(MSContextSecurity_t* service, MSContextSecurity_t* dr
     assert(g_commandRegisters[TEST_RP1_FUNCTION] & TEST_COMMAND_BUSMASTER);
     assert(DmDmaForgetDriver(TEST_RP1_FIRST_CHILD, principal) == OS_ENOTSUPPORTED);
     assert(child->Binding.Lease != NULL && child->Binding.Principal == principal);
-    assert(sibling->Binding.Lease != NULL && g_releases == releases);
+    assert(sibling->Binding.Lease != NULL && __LeasesReleased() == releases);
     usched_mtx_lock(&g_dmDmaLock);
     __ProcessDmaStops(&g_testTime);
     usched_mtx_unlock(&g_dmDmaLock);
@@ -1696,7 +1978,7 @@ static void __TestRp1Group(MSContextSecurity_t* service, MSContextSecurity_t* dr
     usched_mtx_lock(&g_dmDmaLock);
     assert(DmDmaDrainEventsLocked() == OS_EOK);
     usched_mtx_unlock(&g_dmDmaLock);
-    assert(function->Binding.Lease == NULL && g_releases == releases + 1);
+    assert(function->Binding.Lease == NULL && __LeasesReleased() == releases + 1);
     assert(child->Binding.Lease != NULL && sibling->Binding.Lease != NULL);
 
     // Permit the fake stop for the fixture teardown. Production never leaves
@@ -1707,7 +1989,7 @@ static void __TestRp1Group(MSContextSecurity_t* service, MSContextSecurity_t* dr
     __ProcessDmaStops(&g_testTime);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(rp1->State == DmDmaHostStopped && child->Binding.Lease == NULL && sibling->Binding.Lease == NULL);
-    assert(g_releases == releases + 3);
+    assert(__LeasesReleased() == releases + 3);
     __RemoveTestDevice(TEST_RP1_FIRST_CHILD);
     __RemoveTestDevice(TEST_RP1_SECOND_CHILD);
     __RemoveTestDevice(TEST_SECOND_FUNCTION);
@@ -1776,8 +2058,12 @@ int main(void)
     __TestStartupFailures();
     __TestRegistration();
     __TestNoDmaRoute();
+    __TestDomainRecordBeforeCreate();
     __TestTranslatedRegistration();
     __TestTranslatedRefusals();
+    __TestDomainRemovalWithoutManager();
+    __TestLastMemberDestroysDomain();
+    __TestTranslatedPaths();
     __TestTranslatedDescriptionChanges();
     __TestDeviceTreeTranslatedRegistration();
     __TestGatherDomainWindows();

@@ -5,6 +5,7 @@
 #include "../modules/serial/usb/xhci/dwc3.c"
 #include "../modules/serial/usb/xhci/controller.c"
 #include "../modules/serial/usb/common/manager.c"
+#include "usb_pipe_none.inc"
 #include "../librt/libds/list.c"
 #include "../librt/libds/hashtable.c"
 

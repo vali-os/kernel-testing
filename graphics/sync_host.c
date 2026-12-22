@@ -17,6 +17,12 @@ __tls_current(void)
 uuid_t
 usched_notification_handle(void)
 {
+    // The cleanup job of the session handles is a job of its own, which waits
+    // with an asynchronous context (GraphicsHandleHostEnterJob).
+    if (g_tls.async_context != NULL) {
+        return GRAPHICS_HOST_JOB_NOTIFICATION;
+    }
+
     // The service executor polls private pools. Entering a blocking libos wait
     // would prevent the same executor from progressing its pending jobs.
     assert(0 && "graphics acceptance must not enter an asynchronous wait");

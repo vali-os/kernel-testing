@@ -289,6 +289,10 @@ def run_mutations(output):
          "                       BCM2712IommuFoundTranslating : BCM2712IommuFoundOff;",
          "    if ((ctrl & BCM2712_CTRL_ENABLE) != 0) return OS_ENOTSUPPORTED;\n"
          "    unit->FoundState = BCM2712IommuFoundOff;"),
+        ("reserve device addresses", BACKEND / "unit.c",
+         ".CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS\n",
+         ".CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS,\n        .ReservedRangeCount = 1,\n"
+         "        .ReservedRanges = { { 0xFEE00000ULL, 0xFEEFFFFFULL } }\n"),
         ("ignore translating sibling", BACKEND / "unit.c",
          "        if ((ctrl & BCM2712_CTRL_ENABLE) != 0) {", "        if (false) {"),
         ("ignore debug info version", BACKEND / "unit.c",
@@ -420,6 +424,8 @@ def run_mutations(output):
         ("treat all DT consumers as coherent", BACKEND / "devicetree.c",
          "    *policyOut = SHMDeviceCacheNonCoherent;\n    for (node = device",
          "    *policyOut = SHMDeviceCacheCoherent;\n    for (node = device"),
+        ("accept a missing PCI requester", BACKEND / "hooks.c",
+         "if (requester == NULL || routeOut == NULL) {", "if (routeOut == NULL) {"),
     )
     for mutation in mutations:
         with tempfile.TemporaryDirectory(prefix="vali-bcm2712-mut-") as directory:

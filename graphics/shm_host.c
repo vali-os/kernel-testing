@@ -9,6 +9,9 @@
  *   cannot use them, just as a kernel lookup in its grant table fails.
  * - A token is bound to one group, carries a scope and can be revoked. The
  *   token part lives in shm_host_tokens.c.
+ * - Handles of the session handle service live in their own model
+ *   (handle_host.h). The grant calls and OSHandleRelease go to the model that
+ *   made the object.
  * - CPU sessions on the same storage exclude each other: readers together,
  *   a writer alone. Sessions of the service and of a client count the same.
  *   Device uses of the host DMA model (dma_host.c) take part in the same
@@ -18,6 +21,7 @@
  */
 #define _GNU_SOURCE
 #include "shm_host_private.h"
+#include "handle_host_os.h"
 #include <os/handle.h>
 #include <os/memory.h>
 #include <internal/_syscalls.h>
@@ -536,6 +540,30 @@ __Close(
     return OS_EOK;
 }
 
+/** GrantTokenCreate for the two kinds of resource the kernel can export. */
+static oserr_t
+__CreateToken(
+    _In_    uuid_t                     handleID,
+    _In_    const GrantTokenOptions_t* options,
+    _Out_   GrantToken_t*              tokenOut)
+{
+    if (options->ResourceType == GrantTokenResourceTypeProvider) {
+        return GraphicsHandleHostCreateToken(g_graphicsShmHost.CurrentGroup, handleID, options, tokenOut);
+    }
+    return GraphicsShmHostExportToken(handleID, options, tokenOut);
+}
+
+/** GrantTokenRevoke for a token of either model. */
+static oserr_t
+__RevokeToken(
+    _In_    uuid_t controlID)
+{
+    if (GraphicsHandleHostIsToken(controlID)) {
+        return GraphicsHandleHostRevoke(g_graphicsShmHost.CurrentGroup, controlID);
+    }
+    return GraphicsShmHostRevokeToken(controlID);
+}
+
 SCTYPE
 _syscall(
     _In_    SCTYPE function,
@@ -558,9 +586,9 @@ _syscall(
         case __SC_SHM_DETACH:
             return __Release((void*)(uintptr_t)arg0);
         case __SC_GRANT_TOKEN_CREATE:
-            return GraphicsShmHostExportToken((uuid_t)arg0, (void*)(uintptr_t)arg1, (void*)(uintptr_t)arg2);
+            return __CreateToken((uuid_t)arg0, (void*)(uintptr_t)arg1, (void*)(uintptr_t)arg2);
         case __SC_GRANT_TOKEN_REVOKE:
-            return GraphicsShmHostRevokeToken((uuid_t)arg0);
+            return __RevokeToken((uuid_t)arg0);
         case __SC_SHM_ACCESS_CREATE:
             return __Open((uuid_t)arg0, (size_t)arg1, (size_t)arg2, (void*)(uintptr_t)arg3);
         case __SC_SHM_ACCESS_BEGIN:
@@ -596,6 +624,11 @@ OSHandleRelease(
 {
     oserr_t status;
 
+    // Session handles, and the queue and registration of their service.
+    if (handle->Type != OSHANDLE_SHM) {
+        return GraphicsHandleHostRelease(handle);
+    }
+
     // This fixture has exactly one local reference per attachment. Use the
     // real SHM callbacks while leaving registry aliases to the libos tests.
     status = g_shmOps.Release(handle);
@@ -606,15 +639,16 @@ OSHandleRelease(
     return status;
 }
 
-// Only SHMAdopt in libos shm.c calls this, and the graphics adapter never
-// adopts a buffer. It is here so shm.c links. Attachments are released through
-// OSHandleRelease above.
+// The session-handle library destroys its queue and registration with this.
+// SHMAdopt in libos shm.c calls it for an attachment, and the graphics adapter
+// never adopts a buffer. Attachments are released through OSHandleRelease
+// above.
 void
 OSHandleDestroy(
     _In_ struct OSHandle* handle)
 {
-    (void)handle;
-    assert(0 && "the graphics SHM fixture never adopts a buffer");
+    assert(handle->Type != OSHANDLE_SHM && "the graphics SHM fixture never adopts a buffer");
+    assert(OSHandleRelease(handle) == OS_EOK);
 }
 
 void
@@ -643,6 +677,8 @@ GraphicsShmHostReset(void)
     assert(g_graphicsShmHost.LiveSessions == 0 && g_graphicsShmHost.ActiveSessions == 0);
     assert(g_graphicsShmHost.CurrentGroup == GRAPHICS_SHM_HOST_SERVICE_GROUP);
     assert(g_graphicsShmHost.ReleasesWhileMapped == 0 && g_graphicsShmHost.LiveMemory == 0);
+    GraphicsHandleHostOsReset();
+    GraphicsHandleHostReset();
     memset(&g_graphicsShmHost, 0, sizeof(g_graphicsShmHost));
     g_graphicsShmHost.CurrentGroup = GRAPHICS_SHM_HOST_SERVICE_GROUP;
 }

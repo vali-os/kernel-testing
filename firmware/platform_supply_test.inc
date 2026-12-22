@@ -261,7 +261,7 @@ __SupplyLogging(struct PlatformBus* bus)
     CHECK(g_logCounts[OSSYSLOGLEVEL_TRACE] == notices + 1);
     CHECK(strstr(g_logLast, "stuck@5200 waits for supply reg-vin") != NULL);
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        waiting += entry->Binding == PlatformBindingWaiting && !entry->IsBus;
+        waiting += entry->Consumer.Binding == DmConsumerBindingWaiting && !entry->IsBus;
     }
     __TestUnlock(bus);
 
@@ -485,6 +485,7 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
 static void
 __SupplyStopping(struct PlatformBus* bus, struct PlatformEntry* powered, struct PlatformEntry* gpio)
 {
+    struct DmConsumerRequestRules rules;
     DmDevice_t*  registered = DmDeviceFindLocked(powered->DeviceId);
     unsigned int requests;
 
@@ -503,8 +504,9 @@ __SupplyStopping(struct PlatformBus* bus, struct PlatformEntry* powered, struct 
     CHECK(powered->Consumer.SupplyManaged != 0);
     // The release marks the device busy and holds no lock, as
     // __PlatformRelease does: switching the supply off sends GPIO requests.
-    CHECK(__TestRequestBegin(&powered->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, powered) == OS_EOK);
-    PlatformPreparationEnd(powered);
+    CHECK(__TestRequestBegin(&powered->Consumer, &bus->Lock, &bus->Idle, NULL, NULL) == OS_EOK);
+    PlatformRequestRules(powered, &rules);
+    DmConsumerPreparationEnd(&powered->Consumer, &rules.Stage);
     __TestRequestEnd(&powered->Consumer, &bus->Lock, &bus->Idle);
     CHECK(powered->Consumer.Preparation == NULL && powered->Consumer.SupplyManaged == 0 && g_fakeController.Lines[10] == 0);
     CHECK(gpio->Consumer.Controller->GpioUsers == 0);
@@ -553,21 +555,23 @@ __SupplySynthetic(struct PlatformBus* bus)
     __TestLock(bus);
     CHECK(DmDependencyFindOwner(&vdd) == NULL && DmDependencyFindOwner(&vaux) != NULL);
     __TestUnlock(bus);
-    CHECK(powered->Binding == PlatformBindingWaiting && shared->Binding == PlatformBindingWaiting);
-    CHECK(stuck->Binding == PlatformBindingWaiting);
+    CHECK(powered->Consumer.Binding == DmConsumerBindingWaiting &&
+        shared->Consumer.Binding == DmConsumerBindingWaiting);
+    CHECK(stuck->Consumer.Binding == DmConsumerBindingWaiting);
 
     CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
     __ControllerJobsReset();
     CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(powered->Binding == PlatformBindingWaiting && g_controllerJobCount == 0);
+    CHECK(powered->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 0);
     CHECK(__Stage(gpio, DevicePrepare) == OS_EOK);
     CHECK(DeviceControllerEnable(gpio->DeviceId, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    CHECK(powered->Binding == PlatformBindingAllowed && shared->Binding == PlatformBindingAllowed);
+    CHECK(powered->Consumer.Binding == DmConsumerBindingAllowed &&
+        shared->Consumer.Binding == DmConsumerBindingAllowed);
     // The regulator nodes reg-switched and reg-select are devices too, and
     // their own "gpios" and "enable-gpios" made them wait for the controller.
-    CHECK(__EntryNamed(bus, "reg-switched")->Binding == PlatformBindingAllowed);
-    CHECK(__EntryNamed(bus, "reg-select")->Binding == PlatformBindingAllowed);
-    CHECK(stuck->Binding == PlatformBindingWaiting && g_controllerJobCount == 4);
+    CHECK(__EntryNamed(bus, "reg-switched")->Consumer.Binding == DmConsumerBindingAllowed);
+    CHECK(__EntryNamed(bus, "reg-select")->Consumer.Binding == DmConsumerBindingAllowed);
+    CHECK(stuck->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 4);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(powered->DeviceId) && !DmDeviceIsBindable(stuck->DeviceId));
     __TestLock(bus);
@@ -606,7 +610,7 @@ __SupplyPi4(struct PlatformBus* bus)
     uint64_t                       hz;
 
     memset(&g_fakeController, 0, sizeof(g_fakeController));
-    CHECK(emmc->Binding == PlatformBindingWaiting && !DmDeviceIsBindable(emmc->DeviceId));
+    CHECK(emmc->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(emmc->DeviceId));
     CHECK(FdtPlatformDependencies(bus->Tree, emmc->Firmware.FirmwareNode, &plan) == OS_EOK);
     CHECK(plan.Count == 3 && !strcmp(plan.Entries[0].Property, "vqmmc-supply"));
     CHECK(!strcmp(plan.Entries[1].Property, "vmmc-supply") && plan.Entries[2].Arguments[0] == 51);
@@ -645,7 +649,7 @@ __SupplyPi4(struct PlatformBus* bus)
     memset(&g_manifest, 0, sizeof(g_manifest));
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_ENABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(emmc->Binding == PlatformBindingWaiting && mailbox->Consumer.Controller->ClockNodeCount == 1);
+    CHECK(emmc->Consumer.Binding == DmConsumerBindingWaiting && mailbox->Consumer.Controller->ClockNodeCount == 1);
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_DISABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
 
@@ -660,7 +664,7 @@ __SupplyPi4(struct PlatformBus* bus)
     g_manifest.ClockRouteCount = 1;
     CHECK(__ControllerRequest(mailbox, OSIOCTLREQUEST_CONTROLLER_ENABLE,
         DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(emmc->Binding == PlatformBindingAllowed && mailbox->Consumer.Controller->ClockNodeCount == 2);
+    CHECK(emmc->Consumer.Binding == DmConsumerBindingAllowed && mailbox->Consumer.Controller->ClockNodeCount == 2);
     __ControllerJobsRun();
     CHECK(DmDeviceIsBindable(emmc->DeviceId));
 

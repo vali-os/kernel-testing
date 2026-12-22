@@ -41,6 +41,21 @@ DisplaySessionEndCaseName(
 }
 
 oserr_t
+DisplaySessionEndCaseFromName(
+    _In_  const char*                 name,
+    _In_  size_t                      length,
+    _Out_ enum DisplaySessionEndCase* whichOut)
+{
+    for (uint32_t i = 0; i < DisplaySessionEndCases; i++) {
+        if (strlen(g_caseNames[i]) == length && strncmp(name, g_caseNames[i], length) == 0) {
+            *whichOut = (enum DisplaySessionEndCase)i;
+            return OS_EOK;
+        }
+    }
+    return OS_EINVALPARAMS;
+}
+
+oserr_t
 DisplaySessionEndChildArguments(
     _In_  enum DisplaySessionEndCase which,
     _Out_ char*                      buffer,
@@ -73,21 +88,12 @@ DisplaySessionEndChildCase(
     // The name runs to the next space or the end of the line.
     name = option + strlen(DISPLAY_SESSION_END_CHILD_OPTION " ");
     length = strcspn(name, " ");
-    for (uint32_t i = 0; i < DisplaySessionEndCases; i++) {
-        if (strlen(g_caseNames[i]) == length && strncmp(name, g_caseNames[i], length) == 0) {
-            *whichOut = (enum DisplaySessionEndCase)i;
-            return OS_EOK;
-        }
-    }
-    return OS_EINVALPARAMS;
+    return DisplaySessionEndCaseFromName(name, length, whichOut);
 }
 
-/**
- * @brief Checks that the child of a case ended the way the case asks. A
- * child that failed before its end exits with 1 and no crash report.
- */
-static oserr_t
-__CheckReport(
+oserr_t
+DisplaySessionEndCheckReport(
+    _In_ const char*                           mode,
     _In_ enum DisplaySessionEndCase            which,
     _In_ const struct DisplaySessionEndReport* report)
 {
@@ -95,18 +101,18 @@ __CheckReport(
 
     if (which == DisplaySessionEndExit &&
         (report->Ending != DisplaySessionEndExited || report->ExitCode != 0)) {
-        ERROR("displaytest: FAIL session-end case %s: the child ended with exit code %i%s, not with exit(0) "
-              "after its picture", name, report->ExitCode,
+        ERROR("displaytest: FAIL %s case %s: the child ended with exit code %i%s, not with exit(0) "
+              "after its last step", mode, name, report->ExitCode,
               report->Ending == DisplaySessionEndCrashed ? " and a crash report" : "");
         return OS_EUNKNOWN;
     }
     if (which == DisplaySessionEndCrash && report->Ending != DisplaySessionEndCrashed) {
-        ERROR("displaytest: FAIL session-end case %s: the child ended with exit code %i and no crash report, "
-              "not with abort() after its picture", name, report->ExitCode);
+        ERROR("displaytest: FAIL %s case %s: the child ended with exit code %i and no crash report, "
+              "not with abort() after its last step", mode, name, report->ExitCode);
         return OS_EUNKNOWN;
     }
-    NOTICE("displaytest: session-end case %s: processd reported the end of the child: exit code %i, %s",
-           name, report->ExitCode, report->Ending == DisplaySessionEndCrashed ? "crashed" : "exited");
+    NOTICE("displaytest: %s case %s: processd reported the end of the child: exit code %i, %s",
+           mode, name, report->ExitCode, report->Ending == DisplaySessionEndCrashed ? "crashed" : "exited");
     return OS_EOK;
 }
 
@@ -178,7 +184,7 @@ __RunCase(
               child, (unsigned long long)(DISPLAY_SESSION_END_CHILD_WAIT_NS / 1000000000U), status);
         return status;
     }
-    status = __CheckReport(which, &report);
+    status = DisplaySessionEndCheckReport("session-end", which, &report);
     if (status != OS_EOK) {
         return status;
     }

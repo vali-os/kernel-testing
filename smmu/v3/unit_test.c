@@ -51,6 +51,7 @@ static void __CreateAndNoWriteCleanup(void)
 {
     ArmSMMUDescription_t description;
     DMAIOMMUFault_t faults[1];
+    const DMAIOMMUReservedRange_t* ranges = NULL;
     SMMUv3Unit_t* unit;
     uint32_t count;
     int i;
@@ -78,6 +79,9 @@ static void __CreateAndNoWriteCleanup(void)
     g_failRegisters = false;
     assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
     assert(SMMUv3UnitCreate(&description, &unit) == OS_EBUSY);
+    count = 77;
+    // The unit translates every device address up to its limit.
+    assert(DMAIOMMUUnitGetReservedRanges(unit->Base.Backend, &ranges, &count) == OS_EOK && count == 0);
     count = 77;
     assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_EBUSY && count == 0);
     // A read-only probe may observe firmware-active hardware. Destroy must

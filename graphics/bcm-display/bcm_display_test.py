@@ -4,9 +4,10 @@
 Compiles the BCM2711 backend, BCM2712 backend, AVI/mode helpers and module
 storage.c directly with Clang, AddressSanitizer and UndefinedBehaviorSanitizer.
 The module's platform.c, service.c, interrupt.c, render.c, render_wait.c,
-record_futex.c and session_handle.c are built unchanged against the
-stand-ins of module_host.c, once with module_test.c, once with render_test.c
-and once with session_handle_test.c. Their client headers (syslog, deviced, the graphics
+record_futex.c and session_handle.c, and the handle service it shares with
+the V3D module (modules/graphics/session-handle), are built unchanged against
+the stand-ins of module_host.c, once with module_test.c, once with
+render_test.c and once with session_handle_test.c. Their client headers (syslog, deviced, the graphics
 contract and the process service that os/convert/grants.h needs) are made by
 the local gracht generator. Also checks AArch64 cross-compilation of the
 hardware sources and of those module files when VALICC is available.
@@ -25,6 +26,11 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BCM_DIR = ROOT / 'modules/graphics/bcm-display'
+HANDLE_DIR = ROOT / 'modules/graphics/session-handle'
+
+# The source directories a mutation can change ('tree'), bcm-display unless it
+# names another.
+TREES = {'bcm-display': BCM_DIR, 'session-handle': HANDLE_DIR}
 
 COMMON_FLAGS = [
     '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
@@ -1313,79 +1319,97 @@ MUTATIONS = {
         'new': '',
         'fails': ['render'],
     },
-    # The session handles (docs/display-session-end-design.md, stage 2).
+    # The session handles (docs/display-session-end-design.md, stages 2 and 4). The queue, the
+    # registration and the job are in modules/graphics/session-handle ('tree').
     'handles-token-after-release': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    status = OSGrantTokenCreate(resourceId, &options, &token);',
         'new': ('    (void)OSHandleRelease(&firstReference);\n'
                 '    status = OSGrantTokenCreate(resourceId, &options, &token);'),
         'fails': ['handles'],
     },
     'handles-first-reference-kept': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    status = OSHandleRelease(&firstReference);',
         'new': '    status = OS_EOK;',
         'fails': ['handles'],
     },
     'handles-token-reusable': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    options.Flags = GrantTokenFlagsSingleUse;',
         'new': '    options.Flags = 0;',
         'fails': ['handles'],
     },
     'handles-token-any-group': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    options.TargetGlobalHandleID = (uuid_t)principal;',
         'new': '    options.TargetGlobalHandleID = (uuid_t)principal + 1U;',
         'fails': ['handles'],
     },
     'handles-wide-principal': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    if (principal == 0 || principal > UINT32_MAX) {',
         'new': '    if (principal == 0) {',
         'fails': ['handles'],
     },
     'handles-failed-token-keeps-reference': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '        undoStatus = OSHandleRelease(&firstReference);',
         'new': '        undoStatus = OS_EOK;',
         'fails': ['handles'],
     },
     'handles-failed-release-keeps-token': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '        undoStatus = OSGrantTokenRevoke(token.ControlHandleID);',
         'new': '        undoStatus = OS_EOK;',
         'fails': ['handles'],
     },
     'handles-made-after-stop': {
-        'file': 'module/session_handle.c',
-        'old': ('    if (service->State != BcmDisplayHandleServiceRunning) {\n'
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': ('    if (service->State != SessionHandleServiceRunning) {\n'
                 '        return OS_EBUSY;\n'
                 '    }'),
         'new': '    (void)service;',
         'fails': ['handles'],
     },
     'handles-revoke-nothing': {
-        'file': 'module/session_handle.c',
-        'old': '    return OSGrantTokenRevoke(handle->Token.ControlHandleID);',
-        'new': '    (void)handle;\n    return OS_EOK;',
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': '    return OSGrantTokenRevoke(token->ControlHandleID);',
+        'new': '    (void)token;\n    return OS_EOK;',
         'fails': ['handles'],
     },
     'handles-calls-without-device': {
         'file': 'module/session_handle.c',
-        'old': '        .Context = device',
-        'new': '        .Context = NULL',
+        'old': '        .Revoke = __RevokeSessionHandle,\n        .Context = device',
+        'new': '        .Revoke = __RevokeSessionHandle,\n        .Context = NULL',
+        'fails': ['handles'],
+    },
+    'handles-end-without-device': {
+        'file': 'module/session_handle.c',
+        'old': '        .EndSession = __EndSession,\n        .Context = device',
+        'new': '        .EndSession = __EndSession,\n        .Context = NULL',
         'fails': ['handles'],
     },
     'start-keeps-queue': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': ('        OSHandleDestroy(&service->CleanupQueue);\n'
                 '        return status;'),
         'new': '        return status;',
         'fails': ['handles'],
     },
     'start-keeps-registration': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': ('        OSHandleDestroy(&service->Registration);\n'
                 '        OSHandleDestroy(&service->CleanupQueue);\n'
                 '        return OS_EOOM;'),
@@ -1394,58 +1418,65 @@ MUTATIONS = {
         'fails': ['handles'],
     },
     'start-keeps-running': {
-        'file': 'module/session_handle.c',
-        'old': '        service->State = BcmDisplayHandleServiceNone;\n',
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': '        service->State = SessionHandleServiceNone;\n',
         'new': '',
         'fails': ['handles'],
     },
     'cleanup-one-read': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    } while (count != 0);',
         'new': '    } while (false);',
         'fails': ['handles'],
     },
     'cleanup-waits-with-lock': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    status = OSNotificationQueueWait(&service->CleanupQueue, &event, 1, 0, NULL, &eventCount, asyncContext);',
-        'new': ('    usched_mtx_lock(device->ModuleLock);\n'
+        'new': ('    usched_mtx_lock(service->Config.Lock);\n'
                 '    status = OSNotificationQueueWait(&service->CleanupQueue, &event, 1, 0, NULL, &eventCount, asyncContext);\n'
-                '    usched_mtx_unlock(device->ModuleLock);'),
+                '    usched_mtx_unlock(service->Config.Lock);'),
         'fails': ['handles'],
     },
     'cleanup-blocking-wait': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '&eventCount, asyncContext);',
         'new': '&eventCount, NULL);',
         'fails': ['handles'],
     },
     'cleanup-without-lock': {
-        'file': 'module/session_handle.c',
-        'old': ('    usched_mtx_lock(device->ModuleLock);\n'
-                '    if (device->SessionHandles.State != BcmDisplayHandleServiceRunning) {\n'
-                '        usched_mtx_unlock(device->ModuleLock);\n'
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': ('    usched_mtx_lock(config->Lock);\n'
+                '    if (service->State != SessionHandleServiceRunning) {\n'
+                '        usched_mtx_unlock(config->Lock);\n'
                 '        return false;\n'
                 '    }\n'
                 '    for (i = 0; i < count; i++) {'),
-        'new': ('    usched_mtx_lock(device->ModuleLock);\n'
-                '    if (device->SessionHandles.State != BcmDisplayHandleServiceRunning) {\n'
-                '        usched_mtx_unlock(device->ModuleLock);\n'
+        'new': ('    usched_mtx_lock(config->Lock);\n'
+                '    if (service->State != SessionHandleServiceRunning) {\n'
+                '        usched_mtx_unlock(config->Lock);\n'
                 '        return false;\n'
                 '    }\n'
-                '    usched_mtx_unlock(device->ModuleLock);\n'
+                '    usched_mtx_unlock(config->Lock);\n'
                 '    for (i = 0; i < count; i++) {'),
         'fails': ['handles'],
     },
     'cleanup-read-failure-ends-job': {
-        'file': 'module/session_handle.c',
-        'old': ('            ERROR("bcm-display: reading the closed session handles failed: %u", status);\n'
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': ('            ERROR("%s: reading the closed session handles failed: %u", name, status);\n'
                 '            return true;'),
-        'new': ('            ERROR("bcm-display: reading the closed session handles failed: %u", status);\n'
+        'new': ('            ERROR("%s: reading the closed session handles failed: %u", name, status);\n'
                 '            return false;'),
         'fails': ['handles'],
     },
     'cleanup-wait-failure-ends-job': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': ('        }\n'
                 '        return true;\n'
                 '    }\n'
@@ -1459,67 +1490,74 @@ MUTATIONS = {
         'fails': ['handles'],
     },
     'cleanup-no-pause-after-failed-wait': {
-        'file': 'module/session_handle.c',
-        'old': '            if (usched_job_sleep_us(BCM_DISPLAY_POLL_PERIOD_NS / NSEC_PER_USEC) != 0) {',
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': '            if (usched_job_sleep_us(SESSION_HANDLE_FAILED_WAIT_PAUSE_US) != 0) {',
         'new': '            if (false) {',
         'fails': ['handles'],
     },
     'cleanup-interrupt-is-failure': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '        if (status != OS_EINTERRUPTED) {',
         'new': '        if (true) {',
         'fails': ['handles'],
     },
     'cleanup-logs-unknown-id': {
         'file': 'module/session_handle.c',
-        'old': '        } else if (status != OS_EOK && status != OS_ENOENT) {',
-        'new': '        } else if (status != OS_EOK) {',
+        'old': '    } else if (status != OS_EOK && status != OS_ENOENT) {',
+        'new': '    } else if (status != OS_EOK) {',
         'fails': ['handles'],
     },
     'cleanup-ignores-errors': {
         'file': 'module/session_handle.c',
-        'old': '        } else if (status != OS_EOK && status != OS_ENOENT) {',
-        'new': '        } else if (false) {',
+        'old': '    } else if (status != OS_EOK && status != OS_ENOENT) {',
+        'new': '    } else if (false) {',
         'fails': ['handles'],
     },
     'cleanup-ends-sessions-after-stop': {
-        'file': 'module/session_handle.c',
-        'old': ('    if (device->SessionHandles.State != BcmDisplayHandleServiceRunning) {\n'
-                '        usched_mtx_unlock(device->ModuleLock);\n'
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': ('    if (service->State != SessionHandleServiceRunning) {\n'
+                '        usched_mtx_unlock(config->Lock);\n'
                 '        return false;'),
         'new': ('    if (false) {\n'
-                '        usched_mtx_unlock(device->ModuleLock);\n'
+                '        usched_mtx_unlock(config->Lock);\n'
                 '        return false;'),
         'fails': ['handles'],
     },
     'cleanup-reads-after-stop': {
-        'file': 'module/session_handle.c',
-        'old': '    if (__Stopping(device)) {\n        return false;\n    }',
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': '    if (__Stopping(service)) {\n        return false;\n    }',
         'new': '    (void)__Stopping;',
         'fails': ['handles'],
     },
     'cleanup-no-display-guard': {
         'file': 'module/session_handle.c',
-        'old': ('        if (device->Display == NULL) {\n'
-                '            break;\n'
-                '        }'),
+        'old': ('    if (device->Display == NULL) {\n'
+                '        return;\n'
+                '    }'),
         'new': '',
         'fails': ['handles'],
     },
     'stop-no-wake': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': '    status = OSNotificationQueuePost(&service->Registration, IOSETIN);',
         'new': '    status = OS_EOK;',
         'fails': ['handles'],
     },
     'stop-no-state': {
-        'file': 'module/session_handle.c',
-        'old': '    service->State = BcmDisplayHandleServiceStopping;\n',
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': '    service->State = SessionHandleServiceStopping;\n',
         'new': '',
         'fails': ['handles'],
     },
     'close-queue-first': {
-        'file': 'module/session_handle.c',
+        'tree': 'session-handle',
+        'file': 'service.c',
         'old': ('    OSHandleDestroy(&service->Registration);\n'
                 '    OSHandleDestroy(&service->CleanupQueue);'),
         'new': ('    OSHandleDestroy(&service->CleanupQueue);\n'
@@ -1528,31 +1566,88 @@ MUTATIONS = {
     },
     'cleanup-busy-is-error': {
         'file': 'module/session_handle.c',
-        'old': '        if (status == OS_EBUSY) {',
-        'new': '        if (false) {',
+        'old': '    if (status == OS_EBUSY) {',
+        'new': '    if (false) {',
         'fails': ['handles'],
     },
     'close-while-job-runs': {
-        'file': 'module/session_handle.c',
-        'old': ('    if (service->State != BcmDisplayHandleServiceStopping) {\n'
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': ('    if (service->State != SessionHandleServiceStopping) {\n'
                 '        return;\n'
                 '    }\n\n'
                 '    // The registration goes first.'),
-        'new': ('    if (service->State == BcmDisplayHandleServiceNone) {\n'
+        'new': ('    if (service->State == SessionHandleServiceNone) {\n'
                 '        return;\n'
                 '    }\n\n'
                 '    // The registration goes first.'),
         'fails': ['handles'],
     },
     'close-while-running': {
-        'file': 'module/session_handle.c',
-        'old': ('    if (service->State != BcmDisplayHandleServiceStopping) {\n'
+        'tree': 'session-handle',
+        'file': 'service.c',
+        'old': ('    if (service->State != SessionHandleServiceStopping) {\n'
                 '        return;\n'
                 '    }\n'
                 '\n'
                 '    // The registration goes first.'),
         'new': '    // The registration goes first.',
         'fails': ['handles'],
+    },
+    # The module as a client of the graphics service (stage 4).
+    'render-token-imported-again': {
+        'file': 'module/render.c',
+        'old': '    if (__SameSession(session, driverId, &reference)) {',
+        'new': '    if (false && __SameSession(session, driverId, &reference)) {',
+        'fails': ['render'],
+    },
+    'render-new-session-not-seen': {
+        'file': 'module/render.c',
+        'old': '           session->Generation == reference->Generation;',
+        'new': '           reference->Generation != 0;',
+        'fails': ['render'],
+    },
+    'render-old-handle-kept': {
+        'file': 'module/render.c',
+        'old': '    __CloseSessionHandle(session);\n    status = __ImportSessionHandle(',
+        'new': '    status = __ImportSessionHandle(',
+        'fails': ['render'],
+    },
+    'render-session-without-handle': {
+        'file': 'module/render.c',
+        'old': ('    status = OSHandleImport(&token, handleOut);\n'
+                '    if (status != OS_EOK) {'),
+        'new': ('    status = OSHandleImport(&token, handleOut);\n'
+                '    if (false) {'),
+        'fails': ['render'],
+    },
+    'render-failed-import-keeps-session': {
+        'file': 'module/render.c',
+        'old': ('              __SOURCE_ARGS(source), token.ExportGlobalHandleID, driverId, status);\n'
+                '        __CloseSession(driverId, source->GraphicsDeviceId, reference);\n'),
+        'new': '              __SOURCE_ARGS(source), token.ExportGlobalHandleID, driverId, status);\n',
+        'fails': ['render'],
+    },
+    'render-invalid-token-keeps-session': {
+        'file': 'module/render.c',
+        'old': ('              __SOURCE_ARGS(source), wireToken->export_id, driverId, status);\n'
+                '        __CloseSession(driverId, source->GraphicsDeviceId, reference);\n'),
+        'new': '              __SOURCE_ARGS(source), wireToken->export_id, driverId, status);\n',
+        'fails': ['render'],
+    },
+    'render-close-keeps-handle': {
+        'file': 'module/render.c',
+        'old': '        __CloseSessionHandle(session);\n    }\n}',
+        'new': '        session->State = BcmDisplayGraphicsSessionFree;\n    }\n}',
+        'fails': ['render'],
+    },
+    'render-handle-before-close': {
+        'file': 'module/render.c',
+        'old': ('        __CloseSession(session->DriverId, session->DeviceId, &reference);\n'
+                '        __CloseSessionHandle(session);\n'),
+        'new': ('        __CloseSessionHandle(session);\n'
+                '        __CloseSession(session->DriverId, session->DeviceId, &reference);\n'),
+        'fails': ['render'],
     },
 }
 
@@ -1572,12 +1667,13 @@ def generate_clients(work_dir: Path) -> Path:
     return gen_dir
 
 
-def include_flags(bcm_dir: Path) -> list[str]:
+def include_flags(bcm_dir: Path, handle_dir: Path) -> list[str]:
     return [
         f'-I{ROOT}/testing/include',
         f'-I{ROOT}/librt/libos/include',
         f'-I{ROOT}/librt/libddk/include',
         f'-I{ROOT}/modules/graphics/display-common/include',
+        f'-I{handle_dir}/include',
         f'-I{bcm_dir}/hardware/include',
         f'-I{bcm_dir}/hardware',
         f'-I{bcm_dir}/module',
@@ -1590,7 +1686,7 @@ def module_flags(gen_dir: Path) -> list[str]:
     internal/_tls.h keeps a struct tm. The Vali build compiles it without
     time.h, as services/deviced/core/dma-recovery.c does, while the host's
     wchar.h only declares struct tm, so time.h comes first here.
-    session_handle.c waits on a notification queue, which needs the event
+    The handle service waits on a notification queue, which needs the event
     flags and struct ioset_event of the Vali ioset.h. testing/include holds a
     stand-in with the same include guard that only declares the structure,
     so the Vali header is included first."""
@@ -1603,20 +1699,20 @@ def module_flags(gen_dir: Path) -> list[str]:
     ]
 
 
-def build_and_run(bcm_dir: Path, work_dir: Path, clang: str, gen_dir: Path,
+def build_and_run(trees: dict[str, Path], work_dir: Path, clang: str, gen_dir: Path,
                   only_tests=None) -> dict[str, bool]:
-    incs = include_flags(bcm_dir)
+    bcm_dir = trees['bcm-display']
+    handle_dir = trees['session-handle']
+    incs = include_flags(bcm_dir, handle_dir)
+    module_srcs = [str(bcm_dir / s) for s in MODULE_SOURCES] + [str(handle_dir / 'service.c')]
     hw_srcs = [str(bcm_dir / s) for s in HW_SOURCES]
     targets = {
         'bcm2711': hw_srcs + [str(HERE / 'reg_model.c'), str(HERE / 'bcm2711_test.c')],
         'bcm2712': hw_srcs + [str(HERE / 'reg_model.c'), str(HERE / 'bcm2712_test.c')],
         'storage': [str(bcm_dir / 'module/storage.c'), str(HERE / 'storage_test.c')],
-        'module': [str(bcm_dir / s) for s in MODULE_SOURCES] +
-                  [str(HERE / 'module_host.c'), str(HERE / 'module_test.c')],
-        'render': [str(bcm_dir / s) for s in MODULE_SOURCES] +
-                  [str(HERE / 'module_host.c'), str(HERE / 'render_test.c')],
-        'handles': [str(bcm_dir / s) for s in MODULE_SOURCES] +
-                   [str(HERE / 'module_host.c'), str(HERE / 'session_handle_test.c')],
+        'module': module_srcs + [str(HERE / 'module_host.c'), str(HERE / 'module_test.c')],
+        'render': module_srcs + [str(HERE / 'module_host.c'), str(HERE / 'render_test.c')],
+        'handles': module_srcs + [str(HERE / 'module_host.c'), str(HERE / 'session_handle_test.c')],
     }
     results = {}
     for name, srcs in targets.items():
@@ -1647,6 +1743,7 @@ def aarch64_compile_check(work_dir: Path, gen_dir: Path) -> None:
         f'-I{ROOT}/librt/libos/include',
         f'-I{ROOT}/librt/libddk/include',
         f'-I{ROOT}/modules/graphics/display-common/include',
+        f'-I{HANDLE_DIR}/include',
         f'-I{BCM_DIR}/hardware/include',
         f'-I{BCM_DIR}/hardware',
     ]
@@ -1666,12 +1763,12 @@ def aarch64_compile_check(work_dir: Path, gen_dir: Path) -> None:
         '-isystem', str(gen_dir),
         f'-I{BCM_DIR}/module',
     ]
-    for src in MODULE_SOURCES:
+    for src in [BCM_DIR / s for s in MODULE_SOURCES] + [HANDLE_DIR / 'service.c']:
         cmd = [
             str(clang), '--target=aarch64-unknown-vali', '-std=c11',
             '-D_MOLLENOS', '-D__VALI__',
             '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-            '-fsyntax-only', *module_incs, str(BCM_DIR / src),
+            '-fsyntax-only', *module_incs, str(src),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -1691,7 +1788,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix='bcm-display-test-') as tmp:
         work = Path(tmp)
         gen_dir = generate_clients(work)
-        results = build_and_run(BCM_DIR, work, clang, gen_dir)
+        results = build_and_run(TREES, work, clang, gen_dir)
         for name, ok in results.items():
             if not ok:
                 print(f'FAIL: {name}')
@@ -1702,8 +1799,9 @@ def main() -> int:
 
         if args.mutation_check:
             for mut_name, spec in MUTATIONS.items():
+                tree = spec.get('tree', 'bcm-display')
                 mut_dir = work / f'mut-{mut_name}'
-                shutil.copytree(BCM_DIR, mut_dir)
+                shutil.copytree(TREES[tree], mut_dir)
                 target_file = mut_dir / spec['file']
                 text = target_file.read_text()
                 count = text.count(spec['old'])
@@ -1713,7 +1811,8 @@ def main() -> int:
 
                 mut_work = work / f'build-{mut_name}'
                 mut_work.mkdir()
-                mut_results = build_and_run(mut_dir, mut_work, clang, gen_dir, only_tests=spec['fails'])
+                mut_results = build_and_run({**TREES, tree: mut_dir}, mut_work, clang, gen_dir,
+                                            only_tests=spec['fails'])
                 for t in spec['fails']:
                     if mut_results.get(t, True):
                         print(f'SURVIVED: {mut_name} (test {t} still passed)')

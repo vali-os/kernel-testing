@@ -40,6 +40,11 @@
  *   takes the control session and ends without close, once by exit(0) and
  *   once by abort(). Each time the program must get control afterwards
  *   (session_end.c, E5 of docs/display-session-end-design.md).
+ * - "graphics-end": the program shares image 1 and starts a second process
+ *   of itself, which imports the image into a graphics session and ends
+ *   without close, once by exit(0) and once by abort(). Each time the
+ *   program must be able to import the image afterwards (graphics_end.c,
+ *   stage 4 of the same document).
  *
  * In every mode the program imports the session handle the reply of open
  * carries, and keeps it until it ends (docs/display-session-end-design.md).
@@ -67,6 +72,7 @@
 #include <sys_process_service_client.h>
 
 #include "gpu_present.h"
+#include "graphics_end.h"
 #include "session_end.h"
 
 #define __DISPLAY_VERSION      1U
@@ -98,13 +104,14 @@
 #define __DISPLAY_SESSION_END_VERSION 3U
 
 // The path processd starts the program from (services/processd/services/
-// discover.c), which the session-end mode starts its child from as well.
+// discover.c), which the session-end and the graphics-end mode start their
+// child from as well.
 #define __PROGRAM_PATH "/initfs/services/displaytest.dll"
 
 // The longest command line the program reads, and the child's arguments.
 #define __COMMAND_LINE_BYTES 256U
 
-// The child_exited events the session-end mode keeps.
+// The child_exited events the session-end and the graphics-end mode keep.
 #define __CHILD_EXITS 4U
 
 // The mode, built in by testing/sdtransfer_image.py. A build without it runs
@@ -122,7 +129,8 @@ enum __Mode {
     __ModeColorBars,
     __ModeGpuPresent,
     __ModeGpuRenderWait,
-    __ModeSessionEnd
+    __ModeSessionEnd,
+    __ModeGraphicsEnd
 };
 
 enum __SearchState {
@@ -177,8 +185,8 @@ enum __ChildExitState {
 };
 
 /**
- * The child_exited events of the session-end mode, from the event handler,
- * which runs on the job of the Gracht server. An event can come before the
+ * The child_exited events of the session-end and the graphics-end mode, from
+ * the event handler, which runs on the job of the Gracht server. An event can come before the
  * answer to the spawn, so they are kept by process and looked up later.
  */
 struct __ChildExits {
@@ -199,6 +207,10 @@ static struct __ChildExits    g_childExits;
 // The run of the GPU part. It keeps the list image of a tile, so it lives
 // here and not on the stack of the main job.
 static struct DisplayGpuRun g_gpu;
+
+// The graphics session of the graphics-end mode, of the program or of its
+// child. Its table of held objects is too large for the stack as well.
+static struct V3dTestRun g_graphicsEnd;
 
 /** Records the first device of a search's protocol. */
 static void
@@ -651,6 +663,32 @@ __GraphicsNow(
     return (uint64_t)now.Seconds * 1000000000U + (uint64_t)now.Nanoseconds;
 }
 
+/**
+ * @brief Finds the graphics driver and fills the transport that reaches it.
+ * driverIdOut is the context of the transport, so it must stay valid as long
+ * as the transport is used.
+ */
+static oserr_t
+__FindGraphics(
+    _Out_ uuid_t*                  deviceIdOut,
+    _Out_ uuid_t*                  driverIdOut,
+    _Out_ struct V3dTestTransport* transportOut)
+{
+    oserr_t status;
+
+    status = __FindDriver(&g_graphicsSearch, deviceIdOut, driverIdOut);
+    if (status != OS_EOK) {
+        return status;
+    }
+    NOTICE("displaytest: found graphics device %u on driver %u", *deviceIdOut, *driverIdOut);
+    transportOut->Client = GetGrachtClient();
+    transportOut->Context = driverIdOut;
+    transportOut->Prepare = __GraphicsPrepare;
+    transportOut->Await = __GraphicsAwait;
+    transportOut->Now = __GraphicsNow;
+    return OS_EOK;
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // The steps of both modes.
 
@@ -685,6 +723,9 @@ __ParseMode(
     }
     if (strcmp(arguments, "session-end") == 0) {
         return __ModeSessionEnd;
+    }
+    if (strcmp(arguments, "graphics-end") == 0) {
+        return __ModeGraphicsEnd;
     }
     return __ModeUnknown;
 }
@@ -1003,15 +1044,9 @@ __RunGpuPresent(
         return;
     }
 
-    if (__FindDriver(&g_graphicsSearch, &graphicsDeviceId, &graphicsDriverId) != OS_EOK) {
+    if (__FindGraphics(&graphicsDeviceId, &graphicsDriverId, &transport) != OS_EOK) {
         return;
     }
-    NOTICE("displaytest: found graphics device %u on driver %u", graphicsDeviceId, graphicsDriverId);
-    transport.Client = GetGrachtClient();
-    transport.Context = &graphicsDriverId;
-    transport.Prepare = __GraphicsPrepare;
-    transport.Await = __GraphicsAwait;
-    transport.Now = __GraphicsNow;
 
     DisplayGpuRender(&g_gpu, &transport, &gpuImage, __GPU_WAIT_NS);
     V3dTestSummary(&g_gpu.Run.Result, summary, sizeof(summary));
@@ -1228,15 +1263,9 @@ __RunGpuRenderWait(
         return;
     }
 
-    if (__FindDriver(&g_graphicsSearch, &graphicsDeviceId, &graphicsDriverId) != OS_EOK) {
+    if (__FindGraphics(&graphicsDeviceId, &graphicsDriverId, &transport) != OS_EOK) {
         return;
     }
-    NOTICE("displaytest: found graphics device %u on driver %u", graphicsDeviceId, graphicsDriverId);
-    transport.Client = GetGrachtClient();
-    transport.Context = &graphicsDriverId;
-    transport.Prepare = __GraphicsPrepare;
-    transport.Await = __GraphicsAwait;
-    transport.Now = __GraphicsNow;
 
     // The session that imports the image stays open until the image was
     // shown, so its progress record keeps telling about the jobs.
@@ -1259,35 +1288,28 @@ __RunGpuRenderWait(
 // The calls of the session-end mode on Vali (session_end.h). Their context
 // is the struct __Display of the process.
 
+/**
+ * @brief Starts the program again as a child with these arguments and
+ * capabilities, and asks processd for its child_exited event.
+ */
 static oserr_t
-__SessionEndSpawnChild(
-    _In_  void*                      context,
-    _In_  enum DisplaySessionEndCase which,
-    _Out_ uuid_t*                    childOut)
+__SpawnChild(
+    _In_  const char*    arguments,
+    _In_  Capabilities_t capabilities,
+    _Out_ uuid_t*        childOut)
 {
     OSProcessIdentity_t identity;
     OSProcessOptions_t* options;
-    char                arguments[__COMMAND_LINE_BYTES];
     oserr_t             status;
 
-    _CRT_UNUSED(context);
-    status = DisplaySessionEndChildArguments(which, arguments, sizeof(arguments));
-    if (status != OS_EOK) {
-        ERROR("displaytest: the arguments of the child do not fit: %u", status);
-        return status;
-    }
     options = OSProcessOptionsNew();
     if (options == NULL) {
         ERROR("displaytest: no memory for the options of the child");
         return OS_EOOM;
     }
 
-    // The child needs display-control for its control session. processd
-    // gives a capability only to a spawner that holds grant-control
-    // (PmAuthorizeSpawn in services/processd/process.c), which the manifest
-    // of this mode gives the program (displaytest-session-end.yaml).
     OSProcessOptionsSetArguments(options, arguments);
-    OSProcessOptionsSetCapabilities(options, CAPABILITY_DISPLAY_CONTROL);
+    OSProcessOptionsSetCapabilities(options, capabilities);
     OSProcessOptionsSetExitEvent(options, true);
     status = OSProcessSpawn(__PROGRAM_PATH, options, &identity);
     OSProcessOptionsDelete(options);
@@ -1299,6 +1321,29 @@ __SessionEndSpawnChild(
            (unsigned long long)identity.Principal);
     *childOut = identity.Process;
     return OS_EOK;
+}
+
+static oserr_t
+__SessionEndSpawnChild(
+    _In_  void*                      context,
+    _In_  enum DisplaySessionEndCase which,
+    _Out_ uuid_t*                    childOut)
+{
+    char    arguments[__COMMAND_LINE_BYTES];
+    oserr_t status;
+
+    _CRT_UNUSED(context);
+    status = DisplaySessionEndChildArguments(which, arguments, sizeof(arguments));
+    if (status != OS_EOK) {
+        ERROR("displaytest: the arguments of the child do not fit: %u", status);
+        return status;
+    }
+
+    // The child needs display-control for its control session. processd
+    // gives a capability only to a spawner that holds grant-control
+    // (PmAuthorizeSpawn in services/processd/process.c), which the manifest
+    // of this mode gives the program (displaytest-session-end.yaml).
+    return __SpawnChild(arguments, CAPABILITY_DISPLAY_CONTROL, childOut);
 }
 
 /** Takes the child_exited event of child. Requires g_childExits.Lock. */
@@ -1485,6 +1530,24 @@ __SessionEndCalls(
 }
 
 /**
+ * @brief Registers for the child_exited events. processd sends the event to
+ * the client that sent the spawn, which is this one
+ * (OSProcessOptionsSetExitEvent).
+ */
+static oserr_t
+__RegisterForChildExits(void)
+{
+    int result;
+
+    result = sys_process_client_register(GetGrachtClient(), &g_processEvents);
+    if (result != 0) {
+        ERROR("displaytest: FAIL sys_process_client_register: %i", result);
+        return OS_EPROTOCOL;
+    }
+    return OS_EOK;
+}
+
+/**
  * @brief The session-end mode of the program. It found the display and has
  * no session: the child takes control first.
  */
@@ -1493,20 +1556,100 @@ __RunSessionEnd(
     _In_ struct __Display* display)
 {
     struct DisplaySessionEndCalls calls = __SessionEndCalls(display);
-    int                           result;
 
-    // processd sends the child_exited event to the client that sent the
-    // spawn, which is this one (OSProcessOptionsSetExitEvent).
-    result = sys_process_client_register(GetGrachtClient(), &g_processEvents);
-    if (result != 0) {
-        ERROR("displaytest: FAIL sys_process_client_register: %i", result);
+    if (__RegisterForChildExits() != OS_EOK) {
         return;
     }
     (void)DisplaySessionEndRun(&calls);
 }
 
-// The case of the child, read from its command line by ServiceInitialize.
+/////////////////////////////////////////////////////////////////////////////
+// The graphics-end mode (graphics_end.h).
+
+static oserr_t
+__GraphicsEndSpawnChild(
+    _In_  void*                         context,
+    _In_  enum DisplaySessionEndCase    which,
+    _In_  const struct sys_grant_token* image,
+    _Out_ uuid_t*                       childOut)
+{
+    char    arguments[__COMMAND_LINE_BYTES];
+    oserr_t status;
+
+    _CRT_UNUSED(context);
+    status = DisplayGraphicsEndChildArguments(which, image, arguments, sizeof(arguments));
+    if (status != OS_EOK) {
+        ERROR("displaytest: the arguments of the child do not fit: %u", status);
+        return status;
+    }
+
+    // The child talks to deviced and to the graphics driver only, which need
+    // no capability. So the program needs none to start it.
+    return __SpawnChild(arguments, 0, childOut);
+}
+
+/** The calls of the graphics-end mode. Their context is not used. */
+static struct DisplayGraphicsEndCalls
+__GraphicsEndCalls(
+    _In_ const struct V3dTestTransport* transport)
+{
+    struct DisplayGraphicsEndCalls calls = {
+        .Context = NULL,
+        .Transport = transport,
+        .SpawnChild = __GraphicsEndSpawnChild,
+        .WaitChildExit = __SessionEndWaitChild,
+        .EndProcess = __SessionEndEndProcess,
+        .Now = __SessionEndNow,
+        .Sleep = __SessionEndSleep
+    };
+    return calls;
+}
+
+/**
+ * @brief The graphics-end mode of the program. Image 0 is shown red, and the
+ * children import image 1. After both cases passed the program shows image 1,
+ * which is green.
+ */
+static void
+__RunGraphicsEnd(
+    _In_ const struct __Display* display)
+{
+    struct __TestImage             images[2];
+    struct sys_grant_token         token = { 0 };
+    struct V3dTestTransport        transport = { 0 };
+    struct DisplayGraphicsEndCalls calls;
+    uuid_t                         graphicsDeviceId = UUID_INVALID;
+    uuid_t                         graphicsDriverId = UUID_INVALID;
+
+    memset(images, 0, sizeof(images));
+    if (__ShowFirstImage(display, images) != OS_EOK) {
+        return;
+    }
+    __PaintSolid(&images[1], DISPLAY_SESSION_END_PARENT_COLOR);
+    if (__ShareImage(display, &images[1], &token) != OS_EOK) {
+        return;
+    }
+    if (__FindGraphics(&graphicsDeviceId, &graphicsDriverId, &transport) != OS_EOK) {
+        return;
+    }
+    if (__RegisterForChildExits() != OS_EOK) {
+        return;
+    }
+    calls = __GraphicsEndCalls(&transport);
+    if (DisplayGraphicsEndRun(&calls, &g_graphicsEnd, &token) != OS_EOK) {
+        return;
+    }
+    if (__FlipToSecondImage(display, images) != OS_EOK) {
+        ERROR("displaytest: showing image 1 after graphics-end failed");
+        return;
+    }
+    NOTICE("displaytest: image 1 (solid green) presented");
+}
+
+// The case of the child, and the token of the image for a child of the
+// graphics-end mode, read from its command line by ServiceInitialize.
 static enum DisplaySessionEndCase g_childCase;
+static struct sys_grant_token     g_childImage;
 
 /**
  * @brief The main job of the child of the session-end mode. A child that
@@ -1529,6 +1672,32 @@ __DisplayTestChildMain(
     DisplaySessionEndChildRun(&calls, g_childCase);
 }
 
+/**
+ * @brief The main job of the child of the graphics-end mode. A child that
+ * cannot find the graphics driver ends with exit(1), which the program sees.
+ */
+static void
+__DisplayTestGraphicsChildMain(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    struct V3dTestTransport        transport = { 0 };
+    struct DisplayGraphicsEndCalls calls;
+    uuid_t                         graphicsDeviceId = UUID_INVALID;
+    uuid_t                         graphicsDriverId = UUID_INVALID;
+
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+    if (__SubscribeToDevices() != OS_EOK ||
+        __FindGraphics(&graphicsDeviceId, &graphicsDriverId, &transport) != OS_EOK) {
+        ERROR("displaytest-graphics-child: FAIL case %s: the graphics driver was not found",
+              DisplaySessionEndCaseName(g_childCase));
+        exit(1);
+    }
+    calls = __GraphicsEndCalls(&transport);
+    DisplayGraphicsEndChildRun(&calls, &g_graphicsEnd, g_childCase, &g_childImage);
+}
+
 static void
 __DisplayTestMain(
     _In_ void* argument,
@@ -1542,8 +1711,8 @@ __DisplayTestMain(
 
     NOTICE("displaytest: starting, arguments \"%s\"", DISPLAYTEST_ARGUMENTS);
     if (mode == __ModeUnknown) {
-        ERROR("displaytest: FAIL unknown mode \"%s\", use color-bars, gpu-present, gpu-render-wait or session-end",
-              DISPLAYTEST_ARGUMENTS);
+        ERROR("displaytest: FAIL unknown mode \"%s\", use color-bars, gpu-present, gpu-render-wait, session-end "
+              "or graphics-end", DISPLAYTEST_ARGUMENTS);
         return;
     }
     if (__SubscribeToDevices() != OS_EOK) {
@@ -1565,19 +1734,20 @@ __DisplayTestMain(
         __RunColorBars(&display);
     } else if (mode == __ModeGpuPresent) {
         __RunGpuPresent(&display);
+    } else if (mode == __ModeGraphicsEnd) {
+        __RunGraphicsEnd(&display);
     } else {
         __RunGpuRenderWait(&display);
     }
 }
 
 /**
- * @brief Tells whether this process is the child of the session-end mode,
- * from its command line, and which case it runs.
- * @return true for the child, false for the program itself.
+ * @brief Picks the main job of this process from its command line: the
+ * program's own, or that of a child of the session-end or the graphics-end
+ * mode, whose options go to g_childCase and g_childImage.
  */
-static bool
-__IsSessionEndChild(
-    _Out_ enum DisplaySessionEndCase* whichOut)
+static usched_task_fn
+__PickMainJob(void)
 {
     char    commandLine[__COMMAND_LINE_BYTES] = { 0 };
     size_t  length = sizeof(commandLine) - 1U;
@@ -1586,22 +1756,30 @@ __IsSessionEndChild(
     status = OSProcessCommandLine(commandLine, &length);
     if (status != OS_EOK) {
         ERROR("displaytest: reading the command line failed: %u", status);
-        return false;
+        return __DisplayTestMain;
     }
     commandLine[sizeof(commandLine) - 1U] = '\0';
-    status = DisplaySessionEndChildCase(commandLine, whichOut);
+    status = DisplaySessionEndChildCase(commandLine, &g_childCase);
     if (status == OS_EINVALPARAMS) {
         ERROR("displaytest-child: FAIL unknown case in \"%s\"", commandLine);
         exit(1);
     }
-    return status == OS_EOK;
+    if (status == OS_EOK) {
+        return __DisplayTestChildMain;
+    }
+    status = DisplayGraphicsEndChildOptions(commandLine, &g_childCase, &g_childImage);
+    if (status == OS_EINVALPARAMS) {
+        ERROR("displaytest-graphics-child: FAIL unknown case or token in \"%s\"", commandLine);
+        exit(1);
+    }
+    return status == OS_EOK ? __DisplayTestGraphicsChildMain : __DisplayTestMain;
 }
 
 void
 ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
-    usched_task_fn job = __DisplayTestMain;
+    usched_task_fn job;
     int            result;
 
     _CRT_UNUSED(startupOptions);
@@ -1619,9 +1797,7 @@ ServiceInitialize(
     usched_cnd_init(&g_events.Changed);
     usched_mtx_init(&g_childExits.Lock, USCHED_MUTEX_PLAIN);
     usched_cnd_init(&g_childExits.Changed);
-    if (__IsSessionEndChild(&g_childCase)) {
-        job = __DisplayTestChildMain;
-    }
+    job = __PickMainJob();
 
     result = sys_device_client_register(GetGrachtClient(), &g_deviceEvents);
     if (result != 0) {

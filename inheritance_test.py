@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory(prefix="vali-inheritance-") as directory:
     for name, before, after in (
         ("ignore occupied descriptor", "stdio_handle_get((int)output->descriptors[i].descriptor) != NULL", "false"),
         ("omit alias reference", "status = OSHandlesAcquire(&resources[resource].Handle);", "status = OS_EOK;"),
+        ("import keeps the use of the creator", "        stdio_handle_release(descriptor);\n", ""),
         ("accept trailing payload", "wire.error || wire.index != length", "wire.error"),
     ):
         mutant = output / "import-mutant.c"

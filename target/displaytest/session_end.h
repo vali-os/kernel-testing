@@ -147,6 +147,31 @@ DisplaySessionEndCaseName(
     _In_ enum DisplaySessionEndCase which);
 
 /**
+ * @brief The case with this name.
+ * @param name The name, which need not end with a zero.
+ * @param length Its length in bytes.
+ * @return OS_EOK, or OS_EINVALPARAMS for an unknown name.
+ */
+oserr_t
+DisplaySessionEndCaseFromName(
+    _In_  const char*                 name,
+    _In_  size_t                      length,
+    _Out_ enum DisplaySessionEndCase* whichOut);
+
+/**
+ * @brief Checks that the child of a case ended the way the case asks, and
+ * logs how it ended. A child that failed before its end exits with 1 and no
+ * crash report. The graphics-end mode uses it too.
+ * @param mode The name of the mode in the log lines.
+ * @return OS_EOK, or OS_EUNKNOWN (logged as a FAIL line).
+ */
+oserr_t
+DisplaySessionEndCheckReport(
+    _In_ const char*                           mode,
+    _In_ enum DisplaySessionEndCase            which,
+    _In_ const struct DisplaySessionEndReport* report);
+
+/**
  * @brief Writes the command line of the child of a case: the API path its
  * service runtime needs, which ends with the name of the case, and the
  * option that names its case.

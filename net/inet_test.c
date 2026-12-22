@@ -1,14 +1,15 @@
 /**
  * Host tests for the Internet sockets of the stack (inet/inet.h). The tests
- * build the whole stack with ARP, IPv4, ICMP, UDP and the layer, and play the
+ * build the whole stack with ARP, IPv4, ICMP, UDP, TCP and the layer, and play the
  * client with the libds streambuffer functions on real pipes, so the layer is
  * checked against the pipe format that clients use. Frames go in the way an
  * adapter delivers them, and the tests look at the frames the stack hands to
  * the adapter. The clock is set by the test.
  *
  * TestThreads runs the stack worker on a thread of its own, against threads
- * that open, bind, read the bound address, send and close sockets. core_test.py --tsan builds it with
- * ThreadSanitizer.
+ * that open, bind, read the bound address, send and close datagram sockets.
+ * TestStreamThreads does the same with stream sockets, whose clients also sleep
+ * on the pipes. core_test.py --tsan builds both with ThreadSanitizer.
  */
 
 #include "net_test.h"
@@ -17,10 +18,14 @@
 #include "libds_host.h"
 #include "api/inet/inet-private.h"
 #include "base/packet/storage.h"
+#include "protocols/tcp/tcp-private.h"
 #include "runtime/protocols.h"
+#include <ds/ds.h>
+#include <os/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <time.h>
 
 #define DEVICE   1
 #define PORT     0
@@ -280,6 +285,26 @@ TestInetConfig(void)
     return config;
 }
 
+// How long TCP keeps a finished connection. A test that changes it sets it back.
+static uint64_t g_timeWait = 60 * SECOND;
+
+// The settings of TCP. Fewer retries than in the runtime keep the tests short.
+static NetTcpConfig_t
+TestTcpConfig(void)
+{
+    NetTcpConfig_t config = {
+        .MaxSockets = TEST_SOCKETS + 4, .MaxSegments = 16, .MaxSegmentsPerConnection = 4,
+        .EphemeralFirst = 41000, .EphemeralLast = 41010, .Account = 3, .HopLimit = 64, .MaxBacklog = 4,
+        .RetransmitFirstNanoseconds = SECOND, .RetransmitMinNanoseconds = SECOND / 5,
+        .RetransmitMaxNanoseconds = 120 * SECOND, .RetransmitFallbackNanoseconds = 3 * SECOND,
+        .DelayedAckNanoseconds = SECOND / 25, .SynRetries = 2, .SynAckRetries = 2, .DataRetries = 3,
+        .TimeWaitNanoseconds = g_timeWait, .FinWait2Nanoseconds = 60 * SECOND,
+        .IncomingNanoseconds = 10 * SECOND, .InitialWindowSegments = 10, .MinSendMss = 48,
+        .RepliesPerSecond = 100, .ReplyBurst = 10
+    };
+    return config;
+}
+
 static uint32_t
 FixedRandom(void* context)
 {
@@ -302,7 +327,7 @@ CreateStack(Fixture_t* fixture, uint32_t maxPerAccount)
             .MaxRequests = 32, .MaxBytes = 64 * 1024, .MaxPerAccount = maxPerAccount, .MaxReselections = 2,
             .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
         },
-        .MaxInterfaces = 1, .MaxRoutes = 4, .MaxAddresses = 4, .MaxTimers = 16, .MaxCommands = 2,
+        .MaxInterfaces = 1, .MaxRoutes = 4, .MaxAddresses = 4, .MaxTimers = 32, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
         .Now = Clock, .ClockContext = fixture, .Wake = Wake, .WakeContext = fixture,
         .Random = FixedRandom, .RandomContext = fixture,
@@ -354,7 +379,7 @@ CheckBroadcastRoute(Fixture_t* fixture)
     CHECK(result.Interface.Generation == fixture->Interface.Generation);
 }
 
-// Creates the stack with ARP, IPv4, ICMP, UDP and the layer with the given
+// Creates the stack with ARP, IPv4, ICMP, UDP, TCP and the layer with the given
 // settings, the hooks of the tests and one running adapter.
 static Fixture_t*
 StartWith(const NetInetConfig_t* inetConfig, uint32_t maxPerAccount)
@@ -369,6 +394,7 @@ StartWith(const NetInetConfig_t* inetConfig, uint32_t maxPerAccount)
     Fixture_t*          fixture = calloc(1, sizeof(Fixture_t));
     NetModuleServices_t services;
     NetUdpConfig_t      udpConfig;
+    NetTcpConfig_t      tcpConfig = TestTcpConfig();
     NetOpConfig_t       opConfig;
     NetInetHooks_t      hooks;
 
@@ -391,9 +417,10 @@ StartWith(const NetInetConfig_t* inetConfig, uint32_t maxPerAccount)
     CHECK_OK(NetIcmpAdd(&services, fixture->Modules.Ipv4, &icmpConfig, &fixture->Modules.Icmp));
     CHECK_OK(NetUdpAdd(&services, fixture->Modules.Ipv4, fixture->Modules.Icmp, &udpConfig,
                        &fixture->Modules.Udp));
+    CHECK_OK(NetTcpAdd(&services, fixture->Modules.Ipv4, &tcpConfig, &fixture->Modules.Tcp));
     CHECK_OK(NetOpAdd(&services, &opConfig, &fixture->Modules.Operations));
-    CHECK_OK(NetInetAdd(&services, fixture->Modules.Udp, fixture->Modules.Operations, inetConfig,
-                        &fixture->Modules.Inet));
+    CHECK_OK(NetInetAdd(&services, fixture->Modules.Udp, fixture->Modules.Tcp, fixture->Modules.Operations,
+                        inetConfig, &fixture->Modules.Inet));
     hooks = (NetInetHooks_t) { .Context = fixture, .Notify = HookNotify, .Released = HookReleased };
     CHECK_OK(NetInetSetHooks(fixture->Modules.Inet, &hooks));
     AttachAdapter(fixture);
@@ -603,7 +630,7 @@ NewPipe(unsigned int clientSide)
 }
 
 static oserr_t
-TryOpenSocket(Fixture_t* fixture, TestSocket_t* socket, uint64_t client, uint64_t key)
+TryOpenKind(Fixture_t* fixture, enum NetInetSocketKind kind, TestSocket_t* socket, uint64_t client, uint64_t key)
 {
     NetInetPipe_t send;
     NetInetPipe_t receive;
@@ -614,8 +641,13 @@ TryOpenSocket(Fixture_t* fixture, TestSocket_t* socket, uint64_t client, uint64_
     socket->Key = key;
     send = (NetInetPipe_t) { .Stream = socket->Send, .Capacity = PIPE_CAPACITY };
     receive = (NetInetPipe_t) { .Stream = socket->Receive, .Capacity = PIPE_CAPACITY };
-    return NetInetSocketOpen(fixture->Modules.Inet, NET_INET_SOCKET_DATAGRAM, client, key, &send, &receive,
-                             &socket->Ref);
+    return NetInetSocketOpen(fixture->Modules.Inet, kind, client, key, &send, &receive, &socket->Ref);
+}
+
+static oserr_t
+TryOpenSocket(Fixture_t* fixture, TestSocket_t* socket, uint64_t client, uint64_t key)
+{
+    return TryOpenKind(fixture, NET_INET_SOCKET_DATAGRAM, socket, client, key);
 }
 
 static void
@@ -824,6 +856,8 @@ TestAddChecks(void)
     NetIpv4_t*          ipv4;
     NetIcmp_t*          icmp;
     NetUdp_t*           udp;
+    NetTcp_t*           tcp;
+    NetTcpConfig_t      tcpConfig = TestTcpConfig();
     NetOpEngine_t*      engine;
     NetInet_t*          inet = NULL;
     const NetIcmpConfig_t icmpConfig = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
@@ -834,35 +868,37 @@ TestAddChecks(void)
     CHECK_OK(NetIpv4Add(&services, &ipv4));
     CHECK_OK(NetIcmpAdd(&services, ipv4, &icmpConfig, &icmp));
     CHECK_OK(NetUdpAdd(&services, ipv4, icmp, &udpConfig, &udp));
+    CHECK_OK(NetTcpAdd(&services, ipv4, &tcpConfig, &tcp));
     CHECK_OK(NetOpAdd(&services, &opConfig, &engine));
 
     config = TestInetConfig();
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(NULL, udp, engine, &config, &inet));
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, NULL, engine, &config, &inet));
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, NULL, &config, &inet));
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, engine, NULL, &inet));
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, engine, &config, NULL));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(NULL, udp, tcp, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, NULL, tcp, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, NULL, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, NULL, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, engine, NULL, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, engine, &config, NULL));
     config.MaxSockets = 0;
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, engine, &config, &inet));
     config.MaxSockets = NET_INET_MAX_SOCKETS + 1;
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, engine, &config, &inet));
     config = TestInetConfig();
     config.SendsPerSocket = 0;
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, engine, &config, &inet));
     config = TestInetConfig();
     config.SendBudget = 0;
-    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, engine, &config, &inet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetInetAdd(&services, udp, tcp, engine, &config, &inet));
     CHECK(inet == NULL);
 
     // The largest number of sockets is allowed. Reusing an already-hooked
     // engine is refused.
     config = TestInetConfig();
     config.MaxSockets = NET_INET_MAX_SOCKETS;
-    CHECK_OK(NetInetAdd(&services, udp, engine, &config, &inet));
+    CHECK_OK(NetInetAdd(&services, udp, tcp, engine, &config, &inet));
     CHECK(inet != NULL);
     {
         NetInet_t* duplicate = NULL;
-        CHECK_STATUS(OS_EBUSY, NetInetAdd(&services, udp, engine, &config, &duplicate));
+        CHECK_STATUS(OS_EBUSY, NetInetAdd(&services, udp, tcp, engine, &config, &duplicate));
         CHECK(duplicate == NULL);
     }
     CHECK_OK(NetCoreShutdown(fixture->Core));
@@ -885,6 +921,7 @@ TestProtocolsAddInet(void)
     CreateStack(fixture, 16);
     CHECK_OK(NetProtocolsAdd(fixture->Core, &fixture->Modules));
     CHECK(fixture->Modules.Operations != NULL && fixture->Modules.Inet != NULL && fixture->Modules.Udp != NULL);
+    CHECK(fixture->Modules.Inet->Tcp == fixture->Modules.Tcp && fixture->Modules.Tcp != NULL);
     CHECK(fixture->Modules.Inet->Config.MaxSockets == 64);
     CHECK(fixture->Modules.Inet->Config.SendsPerSocket == 4 && fixture->Modules.Inet->Config.SendBudget == 4);
     for (i = 0; i < 81; i++) {
@@ -1942,6 +1979,1224 @@ TestShutdown(void)
 }
 
 /**
+ * Stream sockets. The test plays the peer: it builds the segments with the
+ * sequence numbers it holds itself, and reads what the stack sent from the
+ * adapter.
+ */
+
+#define FIN 0x01
+#define SYN 0x02
+#define RST 0x04
+#define ACK 0x10
+
+#define TCP_SIZE    20
+#define PEER_PORT   7000
+#define PEER_ISN    0x10000000U
+#define PEER_WINDOW 5000
+#define PEER_MSS    1200
+#define MILLISECOND 1000000ULL
+
+// One connection as the peer sees it. Next is the next sequence number of the
+// peer, and Ack the next one it expects from the stack.
+typedef struct Peer {
+    uint16_t LocalPort;
+    uint16_t RemotePort;
+    uint32_t Next;
+    uint32_t Ack;
+} Peer_t;
+
+static uint32_t
+ReadBe32(const uint8_t* bytes)
+{
+    return ((uint32_t)ReadBe16(&bytes[0]) << 16) | ReadBe16(&bytes[2]);
+}
+
+static void
+WriteBe32(uint8_t* bytes, uint32_t value)
+{
+    WriteBe16(&bytes[0], (uint16_t)(value >> 16));
+    WriteBe16(&bytes[2], (uint16_t)(value & 0xFFFF));
+}
+
+// Builds a segment from the peer to this host. A SYN carries the MSS option.
+static uint32_t
+MakeSegment(uint8_t* frame, const Peer_t* peer, uint32_t sequence, uint8_t flags, const uint8_t* text,
+            uint32_t textLength)
+{
+    // The pseudo header and the segment behind it, for the checksum. The spare
+    // byte pads a segment of an odd length.
+    uint8_t  sum[12 + MAX_FRAME + 1] = { 0 };
+    uint8_t* ip = &frame[ETHERNET_SIZE];
+    uint8_t* tcp = &ip[IPV4_SIZE];
+    uint32_t header = (flags & SYN) != 0 ? TCP_SIZE + 4 : TCP_SIZE;
+    uint32_t length = header + textLength;
+    uint32_t total = IPV4_SIZE + length;
+
+    memset(frame, 0, MAX_FRAME);
+    PutEthernet(frame, g_ourLink, g_peerLink, 0x0800);
+    ip[0] = 0x45;
+    WriteBe16(&ip[2], (uint16_t)total);
+    ip[8] = 50;
+    ip[9] = NET_IP_PROTOCOL_TCP;
+    memcpy(&ip[12], g_peerAddress, 4);
+    memcpy(&ip[16], g_ourAddress, 4);
+    WriteBe16(&ip[10], Checksum(ip, IPV4_SIZE));
+
+    WriteBe16(&tcp[0], peer->RemotePort);
+    WriteBe16(&tcp[2], peer->LocalPort);
+    WriteBe32(&tcp[4], sequence);
+    WriteBe32(&tcp[8], (flags & ACK) != 0 ? peer->Ack : 0);
+    tcp[12] = (uint8_t)((header / 4) << 4);
+    tcp[13] = flags;
+    WriteBe16(&tcp[14], PEER_WINDOW);
+    if ((flags & SYN) != 0) {
+        tcp[20] = 2;
+        tcp[21] = 4;
+        WriteBe16(&tcp[22], PEER_MSS);
+    }
+    if (textLength != 0) {
+        memcpy(&tcp[header], text, textLength);
+    }
+    memcpy(&sum[0], &ip[12], 8);
+    sum[9] = NET_IP_PROTOCOL_TCP;
+    WriteBe16(&sum[10], (uint16_t)length);
+    memcpy(&sum[12], tcp, length);
+    WriteBe16(&tcp[16], Checksum(sum, 12 + length + (length & 1)));
+    return ETHERNET_SIZE + total < 60 ? 60 : ETHERNET_SIZE + total;
+}
+
+// Hands a segment of the peer to the stack without running it. The text is
+// that of FillPayload.
+static void
+PeerOffer(Fixture_t* fixture, const Peer_t* peer, uint32_t sequence, uint8_t flags, uint32_t textLength, uint8_t seed)
+{
+    uint8_t frame[MAX_FRAME];
+    uint8_t text[MAX_FRAME];
+
+    FillPayload(text, textLength, seed);
+    OfferOnly(fixture, frame, MakeSegment(frame, peer, sequence, flags, text, textLength));
+}
+
+// Sends the next segment of the peer and moves its sequence number on.
+static void
+PeerSend(Fixture_t* fixture, Peer_t* peer, uint8_t flags, uint32_t textLength, uint8_t seed)
+{
+    PeerOffer(fixture, peer, peer->Next, flags, textLength, seed);
+    peer->Next += textLength + ((flags & (SYN | FIN)) != 0 ? 1 : 0);
+    Drain(fixture);
+}
+
+static const uint8_t*
+SentTcp(const Fixture_t* fixture, uint32_t index)
+{
+    const uint8_t* ip = &fixture->Sent[index].Bytes[ETHERNET_SIZE];
+
+    CHECK(index < fixture->SentCount && ip[9] == NET_IP_PROTOCOL_TCP);
+    CHECK(memcmp(&ip[12], g_ourAddress, 4) == 0 && memcmp(&ip[16], g_peerAddress, 4) == 0);
+    return &fixture->Sent[index].Bytes[ETHERNET_SIZE + IPV4_SIZE];
+}
+
+// Checks the flags, the sequence number and the text of a sent segment. The
+// text is that of FillPayload.
+static void
+CheckSegment(const Fixture_t* fixture, uint32_t index, uint8_t flags, uint32_t sequence, uint32_t length, uint8_t seed)
+{
+    const uint8_t* tcp = SentTcp(fixture, index);
+    uint32_t       header = (uint32_t)(tcp[12] >> 4) * 4;
+    uint8_t        expected[MAX_FRAME];
+
+    // PSH says nothing about the state of the connection.
+    CHECK((tcp[13] & (FIN | SYN | RST | ACK)) == flags);
+    CHECK(ReadBe32(&tcp[4]) == sequence);
+    CHECK(fixture->Sent[index].Length == ETHERNET_SIZE + IPV4_SIZE + header + length);
+    FillPayload(expected, length, seed);
+    CHECK(memcmp(&tcp[header], expected, length) == 0);
+}
+
+// Reports every transmit and forgets the frames.
+static void
+ClearSent(Fixture_t* fixture)
+{
+    FinishTransmits(fixture);
+    fixture->SentCount = 0;
+    fixture->Finished = 0;
+}
+
+// Moves the clock in steps of 100 ms. The frames sent meanwhile are forgotten.
+static void
+RunFor(Fixture_t* fixture, uint64_t nanoseconds)
+{
+    uint64_t end = fixture->Now + nanoseconds;
+
+    while (fixture->Now < end) {
+        fixture->Now += 100 * MILLISECOND;
+        Drain(fixture);
+        ClearSent(fixture);
+    }
+}
+
+static NetTcpStats_t
+TcpStats(Fixture_t* fixture)
+{
+    NetTcpStats_t stats;
+
+    NetTcpGetStats(fixture->Modules.Tcp, &stats);
+    return stats;
+}
+
+static NetInetRecord_t*
+RecordOf(Fixture_t* fixture, const TestSocket_t* socket)
+{
+    return &fixture->Modules.Inet->Records[socket->Ref.Slot];
+}
+
+static void
+OpenStream(Fixture_t* fixture, TestSocket_t* socket, uint64_t key)
+{
+    CHECK_OK(TryOpenKind(fixture, NET_INET_SOCKET_STREAM, socket, 1, key));
+}
+
+// Starts a connect and reads the SYN.
+static void
+StartConnect(Fixture_t* fixture, TestSocket_t* socket, uint64_t requestId, Peer_t* peerOut)
+{
+    const uint8_t* tcp;
+
+    CHECK_OK(Connect(fixture, socket, requestId, g_peerAddress, PEER_PORT));
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1);
+    tcp = SentTcp(fixture, 0);
+    CHECK((tcp[13] & (FIN | SYN | RST | ACK)) == SYN && ReadBe16(&tcp[2]) == PEER_PORT);
+    CHECK(ReadBe16(&tcp[14]) == PIPE_CAPACITY);
+    peerOut->LocalPort = ReadBe16(&tcp[0]);
+    peerOut->RemotePort = PEER_PORT;
+    peerOut->Next = PEER_ISN;
+    peerOut->Ack = ReadBe32(&tcp[4]) + 1;
+    ClearSent(fixture);
+}
+
+// Opens a socket and connects it. The frames of the handshake are forgotten.
+static void
+OpenConnected(Fixture_t* fixture, TestSocket_t* socket, uint64_t key, Peer_t* peerOut)
+{
+    OpenStream(fixture, socket, key);
+    StartConnect(fixture, socket, 1, peerOut);
+    PeerSend(fixture, peerOut, SYN | ACK, 0, 0);
+    CHECK(Result(fixture, socket, 1) == OS_EOK);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, ACK, peerOut->Ack, 0, 0);
+    ClearSent(fixture);
+    fixture->EventCount = 0;
+}
+
+// Writes the bytes of FillPayload into the send pipe, as many as fit.
+static uint32_t
+ClientWrite(TestSocket_t* socket, uint32_t length, uint8_t seed)
+{
+    streambuffer_rw_options_t options = { .flags = STREAMBUFFER_NO_BLOCK | STREAMBUFFER_ALLOW_PARTIAL };
+    uint8_t                   bytes[PIPE_CAPACITY * 2];
+
+    CHECK(length <= sizeof(bytes));
+    FillPayload(bytes, length, seed);
+    return (uint32_t)streambuffer_stream_out(socket->Send, bytes, length, &options);
+}
+
+// Reads what the receive pipe has, at most limit bytes, and checks that they
+// are those of FillPayload.
+static uint32_t
+ClientRead(TestSocket_t* socket, uint32_t limit, uint8_t seed)
+{
+    streambuffer_rw_options_t options = { .flags = STREAMBUFFER_NO_BLOCK | STREAMBUFFER_ALLOW_PARTIAL };
+    uint8_t                   bytes[PIPE_CAPACITY];
+    uint8_t                   expected[PIPE_CAPACITY];
+    uint32_t                  length;
+
+    CHECK(limit <= sizeof(bytes));
+    length = (uint32_t)streambuffer_stream_in(socket->Receive, bytes, limit, &options);
+    FillPayload(expected, length, seed);
+    CHECK(memcmp(bytes, expected, length) == 0);
+    return length;
+}
+
+static bool
+IsEnded(streambuffer_t* pipe)
+{
+    return streambuffer_has_option(pipe, STREAMBUFFER_ENDED) != 0;
+}
+
+// Closes a socket that TCP releases without help of the peer.
+static void
+CloseStream(Fixture_t* fixture, TestSocket_t* socket)
+{
+    CloseSocket(fixture, socket);
+    ClearSent(fixture);
+}
+
+// Closes a connected socket in both directions, with the peer playing along.
+static void
+FinishStream(Fixture_t* fixture, TestSocket_t* socket, Peer_t* peer)
+{
+    uint32_t released = fixture->ReleasedCount;
+
+    CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &socket->Ref));
+    Drain(fixture);
+    peer->Ack++;
+    PeerSend(fixture, peer, FIN | ACK, 0, 0);
+    ClearSent(fixture);
+    CHECK(fixture->ReleasedCount == released + 1 && fixture->Released[released] == socket->Key);
+    FreePipes(socket);
+}
+
+// A stream socket that is never used opens no TCP socket and is released by its
+// close.
+static void
+TestStreamOpenAndClose(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    uint8_t      bytes[4];
+    uint16_t     port;
+
+    OpenStream(fixture, &socket, 1);
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    CHECK(TcpStats(fixture).Sockets == 0 && InetStats(fixture).Sockets == 1);
+    CHECK_OK(GetAddress(fixture, &socket, NET_INET_ADDRESS_LOCAL, bytes, &port));
+    CHECK(port == 0);
+    CHECK_STATUS(OS_ENOTCONNECTED, GetAddress(fixture, &socket, NET_INET_ADDRESS_PEER, bytes, &port));
+    CloseStream(fixture, &socket);
+    CHECK(fixture->ReleasedCount == 1 && fixture->EventCount == 0);
+    Stop(fixture);
+}
+
+static void
+TestStreamBind(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    TestSocket_t other;
+    uint8_t      bytes[4];
+    uint16_t     port;
+
+    OpenStream(fixture, &socket, 1);
+    OpenStream(fixture, &other, 2);
+    CHECK_OK(Bind(fixture, &socket, 1, g_ourAddress, 5000));
+    CHECK(Result(fixture, &socket, 1) == OS_EOK);
+    CHECK(CountEvents(fixture, 1, NET_INET_EVENT_RESULT) == 1);
+    CHECK_OK(GetAddress(fixture, &socket, NET_INET_ADDRESS_LOCAL, bytes, &port));
+    CHECK(port == 5000 && memcmp(bytes, g_ourAddress, 4) == 0);
+    CHECK_STATUS(OS_ENOTCONNECTED, GetAddress(fixture, &socket, NET_INET_ADDRESS_PEER, bytes, &port));
+    CHECK_OK(Bind(fixture, &socket, 2, g_ourAddress, 5001));
+    CHECK(Result(fixture, &socket, 2) == OS_EINVALPARAMS);
+    CHECK_OK(Bind(fixture, &other, 3, g_ourAddress, 5000));
+    CHECK(Result(fixture, &other, 3) == OS_EADDRINUSE);
+
+    // The port tables of TCP and UDP are apart, and a close frees the port.
+    CHECK(TcpStats(fixture).Sockets == 2);
+    CloseStream(fixture, &socket);
+    CHECK(TcpStats(fixture).Sockets == 1);
+    CHECK_OK(Bind(fixture, &other, 4, g_ourAddress, 5000));
+    CHECK(Result(fixture, &other, 4) == OS_EOK);
+    CloseStream(fixture, &other);
+    Stop(fixture);
+}
+
+// The result of a connect comes with the end of the handshake, and the peer is
+// only published then.
+static void
+TestStreamConnect(void)
+{
+    Fixture_t*   fixture = Start();
+    NetInet_t*   inet = fixture->Modules.Inet;
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint64_t     id;
+    oserr_t      status;
+    uint8_t      bytes[4];
+    uint16_t     port;
+
+    LearnPeer(fixture);
+    OpenStream(fixture, &socket, 1);
+    CHECK_OK(Bind(fixture, &socket, 1, (uint8_t[4]) { 0 }, 5000));
+    CHECK(Result(fixture, &socket, 1) == OS_EOK);
+    fixture->EventCount = 0;
+    StartConnect(fixture, &socket, 2, &peer);
+    CHECK(peer.LocalPort == 5000);
+
+    CHECK(fixture->EventCount == 0);
+    CHECK_STATUS(OS_ENOENT, NetInetSocketTakeResult(inet, &socket.Ref, &id, &status));
+    CHECK_STATUS(OS_EBUSY, Connect(fixture, &socket, 3, g_peerAddress, PEER_PORT));
+    CHECK_OK(GetAddress(fixture, &socket, NET_INET_ADDRESS_LOCAL, bytes, &port));
+    CHECK(port == 5000 && memcmp(bytes, g_ourAddress, 4) == 0);
+    CHECK_STATUS(OS_ENOTCONNECTED, GetAddress(fixture, &socket, NET_INET_ADDRESS_PEER, bytes, &port));
+
+    PeerSend(fixture, &peer, SYN | ACK, 0, 0);
+    CHECK(fixture->EventCount == 1 && CountEvents(fixture, 1, NET_INET_EVENT_RESULT) == 1);
+    CHECK(Result(fixture, &socket, 2) == OS_EOK);
+    CHECK_OK(GetAddress(fixture, &socket, NET_INET_ADDRESS_PEER, bytes, &port));
+    CHECK(port == PEER_PORT && memcmp(bytes, g_peerAddress, 4) == 0);
+
+    // A connection takes no second connect and no bind, and stays as it is.
+    CHECK_OK(Connect(fixture, &socket, 4, g_peerAddress, PEER_PORT));
+    CHECK(Result(fixture, &socket, 4) == OS_EISCONNECTED);
+    CHECK_OK(Bind(fixture, &socket, 5, g_ourAddress, 5001));
+    CHECK(Result(fixture, &socket, 5) == OS_EINVALPARAMS);
+    CHECK_OK(GetAddress(fixture, &socket, NET_INET_ADDRESS_PEER, bytes, &port));
+    CHECK(port == PEER_PORT);
+    ClearSent(fixture);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// Checks a socket whose handshake failed: the status is the result, nothing is
+// left for SO_ERROR, both pipes are ended, and it takes no second connect.
+static void
+CheckConnectFailed(Fixture_t* fixture, TestSocket_t* socket, oserr_t status)
+{
+    uint8_t  bytes[4];
+    uint16_t port;
+
+    CHECK(Result(fixture, socket, 1) == status);
+    CHECK(CountEvents(fixture, socket->Key, NET_INET_EVENT_RESULT) == 1);
+    CHECK(CountEvents(fixture, socket->Key, NET_INET_EVENT_ENDED) == 0);
+    CHECK(TakeError(fixture, socket) == OS_EOK);
+    CHECK(IsEnded(socket->Send) && IsEnded(socket->Receive));
+    CHECK_STATUS(OS_ENOTCONNECTED, GetAddress(fixture, socket, NET_INET_ADDRESS_PEER, bytes, &port));
+    CHECK_OK(Connect(fixture, socket, 2, g_peerAddress, PEER_PORT));
+    CHECK(Result(fixture, socket, 2) == OS_EINVALPARAMS);
+    SendReady(fixture, socket);
+    Drain(fixture);
+    CHECK(fixture->SentCount == 0);
+    CloseStream(fixture, socket);
+}
+
+static void
+TestStreamConnectFails(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+
+    // The link address of the peer never comes.
+    OpenStream(fixture, &socket, 1);
+    CHECK_OK(Connect(fixture, &socket, 1, g_peerAddress, PEER_PORT));
+    RunFor(fixture, 30 * SECOND);
+    CheckConnectFailed(fixture, &socket, OS_EHOSTUNREACHABLE);
+
+    LearnPeer(fixture);
+    OpenStream(fixture, &socket, 2);
+    StartConnect(fixture, &socket, 1, &peer);
+    PeerSend(fixture, &peer, RST | ACK, 0, 0);
+    CheckConnectFailed(fixture, &socket, OS_ECONNREFUSED);
+
+    // The peer never answers.
+    OpenStream(fixture, &socket, 3);
+    StartConnect(fixture, &socket, 1, &peer);
+    RunFor(fixture, 30 * SECOND);
+    CheckConnectFailed(fixture, &socket, OS_ETIMEOUT);
+
+    // A connect that TCP refuses at once changes nothing, so the next one can
+    // succeed.
+    OpenStream(fixture, &socket, 4);
+    CHECK_OK(Connect(fixture, &socket, 1, (uint8_t[4]) { 192, 0, 2, 1 }, PEER_PORT));
+    CHECK(Result(fixture, &socket, 1) == OS_ENETUNREACH);
+    CHECK_OK(Connect(fixture, &socket, 2, g_peerAddress, 0));
+    CHECK(Result(fixture, &socket, 2) == OS_EINVALPARAMS);
+    CHECK_OK(Connect(fixture, &socket, 3, (uint8_t[4]) { 10, 0, 0, 255 }, PEER_PORT));
+    CHECK(Result(fixture, &socket, 3) == OS_EPERMISSIONS);
+    CHECK(!IsEnded(socket.Send) && !IsEnded(socket.Receive));
+    StartConnect(fixture, &socket, 4, &peer);
+    PeerSend(fixture, &peer, SYN | ACK, 0, 0);
+    CHECK(Result(fixture, &socket, 4) == OS_EOK);
+    ClearSent(fixture);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// A close while the handshake runs drops the connection and its result.
+static void
+TestStreamConnectClosed(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+
+    LearnPeer(fixture);
+    OpenStream(fixture, &socket, 1);
+    StartConnect(fixture, &socket, 1, &peer);
+    CloseSocket(fixture, &socket);
+    CHECK(fixture->EventCount == 0 && fixture->SentCount == 0);
+    CHECK(TcpStats(fixture).Sockets == 0 && InetStats(fixture).Sockets == 0);
+
+    // The answer of the peer finds no connection and is reset.
+    PeerSend(fixture, &peer, SYN | ACK, 0, 0);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, RST, peer.Ack, 0, 0);
+    ClearSent(fixture);
+
+    // The same after the SYN of the peer crossed ours, where the peer hears of
+    // the end.
+    OpenStream(fixture, &socket, 2);
+    StartConnect(fixture, &socket, 1, &peer);
+    PeerSend(fixture, &peer, SYN, 0, 0);
+    ClearSent(fixture);
+    CloseSocket(fixture, &socket);
+    CHECK(fixture->EventCount == 0 && fixture->SentCount == 1);
+    CHECK((SentTcp(fixture, 0)[13] & RST) != 0);
+    CHECK(TcpStats(fixture).Sockets == 0);
+    Stop(fixture);
+}
+
+// The bytes of the client reach the wire in order, also across the end of the
+// pipe, and a burst wakes the worker once.
+static void
+TestStreamSend(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint32_t     before;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    MoveToEnd(socket.Send, 100);
+    CHECK(ClientWrite(&socket, 150, 1) == 150);
+    CHECK(ClientWrite(&socket, 150, 151) == 150);
+    before = atomic_load(&fixture->Wakes);
+    SendReady(fixture, &socket);
+    SendReady(fixture, &socket);
+    CHECK(atomic_load(&fixture->Wakes) == before + 1);
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, ACK, peer.Ack, 300, 1);
+    ClearSent(fixture);
+    peer.Ack += 300;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    FinishStream(fixture, &socket, &peer);
+
+    // Bytes that were written before the handshake ended leave after it, and
+    // need no second call.
+    OpenStream(fixture, &socket, 2);
+    CHECK(ClientWrite(&socket, 40, 9) == 40);
+    SendReady(fixture, &socket);
+    StartConnect(fixture, &socket, 1, &peer);
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    CHECK(fixture->SentCount == 0);
+    PeerSend(fixture, &peer, SYN | ACK, 0, 0);
+    CHECK(Result(fixture, &socket, 1) == OS_EOK);
+    CheckSegment(fixture, fixture->SentCount - 1, ACK, peer.Ack, 40, 9);
+    ClearSent(fixture);
+    peer.Ack += 40;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// Sent bytes keep their room until the peer acknowledges them. A writer is only
+// woken when one sleeps.
+static void
+TestStreamSendRoom(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint32_t     wakes;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    CHECK(ClientWrite(&socket, PIPE_CAPACITY + 10, 0) == PIPE_CAPACITY);
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    ClearSent(fixture);
+    CHECK(FreeBytes(socket.Send) == 0);
+
+    // A partial acknowledgment gives back its part and wakes nobody.
+    wakes = atomic_load(&NetTestDsWakes);
+    peer.Ack += 256;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(FreeBytes(socket.Send) == 256 && atomic_load(&NetTestDsWakes) == wakes);
+    // One that repeats the number gives back nothing.
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(FreeBytes(socket.Send) == 256);
+
+    // A writer that sleeps on the full pipe is woken once.
+    atomic_store(&socket.Send->producer_wait_word, 1);
+    peer.Ack += 256;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(FreeBytes(socket.Send) == 512 && atomic_load(&NetTestDsWakes) == wakes + 1);
+    peer.Ack += 512;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(FreeBytes(socket.Send) == PIPE_CAPACITY && atomic_load(&NetTestDsWakes) == wakes + 1);
+    ClearSent(fixture);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// A lost segment is sent again from the pipe, also across the end of the ring
+// and from the middle of what was sent.
+static void
+TestStreamRetransmit(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    MoveToEnd(socket.Send, 120);
+    CHECK(ClientWrite(&socket, 200, 3) == 200);
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    CheckSegment(fixture, 0, ACK, peer.Ack, 200, 3);
+    ClearSent(fixture);
+
+    fixture->Now += SECOND;
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, ACK, peer.Ack, 200, 3);
+    ClearSent(fixture);
+
+    // The peer got the first 50 bytes only. The rest is counted from there.
+    peer.Ack += 50;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    ClearSent(fixture);
+    fixture->Now += 4 * SECOND;
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, ACK, peer.Ack, 150, 53);
+    ClearSent(fixture);
+    peer.Ack += 150;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(FreeBytes(socket.Send) == PIPE_CAPACITY);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// Received bytes are readable in order, also across the end of the pipe, and
+// the socket hears of a pass once.
+static void
+TestStreamReceive(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint32_t     wakes;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    MoveToEnd(socket.Receive, 100);
+    wakes = atomic_load(&NetTestDsWakes);
+    PeerOffer(fixture, &peer, peer.Next, ACK, 150, 0);
+    PeerOffer(fixture, &peer, peer.Next + 150, ACK, 60, 150);
+    peer.Next += 210;
+    CHECK(!NetCoreRunPass(fixture->Core));
+    CHECK(fixture->EventCount == 1 && CountEvents(fixture, 1, NET_INET_EVENT_RECEIVED) == 1);
+    CHECK(atomic_load(&NetTestDsWakes) == wakes);
+    CHECK(ClientRead(&socket, PIPE_CAPACITY, 0) == 210);
+
+    // A sleeping reader is woken once.
+    atomic_store(&socket.Receive->consumer_wait_word, 1);
+    PeerSend(fixture, &peer, ACK, 10, 5);
+    PeerSend(fixture, &peer, ACK, 10, 15);
+    CHECK(atomic_load(&NetTestDsWakes) == wakes + 1);
+    CHECK(ClientRead(&socket, PIPE_CAPACITY, 5) == 20);
+    ClearSent(fixture);
+
+    // A segment without text tells the client nothing.
+    fixture->EventCount = 0;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(fixture->EventCount == 0);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// Bytes that arrive ahead of a gap are in the pipe but not readable. The gap
+// closes with one event for all of them.
+static void
+TestStreamReceiveOutOfOrder(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    MoveToEnd(socket.Receive, 130);
+    PeerOffer(fixture, &peer, peer.Next + 200, ACK, 50, 200);
+    PeerOffer(fixture, &peer, peer.Next + 100, ACK, 100, 100);
+    Drain(fixture);
+    CHECK(fixture->EventCount == 0 && ClientRead(&socket, PIPE_CAPACITY, 0) == 0);
+    PeerSend(fixture, &peer, ACK, 100, 0);
+    peer.Next += 150;
+    CHECK(fixture->EventCount == 1 && CountEvents(fixture, 1, NET_INET_EVENT_RECEIVED) == 1);
+    CHECK(ClientRead(&socket, PIPE_CAPACITY, 0) == 250);
+    ClearSent(fixture);
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// When the peer closes its side, the client reads what is left and then the
+// end. It can still send.
+static void
+TestStreamPeerCloses(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint32_t     wakes;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    PeerSend(fixture, &peer, ACK, 30, 0);
+    CHECK(!IsEnded(socket.Receive));
+    wakes = atomic_load(&NetTestDsWakes);
+    atomic_store(&socket.Receive->consumer_wait_word, 1);
+    PeerSend(fixture, &peer, FIN | ACK, 0, 0);
+    CHECK(atomic_load(&NetTestDsWakes) == wakes + 1);
+    CHECK(CountEvents(fixture, 1, NET_INET_EVENT_ENDED) == 1);
+    CHECK(IsEnded(socket.Receive) && !IsEnded(socket.Send));
+    CHECK(ClientRead(&socket, PIPE_CAPACITY, 0) == 30 && ClientRead(&socket, PIPE_CAPACITY, 0) == 0);
+    CHECK(TakeError(fixture, &socket) == OS_EOK);
+    ClearSent(fixture);
+
+    CHECK(ClientWrite(&socket, 20, 7) == 20);
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, ACK, peer.Ack, 20, 7);
+    ClearSent(fixture);
+    peer.Ack += 20;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+
+    // The last acknowledgment releases the socket. No TIME-WAIT follows on this
+    // side.
+    CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &socket.Ref));
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1 && fixture->ReleasedCount == 0);
+    CheckSegment(fixture, 0, FIN | ACK, peer.Ack, 0, 0);
+    peer.Ack++;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(fixture->ReleasedCount == 1 && TcpStats(fixture).Sockets == 0);
+    FreePipes(&socket);
+    Stop(fixture);
+}
+
+// Checks a connection that an error ended: the error, both ends, no peer, one
+// ENDED event, and a close that is done at once.
+static void
+CheckAborted(Fixture_t* fixture, TestSocket_t* socket, oserr_t status)
+{
+    uint8_t  bytes[4];
+    uint16_t port;
+
+    CHECK(CountEvents(fixture, socket->Key, NET_INET_EVENT_ENDED) == 1);
+    CHECK(IsEnded(socket->Send) && IsEnded(socket->Receive));
+    CHECK(TakeError(fixture, socket) == status && TakeError(fixture, socket) == OS_EOK);
+    CHECK_STATUS(OS_ENOTCONNECTED, GetAddress(fixture, socket, NET_INET_ADDRESS_PEER, bytes, &port));
+    CHECK_OK(GetAddress(fixture, socket, NET_INET_ADDRESS_LOCAL, bytes, &port));
+    CHECK(port != 0);
+    ClearSent(fixture);
+    CHECK(ClientWrite(socket, 10, 0) == 0);
+    SendReady(fixture, socket);
+    Drain(fixture);
+    CHECK(fixture->SentCount == 0);
+    CloseSocket(fixture, socket);
+    CHECK(fixture->SentCount == 0 && TcpStats(fixture).Sockets == 0);
+}
+
+static void
+TestStreamReset(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint32_t     wakes;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    CHECK(ClientWrite(&socket, 100, 0) == 100);
+    SendReady(fixture, &socket);
+    PeerSend(fixture, &peer, ACK, 25, 0);
+    ClearSent(fixture);
+
+    // A writer and a reader that sleep are both woken, and the bytes that were
+    // received before the reset can still be read.
+    wakes = atomic_load(&NetTestDsWakes);
+    atomic_store(&socket.Receive->consumer_wait_word, 1);
+    atomic_store(&socket.Send->producer_wait_word, 1);
+    PeerSend(fixture, &peer, RST, 0, 0);
+    CHECK(atomic_load(&NetTestDsWakes) == wakes + 2);
+    CHECK(ClientRead(&socket, PIPE_CAPACITY, 0) == 25 && ClientRead(&socket, PIPE_CAPACITY, 0) == 0);
+    CHECK(InetStats(fixture).StreamAborted == 1);
+    CheckAborted(fixture, &socket, OS_ECONNRESET);
+    CHECK(InetStats(fixture).StreamClosedWithReset == 0);
+
+    // The peer goes silent.
+    OpenConnected(fixture, &socket, 2, &peer);
+    CHECK(ClientWrite(&socket, 100, 0) == 100);
+    SendReady(fixture, &socket);
+    RunFor(fixture, 60 * SECOND);
+    CheckAborted(fixture, &socket, OS_ETIMEOUT);
+    Stop(fixture);
+}
+
+// The close of a stream socket runs in a work item that nothing but the layer
+// asks for. The passes are counted one by one here, as the worker runs them: it
+// goes to sleep after a pass that returned false.
+static void
+TestStreamCloseWithoutWake(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    TestSocket_t sockets[TEST_SOCKETS];
+    Peer_t       peer;
+    uint32_t     before;
+    uint32_t     passes = 0;
+    uint32_t     i;
+    bool         busy;
+
+    LearnPeer(fixture);
+    OpenStream(fixture, &socket, 1);
+    CHECK_OK(Bind(fixture, &socket, 1, g_ourAddress, 5000));
+    CHECK(Result(fixture, &socket, 1) == OS_EOK);
+
+    // Only the close itself wakes the worker, and one pass does everything.
+    before = atomic_load(&fixture->Wakes);
+    CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &socket.Ref));
+    CHECK(atomic_load(&fixture->Wakes) == before + 1);
+    CHECK(!NetCoreRunPass(fixture->Core));
+    CHECK(fixture->ReleasedCount == 1 && TcpStats(fixture).Sockets == 0);
+    CHECK(atomic_load(&fixture->Wakes) == before + 1);
+    FreePipes(&socket);
+
+    // The FIN of a connection leaves in that pass as well.
+    OpenConnected(fixture, &socket, 2, &peer);
+    before = atomic_load(&fixture->Wakes);
+    CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &socket.Ref));
+    CHECK(!NetCoreRunPass(fixture->Core));
+    CHECK(fixture->SentCount == 1 && atomic_load(&fixture->Wakes) == before + 1);
+    CheckSegment(fixture, 0, FIN | ACK, peer.Ack, 0, 0);
+    ClearSent(fixture);
+    peer.Ack++;
+    PeerSend(fixture, &peer, FIN | ACK, 0, 0);
+    ClearSent(fixture);
+    CHECK(fixture->ReleasedCount == 2);
+    FreePipes(&socket);
+
+    // More closes than one pass can run. A pass that leaves some for the next
+    // one says so.
+    for (i = 0; i < TEST_SOCKETS; i++) {
+        OpenStream(fixture, &sockets[i], 10 + i);
+    }
+    for (i = 0; i < TEST_SOCKETS; i++) {
+        CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &sockets[i].Ref));
+    }
+    before = atomic_load(&fixture->Wakes);
+    do {
+        busy = NetCoreRunPass(fixture->Core);
+        passes++;
+        CHECK(busy || fixture->ReleasedCount == 2 + TEST_SOCKETS);
+    } while (fixture->ReleasedCount != 2 + TEST_SOCKETS);
+    CHECK(passes > 1 && atomic_load(&fixture->Wakes) == before);
+    for (i = 0; i < TEST_SOCKETS; i++) {
+        FreePipes(&sockets[i]);
+    }
+    Stop(fixture);
+}
+
+// Bytes that are left at the close are sent, then the FIN. The pipes are used
+// until the peer acknowledged both, and Released runs once.
+static void
+TestStreamCloseSends(void)
+{
+    Fixture_t*       fixture = Start();
+    NetInet_t*       inet = fixture->Modules.Inet;
+    TestSocket_t     socket;
+    TestSocket_t     other;
+    NetInetRecord_t* record;
+    Peer_t           peer;
+    uint8_t          bytes[4];
+    uint16_t         port;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    record = RecordOf(fixture, &socket);
+    // The client wrote and exited, so nobody told the stack of the bytes.
+    CHECK(ClientWrite(&socket, 80, 5) == 80);
+    CHECK_OK(NetInetSocketClose(inet, &socket.Ref));
+    Drain(fixture);
+    CHECK(atomic_load(&record->State) == NET_INET_RECORD_CLOSING && fixture->ReleasedCount == 0);
+    CHECK(record->Stream.State == NET_INET_STREAM_DRAINING && InetStats(fixture).Sockets == 1);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, FIN | ACK, peer.Ack, 80, 5);
+    ClearSent(fixture);
+
+    // The socket is gone for every caller.
+    CHECK_STATUS(OS_ENOENT, NetInetSocketClose(inet, &socket.Ref));
+    CHECK_STATUS(OS_ENOENT, NetInetSocketSendReady(inet, &socket.Ref));
+    CHECK_STATUS(OS_ENOENT, Connect(fixture, &socket, 9, g_peerAddress, PEER_PORT));
+    CHECK_STATUS(OS_ENOENT, GetAddress(fixture, &socket, NET_INET_ADDRESS_LOCAL, bytes, &port));
+
+    // A lost FIN and its bytes are read from the pipe again.
+    fixture->Now += SECOND;
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1);
+    CheckSegment(fixture, 0, FIN | ACK, peer.Ack, 80, 5);
+    ClearSent(fixture);
+
+    // The bytes without the FIN are not enough. Nobody can take the record.
+    peer.Ack += 80;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(fixture->ReleasedCount == 0);
+    OpenStream(fixture, &other, 2);
+    CHECK(other.Ref.Slot != socket.Ref.Slot);
+    CloseStream(fixture, &other);
+    CHECK(fixture->ReleasedCount == 1);
+
+    peer.Ack++;
+    PeerSend(fixture, &peer, ACK, 0, 0);
+    CHECK(fixture->ReleasedCount == 2 && fixture->Released[1] == 1);
+    CHECK(InetStats(fixture).Sockets == 0 && atomic_load(&record->State) == NET_INET_RECORD_FREE);
+    FreePipes(&socket);
+
+    // TCP goes on without the pipes until the peer closes too, and TIME-WAIT
+    // is over.
+    CHECK(TcpStats(fixture).Sockets == 1);
+    PeerSend(fixture, &peer, FIN | ACK, 0, 0);
+    RunFor(fixture, 61 * SECOND);
+    CHECK(TcpStats(fixture).Sockets == 0 && fixture->ReleasedCount == 2);
+    Stop(fixture);
+}
+
+// A client that left bytes unread resets the connection.
+static void
+TestStreamCloseUnread(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    PeerSend(fixture, &peer, ACK, 10, 0);
+    CHECK(ClientRead(&socket, 9, 0) == 9);
+    ClearSent(fixture);
+    CloseSocket(fixture, &socket);
+    CHECK(fixture->SentCount == 1 && (SentTcp(fixture, 0)[13] & RST) != 0);
+    CHECK(InetStats(fixture).StreamClosedWithReset == 1 && TcpStats(fixture).Sockets == 0);
+    Stop(fixture);
+}
+
+// An error while the last bytes are being sent releases the socket too, and
+// only once.
+static void
+TestStreamCloseThenReset(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t socket;
+    Peer_t       peer;
+    uint32_t     round;
+
+    LearnPeer(fixture);
+    for (round = 0; round < 3; round++) {
+        OpenConnected(fixture, &socket, round, &peer);
+        CHECK(ClientWrite(&socket, 80, 5) == 80);
+        CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &socket.Ref));
+        Drain(fixture);
+        ClearSent(fixture);
+        CHECK(fixture->ReleasedCount == round);
+        if (round == 0) {
+            PeerSend(fixture, &peer, RST, 0, 0);
+        } else if (round == 1) {
+            // Text that nobody can read any more.
+            PeerSend(fixture, &peer, ACK, 10, 0);
+        } else {
+            RunFor(fixture, 60 * SECOND);
+        }
+        CHECK(fixture->ReleasedCount == round + 1 && fixture->Released[round] == round);
+        CHECK(fixture->EventCount == 0 && InetStats(fixture).Sockets == 0);
+        CHECK(TcpStats(fixture).Sockets == 0);
+        ClearSent(fixture);
+        FreePipes(&socket);
+    }
+    Stop(fixture);
+}
+
+// Sets the ready bit of a slot the way SendReady does when it was overtaken by
+// the release of its socket.
+static void
+SetLateBit(Fixture_t* fixture, uint32_t slot)
+{
+    atomic_fetch_or(&fixture->Modules.Inet->ReadyMask, NetInetBit(slot));
+    Drain(fixture);
+}
+
+// The bits of a socket go with it, and a ready bit that lands later does
+// nothing, whatever the record is used for by then.
+static void
+TestStreamCloseBits(void)
+{
+    Fixture_t*       fixture = Start();
+    NetInet_t*       inet = fixture->Modules.Inet;
+    TestSocket_t     socket;
+    TestSocket_t     next;
+    NetInetRecord_t* record;
+    NetInetStats_t   stats;
+    Peer_t           peer;
+    uint64_t         bit;
+    uint32_t         slot;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    slot = socket.Ref.Slot;
+    record = &inet->Records[slot];
+    bit = NetInetBit(slot);
+
+    // Only the engine runs, so its Released hook is seen before the work source
+    // of the layer. The mark for the close is all that is left.
+    inet->TakenMask |= bit;
+    inet->NotifyMask |= bit;
+    atomic_fetch_or(&inet->ReadyMask, bit);
+    CHECK_OK(NetInetSocketClose(inet, &socket.Ref));
+    {
+        NetSchedulerSource_t engine;
+        NetOpGetWorkSource(inet->Engine, &engine);
+        while (NetTestHasWork(&engine, fixture->Now)) {
+            NetTestRunOne(&engine, fixture->Now);
+        }
+    }
+    CHECK(atomic_load(&record->State) == NET_INET_RECORD_CLOSING && fixture->ReleasedCount == 0);
+    CHECK(inet->TakenMask == bit && inet->NotifyMask == 0 && atomic_load(&inet->ReadyMask) == 0);
+
+    // A record that waits for the last acknowledgment is not closed again.
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1 && record->Stream.State == NET_INET_STREAM_DRAINING);
+    SetLateBit(fixture, slot);
+    CHECK(fixture->SentCount == 1 && fixture->ReleasedCount == 0);
+    CHECK(atomic_load(&record->State) == NET_INET_RECORD_CLOSING);
+    peer.Ack++;
+    PeerSend(fixture, &peer, FIN | ACK, 0, 0);
+    ClearSent(fixture);
+    CHECK(fixture->ReleasedCount == 1 && fixture->EventCount == 0);
+    FreePipes(&socket);
+
+    // A free record, and one that another thread is just opening.
+    SetLateBit(fixture, slot);
+    CHECK(atomic_load(&record->State) == NET_INET_RECORD_FREE);
+    atomic_store(&record->State, NET_INET_RECORD_OPENING);
+    SetLateBit(fixture, slot);
+    CHECK(atomic_load(&record->State) == NET_INET_RECORD_OPENING && fixture->ReleasedCount == 1);
+    atomic_store(&record->State, NET_INET_RECORD_FREE);
+
+    // The next socket of the slot: unused, connecting and connected.
+    OpenStream(fixture, &next, 2);
+    CHECK(next.Ref.Slot == slot);
+    SetLateBit(fixture, slot);
+    CHECK(record->Stream.State == NET_INET_STREAM_NONE);
+    StartConnect(fixture, &next, 1, &peer);
+    SetLateBit(fixture, slot);
+    CHECK(record->Stream.State == NET_INET_STREAM_CONNECTING && fixture->SentCount == 0);
+    PeerSend(fixture, &peer, SYN | ACK, 0, 0);
+    CHECK(Result(fixture, &next, 1) == OS_EOK);
+    ClearSent(fixture);
+    fixture->EventCount = 0;
+    SetLateBit(fixture, slot);
+    CHECK(record->Stream.State == NET_INET_STREAM_CONNECTED && fixture->SentCount == 0);
+    CHECK(fixture->EventCount == 0 && fixture->ReleasedCount == 1);
+    FinishStream(fixture, &next, &peer);
+
+    // A datagram socket in the slot.
+    OpenSocket(fixture, &next, 3);
+    CHECK(next.Ref.Slot == slot);
+    stats = InetStats(fixture);
+    SetLateBit(fixture, slot);
+    CHECK(InetStats(fixture).SendsAccepted == stats.SendsAccepted && fixture->SentCount == 0);
+    CloseSocket(fixture, &next);
+    Stop(fixture);
+}
+
+// Changes one thing in the shared header of a pipe.
+enum PipeFault {
+    FAULT_SEND_CAPACITY = 0,
+    FAULT_RECEIVE_CAPACITY,
+    // The send pipe forgets bytes that wait for their acknowledgment.
+    FAULT_SEND_INDEX,
+    // The receive pipe shows less room than was advertised.
+    FAULT_RECEIVE_INDEX,
+    FAULT_COUNT
+};
+
+// A pipe whose header was changed resets the connection. The error reaches the
+// client, and nobody sleeps on the pipes for ever.
+static void
+TestStreamBrokenPipe(void)
+{
+    Fixture_t*     fixture = Start();
+    TestSocket_t   socket;
+    Peer_t         peer;
+    uint32_t       fault;
+    uint32_t       i;
+    bool           reset;
+
+    LearnPeer(fixture);
+    for (fault = 0; fault < FAULT_COUNT; fault++) {
+        OpenConnected(fixture, &socket, fault, &peer);
+        CHECK(ClientWrite(&socket, 100, 0) == 100);
+        SendReady(fixture, &socket);
+        Drain(fixture);
+        ClearSent(fixture);
+        switch (fault) {
+            case FAULT_SEND_CAPACITY:
+                socket.Send->capacity = PIPE_CAPACITY / 2;
+                peer.Ack += 100;
+                PeerSend(fixture, &peer, ACK, 0, 0);
+                break;
+            case FAULT_RECEIVE_CAPACITY:
+                socket.Receive->capacity = PIPE_CAPACITY * 2;
+                PeerSend(fixture, &peer, ACK, 10, 0);
+                break;
+            case FAULT_SEND_INDEX:
+                atomic_store(&socket.Send->producer_comitted_index, atomic_load(&socket.Send->consumer_index) + 40);
+                peer.Ack += 100;
+                PeerSend(fixture, &peer, ACK, 0, 0);
+                break;
+            default:
+                atomic_fetch_add(&socket.Receive->producer_index, PIPE_CAPACITY - 5);
+                PeerSend(fixture, &peer, ACK, 10, 0);
+                break;
+        }
+        CHECK(InetStats(fixture).BrokenPipes == fault + 1);
+        for (i = 0, reset = false; i < fixture->SentCount; i++) {
+            reset = reset || (SentTcp(fixture, i)[13] & RST) != 0;
+        }
+        CHECK(reset);
+        CHECK(IsEnded(socket.Send) && IsEnded(socket.Receive));
+        CHECK(CountEvents(fixture, fault, NET_INET_EVENT_ENDED) == 1);
+        CHECK(TakeError(fixture, &socket) == OS_EPROTOCOL);
+        ClearSent(fixture);
+
+        // Nothing is counted or sent again on the way out.
+        SendReady(fixture, &socket);
+        CloseSocket(fixture, &socket);
+        CHECK(InetStats(fixture).BrokenPipes == fault + 1 && fixture->SentCount == 0);
+    }
+
+    // A pipe that broke while the connection was idle is found by the close.
+    // The rest of the bytes cannot be sent, so the peer gets a reset.
+    OpenConnected(fixture, &socket, 50, &peer);
+    socket.Send->capacity = PIPE_CAPACITY / 2;
+    CloseSocket(fixture, &socket);
+    CHECK(fixture->SentCount == 1 && (SentTcp(fixture, 0)[13] & RST) != 0);
+    CHECK(InetStats(fixture).StreamClosedWithReset == 1 && InetStats(fixture).BrokenPipes == FAULT_COUNT + 1);
+    ClearSent(fixture);
+
+    // A connect does not start on a broken pipe.
+    OpenStream(fixture, &socket, 51);
+    socket.Receive->capacity = PIPE_CAPACITY / 2;
+    CHECK_OK(Connect(fixture, &socket, 1, g_peerAddress, PEER_PORT));
+    CHECK(Result(fixture, &socket, 1) == OS_EPROTOCOL && fixture->SentCount == 0);
+    CloseStream(fixture, &socket);
+    Stop(fixture);
+}
+
+// Calls the pipe function with the given number, the way TCP does.
+static oserr_t
+CallPipeFunction(const NetTcpHandlers_t* handlers, uint32_t function)
+{
+    NetTcpSpan_t spans[NET_TCP_MAX_SPANS];
+    uint32_t     value;
+
+    switch (function) {
+        case 0: return handlers->SendLength(handlers->Context, &value);
+        case 1: return handlers->SendSpans(handlers->Context, 0, 10, spans, &value);
+        case 2: return handlers->SendConsume(handlers->Context, 10);
+        case 3: return handlers->ReceiveSpace(handlers->Context, &value);
+        case 4: return handlers->ReceiveSpans(handlers->Context, 0, 10, spans, &value);
+        default: return handlers->ReceiveCommit(handlers->Context, 10);
+    }
+}
+
+// Each of the six pipe functions checks the capacity itself, before it moves an
+// index, and none uses the pipes again once they are broken.
+static void
+TestStreamPipeFunctions(void)
+{
+    Fixture_t*              fixture = Start();
+    TestSocket_t            socket;
+    NetInetRecord_t*        record;
+    const NetTcpHandlers_t* handlers;
+    streambuffer_t*         pipe;
+    Peer_t                  peer;
+    uint32_t                before;
+    uint32_t                function;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &socket, 1, &peer);
+    record = RecordOf(fixture, &socket);
+    handlers = &fixture->Modules.Tcp->Records[record->Stream.Socket.Slot].Handlers;
+    CHECK(ClientWrite(&socket, 100, 0) == 100);
+    for (function = 0; function < 6; function++) {
+        pipe = function < 3 ? socket.Send : socket.Receive;
+        before = InetStats(fixture).BrokenPipes;
+        pipe->capacity = PIPE_CAPACITY * 2;
+        CHECK_STATUS(OS_EPROTOCOL, CallPipeFunction(handlers, function));
+        CHECK(InetStats(fixture).BrokenPipes == before + 1);
+        pipe->capacity = PIPE_CAPACITY;
+        CHECK_STATUS(OS_EPROTOCOL, CallPipeFunction(handlers, function));
+        CHECK(InetStats(fixture).BrokenPipes == before + 1);
+        CHECK(FreeBytes(socket.Send) == PIPE_CAPACITY - 100 && FreeBytes(socket.Receive) == PIPE_CAPACITY);
+        record->PipeState = NET_INET_PIPES_USABLE;
+        if (function != 2 && function != 5) {
+            CHECK_OK(CallPipeFunction(handlers, function));
+        }
+    }
+
+    // The pipes are good again, so the bytes leave with the close.
+    peer.Ack += 100;
+    FinishStream(fixture, &socket, &peer);
+    Stop(fixture);
+}
+
+// A shutdown of the stack releases a stream socket in every state. TCP is
+// silent by then, so a closing socket is given up by the layer.
+static void
+TestStreamStackShutdown(void)
+{
+    Fixture_t*   fixture = Start();
+    TestSocket_t sockets[5];
+    Peer_t       peer;
+    uint32_t     keys = 0;
+    uint32_t     i;
+
+    LearnPeer(fixture);
+    OpenConnected(fixture, &sockets[0], 0, &peer);
+    CHECK(ClientWrite(&sockets[0], 80, 5) == 80);
+    CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &sockets[0].Ref));
+    Drain(fixture);
+    ClearSent(fixture);
+    OpenConnected(fixture, &sockets[1], 1, &peer);
+    OpenStream(fixture, &sockets[2], 2);
+    StartConnect(fixture, &sockets[2], 1, &peer);
+    OpenStream(fixture, &sockets[3], 3);
+    // This one was closed, and its close has not run yet.
+    OpenConnected(fixture, &sockets[4], 4, &peer);
+    CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &sockets[4].Ref));
+    CHECK(fixture->ReleasedCount == 0);
+
+    CHECK_OK(NetCoreShutdown(fixture->Core));
+    CHECK(fixture->ReleasedCount == 5 && InetStats(fixture).Sockets == 0);
+    CHECK(fixture->SentCount == 0);
+    for (i = 0; i < 5; i++) {
+        keys |= 1U << fixture->Released[i];
+        FreePipes(&sockets[i]);
+    }
+    CHECK(keys == 0x1F);
+    CHECK_OK(NetCoreDestroy(fixture->Core));
+    free(fixture);
+}
+
+/**
  * Threads. The worker runs passes on a thread of its own and reports every
  * transmit at once. Other threads open sockets, bind them, send datagrams and
  * close them, as the socket manager and its clients do.
@@ -2079,6 +3334,564 @@ TestThreads(void)
     Stop(g_threads.Fixture);
 }
 
+/**
+ * Threads with stream sockets. The worker runs the passes and plays the peer.
+ * Each socket thread opens, connects, uses and closes one socket after another.
+ * A second thread reads while it writes, and both sleep on the pipes the way a
+ * client does. The remote port of a connection says how the peer treats it.
+ */
+
+#define STREAM_THREADS 4
+#define STREAM_ROUNDS  15
+#define STREAM_BYTES   3000
+#define STREAM_SOCKETS (STREAM_THREADS * STREAM_ROUNDS)
+#define STREAM_PEERS   16
+// How long a thread may sleep on a pipe or wait for the stack, in seconds. A
+// longer wait is a wake or a release that got lost.
+#define STREAM_PATIENCE 60
+
+enum StreamPort {
+    // Sends every byte back. The client closes first.
+    STREAM_PORT_ECHO = 7100,
+    // Resets the connection once the reader and the writer sleep.
+    STREAM_PORT_RESET,
+    // Never answers.
+    STREAM_PORT_SILENT,
+    // Takes the bytes and sends nothing back.
+    STREAM_PORT_SINK,
+    // Sends every byte back and then closes first.
+    STREAM_PORT_CLOSES
+};
+
+// One connection of the peer. The bytes to send back are in Echo, the first of
+// them at the sequence number PEER_ISN + 1. EchoEnd is where they end, and
+// Unacknowledged the oldest one the stack has not acknowledged.
+typedef struct StreamPeer {
+    bool     Used;
+    Peer_t   Peer;
+    uint32_t Unacknowledged;
+    uint32_t Window;
+    uint32_t EchoEnd;
+    uint32_t Received;
+    // The peer answers nothing until the clients of the socket sleep.
+    bool     Held;
+    bool     AckDue;
+    bool     FinTaken;
+    bool     FinSent;
+    uint8_t  Echo[STREAM_BYTES];
+} StreamPeer_t;
+
+// The socket of one socket thread, shared with its reader and with the wake of
+// the pipes. ErrorWord is the wait word of the thread that asks for the error
+// when its pipe ends, and ErrorPipe that pipe. ErrorTaken says that it did.
+typedef struct StreamClient {
+    TestSocket_t             Socket;
+    enum StreamPort          Port;
+    _Atomic(_Atomic(int)*)   ErrorWord;
+    _Atomic(streambuffer_t*) ErrorPipe;
+    atomic_bool              ErrorTaken;
+} StreamClient_t;
+
+typedef struct StreamThreads {
+    Fixture_t*     Fixture;
+    atomic_bool    Stop;
+    atomic_uint    Released[STREAM_SOCKETS];
+    StreamClient_t Clients[STREAM_THREADS];
+    uint32_t       Ticks;
+    uint32_t       Resets;
+    uint32_t       Sinks;
+    StreamPeer_t   Peers[STREAM_PEERS];
+} StreamThreads_t;
+
+static StreamThreads_t g_streams;
+// While set, a libds call may sleep. The other tests run on one thread, where a
+// sleep would never end.
+static atomic_bool     g_maySleep;
+static atomic_uint     g_wakeCount;
+
+extern oserr_t __real_dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context);
+extern void    __real_dswake(OSFutexParameters_t* parameters);
+extern oserr_t __wrap_dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context);
+extern void    __wrap_dswake(OSFutexParameters_t* parameters);
+
+static time_t
+Seconds(void)
+{
+    struct timespec now;
+
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return now.tv_sec;
+}
+
+// Sleeps like the futex of the kernel: not at all when the word changed, and
+// otherwise until a wake. A wake of another word ends the sleep as well, and
+// libds then looks at the pipe and sleeps again. The change of the word alone
+// ends no sleep, so a missing wake is seen.
+oserr_t
+__wrap_dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context)
+{
+    time_t   end = Seconds() + STREAM_PATIENCE;
+    uint32_t wakes = atomic_load(&g_wakeCount);
+
+    if (!atomic_load(&g_maySleep)) {
+        return __real_dswait(parameters, context);
+    }
+    if (atomic_load(parameters->Futex0) != parameters->Expected0) {
+        return OS_EOK;
+    }
+    while (atomic_load(&g_wakeCount) == wakes) {
+        CHECK(Seconds() < end);
+        sched_yield();
+    }
+    return OS_EOK;
+}
+
+// Counts the wake. When it tells a client of the end of its pipe, the worker
+// waits here until that client asked for the error. So the client always looks
+// at the moment where an error that is stored too late would be missing.
+void
+__wrap_dswake(OSFutexParameters_t* parameters)
+{
+    StreamClient_t* client;
+    time_t          end;
+    uint32_t        i;
+
+    __real_dswake(parameters);
+    atomic_fetch_add(&g_wakeCount, 1);
+    if (!atomic_load(&g_maySleep)) {
+        return;
+    }
+    for (i = 0; i < STREAM_THREADS; i++) {
+        client = &g_streams.Clients[i];
+        if (atomic_load(&client->ErrorWord) != parameters->Futex0 ||
+            !streambuffer_has_option(atomic_load(&client->ErrorPipe), STREAMBUFFER_ENDED)) {
+            continue;
+        }
+        end = Seconds() + STREAM_PATIENCE;
+        while (!atomic_load(&client->ErrorTaken)) {
+            CHECK(Seconds() < end);
+            sched_yield();
+        }
+    }
+}
+
+static void
+StreamNotify(void* context, uint64_t key, enum NetInetEvent event)
+{
+    CHECK(key < STREAM_SOCKETS);
+}
+
+static void
+StreamReleased(void* context, uint64_t key)
+{
+    CHECK(key < STREAM_SOCKETS && atomic_fetch_add(&g_streams.Released[key], 1) == 0);
+}
+
+/**
+ * The peer. Only the worker thread runs this.
+ */
+
+// Hands one segment of the peer to the stack and lets it run, so the receive
+// buffer is free for the next one.
+static void
+StreamOffer(StreamPeer_t* peer, uint32_t sequence, uint8_t flags, const uint8_t* text, uint32_t length)
+{
+    uint8_t frame[MAX_FRAME];
+
+    OfferOnly(g_streams.Fixture, frame, MakeSegment(frame, &peer->Peer, sequence, flags, text, length));
+    NetCoreRunPass(g_streams.Fixture->Core);
+}
+
+static StreamPeer_t*
+FindStreamPeer(uint16_t localPort, uint16_t remotePort)
+{
+    uint32_t i;
+
+    for (i = 0; i < STREAM_PEERS; i++) {
+        if (g_streams.Peers[i].Used && g_streams.Peers[i].Peer.LocalPort == localPort &&
+            g_streams.Peers[i].Peer.RemotePort == remotePort) {
+            return &g_streams.Peers[i];
+        }
+    }
+    return NULL;
+}
+
+static void
+AcceptStream(uint16_t localPort, uint16_t remotePort, uint32_t sequence)
+{
+    StreamPeer_t* peer = FindStreamPeer(localPort, remotePort);
+    uint32_t      i;
+
+    for (i = 0; peer == NULL && i < STREAM_PEERS; i++) {
+        if (!g_streams.Peers[i].Used) {
+            peer = &g_streams.Peers[i];
+        }
+    }
+    CHECK(peer != NULL);
+    memset(peer, 0, sizeof(*peer));
+    peer->Used = true;
+    peer->Peer = (Peer_t) {
+        .LocalPort = localPort, .RemotePort = remotePort, .Next = PEER_ISN + 1, .Ack = sequence + 1
+    };
+    peer->Unacknowledged = peer->Peer.Next;
+    peer->EchoEnd = peer->Peer.Next;
+    peer->Held = remotePort != STREAM_PORT_SINK;
+    StreamOffer(peer, PEER_ISN, SYN | ACK, NULL, 0);
+}
+
+// Takes the text of a segment that the peer did not have yet.
+static void
+TakeStreamText(StreamPeer_t* peer, uint32_t sequence, const uint8_t* text, uint32_t length)
+{
+    uint32_t known = peer->Peer.Ack - sequence;
+
+    if (length == 0) {
+        return;
+    }
+    peer->AckDue = true;
+    if (known >= length) {
+        return;
+    }
+    length -= known;
+    CHECK(peer->Received + length <= STREAM_BYTES);
+    if (peer->Peer.RemotePort != STREAM_PORT_SINK) {
+        memcpy(&peer->Echo[peer->Received], &text[known], length);
+        peer->EchoEnd += length;
+    }
+    peer->Received += length;
+    peer->Peer.Ack += length;
+}
+
+// Reads one frame that the stack sent.
+static void
+TakeStreamFrame(const SentFrame_t* sent)
+{
+    const uint8_t* tcp = &sent->Bytes[ETHERNET_SIZE + IPV4_SIZE];
+    uint32_t       header = (uint32_t)(tcp[12] >> 4) * 4;
+    uint32_t       length;
+    uint32_t       sequence = ReadBe32(&tcp[4]);
+    uint16_t       localPort = ReadBe16(&tcp[0]);
+    uint16_t       remotePort = ReadBe16(&tcp[2]);
+    StreamPeer_t*  peer;
+
+    if (ReadBe16(&sent->Bytes[12]) == 0x0806) {
+        AnswerArp(g_streams.Fixture);
+        return;
+    }
+    if (remotePort == STREAM_PORT_SILENT) {
+        return;
+    }
+    if ((tcp[13] & SYN) != 0) {
+        AcceptStream(localPort, remotePort, sequence);
+        return;
+    }
+    peer = FindStreamPeer(localPort, remotePort);
+    if (peer == NULL) {
+        return;
+    }
+    // The clients read everything before they close, so the stack never resets.
+    CHECK((tcp[13] & RST) == 0);
+    length = ReadBe16(&sent->Bytes[ETHERNET_SIZE + 2]) - IPV4_SIZE - header;
+    peer->Unacknowledged = ReadBe32(&tcp[8]);
+    peer->Window = ReadBe16(&tcp[14]);
+    TakeStreamText(peer, sequence, &tcp[header], length);
+    if ((tcp[13] & FIN) != 0) {
+        peer->AckDue = true;
+        if (!peer->FinTaken && sequence + length == peer->Peer.Ack) {
+            peer->FinTaken = true;
+            peer->Peer.Ack++;
+            if (remotePort == STREAM_PORT_SINK) {
+                // The close came right after the write, and no byte was lost.
+                CHECK(peer->Received == 500);
+                g_streams.Sinks++;
+            }
+        }
+    }
+}
+
+// Tells if a client sleeps on each pipe of the socket of a connection.
+static bool
+ClientsSleep(const StreamPeer_t* peer)
+{
+    NetInet_t*       inet = g_streams.Fixture->Modules.Inet;
+    NetInetRecord_t* record;
+    uint32_t         i;
+
+    for (i = 0; i < TEST_SOCKETS; i++) {
+        record = &inet->Records[i];
+        if (atomic_load(&record->State) == NET_INET_RECORD_OPEN &&
+            (uint16_t)atomic_load(&record->PublishedLocal) == peer->Peer.LocalPort &&
+            (uint16_t)atomic_load(&record->PublishedPeer) == peer->Peer.RemotePort) {
+            return (atomic_load(&record->Send.Stream->producer_wait_word) & 1) != 0 &&
+                   (atomic_load(&record->Receive.Stream->consumer_wait_word) & 1) != 0;
+        }
+    }
+    return false;
+}
+
+// Sends the next segment that is due on a connection, if there is one.
+static void
+RunStreamPeer(StreamPeer_t* peer)
+{
+    uint32_t inFlight = peer->Peer.Next - peer->Unacknowledged;
+    uint32_t length = peer->EchoEnd - peer->Peer.Next;
+    uint32_t sequence = peer->Peer.Next;
+
+    if (peer->Received == 0 && !peer->FinTaken) {
+        return;
+    }
+    if (peer->Held) {
+        if (!ClientsSleep(peer)) {
+            return;
+        }
+        peer->Held = false;
+        if (peer->Peer.RemotePort == STREAM_PORT_RESET) {
+            g_streams.Resets++;
+            peer->Used = false;
+            StreamOffer(peer, sequence, RST, NULL, 0);
+            return;
+        }
+    }
+
+    if (!peer->FinSent && length != 0) {
+        if (inFlight < peer->Window) {
+            length = length > 300 ? 300 : length;
+            length = length > peer->Window - inFlight ? peer->Window - inFlight : length;
+            peer->AckDue = false;
+            peer->Peer.Next += length;
+            StreamOffer(peer, sequence, ACK, &peer->Echo[sequence - (PEER_ISN + 1)], length);
+            return;
+        }
+        // The window is closed. The answer to an old sequence number carries the
+        // room that the reader made meanwhile.
+        if (g_streams.Ticks % 16 == 0) {
+            StreamOffer(peer, sequence - 1, ACK, NULL, 0);
+            return;
+        }
+    }
+    if (!peer->FinSent && length == 0 && inFlight == 0 &&
+        (peer->FinTaken || (peer->Peer.RemotePort == STREAM_PORT_CLOSES && peer->Received == STREAM_BYTES))) {
+        peer->FinSent = true;
+        peer->AckDue = false;
+        peer->Peer.Next++;
+        peer->EchoEnd++;
+        StreamOffer(peer, sequence, FIN | ACK, NULL, 0);
+        return;
+    }
+    if (peer->AckDue) {
+        peer->AckDue = false;
+        StreamOffer(peer, sequence, ACK, NULL, 0);
+        return;
+    }
+    if (peer->FinSent && peer->FinTaken && inFlight == 0) {
+        peer->Used = false;
+    }
+}
+
+static void*
+StreamWorkerMain(void* argument)
+{
+    Fixture_t*  fixture = g_streams.Fixture;
+    SentFrame_t sent;
+    uint32_t    i;
+
+    while (!atomic_load(&g_streams.Stop)) {
+        NetCoreRunPass(fixture->Core);
+        while (fixture->SentCount != 0) {
+            sent = fixture->Sent[0];
+            fixture->SentCount--;
+            memmove(&fixture->Sent[0], &fixture->Sent[1], fixture->SentCount * sizeof(SentFrame_t));
+            NetTestOnTransmitted(NetCoreGetBridge(fixture->Core), DEVICE, PORT, INSTANCE, sent.Cookie, OS_EOK);
+            TakeStreamFrame(&sent);
+        }
+        for (i = 0; i < STREAM_PEERS; i++) {
+            if (g_streams.Peers[i].Used) {
+                RunStreamPeer(&g_streams.Peers[i]);
+            }
+        }
+        g_streams.Ticks++;
+        fixture->Now += MILLISECOND / 10;
+        sched_yield();
+    }
+    return NULL;
+}
+
+/**
+ * The clients.
+ */
+
+// Asks for the error of a pipe that ended and lets the worker go on.
+static void
+TakeEndError(StreamClient_t* client)
+{
+    oserr_t expected = client->Port == STREAM_PORT_RESET ? OS_ECONNRESET : OS_EOK;
+
+    CHECK(TakeError(g_streams.Fixture, &client->Socket) == expected);
+    atomic_store(&client->ErrorTaken, true);
+}
+
+// Reads until every byte came back or the pipe ended, and sleeps in between.
+static void*
+StreamReaderMain(void* argument)
+{
+    StreamClient_t*           client = argument;
+    streambuffer_t*           pipe = client->Socket.Receive;
+    streambuffer_rw_options_t options = { .flags = STREAMBUFFER_ALLOW_PARTIAL };
+    uint8_t                   bytes[400];
+    uint8_t                   expected[400];
+    uint32_t                  total = 0;
+    uint32_t                  length;
+
+    while (client->Port != STREAM_PORT_ECHO || total < STREAM_BYTES) {
+        length = (uint32_t)streambuffer_stream_in(pipe, bytes, sizeof(bytes), &options);
+        if (length == 0) {
+            CHECK(IsEnded(pipe));
+            break;
+        }
+        FillPayload(expected, length, (uint8_t)total);
+        CHECK(memcmp(bytes, expected, length) == 0);
+        total += length;
+    }
+    CHECK(total == (client->Port == STREAM_PORT_RESET ? 0 : STREAM_BYTES));
+    if (atomic_load(&client->ErrorPipe) == pipe) {
+        TakeEndError(client);
+    }
+    return NULL;
+}
+
+// Writes all bytes and sleeps while the pipe is full. Stops when it ended.
+static void
+WriteStream(StreamClient_t* client)
+{
+    streambuffer_t* pipe = client->Socket.Send;
+    uint8_t         bytes[250];
+    uint32_t        total;
+
+    for (total = 0; total < STREAM_BYTES; total += sizeof(bytes)) {
+        FillPayload(bytes, sizeof(bytes), (uint8_t)total);
+        if (streambuffer_stream_out(pipe, bytes, sizeof(bytes), NULL) != sizeof(bytes)) {
+            CHECK(IsEnded(pipe) && client->Port == STREAM_PORT_RESET);
+            break;
+        }
+        SendReady(g_streams.Fixture, &client->Socket);
+    }
+    CHECK((total == STREAM_BYTES) == (client->Port != STREAM_PORT_RESET));
+    if (atomic_load(&client->ErrorPipe) == pipe) {
+        TakeEndError(client);
+    }
+}
+
+// Reads and writes with two threads at once.
+static void
+UseStream(StreamClient_t* client, uint32_t round)
+{
+    TestSocket_t* socket = &client->Socket;
+    pthread_t     reader;
+
+    // The writer asks for the error of every second reset, and the reader for
+    // all others. An echo that the client closes first never ends a pipe.
+    atomic_store(&client->ErrorTaken, false);
+    if (client->Port == STREAM_PORT_RESET && (round / 5) % 2 == 1) {
+        atomic_store(&client->ErrorPipe, socket->Send);
+        atomic_store(&client->ErrorWord, &socket->Send->producer_wait_word);
+    } else if (client->Port != STREAM_PORT_ECHO) {
+        atomic_store(&client->ErrorPipe, socket->Receive);
+        atomic_store(&client->ErrorWord, &socket->Receive->consumer_wait_word);
+    }
+    CHECK(pthread_create(&reader, NULL, StreamReaderMain, client) == 0);
+    WriteStream(client);
+    CHECK(pthread_join(reader, NULL) == 0);
+}
+
+static void*
+StreamSocketMain(void* argument)
+{
+    static const enum StreamPort ports[5] = {
+        STREAM_PORT_ECHO, STREAM_PORT_RESET, STREAM_PORT_SILENT, STREAM_PORT_SINK, STREAM_PORT_CLOSES
+    };
+    Fixture_t*      fixture = g_streams.Fixture;
+    uint32_t        index = (uint32_t)(uintptr_t)argument;
+    StreamClient_t* client = &g_streams.Clients[index];
+    TestSocket_t*   socket = &client->Socket;
+    uint32_t        round;
+    uint32_t        i;
+    uint64_t        id;
+    oserr_t         status;
+    time_t          end;
+
+    for (round = 0; round < STREAM_ROUNDS; round++) {
+        client->Port = ports[(round + index) % 5];
+        CHECK_OK(TryOpenKind(fixture, NET_INET_SOCKET_STREAM, socket, 1 + index, index * STREAM_ROUNDS + round));
+        CHECK_OK(Connect(fixture, socket, round, g_peerAddress, (uint16_t)client->Port));
+        end = Seconds() + STREAM_PATIENCE;
+        if (client->Port == STREAM_PORT_SILENT) {
+            // The close finds the connect queued, running or pending.
+            for (i = 0; i < round * 8; i++) {
+                sched_yield();
+            }
+        } else {
+            while (NetInetSocketTakeResult(fixture->Modules.Inet, &socket->Ref, &id, &status) != OS_EOK) {
+                CHECK(Seconds() < end);
+                sched_yield();
+            }
+            CHECK(id == round && status == OS_EOK);
+            if (client->Port == STREAM_PORT_SINK) {
+                CHECK(ClientWrite(socket, 500, 0) == 500);
+                SendReady(fixture, socket);
+            } else {
+                UseStream(client, round);
+            }
+        }
+
+        // As the socket manager does it: the pipes stay until Released came.
+        CHECK_OK(NetInetSocketClose(fixture->Modules.Inet, &socket->Ref));
+        while (atomic_load(&g_streams.Released[socket->Key]) == 0) {
+            CHECK(Seconds() < end + STREAM_PATIENCE);
+            sched_yield();
+        }
+        atomic_store(&client->ErrorWord, NULL);
+        atomic_store(&client->ErrorPipe, NULL);
+        FreePipes(socket);
+    }
+    return NULL;
+}
+
+static void
+TestStreamThreads(void)
+{
+    NetInetHooks_t hooks = { .Notify = StreamNotify, .Released = StreamReleased };
+    pthread_t      worker;
+    pthread_t      threads[STREAM_THREADS];
+    uint32_t       i;
+
+    memset(&g_streams, 0, sizeof(g_streams));
+    // The ports of finished connections are needed again soon.
+    g_timeWait = MILLISECOND;
+    g_streams.Fixture = Start();
+    LearnPeer(g_streams.Fixture);
+    CHECK_OK(NetInetSetHooks(g_streams.Fixture->Modules.Inet, &hooks));
+    atomic_store(&g_maySleep, true);
+    CHECK(pthread_create(&worker, NULL, StreamWorkerMain, NULL) == 0);
+    for (i = 0; i < STREAM_THREADS; i++) {
+        CHECK(pthread_create(&threads[i], NULL, StreamSocketMain, (void*)(uintptr_t)i) == 0);
+    }
+    for (i = 0; i < STREAM_THREADS; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+    }
+    atomic_store(&g_streams.Stop, true);
+    CHECK(pthread_join(worker, NULL) == 0);
+    atomic_store(&g_maySleep, false);
+
+    for (i = 0; i < STREAM_SOCKETS; i++) {
+        CHECK(atomic_load(&g_streams.Released[i]) == 1);
+    }
+    CHECK(g_streams.Resets == STREAM_SOCKETS / 5 && g_streams.Sinks == STREAM_SOCKETS / 5);
+    CHECK(InetStats(g_streams.Fixture).StreamAborted == g_streams.Resets);
+    CHECK(InetStats(g_streams.Fixture).BrokenPipes == 0 && InetStats(g_streams.Fixture).StreamClosedWithReset == 0);
+    Stop(g_streams.Fixture);
+    g_timeWait = 60 * SECOND;
+}
+
 int
 main(void)
 {
@@ -2103,7 +3916,28 @@ main(void)
     TestBrokenPipe();
     TestCloseWithWork();
     TestShutdown();
+    TestStreamOpenAndClose();
+    TestStreamBind();
+    TestStreamConnect();
+    TestStreamConnectFails();
+    TestStreamConnectClosed();
+    TestStreamSend();
+    TestStreamSendRoom();
+    TestStreamRetransmit();
+    TestStreamReceive();
+    TestStreamReceiveOutOfOrder();
+    TestStreamPeerCloses();
+    TestStreamReset();
+    TestStreamCloseWithoutWake();
+    TestStreamCloseSends();
+    TestStreamCloseUnread();
+    TestStreamCloseThenReset();
+    TestStreamCloseBits();
+    TestStreamBrokenPipe();
+    TestStreamPipeFunctions();
+    TestStreamStackShutdown();
     TestThreads();
+    TestStreamThreads();
     printf("inet_test: ok\n");
     return 0;
 }

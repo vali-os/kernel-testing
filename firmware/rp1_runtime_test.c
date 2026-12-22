@@ -770,6 +770,9 @@ int Rp1ChildHoldsDependencies(const struct Rp1Child* child)
     return 0;
 }
 
+// The DMA leases of children are covered by rp1_serial_test.c.
+int DmDeviceDmaInUse(uuid_t deviceId) { CHECK(deviceId == g_child.DeviceId); return 0; }
+
 // The request gate is covered by rp1_serial_test.c. No request of these
 // children runs while the runtime is stopped.
 int DmConsumerIsBusy(const struct DmDependencyConsumer* consumer)

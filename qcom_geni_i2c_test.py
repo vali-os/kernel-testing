@@ -9,12 +9,16 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "modules/serial/i2c/qcom-geni"
+# The shared I2C library, which serves the contract for the driver.
+LIBRARY = ROOT / "modules/serial/i2c/common"
 # Driver sources linked into the test, main.c for the answer to deviced's
 # protocol request.
-TEST_SOURCES = ("controller.c", "engine.c", "interrupt.c", "main.c", "service.c", "timing.c")
+TEST_SOURCES = ("controller.c", "engine.c", "interrupt.c", "main.c", "timing.c")
+LIBRARY_SOURCES = ("i2c-controller.c", "i2c-service.c")
 # Sources that must also build for every Vali target.
 TARGET_SOURCES = TEST_SOURCES
 HEADERS = ("engine.h", "geni-i2c.h", "interrupt.h", "registers.h")
+LIBRARY_HEADERS = ("i2c-controller.h",)
 
 # Each mutation must make an assertion in qcom_geni_i2c_test.c fail.
 MUTATIONS = (
@@ -50,13 +54,13 @@ MUTATIONS = (
     ("no abort after a hung cancel", "controller.c",
      "    status = GeniEngineAbort(&controller->Engine);", "    status = OS_ETIMEOUT;"),
     ("written count after a data NACK", "controller.c",
-     "        transfer->Written = message->BusLength < message->Length ? message->BusLength : message->Length;",
-     "        transfer->Written = message->Moved < message->Length ? message->Moved : message->Length;"),
+     "        return message->BusLength < message->Length ? message->BusLength : message->Length;",
+     "        return message->Moved < message->Length ? message->Moved : message->Length;"),
     ("every failure logged", "controller.c",
      "        __FirstTime(controller, GENI_LOGGED_FAILED_TRANSFER)) {",
      "        (__FirstTime(controller, GENI_LOGGED_FAILED_TRANSFER) || 1)) {"),
-    ("bus not held by a transfer", "controller.c",
-     "        controller->Bus = GENI_BUS_BUSY;", "        (void)0;"),
+    ("bus not held by a transfer", "common/i2c-controller.c",
+     "        controller->Bus = I2C_BUS_BUSY;", "        (void)0;"),
     ("stop waits for the time limit", "controller.c",
      "    while (message->State == GENI_MESSAGE_RUNNING) {\n        if (controller->State != GENI_CONTROLLER_READY) {\n"
      "            return OS_ECANCELLED;\n        }",
@@ -114,32 +118,32 @@ MUTATIONS = (
     ("start error lost", "controller.c",
      "        return stopStatus;\n    }\n    if (startStatus != OS_EOK) {\n        return startStatus;\n    }",
      "        return stopStatus;\n    }"),
-    # The places are an array of GENI_WAITING_LIMIT entries, so a removed
+    # The places are an array of I2C_WAITING_LIMIT entries, so a removed
     # check would write past it, which the sanitizer reports first. A limit
     # far above what the case fills stands for no limit.
-    ("no queue bound", "geni-i2c.h",
-     "#define GENI_WAITING_LIMIT      8U", "#define GENI_WAITING_LIMIT      64U"),
-    ("queue bound one too high", "geni-i2c.h",
-     "#define GENI_WAITING_LIMIT      8U", "#define GENI_WAITING_LIMIT      9U"),
-    ("no bound per caller", "controller.c",
-     "        __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER) {", "        0) {"),
-    ("bound per caller one too high", "geni-i2c.h",
-     "#define GENI_WAITING_PER_CALLER 4U", "#define GENI_WAITING_PER_CALLER 5U"),
-    ("bound per caller one too low", "geni-i2c.h",
-     "#define GENI_WAITING_PER_CALLER 4U", "#define GENI_WAITING_PER_CALLER 3U"),
-    ("callers without credentials not counted", "controller.c",
-     "        __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER) {",
-     "        (transfer->Caller != 0 && __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER)) {"),
-    ("caller not read from the message", "service.c",
+    ("no queue bound", "common/i2c-controller.h",
+     "#define I2C_WAITING_LIMIT      8U", "#define I2C_WAITING_LIMIT      64U"),
+    ("queue bound one too high", "common/i2c-controller.h",
+     "#define I2C_WAITING_LIMIT      8U", "#define I2C_WAITING_LIMIT      9U"),
+    ("no bound per caller", "common/i2c-controller.c",
+     "        __CountWaiting(controller, transfer->Caller) >= I2C_WAITING_PER_CALLER) {", "        0) {"),
+    ("bound per caller one too high", "common/i2c-controller.h",
+     "#define I2C_WAITING_PER_CALLER 4U", "#define I2C_WAITING_PER_CALLER 5U"),
+    ("bound per caller one too low", "common/i2c-controller.h",
+     "#define I2C_WAITING_PER_CALLER 4U", "#define I2C_WAITING_PER_CALLER 3U"),
+    ("callers without credentials not counted", "common/i2c-controller.c",
+     "        __CountWaiting(controller, transfer->Caller) >= I2C_WAITING_PER_CALLER) {",
+     "        (transfer->Caller != 0 && __CountWaiting(controller, transfer->Caller) >= I2C_WAITING_PER_CALLER)) {"),
+    ("caller not read from the message", "common/i2c-service.c",
      "    return security->principal;", "    return 0;"),
-    ("place not given back when the call gets the bus", "controller.c",
+    ("place not given back when the call gets the bus", "common/i2c-controller.c",
      "    __StopWaiting(controller, caller);\n",
      "    if (status != OS_EOK) {\n        __StopWaiting(controller, caller);\n    }\n"),
-    ("place not given back when the wait runs out", "controller.c",
+    ("place not given back when the wait runs out", "common/i2c-controller.c",
      "    __StopWaiting(controller, caller);\n",
      "    if (status != OS_EBUSY) {\n        __StopWaiting(controller, caller);\n    }\n"),
-    ("no time limit on the bus wait", "controller.c",
-     "        if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Bus == GENI_BUS_BUSY) {",
+    ("no time limit on the bus wait", "common/i2c-controller.c",
+     "        if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Bus == I2C_BUS_BUSY) {",
      "        usched_cnd_wait(&controller->Changed, &g_lock);\n        if (0) {"),
     ("waiting for the setup ignores a stop", "controller.c",
      "    while (controller->EngineState == GENI_ENGINE_CONNECTING) {\n        if (controller->State != GENI_CONTROLLER_READY) {\n            return OS_ECANCELLED;\n        }",
@@ -151,9 +155,9 @@ MUTATIONS = (
      "        if ("),
     ("failure reasons not gathered", "engine.c",
      "    events |= message->Reasons;\n", ""),
-    ("short read buffer accepted", "service.c",
+    ("short read buffer accepted", "common/i2c-service.c",
      "    if (__SHMTransferLength(&transfer) < readLength) {", "    if (0) {"),
-    ("reserved address accepted", "service.c",
+    ("reserved address accepted", "common/i2c-service.c",
      "    if (address < __ADDRESS_FIRST || address > __ADDRESS_LAST) {", "    if (0) {"),
 )
 
@@ -185,6 +189,61 @@ MUTATIONS += (
      "    GeniEngineReadIdentity(&controller->Registers, identity);\n",
      "    GeniEngineReadIdentity(&controller->Registers, identity);\n"
      "    (void)GeniTimingQuery(controller->DeviceId, controller->Path, &controller->Timing);\n"),
+)
+
+# transfer_list and the shared library (stage 1a of
+# docs/display-modes-hotplug-design.md, docs/i2c-message-list-design.md).
+MUTATIONS += (
+    ("the bus is kept only after the first message", "controller.c",
+     "                              i + 1 < transfer->Count ? GENI_BUS_KEEP : GENI_BUS_STOP);",
+     "                              i == 0 && transfer->Count > 1 ? GENI_BUS_KEEP : GENI_BUS_STOP);"),
+    ("the address of the first message is used for all", "controller.c",
+     "        address = transfer->Messages[i].Address;", "        address = transfer->Messages[0].Address;"),
+    ("the counts are set and not added", "common/i2c-service.c",
+     "            sum += transfer->Messages[i].Moved;", "            sum = transfer->Messages[i].Moved;"),
+    ("read bytes always go to the start of the buffer", "common/i2c-service.c",
+     "            message->Target = readData + read;", "            message->Target = readData;"),
+    ("written bytes always come from the start of writeData", "common/i2c-service.c",
+     "            message->Source = writeData + written;", "            message->Source = writeData;"),
+    ("the list goes on after a failed message", "controller.c",
+     "        if (status != OS_EOK || result != GENI_RESULT_SUCCESS) {\n            break;",
+     "        if (status != OS_EOK) {\n            break;"),
+    ("completed counts the failed message", "controller.c",
+     "        if (status != OS_EOK || result != GENI_RESULT_SUCCESS) {\n            break;",
+     "        if (status != OS_EOK || result != GENI_RESULT_SUCCESS) {\n            transfer->Completed++;\n            break;"),
+    ("only the first address is checked", "common/i2c-service.c",
+     "    if (address < __ADDRESS_FIRST || address > __ADDRESS_LAST) {",
+     "    if (transfer->Count == 0 && (address < __ADDRESS_FIRST || address > __ADDRESS_LAST)) {"),
+    ("the sum of the writes is not compared with writeData", "common/i2c-service.c",
+     "    if (transfer->Count == 0 || transfer->WriteLength != writeLength) {", "    if (transfer->Count == 0) {"),
+    ("the sum of the reads is not compared with the buffer", "common/i2c-service.c",
+     "__MapReadBuffer(readBuffer, transfer->ReadLength, &mapping);",
+     "__MapReadBuffer(readBuffer, transfer->Messages[transfer->Count - 1].Length, &mapping);"),
+    # Without the check the ninth message would be written past the array,
+    # which the sanitizer reports first. Here it is dropped.
+    ("a list of nine messages is taken", "common/i2c-service.c",
+     "    if (transfer->Count == CTT_I2C_LIMIT_MESSAGES) {\n        return OS_EINVALPARAMS;",
+     "    if (transfer->Count == CTT_I2C_LIMIT_MESSAGES) {\n        return OS_EOK;"),
+    ("a list of eight messages is refused", "common/i2c-service.c",
+     "    if (transfer->Count == CTT_I2C_LIMIT_MESSAGES) {", "    if (transfer->Count == CTT_I2C_LIMIT_MESSAGES - 1) {"),
+    ("a message of length 0 is taken", "common/i2c-service.c",
+     "    if (length == 0 || length > limit - *sum) {", "    if (length > limit - *sum) {"),
+    ("the limit holds for each message alone", "common/i2c-service.c",
+     "    if (length == 0 || length > limit - *sum) {", "    if (length == 0 || length > limit) {"),
+    ("an unknown direction is a read", "common/i2c-service.c",
+     "        default:\n            return OS_EINVALPARAMS;\n    }\n\n    if (length == 0",
+     "        default:\n            direction = CTT_I2C_DIRECTION_READ;\n            sum = &transfer->ReadLength;\n"
+     "            limit = CTT_I2C_LIMIT_READ_BYTES;\n            break;\n    }\n\n    if (length == 0"),
+    ("a stop does not wake the calls that wait for the bus", "common/i2c-controller.c",
+     "    controller->State = I2C_CONTROLLER_STOPPING;\n    usched_cnd_notify_all(&controller->Changed);\n",
+     "    controller->State = I2C_CONTROLLER_STOPPING;\n"),
+    ("a call that waits for the bus ignores a stop", "common/i2c-controller.c",
+     "    while (controller->Bus == I2C_BUS_BUSY && controller->State == I2C_CONTROLLER_SERVING) {",
+     "    while (controller->Bus == I2C_BUS_BUSY) {"),
+    ("the removal does not wait for a running call", "common/i2c-controller.c",
+     "    while (controller->Users != 0) {", "    while (0) {"),
+    ("a stopping controller takes new calls", "common/i2c-controller.c",
+     "    if (controller == NULL || controller->State != I2C_CONTROLLER_SERVING) {", "    if (controller == NULL) {"),
 )
 
 
@@ -230,15 +289,24 @@ def host_flags(output, generated):
     return flags
 
 
-def check_headers(flags, output, driver):
+def source_of(tree, file_name):
+    # File names are those of the driver, or start with "common/" for the
+    # shared library.
+    if file_name.startswith("common/"):
+        return tree / file_name
+    return tree / "qcom-geni" / file_name
+
+
+def check_headers(flags, output):
     # Each header must compile on its own, and twice in a row, to prove that it
     # includes what it needs and that its include guard works.
-    for header in HEADERS:
+    headers = [DRIVER / header for header in HEADERS] + [LIBRARY / header for header in LIBRARY_HEADERS]
+    for header in headers:
         probe = output / "header_probe.c"
-        include = '#include "' + str(driver / header) + '"\n'
+        include = '#include "' + str(header) + '"\n'
         probe.write_text(include + include + "int main(void) { return 0; }\n")
-        subprocess.run(flags + ["-fsyntax-only", str(probe)], check=True)
-        print("Header compiles alone and twice:", header, flush=True)
+        subprocess.run(flags + ["-I" + str(LIBRARY), "-fsyntax-only", str(probe)], check=True)
+        print("Header compiles alone and twice:", header.name, flush=True)
 
 
 def check_client_header(flags, output):
@@ -256,7 +324,7 @@ def cross_compile(output, generated):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-isystem", str(generated)]
+    includes = ["-isystem", str(generated), "-I" + str(LIBRARY)]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -266,8 +334,8 @@ def cross_compile(output, generated):
                         "-Wall", "-Wextra", "-Werror", "-Wno-address-of-packed-member"]
         if arch == "aarch64":
             target_flags += ["-march=armv8-a", "-mno-outline-atomics"]
-        for source in TARGET_SOURCES:
-            subprocess.run(target_flags + includes + ["-c", str(DRIVER / source),
+        for source in [DRIVER / name for name in TARGET_SOURCES] + [LIBRARY / name for name in LIBRARY_SOURCES]:
+            subprocess.run(target_flags + includes + ["-c", str(source),
                            "-o", str(output / "target.o")], check=True)
         # The contract's bindings build for every target too: the server is
         # part of the driver, the client of every driver that calls it.
@@ -277,9 +345,10 @@ def cross_compile(output, generated):
         print("GENI I2C production compilation:", arch, "passed", flush=True)
 
 
-def run_test(flags, driver, generated, binary, environment):
+def run_test(flags, tree, generated, binary, environment):
     sources = [str(ROOT / "testing/qcom_geni_i2c_test.c")]
-    sources += [str(driver / source) for source in TEST_SOURCES]
+    sources += [str(tree / "qcom-geni" / source) for source in TEST_SOURCES]
+    sources += [str(tree / "common" / source) for source in LIBRARY_SOURCES]
     sources.append(str(ROOT / "librt/libds/list.c"))
     # The builders and readers of the CLKD evaluation, used by the driver and
     # by the test's answer.
@@ -289,7 +358,8 @@ def run_test(flags, driver, generated, binary, environment):
         objectFile = binary.parent / (name + ".o")
         subprocess.run(flags + ["-w", "-c", str(generated / (name + ".c")), "-o", str(objectFile)], check=True)
         sources.append(str(objectFile))
-    subprocess.run(flags + ["-I" + str(driver)] + sources + ["-o", str(binary)], check=True)
+    includes = ["-I" + str(tree / "qcom-geni"), "-I" + str(tree / "common")]
+    subprocess.run(flags + includes + sources + ["-o", str(binary)], check=True)
     # Core files of a crashing test go to the temporary directory, if any.
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=300,
                           cwd=str(binary.parent))
@@ -307,9 +377,9 @@ def main():
         generated = generate_contracts(output)
         flags = host_flags(output, generated)
 
-        check_headers(flags, output, DRIVER)
+        check_headers(flags, output)
         check_client_header(flags, output)
-        completed = run_test(flags, DRIVER, generated, binary, environment)
+        completed = run_test(flags, DRIVER.parent, generated, binary, environment)
         print(completed.stdout.decode(), end="", flush=True)
         if completed.returncode != 0:
             raise AssertionError("GENI I2C test failed: " + completed.stderr.decode())
@@ -321,8 +391,9 @@ def main():
             mutant = output / "mutant"
             if mutant.exists():
                 shutil.rmtree(mutant)
-            shutil.copytree(DRIVER, mutant)
-            target = mutant / file_name
+            shutil.copytree(DRIVER, mutant / "qcom-geni")
+            shutil.copytree(LIBRARY, mutant / "common")
+            target = source_of(mutant, file_name)
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))
@@ -335,6 +406,7 @@ def main():
             if completed.returncode != -signal.SIGABRT or b"Assertion" not in completed.stderr or sanitizer_fault:
                 raise AssertionError(f"Mutation did not fail an assertion: {name}: {completed.stderr.decode()}")
             print("GENI I2C mutation rejected:", name, flush=True)
+        print("GENI I2C mutations rejected:", len(MUTATIONS), flush=True)
 
 
 if __name__ == "__main__":

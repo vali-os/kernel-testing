@@ -59,10 +59,12 @@ static bool          g_threadRunning;
 
 // The fault loop. g_workerCalls counts the runs of the thread that entered
 // the loop and reached its last round. g_sleepCalls and g_faultRounds count
-// the sleeps and rounds of the current run.
+// the sleeps and rounds of the current run. g_sleepResults holds what each
+// sleep of a run returns.
 #define __FAULT_LOOP_ROUNDS 2U
 static unsigned int  g_sleepCalls;
 static unsigned int  g_faultRounds;
+static oserr_t       g_sleepResults[__FAULT_LOOP_ROUNDS];
 static jmp_buf       g_threadExit;
 
 // Tells whether a unit in the list is in state. Reads the list through its
@@ -123,11 +125,10 @@ SchedulerSleep(
 
     // The deadline is one poll period (100 ms) after the monotonic time.
     assert(deadline != NULL && deadline->Seconds == 11 && deadline->Nanoseconds == 50000000);
-    g_sleepCalls++;
+    assert(g_sleepCalls < __FAULT_LOOP_ROUNDS);
 
-    // The first sleep is woken early, the next one lasts until its deadline.
-    // The loop must run a round after both.
-    return g_sleepCalls == 1 ? OS_EINTERRUPTED : OS_EOK;
+    // The loop must run a round after every sleep, whatever it returned.
+    return g_sleepResults[g_sleepCalls++];
 }
 
 void
@@ -190,7 +191,8 @@ __RunStartThread(void)
     g_threadRunning = false;
 }
 
-// Puts every fake back to its first state. Each fake call then succeeds.
+// Puts every fake back to its first state. Each fake call then succeeds. The
+// first sleep is woken early and the next one lasts until its deadline.
 static void
 __ResetStartFakes(void)
 {
@@ -205,4 +207,6 @@ __ResetStartFakes(void)
     g_threadRunning = false;
     g_sleepCalls = 0;
     g_faultRounds = 0;
+    g_sleepResults[0] = OS_EINTERRUPTED;
+    g_sleepResults[1] = OS_EOK;
 }

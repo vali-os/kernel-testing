@@ -66,7 +66,10 @@ static void* __PciCalloc(size_t count, size_t size);
 #define DISCOVERY_DT_SOURCE "../../services/deviced/bus/pci/discovery-dt.c"
 #endif
 #include DISCOVERY_DT_SOURCE
-#include "../../services/deviced/bus/pci/discovery-ecam.c"
+#ifndef PCI_DISCOVERY_ECAM_SOURCE
+#define PCI_DISCOVERY_ECAM_SOURCE "../../services/deviced/bus/pci/discovery-ecam.c"
+#endif
+#include PCI_DISCOVERY_ECAM_SOURCE
 #include "../../services/deviced/bus/pci/discovery-legacy.c"
 #undef calloc
 #include "../../services/deviced/bus/pci/device.c"
@@ -87,7 +90,10 @@ static void* __PciDescriptionCalloc(size_t count, size_t size);
 #endif
 #include PCI_CONFIG_SOURCE
 #include "../../services/deviced/bus/pci/isolation.c"
-#include "../../services/deviced/bus/pci/hosts/ecam.c"
+#ifndef PCI_ECAM_SOURCE
+#define PCI_ECAM_SOURCE "../../services/deviced/bus/pci/hosts/ecam.c"
+#endif
+#include PCI_ECAM_SOURCE
 #ifndef PCI_LEGACY_SOURCE
 #define PCI_LEGACY_SOURCE "../../services/deviced/bus/pci/hosts/legacy.c"
 #endif
@@ -260,6 +266,10 @@ static DeviceIo_t* g_bcmSecondIo;
 static uint32_t g_bcmSecondRegisters[0xA000 / 4];
 static struct usched_mtx* g_lockStack[8];
 static unsigned int g_lockDepth;
+// Stands for the lock of the DMA service (g_dmDmaLock), which the fakes of
+// DmDmaBeginHostStart and DmDmaEndHostStart below take and release. It is the
+// first lock in the order of core/dma.h, before the PCI critical section.
+static struct usched_mtx g_testDmaLock;
 static unsigned int g_firmwareUnmaps;
 static size_t g_defaultConfigValue = 0x1234;
 static struct usched_mtx* g_lockedMutex;
@@ -535,6 +545,10 @@ DmDeviceEnableDriverBinding(uuid_t id)
     return OS_EOK;
 }
 
+// No driver of these fixtures holds a DMA lease. device_provider_test.c covers
+// the lease count with the real registry.
+int DmDeviceDmaInUse(uuid_t id) { (void)id; return 0; }
+
 oserr_t
 DmDeviceDestroy(uuid_t id)
 {
@@ -579,7 +593,7 @@ __CheckRp1RuntimeLock(
     _In_ int            needsPci)
 {
     if (needsPci) {
-        CHECK(g_lockDepth >= 2 && g_lockStack[0] == &g_pciDevicesLock);
+        CHECK(g_lockDepth >= 2 && g_lockStack[g_lockDepth - 2] == &g_pciDevicesLock);
     }
     CHECK(g_lockedMutex == &bus->Lock);
 }
@@ -587,7 +601,12 @@ __CheckRp1RuntimeLock(
 void
 usched_mtx_lock(struct usched_mtx* mutex)
 {
+    // Only the DMA lock may be held when the PCI critical section is entered,
+    // and nothing when the DMA lock is taken.
     if (mutex == &g_pciDevicesLock) {
+        CHECK(g_lockDepth == 0 || (g_lockDepth == 1 && g_lockStack[0] == &g_testDmaLock));
+    }
+    if (mutex == &g_testDmaLock) {
         CHECK(g_lockDepth == 0);
     }
     CHECK(g_lockDepth < 8);
@@ -802,7 +821,8 @@ __CheckConfigLocks(
     _In_ DeviceIo_t* io)
 {
     if (g_expectPciLock) {
-        CHECK(g_lockDepth >= 1 && g_lockStack[0] == &g_pciDevicesLock);
+        CHECK(g_lockDepth >= 1 && (g_lockStack[0] == &g_pciDevicesLock ||
+            (g_lockStack[0] == &g_testDmaLock && g_lockStack[1] == &g_pciDevicesLock)));
     }
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
     if (g_expectPortLock && io->Type == DeviceIoPortBased) {
@@ -1157,8 +1177,10 @@ __RuntimePciHosts(void)
     CHECK(first->IoSpace.Access.Memory.Length == 2 * 1024 * 1024);
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
     CHECK(first->IoResourcePolicy == PciIoResourcePorts);
+    CHECK(first->DownLinkRead == PciHostDownLinkReadsOnes);
 #else
     CHECK(first->IoResourcePolicy == PciIoResourceMemory);
+    CHECK(first->DownLinkRead == PciHostDownLinkUnknown);
 #endif
     CHECK(PciRead32(first, 2, 3, 7, 0x100) == UINT32_MAX);
     CHECK(g_ioOffset == ((3 << 15) | (7 << 12) | 0x100));
@@ -1220,6 +1242,7 @@ __RuntimePciHosts(void)
     first = ((PciDevice_t*)g_pciRoots.head->value)->Host;
     CHECK(first->Operations == &g_pciDtEcamOperations);
     CHECK(first->IoResourcePolicy == PciIoResourceMemory);
+    CHECK(first->DownLinkRead == PciHostDownLinkUnknown);
     CHECK(first->Firmware != NULL && first->FirmwareTree == FirmwareGetTree());
     CHECK(FirmwareShutdown() == OS_EBUSY);
     CHECK(g_firmwareUnmaps == unmaps);
@@ -1293,6 +1316,7 @@ __RuntimePciHosts(void)
         CHECK(first->Operations == &g_pciLegacyOperations);
         CHECK(first->Identification.Segment == 0 && first->Identification.BusStart == 0 && first->Identification.BusEnd == 255);
         CHECK(first->IoResourcePolicy == PciIoResourcePorts && !first->IsExtended);
+        CHECK(first->DownLinkRead == PciHostDownLinkReadsOnes);
         CHECK(PciRead8(first, 0, 0, 0, 0x3D) == UINT8_MAX && g_ioOffset == 5);
         CHECK(PciRead16(first, 0, 0, 0, 0x3E) == UINT16_MAX && g_ioOffset == 6);
         PciWrite8(first, 0, 0, 0, 0x3F, 0);
@@ -1751,8 +1775,13 @@ __FirmwareMemoryFixup(const struct FdtResources* nodes, int depth, void* context
 static void __Bcm2712Model(void);
 static void __BcmCleanupRecovery(const struct FdtPciHost* firmware);
 static void __Rp1ConfiguredDma(const struct FdtPciHost* description);
-// The last DMA host that a startup asked for (DmDmaBeginHostStart below).
-static uuid_t g_lastDmaHostStart = UUID_INVALID;
+// The last DMA host that a startup asked for (DmDmaBeginHostStart below), and
+// how many starts were asked for, refused or ended. A test sets
+// g_refuseDmaHostStart to the error that every start gets.
+static uuid_t       g_lastDmaHostStart = UUID_INVALID;
+static unsigned int g_dmaHostStarts;
+static unsigned int g_dmaHostStartsEnded;
+static oserr_t      g_refuseDmaHostStart = OS_EOK;
 
 #include "rp1_test.inc"
 #include "pci_dma_test.inc"
@@ -2679,6 +2708,7 @@ __BcmMultipleHosts(void)
     FdtTreeRelease(mapping);
     CHECK(atomic_load(&mapping->References) == 3 && g_firmwareUnmaps == unmaps);
     CHECK(first->RootDevice != second->RootDevice && g_pciRoots.count == 2);
+    CHECK(first->DownLinkRead == PciHostDownLinkUnknown && second->DownLinkRead == PciHostDownLinkUnknown);
 
     g_bcmRegisters[0] = g_bcmSecondRegisters[0] = 0x271114E4;
     g_bcmRegisters[0x08 / 4] = g_bcmSecondRegisters[0x08 / 4] = 0x06040000;
@@ -3198,6 +3228,7 @@ main(
         __PublicationHardwareRetry();
         __PublicationIoRetry();
         __StartupOutcomes();
+        __PreparationLockOrder();
         return 0;
     }
     // pci-config-access-test.sh runs the configuration access by address
@@ -3255,6 +3286,7 @@ main(
     __PublicationHardwareRetry();
     __PublicationIoRetry();
     __StartupOutcomes();
+    __PreparationLockOrder();
     __MalformedBridgeRoutes();
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
     __LegacyRootScanning();
@@ -3324,9 +3356,26 @@ oserr_t DmConsumerGpioLine(struct DmDependencyConsumer* consumer, uuid_t deviceI
     return OS_ENOTSUPPORTED;
 }
 
-// This fixture exercises PCI publication and shared startup callbacks. Native
-// service tests verify the lifecycle lock and blocked-host admission separately.
-// The host is kept in g_lastDmaHostStart for __Rp1Acceptance.
+// This fixture exercises PCI publication and shared startup callbacks.
+// testing/dma_service_test.c checks when the real DMA service refuses a host.
+// As the real one, a successful start keeps the DMA lock until the start ends,
+// and usched_mtx_lock checks that no other lock is held when it is taken. The
+// host is kept in g_lastDmaHostStart for __Rp1Acceptance.
 oserr_t DmDmaBeginHostStart(uuid_t host)
-{ CHECK(host != UUID_INVALID); g_lastDmaHostStart = host; return OS_EOK; }
-void DmDmaEndHostStart(void) {}
+{
+    CHECK(host != UUID_INVALID);
+    g_lastDmaHostStart = host;
+    g_dmaHostStarts++;
+    usched_mtx_lock(&g_testDmaLock);
+    if (g_refuseDmaHostStart != OS_EOK) {
+        usched_mtx_unlock(&g_testDmaLock);
+        return g_refuseDmaHostStart;
+    }
+    return OS_EOK;
+}
+
+void DmDmaEndHostStart(void)
+{
+    g_dmaHostStartsEnded++;
+    usched_mtx_unlock(&g_testDmaLock);
+}

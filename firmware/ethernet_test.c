@@ -46,6 +46,7 @@
 #include "../../services/deviced/dependency/controller/switch-owner.c"
 #include "../../services/deviced/dependency/controller/reset-owner.c"
 #include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/i2c-owner.c"
 #include "../../services/deviced/dependency/controller/gpio.c"
 #include "../../services/deviced/dependency/consumer/gpio-line.c"
 // No regulator owner is built here, so no line is a regulator's.
@@ -96,6 +97,33 @@ usched_mtx_unlock(struct usched_mtx* mutex)
         g_dependencyLockHeld = 0;
     }
 }
+// The device whose driver holds a DMA lease, or UUID_INVALID. The real count is in
+// the registry (core/dma-device.c), which device_provider_test.c covers.
+static uuid_t g_dmaLeaseDevice = UUID_INVALID;
+
+int
+DmDeviceDmaInUse(
+    _In_ uuid_t deviceId)
+{
+    CHECK(!g_dependencyLockHeld && g_operationLockHeld == NULL);
+    return deviceId != UUID_INVALID && deviceId == g_dmaLeaseDevice;
+}
+
+// The driver-loss rule of the RP1 bus reaches the release of the interrupt
+// sources (Rp1RequestRules). The MAC reserves none here. rp1_serial_test.c covers
+// the release, and rp1_runtime_test.c the sources themselves.
+oserr_t Rp1InterruptEnable(struct Rp1InterruptController* controller, unsigned int source)
+{ (void)controller; (void)source; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t Rp1InterruptDisable(struct Rp1InterruptController* controller, unsigned int source)
+{ (void)controller; (void)source; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t DeviceInterruptBusAttach(const InterruptBusAttachRequest_t* request)
+{ (void)request; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t DeviceInterruptBusStatus(uuid_t allocation, uuid_t principal, uuid_t device)
+{ (void)allocation; (void)principal; (void)device; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t DeviceInterruptBusClose(uuid_t allocation, uuid_t principal, uuid_t device)
+{ (void)allocation; (void)principal; (void)device; CHECK(0); return OS_ENOTSUPPORTED; }
+uuid_t PciHostGetInterruptControllerId(const PciHost_t* host) { (void)host; CHECK(0); return UUID_INVALID; }
+
 static struct Rp1Child* g_clientChild;
 oserr_t
 OSDeviceIOCtl(
@@ -909,6 +937,7 @@ static void
 __PrepareRp1(
     _In_ struct __EthernetNodes* nodes)
 {
+    struct DmConsumerRequestRules rules;
     struct FdtResources* macNode = (void*)nodes->Mac;
     struct FdtResources  savedMac = *macNode;
     struct FdtProperty   macProperties[32];
@@ -991,10 +1020,10 @@ __PrepareRp1(
 
     // A stop is refused while DMA or an interrupt source is in use, and the
     // MAC stays a user of the GPIO block's lines.
-    mac->Resources.DmaReferences = 1;
+    g_dmaLeaseDevice = mac->DeviceId;
     CHECK(__Stage(mac, 1, DeviceStop) == OS_EBUSY);
     CHECK(DmConsumerIsPrepared(&mac->Consumer) && __GpioUsers(&model.Gpio) == 1);
-    mac->Resources.DmaReferences = 0;
+    g_dmaLeaseDevice = UUID_INVALID;
     model.Bus.Runtime = &runtime;
     runtime.Sources[6].Owner = mac;
     CHECK(__Stage(mac, 1, DeviceStop) == OS_EBUSY);
@@ -1072,16 +1101,17 @@ __PrepareRp1(
     __CheckReleased(&model);
     *macNode = savedMac;
 
-    // The process of the MAC's driver ends. Rp1ChildPreparationEnd gives its
-    // clocks and its GPIO lines back, and the MAC stays registered for a
-    // later driver. __Rp1BusDriverLost calls it with the MAC busy, which
-    // testing/firmware/rp1_serial_test.c checks.
+    // The process of the MAC's driver ends. DmConsumerPreparationEnd
+    // gives its clocks and its GPIO lines back, and the MAC stays registered
+    // for a later driver. DmConsumerDriverLost calls it with the MAC busy,
+    // which testing/firmware/rp1_serial_test.c checks.
     CHECK(__Stage(mac, 1, DevicePrepare) == OS_EOK);
     __DriverClearLog();
     __CheckPulse(mac, 0);
     CHECK(__GpioUsers(&model.Gpio) == 1);
     CHECK(!g_dependencyLockHeld);
-    Rp1ChildPreparationEnd(mac);
+    Rp1RequestRules(mac, &rules);
+    DmConsumerPreparationEnd(&mac->Consumer, &rules.Stage);
     CHECK(!g_dependencyLockHeld);
     __CheckReleased(&model);
 
@@ -1121,30 +1151,30 @@ __WaitingRp1Cm5(
     struct Rp1Child*  mac = &model.Mac;
 
     __BuildRp1(&model, nodes);
-    mac->Binding = Rp1ChildBindingWaiting;
+    mac->Consumer.Binding = DmConsumerBindingWaiting;
     g_jobCount = 0;
     CHECK(__MacWaits(mac));
 
     // The controller of the reset line comes first, then the clocks. The
     // pin state still has no owner.
     __Enable(&model.Gpio, DEVICE_CONTROLLER_GPIO);
-    CHECK(__MacWaits(mac) && mac->Binding == Rp1ChildBindingWaiting);
+    CHECK(__MacWaits(mac) && mac->Consumer.Binding == DmConsumerBindingWaiting);
     __Enable(&model.Clock, DEVICE_CONTROLLER_CLOCK);
-    CHECK(__MacWaits(mac) && mac->Binding == Rp1ChildBindingWaiting && g_jobCount == 0);
+    CHECK(__MacWaits(mac) && mac->Consumer.Binding == DmConsumerBindingWaiting && g_jobCount == 0);
 
     // The pin owner comes last and the enable releases the MAC.
     CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_PINS) == OS_EOK);
-    CHECK(!__MacWaits(mac) && mac->Binding == Rp1ChildBindingAllowed && g_jobCount == 1);
+    CHECK(!__MacWaits(mac) && mac->Consumer.Binding == DmConsumerBindingAllowed && g_jobCount == 1);
 
     // Without the controller of its reset line the MAC waits again.
     CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
     CHECK(__MacWaits(mac));
-    mac->Binding = Rp1ChildBindingWaiting;
+    mac->Consumer.Binding = DmConsumerBindingWaiting;
     CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    CHECK(mac->Binding == Rp1ChildBindingWaiting && g_jobCount == 1);
+    CHECK(mac->Consumer.Binding == DmConsumerBindingWaiting && g_jobCount == 1);
     CHECK(__Controller(&model.Gpio, OSIOCTLREQUEST_CONTROLLER_ENABLE, DEVICE_CONTROLLER_GPIO) == OS_EOK);
-    CHECK(!__MacWaits(mac) && mac->Binding == Rp1ChildBindingAllowed && g_jobCount == 2);
+    CHECK(!__MacWaits(mac) && mac->Consumer.Binding == DmConsumerBindingAllowed && g_jobCount == 2);
 
     // Without the clocks it waits as well.
     CHECK(__Controller(&model.Clock, OSIOCTLREQUEST_CONTROLLER_DISABLE, DEVICE_CONTROLLER_CLOCK) == OS_EOK);

@@ -350,6 +350,7 @@ TestExpectEmpty(void)
     assert(g_catalogue.State == X86DmarCatalogueEmpty);
     assert(X86DmarFindUnit(&g_catalogue, 0, 0, STEPS({ 0, 0 }), &index) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(&g_catalogue, 0, &count) == OS_EINVALPARAMS);
+    assert(X86DmarCountNamespaceDevices(&g_catalogue, 0, &count) == OS_EINVALPARAMS);
     assert(index == UINT32_MAX && count == UINT32_MAX);
 }
 
@@ -504,6 +505,17 @@ TestExpectReservedCount(
     assert(count == expected);
 }
 
+static void
+TestExpectNamespaceCount(
+    uint32_t unitIndex,
+    uint32_t expected)
+{
+    uint32_t count = UINT32_MAX;
+
+    assert(X86DmarCountNamespaceDevices(&g_catalogue, unitIndex, &count) == OS_EOK);
+    assert(count == expected);
+}
+
 // Checks every field of the q35 catalogue.
 static void
 TestExpectQ35Catalogue(void)
@@ -553,6 +565,7 @@ TestQ35(void)
     TestExpectUnitOf(0, 0xff, STEPS({ 0x00, 0 }), UINT32_MAX);
 
     TestExpectReservedCount(0, 0);
+    TestExpectNamespaceCount(0, 0);
 }
 
 // Reading through the kernel's table reader: the q35 table, no table, a
@@ -726,6 +739,32 @@ TestMixed(void)
     TestExpectReservedCount(0, 1);
     TestExpectReservedCount(1, 1);
     TestExpectReservedCount(2, 1);
+
+    // Only unit 1 has a namespace device entry.
+    TestExpectNamespaceCount(0, 0);
+    TestExpectNamespaceCount(1, 1);
+    TestExpectNamespaceCount(2, 0);
+}
+
+// Every namespace device entry of a unit counts, wherever it is in the list.
+// The entries of the next unit and of reserved memory do not.
+static void
+TestNamespaceCount(void)
+{
+    TestBegin(47, 0);
+    TestAddUnit(0, 0, 0, 0xFED90000ULL);
+    TestAddDevice(TEST_NAMESPACE, 1, 0, PATH(0x15, 0));
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x02, 0));
+    TestAddDevice(TEST_NAMESPACE, 2, 0, PATH(0x15, 1));
+    TestAddUnit(X86_DMAR_UNIT_INCLUDE_PCI_ALL, 0, 0, 0xFED91000ULL);
+    TestAddDevice(TEST_NAMESPACE, 3, 0, PATH(0x15, 2));
+    TestAddUnit(X86_DMAR_UNIT_INCLUDE_PCI_ALL, 0, 1, 0xFED92000ULL);
+    TestAddReserved(1, 0x1000ULL, 0x1FFFULL);
+    TestAddDevice(TEST_NAMESPACE, 4, 0, PATH(0x15, 3));
+    TestDecodeTable();
+    TestExpectNamespaceCount(0, 2);
+    TestExpectNamespaceCount(1, 1);
+    TestExpectNamespaceCount(2, 0);
 }
 
 // The calls refuse missing pointers, an empty path, a unit index past the
@@ -751,12 +790,16 @@ TestArguments(void)
     assert(X86DmarCountReservedMemory(NULL, 0, &value) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(catalogue, 0, NULL) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(catalogue, 1, &value) == OS_EINVALPARAMS);
+    assert(X86DmarCountNamespaceDevices(NULL, 0, &value) == OS_EINVALPARAMS);
+    assert(X86DmarCountNamespaceDevices(catalogue, 0, NULL) == OS_EINVALPARAMS);
+    assert(X86DmarCountNamespaceDevices(catalogue, 1, &value) == OS_EINVALPARAMS);
     assert(value == UINT32_MAX);
 
     // A catalogue that holds units but is not marked decoded is refused.
     catalogue->State = X86DmarCatalogueEmpty;
     assert(X86DmarFindUnit(catalogue, 0, 0, STEPS({ 0x1f, 2 }), &value) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(catalogue, 0, &value) == OS_EINVALPARAMS);
+    assert(X86DmarCountNamespaceDevices(catalogue, 0, &value) == OS_EINVALPARAMS);
     assert(value == UINT32_MAX);
     assert(g_logs[OSSYSLOGLEVEL_ERROR] == 0);
 }
@@ -1301,6 +1344,7 @@ main(void)
     TestQ35();
     TestRead();
     TestMixed();
+    TestNamespaceCount();
     TestHeaderRefusals();
     TestEntryRefusals();
     TestDeviceRefusals();

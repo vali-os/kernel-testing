@@ -22,6 +22,9 @@ two GpioIo pins. Nothing comes from the laptop's tables.
                  ran show it. The connections request before any
                  controller is enabled, with version 2 of the answer, and
                  requests of version 1 and 3 refused.
+  many-waits     more waiting devices than the screen line has room for: the
+                 names that fit and the number of the others as "+N". The
+                 serial port has one line for each.
   input-route    GIO0's driver enables GPIO: the GpioInt pins are routed by
                  the TLMM rule (ECKB 751, TCPD 658, ECAP 4157, all edge
                  high, a plain pin refused), the devices with only a GpioInt
@@ -60,6 +63,7 @@ FAKES = [CONNECTIONS_FAKE, TLMM_ROUTE]
 DEVICES = 'services/deviced/firmware/acpi/devices.c'
 RESOURCES = 'services/deviced/firmware/acpi/resources.c'
 BUS = 'services/deviced/bus/acpi/bus.c'
+BUS_LOG = 'services/deviced/bus/acpi/bus-log.c'
 BUS_DEVICE = 'services/deviced/bus/acpi/device.c'
 BUS_INTERRUPTS = 'services/deviced/bus/acpi/interrupts.c'
 
@@ -202,6 +206,20 @@ def dsdt_shared_pins():
         aml.device('SHB1', _hid('VALI0C08'), _crs(aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False),
                                                   aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False))),
         aml.device('SHB2', _hid('VALI0C09'), _crs(aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False)))))
+
+
+def dsdt_many_waits():
+    """23 devices that wait for an I2C controller that is no object. The
+    names of 19 of them take 95 of the 100 characters the screen line has for
+    names. PRNT.KID0 does not fit any more, and the short names after it
+    would."""
+    def waiting(name):
+        return aml.device(name, _hid('VALI0D01'), _crs(aml.i2c_serial_bus('\\_SB.NONE', 0x10, 100000)))
+
+    return aml.table('DSDT', aml.scope(
+        '\\_SB', *[waiting('W%03d' % i) for i in range(19)],
+        aml.device('PRNT', _hid('VALI0D02'), waiting('KID0')),
+        *[waiting('W%03d' % i) for i in range(19, 22)]))
 
 
 def _lines(run, prefix):
@@ -442,7 +460,19 @@ def check_shared_pins(run):
 
 WINDOW = 'windows=\\_SB_.GIO0:0xb220000:0x2000'
 
+def check_many_waits(run):
+    names = ['W%03d' % i for i in range(19)]
+    left = ['PRNT.KID0', 'W019', 'W020', 'W021']
+    # Once a name does not fit, it and every later one are only counted.
+    assert run.log(r'for controllers', level=1) == [
+        'acpi: 23 devices wait for controllers: %s +4' % ' '.join(names)], run.log(r'for controllers')
+    # The serial port names them all.
+    assert run.log(r'^acpi: wait \\', level=0) == [
+        'acpi: wait %s%s for \\_SB.NONE' % (SB, name) for name in names + left], run.log(r'^acpi: wait ')
+
+
 SCENARIOS = [
+    ('many-waits', dsdt_many_waits, [], check_many_waits),
     ('input-publish', dsdt_input, ['connections=' + SB + name for name in ('ECKB', 'IC20', 'I2C1', 'DSMF', 'USB3',
                                                                           'WAIT')], check_input_publish),
     ('input-route', dsdt_input, ROUTE_OPTIONS, check_input_route),
@@ -497,7 +527,11 @@ MUTATIONS = [
     (BUS, '    AcpiConnectionsRefuseSharedPins();', '', 'shared pins are not looked for'),
     (BUS_CONNECTIONS, '    if (device->WaitLog == AcpiBusWaitLogScreen) {', '    if (0) {',
      'the release of a device whose wait was on the screen is not'),
-    (BUS, '        NOTICE("acpi: wait %s for %s", path, controllers);', '',
+    (BUS_LOG, '        if (left != 0 || written < 0 ||', '        if (written < 0 ||',
+     'a short name is listed after one that did not fit'),
+    (BUS_LOG, '    if (left != 0) {\n        DEBUG(', '    if (0) {\n        DEBUG(',
+     'the names that do not fit are not counted'),
+    (BUS_LOG, '        NOTICE("acpi: wait %s for %s", path, controllers);', '',
      'the serial port does not name what a device waits for'),
     (BUS_DEVICE, '    status = __RegisterWindows(device, principal, resources->RangeCount);\n    if (status != OS_EOK) {\n        return status;\n    }\n',
      '', 'the register windows of the manifest are not handed over'),
@@ -518,8 +552,20 @@ MUTATIONS = [
     (BUS_CONNECTIONS, '        if (changed) {\n', '        if (1) {\n', 'a waiting device logs again'),
     (BUS, '    if (AcpiConnectionsMustWait(&g_acpiBus.Devices[index])) {\n        return;\n    }', '',
      'a waiting device is marked for binding'),
-    (BUS_DEVICE, '    if (stage == DeviceStop && device->Consumer.Controller != NULL) {', '    if (0) {',
-     'a controller is stopped'),
+    (BUS_CONNECTIONS,
+     '    device->Consumer.Binding = first != UINT32_MAX ? DmConsumerBindingWaiting : DmConsumerBindingAllowed;',
+     '    device->Consumer.Binding = DmConsumerBindingAllowed;', 'a waiting device gets no mark'),
+    (BUS_CONNECTIONS, '        if (device->Consumer.Binding != DmConsumerBindingWaiting) {', '        if (0) {',
+     'a device that does not wait is released'),
+    (BUS_CONNECTIONS, '            device->Consumer.Binding = DmConsumerBindingAllowed;', '            (void)0;',
+     'a released device keeps its mark'),
+    (BUS_DEVICE, '        worksAsController = device->Consumer.Controller != NULL;\n',
+     '        worksAsController = 0;\n', 'a controller is stopped'),
+    (BUS_DEVICE,
+     '        DmDependencyLock();\n        worksAsController = device->Consumer.Controller != NULL;\n'
+     '        DmDependencyUnlock();\n',
+     '        worksAsController = device->Consumer.Controller != NULL;\n',
+     'a stop reads the controller field without the dependency lock'),
     (BUS_INTERRUPTS, '        status = AcpiConnectionsConnectLine(device, route);', '        status = OS_EOK;',
      'a routed line is attached without connecting its pin'),
     (BUS_INTERRUPTS, '        (void)AcpiConnectionsDisconnectLine(device, route);', '',

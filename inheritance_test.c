@@ -81,6 +81,7 @@ void dsfree(void* memory) { __TestFree(memory); }
 void spinlock_init(spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void spinlock_acquire(spinlock_t* lock) { (void)lock; }
 void spinlock_release(spinlock_t* lock) { (void)lock; }
+void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 int OsErrToErrNo(oserr_t error) { return error == OS_EOK ? 0 : -1; }
 SCTYPE syscall2(SCTYPE number, SCTYPE a, SCTYPE b) { return OS_EOK; }
 // OSHandleDestroy writes its warning with Syscall_Debug, which takes three arguments.
@@ -186,6 +187,7 @@ static void __File(int fd, uuid_t id, unsigned int flags)
         CHECK(OSHandleWrap(id, OSHANDLE_NULL, NULL, true, &handle) == OS_EOK);
     }
     stdio_handle_set_handle(descriptor, &handle);
+    stdio_handle_release(descriptor);
 }
 
 static void __TestFlow(void)
@@ -249,6 +251,7 @@ static void __TestFlow(void)
     __File(1, 100, __IO_READ);
     CHECK(CRTReadInheritanceBlock(childBytes, length) == OS_EEXISTS);
     CHECK(stdio_handle_get(1)->OSHandle.ID == 100 && g_live[2000 + before]);
+    CHECK(atomic_load(&stdio_handle_get(1)->Uses) == 1);
     __Close(1);
     CHECK(CRTReadInheritanceBlock(childBytes, length) == OS_EOK);
     CHECK(stdio_handle_get(1)->OSHandle.ID == stdio_handle_get(2)->OSHandle.ID);

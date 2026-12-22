@@ -148,7 +148,7 @@ __ConsolePi4(struct PlatformBus* bus)
         { "phandle", phandle, 4 }
     };
 
-    CHECK(uart != NULL && mailbox != NULL && uart->Binding == PlatformBindingWaiting);
+    CHECK(uart != NULL && mailbox != NULL && uart->Consumer.Binding == DmConsumerBindingWaiting);
     CHECK(uart->PlanCount == 4 && uart->Plan[3].Kind == FdtPlatformPins);
     pins = __ConsolePlanEntry(uart, FdtPlatformPins);
     CHECK(pins != NULL && pins->ArgumentCount == 1);

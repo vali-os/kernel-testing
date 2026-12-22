@@ -16,6 +16,7 @@ static void __TestFree(void* pointer);
 #include "../services/usbd/hubs.c"
 #include "../services/usbd/port_event.c"
 #include "../services/usbd/devices.c"
+#include "../services/usbd/configuration.c"
 #include "../services/usbd/topology.c"
 #include "../librt/libds/list.c"
 #include "../librt/libds/hashtable.c"
@@ -202,6 +203,10 @@ enum USBTransferCode UsbGetStringDescriptor(usb_device_context_t* device, size_t
 { (void)device; (void)language; (void)index; __Yield(); *out = NULL; return USBTRANSFERCODE_SUCCESS; }
 enum USBTransferCode UsbGetActiveConfigDescriptor(usb_device_context_t* device, usb_device_configuration_t* out)
 { (void)device; __Yield(); memset(out, 0, sizeof(*out)); out->base.ConfigurationValue = 1; return USBTRANSFERCODE_SUCCESS; }
+// The fake device reports no configuration count, so usbd makes no choice and
+// never reads a configuration by its position.
+enum USBTransferCode UsbGetConfigDescriptor(usb_device_context_t* device, int index, usb_device_configuration_t* out)
+{ (void)device; (void)index; (void)out; CHECK(0); return USBTRANSFERCODE_STALL; }
 void UsbFreeConfigDescriptor(usb_device_configuration_t* config) { (void)config; }
 enum USBTransferCode UsbSetConfiguration(usb_device_context_t* device, int config)
 { (void)device; CHECK(config == 1); __Yield(); return g_failConfig ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS; }

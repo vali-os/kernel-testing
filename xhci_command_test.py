@@ -36,6 +36,20 @@ PROGRAMS = (
 
 # (file, the exact text, its replacement, what the mutation breaks)
 MUTATIONS = [
+    # Interrupt moderation at controller start (the MMIO case of xhci_dma_test.c).
+    ('controller.c',
+     '    WRITE_VOLATILE(controller->InterrupterRegisters->Moderation,\n'
+     '            XHCI_INTERRUPTER_MODERATION_INTERVAL(XHCI_MODERATION_INTERVAL_250NS));\n',
+     '', 'the interrupt moderation is left as the controller started with it'),
+    ('xhci.h', '#define XHCI_MODERATION_INTERVAL_250NS          160\n',
+     '#define XHCI_MODERATION_INTERVAL_250NS          4000\n', 'the interrupt moderation is 1 ms'),
+    ('controller.c',
+     '    WRITE_VOLATILE(controller->InterrupterRegisters->Moderation,\n'
+     '            XHCI_INTERRUPTER_MODERATION_INTERVAL(XHCI_MODERATION_INTERVAL_250NS));\n',
+     '    WRITE_VOLATILE(controller->InterrupterRegisters->Moderation, moderation |\n'
+     '            XHCI_INTERRUPTER_MODERATION_INTERVAL(XHCI_MODERATION_INTERVAL_250NS));\n',
+     'the old moderation value is kept in the register'),
+
     # Time limit of a command.
     ('command.c',
      '    __CommandCheckTimeout(controller);\n'

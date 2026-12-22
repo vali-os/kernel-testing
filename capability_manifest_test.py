@@ -23,6 +23,7 @@ MASKS = {
     "storage/ahci/ahci.yaml": 0x28,
     "storage/nvme/nvme.yaml": 0x28,
     "storage/sdhci/sdhci.yaml": 0x28,
+    "eth/e1000e/e1000e.yaml": 0x28,
     "eth/genet/genet.yaml": 0x28,
     "eth/rp1-gem/rp1-gem.yaml": 0x28,
     "serial/uart/pl011/pl011.yaml": 0x28,
@@ -37,6 +38,8 @@ MASKS = {
     "serial/usb/uhci/uhci.yaml": 0x28,
     "serial/usb/xhci/xhci.yaml": 0x28,
     "serial/i2c/qcom-geni/qcom-geni-i2c.yaml": 0x28,
+    # The BSC driver polls and takes no interrupt.
+    "serial/i2c/brcmstb/brcmstb-i2c.yaml": 0x08,
     # The I2C HID driver reaches its device through the I2C controller's
     # driver and only installs the handler of its interrupt line.
     "input/hid-i2c/i2c-hid.yaml": 0x20,
@@ -61,6 +64,7 @@ TEST_SERVICE_MASKS = {
 TEST_MASKS = {
     "edu/edu-msi.yaml": 0x28,
     "edu-intx/edu-intx.yaml": 0x28,
+    "io-map/io-map.yaml": 0x08,
     "rocker/rocker-msix.yaml": 0x28,
 }
 

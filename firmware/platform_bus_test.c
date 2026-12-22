@@ -131,7 +131,13 @@ static void __TestRequestEnd(struct DmDependencyConsumer*, struct usched_mtx*, s
 #ifndef BUS_SOURCE
 #define BUS_SOURCE "../../services/deviced/bus/platform/lifecycle/bus.c"
 #endif
+// The test sees every device on its way to the registry
+// (__TestPublicationAddCopy).
+static oserr_t __TestPublicationAddCopy(struct DmPublicationGroup*, const DmDeviceRegistration_t*, const char*,
+                                        int, uuid_t*);
+#define DmPublicationAddCopy __TestPublicationAddCopy
 #include BUS_SOURCE
+#undef DmPublicationAddCopy
 #include "../../services/deviced/bus/platform/lifecycle/startup.c"
 #ifndef CONTROLLERS_SOURCE
 #define CONTROLLERS_SOURCE "../../services/deviced/firmware/bindings/controllers.c"
@@ -179,6 +185,7 @@ static void __TestRequestEnd(struct DmDependencyConsumer*, struct usched_mtx*, s
 #include "../../services/deviced/dependency/controller/switch-owner.c"
 #include "../../services/deviced/dependency/controller/reset-owner.c"
 #include "../../services/deviced/dependency/controller/power-domain-owner.c"
+#include "../../services/deviced/dependency/controller/i2c-owner.c"
 #ifndef GPIO_SOURCE
 #define GPIO_SOURCE "../../services/deviced/dependency/controller/gpio.c"
 #endif
@@ -261,6 +268,9 @@ static int __SetAsideLockHeld(const struct usched_mtx* mutex);
 static struct usched_mtx* g_locks[8];
 static unsigned int g_idleWaits;
 static void (*g_onIdleWait)(void);
+// The device whose driver is being cleaned up (DmConsumerDriverLost), or NULL.
+// The dependency layer marks it busy itself, unseen by __TestRequestBegin.
+static struct DmDependencyConsumer* g_lostConsumer;
 #include "platform_controller_test.inc"
 #include "platform_display_test.inc"
 #include "platform_supply_test.inc"
@@ -430,7 +440,9 @@ __TestFree(void* allocation)
 
 // Log lines per level, and the last line, so tests can check log levels and
 // quiet decoding. Set g_logEcho to print every line while debugging a test.
+// g_waitsLines counts the lines that say what a device waits for.
 static unsigned int g_logCounts[8];
+static unsigned int g_waitsLines;
 static char         g_logLast[256];
 static int          g_logEcho;
 
@@ -444,6 +456,9 @@ OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
     va_end(arguments);
     if ((unsigned int)level < 8) {
         g_logCounts[level]++;
+    }
+    if (strstr(format, "waits for") != NULL) {
+        g_waitsLines++;
     }
     if (g_logEcho) {
         printf("log %u: %s\n", (unsigned int)level, g_logLast);
@@ -475,6 +490,10 @@ usched_mtx_lock(struct usched_mtx* mutex)
     for (i = 0; i < g_setAsideLockCount; i++) {
         CHECK(g_setAsideLocks[i] != mutex);
     }
+
+    // The registry lock comes last. Nothing is taken while it is held, so a bus
+    // may ask the registry about a device with its own lock held.
+    CHECK(!__TestLockHeld(&g_dmDevicesLock));
 
     // A bus lock is never taken while the dependency lock is held. Only the
     // registry lock is, for the driver lookup of a controller enable.
@@ -737,6 +756,9 @@ __CheckOwnerCallLocks(const struct usched_mtx* operationLock)
     CHECK(held);
     if (g_runningRequestCount != 0) {
         CHECK(DmConsumerIsBusy(g_runningRequests[g_runningRequestCount - 1]));
+    }
+    if (g_lostConsumer != NULL) {
+        CHECK(DmConsumerIsBusy(g_lostConsumer));
     }
 }
 
@@ -1108,8 +1130,8 @@ __CheckBcm2712Gpio(struct PlatformBus* bus)
     CHECK(gio->Firmware.Interrupts[0].Type == 4);
     CHECK(gio->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
         PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
-    CHECK(gio->Binding == PlatformBindingAllowed && DmDeviceIsBindable(gio->DeviceId));
-    CHECK(gioAon->Binding == PlatformBindingAllowed && DmDeviceIsBindable(gioAon->DeviceId));
+    CHECK(gio->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(gio->DeviceId));
+    CHECK(gioAon->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(gioAon->DeviceId));
 
     stage = DevicePrepare;
     CHECK(DmHandleIoctl(1, gio->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
@@ -1186,11 +1208,12 @@ __Exercise(struct PlatformBus* bus, int synthetic)
         registered->DriverPrincipal = 1;
         CHECK(DmDeviceFindLocked(registered->Device->ParentId) != NULL);
         // Devices waiting for a dependency owner are published, not bindable.
-        CHECK(DmDeviceIsBindable(entry->DeviceId) == (!entry->IsBus && entry->Binding == PlatformBindingAllowed));
+        CHECK(DmDeviceIsBindable(entry->DeviceId) ==
+            (!entry->IsBus && entry->Consumer.Binding == DmConsumerBindingAllowed));
     }
     __ControllerMatchedDevices(bus);
     entry = __FindCompatible(bus, "brcm,bcm2711-genet-v5");
-    if (entry != NULL && entry->Binding == PlatformBindingWaiting) {
+    if (entry != NULL && entry->Consumer.Binding == DmConsumerBindingWaiting) {
         // Only the variant with a reset line on the PHY makes GENET wait.
         __GenetResetLine(bus, entry);
     } else if (entry != NULL) {
@@ -1228,11 +1251,14 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     if (__FindCompatible(bus, "brcm,bcm2712-hvs") != NULL) {
         __DisplayStopBoard(bus, "brcm,bcm2712-hvs");
     }
+    // The I2C controller of HDMI0 can be enabled and nothing waits for it.
     // The HDMI nodes wait for a controller on the dvp node.
     if (__FindCompatible(bus, "brcm,bcm2711-hdmi0") != NULL) {
+        __DdcControllerBoard(bus, "i2c@7ef04500", "brcm,bcm2711-hdmi0");
         __DvpControllerBoard(bus, "brcm,bcm2711-hdmi0", "brcm,bcm2711-hdmi1");
     }
     if (__FindCompatible(bus, "brcm,bcm2712-hdmi0") != NULL) {
+        __DdcControllerBoard(bus, "i2c@7d508200", "brcm,bcm2712-hdmi0");
         __DvpControllerBoard(bus, "brcm,bcm2712-hdmi0", "brcm,bcm2712-hdmi1");
     }
     if (synthetic) {
@@ -1283,6 +1309,7 @@ __Exercise(struct PlatformBus* bus, int synthetic)
             __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
         __NativeDriverLost(bus, entry, __FindCompatible(bus, "test,dependent"),
             __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode);
+        __NativeDmaLeaseStop(bus, entry);
         registered = DmDeviceFindLocked(entry->DeviceId);
         registered->ActiveRequests++;
         CHECK(PlatformBusDestroy(bus) == OS_EBUSY);
@@ -1334,6 +1361,81 @@ __AllocationFailures(struct FdtTree* tree)
         CHECK(PlatformBusDestroy(bus) == OS_EOK);
         __CheckEmpty();
     }
+}
+
+// The device that __TestPublicationAddCopy registers an owner for, before the
+// device has an ID, with the node of the owner.
+static struct PlatformEntry* g_lateDevice;
+static uint32_t              g_lateOwner;
+
+static oserr_t
+__TestPublicationAddCopy(struct DmPublicationGroup* group, const DmDeviceRegistration_t* registration,
+    const char* name, int allowBinding, uuid_t* deviceId)
+{
+    // Publication takes the registry lock, so no bus lock may be held.
+    CHECK(!__BusLockHeld() && !__DependencyLockHeld());
+    if (g_lateDevice != NULL && registration->Bus.Context == g_lateDevice) {
+        CHECK(g_lateDevice->Consumer.Binding == DmConsumerBindingWaiting && !allowBinding);
+        CHECK(__TestRegisterOwner(g_lateDevice->Bus, g_lateOwner) == OS_EOK);
+        CHECK(g_lateDevice->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 0);
+    }
+    return DmPublicationAddCopy(group, registration, name, allowBinding, deviceId);
+}
+
+// The waiting state of a device while the bus publishes it and while the bus
+// is removed. The other cases release devices of a published bus.
+static void
+__WaitingStates(struct FdtTree* tree)
+{
+    struct PlatformBus*   bus;
+    struct PlatformEntry* device;
+    unsigned int          notices;
+
+    // The owner registers after the device got its mark and before it has an
+    // ID. No job can bind it, so the bus binds it with the other devices.
+    CHECK(PlatformBusCreate(tree, &bus) == OS_EOK);
+    device = __FindCompatible(bus, "test,dependent");
+    g_expectedDevices = __InventoryCount(bus);
+    g_lateDevice = device;
+    g_lateOwner = __FindCompatible(bus, "test,dependency-owner")->Firmware.FirmwareNode;
+    __ControllerJobsReset();
+    CHECK(PlatformBusPublish(bus) == OS_EOK);
+    g_lateDevice = NULL;
+    CHECK(device->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(device->DeviceId));
+    CHECK(g_controllerJobCount == 0);
+    CHECK(__TestUnregisterOwner(bus, g_lateOwner) == OS_EOK);
+    CHECK(PlatformBusDestroy(bus) == OS_EOK);
+    __CheckEmpty();
+
+    // Without the owner the device waits. Publishing it logs no NOTICE line
+    // about that, as most waiting devices have no driver.
+    CHECK(PlatformBusCreate(tree, &bus) == OS_EOK);
+    device = __FindCompatible(bus, "test,dependent");
+    notices = g_waitsLines;
+    CHECK(PlatformBusPublish(bus) == OS_EOK && g_waitsLines == notices);
+    CHECK(device->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(device->DeviceId));
+    __TestLock(bus);
+    CHECK(__TestRegisterKinds(g_lateOwner, &g_testDependencyOperations) == OS_EOK);
+    __TestUnlock(bus);
+
+    // A bus that is being removed releases nothing.
+    bus->State = PlatformBusRemoving;
+    PlatformWaitingReleaseCallback(bus);
+    CHECK(device->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 0);
+    bus->State = PlatformBusActive;
+    PlatformWaitingReleaseCallback(bus);
+    CHECK(device->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 1);
+    CHECK(!strncmp(g_logLast, "Platform: ", 10) && strstr(g_logLast, " has every dependency owner") != NULL);
+    __ControllerJobsRun();
+    CHECK(DmDeviceIsBindable(device->DeviceId));
+
+    // A device that was released is not released again.
+    PlatformWaitingReleaseCallback(bus);
+    CHECK(g_controllerJobCount == 0);
+    CHECK(__TestUnregisterOwner(bus, g_lateOwner) == OS_EOK);
+    CHECK(PlatformBusDestroy(bus) == OS_EOK);
+    __CheckEmpty();
+    printf("DT platform waiting states: publication and removal passed\n");
 }
 
 int
@@ -1469,6 +1571,7 @@ main(int argc, char** argv)
         CHECK(g_structureParses == 1);
         if (synthetic) {
             __AllocationFailures(tree);
+            __WaitingStates(tree);
             FdtTreeRelease(tree);
             tree = NULL;
             g_treeAllocations = 0;

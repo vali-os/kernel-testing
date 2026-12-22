@@ -8,7 +8,10 @@ ELCR ports. It checks that the mask hook changes only the mask bit of a
 redirection entry and reads it back, that every access of an I/O APIC entry
 and every IMR or ELCR change runs under the controller lock, that the IMR
 change keeps the other lines, that the EOI of an old I/O APIC keeps a mask,
-and that the check accepts level lines only.
+and that the check accepts level lines only. It also checks that
+InterruptConfigure turns an I/O APIC pin off with its mask bit alone, so that
+the pin follows a level line while it is off, and that a new reservation of the
+pin gets its own trigger and vector.
 
 Set CC to the compiler (clang by default)."""
 import argparse
@@ -47,6 +50,15 @@ MUTATIONS = [
      'the EOI of an old I/O APIC drops the mask'),
     ('APICIO_SOURCE', '    modified = original | APIC_MASKED;\n', '    modified = original;\n',
      'the EOI of an old I/O APIC switches an unmasked entry'),
+    ('API_SOURCE', '                ApicMaskIoEntry(ic, pin);\n', '                ApicWriteIoEntry(ic, pin, APIC_MASKED);\n',
+     'the disable drops the vector and the trigger'),
+    ('API_SOURCE', '                ApicMaskIoEntry(ic, pin);\n',
+     '                ApicWriteIoEntry(ic, pin, (ApicReadIoEntry(ic, pin) | APIC_MASKED) & ~APIC_LEVEL_TRIGGER);\n',
+     'the disable drops the trigger'),
+    ('API_SOURCE', '                ApicMaskIoEntry(ic, pin);\n', '', 'the disable leaves the pin on'),
+    ('APICIO_SOURCE', '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApic, pin, entry);',
+     '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApic, pin, existing == APIC_MASKED ? entry : existing & ~(uint64_t)APIC_MASKED);',
+     'an enable reuses the entry of an earlier reservation'),
     ('PIC_SOURCE', '    ApicControllerLockAcquire();\n\n    // Configure for either level/edge', '\n    // Configure for either level/edge',
      'the IMR changes outside the lock'),
     ('PIC_SOURCE', 'Mask | (1 << Irq));', '(1 << Irq));', 'the IMR mask clears the other lines'),

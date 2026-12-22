@@ -90,7 +90,8 @@ extern struct GraphicsShmHostState g_graphicsShmHost;
 
 /**
  * @brief Clear fault controls and counters between independent test fixtures.
- * Kernel calls run as GRAPHICS_SHM_HOST_SERVICE_GROUP afterwards.
+ * Kernel calls run as GRAPHICS_SHM_HOST_SERVICE_GROUP afterwards. Also checks
+ * and clears the model of the session handles (GraphicsHandleHostReset).
  * @pre All attachments, exports and access sessions from the previous fixture
  *      are gone, and the service group is current.
  */

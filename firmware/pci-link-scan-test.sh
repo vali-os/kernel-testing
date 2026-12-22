@@ -42,6 +42,8 @@ root = Path(sys.argv[1])
 output = Path(sys.argv[2])
 config_src = (root / "services/deviced/bus/pci/config.c").read_text()
 scan_src = (root / "services/deviced/bus/pci/scan.c").read_text()
+host_src = (root / "services/deviced/bus/pci/host.h").read_text()
+sources = {"config": config_src, "scan": scan_src, "host": host_src}
 
 mutations = [
     ("capability-status-bit", "config",
@@ -100,14 +102,30 @@ mutations = [
     ("deferred-status-cleared", "scan",
      "        device->AttachmentStatus = OS_EBUSY;\n    } else if",
      "        device->AttachmentStatus = OS_EOK;\n    } else if"),
+    ("link-checked-on-every-host", "scan",
+     "if (bridge->Host->DownLinkRead == PciHostDownLinkUnknown && !__PciLinkIsUp(bridge)) {",
+     "if (!__PciLinkIsUp(bridge)) {"),
+    ("link-checked-on-no-host", "scan",
+     "if (bridge->Host->DownLinkRead == PciHostDownLinkUnknown && !__PciLinkIsUp(bridge)) {",
+     "if (0) {"),
+    # The value after -1 is 0, so a zeroed host reads as all ones.
+    ("zeroed-host-reads-ones", "host",
+     "PciHostDownLinkUnknown = 0,",
+     "PciHostDownLinkUnknown = -1,"),
 ]
 
 names = []
 for name, kind, before, after in mutations:
-    source = config_src if kind == "config" else scan_src
+    source = sources[kind]
     if source.count(before) != 1:
         raise SystemExit(f"mutation anchor count {source.count(before)} != 1 for {name}")
-    (output / f"{name}-{kind}.c").write_text(source.replace(before, after))
+    if kind == "host":
+        # A header is swapped through the include path, so it keeps its name.
+        path = output / f"{name}-{kind}/bus/pci/host.h"
+        path.parent.mkdir(parents=True)
+    else:
+        path = output / f"{name}-{kind}.c"
+    path.write_text(source.replace(before, after))
     names.append(f"{name}:{kind}")
 
 (output / "mutations.txt").write_text("\n".join(names) + "\n")
@@ -116,10 +134,13 @@ PYTHON
 while IFS=: read -r name kind; do
     if [[ $kind == config ]]; then
         extra=("-DCONFIG_SOURCE=\"$temporary/$name-$kind.c\"")
+    elif [[ $kind == host ]]; then
+        extra=(-I "$temporary/$name-$kind")
     else
         extra=("-DSCAN_SOURCE=\"$temporary/$name-$kind.c\"")
     fi
-    clang "${flags[@]}" "${extra[@]}" "$root/testing/firmware/pci_link_scan_test.c" -o "$temporary/$name"
+    # The extra include path of a changed header must come before the others.
+    clang "${extra[@]}" "${flags[@]}" "$root/testing/firmware/pci_link_scan_test.c" -o "$temporary/$name"
     if output=$("$temporary/$name" 2>&1); then
         echo "Mutation survived: $name" >&2
         exit 1

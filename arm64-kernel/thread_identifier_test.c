@@ -358,14 +358,14 @@ ArchThreadContextPushInterceptor(
 }
 
 oserr_t
-TxuMessageSend(
-    _In_ uuid_t                  coreId,
-    _In_ SystemCpuFunctionType_t type,
-    _In_ TxuFunction_t           function,
-    _In_ void*                   argument,
-    _In_ int                     asynchronous)
+TxuMessageSendStored(
+    _In_ uuid_t        coreId,
+    _In_ TxuMessage_t* message,
+    _In_ TxuFunction_t function,
+    _In_ void*         argument)
 {
-    __Check(asynchronous == 1 && g_callback == NULL, 114);
+    __Check(message == &((Thread_t*)argument)->Signaling.Message, 114);
+    __Check(g_callback == NULL, 114);
     g_callback = function;
     g_callbackArgument = argument;
     return g_deliveryStatus;

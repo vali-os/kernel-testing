@@ -240,7 +240,11 @@ oserr_t __wrap_DMAIOVAAllocationRelease(DMAIOVAAllocation_t** allocation)
 
 static DMAIOMMUSim_t* __Simulator(uint64_t granule, uint32_t capacity)
 {
-    DMAIOMMUSimConfig_t config = { { granule, UINT64_MAX, UINT64_MAX, __TIMEOUT }, capacity };
+    DMAIOMMUSimConfig_t config = {
+        .Unit = { .Granularity = granule, .AddressLimit = UINT64_MAX,
+                  .PhysicalLimit = UINT64_MAX, .CompletionTimeoutNs = __TIMEOUT },
+        .QueueCapacity = capacity
+    };
     DMAIOMMUSim_t*      sim = NULL;
 
     assert(DMAIOMMUSimCreate(&config, &sim) == OS_EOK);
@@ -440,10 +444,97 @@ static void __TestValidation(void)
     __Clean();
 }
 
+// Creates a unit with the given reserved ranges. A refused list must not
+// allocate anything or change the output.
+static oserr_t __CreateWithRanges(uint64_t granule, uint32_t count, DMAIOMMUReservedRange_t first,
+                                  DMAIOMMUReservedRange_t second)
+{
+    DMAIOMMUUnitConfig_t config = {
+        .Granularity = granule, .AddressLimit = UINT64_MAX, .PhysicalLimit = UINT64_MAX,
+        .CompletionTimeoutNs = __TIMEOUT, .ReservedRangeCount = count, .ReservedRanges = { first, second }
+    };
+    const DMAIOMMUReservedRange_t* ranges = NULL;
+    DMAIOMMUUnit_t*                unit = NULL;
+    size_t                         calls = atomic_load(&g_heapCalls);
+    uint32_t                       stored = 77;
+    oserr_t                        status;
+
+    status = DMAIOMMUUnitCreate(&config, &g_originalOps, NULL, &unit);
+    if (status != OS_EOK) {
+        assert(unit == NULL && atomic_load(&g_heapCalls) == calls);
+        return status;
+    }
+
+    // The unit keeps its own copy of the list.
+    memset(&config, 0xAA, sizeof(config));
+    assert(DMAIOMMUUnitGetReservedRanges(unit, &ranges, &stored) == OS_EOK && stored == count);
+    assert(ranges[0].First == first.First && ranges[0].Last == first.Last);
+    assert(ranges[1].First == second.First && ranges[1].Last == second.Last);
+
+    ranges = NULL;
+    stored = 77;
+    assert(DMAIOMMUUnitGetReservedRanges(NULL, &ranges, &stored) == OS_EINVALPARAMS);
+    assert(DMAIOMMUUnitGetReservedRanges(unit, NULL, &stored) == OS_EINVALPARAMS);
+    assert(DMAIOMMUUnitGetReservedRanges(unit, &ranges, NULL) == OS_EINVALPARAMS);
+    assert(ranges == NULL && stored == 77);
+    assert(DMAIOMMUUnitDestroy(&unit) == OS_EOK);
+    return OS_EOK;
+}
+
+// Each refused list breaks one rule only, so a missing check shows.
+static void __TestReservedRanges(void)
+{
+    const DMAIOMMUReservedRange_t none = { 0, 0 };
+    const DMAIOMMUReservedRange_t low = { 0x1000, 0x2fff };
+    const DMAIOMMUReservedRange_t high = { 0x5000, 0x5fff };
+    DMAIOMMUSim_t*                sim = __Simulator(__GRANULE, 1);
+
+    // Creating a simulator leaves a full set of callbacks in g_originalOps.
+    assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
+
+    assert(__CreateWithRanges(__GRANULE, 0, none, none) == OS_EOK);
+    assert(__CreateWithRanges(__GRANULE, 1, low, none) == OS_EOK);
+    assert(__CreateWithRanges(__GRANULE, 2, high, low) == OS_EOK);
+
+    // The first and the last granule of the address space, and neighbours.
+    assert(__CreateWithRanges(__GRANULE, 2, (DMAIOMMUReservedRange_t) { UINT64_MAX - 0xfff, UINT64_MAX },
+                              (DMAIOMMUReservedRange_t) { 0, 0xfff }) == OS_EOK);
+    assert(__CreateWithRanges(__GRANULE, 2, low, (DMAIOMMUReservedRange_t) { 0x3000, 0x3fff }) == OS_EOK);
+    assert(__CreateWithRanges(__GRANULE, 2, low, (DMAIOMMUReservedRange_t) { 0, 0xfff }) == OS_EOK);
+
+    // Too many ranges, and unused entries that are not zero.
+    assert(__CreateWithRanges(__GRANULE, DMA_IOMMU_MAX_RESERVED_RANGES + 1, low, high) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 0, low, none) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 1, low, (DMAIOMMUReservedRange_t) { 0x5000, 0 }) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 1, low, (DMAIOMMUReservedRange_t) { 0, 0x5fff }) == OS_EINVALPARAMS);
+
+    // The end before the start, and ends that are not on a granule.
+    assert(__CreateWithRanges(__GRANULE, 1, (DMAIOMMUReservedRange_t) { 0x3000, 0x1fff }, none) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 1, (DMAIOMMUReservedRange_t) { 0x1800, 0x1fff }, none) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 1, (DMAIOMMUReservedRange_t) { 0x1000, 0x17ff }, none) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 1, (DMAIOMMUReservedRange_t) { 0x1000, 0x2000 }, none) == OS_EINVALPARAMS);
+
+    // The granule of the unit counts, not the smallest one there is.
+    assert(__CreateWithRanges(65536, 1, (DMAIOMMUReservedRange_t) { 0x10000, 0x1ffff }, none) == OS_EOK);
+    assert(__CreateWithRanges(65536, 1, (DMAIOMMUReservedRange_t) { 0x11000, 0x1ffff }, none) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(65536, 1, (DMAIOMMUReservedRange_t) { 0x10000, 0x10fff }, none) == OS_EINVALPARAMS);
+
+    // Overlaps: at either end, one inside the other, and the same twice.
+    assert(__CreateWithRanges(__GRANULE, 2, low, (DMAIOMMUReservedRange_t) { 0x2000, 0x3fff }) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 2, low, (DMAIOMMUReservedRange_t) { 0, 0x1fff }) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 2, low, (DMAIOMMUReservedRange_t) { 0, 0x4fff }) == OS_EINVALPARAMS);
+    assert(__CreateWithRanges(__GRANULE, 2, low, low) == OS_EINVALPARAMS);
+    __Clean();
+}
+
 static void __TestHeapFailures(void)
 {
     bool succeeded = false;
-    DMAIOMMUSimConfig_t config = { { __GRANULE, UINT64_MAX, UINT64_MAX, __TIMEOUT }, 2 };
+    DMAIOMMUSimConfig_t config = {
+        .Unit = { .Granularity = __GRANULE, .AddressLimit = UINT64_MAX,
+                  .PhysicalLimit = UINT64_MAX, .CompletionTimeoutNs = __TIMEOUT },
+        .QueueCapacity = 2
+    };
     DMAIOVAConfig_t bounds = { { 0, 32 * __GRANULE - 1 }, __GRANULE, NULL, 0 };
     SHMSG_t extent = { 0x100000, 17 * __GRANULE };
 
@@ -567,7 +658,11 @@ static void __TestGranulesAndLimits(void)
         __Clean();
     }
     {
-        DMAIOMMUSimConfig_t config = { { __GRANULE, 0xffff, 0x2fff, __TIMEOUT }, 2 };
+        DMAIOMMUSimConfig_t config = {
+            .Unit = { .Granularity = __GRANULE, .AddressLimit = 0xffff,
+                      .PhysicalLimit = 0x2fff, .CompletionTimeoutNs = __TIMEOUT },
+            .QueueCapacity = 2
+        };
         DMAIOMMUSim_t* sim = NULL;
         struct DMAAddressSpace* space;
         struct DMAAddressMapping* mapping = NULL;
@@ -979,6 +1074,7 @@ int main(void)
 {
     __TestLayout();
     __TestValidation();
+    __TestReservedRanges();
     __TestHeapFailures();
     __TestDomainsAndTables();
     __TestGranulesAndLimits();

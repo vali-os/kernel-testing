@@ -51,21 +51,28 @@ V3dCallGetDevice(
     _In_  struct V3dTestRun*             run,
     _Out_ struct ctt_graphicsdeviceinfo* infoOut);
 
+// The version of the graphics contract the program speaks. Version 2 adds the
+// token of the session handle to the reply of open.
+#define V3D_TEST_COMMON_VERSION 2U
+
 /**
  * @brief open: opens a session on the device in run->Device. The session
  * goes to run->Session.
  *
  * @param run The run.
  * @param features The feature bits the session needs.
+ * @param tokenOut Receives the token of the session handle in its wire form.
  * @return The driver's answer, or a transport error.
  */
 __EXTERN oserr_t
 V3dCallOpen(
-    _InOut_ struct V3dTestRun* run,
-    _In_    uint64_t           features);
+    _InOut_ struct V3dTestRun*      run,
+    _In_    uint64_t                features,
+    _Out_   struct sys_grant_token* tokenOut);
 
 /**
- * @brief close: closes run->Session, which releases what is left in it.
+ * @brief close: closes run->Session, which releases what is left in it. The
+ * session handle stays with the run (V3dTestReleaseAll closes it).
  * @return The driver's answer, or a transport error.
  */
 __EXTERN oserr_t

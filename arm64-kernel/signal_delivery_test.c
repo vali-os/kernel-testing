@@ -37,6 +37,12 @@ static unsigned int     g_errors;
 static unsigned int     g_expedites;
 static unsigned int     g_releases;
 
+// The core of the thread, and the callback of a message sent there. The test
+// itself runs on core 0 and calls the callback when the message is handled.
+static uuid_t           g_affinity;
+static TxuFunction_t    g_callback;
+static unsigned int     g_messages;
+
 // ThreadExit never returns, so the stub jumps back to the test.
 static jmp_buf          g_exitJump;
 static int              g_exitArmed;
@@ -154,7 +160,7 @@ uuid_t
 SchedulerObjectGetAffinity(
     _In_ SchedulerObject_t* object)
 {
-    return 0;
+    return g_affinity;
 }
 
 irqstate_t
@@ -198,15 +204,17 @@ ReleaseGlobalHandle(
 }
 
 oserr_t
-TxuMessageSend(
-    _In_ uuid_t                  coreId,
-    _In_ SystemCpuFunctionType_t type,
-    _In_ TxuFunction_t           function,
-    _In_ void*                   argument,
-    _In_ int                     asynchronous)
+TxuMessageSendStored(
+    _In_ uuid_t        coreId,
+    _In_ TxuMessage_t* message,
+    _In_ TxuFunction_t function,
+    _In_ void*         argument)
 {
-    __Check(0, 106);
-    return OS_ENOTSUPPORTED;
+    __Check(coreId == g_affinity && coreId != 0, 106);
+    __Check(message == &g_thread.Signaling.Message && argument == &g_thread, 111);
+    g_callback = function;
+    g_messages++;
+    return OS_EOK;
 }
 
 void
@@ -398,6 +406,35 @@ __TestDeliveryCases(void)
     g_current = &g_thread;
 }
 
+// Signals from another core share the one message of the thread. Its callback
+// writes a frame for each of them, in the order they were sent.
+static void
+__TestRemoteDelivery(void)
+{
+    Context_t interrupted = { .Pc = USER_CODE };
+
+    __Reset();
+    g_affinity = 1;
+    g_releases = 0;
+    g_interruptContext = &interrupted;
+    __Check(SignalSend(g_thread.Handle, SIGINT, (void*)1) == OS_EOK, 40);
+    __Check(g_messages == 1 && g_releases == 0 && g_pushCount == 0, 41);
+    __Check(SignalSend(g_thread.Handle, SIGUSR1, (void*)2) == OS_EOK, 42);
+    __Check(g_messages == 1 && g_releases == 1 && g_pushCount == 0, 43);
+
+    g_callback(&g_thread);
+    __Check(g_pushCount == 2 && g_pushes[0].Context == &interrupted, 44);
+    __Check(g_pushes[0].Argument == 1 && g_pushes[1].Argument == 2, 45);
+    __Check(atomic_load(&g_thread.Signaling.Pending) == 0 && g_releases == 2, 46);
+
+    // The message can be sent again once its callback has started.
+    __Check(SignalSend(g_thread.Handle, SIGINT, NULL) == OS_EOK, 47);
+    __Check(g_messages == 2 && g_releases == 2, 48);
+    g_callback(&g_thread);
+    __Check(g_pushCount == 3 && g_releases == 3 && g_errors == 0, 49);
+    g_affinity = 0;
+}
+
 static void
 __TestTraps(void)
 {
@@ -453,6 +490,7 @@ _start(void)
 
     __TestQueuedSignals();
     __TestDeliveryCases();
+    __TestRemoteDelivery();
     __TestTraps();
     __asm__ volatile("svc 0" :: "r"(result), "r"(number) : "memory");
     __builtin_unreachable();

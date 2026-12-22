@@ -203,6 +203,15 @@ InterruptEnable(void)
     return 0;
 }
 
+irqstate_t
+InterruptDisable(void)
+{
+    irqstate_t previous = (irqstate_t)g_interruptsEnabled;
+
+    g_interruptsEnabled = 0;
+    return previous;
+}
+
 void
 ArchThreadYield(void)
 {
@@ -276,6 +285,17 @@ TxuMessageSend(
     _In_ void*                   argument,
     _In_ int                     asynchronous)
 {
+    // Only the senders to other cores in cpu.c use the message pool.
+    abort();
+}
+
+oserr_t
+TxuMessageSendStored(
+    _In_ uuid_t        coreId,
+    _In_ TxuMessage_t* message,
+    _In_ TxuFunction_t function,
+    _In_ void*         argument)
+{
     // A same-core wake must never need a remote message.
     abort();
 }
@@ -289,7 +309,10 @@ ArchProcessorIdle(void)
 
     CHECK(g_core.State == CpuStateRunning);
     CHECK(atomic_load(&g_machine.NumberOfActiveCores) == 1);
-    CHECK(g_interruptsEnabled);
+
+    // The idle step halts with interrupts off, and the halt turns them on.
+    CHECK(!g_interruptsEnabled);
+    g_interruptsEnabled = 1;
 
     // No runnable task and no timer deadline: only the subsequent wake can
     // request a scheduling interrupt to get this AP out of idle.

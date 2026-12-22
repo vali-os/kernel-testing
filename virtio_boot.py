@@ -223,12 +223,78 @@ SMMU_TRACE_EVENTS = ['smmuv3_translate_success', 'smmuv3_translate_abort', 'smmu
 SMMU_ERROR_EVENTS = ('smmuv3_translate_abort', 'smmuv3_translate_bypass', 'smmuv3_cmdq_consume_error',
                      'smmuv3_write_gerror', 'smmuv3_propagate_event', 'smmuv3_unhandled_cmd')
 
+# The cases of --iommu intel. Each one runs QEMU q35 with an Intel VT-d unit and
+# the same image:
+# translated: the disk has ACCESS_PLATFORM and mounts /data through
+#     translated DMA.
+# root-port: the disk sits behind a PCIe root port. The DMAR table names only
+#     the port, so the kernel finds the unit of the disk by its path of two
+#     steps. deviced enables ACS on the port.
+# caching-mode: the unit may cache table entries that are not present.
+# narrow: the unit translates 39 address bits, with 3 table levels.
+# no-access-platform: the disk does not offer ACCESS_PLATFORM, and the virtio
+#     driver refuses it.
+# unsupported-unit: the unit cannot translate DMA. The kernel leaves it as
+#     firmware set it up, and the PCI segment keeps direct DMA.
+# not-named: the root bus bypasses the unit, so the DMAR table names none of
+#     its devices. The unit starts, but the disk gets no DMA.
+VTD_CASES = ('translated', 'root-port', 'caching-mode', 'narrow', 'no-access-platform', 'unsupported-unit',
+             'not-named')
+
+# The properties of -device intel-iommu that a case adds.
+VTD_UNIT_PROPERTIES = {'caching-mode': ',caching-mode=on', 'narrow': ',aw-bits=39',
+                       'unsupported-unit': ',dma-translation=off'}
+
+# The highest device address of a unit with 4 and with 3 table levels.
+VTD_ADDRESS_LIMIT = (1 << 48) - 1
+VTD_NARROW_ADDRESS_LIMIT = (1 << 39) - 1
+
+# The cases in which the disk gets no DMA, for each --iommu value.
+NEGATIVE_CASES = {'none': (), 'smmuv3': ('unsupported-unit', 'no-access-platform'),
+                  'intel': ('no-access-platform', 'not-named')}
+
+# QEMU trace events that VT-d runs add. Only events that a check reads or that
+# report an error are listed, because the trace of every invalidation and every
+# register access is very large.
+VTD_TRACE_EVENTS = ['vtd_dmar_enable', 'vtd_dmar_translate', 'vtd_dmar_fault', 'vtd_frr_new', 'vtd_fault_disabled',
+                    'vtd_inv_desc_cc_devices', 'vtd_inv_desc_wait_write_fail', 'vtd_reg_write_gcmd',
+                    'vtd_warn_invalid_qi_tail', 'pci_cfg_write', 'virtio_set_status']
+
+# VT-d trace events that must never appear. The first three are refused
+# accesses, the last two errors of the invalidation queue.
+VTD_ERROR_EVENTS = ('vtd_dmar_fault', 'vtd_frr_new', 'vtd_fault_disabled', 'vtd_inv_desc_wait_write_fail',
+                    'vtd_warn_invalid_qi_tail')
+
 # Serial log lines of a started IOMMU unit and of the IOMMU fault worker
 # (kernel/memory/dma/iommu/boot-units.c). The list names a unit by its index.
 # The line "__ProbeUnit: SMMU at <address> is waiting to be started as IOMMU
 # unit <index>" (kernel/arch/aarch64/iommu/smmu/units.c) says which SMMU that is.
-SMMU_UNIT_STARTED = re.compile(r'__StartWaitingUnits: IOMMU unit \d+ started')
-SMMU_FAULT_WORKER = 'the IOMMU fault worker polls the started units'
+# For a VT-d unit it is VTD_UNIT_WAITING.
+IOMMU_UNIT_STARTED = re.compile(r'__StartWaitingUnits: IOMMU unit (\d+) started')
+IOMMU_FAULT_WORKER = 'the IOMMU fault worker polls the started units'
+
+# The decision of the x86 unit list about one VT-d unit (__LogUnit in
+# kernel/arch/x86/iommu/units.c), and its line about a PCI segment that keeps
+# direct DMA because of one unit.
+VTD_UNIT_WAITING = re.compile(r'__LogUnit: VT-d unit at ([0-9a-f]+), segment (\d+), is waiting to be started as '
+                              r'IOMMU unit (\d+)')
+VTD_UNIT_LEFT_ALONE = re.compile(r'__LogUnit: VT-d unit at ([0-9a-f]+), segment (\d+), is left as firmware set it '
+                                 r'up: the VT-d backend refused it')
+VTD_SEGMENT_DIRECT = re.compile(r'__KeepSegmentBack: PCI segment 0 gets direct DMA, because of the unit at '
+                                r'[0-9a-f]+: the VT-d backend refused it')
+
+# The reason why the backend refuses the unit of unsupported-unit
+# (__CheckHardwareSupport in kernel/arch/x86/iommu/vtd/unit.c).
+VTD_UNIT_NO_TABLES = re.compile(r'__CheckHardwareSupport: the unit at [0-9a-f]+ walks neither 3 nor 4 level tables')
+
+# deviced's line about a PCI function that gets no DMA because no unit names it
+# (__DropTranslatedRoute in services/deviced/core/dma.c). 3 is OS_ENOENT.
+VTD_NO_UNIT = re.compile(r'__DropTranslatedRoute: device \d+ gets no DMA, no domain for segment 0 requester '
+                         r'0x([0-9a-f]+): 3')
+
+# deviced's refusal of a PCI function that ACS does not isolate from its
+# neighbours (services/deviced/bus/pci/isolation.c). It gets no DMA.
+PCI_ISOLATION_REFUSED = re.compile(r'PciDeviceCheckIsolation: (\d+:\d+:\d+\.\d+) refused')
 
 # Serial log lines of a unit that the kernel does not start, because it has
 # no stage 2 (__CheckHardwareSupport in kernel/arch/aarch64/iommu/smmu/v3/unit.c and
@@ -242,11 +308,16 @@ SMMU_UNIT_LEFT_ALONE = re.compile(r'__ProbeUnit: SMMU at [0-9a-f]+ is left as fi
 # Prefixes of the log lines from the fault paths of the fault worker
 # (kernel/memory/dma/iommu/faults.c), from DMAManagerReportFault
 # (kernel/memory/dma/domain.c), from the poll of the boot unit list
-# (kernel/memory/dma/iommu/boot-units.c) and from the SMMU poll code. A
-# healthy boot has none of them.
-SMMU_FAULT_PATHS = ('__CountNoRoute:', '__DropRecord:', '__ReportRecord:', '__HandleUnitFailure:',
-                    '__PollUnit:', 'DMAIOMMUFaultWorkerRun:', 'DMAManagerReportFault:',
-                    'DMAIOMMUBootUnitsPoll:', 'SMMUv3UnitPoll:', 'SMMUv3FaultDrain:', 'SMMUv3FaultCheck:')
+# (kernel/memory/dma/iommu/boot-units.c) and from the SMMUv3 poll code. A
+# healthy boot has none of them. __RunWorker also logs that it started to
+# poll, so only its line about a failed sleep is listed.
+IOMMU_FAULT_PATHS = ('__CountNoRoute:', '__DropRecord:', '__ReportRecord:', '__HandleUnitFailure:',
+                     '__PollUnit:', '__RunWorker: sleeping', 'DMAManagerReportFault:', 'DMAIOMMUBootUnitsPoll:')
+SMMU_FAULT_PATHS = IOMMU_FAULT_PATHS + ('SMMUv3UnitPoll:', 'SMMUv3FaultDrain:', 'SMMUv3FaultCheck:')
+
+# The same for the VT-d backend (kernel/arch/x86/iommu/vtd/fault.c and queue.c).
+VTD_FAULT_PATHS = IOMMU_FAULT_PATHS + ('VTDUnitPoll:', '__ReadFaults:', '__FillFault:', '__RefusedAccessKind:',
+                                       'VTDQueueCheck:', 'VTDQueueBatchRun:', '__UpdateCompleted:')
 
 # The lines the kernel logs for each created DMA domain (__LogCreatedDomain
 # in kernel/api/dma_domain.c): one for the domain, then one for each
@@ -360,11 +431,11 @@ def parse_domain_lines(text):
     return list(domains.values()), problems
 
 
-def read_trace_events(trace):
-    """Split the QEMU trace into (event, arguments) pairs in trace order."""
+def read_trace_events(lines):
+    """Split the lines of a QEMU trace into (event, arguments) pairs in trace order."""
     events = []
-    for line in trace.splitlines():
-        match = re.search(r'\b((?:smmuv3|pci_cfg|virtio_set|virtio_blk)_[a-z_]+) (.*)$', line)
+    for line in lines:
+        match = re.search(r'\b((?:smmuv3|vtd|pci_cfg|virtio_set|virtio_blk)_[a-z_]+) (.*)$', line)
         if match is not None:
             events.append((match[1], match[2]))
     return events
@@ -457,22 +528,110 @@ def check_smmu_translations(events, domains):
             'problems': problems}
 
 
-def check_bus_mastering_refusal(events):
+def check_vtd_translations(events, domains):
+    """Check the VT-d unit's translations against the kernel's domain lines.
+
+    Every translation must give an address that differs from the device
+    address, come from a hardware ID that a domain names, and use a device
+    address inside that domain's range. QEMU only traces a translation while
+    the unit translates, so the DMA of firmware does not show. Every hardware
+    ID of a domain needs a context cache invalidation of its own, which the
+    kernel sends after it wrote the context entry. A refused access or a queue
+    error is a failure at any time.
+    """
+    problems = []
+    # Each kind of bad translation is counted, with the first one as example.
+    bad_translations = {}
+    counts = {}
+    translated = {}
+    configured = set()
+    ranges = {requester['hardware_id']: (domain['first_address'], domain['last_address'])
+              for domain in domains for requester in domain['requesters']}
+    for event, arguments in events:
+        if not event.startswith('vtd_'):
+            continue
+        counts[event] = counts.get(event, 0) + 1
+        if event == 'vtd_dmar_translate':
+            match = re.match(r'dev ([0-9a-f]+):([0-9a-f]+)\.([0-9a-f]+) iova 0x([0-9a-f]+) -> gpa 0x([0-9a-f]+) ',
+                             arguments)
+            if match is None:
+                problems.append(f'unreadable translation: {arguments}')
+                continue
+            bus, slot, function, address, target = (int(value, 16) for value in match.groups())
+            hardware_id = pci_requester_id(bus, slot, function)
+            translated[hardware_id] = translated.get(hardware_id, 0) + 1
+            kinds = []
+            if address == target:
+                kinds.append('translations with the device address equal to the translated address')
+            if hardware_id not in ranges:
+                kinds.append('translations for a function that no domain names')
+            elif not ranges[hardware_id][0] <= address <= ranges[hardware_id][1]:
+                kinds.append('translations outside the device address range of their domain')
+            for kind in kinds:
+                bad_translations.setdefault(kind, [0, arguments])[0] += 1
+        elif event == 'vtd_inv_desc_cc_devices':
+            match = re.search(r'sid 0x([0-9a-f]+) fmask 0x0', arguments)
+            if match is None:
+                problems.append(f'unreadable context cache invalidation: {arguments}')
+                continue
+            configured.add(int(match[1], 16))
+    for kind, (count, example) in bad_translations.items():
+        problems.append(f'{count} {kind}, first: {example}')
+    for event in VTD_ERROR_EVENTS:
+        if counts.get(event):
+            problems.append(f'{counts[event]} {event} entries')
+    for hardware_id in ranges:
+        if hardware_id not in configured:
+            problems.append(f'hardware ID {hardware_id:#x} has no context cache invalidation of its own')
+    return {'event_counts': counts,
+            'translations_by_function': {f'{hardware_id:#x}': count
+                                         for hardware_id, count in sorted(translated.items())},
+            'context_invalidations': [f'{hardware_id:#x}' for hardware_id in sorted(configured)],
+            'problems': problems}
+
+
+def pci_requester_id(bus, slot, function):
+    """The 16-bit requester ID of a PCI function."""
+    return bus << 8 | slot << 3 | function
+
+
+def find_requester(events, device):
+    """The requester ID of the only PCI function of a QEMU device type, from its
+    last configuration write in the trace, or None. The bus number of a function
+    behind a root port is only right once firmware has numbered the port."""
+    requester = None
+    for event, arguments in events:
+        match = re.match(re.escape(device) + r' ([0-9a-f]+):([0-9a-f]+)\.([0-9a-f]+) ', arguments)
+        if event == 'pci_cfg_write' and match is not None:
+            requester = pci_requester_id(*(int(value, 16) for value in match.groups()))
+    return requester
+
+
+def find_unit_errors(log):
+    """The lines in which QEMU reports a refused access or an invalid queue entry
+    of its VT-d model on its error output. They hold the name of a function of
+    the model."""
+    return [line for line in log.read_text(errors='replace').splitlines() if 'vtd_' in line]
+
+
+def check_bus_mastering_refusal(events, connect_event):
     """Check that a refused disk never used DMA after deviced cleared its bus mastering.
 
-    deviced clears bus mastering before the kernel connects any stream, so its
-    write is the last one on the disk's command register that turns bus
-    mastering off before the first stream table entry update for a single
-    stream. The update for all streams at unit start comes earlier and does
-    not count. The firmware's own block I/O comes before that write. After
-    it, bus mastering must stay off and no block request may complete. The
-    virtio status must reach FAILED and never DRIVER_OK.
+    connect_event is the trace event of the invalidation that the kernel sends
+    when it connects one device to a domain (smmuv3_cmdq_cfgi_ste or
+    vtd_inv_desc_cc_devices). The invalidation for all devices at unit start is
+    another event. deviced clears bus mastering before the kernel connects any
+    device, so its write is the last one on the disk's command register that
+    turns bus mastering off before the first connect_event. The firmware's own
+    block I/O comes before that write. After it, bus mastering must stay off
+    and no block request may complete. The virtio status must reach FAILED and
+    never DRIVER_OK.
     """
     problems = []
     cleared_at = None
     previous = None
     for index, (event, arguments) in enumerate(events):
-        if event == 'smmuv3_cmdq_cfgi_ste':
+        if event == connect_event:
             break
         match = re.match(r'virtio-blk-pci [0-9a-f:.]+ @0x([0-9a-f]+) <- 0x([0-9a-f]+)$', arguments)
         if event != 'pci_cfg_write' or match is None or int(match[1], 16) != PCI_COMMAND_REGISTER:
@@ -483,7 +642,7 @@ def check_bus_mastering_refusal(events):
         previous = value
     if cleared_at is None:
         return {'bus_master_cleared': False, 'problems': ['no write that cleared bus mastering of the disk '
-                                                          'before the first stream table entry update']}
+                                                          f'before the first {connect_event}']}
     enabled = completions = 0
     statuses = []
     for event, arguments in events[cleared_at + 1:]:
@@ -565,10 +724,27 @@ def check_unit_left_alone(events):
             'completions_after_firmware_reset': completions_after, 'problems': problems}
 
 
+def capture_acpi_x86(qmp, serial, output, signatures):
+    """Copy the ACPI tables with the given signatures from guest memory into
+    acpi/. The kernel logs the address and length of every table. The VM must
+    be stopped."""
+    directory = output / 'acpi'
+    directory.mkdir()
+    for signature in signatures:
+        match = re.search(rf'ACPI: {signature} 0x([0-9a-f]+) (\d+) bytes', serial)
+        if match is None:
+            raise RuntimeError(f'The kernel did not list an ACPI table {signature}')
+        path = directory / f'{signature}-0.bin'
+        qmp('pmemsave', {'val': int(match[1], 16), 'size': int(match[2]), 'filename': str(path)})
+        data = path.read_bytes()
+        if len(data) != int(match[2]) or data[:4] != signature.encode() or sum(data) & 0xff:
+            raise RuntimeError(f'Captured ACPI table failed validation: {signature}')
+
+
 def capture_pci_config(qmp, output, bus, device, function):
     """Copy 4 KiB of one function's configuration space through the ECAM window of the MCFG.
 
-    Needs the tables of capture_acpi. The VM must be stopped.
+    Needs the tables of capture_acpi or capture_acpi_x86. The VM must be stopped.
     """
     mcfg = next((output / 'acpi').glob('MCFG-*.bin')).read_bytes()
     for offset in range(44, len(mcfg), 16):
@@ -822,13 +998,14 @@ QEMU_X86_ACPI = {
 }
 
 
-def check_acpi_x86(text, machine, extra_table, expected_ini):
+def check_acpi_x86(text, machine, extra_table, expected_ini, expected_dma):
     """Checks what deviced logs about ACPI on QEMU q35 and pc: the tables,
     the SCI, the PCI link devices, the namespace summary, the PCI root, and
     the summary and devices of the ACPI device bus (QEMU_X86_ACPI).
     extra_table says that --acpitable added a table, expected_ini is the
     --expect-failed-ini value or None. check_namespace_failures checks the
-    namespace summary when expected_ini is given."""
+    namespace summary when expected_ini is given. expected_dma is the DMA
+    answer the line of the PCI root must show: "direct" or "translated"."""
     expected = QEMU_X86_ACPI[machine]
     problems = []
     if not re.search(r'acpi: \d+ tables from RSDP 0x[0-9a-f]+, 0 unreadable', text):
@@ -839,8 +1016,9 @@ def check_acpi_x86(text, machine, extra_table, expected_ini):
         problems.append(f"deviced did not set up {expected['links']} PCI links")
     if expected_ini is None:
         problems += check_namespace_failures(text, 0)
-    if not re.search(r'acpi: PCI root \\_SB_\.PCI0 segment 0 buses 00-ff, \d+ windows, DMA direct \(0\)', text):
-        problems.append('deviced did not log the PCI root with direct DMA')
+    if not re.search(r'acpi: PCI root \\_SB_\.PCI0 segment 0 buses 00-ff, \d+ windows, DMA %s \(0\)' % expected_dma,
+                     text):
+        problems.append(f'deviced did not log the PCI root with {expected_dma} DMA')
     summary = re.search(r'acpi: bus: (\d+) devices, published (\d+), kernel (\d+), companions (\d+), '
                         r'skipped (\d+), no ID (\d+), _STA hidden (\d+) below (\d+) failed (\d+), '
                         r'refused (\d+), with _DEP (\d+)', text)
@@ -906,6 +1084,30 @@ def check_xhci_devices(text, high_speed=False):
         problems.append('the mass storage driver logged no started line for the USB disk')
     if high_speed and not re.search(r'\[usb\] \[\d+:\d+\] high-speed device [0-9a-f]{4}:[0-9a-f]{4} class 08', text):
         problems.append('the USB disk was not enumerated at high speed')
+    return problems
+
+
+# QEMU's usb-net device (hw/usb/dev-network.c): vendor 0525, product a4a2,
+# full speed, communications device class. Its first configuration is RNDIS
+# and its second one CDC-ECM. usbd counts configurations from 0.
+USB_NET_CHOICE_LINE = re.compile(r'\[usb\] \[\d+:\d+\] device 0525:a4a2 has 2 configurations, '
+                                 r'number 1 is selected')
+USB_NET_REGISTERED_LINE = re.compile(r'\[usb\] \[\d+:\d+\] full-speed device 0525:a4a2 class 02 '
+                                     r'at address \d+, registered as device \d+')
+
+
+def check_usb_net(text):
+    """With --usb-net: usbd read both configurations of the USB network
+    device, passed over the RNDIS one and selected CDC-ECM, and the device is
+    registered with the communications class. No line may say that one of its
+    configurations could not be read."""
+    problems = []
+    if not USB_NET_CHOICE_LINE.search(text):
+        problems.append('usbd did not select the second configuration (CDC-ECM) of the USB network device')
+    if not USB_NET_REGISTERED_LINE.search(text):
+        problems.append('the USB network device was not registered as a full-speed device of class 02')
+    if re.search(r'\[usb\] \[\d+:\d+\] configuration \d+ of \d+ could not be read', text):
+        problems.append('usbd could not read a configuration of a USB device')
     return problems
 
 
@@ -995,18 +1197,22 @@ def check_function_doorbell(device, function, domains, doorbells):
     return problems
 
 
-def find_dma_refusal(case, text):
+def find_dma_refusal(iommu, case, text):
     """Tell whether the serial log shows that the disk was refused DMA.
 
-    case is the --smmu-case of the run, or None without an SMMU. The kernel
-    refuses DMA for a PCI root behind an SMMU unit it did not start
-    (unsupported-unit), and the virtio driver then cannot create its DMA
-    context. Behind a started unit deviced describes the root as translated,
+    case is the --smmu-case or --vtd-case of the run, or None without an
+    IOMMU. The kernel refuses DMA for a PCI root behind an SMMU unit it did
+    not start (unsupported-unit), and the virtio driver then cannot create its
+    DMA context. Behind a started unit deviced describes the root as translated,
     and the virtio driver refuses a disk without ACCESS_PLATFORM
-    (no-access-platform).
+    (no-access-platform). A disk that no VT-d unit names (not-named) sits
+    behind a root that is described as translated too, but it has no route, so
+    the virtio driver cannot create its DMA context.
     """
     if case == 'no-access-platform':
         return VIRTIO_ACCESS_PLATFORM_REFUSAL in text
+    if iommu == 'intel':
+        return case == 'not-named' and 'Virtio DMA context creation failed: 8' in text
     kernel_refused = ('DMA policy unavailable (8)' in text and
                       'has no supported direct or translated policy (8)' in text)
     return 'Virtio DMA context creation failed: 8' in text and kernel_refused
@@ -1019,10 +1225,10 @@ def evaluate_smmu_case(case, text, trace, qmp, output, result):
     block I/O) are already in result. The VM must be stopped and its ACPI
     tables captured. Returns what was checked and a list of problems.
     """
-    events = read_trace_events(trace)
+    events = read_trace_events(trace.splitlines())
     domains, problems = parse_domain_lines(text)
-    unit_started = SMMU_UNIT_STARTED.search(text) is not None
-    fault_worker = SMMU_FAULT_WORKER in text
+    unit_started = IOMMU_UNIT_STARTED.search(text) is not None
+    fault_worker = IOMMU_FAULT_WORKER in text
     fault_lines = [line for line in text.splitlines() if any(prefix in line for prefix in SMMU_FAULT_PATHS)]
     iort_lines = [line for line in text.splitlines() if re.search(r'\[(?:warn|error)-[^\]]*\] IORT', line)]
     iort = check_iort_identifiers(output)
@@ -1079,7 +1285,7 @@ def evaluate_smmu_case(case, text, trace, qmp, output, result):
                      if problem != 'no successful SMMU translation']
         if translations['translations_by_stream']:
             problems.append('successful SMMU translations for a refused disk')
-        refusal = check_bus_mastering_refusal(events)
+        refusal = check_bus_mastering_refusal(events, 'smmuv3_cmdq_cfgi_ste')
         checked['bus_mastering'] = refusal
         problems += refusal['problems']
         if result['storage_writes'] != 0:
@@ -1087,6 +1293,145 @@ def evaluate_smmu_case(case, text, trace, qmp, output, result):
     else:
         problems += translations['problems']
     if case == 'root-port':
+        acs = check_root_port_acs(qmp, output, events)
+        checked['acs'] = acs
+        problems += acs['problems']
+    return {**checked, 'problems': problems}
+
+
+def check_vtd_unit_left_alone(text, domains, events, result):
+    """Check that the kernel left the VT-d unit of unsupported-unit as firmware
+    set it up: the log names the rule, the PCI segment keeps direct DMA, and the
+    trace has no command and no translation of the unit."""
+    problems = []
+    for pattern, missing in ((VTD_UNIT_NO_TABLES, 'no line that the unit cannot walk page tables'),
+                             (VTD_UNIT_LEFT_ALONE, 'no line that the unit is left as firmware set it up'),
+                             (VTD_SEGMENT_DIRECT, 'no line that the segment gets direct DMA')):
+        if not pattern.search(text):
+            problems.append(missing)
+    if IOMMU_UNIT_STARTED.search(text):
+        problems.append('the kernel started a unit')
+    if IOMMU_FAULT_WORKER in text:
+        problems.append('the kernel started the fault worker')
+    if domains:
+        problems.append('the kernel created a domain')
+    if result['translated_policy'] or not result['direct_policy']:
+        problems.append('deviced did not describe the root as direct')
+    counts = {}
+    for event, _ in events:
+        if event.startswith('vtd_'):
+            counts[event] = counts.get(event, 0) + 1
+    if counts:
+        problems.append(f'the trace has events of the unit: {counts}')
+    return {'event_counts': counts, 'problems': problems}
+
+
+def check_vtd_unit_started(text):
+    """Check the kernel's lines about the one VT-d unit of QEMU: discovery adds
+    it to the boot unit list, and the list starts it under that index."""
+    waiting = [match.groups() for match in VTD_UNIT_WAITING.finditer(text)]
+    started = IOMMU_UNIT_STARTED.findall(text)
+    problems = []
+    if len(waiting) != 1:
+        problems.append(f'expected one unit that waits to be started: {waiting}')
+    elif started != [waiting[0][2]]:
+        problems.append(f'expected the start of IOMMU unit {waiting[0][2]}: {started}')
+    if IOMMU_FAULT_WORKER not in text:
+        problems.append('no fault worker line')
+    return {'waiting': waiting, 'started': started, 'problems': problems}
+
+
+def check_refused_disk_idle(events):
+    """Check that a refused disk was not used once the unit translates. The
+    kernel starts the unit after firmware has read the OS, and before deviced
+    looks for PCI devices. So from the first vtd_dmar_enable on, no block request
+    may complete and the virtio status may not reach DRIVER_OK."""
+    started_at = next((index for index, (event, _) in enumerate(events) if event == 'vtd_dmar_enable'), None)
+    if started_at is None:
+        return {'problems': ['the trace does not show the start of the unit']}
+    completions = driver_ok = 0
+    for event, arguments in events[started_at:]:
+        if event == 'virtio_blk_req_complete':
+            completions += 1
+        elif event == 'virtio_set_status' and int(re.search(r'val (\d+)', arguments)[1]) & VIRTIO_STATUS_DRIVER_OK:
+            driver_ok += 1
+    problems = []
+    if completions:
+        problems.append(f'{completions} block requests completed after the unit was started')
+    if driver_ok:
+        problems.append('the virtio status reached DRIVER_OK after the unit was started')
+    return {'completions_after_start': completions, 'driver_ok_after_start': driver_ok, 'problems': problems}
+
+
+def evaluate_vtd_case(case, text, trace, qmp, output, result):
+    """Run the VT-d checks of one --vtd-case on the serial log and the QEMU trace.
+
+    The checks shared with the run without an IOMMU (CPUs, services, mounts,
+    block I/O) are already in result. The VM must be stopped. Returns what was
+    checked and a list of problems.
+    """
+    capture_acpi_x86(qmp, text, output, ('MCFG', 'DMAR'))
+    events = read_trace_events(trace.splitlines())
+    domains, problems = parse_domain_lines(text)
+    fault_lines = [line for line in text.splitlines() if any(prefix in line for prefix in VTD_FAULT_PATHS)]
+    unit_errors = find_unit_errors(output / 'qemu.log')
+    disk = find_requester(events, 'virtio-blk-pci')
+    disk_domains = [domain for domain in domains
+                    if any(requester['hardware_id'] == disk for requester in domain['requesters'])]
+    checked = {'case': case, 'fault_lines': fault_lines, 'unit_errors': unit_errors,
+               'disk_requester': None if disk is None else f'{disk:#x}', 'domains': domains,
+               'functions_refused_by_isolation': PCI_ISOLATION_REFUSED.findall(text)}
+    if fault_lines:
+        problems.append('the serial log has lines from the fault paths')
+    if unit_errors:
+        problems.append('QEMU reported errors of the unit')
+    if disk is None:
+        problems.append('the trace has no configuration write to the disk')
+
+    if case == 'unsupported-unit':
+        left_alone = check_vtd_unit_left_alone(text, domains, events, result)
+        checked['left_alone'] = left_alone
+        return {**checked, 'problems': problems + left_alone['problems']}
+
+    unit = check_vtd_unit_started(text)
+    checked['unit'] = unit
+    problems += unit['problems']
+    if not result['translated_policy'] or result['direct_policy']:
+        problems.append('deviced did not describe the root as translated')
+    limit = VTD_NARROW_ADDRESS_LIMIT if case == 'narrow' else VTD_ADDRESS_LIMIT
+    for domain in domains:
+        if domain['limit'] != limit or domain['last_address'] != limit:
+            problems.append(f"domain {domain['domain']} does not end at the limit {limit:#x}")
+    translations = check_vtd_translations(events, domains)
+    checked['translations'] = translations
+    problems += translations['problems']
+
+    if case in NEGATIVE_CASES['intel']:
+        # The refused disk never gets bus mastering back, so no device sends
+        # DMA through the unit.
+        if translations['translations_by_function']:
+            problems.append('translations for a refused disk')
+        if result['storage_writes'] != 0:
+            problems.append(f"the refused disk was written {result['storage_writes']} times")
+        idle = check_refused_disk_idle(events)
+        checked['refused_disk'] = idle
+        problems += idle['problems']
+    if case == 'not-named':
+        if domains:
+            problems.append('the kernel created a domain, although no unit names a device')
+        if disk not in [int(requester, 16) for requester in VTD_NO_UNIT.findall(text)]:
+            problems.append('no line from deviced that no unit serves the disk')
+    elif len(disk_domains) != 1:
+        problems.append(f'the disk is in {len(disk_domains)} domains, not one')
+    if case == 'no-access-platform':
+        refusal = check_bus_mastering_refusal(events, 'vtd_inv_desc_cc_devices')
+        checked['bus_mastering'] = refusal
+        problems += refusal['problems']
+    if case not in NEGATIVE_CASES['intel'] and not translations['translations_by_function'].get(f'{disk or 0:#x}'):
+        problems.append('no translation for the disk')
+    if case == 'root-port':
+        if disk is not None and disk >> 8 == 0:
+            problems.append('the disk is on the root bus, not behind the port')
         acs = check_root_port_acs(qmp, output, events)
         checked['acs'] = acs
         problems += acs['problems']
@@ -1106,9 +1451,10 @@ def main():
     parser.add_argument('--machine', choices=['pc', 'q35'], default='pc',
                         help='AMD64: the QEMU machine. q35 has the ICH9 chipset and a PCI Express root '
                              'complex with ECAM')
-    parser.add_argument('--iommu', choices=['none', 'smmuv3'], default='none',
+    parser.add_argument('--iommu', choices=['none', 'smmuv3', 'intel'], default='none',
                         help='ARM64: smmuv3 adds an SMMUv3 in front of the PCI root. '
-                             '--smmu-case selects what the run expects')
+                             '--smmu-case selects what the run expects. AMD64 with --machine q35: intel adds an '
+                             'Intel VT-d unit, and --vtd-case selects what the run expects')
     parser.add_argument('--smmu-case', choices=SMMU_CASES,
                         help='With --iommu smmuv3 (default translated): translated mounts /data through '
                              'translated DMA, unsupported-unit gives the SMMU only stage 1 and expects the '
@@ -1116,6 +1462,14 @@ def main():
                              'no-access-platform expects the virtio driver to refuse a disk without '
                              'ACCESS_PLATFORM, root-port puts the disk behind a PCIe root port and expects '
                              'translated DMA and ACS on the port')
+    parser.add_argument('--vtd-case', choices=VTD_CASES,
+                        help='With --iommu intel (default translated): translated mounts /data through '
+                             'translated DMA. root-port does so with the disk behind a PCIe root port, '
+                             'caching-mode with a unit that caches entries that are not present, and narrow with '
+                             'a unit of 39 address bits. no-access-platform expects the virtio driver to refuse '
+                             'a disk without ACCESS_PLATFORM. unsupported-unit gives the unit no DMA translation '
+                             'and expects direct DMA. not-named lets the root bus bypass the unit and expects '
+                             'that the disk gets no DMA')
     parser.add_argument('--memory', type=int, default=4096,
                         help='Guest memory in MiB, 4096 by default')
     parser.add_argument('--timeout', type=int, default=180)
@@ -1147,6 +1501,10 @@ def main():
     parser.add_argument('--usb-no-serial', action='store_true',
                         help='With --xhci-devices: give the USB storage device an empty serial string, as '
                              'cheap USB sticks have, so filed must name its storage without one')
+    parser.add_argument('--usb-net', action='store_true',
+                        help='With --xhci-devices: also add QEMU\'s USB network device, which lists an RNDIS '
+                             'configuration first and a CDC-ECM configuration second, and expect usbd to select '
+                             'the second one and to register the device with class 02')
     parser.add_argument('--usb-input', action='store_true',
                         help='With --xhci-devices: also add a USB mouse, press keys on the USB keyboard and '
                              'move the mouse through QMP, and expect the HID driver\'s start and first-report '
@@ -1160,8 +1518,14 @@ def main():
     args = parser.parse_args()
     if args.observe_seconds < 45 or args.timeout <= args.observe_seconds:
         parser.error('Observe at least 45 seconds, with a longer total timeout')
-    if args.arch != 'arm64' and args.iommu != 'none':
+    if args.arch != 'arm64' and args.iommu == 'smmuv3':
         parser.error('--iommu=smmuv3 requires --arch=arm64')
+    if args.iommu == 'intel' and (args.arch != 'amd64' or args.machine != 'q35'):
+        parser.error('--iommu=intel requires --arch=amd64 and --machine=q35')
+    if args.vtd_case is not None and args.iommu != 'intel':
+        parser.error('--vtd-case requires --iommu=intel')
+    if args.iommu == 'intel' and args.vtd_case is None:
+        args.vtd_case = 'translated'
     if args.smmu_case is not None and args.iommu != 'smmuv3':
         parser.error('--smmu-case requires --iommu=smmuv3')
     if args.iommu == 'smmuv3' and args.smmu_case is None:
@@ -1178,6 +1542,8 @@ def main():
         parser.error('--usb-high-speed requires --xhci-devices')
     if args.usb_no_serial and not args.xhci_devices:
         parser.error('--usb-no-serial requires --xhci-devices')
+    if args.usb_net and not args.xhci_devices:
+        parser.error('--usb-net requires --xhci-devices')
     if args.arch != 'arm64' and args.second_serial is not None:
         parser.error('--second-serial requires ARM64')
     if args.arch == 'arm64' and (args.power_button or args.acpitable or args.expect_failed_ini is not None):
@@ -1216,8 +1582,12 @@ def main():
                    'ps2_mouse_send_packet', 'ps2_read_data', 'pckbd_kbd_write_command']
     if args.iommu == 'smmuv3':
         events += SMMU_TRACE_EVENTS
+    if args.iommu == 'intel':
+        events += VTD_TRACE_EVENTS
     (out / 'events.txt').write_text('\n'.join(events) + '\n')
     machine = 'virt-11.1,gic-version=3' if args.arch == 'arm64' else args.machine
+    if args.vtd_case == 'not-named':
+        machine += ',default-bus-bypass-iommu=on'
     smmu = []
     if args.iommu == 'smmuv3':
         # The SMMU is created with -device so that its stage property applies,
@@ -1251,21 +1621,25 @@ def main():
             # reserved memory (BGR, 32 bit), which the loader passes on and
             # syslogd draws on. virtio-gpu only offers a BLT-only GOP.
             command += ['-device', 'ramfb']
+    if args.iommu == 'intel':
+        # QEMU only puts a unit in front of the devices that come after it on
+        # the command line.
+        command += ['-device', 'intel-iommu' + VTD_UNIT_PROPERTIES.get(args.vtd_case, '')]
     if esp is not None:
         command += ['-drive', f'if=none,id=esp,format=raw,snapshot=on,file=fat:ro:{esp.as_posix()}',
                     '-device', ('virtio-blk-pci' if args.arch == 'arm64' else 'ide-hd') + ',drive=esp,bootindex=1']
     disk_device = 'virtio-blk-pci,drive=storage' + (',bootindex=1' if esp is None else '')
-    if args.smmu_case == 'root-port':
+    if args.smmu_case == 'root-port' or args.vtd_case == 'root-port':
         # A device behind a PCIe root port is a PCIe endpoint, which QEMU
         # creates without the legacy virtio interface.
         command += ['-device', 'pcie-root-port,id=rp0,bus=pcie.0,chassis=1']
         disk_device += ',bus=rp0,iommu_platform=on'
-    elif args.smmu_case is not None:
+    elif args.iommu != 'none':
         # On pcie.0 the disk is a transitional device, and QEMU only accepts
         # iommu_platform=on (ACCESS_PLATFORM) once the legacy interface is
         # turned off. no-access-platform keeps the same device without it.
         disk_device += ',disable-legacy=on'
-        if args.smmu_case != 'no-access-platform':
+        if 'no-access-platform' not in (args.smmu_case, args.vtd_case):
             disk_device += ',iommu_platform=on'
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={disk.as_posix()}',
                 '-device', disk_device]
@@ -1288,6 +1662,10 @@ def main():
                     (',serial=' if args.usb_no_serial else '')]
         if args.usb_input:
             command += ['-device', 'usb-mouse,bus=usbxhci.0,port=3']
+        if args.usb_net:
+            # The device gets a network of its own with nobody else on it.
+            command += ['-netdev', 'hubport,id=usbnet0,hubid=1',
+                        '-device', 'usb-net,bus=usbxhci.0,port=4,netdev=usbnet0']
     if args.blank_ahci_disk:
         with (out / 'blank.raw').open('wb') as blank:
             blank.truncate(16 * 1024 * 1024)
@@ -1343,7 +1721,12 @@ def main():
             text = ''
             # Negative runs expect the disk to be refused, so the virtio
             # driver's warning and error lines are not failures there.
-            negative = args.smmu_case in ('unsupported-unit', 'no-access-platform')
+            iommu_case = args.smmu_case or args.vtd_case
+            negative = iommu_case in NEGATIVE_CASES[args.iommu]
+            # The DMA policy that deviced must log. Behind a unit that the
+            # kernel starts it describes the root as translated. An SMMU that
+            # is left alone gives no policy, a VT-d unit direct DMA.
+            expect_translated = args.iommu != 'none' and iommu_case != 'unsupported-unit'
             boot_mounted = data_mounted = direct_policy = translated_policy = dma_rejected = False
             while time.monotonic() - started < args.timeout:
                 if process.poll() is not None:
@@ -1360,26 +1743,29 @@ def main():
                 data_mounted = '__OnStorageReady(path=/data)' in text
                 direct_policy = 'coherent direct DMA limit=' in text
                 translated_policy = 'coherent translated DMA limit=' in text
-                dma_rejected = find_dma_refusal(args.smmu_case, text)
+                dma_rejected = find_dma_refusal(args.iommu, iommu_case, text)
                 if failures:
                     break
                 ready = all(f'path=/service/{service})' in text for service in services)
                 if negative:
                     ready &= dma_rejected and not direct_policy and not boot_mounted and not data_mounted
-                    ready &= translated_policy == (args.smmu_case == 'no-access-platform')
+                    ready &= translated_policy == expect_translated
                 else:
                     ready &= data_mounted and 'InstallBundledApplications no bundled apps!' in text
                     if args.arch == 'arm64':
                         # The ARM64 recipe has EFI FAT and MFS /data partitions.
                         # Only the AMD64 recipe includes an MFS /boot partition.
-                        # Behind the SMMU deviced describes the root as translated.
-                        ready &= translated_policy if args.iommu == 'smmuv3' else direct_policy
+                        ready &= translated_policy if expect_translated else direct_policy
                     else:
                         ready &= boot_mounted
+                        if args.iommu == 'intel':
+                            ready &= translated_policy if expect_translated else direct_policy
                     if legacy_devices:
                         ready &= 'virtio-net ready device=' in text
                     if args.xhci_devices:
                         ready &= not check_xhci_devices(text, args.usb_high_speed)
+                    if args.usb_net:
+                        ready &= not check_usb_net(text)
                 if not ready:
                     ready_at = None
                 if ready and ready_at is None:
@@ -1441,13 +1827,20 @@ def main():
             if args.iommu == 'smmuv3':
                 result['smmu'] = evaluate_smmu_case(args.smmu_case, text, trace, qmp, out, result)
                 result['pass'] &= not result['smmu']['problems']
+            if args.iommu == 'intel':
+                result['vtd'] = evaluate_vtd_case(args.vtd_case, text, trace, qmp, out, result)
+                result['pass'] &= not result['vtd']['problems']
             if args.arch == 'amd64':
                 result['acpi'] = {'problems': check_acpi_x86(text, args.machine, args.acpitable is not None,
-                                                             args.expect_failed_ini)}
+                                                             args.expect_failed_ini,
+                                                             'translated' if expect_translated else 'direct')}
                 result['pass'] &= not result['acpi']['problems']
             if args.xhci_devices:
                 result['xhci'] = {'problems': check_xhci_devices(text, args.usb_high_speed)}
                 result['pass'] &= not result['xhci']['problems']
+            if args.usb_net:
+                result['usb_net'] = {'problems': check_usb_net(text)}
+                result['pass'] &= not result['usb_net']['problems']
             if args.expect_failed_ini is not None:
                 result['namespace'] = {'problems': check_namespace_failures(text, args.expect_failed_ini)}
                 result['pass'] &= not result['namespace']['problems']

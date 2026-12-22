@@ -27,18 +27,6 @@ def run(binary, scenario):
     return result.returncode == 0 and PASSED in result.stdout, result
 
 
-def previous_version(path, marker):
-    """Returns the newest committed version of path that still contains marker."""
-    commits = subprocess.run(['git', '-C', str(ROOT), 'log', '--format=%H', '--', path],
-                             capture_output=True, text=True, check=True).stdout.split()
-    for commit in commits:
-        text = subprocess.run(['git', '-C', str(ROOT), 'show', commit + ':' + path],
-                              capture_output=True, text=True, check=True).stdout
-        if marker in text:
-            return text
-    raise RuntimeError('no version of %s contains %r' % (path, marker))
-
-
 def reason(result):
     """Returns the first failed check or sanitizer report of a failed run."""
     for line in (result.stdout + result.stderr).splitlines():
@@ -113,12 +101,20 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
                 endOfFile, '    *bytesRead = 0;\n    return OS_EDEVFAULT;\n'),
             'null seek missing': source.replace(seek, ''),
         }
-        # The exit handler from before the fix, which closed the descriptors
-        # from inside hashtable_enumerate.
-        oldCleanup = previous_version('librt/libc/stdio/core/core.c',
-                                      '    entry->handle = NULL;\n')
+        # The exit handler from before the fix closed the descriptors from
+        # inside hashtable_enumerate and then cleared the entry. The locks of
+        # this test do nothing, so the mutant reaches the freed table instead of
+        # waiting for the table lock.
+        collect = ('    atomic_fetch_add(&entry->handle->Uses, 1);\n'
+                   '    context->handles[context->count++] = entry->handle;\n')
+        closeCollected = '        __close_handle(context.handles[i]);\n'
+        oldCleanup = source.replace(
+            collect, '    atomic_fetch_add(&entry->handle->Uses, 1);\n'
+                     '    __close_handle(entry->handle);\n    context->count++;\n'
+                     '    ((struct stdio_object_entry*)element)->handle = NULL;\n').replace(
+            closeCollected, '')
         withoutList = '        return __close_io_descriptors_without_list(excludeFlags);\n'
-        after = ' || entry->id <= context->after'
+        after = 'entry->id <= context->after || '
         exclude = '    return !(excludeFlags && (handle->XTFlags & excludeFlags));\n'
         mutations['no memory, nothing is closed'] = source.replace(
             withoutList, '        return 0;\n')
@@ -132,7 +128,8 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
             'the old exit cleanup, 13 more descriptors': (oldCleanup, 'exit with 13 more'),
             'the old exit cleanup, 60 more descriptors': (oldCleanup, 'exit with 60 more'),
         }
-        for anchor in (table, written, endOfFile, seek, withoutList, after, exclude):
+        for anchor in (table, written, endOfFile, seek, withoutList, after, exclude,
+                       collect, closeCollected):
             assert source.count(anchor) == 1, anchor
         mutant = Path(directory) / 'core-mutant.c'
         for name, body in mutations.items():

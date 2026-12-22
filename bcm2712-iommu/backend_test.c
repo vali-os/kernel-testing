@@ -96,6 +96,7 @@ void BCM2712UnitTests(void)
     BCM2712IommuCache_t       badCache = { 0 };
     DMAIOMMUFault_t           faults[4];
     uint32_t                  count = 99;
+    const DMAIOMMUReservedRange_t* ranges = NULL;
     void*                     space = NULL;
 
     // Refuses cached table memory pools.
@@ -161,6 +162,8 @@ void BCM2712UnitTests(void)
         (g_bcm2712Model.Units[0].Registers[BCM2712_REG_DEBUG_INFO / 4U] & ~(0xFU << 8)) | (6U << 8);
     assert(BCM2712IommuUnitCreate(&description, &unit) == OS_EOK);
     assert(BCM2712IommuUnitCreate(&description, &unit) == OS_EBUSY);
+    // The unit translates every device address up to its limit.
+    assert(DMAIOMMUUnitGetReservedRanges(unit->Base.Backend, &ranges, &count) == OS_EOK && count == 0);
     assert(BCM2712IommuUnitStart(unit) == OS_EOK);
     assert(unit->FoundState == BCM2712IommuFoundTranslating);
     assert(unit->HardwareState == BCM2712IommuUnitRead);
@@ -522,12 +525,17 @@ static void __FailOnUnexpectedDisable(void)
 
 static void __RunHooksEndToEnd(void)
 {
-    DeviceTree_t*        tree = NULL;
-    DMAIOMMURoute_t      route;
-    OSFirmwareDmaRoute_t acpiRoute;
+    const OSDmaRequester_t function = {
+        .Kind = DMA_REQUESTER_PCI, .Id = 0x0100, .PathLength = 2, .Path = { 0x10, 0x00 }
+    };
+    DeviceTree_t*          tree = NULL;
+    DMAIOMMURoute_t        route;
+    OSFirmwareDmaRoute_t   acpiRoute;
 
     BCM2712ModelBegin(false);
-    assert(ArchIommuResolvePci(0, 0x0100, &route) == OS_ENOTSUPPORTED);
+    assert(ArchIommuResolvePci(&function, &route) == OS_ENOTSUPPORTED);
+    assert(ArchIommuResolvePci(NULL, &route) == OS_EINVALPARAMS);
+    assert(ArchIommuResolvePci(&function, NULL) == OS_EINVALPARAMS);
     assert(ArchIommuResolveAcpiDevice("\\_SB_.DEV0", &acpiRoute) == OS_EOK &&
            acpiRoute.Status == OS_ENOTSUPPORTED);
     assert(ArchIommuResolveDeviceTree(0, &route) == OS_EINVALPARAMS);

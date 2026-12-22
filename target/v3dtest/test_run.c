@@ -19,6 +19,8 @@
  */
 
 #include <ddk/utils.h>
+#include <os/convert/grants.h>
+#include <os/handle.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -205,17 +207,43 @@ __ReleaseAccepted(
 }
 
 /**
+ * @brief Closes the session handle of the run, after the driver closed the
+ * session. When the close was busy or failed, the end of the handle tells the
+ * driver to end the session.
+ */
+static oserr_t
+__ReleaseSessionHandle(
+    _InOut_ struct V3dTestRun* run)
+{
+    oserr_t status;
+
+    status = OSHandleRelease(&run->SessionHandle);
+    if (status != OS_EOK) {
+        ERROR("%s: release: closing the session handle failed: %u", run->Result.Prefix, status);
+    }
+    return status;
+}
+
+/**
  * @brief Lets go of the last object the run holds, and removes it from the
- * table whatever the driver answered.
+ * table whatever the driver answered. The session handle goes with the
+ * session.
  */
 static oserr_t
 __ReleaseLast(
     _InOut_ struct V3dTestRun* run)
 {
     const struct V3dTestObject* object = &run->Held[run->HeldCount - 1U];
+    oserr_t                     handleStatus;
     oserr_t                     status;
 
     status = V3dCallRelease(run, object);
+    if (object->Kind == V3dTestObjectSession) {
+        handleStatus = __ReleaseSessionHandle(run);
+        if (status == OS_EOK) {
+            status = handleStatus;
+        }
+    }
     run->HeldCount--;
     return status;
 }
@@ -292,15 +320,56 @@ __DescribeDeviceStep(
     return OS_EOK;
 }
 
+/**
+ * @brief Imports the token of the session handle from the reply of open.
+ * @return OS_EOK, or the error, which the result names.
+ */
+static oserr_t
+__ImportSessionHandle(
+    _InOut_ struct V3dTestRun*            run,
+    _In_    const struct sys_grant_token* wireToken)
+{
+    GrantToken_t token;
+    oserr_t      status;
+
+    status = __FromSysGrantToken(wireToken, &token);
+    if (status != OS_EOK) {
+        V3dTestFail(&run->Result, V3dTestStepOpenSession, status, "the session token (export %u) is not valid: %u",
+                    wireToken->export_id, status);
+        return status;
+    }
+    status = OSHandleImport(&token, &run->SessionHandle);
+    if (status != OS_EOK) {
+        V3dTestFail(&run->Result, V3dTestStepOpenSession, status, "importing the session token (export %u) "
+                    "returned %u", wireToken->export_id, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __OpenSessionStep(
     _InOut_ struct V3dTestRun* run)
 {
-    oserr_t status;
+    struct sys_grant_token token = { 0 };
+    oserr_t                closeStatus;
+    oserr_t                status;
 
-    status = V3dCallOpen(run, V3D_TEST_FEATURES_NEEDED);
+    status = V3dCallOpen(run, V3D_TEST_FEATURES_NEEDED, &token);
     if (status != OS_EOK) {
         V3dTestFail(&run->Result, V3dTestStepOpenSession, status, "open answered %u", status);
+        return status;
+    }
+
+    // A session without its handle would stay in the driver after the
+    // program ended, so it is closed again.
+    status = __ImportSessionHandle(run, &token);
+    if (status != OS_EOK) {
+        closeStatus = V3dCallClose(run);
+        if (closeStatus != OS_EOK) {
+            ERROR("%s: open-session: closing the session without a handle answered %u", run->Result.Prefix,
+                  closeStatus);
+        }
         return status;
     }
     status = __Hold(run, V3dTestObjectSession, NULL, "session");
@@ -308,7 +377,7 @@ __OpenSessionStep(
         V3dTestFail(&run->Result, V3dTestStepOpenSession, status, "the session cannot be held");
         return status;
     }
-    NOTICE("%s: open-session: ok", run->Result.Prefix);
+    NOTICE("%s: open-session: ok, session handle %u imported", run->Result.Prefix, run->SessionHandle.ID);
     return OS_EOK;
 }
 

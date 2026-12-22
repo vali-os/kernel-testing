@@ -47,6 +47,21 @@ probe: one thrd_sleep that must take its full length on the monotonic clock,
 with the kernel's wall clock sync inside it. Use it on AMD64 with -smp 1 and
 an image with kernel trace, where the driver starts before that sync. Without
 the option the probe result is only recorded in results.json.
+
+With --oneshot (and --edu) the image must be built with VALI_EDU_ONESHOT=ON.
+The EDU driver then checks the one-shot interrupt line on its PCI INTx pin in
+place of MSI (docs/interrupt-oneshot-design.md, stage 2). QEMU's EDU keeps the
+pin raised until its status is cleared. The run requires one line of the
+driver for each step, with the exact number of deliveries. No line of the MSI
+checks is required. Use --machine q35 on AMD64.
+
+With --oneshot and --end-with-interrupts (images with both options ON) the
+driver ends its process while the line is held and EDU still raises it. The
+runner adds an e1000 network card in a slot with the same INTx line. Its test
+driver (testing/modules/edu-next) reserves that line 60 seconds after its
+start, first as a one-shot line and then as an ordinary one, and the run
+requires that 8 interrupts of the card arrive each time, after the cleanup
+line. So the cleanup ended the hold and did not leave the line masked.
 """
 import argparse
 import json
@@ -98,6 +113,38 @@ EDU_END_LINE = 'EDU MSI end with interrupts: ending the driver'
 RELEASE_LINE = re.compile(r'InterruptReleaseProcess: process (\d+): released (\d+) groups and (\d+) bus callbacks, '
                           r'disabled (\d+) groups of other processes, (\d+) failures')
 SERIAL_TIME = re.compile(r'^(\d{9}) \[(\w+)-', re.M)
+
+# The lines of the one-shot EDU driver (testing/modules/edu/oneshot.c), in this
+# order. The numbers are what the driver counted, so each line passes only with
+# the count that the design asks for.
+EDU_ONESHOT_STEPS = (
+    'EDU one-shot step 1: deliveries=1 status=0x1 while held',
+    'EDU one-shot step 2: deliveries=1 status=0x0 after the acknowledge',
+    'EDU one-shot step 3: causes=64 deliveries=64',
+    'EDU one-shot step 4: causes=1 deliveries=2 with an early acknowledge',
+    'EDU one-shot step 5: answer=0 deliveries=0 with nothing held',
+    'EDU one-shot step 6: causes=2 events=2 with the default handler',
+)
+EDU_ONESHOT_PASS = 'EDU one-shot self-test: PASS'
+EDU_ONESHOT_LINE = re.compile(r'EDU one-shot reserved: line=(-?\d+) pin=(-?\d+) flags=0x([0-9a-f]+) '
+                              r'handler=(driver|default)')
+EDU_ONESHOT_END_LINE = 'EDU one-shot end with interrupts: ending the driver'
+EDU_ONESHOT_END = re.compile(EDU_ONESHOT_END_LINE + r' with line=(-?\d+) held, status=0x1')
+
+# The driver of the next device on the EDU line (testing/modules/edu-next). It
+# raises 8 interrupts on the line reserved with INTERRUPT_ONESHOT (0x10), and 8
+# on the line reserved again without flags. The slots of the two devices differ by 4, which gives
+# them the same INTx line on every machine used here.
+NEXT_USER_RESERVED = 'EDU next user: reserved line='
+NEXT_USER_DELIVERED = re.compile(r'EDU next user: line=(-?\d+) flags=0x([0-9a-f]+) deliveries=(\d+)')
+NEXT_USER_PASS = 'EDU next user self-test: PASS'
+NEXT_USER_FAILED = 'EDU next user self-test: FAILED'
+NEXT_USER_ROUNDS = (('10', '8'), ('0', '8'))
+EDU_SLOT = 0x10
+NEXT_USER_SLOT = EDU_SLOT + 4
+
+# INTERRUPT_ACPICONFORM_TRIGGERMODE of os/types/interrupt.h: a level line.
+ACPI_CONFORM_LEVEL = 0x2
 
 # deviced's lines for the exit of the EDU driver (services/deviced): the exit
 # event of processd handled (__DriverExitJob in core/drivers.c), the PCI side
@@ -156,9 +203,12 @@ def check_sleep_probe(text):
     return result
 
 
-def __check_driver_exit(text, end, problems):
+def __check_driver_exit(text, end, problems, oneshot):
     """deviced's side of the end of the EDU driver, from position end on.
-    Adds each problem to problems and returns the lines found."""
+    The one-shot driver holds no MSI reservation and no DMA context, so its
+    cleanup releases no message and stops no DMA. Adds each problem to
+    problems and returns the lines found."""
+    msi = 'unused' if oneshot else 'released'
     exits = list(DRIVER_EXIT_LINE.finditer(text, end))
     pci = list(PCI_LOST_LINE.finditer(text, end))
     unbound = list(DEVICE_LOST_LINE.finditer(text, end))
@@ -169,16 +219,17 @@ def __check_driver_exit(text, end, problems):
         return found
     if exits[0][4] != '1':
         problems.append('the EDU driver should have one device: ' + exits[0][0])
-    if len(pci) != 1 or pci[0].groups() != ('off', 'released', 'unused'):
-        problems.append('expected one PCI cleanup line with bus mastering off and MSI released, found '
+    if len(pci) != 1 or pci[0].groups() != ('off', msi, 'unused'):
+        problems.append(f'expected one PCI cleanup line with bus mastering off and MSI {msi}, found '
                         + str([match[0] for match in pci]))
-    # The driver ends with its DMA context open, so the kernel asks deviced to
+    # The MSI driver ends with its DMA context open, so the kernel asks deviced to
     # stop its recovery group, which is the EDU function alone. The PCI bus
     # turns its bus mastering off, and the lease is released after the stop.
     stops = list(PCI_STOP_LINE.finditer(text, end))
     found['stop'] = stops[0][0] if stops else None
-    if len(stops) != 1:
-        problems.append(f'expected one __PciStopDma line for the EDU function, found {len(stops)}')
+    expected_stops = 0 if oneshot else 1
+    if len(stops) != expected_stops:
+        problems.append(f'expected {expected_stops} __PciStopDma lines for the EDU function, found {len(stops)}')
     kept = [marker for marker in GUARDS_KEPT_MARKERS if marker in text[end:]]
     if kept:
         problems.append('a lease or the bus guards were kept: ' + ', '.join(kept))
@@ -270,7 +321,56 @@ def build_disk_touch_image(build, output, arch, seconds, mkcdk):
     return esp, disk
 
 
-def check_end_with_interrupts(text):
+def check_oneshot(text):
+    """Check the steps of the one-shot EDU driver.
+
+    Requires each step line exactly once and in order, then the PASS line. The
+    driver must have reserved one level line twice: first with its own fast
+    handler, then with the default handler of the kernel. Returns that line
+    with its trigger flags, and the problems found.
+    """
+    problems = []
+    position = 0
+    for step in EDU_ONESHOT_STEPS + (EDU_ONESHOT_PASS,):
+        if text.count(step) != 1:
+            problems.append(f'expected one line "{step}", found {text.count(step)}')
+            continue
+        if text.find(step) < position:
+            problems.append(f'out of order: "{step}"')
+        position = text.find(step)
+    reserved = [match.groups() for match in EDU_ONESHOT_LINE.finditer(text)]
+    if [handler for *_, handler in reserved] != ['driver', 'default'] or reserved[0][:3] != reserved[1][:3]:
+        problems.append(f'expected one line reserved with the driver\'s and then the default handler, found {reserved}')
+    elif not int(reserved[0][2], 16) & ACPI_CONFORM_LEVEL:
+        problems.append(f'the line is not described as a level line: {reserved[0]}')
+    return {'line': int(reserved[0][0]) if reserved else None,
+            'trigger_flags': int(reserved[0][2], 16) if reserved else None, 'problems': problems}
+
+
+def check_next_user(text):
+    """Check that the EDU line works again after its driver ended with it held.
+
+    The next driver of the line must reserve it after the kernel's cleanup
+    line, on the line that the EDU driver named last, and must see every
+    interrupt that it raises, as a one-shot line and as an ordinary one. A
+    line that the cleanup left masked or held delivers none. Returns the line
+    and flags with the deliveries of each round, and the problems found.
+    """
+    problems = []
+    ended = EDU_ONESHOT_END.search(text)
+    release = RELEASE_LINE.search(text, ended.end()) if ended else None
+    if release is None:
+        return {'problems': ['no cleanup line after the EDU driver ended with its line held']}
+    if text.find(NEXT_USER_RESERVED) < release.start():
+        problems.append('the next driver did not reserve the line after the cleanup of the EDU driver')
+    rounds = [match.groups() for match in NEXT_USER_DELIVERED.finditer(text)]
+    expected = [(ended[1], *values) for values in NEXT_USER_ROUNDS]
+    if rounds != expected:
+        problems.append(f'expected (line, flags, deliveries) {expected} for the next driver, found {rounds}')
+    return {'rounds': rounds, 'problems': problems}
+
+
+def check_end_with_interrupts(text, oneshot=False):
     """Check the cleanup after the EDU driver ended with an enabled interrupt.
 
     Requires the driver's last line, then exactly one cleanup line of the
@@ -281,10 +381,12 @@ def check_end_with_interrupts(text):
     device: bus mastering off and the MSI reservation released on the PCI
     side, the EDU function stopped by turning its bus mastering off, and the
     device unbound with its requests returned and its DMA lease released.
-    Returns the measured times and the problems found.
+    With oneshot, the driver is the one-shot EDU driver, which ends with its
+    line held and has no message and no DMA. Returns the measured times and
+    the problems found.
     """
     problems = []
-    end = text.find(EDU_END_LINE)
+    end = text.find(EDU_ONESHOT_END_LINE if oneshot else EDU_END_LINE)
     if end < 0:
         return {'problems': ['the EDU driver never ended with an enabled interrupt']}
     end = text.rfind('\n', 0, end) + 1
@@ -303,7 +405,7 @@ def check_end_with_interrupts(text):
     later = [position for position in times if position > release_line]
     if not later:
         problems.append('no log line after the cleanup line')
-    deviced = __check_driver_exit(text, end, problems)
+    deviced = __check_driver_exit(text, end, problems, oneshot)
     return {'process': int(release[1]), 'driver_end_ms': times[end][0], 'deviced': deviced,
             'cleanup_ms': times[release_line][0], 'cleanup_delay_ms': times[release_line][0] - times[end][0],
             'lines_after_cleanup': len(later), 'problems': problems}
@@ -332,6 +434,22 @@ def check_lpi_reuse(text, devices):
     return {f'{key[0]}:{key[1]}:{key[2]}': values for key, values in sorted(lpis.items())}, problems
 
 
+def split_guest_errors(errors):
+    """Read QEMU's guest error log and return the lines of its ITS and GICv3
+    model, and the lines of other devices."""
+    lines = errors.read_text(errors='replace').splitlines() if errors.exists() else []
+    return ([line for line in lines if GIC_ERROR.match(line)],
+            [line for line in lines if not GIC_ERROR.match(line)])
+
+
+def check_gic_errors(errors):
+    """Check only that QEMU's ITS and GICv3 model wrote no guest error, for a
+    run whose self-test uses no message interrupt."""
+    gic, other = split_guest_errors(errors)
+    return {'gic_errors': gic, 'other_guest_errors': other,
+            'problems': ['QEMU\'s ITS or GICv3 model refused the kernel: ' + '; '.join(gic[:5])] if gic else []}
+
+
 def check_its_delivery(text, modes, errors):
     """Check that each self-test mode used a controller of the ITS on ARM64.
 
@@ -345,8 +463,7 @@ def check_its_delivery(text, modes, errors):
     functions = {int(match[3]): (int(match[1]), int(match[2])) for match in ITS_FUNCTION_LINE.finditer(text)}
     mapped = {(int(match[1]), int(match[2])) for match in ITS_DEVICE_MAPPED_LINE.finditer(text)}
     selections = [(int(match[1]), match[2], int(match[3])) for match in PCI_IRQ_LINE.finditer(text)]
-    lines = errors.read_text(errors='replace').splitlines() if errors.exists() else []
-    gic = [line for line in lines if GIC_ERROR.match(line)]
+    gic, other = split_guest_errors(errors)
     problems = [f'no {mode} selection on a controller of the ITS' for mode in modes
                 if not any(mode == selected and controller in functions and functions[controller] in mapped
                            for _, selected, controller in selections)]
@@ -358,7 +475,7 @@ def check_its_delivery(text, modes, errors):
         problems.append('QEMU\'s ITS or GICv3 model refused the kernel: ' + '; '.join(gic[:5]))
     return {'its_functions': {str(key): value for key, value in functions.items()},
             'its_mapped': sorted(mapped), 'selections': selections, 'event_lpis': lpis, 'gic_errors': gic,
-            'other_guest_errors': [line for line in lines if not GIC_ERROR.match(line)], 'problems': problems}
+            'other_guest_errors': other, 'problems': problems}
 
 
 def main():
@@ -379,6 +496,11 @@ def main():
     parser.add_argument('--end-with-interrupts', action='store_true',
                         help='With --edu, require the kernel cleanup after the EDU driver ended with an '
                              'enabled interrupt (VALI_EDU_END_WITH_INTERRUPTS=ON images)')
+    parser.add_argument('--oneshot', action='store_true',
+                        help='With --edu, require the one-shot interrupt line self-test on the INTx pin of EDU '
+                             '(VALI_EDU_ONESHOT=ON images)')
+    parser.add_argument('--machine', choices=['pc', 'q35'], default='pc',
+                        help='AMD64: the QEMU machine')
     parser.add_argument('--disk-after-exit', action='store_true',
                         help='With --end-with-interrupts, build an image from --build with the disk check of '
                              'testing/target/disktouch, and require that the disk on the PCI host of EDU '
@@ -408,6 +530,12 @@ def main():
         parser.error('--intx requires --disk to exercise storage interrupts')
     if args.end_with_interrupts and not args.edu:
         parser.error('--end-with-interrupts requires --edu')
+    if args.oneshot and not args.edu:
+        parser.error('--oneshot requires --edu')
+    if args.oneshot and (args.sleep_probe or args.disk_after_exit):
+        parser.error('--sleep-probe and --disk-after-exit need the MSI self-test, not --oneshot')
+    if args.arch == 'arm64' and args.machine != 'pc':
+        parser.error('--machine q35 requires AMD64')
     if args.sleep_probe and not args.edu:
         parser.error('--sleep-probe requires --edu')
     if args.disk_after_exit:
@@ -437,7 +565,7 @@ def main():
                    '-d', 'guest_errors', '-D', str(errors.resolve())]
         esp_device = 'virtio-blk-pci,drive=esp,bootindex=1'
     else:
-        machine = ['-machine', 'pc,hpet=off' if args.no_hpet else 'pc']
+        machine = ['-machine', args.machine + (',hpet=off' if args.no_hpet else '')]
         esp_device = 'ide-hd,drive=esp,bootindex=1'
     command = [str(args.qemu)] + machine + ['-accel', 'tcg', '-smp', str(args.smp),
                '-m', '1024', '-display', 'none', '-monitor', 'none', '-net', 'none',
@@ -449,7 +577,12 @@ def main():
     if args.disk:
         command += ['-drive', f'if=none,id=osdisk,format=raw,snapshot=on,file={args.disk.resolve().as_posix()}',
                     '-device', 'virtio-blk-pci,drive=osdisk' + (',vectors=0' if args.intx else '')]
-    if args.edu:
+    if args.oneshot:
+        command += ['-device', f'edu,addr={EDU_SLOT:#x}']
+        if args.end_with_interrupts:
+            # Without its option ROM the firmware leaves the card alone.
+            command += ['-device', f'e1000,addr={NEXT_USER_SLOT:#x},romfile=']
+    elif args.edu:
         # The DMA message of --end-with-interrupts comes from a buffer above
         # EDU's default 28-bit DMA limit (RAM starts at 1 GiB on QEMU virt).
         command += ['-device', 'edu,dma_mask=0xffffffffffffffff' if args.end_with_interrupts else 'edu']
@@ -500,6 +633,7 @@ def main():
                 if any(marker in text for marker in ('Interrupt allocation self-test FAILED',
                         'DebugPanic(', 'MSSync timeout', 'did not complete startup',
                         'EDU MSI self-test: FAILED', 'ROCKER MSI-X self-test: FAILED',
+                        'EDU one-shot self-test: FAILED', NEXT_USER_FAILED,
                         WALL_CLOCK_DEADLINE_MARKER)):
                     if debug:
                         monitor({'execute': 'stop'})
@@ -553,9 +687,14 @@ def main():
                               ('OnEvent interrupt status=0x1' in text and
                                'VirtioSplitQueuePoll queue=' in text))
                 # The EDU driver prints its claim lines before its PASS line.
-                claims = {line: line in text for line in EDU_CLAIM_LINES[args.arch]} if args.edu else {}
+                # The one-shot driver has no claims.
+                claims = ({line: line in text for line in EDU_CLAIM_LINES[args.arch]}
+                          if args.edu and not args.oneshot else {})
+                edu_pass = EDU_ONESHOT_PASS if args.oneshot else 'EDU MSI self-test: PASS'
                 ready = (kernel_ready and intx_ready and len(online) == args.smp - 1 and
-                        (not args.edu or 'EDU MSI self-test: PASS' in text) and all(claims.values()) and
+                        (not args.edu or edu_pass in text) and all(claims.values()) and
+                        # The next driver of the EDU line waits on purpose.
+                        (not (args.oneshot and args.end_with_interrupts) or NEXT_USER_PASS in text) and
                         (not args.rocker or 'ROCKER MSI-X self-test: PASS' in text) and
                         args.require in text and
                         # The disk check waits on purpose, so its result line
@@ -569,25 +708,32 @@ def main():
                     print(f'SMP={args.smp}: all boot milestones reached; observing for 40 seconds', flush=True)
                 if ready and time.monotonic() - ready_since >= 40:
                     its = None
-                    if args.arch == 'arm64':
+                    if args.arch == 'arm64' and args.oneshot:
+                        its = check_gic_errors(errors)
+                    elif args.arch == 'arm64':
                         modes = (['MSI'] if args.edu else []) + (['MSI-X'] if args.rocker else [])
                         its = check_its_delivery(text, modes, errors)
-                    ended = check_end_with_interrupts(text) if args.end_with_interrupts else None
+                    ended = check_end_with_interrupts(text, args.oneshot) if args.end_with_interrupts else None
+                    oneshot = check_oneshot(text) if args.oneshot else None
+                    next_user = check_next_user(text) if args.oneshot and args.end_with_interrupts else None
                     touched = check_disk_after_exit(text) if args.disk_after_exit else None
-                    probe = check_sleep_probe(text) if args.edu else None
+                    probe = check_sleep_probe(text) if args.edu and not args.oneshot else None
                     probe_failed = args.sleep_probe and bool(probe['problems'])
                     result = {'pass': ((its is None or not its['problems']) and
                                        (ended is None or not ended['problems']) and
+                                       (oneshot is None or not oneshot['problems']) and
+                                       (next_user is None or not next_user['problems']) and
                                        (touched is None or not touched['problems']) and not probe_failed),
                               'end_with_interrupts': ended,
+                              'oneshot': oneshot, 'next_user': next_user,
                               'disk_after_exit': touched,
                               'sleep_probe': probe,
-                              'arch': args.arch, 'its': its, 'edu_claims': claims,
+                              'arch': args.arch, 'machine': machine[1], 'its': its, 'edu_claims': claims,
                               'edu_stale_message': next((match[1] for match in EDU_STALE_MESSAGE.finditer(text)),
                                                         None),
                               'cpus': args.smp,
                               'kernel_selftest': args.kernel_selftest,
-                              'edu_msi': args.edu, 'rocker_msix': args.rocker,
+                              'edu_msi': args.edu and not args.oneshot, 'rocker_msix': args.rocker,
                               'forced_intx': args.intx,
                               'intx_callbacks': text.count('OnEvent interrupt status=0x1'),
                               'virtio_completions': text.count('VirtioSplitQueuePoll queue='),
@@ -597,6 +743,8 @@ def main():
                     if not result['pass']:
                         raise RuntimeError(f"Checks failed: ITS {its and its['problems']}, "
                                            f"end with interrupts {ended and ended['problems']}, "
+                                           f"one-shot {oneshot and oneshot['problems']}, "
+                                           f"next user {next_user and next_user['problems']}, "
                                            f"disk after exit {touched and touched['problems']}, "
                                            f"sleep probe {probe and probe['problems']}")
                     return

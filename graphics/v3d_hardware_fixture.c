@@ -78,7 +78,7 @@ V3dHwStartPrepared(
     info.MaxContextsPerSession = 2;
     info.Resources = fixture->Setup.Limits;
     callbacks = GraphicsV3dBackendCallbacks(fixture->Backend);
-    assert(GraphicsServiceCreate(&info, &callbacks, &fixture->Service) == OS_EOK);
+    assert(GraphicsServiceCreate(&info, &callbacks, GraphicsHandleHostOps(), &fixture->Service) == OS_EOK);
     hardware = GraphicsV3dBackendHardware(fixture->Backend);
     assert(GraphicsV3dCreate(&hardware, &fixture->Extension) == OS_EOK);
     GraphicsTestOpenClient(fixture->Service, 1, &fixture->Clients[0]);

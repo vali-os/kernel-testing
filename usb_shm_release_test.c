@@ -2,6 +2,7 @@
 #include "../modules/serial/usb/common/hci.h"
 #define UsbManagerGetController __UnusedGetController
 #include "../modules/serial/usb/common/manager.c"
+#include "usb_pipe_none.inc"
 #undef UsbManagerGetController
 #include "../modules/serial/usb/common/transfer/transfer.c"
 #include "../librt/libds/list.c"

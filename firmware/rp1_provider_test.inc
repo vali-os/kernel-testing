@@ -271,6 +271,7 @@ __TestRp1DmaLease(void)
     struct DmPublicationGroup group = { 0 };
     struct DmDmaLease* lease = NULL;
     struct Rp1Child* child = bus->Children;
+    DmDmaDescription_t described;
 
     parent.Host = &host;
 
@@ -281,7 +282,8 @@ __TestRp1DmaLease(void)
     __AssignDriver(child->DeviceId, 1);
     g_dmaParent = &parent;
     g_dmaNode = child->Firmware.NodeOffset;
-    // An anonymous host or unknown cache behavior must not produce a lease.
+    // Neither a description nor a refused preparation leaves a lease. An
+    // anonymous host or unknown cache behavior must not produce one.
     g_dmaHostId = UUID_INVALID;
     CHECK(DmDevicePrepareDmaForPrincipal(child->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
     g_dmaHostId = 123;
@@ -289,9 +291,10 @@ __TestRp1DmaLease(void)
     CHECK(DmDevicePrepareDmaForPrincipal(child->DeviceId, 1, &lease) == OS_ENOTSUPPORTED && lease == NULL);
     g_dmaCachePolicy = DmDmaCacheNonCoherent;
     CHECK(DmDevicePrepareDmaForPrincipal(child->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
+    CHECK(DmDeviceDescribeDma(child->DeviceId, &described) == OS_EOK && !DmDeviceDmaInUse(child->DeviceId));
     bus->State = Rp1BusRunning;
     CHECK(DmDevicePrepareDmaForPrincipal(child->DeviceId, 1, &lease) == OS_EOK);
-    CHECK(child->Resources.DmaReferences == 1);
+    CHECK(DmDeviceDmaInUse(child->DeviceId) && DmDeviceFindLocked(child->DeviceId)->DmaLeases == 1);
     CHECK(DmDmaLeaseGetDescription(lease)->DeviceId == child->DeviceId);
     // The children's DMA host is the RP1 function, so a stop of their group
     // reaches no other function of the PCI host.
@@ -301,7 +304,7 @@ __TestRp1DmaLease(void)
     CHECK(child->DeviceId != UUID_INVALID && parent.HostBusReferences != 0);
     CHECK(Rp1BusDestroy(bus) == OS_EBUSY);
     DmDmaLeaseRelease(&lease);
-    CHECK(child->Resources.DmaReferences == 0);
+    CHECK(!DmDeviceDmaInUse(child->DeviceId) && DmDeviceFindLocked(child->DeviceId)->DmaLeases == 0);
     CHECK(DmPublicationRemove(&group) == OS_EOK);
     CHECK(parent.HostBusReferences == 0);
     CHECK(group.State == DmPublicationCollecting);
@@ -309,3 +312,126 @@ __TestRp1DmaLease(void)
     g_dmaParent = NULL;
 }
 
+
+// The operations of an RP1 child with a DMA preparation that lets a stop run at
+// chosen points. The registry has counted the lease by then.
+static struct DmDeviceBusOperations g_rp1LeaseOperations;
+static struct Rp1Child*             g_rp1LeaseChild;
+static oserr_t                      g_rp1LeaseStopStatus;
+
+static void
+__Rp1LeaseStop(void)
+{
+    enum DeviceStage stage = DeviceStop;
+
+    g_rp1LeaseStopStatus = DmHandleIoctl(1, g_rp1LeaseChild->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
+        &stage, sizeof(stage));
+}
+
+// The bus grants DMA, and the stop runs before the registry continues.
+static oserr_t
+__Rp1GrantThenStop(void* context, uuid_t principal, struct DmDmaDescription* description)
+{
+    oserr_t status = g_rp1ChildBusOperations.PrepareDma(context, principal, description);
+
+    CHECK(status == OS_EOK && DmDeviceDmaInUse(g_rp1LeaseChild->DeviceId));
+    __Rp1LeaseStop();
+    return status;
+}
+
+// The stop has marked the child busy when the bus is asked. The bus refuses,
+// and the stop finds the lease counted for this request.
+static oserr_t
+__Rp1RefusedDuringStop(void* context, uuid_t principal, struct DmDmaDescription* description)
+{
+    struct DmConsumerRequestRules rules;
+    oserr_t                       status;
+
+    CHECK(DmConsumerRequestBegin(&g_rp1LeaseChild->Consumer, &g_rp1LeaseChild->Bus->Lock,
+        &g_rp1LeaseChild->Bus->Idle, __Rp1CheckBus, g_rp1LeaseChild) == OS_EOK);
+    status = g_rp1ChildBusOperations.PrepareDma(context, principal, description);
+    Rp1RequestRules(g_rp1LeaseChild, &rules);
+    g_rp1LeaseStopStatus = rules.Stage.InUse(rules.Stage.Context) ? OS_EBUSY : OS_EOK;
+    DmConsumerRequestEnd(&g_rp1LeaseChild->Consumer, &g_rp1LeaseChild->Bus->Lock, &g_rp1LeaseChild->Bus->Idle);
+    return status;
+}
+
+// Marks the child as prepared by process 1. Its plan has one entry with an
+// owner, whose token is not modelled, so the stop has nothing to call.
+static void
+__Rp1LeasePrepare(void)
+{
+    struct DmPreparation* preparation = calloc(1, sizeof(struct DmPreparation));
+
+    CHECK(preparation != NULL);
+    preparation->Principal = 1;
+    preparation->State = DmPreparationComplete;
+    g_rp1LeaseChild->Consumer.Preparation = preparation;
+}
+
+// A stop of an RP1 child against its DMA leases, with the real registry: the
+// same cases as __NativeDmaLeaseStop has for the platform bus.
+static void
+__TestRp1DmaLeaseStop(void)
+{
+    PciDevice_t                  root = { .DeviceId = 700 };
+    PciHost_t                    host = { .RootDevice = &root };
+    PciDevice_t                  parent = { .Host = &host };
+    struct Rp1Bus*               bus = __ProviderInventory(&parent);
+    struct DmPublicationGroup    group = { 0 };
+    struct FdtPlatformDependency plan = { .Kind = FdtPlatformClock };
+    struct DmDmaLease*           lease = NULL;
+    DmDevice_t*                  registered;
+
+    parent.Host = &host;
+    __ProviderParent(&group, &parent);
+    CHECK(Rp1BusPublish(bus, &parent, &group) == OS_EOK);
+    g_rp1LeaseChild = bus->Children;
+    g_rp1LeaseChild->Consumer.Plan = &plan;
+    g_rp1LeaseChild->Consumer.PlanCount = 1;
+    __AssignDriver(g_rp1LeaseChild->DeviceId, 1);
+    registered = DmDeviceFindLocked(g_rp1LeaseChild->DeviceId);
+    g_rp1LeaseOperations = g_rp1ChildBusOperations;
+    registered->Bus.Operations = &g_rp1LeaseOperations;
+    g_dmaParent = &parent;
+    g_dmaNode = g_rp1LeaseChild->Firmware.NodeOffset;
+    g_dmaHostId = 123;
+    g_dmaCachePolicy = DmDmaCacheNonCoherent;
+    bus->State = Rp1BusRunning;
+
+    // A refused preparation gives the lease back.
+    CHECK(DmDevicePrepareDmaForPrincipal(g_rp1LeaseChild->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
+    CHECK(registered->DmaLeases == 0 && registered->ActiveRequests == 0);
+    __Rp1LeasePrepare();
+    __Rp1LeaseStop();
+    CHECK(g_rp1LeaseStopStatus == OS_EOK && g_rp1LeaseChild->Consumer.Preparation == NULL);
+
+    // A stop after the grant is refused while the lease is held, and passes
+    // once it is released.
+    __Rp1LeasePrepare();
+    g_rp1LeaseOperations.PrepareDma = __Rp1GrantThenStop;
+    CHECK(DmDevicePrepareDmaForPrincipal(g_rp1LeaseChild->DeviceId, 1, &lease) == OS_EOK && lease != NULL);
+    CHECK(g_rp1LeaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&g_rp1LeaseChild->Consumer));
+    CHECK(registered->DmaLeases == 1 && registered->ActiveRequests == 0);
+    __Rp1LeaseStop();
+    CHECK(g_rp1LeaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&g_rp1LeaseChild->Consumer));
+    DmDmaLeaseRelease(&lease);
+    CHECK(registered->DmaLeases == 0);
+
+    // Both are refused when the stop marks the child busy before the bus is
+    // asked. No count stays raised, and the same stop then passes.
+    g_rp1LeaseOperations.PrepareDma = __Rp1RefusedDuringStop;
+    CHECK(DmDevicePrepareDmaForPrincipal(g_rp1LeaseChild->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
+    CHECK(g_rp1LeaseStopStatus == OS_EBUSY && DmConsumerIsPrepared(&g_rp1LeaseChild->Consumer));
+    CHECK(registered->DmaLeases == 0 && registered->ActiveRequests == 0);
+    __Rp1LeaseStop();
+    CHECK(g_rp1LeaseStopStatus == OS_EOK && g_rp1LeaseChild->Consumer.Preparation == NULL);
+
+    registered->Bus.Operations = &g_rp1ChildBusOperations;
+    g_rp1LeaseChild->Consumer.Plan = NULL;
+    g_rp1LeaseChild->Consumer.PlanCount = 0;
+    CHECK(DmPublicationRemove(&group) == OS_EOK);
+    CHECK(Rp1BusDestroy(bus) == OS_EOK);
+    g_dmaParent = NULL;
+    puts("RP1 DMA leases: a stop is refused from the count until the release, a refused preparation leaves none");
+}

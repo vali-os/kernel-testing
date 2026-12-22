@@ -63,7 +63,8 @@ typedef struct TestPost {
 
 enum TestReplyKind {
     TEST_REPLY_BIND,
-    TEST_REPLY_CONNECT
+    TEST_REPLY_CONNECT,
+    TEST_REPLY_ACCEPT
 };
 
 typedef struct TestReply {
@@ -356,8 +357,7 @@ sys_socket_connect_response(
     return __Reply(TEST_REPLY_CONNECT, result);
 }
 
-// Local accept is reachable through the operation table of the local domain,
-// but no test accepts.
+// No test accepts a connection, so only a refused accept is answered.
 int
 sys_socket_accept_response(
     _In_ struct gracht_message*  message,
@@ -367,7 +367,8 @@ sys_socket_accept_response(
     _In_ struct sys_grant_token* reference,
     _In_ struct sys_socket_info* info)
 {
-    abort();
+    CHECK(result != OS_EOK && addressCount == 0);
+    return __Reply(TEST_REPLY_ACCEPT, result);
 }
 
 /**
@@ -617,6 +618,21 @@ TestPair(
     CHECK(NetworkManagerSocketGetUnsafe(local)->Configuration.Connected == 0);
 }
 
+// A socket accepts only after a listen, and OSSocketListen refuses a datagram
+// socket. OSSocketAccept does not check the type itself, so netd has to refuse
+// the accept, with the error that OSSocketAccept gave before.
+static void
+TestAcceptWithoutListen(
+    _In_ uuid_t local,
+    _In_ uuid_t internet)
+{
+    __ClearRecords();
+    sys_socket_accept_invocation(&g_message, local);
+    CHECK(g_replyCount == 1 && g_replies[0].Kind == TEST_REPLY_ACCEPT && g_replies[0].Status == OS_ENOTSUPPORTED);
+    sys_socket_accept_invocation(&g_message, internet);
+    CHECK(g_replyCount == 2 && g_replies[1].Kind == TEST_REPLY_ACCEPT && g_replies[1].Status == OS_ENOTSUPPORTED);
+}
+
 // The final cleanup of an Internet socket closes it in the stack, and keeps
 // the socket, its subscription and its pipes until the stack releases it.
 // A local socket goes at once.
@@ -660,6 +676,7 @@ main(void)
     TestBind(local, internet);
     TestConnectSendAndOptions(local, internet);
     TestPair(local, internet);
+    TestAcceptWithoutListen(local, internet);
     TestDestroy(local, internet);
     CHECK(g_liveBuffers == 0);
     puts("Socket manager: subscriptions, Internet events, waiting destroys, bind replies and pairs passed");

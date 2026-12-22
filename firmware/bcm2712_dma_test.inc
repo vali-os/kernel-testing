@@ -115,7 +115,7 @@ __Pi5Dma(struct PlatformBus* bus, struct PlatformEntry* entry)
     CHECK(map.Ranges[0].DeviceBase == 0 && map.Ranges[0].Length == 0x28000000);
     CHECK(PlatformDescribeDma(entry, &description) == OS_EOK);
     CHECK(description.CachePolicy == DmDmaCacheNonCoherent);
-    CHECK(!memcmp(&description.Map, &map, sizeof(map)) && entry->DmaReferences == 0);
+    CHECK(!memcmp(&description.Map, &map, sizeof(map)) && !DmDeviceDmaInUse(entry->DeviceId));
 
     // The SoC name, the bus and the device's first register block restrict
     // the exception. The board name does not: the route belongs to the SoC, so

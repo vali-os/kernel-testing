@@ -88,9 +88,10 @@ their own interrupt providers.
 Native DMA begins with validated DT RAM extents and composes every ancestor's
 explicit simple-bus `dma-ranges`. Missing mappings, PCI/IOMMU paths and invalid
 RAM fail without changing output. Cache policy remains software-managed. A
-session must match the activation principal. The registry pairs successful
-PrepareDma with ReleaseDma, including commitment failure, retaining the provider
-through rollback. Native activation cannot stop while a DMA guard remains.
+session must match the activation principal. The registry counts a DMA lease
+before it calls PrepareDma and gives it back when the call fails or removal has
+started, retaining the provider throughout. Native activation cannot stop while
+a DMA lease remains.
 Drivers still use the existing kernel DMA buffer API and must halt DMA before
 closing contexts; addressability alone does not start or authorize an engine.
 

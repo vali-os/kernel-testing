@@ -14,7 +14,8 @@ __Open(
 {
     struct GraphicsSessionRef reference = { 0 };
 
-    assert(GraphicsSessionOpen(service, caller, 1, 1, 0, &reference) == OS_EOK);
+    assert(GraphicsSessionOpen(service, caller, 1, GRAPHICS_COMMON_VERSION, 0, &reference,
+        &(GrantToken_t) { 0 }) == OS_EOK);
     return reference;
 }
 
@@ -107,12 +108,19 @@ __LimitsAndReplay(void)
     struct GraphicsObjectRef secondContext;
 
     assert(GraphicsTestCreate(&backend, 8, &service) == OS_EOK);
-    assert(GraphicsSessionOpen(service, &g_first, 2, 1, 0, &unused) == OS_ENOENT);
-    assert(GraphicsSessionOpen(service, &g_first, 1, 2, 0, &unused) == OS_ENOTSUPPORTED);
-    assert(GraphicsSessionOpen(service, &g_first, 1, 1, 4, &unused) == OS_ENOTSUPPORTED);
+    assert(GraphicsSessionOpen(service, &g_first, 2, GRAPHICS_COMMON_VERSION, 0, &unused,
+        &(GrantToken_t) { 0 }) == OS_ENOENT);
+    assert(GraphicsSessionOpen(service, &g_first, 1, GRAPHICS_COMMON_VERSION + 1U, 0, &unused,
+        &(GrantToken_t) { 0 }) == OS_ENOTSUPPORTED);
+    // Version 1 had no token in the reply of open, so it is refused as well.
+    assert(GraphicsSessionOpen(service, &g_first, 1, GRAPHICS_COMMON_VERSION - 1U, 0, &unused, &(GrantToken_t) { 0 }) ==
+           OS_ENOTSUPPORTED);
+    assert(GraphicsSessionOpen(service, &g_first, 1, GRAPHICS_COMMON_VERSION, 4, &unused,
+        &(GrantToken_t) { 0 }) == OS_ENOTSUPPORTED);
     first = __Open(service, &g_first);
     second = __Open(service, &g_second);
-    assert(GraphicsSessionOpen(service, &third, 1, 1, 0, &unused) == OS_EBUSY);
+    assert(GraphicsSessionOpen(service, &third, 1, GRAPHICS_COMMON_VERSION, 0, &unused,
+        &(GrantToken_t) { 0 }) == OS_EBUSY);
     assert(unused.Slot == 0);
     assert(GraphicsContextCreate(service, &g_first, &first, 0, 0, &retry) == OS_EINVALPARAMS);
     assert(GraphicsContextCreate(service, &g_first, &first, 1, 1, &retry) == OS_ENOTSUPPORTED);
@@ -173,7 +181,8 @@ __DeferredCleanup(void)
     assert(GraphicsServiceDisconnect(service, g_first.Endpoint) == OS_EBUSY);
     assert(GraphicsSessionQuery(service, &g_first, &first, &sessionInfo) == OS_EOK);
     assert(sessionInfo.Closing && sessionInfo.ContextCount == 1);
-    assert(GraphicsSessionOpen(service, &g_first, 1, 1, 0, &unused) == OS_EBUSY);
+    assert(GraphicsSessionOpen(service, &g_first, 1, GRAPHICS_COMMON_VERSION, 0, &unused,
+        &(GrantToken_t) { 0 }) == OS_EBUSY);
     assert(GraphicsContextCreate(service, &g_first, &first, 2, 0, &unusedContext) == OS_EBUSY);
     assert(backend.LiveContexts == 2);
 
@@ -187,7 +196,8 @@ __DeferredCleanup(void)
 
     backend.BusyDestroy = true;
     assert(GraphicsServiceDestroy(service) == OS_EBUSY);
-    assert(GraphicsSessionOpen(service, &g_first, 1, 1, 0, &unused) == OS_EBUSY);
+    assert(GraphicsSessionOpen(service, &g_first, 1, GRAPHICS_COMMON_VERSION, 0, &unused,
+        &(GrantToken_t) { 0 }) == OS_EBUSY);
     backend.BusyDestroy = false;
     assert(GraphicsServiceDestroy(service) == OS_EOK);
     assert(backend.LiveContexts == 0);

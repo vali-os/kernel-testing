@@ -135,6 +135,10 @@ MUTATIONS = {
         '    if (socket->Configuration.Connecting) {\n        return OS_EINPROGRESS;\n    }',
         '    if (socket->Type != SOCK_DGRAM && socket->Configuration.Connecting) {\n'
         '        return OS_EINPROGRESS;\n    }'),
+    'an accept without a listen is taken': (
+        'socket_manager_test', SOCKETS / 'manager.c',
+        '    if (!socket->Configuration.Passive) {\n        return OS_ENOTSUPPORTED;\n    }\n'
+        '    return DomainAccept', '    return DomainAccept'),
     'sockets of two domains are paired': (
         'socket_manager_test', SOCKETS / 'manager.c',
         '    if (Socket1->DomainType != Socket2->DomainType) {', '    if (false) {'),

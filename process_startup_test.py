@@ -26,7 +26,8 @@ def main():
 struct InheritanceOptions { unsigned int Flags; int StdOutHandle; int StdInHandle; int StdErrHandle; };
 typedef struct StdioDescriptor stdio_handle_t;
 #define __IO_PRIORITY 0x8000
-stdio_handle_t* stdio_handle_get(int);
+stdio_handle_t* stdio_handle_acquire(int);
+void stdio_handle_release(stdio_handle_t*);
 void stdio_handle_set_flags(stdio_handle_t*, unsigned int);
 struct inheritance_export { uuid_t* controls; uint32_t count; uint32_t length; };
 struct sys_process_inheritance_input;
@@ -149,6 +150,8 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
         sections.Inheritance,
         sections.Header.InheritationLength
     );""", "    oserr = OS_EOK;"),
+                ("keep the use on the client descriptor",
+                 "    stdio_handle_release(handle);\n", ""),
                 ("accept too many libraries", "entries >= PROCESS_MAXMODULES",
                  "entries > PROCESS_MAXMODULES"),
             ):

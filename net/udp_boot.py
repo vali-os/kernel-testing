@@ -2,7 +2,7 @@
 
 The guest needs netd built with VALI_NET_TESTS, which adds the udptest
 service (testing/net/udp_guest.c). The link is the one of ping_boot.py: QEMU
-carries the frames of the guest's VirtIO network device over UDP on the
+carries the frames of the guest's network device (--nic) over UDP on the
 loopback interface, and this script is the host 10.0.2.2 on it. The script
 first answers the DHCP client of netd (dhcp_server.py), which gives the guest
 10.0.2.15/24. It needs no root rights and no host network setup.
@@ -268,6 +268,7 @@ def main():
     parser.add_argument("--firmware", type=Path, required=True, help="Read-only UEFI code image")
     parser.add_argument("--firmware-vars", type=Path, required=True, help="UEFI variables template")
     parser.add_argument("--arch", choices=["amd64", "arm64"], default="amd64")
+    ping_boot.add_nic_argument(parser)
     parser.add_argument("--timeout", type=int, default=240, help="Seconds to wait for the DHCP exchange and the first ARP reply")
     args = parser.parse_args()
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):

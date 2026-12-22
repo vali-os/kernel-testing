@@ -199,6 +199,9 @@ static _Atomic(unsigned int) g_spinlocksHeld;
 // Set by a test to run each time the interrupt table lock is taken, with the
 // lock held. Models a handler that starts on another CPU at that moment.
 static void (*g_tableLockAction)(void);
+// Runs when the table lock is dropped, which turns interrupts on again. An
+// interrupt that became pending under the lock is taken there.
+static void (*g_tableUnlockAction)(void);
 
 void
 SpinlockAcquireIrq(Spinlock_t* lock)
@@ -217,6 +220,9 @@ SpinlockReleaseIrq(Spinlock_t* lock)
     CHECK(g_spinlocksHeld > 0);
     g_spinlocksHeld--;
     atomic_store(&lock->Current, 0);
+    if (lock == &g_interruptTableLock && g_tableUnlockAction != NULL) {
+        g_tableUnlockAction();
+    }
 }
 
 // libds allocation hooks, used only for interrupt table leaves. A leaf may be
