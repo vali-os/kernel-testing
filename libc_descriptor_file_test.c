@@ -214,6 +214,15 @@ gracht_client_await(gracht_client_t* client, struct gracht_message_context* cont
     return 0;
 }
 
+// Every request has an answer when the wait ends.
+int
+gracht_client_get_status(gracht_client_t* client, struct gracht_message_context* context)
+{
+    (void)client;
+    (void)context;
+    return GRACHT_MESSAGE_COMPLETED;
+}
+
 // The requests for one file. Each stands for the whole wait.
 static oserr_t g_requestStatus;
 
@@ -648,9 +657,20 @@ __LookupUngetWide(int iod)
     return 0;
 }
 
+// fseek looks at the descriptor of a stream that has no flag for a seek. The seek
+// itself fails when the descriptor was closed.
+static int
+__LookupSeekAppend(int iod)
+{
+    (void)iod;
+    (void)fseeki64(g_stream, 0, SEEK_SET);
+    return 0;
+}
+
 static int (*const g_lookups[])(int iod) = {
     __LookupTty, __LookupMark, __LookupHandle, __LookupDup, __LookupSocket, __LookupControl,
-    __LookupBufferSize, __LookupGetWide, __LookupPutWide, __LookupUngetWide
+    __LookupBufferSize, __LookupGetWide, __LookupPutWide, __LookupUngetWide,
+    __LookupSeekAppend
 };
 
 static void
@@ -670,6 +690,10 @@ __TestLookups(void)
             // The buffer is there already, except for the call that allocates it.
             if (g_lookups[i] != __LookupBufferSize) {
                 io_buffer_ensure(g_stream);
+            }
+            if (g_lookups[i] == __LookupSeekAppend) {
+                stdio_handle_get(iod)->XTFlags |= __IO_APPEND;
+                g_stream->Flags &= ~_IOAPPEND;
             }
 
             if (closeAfterLookup) {

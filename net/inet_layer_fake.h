@@ -41,7 +41,6 @@ typedef struct FakeInetSocket {
     enum FakeInetSocketState State;
     enum NetInetSocketKind   Kind;
     uint64_t                 Generation;
-    uint64_t                 Client;
     uint64_t                 Key;
     NetInetPipe_t            Send;
     NetInetPipe_t            Receive;
@@ -90,7 +89,7 @@ FakeInetFind(
 
 /**
  * @brief Ends the waiting bind or connect of the socket with status, as the
- * Deliver hook of the layer does, and calls Notify with NET_INET_EVENT_RESULT.
+ * layer does, and calls Notify with NET_INET_EVENT_RESULT.
  */
 void
 FakeInetFinish(

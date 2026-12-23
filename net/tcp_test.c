@@ -62,10 +62,9 @@
 #define PSH 0x08
 #define ACK 0x10
 
-// The settings of the module in most tests. The hop limit and account are
-// unusual values, so a frame of this module is told from others.
+// The settings of the module in most tests. The hop limit is an unusual value,
+// so a frame of this module is told from others.
 #define TEST_HOP_LIMIT   33
-#define TEST_ACCOUNT     7
 #define TEST_SOCKETS     6
 #define TEST_SEGMENTS    4
 #define TEST_BACKLOG     2
@@ -97,6 +96,8 @@ static const uint8_t g_broadcastLink[NET_MAC_SIZE] = { 0xFF, 0xFF, 0xFF, 0xFF, 0
 static const uint8_t g_ourAddress[4] = { 10, 0, 0, 1 };
 static const uint8_t g_peerAddress[4] = { 10, 0, 0, 2 };
 static const uint8_t g_otherPeerAddress[4] = { 10, 0, 0, 3 };
+// A host on the link that answers no ARP request.
+static const uint8_t g_silentAddress[4] = { 10, 0, 0, 9 };
 static const uint8_t g_broadcastAddress[4] = { 255, 255, 255, 255 };
 static const uint8_t g_directedAddress[4] = { 10, 0, 0, 255 };
 
@@ -151,8 +152,7 @@ typedef struct Fixture {
     SentFrame_t       Sent[SENT_FRAMES];
     uint32_t          SentCount;
     uint32_t          Finished;
-    // While set, the adapter has no transmit slot, so the output engine
-    // parks what it gets.
+    // While set, the adapter has no transmit slot, so a send finds no room.
     bool              TxBusy;
 
     PendingSpan_t     Pending[MAX_PENDING];
@@ -452,11 +452,9 @@ TestConfig(void)
 {
     NetTcpConfig_t config = {
         .MaxSockets = TEST_SOCKETS,
-        .MaxSegments = TEST_SEGMENTS,
         .MaxSegmentsPerConnection = TEST_SEGMENTS,
         .EphemeralFirst = EPHEMERAL_FIRST,
         .EphemeralLast = EPHEMERAL_LAST,
-        .Account = TEST_ACCOUNT,
         .HopLimit = TEST_HOP_LIMIT,
         .MaxBacklog = TEST_BACKLOG,
         .RetransmitFirstNanoseconds = SECOND,
@@ -478,15 +476,17 @@ TestConfig(void)
     return config;
 }
 
-// The limit of one account in the output engine, and the MTU of the adapter.
-// A test that changes them sets them back with ResetStackSettings.
-static uint32_t g_outputPerAccount = 8;
+// The data places of the interface in the bridge, and the MTU of the adapter. A
+// test that changes them sets them back with ResetStackSettings. The bridge
+// keeps one place for each of the two other senders (ICMP and UDP), so TCP gets
+// two less than g_dataPlaces.
+static uint32_t g_dataPlaces = 16;
 static uint32_t g_adapterMtu = 1500;
 
 static void
 ResetStackSettings(void)
 {
-    g_outputPerAccount = 8;
+    g_dataPlaces = 16;
     g_adapterMtu = 1500;
 }
 
@@ -495,14 +495,10 @@ CreateStack(Fixture_t* fixture)
 {
     NetCoreConfig_t config = {
         .Bridge = {
-            .RxRecords = RX_BUFFERS, .TxRecords = 32, .TxPerInterface = 16, .TxControlReserve = 4,
+            .RxRecords = RX_BUFFERS, .TxRecords = 32, .TxPerInterface = g_dataPlaces, .TxControlReserve = 4,
             .MaxPorts = 1, .RetryNanoseconds = 1000,
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }
-        },
-        .Output = {
-            .MaxRequests = 16, .MaxBytes = 64 * 1024, .MaxPerAccount = g_outputPerAccount, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
         },
         .MaxInterfaces = 1, .MaxRoutes = 4, .MaxAddresses = 4, .MaxTimers = 32, .MaxCommands = 2,
         .SourceQuota = 16, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
@@ -830,6 +826,38 @@ IsArpRequest(const SentFrame_t* sent)
     return ReadBe16(&sent->Bytes[12]) == 0x0806;
 }
 
+// Makes the peer reachable only through a gateway whose link address is not
+// known. The next segment to the peer waits for that address.
+static void
+UseUnknownGateway(Fixture_t* fixture)
+{
+    NetRoute_t route = {
+        .Destination = { .Family = NET_FAMILY_IPV4, .Bytes = { 10, 0, 0, 2 } }, .PrefixLength = 32,
+        .Interface = fixture->Interface, .HasNextHop = true,
+        .NextHop = { .Family = NET_FAMILY_IPV4, .Bytes = { 10, 0, 0, 9 } }
+    };
+
+    CHECK_OK(NetRouteTableAdd(NetCoreGetRoutes(fixture->Core), &route));
+}
+
+// Checks that the only new frame asks for the gateway, and reports it as sent.
+static void
+TakeGatewayRequest(Fixture_t* fixture)
+{
+    CHECK(fixture->SentCount == 1 && IsArpRequest(&fixture->Sent[0]));
+    ClearSent(fixture);
+}
+
+// The gateway answers with the link address of the peer, which the checks of
+// sent segments expect.
+static void
+AnswerGateway(Fixture_t* fixture)
+{
+    uint8_t frame[MAX_FRAME];
+
+    Offer(fixture, frame, MakeArp(frame, g_ourLink, 2, g_peerLink, g_silentAddress, g_ourLink, g_ourAddress));
+}
+
 /**
  * The stack.
  */
@@ -926,11 +954,9 @@ Stop(Fixture_t* fixture)
     stats = Stats(fixture);
     CHECK(stats.Received == stats.Accepted + DroppedTotal(&stats));
     CHECK(stats.SegmentsAccepted == stats.SegmentsCompleted + stats.SegmentsFailed + stats.SegmentsInFlight);
-    // Every segment record that holds no segment is back on the free list.
-    CHECK(fixture->Tcp->FreeSegments.Count + stats.SegmentsInFlight == fixture->Tcp->Config.MaxSegments);
     CHECK_OK(NetCoreShutdown(fixture->Core));
+    CHECK(Stats(fixture).SegmentsInFlight == 0);
     CHECK(BuffersInFlight(fixture) == 0);
-    CHECK(NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
     CHECK_OK(NetCoreDestroy(fixture->Core));
     free(fixture);
 }
@@ -1512,29 +1538,27 @@ TestAddChecks(void)
     CHECK_STATUS(OS_EINVALPARAMS, NetTcpAdd(&services, ipv4, NULL, &tcp));
     CHECK_STATUS(OS_EINVALPARAMS, NetTcpAdd(&services, ipv4, &config, NULL));
     // Each setting out of its range.
-    for (i = 0; i < 21; i++) {
+    for (i = 0; i < 19; i++) {
         config = TestConfig();
         switch (i) {
-            case 0: config.MaxSegments = 0; break;
-            case 1: config.HopLimit = 0; break;
-            case 2: config.MaxBacklog = 0; break;
-            case 3: config.RetransmitMinNanoseconds = 0; break;
-            case 4: config.RetransmitMinNanoseconds = 2 * SECOND; break;
-            case 5: config.RetransmitMaxNanoseconds = SECOND / 2; break;
-            case 6: config.DelayedAckNanoseconds = 0; break;
-            case 7: config.TimeWaitNanoseconds = 0; break;
-            case 8: config.FinWait2Nanoseconds = 0; break;
-            case 9: config.IncomingNanoseconds = 0; break;
-            case 10: config.InitialWindowSegments = 0; break;
-            case 11: config.RepliesPerSecond = 0; break;
-            case 12: config.RepliesPerSecond = 1000000001; break;
-            case 13: config.ReplyBurst = 0; break;
-            case 14: config.MaxSockets = 0; break;
-            case 15: config.MaxSegmentsPerConnection = 0; break;
-            case 16: config.MaxSegmentsPerConnection = config.MaxSegments + 1; break;
-            case 17: config.MinSendMss = 0; break;
-            case 18: config.RetransmitFallbackNanoseconds = config.RetransmitMinNanoseconds - 1; break;
-            case 19: config.RetransmitFallbackNanoseconds = config.RetransmitMaxNanoseconds + 1; break;
+            case 0: config.HopLimit = 0; break;
+            case 1: config.MaxBacklog = 0; break;
+            case 2: config.RetransmitMinNanoseconds = 0; break;
+            case 3: config.RetransmitMinNanoseconds = 2 * SECOND; break;
+            case 4: config.RetransmitMaxNanoseconds = SECOND / 2; break;
+            case 5: config.DelayedAckNanoseconds = 0; break;
+            case 6: config.TimeWaitNanoseconds = 0; break;
+            case 7: config.FinWait2Nanoseconds = 0; break;
+            case 8: config.IncomingNanoseconds = 0; break;
+            case 9: config.InitialWindowSegments = 0; break;
+            case 10: config.RepliesPerSecond = 0; break;
+            case 11: config.RepliesPerSecond = 1000000001; break;
+            case 12: config.ReplyBurst = 0; break;
+            case 13: config.MaxSockets = 0; break;
+            case 14: config.MaxSegmentsPerConnection = 0; break;
+            case 15: config.MinSendMss = 0; break;
+            case 16: config.RetransmitFallbackNanoseconds = config.RetransmitMinNanoseconds - 1; break;
+            case 17: config.RetransmitFallbackNanoseconds = config.RetransmitMaxNanoseconds + 1; break;
             default: config.EphemeralFirst = 0; break;
         }
         CHECK_STATUS(OS_EINVALPARAMS, NetTcpAdd(&services, ipv4, &config, &tcp));
@@ -2108,7 +2132,12 @@ TestSynWaitsForArp(void)
     for (i = 0; i < fixture->SentCount; i++) {
         syns += IsArpRequest(&fixture->Sent[i]) ? 0 : 1;
     }
-    CHECK(syns == 1);
+    CHECK(syns == 1 && Record(fixture, &socket.Ref)->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED);
+    // Once it has left, the next deadline sends a second one.
+    ClearSent(fixture);
+    CHECK(Record(fixture, &socket.Ref)->NeighborWait == NET_TCP_NEIGHBOR_WAIT_NONE);
+    Advance(fixture, 2 * SECOND);
+    CHECK(fixture->SentCount == 1 && fixture->Sent[0].Bytes[TCP_START + 13] == SYN);
     Stop(fixture);
 }
 
@@ -2135,37 +2164,28 @@ TestSynHostUnreachable(void)
     Stop(fixture);
 }
 
+// A SYN that finds no room is not on its way. It counts as lost, and its
+// deadline sends it again.
 static void
 TestSynRefused(void)
 {
-    NetTcpConfig_t config = TestConfig();
-    Fixture_t*     fixture;
-    TestSocket_t   first;
-    TestSocket_t   second;
-    NetAddress_t   other = V4(g_otherPeerAddress);
-    NetAddress_t   peer = V4(g_peerAddress);
+    Fixture_t*      fixture = Start();
+    TestSocket_t    socket;
+    NetAddress_t    peer = V4(g_peerAddress);
+    NetTcpRecord_t* record;
 
-    // One segment record: the second SYN finds none and counts as lost.
-    config.MaxSegments = 1;
-    config.MaxSegmentsPerConnection = 1;
-    fixture = StartWith(&config, true);
-    OpenSocket(fixture, &first);
-    OpenSocket(fixture, &second);
-    CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &first.Ref, &other, PEER_PORT, fixture->Now));
-    ClearSent(fixture);
-    CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &second.Ref, &peer, PEER_PORT, fixture->Now));
+    OpenSocket(fixture, &socket);
+    record = Record(fixture, &socket.Ref);
+    fixture->TxBusy = true;
+    CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &socket.Ref, &peer, PEER_PORT, fixture->Now));
     CHECK(fixture->SentCount == 0 && Stats(fixture).SegmentsRefused == 1);
-    CHECK(State(fixture, &second) == NET_TCP_STATE_SYN_SENT);
-    // The first connect gives up its record, and the retransmission of the
-    // second sends its SYN.
-    CHECK_OK(NetTcpSocketClose(fixture->Tcp, &first.Ref, NET_TCP_CLOSE_ORDERLY, fixture->Now));
-    EndPass(fixture);
-    ClearSent(fixture);
+    CHECK(Stats(fixture).SegmentsAccepted == 0 && Stats(fixture).SegmentsInFlight == 0);
+    CHECK(record->SegmentsInFlight == 0 && record->TimedSince == NET_TIME_NONE);
+    CHECK(State(fixture, &socket) == NET_TCP_STATE_SYN_SENT);
+    fixture->TxBusy = false;
     Advance(fixture, SECOND);
-    // The neighbor cache still asks for 10.0.0.3 once more.
-    CHECK(fixture->SentCount >= 1);
-    CHECK(fixture->Sent[fixture->SentCount - 1].Bytes[TCP_START + 13] == SYN);
-    CHECK(ReadBe16(&fixture->Sent[fixture->SentCount - 1].Bytes[12]) == 0x0800);
+    CHECK(fixture->SentCount == 1 && fixture->Sent[0].Bytes[TCP_START + 13] == SYN);
+    CHECK(Stats(fixture).SegmentsAccepted == 1 && record->SegmentsInFlight == 1);
     Stop(fixture);
 }
 
@@ -2183,12 +2203,14 @@ TestCloseSynSent(void)
     CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &socket.Ref, &peer, PEER_PORT, fixture->Now));
     CHECK_OK(NetTcpSocketGetTuple(fixture->Tcp, &socket.Ref, &tuple));
     ClearSent(fixture);
-    // The SYN that waits for ARP is cancelled with the record.
+    // The record is free at once. The SYN that waits for ARP still leaves.
     CHECK_OK(NetTcpSocketClose(fixture->Tcp, &socket.Ref, NET_TCP_CLOSE_ORDERLY, fixture->Now));
     EndPass(fixture);
-    CHECK(Stats(fixture).SegmentsInFlight == 0 && Stats(fixture).SegmentsFailed == 1);
+    CHECK(Stats(fixture).Sockets == 0 && Stats(fixture).SegmentsInFlight == 1);
     AnswerArp(fixture);
-    CHECK(fixture->SentCount == 0);
+    CHECK(fixture->SentCount == 1 && fixture->Sent[0].Bytes[TCP_START + 13] == SYN);
+    ClearSent(fixture);
+    CHECK(Stats(fixture).SegmentsInFlight == 0 && Stats(fixture).SegmentsCompleted == 1);
     CHECK(socket.EventCount == 0);
     // A late SYN-ACK finds no record and gets a reset.
     segment = (PeerSegment_t) {
@@ -2494,8 +2516,8 @@ TestRepeatedSynInSynReceived(void)
     CHECK(State(fixture, &child) == NET_TCP_STATE_SYN_RECEIVED && Stats(fixture).ChallengeAcks == 1);
     Stop(fixture);
 
-    // While the SYN-ACK still waits in the output engine, the same SYN adds no
-    // second request.
+    // While the SYN-ACK waits for the link address, the same SYN adds no second
+    // one.
     fixture = StartWith(&config, false);
     Listen(fixture, &listener, TEST_BACKLOG);
     SendSyn(fixture, PEER_PORT, PEER_ISN);
@@ -2512,12 +2534,12 @@ TestRepeatedSynInSynReceived(void)
     CHECK(Stats(fixture).SegmentsAccepted == 1);
     SendSyn(fixture, PEER_PORT, PEER_ISN);
     CHECK(Stats(fixture).SegmentsAccepted == 1);
-    // An acknowledgment that waits as well stands in for the next one.
+    // Neither do acknowledgments. They wait for their deadline.
     connection = (Connection_t) { .LocalPort = LISTEN_PORT, .RemotePort = PEER_PORT };
     SendOn(fixture, &connection, PEER_ISN + 100000, 0, ACK);
-    CHECK(Stats(fixture).SegmentsAccepted == 2);
+    CHECK(Record(fixture, &child.Ref)->AckDeadline == fixture->Now + 40 * MILLISECOND);
     SendOn(fixture, &connection, PEER_ISN + 100000, 0, ACK);
-    CHECK(Stats(fixture).SegmentsAccepted == 2 && Stats(fixture).Dropped[NET_TCP_DROP_SEQUENCE] == 2);
+    CHECK(Stats(fixture).SegmentsAccepted == 1 && Stats(fixture).Dropped[NET_TCP_DROP_SEQUENCE] == 2);
     Stop(fixture);
 }
 
@@ -4027,7 +4049,7 @@ TestBoundOnly(void)
 }
 
 // A SYN that waits for the link address while the SYN of the peer arrives
-// leaves as a SYN-ACK.
+// leaves as it was built. The next deadline sends the SYN-ACK.
 static void
 TestSimultaneousWhileArp(void)
 {
@@ -4056,7 +4078,7 @@ TestSimultaneousWhileArp(void)
     expected = (Expected_t) {
         .SourcePort = tuple.LocalPort, .DestinationPort = PEER_PORT,
         .Sequence = ExpectedIss(fixture, KEY_RANDOM, tuple.LocalPort, g_peerAddress, PEER_PORT, fixture->Now),
-        .Acknowledgment = PEER_ISN + 1, .Flags = SYN | ACK, .Window = SOCKET_SPACE, .Mss = OUR_MSS
+        .Flags = SYN, .Window = SOCKET_SPACE, .Mss = OUR_MSS
     };
     for (i = 0; i < fixture->SentCount; i++) {
         if (!IsArpRequest(&fixture->Sent[i])) {
@@ -4065,6 +4087,12 @@ TestSimultaneousWhileArp(void)
         }
     }
     CHECK(found == 1);
+    ClearSent(fixture);
+    Advance(fixture, SECOND);
+    expected.Acknowledgment = PEER_ISN + 1;
+    expected.Flags = SYN | ACK;
+    CHECK(fixture->SentCount == 1);
+    CheckSent(fixture, 0, &expected);
     Stop(fixture);
 }
 
@@ -4272,8 +4300,8 @@ TestHandshakeStopsRetransmit(void)
     Stop(fixture);
 }
 
-// A segment that failed while it waited for the neighbor no longer stands in:
-// the next acknowledgment and the next SYN-ACK are submitted again.
+// A SYN-ACK that failed while it waited for the neighbor no longer holds the
+// connection back: the next acknowledgment and the next SYN-ACK are sent again.
 static void
 TestFailedSegmentsSubmitAgain(void)
 {
@@ -4298,17 +4326,14 @@ TestFailedSegmentsSubmitAgain(void)
     child.Ref = incoming.Ref;
     handlers = Handlers(&child);
     CHECK_OK(NetTcpIncomingOpen(fixture->Tcp, &incoming.Ref, &handlers, fixture->Now));
-    // An acknowledgment waits with the SYN-ACK.
+    // An acknowledgment does not join the SYN-ACK on the neighbor entry.
     SendOn(fixture, &connection, PEER_ISN + 100000, 0, ACK);
-    CHECK(Stats(fixture).SegmentsAccepted == 2);
-    // The neighbor does not answer, both end, and the neighbor is no longer
-    // known to be unreachable.
+    CHECK(Stats(fixture).SegmentsAccepted == 1);
+    // The neighbor does not answer, and is no longer known to be unreachable
+    // after that.
     RunFor(fixture, 8 * SECOND);
-    CHECK(Record(fixture, &child.Ref)->AckSegment == NET_SLOT_NONE);
-    CHECK(Record(fixture, &child.Ref)->ControlSegment == NET_SLOT_NONE ||
-          fixture->Tcp->Segments[Record(fixture, &child.Ref)->ControlSegment].State == NET_TCP_SEGMENT_WAITING);
     before = Stats(fixture);
-    CHECK(before.SegmentsFailed >= 2);
+    CHECK(before.SegmentsFailed >= 1 && before.SegmentsRefused >= 1);
     SendOn(fixture, &connection, PEER_ISN + 100000, 0, ACK);
     RunFor(fixture, 2 * SECOND);
     after = Stats(fixture);
@@ -4344,42 +4369,56 @@ TestResetFromSecondAddress(void)
     Stop(fixture);
 }
 
-// Segments are charged to the account of the module: with a limit of one
-// request per account, a second SYN that would wait is refused. A refused
-// segment gives its record back, so the module still sends afterwards.
+// The status of the last segment is kept over a segment that found no room,
+// which says nothing about the peer. A connect to a host that does not answer
+// so reports the host, also when its last SYN was pushed out of the queue of
+// the neighbor.
 static void
-TestAccountAndRefusals(void)
+TestBusyKeepsStatus(void)
 {
-    NetTcpConfig_t config = TestConfig();
-    Fixture_t*     fixture;
-    TestSocket_t   sockets[2];
-    NetAddress_t   peer = V4(g_peerAddress);
-    uint32_t       i;
+    NetTcpConfig_t  config = TestConfig();
+    Fixture_t*      fixture;
+    TestSocket_t    socket;
+    Connection_t    connection;
+    NetTcpRecord_t* record;
+    NetAddress_t    peer = V4(g_peerAddress);
+    PeerSegment_t   segment = {
+        .SourcePort = PEER_PORT, .DestinationPort = 9, .Sequence = 1, .Acknowledgment = 1, .Flags = ACK,
+        .Window = PEER_WINDOW
+    };
+    uint32_t        i;
 
-    g_outputPerAccount = 1;
-    config.MaxSegments = 2;
-    config.MaxSegmentsPerConnection = 2;
-    fixture = StartWith(&config, true);
-    OpenSocket(fixture, &sockets[0]);
-    OpenSocket(fixture, &sockets[1]);
-    // The frame of the first SYN is not reported finished, so its request
-    // holds the account.
-    CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &sockets[0].Ref, &peer, PEER_PORT, fixture->Now));
-    CHECK(Stats(fixture).SegmentsAccepted == 1 && fixture->SentCount == 1);
-    CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &sockets[1].Ref, &peer, PEER_PORT, fixture->Now));
+    config.SynRetries = 3;
+    config.ReplyBurst = 4;
+    fixture = StartWith(&config, false);
+    OpenSocket(fixture, &socket);
+    record = Record(fixture, &socket.Ref);
+    CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &socket.Ref, &peer, PEER_PORT, fixture->Now));
+    // The SYNs at 1 s and 3 s end with the first try of the neighbor. The one
+    // at 7 s waits again.
+    RunFor(fixture, 7 * SECOND);
+    CHECK(record->LastSegmentStatus == OS_EHOSTUNREACHABLE);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED);
     for (i = 0; i < 4; i++) {
-        Advance(fixture, SECOND << i);
+        Send(fixture, &segment);
     }
-    CHECK(Stats(fixture).SegmentsRefused >= 4 && Stats(fixture).SegmentsAccepted == 1);
-    // Once the first connect is gone, the next SYN of the second one leaves.
-    CHECK_OK(NetTcpSocketClose(fixture->Tcp, &sockets[0].Ref, NET_TCP_CLOSE_ORDERLY, fixture->Now));
-    EndPass(fixture);
-    ClearSent(fixture);
-    Advance(fixture, 16 * SECOND);
-    CHECK(Stats(fixture).SegmentsAccepted == 2 && fixture->SentCount == 1);
-    CHECK(fixture->Sent[0].Bytes[TCP_START + 13] == SYN);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_NONE && record->SegmentsInFlight == 0);
+    CHECK(record->LastSegmentStatus == OS_EHOSTUNREACHABLE);
+    RunFor(fixture, 8 * SECOND);
+    CHECK(socket.EventCount == 1);
+    CheckEvent(&socket, 0, NET_TCP_EVENT_CONNECT_FAILED, OS_EHOSTUNREACHABLE);
     Stop(fixture);
-    ResetStackSettings();
+
+    // The same for a segment that is refused at once.
+    fixture = Start();
+    Established(fixture, &socket, &connection);
+    record = Record(fixture, &socket.Ref);
+    record->LastSegmentStatus = OS_EHOSTUNREACHABLE;
+    fixture->TxBusy = true;
+    SendText(fixture, &connection, connection.PeerNext + 10, 10, 0);
+    CHECK(Stats(fixture).SegmentsRefused == 1 && record->LastSegmentStatus == OS_EHOSTUNREACHABLE);
+    fixture->TxBusy = false;
+    Stop(fixture);
 }
 
 // A FIN gets its full retries after a SYN that was sent again.
@@ -4927,14 +4966,15 @@ TestReceiveWindowSteps(void)
     CHECK(socket.SpaceCalls == calls && socket.DataCalls == socket.SpansCalls + socket.CommitCalls);
     NetTcpOnPassEnd(fixture->Tcp, fixture->Now);
     CHECK(fixture->SentCount == 0 && socket.SpaceCalls == calls + 1 && Stats(fixture).WindowUpdates == 0);
-    // 1460 bytes read: the window opens. An acknowledgment that still waits
-    // in the output engine carries it, so no second one is submitted.
+    // 1460 bytes read: the window opens. While a segment waits for a link
+    // address, the update goes on the delayed acknowledgment deadline.
     ReadBytes(&socket, 460);
-    Record(fixture, &socket.Ref)->AckSegment = 0;
+    Record(fixture, &socket.Ref)->NeighborWait = NET_TCP_NEIGHBOR_WAIT_QUEUED;
     CHECK_OK(NetTcpSocketReceiveCredit(fixture->Tcp, &socket.Ref));
     NetTcpOnPassEnd(fixture->Tcp, fixture->Now);
     CHECK(fixture->SentCount == 0 && Record(fixture, &socket.Ref)->ReceiveWindow == 1460);
-    Record(fixture, &socket.Ref)->AckSegment = NET_SLOT_NONE;
+    CHECK(Record(fixture, &socket.Ref)->AckDeadline == fixture->Now + 40 * MILLISECOND);
+    Record(fixture, &socket.Ref)->NeighborWait = NET_TCP_NEIGHBOR_WAIT_NONE;
     NetTcpMarkPass(fixture->Tcp, socket.Ref.Slot, NET_TCP_PASS_ACK_NOW);
     NetTcpOnPassEnd(fixture->Tcp, fixture->Now);
     CheckAck(fixture, &connection, 1460);
@@ -5246,26 +5286,6 @@ TestReceiveDelayedDeadline(void)
  * Sent text and retransmission (stage T3).
  */
 
-// The settings of the tests that send: room for three connections with 4
-// data segments each.
-static NetTcpConfig_t
-DataConfig(void)
-{
-    NetTcpConfig_t config = TestConfig();
-
-    config.MaxSegments = 12;
-    config.MaxSegmentsPerConnection = 4;
-    return config;
-}
-
-static Fixture_t*
-StartData(void)
-{
-    NetTcpConfig_t config = DataConfig();
-
-    return StartWith(&config, true);
-}
-
 // An acknowledgment of the peer with a window of its choice.
 static void
 PeerAck(Fixture_t* fixture, const Connection_t* connection, uint32_t acknowledgment, uint16_t window)
@@ -5372,11 +5392,11 @@ TestSendReady(void)
 }
 
 // The first window holds 10 segments of the MSS of the peer (RFC 6928), and
-// at most 4 data segments of a connection wait in the output engine.
+// at most 4 data segments of a connection are on their way.
 static void
 TestSendFirstWindow(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -5405,7 +5425,7 @@ TestSendFirstWindow(void)
 static void
 TestSendWindowStart(void)
 {
-    NetTcpConfig_t config = DataConfig();
+    NetTcpConfig_t config = TestConfig();
     Fixture_t*     fixture;
     TestSocket_t   socket;
     TestSocket_t   listener;
@@ -5434,7 +5454,7 @@ TestSendWindowStart(void)
     ResetStackSettings();
 
     for (i = 1; i <= 2; i++) {
-        fixture = StartData();
+        fixture = Start();
         ActiveOpen(fixture, &socket, &connection);
         Advance(fixture, SECOND);
         if (i == 2) {
@@ -5448,7 +5468,7 @@ TestSendWindowStart(void)
         Stop(fixture);
     }
 
-    fixture = StartData();
+    fixture = Start();
     ActiveOpen(fixture, &socket, &connection);
     segment = On(&connection, PEER_ISN, connection.OurNext, SYN | ACK);
     segment.Mss = 20;
@@ -5470,7 +5490,7 @@ TestSendWindowStart(void)
 static void
 TestSendPeerWindow(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -5493,7 +5513,7 @@ TestSendPeerWindow(void)
 
     // A window smaller than a segment holds a small segment back also when
     // nothing is in flight.
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, 500);
     WriteBytes(&socket, 1000);
     SendReady(fixture, &socket);
@@ -5506,7 +5526,7 @@ TestSendPeerWindow(void)
 static void
 TestSendWindowGrowth(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -5544,7 +5564,7 @@ TestSendWindowGrowth(void)
 static void
 TestSendNagle(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -5567,77 +5587,105 @@ TestSendNagle(void)
     Stop(fixture);
 }
 
-// A data segment that the engine parks is copied once by Stash. Nothing more
-// is sent until it ended, and it stands in for an acknowledgment.
+// A data segment that waits for the link address of the gateway is copied once.
+// Nothing more is sent until it ended, and an acknowledgment waits for the
+// delayed acknowledgment time.
 static void
-TestSendParked(void)
+TestSendWaitsForNeighbor(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
 
     Established(fixture, &socket, &connection);
     record = Record(fixture, &socket.Ref);
-    fixture->TxBusy = true;
+    UseUnknownGateway(fixture);
     WriteBytes(&socket, 2 * PEER_MSS);
     SendReady(fixture, &socket);
-    CHECK(fixture->SentCount == 0 && record->ParkedSegment != NET_SLOT_NONE);
-    CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_PARKED && socket.SendSpansCalls == 1);
+    TakeGatewayRequest(fixture);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED && record->SegmentsInFlight == 1);
+    CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_NEIGHBOR && socket.SendSpansCalls == 1);
     CHECK(Stats(fixture).DataSegmentsCopied == 1);
-    // Text of the peer asks for an acknowledgment at once. The parked
-    // segment carries it.
+    // Text of the peer asks for an acknowledgment at once.
     SendText(fixture, &connection, connection.PeerNext + 10, 10, 0);
-    CHECK(record->AckSegment == NET_SLOT_NONE && fixture->SentCount == 0);
-    fixture->TxBusy = false;
-    Advance(fixture, MILLISECOND);
+    CHECK(fixture->SentCount == 0 && Stats(fixture).SegmentsAccepted == 3);
+    CHECK(record->AckDeadline == fixture->Now + 40 * MILLISECOND);
+    AnswerGateway(fixture);
     CHECK(fixture->SentCount == 1);
     CheckData(fixture, 0, &connection, connection.OurNext, PEER_MSS, ACK, SOCKET_SPACE);
     CHECK(socket.SendSpansCalls == 1);
-    // More bytes wait for the parked segment to end.
+    // More bytes wait for the segment to end.
     WriteBytes(&socket, 10);
     SendReady(fixture, &socket);
     CHECK(fixture->SentCount == 1 && socket.SendSpansCalls == 1);
     FinishTransmits(fixture);
-    CHECK(fixture->SentCount == 2 && socket.SendSpansCalls == 2 && record->ParkedSegment == NET_SLOT_NONE);
+    CHECK(fixture->SentCount == 2 && socket.SendSpansCalls == 2);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_NONE && record->AckDeadline == NET_TIME_NONE);
     CheckData(fixture, 1, &connection, connection.OurNext + PEER_MSS, PEER_MSS, ACK, SOCKET_SPACE);
     Stop(fixture);
 
-    // A parked segment of a connection that is reset is cancelled, and the
-    // record is not marked again by its end.
-    fixture = StartData();
+    // The connection waits until all its segments have ended. The end of one that
+    // left before sends nothing.
+    fixture = Start();
     Established(fixture, &socket, &connection);
-    fixture->TxBusy = true;
-    WriteBytes(&socket, 100);
+    record = Record(fixture, &socket.Ref);
+    WriteBytes(&socket, PEER_MSS);
     SendReady(fixture, &socket);
-    fixture->TxBusy = false;
-    CHECK_OK(NetTcpSocketClose(fixture->Tcp, &socket.Ref, NET_TCP_CLOSE_RESET, fixture->Now));
-    CHECK(fixture->Tcp->PassFirst == NET_SLOT_NONE && Stats(fixture).SegmentsInFlight == 1);
+    UseUnknownGateway(fixture);
+    WriteBytes(&socket, 2 * PEER_MSS);
+    SendReady(fixture, &socket);
+    CHECK(fixture->SentCount == 2 && record->DataSegmentsInFlight == 2);
+    ClearSent(fixture);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED && record->DataSegmentsInFlight == 1);
+    AnswerGateway(fixture);
+    FinishTransmits(fixture);
+    CHECK(fixture->SentCount == 2 && record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_NONE);
+    CheckData(fixture, 1, &connection, connection.OurNext + 2 * PEER_MSS, PEER_MSS, ACK | PSH, SOCKET_SPACE);
     Stop(fixture);
 
-    // A parked segment that is still waiting when the stack stops is
-    // cancelled.
-    fixture = StartData();
+    // A segment that waits still leaves when its connection is reset, and the
+    // reset follows it. Their ends find the record gone.
+    fixture = Start();
     Established(fixture, &socket, &connection);
-    fixture->TxBusy = true;
+    UseUnknownGateway(fixture);
     WriteBytes(&socket, 100);
     SendReady(fixture, &socket);
-    CHECK(Stats(fixture).DataSegmentsCopied == 1);
+    TakeGatewayRequest(fixture);
+    CHECK_OK(NetTcpSocketClose(fixture->Tcp, &socket.Ref, NET_TCP_CLOSE_RESET, fixture->Now));
+    CHECK(fixture->Tcp->PassFirst == NET_SLOT_NONE && Stats(fixture).SegmentsInFlight == 2);
+    AnswerGateway(fixture);
+    CHECK(fixture->SentCount == 2);
+    CheckData(fixture, 0, &connection, connection.OurNext, 100, ACK | PSH, SOCKET_SPACE);
+    CHECK(fixture->Sent[1].Bytes[TCP_START + 13] == RST);
+    ClearSent(fixture);
+    CHECK(fixture->Tcp->PassFirst == NET_SLOT_NONE && Stats(fixture).SegmentsInFlight == 0);
+    Stop(fixture);
+
+    // A segment that still waits when the stack stops is dropped.
+    fixture = Start();
+    Established(fixture, &socket, &connection);
+    UseUnknownGateway(fixture);
+    WriteBytes(&socket, 100);
+    SendReady(fixture, &socket);
+    CHECK(Stats(fixture).DataSegmentsCopied == 1 && Stats(fixture).SegmentsInFlight == 1);
     Stop(fixture);
 }
 
-// A connection that finds no segment record waits, and the end of a segment
-// of another connection lets it send. A record that ends stops waiting.
+// A connection that finds no place in the bridge waits, and the end of a
+// segment of another connection lets it send. A record that ends stops waiting.
 static void
 TestSendNoRoom(void)
 {
-    Fixture_t*      fixture = Start();
+    Fixture_t*      fixture;
     TestSocket_t    first;
     TestSocket_t    second;
     Connection_t    one;
     Connection_t    two;
     NetTcpRecord_t* record;
 
+    g_dataPlaces = 6;
+    fixture = Start();
     Established(fixture, &first, &one);
     Established(fixture, &second, &two);
     record = Record(fixture, &second.Ref);
@@ -5665,10 +5713,9 @@ TestSendNoRoom(void)
     CHECK(fixture->Tcp->RecordsBlocked == 0);
     Stop(fixture);
 
-    // The limit of one account in the output engine holds a connection back
-    // the same way.
-    g_outputPerAccount = 2;
-    fixture = StartData();
+    // A connection can use up the places itself.
+    g_dataPlaces = 4;
+    fixture = Start();
     Established(fixture, &first, &one);
     WriteBytes(&first, 4 * PEER_MSS);
     SendReady(fixture, &first);
@@ -5685,7 +5732,7 @@ TestSendNoRoom(void)
 static void
 TestSendConsume(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -5711,7 +5758,7 @@ TestSendConsume(void)
 static void
 TestSendLengthTooSmall(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -5742,7 +5789,7 @@ TestSendBrokenBuffer(void)
     uint32_t              i;
 
     for (i = 0; i < cases; i++) {
-        fixture = StartData();
+        fixture = Start();
         Established(fixture, &socket, &connection);
         status = OS_ELINKINVAL;
         WriteBytes(&socket, 100);
@@ -5772,7 +5819,7 @@ TestSendBrokenBuffer(void)
 static void
 TestSendFinAfterData(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
     uint32_t     calls;
@@ -5805,7 +5852,7 @@ TestSendFinAfterData(void)
 static void
 TestCloseWithData(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
     uint32_t     calls;
@@ -5833,7 +5880,7 @@ TestCloseWithData(void)
 static void
 TestSendDuringHandshake(void)
 {
-    Fixture_t*    fixture = StartData();
+    Fixture_t*    fixture = Start();
     TestSocket_t  socket;
     TestSocket_t  listener;
     TestSocket_t  child;
@@ -5867,7 +5914,7 @@ TestSendDuringHandshake(void)
 static void
 TestSendCarriesAck(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -5917,7 +5964,7 @@ TestSendCarriesAck(void)
 static void
 TestSendAckSequence(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -5937,7 +5984,7 @@ TestSendAckSequence(void)
 static void
 TestRetransmitFirstSegment(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -5978,7 +6025,7 @@ TestRetransmitFirstSegment(void)
 static void
 TestRetransmitGiveUp(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6015,7 +6062,7 @@ TestRetransmitGiveUp(void)
 static void
 TestRoundTripData(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6049,7 +6096,7 @@ TestRoundTripData(void)
 static void
 TestRetransmitChangedBytes(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -6070,7 +6117,7 @@ TestRetransmitChangedBytes(void)
 static void
 TestSendOncePerPass(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
     uint8_t      frame[MAX_FRAME];
@@ -6097,7 +6144,7 @@ TestSendOncePerPass(void)
 static void
 TestSendNoEventInCalls(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -6115,7 +6162,7 @@ TestSendNoEventInCalls(void)
 static void
 TestSendSequenceWrap(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6150,7 +6197,7 @@ TestSendSequenceWrap(void)
 static void
 TestReceiveCreditAfterDelayed(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
     uint32_t     calls;
@@ -6178,7 +6225,7 @@ TestReceiveCreditAfterDelayed(void)
 static void
 TestSendInCloseWait(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -6198,7 +6245,7 @@ TestSendInCloseWait(void)
 static void
 TestSendFinWindow(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -6216,7 +6263,7 @@ TestSendFinWindow(void)
 
     // Sent again after a timeout: the window of one segment takes the text,
     // and the FIN follows the acknowledgment.
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     WriteBytes(&socket, PEER_MSS);
     CHECK_OK(NetTcpSocketShutdown(fixture->Tcp, &socket.Ref, fixture->Now));
@@ -6233,7 +6280,7 @@ TestSendFinWindow(void)
     Stop(fixture);
 
     // In CLOSING the FIN is sent again like in FIN-WAIT-1.
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     CHECK_OK(NetTcpSocketShutdown(fixture->Tcp, &socket.Ref, fixture->Now));
     EndPass(fixture);
@@ -6253,7 +6300,7 @@ TestSendFinWindow(void)
 static void
 TestRetransmitSkipsAcknowledged(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6271,67 +6318,26 @@ TestRetransmitSkipsAcknowledged(void)
     Stop(fixture);
 }
 
-// Another sender of the stack: a datagram to a host whose link address is
-// not known, which waits in the output engine.
-static void
-IgnoreCompletion(void* context, uint64_t cookie, oserr_t status)
-{
-}
-
-// Fills every request of the output engine with datagrams of other senders,
-// one account each, that wait for a neighbor that never answers.
-static void
-FillEngine(Fixture_t* fixture, NetOutputRef_t* refs, uint32_t count)
-{
-    static const uint8_t data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    NetModuleServices_t  services;
-    NetOutputRequest_t   request;
-    NetPacketRef_t       packet;
-    uint32_t             i;
-
-    NetCoreGetServices(fixture->Core, &services);
-    for (i = 0; i < count; i++) {
-        packet = NET_PACKET_REF_INVALID;
-        CHECK_OK(NetPacketCreate(services.Packets, 0, &packet));
-        CHECK_OK(NetPacketAppendCopy(services.Packets, &packet, data, sizeof(data)));
-        CHECK_OK(NetPacketSeal(services.Packets, &packet));
-        memset(&request, 0, sizeof(request));
-        request.Target.Destination = V4((uint8_t[4]) { 10, 0, 0, 9 });
-        request.Protocol = 17;
-        request.Ip.HopLimit = 64;
-        request.Account = 100 + i;
-        request.Completion = IgnoreCompletion;
-        request.Cookie = i;
-        CHECK_OK(NetOutputSubmit(services.Output, &request, &packet, fixture->Now, &refs[i]));
-    }
-}
-
-// A connection that finds the output engine full of what other senders wait
-// with, while no segment of TCP is in flight, tries again at its deadline.
-// That try counts no loss.
+// A connection that finds the adapter full, while no segment of TCP is in
+// flight, tries again at its deadline. That try counts no loss.
 static void
 TestSendNoRoomDeadline(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
-    NetOutputRef_t  refs[16];
-    uint32_t        i;
 
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     record = Record(fixture, &socket.Ref);
-    FillEngine(fixture, refs, 16);
-    ClearSent(fixture);
+    fixture->TxBusy = true;
     WriteBytes(&socket, 3000);
     SendReady(fixture, &socket);
     CHECK(fixture->SentCount == 0 && record->SendBlock == NET_TCP_SEND_BLOCK_NO_ROOM);
     CHECK(record->RetransmitUse == NET_TCP_RETRANSMIT_SEGMENTS);
     CHECK(Stats(fixture).SegmentsInFlight == 0);
     CHECK(record->RetransmitDeadline == fixture->Now + 300 * MILLISECOND);
-    for (i = 0; i < 16; i++) {
-        NetOutputCancel(NetCoreGetOutput(fixture->Core), &refs[i]);
-    }
+    fixture->TxBusy = false;
     Drain(fixture);
     CHECK(fixture->SentCount == 0);
     Advance(fixture, 300 * MILLISECOND);
@@ -6344,12 +6350,12 @@ TestSendNoRoomDeadline(void)
     Stop(fixture);
 }
 
-// A deadline that fires while a data segment is parked counts a retry and
-// doubles the time, but submits nothing more.
+// A deadline that fires while a data segment waits for the link address counts a
+// retry and doubles the time, but sends nothing more.
 static void
-TestRetransmitParked(void)
+TestRetransmitWaiting(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6357,18 +6363,18 @@ TestRetransmitParked(void)
 
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     record = Record(fixture, &socket.Ref);
-    fixture->TxBusy = true;
+    UseUnknownGateway(fixture);
     WriteBytes(&socket, PEER_MSS);
     SendReady(fixture, &socket);
+    TakeGatewayRequest(fixture);
     accepted = Stats(fixture).SegmentsAccepted;
     Advance(fixture, 300 * MILLISECOND);
     CHECK(record->Retries == 1 && record->RetransmitTimeout == 600 * MILLISECOND);
     CHECK(Stats(fixture).SegmentsAccepted == accepted && fixture->SentCount == 0);
-    fixture->TxBusy = false;
-    // The window closes before the parked segment ends, so nothing can be sent
-    // again then. The deadline still runs and sends a probe.
+    // The window closes before the segment ends, so nothing can be sent again
+    // then. The deadline still runs and sends a probe.
     PeerAck(fixture, &connection, connection.OurNext, 0);
-    Advance(fixture, MILLISECOND);
+    AnswerGateway(fixture);
     CHECK(fixture->SentCount == 1);
     CheckData(fixture, 0, &connection, connection.OurNext, PEER_MSS, ACK | PSH, SOCKET_SPACE);
     CHECK(record->RetransmitDeadline != NET_TIME_NONE);
@@ -6391,7 +6397,7 @@ TestRetransmitParked(void)
 static void
 TestRetransmitZeroWindow(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6444,7 +6450,7 @@ TestRetransmitZeroWindow(void)
 static void
 TestSendPersist(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6494,7 +6500,7 @@ TestSendPersist(void)
 static void
 TestSendProbeTaken(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -6512,7 +6518,7 @@ TestSendProbeTaken(void)
     Stop(fixture);
 
     // A probe that holds the last byte carries PSH.
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     PeerAck(fixture, &connection, connection.OurNext, 0);
     WriteBytes(&socket, 1);
@@ -6529,7 +6535,7 @@ TestSendProbeTaken(void)
 static void
 TestSendProbeStale(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6553,43 +6559,37 @@ TestSendProbeStale(void)
 }
 
 // A probe obeys the same blocks as any segment: nothing leaves while a data
-// segment is parked, a full engine lets it try again at the next deadline,
-// and a send buffer that fails resets the connection.
+// segment waits for the link address, a full adapter lets it try again at the
+// next deadline, and a send buffer that fails resets the connection.
 static void
 TestSendProbeBlocked(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
-    NetOutputRef_t  refs[16];
     uint64_t        accepted;
-    uint32_t        i;
 
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     record = Record(fixture, &socket.Ref);
     PeerAck(fixture, &connection, connection.OurNext, 0);
     WriteBytes(&socket, 100);
     SendReady(fixture, &socket);
-    FillEngine(fixture, refs, 16);
-    ClearSent(fixture);
+    fixture->TxBusy = true;
     Advance(fixture, 300 * MILLISECOND);
     CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_NO_ROOM && fixture->Tcp->RecordsBlocked == 1);
     CHECK(Stats(fixture).WindowProbes == 0 && record->SendNext == connection.OurNext);
-    for (i = 0; i < 16; i++) {
-        NetOutputCancel(NetCoreGetOutput(fixture->Core), &refs[i]);
-    }
-    Drain(fixture);
-    ClearSent(fixture);
-    fixture->TxBusy = true;
+    fixture->TxBusy = false;
+    UseUnknownGateway(fixture);
     Advance(fixture, record->RetransmitDeadline - fixture->Now);
-    CHECK(record->ParkedSegment != NET_SLOT_NONE && fixture->Tcp->RecordsBlocked == 0);
-    CHECK(Stats(fixture).WindowProbes == 1 && fixture->SentCount == 0);
+    TakeGatewayRequest(fixture);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED && fixture->Tcp->RecordsBlocked == 0);
+    CHECK(Stats(fixture).WindowProbes == 1);
     accepted = Stats(fixture).SegmentsAccepted;
     Advance(fixture, record->RetransmitDeadline - fixture->Now);
-    CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_PARKED && Stats(fixture).SegmentsAccepted == accepted);
-    fixture->TxBusy = false;
-    Advance(fixture, MILLISECOND);
+    CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_NEIGHBOR && Stats(fixture).SegmentsAccepted == accepted);
+    ClearSent(fixture);
+    AnswerGateway(fixture);
     CHECK(fixture->SentCount == 1);
     CheckData(fixture, 0, &connection, connection.OurNext, 1, ACK, SOCKET_SPACE);
     ClearSent(fixture);
@@ -6605,7 +6605,7 @@ TestSendProbeBlocked(void)
 static void
 TestSendPersistAfterIdle(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
     uint32_t     i;
@@ -6631,7 +6631,7 @@ TestSendPersistAfterIdle(void)
 static void
 TestProbesUnanswered(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6672,7 +6672,7 @@ TestProbesUnanswered(void)
 static void
 TestSendSillyWindow(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6690,7 +6690,7 @@ TestSendSillyWindow(void)
     CHECK(record->RetransmitDeadline == fixture->Now + 300 * MILLISECOND);
     Stop(fixture);
 
-    fixture = StartData();
+    fixture = Start();
     ActiveOpen(fixture, &socket, &connection);
     segment = On(&connection, PEER_ISN, connection.OurNext, SYN | ACK);
     segment.Mss = PEER_MSS;
@@ -6709,7 +6709,7 @@ TestSendSillyWindow(void)
 static void
 TestSendFinProbe(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -6731,7 +6731,7 @@ TestSendFinProbe(void)
     Stop(fixture);
 
     // With text before the FIN in flight, the probe is the oldest byte.
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     WriteBytes(&socket, 100);
     CHECK_OK(NetTcpSocketShutdown(fixture->Tcp, &socket.Ref, fixture->Now));
@@ -6764,7 +6764,7 @@ SixInFlight(Fixture_t* fixture, TestSocket_t* socket, Connection_t* connection)
 static void
 TestDuplicateAckRules(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6807,7 +6807,7 @@ TestDuplicateAckRules(void)
 static void
 TestFastRetransmit(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6850,7 +6850,7 @@ TestFastRetransmit(void)
 static void
 TestFastRetransmitLongRun(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6874,13 +6874,12 @@ TestFastRetransmitLongRun(void)
     CheckData(fixture, 0, &connection, connection.OurNext + 2 * PEER_MSS, PEER_MSS, ACK, SOCKET_SPACE);
     CHECK(record->TimedSince == NET_TIME_NONE);
     ClearSent(fixture);
-    // The same holds for a repeated segment whose frame is written later,
-    // since it was parked.
-    fixture->TxBusy = true;
+    // The same holds for a repeated segment that waits for a link address.
+    UseUnknownGateway(fixture);
     PeerAck(fixture, &connection, connection.OurNext + 3 * PEER_MSS, 60000);
-    CHECK(fixture->SentCount == 0 && record->ParkedSegment != NET_SLOT_NONE);
-    fixture->TxBusy = false;
-    Advance(fixture, MILLISECOND);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED);
+    TakeGatewayRequest(fixture);
+    AnswerGateway(fixture);
     CHECK(fixture->SentCount == 1 && record->Retries == 0);
     CheckData(fixture, 0, &connection, connection.OurNext + 3 * PEER_MSS, PEER_MSS, ACK, SOCKET_SPACE);
     CHECK(record->TimedSince == NET_TIME_NONE);
@@ -6894,7 +6893,7 @@ TestFastRetransmitLongRun(void)
 static void
 TestNewReno(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6948,7 +6947,7 @@ TestNewReno(void)
 static void
 TestTimeoutRecovery(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -6981,7 +6980,7 @@ TestTimeoutRecovery(void)
 static void
 TestRestartIdle(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7029,7 +7028,7 @@ TestRestartIdle(void)
 static void
 TestSendAckBeforeCompletion(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7041,8 +7040,14 @@ TestSendAckBeforeCompletion(void)
     CHECK(fixture->SentCount == 4 && record->SendBlock == NET_TCP_SEND_BLOCK_SEGMENTS);
     PeerAck(fixture, &connection, connection.OurNext + 4 * PEER_MSS, 60000);
     CHECK(fixture->SentCount == 4 && record->SendUnacknowledged == record->SendNext);
-    CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_SEGMENTS && record->RetransmitDeadline == NET_TIME_NONE);
+    // The deadline of the block runs, in case the segments are never reported
+    // as sent.
+    CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_SEGMENTS && record->RetransmitDeadline != NET_TIME_NONE);
+    CHECK(record->RetransmitUse == NET_TCP_RETRANSMIT_SEGMENTS);
+    fixture->Now += 100 * MILLISECOND;
     FinishTransmits(fixture);
+    // What is sent now has the full time.
+    CHECK(record->RetransmitDeadline == fixture->Now + record->RetransmitTimeout);
     CHECK(fixture->SentCount == 8);
     CHECK(record->RetransmitUse == NET_TCP_RETRANSMIT_SEGMENTS);
     ClearSent(fixture);
@@ -7059,7 +7064,7 @@ TestSendAckBeforeCompletion(void)
 static void
 TestSendEndsPersist(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7083,7 +7088,7 @@ TestSendEndsPersist(void)
 static void
 TestSendProbeSize(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7106,7 +7111,7 @@ TestSendProbeSize(void)
 static void
 TestWindowOpensAfterProbe(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7137,7 +7142,7 @@ TestWindowOpensAfterProbe(void)
     CHECK(record->SendUnacknowledged == record->SendNext && fixture->SentCount == 0);
     Stop(fixture);
 
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     PeerAck(fixture, &connection, connection.OurNext, 0);
     WriteBytes(&socket, 1 + 2 * PEER_MSS);
@@ -7156,7 +7161,7 @@ TestWindowOpensAfterProbe(void)
 static void
 TestWindowOpensOnFlight(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7191,7 +7196,7 @@ TestWindowOpensOnFlight(void)
 static void
 TestWindowClosesAgain(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7201,20 +7206,26 @@ TestWindowClosesAgain(void)
     PeerAck(fixture, &connection, connection.OurNext, 0);
     WriteBytes(&socket, 100);
     SendReady(fixture, &socket);
-    fixture->TxBusy = true;
+    UseUnknownGateway(fixture);
     Advance(fixture, 300 * MILLISECOND);
-    CHECK(record->ParkedSegment != NET_SLOT_NONE);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED);
+    TakeGatewayRequest(fixture);
     PeerAck(fixture, &connection, connection.OurNext, PEER_WINDOW);
     CHECK(record->RetransmitUse == NET_TCP_RETRANSMIT_SEGMENTS);
     PeerAck(fixture, &connection, connection.OurNext, 0);
-    fixture->TxBusy = false;
-    Advance(fixture, MILLISECOND);
+    AnswerGateway(fixture);
     CHECK(fixture->SentCount == 1);
     ClearSent(fixture);
     CHECK(record->RetransmitDeadline != NET_TIME_NONE);
     Advance(fixture, record->RetransmitDeadline - fixture->Now);
     CHECK(fixture->SentCount == 1 && Stats(fixture).WindowProbes == 2);
     CheckData(fixture, 0, &connection, connection.OurNext, 1, ACK, SOCKET_SPACE);
+    // The end of the persist timer leaves the byte in flight with a deadline of
+    // its own.
+    CHECK(record->RetransmitUse == NET_TCP_RETRANSMIT_PERSIST && record->SendUnacknowledged != record->SendNext);
+    NetTcpEndPersist(fixture->Tcp, socket.Ref.Slot, fixture->Now);
+    CHECK(record->RetransmitUse == NET_TCP_RETRANSMIT_SEGMENTS && record->Retries == 0);
+    CHECK(record->RetransmitDeadline == fixture->Now + record->RetransmitTimeout);
     Stop(fixture);
 }
 
@@ -7223,7 +7234,7 @@ TestWindowClosesAgain(void)
 static void
 TestWindowOpensOnFin(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -7239,7 +7250,7 @@ TestWindowOpensOnFin(void)
     CheckData(fixture, 0, &connection, connection.OurNext, 0, ACK | FIN, SOCKET_SPACE);
     Stop(fixture);
 
-    fixture = StartData();
+    fixture = Start();
     EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
     WriteBytes(&socket, 100);
     CHECK_OK(NetTcpSocketShutdown(fixture->Tcp, &socket.Ref, fixture->Now));
@@ -7257,7 +7268,7 @@ TestWindowOpensOnFin(void)
 static void
 TestFastRetransmitFirst(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7280,7 +7291,7 @@ TestFastRetransmitFirst(void)
 static void
 TestNewRenoTwice(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7320,7 +7331,7 @@ TestNewRenoTwice(void)
 static void
 TestAvoidanceRest(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7341,7 +7352,7 @@ TestAvoidanceRest(void)
 static void
 TestZeroWindowAfterRetries(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
@@ -7366,7 +7377,7 @@ TestZeroWindowAfterRetries(void)
 static void
 TestSendProbeWindow(void)
 {
-    Fixture_t*    fixture = StartData();
+    Fixture_t*    fixture = Start();
     TestSocket_t  socket;
     Connection_t  connection;
     PeerSegment_t segment;
@@ -7432,7 +7443,7 @@ TestWaitingListRemoval(void)
 static void
 TestPassListRemoval(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t sockets[3];
     Connection_t connections[3];
     uint32_t     i;
@@ -7538,15 +7549,18 @@ TestTextInSyn(void)
     Stop(fixture);
 }
 
-// A plain acknowledgment that was parked counts as sent once its frame is
-// written, so text after that gets a new one before its end is reported.
+// An acknowledgment that finds no room goes after the delayed acknowledgment
+// time, with the values of then. One that waits for a link address leaves as it
+// was built, and one with the newest values follows in the same way. Further
+// ones do not join it on the neighbor entry.
 static void
-TestParkedAck(void)
+TestAckLater(void)
 {
-    Fixture_t*      fixture = StartData();
+    Fixture_t*      fixture = Start();
     TestSocket_t    socket;
     Connection_t    connection;
     NetTcpRecord_t* record;
+    uint64_t        accepted;
 
     Established(fixture, &socket, &connection);
     record = Record(fixture, &socket.Ref);
@@ -7555,46 +7569,64 @@ TestParkedAck(void)
     QueueText(fixture, &connection, connection.PeerNext + 1000, 1000, 0);
     Drain(fixture);
     connection.PeerNext += 2000;
-    CHECK(fixture->SentCount == 0 && record->AckSegment != NET_SLOT_NONE);
+    CHECK(fixture->SentCount == 0 && record->SegmentsInFlight == 0);
+    CHECK(record->AckDeadline == fixture->Now + 40 * MILLISECOND);
     fixture->TxBusy = false;
-    Advance(fixture, MILLISECOND);
+    Advance(fixture, 40 * MILLISECOND - 1);
+    CHECK(fixture->SentCount == 0);
+    Advance(fixture, 1);
     CheckAck(fixture, &connection, SOCKET_SPACE - 2000);
-    CHECK(record->AckSegment == NET_SLOT_NONE && record->SegmentsInFlight == 1);
+    CHECK(record->AckDeadline == NET_TIME_NONE);
+    ClearSent(fixture);
+
+    ReadBytes(&socket, 2000);
+    UseUnknownGateway(fixture);
+    accepted = Stats(fixture).SegmentsAccepted;
     QueueText(fixture, &connection, connection.PeerNext, 1000, 0);
     QueueText(fixture, &connection, connection.PeerNext + 1000, 1000, 0);
     Drain(fixture);
-    CHECK(fixture->SentCount == 2);
+    TakeGatewayRequest(fixture);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_QUEUED);
+    CHECK(record->AckDeadline == fixture->Now + 40 * MILLISECOND);
+    Advance(fixture, 50 * MILLISECOND);
+    QueueText(fixture, &connection, connection.PeerNext + 2000, 1000, 0);
+    QueueText(fixture, &connection, connection.PeerNext + 3000, 1000, 0);
+    Drain(fixture);
+    CHECK(Stats(fixture).SegmentsAccepted == accepted + 1);
+    AnswerGateway(fixture);
+    connection.PeerNext += 2000;
+    CheckAck(fixture, &connection, SOCKET_SPACE - 2000);
+    ClearSent(fixture);
+    CHECK(fixture->SentCount == 0 && record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_NONE);
+    Advance(fixture, 40 * MILLISECOND);
+    connection.PeerNext += 2000;
+    CheckAck(fixture, &connection, 0);
     Stop(fixture);
 }
 
-// A reset that the output engine has no room for is not counted as sent. The
-// peer sends again and gets it then.
+// A reset that finds no room is not counted as sent. The peer sends again and
+// gets it then.
 static void
 TestResetRefused(void)
 {
-    Fixture_t*     fixture = Start();
-    Connection_t   connection = { .LocalPort = 9, .RemotePort = PEER_PORT };
-    NetOutputRef_t refs[16];
-    uint32_t       i;
+    Fixture_t*   fixture = Start();
+    Connection_t connection = { .LocalPort = 9, .RemotePort = PEER_PORT };
 
-    FillEngine(fixture, refs, 16);
-    ClearSent(fixture);
+    fixture->TxBusy = true;
     SendOn(fixture, &connection, 1, 1, ACK);
     CHECK(fixture->SentCount == 0 && Stats(fixture).ResetsSent == 0 && Stats(fixture).SegmentsRefused == 1);
-    for (i = 0; i < 16; i++) {
-        CHECK_OK(NetOutputCancel(NetCoreGetOutput(fixture->Core), &refs[i]));
-    }
+    fixture->TxBusy = false;
     SendOn(fixture, &connection, 1, 1, ACK);
     CHECK(fixture->SentCount == 1 && Stats(fixture).ResetsSent == 1);
     Stop(fixture);
 }
 
-// Empty spans of a buffer are passed over, for received text, for a segment
-// written at once and for one that is parked.
+// Empty spans of a buffer are passed over, for received text and for a segment
+// that is sent.
 static void
 TestEmptySpans(void)
 {
-    Fixture_t*   fixture = StartData();
+    Fixture_t*   fixture = Start();
     TestSocket_t socket;
     Connection_t connection;
 
@@ -7608,18 +7640,354 @@ TestEmptySpans(void)
     SendReady(fixture, &socket);
     CHECK(fixture->SentCount == 1);
     CheckData(fixture, 0, &connection, connection.OurNext, 100, ACK | PSH, SOCKET_SPACE - 100);
+    Stop(fixture);
+}
+
+// Sixteen segments to a closed port, from an address on the link that nobody
+// answers for. Each gets a reset, which waits for the link address. They come
+// 10 ms apart, so the rate limit lets every reset through.
+static void
+SendSilentResets(Fixture_t* fixture)
+{
+    PeerSegment_t segment = {
+        .Source = g_silentAddress, .DestinationPort = 9, .Sequence = 1, .Acknowledgment = 1, .Flags = ACK,
+        .Window = PEER_WINDOW
+    };
+    uint32_t      i;
+
+    for (i = 0; i < 16; i++) {
+        segment.SourcePort = (uint16_t)(5000 + i);
+        Send(fixture, &segment);
+        FinishTransmits(fixture);
+        fixture->Now += 10 * MILLISECOND;
+    }
+    CHECK(Stats(fixture).ResetsSent == 16);
     ClearSent(fixture);
-    PeerAck(fixture, &connection, connection.OurNext + 100, PEER_WINDOW);
-    connection.OurNext += 100;
-    fixture->TxBusy = true;
+}
+
+// Resets that wait for a silent neighbor hold back no other connection: its
+// data and its acknowledgments leave in the pass that made them.
+static void
+TestSilentResets(void)
+{
+    NetTcpConfig_t config = TestConfig();
+    Fixture_t*     fixture;
+    TestSocket_t   socket;
+    Connection_t   connection;
+
+    config.RepliesPerSecond = 100;
+    config.ReplyBurst = 10;
+    fixture = StartWith(&config, true);
+    Established(fixture, &socket, &connection);
+    SendSilentResets(fixture);
+
+    // Text out of order is acknowledged at once.
+    SendText(fixture, &connection, connection.PeerNext + 10, 10, 0);
+    CheckAck(fixture, &connection, SOCKET_SPACE);
+    ClearSent(fixture);
+
     WriteBytes(&socket, 100);
     SendReady(fixture, &socket);
-    CHECK(Record(fixture, &socket.Ref)->ParkedSegment != NET_SLOT_NONE);
-    fixture->TxBusy = false;
-    Advance(fixture, MILLISECOND);
     CHECK(fixture->SentCount == 1);
-    CheckData(fixture, 0, &connection, connection.OurNext, 100, ACK | PSH, SOCKET_SPACE - 100);
+    CheckData(fixture, 0, &connection, connection.OurNext, 100, ACK | PSH, SOCKET_SPACE);
+    CHECK(Stats(fixture).SendsHeldBack == 0 && Stats(fixture).SegmentsRefused == 0);
     Stop(fixture);
+}
+
+// Counts the sent frames from a local port.
+static uint32_t
+FramesFrom(const Fixture_t* fixture, uint16_t localPort)
+{
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = 0; i < fixture->SentCount; i++) {
+        if (!IsArpRequest(&fixture->Sent[i]) && ReadBe16(&fixture->Sent[i].Bytes[TCP_START]) == localPort) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// Five connections with more bytes than one segment send in one pass, through a
+// gateway that is not known. Its entry holds four frames, so the fifth pushes
+// the first one out. The pass ends there: the connection that lost its segment
+// sends nothing more, and sends the segment again at its deadline.
+static void
+TestUnknownGatewayPass(void)
+{
+    NetTcpConfig_t  config = TestConfig();
+    Fixture_t*      fixture;
+    TestSocket_t    sockets[5];
+    Connection_t    connections[5];
+    NetTcpRecord_t* record;
+    uint32_t        dropped = 5;
+    uint32_t        i;
+
+    config.EphemeralLast = config.EphemeralFirst + 7;
+    fixture = StartWith(&config, true);
+    for (i = 0; i < 5; i++) {
+        EstablishedWindow(fixture, &sockets[i], &connections[i], 60000);
+        WriteBytes(&sockets[i], 5 * PEER_MSS);
+    }
+    UseUnknownGateway(fixture);
+    for (i = 0; i < 5; i++) {
+        CHECK_OK(NetTcpSocketSendReady(fixture->Tcp, &sockets[i].Ref));
+    }
+    i = (uint32_t)Stats(fixture).SegmentsAccepted;
+    EndPass(fixture);
+    CHECK(Stats(fixture).SegmentsAccepted == i + 5 && fixture->Tcp->PassFirst == NET_SLOT_NONE);
+    CHECK(Stats(fixture).SegmentsFailed == 1 && Stats(fixture).SegmentsInFlight == 4);
+    TakeGatewayRequest(fixture);
+    for (i = 0; i < 5; i++) {
+        if (Record(fixture, &sockets[i].Ref)->SegmentsInFlight == 0) {
+            CHECK(dropped == 5);
+            dropped = i;
+        }
+    }
+    CHECK(dropped < 5);
+    record = Record(fixture, &sockets[dropped].Ref);
+    CHECK(record->NeighborWait == NET_TCP_NEIGHBOR_WAIT_NONE && record->DataSegmentsInFlight == 0);
+    CHECK(record->SendUnacknowledged != record->SendNext && record->LastSegmentStatus == OS_EOK);
+
+    AnswerGateway(fixture);
+    CHECK(fixture->SentCount == 4 && FramesFrom(fixture, connections[dropped].LocalPort) == 0);
+    while (fixture->Finished < fixture->SentCount) {
+        FinishTransmits(fixture);
+    }
+    CHECK(FramesFrom(fixture, connections[dropped].LocalPort) == 0);
+    ClearSent(fixture);
+    Advance(fixture, record->RetransmitDeadline - fixture->Now - 1);
+    CHECK(FramesFrom(fixture, connections[dropped].LocalPort) == 0);
+    Advance(fixture, 1);
+    CHECK(FramesFrom(fixture, connections[dropped].LocalPort) == 1 && record->Retries == 1);
+    for (i = 0; ReadBe16(&fixture->Sent[i].Bytes[TCP_START]) != connections[dropped].LocalPort; i++) {
+    }
+    CheckData(fixture, i, &connections[dropped], connections[dropped].OurNext, PEER_MSS, ACK, SOCKET_SPACE);
+    Stop(fixture);
+}
+
+// Four connections share one place in the bridge. Each end of a segment gives
+// it to the connection behind the one that had it, so all send in turn.
+static void
+TestBlockedTurns(void)
+{
+    NetTcpConfig_t config = TestConfig();
+    Fixture_t*     fixture;
+    TestSocket_t   sockets[4];
+    Connection_t   connections[4];
+    uint32_t       round;
+    uint32_t       i;
+
+    config.EphemeralLast = config.EphemeralFirst + 7;
+    g_dataPlaces = 3;
+    fixture = StartWith(&config, true);
+    for (i = 0; i < 4; i++) {
+        EstablishedWindow(fixture, &sockets[i], &connections[i], 60000);
+        WriteBytes(&sockets[i], 5 * PEER_MSS);
+    }
+    for (i = 0; i < 4; i++) {
+        SendReady(fixture, &sockets[i]);
+    }
+    CHECK(fixture->SentCount == 1 && fixture->Tcp->RecordsBlocked == 4);
+    for (round = 0; round < 3; round++) {
+        // One frame is on its way, and each report sends the next one.
+        for (i = 1; i < 4; i++) {
+            FinishTransmits(fixture);
+            CHECK(fixture->SentCount == i + 1);
+        }
+        for (i = 0; i < 4; i++) {
+            CHECK(ReadBe16(&fixture->Sent[i].Bytes[TCP_START]) == connections[i].LocalPort);
+        }
+        FinishTransmits(fixture);
+        CHECK(fixture->SentCount == 5);
+        fixture->Sent[0] = fixture->Sent[4];
+        fixture->SentCount = 1;
+        fixture->Finished = 0;
+    }
+    Stop(fixture);
+    ResetStackSettings();
+}
+
+// The window of the peer closes in the pass in which the retransmission
+// deadline fired, so the end of the pass sends nothing. The connection still
+// has a deadline, which sends a probe.
+static void
+TestWindowClosesAfterTimeout(void)
+{
+    Fixture_t*      fixture = Start();
+    TestSocket_t    socket;
+    Connection_t    connection;
+    NetTcpRecord_t* record;
+    NetTimerEvent_t event;
+
+    EstablishedWindow(fixture, &socket, &connection, PEER_WINDOW);
+    record = Record(fixture, &socket.Ref);
+    WriteBytes(&socket, PEER_MSS);
+    SendReady(fixture, &socket);
+    ClearSent(fixture);
+    // The timer event runs first, and the acknowledgment ends the pass.
+    fixture->Now = record->RetransmitDeadline;
+    NetTcpRemoveTimer(fixture->Tcp, socket.Ref.Slot);
+    event = (NetTimerEvent_t) { .Kind = NET_TCP_TIMER_RECORD, .TargetId = socket.Ref.Slot,
+                                .TargetGeneration = socket.Ref.Generation };
+    NetTcpOnTimer(fixture->Tcp, fixture->Now, &event);
+    CHECK(record->Retries == 1 && record->PassWork == NET_TCP_PASS_SEND);
+    PeerAck(fixture, &connection, connection.OurNext, 0);
+    CHECK(fixture->SentCount == 0 && record->SendBlock == NET_TCP_SEND_BLOCK_NONE);
+    CHECK(record->RetransmitDeadline == fixture->Now + record->RetransmitTimeout);
+    Advance(fixture, record->RetransmitTimeout);
+    CHECK(fixture->SentCount == 1 && Stats(fixture).WindowProbes == 1);
+    CheckData(fixture, 0, &connection, connection.OurNext, 1, ACK, SOCKET_SPACE);
+    Stop(fixture);
+}
+
+// The end of a segment whose connection is gone still wakes a connection that
+// waits for its place, and changes nothing of the new record in the slot.
+static void
+TestStaleEndWakes(void)
+{
+    Fixture_t*   fixture;
+    TestSocket_t first;
+    TestSocket_t second;
+    TestSocket_t other;
+    Connection_t one;
+    Connection_t two;
+    uint32_t     slot;
+
+    g_dataPlaces = 3;
+    fixture = Start();
+    Established(fixture, &first, &one);
+    Established(fixture, &second, &two);
+    WriteBytes(&first, 100);
+    SendReady(fixture, &first);
+    WriteBytes(&second, 100);
+    SendReady(fixture, &second);
+    CHECK(fixture->SentCount == 1 && fixture->Tcp->RecordsBlocked == 1);
+    slot = first.Ref.Slot;
+    CHECK_OK(NetTcpSocketClose(fixture->Tcp, &first.Ref, NET_TCP_CLOSE_RESET, fixture->Now));
+    OpenSocket(fixture, &other);
+    CHECK(other.Ref.Slot == slot);
+    FinishTransmits(fixture);
+    CHECK(fixture->SentCount == 2 && fixture->Tcp->RecordsBlocked == 0);
+    CheckData(fixture, 1, &two, two.OurNext, 100, ACK | PSH, SOCKET_SPACE);
+    CHECK(Record(fixture, &other.Ref)->SegmentsInFlight == 0);
+    Stop(fixture);
+    ResetStackSettings();
+}
+
+// Bytes that are held back behind an acknowledgment that waits for a link
+// address follow once it has left. When it is dropped, they leave at the
+// deadline of the block, although nothing of the connection is in flight.
+static void
+TestDataBehindWaitingAck(void)
+{
+    Fixture_t*      fixture;
+    TestSocket_t    socket;
+    Connection_t    connection;
+    NetTcpRecord_t* record;
+    uint32_t        i;
+
+    for (i = 0; i < 2; i++) {
+        fixture = Start();
+        EstablishedWindow(fixture, &socket, &connection, 60000);
+        record = Record(fixture, &socket.Ref);
+        UseUnknownGateway(fixture);
+        SendText(fixture, &connection, connection.PeerNext + 10, 10, 0);
+        TakeGatewayRequest(fixture);
+        WriteBytes(&socket, 100);
+        SendReady(fixture, &socket);
+        CHECK(record->SendBlock == NET_TCP_SEND_BLOCK_NEIGHBOR && record->SegmentsInFlight == 1);
+        CHECK(record->RetransmitDeadline == fixture->Now + 300 * MILLISECOND);
+        if (i == 0) {
+            AnswerGateway(fixture);
+            CheckAck(fixture, &connection, SOCKET_SPACE);
+            FinishTransmits(fixture);
+            CHECK(fixture->SentCount == 2);
+            CheckData(fixture, 1, &connection, connection.OurNext, 100, ACK | PSH, SOCKET_SPACE);
+        } else {
+            // The entry gives up after two requests and may be asked for again
+            // three seconds later.
+            RunFor(fixture, 2 * SECOND);
+            CHECK(record->SegmentsInFlight == 0 && record->SendUnacknowledged == record->SendNext);
+            CHECK(Stats(fixture).SegmentsFailed == 1 && record->RetransmitDeadline != NET_TIME_NONE);
+            ClearSent(fixture);
+            AnswerGateway(fixture);
+            CHECK(fixture->SentCount == 0);
+            Advance(fixture, record->RetransmitDeadline - fixture->Now);
+            CHECK(FramesFrom(fixture, connection.LocalPort) == 1);
+        }
+        Stop(fixture);
+    }
+}
+
+// The adapter reports segments as not sent after the peer has acknowledged
+// them. They mark nothing, so the deadline of the block sends the rest.
+static void
+TestFailedReports(void)
+{
+    Fixture_t*      fixture = Start();
+    TestSocket_t    socket;
+    Connection_t    connection;
+    NetTcpRecord_t* record;
+
+    EstablishedWindow(fixture, &socket, &connection, 60000);
+    record = Record(fixture, &socket.Ref);
+    WriteBytes(&socket, 5 * PEER_MSS);
+    SendReady(fixture, &socket);
+    CHECK(fixture->SentCount == 4);
+    PeerAck(fixture, &connection, connection.OurNext + 4 * PEER_MSS, 60000);
+    while (fixture->Finished < 4) {
+        NetTestOnTransmitted(NetCoreGetBridge(fixture->Core), DEVICE, PORT, INSTANCE,
+                             fixture->Sent[fixture->Finished].Cookie, OS_EUNKNOWN);
+        fixture->Finished++;
+    }
+    Drain(fixture);
+    CHECK(fixture->SentCount == 4 && record->DataSegmentsInFlight == 0);
+    CHECK(Stats(fixture).SegmentsFailed == 4 && record->LastSegmentStatus == OS_EUNKNOWN);
+    Advance(fixture, record->RetransmitDeadline - fixture->Now);
+    CHECK(fixture->SentCount == 5 && record->Retries == 0);
+    CheckData(fixture, 4, &connection, connection.OurNext + 4 * PEER_MSS, PEER_MSS, ACK | PSH, SOCKET_SPACE);
+    Stop(fixture);
+}
+
+// The round trip sample of a SYN that waited for the link address counts from
+// the time it was built, so it includes the wait. A wait past the
+// retransmission time gives no sample, since the deadline fired.
+static void
+TestRoundTripWithArp(void)
+{
+    NetTcpConfig_t  config = TestConfig();
+    Fixture_t*      fixture;
+    TestSocket_t    socket;
+    Connection_t    connection;
+    NetTcpRecord_t* record;
+    NetAddress_t    peer = V4(g_peerAddress);
+    NetPortTuple_t  tuple;
+    PeerSegment_t   segment;
+    uint32_t        i;
+
+    for (i = 0; i < 2; i++) {
+        fixture = StartWith(&config, false);
+        OpenSocket(fixture, &socket);
+        record = Record(fixture, &socket.Ref);
+        CHECK_OK(NetTcpSocketConnect(fixture->Tcp, &socket.Ref, &peer, PEER_PORT, fixture->Now));
+        CHECK_OK(NetTcpSocketGetTuple(fixture->Tcp, &socket.Ref, &tuple));
+        connection = (Connection_t) { .LocalPort = tuple.LocalPort, .RemotePort = PEER_PORT };
+        ClearSent(fixture);
+        Advance(fixture, (i == 0 ? 500 : 1500) * MILLISECOND);
+        ClearSent(fixture);
+        AnswerArp(fixture);
+        CHECK(fixture->SentCount == 1);
+        ClearSent(fixture);
+        fixture->Now += 100 * MILLISECOND;
+        segment = On(&connection, PEER_ISN, record->InitialSendSequence + 1, SYN | ACK);
+        Send(fixture, &segment);
+        CHECK(State(fixture, &socket) == NET_TCP_STATE_ESTABLISHED);
+        CHECK(record->RoundTrip == (i == 0 ? 600 * MILLISECOND : 0));
+        CHECK(record->RetransmitTimeout == (i == 0 ? 1800 * MILLISECOND : 3 * SECOND));
+        Stop(fixture);
+    }
 }
 
 // Runs one test and names it first, so a failed check can be placed. It is not
@@ -7713,7 +8081,7 @@ main(void)
     RUN(TestHandshakeStopsRetransmit);
     RUN(TestFailedSegmentsSubmitAgain);
     RUN(TestResetFromSecondAddress);
-    RUN(TestAccountAndRefusals);
+    RUN(TestBusyKeepsStatus);
     RUN(TestRetriesAfterSynRetry);
     RUN(TestFinRetriesUnreachable);
     RUN(TestReceiveInOrder);
@@ -7743,7 +8111,7 @@ main(void)
     RUN(TestSendPeerWindow);
     RUN(TestSendWindowGrowth);
     RUN(TestSendNagle);
-    RUN(TestSendParked);
+    RUN(TestSendWaitsForNeighbor);
     RUN(TestSendNoRoom);
     RUN(TestSendConsume);
     RUN(TestSendLengthTooSmall);
@@ -7765,7 +8133,7 @@ main(void)
     RUN(TestSendFinWindow);
     RUN(TestRetransmitSkipsAcknowledged);
     RUN(TestSendNoRoomDeadline);
-    RUN(TestRetransmitParked);
+    RUN(TestRetransmitWaiting);
     RUN(TestRetransmitZeroWindow);
     RUN(TestSendPersist);
     RUN(TestSendProbeTaken);
@@ -7798,9 +8166,17 @@ main(void)
     RUN(TestIncomingWithoutPath);
     RUN(TestTimerQueueFull);
     RUN(TestTextInSyn);
-    RUN(TestParkedAck);
+    RUN(TestAckLater);
     RUN(TestResetRefused);
     RUN(TestEmptySpans);
+    RUN(TestSilentResets);
+    RUN(TestUnknownGatewayPass);
+    RUN(TestBlockedTurns);
+    RUN(TestWindowClosesAfterTimeout);
+    RUN(TestStaleEndWakes);
+    RUN(TestDataBehindWaitingAck);
+    RUN(TestFailedReports);
+    RUN(TestRoundTripWithArp);
     RUN(TestQuiesce);
     printf("tcp_test: ok\n");
     return 0;

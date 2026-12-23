@@ -738,9 +738,13 @@ ctt_driver_get_device_protocols_invocation(struct gracht_message *message, const
     (void)device;
 }
 oserr_t
-OnUnregister(Device_t *device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    (void)device;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
     return OS_ENOTSUPPORTED;
 }
 oserr_t

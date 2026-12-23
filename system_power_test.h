@@ -42,7 +42,8 @@ enum Step {
     StepPmWrite,
     StepPmRead,
     StepSleepRegisters,
-    StepCacheFlush
+    StepCacheFlush,
+    StepIommuUnitsStop
 };
 
 // Records a step. Defined in system_power_test.c.

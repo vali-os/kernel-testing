@@ -18,6 +18,8 @@
  * - check_state, apply_state and present, the presented and released events
  *   and when they come, repeated presents, backend failures, and images
  *   whose width or height differs from the mode.
+ * - The number of the mode list in a state, for sessions of every version, and
+ *   an output that stopped because its new mode could not be started.
  */
 
 #include <assert.h>
@@ -56,6 +58,9 @@ __TestCheckState(
     // An off state has zero in its other fields.
     state = DisplayTestOffState();
     state.Mode = 1;
+    assert(DisplayTestCheckState(fixture, peer, session, 0, &state) == OS_EINVALPARAMS);
+    state = DisplayTestOffState();
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(0);
     assert(DisplayTestCheckState(fixture, peer, session, 0, &state) == OS_EINVALPARAMS);
     state = DisplayTestOffState();
     state.Image = *image;
@@ -307,6 +312,180 @@ __TestSizeAgainstMode(
     assert(DisplayTestLiveStorages(&fixture->Backend) == 0);
 }
 
+/**
+ * A state names the list its mode is from. Another number is refused for a
+ * session of every version, by check_state and by apply_state, and nothing
+ * reaches the backend. A present names no mode, so a new list does not stop it.
+ */
+static void
+__TestListNumber(
+    _In_ uint32_t version)
+{
+    struct DisplayTestFixture     fixture;
+    struct DisplayTestPeer        peer;
+    struct ctt_displaysessionref  session;
+    struct ctt_displayobjectref   image;
+    struct ctt_displaystate       state;
+    const struct DisplayTestList* newest;
+
+    DisplayTestStart(&fixture, "states-list");
+    DisplayTestConnect(&fixture, &peer);
+    assert(DisplayTestOpen(&fixture, &peer, version, DISPLAY_OPEN_CONTROL, &session) == OS_EOK);
+    image = DisplayTestMakeImage(&fixture, &peer, &session, 1);
+
+    // No number at all, an older one, a newer one and that of another output.
+    state = DisplayTestShowState(0, &image);
+    state.ListNumber = 0;
+    assert(DisplayTestCheckState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(0) - 1;
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(1);
+    assert(DisplayTestCheckState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    assert(DisplayTestCheckState(&fixture, &peer, &session, 1, &state) == OS_EOK);
+    assert(fixture.Backend.ApplyCalls == 0);
+
+    state = DisplayTestShowState(0, &image);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EOK);
+    DisplayTestTakeNewest(&fixture, 0, __FIRST_TIME);
+
+    // The list changes while the client still has the old number.
+    fixture.Backend.Outputs[0].ListNumber = DISPLAY_TEST_LIST_NUMBER(0) + 10;
+    assert(DisplayTestCheckState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_ENOENT);
+    assert(fixture.Backend.ApplyCalls == 1);
+    assert(DisplayTestPresent(&fixture, &peer, &session, 0, &image, 1) == OS_EOK);
+    DisplayTestTakeNewest(&fixture, 0, __SECOND_TIME);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(0) + 10;
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EOK);
+    DisplayTestTakeNewest(&fixture, 0, __THIRD_TIME);
+
+    // An off state needs no number.
+    state = DisplayTestOffState();
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EOK);
+    newest = DisplayTestBackendNewest(&fixture.Backend, 0);
+    assert(newest->Storage == NULL);
+    DisplayTestTakeNewest(&fixture, 0, __THIRD_TIME);
+    assert(DisplayTestClose(&fixture, &peer, &session) == OS_EOK);
+    DisplayTestDisconnect(&fixture, &peer);
+    DisplayTestStop(&fixture);
+}
+
+/**
+ * The backend stopped the output for a new mode and could not start it. The
+ * client gets the error, and released for the old image. The output is off for
+ * display-common too, and the next state works in every mode.
+ */
+static void
+__TestStoppedOutput(void)
+{
+    struct DisplayTestFixture          fixture;
+    struct DisplayTestPeer             peer;
+    struct ctt_displaysessionref       session;
+    struct ctt_displayimagedescription description = DisplayTestDescription(32, 16);
+    struct ctt_displayobjectref        large;
+    struct ctt_displayobjectref        small;
+    struct ctt_displaystate            state;
+    struct sys_grant_token             token;
+    uint64_t                           size;
+    uint64_t                           last;
+    uint32_t                           applyCalls;
+
+    DisplayTestStart(&fixture, "states-stop");
+    DisplayTestConnect(&fixture, &peer);
+    assert(DisplayTestOpen(&fixture, &peer, DISPLAY_COMMON_VERSION, DISPLAY_OPEN_CONTROL, &session) == OS_EOK);
+    large = DisplayTestMakeImage(&fixture, &peer, &session, 1);
+    assert(DisplayTestCreateImage(&fixture, &peer, &session, 2, &description, &small, &token, &size) == OS_EOK);
+
+    state = DisplayTestShowState(0, &large);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EOK);
+    last = DisplayTestTakeNewest(&fixture, 0, __FIRST_TIME);
+    DisplayTestPumpEvents(&peer);
+    peer.Events = (struct DisplayTestEvents) { 0 };
+
+    // The error reaches the client, and so does its old image. The new image
+    // was never shown, so it gets no event.
+    state = DisplayTestShowState(1, &small);
+    fixture.Backend.FailSwitch = OS_EDEVFAULT;
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EDEVFAULT);
+    DisplayTestPumpEvents(&peer);
+    assert(peer.Events.PresentedCount == 0 && peer.Events.ReleasedCount == 1);
+    assert(DisplayTestSameImage(&peer.Events.Released[0], &large));
+
+    // The output is off: nothing can be presented in a mode it does not have,
+    // and no list is pending.
+    assert(DisplayTestPresent(&fixture, &peer, &session, 0, &large, 1) == OS_EINVALPARAMS);
+    assert(DisplayServiceListTaken(fixture.Service, 0, last, 0) == OS_ENOENT);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EOK);
+    assert(DisplayTestTakeNewest(&fixture, 0, __SECOND_TIME) == last + 1);
+    DisplayTestPumpEvents(&peer);
+    assert(peer.Events.PresentedCount == 1 && peer.Events.ReleasedCount == 1);
+
+    // An image the client released while it was shown is freed, once.
+    assert(DisplayTestReleaseImage(&fixture, &peer, &session, &small) == OS_EOK);
+    assert(DisplayTestLiveStorages(&fixture.Backend) == 2);
+    state = DisplayTestShowState(0, &large);
+    fixture.Backend.FailSwitch = OS_EDEVFAULT;
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EDEVFAULT);
+    assert(DisplayTestLiveStorages(&fixture.Backend) == 1);
+    assert(fixture.Backend.Storages[1].DestroyCalls == 1);
+
+    // The session ends without a list for the output, as it is off.
+    applyCalls = fixture.Backend.ApplyCalls;
+    assert(DisplayTestClose(&fixture, &peer, &session) == OS_EOK);
+    assert(fixture.Backend.ApplyCalls == applyCalls);
+    assert(DisplayTestLiveStorages(&fixture.Backend) == 0);
+    DisplayTestDisconnect(&fixture, &peer);
+    DisplayTestStop(&fixture);
+}
+
+/**
+ * An image on two outputs is released when the second of them stops. A report
+ * for an output that does not exist changes nothing.
+ */
+static void
+__TestStoppedOneOfTwo(void)
+{
+    struct DisplayTestFixture    fixture;
+    struct DisplayTestPeer       peer;
+    struct ctt_displaysessionref session;
+    struct ctt_displayobjectref  image;
+    struct ctt_displaystate      state;
+    uint32_t                     errors;
+
+    DisplayTestStart(&fixture, "states-two");
+    DisplayTestConnect(&fixture, &peer);
+    assert(DisplayTestOpen(&fixture, &peer, DISPLAY_COMMON_VERSION, DISPLAY_OPEN_CONTROL, &session) == OS_EOK);
+    image = DisplayTestMakeImage(&fixture, &peer, &session, 1);
+    state = DisplayTestShowState(0, &image);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EOK);
+    DisplayTestTakeNewest(&fixture, 0, __FIRST_TIME);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(1);
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 1, &state) == OS_EOK);
+    DisplayTestTakeNewest(&fixture, 1, __FIRST_TIME);
+
+    errors = g_displayTestErrors;
+    assert(DisplayServiceOutputStopped(fixture.Service, DISPLAY_TEST_OUTPUTS) == OS_ENOENT);
+    assert(g_displayTestErrors == errors + 1);
+
+    fixture.Backend.FailSwitch = OS_EDEVFAULT;
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 1, &state) == OS_EDEVFAULT);
+    DisplayTestPumpEvents(&peer);
+    assert(peer.Events.PresentedCount == 2 && peer.Events.ReleasedCount == 0);
+    assert(DisplayTestPresent(&fixture, &peer, &session, 0, &image, 1) == OS_EOK);
+    DisplayTestTakeNewest(&fixture, 0, __SECOND_TIME);
+    state = DisplayTestShowState(0, &image);
+    fixture.Backend.FailSwitch = OS_EDEVFAULT;
+    assert(DisplayTestApplyState(&fixture, &peer, &session, 0, &state) == OS_EDEVFAULT);
+    DisplayTestPumpEvents(&peer);
+    assert(peer.Events.PresentedCount == 3 && peer.Events.ReleasedCount == 1);
+
+    assert(DisplayTestClose(&fixture, &peer, &session) == OS_EOK);
+    DisplayTestDisconnect(&fixture, &peer);
+    DisplayTestStop(&fixture);
+}
+
 int
 main(void)
 {
@@ -315,6 +494,7 @@ main(void)
     struct ctt_displaysessionref session;
     struct ctt_displayobjectref  first;
     struct ctt_displayobjectref  second;
+    uint32_t                     version;
 
     DisplayTestStart(&fixture, "states");
     DisplayTestConnect(&fixture, &peer);
@@ -329,6 +509,12 @@ main(void)
     assert(DisplayTestClose(&fixture, &peer, &session) == OS_EOK);
     DisplayTestDisconnect(&fixture, &peer);
     DisplayTestStop(&fixture);
-    puts("display states: checks, lists, presented, released and backend failures passed");
+    for (version = DISPLAY_FIRST_VERSION; version <= DISPLAY_COMMON_VERSION; version++) {
+        __TestListNumber(version);
+    }
+    __TestStoppedOutput();
+    __TestStoppedOneOfTwo();
+    puts("display states: checks, lists, presented, released, list numbers, stopped outputs and "
+         "backend failures passed");
     return 0;
 }

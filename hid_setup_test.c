@@ -55,6 +55,18 @@ static unsigned int g_cursorEvents;
 static int16_t      g_cursor[16][3];
 static int          g_failConfiguration;
 
+// Runs whenever the driver waits for an answer of the USB controller. A test
+// can let other jobs run there.
+static void (*g_waitHook)(void);
+
+static void
+__Wait(void)
+{
+    if (g_waitHook != NULL) {
+        g_waitHook();
+    }
+}
+
 // The device that UsbExecutePacket and UsbGetActiveConfigDescriptor answer
 // for. It starts as the configuration and report above, on interface 2.
 static struct {
@@ -103,6 +115,7 @@ UsbExecutePacket(
     _In_ void*                buffer)
 {
     (void)context;
+    __Wait();
     g_requests++;
     if (direction & USBPACKET_DIRECTION_CLASS) {
         CHECK(index == g_device.Interface);
@@ -183,6 +196,18 @@ static uint8_t                 g_interruptBuffer[HID_INTERRUPT_BUFFER_SIZE];
 static int                     g_bufferAllocated;
 static size_t                  g_transferLength;
 static unsigned int            g_queuedTransfers;
+static unsigned int            g_dequeues;
+
+// The requests of a stall recovery in the order they were sent: C clears the halt
+// on the device, E resets the endpoint, P starts the transfer again.
+static char                    g_sent[32];
+static enum USBTransferCode    g_clearResult = USBTRANSFERCODE_SUCCESS;
+static oserr_t                 g_endpointResult = OS_EOK;
+static oserr_t                 g_restartResult = OS_EOK;
+static oserr_t                 g_dequeueResult = OS_EOK;
+static int                     g_failQueue;
+static unsigned int            g_subscribes;
+static unsigned int            g_unsubscribes;
 static unsigned int            g_stallRecoveries;
 static usb_endpoint_descriptor_t g_endpoint;
 static usb_device_interface_setting_t g_setting;
@@ -201,6 +226,7 @@ ctt_usbhost_subscribe(
 {
     (void)client;
     (void)context;
+    g_subscribes++;
     return 0;
 }
 
@@ -211,6 +237,7 @@ ctt_usbhost_unsubscribe(
 {
     (void)client;
     (void)context;
+    g_unsubscribes++;
     return 0;
 }
 
@@ -237,6 +264,7 @@ UsbGetActiveConfigDescriptor(
     const uint8_t* bytes = g_device.Configuration;
     (void)context;
 
+    __Wait();
     memset(configuration, 0, sizeof(*configuration));
     memcpy(&configuration->base, bytes, sizeof(configuration->base));
     memcpy(&g_setting.base, bytes + 9, sizeof(g_setting.base));
@@ -264,8 +292,10 @@ UsbEndpointReset(
     _In_ uint8_t               endpointAddress)
 {
     (void)context;
-    CHECK(endpointAddress == 1);
-    return OS_EOK;
+    CHECK(endpointAddress == 1 && strlen(g_sent) + 1 < sizeof(g_sent));
+    strcat(g_sent, "E");
+    __Wait();
+    return g_endpointResult;
 }
 
 enum USBTransferCode
@@ -277,7 +307,10 @@ UsbClearFeature(
 {
     (void)context;
     CHECK(target == USBPACKET_DIRECTION_ENDPOINT && index == 1 && feature == USB_FEATURE_HALT);
-    return USBTRANSFERCODE_SUCCESS;
+    CHECK(strlen(g_sent) + 1 < sizeof(g_sent));
+    strcat(g_sent, "C");
+    __Wait();
+    return g_clearResult;
 }
 
 BufferPool_t*
@@ -357,6 +390,10 @@ UsbTransferQueuePeriodic(
 {
     (void)context;
     (void)transfer;
+    __Wait();
+    if (g_failQueue) {
+        return OS_ENOENT;
+    }
     g_queuedTransfers++;
     *transferIdOut = 33;
     return OS_EOK;
@@ -369,7 +406,9 @@ UsbTransferDequeuePeriodic(
 {
     (void)context;
     CHECK(transferId == 33);
-    return OS_EOK;
+    g_dequeues++;
+    __Wait();
+    return g_dequeueResult;
 }
 
 oserr_t
@@ -378,9 +417,11 @@ UsbTransferResetPeriodic(
     _In_ uuid_t                transferId)
 {
     (void)context;
-    CHECK(transferId == 33);
+    CHECK(transferId == 33 && strlen(g_sent) + 1 < sizeof(g_sent));
+    strcat(g_sent, "P");
+    __Wait();
     g_stallRecoveries++;
-    return OS_EOK;
+    return g_restartResult;
 }
 
 static void
@@ -434,7 +475,7 @@ __TestSetupAndKeyboardReports(void)
     UsbDevice_t base = { .Base.Id = 91,
         .DeviceContext.configuration_length = sizeof(g_configuration) };
     HIDDevice_t device = { .Base = &base, .InterfaceId = 2, .InterfaceSetting = 1,
-        .CurrentProtocol = HID_DEVICE_PROTOCOL_REPORT };
+        .CurrentProtocol = HID_DEVICE_PROTOCOL_REPORT, .RunState = HID_DEVICE_READY };
     uintptr_t   storage[3] = { 0 };
     uint8_t*    reports = (uint8_t*)storage;
 
@@ -519,15 +560,39 @@ __UseDevice(
     g_lineCount = 0;
     g_transferLength = 0;
     g_stallRecoveries = 0;
+    g_dequeues = 0;
 }
 
+// Sets a device up as main.c does. The driver frees the description with the
+// device, so it gets a copy.
 static HIDDevice_t*
 __StartDevice(
     _In_ UsbDevice_t* base)
 {
+    UsbDevice_t* description = malloc(sizeof(UsbDevice_t));
+    HIDDevice_t* device;
+
+    CHECK(description != NULL);
     base->DeviceContext.configuration_length = sizeof(g_builtConfiguration);
     g_eventDevice = base->Base.Id;
-    return HIDDeviceCreate(base);
+    *description = *base;
+    description->Base.Identification.Product = strdup("test device");
+    device = HIDDeviceCreate(description);
+    CHECK(device != NULL && device->RunState == HID_DEVICE_STARTING);
+    CHECK(HIDDeviceSetup(device) == OS_EOK);
+    device->RunState = HID_DEVICE_READY;
+    return device;
+}
+
+// Ends a device as the unload does.
+static void
+__EndDevice(
+    _In_ HIDDevice_t* device)
+{
+    device->RunState = HID_DEVICE_LEAVING;
+    HIDDeviceStop(device, DeviceRemoveLeaving);
+    CHECK(g_dequeues == 1 && !g_bufferAllocated);
+    HIDDeviceDestroy(device);
 }
 
 // Counts the lines of one level.
@@ -600,7 +665,7 @@ __TestKeyboardLines(void)
     CHECK(__CountLine(OSSYSLOGLEVEL_TRACE, line) == 1);
     CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 2);
     CHECK(__CountLines(OSSYSLOGLEVEL_WARNING) == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
-    HIDDeviceDestroy(device);
+    __EndDevice(device);
     CHECK(!g_bufferAllocated);
 }
 
@@ -636,7 +701,7 @@ __TestPointerLines(void)
     CHECK(g_buttonEvents == 2 && g_modifiers[1] == VK_MODIFIER_RELEASED && g_cursorEvents == 1);
     CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 2);
     CHECK(__CountLines(OSSYSLOGLEVEL_WARNING) == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
-    HIDDeviceDestroy(device);
+    __EndDevice(device);
 }
 
 static void
@@ -672,7 +737,7 @@ __TestSeveralReportLines(void)
     HidInterrupt(device, USBTRANSFERCODE_SUCCESS, 6);
     CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 2);
     CHECK(__CountLines(OSSYSLOGLEVEL_WARNING) == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
-    HIDDeviceDestroy(device);
+    __EndDevice(device);
 }
 
 static void
@@ -692,7 +757,7 @@ __TestRefusedProtocol(void)
     CHECK(__CountLine(OSSYSLOGLEVEL_WARNING,
           "HID 17: the device refused SET_PROTOCOL (report), its reports are read as they come") == 1);
     CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 1 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
-    HIDDeviceDestroy(device);
+    __EndDevice(device);
 }
 
 static void
@@ -709,7 +774,12 @@ __TestFailedTransfers(void)
     CHECK(__CountLine(OSSYSLOGLEVEL_WARNING, "HID 18: reports of up to 8 bytes are longer than the 4-byte "
           "packets of the interrupt endpoint, longer reports are read wrongly") == 1);
 
-    // Failed packets give one warning in all, and each stall is cleared.
+    // The controller cancels the transfer of a pulled device. That is no failure.
+    HidInterrupt(device, USBTRANSFERCODE_CANCELLED, 0);
+    CHECK(__CountLines(OSSYSLOGLEVEL_WARNING) == 1 && device->FailedTransfers == 0);
+
+    // Failed packets give one warning in all. A stall is only counted here, as
+    // clearing it waits for answers.
     HidInterrupt(device, USBTRANSFERCODE_BABBLE, 0);
     HidInterrupt(device, USBTRANSFERCODE_BABBLE, 4);
     HidInterrupt(device, USBTRANSFERCODE_STALL, 8);
@@ -718,11 +788,48 @@ __TestFailedTransfers(void)
              USBTRANSFERCODE_BABBLE);
     CHECK(__CountLine(OSSYSLOGLEVEL_WARNING, line) == 1);
     CHECK(__CountLines(OSSYSLOGLEVEL_WARNING) == 2 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
-    CHECK(g_stallRecoveries == 2 && device->FailedTransfers == 4);
+    CHECK(g_stallRecoveries == 0 && device->FailedTransfers == 4);
     CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 1 && g_buttonEvents == 0);
-    HIDDeviceDestroy(device);
+
+    // The recovery sends its three requests in order.
+    g_sent[0] = 0;
+    HIDDeviceRecoverStall(device);
+    CHECK(strcmp(g_sent, "CEP") == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
+
+    // The xHCI driver has started the transfer again already.
+    g_restartResult = OS_EBUSY;
+    HIDDeviceRecoverStall(device);
+    CHECK(__CountLines(OSSYSLOGLEVEL_ERROR) == 0);
+
+    // The endpoint is not halted any more and its transfer is pending. Nothing is
+    // left to recover, so no third request follows.
+    g_sent[0] = 0;
+    g_endpointResult = OS_EINPROGRESS;
+    HIDDeviceRecoverStall(device);
+    g_endpointResult = OS_EOK;
+    CHECK(strcmp(g_sent, "CE") == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
+
+    // A step that fails is logged and ends the recovery.
+    g_restartResult = OS_EUNKNOWN;
+    HIDDeviceRecoverStall(device);
+    CHECK(__CountLines(OSSYSLOGLEVEL_ERROR) == 1);
+    g_restartResult = OS_EOK;
+    g_sent[0] = 0;
+    g_endpointResult = OS_ENOENT;
+    HIDDeviceRecoverStall(device);
+    g_endpointResult = OS_EOK;
+    CHECK(strcmp(g_sent, "CE") == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 2);
+    g_sent[0] = 0;
+    g_clearResult = USBTRANSFERCODE_NORESPONSE;
+    HIDDeviceRecoverStall(device);
+    g_clearResult = USBTRANSFERCODE_SUCCESS;
+    CHECK(strcmp(g_sent, "C") == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 3);
+    __EndDevice(device);
 }
 
+// hid_removal_test.c includes this file for the device above and has cases of its
+// own.
+#ifndef HID_REMOVAL_TEST
 int
 main(void)
 {
@@ -738,3 +845,4 @@ main(void)
          "refused requests and failed transfers passed");
     return 0;
 }
+#endif

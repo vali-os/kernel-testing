@@ -695,12 +695,14 @@ __TestTranslatedRun(void)
         assert(__CountLines("IOMMU test device: PASS, 5 cases\n") == 1);
         assert(__CountLines(": PASS\n") == 5 && __CountLines("FAILED") == 0);
 
+        // The SMMUv3 of QEMU reports a fault for every 4 bytes that are refused.
+        // Each case must cause one fault, so no refused part may be longer.
         assert(g_transferCount == 5);
-        __AssertTransfer(0, FIRST_ADDRESS, 64);
-        __AssertTransfer(1, 0x8000, 64);
-        __AssertTransfer(2, FIRST_ADDRESS + PAGE_SIZE, 64);
-        __AssertTransfer(3, FIRST_ADDRESS + PAGE_SIZE - 8, 16);
-        __AssertTransfer(4, FIRST_ADDRESS, 64);
+        __AssertTransfer(0, FIRST_ADDRESS, 4);
+        __AssertTransfer(1, 0x8000, 4);
+        __AssertTransfer(2, FIRST_ADDRESS + PAGE_SIZE, 4);
+        __AssertTransfer(3, FIRST_ADDRESS + PAGE_SIZE - 4, 8);
+        __AssertTransfer(4, FIRST_ADDRESS, 4);
 
         // Case 4 faults on the page behind the buffer, which held the mapping
         // of case 3 before.

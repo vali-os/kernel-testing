@@ -124,8 +124,8 @@ static struct {
     char Text[256];
 } g_diagnostics[32];
 static unsigned int g_diagnosticCount;
-// NOTICE lines (OSSYSLOGLEVEL_TRACE without __TRACE) are only kept for a
-// test that sets this. The other tests count warnings and errors alone.
+// NOTICE lines (OSSYSLOGLEVEL_TRACE without __TRACE) and DEBUG lines are only
+// kept for a test that sets this. The other tests count warnings and errors alone.
 static int g_recordNotices;
 
 void
@@ -137,7 +137,7 @@ OSSysLogWrite(
     va_list arguments;
 
     if (level != OSSYSLOGLEVEL_WARNING && level != OSSYSLOGLEVEL_ERROR &&
-        !(g_recordNotices && level == OSSYSLOGLEVEL_TRACE)) {
+        !(g_recordNotices && (level == OSSYSLOGLEVEL_TRACE || level == OSSYSLOGLEVEL_DEBUG))) {
         return;
     }
     CHECK(g_diagnosticCount < sizeof(g_diagnostics) / sizeof(g_diagnostics[0]));
@@ -1228,7 +1228,7 @@ main(
     parent->Length = sizeof(*parent);
     parent->VendorId = 0x1de4;
     parent->Identification.Description = strdup("RP1 parent");
-    CHECK(DmDeviceCreate(parent, 0, &parentId) == OS_EOK);
+    CHECK(DmDeviceCreate(parent, 0, 0, &parentId) == OS_EOK);
     __WireValidation(parentId);
     __AcpiWireValidation(parentId);
     // Each refused manifest logs, so the diagnostics start empty for every case.
@@ -1275,7 +1275,7 @@ main(
     CHECK(DmDriverMatchScore(specific->Configuration, &identification) == 0);
 
     platform = __Platform(parentId, ethernet, sizeof(ethernet));
-    CHECK(DmDeviceCreate(&platform->Base, 0, &ethId) == OS_EOK);
+    CHECK(DmDeviceCreate(&platform->Base, 0, 0, &ethId) == OS_EOK);
     DmDeviceRefreshDrivers();
     CHECK(!g_deliveries && !DmDeviceIsBindable(parentId));
     CHECK(DmHandleIoctl(700, ethId, OSIOCTLREQUEST_BUS_CONTROL, &control, sizeof(control)) == OS_EPERMISSIONS);
@@ -1288,7 +1288,7 @@ main(
     CHECK(g_deliveries == 1);
 
     platform = __Platform(parentId, "snps,dwc3", sizeof("snps,dwc3"));
-    CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, &usbId) == OS_EOK);
+    CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, 0, &usbId) == OS_EOK);
     CHECK(DmDeviceFindLocked(usbId)->State == DmDeviceNoDriver);
     usb = __Driver("driver:\n  compatibles: [\"snps,dwc3\"]\n", "dwc3", 0);
     DmDeviceRefreshDrivers();
@@ -1301,7 +1301,7 @@ main(
     __TestTlmmManifest(parentId);
     platform = __Platform(parentId, "snps,dwc3", sizeof("snps,dwc3"));
     g_failSend = 1;
-    CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, &lateId) == OS_EOK);
+    CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, 0, &lateId) == OS_EOK);
     CHECK(DmDeviceFindLocked(lateId)->State == DmDeviceDriverRequested && usb->Devices.count == 1);
     DmDeviceRefreshDrivers();
     CHECK(g_deliveries == 2 && g_lastDevice == usbId && usb->Devices.count == 1);
@@ -1310,7 +1310,7 @@ main(
 
     queued = __Driver("driver:\n  compatibles: [\"test,pending\"]\n", "pending", 0);
     platform = __Platform(parentId, "test,pending", sizeof("test,pending"));
-    CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, &cancelledId) == OS_EOK);
+    CHECK(DmDeviceCreate(&platform->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, 0, &cancelledId) == OS_EOK);
     CHECK(queued->Devices.count == 1);
     CHECK(DmDeviceDestroy(cancelledId) == OS_EOK && !queued->Devices.count);
     deliveries = g_deliveries;

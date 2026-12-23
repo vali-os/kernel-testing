@@ -17,11 +17,14 @@
 
 static struct {
     // The answers the pipe code sent, and how many of each.
-    int      Opens, Flushes, Closes;
-    oserr_t  OpenStatus, FlushStatus, CloseStatus;
+    int      Opens, Flushes, Closes, Detaches;
+    oserr_t  OpenStatus, FlushStatus, CloseStatus, DetachStatus;
     uint32_t PipeId, SlotLimit, FlushRound;
 
     // The results events, in order. FailEvents makes the next sends fail.
+    // DuringEvent runs once inside the next send. It stands for a request that
+    // another job handles while the send waits for room at the client.
+    void        (*DuringEvent)(uint32_t pipeId);
     int           Events, FailEvents;
     gracht_conn_t EventClient;
     uint32_t      EventPipe, EventRound, EventResults;
@@ -38,6 +41,14 @@ static struct {
     int      Doorbells;
     uint32_t DoorbellTarget;
 } g_pipeTest;
+
+extern void* g_testControllerIndex;
+extern void  TestLimitStart(unsigned int seconds);
+extern void  TestLimitStop(void);
+
+static struct usb_controller_device_index g_pipeControllerIndex = {
+    .deviceId = PIPE_TEST_DEVICE, .pointer = &g_cancelController.Base
+};
 
 static XhciDevice_t*  g_pipeDevice;
 static UsbScheduler_t g_pipeScheduler;
@@ -84,6 +95,17 @@ ctt_usbhost_close_pipe_response(
 }
 
 int
+ctt_usbhost_device_detach_response(
+    struct gracht_message* message,
+    oserr_t                status)
+{
+    CHECK(message->client == PIPE_TEST_CLIENT + 2);
+    g_pipeTest.Detaches++;
+    g_pipeTest.DetachStatus = status;
+    return 0;
+}
+
+int
 ctt_usbhost_event_pipe_results_single(
     gracht_server_t*                  server,
     const gracht_conn_t               client,
@@ -94,6 +116,12 @@ ctt_usbhost_event_pipe_results_single(
 {
     CHECK(server == (gracht_server_t*)0x5E);
     CHECK(results_count >= 1 && results_count <= USB_PIPE_BATCH_MAX);
+    if (g_pipeTest.DuringEvent != NULL) {
+        void (*request)(uint32_t) = g_pipeTest.DuringEvent;
+
+        g_pipeTest.DuringEvent = NULL;
+        request(pipeId);
+    }
     if (g_pipeTest.FailEvents > 0) {
         g_pipeTest.FailEvents--;
         return -1;
@@ -173,6 +201,7 @@ __PipeSetup(
     memset(g_descriptors, 0, sizeof(g_descriptors));
     g_pipeControllerDevice.Id = PIPE_TEST_DEVICE;
     controller->Base.Device = &g_pipeControllerDevice;
+    g_testControllerIndex = &g_pipeControllerIndex;
     controller->Base.Scheduler = &g_pipeScheduler;
     atomic_store(&g_nextPipeId, 1);
     controller->DCBaa = g_pipeDcbaa;
@@ -250,6 +279,25 @@ __PipeOpen(
     return g_pipeTest.PipeId;
 }
 
+// Opens a pipe on a device that is gone or is being detached. It is refused, and
+// nothing of it is left: no ID, no pool, no mapping, no record and no client.
+static void
+__PipeOpenRefused(
+    _In_ enum ctt_usb_transfer_direction direction)
+{
+    int opens = g_pipeTest.Opens;
+    int attaches = g_pipeTest.Attaches;
+    int maps = g_mapCalls;
+    int clients = g_pipeTest.Registrations;
+
+    __PipeOpenFrom(PIPE_TEST_CLIENT, 1, direction, USBSPEED_HIGH, PIPE_TEST_SLOT, PIPE_TEST_SLOTS, 0,
+        direction == CTT_USB_TRANSFER_DIRECTION_IN ? GrantTokenScopeWrite : GrantTokenScopeRead);
+    CHECK(g_pipeTest.Opens == opens + 1 && g_pipeTest.OpenStatus == OS_ENOENT);
+    CHECK(g_pipeTest.PipeId == 0 && g_pipeTest.SlotLimit == 0);
+    CHECK(g_pipeTest.Attaches == attaches && g_mapCalls == maps && g_pipeTest.Registrations == clients);
+    CHECK(g_cancelController.Base.Pipes.head == NULL);
+}
+
 static void
 __PipeSubmit(
     _In_ uint32_t                           pipeId,
@@ -277,6 +325,29 @@ __PipeClose(
     struct gracht_message message = { .client = PIPE_TEST_CLIENT };
 
     ctt_usbhost_close_pipe_invocation(&message, PIPE_TEST_DEVICE, pipeId);
+}
+
+// usbd's request to detach the device of the pipes.
+static void
+__PipeDetachDevice(void)
+{
+    struct gracht_message message = { .client = PIPE_TEST_CLIENT + 2 };
+
+    ctt_usbhost_device_detach_invocation(&message, PIPE_TEST_DEVICE, 0, 0, 5);
+}
+
+// Runs the commands of a detach on the model: Stop Endpoint, then Disable
+// Slot, each with a pass of the manager. The driver frees the device and its
+// endpoints at the end.
+static void
+__PipeFinishDetach(void)
+{
+    __ModelDeliver();
+    __ModelDeliver();
+    __ModelDeliver();
+    CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 1);
+    CHECK(g_cancelController.Devices.head == NULL);
+    g_pipeDevice = NULL;
 }
 
 static UsbManagerPipe_t*
@@ -839,77 +910,411 @@ __TestPipeFlush(void)
          "unsent results dropped, new round after each flush passed");
 }
 
-// The device is pulled with slots on the ring and slots that still wait for
-// the endpoint. Every one comes back with OS_ENOENT, and so does each later
-// request. The pipe still has to be closed.
+// Checks a pipe after its device was detached: nothing is mapped, and the
+// record answers every request with OS_ENOENT until a flush or a close.
+static void
+__CheckDetachedPipe(
+    _In_ uint32_t pipeId,
+    _In_ bool     close)
+{
+    struct ctt_usb_pipe_request request = { .slot = 7, .offset = 0, .length = 64 };
+    UsbManagerPipe_t*           pipe = __PipeGet(pipeId);
+    uint32_t                    results = g_pipeTest.ResultCount;
+    int                         begins = g_beginCalls;
+
+    CHECK(pipe->State == USB_PIPE_DETACHED && pipe->QueuedCount == 0 && pipe->Pool.ID == UUID_INVALID);
+    CHECK(g_mapCalls == g_unmapCalls && g_beginCalls == g_endCalls && g_shmReleases == g_pipeTest.Attaches);
+    CHECK(g_cancelController.Base.TransactionList.head == NULL);
+    __PipeSubmit(pipeId, &request, 1);
+    CHECK(g_pipeTest.ResultCount == results + 1 && g_pipeTest.EventRound == pipe->Round);
+    CHECK(g_pipeTest.Results[results].slot == 7 && g_pipeTest.Results[results].status == OS_ENOENT);
+    CHECK(g_beginCalls == begins);
+    if (close) {
+        __PipeClose(pipeId);
+        CHECK(g_pipeTest.CloseStatus == OS_ENOENT);
+    } else {
+        __PipeFlush(pipeId);
+        CHECK(g_pipeTest.FlushStatus == OS_ENOENT);
+    }
+    CHECK(g_cancelController.Base.Pipes.head == NULL);
+}
+
+// The device is pulled with slots on the ring, with slots that still wait
+// for the endpoint, and with no slot queued at all. Every queued slot comes
+// back with OS_ENOENT before the pipe is unmapped. usbd gets its answer when
+// Disable Slot has completed and every mapping is gone, and not before.
 static void
 __TestPipeDevicePulled(void)
 {
     struct ctt_usb_pipe_request requests[8];
-    USBAddress_t                address = { .DeviceAddress = 5 };
-    UsbManagerPipe_t*                  pipe;
+    UsbManagerPipe_t*           pipe;
     uint32_t                    pipeId;
     uint32_t                    i;
 
-    // First with the slots still waiting for Configure Endpoint, which the
-    // model holds back.
+    for (i = 0; i < 4; i++) {
+        requests[i] = (struct ctt_usb_pipe_request) { .slot = i, .offset = 0, .length = 1536 };
+    }
+
+    // The slots wait for Configure Endpoint, which the model holds back.
     __PipeSetup(USBSPEED_HIGH);
     pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
     pipe = __PipeGet(pipeId);
     g_model.Hang = 0;
-    for (i = 0; i < 4; i++) {
-        requests[i] = (struct ctt_usb_pipe_request) { .slot = i, .offset = 0, .length = 1536 };
-    }
     __PipeSubmit(pipeId, requests, 4);
     CHECK(pipe->QueuedCount == 4 && g_beginCalls == 0);
-    UsbPipesDeviceDetached(&g_cancelController.Base, &address);
-    __PipeProcess();
-    CHECK(pipe->State == USB_PIPE_GONE && pipe->QueuedCount == 0);
-    // Each slot is taken back on its own here, so each result has its event.
-    CHECK(g_pipeTest.ResultCount == 4);
+    __PipeDetachDevice();
+    CHECK(pipe->State == USB_PIPE_GONE && pipe->QueuedCount == 0 && g_pipeTest.Detaches == 0);
+    CHECK(g_pipeTest.Events == 1 && g_pipeTest.ResultCount == 4);
     for (i = 0; i < 4; i++) {
         CHECK(g_pipeTest.Results[i].slot == i && g_pipeTest.Results[i].status == OS_ENOENT);
     }
-    // A request after the pull is answered the same way and reaches nothing.
-    __PipeSubmit(pipeId, requests, 1);
-    CHECK(g_pipeTest.ResultCount == 5 && g_pipeTest.Results[4].status == OS_ENOENT && g_beginCalls == 0);
-    // A flush of a pulled pipe with nothing queued answers at once.
-    __PipeFlush(pipeId);
-    CHECK(g_pipeTest.FlushStatus == OS_EOK && pipe->State == USB_PIPE_GONE);
-    // A new device may reuse the endpoint while the old pipe is still open.
+    // The controller still has the slot, so nothing is unmapped yet.
+    CHECK(g_unmapCalls == 0 && g_shmReleases == 0);
+    // A new device may reuse the endpoint while the old pipe is there.
     CHECK(!__EndpointHasPipe(&g_cancelController.Base, &(struct ctt_usb_pipe) {
         .device_address = 5, .endpoint_address = 1, .direction = CTT_USB_TRANSFER_DIRECTION_IN }));
     g_model.Hang = -1;
-    __PipeTeardown(pipeId);
+    __ModelRun();
+    __PipeFinishDetach();
+    __PipeProcess();
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
     __PipeFixtureTeardown();
 
-    // Then with the slots on the ring. The driver's detach stops the
-    // endpoint, disables the slot and returns the slots.
+    // The slots are on the ring. The detach stops the endpoint, disables the
+    // slot and returns the slots.
     __PipeSetup(USBSPEED_HIGH);
     pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
     pipe = __PipeGet(pipeId);
     __PipeSubmit(pipeId, requests, 4);
     __ModelDeliver();
     CHECK(g_beginCalls == 4 && pipe->QueuedCount == 4);
-    UsbPipesDeviceDetached(&g_cancelController.Base, &address);
+    g_model.Hang = g_cancelController.CommandRing.EnqueueIndex;
+    __PipeDetachDevice();
     CHECK(pipe->State == USB_PIPE_GONE && pipe->QueuedCount == 4);
-    CHECK(HCIDeviceDetach(&g_cancelController.Base, &address) == OS_EOK);
-    __ModelDeliver();
-    __ModelDeliver();
-    __ModelDeliver();
     __PipeProcess();
-    CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 1);
-    CHECK(pipe->QueuedCount == 0 && g_beginCalls == 4 && g_endCalls == 4);
+    CHECK(g_pipeTest.Detaches == 0 && g_pipeTest.Events == 0 && g_unmapCalls == 0 && g_endCalls == 0);
+    g_model.Hang = -1;
+    __ModelRun();
+    __PipeFinishDetach();
+    CHECK(g_beginCalls == 4 && g_endCalls == 4 && g_unmapCalls == PIPE_TEST_SLOTS && g_shmReleases == 1);
     CHECK(g_pipeTest.Events == 1 && g_pipeTest.EventResults == 4);
     for (i = 0; i < 4; i++) {
         CHECK(g_pipeTest.Results[i].status == OS_ENOENT && g_pipeTest.Results[i].length == 0);
     }
-    // The driver has freed the device and its endpoints.
-    g_pipeDevice = NULL;
-    __PipeTeardown(pipeId);
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, false);
     __PipeFixtureTeardown();
-    puts("USB pipes: a pulled device returns waiting and queued slots with OS_ENOENT, "
-         "later requests too passed");
+
+    // No slot is queued, as between the prepare and the start of a network
+    // adapter. The client learns of the pull from its first request.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    __PipeDetachDevice();
+    __PipeFinishDetach();
+    __PipeProcess();
+    CHECK(g_pipeTest.Events == 0 && g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
+    __PipeFixtureTeardown();
+    puts("USB pipes: a detach returns every slot with OS_ENOENT, unmaps the pool, then answers, "
+         "and later requests get OS_ENOENT passed");
+}
+
+// A detach from start to end inside the send of a results event.
+static void
+__PipeDetachDuringEvent(
+    _In_ uint32_t pipeId)
+{
+    (void)pipeId;
+    __PipeDetachDevice();
+    __PipeFinishDetach();
+    CHECK(g_unmapCalls == 0 && g_shmReleases == 0 && g_pipeTest.Detaches == 0);
+}
+
+// The first results event of a pulled device fails, and a flush arrives while
+// the detach sends it again.
+static void
+__PipeFlushDuringNextEvent(
+    _In_ uint32_t pipeId)
+{
+    (void)pipeId;
+    g_pipeTest.FailEvents = 1;
+    g_pipeTest.DuringEvent = __PipeFlush;
+}
+
+// Cases around a detach that is running: a flush that waits, an unmap that
+// fails, a results event that cannot be sent, a pipe opened for a device that
+// is not there, and a detach that is given up.
+static void
+__TestPipeDetachEdges(void)
+{
+    struct ctt_usb_pipe_request requests[4];
+    UsbManagerPipe_t*           pipe;
+    uint32_t                    pipeId;
+    uint32_t                    i;
+
+    for (i = 0; i < 4; i++) {
+        requests[i] = (struct ctt_usb_pipe_request) { .slot = i, .offset = 0, .length = 512 };
+    }
+
+    // The flush gets its answer first, and no slot gets a result.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    pipe = __PipeGet(pipeId);
+    __PipeSubmit(pipeId, requests, 4);
+    __ModelDeliver();
+    g_model.Hang = g_cancelController.CommandRing.EnqueueIndex;
+    __PipeFlush(pipeId);
+    CHECK(g_pipeTest.Flushes == 0 && pipe->State == USB_PIPE_FLUSHING);
+    __PipeDetachDevice();
+    CHECK(pipe->State == USB_PIPE_GONE_FLUSHING);
+    g_model.Hang = -1;
+    __ModelRun();
+    __PipeFinishDetach();
+    __PipeProcess();
+    CHECK(g_pipeTest.Flushes == 1 && g_pipeTest.FlushStatus == OS_EOK && g_pipeTest.Events == 0);
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
+    __PipeFixtureTeardown();
+
+    // One slot cannot be unmapped. The detach is not answered, the pipe is
+    // still found, and a close goes on with the slots that are left. The
+    // detach is answered by the next pass.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    pipe = __PipeGet(pipeId);
+    __PipeDetachDevice();
+    g_failUnmapAfter = 40;
+    __PipeFinishDetach();
+    CHECK(g_pipeTest.Detaches == 0 && g_unmapCalls == 40 && pipe->State == USB_PIPE_GONE);
+    __PipeClose(pipeId);
+    CHECK(g_pipeTest.CloseStatus == OS_EBUSY && __PipeGet(pipeId) == pipe);
+    g_failUnmapAfter = -1;
+    __PipeProcess();
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
+    __PipeFixtureTeardown();
+
+    // Every slot is unmapped, but the pool cannot be released. The memory is
+    // still attached, so the detach is not answered.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    pipe = __PipeGet(pipeId);
+    __PipeDetachDevice();
+    g_failShmRelease = 1;
+    __PipeFinishDetach();
+    CHECK(g_unmapCalls == PIPE_TEST_SLOTS && g_pipeTest.Detaches == 0 && pipe->State == USB_PIPE_GONE);
+    g_failShmRelease = 0;
+    __PipeProcess();
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
+    __PipeFixtureTeardown();
+
+    // The whole detach runs while a results event of the pipe is being sent.
+    // The pipe is unmapped after the send.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    g_pipeTest.DuringEvent = __PipeDetachDuringEvent;
+    __PipeSubmit(pipeId, &(struct ctt_usb_pipe_request) { .slot = 0, .offset = 0, .length = 0 }, 1);
+    CHECK(g_pipeTest.Events == 1 && g_pipeTest.Results[0].status == OS_EINVALPARAMS);
+    __PipeProcess();
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
+    __PipeFixtureTeardown();
+
+    // A flush arrives while the detach itself sends the results. Both are
+    // answered in the same pass, the flush first.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    __PipeSubmit(pipeId, requests, 4);
+    __ModelDeliver();
+    __PipeDetachDevice();
+    g_pipeTest.DuringEvent = __PipeFlushDuringNextEvent;
+    __ModelDeliver();
+    CHECK(g_cancelController.Devices.head == NULL);
+    g_pipeDevice = NULL;
+    CHECK(g_pipeTest.Events == 1 && g_pipeTest.ResultCount == 4);
+    CHECK(g_pipeTest.Flushes == 1 && g_pipeTest.FlushStatus == OS_EOK);
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __CheckDetachedPipe(pipeId, true);
+    __PipeFixtureTeardown();
+
+    // The client is gone, so its results event cannot be sent. The detach
+    // does not wait for it.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    __PipeSubmit(pipeId, requests, 4);
+    __ModelDeliver();
+    __PipeDetachDevice();
+    g_pipeTest.FailEvents = 2;
+    __PipeFinishDetach();
+    CHECK(g_pipeTest.Events == 0 && g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+
+    // A new pipe for the device that is gone is refused.
+    __PipeClose(pipeId);
+    __PipeOpenRefused(CTT_USB_TRANSFER_DIRECTION_OUT);
+    __PipeFixtureTeardown();
+
+    // The same while the detach is still running.
+    __PipeSetup(USBSPEED_HIGH);
+    g_model.Hang = g_cancelController.CommandRing.EnqueueIndex;
+    __PipeDetachDevice();
+    __PipeOpenRefused(CTT_USB_TRANSFER_DIRECTION_IN);
+    g_model.Hang = -1;
+    __ModelRun();
+    __PipeFinishDetach();
+    __PipeProcess();
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    __PipeFixtureTeardown();
+
+    // Disable Slot fails three times. The answer is an error, the pipe is
+    // gone but stays mapped, as the controller may still write to its slots.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    pipe = __PipeGet(pipeId);
+    __PipeSubmit(pipeId, requests, 4);
+    __ModelDeliver();
+    g_model.DisableSlotCode = 5;
+    __PipeDetachDevice();
+    for (i = 0; i < 4; i++) {
+        __ModelDeliver();
+        __ModelDeliver();
+        CHECK(g_pipeTest.Detaches == 0 || g_pipeDevice->State == XHCI_DEVICE_DETACH_FAILED);
+        __Tick(1);
+    }
+    __PipeProcess();
+    CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 3 && g_testErrorLines == 1);
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EDEVFAULT);
+    CHECK(pipe->State == USB_PIPE_GONE && g_unmapCalls == 0 && g_shmReleases == 0);
+    UsbManagerClearTransfers(&g_cancelController.Base);
+    UsbPipesDestroyAll(&g_cancelController.Base);
+    CHECK(g_mapCalls == g_unmapCalls && g_shmReleases == 1);
+    g_model.DisableSlotCode = 0;
+    __PipeFixtureTeardown();
+    puts("USB pipes: a detach during a flush, with a failing unmap, without a client, "
+         "a pipe for an absent device and a detach given up passed");
+}
+
+// Transfers of the queue path, as the HID and mass storage drivers use them,
+// belong to no pipe. When the slot is disabled the driver reports the end of
+// the detach, but the buffer of such a transfer is still mapped until the
+// manager has destroyed its record. Here that unmap fails for a while. The
+// detach is answered only after the record is gone. Transfers of other devices
+// do not hold it back, also if just one part of their address differs.
+static void
+__TestPipeDetachWaitsForTransfers(void)
+{
+    static const struct {
+        enum USBTransferType      Type;
+        enum USBTransferDirection Direction;
+    } kinds[] = {
+        { USBTRANSFER_TYPE_INTERRUPT, USBTRANSFER_DIRECTION_IN },
+        { USBTRANSFER_TYPE_BULK, USBTRANSFER_DIRECTION_OUT }
+    };
+    static const USBAddress_t otherAddresses[] = {
+        { .HubAddress = 1, .DeviceAddress = 5 },
+        { .PortAddress = 1, .DeviceAddress = 5 },
+        { .DeviceAddress = 6 }
+    };
+    UsbManagerController_t* controller = &g_cancelController.Base;
+    UsbManagerTransfer_t    others[3];
+    UsbManagerTransfer_t    transfer;
+    UsbManagerDetach_t*     detach;
+
+    for (size_t kind = 0; kind < sizeof(kinds) / sizeof(kinds[0]); kind++) {
+        __PipeSetup(USBSPEED_HIGH);
+        for (int i = 0; i < 3; i++) {
+            others[i] = (UsbManagerTransfer_t) {
+                .DeviceID = PIPE_TEST_DEVICE, .Type = USBTRANSFER_TYPE_INTERRUPT,
+                .State = USBTRANSFER_STATE_QUEUED, .Address = otherAddresses[i]
+            };
+            ELEMENT_INIT(&others[i].ListHeader, 0, &others[i]);
+            list_append(&controller->TransactionList, &others[i].ListHeader);
+        }
+
+        // The transfer waits for Configure Endpoint first and is then on the
+        // hardware.
+        transfer = (UsbManagerTransfer_t) {
+            .DeviceID = PIPE_TEST_DEVICE, .Type = kinds[kind].Type, .Direction = kinds[kind].Direction,
+            .Speed = USBSPEED_HIGH, .MaxPacketSize = 64,
+            .Address = { .DeviceAddress = 5, .EndpointAddress = 1 },
+            .SHMHandle = { .ID = 17, .Payload = g_source },
+            .Dma = { .Context = (struct DMAContext*)42, .BufferLength = 64 }
+        };
+        ELEMENT_INIT(&transfer.ListHeader, 0, &transfer);
+        list_append(&controller->TransactionList, &transfer.ListHeader);
+        CHECK(UsbTransferDmaPrepare(&transfer) == OS_EOK && HCITransferQueue(&transfer) == OS_EOK);
+        __ModelDeliver();
+        CHECK(transfer.Pipe == NULL && transfer.Dma.HardwareActive && g_beginCalls == 1);
+        g_destroyed = 0;
+
+        // The slot is off and the driver has reported a success, but the
+        // buffer cannot be unmapped.
+        g_failUnmapAfter = 0;
+        __PipeDetachDevice();
+        __PipeFinishDetach();
+        CHECK(controller->Detaches.head != NULL);
+        detach = controller->Detaches.head->value;
+        CHECK(detach->State == USB_DETACH_CLEANUP && detach->Status == OS_EOK);
+        CHECK(!transfer.Dma.HardwareActive && g_endCalls == 1 && g_unmapCalls == 0 && g_destroyed == 0);
+        CHECK(controller->TransactionList.count == 4 && g_pipeTest.Detaches == 0);
+        __PipeProcess();
+        CHECK(g_pipeTest.Detaches == 0 && controller->Detaches.count == 1);
+
+        // The unmap works again. The pass that destroys the record answers.
+        g_failUnmapAfter = -1;
+        __PipeProcess();
+        CHECK(g_destroyed == 1 && g_unmapCalls == 1 && controller->TransactionList.count == 3);
+        CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+        CHECK(controller->Detaches.head == NULL);
+
+        for (int i = 0; i < 3; i++) {
+            CHECK(others[i].State == USBTRANSFER_STATE_QUEUED);
+            list_remove(&controller->TransactionList, &others[i].ListHeader);
+        }
+        __PipeFixtureTeardown();
+    }
+    puts("USB pipes: a detach waits until the queued transfers of its device are unmapped, "
+         "and not for those of other devices passed");
+}
+
+// A detach is not left waiting when the controller cannot run commands: it
+// is answered with an error when the controller does not run, and when the
+// controller fails while the detach waits.
+static void
+__TestPipeDetachFailedController(void)
+{
+    __PipeSetup(USBSPEED_HIGH);
+    g_cancelController.State = XHCI_CONTROLLER_HALTED;
+    __PipeDetachDevice();
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EDEVFAULT);
+    CHECK(g_pipeDevice->State == XHCI_DEVICE_ADDRESSED);
+    g_cancelController.State = XHCI_CONTROLLER_RUNNING;
+
+    g_model.Hang = g_cancelController.CommandRing.EnqueueIndex;
+    __PipeDetachDevice();
+    CHECK(g_pipeTest.Detaches == 1 && g_cancelController.Base.Detaches.head != NULL);
+    // A second detach does not take the place of the first.
+    __PipeDetachDevice();
+    CHECK(g_pipeTest.Detaches == 2 && g_pipeTest.DetachStatus == OS_EBUSY);
+    __ControllerFailed(&g_cancelController, "the test says so");
+    CHECK(g_pipeTest.Detaches == 3 && g_pipeTest.DetachStatus == OS_EDEVFAULT);
+    CHECK(g_cancelController.Base.Detaches.head == NULL);
+    __PipeFixtureTeardown();
+
+    // The controller is taken down while a detach waits. Everything is
+    // unmapped then, so the answer is a success.
+    __PipeSetup(USBSPEED_HIGH);
+    g_model.Hang = g_cancelController.CommandRing.EnqueueIndex;
+    __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    __PipeDetachDevice();
+    CHECK(g_pipeTest.Detaches == 0);
+    __DestroyRequests(&g_cancelController.Base);
+    CHECK(g_mapCalls == g_unmapCalls && g_shmReleases == 1);
+    CHECK(g_pipeTest.Detaches == 1 && g_pipeTest.DetachStatus == OS_EOK);
+    CHECK(g_cancelController.Base.Pipes.head == NULL && g_cancelController.Base.Detaches.head == NULL);
+    __PipeFixtureTeardown();
+    puts("USB pipes: a detach on a failed controller answers an error, controller teardown answers it passed");
 }
 
 // The controller is taken down with a pipe open, and a close that cannot
@@ -956,14 +1361,192 @@ __TestPipeTeardown(void)
     CHECK(endpoint != NULL && endpoint->TransferRing.Used == 4);
     UsbManagerClearTransfers(&g_cancelController.Base);
     CHECK(g_cancelController.Base.TransactionList.head == NULL);
-    CHECK(g_cancelController.Base.Pipes.head == NULL);
+    CHECK(__PipeGet(pipeId)->State == USB_PIPE_DETACHED);
     CHECK(g_pipeTest.Events == 1 && g_pipeTest.EventResults == 4);
     CHECK(g_pipeTest.Results[0].status == OS_ENOENT);
     CHECK(g_endCalls == 4 && g_unmapCalls == PIPE_TEST_SLOTS && g_shmReleases == 1);
     CHECK(endpoint->Pending.head == NULL);
+    // The records go with the controller.
+    UsbPipesDestroyAll(&g_cancelController.Base);
+    CHECK(g_cancelController.Base.Pipes.head == NULL);
     __PipeFixtureTeardown();
     puts("USB pipes: a failed close keeps the pipe shut, controller teardown ends every device access "
          "and unmaps the pool passed");
+}
+
+// The controller is being taken down and its halt fails, so the transfers
+// are still on the ring and every slot is still mapped. A flush and a close
+// must answer OS_EBUSY until the teardown has unmapped the pool. OS_ENOENT
+// would tell the client that no mapping is left, and it would reuse the
+// memory (docs/usb-ethernet-design.md, P5).
+static void
+__TestPipeTeardownPending(void)
+{
+    UsbManagerController_t*     controller = &g_cancelController.Base;
+    struct ctt_usb_pipe_request requests[4];
+    uint32_t                    pipeId;
+    uint32_t                    idlePipeId;
+    uint32_t                    i;
+
+    // The second pipe is mapped and has no slot queued.
+    __PipeSetup(USBSPEED_HIGH);
+    idlePipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_OUT, USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    for (i = 0; i < 4; i++) {
+        requests[i] = (struct ctt_usb_pipe_request) { .slot = i, .offset = 0, .length = 512 };
+    }
+    __PipeSubmit(pipeId, requests, 4);
+    __ModelDeliver();
+    CHECK(g_beginCalls == 4 && g_endCalls == 0);
+
+    // What HCIControllerDestroy does when XhciHalt fails.
+    CHECK(UsbManagerBeginControllerDestroy(controller));
+    UsbManagerRetryControllerDestroy(controller);
+    CHECK(controller->State.Phase == USB_CONTROLLER_DESTROY_PENDING);
+
+    __PipeFlush(pipeId);
+    __PipeClose(pipeId);
+    CHECK(g_mapCalls - g_unmapCalls == 2 * PIPE_TEST_SLOTS && g_shmReleases == 0);
+    CHECK(g_pipeTest.FlushStatus == OS_EBUSY);
+    CHECK(g_pipeTest.CloseStatus == OS_EBUSY);
+    __PipeFlush(idlePipeId);
+    CHECK(g_pipeTest.FlushStatus == OS_EBUSY);
+    __PipeClose(idlePipeId);
+    CHECK(g_pipeTest.CloseStatus == OS_EBUSY);
+    CHECK(g_mapCalls - g_unmapCalls == 2 * PIPE_TEST_SLOTS && g_shmReleases == 0);
+
+    // The next attempt halts the controller and unmaps the pool. From then
+    // on the pipe is not known, and that is true.
+    UsbManagerClearTransfers(controller);
+    CHECK(g_mapCalls == g_unmapCalls && g_beginCalls == g_endCalls && g_shmReleases == 2);
+    __PipeFlush(pipeId);
+    CHECK(g_pipeTest.FlushStatus == OS_ENOENT);
+    __PipeClose(idlePipeId);
+    CHECK(g_pipeTest.CloseStatus == OS_ENOENT);
+    __PipeClose(pipeId);
+    CHECK(g_pipeTest.CloseStatus == OS_ENOENT);
+    CHECK(controller->Pipes.head == NULL);
+    list_remove(&g_destroyPending, &controller->DestroyElement);
+    controller->State.Phase = USB_CONTROLLER_INITIALIZING;
+    __PipeFixtureTeardown();
+    puts("USB pipes: flush and close answer OS_EBUSY while a controller teardown is pending passed");
+}
+
+// The controller stops while a flush waits for slots on the hardware, and one
+// slot cannot be unmapped. The flush must not hold up the driver. It is
+// answered with OS_ENOENT once a later pass has unmapped the pipe, or when the
+// controller goes away. A close may not take the pipe from under it.
+static void
+__TestPipeStoppedDuringFlush(void)
+{
+    struct ctt_usb_pipe_request requests[4];
+    UsbManagerPipe_t*           pipe;
+    uint32_t                    pipeId;
+    uint32_t                    i;
+
+    for (i = 0; i < 4; i++) {
+        requests[i] = (struct ctt_usb_pipe_request) { .slot = i, .offset = 0, .length = 512 };
+    }
+
+    for (int destroyed = 0; destroyed < 2; destroyed++) {
+        __PipeSetup(USBSPEED_HIGH);
+        pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+        pipe = __PipeGet(pipeId);
+        __PipeSubmit(pipeId, requests, 4);
+        __ModelDeliver();
+        g_model.Hang = g_cancelController.CommandRing.EnqueueIndex;
+        __PipeFlush(pipeId);
+        CHECK(g_pipeTest.Flushes == 0 && pipe->State == USB_PIPE_FLUSHING && pipe->QueuedCount == 4);
+
+        // What the driver does after a host error, with the 11th unmap
+        // failing.
+        g_failUnmapAfter = 10;
+        UsbManagerClearTransfers(&g_cancelController.Base);
+        CHECK(g_unmapCalls == 10 && pipe->State == USB_PIPE_GONE && pipe->QueuedCount == 0);
+        CHECK(g_pipeTest.Flushes == 0);
+
+        // The next passes come to an end and leave the flush waiting, as the
+        // pipe still has mappings.
+        TestLimitStart(5);
+        __PipeProcess();
+        __PipeProcess();
+        TestLimitStop();
+        CHECK(g_pipeTest.Flushes == 0 && g_testWarningLines == 1);
+        __PipeClose(pipeId);
+        CHECK(g_pipeTest.CloseStatus == OS_EBUSY && __PipeGet(pipeId) == pipe);
+
+        // The unmap would work now, but the flush has to be answered before a
+        // close can free the pipe.
+        g_failUnmapAfter = -1;
+        __PipeClose(pipeId);
+        CHECK(g_pipeTest.CloseStatus == OS_EBUSY && __PipeGet(pipeId) == pipe && g_unmapCalls == 10);
+        if (destroyed) {
+            UsbManagerClearTransfers(&g_cancelController.Base);
+            UsbPipesDestroyAll(&g_cancelController.Base);
+        } else {
+            __PipeProcess();
+        }
+        CHECK(g_pipeTest.Flushes == 1 && g_pipeTest.FlushStatus == OS_ENOENT && g_pipeTest.Events == 0);
+        CHECK(g_mapCalls == g_unmapCalls && g_beginCalls == g_endCalls && g_shmReleases == 1);
+        CHECK(g_cancelController.Base.Pipes.head == NULL);
+        __PipeFixtureTeardown();
+    }
+
+    // A pipe whose pool was never released is freed with the controller. That
+    // is a leak, so it gets a line of its own.
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    g_failShmRelease = 1;
+    UsbManagerClearTransfers(&g_cancelController.Base);
+    CHECK(__PipeGet(pipeId)->State == USB_PIPE_GONE && g_testWarningLines == 1);
+    UsbPipesDestroyAll(&g_cancelController.Base);
+    CHECK(g_testWarningLines == 2 && g_cancelController.Base.Pipes.head == NULL);
+    g_failShmRelease = 0;
+    __PipeFixtureTeardown();
+    puts("USB pipes: a flush that waits when the controller stops is answered after the unmap, "
+         "and never holds up the driver passed");
+}
+
+// A flush and a close arrive while a results event of the pipe is being sent.
+// The send can wait for room at the client, and another job handles the
+// request meanwhile. Neither may change the results or free the pipe under
+// the send. Both answer after it.
+static void
+__TestPipeRequestsDuringSend(void)
+{
+    struct ctt_usb_pipe_request requests[4];
+    UsbManagerPipe_t*           pipe;
+    uint32_t                    pipeId;
+    uint32_t                    i;
+
+    __PipeSetup(USBSPEED_HIGH);
+    pipeId = __PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH);
+    pipe = __PipeGet(pipeId);
+    for (i = 0; i < 4; i++) {
+        requests[i] = (struct ctt_usb_pipe_request) { .slot = i, .offset = 0, .length = 512 };
+    }
+    __PipeSubmit(pipeId, requests, 4);
+    __ModelDeliver();
+    CHECK(__PipeTransferEvent(pipeId, 0, XHCI_TRB_COMPLETION_SUCCESS, 0));
+    CHECK(__PipeTransferEvent(pipeId, 1, XHCI_TRB_COMPLETION_SUCCESS, 0));
+    CHECK(__PipeTransferEvent(pipeId, 2, XHCI_TRB_COMPLETION_SUCCESS, 0));
+    CHECK(__PipeTransferEvent(pipeId, 3, XHCI_TRB_COMPLETION_SUCCESS, 0));
+    g_pipeTest.DuringEvent = __PipeFlush;
+    __PipeProcess();
+    CHECK(g_pipeTest.Events == 1 && g_pipeTest.EventResults == 4 && g_pipeTest.EventRound == 0);
+    CHECK(g_pipeTest.Flushes == 1 && g_pipeTest.FlushStatus == OS_EOK && g_pipeTest.FlushRound == 1);
+    CHECK(pipe->DoneCount == 0 && pipe->QueuedCount == 0 && pipe->State == USB_PIPE_OPEN);
+
+    __PipeSubmit(pipeId, requests, 2);
+    CHECK(__PipeTransferEvent(pipeId, 0, XHCI_TRB_COMPLETION_SUCCESS, 0));
+    CHECK(__PipeTransferEvent(pipeId, 1, XHCI_TRB_COMPLETION_SUCCESS, 0));
+    g_pipeTest.DuringEvent = __PipeClose;
+    __PipeProcess();
+    CHECK(g_pipeTest.Events == 2 && g_pipeTest.EventResults == 2);
+    CHECK(g_pipeTest.Closes == 1 && g_pipeTest.CloseStatus == OS_EOK);
+    CHECK(g_cancelController.Base.Pipes.head == NULL && g_mapCalls == g_unmapCalls && g_shmReleases == 1);
+    __PipeFixtureTeardown();
+    puts("USB pipes: a flush and a close that arrive during a results event answer after it passed");
 }
 
 static void
@@ -974,5 +1557,11 @@ __TestPipes(void)
     __TestPipeRefusals();
     __TestPipeFlush();
     __TestPipeDevicePulled();
+    __TestPipeDetachEdges();
+    __TestPipeDetachWaitsForTransfers();
+    __TestPipeDetachFailedController();
     __TestPipeTeardown();
+    __TestPipeTeardownPending();
+    __TestPipeStoppedDuringFlush();
+    __TestPipeRequestsDuringSend();
 }

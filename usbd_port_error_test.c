@@ -1,5 +1,9 @@
-// Host test for usbd's handling of a port that its hub gave up
-// (UsbCorePortError in services/usbd/port_event.c).
+// Host test for usbd's handling of port events and of a port that its hub gave
+// up (UsbCorePortEvent and UsbCorePortError in services/usbd/port_event.c).
+//
+// A device that was pulled and replaced before usbd handled the event is
+// removed, and the new one is set up. An event for a device that is still
+// there changes nothing.
 //
 // A hub driver reports a port error when the port can no longer be used: an
 // over-current state, or the link of a SuperSpeed port that failed. The
@@ -25,6 +29,8 @@ static int                 g_creates;
 static int                 g_destroys;
 static oserr_t             g_destroyStatus;
 static bool                g_noPort;
+static bool                g_replaced;
+static int                 g_replacedChecks;
 
 void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 
@@ -80,6 +86,17 @@ UsbCoreDevicesCreate(
     return OS_EOK;
 }
 
+// Whether the device on the port is another one than the one that was set up.
+bool
+UsbCoreDevicesIsReplaced(
+    _In_ UsbPort_t*                 port,
+    _In_ const USBPortDescriptor_t* portDescriptor)
+{
+    CHECK(port == &g_port && port->Device == &g_device && portDescriptor->Connected == 1);
+    g_replacedChecks++;
+    return g_replaced;
+}
+
 oserr_t
 UsbCoreDevicesDestroy(
     _In_ UsbController_t* controller,
@@ -103,9 +120,27 @@ main(void)
     g_descriptor = (USBPortDescriptor_t) { .Speed = USBSPEED_SUPER, .Enabled = 1, .Connected = 1 };
     UsbCorePortEvent(TEST_HUB, 3);
     CHECK(g_creates == 1 && g_port.Device == &g_device && g_port.Connected == 1);
-    // The same state again is a refresh and sets nothing up.
+    // The same state again with the same device is a refresh and sets nothing
+    // up.
     UsbCorePortEvent(TEST_HUB, 3);
-    CHECK(g_creates == 1 && g_destroys == 0);
+    CHECK(g_creates == 1 && g_destroys == 0 && g_replacedChecks == 1);
+
+    // Pulled and plugged before the event: the port reads as connected again,
+    // but the device is another one.
+    g_replaced = true;
+    UsbCorePortEvent(TEST_HUB, 3);
+    CHECK(g_destroys == 1 && g_creates == 2 && g_port.Device == &g_device && g_port.Connected == 1);
+    g_replaced = false;
+
+    // A pull that is seen removes the device without that check.
+    g_descriptor.Connected = g_descriptor.Enabled = 0;
+    UsbCorePortEvent(TEST_HUB, 3);
+    CHECK(g_destroys == 2 && g_creates == 2 && g_port.Connected == 0 && g_replacedChecks == 2);
+    g_descriptor.Connected = g_descriptor.Enabled = 1;
+    UsbCorePortEvent(TEST_HUB, 3);
+    CHECK(g_creates == 3 && g_replacedChecks == 2);
+    g_creates = 1;
+    g_destroys = 0;
 
     // The hub gives the port up. The device is removed and the port counts
     // as empty.
@@ -143,6 +178,7 @@ main(void)
     g_noPort = true;
     UsbCorePortError(TEST_HUB, 3);
     CHECK(g_port.Connected == 1 && g_destroys == 2);
+    puts("usbd port events: a replaced device is removed and the new one set up passed");
     puts("usbd port error: the device is removed, the port counts as empty and the next port event sets a device up passed");
     return 0;
 }

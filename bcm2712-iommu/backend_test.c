@@ -528,14 +528,25 @@ static void __RunHooksEndToEnd(void)
     const OSDmaRequester_t function = {
         .Kind = DMA_REQUESTER_PCI, .Id = 0x0100, .PathLength = 2, .Path = { 0x10, 0x00 }
     };
-    DeviceTree_t*          tree = NULL;
-    DMAIOMMURoute_t        route;
-    OSFirmwareDmaRoute_t   acpiRoute;
+    const OSDmaRequester_t  node = { .Kind = DMA_REQUESTER_DEVICE_TREE, .Id = 100 };
+    DeviceTree_t*           tree = NULL;
+    DMAIOMMURoute_t         route;
+    OSFirmwareDmaRoute_t    acpiRoute;
+    DMAIOMMUReservedRange_t ranges[DMA_IOMMU_MAX_FIRMWARE_RANGES];
+    uint32_t                rangeCount = 77;
 
     BCM2712ModelBegin(false);
     assert(ArchIommuResolvePci(&function, &route) == OS_ENOTSUPPORTED);
     assert(ArchIommuResolvePci(NULL, &route) == OS_EINVALPARAMS);
     assert(ArchIommuResolvePci(&function, NULL) == OS_EINVALPARAMS);
+
+    // No Device Tree node has memory that firmware keeps in use.
+    assert(ArchIommuGetReservedMemory(NULL, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, &rangeCount) == OS_EINVALPARAMS);
+    assert(ArchIommuGetReservedMemory(&node, NULL, DMA_IOMMU_MAX_FIRMWARE_RANGES, &rangeCount) == OS_EINVALPARAMS);
+    assert(ArchIommuGetReservedMemory(&node, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, NULL) == OS_EINVALPARAMS);
+    assert(rangeCount == 77);
+    assert(ArchIommuGetReservedMemory(&node, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, &rangeCount) == OS_EOK);
+    assert(rangeCount == 0);
     assert(ArchIommuResolveAcpiDevice("\\_SB_.DEV0", &acpiRoute) == OS_EOK &&
            acpiRoute.Status == OS_ENOTSUPPORTED);
     assert(ArchIommuResolveDeviceTree(0, &route) == OS_EINVALPARAMS);

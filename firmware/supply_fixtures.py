@@ -1,4 +1,5 @@
-"""DT fixture for the regulator and SD host decoders.
+"""DT fixture for the regulator and SD host decoders and for the "ddc" entries
+of a dependency plan.
 
 Each node name says what the decoder must do with it. supply_decode_test.c
 checks every node by name. Nodes sit directly below the root, which uses one
@@ -13,6 +14,11 @@ from platform_fixtures import Tree, cells, string  # noqa: E402
 GPIO = 1        # two-cell GPIO controller
 GPIO3 = 2       # three-cell GPIO controller
 SUPPLY = 3      # regulator that SD hosts name as a supply
+I2C = 4         # I2C controller that display nodes name in "ddc"
+I2C_OFF = 5     # I2C controller that is disabled
+I2C_SELF = 6    # display node that names itself in "ddc"
+PINS = 7        # pin state below a pin controller
+MISSING = 99    # no node has this handle
 
 
 def regulator(t, name, compatible, props):
@@ -47,6 +53,53 @@ def host(t, name, *props, child=None, child_status=None, ranges=1):
         if child_status is not None:
             t.prop('status', string(child_status))
         t.end()
+    t.end()
+
+
+def display(t, name, *props):
+    t.begin(name)
+    t.prop('compatible', string('test,display'))
+    for key, value in props:
+        t.prop(key, value)
+    t.end()
+
+
+def displays(t):
+    """Nodes that name an I2C controller in "ddc", as an HDMI node does.
+
+    ddc-parent is a bus that names one for itself and has two devices.
+    """
+    for name, handle, status in [('i2c-on', I2C, 'okay'), ('i2c-off', I2C_OFF, 'disabled')]:
+        t.begin(name)
+        t.prop('compatible', string('test,i2c'))
+        t.prop('phandle', cells(handle))
+        t.prop('status', string(status))
+        t.end()
+    t.begin('pinctrl')
+    t.prop('compatible', string('test,pinctrl'))
+    t.begin('ddc-pins')
+    t.prop('phandle', cells(PINS))
+    t.end()
+    t.end()
+
+    display(t, 'ddc-ok', ('ddc', cells(I2C)))
+    display(t, 'ddc-none')
+    display(t, 'ddc-other-name', ('ddc-i2c-bus', cells(I2C)))
+    display(t, 'ddc-order', ('hpd-gpios', cells(GPIO, 1, 0)), ('ddc', cells(I2C)), ('pinctrl-0', cells(PINS)),
+            ('vdd-supply', cells(SUPPLY)))
+    display(t, 'ddc-empty', ('ddc', b''))
+    display(t, 'ddc-short', ('ddc', b'\0\0\4'))
+    display(t, 'ddc-two', ('ddc', cells(I2C, I2C)))
+    display(t, 'ddc-zero', ('ddc', cells(0)))
+    display(t, 'ddc-unknown', ('ddc', cells(MISSING)))
+    display(t, 'ddc-disabled', ('ddc', cells(I2C_OFF)))
+    display(t, 'ddc-self', ('phandle', cells(I2C_SELF)), ('ddc', cells(I2C_SELF)))
+    display(t, 'ddc-full', ('ddc', cells(I2C)), *[(f's{i}-supply', cells(SUPPLY)) for i in range(32)])
+    t.begin('ddc-parent')
+    t.prop('compatible', string('simple-bus'))
+    t.prop('ddc', cells(I2C))
+    display(t, 'ddc-child')
+    display(t, 'ddc-child-own', ('ddc', cells(I2C)))
     t.end()
 
 
@@ -136,6 +189,7 @@ def build():
     host(t, 'mmc@1700', ('reset-gpios', cells(GPIO, 1, 0)))
     host(t, 'mmc@1800', child='wifi@1', child_status='disabled')
     host(t, 'serial@1100', ('cd-gpios', cells(GPIO, 7, 0)))
+    displays(t)
     t.end()
     return t.finish()
 

@@ -479,6 +479,17 @@ OnEvent(
     return OS_ENOENT;
 }
 
+oserr_t
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
+{
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
+}
+
 void
 ctt_driver_register_device_invocation(
     _In_ struct gracht_message*   message,

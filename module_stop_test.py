@@ -1,4 +1,5 @@
-"""Exercise the driver contract's stop request in the module runtime.
+"""Exercise the driver contract's stop and remove_device requests in the module
+runtime.
 
 The test builds testing/module_stop_test.c, which includes
 librt/libcrt/module.c and librt/libcrt/module-dev.c. With --mutation-check,
@@ -39,6 +40,17 @@ MUTATIONS = (
     ("answer is always OS_EOK", MODULE_STOP, "MODULE_STOP_SOURCE",
      "    status = ctt_driver_stop_response(message, oserr);",
      "    status = ctt_driver_stop_response(message, OS_EOK);"),
+    ("unknown reason handed to the driver", MODULE_STOP, "MODULE_STOP_SOURCE",
+     "    if (reason > DeviceRemoveLeaving) {", "    if (0) {"),
+    ("last reason refused", MODULE_STOP, "MODULE_STOP_SOURCE",
+     "    if (reason > DeviceRemoveLeaving) {", "    if (reason >= DeviceRemoveLeaving) {"),
+    ("removal without its reason", MODULE_STOP, "MODULE_STOP_SOURCE",
+     "OnDeviceRemove(deviceId, (enum DeviceRemoveReason)reason);", "OnDeviceRemove(deviceId, DeviceRemoveGone);"),
+    ("result of the removal not sent", MODULE_STOP, "MODULE_STOP_SOURCE",
+     "    status = ctt_driver_remove_device_response(message, oserr);",
+     "    status = ctt_driver_remove_device_response(message, OS_EOK);"),
+    ("removal not answered", MODULE_STOP, "MODULE_STOP_SOURCE",
+     "    status = ctt_driver_remove_device_response(message, oserr);", "    status = 0;"),
 )
 
 

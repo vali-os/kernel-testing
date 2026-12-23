@@ -32,12 +32,12 @@ MUTATIONS = (
      "    if (entry->State != ADAPTER_ENTRY_REMOVING && entry->InstanceId != 0) {\n        DEBUG(",
      "    if (entry->InstanceId != 0) {\n        DEBUG("),
     ("session is closed before the port is reported", "registry.c",
-     "        __RemovePort(entry);\n\n        // The caller knows",
+     "        __RemovePort(entry, \"\");\n\n        // The caller knows",
      "        if (__EntryHasSession(entry)) {\n            (void)NetAdapterDriverEnded(entry->Adapter);\n        }\n"
-     "        __RemovePort(entry);\n\n        // The caller knows"),
+     "        __RemovePort(entry, \"\");\n\n        // The caller knows"),
     ("port of a driver that still runs is closed like a removed one", "registry.c",
-     "entry->Port >= portCount) {\n            __RemovePort(entry);\n",
-     "entry->Port >= portCount) {\n            __RemovePort(entry);\n"
+     "entry->Port >= portCount) {\n            __RemovePort(entry, \"\");\n",
+     "entry->Port >= portCount) {\n            __RemovePort(entry, \"\");\n"
      "            (void)NetAdapterDriverEnded(entry->Adapter);\n"),
     ("removed port is reattached", "registry.c",
      "    if (entry->State != ADAPTER_ENTRY_ATTACHED ||\n        (snapshot->State",
@@ -75,8 +75,52 @@ MUTATIONS = (
     ("fault does not close the session", "client.c",
      "    entry->Adapter->LastError = fault->status;\n    NetAdapterClose(entry->Adapter);\n",
      "    entry->Adapter->LastError = fault->status;\n"),
-    ("dropped event is not logged", "client.c", "        if (entry->DroppedEvents++ == 0) {", "        if (false) {"),
-    ("every dropped event is logged", "client.c", "        if (entry->DroppedEvents++ == 0) {", "        if (true) {"),
+    ("dropped event is not logged", "client.c",
+     "        } else if (entry->DroppedEvents++ == 0) {", "        } else if (false) {"),
+    ("every dropped event is logged", "client.c",
+     "        } else if (entry->DroppedEvents++ == 0) {", "        } else if (true) {"),
+    ("event before the session is a warning", "client.c",
+     "                TRACE(\"NET-ADAPTER:", "                WARNING(\"NET-ADAPTER:"),
+    ("every event before the session is logged", "client.c",
+     "            if (entry->EarlyEvents++ == 0) {", "            if (true) {"),
+    ("event before the session hides the warning", "client.c",
+     "            if (entry->EarlyEvents++ == 0) {", "            if (entry->DroppedEvents++ == 0) {"),
+    ("event before the session is delivered", "client.c",
+     "        }\n        return NULL;\n    }\n    return entry;",
+     "        }\n        return entry->Session.id == 0 ? entry : NULL;\n    }\n    return entry;"),
+    ("driver without the device is asked for good", "registry.c",
+     "    if (__DriverHasNoDevice(entry, &snapshot)) {", "    if (false) {"),
+    ("any error of GET_INFO removes the port", "registry.c",
+     "        snapshot->LastError != OS_ENOENT || snapshot->Info.port_count != 0) {",
+     "        (snapshot->LastError == OS_ETIMEOUT || snapshot->Info.port_count != 0)) {"),
+    ("GET_INFO without an answer removes the port", "registry.c",
+     "        snapshot->LastError != OS_ENOENT || snapshot->Info.port_count != 0) {",
+     "        (snapshot->LastError != OS_ENOENT && snapshot->LastError != OS_ETIMEOUT) ||\n"
+     "        snapshot->Info.port_count != 0) {"),
+    ("OS_ENOENT to OPEN removes the port", "registry.c",
+     "        snapshot->LastError != OS_ENOENT || snapshot->Info.port_count != 0) {",
+     "        snapshot->LastError != OS_ENOENT) {"),
+    ("OS_ENOENT to a request of an open session removes the port", "registry.c",
+     "    if (entry->State != ADAPTER_ENTRY_ATTACHED || snapshot->State != NET_ADAPTER_FAILED ||\n"
+     "        snapshot->LastError != OS_ENOENT || snapshot->Info.port_count != 0) {",
+     "    if (entry->State != ADAPTER_ENTRY_ATTACHED ||\n"
+     "        (snapshot->State != NET_ADAPTER_CLOSED &&\n"
+     "         (snapshot->State != NET_ADAPTER_FAILED || snapshot->Info.port_count != 0)) ||\n"
+     "        snapshot->LastError != OS_ENOENT) {"),
+    ("port is reattached after it was given up", "registry.c",
+     "        __RemovePort(entry, \", its driver has no such device\");\n",
+     "        __RemovePort(entry, \", its driver has no such device\");\n"
+     "        __SetPendingDriver(entry, entry->Driver);\n"),
+    ("consumer does not hear of a port that was given up", "registry.c",
+     "        __RemovePort(entry, \", its driver has no such device\");\n",
+     "        DEBUG(\"netadapter device=%u port=%u was removed: instance=%llu, its driver has no such device\",\n"
+     "              entry->Device, entry->Port, (unsigned long long)entry->InstanceId);\n"
+     "        entry->State = ADAPTER_ENTRY_REMOVING;\n"
+     "        NetworkAdapterRegistryClosePortLocked(entry);\n"),
+    ("log line does not say why the port was given up", "registry.c",
+     "        __RemovePort(entry, \", its driver has no such device\");\n", "        __RemovePort(entry, \"\");\n"),
+    ("port that port 0 lists is given up", "registry.c",
+     "    if (entry->Port == 0) {\n        return true;", "    if (true) {\n        return true;"),
     ("free slots are serviced", "registry.c",
      "    return __EntryHasSession(entry);\n}\n\n/**\n * @brief Finds the registry slots",
      "    return true;\n}\n\n/**\n * @brief Finds the registry slots"),

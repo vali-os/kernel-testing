@@ -52,6 +52,9 @@ Seven test programs can go into an image, chosen with --program:
   the manifest, which also gives grant-control. "graphics-end" starts a
   second process that imports the second image into a graphics session and
   ends without close, and the program must be able to import it after that.
+  "modes" shows every mode of the output for a few seconds and goes back to
+  mode 0. "hotplug" asks for the HDMI cable to be pulled and put back, and
+  checks what the display module reports.
   Its README lists the result lines.
 - disktouch: the disk check in testing/target/disktouch. It waits, then
   writes a file to a directory, flushes it, reads it back and compares it.
@@ -184,9 +187,11 @@ PROGRAMS = {
     # the mode: "color-bars" (also an empty line), "gpu-present", where the
     # V3D renders into the second image, "gpu-render-wait", where the
     # display module also waits for the GPU jobs, "session-end", where a
-    # child process of the program takes control and ends without close, or
+    # child process of the program takes control and ends without close,
     # "graphics-end", where a child imports an image into a graphics session
-    # and ends without close (testing/target/displaytest/README.md).
+    # and ends without close, "modes", which shows every mode of the output, or
+    # "hotplug", which asks for the HDMI cable to be pulled and put back
+    # (testing/target/displaytest/README.md).
     # The GPU part uses the calls and the render list of the V3D board test.
     # The session-end mode gets the child_exited event of processd, so the
     # program builds the client of the process contract, and it gives its
@@ -195,7 +200,8 @@ PROGRAMS = {
     # no capability, so that mode keeps displaytest.yaml.
     'displaytest': Program('displaytest', ('../v3dtest/test_run.c', '../v3dtest/test_calls.c',
                                            '../v3dtest/test_views.c', '../v3dtest/render_list.c',
-                                           'gpu_present.c', 'session_end.c', 'graphics_end.c', 'displaytest.c'),
+                                           'gpu_present.c', 'session_end.c', 'graphics_end.c', 'modes.c',
+                                           'hotplug.c', 'displaytest.c'),
                            'DISPLAYTEST_ARGUMENTS',
                            protocol_sources=('ctt_display_service_client.c', 'ctt_graphics_service_client.c',
                                              'ctt_graphics_v3d_service_client.c', 'sys_process_service_client.c'),

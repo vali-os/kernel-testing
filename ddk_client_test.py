@@ -53,8 +53,15 @@ TESTS = (
          '        WARNING("DeviceRegister: registration rejected: %u", oserr);\n        return UUID_INVALID;\n',
          '        WARNING("DeviceRegister: registration rejected: %u", oserr);\n'),
         ("removal result read after a failed wait",
-         '        WARNING("DeviceUnregister: device %u wait failed: %i", deviceId, status);\n'
-         '        return OS_EPROTOCOL;\n', ""),
+         '        return oserr;\n    }\n\n    status = sys_device_unregister_result',
+         '    }\n\n    status = sys_device_unregister_result'),
+        ("removal without its flags", "&msg.base, deviceId, flags);", "&msg.base, deviceId, 0);"),
+        ("removal shorter than the driver's time", "#define __UNREGISTER_TIMEOUT_MS 20000",
+         "#define __UNREGISTER_TIMEOUT_MS 10000"),
+        ("late answer reported as a protocol error", "errno == ETIMEDOUT ? OS_ETIMEOUT : OS_EPROTOCOL", "OS_EPROTOCOL"),
+        ("request that got no answer kept",
+         "        status = gracht_client_abandon(GetGrachtClient(), &msg.base);\n", ""),
+        ("driver without support is a warning", "    if (oserr == OS_ENOTSUPPORTED) {", "    if (0) {"),
         ("failed removal decode reported as success",
          '        WARNING("DeviceUnregister: device %u decode failed: %i", deviceId, status);\n'
          '        return OS_EPROTOCOL;\n',

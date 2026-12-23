@@ -1,60 +1,14 @@
 pci_cfg_write iommu-testdev 00:03.0 @0x4 <- 0x406
-iommu_testdev_dma_write gva=0x100000 len=64
-iommu_testdev_dma_write gva=0x8000 len=64
+iommu_testdev_dma_write gva=0x100000 len=4
+iommu_testdev_dma_write gva=0x8000 len=4
 vtd_dmar_fault sid 0x18 fault 5 addr 0x8000 write 1
 vtd_frr_new index 0 high 0x500000018 low 0x8000
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8004 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8008 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x800c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8010 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8014 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8018 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x801c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8020 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8024 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8028 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x802c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8030 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8034 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x8038 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x803c write 1
-iommu_testdev_dma_write gva=0x101000 len=64
+iommu_testdev_dma_write gva=0x101000 len=4
 vtd_dmar_fault sid 0x18 fault 5 addr 0x101000 write 1
 vtd_frr_new index 0 high 0x500000018 low 0x101000
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101004 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101008 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10100c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101010 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101014 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101018 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10101c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101020 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101024 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101028 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10102c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101030 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101034 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101038 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10103c write 1
-iommu_testdev_dma_write gva=0x100ff8 len=16
+iommu_testdev_dma_write gva=0x100ffc len=8
 vtd_dmar_fault sid 0x18 fault 5 addr 0x101000 write 1
 vtd_frr_new index 0 high 0x500000018 low 0x101000
-vtd_dmar_fault sid 0x18 fault 5 addr 0x101004 write 1
-iommu_testdev_dma_write gva=0x100000 len=64
+iommu_testdev_dma_write gva=0x100000 len=4
 vtd_dmar_fault sid 0x18 fault 5 addr 0x100000 write 1
 vtd_frr_new index 0 high 0x500000018 low 0x100000
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100004 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100008 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10000c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100010 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100014 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100018 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10001c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100020 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100024 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100028 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10002c write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100030 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100034 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x100038 write 1
-vtd_dmar_fault sid 0x18 fault 5 addr 0x10003c write 1

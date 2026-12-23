@@ -36,6 +36,10 @@ and 3 must work again afterwards. The replies of the burst that arrive only
 after the cable is back are counted in the result as late_replies. QEMU takes
 frames out of the TX ring without a link too, reports them as sent and drops
 them, so the count is normally zero. A real card keeps them in the ring.
+
+With --usb-replug the script then pulls the USB adapter and plugs in a new one, 18
+times. Nothing of an old adapter may be left in the guest, and each new one must
+work (see usb_replug.py). AMD64 runs on a q35 machine then.
 """
 import argparse
 import json
@@ -597,19 +601,25 @@ def main():
     parser.add_argument("--cable-pull", action="store_true",
                         help="Pull the cable out and plug it in again after the other checks. Needs --nic e1000e, "
                              "whose driver logs the link")
+    parser.add_argument("--usb-replug", action="store_true",
+                        help="Pull the USB adapter and plug in a new one after the other checks, several times. "
+                             "Needs --nic usb-net")
     parser.add_argument("--timeout", type=int, default=240,
                         help="Seconds to wait for the DHCP exchange and the first ARP reply")
     args = parser.parse_args()
     if args.cable_pull and args.nic != "e1000e":
         parser.error("--cable-pull needs --nic e1000e")
+    if args.usb_replug and args.nic != "usb-net":
+        parser.error("--usb-replug needs --nic usb-net")
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):
         if not path.is_file():
             parser.error(f"file not found: {path}")
 
-    # dhcp_server builds on the frame helpers and the link of this file, so it
-    # is imported here, where it is needed, and not at the top, which would
-    # make the two modules import each other.
+    # dhcp_server and usb_replug build on the frame helpers and the link of this
+    # file, so they are imported here, where they are needed, and not at the top,
+    # which would make the modules import each other.
     import dhcp_server
+    import usb_replug
 
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -620,7 +630,9 @@ def main():
     link = dhcp_server.Link()
     command = qemu_command(args, out, link)
     streams = {}
-    if args.cable_pull:
+    if args.usb_replug:
+        command = usb_replug.prepare_command(command)
+    if args.cable_pull or args.usb_replug:
         command += ["-qmp", "stdio"]
         streams = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
     (out / "command.json").write_text(json.dumps(command, indent=2))
@@ -629,7 +641,7 @@ def main():
     with (out / "qemu.log").open("w") as log:
         process = subprocess.Popen(command, **{"stdout": log, "stderr": log, **streams})
         try:
-            monitor = Monitor(process) if args.cable_pull else None
+            monitor = Monitor(process) if streams else None
             deadline = time.monotonic() + args.timeout
             lease = dhcp_server.serve_until_bound(link, deadline)
             result["configured"] = not lease
@@ -677,7 +689,9 @@ def main():
                     for wrong in outcome["wrong"]:
                         result["failures"].append(f"TCP {outcome['case']}: {wrong}")
 
-                if monitor is not None:
+                if args.usb_replug:
+                    result["replug"] = usb_replug.exercise(link, monitor, serial)
+                if args.cable_pull:
                     result["cable"] = pull_cable(link, monitor, serial)
                     result["failures"] += [f"cable pull: {wrong}" for wrong in result["cable"]["wrong"]]
         finally:
@@ -690,6 +704,8 @@ def main():
                     process.wait()
 
     text = serial.read_text(errors="replace")
+    if args.usb_replug and "replug" in result:
+        result["failures"] += usb_replug.check(text, result["replug"])
     result["failures"] += [f"guest log contains '{marker}'" for marker in FAILURES if marker in text]
     result["frames_from_guest"] = len(link.log)
     (out / "results.json").write_text(json.dumps(result, indent=2))

@@ -27,7 +27,7 @@ trees=("$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" "$root/boot/rpi/firmware/bc
 
 for source in bus/rp1/child-resources bus/rp1/child bus/rp1/publish bus/rp1/waiting \
               bus/rp1/runtime bus/rp1/rp1 dependency/consumer/requests \
-              dependency/consumer/gpio-line; do
+              dependency/consumer/gpio-line dependency/consumer/connections; do
     clang "${flags[@]}" "${includes[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -Wno-unused-command-line-argument \
         -fsyntax-only "$root/services/deviced/$source.c"
 done
@@ -216,6 +216,17 @@ mutations=(
 
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += 0;"
+    "connections request not routed"
+    "dependency/consumer/requests.c"
+    "        case OSIOCTLREQUEST_DEVICE_CONNECTIONS:"
+    "        case OSIOCTLREQUEST_DEVICE_CONNECTIONS + 1:"
+    "connections request refused while the bus shuts down"
+    "dependency/consumer/requests.c"
+    "            return DmConsumerConnections(consumer, buffer, length);"
+    "            if (__RequireRunningBus(rules, deviceId, \"connections request\") != OS_EOK) {
+                return OS_EBUSY;
+            }
+            return DmConsumerConnections(consumer, buffer, length);"
     "controller enable while the bus shuts down"
     "dependency/consumer/requests.c"
     "        status = __RequireRunningBus(rules, deviceId, \"controller enable\");"

@@ -44,11 +44,14 @@ LOST_STEP = (
     "        operations->DriverLost(device->Bus.Context);\n"
     "    }\n\n")
 
+# The check of __DmaHasEnded that a held lease stops the event.
+HELD_LEASE = "    if (dmaStatus != OS_EOK) {\n        return false;\n    }\n\n    switch (proof) {"
+
 # Step 5 of DmDeviceDriverLost.
 GONE_STEP = (
     "    // Step 5. Clients may free the memory they shared with the driver once they\n"
     "    // get the event, so it needs proof that DMA has ended.\n"
-    "    if (__DmaHasEnded(kind, dmaStatus)) {\n"
+    "    if (__DmaHasEnded(device->Kind, dmaStatus, proof)) {\n"
     "        __SendDeviceGone(device, deviceId);\n"
     "    }\n\n")
 
@@ -156,8 +159,8 @@ MUTATIONS = (
      "        TRACE(\"DmDeviceRequestAcquire",
      "    if (device->State == DmDeviceRemoving) {\n        TRACE(\"DmDeviceRequestAcquire"),
     ("requests not waited for", DEVICES, "DEVICES_SOURCE",
-     "    requestStatus = __WaitForDriverRequests(device, deviceId, &running);",
-     "    requestStatus = OS_EOK;\n    running = 0;"),
+     "    requestStatus = __WaitForDriverRequests(device, deviceId, 1, runningOut);",
+     "    requestStatus = OS_EOK;\n    *runningOut = 0;"),
     ("DriverLost before the DMA wait", DEVICES, "DEVICES_SOURCE",
      DMA_STEP + LOST_STEP, LOST_STEP + DMA_STEP),
     ("driver cleared before DriverLost", DEVICES, "DEVICES_SOURCE",
@@ -190,6 +193,13 @@ MUTATIONS = (
     ("kept lease logged as an error", DEVICES, "DEVICES_SOURCE",
      "    if (dmaStatus == OS_ENOTSUPPORTED) {\n        WARNING(",
      "    if (0) {\n        WARNING("),
+    ("exit job cleans a device that its process removes", DEVICES, "DEVICES_SOURCE",
+     "    if (device->State == DmDeviceRemoving && device->RegistrantPrincipal != 0) {", "    if (0) {"),
+    ("exit job skips every device in removal", DEVICES, "DEVICES_SOURCE",
+     "    if (device->State == DmDeviceRemoving && device->RegistrantPrincipal != 0) {",
+     "    if (device->State == DmDeviceRemoving) {"),
+    ("skipped device logged as a failure", DRIVERS, "DISCOVER_SOURCE",
+     "status != OS_ETIMEOUT && status != OS_EBUSY) {", "status != OS_ETIMEOUT) {"),
     # The device_update event of an ended driver (step 5).
     ("clients not told", DEVICES, "DEVICES_SOURCE", GONE_STEP, ""),
     ("clients told twice", DEVICES, "DEVICES_SOURCE", GONE_STEP, GONE_STEP + GONE_STEP),
@@ -198,11 +208,11 @@ MUTATIONS = (
     ("clients told before the lease is released", DEVICES, "DEVICES_SOURCE",
      DMA_STEP, "    __SendDeviceGone(device, deviceId);\n" + DMA_STEP),
     ("clients told with the lease kept", DEVICES, "DEVICES_SOURCE",
-     "    return dmaStatus == OS_EOK;\n}", "    return dmaStatus == OS_EOK || dmaStatus == OS_ENOTSUPPORTED;\n}"),
+     HELD_LEASE, HELD_LEASE.replace("OS_EOK", "OS_EOK && dmaStatus != OS_ENOTSUPPORTED")),
     ("clients told with the lease still held", DEVICES, "DEVICES_SOURCE",
-     "    return dmaStatus == OS_EOK;\n}", "    return dmaStatus == OS_EOK || dmaStatus == OS_EBUSY;\n}"),
+     HELD_LEASE, HELD_LEASE.replace("OS_EOK", "OS_EOK && dmaStatus != OS_EBUSY")),
     ("clients told about a USB device", DEVICES, "DEVICES_SOURCE",
-     "    if (kind == DmDeviceDescriptionUsb) {", "    if (0) {"),
+     "            return kind != DmDeviceDescriptionUsb;", "            return true;"),
     ("clients told about a device without a protocol", DEVICES, "DEVICES_SOURCE",
      "    if (device->Protocols.head == NULL) {", "    if (0) {"),
     ("clients told that the device is there", DEVICES, "DEVICES_SOURCE",

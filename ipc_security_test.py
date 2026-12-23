@@ -1,6 +1,7 @@
 """Compile production IPC/SHM and libos with host memory/syscall fixtures."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -14,9 +15,9 @@ with tempfile.TemporaryDirectory(prefix="vali-ipc-security-") as directory:
 #include <os/types/async.h>
 #include <os/types/time.h>
 oserr_t Syscall_IPCSend(IPCMessage_t**, int, OSTimestamp_t*, OSAsyncContext_t*);
-void usched_wait_async(void);
 #define _set_errno(value) (errno = (value))
 """)
+    shutil.copy(ROOT / "librt/libc/include/internal/_async.h", out / "internal/_async.h")
     flags = [os.environ.get("CC", "clang"), "-std=c11", "-fms-extensions", "-fasm-blocks", "-DVALI", "-DKERNELAPI=", "-DKERNELABI=",
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-DIOSETIN=1",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-sign-compare",

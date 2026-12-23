@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Test the choice of a USB configuration in usbd on a POSIX host.
+"""Test the enumeration, the choice of a USB configuration and the removal of a
+device in usbd on a POSIX host.
 
 Builds testing/usbd_enumeration_steps_test.c, which includes the real
-services/usbd/devices.c and configuration.c, and runs it under the address
-and undefined behavior sanitizers. With --mutation-check each change below is
-made to a copy of the usbd sources, and the test must fail for every one.
+services/usbd/devices.c and configuration.c, and testing/usbd_subtree_test.c,
+which adds hubs.c, controllers.c and port_event.c for the removal of a hub with
+devices behind it. Both run under the address and undefined behavior sanitizers.
+With --mutation-check each change below is made to a copy of the usbd sources,
+and the test that covers it must fail for every one.
 """
 import argparse
 import os
@@ -87,15 +90,91 @@ MUTATIONS = [
     ('the value of the first configuration is selected', 'devices.c',
      'device->DefaultConfiguration = configuration.base.ConfigurationValue;',
      'device->DefaultConfiguration = 1;'),
+
+    # The removal of a device.
+    ('the address is freed whatever deviced answers', 'devices.c',
+     '    if (oserr == OS_EOK && detachStatus == OS_EOK) {\n        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);\n        return;',
+     '    if (detachStatus == OS_EOK) {\n        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);\n        return;'),
+    ('the address is freed after a detach that proves nothing', 'devices.c',
+     '    if (oserr == OS_EOK && detachStatus == OS_EOK) {', '    if (oserr == OS_EOK) {'),
+    ('a detach that proves nothing counts as proof', 'devices.c',
+     '    if (detachStatus == OS_EOK) {\n        flags =', '    if (true) {\n        flags ='),
+    ('deviced is not told about the proof', 'devices.c',
+     '        flags = DEVICE_UNREGISTER_FLAG_DMA_ENDED;\n', ''),
+    ('a kept address is not logged', 'devices.c',
+     '        DEBUG("[usb] [%u:%u] the detach of device %u proved', '        TRACE("[usb] [%u:%u] the detach of device %u proved'),
+    ('the address of a device without a driver is kept', 'devices.c',
+     '    } else if (device->Base.device_address != 0) {', '    } else if (false) {'),
+    ('deviced is asked before the detach', 'devices.c',
+     '    detachStatus = UsbDetachDevice(controller->Device->Id, &device->Base);\n',
+     '    detachStatus = OS_EOK;\n    if (device->DeviceId != UUID_INVALID) {\n'
+     '        (void)DeviceUnregister(device->DeviceId, 0);\n    }\n'
+     '    detachStatus = UsbDetachDevice(controller->Device->Id, &device->Base);\n'),
+    ('the address of a failed SET_ADDRESS is not freed', 'devices.c',
+     '    if (reservedAddress != 0) {\n        UsbCoreControllerReleaseAddress(usbController, reservedAddress);',
+     '    if (false) {\n        UsbCoreControllerReleaseAddress(usbController, reservedAddress);'),
+    ('the address of a failed enumeration is freed twice', 'devices.c',
+     '    if (device->Base.device_address != 0) {\n        reservedAddress = 0;\n    }\n', ''),
+    ('every pull is a warning', 'devices.c', '    if (oserr != OS_ENOTSUPPORTED) {', '    if (true) {'),
+    ('an address that stays reserved is not logged', 'devices.c', '    if (oserr != OS_ENOTSUPPORTED) {', '    if (false) {'),
+
+    # A device that was replaced before its port event.
+    ('a port without its enable still has its device', 'devices.c',
+     '    if (!portDescriptor->Enabled) {\n        return true;\n    }\n', ''),
+    ('a device that does not answer is still there', 'devices.c',
+     '              __TransferCodeName(transferStatus));\n        return true;\n    }\n    return memcmp',
+     '              __TransferCodeName(transferStatus));\n        return false;\n    }\n    return memcmp'),
+    ('another device descriptor is not seen', 'devices.c',
+     '    return memcmp(&descriptor, &port->Device->Descriptor, sizeof(descriptor)) != 0;', '    return false;'),
+    ('the device descriptor is not kept', 'devices.c', '    device->Descriptor = deviceDescriptor;\n', ''),
+]
+
+# The same for the removal of a hub with devices behind it.
+SUBTREE_MUTATIONS = [
+    ('a removed hub leaves the devices behind it', 'devices.c',
+     '    if (device->DeviceId != UUID_INVALID && UsbCoreHubsGet(device->DeviceId) != NULL) {',
+     '    if (false) {'),
+    ('the subtree goes after the detach of the hub', 'devices.c',
+     '        UsbCoreHubsUnregister(device->DeviceId);\n'
+     '    }\n'
+     '\n'
+     '    // The detach comes first. It ends the transfers of the device, so the\n'
+     '    // class driver has nothing to wait for when deviced asks it to let go.\n'
+     '    detachStatus = UsbDetachDevice(controller->Device->Id, &device->Base);\n',
+     '    }\n'
+     '    detachStatus = UsbDetachDevice(controller->Device->Id, &device->Base);\n'
+     '    UsbCoreHubsUnregister(device->DeviceId);\n'),
+    ('the hub above is not looked up again', 'port_event.c',
+     '        hub = UsbCoreHubsGet(hubDeviceId);\n        if (!hub) {\n            ERROR("UsbCorePortEvent hub %u is gone',
+     '        if (!hub) {\n            ERROR("UsbCorePortEvent hub %u is gone'),
+    ('a late port event is an error', 'port_event.c',
+     '        DEBUG("UsbCorePortEvent hub', '        ERROR("UsbCorePortEvent hub'),
+    ('a late port error is an error', 'port_event.c',
+     '        DEBUG("UsbCorePortError hub', '        ERROR("UsbCorePortError hub'),
+    ('a port error keeps the device', 'port_event.c',
+     '    if (port->Device) {\n        oserr = UsbCoreDevicesDestroy(controller, port);',
+     '    if (false) {\n        oserr = UsbCoreDevicesDestroy(controller, port);'),
+    ('the record of a hub stays', 'hubs.c',
+     '    hashtable_remove(&g_hubs, &hub);\n', ''),
+    ('the devices on the ports of a hub stay', 'hubs.c',
+     '        if (hub.Ports[i] && hub.Ports[i]->Device) {\n            oserr', '        if (false) {\n            oserr'),
+    ('the port records of a hub stay', 'hubs.c',
+     '        free(hub.Ports[i]);\n', ''),
+    ('a hub without a controller is torn down', 'hubs.c',
+     '    if (controller == NULL) {\n        // The devices', '    if (false) {\n        // The devices'),
+    ('a pending port is forgotten with its hub', 'hubs.c',
+     '            pending->HubDeviceId = parent->DeviceId;\n', ''),
+    ('a hub that is not on a port is registered', 'hubs.c',
+     '    if (hub->DeviceAddress == 0) {', '    if (false) {'),
 ]
 
 
-def build_and_run(directory, generated):
-    """Build the test from the usbd sources in directory. Returns True when it passes."""
+def build_and_run(directory, generated, test='usbd_enumeration_steps_test.c'):
+    """Build a test from the usbd sources in directory. Returns True when it passes."""
     binary = str(directory / 'test')
     command = [os.environ.get('CC', 'clang')] + FLAGS + ['-I' + str(generated)]
     command += ['-I' + str(ROOT / path) for path in INCLUDES]
-    command += [str(directory / 'testing/usbd_enumeration_steps_test.c'), '-o', binary]
+    command += [str(directory / 'testing' / test), str(ROOT / 'librt/libds/list.c'), '-o', binary]
     subprocess.run(command, check=True)
     try:
         return subprocess.run([binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -109,7 +188,9 @@ def mirror(directory):
     shutil.copytree(ROOT / 'services/usbd', directory / 'services/usbd',
                     ignore=shutil.ignore_patterns('docs'))
     (directory / 'testing').mkdir()
-    shutil.copy(ROOT / 'testing/usbd_enumeration_steps_test.c', directory / 'testing')
+    (directory / 'librt').symlink_to(ROOT / 'librt')
+    for test in ('usbd_enumeration_steps_test.c', 'usbd_subtree_test.c'):
+        shutil.copy(ROOT / 'testing' / test, directory / 'testing')
 
 
 def main():
@@ -128,15 +209,18 @@ def main():
 
         clean = temporary / 'clean'
         mirror(clean)
-        result = build_and_run(clean, generated)
-        if result is None or result.returncode != 0:
-            print(result.stdout.decode() if result else 'timeout')
-            raise RuntimeError('usbd configuration test failed')
-        print(result.stdout.decode(), end='', flush=True)
+        for test in ('usbd_enumeration_steps_test.c', 'usbd_subtree_test.c'):
+            result = build_and_run(clean, generated, test)
+            if result is None or result.returncode != 0:
+                print(result.stdout.decode() if result else 'timeout')
+                raise RuntimeError(f'{test} failed')
+            print(result.stdout.decode(), end='', flush=True)
         if not args.mutation_check:
             return
 
-        for number, (name, file, old, new) in enumerate(MUTATIONS):
+        mutations = [('usbd_enumeration_steps_test.c', *mutation) for mutation in MUTATIONS]
+        mutations += [('usbd_subtree_test.c', *mutation) for mutation in SUBTREE_MUTATIONS]
+        for number, (test, name, file, old, new) in enumerate(mutations):
             directory = temporary / f'mutant-{number}'
             mirror(directory)
             source = directory / 'services/usbd' / file
@@ -144,11 +228,11 @@ def main():
             if text.count(old) != 1:
                 raise RuntimeError(f'mutation "{name}": text found {text.count(old)} times in {file}')
             source.write_text(text.replace(old, new))
-            result = build_and_run(directory, generated)
+            result = build_and_run(directory, generated, test)
             if result is not None and result.returncode == 0:
                 raise RuntimeError('Undetected regression: ' + name)
             print('Rejected mutation: ' + name, flush=True)
-        print(f'usbd configuration choice: {len(MUTATIONS)} mutations rejected')
+        print(f'usbd enumeration, configuration choice and removal: {len(mutations)} mutations rejected')
 
 
 if __name__ == '__main__':

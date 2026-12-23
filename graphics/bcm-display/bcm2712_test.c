@@ -241,7 +241,7 @@ __OutputStopped(const struct TestRegModel* model)
 // True when the HDMI encoder's video output is blanked as
 // Bcm2712HdmiDisableVideo leaves it. Clearing HDMI6_HD_VID_CTL_ENABLE hangs
 // the BCM2712, so that step keeps the enable bit and sets CLRRGB and BLANKPIX
-// instead. __StopFailedStart runs it after every failed start, whatever step
+// instead. __StopOutput runs it after every failed start, whatever step
 // failed, so every case checks it. Before the start the test leaves only the
 // enable bit set in HD_VID_CTL. CLRRGB then comes only from the stop, or from
 // the start itself in the cases that fail after the HDMI video start.
@@ -427,7 +427,7 @@ __TestBusyPacketSlotGetsNoInfoFrame(void)
 }
 
 static void
-__TestFailedStopKeepsStarting(void)
+__TestFailedStopIsRemembered(void)
 {
     struct TestRegModel       model;
     struct BcmDisplayHwConfig cfg;
@@ -442,12 +442,12 @@ __TestFailedStopKeepsStarting(void)
     uint32_t slot = 0;
 
     // The HDMI video start fails after PV0 runs, and the pixel valve does not
-    // stop. The other stop steps still run and the output stays Starting.
+    // stop. The other stop steps still run and the output is StopFailed.
     hw = __CreateReadyBackend(&model, &cfg);
     model.PvVideoStuck = true;
     TestRegModelArmFault(&model, hw, &model.Hd, HDMI6_HD_VID_CTL, 1);
     assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
-    assert(hw->OutputState == BcmDisplayOutputStarting);
+    assert(hw->OutputState == BcmDisplayOutputStopFailed);
     assert(TestRegModelLogContains(&model, "PV0 video stop (video enable bit did not clear) failed"));
     assert(TestRegModelLogContains(&model, "the scaler may still read the image"));
     assert((__Rd(&model.Scaler, HVS6D_DISP0_CTRL0) & HVS6_DISP_CTRL0_ENB) == 0U);
@@ -535,7 +535,7 @@ main(void)
     __TestFailedEnableStopsOutput();
     __TestVideoStartWritesPulseBitsOnce();
     __TestBusyPacketSlotGetsNoInfoFrame();
-    __TestFailedStopKeepsStarting();
+    __TestFailedStopIsRemembered();
     __TestDumpStateOnlyReads(false);
     __TestDumpStateOnlyReads(true);
     printf("bcm2712_test: PASSED\n");

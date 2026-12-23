@@ -3,10 +3,11 @@
 
 Builds modules/graphics/edid with Clang, AddressSanitizer and
 UndefinedBehaviorSanitizer: tables_test.c checks every row of its tables,
-parser_test.c parses EDIDs that it builds byte by byte, and limits_test.c
-checks hardware/common/limits.c of bcm-display. Also compiles the sources for
-AArch64 when VALICC is available. With --mutation-check, injects targeted
-faults into a temporary copy and verifies that the named test fails for each.
+parser_test.c parses EDIDs that it builds byte by byte and the EDID of one real
+screen, and limits_test.c checks hardware/common/limits.c of bcm-display. Also
+compiles the sources for AArch64 when VALICC is available. With
+--mutation-check, injects targeted faults into a temporary copy and verifies
+that the named test fails for each.
 """
 
 import argparse
@@ -121,6 +122,8 @@ MUTATIONS = {
         'edid.c', 'if (code >= 129U && code <= 192U) {', 'if (code >= 129U) {', 'parser'),
     'video-code-skip-not-counted': mutation(
         'edid.c', 'monitor->SkippedVideoCodes++;', '(void)monitor;', 'parser'),
+    'extended-block-as-video-codes': mutation(
+        'edid.c', 'if (kind == __DATA_KIND_VIDEO) {', 'if (kind == __DATA_KIND_VIDEO || kind == 7U) {', 'parser'),
     'vendor-id-ignored': mutation(
         'edid.c', 'if (vendor == __VENDOR_HDMI && ', 'if (', 'parser'),
     'vendor-short-block': mutation(
@@ -224,6 +227,8 @@ MUTATIONS = {
         'edid.c', 'parser->Revision < 3U ? width : width * 10U / 16U', 'width * 10U / 16U', 'parser'),
     'standard-unused-entry': mutation(
         'edid.c', ' || bytes[0] == 0x20U)) {', ')) {', 'parser'),
+    'standard-unused-by-first-byte': mutation(
+        'edid.c', 'if (bytes[0] == bytes[1] && (bytes[0] == 0x00U', 'if ((bytes[0] == 0x00U', 'parser'),
     'standard-1366-not-known': mutation(
         'edid.c', '        width = 1366U;\n', '', 'parser'),
     'standard-rate-computed': mutation(
@@ -280,8 +285,13 @@ MUTATIONS = {
     'full-list-overrun': mutation(
         'modes.c', 'if (monitor->ModeCount == EDID_MAX_MODES) {', 'if (false) {', 'parser'),
     'video-codes-not-set': mutation(
-        'edid.c', '    __ReadModes(&parser);\n    EdidModesSetVideoCodes(monitorOut, parser.HdmiCodes);\n',
+        'edid.c', '    __ReadModes(&parser);\n    EdidModesSetVideoCodes(monitorOut, monitorOut->HdmiVideoPart);\n',
         '    __ReadModes(&parser);\n', 'parser'),
+    'video-part-not-told': mutation(
+        'edid.c', '    parser->Monitor->HdmiVideoPart = true;\n', '', 'parser'),
+    'video-part-of-every-hdmi-monitor': mutation(
+        'edid.c', '        monitor->Signal = EdidSignalHdmi;\n',
+        '        monitor->Signal = EdidSignalHdmi;\n        monitor->HdmiVideoPart = true;\n', 'parser'),
     'video-code-above-64-set': mutation(
         'modes.c', '#define __LAST_OLD_VIDEO_CODE 64U', '#define __LAST_OLD_VIDEO_CODE 255U', 'parser'),
     'video-code-shape-ignored': mutation(
@@ -369,7 +379,7 @@ def build_and_run(trees: dict[str, Path], work: Path, clang: str, only=None) -> 
     targets = {
         'tables': edid + [str(HERE / 'tables_test.c')],
         'parser': edid + [str(HERE / 'builder.c'), str(HERE / 'parser_test.c')],
-        'limits': edid + hardware + [str(HERE / 'limits_test.c')],
+        'limits': edid + hardware + [str(HERE / 'builder.c'), str(HERE / 'limits_test.c')],
     }
     results = {}
     for name, sources in targets.items():

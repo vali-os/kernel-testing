@@ -61,6 +61,8 @@ size_t g_releases;
 size_t g_cacheFlushes;
 char   g_lastError[512];
 char   g_firstError[512];
+size_t g_debugLines;
+char   g_lastDebug[512];
 
 static SystemMachine_t g_machine;
 static void*           g_stack;
@@ -103,6 +105,14 @@ void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
     va_list arguments;
     int     length;
 
+    if (level == OSSYSLOGLEVEL_DEBUG) {
+        va_start(arguments, format);
+        length = vsnprintf(g_lastDebug, sizeof(g_lastDebug), format, arguments);
+        va_end(arguments);
+        assert(length >= 0 && (size_t)length < sizeof(g_lastDebug));
+        g_debugLines++;
+        return;
+    }
     if (level != OSSYSLOGLEVEL_ERROR) return;
     va_start(arguments, format);
     length = vsnprintf(g_lastError, sizeof(g_lastError), format, arguments);

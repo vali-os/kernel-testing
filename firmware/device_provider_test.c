@@ -828,12 +828,12 @@ __TestRegistrationFailures(void)
     __AssignDriver(parentId, 700);
     child = __NewDescription();
     child->ParentId = parentId;
-    CHECK(DmDeviceCreate(child, 0, &childId) == OS_EOK);
+    CHECK(DmDeviceCreate(child, 0, 0, &childId) == OS_EOK);
     CHECK(DmDeviceDestroy(parentId) == OS_EBUSY);
     CHECK(provider.References == 1);
     rejected = __NewDescription();
     rejected->ParentId = parentId;
-    CHECK(DmDeviceCreate(rejected, 0, &id) == OS_ENOENT && id == UUID_INVALID);
+    CHECK(DmDeviceCreate(rejected, 0, 0, &id) == OS_ENOENT && id == UUID_INVALID);
     free(rejected);
     CHECK(DmDeviceDestroy(childId) == OS_EOK);
     CHECK(DmDeviceDestroy(parentId) == OS_EOK && provider.References == 0);
@@ -852,7 +852,7 @@ __TestDescriptionsWithoutProviders(void)
     CHECK(bus != NULL && usb != NULL && platform != NULL);
     bus->Base.Length = sizeof(*bus);
     bus->Type = BusTypePci;
-    CHECK(DmDeviceCreate(&bus->Base, 0, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(&bus->Base, 0, 0, &id) == OS_EOK);
     CHECK(DmDeviceFindLocked(id)->Kind == DmDeviceDescriptionBus);
     __AssignDriver(id, 700);
     CHECK(DmHandleIoctl(700, id, OSIOCTLREQUEST_BUS_CONTROL, &control, sizeof(control)) == OS_ENOTSUPPORTED);
@@ -860,11 +860,11 @@ __TestDescriptionsWithoutProviders(void)
     DmDeviceFindLocked(id)->DriverId = 17;
     CHECK(DmDeviceDestroy(id) == OS_EOK);
     usb->Base.Length = sizeof(*usb);
-    CHECK(DmDeviceCreate(&usb->Base, 0, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(&usb->Base, 0, 0, &id) == OS_EOK);
     CHECK(DmDeviceFindLocked(id)->Kind == DmDeviceDescriptionUsb);
     CHECK(DmDeviceDestroy(id) == OS_EOK);
     platform->Base.Length = sizeof(*platform);
-    CHECK(DmDeviceCreate(&platform->Base, 0, &id) == OS_EINVALPARAMS);
+    CHECK(DmDeviceCreate(&platform->Base, 0, 0, &id) == OS_EINVALPARAMS);
     free(platform);
 }
 
@@ -1802,6 +1802,14 @@ oserr_t DmConsumerGpioLine(struct DmDependencyConsumer* consumer, uuid_t deviceI
     size_t length, const struct DmConsumerRequestRules* rules)
 {
     (void)consumer; (void)deviceId; (void)principal; (void)buffer; (void)length; (void)rules;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
+// Connections requests are covered by platform_bus_test.c and rp1_serial_test.c.
+oserr_t DmConsumerConnections(const struct DmDependencyConsumer* consumer, void* buffer, size_t length)
+{
+    (void)consumer; (void)buffer; (void)length;
     CHECK(0);
     return OS_ENOTSUPPORTED;
 }

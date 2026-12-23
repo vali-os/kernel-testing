@@ -816,6 +816,9 @@ __TestDvi(const struct __Chip* chip)
 /////////////////////////////////////////////////////////////////////////////
 // Times
 
+// How long the HDMI block waits after its picture was cleared.
+#define __HDMI_STOP_US 1000U
+
 struct __StopTime {
     uint32_t RefreshMillihertz;
     uint32_t TimeoutUs;
@@ -839,7 +842,9 @@ __TestStopTimes(const struct __Chip* chip)
         output.Model.PvVideoStuck = true;
         delay = output.Model.TotalDelayUs;
         assert(output.Hw->Ops->DisableOutput(output.Hw) == OS_ETIMEOUT);
-        assert(output.Model.TotalDelayUs - delay == times[i].TimeoutUs);
+
+        // The other steps run as well. Only the HDMI block waits in one.
+        assert(output.Model.TotalDelayUs - delay == times[i].TimeoutUs + __HDMI_STOP_US);
         __Close(&output);
     }
 
@@ -849,6 +854,75 @@ __TestStopTimes(const struct __Chip* chip)
     output.Model.PvVideoStuck = true;
     assert(output.Hw->Ops->DisableBootPipeline(output.Hw) == OS_ETIMEOUT);
     assert(output.Model.TotalDelayUs == 50000U);
+    __Close(&output);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// From one mode to another
+
+// Every pair of modes, as the module switches: a stop and a start. The second
+// mode must leave nothing of the first behind.
+static void
+__TestSwitchModes(const struct __Chip* chip)
+{
+    for (uint32_t from = 0; from < __COUNT(g_modes); from++) {
+        for (uint32_t to = 0; to < __COUNT(g_modes); to++) {
+            struct __Output output;
+
+            __Open(&output, chip);
+            assert(__Start(&output, &g_modes[from].Timing, BcmDisplaySignalHdmi, true) == OS_EOK);
+            assert(output.Hw->Ops->DisableOutput(output.Hw) == OS_EOK);
+            assert(__Stopped(&output));
+            assert(__Start(&output, &g_modes[to].Timing, BcmDisplaySignalHdmi, true) == OS_EOK);
+            __CheckMode(&output, &g_modes[to]);
+            __Close(&output);
+        }
+    }
+}
+
+// A stop in which the pixel valve and the PHY fail. The steps between them
+// run, the first error is returned, and a start over the failed stop brings the
+// output up in the other mode.
+static void
+__TestStartAfterFailedStop(const struct __Chip* chip)
+{
+    struct __Output output;
+    uint32_t        phyLength;
+
+    __Open(&output, chip);
+    assert(__Start(&output, &__MODE_1920X1080->Timing, BcmDisplaySignalHdmi, false) == OS_EOK);
+    output.Model.PvVideoStuck = true;
+    phyLength = output.Hw->Config.Hdmi.Phy.Length;
+    output.Hw->Config.Hdmi.Phy.Length = 0;
+    assert(output.Hw->Ops->DisableOutput(output.Hw) == OS_ETIMEOUT);
+    assert(output.Hw->OutputState == BcmDisplayOutputStopFailed);
+    assert(TestRegModelLogContains(&output.Model, "PHY power down failed"));
+    assert(TestRegModelLogContains(&output.Model, "a step of the output stop failed"));
+    if (chip->SoC == BcmDisplaySoCBcm2711) {
+        assert((__Rd(&output.Model.Scaler, HVS5_DISPCTRLX(0)) & HVS5_DISPCTRLX_ENABLE) == 0U);
+    } else {
+        assert((__Rd(&output.Model.Scaler, HVS6D_DISP0_CTRL0) & HVS6_DISP_CTRL0_ENB) == 0U);
+    }
+    assert((__Rd(&output.Model.Pv, PV2_CONTROL) & PV2_CONTROL_EN) == 0U);
+    assert(__Rd(&output.Model.Hdmi, chip->PacketConfig) == __ALL_OFF);
+
+    output.Model.PvVideoStuck = false;
+    output.Hw->Config.Hdmi.Phy.Length = phyLength;
+    assert(__Start(&output, &__MODE_640X480->Timing, BcmDisplaySignalHdmi, false) == OS_EOK);
+    __CheckMode(&output, __MODE_640X480);
+    assert(output.Hw->OutputState == BcmDisplayOutputOn);
+    assert(output.Hw->Ops->DisableOutput(output.Hw) == OS_EOK);
+    assert(__Stopped(&output));
+    __Close(&output);
+
+    // A stop that failed is tried again as a whole.
+    __Open(&output, chip);
+    assert(__Start(&output, &__MODE_1920X1080->Timing, BcmDisplaySignalHdmi, false) == OS_EOK);
+    output.Model.PvVideoStuck = true;
+    assert(output.Hw->Ops->DisableOutput(output.Hw) == OS_ETIMEOUT);
+    output.Model.PvVideoStuck = false;
+    assert(output.Hw->Ops->DisableOutput(output.Hw) == OS_EOK);
+    assert(__Stopped(&output));
     __Close(&output);
 }
 
@@ -877,6 +951,8 @@ main(void)
         __TestVendorPacketFails(&g_chips[i]);
         __TestDvi(&g_chips[i]);
         __TestStopTimes(&g_chips[i]);
+        __TestSwitchModes(&g_chips[i]);
+        __TestStartAfterFailedStop(&g_chips[i]);
         printf("modes_test: %s passed\n", g_chips[i].Name);
     }
     printf("modes_test: PASSED\n");

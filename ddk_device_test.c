@@ -21,6 +21,12 @@ static oserr_t g_serviceStatus;
 static int     g_errors;
 static int     g_warnings;
 
+// The flags of a removal, the errno of its failed wait, and how often the request
+// was given up.
+static unsigned int g_flags;
+static int          g_waitErrno;
+static unsigned int g_abandons;
+
 uuid_t
 OSServiceGetDevice(void)
 {
@@ -62,10 +68,11 @@ int
 sys_device_unregister(
     gracht_client_t*               client,
     struct gracht_message_context* context,
-    const uuid_t                   deviceId)
+    const uuid_t                   deviceId,
+    const unsigned int             flags)
 {
     CHECK(g_step++ == 0);
-    CHECK(deviceId == 7);
+    CHECK(deviceId == 7 && flags == g_flags);
     return g_failStep == STEP_SEND ? -1 : 0;
 }
 
@@ -77,6 +84,33 @@ gracht_client_await(
 {
     CHECK(g_step++ == 1 && flags == GRACHT_AWAIT_ASYNC);
     return g_failStep == STEP_WAIT ? -1 : 0;
+}
+
+// Only a removal waits with a time limit, which must be longer than the 10
+// seconds that deviced gives the driver.
+int
+gracht_client_await_timeout(
+    gracht_client_t*               client,
+    struct gracht_message_context* context,
+    unsigned int                   flags,
+    uint32_t                       timeoutMs)
+{
+    CHECK(g_step++ == 1 && flags == GRACHT_AWAIT_ASYNC && timeoutMs == 20000);
+    if (g_failStep == STEP_WAIT) {
+        errno = g_waitErrno;
+        return -1;
+    }
+    return 0;
+}
+
+int
+gracht_client_abandon(
+    gracht_client_t*               client,
+    struct gracht_message_context* context)
+{
+    CHECK(g_step == 2 && g_failStep == STEP_WAIT);
+    g_abandons++;
+    return 0;
 }
 
 int
@@ -119,6 +153,8 @@ __Reset(
     g_step = 0;
     g_errors = 0;
     g_warnings = 0;
+    g_abandons = 0;
+    g_waitErrno = EPIPE;
 }
 
 static void
@@ -158,22 +194,35 @@ __TestUnregister(void)
 
     for (step = STEP_SEND; step <= STEP_DECODE; step++) {
         __Reset(step, OS_EOK);
-        CHECK(DeviceUnregister(7) == OS_EPROTOCOL);
+        CHECK(DeviceUnregister(7, g_flags) == OS_EPROTOCOL);
         CHECK(g_step == step && g_warnings == 1);
+        CHECK(g_abandons == (step == STEP_WAIT ? 1U : 0U));
     }
+
+    // Without an answer in time the request is given up.
+    __Reset(STEP_WAIT, OS_EOK);
+    g_waitErrno = ETIMEDOUT;
+    CHECK(DeviceUnregister(7, g_flags) == OS_ETIMEOUT);
+    CHECK(g_step == 2 && g_warnings == 1 && g_abandons == 1);
+
+    // Some drivers cannot let go of a device yet, which is no warning.
+    __Reset(STEP_NONE, OS_ENOTSUPPORTED);
+    CHECK(DeviceUnregister(7, g_flags) == OS_ENOTSUPPORTED && g_step == 3 && g_warnings == 0);
 
     // The answer of the device service is passed on unchanged.
     __Reset(STEP_NONE, OS_ENOENT);
-    CHECK(DeviceUnregister(7) == OS_ENOENT && g_step == 3 && g_warnings == 1);
+    CHECK(DeviceUnregister(7, g_flags) == OS_ENOENT && g_step == 3 && g_warnings == 1);
 
     __Reset(STEP_NONE, OS_EOK);
-    CHECK(DeviceUnregister(7) == OS_EOK && g_step == 3 && g_warnings == 0);
+    CHECK(DeviceUnregister(7, g_flags) == OS_EOK && g_step == 3 && g_warnings == 0);
 }
 
 int
 main(void)
 {
     __TestRegister();
+    __TestUnregister();
+    g_flags = DEVICE_UNREGISTER_FLAG_DMA_ENDED;
     __TestUnregister();
     puts("DDK device registration: conversion, send, wait, decode and rejection failures passed");
     return 0;

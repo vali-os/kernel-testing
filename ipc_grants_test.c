@@ -354,6 +354,7 @@ main(void)
     SHMHandle_t denied = { 0 };
     const char payload[] = "request";
     unsigned char largePayload[208] = { 0 };
+    OSTimestamp_t future = { .Seconds = 100 };
     void* mapping;
     uuid_t regularHandleID;
     uuid_t uninitializedHandleID;
@@ -439,8 +440,10 @@ main(void)
     address = (IPCAddress_t)IPC_ADDRESS_HANDLE_INIT(g_destinationGlobalHandleID);
     message.Length = SIZE_MAX;
     assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EINCOMPLETE);
+    // Without a deadline a message that never fits looks like one without room.
     message.Length = 257;
-    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EINCOMPLETE);
+    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EBUSY);
+    assert(IpcContextSendMultiple(messages, 1, &future, NULL) == OS_EINCOMPLETE);
     assert(g_notifications == notifications);
     assert(__References(g_destinationGlobalHandleID) == 1 && __References(g_senderHandleID) == 1);
     assert(__References(regularHandleID) == 1 && __References(uninitializedHandleID) == 1);
@@ -454,7 +457,7 @@ main(void)
     message.Payload = payload;
     message.Length = sizeof(payload);
     deleted = g_deletedBuffers;
-    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EOK);
+    assert(IpcContextSendMultiple(messages, 1, &future, NULL) == OS_EOK);
     assert(g_waitingMessage == NULL);
     __Receive((streambuffer_t*)destination->KernelMapping, g_senderHandleID, payload, sizeof(payload));
     __DrainJanitor();

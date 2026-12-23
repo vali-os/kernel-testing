@@ -27,7 +27,7 @@
 #ifndef __DISPLAY_TEST_BACKEND_H__
 #define __DISPLAY_TEST_BACKEND_H__
 
-#include <display/backend.h>
+#include <display/service.h>
 
 #define DISPLAY_TEST_OUTPUTS 2U
 #define DISPLAY_TEST_MODES 2U
@@ -42,6 +42,10 @@
 #define DISPLAY_TEST_MAX_IMAGE_BYTES (16U * 1024U * 1024U)
 #define DISPLAY_TEST_DEVICE_ID 7U
 #define DISPLAY_TEST_GENERATION 11U
+
+// The number of the first mode list of an output. The outputs have different
+// numbers, so a state that names the list of another output is refused.
+#define DISPLAY_TEST_LIST_NUMBER(output) (5U + (output))
 
 // Extra bytes the backend adds to each storage, as a page rounding would.
 #define DISPLAY_TEST_STORAGE_SLACK 100U
@@ -151,6 +155,11 @@ struct DisplayTestSource {
 /**
  * Fail*: When not OS_EOK, the next call of that kind returns this error and
  *        the value goes back to OS_EOK.
+ * FailSwitch: As the Fail values, for the next Apply that shows an image. The
+ *             backend has stopped the output for it, so it drops every list of
+ *             the model and calls DisplayServiceOutputStopped before it
+ *             answers, as display/backend.h asks for.
+ * Service: The service DisplayServiceOutputStopped is called for.
  * ShortStorage: When set, CreateImage makes storage one byte smaller than
  *               it was asked for, once.
  * Hardware: The model of each output.
@@ -178,6 +187,8 @@ struct DisplayTestBackend {
     oserr_t                           FailUnshare;
     oserr_t                           FailApply;
     oserr_t                           FailPresent;
+    oserr_t                           FailSwitch;
+    struct DisplayService*            Service;
     uint32_t                          ShortStorage;
     struct DisplayTestSource          Sources[DISPLAY_TEST_SOURCES];
     uint32_t                          SourceCount;
@@ -192,17 +203,20 @@ struct DisplayTestBackend {
 /**
  * The control check double. It refuses the callers whose endpoint is
  * RefusedEndpoint with RefusedStatus, and allows the others.
+ * Calls: Every check for a control session.
+ * ConsoleCalls: Every check for the console session.
  */
 struct DisplayTestControl {
     uint64_t RefusedEndpoint;
     oserr_t  RefusedStatus;
     uint32_t Calls;
+    uint32_t ConsoleCalls;
 };
 
 /**
  * @brief Sets up the backend with two outputs. Output 0 is connected and
- * has the modes 64x32 and 32x16. Output 1 state is unknown and has the mode
- * 64x32.
+ * has the modes 64x32, which is preferred, and 32x16. Output 1 state is unknown
+ * and has the mode 64x32.
  */
 void
 DisplayTestBackendInitialize(
@@ -242,7 +256,7 @@ DisplayTestLiveSources(
     _In_ const struct DisplayTestBackend* backend);
 
 /**
- * @brief The control check with control as its context.
+ * @brief The checks for control and the console, with control as their context.
  */
 struct DisplayControlCheck
 DisplayTestControlCheck(

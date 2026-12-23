@@ -15,13 +15,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 IPC = ROOT / "kernel/ipc.c"
 MUTATIONS = (
-    ("        if (asyncContext == NULL) {\n            wait.Options.deadline = &wait.Deadline;\n        }\n", "",
-     "a synchronous send reads the user deadline"),
-    ("        if (asyncContext == NULL) {\n            wait.Options.deadline = &wait.Deadline;",
-     "        if (1) {\n            wait.Options.deadline = &wait.Deadline;",
-     "a send that can fork gets a pointer into the system call's stack"),
-    ("        if (oserr != OS_EOK) {\n            return oserr;\n        }\n        if (asyncContext",
-     "        if (oserr != OS_EOK) {\n            oserr = OS_EOK;\n        }\n        if (asyncContext",
+    ("        wait.Options.deadline = &wait.Deadline;\n", "",
+     "a wait reads the user deadline"),
+    ("        if (oserr != OS_EOK) {\n            return oserr;\n        }\n        wait.Options.deadline",
+     "        if (oserr != OS_EOK) {\n            oserr = OS_EOK;\n        }\n        wait.Options.deadline",
      "a deadline that cannot be read is ignored"),
 )
 parser = argparse.ArgumentParser(description=__doc__)

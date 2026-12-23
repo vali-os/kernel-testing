@@ -375,6 +375,15 @@ static void RemovalState(void* context, uuid_t device, uint32_t port, uint64_t i
     if (status->State == NET_ADAPTER_CLOSED) RecordRemovalHook(device, 'c');
 }
 
+// What a driver with one port answers to GET_INFO.
+static const struct ctt_netadapter_info g_driverInfo = {
+    .port_count = 1, .min_version = 3, .max_version = 3, .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
+    .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL, .min_mtu = 576, .max_mtu = 1500, .current_mtu = 1500,
+    .max_frame_size = 1514, .buffer_alignment = 64, .max_pools = 2, .max_pool_bytes = 1 << 20,
+    .max_registered_bytes = 1 << 21, .max_slots_per_pool = 16, .max_queue_pairs = 1, .max_segments = 1,
+    .max_batch_size = 2, .max_pending_batches = 4, .max_outstanding_tx = 8, .max_outstanding_rx = 8,
+    .max_unacked_completions = 16, .min_rx_slots = 2 };
+
 // Lets a driver answer the requests of a session until its pools are
 // registered, and makes it RUNNING. The driver then holds RX buffers.
 static void OpenSessionWithPools(struct AdapterEntry* entry, uint64_t now)
@@ -385,13 +394,7 @@ static void OpenSessionWithPools(struct AdapterEntry* entry, uint64_t now)
         NetAdapterReply_t reply = { .Status = OS_EOK };
 
         assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
-        reply.Info = (struct ctt_netadapter_info){
-            .port_count = 1, .min_version = 3, .max_version = 3, .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
-            .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL, .min_mtu = 576, .max_mtu = 1500, .current_mtu = 1500,
-            .max_frame_size = 1514, .buffer_alignment = 64, .max_pools = 2, .max_pool_bytes = 1 << 20,
-            .max_registered_bytes = 1 << 21, .max_slots_per_pool = 16, .max_queue_pairs = 1, .max_segments = 1,
-            .max_batch_size = 2, .max_pending_batches = 4, .max_outstanding_tx = 8, .max_outstanding_rx = 8,
-            .max_unacked_completions = 16, .min_rx_slots = 2 };
+        reply.Info = g_driverInfo;
         reply.Session = (struct ctt_netadapter_session){ 1, 1 };
         reply.Link = (struct ctt_netadapter_link){ .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP };
         reply.PoolId = request->Pool.direction == CTT_NETADAPTER_DIRECTION_TX ? 100 : 101;
@@ -523,6 +526,168 @@ static void TestLostPortStillAsksItsDriver(void)
     AnswerClose(entry, 1000);
     RunPass(entry, 1000);
     assert(entry->State == ADAPTER_ENTRY_FREE && !g_netShm.Live);
+}
+
+// Lets the driver answer the next request, which has to be operation.
+static void AnswerRequest(struct AdapterEntry* entry, uint8_t operation, const NetAdapterReply_t* reply, uint64_t now)
+{
+    const NetAdapterRequest_t* request;
+
+    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    assert(request->Operation == operation);
+    assert(NetAdapterHandleRequest(entry->Adapter, entry->Driver, request->Serial, reply, now) == reply->Status);
+}
+
+// The device was removed without an event of deviced, so its driver no longer
+// knows it. The first answer that says so removes the port, and nothing is
+// attached again.
+static void TestDriverWithoutTheDevice(void)
+{
+    static const NetAdapterReply_t noDevice = { .Status = OS_ENOENT };
+    NetworkAdapterRegistryHooks_t  hooks = { .State = RemovalState, .Transmitted = RemovalTransmitted,
+                                             .Removed = RemovalRemoved };
+    struct AdapterEntry*           entry = AttachPort(REMOVED_DEVICE, 700, 1000);
+    unsigned                       created = clientsCreated;
+    unsigned                       destroyed;
+    uint64_t                       instance;
+    char                           expected[128];
+
+    OpenSessionWithPools(entry, 1000);
+    FaultSession(entry, 1000);
+    assert(entry->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER && !g_netShm.Live);
+    instance = g_nextInstanceId;
+    destroyed = clientsDestroyed;
+
+    NetworkAdapterRegistrySetHooks(&hooks);
+    g_removalCount = 0;
+    g_removalOrder[0] = '\0';
+    NetAdapterTestLogReset();
+    for (uint64_t now = 2000; now <= 302000; now += 1000) {
+        RunPass(entry, now);
+        if (entry->State == ADAPTER_ENTRY_ATTACHED) {
+            AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &noDevice, now);
+            // The session has nothing to keep.
+            assert(entry->Adapter->State == NET_ADAPTER_FAILED && !entry->Adapter->Session.id);
+            assert(!entry->Adapter->Buffers && !g_netShm.Live);
+            RunPass(entry, now);
+        }
+    }
+    assert(clientsCreated == created + 1 && clientsDestroyed == destroyed + 1);
+    assert(entry->State == ADAPTER_ENTRY_FREE && !__FindEntry(REMOVED_DEVICE, 0));
+    assert(!strcmp(g_removalOrder, "r") && g_removedInstance == instance);
+    assert(NetAdapterTestLogCount("DEBUG") == 1 && NetAdapterTestLogCount("WARN") == 0);
+    snprintf(expected, sizeof(expected), "netadapter device=70 port=0 was removed: instance=%llu, "
+             "its driver has no such device", (unsigned long long)instance);
+    assert(NetAdapterTestLogContains(expected));
+    CheckPass(303000, 0, 0);
+    assert(__NextDeadline(303000) == NET_ADAPTER_DEADLINE_NONE);
+
+    // An event of deviced that comes later finds no port to report.
+    NetworkAdapterRegistryRemove(REMOVED_DEVICE);
+    assert(!strcmp(g_removalOrder, "r") && NetAdapterTestLogCount("DEBUG") == 1);
+
+    // Another device gets the slot, and the same device can be announced again.
+    struct AdapterEntry* other = AttachPort(81, 810, 304000);
+    assert(other == entry);
+    entry = AttachPort(REMOVED_DEVICE, 700, 304000);
+    assert(entry != other && entry->InstanceId > instance);
+    OpenSessionWithPools(entry, 304000);
+    assert(entry->Adapter->State == NET_ADAPTER_RUNNING);
+    RemovePort(entry, 305000);
+    RemovePort(other, 305000);
+    NetworkAdapterRegistrySetHooks(NULL);
+    g_hooks.Removed = RecordRemoval;
+
+    // A port that never had a session with its driver goes the same way.
+    entry = AttachPort(82, 820, 306000);
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &noDevice, 306000);
+    RunPass(entry, 306000);
+    assert(entry->State == ADAPTER_ENTRY_FREE);
+}
+
+// Only OS_ENOENT as the answer to GET_INFO says that the device is gone. Every
+// other failure keeps the port and its delays.
+static void TestOtherFailuresKeepThePort(void)
+{
+    static const NetAdapterReply_t noDevice = { .Status = OS_ENOENT };
+    static const NetAdapterReply_t broken = { .Status = OS_EDEVFAULT };
+    const NetAdapterReply_t        info = { .Status = OS_EOK, .Info = g_driverInfo };
+    const NetAdapterReply_t        opened = {
+        .Status = OS_EOK, .Session = { 1, 1 }, .Link = { .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP },
+        .Value = 0 };
+    const NetAdapterRequest_t*     request;
+    uint64_t                       now = 1000;
+    struct AdapterEntry*           entry = AttachPort(83, 830, now);
+
+    g_removals = 0;
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &broken, now);
+    RunPass(entry, now);
+    CheckReattach(entry, 830, now, 1000);
+    now += 1000;
+
+    // The driver never answers GET_INFO.
+    for (unsigned i = 0; i < NET_ADAPTER_RETRY_LIMIT_DEFAULT; ++i) {
+        assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+        assert(request->Operation == SERVICE_CTT_NETADAPTER_GET_INFO_ID);
+        now += NET_ADAPTER_RETRY_MILLISECONDS_DEFAULT;
+    }
+    (void)NetAdapterNextRequest(entry->Adapter, now, &request);
+    assert(entry->Adapter->State == NET_ADAPTER_FAILED && entry->Adapter->LastError == OS_ETIMEOUT);
+    RunPass(entry, now);
+    CheckReattach(entry, 830, now, 2000);
+    now += 2000;
+
+    // The same answer to OPEN also leaves the session without shared memory,
+    // but the driver knew the device a moment before.
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &info, now);
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_OPEN_ID, &noDevice, now);
+    assert(entry->Adapter->State == NET_ADAPTER_FAILED && entry->Adapter->LastError == OS_ENOENT);
+    RunPass(entry, now);
+    CheckReattach(entry, 830, now, 4000);
+    now += 4000;
+
+    // An open session is closed first.
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &info, now);
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_OPEN_ID, &opened, now);
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID, &noDevice, now);
+    RunPass(entry, now);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED && g_netShm.Live == 2);
+    AnswerClose(entry, now);
+    RunPass(entry, now);
+    CheckReattach(entry, 830, now, 8000);
+    assert(g_removals == 0);
+    RemovePort(entry, now + 8000);
+}
+
+// Port 0 adds every port that its driver lists. A listed port that the driver
+// does not know waits for its delay, or it would be added again on every pass.
+static void TestListedPortWithoutTheDevice(void)
+{
+    static const NetAdapterReply_t noDevice = { .Status = OS_ENOENT };
+    struct AdapterEntry*           entry = AttachPort(84, 840, 1000);
+    struct AdapterEntry*           second;
+
+    OpenSession(entry, 1000);
+    entry->Adapter->Info.port_count = 2;
+    RunPass(entry, 1000);
+    second = NetworkAdapterRegistryFindPortLocked(84, 1);
+    RunPass(second, 1000);
+    g_removals = 0;
+    AnswerRequest(second, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &noDevice, 1000);
+    RunPass(second, 1000);
+    RunPass(entry, 1500);
+    CheckReattach(second, 840, 1000, 1000);
+    assert(g_removals == 0);
+
+    // Once port 0 is gone, nothing lists the port any more.
+    FaultSession(entry, 2000);
+    RunPass(entry, 3000);
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &noDevice, 3000);
+    RunPass(entry, 3000);
+    assert(entry->State == ADAPTER_ENTRY_FREE && second->State == ADAPTER_ENTRY_ATTACHED);
+    AnswerRequest(second, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &noDevice, 3000);
+    RunPass(second, 3000);
+    assert(second->State == ADAPTER_ENTRY_FREE && g_removals == 2);
 }
 
 // Another driver that is announced takes the port at once, in every step of the
@@ -1161,6 +1326,9 @@ int main(void)
     TestHeldPacketDelaysTheRemoval();
     TestDeviceComesBackAfterRemoval();
     TestLostPortStillAsksItsDriver();
+    TestDriverWithoutTheDevice();
+    TestOtherFailuresKeepThePort();
+    TestListedPortWithoutTheDevice();
     TestReplacementWins();
     TestRequestedEndStays();
     TestReattachHooks();
@@ -1173,6 +1341,6 @@ int main(void)
     assert(clientsCreated == clientsDestroyed);
     mtx_destroy(&g_hostLock);
     puts("adapter registry: PASS (replacement, quarantine, removal, repeated removal, multiport, "
-         "callback locking, reattach, log lines, idle worker)");
+         "callback locking, reattach, driver without the device, log lines, idle worker)");
     return 0;
 }

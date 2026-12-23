@@ -1,0 +1,6 @@
+# Service manifest of the ring full test (testing/target/ringfull). Only test
+# images built by testing/ring_full_boot.py carry it.
+service:
+  # The API path the service registers. The clients of the test look it up
+  # (RING_TEST_PATH in calls.h).
+  path: /service/ringfull

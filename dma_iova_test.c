@@ -716,9 +716,102 @@ __TestFragmentedSearch(void)
     assert(DMAIOVAAllocatorDestroy(&allocator) == OS_EOK);
 }
 
+// Checks DMAIOVARangeIsKeptOut and that the call changes nothing: it takes no
+// memory and records no range.
+static void
+__ExpectKeptOut(DMAIOVAAllocator_t* allocator, uint64_t first, uint64_t last, bool expected)
+{
+    DMAIOVARange_t range = { first, last };
+    size_t         calls = atomic_load(&g_heapCalls);
+    size_t         active = allocator->ActiveCount;
+
+    assert(DMAIOVARangeIsKeptOut(allocator, &range) == expected);
+    assert(atomic_load(&g_heapCalls) == calls && allocator->ActiveCount == active);
+}
+
+// The allocator hands out from 256 to 1023. 320 to 351 and 352 to 383 touch,
+// 448 to 463 stands alone, 256 to 271 and 1008 to 1023 are at the ends of the
+// bounds.
+static void
+__TestKeptOut(void)
+{
+    DMAIOVARange_t       reserved[] = {
+        { 352, 383 }, { 1008, 1023 }, { 448, 463 }, { 320, 351 }, { 256, 271 }
+    };
+    DMAIOVAAllocator_t*  allocator = __Create((DMAIOVAConfig_t){ { 256, 1023 }, 16, reserved, 5 });
+    DMAIOVAAllocation_t* allocation;
+    DMAIOVARange_t       backwards = { 340, 330 };
+    DMAIOVARange_t       valid = { 0, 15 };
+
+    // Outside the bounds, up to the last address on both sides.
+    __ExpectKeptOut(allocator, 0, 15, true);
+    __ExpectKeptOut(allocator, 0, 255, true);
+    __ExpectKeptOut(allocator, 1024, UINT64_MAX, true);
+    __ExpectKeptOut(allocator, UINT64_MAX, UINT64_MAX, true);
+
+    // Inside the bounds, where nothing is reserved.
+    __ExpectKeptOut(allocator, 288, 303, false);
+    __ExpectKeptOut(allocator, 272, 272, false);
+    __ExpectKeptOut(allocator, 1007, 1007, false);
+
+    // Inside one reserved range, all of it, and one address past its ends.
+    __ExpectKeptOut(allocator, 450, 460, true);
+    __ExpectKeptOut(allocator, 448, 463, true);
+    __ExpectKeptOut(allocator, 448, 448, true);
+    __ExpectKeptOut(allocator, 463, 463, true);
+    __ExpectKeptOut(allocator, 447, 463, false);
+    __ExpectKeptOut(allocator, 448, 464, false);
+
+    // Over two reserved ranges that touch, and over two with a gap.
+    __ExpectKeptOut(allocator, 320, 383, true);
+    __ExpectKeptOut(allocator, 336, 367, true);
+    __ExpectKeptOut(allocator, 320, 384, false);
+    __ExpectKeptOut(allocator, 352, 463, false);
+
+    // Over an end of the bounds, with and without a reserved range there.
+    __ExpectKeptOut(allocator, 240, 271, true);
+    __ExpectKeptOut(allocator, 240, 272, false);
+    __ExpectKeptOut(allocator, 1008, 1039, true);
+    __ExpectKeptOut(allocator, 992, 1039, false);
+    __ExpectKeptOut(allocator, 0, UINT64_MAX, false);
+
+    // A live allocation does not keep its addresses out, as they can be handed
+    // out again.
+    allocation = __Allocate(allocator, (DMAIOVARequest_t){ 48, 0, 0, 1023 }, 272);
+    __ExpectKeptOut(allocator, 272, 319, false);
+    __Release(&allocation);
+
+    // Arguments that name no range.
+    assert(!DMAIOVARangeIsKeptOut(NULL, &valid));
+    assert(!DMAIOVARangeIsKeptOut(allocator, NULL));
+    assert(!DMAIOVARangeIsKeptOut(allocator, &backwards));
+    assert(DMAIOVAAllocatorDestroy(&allocator) == OS_EOK);
+
+    // A single free address between two reserved ranges, and behind the last one.
+    reserved[0] = (DMAIOVARange_t){ 0, 3 };
+    reserved[1] = (DMAIOVARange_t){ 5, 14 };
+    allocator = __Create((DMAIOVAConfig_t){ { 0, 15 }, 1, reserved, 2 });
+    __ExpectKeptOut(allocator, 0, 14, false);
+    __ExpectKeptOut(allocator, 5, 15, false);
+    __ExpectKeptOut(allocator, 5, 14, true);
+    assert(DMAIOVAAllocatorDestroy(&allocator) == OS_EOK);
+
+    // Without reserved ranges, and with the whole space reserved, up to the
+    // last address there is.
+    allocator = __Create((DMAIOVAConfig_t){ { 256, 1023 }, 16, NULL, 0 });
+    __ExpectKeptOut(allocator, 0, 255, true);
+    __ExpectKeptOut(allocator, 256, 271, false);
+    assert(DMAIOVAAllocatorDestroy(&allocator) == OS_EOK);
+    reserved[0] = (DMAIOVARange_t){ 0, UINT64_MAX };
+    allocator = __Create((DMAIOVAConfig_t){ { 0, UINT64_MAX }, 16, reserved, 1 });
+    __ExpectKeptOut(allocator, 0, UINT64_MAX, true);
+    assert(DMAIOVAAllocatorDestroy(&allocator) == OS_EOK);
+}
+
 int main(void)
 {
     __TestCreation();
+    __TestKeptOut();
     __TestRequests();
     __TestArithmetic();
     __TestLifetime();

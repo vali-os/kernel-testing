@@ -219,6 +219,10 @@ MUTATIONS = (
      "(void)unit;\n    (void)faults;\n    (void)capacity;\n    *countOut = 0;\n    return OS_EOK;"),
     ("no generic unit handed out", UNITS,
      "return VTDUnitGetBackend(unit);", "(void)unit;\n    return NULL;"),
+    ("stop without the backend", UNITS,
+     "return VTDUnitStop(unit);", "(void)unit;\n    return OS_EOK;"),
+    ("no stop call for the list", UNITS,
+     ",\n    .Stop       = __StopVTD\n", "\n"),
     # The hooks.
     ("hook does not discover", HOOKS,
      "status = X86IommuUnitsDiscover();", "status = OS_EOK;"),
@@ -232,6 +236,11 @@ MUTATIONS = (
      "if (X86IommuUnitsCheckNamespaceDevices() != OS_EOK) {", "if (false) {"),
     ("refused namespace device keeps its flags", HOOKS,
      "    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));\n", ""),
+    ("hook reports no number of firmware ranges", HOOKS,
+     "    *countOut = 0;\n", ""),
+    ("hook accepts a missing list for firmware ranges", HOOKS,
+     "if (requester == NULL || ranges == NULL || countOut == NULL) {",
+     "if (requester == NULL || countOut == NULL) {"),
     ("segment hook stays direct", SEGMENT_HOOK,
      "return X86IommuUnitsGetPciSegmentRoute(segment, routeOut);",
      "(void)segment;\n    *routeOut = (OSFirmwareDmaRoute_t) { .Status = OS_EOK, .Flags = ACPI_PCI_DMA_DIRECT,\n"

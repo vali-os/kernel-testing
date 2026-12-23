@@ -212,10 +212,10 @@ enum USBTransferCode UsbSetConfiguration(usb_device_context_t* device, int confi
 { (void)device; CHECK(config == 1); __Yield(); return g_failConfig ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS; }
 uuid_t DeviceRegister(Device_t* device, unsigned int flags)
 { (void)device; (void)flags; __Yield(); g_registered++; g_order[g_orderCount++] = 2; return g_failRegister ? UUID_INVALID : 100 + g_registered; }
-oserr_t DeviceUnregister(uuid_t device)
-{ CHECK(device >= 100); __Yield(); return OS_EOK; }
-void UsbDetachDevice(uuid_t controller, usb_device_context_t* device)
-{ CHECK(controller == 10 && UsbCoreControllerGet(controller) != NULL); (void)device; __Yield(); g_detaches++; g_order[g_orderCount++] = 5; }
+oserr_t DeviceUnregister(uuid_t device, unsigned int flags)
+{ (void)flags; CHECK(device >= 100); __Yield(); return OS_EOK; }
+oserr_t UsbDetachDevice(uuid_t controller, usb_device_context_t* device)
+{ CHECK(controller == 10 && UsbCoreControllerGet(controller) != NULL); (void)device; __Yield(); g_detaches++; g_order[g_orderCount++] = 5; return OS_EOK; }
 
 static void __stdcall __WorkerJob(void* argument)
 {

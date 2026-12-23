@@ -1,5 +1,6 @@
 // Exercise production IPC sending with a deterministic reservation/wait fixture.
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <ds/streambuffer.h>
@@ -11,15 +12,18 @@ static streambuffer_t      g_stream;
 static IPCMessage_t*       g_waitingMessage;
 static size_t              g_changedLength;
 static size_t              g_reservedLength;
+// The queue is full until a send has waited for room once.
+static bool                g_hasRoom;
 static size_t              g_writtenLength;
 static unsigned int        g_reservations;
 static unsigned int        g_notifications;
 static unsigned int        g_destinationReferences;
 static unsigned int        g_senderReferences;
 static unsigned char       g_packet[128];
-// The deadline the last reservation got, and its value then.
-static OSTimestamp_t*      g_reservedDeadline;
-static OSTimestamp_t       g_reservedDeadlineValue;
+// The number of waits, the deadline the last one got, and its value then.
+static unsigned int        g_waits;
+static OSTimestamp_t*      g_waitDeadline;
+static OSTimestamp_t       g_waitDeadlineValue;
 // When set, copies from user memory fail as for a pointer that is not mapped.
 static int                 g_copyFails;
 
@@ -106,32 +110,46 @@ streambuffer_write_packet_start(
     _Out_ streambuffer_packet_ctx_t* packetCtx)
 {
     assert(stream == &g_stream);
-    g_reservedDeadline = options->deadline;
-    if (options->deadline != NULL) {
-        g_reservedDeadlineValue = *options->deadline;
-    }
+    assert(options->flags == STREAMBUFFER_NO_BLOCK && options->async_context == NULL);
     g_reservations++;
     g_reservedLength = length;
-
-    // The try that does not wait finds a full queue. The deadline is on the call
-    // that may wait.
-    if (options->flags & STREAMBUFFER_NO_BLOCK) {
+    if (!g_hasRoom || length > sizeof(g_packet)) {
         return 0;
     }
-    if (length > sizeof(g_packet)) {
-        return 0;
-    }
-
-    // Model a full queue: the sender changes its descriptor before space is
-    // released. The reservation still belongs to the original length.
-    if (g_waitingMessage != NULL) {
-        g_waitingMessage->Length = g_changedLength;
-        g_waitingMessage->SenderHandleID = 99;
-    }
+    g_hasRoom = false;
     memset(packetCtx, 0, sizeof(*packetCtx));
     packetCtx->_stream = stream;
     packetCtx->_length = length;
     return length;
+}
+
+// Model a full queue: the sender changes its descriptor before space is
+// released. The reservation must still use the original length.
+oserr_t
+streambuffer_wait_packet_room(
+    _In_ streambuffer_t*            stream,
+    _In_ size_t                     length,
+    _In_ streambuffer_rw_options_t* options)
+{
+    assert(stream == &g_stream && length == g_reservedLength);
+    if (length > sizeof(g_packet)) {
+        return OS_EINVALPARAMS;
+    }
+
+    g_waits++;
+    g_waitDeadline = options->deadline;
+    if (options->deadline != NULL) {
+        g_waitDeadlineValue = *options->deadline;
+    }
+    if (options->async_context != NULL) {
+        return OS_EFORKED;
+    }
+    if (g_waitingMessage != NULL) {
+        g_waitingMessage->Length = g_changedLength;
+        g_waitingMessage->SenderHandleID = 99;
+    }
+    g_hasRoom = true;
+    return OS_EOK;
 }
 
 void
@@ -173,6 +191,7 @@ __TestLengthChange(
     IPCMessage_t        message = {23, &address, payload, sizeof(payload)};
     IPCMessage_t*       messages[] = {&message};
     IPCMessageContext_t credentials;
+    OSTimestamp_t       deadline = { .Seconds = 33 };
     size_t              i;
 
     memset(g_packet, 0xa5, sizeof(g_packet));
@@ -182,9 +201,9 @@ __TestLengthChange(
     g_waitingMessage = &message;
     g_changedLength = changedLength;
 
-    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EOK);
+    assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EOK);
     assert(message.Length == changedLength);
-    assert(g_reservations == 1 && g_notifications == 1);
+    assert(g_reservations == 2 && g_notifications == 1);
     assert(g_destinationReferences == 0 && g_senderReferences == 0);
     assert(g_reservedLength == sizeof(credentials) + sizeof(payload));
     memcpy(&credentials, g_packet, sizeof(credentials));
@@ -205,19 +224,19 @@ __TestOverflow(
     IPCAddress_t  address = IPC_ADDRESS_HANDLE_INIT(42);
     IPCMessage_t  message = {23, &address, "", length};
     IPCMessage_t* messages[] = {&message};
+    OSTimestamp_t deadline = { .Seconds = 33 };
 
     g_writtenLength = 0;
     g_reservations = 0;
     g_notifications = 0;
-    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EINCOMPLETE);
+    assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EINCOMPLETE);
     assert(g_reservations == expectedReservations);
     assert(g_writtenLength == 0 && g_notifications == 0);
     assert(g_destinationReferences == 0 && g_senderReferences == 0);
 }
 
-// The user deadline is read once. A synchronous send gets a kernel copy of it.
-// A send that can fork keeps the user pointer. A deadline that cannot be read
-// fails the send before anything is reserved.
+// The user deadline is read once, and every wait gets the kernel copy of it. A
+// deadline that cannot be read fails the send before anything is reserved.
 static void
 __TestDeadlineCopy(void)
 {
@@ -230,23 +249,33 @@ __TestDeadlineCopy(void)
 
     g_writtenLength = 0;
     g_reservations = 0;
+    g_waits = 0;
     assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EOK);
-    assert(g_reservations == 2 && g_reservedDeadline != NULL && g_reservedDeadline != &deadline);
-    assert(g_reservedDeadlineValue.Seconds == 33 && g_reservedDeadlineValue.Nanoseconds == 7);
+    assert(g_reservations == 2 && g_waits == 1);
+    assert(g_waitDeadline != NULL && g_waitDeadline != &deadline);
+    assert(g_waitDeadlineValue.Seconds == 33 && g_waitDeadlineValue.Nanoseconds == 7);
 
+    // The wait of a send with an async context is over when the call returns, so
+    // it can use the kernel copy as well.
     g_writtenLength = 0;
-    assert(IpcContextSendMultiple(messages, 1, &deadline, &async) == OS_EOK);
-    assert(g_reservations == 4 && g_reservedDeadline == &deadline);
+    memset(&g_waitDeadlineValue, 0, sizeof(g_waitDeadlineValue));
+    assert(IpcContextSendMultiple(messages, 1, &deadline, &async) == OS_EFORKED);
+    assert(g_reservations == 3 && g_waits == 2 && g_writtenLength == 0);
+    assert(g_waitDeadline != NULL && g_waitDeadline != &deadline);
+    assert(g_waitDeadlineValue.Seconds == 33 && g_waitDeadlineValue.Nanoseconds == 7);
+    assert(g_destinationReferences == 0 && g_senderReferences == 0);
 
     g_writtenLength = 0;
     g_copyFails = 1;
     assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EINVALPARAMS);
     g_copyFails = 0;
-    assert(g_reservations == 4);
+    assert(g_reservations == 3 && g_waits == 2);
 
+    // Without a deadline the send does not wait.
     g_writtenLength = 0;
-    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EOK);
-    assert(g_reservations == 5 && g_reservedDeadline == NULL);
+    assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EBUSY);
+    assert(g_reservations == 4 && g_waits == 2 && g_writtenLength == 0);
+    assert(g_destinationReferences == 0 && g_senderReferences == 0);
 }
 
 int

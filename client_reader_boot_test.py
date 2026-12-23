@@ -16,13 +16,19 @@ CONTENT = b'service:\n'
 IDLE = {'100': 0.4, '101': 3.0}
 START = '[trace-1-82] clientreader: arguments "5"'
 READ = f'[trace-0-3402] clientreader: read /data/netd.yaml bytes={len(CONTENT)} sum={sum(CONTENT)}'
+STDIO = ['[trace-0-3402] clientreader: characters pushed back were read again',
+         '[trace-0-3402] clientreader: wrote /data/clientreader.bin and read it back bytes=70003',
+         '[trace-0-3402] clientreader: changed one byte of /data/clientreader.bin',
+         '[trace-0-3402] clientreader: every seek reached its byte',
+         '[trace-0-3402] clientreader: seek after ungetc, append with seek and full memory passed']
 RETURNED = ['[trace-1-82] clientreader: process 3401 (calls) returned 0',
             '[trace-1-82] clientreader: process 3410 (openfile) returned 0']
 GONE = ['[trace-1-12] PmRemoveExitedProcesses process 3401 is gone',
         '[trace-1-12] PmRemoveExitedProcesses process 3410 is gone']
 PASSES = [f'[trace-1-82] clientreader: PASS {step}' for step in runner.STEPS]
 LAST = '[trace-1-82] clientreader: PASS all'
-GOOD = [START, READ, RETURNED[0], PASSES[0], GONE[0], READ, RETURNED[1], PASSES[1], GONE[1], PASSES[2], LAST]
+GOOD = [START, READ, *STDIO, RETURNED[0], PASSES[0], GONE[0], READ, RETURNED[1], PASSES[1], GONE[1],
+        PASSES[2], LAST]
 FAIL = '[error-1-82] clientreader: FAIL console calls (process 3401) did not end: 12'
 LAST_FAIL = '[error-1-82] clientreader: FAIL 1 steps'
 PANIC = '[error-1-82] DebugPanic(Scope 0)'
@@ -52,6 +58,8 @@ def test_checks():
     expect(failed_checks(GOOD + [FAIL]) == ['no_failure_line'], 'a FAIL line fails')
     expect(failed_checks(GOOD + [PANIC]) == ['no_fatal_line'], 'a panic fails')
     expect(failed_checks(GOOD[:1] + GOOD[2:]) == ['file_content'], 'a file that was read once fails')
+    for line in STDIO:
+        expect(failed_checks(without(line)) == ['stdio_checks_passed'], f'a missing line fails: {line}')
     wrong = [line.replace(f'sum={sum(CONTENT)}', 'sum=1') for line in GOOD]
     expect(failed_checks(wrong) == ['file_content'], 'wrong file content fails')
 

@@ -65,6 +65,28 @@ def main():
             ("omit allocator locking", "MutexLock(&allocator->Lock);", "// Mutant omits allocator lock."),
             ("hide insertion failure", "if (result != 0) {", "if (false) {"),
             ("accept partial granule lengths", "(request->Length & (allocator->Granularity - 1)) != 0", "false"),
+            # Whether a range can be handed out (F4 of docs/iommu-patch-5e.md).
+            ("keep every range out", "return reserved != NULL;", "return true;"),
+            ("keep only ranges outside the bounds out", "return reserved != NULL;", "return false;"),
+            ("refuse a range outside the bounds", "    if (first > last) {\n        return true;",
+             "    if (first > last) {\n        return false;"),
+            ("check the part below the bounds", "first = MAX(range->First, allocator->Bounds.First);",
+             "first = range->First;"),
+            ("check the part above the bounds", "last = MIN(range->Last, allocator->Bounds.Last);",
+             "last = range->Last;"),
+            ("look only at the first address", "while (reserved != NULL && reserved->Last < last) {",
+             "while (false) {"),
+            ("skip the address behind a reserved range", "__FindReservedRange(allocator, reserved->Last + 1)",
+             "__FindReservedRange(allocator, reserved->Last + 2)"),
+            ("stop one address early", "reserved->Last < last) {", "reserved->Last + 1 < last) {"),
+            ("forget the first address of a reserved range", "if (address >= reserved->First &&",
+             "if (address > reserved->First &&"),
+            ("forget the last address of a reserved range", "address <= reserved->Last) {",
+             "address < reserved->Last) {"),
+            ("forget the last reserved range", "i < allocator->ReservedCount; i++) {",
+             "i + 1 < allocator->ReservedCount; i++) {"),
+            ("accept a range that ends before it starts", "range == NULL || range->First > range->Last",
+             "range == NULL"),
         )
         for name, before, after in mutations:
             assert before in original, name

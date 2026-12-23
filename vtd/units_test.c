@@ -836,7 +836,7 @@ static struct DMAIOMMUUnit* TestOtherBackend(void* unit) { return unit; }
 static void
 TestListFull(void)
 {
-    static const DMAIOMMUBootUnitOps_t ops = { TestOtherStart, TestOtherPoll, TestOtherBackend };
+    static const DMAIOMMUBootUnitOps_t ops = { TestOtherStart, TestOtherPoll, TestOtherBackend, NULL };
     static int                         other;
 
     for (uint32_t room = 0; room < 2; room++) {
@@ -926,6 +926,38 @@ TestResolveFunctions(void)
     assert(unit == VTDUnitGetBackend(g_units[0].Unit) && count == 1 && faults[0].HardwareID == 0xFA);
 
     TestExpectTranslated(0, TEST_LIMIT_48BIT);
+    TestEnd();
+}
+
+// The boot unit list stops a VT-d unit through the backend. A halted core may
+// hold the unit mutex, so the test holds it during the call. The first call
+// turns translation off and logs one line, and the second finds it off.
+static void
+TestStopUnit(void)
+{
+    uint32_t commands;
+
+    TestBegin();
+    TestTableQ35();
+    ArchIommuDiscover();
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert((g_vtdModel.Registers[TEST_GSTS / 4U] & TEST_TES) != 0);
+
+    commands = g_vtdModel.CommandWrites;
+    DMAIOMMUUnitLock(VTDUnitGetBackend(g_units[0].Unit));
+    DMAIOMMUBootUnitsStop();
+    DMAIOMMUBootUnitsStop();
+    DMAIOMMUUnitUnlock(VTDUnitGetBackend(g_units[0].Unit));
+    assert((g_vtdModel.Registers[TEST_GSTS / 4U] & TEST_TES) == 0);
+    assert((g_vtdModel.Registers[TEST_GSTS / 4U] & TEST_QIES) != 0);
+    assert(g_vtdModel.CommandWrites == commands + 1U);
+    assert(TestCountLines(OSSYSLOGLEVEL_DEBUG, "VTDUnitStop: unit at fed90000 no longer translates", "") == 1);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+
+    // A unit is never destroyed after its stop, but TestEnd destroys it. Set
+    // the status bit back, so the teardown finds the state it expects.
+    g_vtdModel.Registers[TEST_GSTS / 4U] |= TEST_TES;
     TestEnd();
 }
 
@@ -1050,10 +1082,30 @@ TestHookArguments(void)
     TestEnd();
 }
 
+// No requester has memory that firmware keeps in use, with and without the
+// option, as discovery keeps such a unit back (F2 of docs/iommu-patch-5e.md).
+static void
+TestReservedMemoryHook(void)
+{
+    OSDmaRequester_t        requester = { .Kind = DMA_REQUESTER_PCI, .PathLength = 1 };
+    DMAIOMMUReservedRange_t ranges[DMA_IOMMU_MAX_FIRMWARE_RANGES];
+    uint32_t                count = 77;
+
+    TestBegin();
+    assert(ArchIommuGetReservedMemory(NULL, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuGetReservedMemory(&requester, NULL, DMA_IOMMU_MAX_FIRMWARE_RANGES, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuGetReservedMemory(&requester, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, NULL) == OS_EINVALPARAMS);
+    assert(count == 77);
+    assert(ArchIommuGetReservedMemory(&requester, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, &count) == OS_EOK);
+    assert(count == 0);
+    TestEnd();
+}
+
 int
 main(void)
 {
     TestHookArguments();
+    TestReservedMemoryHook();
 #if defined(VALI_X86_IOMMU)
     TestArguments();
     TestWithoutUnits();
@@ -1067,6 +1119,7 @@ main(void)
     TestBadSegmentFirst();
     TestListFull();
     TestResolveFunctions();
+    TestStopUnit();
     TestFailedStart();
     TestNamespaceDevices();
     puts("x86 IOMMU units: all cases passed with VALI_X86_IOMMU");

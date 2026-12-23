@@ -39,6 +39,7 @@
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
 #include "../../services/deviced/dependency/consumer/requests.c"
+#include "../../services/deviced/dependency/consumer/connections.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/dependency/controller/controller.c"
 #include "../../services/deviced/dependency/controller/clock-owner.c"

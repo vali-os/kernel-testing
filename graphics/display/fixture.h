@@ -190,6 +190,9 @@ DisplayTestDescription(
     _In_ uint32_t width,
     _In_ uint32_t height);
 
+/**
+ * @brief A state that shows an image on output 0 in a mode of its first list.
+ */
 struct ctt_displaystate
 DisplayTestShowState(
     _In_ uint32_t                           mode,

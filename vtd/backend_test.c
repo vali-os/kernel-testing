@@ -14,11 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * VT-d backend tests: probe, start, teardown and the invalidation queue,
- * against the register model. Expected register values are written out as
- * numbers, not taken from the backend's registers.h. The tests of address
- * spaces and mappings are in table_test.c, those of devices in
- * context_test.c, those of fault records in fault_test.c.
+ * VT-d backend tests: probe, start, teardown, the stop before a power-off or
+ * reset, and the invalidation queue, against the register model. Expected
+ * register values are written out as numbers, not taken from the backend's
+ * registers.h. The tests of address spaces and mappings are in table_test.c,
+ * those of devices in context_test.c, those of fault records in fault_test.c.
  */
 
 #include "model.h"
@@ -28,6 +28,7 @@
 // Register offsets and global status bits.
 #define __CAP    0x08U
 #define __ECAP   0x10U
+#define __GCMD   0x18U
 #define __GSTS   0x1CU
 #define __RTADDR 0x20U
 #define __FSTS   0x34U
@@ -38,6 +39,7 @@
 #define __RTPS   0x40000000U
 #define __QIES   0x04000000U
 #define __IRES   0x02000000U
+#define __CFIS   0x00800000U
 #define __EPM    0x80000000U
 #define __PRS    0x00000001U
 
@@ -561,6 +563,176 @@ __GenericFailure(void)
     VTDModelEnd();
 }
 
+// Calls VTDUnitStop as the power system call does: with the unit mutex held by
+// a core that never releases it, and with no heap. The fixture stops the test
+// at a second lock of the mutex and at an allocation. The unit's record must
+// come out unchanged.
+static oserr_t
+__StopWithMutexHeld(
+    _In_ VTDUnit_t* unit)
+{
+    static VTDUnit_t before;
+    oserr_t          status;
+
+    DMAIOMMUUnitLock(VTDUnitGetBackend(unit));
+    g_noHeap = true;
+    memcpy(&before, unit, sizeof(before));
+    status = VTDUnitStop(unit);
+    assert(memcmp(&before, unit, sizeof(before)) == 0);
+    g_noHeap = false;
+    DMAIOMMUUnitUnlock(VTDUnitGetBackend(unit));
+    return status;
+}
+
+// Turns translation on again behind the backend's back, so a case can stop
+// the unit once more or destroy it. The backend still takes the unit as
+// started.
+static void
+__RestoreTranslation(void)
+{
+    assert(!g_vtdModel.CommandPending);
+    g_vtdModel.Registers[__GSTS / 4U] |= __TES;
+}
+
+// The stop writes the command register once. Everything else that is on stays
+// on, and the one-shot bits (the status register still shows the root pointer
+// bit from the start) are not written back. It waits for the status bit, which
+// follows five reads later, and logs one line. A second call finds translation
+// off, writes nothing and logs nothing.
+static void
+__Stop(void)
+{
+    VTDUnit_t* unit;
+    uint32_t   writes;
+    uint32_t   commands;
+
+    VTDModelBegin(false);
+    unit = VTDModelStart();
+    g_vtdModel.Registers[__GSTS / 4U] |= __IRES | __CFIS;
+    g_vtdModel.StatusDelay = 5;
+    writes = g_vtdModel.Writes;
+    commands = g_vtdModel.CommandWrites;
+    g_debugLines = 0;
+    assert(__StopWithMutexHeld(unit) == OS_EOK);
+    assert(g_vtdModel.Writes == writes + 1U && g_vtdModel.CommandWrites == commands + 1U);
+    assert(g_vtdModel.Registers[__GCMD / 4U] == (__QIES | __IRES | __CFIS));
+    assert(__Status() == (__RTPS | __QIES | __IRES | __CFIS));
+    assert(g_debugLines == 1 && g_firstError[0] == '\0');
+    assert(strcmp(g_lastDebug, "VTDUnitStop: unit at fed90000 no longer translates") == 0);
+
+    assert(__StopWithMutexHeld(unit) == OS_EOK);
+    assert(g_vtdModel.Writes == writes + 1U && g_debugLines == 1);
+
+    g_vtdModel.Registers[__GSTS / 4U] &= ~(__IRES | __CFIS);
+    __RestoreTranslation();
+    assert(VTDUnitDestroy(&unit) == OS_EOK);
+    VTDModelEnd();
+}
+
+// Another core can halt in the middle of any call for the unit. Whatever step
+// and pending command its record holds, and with an error in the queue, a unit
+// that translates is turned off.
+static void
+__StopIgnoresRecord(void)
+{
+    VTDUnit_t*            unit;
+    enum VTDStartProgress start;
+    uint32_t              commands;
+
+    VTDModelBegin(false);
+    unit = VTDModelStart();
+    start = unit->StartProgress;
+    g_vtdModel.StatusDelay = 3;
+    g_vtdModel.Registers[__FSTS / 4U] |= 0x10U;
+    for (int progress = VTDNoWrites; progress <= VTDStartupComplete; progress++) {
+        for (int close = VTDCloseInitial; close <= VTDCloseHardwareStopped; close++) {
+            unit->StartProgress = (enum VTDStartProgress)progress;
+            unit->CloseProgress = (enum VTDCloseProgress)close;
+            unit->PendingStatusMask = __QIES;
+            unit->PendingStatusValue = 0;
+            commands = g_vtdModel.CommandWrites;
+            assert(__StopWithMutexHeld(unit) == OS_EOK);
+            assert(g_vtdModel.CommandWrites == commands + 1U && (__Status() & __TES) == 0);
+            __RestoreTranslation();
+        }
+    }
+    assert(g_firstError[0] == '\0' && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base));
+
+    unit->StartProgress = start;
+    unit->CloseProgress = VTDCloseInitial;
+    unit->PendingStatusMask = 0;
+    g_vtdModel.Registers[__FSTS / 4U] = 0;
+    assert(VTDUnitDestroy(&unit) == OS_EOK);
+    VTDModelEnd();
+}
+
+// Stops that fail, and units that do not translate.
+static void
+__StopFailures(void)
+{
+    VTDUnit_t* unit;
+    uint64_t   before;
+    uint32_t   commands;
+
+    // The status bit never follows: the call gives up after 100 ms. The command
+    // was written once, and no line says that translation is off.
+    VTDModelBegin(false);
+    unit = VTDModelStart();
+    g_vtdModel.HeldStatus = __TES;
+    g_vtdModel.TimeStep = __SLOW_STEP;
+    g_debugLines = 0;
+    commands = g_vtdModel.CommandWrites;
+    before = g_vtdModel.Now;
+    assert(__StopWithMutexHeld(unit) == OS_ETIMEOUT);
+    assert(g_vtdModel.CommandWrites == commands + 1U && g_debugLines == 0);
+    assert(g_vtdModel.Now - before >= 100000000ULL);
+    assert(g_vtdModel.Now - before <= 100000000ULL + 2U * __SLOW_STEP);
+
+    // The command is still on its way. Let it take effect.
+    g_vtdModel.HeldStatus = 0;
+    g_vtdModel.TimeStep = 1000;
+    VTDModelAdvance();
+    assert((__Status() & __TES) == 0);
+    __RestoreTranslation();
+
+    // Without a clock there is no wait, but the unit still gets the command.
+    g_vtdModel.Clock = false;
+    commands = g_vtdModel.CommandWrites;
+    assert(__StopWithMutexHeld(unit) == OS_ENOTSUPPORTED);
+    assert(g_vtdModel.CommandWrites == commands + 1U && g_debugLines == 0);
+    g_vtdModel.Clock = true;
+    VTDModelAdvance();
+    assert((__Status() & __TES) == 0);
+    __RestoreTranslation();
+    assert(VTDUnitDestroy(&unit) == OS_EOK);
+    VTDModelEnd();
+
+    // A unit that was only probed gets no write and no line.
+    VTDModelBegin(false);
+    unit = __Create();
+    g_debugLines = 0;
+    assert(__StopWithMutexHeld(unit) == OS_EOK);
+    assert(g_vtdModel.Writes == 0 && g_debugLines == 0);
+    assert(VTDUnitDestroy(&unit) == OS_EOK);
+    assert(VTDUnitStop(NULL) == OS_EINVALPARAMS);
+    VTDModelEnd();
+
+    // A start that failed before translation went on leaves the queue on. The
+    // stop does not touch it.
+    VTDModelBegin(false);
+    unit = __Create();
+    g_vtdModel.HeldStatus = __RTPS;
+    g_vtdModel.TimeStep = __SLOW_STEP;
+    assert(VTDUnitStart(unit) == OS_ETIMEOUT);
+    g_vtdModel.HeldStatus = 0;
+    g_vtdModel.TimeStep = 1000;
+    commands = g_vtdModel.CommandWrites;
+    assert(__StopWithMutexHeld(unit) == OS_EOK);
+    assert(g_vtdModel.CommandWrites == commands && (__Status() & __QIES) != 0);
+    assert(VTDUnitDestroy(&unit) == OS_EOK);
+    VTDModelEnd();
+}
+
 void
 VTDUnitTests(void)
 {
@@ -580,6 +752,9 @@ VTDUnitTests(void)
     __CleanupRetries();
     __SlowPoolAllocation();
     __GenericFailure();
+    __Stop();
+    __StopIgnoresRecord();
+    __StopFailures();
 }
 
 // The words of each prepared batch, and the model's view of them.

@@ -619,7 +619,12 @@ __SetupBulkPair(void)
 {
     XhciEndpoint_t* endpoints[2] = { &g_modelOut, &g_modelIn };
 
+    // The driver finds an endpoint through its device, so the device is on
+    // the controller at the address of the endpoints.
     __ModelSetup();
+    g_modelDevice.UsbAddress = 5;
+    ELEMENT_INIT(&g_modelDevice.Header, 0, &g_modelDevice);
+    list_append(&g_cancelController.Devices, &g_modelDevice.Header);
     for (int i = 0; i < 2; i++) {
         XhciEndpoint_t* endpoint = endpoints[i];
 
@@ -647,6 +652,7 @@ __SetupBulkPair(void)
 static void
 __TeardownBulkPair(void)
 {
+    list_remove(&g_cancelController.Devices, &g_modelDevice.Header);
     list_remove(&g_cancelController.XhciEndpoints, &g_modelOut.Header);
     list_remove(&g_cancelController.XhciEndpoints, &g_modelIn.Header);
     CHECK(XhciRingDestroy(&g_modelOut.TransferRing) == OS_EOK);
@@ -718,8 +724,9 @@ __TestBulkResetRecovery(void)
     puts("xHCI endpoint reset: bulk-only recovery after an IN stall leaves both toggles in step passed");
 }
 
-// A reset of an endpoint with a pending transfer is refused with one line
-// and sends no command. A control endpoint that is not halted is left alone.
+// A reset of an endpoint with a pending transfer is refused with
+// OS_EINPROGRESS and one line, and sends no command. A control endpoint that
+// is not halted is left alone.
 static void
 __TestEndpointResetRefused(void)
 {
@@ -729,10 +736,10 @@ __TestEndpointResetRefused(void)
 
     __SetupBulkPair();
     CHECK(XhciEndpointEnqueueTransfer(&g_modelOut, &descriptor) == OS_EOK);
-    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EBUSY);
+    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EINPROGRESS);
     CHECK(g_testWarningLines == 1 && controller->CommandRing.Used == 0);
     // A client that asks again gets the same answer, and no second line.
-    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EBUSY);
+    CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EINPROGRESS);
     CHECK(g_testWarningLines == 1);
     CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING);
     XhciEndpointDequeueTransfer(&g_modelOut, &descriptor);
@@ -1009,6 +1016,8 @@ __TestResetInputContextBusy(void)
         g_model.Hang = controller->CommandRing.EnqueueIndex;
         __SubmitCommand(&g_modelDevice, NULL, commands[i].Type, commands[i].TrbType, 0);
 
+        // No transfer is pending, so only the input context is in the way.
+        CHECK(g_modelOut.Pending.head == NULL);
         CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EBUSY);
         CHECK(g_testWarningLines == 1 && controller->CommandRing.Used == 1);
         CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING);
@@ -1085,7 +1094,7 @@ __TestDetachWithoutSlot(void)
         __SubmitCommand(device, NULL, XHCI_COMMAND_ENABLE_SLOT, XHCI_TRB_TYPE_ENABLE_SLOT, 0);
 
         if (queued) {
-            CHECK(HCIDeviceDetach(&controller->Base, &address) == OS_EOK);
+            CHECK(HCIDeviceDetach(&controller->Base, &address, NULL) == OS_EOK);
             CHECK(controller->Devices.head == &device->Header && device->SlotId == 0);
             list_remove(&controller->Devices, &device->Header);
             free(device);
@@ -1097,7 +1106,7 @@ __TestDetachWithoutSlot(void)
         CHECK(g_model.Aborts == 1 && device->State == XHCI_DEVICE_FAILED && device->SlotId == 0);
         __ModelDeliver();
         CHECK(controller->CommandRing.Used == 0);
-        CHECK(HCIDeviceDetach(&controller->Base, &address) == OS_EOK);
+        CHECK(HCIDeviceDetach(&controller->Base, &address, NULL) == OS_EOK);
         CHECK(controller->Devices.head == NULL && controller->CommandRing.Used == 0);
         CHECK(g_model.Executed[XHCI_TRB_TYPE_DISABLE_SLOT] == 0);
         __ModelTeardown();
@@ -1114,18 +1123,16 @@ __TestDetachDuringToggleReset(void)
 {
     XhciController_t* controller = &g_cancelController;
     USBAddress_t      out = { .DeviceAddress = 5, .EndpointAddress = 0x01 };
-    USBAddress_t      port = { 0 };
+    USBAddress_t      address = { .DeviceAddress = 5 };
     reg64_t           dcbaa[2] = { 0 };
 
     __SetupBulkPair();
     controller->DCBaa = dcbaa;
-    ELEMENT_INIT(&g_modelDevice.Header, 0, &g_modelDevice);
-    list_append(&controller->Devices, &g_modelDevice.Header);
     g_model.Hang = controller->CommandRing.EnqueueIndex;
     CHECK(HCIEndpointReset(&controller->Base, &out) == OS_EOK);
     CHECK(g_modelOut.State == XHCI_ENDPOINT_TOGGLE_RESET_PENDING && controller->CommandRing.Used == 2);
 
-    CHECK(HCIDeviceDetach(&controller->Base, &port) == OS_EOK);
+    CHECK(HCIDeviceDetach(&controller->Base, &address, NULL) == OS_EOK);
     CHECK(g_modelDevice.State == XHCI_DEVICE_DETACHING && g_modelDevice.DetachPending == 1);
     CHECK(controller->CommandRing.Used == 2);
 
@@ -1137,7 +1144,6 @@ __TestDetachDuringToggleReset(void)
     CHECK(g_modelOut.State == XHCI_ENDPOINT_RUNNING && g_modelDevice.DetachPending == 0xFF);
     CHECK(controller->CommandRing.Used == 1);
     CHECK(controller->Commands[controller->CommandRing.DequeueIndex].Type == XHCI_COMMAND_DISABLE_SLOT);
-    list_remove(&controller->Devices, &g_modelDevice.Header);
     __TeardownBulkPair();
     puts("xHCI endpoint reset: a detach waits for the reset and goes on when it completes passed");
 }
@@ -1201,7 +1207,7 @@ __TestDetachDuringEnableSlot(void)
         device = __ModelEnsureDevice(&transfer);
         CHECK(g_maps == maps + 3 && controller->CommandRing.Used == 1);
 
-        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_EOK);
         CHECK(device->State == XHCI_DEVICE_DETACHING && device->SlotId == 0 && device->InitTransfer == NULL);
         CHECK(transfer.State == USBTRANSFER_STATE_CLEANUP && transfer.ResultCode == USBTRANSFERCODE_INVALID);
         UsbManagerForgetTransferWork(&transfer);
@@ -1271,8 +1277,8 @@ __TestDetachDuringAddressDevice(void)
         g_modelPorts[3].StatusControl = 0;
         setAddress = transfer;
         g_model.Hang = controller->CommandRing.EnqueueIndex;
-        CHECK(XhciDeviceSetAddress(controller, device, &setAddress, 5) == OS_EINCOMPLETE);
-        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        CHECK(XhciDeviceSetAddress(controller, device, &setAddress) == OS_EINCOMPLETE);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_EOK);
         CHECK(device->AddressTransfer == NULL && setAddress.State == USBTRANSFER_STATE_CLEANUP &&
               setAddress.ResultCode == USBTRANSFERCODE_INVALID);
         UsbManagerForgetTransferWork(&setAddress);
@@ -1314,7 +1320,7 @@ __TestDisableSlotNotEnabled(void)
     CHECK(device->State == XHCI_DEVICE_DEFAULT);
     g_modelPorts[3].StatusControl = 0;
     g_model.DisableSlotCode = MODEL_SLOT_NOT_ENABLED;
-    CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+    CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_EOK);
     __ModelDeliver();
     CHECK(controller->Devices.head == NULL && controller->Slots[MODEL_SLOT] == NULL && g_maps == maps);
     CHECK(!controller->RecoveryPending && g_testErrorLines == 0);
@@ -1378,6 +1384,9 @@ __TestDisableSlotGivenUp(void)
     reg64_t                  dcbaa[2] = { 0 };
     XhciTrb_t                trb = { 0 };
     unsigned int             notifications;
+    XhciDevice_t*            hub;
+    XhciDevice_t*            other;
+    USBAddress_t             hubAddress = { .HubAddress = 0, .PortAddress = 7, .DeviceAddress = 9 };
 
     for (int timeouts = 0; timeouts < 2; timeouts++) {
         __InitializeRecovery(&fixture, &transfer, false);
@@ -1401,7 +1410,7 @@ __TestDisableSlotGivenUp(void)
 
         // The port is gone (RootPort 0), so no endpoint is stopped and
         // Disable Slot is queued at once.
-        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_EOK);
         for (unsigned int attempt = 1; attempt <= 3; attempt++) {
             CHECK(controller->CommandRing.Used == 1);
             CHECK(controller->Commands[controller->CommandRing.DequeueIndex].Type == XHCI_COMMAND_DISABLE_SLOT);
@@ -1430,14 +1439,36 @@ __TestDisableSlotGivenUp(void)
         __Tick(10);
         CHECK(controller->CommandRing.Used == 0 && g_testErrorLines == 1 && g_testWarningLines == 0);
         CHECK(XhciCommandSubmit(controller, device, NULL, XHCI_COMMAND_DISABLE_SLOT, &trb) == OS_EBUSY);
-        CHECK(__DeviceGet(controller, &transfer.Address) == NULL);
+        CHECK(XhciDeviceGet(controller, &transfer.Address) == NULL);
         CHECK(__DeviceGetByUsbAddress(controller, device->UsbAddress) == NULL);
-        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_ENOENT);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_ENOENT);
         CHECK(XhciEndpointGetForTransfer(controller, &transfer) == NULL);
         CHECK(XhciEndpointGet(controller, &transfer.Address) == NULL);
         controller->Base.State.Phase = USB_CONTROLLER_READY;
         CHECK(HCIConfigureHub(&controller->Base, device->UsbAddress, 4, 0) == OS_ENOENT);
         controller->Base.State.Phase = 0;
+
+        // The device was behind a hub, which is detached now. The record that
+        // stays must not point at the freed record of the hub. A device behind
+        // another hub keeps its pointer.
+        hub = calloc(1, sizeof(XhciDevice_t));
+        other = calloc(1, sizeof(XhciDevice_t));
+        CHECK(hub != NULL && other != NULL);
+        hub->PortAddress = hubAddress.PortAddress;
+        hub->UsbAddress = hubAddress.DeviceAddress;
+        hub->State = XHCI_DEVICE_ADDRESSED;
+        other->PortAddress = 8;
+        other->UsbAddress = 10;
+        other->Parent = device;
+        ELEMENT_INIT(&hub->Header, 0, hub);
+        ELEMENT_INIT(&other->Header, 0, other);
+        list_append(&controller->Devices, &other->Header);
+        list_append(&controller->Devices, &hub->Header);
+        device->Parent = hub;
+        CHECK(HCIDeviceDetach(&controller->Base, &hubAddress, NULL) == OS_EOK);
+        CHECK(XhciDeviceGet(controller, &hubAddress) == NULL && device->Parent == NULL && other->Parent == device);
+        list_remove(&controller->Devices, &other->Header);
+        free(other);
 
         if (timeouts) {
             // The controller may still write to the buffer of the transfer
@@ -1460,9 +1491,284 @@ __TestDisableSlotGivenUp(void)
          "teardown passed");
 }
 
+// Disable Slot succeeds, but freeing a context of the device fails, so the
+// device stays in the list as RELEASE_PENDING. The detach has answered OS_EOK
+// by then, and usbd gives the USB address to a new hub. The lookups by USB
+// address must not take the old record for the new hub, also when the old one
+// comes first in the list.
+static void
+__TestReleasePendingAddress(void)
+{
+    struct __RecoveryFixture fixture;
+    UsbManagerTransfer_t     transfer;
+    UsbManagerTransfer_t     behind = { 0 };
+    XhciController_t*        controller = &g_cancelController;
+    XhciDevice_t*            device;
+    XhciDevice_t*            child = NULL;
+    XhciDevice_t             hub = { 0 };
+    XhciEndpoint_t           endpoint = { .DeviceContextIndex = 1 };
+    reg64_t                  dcbaa[2] = { 0 };
+
+    __InitializeRecovery(&fixture, &transfer, false);
+    device = __RecoveryDeviceOnHeap(&fixture, &transfer, dcbaa);
+    device->UsbAddress = 5;
+    transfer.Address.DeviceAddress = 5;
+    CHECK(__DeviceGetByUsbAddress(controller, 5) == device);
+    CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_EOK);
+
+    // The slot is still on, so the device keeps its address.
+    CHECK(device->State == XHCI_DEVICE_DETACHING && __DeviceGetByUsbAddress(controller, 5) == device);
+    g_failBufferFree = device->DeviceContextDMA;
+    __CompleteRecoveryCommand(XHCI_TRB_COMPLETION_SUCCESS);
+    CHECK(device->State == XHCI_DEVICE_RELEASE_PENDING && controller->Devices.head == &device->Header);
+    CHECK(__DeviceGetByUsbAddress(controller, 5) == NULL);
+
+    // No hub has the address yet. A hub request finds nothing, and a device
+    // behind the address is refused without a record.
+    controller->Base.State.Phase = USB_CONTROLLER_READY;
+    CHECK(HCIConfigureHub(&controller->Base, 5, 4, 0) == OS_ENOENT);
+    behind.Address = (USBAddress_t) { .HubAddress = 5, .PortAddress = 1 };
+    CHECK(XhciDeviceEnsure(controller, &behind, &endpoint, &child) == OS_EINVALPARAMS);
+    CHECK(child == NULL && controller->Devices.count == 1);
+
+    // The new hub has the address. Both lookups find it behind the old record.
+    // It has no address command yet, so the hub request answers OS_EBUSY, which
+    // tells it from a device that is not there.
+    hub.UsbAddress = 5;
+    hub.State = XHCI_DEVICE_ADDRESS_PENDING;
+    ELEMENT_INIT(&hub.Header, 0, &hub);
+    list_append(&controller->Devices, &hub.Header);
+    CHECK(__DeviceGetByUsbAddress(controller, 5) == &hub);
+    CHECK(HCIConfigureHub(&controller->Base, 5, 4, 0) == OS_EBUSY);
+    list_remove(&controller->Devices, &hub.Header);
+    controller->Base.State.Phase = 0;
+
+    // The memory can be freed again, and the old record goes.
+    g_failBufferFree = NULL;
+    __Tick(1);
+    CHECK(controller->Devices.head == NULL && !controller->RecoveryPending);
+    CHECK(XhciRingDestroy(&controller->CommandRing) == OS_EOK);
+    CHECK(g_maps == 0 && g_bounceBuffers == 0);
+    puts("xHCI detach: a device whose slot is off is not found by its USB address passed");
+}
+
+// Hands the queued command completions to the driver without a pass of the
+// manager, so transfers that the driver returned stay on the work queue.
+static void
+__ModelComplete(void)
+{
+    for (int i = 0; i < g_model.EventCount; i++) {
+        XhciTrb_t event = g_model.Events[i];
+        XhciCommandHandleCompletion(&g_cancelController, &event);
+    }
+    g_model.EventCount = 0;
+}
+
+// The driver finds a device by hub, port and USB address. Only a control
+// request to endpoint 0 at address 0 creates a device, and only on a port
+// that has none in use. Everything else is refused with OS_ENOENT and leaves
+// no record behind.
+static void
+__TestDeviceAddresses(void)
+{
+    static const struct {
+        enum USBTransferType Type;
+        uint8_t              Device;
+        uint8_t              Endpoint;
+    } refused[] = {
+        { USBTRANSFER_TYPE_BULK, 5, 1 },
+        { USBTRANSFER_TYPE_CONTROL, 5, 0 },
+        { USBTRANSFER_TYPE_INTERRUPT, 0, 1 },
+        { USBTRANSFER_TYPE_CONTROL, 0, 1 },
+        { USBTRANSFER_TYPE_BULK, 0, 0 }
+    };
+    XhciController_t*    controller = &g_cancelController;
+    USBAddress_t         none = { .PortAddress = 3 };
+    USBAddress_t         five = { .PortAddress = 3, .DeviceAddress = 5 };
+    UsbManagerTransfer_t transfer;
+    UsbManagerTransfer_t setAddress;
+    UsbManagerTransfer_t second;
+    UsbManagerTransfer_t late = { .DeviceID = 77 };
+    XhciDevice_t*        device;
+    XhciDevice_t*        newDevice;
+
+    __ModelSetup();
+    controller->Ports = g_modelPorts;
+    controller->Base.PortCount = 8;
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        late.Type = refused[i].Type;
+        late.Address = none;
+        late.Address.DeviceAddress = refused[i].Device;
+        late.Address.EndpointAddress = refused[i].Endpoint;
+        CHECK(HCITransferQueue(&late) == OS_ENOENT);
+        CHECK(controller->Devices.head == NULL && controller->XhciEndpoints.head == NULL);
+    }
+    CHECK(HCIEndpointReset(&controller->Base, &five) == OS_ENOENT);
+    CHECK(HCIDeviceDetach(&controller->Base, &five, NULL) == OS_ENOENT);
+    CHECK(controller->CommandRing.Used == 0);
+
+    // The device has address 0 until its Address Device has completed, so a
+    // repeated SET_ADDRESS still finds it.
+    device = __ModelEnsureDevice(&transfer);
+    __ModelDeliver();
+    CHECK(device->State == XHCI_DEVICE_DEFAULT);
+    setAddress = transfer;
+    setAddress.ElementCount = 2;
+    setAddress.Dma.Setup = (usb_packet_t) {
+        .Direction = USBPACKET_DIRECTION_OUT, .Type = USBPACKET_TYPE_SET_ADDRESS, .ValueLo = 5
+    };
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    CHECK(XhciDeviceSetAddress(controller, device, &setAddress) == OS_EINCOMPLETE);
+    CHECK(XhciDeviceGet(controller, &none) == device && XhciDeviceGet(controller, &five) == NULL);
+    g_model.Hang = -1;
+    __ModelRun();
+    __ModelComplete();
+    UsbManagerForgetTransferWork(&setAddress);
+    CHECK(device->State == XHCI_DEVICE_ADDRESSED && device->UsbAddress == 5);
+    CHECK(XhciDeviceGet(controller, &none) == NULL && XhciDeviceGet(controller, &five) == device);
+    CHECK(XhciEndpointGet(controller, &five) == device->DefaultEndpoint);
+    CHECK(XhciEndpointGet(controller, &none) == NULL);
+    five.HubAddress = 1;
+    CHECK(XhciDeviceGet(controller, &five) == NULL);
+    five.HubAddress = 0;
+
+    // The answer to SET_ADDRESS was lost and usbd repeats it. No second
+    // device is made on the port. The detach with address 0 that follows
+    // means the device that is there.
+    late = transfer;
+    late.DeviceID = 77;
+    late.State = USBTRANSFER_STATE_CREATED;
+    CHECK(HCITransferQueue(&late) == OS_ENOENT && controller->Devices.count == 1);
+    g_modelPorts[3].StatusControl = 0;
+    g_model.Hang = controller->CommandRing.EnqueueIndex;
+    CHECK(HCIDeviceDetach(&controller->Base, &none, NULL) == OS_EOK);
+    CHECK(device->State == XHCI_DEVICE_DETACHING);
+
+    // The detach still runs. A late request to the old device is refused and
+    // sets no endpoint up, and the next device on the port gets a record of
+    // its own.
+    late.Address = five;
+    CHECK(HCITransferQueue(&late) == OS_ENOENT);
+    late.Type = USBTRANSFER_TYPE_BULK;
+    late.Address.EndpointAddress = 1;
+    CHECK(HCITransferQueue(&late) == OS_ENOENT && controller->XhciEndpoints.count == 1);
+    CHECK(HCIEndpointReset(&controller->Base, &five) == OS_ENOENT);
+    second = transfer;
+    second.DeviceID = 77;
+    CHECK(HCITransferQueue(&second) == OS_EOK && controller->Devices.count == 2);
+    newDevice = XhciDeviceGet(controller, &none);
+    CHECK(newDevice != NULL && newDevice != device && newDevice->DefaultEndpoint != device->DefaultEndpoint);
+    CHECK(HCIDeviceDetach(&controller->Base, &none, NULL) == OS_EOK);
+    CHECK(newDevice->State == XHCI_DEVICE_DETACHING);
+    UsbManagerForgetTransferWork(&second);
+    g_model.Hang = -1;
+    __ModelRun();
+    __ModelDeliver();
+    CHECK(controller->Devices.head == NULL && controller->XhciEndpoints.head == NULL);
+    CHECK(g_testErrorLines == 0 && g_testWarningLines == 0);
+    __ModelTeardown();
+    puts("xHCI devices: found by hub, port and USB address, created only by the first request at address 0, "
+         "late requests refused passed");
+}
+
+// The slot of a pulled device is off, but the ring of its endpoint cannot be
+// freed, so both records stay in front of their lists. The next device on the port gets the same
+// hub, port and USB address. No request may reach the old record any more. The
+// address is 0 when the old device was pulled before it got one.
+static void
+__TestReleasePendingDevice(void)
+{
+    static const uint8_t addresses[] = { 0, 5 };
+    XhciController_t*    controller = &g_cancelController;
+    USBAddress_t         none = { .PortAddress = 3 };
+    USBAddress_t         address = { .PortAddress = 3 };
+    UsbManagerTransfer_t transfer;
+    UsbManagerTransfer_t late;
+    UsbManagerTransfer_t first;
+    XhciDevice_t*        device;
+    XhciDevice_t*        newDevice;
+    XhciEndpoint_t*      oldEndpoint;
+    uint32_t             slotLimit;
+
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+        __ModelSetup();
+        device = __ModelEnsureDevice(&transfer);
+        __ModelDeliver();
+        CHECK(device->State == XHCI_DEVICE_DEFAULT);
+        device->UsbAddress = addresses[i];
+        address.DeviceAddress = addresses[i];
+        oldEndpoint = device->DefaultEndpoint;
+
+        // The endpoint stays as well, and it still names the old record.
+        g_modelPorts[3].StatusControl = 0;
+        g_failBufferFree = oldEndpoint->TransferRing.BufferHandle;
+        CHECK(HCIDeviceDetach(&controller->Base, &address, NULL) == OS_EOK);
+        __ModelDeliver();
+        CHECK(device->State == XHCI_DEVICE_RELEASE_PENDING && controller->RecoveryPending);
+        CHECK(controller->Slots[MODEL_SLOT] == NULL && controller->XhciEndpoints.count == 1);
+
+        // Nothing is found, and a second detach changes nothing.
+        CHECK(XhciDeviceGet(controller, &address) == NULL && XhciEndpointGet(controller, &address) == NULL);
+        CHECK(HCIPipeSlotLimit(&controller->Base, &address, &slotLimit) == OS_ENOENT);
+        CHECK(HCIEndpointReset(&controller->Base, &address) == OS_ENOENT);
+        CHECK(HCIDeviceDetach(&controller->Base, &address, NULL) == OS_ENOENT);
+        CHECK(controller->CommandRing.Used == 0 && controller->RecoveryPending);
+
+        // A late request to the old address makes no record.
+        late = transfer;
+        late.DeviceID = 77;
+        late.Address.DeviceAddress = 5;
+        CHECK(HCITransferQueue(&late) == OS_ENOENT);
+        CHECK(controller->Devices.count == 1 && controller->XhciEndpoints.count == 1);
+
+        // The first request at address 0 is for the new device. It gets a
+        // record and an endpoint of its own behind the old ones.
+        g_modelPorts[3].StatusControl = XHCI_PORT_STATUS_CONNECTED | XHCI_PORT_STATUS_ENABLED;
+        first = transfer;
+        first.DeviceID = 77;
+        first.State = USBTRANSFER_STATE_CREATED;
+        CHECK(HCITransferQueue(&first) == OS_EOK && controller->Devices.count == 2);
+        newDevice = XhciDeviceGet(controller, &none);
+        CHECK(newDevice != NULL && newDevice != device && controller->Devices.head == &device->Header);
+        CHECK(newDevice->DefaultEndpoint != oldEndpoint && oldEndpoint->Device == device);
+        __ModelDeliver();
+        CHECK(newDevice->State == XHCI_DEVICE_DEFAULT && newDevice->SlotId == MODEL_SLOT);
+        UsbManagerForgetTransferWork(&first);
+        newDevice->UsbAddress = addresses[i];
+        CHECK(XhciDeviceGet(controller, &address) == newDevice);
+        CHECK(XhciEndpointGet(controller, &address) == newDevice->DefaultEndpoint);
+        CHECK(HCIPipeSlotLimit(&controller->Base, &address, &slotLimit) == OS_EOK);
+
+        // The detach takes the new device. Its Disable Slot does not complete
+        // yet, and the old record is left alone.
+        g_modelPorts[3].StatusControl = 0;
+        g_model.Hang = controller->CommandRing.EnqueueIndex;
+        CHECK(HCIDeviceDetach(&controller->Base, &address, NULL) == OS_EOK);
+        CHECK(newDevice->State == XHCI_DEVICE_DETACHING && device->State == XHCI_DEVICE_RELEASE_PENDING);
+        CHECK(controller->CommandRing.Used == 1 && controller->Slots[MODEL_SLOT] == newDevice);
+
+        // The memory can be freed again. The old record goes, the new one stays.
+        g_failBufferFree = NULL;
+        __Tick(1);
+        CHECK(controller->Devices.count == 1 && controller->Devices.head == &newDevice->Header);
+        CHECK(controller->XhciEndpoints.count == 1 && controller->Slots[MODEL_SLOT] == newDevice);
+        CHECK(!controller->RecoveryPending && XhciDeviceGet(controller, &address) == newDevice);
+
+        g_model.Hang = -1;
+        __ModelRun();
+        __ModelDeliver();
+        CHECK(controller->Devices.head == NULL && controller->XhciEndpoints.head == NULL);
+        CHECK(g_testErrorLines == 0 && g_testWarningLines == 0);
+        __ModelTeardown();
+        CHECK(g_maps == 0 && g_bounceBuffers == 0);
+    }
+    puts("xHCI detach: a device whose slot is off is not in the way of the next one on its port passed");
+}
+
 static void
 __TestCommandsAndResets(void)
 {
+    __TestDeviceAddresses();
     __TestCommandTimeoutEachType();
     __TestCommandTimeoutFromCurrent();
     __TestCommandAbortVariants();
@@ -1483,4 +1789,6 @@ __TestCommandsAndResets(void)
     __TestDetachDuringAddressDevice();
     __TestDisableSlotNotEnabled();
     __TestDisableSlotGivenUp();
+    __TestReleasePendingAddress();
+    __TestReleasePendingDevice();
 }

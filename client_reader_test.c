@@ -51,11 +51,13 @@ _Noreturn void __TestExit(int code);
 #define SERVICE_SOURCE "../librt/libcrt/service.c"
 #endif
 #include SERVICE_SOURCE
+#include "../librt/libcrt/server-events.c"
 #elif defined(START_MODULE)
 #ifndef MODULE_SOURCE
 #define MODULE_SOURCE "../librt/libcrt/module.c"
 #endif
 #include MODULE_SOURCE
+#include "../librt/libcrt/server-events.c"
 #else
 #ifndef CONSOLE_SOURCE
 #define CONSOLE_SOURCE "../librt/libcrt/console.c"
@@ -70,7 +72,11 @@ _Noreturn void __TestExit(int code);
 #undef main
 #undef exit
 
-#define MAX_JOBS   4
+// The receive buffers of the runtime's client: 16 messages of the default size
+// (gracht_client_configuration_init, which librt/libc/os/init.c does not change).
+#define CLIENT_BUFFERS 16
+
+#define MAX_JOBS   (CLIENT_BUFFERS + 4)
 #define STACK_SIZE (256 * 1024)
 #define SET_IOD    39
 #define SERVER_IOD 40
@@ -119,6 +125,8 @@ static struct Job*   g_clientHolder;
 static int           g_unread;
 static int           g_requests;
 static int           g_answers;
+static int           g_usedBuffers;
+static int           g_noBuffer;
 static int           g_dropErrno;
 static bool          g_cancelled;
 
@@ -265,6 +273,11 @@ gracht_client_wait_message(gracht_client_t* client, struct gracht_message_contex
         errno = ENODATA;
         return -1;
     }
+    if (g_usedBuffers == CLIENT_BUFFERS) {
+        g_noBuffer++;
+        errno = ENOMEM;
+        return -1;
+    }
     g_unread--;
     if (g_dropErrno != 0) {
         errno = g_dropErrno;
@@ -272,6 +285,7 @@ gracht_client_wait_message(gracht_client_t* client, struct gracht_message_contex
         return -1;
     }
     g_answers++;
+    g_usedBuffers++;
     __WakeJobs(JOB_FOR_ANSWER, JOB_FOR_ANSWER);
     return 0;
 }
@@ -326,7 +340,8 @@ ioset_wait(int set, struct ioset_event* events, int maxEvents, const struct time
 }
 
 // The two ways a job waits for an answer: another job reads it, or the job
-// reads the client itself and keeps it locked while it sleeps.
+// reads the client itself and keeps it locked while it sleeps. An answer that
+// another job read keeps a receive buffer until the job that waited runs.
 static void
 __AskAsync(void)
 {
@@ -336,6 +351,8 @@ __AskAsync(void)
     while (g_answers == answers) {
         __SwitchJob(JOB_FOR_ANSWER);
     }
+    CHECK(g_usedBuffers > 0);
+    g_usedBuffers--;
 }
 
 static void
@@ -465,6 +482,39 @@ __AskWithDroppedMessage(int error)
 static void __ProgramBroken(void) { __AskWithDroppedMessage(EPROTO); }
 static void __ProgramGivenUp(void) { __AskWithDroppedMessage(ENOENT); }
 
+// One more answer arrives at once than the client has buffers. Every job gets
+// its answer: the jobs run and free their buffers before the last one is read.
+static int g_answeredJobs;
+
+static void
+__WaitForOwnAnswer(void* argument, void* cancellationToken)
+{
+    int number = (int)(intptr_t)argument;
+
+    (void)cancellationToken;
+    while (g_answers <= number) {
+        __SwitchJob(JOB_FOR_ANSWER);
+    }
+    g_usedBuffers--;
+    g_answeredJobs++;
+}
+
+static void
+__ProgramNoBuffer(void)
+{
+    for (int i = 0; i <= CLIENT_BUFFERS; i++) {
+        CHECK(usched_job_queue(__WaitForOwnAnswer, (void*)(intptr_t)i) != UUID_INVALID);
+    }
+    __SwitchJob(JOB_READY);
+    g_unread = CLIENT_BUFFERS + 1;
+    __WakeJobs(JOB_IN_SET, JOB_IN_SET);
+    for (int i = 0; i < 4; i++) {
+        __SwitchJob(JOB_READY);
+    }
+    CHECK(g_answeredJobs == CLIENT_BUFFERS + 1 && g_unread == 0 && g_usedBuffers == 0);
+    CHECK(g_noBuffer == 1);
+}
+
 static const struct {
     const char*  Name;
     void       (*Program)(void);
@@ -478,6 +528,7 @@ static const struct {
     { "read",      __ProgramReadFirst, FAIL_NOTHING, 0, EXIT_CODE },
     { "broken",    __ProgramBroken,    FAIL_NOTHING, 1, EXIT_CODE },
     { "given-up",  __ProgramGivenUp,   FAIL_NOTHING, 0, EXIT_CODE },
+    { "no-buffer", __ProgramNoBuffer,  FAIL_NOTHING, 0, EXIT_CODE },
 #if !defined(START_SERVICE) && !defined(START_MODULE)
     { "nothing",   __ProgramNothing,   FAIL_NOTHING, 0, EXIT_CODE },
     { "cancelled", __ProgramCancelled, FAIL_NOTHING, 0, EXIT_CODE },

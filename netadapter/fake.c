@@ -422,7 +422,6 @@ static int Serve(void* unused)
     gracht_server_configuration_set_max_msg_size(&config, CTT_NETADAPTER_LIMIT_FRAME_BYTES);
     if (gracht_link_vali_create(&link)) goto fail;
     gracht_link_vali_set_listen(link, 1);
-    gracht_link_vali_set_send_timeout(link, 1);
     gracht_link_vali_set_address(link, &(IPCAddress_t){ .Type = IPC_ADDRESS_PATH, .Data.Path = NETADAPTER_FAKE_PATH });
     if (gracht_server_create(&config, &g_fake.Server) ||
         gracht_server_register_protocol(g_fake.Server, &ctt_netadapter_server_protocol) ||

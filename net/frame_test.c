@@ -3,7 +3,9 @@
  * (packet/frame.h). An adapter buffer is not cleared between uses, so every
  * test starts with a buffer full of a pattern byte. The checks make sure that
  * the frame holds only bytes that were written through it, that a refused call
- * changes nothing, and that nothing is written past the limit.
+ * changes nothing, and that nothing is written past the limit. The last tests
+ * write frames into packet blocks, which hold the bytes of earlier packets in
+ * the same way.
  */
 
 #include "net_test.h"
@@ -334,6 +336,371 @@ TestWholeFrame(void)
     CHECK_OK(NetPacketContextDestroy(context));
 }
 
+/**
+ * Frames in a packet block (NetFrameOpenPacket and NetFrameSealPacket).
+ */
+
+// Block sizes and counts of the contexts below.
+#define SMALL_BLOCK  64
+#define FRAME_BLOCK  2048
+#define FRAME_BLOCKS 3
+
+// Creates a context with few blocks, so a test can use them up. One block of
+// the larger pool and one descriptor are set aside for control packets.
+static NetPacketContext_t*
+NewBlockContext(void)
+{
+    NetPacketConfig_t   config = {
+        .MaxPackets = 8,
+        .MaxExternal = 2,
+        .MaxPacketBytes = 4096,
+        .BlockPoolCount = 2,
+        .BlockPools = { { SMALL_BLOCK, 2 }, { FRAME_BLOCK, FRAME_BLOCKS } },
+        .ControlPackets = 1,
+        .ControlBlocks = { 0, 1 }
+    };
+    NetPacketContext_t* context;
+    CHECK_OK(NetPacketContextCreate(&config, &context));
+    return context;
+}
+
+// Checks that nothing of a context is in use and that it found no fault, and
+// frees it.
+static void
+FreeBlockContext(
+    NetPacketContext_t* context)
+{
+    NetPacketStats_t stats;
+
+    NetPacketGetStats(context, &stats);
+    CHECK(stats.PacketsInUse == 0 && stats.InternalBlocksInUse == 0 && stats.InternalBytesInUse == 0);
+    CHECK(stats.Faults == 0 && !NetPacketContextIsFaulted(context));
+    CHECK_OK(NetPacketContextDestroy(context));
+}
+
+// Fills every block of the larger pool that data may use with the stale pattern.
+static void
+DirtyBlocks(
+    NetPacketContext_t* context)
+{
+    NetPacketRef_t     packets[FRAME_BLOCKS - 1] = { 0 };
+    NetFrameChecksum_t checksum;
+    NetFrame_t         frame;
+    uint8_t            stale[FRAME_BLOCK];
+    uint32_t           i;
+
+    memset(stale, STALE, sizeof(stale));
+    for (i = 0; i < FRAME_BLOCKS - 1; i++) {
+        CHECK_OK(NetFrameOpenPacket(context, FRAME_BLOCK, &frame, &packets[i]));
+        CHECK_OK(NetFrameAppend(&frame, stale, sizeof(stale)));
+        CHECK_OK(NetFrameSealPacket(context, &frame, &packets[i], &checksum));
+    }
+    for (i = 0; i < FRAME_BLOCKS - 1; i++) {
+        CHECK_OK(NetPacketRelease(context, &packets[i]));
+    }
+}
+
+// Writes the headers and the payload of a UDP frame, with a checksum request.
+// It cannot tell which kind of buffer the frame is in.
+static void
+WriteUdpFrame(
+    NetPacketContext_t*   context,
+    NetFrame_t*           frame,
+    const uint8_t*        headers,
+    const NetPacketRef_t* payload,
+    uint32_t              payloadLength)
+{
+    CHECK_OK(NetFrameAppend(frame, &headers[0], 14));
+    CHECK_OK(NetFrameAppend(frame, &headers[14], 20));
+    CHECK_OK(NetFrameAppend(frame, &headers[34], 8));
+    CHECK_OK(NetFrameSetChecksum(frame, 34, 6, true));
+    CHECK_OK(NetFrameAppendPacket(context, frame, payload, 0, payloadLength));
+}
+
+// The same code writes the same frame into an adapter buffer and into a packet
+// block. The bytes, the length and the checksum request are equal.
+static void
+TestBlockFrameEqualsAdapterFrame(void)
+{
+    static const uint32_t payloadLengths[] = { 0, 1, 50, 1000, 1472 };
+    NetPacketContext_t*   context = NewContext();
+    NetFrameChecksum_t    checksum;
+    NetPacketRef_t        payload;
+    NetPacketRef_t        packet;
+    NetFrame_t            adapterFrame;
+    NetFrame_t            blockFrame;
+    uint8_t               adapter[1514 + GUARD];
+    uint8_t               copy[1514];
+    uint8_t               headers[42];
+    uint8_t               payloadBytes[1472];
+    uint32_t              length;
+    uint32_t              packetLength;
+    uint32_t              i;
+
+    FillSequence(headers, sizeof(headers), 60);
+    FillSequence(payloadBytes, sizeof(payloadBytes), 120);
+    for (i = 0; i < sizeof(payloadLengths) / sizeof(payloadLengths[0]); i++) {
+        payload = BuildSplit(context, payloadBytes, payloadLengths[i], payloadLengths[i] / 3);
+        packet = NET_PACKET_REF_INVALID;
+        memset(adapter, STALE, sizeof(adapter));
+        CHECK_OK(NetFrameInit(&adapterFrame, adapter, 1514, 7));
+        CHECK_OK(NetFrameOpenPacket(context, 1514, &blockFrame, &packet));
+        CHECK(NetFrameGetLength(&blockFrame) == 0 && NetFrameGetRemaining(&blockFrame) == 1514);
+        WriteUdpFrame(context, &adapterFrame, headers, &payload, payloadLengths[i]);
+        WriteUdpFrame(context, &blockFrame, headers, &payload, payloadLengths[i]);
+
+        length = NetFrameGetLength(&adapterFrame);
+        CHECK(length == 42 + payloadLengths[i] && NetFrameGetLength(&blockFrame) == length);
+        CHECK_OK(NetFrameSealPacket(context, &blockFrame, &packet, &checksum));
+        CHECK(!NetFrameIsOpen(&blockFrame));
+        CHECK(checksum.Start == NetFrameGetChecksum(&adapterFrame)->Start && checksum.Start == 34);
+        CHECK(checksum.Offset == NetFrameGetChecksum(&adapterFrame)->Offset && checksum.Offset == 6);
+        CHECK(checksum.Udp && NetFrameGetChecksum(&adapterFrame)->Udp);
+        CHECK_OK(NetPacketGetLength(context, &packet, &packetLength));
+        CHECK(packetLength == length);
+        CHECK_OK(NetPacketCopyTo(context, &packet, 0, length, copy, sizeof(copy)));
+        CHECK(memcmp(copy, adapter, length) == 0);
+
+        // The sealed packet can be written into another frame, as one that
+        // leaves a queue is.
+        memset(adapter, STALE, sizeof(adapter));
+        CHECK_OK(NetFrameInit(&adapterFrame, adapter, 1514, 8));
+        CHECK_OK(NetFrameAppendPacket(context, &adapterFrame, &packet, 0, packetLength));
+        CHECK(memcmp(copy, adapter, length) == 0);
+
+        CHECK_OK(NetPacketRelease(context, &packet));
+        CHECK_OK(NetPacketRelease(context, &payload));
+    }
+    FreeBlockContext(context);
+}
+
+// A sealed frame holds the bytes that were written and none of an earlier use
+// of the block.
+static void
+TestBlockFrameHidesStaleBytes(void)
+{
+    NetPacketContext_t* context = NewBlockContext();
+    NetFrameChecksum_t  checksum = { .Start = 9, .Offset = 9, .Udp = true };
+    NetPacketRef_t      packet = NET_PACKET_REF_INVALID;
+    NetFrame_t          frame;
+    uint8_t             bytes[100];
+    uint8_t             copy[101];
+    uint32_t            length;
+
+    DirtyBlocks(context);
+    FillSequence(bytes, sizeof(bytes), 3);
+    CHECK_OK(NetFrameOpenPacket(context, 1514, &frame, &packet));
+    CHECK(frame.Data[0] == STALE);
+    CHECK_OK(NetFrameAppend(&frame, bytes, sizeof(bytes)));
+    CHECK_OK(NetFrameSealPacket(context, &frame, &packet, &checksum));
+
+    // There was no checksum request, and the output says so.
+    CHECK(checksum.Start == 0 && checksum.Offset == 0 && !checksum.Udp);
+    CHECK_OK(NetPacketGetLength(context, &packet, &length));
+    CHECK(length == sizeof(bytes));
+    CHECK_OK(NetPacketCopyTo(context, &packet, 0, length, copy, sizeof(copy)));
+    CHECK(memcmp(copy, bytes, sizeof(bytes)) == 0);
+    CHECK_STATUS(OS_EBUFFER, NetPacketCopyTo(context, &packet, 0, length + 1, copy, sizeof(copy)));
+    CHECK_OK(NetPacketRelease(context, &packet));
+    FreeBlockContext(context);
+}
+
+// The limit of a frame is what the caller asked for, whatever the block could
+// hold. The smallest pool that fits is used, up to its exact block size.
+static void
+TestBlockFrameLimits(void)
+{
+    static const struct {
+        uint32_t Limit;
+        uint32_t BlockSize;
+    } cases[] = {
+        { 1, SMALL_BLOCK }, { SMALL_BLOCK, SMALL_BLOCK }, { SMALL_BLOCK + 1, FRAME_BLOCK },
+        { 1514, FRAME_BLOCK }, { FRAME_BLOCK, FRAME_BLOCK }
+    };
+    NetPacketContext_t* context = NewBlockContext();
+    NetFrameChecksum_t  checksum;
+    NetPacketStats_t    stats;
+    NetPacketRef_t      packet = NET_PACKET_REF_INVALID;
+    NetFrame_t          frame;
+    uint8_t             bytes[FRAME_BLOCK + 1];
+    uint8_t             copy[FRAME_BLOCK];
+    uint32_t            length;
+    uint32_t            i;
+
+    FillSequence(bytes, sizeof(bytes), 1);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK_OK(NetFrameOpenPacket(context, cases[i].Limit, &frame, &packet));
+        NetPacketGetStats(context, &stats);
+        CHECK(stats.InternalBytesInUse == cases[i].BlockSize && stats.PacketsInUse == 1);
+
+        // One byte too many does not fit and changes nothing. The frame can
+        // still be filled up to its limit.
+        CHECK_STATUS(OS_EBUFFER, NetFrameAppend(&frame, bytes, cases[i].Limit + 1));
+        CHECK(NetFrameGetLength(&frame) == 0);
+        CHECK_OK(NetFrameAppend(&frame, bytes, cases[i].Limit));
+        CHECK_STATUS(OS_EBUFFER, NetFrameAppend(&frame, bytes, 1));
+        CHECK_OK(NetFrameSealPacket(context, &frame, &packet, &checksum));
+        CHECK_OK(NetPacketGetLength(context, &packet, &length));
+        CHECK(length == cases[i].Limit);
+        CHECK_OK(NetPacketCopyTo(context, &packet, 0, length, copy, sizeof(copy)));
+        CHECK(memcmp(copy, bytes, length) == 0);
+        CHECK_OK(NetPacketRelease(context, &packet));
+    }
+
+    // Larger than every block, and larger than a packet may be.
+    CHECK_STATUS(OS_EBUFFER, NetFrameOpenPacket(context, FRAME_BLOCK + 1, &frame, &packet));
+    CHECK_STATUS(OS_EBUFFER, NetFrameOpenPacket(context, 4097, &frame, &packet));
+    CHECK(!NetFrameIsOpen(&frame) && !NetPacketRefIsValid(&packet));
+    FreeBlockContext(context);
+}
+
+// A frame that finds no block or no descriptor gets OS_EBUSY and holds nothing.
+// The blocks of the control reserve and those of a larger pool are left alone.
+static void
+TestBlockFrameWithoutRoom(void)
+{
+    NetPacketContext_t* context = NewBlockContext();
+    NetPacketRef_t      packets[7] = { 0 };
+    NetPacketRef_t      extra = NET_PACKET_REF_INVALID;
+    NetFrame_t          frame;
+    NetPacketStats_t    before;
+    NetPacketStats_t    after;
+    uint32_t            i;
+
+    // Two of the three large blocks may hold data.
+    CHECK_OK(NetFrameOpenPacket(context, 1514, &frame, &packets[0]));
+    CHECK_OK(NetFrameOpenPacket(context, 1514, &frame, &packets[1]));
+    NetPacketGetStats(context, &before);
+    CHECK_STATUS(OS_EBUSY, NetFrameOpenPacket(context, 1514, &frame, &extra));
+    CHECK(!NetFrameIsOpen(&frame) && !NetPacketRefIsValid(&extra));
+    NetPacketGetStats(context, &after);
+    CHECK(memcmp(&before, &after, sizeof(before)) == 0);
+    CHECK_OK(NetPacketRelease(context, &packets[0]));
+    CHECK_OK(NetPacketRelease(context, &packets[1]));
+
+    // The small blocks are used up while large ones are free.
+    CHECK_OK(NetFrameOpenPacket(context, 60, &frame, &packets[0]));
+    CHECK_OK(NetFrameOpenPacket(context, 60, &frame, &packets[1]));
+    CHECK_STATUS(OS_EBUSY, NetFrameOpenPacket(context, 60, &frame, &extra));
+    CHECK_OK(NetPacketRelease(context, &packets[0]));
+    CHECK_OK(NetPacketRelease(context, &packets[1]));
+
+    // Data may use seven of the eight descriptors.
+    for (i = 0; i < 7; i++) {
+        CHECK_OK(NetPacketCreate(context, 0, &packets[i]));
+    }
+    CHECK_STATUS(OS_EBUSY, NetFrameOpenPacket(context, 1514, &frame, &extra));
+    CHECK(!NetFrameIsOpen(&frame) && !NetPacketRefIsValid(&extra));
+    for (i = 0; i < 7; i++) {
+        CHECK_OK(NetPacketRelease(context, &packets[i]));
+    }
+    FreeBlockContext(context);
+}
+
+// While a frame is open its packet can only be sealed or released. A release
+// gives the frame up and frees the block.
+static void
+TestBlockFrameOpenPacketIsClosedToOthers(void)
+{
+    NetPacketContext_t* context = NewBlockContext();
+    NetPacketRef_t      packet = NET_PACKET_REF_INVALID;
+    NetPacketRef_t      other = NET_PACKET_REF_INVALID;
+    NetPacketRef_t      stale;
+    NetFrameChecksum_t  checksum;
+    NetFrame_t          frame;
+    NetFrame_t          kept;
+    uint8_t             bytes[20];
+    bool                sealed;
+
+    FillSequence(bytes, sizeof(bytes), 1);
+    CHECK_OK(NetFrameOpenPacket(context, 1514, &frame, &packet));
+    CHECK_OK(NetFrameAppend(&frame, bytes, sizeof(bytes)));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketAppendCopy(context, &packet, bytes, sizeof(bytes)));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketPrependCopy(context, &packet, bytes, sizeof(bytes)));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketWrite(context, &packet, 0, bytes, 0));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketSeal(context, &packet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketCloneRange(context, &packet, 0, 0, &other));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketCopyTo(context, &packet, 0, 0, bytes, sizeof(bytes)));
+    CHECK_OK(NetPacketIsSealed(context, &packet, &sealed));
+    CHECK(!sealed);
+
+    stale = packet;
+    kept = frame;
+    CHECK_OK(NetPacketRelease(context, &packet));
+
+    // The packet is gone, so the frame object that is left can seal nothing.
+    // It cannot seal the next packet in the same block either.
+    CHECK_STATUS(OS_ENOENT, NetFrameSealPacket(context, &kept, &stale, &checksum));
+    CHECK_OK(NetFrameOpenPacket(context, 1514, &frame, &packet));
+    CHECK(frame.Data == kept.Data);
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &kept, &packet, &checksum));
+    CHECK_OK(NetPacketRelease(context, &packet));
+    FreeBlockContext(context);
+}
+
+// A seal is refused for a frame that is closed, empty or of another buffer, and
+// for a packet without an open frame. A refusal leaves both as they were.
+static void
+TestBlockFrameSealRefusals(void)
+{
+    NetPacketContext_t* context = NewBlockContext();
+    NetPacketRef_t      packet = NET_PACKET_REF_INVALID;
+    NetPacketRef_t      other = NET_PACKET_REF_INVALID;
+    NetPacketRef_t      builder = NET_PACKET_REF_INVALID;
+    NetPacketRef_t      none = NET_PACKET_REF_INVALID;
+    NetFrameChecksum_t  checksum;
+    TestBuffer_t        buffer;
+    NetFrame_t          closed = { 0 };
+    NetFrame_t          adapterFrame;
+    NetFrame_t          frame;
+    NetFrame_t          otherFrame;
+    uint8_t             bytes[20];
+    uint32_t            length;
+
+    FillSequence(bytes, sizeof(bytes), 1);
+
+    // The arguments of open. A reference that is in use is not overwritten.
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameOpenPacket(NULL, 100, &frame, &packet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameOpenPacket(context, 0, &frame, &packet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameOpenPacket(context, 100, NULL, &packet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameOpenPacket(context, 100, &frame, NULL));
+    CHECK_OK(NetFrameOpenPacket(context, 100, &frame, &packet));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameOpenPacket(context, 100, &otherFrame, &packet));
+    CHECK_OK(NetFrameOpenPacket(context, 100, &otherFrame, &other));
+
+    // Sealing without an open frame, or with nothing written.
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, NULL, &packet, &checksum));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &closed, &packet, &checksum));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &frame, &packet, &checksum));
+    CHECK_OK(NetFrameAppend(&frame, bytes, sizeof(bytes)));
+    CHECK_OK(NetFrameAppend(&otherFrame, bytes, 10));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &frame, &packet, NULL));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &frame, &none, &checksum));
+
+    // The frame of another packet, and one in an adapter buffer.
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &otherFrame, &packet, &checksum));
+    StartFrame(&buffer, &adapterFrame);
+    CHECK_OK(NetFrameAppend(&adapterFrame, bytes, sizeof(bytes)));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &adapterFrame, &packet, &checksum));
+
+    // A builder has no frame.
+    CHECK_OK(NetPacketCreate(context, 0, &builder));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &frame, &builder, &checksum));
+
+    // The refusals changed nothing, so the frame can still be sealed, once.
+    otherFrame = frame;
+    CHECK_OK(NetFrameSealPacket(context, &frame, &packet, &checksum));
+    CHECK_OK(NetPacketGetLength(context, &packet, &length));
+    CHECK(length == sizeof(bytes) && !NetFrameIsOpen(&frame));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &frame, &packet, &checksum));
+    CHECK_STATUS(OS_EINVALPARAMS, NetFrameSealPacket(context, &otherFrame, &packet, &checksum));
+
+    CHECK_OK(NetPacketRelease(context, &builder));
+    CHECK_OK(NetPacketRelease(context, &other));
+    CHECK_OK(NetPacketRelease(context, &packet));
+    FreeBlockContext(context);
+}
+
 int
 main(void)
 {
@@ -343,6 +710,12 @@ main(void)
     TestAppendPacket();
     TestChecksumRequest();
     TestWholeFrame();
+    TestBlockFrameEqualsAdapterFrame();
+    TestBlockFrameHidesStaleBytes();
+    TestBlockFrameLimits();
+    TestBlockFrameWithoutRoom();
+    TestBlockFrameOpenPacketIsClosedToOthers();
+    TestBlockFrameSealRefusals();
     printf("frame_test: ok\n");
     return 0;
 }

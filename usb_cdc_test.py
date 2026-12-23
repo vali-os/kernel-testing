@@ -2,13 +2,16 @@
 """Run the host tests of the USB CDC Ethernet driver, and with
 --mutation-check make sure they catch the regressions listed below.
 
-Two programs are built:
+Three programs are built:
 
   usb_cdc   testing/usb_cdc_test.c with the cases of usb_cdc_cases.inc. It
             runs the driver's own files (modules/eth/usb-cdc) against a fake
             USB host controller driver and a fake of the shared Ethernet
             code. The libusb calls of the driver are replaced at link time
             (--wrap). The descriptor walker of libusb is the real one.
+  removal   testing/usb_cdc_removal_test.c, which has the same fakes. It
+            asks for the removal of an adapter in every wait of the other
+            jobs of the driver.
   session   testing/ethernet/session_test.c with the shared Ethernet code
             (modules/eth/common), which testing/ethernet/test.sh builds as
             well. It covers what this driver added there: the BatchEnd
@@ -40,6 +43,7 @@ INCLUDES = ('testing/ethernet/include', 'testing/netadapter/include', 'testing/i
 FLAGS = ['-std=c11', '-fms-extensions', '-DVALI', '-DMOLLENOS', '-D_POSIX_C_SOURCE=200809L',
          '-DSERVICEAPI=static inline', '-DSERVICEABI=', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-ignored-attributes',
+         '-DTIME_MONOTONIC=3',
          '-ffunction-sections', '-fdata-sections', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
 
 DRIVER = 'modules/eth/usb-cdc'
@@ -49,11 +53,15 @@ WRAPPED = ('UsbInitialize', 'UsbCleanup', 'UsbRetrievePool', 'UsbTransferQueuePe
            'UsbTransferDequeuePeriodic', 'UsbPipeOpen', 'UsbPipeSubmit', 'UsbPipeFlush', 'UsbPipeClose',
            'UsbEndpointReset', 'UsbExecutePacket', 'UsbGetConfigDescriptorBytes', 'UsbSetInterface',
            'UsbGetStringDescriptor', 'UsbClearFeature')
+DRIVER_FILES = [f'{DRIVER}/{name}.c' for name in ('main', 'device', 'pipes', 'notify', 'ecm', 'descriptors')]
+LIBRARY_FILES = ['librt/libusb/functions.c', 'librt/libds/list.c']
 PROGRAMS = {
     'usb_cdc': {
-        'sources': ['testing/usb_cdc_test.c'] +
-                   [f'{DRIVER}/{name}.c' for name in ('main', 'device', 'pipes', 'notify', 'ecm', 'descriptors')] +
-                   ['librt/libusb/functions.c', 'librt/libds/list.c'],
+        'sources': ['testing/usb_cdc_test.c'] + DRIVER_FILES + LIBRARY_FILES,
+        'link': [f'-Wl,--wrap={name}' for name in WRAPPED],
+    },
+    'removal': {
+        'sources': ['testing/usb_cdc_removal_test.c'] + DRIVER_FILES + LIBRARY_FILES,
         'link': [f'-Wl,--wrap={name}' for name in WRAPPED],
     },
     'session': {
@@ -176,7 +184,7 @@ MUTATIONS = [
      'the driver does not subscribe to the events of the controller driver'),
     ('usb_cdc', NOTIFY, '    memset(buffer, 0, notify->TransferLength);\n', '',
      'the report buffer is not cleared before the transfer starts'),
-    ('usb_cdc', NOTIFY, '    if (notify->State != USBCDC_NOTIFY_RUNNING) {\n        return false;\n    }', '',
+    ('usb_cdc', NOTIFY, '    if (notify->State != USBCDC_NOTIFY_RUNNING && notify->State != USBCDC_NOTIFY_RECOVERING) {\n        return false;\n    }', '',
      'a report is read while the endpoint is stalled'),
     ('usb_cdc', NOTIFY, '    if (dataIndex >= notify->TransferLength) {\n        return false;\n    }', '',
      'a report outside the buffer is read'),
@@ -184,10 +192,38 @@ MUTATIONS = [
      'a stall of the interrupt endpoint is not noticed'),
     ('usb_cdc', NOTIFY, '    status = UsbEndpointReset(deviceContext, endpoint->Address);', '    status = OS_EOK;',
      'the interrupt endpoint is not reset at the controller after a stall'),
+    ('usb_cdc', NOTIFY, '    if (status != OS_EOK && status != OS_EINPROGRESS) {', '    if (status != OS_EOK) {',
+     'an endpoint that runs with its transfer pending counts as a failed reset'),
+    ('usb_cdc', NOTIFY, '    if (status != OS_EOK && status != OS_EINPROGRESS) {', '    if (false) {',
+     'the recovery goes on after an endpoint reset that failed'),
     ('usb_cdc', NOTIFY, '    code = UsbClearFeature(deviceContext, USBPACKET_DIRECTION_ENDPOINT, endpoint->Address, USB_FEATURE_HALT);',
      '    code = UsbClearFeature(deviceContext, USBPACKET_DIRECTION_ENDPOINT, endpoint->Address & 0x0F, USB_FEATURE_HALT);',
      'the halt is cleared on the OUT endpoint of the same number'),
-    ('usb_cdc', NOTIFY, '            notify->Buffer = NULL;\n            return;', '',
+    ('usb_cdc', NOTIFY, '    if (status != OS_EOK && status != OS_EBUSY) {', '    if (status != OS_EOK) {',
+     'a transfer that the endpoint reset has queued again counts as a failed restart'),
+    ('usb_cdc', NOTIFY, '    if (status != OS_EOK && status != OS_EBUSY) {', '    if (false) {',
+     'a failed restart of the transfer for the link reports counts as running'),
+    ('usb_cdc', NOTIFY, '    notify->State = USBCDC_NOTIFY_RECOVERING;\n', '',
+     'the state does not say that the endpoint is being recovered'),
+    ('usb_cdc', NOTIFY, 'if (notify->State != USBCDC_NOTIFY_RUNNING && notify->State != USBCDC_NOTIFY_RECOVERING) {',
+     'if (notify->State != USBCDC_NOTIFY_RUNNING) {', 'a report during the recovery is not read'),
+    ('usb_cdc', NOTIFY, '    if (notify->State == USBCDC_NOTIFY_RECOVERING) {\n        notify->State = state;\n    }',
+     '    notify->State = state;', 'a stall during the recovery is lost'),
+    ('usb_cdc', NOTIFY, 'failed with code %u", code);\n        __EndRecovery(notify, USBCDC_NOTIFY_STALLED);\n',
+     'failed with code %u", code);\n', 'a halt that could not be cleared is never tried again'),
+    ('usb_cdc', NOTIFY,
+     'resetting the interrupt endpoint failed: %u", status);\n        __EndRecovery(notify, USBCDC_NOTIFY_STALLED);\n',
+     'resetting the interrupt endpoint failed: %u", status);\n',
+     'an endpoint reset that failed is never tried again'),
+    ('usb_cdc', NOTIFY,
+     'restarting the transfer for the link reports failed: %u", status);\n        __EndRecovery(notify, USBCDC_NOTIFY_STALLED);\n',
+     'restarting the transfer for the link reports failed: %u", status);\n',
+     'a restart that failed is never tried again'),
+    ('usb_cdc', NOTIFY, '    __EndRecovery(notify, USBCDC_NOTIFY_RUNNING);\n', '',
+     'a recovery that worked never ends'),
+    ('usb_cdc', NOTIFY, ' ||\n        notify->State == USBCDC_NOTIFY_RECOVERING) {', ') {',
+     'a stop during the recovery leaves the transfer queued'),
+    ('usb_cdc', NOTIFY, '        notify->Buffer = NULL;\n        return;\n', '',
      'the buffer of a transfer that could not be taken back is freed'),
     ('usb_cdc', NOTIFY, 'if (length < USBCDC_NOTIFICATION_HEADER_SIZE || bytes[0] != USBCDC_NOTIFICATION_TYPE) {',
      'if (length < USBCDC_NOTIFICATION_HEADER_SIZE) {', 'a packet that is no class notification is read as one'),
@@ -205,8 +241,72 @@ MUTATIONS = [
      'a pulled adapter is not noticed'),
     ('usb_cdc', DEVICE, '    EthernetFault(&adapter->Ethernet, OS_ENOENT);\n', '',
      'the session is not told that the adapter is gone'),
-    ('usb_cdc', DEVICE, '    if (adapter->State != USBCDC_RUNNING) {\n        return;\n    }\n\n    __RecoverPipe',
-     '    __RecoverPipe', 'receive slots are submitted to an adapter that is gone'),
+    ('usb_cdc', DEVICE, '#define USBCDC_GONE_FAULT_DELAY_US (5000U', '#define USBCDC_GONE_FAULT_DELAY_US (1000U',
+     'the fault of a pulled adapter comes after one second'),
+    ('usb_cdc', DEVICE, '        adapter->GoneFault = USBCDC_GONE_FAULT_DUE;\n', '        __SendGoneFault(adapter);\n',
+     'the fault of a pulled adapter comes at once'),
+    ('usb_cdc', DEVICE, '        __SendGoneFault(adapter);\n    }\n    __WakeWorker();', '    }\n    __WakeWorker();',
+     'a pull without a clock is never told'),
+    ('usb_cdc', DEVICE, 'if (timespec_get(&now, TIME_MONOTONIC) == TIME_MONOTONIC &&\n        (now',
+     'if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC ||\n        (now',
+     'a due fault waits for a clock that cannot be read'),
+    ('usb_cdc', DEVICE, '    if (adapter->GoneFault != USBCDC_GONE_FAULT_DUE) {\n        return;\n    }\n',
+     '    if (adapter->GoneFault == USBCDC_GONE_FAULT_SENT) {\n        return;\n    }\n',
+     'the clock is read while no fault is due'),
+    ('usb_cdc', DEVICE, '    adapter->GoneFault = USBCDC_GONE_FAULT_SENT;\n', '', 'the fault is sent with every pass'),
+    ('usb_cdc', DEVICE, '         (now.tv_sec == adapter->GoneFaultTime.tv_sec && now.tv_nsec < adapter->GoneFaultTime.tv_nsec))',
+     '         false)', 'the fault comes up to a second early'),
+    ('usb_cdc', DEVICE, '    __CheckGoneFault(adapter);\n', '', 'a pull that nobody removes is never told'),
+    ('usb_cdc', DEVICE, '    if (adapter->State != USBCDC_RUNNING) {\n        return;\n    }\n\n    // A recovery can',
+     '    // A recovery can', 'the pipes of an adapter that is gone are recovered'),
+    ('usb_cdc', DEVICE, '    __RecoverPipe(adapter, &adapter->Receive);\n    if (adapter->State != USBCDC_RUNNING) {\n'
+                        '        return;\n    }\n', '    __RecoverPipe(adapter, &adapter->Receive);\n',
+     'receive slots are submitted after a recovery that found the pull'),
+    ('usb_cdc', DEVICE, '    status = UsbCdcPipeFlush(pipe);\n    if (status == OS_ENOENT) {',
+     '    status = UsbCdcPipeFlush(pipe);\n    if (false) {', 'a pull that the flush of a recovery finds is an error'),
+    ('usb_cdc', DEVICE, 'pipe->Endpoint.Address);\n    if (status == OS_ENOENT) {',
+     'pipe->Endpoint.Address);\n    if (false) {', 'a pull that an endpoint reset finds is an error'),
+    ('usb_cdc', DEVICE, '    if (status == OS_ENOENT) {\n        // The controller driver refuses',
+     '    if (false) {\n        // The controller driver refuses', 'a refused pipe does not tell of the pull'),
+
+    # The removal of one adapter.
+    ('usb_cdc', DEVICE, '    if (reason != DeviceRemoveLeaving) {', '    if (false) {',
+     'a pulled adapter is stopped like one that is there'),
+    ('usb_cdc', DEVICE, '    if (reason != DeviceRemoveLeaving) {', '    if (true) {',
+     'an adapter that is there is given up like a pulled one'),
+    ('usb_cdc', DEVICE, '        } else if (adapter->GoneFault != USBCDC_GONE_FAULT_SENT) {', '        } else if (false) {',
+     'the session is not told of a removal without proof'),
+    ('usb_cdc', DEVICE, '        } else if (adapter->GoneFault != USBCDC_GONE_FAULT_SENT) {', '        } else {',
+     'the session is told twice of a removal without proof'),
+    ('usb_cdc', DEVICE, '        if (reason == DeviceRemoveGone) {\n            adapter->GoneFault', 
+     '        if (false) {\n            adapter->GoneFault', 'the session gets a fault for a proven removal'),
+    ('usb_cdc', DEVICE, '            adapter->GoneFault = USBCDC_GONE_FAULT_NOT_DUE;\n', '',
+     'a due fault outlives a proven removal'),
+    ('usb_cdc', DEVICE, '    if (reason == DeviceRemoveGone && pipe->State == USBCDC_PIPE_OPEN) {',
+     '    if (pipe->State == USBCDC_PIPE_OPEN) {', 'a pipe is flushed although the bus could not be stopped'),
+    ('usb_cdc', DEVICE, '    if (reason == DeviceRemoveGone && pipe->State == USBCDC_PIPE_OPEN) {',
+     '    if (false) {', 'the record of a pipe stays in the controller driver'),
+    ('usb_cdc', DEVICE, '    }\n    UsbCdcPipeForget(pipe);', '    }',
+     'a pipe that cannot be flushed stays open on our side'),
+    ('usb_cdc', DEVICE, '        UsbCdcNotifyStop(&adapter->Notify, __Context(adapter), reason);\n    }',
+     '    }', 'the link reports of a removed adapter end only when its pools could be released'),
+    ('usb_cdc', NOTIFY, '        case DeviceRemoveGone:\n            return true;',
+     '        case DeviceRemoveGone:\n            break;', 'the transfer of a pulled device is taken back'),
+    ('usb_cdc', NOTIFY, 'the USB controller may still write it");\n            return false;',
+     'the USB controller may still write it");\n            return true;',
+     'a buffer that the controller may still write is freed'),
+    ('usb_cdc', MAIN, '    if (adapter == NULL) {\n        EthernetUnlock();\n        return OS_ENOENT;',
+     '    if (adapter == NULL) {\n        EthernetUnlock();\n        return OS_EOK;', 'an unknown device is let go'),
+    ('usb_cdc', MAIN, '        EthernetUnlock();\n        return status;\n    }\n\n    // From here on',
+     '    }\n\n    // From here on', 'an adapter that could not be let go is freed'),
+    ('usb_cdc', MAIN, 'so the pool of the buffers must stay.\n        return;', 'so the pool of the buffers must stay.',
+     'the pool of the buffers goes while an adapter is left'),
+    ('removal', MAIN, '    status = UsbCdcAdapterStart(adapter);',
+     '    EthernetUnlock();\n    status = UsbCdcAdapterStart(adapter);\n    EthernetLock();',
+     'the setup gives the lock back before its last wait'),
+    ('removal', MAIN, '            UsbCdcAdapterProcess(element->value);',
+     '            EthernetUnlock();\n            UsbCdcAdapterProcess(element->value);\n            EthernetLock();',
+     'the worker gives the lock back while it uses an adapter'),
     ('usb_cdc', DEVICE, '            EthernetReportReceiveDrop(&adapter->Ethernet, EthernetReceiveError);\n', '',
      'a receive error is not counted'),
     ('usb_cdc', DEVICE, 'EthernetComplete(&adapter->Ethernet, packet, OS_EOK, adapter->Framing->CompleteTx(packet));',
@@ -332,7 +432,7 @@ def copy_tree(directory):
     (tree / 'librt').symlink_to(ROOT / 'librt')
     testing = tree / 'testing'
     (testing / 'ethernet').mkdir(parents=True)
-    for name in ('usb_cdc_test.c', 'usb_cdc_cases.inc', 'ethernet/session_test.c', 'ethernet/logging.c'):
+    for name in ('usb_cdc_test.c', 'usb_cdc_removal_test.c', 'usb_cdc_cases.inc', 'ethernet/session_test.c', 'ethernet/logging.c'):
         shutil.copy(ROOT / 'testing' / name, testing / name)
     for name in ('include', 'netadapter', 'ethernet/include'):
         (testing / name).symlink_to(ROOT / 'testing' / name)

@@ -1,7 +1,8 @@
-// The stop request of the driver contract in the module runtime
-// (librt/libcrt/module.c and module-dev.c): OnUnload runs once, whichever of
+// The stop and remove_device requests of the driver contract in the module
+// runtime (librt/libcrt/module.c and module-dev.c): OnUnload runs once, whichever of
 // the stop request, exit() and quick_exit() comes first, the request is
-// answered, and the event loop hands nothing to the driver once it stopped.
+// answered, and the event loop hands nothing to the driver once it stopped. A
+// removal reaches the driver with its device and reason, and its result is sent.
 // The IPC, the scheduler and the driver are doubles.
 
 #include <stdio.h>
@@ -23,6 +24,7 @@ int __TestAtQuickExit(void (*function)(void));
 #define MODULE_SOURCE "../librt/libcrt/module.c"
 #endif
 #include MODULE_SOURCE
+#include "../librt/libcrt/server-events.c"
 #ifndef MODULE_STOP_SOURCE
 #define MODULE_STOP_SOURCE "../librt/libcrt/module-dev.c"
 #endif
@@ -33,6 +35,9 @@ int __TestAtQuickExit(void (*function)(void));
 
 int __TestAtExit(void (*function)(void)) { g_atExit = function; return 0; }
 int __TestAtQuickExit(void (*function)(void)) { g_atQuickExit = function; return 0; }
+
+// The Vali headers take errno from this function.
+int* __errno(void) { static int value; return &value; }
 
 void OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 
@@ -59,6 +64,34 @@ oserr_t OnEvent(struct ioset_event* event) { (void)event; g_driverEvents++; retu
 // The answers sent for the stop requests.
 static oserr_t      g_answers[4];
 static unsigned int g_answerCount;
+
+// A removal that the driver was asked for, and its answers.
+static unsigned int            g_removals;
+static uuid_t                  g_removedDevice;
+static enum DeviceRemoveReason g_removedReason;
+static oserr_t                 g_removalResult;
+static oserr_t                 g_removalAnswers[4];
+static unsigned int            g_removalAnswerCount;
+
+oserr_t
+OnDeviceRemove(uuid_t deviceId, enum DeviceRemoveReason reason)
+{
+    // The answer comes after the driver is done.
+    CHECK(g_removalAnswerCount == g_removals);
+    g_removals++;
+    g_removedDevice = deviceId;
+    g_removedReason = reason;
+    return g_removalResult;
+}
+
+int
+ctt_driver_remove_device_response(struct gracht_message* message, oserr_t result)
+{
+    (void)message;
+    CHECK(g_removalAnswerCount < 4);
+    g_removalAnswers[g_removalAnswerCount++] = result;
+    return 0;
+}
 
 int
 ctt_driver_stop_response(struct gracht_message* message, oserr_t result)
@@ -102,7 +135,6 @@ static unsigned int g_serverEvents;
 int gracht_link_vali_create(struct gracht_link_vali** linkOut) { *linkOut = (struct gracht_link_vali*)0x2000; return 0; }
 void gracht_link_vali_set_listen(struct gracht_link_vali* link, int listen) { (void)link; (void)listen; }
 void gracht_link_vali_set_address(struct gracht_link_vali* link, IPCAddress_t* address) { (void)link; (void)address; }
-void gracht_link_vali_set_send_timeout(struct gracht_link_vali* link, uint32_t milliseconds) { (void)link; (void)milliseconds; }
 gracht_conn_t gracht_link_get_handle(struct gracht_link* link) { (void)link; return SERVER_IOD; }
 void gracht_server_configuration_init(gracht_server_configuration_t* config) { memset(config, 0, sizeof(*config)); }
 void gracht_server_configuration_set_aio_descriptor(gracht_server_configuration_t* config, gracht_handle_t descriptor)
@@ -141,6 +173,8 @@ ioset_wait(int set, struct ioset_event* events, int maxEvents, const struct time
     return 1;
 }
 
+int usched_deadline_after_us(uint64_t microseconds, struct timespec* until)
+{ (void)microseconds; (void)until; CHECK(!"the server never lacks a buffer here"); return -1; }
 bool usched_is_cancelled(const void* cancellationToken) { (void)cancellationToken; return g_waits >= g_turns; }
 uuid_t usched_job_queue(usched_task_fn entry, void* argument) { (void)entry; (void)argument; return 1; }
 
@@ -244,6 +278,31 @@ __TestLoop(void)
     puts("Module stop: the event loop ends and hands nothing on once stopped passed");
 }
 
+static void
+__TestRemoval(void)
+{
+    static const enum DeviceRemoveReason reasons[] = {
+        DeviceRemoveGone, DeviceRemoveGoneBusNotStopped, DeviceRemoveLeaving
+    };
+    static const oserr_t  results[] = { OS_EOK, OS_ENOENT, OS_ENOTSUPPORTED };
+    struct gracht_message message;
+
+    __Reset();
+    memset(&message, 0, sizeof(message));
+    for (unsigned int i = 0; i < 3; i++) {
+        g_removalResult = results[i];
+        ctt_driver_remove_device_invocation(&message, 20 + i, (unsigned int)reasons[i]);
+        CHECK(g_removals == i + 1 && g_removedDevice == 20 + i && g_removedReason == reasons[i]);
+        CHECK(g_removalAnswerCount == i + 1 && g_removalAnswers[i] == results[i]);
+    }
+
+    // A reason the driver does not know never reaches it.
+    ctt_driver_remove_device_invocation(&message, 30, DeviceRemoveLeaving + 1);
+    CHECK(g_removals == 3 && g_removalAnswerCount == 4 && g_removalAnswers[3] == OS_EINVALPARAMS);
+    CHECK(g_unloads == 0);
+    puts("Module removal: device and reason reach the driver, its result is sent, unknown reason refused passed");
+}
+
 int
 main(void)
 {
@@ -251,5 +310,6 @@ main(void)
     __TestExitFirst();
     __TestWhileStopping();
     __TestLoop();
+    __TestRemoval();
     return 0;
 }

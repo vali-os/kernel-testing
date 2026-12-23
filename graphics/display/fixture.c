@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "fixture.h"
+#include "lock.h"
 #include "transport.h"
 
 // Rounds the stride of the test descriptions up to the device alignment.
@@ -162,6 +163,7 @@ __Start(
     struct DisplaySessionHandleOps handles;
 
     memset(fixture, 0, sizeof(*fixture));
+    DisplayTestLockReset();
     g_displayTestErrors = 0;
     g_displayTestWarnings = 0;
     DisplayHostSetCapabilities(0, 0);
@@ -174,8 +176,12 @@ __Start(
     snprintf(fixture->Name, sizeof(fixture->Name), "vali-display-%s-%ld", suite, (long)getpid());
     assert(DisplayServiceCreate(info, &backend, control, &handles, DisplayProtocolEvents(), &fixture->Service) ==
            OS_EOK);
+    fixture->Backend.Service = fixture->Service;
     fixture->Server = DisplayHostListen(fixture->Name, __Connected, &fixture->Listener);
-    assert(DisplayProtocolAttach(fixture->Server, fixture->Service, DisplayHostAuthenticate) == OS_EOK);
+    assert(DisplayProtocolAttach(fixture->Server, fixture->Service, DisplayHostAuthenticate, NULL) ==
+           OS_EINVALPARAMS);
+    assert(DisplayProtocolAttach(fixture->Server, fixture->Service, DisplayHostAuthenticate,
+                                 &g_displayTestLock.Mutex) == OS_EOK);
 }
 
 void
@@ -278,9 +284,13 @@ DisplayTestDisconnect(
             if (events[i].data.fd == peer->Endpoint && (events[i].events & GRACHT_AIO_EVENT_DISCONNECT)) {
                 disconnected = true;
             }
+            g_displayTestLock.Serving = DisplayTestServingRequest;
             assert(gracht_server_handle_event(fixture->Server, events[i].data.fd, events[i].events) == 0);
+            g_displayTestLock.Serving = DisplayTestIdle;
         }
     }
+
+    assert(!DisplayTestLockHeld());
 }
 
 void
@@ -332,6 +342,7 @@ DisplayTestShowState(
     struct ctt_displaystate state = {
         .Kind = CTT_DISPLAYSTATEKIND_IMAGE,
         .Mode = mode,
+        .ListNumber = DISPLAY_TEST_LIST_NUMBER(0),
         .Image = *image
     };
     return state;
@@ -348,7 +359,7 @@ DisplayTestOffState(void)
 
 /**
  * @brief Lets the server handle the one request the client sent, and waits
- * for its answer.
+ * for its answer. The request takes the module lock once and releases it.
  */
 static void
 __Exchange(
@@ -356,7 +367,12 @@ __Exchange(
     _In_    struct DisplayTestPeer*        peer,
     _InOut_ struct gracht_message_context* call)
 {
+    uint32_t taken = g_displayTestLock.Taken;
+
+    g_displayTestLock.Serving = DisplayTestServingRequest;
     assert(gracht_server_handle_event(fixture->Server, peer->Endpoint, 0) == 0);
+    g_displayTestLock.Serving = DisplayTestIdle;
+    assert(g_displayTestLock.Taken == taken + 1U && !DisplayTestLockHeld());
     assert(gracht_client_await(peer->Client, call, GRACHT_AWAIT_ALL) == 0);
 }
 

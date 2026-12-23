@@ -22,7 +22,6 @@ CheckOrder(
     uint32_t seen = 0;
     uint32_t i;
 
-    CHECK(NetIndexListIsEmpty(list) == (count == 0));
     for (i = list->Head; i != NET_SLOT_NONE; i = links[i].Next) {
         CHECK(seen < count && i == expected[seen]);
         CHECK(links[i].Previous == previous);
@@ -34,7 +33,7 @@ CheckOrder(
 }
 
 static void
-TestAppendAndPrepend(void)
+TestAppend(void)
 {
     NetIndexLink_t links[RECORDS];
     NetIndexList_t list;
@@ -47,16 +46,6 @@ TestAppendAndPrepend(void)
     NetIndexListAppend(&list, links, 0);
     NetIndexListAppend(&list, links, 9);
     CheckOrder(&list, links, (uint32_t[]) { 4, 0, 9 }, 3);
-
-    NetIndexListPrepend(&list, links, 7);
-    CheckOrder(&list, links, (uint32_t[]) { 7, 4, 0, 9 }, 4);
-
-    // Prepending to an empty list sets the tail as well.
-    NetIndexListInit(&list);
-    NetIndexListPrepend(&list, links, 2);
-    CheckOrder(&list, links, (uint32_t[]) { 2 }, 1);
-    NetIndexListAppend(&list, links, 3);
-    CheckOrder(&list, links, (uint32_t[]) { 2, 3 }, 2);
 }
 
 static void
@@ -91,8 +80,8 @@ TestRemove(void)
     CHECK(list.Head == NET_SLOT_NONE && list.Tail == NET_SLOT_NONE);
 }
 
-// Two lists share one link array, the way the dispatch and done lists of the
-// operation engine do. A record moves from one to the other.
+// Two lists can share one link array, as no record is ever in both. A record
+// moves from one to the other.
 static void
 TestSharedLinks(void)
 {
@@ -139,16 +128,10 @@ TestModel(void)
             count--;
             listed[index] = false;
             NetIndexListRemove(&list, links, index);
-        } else if ((NetTestRandom(&seed) & 1) != 0) {
+        } else {
             model[count++] = index;
             listed[index] = true;
             NetIndexListAppend(&list, links, index);
-        } else {
-            memmove(&model[1], &model[0], count * sizeof(uint32_t));
-            model[0] = index;
-            count++;
-            listed[index] = true;
-            NetIndexListPrepend(&list, links, index);
         }
         CheckOrder(&list, links, model, count);
     }
@@ -157,7 +140,7 @@ TestModel(void)
 int
 main(void)
 {
-    TestAppendAndPrepend();
+    TestAppend();
     TestRemove();
     TestSharedLinks();
     TestModel();

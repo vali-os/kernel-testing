@@ -13,11 +13,12 @@ clientreader starts the console program twice. The second time it returns from
 main with an open file.
 
 The run passes when clientreader logs a PASS line for every step and its last
-line, both reads of a whole file return its size and the right sum, and the log
-has no FAIL line of it and no crash. No console process may be left either.
-processd must log that the primary thread of each one is gone, and after the
-test no thread of QEMU may be busy, as a job that spins keeps a core of the guest
-at full load.
+line, both reads of a whole file return its size and the right sum, the checks of
+ungetc, fwrite, update mode, fseek, append mode and fclose logged their line, and
+the log has no FAIL line of it and no crash. No console process may be left
+either. processd must log that the primary thread of each one is gone, and after
+the test no thread of QEMU may be busy, as a job that spins keeps a core of the
+guest at full load.
 
 The system image is deleted after the run unless --keep-images is given.
 results.json in --output holds the checks and the lines that prove them.
@@ -66,6 +67,9 @@ FAIL_LINE = re.compile(r'clientreader: FAIL[^\n]*')
 LAST_FAIL = re.compile(r'clientreader: FAIL \d+ steps')
 RETURNED = re.compile(r'clientreader: process (\d+) \((\w+)\) returned (-?\d+)')
 READ_LINE = re.compile(r'clientreader: read \S+ bytes=(\d+) sum=(\d+)')
+STDIO_LINES = ('clientreader: characters pushed back were read again', 'clientreader: wrote ',
+               'clientreader: changed one byte of ', 'clientreader: every seek reached its byte',
+               'clientreader: seek after ungetc, append with seek and full memory passed')
 PROCESS_GONE = re.compile(r'PmRemoveExitedProcesses process (\d+) is gone')
 PROCESS_STAYS = re.compile(r'PmRemoveExitedProcesses process (\d+) still runs')
 
@@ -102,6 +106,7 @@ def check(text, file_bytes, load):
         'every_step_passed': [name for name in passes if name != 'all'] == list(STEPS),
         'last_line_passed': 'all' in passes,
         'file_content': reads == [(len(file_bytes), sum(file_bytes))] * 2,
+        'stdio_checks_passed': all(line in text for line in STDIO_LINES),
         'no_process_left': len(evidence['processes']) == 2 and not evidence['processes_left'],
         'guest_is_idle': load is not None and all(percent < BUSY_PERCENT for percent in load.values()),
         'no_failure_line': not evidence['failures'],

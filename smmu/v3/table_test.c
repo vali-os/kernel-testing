@@ -346,6 +346,56 @@ static void __DoorbellMapping(void)
     SMMUv3ModelEnd();
 }
 
+// A fixed mapping puts physical memory at the same device address, for memory
+// that firmware keeps in use (F4 of docs/iommu-patch-5e.md). It goes through the
+// generic mapping calls and lies below the addresses that buffers get. The leaf
+// is readable and writable RAM.
+static void __FixedMapping(void)
+{
+    SMMUv3Unit_t* unit;
+    struct DMAAddressSpace* space = NULL;
+    struct DMAAddressMapping* fixed = NULL;
+    struct DMAAddressMapping* buffer = NULL;
+    DMAIOVAConfig_t addresses = { .Granularity = 4096, .Bounds = {0x100000, 0x1FFFFF} };
+    SHMSG_t extent = { .Address = 0x200000, .Length = 4096 };
+    void* connection = NULL;
+    uint32_t sid = 7;
+    uint64_t physical;
+    uint32_t count;
+
+    SMMUv3ModelBegin(false);
+    unit = SMMUv3ModelStart();
+    assert(DMAAddressSpaceCreateTranslated(unit->Base.Backend, &addresses, &space) == OS_EOK);
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMUv3HardwareIDsPrepare(space->Translated.BackendSpace, &sid, 1, &connection) == OS_EOK);
+    assert(SMMUv3HardwareIDsConnect(space->Translated.BackendSpace, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(DMAAddressMappingPrepareFixed(space, 0x80000, 2 * 4096, DMAIOMMUPageRam, &fixed) == OS_EOK);
+    assert(DMAAddressMappingInstall(fixed) == OS_EOK);
+    assert(DMAAddressMappingPrepare(space, &extent, 1, UINT64_MAX, DMABidirectional, NULL, &buffer) == OS_EOK);
+    assert(DMAAddressMappingInstall(buffer) == OS_EOK);
+    assert(DMAAddressMappingSegments(fixed, &count)[0].Address == 0x80000 && count == 1);
+    assert(DMAAddressMappingSegments(buffer, &count)[0].Address == 0x100000 && count == 1);
+
+    assert(SMMUv3ModelAccess(sid, 0x80010, false, &physical) == OS_EOK && physical == 0x80010);
+    assert(SMMUv3ModelAccess(sid, 0x81FF8, true, &physical) == OS_EOK && physical == 0x81FF8);
+    assert(__CachedDescriptor(0x80000) == 0x00400000000806ffULL);
+    assert(SMMUv3ModelAccess(sid, 0x7FFF8, false, &physical) == OS_EDEVFAULT);
+    assert(SMMUv3ModelAccess(sid, 0x82000, false, &physical) == OS_EDEVFAULT);
+    assert(SMMUv3ModelAccess(sid, 0x100000, false, &physical) == OS_EOK && physical == extent.Address);
+
+    assert(DMAAddressMappingRelease(&fixed) == OS_EOK && fixed == NULL);
+    assert(SMMUv3ModelAccess(sid, 0x80010, false, &physical) == OS_EDEVFAULT);
+    assert(DMAAddressMappingRelease(&buffer) == OS_EOK && buffer == NULL);
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    assert(SMMUv3HardwareIDsDisconnect(space->Translated.BackendSpace, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
+    SMMUv3HardwareIDsDestroy(space->Translated.BackendSpace, connection);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    assert(DMAAddressSpaceDestroy(&space) == OS_EOK && space == NULL);
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK);
+    SMMUv3ModelEnd();
+}
+
 // A global error raised before the first leaf stops install at the fault check
 // of that leaf (the Check call of the shared mapping steps). No leaf is
 // written and the mapping stays in Installing. The unit fails, so the scenario
@@ -416,6 +466,7 @@ void SMMUv3TableTests(void)
     __AddressGeometry();
     __GenericDMA();
     __DoorbellMapping();
+    __FixedMapping();
     SMMUv3ModelPinned(__GlobalErrorStopsInstall);
     __HeldInstallInvalidation();
 }

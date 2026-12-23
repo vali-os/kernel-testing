@@ -44,6 +44,7 @@ __TestExit(
 static oserr_t g_pathsResult;
 static oserr_t g_stateResult;
 static oserr_t g_loadResult;
+static oserr_t g_installResult;
 static int     g_pathsCalls;
 static int     g_stateCalls;
 static int     g_loadCalls;
@@ -57,7 +58,7 @@ oserr_t ServerLoad(void) { g_loadCalls++; return g_loadResult; }
 struct State* State(void) { return &g_state; }
 void StateLock(void) { assert(g_lockDepth++ == 0); }
 void StateUnlock(void) { assert(--g_lockDepth == 0); }
-void InstallBundledApplications(void) { assert(g_lockDepth == 1); g_installs++; }
+oserr_t InstallBundledApplications(void) { assert(g_lockDepth == 1); g_installs++; return g_installResult; }
 
 // Runs the job once with the given results, the way usched runs it after
 // the storage_ready event handler of main.c queued it for /data.
@@ -90,6 +91,13 @@ main(void)
     // The applications could not be loaded.
     __RunSetup(OS_EOK, OS_EOK, OS_ENOENT);
     assert(g_installs == 1 && g_loadCalls == 1 && g_errors == 1);
+
+    // Some bundled applications are left. The installed ones are loaded, and the
+    // next setup must still be a first boot.
+    g_installResult = OS_EUNKNOWN;
+    __RunSetup(OS_EOK, OS_EOK, OS_EOK);
+    assert(g_installs == 1 && g_loadCalls == 1 && g_errors == 0 && g_state.FirstBoot);
+    g_installResult = OS_EOK;
 
     // /data is back, and the setup runs to the end.
     __RunSetup(OS_EOK, OS_EOK, OS_EOK);

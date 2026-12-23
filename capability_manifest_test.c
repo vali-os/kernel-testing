@@ -174,8 +174,17 @@ __ServiceCases(void)
         CAPABILITY_DISPLAY_CONTROL,
         0
     );
+    // display-console is bit 0x1000 alone. It includes no display-control, as its
+    // holder must not control the screen. No manifest of the system holds it yet.
+    CHECK(CAPABILITY_DISPLAY_CONSOLE == 0x1000U);
+    CHECK((CAPABILITY_ALL & CAPABILITY_DISPLAY_CONSOLE) == CAPABILITY_DISPLAY_CONSOLE);
+    __CheckService(
+        "service:\n  capabilities: [display-console]\n  path: /service/test\n",
+        CAPABILITY_DISPLAY_CONSOLE,
+        0
+    );
     puts("Service capability lists: following path, end of mapping, dependencies, empty, absent, "
-         "power-control, interrupt-host and display-control passed");
+         "power-control, interrupt-host, display-control and display-console passed");
 }
 
 // Reads a whole manifest file. The caller frees the text.

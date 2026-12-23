@@ -214,6 +214,17 @@ def main():
                 raise RuntimeError("Missing display-control name escaped detection")
             print("Missing display-control name mutation rejected")
 
+            # The same for display-console, which no manifest names yet either.
+            entry = '    { "display-console",         CAPABILITY_DISPLAY_CONSOLE },\n'
+            assert source.count(entry) == 1
+            mutant.write_text(source.replace(entry, ""))
+            subprocess.run(command, check=True)
+            subprocess.run(link, check=True)
+            result = subprocess.run([str(binary)])
+            if result.returncode == 0:
+                raise RuntimeError("Missing display-console name escaped detection")
+            print("Missing display-console name mutation rejected")
+
 
 if __name__ == "__main__":
     main()

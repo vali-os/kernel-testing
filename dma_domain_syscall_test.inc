@@ -17,10 +17,10 @@
 
 // The system calls for translated domains (docs/iommu-patch-4b.md, B4), run
 // over the real domain, manager, connection and layout code and the IOMMU
-// simulator. Fakes stand in for the shared start wait and for the arch hook
-// that gives the route of each requester. The memory windows of the PCI root
-// come in the request, as deviced passes them. Included by
-// dma_iommu_bound_test.c.
+// simulator. Fakes stand in for the shared start wait and for the arch hooks
+// that give the route and the firmware memory of each requester. The memory
+// windows of the PCI root come in the request, as deviced passes them. Included
+// by dma_iommu_bound_test.c.
 
 #include <dma/iommu.h>
 #include "../kernel/memory/dma/domain_layout.h"
@@ -121,6 +121,51 @@ ArchIommuResolveDeviceTree(
     return OS_ENOENT;
 }
 
+// The memory that firmware keeps in use through one fake requester. Every entry
+// starts empty, so the other domain tests map no such memory.
+typedef struct __FakeFirmwareMemory {
+    uint32_t                Id;
+    uint32_t                Count;
+    DMAIOMMUReservedRange_t Ranges[DMA_IOMMU_MAX_FIRMWARE_RANGES];
+    oserr_t                 Status;
+} __FakeFirmwareMemory_t;
+
+#define __FAKE_FIRMWARE_REQUESTERS 3
+
+static __FakeFirmwareMemory_t  g_fakeFirmware[__FAKE_FIRMWARE_REQUESTERS];
+static int                     g_fakeFirmwareCalls;
+
+// The requester of the last ArchIommuGetReservedMemory call.
+static OSDmaRequester_t        g_fakeFirmwareRequester;
+
+oserr_t
+ArchIommuGetReservedMemory(
+    _In_  const OSDmaRequester_t*       requester,
+    _Out_ struct DMAIOMMUReservedRange* ranges,
+    _In_  uint32_t                      capacity,
+    _Out_ uint32_t*                     countOut)
+{
+    assert(requester != NULL && ranges != NULL && countOut != NULL);
+    assert(capacity == DMA_IOMMU_MAX_FIRMWARE_RANGES);
+    g_fakeFirmwareCalls++;
+    g_fakeFirmwareRequester = *requester;
+    for (int i = 0; i < __FAKE_FIRMWARE_REQUESTERS; i++) {
+        const __FakeFirmwareMemory_t* firmware = &g_fakeFirmware[i];
+
+        if (firmware->Id != requester->Id) {
+            continue;
+        }
+        if (firmware->Status != OS_EOK) {
+            return firmware->Status;
+        }
+        memcpy(ranges, firmware->Ranges, firmware->Count * sizeof(DMAIOMMUReservedRange_t));
+        *countOut = firmware->Count;
+        return OS_EOK;
+    }
+    *countOut = 0;
+    return OS_EOK;
+}
+
 // A PCI requester on the root bus, so its path has only the last step.
 static OSDmaRequester_t
 __PciRequester(
@@ -202,6 +247,8 @@ __ResetDomainCallFakes(
     g_fakeDtRoutes[3] = (__FakeDtRoute_t) { 103, otherSim, 3, __IOVA_LAST, SHMDeviceCacheNonCoherent, OS_ENOTSUPPORTED };
     g_fakeWaitStatus = OS_EOK;
     g_fakeWaitCalls = 0;
+    memset(g_fakeFirmware, 0, sizeof(g_fakeFirmware));
+    g_fakeFirmwareCalls = 0;
 
     // One window inside the domain bounds, one far above them.
     g_fakeWindows[0] = (struct PciAddressWindow) {

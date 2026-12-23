@@ -74,11 +74,12 @@ NetCoreGetEthernet(
 // is not sealed or is empty, OS_EBUFFER for a packet that is larger than the
 // frame may be, or a status of NetBridgeTxBegin or NetBridgeTxCommit.
 static inline oserr_t
-NetTestSendPacket(
+NetTestSendPacketFrom(
     NetCore_t*             core,
     NetPacketRef_t*        packet,
     const NetBindingRef_t* binding,
     enum NetPacketClass    packetClass,
+    enum NetFrameSender    sender,
     uint64_t               cookie)
 {
     NetBridgeTxCompletion_t completion = {
@@ -103,7 +104,7 @@ NetTestSendPacket(
         return OS_EINVALPARAMS;
     }
 
-    oserr = NetBridgeTxBegin(core->Bridge, binding, packetClass, &frame);
+    oserr = NetBridgeTxBegin(core->Bridge, binding, packetClass, sender, &frame);
     if (oserr != OS_EOK) {
         return oserr;
     }
@@ -122,6 +123,19 @@ NetTestSendPacket(
         return oserr;
     }
     return NetPacketRelease(core->Packets, packet);
+}
+
+// Sends a sealed packet as NetTestSendPacketFrom does, counted as a frame of
+// UDP. For the tests that need no more than one sender.
+static inline oserr_t
+NetTestSendPacket(
+    NetCore_t*             core,
+    NetPacketRef_t*        packet,
+    const NetBindingRef_t* binding,
+    enum NetPacketClass    packetClass,
+    uint64_t               cookie)
+{
+    return NetTestSendPacketFrom(core, packet, binding, packetClass, NET_FRAME_SENDER_UDP, cookie);
 }
 
 #endif //!__NET_CORE_ACCESS_H__

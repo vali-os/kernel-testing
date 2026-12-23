@@ -1,0 +1,9 @@
+000000126 [debug-0-1] __LogUnit: VT-d unit at fed90000, segment 0, is waiting to be started as IOMMU unit 0
+000000544 [debug-1-10] __StartWaitingUnits: IOMMU unit 0 started
+000000544 [debug-1-10] __RunWorker: the IOMMU fault worker polls the started units
+000006243 [trace-0-85] powertest: calling SystemPower(reboot)
+000006244 [debug-0-85] ScSystemPower: reboot asked by thread powertest.dll (85) of memory space 78
+000006245 [debug-0-85] ScSystemPower: 3 other core(s) asked to halt, calling the platform
+000000113 [debug-0-1] __LogUnit: VT-d unit at fed90000, segment 0, is waiting to be started as IOMMU unit 0
+000000834 [debug-1-10] __StartWaitingUnits: IOMMU unit 0 started
+000000835 [debug-1-10] __RunWorker: the IOMMU fault worker polls the started units

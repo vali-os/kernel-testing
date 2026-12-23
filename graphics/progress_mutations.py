@@ -1,6 +1,6 @@
 """Mutation check of progress records, open_progress and the rule of one live
-import per token (stage 2 of docs/display-render-wait-design.md), and of the
-wake of the readers (stage 5).
+import per token (stage 2 of docs/display-render-wait-design.md), of the
+wake of the readers (stage 5), and of the late replies of waits.
 
 The graphics core (modules/graphics/common) makes a progress record for each
 session just before its first import (GraphicsProgressRecordMake in
@@ -93,6 +93,16 @@ The faults of the wake of the readers (stage 5, R8):
   the value of the reading it acts on, so a change between that reading and
   the wait is lost.
 
+The faults of the late replies (wait_replies.c and GraphicsProtocolDetach in
+protocol.c). The send of a reply can let other jobs run, so nothing may be kept
+across it. graphics-protocol-waits runs such a job's work during a send:
+- place-freed-after-send: the place of a kept request is freed after its reply
+  was sent.
+- reply-from-freed-place: the reply is sent from the place that was freed, not
+  from a copy of the request.
+- detach-refuses-late: detach refuses new requests only after it sent its
+  replies, so a wait that comes in between is never answered.
+
 That Changes grows only after the values were stored (release order) cannot
 be seen by a host test that runs in one thread, so no fault covers it. The
 order of the wake after the stores is seen, because the stand-in of the wake
@@ -123,11 +133,13 @@ TESTS = {
     'graphics-import': 'graphics-import-test',
     'graphics-protocol-client-views': 'graphics-protocol-client-views-test',
     'graphics-jobs-waits': 'graphics-jobs-wait-test',
+    'graphics-protocol-waits': 'graphics-protocol-waits-test',
 }
 
 COMMON = {'option': 'GRAPHICS_COMMON_DIR', 'directory': 'modules/graphics/common'}
 BCM_MODULE = {'option': 'BCM_DISPLAY_MODULE_DIR', 'directory': 'modules/graphics/bcm-display/module'}
 RECORD = 'graphics-progress-record'
+WAITS = 'graphics-protocol-waits'
 
 # Each fault: the harness option whose sources it changes, the source
 # directory, the file, the text to replace (found exactly once), the new
@@ -433,6 +445,35 @@ MUTATIONS = {
         'old': '    parameters.Expected0 = (int)seen;\n',
         'new': '    parameters.Expected0 = (int)atomic_load(&record->Changes);\n    (void)seen;\n',
         'fails': [RECORD],
+    }),
+    'place-freed-after-send': dict(COMMON, **{
+        'file': 'wait_replies.c',
+        'old': ('    __ReleaseKept(kept);\n'
+                '    __SendReply(request, &answer);\n'),
+        'new': ('    __SendReply(request, &answer);\n'
+                '    __ReleaseKept(kept);\n'),
+        'fails': [WAITS],
+    }),
+    'reply-from-freed-place': dict(COMMON, **{
+        'file': 'wait_replies.c',
+        'old': '    __SendReply(request, &answer);\n',
+        'new': '    __SendReply(kept->Message, &answer);\n',
+        'fails': [WAITS],
+    }),
+    'detach-refuses-late': dict(COMMON, **{
+        'file': 'protocol.c',
+        'old': ('    memset(&g_binding, 0, sizeof(g_binding));\n'
+                '    GraphicsV3dRequestsReset();\n'
+                '\n'
+                '    // No reply can be sent after detach. End every pending wait and answer it\n'
+                '    // with OS_ECANCELLED while the server can still send. Jobs go on.\n'
+                '    GraphicsServiceEndWaits(service);\n'
+                '    GraphicsWaitRepliesAnswer();\n'),
+        'new': ('    GraphicsServiceEndWaits(service);\n'
+                '    GraphicsWaitRepliesAnswer();\n'
+                '    memset(&g_binding, 0, sizeof(g_binding));\n'
+                '    GraphicsV3dRequestsReset();\n'),
+        'fails': [WAITS],
     }),
 }
 

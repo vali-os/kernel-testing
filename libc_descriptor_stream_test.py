@@ -19,7 +19,7 @@ EXPORT = 'stdio/core/export.c'
 REOPEN = 'stdio/freopen.c'
 UNGETC = 'stdio/ungetc.c'
 RELEASE_SOURCES = (CLOSE, FLUSH, EXPORT, REOPEN, 'stdio/fopen.c')
-SOURCES = RELEASE_SOURCES + ('stdio/fflush.c', 'stdio/setvbuf.c', 'stdio/fseek.c', 'stdio/fgetc.c',
+SOURCES = RELEASE_SOURCES + ('stdio/fflush.c', 'stdio/setvbuf.c', 'stdio/fseek.c', 'stdio/ftell.c', 'stdio/fgetc.c',
                              'stdio/fputc.c', UNGETC, 'stdio/clearerr.c', 'stdio/fileno.c', 'stdio/fmem.c', 'stdio/memstream.c',
                              'stdio/core/utils.c', 'io/open.c', 'io/close.c')
 
@@ -51,9 +51,16 @@ MUTATIONS = (
      '        status = stdio_handle_close(handle);\n',
      '        stdio_handle_release(handle);\n        status = close(iod);\n'),
     ('exit closes a stream by number', CLOSE, (CHECK, FREED),
-     '    flockfile(stream);\n    return __close_locked_stream(stream, handle);\n',
+     '    flockfile(stream);\n\n    // Lost data is logged.',
      '    int iod = stream->IOD;\n    stdio_handle_release(handle);\n    flockfile(stream);\n'
-     '    return __close_locked_stream(stream, stdio_handle_acquire(iod));\n'),
+     '    handle = stdio_handle_acquire(iod);\n\n    // Lost data is logged.'),
+    ('fclose keeps a stream that it cannot write', CLOSE, (CHECK, LEAK),
+     '        (void)__close_locked_stream(stream, handle);\n',
+     '        funlockfile(stream);\n        stdio_handle_release(handle);\n'),
+    ('exit logs lost data as an open descriptor', CLOSE, (CHECK,),
+     '    (void)__write_last_data(stream);\n',
+     '    if (__write_last_data(stream)) {\n        (void)__close_locked_stream(stream, handle);\n'
+     '        return EOF;\n    }\n'),
     ('exit logs a descriptor that is closed already', CORE, (CHECK,),
      '    if (status != 0 && errno != EBADFD) {\n', '    if (status != 0) {\n'),
     ('selection of the export without a use', EXPORT, (FREED,),
@@ -74,7 +81,7 @@ MUTATIONS = (
      '~(_IORW | _IOAPPEND | _IOMOD)', '~(_IORW | _IOAPPEND)'),
     ('freopen ignores the mode', REOPEN, (CHECK,), '_fstreamflags(flags), _IOFBF', '_IORW, _IOFBF'),
     ('ungetc keeps the stream lock', UNGETC, (CHECK,),
-     '    funlockfile(file);\n    return character;', '    return character;'),
+     '    funlockfile(file);\n    return (unsigned char)character;', '    return (unsigned char)character;'),
     ('freopen leaves the stream with the old handle', REOPEN, (FREED, CHECK),
      '\t\t\t\tstdio_handle_set_stream(handle, NULL);\n', '\t\t\t\t(void)handle;\n'),
 )

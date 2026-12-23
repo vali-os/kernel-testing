@@ -83,6 +83,23 @@ def main():
              "        if (status != OS_EOK) {",
              ".Last = unitRanges[i].Last };\n\n        status = __AddReservedInBounds(&layout, range);\n"
              "        if (false) {"),
+            # The memory that firmware keeps in use (F5 of docs/iommu-patch-5e.md).
+            ("accept a missing list of firmware ranges",
+             "        (firmwareRanges == NULL && firmwareRangeCount != 0) ||\n", ""),
+            ("ignore the firmware ranges", "for (uint32_t i = 0; i < firmwareRangeCount; i++) {",
+             "for (uint32_t i = 0; i < firmwareRangeCount && false; i++) {"),
+            ("ignore every firmware range after the first", "for (uint32_t i = 0; i < firmwareRangeCount; i++) {",
+             "for (uint32_t i = 0; i < firmwareRangeCount && i < 1; i++) {"),
+            ("reserve one granule of a firmware range", ".Last = firmwareRanges[i].Last",
+             ".Last = firmwareRanges[i].First | mask"),
+            ("add firmware ranges without cutting them",
+             ".Last = firmwareRanges[i].Last };\n\n        status = __AddReservedInBounds(&layout, range);",
+             ".Last = firmwareRanges[i].Last };\n\n        status = __AddReserved(&layout, range);"),
+            ("hide a full list from a firmware range",
+             ".Last = firmwareRanges[i].Last };\n\n        status = __AddReservedInBounds(&layout, range);\n"
+             "        if (status != OS_EOK) {",
+             ".Last = firmwareRanges[i].Last };\n\n        status = __AddReservedInBounds(&layout, range);\n"
+             "        if (false) {"),
         )
         for name, before, after in mutations:
             assert original.count(before) == 1, name

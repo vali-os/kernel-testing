@@ -471,6 +471,17 @@ UsbManagerClearTransfers(
     (void)controller;
 }
 
+// The detaches that wait when the controller fails (command.c).
+static int g_failedDetaches;
+
+void
+XhciDevicesFailDetaches(
+    _In_ XhciController_t* controller)
+{
+    (void)controller;
+    g_failedDetaches++;
+}
+
 void
 UsbManagerWakeTransfers(
     _In_ UsbManagerController_t* controller)
@@ -813,6 +824,13 @@ __TestRp1(void)
     CHECK(controller->Dwc3.Changed == 6 && g_dwc3Writes == 6);
     CHECK((g_mmio[0xC110 / 4] & (3U << 12)) == (1U << 12));
     CHECK(__FindLine("reading them now") < 0 && __FindLine("GSNPSID") < 0);
+
+    // The controller reports a host error. No command runs any more, so the
+    // detaches that wait are ended.
+    CHECK(g_failedDetaches == 0);
+    atomic_store(&controller->Base.InterruptStatus, XHCI_OP_USBSTS_HOSTERROR);
+    HciInterruptCallback(&controller->Base);
+    CHECK(g_failedDetaches == 1 && controller->State != XHCI_CONTROLLER_RUNNING);
     CHECK(HCIControllerDestroy(&controller->Base) == OS_EOK);
     CHECK(g_mmio[0xC110 / 4] == 0x00101005U && g_dwc3Writes == 12);
     free(device);

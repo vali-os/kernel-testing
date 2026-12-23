@@ -25,6 +25,10 @@ The script checks:
      the Ethernet broadcast address.
   6. The guest checks getsockname and getpeername itself, and reports
      "NETTEST UDP ALL PASS" on the serial console.
+
+With --hold-arp the script first sends datagrams while the guest does not know
+the link address of 10.0.2.2, and holds back the answer to its ARP request. No
+echo may leave before the answer, and all of them must leave in order after it.
 """
 import argparse
 import json
@@ -62,6 +66,11 @@ SERIAL_TIMEOUT = 15.0
 # The guest waits up to a second for the refusal of each of the two
 # broadcasts it may not send, before it sends them with SO_BROADCAST.
 BROADCAST_TIMEOUT = 10.0
+# netd keeps this many datagrams for a host whose link address it asks for
+# (NET_NEIGHBOR_MAX_WAITING). The answer is held back for less than the second
+# after which netd asks again.
+HOLD_DATAGRAMS = 4
+HOLD_SECONDS = 0.5
 
 
 def parse_udp(frame):
@@ -86,12 +95,25 @@ def parse_udp(frame):
             "payload": segment[8:]}
 
 
+def is_arp_answer(frame):
+    return frame[12:14] == struct.pack("!H", ping_boot.ETHERTYPE_ARP) and frame[20:22] == struct.pack("!H", 2)
+
+
 class Link(dhcp_server.Link):
     """The link of dhcp_server.py, which answers ARP for 10.0.2.2 and also parses UDP.
 
     DHCP messages are UDP too, so they are read first and stay in the DHCP
-    queue.
+    queue. While holding is set, no ARP answer leaves the link.
     """
+
+    def __init__(self):
+        super().__init__()
+        self.holding = False
+
+    def send(self, frame):
+        if self.holding and is_arp_answer(frame):
+            return
+        super().send(frame)
 
     def parse(self, frame):
         return dhcp_server.parse_dhcp(frame) or parse_udp(frame) or ping_boot.parse(frame)
@@ -176,6 +198,44 @@ def burst(link, sender):
     return wrong
 
 
+def hold_arp(link):
+    """Hold back the ARP answer of 10.0.2.2, which the guest does not know yet. Return a result dictionary.
+
+    link.holding must be set since the guest booted, and the echo socket of the
+    guest must be bound. The link answers ARP again afterwards.
+    """
+    sender = Sender(link)
+    payloads = [b"held %d" % index for index in range(HOLD_DATAGRAMS)]
+    outcome = {"echoes": 0, "first_echo_ms": None, "wrong": []}
+    for payload in payloads:
+        sender.send(ECHO_PORT, payload)
+    first = link.wait_for(lambda f: is_echo(f) or (f["kind"] == "arp" and f["operation"] == 1 and
+                                                   f["target_ip"] == ping_boot.KNOWN_IP), ANSWER_TIMEOUT)
+    early = first is not None and (is_echo(first) or link.wait_for(is_echo, HOLD_SECONDS) is not None)
+    link.holding = False
+    if first is None:
+        outcome["wrong"].append("the guest never asked for the link address of 10.0.2.2")
+        return outcome
+    if early:
+        outcome["wrong"].append("an echo left before the ARP answer")
+        return outcome
+
+    link.send(ping_boot.arp_frame(ping_boot.GUEST_MAC, 2, ping_boot.KNOWN_MAC, ping_boot.KNOWN_IP,
+                                  ping_boot.GUEST_MAC, ping_boot.GUEST_IP))
+    answered = time.monotonic()
+    for index, payload in enumerate(payloads):
+        frame = link.wait_for(is_echo, ANSWER_TIMEOUT)
+        if frame is None:
+            outcome["wrong"].append(f"echo {index} is missing after the ARP answer")
+            return outcome
+        if index == 0:
+            outcome["first_echo_ms"] = round((time.monotonic() - answered) * 1000, 1)
+        outcome["echoes"] += 1
+        for problem in check_datagram(frame, ECHO_PORT, HOST_PORT, payload):
+            outcome["wrong"].append(f"echo {index}: {problem}")
+    return outcome
+
+
 def connected_send(link):
     """Wait for the datagram of the connected socket. Return what is wrong."""
     frame = link.wait_for(lambda f: f["kind"] == "udp" and f["destination_port"] == CONNECTED_PORT, ANSWER_TIMEOUT)
@@ -229,6 +289,19 @@ def wait_for_serial(serial, deadline):
         time.sleep(0.5)
 
 
+def run_hold_arp(link, serial, deadline, result):
+    """Run hold_arp once the guest says that its echo socket is bound. Each failure goes to result."""
+    # A datagram without a socket would get an ICMP error, which asks for the
+    # link address as well. So the guest is not asked over the link.
+    if not ping_boot.wait_for_log(serial, "NETTEST UDP READY", 0, deadline - time.monotonic()):
+        result["failures"].append("held ARP answer: no report of the echo socket (is udptest in the image?)")
+        link.holding = False
+        return
+    result["hold_arp"] = hold_arp(link)
+    for problem in result["hold_arp"]["wrong"]:
+        result["failures"].append(f"held ARP answer: {problem}")
+
+
 def run_checks(link, result):
     """The checks after the guest answered ARP. Each failure goes to result."""
     sender = Sender(link)
@@ -270,6 +343,8 @@ def main():
     parser.add_argument("--arch", choices=["amd64", "arm64"], default="amd64")
     ping_boot.add_nic_argument(parser)
     parser.add_argument("--timeout", type=int, default=240, help="Seconds to wait for the DHCP exchange and the first ARP reply")
+    parser.add_argument("--hold-arp", action="store_true",
+                        help="First check that echoes wait while the ARP answer of 10.0.2.2 is held back")
     args = parser.parse_args()
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):
         if not path.is_file():
@@ -282,6 +357,7 @@ def main():
     serial.write_text("")
 
     link = Link()
+    link.holding = args.hold_arp
     command = ping_boot.qemu_command(args, out, link)
     (out / "command.json").write_text(json.dumps(command, indent=2))
     result = {"arch": args.arch, "failures": []}
@@ -292,6 +368,10 @@ def main():
             lease = dhcp_server.serve_until_bound(link, deadline)
             result["failures"] += [f"DHCP: {problem}" for problem in lease]
             reply, attempts = None, 0
+            # The ARP request below tells the guest the link address, so the
+            # held answer comes first.
+            if args.hold_arp and not lease:
+                run_hold_arp(link, serial, deadline, result)
             if not lease:
                 reply, attempts = ping_boot.wait_for_arp_reply(link, deadline)
             result["arp_attempts"] = attempts

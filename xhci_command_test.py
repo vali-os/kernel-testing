@@ -223,6 +223,14 @@ MUTATIONS = [
      '    if (0) {',
      'a reset changes the input context of a queued command of the device'),
     ('command.c',
+     '"transfers are pending on it", 0);\n        return OS_EINPROGRESS;',
+     '"transfers are pending on it", 0);\n        return OS_EBUSY;',
+     'a reset with transfers pending tells the client to try again'),
+    ('command.c',
+     '"another command of the device uses its input context", 0);\n        return OS_EBUSY;',
+     '"another command of the device uses its input context", 0);\n        return OS_EINPROGRESS;',
+     'a reset under a busy input context tells the client that nothing is wrong'),
+    ('command.c',
      '            command->Endpoint->State = XHCI_ENDPOINT_RUNNING;\n'
      '            __FinishEndpointRecovery(controller, command->Endpoint);\n        } else if',
      '            command->Endpoint->State = XHCI_ENDPOINT_RUNNING;\n        } else if',
@@ -299,15 +307,29 @@ MUTATIONS = [
      '    device->State = XHCI_DEVICE_DETACH_FAILED;\n    controller->Slots[device->SlotId] = NULL;\n',
      'the slot of a detach given up is handed out again'),
     ('command.c',
-     '            device->PortAddress == address->PortAddress &&\n'
+     '            device->UsbAddress == address->DeviceAddress &&\n'
+     '            device->State != XHCI_DEVICE_RELEASE_PENDING &&\n'
      '            device->State != XHCI_DEVICE_DETACH_FAILED) {',
-     '            device->PortAddress == address->PortAddress) {',
-     'a device whose detach was given up is still found by its port'),
-    ('endpoint.c',
-     '    return endpoint->Device != NULL && endpoint->Device->State == XHCI_DEVICE_DETACH_FAILED;',
-     '    return false;', 'an endpoint of a device whose detach was given up is still found by its address'),
-    ('hub.c', ' && device->State != XHCI_DEVICE_DETACH_FAILED) {', ') {',
+     '            device->UsbAddress == address->DeviceAddress &&\n'
+     '            device->State != XHCI_DEVICE_RELEASE_PENDING) {',
+     'a device whose detach was given up is still found by its address'),
+    ('command.c',
+     '            device->UsbAddress == address->DeviceAddress &&\n'
+     '            device->State != XHCI_DEVICE_RELEASE_PENDING &&\n'
+     '            device->State != XHCI_DEVICE_DETACH_FAILED) {',
+     '            device->UsbAddress == address->DeviceAddress &&\n'
+     '            device->State != XHCI_DEVICE_DETACH_FAILED) {',
+     'a device whose slot is off is still found by its address'),
+    ('hub.c', ' &&\n            device->State != XHCI_DEVICE_DETACH_FAILED) {', ') {',
      'a device whose detach was given up is found as a hub'),
+    ('command.c', 'device->UsbAddress == address && device->State != XHCI_DEVICE_RELEASE_PENDING &&',
+     'device->UsbAddress == address &&', 'a device whose slot is off is found as the parent of a new device'),
+    ('hub.c', 'device->UsbAddress == hubAddress && device->State != XHCI_DEVICE_RELEASE_PENDING &&',
+     'device->UsbAddress == hubAddress &&', 'a device whose slot is off is found as a hub'),
+    ('command.c', '        if (child->Parent == device) {', '        if (false) {',
+     'a device keeps a pointer to the freed record of its hub'),
+    ('command.c', '        if (child->Parent == device) {', '        if (true) {',
+     'the end of a hub cuts the devices of another hub off'),
     ('command.c', '                            device->State == XHCI_DEVICE_DETACH_FAILED))) {',
      '                            0))) {', 'commands still reach a slot whose detach was given up'),
     ('command.c', '        if (onHardware) {\n            continue;\n        }',
@@ -316,6 +338,56 @@ MUTATIONS = [
     ('command.c', '        if (onHardware) {\n            continue;\n        }',
      '        if (0) {\n            continue;\n        }',
      'a detach given up gives back buffers the controller may still write'),
+
+    # The end of a detach, seen by the request that waits for it (the pipe
+    # cases, which run in the same program).
+    ('command.c', '    __EndDetach(device, OS_EOK);\n', '', 'the end of a detach is not reported'),
+    ('command.c', '    device->Detach = detach;\n', '    UsbManagerDetachEnded(detach, OS_EOK);\n',
+     'a detach is reported as done when it starts'),
+    ('command.c', '    device->State = XHCI_DEVICE_DETACH_FAILED;\n    __EndDetach(device, OS_EDEVFAULT);\n',
+     '    device->State = XHCI_DEVICE_DETACH_FAILED;\n    __EndDetach(device, OS_EOK);\n',
+     'a detach that was given up is reported as a success'),
+    ('command.c', '    device->State = XHCI_DEVICE_DETACH_FAILED;\n    __EndDetach(device, OS_EDEVFAULT);\n',
+     '    device->State = XHCI_DEVICE_DETACH_FAILED;\n', 'a detach that was given up is not reported'),
+    ('command.c', '    if (controller->State != XHCI_CONTROLLER_RUNNING) {\n        return OS_EDEVFAULT;\n    }\n',
+     '', 'a detach is started on a controller that does not run'),
+    ('command.c', '    controller->CommandWatchIndex = XHCI_COMMAND_WATCH_NONE;\n    XhciDevicesFailDetaches(controller);\n',
+     '    controller->CommandWatchIndex = XHCI_COMMAND_WATCH_NONE;\n',
+     'a controller that fails leaves a detach waiting'),
+
+    # Who a request is for (__TestDeviceAddresses).
+    ('command.c',
+     '            device->UsbAddress == address->DeviceAddress &&\n'
+     '            device->State != XHCI_DEVICE_RELEASE_PENDING &&\n'
+     '            device->State != XHCI_DEVICE_DETACH_FAILED) {',
+     '            device->State != XHCI_DEVICE_RELEASE_PENDING &&\n'
+     '            device->State != XHCI_DEVICE_DETACH_FAILED) {', 'a device is found by hub and port alone'),
+    ('command.c',
+     '                device->UsbAddress = address;\n', '', 'a device never gets its USB address'),
+    ('command.c', '    device->AddressTransfer = transfer;\n',
+     '    device->AddressTransfer = transfer;\n    device->UsbAddress = transfer->Dma.Setup.ValueLo;\n',
+     'a device has its new address before Address Device has completed'),
+    ('transfer.c', '    if (!__IsForKnownDevice(controller, transfer)) {\n        return OS_ENOENT;\n    }\n',
+     '', 'any request creates a device record'),
+    ('transfer.c', ' && transfer->Address.DeviceAddress == 0 &&\n', ' &&\n',
+     'a control request to an old address creates a device record'),
+    ('transfer.c', '    return transfer->Type == USBTRANSFER_TYPE_CONTROL && ', '    return ',
+     'a request that is no control request creates a device record'),
+    ('transfer.c', '           (transfer->Address.EndpointAddress & 0x0F) == 0 &&\n', '',
+     'a request to another endpoint creates a device record'),
+    ('transfer.c', '(transfer->Address.EndpointAddress & 0x0F) == 0 &&\n'
+     '           XhciDeviceGetOnPort(controller, &transfer->Address) == NULL;',
+     '(transfer->Address.EndpointAddress & 0x0F) == 0;', 'a repeated SET_ADDRESS makes a second device on the port'),
+    ('transfer.c', '        return !XhciDeviceIsDetaching(device);\n', '        return true;\n',
+     'a detaching device does not refuse a request with OS_ENOENT'),
+    ('command.c', '    if (device == NULL && address->DeviceAddress == 0) {', '    if (false) {',
+     'a detach with address 0 misses a device whose SET_ADDRESS answer was lost'),
+    ('command.c', ' && !XhciDeviceIsDetaching(device)) {', ') {',
+     'a device that is detaching counts as the one in use on its port'),
+    ('command.c', 'return XhciDeviceGet(controller, address) == NULL ? OS_ENOENT : OS_EOK;', 'return OS_EOK;',
+     'the reset of an endpoint of an unknown device succeeds'),
+    ('endpoint.c', '        return endpoint->Device == device;\n', '        return true;\n',
+     'an endpoint of another device is used'),
 ]
 
 

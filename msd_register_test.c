@@ -386,7 +386,7 @@ __AddDisk(void)
 
 // A new disk must be listed before filed is asked to register it, so the stat
 // query that filed sends right after its answer finds the disk. A detached
-// device (OnUnregister) is gone for filed.
+// device (MSDDeviceDestroy) is gone for filed.
 static void
 __TestStatDuringRegister(void)
 {
@@ -403,7 +403,12 @@ __TestStatDuringRegister(void)
     CHECK(g_statDescriptor.geometry.sector_size == 512);
     CHECK(g_logCount == 0);
 
-    CHECK(OnUnregister(&msdDevice->Device->Base) == OS_EOK);
+    // The driver cannot let go of a device on request yet (stage V5).
+    CHECK(OnDeviceRemove(TEST_DEVICE_ID, DeviceRemoveGone) == OS_ENOTSUPPORTED);
+    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == msdDevice && g_unregisterCount == 0);
+
+    list_remove(&g_devices, &msdDevice->Header);
+    CHECK(MSDDeviceDestroy(msdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE) == OS_EOK);
     CHECK(g_unregisterCount == 1 && g_abandonCount == 1);
     CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
     CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
@@ -488,7 +493,8 @@ __TestRegisterTimeout(void)
     CHECK(g_logCount == logCount + 1 && g_abandonCount == abandonCount + 1);
     CHECK(strstr(g_lastLog, "filed did not answer the register request of device 7 within 10 seconds") != NULL);
 
-    CHECK(OnUnregister(&msdDevice->Device->Base) == OS_EOK);
+    list_remove(&g_devices, &msdDevice->Header);
+    CHECK(MSDDeviceDestroy(msdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE) == OS_EOK);
 }
 
 // A configuration descriptor that cannot be read ends the creation with one

@@ -337,16 +337,25 @@ __TestClose(void)
     CHECK(stdio_handle_close_stream(handle, stream) == -1 && g_errno == EBADFD);
     CHECK(atomic_load(&g_osReleases) == 2);
 
-    // A failed flush leaves the stream and the descriptor open.
+    // The data cannot be written. The stream and the descriptor are gone all the same.
     stream = __OpenStream();
     iod = stream->IOD;
     g_failWrites = 1;
     g_errno = 0;
-    CHECK(fclose(stream) == -1 && g_errno != 0);
+    CHECK(fclose(stream) == -1 && g_errno != 0 && g_errno != EBADFD);
     g_failWrites = 0;
-    CHECK(stream->IOD == iod && atomic_load(&stdio_handle_get(iod)->Uses) == 1);
-    CHECK(fclose(stream) == 0);
-    __End(3, 0);
+    CHECK(stdio_handle_get(iod) == NULL);
+    __End(3, 1);
+
+    // The same at the exit, which is told that the descriptor was closed.
+    __Begin();
+    stream = __OpenStream();
+    iod = stream->IOD;
+    g_failWrites = 1;
+    CHECK(stdio_handle_close_stream(stdio_handle_acquire(iod), stream) == 0);
+    g_failWrites = 0;
+    CHECK(stdio_handle_get(iod) == NULL);
+    __End(1, 1);
 }
 
 // A stream that its handle does not know any more is freed by fclose itself.
@@ -473,7 +482,7 @@ __TestReopenModes(void)
                     modes[i], opened->Flags, handles[0]->XTFlags, reopened->Flags, handles[1]->XTFlags);
             differences++;
         } else {
-            CHECK((fseek(reopened, 0, SEEK_SET) == 0) == (strchr(modes[i], 'a') == NULL));
+            CHECK(fseek(reopened, 0, SEEK_SET) == 0);
             g_errno = 0;
             CHECK(canRead || (fgetc(reopened) == EOF && g_errno == EACCES));
             g_errno = 0;
@@ -679,16 +688,20 @@ __TestPushBackLock(void)
 
     __Begin();
     stream = __OpenStream();
-    CHECK(ungetc('y', stream) == 'y');
-    CHECK(stream->Current == stream->Base && stream->Base[0] == 'y');
+    CHECK(ungetc('x', stream) == 'x');
+    CHECK(stream->Current == stream->Base && stream->Base[0] == 'x' && g_written == 0);
     CHECK(stream->Lock.references == 0);
 
-    // The start of the buffer has its own branch.
+    // The start of the buffer has its own branch. It takes no character while the
+    // buffer has unwritten data.
+    CHECK(ungetc('z', stream) == EOF && errno == ENOBUFS);
+    CHECK(stream->Lock.references == 0);
+    stream->Flags &= ~_IOMOD;
     CHECK(ungetc('z', stream) == 'z');
     CHECK(stream->Lock.references == 0);
 
     // There is no room, and then the stream cannot be read.
-    stream->Current = stream->Base + stream->BufferSize;
+    stream->BytesValid = stream->BufferSize;
     CHECK(ungetc('y', stream) == EOF && errno == ENOBUFS);
     CHECK(stream->Lock.references == 0);
     stream->Current = stream->Base + 1;
@@ -700,7 +713,17 @@ __TestPushBackLock(void)
     CHECK(ungetc(EOF, stream) == EOF && ungetc('y', NULL) == EOF);
     CHECK(stream->Lock.references == 0);
     CHECK(fclose(stream) == 0);
-    __End(1, 0);
+
+    // Another character than the unwritten one is behind a flush, which can fail.
+    stream = __OpenStream();
+    g_failWrites = 1;
+    CHECK(ungetc('y', stream) == EOF);
+    g_failWrites = 0;
+    CHECK(stream->Lock.references == 0);
+    CHECK(ungetc('y', stream) == 'y' && g_written == 1);
+    CHECK(stream->Lock.references == 0);
+    CHECK(fclose(stream) == 0);
+    __End(2, 0);
 }
 
 /**
@@ -735,7 +758,7 @@ __TestFlushAndClose(void)
     // Every stream is flushed once, and a failed one is passed by.
     g_actionStream = __OpenStream();
     g_failWrites = 1;
-    CHECK(fflush(NULL) == 0);
+    CHECK(fflush(NULL) == EOF);
     g_failWrites = 0;
     CHECK(fclose(g_actionStream) == 0);
     __End(2, 1);

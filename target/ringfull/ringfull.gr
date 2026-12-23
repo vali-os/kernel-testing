@@ -1,0 +1,39 @@
+/**
+ * Ring Full Test Contract
+ * The calls of the ring full test (testing/target/ringfull). Never part of the
+ * normal system. testing/ring_full_boot.py generates its code, and only the
+ * test program and its clients use it.
+ */
+
+namespace test
+
+service ringfull : message {
+    // Answers with the same number. A client numbers its requests from 0, so it
+    // can tell which answers are missing or came twice.
+    func answer(uint32 number) : (uint32 result) = 1;
+
+    // What the service has done until now.
+    //   answered: answers of "answer" that were sent
+    //   repeated: requests of "answer" that came more than once
+    //   events:   events that were sent
+    //   waiting:  the most handlers of "hold" that waited at one time
+    //   step:     the last value of "set_step"
+    func state() : (uint32 answered, uint32 repeated, uint32 events, uint32 waiting, uint32 step) = 2;
+
+    // Keeps a number that the programs of the test use to wait for each other.
+    func set_step(uint32 step) : () = 3;
+
+    // Sends that many events to every subscriber.
+    func send_events(uint32 count) : () = 4;
+
+    // Waits in its handler and then answers with the same number. When
+    // release_at requests wait, the service lets all of them go. With 0 it
+    // never does.
+    func hold(uint32 number, uint32 release_at) : (uint32 result) = 5;
+
+    // Stops the whole service for the given time, so it reads no message. Then
+    // the service ends and answers nothing.
+    func end_blocked(uint32 milliseconds) : () = 6;
+
+    event numbered : (uint32 number) = 7;
+}

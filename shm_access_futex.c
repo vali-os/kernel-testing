@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <assert.h>
+#include <limits.h>
 
 _Thread_local atomic_int g_rangeWaitError;
 _Thread_local bool g_rangeAdvanceOnError;
@@ -47,6 +48,12 @@ oserr_t
 FutexWake(atomic_int* event, int count, int flags)
 {
     (void)event;
+
+    // An IPC buffer that goes away wakes every sender that waits for room. The
+    // tests with this file have none, and this wake is not one for a range.
+    if (count == INT_MAX && flags == 0) {
+        return OS_ENOENT;
+    }
     assert(count == 1 && flags == 0);
     atomic_fetch_add(&g_rangeWakeCalls, 1);
     pthread_mutex_lock(&g_waitLock);

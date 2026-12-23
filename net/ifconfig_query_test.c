@@ -157,10 +157,6 @@ Start(void)
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }
         },
-        .Output = {
-            .MaxRequests = 16, .MaxBytes = 64 * 1024, .MaxPerAccount = 4, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
-        },
         .MaxInterfaces = DEVICES, .MaxRoutes = 16, .MaxAddresses = 8, .MaxTimers = 32, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
         .Now = Clock, .ClockContext = fixture,

@@ -46,6 +46,7 @@
 
 #include <arch/mmu.h>
 #include <arch/utils.h>
+#include <futex.h>
 #include <handles/global.h>
 #include <handles/handle.h>
 #include <heap.h>
@@ -626,6 +627,20 @@ FreePhysicalMemory(
         assert(g_freePageCount < PHYSICAL_PAGES);
         g_freePages[g_freePageCount++] = pages[i];
     }
+}
+
+// The end of an IPC buffer wakes waiting senders. This test creates no IPC buffer.
+oserr_t
+FutexWake(
+    _In_ _Atomic(int)* futex,
+    _In_ int           count,
+    _In_ int           flags)
+{
+    (void)futex;
+    (void)count;
+    (void)flags;
+    assert(!"uncached storage has no waiting senders");
+    return OS_ENOENT;
 }
 
 oserr_t

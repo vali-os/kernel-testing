@@ -131,7 +131,7 @@ __ProtocolDevice(void)
     device->Length = sizeof(*device);
     device->ParentId = UUID_INVALID;
     device->Identification.Description = strdup("protocol test device");
-    CHECK(DmDeviceCreate(device, 0, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(device, 0, 0, &id) == OS_EOK);
     DmDeviceFindLocked(id)->DriverId = 600;
     return id;
 }

@@ -116,6 +116,10 @@ UsbCoreControllerReserveAddress(
     return OS_EOK;
 }
 
+// The device of this test is no hub.
+UsbHub_t* UsbCoreHubsGet(_In_ uuid_t hubDeviceId) { (void)hubDeviceId; return NULL; }
+void UsbCoreHubsUnregister(_In_ uuid_t hubDeviceId) { (void)hubDeviceId; CHECK(false); }
+
 void
 UsbCoreControllerReleaseAddress(
     _In_ UsbController_t* controller,
@@ -246,19 +250,21 @@ DeviceRegister(
 
 oserr_t
 DeviceUnregister(
-    _In_ uuid_t deviceId)
+    _In_ uuid_t       deviceId,
+    _In_ unsigned int flags)
 {
-    CHECK(deviceId == 100);
+    CHECK(deviceId == 100 && (flags & ~DEVICE_UNREGISTER_FLAG_DMA_ENDED) == 0);
     return OS_EOK;
 }
 
-void
+oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
     _In_ usb_device_context_t* device)
 {
     (void)device;
     CHECK(controllerId == 10);
+    return OS_EOK;
 }
 
 void

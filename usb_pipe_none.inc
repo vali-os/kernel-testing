@@ -19,7 +19,7 @@ UsbPipeTransferRetired(
 }
 
 oserr_t
-UsbPipeDestroyForTransfer(
+UsbPipeDetachForTransfer(
     _In_ UsbManagerController_t* controller,
     _In_ UsbManagerTransfer_t*   transfer)
 {
@@ -40,4 +40,28 @@ UsbPipesDeviceDetached(
     _In_ const USBAddress_t*     address)
 {
     (void)controller; (void)address;
+}
+
+bool
+UsbPipesAnswerRequests(
+    _In_ UsbManagerController_t* controller)
+{
+    (void)controller;
+    return false;
+}
+
+oserr_t
+UsbPipesDetach(
+    _In_ UsbManagerController_t* controller,
+    _In_ const USBAddress_t*     address)
+{
+    (void)controller; (void)address;
+    return OS_EOK;
+}
+
+void
+UsbPipesDestroyAll(
+    _In_ UsbManagerController_t* controller)
+{
+    (void)controller;
 }

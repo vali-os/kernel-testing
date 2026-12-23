@@ -10,12 +10,13 @@
  * 5. To the buffer of case 1 after DMAFree. It must be refused. A kernel that
  *    leaves the old translation in the cache of the IOMMU fails here.
  *
- * The order is part of the test. The kernel logs the faults 1, 2, 4 and 8 of a
- * domain and only counts the ones in between. QEMU asks the IOMMU for every 4
- * bytes of a transfer that is refused. VT-d joins them into one fault, so cases
- * 2 to 5 are the faults 1 to 4, and the line for case 5 also shows that the fault
- * of case 4 arrived. The SMMUv3 reports each of them, which gives 16, 16, 2 and 16
- * faults. Its last logged fault is number 32, the end of case 3.
+ * The order and the lengths are part of the test. The kernel logs the faults 1,
+ * 2, 4 and 8 of a domain and only counts the ones in between. Cases 2 to 5 are
+ * the faults 1 to 4, so the line for case 5 also shows that the fault of case 4
+ * arrived. That only works if each of these cases causes exactly one fault. QEMU
+ * asks the IOMMU for every 4 bytes of a transfer that is refused. VT-d joins them
+ * into one fault, but the SMMUv3 reports each of them. So the refused part of a
+ * transfer is never longer than 4 bytes.
  *
  * Without an IOMMU a device address is a physical address. Cases 2, 4 and 5
  * would then overwrite memory that is not the driver's, so they are skipped.
@@ -33,11 +34,12 @@
 
 // Size of each buffer. One page of an IOMMU is the smallest mapping.
 #define TESTDEV_BUFFER_SIZE 4096
-// Length of every transfer except the one of case 4.
-#define TESTDEV_LENGTH 64
+// Length of every transfer except the one of case 4. QEMU asks the IOMMU once for
+// this many bytes.
+#define TESTDEV_LENGTH 4
 // Case 4 starts this many bytes before the end of the buffer and is twice as
 // long, so its second half lies behind the mapping.
-#define TESTDEV_OVERRUN_INSIDE 8
+#define TESTDEV_OVERRUN_INSIDE 4
 #define TESTDEV_OVERRUN_LENGTH (2 * TESTDEV_OVERRUN_INSIDE)
 // Device address of case 2. The kernel gives out no address below 1 MiB
 // (DMA_DOMAIN_FIRST_ADDRESS).

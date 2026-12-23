@@ -149,7 +149,7 @@ int
 main(void)
 {
     NetBridgeConfig_t config = {
-        .RxRecords = 2, .TxRecords = 2, .TxPerInterface = 2, .MaxPorts = 1,
+        .RxRecords = 2, .TxRecords = 4, .TxPerInterface = 4, .MaxPorts = 1,
         .RetryNanoseconds = 1,
         .Backend = { .RxRelease = Release, .TxAcquire = Acquire, .TxSubmit = Submit, .TxCancel = Acquire }
     };

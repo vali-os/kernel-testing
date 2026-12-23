@@ -27,9 +27,9 @@ QUERY_TIMEOUT_MILLISECONDS = 1000
 
 RUNTIME = ROOT / "services/netd/runtime"
 
-# Each mutation breaks one rule of the interface query: its name, the source in
-# RUNTIME, the text to replace, which must appear exactly once, and the new
-# text.
+# Each mutation breaks one rule of the interface query or one limit of the
+# bridge: its name, the source in RUNTIME, the text to replace, which must
+# appear exactly once, and the new text.
 MUTATIONS = (
     ("a query without a running stack is accepted", "runtime.c",
      "        return OS_ENOTSUPPORTED;", "        return OS_ENOENT;"),
@@ -61,6 +61,8 @@ MUTATIONS = (
      "        query->AfterZone,\n", "        0,\n"),
     ("the time of the values is missing", "interfaces.c",
      "    query->Info.Time = NetworkRuntimeReadClock(query->Runtime);\n", ""),
+    ("an interface has too few data places for a sender that sends alone", "config.c",
+     "#define __BRIDGE_TX_PER_INTERFACE   8", "#define __BRIDGE_TX_PER_INTERFACE   6"),
 )
 
 # The production sources of the stack, by layer/directory.
@@ -69,7 +71,7 @@ STACK = {
     "base/util": ["slot", "indexlist", "ring", "timer", "scheduler"],
     "base/packet": ["context", "storage", "packet", "builder", "metadata", "checksum", "frame"],
     "routing/tables": ["interface", "route", "address"],
-    "routing/output": ["neighbor", "output", "output-attempt", "output-select"],
+    "routing/output": ["neighbor", "output", "output-select", "output-send"],
     "wire/link": ["ethernet"],
     "wire/bridge": ["bridge", "ports", "rx", "tx", "tx-results"],
     "core": ["command-queue", "core", "pass", "ingress", "lifecycle", "command-handlers", "modules"],
@@ -77,11 +79,11 @@ STACK = {
     "protocols/transport": ["ports"],
     "protocols/udp": ["udp", "send", "receive"],
     "protocols/tcp": ["tcp", "input", "output", "timer", "congestion", "assembly", "options"],
-    "api/operations": ["engine", "operation", "endpoint", "passes"],
     "api/inet": ["inet", "control", "send", "receive", "stream"],
     "api/control": ["control"],
 }
-RUNTIME_SOURCES = ["services/netd/runtime/protocols.c", "services/netd/runtime/random.c"]
+RUNTIME_SOURCES = ["services/netd/runtime/latency.c", "services/netd/runtime/protocols.c",
+                   "services/netd/runtime/random.c"]
 IFCONFIG_SOURCES = ["services/netd/ifconfig/ifconfig.c", "services/netd/ifconfig/dhcp.c",
                     "services/netd/ifconfig/dhcp/client.c", "services/netd/ifconfig/dhcp/lease.c",
                     "services/netd/ifconfig/dhcp/message.c"]

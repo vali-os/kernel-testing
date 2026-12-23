@@ -102,7 +102,6 @@ main(
     };
     struct gracht_message message = {.client = 7};
     struct ctt_netadapter_session identity = {.id = 10, .generation = 11};
-    Device_t descriptor = {.Id = 2};
     BusDevice_t bus = {0};
     oserr_t status;
 
@@ -133,15 +132,18 @@ main(
     assert(VirtioNetWasClosed(&message, &closed.Identity));
 
     g_failDestroy = true;
-    status = OnUnregister(&descriptor);
+    // A device whose teardown failed is taken off the list and kept for a retry.
+    assert(OnDeviceRemove(2, DeviceRemoveGone) == OS_ENOTSUPPORTED);
+    assert(VirtioNetFindDevice(2) == &detached && g_destroyAttempts[2] == 0);
+    list_remove(&g_devices, &detached.Header);
+    status = VirtioNetDeviceDestroy(&detached);
     assert(status == OS_EDEVFAULT);
+    VirtioNetRetainDevice(&detached);
     assert(VirtioNetFindDevice(2) == NULL);
     assert(VirtioNetFindSession(&message, &identity) == NULL);
     assert(!VirtioNetWasClosed(&message, &closed.Identity));
     assert(list_count(&g_devices) == 0);
     assert(list_count(&g_cleanupDevices) == 2);
-    status = OnUnregister(&descriptor);
-    assert(status == OS_ENOENT);
     assert(g_destroyAttempts[2] == 1);
 
     // Unload is final: each device gets one destroy attempt, and one that fails is

@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "fixture.h"
+#include "lock.h"
 #include "transport.h"
 
 static void
@@ -61,7 +62,7 @@ __TestOpenChecks(
 
     assert(DisplayTestOpen(fixture, peer, DISPLAY_COMMON_VERSION + 1, 0, &session) == OS_ENOTSUPPORTED);
     assert(session.Slot == 0 && session.Generation == 0);
-    assert(DisplayTestOpen(fixture, peer, DISPLAY_COMMON_VERSION, 2, &session) == OS_ENOTSUPPORTED);
+    assert(DisplayTestOpen(fixture, peer, DISPLAY_COMMON_VERSION, 4, &session) == OS_ENOTSUPPORTED);
     assert(DisplayTestOpen(fixture, peer, 0, 0, &session) == OS_ENOTSUPPORTED);
 
     // Another device ID names nothing in this service.
@@ -113,11 +114,15 @@ __TestQueries(
 
     assert(DisplayTestGetOutput(fixture, peer, session, 0, &output) == OS_EOK);
     assert(output.State == CTT_DISPLAYOUTPUTSTATE_CONNECTED && output.ModeCount == 2);
+    assert(output.ListNumber == DISPLAY_TEST_LIST_NUMBER(0));
     assert(DisplayTestGetOutput(fixture, peer, session, 1, &output) == OS_EOK);
     assert(output.State == CTT_DISPLAYOUTPUTSTATE_UNKNOWN && output.ModeCount == 1);
+    assert(output.ListNumber == DISPLAY_TEST_LIST_NUMBER(1));
     assert(DisplayTestGetOutput(fixture, peer, session, DISPLAY_TEST_OUTPUTS, &output) == OS_ENOENT);
-    assert(output.ModeCount == 0);
+    assert(output.ModeCount == 0 && output.ListNumber == 0);
 
+    assert(DisplayTestGetMode(fixture, peer, session, 0, 0, &mode) == OS_EOK);
+    assert(mode.Width == 64 && mode.Height == 32 && mode.Flags == DISPLAY_MODE_PREFERRED);
     assert(DisplayTestGetMode(fixture, peer, session, 0, 1, &mode) == OS_EOK);
     assert(mode.Width == 32 && mode.Height == 16 && mode.RefreshRate == 50000 && mode.Flags == 0);
     assert(DisplayTestGetMode(fixture, peer, session, 0, 2, &mode) == OS_ENOENT);
@@ -250,6 +255,7 @@ __TestControlCheckError(
 {
     struct DisplayTestPeer       peer;
     struct ctt_displaysessionref session;
+    uint32_t                     taken;
 
     DisplayTestConnect(fixture, &peer);
     fixture->Control.RefusedEndpoint = (uint64_t)peer.Endpoint;
@@ -257,7 +263,11 @@ __TestControlCheckError(
     assert(DisplayTestOpen(fixture, &peer, DISPLAY_COMMON_VERSION, DISPLAY_OPEN_CONTROL, &session) == OS_EUNKNOWN);
     fixture->Control.RefusedEndpoint = 0;
     assert(DisplayTestOpen(fixture, &peer, DISPLAY_COMMON_VERSION, DISPLAY_OPEN_CONTROL, &session) == OS_EOK);
+
+    // The end of the sessions of a connection takes the module lock, as a request does.
+    taken = g_displayTestLock.Taken;
     DisplayTestDisconnect(fixture, &peer);
+    assert(g_displayTestLock.Taken == taken + 1U);
 }
 
 /**
@@ -351,12 +361,78 @@ __TestInvalidService(void)
     assert(handles.CreateCalls == 0);
 }
 
+// Stops the service, as the unload of a module does while a request waits for the
+// lock. The caller of the lock holds it.
+static void
+__StopService(
+    _In_ void* context)
+{
+    struct DisplayTestFixture* fixture = context;
+
+    assert(DisplayTestLockHeld());
+    assert(DisplayProtocolDetach(fixture->Server) == OS_EOK);
+    assert(DisplayServiceDestroy(fixture->Service) == OS_EOK);
+    fixture->Service = NULL;
+}
+
+/**
+ * A request waits for the module lock while the module stops the service. When it gets
+ * the lock the service is gone, and the request is refused without a look at it.
+ */
+static void
+__TestStopWhileRequestWaits(void)
+{
+    struct DisplayTestFixture    fixture;
+    struct DisplayTestPeer       peer;
+    struct ctt_displaysessionref session;
+    struct ctt_displayoutputinfo output;
+
+    DisplayTestStart(&fixture, "stop-waits");
+    DisplayTestConnect(&fixture, &peer);
+    assert(DisplayTestOpen(&fixture, &peer, DISPLAY_COMMON_VERSION, 0, &session) == OS_EOK);
+    g_displayTestLock.OnTake = __StopService;
+    g_displayTestLock.OnTakeContext = &fixture;
+    assert(DisplayTestGetOutput(&fixture, &peer, &session, 0, &output) == OS_EPERMISSIONS);
+    assert(output.ModeCount == 0 && fixture.Service == NULL);
+    gracht_client_shutdown(peer.Client);
+    gracht_server_request_shutdown(fixture.Server);
+    (void)gracht_server_handle_event(fixture.Server, fixture.Listener, 0);
+}
+
+/**
+ * The connection of a client ends, and its disconnect waits for the module lock while
+ * the module stops the service. When it gets the lock there is no service to end a
+ * session in, so it does nothing.
+ */
+static void
+__TestStopWhileDisconnectWaits(void)
+{
+    struct DisplayTestFixture    fixture;
+    struct DisplayTestPeer       peer;
+    struct ctt_displaysessionref session;
+    uint32_t                     errors;
+
+    DisplayTestStart(&fixture, "stop-disconnect");
+    DisplayTestConnect(&fixture, &peer);
+    assert(DisplayTestOpen(&fixture, &peer, DISPLAY_COMMON_VERSION, 0, &session) == OS_EOK);
+    errors = g_displayTestErrors;
+    g_displayTestLock.OnTake = __StopService;
+    g_displayTestLock.OnTakeContext = &fixture;
+    DisplayTestDisconnect(&fixture, &peer);
+    assert(fixture.Service == NULL && g_displayTestLock.OnTake == NULL);
+    assert(g_displayTestErrors == errors);
+    gracht_server_request_shutdown(fixture.Server);
+    (void)gracht_server_handle_event(fixture.Server, fixture.Listener, 0);
+}
+
 int
 main(void)
 {
     struct DisplayTestFixture fixture;
 
     __TestInvalidService();
+    __TestStopWhileRequestWaits();
+    __TestStopWhileDisconnectWaits();
 
     DisplayTestStart(&fixture, "sessions");
     __TestControl(&fixture);

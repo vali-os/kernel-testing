@@ -12,6 +12,13 @@ static int g_sendStatus;
 static unsigned int g_sends;
 static int g_errors;
 
+int*
+__errno(void)
+{
+    static int error;
+    return &error;
+}
+
 uuid_t
 OSServiceGetUsb(void)
 {
@@ -91,6 +98,47 @@ gracht_client_await(
     return g_failure == 2 ? -1 : 0;
 }
 
+// The wait for a registration. g_waitErrno is the errno of a failed wait, and
+// g_requestState the state of the request after a wait that returned 0.
+static int g_waitErrno;
+static int g_requestState = GRACHT_MESSAGE_COMPLETED;
+static int g_abandons;
+static int g_abandonStatus;
+static int g_unregisters;
+static int g_unregisterStatus;
+
+int
+gracht_client_await_timeout(
+    gracht_client_t* client,
+    struct gracht_message_context* context,
+    unsigned int flags,
+    uint32_t timeoutMs)
+{
+    CHECK(g_step++ == 1 && flags == GRACHT_AWAIT_ASYNC && timeoutMs == 30000);
+    errno = g_waitErrno;
+    return g_failure == 2 ? -1 : 0;
+}
+
+int
+gracht_client_get_status(
+    gracht_client_t* client,
+    struct gracht_message_context* context)
+{
+    CHECK(g_step == 2 && g_failure != 2);
+    return g_requestState;
+}
+
+int
+gracht_client_abandon(
+    gracht_client_t* client,
+    struct gracht_message_context* context)
+{
+    // The request is given up before the hub is unregistered.
+    CHECK(g_step == 2 && g_unregisters == 0);
+    g_abandons++;
+    return g_abandonStatus;
+}
+
 int
 sys_usb_register_hub_result(
     gracht_client_t* client,
@@ -102,23 +150,75 @@ sys_usb_register_hub_result(
     return g_failure == 3 ? -1 : 0;
 }
 
+// Registers hub 7 with one failing step, and checks the result, the number of
+// steps, and how often the request was given up and the hub unregistered.
+static void
+__RegisterHub(
+    _In_ int     failure,
+    _In_ oserr_t expected,
+    _In_ int     steps,
+    _In_ int     abandons,
+    _In_ int     unregisters)
+{
+    UsbDevice_t device = { .Base.Id = 7 };
+
+    g_step = 0;
+    g_failure = failure;
+    g_errors = 0;
+    g_abandons = 0;
+    g_unregisters = 0;
+    CHECK(UsbHubRegister(&device, 4, 0) == expected);
+    CHECK(g_step == steps && g_abandons == abandons && g_unregisters == unregisters);
+}
+
 static void
 __TestHubRegistration(void)
 {
-    UsbDevice_t device = { .Base.Id = 7 };
-    int i;
+    // An answer in time.
+    __RegisterHub(0, OS_EOK, 3, 0, 0);
+    CHECK(g_errors == 0);
 
-    for (i = 0; i <= 3; i++) {
-        g_step = 0;
-        g_failure = i;
-        CHECK(UsbHubRegister(&device, 4, 0) == (i ? OS_EUNKNOWN : OS_EOK));
-        CHECK(g_step == (i ? i : 3));
-    }
-    g_step = 0;
-    g_failure = 0;
+    // The request never reached usbd, so there is nothing to undo.
+    __RegisterHub(1, OS_EUNKNOWN, 1, 0, 0);
+    CHECK(g_errors == 1);
+
+    // usbd never answers.
+    g_waitErrno = ETIMEDOUT;
+    __RegisterHub(2, OS_ETIMEOUT, 2, 1, 1);
+    CHECK(g_errors == 1);
+
+    // A failure to give the request up adds one error line. A failure to send
+    // the unregister adds two: one for the send, one for what it leaves behind.
+    g_abandonStatus = -1;
+    __RegisterHub(2, OS_ETIMEOUT, 2, 1, 1);
+    CHECK(g_errors == 2);
+    g_abandonStatus = 0;
+    g_unregisterStatus = -1;
+    __RegisterHub(2, OS_ETIMEOUT, 2, 1, 1);
+    CHECK(g_errors == 3);
+    g_unregisterStatus = 0;
+
+    // The wait fails for another reason.
+    g_waitErrno = EPIPE;
+    __RegisterHub(2, OS_EUNKNOWN, 2, 1, 1);
+    CHECK(g_errors == 1);
+
+    // The wait returns 0, but the request has no answer.
+    g_requestState = GRACHT_MESSAGE_ERROR;
+    __RegisterHub(0, OS_EUNKNOWN, 2, 1, 1);
+    CHECK(g_errors == 1);
+    g_requestState = GRACHT_MESSAGE_COMPLETED;
+
+    // The answer cannot be read. Reading it has ended the request.
+    __RegisterHub(3, OS_EUNKNOWN, 3, 0, 1);
+    CHECK(g_errors == 1);
+
+    // usbd refuses the hub, also with the error of a timeout of its own.
+    g_hubStatus = OS_ENOTSUPPORTED;
+    __RegisterHub(0, OS_ENOTSUPPORTED, 3, 0, 0);
     g_hubStatus = OS_ETIMEOUT;
-    CHECK(UsbHubRegister(&device, 4, 0) == OS_ETIMEOUT);
-    CHECK(g_step == 3);
+    __RegisterHub(0, OS_ETIMEOUT, 3, 0, 0);
+    CHECK(g_errors == 0);
 }
 
 // Messages without an answer. Only the send can fail.
@@ -128,8 +228,9 @@ sys_usb_unregister_hub(
     struct gracht_message_context* context,
     const uuid_t deviceId)
 {
-    CHECK(g_step++ == 0 && deviceId == 7);
-    return g_failure == 1 ? -1 : 0;
+    CHECK(deviceId == 7);
+    g_unregisters++;
+    return g_unregisterStatus;
 }
 
 int
@@ -218,9 +319,11 @@ static void
 __TestMessages(void)
 {
     __Begin(0);
-    CHECK(UsbHubUnregister(7) == OS_EOK && g_step == 1 && g_errors == 0);
-    __Begin(1);
-    CHECK(UsbHubUnregister(7) == OS_EUNKNOWN && g_step == 1 && g_errors == 1);
+    g_unregisters = 0;
+    CHECK(UsbHubUnregister(7) == OS_EOK && g_unregisters == 1 && g_errors == 0);
+    g_unregisterStatus = -1;
+    CHECK(UsbHubUnregister(7) == OS_EUNKNOWN && g_unregisters == 2 && g_errors == 1);
+    g_unregisterStatus = 0;
 
     __Begin(0);
     CHECK(UsbEventPort(7, 3) == OS_EOK && g_step == 1 && g_errors == 0);
@@ -287,7 +390,7 @@ main(void)
     __TestHubRegistration();
     __TestMessages();
     __TestControllerQueries();
-    puts("USB registration: successful send, transport failure, conversion failure, "
+    puts("USB registration: successful send, transport failure, conversion failure, hub registration, "
          "one-way messages and controller queries passed");
     return 0;
 }

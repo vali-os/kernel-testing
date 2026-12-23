@@ -289,9 +289,6 @@ FillConfig(
     config->MaxInterfaces = 2;
     config->MaxRoutes = 2;
     config->MaxAddresses = 4;
-    config->Output = (NetOutputConfig_t) {
-        .MaxRequests = 4, .MaxBytes = 4096, .MaxReselections = 2, .WaitNanoseconds = 1000000, .RetryNanoseconds = 1000
-    };
     config->MaxTimers = 2;
     config->MaxCommands = 8;
     config->SourceQuota = 8;

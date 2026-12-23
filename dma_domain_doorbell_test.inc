@@ -69,6 +69,11 @@ static uint32_t g_doorbellsAtConnect;
 static bool     g_doorbellsInstalledAtConnect;
 static oserr_t  g_lookupAtConnect;
 
+// The mappings of firmware memory at the same moment, for
+// dma_domain_firmware_test.inc.
+static uint32_t g_firmwareAtConnect;
+static bool     g_firmwareInstalledAtConnect;
+
 oserr_t __real_DMATranslatedDomainConnect(DMATranslatedDomain_t*);
 oserr_t
 __wrap_DMATranslatedDomainConnect(DMATranslatedDomain_t* domain)
@@ -85,6 +90,14 @@ __wrap_DMATranslatedDomainConnect(DMATranslatedDomain_t* domain)
             }
         }
         g_lookupAtConnect = DMADoorbellGetPciDeviceAddress(0, 0x0100, __DOORBELL_A, &address);
+        g_firmwareAtConnect = domain->FirmwareMappingCount;
+        g_firmwareInstalledAtConnect = true;
+        for (uint32_t i = 0; i < domain->FirmwareMappingCount; i++) {
+            if (domain->FirmwareMappings[i].Mapping == NULL ||
+                domain->FirmwareMappings[i].Mapping->State != DMAAddressMappingInstalled) {
+                g_firmwareInstalledAtConnect = false;
+            }
+        }
     }
     return __real_DMATranslatedDomainConnect(domain);
 }
@@ -102,6 +115,8 @@ __ResetDoorbellFakes(
     g_doorbellsAtConnect = UINT32_MAX;
     g_doorbellsInstalledAtConnect = false;
     g_lookupAtConnect = OS_EOK;
+    g_firmwareAtConnect = UINT32_MAX;
+    g_firmwareInstalledAtConnect = false;
 }
 
 // Finds the doorbell of a domain that maps page, or NULL.

@@ -14,7 +14,8 @@
  * one line each, and the controller nodes behind every mailbox, for the
  * runner to compare with the expected files.
  * synthetic <dtb>: checks every fixture node by name, the GPIO line entries
- * of the plan (cd-gpios and wp-gpios among them), and quiet decoding.
+ * of the plan (cd-gpios and wp-gpios among them), the I2C controller entry of
+ * the plan ("ddc"), and quiet decoding.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -483,6 +484,70 @@ __Plans(struct FdtTree* tree)
     CHECK(g_logLines == lines + 1 && !FdtDecodeIsQuiet());
 }
 
+typedef oserr_t (*__DecodeFn)(const struct FdtTree*, uint32_t, struct FdtPlatformDependencies*);
+
+// Decodes a node that must be refused with status. The plan of the caller
+// stays as it was, and the reason is logged.
+static void
+__DdcRefused(struct FdtTree* tree, __DecodeFn decode, const char* name, oserr_t status)
+{
+    struct FdtPlatformDependencies plan;
+    struct FdtPlatformDependencies saved;
+    unsigned int                   lines = g_logLines;
+
+    memset(&plan, 0xa5, sizeof(plan));
+    saved = plan;
+    CHECK(decode(tree, __Node(tree, name), &plan) == status);
+    CHECK(!memcmp(&plan, &saved, sizeof(plan)));
+    CHECK(g_logLines > lines);
+}
+
+// A device whose own node names an I2C controller in "ddc" waits for it. Both
+// decoders of a plan read the property, with the parent buses (the platform
+// bus) and without them (the RP1 bus).
+static void
+__Ddc(struct FdtTree* tree)
+{
+    static const __DecodeFn        decoders[] = { FdtPlatformDependencies, FdtPlatformLocalDependencies };
+    static const char* const       none[] = { "ddc-none", "ddc-other-name", "ddc-self", "ddc-child" };
+    struct FdtPlatformDependencies plan;
+    uint32_t                       controller = __Node(tree, "i2c-on");
+
+    for (size_t i = 0; i < sizeof(decoders) / sizeof(decoders[0]); i++) {
+        // The entry names the controller and the device, and has no argument.
+        CHECK(decoders[i](tree, __Node(tree, "ddc-ok"), &plan) == OS_EOK && plan.Count == 1);
+        CHECK(plan.Entries[0].Kind == FdtPlatformI2c && plan.Entries[0].NodeOffset == controller);
+        CHECK(plan.Entries[0].Consumer == __Node(tree, "ddc-ok") && !strcmp(plan.Entries[0].Property, "ddc"));
+        CHECK(plan.Entries[0].ArgumentCount == 0 && !plan.Entries[0].Fixed);
+
+        // A supply and a pin state come before it, and a GPIO line after it,
+        // whatever the order of the properties.
+        CHECK(decoders[i](tree, __Node(tree, "ddc-order"), &plan) == OS_EOK && plan.Count == 4);
+        CHECK(plan.Entries[0].Kind == FdtPlatformSupply && plan.Entries[1].Kind == FdtPlatformPins);
+        CHECK(plan.Entries[2].Kind == FdtPlatformI2c && plan.Entries[3].Kind == FdtPlatformGpio);
+
+        // No property, one with another name, a node that names itself, and a
+        // device whose parent bus names a controller. None of them waits.
+        for (size_t j = 0; j < sizeof(none) / sizeof(none[0]); j++) {
+            CHECK(decoders[i](tree, __Node(tree, none[j]), &plan) == OS_EOK && plan.Count == 0);
+        }
+
+        // A device below that bus still waits for its own controller, once.
+        CHECK(decoders[i](tree, __Node(tree, "ddc-child-own"), &plan) == OS_EOK && plan.Count == 1);
+        CHECK(plan.Entries[0].Kind == FdtPlatformI2c && plan.Entries[0].Consumer == __Node(tree, "ddc-child-own"));
+
+        // The property holds exactly one handle, of a node that is enabled.
+        // A plan without room for the entry is refused as well.
+        __DdcRefused(tree, decoders[i], "ddc-empty", OS_EINVALPARAMS);
+        __DdcRefused(tree, decoders[i], "ddc-short", OS_EINVALPARAMS);
+        __DdcRefused(tree, decoders[i], "ddc-two", OS_EINVALPARAMS);
+        __DdcRefused(tree, decoders[i], "ddc-zero", OS_EINVALPARAMS);
+        __DdcRefused(tree, decoders[i], "ddc-unknown", OS_ENOENT);
+        __DdcRefused(tree, decoders[i], "ddc-disabled", OS_ENOENT);
+        __DdcRefused(tree, decoders[i], "ddc-full", OS_ENOTSUPPORTED);
+    }
+}
+
 int
 main(int argc, char** argv)
 {
@@ -508,6 +573,7 @@ main(int argc, char** argv)
         __Regulators(tree);
         __SdHosts(tree);
         __Plans(tree);
+        __Ddc(tree);
         printf("Regulator and SD decoding: synthetic passed\n");
     }
 

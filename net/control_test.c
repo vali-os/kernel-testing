@@ -83,7 +83,7 @@ static oserr_t NoCancel(void* c, uuid_t d, uint32_t p, uint64_t i, NetAdapterTxP
 static void    LinkFrameDone(void* c, uint64_t k, oserr_t s) { }
 
 static void    NoReceive(void* c, uint64_t n, NetPacketContext_t* p, NetPacketRef_t* r, const NetUdpDatagram_t* d) { }
-static void    NoSendCompleted(void* c, uint64_t k, oserr_t s) { }
+static void    NoSendCompleted(void* c, oserr_t s) { }
 
 static void
 Drain(Fixture_t* fixture)
@@ -148,10 +148,6 @@ Start(bool hooks)
         .Bridge = {
             .RxRecords = 4, .TxRecords = 4, .TxPerInterface = 4, .MaxPorts = DEVICES, .RetryNanoseconds = 1000,
             .Backend = { .RxRelease = NoRelease, .TxAcquire = NoAcquire, .TxSubmit = NoSubmit, .TxCancel = NoCancel }
-        },
-        .Output = {
-            .MaxRequests = 16, .MaxBytes = 64 * 1024, .MaxPerAccount = 4, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
         },
         .MaxInterfaces = DEVICES, .MaxRoutes = 8, .MaxAddresses = 4, .MaxTimers = 8, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,

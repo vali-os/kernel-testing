@@ -265,10 +265,6 @@ Start(void)
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }
         },
-        .Output = {
-            .MaxRequests = 16, .MaxBytes = 64 * 1024, .MaxPerAccount = 4, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
-        },
         .MaxInterfaces = DEVICES, .MaxRoutes = 16, .MaxAddresses = 8, .MaxTimers = 32, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
         .Now = Clock, .ClockContext = fixture,
@@ -292,7 +288,6 @@ Stop(Fixture_t* fixture)
     Drain(fixture);
     CHECK_OK(NetCoreShutdown(fixture->Core));
     CHECK(BuffersInFlight(fixture) == 0);
-    CHECK(NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
     CHECK_OK(NetCoreDestroy(fixture->Core));
     NetIfconfigDestroy(fixture->Ifconfig);
     free(fixture);
@@ -1110,7 +1105,7 @@ AppReceive(void* context, uint64_t now, NetPacketContext_t* packets, NetPacketRe
 }
 
 static void
-AppSendCompleted(void* context, uint64_t cookie, oserr_t status)
+AppSendCompleted(void* context, oserr_t status)
 {
 }
 

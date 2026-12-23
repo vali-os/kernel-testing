@@ -1,8 +1,8 @@
 /**
  * Host tests for the neighbor cache alone. The protocol is a request function
  * that records each call, the timer queue is the real one, and the clock is
- * set by the test. The output engine is replaced by a function of the same
- * name that counts the notifications, so the test links no output engine.
+ * set by the test. The output engine is replaced by functions of the same
+ * names that record the waiting frames, so the test links no output engine.
  */
 
 #include "net_test.h"
@@ -24,18 +24,61 @@ static const NetInterfaceRef_t g_ifB = { .Slot = 1, .Generation = 1 };
 static uint8_t g_outputStandIn;
 #define OUTPUT ((NetOutput_t*)&g_outputStandIn)
 
-// What the replacement of the output engine was told.
-static uint32_t          g_notifications;
-static NetInterfaceRef_t g_lastNotified;
+// The waiting frames that the cache handed back, in order. A frame is named by
+// the cookie of its completion.
+#define MAX_FRAMES 64
+
+typedef struct FrameEvent {
+    uint64_t Cookie;
+    bool     Sent;
+    uint8_t  Link[NET_MAC_SIZE];
+    oserr_t  Status;
+} FrameEvent_t;
+
+static FrameEvent_t g_events[MAX_FRAMES];
+static uint32_t     g_eventCount;
+// Runs once, inside the next call that hands a frame back.
+static void       (*g_onFrame)(void);
+
+static void
+AddEvent(
+    const NetOutputWaitingFrame_t* frame,
+    const FrameEvent_t*            event)
+{
+    void (*onFrame)(void) = g_onFrame;
+
+    CHECK(g_eventCount < MAX_FRAMES);
+    g_events[g_eventCount] = *event;
+    g_events[g_eventCount++].Cookie = frame->Completion.Cookie;
+    g_onFrame = NULL;
+    if (onFrame != NULL) {
+        onFrame();
+    }
+}
 
 void
-NetOutputNeighborChanged(
+NetOutputSendWaiting(
     NetOutput_t*             output,
-    const NetInterfaceRef_t* interfaceRef)
+    NetOutputWaitingFrame_t* frame,
+    const uint8_t*           linkAddress)
 {
-    CHECK(output == OUTPUT && interfaceRef != NULL);
-    g_notifications++;
-    g_lastNotified = *interfaceRef;
+    FrameEvent_t event = { .Sent = true };
+
+    CHECK(output == OUTPUT);
+    memcpy(event.Link, linkAddress, NET_MAC_SIZE);
+    AddEvent(frame, &event);
+}
+
+void
+NetOutputEndWaiting(
+    NetOutput_t*             output,
+    NetOutputWaitingFrame_t* frame,
+    oserr_t                  status)
+{
+    FrameEvent_t event = { .Status = status };
+
+    CHECK(output == OUTPUT);
+    AddEvent(frame, &event);
 }
 
 typedef struct Fixture {
@@ -107,8 +150,8 @@ StartWithTimers(
     NetNeighborCacheSetup_t setup;
 
     memset(fixture, 0, sizeof(*fixture));
-    g_notifications = 0;
-    memset(&g_lastNotified, 0, sizeof(g_lastNotified));
+    g_eventCount = 0;
+    g_onFrame = NULL;
     fixture->Now = 1000 * SECOND;
     CHECK_OK(NetTimerQueueCreate(timerCapacity, &fixture->Timers));
     setup = DefaultSetup(fixture);
@@ -240,13 +283,12 @@ TestMissRetriesAndGivesUp(void)
         CHECK(fixture.Requests == i);
         CHECK(memcmp(fixture.LastLink, g_broadcastLink, NET_MAC_SIZE) == 0);
     }
-    CHECK(g_notifications == 0 && Stats(&fixture).Unanswered == 0);
+    CHECK(Stats(&fixture).Unanswered == 0);
 
     // One more retry time and the cache gives up, without another request.
     Advance(&fixture, SECOND);
     CHECK(fixture.Requests == MAX_REQUESTS);
     CHECK(Stats(&fixture).Unanswered == 1);
-    CHECK(g_notifications == 1 && NetInterfaceRefEquals(&g_lastNotified, &g_ifA));
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 1);
     CheckTimers(&fixture);
 
@@ -255,18 +297,18 @@ TestMissRetriesAndGivesUp(void)
     CHECK(fixture.Requests == MAX_REQUESTS);
 
     // After the unreachable time the entry is gone, and the address may be
-    // asked for again. Its removal is not reported.
+    // asked for again.
     Advance(&fixture, 3 * SECOND - 1);
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 1);
     Advance(&fixture, 1);
-    CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0 && g_notifications == 1);
+    CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0);
     CHECK_STATUS(OS_EINPROGRESS, Resolve(&fixture, &g_ifA, 2, &neighbor));
     CHECK(fixture.Requests == MAX_REQUESTS + 1);
     Stop(&fixture);
 }
 
-// A learned address is reachable. The output engine is told once when an
-// entry becomes reachable and again when its link address changes.
+// A learned address is reachable. An answer that nobody waited for does not
+// count as a resolved address.
 static void
 TestLearn(void)
 {
@@ -279,29 +321,28 @@ TestLearn(void)
 
     // An entry that exists is brought up to date even if it may not be added.
     Learn(&fixture, &g_ifA, 2, g_linkA, false);
-    CHECK(g_notifications == 1 && NetInterfaceRefEquals(&g_lastNotified, &g_ifA));
     CHECK(Stats(&fixture).Resolved == 1);
     CHECK_OK(Resolve(&fixture, &g_ifA, 2, &neighbor));
     CHECK(memcmp(neighbor.LinkAddress, g_linkA, NET_MAC_SIZE) == 0 && neighbor.Generation != 0);
     generation = neighbor.Generation;
     CheckTimers(&fixture);
 
-    // The same link address again is not news.
+    // The same link address again changes nothing.
     Learn(&fixture, &g_ifA, 2, g_linkA, false);
-    CHECK(g_notifications == 1 && Stats(&fixture).Resolved == 1);
+    CHECK(Stats(&fixture).Resolved == 1);
 
-    // A new link address is.
+    // A new link address replaces the old one.
     Learn(&fixture, &g_ifA, 2, g_linkB, false);
-    CHECK(g_notifications == 2 && Stats(&fixture).Resolved == 1);
+    CHECK(Stats(&fixture).Resolved == 1);
     CHECK_OK(Resolve(&fixture, &g_ifA, 2, &neighbor));
     CHECK(memcmp(neighbor.LinkAddress, g_linkB, NET_MAC_SIZE) == 0 && neighbor.Generation != generation);
 
     // An unknown sender is only added when the protocol allows it. A new
-    // entry is not reported, and needs no request.
+    // entry needs no request.
     Learn(&fixture, &g_ifA, 3, g_linkA, false);
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 1);
     Learn(&fixture, &g_ifA, 3, g_linkA, true);
-    CHECK(NetNeighborCacheGetCount(fixture.Cache) == 2 && g_notifications == 2);
+    CHECK(NetNeighborCacheGetCount(fixture.Cache) == 2);
     CHECK_OK(Resolve(&fixture, &g_ifA, 3, &neighbor));
     CHECK(memcmp(neighbor.LinkAddress, g_linkA, NET_MAC_SIZE) == 0);
     CHECK(fixture.Requests == 1 && Stats(&fixture).Resolved == 1);
@@ -359,8 +400,7 @@ TestReachableExpiry(void)
     Advance(&fixture, 1);
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0);
     CHECK(NetTimerGetCount(fixture.Timers) == 0);
-    // Forgetting a known address is not reported.
-    CHECK(g_notifications == 0 && fixture.Requests == 0);
+    CHECK(fixture.Requests == 0);
     CHECK(Stats(&fixture).Unanswered == 0 && Stats(&fixture).Refused == 0);
     Stop(&fixture);
 }
@@ -397,28 +437,28 @@ TestStaleIsChecked(void)
     CheckKnown(&fixture, &g_ifA, 2, g_linkA);
     CHECK(fixture.Requests == 1);
 
-    // The answer. No packet waited for it, so nobody is told.
+    // The answer. No packet waited for it, so it does not count as resolved.
     Learn(&fixture, &g_ifA, 2, g_linkA, false);
-    CHECK(g_notifications == 0 && Stats(&fixture).Resolved == 0);
+    CHECK(Stats(&fixture).Resolved == 0);
     CheckTimers(&fixture);
     Advance(&fixture, 60 * SECOND - 1);
     CheckKnown(&fixture, &g_ifA, 2, g_linkA);
     CHECK(fixture.Requests == 1);
 
     // The next check starts with the next use, and an answer from another link
-    // address is news.
+    // address replaces the known one.
     Advance(&fixture, 1);
     CheckKnown(&fixture, &g_ifA, 2, g_linkA);
     CHECK(fixture.Requests == 2);
     Learn(&fixture, &g_ifA, 2, g_linkB, false);
-    CHECK(g_notifications == 1 && Stats(&fixture).Resolved == 0);
+    CHECK(Stats(&fixture).Resolved == 0);
     CheckKnown(&fixture, &g_ifA, 2, g_linkB);
 
     // A stale entry that hears from its neighbor is reachable without a check.
     Advance(&fixture, 60 * SECOND);
     Learn(&fixture, &g_ifA, 2, g_linkB, false);
     CheckKnown(&fixture, &g_ifA, 2, g_linkB);
-    CHECK(fixture.Requests == 2 && g_notifications == 1);
+    CHECK(fixture.Requests == 2);
     CHECK(Stats(&fixture).Unanswered == 0);
     CheckTimers(&fixture);
     Stop(&fixture);
@@ -450,7 +490,6 @@ TestCheckWithoutAnswer(void)
     Advance(&fixture, SECOND);
     CHECK(fixture.Requests == MAX_REQUESTS && Stats(&fixture).Unanswered == 1);
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0 && NetTimerGetCount(fixture.Timers) == 0);
-    CHECK(g_notifications == 0);
 
     CHECK_STATUS(OS_EINPROGRESS, Resolve(&fixture, &g_ifA, 2, &neighbor));
     CHECK(fixture.Requests == MAX_REQUESTS + 1);
@@ -678,7 +717,6 @@ TestFlush(void)
 
     NetNeighborCacheFlushAll(fixture.Cache);
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0 && NetTimerGetCount(fixture.Timers) == 0);
-    CHECK(g_notifications == 0);
     Stop(&fixture);
 }
 
@@ -735,7 +773,7 @@ TestRequestFailures(void)
         CHECK(fixture.Requests == i + 1);
         CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0 && NetTimerGetCount(fixture.Timers) == 0);
     }
-    CHECK(Stats(&fixture).Refused == 0 && g_notifications == 0);
+    CHECK(Stats(&fixture).Refused == 0);
 
     // Every request of this entry fails. The cache still gives up after the
     // same number of tries.
@@ -747,7 +785,6 @@ TestRequestFailures(void)
     CHECK(fixture.Requests == MAX_REQUESTS && Stats(&fixture).Unanswered == 0);
     Advance(&fixture, SECOND);
     CHECK(fixture.Requests == MAX_REQUESTS && Stats(&fixture).Unanswered == 1);
-    CHECK(g_notifications == 1);
 
     // A retry whose request fails for good is a try too.
     fixture.Requests = 0;
@@ -815,7 +852,6 @@ TestNoTimer(void)
     // A new learned entry could never be forgotten.
     Learn(&fixture, &g_ifA, 3, g_linkA, true);
     CHECK(Stats(&fixture).Refused == 2 && NetNeighborCacheGetCount(fixture.Cache) == 0);
-    CHECK(g_notifications == 0);
     ReleaseTimers(&fixture, refs, count);
 
     // An entry that finds no timer when it becomes stale is removed.
@@ -826,11 +862,10 @@ TestNoTimer(void)
     count += FillTimers(&fixture, &refs[count], 2);
     NetNeighborCacheOnTimer(fixture.Cache, fixture.Now, &event);
     CHECK(Stats(&fixture).Refused == 3 && NetNeighborCacheGetCount(fixture.Cache) == 0);
-    CHECK(fixture.Requests == 1 && g_notifications == 0);
+    CHECK(fixture.Requests == 1);
     ReleaseTimers(&fixture, refs, count);
 
-    // An entry whose retry finds no timer is removed, and the senders that
-    // wait for it are told.
+    // An entry whose retry finds no timer is removed.
     CHECK_STATUS(OS_EINPROGRESS, Resolve(&fixture, &g_ifB, 4, &neighbor));
     count = FillTimers(&fixture, refs, 2);
     fixture.Now += SECOND;
@@ -839,7 +874,6 @@ TestNoTimer(void)
     NetNeighborCacheOnTimer(fixture.Cache, fixture.Now, &event);
     CHECK(fixture.Requests == 3 && Stats(&fixture).Refused == 4);
     CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0);
-    CHECK(g_notifications == 1 && NetInterfaceRefEquals(&g_lastNotified, &g_ifB));
     ReleaseTimers(&fixture, refs, count);
     Stop(&fixture);
 }
@@ -874,7 +908,7 @@ TestStaleTimerEvents(void)
     Stop(&fixture);
 }
 
-// Without an output engine nothing is told, and the cache works the same.
+// Without an output engine no frame can wait, and the cache works the same.
 static void
 TestWithoutOutput(void)
 {
@@ -892,8 +926,311 @@ TestWithoutOutput(void)
     CHECK_STATUS(OS_EINPROGRESS, Resolve(&fixture, &g_ifA, 2, &neighbor));
     Learn(&fixture, &g_ifA, 2, g_linkA, false);
     CHECK_OK(Resolve(&fixture, &g_ifA, 2, &neighbor));
-    CHECK(g_notifications == 0 && Stats(&fixture).Resolved == 1);
+    CHECK(Stats(&fixture).Resolved == 1);
     Stop(&fixture);
+}
+
+/**
+ * Frames that wait for a link address.
+ */
+
+// Asks for an address and leaves a frame with its entry. Returns the cookie of
+// the frame that had to make room, or zero.
+static uint64_t
+Queue(
+    Fixture_t*               fixture,
+    const NetInterfaceRef_t* interfaceRef,
+    uint8_t                  host,
+    uint64_t                 cookie)
+{
+    NetOutputWaitingFrame_t frame = {
+        .Packet = { .Context = 1, .Slot = 1, .Generation = cookie }, .Completion = { .Cookie = cookie }
+    };
+    NetOutputWaitingFrame_t dropped;
+    NetAddress_t            address = Address(host);
+    NetNeighbor_t           neighbor;
+
+    CHECK_STATUS(OS_EINPROGRESS, Resolve(fixture, interfaceRef, host, &neighbor));
+    CHECK_OK(NetNeighborCacheQueueFrame(fixture->Cache, interfaceRef, &address, &frame, &dropped));
+    CHECK(NetPacketRefIsValid(&dropped.Packet) == (dropped.Completion.Cookie != 0));
+    CHECK(dropped.Packet.Generation == dropped.Completion.Cookie);
+    return dropped.Completion.Cookie;
+}
+
+static void
+CheckRefusesFrame(
+    Fixture_t* fixture,
+    uint8_t    host,
+    oserr_t    status)
+{
+    NetOutputWaitingFrame_t frame = { .Completion = { .Cookie = 99 } };
+    NetOutputWaitingFrame_t dropped;
+    NetAddress_t            address = Address(host);
+
+    CHECK_STATUS(status, NetNeighborCacheQueueFrame(fixture->Cache, &g_ifA, &address, &frame, &dropped));
+    CHECK(!NetPacketRefIsValid(&dropped.Packet));
+}
+
+static void
+CheckSent(
+    uint32_t       index,
+    uint64_t       cookie,
+    const uint8_t* link)
+{
+    CHECK(index < g_eventCount && g_events[index].Sent && g_events[index].Cookie == cookie);
+    CHECK(memcmp(g_events[index].Link, link, NET_MAC_SIZE) == 0);
+}
+
+static void
+CheckEnded(
+    uint32_t index,
+    uint64_t cookie,
+    oserr_t  status)
+{
+    CHECK(index < g_eventCount && !g_events[index].Sent && g_events[index].Cookie == cookie);
+    CHECK(g_events[index].Status == status);
+}
+
+// The answer sends the frames of its entry in the order they came, once, to the
+// address that was learned. Frames of other entries keep waiting.
+static void
+TestFramesLeaveWithAnswer(void)
+{
+    Fixture_t fixture;
+
+    Start(&fixture);
+    CHECK(Queue(&fixture, &g_ifA, 2, 1) == 0);
+    CHECK(Queue(&fixture, &g_ifA, 3, 10) == 0);
+    CHECK(Queue(&fixture, &g_ifA, 2, 2) == 0);
+    CHECK(Queue(&fixture, &g_ifB, 2, 20) == 0);
+    CHECK(Queue(&fixture, &g_ifA, 2, 3) == 0);
+    CheckTimers(&fixture);
+
+    // A retry does not touch the frames.
+    Advance(&fixture, SECOND);
+    CHECK(g_eventCount == 0);
+
+    Learn(&fixture, &g_ifA, 2, g_linkA, false);
+    CHECK(g_eventCount == 3);
+    CheckSent(0, 1, g_linkA);
+    CheckSent(1, 2, g_linkA);
+    CheckSent(2, 3, g_linkA);
+    Learn(&fixture, &g_ifA, 2, g_linkB, false);
+    CHECK(g_eventCount == 3);
+
+    Learn(&fixture, &g_ifB, 2, g_linkB, false);
+    CHECK(g_eventCount == 4);
+    CheckSent(3, 20, g_linkB);
+    Learn(&fixture, &g_ifA, 3, g_linkA, false);
+    CHECK(g_eventCount == 5);
+    CheckSent(4, 10, g_linkA);
+    CheckTimers(&fixture);
+    Stop(&fixture);
+    CHECK(g_eventCount == 5);
+}
+
+// A full entry gives its oldest frame back for each new one. Every entry has
+// room for its own frames, also when all entries are full, and the records are
+// used again.
+static void
+TestFullEntryDropsOldest(void)
+{
+    Fixture_t fixture;
+    uint64_t  cookie;
+    uint32_t  round;
+    uint32_t  i;
+    uint8_t   host;
+
+    Start(&fixture);
+    for (round = 0; round < 2; round++) {
+        g_eventCount = 0;
+        for (i = 0; i < NET_NEIGHBOR_MAX_WAITING; i++) {
+            for (host = 2; host < 2 + MAX_NEIGHBORS; host++) {
+                CHECK(Queue(&fixture, &g_ifA, host, host * 100 + i) == 0);
+            }
+        }
+        CHECK(Queue(&fixture, &g_ifA, 3, 304) == 300);
+        CHECK(Queue(&fixture, &g_ifA, 3, 305) == 301);
+        CHECK(g_eventCount == 0);
+
+        for (host = 2; host < 2 + MAX_NEIGHBORS; host++) {
+            Learn(&fixture, &g_ifA, host, g_linkA, false);
+        }
+        CHECK(g_eventCount == MAX_NEIGHBORS * NET_NEIGHBOR_MAX_WAITING);
+        for (i = 0; i < g_eventCount; i++) {
+            host = (uint8_t)(2 + i / NET_NEIGHBOR_MAX_WAITING);
+            cookie = host * 100 + i % NET_NEIGHBOR_MAX_WAITING + (host == 3 ? 2 : 0);
+            CheckSent(i, cookie, g_linkA);
+        }
+        NetNeighborCacheFlushAll(fixture.Cache);
+        CHECK(g_eventCount == MAX_NEIGHBORS * NET_NEIGHBOR_MAX_WAITING);
+    }
+    Stop(&fixture);
+}
+
+// Nobody answers. The frames wait through every request and then end as
+// unreachable. A flush of an interface ends its frames the same way, and a
+// flush of the cache cancels them.
+static void
+TestFramesEndWithoutAnswer(void)
+{
+    Fixture_t fixture;
+
+    Start(&fixture);
+    CHECK(Queue(&fixture, &g_ifA, 2, 1) == 0);
+    CHECK(Queue(&fixture, &g_ifA, 2, 2) == 0);
+    AdvanceSeconds(&fixture, MAX_REQUESTS - 1);
+    CHECK(Queue(&fixture, &g_ifA, 2, 3) == 0);
+    CHECK(g_eventCount == 0);
+    Advance(&fixture, SECOND);
+    CHECK(g_eventCount == 3 && NetNeighborCacheGetCount(fixture.Cache) == 1);
+    CheckEnded(0, 1, OS_EHOSTUNREACHABLE);
+    CheckEnded(1, 2, OS_EHOSTUNREACHABLE);
+    CheckEnded(2, 3, OS_EHOSTUNREACHABLE);
+    // A late answer finds no frame.
+    Learn(&fixture, &g_ifA, 2, g_linkA, false);
+    CHECK(g_eventCount == 3);
+
+    CHECK(Queue(&fixture, &g_ifA, 3, 4) == 0);
+    CHECK(Queue(&fixture, &g_ifA, 3, 5) == 0);
+    CHECK(Queue(&fixture, &g_ifB, 3, 6) == 0);
+    NetNeighborCacheFlushInterface(fixture.Cache, &g_ifA);
+    CHECK(g_eventCount == 5);
+    CheckEnded(3, 4, OS_EHOSTUNREACHABLE);
+    CheckEnded(4, 5, OS_EHOSTUNREACHABLE);
+
+    NetNeighborCacheFlushAll(fixture.Cache);
+    CHECK(g_eventCount == 6);
+    CheckEnded(5, 6, OS_ECANCELLED);
+    Stop(&fixture);
+    CHECK(g_eventCount == 6);
+}
+
+// Only an entry that waits for its first answer takes a frame.
+static void
+TestOtherEntriesTakeNoFrame(void)
+{
+    Fixture_t               fixture;
+    NetNeighborCacheSetup_t setup;
+    NetNeighbor_t           neighbor;
+
+    Start(&fixture);
+    CheckRefusesFrame(&fixture, 2, OS_ENOENT);
+
+    Learn(&fixture, &g_ifA, 2, g_linkA, true);
+    CheckRefusesFrame(&fixture, 2, OS_ENOENT);
+    // Now 2 is stale.
+    Advance(&fixture, 60 * SECOND);
+    CheckRefusesFrame(&fixture, 2, OS_ENOENT);
+    // Its first use starts a check.
+    CheckKnown(&fixture, &g_ifA, 2, g_linkA);
+    CHECK(fixture.Requests == 1);
+    CheckRefusesFrame(&fixture, 2, OS_ENOENT);
+
+    CHECK_STATUS(OS_EINPROGRESS, Resolve(&fixture, &g_ifA, 3, &neighbor));
+    AdvanceSeconds(&fixture, MAX_REQUESTS);
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, Resolve(&fixture, &g_ifA, 3, &neighbor));
+    CheckRefusesFrame(&fixture, 3, OS_ENOENT);
+    CHECK(g_eventCount == 0);
+
+    // Without an output engine nobody could send the frame.
+    NetNeighborCacheFlushAll(fixture.Cache);
+    NetNeighborCacheDestroy(fixture.Cache);
+    setup = DefaultSetup(&fixture);
+    setup.Output = NULL;
+    CHECK_OK(NetNeighborCacheCreate(&setup, &fixture.Cache));
+    CHECK_STATUS(OS_EINPROGRESS, Resolve(&fixture, &g_ifA, 2, &neighbor));
+    CheckRefusesFrame(&fixture, 2, OS_ENOTSUPPORTED);
+    Stop(&fixture);
+    CHECK(g_eventCount == 0);
+}
+
+// Frames of an entry that loses its timer. Before the last request they end with
+// OS_EBUSY, since the host may be there. After it the host did not answer. An
+// answer that cannot be remembered still sends them.
+static void
+TestFramesWithoutTimer(void)
+{
+    Fixture_t       fixture;
+    NetTimerRef_t   refs[4];
+    NetTimerEvent_t event;
+    uint32_t        count;
+    uint32_t        round;
+
+    for (round = 0; round < 3; round++) {
+        StartWithTimers(&fixture, 2);
+        CHECK(Queue(&fixture, &g_ifA, 2, 1) == 0);
+        CHECK(Queue(&fixture, &g_ifA, 2, 2) == 0);
+        if (round == 1) {
+            AdvanceSeconds(&fixture, MAX_REQUESTS - 1);
+        }
+        fixture.Now += SECOND;
+        CHECK_OK(NetTimerPopExpired(fixture.Timers, fixture.Now, &event));
+        count = FillTimers(&fixture, refs, 2);
+        if (round == 2) {
+            Learn(&fixture, &g_ifA, 2, g_linkA, false);
+        } else {
+            NetNeighborCacheOnTimer(fixture.Cache, fixture.Now, &event);
+        }
+        CHECK(NetNeighborCacheGetCount(fixture.Cache) == 0 && g_eventCount == 2);
+        if (round == 2) {
+            CheckSent(0, 1, g_linkA);
+            CheckSent(1, 2, g_linkA);
+        } else {
+            CheckEnded(0, 1, round == 0 ? OS_EBUSY : OS_EHOSTUNREACHABLE);
+            CheckEnded(1, 2, round == 0 ? OS_EBUSY : OS_EHOSTUNREACHABLE);
+        }
+        ReleaseTimers(&fixture, refs, count);
+        Stop(&fixture);
+        CHECK(g_eventCount == 2);
+    }
+}
+
+static Fixture_t* g_flushed;
+
+static void
+FlushAllFrames(void)
+{
+    NetNeighborCacheFlushAll(g_flushed->Cache);
+}
+
+// The list is off its entry before the first frame is handed back. A flush in
+// the middle of that finds no frame, so none of them is handed back twice.
+static void
+TestFramesAreTakenFirst(void)
+{
+    Fixture_t fixture;
+    uint32_t  round;
+    uint32_t  i;
+
+    g_flushed = &fixture;
+    for (round = 0; round < 3; round++) {
+        Start(&fixture);
+        for (i = 1; i <= 3; i++) {
+            CHECK(Queue(&fixture, &g_ifA, 2, i) == 0);
+        }
+        if (round != 0) {
+            AdvanceSeconds(&fixture, MAX_REQUESTS - 1);
+        }
+        g_onFrame = FlushAllFrames;
+        if (round == 0) {
+            Learn(&fixture, &g_ifA, 2, g_linkA, false);
+        } else if (round == 1) {
+            Advance(&fixture, SECOND);
+        } else {
+            NetNeighborCacheFlushInterface(fixture.Cache, &g_ifA);
+        }
+        CHECK(g_onFrame == NULL && g_eventCount == 3);
+        for (i = 0; i < 3; i++) {
+            if (round == 0) {
+                CheckSent(i, i + 1, g_linkA);
+            } else {
+                CheckEnded(i, i + 1, OS_EHOSTUNREACHABLE);
+            }
+        }
+        Stop(&fixture);
+        CHECK(g_eventCount == 3);
+    }
 }
 
 static void
@@ -951,6 +1288,12 @@ main(void)
     TestNoTimer();
     TestStaleTimerEvents();
     TestWithoutOutput();
+    TestFramesLeaveWithAnswer();
+    TestFullEntryDropsOldest();
+    TestFramesEndWithoutAnswer();
+    TestOtherEntriesTakeNoFrame();
+    TestFramesWithoutTimer();
+    TestFramesAreTakenFirst();
     TestCreateChecks();
     printf("neighbor_test: ok\n");
     return 0;

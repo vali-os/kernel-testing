@@ -1,0 +1,5 @@
+000000191 [debug-0-1] __LogUnit: VT-d unit at fed90000, segment 0, is waiting to be started as IOMMU unit 0
+000000269 [debug-1-10] __StartWaitingUnits: IOMMU unit 0 started
+000000334 [debug-1-10] __RunWorker: the IOMMU fault worker polls the started units
+000005899 [trace-2-85] powertest: calling SystemPower(off)
+000005900 [warn-2-85] ScSystemPower: the power-off asked by memory space 78 was refused: 5

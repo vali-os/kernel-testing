@@ -409,7 +409,7 @@ __OutputStopped(const struct TestRegModel* model)
 
 // True when the HDMI encoder's video output is off as Bcm2711HdmiDisableVideo
 // leaves it: the video enable bit in the HD block is clear and the colour
-// clear bit (CLRRGB) is set. __StopFailedStart runs that step after every
+// clear bit (CLRRGB) is set. __StopOutput runs that step after every
 // failed start, whatever step failed, so every case checks it. Before the
 // start the test clears HD_VID_CTL, so CLRRGB can only come from the stop or,
 // in the cases that fail after the HDMI video start, from the start itself.
@@ -515,7 +515,7 @@ __TestFailedEnableStopsOutput(void)
 }
 
 static void
-__TestFailedStopKeepsStarting(void)
+__TestFailedStopIsRemembered(void)
 {
     struct TestRegModel       model;
     struct BcmDisplayHwConfig cfg;
@@ -531,12 +531,12 @@ __TestFailedStopKeepsStarting(void)
 
     // The HDMI video start fails after PV2 runs, and the pixel valve does not
     // stop. The stop must go on with the other steps: the scaler channel and
-    // the PHY stop, PV2 is reset, and the output stays Starting.
+    // the PHY stop, PV2 is reset, and the output is StopFailed.
     hw = __CreateReadyBackend(&model, &cfg);
     model.PvVideoStuck = true;
     TestRegModelArmFault(&model, hw, &model.Hd, HDMI5_HD_VID_CTL, 1);
     assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
-    assert(hw->OutputState == BcmDisplayOutputStarting);
+    assert(hw->OutputState == BcmDisplayOutputStopFailed);
     assert(TestRegModelLogContains(&model, "PV2 video stop (video enable bit did not clear) failed"));
     assert(TestRegModelLogContains(&model, "the scaler may still read the image"));
     assert((__Rd(&model.Scaler, HVS5_DISPCTRLX(0)) & HVS5_DISPCTRLX_ENABLE) == 0U);
@@ -552,11 +552,11 @@ __TestFailedStopKeepsStarting(void)
     TestRegModelDestroy(&model);
 
     // Without a PHY window the PHY can neither start nor stop. The rest
-    // stops and the output stays Starting.
+    // stops, and the output is StopFailed.
     hw = __CreateReadyBackend(&model, &cfg);
     hw->Config.Hdmi.Phy.Length = 0;
     assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
-    assert(hw->OutputState == BcmDisplayOutputStarting);
+    assert(hw->OutputState == BcmDisplayOutputStopFailed);
     assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 PHY power down failed"));
     assert((__Rd(&model.Scaler, HVS5_DISPCTRLX(0)) & HVS5_DISPCTRLX_ENABLE) == 0U);
     assert((__Rd(&model.Pv, PV2_CONTROL) & PV2_CONTROL_EN) == 0U);
@@ -683,7 +683,7 @@ main(void)
     __TestBusyPacketSlotGetsNoInfoFrame();
     __TestGrantedClockRatesAreLogged();
     __TestFailedEnableStopsOutput();
-    __TestFailedStopKeepsStarting();
+    __TestFailedStopIsRemembered();
     __TestDumpStateOnlyReads();
     __TestStateTextIsCutOff();
     printf("bcm2711_test: PASSED\n");

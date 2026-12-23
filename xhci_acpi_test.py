@@ -46,6 +46,8 @@ MUTATIONS = [
      '    DeviceIoWrite(registers, DWC3_GLOBAL_BASE + DWC3_GCTL_OFFSET, control, 4);\n'
      '    DEBUG("XHCI %u: DWC3 core GSNPSID', 'the identity log writes GCTL'),
     ('dwc3.c', '    *length = DWC3_XHCI_LENGTH;\n', '', 'the RP1 profile no longer limits the xHCI window'),
+    ('interrupt.c', '        XhciDevicesFailDetaches(controller);\n', '',
+     'a host error leaves a detach waiting'),
     ('interrupt.c', '                portEvent = 1;\n', '', 'a port event does not scan the ports'),
 ]
 

@@ -31,6 +31,9 @@ KINDS = {"console": ([], CONSOLE), "service": (["-DSTART_SERVICE"], SERVICE), "m
 CASE_TIMEOUT = 20
 
 READ = "__crt_client_read_message();\n"
+YIELD = "        usched_job_yield();\n"
+YIELD_BUSY = YIELD + "    } else if (errno == ENOMEM) {\n"
+YIELD_NO_BUFFER = YIELD + "    } else if (errno != ENODATA"
 ADD_CLIENT = """    if (ioset_ctrl(
             setDescriptor, IOSET_ADD,
 """
@@ -55,9 +58,12 @@ MUTATIONS = (
      "                " + READ, "                gracht_client_wait_message(GetGrachtClient(), NULL, 0);\n"),
     ("a driver does not yield on EBUSY", MODULE,
      "                " + READ, "                gracht_client_wait_message(GetGrachtClient(), NULL, 0);\n"),
-    ("the reader does not yield on EBUSY", CLIENT, "        usched_job_yield();\n", ""),
-    ("a busy client is logged", CLIENT, "        usched_job_yield();\n",
-     "        usched_job_yield();\n        ERROR(\"the client is busy\");\n"),
+    ("the reader does not yield on EBUSY", CLIENT, YIELD_BUSY, YIELD_BUSY.replace(YIELD, "")),
+    ("a busy client is logged", CLIENT, YIELD_BUSY,
+     YIELD_BUSY.replace(YIELD, YIELD + "        ERROR(\"the client is busy\");\n")),
+    ("the reader does not yield without a buffer", CLIENT, YIELD_NO_BUFFER, YIELD_NO_BUFFER.replace(YIELD, "")),
+    ("a missing buffer is logged", CLIENT, YIELD_NO_BUFFER,
+     YIELD_NO_BUFFER.replace(YIELD, YIELD + "        ERROR(\"no buffer\");\n")),
     ("an empty client is logged", CLIENT, "errno != ENODATA && errno != ENOENT", "errno != ENOENT"),
     ("the answer to a given up request is logged", CLIENT, "errno != ENODATA && errno != ENOENT", "errno != ENODATA"),
     ("a broken message is not logged", CLIENT, "errno != ENODATA && errno != ENOENT", "0"),

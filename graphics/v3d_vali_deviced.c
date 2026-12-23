@@ -343,10 +343,12 @@ sys_device_register_invocation(
 void
 sys_device_unregister_invocation(
     _In_ struct gracht_message* message,
-    _In_ const uuid_t           deviceId)
+    _In_ const uuid_t           deviceId,
+    _In_ const unsigned int     flags)
 {
     (void)message;
     (void)deviceId;
+    (void)flags;
     __Unexpected("unregister");
 }
 

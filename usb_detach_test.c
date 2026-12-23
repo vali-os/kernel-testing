@@ -14,6 +14,8 @@ static unsigned int g_waits;
 static unsigned int g_results;
 static int g_disable;
 static int g_transportFailure;
+static oserr_t g_detachStatus = OS_EOK;
+static uint32_t g_detachTimeout;
 static int g_abandons;
 static uint8_t g_detachAddress;
 static int g_errno;
@@ -23,7 +25,7 @@ int* __errno(void) { return &g_errno; }
 int gracht_client_abandon(gracht_client_t* client, struct gracht_message_context* context)
 {
     (void)context;
-    CHECK(client == GetGrachtClient() && g_transportFailure == 2);
+    CHECK(client == GetGrachtClient() && (g_transportFailure == 2 || g_transportFailure == 4));
     g_abandons++;
     return 0;
 }
@@ -88,7 +90,7 @@ ctt_usbhost_device_detach(
     CHECK(controllerDeviceId == 10);
     CHECK(hubAddress == 2 && portAddress == 3 && deviceAddress == g_detachAddress);
     g_calls++;
-    return 0;
+    return g_transportFailure == 1 ? -1 : 0;
 }
 
 // The hub and detach requests wait with a time limit. Only the waits of
@@ -114,6 +116,11 @@ gracht_client_await_timeout(
     CHECK(client == GetGrachtClient());
     CHECK(flags == GRACHT_AWAIT_ASYNC && g_calls == 1 && timeoutMs != 0);
     g_waits++;
+    g_detachTimeout = timeoutMs;
+    if (g_transportFailure == 4) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
     if (g_transportFailure == 2) {
         errno = EIO;
         return -1;
@@ -129,7 +136,10 @@ ctt_usbhost_device_detach_result(
 {
     (void)context;
     CHECK(client == GetGrachtClient() && g_waits == 1);
-    *result = OS_EOK;
+    if (g_transportFailure == 3) {
+        return -1;
+    }
+    *result = g_detachStatus;
     g_results++;
     return 0;
 }
@@ -148,14 +158,36 @@ main(void)
 
     // A device that never got an address is detached too, so an xHCI
     // controller frees the slot it set up for the first request.
-    UsbDetachDevice(10, &device);
+    CHECK(UsbDetachDevice(10, &device) == OS_EOK);
     CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);
 
     g_calls = g_waits = g_results = 0;
     device.device_address = 7;
     g_detachAddress = 7;
-    UsbDetachDevice(10, &device);
+    CHECK(UsbDetachDevice(10, &device) == OS_EOK);
     CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);
+
+    // The controller driver answers when the detach is complete, so the wait
+    // is long. Its answer goes to the caller as it is.
+    CHECK(g_detachTimeout == 20000);
+    g_calls = g_waits = g_results = 0;
+    g_detachStatus = OS_EDEVFAULT;
+    CHECK(UsbDetachDevice(10, &device) == OS_EDEVFAULT);
+    g_detachStatus = OS_EOK;
+
+    // A request that cannot be sent, a wait that fails and an answer that
+    // cannot be read prove nothing. After a time out the request is given up,
+    // so the IPC client drops an answer that comes later: its message ID is
+    // never used again.
+    for (stage = 1; stage <= 4; stage++) {
+        g_transportFailure = stage;
+        g_calls = g_waits = g_results = 0;
+        g_abandons = 0;
+        CHECK(UsbDetachDevice(10, &device) == (stage == 4 ? OS_ETIMEOUT : OS_EUNKNOWN));
+        CHECK(g_results == 0 && g_abandons == (stage == 2 || stage == 4 ? 1 : 0));
+    }
+    g_transportFailure = 0;
+    g_abandons = 0;
     for (stage = 1; stage <= 3; stage++) {
         g_transportFailure = stage;
         g_calls = g_waits = g_results = 0;

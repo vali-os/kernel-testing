@@ -12,7 +12,6 @@ void __TestExit(int code) { printf("line %d: exit(%i)\n", __LINE__, code); fflus
 int gracht_link_vali_create(struct gracht_link_vali** linkOut) { *linkOut = (struct gracht_link_vali*)0x2000; return 0; }
 void gracht_link_vali_set_listen(struct gracht_link_vali* link, int listen) { (void)link; (void)listen; }
 void gracht_link_vali_set_address(struct gracht_link_vali* link, IPCAddress_t* address) { (void)link; (void)address; }
-void gracht_link_vali_set_send_timeout(struct gracht_link_vali* link, uint32_t milliseconds) { (void)link; (void)milliseconds; }
 gracht_conn_t gracht_link_get_handle(struct gracht_link* link) { (void)link; return SERVER_IOD; }
 void gracht_server_configuration_init(gracht_server_configuration_t* config) { memset(config, 0, sizeof(*config)); }
 void gracht_server_configuration_set_aio_descriptor(gracht_server_configuration_t* config, gracht_handle_t descriptor)
@@ -24,6 +23,8 @@ int gracht_server_create(gracht_server_configuration_t* config, gracht_server_t*
 int gracht_server_add_link(gracht_server_t* server, struct gracht_link* link) { (void)server; (void)link; return 0; }
 int gracht_server_handle_event(gracht_server_t* server, gracht_conn_t handle, unsigned int events)
 { (void)server; (void)handle; (void)events; CHECK(!"a client event must not reach the server"); return 0; }
+int usched_deadline_after_us(uint64_t microseconds, struct timespec* until)
+{ (void)microseconds; (void)until; CHECK(!"the loop only pauses for requests"); return -1; }
 uuid_t GetNativeHandle(int iod) { return (uuid_t)iod; }
 
 #if defined(START_SERVICE)

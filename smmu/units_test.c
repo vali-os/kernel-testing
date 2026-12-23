@@ -64,6 +64,7 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
            strncmp(line, "ArmSMMUUnitsResolvePci:", 23) == 0 ||
            strncmp(line, "ArmSMMUUnitsGetTranslatedPciLimit:", 34) == 0 ||
            strncmp(line, "ArchIommuResolvePci:", 20) == 0 ||
+           strncmp(line, "ArchIommuGetReservedMemory:", 27) == 0 ||
            strncmp(line, "ArchIommuDiscover:", 18) == 0 ||
            strncmp(line, "DMAIOMMUBootUnits", 17) == 0 ||
            strncmp(line, "__StartWaitingUnits:", 20) == 0 ||
@@ -944,6 +945,25 @@ TestResolveRefusals(void)
     assert(g_errors == 5);
 }
 
+// No requester has memory that firmware keeps in use, as a unit with an IORT
+// RMR node for one of its stream IDs is not started (F2 of
+// docs/iommu-patch-5e.md).
+static void
+TestReservedMemoryHook(void)
+{
+    const OSDmaRequester_t  requester = { .Kind = DMA_REQUESTER_PCI, .Segment = 1, .Id = 0x0100 };
+    DMAIOMMUReservedRange_t ranges[DMA_IOMMU_MAX_FIRMWARE_RANGES];
+    uint32_t                count = 77;
+
+    __Reset();
+    assert(ArchIommuGetReservedMemory(NULL, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuGetReservedMemory(&requester, NULL, DMA_IOMMU_MAX_FIRMWARE_RANGES, &count) == OS_EINVALPARAMS);
+    assert(ArchIommuGetReservedMemory(&requester, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, NULL) == OS_EINVALPARAMS);
+    assert(count == 77 && g_errors == 3);
+    assert(ArchIommuGetReservedMemory(&requester, ranges, DMA_IOMMU_MAX_FIRMWARE_RANGES, &count) == OS_EOK);
+    assert(count == 0 && g_errors == 3);
+}
+
 // Only a started unit gives a route. Pending, skipped and failed units do not.
 static void
 TestResolveNeedsStartedUnit(void)
@@ -1383,6 +1403,7 @@ main(void)
     TestResolveStartedUnit();
     TestResolvePassesLookupErrors();
     TestResolveRefusals();
+    TestReservedMemoryHook();
     TestResolveNeedsStartedUnit();
     TestResolveWithoutIort();
     TestTranslatedRoot();

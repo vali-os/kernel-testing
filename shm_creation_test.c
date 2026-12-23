@@ -1,6 +1,8 @@
 // Exercise SHM creation rollback with real handles and deferred destruction.
 #include "../kernel/handles/handle.c"
 #include "handle_set_stubs.h"
+#include <futex.h>
+#include <limits.h>
 #include <machine.h>
 #include <mutex.h>
 #include <shm/shm.h>
@@ -26,6 +28,7 @@ static bool g_pinKernelMapping;
 static unsigned int g_pageFrees;
 static unsigned int g_mutexDestructions;
 static uuid_t g_createdHandleID;
+static unsigned int g_senderWakes;
 
 MSContextSecurity_t*
 MemorySpaceGetSecurityContext(void)
@@ -159,6 +162,22 @@ MemorySpaceUnmap(
         g_kernelMapped = false;
     }
     return OS_EOK;
+}
+
+// The only wake here is the one for senders that wait for room in an IPC ring that
+// goes away. The futex is found through the mapping of the ring, so the kernel
+// mapping must still be there.
+oserr_t
+FutexWake(
+    _In_ _Atomic(int)* futex,
+    _In_ int           count,
+    _In_ int           flags)
+{
+    assert(g_kernelMapped && "the senders are woken after the ring was unmapped");
+    assert(futex == &((streambuffer_t*)g_storage)->producer_wait_word);
+    assert(count == INT_MAX && flags == 0);
+    g_senderWakes++;
+    return OS_ENOENT;
 }
 
 void
@@ -345,6 +364,46 @@ __CheckAsyncBuffer(void)
     assert(g_live == live && g_handles.element_count == records);
 }
 
+// The end of an IPC buffer wakes the senders that wait for room in its ring,
+// once and whatever the wait word holds, as the receiver can write that word. No
+// other kind of buffer has such senders.
+static void
+__CheckSenderWake(void)
+{
+    const unsigned int otherKinds[] = { SHM_ASYNC, SHM_COMMIT };
+    streambuffer_t*    stream = (streambuffer_t*)g_storage;
+    SHMHandle_t        handle;
+    void*              buffer;
+
+    for (int word = 0; word < 2; word++) {
+        g_senderWakes = 0;
+        __CreateBuffer(SHM_IPC, &handle);
+        atomic_store(&stream->producer_wait_word, word);
+        assert(g_senderWakes == 0);
+        __DestroyBuffer(&handle);
+        assert(g_senderWakes == 1);
+    }
+
+    // Nobody is woken while a send still holds a reference on the buffer.
+    g_senderWakes = 0;
+    __CreateBuffer(SHM_IPC, &handle);
+    assert(SHMAcquireGlobalIPCBuffer(handle.ID, &buffer) == OS_EOK);
+    assert(MemorySpaceUnmap(&g_space, (vaddr_t)handle.Buffer, handle.Length) == OS_EOK);
+    assert(DestroyHandle(handle.ID) != OS_ENOENT);
+    __DrainJanitor();
+    assert(g_senderWakes == 0 && g_kernelMapped);
+    assert(ReleaseGlobalHandle(handle.ID) == OS_EOK);
+    __DrainJanitor();
+    assert(g_senderWakes == 1 && !g_kernelMapped && !g_pagesAllocated);
+
+    g_senderWakes = 0;
+    for (size_t i = 0; i < sizeof(otherKinds) / sizeof(otherKinds[0]); i++) {
+        __CreateBuffer(otherKinds[i], &handle);
+        __DestroyBuffer(&handle);
+    }
+    assert(g_senderWakes == 0);
+}
+
 int
 main(void)
 {
@@ -403,8 +462,10 @@ main(void)
     g_mapCalls = 0;
     g_failMapAt = 2;
     unmaps = g_unmapCalls;
+    g_senderWakes = 0;
     __CheckFailedCreation(&configuration, OS_EOOM);
     assert(g_unmapCalls == unmaps + 1);
+    assert(g_senderWakes == 0 && "a ring without a kernel mapping has no senders");
     g_failMapAt = 0;
 
     occupiedHandleID = CreateHandle(HandleTypeGeneric, NULL, NULL, NULL);
@@ -440,6 +501,7 @@ main(void)
     assert(g_mutexDestructions == destructors + 1);
 
     __CheckAsyncBuffer();
+    __CheckSenderWake();
 
     memset(&handle, 0xa5, sizeof(handle));
     memcpy(&saved, &handle, sizeof(saved));
@@ -465,7 +527,7 @@ main(void)
     assert(LookupHandleByPath(configuration.Key, &resolvedGlobalHandleID) == OS_ENOENT);
     hashtable_destroy(&g_handles);
     hashtable_destroy(&g_handlemappings);
-    puts("SHM creation: allocation/map/path rollback, deferred cleanup, asynchronous rings and failed-unmap preservation passed");
+    puts("SHM creation: allocation/map/path rollback, deferred cleanup, asynchronous rings, waking of waiting senders and failed-unmap preservation passed");
     return 0;
 }
 

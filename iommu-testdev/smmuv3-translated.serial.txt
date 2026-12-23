@@ -1,23 +1,20 @@
-000004244 [debug-3-72] __LogCreatedDomain: domain 1 of manager 114 on IOMMU unit FFFF8000008A6500: device addresses 0x100000-0xfffffffffff, limit 0xfffffffffff, requesters 1, devices 1, windows 2
-000004246 [debug-3-72] __LogCreatedDomain: domain 1 requester 0:0000 has hardware ID 0x0
-000004246 [debug-3-72] __LogCreatedDomain: domain 1 serves device 2
-000004252 [debug-3-72] __LogCreatedDomain: domain 2 of manager 114 on IOMMU unit FFFF8000008A6500: device addresses 0x100000-0xfffffffffff, limit 0xfffffffffff, requesters 1, devices 1, windows 2
-000004254 [debug-3-72] __LogCreatedDomain: domain 2 requester 0:0008 has hardware ID 0x8
-000004254 [debug-3-72] __LogCreatedDomain: domain 2 serves device 3
-000004258 [debug-3-72] __LogCreatedDomain: domain 3 of manager 114 on IOMMU unit FFFF8000008A6500: device addresses 0x100000-0xfffffffffff, limit 0xfffffffffff, requesters 1, devices 1, windows 2
-000004260 [debug-3-72] __LogCreatedDomain: domain 3 requester 0:0010 has hardware ID 0x10
-000004260 [debug-3-72] __LogCreatedDomain: domain 3 serves device 4
-000005065 [warn-0-142] IOMMU test device: case 1 (a mapped buffer): 64 bytes at 0x101000 went through, result 0xdead0004: PASS
-000005139 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x8000 (code 0x10, fault 1 of this domain)
-000005141 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x8004 (code 0x10, fault 2 of this domain)
-000005142 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x800c (code 0x10, fault 4 of this domain)
-000005144 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x801c (code 0x10, fault 8 of this domain)
-000005145 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x803c (code 0x10, fault 16 of this domain)
-000005147 [warn-3-72] DMA recovery: device 4 (attachment 3, generation 1) had a DMA access refused by the IOMMU
-000005370 [warn-0-142] IOMMU test device: case 2 (an address that was never mapped): 64 bytes at 0x8000 refused, result 0xdead0002: PASS
-000005458 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 permission fault at device address 0x10203c (code 0x13, fault 32 of this domain)
-000005676 [warn-0-142] IOMMU test device: case 3 (a mapping the device may only read): 64 bytes at 0x102000 refused, result 0xdead0002: PASS
-000005980 [warn-0-142] IOMMU test device: case 4 (over the end of the buffer): 16 bytes at 0x101ff8 refused, result 0xdead0002: PASS
-000006151 [warn-3-72] DMA recovery: device 4 (attachment 3, generation 1) had a DMA access refused by the IOMMU
-000006284 [warn-0-142] IOMMU test device: case 5 (the buffer after it was freed): 64 bytes at 0x101000 refused, result 0xdead0002: PASS
-000006287 [warn-0-142] IOMMU test device: PASS, 5 cases
+000003322 [debug-3-72] __LogCreatedDomain: domain 1 of manager 113 on IOMMU unit FFFF8000008A6500: device addresses 0x100000-0xfffffffffff, limit 0xfffffffffff, requesters 1, devices 1, windows 2
+000003323 [debug-3-72] __LogCreatedDomain: domain 1 requester 0:0000 has hardware ID 0x0
+000003324 [debug-3-72] __LogCreatedDomain: domain 1 serves device 2
+000003328 [debug-3-72] __LogCreatedDomain: domain 2 of manager 113 on IOMMU unit FFFF8000008A6500: device addresses 0x100000-0xfffffffffff, limit 0xfffffffffff, requesters 1, devices 1, windows 2
+000003329 [debug-3-72] __LogCreatedDomain: domain 2 requester 0:0008 has hardware ID 0x8
+000003329 [debug-3-72] __LogCreatedDomain: domain 2 serves device 3
+000003332 [debug-3-72] __LogCreatedDomain: domain 3 of manager 113 on IOMMU unit FFFF8000008A6500: device addresses 0x100000-0xfffffffffff, limit 0xfffffffffff, requesters 1, devices 1, windows 2
+000003332 [debug-3-72] __LogCreatedDomain: domain 3 requester 0:0010 has hardware ID 0x10
+000003333 [debug-3-72] __LogCreatedDomain: domain 3 serves device 4
+000004113 [warn-0-145] IOMMU test device: case 1 (a mapped buffer): 4 bytes at 0x101000 went through, result 0xdead0004: PASS
+000004163 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x8000 (code 0x10, fault 1 of this domain)
+000004166 [warn-3-72] DMA recovery: device 4 (attachment 3, generation 1) had a DMA access refused by the IOMMU
+000004415 [warn-0-145] IOMMU test device: case 2 (an address that was never mapped): 4 bytes at 0x8000 refused, result 0xdead0002: PASS
+000004468 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 permission fault at device address 0x102000 (code 0x13, fault 2 of this domain)
+000004722 [warn-0-145] IOMMU test device: case 3 (a mapping the device may only read): 4 bytes at 0x102000 refused, result 0xdead0002: PASS
+000005025 [warn-0-145] IOMMU test device: case 4 (over the end of the buffer): 8 bytes at 0x101ffc refused, result 0xdead0002: PASS
+000005076 [warn-1-6] DMAManagerReportFault: unit FFFF8000008A6500 hardware ID 16 no mapping fault at device address 0x101000 (code 0x10, fault 4 of this domain)
+000005168 [warn-3-72] DMA recovery: device 4 (attachment 3, generation 1) had a DMA access refused by the IOMMU
+000005329 [warn-0-145] IOMMU test device: case 5 (the buffer after it was freed): 4 bytes at 0x101000 refused, result 0xdead0002: PASS
+000005332 [warn-0-145] IOMMU test device: PASS, 5 cases

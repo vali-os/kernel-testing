@@ -876,6 +876,7 @@ static void __TestEndpointDirections(void)
     UsbManagerTransfer_t out = { .Type = USBTRANSFER_TYPE_BULK, .Direction = USBTRANSFER_DIRECTION_OUT,
         .MaxPacketSize = 512, .Address = { .PortAddress = 1, .DeviceAddress = 1, .EndpointAddress = 1 } };
     UsbManagerTransfer_t in = out;
+    XhciDevice_t         device = { .PortAddress = 1, .UsbAddress = 1, .State = XHCI_DEVICE_ADDRESSED };
     XhciEndpoint_t*      outEndpoint;
     XhciEndpoint_t*      inEndpoint;
 
@@ -889,6 +890,9 @@ static void __TestEndpointDirections(void)
     CHECK(XhciEndpointGetForTransfer(&controller, &out) == outEndpoint);
 
     // A reset names only the number. It goes to the halted endpoint.
+    ELEMENT_INIT(&device.Header, 0, &device);
+    list_append(&controller.Devices, &device.Header);
+    outEndpoint->Device = inEndpoint->Device = &device;
     inEndpoint->State = XHCI_ENDPOINT_HALTED;
     CHECK(XhciEndpointGet(&controller, &in.Address) == inEndpoint);
     inEndpoint->State = XHCI_ENDPOINT_UNCONFIGURED;

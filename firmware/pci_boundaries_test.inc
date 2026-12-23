@@ -216,7 +216,7 @@ __PublicationLifetime(void)
     CHECK(descendant != NULL);
     descendant->Length = sizeof(*descendant);
     descendant->ParentId = endpointId;
-    CHECK(DmDeviceCreate(descendant, 0, &descendantId) == OS_EOK);
+    CHECK(DmDeviceCreate(descendant, 0, 0, &descendantId) == OS_EOK);
     releases = g_releases;
     CHECK(PciHostDestroy(host) == OS_EBUSY);
     CHECK(g_releases == releases && endpoint->DeviceId == endpointId);

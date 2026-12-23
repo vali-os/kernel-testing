@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Regulator and SD host decoders: a synthetic fixture checked node by node,
+# Regulator and SD host decoders and the "ddc" entries of a dependency plan: a
+# synthetic fixture checked node by node,
 # and every bundled Raspberry Pi 4 and 5 tree compared with its expected
 # decoding in supply_expected/. Run with --update to rewrite the expected
 # files after a reviewed change, and with --mutation-check to make sure the
@@ -127,6 +128,41 @@ mutations = {
     "plan-gpio-only-gpios": ("services/deviced/firmware/bindings/dependencies.c",
                              "    return !strcmp(name, \"gpios\") || (length > 6 && !strcmp(name + length - 6, \"-gpios\"));",
                              "    return !strcmp(name, \"gpios\");"),
+    # The I2C controller that a device's own node names in "ddc".
+    "plan-ddc-not-planned": ("services/deviced/firmware/bindings/dependencies.c",
+                             "    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &ldeps);\n", "    status = OS_EOK;\n"),
+    "plan-ddc-not-planned-locally": ("services/deviced/firmware/bindings/dependencies.c",
+                                     "    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &result);\n", "    status = OS_EOK;\n"),
+    "plan-ddc-of-parent-planned": ("services/deviced/firmware/bindings/dependencies.c",
+                                   "    // The \"ddc\" of the device's own node only.",
+                                   "    if (FdtTreeParent(tree, node) != NULL) {\n"
+                                   "        (void)__PlatformDdc(tree, FdtTreeParent(tree, node), &ldeps);\n    }\n"
+                                   "    // The \"ddc\" of the device's own node only."),
+    "plan-handle-length-unchecked": ("services/deviced/firmware/bindings/dependencies.c",
+                                     "    if (length != 4) {\n        FDT_DECODE_ERROR(\"__PlatformSingleHandle",
+                                     "    if (length < 4) {\n        FDT_DECODE_ERROR(\"__PlatformSingleHandle"),
+    "plan-handle-short-accepted": ("services/deviced/firmware/bindings/dependencies.c",
+                                   "    if (length != 4) {\n        FDT_DECODE_ERROR(\"__PlatformSingleHandle",
+                                   "    if (length > 4) {\n        FDT_DECODE_ERROR(\"__PlatformSingleHandle"),
+    "plan-ddc-bad-handle-ignored": ("services/deviced/firmware/bindings/dependencies.c",
+                                    "&controller);\n    if (status != OS_EOK) {\n        return status;",
+                                    "&controller);\n    if (status != OS_EOK) {\n        return OS_EOK;"),
+    "plan-ddc-self-entry": ("services/deviced/firmware/bindings/dependencies.c",
+                            "    if (controller.NodeOffset == device->NodeOffset) {", "    if (0) {"),
+    "plan-ddc-wrong-kind": ("services/deviced/firmware/bindings/dependencies.c",
+                            "{ .Kind = FdtPlatformI2c, .Property = \"ddc\" }",
+                            "{ .Kind = FdtPlatformGpio, .Property = \"ddc\" }"),
+    "plan-ddc-no-consumer": ("services/deviced/firmware/bindings/dependencies.c",
+                             "    dependency.NodeOffset = controller.NodeOffset;\n    dependency.Consumer = device->NodeOffset;\n",
+                             "    dependency.NodeOffset = controller.NodeOffset;\n"),
+    "plan-ddc-full-plan-ignored": ("services/deviced/firmware/bindings/dependencies.c",
+                                   "                         device->NodeOffset, controller.NodeOffset, status);\n        return status;",
+                                   "                         device->NodeOffset, controller.NodeOffset, status);\n        return OS_EOK;"),
+    "plan-ddc-after-gpio-lines": ("services/deviced/firmware/bindings/dependencies.c",
+                                  "    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &ldeps);\n",
+                                  "    status = __PlatformGpioLines(tree, FdtTreeNode(tree, node), &ldeps);\n"
+                                  "    if (status != OS_EOK) {\n        return status;\n    }\n"
+                                  "    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &ldeps);\n"),
     "regulator-accept-anything": ("services/deviced/firmware/bindings/regulators.c",
                                   "                         node->Name, name);\n        return OS_ENOTSUPPORTED;",
                                   "                         node->Name, name);\n        continue;"),
@@ -143,6 +179,10 @@ PYTHON
     for mutation in sd-allow-contradiction sd-width-absent-filled-in sd-ignore-function sd-disabled-function \
                     sd-second-line sd-hs400-property-ignored sd-strobe-property-ignored plan-gpio-line-unchecked \
                     plan-gpio-empty-property plan-gpio-flags-lost plan-gpio-one-entry plan-gpio-only-gpios \
+                    plan-ddc-not-planned plan-ddc-not-planned-locally plan-ddc-of-parent-planned \
+                    plan-handle-length-unchecked plan-handle-short-accepted plan-ddc-bad-handle-ignored \
+                    plan-ddc-self-entry plan-ddc-wrong-kind plan-ddc-no-consumer plan-ddc-full-plan-ignored \
+                    plan-ddc-after-gpio-lines \
                     regulator-accept-anything regulator-flag-polarity; do
         case "$mutation" in
             sd-*) macro=BINDING_SOURCE ;;

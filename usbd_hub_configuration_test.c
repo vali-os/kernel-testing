@@ -2,6 +2,7 @@
 // and the depth usbd tells a SuperSpeed hub (SET_HUB_DEPTH).
 #include "../services/usbd/hubs.c"
 #include "../librt/libds/hashtable.c"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -40,6 +41,10 @@ static uint8_t g_depth;
 static uint8_t g_depthAddress;
 static enum USBTransferCode g_depthCode = USBTRANSFERCODE_SUCCESS;
 static int g_errorLines;
+// The requests usbd gave up, and whether the controller driver answers at all.
+static int g_abandoned;
+static bool g_neverAnswers;
+static char g_errorText[256];
 
 UsbController_t*
 UsbCoreControllerGet(uuid_t deviceId)
@@ -68,14 +73,41 @@ ctt_usbhost_configure_hub(
     return g_failure == 1 ? -1 : 0;
 }
 
+// The wait must have a limit of 5 seconds. A failure of 2 is a wait that fails
+// for another reason, and a failure of 6 an answer that is an error of the link.
 int
-gracht_client_await(
+gracht_client_await_timeout(
     gracht_client_t* client,
     struct gracht_message_context* context,
-    unsigned int flags)
+    unsigned int flags,
+    uint32_t timeoutMs)
 {
-    CHECK(g_step++ == 1 && flags == GRACHT_AWAIT_ASYNC);
+    CHECK(g_step++ == 1 && flags == GRACHT_AWAIT_ASYNC && timeoutMs == 5000);
+    if (g_neverAnswers) {
+        g_errno = ETIMEDOUT;
+        return -1;
+    }
+    g_errno = ENOMEM;
     return g_failure == 2 ? -1 : 0;
+}
+
+int
+gracht_client_get_status(
+    gracht_client_t* client,
+    struct gracht_message_context* context)
+{
+    CHECK(g_step == 2 && g_abandoned == 0);
+    return g_failure == 6 ? GRACHT_MESSAGE_ERROR : GRACHT_MESSAGE_COMPLETED;
+}
+
+int
+gracht_client_abandon(
+    gracht_client_t* client,
+    struct gracht_message_context* context)
+{
+    CHECK(g_step == 2);
+    g_abandoned++;
+    return 0;
 }
 
 int
@@ -115,8 +147,13 @@ UsbExecutePacket(
 void
 OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
+    va_list arguments;
+
     if (level == OSSYSLOGLEVEL_ERROR) {
         g_errorLines++;
+        va_start(arguments, format);
+        vsnprintf(g_errorText, sizeof(g_errorText), format, arguments);
+        va_end(arguments);
     }
 }
 
@@ -147,6 +184,7 @@ __RegisterBehind(
     device->Base.speed = (uint8_t)speed;
 
     g_step = 0;
+    g_abandoned = 0;
     g_failure = 0;
     g_result = OS_EOK;
     g_hubAddress = address;
@@ -203,6 +241,14 @@ __TestDepth(void)
     CHECK(g_depthRequests == 0 && g_step == 0 && UsbCoreHubsGet(46) == NULL && g_errorLines == 1);
     __RemoveChain();
 
+    // The hubs are pulled and plugged in again the other way round. Each one is a
+    // new device and is told where it sits now.
+    CHECK(__RegisterBehind(10, 43, 6, USBSPEED_SUPER, 4) == OS_EOK);
+    CHECK(g_depthRequests == 1 && g_depth == 0 && g_depthAddress == 6);
+    CHECK(__RegisterBehind(43, 44, 5, USBSPEED_SUPER, 4) == OS_EOK);
+    CHECK(g_depthRequests == 1 && g_depth == 1 && g_depthAddress == 5);
+    __RemoveChain();
+
     // A hub at 10 Gbit/s gets its depth like one at 5 Gbit/s.
     CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER_PLUS, 4) == OS_EOK && g_depthRequests == 1 && g_depth == 0);
     __RemoveChain();
@@ -243,6 +289,30 @@ __TestDepth(void)
          "and more than 15 ports refuse the hub passed");
 }
 
+// The controller driver never answers. The wait ends after its limit, the
+// request is given up so a late answer is dropped, the record of the hub is
+// removed, and no depth is sent. The hub can be registered again afterwards.
+static void
+__TestNoAnswer(void)
+{
+    struct UsbHub root = { .DeviceId = 10, .ParentHubDeviceId = 10, .ControllerDeviceId = 10 };
+
+    hashtable_set(&g_hubs, &root);
+    g_neverAnswers = true;
+    g_errorLines = 0;
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER, 4) == OS_ETIMEOUT);
+    CHECK(g_step == 2 && g_abandoned == 1 && g_depthRequests == 0);
+    CHECK(UsbCoreHubsGet(41) == NULL && UsbCoreHubsGet(10) != NULL);
+    CHECK(g_errorLines == 1 && strstr(g_errorText, "the controller driver did not answer in time") != NULL);
+
+    g_neverAnswers = false;
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER, 4) == OS_EOK);
+    CHECK(g_abandoned == 0 && g_depthRequests == 1 && UsbCoreHubsGet(41) != NULL);
+    __RemoveChain();
+    hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 10 });
+    puts("USB hub registration: a controller driver that never answers ends the wait after 5 seconds passed");
+}
+
 int
 main(void)
 {
@@ -255,13 +325,16 @@ main(void)
     parent.Ports[0] = &port;
     UsbCoreHubsInitialize();
     hashtable_set(&g_hubs, &parent);
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 7; i++) {
         g_step = 0;
+        g_abandoned = 0;
         g_failure = i;
         g_result = i == 4 ? OS_ETIMEOUT : i == 5 ? OS_EDEVFAULT : OS_EOK;
         status = UsbCoreHubsRegisterAndConfigure(10, 41, 343, 4, 0x44);
-        CHECK(status == (i == 0 ? OS_EOK : i < 4 ? OS_EUNKNOWN : g_result));
-        CHECK(g_step == (i > 0 && i < 4 ? i : 3));
+        CHECK(status == (i == 0 ? OS_EOK : i < 4 || i == 6 ? OS_EUNKNOWN : g_result));
+        CHECK(g_step == (i > 0 && i < 4 ? i : i == 6 ? 2 : 3));
+        // Only a request without a usable answer is given up.
+        CHECK(g_abandoned == (i == 2 || i == 6 ? 1 : 0));
         CHECK((UsbCoreHubsGet(41) != NULL) == (i == 0));
         CHECK(UsbCoreHubsGet(10) != NULL);
         hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 41 });
@@ -273,6 +346,7 @@ main(void)
     hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 10 });
     device.Base.device_address = 5;
     __TestDepth();
+    __TestNoAnswer();
     hashtable_destroy(&g_hubs);
     puts("USB hub registration: command result, transport errors and rollback passed");
     return 0;

@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <string.h>
 #include <sys/un.h>
+#include "lock.h"
 #include "transport.h"
 
 // Largest message on the test connections, in bytes.
@@ -123,6 +124,8 @@ DisplayHostAuthenticate(
 {
     const struct gracht_security_context* security;
 
+    // The caller is read with the lock held, as the binding is.
+    assert(DisplayTestLockHeld());
     security = gracht_server_get_security_context(message);
     if (security == NULL || security->source != GRACHT_SECURITY_KERNEL) {
         return OS_EPERMISSIONS;

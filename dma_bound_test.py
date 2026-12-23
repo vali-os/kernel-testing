@@ -26,6 +26,11 @@ void TestDmaWarning(const char*, ...) __attribute__((format(printf, 1, 2)));
 #undef WARNING
 #define WARNING(...) TestDmaWarning(__VA_ARGS__)
 #endif
+#ifdef DMA_DEBUG_LOG_TEST
+void TestDmaDebug(const char*, ...) __attribute__((format(printf, 1, 2)));
+#undef DEBUG
+#define DEBUG(...) TestDmaDebug(__VA_ARGS__)
+#endif
 """
     shims["mutex.h"] = """#pragma once
 #include <assert.h>

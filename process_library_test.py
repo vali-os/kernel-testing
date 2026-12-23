@@ -66,10 +66,11 @@ MUTATIONS = {
         'server', PROCESS, '    *handleOut     = HANDLE_INVALID;\n    *entryPointOut = 0;\n', ''),
     'a failed dlopen returns the handle of the reply': (
         'client', CLIENT,
-        '        free(element.references);\n        OsErrToErrNo(oserr);\n        return HANDLE_INVALID;',
-        '        free(element.references);\n        OsErrToErrNo(oserr);\n        return handle;'),
+        '    if (oserr == OS_EOK) {\n        *handleOut       = (Handle_t)handle;\n'
+        '        *entryAddressOut = entryAddress;\n    }\n    return oserr;',
+        '    *handleOut       = (Handle_t)handle;\n    *entryAddressOut = entryAddress;\n    return OS_EOK;'),
     'a reply without a handle counts as a loaded library': (
-        'client', CLIENT, '    if (oserr == OS_EOK && handle == HANDLE_INVALID) {', '    if (false) {'),
+        'client', CLIENT, '    if (oserr == OS_EOK && (Handle_t)handle == HANDLE_INVALID) {', '    if (false) {'),
     'a failed dlopen keeps the library table locked': (
         'client', CLIENT,
         '    if (oserr != OS_EOK) {\n        MutexUnlock(&g_librariesLock);\n', '    if (oserr != OS_EOK) {\n'),
@@ -89,15 +90,16 @@ MUTATIONS = {
         'client', CLIENT,
         "    if (SharedObject == NULL || SharedObject[0] == '\\0') {", '    if (SharedObject == NULL) {'),
     'an unloaded library stays in the library table': (
-        'client', CLIENT, '        if (status == OS_EOK) {\n            path ', '        if (false) {\n            path '),
+        'client', CLIENT, '        if (requestStatus != OS_EOK || status == OS_EOK) {\n            path ',
+        '        if (false) {\n            path '),
     'dlsym passes RTLD_DEFAULT on as an invalid handle': (
         'client', DLFCN, '    if (handle == RTLD_DEFAULT) {', '    if (false) {'),
     'the global handle needs a loaded library': (
         'client', CLIENT, '    if (handle != HANDLE_GLOBAL && !g_initialized) {', '    if (!g_initialized) {'),
     'the address of a failed lookup is returned': (
         'client', CLIENT,
-        '    if (oserr != OS_EOK) {\n        return NULL;\n    }\n    return (void*)functionAddress;',
-        '    return (void*)functionAddress;'),
+        '    if (oserr == OS_EOK) {\n        *addressOut = address;\n    }\n    return oserr;',
+        '    *addressOut = address;\n    return OS_EOK;'),
 }
 
 parser = argparse.ArgumentParser(description=__doc__)

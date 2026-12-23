@@ -69,6 +69,9 @@ extern unsigned int g_v3dValiLogErrors;
 #define __ODD_HEIGHT 20U
 #define __ODD_STRIDE 448U
 
+// A list number other than that of a new test backend.
+#define __OTHER_LIST_NUMBER 40U
+
 /** Whether the get_device reply is changed into that of an older module. */
 enum __DeviceReply {
     __DeviceReplyAsSent,
@@ -981,6 +984,7 @@ __TestOtherOutputDropped(void)
     state = (struct DisplayState) {
         .Kind = DisplayStateImage,
         .Mode = 0,
+        .ListNumber = DISPLAY_TEST_LIST_NUMBER(1),
         .Image = { .Slot = image->Slot, .Generation = image->Generation, .Type = image->Type }
     };
     assert(DisplayStateApply(fixture.Service, &caller, &session, 1, &state) == OS_EOK);
@@ -1336,6 +1340,38 @@ __TestReleaseDropsEvents(void)
     __Stop(&fixture);
 }
 
+/**
+ * apply_state sends the list number that open read with the mode. When the list
+ * of the output changed since then, the service refuses the state, and the
+ * client gives that answer to the caller and logs it.
+ */
+static void
+__TestListChanged(void)
+{
+    struct DisplayTestFixture      fixture;
+    struct vali_display*           display;
+    struct vali_display_image_info info;
+    uint32_t                       image;
+    unsigned int                   errors;
+
+    __Start(&fixture, "mesa-list");
+    fixture.Backend.Outputs[0].ListNumber = __OTHER_LIST_NUMBER;
+    display = __Open(&fixture);
+    image = __Create(display, &info);
+    assert(vali_display_apply_state(display, image, __After(__ANSWER_NS)) == OS_EOK);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, image);
+
+    fixture.Backend.Outputs[0].ListNumber = __OTHER_LIST_NUMBER + 1;
+    errors = g_v3dValiLogErrors;
+    assert(vali_display_apply_state(display, image, __After(__ANSWER_NS)) == OS_ENOENT);
+    assert(g_v3dValiLogErrors == errors + 1);
+    assert(fixture.Backend.ApplyCalls == 1);
+
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
 int
 main(void)
 {
@@ -1366,6 +1402,7 @@ main(void)
     __TestCloseDeadline();
     __TestCloseFails();
     __TestReleaseDropsEvents();
+    __TestListChanged();
     puts("display mesa client: open, images, attach, presents, events, lost replies, deadlines and close passed");
     return 0;
 }

@@ -426,6 +426,11 @@ def run_mutations(output):
          "    *policyOut = SHMDeviceCacheCoherent;\n    for (node = device"),
         ("accept a missing PCI requester", BACKEND / "hooks.c",
          "if (requester == NULL || routeOut == NULL) {", "if (routeOut == NULL) {"),
+        ("report no number of firmware ranges", BACKEND / "hooks.c",
+         "    *countOut = 0;\n", ""),
+        ("accept a missing list for firmware ranges", BACKEND / "hooks.c",
+         "if (requester == NULL || ranges == NULL || countOut == NULL) {",
+         "if (requester == NULL || countOut == NULL) {"),
     )
     for mutation in mutations:
         with tempfile.TemporaryDirectory(prefix="vali-bcm2712-mut-") as directory:

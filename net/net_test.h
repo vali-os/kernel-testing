@@ -50,8 +50,8 @@
 #endif
 
 // Run single steps of a work source by hand, the way the scheduler calls it
-// (see util/scheduler.h). A part of the stack fills in its source, for example
-// NetOutputGetWorkSource, and a test steps that source with these.
+// (see util/scheduler.h). A part of the stack fills in its source, and a test
+// steps that source with these.
 static inline bool
 NetTestHasWork(
     const NetSchedulerSource_t* source,
@@ -66,13 +66,6 @@ NetTestRunOne(
     uint64_t                    now)
 {
     source->RunOne(source->Context, now);
-}
-
-static inline uint64_t
-NetTestNextDeadline(
-    const NetSchedulerSource_t* source)
-{
-    return source->NextDeadline(source->Context);
 }
 
 // Small deterministic generator, so a failing sequence can be replayed from its seed.

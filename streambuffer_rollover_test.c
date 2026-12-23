@@ -131,6 +131,7 @@ oserr_t dswait(OSFutexParameters_t* parameters, OSAsyncContext_t* context)
     switch (g_waitMode) {
         case WAIT_MODE_TIMEOUT:
             g_waits++;
+            g_lastWaitWord = parameters->Futex0;
             return OS_ETIMEOUT;
         case WAIT_MODE_HOOK:
             return __HookWait(parameters);
@@ -1130,8 +1131,32 @@ enum wait_site {
     // A writer with STREAMBUFFER_ALLOW_PARTIAL that writes 2 bytes, then waits
     // for room for the last 2.
     WAIT_SITE_STREAM_OUT_PARTIAL,
-    WAIT_SITE_WRITE_PACKET_START
+    WAIT_SITE_WRITE_PACKET_START,
+    // A writer that never waits in the packet start call, but in
+    // streambuffer_wait_packet_room between its tries, as the kernel does.
+    WAIT_SITE_PACKET_ROOM
 };
+
+// Starts a packet the way the kernel does for an IPC send. Returns the payload
+// length, or 0 when the ring never takes the packet.
+static size_t
+__StartPacketWithRoomWait(streambuffer_t* stream, size_t length, streambuffer_packet_ctx_t* packet)
+{
+    size_t  result;
+    oserr_t status;
+
+    for (;;) {
+        result = streambuffer_write_packet_start(stream, length, &g_options, packet);
+        if (result != 0) {
+            return result;
+        }
+        status = streambuffer_wait_packet_room(stream, length, &g_block);
+        if (status != OS_EOK && status != OS_EINTERRUPTED) {
+            assert(status == OS_EINVALPARAMS);
+            return 0;
+        }
+    }
+}
 
 // A blocking partial write of 4 bytes into a ring with 2 bytes of room. It
 // writes 2 bytes and waits, and hook runs in that wait. When it returns, the
@@ -1208,7 +1233,12 @@ __RunWaitSite(enum wait_site site, void (*hook)(void))
             streambuffer_write_packet_end(&packet);
         }
         g_waitMode = WAIT_MODE_HOOK;
-        if ((result = streambuffer_write_packet_start(g_stream, sizeof(g_hookData), &g_block, &packet)) != 0) {
+        if (site == WAIT_SITE_PACKET_ROOM) {
+            result = __StartPacketWithRoomWait(g_stream, sizeof(g_hookData), &packet);
+        } else {
+            result = streambuffer_write_packet_start(g_stream, sizeof(g_hookData), &g_block, &packet);
+        }
+        if (result != 0) {
             streambuffer_write_packet_data(g_hookData, sizeof(g_hookData), &packet);
             streambuffer_write_packet_end(&packet);
         }
@@ -1246,6 +1276,81 @@ __CheckWakeBeforeSleep(void)
     assert(__RunWaitSite(WAIT_SITE_WRITE_PACKET_START, __HookEnd) == 0);
     assert(__RunWaitSite(WAIT_SITE_WRITE_PACKET_START, __HookReadPacket) == sizeof(g_hookData));
     assert(__RunWaitSite(WAIT_SITE_WRITE_PACKET_START, __HookReadPacketThenAnnounce) == sizeof(g_hookData));
+
+    assert(__RunWaitSite(WAIT_SITE_PACKET_ROOM, __HookEnd) == 0);
+    assert(__RunWaitSite(WAIT_SITE_PACKET_ROOM, __HookReadPacket) == sizeof(g_hookData));
+    assert(__RunWaitSite(WAIT_SITE_PACKET_ROOM, __HookReadPacketThenAnnounce) == sizeof(g_hookData));
+}
+
+// Waits for room for a packet and checks the result. The call must wait
+// expectedWaits times on the word of the writers, set only its sleeper bit, and
+// change nothing else in the stream.
+static void
+__ExpectPacketRoom(size_t length, oserr_t expected, unsigned int expectedWaits)
+{
+    static unsigned char before[sizeof(streambuffer_t) + CAPACITY];
+    static unsigned char after[sizeof(streambuffer_t) + CAPACITY];
+
+    memcpy(before, g_stream, sizeof(before));
+    g_waits = 0;
+    g_lastWaitWord = NULL;
+    assert(streambuffer_wait_packet_room(g_stream, length, &g_block) == expected);
+    assert(g_waits == expectedWaits);
+    assert(g_lastWaitWord == (expectedWaits != 0 ? &g_stream->producer_wait_word : NULL));
+
+    ((streambuffer_t*)before)->producer_wait_word |= expectedWaits != 0 ? 1 : 0;
+    memcpy(after, g_stream, sizeof(after));
+    assert(memcmp(before, after, sizeof(before)) == 0);
+}
+
+// streambuffer_wait_packet_room waits once when there is no room, and never when
+// there is room or when the ring refuses the packet for good. start is the index
+// of the first packet, so the checks run with and without counter rollover.
+static void
+__CheckPacketRoom(unsigned int start)
+{
+    static unsigned char      fill[CAPACITY];
+    streambuffer_packet_ctx_t packet;
+    const size_t              largest = CAPACITY - sizeof(size_t);
+
+    // A wait that is not expected fails the test.
+    g_waitMode = WAIT_MODE_FORBIDDEN;
+    __ResetWith(start, 0);
+    __ExpectPacketRoom(1, OS_EOK, 0);
+    __ExpectPacketRoom(largest, OS_EOK, 0);
+
+    // These packets never fit, also not in an empty ring.
+    __ExpectPacketRoom(0, OS_EINVALPARAMS, 0);
+    __ExpectPacketRoom(largest + 1, OS_EINVALPARAMS, 0);
+    __ExpectPacketRoom(SIZE_MAX, OS_EINVALPARAMS, 0);
+
+    // One packet leaves room for exactly 10 more payload bytes. The room counts
+    // the header of the next packet.
+    assert(streambuffer_write_packet_start(g_stream, largest - sizeof(size_t) - 10, &g_options, &packet) != 0);
+    streambuffer_write_packet_data(fill, largest - sizeof(size_t) - 10, &packet);
+    streambuffer_write_packet_end(&packet);
+    __ExpectPacketRoom(10, OS_EOK, 0);
+    g_waitMode = WAIT_MODE_TIMEOUT;
+    __ExpectPacketRoom(11, OS_ETIMEOUT, 1);
+    __ExpectPacketRoom(largest, OS_ETIMEOUT, 1);
+
+    // Null options wait without a deadline.
+    g_waits = 0;
+    assert(streambuffer_wait_packet_room(g_stream, 11, NULL) == OS_ETIMEOUT && g_waits == 1);
+
+    // A stream that is ended or disabled takes no packet, full or not.
+    g_waitMode = WAIT_MODE_FORBIDDEN;
+    streambuffer_end(g_stream);
+    __ExpectPacketRoom(10, OS_EINVALPARAMS, 0);
+    __ExpectPacketRoom(11, OS_EINVALPARAMS, 0);
+    __ResetWith(start, STREAMBUFFER_DISABLED);
+    __ExpectPacketRoom(1, OS_EINVALPARAMS, 0);
+
+    // A ring smaller than a packet header takes no packet at all.
+    __ResetWith(0, 0);
+    g_stream->capacity = sizeof(size_t) - 1;
+    __ExpectPacketRoom(1, OS_EINVALPARAMS, 0);
+    __ResetWith(0, 0);
 }
 
 // Thread checks. A small pipe with one reader and one writer, and sleeps on a
@@ -1426,6 +1531,55 @@ __CheckThreads(void)
     free(g_pipe);
 }
 
+// Several writers share a ring that holds two packets, and wait for room as the
+// kernel does. Every packet must arrive once, and no writer may sleep forever.
+#define ROOM_WRITERS 3
+#define ROOM_PACKETS 5000
+
+static streambuffer_t* g_roomRing;
+
+static void*
+__RoomWriter(void* argument)
+{
+    unsigned int              value = (unsigned int)(uintptr_t)argument * ROOM_PACKETS;
+    unsigned int              last = value + ROOM_PACKETS;
+    streambuffer_packet_ctx_t packet;
+
+    for (; value < last; value++) {
+        assert(__StartPacketWithRoomWait(g_roomRing, sizeof(value), &packet) == sizeof(value));
+        streambuffer_write_packet_data(&value, sizeof(value), &packet);
+        streambuffer_write_packet_end(&packet);
+    }
+    return NULL;
+}
+
+static void
+__CheckRoomThreads(void)
+{
+    static unsigned char      seen[ROOM_WRITERS * ROOM_PACKETS];
+    pthread_t                 writers[ROOM_WRITERS];
+    streambuffer_packet_ctx_t packet;
+    unsigned int              value;
+    int                       i;
+
+    assert(streambuffer_create(2 * (sizeof(size_t) + sizeof(value)), STREAMBUFFER_MULTIPLE_WRITERS, &g_roomRing) == OS_EOK);
+    g_waitMode = WAIT_MODE_HOST_FUTEX;
+    for (i = 0; i < ROOM_WRITERS; i++) {
+        assert(pthread_create(&writers[i], NULL, __RoomWriter, (void*)(uintptr_t)i) == 0);
+    }
+    for (i = 0; i < ROOM_WRITERS * ROOM_PACKETS; i++) {
+        assert(streambuffer_read_packet_start(g_roomRing, &g_block, &packet) == sizeof(value));
+        streambuffer_read_packet_data(&value, sizeof(value), &packet);
+        streambuffer_read_packet_end(&packet);
+        assert(value < sizeof(seen) && seen[value]++ == 0);
+    }
+    for (i = 0; i < ROOM_WRITERS; i++) {
+        assert(pthread_join(writers[i], NULL) == 0);
+    }
+    g_waitMode = WAIT_MODE_FORBIDDEN;
+    free(g_roomRing);
+}
+
 // A writer sends a pattern many times the size of a small pipe with blocking
 // partial writes of changing sizes. A reader takes it with blocking partial
 // reads of other sizes. Every byte must arrive once and in order.
@@ -1575,14 +1729,17 @@ main(int argc, char** argv)
     __CheckPacketLengths((UINT_MAX / CAPACITY) * CAPACITY - 3);
     __CheckReusedHeader();
     __CheckWakeBeforeSleep();
+    __CheckPacketRoom(CAPACITY * 3 - 10);
+    __CheckPacketRoom((UINT_MAX / CAPACITY) * CAPACITY - 10);
     __CheckThreads();
+    __CheckRoomThreads();
     __CheckPartialThreads();
     if (packetContention) {
         __CheckConcurrentPackets();
     }
     free(g_stream);
     printf("Streambuffers: rollover, framing, peeks, spans, full/empty, truncation, deadlines, stream spans, "
-           "consume and commit, wait words, ended streams, partial writes, null options, packet lengths, reused headers, wakes before sleep and sleeping threads passed%s\n",
+           "consume and commit, wait words, ended streams, partial writes, null options, packet lengths, reused headers, wakes before sleep, packet room and sleeping threads passed%s\n",
            packetContention ? ", with 20000 concurrent packets" : ", without the concurrent packets");
     return 0;
 }

@@ -2,23 +2,36 @@
 """Run the host tests of the port handling of the USB hub driver, and with
 --mutation-check make sure they catch the regressions listed below.
 
-Two programs are built:
+These programs are built:
 
   hub_port          testing/hub_port_test.c. It runs the hub driver's own
                     files (modules/serial/usb/hub) against a model of a hub
                     port: the status words of USB 2 and SuperSpeed hubs, the
-                    reset with its warm reset, the change bits, the disable
-                    of a port and what the USB stack is told.
+                    reset with its warm reset, the change bits, an
+                    over-current, the disable of a port, what the USB stack
+                    is told and the end of a hub.
+  hub_events        testing/hub_events_test.c with the driver's events.c: the
+                    job that handles status changes, and the recovery of a
+                    stalled status endpoint.
+  hub_removal       testing/hub_removal_test.c with all files of the driver: the
+                    life of a hub with the jobs of the driver, and a removal
+                    in each of their waits.
   usbd_port_error   testing/usbd_port_error_test.c with usbd's port_event.c:
                     a port that its hub gave up counts as empty.
   usbd_hub          testing/usbd_hub_configuration_test.c with usbd's hubs.c,
                     which testing/usb_controller_cleanup_test.sh builds as
-                    well: the registration of a hub and the depth usbd tells
-                    a SuperSpeed hub.
+                    well: the registration of a hub, the limit of the wait
+                    for the controller driver and the depth usbd tells a
+                    SuperSpeed hub.
+  usb_registration  testing/usb_registration_test.c with libddk's
+                    services/usb.c, which
+                    testing/usb_controller_cleanup_test.sh builds as well: the
+                    limit of the hub driver's wait for usbd, and when the hub
+                    is unregistered after a failure.
 
 With --mutation-check, each mutation must make its program fail with a check
 line or a sanitizer report. The working tree is never changed: the hub
-driver, usbd and the test sources are copied to a temporary directory, one
+driver, usbd, libddk and the test sources are copied to a temporary directory, one
 file there is changed, and the program is built from that copy. A mutation
 text that is missing from its file, or found more than once, stops the
 runner with an error before anything is built.
@@ -49,18 +62,24 @@ USBD = 'services/usbd'
 # The test source of each program, and what is linked with it.
 PROGRAMS = {
     'hub_port': ('testing/hub_port_test.c', ['librt/libds/list.c']),
+    'hub_events': ('testing/hub_events_test.c', []),
+    'hub_removal': ('testing/hub_removal_test.c', ['librt/libds/list.c']),
     'usbd_port_error': ('testing/usbd_port_error_test.c', []),
     'usbd_hub': ('testing/usbd_hub_configuration_test.c', []),
+    'usb_registration': ('testing/usb_registration_test.c', []),
 }
 
 STATUS = f'{HUB}/port-status.c'
 FUNCTIONS = f'{HUB}/functions.c'
 HUBC = f'{HUB}/hub.c'
 MAIN = f'{HUB}/main.c'
+EVENTS = f'{HUB}/events.c'
 
 HEADER = f'{HUB}/hub.h'
 PORT_EVENT = f'{USBD}/port_event.c'
 HUBS = f'{USBD}/hubs.c'
+LIBDDK = 'librt/libddk'
+REGISTER = f'{LIBDDK}/services/usb.c'
 
 # (program, file, the exact text, its replacement, what the mutation breaks)
 MUTATIONS = [
@@ -129,7 +148,7 @@ MUTATIONS = [
      'a SuperSpeed port is disabled with link state U0'),
     ('hub_port', FUNCTIONS, '    if (hubDevice->Kind != HUB_KIND_SUPERSPEED) {\n        return HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_PORT_ENABLE);\n    }\n',
      '', 'a USB 2 port is disabled with a link state request'),
-    ('hub_port', MAIN, '        if (status == OS_EOK && hub->Kind != HUB_KIND_SUPERSPEED) {', '        if (status == OS_EOK) {',
+    ('hub_port', MAIN, '        if (status == OS_EOK && hub->Kind != HUB_KIND_SUPERSPEED && !HubIsLeaving(hub)) {', '        if (status == OS_EOK && !HubIsLeaving(hub)) {',
      'a suspended SuperSpeed port is reported as still enabled'),
     ('hub_port', MAIN, '                if (descriptor.Enabled) {\n                    status = OS_EBUSY;', '                if (false) {\n                    status = OS_EBUSY;',
      'a USB 2 port that stayed enabled is reported as disabled'),
@@ -157,8 +176,233 @@ MUTATIONS = [
      'a port whose warm reset failed is reported as a new device'),
     ('hub_port', HUBC, '            if (HubPortNeedsWarmReset(hubDevice->Kind, &portState)) {\n                __RecoverLink(hubDevice, i);',
      '            if (false) {\n                __RecoverLink(hubDevice, i);', 'a failed link is left as it is'),
-    ('hub_port', HUBC, '    oserr = HubResetPort(hubDevice, portIndex);\n    if (oserr == OS_ENOENT) {',
-     '    oserr = OS_EOK;\n    if (oserr == OS_ENOENT) {', 'a failed link is reported again without a reset'),
+    ('hub_port', HUBC, '    oserr = HubResetPort(hubDevice, portIndex);\n',
+     '    oserr = OS_EOK;\n', 'a failed link is reported again without a reset'),
+
+    # Over-current, and the changes of the hub itself. Several of these are the
+    # old behaviour.
+    ('hub_port', HUBC, '    osStatus = HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_OVER_CURRENT);\n',
+     '    osStatus = HubPortClearChange(hubDevice, portIndex, HUB_PORT_CHANGE_OVERCURRENT);\n',
+     'the over-current change of a port is cleared as PORT_POWER, which turns the port off'),
+    ('hub_port', HUBC, '    osStatus = HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_OVER_CURRENT);\n',
+     '    osStatus = OS_EOK;\n',
+     'the over-current change of a port is never cleared'),
+    ('hub_port', STATUS, '    if (change & HUB_PORT_CHANGE_RESET) {\n        features[count++] = HUB_FEATURE_C_PORT_RESET;\n    }\n',
+     '    if (change & HUB_PORT_CHANGE_RESET) {\n        features[count++] = HUB_FEATURE_C_PORT_RESET;\n    }\n    if (change & HUB_PORT_CHANGE_OVERCURRENT) {\n        features[count++] = HUB_FEATURE_C_PORT_OVER_CURRENT;\n    }\n',
+     'the over-current change of a port is cleared twice'),
+    ('hub_port', HUBC, '    thrd_sleep(&(struct timespec) { .tv_nsec = __PORT_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    __EnumerateSinglePort(hubDevice, portIndex);\n',
+     '    thrd_sleep(&(struct timespec) { .tv_nsec = __PORT_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     'a port gets no power after an over-current'),
+    ('hub_port', HUBC, '    thrd_sleep(&(struct timespec) { .tv_nsec = __PORT_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n',
+     '',
+     'a port gets power at once after an over-current'),
+    ('hub_port', HUBC, '#define __PORT_COOL_DOWN_MS 100',
+     '#define __PORT_COOL_DOWN_MS 20',
+     'a port cools down for 20 ms'),
+    ('hub_port', HUBC, '    osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    if (osStatus != OS_EOK) {\n        ERROR("USB hub %u: reading',
+     '    do {\n        osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);\n    } while (osStatus == OS_EOK && (portStatus.Status & HUB_PORT_STATUS_OVERCURRENT));\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    if (osStatus != OS_EOK) {\n        ERROR("USB hub %u: reading',
+     'the port handler polls until the over-current ends'),
+    ('hub_port', HUBC, '    if (portState.OverCurrent) {',
+     '    if (portStatus.Status & HUB_STATUS_OVERCURRENT_ACTIVE) {',
+     'the over-current of a port is read from its enable bit'),
+    ('hub_port', HUBC, '        osStatus = UsbPortError(hubDevice->Base->Base.Id, portIndex);\n',
+     '        osStatus = OS_EOK;\n',
+     'the device on a port with an over-current is not reported as gone'),
+    ('hub_port', HUBC, '                __HandlePortOverCurrentEvent(hubDevice, i);\n',
+     '                if (!__IsHubOverCurrentGlobal(hubDevice)) {\n                    __HandlePortOverCurrentEvent(hubDevice, i);\n                }\n',
+     'the over-current change of a port is not cleared on a hub in global mode'),
+    ('hub_port', HUBC, '    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);\n',
+     '    osStatus = HubClearChange(hubDevice, HUB_CHANGE_OVERCURRENT);\n',
+     'the over-current change of the hub is cleared with the bit of the change word'),
+    ('hub_port', HUBC, '    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);\n',
+     '    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);\n    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);\n',
+     'the over-current change of the hub is cleared twice'),
+    ('hub_port', HUBC, '                __HandleHubOverCurrentEvent(hubDevice);\n',
+     '                if (__IsHubOverCurrentGlobal(hubDevice)) {\n                    __HandleHubOverCurrentEvent(hubDevice);\n                }\n',
+     'the over-current change of a hub is only cleared in global mode'),
+    ('hub_port', HUBC, '    thrd_sleep(&(struct timespec) { .tv_nsec = __HUB_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    HubEnumeratePorts(hubDevice);\n',
+     '    thrd_sleep(&(struct timespec) { .tv_nsec = __HUB_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     'the ports get no power after an over-current of the hub'),
+    ('hub_port', HUBC, '#define __HUB_COOL_DOWN_MS  500',
+     '#define __HUB_COOL_DOWN_MS  100',
+     'a hub cools down for 100 ms'),
+    ('hub_port', HUBC, '    osStatus = HubGetStatus(hubDevice, &hubStatus);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    if (osStatus != OS_EOK) {\n        ERROR("USB hub %u: reading',
+     '    do {\n        osStatus = HubGetStatus(hubDevice, &hubStatus);\n    } while (osStatus == OS_EOK && (hubStatus.Status & HUB_STATUS_OVERCURRENT_ACTIVE));\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    if (osStatus != OS_EOK) {\n        ERROR("USB hub %u: reading',
+     'the hub handler polls until the over-current ends'),
+    ('hub_port', HUBC, '    if (hubStatus.Status & HUB_STATUS_OVERCURRENT_ACTIVE) {',
+     '    if (false) {',
+     'an over-current of the hub that stays is not logged'),
+    ('hub_port', HUBC, '            osStatus = UsbPortError(hubDevice->Base->Base.Id, (uint8_t)i);',
+     '            osStatus = OS_EOK;',
+     'the devices behind a hub with an over-current are not reported as gone'),
+    ('hub_port', HUBC, 'osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_LOCAL_POWER);',
+     'osStatus = OS_EOK;',
+     'the local power change is never cleared'),
+    ('hub_port', HUBC, 'osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_LOCAL_POWER);',
+     'osStatus = HubClearChange(hubDevice, HUB_CHANGE_LOCAL_POWER);',
+     'the local power change is cleared with the bit of the change word'),
+
+    # The end of a hub. The first one is the old behaviour.
+    ('hub_port', HUBC, 'its buffer is not freed",\n                hubDevice->Base->Base.Id, oserr);\n        return false;',
+     'its buffer is not freed",\n                hubDevice->Base->Base.Id, oserr);\n        return true;',
+     'the buffer is freed although the controller may still write it'),
+    ('hub_port', HUBC, '    if (oserr != OS_EOK) {\n        WARNING("USB hub %u: ending',
+     '    if (oserr != OS_EOK && oserr != OS_ENOENT) {\n        WARNING("USB hub %u: ending',
+     'the buffer is freed when the controller does not find the transfer'),
+    ('hub_port', HUBC, '        WARNING("USB hub %u: ending', '        TRACE("USB hub %u: ending',
+     'a transfer that could not be ended is not logged'),
+
+    # The recovery of the status endpoint. The first one is the old behaviour.
+    ('hub_events', EVENTS, '    if (oserr != OS_EOK && oserr != OS_EBUSY) {', '    if (false) {',
+     'a status transfer that did not start again is not logged'),
+    ('hub_events', EVENTS, '    if (oserr != OS_EOK && oserr != OS_EBUSY) {', '    if (oserr != OS_EOK) {',
+     'a transfer that the controller driver started again itself is an error'),
+    ('hub_events', EVENTS, '    if (oserr != OS_EOK && oserr != OS_EINPROGRESS) {', '    if (oserr != OS_EOK) {',
+     'an endpoint that is not halted at the controller is a failure'),
+    ('hub_events', EVENTS, '    if (oserr != OS_EOK && oserr != OS_EINPROGRESS) {', '    if (false) {',
+     'a failed endpoint reset is not logged'),
+    ('hub_events', EVENTS, '    if (code != USBTRANSFERCODE_SUCCESS) {', '    if (false) {',
+     'a halt that the hub did not clear is not logged'),
+
+    # The life of a hub: a removal in every wait of the driver, and what it leaves.
+    ('hub_removal', HUBC, '        osStatus = HubPowerOnPort(hubDevice, i);\n        if (HubIsLeaving(hubDevice)) {\n            return;\n        }\n',
+     '        osStatus = HubPowerOnPort(hubDevice, i);\n', 'the scan powers the next port of a hub that leaves'),
+    ('hub_removal', HUBC, '        osStatus = HubGetPortStatus(hubDevice, i, &portStatus);\n        if (HubIsLeaving(hubDevice)) {\n            return;\n        }\n',
+     '        osStatus = HubGetPortStatus(hubDevice, i, &portStatus);\n', 'the scan logs a port of a hub that leaves'),
+    ('hub_removal', HUBC, '                HubPortClearChange(hubDevice, i, HUB_FEATURE_C_PORT_CONNECTION);\n                if (HubIsLeaving(hubDevice)) {\n                    return;\n                }\n',
+     '                HubPortClearChange(hubDevice, i, HUB_FEATURE_C_PORT_CONNECTION);\n', 'the scan reports a port of a hub that leaves'),
+    ('hub_removal', HUBC, '            UsbEventPort(hubDevice->Base->Base.Id, i);\n            if (HubIsLeaving(hubDevice)) {\n                return;\n            }\n',
+     '            UsbEventPort(hubDevice->Base->Base.Id, i);\n', 'the scan goes on after a report that waited'),
+    ('hub_removal', HUBC, '    HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_CONNECTION);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_CONNECTION);\n', 'a changed port of a hub that leaves is reported'),
+    ('hub_removal', HUBC, '    oserr_t   osStatus = HubPowerOnPort(hubDevice, portIndex);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    oserr_t   osStatus = HubPowerOnPort(hubDevice, portIndex);\n', 'a single port of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '    osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    if (osStatus != OS_EOK) {\n        ERROR("__EnumerateSinglePort',
+     '    osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);\n    if (osStatus != OS_EOK) {\n        ERROR("__EnumerateSinglePort', 'the status of a single port of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '    osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n    if (osStatus != OS_EOK) {\n        ERROR("USB hub %u: reading the status of port',
+     '    osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);\n    if (osStatus != OS_EOK) {\n        ERROR("USB hub %u: reading the status of port', 'the last status of a port of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '        oserr = HubPortClearChange(hubDevice, portIndex, features[i]);\n        if (HubIsLeaving(hubDevice)) {\n            return;\n        }\n',
+     '        oserr = HubPortClearChange(hubDevice, portIndex, features[i]);\n', 'the next change of a hub that leaves is cleared'),
+    ('hub_removal', HUBC, '    oserr = UsbPortError(hubDevice->Base->Base.Id, portIndex);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    oserr = UsbPortError(hubDevice->Base->Base.Id, portIndex);\n', 'the link of a hub that leaves is recovered'),
+    ('hub_removal', HUBC, '    oserr = HubResetPort(hubDevice, portIndex);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    oserr = HubResetPort(hubDevice, portIndex);\n', 'the failed reset of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '            oserr_t osStatus = HubGetPortStatus(hubDevice, i, &portStatus);\n            if (HubIsLeaving(hubDevice)) {\n                return;\n            }\n',
+     '            oserr_t osStatus = HubGetPortStatus(hubDevice, i, &portStatus);\n', 'a changed port of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '                __HandleConnectionChange(hubDevice, i);\n                if (HubIsLeaving(hubDevice)) {\n                    return;\n                }\n',
+     '                __HandleConnectionChange(hubDevice, i);\n', 'the changes of a hub that leaves are cleared after a report'),
+    ('hub_removal', HUBC, '            __ClearPortChanges(hubDevice, i, portStatus.Change);\n            if (HubIsLeaving(hubDevice)) {\n                return;\n            }\n',
+     '            __ClearPortChanges(hubDevice, i, portStatus.Change);\n', 'the next port of a hub that leaves is asked'),
+    ('hub_removal', FUNCTIONS, 'attempt++) {\n        if (HubIsLeaving(hubDevice)) {\n            return OS_ECANCELLED;\n        }\n',
+     'attempt++) {\n', 'a reset goes on for a hub that leaves'),
+    ('hub_removal', FUNCTIONS, '                if (HubIsLeaving(hubDevice)) {\n                    return OS_ECANCELLED;\n                }\n',
+     '', 'a reset clears the changes of a hub that leaves'),
+    ('hub_removal', FUNCTIONS, '    if (HubIsLeaving(hubDevice)) {\n        return OS_ECANCELLED;\n    }\n\n    // An empty',
+     '\n    // An empty', 'a hub that leaves gets a second reset or a line about it'),
+    ('hub_removal', EVENTS, '        endpoint, USB_FEATURE_HALT);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '        endpoint, USB_FEATURE_HALT);\n', 'the stall recovery resets the endpoint of a hub that leaves'),
+    ('hub_removal', EVENTS, '    oserr = UsbEndpointReset(&hubDevice->Base->DeviceContext, endpoint);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    oserr = UsbEndpointReset(&hubDevice->Base->DeviceContext, endpoint);\n', 'the stall recovery restarts the transfer of a hub that leaves'),
+    ('hub_removal', EVENTS, '    oserr = UsbTransferResetPeriodic(&hubDevice->Base->DeviceContext, hubDevice->TransferId);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    oserr = UsbTransferResetPeriodic(&hubDevice->Base->DeviceContext, hubDevice->TransferId);\n', 'the failed recovery of a hub that leaves is logged'),
+    ('hub_removal', EVENTS, '            __RecoverStall(hubDevice);\n            if (HubIsLeaving(hubDevice)) {\n                break;\n            }\n',
+     '            __RecoverStall(hubDevice);\n', 'the port work follows the stall recovery of a hub that leaves'),
+    ('hub_removal', HUBC, '    oserr = __GetDeviceConfiguration(hubDevice);\n    if (HubIsLeaving(hubDevice)) {\n        return OS_ECANCELLED;\n    }\n',
+     '    oserr = __GetDeviceConfiguration(hubDevice);\n', 'the setup goes on after the configuration of a hub that leaves'),
+    ('hub_removal', HUBC, '    oserr = __GetHubDescriptor(hubDevice);\n    if (HubIsLeaving(hubDevice)) {\n        return OS_ECANCELLED;\n    }\n',
+     '    oserr = __GetHubDescriptor(hubDevice);\n', 'the setup goes on after the descriptor of a hub that leaves'),
+    ('hub_removal', HUBC, '                             USB_ENDPOINT_ADDRESS(hubDevice->Interrupt->Address));\n    if (HubIsLeaving(hubDevice)) {\n        return OS_ECANCELLED;\n    }\n',
+     '                             USB_ENDPOINT_ADDRESS(hubDevice->Interrupt->Address));\n', 'the setup goes on after the endpoint reset of a hub that leaves'),
+    ('hub_removal', HUBC, '    oserr = UsbTransferQueuePeriodic(&hubDevice->Base->DeviceContext, &hubDevice->Transfer, &hubDevice->TransferId);\n    if (HubIsLeaving(hubDevice)) {\n        return OS_ECANCELLED;\n    }\n',
+     '    oserr = UsbTransferQueuePeriodic(&hubDevice->Base->DeviceContext, &hubDevice->Transfer, &hubDevice->TransferId);\n', 'the setup goes on after the transfer of a hub that leaves'),
+    ('hub_removal', EVENTS, '    if (hubDevice->Events.Job != UUID_INVALID) {\n        int exitCode;',
+     '    if (false) {\n        int exitCode;', 'the hub is freed under its event job'),
+    ('hub_removal', EVENTS, '    if (transferStatus != USBTRANSFERCODE_SUCCESS && transferStatus != USBTRANSFERCODE_STALL) {',
+     '    if (false) {', 'a cancelled transfer is read as a report'),
+    ('hub_removal', HUBC, '        case DeviceRemoveGone:\n            return true;\n',
+     '        case DeviceRemoveGone:\n', 'the buffer of a pulled hub is kept'),
+    ('hub_removal', HUBC, '                  hubDevice->Base->Base.Id);\n            return false;\n',
+     '                  hubDevice->Base->Base.Id);\n            return true;\n', 'the buffer is freed although the bus has not stopped'),
+    ('hub_removal', HUBC, '                  hubDevice->Base->Base.Id);\n            return false;\n',
+     '                  hubDevice->Base->Base.Id);\n            break;\n', 'a pulled hub gets a dequeue'),
+    ('hub_removal', HUBC, '    if (reason == DeviceRemoveLeaving && hubDevice->Registration == HUB_REGISTERED) {\n        UsbHub',
+     '    if (true) {\n        UsbHub', 'usbd is told about a hub it has removed'),
+    ('hub_removal', HUBC, '    if (reason == DeviceRemoveLeaving && hubDevice->Registration == HUB_REGISTERED) {\n        UsbHub',
+     '    if (false) {\n        UsbHub', 'usbd is not told about a hub that is given up'),
+    ('hub_removal', HUBC, '            g_Subscriptions[i].references++;\n',
+     '', 'the second hub of a controller driver is not counted'),
+    ('hub_removal', HUBC, '    if (driverId == UUID_INVALID) {\n        return;\n    }\n',
+     '    driverId = hubDevice->Base->DeviceContext.controller_driver_id;\n', 'a hub that never subscribed takes a count away'),
+    ('hub_removal', HUBC, '    if (foundIndex == -1) {\n        ERROR',
+     '    if (false) {\n        ERROR', 'a full table is written in front of its start'),
+    ('hub_removal', HUBC, '    free(hubDevice->Interrupt);\n    __FreeDescription(hubDevice->Base);\n',
+     '    __FreeDescription(hubDevice->Base);\n', 'the endpoint copy leaks'),
+    ('hub_removal', HUBC, '    free(hubDevice->Interrupt);\n    __FreeDescription(hubDevice->Base);\n',
+     '    free(hubDevice->Interrupt);\n    free(hubDevice->Base);\n', 'the strings of the description leak'),
+    ('hub_removal', MAIN, '        if (hubDevice->RunState == HUB_DEVICE_REGISTERING) {',
+     '        if (false) {', 'a removal does not wait for the hub in the registration'),
+    ('hub_removal', MAIN, '    hubDevice->RunState = HUB_DEVICE_REGISTERING;\n',
+     '', 'a removal waits for the answer of usbd'),
+    ('hub_removal', MAIN, '        usched_mtx_unlock(&g_lock);\n        return false;\n    }\n',
+     '        usched_mtx_unlock(&g_lock);\n        *statusOut = OS_ECANCELLED;\n        return true;\n    }\n', 'a hub that is off the list is torn down again'),
+    ('hub_removal', MAIN, '        oserr = OS_EOK;\n        usched_cnd_wait(&g_changed, &g_lock);\n',
+     '        usched_mtx_unlock(&g_lock);\n        return OS_EOK;\n', 'a removal does not wait for the setup'),
+    ('hub_removal', MAIN, '            if (reason == DeviceRemoveLeaving) {\n                UsbHub',
+     '            if (false) {\n                UsbHub', 'an unload during the registration leaves the hub in usbd'),
+    ('hub_removal', MAIN, '        reason = hubDevice->RemoveReason;\n',
+     '', 'the setup forgets why the hub goes'),
+    ('hub_removal', MAIN, '    if (hubDevice && hubDevice->RunState == HUB_DEVICE_READY) {\n        HubEvents',
+     '    if (hubDevice) {\n        HubEvents', 'a report of a hub that is still set up starts the port work'),
+    ('hub_removal', MAIN, '    list_remove(&g_devices, &hubDevice->Header);\n    usched_cnd_notify_all(&g_changed);\n',
+     '    list_remove(&g_devices, &hubDevice->Header);\n', 'the job that waits for the end of a hub is not woken'),
+    ('hub_port', MAIN, '    if (hubDevice == NULL || hubDevice->RunState != HUB_DEVICE_READY) {', '    if (hubDevice == NULL) {',
+     'a hub that leaves still serves its ports'),
+    ('hub_events', EVENTS, '    if (transferStatus != USBTRANSFERCODE_SUCCESS && transferStatus != USBTRANSFERCODE_STALL) {', '    if (false) {',
+     'a failed transfer is read as a report'),
+
+    ('hub_removal', HUBC, 'if (reason == DeviceRemoveLeaving && hubDevice->Registration == HUB_REGISTERED) {',
+     'if (reason == DeviceRemoveLeaving) {', 'a failed registration is taken back a second time'),
+    ('hub_removal', MAIN, '        hubDevice->Registration = HUB_REGISTERED;\n', '',
+     'the registration of a hub whose setup fails later stays in usbd'),
+    # The two over-current handlers and the local power change.
+    ('hub_removal', HUBC, '            osStatus = UsbPortError(hubDevice->Base->Base.Id, (uint8_t)i);\n            if (HubIsLeaving(hubDevice)) {\n                return;\n            }\n',
+     '            osStatus = UsbPortError(hubDevice->Base->Base.Id, (uint8_t)i);\n', 'the over-current code reports ports of a hub that leaves'),
+    ('hub_removal', HUBC, '    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);\n', 'the clear of the over-current of a hub that leaves is logged, or its ports cool down'),
+    ('hub_removal', HUBC, '    thrd_sleep(&(struct timespec) { .tv_nsec = __HUB_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    thrd_sleep(&(struct timespec) { .tv_nsec = __HUB_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n', 'the ports of a hub that leaves get power after the cool down'),
+    ('hub_removal', HUBC, '    HubEnumeratePorts(hubDevice);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    HubEnumeratePorts(hubDevice);\n', 'the status of a hub that leaves is read after the scan'),
+    ('hub_removal', HUBC, '    osStatus = HubGetStatus(hubDevice, &hubStatus);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    osStatus = HubGetStatus(hubDevice, &hubStatus);\n', 'the last status of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '        osStatus = UsbPortError(hubDevice->Base->Base.Id, portIndex);\n        if (HubIsLeaving(hubDevice)) {\n            return;\n        }\n',
+     '        osStatus = UsbPortError(hubDevice->Base->Base.Id, portIndex);\n', 'the over-current of a port is cleared on a hub that leaves'),
+    ('hub_removal', HUBC, '    osStatus = HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_OVER_CURRENT);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    osStatus = HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_OVER_CURRENT);\n', 'the clear of the over-current of a port of a hub that leaves is logged, or the port cools down'),
+    ('hub_removal', HUBC, '    thrd_sleep(&(struct timespec) { .tv_nsec = __PORT_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    thrd_sleep(&(struct timespec) { .tv_nsec = __PORT_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);\n', 'a port of a hub that leaves gets power after the cool down'),
+    ('hub_removal', HUBC, '    __EnumerateSinglePort(hubDevice, portIndex);\n    if (HubIsLeaving(hubDevice)) {\n        return;\n    }\n',
+     '    __EnumerateSinglePort(hubDevice, portIndex);\n', 'the status of a port of a hub that leaves is read after the scan'),
+    ('hub_removal', HUBC, '                osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_LOCAL_POWER);\n                if (HubIsLeaving(hubDevice)) {\n                    return;\n                }\n',
+     '                osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_LOCAL_POWER);\n', 'the failed clear of the local power change of a hub that leaves is logged'),
+    ('hub_removal', HUBC, '                __HandleHubOverCurrentEvent(hubDevice);\n                if (HubIsLeaving(hubDevice)) {\n                    return;\n                }\n',
+     '                __HandleHubOverCurrentEvent(hubDevice);\n', 'the ports of a hub that leaves are looked at after its over-current'),
+    ('hub_removal', HUBC, '                __HandlePortOverCurrentEvent(hubDevice, i);\n                if (HubIsLeaving(hubDevice)) {\n                    return;\n                }\n',
+     '                __HandlePortOverCurrentEvent(hubDevice, i);\n', 'the changes of a port of a hub that leaves are cleared after its over-current'),
+    # The port calls of usbd that still run when a hub is removed.
+    ('hub_removal', MAIN, '    while (hubDevice->PortCalls != 0) {', '    while (false) {',
+     'a removal does not wait for a port call'),
+    ('hub_removal', MAIN, '        hubDevice->PortCalls++;\n', '        hubDevice->PortCalls = 1;\n',
+     'a second port call is not counted'),
+    ('hub_removal', MAIN, '    if (hubDevice->PortCalls == 0) {\n        usched_cnd_notify_all(&g_changed);\n    }\n', '',
+     'the end of the last port call does not wake the removal'),
+    ('hub_removal', MAIN, '    __EndPortCall(hubDevice);\nrespond:\n    ctt_usbhub_query_port_response(message, osStatus, (uint8_t*)&portDescriptor, sizeof(USBPortDescriptor_t));\n',
+     'respond:\n    ctt_usbhub_query_port_response(message, osStatus, (uint8_t*)&portDescriptor, sizeof(USBPortDescriptor_t));\n    if (hubDevice) {\n        __EndPortCall(hubDevice);\n    }\n',
+     'a query gives its count back after the answer'),
+    ('hub_removal', MAIN, '    if (osStatus == OS_EOK && !HubIsLeaving(hubDevice)) {', '    if (osStatus == OS_EOK) {',
+     'a reset reads the port of a hub that leaves'),
+    ('hub_removal', MAIN, 'hub->Kind != HUB_KIND_SUPERSPEED && !HubIsLeaving(hub)) {', 'hub->Kind != HUB_KIND_SUPERSPEED) {',
+     'a disable reads the port of a hub that leaves'),
 
     # usbd: the depth of a SuperSpeed hub.
     ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed >= USBSPEED_SUPER;',
@@ -191,6 +435,55 @@ MUTATIONS = [
     ('usbd_hub', HUBS, '    if (controllerStatus != OS_EOK) {\n        osStatus = controllerStatus;\n        goto error;\n    }\n\n    // The hub driver powers',
      '    // The hub driver powers', 'a hub the controller driver refused is told its depth'),
 
+    # usbd: the wait for the controller driver.
+    ('usbd_hub', HUBS, '            USB_HUB_CONFIGURE_TIMEOUT_MS) != 0) {',
+     '            0) != 0) {',
+     'usbd waits for the controller driver without a limit'),
+    ('usbd_hub', HUBS, '            osStatus = OS_ETIMEOUT;\n',
+     '',
+     'a controller driver that did not answer is reported as another error'),
+    ('usbd_hub', HUBS, '    if (gracht_client_abandon(GetGrachtClient(), context) != 0) {',
+     '    if (false) {',
+     'a hub request without an answer is not given up'),
+    ('usbd_hub', HUBS, '    osStatus = __AwaitHubConfiguration(deviceId, &msg.base);\n    if (osStatus != OS_EOK) {\n        goto error;',
+     '    osStatus = __AwaitHubConfiguration(deviceId, &msg.base);\n    if (osStatus != OS_EOK) {\n        return osStatus;',
+     'a hub without an answer of the controller driver stays registered'),
+    ('usbd_hub', HUBS, '    } else if (gracht_client_get_status(GetGrachtClient(), context) == GRACHT_MESSAGE_COMPLETED) {',
+     '    } else if (true) {',
+     'a request that failed is read as an answer'),
+
+    # libddk: the hub driver's wait for usbd.
+    ('usb_registration', REGISTER, '        USB_HUB_REGISTER_TIMEOUT_MS\n    );', '        0\n    );',
+     'the hub driver waits for usbd without a limit'),
+    ('usb_registration', REGISTER, '#define USB_HUB_REGISTER_TIMEOUT_MS 30000', '#define USB_HUB_REGISTER_TIMEOUT_MS 5000',
+     'the hub driver waits no longer than usbd itself'),
+    ('usb_registration', REGISTER, '            oserr = OS_ETIMEOUT;\n', '',
+     'a registration without an answer is reported as another error'),
+    ('usb_registration', REGISTER, '    status = gracht_client_abandon(GetGrachtClient(), context);\n', '    status = 0;\n',
+     'a registration without an answer is not given up'),
+    ('usb_registration', REGISTER, 'gracht_client_get_status(GetGrachtClient(), context) == GRACHT_MESSAGE_COMPLETED', 'true',
+     'a registration that failed is read as an answer'),
+    ('usb_registration', REGISTER, '    if (oserr != OS_EOK) {\n        goto unregister;', '    if (oserr != OS_EOK) {\n        return oserr;',
+     'a hub without an answer is not unregistered'),
+    ('usb_registration', REGISTER, '        oserr = OS_EUNKNOWN;\n        goto unregister;', '        return OS_EUNKNOWN;',
+     'a hub whose answer cannot be read is not unregistered'),
+    ('usb_registration', REGISTER, '        ERROR("UsbHubRegister: hub %u send failed: %i", usbDevice->Base.Id, status);\n',
+     '        ERROR("UsbHubRegister: hub %u send failed: %i", usbDevice->Base.Id, status);\n        UsbHubUnregister(usbDevice->Base.Id);\n',
+     'a hub whose registration was never sent is unregistered'),
+    ('usb_registration', REGISTER, 'registration rejected: %u", usbDevice->Base.Id, hubStatus);\n',
+     'registration rejected: %u", usbDevice->Base.Id, hubStatus);\n        UsbHubUnregister(usbDevice->Base.Id);\n',
+     'a hub that usbd refused is unregistered'),
+    ('usb_registration', REGISTER, '        ERROR("UsbHubRegister: hub %u may stay registered without a driver", usbDevice->Base.Id);\n', '',
+     'a hub that may stay registered is not logged'),
+
+    # usbd: a device that was replaced before its port event.
+    ('usbd_port_error', PORT_EVENT, '        UsbCoreDevicesIsReplaced(port, &portDescriptor)) {', '        false) {',
+     'a device that was replaced is not removed'),
+    ('usbd_port_error', PORT_EVENT, '        UsbCoreDevicesIsReplaced(port, &portDescriptor)) {', '        true) {',
+     'every port event of a connected port sets its device up again'),
+    ('usbd_port_error', PORT_EVENT, '        port->Enabled   = 0;\n        port->Connected = 0;\n\n        // The old',
+     '\n        // The old', 'the new device on the port is not set up'),
+
     # usbd: a port its hub gave up.
     ('usbd_port_error', PORT_EVENT, '    port->Enabled   = 0;\n    port->Connected = 0;\n}', '    port->Enabled   = 0;\n}',
      'a port that was given up still counts as connected'),
@@ -215,13 +508,16 @@ def generate_protocols(directory):
 
 def copy_tree(directory):
     """A copy of the hub driver, usbd and the test sources at the same
-    relative places. librt is linked from the working tree."""
+    relative places. libddk is copied too, and the rest of librt is linked from
+    the working tree."""
     tree = Path(directory) / 'tree'
     if tree.exists():
         shutil.rmtree(tree)
-    for part in (HUB, USBD):
+    for part in (HUB, USBD, LIBDDK):
         shutil.copytree(ROOT / part, tree / part)
-    (tree / 'librt').symlink_to(ROOT / 'librt')
+    for part in (ROOT / 'librt').iterdir():
+        if part != ROOT / LIBDDK:
+            (tree / 'librt' / part.name).symlink_to(part)
     (tree / 'testing').mkdir()
     for source, _ in PROGRAMS.values():
         shutil.copy(ROOT / source, tree / source)

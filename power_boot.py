@@ -46,6 +46,14 @@ board the firmware then halts. QEMU's model of the block takes partition 63
 with a watchdog reset as a guest shutdown, so QEMU must exit by itself
 without a second boot, and the serial log must show the PM_RSTS write.
 
+With --iommu intel (AMD64 on --machine q35) the runner adds an Intel VT-d unit,
+and the disks use device addresses. The kernel must turn the unit's translation
+off before it asks the platform to power off or reset. In the modes that get
+that far, the serial log must show the start of the unit and one stop line, and
+QEMU's trace must show that the guest turned translation off after it went on and
+before the machine reset or powered off. refused and invalid must show neither
+the line nor translation going off. A run without --iommu must have no stop line.
+
 The system image is deleted after the run unless --keep-images is given.
 results.json in --output holds the checks and the lines that prove them.
 """
@@ -65,6 +73,7 @@ import time
 import nvme_boot
 import sdhci_card
 import sdtransfer_image
+import virtio_boot
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = sdtransfer_image.Program('powertest', ('powertest.c',), 'POWERTEST_ARGUMENTS')
@@ -87,6 +96,9 @@ POWERD_MODES = ('shutdown', 'shutdown-reboot')
 
 # The modes that reset the machine, so QEMU must let the guest reset.
 REBOOT_MODES = ('reboot', 'shutdown-reboot')
+
+# The modes in which the kernel reaches the platform's power-off or reset.
+PLATFORM_MODES = ('off', 'shutdown') + REBOOT_MODES
 
 # Where the runner puts the shutdown tool in the ramdisk. powertest.c starts
 # it from /initfs/bin/shutdown.run.
@@ -141,6 +153,21 @@ RPI_UNSUPPORTED = re.compile(r'ArchSystemPower: the Raspberry Pi cannot turn its
 # The Raspberry Pi 4 power-off: boot partition 63 (0x555) in PM_RSTS.
 RPI_HALT_PARTITION = re.compile(r'ArchSystemPower: PM_RSTS is 0x([0-9a-f]+), the firmware halts after the watchdog reset')
 KERNEL_FAILED = re.compile(r'ScSystemPower: the platform could not do the (power-off|reboot): (\d+), halting')
+# The kernel logs this for each VT-d unit whose translation it turned off
+# (kernel/arch/x86/iommu/vtd/unit.c).
+UNIT_STOPPED = re.compile(r'VTDUnitStop: unit at ([0-9a-f]+) no longer translates')
+
+# QEMU trace events of a run with --iommu intel. A guest write of the global
+# command register (vtd_reg_write_gcmd) that changes the translation bit is
+# followed by vtd_dmar_enable with the new value. A reset of the machine also
+# turns translation off, but it shows as vtd_reset_exit and as neither of the
+# other two. qemu_system_shutdown_request is the power-off.
+UNIT_TRACE_EVENTS = ('vtd_reg_write_gcmd', 'vtd_dmar_enable', 'vtd_reset_exit', 'qemu_system_shutdown_request')
+UNIT_COMMAND = re.compile(r'vtd_reg_write_gcmd status 0x[0-9a-f]+ value 0x([0-9a-f]+)')
+UNIT_SWITCH = re.compile(r'vtd_dmar_enable enable (\d+)')
+MACHINE_END = re.compile(r'(vtd_reset_exit|qemu_system_shutdown_request)\b')
+# The translation bit of the global command register.
+UNIT_COMMAND_TRANSLATION = 0x80000000
 
 
 def build_system_image(build, work, logs, output, arguments, manifest, mkcdk):
@@ -246,12 +273,77 @@ def flush_after_last_write(trace_path):
             'shutdown_after_flush': last_flush is not None and shutdown is not None and shutdown > last_flush}
 
 
-def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None):
+def read_unit_trace(lines):
+    """Follows the translation of the VT-d unit through QEMU's trace, from the
+    first time it goes on to the next reset or power-off of the machine. Later
+    lines belong to the next boot. Only a few lines are kept, whatever the size
+    of the trace, each with its number."""
+    seen = {'on_write': None, 'on': None, 'off_writes': 0, 'off_write': None, 'offs': 0, 'off': None, 'end': None}
+    for number, line in enumerate(lines, 1):
+        switch = UNIT_SWITCH.search(line)
+        command = UNIT_COMMAND.search(line)
+        if seen['on'] is None:
+            if command and int(command.group(1), 16) & UNIT_COMMAND_TRANSLATION:
+                seen['on_write'] = [number, line.strip()]
+            if switch and switch.group(1) == '1':
+                seen['on'] = [number, line.strip()]
+            continue
+        if command and not int(command.group(1), 16) & UNIT_COMMAND_TRANSLATION:
+            seen['off_writes'] += 1
+            seen['off_write'] = seen['off_write'] or [number, line.strip()]
+        elif switch and switch.group(1) == '0':
+            seen['offs'] += 1
+            seen['off'] = seen['off'] or [number, line.strip()]
+        elif MACHINE_END.search(line):
+            seen['end'] = [number, line.strip()]
+            break
+    return seen
+
+
+def check_unit_stop(mode, iommu, text, trace_lines):
+    """Checks when the kernel turned the VT-d unit off. trace_lines are the lines
+    of QEMU's trace, or None without --iommu intel."""
+    stopped = list(UNIT_STOPPED.finditer(text))
+    evidence = {'stop_lines': [match.group(0) for match in stopped]}
+    if iommu != 'intel':
+        return {'no_unit_stop_line': not stopped}, evidence
+
+    # A reboot starts the unit a second time, so only the first boot is read.
+    halting = KERNEL_HALTING.search(text)
+    unit = virtio_boot.check_vtd_unit_started(text[:halting.start()] if halting else text)
+    trace = read_unit_trace(trace_lines)
+    evidence['unit'] = unit
+    evidence['trace'] = trace
+    checks = {'unit_started': not unit['problems'],
+              'trace_guest_turned_translation_on': trace['on_write'] is not None and trace['on'] is not None}
+    if mode not in PLATFORM_MODES:
+        checks['no_unit_stop_line'] = not stopped
+        checks['trace_translation_stayed_on'] = (trace['off_writes'] == 0 and trace['offs'] == 0
+                                                 and trace['end'] is None)
+        return checks, evidence
+
+    checks['one_unit_stop_line'] = len(stopped) == 1
+    checks['stop_line_after_cores_halted'] = (halting is not None and len(stopped) > 0
+                                              and stopped[0].start() > halting.start())
+    checks['stop_line_names_the_unit'] = ([match.group(1) for match in stopped]
+                                          == [address for address, _, _ in unit['waiting']])
+    # The lines are in time order, and read_unit_trace ends at the reset or
+    # power-off, so an off it found comes before that.
+    checks['trace_guest_turned_translation_off'] = (trace['off_writes'] == 1 and trace['offs'] == 1
+                                                    and trace['off_write'][0] < trace['off'][0])
+    end = 'vtd_reset_exit' if mode in REBOOT_MODES else 'qemu_system_shutdown_request'
+    checks['trace_machine_ended_after'] = trace['end'] is not None and end in trace['end'][1]
+    return checks, evidence
+
+
+def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None, machine=None, iommu='none'):
     """The QEMU command line. Only the reboot mode lets QEMU reset the guest.
     No mode passes -no-shutdown, so a power-off ends QEMU. The shutdown mode
     with the system disk writes to it, so it is no snapshot then. data_disk is
-    the NVMe namespace image, or None."""
-    machine = 'virt-11.1,gic-version=3,iommu=none' if arch == 'aarch64' else 'pc'
+    the NVMe namespace image, or None. machine is the AMD64 machine, pc when it
+    is None."""
+    machine = 'virt-11.1,gic-version=3,iommu=none' if arch == 'aarch64' else machine or 'pc'
+    traces = []
     command = [str(executable), '-machine', machine, '-accel', 'tcg',
                '-smp', '4', '-m', '4096', '-display', 'none', '-monitor', 'none',
                '-net', 'none', '-serial', f'file:{out.as_posix()}/serial.log',
@@ -261,16 +353,27 @@ def qemu_command(executable, arch, out, system, firmware, mode, data_disk=None):
         command += ['-no-reboot']
     if arch == 'aarch64':
         command += ['-cpu', 'cortex-a57']
+    system_device = 'virtio-blk-pci,drive=storage,bootindex=1'
+    if iommu == 'intel':
+        # QEMU only puts a unit in front of the devices that come after it on
+        # the command line. The system disk needs ACCESS_PLATFORM to use device
+        # addresses, which QEMU offers without the legacy interface only.
+        traces += UNIT_TRACE_EVENTS
+        command += ['-device', 'intel-iommu']
+        system_device += ',disable-legacy=on,iommu_platform=on'
     snapshot = 'off' if mode == 'shutdown' and data_disk is None else 'on'
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot={snapshot},file={system.as_posix()}',
-                '-device', 'virtio-blk-pci,drive=storage,bootindex=1']
+                '-device', system_device]
     if data_disk is not None:
         command += ['-device', f'nvme,id=nvme0,serial={NVME_SERIAL}',
                     '-drive', f'if=none,id=ns1,format=raw,file={data_disk.as_posix()}',
                     '-device', f'nvme-ns,drive=ns1,bus=nvme0,nsid=1,'
-                    f'logical_block_size={NVME_SECTOR_SIZE},physical_block_size={NVME_SECTOR_SIZE}',
-                    '-trace', 'pci_nvme_io_cmd', '-trace', 'pci_nvme_flush_ns',
-                    '-trace', 'pci_nvme_mmio_shutdown_set', '-D', f'{out.as_posix()}/trace.log']
+                    f'logical_block_size={NVME_SECTOR_SIZE},physical_block_size={NVME_SECTOR_SIZE}']
+        traces += ['pci_nvme_io_cmd', 'pci_nvme_flush_ns', 'pci_nvme_mmio_shutdown_set']
+    for event in traces:
+        command += ['-trace', event]
+    if traces:
+        command += ['-D', f'{out.as_posix()}/trace.log']
     return command
 
 
@@ -483,6 +586,11 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='New directory for the image and run artifacts')
     parser.add_argument('--mode', choices=sorted(MODES), required=True)
     parser.add_argument('--qemu', type=Path, help='QEMU executable (default: /usr/bin/qemu-system-<arch>)')
+    parser.add_argument('--machine', choices=['pc', 'q35'],
+                        help='AMD64: the QEMU machine, pc by default. q35 has the ICH9 chipset and a PCI Express '
+                             'root complex')
+    parser.add_argument('--iommu', choices=['none', 'intel'], default='none',
+                        help='AMD64 with --machine q35: intel puts an Intel VT-d unit in front of the PCI devices')
     parser.add_argument('--firmware', type=Path, help='Read-only UEFI code image (generic builds)')
     parser.add_argument('--firmware-vars', type=Path, help='UEFI variables template, copied (generic builds)')
     parser.add_argument('--mkcdk', type=Path, help='mkcdk executable. Defaults to mkcdk from PATH')
@@ -493,9 +601,13 @@ def main():
                         'or none to write no files')
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, exit_on_sigterm)
+    if args.iommu == 'intel' and args.machine != 'q35':
+        parser.error('--iommu=intel requires --machine=q35')
 
     build = args.build.resolve()
     cache = sdtransfer_image.read_cache(build)
+    if args.machine is not None and cache['VALI_ARCH'] != 'amd64':
+        parser.error('--machine requires an AMD64 build')
     rpi = cache['VALI_PLATFORM'] == 'rpi'
     if not rpi and (args.firmware is None or args.firmware_vars is None):
         parser.error('--firmware and --firmware-vars are needed for a generic build')
@@ -533,7 +645,8 @@ def main():
         command = rpi_qemu_command(executable, out, kernel, payload, board, args.mode)
     else:
         shutil.copyfile(args.firmware_vars, out / 'vars.fd')
-        command = qemu_command(executable, arch, out, system, args.firmware, args.mode, data_disk)
+        command = qemu_command(executable, arch, out, system, args.firmware, args.mode, data_disk,
+                               args.machine, args.iommu)
     (out / 'command.json').write_text(json.dumps(command, indent=2))
 
     with (out / 'qemu.log').open('w') as log:
@@ -549,6 +662,12 @@ def main():
             stop(process)
 
     checks, evidence = check(args.mode, seen, text, rpi)
+    if args.iommu == 'intel':
+        with (out / 'trace.log').open(errors='replace') as trace:
+            unit_checks, evidence['iommu'] = check_unit_stop(args.mode, args.iommu, text, trace)
+    else:
+        unit_checks, evidence['iommu'] = check_unit_stop(args.mode, args.iommu, text, None)
+    checks.update(unit_checks)
     if files:
         disk = (check_shutdown_disk(data_disk, None, NVME_SECTOR_SIZE) if nvme
                 else check_shutdown_disk(system, 'vali-data', sdhci_card.SECTOR_SIZE))
@@ -559,7 +678,8 @@ def main():
             evidence['trace'] = flush_after_last_write(out / 'trace.log')
             checks['flush_after_last_write'] = evidence['trace']['flush_after_last_write']
             checks['nvme_shutdown_after_flush'] = evidence['trace']['shutdown_after_flush']
-    result = {'arch': arch, 'platform': cache['VALI_PLATFORM'], 'mode': args.mode, 'program_arguments': arguments,
+    result = {'arch': arch, 'platform': cache['VALI_PLATFORM'], 'mode': args.mode, 'machine': args.machine,
+              'iommu': args.iommu, 'program_arguments': arguments,
               'manifest': manifest, 'mkcdk': mkcdk, 'mkcdk_version': sdhci_card.mkcdk_version(mkcdk) if mkcdk else None,
               'seen': seen, 'evidence': evidence, 'checks': checks, 'pass': all(checks.values())}
     (out / 'results.json').write_text(json.dumps(result, indent=2))

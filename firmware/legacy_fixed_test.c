@@ -54,11 +54,13 @@ DeviceIoCreatePort(DeviceIo_t* io, uint16_t port, size_t length)
 }
 
 oserr_t
-DmDeviceCreate(Device_t* device, unsigned int flags, uuid_t* idOut)
+DmDeviceCreate(Device_t* device, unsigned int flags, uint64_t registrantPrincipal, uuid_t* idOut)
 {
     BusDevice_t* bus = (BusDevice_t*)device;
 
     CHECK(flags == DEVICE_REGISTER_FLAG_LOADDRIVER);
+    // deviced publishes this device itself, so no process may remove it.
+    CHECK(registrantPrincipal == 0);
     CHECK(device->VendorId == PCI_FIXED_VENDORID && device->ProductId == PCI_PS2_DEVICEID);
     CHECK(device->ParentId == UUID_INVALID && device->Length == sizeof(BusDevice_t));
     CHECK(bus->InterruptLine == INTERRUPT_NONE && bus->InterruptPin == INTERRUPT_NONE);

@@ -482,8 +482,9 @@ DeviceInterruptMessageControllerResolve(const InterruptMessageControllerIdentity
 }
 
 oserr_t
-DmDeviceCreate(Device_t* device, unsigned int flags, uuid_t* id)
+DmDeviceCreate(Device_t* device, unsigned int flags, uint64_t registrantPrincipal, uuid_t* id)
 {
+    CHECK(registrantPrincipal == 0);
     if (flags & DEVICE_REGISTER_FLAG_LOADDRIVER) {
         g_driverRegistrations++;
         free(device->Identification.Description);
@@ -520,7 +521,7 @@ DmDeviceCreateWithBus(
         status = registration->Bus.Operations->AddReference(registration->Bus.Context);
         CHECK(status == OS_EOK);
     }
-    status = DmDeviceCreate(registration->Description, flags, id);
+    status = DmDeviceCreate(registration->Description, flags, registration->RegistrantPrincipal, id);
     if (status != OS_EOK) {
         if (registration->Bus.Operations != NULL) {
             registration->Bus.Operations->Release(registration->Bus.Context);
@@ -3370,6 +3371,14 @@ oserr_t DmConsumerGpioLine(struct DmDependencyConsumer* consumer, uuid_t deviceI
     size_t length, const struct DmConsumerRequestRules* rules)
 {
     (void)consumer; (void)deviceId; (void)principal; (void)buffer; (void)length; (void)rules;
+    return OS_ENOTSUPPORTED;
+}
+
+// No driver of these fixtures asks for the connections of its device.
+oserr_t DmConsumerConnections(const struct DmDependencyConsumer* consumer, void* buffer, size_t length)
+{
+    (void)consumer; (void)buffer; (void)length;
+    CHECK(0);
     return OS_ENOTSUPPORTED;
 }
 

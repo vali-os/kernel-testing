@@ -198,6 +198,266 @@ def exercise_usb_input(qmp, serial):
             'key_trace_lines': len(key_traces)}
 
 
+# What usbd logs when it has registered a USB device, and when it has removed
+# one. The removal line comes after the controller driver answered the detach
+# and deviced answered as well. Status 0 is OS_EOK.
+USB_DEVICE_LINE = r'\[usb\] \[(\d+:\d+)\] \S+ device 0627:0001 class 03 at address (\d+), registered as device %s\b'
+USB_REMOVED_LINE = (r'\[usb\] \[%s\] device %s at address %s removed, detach status (\d+), '
+                    r'deviced status (\d+)')
+USB_REPLACED_LINE = r'\[usb\] \[%s\] the device was replaced'
+
+# What the HID driver and deviced log for a pulled keyboard. The driver lets the
+# device go first, then deviced drops its record and logs how many it still has.
+HID_GONE_LINE = r'HID %s: the device is gone, the driver let it go'
+DEVICED_REMOVED_LINE = (r'DmDeviceUnregister: device %s is removed: driver \d+ answered (\d+), bus stopped, '
+                        r'(\d+) devices left')
+
+# Lines that a pull and a plug of a USB device must not cause.
+USB_REPLUG_FAILURES = re.compile(r'enumeration stopped at|XHCI-Failure|stays reserved|DebugPanic\(|'
+                                 r'Crashed in module|FATAL EXCEPTION OCCURRED|Received signal|'
+                                 r'\] (?:HID \d+:|DeviceUnregister|DmDevice|DmDriver|RequestWait|\[usb\]|USB pipe|'
+                                 r'USB hub \d+:|USB: |UsbCore|UsbHub|Hub[A-Z]|__(?:Enumerate|Handle|Register)\w*)')
+
+
+def exercise_usb_replug(qmp, serial, port):
+    """Pull the USB keyboard of --usb-input and plug a new one into the same
+    port, twice.
+
+    The first time the new keyboard is plugged in after usbd logged that the
+    old one is removed. The second time it follows at once, so usbd can find
+    the port connected before and after. Each time the controller driver must
+    have answered the detach with OS_EOK, the HID driver must have let the old
+    keyboard go, and deviced must have removed it with OS_EOK. deviced must have
+    the same number of devices left after each pull, as nothing may stay behind.
+    The new keyboard must be a new device: another device ID, a start line of the
+    HID driver and a report for the key a. It may get the old USB address again.
+    A pull logs no warning of the HID driver, of deviced or of usbd.
+    """
+    problems = []
+    steps = []
+    text = serial.read_text(errors='replace')
+    keyboard = re.search(USB_INPUT_START % 'keyboard', text)
+    if keyboard is None:
+        return {'problems': ['there is no USB keyboard to pull']}
+    old_id = keyboard[1]
+    qdev = 'usbkbd'
+
+    for number, wait_for_removal in enumerate((True, False), 1):
+        name = 'pull and plug' if wait_for_removal else 'swap'
+        text = serial.read_text(errors='replace')
+        start = len(text)
+        device = re.search(USB_DEVICE_LINE % old_id, text)
+        if device is None:
+            problems.append(f'{name}: usbd logged no line for keyboard {old_id}')
+            break
+        where, address = device[1], device[2]
+        removed_line = USB_REMOVED_LINE % (where, old_id, address)
+        step = {'step': name, 'port': where, 'old_device': old_id, 'old_address': address}
+        steps.append(step)
+
+        pulled = time.monotonic()
+        qmp('device_del', {'id': qdev})
+        if wait_for_removal:
+            removed = wait_for_line(serial, removed_line, 30)
+        qdev = f'usbkbd{number + 1}'
+        if wait_for_removal and removed is None:
+            problems.append(f'{name}: usbd logged no removal of keyboard {old_id}')
+            break
+        qmp('device_add', {'driver': 'usb-kbd', 'id': qdev, 'bus': 'usbxhci.0', 'port': port})
+        if not wait_for_removal:
+            removed = wait_for_line(serial, removed_line, 60)
+            if removed is None:
+                problems.append(f'{name}: usbd logged no removal of keyboard {old_id}')
+                break
+        step['removed_after_seconds'] = round(time.monotonic() - pulled, 1)
+        step['detach_status'], step['deviced_status'] = int(removed[1]), int(removed[2])
+        if step['detach_status'] != 0:
+            problems.append(f"{name}: the detach was answered with {step['detach_status']}, not OS_EOK")
+        if step['deviced_status'] != 0:
+            problems.append(f"{name}: deviced answered the removal with {step['deviced_status']}, not OS_EOK")
+
+        # usbd logs its line after the driver and deviced are done.
+        text = serial.read_text(errors='replace')
+        gone = re.search(HID_GONE_LINE % old_id, text)
+        dropped = re.search(DEVICED_REMOVED_LINE % old_id, text)
+        if gone is None:
+            problems.append(f'{name}: the HID driver did not log that it let keyboard {old_id} go')
+        if dropped is None:
+            problems.append(f'{name}: deviced did not log that keyboard {old_id} is removed')
+        else:
+            step['driver_answer'], step['devices_left'] = int(dropped[1]), int(dropped[2])
+            if step['devices_left'] != steps[0].get('devices_left', step['devices_left']):
+                problems.append(f"{name}: deviced has {step['devices_left']} devices left, "
+                                f"after the first pull it had {steps[0]['devices_left']}")
+        if gone is not None and dropped is not None and gone.start() > dropped.start():
+            problems.append(f'{name}: deviced removed keyboard {old_id} before the HID driver let it go')
+
+        # The next keyboard on this port has a higher device ID.
+        new = None
+        deadline = time.monotonic() + 60
+        while new is None and time.monotonic() < deadline:
+            time.sleep(0.5)
+            text = serial.read_text(errors='replace')
+            new = next((match for match in re.finditer(USB_DEVICE_LINE % r'(\d+)', text)
+                        if match[1] == where and int(match[3]) > int(old_id)), None)
+        if new is None:
+            problems.append(f'{name}: usbd registered no new keyboard on port {where}')
+            break
+        step['new_device'], step['new_address'] = new[3], new[2]
+        step['seen_as_replaced'] = re.search(USB_REPLACED_LINE % where, text[start:]) is not None
+
+        if wait_for_line(serial, (USB_INPUT_START % 'keyboard').replace(r'(\d+)', new[3], 1), 30) is None:
+            problems.append(f'{name}: the HID driver logged no start line for keyboard {new[3]}')
+            break
+        time.sleep(2)
+        qmp('send-key', {'keys': [{'type': 'qcode', 'data': USB_INPUT_KEYS[0]}]})
+        if wait_for_line(serial, rf'HID {new[3]}: first input report, \d+ bytes, key usage 0x4\b', 10) is None:
+            problems.append(f'{name}: keyboard {new[3]} reported no key')
+        time.sleep(2)
+
+        lines = [line for line in serial.read_text(errors='replace')[start:].splitlines()
+                 if re.search(r'\[(?:warn|error)-', line)]
+        step['warnings'] = lines
+        bad = [line for line in lines if USB_REPLUG_FAILURES.search(line)]
+        if bad:
+            problems.append(f'{name}: ' + '; '.join(bad[:5]))
+        old_id = new[3]
+    return {'problems': problems, 'steps': steps}
+
+
+# The hub driver's line for a pulled hub, and usbd's line for QEMU's hub.
+USB_HUB_GONE_LINE = r'USB hub %s: the device is gone, the driver let it go'
+USB_HUB_DEVICE_LINE = (r'\[usb\] \[(\d+:\d+)\] full-speed device 0409:55aa class 09 at address (\d+), '
+                       r'registered as device (\d+)')
+
+
+def find_hub_tree(text, above=0):
+    """The last hub in the log with a device ID above the given one, and the
+    keyboard and the mouse on it, as a dictionary of name to (port, address, device
+    ID). Leaves out what is not there yet."""
+    tree = {}
+    hubs = [match for match in re.finditer(USB_HUB_DEVICE_LINE, text) if int(match[3]) > above]
+    if not hubs:
+        return tree
+    hub = hubs[-1]
+    tree['hub'] = (hub[1], hub[2], hub[3])
+    for match in re.finditer(USB_DEVICE_LINE % r'(\d+)', text):
+        if int(match[3]) <= int(hub[3]) or not match[1].startswith(hub[2] + ':'):
+            continue
+        kind = re.search(rf'HID {match[3]}: usb [0-9a-f:]+ interface \d+, (keyboard|pointer)', text)
+        if kind:
+            tree[kind[1]] = (match[1], match[2], match[3])
+    return tree
+
+
+def exercise_usb_hub_replug(qmp, serial):
+    """Pull the USB hub of --usb-hub with the keyboard and the mouse on it, and plug
+    in a new hub with a new keyboard and a new mouse, twice.
+
+    The first time the new hub is plugged in after usbd logged that the old one is
+    removed. The second time it follows at once, so usbd finds the port connected
+    before and after and must see that the hub was replaced.
+
+    Each time all three devices must go: the driver lets the device go, then deviced
+    removes it, then usbd logs both answers as OS_EOK. The keyboard and the mouse go
+    before the hub. deviced must have the same number of devices left after each pull.
+    The three new devices must have new device IDs, and together the same USB
+    addresses as the old three, as none may stay reserved. The new keyboard must
+    report the key a. No driver on the way logs a warning.
+    """
+    problems = []
+    steps = []
+    names = ('keyboard', 'pointer', 'hub')
+    tree = find_hub_tree(serial.read_text(errors='replace'))
+    if sorted(tree) != sorted(names):
+        return {'problems': [f'the hub to pull has only {sorted(tree)}']}
+    qdev = 'usbhub'
+
+    for number, wait_for_removal in enumerate((True, False), 1):
+        name = 'pull and plug of the hub' if wait_for_removal else 'swap of the hub'
+        start = len(serial.read_text(errors='replace'))
+        step = {'step': name, 'old': tree}
+        steps.append(step)
+        lines = {what: USB_REMOVED_LINE % (tree[what][0], tree[what][2], tree[what][1]) for what in names}
+
+        # QEMU takes the devices behind the hub away with it.
+        pulled = time.monotonic()
+        qmp('device_del', {'id': qdev})
+        if wait_for_removal and wait_for_line(serial, lines['hub'], 60) is None:
+            problems.append(f"{name}: usbd logged no removal of hub {tree['hub'][2]}")
+            break
+        qdev = f'usbhub{number + 1}'
+        qmp('device_add', {'driver': 'usb-hub', 'id': qdev, 'bus': 'usbxhci.0', 'port': '1'})
+        qmp('device_add', {'driver': 'usb-kbd', 'id': f'hubkbd{number}', 'bus': 'usbxhci.0', 'port': '1.1'})
+        qmp('device_add', {'driver': 'usb-mouse', 'id': f'hubmouse{number}', 'bus': 'usbxhci.0', 'port': '1.2'})
+        if wait_for_line(serial, lines['hub'], 60) is None:
+            problems.append(f"{name}: usbd logged no removal of hub {tree['hub'][2]}")
+            break
+        step['removed_after_seconds'] = round(time.monotonic() - pulled, 1)
+
+        text = serial.read_text(errors='replace')
+        ends = {}
+        for what in names:
+            device = tree[what][2]
+            gone = re.search((USB_HUB_GONE_LINE if what == 'hub' else HID_GONE_LINE) % device, text)
+            dropped = re.search(DEVICED_REMOVED_LINE % device, text)
+            removed = re.search(lines[what], text)
+            if gone is None or dropped is None or removed is None:
+                problems.append(f'{name}: {what} {device} was not let go by its driver, deviced and usbd: '
+                                f'{gone is not None}, {dropped is not None}, {removed is not None}')
+                continue
+            if not gone.start() < dropped.start() < removed.start():
+                problems.append(f'{name}: {what} {device} was not removed by its driver, deviced and usbd in turn')
+            if (int(dropped[1]), int(removed[1]), int(removed[2])) != (0, 0, 0):
+                problems.append(f'{name}: {what} {device}: the driver answered {dropped[1]}, the detach {removed[1]} '
+                                f'and deviced {removed[2]}, not OS_EOK')
+            ends[what] = removed.start()
+            if what == 'hub':
+                step['devices_left'] = int(dropped[2])
+        if len(ends) != len(names):
+            break
+        if ends['hub'] < max(ends['keyboard'], ends['pointer']):
+            problems.append(f'{name}: the hub was removed before the devices behind it')
+        if step['devices_left'] != steps[0].get('devices_left', step['devices_left']):
+            problems.append(f"{name}: deviced has {step['devices_left']} devices left, "
+                            f"after the first pull it had {steps[0]['devices_left']}")
+
+        # The new hub has a higher device ID than every device before the pull.
+        old_ids = max(int(tree[what][2]) for what in names)
+        new = {}
+        deadline = time.monotonic() + 60
+        while sorted(new) != sorted(names) and time.monotonic() < deadline:
+            time.sleep(0.5)
+            new = find_hub_tree(serial.read_text(errors='replace'), old_ids)
+        step['new'] = new
+        if sorted(new) != sorted(names):
+            problems.append(f'{name}: of the new hub, keyboard and mouse only {sorted(new)} came up')
+            break
+        if sorted(new[what][1] for what in names) != sorted(tree[what][1] for what in names):
+            problems.append(f'{name}: the new devices did not get the USB addresses of the old ones')
+        step['seen_as_replaced'] = re.search(USB_REPLACED_LINE % re.escape(tree['hub'][0]),
+                                             serial.read_text(errors='replace')[start:]) is not None
+        if step['seen_as_replaced'] == wait_for_removal:
+            problems.append(f"{name}: usbd {'saw' if wait_for_removal else 'did not see'} a replaced hub")
+        if wait_for_line(serial, rf"USB hub {new['hub'][2]}: usb 0409:55aa USB 2 hub with 8 ports", 5) is None:
+            problems.append(f"{name}: the hub driver logged no start line for hub {new['hub'][2]}")
+        time.sleep(2)
+        qmp('send-key', {'keys': [{'type': 'qcode', 'data': USB_INPUT_KEYS[0]}]})
+        if wait_for_line(serial, rf"HID {new['keyboard'][2]}: first input report, \d+ bytes, key usage 0x4\b",
+                         10) is None:
+            problems.append(f"{name}: keyboard {new['keyboard'][2]} reported no key")
+        time.sleep(2)
+
+        warnings = [line for line in serial.read_text(errors='replace')[start:].splitlines()
+                    if re.search(r'\[(?:warn|error)-', line)]
+        step['warnings'] = warnings
+        bad = [line for line in warnings if USB_REPLUG_FAILURES.search(line)]
+        if bad:
+            problems.append(f'{name}: ' + '; '.join(bad[:5]))
+        tree = new
+    return {'problems': problems, 'steps': steps}
+
+
 # The cases of --iommu smmuv3. Each one runs an SMMUv3 VM with the same image:
 # translated: the disk has ACCESS_PLATFORM and mounts /data through
 #     translated DMA.
@@ -402,18 +662,20 @@ TESTDEV_FINAL_LINE = re.compile(r'IOMMU test device: (?:PASS|FAILED), ')
 # The cases that must run, in order: number, bytes and outcome. Without an IOMMU
 # the device writes to physical memory, so the driver only runs the two cases
 # that stay inside its own memory (cases.c).
-TESTDEV_TRANSLATED_CASES = ((1, 64, 'went through'), (2, 64, 'refused'), (3, 64, 'refused'),
-                            (4, 16, 'refused'), (5, 64, 'refused'))
-TESTDEV_DIRECT_CASES = ((1, 64, 'went through, no unit translates'), (3, 64, 'went through, no unit translates'))
+TESTDEV_TRANSLATED_CASES = ((1, 4, 'went through'), (2, 4, 'refused'), (3, 4, 'refused'),
+                            (4, 8, 'refused'), (5, 4, 'refused'))
+TESTDEV_DIRECT_CASES = ((1, 4, 'went through, no unit translates'), (3, 4, 'went through, no unit translates'))
 
 # The device address of case 2, and the size of the buffer of cases 1, 4 and 5.
 # Case 4 starts TESTDEV_OVERRUN_INSIDE bytes before the end of that buffer.
 TESTDEV_UNMAPPED_ADDRESS = 0x8000
 TESTDEV_BUFFER_SIZE = 0x1000
-TESTDEV_OVERRUN_INSIDE = 8
+TESTDEV_OVERRUN_INSIDE = 4
 
 # QEMU splits a transfer that the IOMMU refuses into accesses of this many bytes
-# and asks the IOMMU for each one. The trace has every access.
+# and asks the IOMMU for each one. The trace has every access. The refused part of
+# each case is one access, as the SMMUv3 reports a fault for each and VT-d joins
+# those of one transfer.
 TESTDEV_ACCESS_SIZE = 4
 
 # The --smmu-case and --vtd-case values that --iommu-testdev can run with.
@@ -1391,28 +1653,26 @@ def parse_testdev_cases(text, translated):
 
 
 def refused_testdev_accesses(cases):
-    """The accesses that the unit must refuse, as (kind, device addresses) for
-    each of the cases 2 to 5. Case 4 is refused from the first byte behind the
-    buffer of case 1."""
+    """The accesses that the unit must refuse in cases 2 to 5, as (kind, device
+    address). Case 4 is refused from the first byte behind the buffer of case 1."""
     behind = cases[1]['address'] + TESTDEV_BUFFER_SIZE
     ranges = [('no mapping', cases[2]['address'], cases[2]['length']),
               ('permission', cases[3]['address'], cases[3]['length']),
               ('no mapping', behind, cases[4]['length'] - TESTDEV_OVERRUN_INSIDE),
               ('no mapping', cases[5]['address'], cases[5]['length'])]
-    return [(kind, list(range(start, start + length, TESTDEV_ACCESS_SIZE))) for kind, start, length in ranges]
+    return [(kind, address) for kind, start, length in ranges
+            for address in range(start, start + length, TESTDEV_ACCESS_SIZE)]
 
 
 def expected_testdev_faults(iommu, refused):
     """The kernel's fault lines, as (count, kind, address, code).
 
-    VT-d joins the accesses of one transfer into one record, which holds the
-    first of them. The SMMUv3 sends an event for each access. The kernel logs the
-    faults 1, 2, 4, 8 and so on.
+    Each refused access is one fault. The kernel logs the faults 1, 2, 4, 8 and so
+    on. The line of fault 4, for case 5, also shows that the kernel read the fault
+    of case 4.
     """
-    faults = [(kind, address) for kind, addresses in refused
-              for address in (addresses[:1] if iommu == 'intel' else addresses)]
     return [(count, kind, address, FAULT_CODES[iommu][kind])
-            for count, (kind, address) in enumerate(faults, start=1) if count & (count - 1) == 0]
+            for count, (kind, address) in enumerate(refused, start=1) if count & (count - 1) == 0]
 
 
 def check_testdev_fault_lines(text, fault_lines, expected, requester, devices):
@@ -1472,19 +1732,19 @@ def check_testdev_events(iommu, own, refused):
 
     The trace shows every access, also those that the kernel counts without a
     line. The SMMU's trace names the kind of a fault and no address. VT-d's names
-    the address and no kind. On VT-d each case must also have got one fault
-    record, for its first access, or the kernel never saw the fault.
+    the address and no kind. On VT-d each access must also have got a fault
+    record, or the kernel never saw the fault.
     """
     if iommu == 'smmuv3':
         seen = [arguments.split()[0] for _, arguments in own]
-        expected = [SMMU_EVENT_NAMES[kind] for kind, addresses in refused for _ in addresses]
+        expected = [SMMU_EVENT_NAMES[kind] for kind, _ in refused]
     else:
         records = [arguments.rsplit(' low ', 1)[-1] for event, arguments in own if event == 'vtd_frr_new']
-        if records != [f'{addresses[0]:#x}' for _, addresses in refused]:
-            return [f'the unit recorded faults of the test device at {records}, not one for each case']
+        if records != [f'{address:#x}' for _, address in refused]:
+            return [f'the unit recorded faults of the test device at {records}, not one for each refused access']
         seen = [re.sub(r'^sid \S+ fault 5 addr ', '', arguments) for event, arguments in own
                 if event == 'vtd_dmar_fault']
-        expected = [f'{address:#x} write 1' for _, addresses in refused for address in addresses]
+        expected = [f'{address:#x} write 1' for _, address in refused]
     if seen != expected:
         return [f'the trace shows {len(seen)} refused accesses of the test device, {seen}, '
                 f'not the expected {len(expected)}']
@@ -1895,6 +2155,16 @@ def main():
                         help='With --xhci-devices: also add a USB mouse, press keys on the USB keyboard and '
                              'move the mouse through QMP, and expect the HID driver\'s start and first-report '
                              'lines of both devices, no more lines after that and no warning or error')
+    parser.add_argument('--usb-replug', action='store_true',
+                        help='With --usb-input: afterwards pull the USB keyboard and plug a new one into the same '
+                             'port, once after usbd has removed the old one and once at the same moment. Expect '
+                             'usbd to log each removal with a detach that was answered with OS_EOK, and the new '
+                             'keyboard to be a new device that reports keys')
+    parser.add_argument('--usb-hub-replug', action='store_true',
+                        help='With --usb-input and --usb-hub: afterwards pull the USB hub with the keyboard and '
+                             'the mouse on it and plug in new ones, once after usbd has removed the old hub and '
+                             'once at the same moment. Expect all three devices to go, the hub last, and the new '
+                             'keyboard to report keys')
     parser.add_argument('--expect-waiting', action='store_true',
                         help='AMD64, with --acpitable testing/acpi/input_waiting_ssdt.py: the HID over I2C device '
                              'of that table is published and waits for its controllers, with one line and no warning')
@@ -1927,6 +2197,12 @@ def main():
         parser.error('--ps2-input requires AMD64')
     if args.usb_input and not args.xhci_devices:
         parser.error('--usb-input requires --xhci-devices')
+    if args.usb_replug and not args.usb_input:
+        parser.error('--usb-replug requires --usb-input')
+    if args.usb_hub_replug and not (args.usb_input and args.usb_hub):
+        parser.error('--usb-hub-replug requires --usb-input and --usb-hub')
+    if args.usb_hub_replug and args.usb_replug:
+        parser.error('--usb-hub-replug and --usb-replug are two runs')
     if args.usb_high_speed and not args.xhci_devices:
         parser.error('--usb-high-speed requires --xhci-devices')
     if args.usb_hub and not args.xhci_devices:
@@ -2065,9 +2341,10 @@ def main():
         # hub on root port 1. The storage device stays on a root port.
         command += ['-device', controller]
         if args.usb_hub:
-            command += ['-device', 'usb-hub,bus=usbxhci.0,port=1', '-device', 'usb-kbd,bus=usbxhci.0,port=1.1']
+            command += ['-device', 'usb-hub,id=usbhub,bus=usbxhci.0,port=1',
+                        '-device', 'usb-kbd,id=usbkbd,bus=usbxhci.0,port=1.1']
         else:
-            command += ['-device', 'usb-kbd,bus=usbxhci.0,port=1']
+            command += ['-device', 'usb-kbd,id=usbkbd,bus=usbxhci.0,port=1']
         command += ['-drive', f'if=none,id=usbdisk,format=raw,snapshot=on,file={out.as_posix()}/usb.raw',
                     '-device', 'usb-storage,bus=usbxhci.0,port=2,drive=usbdisk' +
                     (',serial=' if args.usb_no_serial else '')]
@@ -2194,6 +2471,10 @@ def main():
             observed = time.monotonic() - ready_at if ready_at else 0
             ps2_input = exercise_ps2_input(qmp, out / 'serial.log') if args.ps2_input and ready_at else []
             usb_input = exercise_usb_input(qmp, out / 'serial.log') if args.usb_input and ready_at else None
+            usb_replug = exercise_usb_replug(qmp, out / 'serial.log', '1.1' if args.usb_hub else '1') \
+                if args.usb_replug and ready_at else None
+            usb_hub_replug = exercise_usb_hub_replug(qmp, out / 'serial.log') \
+                if args.usb_hub_replug and ready_at else None
             power_button = press_power_button(qmp, out / 'serial.log', process) \
                 if args.power_button and ready_at else None
             text = (out / 'serial.log').read_text(errors='replace')
@@ -2285,6 +2566,12 @@ def main():
             if args.usb_input:
                 result['usb_input'] = usb_input
                 result['pass'] &= usb_input is not None and not usb_input['problems']
+            if args.usb_replug:
+                result['usb_replug'] = usb_replug
+                result['pass'] &= usb_replug is not None and not usb_replug['problems']
+            if args.usb_hub_replug:
+                result['usb_hub_replug'] = usb_hub_replug
+                result['pass'] &= usb_hub_replug is not None and not usb_hub_replug['problems']
             if blank_disk:
                 blank = next(block['stats'] for block in blocks if block.get('device') == 'blank')
                 result['blank_disk_reads'] = blank['rd_operations']

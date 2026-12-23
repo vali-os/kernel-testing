@@ -1,8 +1,9 @@
-"""Test the send timeout of gracht's Vali link (librt/libgracht/runtime/link/vali-ipc).
+"""Test the send mode of gracht's Vali link (librt/libgracht/runtime/link/vali-ipc),
+and that the receive of a server never waits.
 
-The link's production code runs on the host with ipsend and the clock replaced.
+The link's production code runs on the host with the ring calls and the send queues replaced.
 Run with: python3 testing/gracht_vali_link_test.py
---mutation-check changes the send timeout code in ways the test must catch.
+--mutation-check changes the link code in ways the test must catch.
 """
 import argparse
 import os
@@ -13,14 +14,22 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 LINK = ROOT / "librt/libgracht/runtime/link/vali-ipc"
 MUTATIONS = (
-    ("shared.c", "timeoutMs == GRACHT_LINK_VALI_SEND_NO_WAIT", "0",
-     "a send that never waits gets a deadline in the future"),
-    ("shared.c", "        deadline.tv_nsec = 1;\n", "        deadline.tv_nsec = 0;\n",
-     "a send that never waits passes a zero deadline"),
-    ("shared.c", "        deadline.tv_nsec = 1;\n        until = &deadline;\n", "        deadline.tv_nsec = 1;\n",
-     "a send that never waits has no deadline"),
-    ("server.c", "    client->send_timeout_ms = link->send_timeout_ms;\n", "",
-     "a client of a server link does not get the timeout"),
+    ("shared.c", " || link->send_mode == GRACHT_LINK_VALI_SEND_NO_WAIT", "",
+     "a link that never waits uses the queue"),
+    ("shared.c", " || errno != EBUSY", "",
+     "a message to a receiver that is gone is kept"),
+    ("shared.c", "        !gracht_vali_has_queue(link, address)) {", "        1) {",
+     "a message does not join the queue of its receiver"),
+    ("shared.c", "memory_order_acquire) == 0 ||", "memory_order_acquire) == 9 ||",
+     "every send looks for a queue"),
+    ("shared.c", "    link->send_mode = mode;\n", "",
+     "the mode is not stored"),
+    ("client.c", "    gracht_vali_queue_close(link);\n", "",
+     "a client link leaves its queues behind"),
+    ("server.c", "    gracht_vali_queue_close(link);\n", "",
+     "a server link leaves its queues behind"),
+    ("server.c", "        IPC_DONTWAIT,\n", "        0,\n",
+     "a server waits for a message"),
 )
 HEADERS = {
     "ipcontext.h": """
@@ -32,6 +41,7 @@ int ipsend(int, IPCAddress_t*, const void*, unsigned int, const struct timespec*
 int iprecv(int, void*, unsigned int, int, const struct timespec*, IPCMessageContext_t*);
 """,
     "io.h": "int close(int);\n",
+    "internal/_utils.h": "#include <os/osdefs.h>\nuuid_t GetNativeHandle(int);\n",
     "ioset.h": """
 #pragma once
 #define IOSET_ADD 1
@@ -65,10 +75,9 @@ def build_and_run(directory, sources, check):
     """Build the test with the given link sources and return the exit code of its run."""
     binary = Path(directory) / "test"
     # The link keeps its functions as pointers of another type, so that check is off.
-    # The host C library defines TIME_MONOTONIC only for C23. Use Vali's value.
     command = [os.environ.get("CC", "clang"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-parameter", "-Wno-unused-function",
-               "-DMOLLENOS", "-DVALI", "-DTIME_MONOTONIC=3", "-Dtimespec_get=TestTimespecGet", "-UNDEBUG",
+               "-DMOLLENOS", "-DVALI", "-UNDEBUG",
                "-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-sanitize-recover=all", "-g",
                "-I" + directory, "-I" + str(LINK)]
     command += ["-I" + str(ROOT / path) for path in

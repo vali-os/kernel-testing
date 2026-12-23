@@ -150,6 +150,45 @@ graphics-displaytest-session-end checks:
 - session-end-name-prefix: a case name on the command line that only begins
   with a known name is taken.
 
+The faults of the modes mode of the display board test
+(testing/target/displaytest/modes.c), which graphics-displaytest-modes checks:
+- modes-failed-goes-on: the next mode is tried without mode 0 after a failure.
+- modes-stays-in-last: the program does not go back to mode 0.
+- modes-skip-fails: a mode without an image counts as failed.
+- modes-old-image-kept: the image before is never dropped.
+- modes-image-dropped-early: the image on the screen is dropped before the
+  next one is shown.
+- modes-failed-image-kept: the image of a failed mode is kept.
+- modes-not-shown-passes: a mode without a presented event counts as shown.
+- modes-no-hold: a mode is not held.
+- modes-zero-failure-passes: the test passes although mode 0 cannot be shown
+  again.
+- modes-failed-mode-passes: the test passes although a mode failed.
+- modes-border-short: the border misses the right edge.
+- modes-one-block-more: the picture has one block too many.
+- modes-one-row-of-blocks: the blocks after the tenth cover the first ones.
+
+The faults of the hotplug mode of the display board test
+(testing/target/displaytest/hotplug.c), which graphics-displaytest-hotplug
+checks:
+- hotplug-any-state-ends-the-wait: a wait ends at the first event, whatever its state.
+- hotplug-first-match-ends-the-wait: a wait ends at the first event with its state, also when a
+  newer one is there.
+- hotplug-timeout-passes: a wait that ran out passes.
+- hotplug-each-event-waits-again: an event of another state gives the wait 60 more seconds.
+- hotplug-failed-wait-goes-on: a failed call of WaitEvent is tried again.
+- hotplug-events-not-counted: the count of events stays at zero.
+- hotplug-time-from-the-start: the times count from the first picture and not from the event
+  before.
+- hotplug-no-picture-without-a-monitor: the present while the cable is out is left out.
+- hotplug-present-not-waited-for: a present that is never shown passes.
+- hotplug-list-not-read-again: the last picture uses the list from before the pull.
+- hotplug-old-image-kept: the image before the present is never dropped.
+- hotplug-last-image-kept: the image before the last picture is never dropped.
+- hotplug-failed-step-goes-on: the next step runs after one that failed.
+- hotplug-apply-failure-passes: a refused apply_state passes.
+- hotplug-same-picture: all pictures have the same count of blocks.
+
 The faults of the session handles in the graphics core and its protocol
 (session.c, service.c, requests.c and protocol.c, stage 4 of
 docs/display-session-end-design.md), which graphics-session-handle checks:
@@ -310,6 +349,8 @@ TESTS = {
     'graphics-v3d-hardware-storage': 'graphics-v3d-hardware-storage-test',
     'graphics-displaytest-gpu': 'graphics-displaytest-gpu-test',
     'graphics-displaytest-session-end': 'graphics-displaytest-session-end-test',
+    'graphics-displaytest-modes': 'graphics-displaytest-modes-test',
+    'graphics-displaytest-hotplug': 'graphics-displaytest-hotplug-test',
     'graphics-v3d-clear-list': 'graphics-v3d-clear-list-test',
     'graphics-v3d-vali-import': 'graphics-v3d-vali-import-test',
     'graphics-v3d-vali-handles': 'graphics-v3d-vali-handles-test',
@@ -1206,6 +1247,200 @@ MUTATIONS = {
         'old': '        closeStatus = V3dCallClose(run);',
         'new': '        closeStatus = OS_EOK;',
         'fails': ['graphics-v3d-clear'],
+    }),
+    'modes-failed-goes-on': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': 'if (outcome == __OutcomeFailed && __ShowMode(',
+        'new': 'if (false && __ShowMode(',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-stays-in-last': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': 'run.ShownMode != 0)) {',
+        'new': 'false)) {',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-skip-fails': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '        return __OutcomeSkipped;\n',
+        'new': '        return __OutcomeFailed;\n',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-old-image-kept': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '    __DropSlot(run, 1U - slot);\n',
+        'new': '',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-image-dropped-early': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '    sent = calls->Now(calls->Context);\n',
+        'new': ('    __DropSlot(run, 1U - slot);\n'
+                '    sent = calls->Now(calls->Context);\n'),
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-failed-image-kept': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': ('              (unsigned long long)((answered - sent) / 1000000U));\n'
+                '        __DropSlot(run, slot);\n'),
+        'new': '              (unsigned long long)((answered - sent) / 1000000U));\n',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-not-shown-passes': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '    status = calls->WaitShown(calls->Context, slot);\n',
+        'new': ('    status = calls->WaitShown(calls->Context, slot);\n'
+                '    status = OS_EOK;\n'),
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-no-hold': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '        calls->Sleep(calls->Context, DISPLAY_MODES_HOLD_NS);\n',
+        'new': '',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-zero-failure-passes': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': ('    if (status != OS_EOK) {\n'
+                '        ERROR("displaytest: FAIL modes:'),
+        'new': ('    if (false) {\n'
+                '        ERROR("displaytest: FAIL modes:'),
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-failed-mode-passes': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '    if (firstFailure != OS_EOK) {',
+        'new': '    if (false) {',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-border-short': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': '__Fill(image, image->Width - border, 0,',
+        'new': '__Fill(image, image->Width - border - 1U, 0,',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-one-block-more': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': 'for (uint32_t i = 0; i < number; i++) {',
+        'new': 'for (uint32_t i = 0; i <= number; i++) {',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'modes-one-row-of-blocks': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': 'cell * (row + 1U)',
+        'new': 'cell + row * 0U',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'hotplug-any-state-ends-the-wait': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '        newest = event.State;\n',
+        'new': '        newest = wanted;\n',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-first-match-ends-the-wait': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '        status = calls->WaitEvent(',
+        'new': ('        if (newest == wanted) {\n'
+                '            return OS_EOK;\n'
+                '        }\n'
+                '        status = calls->WaitEvent('),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-timeout-passes': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': ('                  __StateText(wanted), DISPLAY_HOTPLUG_WAIT_SECONDS);\n'
+                '            return status;\n'),
+        'new': ('                  __StateText(wanted), DISPLAY_HOTPLUG_WAIT_SECONDS);\n'
+                '            return OS_EOK;\n'),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-each-event-waits-again': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '        newest = event.State;\n',
+        'new': ('        newest = event.State;\n'
+                '        deadline = calls->Modes.Now(calls->Modes.Context) + DISPLAY_HOTPLUG_WAIT_SECONDS * __NSEC_PER_SEC;\n'),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-failed-wait-goes-on': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': ('            ERROR("displaytest: hotplug: waiting for an event failed: %u", status);\n'
+                '            return status;\n'),
+        'new': ('            ERROR("displaytest: hotplug: waiting for an event failed: %u", status);\n'
+                '            continue;\n'),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-events-not-counted': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '    run->EventCount++;\n',
+        'new': '',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-time-from-the-start': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '    run->LastEventAt = event->Time;\n',
+        'new': '',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-no-picture-without-a-monitor': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '        status = steps[i].Run(&run);\n',
+        'new': '        status = steps[i].Run == __PresentWithoutMonitor ? OS_EOK : steps[i].Run(&run);\n',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-present-not-waited-for': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': ('    status = __WaitShown(run, slot, 1U, sentAt);\n'
+                '    if (status != OS_EOK) {\n'
+                '        return status;\n'
+                '    }\n'),
+        'new': ('    (void)__WaitShown(run, slot, 1U, sentAt);\n'
+                '    run->Shown = slot;\n'),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-list-not-read-again': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': ('    uint32_t                        before = run->Shown;\n'
+                '    oserr_t                         status;\n'
+                '\n'
+                '    status = __ReadList(run);\n'),
+        'new': ('    uint32_t                        before = run->Shown;\n'
+                '    oserr_t                         status;\n'
+                '\n'
+                '    status = OS_EOK;\n'),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-old-image-kept': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '    calls->Modes.DropImage(calls->Modes.Context, before);\n',
+        'new': '',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-last-image-kept': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '    modes->DropImage(modes->Context, before);\n',
+        'new': '    (void)modes;\n    (void)before;\n',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-failed-step-goes-on': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': ('                  i + 1U, steps[i].Name, status, run.EventCount);\n'
+                '            return status;\n'),
+        'new': '                  i + 1U, steps[i].Name, status, run.EventCount);\n',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-apply-failure-passes': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': ('        ERROR("displaytest: hotplug: apply_state of picture %u answered %u", number, status);\n'
+                '        return status;\n'),
+        'new': ('        ERROR("displaytest: hotplug: apply_state of picture %u answered %u", number, status);\n'
+                '        return OS_EOK;\n'),
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'hotplug-same-picture': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': '    DisplayModesPaint(&image, number);\n',
+        'new': '    DisplayModesPaint(&image, 0U * number);\n',
+        'fails': ['graphics-displaytest-hotplug'],
     }),
     'graphics-end-busy-fails': dict(DISPLAY_TEST, **{
         'file': 'graphics_end.c',

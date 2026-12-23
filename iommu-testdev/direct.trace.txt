@@ -1,3 +1,3 @@
 pci_cfg_write iommu-testdev 00:03.0 @0x4 <- 0x406
-iommu_testdev_dma_write gva=0x7c000000 len=64
-iommu_testdev_dma_write gva=0x17e1da000 len=64
+iommu_testdev_dma_write gva=0x7c000000 len=4
+iommu_testdev_dma_write gva=0x17e40d000 len=4

@@ -16,11 +16,11 @@
  *
  * IOMMU Boot Unit List Tests
  * Compiles the production kernel/memory/dma/iommu/boot-units.c and checks
- * how units are added, started and polled, and what the list answers about
- * a unit. Fake units stand in for the architecture's units, and the fakes of
- * boot_units_fakes.inc stand in for the shared start state, ThreadCreate, and
- * the clock, the sleep and the fault round of the fault loop, so the cases
- * control every input and see every call.
+ * how units are added, started, polled and stopped, and what the list answers
+ * about a unit. Fake units stand in for the architecture's units, and the
+ * fakes of boot_units_fakes.inc stand in for the shared start state,
+ * ThreadCreate, and the clock, the sleep and the fault round of the fault loop,
+ * so the cases control every input and see every call.
  */
 
 #include <os/osdefs.h>
@@ -77,11 +77,15 @@ typedef struct __FakeUnit {
     unsigned int    PollCalls;
     uint32_t        PolledCapacity;
     DMAIOMMUFault_t* PolledFaults;
+    oserr_t         StopResult;
+    unsigned int    StopCalls;
 } __FakeUnit_t;
 
 static __FakeUnit_t  g_fakeUnits[DMA_IOMMU_MAX_UNITS + 1];
 static __FakeUnit_t* g_startOrder[DMA_IOMMU_MAX_UNITS + 1];
 static unsigned int  g_startCount;
+static __FakeUnit_t* g_stopOrder[DMA_IOMMU_MAX_UNITS + 1];
+static unsigned int  g_stopCount;
 
 static oserr_t
 __FakeStart(
@@ -128,10 +132,32 @@ __FakeGetBackend(
     return (struct DMAIOMMUUnit*)&fake->Backend;
 }
 
+// Stop runs in the power system call, never on the iommu thread.
+static oserr_t
+__FakeStop(
+    _In_ void* unit)
+{
+    __FakeUnit_t* fake = unit;
+
+    assert(unit != NULL && !g_threadRunning);
+    assert(g_stopCount <= DMA_IOMMU_MAX_UNITS);
+    fake->StopCalls++;
+    g_stopOrder[g_stopCount++] = fake;
+    return fake->StopResult;
+}
+
+// The calls of a unit without a Stop call, which most cases use, and of one
+// with it.
 static const DMAIOMMUBootUnitOps_t g_fakeOps = {
     .Start      = __FakeStart,
     .Poll       = __FakePoll,
     .GetBackend = __FakeGetBackend
+};
+static const DMAIOMMUBootUnitOps_t g_fakeStopOps = {
+    .Start      = __FakeStart,
+    .Poll       = __FakePoll,
+    .GetBackend = __FakeGetBackend,
+    .Stop       = __FakeStop
 };
 
 // Empties the list. Every record gets a state outside the enum, so a unit
@@ -147,6 +173,8 @@ __Reset(void)
     memset(g_fakeUnits, 0, sizeof(g_fakeUnits));
     memset(g_startOrder, 0, sizeof(g_startOrder));
     g_startCount = 0;
+    memset(g_stopOrder, 0, sizeof(g_stopOrder));
+    g_stopCount = 0;
     __ResetStartFakes();
     g_errors = 0;
     g_debugLines = 0;
@@ -589,6 +617,67 @@ TestPollRefusesBadArguments(void)
     assert(unit == NULL && count == 99 && __PollCalls() == 0);
 }
 
+// Adds one unit with the given calls and puts it in state.
+static void
+__AddUnitIn(
+    _In_ const DMAIOMMUBootUnitOps_t* ops,
+    _In_ enum DMAIOMMUBootUnitState   state)
+{
+    uint32_t index = UINT32_MAX;
+
+    assert(DMAIOMMUBootUnitsAdd(ops, &g_fakeUnits[g_bootUnitCount], &index) == OS_EOK);
+    atomic_store(&g_bootUnits[index].State, state);
+}
+
+// Every unit with a Stop call is stopped once, in index order, whatever its
+// state. A unit without one is skipped. The states do not change, and nothing
+// is logged, begun or slept.
+static void
+TestStopEveryState(void)
+{
+    // An empty list. A record past the unit count is never stopped, even one
+    // that looks started.
+    __Reset();
+    g_bootUnits[0].Ops = &g_fakeStopOps;
+    g_bootUnits[0].Unit = &g_fakeUnits[0];
+    atomic_store(&g_bootUnits[0].State, DMAIOMMUBootUnitStarted);
+    DMAIOMMUBootUnitsStop();
+    assert(g_stopCount == 0 && g_errors == 0);
+
+    __AddUnitIn(&g_fakeStopOps, DMAIOMMUBootUnitWaiting);
+    __AddUnitIn(&g_fakeOps, DMAIOMMUBootUnitStarted);
+    __AddUnitIn(&g_fakeStopOps, DMAIOMMUBootUnitStarted);
+    __AddUnitIn(&g_fakeStopOps, DMAIOMMUBootUnitStartFailed);
+
+    DMAIOMMUBootUnitsStop();
+    assert(g_stopCount == 3);
+    assert(g_stopOrder[0] == &g_fakeUnits[0]);
+    assert(g_stopOrder[1] == &g_fakeUnits[2]);
+    assert(g_stopOrder[2] == &g_fakeUnits[3]);
+    assert(__State(0) == DMAIOMMUBootUnitWaiting && __State(1) == DMAIOMMUBootUnitStarted);
+    assert(__State(2) == DMAIOMMUBootUnitStarted && __State(3) == DMAIOMMUBootUnitStartFailed);
+    assert(g_errors == 0 && g_debugLines == 0);
+    assert(g_beginCalls == 0 && g_threadCalls == 0 && g_sleepCalls == 0);
+}
+
+// A failed Stop is logged with the index of the unit and the status, and the
+// units after it are still stopped.
+static void
+TestStopGoesOnAfterFailure(void)
+{
+    __Reset();
+    __AddUnitIn(&g_fakeStopOps, DMAIOMMUBootUnitStarted);
+    __AddUnitIn(&g_fakeStopOps, DMAIOMMUBootUnitStarted);
+    __AddUnitIn(&g_fakeStopOps, DMAIOMMUBootUnitStarted);
+    g_fakeUnits[1].StopResult = OS_ETIMEOUT;
+
+    DMAIOMMUBootUnitsStop();
+    assert(g_stopCount == 3);
+    assert(g_fakeUnits[0].StopCalls == 1 && g_fakeUnits[1].StopCalls == 1 && g_fakeUnits[2].StopCalls == 1);
+    assert(g_errors == 1);
+    assert(strcmp(g_lastError, "DMAIOMMUBootUnitsStop: stopping IOMMU unit 1 failed: 6") == 0);
+}
+
 int
 main(void)
 {
@@ -608,6 +697,8 @@ main(void)
     TestQueries();
     TestPollOnlyStartedUnits();
     TestPollRefusesBadArguments();
+    TestStopEveryState();
+    TestStopGoesOnAfterFailure();
     printf("IOMMU boot unit list tests passed\n");
     return 0;
 }

@@ -868,7 +868,8 @@ mutations = {
         "        if (owner->Node != hostNode || owner->Kind != kind) {", "        if (owner->Node != hostNode) {"),
     # The HDMI nodes wait for a controller on the dvp node (__DvpControllerBoard
     # in platform_display_test.inc), on the Pi 4 tree with the display overlay.
-    # The I2C kind of a tree device, on the DDC controller of HDMI0.
+    # The I2C kind of a tree device, on the DDC controllers of the HDMI nodes
+    # (__DdcControllerBoard).
     "ddc-lookup-refuses-i2c": ("services/deviced/firmware/bindings/controllers.c",
         "                                 DEVICE_CONTROLLER_I2C | DEVICE_CONTROLLER_PINS |",
         "                                 DEVICE_CONTROLLER_PINS |"),
@@ -876,6 +877,75 @@ mutations = {
         "        status = DmI2cRegister(controller, &nodes);", "        status = OS_EOK;"),
     "ddc-waiting-kind-unnamed": ("services/deviced/dependency/consumer/waiting.c",
         "        case FdtPlatformI2c:    return \"I2C controller\";\n", ""),
+    "ddc-property-not-planned": ("services/deviced/firmware/bindings/dependencies.c",
+        "    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &ldeps);", "    status = OS_EOK;"),
+    "ddc-waiting-ignores-i2c": ("services/deviced/dependency/consumer/waiting.c",
+        "        if (consumer->Plan[i].Fixed) {",
+        "        if (consumer->Plan[i].Fixed || consumer->Plan[i].Kind == FdtPlatformI2c) {"),
+    "ddc-prepare-reserves-no-user": ("services/deviced/dependency/consumer/prepare.c",
+        "        if (consumer->Plan[i].Fixed) {\n            continue;\n        }\n\n        owners[i] = ",
+        "        if (consumer->Plan[i].Fixed || consumer->Plan[i].Kind == FdtPlatformI2c) {\n            continue;\n        }\n\n        owners[i] = "),
+    # Which I2C controller serves a node (DmControllerI2cTarget).
+    "ddc-target-any-node": ("services/deviced/dependency/controller/controller.c",
+        "        if (controller->I2cNode == node && controller->State == DmControllerWorking) {",
+        "        if (controller->I2cNode != FDT_CONTROLLER_NONE && controller->State == DmControllerWorking) {"),
+    "ddc-target-ended": ("services/deviced/dependency/controller/controller.c",
+        "        if (controller->I2cNode == node && controller->State == DmControllerWorking) {",
+        "        if (controller->I2cNode == node) {"),
+    "ddc-target-first-only": ("services/deviced/dependency/controller/controller.c",
+        "    for (controller = g_controllers; controller != NULL; controller = controller->Next) {\n"
+        "        if (controller->I2cNode == node &&",
+        "    for (controller = g_controllers; controller != NULL; controller = NULL) {\n"
+        "        if (controller->I2cNode == node &&"),
+    "ddc-target-ids-swapped": ("services/deviced/dependency/controller/controller.c",
+        "            *deviceId = controller->Target.DeviceId;\n            *driverHandle = controller->Target.DriverHandle;",
+        "            *deviceId = controller->Target.DriverHandle;\n            *driverHandle = controller->Target.DeviceId;"),
+    # The connections request (consumer/connections.c), its route and the
+    # libddk wrapper.
+    "connections-not-routed": ("services/deviced/dependency/consumer/requests.c",
+        "        case OSIOCTLREQUEST_DEVICE_CONNECTIONS:", "        case OSIOCTLREQUEST_DEVICE_CONNECTIONS + 1:"),
+    "connections-need-prepare": ("services/deviced/dependency/consumer/requests.c",
+        "            return DmConsumerConnections(consumer, buffer, length);",
+        "            if (!DmConsumerIsPrepared(consumer)) {\n                return OS_EBUSY;\n            }\n            return DmConsumerConnections(consumer, buffer, length);"),
+    "connections-size-unchecked": ("services/deviced/dependency/consumer/connections.c",
+        "    if (buffer == NULL || length != sizeof(struct DeviceConnectionsRequest)) {", "    if (buffer == NULL) {"),
+    "connections-version-unchecked": ("services/deviced/dependency/consumer/connections.c",
+        "    if (request->Version != DEVICE_CONNECTIONS_VERSION) {", "    if (0) {"),
+    "connections-broken-plan-answered": ("services/deviced/dependency/consumer/connections.c",
+        "    status = DmConsumerPlanRequire(consumer);", "    status = OS_EOK;"),
+    "connections-index-unchecked": ("services/deviced/dependency/consumer/connections.c",
+        "        if (request->Index >= answer.ConnectionCount) {", "        if (0) {"),
+    "connections-index-one-past": ("services/deviced/dependency/consumer/connections.c",
+        "        if (request->Index >= answer.ConnectionCount) {", "        if (request->Index > answer.ConnectionCount) {"),
+    "connections-other-kind-counted": ("services/deviced/dependency/consumer/connections.c",
+        "        if (dependency->Kind != FdtPlatformI2c || dependency->Consumer != consumer->Node) {",
+        "        if (dependency->Consumer != consumer->Node) {"),
+    "connections-other-node-counted": ("services/deviced/dependency/consumer/connections.c",
+        "        if (dependency->Kind != FdtPlatformI2c || dependency->Consumer != consumer->Node) {",
+        "        if (dependency->Kind != FdtPlatformI2c) {"),
+    "connections-wrong-controller": ("services/deviced/dependency/consumer/connections.c",
+        "            *node = dependency->NodeOffset;", "            *node = dependency->Consumer;"),
+    "connections-values-describe-controller": ("services/deviced/dependency/consumer/connections.c",
+        "    if (request->Index != DEVICE_CONNECTIONS_DEVICE) {", "    __DescribeController(node, &answer.Connection);\n    if (request->Index != DEVICE_CONNECTIONS_DEVICE) {"),
+    "connections-values-refused": ("services/deviced/dependency/consumer/connections.c",
+        "    if (request->Index != DEVICE_CONNECTIONS_DEVICE) {", "    if (1) {"),
+    "connections-wrong-kind": ("services/deviced/dependency/consumer/connections.c",
+        "    connection->Kind = DeviceConnectionI2c;", "    connection->Kind = DeviceConnectionSpi;"),
+    "connections-interrupt-zero": ("services/deviced/dependency/consumer/connections.c",
+        "    connection->InterruptIndex = DEVICE_CONNECTION_NO_INTERRUPT;\n", ""),
+    "connections-index-not-answered": ("services/deviced/dependency/consumer/connections.c",
+        "    answer.Index = request->Index;\n", ""),
+    "connections-version-not-answered": ("services/deviced/dependency/consumer/connections.c",
+        "    answer.Version = DEVICE_CONNECTIONS_VERSION;\n", ""),
+    "connections-without-dependency-lock": ("services/deviced/dependency/consumer/connections.c",
+        "    DmDependencyLock();\n    status = DmControllerI2cTarget(node, &connection->ControllerId, &connection->ControllerDriver);\n    DmDependencyUnlock();",
+        "    status = DmControllerI2cTarget(node, &connection->ControllerId, &connection->ControllerDriver);"),
+    "connections-ddk-wrong-version": ("librt/libddk/devices/connections.c",
+        "    request.Version = DEVICE_CONNECTIONS_VERSION;", "    request.Version = DEVICE_CONNECTIONS_VERSION + 1;"),
+    "connections-ddk-index-not-sent": ("librt/libddk/devices/connections.c",
+        "    request.Index = index;\n", ""),
+    "connections-ddk-failure-copied": ("librt/libddk/devices/connections.c",
+        "    if (status != OS_EOK) {\n        return status;", "    if (status != OS_EOK) {\n        *answer = request;\n        return status;"),
     "dvp-kept-from-drivers": ("services/deviced/bus/platform/lifecycle/managed-nodes.c",
         "    \"brcm,brcmstb-reset\",\n", "    \"brcm,brcmstb-reset\",\n    \"brcm,brcm2711-dvp\",\n"),
     "dvp-waiting-ignores-reset": ("services/deviced/dependency/consumer/waiting.c",
@@ -1041,6 +1111,17 @@ PYTHON
                     owner-key-node-only owner-key-same-kind-twice owner-key-find-ignores-kind \
                     owner-key-users-ignore-kind owner-key-unregister-any-kind \
                     ddc-lookup-refuses-i2c ddc-enable-skips-owner ddc-waiting-kind-unnamed \
+                    ddc-property-not-planned ddc-waiting-ignores-i2c ddc-prepare-reserves-no-user \
+                    ddc-target-any-node ddc-target-ended ddc-target-first-only ddc-target-ids-swapped \
+                    connections-not-routed connections-need-prepare connections-size-unchecked \
+                    connections-version-unchecked connections-broken-plan-answered \
+                    connections-index-unchecked connections-index-one-past connections-other-kind-counted \
+                    connections-other-node-counted connections-wrong-controller \
+                    connections-values-describe-controller connections-values-refused \
+                    connections-wrong-kind connections-interrupt-zero connections-index-not-answered \
+                    connections-version-not-answered connections-without-dependency-lock \
+                    connections-ddk-wrong-version connections-ddk-index-not-sent \
+                    connections-ddk-failure-copied \
                     dvp-kept-from-drivers dvp-waiting-ignores-reset dvp-waiting-ignores-clock \
                     dvp-enable-skips-reset dvp-enable-no-release \
                     board-range-not-grown board-range-shrinks board-range-page-rule-skipped \
@@ -1161,6 +1242,18 @@ PYTHON
             acpi-route-pin-not-sent) macro=CONTROLLER_CALLS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             owner-key-*) macro=DEPENDENCY_OWNERS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             ddc-lookup-refuses-i2c) macro=CONTROLLERS_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            ddc-property-not-planned)
+                macro=DEPENDENCIES_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            ddc-prepare-reserves-no-user)
+                macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            ddc-waiting-ignores-i2c)
+                macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
+            connections-not-routed|connections-need-prepare)
+                macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/cm5-display.dtb" 0 cm5-display) ;;
+            connections-ddk-*)
+                macro=DDK_CONNECTIONS_SOURCE; fixture=("$temporary/cm5-display.dtb" 0 cm5-display) ;;
+            connections-*)
+                macro=CONSUMER_CONNECTIONS_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;
             ddc-waiting-kind-unnamed)
                 macro=CONSUMER_WAITING_SOURCE; fixture=("$temporary/cm5-display.dtb" 0 cm5-display) ;;
             ddc-*) macro=CONTROLLER_SOURCE; fixture=("$temporary/pi4-display.dtb" 0 pi4-display) ;;

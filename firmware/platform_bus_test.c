@@ -180,6 +180,15 @@ static oserr_t __TestPublicationAddCopy(struct DmPublicationGroup*, const DmDevi
 #define CONSUMER_CLOCK_SOURCE "../../services/deviced/dependency/consumer/clock.c"
 #endif
 #include CONSUMER_CLOCK_SOURCE
+#ifndef CONSUMER_CONNECTIONS_SOURCE
+#define CONSUMER_CONNECTIONS_SOURCE "../../services/deviced/dependency/consumer/connections.c"
+#endif
+// The lookup of the controller needs the dependency lock, so the test checks
+// that it is held (__TestI2cTarget).
+static oserr_t __TestI2cTarget(uint32_t node, uuid_t* deviceId, uuid_t* driverHandle);
+#define DmControllerI2cTarget __TestI2cTarget
+#include CONSUMER_CONNECTIONS_SOURCE
+#undef DmControllerI2cTarget
 #ifndef CONSUMER_WAITING_SOURCE
 #define CONSUMER_WAITING_SOURCE "../../services/deviced/dependency/consumer/waiting.c"
 #endif
@@ -255,6 +264,10 @@ int __TestJobSleep(const struct timespec* until);
 #define DDK_GPIO_LINE_SOURCE "../../librt/libddk/devices/gpio-line.c"
 #endif
 #include DDK_GPIO_LINE_SOURCE
+#ifndef DDK_CONNECTIONS_SOURCE
+#define DDK_CONNECTIONS_SOURCE "../../librt/libddk/devices/connections.c"
+#endif
+#include DDK_CONNECTIONS_SOURCE
 #include "../../modules/storage/sd/firmware.c"
 #include "../../librt/libds/list.c"
 #undef realloc
@@ -1295,15 +1308,15 @@ __Exercise(struct PlatformBus* bus, int synthetic)
     if (__FindCompatible(bus, "brcm,bcm2712-hvs") != NULL) {
         __DisplayStopBoard(bus, "brcm,bcm2712-hvs");
     }
-    // The I2C controller of HDMI0 can be enabled and nothing waits for it.
-    // The HDMI nodes wait for a controller on the dvp node.
+    // The HDMI nodes wait for a controller on the dvp node, and each for its
+    // own I2C controller.
     if (__FindCompatible(bus, "brcm,bcm2711-hdmi0") != NULL) {
-        __DdcControllerBoard(bus, "i2c@7ef04500", "brcm,bcm2711-hdmi0");
         __DvpControllerBoard(bus, "brcm,bcm2711-hdmi0", "brcm,bcm2711-hdmi1");
+        __DdcControllerBoard(bus, "brcm,bcm2711-hdmi0", "i2c@7ef04500", "brcm,bcm2711-hdmi1", "i2c@7ef09500");
     }
     if (__FindCompatible(bus, "brcm,bcm2712-hdmi0") != NULL) {
-        __DdcControllerBoard(bus, "i2c@7d508200", "brcm,bcm2712-hdmi0");
         __DvpControllerBoard(bus, "brcm,bcm2712-hdmi0", "brcm,bcm2712-hdmi1");
+        __DdcControllerBoard(bus, "brcm,bcm2712-hdmi0", "i2c@7d508200", "brcm,bcm2712-hdmi1", "i2c@7d508280");
     }
     if (synthetic) {
         entry = __FindCompatible(bus, "test,device");

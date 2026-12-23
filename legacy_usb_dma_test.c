@@ -390,6 +390,35 @@ __TestBounceAdmission(void)
 }
 #endif
 
+// None of these drivers can prove that the controller has let go of a pulled
+// device, so none says that its detach is done. EHCI still cancels the
+// transfers of that device, and only those.
+extern int g_transferWalks, g_transferPasses;
+
+static void
+__TestDetachWithoutProof(void)
+{
+    USBAddress_t address = { .HubAddress = 1, .PortAddress = 2, .DeviceAddress = 3 };
+
+    CHECK(HCIDeviceDetach(&g_controller.Base, &address, NULL) == OS_ENOTSUPPORTED);
+#if defined(TEST_EHCI)
+    CHECK(g_transferWalks == 1 && g_transferPasses == 1);
+    {
+        struct EhciDetachContext context = { .Address = address };
+        UsbManagerTransfer_t     pulled = {
+            .Address = address, .ResultCode = USBTRANSFERCODE_SUCCESS, .State = USBTRANSFER_STATE_QUEUED
+        };
+        UsbManagerTransfer_t     other = pulled;
+
+        other.Address.PortAddress = 4;
+        __DetachTransfer(&g_controller.Base, &pulled, &context);
+        __DetachTransfer(&g_controller.Base, &other, &context);
+        CHECK(pulled.ResultCode == USBTRANSFERCODE_CANCELLED && pulled.State == USBTRANSFER_STATE_CLEANUP);
+        CHECK(other.ResultCode == USBTRANSFERCODE_SUCCESS && other.State == USBTRANSFER_STATE_QUEUED);
+    }
+#endif
+}
+
 int main(void)
 {
     g_controller.Base.Scheduler = &g_scheduler;
@@ -423,6 +452,7 @@ int main(void)
     __TestPreparation();
     __TestHandoff();
     __TestCleanup();
+    __TestDetachWithoutProof();
 #if defined(TEST_OHCI)
     __TestDescriptorBudget();
 #endif

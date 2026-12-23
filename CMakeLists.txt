@@ -88,7 +88,7 @@ add_test(NAME dma_syscall_test
 add_test(NAME uhci_bounce_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/uhci_bounce_test.py)
 add_test(NAME fs_shm_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/fs_shm_test.py)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/fs_shm_test.py --mutation-check)
 add_test(NAME filed_storage_unregister_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/filed_storage_unregister_test.py --mutation-check)
 add_test(NAME filed_storage_lifecycle_test
@@ -143,6 +143,8 @@ add_test(NAME kernel_log_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_log_test.py --mutation-check)
 add_test(NAME system_power_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/system_power_test.py --mutation-check)
+add_test(NAME power_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/power_boot_test.py --mutation-check)
 add_test(NAME syslogd_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/syslogd_test.py --mutation-check)
 add_test(NAME ioset_ctrl_test
@@ -167,6 +169,8 @@ add_test(NAME libc_descriptor_stream_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libc_descriptor_stream_test.py --mutation-check)
 add_test(NAME libc_descriptor_file_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libc_descriptor_file_test.py --mutation-check)
+add_test(NAME libos_result_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libos_result_test.py --mutation-check)
 add_test(NAME sd_card_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sd_card_test.py --mutation-check)
 add_test(NAME sd_storage_test
@@ -284,7 +288,7 @@ add_test(NAME netadapter_packet_test
 add_test(NAME netd_core_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py)
 add_test(NAME netd_core_tsan_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py --tsan ring_test command_test bridge_thread_test stack_shutdown_test lifecycle_thread_test operation_test operation_output_test)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py --tsan ring_test command_test bridge_thread_test stack_shutdown_test lifecycle_thread_test)
 add_test(NAME netd_core_ubsan_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py --ubsan)
 add_test(NAME netd_stack_adapter_test
@@ -596,6 +600,8 @@ add_test(NAME client_reader_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/client_reader_test.py --mutation-check)
 add_test(NAME client_reader_boot_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/client_reader_boot_test.py)
+add_test(NAME ring_full_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ring_full_boot_test.py)
 add_test(NAME deadline_clock_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/deadline_clock_test.py --mutation-check)
 add_test(NAME x86_timer_test
@@ -614,6 +620,10 @@ add_test(NAME sdtransfer_check_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/sdtransfer_check_test.py --mutation-check)
 add_test(NAME served_setup_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/served_setup_test.py --mutation-check)
+add_test(NAME processd_load_file_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/processd_load_file_test.py --mutation-check)
+add_test(NAME libc_exit_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libc_exit_test.py --mutation-check)
 add_test(NAME shm_device_persistent_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_device_persistent_test.py)
 add_test(NAME shm_device_walk_test

@@ -62,6 +62,10 @@
 #define TEST_SENDS_PER_SOCKET 4
 #define TEST_SEND_BUDGET      2
 
+// The data places of the bridge for the interface. It keeps one of them for ICMP
+// and one for TCP, so UDP gets two less.
+#define TEST_DATA_PLACES 16
+
 static const uint8_t g_ourLink[NET_MAC_SIZE] = { 2, 0, 0, 0, 0, 1 };
 static const uint8_t g_peerLink[NET_MAC_SIZE] = { 2, 0, 0, 0, 0, 2 };
 static const uint8_t g_broadcastLink[NET_MAC_SIZE] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -95,6 +99,8 @@ typedef struct Fixture {
     SentFrame_t          Sent[SENT_FRAMES];
     uint32_t             SentCount;
     uint32_t             Finished;
+    // The adapter model has no free transmit slot.
+    bool                 TxFull;
 
     // What the hooks saw.
     Event_t              Events[64];
@@ -157,6 +163,9 @@ TxAcquire(void* context, uuid_t device, uint32_t port, uint64_t instance, NetAda
 {
     Fixture_t* fixture = context;
 
+    if (fixture->TxFull) {
+        return OS_EBUSY;
+    }
     memset(fixture->TxBuffer, 0xCC, sizeof(fixture->TxBuffer));
     packet->Data = fixture->TxBuffer;
     packet->Capacity = sizeof(fixture->TxBuffer);
@@ -310,8 +319,8 @@ static NetTcpConfig_t
 TestTcpConfig(void)
 {
     NetTcpConfig_t config = {
-        .MaxSockets = TEST_SOCKETS + 8, .MaxSegments = 16, .MaxSegmentsPerConnection = 4,
-        .EphemeralFirst = 41000, .EphemeralLast = 41030, .Account = 3, .HopLimit = 64, .MaxBacklog = 4,
+        .MaxSockets = TEST_SOCKETS + 8, .MaxSegmentsPerConnection = 4,
+        .EphemeralFirst = 41000, .EphemeralLast = 41030, .HopLimit = 64, .MaxBacklog = 4,
         .RetransmitFirstNanoseconds = SECOND, .RetransmitMinNanoseconds = SECOND / 5,
         .RetransmitMaxNanoseconds = 120 * SECOND, .RetransmitFallbackNanoseconds = 3 * SECOND,
         .DelayedAckNanoseconds = SECOND / 25, .SynRetries = 2, .SynAckRetries = 2, .DataRetries = 3,
@@ -328,21 +337,17 @@ FixedRandom(void* context)
     return 0;
 }
 
-// Creates the stack with one adapter. maxPerAccount limits the datagrams of
-// UDP in the output engine.
+// Creates the stack with one adapter. dataPlaces limits the data frames of the
+// interface in the bridge.
 static void
-CreateStack(Fixture_t* fixture, uint32_t maxPerAccount)
+CreateStack(Fixture_t* fixture, uint32_t dataPlaces)
 {
     NetCoreConfig_t config = {
         .Bridge = {
-            .RxRecords = RX_BUFFERS, .TxRecords = 32, .TxPerInterface = 16, .TxControlReserve = 4,
+            .RxRecords = RX_BUFFERS, .TxRecords = 32, .TxPerInterface = dataPlaces, .TxControlReserve = 4,
             .MaxPorts = 1, .RetryNanoseconds = 1000,
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }
-        },
-        .Output = {
-            .MaxRequests = 32, .MaxBytes = 64 * 1024, .MaxPerAccount = maxPerAccount, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
         },
         .MaxInterfaces = 1, .MaxRoutes = 4, .MaxAddresses = 4, .MaxTimers = 32, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
@@ -399,14 +404,14 @@ CheckBroadcastRoute(Fixture_t* fixture)
 // Creates the stack with ARP, IPv4, ICMP, UDP, TCP and the layer with the given
 // settings, the hooks of the tests and one running adapter.
 static Fixture_t*
-StartWith(const NetInetConfig_t* inetConfig, uint32_t maxPerAccount)
+StartWith(const NetInetConfig_t* inetConfig, uint32_t dataPlaces)
 {
     static const NetArpConfig_t arpConfig = {
-        .MaxNeighbors = 4, .MaxRequests = 2, .RetryNanoseconds = SECOND,
+        .MaxNeighbors = 8, .MaxRequests = 2, .RetryNanoseconds = SECOND,
         .ReachableNanoseconds = 60 * SECOND, .UnreachableNanoseconds = 3 * SECOND
     };
     static const NetIcmpConfig_t icmpConfig = {
-        .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1000, .ErrorBurst = 100
+        .HopLimit = 64, .ErrorsPerSecond = 1000, .ErrorBurst = 100
     };
     Fixture_t*          fixture = calloc(1, sizeof(Fixture_t));
     NetModuleServices_t services;
@@ -416,12 +421,11 @@ StartWith(const NetInetConfig_t* inetConfig, uint32_t maxPerAccount)
 
     CHECK(fixture != NULL);
     atomic_store(&NetTestErrorLines, 0);
-    CreateStack(fixture, maxPerAccount);
+    CreateStack(fixture, dataPlaces);
     udpConfig = (NetUdpConfig_t) {
         // As in the runtime: a record for every socket of the layer, and one
-        // for each closed socket that can still have a datagram in flight.
-        .MaxSockets = TEST_SOCKETS + 16, .MaxSends = 16, .EphemeralFirst = 40000, .EphemeralLast = 40010,
-        .Account = 2, .HopLimit = 64
+        // for the DHCP client.
+        .MaxSockets = TEST_SOCKETS + 1, .EphemeralFirst = 40000, .EphemeralLast = 40010, .HopLimit = 64
     };
     NetCoreGetServices(fixture->Core, &services);
     CHECK_OK(NetArpAdd(&services, &arpConfig, &fixture->Modules.Arp));
@@ -441,7 +445,7 @@ static Fixture_t*
 Start(void)
 {
     NetInetConfig_t config = TestInetConfig();
-    return StartWith(&config, 16);
+    return StartWith(&config, TEST_DATA_PLACES);
 }
 
 static NetInetStats_t
@@ -863,8 +867,8 @@ TestAddChecks(void)
 {
     Fixture_t*          fixture = calloc(1, sizeof(Fixture_t));
     NetModuleServices_t services;
-    NetUdpConfig_t      udpConfig = { .MaxSockets = 4, .MaxSends = 4, .EphemeralFirst = 40000,
-                                      .EphemeralLast = 40010, .Account = 2, .HopLimit = 64 };
+    NetUdpConfig_t      udpConfig = { .MaxSockets = 4, .EphemeralFirst = 40000, .EphemeralLast = 40010,
+                                      .HopLimit = 64 };
     NetInetConfig_t     config;
     NetIpv4_t*          ipv4;
     NetIcmp_t*          icmp;
@@ -873,10 +877,10 @@ TestAddChecks(void)
     NetTcpConfig_t      tcpConfig = TestTcpConfig();
     NetInet_t*          inet = NULL;
     NetInet_t*          late = NULL;
-    const NetIcmpConfig_t icmpConfig = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
+    const NetIcmpConfig_t icmpConfig = { .HopLimit = 64, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
 
     CHECK(fixture != NULL);
-    CreateStack(fixture, 16);
+    CreateStack(fixture, TEST_DATA_PLACES);
     NetCoreGetServices(fixture->Core, &services);
     CHECK_OK(NetIpv4Add(&services, &ipv4));
     CHECK_OK(NetIcmpAdd(&services, ipv4, &icmpConfig, &icmp));
@@ -916,8 +920,7 @@ TestAddChecks(void)
 }
 
 // The protocols of the runtime include the layer, and UDP has a record for
-// every socket of the layer, for the socket of the DHCP client and for 16
-// closed ones.
+// every socket of the layer and one for the socket of the DHCP client.
 static void
 TestProtocolsAddInet(void)
 {
@@ -927,13 +930,13 @@ TestProtocolsAddInet(void)
     uint32_t          i;
 
     CHECK(fixture != NULL);
-    CreateStack(fixture, 16);
+    CreateStack(fixture, TEST_DATA_PLACES);
     CHECK_OK(NetProtocolsAdd(fixture->Core, &fixture->Modules));
     CHECK(fixture->Modules.Inet != NULL && fixture->Modules.Udp != NULL);
     CHECK(fixture->Modules.Inet->Tcp == fixture->Modules.Tcp && fixture->Modules.Tcp != NULL);
     CHECK(fixture->Modules.Inet->Config.MaxSockets == 64);
-    CHECK(fixture->Modules.Inet->Config.SendsPerSocket == 4 && fixture->Modules.Inet->Config.SendBudget == 4);
-    for (i = 0; i < 81; i++) {
+    CHECK(fixture->Modules.Inet->Config.SendsPerSocket == 16 && fixture->Modules.Inet->Config.SendBudget == 4);
+    for (i = 0; i < 65; i++) {
         CHECK_OK(NetUdpSocketOpen(fixture->Modules.Udp, &handlers, &ref));
     }
     CHECK_STATUS(OS_EBUSY, NetUdpSocketOpen(fixture->Modules.Udp, &handlers, &ref));
@@ -1498,9 +1501,56 @@ TestSendLimitsAndTurns(void)
     Stop(fixture);
 }
 
-// When UDP has no room, a socket with a datagram in flight waits for the end
-// of any datagram, and one without drops its datagram. Of two waiting sockets
-// only one finds room, and the other keeps waiting with the same datagram.
+// A UDP socket that does not belong to the layer, as the DHCP client has one.
+typedef struct ForeignSocket {
+    NetUdpSocketRef_t Ref;
+    uint32_t          Completed;
+} ForeignSocket_t;
+
+static void
+ForeignReceive(void* context, uint64_t now, NetPacketContext_t* packets, NetPacketRef_t* payload,
+               const NetUdpDatagram_t* datagram)
+{
+    CHECK_OK(NetPacketRelease(packets, payload));
+}
+
+static void
+ForeignCompleted(void* context, oserr_t status)
+{
+    ((ForeignSocket_t*)context)->Completed++;
+}
+
+static void
+OpenForeign(Fixture_t* fixture, ForeignSocket_t* socket)
+{
+    NetUdpHandlers_t handlers = {
+        .Context = socket, .Receive = ForeignReceive, .SendCompleted = ForeignCompleted
+    };
+
+    memset(socket, 0, sizeof(*socket));
+    CHECK_OK(NetUdpSocketOpen(fixture->Modules.Udp, &handlers, &socket->Ref));
+}
+
+static oserr_t
+ForeignSend(Fixture_t* fixture, ForeignSocket_t* socket, const uint8_t* destination)
+{
+    NetAddress_t address;
+    NetUdpSpan_t span = { .Data = "dhcp", .Length = 4 };
+
+    NetAddressFromIpv4(destination, &address);
+    return NetUdpSocketSendBytes(fixture->Modules.Udp, &socket->Ref, &address, 67, &span, 1, fixture->Now);
+}
+
+static uint16_t
+SentPort(const Fixture_t* fixture, uint32_t index)
+{
+    return ReadBe16(&fixture->Sent[index].Bytes[UDP_START + 2]);
+}
+
+// When there is no room, a socket waits as long as UDP has a datagram under way,
+// also if none of them is its own. The end of any datagram wakes the waiting
+// sockets. Of two only one finds room, and the other keeps waiting with the same
+// datagram.
 static void
 TestSendWithoutRoom(void)
 {
@@ -1509,59 +1559,353 @@ TestSendWithoutRoom(void)
     TestSocket_t    first;
     TestSocket_t    second;
     TestSocket_t    third;
-    TestSocket_t    fourth;
     NetInetStats_t  stats;
     uint32_t        i;
 
-    // The output engine takes five datagrams of UDP.
-    fixture = StartWith(&config, 5);
+    // The bridge takes four datagrams of UDP.
+    fixture = StartWith(&config, 6);
     LearnPeer(fixture);
     OpenSocket(fixture, &first, 1);
     OpenSocket(fixture, &second, 2);
     OpenSocket(fixture, &third, 3);
-    OpenSocket(fixture, &fourth, 4);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
         CHECK(ClientSend(&first, g_peerAddress, 1000 + i, 8, 0));
     }
     SendReady(fixture, &first);
     Drain(fixture);
-    // The second socket sends two in its first turn, the third one and then
-    // finds no room, and so does the second in its next turn.
-    for (i = 0; i < 3; i++) {
-        CHECK(ClientSend(&second, g_peerAddress, 2000 + i, 8, 0));
-    }
+    CHECK(fixture->SentCount == 4);
+
+    CHECK(ClientSend(&second, g_peerAddress, 2000, 8, 0));
     CHECK(ClientSend(&third, g_peerAddress, 3000, 8, 0));
-    CHECK(ClientSend(&third, g_peerAddress, 3001, 8, 0));
     SendReady(fixture, &second);
     SendReady(fixture, &third);
     Drain(fixture);
-    CHECK(fixture->SentCount == 5);
     stats = InetStats(fixture);
-    CHECK(stats.SendsHeld == 2 && stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 0);
-
-    // The fourth socket has nothing in flight, so nothing would retry it.
-    CHECK(ClientSend(&fourth, g_peerAddress, 4000, 8, 0));
-    SendReady(fixture, &fourth);
-    Drain(fixture);
-    stats = InetStats(fixture);
-    CHECK(stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 1 && TakeError(fixture, &fourth) == OS_EBUSY);
-    CHECK(FreeBytes(fourth.Send) == PIPE_CAPACITY);
+    CHECK(fixture->SentCount == 4 && stats.SendsHeld == 2 && stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 0);
+    CHECK(FreeBytes(second.Send) < PIPE_CAPACITY && FreeBytes(third.Send) < PIPE_CAPACITY);
 
     // The end of a datagram of the first socket wakes both. The second one is
     // served first and sends, the third finds no room again.
     FinishSome(fixture, 1);
-    CHECK(fixture->SentCount == 6);
-    CHECK(ReadBe16(&fixture->Sent[5].Bytes[UDP_START + 2]) == 2002);
+    CHECK(fixture->SentCount == 5 && SentPort(fixture, 4) == 2000);
     CHECK(FreeBytes(second.Send) == PIPE_CAPACITY && FreeBytes(third.Send) < PIPE_CAPACITY);
-    CHECK(InetStats(fixture).SendsHeld == 2);
     FinishSome(fixture, 1);
-    CHECK(fixture->SentCount == 7);
-    CHECK(ReadBe16(&fixture->Sent[6].Bytes[UDP_START + 2]) == 3001);
+    CHECK(fixture->SentCount == 6 && SentPort(fixture, 5) == 3000);
     CHECK(FreeBytes(third.Send) == PIPE_CAPACITY && InetStats(fixture).SendsHeld == 2);
+    CHECK(TakeError(fixture, &second) == OS_EOK && TakeError(fixture, &third) == OS_EOK);
     CloseSocket(fixture, &first);
     CloseSocket(fixture, &second);
     CloseSocket(fixture, &third);
-    CloseSocket(fixture, &fourth);
+    Stop(fixture);
+}
+
+// With nothing under way in UDP no end would wake the socket, so its datagram is
+// dropped and counted, and the error is kept.
+static void
+TestSendWithoutRoomOrWait(void)
+{
+    Fixture_t*     fixture = Start();
+    TestSocket_t   socket;
+    NetInetStats_t stats;
+
+    LearnPeer(fixture);
+    OpenSocket(fixture, &socket, 1);
+    fixture->TxFull = true;
+    CHECK(ClientSend(&socket, g_peerAddress, 1000, 8, 0));
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 1 && stats.SendsHeld == 0 && stats.SendsAccepted == 0);
+    CHECK(TakeError(fixture, &socket) == OS_EBUSY && FreeBytes(socket.Send) == PIPE_CAPACITY);
+    CHECK(fixture->Modules.Inet->WaitMask == 0 && fixture->SentCount == 0);
+
+    fixture->TxFull = false;
+    CHECK(ClientSend(&socket, g_peerAddress, 1001, 8, 0));
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    CHECK(fixture->SentCount == 1 && SentPort(fixture, 0) == 1001);
+    CloseSocket(fixture, &socket);
+    Stop(fixture);
+}
+
+// The DHCP client shares the places of UDP with the layer. While only datagrams
+// of its socket are under way, a socket of the layer waits and is woken by the
+// end of one of them, also if that socket was closed meanwhile.
+static void
+TestSendWaitsForForeignSocket(void)
+{
+    NetInetConfig_t config = TestInetConfig();
+    Fixture_t*      fixture;
+    ForeignSocket_t foreign;
+    TestSocket_t    socket;
+    NetInetStats_t  stats;
+    uint32_t        i;
+
+    // The bridge takes one datagram of UDP.
+    fixture = StartWith(&config, 3);
+    LearnPeer(fixture);
+    OpenForeign(fixture, &foreign);
+    OpenSocket(fixture, &socket, 1);
+    CHECK_OK(ForeignSend(fixture, &foreign, g_peerAddress));
+    CHECK(ClientSend(&socket, g_peerAddress, 1000, 8, 0));
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(fixture->SentCount == 1 && stats.SendsHeld == 1 && stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 0);
+
+    FinishSome(fixture, 1);
+    CHECK(foreign.Completed == 1 && fixture->SentCount == 2 && SentPort(fixture, 1) == 1000);
+    FinishTransmits(fixture);
+
+    // This time the datagram waits for a silent host, and the adapter is full.
+    CHECK_OK(ForeignSend(fixture, &foreign, (uint8_t[4]) { 10, 0, 0, 20 }));
+    Drain(fixture);
+    fixture->TxFull = true;
+    CHECK(ClientSend(&socket, g_peerAddress, 1001, 8, 0));
+    SendReady(fixture, &socket);
+    Drain(fixture);
+    CHECK(InetStats(fixture).SendsHeld == 2);
+    fixture->TxFull = false;
+    CHECK_OK(NetUdpSocketClose(fixture->Modules.Udp, &foreign.Ref));
+    Drain(fixture);
+    CHECK(InetStats(fixture).SendsAccepted == 1);
+    // Nobody answers the two ARP requests.
+    for (i = 0; i < 2; i++) {
+        fixture->Now += SECOND;
+        Drain(fixture);
+    }
+    CHECK(SentPort(fixture, fixture->SentCount - 1) == 1001 && foreign.Completed == 1);
+    CHECK(InetStats(fixture).SendsAccepted == 2);
+    CloseSocket(fixture, &socket);
+    Stop(fixture);
+}
+
+// Sixteen datagrams wait for four silent hosts. They hold back neither another
+// socket of the layer nor the DHCP client.
+static void
+TestSilentHosts(void)
+{
+    Fixture_t*      fixture = Start();
+    ForeignSocket_t foreign;
+    TestSocket_t    silent[4];
+    TestSocket_t    socket;
+    uint32_t        sent;
+    uint32_t        i;
+    uint32_t        j;
+
+    LearnPeer(fixture);
+    OpenForeign(fixture, &foreign);
+    OpenSocket(fixture, &socket, 1);
+    for (i = 0; i < 4; i++) {
+        OpenSocket(fixture, &silent[i], 2 + i);
+        for (j = 0; j < 4; j++) {
+            CHECK(ClientSend(&silent[i], (uint8_t[4]) { 10, 0, 0, (uint8_t)(20 + i) }, 7000, 8, 0));
+        }
+        SendReady(fixture, &silent[i]);
+    }
+    Drain(fixture);
+    CHECK(InetStats(fixture).SendsAccepted == 16 && NetUdpGetSendsInFlight(fixture->Modules.Udp) == 16);
+    // Only the four ARP requests left.
+    CHECK(fixture->SentCount == 4);
+
+    for (i = 0; i < 4; i++) {
+        sent = fixture->SentCount;
+        CHECK(ClientSend(&socket, g_peerAddress, 1000 + i, 8, 0));
+        SendReady(fixture, &socket);
+        Drain(fixture);
+        CHECK(fixture->SentCount == sent + 1 && SentPort(fixture, sent) == 1000 + i);
+        CHECK_OK(ForeignSend(fixture, &foreign, g_peerAddress));
+        CHECK(fixture->SentCount == sent + 2 && SentPort(fixture, sent + 1) == 67);
+        FinishTransmits(fixture);
+    }
+    CHECK(InetStats(fixture).SendsHeld == 0 && foreign.Completed == 4);
+    CHECK_OK(NetUdpSocketClose(fixture->Modules.Udp, &foreign.Ref));
+    CloseSocket(fixture, &socket);
+    for (i = 0; i < 4; i++) {
+        CloseSocket(fixture, &silent[i]);
+    }
+    Stop(fixture);
+}
+
+// The datagrams of a closed socket keep their places in the bridge until they
+// end. A socket that finds no room meanwhile waits for them, although no open
+// socket has a datagram under way, and the end of the first one wakes it.
+static void
+TestSendWaitsForClosedSocket(void)
+{
+    NetInetConfig_t config = TestInetConfig();
+    Fixture_t*      fixture;
+    TestSocket_t    closed;
+    TestSocket_t    waiting;
+    NetInetStats_t  stats;
+    uint32_t        i;
+
+    // The bridge takes two datagrams of UDP.
+    fixture = StartWith(&config, 4);
+    LearnPeer(fixture);
+    OpenSocket(fixture, &closed, 1);
+    OpenSocket(fixture, &waiting, 2);
+    for (i = 0; i < 2; i++) {
+        CHECK(ClientSend(&closed, g_peerAddress, 1000 + i, 8, 0));
+    }
+    SendReady(fixture, &closed);
+    Drain(fixture);
+    CloseSocket(fixture, &closed);
+    CHECK(fixture->SentCount == 2 && NetUdpGetSendsInFlight(fixture->Modules.Udp) == 2);
+
+    CHECK(ClientSend(&waiting, g_peerAddress, 2000, 8, 0));
+    SendReady(fixture, &waiting);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(fixture->SentCount == 2 && stats.SendsHeld == 1 && stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 0);
+    CHECK(fixture->Modules.Inet->WaitMask == NetInetBit(waiting.Ref.Slot));
+
+    FinishSome(fixture, 1);
+    CHECK(fixture->SentCount == 3 && SentPort(fixture, 2) == 2000);
+    CHECK(fixture->Modules.Inet->WaitMask == 0 && FreeBytes(waiting.Send) == PIPE_CAPACITY);
+    FinishTransmits(fixture);
+
+    // Every datagram has ended. The next one that finds no room is dropped.
+    CHECK(NetUdpGetSendsInFlight(fixture->Modules.Udp) == 0);
+    fixture->TxFull = true;
+    CHECK(ClientSend(&waiting, g_peerAddress, 2001, 8, 0));
+    SendReady(fixture, &waiting);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 1 && stats.SendsHeld == 1);
+    CloseSocket(fixture, &waiting);
+    Stop(fixture);
+}
+
+// A socket waits for room, and its link goes down. The datagrams that wait for a
+// neighbor end then and wake it. The one that the adapter has ends with the
+// result of the adapter.
+static void
+TestSendWaitsOverLinkLoss(void)
+{
+    struct ctt_netadapter_link link = { .sequence = 2, .status = CTT_NETADAPTER_LINK_STATUS_DOWN };
+    NetInetConfig_t            config = TestInetConfig();
+    Fixture_t*                 fixture;
+    TestSocket_t               sending;
+    TestSocket_t               waiting;
+    NetInetStats_t             stats;
+
+    // The bridge takes one datagram of UDP.
+    fixture = StartWith(&config, 3);
+    LearnPeer(fixture);
+    OpenSocket(fixture, &sending, 1);
+    OpenSocket(fixture, &waiting, 2);
+    CHECK(ClientSend(&sending, g_peerAddress, 1000, 8, 0));
+    CHECK(ClientSend(&sending, (uint8_t[4]) { 10, 0, 0, 20 }, 1001, 8, 0));
+    SendReady(fixture, &sending);
+    Drain(fixture);
+    CHECK(ClientSend(&waiting, g_peerAddress, 2000, 8, 0));
+    SendReady(fixture, &waiting);
+    Drain(fixture);
+    CHECK(NetUdpGetSendsInFlight(fixture->Modules.Udp) == 2 && InetStats(fixture).SendsHeld == 1);
+
+    NetTestOnLink(NetCoreGetBridge(fixture->Core), DEVICE, PORT, INSTANCE, &link);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(stats.SendsFailed == 1 && stats.SendDropped[NET_INET_SEND_DROP_REFUSED] == 1);
+    CHECK(TakeError(fixture, &sending) == OS_EHOSTUNREACHABLE);
+    CHECK(fixture->Modules.Inet->WaitMask == 0 && NetUdpGetSendsInFlight(fixture->Modules.Udp) == 1);
+    FinishTransmits(fixture);
+    CHECK(NetUdpGetSendsInFlight(fixture->Modules.Udp) == 0 && InetStats(fixture).SendsCompleted == 1);
+    CloseSocket(fixture, &sending);
+    CloseSocket(fixture, &waiting);
+    Stop(fixture);
+}
+
+// A new socket gets the record of a closed one, whose datagrams still wait for a
+// silent host. They fail later, and the new socket gets neither their error nor
+// their end.
+static void
+TestResultOfClosedSocket(void)
+{
+    Fixture_t*     fixture = Start();
+    TestSocket_t   closed;
+    TestSocket_t   next;
+    NetInetStats_t stats;
+    uint32_t       i;
+
+    LearnPeer(fixture);
+    OpenSocket(fixture, &closed, 1);
+    for (i = 0; i < 2; i++) {
+        CHECK(ClientSend(&closed, (uint8_t[4]) { 10, 0, 0, 20 }, 7000, 8, 0));
+    }
+    SendReady(fixture, &closed);
+    Drain(fixture);
+    CloseSocket(fixture, &closed);
+
+    OpenSocket(fixture, &next, 2);
+    CHECK(next.Ref.Slot == closed.Ref.Slot);
+    CHECK(ClientSend(&next, g_peerAddress, 1000, 8, 0));
+    SendReady(fixture, &next);
+    Drain(fixture);
+    CHECK(fixture->Modules.Inet->Records[next.Ref.Slot].Udp.SendsInFlight == 1);
+
+    // Nobody answers the two ARP requests.
+    for (i = 0; i < 2; i++) {
+        fixture->Now += SECOND;
+        Drain(fixture);
+    }
+    CHECK(fixture->Modules.Inet->Records[next.Ref.Slot].Udp.SendsInFlight == 1);
+    stats = InetStats(fixture);
+    CHECK(stats.SendsFailed == 0 && stats.SendsCompleted == 0 && TakeError(fixture, &next) == OS_EOK);
+    FinishTransmits(fixture);
+    CHECK(InetStats(fixture).SendsCompleted == 1);
+    CHECK(fixture->Modules.Inet->Records[next.Ref.Slot].Udp.SendsInFlight == 0);
+    CloseSocket(fixture, &next);
+    Stop(fixture);
+}
+
+// The queue of a neighbor holds four datagrams. A fifth drops the oldest, which
+// is counted and is no error of its socket.
+static void
+TestSendQueueFull(void)
+{
+    Fixture_t*     fixture = Start();
+    TestSocket_t   first;
+    TestSocket_t   second;
+    NetInetStats_t stats;
+    uint32_t       i;
+
+    OpenSocket(fixture, &first, 1);
+    OpenSocket(fixture, &second, 2);
+    for (i = 0; i < 4; i++) {
+        CHECK(ClientSend(&first, g_peerAddress, 1000 + i, 8, 0));
+    }
+    SendReady(fixture, &first);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(stats.SendsAccepted == 4 && stats.SendsFailed == 0);
+
+    CHECK(ClientSend(&second, g_peerAddress, 2000, 8, 0));
+    SendReady(fixture, &second);
+    Drain(fixture);
+    stats = InetStats(fixture);
+    CHECK(stats.SendsAccepted == 5 && stats.SendsFailed == 1 && stats.SendDropped[NET_INET_SEND_DROP_NO_ROOM] == 0);
+    CHECK(TakeError(fixture, &first) == OS_EOK && TakeError(fixture, &second) == OS_EOK);
+    CHECK(fixture->Modules.Inet->Records[first.Ref.Slot].Udp.SendsInFlight == 3);
+
+    // One more drops the next oldest. The four that are left leave in order.
+    CHECK(ClientSend(&second, g_peerAddress, 2001, 8, 0));
+    SendReady(fixture, &second);
+    Drain(fixture);
+    // The waiting frames leave through the four control places of the bridge, and
+    // the ARP request has one of them until it ends.
+    FinishTransmits(fixture);
+    AnswerArp(fixture);
+    CHECK(fixture->SentCount == 5);
+    CHECK(SentPort(fixture, 1) == 1002 && SentPort(fixture, 2) == 1003);
+    CHECK(SentPort(fixture, 3) == 2000 && SentPort(fixture, 4) == 2001);
+    FinishTransmits(fixture);
+    stats = InetStats(fixture);
+    CHECK(stats.SendsCompleted == 4 && stats.SendsFailed == 2);
+    CHECK(TakeError(fixture, &first) == OS_EOK);
+    CloseSocket(fixture, &first);
+    CloseSocket(fixture, &second);
     Stop(fixture);
 }
 
@@ -1578,7 +1922,7 @@ TestSendFailsLater(void)
     CHECK(ClientSend(&socket, g_peerAddress, 7000, 8, 0));
     SendReady(fixture, &socket);
     Drain(fixture);
-    // ARP never gets an answer, and the wait of the output engine ends.
+    // ARP never gets an answer, and gives up.
     for (i = 0; i < 20; i++) {
         fixture->Now += SECOND;
         Drain(fixture);
@@ -1950,7 +2294,7 @@ TestCloseWithWork(void)
     uint32_t        i;
 
     config.SendsPerSocket = 1;
-    fixture = StartWith(&config, 16);
+    fixture = StartWith(&config, TEST_DATA_PLACES);
     OpenSocket(fixture, &socket, 5);
     for (i = 0; i < 3; i++) {
         CHECK(ClientSend(&socket, g_peerAddress, 7000, 8, 0));
@@ -6275,6 +6619,13 @@ main(void)
     TestRefusedSendPublishesBinding();
     TestSendLimitsAndTurns();
     TestSendWithoutRoom();
+    TestSendWithoutRoomOrWait();
+    TestSendWaitsForClosedSocket();
+    TestSendWaitsForForeignSocket();
+    TestSilentHosts();
+    TestSendWaitsOverLinkLoss();
+    TestResultOfClosedSocket();
+    TestSendQueueFull();
     TestSendFailsLater();
     TestReceive();
     TestReceiveCopyFailure();

@@ -687,6 +687,165 @@ static void __TestGranulesAndLimits(void)
     }
 }
 
+// The space of __TestFixedMappings hands out from 0x10000 to 0x1ffff, apart from
+// two reserved ranges. This takes every free address, which gives the same
+// answer only when no other mapping holds one.
+static void __ExpectAllFree(struct DMAAddressSpace* space)
+{
+    struct DMAAddressMapping* low = __Map(space, 0x40000, 4 * __GRANULE, DMAToDevice);
+    struct DMAAddressMapping* high = __Map(space, 0x50000, 9 * __GRANULE, DMAToDevice);
+    struct DMAAddressMapping* none = NULL;
+    SHMSG_t extent = { 0x60000, __GRANULE };
+
+    assert(__Address(low) == 0x10000 && __Address(high) == 0x16000);
+    assert(DMAAddressMappingPrepare(space, &extent, 1, UINT64_MAX, DMAToDevice, NULL, &none) == OS_ENOENT);
+    assert(DMAAddressMappingRelease(&low) == OS_EOK);
+    assert(DMAAddressMappingRelease(&high) == OS_EOK);
+}
+
+static void __RefuseFixed(struct DMAAddressSpace* space, uint64_t base, uint64_t length)
+{
+    struct DMAAddressMapping* mapping = NULL;
+    size_t                    live = atomic_load(&g_liveAllocations);
+
+    assert(DMAAddressMappingPrepareFixed(space, base, length, DMAIOMMUPageRam, &mapping) == OS_EINVALPARAMS);
+    assert(mapping == NULL && atomic_load(&space->References) == 1);
+    assert(atomic_load(&g_liveAllocations) == live);
+}
+
+// Prepares, installs, probes and releases one fixed mapping. No address of it
+// comes from the allocator, before, during or after its life.
+static void __UseFixed(DMAIOMMUSim_t* sim, struct DMAAddressSpace* space, uint64_t base, uint64_t length)
+{
+    struct DMAAddressMapping* mapping = NULL;
+    uint64_t                  last = base + length - 1;
+
+    assert(DMAAddressMappingPrepareFixed(space, base, length, DMAIOMMUPageRam, &mapping) == OS_EOK);
+    assert(__Address(mapping) == base && mapping->Segments[0].Length == length);
+    assert(mapping->State == DMAAddressMappingPrepared && mapping->Direction == DMABidirectional);
+    assert(atomic_load(&space->References) == 2);
+    __Probe(sim, space, base, DMAToDevice, OS_ENOENT, 0);
+    __ExpectAllFree(space);
+
+    assert(DMAAddressMappingInstall(mapping) == OS_EOK);
+    __Probe(sim, space, base, DMABidirectional, OS_EOK, base);
+    __Probe(sim, space, last, DMAToDevice, OS_EOK, last);
+    __Probe(sim, space, last, DMAFromDevice, OS_EOK, last);
+    __Probe(sim, space, base - 1, DMAToDevice, OS_ENOENT, 0);
+    __Probe(sim, space, last + 1, DMAToDevice, OS_ENOENT, 0);
+    __ExpectAllFree(space);
+
+    // The wrapped release fails for every live allocation, so it succeeds only
+    // because this mapping has none.
+    g_failIOVARelease = true;
+    assert(DMAAddressMappingRelease(&mapping) == OS_EOK && mapping == NULL);
+    g_failIOVARelease = false;
+    assert(atomic_load(&space->References) == 1);
+    __Probe(sim, space, base, DMAToDevice, OS_ENOENT, 0);
+    __ExpectAllFree(space);
+}
+
+// A fixed mapping puts physical memory at the same device address (F4 of
+// docs/iommu-patch-5e.md). It takes nothing from the allocator, so a range that
+// the allocator can hand out is refused.
+static void __TestFixedMappings(void)
+{
+    DMAIOMMUSimConfig_t config = {
+        .Unit = { .Granularity = __GRANULE, .AddressLimit = 0x3ffff,
+                  .PhysicalLimit = 0x7ffff, .CompletionTimeoutNs = __TIMEOUT },
+        .QueueCapacity = 4
+    };
+    DMAIOVARange_t            reserved[] = { { 0x1f000, 0x1ffff }, { 0x14000, 0x15fff } };
+    DMAIOVAConfig_t           bounds = { { 0x10000, 0x1ffff }, __GRANULE, reserved, 2 };
+    struct DMAAddressSpace    direct = { .Mode = DMAAddressSpaceDirect };
+    struct DMAAddressSpace*   space = NULL;
+    struct DMAAddressMapping* mapping = NULL;
+    struct DMAAddressMapping* saved;
+    DMAIOMMUSim_t*            sim = NULL;
+    DMAIOMMUSimStats_t        stats;
+    size_t                    baseline;
+
+    assert(DMAIOMMUSimCreate(&config, &sim) == OS_EOK);
+    assert(DMAAddressSpaceCreateTranslated(DMAIOMMUSimUnit(sim), &bounds, &space) == OS_EOK);
+    __ExpectAllFree(space);
+
+    // Below the bounds, above them up to the limit of the unit, inside a
+    // reserved range, over the end of the bounds, and one that is twice as long
+    // as a table of the simulator.
+    __UseFixed(sim, space, 0x8000, 0x2000);
+    __UseFixed(sim, space, 0x3f000, 0x1000);
+    __UseFixed(sim, space, 0x14000, 0x2000);
+    __UseFixed(sim, space, 0x1f000, 0x2000);
+    __UseFixed(sim, space, 0x20000, 0x20000);
+
+    // Ranges with an address that the allocator can hand out.
+    __RefuseFixed(space, 0x10000, 0x1000);
+    __RefuseFixed(space, 0x13000, 0x2000);
+    __RefuseFixed(space, 0x15000, 0x2000);
+    __RefuseFixed(space, 0xf000, 0x2000);
+    __RefuseFixed(space, 0x8000, 0x20000);
+
+    // Ranges that are empty, not made of whole granules, or above a limit.
+    __RefuseFixed(space, 0x8000, 0);
+    __RefuseFixed(space, 0x8800, 0x1000);
+    __RefuseFixed(space, 0x8000, 0x1800);
+    __RefuseFixed(space, 0x40000, 0x1000);
+    __RefuseFixed(space, 0x3f000, 0x2000);
+    __RefuseFixed(space, 0x80000, 0x1000);
+    __RefuseFixed(space, UINT64_MAX - 0xfff, 0x2000);
+
+    // Missing arguments, a space that does not translate and a used output.
+    atomic_init(&direct.References, 1);
+    assert(DMAAddressMappingPrepareFixed(NULL, 0x8000, 0x1000, DMAIOMMUPageRam, &mapping) == OS_EINVALPARAMS);
+    assert(DMAAddressMappingPrepareFixed(space, 0x8000, 0x1000, DMAIOMMUPageRam, NULL) == OS_EINVALPARAMS);
+    assert(DMAAddressMappingPrepareFixed(&direct, 0x8000, 0x1000, DMAIOMMUPageRam, &mapping) == OS_EINVALPARAMS);
+    assert(mapping == NULL && atomic_load(&direct.References) == 1);
+    assert(DMAAddressMappingPrepareFixed(space, 0x8000, 0x2000, DMAIOMMUPageRam, &mapping) == OS_EOK);
+    saved = mapping;
+    assert(DMAAddressMappingPrepareFixed(space, 0x3000, 0x1000, DMAIOMMUPageRam, &mapping) == OS_EBUSY);
+    assert(mapping == saved && atomic_load(&space->References) == 2);
+
+    // A release that the backend fails keeps the mapping, and can be tried again.
+    assert(DMAAddressMappingInstall(mapping) == OS_EOK);
+    __Control(sim, DMAIOMMUSimFailureRemoveEntry, 1, 0, false);
+    assert(DMAAddressMappingRelease(&mapping) == OS_EINCOMPLETE && mapping == saved);
+    assert(mapping->State == DMAAddressMappingRemoving && atomic_load(&space->References) == 2);
+    assert(DMAAddressMappingRelease(&mapping) == OS_EOK && mapping == NULL);
+    assert(atomic_load(&space->References) == 1);
+
+    // An install that stops half way is undone by the release.
+    assert(DMAAddressMappingPrepareFixed(space, 0x8000, 0x2000, DMAIOMMUPageRam, &mapping) == OS_EOK);
+    __Control(sim, DMAIOMMUSimFailureInstallEntry, 1, 0, false);
+    assert(DMAAddressMappingInstall(mapping) == OS_EINCOMPLETE);
+    assert(DMAAddressMappingRelease(&mapping) == OS_EOK && mapping == NULL);
+    __Probe(sim, space, 0x8000, DMAToDevice, OS_ENOENT, 0);
+
+    // Every heap allocation of the preparation can fail. An untouched part of
+    // the space is used, so the simulator needs a new table page as well.
+    baseline = atomic_load(&g_liveAllocations);
+    for (int i = 0; i < 4; i++) {
+        g_failHeapAfter = i;
+        assert(DMAAddressMappingPrepareFixed(space, 0x2000, 0x1000, DMAIOMMUPageRam, &mapping) ==
+               (i < 3 ? OS_EOOM : OS_EOK));
+        g_failHeapAfter = -1;
+        if (i < 3) {
+            assert(mapping == NULL && atomic_load(&g_liveAllocations) == baseline);
+            assert(atomic_load(&space->References) == 1);
+        }
+    }
+    assert(DMAAddressMappingRelease(&mapping) == OS_EOK);
+
+    // A failed unit takes no fixed mapping.
+    DMAIOMMUUnitFail(DMAIOMMUSimUnit(sim), OS_EDEVFAULT);
+    assert(DMAAddressMappingPrepareFixed(space, 0x8000, 0x1000, DMAIOMMUPageRam, &mapping) == OS_ECANCELLED);
+    assert(mapping == NULL && atomic_load(&space->References) == 1);
+    DMAIOMMUSimSnapshot(sim, &stats);
+    assert(stats.Mappings == 0 && stats.RegisterMappings == 0 && stats.PendingCommands == 0);
+    DMAAddressSpaceRelease(&space);
+    assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
+    __Clean();
+}
+
 static void __TestPartialProgress(void)
 {
     for (int removing = 0; removing < 2; removing++) {
@@ -1078,6 +1237,7 @@ int main(void)
     __TestHeapFailures();
     __TestDomainsAndTables();
     __TestGranulesAndLimits();
+    __TestFixedMappings();
     __TestPartialProgress();
     __TestStaleTranslation();
     __TestCommandRetry();

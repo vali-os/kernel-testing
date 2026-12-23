@@ -27,6 +27,7 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
         'services/deviced/bus/pci/function-handlers.c', 'services/deviced/bus/rp1/rp1.c',
         'services/deviced/dependency/owners.c', 'services/deviced/dependency/consumer/prepare.c',
         'services/deviced/dependency/consumer/requests.c',
+        'services/deviced/dependency/consumer/connections.c',
         'services/deviced/dependency/controller/i2c-owner.c',
         'services/deviced/bus/platform/requests/prepare.c',
         'services/deviced/bus/platform/requests/dma.c',

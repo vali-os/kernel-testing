@@ -1,0 +1,8 @@
+000000113 [debug-0-1] __LogUnit: VT-d unit at fed90000, segment 0, is waiting to be started as IOMMU unit 0
+000001055 [debug-1-10] __StartWaitingUnits: IOMMU unit 0 started
+000001056 [debug-1-10] __RunWorker: the IOMMU fault worker polls the started units
+000006567 [trace-1-83] powertest: calling SystemPower(off)
+000006568 [debug-1-83] ScSystemPower: power-off asked by thread powertest.dll (83) of memory space 78
+000006569 [debug-1-83] ScSystemPower: 3 other core(s) asked to halt, calling the platform
+000006576 [debug-1-83] VTDUnitStop: unit at fed90000 no longer translates
+000006576 [debug-1-83] ArchSystemPower: entering S5 with SLP_TYPa 0x0, SLP_TYPb 0x0

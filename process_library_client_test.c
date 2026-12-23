@@ -217,6 +217,33 @@ gracht_client_await(
     return 0;
 }
 
+// Every request in this test gets an answer. testing/libos_result_test.py fails them.
+int
+gracht_client_get_status(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context)
+{
+    return GRACHT_MESSAGE_COMPLETED;
+}
+
+int
+gracht_client_abandon(
+    _In_ gracht_client_t*               client,
+    _In_ struct gracht_message_context* context)
+{
+    assert(!"a request was given up");
+    return 0;
+}
+
+void
+OSSysLogWrite(
+    _In_ enum OSSysLogLevel level,
+    _In_ const char*        format,
+    ...)
+{
+    assert(!"unexpected log line");
+}
+
 int
 sys_library_get_function(
     _In_ gracht_client_t*               client,

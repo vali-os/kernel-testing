@@ -376,6 +376,10 @@ __Reset(void)
     g_protocolEvents = 0;
     g_failSubscribe = false;
     g_failDeadline = false;
+    g_poolCleanups = 0;
+    g_nowUs = 7600000;
+    g_clockReads = 0;
+    g_failClock = false;
 
     g_host.NextPipeId = 1;
     g_host.In.SlotLimit = 63;
@@ -450,7 +454,7 @@ __Teardown(void)
     OnUnload();
     CHECK(g_ethernet.Device == NULL && g_host.Buffer == NULL);
     CHECK(!g_host.In.Open && !g_host.Out.Open);
-    CHECK(g_ethernet.LockDepth == 0 && g_eventsLockDepth == 0);
+    CHECK(g_ethernet.LockDepth == 0 && g_eventsLockDepth == 0 && g_poolCleanups == 1);
 }
 
 // The calls of the shared Ethernet code, made with the adapter lock held.
@@ -1352,12 +1356,44 @@ __TestStop(void)
          "next call goes on, a failed prepare is cleaned up by the stop passed");
 }
 
+// The controller driver ends the pipes of a pulled adapter itself. It has no
+// mapping of the pools from here on, and answers a flush and a close with
+// OS_ENOENT.
+static void
+__HostEndPipes(void)
+{
+    g_host.In.Open = false;
+    g_host.Out.Open = false;
+}
+
+// The adapter was pulled and nobody removes it. The session is told 5 seconds
+// after the pull, once and with one warning.
+static void
+__WaitForGoneFault(void)
+{
+    int warnings = g_warnings;
+
+    CHECK(g_ethernet.Faults == 0);
+    g_nowUs += 4999999;
+    __RunWorker();
+    CHECK(g_ethernet.Faults == 0 && g_warnings == warnings);
+    g_nowUs += 1;
+    __RunWorker();
+    CHECK(g_ethernet.Faults == 1 && g_ethernet.FaultStatus == OS_ENOENT && g_warnings == warnings + 1);
+    CHECK(__Logged("the adapter was pulled or its controller stopped, it is out of use"));
+    g_nowUs += 60000000;
+    __RunWorker();
+    CHECK(g_ethernet.Faults == 1 && g_warnings == warnings + 1);
+}
+
 static void
 __TestPulled(void)
 {
-    static const uint32_t receive[4] = { 0, 1, 2, 3 };
-    static const uint32_t transmit[2] = { 0, 1 };
+    static const uint32_t      receive[4] = { 0, 1, 2, 3 };
+    static const uint32_t      transmit[2] = { 0, 1 };
+    static const enum HostCall flushes[] = { HOST_FLUSH_IN, HOST_FLUSH_OUT };
     UsbCdcAdapter_t*      adapter;
+    int                   calls;
     int                   requests;
     int                   reports;
 
@@ -1374,32 +1410,35 @@ __TestPulled(void)
     reports = g_ethernet.LinkReports;
 
     // The adapter is pulled. The controller driver gives every slot back
-    // with OS_ENOENT. The session gets a fault, the frames go back with the
-    // error, the link goes down, and nothing is submitted again: not the
-    // receive slots that came back, and not the four that waited.
+    // with OS_ENOENT. The frames go back with the error, the link goes down,
+    // and nothing is submitted again: not the receive slots that came back, and
+    // not the four that waited. No fault and no warning comes yet.
     __Finish(&g_host.In, receive, 4, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
     __Finish(&g_host.Out, transmit, 2, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    __HostEndPipes();
     __RunWorker();
-    CHECK(adapter->State == USBCDC_GONE && g_ethernet.Faults == 1 && g_ethernet.FaultStatus == OS_ENOENT);
+    CHECK(adapter->State == USBCDC_GONE && g_ethernet.Faults == 0);
     CHECK(g_ethernet.Completions == 2 && g_txSlots[0].Status == OS_ENOENT && g_txSlots[1].Status == OS_ENOENT);
     CHECK(g_rxSlots[0].Completions == 0 && g_host.In.RequestCount + g_host.Out.RequestCount == requests);
-    CHECK(g_warnings == 1 && __Logged("the adapter was pulled or its controller stopped"));
-    // The fault keeps the shared code from polling, and the link is told
-    // by the worker all the same.
+    CHECK(g_warnings == 0 && g_errors == 0);
     __RunWorker();
     CHECK(g_ethernet.LinkReports == reports + 1 && g_ethernet.Link.Carrier == 0 && g_ethernet.Link.Speed == 0);
     CHECK(__Logged("USB CDC 18: link down"));
-    __RunWorker();
+    __WaitForGoneFault();
     CHECK(g_ethernet.LinkReports == reports + 1);
 
-    // Every call of the client is refused, but for the stop, which closes
-    // the pipes so the pools can be released. The adapter stays registered
+    // Every call of the client is refused, but for the stop. One flush per
+    // pipe tells it that the controller driver has let go of the pools, and
+    // no close is sent. The adapter stays registered
     // so the client can still close its session.
     CHECK(__Send(2, 100) == OS_ENOENT);
     g_ethernet.LockDepth = 1;
     CHECK(__Operations()->Submit(g_ethernet.Device, &g_rxSlots[9]) == OS_ENOENT);
     g_ethernet.LockDepth = 0;
-    CHECK(__Stop() == OS_EOK && adapter->State == USBCDC_GONE && !g_host.In.Open && !g_host.Out.Open);
+    calls = g_host.CallCount;
+    CHECK(__Stop() == OS_EOK && adapter->State == USBCDC_GONE);
+    CHECK(g_host.CallCount == calls + 2 && __CallsAre(calls, flushes, 2));
+    CHECK(adapter->Receive.State == USBCDC_PIPE_CLOSED && adapter->Transmit.State == USBCDC_PIPE_CLOSED);
     CHECK(__Prepare() == OS_ENOENT && g_host.In.Opens == 1);
     CHECK(__Start() == OS_ENOENT && g_ethernet.Device != NULL);
     CHECK(__Stop() == OS_EOK);
@@ -1420,14 +1459,365 @@ __TestPulled(void)
     g_host.In.FlushStatus = OS_ETIMEOUT;
     CHECK(__Stop() == OS_ETIMEOUT && adapter->State == USBCDC_STOPPING);
     __Finish(&g_host.In, receive, 4, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
-    g_host.In.Open = false;
-    g_host.Out.Open = false;
+    __HostEndPipes();
     __RunWorker();
-    CHECK(adapter->State == USBCDC_GONE && g_ethernet.Faults == 1 && g_host.In.Messages == 1);
+    CHECK(adapter->State == USBCDC_GONE && g_ethernet.Faults == 0 && g_host.In.Messages == 1);
     CHECK(__Stop() == OS_EOK && adapter->Receive.State == USBCDC_PIPE_CLOSED);
     __Teardown();
-    puts("USB CDC pulled adapter: fault, link down, frames returned with the error, nothing submitted again, "
-         "the stop still closes the pipes, also when the pull comes during a stop passed");
+
+    // Pulled between the prepare and the start: no slot was queued, so no
+    // result came with the pull. The first slots that are submitted come back
+    // with OS_ENOENT, and the driver learns of the pull from those.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    CHECK(__Prepare() == OS_EOK);
+    __PostReceive(0, 4);
+    CHECK(__Start() == OS_EOK && g_host.In.Messages == 1);
+    __Finish(&g_host.In, receive, 4, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    __HostEndPipes();
+    __RunWorker();
+    CHECK(adapter->State == USBCDC_GONE);
+    __WaitForGoneFault();
+    CHECK(__Stop() == OS_EOK && adapter->Receive.State == USBCDC_PIPE_CLOSED &&
+          adapter->Transmit.State == USBCDC_PIPE_CLOSED);
+    __Teardown();
+
+    // A transfer failed on the bus just before the pull was known. The
+    // recovery finds the pipe gone. That is a pull too, and no other fault.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    __StartRun(4);
+    __Finish(&g_host.In, receive, 1, OS_EOK, CTT_USB_TRANSFER_STATUS_NORESPONSE, 0);
+    __HostEndPipes();
+    __RunWorker();
+    CHECK(adapter->State == USBCDC_GONE && g_errors == 0 && g_host.In.Messages == 1);
+    __WaitForGoneFault();
+    CHECK(__Stop() == OS_EOK && adapter->Receive.State == USBCDC_PIPE_CLOSED);
+    __Teardown();
+    puts("USB CDC pulled adapter: link down, a fault after 5 seconds, frames returned with the error, "
+         "nothing submitted again, "
+         "the stop takes the pipes for closed, also for a pull during a stop, before the start and "
+         "before a recovery passed");
+}
+
+// The driver learns of a pull from the answer to a request, before any slot came
+// back: from a pipe that is refused, or from a step of a recovery.
+static void
+__TestPullFoundByRequest(void)
+{
+    static const uint32_t slot = 0;
+    static const uint32_t next = 1;
+    UsbCdcAdapter_t*      adapter;
+    int                   messages;
+
+    // The controller driver refuses the first or the second pipe.
+    for (int second = 0; second < 2; second++) {
+        __Reset();
+        __Setup(USBSPEED_FULL);
+        adapter = __Adapter();
+        if (second) {
+            g_host.Out.OpenStatus = OS_ENOENT;
+        } else {
+            g_host.In.OpenStatus = OS_ENOENT;
+        }
+        CHECK(__Prepare() == OS_ENOENT && adapter->State == USBCDC_GONE);
+        CHECK(g_ethernet.Faults == 0 && g_warnings == 0 && g_errors == 0);
+        CHECK(g_host.Out.Opens == second);
+        __HostEndPipes();
+        CHECK(__Stop() == OS_EOK && __Prepare() == OS_ENOENT && g_host.In.Opens == 1);
+        __Teardown();
+    }
+
+    // A frame failed on the bus. The flush of the recovery, or its endpoint
+    // reset, finds the device gone. The receive slots that wait stay there.
+    for (int reset = 0; reset < 2; reset++) {
+        __Reset();
+        __Setup(USBSPEED_FULL);
+        adapter = __Adapter();
+        __StartRun(8);
+        CHECK(__Send(0, 100) == OS_EOK);
+        __BatchEnd();
+        __Finish(&g_host.Out, &slot, 1, OS_EOK, CTT_USB_TRANSFER_STATUS_NORESPONSE, 0);
+        // One receive slot comes back empty, so there is room for another one.
+        __Finish(&g_host.In, &slot, 1, OS_EOK, CTT_USB_TRANSFER_STATUS_SUCCESS, 1);
+        if (reset) {
+            g_host.EndpointResetStatus = OS_ENOENT;
+        } else {
+            g_host.Out.Open = false;
+        }
+        messages = g_host.In.Messages;
+        __RunWorker();
+        CHECK(adapter->State == USBCDC_GONE && g_ethernet.Faults == 0);
+        CHECK(g_errors == 0 && g_host.In.Messages == messages);
+        __HostEndPipes();
+        __Teardown();
+    }
+    // One slot failed on the bus just before the pull and the next one tells of the
+    // pull. The failed endpoint is not recovered any more.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    __StartRun(8);
+    __Finish(&g_host.In, &slot, 1, OS_EOK, CTT_USB_TRANSFER_STATUS_NORESPONSE, 0);
+    __Finish(&g_host.In, &next, 1, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    messages = g_host.CallCount;
+    __RunWorker();
+    CHECK(adapter->State == USBCDC_GONE && g_host.CallCount == messages && g_errors == 0);
+    __HostEndPipes();
+    __Teardown();
+    puts("USB CDC pull found by a request: a refused pipe, a flush and an endpoint reset take the adapter out of "
+         "use without an error line passed");
+}
+
+// When the fault of a pulled adapter is sent, and when the clock is read for it.
+static void
+__TestGoneFault(void)
+{
+    static const uint32_t slot = 0;
+
+    // A clock that fails at the pull, or while the fault is due: the fault is
+    // sent at once.
+    for (int later = 0; later < 2; later++) {
+        __Reset();
+        __Setup(USBSPEED_FULL);
+        __StartRun(4);
+        __RunWorker();
+        CHECK(g_clockReads == 0);
+        if (!later) {
+            g_failDeadline = true;
+        }
+        __Finish(&g_host.In, &slot, 1, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+        __HostEndPipes();
+        __RunWorker();
+        g_failDeadline = false;
+        if (later) {
+            CHECK(g_ethernet.Faults == 0 && g_clockReads == 1);
+            g_failClock = true;
+            __RunWorker();
+        }
+        CHECK(g_ethernet.Faults == 1 && g_ethernet.FaultStatus == OS_ENOENT && g_warnings == 1);
+        g_clockReads = 0;
+        __RunWorker();
+        CHECK(g_ethernet.Faults == 1 && g_clockReads == 0);
+        __Teardown();
+    }
+
+    // The nanoseconds of the two times are compared as well: the pull is at 7.6
+    // seconds, so the fault is due at 12.6 and not at 12.0.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    __StartRun(4);
+    __Finish(&g_host.In, &slot, 1, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    __HostEndPipes();
+    __RunWorker();
+    g_nowUs = 12000000;
+    __RunWorker();
+    CHECK(g_ethernet.Faults == 0);
+    g_nowUs = 13100000;
+    __RunWorker();
+    CHECK(g_ethernet.Faults == 1);
+    __Teardown();
+    puts("USB CDC fault of a pulled adapter: after 5 seconds, at once without a clock, "
+         "no clock reading otherwise passed");
+}
+
+// Removes the adapter as the device manager does.
+static oserr_t
+__Remove(
+    _In_ enum DeviceRemoveReason reason)
+{
+    oserr_t status = OnDeviceRemove(TEST_DEVICE_ID, reason);
+
+    CHECK(g_ethernet.LockDepth == 0 && g_eventsLockDepth == 0);
+    return status;
+}
+
+// An adapter was removed. Late events and passes of the worker find nothing, and
+// a new adapter with the same device ID runs.
+static void
+__CheckRemoved(void)
+{
+    struct ctt_usb_pipe_result result = { .slot = 0, .status = OS_ENOENT };
+    int                        calls = g_host.CallCount;
+    int                        wakes = g_workerWakes;
+
+    CHECK(g_ethernet.Device == NULL && __Logged("USB CDC 18: the device is gone, the driver let it go"));
+    __DeliverEvent(g_host.In.Id, 0, &result, 1);
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    CHECK(g_workerWakes == wakes);
+    __RunWorker();
+    CHECK(__Remove(DeviceRemoveGone) == OS_ENOENT && g_host.CallCount == calls);
+
+    g_ethernet.Faults = 0;
+    g_ethernet.QueuesPrepared = false;
+    g_host.CallCount = 0;
+    __RegisterDevice(USBSPEED_FULL, SYS_DEVICE_CONTENT_USB);
+    __StartRun(4);
+    CHECK(g_host.In.FifoCount == 4);
+    __Teardown();
+}
+
+static void
+__TestRemoved(void)
+{
+    static const uint32_t      receive[4] = { 0, 1, 2, 3 };
+    static const enum HostCall flushes[] = { HOST_FLUSH_IN, HOST_FLUSH_OUT };
+    static const enum HostCall flushOut[] = { HOST_FLUSH_OUT };
+    static const enum HostCall leaving[] = {
+        HOST_FLUSH_IN, HOST_CLOSE_IN, HOST_FLUSH_OUT, HOST_CLOSE_OUT, HOST_DEQUEUE_PERIODIC
+    };
+    UsbCdcAdapter_t* adapter;
+    int              calls;
+
+    // Never prepared. Another device is not known. Nothing is asked of a device
+    // that is gone, and the buffer of the link reports is freed.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    calls = g_host.CallCount;
+    CHECK(OnDeviceRemove(TEST_DEVICE_ID + 1, DeviceRemoveGone) == OS_ENOENT && g_ethernet.Device != NULL);
+    CHECK(__Remove(DeviceRemoveGone) == OS_EOK && g_host.CallCount == calls);
+    CHECK(g_host.Buffer == NULL && g_host.BufferFrees == 1);
+    __CheckRemoved();
+
+    // Prepared, and running without a result that told of the pull. One flush
+    // per pipe ends its record in the controller driver. The session gets no
+    // fault, as the device manager tells the client.
+    for (int running = 0; running < 2; running++) {
+        __Reset();
+        __Setup(USBSPEED_FULL);
+        if (running) {
+            __StartRun(8);
+        } else {
+            CHECK(__Prepare() == OS_EOK);
+        }
+        __HostEndPipes();
+        calls = g_host.CallCount;
+        CHECK(__Remove(DeviceRemoveGone) == OS_EOK && __CallsAre(calls, flushes, 2));
+        CHECK(g_ethernet.Faults == 0 && g_warnings == 0 && g_errors == 0 && g_host.BufferFrees == 1);
+        __CheckRemoved();
+    }
+
+    // The results told of the pull before, and the fault is due. The interrupt
+    // endpoint is stalled, and nobody recovers it any more.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    __StartRun(8);
+    __Finish(&g_host.In, receive, 4, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    __HostEndPipes();
+    __RunWorker();
+    CHECK(adapter->State == USBCDC_GONE && adapter->GoneFault == USBCDC_GONE_FAULT_DUE);
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveGone) == OS_EOK && __CallsAre(calls, flushes, 2));
+    CHECK(g_ethernet.Faults == 0 && g_warnings == 0 && g_host.PeriodicDequeues == 0);
+    __CheckRemoved();
+
+    // An open without an answer. The detach has proven that no pipe of the
+    // device is mapped, so the adapter can go. There is nothing to flush.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    g_host.In.OpenStatus = OS_ETIMEOUT;
+    CHECK(__Prepare() == OS_ETIMEOUT && adapter->Receive.State == USBCDC_PIPE_UNKNOWN && __Stop() == OS_ETIMEOUT);
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveGone) == OS_EOK && g_host.CallCount == calls);
+    __CheckRemoved();
+
+    // The flush of one pipe gets no answer. That holds nothing up. One line
+    // names the pipe.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    __StartRun(8);
+    g_host.In.FlushStatus = OS_ETIMEOUT;
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveGone) == OS_EOK && g_host.Calls[calls] == HOST_FLUSH_IN);
+    CHECK(__Logged("the pipe of the bulk IN endpoint of the pulled adapter could not be ended"));
+    CHECK(g_warnings == 1 && !g_host.Out.Open);
+    __HostEndPipes();
+    __CheckRemoved();
+
+    // The bus could not prove that it let go. Nothing is asked, the session is
+    // told, and the controller may still write the buffer of the link reports.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    __StartRun(8);
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveGoneBusNotStopped) == OS_EOK && g_host.CallCount == calls);
+    CHECK(g_ethernet.Faults == 1 && g_ethernet.FaultStatus == OS_ENOENT && g_warnings == 1);
+    CHECK(g_host.BufferFrees == 0 && g_host.Buffer != NULL);
+    CHECK(__Logged("the buffer of the link reports is kept"));
+    free(g_host.Buffer);
+    g_host.Buffer = NULL;
+    __HostEndPipes();
+    g_host.Buffer = calloc(1, 64);
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    free(g_host.Buffer);
+    g_host.Buffer = NULL;
+    __CheckRemoved();
+
+    // The same after the fault was sent. The session is told only once.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    __StartRun(8);
+    __Finish(&g_host.In, receive, 4, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    __RunWorker();
+    __WaitForGoneFault();
+    CHECK(__Remove(DeviceRemoveGoneBusNotStopped) == OS_EOK && g_ethernet.Faults == 1 && g_warnings == 1);
+    __HostEndPipes();
+    free(g_host.Buffer);
+    g_host.Buffer = NULL;
+    __CheckRemoved();
+
+    // The device is still there and is stopped. A pipe that cannot be closed
+    // keeps the adapter, and the next call goes on.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    __StartRun(8);
+    g_host.In.CloseStatus = OS_EBUSY;
+    CHECK(__Remove(DeviceRemoveLeaving) == OS_EBUSY && g_ethernet.Device == &adapter->Ethernet && g_errors == 1);
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveLeaving) == OS_EOK && __CallsAre(calls, leaving, 5));
+    CHECK(g_ethernet.Faults == 0 && g_host.BufferFrees == 1);
+    __CheckRemoved();
+
+    // A pool of the client cannot be released. The adapter stays, but no request
+    // is made for its device any more, not by the worker and not by the unload.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    adapter = __Adapter();
+    __StartRun(8);
+    __Finish(&g_host.In, receive, 4, OS_ENOENT, CTT_USB_TRANSFER_STATUS_SUCCESS, 0);
+    __RunWorker();
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    __HostEndPipes();
+    g_ethernet.ReleaseStatus = OS_EBUSY;
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveGone) == OS_EBUSY && g_ethernet.Device == &adapter->Ethernet);
+    CHECK(__CallsAre(calls, flushes, 2) && g_host.BufferFrees == 1);
+    calls = g_host.CallCount;
+    g_nowUs += 60000000;
+    __RunWorker();
+    CHECK(g_ethernet.Link.Carrier == 0 && g_ethernet.Faults == 0 && g_warnings == 0);
+    CHECK(__Prepare() == OS_ENOENT && __Stop() == OS_EOK);
+    __Teardown();
+    CHECK(g_host.CallCount == calls);
+
+    // Pulled while the stop of the client had closed one of its two pipes.
+    __Reset();
+    __Setup(USBSPEED_FULL);
+    __StartRun(8);
+    g_host.Out.FlushStatus = OS_ETIMEOUT;
+    CHECK(__Stop() == OS_ETIMEOUT && !g_host.In.Open);
+    __HostEndPipes();
+    calls = g_host.CallCount;
+    CHECK(__Remove(DeviceRemoveGone) == OS_EOK && __CallsAre(calls, flushOut, 1));
+    __CheckRemoved();
+    puts("USB CDC removal: every state and reason, a pipe without an ID, a flush without an answer, a pool that "
+         "cannot be released, late events, and the next adapter passed");
 }
 
 static void
@@ -1438,6 +1828,13 @@ __TestLink(void)
     static const uint8_t       speed[16] = {
         0xa1, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0xca, 0x9a, 0x3b, 0x00, 0xca, 0x9a, 0x3b
     };
+    static const struct HostEvent connected = {
+        CTT_USB_TRANSFER_STATUS_SUCCESS, g_reportConnected, sizeof(g_reportConnected)
+    };
+    static const struct HostEvent disconnected = {
+        CTT_USB_TRANSFER_STATUS_SUCCESS, g_reportDisconnected, sizeof(g_reportDisconnected)
+    };
+    static const struct HostEvent stall = { CTT_USB_TRANSFER_STATUS_STALL, NULL, 0 };
     UsbCdcAdapter_t*           adapter;
     int                        calls;
 
@@ -1514,15 +1911,85 @@ __TestLink(void)
     g_host.EndpointResetStatus = OS_EBUSY;
     __RunWorker();
     CHECK(adapter->Notify.State == USBCDC_NOTIFY_STALLED && g_host.PeriodicResets == 1);
-    g_host.PeriodicResetStatus = OS_EBUSY;
+    g_host.PeriodicResetStatus = OS_ETIMEOUT;
     __RunWorker();
     CHECK(adapter->Notify.State == USBCDC_NOTIFY_STALLED && g_host.PeriodicResets == 2);
+    calls = g_host.CallCount;
     __RunWorker();
-    CHECK(adapter->Notify.State == USBCDC_NOTIFY_RUNNING && g_host.PeriodicResets == 3 && g_host.ClearHalts == 5);
+    CHECK(__CallsAre(calls, recoverCalls, 3) && adapter->Notify.State == USBCDC_NOTIFY_RUNNING);
+    CHECK(g_host.ClearHalts == 5 && g_host.EndpointResets == 4 && g_host.PeriodicResets == 3);
+
+    // The xHCI driver has queued the transfer again with the endpoint reset
+    // and answers the restart with OS_EBUSY. The transfer runs, reports are
+    // read and nothing is tried again.
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    CHECK(adapter->Notify.State == USBCDC_NOTIFY_STALLED);
+    g_host.PeriodicResetStatus = OS_EBUSY;
+    calls = g_host.CallCount;
+    __RunWorker();
+    CHECK(__CallsAre(calls, recoverCalls, 3) && adapter->Notify.State == USBCDC_NOTIFY_RUNNING);
+    CHECK(g_host.ClearHalts == 6 && g_host.EndpointResets == 5 && g_host.PeriodicResets == 4);
+    __DeliverReport(g_reportConnected, 0, CTT_USB_TRANSFER_STATUS_SUCCESS);
+    CHECK(adapter->Notify.Connected);
+    __RunWorker();
+    CHECK(g_host.CallCount == calls + 3 && g_ethernet.Link.Carrier == 1);
+
+    // An earlier reset worked but its answer came too late. The controller
+    // driver says that the endpoint runs with the transfer pending. The
+    // restart is asked for all the same, and the recovery ends.
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    g_host.EndpointResetStatus = OS_EINPROGRESS;
+    g_host.PeriodicResetStatus = OS_EBUSY;
+    calls = g_host.CallCount;
+    __RunWorker();
+    CHECK(__CallsAre(calls, recoverCalls, 3) && adapter->Notify.State == USBCDC_NOTIFY_RUNNING);
+    __DeliverReport(g_reportDisconnected, 0, CTT_USB_TRANSFER_STATUS_SUCCESS);
+    CHECK(!adapter->Notify.Connected);
+    __DeliverReport(g_reportConnected, 0, CTT_USB_TRANSFER_STATUS_SUCCESS);
+    __RunWorker();
+    CHECK(g_host.CallCount == calls + 3 && g_ethernet.Link.Carrier == 1);
+
+    // The transfer runs again before the recovery is over. A report that
+    // arrives during the restart or during the endpoint reset is read, and
+    // the client is told in the same pass.
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    g_host.DuringPeriodicReset = &disconnected;
+    g_host.PeriodicResetStatus = OS_EBUSY;
+    __RunWorker();
+    CHECK(adapter->Notify.State == USBCDC_NOTIFY_RUNNING && g_host.DuringPeriodicReset == NULL);
+    CHECK(!adapter->Notify.Connected && g_ethernet.Link.Carrier == 0);
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    g_host.DuringEndpointReset = &connected;
+    g_host.PeriodicResetStatus = OS_EBUSY;
+    __RunWorker();
+    CHECK(adapter->Notify.State == USBCDC_NOTIFY_RUNNING && g_host.DuringEndpointReset == NULL);
+    CHECK(adapter->Notify.Connected && g_ethernet.Link.Carrier == 1);
+
+    // The endpoint stalls again during the restart. The worker is woken, and
+    // its next pass recovers the endpoint once more.
+    __DeliverReport(NULL, 0, CTT_USB_TRANSFER_STATUS_STALL);
+    g_host.DuringPeriodicReset = &stall;
+    g_host.PeriodicResetStatus = OS_EBUSY;
+    g_workerWakes = 0;
+    calls = g_host.CallCount;
+    __RunWorker();
+    CHECK(__CallsAre(calls, recoverCalls, 3) && adapter->Notify.State == USBCDC_NOTIFY_STALLED);
+    CHECK(g_workerWakes == 1);
+    calls = g_host.CallCount;
+    __RunWorker();
+    CHECK(__CallsAre(calls, recoverCalls, 3) && adapter->Notify.State == USBCDC_NOTIFY_RUNNING);
     __Teardown();
     CHECK(g_host.PeriodicDequeues == 1);
+
+    // A stop in the middle of a recovery takes the transfer back. The state
+    // is set by hand, as nothing here can stop the driver between two steps.
+    __Reset();
+    __Setup(USBSPEED_HIGH);
+    __Adapter()->Notify.State = USBCDC_NOTIFY_RECOVERING;
+    __Teardown();
+    CHECK(g_host.PeriodicDequeues == 1 && g_host.BufferFrees == 1);
     puts("USB CDC link: connection and speed reports reach the client once per change, foreign and failed "
-         "transfers are skipped, a stalled interrupt endpoint is restarted passed");
+         "transfers are skipped, a stalled interrupt endpoint is restarted and events during the restart are read passed");
 }
 
 static void
@@ -1599,6 +2066,9 @@ __TestModule(void)
     CHECK(g_jobSleeps == 2 && g_errors == 1 && g_ethernet.Device != NULL);
     CHECK(__Logged("USB CDC unload: 1 adapters could not be stopped"));
     CHECK(g_host.PeriodicDequeues == 0 && g_host.Buffer != NULL);
+    // A removal that waits for the lock can still come. It frees the buffer, so
+    // the pool of the buffer must be there.
+    CHECK(g_poolCleanups == 0);
 
     // The process would end here. The test frees what the driver rightly
     // kept, so the leak check stays quiet.

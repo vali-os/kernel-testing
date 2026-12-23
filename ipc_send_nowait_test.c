@@ -1,9 +1,10 @@
 /**
  * Runs the kernel's IPC send on real rings, to check when a send to a full ring
  * waits and when it reads the clock. A deadline that has passed must fail the
- * send at once, without a wait and without a fork of the calling thread. A send
- * that finds room reads no clock. The wait, the clock and the handles are
- * replaced by the test.
+ * send at once, without a wait. A send that finds room reads no clock. A send
+ * with an async context waits at most once, through a wait record. It then
+ * returns to its caller with nothing written and no handle reference left. The
+ * wait, the clock and the handles are replaced by the test.
  */
 #include <assert.h>
 #include <stdio.h>
@@ -29,14 +30,22 @@ static streambuffer_t*     g_senderRing;
 static const char          g_payload[] = "0123456789abcde";
 static const char          g_largePayload[RING_CAPACITY];
 static int                 g_references;
+static int                 g_receiverReferences;
+static int                 g_senderReferences;
 static unsigned int        g_notifications[RECEIVERS];
 static unsigned int        g_waits;
-static unsigned int        g_forks;
+static unsigned int        g_records;
 static unsigned int        g_clockReads;
 static unsigned int        g_tries;
-// When set, a ring gets room while a send waits for it. Otherwise the wait ends
+// When set, a ring gets room while a thread waits for it. Otherwise the wait ends
 // by its deadline.
 static bool                g_roomInWait;
+// When set, the ring gets room right after a try that found none.
+static bool                g_roomAfterTry;
+// What a wait with an async context returns. A wait record is linked for
+// OS_EFORKED only. With OS_EINTERRUPTED the ring also gets room, as that result
+// means that a reader changed the ring right before the wait.
+static oserr_t             g_recordResult = OS_EFORKED;
 
 void* dsalloc(size_t size) { return malloc(size); }
 void  dsfree(void* pointer) { free(pointer); }
@@ -85,6 +94,7 @@ SHMAcquireGlobalIPCBuffer(
 {
     assert(handle >= RECEIVER_ID && handle < RECEIVER_ID + RECEIVERS);
     g_references++;
+    g_receiverReferences++;
     *mapping = g_rings[handle - RECEIVER_ID];
     return OS_EOK;
 }
@@ -96,6 +106,7 @@ SHMAcquireIPCBufferReference(
 {
     assert(handle == SENDER_ID);
     g_references++;
+    g_senderReferences++;
     *mapping = g_senderRing;
     return OS_EOK;
 }
@@ -147,35 +158,55 @@ TestWritePacketStart(
     _In_ streambuffer_rw_options_t* options,
     _In_ streambuffer_packet_ctx_t* packetCtx)
 {
+    size_t reserved;
+
     g_tries++;
-    return streambuffer_write_packet_start(stream, length, options, packetCtx);
+    assert(g_tries <= 2 * RECEIVERS && "a send starts over without end");
+    reserved = streambuffer_write_packet_start(stream, length, options, packetCtx);
+    if (reserved == 0 && g_roomAfterTry) {
+        g_roomAfterTry = false;
+        assert(__TakePacket(stream));
+    }
+    return reserved;
 }
 
-// Stands in for the futex wait of the kernel. A caller with an async context is
-// forked. The caller itself then returns at once with OS_EFORKED.
+// Makes room in the ring that a wait is for.
+static void
+__MakeRoom(
+    _In_ OSFutexParameters_t* parameters)
+{
+    for (int i = 0; i < RECEIVERS; i++) {
+        if (parameters->Futex0 == &g_rings[i]->producer_wait_word) {
+            assert(__TakePacket(g_rings[i]));
+            return;
+        }
+    }
+    assert(!"a send waits on a word that is not of its receiver");
+}
+
+// Stands in for the futex wait of the kernel. A caller with an async context
+// does not sleep. It gets a wait record and OS_EFORKED, and the ring is still
+// full then, so a send that starts over comes here again.
 oserr_t
 dswait(
     _In_ OSFutexParameters_t* parameters,
     _In_ OSAsyncContext_t*    asyncContext)
 {
     if (asyncContext != NULL) {
-        g_forks++;
-    } else {
-        g_waits++;
+        g_records++;
+        assert(g_records == 1 && "a send with an async context waited twice");
+        if (g_recordResult == OS_EINTERRUPTED) {
+            __MakeRoom(parameters);
+        }
+        return g_recordResult;
     }
 
-    if (g_roomInWait) {
-        for (int i = 0; i < RECEIVERS; i++) {
-            if (parameters->Futex0 == &g_rings[i]->producer_wait_word) {
-                assert(__TakePacket(g_rings[i]));
-            }
-        }
-    } else {
-        // A caller that forks starts over and would never end here.
-        assert(asyncContext == NULL && "a send forked and starts over");
+    g_waits++;
+    if (!g_roomInWait) {
         return OS_ETIMEOUT;
     }
-    return asyncContext != NULL ? OS_EFORKED : OS_EOK;
+    __MakeRoom(parameters);
+    return OS_EOK;
 }
 
 static oserr_t
@@ -198,7 +229,9 @@ __SendPayload(
     }
 
     g_waits = 0;
-    g_forks = 0;
+    g_records = 0;
+    g_receiverReferences = 0;
+    g_senderReferences = 0;
     g_clockReads = 0;
     g_tries = 0;
     memset(g_notifications, 0, sizeof(g_notifications));
@@ -220,6 +253,8 @@ static void
 __Reset(void)
 {
     g_roomInWait = false;
+    g_roomAfterTry = false;
+    g_recordResult = OS_EFORKED;
     for (int i = 0; i < RECEIVERS; i++) {
         streambuffer_construct(g_rings[i], RING_CAPACITY, STREAMBUFFER_MULTIPLE_WRITERS | STREAMBUFFER_GLOBAL);
     }
@@ -261,15 +296,15 @@ __TestPassedDeadline(
     __Reset();
     packets = __Fill(g_rings[0]);
     memcpy(before, g_rings[0], size);
-    assert(__Send(1, &deadline, asyncContext) == OS_EINCOMPLETE);
-    assert(g_waits == 0 && g_forks == 0 && g_clockReads == 1 && g_tries == 1);
+    assert(__Send(1, &deadline, asyncContext) == OS_ETIMEOUT);
+    assert(g_waits == 0 && g_records == 0 && g_clockReads == 1 && g_tries == 1);
     assert(g_notifications[0] == 0);
     assert(memcmp(before, g_rings[0], size) == 0);
 
     // With room for one message the same send goes through and reads no clock.
     assert(__TakePacket(g_rings[0]));
     assert(__Send(1, &deadline, asyncContext) == OS_EOK);
-    assert(g_waits == 0 && g_forks == 0 && g_notifications[0] == 1);
+    assert(g_waits == 0 && g_records == 0 && g_notifications[0] == 1);
     assert(g_clockReads == 0 && g_tries == 1);
     for (int i = 0; i < packets; i++) {
         assert(__TakePacket(g_rings[0]));
@@ -278,39 +313,127 @@ __TestPassedDeadline(
     free(before);
 }
 
+// A send without a deadline never waits. It reports a full ring, reads no clock, links
+// no wait record and gives its references back.
+static void
+__TestNoDeadline(
+    _In_ OSAsyncContext_t* asyncContext)
+{
+    size_t          size = sizeof(streambuffer_t) + RING_CAPACITY;
+    streambuffer_t* before = malloc(size);
+
+    assert(before != NULL);
+    __Reset();
+    (void)__Fill(g_rings[0]);
+    memcpy(before, g_rings[0], size);
+    assert(__Send(1, NULL, asyncContext) == OS_EBUSY);
+    assert(g_waits == 0 && g_records == 0 && g_clockReads == 0 && g_tries == 1);
+    assert(g_receiverReferences == 1 && g_senderReferences == 1);
+    assert(g_notifications[0] == 0);
+    assert(memcmp(before, g_rings[0], size) == 0);
+    free(before);
+
+    // With room the message is sent.
+    assert(__TakePacket(g_rings[0]));
+    assert(__Send(1, NULL, asyncContext) == OS_EOK);
+    assert(g_waits == 0 && g_records == 0 && g_clockReads == 0 && g_tries == 1);
+    assert(g_notifications[0] == 1);
+
+    // The first message of a batch reports the full ring. After it the first message
+    // is in its ring, so the caller must not send the batch again.
+    __Reset();
+    (void)__Fill(g_rings[0]);
+    assert(__Send(RECEIVERS, NULL, asyncContext) == OS_EBUSY);
+    assert(g_tries == 1 && !__TakePacket(g_rings[1]));
+    __Reset();
+    (void)__Fill(g_rings[1]);
+    assert(__Send(RECEIVERS, NULL, asyncContext) == OS_EINCOMPLETE);
+    assert(g_waits == 0 && g_records == 0 && g_clockReads == 0 && g_tries == 2);
+    assert(g_notifications[0] == 1 && g_notifications[1] == 0 && g_notifications[2] == 0);
+}
+
 static void
 __TestWaits(
     _In_ OSTimestamp_t* deadline)
 {
-    OSAsyncContext_t async = {0};
-
     // A send that finds room asks once and reads no clock.
     __Reset();
     assert(__Send(1, deadline, NULL) == OS_EOK);
-    assert(g_waits == 0 && g_forks == 0 && g_notifications[0] == 1);
+    assert(g_waits == 0 && g_records == 0 && g_notifications[0] == 1);
     assert(g_clockReads == 0 && g_tries == 1);
 
-    // A thread waits and sends when it gets room. Only a send with a deadline
-    // has a first try and reads the clock.
+    // A thread waits and sends when it gets room.
     __Reset();
     (void)__Fill(g_rings[0]);
     g_roomInWait = true;
     assert(__Send(1, deadline, NULL) == OS_EOK);
-    assert(g_waits == 1 && g_forks == 0 && g_notifications[0] == 1);
-    assert(g_clockReads == (deadline != NULL ? 1 : 0));
-    assert(g_tries == (deadline != NULL ? 2 : 1));
-
-    // A caller with an async context still forks.
-    assert(__Send(1, deadline, &async) == OS_EOK);
-    assert(g_waits == 0 && g_forks == 1 && g_notifications[0] == 1);
+    assert(g_waits == 1 && g_records == 0 && g_notifications[0] == 1);
+    assert(g_clockReads == 1);
+    assert(g_tries == 2);
 
     // Without room the wait of a thread ends by its deadline. The error is the
     // one of a send that did not wait.
-    if (deadline != NULL) {
-        g_roomInWait = false;
-        assert(__Send(1, deadline, NULL) == OS_EINCOMPLETE);
-        assert(g_waits == 1 && g_notifications[0] == 0);
+    g_roomInWait = false;
+    assert(__Send(1, deadline, NULL) == OS_ETIMEOUT);
+    assert(g_waits == 1 && g_notifications[0] == 0);
+}
+
+// A send with an async context to a full ring. It waits once, reports what the
+// caller must do and leaves nothing behind.
+static void
+__TestAsyncWaits(
+    _In_ OSTimestamp_t* deadline)
+{
+    OSAsyncContext_t async = {0};
+    unsigned int     producer;
+    unsigned int     consumer;
+    int              packets;
+
+    // The wait has a record now. The send takes no room and gives both of its
+    // references back.
+    __Reset();
+    packets = __Fill(g_rings[0]);
+    producer = atomic_load(&g_rings[0]->producer_index);
+    consumer = atomic_load(&g_rings[0]->consumer_index);
+    assert(__Send(1, deadline, &async) == OS_EFORKED);
+    assert(g_waits == 0 && g_records == 1 && g_tries == 1 && g_clockReads == 1);
+    assert(g_receiverReferences == 1 && g_senderReferences == 1);
+    assert(g_notifications[0] == 0);
+    assert(atomic_load(&g_rings[0]->producer_index) == producer);
+    assert(atomic_load(&g_rings[0]->producer_comitted_index) == producer);
+    assert(atomic_load(&g_rings[0]->consumer_index) == consumer);
+
+    // Without a free record the caller is told to try again.
+    g_recordResult = OS_ENOTSUPPORTED;
+    assert(__Send(1, deadline, &async) == OS_EBUSY);
+    assert(g_records == 1 && g_tries == 1 && g_clockReads == 1 && g_notifications[0] == 0);
+    assert(atomic_load(&g_rings[0]->producer_index) == producer);
+
+    // Any other failure of the wait fails the send.
+    g_recordResult = OS_EOOM;
+    assert(__Send(1, deadline, &async) == OS_EINCOMPLETE);
+    assert(g_records == 1 && g_tries == 1 && g_notifications[0] == 0);
+
+    // The caller sends again once there is room. The message is there once.
+    assert(__TakePacket(g_rings[0]));
+    assert(__Send(1, deadline, &async) == OS_EOK);
+    assert(g_records == 0 && g_tries == 1 && g_clockReads == 0 && g_notifications[0] == 1);
+    for (int i = 0; i < packets; i++) {
+        assert(__TakePacket(g_rings[0]));
     }
+    assert(!__TakePacket(g_rings[0]));
+
+    // Room that comes after the failed try is seen before the wait.
+    __Reset();
+    (void)__Fill(g_rings[0]);
+    g_roomAfterTry = true;
+    assert(__Send(1, deadline, &async) == OS_EOK);
+    assert(g_records == 0 && g_tries == 2 && g_clockReads == 1 && g_notifications[0] == 1);
+
+    // Room that comes right before the record is linked ends the wait at once.
+    g_recordResult = OS_EINTERRUPTED;
+    assert(__Send(1, deadline, &async) == OS_EOK);
+    assert(g_records == 1 && g_tries == 2 && g_clockReads == 1 && g_notifications[0] == 1);
 }
 
 // The reasons for which a ring refuses a packet for good.
@@ -322,12 +445,12 @@ enum Refusal {
 };
 
 // A send that is refused for good fails like one to a full ring. It never waits,
-// also when its deadline lies ahead and it tries twice.
+// also when its deadline lies ahead. Then the error tells that waiting is no use.
 static void
 __TestRefusedForGood(
     _In_ OSTimestamp_t*    deadline,
-    _In_ unsigned int      expectedTries,
-    _In_ OSAsyncContext_t* asyncContext)
+    _In_ OSAsyncContext_t* asyncContext,
+    _In_ oserr_t           expected)
 {
     const char* payload;
     size_t      length;
@@ -346,9 +469,9 @@ __TestRefusedForGood(
             length = sizeof(g_largePayload);
         }
 
-        assert(__SendPayload(payload, length, 1, deadline, asyncContext) == OS_EINCOMPLETE);
-        assert(g_waits == 0 && g_forks == 0 && g_notifications[0] == 0);
-        assert(g_tries == expectedTries);
+        assert(__SendPayload(payload, length, 1, deadline, asyncContext) == expected);
+        assert(g_waits == 0 && g_records == 0 && g_notifications[0] == 0);
+        assert(g_tries == 1);
         assert(g_clockReads == (deadline != NULL ? 1 : 0));
         assert(atomic_load(&g_rings[0]->producer_index) == 0);
     }
@@ -373,14 +496,35 @@ __TestBatch(
 
     // A batch stops at the first message that is refused. The messages before it
     // stay sent and the ones after it are not tried.
-
     __Reset();
     (void)__Fill(g_rings[1]);
-    assert(__Send(RECEIVERS, &deadline, &async) == OS_EINCOMPLETE);
-    assert(g_waits == 0 && g_forks == 0 && g_clockReads == 1 && g_tries == 2);
+    assert(__Send(RECEIVERS, &deadline, NULL) == OS_EINCOMPLETE);
+    assert(g_waits == 0 && g_records == 0 && g_clockReads == 1 && g_tries == 2);
     assert(g_notifications[0] == 1 && g_notifications[1] == 0 && g_notifications[2] == 0);
     assert(__TakePacket(g_rings[0]) && !__TakePacket(g_rings[0]));
     assert(!__TakePacket(g_rings[2]));
+
+    // With an async context only the first message may wait. A later one ends the
+    // batch without a wait and without a look at the clock.
+    __Reset();
+    (void)__Fill(g_rings[1]);
+    assert(__Send(RECEIVERS, future, &async) == OS_EINCOMPLETE);
+    assert(g_records == 0 && g_clockReads == 0 && g_tries == 2);
+    assert(g_notifications[0] == 1 && g_notifications[1] == 0 && g_notifications[2] == 0);
+    assert(__TakePacket(g_rings[0]) && !__TakePacket(g_rings[0]));
+
+    // When the first one waits, no message of the batch is sent.
+    __Reset();
+    (void)__Fill(g_rings[0]);
+    assert(__Send(RECEIVERS, future, &async) == OS_EFORKED);
+    assert(g_records == 1 && g_tries == 1);
+    assert(g_notifications[0] == 0 && g_notifications[1] == 0 && g_notifications[2] == 0);
+    assert(!__TakePacket(g_rings[1]) && !__TakePacket(g_rings[2]));
+
+    // With room for every message the batch goes through.
+    __Reset();
+    assert(__Send(RECEIVERS, future, &async) == OS_EOK);
+    assert(g_records == 0 && g_clockReads == 0 && g_tries == RECEIVERS);
 }
 
 int
@@ -406,18 +550,21 @@ main(void)
         __TestPassedDeadline(passed[i], &async);
     }
     __TestWaits(&future);
-    __TestWaits(NULL);
-    __TestRefusedForGood(&past, 1, NULL);
-    __TestRefusedForGood(&past, 1, &async);
-    __TestRefusedForGood(&future, 2, NULL);
-    __TestRefusedForGood(&future, 2, &async);
-    __TestRefusedForGood(NULL, 1, NULL);
+    __TestNoDeadline(NULL);
+    __TestNoDeadline(&async);
+    __TestAsyncWaits(&future);
+    __TestRefusedForGood(&past, NULL, OS_ETIMEOUT);
+    __TestRefusedForGood(&past, &async, OS_ETIMEOUT);
+    __TestRefusedForGood(&future, NULL, OS_EINCOMPLETE);
+    __TestRefusedForGood(&future, &async, OS_EINCOMPLETE);
+    __TestRefusedForGood(NULL, NULL, OS_EBUSY);
+    __TestRefusedForGood(NULL, &async, OS_EBUSY);
     __TestBatch(&future);
 
     for (int i = 0; i < RECEIVERS; i++) {
         free(g_rings[i]);
     }
     free(g_senderRing);
-    puts("IPC send without a wait: passed and future deadlines, full and refusing rings, clock reads, references and batches passed");
+    puts("IPC send without a wait: passed and future deadlines, full and refusing rings, clock reads, wait records, references and batches passed");
     return 0;
 }

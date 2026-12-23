@@ -28,10 +28,11 @@
  * Each hook is its own translation unit, as the AArch64 and x86 kernel
  * headers cannot be included together.
  *
- * Doubles replace the capability check, the core halting, the log, the PSCI
- * call, the kernel's ACPI register writers and port I/O. Each double records a step (TestStep), so the
- * test can check the order of the steps. ArchProcessorHalt never returns in
- * the kernel. Here it jumps back to the test.
+ * Doubles replace the capability check, the core halting, the log, the stop of
+ * the IOMMU units, the PSCI call, the kernel's ACPI register writers and port
+ * I/O. Each double records a step (TestStep), so the test can check the order
+ * of the steps. ArchProcessorHalt never returns in the kernel. Here it jumps
+ * back to the test.
  */
 
 #if defined(POWER_HOOK_PSCI) + defined(POWER_HOOK_X86) + defined(POWER_HOOK_RPI) != 1
@@ -161,6 +162,12 @@ LogEnterPanicMode(void)
 }
 
 void
+DMAIOMMUBootUnitsStop(void)
+{
+    TestStep(StepIommuUnitsStop);
+}
+
+void
 LogAppendMessage(
     _In_ enum OSSysLogLevel level,
     _In_ const char*        format, ...)
@@ -236,7 +243,8 @@ __CallUntilHalt(
 
 // The checks every accepted call shares: the capability was checked, the
 // other cores were asked to halt and waited for, the log went to panic mode,
-// and only then did the platform hook act. The call ends in a halt.
+// the IOMMU units were turned off once, and only then did the platform hook
+// act. The call ends in a halt.
 static void
 __CheckSharedOrder(
     _In_ enum Step firstHookStep)
@@ -246,7 +254,9 @@ __CheckSharedOrder(
     CHECK(__StepAt(StepHaltOthers) > __StepAt(StepCapabilityVerify));
     CHECK(__StepAt(StepWaitForHalted) > __StepAt(StepHaltOthers));
     CHECK(__StepAt(StepLogPanicMode) > __StepAt(StepWaitForHalted));
-    CHECK(__StepAt(firstHookStep) > __StepAt(StepLogPanicMode));
+    CHECK(__StepAt(StepIommuUnitsStop) > __StepAt(StepLogPanicMode));
+    CHECK(__StepAt(firstHookStep) > __StepAt(StepIommuUnitsStop));
+    CHECK(__StepCount(StepIommuUnitsStop) == 1);
     CHECK(g_steps[g_stepCount - 1] == StepProcessorHalt);
     CHECK(__Logged("3 other core(s) asked to halt"));
 }

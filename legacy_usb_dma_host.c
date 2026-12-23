@@ -20,8 +20,11 @@ void EHCIErrorCodeToTransferStatus(void) { abort(); }
 void UsbSchedulerAllocateBandwidth(void) { abort(); }
 void UsbSchedulerAllocateSplitBandwidth(void) { abort(); }
 void UsbSchedulerFreeSplitBandwidth(void) { abort(); }
-void UsbManagerIterateTransfers(void) { abort(); }
-void UsbManagerProcessTransfers(void) { abort(); }
+// Only the detach of EHCI walks the transfers and runs a pass of the manager.
+int g_transferWalks;
+int g_transferPasses;
+void UsbManagerIterateTransfers(void) { g_transferWalks++; }
+void UsbManagerProcessTransfers(void) { g_transferPasses++; }
 void UsbSchedulerCalculateBandwidth(void) { abort(); }
 
 #if defined(TEST_EHCI)

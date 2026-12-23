@@ -9,7 +9,11 @@ python3 testing/sdtransfer_image.py --program displaytest \
 ```
 
 A service gets no command line, so `--arguments` builds the mode into the
-program as the text `DISPLAYTEST_ARGUMENTS`. There are five modes.
+program as the text `DISPLAYTEST_ARGUMENTS`. There are seven modes.
+
+The program reads the mode list of the output and names its number in every
+`apply_state`. All modes but `modes` use mode 0 of the list, which is the mode the
+monitor prefers. The lines below are those of a monitor that prefers 1920x1080.
 
 In every mode the reply of `open` carries the token of the session handle
 (`docs/display-session-end-design.md`). The program imports it at once and
@@ -458,3 +462,132 @@ child with a connection of its own. The child's handle is closed some pauses
 after its end, and the program's import must be refused until then. It cannot
 show that processd starts the child without capabilities and reports its end,
 or that the kernel closes the handles of a process that ended.
+
+## modes
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments modes \
+    --build build/rpi4 --output build/rpi4-displaytest-modes.img
+```
+
+This mode checks the mode switch of stage 3c of
+`docs/display-mode-setting-design.md`. It runs on the Raspberry Pi 4 and on the
+Compute Module 5, and not in QEMU. For every mode of the list, in order:
+
+1. Make one image of the mode's size and paint it.
+2. Show it with `apply_state` and wait up to 5 seconds for `presented`. The display
+   module stops the output and starts it in the new mode, so the screen is black for a
+   moment.
+3. Release the image before, print one line and hold the mode for 4 seconds.
+
+At the end it shows mode 0 again. A mode whose image cannot be made is skipped, and the
+mode before stays on. After a mode that fails, mode 0 is shown again before the next
+one.
+
+The picture is dark blue with a white border at the outermost pixels of all four
+edges, and as many yellow blocks as the number of the mode, ten in a row. Mode 0 has no
+block. A missing part of the border means that the screen or the scaler shows a wrong
+size. Some televisions cut the edges off themselves.
+
+Expected serial log lines on success, for a monitor with an EDID (sizes, counts and
+times vary):
+
+```text
+displaytest: starting, arguments "modes"
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: modes: the output has 22 modes, each is held for 4 s
+bcm-display: starting the output in 1920x1080 @ 60000 mHz, 148500 kHz, HDMI
+displaytest: mode 0: 1920x1080 @ 60000 mHz (preferred): shown after <n> ms, apply_state answered after <n> ms
+bcm-display: starting the output in 3840x2160 @ 30000 mHz, 297000 kHz, HDMI
+displaytest: mode 1: 3840x2160 @ 30000 mHz: shown after <n> ms, apply_state answered after <n> ms
+...
+displaytest: mode 0: 1920x1080 @ 60000 mHz (preferred): shown after <n> ms, apply_state answered after <n> ms
+displaytest: PASS modes: 22 shown, 0 skipped, 0 failed, mode 0 is shown again
+```
+
+The pixel clock is in the line of the display module before each mode, as the
+contract does not give it to a client.
+
+Without a monitor, or with one whose EDID cannot be read, the list is the fallback of
+the EDID library, driven as DVI and without a preferred mode: 1024x768, 800x600 and
+640x480. The last line is then `displaytest: PASS modes: 3 shown, 0 skipped, 0 failed,
+mode 0 is shown again`.
+
+Other lines:
+
+- `displaytest: mode <n>: <size>: skipped, its image could not be made: <status>`.
+- `displaytest: mode <n>: <size>: failed, apply_state answered <status> after <n> ms`.
+  The display module logged why, and the output was off.
+- `displaytest: mode <n>: <size>: failed, no presented event <n> ms after apply_state:
+  <status>`. The module started the output, but the scaler did not take the list.
+- `displaytest: FAIL modes: <n> shown, <n> skipped, <n> failed, mode 0 is shown again`.
+  At least one mode failed. The others were still tried. A skipped mode does not fail
+  the test.
+- `displaytest: FAIL modes: <n> shown, <n> skipped, <n> failed, mode 0 cannot be shown
+  again: <status>`. When this happens after a failed mode, the modes after it were not
+  tried.
+
+The host test `graphics-displaytest-modes` (`testing/graphics`) runs `modes.c`
+unchanged against a model of the display module: the order of the modes, skipped and
+failed modes, mode 0 after a failure, that at most two images live at a time, and the
+border and the blocks of the picture at five sizes. It cannot show that a screen
+accepts a mode.
+
+## hotplug
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments hotplug \
+    --build build/rpi4 --output build/rpi4-displaytest-hotplug.img
+```
+
+This mode checks the hot plug of a monitor (stage 4b of `docs/display-hotplug-design.md`).
+It runs on the Raspberry Pi 4 and on the Compute Module 5, and not in QEMU. Start the board
+with a monitor connected, and watch the serial log, as it says when to move the cable:
+
+1. The program reads the output, shows a picture in mode 0 and prints the state, the
+   number of the list and the number of modes.
+2. It asks for the HDMI cable to be pulled, and waits up to 60 seconds for
+   `output_changed` with the state "not connected".
+3. It shows another picture with `present`. The output must run on without a monitor.
+4. It asks for the cable to be put back, and waits up to 60 seconds for "connected".
+5. It reads the output and mode 0 of its list again, and shows a picture in that mode with
+   `apply_state`.
+
+The pictures are those of the `modes` mode, and the yellow blocks count them: none before
+the pull, one while the cable is out (nobody sees it), two at the end.
+
+A wait ends when the newest event has the state it waits for. A cable that bounces sends
+more events. They are counted and do not fail the test.
+
+Expected serial log lines of the program on success (times, sizes and counts vary). The
+README of `bcm-display` has the lines of the module between them:
+
+```text
+displaytest: starting, arguments "hotplug"
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+displaytest: hotplug: monitor connected, mode list 2 with 22 modes, mode 0 is 1920x1080 @ 60000 mHz
+displaytest: hotplug: picture 0 shown after <n> ms
+displaytest: hotplug: PULL the HDMI cable now, within 60 s
+displaytest: hotplug: event 1: monitor not connected, <n> ms after the first picture
+displaytest: hotplug: picture 1 shown after <n> ms
+displaytest: hotplug: PUT the HDMI cable BACK now, within 60 s
+displaytest: hotplug: event 2: monitor connected, <n> ms after the event before
+displaytest: hotplug: monitor connected, mode list 2 with 22 modes, mode 0 is 1920x1080 @ 60000 mHz
+displaytest: hotplug: picture 2 shown after <n> ms
+displaytest: PASS hotplug: 2 events, mode 0 of list 2 is shown
+```
+
+The same monitor keeps its list number. Another monitor in step 4 has a list with the next
+number, and the test passes with it too.
+
+A failure ends with `displaytest: FAIL hotplug: step <n> (<name>) failed: <status>, <n>
+events`. The line before it says which call failed. The steps are `first picture`, `pull the
+cable`, `present without a monitor`, `put the cable back` and `picture in the new list`.
+`displaytest: hotplug: no event with the state "not connected" within 60 s` means that no
+event came, or only events with another state. The lines with `bcm-display: hot plug` then
+show whether the module saw the cable move.
+
+The host test `graphics-displaytest-hotplug` (`testing/graphics`) runs `hotplug.c`
+unchanged against a model of the display module and of the cable: the good run line by
+line, another monitor, a cable that bounces, each call that can fail, and both waits that
+run out. It cannot show that a board sees the cable or that a screen shows the picture.

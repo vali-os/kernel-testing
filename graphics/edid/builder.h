@@ -1,8 +1,8 @@
 /**
  * Copyright 2026, Philip Meulengracht
  *
- * Builds EDID blocks byte by byte for the tests. No block comes from a real
- * monitor, as those hold serial numbers.
+ * Builds EDID blocks byte by byte for the tests. The blocks of real monitors hold
+ * serial numbers, so only one real EDID is here. Its serial field holds a date.
  */
 
 #ifndef __EDID_TEST_BUILDER_H__
@@ -43,6 +43,13 @@ struct TestDetailed {
 extern const struct TestDetailed g_test1080p60;
 // 2560x1440 at 60 Hz with short pauses, 241.5 MHz.
 extern const struct TestDetailed g_test1440p60;
+
+// The EDID of an HDMI capture device that names itself "HDMI TO USB", as a board
+// read it on 2026-12-23. EDID 1.3 with one CTA block. Two of its standard timings
+// are no real modes (6E C0 and 01 00), and one data block lists video codes for
+// YCbCr 4:2:0 colour only (E5 0E), which the library must not take as modes.
+#define TEST_HDMI_TO_USB_BLOCKS 2U
+extern const uint8_t g_testHdmiToUsb[TEST_HDMI_TO_USB_BLOCKS * EDID_BLOCK_BYTES];
 
 /** @brief A block 0 with valid header and version, no modes and no extensions. */
 void TestBaseBlock(uint8_t* block, uint8_t revision);

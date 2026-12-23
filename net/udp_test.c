@@ -28,12 +28,14 @@
 #define UDP_SIZE      8
 #define UDP_START     (ETHERNET_SIZE + IPV4_SIZE)
 
-// The settings of the UDP module of most tests. The time to live and the
-// account differ from those of ICMP, so a test can tell them apart.
+// The settings of the UDP module of most tests. The time to live differs from
+// that of ICMP, so a test can tell them apart.
 #define TEST_HOP_LIMIT 33
-#define TEST_ACCOUNT   7
 #define TEST_SOCKETS   4
-#define TEST_SENDS     4
+
+// The bridge has eight data places for the interface and keeps one of them for
+// ICMP and one for TCP.
+#define UDP_PLACES 6
 
 // The ephemeral range of the tests. The random source returns the offset into
 // it that the test sets.
@@ -106,7 +108,6 @@ typedef struct TestSocket {
     Received_t        Datagrams[MAX_DATAGRAMS];
     uint32_t          DatagramCount;
     NetPacketRef_t    Kept;
-    uint64_t          Cookies[MAX_DATAGRAMS];
     oserr_t           Statuses[MAX_DATAGRAMS];
     uint32_t          CompletionCount;
 } TestSocket_t;
@@ -276,18 +277,15 @@ TestConfig(Fixture_t* fixture)
 {
     NetUdpConfig_t config = {
         .MaxSockets = TEST_SOCKETS,
-        .MaxSends = TEST_SENDS,
         .EphemeralFirst = EPHEMERAL_FIRST,
         .EphemeralLast = EPHEMERAL_LAST,
-        .Account = TEST_ACCOUNT,
         .HopLimit = TEST_HOP_LIMIT
     };
     return config;
 }
 
 // Creates the stack of a fixture, without protocol modules and without an
-// adapter. The output engine lets two requests of one account wait at once,
-// and limits the number of packet descriptors when packets is nonzero.
+// adapter. The number of packet descriptors is limited when packets is nonzero.
 static void
 CreateStack(Fixture_t* fixture, uint32_t packets)
 {
@@ -297,10 +295,6 @@ CreateStack(Fixture_t* fixture, uint32_t packets)
             .MaxPorts = 1, .RetryNanoseconds = 1000,
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }
-        },
-        .Output = {
-            .MaxRequests = 8, .MaxBytes = 64 * 1024, .MaxPerAccount = 2, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
         },
         .MaxInterfaces = 1, .MaxRoutes = 4, .MaxAddresses = 4, .MaxTimers = 16, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
@@ -363,7 +357,7 @@ StartWith(Fixture_t* fixture, uint32_t packets, const NetUdpConfig_t* udpConfig)
         .ReachableNanoseconds = 60 * SECOND, .UnreachableNanoseconds = 3 * SECOND
     };
     static const NetIcmpConfig_t icmpConfig = {
-        .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1000, .ErrorBurst = 100
+        .HopLimit = 64, .ErrorsPerSecond = 1000, .ErrorBurst = 100
     };
     NetModuleServices_t services;
 
@@ -399,7 +393,6 @@ Stop(Fixture_t* fixture)
     FinishTransmits(fixture);
     CHECK_OK(NetCoreShutdown(fixture->Core));
     CHECK(BuffersInFlight(fixture) == 0);
-    CHECK(NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
     // Destroying the stack frees the modules. The leak check of the sanitizer
     // would report one that was left behind.
     CHECK_OK(NetCoreDestroy(fixture->Core));
@@ -617,12 +610,11 @@ SocketReceive(void* context, uint64_t now, NetPacketContext_t* packets, NetPacke
 }
 
 static void
-SocketSendCompleted(void* context, uint64_t cookie, oserr_t status)
+SocketSendCompleted(void* context, oserr_t status)
 {
     TestSocket_t* socket = context;
 
     CHECK(socket->CompletionCount < MAX_DATAGRAMS);
-    socket->Cookies[socket->CompletionCount] = cookie;
     socket->Statuses[socket->CompletionCount] = status;
     socket->CompletionCount++;
 }
@@ -674,14 +666,13 @@ MakePayload(Fixture_t* fixture, uint32_t length)
 }
 
 static oserr_t
-SendTo(Fixture_t* fixture, TestSocket_t* socket, const uint8_t* destination, uint16_t port, uint32_t length,
-       uint64_t cookie)
+SendTo(Fixture_t* fixture, TestSocket_t* socket, const uint8_t* destination, uint16_t port, uint32_t length)
 {
     NetPacketRef_t payload = MakePayload(fixture, length);
     NetAddress_t   address = V4(destination);
     oserr_t        oserr;
 
-    oserr = NetUdpSocketSend(fixture->Modules.Udp, &socket->Ref, &address, port, &payload, cookie, fixture->Now);
+    oserr = NetUdpSocketSend(fixture->Modules.Udp, &socket->Ref, &address, port, &payload, fixture->Now);
     if (oserr == OS_EOK) {
         CHECK(!NetPacketRefIsValid(&payload));
     } else {
@@ -692,12 +683,12 @@ SendTo(Fixture_t* fixture, TestSocket_t* socket, const uint8_t* destination, uin
 }
 
 static oserr_t
-SendConnected(Fixture_t* fixture, TestSocket_t* socket, uint32_t length, uint64_t cookie)
+SendConnected(Fixture_t* fixture, TestSocket_t* socket, uint32_t length)
 {
     NetPacketRef_t payload = MakePayload(fixture, length);
     oserr_t        oserr;
 
-    oserr = NetUdpSocketSend(fixture->Modules.Udp, &socket->Ref, NULL, 0, &payload, cookie, fixture->Now);
+    oserr = NetUdpSocketSend(fixture->Modules.Udp, &socket->Ref, NULL, 0, &payload, fixture->Now);
     if (oserr != OS_EOK) {
         CHECK_OK(NetPacketRelease(NetCoreGetPackets(fixture->Core), &payload));
     }
@@ -722,7 +713,7 @@ FillPayload(uint8_t* bytes, uint32_t length)
 // put other bytes on the wire.
 static oserr_t
 SendBytesTo(Fixture_t* fixture, TestSocket_t* socket, const uint8_t* destination, uint16_t port, uint32_t length,
-            uint32_t split, uint64_t cookie)
+            uint32_t split)
 {
     static uint8_t memory[MAX_FRAME];
     NetAddress_t   address;
@@ -737,7 +728,7 @@ SendBytesTo(Fixture_t* fixture, TestSocket_t* socket, const uint8_t* destination
         address = V4(destination);
     }
     oserr = NetUdpSocketSendBytes(fixture->Modules.Udp, &socket->Ref, destination != NULL ? &address : NULL, port,
-                                  spans, 2, cookie, fixture->Now);
+                                  spans, 2, fixture->Now);
     memset(memory, 0xEE, sizeof(memory));
     return oserr;
 }
@@ -841,7 +832,7 @@ CheckDatagram(SentFrame_t* sent, const uint8_t* source, const uint8_t* destinati
 static oserr_t
 SendBytesFrom(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t* interface,
               enum NetOutputUnspecifiedSource unspecifiedSource, const uint8_t* destination, uint16_t port,
-              uint32_t length, uint64_t cookie)
+              uint32_t length)
 {
     uint8_t      memory[MAX_PAYLOAD];
     NetAddress_t address = V4(destination);
@@ -850,17 +841,17 @@ SendBytesFrom(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t*
     CHECK(length <= sizeof(memory));
     FillPayload(memory, length);
     return NetUdpSocketSendBytesOn(fixture->Modules.Udp, &socket->Ref, interface, unspecifiedSource, &address, port,
-                                   &span, 1, cookie, fixture->Now);
+                                   &span, 1, fixture->Now);
 }
 
 // SendBytesFrom for a datagram that leaves the choice of its source to the
 // output engine.
 static oserr_t
 SendBytesOn(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t* interface,
-            const uint8_t* destination, uint16_t port, uint32_t length, uint64_t cookie)
+            const uint8_t* destination, uint16_t port, uint32_t length)
 {
     return SendBytesFrom(fixture, socket, interface, NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK, destination, port,
-                         length, cookie);
+                         length);
 }
 
 // Removes the address 10.0.0.1 of the interface, which AttachAdapter gave it.
@@ -914,7 +905,7 @@ TestAddChecks(void)
     NetIpv4_t*          ipv4;
     NetIcmp_t*          icmp;
     NetUdp_t*           udp = NULL;
-    const NetIcmpConfig_t icmpConfig = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
+    const NetIcmpConfig_t icmpConfig = { .HopLimit = 64, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
 
     CreateStack(fixture, 0);
     NetCoreGetServices(fixture->Core, &services);
@@ -927,9 +918,6 @@ TestAddChecks(void)
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpAdd(&services, ipv4, NULL, &config, &udp));
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpAdd(&services, ipv4, icmp, NULL, &udp));
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpAdd(&services, ipv4, icmp, &config, NULL));
-    config.MaxSends = 0;
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpAdd(&services, ipv4, icmp, &config, &udp));
-    config = TestConfig(fixture);
     config.HopLimit = 0;
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpAdd(&services, ipv4, icmp, &config, &udp));
     // The port table checks its own settings, including the stack random service.
@@ -1044,9 +1032,9 @@ TestStaleReferences(void)
     CHECK_STATUS(OS_ENOENT, NetUdpSocketClose(udp, &socket.Ref));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketBind(udp, &socket.Ref, &any, 5000));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketConnect(udp, &socket.Ref, &peer, 7, fixture->Now));
-    CHECK_STATUS(OS_ENOENT, SendTo(fixture, &socket, g_peerAddress, 7, 4, 1));
+    CHECK_STATUS(OS_ENOENT, SendTo(fixture, &socket, g_peerAddress, 7, 4));
     // A missing payload is found before the socket is looked at.
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, &payload, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, &payload, fixture->Now));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketGetTuple(udp, &socket.Ref, &tuple));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketGetTuple(udp, &zero, &tuple));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketClose(udp, &zero));
@@ -1113,7 +1101,7 @@ TestSendUnconnected(void)
     CHECK_OK(NetUdpSocketBind(fixture->Modules.Udp, &socket.Ref, &any, 5000));
 
     // An odd length checks that the last byte is summed.
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 5, 42));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 5));
     CHECK(fixture->SentCount == 1);
     CheckDatagram(&fixture->Sent[0], g_ourAddress, g_peerAddress, 5000, 7000, 5);
     stats = UdpStats(fixture);
@@ -1121,12 +1109,12 @@ TestSendUnconnected(void)
 
     // The end is reported once the adapter has sent the frame.
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 1 && socket.Cookies[0] == 42 && socket.Statuses[0] == OS_EOK);
+    CHECK(socket.CompletionCount == 1 && socket.Statuses[0] == OS_EOK);
     stats = UdpStats(fixture);
     CHECK(stats.SendsCompleted == 1 && stats.SendsFailed == 0 && stats.SendsInFlight == 0);
 
     // An empty datagram is only the header.
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7001, 0, 43));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7001, 0));
     CheckDatagram(&fixture->Sent[1], g_ourAddress, g_peerAddress, 5000, 7001, 0);
     Stop(fixture);
 }
@@ -1160,7 +1148,7 @@ TestSendZeroChecksum(void)
     CHECK_OK(NetPacketCreate(packets, 0, &payload));
     CHECK_OK(NetPacketAppendCopy(packets, &payload, bytes, sizeof(bytes)));
     CHECK_OK(NetPacketSeal(packets, &payload));
-    CHECK_OK(NetUdpSocketSend(fixture->Modules.Udp, &socket.Ref, &peer, 7000, &payload, 1, fixture->Now));
+    CHECK_OK(NetUdpSocketSend(fixture->Modules.Udp, &socket.Ref, &peer, 7000, &payload, fixture->Now));
 
     CHECK(fixture->SentCount == 1 && fixture->Sent[0].Checksum.Udp);
     CHECK(FillChecksum(&fixture->Sent[0]) == 0xFFFF);
@@ -1190,9 +1178,9 @@ TestSendConnected(void)
     CHECK(NetAddressEquals(&tuple.RemoteAddress, &peer) && tuple.RemotePort == 7000);
 
     // A connected socket sends without a destination, and refuses one.
-    CHECK_OK(SendConnected(fixture, &socket, 3, 1));
+    CHECK_OK(SendConnected(fixture, &socket, 3));
     CheckDatagram(&fixture->Sent[0], g_ourAddress, g_peerAddress, EPHEMERAL_FIRST + 1, 7000, 3);
-    CHECK_STATUS(OS_EISCONNECTED, SendTo(fixture, &socket, g_peerAddress, 7000, 3, 2));
+    CHECK_STATUS(OS_EISCONNECTED, SendTo(fixture, &socket, g_peerAddress, 7000, 3));
     ClearSent(fixture);
 
     // The source stays when the address table changes. The second address
@@ -1201,7 +1189,7 @@ TestSendConnected(void)
     CHECK_OK(NetAddressTableFindLocal(NetCoreGetAddresses(fixture->Core), &ours, &first));
     AddAddress(fixture, g_secondAddress, &second);
     CHECK_OK(NetAddressTableRemove(NetCoreGetAddresses(fixture->Core), &first.Self));
-    CHECK_STATUS(OS_ENOENT, SendConnected(fixture, &socket, 3, 3));
+    CHECK_STATUS(OS_ENOENT, SendConnected(fixture, &socket, 3));
     CHECK(UdpStats(fixture).SendsRefused == 1);
     Stop(fixture);
 }
@@ -1219,13 +1207,13 @@ TestSendFromBoundAddress(void)
     LearnPeer(fixture);
     OpenSocket(fixture, &socket);
     CHECK_OK(NetUdpSocketBind(fixture->Modules.Udp, &socket.Ref, &secondAddress, 6000));
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CheckDatagram(&fixture->Sent[0], g_secondAddress, g_peerAddress, 6000, 7000, 4);
 
     // A wildcard socket gets the address that was added first.
     ClearSent(fixture);
     OpenSocket(fixture, &socket);
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CheckDatagram(&fixture->Sent[0], g_ourAddress, g_peerAddress, EPHEMERAL_FIRST, 7000, 4);
     Stop(fixture);
 }
@@ -1338,12 +1326,12 @@ TestImplicitBind(void)
 
     LearnPeer(fixture);
     OpenSocket(fixture, &socket);
-    CHECK_STATUS(OS_EINVALPARAMS, SendTo(fixture, &socket, g_peerAddress, 0, 4, 1));
-    CHECK_STATUS(OS_ENOTCONNECTED, SendConnected(fixture, &socket, 4, 1));
+    CHECK_STATUS(OS_EINVALPARAMS, SendTo(fixture, &socket, g_peerAddress, 0, 4));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendConnected(fixture, &socket, 4));
     CHECK(GetTuple(fixture, &socket).LocalAddress.Family == NET_FAMILY_NONE);
 
     fixture->Random = 3;
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     tuple = GetTuple(fixture, &socket);
     CHECK(NetAddressEquals(&tuple.LocalAddress, &any) && tuple.LocalPort == EPHEMERAL_LAST);
     CHECK(tuple.RemoteAddress.Family == NET_FAMILY_NONE);
@@ -1369,7 +1357,7 @@ TestImplicitBindWithoutPorts(void)
     OpenSocket(fixture, &holder);
     CHECK_OK(NetUdpSocketBind(fixture->Modules.Udp, &holder.Ref, &any, 0));
     OpenSocket(fixture, &socket);
-    CHECK_STATUS(OS_EADDRINUSE, SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_STATUS(OS_EADDRINUSE, SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CHECK(GetTuple(fixture, &socket).LocalAddress.Family == NET_FAMILY_NONE);
     CHECK(UdpStats(fixture).SendsRefused == 0 && fixture->SentCount == 0);
     Stop(fixture);
@@ -1395,88 +1383,139 @@ TestSendChecks(void)
     LearnPeer(fixture);
     OpenSocket(fixture, &socket);
     payload = MakePayload(fixture, 4);
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(NULL, &socket.Ref, &peer, 7, &payload, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, NULL, &peer, 7, &payload, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, NULL, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, &zero, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &any, 7, &payload, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &malformed, 7, &payload, 1, fixture->Now));
-    CHECK_STATUS(OS_EAFNOSUPPORT, NetUdpSocketSend(udp, &socket.Ref, &six, 7, &payload, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(NULL, &socket.Ref, &peer, 7, &payload, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, NULL, &peer, 7, &payload, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, NULL, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, &zero, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &any, 7, &payload, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSend(udp, &socket.Ref, &malformed, 7, &payload, fixture->Now));
+    CHECK_STATUS(OS_EAFNOSUPPORT, NetUdpSocketSend(udp, &socket.Ref, &six, 7, &payload, fixture->Now));
     // A payload that was released already.
     released = MakePayload(fixture, 4);
     copy = released;
     CHECK_OK(NetPacketRelease(packets, &copy));
-    CHECK_STATUS(OS_ENOENT, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, &released, 1, fixture->Now));
+    CHECK_STATUS(OS_ENOENT, NetUdpSocketSend(udp, &socket.Ref, &peer, 7, &released, fixture->Now));
     CHECK(GetTuple(fixture, &socket).LocalAddress.Family == NET_FAMILY_NONE);
     CHECK(UdpStats(fixture).SendsRefused == 0);
 
     // The output engine refuses a destination without a route, and a
     // datagram larger than the MTU of 1500 allows. The payload stays with the
     // caller.
-    CHECK_STATUS(OS_ENETUNREACH, SendTo(fixture, &socket, (uint8_t[4]) { 192, 0, 2, 1 }, 7, 4, 1));
-    CHECK_STATUS(OS_EMSGSIZE, SendTo(fixture, &socket, g_peerAddress, 7, 1500 - IPV4_SIZE - UDP_SIZE + 1, 1));
+    CHECK_STATUS(OS_ENETUNREACH, SendTo(fixture, &socket, (uint8_t[4]) { 192, 0, 2, 1 }, 7, 4));
+    CHECK_STATUS(OS_EMSGSIZE, SendTo(fixture, &socket, g_peerAddress, 7, 1500 - IPV4_SIZE - UDP_SIZE + 1));
     CHECK(UdpStats(fixture).SendsRefused == 2);
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 1500 - IPV4_SIZE - UDP_SIZE, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 1500 - IPV4_SIZE - UDP_SIZE));
     CHECK(UdpStats(fixture).SendsAccepted == 1);
 
     CHECK_OK(NetPacketRelease(packets, &payload));
     Stop(fixture);
 }
 
-// The datagrams of one socket wait for ARP. The output engine lets two of the
-// account wait, and the module has records for four.
+// Counts the calls of the room function, and what UDP counted at the last one.
+typedef struct Room {
+    NetUdp_t* Udp;
+    uint32_t  Calls;
+    uint32_t  InFlight;
+} Room_t;
+
 static void
-TestSendLimits(void)
+OnRoom(void* context)
+{
+    Room_t* room = context;
+
+    room->Calls++;
+    room->InFlight = NetUdpGetSendsInFlight(room->Udp);
+}
+
+// Sets the room function before the first socket is opened.
+static void
+WatchRoom(Fixture_t* fixture, Room_t* room)
+{
+    *room = (Room_t) { .Udp = fixture->Modules.Udp };
+    NetUdpSetRoomFunction(fixture->Modules.Udp, OnRoom, room);
+}
+
+// Four datagrams of all sockets wait for one neighbor. A fifth takes the place
+// of the oldest, which ends inside the send of the fifth with OS_EBUSY. Every
+// datagram is counted for its own socket.
+static void
+TestSendQueueFull(void)
 {
     Fixture_t*    fixture = Start();
     TestSocket_t  socket;
     TestSocket_t  other;
     NetUdpStats_t stats;
+    Room_t        room;
+    uint32_t      i;
 
+    WatchRoom(fixture, &room);
     OpenSocket(fixture, &socket);
     OpenSocket(fixture, &other);
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 4, 1));
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 4, 2));
-    // The account of the module is full.
-    CHECK_STATUS(OS_EBUSY, SendTo(fixture, &other, g_peerAddress, 7, 4, 3));
-    stats = UdpStats(fixture);
-    CHECK(stats.SendsAccepted == 2 && stats.SendsRefused == 1 && stats.SendsInFlight == 2);
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 1000, 4));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 1001, 4));
+    CHECK_OK(SendTo(fixture, &other, g_peerAddress, 1002, 4));
+    CHECK_OK(SendTo(fixture, &other, g_peerAddress, 1003, 4));
+    CHECK(socket.CompletionCount == 0 && room.Calls == 0 && UdpStats(fixture).SendsInFlight == 4);
 
-    // The peer answers, and both are sent in order.
-    AnswerArp(fixture);
-    CHECK(fixture->SentCount == 3);
+    CHECK_OK(SendTo(fixture, &other, g_peerAddress, 1004, 4));
+    CHECK(socket.CompletionCount == 1 && socket.Statuses[0] == OS_EBUSY && other.CompletionCount == 0);
+    CHECK(room.Calls == 1);
+    stats = UdpStats(fixture);
+    CHECK(stats.SendsAccepted == 5 && stats.SendsRefused == 0 && stats.SendsFailed == 1 && stats.SendsInFlight == 4);
+    // Only the ARP request left so far.
+    CHECK(fixture->SentCount == 1);
+
+    // The waiting frames leave through the four control places of the bridge, and
+    // the ARP request has one of them until it ends.
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 2 && socket.Cookies[0] == 1 && socket.Cookies[1] == 2);
-    CHECK(socket.Statuses[0] == OS_EOK && socket.Statuses[1] == OS_EOK && other.CompletionCount == 0);
+
+    // The peer answers, and the four that are left leave in order.
+    AnswerArp(fixture);
+    CHECK(fixture->SentCount == 5);
+    for (i = 0; i < 4; i++) {
+        CHECK(ReadBe16(&fixture->Sent[1 + i].Bytes[UDP_START + 2]) == 1001 + i);
+    }
+    FinishTransmits(fixture);
+    CHECK(socket.CompletionCount == 2 && socket.Statuses[1] == OS_EOK && other.CompletionCount == 3);
+    stats = UdpStats(fixture);
+    CHECK(stats.SendsCompleted == 4 && stats.SendsFailed == 1 && stats.SendsInFlight == 0);
+    CHECK(room.Calls == 5 && room.InFlight == 0);
     Stop(fixture);
 }
 
-// Without free send records a datagram is refused before the output engine
-// sees it. The datagrams of this module are charged to no account, so the
-// engine would take them.
+// A send that finds the bridge full is refused. Nothing is counted for it and
+// its end is not reported. The end of any other datagram makes room.
 static void
-TestSendRecords(void)
+TestSendWithoutRoom(void)
 {
-    Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
-    NetUdpConfig_t config;
-    TestSocket_t   socket;
+    Fixture_t*    fixture = Start();
+    TestSocket_t  socket;
+    TestSocket_t  other;
+    NetUdpStats_t stats;
+    Room_t        room;
+    uint32_t      i;
 
-    config = TestConfig(fixture);
-    config.MaxSends = 1;
-    config.Account = 0;
-    StartWith(fixture, 0, &config);
+    WatchRoom(fixture, &room);
+    LearnPeer(fixture);
     OpenSocket(fixture, &socket);
-    // A datagram the output engine refuses gives its record back at once.
-    CHECK_STATUS(OS_ENETUNREACH, SendTo(fixture, &socket, (uint8_t[4]) { 192, 0, 2, 1 }, 7, 4, 1));
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 4, 1));
-    CHECK_STATUS(OS_EBUSY, SendTo(fixture, &socket, g_peerAddress, 7, 4, 2));
-    CHECK(UdpStats(fixture).SendsRefused == 2);
+    OpenSocket(fixture, &other);
+    CHECK_STATUS(OS_ENETUNREACH, SendTo(fixture, &socket, (uint8_t[4]) { 192, 0, 2, 1 }, 7, 4));
+    CHECK(NetUdpGetSendsInFlight(fixture->Modules.Udp) == 0);
+    for (i = 0; i < UDP_PLACES; i++) {
+        CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 4));
+    }
+    CHECK_STATUS(OS_EBUSY, SendTo(fixture, &other, g_peerAddress, 7, 4));
+    CHECK_STATUS(OS_EBUSY, SendBytesTo(fixture, &other, g_peerAddress, 7, 4, 2));
+    stats = UdpStats(fixture);
+    CHECK(stats.SendsAccepted == UDP_PLACES && stats.SendsRefused == 3 && stats.SendsInFlight == UDP_PLACES);
+    CHECK(NetUdpGetSendsInFlight(fixture->Modules.Udp) == UDP_PLACES && room.Calls == 0);
 
-    // The record comes back with the end of the first datagram.
-    AnswerArp(fixture);
+    // The count is right when the room function runs.
+    FinishOne(fixture);
+    CHECK(room.Calls == 1 && room.InFlight == UDP_PLACES - 1 && socket.CompletionCount == 1);
+    CHECK_OK(SendTo(fixture, &other, g_peerAddress, 7, 4));
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 1);
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7, 4, 3));
+    CHECK(other.CompletionCount == 1 && other.Statuses[0] == OS_EOK && room.Calls == UDP_PLACES + 1);
     Stop(fixture);
 }
 
@@ -1764,9 +1803,9 @@ TestReceiveWithoutDescriptors(void)
     Stop(fixture);
 }
 
-// A closed socket leaves the port table at once. Its datagram that waits for
-// ARP keeps the record until the output engine ends it, and that end is not
-// reported to the closed socket.
+// A closed socket leaves the port table and gives its record back at once,
+// although a datagram of it waits for ARP. UDP counts that datagram until it ends
+// and reports room then. Its end is not reported to the closed socket.
 static void
 TestCloseWithSendsInFlight(void)
 {
@@ -1776,18 +1815,20 @@ TestCloseWithSendsInFlight(void)
     TestSocket_t   other;
     NetAddress_t   any = Any4();
     NetUdpStats_t  stats;
+    Room_t         room;
     uint8_t        frame[MAX_FRAME];
     uint8_t        payload[4] = { 1, 2, 3, 4 };
     uint32_t       length;
 
+    WatchRoom(fixture, &room);
     OpenSocket(fixture, &socket);
     CHECK_OK(NetUdpSocketBind(udp, &socket.Ref, &any, 5000));
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CHECK_OK(NetUdpSocketClose(udp, &socket.Ref));
     stats = UdpStats(fixture);
-    CHECK(stats.Sockets == 1 && stats.SendsInFlight == 1);
-    // A closing socket is not open, so its reference names nothing.
-    CHECK_STATUS(OS_ENOENT, SendTo(fixture, &socket, g_peerAddress, 7000, 4, 2));
+    CHECK(stats.Sockets == 0 && stats.SendsInFlight == 1 && stats.SendsFailed == 0);
+    CHECK(room.Calls == 0);
+    CHECK_STATUS(OS_ENOENT, SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketClose(udp, &socket.Ref));
     CHECK_STATUS(OS_ENOENT, NetUdpSocketBind(udp, &socket.Ref, &any, 5001));
 
@@ -1798,56 +1839,46 @@ TestCloseWithSendsInFlight(void)
     OpenSocket(fixture, &other);
     CHECK_OK(NetUdpSocketBind(udp, &other.Ref, &any, 5000));
 
-    // The peer answers ARP, and the datagram leaves. Its end frees the
-    // record without calling the socket.
+    // The peer answers ARP, and the datagram leaves.
     AnswerArp(fixture);
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 0);
+    CHECK(socket.CompletionCount == 0 && other.CompletionCount == 0);
+    CHECK(room.Calls == 1 && room.InFlight == 0);
     stats = UdpStats(fixture);
     CHECK(stats.SendsCompleted == 1 && stats.SendsInFlight == 0 && stats.Sockets == 1);
     Stop(fixture);
 }
 
-// A socket closed with two datagrams in flight keeps its record until the last
-// of them ends, so its slot is not handed to a new socket before then. No end
-// is reported, neither to the closed socket nor to the sockets opened since.
+// A new socket gets the slot of a closed one while two datagrams of the closed
+// one are under way. Their results do not reach the new socket. Its own does.
 static void
-TestCloseWithTwoSends(void)
+TestSlotUsedAgain(void)
 {
     Fixture_t*    fixture = Start();
     NetUdp_t*     udp = fixture->Modules.Udp;
     TestSocket_t  closed;
-    TestSocket_t  first;
-    TestSocket_t  second;
-    TestSocket_t  third;
+    TestSocket_t  next;
     NetUdpStats_t stats;
 
+    LearnPeer(fixture);
     OpenSocket(fixture, &closed);
-    CHECK_OK(SendTo(fixture, &closed, g_peerAddress, 7000, 4, 1));
-    CHECK_OK(SendTo(fixture, &closed, g_peerAddress, 7000, 4, 2));
+    CHECK_OK(SendTo(fixture, &closed, g_peerAddress, 7000, 4));
+    CHECK_OK(SendTo(fixture, &closed, g_peerAddress, 7000, 4));
     CHECK_OK(NetUdpSocketClose(udp, &closed.Ref));
-    OpenSocket(fixture, &first);
-    CHECK(first.Ref.Slot != closed.Ref.Slot);
+    OpenSocket(fixture, &next);
+    CHECK(next.Ref.Slot == closed.Ref.Slot && next.Ref.Generation != closed.Ref.Generation);
+    CHECK_OK(SendTo(fixture, &next, g_peerAddress, 7001, 4));
+    CHECK(fixture->SentCount == 3 && UdpStats(fixture).SendsInFlight == 3);
 
-    // The ARP request and both datagrams leave. The first datagram ends, and
-    // the record stays for the second.
-    AnswerArp(fixture);
-    CHECK(fixture->SentCount == 3);
     FinishOne(fixture);
     FinishOne(fixture);
     stats = UdpStats(fixture);
-    CHECK(stats.Sockets == 2 && stats.SendsInFlight == 1 && stats.SendsCompleted == 1);
-    OpenSocket(fixture, &second);
-    CHECK(second.Ref.Slot != closed.Ref.Slot);
-
-    // The second datagram ends, and the record is freed. Its slot is the one
-    // a new socket gets next.
+    CHECK(stats.SendsCompleted == 2 && stats.SendsInFlight == 1);
+    CHECK(closed.CompletionCount == 0 && next.CompletionCount == 0);
     FinishOne(fixture);
     stats = UdpStats(fixture);
-    CHECK(stats.Sockets == 2 && stats.SendsInFlight == 0 && stats.SendsCompleted == 2);
-    CHECK(closed.CompletionCount == 0 && first.CompletionCount == 0 && second.CompletionCount == 0);
-    OpenSocket(fixture, &third);
-    CHECK(third.Ref.Slot == closed.Ref.Slot && third.Ref.Generation != closed.Ref.Generation);
+    CHECK(stats.SendsCompleted == 3 && stats.SendsInFlight == 0);
+    CHECK(closed.CompletionCount == 0 && next.CompletionCount == 1 && next.Statuses[0] == OS_EOK);
     Stop(fixture);
 }
 
@@ -1863,45 +1894,48 @@ TestPlaceholderRandom(void)
     CHECK(NetRandomNext(&random) == 0x06C45D18U);
 }
 
-// A socket may close and send again from inside its completion.
-static void
-SendAgainCompleted(void* context, uint64_t cookie, oserr_t status);
-
+// The completion of a datagram can run inside the send of another one, so it
+// only marks work. The datagram that was marked is sent after that.
 typedef struct Resender {
     TestSocket_t Socket;
-    Fixture_t*   Fixture;
+    uint32_t     Marked;
 } Resender_t;
 
 static void
-SendAgainCompleted(void* context, uint64_t cookie, oserr_t status)
+MarkSendCompleted(void* context, oserr_t status)
 {
     Resender_t* resender = context;
 
-    SocketSendCompleted(&resender->Socket, cookie, status);
-    if (cookie == 1) {
-        CHECK_OK(SendTo(resender->Fixture, &resender->Socket, g_peerAddress, 7000, 4, 2));
+    SocketSendCompleted(&resender->Socket, status);
+    if (status == OS_EBUSY) {
+        resender->Marked++;
     }
 }
 
 static void
-TestSendFromCompletion(void)
+TestSendAfterCompletion(void)
 {
     Fixture_t*       fixture = Start();
     Resender_t       resender;
-    NetUdpHandlers_t handlers = { .Context = &resender, .Receive = SocketReceive, .SendCompleted = SendAgainCompleted };
+    NetUdpHandlers_t handlers = { .Context = &resender, .Receive = SocketReceive, .SendCompleted = MarkSendCompleted };
+    uint32_t         i;
 
     memset(&resender, 0, sizeof(resender));
-    resender.Fixture = fixture;
-    LearnPeer(fixture);
     CHECK_OK(NetUdpSocketOpen(fixture->Modules.Udp, &handlers, &resender.Socket.Ref));
-    CHECK_OK(SendTo(fixture, &resender.Socket, g_peerAddress, 7000, 4, 1));
-    // The first result is reported while the stack runs, and the second
-    // datagram leaves from inside it. Its own result needs another round.
+    for (i = 0; i < 5; i++) {
+        CHECK_OK(SendTo(fixture, &resender.Socket, g_peerAddress, 1000 + i, 4));
+    }
+    // The fifth send reported the end of the first datagram.
+    CHECK(resender.Marked == 1 && UdpStats(fixture).SendsInFlight == 4);
+
+    // The waiting frames leave through the four control places of the bridge, and
+    // the ARP request has one of them until it ends.
     FinishTransmits(fixture);
-    CHECK(fixture->SentCount == 2 && resender.Socket.CompletionCount == 1);
+    AnswerArp(fixture);
+    CHECK_OK(SendTo(fixture, &resender.Socket, g_peerAddress, 1000, 4));
+    CHECK(fixture->SentCount == 6 && ReadBe16(&fixture->Sent[5].Bytes[UDP_START + 2]) == 1000);
     FinishTransmits(fixture);
-    CHECK(resender.Socket.CompletionCount == 2);
-    CHECK(resender.Socket.Cookies[1] == 2 && UdpStats(fixture).SendsInFlight == 0);
+    CHECK(resender.Socket.CompletionCount == 6 && UdpStats(fixture).SendsInFlight == 0);
     Stop(fixture);
 }
 
@@ -1924,7 +1958,7 @@ TestQuiesce(void)
 
     OpenSocket(fixture, &socket);
     OpenSocket(fixture, &bound);
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     // The ARP request for the peer has left. Only the datagram waits.
     FinishTransmits(fixture);
     CHECK_OK(NetCoreShutdown(fixture->Core));
@@ -1935,9 +1969,9 @@ TestQuiesce(void)
     CHECK_STATUS(OS_ENOTCONNECTED, NetUdpSocketOpen(udp, &handlers, &ref));
     CHECK_STATUS(OS_ENOTCONNECTED, NetUdpSocketBind(udp, &bound.Ref, &any, 5000));
     CHECK_STATUS(OS_ENOTCONNECTED, NetUdpSocketConnect(udp, &bound.Ref, &peer, 7, fixture->Now));
-    CHECK_STATUS(OS_ENOTCONNECTED, SendTo(fixture, &socket, g_peerAddress, 7000, 4, 2));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     // A socket that never sent is not bound by a refused send.
-    CHECK_STATUS(OS_ENOTCONNECTED, SendTo(fixture, &bound, g_peerAddress, 7000, 4, 3));
+    CHECK_STATUS(OS_ENOTCONNECTED, SendTo(fixture, &bound, g_peerAddress, 7000, 4));
     CHECK(GetTuple(fixture, &bound).LocalAddress.Family == NET_FAMILY_NONE);
     // Closing still works.
     CHECK_OK(NetUdpSocketClose(udp, &socket.Ref));
@@ -1945,8 +1979,8 @@ TestQuiesce(void)
     free(fixture);
 }
 
-// A closed socket with a datagram in flight keeps the stack from being idle
-// until the engine ends the datagram.
+// A datagram of a closed socket that waits for ARP is ended by the shutdown. The
+// stack is only idle after that.
 static void
 TestShutdownWithClosedSocket(void)
 {
@@ -1954,13 +1988,13 @@ TestShutdownWithClosedSocket(void)
     TestSocket_t  socket;
 
     OpenSocket(fixture, &socket);
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CHECK_OK(NetUdpSocketClose(fixture->Modules.Udp, &socket.Ref));
     FinishTransmits(fixture);
-    CHECK(UdpStats(fixture).Sockets == 1);
+    CHECK(UdpStats(fixture).Sockets == 0 && UdpStats(fixture).SendsFailed == 0);
     CHECK_OK(NetCoreShutdown(fixture->Core));
     CHECK(socket.CompletionCount == 0);
-    CHECK(UdpStats(fixture).SendsFailed == 1 && UdpStats(fixture).Sockets == 0);
+    CHECK(UdpStats(fixture).SendsFailed == 1 && UdpStats(fixture).SendsInFlight == 0);
     CHECK_OK(NetCoreDestroy(fixture->Core));
     free(fixture);
 }
@@ -1990,7 +2024,7 @@ CaptureRandom(void* context)
     return 0;
 }
 
-// UDP is idle when the output engine has ended every datagram it took. The
+// UDP is idle when every datagram has ended, also that of a closed socket. The
 // module is kept by the test here, so its functions can be called while a
 // datagram is on its way.
 static void
@@ -2001,7 +2035,7 @@ TestIsIdle(void)
         .ReachableNanoseconds = 60 * SECOND, .UnreachableNanoseconds = 3 * SECOND
     };
     static const NetIcmpConfig_t icmpConfig = {
-        .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1000, .ErrorBurst = 100
+        .HopLimit = 64, .ErrorsPerSecond = 1000, .ErrorBurst = 100
     };
     Fixture_t*          fixture = calloc(1, sizeof(Fixture_t));
     NetModuleServices_t services;
@@ -2032,8 +2066,15 @@ TestIsIdle(void)
 
     OpenSocket(fixture, &socket);
     CHECK(captured.Module.IsIdle(captured.Module.Context));
-    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4, 1));
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
     CHECK(!captured.Module.IsIdle(captured.Module.Context));
+    FinishTransmits(fixture);
+    CHECK(socket.CompletionCount == 1 && captured.Module.IsIdle(captured.Module.Context));
+
+    // The result of the datagram still comes to the module after the close.
+    CHECK_OK(SendTo(fixture, &socket, g_peerAddress, 7000, 4));
+    CHECK_OK(NetUdpSocketClose(fixture->Modules.Udp, &socket.Ref));
+    CHECK(UdpStats(fixture).Sockets == 0 && !captured.Module.IsIdle(captured.Module.Context));
     FinishTransmits(fixture);
     CHECK(socket.CompletionCount == 1 && captured.Module.IsIdle(captured.Module.Context));
 
@@ -2064,36 +2105,34 @@ TestSendBytes(void)
     OpenSocket(fixture, &socket);
     CHECK_OK(NetUdpSocketBind(udp, &socket.Ref, &any, 5000));
 
-    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 37, 11, 42));
+    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 37, 11));
     CHECK(fixture->SentCount == 1 && PacketsInUse(fixture) == 0);
     CheckDatagram(&fixture->Sent[0], g_ourAddress, g_peerAddress, 5000, 7000, 37);
     stats = UdpStats(fixture);
     CHECK(stats.SendsAccepted == 1 && stats.SendsInFlight == 1);
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 1 && socket.Cookies[0] == 42 && socket.Statuses[0] == OS_EOK);
+    CHECK(socket.CompletionCount == 1 && socket.Statuses[0] == OS_EOK);
 
     // All of it in the second span, and all of it in the first.
-    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 9, 0, 43));
+    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 9, 0));
     CheckDatagram(&fixture->Sent[1], g_ourAddress, g_peerAddress, 5000, 7000, 9);
-    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 9, 9, 44));
+    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 9, 9));
     CheckDatagram(&fixture->Sent[2], g_ourAddress, g_peerAddress, 5000, 7000, 9);
-    // The output engine of the fixture lets two datagrams of the account be
-    // in flight.
     FinishTransmits(fixture);
 
     // An empty datagram, with no spans or with an empty one.
-    CHECK_OK(NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7001, NULL, 0, 45, fixture->Now));
+    CHECK_OK(NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7001, NULL, 0, fixture->Now));
     CheckDatagram(&fixture->Sent[3], g_ourAddress, g_peerAddress, 5000, 7001, 0);
-    CHECK_OK(NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7001, &empty, 1, 46, fixture->Now));
+    CHECK_OK(NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7001, &empty, 1, fixture->Now));
     CheckDatagram(&fixture->Sent[4], g_ourAddress, g_peerAddress, 5000, 7001, 0);
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 5 && socket.Cookies[4] == 46);
+    CHECK(socket.CompletionCount == 5);
 
     // A connected socket sends from memory without a destination.
     CHECK_OK(NetUdpSocketConnect(udp, &socket.Ref, &peer, 7002, fixture->Now));
-    CHECK_OK(SendBytesTo(fixture, &socket, NULL, 0, 20, 5, 47));
+    CHECK_OK(SendBytesTo(fixture, &socket, NULL, 0, 20, 5));
     CheckDatagram(&fixture->Sent[5], g_ourAddress, g_peerAddress, 5000, 7002, 20);
-    CHECK_STATUS(OS_EISCONNECTED, SendBytesTo(fixture, &socket, g_peerAddress, 7002, 4, 2, 48));
+    CHECK_STATUS(OS_EISCONNECTED, SendBytesTo(fixture, &socket, g_peerAddress, 7002, 4, 2));
     CHECK(PacketsInUse(fixture) == 0);
     Stop(fixture);
 }
@@ -2111,7 +2150,7 @@ TestSendBytesWaits(void)
 
     OpenSocket(fixture, &socket);
     CHECK_OK(NetUdpSocketBind(fixture->Modules.Udp, &socket.Ref, &any, 5000));
-    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 30, 17, 1));
+    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 30, 17));
     // Only the ARP request left, and the datagram keeps one packet.
     CHECK(fixture->SentCount == 1 && PacketsInUse(fixture) == 1);
     stats = UdpStats(fixture);
@@ -2125,8 +2164,7 @@ TestSendBytesWaits(void)
     Stop(fixture);
 }
 
-// The checks of NetUdpSocketSendBytes come before anything is read, and a
-// refused datagram takes no send record.
+// The checks of NetUdpSocketSendBytes come before anything is read.
 static void
 TestSendBytesChecks(void)
 {
@@ -2149,33 +2187,32 @@ TestSendBytesChecks(void)
 
     LearnPeer(fixture);
     OpenSocket(fixture, &socket);
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(NULL, &socket.Ref, &peer, 7, spans, 1, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, NULL, &peer, 7, spans, 1, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, spans, 3, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, NULL, 1, 1, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, &noData, 1, 1, fixture->Now));
-    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, &tooMany, 1, 1, fixture->Now));
-    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, halves, 2, 1, fixture->Now));
-    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, huge, 2, 1, fixture->Now));
-    CHECK_STATUS(OS_ENOTCONNECTED, NetUdpSocketSendBytes(udp, &socket.Ref, NULL, 7, spans, 1, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(NULL, &socket.Ref, &peer, 7, spans, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, NULL, &peer, 7, spans, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, spans, 3, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, NULL, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, &noData, 1, fixture->Now));
+    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, &tooMany, 1, fixture->Now));
+    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, halves, 2, fixture->Now));
+    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, huge, 2, fixture->Now));
+    CHECK_STATUS(OS_ENOTCONNECTED, NetUdpSocketSendBytes(udp, &socket.Ref, NULL, 7, spans, 1, fixture->Now));
     // None of these reached the socket or the output engine.
     CHECK(GetTuple(fixture, &socket).LocalAddress.Family == NET_FAMILY_NONE);
     CHECK(UdpStats(fixture).SendsRefused == 0);
 
     // The largest payload passes the checks of the module, and the output
     // engine refuses it for the MTU of 1500 without reading it.
-    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, &most, 1, 1, fixture->Now));
+    CHECK_STATUS(OS_EMSGSIZE, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, &most, 1, fixture->Now));
     CHECK(UdpStats(fixture).SendsRefused == 1 && fixture->SentCount == 0);
 
     // A stale socket.
     CHECK_OK(NetUdpSocketClose(udp, &socket.Ref));
-    CHECK_STATUS(OS_ENOENT, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, spans, 1, 1, fixture->Now));
+    CHECK_STATUS(OS_ENOENT, NetUdpSocketSendBytes(udp, &socket.Ref, &peer, 7, spans, 1, fixture->Now));
     Stop(fixture);
 }
 
 // A datagram from memory that has to wait while the packet layer has no
-// descriptor cannot be kept. It is refused before the call returns, and its
-// send record is free again.
+// descriptor cannot be kept. It is refused before the call returns.
 static void
 TestSendBytesWithoutDescriptors(void)
 {
@@ -2188,7 +2225,6 @@ TestSendBytesWithoutDescriptors(void)
     uint32_t            i;
 
     config = TestConfig(fixture);
-    config.MaxSends = 1;
     StartWith(fixture, 8, &config);
     packets = NetCoreGetPackets(fixture->Core);
     OpenSocket(fixture, &socket);
@@ -2200,17 +2236,17 @@ TestSendBytesWithoutDescriptors(void)
     }
     CHECK(count > 0 && count < 8);
 
-    CHECK_STATUS(OS_EBUSY, SendBytesTo(fixture, &socket, g_peerAddress, 7000, 10, 4, 1));
+    CHECK_STATUS(OS_EBUSY, SendBytesTo(fixture, &socket, g_peerAddress, 7000, 10, 4));
     CHECK(UdpStats(fixture).SendsRefused == 1 && UdpStats(fixture).SendsInFlight == 0);
     for (i = 0; i < count; i++) {
         CHECK_OK(NetPacketRelease(packets, &held[i]));
     }
 
-    // The only send record is free, and the same datagram now waits.
-    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 10, 4, 2));
+    // The same datagram now waits.
+    CHECK_OK(SendBytesTo(fixture, &socket, g_peerAddress, 7000, 10, 4));
     AnswerArp(fixture);
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 1 && socket.Cookies[0] == 2 && socket.Statuses[0] == OS_EOK);
+    CHECK(socket.CompletionCount == 1 && socket.Statuses[0] == OS_EOK);
     Stop(fixture);
 }
 
@@ -2247,19 +2283,19 @@ TestBroadcastSend(void)
     // that the stack added with the interface.
     CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytesOn(udp, &socket.Ref, NULL,
                                                           NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK, &broadcast, 67,
-                                                          &span, 1, 3, fixture->Now));
-    CHECK_STATUS(OS_EINVALPARAMS, SendBytesOn(fixture, &socket, &staleInterface, g_broadcastAddress, 67, 4, 3));
+                                                          &span, 1, fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, SendBytesOn(fixture, &socket, &staleInterface, g_broadcastAddress, 67, 4));
 
     // Without permission: refused for a payload in memory, for a packet, for
     // a pinned datagram and for a connect, to both kinds of broadcast.
     // Nothing is sent, and ARP does not ask for 10.0.0.255.
-    CHECK_STATUS(OS_EPERMISSIONS, NetUdpSocketSendBytes(udp, &socket.Ref, &broadcast, 67, &span, 1, 1,
+    CHECK_STATUS(OS_EPERMISSIONS, NetUdpSocketSendBytes(udp, &socket.Ref, &broadcast, 67, &span, 1,
                                                         fixture->Now));
-    CHECK_STATUS(OS_EPERMISSIONS, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 3));
-    CHECK_STATUS(OS_EPERMISSIONS, SendTo(fixture, &socket, g_broadcastAddress, 67, 4, 2));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4));
+    CHECK_STATUS(OS_EPERMISSIONS, SendTo(fixture, &socket, g_broadcastAddress, 67, 4));
     CHECK_STATUS(OS_EPERMISSIONS, NetUdpSocketConnect(udp, &socket.Ref, &broadcast, 67, fixture->Now));
-    CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2, 2));
-    CHECK_STATUS(OS_EPERMISSIONS, SendTo(fixture, &socket, g_directedAddress, 67, 4, 2));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2));
+    CHECK_STATUS(OS_EPERMISSIONS, SendTo(fixture, &socket, g_directedAddress, 67, 4));
     CHECK_STATUS(OS_EPERMISSIONS, NetUdpSocketConnect(udp, &socket.Ref, &directed, 67, fixture->Now));
     CHECK(GetTuple(fixture, &socket).RemoteAddress.Family == NET_FAMILY_NONE);
     CHECK(fixture->SentCount == 0 && UdpStats(fixture).SendsAccepted == 0);
@@ -2267,47 +2303,45 @@ TestBroadcastSend(void)
     // With SO_BROADCAST a pinned datagram leaves from the address of the
     // interface.
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
-    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 4));
+    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4));
     CHECK(fixture->SentCount == 1);
     CheckDatagramTo(&fixture->Sent[0], g_broadcastLink, g_ourAddress, g_broadcastAddress, 68, 67, 4);
-    // The output engine of the fixture lets two datagrams of the account be
-    // in flight.
     FinishTransmits(fixture);
 
     // Unpinned, both kinds leave to the Ethernet broadcast address.
-    CHECK_OK(SendBytesTo(fixture, &socket, g_broadcastAddress, 67, 4, 2, 5));
-    CHECK_OK(SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2, 6));
+    CHECK_OK(SendBytesTo(fixture, &socket, g_broadcastAddress, 67, 4, 2));
+    CHECK_OK(SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2));
     CHECK(fixture->SentCount == 3);
     CheckDatagramTo(&fixture->Sent[1], g_broadcastLink, g_ourAddress, g_broadcastAddress, 68, 67, 4);
     CheckDatagramTo(&fixture->Sent[2], g_broadcastLink, g_ourAddress, g_directedAddress, 68, 67, 4);
     NetArpGetStats(fixture->Modules.Arp, &arp);
-    CHECK(arp.Broadcasts == 3 && arp.RequestsSent == 0);
+    CHECK(arp.RequestsSent == 0);
     FinishTransmits(fixture);
 
     // Without it again, refused again, also when pinned.
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_DENIED));
-    CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2, 7));
-    CHECK_STATUS(OS_EPERMISSIONS, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 7));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, g_directedAddress, 67, 4, 2));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4));
     CHECK(fixture->SentCount == 3);
 
     // Without an address the pinned limited broadcast leaves from 0.0.0.0.
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
     RemoveOurAddress(fixture);
-    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 8));
+    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4));
     CHECK(fixture->SentCount == 4);
     CheckDatagramTo(&fixture->Sent[3], g_broadcastLink, g_unspecifiedAddress, g_broadcastAddress, 68, 67, 4);
     FinishTransmits(fixture);
-    CHECK(socket.CompletionCount == 4 && socket.Cookies[0] == 4 && socket.Cookies[3] == 8);
+    CHECK(socket.CompletionCount == 4);
     CHECK(socket.Statuses[0] == OS_EOK && socket.Statuses[3] == OS_EOK);
 
     // Only the limited broadcast may leave from 0.0.0.0. A pinned datagram to
     // the peer still needs an address of the interface.
-    CHECK_STATUS(OS_EHOSTUNREACHABLE, SendBytesOn(fixture, &socket, &fixture->Interface, g_peerAddress, 7000, 4, 9));
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, SendBytesOn(fixture, &socket, &fixture->Interface, g_peerAddress, 7000, 4));
     CHECK(fixture->SentCount == 4);
 
     // Without its route the limited broadcast finds no way out.
     RemoveBroadcastRoute(fixture);
-    CHECK_STATUS(OS_ENETUNREACH, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 10));
+    CHECK_STATUS(OS_ENETUNREACH, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4));
     CHECK(fixture->SentCount == 4);
     Stop(fixture);
 }
@@ -2330,16 +2364,16 @@ TestRequiredUnspecifiedSource(void)
     OpenSocket(fixture, &socket);
     CHECK_OK(NetUdpSocketBind(udp, &socket.Ref, &any, 68));
     CHECK_STATUS(OS_EPERMISSIONS, SendBytesFrom(fixture, &socket, &fixture->Interface, required,
-                                                g_broadcastAddress, 67, 4, 1));
+                                                g_broadcastAddress, 67, 4));
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
-    CHECK_OK(SendBytesFrom(fixture, &socket, &fixture->Interface, required, g_broadcastAddress, 67, 5, 2));
+    CHECK_OK(SendBytesFrom(fixture, &socket, &fixture->Interface, required, g_broadcastAddress, 67, 5));
     CHECK(fixture->SentCount == 1);
     CheckDatagramTo(&fixture->Sent[0], g_broadcastLink, g_unspecifiedAddress, g_broadcastAddress, 68, 67, 5);
     FinishTransmits(fixture);
 
     // The next datagram of the socket does not require it and leaves from the
     // address of the interface.
-    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 5, 3));
+    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 5));
     CHECK(fixture->SentCount == 2);
     CheckDatagramTo(&fixture->Sent[1], g_broadcastLink, g_ourAddress, g_broadcastAddress, 68, 67, 5);
     FinishTransmits(fixture);
@@ -2347,17 +2381,17 @@ TestRequiredUnspecifiedSource(void)
     // Any other destination is refused, and so is a socket with an address of
     // its own.
     CHECK_STATUS(OS_EINVALPARAMS, SendBytesFrom(fixture, &socket, &fixture->Interface, required,
-                                                g_peerAddress, 7000, 4, 4));
+                                                g_peerAddress, 7000, 4));
     CHECK_STATUS(OS_EINVALPARAMS, SendBytesFrom(fixture, &socket, &fixture->Interface, required,
-                                                g_directedAddress, 67, 4, 4));
+                                                g_directedAddress, 67, 4));
     OpenSocket(fixture, &local);
     CHECK_OK(NetUdpSocketBind(udp, &local.Ref, &ours, 69));
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &local.Ref, NET_UDP_BROADCAST_ALLOWED));
     CHECK_STATUS(OS_EINVALPARAMS, SendBytesFrom(fixture, &local, &fixture->Interface, required,
-                                                g_broadcastAddress, 67, 4, 4));
+                                                g_broadcastAddress, 67, 4));
 
     NetArpGetStats(fixture->Modules.Arp, &arp);
-    CHECK(fixture->SentCount == 2 && arp.Broadcasts == 2 && arp.RequestsSent == 0);
+    CHECK(fixture->SentCount == 2 && arp.RequestsSent == 0);
     Stop(fixture);
 }
 
@@ -2375,12 +2409,12 @@ TestBroadcastConnect(void)
     OpenSocket(fixture, &socket);
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
     CHECK_OK(NetUdpSocketConnect(udp, &socket.Ref, &directed, 9001, fixture->Now));
-    CHECK_OK(SendBytesTo(fixture, &socket, NULL, 0, 4, 2, 1));
+    CHECK_OK(SendBytesTo(fixture, &socket, NULL, 0, 4, 2));
     CHECK(fixture->SentCount == 1);
     CheckDatagramTo(&fixture->Sent[0], g_broadcastLink, g_ourAddress, g_directedAddress, EPHEMERAL_FIRST, 9001, 4);
     FinishTransmits(fixture);
     CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_DENIED));
-    CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, NULL, 0, 4, 2, 2));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesTo(fixture, &socket, NULL, 0, 4, 2));
     CHECK(fixture->SentCount == 1);
     Stop(fixture);
 }
@@ -2476,8 +2510,8 @@ main(void)
     TestImplicitBind();
     TestImplicitBindWithoutPorts();
     TestSendChecks();
-    TestSendLimits();
-    TestSendRecords();
+    TestSendQueueFull();
+    TestSendWithoutRoom();
     TestSendBytes();
     TestSendBytesWaits();
     TestSendBytesChecks();
@@ -2494,8 +2528,8 @@ main(void)
     TestBroadcastReceive();
     TestReceiveWithoutDescriptors();
     TestCloseWithSendsInFlight();
-    TestCloseWithTwoSends();
-    TestSendFromCompletion();
+    TestSlotUsedAgain();
+    TestSendAfterCompletion();
     TestQuiesce();
     TestShutdownWithClosedSocket();
     TestIsIdle();

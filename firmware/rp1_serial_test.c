@@ -66,6 +66,7 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/dependency/consumer/clock.c"
 #include "../../services/deviced/dependency/consumer/supply.c"
 #include "../../services/deviced/dependency/consumer/requests.c"
+#include "../../services/deviced/dependency/consumer/connections.c"
 #include "../../services/deviced/dependency/consumer/waiting.c"
 #include "../../services/deviced/dependency/controller/controller.c"
 #include "../../services/deviced/dependency/controller/clock-owner.c"
@@ -2852,6 +2853,44 @@ __TestFirmwareNodeRequest(
     printf("RP1 firmware node request: passed\n");
 }
 
+// The RP1 bus answers a connections request the same way as the platform bus.
+// No child of the bundled trees names an I2C controller, so each has no
+// connection, which is no error. The answer changes nothing, so it is given
+// while the removal of the bus is prepared, as for the firmware node.
+static void
+__TestConnectionsRequest(
+    _In_ struct __SerialNodes* nodes)
+{
+    struct __Bus                    bus;
+    struct DeviceConnectionsRequest request;
+    enum Rp1BusState                state;
+
+    __BuildBus(&bus, nodes);
+    __StartBus(&bus);
+    CHECK(!DmConsumerIsPrepared(&bus.Mac.Consumer));
+    request = (struct DeviceConnectionsRequest) {
+        .Version = DEVICE_CONNECTIONS_VERSION,
+        .Index = DEVICE_CONNECTIONS_DEVICE,
+        .ConnectionCount = 7
+    };
+    CHECK(g_rp1ChildBusOperations.Control(&bus.Mac, DRIVER, OSIOCTLREQUEST_DEVICE_CONNECTIONS,
+        &request, sizeof(request)) == OS_EOK);
+    CHECK(request.ConnectionCount == 0 && request.InterruptCount == 0);
+    CHECK(request.Connection.Kind == DeviceConnectionNone);
+    request.Index = 0;
+    CHECK(g_rp1ChildBusOperations.Control(&bus.Mac, DRIVER, OSIOCTLREQUEST_DEVICE_CONNECTIONS,
+        &request, sizeof(request)) == OS_ENOENT);
+
+    request.Index = DEVICE_CONNECTIONS_DEVICE;
+    state = bus.Bus.State;
+    bus.Bus.State = Rp1BusRemoving;
+    CHECK(g_rp1ChildBusOperations.Control(&bus.Mac, DRIVER, OSIOCTLREQUEST_DEVICE_CONNECTIONS,
+        &request, sizeof(request)) == OS_EOK);
+    bus.Bus.State = state;
+    __EndBus(&bus);
+    printf("RP1 connections request: passed\n");
+}
+
 /*
  * The cleanup after a driver whose process ended (__Rp1BusDriverLost in
  * bus/rp1/child.c). The device manager calls it once per child, with no lock
@@ -3116,6 +3155,7 @@ main(
     __TestDmaHost(&nodes);
     __TestFirmwareNodeDepth(&nodes);
     __TestFirmwareNodeRequest(&nodes);
+    __TestConnectionsRequest(&nodes);
     __TestDriverLost(&nodes);
     __TestFailedPinRequests(&nodes);
     __TestFailedDriver(&nodes);

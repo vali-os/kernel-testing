@@ -1356,8 +1356,9 @@ TestDeviceReset(void)
  * The I2C kind (stage 1c of docs/display-modes-hotplug-design.md).
  *****************************************************************************/
 
-// A plan entry of the I2C kind. The decoder makes none yet, so the test
-// builds it: the controller node, no arguments, named by the device itself.
+// A plan entry of the I2C kind, as the decoder makes it from "ddc": the
+// controller node, no arguments, named by the device itself. No node of the
+// fixture has the property, so the test builds the entry.
 static struct FdtPlatformDependency
 __I2cDependency(
     _In_ uint32_t node,

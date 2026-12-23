@@ -1,0 +1,4 @@
+000006608 [trace-2-83] powertest: calling SystemPower(reboot)
+000006610 [debug-2-83] ScSystemPower: reboot asked by thread powertest.dll (83) of memory space 77
+000006611 [debug-2-83] ScSystemPower: 3 other core(s) asked to halt, calling the platform
+000006612 [warn-2-83] ArchSystemPower: the FADT has no reset register

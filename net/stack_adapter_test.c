@@ -589,6 +589,23 @@ CheckRuntimeHoldsNothing(void)
     CHECK(g_hooks.State == NULL && g_hooks.ReceivePacket == NULL);
 }
 
+// The limits that the runtime gives the bridge. A sender that sends alone has 6
+// of the 8 data places of an interface. The records serve the data frames of
+// every interface next to the control reserve, and the adapter is asked for a
+// slot for every frame an interface may have.
+static void
+TestBridgeLimits(void)
+{
+    static NetworkRuntime_t runtime;
+    NetCoreConfig_t         config;
+
+    NetworkRuntimeFillConfig(&runtime, &config);
+    CHECK(config.Bridge.TxPerInterface == 8 && config.Bridge.TxControlReserve == 8);
+    CHECK(config.Bridge.TxPerInterface - (NET_FRAME_SENDER_COUNT - 1) == 6);
+    CHECK(config.Bridge.TxRecords == 256 && config.MaxInterfaces == 16);
+    CHECK(config.Bridge.TxPerInterface + config.Bridge.TxControlReserve <= NET_ADAPTER_TX_SLOTS_DEFAULT);
+}
+
 // A start that fails at any of its steps reports the error of that step and
 // leaves nothing behind. The last case fails after the stack and its modules
 // exist, so they are freed again.
@@ -1042,6 +1059,7 @@ main(void)
 
     TestLockWaitIsMeasured();
     TestWorkerLocksOnePortAtATime();
+    TestBridgeLimits();
     TestFailedStartLeavesNothingBehind();
     TestQueryNeedsRunningRuntime();
     TestStartInstallsHooksAndReplaysState();

@@ -7,19 +7,44 @@
  * storage.c and the hardware backend. They behave as the real calls do for
  * what the module relies on:
  * - DeviceSetStage(DeviceStop) is refused with OS_EBUSY while the node still
- *   has an open DMA context (scaler node) or a reserved interrupt line (pixel
- *   valve node), as deviced's __StageCheckIdle does.
+ *   has an open DMA context (scaler node) or a reserved interrupt line, as deviced's
+ *   __PlatformInUse does.
  * - DeviceSetStage(DeviceStart) needs a prepared node and an open DMA context.
+ * - The interrupt lines, one for each node and entry of its interrupt list. A line is
+ *   reserved for one DeviceInterrupt_t, and each of those holds one line. As libddk
+ *   and deviced do, the calls refuse a second source for an object that has a line, a
+ *   line another object holds, an entry past the end of the list, a node that is not
+ *   prepared, a change of a line that is on, and an enable without a handler.
+ *   ModuleHostDeliver runs the handler of a line that is on as the kernel does. The
+ *   handler gets its own resource table and a function table that knows the signal of
+ *   an event, and register calls only for a line that was given a register window.
+ *   Any other call stops the test.
+ * - deviced's answer to DeviceFirmwareNodeRead for the HDMI0 node, with the
+ *   interrupt-names of the Raspberry Pi 4 or 5 (ModuleHostSetTree), or with those of
+ *   ModuleHostSetInterruptNames. The checks and lookups of libddk are the real ones.
  * - The hardware backend is a stand-in whose calls are logged like the others.
  *   Its register writing calls are DisableBootPipeline, InitScaler,
  *   EnableOutput, Present and DisableOutput. ProbeScaler and DumpState only
  *   read. Each DumpState answers with a scaler line one higher than the last,
- *   so two readings differ.
+ *   so two readings differ. ReadHotplug only reads too, and answers with the
+ *   register word of ModuleHostSetHotplug.
+ * - The I2C controller, its driver and the monitor behind it are in
+ *   monitor_host.h.
+ * - The backend keeps the state of the output as the real ones do. It stops the
+ *   test when an output that is on is started again, and refuses a present while
+ *   the output is not on. It counts a fault for each call without the module lock
+ *   once the device serves.
+ * - The scanout uses: a use that is open cannot be begun again, and an image whose
+ *   use is open cannot be freed (OS_EBUSY), as the kernel keeps its mapping.
+ * - With MODULE_HOST_REAL_DISPLAY the calls of display-common below are left out,
+ *   and the real library is linked.
  * - OSGetTime answers with the time set by ModuleHostSetClock.
  * - usched: a mutex counts how often it is held, and a second lock of a held
- *   mutex stops the test, as it would wait for ever. usched_cnd_timedwait
+ *   mutex stops the test, as it would wait for ever. ModuleHostAllowLockWait lets
+ *   a second thread wait for the module lock. usched_cnd_timedwait
  *   answers at once with a timeout. usched_cnd_wait stops the test, as no
- *   test may wait without a limit.
+ *   test may wait without a limit. A job that ModuleHostStartJob runs really waits
+ *   in both, and the test goes on meanwhile.
  * - deviced: it sends events only after sys_device_subscribe, as the real
  *   one does. get_devices_by_protocol delivers the protocol_device event of
  *   the device set with ModuleHostSetGraphicsDevice at once, through
@@ -43,7 +68,9 @@
  *   held. DisplayServiceRenderProgress notes the time and, when armed with
  *   ModuleHostGiveOnProgress, gives a list to the backend's Present as a
  *   held present does. DisplayServiceRenderWaiting answers as set by
- *   ModuleHostSetWaiting.
+ *   ModuleHostSetWaiting. DisplayServiceOutputChanged needs the service that
+ *   DisplayServiceCreate made, answers OS_ENOENT for an output but 0, and counts a lock
+ *   fault without the module lock.
  * - The futex (OSFutex), as kernel/sync/futex.c answers: a wait whose word
  *   does not hold the expected value returns OS_EINTERRUPTED at once. A wait
  *   that is queued ends with OS_EOK when the word is woken during it, and
@@ -77,8 +104,15 @@
  *   OSNotificationQueueWait answers a waiting wakeup at once, and otherwise
  *   runs the action of ModuleHostDuringQueueWait first. A wait that would
  *   still wait for ever stops the test. Each wait counts a fault when it is
- *   not asynchronous or the module lock is held. usched_job_queue answers
- *   with a job ID, or UUID_INVALID when armed with ModuleHostFailCall.
+ *   not asynchronous or the module lock is held.
+ * - Jobs, as librt/libos/uthreads/job.c answers: usched_job_queue keeps the job
+ *   and gives its ID, or UUID_INVALID when armed with ModuleHostFailCall. A
+ *   queued job runs with ModuleHostRunJob, or when usched_job_join waits for
+ *   it. usched_job_cancel of a job that has ended fails with ENOENT, and wakes no job
+ *   that waits. A join of a job that waits and was not woken stops the test, as it
+ *   would take until the time limit of that wait or for ever.
+ * - ModuleHostStartJob runs a job in a thread of its own until it waits. Only one of
+ *   the test and its jobs runs at a time, as on the one execution unit of the module.
  * - DisplayServiceSessionHandleClosed records the ID and answers with the
  *   status of ModuleHostSetHandleClosedAnswer. It counts a fault when the
  *   module lock is not held.
@@ -116,7 +150,10 @@ enum ModuleHostCall {
     HostInterruptAddIo,
     HostInterruptAddMemory,
     HostInterruptEnable,
+    HostInterruptDisable,
     HostInterruptDestroy,
+    HostEventSignal,
+    HostFirmwareNode,
     HostSysLogLookup,
     HostSysLogInhibit,
     HostSysLogAwait,
@@ -132,8 +169,11 @@ enum ModuleHostCall {
     HostHwDisableOutput,
     HostHwReadActiveList,
     HostHwDumpState,
+    HostHwReadHotplug,
     HostHwDestroy,
     HostListTaken,
+    HostOutputStopped,
+    HostOutputChanged,
     HostStorageBeginUse,
     HostStorageEndUse,
     HostStorageShare,
@@ -158,6 +198,7 @@ enum ModuleHostCall {
     HostRenderProgress,
     HostRenderWaiting,
     HostSetupWait,
+    HostJobWait,
     HostFutexWait,
     HostFutexWake,
     HostQueueCreate,
@@ -173,6 +214,10 @@ enum ModuleHostCall {
     HostReadCleanup,
     HostJobQueue,
     HostSessionHandleClosed,
+    HostServiceCreate,
+    HostConnectionsQuery,
+    HostI2cTransfer,
+    HostI2cAwait,
     HostCallKinds
 };
 
@@ -186,15 +231,18 @@ enum ModuleHostCall {
  *        call, the resource ID of OSHandleCreate, OSGrantTokenCreate,
  *        OSHandleRelease, a revoke and DisplayServiceSessionHandleClosed,
  *        the handle of a queue post, the count of IDs a cleanup read gives,
- *        and 0 otherwise.
+ *        the index of a connections request, the number of an I2C transfer,
+ *        MODULE_HOST_LINE of the interrupt calls, the descriptor of an event signal,
+ *        the state (enum DisplayOutputState) that DisplayServiceOutputChanged reports,
+ *        the end of a job's wait (0 without one), and 0 otherwise.
  */
 struct ModuleHostEvent {
     enum ModuleHostCall Call;
     uint64_t            Value;
 };
 
-#define MODULE_HOST_MAX_EVENTS 256U
-#define MODULE_HOST_MAX_LINES  64U
+#define MODULE_HOST_MAX_EVENTS 1024U
+#define MODULE_HOST_MAX_LINES  1024U
 #define MODULE_HOST_LINE_BYTES 256U
 
 // Node IDs of the scaler, pixel valve and HDMI0 nodes.
@@ -202,11 +250,41 @@ struct ModuleHostEvent {
 #define MODULE_HOST_PV_ID   102U
 #define MODULE_HOST_HDMI_ID 103U
 
+// The Value of the interrupt calls for the entry of the interrupt list of a node.
+#define MODULE_HOST_LINE(node, entry) ((uint64_t)(node) * 100U + (entry))
+
+// The descriptors of a device after ModuleHostReset.
+#define MODULE_HOST_FRAME_EVENT   5
+#define MODULE_HOST_HOTPLUG_EVENT 6
+
+/** The board whose HDMI0 node the firmware stand-in describes. */
+enum ModuleHostTree {
+    // Six interrupts, the hot plug lines at entries 4 and 5.
+    HostTreePi4 = 0,
+    // Five interrupts, the hot plug lines at entries 3 and 4.
+    HostTreePi5
+};
+
 /** Resets every stand-in and fills device with the three nodes. */
 void ModuleHostReset(struct BcmDisplayDevice* device);
 
 /** Frees what ModuleHostReset allocated. */
 void ModuleHostDestroy(struct BcmDisplayDevice* device);
+
+// The modes of ModuleHostKeepModes, by their index in the list. Two have the same
+// size, so only the timing tells them apart.
+#define MODULE_HOST_MODE_1080P60 0U
+#define MODULE_HOST_MODE_1080P24 1U
+#define MODULE_HOST_MODE_XGA     2U
+#define MODULE_HOST_MODE_2160P30 3U
+#define MODULE_HOST_MODES        4U
+
+/**
+ * Keeps a detection with the four modes above, as detect.c would for a connected
+ * monitor. Mode 1 is the preferred one. The first list has the number 7, and each
+ * later one the next. ModuleHostDestroy frees it.
+ */
+void ModuleHostKeepModes(struct BcmDisplayDevice* device, enum BcmDisplaySignal signal, bool vendorPacket);
 
 /** Makes the occurrence-th call of kind call (counted from 1) return status. */
 void ModuleHostFailCall(enum ModuleHostCall call, uint32_t occurrence, oserr_t status);
@@ -241,17 +319,137 @@ uint32_t ModuleHostPreparedCount(uuid_t nodeId);
 /** True while the stand-in DMA context of the scaler node is open. */
 bool ModuleHostDmaOpen(void);
 
-/** True while the pixel valve interrupt line is reserved or enabled. */
+/** True while an interrupt line of any node is reserved or enabled. */
 bool ModuleHostLineReserved(void);
+
+/** Sets the board whose HDMI0 node the firmware stand-in describes. */
+void ModuleHostSetTree(enum ModuleHostTree tree);
+
+/**
+ * Sets the bytes of "interrupt-names" of the HDMI0 node, or NULL for a node without
+ * that property. The number of interrupts stays that of the board.
+ */
+void ModuleHostSetInterruptNames(const char* names, size_t length);
+
+/** True while the line is reserved, and while it is on. */
+bool ModuleHostLineHeld(uuid_t node, uint32_t entry);
+bool ModuleHostLineOn(uuid_t node, uint32_t entry);
+
+/**
+ * Fires an interrupt line. The handler runs when the line is on, and must answer
+ * IRQSTATUS_HANDLED. @return Whether it ran.
+ */
+bool ModuleHostDeliver(uuid_t node, uint32_t entry);
+
+/** Takes the signals of an event descriptor, as a read of it does. */
+uint32_t ModuleHostTakeSignals(int descriptor);
 
 /** Number of log lines that contain text. */
 uint32_t ModuleHostLogContains(const char* text);
+
+/** Index of the last log line that contains text, or -1. */
+int ModuleHostFindLine(const char* text);
+
+/** Number of log lines written while the module lock was held. */
+uint32_t ModuleHostLinesUnderLock(void);
 
 /** Prints the logged calls and log lines to stdout. */
 void ModuleHostPrint(void);
 
 /** The mode of the last EnableOutput call. */
 const struct BcmDisplayOutputMode* ModuleHostEnableMode(void);
+
+/**
+ * Sets the word ReadHotplug of the stand-in backend answers with. With bit 0 clear the
+ * cable is out, and the monitor of monitor_host.h answers no transfer.
+ */
+void ModuleHostSetHotplug(uint32_t value);
+
+/** Whether bit 0 of that word is set. */
+bool ModuleHostCableIn(void);
+
+/** Moves the monotonic time of OSGetTime on. */
+void ModuleHostAdvanceClock(uint64_t nanoseconds);
+
+/** Logs a call of another stand-in and returns the status it must answer with. */
+oserr_t ModuleHostNoteCall(enum ModuleHostCall call, uint64_t value);
+
+/**
+ * Names the device whose module lock ModuleHostLockHeld looks at.
+ * ModuleHostRenderReset does it as well.
+ */
+void ModuleHostUseDevice(struct BcmDisplayDevice* device);
+
+/** Runs action(context) once, inside the next call of kind call. */
+void ModuleHostDuringCall(enum ModuleHostCall call, void (*action)(void* context), void* context);
+
+/** Runs action(context) once, right after the module lock is taken next. */
+void ModuleHostDuringLock(void (*action)(void* context), void* context);
+
+/**
+ * Lets another thread wait for the module lock while it is held, as another job
+ * would. Without it, or in the thread that holds the lock, such a wait stops the
+ * test.
+ */
+void ModuleHostAllowLockWait(bool allowed);
+
+/** Waits until another thread waits for the module lock. */
+void ModuleHostAwaitLockWaiter(void);
+
+/**
+ * Number of calls into the backend that were made without the module lock while
+ * the device of ModuleHostUseDevice was serving, and of reports of a changed output
+ * without it.
+ */
+uint32_t ModuleHostLockFaults(void);
+
+/** Images that BcmDisplayStorageCreate made and BcmDisplayStorageDestroy did not free. */
+uint32_t ModuleHostLiveImages(void);
+
+/** Scanout uses that are begun and not ended. */
+uint32_t ModuleHostOpenUses(void);
+
+/** Makes every stop of the output fail, also the one after a failed start. */
+void ModuleHostSetStopStuck(bool stuck);
+
+/** Whether the module lock is held now. */
+bool ModuleHostLockHeld(void);
+
+/** How often the module lock of that device was taken. */
+uint32_t ModuleHostLockCount(void);
+
+/** Runs a queued job until it ends. */
+void ModuleHostRunJob(uuid_t jobId);
+
+/**
+ * Runs a queued job in a thread of its own until it waits on a condition or ends.
+ * It goes on with ModuleHostWakeJob, ModuleHostPassDeadline or usched_job_join.
+ */
+void ModuleHostStartJob(uuid_t jobId);
+
+/**
+ * Lets a waiting job go on when its condition was signalled, until it waits again or
+ * ends. @return false when it was not signalled. The job still waits then.
+ */
+bool ModuleHostWakeJob(uuid_t jobId);
+
+/**
+ * Moves the clock to the end of a job's wait and lets it go on, until it waits again
+ * or ends. The wait must have an end, and nothing may have signalled it.
+ */
+void ModuleHostPassDeadline(uuid_t jobId);
+
+/** Whether the job waits on a condition. untilOut receives the end, 0 without one. */
+bool ModuleHostJobWaits(uuid_t jobId, uint64_t* untilOut);
+
+/** Whether the job is still to run. */
+bool ModuleHostJobQueued(uuid_t jobId);
+
+/** The token a job that never ends gets, for calls the test makes itself. */
+void* ModuleHostToken(void);
+
+/** Makes the occurrence-th call of kind call cancel every job and that token. */
+void ModuleHostCancelDuring(enum ModuleHostCall call, uint32_t occurrence);
 
 /** The display backend that service.c gave to DisplayServiceCreate. */
 const struct DisplayBackend* ModuleHostDisplayBackend(void);

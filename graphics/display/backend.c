@@ -20,6 +20,7 @@
 #include <assert.h>
 #include <string.h>
 #include "backend.h"
+#include "lock.h"
 
 // The first export ID of the fake grant tokens. Each storage adds its index.
 #define __TOKEN_EXPORT_BASE 1000U
@@ -49,6 +50,7 @@ __DescribeOutput(
     struct DisplayTestBackend* backend = device;
     oserr_t                    status;
 
+    DisplayTestLockNeeded();
     backend->DescribeCalls++;
     status = __TakeFailure(&backend->FailDescribe);
     if (status != OS_EOK) {
@@ -68,6 +70,7 @@ __DescribeMode(
 {
     struct DisplayTestBackend* backend = device;
 
+    DisplayTestLockNeeded();
     backend->DescribeCalls++;
     assert(output < DISPLAY_TEST_OUTPUTS && index < backend->Outputs[output].ModeCount);
     *modeOut = backend->Modes[output][index];
@@ -110,6 +113,7 @@ __CreateImage(
     oserr_t                    status;
 
     (void)description;
+    DisplayTestLockNeeded();
     backend->CreateCalls++;
     status = __TakeFailure(&backend->FailCreate);
     if (status != OS_EOK) {
@@ -163,6 +167,7 @@ __DestroyImage(
     struct DisplayTestStorage* storage = imageStorage->Storage;
     oserr_t                    status;
 
+    DisplayTestLockNeeded();
     storage->DestroyCalls++;
     status = __TakeFailure(&backend->FailDestroy);
     if (status != OS_EOK) {
@@ -196,6 +201,7 @@ __ShareImage(
     GrantToken_t               token;
     oserr_t                    status;
 
+    DisplayTestLockNeeded();
     storage->ShareCalls++;
     status = __TakeFailure(&backend->FailShare);
     if (status != OS_EOK) {
@@ -228,6 +234,7 @@ __UnshareImage(
     struct DisplayTestStorage* storage = imageStorage->Storage;
     oserr_t                    status;
 
+    DisplayTestLockNeeded();
     storage->UnshareCalls++;
     status = __TakeFailure(&backend->FailUnshare);
     if (status != OS_EOK) {
@@ -288,6 +295,7 @@ __Apply(
     struct DisplayTestBackend* backend = device;
     oserr_t                    status;
 
+    DisplayTestLockNeeded();
     backend->ApplyCalls++;
     status = __TakeFailure(&backend->FailApply);
     if (status != OS_EOK) {
@@ -296,6 +304,14 @@ __Apply(
     assert(output < DISPLAY_TEST_OUTPUTS);
     if (__RefusesWhilePending(backend, output)) {
         return OS_EBUSY;
+    }
+    if (scanout != NULL) {
+        status = __TakeFailure(&backend->FailSwitch);
+        if (status != OS_EOK) {
+            backend->Hardware[output].ListCount = 0;
+            assert(DisplayServiceOutputStopped(backend->Service, output) == OS_EOK);
+            return status;
+        }
     }
     __AddList(backend, output, scanout, sequence);
     return OS_EOK;
@@ -311,6 +327,7 @@ __Present(
     struct DisplayTestBackend* backend = device;
     oserr_t                    status;
 
+    DisplayTestLockNeeded();
     backend->PresentCalls++;
     status = __TakeFailure(&backend->FailPresent);
     if (status != OS_EOK) {
@@ -320,6 +337,10 @@ __Present(
     if (__RefusesWhilePending(backend, output)) {
         return OS_EBUSY;
     }
+
+    // A present keeps the mode of the output, so the output must be on.
+    assert(DisplayTestBackendNewest(backend, output) != NULL);
+    assert(DisplayTestBackendNewest(backend, output)->Storage != NULL);
     __AddList(backend, output, scanout, sequence);
     return OS_EOK;
 }
@@ -402,10 +423,14 @@ DisplayTestBackendInitialize(
     memset(backend, 0, sizeof(*backend));
     backend->Outputs[0].State = DisplayOutputConnected;
     backend->Outputs[0].ModeCount = 2;
-    backend->Modes[0][0] = (struct DisplayMode) { .Width = 64, .Height = 32, .RefreshRate = 60000 };
+    backend->Outputs[0].ListNumber = DISPLAY_TEST_LIST_NUMBER(0);
+    backend->Modes[0][0] = (struct DisplayMode) {
+        .Width = 64, .Height = 32, .RefreshRate = 60000, .Flags = DISPLAY_MODE_PREFERRED
+    };
     backend->Modes[0][1] = (struct DisplayMode) { .Width = 32, .Height = 16, .RefreshRate = 50000 };
     backend->Outputs[1].State = DisplayOutputUnknown;
     backend->Outputs[1].ModeCount = 1;
+    backend->Outputs[1].ListNumber = DISPLAY_TEST_LIST_NUMBER(1);
     backend->Modes[1][0] = (struct DisplayMode) { .Width = 64, .Height = 32, .RefreshRate = 60000 };
 }
 
@@ -466,6 +491,17 @@ DisplayTestLiveSources(
 }
 
 static oserr_t
+__CheckCaller(
+    _In_ const struct DisplayTestControl* control,
+    _In_ const struct DisplayCaller*      caller)
+{
+    if (control->RefusedEndpoint != 0 && caller->Endpoint == control->RefusedEndpoint) {
+        return control->RefusedStatus;
+    }
+    return OS_EOK;
+}
+
+static oserr_t
 __CheckControl(
     _In_ void*                       context,
     _In_ const struct DisplayCaller* caller)
@@ -473,10 +509,18 @@ __CheckControl(
     struct DisplayTestControl* control = context;
 
     control->Calls++;
-    if (control->RefusedEndpoint != 0 && caller->Endpoint == control->RefusedEndpoint) {
-        return control->RefusedStatus;
-    }
-    return OS_EOK;
+    return __CheckCaller(control, caller);
+}
+
+static oserr_t
+__CheckConsole(
+    _In_ void*                       context,
+    _In_ const struct DisplayCaller* caller)
+{
+    struct DisplayTestControl* control = context;
+
+    control->ConsoleCalls++;
+    return __CheckCaller(control, caller);
 }
 
 struct DisplayControlCheck
@@ -485,6 +529,7 @@ DisplayTestControlCheck(
 {
     struct DisplayControlCheck check = {
         .Check = __CheckControl,
+        .CheckConsole = __CheckConsole,
         .Context = control
     };
     return check;

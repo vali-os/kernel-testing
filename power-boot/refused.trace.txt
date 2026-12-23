@@ -1,0 +1,5 @@
+vtd_reset_exit 
+vtd_reg_write_gcmd status 0x0 value 0x4000000
+vtd_reg_write_gcmd status 0x4000000 value 0x44000000
+vtd_reg_write_gcmd status 0x44000000 value 0x84000000
+vtd_dmar_enable enable 1

@@ -73,9 +73,6 @@ NewCoreWithRoutes(
     config.MaxInterfaces = MAX_PORTS;
     config.MaxRoutes = maxRoutes;
     config.MaxAddresses = 4;
-    config.Output = (NetOutputConfig_t) {
-        .MaxRequests = 4, .MaxBytes = 4096, .MaxReselections = 2, .WaitNanoseconds = 1000000, .RetryNanoseconds = 1000
-    };
     config.MaxTimers = 2;
     config.MaxCommands = 4;
     config.SourceQuota = 8;

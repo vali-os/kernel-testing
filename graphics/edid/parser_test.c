@@ -2,8 +2,8 @@
  * Copyright 2026, Philip Meulengracht
  *
  * Parses EDIDs that the test builds: whole monitors, single rules, damaged
- * blocks and random damage. Every buffer ends where the blocks end, so ASan
- * sees a read past them.
+ * blocks and random damage. One EDID is that of a real screen. Every buffer
+ * ends where the blocks end, so ASan sees a read past them.
  */
 
 #include "builder.h"
@@ -144,6 +144,69 @@ TestTelevision(void)
     assert(TestParse(blocks, 2, &g_monitor) == OS_EOK && g_monitor.MaxTmdsClockKhz == 600000);
 }
 
+// The EDID of a real screen (g_testHdmiToUsb). The expected values were decoded
+// from its bytes by hand.
+static void
+TestHdmiToUsb(void)
+{
+    static const struct {
+        uint32_t            Width;
+        uint32_t            Height;
+        uint32_t            RefreshMillihertz;
+        uint32_t            PixelClockKhz;
+        enum EdidModeSource Source;
+    } expected[] = {
+        { 1920U, 1080U, 60000U, 148500U, EdidModeDetailed },
+        { 4096U, 2160U, 30000U, 297000U, EdidModeVideoCode },
+        { 3840U, 2160U, 30000U, 297000U, EdidModeVideoCode },
+        { 1920U, 1080U, 50000U, 148500U, EdidModeVideoCode },
+        { 1920U, 1080U, 30000U, 74250U, EdidModeVideoCode },
+        { 1920U, 1080U, 25000U, 74250U, EdidModeVideoCode },
+        { 1600U, 900U, 60000U, 108000U, EdidModeStandard },
+        { 1280U, 1024U, 60020U, 108000U, EdidModeStandard },
+        { 1440U, 900U, 59901U, 88750U, EdidModeStandard },
+        { 1280U, 960U, 60000U, 108000U, EdidModeStandard },
+        { 1280U, 800U, 59910U, 71000U, EdidModeStandard },
+        { 1280U, 768U, 60352U, 80140U, EdidModeDetailed },
+        { 1280U, 720U, 60000U, 74250U, EdidModeDetailed },
+        { 1280U, 720U, 50000U, 74250U, EdidModeVideoCode },
+        { 1280U, 720U, 30000U, 74250U, EdidModeVideoCode },
+        { 1280U, 720U, 25000U, 74250U, EdidModeVideoCode },
+        { 1280U, 720U, 24000U, 59400U, EdidModeVideoCode },
+        { 1440U, 576U, 50000U, 54000U, EdidModeVideoCode },
+        { 1024U, 768U, 60004U, 65000U, EdidModeEstablished },
+        { 800U, 600U, 60317U, 40000U, EdidModeEstablished },
+        { 720U, 576U, 50000U, 27000U, EdidModeDetailed },
+        { 720U, 480U, 59940U, 27000U, EdidModeDetailed },
+        { 640U, 480U, 59940U, 25175U, EdidModeVideoCode }
+    };
+    uint32_t count;
+
+    assert(EdidCheckBaseBlock(g_testHdmiToUsb, &count) == EdidBlockOk && count == TEST_HDMI_TO_USB_BLOCKS);
+    assert(EdidCheckExtensionBlock(&g_testHdmiToUsb[EDID_BLOCK_BYTES]) == EdidBlockOk);
+    assert(TestParse(g_testHdmiToUsb, TEST_HDMI_TO_USB_BLOCKS, &g_monitor) == OS_EOK);
+    assert(strcmp(g_monitor.Name, "HDMI TO USB") == 0);
+    assert(g_monitor.Signal == EdidSignalHdmi && g_monitor.MaxTmdsClockKhz == 300000);
+
+    // Its vendor block ends after the highest clock, so it has no part about video.
+    assert(!g_monitor.HdmiVideoPart);
+
+    // The two standard timings without a real mode are counted. The codes of the
+    // YCbCr 4:2:0 block are neither modes nor counted as unknown codes.
+    assert(g_monitor.SkippedMonitorModes == 2 && g_monitor.SkippedVideoCodes == 0);
+    assert(g_monitor.SkippedBlocks == 0 && g_monitor.SkippedTimings == 0);
+    assert(g_monitor.DroppedModes == 0 && g_monitor.DamagedBlocks == 0);
+
+    assert(g_monitor.ModeCount == 23 && sizeof(expected) / sizeof(expected[0]) == 23);
+    for (uint32_t i = 0; i < g_monitor.ModeCount; i++) {
+        assert(Timing(i)->HActive == expected[i].Width && Timing(i)->VActive == expected[i].Height);
+        assert(Timing(i)->RefreshMillihertz == expected[i].RefreshMillihertz);
+        assert(Timing(i)->PixelClockKhz == expected[i].PixelClockKhz);
+        assert(g_monitor.Modes[i].Source == expected[i].Source);
+        assert(g_monitor.Modes[i].Preferred == (i == 0));
+    }
+}
+
 // Parses one CTA block behind an empty block 0.
 static void
 ParseCta(uint8_t* cta)
@@ -172,6 +235,7 @@ TestVendorBlocks(void)
         cta[4 + 1 + length] = length == sizeof(g_hdmiVendor) ? 0 : 0x55;
         ParseCta(cta);
         assert(g_monitor.Signal == (length >= 5 ? EdidSignalHdmi : EdidSignalDvi));
+        assert(!g_monitor.HdmiVideoPart);
         assert(g_monitor.MaxTmdsClockKhz == (length >= 7 ? 300000 : 0));
     }
 
@@ -213,6 +277,7 @@ TestHdmiVideoCodes(void)
     AddHdmiVendor(cta, 0x20, all, sizeof(all));
     ParseCta(cta);
     assert(g_monitor.Signal == EdidSignalHdmi && g_monitor.MaxTmdsClockKhz == 300000);
+    assert(g_monitor.HdmiVideoPart);
     assert(g_monitor.ModeCount == 4 && g_monitor.SkippedVideoCodes == 0);
     assert(Timing(0)->HdmiVideoCode == 4 && Timing(0)->HActive == 4096);
     assert(Timing(1)->HdmiVideoCode == 1 && Timing(1)->RefreshMillihertz == 30000);
@@ -226,7 +291,14 @@ TestHdmiVideoCodes(void)
     TestCtaBlock(cta);
     AddHdmiVendor(cta, 0x00, all, sizeof(all));
     ParseCta(cta);
+    assert(g_monitor.Signal == EdidSignalHdmi && !g_monitor.HdmiVideoPart);
     assert(g_monitor.ModeCount == 0 && g_monitor.SkippedVideoCodes == 0);
+
+    // The flag alone says that the part is there, also when no code follows.
+    TestCtaBlock(cta);
+    AddHdmiVendor(cta, 0x20, NULL, 0);
+    ParseCta(cta);
+    assert(g_monitor.HdmiVideoPart && g_monitor.ModeCount == 0);
 
     // Unknown numbers, and a count of 7, the largest there is.
     TestCtaBlock(cta);
@@ -1101,6 +1173,7 @@ main(void)
     TestPlainMonitor();
     TestWideDetailedFields();
     TestTelevision();
+    TestHdmiToUsb();
     TestVendorBlocks();
     TestHdmiVideoCodes();
     TestHdmiVideoCodeDuplicates();

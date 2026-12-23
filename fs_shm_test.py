@@ -1,4 +1,6 @@
-"""Exercise filesystem CPU mappings and verify the packed syscall numbering."""
+"""Exercise filesystem CPU mappings, the size of a ValiFS image file, and verify the
+packed syscall numbering."""
+import argparse
 import os
 from pathlib import Path
 import re
@@ -6,9 +8,39 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+VALIFS = "modules/filesystems/valifs/main.c"
+
+# Text in the ValiFS module, replacement and what the mutation breaks. The first three
+# are the old behaviour, one for each step of the request.
+MUTATIONS = (
+    ("""        ) != 0) {
+            return OsErrToErrNo(OS_EUNKNOWN);
+        }
+""", """        ) != 0) {
+        }
+""", "the size of a request that was not sent is used"),
+    ("""        oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+        if (oserr != OS_EOK) {
+""", """        oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+        if (false) {
+""", "the size of a request without an answer is used"),
+    ("""            return OsErrToErrNo(OS_EPROTOCOL);
+""", """            oserr = OS_EOK;
+""", "the size in an answer that could not be read is used"),
+    ("""        if (oserr != OS_EOK) {
+            return OsErrToErrNo(oserr);
+        }
+        
+""", """
+""", "the size of a refused request is used"),
+)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutation-check", action="store_true")
+    args = parser.parse_args()
+
     entry = (ROOT / "kernel/api/entry.c").read_text()
     entries = re.findall(r"DefineSyscall\((\d+),\s*(\w+)\)", entry)
     count = int(re.search(r"#define SYSTEM_CALL_COUNT (\d+)", entry)[1])
@@ -46,6 +78,17 @@ def main():
         subprocess.run(flags + [str(ROOT / "testing/fs_directory_shm_test.c"),
                                 str(ROOT / "testing/fs_directory_shm_host.c"), "-o", binary], check=True)
         subprocess.run([binary], check=True, env=environment)
+        if args.mutation_check:
+            for before, after, reason in MUTATIONS:
+                text = (ROOT / VALIFS).read_text()
+                assert text.count(before) == 1, reason
+                mutant = Path(directory) / "valifs-main.c"
+                mutant.write_text(text.replace(before, after))
+                subprocess.run(flags + [f'-DVALIFS_SOURCE="{mutant}"', str(ROOT / "testing/fs_directory_shm_test.c"),
+                                        str(ROOT / "testing/fs_directory_shm_host.c"), "-o", binary], check=True)
+                if subprocess.run([binary], capture_output=True, env=environment, timeout=60).returncode == 0:
+                    raise RuntimeError("Undetected mutation: " + reason)
+                print("Rejected mutation: " + reason, flush=True)
         for source in ("modules/filesystems/common/requests.c", "modules/filesystems/common/storage.c",
                        "modules/filesystems/mfs/main.c", "modules/filesystems/valifs/main.c",
                        "modules/filesystems/mfs/directory_operations.c"):

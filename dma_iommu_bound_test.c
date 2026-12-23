@@ -49,6 +49,26 @@ void TestDmaWarning(const char* format, ...)
     snprintf(g_boundWarningHistory + used, sizeof(g_boundWarningHistory) - used, "%s\n", message);
 }
 
+// The debug lines work like the warnings. The lines of a created domain are
+// written at this level.
+static char g_boundDebugHistory[16384];
+void TestDmaDebug(const char* format, ...)
+{
+    char    message[512];
+    va_list arguments;
+    size_t  used = strlen(g_boundDebugHistory);
+    int     length;
+
+    va_start(arguments, format);
+    length = vsnprintf(message, sizeof(message), format, arguments);
+    va_end(arguments);
+    assert(length >= 0 && (size_t)length < sizeof(message));
+    if (used + (size_t)length + 2 > sizeof(g_boundDebugHistory)) {
+        used = 0;
+    }
+    snprintf(g_boundDebugHistory + used, sizeof(g_boundDebugHistory) - used, "%s\n", message);
+}
+
 // Fault injection runs inside the real unit callback boundary. Only the atomic
 // latch is legal there. Recovery must run later, after the unit mutex is gone.
 enum __CallbackFault {
@@ -1813,6 +1833,7 @@ __TestInstallHealthRace(MSContextSecurity_t* service, MSContextSecurity_t* drive
 #include "dma_domain_call_test.inc"
 #include "dma_domain_syscall_test.inc"
 #include "dma_domain_doorbell_test.inc"
+#include "dma_domain_firmware_test.inc"
 #include "dma_region_iommu_test.inc"
 #include "dma_translated_bounce_test.inc"
 
@@ -2185,6 +2206,7 @@ main(void)
     __TestDomainCalls(&service);
     __TestDomainSystemCalls(&service, &driver);
     __TestDomainDoorbells(&service);
+    __TestDomainFirmwareMemory(&service);
     __TestClosedManagerDomainLifetime(&service);
     __TestDomainMembership(&service, &driver, &otherDriver);
     __TestSharedDomainAddresses(&service, &driver);

@@ -5,8 +5,8 @@
 // hub: it answers the requests the driver makes (port status, set and clear
 // feature) and plays a reset as it is set up to. The cases check how a port
 // status is read for each kind of hub, how a reset runs and which reset is
-// chosen, which change bits are cleared, how a port is disabled, and what
-// the driver tells the USB stack.
+// chosen, which change bits are cleared, how an over-current is handled, how
+// a port is disabled, and what the driver tells the USB stack.
 #define __need_minmax
 #include <threads.h>
 static int __TestSleep(const struct timespec*, struct timespec*);
@@ -82,7 +82,13 @@ enum Request {
     REQUEST_LINK_STATE,
     REQUEST_POWER,
     REQUEST_PORT_ERROR,
-    REQUEST_PORT_EVENT
+    REQUEST_PORT_EVENT,
+    // The status and the clear of a change of the hub itself.
+    REQUEST_HUB_STATUS,
+    REQUEST_HUB_CLEAR,
+    // Any sleep but the 10 ms between the status reads of a reset. The value
+    // is the time in milliseconds.
+    REQUEST_SLEEP
 };
 
 #define REQUESTS_MAX 256
@@ -111,6 +117,13 @@ static struct {
     bool                KeepEnabled;
     // Number of ports the hub descriptor names.
     uint8_t             DescriptorPorts;
+    // The status of the port once it was powered on. 0 leaves it as it is.
+    uint16_t            PoweredStatus;
+    // The status and change words of the hub itself.
+    uint16_t            HubStatus;
+    uint16_t            HubChange;
+    // The over-current of the hub does not end when its ports are powered on.
+    bool                KeepHubOverCurrent;
 } g_port;
 
 static bool
@@ -131,9 +144,47 @@ __TestSleep(
     _Out_ struct timespec*       remaining)
 {
     (void)remaining;
-    CHECK(duration->tv_sec == 0 && duration->tv_nsec == 10 * NSEC_PER_MSEC);
-    g_port.Sleeps++;
+    CHECK(duration->tv_sec == 0 && duration->tv_nsec % NSEC_PER_MSEC == 0 && duration->tv_nsec < NSEC_PER_SEC);
+    if (duration->tv_nsec == 10 * NSEC_PER_MSEC) {
+        g_port.Sleeps++;
+    } else {
+        (void)__Record(REQUEST_SLEEP, (uint16_t)(duration->tv_nsec / NSEC_PER_MSEC));
+    }
     return 0;
+}
+
+// GET_STATUS and CLEAR_FEATURE of the hub itself.
+static enum USBTransferCode
+__HubRequest(
+    _In_ uint8_t  type,
+    _In_ uint8_t  feature,
+    _In_ uint16_t index,
+    _In_ uint16_t length,
+    _In_ void*    buffer)
+{
+    HubStatus_t* status = buffer;
+
+    CHECK(index == 0);
+    if (type == USBPACKET_TYPE_GET_STATUS) {
+        CHECK(length == 4);
+        if (__Record(REQUEST_HUB_STATUS, 0)) {
+            return USBTRANSFERCODE_STALL;
+        }
+        status->Status = g_port.HubStatus;
+        status->Change = g_port.HubChange;
+        return USBTRANSFERCODE_SUCCESS;
+    }
+
+    CHECK(type == USBPACKET_TYPE_CLR_FEATURE && length == 0);
+    if (__Record(REQUEST_HUB_CLEAR, feature)) {
+        return USBTRANSFERCODE_STALL;
+    }
+    switch (feature) {
+        case HUB_FEATURE_C_HUB_LOCAL_POWER:  g_port.HubChange &= (uint16_t)~HUB_CHANGE_LOCAL_POWER; break;
+        case HUB_FEATURE_C_HUB_OVER_CURRENT: g_port.HubChange &= (uint16_t)~HUB_CHANGE_OVERCURRENT; break;
+        default: CHECK(false);
+    }
+    return USBTRANSFERCODE_SUCCESS;
 }
 
 // GET_STATUS and CLEAR_FEATURE of a port, which the driver sends as raw
@@ -161,7 +212,11 @@ UsbExecutePacket(
         return USBTRANSFERCODE_SUCCESS;
     }
 
-    CHECK(direction & USBPACKET_DIRECTION_OTHER);
+    if (!(direction & USBPACKET_DIRECTION_OTHER)) {
+        CHECK((direction & USBPACKET_DIRECTION_CLASS) && valueHigh == 0);
+        return __HubRequest(type, valueLow, index, length, buffer);
+    }
+
     g_port.LastPort = (uint8_t)index;
     if (type == USBPACKET_TYPE_GET_STATUS) {
         CHECK(length == 4 && (direction & USBPACKET_DIRECTION_IN));
@@ -193,6 +248,7 @@ UsbExecutePacket(
         case HUB_FEATURE_C_PORT_CONNECTION:   g_port.Change &= (uint16_t)~HUB_PORT_CHANGE_CONNECTED; break;
         case HUB_FEATURE_C_PORT_ENABLE:       g_port.Change &= (uint16_t)~HUB_PORT_CHANGE_DISABLE; break;
         case HUB_FEATURE_C_PORT_SUSPEND:      g_port.Change &= (uint16_t)~HUB_PORT_CHANGE_SUSPEND; break;
+        case HUB_FEATURE_C_PORT_OVER_CURRENT: g_port.Change &= (uint16_t)~HUB_PORT_CHANGE_OVERCURRENT; break;
         case HUB_FEATURE_C_PORT_RESET:        g_port.Change &= (uint16_t)~HUB_PORT_CHANGE_RESET; break;
         case HUB_FEATURE_C_BH_PORT_RESET:     g_port.Change &= (uint16_t)~HUB_SS_PORT_CHANGE_BH_RESET; break;
         case HUB_FEATURE_C_PORT_LINK_STATE:   g_port.Change &= (uint16_t)~HUB_SS_PORT_CHANGE_LINK_STATE; break;
@@ -232,7 +288,13 @@ UsbSetFeature(
             g_port.LinkStateIndex = index;
             return USBTRANSFERCODE_SUCCESS;
         case HUB_FEATURE_PORT_POWER:
-            (void)__Record(REQUEST_POWER, 0);
+            (void)__Record(REQUEST_POWER, g_port.LastPort);
+            if (g_port.PoweredStatus != 0) {
+                g_port.Status = g_port.PoweredStatus;
+            }
+            if (!g_port.KeepHubOverCurrent) {
+                g_port.HubStatus &= (uint16_t)~HUB_STATUS_OVERCURRENT_ACTIVE;
+            }
             return USBTRANSFERCODE_SUCCESS;
         default:
             CHECK(false);
@@ -260,13 +322,54 @@ UsbEventPort(
     return OS_EOK;
 }
 
+// The end of a hub: the transfer that is taken back, and the buffer it used.
+static uint8_t       g_statusBuffer[0x100];
+static oserr_t       g_dequeueResult;
+static int           g_dequeues;
+static int           g_freedBuffers;
+static int           g_eventsStopped;
+static int           g_unregistered;
+
+oserr_t
+UsbTransferDequeuePeriodic(
+    _In_ usb_device_context_t* context,
+    _In_ uuid_t                transferId)
+{
+    (void)context;
+    CHECK(transferId == 23 && g_eventsStopped == 1 && g_freedBuffers == 0);
+    g_dequeues++;
+    return g_dequeueResult;
+}
+
+BufferPool_t* UsbRetrievePool(void) { return (BufferPool_t*)&g_statusBuffer[0]; }
+oserr_t UsbHubUnregister(uuid_t deviceId) { CHECK(deviceId == TEST_HUB_ID); g_unregistered++; return OS_EOK; }
+gracht_client_t* GetGrachtClient(void) { return NULL; }
+int ctt_usbhost_unsubscribe(gracht_client_t* client, struct gracht_message_context* context) { return 0; }
+
+oserr_t
+BufferPoolFree(
+    _In_ BufferPool_t* pool,
+    _In_ void*         address)
+{
+    CHECK(pool == UsbRetrievePool() && address == &g_statusBuffer[0]);
+    g_freedBuffers++;
+    return OS_EOK;
+}
+
 // The event job of the driver (events.c) is not part of this test. The
-// handlers of main.c that would start it are not called.
-void HubEventsQueue(HubDevice_t* hubDevice, bool stalled, size_t dataIndex) { CHECK(false); }
+// handlers of main.c that would start it are not called. The end of a hub
+// stops it.
+void HubEventsQueue(HubDevice_t* hubDevice, enum USBTransferCode transferStatus, size_t dataIndex) { CHECK(false); }
 void HubEventsStart(HubDevice_t* hubDevice) { CHECK(false); }
-void HubEventsStop(HubDevice_t* hubDevice) { CHECK(false); }
+void HubEventsStop(HubDevice_t* hubDevice) { g_eventsStopped++; }
 void spinlock_acquire(spinlock_t* lock) { (void)lock; }
 void spinlock_release(spinlock_t* lock) { (void)lock; }
+void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+void usched_mtx_lock(struct usched_mtx* mutex) { (void)mutex; }
+void usched_mtx_unlock(struct usched_mtx* mutex) { (void)mutex; }
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* mutex) { CHECK(false); }
+void usched_cnd_notify_all(struct usched_cnd* condition) { (void)condition; }
 
 // The answers of the usbhub contract the handlers of main.c send.
 static oserr_t             g_answerStatus;
@@ -455,7 +558,7 @@ __TestKind(void)
         device = calloc(1, sizeof(UsbDevice_t));
         CHECK(device != NULL);
         device->DeviceContext.speed = (uint8_t)speeds[i];
-        hub = __CreateHubDevice(device);
+        hub = HubDeviceCreate(device);
         CHECK(hub != NULL);
         CHECK(hub->Kind == (speeds[i] >= USBSPEED_SUPER ? HUB_KIND_SUPERSPEED : HUB_KIND_USB2));
         free(hub);
@@ -712,6 +815,214 @@ __TestChanges(void)
          "removed, warm reset and reported again passed");
 }
 
+// Hands a change of the hub itself to the driver's event code.
+static void
+__HubInterrupt(void)
+{
+    uint8_t changeMap[32] = { 1 };
+
+    g_port.RequestCount = 0;
+    g_port.StatusReads = 0;
+    HubInterrupt(&g_hub, changeMap);
+}
+
+// Whether the requests from `first` on are exactly the given ones, and the last
+// ones the driver made.
+static bool
+__EndsWith(
+    _In_ int                 first,
+    _In_ const enum Request* requests,
+    _In_ int                 count)
+{
+    if (first < 0 || g_port.RequestCount != first + count) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (g_port.Requests[first + i] != requests[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#define OC_MODE_PORT (HUB_CHARACTERISTICS_OCMODE_INDIVIDUAL << 3)
+#define OC_MODE_NONE (2 << 3)
+
+static void
+__TestPortOverCurrent(void)
+{
+    // The whole of the handling, after the status read of the event: the USB
+    // stack hears that the device is gone, the change is cleared, the port
+    // cools down, gets power, waits for the power, is scanned and reported, and
+    // its status is read once more.
+    static const enum Request recovered[] = {
+        REQUEST_GET_STATUS, REQUEST_PORT_ERROR, REQUEST_CLEAR, REQUEST_SLEEP, REQUEST_POWER, REQUEST_SLEEP,
+        REQUEST_GET_STATUS, REQUEST_PORT_EVENT, REQUEST_GET_STATUS
+    };
+    // The same for a port that still has its over-current and is empty.
+    static const enum Request stuck[] = {
+        REQUEST_GET_STATUS, REQUEST_PORT_ERROR, REQUEST_CLEAR, REQUEST_SLEEP, REQUEST_POWER, REQUEST_SLEEP,
+        REQUEST_GET_STATUS, REQUEST_GET_STATUS
+    };
+    static const enum HubKind kinds[] = { HUB_KIND_USB2, HUB_KIND_SUPERSPEED };
+
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        __Setup(kinds[i], HUB_PORT_STATUS_OVERCURRENT);
+        g_hub.HubCharacteristics = OC_MODE_PORT;
+        g_hub.PowerOnDelay = 50;
+        g_port.Change = HUB_PORT_CHANGE_OVERCURRENT;
+        // Connected, enabled and powered. The enable bit is bit 1, which means
+        // over-current in the status word of the hub itself.
+        g_port.PoweredStatus = kinds[i] == HUB_KIND_SUPERSPEED ? SS_STATUS_ACTIVE : 0x0103;
+        __Interrupt(3);
+        CHECK(__EndsWith(0, recovered, sizeof(recovered) / sizeof(recovered[0])));
+        CHECK(g_port.LastPort == 3 && g_port.Values[1] == 3 && g_port.Values[4] == 3 && g_port.Values[7] == 3);
+        CHECK(g_port.Values[3] == 100 && g_port.Values[5] == 50);
+        CHECK(__ClearedOnce(HUB_FEATURE_C_PORT_OVER_CURRENT) && g_port.Change == 0 && g_errors == 0);
+
+        // The over-current does not end. The handler returns all the same,
+        // and logs it once.
+        __Setup(kinds[i], HUB_PORT_STATUS_OVERCURRENT);
+        g_hub.HubCharacteristics = OC_MODE_PORT;
+        g_hub.PowerOnDelay = 50;
+        g_port.Change = HUB_PORT_CHANGE_OVERCURRENT;
+        __Interrupt(2);
+        CHECK(__EndsWith(0, stuck, sizeof(stuck) / sizeof(stuck[0])));
+        CHECK(__ClearedOnce(HUB_FEATURE_C_PORT_OVER_CURRENT) && g_port.Change == 0);
+        CHECK(g_errors == 1 && strstr(g_logText, "USB hub 30: the over-current of port 2 has not ended") != NULL);
+    }
+
+    // Other changes in the same report are each cleared once as well.
+    __Setup(HUB_KIND_USB2, HUB_PORT_STATUS_OVERCURRENT);
+    g_hub.HubCharacteristics = OC_MODE_PORT;
+    g_hub.PowerOnDelay = 50;
+    g_port.Change = HUB_PORT_CHANGE_OVERCURRENT | HUB_PORT_CHANGE_DISABLE;
+    __Interrupt(1);
+    CHECK(__ClearedOnce(HUB_FEATURE_C_PORT_OVER_CURRENT) && __ClearedOnce(HUB_FEATURE_C_PORT_ENABLE));
+    CHECK(__Count(REQUEST_CLEAR) == 2 && g_port.Change == 0);
+
+    // The clear fails: it is logged and not repeated, and the port still gets
+    // its power back.
+    __Setup(HUB_KIND_USB2, HUB_PORT_STATUS_OVERCURRENT);
+    g_hub.HubCharacteristics = OC_MODE_PORT;
+    g_hub.PowerOnDelay = 50;
+    g_port.Change = HUB_PORT_CHANGE_OVERCURRENT;
+    g_port.PoweredStatus = 0x0100;
+    g_port.FailRequest = 3;
+    __Interrupt(1);
+    CHECK(__Count(REQUEST_CLEAR) == 1 && __Count(REQUEST_POWER) == 1 && g_errors == 1);
+    CHECK(strstr(g_logText, "clearing the over-current change of port 1 failed") != NULL);
+
+    // The last status read fails: one line and no other read.
+    __Setup(HUB_KIND_USB2, HUB_PORT_STATUS_OVERCURRENT);
+    g_hub.HubCharacteristics = OC_MODE_PORT;
+    g_hub.PowerOnDelay = 50;
+    g_port.Change = HUB_PORT_CHANGE_OVERCURRENT;
+    g_port.FailRequest = 8;
+    __Interrupt(1);
+    CHECK(__Count(REQUEST_GET_STATUS) == 3 && g_errors == 1);
+    CHECK(strstr(g_logText, "reading the status of port 1 after an over-current failed") != NULL);
+
+    // A hub in global mode handles its ports together, so here the change of
+    // the port is only cleared.
+    __Setup(HUB_KIND_USB2, 0x0101);
+    g_port.Change = HUB_PORT_CHANGE_OVERCURRENT;
+    __Interrupt(1);
+    CHECK(__ClearedOnce(HUB_FEATURE_C_PORT_OVER_CURRENT) && g_port.RequestCount == 2 && g_errors == 0);
+    puts("USB hub ports: over-current of a port cleared once, power back after 100 ms, no wait for its end passed");
+}
+
+static void
+__TestHubChanges(void)
+{
+    static const enum Request single[] = { REQUEST_HUB_STATUS, REQUEST_HUB_CLEAR };
+    static const uint16_t     otherModes[] = { OC_MODE_PORT, OC_MODE_NONE };
+    enum Request              global[3 * TEST_PORTS + 8];
+    int                       count;
+
+    // The requests of a hub in global mode: every port is reported as gone,
+    // the change is cleared, the hub cools down, all ports get power and are
+    // scanned, and the hub status is read once more.
+    count = 0;
+    global[count++] = REQUEST_HUB_STATUS;
+    for (int i = 0; i < TEST_PORTS; i++) {
+        global[count++] = REQUEST_PORT_ERROR;
+    }
+    global[count++] = REQUEST_HUB_CLEAR;
+    global[count++] = REQUEST_SLEEP;
+    for (int i = 0; i < TEST_PORTS; i++) {
+        global[count++] = REQUEST_POWER;
+    }
+    global[count++] = REQUEST_SLEEP;
+    for (int i = 0; i < TEST_PORTS; i++) {
+        global[count++] = REQUEST_GET_STATUS;
+    }
+    global[count++] = REQUEST_HUB_STATUS;
+
+    for (int stays = 0; stays < 2; stays++) {
+        __Setup(HUB_KIND_USB2, 0);
+        g_hub.PowerOnDelay = 50;
+        g_port.PoweredStatus = 0x0100;
+        g_port.HubStatus = HUB_STATUS_OVERCURRENT_ACTIVE;
+        g_port.HubChange = HUB_CHANGE_OVERCURRENT;
+        g_port.KeepHubOverCurrent = stays != 0;
+        __HubInterrupt();
+        CHECK(__EndsWith(0, global, count));
+        for (int i = 0; i < TEST_PORTS; i++) {
+            CHECK(g_port.Values[1 + i] == i + 1);
+        }
+        CHECK(g_port.Values[1 + TEST_PORTS] == HUB_FEATURE_C_HUB_OVER_CURRENT);
+        CHECK(g_port.Values[2 + TEST_PORTS] == 500 && g_port.HubChange == 0);
+        CHECK(g_errors == stays);
+        CHECK((strstr(g_logText, "USB hub 30: the over-current of the hub has not ended") != NULL) == (stays != 0));
+    }
+
+    // A hub in another mode reports its ports on their own. Only the change
+    // of the hub is cleared.
+    for (size_t i = 0; i < sizeof(otherModes) / sizeof(otherModes[0]); i++) {
+        __Setup(HUB_KIND_SUPERSPEED, SS_STATUS_ACTIVE);
+        g_hub.HubCharacteristics = otherModes[i];
+        g_port.HubStatus = HUB_STATUS_OVERCURRENT_ACTIVE;
+        g_port.HubChange = HUB_CHANGE_OVERCURRENT;
+        __HubInterrupt();
+        CHECK(__EndsWith(0, single, 2) && g_port.Values[1] == HUB_FEATURE_C_HUB_OVER_CURRENT);
+        CHECK(g_port.HubChange == 0 && g_errors == 0);
+    }
+
+    // The clear fails: it is logged and not repeated, and the ports still get
+    // their power back.
+    __Setup(HUB_KIND_USB2, 0);
+    g_hub.PowerOnDelay = 50;
+    g_port.HubChange = HUB_CHANGE_OVERCURRENT;
+    g_port.FailRequest = 2 + TEST_PORTS;
+    __HubInterrupt();
+    CHECK(__Count(REQUEST_HUB_CLEAR) == 1 && __Count(REQUEST_POWER) == TEST_PORTS && g_errors == 1);
+    CHECK(strstr(g_logText, "clearing the over-current change of the hub failed") != NULL);
+
+    // The last read of the hub status fails: one line and no other read.
+    __Setup(HUB_KIND_USB2, 0);
+    g_hub.PowerOnDelay = 50;
+    g_port.HubChange = HUB_CHANGE_OVERCURRENT;
+    g_port.FailRequest = count;
+    __HubInterrupt();
+    CHECK(__Count(REQUEST_HUB_STATUS) == 2 && g_errors == 1);
+    CHECK(strstr(g_logText, "reading the hub status after an over-current failed") != NULL);
+
+    // The local power change is cleared once, and nothing else is done. A
+    // clear that fails is logged.
+    for (int fails = 0; fails < 2; fails++) {
+        __Setup(HUB_KIND_USB2, 0x0101);
+        g_port.HubStatus = HUB_STATUS_LOCAL_POWER_ACTIVE;
+        g_port.HubChange = HUB_CHANGE_LOCAL_POWER;
+        g_port.FailRequest = fails ? 2 : 0;
+        __HubInterrupt();
+        CHECK(__EndsWith(0, single, 2) && g_port.Values[1] == HUB_FEATURE_C_HUB_LOCAL_POWER);
+        CHECK(g_port.HubChange == (fails ? HUB_CHANGE_LOCAL_POWER : 0) && g_errors == fails);
+    }
+    puts("USB hub ports: over-current and local power changes of the hub cleared once, ports of a hub in global mode "
+         "removed and powered again passed");
+}
+
 static void
 __TestContract(void)
 {
@@ -724,10 +1035,26 @@ __TestContract(void)
     CHECK(device != NULL);
     device->Base.Id = TEST_HUB_ID;
     device->DeviceContext.speed = USBSPEED_SUPER;
-    hub = __CreateHubDevice(device);
+    hub = HubDeviceCreate(device);
     CHECK(hub != NULL && hub->Kind == HUB_KIND_SUPERSPEED);
     hub->PortCount = TEST_PORTS;
     list_append(&g_devices, &hub->Header);
+
+    // A hub that is still set up or that leaves serves no request.
+    for (int state = HUB_DEVICE_STARTING; state <= HUB_DEVICE_LEAVING; state++) {
+        if (state == HUB_DEVICE_READY) {
+            continue;
+        }
+        hub->RunState = (enum HubDeviceState)state;
+        memset(&g_port, 0, sizeof(g_port));
+        ctt_usbhub_query_port_invocation(&message, TEST_HUB_ID, 1);
+        CHECK(g_answerStatus == OS_ENOENT);
+        ctt_usbhub_reset_port_invocation(&message, TEST_HUB_ID, 1);
+        CHECK(g_answerStatus == OS_ENOENT);
+        ctt_usbhub_disable_port_invocation(&message, TEST_HUB_ID, 1);
+        CHECK(g_answerStatus == OS_ENOENT && g_port.RequestCount == 0);
+    }
+    hub->RunState = HUB_DEVICE_READY;
 
     // A powered SuperSpeed port with a device: bit 9 is set, and the device
     // is a SuperSpeed device, not a low-speed one.
@@ -793,6 +1120,56 @@ __TestContract(void)
          "disabled through link state U3 and a USB 2 port by its enable passed");
 }
 
+// Ends a hub. transferId is UUID_INVALID for a hub whose transfer was never
+// started.
+static void
+__EndHub(
+    _In_ uuid_t  transferId,
+    _In_ oserr_t dequeueResult)
+{
+    UsbDevice_t* device = calloc(1, sizeof(UsbDevice_t));
+    HubDevice_t* hub;
+
+    CHECK(device != NULL);
+    device->Base.Id = TEST_HUB_ID;
+    hub = HubDeviceCreate(device);
+    CHECK(hub != NULL);
+    hub->Registration = HUB_REGISTERED;
+    hub->TransferId = transferId;
+    hub->Buffer     = (uintptr_t*)&g_statusBuffer[0];
+
+    g_dequeueResult = dequeueResult;
+    g_dequeues = g_freedBuffers = g_eventsStopped = g_unregistered = 0;
+    g_logText[0] = '\0';
+    g_warnings = 0;
+    g_errors = 0;
+    HubDeviceStop(hub, DeviceRemoveLeaving);
+    HubDeviceDestroy(hub);
+    CHECK(g_eventsStopped == 1 && g_unregistered == 1 && g_errors == 0);
+}
+
+static void
+__TestEnd(void)
+{
+    static const oserr_t errors[] = { OS_EBUSY, OS_EUNKNOWN, OS_EPROTOCOL, OS_ENOENT };
+
+    // The controller has ended the transfer.
+    __EndHub(23, OS_EOK);
+    CHECK(g_dequeues == 1 && g_freedBuffers == 1 && g_warnings == 0);
+
+    // The transfer was never started, so there is nothing to end.
+    __EndHub(UUID_INVALID, OS_EBUSY);
+    CHECK(g_dequeues == 0 && g_freedBuffers == 1 && g_warnings == 0);
+
+    // Nobody knows whether the controller has stopped, so the buffer is kept.
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        __EndHub(23, errors[i]);
+        CHECK(g_dequeues == 1 && g_freedBuffers == 0 && g_warnings == 1);
+        CHECK(strstr(g_logText, "USB hub 30: ending the status transfer failed") != NULL);
+    }
+    puts("USB hub ports: the end of a hub frees its buffer only when the controller has ended the transfer passed");
+}
+
 int
 main(void)
 {
@@ -801,7 +1178,10 @@ main(void)
     __TestResetUsb2();
     __TestResetSuperSpeed();
     __TestChanges();
+    __TestPortOverCurrent();
+    __TestHubChanges();
     __TestContract();
+    __TestEnd();
     puts("USB hub port tests passed");
     return 0;
 }

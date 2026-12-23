@@ -123,7 +123,7 @@ __TestDetachReleaseRetries(void)
         CHECK(XhciDmaAllocate((struct DMAContext*)42, 4096, &device->InputContextDMA,
             &device->InputContextDeviceAddress, NULL) == OS_EOK);
 
-        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_EOK);
         if (failure == 0) g_failSync = 1;
         if (failure == 1) g_failBufferFree = endpoint->TransferRing.BufferHandle;
         if (failure == 2) g_failBufferFree = device->DeviceContextDMA;
@@ -134,11 +134,13 @@ __TestDetachReleaseRetries(void)
         CHECK(controller->Slots[1] == NULL);
         CHECK(g_destroyed == (failure == 0 ? 0 : 1));
         if (failure < 2) {
-            CHECK(HCIEndpointReset(&controller->Base, &transfer.Address) == OS_EBUSY);
+            CHECK(HCIEndpointReset(&controller->Base, &transfer.Address) == OS_ENOENT);
             CHECK(controller->CommandRing.Used == 0);
         }
-        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address) == OS_EOK);
-        CHECK(controller->CommandRing.Used == 0);
+        // The slot is off, so a second detach finds no device. The release is
+        // tried again without it.
+        CHECK(HCIDeviceDetach(&controller->Base, &transfer.Address, NULL) == OS_ENOENT);
+        CHECK(controller->CommandRing.Used == 0 && controller->RecoveryPending);
         HciTimerCallback(&controller->Base);
         CHECK(controller->Devices.count == 1 && controller->RecoveryPending);
 
@@ -150,7 +152,7 @@ __TestDetachReleaseRetries(void)
         HciTimerCallback(&controller->Base);
         CHECK(controller->Devices.count == 0 && controller->XhciEndpoints.count == 0);
         CHECK(controller->Slots[1] == &replacement && dcbaa[1] == 0x12345000);
-        CHECK(__DeviceGet(controller, &transfer.Address) == NULL);
+        CHECK(XhciDeviceGet(controller, &transfer.Address) == NULL);
         CHECK(g_destroyed == 1 && g_notifications == 1);
         CHECK(g_lastResult == USBTRANSFERCODE_CANCELLED);
         CHECK(g_maps == 1 && !controller->RecoveryPending);

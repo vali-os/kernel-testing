@@ -77,7 +77,31 @@ __BuildWithUnitRanges(
     oserr_t status;
 
     *layout = g_untouched;
-    status = DMADomainLayoutBuild(id, limit, windows, count, unitRanges, unitRangeCount, layout);
+    status = DMADomainLayoutBuild(id, limit, windows, count, unitRanges, unitRangeCount, NULL, 0, layout);
+    if (status != OS_EOK) {
+        assert(memcmp(layout, &g_untouched, sizeof(*layout)) == 0);
+    }
+    return status;
+}
+
+// Builds with memory that firmware keeps in use, and checks that a failure
+// leaves the output as it was.
+static oserr_t
+__BuildWithFirmwareRanges(
+    _In_  uint64_t                       limit,
+    _In_  const struct PciAddressWindow* windows,
+    _In_  uint32_t                       count,
+    _In_  const DMAIOMMUReservedRange_t* unitRanges,
+    _In_  uint32_t                       unitRangeCount,
+    _In_  const DMAIOMMUReservedRange_t* firmwareRanges,
+    _In_  uint32_t                       firmwareRangeCount,
+    _Out_ DMADomainLayout_t*             layout)
+{
+    oserr_t status;
+
+    *layout = g_untouched;
+    status = DMADomainLayoutBuild(10, limit, windows, count, unitRanges, unitRangeCount,
+                                  firmwareRanges, firmwareRangeCount, layout);
     if (status != OS_EOK) {
         assert(memcmp(layout, &g_untouched, sizeof(*layout)) == 0);
     }
@@ -156,17 +180,19 @@ TestInvalidInput(void)
     assert(__Build(0, UINT64_MAX, NULL, 0, &layout) == OS_EINVALPARAMS);
     assert(__Build(1ULL << 63, UINT64_MAX, NULL, 0, &layout) == OS_EINVALPARAMS);
     assert(__Build(1, UINT64_MAX, NULL, 1, &layout) == OS_EINVALPARAMS);
-    assert(DMADomainLayoutBuild(1, UINT64_MAX, NULL, 0, NULL, 0, NULL) == OS_EINVALPARAMS);
+    assert(DMADomainLayoutBuild(1, UINT64_MAX, NULL, 0, NULL, 0, NULL, 0, NULL) == OS_EINVALPARAMS);
 
     // The limit is wrong too, so the answer shows that the missing list of
-    // unit ranges is refused before the limit is looked at.
+    // unit ranges is refused before the limit is looked at. The same goes for
+    // the list of firmware ranges.
     assert(__BuildWithUnitRanges(1, 0, NULL, 0, NULL, 1, &layout) == OS_EINVALPARAMS);
+    assert(__BuildWithFirmwareRanges(0, NULL, 0, NULL, 0, NULL, 1, &layout) == OS_EINVALPARAMS);
 
     window.Length = 0;
     assert(__Build(1, UINT64_MAX, &window, 1, &layout) == OS_EINVALPARAMS);
     window = __Memory(UINT64_MAX - 0xFFF, 0x2000);
     assert(__Build(1, UINT64_MAX, &window, 1, &layout) == OS_EINVALPARAMS);
-    assert(g_errors == 7);
+    assert(g_errors == 8);
     g_errors = 0;
 }
 
@@ -342,6 +368,96 @@ TestUnitRangeInFullList(void)
     assert(g_errors == 0);
 }
 
+// Memory that firmware keeps in use is cut to the bounds like the other ranges.
+// A range below 1 MiB or above the limit needs no entry.
+static void
+TestFirmwareRangesAreCut(void)
+{
+    const DMAIOMMUReservedRange_t inside[] = { { 0x7D800000ULL, 0x7FFFFFFFULL }, { 0x70000000ULL, 0x70000FFFULL } };
+    const DMAIOMMUReservedRange_t edges[] = { { 0xF0000ULL, 0x10FFFFULL }, { 0xFFFF0000ULL, 0x10000FFFFULL } };
+    const DMAIOMMUReservedRange_t outside[] = {
+        { 0, 0xFFF }, { 0xE0000ULL, 0xFFFFFULL }, { 0x100000000ULL, 0x100000FFFULL } };
+    DMADomainLayout_t             layout;
+
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, NULL, 0, NULL, 0, inside, 2, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, 0x70000000ULL, 0x70000FFFULL);
+    __ExpectReserved(&layout, 1, 0x7D800000ULL, 0x7FFFFFFFULL);
+
+    assert(__BuildWithFirmwareRanges(0xFFFFFFFFULL, NULL, 0, NULL, 0, edges, 2, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, MIB, 0x10FFFFULL);
+    __ExpectReserved(&layout, 1, 0xFFFF0000ULL, 0xFFFFFFFFULL);
+
+    assert(__BuildWithFirmwareRanges(0xFFFFFFFFULL, NULL, 0, NULL, 0, outside, 3, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 0);
+    assert(g_errors == 0);
+}
+
+// The windows, the ranges of the unit and the firmware ranges end up in one
+// sorted list. A firmware range that overlaps one of the others is merged with
+// it.
+static void
+TestFirmwareRangesMerge(void)
+{
+    const DMAIOMMUReservedRange_t interrupts = { 0xFEE00000ULL, 0xFEEFFFFFULL };
+    const DMAIOMMUReservedRange_t apart = { 0xD0000000ULL, 0xD0000FFFULL };
+    const DMAIOMMUReservedRange_t overWindow = { 0xBFFFF000ULL, 0xC0000FFFULL };
+    const DMAIOMMUReservedRange_t overBoth = { 0xC0001000ULL, 0xFEE00FFFULL };
+    const struct PciAddressWindow window = __Memory(0xC0000000ULL, 0x2000);
+    DMADomainLayout_t             layout;
+
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, &window, 1, &interrupts, 1, &apart, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 3);
+    __ExpectReserved(&layout, 0, 0xC0000000ULL, 0xC0001FFFULL);
+    __ExpectReserved(&layout, 1, 0xD0000000ULL, 0xD0000FFFULL);
+    __ExpectReserved(&layout, 2, 0xFEE00000ULL, 0xFEEFFFFFULL);
+
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, &window, 1, &interrupts, 1, &overWindow, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 2);
+    __ExpectReserved(&layout, 0, 0xBFFFF000ULL, 0xC0001FFFULL);
+    __ExpectReserved(&layout, 1, 0xFEE00000ULL, 0xFEEFFFFFULL);
+
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, &window, 1, &interrupts, 1, &overBoth, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == 1);
+    __ExpectReserved(&layout, 0, 0xC0000000ULL, 0xFEEFFFFFULL);
+    assert(g_errors == 0);
+}
+
+// A firmware range that finds the list full is refused with one line, unless it
+// overlaps an entry of the list or lies outside the bounds.
+static void
+TestFirmwareRangeInFullList(void)
+{
+    const DMAIOMMUReservedRange_t interrupts = { 0xFEE00000ULL, 0xFEEFFFFFULL };
+    const DMAIOMMUReservedRange_t apart = { 0x20000000ULL, 0x20000FFFULL };
+    const DMAIOMMUReservedRange_t overlapping = { 0x10000000ULL, 0x10001FFFULL };
+    const DMAIOMMUReservedRange_t low = { 0x1000, 0x1FFF };
+    struct PciAddressWindow       windows[DMA_DOMAIN_MAX_RESERVED];
+    DMADomainLayout_t             layout;
+
+    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_RESERVED; i++) {
+        windows[i] = __Memory(0x10000000ULL + i * 0x10000ULL, 0x1000);
+    }
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED - 2, &interrupts, 1,
+                                     &apart, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+    assert(g_errors == 0);
+
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED - 1, &interrupts, 1,
+                                     &apart, 1, &layout) == OS_ENOTSUPPORTED);
+    assert(g_errors == 1);
+    g_errors = 0;
+
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED, NULL, 0,
+                                     &overlapping, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+    __ExpectReserved(&layout, 0, 0x10000000ULL, 0x10001FFFULL);
+    assert(__BuildWithFirmwareRanges(UINT64_MAX, windows, DMA_DOMAIN_MAX_RESERVED, NULL, 0, &low, 1, &layout) == OS_EOK);
+    assert(layout.ReservedCount == DMA_DOMAIN_MAX_RESERVED);
+    assert(g_errors == 0);
+}
+
 int
 main(void)
 {
@@ -354,6 +470,9 @@ main(void)
     TestUnitRangesAreCut();
     TestUnitRangesMergeWithWindows();
     TestUnitRangeInFullList();
+    TestFirmwareRangesAreCut();
+    TestFirmwareRangesMerge();
+    TestFirmwareRangeInFullList();
     printf("DMA domain layout tests passed\n");
     return 0;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the shared IOMMU boot unit list: adding units, the start thread, the poll and the queries."""
+"""Check the shared IOMMU boot unit list: adding units, the start thread, the poll, the queries and the stop."""
 import argparse
 import os
 from pathlib import Path
@@ -212,6 +212,39 @@ def run_mutations(output):
         ("leave the unit output unset",
          "    *unitOut = record->Ops->GetBackend(record->Unit);\n    return record->Ops->Poll(",
          "    return record->Ops->Poll("),
+
+        # The stop before a power-off or reset.
+        ("refuse a unit without a Stop call",
+         "ops->Poll == NULL || ops->GetBackend == NULL ||\n        unit == NULL",
+         "ops->Poll == NULL || ops->GetBackend == NULL || ops->Stop == NULL ||\n        unit == NULL"),
+        ("end the stop at a unit without a Stop call",
+         "        if (record->Ops->Stop == NULL) {\n            continue;",
+         "        if (record->Ops->Stop == NULL) {\n            break;"),
+        ("stop only the started units",
+         "if (record->Ops->Stop == NULL) {",
+         "if (record->Ops->Stop == NULL || atomic_load(&g_bootUnits[i].State) != DMAIOMMUBootUnitStarted) {"),
+        ("leave a unit whose start failed on",
+         "if (record->Ops->Stop == NULL) {",
+         "if (record->Ops->Stop == NULL || atomic_load(&g_bootUnits[i].State) == DMAIOMMUBootUnitStartFailed) {"),
+        ("leave a waiting unit on",
+         "if (record->Ops->Stop == NULL) {",
+         "if (record->Ops->Stop == NULL || atomic_load(&g_bootUnits[i].State) == DMAIOMMUBootUnitWaiting) {"),
+        ("stop without the unit",
+         "status = record->Ops->Stop(record->Unit);", "status = record->Ops->Stop(NULL);"),
+        ("stop a unit twice",
+         "        status = record->Ops->Stop(record->Unit);\n",
+         "        (void)record->Ops->Stop(record->Unit);\n        status = record->Ops->Stop(record->Unit);\n"),
+        ("stop records past the unit count",
+         "for (uint32_t i = 0; i < g_bootUnitCount; i++) {\n        const __BootUnit_t* record",
+         "for (uint32_t i = 0; i < g_bootUnitCount + 1U; i++) {\n        const __BootUnit_t* record"),
+        ("end the stop at a failed unit",
+         "stopping IOMMU unit %u failed: %u\", i, status);\n",
+         "stopping IOMMU unit %u failed: %u\", i, status);\n            return;\n"),
+        ("hide a failed stop",
+         "if (status != OS_EOK) {\n            ERROR(\"DMAIOMMUBootUnitsStop",
+         "if (false) {\n            ERROR(\"DMAIOMMUBootUnitsStop"),
+        ("name the wrong unit in the stop line",
+         "stopping IOMMU unit %u failed: %u\", i, status);", "stopping IOMMU unit %u failed: %u\", 0U, status);"),
     )
     original = LIST.read_text()
     for name, before, after in mutations:

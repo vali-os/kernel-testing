@@ -42,6 +42,13 @@ static char                 g_debugLine[256];
 static char                 g_choiceLine[256];
 static char                 g_warningLine[256];
 
+// The removal of a device: what the controller driver and deviced answer,
+// and the steps usbd took, one letter each. D is the detach, U the removal
+// in deviced and A the release of the USB address.
+static oserr_t              g_detachStatus = OS_EOK;
+static oserr_t              g_unregisterStatus = OS_EOK;
+static char                 g_removal[8];
+
 // One configuration of the fake device, for the tests of the choice.
 struct __TestConfiguration {
     uint8_t              Value;          // bConfigurationValue
@@ -163,6 +170,11 @@ UsbHubDisablePort(
     return OS_EOK;
 }
 
+// No device of this test is a hub with devices behind it. testing/usbd_subtree_test.c
+// has those.
+UsbHub_t* UsbCoreHubsGet(_In_ uuid_t hubDeviceId) { (void)hubDeviceId; return NULL; }
+void UsbCoreHubsUnregister(_In_ uuid_t hubDeviceId) { (void)hubDeviceId; CHECK(false); }
+
 oserr_t
 UsbCoreControllerReserveAddress(
     _In_  UsbController_t* controller,
@@ -180,6 +192,7 @@ UsbCoreControllerReleaseAddress(
 {
     (void)controller;
     CHECK(address == 5);
+    strcat(g_removal, "A");
 }
 
 // Gives the result of a request for one step. The failing step answers with
@@ -353,25 +366,68 @@ DeviceRegister(
 
 oserr_t
 DeviceUnregister(
-    _In_ uuid_t deviceId)
+    _In_ uuid_t       deviceId,
+    _In_ unsigned int flags)
 {
     CHECK(deviceId == 100);
-    return OS_EOK;
+    // Only a completed detach proves that the controller let go.
+    CHECK(flags == (g_detachStatus == OS_EOK ? DEVICE_UNREGISTER_FLAG_DMA_ENDED : 0U));
+    strcat(g_removal, "U");
+    return g_unregisterStatus;
 }
 
 // The device is removed from the controller also when it never got an
 // address, so the controller can free its slot.
-void
+oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
     _In_ usb_device_context_t* device)
 {
     CHECK(controllerId == 10 && device->port_address == 3);
     g_detaches++;
+    strcat(g_removal, "D");
+    return g_detachStatus;
 }
 
 void mstr_delete(_In_ mstring_t* string) { CHECK(string == NULL); }
 char* mstr_u8(_In_ mstring_t* string) { (void)string; abort(); }
+
+// Removes a device that was set up, and keeps what the enumeration logged.
+// The device is detached first, then removed from deviced. Its address is
+// freed last, and only when the controller driver and deviced both answer OS_EOK.
+static void
+__CheckRemoval(
+    _In_ UsbController_t* controller,
+    _In_ UsbPort_t*       port)
+{
+    char         line[256];
+    char         expected[256];
+    unsigned int debugs = g_debugs;
+    unsigned int warnings = g_warnings;
+
+    snprintf(line, sizeof(line), "%s", g_debugLine);
+    snprintf(expected, sizeof(expected),
+             "[usb] [0:3] device 100 at address 5 removed, detach status %u, deviced status %u",
+             g_detachStatus, g_unregisterStatus);
+    CHECK(UsbCoreDevicesDestroy(controller, port) == OS_EOK);
+    CHECK(port->Device == NULL);
+    if (g_unregisterStatus == OS_EOK && g_detachStatus != OS_EOK) {
+        // The driver let go, but the controller may still use the address.
+        CHECK(g_debugs == debugs + 2);
+        CHECK(strcmp(g_debugLine,
+              "[usb] [0:3] the detach of device 100 proved nothing, address 5 stays reserved") == 0);
+    } else {
+        CHECK(g_debugs == debugs + 1 && strcmp(g_debugLine, expected) == 0);
+    }
+    CHECK(strcmp(g_removal, g_unregisterStatus == OS_EOK && g_detachStatus == OS_EOK ? "DUA" : "DU") == 0);
+    // A driver that cannot let go of a device yet is expected and is no
+    // warning.
+    CHECK(g_warnings == warnings +
+          (g_unregisterStatus != OS_EOK && g_unregisterStatus != OS_ENOTSUPPORTED ? 1 : 0));
+    g_debugs = debugs;
+    g_warnings = warnings;
+    snprintf(g_debugLine, sizeof(g_debugLine), "%s", line);
+}
 
 static oserr_t
 __Enumerate(
@@ -394,17 +450,23 @@ __Enumerate(
     g_readCount = 0;
     g_activePosition = 0xFF;
     g_selectedValue = -1;
+    g_removal[0] = 0;
 
     oserr = UsbCoreDevicesCreate(&controller, &hub, &port);
     CHECK(!controller.EnumerationRecovery.Pending);
     if (oserr == OS_EOK) {
         CHECK(port.Device != NULL && g_disables == 0 && g_errors == 0);
         CHECK(g_warnings == g_expectedWarnings);
-        CHECK(UsbCoreDevicesDestroy(&controller, &port) == OS_EOK);
+        // The descriptor is kept, to tell the device from another one later.
+        CHECK(port.Device->Descriptor.VendorId == 0x0781 && port.Device->Descriptor.ProductId == 0x5581);
+        __CheckRemoval(&controller, &port);
     } else {
         // A clean port: disabled, device removed from the controller and usbd.
         CHECK(port.Device == NULL && port.Connected == 0 && port.Enabled == 0);
         CHECK(g_disables == 1 && g_detaches == 1);
+        // No driver ever knew the device. An address that was reserved for it
+        // is freed after the detach, once.
+        CHECK(strcmp(g_removal, failAt >= STEP_SET_ADDRESS ? "DA" : "D") == 0);
         CHECK(g_errors == 1 && g_warnings == g_expectedWarnings && g_debugs == 0);
         CHECK(strncmp(g_errorLine, "[usb] [0:3] enumeration stopped at ", 35) == 0);
     }
@@ -612,6 +674,53 @@ __TestConfigurationRule(void)
     CHECK(UsbCoreChooseConfiguration(USB_CLASS_INTERFACE, list, 0) == 0);
 }
 
+// A device is removed with each answer of the controller driver and deviced.
+static void
+__TestRemoval(void)
+{
+    static const oserr_t answers[] = { OS_EOK, OS_ENOTSUPPORTED, OS_ETIMEOUT, OS_EBUSY };
+
+    for (size_t i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+        for (size_t j = 0; j < sizeof(answers) / sizeof(answers[0]); j++) {
+            g_detachStatus = answers[i];
+            g_unregisterStatus = answers[j];
+            CHECK(__Enumerate(USBSPEED_SUPER, STEP_NONE, USBTRANSFERCODE_SUCCESS) == OS_EOK);
+        }
+    }
+    g_detachStatus = g_unregisterStatus = OS_EOK;
+    puts("usbd removal: detach, deviced, address, the flag, and the address kept unless both answer OS_EOK passed");
+}
+
+// A port that was connected and is connected now. The device was replaced
+// when the port lost its enable, when the device does not answer at its old
+// address, or when its descriptor is another one.
+static void
+__TestReplacedDevice(void)
+{
+    UsbPortDevice_t     device = { .Base = { .device_address = 5, .port_address = 3 } };
+    UsbPort_t           port = { .Address = 3, .Connected = 1, .Enabled = 1, .Device = &device };
+    USBPortDescriptor_t status = { .Connected = 1, .Enabled = 1, .Speed = USBSPEED_SUPER };
+
+    g_failAt = STEP_NONE;
+    memset(g_calls, 0, sizeof(g_calls));
+    CHECK(UsbGetDeviceDescriptor(&device.Base, &device.Descriptor) == USBTRANSFERCODE_SUCCESS);
+    CHECK(!UsbCoreDevicesIsReplaced(&port, &status) && g_calls[STEP_DEVICE_DESCRIPTOR] == 2);
+
+    device.Descriptor.DeviceReleaseNumberBCD = 0x0100;
+    CHECK(UsbCoreDevicesIsReplaced(&port, &status) && g_calls[STEP_DEVICE_DESCRIPTOR] == 3);
+    device.Descriptor.DeviceReleaseNumberBCD = 0;
+
+    g_failAt = STEP_DEVICE_DESCRIPTOR;
+    g_failCode = USBTRANSFERCODE_NORESPONSE;
+    CHECK(UsbCoreDevicesIsReplaced(&port, &status) && g_calls[STEP_DEVICE_DESCRIPTOR] == 4);
+    g_failAt = STEP_NONE;
+
+    // A port that is not enabled needs no request.
+    status.Enabled = 0;
+    CHECK(UsbCoreDevicesIsReplaced(&port, &status) && g_calls[STEP_DEVICE_DESCRIPTOR] == 4);
+    puts("usbd replaced device: a lost enable, no answer or another descriptor passed");
+}
+
 int
 main(void)
 {
@@ -661,6 +770,8 @@ main(void)
     CHECK(g_calls[STEP_DEVICE_DESCRIPTOR] == 2);
     puts("usbd enumeration steps: one named error line per stopped step, no retry after a timeout, clean port, one debug line per device");
 
+    __TestRemoval();
+    __TestReplacedDevice();
     __TestConfigurationRule();
     __TestConfigurationChoice();
     puts("usbd configuration choice: RNDIS and vendor modes passed over, position and value kept apart, "

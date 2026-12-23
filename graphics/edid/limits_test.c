@@ -13,6 +13,7 @@
 
 #include "bcm2711/registers.h"
 #include "bcm2712/registers.h"
+#include "builder.h"
 #include "private.h"
 
 #define PI4 BcmDisplaySoCBcm2711
@@ -222,6 +223,34 @@ TestFallbackIsShown(void)
     free(monitor);
 }
 
+// The EDID of a real screen (g_testHdmiToUsb). Both chips show all of its modes
+// but 4096x2160. The BCM2712 finds the line too long before it looks at the image
+// size, and the BCM2711 has room for the line.
+static void
+TestHdmiToUsb(void)
+{
+    EdidMonitor_t* monitor = malloc(sizeof(EdidMonitor_t));
+    uint32_t       leftOut = 0;
+
+    assert(monitor != NULL && TestParse(g_testHdmiToUsb, TEST_HDMI_TO_USB_BLOCKS, monitor) == OS_EOK);
+    assert(monitor->ModeCount == 23);
+    for (uint32_t i = 0; i < monitor->ModeCount; i++) {
+        const EdidTiming_t*  timing = &monitor->Modes[i].Timing;
+        enum BcmDisplayLimit pi4 = BcmDisplayCheckTiming(PI4, timing, monitor->MaxTmdsClockKhz);
+        enum BcmDisplayLimit pi5 = BcmDisplayCheckTiming(PI5, timing, monitor->MaxTmdsClockKhz);
+
+        if (timing->HActive == 4096) {
+            assert(timing->VActive == 2160 && timing->RefreshMillihertz == 30000);
+            assert(pi4 == BcmDisplayLimitImageSize && pi5 == BcmDisplayLimitWidth);
+            leftOut++;
+        } else {
+            assert(pi4 == BcmDisplayLimitNone && pi5 == BcmDisplayLimitNone);
+        }
+    }
+    assert(leftOut == 1);
+    free(monitor);
+}
+
 static void
 TestConversion(void)
 {
@@ -292,6 +321,7 @@ main(void)
     TestFields();
     TestTables();
     TestFallbackIsShown();
+    TestHdmiToUsb();
     TestConversion();
     TestTexts();
     printf("edid limits: passed\n");

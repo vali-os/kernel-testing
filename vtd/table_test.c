@@ -204,6 +204,53 @@ __Mappings(enum DMADirection direction, unsigned int options)
     VTDModelEnd();
 }
 
+// A mapping whose device address equals its physical address, as the domain call
+// makes for memory that firmware keeps in use (F4 of docs/iommu-patch-5e.md).
+// One lies below 1 MiB and one crosses a 2 MiB border, so it needs two leaf
+// tables. A buffer next to it keeps its own address.
+static void
+__OneToOneMappings(unsigned int options)
+{
+    const uint32_t   requester = __REQUESTER;
+    VTDConnection_t* connection;
+    VTDMapping_t*    low;
+    VTDMapping_t*    crossing;
+    VTDMapping_t*    buffer;
+    VTDSpace_t*      space;
+    VTDUnit_t*       unit;
+
+    unit = VTDModelStartWith(options);
+    __Lock(unit);
+    space = VTDModelSpace(unit);
+    connection = VTDModelConnect(space, &requester, 1);
+
+    low = VTDModelMap(space, 0xE0000, 0xE0000, 4U * 4096U, DMABidirectional);
+    crossing = VTDModelMap(space, 0x7BFFF000, 0x7BFFF000, 2U * 4096U, DMABidirectional);
+    buffer = VTDModelMap(space, 0x7C001000, 0x12345000, 4096, DMABidirectional);
+    __ExpectUnmapped(0xDFFF8);
+    __ExpectMapped(0xE0010, 0xE0000, DMABidirectional);
+    __ExpectMapped(0xE3FF8, 0xE3000, DMABidirectional);
+    __ExpectUnmapped(0xE4000);
+    __ExpectUnmapped(0x7BFFEFF8);
+    __ExpectMapped(0x7BFFF010, 0x7BFFF000, DMABidirectional);
+    __ExpectMapped(0x7C000FF8, 0x7C000000, DMABidirectional);
+    __ExpectMapped(0x7C001010, 0x12345000, DMABidirectional);
+
+    VTDModelUnmap(space, crossing);
+    __ExpectUnmapped(0x7BFFF010);
+    __ExpectUnmapped(0x7C000FF8);
+    __ExpectMapped(0xE0010, 0xE0000, DMABidirectional);
+    __ExpectMapped(0x7C001010, 0x12345000, DMABidirectional);
+
+    VTDModelUnmap(space, buffer);
+    VTDModelUnmap(space, low);
+    VTDModelDisconnect(space, connection);
+    VTDSpaceDestroy(unit, space);
+    __Unlock(unit);
+    assert(VTDUnitDestroy(&unit) == OS_EOK);
+    VTDModelEnd();
+}
+
 // The highest page below the address limit can be mapped, and an address
 // above the width of the context entry gets reason 4. The context entry
 // carries the width of the unit's tables.
@@ -458,6 +505,7 @@ VTDTableTests(void)
         __FormatEncodings(options[i]);
         __AddressWidths(options[i]);
         __CachingModeMisses(options[i]);
+        __OneToOneMappings(options[i]);
         for (size_t j = 0; j < sizeof(directions) / sizeof(directions[0]); j++) {
             __Mappings(directions[j], options[i]);
         }

@@ -14,7 +14,8 @@
 //   - A slot is never sent to the controller while its last transfer has no
 //     result yet.
 //
-// The cases are in usb_cdc_cases.inc.
+// The cases are in usb_cdc_cases.inc. usb_cdc_removal_test.c includes this file
+// and runs the driver as several jobs.
 #include <ctt_driver_service_server.h>
 #include <ctt_usbhost_service_client.h>
 #include <ddk/bufferpool.h>
@@ -30,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../modules/eth/usb-cdc/usb-cdc.h"
 
@@ -50,6 +52,7 @@
 oserr_t OnLoad(void);
 void    OnUnload(void);
 oserr_t OnEvent(struct ioset_event* event);
+oserr_t OnDeviceRemove(uuid_t deviceId, enum DeviceRemoveReason reason);
 
 gracht_protocol_t ctt_driver_server_protocol;
 
@@ -102,6 +105,18 @@ static int            g_workerWaits;
 static unsigned       g_workerPasses;
 static int            g_jobSleeps;
 static bool           g_failDeadline;
+static int            g_poolCleanups;
+// The monotonic clock, how often the driver read it, and a clock that fails.
+static uint64_t       g_nowUs;
+static int            g_clockReads;
+static bool           g_failClock;
+
+// Set by the test with jobs. A request that waits for its answer lets another
+// job run, a job that finds the adapter lock taken waits for it, and the lock is
+// handed to the next job that waits. g_onUnlock returns whether there was one.
+static void (*g_onHostWait)(void);
+static void (*g_onLockBusy)(void);
+static bool (*g_onUnlock)(void);
 
 void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
 void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
@@ -162,12 +177,30 @@ usched_deadline_after_us(
     uint64_t         microseconds,
     struct timespec* until)
 {
-    CHECK(microseconds == 1000000);
+    // The regular pass of the worker, and the fault of a pulled adapter.
+    CHECK(microseconds == 1000000 || microseconds == 5000000);
     if (g_failDeadline) {
         return -1;
     }
-    memset(until, 0, sizeof(*until));
+    microseconds += g_nowUs;
+    until->tv_sec = (time_t)(microseconds / 1000000);
+    until->tv_nsec = (long)(microseconds % 1000000) * 1000;
     return 0;
+}
+
+int
+timespec_get(
+    struct timespec* time,
+    int              base)
+{
+    CHECK(base == TIME_MONOTONIC);
+    g_clockReads++;
+    if (g_failClock) {
+        return 0;
+    }
+    time->tv_sec = (time_t)(g_nowUs / 1000000);
+    time->tv_nsec = (long)(g_nowUs % 1000000) * 1000;
+    return base;
 }
 
 uuid_t
@@ -315,6 +348,8 @@ static struct {
     struct EthernetRegistrationConfig Config;
     uint8_t                           Mac[6];
     oserr_t                           RegisterStatus;
+    // The error of the next cleanup when a pool cannot be released.
+    oserr_t                           ReleaseStatus;
     // Whether the session has queues, which is when EthernetPoll polls.
     bool                              QueuesPrepared;
     bool                              NoReceivePool;
@@ -340,6 +375,11 @@ EthernetLock(void)
     // loop job, so that job must never wait for the adapter lock.
     CHECK(!g_onEventLoop);
     CHECK(g_eventsLockDepth == 0);
+    if (g_ethernet.LockDepth != 0 && g_onLockBusy != NULL) {
+        g_onLockBusy();
+        CHECK(g_ethernet.LockDepth == 1);
+        return;
+    }
     CHECK(g_ethernet.LockDepth == 0);
     g_ethernet.LockDepth++;
 }
@@ -348,6 +388,9 @@ void
 EthernetUnlock(void)
 {
     CHECK(g_ethernet.LockDepth == 1);
+    if (g_onUnlock != NULL && g_onUnlock()) {
+        return;
+    }
     g_ethernet.LockDepth--;
 }
 
@@ -401,6 +444,11 @@ EthernetCleanup(
             return status;
         }
         g_ethernet.QueuesPrepared = false;
+    }
+    if (g_ethernet.ReleaseStatus != OS_EOK) {
+        status = g_ethernet.ReleaseStatus;
+        g_ethernet.ReleaseStatus = OS_EOK;
+        return status;
     }
     device->Common = NULL;
     g_ethernet.Device = NULL;
@@ -558,6 +606,14 @@ struct HostPipe {
     uint32_t                    ResultDuringFlush;
 };
 
+// An event of the periodic transfer. The report, or NULL for none, goes to the
+// start of the buffer.
+struct HostEvent {
+    enum ctt_usb_transfer_status Status;
+    const uint8_t*               Report;
+    size_t                       ReportLength;
+};
+
 static struct {
     struct HostPipe      In;
     struct HostPipe      Out;
@@ -598,6 +654,10 @@ static struct {
     // A report the adapter sends before the answer to the queue request.
     const uint8_t*       EarlyReport;
     size_t               EarlyReportLength;
+    // Events that arrive before the answer to the next endpoint reset and to
+    // the next restart of the periodic transfer. NULL for none.
+    const struct HostEvent* DuringEndpointReset;
+    const struct HostEvent* DuringPeriodicReset;
     uint8_t*             Buffer;
     size_t               BufferLength;
     int                  BufferFrees;
@@ -616,6 +676,9 @@ __HostRequest(
     CHECK(!waits || !g_onEventLoop);
     CHECK(g_host.CallCount < HOST_LOG_MAX);
     g_host.Calls[g_host.CallCount++] = call;
+    if (waits && g_onHostWait != NULL) {
+        g_onHostWait();
+    }
 }
 
 // Uses a status that was set for the next call, and clears it.
@@ -629,8 +692,27 @@ __TakeStatus(
     return value;
 }
 
+// Delivers an event that was set for the next call, and clears it.
+static void
+__TakeEvent(
+    _In_ const struct HostEvent** event)
+{
+    const struct HostEvent* value = *event;
+
+    *event = NULL;
+    if (value == NULL) {
+        return;
+    }
+    if (value->Report != NULL) {
+        memcpy(g_host.Buffer, value->Report, value->ReportLength);
+    }
+    g_onEventLoop = true;
+    g_usbhostEvents->transfer_status(GetGrachtClient(), NULL, TEST_TRANSFER, value->Status, 0);
+    g_onEventLoop = false;
+}
+
 oserr_t __wrap_UsbInitialize(void) { return OS_EOK; }
-void __wrap_UsbCleanup(void) { }
+void __wrap_UsbCleanup(void) { g_poolCleanups++; }
 BufferPool_t* __wrap_UsbRetrievePool(void) { return (BufferPool_t*)0xB0; }
 
 oserr_t
@@ -707,6 +789,7 @@ __wrap_UsbTransferResetPeriodic(
     __HostRequest(HOST_RESET_PERIODIC, true);
     CHECK(transferId == TEST_TRANSFER);
     g_host.PeriodicResets++;
+    __TakeEvent(&g_host.DuringPeriodicReset);
     return __TakeStatus(&g_host.PeriodicResetStatus);
 }
 
@@ -880,6 +963,7 @@ __wrap_UsbEndpointReset(
     __HostRequest(HOST_ENDPOINT_RESET, true);
     g_host.EndpointResets++;
     g_host.ResetEndpoint = endpointAddress;
+    __TakeEvent(&g_host.DuringEndpointReset);
     return __TakeStatus(&g_host.EndpointResetStatus);
 }
 
@@ -924,10 +1008,14 @@ __wrap_UsbGetConfigDescriptorBytes(
     _Out_ uint8_t**             bytesOut,
     _Out_ uint16_t*             lengthOut)
 {
-    enum USBTransferCode code = __TakeCode(&g_host.ConfigurationCode);
+    enum USBTransferCode code;
     (void)deviceContext;
 
     CHECK(g_eventsLockDepth == 0 && !g_onEventLoop);
+    if (g_onHostWait != NULL) {
+        g_onHostWait();
+    }
+    code = __TakeCode(&g_host.ConfigurationCode);
     *bytesOut = NULL;
     *lengthOut = 0;
     g_host.ConfigurationIndex = configurationIndex;
@@ -964,10 +1052,14 @@ __wrap_UsbGetStringDescriptor(
     _In_  size_t                stringIndex,
     _Out_ mstring_t**           stringOut)
 {
-    enum USBTransferCode code = __TakeCode(&g_host.MacCode);
+    enum USBTransferCode code;
     (void)deviceContext;
 
     CHECK(g_eventsLockDepth == 0 && !g_onEventLoop && languageId == USB_LANGUAGE_ENGLISH);
+    if (g_onHostWait != NULL) {
+        g_onHostWait();
+    }
+    code = __TakeCode(&g_host.MacCode);
     *stringOut = NULL;
     g_host.MacIndex = (uint8_t)stringIndex;
     if (code != USBTRANSFERCODE_SUCCESS) {
@@ -998,6 +1090,7 @@ __wrap_UsbClearFeature(
 
 #include "usb_cdc_cases.inc"
 
+#ifndef USB_CDC_REMOVAL_TEST
 int
 main(void)
 {
@@ -1011,8 +1104,12 @@ main(void)
     __TestEndpointErrors();
     __TestStop();
     __TestPulled();
+    __TestPullFoundByRequest();
+    __TestGoneFault();
+    __TestRemoved();
     __TestLink();
     __TestModule();
     puts("USB CDC tests passed");
     return 0;
 }
+#endif

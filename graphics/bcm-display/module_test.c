@@ -4,13 +4,16 @@
  * Host tests compiling modules/graphics/bcm-display/module platform.c,
  * service.c and interrupt.c unchanged against the stand-ins of
  * module_host.c. Covers the order of the start and the stop, what a failure
- * before and after the firmware stop leaves behind, the report of a display
+ * before and after the firmware stop leaves behind, the hot plug lines and their
+ * fast handler, the report of a display
  * list the scaler does not take with its two register readings, and the count
  * of frame interrupts since the output start.
  */
 
 #include <assert.h>
+#include <ddk/devices/resources.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "module_host.h"
 
@@ -38,13 +41,13 @@ __NoDisplayWritesBefore(int end)
 
 // Checks what a stop must leave: every step undone, each node that was
 // prepared sent DeviceStop exactly once and no stop refused, the DMA context
-// closed and the interrupt line freed before the first DeviceStop.
+// closed and every interrupt line freed before the first DeviceStop.
 static bool
 __FullyStopped(const struct BcmDisplayDevice* device)
 {
     int firstStop = ModuleHostFind(HostSetStageStop, 0);
     int dmaClose = ModuleHostFind(HostDmaClose, 0);
-    int lineDestroy = ModuleHostFind(HostInterruptDestroy, 0);
+    int lineDestroy = ModuleHostFindLast(HostInterruptDestroy);
 
     if (device->StartStep != BcmDisplayStartNone || device->PreparedNodeCount != 0 || device->Hw != NULL) {
         return false;
@@ -104,7 +107,7 @@ __TestStartAndStopOrder(void)
     assert(ModuleHostFind(HostHwDisableOutput, 0) >= 0);
     assert(ModuleHostFind(HostHwDisableOutput, 0) < ModuleHostFind(HostInterruptDestroy, 0));
     assert(ModuleHostFind(HostDmaClose, 0) < firstStop);
-    assert(ModuleHostFind(HostInterruptDestroy, 0) < firstStop);
+    assert(ModuleHostFindLast(HostInterruptDestroy) < firstStop);
     for (uint32_t i = 0; i < BcmDisplayNodeCount; i++) {
         assert(ModuleHostCount(HostSetStageStop, true, g_nodeIds[i]) == 1U);
     }
@@ -272,6 +275,240 @@ __TestStopRetryStopsEachNodeOnce(void)
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// The hot plug lines (interrupt.c).
+
+#define __PI4_CONNECTED 4U
+#define __PI4_REMOVED   5U
+
+// Both lines are found by name, and are on when the start is done.
+static void
+__TestHotplugLinesByName(void)
+{
+    static const struct {
+        enum ModuleHostTree Tree;
+        enum BcmDisplaySoC  SoC;
+        uint32_t            Connected;
+        uint32_t            Removed;
+        const char*         Line;
+    } boards[] = {
+        { HostTreePi4, BcmDisplaySoCBcm2711, 4U, 5U, "hpd-connected is interrupt 4 and hpd-removed interrupt 5" },
+        { HostTreePi5, BcmDisplaySoCBcm2712, 3U, 4U, "hpd-connected is interrupt 3 and hpd-removed interrupt 4" }
+    };
+
+    for (size_t i = 0; i < sizeof(boards) / sizeof(boards[0]); i++) {
+        struct BcmDisplayDevice device;
+
+        ModuleHostReset(&device);
+        ModuleHostSetTree(boards[i].Tree);
+        device.SoC = boards[i].SoC;
+        assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+        assert(device.Hotplug.Lines == BcmDisplayHotplugLinesTaken);
+        for (uint32_t entry = 0; entry < 6U; entry++) {
+            bool wanted = entry == boards[i].Connected || entry == boards[i].Removed;
+
+            assert(ModuleHostLineOn(MODULE_HOST_HDMI_ID, entry) == wanted);
+        }
+        assert(ModuleHostLogContains(boards[i].Line) == 1U);
+        assert(ModuleHostLogContains("state is polled") == 0U);
+
+        // Each line has its own counter, and both signal the event of hot plug.
+        assert(ModuleHostDeliver(MODULE_HOST_HDMI_ID, boards[i].Connected));
+        assert(ModuleHostDeliver(MODULE_HOST_HDMI_ID, boards[i].Connected));
+        assert(ModuleHostDeliver(MODULE_HOST_HDMI_ID, boards[i].Removed));
+        assert(ModuleHostTakeSignals(MODULE_HOST_HOTPLUG_EVENT) == 3U);
+        assert(ModuleHostTakeSignals(MODULE_HOST_FRAME_EVENT) == 0U);
+        assert(BcmDisplayHotplugDeliveries(&device, BcmDisplayHotplugLineConnected) == 2U);
+        assert(BcmDisplayHotplugDeliveries(&device, BcmDisplayHotplugLineRemoved) == 1U);
+        assert(BcmDisplayHotplugDeliveries(&device, BcmDisplayHotplugLineConnected) == 0U);
+        assert(BcmDisplayInterruptTake(&device) == 0U);
+        assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+        assert(__FullyStopped(&device));
+        ModuleHostDestroy(&device);
+    }
+}
+
+// The order of the start: the lines come on after the firmware stop and before the
+// display is touched, so an interrupt that the start itself raises is counted.
+static void
+__TestHotplugLinesInTheStart(void)
+{
+    struct BcmDisplayDevice device;
+
+    ModuleHostReset(&device);
+    assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+    assert(ModuleHostFind(HostFirmwareNode, 0) > ModuleHostFind(HostStopFirmware, 0));
+    assert(ModuleHostFindLast(HostInterruptEnable) < ModuleHostFind(HostHwDisableBootPipeline, 0));
+
+    // The stop turns the output off first, then frees the lines.
+    assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+    assert(ModuleHostFind(HostHwDisableOutput, 0) < ModuleHostFind(HostInterruptDestroy, 0));
+    assert(ModuleHostCount(HostInterruptDestroy, true, MODULE_HOST_LINE(MODULE_HOST_HDMI_ID, __PI4_CONNECTED)) == 1U);
+    assert(ModuleHostCount(HostInterruptDestroy, true, MODULE_HOST_LINE(MODULE_HOST_HDMI_ID, __PI4_REMOVED)) == 1U);
+
+    // A later start takes them again.
+    assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+    assert(ModuleHostLineOn(MODULE_HOST_HDMI_ID, __PI4_CONNECTED));
+    assert(ModuleHostLineOn(MODULE_HOST_HDMI_ID, __PI4_REMOVED));
+    assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+    ModuleHostDestroy(&device);
+
+    // A line that cannot be freed keeps HDMI0 prepared, and the next stop goes on. The
+    // other line is freed all the same.
+    ModuleHostReset(&device);
+    assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+    ModuleHostFailCall(HostInterruptDestroy, ModuleHostCount(HostInterruptDestroy, false, 0) + 1U, OS_ETIMEOUT);
+    assert(BcmDisplayPlatformStop(&device) == OS_ETIMEOUT);
+    assert(device.StartStep == BcmDisplayStartHotplugLines && device.PreparedNodeCount == BcmDisplayNodeCount);
+    assert(ModuleHostLineHeld(MODULE_HOST_HDMI_ID, __PI4_CONNECTED));
+    assert(!ModuleHostLineHeld(MODULE_HOST_HDMI_ID, __PI4_REMOVED));
+    assert(ModuleHostLogContains("freeing hot plug line hpd-connected failed") == 1U);
+    assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+    assert(__FullyStopped(&device));
+    ModuleHostDestroy(&device);
+}
+
+// Names that do not give both lines. The start succeeds, one warning names each line
+// that is missing, and no other interrupt of the node is taken.
+static void
+__TestHotplugNames(void)
+{
+    static const char noRemoved[] = "cec-tx\0cec-rx\0hpd-connected";
+    static const char twice[] = "hpd-connected\0hpd-removed\0hpd-connected";
+    static const char past[] = "a\0b\0c\0d\0e\0f\0hpd-connected\0hpd-removed";
+    static const struct {
+        const char* Names;
+        size_t      Length;
+        uint32_t    Warnings;
+        int         Held;
+    } cases[] = {
+        { noRemoved, sizeof(noRemoved), 1U, 2 },
+        { twice, sizeof(twice), 1U, 1 },
+        { NULL, 0, 2U, -1 },
+        // The names end after the interrupts of the node.
+        { past, sizeof(past), 2U, -1 },
+        // The last name has no end.
+        { noRemoved, sizeof(noRemoved) - 1U, 2U, -1 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct BcmDisplayDevice device;
+
+        ModuleHostReset(&device);
+        ModuleHostSetInterruptNames(cases[i].Names, cases[i].Length);
+        assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+        assert(device.StartStep == BcmDisplayStartHardwareInit);
+        assert(device.Hotplug.Lines == BcmDisplayHotplugLinesMissing);
+        assert(ModuleHostLogContains("the state is polled") == cases[i].Warnings);
+        for (uint32_t entry = 0; entry < 6U; entry++) {
+            assert(ModuleHostLineOn(MODULE_HOST_HDMI_ID, entry) == ((int)entry == cases[i].Held));
+        }
+        assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+        assert(__FullyStopped(&device));
+        ModuleHostDestroy(&device);
+    }
+}
+
+// A line that fails half way is given back, and nothing of it stays.
+static void
+__TestHotplugLineFailures(void)
+{
+    // The first call of each kind is that of the frame interrupt. The name is the
+    // warning.
+    static const struct __FailPoint points[] = {
+        { "selecting hot plug line hpd-connected failed", HostInterruptSelect, 2 },
+        { "reserving hot plug line hpd-connected failed", HostInterruptAllocate, 2 },
+        { "setting the event of hot plug line hpd-connected failed", HostInterruptSetDescriptor, 2 },
+        { "setting the handler of hot plug line hpd-connected failed", HostInterruptSetHandler, 2 },
+        { "adding the counters of hot plug line hpd-connected failed", HostInterruptAddMemory, 2 },
+        { "enabling hot plug line hpd-connected failed", HostInterruptEnable, 2 }
+    };
+
+    for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
+        struct BcmDisplayDevice device;
+
+        ModuleHostReset(&device);
+        ModuleHostFailCall(points[i].Call, points[i].Occurrence, OS_EDEVFAULT);
+        assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+        assert(device.Hotplug.Lines == BcmDisplayHotplugLinesMissing);
+        assert(ModuleHostLogContains(points[i].Name) == 1U);
+        assert(ModuleHostLogContains("the state is polled") == 1U);
+        assert(!ModuleHostLineHeld(MODULE_HOST_HDMI_ID, __PI4_CONNECTED));
+        assert(ModuleHostLineOn(MODULE_HOST_HDMI_ID, __PI4_REMOVED));
+        assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+        assert(__FullyStopped(&device));
+        ModuleHostDestroy(&device);
+    }
+}
+
+// The handler answers handled also when the signal fails, and counts the failure. A
+// signal that is already there (OS_EINCOMPLETE) is none.
+static void
+__TestHotplugHandler(void)
+{
+    struct BcmDisplayDevice device;
+
+    ModuleHostReset(&device);
+    assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+    ModuleHostFailCall(HostEventSignal, 1U, OS_EINCOMPLETE);
+    assert(ModuleHostDeliver(MODULE_HOST_HDMI_ID, __PI4_REMOVED));
+    assert(BcmDisplayHotplugDeliveries(&device, BcmDisplayHotplugLineRemoved) == 1U);
+    assert(ModuleHostLogContains("could not signal") == 0U);
+    ModuleHostFailCall(HostEventSignal, 2U, OS_ENOENT);
+    assert(ModuleHostDeliver(MODULE_HOST_HDMI_ID, __PI4_REMOVED));
+    assert(BcmDisplayHotplugDeliveries(&device, BcmDisplayHotplugLineRemoved) == 1U);
+    assert(ModuleHostLogContains("the fast handler of hot plug line hpd-removed could not signal 1 times") == 1U);
+    assert(BcmDisplayHotplugDeliveries(&device, BcmDisplayHotplugLineRemoved) == 0U);
+    assert(ModuleHostLogContains("could not signal") == 1U);
+    assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+    ModuleHostDestroy(&device);
+}
+
+// The stand-ins refuse what libddk and deviced refuse. The tests above rely on it.
+static void
+__TestInterruptStandInsRefuse(void)
+{
+    struct BcmDisplayDevice device;
+    DeviceInterrupt_t       first = { 0 };
+    DeviceInterrupt_t       second = { 0 };
+    Device_t*               hdmi;
+    uint32_t                count;
+
+    ModuleHostReset(&device);
+    hdmi = &device.Nodes[BcmDisplayNodeHdmi0]->Base;
+    DeviceInterruptInitialize(&first, hdmi);
+    DeviceInterruptInitialize(&second, hdmi);
+
+    // A node that is not prepared, and an entry past the list.
+    assert(DeviceInterruptSelectSource(&first, 4U) == OS_EOK);
+    assert(DeviceInterruptAllocate(&first, 1U, 1U, &count) == OS_EBUSY);
+    assert(DeviceSetStage(hdmi->Id, DevicePrepare) == OS_EOK);
+    assert(DeviceInterruptSelectSource(&second, 6U) == OS_EOK);
+    assert(DeviceInterruptAllocate(&second, 1U, 1U, &count) == OS_ENOTSUPPORTED);
+
+    // One object holds one line, and one line has one object.
+    assert(DeviceInterruptAllocate(&first, 1U, 1U, &count) == OS_EOK && count == 1U);
+    assert(DeviceInterruptSelectSource(&first, 5U) == OS_EBUSY);
+    assert(DeviceInterruptAllocate(&first, 1U, 1U, &count) == OS_EBUSY);
+    assert(DeviceInterruptSelectSource(&second, 4U) == OS_EOK);
+    assert(DeviceInterruptAllocate(&second, 1U, 1U, &count) == OS_EBUSY);
+
+    // No line goes on without a handler, and one that is on is not changed.
+    assert(DeviceInterruptEnable(&first) == OS_EINVALPARAMS);
+    assert(!ModuleHostDeliver(hdmi->Id, 4U));
+    assert(DeviceInterruptSetHandler(&first, 0U, BcmDisplayHotplugFastInterrupt) == OS_EOK);
+    assert(DeviceInterruptEnable(&first) == OS_EOK);
+    assert(DeviceInterruptSetDescriptor(&first, 0U, 6) == OS_EBUSY);
+
+    // The node stays while one of its lines is held, on or off.
+    assert(DeviceSetStage(hdmi->Id, DeviceStop) == OS_EBUSY);
+    assert(DeviceInterruptDisable(&first) == OS_EOK);
+    assert(DeviceSetStage(hdmi->Id, DeviceStop) == OS_EBUSY);
+    assert(DeviceInterruptDestroy(&first) == OS_EOK);
+    assert(DeviceSetStage(hdmi->Id, DeviceStop) == OS_EOK);
+    ModuleHostDestroy(&device);
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // service.c
 
 #define __MS(ms) ((uint64_t)(ms) * UINT64_C(1000000))
@@ -404,26 +641,27 @@ __TestUntakenListIsReported(void)
 }
 
 // The service starts the output with a full description of its one mode and
-// keeps the timing for as long as the output is on.
+// keeps it for as long as the output is on.
 static void
 __TestActiveModeIsKept(void)
 {
-    static const struct BcmDisplayTiming none = { 0 };
-    struct BcmDisplayDevice              device;
-    const struct BcmDisplayTiming*       fixed = BcmDisplayFixedMode1080p60();
-    const struct BcmDisplayTiming*       active = &device.Output.ActiveMode;
-    const struct BcmDisplayOutputMode*   mode = ModuleHostEnableMode();
-    const struct DisplayBackend*         backend;
-    struct DisplayMode                   described;
+    static const struct BcmDisplayOutputMode none = { 0 };
+    struct BcmDisplayDevice                  device;
+    const struct BcmDisplayTiming*           fixed = BcmDisplayFixedMode1080p60();
+    const struct BcmDisplayOutputMode*       kept = &device.Output.ActiveMode;
+    const struct BcmDisplayTiming*           active = &kept->Timing;
+    const struct BcmDisplayOutputMode*       mode = ModuleHostEnableMode();
+    const struct DisplayBackend*             backend;
+    struct DisplayMode                       described;
 
     __ServiceSetUp(&device);
     backend = ModuleHostDisplayBackend();
-    assert(memcmp(active, &none, sizeof(none)) == 0);
+    assert(memcmp(kept, &none, sizeof(none)) == 0);
 
     // A failed start leaves no active mode.
     ModuleHostFailCall(HostHwEnableOutput, 1, OS_EDEVFAULT);
     assert(__Show(&device, true, 1U) == OS_EDEVFAULT);
-    assert(memcmp(active, &none, sizeof(none)) == 0);
+    assert(memcmp(kept, &none, sizeof(none)) == 0);
     assert(device.Output.FrameWatch == BcmDisplayFramesOff);
 
     assert(__Show(&device, true, 2U) == OS_EOK);
@@ -435,19 +673,20 @@ __TestActiveModeIsKept(void)
     assert(active->VSyncWidth == 5U && active->VBackPorch == 36U && active->PixelClockHz == 148500000ULL);
     assert(active->RefreshMillihertz == 60000U && active->Vic == 16U && active->HdmiVideoCode == 0U);
     assert(active->Shape == BcmDisplayShape16To9 && active->HSyncPositive && active->VSyncPositive);
+    assert(kept->Signal == BcmDisplaySignalHdmi && !kept->VendorPacket);
 
-    // The mode that clients see is the fixed one.
+    // Without a detection the mode that clients see is the fixed one.
     assert(backend->Ops->DescribeMode(backend->Device, 0U, 0U, &described) == OS_EOK);
     assert(described.Width == 1920U && described.Height == 1080U && described.RefreshRate == 60000U);
 
     // A failed stop leaves the output on, with its mode. A stop clears it.
-    ModuleHostSetActiveList(BCM_DISPLAY_DLIST_SLOT_0);
+    ModuleHostSetActiveList(device.Output.PendingSlotWord);
     BcmDisplayServiceStep(&device, __MS(1000));
     ModuleHostFailCall(HostHwDisableOutput, 1, OS_ETIMEOUT);
     assert(backend->Ops->Apply(backend->Device, 0U, NULL, 3U) == OS_ETIMEOUT);
     assert(active->HActive == 1920U);
     assert(backend->Ops->Apply(backend->Device, 0U, NULL, 4U) == OS_EOK);
-    assert(memcmp(active, &none, sizeof(none)) == 0);
+    assert(memcmp(kept, &none, sizeof(none)) == 0);
     ModuleHostDestroy(&device);
 }
 
@@ -456,7 +695,7 @@ __TestActiveModeIsKept(void)
 static void
 __CheckNoActiveMode(const struct BcmDisplayDevice* device)
 {
-    static const struct BcmDisplayTiming none = { 0 };
+    static const struct BcmDisplayOutputMode none = { 0 };
 
     assert(memcmp(&device->Output.ActiveMode, &none, sizeof(none)) == 0);
     assert(device->Output.FrameWatch == BcmDisplayFramesOff);
@@ -472,9 +711,9 @@ __StartAt24Hz(struct BcmDisplayDevice* device, uint64_t sequence, bool taken)
 {
     ModuleHostSetActiveList(0U);
     assert(__Show(device, true, sequence) == OS_EOK);
-    assert(device->Output.ActiveMode.HActive == 1920U && device->Output.ActiveMode.VActive == 1080U);
-    assert(device->Output.ActiveMode.RefreshMillihertz == 60000U);
-    device->Output.ActiveMode.RefreshMillihertz = 24000U;
+    assert(device->Output.ActiveMode.Timing.HActive == 1920U && device->Output.ActiveMode.Timing.VActive == 1080U);
+    assert(device->Output.ActiveMode.Timing.RefreshMillihertz == 60000U);
+    device->Output.ActiveMode.Timing.RefreshMillihertz = 24000U;
     assert(BcmDisplayServiceFramesNs(device, BCM_DISPLAY_POLL_FRAMES) == __MS(41));
     if (taken) {
         ModuleHostSetActiveList(device->Output.PendingSlotWord);
@@ -510,7 +749,7 @@ __TestNoModeIsLeftBehind(void)
     // on with its mode, and the next try turns it off.
     __StartAt24Hz(&device, 4U, false);
     assert(backend->Ops->Apply(backend->Device, 0U, NULL, 5U) == OS_EBUSY);
-    assert(device.Output.ActiveMode.RefreshMillihertz == 24000U);
+    assert(device.Output.ActiveMode.Timing.RefreshMillihertz == 24000U);
     ModuleHostSetActiveList(device.Output.PendingSlotWord);
     BcmDisplayServiceStep(&device, __MS(1200));
     assert(backend->Ops->Apply(backend->Device, 0U, NULL, 5U) == OS_EOK);
@@ -554,7 +793,7 @@ __TestLooksFollowTheMode(void)
         ModuleHostSetActiveList(0U);
         assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_POLL_FRAMES) == __MS(16));
         assert(__Show(&device, true, 1U) == OS_EOK);
-        device.Output.ActiveMode.RefreshMillihertz = times[i].RefreshMillihertz;
+        device.Output.ActiveMode.Timing.RefreshMillihertz = times[i].RefreshMillihertz;
         assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_POLL_FRAMES) == __MS(times[i].PollMs));
 
         BcmDisplayServiceStep(&device, start);
@@ -640,6 +879,531 @@ __TestFrameInterruptsAreCounted(void)
     ModuleHostDestroy(&device);
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// service.c: the list of modes and the switch from one mode to another
+
+static oserr_t
+__ApplyMode(struct BcmDisplayDevice* device, uint32_t index, uint32_t width, uint32_t height, uint64_t sequence)
+{
+    static struct BcmDisplayImage image = { .DeviceAddress = 0x10000000ULL };
+    struct DisplayImageDescription description = {
+        .Format = DisplayFormatXrgb8888, .Width = width, .Height = height, .Stride = width * 4U
+    };
+    struct DisplayScanout          scanout = { .ModeIndex = index, .Storage = &image, .Description = &description };
+    const struct DisplayBackend*   backend = ModuleHostDisplayBackend();
+
+    (void)device;
+    return backend->Ops->Apply(backend->Device, 0U, &scanout, sequence);
+}
+
+// Applies a mode of the kept list with a picture of its size.
+static oserr_t
+__ApplyListed(struct BcmDisplayDevice* device, uint32_t index, uint64_t sequence)
+{
+    const struct BcmDisplayTiming* timing = &device->Detection->Modes[index].Timing;
+
+    return __ApplyMode(device, index, timing->HActive, timing->VActive, sequence);
+}
+
+// Lets the scaler take the pending list, and the worker see it.
+static void
+__TakePending(struct BcmDisplayDevice* device, uint64_t now)
+{
+    uint64_t sequence = device->Output.PendingSequence;
+
+    assert(device->Output.PendingAction == BcmDisplayPendingScanout);
+    ModuleHostSetActiveList(device->Output.PendingSlotWord);
+    BcmDisplayServiceStep(device, now);
+    assert(device->Output.PendingAction == BcmDisplayPendingNone);
+    assert(ModuleHostCount(HostListTaken, true, sequence) == 1U);
+}
+
+static void
+__SetUpModes(struct BcmDisplayDevice* device, enum BcmDisplaySignal signal, bool vendorPacket)
+{
+    ModuleHostReset(device);
+    ModuleHostKeepModes(device, signal, vendorPacket);
+    assert(BcmDisplayBcm2711Create(&(struct BcmDisplayHwConfig) { 0 }, &device->Hw) == OS_EOK);
+    assert(BcmDisplayServiceStart(device, 1U) == OS_EOK);
+}
+
+// The output and its modes are described from the kept detection, without a call
+// into the hardware layer.
+static void
+__TestListIsDescribed(void)
+{
+    static const struct {
+        enum BcmDisplayMonitorState Monitor;
+        enum DisplayOutputState     Output;
+    } states[] = {
+        { BcmDisplayMonitorConnected, DisplayOutputConnected },
+        { BcmDisplayMonitorAbsent, DisplayOutputDisconnected },
+        { BcmDisplayMonitorUnknown, DisplayOutputUnknown }
+    };
+    struct BcmDisplayDevice      device;
+    const struct DisplayBackend* backend;
+    struct DisplayOutputInfo     info;
+    struct DisplayMode           mode;
+    uint32_t                     calls;
+
+    __SetUpModes(&device, BcmDisplaySignalHdmi, true);
+    backend = ModuleHostDisplayBackend();
+    assert(ModuleHostLogContains("bcm-display: mode list 7 has 4 modes, driven as HDMI with the vendor packet. "
+                                 "Mode 0 is 1920x1080 @ 60000 mHz") == 1U);
+    (void)ModuleHostEvents(&calls);
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        device.Detection->Hotplug.State = states[i].Monitor;
+        assert(backend->Ops->DescribeOutput(backend->Device, 0U, &info) == OS_EOK);
+        assert(info.State == states[i].Output && info.ModeCount == 4U && info.ListNumber == 7U);
+    }
+    assert(backend->Ops->DescribeOutput(backend->Device, 1U, &info) == OS_ENOENT);
+    for (uint32_t i = 0; i < 4U; i++) {
+        const struct BcmDisplayTiming* timing = &device.Detection->Modes[i].Timing;
+
+        assert(backend->Ops->DescribeMode(backend->Device, 0U, i, &mode) == OS_EOK);
+        assert(mode.Width == timing->HActive && mode.Height == timing->VActive);
+        assert(mode.RefreshRate == timing->RefreshMillihertz);
+        assert(mode.Flags == (i == MODULE_HOST_MODE_1080P24 ? DISPLAY_MODE_PREFERRED : 0U));
+    }
+    assert(backend->Ops->DescribeMode(backend->Device, 0U, 4U, &mode) == OS_ENOENT);
+    assert(backend->Ops->DescribeMode(backend->Device, 1U, 0U, &mode) == OS_ENOENT);
+    assert(ModuleHostEvents(&calls) != NULL && ModuleHostCount(HostHwReadHotplug, false, 0) == 0U);
+    ModuleHostDestroy(&device);
+
+    // Nothing is kept: one mode, the fixed one, driven as before the detection
+    // existed. The log says so once.
+    __ServiceSetUp(&device);
+    backend = ModuleHostDisplayBackend();
+    assert(ModuleHostLogContains("the only mode is 1920x1080 @ 60 Hz") == 1U);
+    assert(backend->Ops->DescribeOutput(backend->Device, 0U, &info) == OS_EOK);
+    assert(info.State == DisplayOutputUnknown && info.ModeCount == 1U && info.ListNumber == 1U);
+    assert(backend->Ops->DescribeMode(backend->Device, 0U, 0U, &mode) == OS_EOK);
+    assert(mode.Width == 1920U && mode.Height == 1080U && mode.RefreshRate == 60000U && mode.Flags == 0U);
+    assert(backend->Ops->DescribeMode(backend->Device, 0U, 1U, &mode) == OS_ENOENT);
+    assert(__ApplyMode(&device, 1U, 1920U, 1080U, 1U) == OS_ENOENT);
+    assert(__ApplyMode(&device, 0U, 1920U, 1080U, 1U) == OS_EOK);
+    assert(ModuleHostEnableMode()->Signal == BcmDisplaySignalHdmi && !ModuleHostEnableMode()->VendorPacket);
+    assert(ModuleHostLogContains("the only mode is 1920x1080 @ 60 Hz") == 1U);
+    ModuleHostDestroy(&device);
+}
+
+// A mode index outside the list reaches neither a timing nor the hardware.
+static void
+__TestIndexOutsideTheList(void)
+{
+    static const uint32_t   indexes[] = { 4U, 5U, EDID_MAX_MODES, UINT32_MAX };
+    struct BcmDisplayDevice device;
+
+    __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+
+    // Another list left a mode behind the last one of this list.
+    device.Detection->Modes[4] = device.Detection->Modes[0];
+    for (size_t i = 0; i < sizeof(indexes) / sizeof(indexes[0]); i++) {
+        assert(__ApplyMode(&device, indexes[i], 1920U, 1080U, 1U) == OS_ENOENT);
+    }
+    assert(ModuleHostCount(HostStorageBeginUse, false, 0) == 0U);
+    assert(ModuleHostCount(HostHwEnableOutput, false, 0) == 0U);
+    ModuleHostDestroy(&device);
+}
+
+// The hardware layer gets the timing, the signal and the vendor packet of the list.
+static void
+__TestModeIsPassedOn(void)
+{
+    static const struct {
+        enum BcmDisplaySignal Signal;
+        bool                  VendorPacket;
+        const char*           Line;
+    } cases[] = {
+        { BcmDisplaySignalDvi, false, "starting the output in 3840x2160 @ 30000 mHz, 297000 kHz, DVI" },
+        { BcmDisplaySignalHdmi, false, "starting the output in 3840x2160 @ 30000 mHz, 297000 kHz, HDMI" },
+        { BcmDisplaySignalHdmi, true,
+          "starting the output in 3840x2160 @ 30000 mHz, 297000 kHz, HDMI with the vendor packet" }
+    };
+    const struct BcmDisplayOutputMode* mode = ModuleHostEnableMode();
+    struct BcmDisplayDevice            device;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        __SetUpModes(&device, cases[i].Signal, cases[i].VendorPacket);
+        assert(__ApplyListed(&device, MODULE_HOST_MODE_2160P30, 1U) == OS_EOK);
+        assert(mode->Signal == cases[i].Signal && mode->VendorPacket == cases[i].VendorPacket);
+        assert(mode->Timing.HActive == 3840U && mode->Timing.HFrontPorch == 176U && mode->Timing.HSyncWidth == 88U);
+        assert(mode->Timing.VActive == 2160U && mode->Timing.VBackPorch == 72U);
+        assert(mode->Timing.PixelClockHz == 297000000U && mode->Timing.HdmiVideoCode == 1U && mode->Timing.Vic == 0U);
+        assert(ModuleHostLogContains(cases[i].Line) == 1U);
+        ModuleHostDestroy(&device);
+    }
+}
+
+// From every mode to every mode. The mode that is on gets a present, and any other
+// a stop and a start.
+static void
+__TestEverySwitch(void)
+{
+    struct BcmDisplayDevice device;
+
+    for (uint32_t from = 0; from < MODULE_HOST_MODES; from++) {
+        for (uint32_t to = 0; to < MODULE_HOST_MODES; to++) {
+            uint32_t stops;
+            uint32_t starts;
+            uint32_t presents;
+
+            __SetUpModes(&device, BcmDisplaySignalHdmi, true);
+            assert(__ApplyListed(&device, from, 1U) == OS_EOK);
+            assert(ModuleHostCount(HostHwDisableOutput, false, 0) == 0U);
+            __TakePending(&device, __MS(1000));
+
+            stops = ModuleHostCount(HostHwDisableOutput, false, 0);
+            starts = ModuleHostCount(HostHwEnableOutput, false, 0);
+            presents = ModuleHostCount(HostHwPresent, false, 0);
+            assert(__ApplyListed(&device, to, 2U) == OS_EOK);
+            assert(ModuleHostCount(HostHwDisableOutput, false, 0) == stops + (from != to ? 1U : 0U));
+            assert(ModuleHostCount(HostHwEnableOutput, false, 0) == starts + (from != to ? 1U : 0U));
+            assert(ModuleHostCount(HostHwPresent, false, 0) == presents + (from != to ? 0U : 1U));
+            assert(device.Output.ActiveMode.Timing.PixelClockHz == device.Detection->Modes[to].Timing.PixelClockHz);
+            assert(device.Output.ActiveMode.Timing.RefreshMillihertz == device.Detection->Modes[to].Timing.RefreshMillihertz);
+
+            // The scaler may read the old picture until it took the new list.
+            assert(ModuleHostOpenUses() == 2U);
+            __TakePending(&device, __MS(2000));
+            assert(ModuleHostOpenUses() == 1U);
+            assert(ModuleHostCount(HostOutputStopped, false, 0) == 0U);
+            ModuleHostDestroy(&device);
+        }
+    }
+}
+
+/** The fields of a timing, in the order of struct BcmDisplayTiming. */
+enum __TimingField {
+    __FieldHActive = 0,
+    __FieldHFrontPorch,
+    __FieldHSyncWidth,
+    __FieldHBackPorch,
+    __FieldVActive,
+    __FieldVFrontPorch,
+    __FieldVSyncWidth,
+    __FieldVBackPorch,
+    __FieldPixelClock,
+    __FieldRefresh,
+    __FieldVic,
+    __FieldHdmiVideoCode,
+    __FieldShape,
+    __FieldHSyncPositive,
+    __FieldVSyncPositive,
+    __FieldCount
+};
+
+// Changes one field of a timing and leaves the others as they are.
+static void
+__ChangeField(struct BcmDisplayTiming* timing, enum __TimingField field)
+{
+    switch (field) {
+        case __FieldHActive: timing->HActive += 8U; break;
+        case __FieldHFrontPorch: timing->HFrontPorch += 8U; break;
+        case __FieldHSyncWidth: timing->HSyncWidth += 8U; break;
+        case __FieldHBackPorch: timing->HBackPorch += 8U; break;
+        case __FieldVActive: timing->VActive += 8U; break;
+        case __FieldVFrontPorch: timing->VFrontPorch += 1U; break;
+        case __FieldVSyncWidth: timing->VSyncWidth += 1U; break;
+        case __FieldVBackPorch: timing->VBackPorch += 1U; break;
+        case __FieldPixelClock: timing->PixelClockHz -= 148000U; break;
+        case __FieldRefresh: timing->RefreshMillihertz -= 60U; break;
+        case __FieldVic: timing->Vic = 16U; break;
+        case __FieldHdmiVideoCode: timing->HdmiVideoCode = 1U; break;
+        case __FieldShape: timing->Shape = BcmDisplayShapeNone; break;
+        case __FieldHSyncPositive: timing->HSyncPositive = !timing->HSyncPositive; break;
+        case __FieldVSyncPositive: timing->VSyncPositive = !timing->VSyncPositive; break;
+        case __FieldCount: break;
+    }
+}
+
+// Keeps a list of two modes: 1920x1080 at 60 Hz without a video code, and a copy of it
+// for the test to change. Starts the output in the first one.
+static struct BcmDisplayTiming*
+__StartFirstOfTwo(struct BcmDisplayDevice* device)
+{
+    struct BcmDisplayTiming* timings[2];
+
+    __SetUpModes(device, BcmDisplaySignalHdmi, true);
+    device->Detection->ModeCount = 2U;
+    timings[0] = &device->Detection->Modes[0].Timing;
+    timings[1] = &device->Detection->Modes[1].Timing;
+    timings[0]->Vic = 0U;
+    *timings[1] = *timings[0];
+    assert(__ApplyListed(device, 0U, 1U) == OS_EOK);
+    __TakePending(device, __MS(1000));
+    return timings[1];
+}
+
+// Two modes that differ in one field only are two modes, whatever the field is. Each
+// field changes a register or a packet, so the output must be stopped and started.
+static void
+__TestEveryTimingFieldSwitches(void)
+{
+    struct BcmDisplayDevice device;
+
+    for (uint32_t field = 0; field < __FieldCount; field++) {
+        __ChangeField(__StartFirstOfTwo(&device), (enum __TimingField)field);
+        assert(__ApplyListed(&device, 1U, 2U) == OS_EOK);
+        if (ModuleHostCount(HostHwDisableOutput, false, 0) != 1U ||
+            ModuleHostCount(HostHwEnableOutput, false, 0) != 2U || ModuleHostCount(HostHwPresent, false, 0) != 0U) {
+            printf("module_test: a change of timing field %u alone did not switch the mode\n", field);
+            abort();
+        }
+        ModuleHostDestroy(&device);
+    }
+
+    // Two equal modes are the same one.
+    (void)__StartFirstOfTwo(&device);
+    assert(__ApplyListed(&device, 1U, 2U) == OS_EOK);
+    assert(ModuleHostCount(HostHwEnableOutput, false, 0) == 1U && ModuleHostCount(HostHwPresent, false, 0) == 1U);
+    ModuleHostDestroy(&device);
+}
+
+/** A list that takes the place of the first one, and whether its mode needs a start. */
+struct __OtherList {
+    enum BcmDisplaySignal FirstSignal;
+    bool                  FirstPacket;
+    enum BcmDisplaySignal Signal;
+    bool                  Packet;
+    bool                  Starts;
+};
+
+// The timing stays, and the monitor is of another kind. The output starts again for the
+// signal alone and for the vendor packet alone. A list that is new and the same in all
+// three gets a present. The first case is a board that started without a monitor: it has
+// the fallback list, driven as DVI.
+static void
+__TestOtherMonitorSameTiming(void)
+{
+    static const struct __OtherList cases[] = {
+        { BcmDisplaySignalDvi, false, BcmDisplaySignalHdmi, false, true },
+        { BcmDisplaySignalHdmi, false, BcmDisplaySignalDvi, false, true },
+        { BcmDisplaySignalHdmi, false, BcmDisplaySignalHdmi, true, true },
+        { BcmDisplaySignalHdmi, true, BcmDisplaySignalHdmi, false, true },
+        { BcmDisplaySignalHdmi, true, BcmDisplaySignalHdmi, true, false },
+        { BcmDisplaySignalDvi, false, BcmDisplaySignalDvi, false, false }
+    };
+    const struct BcmDisplayOutputMode* started = ModuleHostEnableMode();
+    struct BcmDisplayDevice            device;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct __OtherList* test = &cases[i];
+
+        __SetUpModes(&device, test->FirstSignal, test->FirstPacket);
+        assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 1U) == OS_EOK);
+        __TakePending(&device, __MS(1000));
+
+        // A new list alone does nothing to the output.
+        ModuleHostKeepModes(&device, test->Signal, test->Packet);
+        assert(ModuleHostCount(HostHwDisableOutput, false, 0) == 0U);
+        assert(device.Output.ActiveMode.Signal == test->FirstSignal);
+        assert(device.Output.ActiveMode.VendorPacket == test->FirstPacket);
+
+        assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 2U) == OS_EOK);
+        assert(ModuleHostCount(HostHwDisableOutput, false, 0) == (test->Starts ? 1U : 0U));
+        assert(ModuleHostCount(HostHwEnableOutput, false, 0) == (test->Starts ? 2U : 1U));
+        assert(ModuleHostCount(HostHwPresent, false, 0) == (test->Starts ? 0U : 1U));
+        assert(started->Signal == test->Signal && started->VendorPacket == test->Packet);
+        __TakePending(&device, __MS(2000));
+
+        // The new kind is the kept one now, so the same state again is a present.
+        assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 3U) == OS_EOK);
+        assert(ModuleHostCount(HostHwEnableOutput, false, 0) == (test->Starts ? 2U : 1U));
+        ModuleHostDestroy(&device);
+    }
+}
+
+// A monitor that lists 60 Hz and 59.94 Hz as two detailed timings. Only the clock and
+// the refresh rate differ, and the start gets the new ones.
+static void
+__TestSwitchOfTheClockOnly(void)
+{
+    const struct BcmDisplayTiming* started = &ModuleHostEnableMode()->Timing;
+    struct BcmDisplayTiming*       slower;
+    struct BcmDisplayDevice        device;
+
+    slower = __StartFirstOfTwo(&device);
+    slower->PixelClockHz = 148352000U;
+    slower->RefreshMillihertz = 59940U;
+    assert(started->PixelClockHz == 148500000U && started->RefreshMillihertz == 60000U);
+    assert(__ApplyListed(&device, 1U, 2U) == OS_EOK);
+    assert(ModuleHostCount(HostHwDisableOutput, false, 0) == 1U);
+    assert(ModuleHostCount(HostHwEnableOutput, false, 0) == 2U && ModuleHostCount(HostHwPresent, false, 0) == 0U);
+    assert(started->PixelClockHz == 148352000U && started->RefreshMillihertz == 59940U);
+    assert(device.Output.ActiveMode.Timing.PixelClockHz == 148352000U);
+    ModuleHostDestroy(&device);
+}
+
+// The looks at an untaken list, the poll and the frame count belong to the new
+// mode after a switch.
+static void
+__TestTimesAfterASwitch(void)
+{
+    struct BcmDisplayDevice device;
+    const uint64_t          start = __MS(5000);
+
+    __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_1080P60, 1U) == OS_EOK);
+    atomic_store(&device.InterruptShared.FrameCount, 3U);
+    __TakePending(&device, __MS(1000));
+    assert(device.Output.FramesSinceStart == 3U && ModuleHostLogContains("first frame interrupt") == 1U);
+    assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_POLL_FRAMES) == __MS(16));
+
+    // Frames of the old mode that the worker did not see are not counted.
+    atomic_store(&device.InterruptShared.FrameCount, 9U);
+    ModuleHostSetClock(start);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_1080P24, 2U) == OS_EOK);
+    assert(device.Output.FramesSinceStart == 0U);
+    assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_POLL_FRAMES) == __MS(41));
+    assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_LIST_TAKE_FRAMES) == __MS(500));
+
+    BcmDisplayServiceStep(&device, start);
+    assert(device.Output.FramesSinceStart == 0U && ModuleHostLogContains("first frame interrupt") == 1U);
+    BcmDisplayServiceStep(&device, start + __MS(499));
+    assert(ModuleHostCount(HostHwDumpState, false, 0) == 0U);
+    BcmDisplayServiceStep(&device, start + __MS(500));
+    assert(ModuleHostCount(HostHwDumpState, false, 0) == 1U);
+    BcmDisplayServiceStep(&device, start + __MS(540));
+    assert(ModuleHostCount(HostHwDumpState, false, 0) == 1U);
+    BcmDisplayServiceStep(&device, start + __MS(541));
+    assert(ModuleHostCount(HostHwDumpState, false, 0) == 2U);
+    ModuleHostDestroy(&device);
+}
+
+// A stop in which a step fails does not end the switch. The first error is logged,
+// and the start is tried.
+static void
+__TestSwitchOverFailedStop(void)
+{
+    struct BcmDisplayDevice device;
+
+    __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_1080P60, 1U) == OS_EOK);
+    __TakePending(&device, __MS(1000));
+    ModuleHostFailCall(HostHwDisableOutput, 1, OS_ETIMEOUT);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 2U) == OS_EOK);
+    assert(ModuleHostLogContains("stopping the output for another mode failed: ") == 1U);
+    assert(ModuleHostFindLast(HostHwEnableOutput) > ModuleHostFindLast(HostHwDisableOutput));
+    assert(device.Output.ActiveMode.Timing.HActive == 1024U);
+    __TakePending(&device, __MS(2000));
+    assert(ModuleHostCount(HostOutputStopped, false, 0) == 0U);
+    ModuleHostDestroy(&device);
+}
+
+// A picture that cannot be used ends the switch before the old mode is stopped.
+static void
+__TestSwitchKeepsOldModeWithoutPicture(void)
+{
+    struct BcmDisplayDevice device;
+
+    __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_1080P60, 1U) == OS_EOK);
+    __TakePending(&device, __MS(1000));
+    ModuleHostFailCall(HostStorageBeginUse, 2, OS_EOOM);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 2U) == OS_EOOM);
+    assert(ModuleHostCount(HostHwDisableOutput, false, 0) == 0U);
+    assert(ModuleHostCount(HostOutputStopped, false, 0) == 0U);
+    assert(device.Hw->OutputState == BcmDisplayOutputOn && device.Output.ActiveMode.Timing.HActive == 1920U);
+    assert(device.Output.FrameWatch != BcmDisplayFramesOff && ModuleHostOpenUses() == 1U);
+    ModuleHostDestroy(&device);
+}
+
+// The start fails, also with a stop that fails before and after it. The module says
+// that the output is off, display-common is told once, and every mode of the list
+// can be applied next, the old one included.
+static void
+__TestSwitchStartFails(void)
+{
+    struct BcmDisplayDevice device;
+    uint32_t                uses;
+
+    for (uint32_t next = 0; next < MODULE_HOST_MODES; next++) {
+        for (uint32_t stuck = 0; stuck < 2U; stuck++) {
+            __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+            assert(__ApplyListed(&device, MODULE_HOST_MODE_1080P24, 1U) == OS_EOK);
+            __TakePending(&device, __MS(1000));
+
+            ModuleHostSetStopStuck(stuck != 0U);
+            ModuleHostFailCall(HostHwEnableOutput, 2, OS_EDEVFAULT);
+            assert(__ApplyListed(&device, MODULE_HOST_MODE_2160P30, 2U) == OS_EDEVFAULT);
+            __CheckNoActiveMode(&device);
+            assert(device.Output.PendingAction == BcmDisplayPendingNone && device.Output.ActiveSlotIdx == -1);
+            assert(ModuleHostOpenUses() == 0U);
+            assert(ModuleHostCount(HostOutputStopped, true, 0U) == 1U);
+            assert(ModuleHostCount(HostListTaken, false, 0) == 1U);
+            assert(!BcmDisplayServiceNeedsPoll(&device));
+            BcmDisplayServiceStep(&device, __MS(1500));
+            assert(ModuleHostCount(HostListTaken, false, 0) == 1U);
+
+            // The output is off, so it has no mode to present in. The picture is
+            // not touched.
+            uses = ModuleHostCount(HostStorageBeginUse, false, 0);
+            assert(__Show(&device, false, 3U) == OS_EBUSY);
+            assert(ModuleHostCount(HostStorageBeginUse, false, 0) == uses);
+
+            ModuleHostSetStopStuck(false);
+            assert(__ApplyListed(&device, next, 3U) == OS_EOK);
+            assert(device.Output.ActiveMode.Timing.PixelClockHz == device.Detection->Modes[next].Timing.PixelClockHz);
+            assert(device.Hw->OutputState == BcmDisplayOutputOn);
+            __TakePending(&device, __MS(2000));
+            assert(ModuleHostOpenUses() == 1U);
+            ModuleHostDestroy(&device);
+        }
+    }
+
+    // A first start that fails is told as well.
+    __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+    ModuleHostFailCall(HostHwEnableOutput, 1, OS_EDEVFAULT);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 1U) == OS_EDEVFAULT);
+    __CheckNoActiveMode(&device);
+    assert(ModuleHostCount(HostOutputStopped, true, 0U) == 1U && ModuleHostOpenUses() == 0U);
+    ModuleHostDestroy(&device);
+}
+
+// The output could not be turned off. Its state is not known, so the next picture
+// starts it again, also in the mode it had.
+static void
+__TestApplyAfterFailedTurnOff(void)
+{
+    struct BcmDisplayDevice      device;
+    const struct DisplayBackend* backend;
+
+    __SetUpModes(&device, BcmDisplaySignalHdmi, false);
+    backend = ModuleHostDisplayBackend();
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 1U) == OS_EOK);
+    __TakePending(&device, __MS(1000));
+    ModuleHostFailCall(HostHwDisableOutput, 1, OS_ETIMEOUT);
+    assert(backend->Ops->Apply(backend->Device, 0U, NULL, 2U) == OS_ETIMEOUT);
+    assert(ModuleHostCount(HostOutputStopped, false, 0) == 0U && ModuleHostOpenUses() == 1U);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_XGA, 2U) == OS_EOK);
+    assert(ModuleHostCount(HostHwEnableOutput, false, 0) == 2U && ModuleHostCount(HostHwPresent, false, 0) == 0U);
+    __TakePending(&device, __MS(2000));
+    ModuleHostDestroy(&device);
+}
+
+// The stop of the platform turns the output off, and no mode stays behind. A stop
+// that fails keeps the mode until a later one works.
+static void
+__TestPlatformStopClearsTheMode(void)
+{
+    struct BcmDisplayDevice device;
+
+    ModuleHostReset(&device);
+    ModuleHostKeepModes(&device, BcmDisplaySignalHdmi, false);
+    assert(BcmDisplayPlatformStart(&device) == OS_EOK);
+    assert(BcmDisplayServiceStart(&device, 1U) == OS_EOK);
+    assert(__ApplyListed(&device, MODULE_HOST_MODE_1080P24, 1U) == OS_EOK);
+    assert(BcmDisplayServiceStop(&device) == OS_EOK);
+    ModuleHostFailCall(HostHwDisableOutput, 1, OS_ETIMEOUT);
+    assert(BcmDisplayPlatformStop(&device) == OS_ETIMEOUT);
+    assert(device.Output.ActiveMode.Timing.RefreshMillihertz == 24000U);
+    assert(BcmDisplayPlatformStop(&device) == OS_EOK);
+    __CheckNoActiveMode(&device);
+    assert(device.Output.PendingAction == BcmDisplayPendingNone && ModuleHostOpenUses() == 0U);
+    ModuleHostDestroy(&device);
+}
+
 /**
  * The backend's share calls reach the storage functions with the module's
  * image record and the token display-common kept, and refuse a missing
@@ -675,11 +1439,30 @@ main(void)
     __TestFailureBeforeFirmwareStop();
     __TestFailureAfterFirmwareStop();
     __TestStopRetryStopsEachNodeOnce();
+    __TestHotplugLinesByName();
+    __TestHotplugLinesInTheStart();
+    __TestHotplugNames();
+    __TestHotplugLineFailures();
+    __TestHotplugHandler();
+    __TestInterruptStandInsRefuse();
     __TestUntakenListIsReported();
     __TestActiveModeIsKept();
     __TestNoModeIsLeftBehind();
     __TestLooksFollowTheMode();
     __TestFrameInterruptsAreCounted();
+    __TestListIsDescribed();
+    __TestIndexOutsideTheList();
+    __TestModeIsPassedOn();
+    __TestEverySwitch();
+    __TestEveryTimingFieldSwitches();
+    __TestOtherMonitorSameTiming();
+    __TestSwitchOfTheClockOnly();
+    __TestTimesAfterASwitch();
+    __TestSwitchOverFailedStop();
+    __TestSwitchKeepsOldModeWithoutPicture();
+    __TestSwitchStartFails();
+    __TestApplyAfterFailedTurnOff();
+    __TestPlatformStopClearsTheMode();
     __TestShareCallsReachStorage();
     printf("module_test: PASSED\n");
     return 0;

@@ -25,7 +25,7 @@ CALL_SOURCES = ('io/read.c', WRITE, 'io/ioctl.c', 'io/chsize.c', 'io/isatty.c', 
                 'io/dup.c', 'stdio/fseek.c', 'stdio/fgetwc.c', 'stdio/fputwc.c', 'stdio/ungetwc.c',
                 'inet/socketatmark.c', FILE, MAP)
 SOURCES = CALL_SOURCES + ('io/open.c', 'io/close.c', 'stdio/core/file_stream.c', 'stdio/core/utils.c',
-                          'stdio/fopen.c', 'stdio/fclose.c', 'stdio/fflush.c', 'stdio/fgetc.c',
+                          'stdio/fopen.c', 'stdio/fclose.c', 'stdio/fflush.c', 'stdio/ftell.c', 'stdio/fgetc.c',
                           'stdio/fwrite.c', 'stdio/ungetc.c', 'stdio/clearerr.c', '../libds/list.c')
 
 # The only files that may name stdio_handle_get. The start-up code runs before the

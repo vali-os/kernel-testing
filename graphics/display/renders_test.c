@@ -666,6 +666,7 @@ __TestGenerationChange(void)
 
     __StartSetup(&fixture, &setup, "renders-generation");
     state = DisplayTestShowState(0, &setup.Shown);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(1);
     assert(DisplayTestApplyState(&fixture, &setup.Peer, &setup.Session, 1, &state) == OS_EOK);
     (void)DisplayTestTakeNewest(&fixture, 1, 1);
     presentCalls = fixture.Backend.PresentCalls;
@@ -929,6 +930,7 @@ __TestWaitingTwoOutputs(void)
 
     __StartSetup(&fixture, &setup, "renders-two");
     state = DisplayTestShowState(0, &setup.Shown);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(1);
     assert(DisplayTestApplyState(&fixture, &setup.Peer, &setup.Session, 1, &state) == OS_EOK);
     (void)DisplayTestTakeNewest(&fixture, 1, 1);
     third = DisplayTestMakeImage(&fixture, &setup.Peer, &setup.Session, 3);
@@ -1002,6 +1004,45 @@ __TestIncompleteBackend(void)
     assert(service == NULL);
 }
 
+/**
+ * The output stops while a present is held for it. The held present is dropped
+ * with the list the output shows, so the worker never gives it to the backend,
+ * and both images are released. No request can reach this, as apply_state is
+ * refused while a present is held, so the test makes the report itself.
+ */
+static void
+__TestStoppedWhileHeld(void)
+{
+    struct DisplayTestFixture fixture;
+    struct __Setup            setup;
+    struct DisplayRenderWait  wait;
+    struct ctt_displaystate   state;
+
+    __StartSetup(&fixture, &setup, "renders-stopped");
+    DisplayTestSourceSet(setup.Source, 5, 4);
+    assert(__PresentRendered(&fixture, &setup, 0, &setup.Image, 5) == OS_EOK);
+    assert(__Waiting(&fixture, &wait));
+
+    // A mode switch cannot meet the held present: the state is refused before
+    // it reaches the backend.
+    state = DisplayTestShowState(0, &setup.Shown);
+    assert(DisplayTestApplyState(&fixture, &setup.Peer, &setup.Session, 0, &state) == OS_EBUSY);
+    assert(fixture.Backend.ApplyCalls == 1);
+
+    fixture.Backend.Hardware[0].ListCount = 0;
+    assert(DisplayServiceOutputStopped(fixture.Service, 0) == OS_EOK);
+    assert(!__Waiting(&fixture, &wait));
+    assert(DisplayServiceRenderProgress(fixture.Service, __START_TIME) == OS_EOK);
+    assert(fixture.Backend.PresentCalls == 0);
+    DisplayTestPumpEvents(&setup.Peer);
+    assert(setup.Peer.Events.PresentedCount == 0 && setup.Peer.Events.ReleasedCount == 2);
+
+    assert(DisplayTestApplyState(&fixture, &setup.Peer, &setup.Session, 0, &state) == OS_EOK);
+    assert(DisplayTestTakeNewest(&fixture, 0, 1) == 2);
+    DisplayTestDisconnect(&fixture, &setup.Peer);
+    DisplayTestStop(&fixture);
+}
+
 int
 main(void)
 {
@@ -1018,6 +1059,7 @@ main(void)
     __TestHandleClosedWhileAttaching();
     __TestWaitingTwoOutputs();
     __TestIncompleteBackend();
+    __TestStoppedWhileHeld();
     puts("display renders: versions, attach, held presents, deadline, states and every end passed");
     return 0;
 }

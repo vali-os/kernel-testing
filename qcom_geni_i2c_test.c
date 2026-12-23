@@ -2057,12 +2057,25 @@ gracht_server_broadcast_event(
     return -1;
 }
 
-// The module runtime answers the stop request of the driver contract.
+// The module runtime answers the stop and remove_device requests of the driver
+// contract.
 void
 ctt_driver_stop_invocation(
     _In_ struct gracht_message* message)
 {
     (void)message;
+    assert(!"not used");
+}
+
+void
+ctt_driver_remove_device_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const unsigned int     reason)
+{
+    (void)message;
+    (void)deviceId;
+    (void)reason;
     assert(!"not used");
 }
 

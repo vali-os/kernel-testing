@@ -346,7 +346,7 @@ __Device(uuid_t parent, struct __TestDriver* driver)
     device->Length = sizeof(*device);
     device->ParentId = parent;
     device->Identification.Description = strdup("shutdown test device");
-    CHECK(DmDeviceCreate(device, 0, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(device, 0, 0, &id) == OS_EOK);
     if (driver != NULL) {
         DmDeviceFindLocked(id)->DriverId = driver->Driver->Handle;
     }
@@ -1616,7 +1616,7 @@ __TestExitOfUsbDriver(void)
     CHECK(description != NULL);
     description->Base.Length = sizeof(*description);
     description->Base.Identification.Description = strdup("usb test device");
-    CHECK(DmDeviceCreate(&description->Base, 0, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(&description->Base, 0, 0, &id) == OS_EOK);
     CHECK(DmDeviceFindLocked(id)->Kind == DmDeviceDescriptionUsb);
 
     // The driver double takes bus devices, so one gets the kind afterwards.
@@ -1632,6 +1632,47 @@ __TestExitOfUsbDriver(void)
     puts("Driver exit: no client is told about a USB device passed");
 }
 
+// (m) A published device whose removal was tried while it was in use stays in
+// DmDeviceRemoving. When its driver ends, the exit job still cleans it up, so the
+// next try finds it unused. A device that its registering process removes is left
+// to that removal (deviced_removal_test.c).
+static void
+__TestExitOfDeviceInRemoval(void)
+{
+    struct __ExitDevice* published;
+    struct __ExitDevice* registered;
+    DmDevice_t*          device;
+    DmDevice_t*          other;
+    char                 text[256];
+
+    __ExitFixture();
+    (void)__ExitDriver("exit-removing", 0x700c, 512, __ExitPrincipal(12), 2, 913);
+    published = &g_exitDevices[0];
+    registered = &g_exitDevices[1];
+    device = DmDeviceFindLocked(published->Id);
+    other = DmDeviceFindLocked(registered->Id);
+    // The bus double and the event double expect the driver ended state.
+    device->Bus.Operations = other->Bus.Operations = &g_exitQuietBus;
+    device->Kind = other->Kind = DmDeviceDescriptionUsb;
+    device->State = other->State = DmDeviceRemoving;
+    other->RegistrantPrincipal = g_otherPrincipal;
+
+    __DeliverExit(512, __ExitPrincipal(12), 0, 0);
+    __RunQueuedJobs();
+    CHECK(device->State == DmDeviceRemoving && device->DriverId == UUID_INVALID && device->ActiveRequests == 0);
+    CHECK(other->State == DmDeviceRemoving && other->DriverId == 913 && other->ActiveRequests == 0);
+    CHECK(other->Protocols.count == 1);
+    snprintf(text, sizeof(text), "DmDeviceDriverLost: device %u is being removed, its removal cleans up after the driver",
+             registered->Id);
+    __CheckLine(OSSYSLOGLEVEL_TRACE, text);
+    CHECK(__CountLevel(OSSYSLOGLEVEL_WARNING) == 0 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
+    __ClearFixture();
+    puts("Driver exit: a published device in removal is cleaned up, one that its process removes is not passed");
+}
+
+// deviced_removal_test.c includes this file for its doubles and has cases of its
+// own.
+#ifndef DEVICED_REMOVAL_TEST
 int
 main(void)
 {
@@ -1654,5 +1695,7 @@ main(void)
     __TestExitHostCannotStop();
     __TestExitTellsOnlyKnownDevices();
     __TestExitOfUsbDriver();
+    __TestExitOfDeviceInRemoval();
     return 0;
 }
+#endif

@@ -8,6 +8,7 @@
  */
 
 #include <ddk/devices/clock.h>
+#include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/display.h>
 
@@ -288,12 +289,78 @@ __DvpPlanEntries(struct PlatformEntry* entry, uint32_t node, uint32_t* count, ui
     *clockFirst = first != NULL && first->Kind == FdtPlatformClock && last->Kind == FdtPlatformReset;
 }
 
+// The entry of a device's plan that names an I2C controller. The device must
+// have one such entry, made from its own "ddc" property.
+static const struct FdtPlatformDependency*
+__DdcEntry(struct PlatformEntry* entry)
+{
+    const struct FdtPlatformDependency* found = NULL;
+
+    for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
+        if (entry->Consumer.Plan[i].Kind == FdtPlatformI2c) {
+            CHECK(found == NULL);
+            found = &entry->Consumer.Plan[i];
+        }
+    }
+    CHECK(found != NULL && !strcmp(found->Property, "ddc"));
+    CHECK(found->Consumer == entry->Firmware.FirmwareNode && found->ArgumentCount == 0 && !found->Fixed);
+    return found;
+}
+
+// The device of the I2C controller that an HDMI node names. The two DDC
+// controllers of a board share one compatible, so it is found by its node.
+static struct PlatformEntry*
+__DdcOf(struct PlatformBus* bus, struct PlatformEntry* hdmi)
+{
+    uint32_t node = __DdcEntry(hdmi)->NodeOffset;
+
+    for (struct PlatformEntry* entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        if (entry->Firmware.FirmwareNode == node) {
+            return entry;
+        }
+    }
+    CHECK(0);
+    return NULL;
+}
+
+// Prepares the device of an I2C controller and enables the kind, as the
+// brcmstb driver does.
+static void
+__DdcStart(struct PlatformEntry* ddc)
+{
+    CHECK(__Stage(ddc, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
+}
+
+static void
+__DdcStop(struct PlatformEntry* ddc)
+{
+    CHECK(DeviceControllerDisable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    CHECK(__Stage(ddc, DeviceStop) == OS_EOK);
+    CHECK(ddc->Consumer.Controller == NULL);
+}
+
+// The mailbox driver of a board serves the firmware clocks.
+static void
+__FirmwareClocksStart(struct PlatformEntry* mailbox)
+{
+    memset(&g_fakeController, 0, sizeof(g_fakeController));
+    memset(&g_manifest, 0, sizeof(g_manifest));
+    g_manifest.CompatibleCount = 2;
+    strcpy(g_manifest.Compatibles[0], "raspberrypi,firmware-gpio");
+    strcpy(g_manifest.Compatibles[1], "raspberrypi,firmware-clocks");
+    CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    memset(&g_manifest, 0, sizeof(g_manifest));
+}
+
 // The HDMI nodes of a board name the dvp node for a reset line and a clock.
 // No code in deviced serves the dvp block any more: the HDMI nodes wait
 // until a controller driver (brcm-soc, here a fake) enables the reset kind
 // and the clock kind on the dvp node, and are released then. Enabling one
 // kind alone keeps them waiting. Their firmware clocks are served by the
-// mailbox driver, as on the board.
+// mailbox driver, as on the board, and their I2C controllers work from the
+// start. __DdcControllerBoard covers the wait for those.
 static void
 __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const char* hdmi1Compatible)
 {
@@ -321,16 +388,13 @@ __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const
         CHECK(hdmi[i]->Consumer.Binding == DmConsumerBindingWaiting && !DmDeviceIsBindable(hdmi[i]->DeviceId));
     }
 
-    // The firmware clocks get their owner. Only the dvp entries are left.
-    memset(&g_fakeController, 0, sizeof(g_fakeController));
-    memset(&g_manifest, 0, sizeof(g_manifest));
-    g_manifest.CompatibleCount = 2;
-    strcpy(g_manifest.Compatibles[0], "raspberrypi,firmware-gpio");
-    strcpy(g_manifest.Compatibles[1], "raspberrypi,firmware-clocks");
-    CHECK(__Stage(mailbox, DevicePrepare) == OS_EOK);
+    // The I2C controllers and the firmware clocks get their owners. Only the
+    // dvp entries are left.
     __ControllerJobsReset();
-    CHECK(DeviceControllerEnable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
-    memset(&g_manifest, 0, sizeof(g_manifest));
+    for (int i = 0; i < 2; i++) {
+        __DdcStart(__DdcOf(bus, hdmi[i]));
+    }
+    __FirmwareClocksStart(mailbox);
     for (int i = 0; i < 2; i++) {
         CHECK(hdmi[i]->Consumer.Binding == DmConsumerBindingWaiting);
         CHECK(DmConsumerWaitingCheck(&hdmi[i]->Consumer, DmWaitingLogNone));
@@ -364,64 +428,226 @@ __DvpControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const
     CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
     CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
     CHECK(mailbox->Consumer.Controller == NULL && dvp->Consumer.Controller == NULL);
+    for (int i = 0; i < 2; i++) {
+        __DdcStop(__DdcOf(bus, hdmi[i]));
+    }
 }
 
-// The I2C controller that reads the description of the monitor on HDMI0 (ddc0)
-// works as an I2C controller for deviced. Nothing depends on it yet: deviced
-// does not read the "ddc" property of the HDMI nodes, so no plan of the board
-// names an I2C controller, and enabling the kind releases no device. The
-// decode of "ddc" (part B of stage 1c in docs/display-modes-hotplug-design.md)
-// changes that, and must change this test with it.
-static void
-__DdcControllerBoard(struct PlatformBus* bus, const char* ddcName, const char* hdmi0Compatible)
+static oserr_t
+__TestI2cTarget(uint32_t node, uuid_t* deviceId, uuid_t* driverHandle)
 {
-    struct PlatformEntry*        ddc = __EntryNamed(bus, ddcName);
-    struct PlatformEntry*        hdmi = __FindCompatible(bus, hdmi0Compatible);
-    struct FdtPlatformDependency dependency = { .Kind = FdtPlatformI2c, .Property = "ddc" };
-    struct DmDependencyConsumer  consumer;
-    char                         waits[96];
+    CHECK(__DependencyLockHeld());
+    return DmControllerI2cTarget(node, deviceId, driverHandle);
+}
 
-    CHECK(hdmi != NULL && ddc->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(ddc->DeviceId));
-    for (struct PlatformEntry* entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
-            CHECK(entry->Consumer.Plan[i].Kind != FdtPlatformI2c);
+// Reads one connection of a device through libddk and checks the whole answer.
+// controller is the I2C controller it must name, or NULL when both IDs must be
+// UUID_INVALID. count is the number of connections of the device.
+static void
+__CheckConnection(struct PlatformEntry* entry, uint32_t index, uint32_t count, struct PlatformEntry* controller)
+{
+    struct DeviceConnectionsRequest answer;
+    struct DeviceConnectionsRequest expected = { 0 };
+
+    expected.Version = DEVICE_CONNECTIONS_VERSION;
+    expected.Index = index;
+    expected.ConnectionCount = count;
+    if (index != DEVICE_CONNECTIONS_DEVICE) {
+        expected.Connection.Kind = DeviceConnectionI2c;
+        expected.Connection.InterruptIndex = DEVICE_CONNECTION_NO_INTERRUPT;
+        expected.Connection.ControllerId = UUID_INVALID;
+        expected.Connection.ControllerDriver = UUID_INVALID;
+        if (controller != NULL) {
+            expected.Connection.ControllerId = controller->DeviceId;
+            CHECK(DmDeviceGetDriver(controller->DeviceId, 1, &expected.Connection.ControllerDriver) == OS_EOK);
+            CHECK(expected.Connection.ControllerDriver != UUID_INVALID);
+            CHECK(expected.Connection.ControllerDriver != expected.Connection.ControllerId);
         }
     }
+    memset(&answer, 0xa5, sizeof(answer));
+    CHECK(DeviceConnectionsQuery(entry->DeviceId, index, &answer) == OS_EOK);
+    CHECK(!memcmp(&answer, &expected, sizeof(answer)));
+}
 
-    // A made-up device whose plan names the controller waits for it, and the
-    // log line names the kind.
-    dependency.NodeOffset = ddc->Firmware.FirmwareNode;
-    consumer = ddc->Consumer;
-    consumer.Plan = &dependency;
-    consumer.PlanCount = 1;
-    snprintf(waits, sizeof(waits), "waits for I2C controller %s before", ddcName);
-    __TestLock(bus);
-    CHECK(DmConsumerWaitingCheck(&consumer, DmWaitingLogNotice));
-    __TestUnlock(bus);
-    CHECK(strstr(g_logLast, waits) != NULL);
+// A connections request that must be refused with status. The buffer stays as
+// it was.
+static void
+__CheckConnectionRefused(struct PlatformEntry* entry, uint32_t version, uint32_t index, size_t length,
+    oserr_t status)
+{
+    struct DeviceConnectionsRequest request[2];
+    struct DeviceConnectionsRequest before[2];
 
-    // The driver of the controller must have prepared it.
+    memset(request, 0xa5, sizeof(request));
+    request[0].Version = version;
+    request[0].Index = index;
+    memcpy(before, request, sizeof(request));
+    CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_DEVICE_CONNECTIONS, &request[0], length) == status);
+    CHECK(!memcmp(request, before, sizeof(request)));
+}
+
+// The requests that a device refuses, and a device without connections.
+// hdmi names one I2C controller, plain none.
+static void
+__DdcRequestChecks(struct PlatformEntry* hdmi, struct PlatformEntry* plain)
+{
+    const size_t                    size = sizeof(struct DeviceConnectionsRequest);
+    struct FdtPlatformDependency*   entry = (struct FdtPlatformDependency*)__DdcEntry(hdmi);
+    struct DeviceConnectionsRequest answer;
+    struct DeviceConnectionsRequest before;
+    oserr_t                         planStatus;
+
+    __CheckConnectionRefused(hdmi, DEVICE_CONNECTIONS_VERSION, 1, size, OS_ENOENT);
+    __CheckConnectionRefused(hdmi, DEVICE_CONNECTIONS_VERSION - 1, 0, size, OS_EINVALPARAMS);
+    __CheckConnectionRefused(hdmi, DEVICE_CONNECTIONS_VERSION + 1, 0, size, OS_EINVALPARAMS);
+    __CheckConnectionRefused(hdmi, DEVICE_CONNECTIONS_VERSION, 0, size - 1, OS_EINVALPARAMS);
+    __CheckConnectionRefused(hdmi, DEVICE_CONNECTIONS_VERSION, 0, size + 1, OS_EINVALPARAMS);
+    CHECK(DmHandleIoctl(1, hdmi->DeviceId, OSIOCTLREQUEST_DEVICE_CONNECTIONS, NULL, size) == OS_EINVALPARAMS);
+
+    // Only the device's own driver may ask.
+    g_ioctlPrincipal = 2;
+    CHECK(DeviceConnectionsQuery(hdmi->DeviceId, DEVICE_CONNECTIONS_DEVICE, &answer) == OS_EPERMISSIONS);
+    g_ioctlPrincipal = 1;
+
+    // A failed query leaves the driver's copy as it was.
+    memset(&answer, 0xa5, sizeof(answer));
+    before = answer;
+    CHECK(DeviceConnectionsQuery(hdmi->DeviceId, 1, &answer) == OS_ENOENT);
+    CHECK(!memcmp(&answer, &before, sizeof(answer)));
+
+    // A device that names no I2C controller has no connections. That is no
+    // error, and there is no connection 0.
+    __CheckConnection(plain, DEVICE_CONNECTIONS_DEVICE, 0, NULL);
+    __CheckConnectionRefused(plain, DEVICE_CONNECTIONS_VERSION, 0, size, OS_ENOENT);
+
+    // An entry that another node named is not the device's own.
+    entry->Consumer++;
+    __CheckConnection(hdmi, DEVICE_CONNECTIONS_DEVICE, 0, NULL);
+    entry->Consumer--;
+
+    // A plan that did not decode can't be answered from.
+    planStatus = hdmi->Consumer.PlanStatus;
+    hdmi->Consumer.PlanStatus = OS_EINVALPARAMS;
+    __CheckConnectionRefused(hdmi, DEVICE_CONNECTIONS_VERSION, DEVICE_CONNECTIONS_DEVICE, size, OS_EINVALPARAMS);
+    hdmi->Consumer.PlanStatus = planStatus;
+}
+
+// Each HDMI node names its own I2C controller in "ddc". It waits until the
+// driver of that controller (brcmstb, here a fake) enables the I2C kind, and
+// the controller of the other port does not release it. Its driver then asks
+// deviced which controller it has. The answer is read through the libddk
+// wrapper that the driver uses. Run after __DvpControllerBoard, which covers
+// the first release of the HDMI nodes.
+static void
+__DdcControllerBoard(struct PlatformBus* bus, const char* hdmi0Compatible, const char* ddc0Name,
+    const char* hdmi1Compatible, const char* ddc1Name)
+{
+    struct PlatformEntry* mailbox = __FindCompatible(bus, "brcm,bcm2835-mbox");
+    struct PlatformEntry* dvp = __FindCompatible(bus, "brcm,brcm2711-dvp");
+    struct PlatformEntry* hdmi[2] = {
+        __FindCompatible(bus, hdmi0Compatible),
+        __FindCompatible(bus, hdmi1Compatible)
+    };
+    struct PlatformEntry* ddc[2];
+    unsigned int          requests;
+    uint32_t              entries = 0;
+    char                  line[160];
+
+    CHECK(mailbox != NULL && dvp != NULL && hdmi[0] != NULL && hdmi[1] != NULL);
+
+    // Each port names its own controller. No other device of the board names
+    // one, and the controllers wait for nothing.
+    ddc[0] = __DdcOf(bus, hdmi[0]);
+    ddc[1] = __DdcOf(bus, hdmi[1]);
+    CHECK(ddc[0] == __EntryNamed(bus, ddc0Name) && ddc[1] == __EntryNamed(bus, ddc1Name));
+    for (struct PlatformEntry* entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        for (uint32_t i = 0; i < entry->Consumer.PlanCount; i++) {
+            entries += entry->Consumer.Plan[i].Kind == FdtPlatformI2c;
+        }
+    }
+    CHECK(entries == 2);
+    for (int i = 0; i < 2; i++) {
+        CHECK(ddc[i]->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(ddc[i]->DeviceId));
+    }
+
+    // Every other owner of the HDMI nodes works. Both nodes are held back as
+    // at their publication, now for their I2C controller alone, and the log
+    // line names it.
     __ControllerJobsReset();
-    CHECK(DeviceControllerEnable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
-    CHECK(__Stage(ddc, DevicePrepare) == OS_EOK);
-    CHECK(DeviceControllerEnable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
-    CHECK(ddc->Consumer.Controller->I2cNode == ddc->Firmware.FirmwareNode);
-    __TestLock(bus);
-    CHECK(!DmConsumerWaitingCheck(&consumer, DmWaitingLogNone));
-    __TestUnlock(bus);
+    __FirmwareClocksStart(mailbox);
+    CHECK(__Stage(dvp, DevicePrepare) == OS_EOK);
+    CHECK(DeviceControllerEnable(dvp->DeviceId, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    for (int i = 0; i < 2; i++) {
+        CHECK(DmConsumerWaitingMark(&hdmi[i]->Consumer, &bus->Lock, DmWaitingLogNotice));
+        snprintf(line, sizeof(line), "Platform: %s waits for I2C controller %s before its driver can start "
+                 "(1 of %u dependencies have no owner)", hdmi[i]->Consumer.Name, ddc[i]->Consumer.Name,
+                 hdmi[i]->Consumer.PlanCount);
+        CHECK(!strcmp(g_logLast, line));
 
-    // The HDMI node still waits for its other controllers, and no device was
-    // handed to a driver.
-    CHECK(hdmi->Consumer.Binding == DmConsumerBindingWaiting && g_controllerJobCount == 0);
+        // The connection is there, and nothing serves it yet.
+        __CheckConnection(hdmi[i], DEVICE_CONNECTIONS_DEVICE, 1, NULL);
+        __CheckConnection(hdmi[i], 0, 1, NULL);
+    }
 
-    // An enabled controller cannot be stopped. Disabled, its owner is gone.
-    CHECK(__Stage(ddc, DeviceStop) == OS_EBUSY);
-    CHECK(DeviceControllerDisable(ddc->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
-    CHECK(ddc->Consumer.Controller == NULL);
+    // The driver must have prepared the controller. The controller of the
+    // second port releases that port only.
+    CHECK(DeviceControllerEnable(ddc[1]->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+    __DdcStart(ddc[1]);
+    CHECK(hdmi[0]->Consumer.Binding == DmConsumerBindingWaiting);
+    CHECK(hdmi[1]->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 1);
+    __CheckConnection(hdmi[0], 0, 1, NULL);
+    __CheckConnection(hdmi[1], 0, 1, ddc[1]);
+
+    // The controller of the first port releases the first port.
+    __DdcStart(ddc[0]);
+    CHECK(ddc[0]->Consumer.Controller->I2cNode == ddc[0]->Firmware.FirmwareNode);
+    CHECK(hdmi[0]->Consumer.Binding == DmConsumerBindingAllowed && g_controllerJobCount == 2);
+    __ControllerJobsRun();
+    __CheckConnection(hdmi[0], DEVICE_CONNECTIONS_DEVICE, 1, NULL);
+    __CheckConnection(hdmi[0], 0, 1, ddc[0]);
+    __CheckConnection(hdmi[1], 0, 1, ddc[1]);
+    __DdcRequestChecks(hdmi[0], ddc[0]);
+
+    // While HDMI0 is prepared, the driver of its controller can neither
+    // disable the kind nor stop. The controller of HDMI1 has no user.
+    CHECK(__Stage(hdmi[0], DevicePrepare) == OS_EOK);
+    CHECK(DmI2cUsers(ddc[0]->Consumer.Controller) == 1 && DmI2cUsers(ddc[1]->Consumer.Controller) == 0);
+    CHECK(DeviceControllerDisable(ddc[0]->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+    CHECK(__Stage(ddc[0], DeviceStop) == OS_EBUSY);
+    __CheckConnection(hdmi[0], 0, 1, ddc[0]);
+    __DdcStop(ddc[1]);
+    __CheckConnection(hdmi[1], 0, 1, NULL);
+
+    // The driver of the controller ends. The connection stays and has no
+    // controller to send to. HDMI0 would wait again, and a new run of the
+    // driver has to wait until HDMI0 has stopped.
     __TestLock(bus);
-    CHECK(DmConsumerWaitingCheck(&consumer, DmWaitingLogNone));
+    DmControllerEnd(&ddc[0]->Consumer);
     __TestUnlock(bus);
-    CHECK(__Stage(ddc, DeviceStop) == OS_EOK);
+    CHECK(ddc[0]->Consumer.Controller != NULL && ddc[0]->Consumer.Controller->State == DmControllerEnded);
+    __CheckConnection(hdmi[0], DEVICE_CONNECTIONS_DEVICE, 1, NULL);
+    __CheckConnection(hdmi[0], 0, 1, NULL);
+    __TestLock(bus);
+    CHECK(DmConsumerWaitingCheck(&hdmi[0]->Consumer, DmWaitingLogNone));
+    __TestUnlock(bus);
+    CHECK(DeviceControllerEnable(ddc[0]->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EBUSY);
+    CHECK(__Stage(hdmi[0], DeviceStop) == OS_EOK);
+    CHECK(ddc[0]->Consumer.Controller == NULL);
+    CHECK(DeviceControllerEnable(ddc[0]->DeviceId, DEVICE_CONTROLLER_I2C) == OS_EOK);
+    __CheckConnection(hdmi[0], 0, 1, ddc[0]);
+
+    // A prepare and a stop of HDMI0 send the clock and reset requests of its
+    // other owners. The connections requests send nothing.
+    requests = g_fakeController.Requests;
+    __CheckConnection(hdmi[0], 0, 1, ddc[0]);
+    CHECK(g_fakeController.Requests == requests);
+
+    __DdcStop(ddc[0]);
+    CHECK(DeviceControllerDisable(dvp->DeviceId, DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Stage(dvp, DeviceStop) == OS_EOK);
+    CHECK(DeviceControllerDisable(mailbox->DeviceId, DEVICE_CONTROLLER_CLOCK) == OS_EOK);
+    CHECK(__Stage(mailbox, DeviceStop) == OS_EOK);
+    CHECK(mailbox->Consumer.Controller == NULL && dvp->Consumer.Controller == NULL);
 }
 
 // The V3D node names the pm node for its power domain and its reset. No code

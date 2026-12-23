@@ -284,6 +284,8 @@ extern size_t g_releases;
 extern size_t g_cacheFlushes;
 extern char   g_lastError[512];
 extern char   g_firstError[512];
+extern size_t g_debugLines;
+extern char   g_lastDebug[512];
 
 /**
  * @brief Resets registers, the queue and the caches to the QEMU defaults.

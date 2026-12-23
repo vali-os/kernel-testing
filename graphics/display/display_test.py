@@ -46,7 +46,7 @@ SANITIZERS = ('-fsanitize=address,undefined -fno-sanitize=function '
               '-fno-sanitize-recover=all -fno-omit-frame-pointer')
 
 TESTS = ('display-sessions', 'display-images', 'display-states', 'display-lifetime', 'display-shares',
-         'display-renders', 'display-handles', 'display-mesa-client')
+         'display-renders', 'display-handles', 'display-console', 'display-no-console', 'display-mesa-client')
 
 # Each fault: the file of display-common, or of the display client with
 # 'source': 'vali', the text to replace (found exactly once), the new text,
@@ -54,39 +54,39 @@ TESTS = ('display-sessions', 'display-images', 'display-states', 'display-lifeti
 MUTATIONS = {
     'second-control-session': {
         'file': 'session.c',
-        'old': '} else if (__HoldsControl(session)) {',
-        'new': '} else if (false && __HoldsControl(session)) {',
-        'fails': ['display-sessions', 'display-lifetime'],
+        'old': '} else if (__HoldsAccess(session, access)) {',
+        'new': '} else if (false && __HoldsAccess(session, access)) {',
+        'fails': ['display-sessions', 'display-lifetime', 'display-console'],
     },
     'control-check-ignored': {
         'file': 'session.c',
-        'old': 'status = service->Control.Check(service->Control.Context, caller);',
-        'new': 'status = OS_EOK;',
+        'old': 'return service->Control.Check(service->Control.Context, caller);',
+        'new': 'return OS_EOK;',
         'fails': ['display-sessions'],
     },
     'capability-check-allows-all': {
         'file': 'protocol.c',
-        'old': 'if ((caller->Capabilities & CAPABILITY_DISPLAY_CONTROL) != CAPABILITY_DISPLAY_CONTROL) {',
-        'new': 'if (false) {',
+        'old': 'if ((caller->Capabilities & capability) != capability) {',
+        'new': 'if (capability == 0) {',
         'fails': ['display-sessions'],
     },
     'capability-check-any-bit': {
         'file': 'protocol.c',
-        'old': 'if ((caller->Capabilities & CAPABILITY_DISPLAY_CONTROL) != CAPABILITY_DISPLAY_CONTROL) {',
-        'new': 'if (caller->Capabilities == 0) {',
+        'old': 'if ((caller->Capabilities & capability) != capability) {',
+        'new': 'if (capability == 0 || caller->Capabilities == 0) {',
         'fails': ['display-sessions'],
     },
     'capability-check-other-bit': {
         'file': 'protocol.c',
-        'old': 'if ((caller->Capabilities & CAPABILITY_DISPLAY_CONTROL) != CAPABILITY_DISPLAY_CONTROL) {',
-        'new': 'if ((caller->Capabilities & CAPABILITY_BOOT_VIDEO) != CAPABILITY_BOOT_VIDEO) {',
+        'old': 'if ((caller->Capabilities & capability) != capability) {',
+        'new': 'if (capability == 0 || !(caller->Capabilities & CAPABILITY_BOOT_VIDEO)) {',
         'fails': ['display-sessions'],
     },
     'capability-refusal-status': {
         'file': 'protocol.c',
-        'old': ('                (unsigned long long)caller->Principal);\n'
+        'old': ('                (unsigned long long)caller->Principal, name);\n'
                 '        return OS_EPERMISSIONS;'),
-        'new': ('                (unsigned long long)caller->Principal);\n'
+        'new': ('                (unsigned long long)caller->Principal, name);\n'
                 '        return OS_EBUSY;'),
         'fails': ['display-sessions'],
     },
@@ -102,10 +102,16 @@ MUTATIONS = {
         'new': 'if (false) {',
         'fails': ['display-sessions'],
     },
-    'read-only-may-change': {
+    'console-may-control': {
         'file': 'session.c',
         'old': '    if (session->Access != DisplaySessionControl) {\n        return OS_EPERMISSIONS;\n    }\n',
         'new': '',
+        'fails': ['display-console'],
+    },
+    'read-only-may-make-images': {
+        'file': 'session.c',
+        'old': 'if (session->Access == DisplaySessionReadOnly) {',
+        'new': 'if (false) {',
         'fails': ['display-sessions'],
     },
     'stride-alignment-ignored': {
@@ -172,13 +178,13 @@ MUTATIONS = {
     },
     'check-reaches-hardware': {
         'file': 'state.c',
-        'old': '    return __CheckState(service, caller, session, output, state, &list);\n',
-        'new': '    (void)list;\n    return DisplayStateApply(service, caller, session, output, state);\n',
+        'old': '    return __CheckState(service, session, output, state, &list);\n',
+        'new': '    (void)list;\n    return DisplayStateApply(service, caller, sessionRef, output, state);\n',
         'fails': ['display-states'],
     },
     'second-list-accepted': {
         'file': 'state.c',
-        'old': '    if (__HasPendingList(&service->Outputs[output])) {\n        return OS_EBUSY;\n    }\n',
+        'old': '    if (DisplayHasPendingList(&service->Outputs[output])) {\n        return OS_EBUSY;\n    }\n',
         'new': '',
         'fails': ['display-states', 'display-lifetime'],
     },
@@ -298,6 +304,452 @@ MUTATIONS = {
         'new': '    if (false) {\n        session->State = DisplaySessionStateDraining;',
         'fails': ['display-lifetime'],
     },
+    # The list number and the stopped output (S9 and S3 of
+    # docs/display-mode-setting-design.md).
+    'list-number-ignored': {
+        'file': 'state.c',
+        'old': 'if (state->ListNumber != info.ListNumber) {',
+        'new': 'if (false) {',
+        'fails': ['display-states', 'display-mesa-client'],
+    },
+    'list-number-newer-accepted': {
+        'file': 'state.c',
+        'old': 'if (state->ListNumber != info.ListNumber) {',
+        'new': 'if (state->ListNumber < info.ListNumber) {',
+        'fails': ['display-states'],
+    },
+    'list-number-only-version-3': {
+        'file': 'state.c',
+        'old': 'if (state->ListNumber != info.ListNumber) {',
+        'new': 'if (session->Version == DISPLAY_COMMON_VERSION && state->ListNumber != info.ListNumber) {',
+        'fails': ['display-states'],
+    },
+    'list-number-zero-accepted': {
+        'file': 'state.c',
+        'old': 'if (state->ListNumber != info.ListNumber) {',
+        'new': 'if (state->ListNumber != 0 && state->ListNumber != info.ListNumber) {',
+        'fails': ['display-states'],
+    },
+    'list-number-in-off-state': {
+        'file': 'state.c',
+        'old': 'if (state->Mode != 0 || state->ListNumber != 0 || ',
+        'new': 'if (state->Mode != 0 || ',
+        'fails': ['display-states'],
+    },
+    'list-number-not-answered': {
+        'file': 'requests.c',
+        'old': '        response.ListNumber = info.ListNumber;\n',
+        'new': '',
+        'fails': ['display-sessions', 'display-mesa-client'],
+    },
+    'list-number-not-read': {
+        'file': 'protocol_private.h',
+        'old': '        .ListNumber = state->ListNumber,\n',
+        'new': '',
+        'fails': ['display-states'],
+    },
+    'mode-index-not-checked': {
+        'file': 'state.c',
+        'old': 'if (index >= info->ModeCount) {',
+        'new': 'if (false && index >= info->ModeCount) {',
+        'fails': ['display-states', 'display-sessions'],
+    },
+    'stopped-lists-kept': {
+        'file': 'state.c',
+        'old': '    __DropOlderLists(service, slot, slot->ListCount);\n',
+        'new': '',
+        'fails': ['display-states'],
+    },
+    'stopped-without-released': {
+        'file': 'state.c',
+        'old': '    __DropOlderLists(service, slot, slot->ListCount);\n',
+        'new': '    slot->ListCount = 0;\n',
+        'fails': ['display-states'],
+    },
+    'stopped-keeps-newest': {
+        'file': 'state.c',
+        'old': '    __DropOlderLists(service, slot, slot->ListCount);\n',
+        'new': '    __DropOlderLists(service, slot, slot->ListCount == 0 ? 0 : slot->ListCount - 1);\n',
+        'fails': ['display-states'],
+    },
+    'stopped-restarts-sequence': {
+        'file': 'state.c',
+        'old': '    __DropOlderLists(service, slot, slot->ListCount);\n',
+        'new': '    __DropOlderLists(service, slot, slot->ListCount);\n    slot->LastSequence = 0;\n',
+        'fails': ['display-states', 'display-renders'],
+    },
+    # The console session (C1 to C4 of docs/display-console-design.md).
+    'console-with-control': {
+        'file': 'session.c',
+        'old': '        case DISPLAY_OPEN_CONSOLE:\n',
+        'new': '        case DISPLAY_OPEN_CONSOLE:\n        case DISPLAY_OPEN_CONTROL | DISPLAY_OPEN_CONSOLE:\n',
+        'fails': ['display-console'],
+    },
+    'unknown-flag-accepted': {
+        'file': 'session.c',
+        'old': '        default:\n            return OS_ENOTSUPPORTED;',
+        'new': '        default:\n            *accessOut = DisplaySessionReadOnly;\n            return OS_EOK;',
+        'fails': ['display-sessions', 'display-console'],
+    },
+    'console-asks-the-control-check': {
+        'file': 'session.c',
+        'old': 'return service->Control.CheckConsole(service->Control.Context, caller);',
+        'new': 'return service->Control.Check(service->Control.Context, caller);',
+        'fails': ['display-console'],
+    },
+    'console-check-ignored': {
+        'file': 'session.c',
+        'old': 'return service->Control.CheckConsole(service->Control.Context, caller);',
+        'new': 'return OS_EOK;',
+        'fails': ['display-console'],
+    },
+    'console-check-not-required': {
+        'file': 'service.c',
+        'old': '        control->CheckConsole == NULL || ',
+        'new': '        ',
+        'fails': ['display-console'],
+    },
+    'console-with-control-capability': {
+        'file': 'protocol.c',
+        'old': 'return __CheckCapability(caller, CAPABILITY_DISPLAY_CONSOLE, "display-console");',
+        'new': 'return __CheckCapability(caller, CAPABILITY_DISPLAY_CONTROL, "display-control");',
+        'fails': ['display-console'],
+    },
+    'control-with-console-capability': {
+        'file': 'protocol.c',
+        'old': 'return __CheckCapability(caller, CAPABILITY_DISPLAY_CONTROL, "display-control");',
+        'new': 'return __CheckCapability(caller, CAPABILITY_DISPLAY_CONSOLE, "display-console");',
+        'fails': ['display-sessions', 'display-console'],
+    },
+    'second-console-session': {
+        'file': 'session.c',
+        'old': 'if (access == DisplaySessionReadOnly || session->Access != access) {',
+        'new': 'if (access != DisplaySessionControl || session->Access != access) {',
+        'fails': ['display-console'],
+    },
+    'console-keeps-control-out': {
+        'file': 'session.c',
+        'old': 'if (access == DisplaySessionReadOnly || session->Access != access) {',
+        'new': 'if (access == DisplaySessionReadOnly || session->Access == DisplaySessionReadOnly) {',
+        'fails': ['display-console'],
+    },
+    'closing-session-gives-access-up': {
+        'file': 'session.c',
+        'old': 'return session->State == DisplaySessionStateOpen || session->State == DisplaySessionStateClosing;',
+        'new': 'return session->State == DisplaySessionStateOpen;',
+        'fails': ['display-console', 'display-lifetime'],
+    },
+    'console-third-image': {
+        'file': 'image.c',
+        'old': 'return DISPLAY_CONSOLE_IMAGES;',
+        'new': 'return service->Info.MaxImagesPerSession;',
+        'fails': ['display-console'],
+    },
+    'console-image-limit-for-all': {
+        'file': 'image.c',
+        'old': 'if (session->Access == DisplaySessionConsole && ',
+        'new': 'if (session != NULL && ',
+        'fails': ['display-console', 'display-images'],
+    },
+    'console-applies-as-control': {
+        'file': 'state.c',
+        'old': 'if (session->Access == DisplaySessionConsole) {',
+        'new': 'if (false) {',
+        'fails': ['display-console'],
+    },
+    'console-state-not-shown-at-once': {
+        'file': 'console.c',
+        'old': '    status = DisplayConsoleShow(service, output);\n    if (status == OS_EOK) {',
+        'new': '    status = OS_EOK;\n    if (status == OS_EOK) {',
+        'fails': ['display-console'],
+    },
+    'console-over-control': {
+        'file': 'console.c',
+        'old': 'if (output->Console.State != DisplayConsoleWaiting || output->ControlledBy != NULL) {',
+        'new': 'if (output->Console.State != DisplayConsoleWaiting) {',
+        'fails': ['display-console'],
+    },
+    'console-shown-while-its-session-ends': {
+        'file': 'console.c',
+        'old': 'return output->Console.List.Session->State == DisplaySessionStateOpen;',
+        'new': 'return true;',
+        'fails': ['display-console'],
+    },
+    'console-does-not-wait': {
+        'file': 'console.c',
+        'old': 'if (!DisplayConsoleIsDue(slot) || DisplayHasPendingList(slot)) {',
+        'new': 'if (!DisplayConsoleIsDue(slot)) {',
+        'fails': ['display-console'],
+    },
+    'console-waits-forever': {
+        'file': 'service.c',
+        'old': 'status = DisplayConsoleShow(service, i);',
+        'new': 'status = OS_EOK;',
+        'fails': ['display-console'],
+    },
+    'console-old-list-shown': {
+        'file': 'console.c',
+        'old': 'if (console->ListNumber != info.ListNumber) {',
+        'new': 'if (false) {',
+        'fails': ['display-console'],
+    },
+    'console-list-number-not-stored': {
+        'file': 'console.c',
+        'old': '    slot->Console.ListNumber = listNumber;\n',
+        'new': '    (void)listNumber;\n',
+        'fails': ['display-console'],
+    },
+    'console-failed-describe-hidden': {
+        'file': 'console.c',
+        'old': ('    if (status != OS_EOK) {\n'
+                '        console->State = DisplayConsoleFailed;\n'
+                '        return status;\n'
+                '    }\n\n'
+                '    // The mode index'),
+        'new': ('    if (status != OS_EOK) {\n'
+                '        console->State = DisplayConsoleFailed;\n'
+                '        return OS_EOK;\n'
+                '    }\n\n'
+                '    // The mode index'),
+        'fails': ['display-console'],
+    },
+    'console-failed-start-repeated': {
+        'file': 'console.c',
+        'old': ('    if (status != OS_EOK) {\n'
+                '        console->State = DisplayConsoleFailed;\n'
+                '        return status;\n'
+                '    }\n'
+                '    console->State = DisplayConsoleGiven;'),
+        'new': ('    if (status != OS_EOK) {\n'
+                '        return status;\n'
+                '    }\n'
+                '    console->State = DisplayConsoleGiven;'),
+        'fails': ['display-console'],
+    },
+    'console-given-again': {
+        'file': 'console.c',
+        'old': '    console->State = DisplayConsoleGiven;\n',
+        'new': '',
+        'fails': ['display-console'],
+    },
+    'console-failed-never-tried-again': {
+        'file': 'console.c',
+        'old': 'if (output->Console.State == DisplayConsoleFailed) {',
+        'new': 'if (false) {',
+        'fails': ['display-console'],
+    },
+    'console-refused-state-kept': {
+        'file': 'console.c',
+        'old': '    slot->Console = previous;\n',
+        'new': '    (void)previous;\n',
+        'fails': ['display-console'],
+    },
+    'console-state-before-failed-start-kept': {
+        'file': 'console.c',
+        'old': '    if (slot->ListCount == 0) {\n        slot->Console.State = DisplayConsoleNone;\n    }\n',
+        'new': '',
+        'fails': ['display-console'],
+    },
+    'console-forgotten-behind-client': {
+        'file': 'state.c',
+        'old': '    output->ListCount++;\n    DisplayConsoleOffScreen(output);\n',
+        'new': '    output->ListCount++;\n',
+        'fails': ['display-console'],
+    },
+    'console-forgotten-after-stop': {
+        'file': 'state.c',
+        'old': '    __DropOlderLists(service, slot, slot->ListCount);\n    DisplayConsoleOffScreen(slot);\n',
+        'new': '    __DropOlderLists(service, slot, slot->ListCount);\n',
+        'fails': ['display-console'],
+    },
+    'console-after-failed-start-of-control': {
+        'file': 'state.c',
+        'old': 'if (status != OS_EOK && service->Outputs[output].ListCount != 0) {',
+        'new': 'if (status != OS_EOK) {',
+        'fails': ['display-console'],
+    },
+    'console-stuck-after-refused-list-of-control': {
+        'file': 'state.c',
+        'old': 'if (status != OS_EOK && service->Outputs[output].ListCount != 0) {',
+        'new': 'if (false) {',
+        'fails': ['display-console'],
+    },
+    'console-over-off-of-control': {
+        'file': 'state.c',
+        'old': '    service->Outputs[output].ControlledBy = session;\n    return status;\n',
+        'new': ('    if (list.Image != NULL) {\n        service->Outputs[output].ControlledBy = session;\n    }\n'
+                '    return status;\n'),
+        'fails': ['display-console'],
+    },
+    'console-after-an-off-list': {
+        'file': 'state.c',
+        'old': '    if (DisplayConsoleIsDue(slot)) {\n        status = DisplayConsoleGive(',
+        'new': '    if (false) {\n        status = DisplayConsoleGive(',
+        'fails': ['display-console'],
+    },
+    'console-not-back-after-off': {
+        'file': 'state.c',
+        'old': ('        status = DisplayConsoleShow(service, output);\n'
+                '        if (status != OS_EOK) {\n'
+                '            WARNING('),
+        'new': ('        status = OS_EOK;\n'
+                '        if (status != OS_EOK) {\n'
+                '            WARNING('),
+        'fails': ['display-console'],
+    },
+    'client-stays-after-refused-console': {
+        'file': 'state.c',
+        'old': '        if (slot->ListCount == 0) {\n            return OS_EOK;\n        }\n',
+        'new': '        return OS_EOK;\n',
+        'fails': ['display-console'],
+    },
+    'off-list-after-stopped-console': {
+        'file': 'state.c',
+        'old': '        if (slot->ListCount == 0) {\n            return OS_EOK;\n        }\n',
+        'new': '',
+        'fails': ['display-console'],
+    },
+    'off-list-given-twice': {
+        'file': 'state.c',
+        'old': 'if (newest == NULL || newest->Session != session) {\n        status',
+        'new': 'if (newest == NULL || (newest->Session != session && newest->Session != NULL)) {\n        status',
+        'fails': ['display-no-console', 'display-console'],
+    },
+    'control-outlives-session': {
+        'file': 'console.c',
+        'old': '    output->ControlledBy = NULL;\n',
+        'new': '',
+        'fails': ['display-console'],
+    },
+    'console-hidden-by-any-session': {
+        'file': 'console.c',
+        'old': '    if (output->ControlledBy != session) {\n        return;\n    }\n',
+        'new': '    (void)session;\n',
+        'fails': ['display-console'],
+    },
+    'console-state-with-released-image': {
+        'file': 'console.c',
+        'old': 'if (console->State != DisplayConsoleNone && console->List.Image == image) {',
+        'new': 'if (image == NULL) {',
+        'fails': ['display-console'],
+    },
+    'console-state-lost-with-any-image': {
+        'file': 'console.c',
+        'old': 'if (console->State != DisplayConsoleNone && console->List.Image == image) {',
+        'new': 'if (image != NULL) {',
+        'fails': ['display-console'],
+    },
+    'console-off-keeps-picture': {
+        'file': 'console.c',
+        'old': 'if (newest != NULL && newest->Session == session) {',
+        'new': 'if (false && newest != NULL && newest->Session == session) {',
+        'fails': ['display-console'],
+    },
+    'console-off-turns-client-off': {
+        'file': 'console.c',
+        'old': 'if (newest != NULL && newest->Session == session) {',
+        'new': 'if (newest != NULL && session != NULL) {',
+        'fails': ['display-console'],
+    },
+    'console-off-does-not-wait': {
+        'file': 'console.c',
+        'old': '        if (DisplayHasPendingList(slot)) {\n            return OS_EBUSY;\n        }\n',
+        'new': '',
+        'fails': ['display-console'],
+    },
+    'console-off-keeps-state': {
+        'file': 'console.c',
+        'old': '    slot->Console.State = DisplayConsoleNone;\n    return OS_EOK;\n',
+        'new': '    return OS_EOK;\n',
+        'fails': ['display-console'],
+    },
+    'no-room-for-both-ends': {
+        'file': 'private.h',
+        'old': '#define DISPLAY_OUTPUT_LISTS 4U',
+        'new': '#define DISPLAY_OUTPUT_LISTS 3U',
+        'fails': ['display-console'],
+    },
+    'present-over-another-session': {
+        'file': 'state.c',
+        'old': 'if (newest == NULL || newest->Image == NULL || newest->Session != session) {',
+        'new': 'if (newest == NULL || newest->Image == NULL) {',
+        'fails': ['display-console'],
+    },
+    # The module lock around every request (S4 of
+    # docs/display-mode-setting-design.md).
+    'request-without-lock': {
+        'file': 'protocol.c',
+        'old': ('    usched_mtx_lock(lock);\n'
+                '    status = __CheckRequest(message, requestOut);\n'),
+        'new': ('    status = __CheckRequest(message, requestOut);\n'
+                '    usched_mtx_lock(lock);\n'),
+        'fails': ['display-sessions'],
+    },
+    'refused-request-keeps-lock': {
+        'file': 'protocol.c',
+        'old': ('    if (status != OS_EOK) {\n'
+                '        usched_mtx_unlock(lock);\n'
+                '        return status;\n'
+                '    }\n'
+                '    requestOut->Lock'),
+        'new': ('    if (status != OS_EOK) {\n'
+                '        return status;\n'
+                '    }\n'
+                '    requestOut->Lock'),
+        'fails': ['display-sessions'],
+    },
+    'answer-sent-with-lock': {
+        'file': 'requests.c',
+        'old': ('        status = DisplayStateApply(request.Service, &request.Caller, &session, output, &state);\n'
+                '        DisplayRequestEnd(&request);\n'
+                '    }\n'
+                '    __CheckAnswer("apply_state", ctt_display_apply_state_response(message, status));\n'),
+        'new': ('        status = DisplayStateApply(request.Service, &request.Caller, &session, output, &state);\n'
+                '    }\n'
+                '    __CheckAnswer("apply_state", ctt_display_apply_state_response(message, status));\n'
+                '    if (status == OS_EOK) {\n'
+                '        DisplayRequestEnd(&request);\n'
+                '    }\n'),
+        'fails': ['display-states'],
+    },
+    'service-used-after-unlock': {
+        'file': 'requests.c',
+        'old': ('        status = DisplayOutputQuery(request.Service, &request.Caller, &session, index, &info);\n'
+                '        DisplayRequestEnd(&request);\n'),
+        'new': ('        DisplayRequestEnd(&request);\n'
+                '        status = DisplayOutputQuery(request.Service, &request.Caller, &session, index, &info);\n'),
+        'fails': ['display-sessions'],
+    },
+    'disconnect-without-lock': {
+        'file': 'protocol.c',
+        'old': ('    usched_mtx_lock(lock);\n'
+                '    if (g_binding.Service != NULL) {\n'
+                '        status = DisplayServiceDisconnect(g_binding.Service, (uint64_t)client);\n'
+                '    }\n'
+                '    usched_mtx_unlock(lock);\n'),
+        'new': ('    if (g_binding.Service != NULL) {\n'
+                '        status = DisplayServiceDisconnect(g_binding.Service, (uint64_t)client);\n'
+                '    }\n'),
+        'fails': ['display-sessions'],
+    },
+    'disconnect-after-detach-served': {
+        'file': 'protocol.c',
+        'old': '    if (g_binding.Service != NULL) {\n        status = DisplayServiceDisconnect(',
+        'new': '    if (true) {\n        status = DisplayServiceDisconnect(',
+        'fails': ['display-sessions'],
+    },
+    'request-after-detach-served': {
+        'file': 'protocol.c',
+        'old': '    if (g_binding.Server == NULL || g_binding.Server != message->server) {',
+        'new': '    if (false && g_binding.Server != message->server) {',
+        'fails': ['display-sessions'],
+    },
+    'attach-without-lock': {
+        'file': 'protocol.c',
+        'old': 'if (authenticate == NULL || lock == NULL) {',
+        'new': 'if (authenticate == NULL) {',
+        'fails': ['display-sessions'],
+    },
     # The wait on rendering (stage 3 of docs/display-render-wait-design.md).
     'feature-bit-not-set': {
         'file': 'service.c',
@@ -331,8 +783,8 @@ MUTATIONS = {
     },
     'version-two-refused': {
         'file': 'session.c',
-        'old': 'version > DISPLAY_COMMON_VERSION ||',
-        'new': 'version > DISPLAY_FIRST_VERSION ||',
+        'old': 'version > DISPLAY_COMMON_VERSION) {',
+        'new': 'version > DISPLAY_FIRST_VERSION) {',
         'fails': ['display-sessions', 'display-renders'],
     },
     'reopen-other-version-accepted': {
@@ -614,10 +1066,10 @@ MUTATIONS = {
     'revoke-before-outputs-off': {
         'file': 'session.c',
         'old': ('    session->State = DisplaySessionStateClosing;\n\n'
-                '    // The outputs go off first.'),
+                '    // The outputs go off first, or'),
         'new': ('    session->State = DisplaySessionStateClosing;\n'
                 '    __RevokeSessionToken(service, session);\n\n'
-                '    // The outputs go off first.'),
+                '    // The outputs go off first, or'),
         'fails': ['display-handles'],
     },
     'handle-calls-optional': {
@@ -670,7 +1122,7 @@ MUTATIONS = {
     },
     'encoding-failure-keeps-session': {
         'file': 'requests.c',
-        'old': '        closeStatus = DisplaySessionClose(request.Service, &request.Caller, &session);',
+        'old': '        closeStatus = DisplaySessionClose(request->Service, &request->Caller, &session);',
         'new': '        closeStatus = OS_EOK;',
         'fails': ['display-handles'],
     },
@@ -799,6 +1251,20 @@ MUTATIONS = {
         'file': 'vali_display.c',
         'old': '   vali_display_drop_events(display, number);\n',
         'new': '   (void)vali_display_drop_events;\n',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-list-number-not-sent': {
+        'source': 'vali',
+        'file': 'vali_display_service.c',
+        'old': '   args.state.ListNumber = display->list_number;\n',
+        'new': '',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-list-number-fixed': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   display->list_number = output.ListNumber;\n',
+        'new': '   display->list_number = 5;\n',
         'fails': ['display-mesa-client'],
     },
     'mesa-apply-repeated': {

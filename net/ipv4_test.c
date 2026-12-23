@@ -9,6 +9,7 @@
 #include "bridge_hooks.h"
 #include "core_access.h"
 #include "runtime/protocols.h"
+#include "wire/bridge/bridge-private.h"
 
 #define DEVICE   1
 #define PORT     0
@@ -195,12 +196,6 @@ CreateStack(Fixture_t* fixture)
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }
         },
-        // The output engine waits longer than ARP tries, so the tests see how
-        // ARP ends a wait. Two echo replies may wait at the same time.
-        .Output = {
-            .MaxRequests = 8, .MaxBytes = 64 * 1024, .MaxPerAccount = 2, .MaxReselections = 2,
-            .WaitNanoseconds = 10 * SECOND, .RetryNanoseconds = 1000
-        },
         .MaxInterfaces = 1, .MaxRoutes = 4, .MaxAddresses = 4, .MaxTimers = 16, .MaxCommands = 2,
         .SourceQuota = 8, .MaxItemsPerPass = 64, .MaxPassNanoseconds = SECOND,
         .Now = Clock, .ClockContext = fixture,
@@ -259,7 +254,6 @@ Stop(Fixture_t* fixture)
     CHECK_OK(NetCoreShutdown(fixture->Core));
     NetArpGetStats(fixture->Modules.Arp, &arp);
     CHECK(BuffersInFlight(fixture) == 0 && arp.Neighbors == 0);
-    CHECK(NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
     // Destroying the stack frees the modules. The leak check of the sanitizer
     // would report one that was left behind.
     CHECK_OK(NetCoreDestroy(fixture->Core));
@@ -695,7 +689,6 @@ TestArpDropsNeighborsWithLink(void)
     NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
     CHECK(stats.Neighbors == 0 && fixture->SentCount == 1);
     CHECK(icmp.RepliesAccepted == 1 && icmp.RepliesFailed == 1);
-    CHECK(NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
     Stop(fixture);
     free(fixture);
 }
@@ -729,6 +722,92 @@ TestEchoToKnownNeighbor(void)
     CHECK(icmp.RepliesSent == 1 && icmp.RepliesFailed == 0);
     NetIpv4GetStats(fixture->Modules.Ipv4, &ipv4);
     CHECK(ipv4.Received == 1 && ipv4.Delivered == 1 && ipv4.FramesBuilt == 1);
+    Stop(fixture);
+    free(fixture);
+}
+
+// Checks how many data frames of each sender the bridge counts for the only
+// interface.
+static void
+CheckPlaces(Fixture_t* fixture, uint32_t icmp, uint32_t udp, uint32_t tcp)
+{
+    NetBridge_t*      bridge = NetCoreGetBridge(fixture->Core);
+    NetInterfaceRef_t interface;
+    const uint32_t*   inUse;
+
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(fixture->Core), DEVICE, PORT, &interface));
+    inUse = bridge->TxDataInUse[interface.Slot];
+    CHECK(inUse[NET_FRAME_SENDER_NONE] == 0 && inUse[NET_FRAME_SENDER_ICMP] == icmp);
+    CHECK(inUse[NET_FRAME_SENDER_UDP] == udp && inUse[NET_FRAME_SENDER_TCP] == tcp);
+}
+
+static void
+IgnoreDatagram(void* context, uint64_t now, NetPacketContext_t* packets, NetPacketRef_t* payload,
+               const NetUdpDatagram_t* datagram)
+{
+    CHECK_OK(NetPacketRelease(packets, payload));
+}
+
+static void
+IgnoreSendCompleted(void* context, oserr_t status)
+{
+    CHECK(status == OS_EOK);
+}
+
+// Each protocol names itself as the sender of its data frames, so the bridge
+// counts them apart. The reply of ARP is a control frame and counts for none.
+static void
+TestProtocolsNameTheirFrames(void)
+{
+    const NetUdpHandlers_t handlers = { .Receive = IgnoreDatagram, .SendCompleted = IgnoreSendCompleted };
+    Fixture_t*             fixture = calloc(1, sizeof(Fixture_t));
+    NetPacketRef_t         payload = NET_PACKET_REF_INVALID;
+    NetUdpSocketRef_t      socket;
+    NetAddress_t           peer;
+    // The IPv4 pseudo-header, and a SYN for a port that nobody listens on.
+    uint8_t                segment[12 + 20] = { 0 };
+    uint8_t                frame[MAX_FRAME];
+    uint32_t               length;
+    uint16_t               sum;
+
+    Start(fixture);
+    length = MakeArp(frame, g_broadcastLink, 1, g_peerLink, g_peerAddress, (uint8_t[6]) { 0 }, g_ourAddress);
+    Offer(fixture, frame, length);
+    CHECK(fixture->SentCount == 1);
+    CheckPlaces(fixture, 0, 0, 0);
+
+    Offer(fixture, frame, MakeEcho(frame, 1, 56));
+    CHECK(fixture->SentCount == 2);
+    CheckPlaces(fixture, 1, 0, 0);
+
+    NetAddressFromIpv4(g_peerAddress, &peer);
+    CHECK_OK(NetUdpSocketOpen(fixture->Modules.Udp, &handlers, &socket));
+    CHECK_OK(NetPacketCreate(NetCoreGetPackets(fixture->Core), 0, &payload));
+    CHECK_OK(NetPacketAppendCopy(NetCoreGetPackets(fixture->Core), &payload, "data", 4));
+    CHECK_OK(NetPacketSeal(NetCoreGetPackets(fixture->Core), &payload));
+    CHECK_OK(NetUdpSocketSend(fixture->Modules.Udp, &socket, &peer, 7000, &payload, fixture->Now));
+    CHECK(fixture->SentCount == 3);
+    CheckPlaces(fixture, 1, 1, 0);
+
+    // The answer of TCP is a reset.
+    memcpy(&segment[0], g_peerAddress, 4);
+    memcpy(&segment[4], g_ourAddress, 4);
+    segment[9] = 6;
+    segment[11] = 20;
+    segment[12 + 0] = 0x9C;
+    segment[12 + 3] = 81;
+    segment[12 + 12] = 0x50;
+    segment[12 + 13] = 0x02;
+    sum = Checksum(segment, sizeof(segment));
+    segment[12 + 16] = (uint8_t)(sum >> 8);
+    segment[12 + 17] = (uint8_t)(sum & 0xFF);
+    Offer(fixture, frame, MakeIpv4(frame, g_peerAddress, g_ourAddress, 6, 0, &segment[12], 20));
+    CHECK(fixture->SentCount == 4);
+    CheckPlaces(fixture, 1, 1, 1);
+
+    FinishTransmits(fixture);
+    CheckPlaces(fixture, 0, 0, 0);
+    CHECK_OK(NetUdpSocketClose(fixture->Modules.Udp, &socket));
     Stop(fixture);
     free(fixture);
 }
@@ -795,7 +874,7 @@ TestEchoResolvesNeighbor(void)
     CHECK(fixture->SentCount == 1 && BuffersInFlight(fixture) == 0);
     CheckArp(&fixture->Sent[0], g_broadcastLink, 1, g_ourAddress, (uint8_t[6]) { 0 }, g_peerAddress);
     NetOutputGetStats(NetCoreGetOutput(fixture->Core), &output);
-    CHECK(output.LiveRequests == 1 && output.NeighborWaits == 1);
+    CHECK(output.PacketsQueued == 1 && output.PacketsSent == 0);
     FinishTransmits(fixture);
 
     // The answer of the peer lets the reply go.
@@ -810,7 +889,7 @@ TestEchoResolvesNeighbor(void)
     NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
     CHECK(icmp.RepliesSent == 1);
     NetOutputGetStats(NetCoreGetOutput(fixture->Core), &output);
-    CHECK(output.LiveRequests == 0);
+    CHECK(output.WaitingSent == 1);
     Stop(fixture);
     free(fixture);
 }
@@ -847,7 +926,7 @@ TestEchoToSilentNeighbor(void)
     NetArpGetStats(fixture->Modules.Arp, &arp);
     NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
     CHECK(fixture->SentCount == 3 && arp.RequestsSent == 3 && arp.Unanswered == 1 && arp.Neighbors == 1);
-    CHECK(icmp.RepliesFailed == 1 && NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
+    CHECK(icmp.RepliesFailed == 1);
 
     // While the address is known not to answer, a new packet for it is
     // refused at once and no request is sent.
@@ -873,34 +952,233 @@ TestEchoToSilentNeighbor(void)
 static void
 TestEchoFloodIsLimited(void)
 {
-    Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
-    NetIcmpStats_t icmp;
-    uint8_t        request[MAX_FRAME];
-    uint8_t        frame[MAX_FRAME];
-    uint32_t       length;
-    uint32_t       i;
+    Fixture_t*       fixture = calloc(1, sizeof(Fixture_t));
+    NetIcmpStats_t   icmp;
+    NetPacketStats_t packets;
+    uint8_t          request[MAX_FRAME];
+    uint8_t          frame[MAX_FRAME];
+    uint32_t         length;
+    uint32_t         i;
 
     Start(fixture);
 
     // Five requests arrive while the link address of the sender is unknown.
-    // Two replies may wait, the others are not made. One ARP request is sent
-    // for all of them.
+    // Four replies may wait, so the fifth takes the place of the first. One ARP
+    // request is sent for all of them.
     for (i = 0; i < 5; i++) {
         length = MakeEcho(request, (uint16_t)(20 + i), 16);
         Offer(fixture, request, length);
     }
     NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
-    CHECK(icmp.EchoRequests == 5 && icmp.RepliesAccepted == 2 && icmp.RepliesRefused == 3);
+    CHECK(icmp.EchoRequests == 5 && icmp.RepliesAccepted == 5 && icmp.RepliesFailed == 1);
     CHECK(fixture->SentCount == 1 && BuffersInFlight(fixture) == 0);
 
-    // The two that waited are sent once the peer answers.
+    // The waiting frames leave through the four control places of the bridge, and
+    // the ARP request has one of them until it ends.
+    FinishTransmits(fixture);
+
+    // The four that waited are sent once the peer answers.
     length = MakeArp(frame, g_ourLink, 2, g_peerLink, g_peerAddress, g_ourLink, g_ourAddress);
     Offer(fixture, frame, length);
-    CHECK(fixture->SentCount == 3);
+    CHECK(fixture->SentCount == 5);
     FinishTransmits(fixture);
     NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
-    CHECK(icmp.RepliesSent == 2);
+    CHECK(icmp.RepliesSent == 4);
+
+    // Now the address is known. The bridge has eight data places and keeps one
+    // for UDP and one for TCP, so the seventh reply is refused.
+    for (i = 0; i < 7; i++) {
+        length = MakeEcho(request, (uint16_t)(40 + i), 16);
+        Offer(fixture, request, length);
+    }
+    CHECK(fixture->SentCount == 11);
+    NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
+    CHECK(icmp.RepliesAccepted == 11 && icmp.RepliesRefused == 1);
+    NetPacketGetStats(NetCoreGetPackets(fixture->Core), &packets);
+    CHECK(packets.PacketsInUse == 0);
+    FinishTransmits(fixture);
     Stop(fixture);
+    free(fixture);
+}
+
+/**
+ * Packets sent with NetOutputSend, through the real IPv4 builder, ARP and bridge.
+ */
+
+// What the completions of the packets reported, by cookie.
+typedef struct SentPackets {
+    uint32_t Ended[16];
+    oserr_t  Status[16];
+} SentPackets_t;
+
+static void
+PacketEnded(void* context, uint64_t cookie, oserr_t status)
+{
+    SentPackets_t* packets = context;
+
+    CHECK(cookie < 16);
+    packets->Ended[cookie]++;
+    packets->Status[cookie] = status;
+}
+
+// Appends the 8 bytes of the segment, which are at context.
+static oserr_t
+WriteEight(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutputFrameInput_t* input,
+           NetFrame_t* frame)
+{
+    return NetFrameAppend(frame, context, input->SegmentLength);
+}
+
+// Sends one packet of protocol 99 whose segment is 8 times the cookie.
+static oserr_t
+SendPacket(Fixture_t* fixture, SentPackets_t* packets, const uint8_t* destination, uint8_t cookie)
+{
+    uint8_t           segment[8];
+    NetOutputPacket_t packet = {
+        .Protocol = 99, .Ip = { .HopLimit = 64 },
+        .WriteSegment = WriteEight, .WriteSegmentContext = segment, .SegmentLength = sizeof(segment),
+        .Sender = NET_FRAME_SENDER_UDP,
+        .Completion = { .Function = PacketEnded, .Context = packets, .Cookie = cookie }
+    };
+
+    memset(segment, cookie, sizeof(segment));
+    NetAddressFromIpv4(destination, &packet.Target.Destination);
+    return NetOutputSend(NetCoreGetOutput(fixture->Core), &packet, fixture->Now);
+}
+
+static void
+CheckPacket(const SentFrame_t* sent, const uint8_t* link, const uint8_t* destination, uint8_t cookie)
+{
+    const uint8_t* ip = &sent->Bytes[14];
+    uint32_t       i;
+
+    CHECK(sent->Length == 14 + 20 + 8);
+    CHECK(memcmp(&sent->Bytes[0], link, 6) == 0 && memcmp(&sent->Bytes[6], g_ourLink, 6) == 0);
+    CHECK(sent->Bytes[12] == 0x08 && sent->Bytes[13] == 0x00);
+    CHECK(ip[0] == 0x45 && ip[3] == 28 && ip[8] == 64 && ip[9] == 99 && Checksum(ip, 20) == 0);
+    CHECK(memcmp(&ip[12], g_ourAddress, 4) == 0 && memcmp(&ip[16], destination, 4) == 0);
+    for (i = 0; i < 8; i++) {
+        CHECK(ip[20 + i] == cookie);
+    }
+}
+
+// The peer is not known, so two packets wait for ARP. Meanwhile the packets to
+// a known host fill the data places of the interface. The answer of the peer
+// still lets the two go, through the control places. Every completion gets the
+// result of the adapter once.
+static void
+TestSendWaitsForArp(void)
+{
+    static const uint8_t otherLink[NET_MAC_SIZE] = { 2, 0, 0, 0, 0, 9 };
+    Fixture_t*           fixture = calloc(1, sizeof(Fixture_t));
+    SentPackets_t        packets = { 0 };
+    NetOutputStats_t     output;
+    uint8_t              frame[MAX_FRAME];
+    uint32_t             length;
+    uint8_t              cookie;
+
+    Start(fixture);
+    length = MakeArp(frame, g_broadcastLink, 1, otherLink, g_otherAddress, (uint8_t[6]) { 0 }, g_ourAddress);
+    Offer(fixture, frame, length);
+    FinishTransmits(fixture);
+    fixture->SentCount = 0;
+    fixture->Finished = 0;
+
+    CHECK_STATUS(OS_EINPROGRESS, SendPacket(fixture, &packets, g_peerAddress, 1));
+    CHECK_STATUS(OS_EINPROGRESS, SendPacket(fixture, &packets, g_peerAddress, 2));
+    CHECK(fixture->SentCount == 1);
+    CheckArp(&fixture->Sent[0], g_broadcastLink, 1, g_ourAddress, (uint8_t[6]) { 0 }, g_peerAddress);
+
+    // One sender alone gets 6 of the 8 data places.
+    for (cookie = 3; cookie < 9; cookie++) {
+        CHECK_OK(SendPacket(fixture, &packets, g_otherAddress, cookie));
+        CheckPacket(&fixture->Sent[cookie - 2], otherLink, g_otherAddress, cookie);
+    }
+    CHECK_STATUS(OS_EBUSY, SendPacket(fixture, &packets, g_otherAddress, 9));
+    CHECK(fixture->SentCount == 7);
+
+    length = MakeArp(frame, g_ourLink, 2, g_peerLink, g_peerAddress, g_ourLink, g_ourAddress);
+    Offer(fixture, frame, length);
+    CHECK(fixture->SentCount == 9 && packets.Ended[1] == 0 && packets.Ended[2] == 0);
+    CheckPacket(&fixture->Sent[7], g_peerLink, g_peerAddress, 1);
+    CheckPacket(&fixture->Sent[8], g_peerLink, g_peerAddress, 2);
+
+    FinishTransmits(fixture);
+    for (cookie = 1; cookie < 9; cookie++) {
+        CHECK(packets.Ended[cookie] == 1 && packets.Status[cookie] == OS_EOK);
+    }
+    CHECK(packets.Ended[9] == 0);
+    NetOutputGetStats(NetCoreGetOutput(fixture->Core), &output);
+    CHECK(output.PacketsSent == 6 && output.PacketsQueued == 2 && output.PacketsRefused == 1);
+    CHECK(output.WaitingSent == 2 && output.WaitingNoRoom == 0);
+    Stop(fixture);
+    free(fixture);
+}
+
+// A packet to a broadcast address gets the Ethernet broadcast address, and ARP
+// asks the link nothing.
+static void
+TestSendToBroadcast(void)
+{
+    static const uint8_t destinations[2][4] = { { 255, 255, 255, 255 }, { 10, 0, 0, 255 } };
+    Fixture_t*           fixture = calloc(1, sizeof(Fixture_t));
+    SentPackets_t        packets = { 0 };
+    NetOutputPacket_t    packet = {
+        .Target = { .Broadcast = NET_OUTPUT_BROADCAST_ALLOWED }, .Protocol = 99, .Ip = { .HopLimit = 64 },
+        .WriteSegment = WriteEight, .SegmentLength = 8, .Sender = NET_FRAME_SENDER_UDP,
+        .Completion = { .Function = PacketEnded, .Context = &packets }
+    };
+    NetArpStats_t        arp;
+    uint8_t              segment[8];
+    uint32_t             i;
+
+    Start(fixture);
+    packet.WriteSegmentContext = segment;
+    for (i = 0; i < 2; i++) {
+        memset(segment, (int)i, sizeof(segment));
+        NetAddressFromIpv4(destinations[i], &packet.Target.Destination);
+        packet.Completion.Cookie = i;
+        CHECK_OK(NetOutputSend(NetCoreGetOutput(fixture->Core), &packet, fixture->Now));
+        CHECK(fixture->SentCount == i + 1);
+        CheckPacket(&fixture->Sent[i], g_broadcastLink, destinations[i], (uint8_t)i);
+    }
+    FinishTransmits(fixture);
+    CHECK(packets.Ended[0] == 1 && packets.Status[0] == OS_EOK);
+    CHECK(packets.Ended[1] == 1 && packets.Status[1] == OS_EOK);
+    NetArpGetStats(fixture->Modules.Arp, &arp);
+    CHECK(arp.RequestsSent == 0 && arp.Neighbors == 0);
+    Stop(fixture);
+    free(fixture);
+}
+
+// A waiting packet ends when the link goes down, when nobody answers and when
+// the stack shuts down.
+static void
+TestSendEndsWithLink(void)
+{
+    Fixture_t*    fixture = calloc(1, sizeof(Fixture_t));
+    SentPackets_t packets = { 0 };
+    uint32_t      i;
+
+    Start(fixture);
+    CHECK_STATUS(OS_EINPROGRESS, SendPacket(fixture, &packets, g_peerAddress, 1));
+    SetLink(fixture, false);
+    CHECK(packets.Ended[1] == 1 && packets.Status[1] == OS_EHOSTUNREACHABLE);
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, SendPacket(fixture, &packets, g_peerAddress, 2));
+    SetLink(fixture, true);
+
+    CHECK_STATUS(OS_EINPROGRESS, SendPacket(fixture, &packets, g_peerAddress, 3));
+    for (i = 0; i < 3; i++) {
+        CHECK(packets.Ended[3] == 0);
+        fixture->Now += SECOND;
+        Drain(fixture);
+    }
+    CHECK(packets.Ended[3] == 1 && packets.Status[3] == OS_EHOSTUNREACHABLE);
+
+    CHECK_STATUS(OS_EINPROGRESS, SendPacket(fixture, &packets, g_otherAddress, 4));
+    Stop(fixture);
+    CHECK(packets.Ended[4] == 1 && packets.Status[4] == OS_ECANCELLED);
+    CHECK(packets.Ended[1] == 1 && packets.Ended[2] == 0 && packets.Ended[3] == 1);
     free(fixture);
 }
 
@@ -1283,7 +1561,7 @@ TestIcmpIsIdleWithoutPendingReplies(void)
     uint8_t               frame[MAX_FRAME];
     uint8_t               message[MAX_FRAME];
     uint32_t              length;
-    const NetIcmpConfig_t config = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
+    const NetIcmpConfig_t config = { .HopLimit = 64, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
 
     CreateStack(fixture);
     NetCoreGetServices(fixture->Core, &services);
@@ -1752,7 +2030,7 @@ static void
 TestUnreachableRateLimit(void)
 {
     Fixture_t*            fixture = calloc(1, sizeof(Fixture_t));
-    const NetIcmpConfig_t config = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 2, .ErrorBurst = 2 };
+    const NetIcmpConfig_t config = { .HopLimit = 64, .ErrorsPerSecond = 2, .ErrorBurst = 2 };
     uint8_t               broadcast[4] = { 255, 255, 255, 255 };
     uint8_t               payload[8] = { 0 };
     NetIcmp_t*            icmp = StartWithIcmp(fixture, &config);
@@ -1804,7 +2082,7 @@ TestIcmpConfigChecks(void)
     NetModuleServices_t services;
     NetModuleServices_t capturing;
     CapturedModule_t    captured;
-    NetIcmpConfig_t     config = { .HopLimit = 64, .Account = 1, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
+    NetIcmpConfig_t     config = { .HopLimit = 64, .ErrorsPerSecond = 1, .ErrorBurst = 1 };
     NetIcmp_t*          icmp = NULL;
 
     CreateStack(fixture);
@@ -1845,10 +2123,14 @@ main(void)
     TestArpDropsNeighborsWithAdapter();
     TestArpDropsNeighborsWithLink();
     TestEchoToKnownNeighbor();
+    TestProtocolsNameTheirFrames();
     TestEchoSizes();
     TestEchoResolvesNeighbor();
     TestEchoToSilentNeighbor();
     TestEchoFloodIsLimited();
+    TestSendWaitsForArp();
+    TestSendToBroadcast();
+    TestSendEndsWithLink();
     TestIpv4Drops();
     TestDirectedBroadcastReceive();
     TestIcmpChecks();

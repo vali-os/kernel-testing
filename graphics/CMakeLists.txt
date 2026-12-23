@@ -357,6 +357,8 @@ add_executable(graphics-protocol-waits-test protocol_waits_test.c)
 target_link_libraries(graphics-protocol-waits-test PRIVATE graphics-host-transport
     graphics-test-backend graphics-test-protocol graphics-wait-fixture)
 target_compile_options(graphics-protocol-waits-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+# The test runs the work of another job in the middle of a reply's send.
+target_link_options(graphics-protocol-waits-test PRIVATE -Wl,--wrap=gracht_server_respond)
 add_test(NAME graphics-protocol-waits COMMAND graphics-protocol-waits-test)
 set_tests_properties(graphics-protocol-waits PROPERTIES TIMEOUT 20)
 
@@ -775,6 +777,36 @@ target_link_libraries(graphics-displaytest-session-end-test PRIVATE graphics-dis
 target_compile_options(graphics-displaytest-session-end-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-displaytest-session-end COMMAND graphics-displaytest-session-end-test)
 set_tests_properties(graphics-displaytest-session-end PROPERTIES TIMEOUT 20)
+
+# The steps of the modes mode of the display board test
+# (testing/target/displaytest/modes.c), built unchanged against a model of the
+# display module. The test supplies the log.
+add_library(graphics-displaytest-modes STATIC ${DISPLAY_TEST_DIR}/modes.c)
+target_include_directories(graphics-displaytest-modes PUBLIC ${DISPLAY_TEST_DIR}
+    ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(graphics-displaytest-modes PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(graphics-displaytest-modes PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include)
+target_compile_options(graphics-displaytest-modes PRIVATE -Wall -Wextra -Werror)
+
+add_executable(graphics-displaytest-modes-test displaytest_modes_test.c)
+target_link_libraries(graphics-displaytest-modes-test PRIVATE graphics-displaytest-modes)
+target_compile_options(graphics-displaytest-modes-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-modes COMMAND graphics-displaytest-modes-test)
+set_tests_properties(graphics-displaytest-modes PROPERTIES TIMEOUT 60)
+
+# The steps of the hotplug mode of the display board test
+# (testing/target/displaytest/hotplug.c), built unchanged against a model of the
+# display module and of the HDMI cable. It paints with modes.c. The test supplies the
+# log.
+add_library(graphics-displaytest-hotplug STATIC ${DISPLAY_TEST_DIR}/hotplug.c)
+target_compile_options(graphics-displaytest-hotplug PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-displaytest-hotplug PUBLIC graphics-displaytest-modes)
+
+add_executable(graphics-displaytest-hotplug-test displaytest_hotplug_test.c)
+target_link_libraries(graphics-displaytest-hotplug-test PRIVATE graphics-displaytest-hotplug)
+target_compile_options(graphics-displaytest-hotplug-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-hotplug COMMAND graphics-displaytest-hotplug-test)
+set_tests_properties(graphics-displaytest-hotplug PROPERTIES TIMEOUT 60)
 
 # The steps of the graphics-end mode of the display board test
 # (testing/target/displaytest/graphics_end.c), built unchanged against the

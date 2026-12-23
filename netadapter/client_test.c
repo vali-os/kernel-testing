@@ -16,13 +16,16 @@
 
 // A link change that the driver sends right after its OPEN reply is read before
 // that reply is applied. The entry does not know the session yet, so the event
-// is dropped with one log line. The session learns the link by asking for it.
+// is dropped, which is normal and gives no warning. The session learns the link by
+// asking for it. An event of another session is a warning once the port has one.
 static void TestLinkChangeBeforeOpenIsApplied(void)
 {
     struct Fake*          f = calloc(1, sizeof(*f));
     struct AdapterEntry   entry = { .State = ADAPTER_ENTRY_ATTACHED, .Device = 1, .Driver = 2 };
     gracht_client_t*      client = (gracht_client_t*)f;
     NetAdapterRequest_t   request;
+    struct ctt_netadapter_session stale = { Session.id, Session.generation + 1 };
+    struct ctt_netadapter_fault   fault = { .status = OS_EDEVFAULT };
 
     assert(f != NULL);
     Create(f);
@@ -38,8 +41,11 @@ static void TestLinkChangeBeforeOpenIsApplied(void)
         g_netadapterEvents.link_changed(client, &entry, &Session, &f->NewLink);
     }
     assert(f->Adapter->Link.sequence == 0);
-    assert(NetAdapterTestLogCount("WARN") == 1);
+    assert(NetAdapterTestLogCount("WARN") == 0 && NetAdapterTestLogCount("DEBUG") == 0);
+    assert(NetAdapterTestLogCount("TRACE") == 1);
     assert(NetAdapterTestLogContains("device 1 port 0: event 9 for session 10 generation 42 was dropped"));
+    g_netadapterEvents.fault(client, &entry, &Session, &fault);
+    assert(!f->Adapter->Intent.CloseRequested && NetAdapterTestLogCount("ERROR") == 0);
 
     // The transport applies the reply and then stores the identity.
     Handle(f, &request);
@@ -53,7 +59,17 @@ static void TestLinkChangeBeforeOpenIsApplied(void)
     f->NewLink.sequence = 3;
     f->NewLink.status = CTT_NETADAPTER_LINK_STATUS_UP;
     g_netadapterEvents.link_changed(client, &entry, &Session, &f->NewLink);
+    assert(f->Adapter->Link.sequence == 3 && NetAdapterTestLogCount("WARN") == 0);
+
+    // The events dropped before must not hide the first one of another session.
+    f->NewLink.sequence = 4;
+    NetAdapterTestLogReset();
+    for (int i = 0; i < 3; ++i) {
+        g_netadapterEvents.link_changed(client, &entry, &stale, &f->NewLink);
+    }
     assert(f->Adapter->Link.sequence == 3 && NetAdapterTestLogCount("WARN") == 1);
+    assert(NetAdapterTestLogContains("event 9 for session 10 generation 43 was dropped, "
+                                     "the port has session 10 generation 42"));
     Cleanup(f);
     free(f);
 }

@@ -25,11 +25,10 @@ EXCERPTS = ROOT / 'testing/iommu-testdev'
 # The excerpts, each with the --iommu value of its run.
 RUNS = {'vtd-translated': 'intel', 'vtd-caching-mode': 'intel', 'smmuv3-translated': 'smmuv3', 'direct': 'none'}
 
-# How many fault lines the kernel logs in a passing run, and how many accesses the
-# unit refuses. The SMMUv3 reports each access, so there are 50 faults and the
-# lines 1, 2, 4, 8, 16 and 32. VT-d reports one for each of the four cases.
-FAULT_LINES = {'intel': 3, 'smmuv3': 6}
-REFUSED_ACCESSES = 50
+# How many accesses the unit refuses in a passing run, one for each of the cases 2
+# to 5, and how many fault lines the kernel logs. It logs the faults 1, 2 and 4.
+REFUSED_ACCESSES = 4
+FAULT_LINES = 3
 
 FAILURES = []
 
@@ -39,6 +38,10 @@ MUTATIONS = (
      '    if False:\n        problems.append(f\'the test driver logged'),
     ('the cases of the driver are not compared', '    if seen != expected:\n        problems.append(f\'the test driver ran',
      '    if False:\n        problems.append(f\'the test driver ran'),
+    ('the lengths of the cases are not compared',
+     '    if seen != expected:\n        problems.append(f\'the test driver ran',
+     '    if [entry[::2] for entry in seen] != [entry[::2] for entry in expected]:\n'
+     '        problems.append(f\'the test driver ran'),
     ('a missing final line is accepted',
      '    if passed != [len(expected)] or not TESTDEV_PASS_LINE.search(lines[-1]):', '    if False:'),
     ('the line about skipped cases is not needed', '    if len(skipped) != (0 if translated else 1):', '    if False:'),
@@ -46,6 +49,12 @@ MUTATIONS = (
      '            if False:'),
     ('the kernel\'s fault lines are not compared', '    if seen != expected:\n        problems.append(f\'the kernel logged',
      '    if False:\n        problems.append(f\'the kernel logged'),
+    ('a missing line of fault 4 is accepted', '    if seen != expected:\n        problems.append(f\'the kernel logged',
+     '    if seen != expected[:max(len(seen), 2)]:\n        problems.append(f\'the kernel logged'),
+    ('only the numbers of the kernel\'s faults are compared',
+     '    if seen != expected:\n        problems.append(f\'the kernel logged',
+     '    if [entry[0] for entry in seen] != [entry[0] for entry in expected]:\n'
+     '        problems.append(f\'the kernel logged'),
     ('faults of other devices are taken for expected', '        if match is None or int(match[1]) != requester:',
      '        if match is None:'),
     ('a fault line of another kind is dropped', '            other.append(line)\n            continue',
@@ -55,7 +64,7 @@ MUTATIONS = (
      '    if False:'),
     ('the refused accesses in the trace are not compared',
      '    if seen != expected:\n        return [f\'the trace shows', '    if False:\n        return [f\'the trace shows'),
-    ('a fault without a record is accepted', "        if records != [f'{addresses[0]:#x}' for _, addresses in refused]:", '        if False:'),
+    ('a fault without a record is accepted', "        if records != [f'{address:#x}' for _, address in refused]:", '        if False:'),
     ('trace events of other devices are taken for expected',
      'if match is not None and int(match[1], 16) & 0xffff == requester:', 'if match is not None:'),
     ('the transfers of the device are not compared', '    if transfers != logged:', '    if False:'),
@@ -121,13 +130,16 @@ def test_driver_lines(name, iommu, serial, trace):
     refuse(without(serial, last).replace(first, last + '\n' + first, 1), 'the final line is not the last one')
     refuse(changed(serial, last, 'PASS, ', 'PASS, 1'), 'another number of cases')
     refuse(changed(serial, first, 'went through', 'refused'), 'case 1 was refused')
-    refuse(changed(serial, first, ': 64 bytes', ': 32 bytes'), 'case 1 had another length')
+    refuse(changed(serial, first, ': 4 bytes', ': 8 bytes'), 'case 1 had another length')
     refuse(changed(serial, first, ': PASS', ': FAILED, expected: went through'), 'case 1 failed')
     refuse(serial.replace(last, '000009000 [error-1-90] IOMMU test device: closing the DMA context failed: 5\n'
                           + last, 1), 'a failed call')
     refuse(re.sub(r'IOMMU test device: .*', 'IOMMU test device: device 5 is left alone: its result register reads 0x0',
                   serial), 'the device was left alone')
     transfer = line_with(trace, 'iommu_testdev_dma_write ')
+    expect_refused(name, iommu, changed(serial, first, ': 4 bytes', ': 64 bytes'),
+                   changed(trace, transfer, ' len=4', ' len=64'), (serial, trace),
+                   'case 1 had another length in the log and in the trace')
     expect_refused(name, iommu, serial, without(trace, transfer), (serial, trace), 'a transfer the device did not run')
     expect_refused(name, iommu, serial, trace + transfer + '\n', (serial, trace), 'a transfer the driver did not log')
 
@@ -147,12 +159,12 @@ def test_faults(name, iommu, serial, trace):
 
     # Case 4 starts at another byte. Its fault is on the same page, so only the
     # check of the addresses sees it.
-    fourth = re.search(r'case 4 .* at (0x[0-9a-f]+)ff8 ', serial)[1]
-    refuse(serial.replace(f'{fourth}ff8', f'{fourth}ff4'), trace.replace(f'{fourth}ff8', f'{fourth}ff4'),
+    fourth = re.search(r'case 4 .* at (0x[0-9a-f]+)ffc ', serial)[1]
+    refuse(serial.replace(f'{fourth}ffc', f'{fourth}ff8'), trace.replace(f'{fourth}ffc', f'{fourth}ff8'),
            'case 4 had another address')
 
     faults = [line for line in serial.splitlines() if 'DMAManagerReportFault:' in line]
-    expect(len(faults) == FAULT_LINES[iommu], f'{name}: {len(faults)} fault lines')
+    expect(len(faults) == FAULT_LINES, f'{name}: {len(faults)} fault lines')
     for fault in faults:
         refuse(without(serial, fault), trace, f'missing fault line: {fault}')
         refuse(serial.replace(fault, fault + '\n' + fault, 1), trace, f'repeated fault line: {fault}')
@@ -161,9 +173,8 @@ def test_faults(name, iommu, serial, trace):
     permission = line_with(serial, ' permission fault at ')
     refuse(changed(serial, permission, ' permission fault', ' no mapping fault'), trace,
            'the read-only page had no mapping')
-    if iommu == 'intel':
-        refuse(changed(serial, faults[2], ' no mapping fault', ' permission fault'), trace,
-               'the freed page still had a mapping')
+    refuse(changed(serial, faults[-1], ' no mapping fault', ' permission fault'), trace,
+           'the freed page still had a mapping')
     count = re.search(r'fault (\d+) of this domain', faults[-1])[1]
     refuse(changed(serial, faults[-1], f'fault {count} of', f'fault {int(count) * 2} of'), trace, 'too many faults')
     code = re.search(r'\(code (0x[0-9a-f]+)', faults[0])[1]
@@ -190,8 +201,8 @@ def test_faults(name, iommu, serial, trace):
     event = 'vtd_dmar_fault ' if iommu == 'intel' else 'smmuv3_propagate_event '
     refused = [line for line in trace.splitlines() if event in line]
     expect(len(refused) == REFUSED_ACCESSES, f'{name}: {len(refused)} refused accesses in the trace')
-    # Many of these accesses are only in the trace, as the kernel counts most
-    # faults without a line.
+    # The access of case 4 is only in the trace, as the kernel counts fault 3
+    # without a line.
     lines = trace.splitlines()
     for index, position in enumerate([at for at, entry in enumerate(lines) if event in entry], start=1):
         refuse(serial, '\n'.join(lines[:position] + lines[position + 1:]) + '\n',

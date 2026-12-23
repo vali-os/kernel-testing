@@ -83,8 +83,8 @@ MUTATIONS = [
      'a stalled transfer is reported as a success'),
 
     # Flush.
-    (PIPE, '    if (!__IsFlushing(pipe) || pipe->QueuedCount != 0) {', '    if (!__IsFlushing(pipe)) {',
-     'a flush answers while slots are with the controller'),
+    (PIPE, '    if (!__IsFlushing(pipe) || pipe->QueuedCount != 0 || pipe->SendingCount != 0) {',
+     '    if (!__IsFlushing(pipe) || pipe->SendingCount != 0) {', 'a flush answers while slots are with the controller'),
     (PIPE, '    __DropResults(pipe);\n    pipe->Round++;\n    pipe->State = pipe->State == USB_PIPE_GONE_FLUSHING',
      '    pipe->Round++;\n    pipe->State = pipe->State == USB_PIPE_GONE_FLUSHING',
      'a flush keeps the results that were not sent'),
@@ -97,7 +97,7 @@ MUTATIONS = [
     (PIPE, '    if (__IsFlushing(pipe)) {\n        // The client asked for its slots back.',
      '    if (false) {\n        // The client asked for its slots back.',
      'a transfer that ends during a flush does not count for it'),
-    (PIPE, '    if (__IsFlushing(pipe)) {\n        ctt_usbhost_flush_pipe_response(message, OS_EBUSY, pipe->Round);',
+    (PIPE, '    if (pipe->FlushMessage != NULL || pipe->CloseMessage != NULL) {\n        ctt_usbhost_flush_pipe_response(message, OS_EBUSY, pipe->Round);',
      '    if (false) {\n        ctt_usbhost_flush_pipe_response(message, OS_EBUSY, pipe->Round);',
      'a second flush is started while the first waits'),
 
@@ -105,8 +105,8 @@ MUTATIONS = [
     (PIPE, '        pipe->State = pipe->State == USB_PIPE_FLUSHING ? USB_PIPE_GONE_FLUSHING : USB_PIPE_GONE;\n\n'
            '        // A transfer that still waits',
      '        // A transfer that still waits', 'a pulled device leaves its pipes open'),
-    (PIPE, '            if (slot->State != USB_PIPE_SLOT_QUEUED || !__IsOffHardware(slot->Transfer)) {\n                continue;',
-     '            if (true) {\n                continue;', 'slots that wait for a pulled device are not taken back'),
+    (PIPE, '            if (slot->State == USB_PIPE_SLOT_QUEUED && __IsOffHardware(slot->Transfer)) {',
+     '            if (false) {', 'slots that wait for a pulled device are not taken back'),
     (PIPE, '            __StoreResult(pipe, transfer->PipeSlot, OS_ENOENT, USBTRANSFERCODE_INVALID, 0);\n            break;\n'
            '        case USB_PIPE_OPEN:',
      '            __StoreResult(pipe, transfer->PipeSlot, OS_EDEVFAULT, USBTRANSFERCODE_INVALID, 0);\n            break;\n'
@@ -135,9 +135,77 @@ MUTATIONS = [
      'a speed the contract does not have is accepted'),
     (PIPE, '    if (__EndpointHasPipe(controller, description)) {', '    if (false) {',
      'two pipes on one endpoint'),
-    (PIPE, '    if (pipe->QueuedCount != 0 || __IsFlushing(pipe)) {\n        ctt_usbhost_close_pipe_response(message, OS_EBUSY);',
-     '    if (__IsFlushing(pipe)) {\n        ctt_usbhost_close_pipe_response(message, OS_EBUSY);',
+    (PIPE, '    if (pipe->QueuedCount != 0 || pipe->FlushMessage != NULL ||\n', '    if (pipe->FlushMessage != NULL ||\n',
      'a close with slots queued shuts the pipe'),
+
+    # The detach ends the pipes itself.
+    (MANAGER, '    if (UsbPipesDetach(controller, &detach->Address) != OS_EOK) {\n        return false;\n    }\n', '',
+     'a detach is answered with the pipes still mapped'),
+    (MANAGER, '    if (UsbPipesDetach(controller, &detach->Address) != OS_EOK) {\n        return false;\n    }\n',
+     '    (void)UsbPipesDetach(controller, &detach->Address);\n', 'a detach is answered although an unmap failed'),
+    (MANAGER, '    return !__HasTransfers(controller, &detach->Address);', '    return true;',
+     'a detach is answered while a queued transfer is still mapped'),
+    (MANAGER, '        if (transfer->Address.HubAddress == address->HubAddress &&\n'
+              '            transfer->Address.PortAddress == address->PortAddress &&\n'
+              '            transfer->Address.DeviceAddress == address->DeviceAddress) {',
+     '        (void)transfer; (void)address;\n        if (true) {', 'a transfer of any device holds up a detach'),
+    (MANAGER, '            transfer->Address.DeviceAddress == address->DeviceAddress) {', '            true) {',
+     'a transfer of the next device on the port holds up a detach'),
+    (MANAGER, '    UsbPipesDeviceDetached(controller, &address);\n', '',
+     'the slots that wait for a pulled device are not cancelled'),
+    (MANAGER, '        if (detach->State != USB_DETACH_CLEANUP) {', '        if (false) {',
+     'a detach is answered before the controller driver is done'),
+    (MANAGER, '    if (detach->Status != OS_EOK && detach->Status != OS_ENOENT) {\n        return true;\n    }\n', '',
+     'the pipes of a detach that was given up are unmapped'),
+    (MANAGER, '        UsbManagerDetachEnded(detach, err);\n', '', 'a refused detach is never answered'),
+    (MANAGER, '        __AnswerDetach(controller, controller->Detaches.head->value, OS_EOK);\n    }\n}',
+     '        break;\n    }\n}', 'a controller that is taken down leaves a detach unanswered'),
+    (PIPE, '        if (pipe->QueuedCount != 0 || pipe->SendingCount != 0 || pipe->FlushMessage != NULL) {',
+     '        if (pipe->QueuedCount != 0 || pipe->FlushMessage != NULL) {',
+     'a detach unmaps a pipe while its results are being sent'),
+    (PIPE, '        if (pipe->DoneCount != 0) {\n            __SendResults(pipe);\n            if (pipe->DoneCount != 0) {\n'
+           '                __DropResults(pipe);\n            }\n',
+     '        if (pipe->DoneCount != 0) {\n            __SendResults(pipe);\n            if (pipe->DoneCount != 0) {\n'
+     '                return OS_EBUSY;\n            }\n', 'a detach waits for a client that is gone'),
+    (PIPE, '    pipe->State = USB_PIPE_DETACHED;\n    return OS_EOK;\n}\n\n// Frees the record',
+     '    return OS_EOK;\n}\n\n// Frees the record', 'an unmapped pipe is not known as detached'),
+    (PIPE, '    if (pipe->State == USB_PIPE_DETACHED) {\n        __FreePipe(controller, pipe);\n        return OS_ENOENT;\n    }\n',
+     '', 'a close after the detach says OS_EOK'),
+    (PIPE, '    if (pipe->State == USB_PIPE_DETACHED && pipe->SendingCount == 0) {', '    if (false) {',
+     'a flush after the detach says OS_EOK and keeps the record'),
+    (PIPE, '&slotLimit);\n    if (oserr != OS_EOK) {', '&slotLimit);\n    if (oserr != OS_EOK && oserr != OS_ENOENT) {',
+     'a pipe for an absent device is mapped'),
+    (TRANSFER, '    return device == NULL || XhciDeviceIsDetaching(device) ? OS_ENOENT : OS_EOK;',
+     '    return device == NULL ? OS_ENOENT : OS_EOK;', 'a pipe is mapped for a device that is detaching'),
+
+    # A teardown that is pending.
+    (PIPE, '    if (pipe->State != USB_PIPE_DETACHED && controller->State.Phase >= USB_CONTROLLER_DESTROY_PENDING) {',
+     '    if (false) {', 'a flush during a pending teardown is taken'),
+    (PIPE, ' ||\n        controller->State.Phase >= USB_CONTROLLER_DESTROY_PENDING) {\n        return OS_EBUSY;',
+     ') {\n        return OS_EBUSY;', 'a close during a pending teardown unmaps the pipe'),
+
+    # A controller that stops while a flush waits.
+    (PIPE, '        if (pipe->State == USB_PIPE_GONE && __UnmapPipe(controller, pipe) != OS_EOK) {\n            return false;\n        }\n',
+     '', 'the walk over the pipes never ends for a flush that cannot be answered'),
+    (PIPE, '        if (pipe->State == USB_PIPE_GONE && __UnmapPipe(controller, pipe) != OS_EOK) {\n            return false;',
+     '        if (pipe->State == USB_PIPE_GONE) {\n            return false;', 'an unmap that failed is not tried again'),
+    (PIPE, 'pipe->FlushMessage != NULL ||\n        controller->State.Phase', '__IsFlushing(pipe) ||\n        controller->State.Phase',
+     'a close frees a pipe whose flush waits'),
+    (PIPE, '    pipe->Reports |= USB_PIPE_REPORT_UNMAP_FAILED;\n', '', 'an unmap that keeps failing is logged every time'),
+    (PIPE, '        if (pipe->State != USB_PIPE_DETACHED) {\n            WARNING(', '        if (false) {\n            WARNING(',
+     'a pipe that is freed with its pool attached is not logged'),
+    (MANAGER, '    } while (UsbPipesAnswerRequests(controller));', '    } while (false);',
+     'a flush that arrived during a detach waits for the next pass'),
+
+    # Requests that arrive while an event is being sent.
+    (PIPE, '    if (pipe->QueuedCount == 0 && pipe->SendingCount == 0) {', '    if (pipe->QueuedCount == 0) {',
+     'a flush drops the results of an event that is being sent'),
+    (PIPE, '    if (pipe->SendingCount != 0) {\n        pipe->CloseMessage =', '    if (false) {\n        pipe->CloseMessage =',
+     'a close frees the pipe under the event that is being sent'),
+    (PIPE, '        pipe->SendingCount = count;\n', '', 'a pipe does not say that an event is being sent'),
+    (MANAGER, '    (void)UsbPipesAnswerRequests(controller);\n    do {\n        __FinishDetaches(controller);\n'
+              '    } while (UsbPipesAnswerRequests(controller));',
+     '    __FinishDetaches(controller);', 'a flush that waited for an event is never answered'),
     (PIPE, '    pipe->State = USB_PIPE_GONE;\n    for (i = 0; pipe->Slots != NULL && i < pipe->SlotCount; i++) {',
      '    for (i = 0; pipe->Slots != NULL && i < pipe->SlotCount; i++) {',
      'a pipe whose close failed takes requests'),
@@ -145,9 +213,8 @@ MUTATIONS = [
      'a closed pipe keeps the pool'),
     (PIPE, '    oserr = UsbTransferDmaDestroy(transfer);\n', '    oserr = OS_EOK;\n',
      'a closed pipe keeps its mappings'),
-    (PIPE, '                __StoreResult(pipe, i, OS_ENOENT, USBTRANSFERCODE_INVALID, 0);\n            }\n        }\n'
-           '        __SendResults(pipe);\n',
-     '                __StoreResult(pipe, i, OS_ENOENT, USBTRANSFERCODE_INVALID, 0);\n            }\n        }\n',
+    (PIPE, '    __SendResults(pipe);\n    return __UnmapPipe(controller, pipe);\n',
+     '    return __UnmapPipe(controller, pipe);\n',
      'the client is not told when the controller is taken down'),
 
     # The hooks of the manager.
@@ -155,11 +222,11 @@ MUTATIONS = [
      '', 'the manager answers and destroys a slot transfer that ended'),
     (MANAGER, '    if (transfer->Pipe != NULL) {\n        UsbPipeTransferRetired(transfer);\n        return ITERATOR_CONTINUE;\n    }\n',
      '', 'the manager answers and destroys a slot transfer that was taken back'),
-    (MANAGER, '    UsbPipesSendResults(controller);\n\n    controller->State.OperationsInFlight--;\n'
+    (MANAGER, '    UsbPipesSendResults(controller);\n    __FinishRequests(controller);\n\n    controller->State.OperationsInFlight--;\n'
               '    controller->State.ProcessingTransfers = false;',
-     '    controller->State.OperationsInFlight--;\n    controller->State.ProcessingTransfers = false;',
+     '    __FinishRequests(controller);\n\n    controller->State.OperationsInFlight--;\n    controller->State.ProcessingTransfers = false;',
      'no results event after a pass over finished transfers'),
-    (MANAGER, '        if (transfer->Pipe != NULL) {\n            if (UsbPipeDestroyForTransfer(controller, transfer) != OS_EOK) {\n'
+    (MANAGER, '        if (transfer->Pipe != NULL) {\n            if (UsbPipeDetachForTransfer(controller, transfer) != OS_EOK) {\n'
               '                return;\n            }\n            continue;\n        }\n',
      '', 'controller teardown treats a slot transfer like any other'),
 

@@ -150,10 +150,11 @@ usched_mtx_unlock(struct usched_mtx* mutex)
     (void)mutex;
 }
 
-void
+int
 io_buffer_flush_all(uint16_t flags)
 {
     (void)flags;
+    return 0;
 }
 
 // The exit closes streams with this. The test exits without the exit handlers

@@ -196,6 +196,37 @@ def run_mutations(output, header, flags):
         ("drop backend record after failed unpublished cleanup", "kernel/memory/dma/translated.c",
          "__DestroyBackendMapping(mapping->Space, translated);",
          "// Mutant leaks backend reference to config storage."),
+        # Mappings at a fixed device address (F4 of docs/iommu-patch-5e.md).
+        ("put a fixed mapping at another device address", "kernel/memory/dma/translated.c",
+         "translated->Config.DeviceAddress = extents[0].Address;",
+         "translated->Config.DeviceAddress = extents[0].Address + space->Translated.Unit->Config.Granularity;"),
+        ("take a fixed mapping from the allocator", "kernel/memory/dma/translated.c",
+         "        length,\n        NULL,\n        DMABidirectional,",
+         "        length,\n        &(DMAIOVARequest_t) { .Length = length, .Limit = UINT64_MAX },\n        DMABidirectional,"),
+        ("map a range that the allocator can hand out", "kernel/memory/dma/translated.c",
+         "if (!DMAIOVARangeIsKeptOut(space->Translated.Allocator, &range)) {",
+         "if (false && !DMAIOVARangeIsKeptOut(space->Translated.Allocator, &range)) {"),
+        ("check only the first address of a fixed range", "kernel/memory/dma/translated.c",
+         "    if (!DMAIOVARangeIsKeptOut(", "    range.Last = range.First;\n    if (!DMAIOVARangeIsKeptOut("),
+        ("ignore the address limit of the unit", "kernel/memory/dma/translated.c",
+         "if (range.Last > unitConfig->AddressLimit) {", "if (false) {"),
+        ("let a device only read a fixed mapping", "kernel/memory/dma/translated.c",
+         "        DMABidirectional,\n        kind,", "        DMAToDevice,\n        kind,"),
+        ("prepare a fixed mapping on a failed unit", "kernel/memory/dma/translated.c",
+         "unit has failed: %u\",\n                (void*)space, status);\n        return status;\n    }\n\n"
+         "    status = __ValidateExtents(\n        space->Translated.Unit,\n        extent,\n        1,",
+         "unit has failed: %u\",\n                (void*)space, status);\n        return OS_EINVALPARAMS;\n    }\n\n"
+         "    status = __ValidateExtents(\n        space->Translated.Unit,\n        extent,\n        1,"),
+        ("replace an existing mapping with a fixed one", "kernel/memory/dma/address.c",
+         "if (*mappingOut != NULL) {\n        ERROR(\"DMAAddressMappingPrepareFixed:",
+         "if (false) {\n        ERROR(\"DMAAddressMappingPrepareFixed:"),
+        ("drop the space reference of a fixed mapping", "kernel/memory/dma/address.c",
+         "status = DMATranslatedMappingPrepareFixed(space, &extent, kind, &mapping);",
+         "status = DMATranslatedMappingPrepareFixed(space, &extent, kind, &mapping);\n"
+         "    if (status == OS_EOK) { atomic_fetch_sub(&space->References, 1); }"),
+        ("keep the space reference of a failed fixed mapping", "kernel/memory/dma/address.c",
+         "(unsigned long long)length, (void*)space, status);\n        DMAAddressSpaceRelease(&space);",
+         "(unsigned long long)length, (void*)space, status);"),
     )
     for name, path, before, after in mutations:
         original = (ROOT / path).read_text()

@@ -162,34 +162,19 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
         print(result.stdout.strip(), flush=True)
         return None
 
-    def previous_gracht(path, marker):
-        """Returns the newest committed libgracht file without marker."""
-        repository = str(ROOT / 'librt/libgracht')
-        commits = subprocess.run(['git', '-C', repository, 'log', '--format=%H', '--', path],
-                                 capture_output=True, text=True, check=True).stdout.split()
-        for commit in commits:
-            text = subprocess.run(['git', '-C', repository, 'show', commit + ':' + path],
-                                  capture_output=True, text=True, check=True).stdout
-            if marker not in text:
-                return text
-        raise RuntimeError('every version of %s contains %r' % (path, marker))
-
     build_gracht()
     failure = run_gracht()
     if failure is not None:
         raise RuntimeError('requests through gracht: ' + failure)
 
-    # The client from before the fix refuses the abandon after a wait. Each
-    # refusal must be logged, and each request stays in the client.
-    oldClient = previous_gracht('runtime/client.c', '__await_unlink')
-    # The link receive calls have taken a deadline since that version.
-    for before, after in (
-            ('client->link->ops.client.peek(client->link, &incomingLength, &protocolId, flags);',
-             'client->link->ops.client.peek(client->link, &incomingLength, &protocolId, flags, NULL);'),
-            ('client->link->ops.client.recv(client->link, &buffer, flags);',
-             'client->link->ops.client.recv(client->link, &buffer, flags, NULL);')):
-        assert oldClient.count(before) == 1, before
-        oldClient = oldClient.replace(before, after)
+    # A client whose waits stay linked to their request refuses the abandon after a
+    # wait. Each refusal must be logged, and each request stays in the client. It is
+    # today's client without the end of that link, as the committed client from
+    # before that fix does not fit the headers any more.
+    unlink = '    __await_unlink(client, contexts, awaiter);\n'
+    oldClient = (ROOT / GRACHT / 'client.c').read_text()
+    assert oldClient.count(unlink) == 1
+    oldClient = oldClient.replace(unlink, '')
     build_gracht(client=oldClient, defines=['-DGRACHT_ABANDON_REFUSED'])
     failure = run_gracht()
     if failure is not None:
@@ -262,13 +247,8 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
                   '                  context->message_id, errno);\n'
                   '        }\n')
         assert header.count(logged) == 1
-        unlink = '    __await_unlink(client, contexts, awaiter);\n'
-        clientText = (ROOT / GRACHT / 'client.c').read_text()
-        assert clientText.count(unlink) == 1
         grachtMutations = [
-            ({'client': oldClient}, 'the gracht client from before the fix'),
-            ({'client': clientText.replace(unlink, '')},
-             'the await does not end the link to its awaiter'),
+            ({'client': oldClient}, 'the await does not end the link to its awaiter'),
             ({'client': oldClient, 'header': header.replace(
                 logged, '        gracht_client_abandon(client, context);\n'),
               'defines': ['-DGRACHT_ABANDON_REFUSED']},
