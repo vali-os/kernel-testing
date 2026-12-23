@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include <ds/streambuffer.h>
@@ -897,6 +898,158 @@ __CheckNullOptions(void)
     assert(available == 0);
 }
 
+// Resets the ring to index start and puts a packet header with any length in it,
+// followed by payload bytes. A process that shares the ring can do the same.
+static void
+__WriteRawPacket(unsigned int start, size_t header, size_t payload)
+{
+    static unsigned char fill[CAPACITY];
+
+    __ResetWith(start, 0);
+    assert(streambuffer_stream_out(g_stream, &header, sizeof(header), &g_options) == sizeof(header));
+    if (payload != 0) {
+        assert(streambuffer_stream_out(g_stream, fill, payload, &g_options) == payload);
+    }
+}
+
+// A header with this length is refused by every kind of reader. The wait mode
+// fails every wait, so a blocking reader must return at once. Nothing is taken.
+static void
+__CheckRefusedLength(unsigned int start, size_t header, size_t payload)
+{
+    OSTimestamp_t             deadline = {.Seconds = 1, .Nanoseconds = 0};
+    streambuffer_rw_options_t timed = {.flags = 0, .deadline = &deadline};
+    streambuffer_rw_options_t* options[] = { &g_options, &g_peek, &g_block, &g_blockPeek, &timed, NULL };
+    streambuffer_packet_ctx_t packet;
+    size_t                    index;
+
+    __WriteRawPacket(start, header, payload);
+    for (index = 0; index < sizeof(options) / sizeof(options[0]); index++) {
+        assert(streambuffer_read_packet_start(g_stream, options[index], &packet) == 0);
+        assert(atomic_load(&g_stream->consumer_index) == start);
+        assert(atomic_load(&g_stream->consumer_comitted_index) == start);
+    }
+}
+
+// Packet lengths that the write side never stores, with a few bytes after the
+// header and with a full ring. start is the index of the header.
+static void
+__CheckPacketLengths(unsigned int start)
+{
+    const size_t              refused[] = { 0, SIZE_MAX, SIZE_MAX - 3, SIZE_MAX - sizeof(size_t) + 1,
+                                            CAPACITY, CAPACITY - sizeof(size_t) + 1 };
+    static unsigned char      input[CAPACITY];
+    static unsigned char      output[CAPACITY];
+    const size_t              largest = CAPACITY - sizeof(size_t);
+    OSTimestamp_t             deadline = {.Seconds = 1, .Nanoseconds = 0};
+    streambuffer_rw_options_t timed = {.flags = 0, .deadline = &deadline};
+    streambuffer_packet_ctx_t packet;
+    size_t                    index;
+
+    for (index = 0; index < sizeof(refused) / sizeof(refused[0]); index++) {
+        __CheckRefusedLength(start, refused[index], 0);
+        __CheckRefusedLength(start, refused[index], 4);
+        __CheckRefusedLength(start, refused[index], largest);
+    }
+
+    // The largest packet that the write side can make is read.
+    __FillPattern(input, sizeof(input), 41);
+    for (index = 0; index < 2; index++) {
+        __ResetWith(start, 0);
+        assert(streambuffer_write_packet_start(g_stream, largest + 1, &g_options, &packet) == 0);
+        assert(streambuffer_write_packet_start(g_stream, largest, &g_options, &packet) == largest);
+        streambuffer_write_packet_data(input, largest, &packet);
+        streambuffer_write_packet_end(&packet);
+        assert(streambuffer_read_packet_start(g_stream, index == 0 ? &g_options : &timed, &packet) == largest);
+        streambuffer_read_packet_data(output, largest, &packet);
+        streambuffer_read_packet_end(&packet);
+        assert(!memcmp(output, input, largest));
+    }
+
+    // A good length whose bytes are not all there, and a part of a header, are
+    // waited for until the deadline.
+    g_waitMode = WAIT_MODE_TIMEOUT;
+    g_waits = 0;
+    __WriteRawPacket(start, largest, 4);
+    assert(streambuffer_read_packet_start(g_stream, &timed, &packet) == 0 && g_waits == 1);
+    __ResetWith(start, 0);
+    assert(streambuffer_stream_out(g_stream, input, sizeof(size_t) - 1, &g_options) == sizeof(size_t) - 1);
+    memset(g_stream->buffer, 0, CAPACITY);
+    assert(streambuffer_read_packet_start(g_stream, &timed, &packet) == 0 && g_waits == 2);
+    g_waitMode = WAIT_MODE_FORBIDDEN;
+}
+
+// The ring of the check below, and the page that holds the packet header.
+static streambuffer_t* g_reusedStream;
+static unsigned char*  g_reusedPage;
+static size_t          g_reusedPageSize;
+static unsigned int    g_reusedFaults;
+
+// Runs when the reader touches the header, after it read the indices. Another
+// reader takes the packet, and a writer fills the ring with 0xFF bytes. The
+// interrupted reader then reads those bytes as its header.
+static void
+__OnHeaderRead(int signal)
+{
+    size_t                    length = g_reusedStream->capacity - sizeof(size_t);
+    unsigned char             byte = 0xFF;
+    streambuffer_packet_ctx_t packet;
+    size_t                    index;
+    (void)signal;
+
+    // A second fault is a real one. Without this it would repeat forever.
+    if (g_reusedFaults++ != 0 || mprotect(g_reusedPage, g_reusedPageSize, PROT_READ | PROT_WRITE) != 0) {
+        abort();
+    }
+    assert(streambuffer_read_packet_start(g_reusedStream, &g_options, &packet) == 4);
+    streambuffer_read_packet_end(&packet);
+    assert(streambuffer_write_packet_start(g_reusedStream, length, &g_options, &packet) == length);
+    for (index = 0; index < length; index++) {
+        streambuffer_write_packet_data(&byte, 1, &packet);
+    }
+    streambuffer_write_packet_end(&packet);
+}
+
+// A header that was taken and written over while a reader looked at it is not a
+// refused packet. The reader must look again and get the next packet. The page
+// of the header cannot be read at first, so the other side runs at exactly that
+// moment.
+static void
+__CheckReusedHeader(void)
+{
+    unsigned char             data[4] = {1, 2, 3, 4};
+    streambuffer_packet_ctx_t packet;
+    unsigned int              start;
+    size_t                    capacity;
+
+    g_reusedPageSize = (size_t)sysconf(_SC_PAGESIZE);
+    capacity = g_reusedPageSize * 4 - sizeof(streambuffer_t);
+    g_reusedStream = aligned_alloc(g_reusedPageSize, g_reusedPageSize * 4);
+    assert(g_reusedStream != NULL);
+    g_reusedPage = (unsigned char*)g_reusedStream + g_reusedPageSize;
+    g_reusedFaults = 0;
+
+    // The packet starts at the first byte of the second page. The indices are
+    // in the first page.
+    streambuffer_construct(g_reusedStream, capacity, STREAMBUFFER_MULTIPLE_READERS | STREAMBUFFER_MULTIPLE_WRITERS);
+    start = (unsigned int)(g_reusedPage - g_reusedStream->buffer);
+    atomic_store(&g_reusedStream->producer_index, start);
+    atomic_store(&g_reusedStream->producer_comitted_index, start);
+    atomic_store(&g_reusedStream->consumer_index, start);
+    atomic_store(&g_reusedStream->consumer_comitted_index, start);
+    assert(streambuffer_write_packet_start(g_reusedStream, sizeof(data), &g_options, &packet) == sizeof(data));
+    streambuffer_write_packet_data(data, sizeof(data), &packet);
+    streambuffer_write_packet_end(&packet);
+
+    assert(signal(SIGSEGV, __OnHeaderRead) != SIG_ERR);
+    assert(mprotect(g_reusedPage, g_reusedPageSize, PROT_NONE) == 0);
+    assert(streambuffer_read_packet_start(g_reusedStream, &g_block, &packet) == capacity - sizeof(size_t));
+    assert(signal(SIGSEGV, SIG_DFL) != SIG_ERR);
+    assert(g_reusedFaults == 1);
+    streambuffer_read_packet_end(&packet);
+    free(g_reusedStream);
+}
+
 // Hooks that run inside a wait, after the sleeper announced itself and looked
 // at the stream again. Each is something the other side does at that moment.
 static unsigned char g_hookData[4] = {0xA1, 0xB2, 0xC3, 0xD4};
@@ -1418,6 +1571,9 @@ main(int argc, char** argv)
     __CheckWakes();
     __CheckEndedStream();
     __CheckNullOptions();
+    __CheckPacketLengths(CAPACITY * 3 - 100);
+    __CheckPacketLengths((UINT_MAX / CAPACITY) * CAPACITY - 3);
+    __CheckReusedHeader();
     __CheckWakeBeforeSleep();
     __CheckThreads();
     __CheckPartialThreads();
@@ -1426,7 +1582,7 @@ main(int argc, char** argv)
     }
     free(g_stream);
     printf("Streambuffers: rollover, framing, peeks, spans, full/empty, truncation, deadlines, stream spans, "
-           "consume and commit, wait words, ended streams, partial writes, null options, wakes before sleep and sleeping threads passed%s\n",
+           "consume and commit, wait words, ended streams, partial writes, null options, packet lengths, reused headers, wakes before sleep and sleeping threads passed%s\n",
            packetContention ? ", with 20000 concurrent packets" : ", without the concurrent packets");
     return 0;
 }

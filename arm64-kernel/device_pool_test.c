@@ -28,10 +28,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <os/types/syslog.h>
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+#include <arm64/device-pool-fdt.h>
+#include "device-pool.h"
+#endif
 
 // The pool size the platform file built into this program must answer. The
 // runner passes it, as the Device Tree build links the Raspberry Pi answer and
-// the ACPI build the generic one.
+// the ACPI build the generic one. The Device Tree build also gets the size the
+// Raspberry Pi 5 answers, and the smaller size that the Raspberry Pi 4 takes
+// when no free RAM region holds the first one.
 #if !defined(TEST_POOL_SIZE)
 #error "TEST_POOL_SIZE must be defined by the runner"
 #endif
@@ -64,6 +70,53 @@ void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
     (void)format;
 }
 
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+// Counts how often the board code looks for a region.
+static unsigned int g_searches;
+
+oserr_t __real_Arm64FindDevicePool(const struct VBoot* boot, size_t size, size_t alignment,
+                                   PlatformDevicePool_t* poolOut, const char** reasonOut, const char** nodeOut);
+oserr_t __wrap_Arm64FindDevicePool(const struct VBoot* boot, size_t size, size_t alignment,
+                                   PlatformDevicePool_t* poolOut, const char** reasonOut, const char** nodeOut)
+{
+    g_searches++;
+    return __real_Arm64FindDevicePool(boot, size, alignment, poolOut, reasonOut, nodeOut);
+}
+
+// The report must be one warning with both sizes when the board stepped back
+// from the size in missed, and nothing when missed is zero. The WARNING macro
+// writes to stdout in host tests.
+static void
+__ExpectReport(
+    _In_ size_t missed,
+    _In_ size_t used)
+{
+    char*  text = NULL;
+    size_t length = 0;
+    FILE*  realStdout;
+    char   sizes[128];
+
+    g_forbidAllocation = false;
+    fflush(stdout);
+    realStdout = stdout;
+    stdout = open_memstream(&text, &length);
+    assert(stdout != NULL);
+    RpiDevicePoolReport();
+    assert(fclose(stdout) == 0);
+    stdout = realStdout;
+
+    if (missed == 0) {
+        assert(length == 0);
+    } else {
+        snprintf(sizes, sizeof(sizes), "fits a device pool of %zu bytes, using %zu bytes", missed, used);
+        assert(strstr(text, sizes) != NULL);
+        assert(strstr(strstr(text, "RpiDevicePoolReport") + 1, "RpiDevicePoolReport") == NULL);
+    }
+    free(text);
+    g_forbidAllocation = true;
+}
+#endif
+
 // The kernel's ERROR macro writes to stderr in host tests. Capture it to see
 // exactly what a failed pool selection reports.
 static char*  g_captured;
@@ -89,6 +142,39 @@ __EndCapture(void)
     g_forbidAllocation = true;
     return g_captured;
 }
+
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+// Read the saved pool as memory setup does. The log line must name the base
+// and the placement that the board recorded, also after a step back. The DEBUG
+// macro writes to stdout in host tests.
+static oserr_t
+__GetPlacedPool(
+    _Out_ PlatformDevicePool_t* pool,
+    _In_  uint64_t              expectedBase)
+{
+    char*   text = NULL;
+    size_t  length = 0;
+    FILE*   realStdout;
+    char    line[128];
+    oserr_t status;
+
+    g_forbidAllocation = false;
+    fflush(stdout);
+    realStdout = stdout;
+    stdout = open_memstream(&text, &length);
+    assert(stdout != NULL);
+    status = MmuGetDevicePool(pool);
+    assert(fclose(stdout) == 0);
+    stdout = realStdout;
+
+    snprintf(line, sizeof(line), "device pool at 0x%llx placed within the Device Tree DMA routes",
+             (unsigned long long)expectedBase);
+    assert(strstr(text, line) != NULL);
+    free(text);
+    g_forbidAllocation = true;
+    return status;
+}
+#endif
 
 static void
 __ExpectUnchanged(
@@ -120,6 +206,9 @@ main(int argc, char** argv)
     PlatformDevicePool_t saved;
     uint64_t            expectedBase;
     uint64_t            expectedLength;
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+    size_t              missedLength = 0;
+#endif
     oserr_t             expectedStatus;
     unsigned int        mode;
     unsigned char       savedMagic;
@@ -178,6 +267,24 @@ main(int argc, char** argv)
         entries[1].Length = 0x3a400000;
         entries[2] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x40000000, 0, 0xbc000000, 0 };
         entries[3] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x100000000ULL, 0, 0x100000000ULL, 0 };
+    } else if (mode == 12) {
+        // Raspberry Pi 4 with 1 GB. This map is an assumption: it is the map
+        // in the boot log of a 4 GB board without the RAM above 1 GiB. The
+        // loader's own memory and the ramdisk split the RAM.
+        entries[1].Length = 0x29d8d000;
+        entries[2] = (struct VBootMemoryEntry) { VBootMemoryType_Firmware, 0x2ad8d000, 0, 0x4273000, 0 };
+        entries[3] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x2f000000, 0, 0xc400000, 0 };
+    } else if (mode == 13) {
+        // The largest free region below 1 GiB is 174 MiB long.
+        entries[1] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x10000000, 0, 0x4000000, 0 };
+        entries[2] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x30600000, 0, 0xae00000, 0 };
+        entries[3] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x40000000, 0, 0xbc000000, 0 };
+    } else if (mode == 14) {
+        // The largest free region below 1 GiB is 46 MiB long. The RAM above
+        // it is no help, as not every DMA route reaches it.
+        entries[1] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x10000000, 0, 0x2000000, 0 };
+        entries[2] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x38600000, 0, 0x2e00000, 0 };
+        entries[3] = (struct VBootMemoryEntry) { VBootMemoryType_Available, 0x40000000, 0, 0xbc000000, 0 };
     }
     assert(Arm64ValidateBootMemory(&boot, MEMORY_LOCATION_RING3_CODE) == OS_EOK);
     g_forbidAllocation = true;
@@ -197,6 +304,12 @@ main(int argc, char** argv)
         assert(MmuGetDevicePool(&pool) == status);
         message = __EndCapture();
         __ExpectUnchanged(&pool);
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+        // Only a missing region is a reason to look for a smaller one. A board
+        // without a pool has no step back to report.
+        assert(status == OS_ENOENT || g_searches == 1);
+        __ExpectReport(0, 0);
+#endif
 
         // One message names the real cause.
         assert(strstr(message, "device pool unavailable") != NULL);
@@ -218,10 +331,21 @@ main(int argc, char** argv)
         expectedLength = TEST_PI5_POOL_SIZE;
     }
 #endif
+#if defined(TEST_SMALL_POOL_SIZE)
+    // Mode 11 has the usual map and a tree whose DMA window is too short for
+    // the preferred size.
+    if (mode == 11 || mode == 13) {
+        expectedLength = TEST_SMALL_POOL_SIZE;
+        missedLength = TEST_POOL_SIZE;
+    }
+#endif
     if ((mode == 1 || mode == 7) && expectedBase == entries[2].PhysicalBase) {
         expectedLength = entries[2].Length;
     }
     assert(saved.Base == expectedBase && saved.Length == expectedLength && !saved.Cached);
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+    __ExpectReport(missedLength, expectedLength);
+#endif
 
     // Later reservation must consume the saved early choice without parsing
     // firmware or selecting again, even if the inputs have changed.
@@ -229,7 +353,11 @@ main(int argc, char** argv)
     g_blob[0] = 0;
     entries[1].Type = VBootMemoryType_Reserved;
     pool = (PlatformDevicePool_t) { .Base = 0xfeed, .Length = 0xfeed, .Cached = true };
+#if defined(__OSCONFIG_DEVICETREE_SUPPORT)
+    assert(__GetPlacedPool(&pool, expectedBase) == OS_EOK);
+#else
     assert(MmuGetDevicePool(&pool) == OS_EOK);
+#endif
     assert(pool.Base == saved.Base && pool.Length == saved.Length && pool.Cached == saved.Cached);
 #if defined(__OSCONFIG_DEVICETREE_SUPPORT)
     // A failed preparation must erase a previous selection, not expose it later.
@@ -238,6 +366,7 @@ main(int argc, char** argv)
     assert(Arm64SelectedDevicePool().Length == 0);
     assert(MmuGetDevicePool(&pool) != OS_EOK);
     __ExpectUnchanged(&pool);
+    __ExpectReport(0, 0);
 #endif
     g_blob[0] = savedMagic;
     g_forbidAllocation = false;

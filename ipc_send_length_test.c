@@ -36,6 +36,15 @@ MemorySpaceCopyFromUser(
     return OS_EOK;
 }
 
+// The time since boot that a send compares its deadline with.
+void
+SystemTimerGetMonotonicTime(
+    _Out_ OSTimestamp_t* time)
+{
+    time->Seconds = 1;
+    time->Nanoseconds = 0;
+}
+
 MSContextSecurity_t*
 MemorySpaceGetSecurityContext(void)
 {
@@ -103,6 +112,12 @@ streambuffer_write_packet_start(
     }
     g_reservations++;
     g_reservedLength = length;
+
+    // The try that does not wait finds a full queue. The deadline is on the call
+    // that may wait.
+    if (options->flags & STREAMBUFFER_NO_BLOCK) {
+        return 0;
+    }
     if (length > sizeof(g_packet)) {
         return 0;
     }
@@ -216,22 +231,22 @@ __TestDeadlineCopy(void)
     g_writtenLength = 0;
     g_reservations = 0;
     assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EOK);
-    assert(g_reservations == 1 && g_reservedDeadline != NULL && g_reservedDeadline != &deadline);
+    assert(g_reservations == 2 && g_reservedDeadline != NULL && g_reservedDeadline != &deadline);
     assert(g_reservedDeadlineValue.Seconds == 33 && g_reservedDeadlineValue.Nanoseconds == 7);
 
     g_writtenLength = 0;
     assert(IpcContextSendMultiple(messages, 1, &deadline, &async) == OS_EOK);
-    assert(g_reservations == 2 && g_reservedDeadline == &deadline);
+    assert(g_reservations == 4 && g_reservedDeadline == &deadline);
 
     g_writtenLength = 0;
     g_copyFails = 1;
     assert(IpcContextSendMultiple(messages, 1, &deadline, NULL) == OS_EINVALPARAMS);
     g_copyFails = 0;
-    assert(g_reservations == 2);
+    assert(g_reservations == 4);
 
     g_writtenLength = 0;
     assert(IpcContextSendMultiple(messages, 1, NULL, NULL) == OS_EOK);
-    assert(g_reservations == 3 && g_reservedDeadline == NULL);
+    assert(g_reservations == 5 && g_reservedDeadline == NULL);
 }
 
 int

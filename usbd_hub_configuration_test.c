@@ -1,4 +1,5 @@
-// Exercise registration rollback and status propagation through the real usbd path.
+// Exercise registration rollback and status propagation through the real usbd path,
+// and the depth usbd tells a SuperSpeed hub (SET_HUB_DEPTH).
 #include "../services/usbd/hubs.c"
 #include "../librt/libds/hashtable.c"
 #include <stdio.h>
@@ -30,6 +31,15 @@ static UsbController_t g_controller;
 static int g_step;
 static int g_failure;
 static oserr_t g_result;
+// The hub the next registration is for: its address, its port count, and
+// the SET_HUB_DEPTH request usbd sent to it, if any.
+static uint8_t g_hubAddress = 5;
+static uint8_t g_hubPorts = 4;
+static int g_depthRequests;
+static uint8_t g_depth;
+static uint8_t g_depthAddress;
+static enum USBTransferCode g_depthCode = USBTRANSFERCODE_SUCCESS;
+static int g_errorLines;
 
 UsbController_t*
 UsbCoreControllerGet(uuid_t deviceId)
@@ -53,7 +63,7 @@ ctt_usbhost_configure_hub(
     const uint8_t ports,
     const uint16_t characteristics)
 {
-    CHECK(g_step++ == 0 && device == 10 && address == 5 && ports == 4);
+    CHECK(g_step++ == 0 && device == 10 && address == g_hubAddress && ports == g_hubPorts);
     CHECK(characteristics == 0x44);
     return g_failure == 1 ? -1 : 0;
 }
@@ -79,9 +89,158 @@ ctt_usbhost_configure_hub_result(
     return g_failure == 3 ? -1 : 0;
 }
 
+// The one request usbd sends to a hub itself: its depth. It is a class
+// request to the device, host to device, without data, and it comes after
+// the controller driver has taken the hub configuration.
+enum USBTransferCode
+UsbExecutePacket(
+    usb_device_context_t* context,
+    uint8_t direction,
+    uint8_t type,
+    uint8_t valueLow,
+    uint8_t valueHigh,
+    uint16_t index,
+    uint16_t length,
+    void* buffer)
+{
+    CHECK(g_step++ == 3);
+    CHECK(direction == USBPACKET_DIRECTION_CLASS && type == 12);
+    CHECK(valueHigh == 0 && index == 0 && length == 0 && buffer == NULL);
+    g_depthRequests++;
+    g_depth = valueLow;
+    g_depthAddress = context->device_address;
+    return g_depthCode;
+}
+
 void
 OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
+    if (level == OSSYSLOGLEVEL_ERROR) {
+        g_errorLines++;
+    }
+}
+
+// Registers hub `deviceId`, which is the device on port 1 of hub `parentId`,
+// and gives back the status. The device has the given address and speed.
+static oserr_t
+__RegisterBehind(
+    uuid_t parentId,
+    uuid_t deviceId,
+    uint8_t address,
+    enum USBSpeed speed,
+    int ports)
+{
+    UsbHub_t* parent = UsbCoreHubsGet(parentId);
+    UsbPortDevice_t* device;
+    UsbPort_t* port;
+
+    CHECK(parent != NULL);
+    port = UsbCoreHubsGetPort(parent, 1);
+    CHECK(port != NULL);
+    if (port->Device == NULL) {
+        port->Device = calloc(1, sizeof(UsbPortDevice_t));
+        CHECK(port->Device != NULL);
+    }
+    device = port->Device;
+    device->DeviceId = deviceId;
+    device->Base.device_address = address;
+    device->Base.speed = (uint8_t)speed;
+
+    g_step = 0;
+    g_failure = 0;
+    g_result = OS_EOK;
+    g_hubAddress = address;
+    g_hubPorts = (uint8_t)ports;
+    g_depthRequests = 0;
+    g_depth = 0xFF;
+    return UsbCoreHubsRegisterAndConfigure(parentId, deviceId, 343, ports, 0x44);
+}
+
+// Removes the hubs 41 to 47 and the device records of their ports.
+static void
+__RemoveChain(void)
+{
+    for (uuid_t id = 47; id >= 10; id--) {
+        UsbHub_t* hub = UsbCoreHubsGet(id);
+        if (hub == NULL) {
+            continue;
+        }
+        if (hub->Ports[1] != NULL) {
+            free(hub->Ports[1]->Device);
+            free(hub->Ports[1]);
+            hub->Ports[1] = NULL;
+        }
+        if (id != 10) {
+            hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = id });
+        }
+    }
+}
+
+static void
+__TestDepth(void)
+{
+    // The root hub of controller 10 names itself as its parent.
+    struct UsbHub root = { .DeviceId = 10, .ParentHubDeviceId = 10, .ControllerDeviceId = 10 };
+    uuid_t id;
+
+    hashtable_set(&g_hubs, &root);
+
+    // A SuperSpeed hub on a root port has depth 0. The request goes to the
+    // hub itself, after the controller driver has the hub configuration.
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER, 4) == OS_EOK);
+    CHECK(g_step == 4 && g_depthRequests == 1 && g_depth == 0 && g_depthAddress == 5);
+    CHECK(UsbCoreHubsGet(41) != NULL);
+
+    // A SuperSpeed hub behind it has depth 1, and so on down to depth 4,
+    // which is the fifth hub in a row. A sixth cannot be named by a route
+    // string and is refused without a request.
+    for (id = 42; id <= 45; id++) {
+        CHECK(__RegisterBehind(id - 1, id, (uint8_t)(id - 36), USBSPEED_SUPER, 4) == OS_EOK);
+        CHECK(g_depthRequests == 1 && g_depth == id - 41 && g_depthAddress == id - 36);
+    }
+    g_errorLines = 0;
+    CHECK(__RegisterBehind(45, 46, 10, USBSPEED_SUPER, 4) == OS_ENOTSUPPORTED);
+    CHECK(g_depthRequests == 0 && g_step == 0 && UsbCoreHubsGet(46) == NULL && g_errorLines == 1);
+    __RemoveChain();
+
+    // A hub at 10 Gbit/s gets its depth like one at 5 Gbit/s.
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER_PLUS, 4) == OS_EOK && g_depthRequests == 1 && g_depth == 0);
+    __RemoveChain();
+
+    // A USB 2 hub has no depth, wherever it sits.
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_HIGH, 4) == OS_EOK && g_depthRequests == 0 && g_step == 3);
+    CHECK(__RegisterBehind(41, 42, 6, USBSPEED_FULL, 4) == OS_EOK && g_depthRequests == 0 && g_step == 3);
+    __RemoveChain();
+
+    // A hub that does not take its depth is not used: the registration
+    // fails with one error line, and its record is removed.
+    g_depthCode = USBTRANSFERCODE_STALL;
+    g_errorLines = 0;
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER, 4) == OS_EDEVFAULT);
+    CHECK(g_depthRequests == 1 && UsbCoreHubsGet(41) == NULL && g_errorLines == 1);
+    g_depthCode = USBTRANSFERCODE_SUCCESS;
+
+    // A SuperSpeed hub may have 15 ports. One more is refused before
+    // anything is sent. A USB 2 hub has no such limit.
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER, 15) == OS_EOK && g_depthRequests == 1);
+    __RemoveChain();
+    g_errorLines = 0;
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_SUPER, 16) == OS_ENOTSUPPORTED);
+    CHECK(g_step == 0 && g_depthRequests == 0 && UsbCoreHubsGet(41) == NULL && g_errorLines == 1);
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_HIGH, 16) == OS_EOK && g_step == 3);
+    __RemoveChain();
+
+    // The hub above is not registered: the depth cannot be worked out.
+    CHECK(__RegisterBehind(10, 41, 5, USBSPEED_HIGH, 4) == OS_EOK);
+    CHECK(UsbCoreHubsGet(41) != NULL);
+    UsbCoreHubsGet(41)->ParentHubDeviceId = 99;
+    g_errorLines = 0;
+    CHECK(__RegisterBehind(41, 42, 6, USBSPEED_SUPER, 4) == OS_ENOENT);
+    CHECK(g_depthRequests == 0 && g_step == 0 && UsbCoreHubsGet(42) == NULL && g_errorLines == 1);
+    __RemoveChain();
+    hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 10 });
+    puts("USB hub depth: 0 on a root port, one more per hub down to 4, none for a USB 2 hub, a failing request "
+         "and more than 15 ports refuse the hub passed");
 }
 
 int
@@ -111,6 +270,9 @@ main(void)
     device.Base.device_address = 0;
     CHECK(UsbCoreHubsRegisterAndConfigure(10, 41, 343, 4, 0x44) == OS_ENOENT);
     CHECK(g_step == 0 && UsbCoreHubsGet(41) == NULL);
+    hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 10 });
+    device.Base.device_address = 5;
+    __TestDepth();
     hashtable_destroy(&g_hubs);
     puts("USB hub registration: command result, transport errors and rollback passed");
     return 0;

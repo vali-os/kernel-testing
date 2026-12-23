@@ -168,7 +168,14 @@ def test_nic_option():
     check(commands["default"] == commands["virtio"] and virtio in commands["default"], "VirtIO is the default NIC")
     changed = [pair for pair in zip(commands["virtio"], commands["e1000e"]) if pair[0] != pair[1]]
     check(changed == [(virtio, "e1000e,netdev=net0,mac=52:54:00:12:34:56")], "--nic only changes the NIC")
-    for module in ("virtio-net", "e1000e"):
+    # usb-net sits on an xHCI controller, which comes in front of it. Nothing else changes.
+    args = parser.parse_args(["--nic", "usb-net"])
+    args.arch, args.qemu, args.firmware, args.disk = "amd64", Path("qemu"), Path("code.fd"), Path("disk.img")
+    usb = ping_boot.qemu_command(args, Path("out"), NoLink())
+    check(usb[:-2] == commands["virtio"][:-2] + ["-device", "qemu-xhci,id=usbxhci"] and
+          usb[-2:] == ["-device", "usb-net,bus=usbxhci.0,netdev=net0,mac=52:54:00:12:34:56"],
+          "--nic usb-net adds an xHCI controller and the USB adapter")
+    for module in ("virtio-net", "e1000e", "usb-cdc", "xhci", "usbd"):
         check(f"{module}.dll: Crashed" in ping_boot.FAILURES, f"a crash of {module} fails the run")
 
 

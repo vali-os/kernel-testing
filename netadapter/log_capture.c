@@ -18,6 +18,7 @@ static char     g_lines[LINE_COUNT][LINE_LENGTH];
 static unsigned g_lineCount;
 static unsigned g_errors;
 static unsigned g_warnings;
+static unsigned g_debugs;
 static unsigned g_traces;
 
 void
@@ -38,6 +39,8 @@ NetAdapterTestLog(
         g_errors++;
     } else if (strcmp(level, "WARN") == 0) {
         g_warnings++;
+    } else if (strcmp(level, "DEBUG") == 0) {
+        g_debugs++;
     } else {
         g_traces++;
     }
@@ -54,6 +57,7 @@ NetAdapterTestLogReset(void)
     g_lineCount = 0;
     g_errors = 0;
     g_warnings = 0;
+    g_debugs = 0;
     g_traces = 0;
 }
 
@@ -66,6 +70,9 @@ NetAdapterTestLogCount(
     }
     if (strcmp(level, "WARN") == 0) {
         return g_warnings;
+    }
+    if (strcmp(level, "DEBUG") == 0) {
+        return g_debugs;
     }
     return g_traces;
 }

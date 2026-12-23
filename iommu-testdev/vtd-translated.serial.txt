@@ -1,0 +1,31 @@
+000002830 [debug-3-76] __LogCreatedDomain: domain 1 of manager 115 on IOMMU unit 00000000100E7500: device addresses 0x100000-0xffffffffffff, limit 0xffffffffffff, requesters 1, devices 1, windows 4
+000002832 [debug-3-76] __LogCreatedDomain: domain 1 requester 0:0000 has hardware ID 0x0
+000002835 [debug-3-76] __LogCreatedDomain: domain 1 serves device 2
+000002843 [debug-3-76] __LogCreatedDomain: domain 2 of manager 115 on IOMMU unit 00000000100E7500: device addresses 0x100000-0xffffffffffff, limit 0xffffffffffff, requesters 1, devices 1, windows 4
+000002845 [debug-3-76] __LogCreatedDomain: domain 2 requester 0:0008 has hardware ID 0x8
+000002846 [debug-3-76] __LogCreatedDomain: domain 2 serves device 3
+000002848 [debug-3-76] __LogCreatedDomain: domain 3 of manager 115 on IOMMU unit 00000000100E7500: device addresses 0x100000-0xffffffffffff, limit 0xffffffffffff, requesters 1, devices 1, windows 4
+000002854 [debug-3-76] __LogCreatedDomain: domain 3 requester 0:0010 has hardware ID 0x10
+000002857 [debug-3-76] __LogCreatedDomain: domain 3 serves device 4
+000002861 [debug-3-76] __LogCreatedDomain: domain 4 of manager 115 on IOMMU unit 00000000100E7500: device addresses 0x100000-0xffffffffffff, limit 0xffffffffffff, requesters 1, devices 1, windows 4
+000002863 [debug-3-76] __LogCreatedDomain: domain 4 requester 0:0018 has hardware ID 0x18
+000002864 [debug-3-76] __LogCreatedDomain: domain 4 serves device 5
+000002879 [debug-3-76] __LogCreatedDomain: domain 5 of manager 115 on IOMMU unit 00000000100E7500: device addresses 0x100000-0xffffffffffff, limit 0xffffffffffff, requesters 3, devices 3, windows 4
+000002881 [debug-3-76] __LogCreatedDomain: domain 5 requester 0:00f8 has hardware ID 0xf8
+000002881 [debug-3-76] __LogCreatedDomain: domain 5 requester 0:00fa has hardware ID 0xfa
+000002882 [debug-3-76] __LogCreatedDomain: domain 5 requester 0:00fb has hardware ID 0xfb
+000002883 [debug-3-76] __LogCreatedDomain: domain 5 serves device 6
+000002883 [debug-3-76] __LogCreatedDomain: domain 5 serves device 7
+000002884 [debug-3-76] __LogCreatedDomain: domain 5 serves device 8
+000003976 [warn-1-184] IOMMU test device: case 1 (a mapped buffer): 64 bytes at 0x100000 went through, result 0xdead0004: PASS
+000004000 [warn-1-10] DMAManagerReportFault: unit 00000000100E7500 hardware ID 24 no mapping fault at device address 0x8000 (code 0x5, fault 1 of this domain)
+000004026 [warn-3-76] DMA recovery: device 5 (attachment 4, generation 1) had a DMA access refused by the IOMMU
+000004286 [warn-1-184] IOMMU test device: case 2 (an address that was never mapped): 64 bytes at 0x8000 refused, result 0xdead0002: PASS
+000004324 [warn-1-10] DMAManagerReportFault: unit 00000000100E7500 hardware ID 24 permission fault at device address 0x101000 (code 0x5, fault 2 of this domain)
+000004622 [warn-1-184] IOMMU test device: case 3 (a mapping the device may only read): 64 bytes at 0x101000 refused, result 0xdead0002: PASS
+000004775 [warn-3-76] DMA recovery: device 5 (attachment 4, generation 1) had a DMA access refused by the IOMMU
+000005012 [warn-1-184] IOMMU test device: case 4 (over the end of the buffer): 16 bytes at 0x100ff8 refused, result 0xdead0002: PASS
+000005092 [warn-1-10] DMAManagerReportFault: unit 00000000100E7500 hardware ID 24 no mapping fault at device address 0x100000 (code 0x5, fault 4 of this domain)
+000005095 [warn-3-76] DMA recovery: device 5 (attachment 4, generation 1) had a DMA access refused by the IOMMU
+000005339 [warn-1-184] IOMMU test device: case 5 (the buffer after it was freed): 64 bytes at 0x100000 refused, result 0xdead0002: PASS
+000005341 [warn-1-184] IOMMU test device: PASS, 5 cases

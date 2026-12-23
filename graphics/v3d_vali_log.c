@@ -6,7 +6,7 @@
  * shown only when V3D_VALI_TEST_LOG is set in the environment. Error lines
  * are counted in g_v3dValiLogErrors, so a test can check that a failure is
  * logged once. g_v3dValiLastError keeps the text of the last one, and
- * g_v3dValiLogLines counts the lines of every level.
+ * g_v3dValiLogLines counts every line that gets here.
  */
 #include <os/osdefs.h>
 #include <util/log.h>

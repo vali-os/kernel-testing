@@ -265,6 +265,8 @@ add_test(NAME vtd_units_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/vtd/units_test.py --mutation-check)
 add_test(NAME arm64_device_pool_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_device_pool.py --mutation-check)
+add_test(NAME device_pool_replay_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/device_pool_replay_test.py --mutation-check)
 add_test(NAME memory_stack_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/memory_stack_test.py)
 add_test(NAME memory_boot_test
@@ -546,6 +548,10 @@ add_test(NAME ipc_security_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_security_test.py)
 add_test(NAME ipc_send_length_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_send_length_test.py --mutation-check)
+add_test(NAME ipc_send_nowait_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_send_nowait_test.py --mutation-check)
+add_test(NAME gracht_vali_link_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gracht_vali_link_test.py --mutation-check)
 add_test(NAME kernel_stack_cache_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_stack_cache_test.py --mutation-check)
 add_test(NAME memory_space_client_test
@@ -580,6 +586,16 @@ add_test(NAME scheduler_timeout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_timeout_test.py --mutation-check)
 add_test(NAME txu_message_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/txu_message_test.py --mutation-check)
+add_test(NAME thread_end_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_end_test.py --mutation-check)
+add_test(NAME thread_end_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_end_boot_test.py)
+add_test(NAME driver_end_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/driver_end_boot_test.py)
+add_test(NAME client_reader_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/client_reader_test.py --mutation-check)
+add_test(NAME client_reader_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/client_reader_boot_test.py)
 add_test(NAME deadline_clock_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/deadline_clock_test.py --mutation-check)
 add_test(NAME x86_timer_test

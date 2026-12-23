@@ -5,7 +5,7 @@
 // legacy PIC in pic.c and the EOI of old I/O APICs in apichelpers.c.
 //
 // The I/O APIC is a model of its select (IOREGSEL) and window (IOWIN)
-// registers. It replaces ioapic-registers.h and checks that every access runs
+// registers. It replaces registers.h and checks that every access runs
 // under the controller lock. The PIC is a model of its IMR and ELCR ports.
 // x86_ioapic_mask_test.py builds this file, also with mutated copies of the
 // sources, named by the *_SOURCE macros.

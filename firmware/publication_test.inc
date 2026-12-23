@@ -248,3 +248,76 @@ __TestPublicationLifecycle(void)
     CHECK(DmPublicationRemove(&group) == OS_EOK);
     puts("Publication groups: ownership, allocation failures, binding retries and busy removal passed");
 }
+
+// The registration of one device in the middle of a group fails with status.
+// The errors that no retry can fix cost only that device: it gets one error line
+// that names it, it is not asked again, and every device of the group binds.
+// Any other error holds the group back, and the next pass asks again.
+static void
+__TestPublicationDmaStatus(
+    _In_ oserr_t status,
+    _In_ int     permanent)
+{
+    struct DmPublicationGroup group = { 0 };
+    uuid_t                    ids[3] = { 0 };
+    unsigned int              calls;
+    char                      text[64];
+
+    for (unsigned int i = 0; i < 3; i++) {
+        struct DmDeviceRegistration registration = {
+            .Description = __NewDescription(),
+            .Kind = DmDeviceDescriptionGeneric
+        };
+        CHECK(DmPublicationAdd(&group, &registration, 1, &ids[i]) == OS_EOK);
+    }
+    CHECK(DmPublicationFinish(&group) == OS_EOK);
+
+    __CaptureDiagnostics();
+    calls = g_publicationDmaCalls;
+    g_failPublicationDmaStatus = status;
+    g_failPublicationDmaAt = calls + 2;
+    snprintf(text, sizeof(text), "device %u gets no DMA, its route cannot be registered: %u", ids[1], status);
+    if (!permanent) {
+        CHECK(DmPublicationPrepareDma(&group) == status);
+        CHECK(g_publicationDmaCalls == calls + 2 && group.State != DmPublicationDmaReady);
+        CHECK(DmPublicationEnableBinding(&group) == OS_EBUSY);
+        CHECK(!__HasDiagnostic(OSSYSLOGLEVEL_ERROR, "gets no DMA"));
+        CHECK(DmPublicationPrepareDma(&group) == OS_EOK);
+        CHECK(g_publicationDmaCalls == calls + 4);
+    } else {
+        CHECK(DmPublicationPrepareDma(&group) == OS_EOK);
+        CHECK(g_publicationDmaCalls == calls + 3 && group.State == DmPublicationDmaReady);
+        CHECK(g_diagnosticCount == 1 && __HasDiagnostic(OSSYSLOGLEVEL_ERROR, text));
+
+        // A later pass neither asks for the device again nor logs it again.
+        CHECK(DmPublicationPrepareDma(&group) == OS_EOK);
+        CHECK(g_publicationDmaCalls == calls + 3 && g_diagnosticCount == 1);
+    }
+    g_captureDiagnostics = 0;
+
+    CHECK(DmPublicationEnableBinding(&group) == OS_EOK);
+    for (unsigned int i = 0; i < 3; i++) {
+        CHECK(DmDeviceIsBindable(ids[i]));
+    }
+    CHECK(DmPublicationRemove(&group) == OS_EOK && g_devices.count == 0);
+    g_failPublicationDmaStatus = OS_EOOM;
+}
+
+static void
+__TestPublicationWithoutDma(void)
+{
+    static const oserr_t permanent[] = {
+        OS_EINVALPARAMS, OS_ENOTSUPPORTED, OS_EEXISTS, OS_EOVERFLOW, OS_ENOENT
+    };
+    static const oserr_t temporary[] = {
+        OS_EOOM, OS_EBUSY, OS_ECANCELLED, OS_ETIMEOUT, OS_EUNKNOWN
+    };
+
+    for (unsigned int i = 0; i < sizeof(permanent) / sizeof(permanent[0]); i++) {
+        __TestPublicationDmaStatus(permanent[i], 1);
+    }
+    for (unsigned int i = 0; i < sizeof(temporary) / sizeof(temporary[0]); i++) {
+        __TestPublicationDmaStatus(temporary[i], 0);
+    }
+    puts("Publication groups: a device whose DMA route can never be registered costs only itself passed");
+}

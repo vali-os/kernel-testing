@@ -288,7 +288,7 @@ void ctt_netadapter_register_pool_invocation(struct gracht_message* m, const str
                 if (status == OS_EOK) {
                     if (description->buffer.requested_length > SHMBufferCapacity(&pool->Memory)) status = OS_EINVALPARAMS;
                     else status = SHMMap(&pool->Memory, 0, (size_t)description->buffer.requested_length,
-                        description->direction == TX ? SHM_ACCESS_READ : SHM_ACCESS_WRITE);
+                        description->direction == TX ? SHM_ACCESS_READ : SHM_ACCESS_READ | SHM_ACCESS_WRITE);
                     if (status != OS_EOK) OSHandleDestroy(&pool->Memory);
                     else { pool->Registration = key; pool->Description = *description; pool->Mapped = true; id = ++g_fake.PoolCount; }
                 }

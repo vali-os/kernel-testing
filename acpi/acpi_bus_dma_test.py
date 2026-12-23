@@ -54,6 +54,11 @@ MUTATIONS = [
     (DEVICE, '    if (stage != DevicePrepare && stage != DeviceStart && stage != DeviceStop) {', '    if (0) {',
      'an unknown stage is accepted'),
     (DEVICE, '    .PrepareDma = __AcpiPrepareDma,\n', '', 'PrepareDma is missing'),
+    (DEVICE, '    return AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, description);',
+     '    return AcpiBusDmaDescribe(&device->Dma, 1, description);', 'the devices of the bus share one DMA host'),
+    (DEVICE, '    status = AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, description);',
+     '    status = AcpiBusDmaDescribe(&device->Dma, 1, description);',
+     'PrepareDma names another DMA host than DescribeDma'),
 ]
 
 

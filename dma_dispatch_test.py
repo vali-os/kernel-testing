@@ -98,6 +98,7 @@ static Thread_t* ThreadCurrentForCore(unsigned int core) { return &g_thread; }
 static int ThreadFlags(Thread_t* thread) { return 0; }
 static OSAsyncContext_t* ThreadSyscallContext(Thread_t* thread) { assert(0); return NULL; }
 static int MarkHandle(unsigned int handle, int flags) { assert(0); return 0; }
+static void ThreadExitIfRequested(void) { }
 static _Noreturn void ThreadExit(int exitCode) { assert(0); for (;;) { } }
 static void SignalProcessQueued(Thread_t* thread, Context_t* context) { g_signals++; }
 '''

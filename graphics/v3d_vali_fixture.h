@@ -207,6 +207,11 @@ struct V3DTestDevice {
  *                  time that goes back, so it only ever grows for a service.
  * EndJobsAtCall: When not 0, every job ends right before the call with this
  *                  number is sent (1 is the next call).
+ * WaitError, WaitErrorAfter: When WaitError is not OS_EOK, every answer to
+ *                  wait_jobs and wait_completion carries that status, after
+ *                  WaitErrorAfter more answers that are left as they are.
+ * MaxCalls: When not 0, the test is stopped once Calls passes this number. It
+ *                  ends a layer that asks the same question for ever.
  * PassedState: The transport state that V3DTestOpen passes to the layer.
  * FailPrepares: The next FailPrepares calls fail before they are sent.
  * Calls: Calls the layer sent. ProgressSteps: Progress calls made while a
@@ -247,6 +252,9 @@ struct V3DTestFixture {
     uint64_t                   ReplyDeadline;
     uint64_t                   ServiceAheadNs;
     uint32_t                   EndJobsAtCall;
+    oserr_t                    WaitError;
+    uint32_t                   WaitErrorAfter;
+    uint32_t                   MaxCalls;
     enum v3d_vali_transport_state PassedState;
     uint32_t                   Calls;
     uint32_t                   ProgressSteps;
@@ -260,7 +268,8 @@ extern struct V3DTestFixture g_v3dTest;
 // text of the last one.
 extern unsigned int g_v3dValiLogErrors;
 extern char         g_v3dValiLastError[256];
-// Lines of every level the layer logged, also those that are not shown.
+// Lines the layer logged at any level. Mesa leaves debug lines out of a build
+// without MESA_DEBUG, as this one is, so those are not counted.
 extern unsigned int g_v3dValiLogLines;
 
 // The device ID of every service kind (DeviceId of get_device). It differs

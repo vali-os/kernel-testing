@@ -96,6 +96,17 @@ with tempfile.TemporaryDirectory(prefix='vali-socket-io-') as directory:
             'write into the pipe of any socket': (
                 'services/netd/sockets/domains/local.c', 'SOCKET_LOCAL_SOURCE',
                 'if (TargetSocket != NULL && TargetSocket->DomainType != AF_LOCAL) {', 'if (false) {'),
+            'accept a packet above the capacity of netd': (
+                'services/netd/sockets/domains/local.c', 'SOCKET_LOCAL_SOURCE',
+                'if (bytesRead > Socket->Send.Capacity - sizeof(size_t)) {', 'if (false) {'),
+            'drop the largest packet of a send pipe': (
+                'services/netd/sockets/domains/local.c', 'SOCKET_LOCAL_SOURCE',
+                'if (bytesRead > Socket->Send.Capacity - sizeof(size_t)) {',
+                'if (bytesRead >= Socket->Send.Capacity - sizeof(size_t)) {'),
+            'keep the room of a dropped packet': (
+                'services/netd/sockets/domains/local.c', 'SOCKET_LOCAL_SOURCE',
+                '                streambuffer_read_packet_end(&packetCtx);\n                return OS_EPROTOCOL;',
+                '                return OS_EPROTOCOL;'),
             'go on after a short stream send': (
                 'librt/libos/services/net.c', 'SOCKET_CLIENT_SOURCE',
                 '        if (bytes_streamed < iov->iov_len) {\n            break;\n        }\n', ''),

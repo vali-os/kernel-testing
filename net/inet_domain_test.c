@@ -228,9 +228,9 @@ TestLayer(void)
     CHECK(DomainInternetCreate(AF_INET6, &domain) == OS_EAFNOSUPPORT);
 }
 
-// The open hands the pipes with the capacities of netd, the handle ID as key
-// and client 0 to the stack. Only UDP datagram sockets are opened, and a
-// full socket table is reported as ENOBUFS.
+// The open hands the pipes with the capacities of netd and the handle ID as key
+// to the stack. Only UDP datagram sockets are opened, and a full socket table is
+// reported as ENOBUFS.
 static void
 TestOpen(void)
 {
@@ -254,7 +254,7 @@ TestOpen(void)
     CHECK(socket.Domain->Ops.Disconnect(&socket) == OS_EOK);
     CHECK(socket.Domain->Ops.AddressAllocate(&socket) == OS_EOK);
     fake = FakeInetFind(&g_layer, 11);
-    CHECK(fake != NULL && fake->Kind == NET_INET_SOCKET_DATAGRAM && fake->Client == 0);
+    CHECK(fake != NULL && fake->Kind == NET_INET_SOCKET_DATAGRAM);
     CHECK(fake->Send.Stream == socket.Send.Stream && fake->Send.Capacity == 512);
     CHECK(fake->Receive.Stream == socket.Receive.Stream && fake->Receive.Capacity == 768);
 

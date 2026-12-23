@@ -1,0 +1,4 @@
+000001725 [warn-1-184] IOMMU test device: cases 2, 4 and 5 are skipped: no unit translates, so the device would write to physical memory that is not the driver's
+000002036 [warn-1-184] IOMMU test device: case 1 (a mapped buffer): 64 bytes at 0x7c000000 went through, no unit translates, result 0xdead0004: PASS
+000002340 [warn-1-184] IOMMU test device: case 3 (a mapping the device may only read): 64 bytes at 0x17e1da000 went through, no unit translates, result 0xdead0004: PASS
+000002346 [warn-1-184] IOMMU test device: PASS, 2 cases

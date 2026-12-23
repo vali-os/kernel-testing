@@ -626,6 +626,79 @@ TestLimitedBroadcastSelection(void)
     DestroyWorld(&world);
 }
 
+// A target that requires 0.0.0.0 leaves from it although its interface has an
+// address, which is how a DHCP client checks an old address. Only a limited
+// broadcast that names its interface and no source may require it.
+static void
+TestRequiredUnspecifiedSource(void)
+{
+    World_t           world = NewWorld();
+    NetInterfaceRef_t eth0 = AddInterface(world.Interfaces, 1);
+    NetInterfaceRef_t eth1 = AddInterface(world.Interfaces, 2);
+    NetOutputTarget_t pinned = {
+        .Destination = V4(255, 255, 255, 255), .HasInterface = true, .Interface = eth1,
+        .UnspecifiedSource = NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED, .Broadcast = NET_OUTPUT_BROADCAST_ALLOWED
+    };
+    NetOutputTarget_t target;
+    NetOutputChoice_t choice;
+    NetRoute_t        route;
+    NetAddressRef_t   address1;
+
+    BringUp(world.Interfaces, &eth0, 10, 1500);
+    BringUp(world.Interfaces, &eth1, 11, 1400);
+    AddAddress(world.Addresses, &eth0, V4(10, 0, 1, 7), 24, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
+    address1 = AddAddress(world.Addresses, &eth1, V4(10, 0, 0, 5), 24, NET_ADDRESS_PREFERRED, 500, 500);
+    route = Route(V4(255, 255, 255, 255), 32, &eth0, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(255, 255, 255, 255), 32, &eth1, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+    route = Route(V4(10, 0, 0, 0), 24, &eth1, 1);
+    CHECK_OK(NetRouteTableAdd(world.Routes, &route));
+
+    // No address entry stands behind the source, so the lifetime of the
+    // address cannot change the choice.
+    memset(&choice, 0xEE, sizeof(choice));
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &pinned, 0, &choice));
+    CHECK(IsSame(choice.Source, V4(0, 0, 0, 0)) && choice.Delivery == NET_OUTPUT_DELIVERY_LIMITED_BROADCAST);
+    CHECK(choice.Path.Interface.Slot == eth1.Slot && !choice.Path.HasNextHop && choice.EffectiveMtu == 1400);
+    CHECK(choice.SourceRef.Generation == 0 && choice.SourceChange == NET_TIME_NONE);
+
+    // The same target without the requirement leaves from the address.
+    target = pinned;
+    target.UnspecifiedSource = NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK;
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    CHECK(IsSame(choice.Source, V4(10, 0, 0, 5)) && choice.SourceRef.Slot == address1.Slot);
+
+    // It is still a broadcast that the target must allow.
+    target = pinned;
+    target.Broadcast = NET_OUTPUT_BROADCAST_DENIED;
+    CHECK_STATUS(OS_EPERMISSIONS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+
+    // Refused: a unicast destination, a directed broadcast, no interface and
+    // a source of its own.
+    target = pinned;
+    target.Destination = V4(10, 0, 0, 9);
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target.Destination = V4(10, 0, 0, 255);
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target = pinned;
+    target.HasInterface = false;
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+    target = pinned;
+    target.HasSource = true;
+    target.Source = V4(10, 0, 0, 5);
+    CHECK_STATUS(OS_EINVALPARAMS, NetOutputSelectChoice(world.Routes, world.Addresses, &target, 0, &choice));
+
+    // Without an address nothing changes, and an interface that is down cannot
+    // send.
+    CHECK_OK(NetAddressTableRemove(world.Addresses, &address1));
+    CHECK_OK(NetOutputSelectChoice(world.Routes, world.Addresses, &pinned, 0, &choice));
+    CHECK(IsSame(choice.Source, V4(0, 0, 0, 0)));
+    CHECK_OK(NetInterfaceTableSetAdminState(world.Interfaces, &eth1, false));
+    CHECK_STATUS(OS_EHOSTUNREACHABLE, NetOutputSelectChoice(world.Routes, world.Addresses, &pinned, 0, &choice));
+    DestroyWorld(&world);
+}
+
 // Selection tells a unicast destination from a limited and a directed
 // broadcast, from the chosen source and its prefix, and refuses a broadcast
 // to a target that does not allow one. Only a destination on the link can be
@@ -1111,6 +1184,58 @@ TestSendAndComplete(void)
     FreeRig(&rig);
 }
 
+// A request that requires 0.0.0.0 keeps it through a wait, also when the
+// interface gets an address meanwhile. The resolver is only asked for the
+// address of every host. A request that falls back to 0.0.0.0 takes the new
+// address.
+static void
+TestRequiredUnspecifiedSourceWaits(void)
+{
+    static const enum NetOutputUnspecifiedSource kinds[2] = {
+        NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED, NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK
+    };
+    uint32_t i;
+
+    for (i = 0; i < 2; i++) {
+        Rig_t              rig;
+        NetInterfaceRef_t  eth;
+        NetOutputRequest_t request;
+        NetPacketRef_t     payload;
+        NetRoute_t         route;
+
+        NewRig(&rig, 4, 4096, 0);
+        eth = AddInterface(rig.World.Interfaces, 1);
+        BringUp(rig.World.Interfaces, &eth, 10, 1500);
+        route = Route(V4(255, 255, 255, 255), 32, &eth, 1);
+        CHECK_OK(NetRouteTableAdd(rig.World.Routes, &route));
+
+        request = Request(&rig, V4(255, 255, 255, 255), 5);
+        request.Target.HasInterface = true;
+        request.Target.Interface = eth;
+        request.Target.Broadcast = NET_OUTPUT_BROADCAST_ALLOWED;
+        request.Target.UnspecifiedSource = kinds[i];
+        payload = MakePayload(&rig, 100);
+        rig.Fake.BeginStatus = OS_EBUSY;
+        CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+        CHECK(rig.Fake.Sent == 0);
+
+        AddAddress(rig.World.Addresses, &eth, V4(10, 0, 0, 2), 24, NET_ADDRESS_PREFERRED, NET_TIME_NONE,
+                   NET_TIME_NONE);
+        rig.Fake.BeginStatus = OS_EOK;
+        rig.Now += 100;
+        Run(&rig);
+        CHECK(rig.Fake.Sent == 1 && IsSame(rig.Fake.ResolveTarget, V4(255, 255, 255, 255)));
+        if (kinds[i] == NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED) {
+            CHECK(IsSame(rig.Fake.BuiltChoice.Source, V4(0, 0, 0, 0)));
+        } else {
+            CHECK(IsSame(rig.Fake.BuiltChoice.Source, V4(10, 0, 0, 2)));
+        }
+        FinishSent(&rig, 0, OS_EOK);
+        CHECK(rig.Fake.Completions == 1 && rig.Fake.CompletedStatus[0] == OS_EOK);
+        FreeRig(&rig);
+    }
+}
+
 static void
 TestRefusedRequestsKeepThePayload(void)
 {
@@ -1193,20 +1318,81 @@ TestRefusedRequestsKeepThePayload(void)
     CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
 
     // The loopback interface has no adapter, so nothing can leave through it.
+    // The address is not in 127.0.0.0/8, which selection refuses earlier.
     {
         NetInterfaceConfig_t config = { .Kind = NET_INTERFACE_KIND_LOOPBACK, .Mtu = 65536 };
         NetInterfaceRef_t    loopback;
         NetRoute_t           route;
         CHECK_OK(NetInterfaceTableAdd(rig.World.Interfaces, &config, &loopback));
         CHECK_OK(NetInterfaceTableSetAdminState(rig.World.Interfaces, &loopback, true));
-        AddAddress(rig.World.Addresses, &loopback, V4(127, 0, 0, 1), 8, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
-        route = Route(V4(127, 0, 0, 0), 8, &loopback, 1);
+        AddAddress(rig.World.Addresses, &loopback, V4(172, 31, 0, 1), 24, NET_ADDRESS_PREFERRED, NET_TIME_NONE,
+                   NET_TIME_NONE);
+        route = Route(V4(172, 31, 0, 0), 24, &loopback, 1);
         CHECK_OK(NetRouteTableAdd(rig.World.Routes, &route));
-        request = Request(&rig, V4(127, 0, 0, 1), 1);
+        request = Request(&rig, V4(172, 31, 0, 1), 1);
         payload = MakePayload(&rig, 10);
         CHECK_STATUS(OS_ENOTSUPPORTED, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
         CHECK_OK(NetPacketRelease(rig.Fake.Packets, &payload));
     }
+    FreeRig(&rig);
+}
+
+// A loopback address never leaves the host, although the default route matches
+// it. The target is refused as one without a route, before a neighbor is asked
+// for and before a frame begins. The same goes for a source that the caller
+// chose, even when an interface has it as an address.
+static void
+TestLoopbackStaysOnHost(void)
+{
+    Rig_t              rig;
+    NetInterfaceRef_t  eth;
+    NetOutputRequest_t request;
+    NetOutputTarget_t  target;
+    NetOutputChoice_t  choice;
+    NetOutputStats_t   stats;
+    NetPacketRef_t     payload;
+    NetRoute_t         route;
+    NetAddress_t       loopbacks[] = { V4(127, 0, 0, 1), V4(127, 0, 0, 0), V4(127, 255, 255, 254), V6(0, 0, 1, 0) };
+    uint32_t           i;
+
+    NewRig(&rig, 4, 4096, 0);
+    OneInterface(&rig, &eth);
+    // OneInterface adds the IPv4 default route. This is the one of IPv6.
+    AddAddress(rig.World.Addresses, &eth, V6(0x20, 0x01, 1, 0), 64, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
+    route = Route(V6(0, 0, 0, 0), 0, &eth, 1);
+    CHECK_OK(NetRouteTableAdd(rig.World.Routes, &route));
+    payload = MakePayload(&rig, 10);
+
+    for (i = 0; i < sizeof(loopbacks) / sizeof(loopbacks[0]); i++) {
+        target = (NetOutputTarget_t) { .Destination = loopbacks[i] };
+        CHECK_STATUS(OS_ENETUNREACH, NetOutputQueryChoice(rig.Output, &target, rig.Now, &choice));
+    }
+    request = Request(&rig, V4(127, 0, 0, 1), 1);
+    CHECK_STATUS(OS_ENETUNREACH, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+
+    AddAddress(rig.World.Addresses, &eth, V4(127, 0, 0, 1), 8, NET_ADDRESS_PREFERRED, NET_TIME_NONE, NET_TIME_NONE);
+    CHECK_STATUS(OS_ENETUNREACH, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    request = Request(&rig, V4(8, 8, 8, 8), 2);
+    request.Target.HasSource = true;
+    request.Target.Source = V4(127, 0, 0, 1);
+    CHECK_STATUS(OS_ENETUNREACH, NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    NetOutputGetStats(rig.Output, &stats);
+    CHECK(stats.Refused == 3 && stats.LiveRequests == 0);
+    CHECK(rig.Fake.ResolveCalls == 0 && rig.Fake.BeginCalls == 0 && rig.Fake.Sent == 0);
+
+    // Every other destination takes the default route, also the addresses just
+    // below and above the loopback network.
+    target = (NetOutputTarget_t) { .Destination = V4(126, 255, 255, 255) };
+    CHECK_OK(NetOutputQueryChoice(rig.Output, &target, rig.Now, &choice));
+    target.Destination = V4(128, 0, 0, 1);
+    CHECK_OK(NetOutputQueryChoice(rig.Output, &target, rig.Now, &choice));
+    target.Destination = V6(0x20, 0x01, 2, 0);
+    CHECK_OK(NetOutputQueryChoice(rig.Output, &target, rig.Now, &choice));
+    request = Request(&rig, V4(8, 8, 8, 8), 3);
+    CHECK_OK(NetOutputSubmit(rig.Output, &request, &payload, rig.Now, NULL));
+    CHECK(rig.Fake.Sent == 1 && rig.Fake.ResolveCalls == 1 && IsSame(rig.Fake.ResolveTarget, V4(8, 8, 8, 8)));
+    NetOutputOnTransmitted(rig.Output, rig.Fake.Cookies[0], OS_EOK, rig.Now);
+    CHECK(rig.Fake.Completions == 1);
     FreeRig(&rig);
 }
 
@@ -2105,7 +2291,6 @@ WriteUdp(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutp
     UdpWriter_t*  writer = context;
     NetChecksum_t checksum;
     uint8_t       header[8] = { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 };
-    uint8_t       field[2];
     uint32_t      start = NetFrameGetLength(frame);
     uint32_t      length;
     uint16_t      value;
@@ -2116,9 +2301,7 @@ WriteUdp(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutp
     header[4] = (uint8_t)((length + sizeof(header)) >> 8);
     header[5] = (uint8_t)(length + sizeof(header));
 
-    // The header goes in with a zero checksum field, and the payload follows
-    // from the packet of the request.
-    CHECK_OK(NetFrameAppend(frame, header, sizeof(header)));
+    // The checksum is computed over a header with a zero checksum field.
     NetChecksumInit(&checksum);
     CHECK_OK(NetChecksumAddPseudoIpv4(&checksum, input->Choice->Source.Bytes, input->Destination->Bytes,
                                       input->Protocol, length + sizeof(header)));
@@ -2126,7 +2309,6 @@ WriteUdp(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutp
         // The field gets the folded pseudo-header sum, not inverted, and the
         // adapter sums the segment.
         value = (uint16_t)~NetChecksumFinish(&checksum);
-        CHECK_OK(NetFrameSetChecksum(frame, start, 6, true));
     } else {
         NetChecksumAddBytes(&checksum, header, sizeof(header));
         CHECK_OK(NetChecksumAddPacket(packets, &input->Payload, 0, length, &checksum));
@@ -2135,12 +2317,15 @@ WriteUdp(void* context, uint64_t now, NetPacketContext_t* packets, const NetOutp
             value = UINT16_MAX;
         }
     }
-    CHECK_OK(NetFrameAppendPacket(packets, frame, &input->Payload, 0, length));
+    header[6] = (uint8_t)(value >> 8);
+    header[7] = (uint8_t)value;
 
-    // The checksum is only known now, so its field is replaced in the frame.
-    field[0] = (uint8_t)(value >> 8);
-    field[1] = (uint8_t)value;
-    CHECK_OK(NetFrameWrite(frame, start + 6, field, sizeof(field)));
+    // The payload follows from the packet of the request.
+    CHECK_OK(NetFrameAppend(frame, header, sizeof(header)));
+    if (writer->Offload) {
+        CHECK_OK(NetFrameSetChecksum(frame, start, 6, true));
+    }
+    CHECK_OK(NetFrameAppendPacket(packets, frame, &input->Payload, 0, length));
     writer->Checksums[writer->Calls++] = value;
     return OS_EOK;
 }
@@ -3184,9 +3369,12 @@ main(void)
     TestResolveTarget();
     TestJointSelection();
     TestLimitedBroadcastSelection();
+    TestRequiredUnspecifiedSource();
     TestBroadcastDelivery();
     TestSendAndComplete();
+    TestRequiredUnspecifiedSourceWaits();
     TestRefusedRequestsKeepThePayload();
+    TestLoopbackStaysOnHost();
     TestNeighborWait();
     TestReselectionAfterChanges();
     TestCapacityWait();

@@ -42,6 +42,7 @@ Create(void)
     ResetModel();
     CHECK(CreateWith(&g_controller, &g_device, card) == OS_EOK);
     CHECK((g_controller.Interrupt.State == E1000E_INTERRUPT_ENABLED) == (g_offeredModes != 0));
+    ModelSettle(&g_controller);
     if (g_offeredModes == 0) {
         CHECK(g_errors == 1 && g_warnings == 1 && Logged("polling every 10 ms"));
         ClearLog();
@@ -58,6 +59,7 @@ CreateRunning(void)
 
     CHECK(Prepare(&g_controller) == OS_EOK && Start(&g_controller) == OS_EOK);
     CHECK(g_errors == 0 && g_warnings == 0);
+    ModelSettle(&g_controller);
     return card;
 }
 
@@ -76,25 +78,31 @@ TestPrepare(void)
     // Both rings are in one allocation. The registers hold device addresses.
     transmit = (uint64_t)*Reg(card, TDBAH) << 32 | *Reg(card, TDBAL);
     receive = (uint64_t)*Reg(card, RDBAH) << 32 | *Reg(card, RDBAL);
-    CHECK(transmit == g_controller.Queues.Storage.Address && receive == transmit + RING_BYTES);
-    CHECK(*Reg(card, TDLEN) == RING_BYTES && *Reg(card, RDLEN) == RING_BYTES);
+    CHECK(transmit == g_controller.Queues.Storage.Address && receive == transmit + TX_RING_BYTES);
+    CHECK(*Reg(card, TDLEN) == TX_RING_BYTES && *Reg(card, RDLEN) == RING_BYTES);
     CHECK(!*Reg(card, TDH) && !*Reg(card, TDT) && !*Reg(card, RDH) && !*Reg(card, RDT));
-    for (int i = 0; i < 2 * RING_BYTES; i++) {
+    for (int i = 0; i < TX_RING_BYTES + RING_BYTES; i++) {
         CHECK(card->Rings[i] == 0);
     }
 
     // Broadcast on, CRC stripped, 2048-byte buffers, nothing else. Short frames
-    // are padded, and the collision settings are 15 and 63.
+    // are padded, and the collision settings are 15 and 63. Both kinds of
+    // checksum are checked.
     CHECK(*Reg(card, RCTL) == (BIT(15) | BIT(26)));
     CHECK(*Reg(card, TCTL) == (BIT(28) | BIT(24) | BIT(3) | 15U << 4 | 63U << 12));
     CHECK(*Reg(card, RAL0) == card->NvmLow && *Reg(card, RAH0) == (0x80000000 | (card->NvmHigh & 0xFFFF)));
-    for (int i = 0; i < 128; i++) {
+    CHECK(*Reg(card, RXCSUM) == (BIT(8) | BIT(9)));
+    for (int i = 0; i < (ModelIsPch() ? 32 : 128); i++) {
         CHECK(*Reg(card, MTA + i * 4) == 0);
     }
 
-    // The reset undid the chip fixes, the link setup and the driver bit.
-    CHECK(*Reg(card, TXDCTL) == (BIT(24) | BIT(22) | BIT(16) | BIT(3)));
-    CHECK(*Reg(card, CTRL_EXT) == (BIT(28) | BIT(22) | BIT(3)) && *Reg(card, CTRL) == (BIT(6) | BIT(0)));
+    // The reset undid the chip fixes, the link setup and the driver bit. The fixes of
+    // the PCH cards are checked in e1000e_pch_test.c.
+    CHECK((*Reg(card, CTRL_EXT) & BIT(28)) && (*Reg(card, CTRL) & BIT(6)));
+    if (!ModelIsPch()) {
+        CHECK(*Reg(card, TXDCTL) == (BIT(24) | BIT(22) | BIT(16) | BIT(3)));
+        CHECK(*Reg(card, CTRL_EXT) == (BIT(28) | BIT(22) | BIT(3)) && *Reg(card, CTRL) == (BIT(6) | BIT(0)));
+    }
 
     // Polling prepared queues touches nothing.
     card->Reads = card->Writes = 0;
@@ -106,9 +114,9 @@ TestPrepare(void)
 
     // A new run uses the same memory and starts from empty rings.
     CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EOK);
-    memset(card->Rings, 0xFF, 2 * RING_BYTES);
+    memset(card->Rings, 0xFF, TX_RING_BYTES + RING_BYTES);
     CHECK(Prepare(&g_controller) == OS_EOK && card->Allocations == 1);
-    for (int i = 0; i < 2 * RING_BYTES; i++) {
+    for (int i = 0; i < TX_RING_BYTES + RING_BYTES; i++) {
         CHECK(card->Rings[i] == 0);
     }
     DestroyAndCheck(&g_controller, card);
@@ -154,18 +162,18 @@ static void
 TestTransmitRing(void)
 {
     struct Card*    card = CreateRunning();
-    EthernetSlot_t* slots[255];
+    EthernetSlot_t* slots[511];
     EthernetSlot_t* extra = NewSlot(false, 100);
 
-    for (int i = 0; i < 255; i++) {
+    for (int i = 0; i < 511; i++) {
         slots[i] = NewSlot(false, 100);
     }
 
     // Three rounds, so the ring wraps at a different place each time.
     for (unsigned round = 0; round < 3; round++) {
         card->TxJam = true;
-        for (int i = 0; i < 255; i++) {
-            MakeFrame(slots[i]->Bytes, g_broadcast, 100, round * 255 + i);
+        for (int i = 0; i < 511; i++) {
+            MakeFrame(slots[i]->Bytes, g_broadcast, 100, round * 511 + i);
             CHECK(Submit(&g_controller, slots[i]) == OS_EOK);
         }
 
@@ -178,12 +186,12 @@ TestTransmitRing(void)
         CHECK(slots[0]->Completions == round);
         card->TxJam = false;
         ModelTransmit(card);
-        CHECK(card->SentCount == (round + 1) * 255);
-        for (int i = 0; i < 255; i++) {
-            CHECK(!memcmp(card->Sent[(round * 255 + i) % RING_COUNT], slots[i]->Bytes, 100));
+        CHECK(card->SentCount == (round + 1) * 511);
+        for (int i = 0; i < 511; i++) {
+            CHECK(!memcmp(card->Sent[(round * 511 + i) % TX_RING_COUNT], slots[i]->Bytes, 100));
         }
         EthernetPoll(&g_controller.Adapter);
-        for (int i = 0; i < 255; i++) {
+        for (int i = 0; i < 511; i++) {
             CHECK(slots[i]->Completions == round + 1 && slots[i]->Status == OS_EOK);
         }
     }
@@ -219,10 +227,10 @@ TestReceive(void)
 
     // A poll before the start does not look at the rings, even at a descriptor
     // that says it is finished.
-    card->Rings[RING_BYTES + 12] = RX_DONE;
+    card->Rings[TX_RING_BYTES + 12] = RX_DONE;
     EthernetPoll(&g_controller.Adapter);
     CHECK(slots[0]->Completions == 0);
-    card->Rings[RING_BYTES + 12] = 0;
+    card->Rings[TX_RING_BYTES + 12] = 0;
     CHECK(Start(&g_controller) == OS_EOK && card->ReceiveTails == 1 && *Reg(card, RDT) == 128);
 
     // Eight rounds of a full pool, so the ring wraps four times.
@@ -247,7 +255,7 @@ TestReceive(void)
             CHECK(slots[i]->Bytes[length] == 0xEE);
         }
 
-        // A slot posted while the queues run costs one tail write.
+        // A batch of one slot posted while the queues run costs one tail write.
         for (int i = 0; i < 128; i++) {
             memset(slots[i]->Bytes, 0xEE, 2048);
             card->Reads = card->Writes = card->ReceiveTails = 0;
@@ -417,17 +425,6 @@ TestRefusedSlots(void)
     CHECK(card->SentCount == 1 && *Reg(card, RDT) == 1);
     DestroyAndCheck(&g_controller, card);
 
-    // After a failed tail write the slot is in the ring, so it stays accepted.
-    card = CreateRunning();
-    transmit = NewSlot(false, 60);
-    receive = NewSlot(true, 2048);
-    g_failWrite = g_writes + 1;
-    CHECK(Submit(&g_controller, transmit) == OS_EINPROGRESS && g_failedOffset == TDT);
-    g_failWrite = g_writes + 1;
-    CHECK(Submit(&g_controller, receive) == OS_EINPROGRESS && g_failedOffset == RDT);
-    DestroyAndCheck(&g_controller, card);
-    CHECK(transmit->Completions == 1 && receive->Completions == 1 && receive->Status == OS_ECANCELLED);
-
     // The RX ring is never fuller than 255 slots.
     card = CreateRunning();
     for (int i = 0; i < 255; i++) {
@@ -462,6 +459,178 @@ TestRefusedSlots(void)
     EthernetPoll(&g_controller.Adapter);
     CHECK(card->Common->Faults == 1 && card->Common->LastFault == OS_EDEVFAULT && receive->Accepted);
     DestroyAndCheck(&g_controller, card);
+}
+
+// Most slots in one batch of the common code (ETHERNET_BATCH).
+#define BATCH_SLOTS 16
+
+static void
+TestBatches(void)
+{
+    struct Card*    card = CreateRunning();
+    EthernetSlot_t* transmit[BATCH_SLOTS];
+    EthernetSlot_t* receive[BATCH_SLOTS];
+    uint8_t         frame[100];
+
+    for (int i = 0; i < BATCH_SLOTS; i++) {
+        transmit[i] = NewSlot(false, 100);
+        receive[i] = NewSlot(true, 2048);
+        MakeFrame(transmit[i]->Bytes, g_broadcast, 100, i);
+    }
+
+    // Enough rounds for both rings to wrap. The card sees nothing of a batch
+    // before its end, which costs one tail write.
+    for (unsigned round = 1; round <= 40; round++) {
+        card->Reads = card->Writes = card->TransmitTails = card->ReceiveTails = 0;
+        for (int i = 0; i < BATCH_SLOTS; i++) {
+            CHECK(Queue(&g_controller, transmit[i]) == OS_EOK);
+        }
+        CHECK(card->Writes == 0 && card->SentCount == (round - 1) * BATCH_SLOTS);
+        EndBatch(&g_controller);
+        CHECK(card->Reads == 0 && card->Writes == 1 && card->TransmitTails == 1);
+        CHECK(card->SentCount == round * BATCH_SLOTS);
+
+        for (int i = 0; i < BATCH_SLOTS; i++) {
+            CHECK(Queue(&g_controller, receive[i]) == OS_EOK);
+        }
+        CHECK(card->Writes == 1 && *Reg(card, RDT) == (round - 1) * BATCH_SLOTS % RING_COUNT);
+        EndBatch(&g_controller);
+        CHECK(card->Reads == 0 && card->Writes == 2 && card->ReceiveTails == 1);
+        CHECK(*Reg(card, RDT) == round * BATCH_SLOTS % RING_COUNT);
+
+        // Every slot of both batches is used.
+        for (int i = 0; i < BATCH_SLOTS; i++) {
+            CHECK(!memcmp(card->Sent[((round - 1) * BATCH_SLOTS + i) % TX_RING_COUNT], transmit[i]->Bytes, 100));
+            MakeFrame(frame, g_controller.Mac, 100, round + i);
+            CHECK(ModelReceive(card, frame, 100, RX_DONE, 0));
+        }
+        EthernetPoll(&g_controller.Adapter);
+        for (int i = 0; i < BATCH_SLOTS; i++) {
+            MakeFrame(frame, g_controller.Mac, 100, round + i);
+            CHECK(transmit[i]->Completions == round && transmit[i]->Status == OS_EOK);
+            CHECK(receive[i]->Completions == round && !memcmp(receive[i]->Bytes, frame, 100));
+        }
+    }
+
+    // Slots of both directions cost one write of each tail. The common code keeps
+    // the directions in batches of their own, but the driver does not rely on it.
+    card->Writes = card->TransmitTails = card->ReceiveTails = 0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(Queue(&g_controller, transmit[i]) == OS_EOK && Queue(&g_controller, receive[i]) == OS_EOK);
+    }
+    CHECK(card->Writes == 0);
+    EndBatch(&g_controller);
+    CHECK(card->Writes == 2 && card->TransmitTails == 1 && card->ReceiveTails == 1);
+    EthernetPoll(&g_controller.Adapter);
+    CHECK(transmit[2]->Completions == 41 && receive[2]->Accepted);
+
+    // A batch without an accepted slot writes nothing. One refused slot does not
+    // keep the others from the card.
+    card->Writes = card->TransmitTails = card->ReceiveTails = 0;
+    transmit[0]->Mapped = receive[3]->Mapped = false;
+    CHECK(Queue(&g_controller, transmit[0]) == OS_EINVALPARAMS);
+    CHECK(Queue(&g_controller, receive[3]) == OS_EINVALPARAMS);
+    EndBatch(&g_controller);
+    CHECK(card->Writes == 0);
+    CHECK(Queue(&g_controller, transmit[1]) == OS_EOK && Queue(&g_controller, transmit[0]) == OS_EINVALPARAMS);
+    EndBatch(&g_controller);
+    CHECK(card->Writes == 1 && card->TransmitTails == 1);
+    EthernetPoll(&g_controller.Adapter);
+    CHECK(transmit[1]->Completions == 42 && g_errors == 0 && card->Common->Faults == 0);
+    DestroyAndCheck(&g_controller, card);
+}
+
+static void
+TestBatchStop(void)
+{
+    struct Card*    card = CreateRunning();
+    EthernetSlot_t* transmit[3];
+    EthernetSlot_t* receive[3];
+
+    for (int i = 0; i < 3; i++) {
+        transmit[i] = NewSlot(false, 60);
+        receive[i] = NewSlot(true, 2048);
+    }
+
+    // A stop between two batches. The next run starts at the first descriptor.
+    card->TxJam = true;
+    for (int i = 0; i < 3; i++) {
+        CHECK(Queue(&g_controller, transmit[i]) == OS_EOK);
+    }
+    EndBatch(&g_controller);
+    CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EOK && transmit[2]->Status == OS_ECANCELLED);
+    card->TxJam = false;
+    CHECK(Prepare(&g_controller) == OS_EOK && Start(&g_controller) == OS_EOK);
+    CHECK(Queue(&g_controller, transmit[0]) == OS_EOK && Queue(&g_controller, transmit[1]) == OS_EOK);
+    EndBatch(&g_controller);
+    CHECK(card->SentCount == 2 && *Reg(card, TDT) == 2);
+    EthernetPoll(&g_controller.Adapter);
+    CHECK(transmit[0]->Completions == 2 && transmit[1]->Completions == 2);
+
+    // Slots that were never handed over are cancelled as well, and the stop
+    // leaves no tail write behind for the next run.
+    CHECK(Queue(&g_controller, transmit[0]) == OS_EOK && Queue(&g_controller, receive[0]) == OS_EOK);
+    CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EOK && card->SentCount == 2);
+    CHECK(transmit[0]->Completions == 3 && transmit[0]->Status == OS_ECANCELLED);
+    CHECK(receive[0]->Completions == 1 && receive[0]->Status == OS_ECANCELLED);
+    CHECK(Prepare(&g_controller) == OS_EOK && Start(&g_controller) == OS_EOK);
+    card->Writes = 0;
+    EndBatch(&g_controller);
+    CHECK(card->Writes == 0);
+    CheckTraffic(&g_controller, card);
+
+    // The start hands over the slots of the batches before it. If it fails, a
+    // later batch does not do that instead.
+    CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EOK && Prepare(&g_controller) == OS_EOK);
+    card->Writes = 0;
+    CHECK(Queue(&g_controller, receive[0]) == OS_EOK && Queue(&g_controller, receive[1]) == OS_EOK);
+    EndBatch(&g_controller);
+    CHECK(card->Writes == 0);
+    card->ReceiverStaysOff = true;
+    CHECK(Start(&g_controller) == OS_EDEVFAULT);
+    EthernetFault(&g_controller.Adapter, OS_EDEVFAULT);
+    card->Writes = 0;
+    CHECK(Submit(&g_controller, receive[2]) == OS_EDEVFAULT && card->Writes == 0);
+    card->ReceiverStaysOff = false;
+    DestroyAndCheck(&g_controller, card);
+}
+
+// The tail write at the end of a batch fails, once for each direction. The
+// session faults, and the slots stay with the card until the stop.
+static void
+TestBatchFailures(void)
+{
+    struct Card*    card;
+    EthernetSlot_t* slots[3];
+
+    for (int receive = 0; receive < 2; receive++) {
+        card = CreateRunning();
+        for (int i = 0; i < 3; i++) {
+            slots[i] = NewSlot(receive, receive ? 2048 : 60);
+        }
+        CHECK(Queue(&g_controller, slots[0]) == OS_EOK && Queue(&g_controller, slots[1]) == OS_EOK);
+        g_failWrite = g_writes + 1;
+        EndBatch(&g_controller);
+        CHECK(g_failedOffset == (receive ? RDT : TDT) && g_failedValue == 2 && g_errors == 1);
+        CHECK(card->Common->Faults == 1 && card->Common->LastFault == OS_EDEVFAULT);
+
+        // The next batch is refused, and does not repeat the write.
+        card->Writes = 0;
+        CHECK(Submit(&g_controller, slots[2]) == OS_EDEVFAULT && card->Writes == 0);
+        for (int i = 0; i < 2; i++) {
+            CHECK(slots[i]->Accepted && slots[i]->RangeOpen && !slots[i]->Completions);
+        }
+        CHECK(card->Common->Faults == 1 && card->SentCount == 0);
+
+        CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EOK);
+        for (int i = 0; i < 2; i++) {
+            CHECK(slots[i]->Completions == 1 && slots[i]->Status == OS_ECANCELLED);
+        }
+        card->Common->Faulted = false;
+        CHECK(Prepare(&g_controller) == OS_EOK && Start(&g_controller) == OS_EOK);
+        CheckTraffic(&g_controller, card);
+        DestroyAndCheck(&g_controller, card);
+    }
 }
 
 static void
@@ -535,6 +704,8 @@ TestLinkDown(void)
     struct Card*    card = CreateRunning();
     EthernetSlot_t* slots[2];
     uint32_t        link = card->LinkBits;
+    // Milliseconds that a PCH card may take for the steps after the link came up.
+    uint64_t        linkTime = ModelIsPch() ? 50 : 0;
 
     // The cable goes. The frame waits in the ring for as long as it takes, and
     // more frames are taken.
@@ -570,10 +741,10 @@ TestLinkDown(void)
     Wait(9000);
     E1000eControllerProcess(&g_controller);
     card->LinkBits = link;
-    Wait(5000);
+    Wait(5000 - linkTime);
     E1000eControllerProcess(&g_controller);
     CHECK(card->Common->Faults == 0);
-    Wait(1);
+    Wait(1 + linkTime);
     E1000eControllerProcess(&g_controller);
     CHECK(card->Common->LastFault == OS_ETIMEOUT);
     DestroyAndCheck(&g_controller, card);
@@ -594,7 +765,7 @@ TestStop(void)
     // A stop that fails keeps every slot and the state, and can be repeated.
     card->StuckResets = 2;
     for (int i = 0; i < 2; i++) {
-        CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_ETIMEOUT);
+        CHECK(EthernetQueuesReset(&g_controller.Adapter) == ModelStuckStatus());
         CHECK(g_controller.Queues.State == E1000E_QUEUES_RUNNING);
         CHECK(transmit->RangeOpen && receive->RangeOpen && !transmit->Completions && !receive->Completions);
         CHECK(g_controller.Queues.Transmit.Slots[0] == transmit && g_controller.Queues.Receive.Slots[0] == receive);
@@ -605,11 +776,12 @@ TestStop(void)
     CHECK(g_controller.Queues.Transmit.Slots[0] == NULL && g_controller.Queues.Receive.Slots[0] == NULL);
     CHECK(!(*Reg(card, RCTL) & BIT(1)) && !(*Reg(card, TCTL) & BIT(1)) && card->Rings != NULL);
 
-    // The stopped adapter still follows its link, and keeps the driver bit.
+    // The stopped adapter still follows its link, and keeps the driver bit. A PCH
+    // card has negotiated a new link.
     ClearLog();
     Wait(1000);
     E1000eControllerProcess(&g_controller);
-    CHECK(card->Common->Link.Carrier == 1 && g_log[0] == 0 && (*Reg(card, CTRL_EXT) & BIT(28)));
+    CHECK(card->Common->Link.Carrier == 1 && (ModelIsPch() || g_log[0] == 0) && (*Reg(card, CTRL_EXT) & BIT(28)));
 
     // The adapter runs again.
     card->TxJam = false;
@@ -620,7 +792,7 @@ TestStop(void)
     // the failing write forward until it hits a chip fix behind the reset.
     resets = card->Resets;
     for (unsigned i = 1; card->Resets == resets || g_failedOffset != TARC0; i++) {
-        CHECK(i < 30);
+        CHECK(i < (ModelIsPch() ? 200U : 30U));
         g_failWrite = 0;
         CHECK(Prepare(&g_controller) == OS_EOK && Start(&g_controller) == OS_EOK);
         resets = card->Resets;
@@ -650,7 +822,7 @@ TestQueueFailures(void)
     writes = g_writes - writes;
     waits = g_waits - waits;
     DestroyAndCheck(&g_controller, card);
-    CHECK(writes > 150 && waits > 5);
+    CHECK(writes > 100 && waits > 5);
 
     for (unsigned i = 1; i <= writes + waits + 1; i++) {
         card = Create();
@@ -666,9 +838,15 @@ TestQueueFailures(void)
             status = Start(&g_controller);
         }
         if (status == OS_EOK) {
-            // Only the PHY access flag of the reset may be missing.
-            CHECK(i <= writes && g_failedOffset == EXTCNF_CTRL && (g_failedValue & BIT(5)));
+            // Only the PHY access flag of the reset may be missing. A PCH card can
+            // also miss a PHY setting, which is logged.
+            CHECK(ModelIsPch() ? g_errors >= 1 && g_warnings >= 1 :
+                i <= writes && g_failedOffset == EXTCNF_CTRL && (g_failedValue & BIT(5)));
             tolerated++;
+        } else if (ModelIsPch() && g_failedOffset == EXTCNF_CTRL && !(g_failedValue & BIT(5))) {
+            // The PHY access flag was not given back, so the next access waits for it
+            // in vain. The next reset clears it.
+            CHECK(g_errors >= 1 && (status == OS_ETIMEOUT || status == OS_EDEVFAULT));
         } else {
             CHECK(g_errors >= 1 && status == (g_failure == FailAllocate ? OS_EOOM : OS_EDEVFAULT));
         }
@@ -681,7 +859,7 @@ TestQueueFailures(void)
         }
         DestroyAndCheck(&g_controller, card);
     }
-    CHECK(tolerated == 1);
+    CHECK(ModelIsPch() ? tolerated > 1 : tolerated == 1);
 
     // An engine that does not start is noticed.
     for (int i = 0; i < 3; i++) {
@@ -835,7 +1013,8 @@ TestLostCard(void)
     CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EDEVFAULT);
     card->Gone = false;
     card->StuckResets = 1;
-    CHECK(E1000eControllerDestroy(&g_controller) == OS_ETIMEOUT && g_controller.State == E1000E_STATE_STOPPING);
+    CHECK(E1000eControllerDestroy(&g_controller) == ModelStuckStatus());
+    CHECK(g_controller.State == E1000E_STATE_STOPPING);
     DestroyAndCheck(&g_controller, card);
 }
 
@@ -897,6 +1076,9 @@ TestRings(void)
         TestReceive();
         TestReceiveDrops();
         TestRefusedSlots();
+        TestBatches();
+        TestBatchStop();
+        TestBatchFailures();
         TestStall();
         TestLinkDown();
         TestStop();

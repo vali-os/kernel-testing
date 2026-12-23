@@ -357,6 +357,119 @@ __ReadLink(
     return g_linkStatus;
 }
 
+static unsigned g_batchEnds;
+static unsigned g_submissionsAtBatchEnd;
+
+static void
+__BatchEnd(
+    _In_ EthernetDevice_t* device)
+{
+    (void)device;
+    g_batchEnds++;
+    g_submissionsAtBatchEnd = g_submissions;
+}
+
+// The optional BatchEnd callback, and what a MAC can ask about a pool and an
+// accepted packet when another program moves its frames.
+static void
+__TestBatchEndAndPoolMemory(void)
+{
+    EthernetDevice_t device = {0};
+    const struct ctt_netadapter_admission* admissions;
+    struct ctt_netadapter_packet packets[3] = {0};
+    struct ctt_netadapter_ack ack = {0};
+    struct EthernetPoolMemory memory;
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 3};
+    const struct EthernetOperations operations = {
+        .Submit = __Submit, .Stop = __Stop, .Prepare = __Prepare,
+        .ReadLink = __ReadLink, .BatchEnd = __BatchEnd
+    };
+    EthernetPool_t* pool;
+    unsigned submissions = g_submissions;
+    uint32_t slotIndex = 99;
+    uint32_t offset = 99;
+    uint32_t i;
+
+    device.Operations = &operations;
+    assert(EthernetRegister(&device, 12, mac, &g_configuration) == OS_EOK);
+    pool = &device.Common->Session.Pools[0];
+    device.Common->Link.status = CTT_NETADAPTER_LINK_STATUS_UP;
+    device.Common->QueuesPrepared = true;
+    device.Common->Session.Active = true;
+    device.Common->Session.Run = 1;
+    device.Common->Session.State = ETHERNET_RUNNING;
+    device.Common->Session.PoolCount = 1;
+    pool->Mapped = true;
+    pool->Description.direction = CTT_NETADAPTER_DIRECTION_TX;
+    pool->Description.slot_size = 2048;
+    pool->Description.slot_count = 4;
+    for (i = 0; i < 4; ++i) {
+        pool->Slots[i].Pool = pool;
+    }
+
+    // The second packet names a slot the pool does not have. BatchEnd comes
+    // once, after the last Submit, also with a refused packet in the batch.
+    g_batchEnds = 0;
+    for (i = 0; i < 3; ++i) {
+        packets[i] = (struct ctt_netadapter_packet) { .id = {0, 1, i, 1}, .length = 60 };
+    }
+    packets[1].id.slot_id = 9;
+    assert(EthernetAdmitBatch(&device, 1, 1, &ack, packets, 3, CTT_NETADAPTER_DIRECTION_TX, &admissions) == OS_EOK);
+    assert(admissions[0].status == OS_EOK && admissions[1].status != OS_EOK && admissions[2].status == OS_EOK);
+    assert(g_submissions == submissions + 2);
+    assert(g_batchEnds == 1 && g_submissionsAtBatchEnd == submissions + 2);
+
+    // The same batch again is answered from the saved results. Nothing is
+    // submitted, so the MAC is not told either.
+    assert(EthernetAdmitBatch(&device, 1, 1, &ack, packets, 3, CTT_NETADAPTER_DIRECTION_TX, &admissions) == OS_EOK);
+    assert(g_submissions == submissions + 2 && g_batchEnds == 1);
+
+    // A batch whose packets are all refused still ends.
+    for (i = 0; i < 3; ++i) {
+        packets[i].id = (struct ctt_netadapter_packet_id) {0, 1, 9, 2};
+    }
+    assert(EthernetAdmitBatch(&device, 1, 2, &ack, packets, 3, CTT_NETADAPTER_DIRECTION_TX, &admissions) == OS_EOK);
+    assert(admissions[0].status != OS_EOK && admissions[2].status != OS_EOK);
+    assert(g_submissions == submissions + 2 && g_batchEnds == 2 && g_submissionsAtBatchEnd == submissions + 2);
+
+    // A batch that is refused as a whole, here for its ID, never started.
+    assert(EthernetAdmitBatch(&device, 1, 7, &ack, packets, 3, CTT_NETADAPTER_DIRECTION_TX, &admissions) == OS_EBUSY);
+    assert(admissions == NULL && g_batchEnds == 2);
+
+    // An accepted packet tells its slot and where its frame starts in it.
+    packets[0] = (struct ctt_netadapter_packet) { .id = {0, 1, 3, 1}, .data_offset = 64, .length = 60 };
+    assert(EthernetAdmitBatch(&device, 1, 3, &ack, packets, 1, CTT_NETADAPTER_DIRECTION_TX, &admissions) == OS_EOK);
+    assert(admissions[0].status == OS_EOK && g_batchEnds == 3);
+    EthernetPacketPosition(&pool->Slots[3], &slotIndex, &offset);
+    assert(slotIndex == 3 && offset == 64);
+
+    // The pool of a direction: the handle of its memory, where slot 0 starts
+    // in it, and the slot layout. A direction without a pool is an error.
+    pool->Memory.ID = 31;
+    pool->BufferOffset = 4096;
+    memset(&memory, 0xA5, sizeof(memory));
+    assert(EthernetPoolMemory(&device, false, &memory) == OS_EOK);
+    assert(memory.Handle == 31 && memory.Offset == 4096 && memory.SlotSize == 2048 && memory.SlotCount == 4);
+    memset(&memory, 0xA5, sizeof(memory));
+    assert(EthernetPoolMemory(&device, true, &memory) == OS_ENOENT);
+    assert(memory.Handle == 0 && memory.Offset == 0 && memory.SlotSize == 0 && memory.SlotCount == 0);
+
+    // An unregistered pool keeps its entry and is passed over.
+    device.Common->Session.PoolCount = 3;
+    device.Common->Session.Pools[1].Description.direction = CTT_NETADAPTER_DIRECTION_RX;
+    device.Common->Session.Pools[1].Description.slot_count = 8;
+    device.Common->Session.Pools[2].Mapped = true;
+    device.Common->Session.Pools[2].Memory.ID = 32;
+    device.Common->Session.Pools[2].Description.direction = CTT_NETADAPTER_DIRECTION_RX;
+    device.Common->Session.Pools[2].Description.slot_size = 2048;
+    device.Common->Session.Pools[2].Description.slot_count = 16;
+    assert(EthernetPoolMemory(&device, true, &memory) == OS_EOK);
+    assert(memory.Handle == 32 && memory.Offset == 0 && memory.SlotCount == 16);
+    assert(EthernetPoolMemory(&device, false, &memory) == OS_EOK && memory.Handle == 31);
+
+    assert(EthernetCleanup(&device) == OS_EOK);
+}
+
 static void
 __TestTransitions(void)
 {
@@ -1383,6 +1496,7 @@ main(void)
     __TestRegistration();
     __TestLayoutAndChecksums();
     __TestSlotDma();
+    __TestBatchEndAndPoolMemory();
     puts("Ethernet session and recovery tests passed");
     return 0;
 }

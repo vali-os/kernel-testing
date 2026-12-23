@@ -1027,6 +1027,12 @@ oserr_t Rp1GetDmaDescription(const struct PciDevice* parent, uint32_t childNode,
     description->CachePolicy = DmDmaCacheCoherent;
     return OS_EOK;
 }
+// Only the attachment of an RP1 function asks for these two. The cases build
+// their buses without it.
+oserr_t PciHostGetDmaDescription(PciHost_t* host, struct PciDmaDescription* description)
+{ (void)host; (void)description; CHECK(0); return OS_ENOTSUPPORTED; }
+oserr_t FdtComposeRp1Dma(const struct FdtPciHost* host, uint32_t childNode, const FdtDmaMap_t* parent, FdtDmaMap_t* map)
+{ (void)host; (void)childNode; (void)parent; (void)map; CHECK(0); return OS_ENOTSUPPORTED; }
 oserr_t FdtEnumerateRp1Children(const struct FdtPciHost* host, const struct FdtRp1Range* ranges,
     uint32_t rangeCount, FdtRp1DeviceFn callback, void* context)
 { (void)host; (void)ranges; (void)rangeCount; (void)callback; (void)context; CHECK(0); return OS_ENOTSUPPORTED; }

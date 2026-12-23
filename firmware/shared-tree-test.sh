@@ -31,9 +31,10 @@ python3 "$root/testing/firmware/platform_fixtures.py" "$temporary"
 for fixture in alias absolute; do
     "$temporary/platform" "$temporary/$fixture.dtb" 0 synthetic
 done
-for fixture in bad-reg bad-tail; do
+for fixture in bad-bus bad-tail; do
     "$temporary/platform" "$temporary/$fixture.dtb" invalid malformed
 done
+"$temporary/platform" "$temporary/bad-devices.dtb" 0 bad-devices
 "$temporary/platform" "$temporary/missing-alias.dtb" 0 missing-alias
 "$temporary/platform" "$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4
 # The Pi 4 tree with the "rpivid_asb" range of the pm node changed: longer
@@ -488,9 +489,15 @@ mutations = {
         "    return __RegulatorWaitUntil(regulator, &deadline);\n}",
         "    {\n        oserr_t waited;\n\n        DmDependencyLock();\n        waited = __RegulatorWaitUntil(regulator, &deadline);\n"
         "        DmDependencyUnlock();\n        return waited;\n    }\n}"),
-    "regulator-switch-without-list-lock": ("services/deviced/dependency/owners/regulator.c",
-        "    usched_mtx_lock(&regulator->List->OperationLock);\n    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
-        "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }\n    usched_mtx_unlock(&regulator->List->OperationLock);",
+    "regulators-share-one-lock": ("services/deviced/dependency/owners/regulator.c",
+        "    usched_mtx_lock(&regulator->OperationLock);\n    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
+        "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }\n    usched_mtx_unlock(&regulator->OperationLock);",
+        "    static struct usched_mtx shared;\n\n"
+        "    usched_mtx_lock(&shared);\n    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
+        "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }\n    usched_mtx_unlock(&shared);"),
+    "regulator-switch-without-lock": ("services/deviced/dependency/owners/regulator.c",
+        "    usched_mtx_lock(&regulator->OperationLock);\n    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
+        "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }\n    usched_mtx_unlock(&regulator->OperationLock);",
         "    if (enable) {\n        status = __RegulatorSwitchOn(regulator, token);\n"
         "    } else {\n        status = __RegulatorSwitchOff(regulator, token);\n    }"),
     # Controllers of the ACPI device bus (stage N3): kinds, keys, waits,
@@ -783,6 +790,12 @@ mutations = {
         "        DmDependencyLock();\n        inUse = checks->InUse(checks->Context);\n        DmDependencyUnlock();"),
     "gate-prepare-dma-ignores-busy": ("services/deviced/bus/platform/requests/dma.c",
         "    if (DmConsumerIsBusy(&entry->Consumer)) {", "    if (0) {"),
+    "dma-direct-names-bus": ("services/deviced/bus/platform/requests/dma.c",
+        "    result.HostId = entry->DeviceId;", "    result.HostId = entry->Bus->DeviceId;"),
+    "dma-translated-names-device": ("services/deviced/bus/platform/requests/dma.c",
+        "        result.HostId = entry->Bus->DeviceId;", "        result.HostId = entry->DeviceId;"),
+    "dma-unregistered-device-described": ("services/deviced/bus/platform/requests/dma.c",
+        "    if (entry->DeviceId == UUID_INVALID) {", "    if (0) {"),
     "gate-destroy-ignores-busy": ("services/deviced/bus/platform/lifecycle/bus.c",
         "        if (DmConsumerIsBusy(&entry->Consumer)) {\n            TRACE(\"PlatformBusDestroy",
         "        if (0) {\n            TRACE(\"PlatformBusDestroy"),
@@ -906,6 +919,16 @@ mutations = {
         "    if (!g_fdtPlatformBoardHooks.ClocksAreDependencies(&resource->View)) {\n        return OS_EOK;\n    }\n"),
     # The V3D node waits for a controller on the pm node (__PmControllerBoard
     # in platform_display_test.inc), on the Pi 4 tree with the V3D overlay.
+    # A malformed device costs that device only, a malformed bus node the bus.
+    "platform-malformed-device-ends-bus": ("services/deviced/bus/platform/lifecycle/collect.c",
+        "        if (node->IsSimpleBus) {\n            ERROR(", "        if (1) {\n            ERROR("),
+    "platform-malformed-device-collected": ("services/deviced/bus/platform/lifecycle/collect.c",
+        "        WARNING(\"__CollectDevice: skipping malformed description for node %u (%s) (%u)\",\n"
+        "                node->NodeOffset, node->Name, status);\n        return;\n",
+        "        WARNING(\"__CollectDevice: skipping malformed description for node %u (%s) (%u)\",\n"
+        "                node->NodeOffset, node->Name, status);\n"),
+    "platform-malformed-bus-skipped": ("services/deviced/bus/platform/lifecycle/collect.c",
+        "        if (node->IsSimpleBus) {\n            ERROR(", "        if (0) {\n            ERROR("),
     "pm-kept-from-drivers": ("services/deviced/bus/platform/lifecycle/managed-nodes.c",
         "    \"brcm,brcmstb-reset\",\n", "    \"brcm,brcmstb-reset\",\n    \"brcm,bcm2711-pm\",\n"),
     "v3d-waiting-ignores-power": ("services/deviced/dependency/consumer/waiting.c",
@@ -971,7 +994,8 @@ PYTHON
                     firmware-stop-under-dependency-lock acpi-call-not-counted \
                     acpi-route-count-kept-on-failure acpi-connect-count-kept-on-failure \
                     collect-ignores-calls-in-flight gpio-line-without-operation-lock \
-                    regulator-delay-under-dependency-lock regulator-switch-without-list-lock \
+                    regulator-delay-under-dependency-lock regulator-switch-without-lock \
+                    regulators-share-one-lock \
                     platform-skip-brcm-l2 platform-accept-non-controller \
                     platform-l2-unbounded-line platform-l2-wrong-cells platform-l2-wrong-trigger \
                     platform-disabled-controller-stops-bus platform-missing-controller-skipped \
@@ -1022,6 +1046,9 @@ PYTHON
                     board-range-not-grown board-range-shrinks board-range-page-rule-skipped \
                     board-bcm-range-any-name board-bcm-range-any-node board-bcm-pm-clocks-kept \
                     board-bcm-every-node-loses-clocks pm-clock-rule-ignored pm-clock-rule-drops-resets \
+                    platform-malformed-device-ends-bus platform-malformed-device-collected \
+                    platform-malformed-bus-skipped dma-direct-names-bus dma-translated-names-device \
+                    dma-unregistered-device-described \
                     pm-kept-from-drivers v3d-waiting-ignores-power v3d-enable-skips-power-domain \
                     resets-planned-before-clocks power-planned-after-clocks; do
         bcm_source="$root/services/deviced/firmware/boards/bcm.c"
@@ -1059,7 +1086,7 @@ PYTHON
                 macro=REGULATOR_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             clock-unsupported-passed)
                 macro=CONTROLLER_CLOCK_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
-            regulator-*|release-leaves-on) macro=REGULATOR_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            regulator-*|regulators-share-one-lock|release-leaves-on) macro=REGULATOR_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             loud-plan-collect|broken-plan-no-reason|stored-plan-short)
                 macro=PLAN_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             notice-every-waiting) macro=WAITING_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -1077,7 +1104,7 @@ PYTHON
                 macro=CONSUMER_REQUESTS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             gate-idle-check-under-dependency-lock)
                 macro=CONSUMER_PREPARE_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
-            gate-prepare-dma-ignores-busy) macro=PLATFORM_DMA_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
+            gate-prepare-dma-ignores-busy|dma-*) macro=PLATFORM_DMA_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             gate-destroy-ignores-busy) macro=BUS_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
             interrupt-parent-controller-only)
                 macro=TREE_RESOURCES_SOURCE; fixture=("$temporary/alias.dtb" 0 synthetic) ;;
@@ -1159,6 +1186,10 @@ PYTHON
                 macro=DEPENDENCIES_SOURCE; fixture=("$root/boot/rpi/firmware/bcm2711-rpi-4-b.dtb" 0 pi4) ;;
             pm-clock-rule-drops-resets)
                 macro=DEPENDENCIES_SOURCE; fixture=("$temporary/pi4-pm-other.dtb" 0 pi4-pm-other) ;;
+            platform-malformed-device-ends-bus|platform-malformed-device-collected)
+                macro=COLLECT_SOURCE; fixture=("$temporary/bad-devices.dtb" 0 bad-devices) ;;
+            platform-malformed-bus-skipped)
+                macro=COLLECT_SOURCE; fixture=("$temporary/bad-bus.dtb" invalid malformed) ;;
             pm-kept-from-drivers)
                 macro=MANAGED_NODES_SOURCE; fixture=("$temporary/pi4-v3d.dtb" 0 pi4-v3d) ;;
             v3d-waiting-ignores-power)

@@ -24,6 +24,40 @@ cat > "$temporary/synth.dts" <<'DTS'
         compatible = "test,resets";
         #reset-cells = <1>;
     };
+    lost-client {
+        compatible = "test,lost-client";
+        mboxes = <77>;
+    };
+    mailbox-off@e000 {
+        compatible = "test,mailbox";
+        #mbox-cells = <0>;
+        phandle = <14>;
+        status = "disabled";
+    };
+    off-client {
+        compatible = "test,off-client";
+        mboxes = <14>;
+    };
+    short-client {
+        compatible = "test,short-client";
+        mboxes = [00 00 05];
+    };
+    mailbox@f000 {
+        compatible = "test,mailbox";
+        #mbox-cells = <0>;
+        phandle = <15>;
+    };
+    kept-client {
+        compatible = "test,kept-client";
+        mboxes = <15 77>;
+        kept-child {
+            gpio-controller;
+            #gpio-cells = <2>;
+            #clock-cells = <1>;
+            #reset-cells = <1>;
+            #power-domain-cells = <1>;
+        };
+    };
     dvp@2000 {
         compatible = "test,dvp";
         #clock-cells = <1>;
@@ -273,6 +307,30 @@ mutations = [
     ("missing power domain node accepted", "firmware/bindings/controllers.c",
      "    if (result->PowerDomainNode == FDT_CONTROLLER_NONE) {",
      "    if (0) {"),
+    # One bad "mboxes" costs its own node only (docs of FdtFindControllerNodes).
+    ("client nodes searched for every controller", "firmware/bindings/controllers.c",
+     "    if (__NeedsClients(device, kinds)) {",
+     "    if (1) {"),
+    ("bad mboxes entry fails the search", "firmware/bindings/controllers.c",
+     "                  node->Name, node->NodeOffset, offset, status);\n            return;",
+     "                  node->Name, node->NodeOffset, offset, status);\n            search->Status = status;\n            return;"),
+    ("bad mboxes entry logged by the decoder too", "firmware/bindings/controllers.c",
+     "        FdtDecodeQuietBegin();\n        status = FdtNextReference(\n            search->Tree,\n            mboxes,\n            length,\n"
+     "            \"#mbox-cells\",\n            0,\n            &offset,\n            &mailbox,\n            &arguments\n        );\n"
+     "        FdtDecodeQuietEnd();\n",
+     "        status = FdtNextReference(\n            search->Tree,\n            mboxes,\n            length,\n"
+     "            \"#mbox-cells\",\n            0,\n            &offset,\n            &mailbox,\n            &arguments\n        );\n"),
+    ("firmware kind without a client search", "firmware/bindings/controllers.c",
+     "    if (kinds & DEVICE_CONTROLLER_FIRMWARE) {\n        return 1;",
+     "    if (0) {\n        return 1;"),
+    ("GPIO kind without a client search", "firmware/bindings/controllers.c",
+     "    if ((kinds & DEVICE_CONTROLLER_GPIO) &&", "    if (0 &&"),
+    ("clock kind without a client search", "firmware/bindings/controllers.c",
+     "    if ((kinds & DEVICE_CONTROLLER_CLOCK) &&", "    if (0 &&"),
+    ("reset kind without a client search", "firmware/bindings/controllers.c",
+     "    if ((kinds & DEVICE_CONTROLLER_RESET) &&", "    if (0 &&"),
+    ("power domain kind without a client search", "firmware/bindings/controllers.c",
+     "    return (kinds & DEVICE_CONTROLLER_POWER_DOMAIN) &&", "    return 0 &&"),
     ("clock users not counted down", "dependency/controller/clock-owner.c",
      "    state->Users--;\n", ""),
     # Stage 3 of the deviced lock rework: requests to drivers run without the

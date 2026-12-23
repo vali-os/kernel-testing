@@ -98,7 +98,7 @@ __TestSteppingLifecycle(bool isD0)
         assert(__Rd(&model.Scaler, HVS6C_CSC_CTRL(0)) == HVS6C_CSC_ENABLE);
     }
 
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot0) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot0) == OS_EOK);
     assert(slot0 == BCM_DISPLAY_DLIST_SLOT_0);
     assert(model.ResetCount == 1U);
     assert(model.ClockCallCount == 3U);
@@ -176,7 +176,7 @@ __TestWaitsOnlyWarnAndClockRates(void)
     assert(model.ResetCount == 0U);
 
     // No wait ever sees its bit. As in Linux each only warns.
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOn);
     assert(model.ResetCount == 1U);
     assert((__Rd(&model.Hdmi, HDMI6_RAM_PACKET_CONFIG) & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0U);
@@ -296,6 +296,8 @@ static const struct __FailCase g_failCases[] = {
     { "CSC and FIFO", 0, false, 0, __BANK(Csc), HDMI6_CSC_12_11, 1, "HDMI0 CSC and FIFO setup failed" },
     { "PV0 video start", 0, false, 0, __BANK(Pv), PV0_VCONTROL, 2, "PV0 video start failed" },
     { "HDMI video start", 0, false, 0, __BANK(Hd), HDMI6_HD_VID_CTL, 1, "HDMI0 video start failed" },
+    { "packet switch off", 0, false, 0, __BANK(Hdmi), HDMI6_SCHEDULER_CONTROL, 5,
+      "HDMI0 packet switch off failed" },
     { "AVI InfoFrame", 0, false, 0, __BANK(Packet), BCM_DISPLAY_HDMI_PACKET_STRIDE * BCM_DISPLAY_AVI_PACKET_ID, 1,
       "HDMI0 AVI InfoFrame write failed" },
     { "FIFO recenter", 0, false, 0, __BANK(Hdmi), HDMI6_FIFO_CTL, 2, "HDMI0 FIFO recenter failed" },
@@ -328,7 +330,7 @@ __TestFailedEnableStopsOutput(void)
                                  failCase->Offset, failCase->Occurrence);
         }
 
-        passed = hw->Ops->EnableOutput(hw, &plane, &slot) != OS_EOK &&
+        passed = hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) != OS_EOK &&
                  (failCase->BankOffset == __NO_FAULT || model.Fault.State == TestFaultDone) &&
                  TestRegModelLogContains(&model, failCase->StepLine) &&
                  TestRegModelLogContains(&model, "bcm2712: output stopped after the failed start") &&
@@ -375,7 +377,7 @@ __TestVideoStartWritesPulseBitsOnce(void)
     writesBefore = model.HdVidCtlWriteCount;
     assert(writesBefore + 2U <= TEST_MAX_VID_CTL_WRITES);
 
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(model.HdVidCtlWriteCount == writesBefore + 2U);
     assert((model.HdVidCtlWrites[writesBefore] & pulseBits) == pulseBits);
     assert((model.HdVidCtlWrites[writesBefore + 1U] & HDMI6_HD_VID_CTL_ENABLE) != 0U);
@@ -409,10 +411,10 @@ __TestBusyPacketSlotGetsNoInfoFrame(void)
     uint32_t slot = 0;
 
     hw = __CreateReadyBackend(&model, &cfg);
-    model.PacketSlotsStuck = true;
+    model.PacketSlotsStuck = 0xFFFFU;
     packetWritesBefore = model.Packet.WriteCount;
 
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOn);
     assert(TestRegModelLogContains(&model, "bcm2712: HDMI0 still sends the old AVI packet after 100 ms"));
     assert(model.Packet.WriteCount == packetWritesBefore);
@@ -444,7 +446,7 @@ __TestFailedStopKeepsStarting(void)
     hw = __CreateReadyBackend(&model, &cfg);
     model.PvVideoStuck = true;
     TestRegModelArmFault(&model, hw, &model.Hd, HDMI6_HD_VID_CTL, 1);
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EDEVFAULT);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
     assert(hw->OutputState == BcmDisplayOutputStarting);
     assert(TestRegModelLogContains(&model, "PV0 video stop (video enable bit did not clear) failed"));
     assert(TestRegModelLogContains(&model, "the scaler may still read the image"));

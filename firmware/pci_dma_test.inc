@@ -91,7 +91,7 @@ __PciDmaHosts(void)
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
     first->Operations = &g_pciLegacyOperations;
     first->AcpiDmaStatus = OS_EOOM;
-    __PciDmaFailure(first, OS_EOOM);
+    __PciDmaFailure(first, OS_ENOTSUPPORTED);
     first->AcpiDmaStatus = OS_EOK;
     first->AcpiDma.Flags = 0;
     __PciDmaFailure(first, OS_ENOTSUPPORTED);

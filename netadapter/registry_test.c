@@ -4,9 +4,24 @@
  */
 #include "session-private.h"
 #include "host_timespec.h"
+
+// Counts the clock readings of the registry. The time only moves when a test
+// moves it.
+static unsigned        g_clockReadings;
+static struct timespec g_clockTime = { .tv_sec = 5000 };
+static int ReadClock(struct timespec* time, int base)
+{
+    ++g_clockReadings;
+    *time = g_clockTime;
+    return base;
+}
+#define timespec_get ReadClock
 #include "registry.c"
 #include "registry-lock.c"
 #include "registry-calls.c"
+#undef timespec_get
+#include "log_capture.h"
+#include "net_shm_mock.h"
 #include <assert.h>
 #include <stdio.h>
 #include <threads.h>
@@ -14,8 +29,17 @@
 // The registry has a single lock, so back the usched mutex with one host mutex.
 static mtx_t g_hostLock;
 void usched_mtx_init(struct usched_mtx* mutex, int type) { assert(mtx_init(&g_hostLock, mtx_plain) == thrd_success); }
-void usched_mtx_lock(struct usched_mtx* mutex) { mtx_lock(&g_hostLock); }
-int usched_mtx_trylock(struct usched_mtx* mutex) { return mtx_trylock(&g_hostLock) == thrd_success ? 0 : -1; }
+// Counts how often the lock was taken. The counter is only read when no other
+// thread runs. g_lockIsBusy makes a try fail, as if another job held the lock.
+static unsigned g_locksTaken;
+static bool     g_lockIsBusy;
+void usched_mtx_lock(struct usched_mtx* mutex) { mtx_lock(&g_hostLock); ++g_locksTaken; }
+int usched_mtx_trylock(struct usched_mtx* mutex)
+{
+    if (g_lockIsBusy || mtx_trylock(&g_hostLock) != thrd_success) return -1;
+    ++g_locksTaken;
+    return 0;
+}
 void usched_mtx_unlock(struct usched_mtx* mutex) { mtx_unlock(&g_hostLock); }
 
 static unsigned clientsCreated, clientsDestroyed;
@@ -28,7 +52,29 @@ int NetAdapterClientCreate(int set, struct AdapterEntry* entry, gracht_client_t*
 }
 void NetAdapterClientDestroy(int set, gracht_client_t* client) { ++clientsDestroyed; }
 gracht_conn_t gracht_client_iod(gracht_client_t* client) { return (gracht_conn_t)(uintptr_t)client; }
-int write(int fd, const void* data, unsigned int length) { return (int)length; }
+static unsigned g_wakes;
+int write(int fd, const void* data, unsigned int length) { ++g_wakes; return (int)length; }
+int read(int fd, void* data, unsigned int length) { return (int)length; }
+
+// The transport is only counted. A test can let one poll use up its budget.
+static unsigned g_transportPolls;
+static bool     g_transportIsBusy;
+bool NetAdapterTransportPoll(struct AdapterEntry* entry, uint64_t now)
+{
+    ++g_transportPolls;
+    entry->Now = now;
+    return g_transportIsBusy;
+}
+
+// Keeps the time the worker would sleep until, or that it had none.
+static struct timespec g_waitUntil;
+static bool            g_waitHasEnd;
+int ioset_wait(int set, struct ioset_event* events, int count, struct timespec* until)
+{
+    g_waitHasEnd = until != NULL;
+    if (until != NULL) g_waitUntil = *until;
+    return 0;
+}
 
 /* A callback arriving on another thread must wait for the worker's mutex. */
 static int Announce(void* unused)
@@ -98,6 +144,755 @@ static void RecordOrderRemoval(void* context, uuid_t device, uint32_t port, uint
 {
     RecordRemoval(context, device, port, instance);
     RecordOrder(device, port, 'r');
+}
+
+/**
+ * A failed session gets a new one. The helpers model one worker pass over one
+ * port, and the driver's side of a close.
+ */
+
+// The states reported for the ports of REATTACH_DEVICE and SWAP_DEVICE. The
+// instances are counted from the first one that was reported.
+#define REATTACH_DEVICE 40
+#define SWAP_DEVICE     41
+#define MAX_REPORTS     16
+
+typedef struct Report {
+    char     Hook;
+    unsigned State;
+    unsigned Instance;
+} Report_t;
+
+static Report_t g_reports[2][MAX_REPORTS];
+static unsigned g_reportCount[2];
+static uint64_t g_firstReported[2];
+
+static void RecordReport(uuid_t device, uint64_t instance, char hook, unsigned state)
+{
+    if (device != REATTACH_DEVICE && device != SWAP_DEVICE) return;
+    unsigned  list = device == REATTACH_DEVICE ? 0 : 1;
+    if (g_reportCount[list] == 0) g_firstReported[list] = instance;
+    assert(g_reportCount[list] < MAX_REPORTS);
+    g_reports[list][g_reportCount[list]++] = (Report_t){ hook, state, (unsigned)(instance - g_firstReported[list]) };
+}
+static void ReportState(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                        const NetAdapterStatus_t* status)
+{
+    RecordReport(device, instance, 's', status->State);
+}
+static void ReportLink(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                       const struct ctt_netadapter_link* link)
+{
+    RecordReport(device, instance, 'l', link->status);
+}
+static void ReportRemoval(void* context, uuid_t device, uint32_t port, uint64_t instance)
+{
+    RecordRemoval(context, device, port, instance);
+    RecordReport(device, instance, 'r', 0);
+}
+
+// What the worker does with one port on a pass, without the transport.
+static void RunPass(struct AdapterEntry* entry, uint64_t now)
+{
+    __AttachPendingPort(entry, now);
+    if (__EntryHasSession(entry)) {
+        entry->Now = now;
+        __UpdatePort(entry);
+    }
+}
+
+// Gives the session of an entry an identity and a link, and makes it RUNNING.
+static void OpenSession(struct AdapterEntry* entry, uint64_t now)
+{
+    struct ctt_netadapter_link link = { .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP,
+                                        .speed_bps = 1000000000ULL };
+
+    entry->Adapter->Session = (struct ctt_netadapter_session){ 1, 1 };
+    entry->Adapter->Info.port_count = 1;
+    assert(NetAdapterLinkChanged(entry->Adapter, entry->Driver, &entry->Adapter->Session, &link) == OS_EOK);
+    NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
+    RunPass(entry, now);
+}
+
+// Lets the driver answer the CLOSE that the session core sends.
+static void AnswerClose(struct AdapterEntry* entry, uint64_t now)
+{
+    const NetAdapterRequest_t* request;
+    NetAdapterReply_t          reply = { .Status = OS_EOK };
+
+    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    assert(request->Operation == SERVICE_CTT_NETADAPTER_CLOSE_ID && entry->Adapter->State == NET_ADAPTER_CLOSING);
+    assert(NetAdapterHandleRequest(entry->Adapter, entry->Driver, request->Serial, &reply, now) == OS_EOK);
+    assert(entry->Adapter->State == NET_ADAPTER_CLOSED);
+}
+
+// The driver reports a fault (see __OnFault in client.c) and then closes.
+static void FaultSession(struct AdapterEntry* entry, uint64_t now)
+{
+    entry->Adapter->LastError = OS_EDEVFAULT;
+    NetAdapterClose(entry->Adapter);
+    RunPass(entry, now);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED);
+    AnswerClose(entry, now);
+    RunPass(entry, now);
+}
+
+static struct AdapterEntry* AttachPort(uuid_t device, uuid_t driver, uint64_t now)
+{
+    NetworkAdapterRegistryDiscover(device, driver);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(device, 0);
+    RunPass(entry, now);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED);
+    return entry;
+}
+
+// Checks that the port waits for its driver until the delay has passed, and is
+// then attached with a new instance.
+static void CheckReattach(struct AdapterEntry* entry, uuid_t driver, uint64_t now, uint64_t delay)
+{
+    uint64_t before = entry->InstanceId;
+
+    assert(entry->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER && !entry->Adapter);
+    assert(entry->PendingDriver == driver);
+    RunPass(entry, now + delay - 1);
+    assert(entry->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER);
+    RunPass(entry, now + delay);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED && entry->Driver == driver);
+    assert(entry->InstanceId != before && !entry->PendingDriver && !entry->AttachAfter);
+}
+
+static void RemovePort(struct AdapterEntry* entry, uint64_t now)
+{
+    NetworkAdapterRegistryRemove(entry->Device);
+    if (__EntryHasSession(entry)) {
+        entry->Adapter->State = NET_ADAPTER_CLOSED;
+        RunPass(entry, now);
+    }
+    assert(entry->State == ADAPTER_ENTRY_FREE);
+}
+
+// A driver fault and a failure of the session core both lead to a new session
+// of the same driver. The delay doubles up to its limit, and starts again after
+// a session that kept running.
+static void TestReattachDelays(void)
+{
+    static const uint64_t delays[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+    uint64_t              now = 100000;
+    struct AdapterEntry*  entry = AttachPort(50, 500, now);
+    unsigned              created = clientsCreated;
+    unsigned              destroyed = clientsDestroyed;
+
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        if (i % 2 == 0) {
+            OpenSession(entry, now);
+            // One millisecond less than the time that clears the delay.
+            RunPass(entry, now + 59999);
+            now += 59999;
+            FaultSession(entry, now);
+        } else {
+            NetAdapterMarkFailed(entry->Adapter, OS_ETIMEOUT);
+            assert(entry->Adapter->State == NET_ADAPTER_FAILED);
+            RunPass(entry, now);
+        }
+        CheckReattach(entry, 500, now, delays[i]);
+        now += delays[i];
+        assert(clientsCreated == created + i + 1 && clientsDestroyed == destroyed + i + 1);
+    }
+
+    // A break in the RUNNING state starts the 60 seconds again.
+    OpenSession(entry, now);
+    NetAdapterSetState(entry->Adapter, NET_ADAPTER_STOPPED);
+    RunPass(entry, now + 30000);
+    NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
+    RunPass(entry, now + 40000);
+    RunPass(entry, now + 60000);
+    now += 60000;
+    FaultSession(entry, now);
+    CheckReattach(entry, 500, now, 30000);
+    now += 30000;
+
+    OpenSession(entry, now);
+    RunPass(entry, now + 60000);
+    now += 60000;
+    FaultSession(entry, now);
+    CheckReattach(entry, 500, now, 1000);
+    RemovePort(entry, now);
+}
+
+static void CheckPass(uint64_t now, unsigned sections, unsigned polls);
+
+// A quarantined session keeps its memory and its port, until the removal of the
+// device says that the driver has ended.
+static void TestQuarantineIsNotReattached(void)
+{
+    struct AdapterEntry* entry = AttachPort(51, 510, 1000);
+    NetAdapterSession_t* adapter = entry->Adapter;
+    uint64_t             instance = entry->InstanceId;
+
+    OpenSession(entry, 1000);
+    const NetAdapterRequest_t* request;
+    NetAdapterClose(adapter);
+    assert(NetAdapterNextRequest(adapter, 1000, &request) == OS_EOK);
+    NetAdapterSetProtocolError(adapter);
+    assert(adapter->State == NET_ADAPTER_QUARANTINED);
+    for (uint64_t now = 1000; now <= 200000; now += 1000) {
+        RunPass(entry, now);
+        assert(entry->State == ADAPTER_ENTRY_ATTACHED && entry->Adapter == adapter);
+        assert(entry->InstanceId == instance && !entry->PendingDriver);
+    }
+
+    RemovePort(entry, 200000);
+}
+
+// The hooks for REMOVED_DEVICE in the order they were called: 'r' for Removed,
+// 't' for a frame reported as cancelled, 'c' for the state CLOSED.
+#define REMOVED_DEVICE 70
+
+static char     g_removalOrder[16];
+static unsigned g_removalCount;
+
+static void RecordRemovalHook(uuid_t device, char hook)
+{
+    if (device != REMOVED_DEVICE) return;
+    assert(g_removalCount < sizeof(g_removalOrder) - 1);
+    g_removalOrder[g_removalCount++] = hook;
+    g_removalOrder[g_removalCount] = '\0';
+}
+static void RemovalRemoved(void* context, uuid_t device, uint32_t port, uint64_t instance)
+{
+    RecordRemoval(context, device, port, instance);
+    RecordRemovalHook(device, 'r');
+}
+static void RemovalTransmitted(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                               uint64_t cookie, oserr_t status)
+{
+    assert(status == OS_ECANCELLED);
+    RecordRemovalHook(device, 't');
+}
+static void RemovalState(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                         const NetAdapterStatus_t* status)
+{
+    if (status->State == NET_ADAPTER_CLOSED) RecordRemovalHook(device, 'c');
+}
+
+// Lets a driver answer the requests of a session until its pools are
+// registered, and makes it RUNNING. The driver then holds RX buffers.
+static void OpenSessionWithPools(struct AdapterEntry* entry, uint64_t now)
+{
+    const NetAdapterRequest_t* request;
+
+    while (entry->Adapter->State != NET_ADAPTER_PRIME) {
+        NetAdapterReply_t reply = { .Status = OS_EOK };
+
+        assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+        reply.Info = (struct ctt_netadapter_info){
+            .port_count = 1, .min_version = 3, .max_version = 3, .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
+            .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL, .min_mtu = 576, .max_mtu = 1500, .current_mtu = 1500,
+            .max_frame_size = 1514, .buffer_alignment = 64, .max_pools = 2, .max_pool_bytes = 1 << 20,
+            .max_registered_bytes = 1 << 21, .max_slots_per_pool = 16, .max_queue_pairs = 1, .max_segments = 1,
+            .max_batch_size = 2, .max_pending_batches = 4, .max_outstanding_tx = 8, .max_outstanding_rx = 8,
+            .max_unacked_completions = 16, .min_rx_slots = 2 };
+        reply.Session = (struct ctt_netadapter_session){ 1, 1 };
+        reply.Link = (struct ctt_netadapter_link){ .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP };
+        reply.PoolId = request->Pool.direction == CTT_NETADAPTER_DIRECTION_TX ? 100 : 101;
+        assert(NetAdapterHandleRequest(entry->Adapter, entry->Driver, request->Serial, &reply, now) == OS_EOK);
+    }
+    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    assert(request->Operation == SERVICE_CTT_NETADAPTER_POST_RX_BATCH_ID);
+    NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
+    RunPass(entry, now);
+}
+
+// The CLOSE of the session is refused, so nobody knows what the driver does.
+static void QuarantineSession(struct AdapterEntry* entry, uint64_t now)
+{
+    const NetAdapterRequest_t* request;
+
+    NetAdapterClose(entry->Adapter);
+    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    NetAdapterSetProtocolError(entry->Adapter);
+    RunPass(entry, now);
+    assert(entry->Adapter->State == NET_ADAPTER_QUARANTINED && entry->State == ADAPTER_ENTRY_ATTACHED);
+}
+
+static void SendFrame(uint64_t instance, uint64_t cookie)
+{
+    NetAdapterTxPacket_t packet;
+
+    assert(NetworkAdapterRegistryTxAcquire(REMOVED_DEVICE, 0, instance, &packet) == OS_EOK);
+    memset(packet.Data, 0, 60);
+    assert(NetworkAdapterRegistryTxSubmit(REMOVED_DEVICE, 0, instance, &packet, 60, cookie) == OS_EOK);
+}
+
+// The removal of a device frees a session in quarantine, and one that still
+// runs. The consumer hears Removed, one result for each frame and CLOSED.
+static void TestRemovalClosesTheSession(void)
+{
+    NetworkAdapterRegistryHooks_t hooks = { .State = RemovalState, .Transmitted = RemovalTransmitted,
+                                            .Removed = RemovalRemoved };
+
+    NetworkAdapterRegistrySetHooks(&hooks);
+    for (unsigned quarantined = 0; quarantined < 2; ++quarantined) {
+        struct AdapterEntry* entry = AttachPort(REMOVED_DEVICE, 700, 1000);
+        unsigned             destroyed = clientsDestroyed;
+
+        OpenSessionWithPools(entry, 1000);
+        assert(g_netShm.Live == 2);
+        SendFrame(entry->InstanceId, 1);
+        SendFrame(entry->InstanceId, 2);
+        if (quarantined) QuarantineSession(entry, 1000);
+
+        g_removalCount = 0;
+        NetAdapterTestLogReset();
+        NetworkAdapterRegistryRemove(REMOVED_DEVICE);
+        assert(!strcmp(g_removalOrder, "rttc"));
+        assert(entry->State == ADAPTER_ENTRY_REMOVING && entry->Adapter->State == NET_ADAPTER_CLOSED);
+        assert(!g_netShm.Live);
+        // A removal that arrives twice tells nothing new.
+        NetworkAdapterRegistryRemove(REMOVED_DEVICE);
+        assert(!strcmp(g_removalOrder, "rttc"));
+        assert(NetAdapterTestLogCount("DEBUG") == 1 && NetAdapterTestLogCount("ERROR") == 0);
+        assert(NetAdapterTestLogContains("netadapter device=70 port=0 was removed: instance="));
+
+        // The next pass frees the port, and it is not attached again.
+        CheckPass(1010, 1, 1);
+        assert(entry->State == ADAPTER_ENTRY_FREE && clientsDestroyed == destroyed + 1);
+        CheckPass(200000, 0, 0);
+        assert(__NextDeadline(200000) == NET_ADAPTER_DEADLINE_NONE);
+    }
+    NetworkAdapterRegistrySetHooks(NULL);
+    g_hooks.Removed = RecordRemoval;
+}
+
+// A packet that the consumer still has keeps the removed port and its memory.
+// The worker does not run for it until the packet is back.
+static void TestHeldPacketDelaysTheRemoval(void)
+{
+    struct AdapterEntry* entry = AttachPort(REMOVED_DEVICE, 700, 1000);
+    uint64_t             instance = entry->InstanceId;
+    NetAdapterTxPacket_t building;
+
+    OpenSessionWithPools(entry, 1000);
+    // The port remembers a failure. That time must not wake the worker again
+    // and again once the port is removed.
+    entry->ReattachDelay = 2000;
+    assert(NetworkAdapterRegistryTxAcquire(REMOVED_DEVICE, 0, instance, &building) == OS_EOK);
+    QuarantineSession(entry, 1000);
+    NetworkAdapterRegistryRemove(REMOVED_DEVICE);
+    for (uint64_t now = 1010; now <= 200010; now += 1000) {
+        CheckPass(now, 1, 1);
+        assert(entry->State == ADAPTER_ENTRY_REMOVING && entry->InstanceId == instance);
+        assert(!entry->PendingDriver && g_netShm.Live == 2);
+        assert(__NextDeadline(now) == NET_ADAPTER_DEADLINE_NONE);
+    }
+
+    // The return of the packet wakes the worker, which then frees the port.
+    g_wakes = 0;
+    assert(NetworkAdapterRegistryTxCancel(REMOVED_DEVICE, 0, instance, &building) == OS_EOK);
+    assert(g_wakes == 1 && !g_netShm.Live);
+    CheckPass(200020, 1, 1);
+    assert(entry->State == ADAPTER_ENTRY_FREE);
+}
+
+// A removed port leaves no session behind that keeps a later driver out.
+static void TestDeviceComesBackAfterRemoval(void)
+{
+    struct AdapterEntry* entry = AttachPort(REMOVED_DEVICE, 700, 1000);
+    uint64_t             instance = entry->InstanceId;
+
+    OpenSessionWithPools(entry, 1000);
+    QuarantineSession(entry, 1000);
+    NetworkAdapterRegistryRemove(REMOVED_DEVICE);
+    NetworkAdapterRegistryDiscover(REMOVED_DEVICE, 701);
+    RunPass(entry, 1010);
+    RunPass(entry, 1010);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED && entry->Driver == 701 && entry->InstanceId != instance);
+    RemovePort(entry, 1020);
+}
+
+// A port that a replacement driver does not have is gone, but its old driver
+// may still run. Its session has to ask that driver for the close.
+static void TestLostPortStillAsksItsDriver(void)
+{
+    struct AdapterEntry* entry = AttachPort(REMOVED_DEVICE, 700, 1000);
+
+    OpenSessionWithPools(entry, 1000);
+    __RemovePortsBeyond(REMOVED_DEVICE, 0);
+    assert(entry->State == ADAPTER_ENTRY_REMOVING && entry->Adapter->State == NET_ADAPTER_RUNNING);
+    assert(g_netShm.Live == 2 && __NextDeadline(1000) <= 1000);
+    AnswerClose(entry, 1000);
+    RunPass(entry, 1000);
+    assert(entry->State == ADAPTER_ENTRY_FREE && !g_netShm.Live);
+}
+
+// Another driver that is announced takes the port at once, in every step of the
+// reattach. A repeated announcement of the same driver changes nothing.
+static void TestReplacementWins(void)
+{
+    // The failed session is still closing.
+    struct AdapterEntry* entry = AttachPort(52, 520, 1000);
+    OpenSession(entry, 1000);
+    NetAdapterClose(entry->Adapter);
+    NetworkAdapterRegistryDiscover(52, 521);
+    assert(entry->State == ADAPTER_ENTRY_CLOSING && entry->PendingDriver == 521);
+    AnswerClose(entry, 1000);
+    RunPass(entry, 1000);
+    RunPass(entry, 1000);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED && entry->Driver == 521);
+
+    // The failed session is closed, but a packet still keeps its memory.
+    OpenSession(entry, 1000);
+    entry->Adapter->Rx.PoolRetained = 1;
+    FaultSession(entry, 1000);
+    assert(entry->State == ADAPTER_ENTRY_CLOSING && entry->PendingDriver == 521 && entry->Adapter);
+    NetworkAdapterRegistryDiscover(52, 522);
+    entry->Adapter->Rx.PoolRetained = 0;
+    RunPass(entry, 1010);
+    RunPass(entry, 1010);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED && entry->Driver == 522);
+
+    // The port waits for its delay. The same driver has to keep waiting.
+    OpenSession(entry, 1010);
+    FaultSession(entry, 1010);
+    NetworkAdapterRegistryDiscover(52, 522);
+    CheckReattach(entry, 522, 1010, 1000);
+    OpenSession(entry, 2010);
+    FaultSession(entry, 2010);
+    NetworkAdapterRegistryDiscover(52, 523);
+    RunPass(entry, 2011);
+    assert(entry->State == ADAPTER_ENTRY_ATTACHED && entry->Driver == 523);
+
+    // The delays of the old driver are forgotten.
+    OpenSession(entry, 2011);
+    FaultSession(entry, 2011);
+    CheckReattach(entry, 523, 2011, 1000);
+    RemovePort(entry, 3011);
+}
+
+// A session that was asked to end is not opened again.
+static void TestRequestedEndStays(void)
+{
+    struct AdapterEntry* entry = AttachPort(53, 530, 1000);
+    OpenSession(entry, 1000);
+    assert(NetworkAdapterRegistryClose(53, 0) == OS_EOK);
+    AnswerClose(entry, 1000);
+    RunPass(entry, 1000);
+    RunPass(entry, 100000);
+    assert(entry->State == ADAPTER_ENTRY_CLOSED && !entry->PendingDriver);
+    NetworkAdapterRegistryRemove(53);
+
+    // Closing a port that waits for its delay ends the wait.
+    entry = AttachPort(53, 530, 1000);
+    OpenSession(entry, 1000);
+    FaultSession(entry, 1000);
+    assert(NetworkAdapterRegistryClose(53, 0) == OS_EOK);
+    RunPass(entry, 100000);
+    assert(entry->State == ADAPTER_ENTRY_CLOSED);
+    NetworkAdapterRegistryRemove(53);
+
+    // Removing a device whose session failed frees the port.
+    entry = AttachPort(53, 530, 1000);
+    OpenSession(entry, 1000);
+    NetAdapterMarkFailed(entry->Adapter, OS_ETIMEOUT);
+    NetworkAdapterRegistryRemove(53);
+    RunPass(entry, 1000);
+    assert(entry->State == ADAPTER_ENTRY_FREE && !__FindEntry(53, 0));
+
+    // Port 0 looks at the other ports on every pass. That must not shorten the
+    // delay of a port that failed.
+    entry = AttachPort(54, 540, 1000);
+    OpenSession(entry, 1000);
+    entry->Adapter->Info.port_count = 2;
+    RunPass(entry, 1000);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(54, 1);
+    RunPass(second, 1000);
+    NetAdapterMarkFailed(second->Adapter, OS_ETIMEOUT);
+    RunPass(second, 1000);
+    RunPass(entry, 1500);
+    CheckReattach(second, 540, 1000, 1000);
+    NetworkAdapterRegistryRemove(54);
+    second->Adapter->State = NET_ADAPTER_CLOSED;
+    RunPass(second, 3000);
+    entry->Adapter->State = NET_ADAPTER_CLOSED;
+    RunPass(entry, 3000);
+}
+
+// A consumer hears the same hooks in the same order as for a driver that is
+// replaced, so it needs no code of its own for a reattach.
+static void TestReattachHooks(void)
+{
+    NetworkAdapterRegistryHooks_t hooks = { .State = ReportState, .Link = ReportLink, .Removed = ReportRemoval };
+
+    NetworkAdapterRegistrySetHooks(&hooks);
+    struct AdapterEntry* entry = AttachPort(REATTACH_DEVICE, 400, 1000);
+    OpenSession(entry, 1000);
+    FaultSession(entry, 1000);
+    CheckReattach(entry, 400, 1000, 1000);
+    OpenSession(entry, 2000);
+
+    struct AdapterEntry* swapped = AttachPort(SWAP_DEVICE, 410, 1000);
+    OpenSession(swapped, 1000);
+    NetworkAdapterRegistryDiscover(SWAP_DEVICE, 411);
+    AnswerClose(swapped, 1000);
+    RunPass(swapped, 1000);
+    RunPass(swapped, 1000);
+    assert(swapped->Driver == 411);
+    OpenSession(swapped, 1000);
+
+    static const Report_t expected[] = {
+        { 's', NET_ADAPTER_INFO, 0 }, { 'l', CTT_NETADAPTER_LINK_STATUS_UP, 0 }, { 's', NET_ADAPTER_RUNNING, 0 },
+        { 's', NET_ADAPTER_CLOSING, 0 }, { 's', NET_ADAPTER_CLOSED, 0 },
+        { 's', NET_ADAPTER_INFO, 1 }, { 'l', CTT_NETADAPTER_LINK_STATUS_UP, 1 }, { 's', NET_ADAPTER_RUNNING, 1 }
+    };
+    for (unsigned list = 0; list < 2; ++list) {
+        assert(g_reportCount[list] == sizeof(expected) / sizeof(expected[0]));
+        for (unsigned i = 0; i < g_reportCount[list]; ++i) {
+            assert(g_reports[list][i].Hook == expected[i].Hook && g_reports[list][i].State == expected[i].State);
+            assert(g_reports[list][i].Instance == expected[i].Instance);
+        }
+    }
+    NetworkAdapterRegistrySetHooks(NULL);
+    g_hooks.Removed = RecordRemoval;
+    RemovePort(entry, 3000);
+    RemovePort(swapped, 3000);
+}
+
+// Each event is logged once, however many passes follow.
+static void TestLogLines(void)
+{
+    struct ctt_netadapter_link link = { .sequence = 2, .status = CTT_NETADAPTER_LINK_STATUS_UP,
+                                        .speed_bps = 1000000000ULL };
+    struct AdapterEntry*       entry = AttachPort(55, 550, 1000);
+
+    entry->Adapter->Mtu = 1500;
+    entry->Adapter->Info.current_mac = (struct ctt_netadapter_mac){ 2, 0, 0, 0, 0, 0xab };
+    NetAdapterTestLogReset();
+    OpenSession(entry, 1000);
+    RunPass(entry, 1010);
+    assert(NetAdapterTestLogCount("DEBUG") == 2);
+    assert(NetAdapterTestLogContains("netadapter device=55 port=0 link is up, 1000 Mbit/s"));
+    assert(NetAdapterTestLogContains("netadapter device=55 port=0 is running: instance="));
+    assert(NetAdapterTestLogContains("mac=02:00:00:00:00:ab mtu=1500"));
+
+    // The same link under a new sequence number is no change.
+    NetAdapterTestLogReset();
+    assert(NetAdapterLinkChanged(entry->Adapter, 550, &entry->Adapter->Session, &link) == OS_EOK);
+    __ReplayPort(entry);
+    assert(NetAdapterTestLogCount("DEBUG") == 0);
+    link = (struct ctt_netadapter_link){ .sequence = 3, .status = CTT_NETADAPTER_LINK_STATUS_DOWN };
+    assert(NetAdapterLinkChanged(entry->Adapter, 550, &entry->Adapter->Session, &link) == OS_EOK);
+    assert(NetAdapterTestLogCount("DEBUG") == 1);
+    assert(NetAdapterTestLogContains("netadapter device=55 port=0 link is down"));
+
+    // A packet that is still held makes the close take several passes.
+    NetAdapterTestLogReset();
+    entry->Adapter->Rx.PoolRetained = 1;
+    FaultSession(entry, 2000);
+    RunPass(entry, 2010);
+    RunPass(entry, 2020);
+    assert(NetAdapterTestLogCount("WARN") == 1);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "netadapter device=55 port=0 session ended: state=%u error=%u, "
+             "reattach in 1000 ms", NET_ADAPTER_CLOSED, OS_EDEVFAULT);
+    assert(NetAdapterTestLogContains(expected));
+    entry->Adapter->Rx.PoolRetained = 0;
+    RunPass(entry, 2030);
+    CheckReattach(entry, 550, 2000, 1000);
+    NetAdapterTestLogReset();
+    OpenSession(entry, 3000);
+    assert(NetAdapterTestLogContains("netadapter device=55 port=0 is running again: instance="));
+
+    // A failure without a session gives one line as well.
+    FaultSession(entry, 3000);
+    CheckReattach(entry, 550, 3000, 2000);
+    NetAdapterMarkFailed(entry->Adapter, OS_ETIMEOUT);
+    NetAdapterTestLogReset();
+    RunPass(entry, 5000);
+    RunPass(entry, 5010);
+    assert(NetAdapterTestLogCount("WARN") == 1);
+    RemovePort(entry, 5020);
+}
+
+#define SECOND 1000000000ULL
+
+// The time is given in milliseconds, like the deadlines.
+static void CheckPass(uint64_t now, unsigned sections, unsigned polls)
+{
+    NetworkAdapterRegistryLockStats_t before = g_lockStats;
+
+    g_clockTime = (struct timespec){ .tv_sec = now / 1000, .tv_nsec = now % 1000 * 1000000 };
+    g_transportPolls = g_locksTaken = g_clockReadings = 0;
+    assert(!__ServicePorts(now * NSEC_PER_MSEC));
+    assert(g_lockStats.WorkerSections == before.WorkerSections + sections && g_transportPolls == polls);
+    // One lock to look at the table and one for each port. Each section reads
+    // the clock once, at its end.
+    assert(g_locksTaken == 1 + sections && g_clockReadings == sections);
+    // The worker is no caller.
+    assert(g_lockStats.Taken == before.Taken && g_lockStats.Contended == before.Contended);
+}
+
+// Free slots, closed ports and ports that wait for a delay cost no section.
+static void TestPassSkipsIdleSlots(void)
+{
+    CheckPass(1000, 0, 0);
+    struct AdapterEntry* entry = AttachPort(60, 600, 1000);
+    OpenSession(entry, 1000);
+    CheckPass(1010, 1, 1);
+
+    // A new port is attached and then polled in the same section.
+    NetworkAdapterRegistryDiscover(61, 610);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(61, 0);
+    CheckPass(1020, 2, 2);
+    assert(second->State == ADAPTER_ENTRY_ATTACHED);
+
+    // A failed session is replaced after its delay. Until then the port waits.
+    NetAdapterMarkFailed(second->Adapter, OS_ETIMEOUT);
+    CheckPass(1030, 2, 2);
+    assert(second->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER && second->AttachAfter == 2030);
+    CheckPass(2029, 1, 1);
+    CheckPass(2030, 2, 2);
+    assert(second->State == ADAPTER_ENTRY_ATTACHED);
+
+    // A closed port keeps its slot and has no work.
+    assert(NetworkAdapterRegistryClose(61, 0) == OS_EOK);
+    second->Adapter->State = NET_ADAPTER_CLOSED;
+    CheckPass(2040, 2, 2);
+    assert(second->State == ADAPTER_ENTRY_CLOSED);
+    CheckPass(2050, 1, 1);
+    NetworkAdapterRegistryRemove(61);
+
+    // The wait for a taken lock is not part of the section, so the clock is read
+    // again once the lock is there.
+    g_clockReadings = 0;
+    g_lockIsBusy = true;
+    assert(!__ServicePorts(2060 * NSEC_PER_MSEC));
+    g_lockIsBusy = false;
+    assert(g_clockReadings == 2);
+
+    // A port with more work than its budget is reported.
+    g_transportIsBusy = true;
+    assert(__ServicePorts(2070 * NSEC_PER_MSEC));
+    g_transportIsBusy = false;
+    RemovePort(entry, 2080);
+}
+
+// If only the first try fails, the first section must not use the reading from
+// before the wait.
+static void TestScanWaitIsNotCounted(void)
+{
+    uint64_t lastReading = 77;
+
+    assert(__FindPortsToService(1000, &lastReading) == 0 && lastReading == 77);
+    g_lockIsBusy = true;
+    assert(__FindPortsToService(1000, &lastReading) == 0 && lastReading == 0);
+    g_lockIsBusy = false;
+}
+
+// The worker finds the time of its next work in every kind of entry.
+static void TestNextDeadline(void)
+{
+    assert(__NextDeadline(1000) == NET_ADAPTER_DEADLINE_NONE);
+
+    // A new port has work at once, and a failed attach waits for its delay.
+    NetworkAdapterRegistryDiscover(62, 620);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(62, 0);
+    assert(__NextDeadline(1000) <= 1000);
+    failAllocation = true;
+    RunPass(entry, 1000);
+    failAllocation = false;
+    assert(__NextDeadline(1000) == 2000);
+
+    // The same holds when no instance is left to give out, or the worker would
+    // try again without a pause.
+    uint64_t nextInstance = g_nextInstanceId;
+    g_nextInstanceId = UINT64_MAX;
+    RunPass(entry, 2000);
+    g_nextInstanceId = nextInstance;
+    assert(entry->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER && __NextDeadline(2000) == 3000);
+
+    // The session gives its own deadline: the first request is due at once, and
+    // then the answer to it.
+    const NetAdapterRequest_t* request;
+    RunPass(entry, 3000);
+    assert(__NextDeadline(3000) <= 3000);
+    assert(NetAdapterNextRequest(entry->Adapter, 3000, &request) == OS_EOK);
+    assert(__NextDeadline(3000) == 3000 + NET_ADAPTER_RETRY_MILLISECONDS_DEFAULT);
+
+    // A running session without any work only has the time that clears its
+    // reattach delay.
+    entry->Adapter->Control.Pending = false;
+    OpenSession(entry, 3000);
+    assert(__NextDeadline(3000) == NET_ADAPTER_DEADLINE_NONE);
+    entry->ReattachDelay = 2000;
+    assert(__NextDeadline(3000) == 63000);
+    RunPass(entry, 63000);
+    assert(!entry->ReattachDelay && __NextDeadline(63000) == NET_ADAPTER_DEADLINE_NONE);
+
+    // Port 0 adds a port while it is serviced. The pass has already looked at
+    // the table, so the new port has to show up as work that is due.
+    entry->Adapter->Info.port_count = 2;
+    CheckPass(63010, 1, 1);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(62, 1);
+    assert(second->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER && __NextDeadline(63010) <= 63010);
+    CheckPass(63010, 2, 2);
+    assert(second->State == ADAPTER_ENTRY_ATTACHED);
+    second->Adapter->State = NET_ADAPTER_CLOSED;
+    NetworkAdapterRegistryRemove(62);
+    RunPass(second, 63020);
+    entry->Adapter->State = NET_ADAPTER_CLOSED;
+    RunPass(entry, 63020);
+}
+
+static void CheckWait(uint64_t now, uint64_t deadline, uint64_t expected)
+{
+    g_clockReadings = 0;
+    __WaitForWork(now, deadline);
+    assert(g_waitHasEnd && g_waitUntil.tv_sec * SECOND + g_waitUntil.tv_nsec == expected);
+    assert(g_clockReadings == 0);
+}
+
+// The worker sleeps until the deadline, but never longer than the safety net.
+static void TestWaitEndsAtTheDeadline(void)
+{
+    const uint64_t now = 5000 * SECOND + 400000;
+
+    CheckWait(now, 5000250, 5000250 * NSEC_PER_MSEC);
+    CheckWait(now, NET_ADAPTER_DEADLINE_NONE, now + SECOND);
+    CheckWait(now, 5002000, now + SECOND);
+    // A deadline that has passed does not sleep. One nanosecond is long over.
+    CheckWait(now, 5000000, 1);
+    CheckWait(now, 0, 1);
+
+    // Without a clock a wait has no end, and work that is due does not sleep.
+    CheckWait(0, 0, 1);
+    __WaitForWork(0, 100);
+    assert(!g_waitHasEnd);
+}
+
+// Every call that leaves work for the worker wakes it.
+static void TestCallsWakeTheWorker(void)
+{
+    NetAdapterTxPacket_t tx;
+    NetAdapterRxPacket_t rx;
+    NetAdapterSnapshot_t snapshot;
+
+    memset(&tx, 0, sizeof(tx));
+    memset(&rx, 0, sizeof(rx));
+    #define CHECK_WAKE(call) do { g_wakes = 0; (void)(call); assert(g_wakes == 1); } while (0)
+    CHECK_WAKE(NetworkAdapterRegistryDiscover(63, 630));
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(63, 0);
+    RunPass(entry, 1000);
+    CHECK_WAKE(NetworkAdapterRegistryTxSubmit(63, 0, entry->InstanceId, &tx, 60, 1));
+    CHECK_WAKE(NetworkAdapterRegistryTxCancel(63, 0, entry->InstanceId, &tx));
+    CHECK_WAKE(NetworkAdapterRegistryRxRelease(63, 0, entry->InstanceId, &rx));
+    CHECK_WAKE(NetworkAdapterRegistrySnapshot(63, 0, &snapshot));
+    CHECK_WAKE(NetworkAdapterRegistrySetRunning(63, 0, false));
+    CHECK_WAKE(NetworkAdapterRegistryClose(63, 0));
+    CHECK_WAKE(NetworkAdapterRegistryRemove(63));
+    #undef CHECK_WAKE
+    entry->Adapter->State = NET_ADAPTER_CLOSED;
+    RunPass(entry, 1000);
+    assert(entry->State == ADAPTER_ENTRY_FREE);
 }
 
 int main(void)
@@ -359,8 +1154,25 @@ int main(void)
     __UpdatePort(entry);
     assert(!__FindEntry(34, 0) && !__FindEntry(34, 1));
     assert(clientsCreated == clientsDestroyed);
+
+    TestReattachDelays();
+    TestQuarantineIsNotReattached();
+    TestRemovalClosesTheSession();
+    TestHeldPacketDelaysTheRemoval();
+    TestDeviceComesBackAfterRemoval();
+    TestLostPortStillAsksItsDriver();
+    TestReplacementWins();
+    TestRequestedEndStays();
+    TestReattachHooks();
+    TestLogLines();
+    TestPassSkipsIdleSlots();
+    TestScanWaitIsNotCounted();
+    TestNextDeadline();
+    TestWaitEndsAtTheDeadline();
+    TestCallsWakeTheWorker();
+    assert(clientsCreated == clientsDestroyed);
     mtx_destroy(&g_hostLock);
-    puts("adapter registry: PASS (replacement, quarantine, retry, removal, repeated removal, multiport, "
-         "callback locking)");
+    puts("adapter registry: PASS (replacement, quarantine, removal, repeated removal, multiport, "
+         "callback locking, reattach, log lines, idle worker)");
     return 0;
 }

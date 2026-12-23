@@ -40,6 +40,11 @@ COMMAND = 'xhci/command.c'
 
 # (file under modules/serial/usb, the exact text, its replacement, what the mutation breaks)
 MUTATIONS = [
+    # Who gets the events of a pipe, and how it is named in them.
+    (PIPE, '    if (gracht_server_register_client(message) != 0) {', '    if (false) {',
+     'a pipe is opened for a client that cannot get its events'),
+    (PIPE, 'pipe->ID         = atomic_fetch_add(&g_nextPipeId, 1);', 'pipe->ID         = atomic_load(&g_nextPipeId);',
+     'two pipes get the same ID'),
     # Who may use a pipe, and what a request may name.
     (PIPE, 'if (pipe->ID == pipeId && pipe->Client == client) {', 'if (pipe->ID == pipeId) {',
      'another client can use the pipe'),

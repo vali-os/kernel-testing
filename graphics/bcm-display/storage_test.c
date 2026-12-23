@@ -401,6 +401,16 @@ __TestContiguousLifecycleAndRollback(void)
     assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, 4096U, 0U, &storage) == OS_EPERMISSIONS);
     assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, 4096U, UUID_INVALID, &storage) == OS_EPERMISSIONS);
     assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, BCM_DISPLAY_MAX_IMAGE_BYTES + 1ULL, 77U, &storage) == OS_EINVALPARAMS);
+
+    // An image can hold a 3840x2160 picture, and the limit itself is 32 MiB.
+    __ResetMock();
+    assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, 33177600U, 77U, &storage) == OS_EOK);
+    assert(BcmDisplayStorageDestroy(storage.Storage) == OS_EOK);
+    __ResetMock();
+    assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, 33554432U, 77U, &storage) == OS_EOK);
+    assert(BcmDisplayStorageDestroy(storage.Storage) == OS_EOK);
+    __ResetMock();
+    assert(BcmDisplayStorageCreate(&dma, BcmDisplayBackingScattered, 33554433U, 77U, &storage) == OS_EINVALPARAMS);
 }
 
 /**

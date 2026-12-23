@@ -25,10 +25,10 @@ __ElapsedUs(const struct timespec* start)
            (uint64_t)((g_fakeNow.tv_nsec - start->tv_nsec) / 1000);
 }
 
-static const struct DmRegulator*
+static struct DmRegulator*
 __RegulatorNamed(struct PlatformBus* bus, const char* name)
 {
-    const struct DmRegulator* regulator;
+    struct DmRegulator* regulator;
 
     for (regulator = bus->Regulators.Head; regulator != NULL; regulator = regulator->Next) {
         if (!strcmp(regulator->Name, name)) {
@@ -399,6 +399,37 @@ __SupplyVoltages(struct PlatformEntry* powered)
     g_ioctlAnswer = NULL;
 }
 
+// Another device takes the always-on supply vaux, reads its voltage, asks for
+// it to be on and gives it back, as DevicePrepare and DeviceStop do. Its
+// regulator has no line, so nothing of this needs a GPIO driver.
+static struct PlatformBus* g_otherSupplyBus;
+static unsigned int        g_otherSupplyUses;
+
+static void
+__UseOtherSupply(void)
+{
+    struct FdtPlatformDependency vaux = { .Kind = FdtPlatformSupply, .NodeOffset = __Phandle(g_otherSupplyBus, 222) };
+    struct DmDependencyOwner*    owner;
+    uint32_t                     microvolts = 0;
+    void*                        token = NULL;
+
+    DmDependencyLock();
+    owner = DmDependencyFindOwner(&vaux);
+    CHECK(owner != NULL);
+    owner->Users++;
+    DmDependencyUnlock();
+
+    CHECK(owner->Operations->Acquire(owner->Context, &vaux, &token) == OS_EOK);
+    CHECK(owner->Operations->SupplySwitch(owner->Context, token, 1) == OS_EOK);
+    CHECK(owner->Operations->SupplyVoltage(owner->Context, token, &microvolts) == OS_EOK && microvolts == 5000000);
+    CHECK(owner->Operations->Release(owner->Context, token) == OS_EOK);
+
+    DmDependencyLock();
+    owner->Users--;
+    DmDependencyUnlock();
+    g_otherSupplyUses++;
+}
+
 static void
 __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
 {
@@ -426,11 +457,20 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(__Stage(shared, DeviceStop) == OS_EOK && g_fakeController.Lines[10] == 0);
 
+    // While the GPIO driver has not answered the request that switches vdd on,
+    // another regulator of the same tree still works.
+    g_otherSupplyBus = powered->Bus;
+    g_otherSupplyUses = 0;
+    g_duringDriverCall = __UseOtherSupply;
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(g_otherSupplyUses == 1 && g_duringDriverCall == NULL);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 0);
+
     // Back on: the off-on delay since the switch-off, then the start-up time.
-    // Both are waited out with only the regulator list lock held. The GPIO
+    // Both are waited out with only the lock of this regulator held. The GPIO
     // request in between holds the GPIO controller's lock as well.
     start = g_fakeNow;
-    g_regulatorSleepLock = &powered->Bus->Regulators.OperationLock;
+    g_regulatorSleepLock = &__RegulatorNamed(powered->Bus, "reg-switched")->OperationLock;
     g_regulatorSleeps = 0;
     CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(g_regulatorSleeps == 2);

@@ -59,6 +59,15 @@ MemorySpaceCopyFromUser(
     return OS_EOK;
 }
 
+// The time since boot that a send compares its deadline with.
+void
+SystemTimerGetMonotonicTime(
+    _Out_ OSTimestamp_t* time)
+{
+    time->Seconds = 1;
+    time->Nanoseconds = 0;
+}
+
 oserr_t
 RegisterHandlePath(
     _In_ uuid_t      handle,

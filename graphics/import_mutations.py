@@ -234,6 +234,8 @@ checks:
   a deadline.
 - vali-slice-timeout-returned: the caller of a wait without a deadline gets
   the timeout of a slice.
+- vali-slice-error-asked-again: a wait without a deadline is asked again
+  after an error of the service, not only after the timeout of a slice.
 - vali-slice-timeout-logged: the timeout of a slice is logged.
 - vali-slice-keeps-deadline: every slice has the deadline of the first one.
 - vali-real-deadline-asked-again: a wait with a deadline goes on after it.
@@ -1048,7 +1050,7 @@ MUTATIONS = {
         'old': ('&v3d_vali_wait_jobs_call, &args,\n'
                 '                             &args.deadline, &args.status, deadline)'),
         'new': ('&v3d_vali_wait_jobs_call, &args,\n'
-                '                             &args.deadline, &args.status, 0)'),
+                '                             &args.deadline, &args.status, deadline & 0)'),
         'fails': ['graphics-v3d-vali-time-limit'],
     }),
     'vali-wait-completion-deadline-lost': dict(V3D_VALI, **{
@@ -1056,7 +1058,7 @@ MUTATIONS = {
         'old': ('&v3d_vali_wait_completion_call, &args,\n'
                 '                             &args.deadline, &args.status, deadline)'),
         'new': ('&v3d_vali_wait_completion_call, &args,\n'
-                '                             &args.deadline, &args.status, 0)'),
+                '                             &args.deadline, &args.status, deadline & 0)'),
         'fails': ['graphics-v3d-vali-time-limit'],
     }),
     'vali-slice-no-limit': dict(V3D_VALI, **{
@@ -1079,11 +1081,17 @@ MUTATIONS = {
         'new': '      if (false)',
         'fails': ['graphics-v3d-vali-time-limit'],
     }),
+    'vali-slice-error-asked-again': dict(V3D_VALI, **{
+        'file': 'v3d_vali_service.c',
+        'old': '      if (deadline == V3D_VALI_NO_DEADLINE && *status == OS_ETIMEOUT)',
+        'new': '      if (deadline == V3D_VALI_NO_DEADLINE && *status != OS_EOK)',
+        'fails': ['graphics-v3d-vali-time-limit'],
+    }),
     'vali-slice-timeout-logged': dict(V3D_VALI, **{
         'file': 'v3d_vali_service.c',
         'old': '         continue;\n',
         'new': ('      {\n'
-                '         (void)v3d_vali_call_status(call, *status);\n'
+                '         mesa_logw("v3d-vali: %s: the deadline of a slice passed", call->name);\n'
                 '         continue;\n'
                 '      }\n'),
         'fails': ['graphics-v3d-vali-time-limit'],

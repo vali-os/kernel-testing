@@ -2,15 +2,21 @@
  * Host-test replacement for ddk/utils.h. The production header pulls in target
  * logging and thread-local storage that do not exist on the host. These macros
  * keep every argument in use, so the compiler still checks the format strings,
- * and print only when NET_TEST_VERBOSE is set in the environment.
+ * and print only when NET_TEST_VERBOSE is set in the environment. ERROR lines
+ * are counted, so a test can check that a path logs none.
  */
 
 #ifndef __NET_TEST_DDK_UTILS_H__
 #define __NET_TEST_DDK_UTILS_H__
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+// The number of ERROR lines so far. Every source of a test includes this header,
+// so the definition is weak and all of them share one counter.
+__attribute__((weak)) atomic_uint NetTestErrorLines;
 
 static inline void
 NetTestLog(
@@ -37,9 +43,10 @@ NetTestLog(
 }
 
 #define TRACE(...)   NetTestLog("TRACE", __VA_ARGS__)
+#define DEBUG(...)   NetTestLog("DEBUG", __VA_ARGS__)
 #define WARNING(...) NetTestLog("WARN", __VA_ARGS__)
 // The tests check log lines, not how often a once-only warning repeats.
 #define WARNING_ONCE(id, ...) NetTestLog("WARN", __VA_ARGS__)
-#define ERROR(...)   NetTestLog("ERROR", __VA_ARGS__)
+#define ERROR(...)   (atomic_fetch_add(&NetTestErrorLines, 1), NetTestLog("ERROR", __VA_ARGS__))
 
 #endif //!__NET_TEST_DDK_UTILS_H__

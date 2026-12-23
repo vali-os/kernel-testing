@@ -951,18 +951,21 @@ __TestSharedPaths(void)
     assert(__Write(&a, __PollBudget, &unlimited) == OS_EOK);
     assert((unsigned int)g_table.Pages.count == path && g_barriers == path);
 
-    // The second mapping finds every table in place and keeps its spare pages
-    // until it is released.
+    // The second mapping finds every table in place, so its write gives all of
+    // its spare pages back. The third mapping still holds its own.
     assert(__Write(&b, __PollBudget, &unlimited) == OS_EOK);
-    assert((unsigned int)g_table.Pages.count == path && g_barriers == path && (unsigned int)b.SparePages.count == path);
+    assert((unsigned int)g_table.Pages.count == path && g_barriers == path && b.SparePages.count == 0);
+    assert(g_memory.BlockCount == 1 + 2 * path);
     assert(__Clear(&b, __PollBudget, &unlimited) == OS_EOK);
     __Release(&b);
     assert(g_memory.BlockCount == 1 + 2 * path && g_table.MappingCount == 2);
 
-    // The overlapping mapping writes its first page and stops at the second.
-    // Clearing it removes only its own page.
+    // The overlapping mapping writes its first page and stops at the second. It
+    // is not fully written, so it keeps its spare pages. Clearing it removes
+    // only its own page.
     assert(__Write(&c, __PollBudget, &unlimited) == OS_EEXISTS);
     assert(c.InstalledBytes == __PAGE && g_failures == 0);
+    assert((unsigned int)c.SparePages.count == path && g_memory.BlockCount == 1 + 2 * path);
     assert(__ReadLeaf(0x0) == __LeafEntry(0x90000000ULL, DMABidirectional));
     assert(__Clear(&c, __PollBudget, &unlimited) == OS_EOK);
     assert(c.InstalledBytes == 0 && __ReadLeaf(0x0) == 0);
@@ -970,6 +973,218 @@ __TestSharedPaths(void)
     __Release(&c);
     assert(__Clear(&a, __PollBudget, &unlimited) == OS_EOK);
     __Release(&a);
+    __End();
+}
+
+// Returns how many pages of the table memory pool are in use.
+static size_t
+__PoolPagesUsed(void)
+{
+    return g_memory.PageCount - MemoryStackFreeBlockCount(&g_memory.FreePages);
+}
+
+// Returns how many pages the root and the linked tables take.
+static size_t
+__TablePagesLinked(void)
+{
+    return __RootBytes() / __PAGE + (size_t)g_table.Pages.count;
+}
+
+// Small mappings that share one leaf table. After each full write the pool
+// holds only the root and the linked tables, and the heap only their records.
+// Clearing the mappings and writing them again takes nothing from the pool or
+// the heap.
+static void
+__TestSparesReturned(void)
+{
+    SHMSG_t                    extents[16];
+    DMAIOMMUMappingConfig_t    configs[16];
+    DMAIOMMUPageTableMapping_t mappings[16];
+    unsigned int               unlimited = UINT_MAX;
+    unsigned int               path = g_format->Levels - 1;
+    size_t                     heapCalls;
+    int                        round;
+    int                        i;
+
+    __Begin(__FormatLimit(), __LIMIT_48);
+    for (i = 0; i < 16; i++) {
+        extents[i].Address = 0x80000000ULL + (uint64_t)i * 0x10000ULL;
+        extents[i].Length = __PAGE;
+        configs[i] = __Config(0x100000ULL + (uint64_t)i * __PAGE, __PAGE, &extents[i], 1);
+        __Reserve(&mappings[i], &configs[i]);
+        assert((unsigned int)mappings[i].SparePages.count == path);
+        assert(__PoolPagesUsed() == __TablePagesLinked() + path);
+        assert(__Write(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+        assert(!DMAIOMMUPageTableMappingHoldsPages(&mappings[i]) && mappings[i].SparePages.count == 0);
+        assert((unsigned int)g_table.Pages.count == path && __PoolPagesUsed() == __TablePagesLinked());
+        assert(g_memory.BlockCount == 1 + path && g_heapCount == g_heapBaseline + path);
+        assert(g_table.MappingCount == (uint32_t)i + 1);
+    }
+
+    // The first round clears and writes every mapping again. The second round
+    // clears and releases them.
+    heapCalls = g_heapCalls;
+    for (round = 0; round < 2; round++) {
+        for (i = 0; i < 16; i++) {
+            assert(__Clear(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+            assert(mappings[i].InstalledBytes == 0 && __ReadLeaf(configs[i].DeviceAddress) == 0);
+            assert(__PoolPagesUsed() == __TablePagesLinked());
+        }
+        for (i = 0; i < 16; i++) {
+            if (round == 0) {
+                assert(__Write(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+                assert(__ReadLeaf(configs[i].DeviceAddress) == __LeafEntry(extents[i].Address, DMABidirectional));
+            } else {
+                __Release(&mappings[i]);
+            }
+        }
+        assert((unsigned int)g_table.Pages.count == path && __PoolPagesUsed() == __TablePagesLinked());
+    }
+    assert(g_heapCalls == heapCalls && g_table.MappingCount == 0 && g_failures == 0);
+    __End();
+}
+
+// A write that stops early keeps the spare pages it has not used. That holds
+// for a poll that stops the write and for a damaged table. The mapping can
+// then be cleared and written again, or released.
+static void
+__TestStoppedWriteKeepsSpares(void)
+{
+    SHMSG_t                    extent = { .Address = 0x80000000, .Length = __PAGE };
+    SHMSG_t                    three = { .Address = 0x90000000, .Length = 3 * __PAGE };
+    DMAIOMMUMappingConfig_t    first = __Config(0x1000, __PAGE, &extent, 1);
+    DMAIOMMUMappingConfig_t    crossing = __Config(0x1FF000, 3 * __PAGE, &three, 1);
+    DMAIOMMUPageTableMapping_t a;
+    DMAIOMMUPageTableMapping_t b;
+    volatile uint64_t*         root;
+    unsigned int               unlimited = UINT_MAX;
+    unsigned int               budget;
+    unsigned int               levels = g_format->Levels;
+    uint64_t                   saved;
+
+    __Begin(__FormatLimit(), __LIMIT_48);
+    __Reserve(&a, &first);
+    assert(__Write(&a, __PollBudget, &unlimited) == OS_EOK);
+
+    // The crossing mapping reserves one page per level. The first mapping
+    // already linked every table but the second leaf table, so the crossing
+    // mapping uses one page when it writes its second leaf.
+    __Reserve(&b, &crossing);
+    assert((unsigned int)b.SparePages.count == levels);
+    budget = 1;
+    assert(__Write(&b, __PollBudget, &budget) == OS_ETIMEOUT);
+    assert(b.InstalledBytes == __PAGE && (unsigned int)b.SparePages.count == levels);
+    assert(__PoolPagesUsed() == __TablePagesLinked() + levels);
+    assert(__Clear(&b, __PollBudget, &unlimited) == OS_EOK);
+    assert((unsigned int)b.SparePages.count == levels);
+
+    budget = 2;
+    assert(__Write(&b, __PollBudget, &budget) == OS_ETIMEOUT);
+    assert(b.InstalledBytes == 2 * __PAGE && (unsigned int)b.SparePages.count == levels - 1);
+    assert(__PoolPagesUsed() == __TablePagesLinked() + levels - 1);
+    assert(__Clear(&b, __PollBudget, &unlimited) == OS_EOK);
+    assert((unsigned int)b.SparePages.count == levels - 1);
+
+    // A damaged table stops the write before the first leaf.
+    root = g_table.Root.VirtualAddress;
+    saved = root[0];
+    root[0] = __TableEntry(g_memory.Allocation.PhysicalBase - __PAGE, 0);
+    assert(DMAIOMMUPageTableWriteLeaves(&g_table, &b, __PollBudget, &unlimited) == OS_EUNKNOWN);
+    root[0] = saved;
+    assert(g_failures == 1 && b.InstalledBytes == 0 && (unsigned int)b.SparePages.count == levels - 1);
+    g_failures = 0;
+
+    // A full write gives the rest back.
+    assert(__Write(&b, __PollBudget, &unlimited) == OS_EOK);
+    assert(b.InstalledBytes == 3 * __PAGE && b.SparePages.count == 0);
+    assert(__PoolPagesUsed() == __TablePagesLinked());
+    assert(__Clear(&b, __PollBudget, &unlimited) == OS_EOK);
+    __Release(&b);
+
+    // Releasing a mapping whose write stopped returns the pages it kept.
+    __Reserve(&b, &crossing);
+    budget = 2;
+    assert(__Write(&b, __PollBudget, &budget) == OS_ETIMEOUT);
+    assert((unsigned int)b.SparePages.count == levels);
+    assert(__Clear(&b, __PollBudget, &unlimited) == OS_EOK);
+    __Release(&b);
+    assert(__PoolPagesUsed() == __TablePagesLinked());
+
+    assert(__Clear(&a, __PollBudget, &unlimited) == OS_EOK);
+    __Release(&a);
+    __End();
+}
+
+// The pool refuses the spare pages after the last leaf is written. The write
+// reports the error of the pool, the unit is marked failed, and the mapping
+// keeps the pages. The leaves can still be cleared, and the release reports
+// the same error for as long as the pool refuses the pages.
+static void
+__TestSparesNotReturned(void)
+{
+    SHMSG_t                    extent = { .Address = 0x80000000, .Length = __PAGE };
+    DMAIOMMUMappingConfig_t    first = __Config(0x1000, __PAGE, &extent, 1);
+    DMAIOMMUMappingConfig_t    second = __Config(0x2000, __PAGE, &extent, 1);
+    DMAIOMMUPageTableMapping_t a;
+    DMAIOMMUPageTableMapping_t b;
+    unsigned int               unlimited = UINT_MAX;
+    unsigned int               path = g_format->Levels - 1;
+
+    __Begin(__FormatLimit(), __LIMIT_48);
+    __Reserve(&a, &first);
+    __Reserve(&b, &second);
+    g_memory.State = DMAIOMMUMemoryFailed;
+
+    // The first mapping uses all of its pages, so it has none to return.
+    assert(__Write(&a, __PollBudget, &unlimited) == OS_EOK);
+    assert(g_failures == 0 && a.SparePages.count == 0);
+
+    assert(__Write(&b, __PollBudget, &unlimited) == OS_ECANCELLED);
+    assert(g_failures == 1 && g_lastFailure == OS_ECANCELLED);
+    assert(b.InstalledBytes == __PAGE && (unsigned int)b.SparePages.count == path);
+    assert(DMAIOMMUPageTableMappingHoldsPages(&b) && g_table.MappingCount == 2);
+    assert(__Clear(&b, __PollBudget, &unlimited) == OS_EOK);
+    assert(b.InstalledBytes == 0 && __ReadLeaf(0x2000) == 0 && g_failures == 1);
+    assert(DMAIOMMUPageTableMappingRelease(&g_table, &b) == OS_ECANCELLED);
+    assert(g_failures == 2 && (unsigned int)b.SparePages.count == path && g_table.MappingCount == 2);
+
+    g_memory.State = DMAIOMMUMemoryReady;
+    g_failures = 0;
+    __Release(&b);
+    assert(__Clear(&a, __PollBudget, &unlimited) == OS_EOK);
+    __Release(&a);
+    __End();
+}
+
+// A network adapter maps 256 packet slots of 2 KiB, each through one page, and
+// a disk behind the same unit then maps one page. All of them must fit in a
+// pool of 512 pages. With 4 levels the slots alone reserve 768 pages over
+// time, so this fails when installed mappings keep their spare pages.
+static void
+__TestManySmallMappings(void)
+{
+    static DMAIOMMUMappingConfig_t    configs[257];
+    static DMAIOMMUPageTableMapping_t mappings[257];
+    SHMSG_t                           extent = { .Address = 0x80000000, .Length = __PAGE };
+    unsigned int                      unlimited = UINT_MAX;
+    unsigned int                      path = g_format->Levels - 1;
+    int                               i;
+
+    __Begin(__FormatLimit(), __LIMIT_48);
+    assert(g_memory.PageCount == 512);
+    for (i = 0; i < 257; i++) {
+        // The disk buffer is 2 MiB above the slots and needs its own leaf table.
+        configs[i] = __Config(i < 256 ? 0xC000000ULL + (uint64_t)i * __PAGE : 0xC200000ULL,
+                              __PAGE, &extent, 1);
+        __Reserve(&mappings[i], &configs[i]);
+        assert(__Write(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+    }
+    assert((unsigned int)g_table.Pages.count == path + 1 && g_table.MappingCount == 257);
+    assert(__PoolPagesUsed() == __TablePagesLinked() && g_failures == 0);
+    for (i = 0; i < 257; i++) {
+        assert(__Clear(&mappings[i], __PollBudget, &unlimited) == OS_EOK);
+        __Release(&mappings[i]);
+    }
     __End();
 }
 
@@ -1624,6 +1839,10 @@ __RunFormat(const char* name, const DMAIOMMUPageTableFormat_t* format, bool armB
     __TestWalk(DMAFromDevice);
     __TestDeviceRegisterLeaf();
     __TestSharedPaths();
+    __TestSparesReturned();
+    __TestStoppedWriteKeepsSpares();
+    __TestSparesNotReturned();
+    __TestManySmallMappings();
     __TestPoll();
     __TestCorruptTables();
     __TestFlushChangesNothing();
@@ -1877,6 +2096,6 @@ int main(void)
     __TestAddressLimitFitsLevels();
     __Test32BitFormat();
     __TestLargeLeafHints();
-    puts("IOMMU page tables: geometry, validation, leaves, shared paths, polling, corruption, flushes, leaf reads and failures passed");
+    puts("IOMMU page tables: geometry, validation, leaves, shared paths, spare pages, polling, corruption, flushes, leaf reads and failures passed");
     return 0;
 }

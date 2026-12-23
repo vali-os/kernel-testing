@@ -25,6 +25,7 @@
 #include "core_access.h"
 #include "runtime/protocols.h"
 #include "ifconfig/ifconfig.h"
+#include <unistd.h>
 
 #define SECOND      1000000000ULL
 #define MILLISECOND 1000000ULL
@@ -838,8 +839,128 @@ TestLeaseLoss(void)
     reply.Xid = 5555;
     reply.IpDestination = g_offered;
     SendReply(fixture, 1, &reply);
-    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_SELECTING && !HasAddress(fixture, g_offered, &entry));
+    // The address goes at once. Discovery starts again a second later.
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_INIT && !HasAddress(fixture, g_offered, &entry));
     CHECK(Stats(fixture).LeasesLost == 2 && Stats(fixture).NaksReceived == 1);
+    Advance(fixture, SECOND);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_SELECTING);
+    Stop(fixture);
+}
+
+// Takes the link of an interface down and up, and lets the first REQUEST of the
+// check go out with the transaction ID xid.
+static void
+RunToLinkCheck(Fixture_t* fixture, uuid_t device, uint32_t xid)
+{
+    ClearSent(fixture);
+    SetLink(fixture, device, false);
+    fixture->Random = xid;
+    SetLink(fixture, device, true);
+    CHECK(Info(fixture, device).State == NET_DHCP_STATE_REBOOTING && fixture->SentCount == 0);
+    Advance(fixture, SECOND);
+    CHECK(fixture->SentCount == 1);
+}
+
+// The lease stays in the tables while it is checked after a link change. An ACK
+// only moves the lifetimes, and a NAK removes the address and the routes.
+static void
+TestLinkCheck(void)
+{
+    static const uint8_t subnet[4] = { 10, 0, 2, 0 };
+    Fixture_t*           fixture = Start();
+    Reply_t              reply = MakeReply(1, OFFER, 1000);
+    NetAddressEntry_t    before;
+    NetAddressEntry_t    after;
+    uint64_t             routes;
+    uint32_t             i;
+
+    RunToDiscover(fixture, 1);
+    RunToBound(fixture, 1, &reply);
+    CHECK(HasAddress(fixture, g_offered, &before));
+    Advance(fixture, 10 * SECOND);
+
+    routes = NetRouteTableGetGeneration(NetCoreGetRoutes(fixture->Core));
+    RunToLinkCheck(fixture, 1, 2222);
+    // The message has no client address (ciaddr), so it leaves from 0.0.0.0
+    // although the interface still has its address.
+    CheckClientFrame(&fixture->Sent[0], 1, g_broadcastLink, g_unspecified, g_broadcast);
+    CHECK(HasAddress(fixture, g_offered, &after));
+    CHECK(after.Self.Slot == before.Self.Slot && after.Self.Generation == before.Self.Generation);
+    CHECK(after.Value.ValidUntil == before.Value.ValidUntil);
+    reply = MakeReply(1, ACK, 2222);
+    SendReply(fixture, 1, &reply);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_BOUND);
+    CHECK(HasAddress(fixture, g_offered, &after));
+    CHECK(after.Self.Slot == before.Self.Slot && after.Self.Generation == before.Self.Generation);
+    CHECK(after.Value.ValidUntil == before.Value.ValidUntil + 11 * SECOND);
+    CHECK(NetRouteTableGetGeneration(NetCoreGetRoutes(fixture->Core)) == routes);
+    CHECK(HasRoute(fixture, 1, subnet, 24, NULL) && HasRoute(fixture, 1, g_unspecified, 0, g_router));
+
+    // Nobody answers. The client looks for a server and keeps its address.
+    RunToLinkCheck(fixture, 1, 1000);
+    Advance(fixture, 4 * SECOND);
+    Advance(fixture, 8 * SECOND);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_SELECTING && fixture->SentCount == 3);
+    CHECK(HasAddress(fixture, g_offered, &after));
+    CHECK(HasRoute(fixture, 1, subnet, 24, NULL) && HasRoute(fixture, 1, g_unspecified, 0, g_router));
+
+    // The second REQUEST of the check, the DISCOVER and the REQUEST for the
+    // offer leave from 0.0.0.0 as well, with the old address still installed.
+    reply = MakeReply(1, OFFER, 1000);
+    SendReply(fixture, 1, &reply);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_REQUESTING && fixture->SentCount == 4);
+    CHECK(HasAddress(fixture, g_offered, &after));
+    for (i = 1; i < 4; i++) {
+        CheckClientFrame(&fixture->Sent[i], 1, g_broadcastLink, g_unspecified, g_broadcast);
+    }
+
+    // The old address is still assigned, so an answer to it is taken as well.
+    RunToLinkCheck(fixture, 1, 4444);
+    reply = MakeReply(1, ACK, 4444);
+    reply.IpDestination = g_offered;
+    SendReply(fixture, 1, &reply);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_BOUND);
+
+    RunToLinkCheck(fixture, 1, 3333);
+    reply = MakeReply(1, NAK, 3333);
+    SendReply(fixture, 1, &reply);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_INIT && !HasAddress(fixture, g_offered, &after));
+    CHECK(!HasRoute(fixture, 1, subnet, 24, NULL) && !HasRoute(fixture, 1, g_unspecified, 0, g_router));
+    Stop(fixture);
+}
+
+// A link that goes down makes ARP forget the hosts behind it, and only those.
+static void
+TestLinkDownForgetsNeighbors(void)
+{
+    Fixture_t*    fixture = Start();
+    Reply_t       reply = MakeReply(1, OFFER, 1000);
+    NetArpStats_t arp;
+    uuid_t        device;
+
+    RunToDiscover(fixture, 1);
+    AttachAdapter(fixture, 2, true);
+    Advance(fixture, SECOND);
+    for (device = 1; device <= DEVICES; device++) {
+        reply = MakeReply(device, OFFER, 1000);
+        RunToBound(fixture, device, &reply);
+    }
+
+    // Each interface asks for the server at T1, and learns its link address.
+    fixture->Random = 2222;
+    Advance(fixture, Info(fixture, 1).Lease.RenewAt - fixture->Now);
+    CHECK(fixture->SentCount == 2);
+    for (device = 1; device <= DEVICES; device++) {
+        AnswerArp(fixture, device, g_server, g_serverLink);
+    }
+    NetArpGetStats(fixture->Modules.Arp, &arp);
+    CHECK(arp.Neighbors == 2);
+    SetLink(fixture, 2, false);
+    NetArpGetStats(fixture->Modules.Arp, &arp);
+    CHECK(arp.Neighbors == 1);
+    SetLink(fixture, 1, false);
+    NetArpGetStats(fixture->Modules.Arp, &arp);
+    CHECK(arp.Neighbors == 0);
     Stop(fixture);
 }
 
@@ -1026,6 +1147,343 @@ TestPortInUseAndShutdown(void)
     Stop(fixture);
 }
 
+/**
+ * Log lines.
+ */
+
+#define MAX_LOG 16384
+
+// While it runs, the log of the sources goes to a file instead of stderr. The
+// log macros of the host tests print only when NET_TEST_VERBOSE is set.
+typedef struct LogCapture {
+    FILE* File;
+    int   SavedStderr;
+    char* SavedVerbose;
+} LogCapture_t;
+
+static LogCapture_t
+StartLogCapture(void)
+{
+    const char*  verbose = getenv("NET_TEST_VERBOSE");
+    LogCapture_t capture = {
+        .File = tmpfile(), .SavedStderr = dup(STDERR_FILENO), .SavedVerbose = verbose != NULL ? strdup(verbose) : NULL
+    };
+
+    CHECK(capture.File != NULL && capture.SavedStderr >= 0);
+    CHECK(dup2(fileno(capture.File), STDERR_FILENO) >= 0);
+    CHECK(setenv("NET_TEST_VERBOSE", "1", 1) == 0);
+    return capture;
+}
+
+// Ends the capture and copies what was logged into text.
+static void
+StopLogCapture(LogCapture_t* capture, char* text)
+{
+    size_t length;
+
+    CHECK(dup2(capture->SavedStderr, STDERR_FILENO) >= 0);
+    close(capture->SavedStderr);
+    CHECK((capture->SavedVerbose != NULL ? setenv("NET_TEST_VERBOSE", capture->SavedVerbose, 1)
+                                         : unsetenv("NET_TEST_VERBOSE")) == 0);
+    free(capture->SavedVerbose);
+
+    rewind(capture->File);
+    length = fread(text, 1, MAX_LOG - 1, capture->File);
+    CHECK(length < MAX_LOG - 1);
+    text[length] = 0;
+    fclose(capture->File);
+}
+
+static uint32_t
+CountText(const char* text, const char* wanted)
+{
+    uint32_t count = 0;
+
+    for (text = strstr(text, wanted); text != NULL; text = strstr(text + 1, wanted)) {
+        count++;
+    }
+    return count;
+}
+
+#define BOUND_LINE "[DEBUG] NET-DHCP: device 1 port 0 got the address "
+#define LOST_LINE  "[DEBUG] NET-DHCP: device 1 port 0 lost the address "
+
+// A lease is logged when it is installed and when it is lost, with the reason.
+// A renewal that only moves the lifetimes logs nothing.
+static void
+TestLeaseLogLines(void)
+{
+    static const uint8_t   wideMask[4] = { 255, 255, 0, 0 };
+    Fixture_t*             fixture = Start();
+    Reply_t                reply = MakeReply(1, OFFER, 1000);
+    char*                  text = malloc(MAX_LOG);
+    LogCapture_t           capture;
+    NetDhcpInterfaceInfo_t info;
+    NetRoute_t             conflict;
+
+    CHECK(text != NULL);
+    RunToDiscover(fixture, 1);
+    capture = StartLogCapture();
+    RunToBound(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE "10.0.2.15/24, router 10.0.2.1, lease 100 seconds\n") == 1);
+    CHECK(CountText(text, LOST_LINE) == 0);
+
+    // A renewal of the same lease.
+    capture = StartLogCapture();
+    fixture->Random = 2222;
+    info = Info(fixture, 1);
+    Advance(fixture, info.Lease.RenewAt - fixture->Now);
+    AnswerServerArp(fixture, 1);
+    reply = MakeReply(1, ACK, 2222);
+    reply.IpDestination = g_offered;
+    SendReply(fixture, 1, &reply);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_BOUND);
+
+    // The lease runs out.
+    fixture->Random = 5555;
+    info = Info(fixture, 1);
+    Advance(fixture, info.Lease.ExpiresAt - fixture->Now);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE) == 0);
+    CHECK(CountText(text, LOST_LINE) == 1 && CountText(text, LOST_LINE "10.0.2.15/24: it expired\n") == 1);
+
+    // A lease without a router and without an end.
+    capture = StartLogCapture();
+    reply = MakeReply(1, OFFER, 5555);
+    reply.Router = NULL;
+    reply.Lease = 0xFFFFFFFF;
+    RunToBound(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE "10.0.2.15/24, router none, lease without end\n") == 1);
+    Stop(fixture);
+
+    // A renewal with a new prefix length replaces the lease. That is not a loss.
+    fixture = Start();
+    RunToDiscover(fixture, 1);
+    reply = MakeReply(1, OFFER, 1000);
+    RunToBound(fixture, 1, &reply);
+    capture = StartLogCapture();
+    info = Info(fixture, 1);
+    Advance(fixture, info.Lease.RenewAt - fixture->Now);
+    AnswerServerArp(fixture, 1);
+    reply = MakeReply(1, ACK, 1000);
+    reply.IpDestination = g_offered;
+    reply.Mask = wideMask;
+    SendReply(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE "10.0.2.15/16") == 1 && CountText(text, LOST_LINE) == 0);
+
+    // A new prefix length whose subnet route cannot be added.
+    AddConflictingRoute(fixture, 1, (uint8_t[4]) { 10, 0, 2, 0 }, 24, NULL, &conflict);
+    capture = StartLogCapture();
+    ClearSent(fixture);
+    info = Info(fixture, 1);
+    Advance(fixture, info.Lease.RenewAt - fixture->Now);
+    AnswerServerArp(fixture, 1);
+    reply = MakeReply(1, ACK, 1000);
+    reply.IpDestination = g_offered;
+    SendReply(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_INIT);
+    CHECK(CountText(text, LOST_LINE "10.0.2.15/16: the renewed lease could not be applied\n") == 1);
+    CHECK_OK(NetRouteTableRemove(NetCoreGetRoutes(fixture->Core), &conflict));
+
+    // A NAK for a renewal.
+    Advance(fixture, 10 * SECOND);
+    reply = MakeReply(1, OFFER, 1000);
+    RunToBound(fixture, 1, &reply);
+    capture = StartLogCapture();
+    info = Info(fixture, 1);
+    Advance(fixture, info.Lease.RenewAt - fixture->Now);
+    AnswerServerArp(fixture, 1);
+    reply = MakeReply(1, NAK, 1000);
+    reply.IpDestination = g_offered;
+    SendReply(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, LOST_LINE) == 1);
+    CHECK(CountText(text, LOST_LINE "10.0.2.15/24: the server refused it (NAK)\n") == 1);
+
+    // The device is removed.
+    Advance(fixture, SECOND);
+    reply = MakeReply(1, OFFER, 1000);
+    RunToBound(fixture, 1, &reply);
+    capture = StartLogCapture();
+    NetTestOnState(NetCoreGetBridge(fixture->Core), 1, PORT, fixture->Instances[0],
+                   &(NetAdapterStatus_t) { .State = NET_ADAPTER_CLOSED, .Mtu = 1500 });
+    NetTestOnRemoved(NetCoreGetBridge(fixture->Core), 1, PORT, fixture->Instances[0]);
+    Drain(fixture);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, LOST_LINE) == 1);
+    CHECK(CountText(text, LOST_LINE "10.0.2.15/24: the interface was removed\n") == 1);
+    Stop(fixture);
+    free(text);
+}
+
+// A lease that is kept by the check after a link change logs nothing. One that
+// is replaced logs the new address, and one that is refused names the check.
+static void
+TestLinkCheckLogLines(void)
+{
+    Fixture_t*   fixture = Start();
+    Reply_t      reply = MakeReply(1, OFFER, 1000);
+    char*        text = malloc(MAX_LOG);
+    LogCapture_t capture;
+
+    CHECK(text != NULL);
+    RunToDiscover(fixture, 1);
+    RunToBound(fixture, 1, &reply);
+
+    capture = StartLogCapture();
+    RunToLinkCheck(fixture, 1, 2222);
+    reply = MakeReply(1, ACK, 2222);
+    SendReply(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_BOUND);
+    CHECK(CountText(text, BOUND_LINE) == 0 && CountText(text, LOST_LINE) == 0);
+
+    // The second REQUEST is answered. The lease counts from it.
+    capture = StartLogCapture();
+    RunToLinkCheck(fixture, 1, 1000);
+    Advance(fixture, 4 * SECOND);
+    CHECK(fixture->SentCount == 2);
+    reply = MakeReply(1, ACK, 1000);
+    reply.YourAddress[3] = 77;
+    SendReply(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE "10.0.2.77/24, router 10.0.2.1, lease 100 seconds\n") == 1);
+    CHECK(CountText(text, LOST_LINE) == 0);
+
+    capture = StartLogCapture();
+    RunToLinkCheck(fixture, 1, 3333);
+    reply = MakeReply(1, NAK, 3333);
+    SendReply(fixture, 1, &reply);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE) == 0 && CountText(text, LOST_LINE) == 1);
+    CHECK(CountText(text, LOST_LINE "10.0.2.77/24: the server refused it in the check after the link came up (NAK)\n")
+          == 1);
+    Stop(fixture);
+    free(text);
+}
+
+#define ROUTER_LINE "[WARN] NET-DHCP: device 1 port 0 ignored the router 0.0.0.0 of its lease"
+
+// A lease whose router is no address of a host is taken without a router. That
+// is logged when the lease is installed, and not again when it is extended.
+static void
+TestIgnoredRouterLogLine(void)
+{
+    Fixture_t*             fixture = Start();
+    Reply_t                reply = MakeReply(1, OFFER, 1000);
+    char*                  text = malloc(MAX_LOG);
+    LogCapture_t           capture;
+    NetDhcpInterfaceInfo_t info;
+    NetAddressEntry_t      entry;
+
+    CHECK(text != NULL);
+    RunToDiscover(fixture, 1);
+    capture = StartLogCapture();
+    reply.Router = g_unspecified;
+    RunToBound(fixture, 1, &reply);
+    CHECK(HasAddress(fixture, g_offered, &entry));
+    CHECK(!HasRoute(fixture, 1, g_unspecified, 0, g_unspecified) && !HasRoute(fixture, 1, g_unspecified, 0, NULL));
+
+    fixture->Random = 2222;
+    info = Info(fixture, 1);
+    Advance(fixture, info.Lease.RenewAt - fixture->Now);
+    AnswerServerArp(fixture, 1);
+    reply = MakeReply(1, ACK, 2222);
+    reply.IpDestination = g_offered;
+    reply.Router = g_unspecified;
+    SendReply(fixture, 1, &reply);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_BOUND);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, BOUND_LINE "10.0.2.15/24, router none, lease 100 seconds\n") == 1);
+    CHECK(CountText(text, ROUTER_LINE) == 1);
+    Stop(fixture);
+    free(text);
+}
+
+#define NO_OFFER_LINE "[DEBUG] NET-DHCP: device 1 port 0 has no offer after "
+
+// The fourth DISCOVER without an offer is logged, and after that at most one
+// line in five minutes. A lease starts the count again.
+static void
+TestNoOfferLogLines(void)
+{
+    Fixture_t*   fixture = Start();
+    Reply_t      reply = MakeReply(1, OFFER, 1000);
+    char*        text = malloc(MAX_LOG);
+    LogCapture_t capture;
+    uint32_t     seconds;
+
+    CHECK(text != NULL);
+    capture = StartLogCapture();
+    RunToDiscover(fixture, 1);
+    // The random value makes the retransmissions follow after 4, 8 and 16
+    // seconds, without a random part.
+    Advance(fixture, 4 * SECOND);
+    Advance(fixture, 8 * SECOND);
+    CHECK(Stats(fixture).DiscoversSent == 3);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, NO_OFFER_LINE) == 0);
+
+    capture = StartLogCapture();
+    Advance(fixture, 16 * SECOND);
+    CHECK(Stats(fixture).DiscoversSent == 4);
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, NO_OFFER_LINE "4 DISCOVER messages\n") == 1);
+
+    capture = StartLogCapture();
+    for (seconds = 0; seconds < 299; seconds++) {
+        Advance(fixture, SECOND);
+    }
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, NO_OFFER_LINE) == 0);
+
+    // Lines come with a DISCOVER, and those are 64 seconds apart by now.
+    capture = StartLogCapture();
+    for (seconds = 0; seconds < 65; seconds++) {
+        Advance(fixture, SECOND);
+    }
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, NO_OFFER_LINE) == 1);
+
+    RunToBound(fixture, 1, &reply);
+    capture = StartLogCapture();
+    Advance(fixture, 100 * SECOND);
+    CHECK(Info(fixture, 1).State != NET_DHCP_STATE_BOUND);
+    for (seconds = 0; seconds < 60; seconds++) {
+        ClearSent(fixture);
+        Advance(fixture, SECOND);
+    }
+    StopLogCapture(&capture, text);
+    CHECK(Info(fixture, 1).State == NET_DHCP_STATE_SELECTING);
+    CHECK(CountText(text, NO_OFFER_LINE "4 DISCOVER messages\n") == 1);
+
+    // Two checks without an answer, each followed by DISCOVERs without an
+    // offer. In between a server extends the lease that was kept, so the
+    // second time is logged as well.
+    reply.Lease = 1000;
+    RunToBound(fixture, 1, &reply);
+    capture = StartLogCapture();
+    for (seconds = 0; seconds < 2; seconds++) {
+        RunToLinkCheck(fixture, 1, 1000);
+        Advance(fixture, 4 * SECOND);
+        Advance(fixture, 8 * SECOND);
+        Advance(fixture, 4 * SECOND);
+        Advance(fixture, 8 * SECOND);
+        Advance(fixture, 16 * SECOND);
+        CHECK(Info(fixture, 1).State == NET_DHCP_STATE_SELECTING);
+        RunToBound(fixture, 1, &reply);
+    }
+    StopLogCapture(&capture, text);
+    CHECK(CountText(text, NO_OFFER_LINE "4 DISCOVER messages\n") == 2);
+    CHECK(CountText(text, BOUND_LINE) == 0);
+    Stop(fixture);
+    free(text);
+}
+
 int
 main(void)
 {
@@ -1033,10 +1491,16 @@ main(void)
     TestDiscoverOfferAndAck();
     TestRenewRebindAndReplace();
     TestLeaseLoss();
+    TestLinkCheck();
+    TestLinkDownForgetsNeighbors();
     TestOversizedAndUnicastOffer();
     TestLinkDriverReplacementAndRemoval();
     TestTwoInterfacesAndRollbacks();
     TestPortInUseAndShutdown();
+    TestLeaseLogLines();
+    TestLinkCheckLogLines();
+    TestIgnoredRouterLogLine();
+    TestNoOfferLogLines();
     printf("dhcp_test: ok\n");
     return 0;
 }

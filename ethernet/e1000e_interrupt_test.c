@@ -26,6 +26,7 @@ Create(void)
 
     ResetModel();
     CHECK(CreateWith(&g_controller, &g_device, card) == OS_EOK);
+    ModelSettle(&g_controller);
     CHECK(E1000eControllerProcess(&g_controller) ==
         (card->Delivering ? E1000E_MAINTENANCE_INTERVAL_MS : E1000E_POLL_INTERVAL_MS));
     CHECK(card->Common->Link.Carrier == 1);
@@ -43,6 +44,7 @@ CreateRunning(void)
     CHECK(Start(&g_controller) == OS_EOK);
     CHECK(*Reg(card, IMS) == (card->Delivering ? ALL_CAUSES : 0));
     CHECK(g_events[0].Raised == false && card->HandlerRuns == 0);
+    ModelSettle(&g_controller);
     return card;
 }
 
@@ -302,17 +304,20 @@ TestLinkChange(void)
     CHECK(card->Common->Link.Carrier == 1 && slot->Accepted);
     ModelTransmit(card);
     WakeUp(card);
-    CHECK(slot->Completions == 1 && slot->Status == OS_EOK && g_time == start);
+    CHECK(slot->Completions == 1 && slot->Status == OS_EOK);
+    // Only the steps of a PCH card for the new link take time.
+    CHECK(ModelIsPch() || g_time == start);
 
     // Any other cause leaves the link alone.
     card->Reads = 0;
-    ModelCause(card, ALL_CAUSES & ~LSC);
+    ModelCause(card, COMMON_CAUSES & ~LSC);
     WakeUp(card);
     CHECK(card->Reads == 0);
 
     // A change without its cause is seen by the regular read.
     card->LinkBits = 0;
-    Wait(E1000E_LINK_POLL_INTERVAL_MS - 1);
+    CHECK(ModelIsPch() || g_controller.Link.NextPoll == g_time / 1000 + E1000E_LINK_POLL_INTERVAL_MS);
+    Wait(g_controller.Link.NextPoll - g_time / 1000 - 1);
     E1000eControllerProcess(&g_controller);
     CHECK(card->Common->Link.Carrier == 1);
     Wait(1);
@@ -378,7 +383,8 @@ TestStopWithInterrupt(void)
     slot = PostReceive();
     Arrive(card);
     card->StuckResets = 1;
-    CHECK(E1000eControllerDestroy(&g_controller) == OS_ETIMEOUT && g_controller.State == E1000E_STATE_STOPPING);
+    CHECK(E1000eControllerDestroy(&g_controller) == ModelStuckStatus());
+    CHECK(g_controller.State == E1000E_STATE_STOPPING);
     card->Reads = card->Writes = 0;
     WakeUp(card);
     CHECK(!Raised(card) && !slot->Completions && card->Reads == 0 && card->Writes == 0);
@@ -404,6 +410,7 @@ TestSetupFailures(void)
         ResetModel();
         g_failure = step;
         CHECK(CreateWith(&g_controller, &g_device, card) == OS_EOK);
+        ModelSettle(&g_controller);
         CHECK(g_errors == 1 && g_warnings == 1 && Logged(messages[step - FailEventCreate]));
         CHECK(Logged("polling every 10 ms") && !Logged("using an"));
         CHECK(g_controller.Interrupt.State == E1000E_INTERRUPT_NONE && card->Source == NULL);
@@ -463,6 +470,10 @@ TestPolling(void)
     CHECK(card->Reads == 1 && card->Writes == 0);
     slot = PostReceive();
     CHECK(EthernetQueuesReset(&g_controller.Adapter) == OS_EOK && slot->Completions == 1);
+    if (ModelIsPch()) {
+        // The reset included the PHY, so the first pass reads the link.
+        E1000eControllerProcess(&g_controller);
+    }
     card->Reads = 0;
     E1000eControllerProcess(&g_controller);
     CHECK(card->Reads == 0);

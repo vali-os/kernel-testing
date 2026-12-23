@@ -367,17 +367,18 @@ __TestDescription(void)
 
     __Answer(OS_EOK, ACPI_PCI_DMA_DIRECT, 0, LIMIT_40_BITS);
     AcpiBusDmaResolve(&node, &device.Dma);
-    device.HostId = 7;
     memset(&description, 0xa5, sizeof(description));
     CHECK(g_acpiDeviceOperations.DescribeDma(&device, &description) == OS_EOK);
-    CHECK(description.HostId == 7 && description.RouteKind == DmDmaRouteKindDirect);
+    // The device names itself as its DMA host, so it is a recovery group of
+    // its own.
+    CHECK(description.HostId == deviceId && description.RouteKind == DmDmaRouteKindDirect);
     CHECK(description.AddressLimit == LIMIT_40_BITS && description.CachePolicy == DmDmaCacheNonCoherent);
     CHECK(description.Map.Count == 1 && description.Map.Ranges[0].DeviceBase == 0);
     CHECK(description.Map.Ranges[0].PhysicalBase == 0 && description.Map.Ranges[0].Length == LIMIT_40_BITS + 1);
     CHECK(description.Segment == 0 && description.RequesterId == 0 && description.RootWindowCount == 0);
     memset(&description, 0xa5, sizeof(description));
     CHECK(g_acpiDeviceOperations.PrepareDma(&device, 500, &description) == OS_EOK);
-    CHECK(description.Map.Ranges[0].Length == LIMIT_40_BITS + 1 && description.HostId == 7);
+    CHECK(description.Map.Ranges[0].Length == LIMIT_40_BITS + 1 && description.HostId == deviceId);
 
     // The whole 64-bit range leaves out the last byte.
     device.Dma.AddressLimit = UINT64_MAX;

@@ -56,23 +56,14 @@ SealedFrame(
     uint32_t            length,
     uint32_t            cut)
 {
-    NetPacketRef_t head = NET_PACKET_REF_INVALID;
-    NetPacketRef_t tail = NET_PACKET_REF_INVALID;
-    NetPacketRef_t joined = NET_PACKET_REF_INVALID;
+    NetPacketRef_t packet = NET_PACKET_REF_INVALID;
 
-    CHECK_OK(NetPacketCreate(context, 0, &head));
-    CHECK_OK(NetPacketAppendCopy(context, &head, frame, cut));
-    CHECK_OK(NetPacketSeal(context, &head));
-    CHECK_OK(NetPacketCreate(context, 0, &tail));
-    CHECK_OK(NetPacketAppendCopy(context, &tail, frame + cut, length - cut));
-    CHECK_OK(NetPacketSeal(context, &tail));
-    CHECK_OK(NetPacketCreate(context, 0, &joined));
-    CHECK_OK(NetPacketAppendRange(context, &joined, &head, 0, cut));
-    CHECK_OK(NetPacketAppendRange(context, &joined, &tail, 0, length - cut));
-    CHECK_OK(NetPacketSeal(context, &joined));
-    CHECK_OK(NetPacketRelease(context, &head));
-    CHECK_OK(NetPacketRelease(context, &tail));
-    return joined;
+    // Without headroom the prepended bytes always get a slice of their own.
+    CHECK_OK(NetPacketCreate(context, 0, &packet));
+    CHECK_OK(NetPacketAppendCopy(context, &packet, frame + cut, length - cut));
+    CHECK_OK(NetPacketPrependCopy(context, &packet, frame, cut));
+    CHECK_OK(NetPacketSeal(context, &packet));
+    return packet;
 }
 
 static void

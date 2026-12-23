@@ -113,8 +113,7 @@ int gracht_server_create(gracht_server_configuration_t* config, gracht_server_t*
 { (void)config; *serverOut = (gracht_server_t*)0x3000; return 0; }
 int gracht_server_add_link(gracht_server_t* server, struct gracht_link* link) { (void)server; (void)link; return 0; }
 gracht_conn_t gracht_client_iod(gracht_client_t* client) { (void)client; return CLIENT_IOD; }
-int gracht_client_wait_message(gracht_client_t* client, struct gracht_message_context* context, unsigned int flags)
-{ (void)client; (void)context; (void)flags; return 0; }
+void __crt_client_read_message(void) { CHECK(!"the test sends no event of the client"); }
 int ioset(int flags) { (void)flags; return 39; }
 int ioset_ctrl(int set, int op, int iod, struct ioset_event* event) { (void)set; (void)op; (void)iod; (void)event; return 0; }
 

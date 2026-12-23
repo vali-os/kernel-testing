@@ -12,7 +12,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #undef DmDmaRegisterDevice
 #include "../../services/deviced/bus/pci/bars.c"
 #include "../../services/deviced/bus/pci/bar-resources.c"
-#include "../../services/deviced/bus/pci/bar-assignment.c"
+#ifndef PCI_ASSIGNMENT_SOURCE
+#define PCI_ASSIGNMENT_SOURCE "../../services/deviced/bus/pci/bar-assignment.c"
+#endif
+#include PCI_ASSIGNMENT_SOURCE
 #include "../../librt/libfdt/parser.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../librt/libfdt/dma.c"
@@ -22,7 +25,11 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #include "../../services/deviced/firmware/bindings/gic.c"
 #include "../../services/deviced/firmware/bindings/pci.c"
 #include "../../services/deviced/firmware/boards/bcm.c"
-#include "../../services/deviced/firmware/boards/rp1.c"
+// rp1-children-test.sh swaps in mutated copies of the two RP1 sources.
+#ifndef RP1_FIRMWARE_SOURCE
+#define RP1_FIRMWARE_SOURCE "../../services/deviced/firmware/boards/rp1.c"
+#endif
+#include RP1_FIRMWARE_SOURCE
 #include "../../services/deviced/firmware/tree/decode-log.c"
 #include "../../services/deviced/firmware/tree/reader.c"
 #include "../../services/deviced/firmware/tree/tree.c"
@@ -30,7 +37,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #include "../../services/deviced/firmware/tree/node.c"
 static void* __Rp1Calloc(size_t count, size_t size);
 #define calloc __Rp1Calloc
-#include "../../services/deviced/bus/rp1/rp1.c"
+#ifndef RP1_BUS_SOURCE
+#define RP1_BUS_SOURCE "../../services/deviced/bus/rp1/rp1.c"
+#endif
+#include RP1_BUS_SOURCE
 #undef calloc
 #include "../../services/deviced/bus/rp1/dma.c"
 #include "../../services/deviced/bus/pci/dma.c"
@@ -72,10 +82,14 @@ static void* __PciCalloc(size_t count, size_t size);
 #include PCI_DISCOVERY_ECAM_SOURCE
 #include "../../services/deviced/bus/pci/discovery-legacy.c"
 #undef calloc
-#include "../../services/deviced/bus/pci/device.c"
+#ifndef PCI_DEVICE_SOURCE
+#define PCI_DEVICE_SOURCE "../../services/deviced/bus/pci/device.c"
+#endif
+#include PCI_DEVICE_SOURCE
 static void* __PciDescriptionCalloc(size_t count, size_t size);
 #define calloc __PciDescriptionCalloc
-// pci-publish-test.sh swaps in mutated copies of publish.c.
+// pci-publish-test.sh swaps in mutated copies of publish.c, and of device.c
+// and bar-assignment.c above.
 #ifndef PCI_PUBLISH_SOURCE
 #define PCI_PUBLISH_SOURCE "../../services/deviced/bus/pci/publish.c"
 #endif
@@ -668,7 +682,8 @@ DeviceIoMap(
     (void)offset;
     (void)length;
     (void)mapping;
-    abort();
+    CHECK(!"an MSI-X table was mapped");
+    return OS_ENOTSUPPORTED;
 }
 
 size_t
@@ -3229,6 +3244,7 @@ main(
         __PublicationIoRetry();
         __StartupOutcomes();
         __PreparationLockOrder();
+        __PublicationUnplacedBars();
         return 0;
     }
     // pci-config-access-test.sh runs the configuration access by address
@@ -3329,6 +3345,7 @@ main(
     __RealTree(argv[1], FdtPciHostBcm2711);
     __RealTree(argv[2], FdtPciHostBcm2712);
     __PublicationBarAssignment();
+    __PublicationUnplacedBars();
     puts("PCI hosts: translation, BCM2711 ID/BAR, modeled DMA/INTx and driver activation passed");
     return 0;
 }

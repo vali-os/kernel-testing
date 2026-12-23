@@ -53,13 +53,23 @@
 #define FAKE_PRINCIPAL     0x77U
 #define CONSUMER_PRINCIPAL 0x78U
 
+// The warnings and errors logged so far, and the lines among them that say
+// a node is left out of the search for client nodes.
+static unsigned int g_logProblems;
+static unsigned int g_logSkippedClients;
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
     _In_ const char*        format, ...)
 {
-    (void)level;
-    (void)format;
+    if (level != OSSYSLOGLEVEL_ERROR && level != OSSYSLOGLEVEL_WARNING) {
+        return;
+    }
+    g_logProblems++;
+    if (level == OSSYSLOGLEVEL_ERROR && strstr(format, "is skipped, its mboxes entry") != NULL) {
+        g_logSkippedClients++;
+    }
 }
 
 // The locks of this test, which runs on one thread: the dependency lock
@@ -701,6 +711,66 @@ TestLookup(void)
     CHECK(FdtFindControllerNodes(g_tree, __FindNode(g_tree, "mailbox@6000"), DEVICE_CONTROLLER_CLOCK, NULL,
                                  &nodes) == OS_ENOTSUPPORTED);
     printf("reset node lookup: passed\n");
+}
+
+// Looks up one kind of a node and checks how many nodes the search for client
+// nodes left out. Each of them gives one line, and nothing else is logged.
+static void
+__LookupWithSkips(
+    _In_  const char*                name,
+    _In_  uint32_t                   kinds,
+    _In_  unsigned int               skipped,
+    _Out_ struct FdtControllerNodes* nodes)
+{
+    g_logProblems = 0;
+    g_logSkippedClients = 0;
+    CHECK(FdtFindControllerNodes(g_tree, __FindNode(g_tree, name), kinds, NULL, nodes) == OS_EOK);
+    CHECK(g_logSkippedClients == skipped);
+    CHECK(g_logProblems == skipped);
+}
+
+// The tree has three nodes with an "mboxes" that names no usable mailbox:
+// an unknown handle, a disabled mailbox and a property of three bytes. They
+// come before every good client node. A device that is its own controller
+// never looks at them, and the search for a client node leaves them out.
+static void
+TestBadClients(void)
+{
+    struct FdtControllerNodes nodes;
+    uint32_t                  child = __FindNode(g_tree, "kept-child");
+
+    // No search: every kind asked for is on the device's own node.
+    __LookupWithSkips("resets@1000", DEVICE_CONTROLLER_RESET, 0, &nodes);
+    __LookupWithSkips("dvp@2000", DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_CLOCK, 0, &nodes);
+    __LookupWithSkips("pm@b000", DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_POWER_DOMAIN, 0, &nodes);
+    __LookupWithSkips("expander@c000", DEVICE_CONTROLLER_GPIO, 0, &nodes);
+    __LookupWithSkips("pinreset@9000", DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_RESET, 0, &nodes);
+    __LookupWithSkips("plain@3000", DEVICE_CONTROLLER_I2C, 0, &nodes);
+
+    // A search: the way to the firmware, and a kind behind a client node.
+    // The client of mailbox@f000 has a bad entry after the good one. For
+    // mailbox@f000 the good entry decides, so the node counts as a client.
+    // For another mailbox it is the fourth node that is left out.
+    __LookupWithSkips("dvp@2000", DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_FIRMWARE, 4, &nodes);
+    __LookupWithSkips("mailbox@5000", DEVICE_CONTROLLER_RESET, 4, &nodes);
+    CHECK(nodes.ResetNode == __FindNode(g_tree, "child-resets"));
+    __LookupWithSkips("mailbox@f000", DEVICE_CONTROLLER_GPIO, 3, &nodes);
+    CHECK(nodes.GpioNode == child);
+    __LookupWithSkips("mailbox@f000", DEVICE_CONTROLLER_CLOCK, 3, &nodes);
+    CHECK(nodes.ClockNode == child);
+    __LookupWithSkips("mailbox@f000", DEVICE_CONTROLLER_RESET, 3, &nodes);
+    CHECK(nodes.ResetNode == child);
+    __LookupWithSkips("mailbox@f000", DEVICE_CONTROLLER_POWER_DOMAIN, 3, &nodes);
+    CHECK(nodes.PowerDomainNode == child);
+
+    // One kind on the device's own node and one behind the client node.
+    __LookupWithSkips("mailbox@f000", DEVICE_CONTROLLER_I2C | DEVICE_CONTROLLER_RESET, 3, &nodes);
+    CHECK(nodes.ResetNode == child && nodes.I2cNode == __FindNode(g_tree, "mailbox@f000"));
+
+    // A device with no client node still has no controller.
+    CHECK(FdtFindControllerNodes(g_tree, __FindNode(g_tree, "plain@3000"), DEVICE_CONTROLLER_FIRMWARE, NULL,
+                                 &nodes) == OS_ENOENT);
+    printf("client nodes with bad mboxes: passed\n");
 }
 
 // Enabling the kind registers the owner for the node. The node of a
@@ -1775,6 +1845,7 @@ main(int argc, char** argv)
     DmDependencyInitialize();
     g_dependencyLockAddress = &g_dependencyLock;
     TestLookup();
+    TestBadClients();
     TestEnable();
     TestUseCounts();
     TestDriverFailures();

@@ -13,16 +13,19 @@ sys.path.insert(0, str(ROOT / 'testing'))
 import arm64_modules
 
 # The pool sizes the kernel picks when the loader marks no pool:
-# - Raspberry Pi 4 (BCM2711): 48 MiB (contiguous scanbuffers).
+# - Raspberry Pi 4 (BCM2711): 176 MiB (contiguous scanbuffers), or 48 MiB when
+#   no free RAM region that every DMA route reaches holds 176 MiB.
 # - Raspberry Pi 5 / CM5 (BCM2712): 24 MiB (iommu4 scattered scanbuffers).
 # - Generic ACPI ARM64: 16 MiB.
-POOL = 0x3000000
+POOL = 0xb000000
+SMALL_POOL = 0x3000000
 PI5_POOL = 0x1800000
 GENERIC_POOL = 0x1000000
 RPI_SIZE_SOURCE = arm64_modules.source('board-rpi', 'device-pool.c')
 GENERIC_SIZE_SOURCE = arm64_modules.source('board-generic', 'device-pool.c')
 MEMORY_DEVICE_POOL = arm64_modules.source('memory', 'device-pool.c')
 MEMORY_BOOT = arm64_modules.source('memory', 'boot-memory.c')
+RPI_BOARD = arm64_modules.source('board-rpi', 'board.c')
 DT_DEVICE_POOL = arm64_modules.source('firmware-devicetree', 'device-pool.c')
 
 
@@ -48,10 +51,18 @@ def run(args):
         ('expanded-route', tree(bus('bus', '0 0 0 0 0 0x80000000')), 0x80000000 - POOL, ok, 0),
         ('high-physical', tree(bus('bus', '0 0 1 0 1 0')), 0x200000000 - POOL, ok, 0),
         ('nested', tree(bus('bus', '0 0xc0000000 0 0 0 0x40000000',
-                           bus('child', '0 0x10000000 0 0xc0000000 0 0x4000000'))), 0x4000000 - POOL, ok, 0),
+                           bus('child', '0 0x10000000 0 0xc0000000 0 0x4000000'))), 0x4000000 - SMALL_POOL, ok, 11),
         ('intersection', tree(bus('a', '0 0 0 0x80000000 0 0x40000000') +
                               bus('b', '0 0 0 0xa0000000 0 0x40000000')), 0xc0000000 - POOL, ok, 0),
-        ('holes', tree(bus('bus', '0 0 0 0 0 0x8000000 0 0x80000000 0 0x20000000 0 0x8000000')), 0x28000000 - POOL, ok, 0),
+        ('holes', tree(bus('bus', '0 0 0 0 0 0x8000000 0 0x80000000 0 0x20000000 0 0x8000000')), 0x28000000 - SMALL_POOL, ok, 11),
+        # A window of exactly the preferred size is enough. One that is 2 MiB
+        # shorter is not.
+        ('exact-window', tree(bus('bus', f'0 0 0 0x10000000 0 {hex(POOL)}')), 0x10000000, ok, 0),
+        ('short-window', tree(bus('bus', f'0 0 0 0x10000000 0 {hex(POOL - 0x200000)}')),
+         0x10000000 + POOL - 0x200000 - SMALL_POOL, ok, 11),
+        # A Raspberry Pi 5 has one size. A window that is too short for it
+        # leaves the board without a pool.
+        ('pi5-short-window', tree(bus('bus', '0 0 0 0x10000000 0 0x1600000'), pi5), 0, missing, 10),
         ('translation-boundary', tree(bus('bus', '0 0 0 0x1000000 0 0x200000 0 0x10000000 0 0x1200000 0 0x200000')), 0, missing, 0),
         ('disjoint', tree(low + bus('other', '0 0 1 0 0 0x10000000')), 0, missing, 0),
         ('identity', tree(bus('bus', '')), 0x200000000 - POOL, ok, 0),
@@ -151,7 +162,9 @@ def run(args):
                       'librt/libfdt/parser.c', 'librt/libfdt/dma.c', 'librt/libfdt/board.c', 'librt/libfdt/bcm2712.c',
                       RPI_SIZE_SOURCE]
         dt_flags = ['-D__OSCONFIG_DEVICETREE_SUPPORT', f'-DTEST_POOL_SIZE={hex(POOL)}',
-                    f'-DTEST_PI5_POOL_SIZE={hex(PI5_POOL)}']
+                    f'-DTEST_PI5_POOL_SIZE={hex(PI5_POOL)}',
+                    f'-DTEST_SMALL_POOL_SIZE={hex(SMALL_POOL)}',
+                    '-I', str((ROOT / RPI_SIZE_SOURCE).parent), '-Wl,--wrap=Arm64FindDevicePool']
         binary = out / 'device-pool'
         subprocess.run(flags + dt_flags +
                        [str(ROOT / path) for path in sources + dt_sources] + ['-o', str(binary)], check=True)
@@ -166,7 +179,7 @@ def run(args):
                 command.append(reasons[name])
             subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
             cases.append((name, command))
-        # Every board ends below 1 GiB: Pi 4 gets 48 MiB, Pi 5 and CM5 get 24 MiB.
+        # Every board ends below 1 GiB: Pi 4 gets 176 MiB, Pi 5 and CM5 get 24 MiB.
         for board, size, mode in (
                 ('bcm2711-rpi-4-b', POOL, '0'),
                 ('bcm2712-rpi-5-b', PI5_POOL, '10'),
@@ -202,6 +215,29 @@ def run(args):
         command = [str(board), hex(0x3b400000 - POOL), str(ok), '9']
         subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
         cases.append(('pi4-8gb', command))
+        # The tree a 1 GB Raspberry Pi 4 hands over. This is an assumption, no
+        # boot log of such a board exists: the firmware keeps the same RAM for
+        # the GPU as on the 4 GB board, and the PCIe inbound window covers the
+        # 1 GiB of RAM. Mode 12 gives the matching loader memory map. The pool
+        # has the same size and place as on the 4 GB board.
+        board = out / 'bcm2711-rpi-4-b-1gb.dtb'
+        board.write_bytes((ROOT / 'boot/rpi/firmware/bcm2711-rpi-4-b.dtb').read_bytes())
+        subprocess.run(['fdtput', '-t', 'x', str(board), '/memory@0', 'reg',
+                        '0', '0', '0x3b400000'], check=True)
+        subprocess.run(['fdtput', '-t', 'x', str(board), '/scb/pcie@7d500000', 'dma-ranges',
+                        '0x02000000', '0x4', '0', '0', '0', '0', '0x40000000'], check=True)
+        command = [str(board), hex(0x3b400000 - POOL), str(ok), '12']
+        subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+        cases.append(('pi4-1gb', command))
+        # The 4 GB tree with free RAM in small pieces below 1 GiB. Mode 13
+        # leaves room for the smaller pool only, mode 14 for none.
+        board = out / 'bcm2711-rpi-4-b-4gb.dtb'
+        command = [str(board), hex(0x3b400000 - SMALL_POOL), str(ok), '13']
+        subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+        cases.append(('pi4-step-back', command))
+        command = [str(board), '0', str(missing), '14', 'no RAM reachable by every DMA route fits the pool']
+        subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
+        cases.append(('pi4-no-region', command))
         # The Pi 4 tree with the vali-v3d overlay merged: the V3D node enables
         # /v3dbus, whose one-cell dma-ranges window is 16 GiB long. The window
         # only has to start inside the child cells, so the bus keeps its
@@ -215,8 +251,18 @@ def run(args):
         command = [str(board), hex(0x40000000 - POOL), str(ok), '0']
         subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
         cases.append(('pi4-v3d', command))
-        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4 (48 MiB), Pi 5 and CM5 (24 MiB) boards, '
-              'the 4 GB and 8 GB Pi 4 trees and the Pi 4 tree with the V3D enabled passed', flush=True)
+        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4 (176 MiB), Pi 5 and CM5 (24 MiB) boards, '
+              'the 1 GB, 4 GB and 8 GB Pi 4 trees, the step back to 48 MiB, the last case without a pool and '
+              'the Pi 4 tree with the V3D enabled passed', flush=True)
+        # The board setup prints the report of the pool size.
+        board_sources = ['testing/arm64-kernel/rpi_board_test.c', RPI_BOARD]
+        board_flags = flags + ['-U__amd64__', '-D__aarch64__', '-D__OSCONFIG_DEVICETREE_SUPPORT',
+                               '-I', str((ROOT / RPI_BOARD).parent)]
+        # This program has no allocations to guard.
+        board_flags.remove('-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc')
+        board_setup = out / 'rpi-board'
+        subprocess.run(board_flags + [str(ROOT / path) for path in board_sources] + ['-o', str(board_setup)], check=True)
+        subprocess.run([str(board_setup)], env=environment, check=True, timeout=10)
         acpi = out / 'acpi-pool'
         subprocess.run(flags + [f'-DTEST_POOL_SIZE={hex(GENERIC_POOL)}'] +
                        [str(ROOT / path) for path in sources + [GENERIC_SIZE_SOURCE]] + ['-o', str(acpi)], check=True)
@@ -254,13 +300,54 @@ def run(args):
                  '!__DmaExtentValid(window->ChildBase, window->Length, UINT64_MAX)',
                  '!__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)', 'pi4-v3d'),
                 # The Raspberry Pi 4 answers the generic 16 MiB: the pool lands
-                # 32 MiB higher.
+                # 160 MiB higher.
                 ('rpi-pool-generic-size', RPI_SIZE_SOURCE,
-                 '#define __RPI4_DEVICE_POOL_SIZE 0x3000000U', '#define __RPI4_DEVICE_POOL_SIZE 0x1000000U',
+                 '#define __RPI4_DEVICE_POOL_SIZE       0xB000000U', '#define __RPI4_DEVICE_POOL_SIZE       0x1000000U',
                  'bcm2711-rpi-4-b'),
                 ('rpi5-pool-pi4-size', RPI_SIZE_SOURCE,
-                 '#define __RPI5_DEVICE_POOL_SIZE 0x1800000U', '#define __RPI5_DEVICE_POOL_SIZE 0x3000000U',
+                 '#define __RPI5_DEVICE_POOL_SIZE       0x1800000U', '#define __RPI5_DEVICE_POOL_SIZE       0xB000000U',
                  'bcm2712-rpi-5-b'),
+                ('rpi4-pool-old-size', RPI_SIZE_SOURCE,
+                 '#define __RPI4_DEVICE_POOL_SIZE       0xB000000U', '#define __RPI4_DEVICE_POOL_SIZE       0x3000000U',
+                 'pi4-4gb'),
+                # A Raspberry Pi 4 without RAM above 1 GiB gets the small pool.
+                ('rpi4-1gb-small-pool', RPI_SIZE_SOURCE,
+                 '    const size_t* sizes = g_rpi4PoolSizes;',
+                 '    const size_t* sizes = g_rpi4PoolSizes + (((const struct VBootMemoryEntry*)(uintptr_t)\n'
+                 '        boot->Memory.Entries)[boot->Memory.NumberOfEntries - 1].PhysicalBase < 0x40000000);',
+                 'pi4-1gb'),
+                ('rpi4-no-step-back', RPI_SIZE_SOURCE,
+                 '{ __RPI4_DEVICE_POOL_SIZE, __RPI4_DEVICE_POOL_SMALL_SIZE }', '{ __RPI4_DEVICE_POOL_SIZE }',
+                 'pi4-step-back'),
+                ('rpi4-small-size-first', RPI_SIZE_SOURCE,
+                 '{ __RPI4_DEVICE_POOL_SIZE, __RPI4_DEVICE_POOL_SMALL_SIZE }',
+                 '{ __RPI4_DEVICE_POOL_SMALL_SIZE, __RPI4_DEVICE_POOL_SIZE }', 'bcm2711-rpi-4-b'),
+                ('rpi4-small-size-wrong', RPI_SIZE_SOURCE,
+                 '#define __RPI4_DEVICE_POOL_SMALL_SIZE 0x3000000U', '#define __RPI4_DEVICE_POOL_SMALL_SIZE 0x2000000U',
+                 'pi4-step-back'),
+                ('rpi5-steps-back', RPI_SIZE_SOURCE,
+                 'g_rpi5PoolSizes[] = { __RPI5_DEVICE_POOL_SIZE }',
+                 'g_rpi5PoolSizes[] = { __RPI5_DEVICE_POOL_SIZE, 0x1000000U }', 'pi5-short-window'),
+                ('rpi-tries-again-after-tree-error', RPI_SIZE_SOURCE,
+                 '        if (status != OS_ENOENT) {', '        if (false) {', 'missing'),
+                ('rpi-missing-region-ignored', RPI_SIZE_SOURCE,
+                 '    return status;\n}\n\nvoid', '    return OS_EOK;\n}\n\nvoid', 'pi4-no-region'),
+                ('rpi-placement-not-recorded', RPI_SIZE_SOURCE,
+                 '            *placementOut = Arm64DevicePoolDeviceTree;\n', '', 'pi4-4gb'),
+                ('rpi-step-back-placement-not-recorded', RPI_SIZE_SOURCE,
+                 '            *placementOut = Arm64DevicePoolDeviceTree;\n',
+                 '            if (i == 0) {\n                *placementOut = Arm64DevicePoolDeviceTree;\n            }\n',
+                 'pi4-step-back'),
+                # The smaller pool is found and the board still answers that
+                # it has none.
+                ('rpi-step-back-counts-as-missing', RPI_SIZE_SOURCE,
+                 '            return OS_EOK;\n', '            return i == 0 ? OS_EOK : OS_ENOENT;\n', 'pi4-step-back'),
+                ('rpi-step-back-not-reported', RPI_SIZE_SOURCE,
+                 '            if (i != 0) {', '            if (false) {', 'pi4-step-back'),
+                ('rpi-step-back-always-reported', RPI_SIZE_SOURCE,
+                 '            if (i != 0) {', '            if (true) {', 'pi4-4gb'),
+                ('rpi-old-step-back-reported', RPI_SIZE_SOURCE,
+                 '    g_missedPoolSize = 0;\n', '', 'pi4-step-back'),
                 ('rpi5-compatible-ignored', RPI_SIZE_SOURCE,
                  'if (FdtStringListContains(value, valueLength, "brcm,bcm2712")) {',
                  '(void)value; (void)valueLength; if (false) {',
@@ -289,6 +376,22 @@ def run(args):
                                selected + ['-o', str(target)], check=True)
                 command = next(command for label, command in cases if label == case)
                 result = subprocess.run([str(target), *command], env=environment, capture_output=True, timeout=10)
+                assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
+                print('Rejected mutation:', name, flush=True)
+            board_mutations = [
+                ('rpi-board-no-report', '    RpiDevicePoolReport();\n', ''),
+                ('rpi-board-early-report',
+                 '    RpiInitializeConsole(&description.Platform);\n',
+                 '    RpiDevicePoolReport();\n    RpiInitializeConsole(&description.Platform);\n'),
+            ]
+            for name, before, after in board_mutations:
+                content = (ROOT / RPI_BOARD).read_text()
+                assert content.count(before) == 1, name
+                mutant = out / (name + '.c')
+                mutant.write_text(content.replace(before, after))
+                target = out / name
+                subprocess.run(board_flags + [str(ROOT / board_sources[0]), str(mutant), '-o', str(target)], check=True)
+                result = subprocess.run([str(target)], env=environment, capture_output=True, timeout=10)
                 assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
                 print('Rejected mutation:', name, flush=True)
             # The ACPI placement steps and sizes, each checked with the ACPI

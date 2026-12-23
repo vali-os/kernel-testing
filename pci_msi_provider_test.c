@@ -130,6 +130,17 @@ PciCriticalSectionLeave(void)
 }
 
 int
+PciFunctionHasUnplacedBar(
+    const struct PciBar bars[PCI_BAR_COUNT],
+    int                 io)
+{
+    // Every BAR of this fixture has an address.
+    (void)bars;
+    (void)io;
+    return 0;
+}
+
+int
 PciIsMsiAvailable(void)
 {
     return g_msiAvailable;

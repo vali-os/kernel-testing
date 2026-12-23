@@ -459,6 +459,8 @@ TestCreate(
 
     CHECK(__Create(AF_INET, SOCK_DGRAM, &handle) == OS_ENOTSUPPORTED);
     CHECK(__Create(AF_INET6, SOCK_DGRAM, &handle) == OS_EAFNOSUPPORT);
+    CHECK(__Create(AF_UNSPEC, SOCK_DGRAM, &handle) == OS_ENOTSUPPORTED);
+    CHECK(__Create(AF_BLUETOOTH, SOCK_DGRAM, &handle) == OS_ENOTSUPPORTED);
     CHECK(g_liveBuffers == buffers + 2);
 
     FakeInetReset(&g_layer);

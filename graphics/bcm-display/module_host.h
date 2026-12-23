@@ -250,6 +250,9 @@ uint32_t ModuleHostLogContains(const char* text);
 /** Prints the logged calls and log lines to stdout. */
 void ModuleHostPrint(void);
 
+/** The mode of the last EnableOutput call. */
+const struct BcmDisplayOutputMode* ModuleHostEnableMode(void);
+
 /** The display backend that service.c gave to DisplayServiceCreate. */
 const struct DisplayBackend* ModuleHostDisplayBackend(void);
 

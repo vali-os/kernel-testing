@@ -82,7 +82,6 @@ oserr_t
 NetInetSocketOpen(
     _In_  NetInet_t*             inet,
     _In_  enum NetInetSocketKind kind,
-    _In_  uint64_t               client,
     _In_  uint64_t               key,
     _In_  const NetInetPipe_t*   send,
     _In_  const NetInetPipe_t*   receive,
@@ -113,7 +112,6 @@ NetInetSocketOpen(
     socket->Generation = generation + 1;
     socket->State = FAKE_INET_OPEN;
     socket->Kind = kind;
-    socket->Client = client;
     socket->Key = key;
     socket->Send = *send;
     socket->Receive = *receive;
@@ -159,11 +157,8 @@ __Submit(
     if (address == NULL) {
         return OS_EINVALPARAMS;
     }
-    if (socket == NULL) {
+    if (socket == NULL || socket->State != FAKE_INET_OPEN) {
         return OS_ENOENT;
-    }
-    if (socket->State != FAKE_INET_OPEN) {
-        return OS_ENOTCONNECTED;
     }
     if (inet->SubmitStatus != OS_EOK) {
         return inet->SubmitStatus;

@@ -430,8 +430,6 @@ MakeFrame(
     NetPacketContext_t* packets,
     uint32_t            length)
 {
-    NetPacketRef_t header = NET_PACKET_REF_INVALID;
-    NetPacketRef_t payload = NET_PACKET_REF_INVALID;
     NetPacketRef_t frame = NET_PACKET_REF_INVALID;
     uint8_t        bytes[2048];
     uint32_t       i;
@@ -439,17 +437,13 @@ MakeFrame(
     for (i = 0; i < length; i++) {
         bytes[i] = (uint8_t)(i * 5 + 1);
     }
-    // The frame is a private header and a shared payload, so the copy to the
-    // adapter slot crosses a slice boundary.
-    CHECK_OK(NetPacketCreate(packets, 0, &payload));
-    CHECK_OK(NetPacketAppendCopy(packets, &payload, bytes + 14, length - 14));
-    CHECK_OK(NetPacketSeal(packets, &payload));
-    CHECK_OK(NetPacketCreate(packets, 0, &header));
-    CHECK_OK(NetPacketAppendCopy(packets, &header, bytes, 14));
-    CHECK_OK(NetPacketAppendRange(packets, &header, &payload, 0, length - 14));
-    CHECK_OK(NetPacketSeal(packets, &header));
-    frame = header;
-    CHECK_OK(NetPacketRelease(packets, &payload));
+    // The frame has one slice for the header and one for the payload, so the
+    // copy to the adapter slot crosses a slice boundary. Without headroom the
+    // prepended header always gets a slice of its own.
+    CHECK_OK(NetPacketCreate(packets, 0, &frame));
+    CHECK_OK(NetPacketAppendCopy(packets, &frame, bytes + 14, length - 14));
+    CHECK_OK(NetPacketPrependCopy(packets, &frame, bytes, 14));
+    CHECK_OK(NetPacketSeal(packets, &frame));
     return frame;
 }
 
@@ -2957,13 +2951,12 @@ TestFrameIsWrittenIntoTheSlot(void)
     CHECK(fake.Slot[0] == 0xCC && fake.Slot[1513] == 0xCC);
     CHECK(!NetBridgeIsIdle(bridge));
 
-    // The headers and the payload are appended, and a field is replaced.
+    // The headers and the payload are appended.
+    bytes[24] = 0x12;
+    bytes[25] = 0x34;
     CHECK_OK(NetFrameAppend(&frame, &bytes[0], 42));
     CHECK_OK(NetFrameSetChecksum(&frame, 34, 6, true));
     CHECK_OK(NetFrameAppend(&frame, &bytes[42], 100));
-    bytes[24] = 0x12;
-    bytes[25] = 0x34;
-    CHECK_OK(NetFrameWrite(&frame, 24, &bytes[24], 2));
     CHECK(fake.Submitted == 0);
 
     CHECK_OK(NetBridgeTxCommit(bridge, &frame, &completion));

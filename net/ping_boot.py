@@ -3,7 +3,8 @@
 QEMU carries the frames of the guest's network device over UDP on the loopback
 interface, one Ethernet frame per datagram. This script is the only other host
 on that link. It needs no root rights and no host network setup. The network
-device is VirtIO, or an Intel 82574L with --nic e1000e.
+device is VirtIO, an Intel 82574L with --nic e1000e, or QEMU's USB network
+adapter on an xHCI controller with --nic usb-net.
 The guest is a normal image. The script first answers the DHCP client of
 netd (dhcp_server.py), which gives the guest 10.0.2.15/24 with the router
 10.0.2.2.
@@ -108,10 +109,15 @@ CABLE_BURST = 32
 CABLE_SEQUENCE = 1000
 LINK_LOG_TIMEOUT = 10.0
 FAILURES = ["FATAL EXCEPTION OCCURRED", "DebugPanic(", "netd.dll: Crashed", "virtio-net.dll: Crashed",
-            "e1000e.dll: Crashed"]
+            "e1000e.dll: Crashed", "usb-cdc.dll: Crashed", "xhci.dll: Crashed", "usbd.dll: Crashed"]
 # The network devices of --nic, as the QEMU device with its options.
 NIC_DEVICES = {"virtio": "virtio-net-pci,netdev=net0,disable-legacy=on",
-               "e1000e": "e1000e,netdev=net0"}
+               "e1000e": "e1000e,netdev=net0",
+               "usb-net": "usb-net,bus=usbxhci.0,netdev=net0"}
+# QEMU arguments a network device needs in front of its own. usb-net is a USB
+# device, so it gets an xHCI controller to sit on. It is a full-speed CDC
+# adapter that the guest runs in its ECM configuration.
+NIC_PARENTS = {"usb-net": ["-device", "qemu-xhci,id=usbxhci"]}
 
 
 def checksum(data):
@@ -557,7 +563,8 @@ def pull_cable(link, monitor, serial):
 def add_nic_argument(parser):
     """Add the --nic option, which qemu_command reads, to the parser of a runner."""
     parser.add_argument("--nic", choices=list(NIC_DEVICES), default="virtio",
-                        help="Network device of the guest: virtio (default) or e1000e, an Intel 82574L")
+                        help="Network device of the guest: virtio (default), e1000e, an Intel 82574L, or "
+                             "usb-net, a USB CDC adapter on an xHCI controller")
 
 
 def qemu_command(args, out, link):
@@ -570,8 +577,9 @@ def qemu_command(args, out, link):
                "-drive", f"if=none,id=storage,format=raw,snapshot=on,file={args.disk.resolve()}",
                "-device", "virtio-blk-pci,drive=storage,bootindex=1",
                "-netdev", f"socket,id=net0,udp=127.0.0.1:{link.host_port},"
-                          f"localaddr=127.0.0.1:{link.guest_port}",
-               "-device", f"{NIC_DEVICES[args.nic]},mac={GUEST_MAC.hex(':')}"]
+                          f"localaddr=127.0.0.1:{link.guest_port}"]
+    command += NIC_PARENTS.get(args.nic, [])
+    command += ["-device", f"{NIC_DEVICES[args.nic]},mac={GUEST_MAC.hex(':')}"]
     if args.arch == "arm64":
         command += ["-cpu", "cortex-a57"]
     return command

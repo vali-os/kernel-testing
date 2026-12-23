@@ -118,7 +118,7 @@ static Context_t          g_threadContext;
 static int                g_threadIsRunning;
 
 // The interrupt state of the core that runs. A sender with interrupts on can be
-// switched out, and never runs again if another thread has ended it.
+// switched out, which holds back later signals until it runs again.
 static irqstate_t         g_interruptsOn;
 
 // Core 0 handles its messages just before the next signal is queued.

@@ -93,6 +93,7 @@ struct __Host {
     oserr_t                InhibitResult;
     uuid_t                 SysLogId;
     uint32_t               ActiveList;
+    struct BcmDisplayOutputMode EnableMode;
     uint64_t               ClockNs;
     uint32_t               DumpCount;
     enum __NodeStage       NodeStages[BcmDisplayNodeCount];
@@ -941,11 +942,17 @@ __HwInitScaler(struct BcmDisplayHw* hw)
 }
 
 static oserr_t
-__HwEnableOutput(struct BcmDisplayHw* hw, const struct BcmDisplayPlane* plane, uint32_t* slotOut)
+__HwEnableOutput(
+    struct BcmDisplayHw*               hw,
+    const struct BcmDisplayOutputMode* mode,
+    const struct BcmDisplayPlane*      plane,
+    uint32_t*                          slotOut)
 {
     oserr_t status;
 
-    (void)plane;
+    // The plane must have the size of the mode.
+    assert(plane->Width == mode->Timing.HActive && plane->Height == mode->Timing.VActive);
+    g_host.EnableMode = *mode;
     status = __Record(HostHwEnableOutput, 0);
     if (status != OS_EOK) {
         return status;
@@ -1085,16 +1092,10 @@ BcmDisplayBcm2712Create(const struct BcmDisplayHwConfig* config, struct BcmDispl
     return __HwCreate(config, BcmDisplaySoCBcm2712, hwOut);
 }
 
-// The fixed mode table of hardware/common/mode.c, which service.c reads.
-const struct BcmDisplayTiming*
-BcmDisplayFixedMode1080p60(void)
+const struct BcmDisplayOutputMode*
+ModuleHostEnableMode(void)
 {
-    static const struct BcmDisplayTiming mode = {
-        .HActive = 1920U,
-        .VActive = 1080U,
-        .RefreshMillihertz = 60000U
-    };
-    return &mode;
+    return &g_host.EnableMode;
 }
 
 /////////////////////////////////////////////////////////////////////////////

@@ -544,12 +544,12 @@ __TestSelfExit(void)
     __Reset();
     __RunThreadExit(17);
 
-    // The thread must be flagged before it leaves the CPU. No extra reference
+    // The thread must say that it is done before it leaves the CPU. No extra reference
     // is taken, as the scheduler can finish the thread before ThreadExit would
     // get the chance to release it.
-    __Check(g_yields == 1 && g_yieldState == ThreadState_TERMINATING, 40);
+    __Check(g_yields == 1 && g_yieldState == ThreadState_STOPPED, 40);
     __Check(g_references[0] == 1 && g_threads[0].RetCode == 17, 41);
-    __Check(g_threads[0].State == ThreadState_TERMINATING && g_irqEnabled && g_yieldIrq, 42);
+    __Check(g_threads[0].State == ThreadState_STOPPED && g_irqEnabled && g_yieldIrq, 42);
     ThreadingFinish(1);
     __Check(g_references[0] == 0, 43);
 
@@ -627,6 +627,14 @@ __TestTerminateOther(void)
     g_threads[1].RetCode = 7;
     __Check(ThreadTerminate(2, 31) == OS_EOK, 142);
     __Check(g_threads[1].RetCode == 7 && g_expedites == 0, 143);
+
+    // The same goes for a thread at the end of ThreadExit.
+    __Reset();
+    g_threads[1].State = ThreadState_STOPPED;
+    g_threads[1].RetCode = 7;
+    __Check(ThreadTerminate(2, 31) == OS_EOK, 144);
+    __Check(g_threads[1].State == ThreadState_STOPPED, 145);
+    __Check(g_threads[1].RetCode == 7 && g_expedites == 0, 146);
 }
 
 static void
@@ -657,6 +665,12 @@ __TestFinishState(void)
     __Check(!__Panics(__FinishOperation, 2), 158);
     __Check(g_threads[1].State == ThreadState_FINISHED, 159);
     __Check(g_references[1] == 0 && g_wakes == 1, 160);
+
+    __Reset();
+    g_threads[1].State = ThreadState_STOPPED;
+    __Check(!__Panics(__FinishOperation, 2), 161);
+    __Check(g_threads[1].State == ThreadState_FINISHED, 162);
+    __Check(g_references[1] == 0 && g_wakes == 1, 163);
 }
 
 static void

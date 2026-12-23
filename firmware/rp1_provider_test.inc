@@ -23,6 +23,30 @@ Rp1GetDmaDescription(
     return OS_EOK;
 }
 
+int
+PciFunctionHasUnplacedBar(
+    _In_ const struct PciBar bars[PCI_BAR_COUNT],
+    _In_ int                 io)
+{
+    // Every BAR of this fixture has an address. pci-publish-test.sh covers a
+    // function with a BAR that has none.
+    (void)bars; (void)io;
+    return 0;
+}
+
+oserr_t
+FdtComposeRp1Dma(
+    _In_  const struct FdtPciHost* host,
+    _In_  uint32_t                 childNode,
+    _In_  const FdtDmaMap_t*       parent,
+    _Out_ FdtDmaMap_t*             map)
+{
+    // Only the attachment of an RP1 function checks the children this way.
+    (void)host; (void)childNode; (void)parent; (void)map;
+    CHECK(0);
+    return OS_ENOTSUPPORTED;
+}
+
 oserr_t
 FdtEnumerateRp1Children(
     _In_ const struct FdtPciHost* host,

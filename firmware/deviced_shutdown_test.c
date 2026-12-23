@@ -100,10 +100,36 @@ static int __TestShutdownReply(struct gracht_message* message, oserr_t result);
 // requests.c holds the table of the driver events, so its handler keeps the
 // protocol broadcast of DmHandleRegisterProtocol linked. This test never
 // reaches it.
-gracht_server_t* __crt_get_service_server(void) { abort(); }
+gracht_server_t* __crt_get_service_server(void) { return NULL; }
 int sys_device_event_protocol_device_all(gracht_server_t* server, const uuid_t deviceId,
                                          const uuid_t driverId, const uint16_t protocolId)
 { (void)server; (void)deviceId; (void)driverId; (void)protocolId; abort(); }
+
+// The device_update events that deviced broadcasts, in order. A test can run a
+// hook in each, and can make one fail.
+static uuid_t       g_goneDevices[8];
+static unsigned int g_goneCount;
+static int          g_failGone;
+static void         (*g_goneHook)(uuid_t deviceId);
+
+int
+sys_device_event_device_update_all(gracht_server_t* server, const uuid_t deviceId, const uint8_t connected)
+{
+    (void)server;
+    // The event is sent like protocol_device: under the registry lock alone.
+    CHECK(g_depth == 1 && g_locks[0] == &g_dmDevicesLock);
+    CHECK(connected == 0);
+    CHECK(g_goneCount < sizeof(g_goneDevices) / sizeof(g_goneDevices[0]));
+    g_goneDevices[g_goneCount++] = deviceId;
+    if (g_goneHook != NULL) {
+        g_goneHook(deviceId);
+    }
+    if (g_failGone) {
+        g_failGone = 0;
+        return -1;
+    }
+    return 0;
+}
 
 static int
 __TestShutdownReply(struct gracht_message* message, oserr_t result)
@@ -807,7 +833,7 @@ static oserr_t __ExitBusAddReference(void* context) { (void)context; return OS_E
 static void __ExitBusRelease(void* context) { (void)context; }
 
 // Step 4 of DmDeviceDriverLost. Checks that steps 1 to 3 are done for this
-// device, that step 5 is not, and that no other device is in its cleanup.
+// device, that steps 5 and 6 are not, and that no other device is in its cleanup.
 static void
 __ExitBusDriverLost(void* context)
 {
@@ -829,7 +855,7 @@ __ExitBusDriverLost(void* context)
         CHECK(exitDevice->Dma.Binding.Lease == NULL && exitDevice->Dma.Binding.Principal == 0);
         CHECK(exitDevice->Dma.Binding.RequestId == 0 && exitDevice->Dma.Binding.Result.Generation == 0);
     }
-    // Step 5 has not run: the device keeps its driver and its protocol.
+    // Step 6 has not run: the device keeps its driver and its protocol.
     CHECK(device->DriverId != UUID_INVALID && device->DriverPrincipal == exitDevice->Principal);
     CHECK(device->Protocols.count == 1);
 
@@ -856,6 +882,12 @@ static const DmDeviceBusOperations_t g_exitBus = {
     .AddReference = __ExitBusAddReference,
     .Release = __ExitBusRelease,
     .DriverLost = __ExitBusDriverLost
+};
+
+// A bus that has nothing to undo.
+static const DmDeviceBusOperations_t g_exitQuietBus = {
+    .AddReference = __ExitBusAddReference,
+    .Release = __ExitBusRelease
 };
 
 // The kernel's events of the test's DMA records. Only the device in its
@@ -967,6 +999,25 @@ __ExitLease(struct __ExitDevice* exitDevice, unsigned int reads)
     exitDevice->Dma.Binding.Lease = &g_exitLease;
 }
 
+// Clients are told about a device once: after its lease was released and the
+// bus undid what the driver set up, and while no other driver can take it.
+static void
+__ExitCheckGone(uuid_t deviceId)
+{
+    DmDevice_t* device = DmDeviceFindLocked(deviceId);
+
+    CHECK(device != NULL && device->State == DmDeviceDriverEnded);
+    CHECK(device->Protocols.count == 1);
+    for (unsigned int i = 0; i < g_exitDeviceCount; i++) {
+        if (g_exitDevices[i].Id == deviceId) {
+            CHECK(g_exitDevices[i].Dma.Binding.Lease == NULL && !g_exitDevices[i].LeaseHeld);
+            CHECK(g_exitDevices[i].Lost == 1);
+            return;
+        }
+    }
+    CHECK(0);
+}
+
 static void
 __ExitFixture(void)
 {
@@ -975,6 +1026,9 @@ __ExitFixture(void)
     g_dmaDrainHook = __ExitDrainEvents;
     g_exitDeviceCount = 0;
     g_lostCount = 0;
+    g_goneCount = 0;
+    g_failGone = 0;
+    g_goneHook = __ExitCheckGone;
 }
 
 // The event as processd sends it. The client pump only queues the job, and
@@ -1110,6 +1164,7 @@ __TestExitOfReadyDriver(void)
     __CheckExitLine(OSSYSLOGLEVEL_TRACE, driver, "exit-ready", 501, "0", 2);
     __CheckUnboundLine(first->Id, "returned", "released");
     __CheckUnboundLine(second->Id, "returned", "released");
+    CHECK(g_goneCount == 2 && g_goneDevices[0] == first->Id && g_goneDevices[1] == second->Id);
     CHECK(__CountLevel(OSSYSLOGLEVEL_WARNING) == 0 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
 
     // (f) A second event for the same process changes nothing.
@@ -1117,6 +1172,7 @@ __TestExitOfReadyDriver(void)
     __DeliverExit(501, __ExitPrincipal(1), 0, 0);
     __RunQueuedJobs();
     CHECK(g_diagnosticCount == lines && g_lostCount == 2 && driver->State == DmDriverState_EXITED);
+    CHECK(g_goneCount == 2);
     CHECK(DmDeviceFindLocked(first->Id)->State == DmDeviceNoDriver);
 
     // (g) The driver is not started again and its devices stay without one.
@@ -1260,6 +1316,7 @@ __TestExitWhileLoading(void)
         CHECK(device->ActiveRequests == 0);
     }
     __CheckExitLine(OSSYSLOGLEVEL_ERROR, driver, "exit-loading", 504, "3 after a crash", 2);
+    CHECK(g_goneCount == 0);
     CHECK(g_sleeps == 0);
     __ClearFixture();
     puts("Driver exit: a driver that ends while loading gives its queued devices back passed");
@@ -1345,7 +1402,7 @@ __TestExitAndShutdown(void)
     stopping = __ExitTestDriver(__ExitDriver("exit-during", 0x7007, 507, __ExitPrincipal(7), 1, 907));
     __DeliverExit(506, __ExitPrincipal(6), 0, 0);
     __RunQueuedJobs();
-    CHECK(g_exitDevices[0].Lost == 1);
+    CHECK(g_exitDevices[0].Lost == 1 && g_goneCount == 1);
 
     g_endingDriver = stopping;
     g_stopHook = __ExitDuringShutdown;
@@ -1358,6 +1415,7 @@ __TestExitAndShutdown(void)
     CHECK(stopping->Driver->State == DmDriverState_EXITED);
     device = DmDeviceFindLocked(g_exitDevices[1].Id);
     CHECK(g_exitDevices[1].Lost == 0 && g_lostCount == 1 && g_exitDevices[1].Reads == 0);
+    CHECK(g_goneCount == 1);
     CHECK(device->State == DmDeviceDriverRequested && device->DriverId == 907);
     CHECK(device->Protocols.count == 1 && device->ActiveRequests == 0);
     CHECK(g_exitDevices[1].Dma.Binding.Principal == __ExitPrincipal(7));
@@ -1397,7 +1455,7 @@ __TestExitRequestNeverReturns(void)
     __DeliverExit(508, __ExitPrincipal(8), 0, 1);
     __RunQueuedJobs();
     CHECK(g_sleeps == 600 && __NowMs() == startMs + 30000);
-    CHECK(device->Lost == 0 && device->Reads == 0);
+    CHECK(device->Lost == 0 && device->Reads == 0 && g_goneCount == 0);
     entry = DmDeviceFindLocked(device->Id);
     CHECK(entry != NULL && entry->State == DmDeviceDriverEnded);
     CHECK(entry->DriverPrincipal == __ExitPrincipal(8) && entry->DriverId != UUID_INVALID);
@@ -1444,7 +1502,8 @@ __TestExitBounds(void)
     __DeliverExit(508, __ExitPrincipal(8), 0, 1);
     __RunQueuedJobs();
     CHECK(g_sleeps == 600 && __NowMs() == startMs + 30000);
-    CHECK(device->Reads == 601);
+    // The lease still guards the DMA of the device, so no client is told.
+    CHECK(device->Reads == 601 && g_goneCount == 0);
     __CheckUnbound(device);
     CHECK(device->Dma.Binding.Lease != NULL && device->Dma.Binding.Principal == __ExitPrincipal(8));
     __CheckExitLine(OSSYSLOGLEVEL_ERROR, driver, "exit-stuck", 508, "0 after a crash", 1);
@@ -1485,7 +1544,7 @@ __TestExitHostCannotStop(void)
 
     __DeliverExit(509, __ExitPrincipal(9), 0, 1);
     __RunQueuedJobs();
-    CHECK(g_sleeps == 0 && device->Reads == 1);
+    CHECK(g_sleeps == 0 && device->Reads == 1 && g_goneCount == 0);
     __CheckUnbound(device);
     CHECK(device->Dma.Binding.Lease != NULL && device->Dma.Binding.Principal == __ExitPrincipal(9));
     __CheckExitLine(OSSYSLOGLEVEL_ERROR, driver, "exit-kept", 509, "0 after a crash", 1);
@@ -1502,6 +1561,75 @@ __TestExitHostCannotStop(void)
     device->Dma.Host = NULL;
     __ClearFixture();
     puts("Driver exit: a host that cannot stop keeps the lease with one warning and the device is unbound passed");
+}
+
+// (k) No client knows a device whose driver announced no protocol, so nothing
+// is sent for it. A failed send is logged with the device and changes nothing.
+static void
+__TestExitTellsOnlyKnownDevices(void)
+{
+    struct __ExitDevice* silent;
+    struct __ExitDevice* known;
+    DmDevice_t*          device;
+    char                 text[256];
+
+    __ExitFixture();
+    (void)__ExitDriver("exit-silent", 0x700a, 510, __ExitPrincipal(10), 2, 911);
+    silent = &g_exitDevices[0];
+    known = &g_exitDevices[1];
+    device = DmDeviceFindLocked(silent->Id);
+    {
+        struct __DmDeviceProtocol* protocol = device->Protocols.head->value;
+
+        list_remove(&device->Protocols, &protocol->Header);
+        free(protocol->Name);
+        free(protocol);
+    }
+    // The bus double expects the protocol of an announced device.
+    device->Bus.Operations = &g_exitQuietBus;
+    g_failGone = 1;
+
+    __DeliverExit(510, __ExitPrincipal(10), 0, 0);
+    __RunQueuedJobs();
+    CHECK(device->State == DmDeviceNoDriver && device->DriverId == UUID_INVALID);
+    CHECK(g_goneCount == 1 && g_goneDevices[0] == known->Id);
+    snprintf(text, sizeof(text), "DmDeviceDriverLost: telling the clients that device %u is gone failed: -1", known->Id);
+    __CheckLine(OSSYSLOGLEVEL_WARNING, text);
+    __CheckUnbound(known);
+    __ClearFixture();
+    puts("Driver exit: clients are told only about a device with a protocol, a failed send is logged passed");
+}
+
+// (l) A USB device holds no DMA lease, but its USB controller may still write
+// into the buffers of the ended driver. The device is unbound and no client is
+// told (G17).
+static void
+__TestExitOfUsbDriver(void)
+{
+    UsbDevice_t* description = calloc(1, sizeof(*description));
+    DmDevice_t*  device;
+    uuid_t       id;
+
+    // usbd registers its devices with the USB description, which gives them
+    // their kind.
+    __ExitFixture();
+    CHECK(description != NULL);
+    description->Base.Length = sizeof(*description);
+    description->Base.Identification.Description = strdup("usb test device");
+    CHECK(DmDeviceCreate(&description->Base, 0, &id) == OS_EOK);
+    CHECK(DmDeviceFindLocked(id)->Kind == DmDeviceDescriptionUsb);
+
+    // The driver double takes bus devices, so one gets the kind afterwards.
+    (void)__ExitDriver("exit-usb", 0x700b, 511, __ExitPrincipal(11), 1, 912);
+    device = DmDeviceFindLocked(g_exitDevices[0].Id);
+    device->Kind = DmDeviceDescriptionUsb;
+
+    __DeliverExit(511, __ExitPrincipal(11), 0, 1);
+    __RunQueuedJobs();
+    __CheckUnbound(&g_exitDevices[0]);
+    CHECK(g_goneCount == 0);
+    __ClearFixture();
+    puts("Driver exit: no client is told about a USB device passed");
 }
 
 int
@@ -1524,5 +1652,7 @@ main(void)
     __TestExitRequestNeverReturns();
     __TestExitBounds();
     __TestExitHostCannotStop();
+    __TestExitTellsOnlyKnownDevices();
+    __TestExitOfUsbDriver();
     return 0;
 }

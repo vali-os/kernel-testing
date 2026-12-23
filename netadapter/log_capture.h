@@ -13,7 +13,7 @@
 
 #include <stdbool.h>
 
-// Keeps one log line. level is "ERROR", "WARN" or "TRACE".
+// Keeps one log line. level is "ERROR", "WARN", "DEBUG" or "TRACE".
 void
 NetAdapterTestLog(
     const char* level,

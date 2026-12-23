@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * The code sync of a program loader's mapping (MAPPING_WRITES_CODE).
+ * The code sync of a program loader's mapping (MAPPING_XHWSYNC).
  *
  * The loader gets two mappings of new frames from ScCreateMemorySpaceMapping:
  * one in the new process and a writable copy in its own memory space. It writes
@@ -624,7 +624,7 @@ __MapForLoader(
         struct __Page* local = __FindPage(&g_loaderSpace, (vaddr_t)copy + offset);
 
         assert(target != NULL && local != NULL && target->Frame == local->Frame);
-        assert(!(target->Flags & MAPPING_WRITES_CODE));
+        assert(!(target->Flags & MAPPING_XHWSYNC));
         assert(!(target->Flags & MAPPING_EXECUTABLE) == !(flags & MEMORY_EXECUTABLE));
         assert(!(local->Flags & (MAPPING_EXECUTABLE | MAPPING_READONLY)));
     }
@@ -640,7 +640,7 @@ __CarriesFlag(
     struct MSAllocation* allocation = MSAllocationLookup(&g_loaderContext, copy);
 
     assert(allocation != NULL);
-    return (allocation->Flags & MAPPING_WRITES_CODE) != 0;
+    return (allocation->Flags & MAPPING_XHWSYNC) != 0;
 }
 
 // Frees a part of the copy and expects one sync of that part, before the clear.

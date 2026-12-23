@@ -243,13 +243,14 @@ for name, filename, before, after in (
      "if (device->ActiveRequests != 1)", "if (0)"),
     # Translated PCI routes in __PciDescribeDma.
     ("translated-isolation-skipped", "services/deviced/bus/pci/device.c",
-     "return PciDeviceCheckIsolation(device);", "return OS_EOK;"),
+     "        return PciDeviceGetFunctionGroup(device, group);\n", "        ;\n"),
     ("translated-root-checked", "services/deviced/bus/pci/device.c",
-     "if (device == device->Host->RootDevice) {\n        TRACE(", "if (0) {\n        TRACE("),
+     "configured->RouteKind == DmDmaRouteKindTranslated && device == device->Host->RootDevice) {\n        TRACE(",
+     "0) {\n        TRACE("),
     ("translated-route-outside-lock", "services/deviced/bus/pci/device.c",
-     "    PciCriticalSectionEnter();\n    status = __PciReadDmaRoute(device, &configured);\n"
+     "    PciCriticalSectionEnter();\n    status = __PciReadDmaRoute(device, &configured, &group);\n"
      "    PciCriticalSectionLeave();\n",
-     "    status = __PciReadDmaRoute(device, &configured);\n"),
+     "    status = __PciReadDmaRoute(device, &configured, &group);\n"),
     ("translated-kind-dropped", "services/deviced/bus/pci/device.c",
      "result.RouteKind = configured.RouteKind;", "result.RouteKind = DmDmaRouteKindDirect;"),
     ("translated-as-direct", "services/deviced/bus/pci/device.c",
@@ -375,11 +376,26 @@ for name, filename, before, after in (
     # One recovery group per PCI function: the DMA host of a route in
     # __PciDescribeDma and the stop in __PciStopDma (__TestPciStopDma and
     # __TestPciProvider in device_provider_test.c).
+    # A DMA registration that can never work costs only its own device
+    # (__TestPublicationWithoutDma in publication_test.inc).
+    ("publish-every-error-permanent", "services/deviced/core/publication.c",
+     "    return result.Outcome == DmStartupFailed;", "    return result.Outcome != DmStartupComplete;"),
+    ("publish-no-error-permanent", "services/deviced/core/publication.c",
+     "    return result.Outcome == DmStartupFailed;", "    return 0;"),
+    ("publish-lost-dma-silent", "services/deviced/core/publication.c",
+     "            ERROR(\"DmPublicationPrepareDma: device %u gets no DMA, its route cannot be registered: %u\",\n"
+     "                  *entry->DeviceId, status);\n", ""),
+    ("publish-lost-dma-asked-again", "services/deviced/core/publication.c",
+     "            entry->State = __DmPublicationEntryWithoutDma;\n", ""),
+    ("publish-lost-dma-not-bound", "services/deviced/core/publication.c",
+     "            entry->State = __DmPublicationEntryWithoutDma;\n",
+     "            entry->State = __DmPublicationEntryWithoutDma;\n            entry->BindingAllowed = 0;\n"),
     ("host-id-root", "services/deviced/bus/pci/device.c",
-     "    result.HostId = device->DeviceId;", "    result.HostId = device->Host->RootDevice->DeviceId;"),
+     "    description->HostId = group->Members[0]->DeviceId;",
+     "    description->HostId = device->Host->RootDevice->DeviceId;"),
     ("host-id-unset-accepted", "services/deviced/bus/pci/device.c",
-     "    if (device->DeviceId == UUID_INVALID) {\n        return OS_EBUSY;\n    }\n\n    result.HostId",
-     "    if (0) {\n        return OS_EBUSY;\n    }\n\n    result.HostId"),
+     "        if (member->DeviceId == UUID_INVALID) {\n            return OS_EBUSY;",
+     "        if (0) {\n            return OS_EBUSY;"),
     ("stop-not-in-table", "services/deviced/bus/pci/device.c",
      "    .StopDma = __PciStopDma,\n", ""),
     ("stop-bus-master-kept", "services/deviced/bus/pci/device.c",
@@ -432,12 +448,15 @@ PYTHON
                     lost-not-in-table lost-bus-control-kept lost-bus-control-after-release lost-outside-lock \
                     lost-stops-after-bus-control lost-msix-kept lost-msix-not-disabled lost-msix-other-allocation \
                     lost-msi-kept lost-msi-other-allocation lost-msi-only-disabled \
+                    publish-every-error-permanent publish-no-error-permanent publish-lost-dma-silent \
+                    publish-lost-dma-asked-again publish-lost-dma-not-bound \
                     host-id-root host-id-unset-accepted stop-not-in-table stop-bus-master-kept \
                     stop-other-bits-cleared stop-ok-while-bus-master-on stop-unreadable-written stop-outside-lock \
                     stop-root-accepted stop-bridge-accepted stop-handler-function-accepted; do
         macro=DMA_DEVICE_SOURCE
         case "$mutation" in
             allow-header|translated-*|requester-*|path-*|controller-*|lost-*|host-id-*|stop-*) macro=PCI_DEVICE_SOURCE ;;
+            publish-*) macro=PUBLICATION_SOURCE ;;
             skip-dma-enable|reject-bus-requests|remove-active-request|dma-lock-every-request| \
             start-without-dma-lock|unlocked-driver-check-dropped|unlocked-request-reads-events| \
             register-access-under-dma-lock|truncate-driver-principal) macro=DMA_REGISTRY_SOURCE ;;

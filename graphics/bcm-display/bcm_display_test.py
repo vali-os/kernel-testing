@@ -7,7 +7,8 @@ The module's platform.c, service.c, interrupt.c, render.c, render_wait.c,
 record_futex.c and session_handle.c, and the handle service it shares with
 the V3D module (modules/graphics/session-handle), are built unchanged against
 the stand-ins of module_host.c, once with module_test.c, once with
-render_test.c and once with session_handle_test.c. Their client headers (syslog, deviced, the graphics
+render_test.c and once with session_handle_test.c. modes_test.c starts the
+output of both backends in modes from 640x480 to 3840x2160. Their client headers (syslog, deviced, the graphics
 contract and the process service that os/convert/grants.h needs) are made by
 the local gracht generator. Also checks AArch64 cross-compilation of the
 hardware sources and of those module files when VALICC is available.
@@ -74,8 +75,8 @@ HW_SOURCES = [
 MUTATIONS = {
     'avi-bad-checksum': {
         'file': 'hardware/common/avi.c',
-        'old': 'frameOut[3] = (uint8_t)((0U - sum) & 0xFFU);',
-        'new': 'frameOut[3] = (uint8_t)((1U - sum) & 0xFFU);',
+        'old': 'frame[3] = (uint8_t)((0U - sum) & 0xFFU);',
+        'new': 'frame[3] = (uint8_t)((1U - sum) & 0xFFU);',
         'fails': ['bcm2711'],
     },
     'avi-wrong-type': {
@@ -155,14 +156,14 @@ MUTATIONS = {
     },
     'hdmi5-active-timeout-silent': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': 'if ((sched & HDMI5_SCHED_HDMI_ACTIVE) == 0) {',
-        'new': 'if (false && (sched & HDMI5_SCHED_HDMI_ACTIVE) == 0) {',
+        'old': '    BcmDisplayLog(\n        &hw->Config.Platform,\n        "bcm2711: HDMI0 scheduler did',
+        'new': '    if (false) BcmDisplayLog(\n        &hw->Config.Platform,\n        "bcm2711: HDMI0 scheduler did',
         'fails': ['bcm2711'],
     },
     'hdmi5-skip-avi-enable': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': 'config |= (1U << BCM_DISPLAY_AVI_PACKET_ID);',
-        'new': '(void)config;',
+        'old': 'HDMI5_RAM_PACKET_CONFIG, config | slotBit)',
+        'new': 'HDMI5_RAM_PACKET_CONFIG, config)',
         'fails': ['bcm2711'],
     },
     'hvs6-accept-unknown-version': {
@@ -231,22 +232,22 @@ MUTATIONS = {
     },
     'hdmi5-avi-written-while-slot-sends': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
-        'new': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n    }',
+        'old': '            name, __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
+        'new': '            name, __HDMI5_PACKET_TIMEOUT_MS\n        );\n    }',
         'fails': ['bcm2711'],
     },
     'hdmi5-avi-busy-slot-fails-start': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
-        'new': '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
+        'old': '            name, __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
+        'new': '            name, __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
         'fails': ['bcm2711'],
     },
     'hdmi5-avi-not-sent-fails-start': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': 'did not send the AVI packet within %u ms, going on",\n'
-               '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n    }',
-        'new': 'did not send the AVI packet within %u ms, going on",\n'
-               '            __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
+        'old': 'did not send the %s packet within %u ms, going on",\n'
+               '            name, __HDMI5_PACKET_TIMEOUT_MS\n        );\n    }',
+        'new': 'did not send the %s packet within %u ms, going on",\n'
+               '            name, __HDMI5_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
         'fails': ['bcm2711'],
     },
     'hdmi5-avi-wait-reads-packet-word': {
@@ -257,22 +258,22 @@ MUTATIONS = {
     },
     'hdmi6-avi-written-while-slot-sends': {
         'file': 'hardware/bcm2712/hdmi6.c',
-        'old': '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_EOK;\n    }',
-        'new': '                      __HDMI6_PACKET_TIMEOUT_MS);\n    }',
+        'old': '            name, __HDMI6_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
+        'new': '            name, __HDMI6_PACKET_TIMEOUT_MS\n        );\n    }',
         'fails': ['bcm2712'],
     },
     'hdmi6-avi-busy-slot-fails-start': {
         'file': 'hardware/bcm2712/hdmi6.c',
-        'old': '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_EOK;\n    }',
-        'new': '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_ETIMEOUT;\n    }',
+        'old': '            name, __HDMI6_PACKET_TIMEOUT_MS\n        );\n        return OS_EOK;\n    }',
+        'new': '            name, __HDMI6_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
         'fails': ['bcm2712'],
     },
     'hdmi6-avi-not-sent-fails-start': {
         'file': 'hardware/bcm2712/hdmi6.c',
-        'old': 'did not send the AVI packet within %u ms, going on",\n'
-               '                      __HDMI6_PACKET_TIMEOUT_MS);\n    }',
-        'new': 'did not send the AVI packet within %u ms, going on",\n'
-               '                      __HDMI6_PACKET_TIMEOUT_MS);\n        return OS_ETIMEOUT;\n    }',
+        'old': 'did not send the %s packet within %u ms, going on",\n'
+               '            name, __HDMI6_PACKET_TIMEOUT_MS\n        );\n    }',
+        'new': 'did not send the %s packet within %u ms, going on",\n'
+               '            name, __HDMI6_PACKET_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
         'fails': ['bcm2712'],
     },
     'hdmi6-avi-wait-reads-packet-word': {
@@ -440,8 +441,8 @@ MUTATIONS = {
     # Fix 2: the two HDMI waits warn and go on.
     'hdmi5-active-timeout-fails': {
         'file': 'hardware/bcm2711/hdmi5.c',
-        'old': '            __HDMI5_ACTIVE_TIMEOUT_MS\n        );\n    }',
-        'new': '            __HDMI5_ACTIVE_TIMEOUT_MS\n        );\n        return OS_ETIMEOUT;\n    }',
+        'old': '"HDMI as off", __HDMI5_ACTIVE_TIMEOUT_MS\n    );\n    return OS_EOK;',
+        'new': '"HDMI as off", __HDMI5_ACTIVE_TIMEOUT_MS\n    );\n    return OS_ETIMEOUT;',
         'fails': ['bcm2711'],
     },
     'hdmi5-recenter-timeout-fails': {
@@ -452,8 +453,8 @@ MUTATIONS = {
     },
     'hdmi6-active-timeout-fails': {
         'file': 'hardware/bcm2712/hdmi6.c',
-        'old': '                      __HDMI6_ACTIVE_TIMEOUT_MS);\n    }',
-        'new': '                      __HDMI6_ACTIVE_TIMEOUT_MS);\n        return OS_ETIMEOUT;\n    }',
+        'old': '"HDMI as off", __HDMI6_ACTIVE_TIMEOUT_MS\n    );\n    return OS_EOK;',
+        'new': '"HDMI as off", __HDMI6_ACTIVE_TIMEOUT_MS\n    );\n    return OS_ETIMEOUT;',
         'fails': ['bcm2712'],
     },
     'hdmi6-recenter-timeout-fails': {
@@ -464,8 +465,8 @@ MUTATIONS = {
     },
     'hdmi6-active-timeout-silent': {
         'file': 'hardware/bcm2712/hdmi6.c',
-        'old': 'if ((sched & HDMI6_SCHED_HDMI_ACTIVE) == 0) {',
-        'new': 'if (false && (sched & HDMI6_SCHED_HDMI_ACTIVE) == 0) {',
+        'old': '    BcmDisplayLog(\n        &hw->Config.Platform,\n        "bcm2712: HDMI0 scheduler did',
+        'new': '    if (false) BcmDisplayLog(\n        &hw->Config.Platform,\n        "bcm2712: HDMI0 scheduler did',
         'fails': ['bcm2712'],
     },
     # Fix 5: the state dump reads the right registers and writes nothing.
@@ -593,8 +594,8 @@ MUTATIONS = {
     },
     'service-report-too-early': {
         'file': 'module/service.c',
-        'old': 'now - outState->PendingSince >= BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS) {',
-        'new': 'now - outState->PendingSince >= BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS / 4U) {',
+        'old': 'BcmDisplayServiceFramesNs(device, BCM_DISPLAY_LIST_TAKE_FRAMES)) {',
+        'new': 'BcmDisplayServiceFramesNs(device, BCM_DISPLAY_LIST_TAKE_FRAMES) / 4U) {',
         'fails': ['module'],
     },
     'service-report-drops-list': {
@@ -613,8 +614,8 @@ MUTATIONS = {
     },
     'service-second-sample-too-early': {
         'file': 'module/service.c',
-        'old': 'now - outState->FirstSampleAt >= BCM_DISPLAY_SECOND_SAMPLE_DELAY_NS) {',
-        'new': 'now - outState->FirstSampleAt >= BCM_DISPLAY_SECOND_SAMPLE_DELAY_NS / 4U) {',
+        'old': 'BcmDisplayServiceFramesNs(device, BCM_DISPLAY_SECOND_SAMPLE_FRAMES)) {',
+        'new': 'BcmDisplayServiceFramesNs(device, BCM_DISPLAY_SECOND_SAMPLE_FRAMES) / 4U) {',
         'fails': ['module'],
     },
     'service-second-sample-repeats': {
@@ -651,8 +652,8 @@ MUTATIONS = {
     },
     'service-start-not-noted': {
         'file': 'module/service.c',
-        'old': '        __NoteOutputStart(device);\n',
-        'new': '        (void)__NoteOutputStart;\n',
+        'old': '    __NoteOutputStart(device);\n',
+        'new': '    (void)__NoteOutputStart;\n',
         'fails': ['module'],
     },
     'service-no-first-frame-line': {
@@ -675,8 +676,8 @@ MUTATIONS = {
     },
     'service-frames-counted-after-disable': {
         'file': 'module/service.c',
-        'old': '    outState->FrameWatch = BcmDisplayFramesOff;\n    outState->PendingAction = BcmDisplayPendingDisable;',
-        'new': '    outState->PendingAction = BcmDisplayPendingDisable;',
+        'old': '    outState->FrameWatch = BcmDisplayFramesOff;\n    outState->ActiveMode',
+        'new': '    outState->ActiveMode',
         'fails': ['module'],
     },
     # The BCM2711 start leaves the HDMI0 reset line alone, BCM2712 keeps it.
@@ -1034,7 +1035,7 @@ MUTATIONS = {
     'service-render-progress-wrong-time': {
         'file': 'module/service.c',
         'old': '    status = DisplayServiceRenderProgress(device->Display, now);\n',
-        'new': '    status = DisplayServiceRenderProgress(device->Display, now - BCM_DISPLAY_POLL_PERIOD_NS);\n',
+        'new': '    status = DisplayServiceRenderProgress(device->Display, now - UINT64_C(16000000));\n',
         'fails': ['render'],
     },
     'service-render-progress-before-list-report': {
@@ -1101,7 +1102,7 @@ MUTATIONS = {
     'wait-wrong-deadline': {
         'file': 'module/render_wait.c',
         'old': 'status = BcmDisplayRecordWait(record, wait.Changes, wait.Deadline,',
-        'new': 'status = BcmDisplayRecordWait(record, wait.Changes, wait.Deadline + BCM_DISPLAY_POLL_PERIOD_NS,',
+        'new': 'status = BcmDisplayRecordWait(record, wait.Changes, wait.Deadline + UINT64_C(16000000),',
         'fails': ['render'],
     },
     'wait-holds-module-lock': {
@@ -1649,6 +1650,457 @@ MUTATIONS = {
                 '        __CloseSession(session->DriverId, session->DeviceId, &reference);\n'),
         'fails': ['render'],
     },
+    # Stage 3a of docs/display-mode-setting-design.md: a mode as an argument.
+    'avi-no-underscan': {
+        'file': 'hardware/common/avi.c',
+        'old': '__AVI_BYTE1_ACTIVE_FORMAT | __AVI_BYTE1_UNDERSCAN;',
+        'new': '__AVI_BYTE1_ACTIVE_FORMAT;',
+        'fails': ['modes'],
+    },
+    'avi-limited-range': {
+        'file': 'hardware/common/avi.c',
+        'old': '__AVI_BYTE3_FULL_RANGE    (2U << 2)',
+        'new': '__AVI_BYTE3_FULL_RANGE    (1U << 2)',
+        'fails': ['modes'],
+    },
+    'avi-4-3-as-16-9': {
+        'file': 'hardware/common/avi.c',
+        'old': '            return __AVI_BYTE2_4_3;',
+        'new': '            return __AVI_BYTE2_16_9;',
+        'fails': ['modes'],
+    },
+    'avi-shape-always-16-9': {
+        'file': 'hardware/common/avi.c',
+        'old': '__AspectField(timing->Shape) |',
+        'new': '__AspectField(BcmDisplayShape16To9) |',
+        'fails': ['modes'],
+    },
+    'avi-no-active-shape': {
+        'file': 'hardware/common/avi.c',
+        'old': '__AspectField(timing->Shape) | __AVI_BYTE2_SAME;',
+        'new': '__AspectField(timing->Shape);',
+        'fails': ['modes'],
+    },
+    'avi-code-beside-hdmi-code': {
+        'file': 'hardware/common/avi.c',
+        'old': 'timing->HdmiVideoCode != 0 ? 0 : (timing->Vic & 0x7FU)',
+        'new': 'timing->Vic & 0x7FU',
+        'fails': ['modes'],
+    },
+    'vendor-short-length': {
+        'file': 'hardware/common/avi.c',
+        'old': 'frameOut[2] = __VENDOR_PAYLOAD_BYTES + 1U;',
+        'new': 'frameOut[2] = __VENDOR_PAYLOAD_BYTES;',
+        'fails': ['modes'],
+    },
+    'vendor-long-length-without-code': {
+        'file': 'hardware/common/avi.c',
+        'old': 'frameOut[2] = __VENDOR_PAYLOAD_BYTES;\n',
+        'new': 'frameOut[2] = __VENDOR_PAYLOAD_BYTES + 1U;\n',
+        'fails': ['modes'],
+    },
+    'vendor-ieee-bytes-swapped': {
+        'file': 'hardware/common/avi.c',
+        'old': 'frameOut[4] = __VENDOR_IEEE_BYTE0;\n    frameOut[5] = __VENDOR_IEEE_BYTE1;',
+        'new': 'frameOut[4] = __VENDOR_IEEE_BYTE1;\n    frameOut[5] = __VENDOR_IEEE_BYTE0;',
+        'fails': ['modes'],
+    },
+    'vendor-no-format': {
+        'file': 'hardware/common/avi.c',
+        'old': '        frameOut[7] = __VENDOR_FORMAT_CODE;\n',
+        'new': '',
+        'fails': ['modes'],
+    },
+    'vendor-code-always-one': {
+        'file': 'hardware/common/avi.c',
+        'old': 'frameOut[8] = timing->HdmiVideoCode;',
+        'new': 'frameOut[8] = 1U;',
+        'fails': ['modes'],
+    },
+    'packet-word-bytes-shifted': {
+        'file': 'hardware/common/avi.c',
+        'old': '&bytes[(word / 2U) * 7U]',
+        'new': '&bytes[(word / 2U) * 8U]',
+        'fails': ['modes'],
+    },
+    'hsm-without-margin': {
+        'file': 'hardware/common/mode.c',
+        'old': '(tmdsRateHz / 100ULL) * 101ULL',
+        'new': 'tmdsRateHz',
+        'fails': ['modes'],
+    },
+    'bvb-faster-at-297-mhz': {
+        'file': 'hardware/common/mode.c',
+        'old': 'tmdsRateHz > 297000000ULL',
+        'new': 'tmdsRateHz >= 297000000ULL',
+        'fails': ['modes'],
+    },
+    'bvb-slow-above-148-mhz': {
+        'file': 'hardware/common/mode.c',
+        'old': 'tmdsRateHz > 148500000ULL',
+        'new': 'tmdsRateHz > 297000000ULL',
+        'fails': ['modes'],
+    },
+    'stop-two-frames': {
+        'file': 'hardware/common/mode.c',
+        'old': '__VIDEO_STOP_FRAMES 3U',
+        'new': '__VIDEO_STOP_FRAMES 2U',
+        'fails': ['modes'],
+    },
+    'stop-without-minimum': {
+        'file': 'hardware/common/mode.c',
+        'old': 'return timeout > __VIDEO_STOP_MIN_US ? (uint32_t)timeout : __VIDEO_STOP_MIN_US;',
+        'new': 'return (uint32_t)timeout;',
+        'fails': ['modes'],
+    },
+    'stop-minimum-only': {
+        'file': 'hardware/common/mode.c',
+        'old': 'return timeout > __VIDEO_STOP_MIN_US ? (uint32_t)timeout : __VIDEO_STOP_MIN_US;',
+        'new': '(void)timeout;\n    return __VIDEO_STOP_MIN_US;',
+        'fails': ['modes'],
+    },
+    'frames-no-default-rate': {
+        'file': 'hardware/common/mode.c',
+        'old': 'refreshMillihertz = __DEFAULT_REFRESH_MILLIHERTZ;',
+        'new': 'refreshMillihertz = 30000U;',
+        'fails': ['modes'],
+    },
+    'hdmi5-row-end-exclusive': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'tmdsHz <= g_laneRows[i].MaxHz',
+        'new': 'tmdsHz < g_laneRows[i].MaxHz',
+        'fails': ['modes'],
+    },
+    'hdmi5-last-row-for-all': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '    return NULL;\n}',
+        'new': '    return &g_laneRows[sizeof(g_laneRows) / sizeof(g_laneRows[0]) - 1U];\n}',
+        'fails': ['modes'],
+    },
+    'hdmi5-packets-off-for-each': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'config & ~slotBit)',
+        'new': 'HDMI5_RAM_PACKET_ENABLE)',
+        'fails': ['modes'],
+    },
+    'hdmi5-own-bit-not-cleared': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, config & ~slotBit)',
+        'new': 'false',
+        'fails': ['modes'],
+    },
+    'hdmi5-packets-not-switched-off': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, HDMI5_RAM_PACKET_ENABLE)) {\n        return __Failed(hw, "packet switch off"',
+        'new': 'false) {\n        return __Failed(hw, "packet switch off"',
+        'fails': ['modes'],
+    },
+    'hdmi5-rest-of-slot-kept': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'word < BCM_DISPLAY_HDMI_PACKET_STRIDE / sizeof(uint32_t)',
+        'new': 'word < 6U',
+        'fails': ['modes'],
+    },
+    'hdmi5-packet-in-avi-slot': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'offset = slot * BCM_DISPLAY_HDMI_PACKET_STRIDE',
+        'new': 'offset = BCM_DISPLAY_AVI_PACKET_ID * BCM_DISPLAY_HDMI_PACKET_STRIDE',
+        'fails': ['modes'],
+    },
+    'hdmi5-wait-for-avi-bit': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '(status & slotBit) != 0',
+        'new': '(status & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0',
+        'fails': ['modes'],
+    },
+    'hdmi5-no-idle-wait': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '    status = __WaitForPacket(hw, name, slotBit, false, &reached);',
+        'new': '    reached = true;\n    status = OS_EOK;',
+        'fails': ['modes'],
+    },
+    'hdmi5-vendor-not-asked': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': ' || !mode->VendorPacket) {',
+        'new': ') {',
+        'fails': ['modes'],
+    },
+    'hdmi5-vendor-never': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '!mode->VendorPacket) {',
+        'new': 'true) {',
+        'fails': ['modes'],
+    },
+    'hdmi5-dvi-gets-packets': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'mode->Signal != BcmDisplaySignalHdmi',
+        'new': 'false',
+        'fails': ['modes'],
+    },
+    'hdmi5-dvi-keeps-mode-bit': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'sched &= ~HDMI5_SCHED_MODE_HDMI;',
+        'new': '(void)sched;',
+        'fails': ['modes'],
+    },
+    'hdmi5-dvi-waits-for-active': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '((sched & HDMI5_SCHED_HDMI_ACTIVE) != 0) == hdmi',
+        'new': '(sched & HDMI5_SCHED_HDMI_ACTIVE) != 0',
+        'fails': ['modes'],
+    },
+    'hdmi5-sync-polarity-swapped': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '!mode->Timing.VSyncPositive',
+        'new': '!mode->Timing.HSyncPositive',
+        'fails': ['modes'],
+    },
+    'bcm2711-refresh-not-kept': {
+        'file': 'hardware/bcm2711/backend.c',
+        'old': '    hw->RefreshMillihertz = timing->RefreshMillihertz;\n',
+        'new': '',
+        'fails': ['modes'],
+    },
+    'bcm2711-refused-clock-ignored': {
+        'file': 'hardware/bcm2711/backend.c',
+        'old': '    status = __RaiseClocks(hw, timing);\n    if (status != OS_EOK) {',
+        'new': '    status = __RaiseClocks(hw, timing);\n    if (false) {',
+        'fails': ['modes'],
+    },
+    'pv2-fixed-stop-time': {
+        'file': 'hardware/bcm2711/pv2.c',
+        'old': 'BcmDisplayVideoStopTimeoutUs(hw->RefreshMillihertz)',
+        'new': '50000U',
+        'fails': ['modes'],
+    },
+    'hdmi6-row-end-exclusive': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'tmdsHz <= g_laneRows[i].MaxHz',
+        'new': 'tmdsHz < g_laneRows[i].MaxHz',
+        'fails': ['modes'],
+    },
+    'hdmi6-last-row-for-all': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '    return NULL;\n}',
+        'new': '    return &g_laneRows[sizeof(g_laneRows) / sizeof(g_laneRows[0]) - 1U];\n}',
+        'fails': ['modes'],
+    },
+    'hdmi6-packets-off-for-each': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'config & ~slotBit)',
+        'new': 'HDMI6_RAM_PACKET_ENABLE)',
+        'fails': ['modes'],
+    },
+    'hdmi6-own-bit-not-cleared': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI6_RAM_PACKET_CONFIG, config & ~slotBit)',
+        'new': 'false',
+        'fails': ['modes'],
+    },
+    'hdmi6-packets-not-switched-off': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI6_RAM_PACKET_CONFIG, HDMI6_RAM_PACKET_ENABLE)) {\n        return __Failed(hw, "packet switch off"',
+        'new': 'false) {\n        return __Failed(hw, "packet switch off"',
+        'fails': ['modes'],
+    },
+    'hdmi6-rest-of-slot-kept': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'word < BCM_DISPLAY_HDMI_PACKET_STRIDE / sizeof(uint32_t)',
+        'new': 'word < 6U',
+        'fails': ['modes'],
+    },
+    'hdmi6-packet-in-avi-slot': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'offset = slot * BCM_DISPLAY_HDMI_PACKET_STRIDE',
+        'new': 'offset = BCM_DISPLAY_AVI_PACKET_ID * BCM_DISPLAY_HDMI_PACKET_STRIDE',
+        'fails': ['modes'],
+    },
+    'hdmi6-wait-for-avi-bit': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '(status & slotBit) != 0',
+        'new': '(status & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0',
+        'fails': ['modes'],
+    },
+    'hdmi6-no-idle-wait': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '    status = __WaitForPacket(hw, name, slotBit, false, &reached);',
+        'new': '    reached = true;\n    status = OS_EOK;',
+        'fails': ['modes'],
+    },
+    'hdmi6-vendor-not-asked': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': ' || !mode->VendorPacket) {',
+        'new': ') {',
+        'fails': ['modes'],
+    },
+    'hdmi6-vendor-never': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '!mode->VendorPacket) {',
+        'new': 'true) {',
+        'fails': ['modes'],
+    },
+    'hdmi6-dvi-gets-packets': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'mode->Signal != BcmDisplaySignalHdmi',
+        'new': 'false',
+        'fails': ['modes'],
+    },
+    'hdmi6-dvi-keeps-mode-bit': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'sched &= ~HDMI6_SCHED_MODE_HDMI;',
+        'new': '(void)sched;',
+        'fails': ['modes'],
+    },
+    'hdmi6-dvi-waits-for-active': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '((sched & HDMI6_SCHED_HDMI_ACTIVE) != 0) == hdmi',
+        'new': '(sched & HDMI6_SCHED_HDMI_ACTIVE) != 0',
+        'fails': ['modes'],
+    },
+    'hdmi6-sync-polarity-swapped': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '!mode->Timing.VSyncPositive',
+        'new': '!mode->Timing.HSyncPositive',
+        'fails': ['modes'],
+    },
+    'bcm2712-refresh-not-kept': {
+        'file': 'hardware/bcm2712/backend.c',
+        'old': '    hw->RefreshMillihertz = timing->RefreshMillihertz;\n',
+        'new': '',
+        'fails': ['modes'],
+    },
+    'bcm2712-refused-clock-ignored': {
+        'file': 'hardware/bcm2712/backend.c',
+        'old': '    status = __RaiseClocks(hw, timing);\n    if (status != OS_EOK) {',
+        'new': '    status = __RaiseClocks(hw, timing);\n    if (false) {',
+        'fails': ['modes'],
+    },
+    'pv0-fixed-stop-time': {
+        'file': 'hardware/bcm2712/pv0.c',
+        'old': 'BcmDisplayVideoStopTimeoutUs(hw->RefreshMillihertz)',
+        'new': '50000U',
+        'fails': ['modes'],
+    },
+    'hdmi5-297-mhz-data-lanes': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '{ 0x2U, 0x0DU, 0x12U, 0x1U }',
+        'new': '{ 0x0U, 0x0FU, 0x12U, 0x1U }',
+        'fails': ['modes'],
+    },
+    'hdmi5-297-mhz-clock-lane': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '{ 0x0U, 0x0CU, 0x18U, 0xFU }',
+        'new': '{ 0x0U, 0x0CU, 0x18U, 0x3U }',
+        'fails': ['modes'],
+    },
+    'hdmi5-250-mhz-data-lanes': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '{ 0x0U, 0x0FU, 0x12U, 0x1U }',
+        'new': '{ 0x0U, 0x09U, 0x12U, 0x0U }',
+        'fails': ['modes'],
+    },
+    'hdmi5-vco-select': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'vco > 4500000000ULL',
+        'new': 'vco > 5000000000ULL',
+        'fails': ['modes'],
+    },
+    'hdmi5-charge-pump': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': 'vcoFreq < 3700000000ULL ? 0x1CU',
+        'new': 'vcoFreq < 3800000000ULL ? 0x1CU',
+        'fails': ['modes'],
+    },
+    'hdmi5-pll-reset-early': {
+        'file': 'hardware/bcm2711/hdmi5.c',
+        'old': '    reg |= HDMI5_PHY_RST_PLL_RESETB | HDMI5_PHY_RST_PLLDIV_RESETB;',
+        'new': '    reg |= HDMI5_PHY_RST_PLL_RESETB;',
+        'fails': ['modes'],
+    },
+    'hdmi6-297-mhz-term': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '            .TermCtl = 1U,\n            .ExtCurrentSrcEn = 1U,\n            .IntCurrentSrcEn = 1U\n',
+        'new': '            .ExtCurrentSrcEn = 1U,\n            .IntCurrentSrcEn = 1U\n',
+        'fails': ['modes'],
+    },
+    'hdmi6-297-mhz-clock-lane-half-swing': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': '            .IntCurrentSrcEn = 1U,\n            .IntCurrentSrcHsEn = 1U\n',
+        'new': '            .IntCurrentSrcEn = 1U\n',
+        'fails': ['modes'],
+    },
+    'hdmi6-clock-lane-as-data': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'HDMI6_PHY_CTL_CK, __LaneWord(&lanes->Clock)',
+        'new': 'HDMI6_PHY_CTL_CK, __LaneWord(&lanes->Data)',
+        'fails': ['modes'],
+    },
+    'hdmi6-lane-field-shift': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'lane->IntCurrentSrcEn << HDMI6_PHY_LANE_INT_CURRENT_SRC_EN_SHIFT',
+        'new': 'lane->IntCurrentSrcEn << HDMI6_PHY_LANE_EXT_CURRENT_SRC_HS_EN_SHIFT',
+        'fails': ['modes'],
+    },
+    'hdmi6-lowest-divider': {
+        'file': 'hardware/bcm2712/hdmi6.c',
+        'old': 'div = minDiv + (maxDiv - minDiv) / 2U;',
+        'new': '(void)maxDiv;\n    div = minDiv;',
+        'fails': ['modes'],
+    },
+    'pv2-full-back-porch': {
+        'file': 'hardware/bcm2711/pv2.c',
+        'old': '(mode->HBackPorch / PV2_PIXELS_PER_CLOCK) << 16',
+        'new': 'mode->HBackPorch << 16',
+        'fails': ['modes'],
+    },
+    'service-active-mode-not-kept': {
+        'file': 'module/service.c',
+        'old': '    device->Output.ActiveMode = mode.Timing;\n',
+        'new': '',
+        'fails': ['module'],
+    },
+    'service-active-mode-not-cleared': {
+        'file': 'module/service.c',
+        'old': '    outState->ActiveMode = (struct BcmDisplayTiming) { 0 };\n',
+        'new': '',
+        'fails': ['module'],
+    },
+    'service-start-keeps-old-mode': {
+        'file': 'module/service.c',
+        'old': '    device->Output.ActiveMode = (struct BcmDisplayTiming) { 0 };\n',
+        'new': '',
+        'fails': ['module'],
+    },
+    'service-mode-as-dvi': {
+        'file': 'module/service.c',
+        'old': '.Signal = BcmDisplaySignalHdmi',
+        'new': '.Signal = BcmDisplaySignalDvi',
+        'fails': ['module'],
+    },
+    'service-mode-vendor-packet': {
+        'file': 'module/service.c',
+        'old': '.VendorPacket = false',
+        'new': '.VendorPacket = true',
+        'fails': ['module'],
+    },
+    'service-times-of-60-hz': {
+        'file': 'module/service.c',
+        'old': 'BcmDisplayFramesToUs(device->Output.ActiveMode.RefreshMillihertz, frames)',
+        'new': 'BcmDisplayFramesToUs(60000U, frames)',
+        'fails': ['module'],
+    },
+    'image-limit-16-mib': {
+        'file': 'hardware/include/bcm_display/hardware.h',
+        'old': '(32ULL * 1024ULL * 1024ULL)',
+        'new': '(16ULL * 1024ULL * 1024ULL)',
+        'fails': ['storage'],
+    },
+    'image-limit-64-mib': {
+        'file': 'hardware/include/bcm_display/hardware.h',
+        'old': '(32ULL * 1024ULL * 1024ULL)',
+        'new': '(64ULL * 1024ULL * 1024ULL)',
+        'fails': ['storage'],
+    },
 }
 
 
@@ -1704,11 +2156,13 @@ def build_and_run(trees: dict[str, Path], work_dir: Path, clang: str, gen_dir: P
     bcm_dir = trees['bcm-display']
     handle_dir = trees['session-handle']
     incs = include_flags(bcm_dir, handle_dir)
-    module_srcs = [str(bcm_dir / s) for s in MODULE_SOURCES] + [str(handle_dir / 'service.c')]
+    module_srcs = [str(bcm_dir / s) for s in MODULE_SOURCES] + [
+        str(bcm_dir / 'hardware/common/mode.c'), str(handle_dir / 'service.c')]
     hw_srcs = [str(bcm_dir / s) for s in HW_SOURCES]
     targets = {
         'bcm2711': hw_srcs + [str(HERE / 'reg_model.c'), str(HERE / 'bcm2711_test.c')],
         'bcm2712': hw_srcs + [str(HERE / 'reg_model.c'), str(HERE / 'bcm2712_test.c')],
+        'modes': hw_srcs + [str(HERE / 'reg_model.c'), str(HERE / 'modes_test.c')],
         'storage': [str(bcm_dir / 'module/storage.c'), str(HERE / 'storage_test.c')],
         'module': module_srcs + [str(HERE / 'module_host.c'), str(HERE / 'module_test.c')],
         'render': module_srcs + [str(HERE / 'module_host.c'), str(HERE / 'render_test.c')],

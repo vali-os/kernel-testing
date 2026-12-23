@@ -40,7 +40,7 @@ TESTS = {
         'define': 'SOCKET_MANAGER_SOURCE',
         'included': SOCKETS / 'manager.c',
         'others': [SOCKETS / name for name in ('socket.c', 'domains/domains.c', 'domains/local.c',
-                                               'domains/internet.c', 'domains/bt.c', 'domains/unspec.c')] +
+                                               'domains/internet.c')] +
                   [FAKE, ROOT / 'librt/libos/error_codes.c'] + LIBDS,
         'passed': 'Socket manager: subscriptions, Internet events, waiting destroys, bind replies and pairs passed',
     },

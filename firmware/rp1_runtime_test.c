@@ -101,9 +101,9 @@ PciDeviceWrite(struct PciDevice* device, size_t offset, uint32_t value, size_t w
 }
 
 oserr_t
-Rp1GetDmaDescription(const struct PciDevice* device, uint32_t node, struct PciDmaDescription* dma)
+PciHostGetDmaDescription(PciHost_t* host, struct PciDmaDescription* dma)
 {
-    CHECK(device == &g_device && node == 123);
+    CHECK(host == &g_host);
     memset(dma, 0, sizeof(*dma));
     dma->Host.HostId = 77;
     dma->Map.Count = 1;

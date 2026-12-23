@@ -28,6 +28,11 @@ static struct {
     struct ctt_usb_pipe_result Results[PIPE_RESULTS_MAX];
     uint32_t      ResultCount;
 
+    // Clients the pipe code registered with the server for events.
+    // FailRegistration makes the next registration fail.
+    int      Registrations;
+    bool     FailRegistration;
+
     // Calls of the fake kernel and writes of the endpoint doorbell.
     int      Attaches;
     int      Doorbells;
@@ -104,6 +109,19 @@ ctt_usbhost_event_pipe_results_single(
     return 0;
 }
 
+int
+gracht_server_register_client(
+    const struct gracht_message* message)
+{
+    CHECK(message->client == PIPE_TEST_CLIENT || message->client == PIPE_TEST_CLIENT + 1);
+    if (g_pipeTest.FailRegistration) {
+        g_pipeTest.FailRegistration = false;
+        return -1;
+    }
+    g_pipeTest.Registrations++;
+    return 0;
+}
+
 void
 gracht_server_defer_message(
     struct gracht_message* in,
@@ -156,7 +174,7 @@ __PipeSetup(
     g_pipeControllerDevice.Id = PIPE_TEST_DEVICE;
     controller->Base.Device = &g_pipeControllerDevice;
     controller->Base.Scheduler = &g_pipeScheduler;
-    controller->Base.NextPipeId = 1;
+    atomic_store(&g_nextPipeId, 1);
     controller->DCBaa = g_pipeDcbaa;
     g_pipeScheduler.Settings.Pools[XHCI_TD_POOL].ElementPool = (uint8_t*)g_descriptors;
     g_pipeScheduler.Settings.Pools[XHCI_TD_POOL].ElementAlignedSize = sizeof(g_descriptors[0]);
@@ -381,10 +399,21 @@ __TestPipeOpen(void)
         2048, 128, 0, GrantTokenScopeWrite);
     CHECK(g_pipeTest.OpenStatus == OS_EPERMISSIONS && g_mapCalls == 0);
 
+    // The results go to the client as events, so it must be registered with
+    // the server. Without that the pipe is not opened.
+    g_pipeTest.Opens = 0;
+    g_pipeTest.Registrations = 0;
+    g_pipeTest.FailRegistration = true;
+    __PipeOpenFrom(PIPE_TEST_CLIENT, 1, CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH,
+        PIPE_TEST_SLOT, PIPE_TEST_SLOTS, 0, GrantTokenScopeWrite);
+    CHECK(g_pipeTest.Opens == 1 && g_pipeTest.OpenStatus == OS_EUNKNOWN);
+    CHECK(g_pipeTest.Attaches == 0 && g_mapCalls == 0 && g_cancelController.Base.Pipes.head == NULL);
+
     // A good open: one attach, one mapping per slot and nothing else. The
     // answer names the pipe and the 63 transfers an endpoint ring holds.
     g_pipeTest.Opens = 0;
     CHECK(__PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH) == 1);
+    CHECK(g_pipeTest.Registrations == 1);
     CHECK(g_pipeTest.SlotLimit == XHCI_RING_TRB_COUNT - 1);
     CHECK(g_pipeTest.Attaches == 1 && g_mapCalls == PIPE_TEST_SLOTS && g_maps == maps + PIPE_TEST_SLOTS);
     CHECK(g_beginCalls == 0 && g_descriptorAllocations == 0 && g_pipeTest.Doorbells == 0);
@@ -419,6 +448,12 @@ __TestPipeOpen(void)
     CHECK(g_pipeTest.FlushStatus == OS_ENOENT);
     __PipeClose(1);
     CHECK(g_pipeTest.CloseStatus == OS_ENOENT);
+
+    // An event names its pipe by the ID alone, so an ID is never used a
+    // second time, also not on the same endpoint.
+    CHECK(__PipeOpen(CTT_USB_TRANSFER_DIRECTION_IN, USBSPEED_HIGH) == 2);
+    __PipeClose(2);
+    CHECK(g_pipeTest.CloseStatus == OS_EOK && g_cancelController.Base.Pipes.head == NULL);
     __PipeFixtureTeardown();
     puts("USB pipes: open checks the pool and the slots, maps each slot once, one pipe per endpoint, "
          "one client per pipe passed");

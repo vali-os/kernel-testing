@@ -7,7 +7,6 @@
 
 #include "net_test.h"
 #include "base/packet/packet-private.h"
-#include "base/packet/cursor.h"
 
 #define MODEL_MAX 8192
 
@@ -492,30 +491,27 @@ TestSharingAndWriteRules(void)
     NetPacketStats_t    before;
     NetPacketStats_t    after;
     NetStorage_t*       headerBlock;
+    NetStorage_t*       bodyBlock;
 
     FillPattern(body, sizeof(body), 5);
     FillPattern(header, sizeof(header), 60);
 
-    // A block is writable while its packet is built and read-only once the
-    // packet is sealed.
-    CHECK_OK(NetPacketCreate(context, 0, &payload));
-    CHECK_OK(NetPacketAppendCopy(context, &payload, body, sizeof(body)));
-    CHECK(SliceStorage(context, &payload, 0)->State == NET_STORAGE_WRITABLE);
-    CHECK_OK(NetPacketSeal(context, &payload));
-    CHECK(SliceStorage(context, &payload, 0)->State == NET_STORAGE_READ_ONLY);
-
-    // The frame is a private header plus the shared payload.
-    CHECK_OK(NetPacketCreate(context, 16, &frame));
-    CHECK_OK(NetPacketAppendRange(context, &frame, &payload, 0, sizeof(body)));
+    // The frame has two slices, the header and the payload. Their blocks are
+    // writable while the frame is built.
+    CHECK_OK(NetPacketCreate(context, 0, &frame));
+    CHECK_OK(NetPacketAppendCopy(context, &frame, body, sizeof(body)));
     CHECK_OK(NetPacketPrependCopy(context, &frame, header, sizeof(header)));
     memcpy(expected, header, sizeof(header));
     memcpy(expected + sizeof(header), body, sizeof(body));
     CheckBytes(context, &frame, expected, sizeof(expected));
     headerBlock = SliceStorage(context, &frame, 0);
     CHECK(headerBlock->State == NET_STORAGE_WRITABLE);
-    CHECK(SliceStorage(context, &frame, 1)->State == NET_STORAGE_READ_ONLY);
+    bodyBlock = SliceStorage(context, &frame, 1);
+    CHECK(bodyBlock->State == NET_STORAGE_WRITABLE);
 
-    // The header is private and writable. The shared payload is not.
+    // The test adds a second user to the payload block. The header is still
+    // private and can be written. The shared payload cannot.
+    bodyBlock->References++;
     CHECK_OK(NetPacketWrite(context, &frame, 0, patch, sizeof(patch)));
     memcpy(expected, patch, sizeof(patch));
     CheckBytes(context, &frame, expected, sizeof(expected));
@@ -524,30 +520,26 @@ TestSharingAndWriteRules(void)
     CHECK_STATUS(OS_EPERMISSIONS, NetPacketWrite(context, &frame, 6, patch, sizeof(patch)));
     CheckBytes(context, &frame, expected, sizeof(expected));
     CHECK_STATUS(OS_EBUFFER, NetPacketWrite(context, &frame, sizeof(expected) - 2, patch, sizeof(patch)));
+    bodyBlock->References--;
 
     // A builder is no source, and nothing is changed by trying.
     NetPacketGetStats(context, &before);
-    CHECK_STATUS(OS_EINVALPARAMS, NetPacketAppendRange(context, &frame, &frame, 0, 1));
+    CHECK_STATUS(OS_EINVALPARAMS, NetPacketCloneRange(context, &frame, 0, 1, &payload));
     NetPacketGetStats(context, &after);
     CHECK(memcmp(&before, &after, sizeof(before)) == 0);
 
-    // Sealing freezes the header, so no later write can reach it.
+    // Sealing makes both blocks read-only, so no later write can reach them.
     CHECK_OK(NetPacketSeal(context, &frame));
-    CHECK(headerBlock->State == NET_STORAGE_READ_ONLY);
+    CHECK(headerBlock->State == NET_STORAGE_READ_ONLY && bodyBlock->State == NET_STORAGE_READ_ONLY);
     CHECK_STATUS(OS_EINVALPARAMS, NetPacketWrite(context, &frame, 0, patch, sizeof(patch)));
 
-    // Dropping the frame leaves the payload view intact.
+    // Dropping the frame leaves a view of its payload intact.
+    CHECK_OK(NetPacketCloneRange(context, &frame, sizeof(header), sizeof(body), &payload));
     CHECK_OK(NetPacketRelease(context, &frame));
     CHECK(headerBlock->State == NET_STORAGE_FREE);
-    CHECK(SliceStorage(context, &payload, 0)->State == NET_STORAGE_READ_ONLY);
+    CHECK(bodyBlock->State == NET_STORAGE_READ_ONLY);
     CheckBytes(context, &payload, body, sizeof(body));
-
-    // Appended payload stays read-only, even if its only other user goes away.
-    CHECK_OK(NetPacketCreate(context, 0, &frame));
-    CHECK_OK(NetPacketAppendRange(context, &frame, &payload, 0, sizeof(body)));
     CHECK_OK(NetPacketRelease(context, &payload));
-    CHECK_STATUS(OS_EPERMISSIONS, NetPacketWrite(context, &frame, 0, patch, sizeof(patch)));
-    CHECK_OK(NetPacketRelease(context, &frame));
     CheckPoolsFull(context);
     CHECK_OK(NetPacketContextDestroy(context));
 }
@@ -593,59 +585,16 @@ TestCloneAndReleasePermutations(void)
 }
 
 static void
-TestRepeatedSlices(void)
-{
-    NetPacketConfig_t   config = SmallConfig();
-    NetPacketContext_t* context = NewContext(&config);
-    NetPacketRef_t      payload = NET_PACKET_REF_INVALID;
-    NetPacketRef_t      doubled = NET_PACKET_REF_INVALID;
-    NetPacketRef_t      view = NET_PACKET_REF_INVALID;
-    uint8_t             body[50];
-    uint8_t             expected[150];
-    NetStorage_t*       storage;
-
-    FillPattern(body, sizeof(body), 21);
-    CHECK_OK(NetPacketCreate(context, 0, &payload));
-    CHECK_OK(NetPacketAppendCopy(context, &payload, body, sizeof(body)));
-    CHECK_OK(NetPacketSeal(context, &payload));
-
-    // Three slices of one block, two of them overlapping the same bytes.
-    CHECK_OK(NetPacketCreate(context, 0, &doubled));
-    CHECK_OK(NetPacketAppendRange(context, &doubled, &payload, 0, 50));
-    CHECK_OK(NetPacketAppendRange(context, &doubled, &payload, 0, 50));
-    CHECK_OK(NetPacketAppendRange(context, &doubled, &payload, 25, 25));
-    CHECK_OK(NetPacketSeal(context, &doubled));
-    memcpy(expected, body, 50);
-    memcpy(expected + 50, body, 50);
-    memcpy(expected + 100, body + 25, 25);
-    CheckBytes(context, &doubled, expected, 125);
-
-    storage = &context->Storage[context->Packets[payload.Slot].Slices[0].Storage];
-    CHECK(storage->References == 4);
-
-    CHECK_OK(NetPacketCloneRange(context, &doubled, 40, 80, &view));
-    CHECK(storage->References == 7);
-    CHECK_OK(NetPacketRelease(context, &doubled));
-    CHECK(storage->References == 4);
-    CHECK_OK(NetPacketRelease(context, &view));
-    CHECK_OK(NetPacketRelease(context, &payload));
-    CheckPoolsFull(context);
-    CHECK_OK(NetPacketContextDestroy(context));
-}
-
-static void
 TestExternalStorage(void)
 {
     NetPacketConfig_t   config = SmallConfig();
     NetPacketContext_t* context = NewContext(&config);
     NetPacketRef_t      imported = NET_PACKET_REF_INVALID;
     NetPacketRef_t      clone = NET_PACKET_REF_INVALID;
-    NetPacketRef_t      builder = NET_PACKET_REF_INVALID;
     NetStorageReturn_t  ret;
     NetStorageReturn_t  second;
     NetStorage_t*       record;
     uint8_t             frame[128];
-    uint8_t             patch = 1;
     uint64_t            deadline;
 
     FillPattern(frame, sizeof(frame), 40);
@@ -661,12 +610,6 @@ TestExternalStorage(void)
     CheckBytes(context, &imported, frame, sizeof(frame));
     CHECK_OK(NetPacketCloneRange(context, &imported, 10, 20, &clone));
     CheckBytes(context, &clone, frame + 10, 20);
-
-    // External bytes are never writable, even through a builder.
-    CHECK_OK(NetPacketCreate(context, 0, &builder));
-    CHECK_OK(NetPacketAppendRange(context, &builder, &imported, 0, 16));
-    CHECK_STATUS(OS_EPERMISSIONS, NetPacketWrite(context, &builder, 0, &patch, 1));
-    CHECK_OK(NetPacketRelease(context, &builder));
 
     // Nothing is returned while a view exists. The record stays charged.
     CHECK_OK(NetPacketRelease(context, &imported));
@@ -835,26 +778,23 @@ TestSliceLimit(void)
 {
     NetPacketConfig_t   config = SmallConfig();
     NetPacketContext_t* context;
-    NetPacketRef_t      payload = NET_PACKET_REF_INVALID;
     NetPacketRef_t      builder = NET_PACKET_REF_INVALID;
-    uint8_t             body[32];
-    uint8_t             expected[32 * NET_PACKET_MAX_SLICES];
+    uint8_t             body[64];
+    uint8_t             expected[64 * NET_PACKET_MAX_SLICES];
     uint32_t            i;
 
     config.MaxPackets = 4;
     context = NewContext(&config);
     FillPattern(body, sizeof(body), 1);
-    CHECK_OK(NetPacketCreate(context, 0, &payload));
-    CHECK_OK(NetPacketAppendCopy(context, &payload, body, sizeof(body)));
-    CHECK_OK(NetPacketSeal(context, &payload));
 
+    // Each append fills one of the smallest blocks, so each adds a slice.
     CHECK_OK(NetPacketCreate(context, 0, &builder));
     for (i = 0; i < NET_PACKET_MAX_SLICES; i++) {
-        CHECK_OK(NetPacketAppendRange(context, &builder, &payload, 0, sizeof(body)));
+        CHECK_OK(NetPacketAppendCopy(context, &builder, body, sizeof(body)));
         memcpy(expected + i * sizeof(body), body, sizeof(body));
     }
+    CHECK(context->Packets[builder.Slot].SliceCount == NET_PACKET_MAX_SLICES);
     // The ninth slice is a resource limit and changes nothing.
-    CHECK_STATUS(OS_EBUFFER, NetPacketAppendRange(context, &builder, &payload, 0, sizeof(body)));
     CHECK_STATUS(OS_EBUFFER, NetPacketPrependCopy(context, &builder, body, 4));
     CHECK_STATUS(OS_EBUFFER, NetPacketAppendCopy(context, &builder, body, 4));
     CheckBytes(context, &builder, expected, sizeof(expected));
@@ -869,7 +809,6 @@ TestSliceLimit(void)
         CHECK_OK(NetPacketRelease(context, &compact));
     }
     CHECK_OK(NetPacketRelease(context, &builder));
-    CHECK_OK(NetPacketRelease(context, &payload));
     CheckPoolsFull(context);
     CHECK_OK(NetPacketContextDestroy(context));
 }
@@ -1076,7 +1015,6 @@ TestMetadataClone(void)
     CHECK_OK(NetPacketSeal(context, &source));
     CHECK_OK(NetPacketSetOrigin(context, &source, &binding, false, 99, NET_LINK_FRAMING_ETHERNET));
     CHECK_OK(NetPacketSetLayer(context, &source, NET_PACKET_LAYER_NETWORK, 14, 46));
-    CHECK_OK(NetPacketSetChecksum(context, &source, NET_PACKET_LAYER_NETWORK, NET_CHECKSUM_GOOD, 14, 20, 4));
     CHECK_STATUS(OS_EBUFFER, NetPacketSetLayer(context, &source, NET_PACKET_LAYER_LINK, 50, 11));
     CHECK_STATUS(OS_EINVALPARAMS, NetPacketSetLayer(context, &source, NET_PACKET_LAYER_COUNT, 0, 1));
 
@@ -1086,7 +1024,6 @@ TestMetadataClone(void)
     CHECK_OK(NetPacketCloneRange(context, &source, 0, 60, &full));
     CHECK_OK(NetPacketGetMetadata(context, &full, &metadata));
     CHECK(metadata.Layers[NET_PACKET_LAYER_NETWORK].Valid);
-    CHECK(metadata.Checksums[NET_PACKET_LAYER_NETWORK].Verdict == NET_CHECKSUM_GOOD);
 
     CHECK_OK(NetPacketCloneRange(context, &source, 14, 46, &part));
     CHECK_OK(NetPacketGetMetadata(context, &part, &metadata));
@@ -1122,8 +1059,6 @@ TestMetadataNeedsSealedPacket(void)
     CHECK_OK(NetPacketCreate(context, 16, &ref));
     CHECK_OK(NetPacketAppendCopy(context, &ref, body, sizeof(body)));
     CHECK_STATUS(OS_EINVALPARAMS, NetPacketSetLayer(context, &ref, NET_PACKET_LAYER_NETWORK, 0, 20));
-    CHECK_STATUS(OS_EINVALPARAMS,
-                 NetPacketSetChecksum(context, &ref, NET_PACKET_LAYER_NETWORK, NET_CHECKSUM_GOOD, 0, 20, 4));
     CHECK_OK(NetPacketWrite(context, &ref, 0, body, 4));
     CHECK_OK(NetPacketPrependCopy(context, &ref, header, sizeof(header)));
     CHECK_OK(NetPacketSeal(context, &ref));
@@ -1210,7 +1145,7 @@ RunFuzz(
     };
     NetPacketContext_t* context = NewContext(&config);
     ModelPacket_t*      model = calloc(MODEL_SLOTS, sizeof(ModelPacket_t));
-    uint8_t             scratch[700];
+    uint8_t             scratch[1200]; // MaxPacketBytes, as a write can cover a whole packet.
     uint64_t            state = seed;
     uint32_t            step;
     uint32_t            i;
@@ -1230,7 +1165,7 @@ RunFuzz(
         oserr_t        status;
 
         FillPattern(scratch, sizeof(scratch), (uint8_t)NetTestRandom(&state));
-        switch (NetTestRandom(&state) % 9) {
+        switch (NetTestRandom(&state) % 8) {
             case 0: // create
                 if (!NetPacketRefIsValid(&m->Ref)) {
                     status = NetPacketCreate(context, NetTestRandom(&state) % 100, &m->Ref);
@@ -1269,12 +1204,8 @@ RunFuzz(
                 if (NetPacketRefIsValid(&m->Ref) && !m->Sealed && m->Length != 0) {
                     offset = NetTestRandom(&state) % m->Length;
                     length = 1 + NetTestRandom(&state) % (m->Length - offset);
-                    status = NetPacketWrite(context, &m->Ref, offset, scratch, length);
-                    if (status == OS_EOK) {
-                        memcpy(m->Bytes + offset, scratch, length);
-                    } else {
-                        CHECK(status == OS_EPERMISSIONS);
-                    }
+                    CHECK_OK(NetPacketWrite(context, &m->Ref, offset, scratch, length));
+                    memcpy(m->Bytes + offset, scratch, length);
                 }
                 break;
             case 4: // seal
@@ -1297,21 +1228,7 @@ RunFuzz(
                     }
                 }
                 break;
-            case 6: // append a range of a sealed packet by reference
-                if (NetPacketRefIsValid(&m->Ref) && !m->Sealed &&
-                    NetPacketRefIsValid(&o->Ref) && o->Sealed) {
-                    offset = NetTestRandom(&state) % (o->Length + 1);
-                    length = NetTestRandom(&state) % (o->Length - offset + 1);
-                    status = NetPacketAppendRange(context, &m->Ref, &o->Ref, offset, length);
-                    if (status == OS_EOK) {
-                        memcpy(m->Bytes + m->Length, o->Bytes + offset, length);
-                        m->Length += length;
-                    } else {
-                        CHECK(status == OS_EBUFFER);
-                    }
-                }
-                break;
-            case 7: // copy a range of a sealed packet into a new builder
+            case 6: // copy a range of a sealed packet into a new builder
                 if (NetPacketRefIsValid(&o->Ref) && o->Sealed && !NetPacketRefIsValid(&m->Ref)) {
                     offset = NetTestRandom(&state) % (o->Length + 1);
                     length = NetTestRandom(&state) % (o->Length - offset + 1);
@@ -1394,7 +1311,6 @@ main(void)
     TestPrependClassFallback();
     TestSharingAndWriteRules();
     TestCloneAndReleasePermutations();
-    TestRepeatedSlices();
     TestExternalStorage();
     TestExhaustion();
     TestAllocationFailurePoints();

@@ -210,6 +210,9 @@ enum {
 
 typedef struct FakeWork {
     uint64_t Now;
+    // How often the scheduler read the clock, and the time it got last.
+    uint32_t ClockReads;
+    uint64_t LastRead;
     // Items waiting for each class, and the order items ran in.
     uint32_t Pending[WORK_COUNT];
     int      Log[256];
@@ -230,7 +233,11 @@ static uint64_t
 FakeNow(
     void* context)
 {
-    return ((FakeWork_t*)context)->Now;
+    FakeWork_t* work = context;
+
+    work->ClockReads++;
+    work->LastRead = work->Now;
+    return work->Now;
 }
 
 static bool
@@ -239,6 +246,9 @@ FakeHasWork(
     uint64_t now)
 {
     FakeSource_t* source = context;
+
+    // Every callback gets the last time that the scheduler read.
+    CHECK(now == source->Work->LastRead);
     return source->Work->Pending[source->Class] != 0;
 }
 
@@ -250,6 +260,7 @@ FakeRunOne(
     FakeSource_t* source = context;
     FakeWork_t*   work = source->Work;
 
+    CHECK(now == work->LastRead);
     CHECK(work->Pending[source->Class] != 0);
     if (!work->Refill[source->Class]) {
         work->Pending[source->Class]--;
@@ -458,6 +469,113 @@ TestPassIsBoundedByItsBudget(void)
     CHECK(result.MoreWork);
 }
 
+// The clock is read once per round. The number of sources, the number of items
+// and the check for more work at the end do not add reads.
+static void
+TestClockIsReadOncePerRound(void)
+{
+    NetScheduler_t           scheduler;
+    NetSchedulerPassResult_t result;
+    FakeWork_t               work = { .Cost = 1 };
+    FakeSource_t             sources[WORK_COUNT];
+    uint32_t                 c;
+
+    // A pass without work ends after its first round.
+    SetupScheduler(&scheduler, &work, sources, 100, 100, 1000);
+    NetSchedulerRunPass(&scheduler, &result);
+    CHECK(result.TotalItems == 0 && !result.MoreWork);
+    CHECK(work.ClockReads == 1);
+
+    // One item makes a second round, which finds nothing.
+    work.ClockReads = 0;
+    work.Pending[WORK_INGRESS] = 1;
+    NetSchedulerRunPass(&scheduler, &result);
+    CHECK(result.TotalItems == 1 && !result.MoreWork);
+    CHECK(work.ClockReads == 2);
+
+    // Every source is ready in three rounds, and the fourth finds nothing.
+    work.ClockReads = 0;
+    for (c = 0; c < WORK_COUNT; c++) {
+        work.Pending[c] = 3;
+    }
+    NetSchedulerRunPass(&scheduler, &result);
+    CHECK(result.TotalItems == 3 * WORK_COUNT && !result.MoreWork);
+    CHECK(work.ClockReads == 4);
+
+    // The first round uses up the item limit, so no other round starts and the
+    // clock is not read for one.
+    SetupScheduler(&scheduler, &work, sources, 100, WORK_COUNT, 1000);
+    work.ClockReads = 0;
+    for (c = 0; c < WORK_COUNT; c++) {
+        work.Pending[c] = 3;
+    }
+    NetSchedulerRunPass(&scheduler, &result);
+    CHECK(result.TotalItems == WORK_COUNT && result.MoreWork);
+    CHECK(work.ClockReads == 1);
+
+    // The item limit is still checked before every item, so it can stop a
+    // round after its second item.
+    SetupScheduler(&scheduler, &work, sources, 100, WORK_COUNT + 2, 1000);
+    work.ClockReads = 0;
+    for (c = 0; c < WORK_COUNT; c++) {
+        work.Pending[c] = 3;
+    }
+    NetSchedulerRunPass(&scheduler, &result);
+    CHECK(result.TotalItems == WORK_COUNT + 2 && result.MoreWork);
+    CHECK(work.ClockReads == 2);
+}
+
+// The time budget is checked between rounds and never within one. One item
+// costs 10 in every case, and all classes are ready.
+static void
+TestTimeBudgetIsCheckedBetweenRounds(void)
+{
+    NetScheduler_t           scheduler;
+    NetSchedulerPassResult_t result;
+    FakeWork_t               work = { .Cost = 10 };
+    FakeSource_t             sources[WORK_COUNT];
+    uint32_t                 c;
+
+    // The budget runs out at the first item of the second round. That round
+    // still serves every class, and there is no third round.
+    SetupScheduler(&scheduler, &work, sources, 100, 1000, WORK_COUNT * 10 + 5);
+    for (c = 0; c < WORK_COUNT; c++) {
+        work.Pending[c] = 50;
+    }
+    NetSchedulerRunPass(&scheduler, &result);
+    for (c = 0; c < WORK_COUNT; c++) {
+        CHECK(result.Items[c] == 2);
+    }
+    CHECK(result.MoreWork);
+    // The third read is the one that finds the budget used up.
+    CHECK(work.ClockReads == 3);
+
+    // A budget that ends exactly when a round ends allows no further round.
+    SetupScheduler(&scheduler, &work, sources, 100, 1000, WORK_COUNT * 10);
+    NetSchedulerRunPass(&scheduler, &result);
+    CHECK(result.TotalItems == WORK_COUNT);
+
+    // The first item of round zero uses up the whole budget. Every class is
+    // still served once.
+    SetupScheduler(&scheduler, &work, sources, 100, 1000, 1);
+    NetSchedulerRunPass(&scheduler, &result);
+    for (c = 0; c < WORK_COUNT; c++) {
+        CHECK(result.Items[c] == 1);
+    }
+    CHECK(result.MoreWork);
+
+    // A timer that comes due during the second round ends the pass after that
+    // round, long before the budget does.
+    SetupScheduler(&scheduler, &work, sources, 100, 1000, 100000);
+    work.Pending[WORK_TIMER] = 0;
+    work.Deadline[WORK_TIMER] = work.Now + (WORK_COUNT - 1) * 10 + 5;
+    NetSchedulerRunPass(&scheduler, &result);
+    for (c = 0; c < WORK_COUNT; c++) {
+        CHECK(result.Items[c] == (c == WORK_TIMER ? 0 : 2));
+    }
+    CHECK(result.MoreWork);
+}
+
 static void
 TestImmediateTimersAreBounded(void)
 {
@@ -503,6 +621,8 @@ main(void)
     TestPassOrderAndQuotas();
     TestPassBudgets();
     TestPassIsBoundedByItsBudget();
+    TestClockIsReadOncePerRound();
+    TestTimeBudgetIsCheckedBetweenRounds();
     TestImmediateTimersAreBounded();
     TestNextDeadline();
     printf("timer_scheduler_test: ok\n");

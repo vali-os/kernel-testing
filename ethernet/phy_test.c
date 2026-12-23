@@ -12,6 +12,7 @@ struct __PhyModel {
     unsigned Transactions;
     unsigned FailAt;
     unsigned ResetReads;
+    unsigned ResetWrites;
     unsigned BmsrReads;
     unsigned Delay;
     int StuckReset;
@@ -86,6 +87,9 @@ __Write(
             model->Aux[model->AuxSelect] = value;
         }
     } else {
+        if (reg == 0 && (value & 0x8000)) {
+            model->ResetWrites++;
+        }
         model->Registers[reg] = value;
     }
     return OS_EOK;
@@ -239,11 +243,64 @@ __Negotiation(void)
     assert(PhyInitialize(&phy, &bus, &config) == OS_ENOTSUPPORTED);
 }
 
+static void
+__ResetModes(void)
+{
+    PhyConfiguration_t config = {
+        .Address = 1, .Mode = EthernetPhyModeRgmiiRxId
+    };
+    struct __PhyModel model;
+    MdioBus_t bus;
+    PhyDevice_t phy;
+    unsigned transactions;
+    unsigned failure;
+
+    // A configuration that does not name a mode gets one software reset.
+    assert(config.ResetMode == PhyResetModeSoftware);
+    __Initialize(&model, &bus);
+    assert(PhyInitialize(&phy, &bus, &config) == OS_EOK && phy.Ready);
+    assert(model.ResetWrites == 1 && model.ResetReads == 2 && model.Delay == 20000);
+    transactions = model.Transactions;
+
+    // Without a reset, the write, its two reads and the second identification
+    // (two reads) are left out. The delays and the negotiation are still set up.
+    config.ResetMode = PhyResetModeNone;
+    __Initialize(&model, &bus);
+    assert(PhyInitialize(&phy, &bus, &config) == OS_EOK && phy.Ready);
+    assert(phy.Id == 0x600d84a2 && model.ResetWrites == 0 && model.Delay == 0);
+    assert(model.Transactions == transactions - 5);
+    assert((model.Aux[7] & 0x100) && !(model.Shadows[3] & 0x200));
+    assert(model.Registers[4] == 0x1e1 && model.Registers[9] == 0x200 && model.Registers[0] == 0x1200);
+
+    // Every failed access still ends the setup.
+    transactions = model.Transactions;
+    for (failure = 1; failure <= transactions; failure++) {
+        __Initialize(&model, &bus);
+        model.FailAt = failure;
+        assert(PhyInitialize(&phy, &bus, &config) != OS_EOK && !phy.Ready);
+    }
+
+    // A PHY without a model-specific setup negotiates as well.
+    __Initialize(&model, &bus);
+    config.Mode = EthernetPhyModeGmii;
+    model.Registers[2] = 0x1234;
+    model.Registers[3] = 0x5678;
+    assert(PhyInitialize(&phy, &bus, &config) == OS_EOK && phy.Ready);
+    assert(model.ResetWrites == 0 && model.Registers[0] == 0x1200);
+
+    // An unknown mode is refused before the PHY is touched.
+    __Initialize(&model, &bus);
+    config.ResetMode = PhyResetModeNone + 1;
+    assert(PhyInitialize(&phy, &bus, &config) == OS_ENOTSUPPORTED && !phy.Ready);
+    assert(model.Transactions == 0);
+}
+
 int
 main(void)
 {
     __Modes();
     __Negotiation();
+    __ResetModes();
     puts("Ethernet PHY tests passed");
     return 0;
 }

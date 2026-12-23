@@ -107,6 +107,7 @@ MockSend(
     _In_ void*               context,
     _In_ const NetAddress_t* destination,
     _In_ uint16_t            destinationPort,
+    _In_ const NetAddress_t* clientAddress,
     _In_ const uint8_t*      data,
     _In_ uint32_t            length,
     _In_ uint64_t            now)
@@ -118,6 +119,14 @@ MockSend(
         return h->SendStatus;
     }
     CHECK(h->SentCount < MAX_SENT && length <= MAX_MESSAGE);
+    // The address that decides the source of the datagram is the ciaddr of
+    // the message, and it has no family when ciaddr is zero.
+    if (memcmp(&data[BOOTP_CIADDR], g_unspecified, 4) == 0) {
+        CHECK(clientAddress->Family == NET_FAMILY_NONE);
+    } else {
+        CHECK(clientAddress->Family == NET_FAMILY_IPV4);
+        CHECK(memcmp(clientAddress->Bytes, &data[BOOTP_CIADDR], 4) == 0);
+    }
     msg = &h->Sent[h->SentCount++];
     msg->Destination = *destination;
     msg->DestinationPort = destinationPort;
@@ -760,22 +769,12 @@ TestIgnoredReplies(void)
     reply.Lease = 0;
     DeliverReply(&h, &reply);
     reply = MakeReply(ACK, 1000);
-    reply.Renew = 60;
-    reply.Rebind = 50;
-    DeliverReply(&h, &reply);
-    reply = MakeReply(ACK, 1000);
-    reply.Rebind = 101;
-    DeliverReply(&h, &reply);
-    reply = MakeReply(ACK, 1000);
     reply.Mask = (const uint8_t[4]) { 255, 0, 255, 0 };
     DeliverReply(&h, &reply);
     reply = MakeReply(ACK, 1000);
     reply.Mask = g_unspecified;
     DeliverReply(&h, &reply);
-    reply = MakeReply(ACK, 1000);
-    reply.Router = g_unspecified;
-    DeliverReply(&h, &reply);
-    CHECK(h.Stats.Dropped[NET_DHCP_DROP_UNUSABLE] == 8);
+    CHECK(h.Stats.Dropped[NET_DHCP_DROP_UNUSABLE] == 5);
     CHECK(h.Client.State == NET_DHCP_STATE_REQUESTING && !h.HasLease);
 }
 
@@ -800,7 +799,7 @@ TestRequestingGivesUpAndNak(void)
     CHECK(h.SentCount == 6 && h.Client.State == NET_DHCP_STATE_SELECTING);
     CheckMessage(&h.Sent[5], g_broadcast, DISCOVER, 1234, true, NULL);
 
-    // NAK in REQUESTING restarts discovery immediately.
+    // NAK in REQUESTING restarts discovery after a second.
     reply = MakeReply(OFFER, 1234);
     DeliverReply(&h, &reply);
     CHECK(h.Client.State == NET_DHCP_STATE_REQUESTING);
@@ -808,6 +807,8 @@ TestRequestingGivesUpAndNak(void)
     reply.Type = NAK;
     reply.Lease = 0;
     DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_INIT && h.SentCount == 7);
+    Advance(&h, SECOND);
     CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.SentCount == 8);
     CheckMessage(&h.Sent[7], g_broadcast, DISCOVER, 77, true, NULL);
     CHECK(h.Stats.NaksReceived == 1);
@@ -888,7 +889,7 @@ TestRenewRebindAndExpiry(void)
     CHECK(h.RemoveCount == 3 && h.Stats.LeasesLost == 1);
     CheckMessage(&h.Sent[0], g_broadcast, DISCOVER, 6666, true, NULL);
 
-    // NAK in RENEWING removes the lease and restarts immediately.
+    // NAK in RENEWING removes the lease at once and restarts after a second.
     reply = MakeReply(OFFER, 6666);
     RunToBound(&h, &reply);
     Advance(&h, h.Client.Lease.RenewAt - h.Now);
@@ -897,9 +898,565 @@ TestRenewRebindAndExpiry(void)
     reply.Lease = 0;
     h.SentCount = 0;
     DeliverReply(&h, &reply);
-    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && !h.HasLease);
+    CHECK(h.Client.State == NET_DHCP_STATE_INIT && !h.HasLease);
     CHECK(h.Stats.LeasesLost == 2 && h.Stats.NaksReceived == 1);
+    CHECK(h.SentCount == 0);
+    Advance(&h, SECOND);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.SentCount == 1);
+}
+
+/**
+ * The check of a lease after the link came back.
+ */
+
+// Gives the client a lease of 1000 seconds that is 10 seconds old, and takes the
+// link down and up again. The client then waits to send its first REQUEST with
+// the transaction ID xid. T1 is at 500, T2 at 875 seconds.
+static void
+RunToLinkCheck(Harness_t* h, uint32_t xid)
+{
+    ReplySpec_t reply = MakeReply(OFFER, 1000);
+
+    InitHarness(h);
+    RunToDiscover(h);
+    reply.Lease = 1000;
+    RunToBound(h, &reply);
+    Advance(h, 10 * SECOND);
+    NetDhcpClientOnLinkDown(&h->Client);
+    CHECK(h->Client.State == NET_DHCP_STATE_BOUND);
+    h->Random = xid;
+    NetDhcpClientOnLinkUp(&h->Client, h->Now);
+    CHECK(h->Client.State == NET_DHCP_STATE_REBOOTING && h->SentCount == 0);
+}
+
+// Goes on from RunToLinkCheck until both REQUESTs stayed without an answer. The
+// random value 1000 keeps the random part of the waits at zero.
+static void
+RunToUnansweredCheck(Harness_t* h)
+{
+    RunToLinkCheck(h, 1000);
+    Advance(h, (1 + 4 + 8) * SECOND);
+    CHECK(h->Client.State == NET_DHCP_STATE_SELECTING && h->SentCount == 3);
+    CHECK(h->HasLease && h->RemoveCount == 0);
+}
+
+static void
+CheckLinkCheckRequest(const SentMessage_t* msg, uint32_t xid)
+{
+    const uint8_t* value;
+    uint8_t        size;
+
+    CheckMessage(msg, g_broadcast, REQUEST, xid, true, NULL);
+    value = FindOption(msg->Bytes, 50, &size);
+    CHECK(value != NULL && size == 4 && memcmp(value, g_offered, 4) == 0);
+    CHECK(FindOption(msg->Bytes, 54, &size) == NULL);
+}
+
+// The REQUEST of the check, and an ACK for the same address.
+static void
+TestLinkCheckKeepsLease(void)
+{
+    Harness_t              h;
+    ReplySpec_t            reply;
+    NetDhcpInterfaceInfo_t info;
+    uint64_t               requestTime;
+
+    RunToLinkCheck(&h, 2000);
+    Advance(&h, SECOND - 1);
+    CHECK(h.SentCount == 0);
+
+    // A late answer to an exchange from before the link went down is not taken.
+    reply = MakeReply(NAK, 1000);
+    DeliverReply(&h, &reply);
+    CHECK(h.HasLease && h.Stats.Dropped[NET_DHCP_DROP_NOT_OURS] == 1);
+
+    Advance(&h, 1);
     CHECK(h.SentCount == 1);
+    CheckLinkCheckRequest(&h.Sent[0], 2000);
+    requestTime = h.Now;
+    NetDhcpClientGetInfo(&h.Client, &info);
+    CHECK(info.State == NET_DHCP_STATE_REBOOTING && memcmp(info.Lease.Address.Bytes, g_offered, 4) == 0);
+    CHECK(h.HasLease && h.RemoveCount == 0);
+
+    // OFFER is not an answer to the check. Any server may answer it.
+    reply = MakeReply(OFFER, 2000);
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_REBOOTING && h.Stats.Dropped[NET_DHCP_DROP_UNEXPECTED] == 1);
+    Advance(&h, SECOND);
+    reply = MakeReply(ACK, 2000);
+    reply.Server = g_otherServer;
+    reply.Lease = 400;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_BOUND);
+    CHECK(h.InstallCount == 1 && h.ExtendCount == 1 && h.RemoveCount == 0);
+    CHECK(h.Client.Lease.ExpiresAt == requestTime + 400 * SECOND);
+    CHECK(h.TimerArmed && h.TimerDeadline == requestTime + 200 * SECOND);
+
+    // An infinite lease is checked as well.
+    InitHarness(&h);
+    RunToDiscover(&h);
+    reply = MakeReply(OFFER, 1000);
+    reply.Lease = 0xFFFFFFFFU;
+    RunToBound(&h, &reply);
+    NetDhcpClientOnLinkDown(&h.Client);
+    CHECK(!h.TimerArmed);
+    NetDhcpClientOnLinkUp(&h.Client, h.Now);
+    Advance(&h, SECOND);
+    CHECK(h.Client.State == NET_DHCP_STATE_REBOOTING && h.SentCount == 1);
+    CheckLinkCheckRequest(&h.Sent[0], 1000);
+    NetDhcpClientOnLinkDown(&h.Client);
+    CHECK(h.Client.State == NET_DHCP_STATE_BOUND && !h.TimerArmed && h.HasLease);
+}
+
+// An ACK for another address replaces the lease. A NAK removes it at once.
+static void
+TestLinkCheckReplacesOrLosesLease(void)
+{
+    static const uint8_t moved[4] = { 10, 0, 2, 99 };
+    Harness_t            h;
+    ReplySpec_t          reply;
+
+    RunToLinkCheck(&h, 2000);
+    Advance(&h, SECOND);
+    reply = MakeReply(ACK, 2000);
+    memcpy(reply.YourAddress, moved, 4);
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_BOUND);
+    CHECK(h.RemoveCount == 1 && h.InstallCount == 2 && h.ExtendCount == 0);
+    CHECK(memcmp(h.InstalledLease.Address.Bytes, moved, 4) == 0);
+    CHECK(h.Stats.LeasesLost == 0);
+
+    RunToLinkCheck(&h, 2000);
+    Advance(&h, SECOND);
+    reply = MakeReply(NAK, 2000);
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_INIT && !h.HasLease && !NetDhcpClientHasLease(&h.Client));
+    CHECK(h.Stats.LeasesLost == 1 && h.Stats.NaksReceived == 1);
+    CHECK(h.TimerArmed && h.TimerDeadline == h.Now + SECOND);
+    h.Random = 3000;
+    Advance(&h, SECOND);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.SentCount == 2);
+    CheckMessage(&h.Sent[1], g_broadcast, DISCOVER, 3000, true, NULL);
+}
+
+// Without an answer the REQUEST goes out twice. DISCOVER follows, and the old
+// lease stays until a new one takes its place.
+static void
+TestLinkCheckWithoutAnswer(void)
+{
+    static const uint8_t   moved[4] = { 192, 168, 1, 7 };
+    static const uint8_t   newServer[4] = { 192, 168, 1, 1 };
+    Harness_t              h;
+    ReplySpec_t            reply;
+    NetDhcpInterfaceInfo_t info;
+    uint64_t               expiresAt;
+
+    // The waits have the usual random part: 2000 makes them a second longer.
+    RunToLinkCheck(&h, 2000);
+    expiresAt = h.Client.Lease.ExpiresAt;
+    Advance(&h, SECOND);
+    CHECK(h.SentCount == 1);
+    Advance(&h, 5 * SECOND - 1);
+    CHECK(h.SentCount == 1);
+    Advance(&h, 1);
+    CHECK(h.SentCount == 2);
+    CheckLinkCheckRequest(&h.Sent[1], 2000);
+    h.Random = 3000;
+    Advance(&h, 9 * SECOND - 1);
+    CHECK(h.SentCount == 2 && h.Client.State == NET_DHCP_STATE_REBOOTING);
+    Advance(&h, 1);
+    CHECK(h.SentCount == 3 && h.Client.State == NET_DHCP_STATE_SELECTING);
+    CheckMessage(&h.Sent[2], g_broadcast, DISCOVER, 3000, true, NULL);
+    CHECK(h.HasLease && h.RemoveCount == 0 && h.Stats.LeasesLost == 0);
+    NetDhcpClientGetInfo(&h.Client, &info);
+    CHECK(info.State == NET_DHCP_STATE_SELECTING && info.Lease.ExpiresAt == expiresAt);
+
+    // An offer that is refused, or whose REQUEST gets no answer, does not touch
+    // the old lease.
+    RunToUnansweredCheck(&h);
+    reply = MakeReply(OFFER, 1000);
+    memcpy(reply.YourAddress, moved, 4);
+    reply.Server = newServer;
+    reply.Router = newServer;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_REQUESTING && h.HasLease);
+    reply.Type = NAK;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_INIT && h.HasLease && h.Stats.LeasesLost == 0);
+    CHECK(h.TimerDeadline == h.Now + SECOND);
+    Advance(&h, SECOND);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.HasLease);
+    reply.Type = OFFER;
+    DeliverReply(&h, &reply);
+    Advance(&h, (4 + 8 + 16 + 32) * SECOND);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.HasLease);
+
+    // A new lease replaces the old one.
+    DeliverReply(&h, &reply);
+    reply.Type = ACK;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_BOUND);
+    CHECK(h.RemoveCount == 1 && h.InstallCount == 2 && h.Stats.LeasesLost == 0);
+    CHECK(memcmp(h.InstalledLease.Address.Bytes, moved, 4) == 0);
+
+    // The same lease again only gets new lifetimes.
+    RunToUnansweredCheck(&h);
+    reply = MakeReply(OFFER, 1000);
+    DeliverReply(&h, &reply);
+    reply.Type = ACK;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_BOUND);
+    CHECK(h.RemoveCount == 0 && h.InstallCount == 1 && h.ExtendCount == 1);
+}
+
+// The old lease ends on time in every state that can still have it, and its T1
+// and T2 start nothing while the client looks for a new lease.
+static void
+TestOldLeaseEnds(void)
+{
+    Harness_t   h;
+    ReplySpec_t reply;
+    uint64_t    expiresAt;
+    uint32_t    i;
+
+    // SELECTING: only DISCOVERs go out at T1 and T2. The lease ends at its time
+    // and not at the next DISCOVER, and a new exchange starts at once.
+    RunToUnansweredCheck(&h);
+    expiresAt = h.Client.Lease.ExpiresAt;
+    h.Random = 500;
+    Advance(&h, expiresAt - h.Now - 1);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.HasLease);
+    for (i = 2; i < h.SentCount; i++) {
+        CheckMessage(&h.Sent[i], g_broadcast, DISCOVER, 1000, true, NULL);
+    }
+    CHECK(h.TimerDeadline == expiresAt);
+    h.SentCount = 0;
+    Advance(&h, 1);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && !h.HasLease && !NetDhcpClientHasLease(&h.Client));
+    CHECK(h.RemoveCount == 1 && h.Stats.LeasesLost == 1 && h.SentCount == 1);
+    CheckMessage(&h.Sent[0], g_broadcast, DISCOVER, 500, true, NULL);
+
+    // The wait before the first REQUEST, the check itself, REQUESTING and the
+    // delay after a NAK.
+    for (i = 0; i < 4; i++) {
+        InitHarness(&h);
+        RunToDiscover(&h);
+        reply = MakeReply(OFFER, 1000);
+        RunToBound(&h, &reply);
+        expiresAt = h.Client.Lease.ExpiresAt;
+        if (i == 0) {
+            Advance(&h, expiresAt - h.Now - SECOND / 2);
+        } else if (i == 1) {
+            Advance(&h, expiresAt - h.Now - 3 * SECOND);
+        } else {
+            Advance(&h, expiresAt - h.Now - 13 * SECOND - SECOND / 2);
+        }
+        NetDhcpClientOnLinkDown(&h.Client);
+        NetDhcpClientOnLinkUp(&h.Client, h.Now);
+        if (i == 1) {
+            Advance(&h, SECOND);
+        } else if (i >= 2) {
+            Advance(&h, 13 * SECOND);
+            CHECK(h.Client.State == NET_DHCP_STATE_SELECTING);
+            reply.Type = OFFER;
+            DeliverReply(&h, &reply);
+        }
+        if (i == 3) {
+            reply.Type = NAK;
+            DeliverReply(&h, &reply);
+        }
+        CHECK(h.Client.State == (i < 2 ? NET_DHCP_STATE_REBOOTING :
+                                 i == 2 ? NET_DHCP_STATE_REQUESTING : NET_DHCP_STATE_INIT));
+        CHECK(h.HasLease && h.TimerArmed && h.TimerDeadline == expiresAt);
+        Advance(&h, expiresAt - h.Now);
+        CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && !h.HasLease && h.Stats.LeasesLost == 1);
+    }
+}
+
+// The link goes down in each state that can have an old lease. The lease goes on
+// as if nothing was asked, and the next LINK_UP checks it again.
+static void
+TestLinkDownDuringCheck(void)
+{
+    Harness_t   h;
+    ReplySpec_t reply;
+    uint32_t    i;
+
+    for (i = 0; i < 5; i++) {
+        if (i < 2) {
+            RunToLinkCheck(&h, 1000);
+            Advance(&h, i * SECOND);
+            CHECK(h.Client.State == NET_DHCP_STATE_REBOOTING);
+        } else {
+            RunToUnansweredCheck(&h);
+            reply = MakeReply(OFFER, 1000);
+            if (i >= 3) {
+                DeliverReply(&h, &reply);
+                CHECK(h.Client.State == NET_DHCP_STATE_REQUESTING);
+            }
+            if (i == 4) {
+                reply.Type = NAK;
+                DeliverReply(&h, &reply);
+                CHECK(h.Client.State == NET_DHCP_STATE_INIT);
+            }
+        }
+        h.SentCount = 0;
+        NetDhcpClientOnLinkDown(&h.Client);
+        CHECK(h.Client.State == NET_DHCP_STATE_BOUND && h.HasLease);
+        CHECK(h.TimerArmed && h.TimerDeadline == h.Client.Lease.RenewAt);
+        Advance(&h, 20 * SECOND);
+        CHECK(h.SentCount == 0);
+
+        h.Random = 4000;
+        NetDhcpClientOnLinkUp(&h.Client, h.Now);
+        CHECK(h.Client.State == NET_DHCP_STATE_REBOOTING);
+        Advance(&h, SECOND);
+        CHECK(h.SentCount == 1);
+        CheckLinkCheckRequest(&h.Sent[0], 4000);
+    }
+
+    // T1 passed while the client looked for a new lease. The client is then
+    // where it would be without the check, and the lease still ends.
+    RunToUnansweredCheck(&h);
+    Advance(&h, h.Client.Lease.RenewAt + SECOND - h.Now);
+    NetDhcpClientOnLinkDown(&h.Client);
+    h.SendStatus = OS_EHOSTUNREACHABLE;
+    Advance(&h, 0);
+    CHECK(h.Client.State == NET_DHCP_STATE_RENEWING && h.HasLease);
+    Advance(&h, h.Client.Lease.ExpiresAt - h.Now);
+    CHECK(h.Client.State == NET_DHCP_STATE_INIT && !h.HasLease && !h.TimerArmed);
+
+    // The states of a renewal are checked too.
+    for (i = 0; i < 2; i++) {
+        InitHarness(&h);
+        RunToDiscover(&h);
+        reply = MakeReply(OFFER, 1000);
+        RunToBound(&h, &reply);
+        Advance(&h, (i == 0 ? h.Client.Lease.RenewAt : h.Client.Lease.RebindAt) - h.Now);
+        CHECK(h.Client.State == (i == 0 ? NET_DHCP_STATE_RENEWING : NET_DHCP_STATE_REBINDING));
+        NetDhcpClientOnLinkDown(&h.Client);
+        CHECK(h.Client.State == (i == 0 ? NET_DHCP_STATE_RENEWING : NET_DHCP_STATE_REBINDING));
+        NetDhcpClientOnLinkUp(&h.Client, h.Now);
+        CHECK(h.Client.State == NET_DHCP_STATE_REBOOTING && h.HasLease);
+    }
+}
+
+// A link that goes up and down gets no REQUEST until it stays up for a second,
+// and two REQUESTs are never closer than that, whatever the random source says.
+static void
+TestLinkFlapLimit(void)
+{
+    Harness_t h;
+    uint32_t  i;
+
+    RunToLinkCheck(&h, 0);
+    for (i = 0; i < 50; i++) {
+        Advance(&h, SECOND - 1);
+        NetDhcpClientOnLinkDown(&h.Client);
+        NetDhcpClientOnLinkUp(&h.Client, h.Now);
+    }
+    CHECK(h.SentCount == 0);
+
+    for (i = 0; i < 30; i++) {
+        Advance(&h, SECOND);
+        CHECK(h.SentCount == i + 1);
+        CHECK(i == 0 || h.Sent[i].SentAt - h.Sent[i - 1].SentAt >= SECOND);
+        NetDhcpClientOnLinkDown(&h.Client);
+        NetDhcpClientOnLinkUp(&h.Client, h.Now);
+    }
+    CHECK(h.HasLease && h.RemoveCount == 0);
+}
+
+/**
+ * Robustness against servers that misbehave.
+ */
+
+// The delay after a NAK doubles from 1 to 64 seconds, and starts over once a
+// lease was applied.
+static void
+TestNakDelay(void)
+{
+    static const uint64_t delays[] = { 1, 2, 4, 8, 16, 32, 64, 64 };
+    Harness_t             h;
+    ReplySpec_t           reply;
+    uint32_t              i;
+
+    InitHarness(&h);
+    RunToDiscover(&h);
+    for (i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        reply = MakeReply(OFFER, 1000);
+        DeliverReply(&h, &reply);
+        reply.Type = NAK;
+        DeliverReply(&h, &reply);
+        CHECK(h.Client.State == NET_DHCP_STATE_INIT);
+        h.SentCount = 0;
+        Advance(&h, delays[i] * SECOND - 1);
+        CHECK(h.SentCount == 0);
+        Advance(&h, 1);
+        CHECK(h.SentCount == 1 && h.Client.State == NET_DHCP_STATE_SELECTING);
+    }
+
+    reply = MakeReply(OFFER, 1000);
+    RunToBound(&h, &reply);
+    Advance(&h, h.Client.Lease.RenewAt - h.Now);
+    reply.Type = NAK;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_INIT && h.TimerDeadline == h.Now + SECOND);
+}
+
+// The lease counts from the REQUEST that went out last, so an ACK for a late
+// retransmission does not give a lease that has already ended.
+static void
+TestLeaseStartsAtLastRequest(void)
+{
+    Harness_t   h;
+    ReplySpec_t reply;
+    uint64_t    requestTime;
+
+    InitHarness(&h);
+    RunToDiscover(&h);
+    reply = MakeReply(OFFER, 1000);
+    reply.Lease = 10;
+    DeliverReply(&h, &reply);
+    Advance(&h, (4 + 8) * SECOND);
+    CHECK(h.SentCount == 4);
+    requestTime = h.Now;
+    Advance(&h, SECOND);
+    reply.Type = ACK;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_BOUND);
+    CHECK(h.Client.Lease.ExpiresAt == requestTime + 10 * SECOND);
+
+    // A REQUEST that could not be sent does not move the start.
+    InitHarness(&h);
+    RunToDiscover(&h);
+    reply = MakeReply(OFFER, 1000);
+    DeliverReply(&h, &reply);
+    requestTime = h.Now;
+    h.SendStatus = OS_EBUSY;
+    Advance(&h, 4 * SECOND);
+    CHECK(h.Stats.SendsRefused == 1);
+    reply.Type = ACK;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.Lease.ExpiresAt == requestTime + 100 * SECOND);
+}
+
+// Runs a new client to BOUND with the given reply, as OFFER and as ACK.
+static void
+BindWith(Harness_t* h, ReplySpec_t* reply)
+{
+    InitHarness(h);
+    RunToDiscover(h);
+    RunToBound(h, reply);
+    CHECK(h->Stats.Dropped[NET_DHCP_DROP_UNUSABLE] == 0 && h->Stats.Dropped[NET_DHCP_DROP_MALFORMED] == 0);
+}
+
+// Checks T1 and T2 of the lease of 100 seconds that a client got for the given
+// options 58 and 59.
+static void
+CheckTimes(uint32_t renew, uint32_t rebind, uint64_t expectedRenew, uint64_t expectedRebind)
+{
+    Harness_t   h;
+    ReplySpec_t reply = MakeReply(OFFER, 1000);
+
+    reply.Renew = renew;
+    reply.Rebind = rebind;
+    BindWith(&h, &reply);
+    CHECK(h.Client.Lease.RenewAt == h.Now + expectedRenew);
+    CHECK(h.Client.Lease.RebindAt == h.Now + expectedRebind);
+    CHECK(h.Client.Lease.ExpiresAt == h.Now + 100 * SECOND);
+}
+
+// A bad router, DNS list, T1 or T2 does not cost the lease.
+static void
+TestBadOptionalValues(void)
+{
+    static const uint8_t routers[][4] = {
+        { 0, 0, 0, 0 }, { 255, 255, 255, 255 }, { 127, 0, 0, 1 }, { 224, 0, 0, 1 }
+    };
+    static const uint8_t badSizes[] = { 3, 3, 10, 0, 2, 6, 5, 10, 0, 2, 3, 10, 58, 2, 0, 1, 59, 0 };
+    static const uint8_t emptyLists[] = { 3, 0, 6, 0 };
+    static const uint8_t twoServers[] = { 6, 8, 10, 0, 2, 3, 10, 0, 2, 4 };
+    static const uint8_t badMask[] = { 1, 3, 255, 255, 255 };
+    static const uint8_t badLease[] = { 51, 2, 0, 100 };
+    Harness_t            h;
+    ReplySpec_t          reply;
+    uint32_t             i;
+
+    for (i = 0; i < sizeof(routers) / sizeof(routers[0]); i++) {
+        reply = MakeReply(OFFER, 1000);
+        reply.Router = routers[i];
+        BindWith(&h, &reply);
+        CHECK(h.InstalledLease.Router.Family == NET_FAMILY_NONE);
+        CHECK(h.InstalledLease.IgnoredRouter.Family == NET_FAMILY_IPV4);
+        CHECK(memcmp(h.InstalledLease.IgnoredRouter.Bytes, routers[i], 4) == 0);
+        CHECK(h.InstalledLease.PrefixLength == 24 && h.InstalledLease.DnsServerCount == 3);
+    }
+    reply = MakeReply(OFFER, 1000);
+    BindWith(&h, &reply);
+    CHECK(h.InstalledLease.IgnoredRouter.Family == NET_FAMILY_NONE);
+
+    // Options of a wrong size count as not sent.
+    for (i = 0; i < 3; i++) {
+        reply = MakeReply(OFFER, 1000);
+        reply.Router = NULL;
+        reply.DnsCount = 0;
+        reply.Extra = i == 0 ? badSizes : i == 1 ? emptyLists : twoServers;
+        reply.ExtraLength = i == 0 ? sizeof(badSizes) : i == 1 ? sizeof(emptyLists) : sizeof(twoServers);
+        BindWith(&h, &reply);
+        CHECK(h.InstalledLease.Router.Family == NET_FAMILY_NONE);
+        CHECK(h.InstalledLease.IgnoredRouter.Family == NET_FAMILY_NONE);
+        CHECK(h.InstalledLease.DnsServerCount == (i == 2 ? 2 : 0));
+        CHECK(h.InstalledLease.RenewAt == h.Now + 50 * SECOND);
+        CHECK(h.InstalledLease.RebindAt == h.Now + 87 * SECOND);
+    }
+
+    // The mask and the lease time stay strict.
+    for (i = 0; i < 2; i++) {
+        InitHarness(&h);
+        RunToDiscover(&h);
+        reply = MakeReply(OFFER, 1000);
+        reply.Extra = i == 0 ? badMask : badLease;
+        reply.ExtraLength = i == 0 ? sizeof(badMask) : sizeof(badLease);
+        DeliverReply(&h, &reply);
+        CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.Stats.Dropped[NET_DHCP_DROP_MALFORMED] == 1);
+    }
+
+    // T1 may equal T2 and T2 may equal the lease. Past that both defaults hold.
+    CheckTimes(60, 60, 60 * SECOND, 60 * SECOND);
+    CheckTimes(61, 60, 50 * SECOND, 87 * SECOND);
+    CheckTimes(10, 100, 10 * SECOND, 100 * SECOND);
+    CheckTimes(10, 101, 50 * SECOND, 87 * SECOND);
+    CheckTimes(88, 0, 50 * SECOND, 87 * SECOND);
+    CheckTimes(0xFFFFFFFFU, 0xFFFFFFFFU, 50 * SECOND, 87 * SECOND);
+}
+
+// An offer whose lease the client could not take is passed over, and the offer
+// of a good server that comes after it is taken.
+static void
+TestUnusableOffers(void)
+{
+    static const uint8_t brokenMask[4] = { 255, 0, 255, 0 };
+    Harness_t            h;
+    ReplySpec_t          reply;
+
+    InitHarness(&h);
+    RunToDiscover(&h);
+    reply = MakeReply(OFFER, 1000);
+    reply.Server = g_otherServer;
+    reply.Lease = 0;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.Stats.Dropped[NET_DHCP_DROP_UNUSABLE] == 1);
+    reply.Lease = 100;
+    reply.Mask = brokenMask;
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_SELECTING && h.Stats.Dropped[NET_DHCP_DROP_UNUSABLE] == 2);
+    CHECK(h.SentCount == 1 && h.Stats.Accepted == 0);
+
+    reply = MakeReply(OFFER, 1000);
+    DeliverReply(&h, &reply);
+    CHECK(h.Client.State == NET_DHCP_STATE_REQUESTING && h.SentCount == 2);
+    CHECK(memcmp(h.Client.OfferServer.Bytes, g_server, 4) == 0);
 }
 
 static void
@@ -980,6 +1537,16 @@ main(void)
     TestIgnoredReplies();
     TestRequestingGivesUpAndNak();
     TestRenewRebindAndExpiry();
+    TestLinkCheckKeepsLease();
+    TestLinkCheckReplacesOrLosesLease();
+    TestLinkCheckWithoutAnswer();
+    TestOldLeaseEnds();
+    TestLinkDownDuringCheck();
+    TestLinkFlapLimit();
+    TestNakDelay();
+    TestLeaseStartsAtLastRequest();
+    TestBadOptionalValues();
+    TestUnusableOffers();
     TestSpecialLeasesAndFaults();
     printf("dhcp_client_test: ok\n");
     return 0;

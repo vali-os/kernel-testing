@@ -839,8 +839,9 @@ CheckDatagram(SentFrame_t* sent, const uint8_t* source, const uint8_t* destinati
 // Sends the bytes 1, 2, 3 and so on from memory, in one span, through one
 // interface (NetUdpSocketSendBytesOn).
 static oserr_t
-SendBytesOn(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t* interface,
-            const uint8_t* destination, uint16_t port, uint32_t length, uint64_t cookie)
+SendBytesFrom(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t* interface,
+              enum NetOutputUnspecifiedSource unspecifiedSource, const uint8_t* destination, uint16_t port,
+              uint32_t length, uint64_t cookie)
 {
     uint8_t      memory[MAX_PAYLOAD];
     NetAddress_t address = V4(destination);
@@ -848,8 +849,18 @@ SendBytesOn(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t* i
 
     CHECK(length <= sizeof(memory));
     FillPayload(memory, length);
-    return NetUdpSocketSendBytesOn(fixture->Modules.Udp, &socket->Ref, interface, &address, port, &span, 1,
-                                   cookie, fixture->Now);
+    return NetUdpSocketSendBytesOn(fixture->Modules.Udp, &socket->Ref, interface, unspecifiedSource, &address, port,
+                                   &span, 1, cookie, fixture->Now);
+}
+
+// SendBytesFrom for a datagram that leaves the choice of its source to the
+// output engine.
+static oserr_t
+SendBytesOn(Fixture_t* fixture, TestSocket_t* socket, const NetInterfaceRef_t* interface,
+            const uint8_t* destination, uint16_t port, uint32_t length, uint64_t cookie)
+{
+    return SendBytesFrom(fixture, socket, interface, NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK, destination, port,
+                         length, cookie);
 }
 
 // Removes the address 10.0.0.1 of the interface, which AttachAdapter gave it.
@@ -2234,8 +2245,9 @@ TestBroadcastSend(void)
 
     // A pinned send needs an interface. The limited broadcast uses the route
     // that the stack added with the interface.
-    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytesOn(udp, &socket.Ref, NULL, &broadcast, 67, &span, 1, 3,
-                                                          fixture->Now));
+    CHECK_STATUS(OS_EINVALPARAMS, NetUdpSocketSendBytesOn(udp, &socket.Ref, NULL,
+                                                          NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK, &broadcast, 67,
+                                                          &span, 1, 3, fixture->Now));
     CHECK_STATUS(OS_EINVALPARAMS, SendBytesOn(fixture, &socket, &staleInterface, g_broadcastAddress, 67, 4, 3));
 
     // Without permission: refused for a payload in memory, for a packet, for
@@ -2297,6 +2309,55 @@ TestBroadcastSend(void)
     RemoveBroadcastRoute(fixture);
     CHECK_STATUS(OS_ENETUNREACH, SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 4, 10));
     CHECK(fixture->SentCount == 4);
+    Stop(fixture);
+}
+
+// A pinned limited broadcast that requires 0.0.0.0 leaves from it although the
+// interface has the address 10.0.0.1. The IPv4 header and the pseudo-header of
+// the checksum both hold 0.0.0.0, and ARP asks the link nothing.
+static void
+TestRequiredUnspecifiedSource(void)
+{
+    const enum NetOutputUnspecifiedSource required = NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED;
+    Fixture_t*                            fixture = Start();
+    NetUdp_t*                             udp = fixture->Modules.Udp;
+    NetAddress_t                          any = Any4();
+    NetAddress_t                          ours = V4(g_ourAddress);
+    TestSocket_t                          socket;
+    TestSocket_t                          local;
+    NetArpStats_t                         arp;
+
+    OpenSocket(fixture, &socket);
+    CHECK_OK(NetUdpSocketBind(udp, &socket.Ref, &any, 68));
+    CHECK_STATUS(OS_EPERMISSIONS, SendBytesFrom(fixture, &socket, &fixture->Interface, required,
+                                                g_broadcastAddress, 67, 4, 1));
+    CHECK_OK(NetUdpSocketSetBroadcast(udp, &socket.Ref, NET_UDP_BROADCAST_ALLOWED));
+    CHECK_OK(SendBytesFrom(fixture, &socket, &fixture->Interface, required, g_broadcastAddress, 67, 5, 2));
+    CHECK(fixture->SentCount == 1);
+    CheckDatagramTo(&fixture->Sent[0], g_broadcastLink, g_unspecifiedAddress, g_broadcastAddress, 68, 67, 5);
+    FinishTransmits(fixture);
+
+    // The next datagram of the socket does not require it and leaves from the
+    // address of the interface.
+    CHECK_OK(SendBytesOn(fixture, &socket, &fixture->Interface, g_broadcastAddress, 67, 5, 3));
+    CHECK(fixture->SentCount == 2);
+    CheckDatagramTo(&fixture->Sent[1], g_broadcastLink, g_ourAddress, g_broadcastAddress, 68, 67, 5);
+    FinishTransmits(fixture);
+
+    // Any other destination is refused, and so is a socket with an address of
+    // its own.
+    CHECK_STATUS(OS_EINVALPARAMS, SendBytesFrom(fixture, &socket, &fixture->Interface, required,
+                                                g_peerAddress, 7000, 4, 4));
+    CHECK_STATUS(OS_EINVALPARAMS, SendBytesFrom(fixture, &socket, &fixture->Interface, required,
+                                                g_directedAddress, 67, 4, 4));
+    OpenSocket(fixture, &local);
+    CHECK_OK(NetUdpSocketBind(udp, &local.Ref, &ours, 69));
+    CHECK_OK(NetUdpSocketSetBroadcast(udp, &local.Ref, NET_UDP_BROADCAST_ALLOWED));
+    CHECK_STATUS(OS_EINVALPARAMS, SendBytesFrom(fixture, &local, &fixture->Interface, required,
+                                                g_broadcastAddress, 67, 4, 4));
+
+    NetArpGetStats(fixture->Modules.Arp, &arp);
+    CHECK(fixture->SentCount == 2 && arp.Broadcasts == 2 && arp.RequestsSent == 0);
     Stop(fixture);
 }
 
@@ -2428,6 +2489,7 @@ main(void)
     TestReceiveConnected();
     TestPortUnreachable();
     TestBroadcastSend();
+    TestRequiredUnspecifiedSource();
     TestBroadcastConnect();
     TestBroadcastReceive();
     TestReceiveWithoutDescriptors();

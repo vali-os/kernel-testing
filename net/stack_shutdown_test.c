@@ -53,6 +53,9 @@ Completed(void* context, const NetCommand_t* command, oserr_t status)
     atomic_fetch_add(&((Fixture_t*)context)->Completed, 1);
 }
 
+// Submits commands until the gate is closed. ShutdownDone is read before the
+// submit. A submit that starts earlier may still be accepted, run and be reported
+// before the shutdown ends, and the thread can be paused before it looks.
 static void*
 Producer(void* argument)
 {
@@ -61,10 +64,11 @@ Producer(void* argument)
                              .Completion = Completed, .CompletionContext = fixture };
 
     for (;;) {
+        bool    shutdownDone = atomic_load(&fixture->ShutdownDone);
         oserr_t status = NetCoreSubmit(fixture->Core, &command);
         if (status == OS_EOK) {
             atomic_fetch_add(&fixture->Accepted, 1);
-            if (atomic_load(&fixture->ShutdownDone)) {
+            if (shutdownDone) {
                 atomic_fetch_add(&fixture->AcceptedAfterDone, 1);
             }
         } else if (status == OS_ENOTCONNECTED) {
@@ -144,7 +148,10 @@ TestRefusedDestroyKeepsStackUsable(void)
     NetCommand_t     command = { .Type = NET_COMMAND_CALL, .Function = Execute, .FunctionContext = &fixture,
                                  .Completion = Completed, .CompletionContext = &fixture };
 
+    // One pass must run both commands below. The short time budget of MakeConfig
+    // can end a pass between them on a busy host.
     MakeConfig(&config);
+    config.MaxPassNanoseconds = 1000000000;
     CHECK_OK(NetCoreCreate(&config, &fixture.Core));
 
     // A command that waits for the worker is something the stack holds.

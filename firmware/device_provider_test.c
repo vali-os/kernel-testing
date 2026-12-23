@@ -26,14 +26,18 @@ static oserr_t __PublicationBind(uuid_t id);
 // publication/registry failure injection independent of the manager transport.
 static unsigned int g_publicationDmaCalls;
 static unsigned int g_failPublicationDmaAt;
+static oserr_t      g_failPublicationDmaStatus = OS_EOOM;
 static oserr_t __TestPublicationDma(uuid_t device)
 {
     (void)device;
     g_publicationDmaCalls++;
-    return g_publicationDmaCalls == g_failPublicationDmaAt ? OS_EOOM : OS_EOK;
+    return g_publicationDmaCalls == g_failPublicationDmaAt ? g_failPublicationDmaStatus : OS_EOK;
 }
 #define DmDmaRegisterDevice __TestPublicationDma
-#include "../../services/deviced/core/publication.c"
+#ifndef PUBLICATION_SOURCE
+#define PUBLICATION_SOURCE "../../services/deviced/core/publication.c"
+#endif
+#include PUBLICATION_SOURCE
 #undef DmDmaRegisterDevice
 #undef DmDeviceEnableDriverBinding
 #undef calloc
@@ -1471,15 +1475,27 @@ __TestPciTranslatedRoute(void)
     }
     CHECK(g_translatedReads != 0 && g_diagnosticCount == 0);
 
-    // ACS reports source validation but it is off, so the function is refused
-    // with one warning from the isolation check.
+    // ACS reports source validation but it is off, so the function is a group
+    // with its siblings (testing/firmware/pci_isolation_test.c). It has none
+    // here, and its description is the same.
     g_translatedConfig[0x104] = PCI_ACS_SOURCE_VALIDATION;
+    __CaptureDiagnostics();
+    before = route;
+    CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_EOK);
+    CHECK(!memcmp(&route, &before, sizeof(route)));
+    CHECK(g_diagnosticCount == 0);
+
+    // ACS registers that cannot be read refuse the function with one warning
+    // from the isolation check.
+    g_translatedConfig[0x104] = 0xFF;
+    g_translatedConfig[0x105] = 0xFF;
     __CaptureDiagnostics();
     before = route;
     CHECK(DmDeviceDescribeDma(function.DeviceId, &route) == OS_ENOTSUPPORTED);
     CHECK(!memcmp(&route, &before, sizeof(route)));
-    CHECK(__CountDiagnostics("PciDeviceCheckIsolation") == 1);
+    CHECK(__CountDiagnostics("PciDeviceGetFunctionGroup") == 1);
     g_translatedConfig[0x104] = 0;
+    g_translatedConfig[0x105] = 0;
 
     // A conventional PCI bridge above the function may replace its requester
     // ID, so the bridge rule refuses it before ACS is read.
@@ -1494,7 +1510,7 @@ __TestPciTranslatedRoute(void)
     __CaptureDiagnostics();
     g_translatedReads = 0;
     CHECK(DmDeviceDescribeDma(root.DeviceId, &route) == OS_ENOTSUPPORTED);
-    CHECK(g_translatedReads == 0 && __CountDiagnostics("PciDeviceCheckIsolation") == 0);
+    CHECK(g_translatedReads == 0 && __CountDiagnostics("PciDeviceGetFunctionGroup") == 0);
     g_captureDiagnostics = 0;
 
     CHECK(DmDeviceDestroy(function.DeviceId) == OS_EOK);
@@ -1768,6 +1784,7 @@ main(void)
     __TestPublicationFailures();
     __TestPublicationCopies();
     __TestPublicationLifecycle();
+    __TestPublicationWithoutDma();
     __TestRp1Providers();
     __TestDmaDescriptions();
     __TestDmaLeases();

@@ -53,6 +53,9 @@ def __null_options_flags_mutation(function, flag, before, after):
             before + "    streambuffer_rw_options_t blocking_options = { .flags = " + flag + " };\n" + after)
 
 
+# The upper limit of a packet length in streambuffer_read_packet_start.
+PACKET_LENGTH_LIMIT = "header.packet_len > (stream->capacity - sizeof(sb_packethdr_t))"
+
 # The ended flag must be read before the indices in streambuffer_stream_in, or
 # a reader can miss bytes committed just before the end. Only the thread check
 # that drains a pipe while it is ended can show this, and it needs the writer
@@ -128,6 +131,33 @@ MUTATIONS = (
     ("commit not clamped to the free room",
      "    size_t       committed   = MIN(bytes_writable(stream->capacity, read_index, write_index), length);",
      "    size_t       committed   = length + 0 * (size_t)read_index;"),
+    ("packet length without an upper limit",
+     "if (header.packet_len == 0 || " + PACKET_LENGTH_LIMIT + ") {",
+     "if (header.packet_len == 0) {"),
+    ("packet length of zero accepted",
+     "if (header.packet_len == 0 || " + PACKET_LENGTH_LIMIT + ") {",
+     "if (" + PACKET_LENGTH_LIMIT + ") {"),
+    ("packet length limit one byte too large",
+     PACKET_LENGTH_LIMIT, "header.packet_len > (stream->capacity - sizeof(sb_packethdr_t) + 1)"),
+    ("packet length limit one byte too small",
+     PACKET_LENGTH_LIMIT, "header.packet_len >= (stream->capacity - sizeof(sb_packethdr_t))"),
+    ("packet length checked after the header size was added",
+     PACKET_LENGTH_LIMIT, "header.packet_len + sizeof(sb_packethdr_t) > stream->capacity"),
+    ("refused packet waits for the writer",
+     "                // The header stays where it is, so waiting would not help.\n                break;\n            }\n"
+     "            length = header.packet_len + sizeof(sb_packethdr_t);",
+     "                length = SIZE_MAX;\n            } else {\n"
+     "                length = header.packet_len + sizeof(sb_packethdr_t);\n            }"),
+    ("refused packet is taken from the stream",
+     "                        &read_index, read_index)) {",
+     "                        &read_index, __AdvanceIndex(stream->capacity, read_index, sizeof(sb_packethdr_t)))) {"),
+    ("packet length refused without a new look at the read index",
+     "                if (!atomic_compare_exchange_strong(&stream->consumer_index,\n"
+     "                        &read_index, read_index)) {\n                    continue;\n                }\n",
+     ""),
+    ("part of a packet header is read as a header",
+     "        if (bytes_available >= sizeof(sb_packethdr_t)) {",
+     "        if (bytes_available) {"),
 )
 
 

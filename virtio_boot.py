@@ -209,7 +209,13 @@ def exercise_usb_input(qmp, serial):
 #     driver refuses it.
 # root-port: the disk sits behind a PCIe root port, and deviced enables ACS
 #     on the port.
-SMMU_CASES = ('translated', 'unsupported-unit', 'no-access-platform', 'root-port')
+# function-group: the system disk and a blank data disk are two functions of
+#     one PCI device without ACS. deviced gives them one shared domain.
+SMMU_CASES = ('translated', 'unsupported-unit', 'no-access-platform', 'root-port', 'function-group')
+
+# The requester IDs of the two disks of --smmu-case function-group, 00:05.0 and
+# 00:05.1.
+SMMU_FUNCTION_GROUP = (0x28, 0x29)
 
 # QEMU trace events that SMMU runs add. Other QEMU targets do not have the
 # smmuv3 events.
@@ -238,8 +244,15 @@ SMMU_ERROR_EVENTS = ('smmuv3_translate_abort', 'smmuv3_translate_bypass', 'smmuv
 #     firmware set it up, and the PCI segment keeps direct DMA.
 # not-named: the root bus bypasses the unit, so the DMAR table names none of
 #     its devices. The unit starts, but the disk gets no DMA.
+# function-group: the system disk is on the AHCI controller of the machine,
+#     which shares its domain with the other functions at 00:1f.
 VTD_CASES = ('translated', 'root-port', 'caching-mode', 'narrow', 'no-access-platform', 'unsupported-unit',
-             'not-named')
+             'not-named', 'function-group')
+
+# The requester IDs of the ICH9 functions of q35: the LPC bridge 00:1f.0, the
+# AHCI controller 00:1f.2 and the SMBus controller 00:1f.3. They are one device
+# without an ACS capability, so deviced gives them one shared domain.
+Q35_FUNCTION_GROUP = (0xf8, 0xfa, 0xfb)
 
 # The properties of -device intel-iommu that a case adds.
 VTD_UNIT_PROPERTIES = {'caching-mode': ',caching-mode=on', 'narrow': ',aw-bits=39',
@@ -292,9 +305,21 @@ VTD_UNIT_NO_TABLES = re.compile(r'__CheckHardwareSupport: the unit at [0-9a-f]+ 
 VTD_NO_UNIT = re.compile(r'__DropTranslatedRoute: device \d+ gets no DMA, no domain for segment 0 requester '
                          r'0x([0-9a-f]+): 3')
 
-# deviced's refusal of a PCI function that ACS does not isolate from its
-# neighbours (services/deviced/bus/pci/isolation.c). It gets no DMA.
-PCI_ISOLATION_REFUSED = re.compile(r'PciDeviceCheckIsolation: (\d+:\d+:\d+\.\d+) refused')
+# The same for a function group. One line covers all of its members and names
+# the first one.
+VTD_GROUP_NO_UNIT = re.compile(r'__DropTranslatedRoute: device \d+ and the (\d+) other members of its function '
+                               r'group get no DMA, no domain for segment 0 requester 0x([0-9a-f]+): 3')
+
+# The line of the AHCI driver when it cannot set up its DMA.
+AHCI_SETUP_FAILED = re.compile(r'AHCI controller \d+: setup failed \(\d+\)')
+
+# processd's line for a new process of the virtio disk driver.
+VIRTIO_BLK_PROCESS = re.compile(r'PmCreateProcess\(path=/initfs/modules/virtio-blk\.dll, args=')
+
+# deviced's refusal of a PCI function that gets no DMA behind an IOMMU, because
+# something could pass its DMA on or replace its requester ID
+# (services/deviced/bus/pci/isolation.c).
+PCI_ISOLATION_REFUSED = re.compile(r'PciDeviceGetFunctionGroup: (\d+:\d+:\d+\.\d+) refused')
 
 # Serial log lines of a unit that the kernel does not start, because it has
 # no stage 2 (__CheckHardwareSupport in kernel/arch/aarch64/iommu/smmu/v3/unit.c and
@@ -361,6 +386,64 @@ PCI_IRQ_LINE = re.compile(r'PCI IRQ selected: device=(\d+) mode=(\S+) allocation
 DOMAIN_DOORBELL_LINE = re.compile(r'__MapDoorbell: domain (\d+) maps doorbell page 0x([0-9a-f]+) '
                                   r'at device address 0x([0-9a-f]+)')
 QEMU_ITS_DOORBELL_PAGE = 0x8090000
+
+# The log lines of the driver for QEMU's iommu-testdev
+# (testing/modules/iommu-testdev). It logs one line for each case that had the
+# expected outcome and a final line. Every other line it can log means that
+# something went wrong, except the one about the skipped cases.
+TESTDEV_PREFIX = 'IOMMU test device: '
+TESTDEV_CASE_LINE = re.compile(r'IOMMU test device: case (\d+) \([^)]*\): (\d+) bytes at 0x([0-9a-f]+) '
+                               r'(refused|went through|went through, no unit translates), '
+                               r'result 0x([0-9a-f]+): PASS$')
+TESTDEV_SKIPPED_LINE = re.compile(r'IOMMU test device: cases 2, 4 and 5 are skipped: no unit translates, ')
+TESTDEV_PASS_LINE = re.compile(r'IOMMU test device: PASS, (\d+) cases$')
+TESTDEV_FINAL_LINE = re.compile(r'IOMMU test device: (?:PASS|FAILED), ')
+
+# The cases that must run, in order: number, bytes and outcome. Without an IOMMU
+# the device writes to physical memory, so the driver only runs the two cases
+# that stay inside its own memory (cases.c).
+TESTDEV_TRANSLATED_CASES = ((1, 64, 'went through'), (2, 64, 'refused'), (3, 64, 'refused'),
+                            (4, 16, 'refused'), (5, 64, 'refused'))
+TESTDEV_DIRECT_CASES = ((1, 64, 'went through, no unit translates'), (3, 64, 'went through, no unit translates'))
+
+# The device address of case 2, and the size of the buffer of cases 1, 4 and 5.
+# Case 4 starts TESTDEV_OVERRUN_INSIDE bytes before the end of that buffer.
+TESTDEV_UNMAPPED_ADDRESS = 0x8000
+TESTDEV_BUFFER_SIZE = 0x1000
+TESTDEV_OVERRUN_INSIDE = 8
+
+# QEMU splits a transfer that the IOMMU refuses into accesses of this many bytes
+# and asks the IOMMU for each one. The trace has every access.
+TESTDEV_ACCESS_SIZE = 4
+
+# The --smmu-case and --vtd-case values that --iommu-testdev can run with.
+TESTDEV_IOMMU_CASES = {'none': (None,), 'smmuv3': ('translated',), 'intel': ('translated', 'caching-mode')}
+
+# The kernel's line for a refused access (__LogDeviceFault in
+# kernel/memory/dma/domain.c). It logs the faults 1, 2, 4, 8 and so on of a
+# domain and only counts the others.
+DEVICE_FAULT_LINE = re.compile(r'DMAManagerReportFault: unit \S+ hardware ID (\d+) (.+) fault at device address '
+                               r'0x([0-9a-f]+) \(code 0x([0-9a-f]+), fault (\d+) of this domain\)')
+
+# deviced's line for the same event (services/deviced/core/dma-recovery.c). The
+# kernel joins events that deviced has not read yet, so one line can stand for
+# several faults.
+DEVICED_FAULT_LINE = re.compile(r'DMA recovery: device (\d+) \(attachment \d+, generation \d+\) had a DMA access '
+                                r'refused by the IOMMU')
+
+# The code in the kernel's fault line for each kind of fault. VT-d has one reason
+# for every refused write (5). The SMMUv3 has the events F_TRANSLATION (0x10) and
+# F_PERMISSION (0x13).
+FAULT_CODES = {'intel': {'no mapping': 0x5, 'permission': 0x5}, 'smmuv3': {'no mapping': 0x10, 'permission': 0x13}}
+
+# The names of those two events in QEMU's trace.
+SMMU_EVENT_NAMES = {'no mapping': 'SMMU_EVT_F_TRANSLATION', 'permission': 'SMMU_EVT_F_PERMISSION'}
+
+# QEMU's line about the first refused access that it found in the page tables. It
+# prints the line once and names no device. A domain never gives out the address
+# of case 2, so only the test device can cause a line with it.
+VTD_TESTDEV_ERROR = re.compile(rf'vtd_iova_to_sspte: detected sspte permission error '
+                               rf'\(iova={TESTDEV_UNMAPPED_ADDRESS:#x}, ')
 
 # PCI configuration registers and bits that the SMMU cases check.
 PCI_COMMAND_REGISTER = 0x4
@@ -431,11 +514,39 @@ def parse_domain_lines(text):
     return list(domains.values()), problems
 
 
+def check_function_group(text, domains, group):
+    """Check that the functions of one PCI device without ACS share a domain.
+
+    group holds their requester IDs in order. Exactly one domain must name
+    them, with these requesters in this order and no others, and one device
+    for each. deviced must not refuse any of them, and no line may say that a
+    device lost its translated route.
+    """
+    names = [f'0:{requester >> 8}:{requester >> 3 & 0x1f}.{requester & 7}' for requester in group]
+    owners = [domain for domain in domains
+              if any(entry['segment'] == 0 and entry['requester'] in group for entry in domain['requesters'])]
+    problems = []
+    if len(owners) != 1:
+        problems.append(f'the functions {names} are in {len(owners)} domains, not one')
+    else:
+        requesters = [entry['requester'] for entry in owners[0]['requesters']]
+        if requesters != list(group) or len(owners[0]['devices']) != len(group):
+            problems.append(f"domain {owners[0]['domain']} has the requesters {requesters} and the devices "
+                            f"{owners[0]['devices']}, not one device for each of {names}")
+    refused = [name for name in PCI_ISOLATION_REFUSED.findall(text) if name in names]
+    if refused:
+        problems.append(f'deviced refused functions of the group: {refused}')
+    dropped = [line for line in text.splitlines() if '__DropTranslatedRoute:' in line]
+    if dropped:
+        problems.append(f'{len(dropped)} devices or groups lost their translated route, first: {dropped[0]}')
+    return {'functions': names, 'domains': [domain['domain'] for domain in owners], 'problems': problems}
+
+
 def read_trace_events(lines):
     """Split the lines of a QEMU trace into (event, arguments) pairs in trace order."""
     events = []
     for line in lines:
-        match = re.search(r'\b((?:smmuv3|vtd|pci_cfg|virtio_set|virtio_blk)_[a-z_]+) (.*)$', line)
+        match = re.search(r'\b((?:smmuv3|vtd|pci_cfg|virtio_set|virtio_blk|iommu_testdev)_[a-z_]+) (.*)$', line)
         if match is not None:
             events.append((match[1], match[2]))
     return events
@@ -1096,6 +1207,30 @@ USB_NET_REGISTERED_LINE = re.compile(r'\[usb\] \[\d+:\d+\] full-speed device 052
                                      r'at address \d+, registered as device \d+')
 
 
+# QEMU's usb-hub (hw/usb/dev-hub.c): vendor 0409, product 55aa, a USB 1.1 hub
+# with 8 ports. The hub driver logs one line when it has set a hub up.
+USB_HUB_REGISTERED_LINE = re.compile(r'\[usb\] \[\d+:\d+\] full-speed device 0409:55aa class 09 '
+                                     r'at address (\d+), registered as device \d+')
+USB_HUB_START_LINE = re.compile(r'USB hub \d+: usb 0409:55aa USB 2 hub with 8 ports')
+
+
+def check_usb_hub(text, with_mouse):
+    """With --usb-hub: usbd enumerated QEMU's hub, the hub driver set it up as
+    a USB 2 hub with 8 ports, and the keyboard (and the mouse of --usb-input)
+    was enumerated on a port of that hub, not on a root port."""
+    problems = []
+    hub = USB_HUB_REGISTERED_LINE.search(text)
+    if not hub:
+        return ['usbd did not register the USB hub as a full-speed device of class 09']
+    if not USB_HUB_START_LINE.search(text):
+        problems.append('the hub driver logged no start line for the USB hub')
+    behind = re.findall(rf'\[usb\] \[{hub[1]}:\d+\] \S+ device 0627:0001 class 03 at address \d+, registered', text)
+    wanted = 2 if with_mouse else 1
+    if len(behind) < wanted:
+        problems.append(f'{len(behind)} of {wanted} input devices were enumerated behind the hub')
+    return problems
+
+
 def check_usb_net(text):
     """With --usb-net: usbd read both configurations of the USB network
     device, passed over the RNDIS one and selected CDC-ECM, and the device is
@@ -1218,12 +1353,216 @@ def find_dma_refusal(iommu, case, text):
     return 'Virtio DMA context creation failed: 8' in text and kernel_refused
 
 
-def evaluate_smmu_case(case, text, trace, qmp, output, result):
+def parse_testdev_cases(text, translated):
+    """Read the lines of the iommu-testdev driver.
+
+    translated tells whether an IOMMU translates the DMA of the device. Returns
+    the cases by number and a list of problems: a missing, repeated or wrong
+    line, cases out of order, or addresses that do not fit the case.
+    """
+    expected = TESTDEV_TRANSLATED_CASES if translated else TESTDEV_DIRECT_CASES
+    lines = [line for line in text.splitlines() if TESTDEV_PREFIX in line]
+    cases = [{'case': int(match[1]), 'length': int(match[2]), 'address': int(match[3], 16), 'outcome': match[4]}
+             for match in map(TESTDEV_CASE_LINE.search, lines) if match is not None]
+    passed = [int(match[1]) for match in map(TESTDEV_PASS_LINE.search, lines) if match is not None]
+    skipped = [line for line in lines if TESTDEV_SKIPPED_LINE.search(line)]
+    other = [line for line in lines if not (TESTDEV_CASE_LINE.search(line) or TESTDEV_PASS_LINE.search(line)
+                                            or TESTDEV_SKIPPED_LINE.search(line))]
+    problems = []
+    if other:
+        problems.append(f'the test driver logged {len(other)} lines of a failure, first: {other[0]}')
+    seen = tuple((entry['case'], entry['length'], entry['outcome']) for entry in cases)
+    if seen != expected:
+        problems.append(f'the test driver ran the cases {seen}, not {expected}')
+    if passed != [len(expected)] or not TESTDEV_PASS_LINE.search(lines[-1]):
+        problems.append(f'the test driver does not end with one PASS line for {len(expected)} cases: {passed}')
+    if len(skipped) != (0 if translated else 1):
+        problems.append(f'{len(skipped)} lines about skipped cases')
+
+    by_number = {entry['case']: entry for entry in cases}
+    if translated and seen == expected:
+        buffer = by_number[1]['address']
+        addresses = {2: TESTDEV_UNMAPPED_ADDRESS, 4: buffer + TESTDEV_BUFFER_SIZE - TESTDEV_OVERRUN_INSIDE,
+                     5: buffer}
+        for number, address in addresses.items():
+            if by_number[number]['address'] != address:
+                problems.append(f"case {number} used the address {by_number[number]['address']:#x}, not {address:#x}")
+    return by_number, problems
+
+
+def refused_testdev_accesses(cases):
+    """The accesses that the unit must refuse, as (kind, device addresses) for
+    each of the cases 2 to 5. Case 4 is refused from the first byte behind the
+    buffer of case 1."""
+    behind = cases[1]['address'] + TESTDEV_BUFFER_SIZE
+    ranges = [('no mapping', cases[2]['address'], cases[2]['length']),
+              ('permission', cases[3]['address'], cases[3]['length']),
+              ('no mapping', behind, cases[4]['length'] - TESTDEV_OVERRUN_INSIDE),
+              ('no mapping', cases[5]['address'], cases[5]['length'])]
+    return [(kind, list(range(start, start + length, TESTDEV_ACCESS_SIZE))) for kind, start, length in ranges]
+
+
+def expected_testdev_faults(iommu, refused):
+    """The kernel's fault lines, as (count, kind, address, code).
+
+    VT-d joins the accesses of one transfer into one record, which holds the
+    first of them. The SMMUv3 sends an event for each access. The kernel logs the
+    faults 1, 2, 4, 8 and so on.
+    """
+    faults = [(kind, address) for kind, addresses in refused
+              for address in (addresses[:1] if iommu == 'intel' else addresses)]
+    return [(count, kind, address, FAULT_CODES[iommu][kind])
+            for count, (kind, address) in enumerate(faults, start=1) if count & (count - 1) == 0]
+
+
+def check_testdev_fault_lines(text, fault_lines, expected, requester, devices):
+    """Check the lines of the kernel and deviced about the refused accesses.
+
+    fault_lines are the lines from the fault paths. Those that are not a fault of
+    the test device are returned in 'other'. devices are the device IDs of the
+    domain.
+    """
+    seen = []
+    own = []
+    other = []
+    for line in fault_lines:
+        match = DEVICE_FAULT_LINE.search(line)
+        if match is None or int(match[1]) != requester:
+            other.append(line)
+            continue
+        own.append(line)
+        seen.append((int(match[5]), match[2], int(match[3], 16), int(match[4], 16)))
+    problems = []
+    if seen != expected:
+        problems.append(f'the kernel logged the faults (count, kind, address, code) {seen} of the test device, '
+                        f'not {expected}')
+    reported = [int(match[1]) for match in DEVICED_FAULT_LINE.finditer(text)]
+    if not reported or len(reported) > len(expected) or any(device not in devices for device in reported):
+        problems.append(f'deviced logged refused accesses of the devices {reported}, expected 1 to {len(expected)} '
+                        f'lines about {devices}')
+    return {'lines': own, 'other': other, 'deviced_devices': reported, 'problems': problems}
+
+
+def split_testdev_events(iommu, events, requester):
+    """Split the trace events into the refused accesses of the test device and
+    all other events. A refused access has the event vtd_dmar_fault, and vtd_frr_new
+    if the unit wrote a new record. On the SMMU it has one event record.
+    """
+    own = []
+    other = []
+    for event, arguments in events:
+        match = None
+        if iommu == 'intel' and event == 'vtd_dmar_fault':
+            match = re.match(r'sid 0x([0-9a-f]+) ', arguments)
+        elif iommu == 'intel' and event == 'vtd_frr_new':
+            match = re.search(r' high 0x([0-9a-f]+) low ', arguments)
+        elif iommu == 'smmuv3' and event == 'smmuv3_propagate_event':
+            match = re.search(r' sid=0x([0-9a-f]+)$', arguments)
+        # The low 16 bits of each of these numbers are the requester ID. The high
+        # half of a VT-d record has the reason of the fault above them.
+        if match is not None and int(match[1], 16) & 0xffff == requester:
+            own.append((event, arguments))
+        else:
+            other.append((event, arguments))
+    return own, other
+
+
+def check_testdev_events(iommu, own, refused):
+    """Check the refused accesses in the trace against the expected ones.
+
+    The trace shows every access, also those that the kernel counts without a
+    line. The SMMU's trace names the kind of a fault and no address. VT-d's names
+    the address and no kind. On VT-d each case must also have got one fault
+    record, for its first access, or the kernel never saw the fault.
+    """
+    if iommu == 'smmuv3':
+        seen = [arguments.split()[0] for _, arguments in own]
+        expected = [SMMU_EVENT_NAMES[kind] for kind, addresses in refused for _ in addresses]
+    else:
+        records = [arguments.rsplit(' low ', 1)[-1] for event, arguments in own if event == 'vtd_frr_new']
+        if records != [f'{addresses[0]:#x}' for _, addresses in refused]:
+            return [f'the unit recorded faults of the test device at {records}, not one for each case']
+        seen = [re.sub(r'^sid \S+ fault 5 addr ', '', arguments) for event, arguments in own
+                if event == 'vtd_dmar_fault']
+        expected = [f'{address:#x} write 1' for _, addresses in refused for address in addresses]
+    if seen != expected:
+        return [f'the trace shows {len(seen)} refused accesses of the test device, {seen}, '
+                f'not the expected {len(expected)}']
+    return []
+
+
+def check_testdev_transfers(events, cases):
+    """Check that the device ran exactly the transfers that the driver logged."""
+    transfers = []
+    for event, arguments in events:
+        if event != 'iommu_testdev_dma_write':
+            continue
+        match = re.match(r'gva=0x([0-9a-f]+) len=(\d+)', arguments)
+        if match is None:
+            return [f'unreadable transfer: {arguments}']
+        transfers.append((int(match[1], 16), int(match[2])))
+    logged = [(entry['address'], entry['length']) for entry in cases.values()]
+    if transfers != logged:
+        return [f'the device ran the transfers {transfers}, and the driver logged {logged}']
+    return []
+
+
+def check_testdev(iommu, text, events, domains, fault_lines, unit_errors):
+    """Check a run with QEMU's iommu-testdev (--iommu-testdev).
+
+    With an IOMMU the unit must refuse exactly the accesses of cases 2 to 5, and
+    the kernel must report them. fault_lines are the lines from the fault paths of
+    the serial log and unit_errors the lines of QEMU's error output about the
+    unit. Returns what was checked, and these two lists and the trace events
+    without the entries of the test device. The checks of the case run on them,
+    so they still fail on any other fault.
+    """
+    requester = find_requester(events, 'iommu-testdev')
+    cases, problems = parse_testdev_cases(text, iommu != 'none')
+    checked = {'requester': None if requester is None else f'{requester:#x}', 'cases': list(cases.values()),
+               'problems': problems}
+    if requester is None:
+        problems.append('the trace has no configuration write to the test device')
+    problems += check_testdev_transfers(events, cases)
+    if iommu == 'none' or problems:
+        # Without the right cases there are no addresses to look for. Every fault
+        # then counts as one that was not expected.
+        return checked, fault_lines, events, unit_errors
+
+    refused = refused_testdev_accesses(cases)
+    own_domains = [domain for domain in domains
+                   if any(entry['hardware_id'] == requester for entry in domain['requesters'])]
+    if len(own_domains) != 1:
+        problems.append(f'the test device is in {len(own_domains)} domains, not one')
+    devices = [device for domain in own_domains for device in domain['devices']]
+    lines = check_testdev_fault_lines(text, fault_lines, expected_testdev_faults(iommu, refused), requester, devices)
+    own_events, other_events = split_testdev_events(iommu, events, requester)
+    name = f'(dev={requester >> 8:02x}:{requester >> 3 & 0x1f:02x}:{requester & 7:02x}, '
+    own_errors = [line for line in unit_errors if name in line or VTD_TESTDEV_ERROR.search(line)]
+    problems += lines['problems'] + check_testdev_events(iommu, own_events, refused)
+    checked.update({'fault_lines': lines['lines'], 'deviced_devices': lines['deviced_devices'],
+                    'refused_accesses': own_events, 'unit_errors': own_errors})
+    return checked, lines['other'], other_events, [line for line in unit_errors if line not in own_errors]
+
+
+def check_direct_testdev(text, trace):
+    """Check a run with QEMU's iommu-testdev and without an IOMMU. No unit exists
+    that could refuse an access, so the log may have no line from a fault path."""
+    fault_lines = [line for line in text.splitlines() if any(prefix in line for prefix in IOMMU_FAULT_PATHS)]
+    checked, *_ = check_testdev('none', text, read_trace_events(trace.splitlines()), [], fault_lines, [])
+    checked['fault_lines'] = fault_lines
+    if fault_lines:
+        checked['problems'].append('the serial log has lines from the fault paths')
+    return checked
+
+
+def evaluate_smmu_case(case, text, trace, qmp, output, result, testdev=False):
     """Run the SMMU checks of one --smmu-case on the serial log and the QEMU trace.
 
     The checks shared with the run without an SMMU (CPUs, services, mounts,
     block I/O) are already in result. The VM must be stopped and its ACPI
-    tables captured. Returns what was checked and a list of problems.
+    tables captured. testdev tells whether the run has QEMU's iommu-testdev,
+    whose faults are expected. Returns what was checked and a list of problems.
     """
     events = read_trace_events(trace.splitlines())
     domains, problems = parse_domain_lines(text)
@@ -1235,6 +1574,11 @@ def evaluate_smmu_case(case, text, trace, qmp, output, result):
     checked = {'case': case, 'unit_started': unit_started, 'fault_worker': fault_worker,
                'fault_lines': fault_lines, 'iort_warnings': iort_lines, 'iort': iort, 'domains': domains}
     problems += iort['problems']
+    if testdev:
+        # The checks below only see what is not from the test device.
+        checked['testdev'], fault_lines, events, _ = check_testdev('smmuv3', text, events, domains, fault_lines, [])
+        problems += checked['testdev']['problems']
+        checked['fault_lines'] = fault_lines
     if iort_lines:
         problems.append('the kernel logged IORT warnings or errors')
     if fault_lines:
@@ -1296,6 +1640,18 @@ def evaluate_smmu_case(case, text, trace, qmp, output, result):
         acs = check_root_port_acs(qmp, output, events)
         checked['acs'] = acs
         problems += acs['problems']
+    if case == 'function-group':
+        group = check_function_group(text, domains, SMMU_FUNCTION_GROUP)
+        checked['function_group'] = group
+        problems += group['problems']
+        for requester in SMMU_FUNCTION_GROUP:
+            if not translations['translations_by_stream'].get(f'{requester:#x}'):
+                problems.append(f'no translation for the disk {requester:#x}')
+        # The kernel lets only one process use a domain, so one driver process
+        # has to serve both disks.
+        checked['driver_processes'] = len(VIRTIO_BLK_PROCESS.findall(text))
+        if checked['driver_processes'] != 1:
+            problems.append(f"{checked['driver_processes']} processes of the disk driver were started, not one")
     return {**checked, 'problems': problems}
 
 
@@ -1363,24 +1719,32 @@ def check_refused_disk_idle(events):
     return {'completions_after_start': completions, 'driver_ok_after_start': driver_ok, 'problems': problems}
 
 
-def evaluate_vtd_case(case, text, trace, qmp, output, result):
+def evaluate_vtd_case(case, text, trace, qmp, output, result, testdev=False):
     """Run the VT-d checks of one --vtd-case on the serial log and the QEMU trace.
 
     The checks shared with the run without an IOMMU (CPUs, services, mounts,
-    block I/O) are already in result. The VM must be stopped. Returns what was
-    checked and a list of problems.
+    block I/O) are already in result. The VM must be stopped. testdev tells
+    whether the run has QEMU's iommu-testdev, whose faults are expected. Returns
+    what was checked and a list of problems.
     """
     capture_acpi_x86(qmp, text, output, ('MCFG', 'DMAR'))
     events = read_trace_events(trace.splitlines())
     domains, problems = parse_domain_lines(text)
     fault_lines = [line for line in text.splitlines() if any(prefix in line for prefix in VTD_FAULT_PATHS)]
     unit_errors = find_unit_errors(output / 'qemu.log')
-    disk = find_requester(events, 'virtio-blk-pci')
+    disk = find_requester(events, 'ich9-ahci' if case == 'function-group' else 'virtio-blk-pci')
     disk_domains = [domain for domain in domains
                     if any(requester['hardware_id'] == disk for requester in domain['requesters'])]
     checked = {'case': case, 'fault_lines': fault_lines, 'unit_errors': unit_errors,
                'disk_requester': None if disk is None else f'{disk:#x}', 'domains': domains,
                'functions_refused_by_isolation': PCI_ISOLATION_REFUSED.findall(text)}
+    if testdev:
+        # The checks below only see what is not from the test device.
+        checked['testdev'], fault_lines, events, unit_errors = check_testdev(
+            'intel', text, events, domains, fault_lines, unit_errors)
+        problems += checked['testdev']['problems']
+        checked['fault_lines'] = fault_lines
+        checked['unit_errors'] = unit_errors
     if fault_lines:
         problems.append('the serial log has lines from the fault paths')
     if unit_errors:
@@ -1407,9 +1771,9 @@ def evaluate_vtd_case(case, text, trace, qmp, output, result):
     problems += translations['problems']
 
     if case in NEGATIVE_CASES['intel']:
-        # The refused disk never gets bus mastering back, so no device sends
-        # DMA through the unit.
-        if translations['translations_by_function']:
+        # The refused disk never gets bus mastering back, so it sends no DMA
+        # through the unit. The AHCI controller of the machine may.
+        if translations['translations_by_function'].get(f'{disk or 0:#x}'):
             problems.append('translations for a refused disk')
         if result['storage_writes'] != 0:
             problems.append(f"the refused disk was written {result['storage_writes']} times")
@@ -1421,8 +1785,18 @@ def evaluate_vtd_case(case, text, trace, qmp, output, result):
             problems.append('the kernel created a domain, although no unit names a device')
         if disk not in [int(requester, 16) for requester in VTD_NO_UNIT.findall(text)]:
             problems.append('no line from deviced that no unit serves the disk')
-    elif len(disk_domains) != 1:
-        problems.append(f'the disk is in {len(disk_domains)} domains, not one')
+        group_lines = VTD_GROUP_NO_UNIT.findall(text)
+        checked['groups_without_unit'] = group_lines
+        if group_lines != [(str(len(Q35_FUNCTION_GROUP) - 1), f'{Q35_FUNCTION_GROUP[0]:04x}')]:
+            problems.append(f'expected one line that no unit serves the group of 00:1f.0: {group_lines}')
+    else:
+        if len(disk_domains) != 1:
+            problems.append(f'the disk is in {len(disk_domains)} domains, not one')
+        group = check_function_group(text, domains, Q35_FUNCTION_GROUP)
+        checked['function_group'] = group
+        problems += group['problems']
+        if AHCI_SETUP_FAILED.search(text):
+            problems.append('the AHCI driver could not set up its controller')
     if case == 'no-access-platform':
         refusal = check_bus_mastering_refusal(events, 'vtd_inv_desc_cc_devices')
         checked['bus_mastering'] = refusal
@@ -1461,7 +1835,8 @@ def main():
                              'kernel to leave the unit alone and refuse DMA for the PCI root, '
                              'no-access-platform expects the virtio driver to refuse a disk without '
                              'ACCESS_PLATFORM, root-port puts the disk behind a PCIe root port and expects '
-                             'translated DMA and ACS on the port')
+                             'translated DMA and ACS on the port, and function-group adds a blank disk as the '
+                             'second function of the system disk\'s PCI device and expects one domain for both')
     parser.add_argument('--vtd-case', choices=VTD_CASES,
                         help='With --iommu intel (default translated): translated mounts /data through '
                              'translated DMA. root-port does so with the disk behind a PCIe root port, '
@@ -1469,7 +1844,14 @@ def main():
                              'a unit of 39 address bits. no-access-platform expects the virtio driver to refuse '
                              'a disk without ACCESS_PLATFORM. unsupported-unit gives the unit no DMA translation '
                              'and expects direct DMA. not-named lets the root bus bypass the unit and expects '
-                             'that the disk gets no DMA')
+                             'that the disk gets no DMA. function-group puts the system disk on the AHCI '
+                             'controller of q35 and expects that it shares a domain with the functions next to it')
+    parser.add_argument('--iommu-testdev', action='store_true',
+                        help='Add QEMU\'s iommu-testdev and expect its test driver to run every case. The image '
+                             'needs VALI_IOMMU_TESTDEV_SELFTEST=ON. Behind an IOMMU (--iommu smmuv3 with '
+                             'translated, --iommu intel with translated or caching-mode) the kernel must report '
+                             'the refused accesses of the device and no others. Without --iommu the driver only '
+                             'runs the cases that stay inside its own memory')
     parser.add_argument('--memory', type=int, default=4096,
                         help='Guest memory in MiB, 4096 by default')
     parser.add_argument('--timeout', type=int, default=180)
@@ -1505,6 +1887,10 @@ def main():
                         help='With --xhci-devices: also add QEMU\'s USB network device, which lists an RNDIS '
                              'configuration first and a CDC-ECM configuration second, and expect usbd to select '
                              'the second one and to register the device with class 02')
+    parser.add_argument('--usb-hub', action='store_true',
+                        help='With --xhci-devices: put the USB keyboard, and the USB mouse of --usb-input, '
+                             'behind QEMU\'s USB hub (a USB 1.1 hub with 8 ports), and expect the hub driver '
+                             'to start and usbd to enumerate the devices through it')
     parser.add_argument('--usb-input', action='store_true',
                         help='With --xhci-devices: also add a USB mouse, press keys on the USB keyboard and '
                              'move the mouse through QMP, and expect the HID driver\'s start and first-report '
@@ -1530,6 +1916,9 @@ def main():
         parser.error('--smmu-case requires --iommu=smmuv3')
     if args.iommu == 'smmuv3' and args.smmu_case is None:
         args.smmu_case = 'translated'
+    if args.iommu_testdev and (args.smmu_case or args.vtd_case) not in TESTDEV_IOMMU_CASES[args.iommu]:
+        parser.error('--iommu-testdev needs --smmu-case translated, --vtd-case translated or caching-mode, '
+                     'or no --iommu')
     if args.iommu == 'smmuv3' and args.esp is not None:
         parser.error('--iommu=smmuv3 boots the whole disk, without --esp')
     if args.arch == 'arm64' and args.blank_ahci_disk:
@@ -1540,6 +1929,8 @@ def main():
         parser.error('--usb-input requires --xhci-devices')
     if args.usb_high_speed and not args.xhci_devices:
         parser.error('--usb-high-speed requires --xhci-devices')
+    if args.usb_hub and not args.xhci_devices:
+        parser.error('--usb-hub requires --xhci-devices')
     if args.usb_no_serial and not args.xhci_devices:
         parser.error('--usb-no-serial requires --xhci-devices')
     if args.usb_net and not args.xhci_devices:
@@ -1584,6 +1975,10 @@ def main():
         events += SMMU_TRACE_EVENTS
     if args.iommu == 'intel':
         events += VTD_TRACE_EVENTS
+    if args.iommu_testdev:
+        events.append('iommu_testdev_dma_write')
+        if args.iommu == 'none':
+            events.append('pci_cfg_write')
     (out / 'events.txt').write_text('\n'.join(events) + '\n')
     machine = 'virt-11.1,gic-version=3' if args.arch == 'arm64' else args.machine
     if args.vtd_case == 'not-named':
@@ -1629,7 +2024,13 @@ def main():
         command += ['-drive', f'if=none,id=esp,format=raw,snapshot=on,file=fat:ro:{esp.as_posix()}',
                     '-device', ('virtio-blk-pci' if args.arch == 'arm64' else 'ide-hd') + ',drive=esp,bootindex=1']
     disk_device = 'virtio-blk-pci,drive=storage' + (',bootindex=1' if esp is None else '')
-    if args.smmu_case == 'root-port' or args.vtd_case == 'root-port':
+    # The cases with a second, blank disk next to the system disk.
+    smmu_group = args.smmu_case == 'function-group'
+    blank_disk = args.blank_ahci_disk or smmu_group
+    if args.vtd_case == 'function-group':
+        # ide.0 is the first port of the AHCI controller that q35 has.
+        disk_device = 'ide-hd,bus=ide.0,drive=storage,bootindex=1'
+    elif args.smmu_case == 'root-port' or args.vtd_case == 'root-port':
         # A device behind a PCIe root port is a PCIe endpoint, which QEMU
         # creates without the legacy virtio interface.
         command += ['-device', 'pcie-root-port,id=rp0,bus=pcie.0,chassis=1']
@@ -1641,8 +2042,12 @@ def main():
         disk_device += ',disable-legacy=on'
         if 'no-access-platform' not in (args.smmu_case, args.vtd_case):
             disk_device += ',iommu_platform=on'
+        if smmu_group:
+            disk_device += ',addr=05.0,multifunction=on'
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={disk.as_posix()}',
                 '-device', disk_device]
+    if args.iommu_testdev:
+        command += ['-device', 'iommu-testdev']
     # Preserve the original AMD64 device exercise when using a separate ESP.
     # Whole-disk boots exercise storage without additional network/USB devices.
     legacy_devices = args.arch == 'amd64' and esp is not None
@@ -1656,22 +2061,30 @@ def main():
             blank.truncate(16 * 1024 * 1024)
         # Without USB 3 ports (p3=0) the storage device attaches at high speed.
         controller = 'qemu-xhci,id=usbxhci' + (',p3=0' if args.usb_high_speed else '')
-        command += ['-device', controller, '-device', 'usb-kbd,bus=usbxhci.0,port=1',
-                    '-drive', f'if=none,id=usbdisk,format=raw,snapshot=on,file={out.as_posix()}/usb.raw',
+        # With --usb-hub the keyboard and the mouse sit on ports 1 and 2 of a
+        # hub on root port 1. The storage device stays on a root port.
+        command += ['-device', controller]
+        if args.usb_hub:
+            command += ['-device', 'usb-hub,bus=usbxhci.0,port=1', '-device', 'usb-kbd,bus=usbxhci.0,port=1.1']
+        else:
+            command += ['-device', 'usb-kbd,bus=usbxhci.0,port=1']
+        command += ['-drive', f'if=none,id=usbdisk,format=raw,snapshot=on,file={out.as_posix()}/usb.raw',
                     '-device', 'usb-storage,bus=usbxhci.0,port=2,drive=usbdisk' +
                     (',serial=' if args.usb_no_serial else '')]
         if args.usb_input:
-            command += ['-device', 'usb-mouse,bus=usbxhci.0,port=3']
+            command += ['-device', 'usb-mouse,bus=usbxhci.0,port=' + ('1.2' if args.usb_hub else '3')]
         if args.usb_net:
             # The device gets a network of its own with nobody else on it.
             command += ['-netdev', 'hubport,id=usbnet0,hubid=1',
                         '-device', 'usb-net,bus=usbxhci.0,port=4,netdev=usbnet0']
-    if args.blank_ahci_disk:
+    if blank_disk:
         with (out / 'blank.raw').open('wb') as blank:
             blank.truncate(16 * 1024 * 1024)
-        command += ['-device', 'ich9-ahci,id=ahci',
-                    '-drive', f'if=none,id=blank,format=raw,snapshot=on,file={out.as_posix()}/blank.raw',
-                    '-device', 'ide-hd,bus=ahci.0,drive=blank']
+        command += ['-drive', f'if=none,id=blank,format=raw,snapshot=on,file={out.as_posix()}/blank.raw']
+    if args.blank_ahci_disk:
+        command += ['-device', 'ich9-ahci,id=ahci', '-device', 'ide-hd,bus=ahci.0,drive=blank']
+    if smmu_group:
+        command += ['-device', 'virtio-blk-pci,drive=blank,addr=05.1,disable-legacy=on,iommu_platform=on']
     (out / 'command.json').write_text(json.dumps(command, indent=2))
     with (out / 'qemu.log').open('w') as log:
         # QEMU's temporary disk snapshots must be writable even when the
@@ -1762,10 +2175,14 @@ def main():
                             ready &= translated_policy if expect_translated else direct_policy
                     if legacy_devices:
                         ready &= 'virtio-net ready device=' in text
+                    if args.iommu_testdev:
+                        ready &= TESTDEV_FINAL_LINE.search(text) is not None
                     if args.xhci_devices:
                         ready &= not check_xhci_devices(text, args.usb_high_speed)
                     if args.usb_net:
                         ready &= not check_usb_net(text)
+                    if args.usb_hub:
+                        ready &= not check_usb_hub(text, args.usb_input)
                 if not ready:
                     ready_at = None
                 if ready and ready_at is None:
@@ -1804,9 +2221,11 @@ def main():
                       # entry trace alone also appears when a write fails.
                       'guest_created_directories': re.search(
                           r'FsCreate returned 0 \(0x[0-9a-fA-F]+\) apps\r?$', text, re.MULTILINE) is not None}
+            # The VT-d case function-group has no virtio disk.
+            virtio_used = result['virtio_completions'] > 0 or args.vtd_case == 'function-group'
             result['pass'] = (result['boot_complete'] and observed >= args.observe_seconds
                               and result['cpus_online'] == 4 and not failures
-                              and not result['virtio_errors'] and result['virtio_completions'] > 0
+                              and not result['virtio_errors'] and virtio_used
                               and result['storage_reads'] > 0 and result['storage_writes'] > 0
                               and result['guest_created_directories'])
             if negative:
@@ -1825,11 +2244,16 @@ def main():
                     result['message_interrupts'] = check_message_interrupts(args.iommu, text)
                     result['pass'] &= not result['message_interrupts']['problems']
             if args.iommu == 'smmuv3':
-                result['smmu'] = evaluate_smmu_case(args.smmu_case, text, trace, qmp, out, result)
+                result['smmu'] = evaluate_smmu_case(args.smmu_case, text, trace, qmp, out, result,
+                                                    args.iommu_testdev)
                 result['pass'] &= not result['smmu']['problems']
             if args.iommu == 'intel':
-                result['vtd'] = evaluate_vtd_case(args.vtd_case, text, trace, qmp, out, result)
+                result['vtd'] = evaluate_vtd_case(args.vtd_case, text, trace, qmp, out, result,
+                                                  args.iommu_testdev)
                 result['pass'] &= not result['vtd']['problems']
+            if args.iommu_testdev and args.iommu == 'none':
+                result['testdev'] = check_direct_testdev(text, trace)
+                result['pass'] &= not result['testdev']['problems']
             if args.arch == 'amd64':
                 result['acpi'] = {'problems': check_acpi_x86(text, args.machine, args.acpitable is not None,
                                                              args.expect_failed_ini,
@@ -1841,6 +2265,9 @@ def main():
             if args.usb_net:
                 result['usb_net'] = {'problems': check_usb_net(text)}
                 result['pass'] &= not result['usb_net']['problems']
+            if args.usb_hub:
+                result['usb_hub'] = {'problems': check_usb_hub(text, args.usb_input)}
+                result['pass'] &= not result['usb_hub']['problems']
             if args.expect_failed_ini is not None:
                 result['namespace'] = {'problems': check_namespace_failures(text, args.expect_failed_ini)}
                 result['pass'] &= not result['namespace']['problems']
@@ -1858,7 +2285,7 @@ def main():
             if args.usb_input:
                 result['usb_input'] = usb_input
                 result['pass'] &= usb_input is not None and not usb_input['problems']
-            if args.blank_ahci_disk:
+            if blank_disk:
                 blank = next(block['stats'] for block in blocks if block.get('device') == 'blank')
                 result['blank_disk_reads'] = blank['rd_operations']
                 result['blank_disk_writes'] = blank['wr_operations']

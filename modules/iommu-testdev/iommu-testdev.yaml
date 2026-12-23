@@ -1,0 +1,13 @@
+driver:
+  # Access device registers.
+  capabilities:
+    - deviceio-access
+
+  type:
+    - class: 0
+    - subclass: 0
+  # QEMU's iommu-testdev. QEMU's pci-testdev has the same IDs, and the driver
+  # leaves it alone.
+  vendors:
+    - 0x1b36:
+      - 0x0005

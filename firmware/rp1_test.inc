@@ -39,6 +39,180 @@ __Rp1Property(const struct FdtPciHost* host, uint32_t node, const char* name)
     return NULL;
 }
 
+// Builds the bus after a change to the description of one child. Only that
+// child is missing, and it has one error line.
+static void
+__Rp1LeftOut(
+    _In_ const struct FdtPciHost* host,
+    _In_ const struct PciBar*     bars,
+    _In_ const char*              name,
+    _In_ unsigned int             children)
+{
+    struct Rp1Bus* bus = NULL;
+
+    g_diagnosticNeedle = " is left out, ";
+    g_diagnosticMatches = 0;
+    CHECK(__FixtureRp1Bus(host, bars, &bus) == OS_EOK);
+    CHECK(g_diagnosticMatches == 1);
+    g_diagnosticNeedle = NULL;
+    CHECK(bus->ChildCount == children - 1);
+    CHECK(__Rp1Find(bus, name) == NULL);
+    CHECK(__Rp1Find(bus, "usb@200000") != NULL);
+    CHECK(Rp1BusDestroy(bus) == OS_EOK);
+}
+
+static oserr_t
+__Rp1FirmwareHostDma(
+    _In_  PciHost_t*                host,
+    _Out_ struct PciDmaDescription* description)
+{
+    return FdtPciDmaMap(host->Firmware, &description->Map);
+}
+
+// Attaches the RP1 function after a change to the firmware. The children named
+// in missing are left out with one error line each, and all others are there.
+static void
+__Rp1AttachWithout(
+    _In_ const struct FdtPciHost* firmware,
+    _In_ const struct PciBar*     bars,
+    _In_ unsigned int             children,
+    _In_ const char* const*       missing,
+    _In_ unsigned int             missingCount)
+{
+    const struct PciHostOperations operations = { .GetDmaDescription = __Rp1FirmwareHostDma };
+    PciHost_t                      host = { .Operations = &operations, .Firmware = firmware };
+    PciNativeHeader_t              header = { .VendorId = RP1_VENDOR_ID, .DeviceId = RP1_DEVICE_ID };
+    PciDevice_t                    endpoint = { .Host = &host, .Header = &header, .Bus = 1 };
+    struct Rp1Bus*                 bus;
+    struct Rp1Child*               child;
+    unsigned int                   listed = 0;
+
+    CHECK(__RefreshFixture(firmware->Tree) == OS_EOK);
+    endpoint.Handler = &g_rp1PciHandler;
+    endpoint.Resources.Firmware = firmware;
+    memcpy(endpoint.Resources.Bars, bars, sizeof(endpoint.Resources.Bars));
+
+    g_diagnosticNeedle = " is left out, ";
+    g_diagnosticMatches = 0;
+    CHECK(endpoint.Handler->Attach(&endpoint, &endpoint.Resources, &endpoint.Attachment) == OS_EOK);
+    CHECK(g_diagnosticMatches == missingCount);
+    g_diagnosticNeedle = NULL;
+
+    bus = endpoint.Attachment;
+    CHECK(bus->ChildCount == children - missingCount);
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        listed++;
+    }
+    CHECK(listed == bus->ChildCount);
+    for (unsigned int i = 0; i < missingCount; i++) {
+        CHECK(__Rp1Find(bus, missing[i]) == NULL);
+    }
+    CHECK(__Rp1Find(bus, "ethernet@100000") != NULL);
+    CHECK(Rp1BusDestroy(bus) == OS_EOK);
+}
+
+// Gives a property of a node another name that the tree uses somewhere.
+// Returns the old name, to put it back with __Rp1Word.
+static uint8_t*
+__Rp1Rename(
+    _In_  const struct FdtPciHost* host,
+    _In_  uint8_t*                 value,
+    _In_  const char*              name,
+    _Out_ uint32_t*                oldName)
+{
+    uint8_t* base = (uint8_t*)__TreeFixtureFor(host->Tree)->Blob;
+    char*    strings = (char*)base + FdtReadBe32(base + 12);
+    uint32_t length = FdtReadBe32(base + 32);
+    uint8_t* nameOffset = value - 4;
+
+    *oldName = FdtReadBe32(nameOffset);
+    for (uint32_t offset = 0; offset < length; offset += (uint32_t)strlen(strings + offset) + 1) {
+        if (!strcmp(strings + offset, name)) {
+            __Word(nameOffset, offset);
+            return nameOffset;
+        }
+    }
+    CHECK(!"the tree does not use the name");
+    return NULL;
+}
+
+// A child names a source the RP1 does not have. The firmware decoder refuses
+// such a number, so the number is changed after the children were read.
+static void
+__Rp1SourceOutOfRange(
+    _In_ const struct FdtPciHost* firmware,
+    _In_ const struct PciBar*     bars,
+    _In_ unsigned int             children)
+{
+    const struct PciHostOperations operations = { .GetDmaDescription = __Rp1FirmwareHostDma };
+    PciHost_t                      host = { .Operations = &operations, .Firmware = firmware };
+    PciNativeHeader_t              header = { .VendorId = RP1_VENDOR_ID, .DeviceId = RP1_DEVICE_ID };
+    PciDevice_t                    endpoint = { .Host = &host, .Header = &header, .Bus = 1 };
+    struct Rp1Bus*                 bus;
+
+    endpoint.Handler = &g_rp1PciHandler;
+    endpoint.Resources.Firmware = firmware;
+    memcpy(endpoint.Resources.Bars, bars, sizeof(endpoint.Resources.Bars));
+    CHECK(endpoint.Handler->Attach(&endpoint, &endpoint.Resources, &endpoint.Attachment) == OS_EOK);
+    bus = endpoint.Attachment;
+    CHECK(bus->ChildCount == children);
+
+    __Rp1Find(bus, "usb@200000")->Firmware.Interrupts[0].Number = FDT_RP1_INTERRUPT_COUNT;
+    __Rp1Find(bus, "usb@300000")->Firmware.Interrupts[0].Number = UINT32_MAX;
+    g_diagnosticNeedle = "the RP1 has no interrupt source";
+    g_diagnosticMatches = 0;
+    __Rp1LeaveOutChildren(bus);
+    CHECK(g_diagnosticMatches == 2);
+    g_diagnosticNeedle = NULL;
+    CHECK(__Rp1Find(bus, "usb@200000") == NULL && __Rp1Find(bus, "usb@300000") == NULL);
+    CHECK(bus->ChildCount == children - 2 && __Rp1Find(bus, "ethernet@100000") != NULL);
+    CHECK(Rp1BusDestroy(bus) == OS_EOK);
+}
+
+// The checks between the children, made when the function is attached.
+static void
+__Rp1LeaveOut(
+    _In_ const struct FdtPciHost* host,
+    _In_ const struct PciBar*     bars,
+    _In_ const struct Rp1Bus*     inventory)
+{
+    const struct Rp1Child* usb0 = __Rp1Find((struct Rp1Bus*)inventory, "usb@200000");
+    const struct Rp1Child* usb1 = __Rp1Find((struct Rp1Bus*)inventory, "usb@300000");
+    const struct Rp1Child* gpio = __Rp1Find((struct Rp1Bus*)inventory, "gpio@d0000");
+    const char* const      both[] = { "usb@200000", "usb@300000" };
+    const char* const      one[] = { "gpio@d0000" };
+    const char* const      noDma[] = { "usb@300000" };
+    unsigned int           count = inventory->ChildCount;
+    uint8_t*               property;
+    uint32_t               saved;
+
+    CHECK(usb0 != NULL && usb1 != NULL && gpio != NULL);
+    __Rp1AttachWithout(host, bars, count, NULL, 0);
+
+    // Two children on one interrupt source: neither is published.
+    property = __Rp1Property(host, usb1->Firmware.NodeOffset, "interrupts");
+    saved = FdtReadBe32(property);
+    __Word(property, usb0->Firmware.Interrupts[0].Number);
+    __Rp1AttachWithout(host, bars, count, both, 2);
+    __Word(property, saved);
+
+    // One child that names a source twice.
+    property = __Rp1Property(host, gpio->Firmware.NodeOffset, "interrupts");
+    saved = FdtReadBe32(property + 8);
+    __Word(property + 8, FdtReadBe32(property));
+    __Rp1AttachWithout(host, bars, count, one, 1);
+    __Word(property + 8, saved);
+
+    // A child behind an IOMMU has no direct DMA path. The other children keep
+    // theirs. Its "status" is renamed, and a node without one is enabled.
+    property = __Rp1Property(host, usb1->Firmware.NodeOffset, "status");
+    property = __Rp1Rename(host, property, "iommus", &saved);
+    __Rp1AttachWithout(host, bars, count, noDma, 1);
+    __Word(property, saved);
+    __Rp1AttachWithout(host, bars, count, NULL, 0);
+    __Rp1SourceOutOfRange(host, bars, count);
+}
+
 #include "rp1_lifetime_test.inc"
 #include "rp1_dma_test.inc"
 
@@ -253,14 +427,23 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     Rp1BusDestroy(second);
     second = NULL;
 
+    __Rp1LeaveOut(host, bars, bus);
+
+    // The BARs must cover the ranges of the bus. A BAR that is too small,
+    // missing or in the wrong place is a fault of the bus, and no child is used.
     g_rp1Children = 0;
     bars[1].Size--;
-    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) != OS_EOK);
-    CHECK(g_rp1Children == 0);
+    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) == OS_EINVALPARAMS);
     bars[1].Size++;
+    bars[2].Size--;
+    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) == OS_EINVALPARAMS);
     bars[2].Size = 0;
-    CHECK(__FixtureRp1Bus(host, bars, &second) != OS_EOK && second == NULL);
+    CHECK(__FixtureRp1Bus(host, bars, &second) == OS_EINVALPARAMS && second == NULL);
     bars[2].Size = 0x10000;
+    bars[2].CpuAddress += 0x10000;
+    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) == OS_EINVALPARAMS);
+    bars[2].CpuAddress -= 0x10000;
+    CHECK(g_rp1Children == 0);
     wrongHost.NodeOffset++;
     CHECK(__FixtureChildren(&wrongHost, bars, __Rp1Count, NULL) == OS_ENOENT);
     CHECK(g_rp1Children == 0);
@@ -269,12 +452,10 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     CHECK(property != NULL);
     saved = FdtReadBe32(property);
     __Word(property, 61);
-    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) == OS_ENOTSUPPORTED);
-    CHECK(g_rp1Children == 0);
+    __Rp1LeftOut(host, bars, "usb@300000", count);
     __Word(property, saved);
     __Word(property + 4, 8);
-    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) == OS_ENOTSUPPORTED);
-    CHECK(g_rp1Children == 0);
+    __Rp1LeftOut(host, bars, "usb@300000", count);
     __Word(property + 4, 1);
 
     property = __Rp1Property(host, usb1->Firmware.NodeOffset, "status");
@@ -296,8 +477,7 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     property = __Rp1Property(host, usb1->Firmware.NodeOffset, "reg");
     saved = FdtReadBe32(property + 12);
     __Word(property + 12, 0);
-    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) != OS_EOK);
-    CHECK(g_rp1Children == 0);
+    __Rp1LeftOut(host, bars, "usb@300000", count);
     __Word(property + 12, saved);
 
     wrongHost = *host;
@@ -306,9 +486,18 @@ __Rp1Acceptance(const struct FdtPciHost* host)
     __TreeFixtureFor(wrongHost.Tree)->Length++;
     CHECK(g_rp1Children == 0);
 
-    // Model firmware relocating its PCI target and the endpoint's assigned BARs.
+    // The ranges of the bus translate every child. With a bad entry no child is
+    // used.
+    CHECK(__RefreshFixture(host->Tree) == OS_EOK);
     CHECK(FdtFindResources(host->Tree,
         gpio->Firmware.Controller, &rp1) == OS_EOK);
+    saved = FdtReadBe32(rp1.Ranges + 24);
+    __Word((uint8_t*)rp1.Ranges + 24, 0);
+    CHECK(__FixtureChildren(host, bars, __Rp1Count, NULL) == OS_EINVALPARAMS);
+    CHECK(g_rp1Children == 0);
+    __Word((uint8_t*)rp1.Ranges + 24, saved);
+
+    // Model firmware relocating its PCI target and the endpoint's assigned BARs.
     __Word((uint8_t*)rp1.Ranges + 16, 0x800000);
     bars[1].CpuAddress += 0x800000;
     bars[2].CpuAddress += 0x800000;

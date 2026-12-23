@@ -288,6 +288,47 @@ __SlicesOfFullTable(void)
 }
 
 /**
+ * Both waits without a deadline, answered with a real error after a number of
+ * slices whose deadline passed. The caller gets the error, and nothing is
+ * asked again. The device stays usable.
+ */
+static void
+__ErrorInSlice(
+    _In_    uint32_t answered)
+{
+    struct V3DTestDevice device;
+    struct V3DTestScene  scene;
+    uint32_t             syncobj;
+
+    V3DTestStartService("limit-error", V3DTestServiceV3d42);
+    V3DTestOpenOrAbort(&device);
+    V3DTestCreateScene(device.Fd, &scene);
+    assert(v3d_vali_syncobj_create(device.Fd, 0, &syncobj) == 0);
+    assert(__Submit(device.Fd, &scene, syncobj) == 0);
+    g_v3dTest.ServiceAheadNs = 2 * V3D_VALI_WAIT_SLICE_NS;
+
+    // MaxCalls ends the test when the layer asks again after the error.
+    V3DTestResetCounts();
+    g_v3dTest.MaxCalls = answered + 1;
+    g_v3dTest.WaitError = OS_EPROTOCOL;
+    g_v3dTest.WaitErrorAfter = answered;
+    EXPECT_FAILURE(__WaitBuffer(device.Fd, scene.Target, UINT64_MAX), EPROTO);
+    assert(g_v3dTest.Calls == answered + 1);
+
+    V3DTestResetCounts();
+    g_v3dTest.WaitErrorAfter = answered;
+    assert(v3d_vali_syncobj_wait(device.Fd, &syncobj, 1, INT64_MAX, 0, NULL) == -EPROTO);
+    assert(g_v3dTest.Calls == answered + 1);
+
+    g_v3dTest.WaitError = OS_EOK;
+    g_v3dTest.MaxCalls = 0;
+    V3DTestSettle();
+    assert(__WaitBuffer(device.Fd, scene.Target, UINT64_MAX) == 0);
+    V3DTestClose(&device);
+    V3DTestStop();
+}
+
+/**
  * One silent call after which the device is lost.
  * The call is not repeated, logs one line with its name, and leaves nothing
  * in the Gracht client, so the client drops the late reply.
@@ -529,6 +570,8 @@ main(
     __SliceLength();
     __Slices();
     __SlicesOfFullTable();
+    __ErrorInSlice(0);
+    __ErrorInSlice(2);
     __SilentCreate();
     __SilentWait();
     __SilentSlice(0);

@@ -142,7 +142,10 @@ main(void)
         }
     }
     __TestPowerSequence(USBSPEED_HIGH, 0, 255, 4, 2);
-    __TestPowerSequence(USBSPEED_SUPER, 1, 255, 255, 0);
+    // A SuperSpeed hub has 15 ports at most (testing/hub_port_test.c covers
+    // the refusal of more). A USB 2 hub can name 255.
+    __TestPowerSequence(USBSPEED_SUPER, 1, 255, 15, 0);
+    __TestPowerSequence(USBSPEED_HIGH, 1, 255, 255, 0);
     puts("USB hub power: all ports, ganged/individual modes, full USB2/USB3 delay and power failure passed");
     return 0;
 }

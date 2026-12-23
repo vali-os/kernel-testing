@@ -47,24 +47,14 @@ BuildSplit(
     uint32_t            length,
     uint32_t            cut)
 {
-    NetPacketRef_t first = NET_PACKET_REF_INVALID;
-    NetPacketRef_t second = NET_PACKET_REF_INVALID;
-    NetPacketRef_t joined = NET_PACKET_REF_INVALID;
+    NetPacketRef_t packet = NET_PACKET_REF_INVALID;
 
-    CHECK_OK(NetPacketCreate(context, 0, &first));
-    CHECK_OK(NetPacketAppendCopy(context, &first, data, cut));
-    CHECK_OK(NetPacketSeal(context, &first));
-    CHECK_OK(NetPacketCreate(context, 0, &second));
-    CHECK_OK(NetPacketAppendCopy(context, &second, data + cut, length - cut));
-    CHECK_OK(NetPacketSeal(context, &second));
-
-    CHECK_OK(NetPacketCreate(context, 0, &joined));
-    CHECK_OK(NetPacketAppendRange(context, &joined, &first, 0, cut));
-    CHECK_OK(NetPacketAppendRange(context, &joined, &second, 0, length - cut));
-    CHECK_OK(NetPacketSeal(context, &joined));
-    CHECK_OK(NetPacketRelease(context, &first));
-    CHECK_OK(NetPacketRelease(context, &second));
-    return joined;
+    // Without headroom the prepended bytes always get a slice of their own.
+    CHECK_OK(NetPacketCreate(context, 0, &packet));
+    CHECK_OK(NetPacketAppendCopy(context, &packet, data + cut, length - cut));
+    CHECK_OK(NetPacketPrependCopy(context, &packet, data, cut));
+    CHECK_OK(NetPacketSeal(context, &packet));
+    return packet;
 }
 
 // Fills a test buffer with the stale pattern and starts a frame in it.
@@ -265,47 +255,6 @@ TestAppendPacket(void)
 }
 
 static void
-TestWrite(void)
-{
-    TestBuffer_t buffer;
-    NetFrame_t   frame;
-    NetFrame_t   closed = { 0 };
-    uint8_t      expected[40];
-    uint8_t      field[4] = { 0x11, 0x22, 0x33, 0x44 };
-
-    FillSequence(expected, sizeof(expected), 20);
-    StartFrame(&buffer, &frame);
-    CHECK_OK(NetFrameAppend(&frame, expected, sizeof(expected)));
-
-    // Written bytes are replaced in place. The frame keeps its length.
-    CHECK_OK(NetFrameWrite(&frame, 0, field, 4));
-    memcpy(&expected[0], field, 4);
-    CHECK_OK(NetFrameWrite(&frame, 17, field, 3));
-    memcpy(&expected[17], field, 3);
-    CHECK_OK(NetFrameWrite(&frame, 36, field, 4));
-    memcpy(&expected[36], field, 4);
-    CheckFrame(&buffer, &frame, expected, sizeof(expected));
-
-    // A range that reaches past the written bytes is refused as a whole, so
-    // a write can never make an unwritten byte part of the frame.
-    CHECK_STATUS(OS_EBUFFER, NetFrameWrite(&frame, 37, field, 4));
-    CHECK_STATUS(OS_EBUFFER, NetFrameWrite(&frame, 40, field, 1));
-    CHECK_STATUS(OS_EBUFFER, NetFrameWrite(&frame, 41, field, 0));
-    CHECK_STATUS(OS_EBUFFER, NetFrameWrite(&frame, UINT32_MAX, field, 2));
-    CHECK_STATUS(OS_EBUFFER, NetFrameWrite(&frame, 2, field, UINT32_MAX));
-    CheckFrame(&buffer, &frame, expected, sizeof(expected));
-
-    // An empty write at the end is allowed and changes nothing.
-    CHECK_OK(NetFrameWrite(&frame, 40, NULL, 0));
-
-    CHECK_STATUS(OS_EINVALPARAMS, NetFrameWrite(NULL, 0, field, 4));
-    CHECK_STATUS(OS_EINVALPARAMS, NetFrameWrite(&closed, 0, field, 4));
-    CHECK_STATUS(OS_EINVALPARAMS, NetFrameWrite(&frame, 0, NULL, 4));
-    CHECK_STATUS(OS_EINVALPARAMS, NetFrameWrite(&frame, 0, &buffer.Bytes[8], 4));
-    CheckFrame(&buffer, &frame, expected, sizeof(expected));
-}
-
-static void
 TestChecksumRequest(void)
 {
     TestBuffer_t              buffer;
@@ -348,9 +297,8 @@ TestChecksumRequest(void)
 }
 
 // Builds one UDP datagram the way the stack will: the headers are appended
-// one after the other, the payload comes from a packet, and a field of the IP
-// header is replaced at the end. The result must equal a frame that was put
-// together in plain memory.
+// one after the other and the payload comes from a packet. The result must
+// equal a frame that was put together in plain memory.
 static void
 TestWholeFrame(void)
 {
@@ -360,13 +308,14 @@ TestWholeFrame(void)
     NetPacketRef_t      payload;
     uint8_t             reference[LIMIT];
     uint8_t             payloadBytes[50];
-    uint8_t             headerChecksum[2];
     uint32_t            udpStart;
 
     // 14 bytes of Ethernet header, 20 of IPv4, 8 of UDP and 50 of payload.
     FillSequence(reference, 42, 60);
     FillSequence(payloadBytes, sizeof(payloadBytes), 120);
     memcpy(&reference[42], payloadBytes, sizeof(payloadBytes));
+    // The IPv4 header checksum is at offset 10 of the IP header.
+    DDKWriteBe16(&reference[14 + 10], 0x1234);
     payload = BuildSplit(context, payloadBytes, sizeof(payloadBytes), 21);
 
     StartFrame(&buffer, &frame);
@@ -377,11 +326,6 @@ TestWholeFrame(void)
     CHECK_OK(NetFrameAppend(&frame, &reference[34], 8));
     CHECK_OK(NetFrameSetChecksum(&frame, udpStart, 6, true));
     CHECK_OK(NetFrameAppendPacket(context, &frame, &payload, 0, sizeof(payloadBytes)));
-
-    // The IPv4 header checksum is at offset 10 of the IP header.
-    DDKWriteBe16(headerChecksum, 0x1234);
-    CHECK_OK(NetFrameWrite(&frame, 14 + 10, headerChecksum, sizeof(headerChecksum)));
-    memcpy(&reference[14 + 10], headerChecksum, sizeof(headerChecksum));
 
     CheckFrame(&buffer, &frame, reference, 92);
     CHECK(NetFrameGetChecksum(&frame)->Start == 34);
@@ -397,7 +341,6 @@ main(void)
     TestAppend();
     TestAppendRefusals();
     TestAppendPacket();
-    TestWrite();
     TestChecksumRequest();
     TestWholeFrame();
     printf("frame_test: ok\n");

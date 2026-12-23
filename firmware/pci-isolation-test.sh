@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Host test of PciFindExtendedCapability, the bridge and ACS rules of
-# PciDeviceCheckIsolation (with its table of Root Ports that isolate without
-# an ACS capability) and PciDeviceEnableAcs in services/deviced/bus/pci.
+# Host test of PciFindExtendedCapability, PciDeviceGetFunctionGroup (the bridge
+# and ACS rules, the table of Root Ports that isolate without an ACS capability
+# and the function groups) and PciDeviceEnableAcs in services/deviced/bus/pci,
+# and of the DMA description and the DMA stop of a function group (device.c).
 # With --mutation-check, each listed mutation must fail a test assertion.
 set -euo pipefail
 
@@ -23,12 +24,13 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -fsanitize=address,undefined -g)
 for include in librt/libfdt/include kernel/include boot/include librt/libc/include librt/libos/include \
                librt/libddk/include librt/libds/include librt/libgracht/include \
-               librt/libacpi/source/include services/deviced services/deviced/include; do
+               librt/libacpi/source/include services/deviced services/deviced/include \
+               services/deviced/bus/pci; do
     flags+=(-I "$root/$include")
 done
 
 # The production sources must also build on their own, outside the test.
-for source in config isolation; do
+for source in config isolation device; do
     clang "${flags[@]}" -Wno-unused-command-line-argument -Wall -Werror -c \
         "$root/services/deviced/bus/pci/$source.c" -o "$temporary/$source.o"
 done
@@ -49,6 +51,7 @@ output = Path(sys.argv[2])
 sources = {
     "config": (root / "services/deviced/bus/pci/config.c").read_text(),
     "isolation": (root / "services/deviced/bus/pci/isolation.c").read_text(),
+    "device": (root / "services/deviced/bus/pci/device.c").read_text(),
 }
 
 mutations = [
@@ -88,12 +91,6 @@ mutations = [
      "status = PciDeviceCheckBridges(device, &bridge, &type);",
      "status = OS_EOK;"),
     # ACS rule
-    ("function-never-checked", "isolation",
-     "    if (multifunction) {\n        // A function that is not a bridge",
-     "    if (0) {\n        // A function that is not a bridge"),
-    ("function-always-checked", "isolation",
-     "    if (multifunction) {\n        // A function that is not a bridge",
-     "    if (1) {\n        // A function that is not a bridge"),
     ("upstream-never-checked", "isolation",
      "if (!__PciIsMultifunction(bridge, headerType)) {\n                continue;",
      "if (1) {\n                continue;"),
@@ -117,11 +114,11 @@ mutations = [
      "missing = capabilities & PCI_ACS_ISOLATION_BITS & (uint16_t)~control;",
      "missing = 0;"),
     ("check-unreadable-registers", "isolation",
-     "    if (capabilities == 0xFFFF || control == 0xFFFF) {\n        WARNING(\"PciDeviceCheckIsolation",
-     "    if (0) {\n        WARNING(\"PciDeviceCheckIsolation"),
+     "    if (capabilities == 0xFFFF || control == 0xFFFF) {\n        WARNING(\"PciDeviceGetFunctionGroup",
+     "    if (0) {\n        WARNING(\"PciDeviceGetFunctionGroup"),
     ("check-truncated-capability", "isolation",
-     "    if (offset > PCI_EXPRESS_CONFIG_SPACE_SIZE - PCI_ACS_REGISTERS_END) {\n        WARNING(\"PciDeviceCheckIsolation",
-     "    if (0) {\n        WARNING(\"PciDeviceCheckIsolation"),
+     "    if (offset > PCI_EXPRESS_CONFIG_SPACE_SIZE - PCI_ACS_REGISTERS_END) {\n        WARNING(\"PciDeviceGetFunctionGroup",
+     "    if (0) {\n        WARNING(\"PciDeviceGetFunctionGroup"),
     ("check-dead-header", "isolation",
      "if (headerType == 0xFF) {",
      "if (0) {"),
@@ -145,8 +142,8 @@ mutations = [
      "    if (type != PCI_EXPRESS_TYPE_ROOT_PORT) {\n        return NULL;",
      "    if (0) {\n        return NULL;"),
     ("table-function-as-root-port", "isolation",
-     "status = __PciCheckAcs(device, device, type, \"function\");",
-     "status = __PciCheckAcs(device, device, PCI_EXPRESS_TYPE_ROOT_PORT, \"function\");"),
+     "status = __PciReadAcs(device, function, type, \"function\", &state);",
+     "status = __PciReadAcs(device, function, PCI_EXPRESS_TYPE_ROOT_PORT, \"function\", &state);"),
     ("table-entry-bits", "isolation",
      "0x0120, PCI_ACS_ISOLATION_BITS,",
      "0x0120, PCI_ACS_ISOLATION_BITS & ~PCI_ACS_UPSTREAM_FORWARDING,"),
@@ -169,8 +166,109 @@ mutations = [
      "            vendorId, deviceId);\n        return NULL;",
      "            vendorId, deviceId);\n        return &g_pciAcsRootPorts[SIZEOF_ARRAY(g_pciAcsRootPorts) - 1];"),
     ("table-debug-line-missing", "isolation",
-     "DEBUG(\"PciDeviceCheckIsolation",
-     "TRACE(\"PciDeviceCheckIsolation"),
+     "DEBUG(\"PciDeviceGetFunctionGroup",
+     "TRACE(\"PciDeviceGetFunctionGroup"),
+    # Function groups (PciDeviceGetFunctionGroup)
+    ("group-never", "isolation",
+     "    if (multifunction) {\n        status = __PciIsFunctionSeparate(",
+     "    if (0) {\n        status = __PciIsFunctionSeparate("),
+    ("group-single-function-checked", "isolation",
+     "    if (multifunction) {\n        status = __PciIsFunctionSeparate(",
+     "    if (1) {\n        status = __PciIsFunctionSeparate("),
+    ("group-of-separate-function", "isolation",
+     "    if (!separate) {\n        return __PciCollectFunctionGroup(",
+     "    if (multifunction) {\n        return __PciCollectFunctionGroup("),
+    ("group-path-not-checked", "isolation",
+     "    // function, whatever its group would be.\n    status = __PciCheckAcsPath(device);",
+     "    // function, whatever its group would be.\n    status = OS_EOK;"),
+    ("group-without-the-rules-before-acs", "isolation",
+     "    TRACE(\"PciDeviceGetFunctionGroup(%u:%u:%u.%u)\",\n"
+     "        device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);\n\n"
+     "    status = __PciCheckBeforeAcs(device, &multifunction);\n    if (status != OS_EOK) {",
+     "    status = __PciCheckBeforeAcs(device, &multifunction);\n    if (device == device->Host->RootDevice) {"),
+    ("group-takes-separate-siblings", "isolation",
+     "            if (separate) {\n                continue;", "            if (0) {\n                continue;"),
+    ("group-member-warns", "isolation",
+     "    *separateOut = state.Missing == 0;",
+     "    if (state.Missing != 0) {\n        WARNING(\"no ACS\");\n    }\n"
+     "    *separateOut = state.Missing == 0;"),
+    ("group-any-capability-separates", "isolation",
+     "    *separateOut = state.Missing == 0;",
+     "    *separateOut = state.Missing == 0 || state.Offset != 0;"),
+    ("group-table-ignored", "isolation",
+     "    type = PciReadExpressPortType(function, &offset, &capabilities);", "    type = -1;"),
+    ("group-sibling-header-unread", "isolation",
+     "    if (PciReadHeaderType(sibling->Host, sibling->Bus, sibling->Slot, sibling->Function) == 0xFF) {",
+     "    if (0) {"),
+    ("group-skips-unreadable-sibling", "isolation",
+     "            status = __PciIsSiblingSeparate(device, function, &separate);\n"
+     "            if (status != OS_EOK) {\n                return status;",
+     "            status = __PciIsSiblingSeparate(device, function, &separate);\n"
+     "            if (status != OS_EOK) {\n                continue;"),
+    ("group-unreadable-registers-are-off", "isolation",
+     "    status = __PciReadAcs(device, function, type, \"function\", &state);\n"
+     "    if (status != OS_EOK) {\n        return status;",
+     "    status = __PciReadAcs(device, function, type, \"function\", &state);\n"
+     "    if (status != OS_EOK) {\n        *separateOut = 0;\n        return OS_EOK;"),
+    ("group-with-bridge", "isolation",
+     "        if (function->IsBridge) {", "        if (0) {"),
+    ("group-with-its-own-bridge", "isolation",
+     "        if (function->IsBridge) {", "        if (function->IsBridge && function != device) {"),
+    ("group-across-slots", "isolation",
+     "        if (function->Bus == device->Bus && function->Slot == device->Slot) {",
+     "        if (function->Bus == device->Bus) {"),
+    ("group-across-buses", "isolation",
+     "        if (function->Bus == device->Bus && function->Slot == device->Slot) {",
+     "        if (function->Slot == device->Slot) {"),
+    ("group-unsorted", "isolation",
+     "        function = functions[i];", "        function = functions[PCI_FUNCTION_GROUP_MAX - 1 - i];"),
+    ("group-misses-function-7", "isolation",
+     "    for (unsigned int i = 0; i < PCI_FUNCTION_GROUP_MAX; i++) {",
+     "    for (unsigned int i = 0; i < PCI_FUNCTION_GROUP_MAX - 1; i++) {"),
+    # The DMA description of a member (__PciDescribeGroup)
+    ("describe-translated-alone", "device",
+     "    if (routeKind == DmDmaRouteKindTranslated) {", "    if (0) {"),
+    ("describe-direct-group", "device",
+     "    if (routeKind == DmDmaRouteKindTranslated) {", "    if (1) {"),
+    ("describe-host-is-the-function", "device",
+     "    description->HostId = group->Members[0]->DeviceId;", "    description->HostId = device->DeviceId;"),
+    ("describe-host-is-the-last-member", "device",
+     "    description->HostId = group->Members[0]->DeviceId;",
+     "    description->HostId = group->Members[group->Count - 1]->DeviceId;"),
+    ("describe-member-without-id", "device",
+     "        if (member->DeviceId == UUID_INVALID) {", "        if (device->DeviceId == UUID_INVALID) {"),
+    ("describe-function-as-other-member", "device",
+     "        if (member != device) {", "        if (1) {"),
+    ("describe-member-requester", "device",
+     "                .RequesterId = __PciRequesterId(member)", "                .RequesterId = __PciRequesterId(device)"),
+    ("describe-member-device", "device",
+     "                .DeviceId = member->DeviceId,", "                .DeviceId = device->DeviceId,"),
+    # The DMA stop of a group (__PciStopDma)
+    ("stop-host-function-only", "device",
+     "        PciHostIsTranslated(device->Host) ? DmDmaRouteKindTranslated : DmDmaRouteKindDirect,",
+     "        DmDmaRouteKindDirect,"),
+    ("stop-group-on-direct-host", "device",
+     "        PciHostIsTranslated(device->Host) ? DmDmaRouteKindTranslated : DmDmaRouteKindDirect,",
+     "        DmDmaRouteKindTranslated,"),
+    ("stop-ends-at-first-failure", "device",
+     "            status = memberStatus;\n", "            status = memberStatus;\n            break;\n"),
+    ("stop-last-member-decides", "device",
+     "        if (memberStatus != OS_EOK) {\n            status = memberStatus;\n        }\n",
+     "        status = memberStatus;\n"),
+    ("stop-member-with-handler", "device",
+     "        status = __PciCheckCanStopDma(group.Members[i]);", "        status = OS_EOK;"),
+    ("stop-unknown-group-is-final", "device",
+     "device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);\n"
+     "        return OS_EDEVFAULT;\n    }\n\n    for (",
+     "device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);\n"
+     "        return status;\n    }\n\n    for ("),
+    ("stop-group-outside-lock", "device",
+     "    PciCriticalSectionEnter();\n    status = __PciReadDmaGroup(\n        device,\n"
+     "        PciHostIsTranslated(device->Host) ? DmDmaRouteKindTranslated : DmDmaRouteKindDirect,\n"
+     "        &group\n    );\n    PciCriticalSectionLeave();\n",
+     "    status = __PciReadDmaGroup(\n        device,\n"
+     "        PciHostIsTranslated(device->Host) ? DmDmaRouteKindTranslated : DmDmaRouteKindDirect,\n"
+     "        &group\n    );\n"),
     # ACS enabling
     ("enable-unreported-bits", "isolation",
      "wanted = capabilities & PCI_ACS_ISOLATION_BITS;",
@@ -205,11 +303,12 @@ PYTHON
 
 rejected=0
 while IFS=: read -r name kind; do
-    if [[ $kind == config ]]; then
-        extra=("-DCONFIG_SOURCE=\"$temporary/$name-$kind.c\"")
-    else
-        extra=("-DISOLATION_SOURCE=\"$temporary/$name-$kind.c\"")
-    fi
+    case $kind in
+        config) macro=CONFIG_SOURCE ;;
+        isolation) macro=ISOLATION_SOURCE ;;
+        device) macro=PCI_DEVICE_SOURCE ;;
+    esac
+    extra=("-D$macro=\"$temporary/$name-$kind.c\"")
     # A mutation that does not compile proves nothing, so a build failure
     # stops the run instead of counting as rejected.
     if ! clang "${flags[@]}" "${extra[@]}" "$root/testing/firmware/pci_isolation_test.c" -o "$temporary/$name"; then

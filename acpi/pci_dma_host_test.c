@@ -39,19 +39,25 @@
 #endif
 #include PCI_ROOT_LOAD_SOURCE
 // The PCI code asks the PciAcpiQuery fake below (bus/pci/acpi-query.h).
+#include <startup.h>
 #include <assert.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 static oserr_t g_status;
 static struct PciAddressWindow g_window = {.Space = PciAddressMemory32, .Length = 4096};
 static unsigned g_queries;
-static const char* g_lastLog;
+static char g_lastLog[512];
 
 void
 OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
+    va_list arguments;
+
     (void)level;
-    g_lastLog = format;
+    va_start(arguments, format);
+    vsnprintf(g_lastLog, sizeof(g_lastLog), format, arguments);
+    va_end(arguments);
 }
 
 const struct PciHostIdentification*
@@ -174,6 +180,37 @@ __RootWindows(PciHost_t* host)
     host->Resources.Count = savedCount;
 }
 
+// The DMA rules of a root are read once at boot. A stored failure can never
+// turn into another answer, so none of them may reach a caller as an error that
+// asks for a retry. The warning still names the stored status.
+static void
+__StoredFailureIsFinal(PciHost_t* host)
+{
+    const oserr_t retried[] = {OS_EOOM, OS_EBUSY, OS_EUNKNOWN};
+    const oserr_t permanent[] = {OS_ENOENT, OS_ENOTSUPPORTED, OS_EINVALPARAMS};
+    DmStartupResult_t startup;
+    char text[64];
+
+    for (size_t i = 0; i < SIZEOF_ARRAY(retried); i++) {
+        // Startup would try again for each of these.
+        __DmStartupFromStatus(retried[i], &startup);
+        assert(startup.Outcome == DmStartupRetry);
+
+        host->AcpiDmaStatus = retried[i];
+        __Failure(host, OS_ENOTSUPPORTED);
+        snprintf(text, sizeof(text), "DMA policy unavailable (%u)", retried[i]);
+        assert(strstr(g_lastLog, text) != NULL);
+    }
+    for (size_t i = 0; i < SIZEOF_ARRAY(permanent); i++) {
+        host->AcpiDmaStatus = permanent[i];
+        __Failure(host, OS_ENOTSUPPORTED);
+        snprintf(text, sizeof(text), "DMA policy unavailable (%u)", permanent[i]);
+        assert(strstr(g_lastLog, text) != NULL);
+    }
+    __DmStartupFromStatus(OS_ENOTSUPPORTED, &startup);
+    assert(startup.Outcome == DmStartupFailed);
+}
+
 int
 main(void)
 {
@@ -183,7 +220,6 @@ main(void)
                 .Flags = ACPI_PCI_DMA_DIRECT}};
     struct PciDmaDescription result;
     const uint64_t limits[] = {0, 0xffffffff, 0xffffffffffULL, UINT64_MAX - 1, UINT64_MAX};
-    const oserr_t failures[] = {OS_ENOENT, OS_ENOTSUPPORTED, OS_EOOM, OS_EINVALPARAMS, OS_EUNKNOWN};
 
     __LoadRoot();
     g_queries = 0;
@@ -211,10 +247,7 @@ main(void)
     host.Operations = &g_pciDtEcamOperations;
     assert(PciHostGetDmaDescription(&host, &result) == OS_ENOTSUPPORTED);
 
-    for (size_t i = 0; i < SIZEOF_ARRAY(failures); i++) {
-        host.AcpiDmaStatus = failures[i];
-        __Failure(&host, failures[i]);
-    }
+    __StoredFailureIsFinal(&host);
     host.AcpiDmaStatus = UINT32_MAX;
     __Failure(&host, OS_EINVALPARAMS);
     host.AcpiDmaStatus = OS_EOK;
@@ -275,7 +308,7 @@ main(void)
     assert(PciHostGetDmaDescription(&host, &result) == OS_EOK);
     assert(result.Map.Ranges[0].Length == 0x100000000ULL);
     host.AcpiDmaStatus = OS_EOOM;
-    assert(PciHostGetDmaDescription(&host, &result) == OS_EOOM);
+    assert(PciHostGetDmaDescription(&host, &result) == OS_ENOTSUPPORTED);
 #endif
     puts("ACPI PCI DMA host: PASS");
     return 0;

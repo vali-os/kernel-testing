@@ -762,7 +762,7 @@ __TestSyncOnSet(void)
     static const unsigned int otherFlags[] = {
         MAPPING_USERSPACE | MAPPING_COMMIT,
         MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_READONLY,
-        MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_WRITES_CODE,
+        MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_XHWSYNC,
         TEST_USER_CODE | MAPPING_DEVICE,
         TEST_USER_CODE | MAPPING_DEVICE | MAPPING_NOCACHE
     };
@@ -965,7 +965,7 @@ __TestCodeSyncs(void)
     CHECK(MmuCloneVirtualSpace(NULL, &g_process, 0) == OS_EOK);
 
     // The page tables do not know the flag of a loader's mapping.
-    CHECK(__EncodeAttributes(MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_WRITES_CODE) ==
+    CHECK(__EncodeAttributes(MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_XHWSYNC) ==
           __EncodeAttributes(MAPPING_USERSPACE | MAPPING_COMMIT));
 
     __TestSyncOnSet();

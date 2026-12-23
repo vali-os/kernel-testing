@@ -1,11 +1,15 @@
 // Exercise actual BAR placement and configuration writes with modeled PCI functions.
 #include "../../services/deviced/bus/pci/bars.c"
-#include "../../services/deviced/bus/pci/bar-assignment.c"
+#ifndef PCI_ASSIGNMENT_SOURCE
+#define PCI_ASSIGNMENT_SOURCE "../../services/deviced/bus/pci/bar-assignment.c"
+#endif
+#include PCI_ASSIGNMENT_SOURCE
 #include "../../services/deviced/bus/pci/config.c"
 #include "../../librt/libds/list.c"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <string.h>
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -17,6 +21,9 @@ static int g_rejectCommand;
 static struct PciAddressWindow g_windows[16];
 static PciHost_t g_host;
 static PciDevice_t g_nodes[8];
+// The error lines, and those among them that say a BAR has no address.
+static unsigned int g_errors;
+static unsigned int g_unplacedLines;
 
 void
 OSSysLogWrite(
@@ -24,8 +31,13 @@ OSSysLogWrite(
     _In_ const char* format,
     ...)
 {
-    (void)level;
-    (void)format;
+    if (level != OSSYSLOGLEVEL_ERROR) {
+        return;
+    }
+    g_errors++;
+    if (strstr(format, "has no address, %s decoding") != NULL) {
+        g_unplacedLines++;
+    }
 }
 
 static size_t
@@ -88,6 +100,8 @@ __Reset(void)
     memset(&g_host, 0, sizeof(g_host));
     memset(g_windows, 0, sizeof(g_windows));
     g_writes = 0;
+    g_errors = 0;
+    g_unplacedLines = 0;
     g_rejectBar = 0;
     g_badRollback = 0;
     g_rejectCommand = 0;
@@ -135,6 +149,28 @@ __Bar(
     }
 }
 
+// Runs the assignment and checks that it gave up on exactly count BARs, with
+// one error line for each. A second pass, as startup makes one, changes and
+// logs nothing.
+static void
+__AssignUnplaced(
+    _In_ unsigned int count)
+{
+    unsigned int writes;
+
+    g_errors = 0;
+    g_unplacedLines = 0;
+    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
+    CHECK(g_unplacedLines == count);
+    CHECK(g_errors == count);
+    CHECK(g_host.Status.State != PciHostConfigurationUnknown);
+
+    writes = g_writes;
+    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
+    CHECK(g_writes == writes);
+    CHECK(g_errors == count);
+}
+
 static void
 __TestPi4(void)
 {
@@ -169,9 +205,15 @@ __TestLimits(void)
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
     CHECK(g_config[1][4] == 0x4004 && g_config[1][5] == 1);
     CHECK(g_nodes[1].Resources.Bars[0].BusAddress == 0x100004000ULL);
+    // The window has no address below 4 GiB for a 32-bit BAR. The BAR that has
+    // an address keeps it, and memory decoding goes off for the function.
     __Bar(1, 2, 2, 0, 0, 0x1000);
-    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOOM);
-    CHECK(g_config[1][6] == 0);
+    __AssignUnplaced(1);
+    CHECK(g_config[1][6] == 0 && g_nodes[1].Resources.Bars[2].State == PciBarUnplaced);
+    CHECK(g_config[1][4] == 0x4004 && g_nodes[1].Resources.Bars[0].State == PciBarAssigned);
+    CHECK(g_config[1][1] == (7 & ~PCI_COMMAND_MMIO));
+    CHECK(PciFunctionHasUnplacedBar(g_nodes[1].Resources.Bars, 0));
+    CHECK(!PciFunctionHasUnplacedBar(g_nodes[1].Resources.Bars, 1));
 
     __Reset();
     __Child(1, 0);
@@ -180,21 +222,25 @@ __TestLimits(void)
     __Bar(1, 0, 3, 4, 0, 0x1000);
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
     __Bar(1, 2, 3, 4, 0, 0x1000);
-    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOOM);
+    __AssignUnplaced(1);
+    CHECK(g_nodes[1].Resources.Bars[2].State == PciBarUnplaced);
 
     __Reset();
     __Child(1, 0);
     g_windows[0].Length = 0x800;
     __Bar(1, 0, 2, 0, 0, 0x1000);
-    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOOM && g_writes == 0);
+    __AssignUnplaced(1);
+    CHECK(g_config[1][4] == 0 && g_config[1][1] == (7 & ~PCI_COMMAND_MMIO));
+    __Bar(1, 0, 2, 0, 0, 0x1000);
     g_windows[0].Length = 0x1000;
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarAssigned);
 
     __Reset();
     __Child(1, 0);
     g_windows[0].Attributes = PCI_WINDOW_PREFETCHABLE;
     __Bar(1, 0, 2, 0, 0, 0x1000);
-    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOOM && g_writes == 0);
+    __AssignUnplaced(1);
     __Bar(1, 0, 2, 8, 0, 0x1000);
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
 
@@ -243,7 +289,71 @@ __TestBridges(void)
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK && g_config[2][4] == 0xc0100000);
     __Bar(2, 1, 2, 0, 0, 0x1000);
     g_config[1][0x20 / 4] = 0xfff0; // disabled forwarding
-    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOOM);
+    __AssignUnplaced(1);
+    CHECK(g_nodes[2].Resources.Bars[1].State == PciBarUnplaced);
+}
+
+// One BAR without a place costs its function the decoding of its kind only.
+static void
+__TestUnplaced(void)
+{
+    // An I/O BAR on a host with a memory window, as an Ethernet card on a
+    // Raspberry Pi has one. Node 1 keeps its memory BAR and memory decoding,
+    // and node 2 behind it in the walk is placed as well.
+    __Reset();
+    __Child(1, 0);
+    __Child(2, 0);
+    __Bar(1, 0, 2, 0, 0, 0x1000);
+    __Bar(1, 2, 1, 1, 0, 0x20);
+    __Bar(2, 0, 2, 0, 0, 0x1000);
+    __AssignUnplaced(1);
+    CHECK(g_nodes[1].Resources.Bars[2].State == PciBarUnplaced);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarAssigned && g_config[1][4] == 0xc0000000);
+    CHECK(g_config[1][1] == (7 & ~PCI_COMMAND_PORTIO));
+    CHECK(PciFunctionHasUnplacedBar(g_nodes[1].Resources.Bars, 1));
+    CHECK(!PciFunctionHasUnplacedBar(g_nodes[1].Resources.Bars, 0));
+    CHECK(g_nodes[2].Resources.Bars[0].State == PciBarAssigned && g_config[2][4] == 0xc0001000);
+    CHECK(g_config[2][1] == 7);
+
+    // The BAR that finds no place is the largest one and is tried first. It
+    // holds a stale address inside the window that the next BAR gets. The stale
+    // address reserves nothing, as the BAR does not decode it.
+    __Reset();
+    __Child(1, 0);
+    __Bar(1, 0, 2, 0, 0xc0000000, 0x8000000);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarOutsideWindow);
+    __Bar(1, 1, 2, 0, 0, 0x1000);
+    __AssignUnplaced(1);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarUnplaced);
+    CHECK(g_nodes[1].Resources.Bars[1].State == PciBarAssigned && g_config[1][5] == 0xc0000000);
+    CHECK(g_config[1][1] == (7 & ~PCI_COMMAND_MMIO));
+
+    // A bridge whose own memory BAR has no place forwards no memory any more,
+    // so the memory BAR behind it has no place either. Node 3 beside the
+    // bridge is not touched.
+    __Reset();
+    __Child(1, 0);
+    __Child(2, 1);
+    __Child(3, 0);
+    g_nodes[1].IsBridge = 1;
+    g_config[1][0x20 / 4] = 0xc010c010;
+    __Bar(1, 0, 2, 0, 0, 0x8000000);
+    __Bar(2, 0, 2, 0, 0, 0x1000);
+    __Bar(3, 0, 2, 0, 0, 0x1000);
+    __AssignUnplaced(2);
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarUnplaced);
+    CHECK(g_nodes[2].Resources.Bars[0].State == PciBarUnplaced);
+    CHECK(g_config[1][1] == (7 & ~PCI_COMMAND_MMIO) && g_config[2][1] == (7 & ~PCI_COMMAND_MMIO));
+    CHECK(g_nodes[3].Resources.Bars[0].State == PciBarAssigned && g_config[3][1] == 7);
+
+    // Decoding that cannot be turned off stops the whole host.
+    __Reset();
+    __Child(1, 0);
+    __Bar(1, 0, 1, 1, 0, 0x20);
+    g_rejectCommand = 1;
+    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EUNKNOWN);
+    CHECK(g_host.Status.State == PciHostConfigurationUnknown);
+    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_ENOTSUPPORTED);
 }
 
 static void
@@ -254,11 +364,13 @@ __TestFailures(void)
     __Reset();
     __Child(1, 0);
     __Bar(1, 0, 3, 4, 0, 0x1000);
+    // A BAR that does not take its address is put back and given up on.
     g_rejectBar = 0x14;
-    CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EUNKNOWN);
-    CHECK(g_config[1][4] == 4 && g_config[1][5] == 0 && g_config[1][1] == 7);
-    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarUnassigned);
     CHECK(PciAssignHostBars(&g_nodes[0]) == OS_EOK);
+    CHECK(g_config[1][4] == 4 && g_config[1][5] == 0);
+    CHECK(g_config[1][1] == (7 & ~PCI_COMMAND_MMIO));
+    CHECK(g_nodes[1].Resources.Bars[0].State == PciBarUnplaced);
+    CHECK(g_unplacedLines == 1);
 
     __Reset();
     __Child(1, 0);
@@ -287,8 +399,9 @@ main(void)
     __TestPi4();
     __TestLimits();
     __TestBridges();
+    __TestUnplaced();
     __TestFailures();
-    puts("PCI BAR assignment: placement, bridge routing, widths, preservation and failure recovery passed");
+    puts("PCI BAR assignment: placement, bridge routing, widths, unplaced BARs, preservation and failure recovery passed");
     return 0;
 }
 

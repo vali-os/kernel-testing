@@ -2,9 +2,10 @@
 // the manifest, the reset, the MAC address, the chip fixes, PHY access through
 // MDIC, the link, the PCIe power saving, creation, teardown and its retries, and
 // the module entry points with two cards. The tests of the rings are in
-// e1000e_rings_test.c and those of the interrupt in e1000e_interrupt_test.c. The
-// whole driver and the common MDIO and PHY code are the
-// real files, and e1000e_model.c models the cards.
+// e1000e_rings_test.c and those of the interrupt in e1000e_interrupt_test.c. What
+// only the I217, I218 and I219 have is in e1000e_pch_test.c. The whole driver and
+// the common MDIO and PHY code are the real files, and e1000e_model.c models the
+// cards.
 
 #include "e1000e_model.h"
 
@@ -17,7 +18,12 @@ TestFamilies(const char* manifestPath)
     bool                 inIntel = false;
     bool                 listed[0x10000] = { false };
     char                 line[256];
+    int                  known = 0;
     const E1000eFamily_t* family;
+    const E1000eFamily_t* const families[] = {
+        &g_e1000eFamily82574, &g_e1000eFamilyLpt, &g_e1000eFamilyLptLp, &g_e1000eFamilySpt,
+        &g_e1000eFamilyCnp, &g_e1000eFamilyTgp, &g_e1000eFamilyAdp, &g_e1000eFamilyMtp
+    };
 
     CHECK(manifest != NULL);
     while (fgets(line, sizeof(line), manifest)) {
@@ -42,16 +48,18 @@ TestFamilies(const char* manifestPath)
     }
     fclose(manifest);
 
-    // The two lists hold the same IDs. Both must hold the ones of group A.
-    CHECK(listed[0x10D3] && listed[0x10F6] && listed[0x150C]);
+    // The manifest, the table of the driver and the table of the model hold the
+    // same IDs, and each ID has the family of its generation.
     for (uint32_t id = 0; id < 0x10000; id++) {
         family = E1000eFamilyFind(0x8086, id);
         CHECK((family != NULL) == listed[id]);
         CHECK(E1000eFamilyFind(0x1af4, id) == NULL);
-        if (family != NULL) {
-            CHECK(family == &g_e1000eFamily82574);
-        }
+        known += listed[id];
     }
+    for (int i = 0; i < PRODUCT_COUNT; i++) {
+        CHECK(E1000eFamilyFind(0x8086, g_productTable[i].Id) == families[g_productTable[i].Level]);
+    }
+    CHECK(known == PRODUCT_COUNT);
     CHECK(g_e1000eFamily82574.PhyAddress == 1 && g_e1000eFamily82574.PhyId == PHY_ID_82574);
 }
 
@@ -96,6 +104,9 @@ TestCreate(void)
     CHECK(card->ImcAfterReset == 1 && card->IcrAfterReset == 1);
     CHECK(!(*Reg(card, EXTCNF_CTRL) & BIT(5)));
     CheckFixes(card);
+
+    // The reset of the chip leaves the PHY alone, so the PHY gets its own.
+    CHECK(card->PhySoftwareResets == 1);
 
     // The PHY advertises every mode without pause, and 1000 Mbit/s with full
     // duplex only. The card may do DMA, but both engines are still off.
@@ -857,6 +868,20 @@ main(int argc, char** argv)
         return 0;
     }
 
+    // The mainboard chips. An I219 and an I217 are used, as the first I219 has most
+    // of the special steps. This is a run of its own, because the tests of the rings
+    // leave a lost card in the module.
+    if (argc == 2 && !strcmp(argv[1], "pch")) {
+        TestPch();
+        g_products[0] = 0x15B7;
+        g_products[1] = 0x153A;
+        TestInterrupts();
+        TestRings();
+        TestChecksums();
+        puts("e1000e tests for the I217, I218 and I219 passed");
+        return 0;
+    }
+
     CHECK(argc == 2);
     TestFamilies(argv[1]);
     TestCreate();
@@ -874,6 +899,7 @@ main(int argc, char** argv)
     TestModuleFailures();
     TestInterrupts();
     TestRings();
+    TestChecksums();
     puts("e1000e tests passed");
     return 0;
 }

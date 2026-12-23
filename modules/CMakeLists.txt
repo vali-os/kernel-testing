@@ -1,5 +1,5 @@
 # Validation-only drivers. These are never part of a normal system image, they
-# exist purely to exercise hardware interrupt delivery paths under QEMU. They
+# exist purely to exercise parts of the system under QEMU. They
 # are built with the add_module_target macro provided by modules/CMakeLists.txt,
 # so this directory must be added after the modules directory.
 
@@ -21,4 +21,8 @@ endif ()
 
 if (VALI_X86_IO_MAP_SELFTEST)
     add_subdirectory(io-map)
+endif ()
+
+if (VALI_IOMMU_TESTDEV_SELFTEST)
+    add_subdirectory(iommu-testdev)
 endif ()

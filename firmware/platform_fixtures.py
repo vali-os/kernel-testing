@@ -423,7 +423,11 @@ def gpio_lines(t):
     t.end()
 
 
-def fixture(console, bad_reg=False):
+def fixture(console, bad_devices=False, bad_bus=False):
+    """The synthetic tree. bad_devices gives device@120 a register range of
+    zero bytes with a device below it, and adds a device whose interrupt names
+    no controller. bad_bus gives the soc bus an #address-cells of two cells.
+    """
     t = Tree()
     t.begin('')
     t.prop('#address-cells', cells(2))
@@ -446,17 +450,27 @@ def fixture(console, bad_reg=False):
     t.end()
     t.begin('soc')
     t.prop('compatible', string('simple-bus'))
-    t.prop('#address-cells', cells(1))
+    t.prop('#address-cells', cells(1, 1) if bad_bus else cells(1))
     t.prop('#size-cells', cells(1))
     t.prop('ranges', cells(0, 1, 0, 0x10000))
     t.prop('dma-ranges', cells(0x40000000, 0, 0, 0x10000000))
     t.prop('interrupt-parent', cells(1))
     t.begin('device@120')
     t.prop('compatible', b'test,device\0test,generic\0')
-    t.prop('reg', cells(0x120, 0x20, 0x200, 0 if bad_reg else 0x40))
+    t.prop('reg', cells(0x120, 0x20, 0x200, 0 if bad_devices else 0x40))
     t.prop('interrupts', cells(0, 40, 4, 0, 41, 1))
     t.prop('clocks', cells(10))
+    if bad_devices:
+        t.begin('below-bad')
+        t.prop('compatible', string('test,below-bad'))
+        t.end()
     t.end()
+    if bad_devices:
+        t.begin('lost-irq@400')
+        t.prop('compatible', string('test,lost-irq'))
+        t.prop('reg', cells(0x400, 0x40))
+        t.prop('interrupts-extended', cells(999, 0, 44, 4))
+        t.end()
     t.begin('serial@1000')
     t.prop('compatible', string('arm,pl011'))
     t.prop('reg', cells(0x1000, 0x100))
@@ -634,5 +648,6 @@ if __name__ == '__main__':
                           ('absolute', '/soc/serial@1000:115200'),
                           ('missing-alias', 'missing:115200')]:
         (output / f'{name}.dtb').write_bytes(fixture(console))
-    (output / 'bad-reg.dtb').write_bytes(fixture('serial0', bad_reg=True))
+    (output / 'bad-devices.dtb').write_bytes(fixture('serial0', bad_devices=True))
+    (output / 'bad-bus.dtb').write_bytes(fixture('serial0', bad_bus=True))
     (output / 'bad-tail.dtb').write_bytes(fixture('serial0')[:-1])

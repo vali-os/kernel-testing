@@ -81,6 +81,62 @@ __WriteBank(void* context, uint32_t offset, uint32_t value)
 }
 
 static uint32_t
+__PacketConfigOffset(const struct TestRegModel* model)
+{
+    return model->Soc == BcmDisplaySoCBcm2712 ? 0x0C4U : 0x0BCU;
+}
+
+static void
+__NoteWrite(struct TestRegBank* bank, uint32_t offset, uint32_t value)
+{
+    struct TestRegModel* model = bank->Model;
+
+    if (model->WriteCount < TEST_MAX_WRITES) {
+        model->Writes[model->WriteCount] = (struct TestWrite) { bank, offset, value };
+    }
+    model->WriteCount++;
+}
+
+static void
+__WriteLogged(void* context, uint32_t offset, uint32_t value)
+{
+    __NoteWrite(context, offset, value);
+    __WriteBank(context, offset, value);
+}
+
+static void
+__WriteHdmi(void* context, uint32_t offset, uint32_t value)
+{
+    struct TestRegBank*  bank = context;
+    struct TestRegModel* model = bank->Model;
+    uint32_t             stopped;
+
+    // A slot that is switched off sends on for a while.
+    if (offset == __PacketConfigOffset(model)) {
+        stopped = bank->Words[offset / 4U] & ~value & 0xFFFFU;
+        if (stopped != 0 && model->PacketIdleReads != 0) {
+            model->PacketSending |= stopped;
+            model->PacketReadsLeft = model->PacketIdleReads;
+        }
+    }
+    __WriteLogged(bank, offset, value);
+}
+
+static void
+__WritePacket(void* context, uint32_t offset, uint32_t value)
+{
+    struct TestRegBank*  bank = context;
+    struct TestRegModel* model = bank->Model;
+    uint32_t             config = model->Hdmi.Words[__PacketConfigOffset(model) / 4U] & 0xFFFFU;
+    uint32_t             sending = config | model->PacketSending | model->PacketSlotsStuck;
+
+    if ((sending & (1U << (offset / BCM_DISPLAY_HDMI_PACKET_STRIDE))) != 0) {
+        model->PacketWrittenWhileSending = true;
+    }
+    __WriteLogged(bank, offset, value);
+}
+
+static uint32_t
 __ReadHdmi(void* context, uint32_t offset)
 {
     struct TestRegBank*  bank = context;
@@ -88,9 +144,10 @@ __ReadHdmi(void* context, uint32_t offset)
     uint32_t             val = __ReadBank(bank, offset);
 
     if (model->AutoReady) {
-        // Set HDMI_ACTIVE for both VC5 (0x0E0) and VC6 (0x0E8).
-        if (offset == 0x0E0U || offset == 0x0E8U) {
-            val |= (1U << 1);
+        // HDMI_ACTIVE (bit 1) shows the HDMI mode bit (bit 0) of the same
+        // word: 0x0E0 on VC5 and 0x0E8 on VC6.
+        if (offset == (model->Soc == BcmDisplaySoCBcm2712 ? 0x0E8U : 0x0E0U)) {
+            val = (val & ~(1U << 1)) | ((val & 1U) << 1);
         }
         // Set FIFO RECENTER_DONE for both VC5 (0x074) and VC6 (0x07C).
         if (offset == 0x074U || offset == 0x07CU) {
@@ -102,12 +159,12 @@ __ReadHdmi(void* context, uint32_t offset)
     // on VC6 with RAM_PACKET_CONFIG at 0x0C4. The low 16 bits of both words
     // are the packet slots.
     if (offset == (model->Soc == BcmDisplaySoCBcm2712 ? 0x0CCU : 0x0C4U)) {
-        uint32_t configOffset = model->Soc == BcmDisplaySoCBcm2712 ? 0x0C4U : 0x0BCU;
-
-        if (model->PacketSlotsStuck) {
-            val = 0xFFFFU;
-        } else if (model->AutoReady) {
-            val = bank->Words[configOffset / 4U] & 0xFFFFU;
+        if (model->AutoReady) {
+            val = bank->Words[__PacketConfigOffset(model) / 4U] & 0xFFFFU;
+        }
+        val |= model->PacketSlotsStuck | model->PacketSending;
+        if (model->PacketReadsLeft != 0 && --model->PacketReadsLeft == 0) {
+            model->PacketSending = 0;
         }
     }
     return val;
@@ -174,6 +231,9 @@ __SetMinClockRate(
     if (model->FailClockNumber != 0 && model->ClockCallCount == model->FailClockNumber) {
         return OS_ETIMEOUT;
     }
+    if (model->MaxClockHz[clock] != 0 && hz > model->MaxClockHz[clock]) {
+        return OS_EDEVFAULT;
+    }
     *actualHzOut = hz + model->ClockExtraHz;
     return OS_EOK;
 }
@@ -232,6 +292,19 @@ __InitBank(struct TestRegModel* model, struct TestRegBank* bank, uint32_t sizeBy
     bank->OutOfBounds = false;
 }
 
+const struct BcmDisplayOutputMode*
+TestFixedMode(void)
+{
+    static struct BcmDisplayOutputMode mode;
+
+    mode = (struct BcmDisplayOutputMode) {
+        .Timing = *BcmDisplayFixedMode1080p60(),
+        .Signal = BcmDisplaySignalHdmi,
+        .VendorPacket = false
+    };
+    return &mode;
+}
+
 void
 TestRegModelInit(struct TestRegModel* model, enum BcmDisplaySoC soc)
 {
@@ -271,11 +344,11 @@ TestRegModelFillConfig(struct TestRegModel* model, struct BcmDisplayHwConfig* co
         .Scaler = { __ReadBank, __WriteBank, &model->Scaler, model->Scaler.SizeBytes },
         .PixelValve = { __ReadBank, __WritePv, &model->Pv, model->Pv.SizeBytes },
         .Hdmi = {
-            .Hdmi = { __ReadHdmi, __WriteBank, &model->Hdmi, model->Hdmi.SizeBytes },
+            .Hdmi = { __ReadHdmi, __WriteHdmi, &model->Hdmi, model->Hdmi.SizeBytes },
             .Dvp = { __ReadBank, __WriteBank, &model->Dvp, model->Dvp.SizeBytes },
-            .Phy = { __ReadBank, __WriteBank, &model->Phy, model->Phy.SizeBytes },
+            .Phy = { __ReadBank, __WriteLogged, &model->Phy, model->Phy.SizeBytes },
             .Rm = { __ReadBank, __WriteBank, &model->Rm, model->Rm.SizeBytes },
-            .Packet = { __ReadBank, __WriteBank, &model->Packet, model->Packet.SizeBytes },
+            .Packet = { __ReadBank, __WritePacket, &model->Packet, model->Packet.SizeBytes },
             .Csc = { __ReadBank, __WriteBank, &model->Csc, model->Csc.SizeBytes },
             .Hd = { __ReadBank, __WriteHd, &model->Hd, model->Hd.SizeBytes }
         },

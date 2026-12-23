@@ -36,13 +36,13 @@ MUTATIONS = [
      'the unmask changes the trigger'),
     ('APICIO_SOURCE', '\tData = __IoApicReadWindow(IoApic->Line.MemoryAddress);\n', '',
      'the mask is not read back'),
-    ('APICIO_SOURCE', '    ApicControllerLockAcquire();\n    low = ApicIoRead(ioApic, __IOAPIC_ENTRY_REGISTER(pin));\n'
+    ('APICIO_SOURCE', '    ApicLock();\n    low = ApicIoRead(ioApic, __IOAPIC_ENTRY_REGISTER(pin));\n'
      '    ApicIoWrite(ioApic, __IOAPIC_ENTRY_REGISTER(pin), low | APIC_MASKED);',
      '    low = ApicIoRead(ioApic, __IOAPIC_ENTRY_REGISTER(pin));\n'
-     '    ApicIoWrite(ioApic, __IOAPIC_ENTRY_REGISTER(pin), low | APIC_MASKED);\n    ApicControllerLockAcquire();',
+     '    ApicIoWrite(ioApic, __IOAPIC_ENTRY_REGISTER(pin), low | APIC_MASKED);\n    ApicLock();',
      'the mask runs outside the lock'),
-    ('APICIO_SOURCE', '    ApicControllerLockAcquire();\n    existing = __ReadIoEntry(ioApic, pin);\n',
-     '    existing = __ReadIoEntry(ioApic, pin);\n    ApicControllerLockAcquire();\n',
+    ('APICIO_SOURCE', '    ApicLock();\n    existing = __ReadIoEntry(ioApic, pin);\n',
+     '    existing = __ReadIoEntry(ioApic, pin);\n    ApicLock();\n',
      'the install reads outside the lock'),
     ('APICIO_SOURCE', '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApic, pin, entry);',
      '    if (1) {\n        __WriteIoEntry(ioApic, pin, entry);', 'the install overwrites an installed pin'),
@@ -59,7 +59,7 @@ MUTATIONS = [
     ('APICIO_SOURCE', '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApic, pin, entry);',
      '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApic, pin, existing == APIC_MASKED ? entry : existing & ~(uint64_t)APIC_MASKED);',
      'an enable reuses the entry of an earlier reservation'),
-    ('PIC_SOURCE', '    ApicControllerLockAcquire();\n\n    // Configure for either level/edge', '\n    // Configure for either level/edge',
+    ('PIC_SOURCE', '    ApicLock();\n\n    // Configure for either level/edge', '\n    // Configure for either level/edge',
      'the IMR changes outside the lock'),
     ('PIC_SOURCE', 'Mask | (1 << Irq));', '(1 << Irq));', 'the IMR mask clears the other lines'),
     ('PIC_SOURCE', 'Mask & ~(1 << (Irq - 8)));', '~(1 << (Irq - 8)));', 'the IMR unmask sets the other lines'),

@@ -30,7 +30,7 @@ foreach ($fixture in @('alias', 'absolute')) {
     & "$output/platform.exe" "$output/$fixture.dtb" 0 synthetic
     if ($LASTEXITCODE -ne 0) { throw "$fixture tests failed" }
 }
-foreach ($fixture in @('bad-reg', 'bad-tail')) {
+foreach ($fixture in @('bad-bus', 'bad-tail')) {
     & "$output/platform.exe" "$output/$fixture.dtb" invalid malformed
     if ($LASTEXITCODE -ne 0) { throw "$fixture tests failed" }
 }

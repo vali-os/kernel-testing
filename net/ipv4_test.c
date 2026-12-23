@@ -554,6 +554,8 @@ TestArpMalformed(void)
     free(fixture);
 }
 
+// A neighbor that no packet uses stays for the reachable minute and the ten
+// minutes after it. Nothing is sent for it.
 static void
 TestArpForgetsNeighbor(void)
 {
@@ -565,8 +567,9 @@ TestArpForgetsNeighbor(void)
     NetArpGetStats(fixture->Modules.Arp, &stats);
     CHECK(stats.Neighbors == 1);
 
-    // Just before the minute is over the entry is still there.
-    fixture->Now += 59 * SECOND;
+    fixture->Now += 60 * SECOND;
+    Drain(fixture);
+    fixture->Now += 599 * SECOND;
     Drain(fixture);
     NetArpGetStats(fixture->Modules.Arp, &stats);
     CHECK(stats.Neighbors == 1);
@@ -574,7 +577,53 @@ TestArpForgetsNeighbor(void)
     fixture->Now += SECOND;
     Drain(fixture);
     NetArpGetStats(fixture->Modules.Arp, &stats);
-    CHECK(stats.Neighbors == 0);
+    CHECK(stats.Neighbors == 0 && stats.RequestsSent == 0 && fixture->SentCount == 0);
+    Stop(fixture);
+    free(fixture);
+}
+
+// A minute after a neighbor was learned, the next packet for it leaves at once
+// and has the address checked. The request goes to the neighbor alone. It names
+// the address of the neighbor and leaves the target link address zero, as a
+// broadcast request does.
+static void
+TestArpChecksNeighbor(void)
+{
+    Fixture_t*    fixture = calloc(1, sizeof(Fixture_t));
+    NetArpStats_t stats;
+    uint8_t       request[MAX_FRAME];
+    uint8_t       frame[MAX_FRAME];
+    uint32_t      requestLength;
+    uint32_t      length;
+
+    Start(fixture);
+    LearnPeer(fixture);
+    fixture->Now += 60 * SECOND;
+    Drain(fixture);
+    CHECK(fixture->SentCount == 0);
+
+    requestLength = MakeEcho(request, 1, 16);
+    Offer(fixture, request, requestLength);
+    CHECK(fixture->SentCount == 2);
+    CheckArp(&fixture->Sent[0], g_peerLink, 1, g_ourAddress, (uint8_t[6]) { 0 }, g_peerAddress);
+    CheckEchoReply(&fixture->Sent[1], request, 20);
+
+    // Another packet during the check sends no request of its own.
+    Offer(fixture, request, requestLength);
+    CHECK(fixture->SentCount == 3);
+    CheckEchoReply(&fixture->Sent[2], request, 20);
+    FinishTransmits(fixture);
+
+    // After the answer the address is used without a check again.
+    length = MakeArp(frame, g_ourLink, 2, g_peerLink, g_peerAddress, g_ourLink, g_ourAddress);
+    Offer(fixture, frame, length);
+    fixture->Now += 59 * SECOND;
+    Drain(fixture);
+    Offer(fixture, request, requestLength);
+    CHECK(fixture->SentCount == 4);
+    CheckEchoReply(&fixture->Sent[3], request, 20);
+    NetArpGetStats(fixture->Modules.Arp, &stats);
+    CHECK(stats.RequestsSent == 1 && stats.Unanswered == 0 && stats.Neighbors == 1);
     Stop(fixture);
     free(fixture);
 }
@@ -597,6 +646,56 @@ TestArpDropsNeighborsWithAdapter(void)
     Drain(fixture);
     NetArpGetStats(fixture->Modules.Arp, &stats);
     CHECK(stats.Neighbors == 0);
+    Stop(fixture);
+    free(fixture);
+}
+
+// Reports a change of the carrier to the stack.
+static void
+SetLink(Fixture_t* fixture, bool up)
+{
+    struct ctt_netadapter_link link = {
+        .status = up ? CTT_NETADAPTER_LINK_STATUS_UP : CTT_NETADAPTER_LINK_STATUS_DOWN
+    };
+
+    NetTestOnLink(NetCoreGetBridge(fixture->Core), DEVICE, PORT, INSTANCE, &link);
+    Drain(fixture);
+}
+
+// The neighbors are dropped when the link goes down as well, since the cable may
+// go to another network next. An address is then asked for again. A packet that
+// waits for a neighbor fails with the link, as it does when the adapter goes.
+static void
+TestArpDropsNeighborsWithLink(void)
+{
+    Fixture_t*     fixture = calloc(1, sizeof(Fixture_t));
+    NetArpStats_t  stats;
+    NetIcmpStats_t icmp;
+    uint8_t        request[MAX_FRAME];
+    uint32_t       length;
+
+    Start(fixture);
+    LearnPeer(fixture);
+    SetLink(fixture, false);
+    NetArpGetStats(fixture->Modules.Arp, &stats);
+    CHECK(stats.Neighbors == 0);
+
+    // The reply waits for the link address of the peer.
+    SetLink(fixture, true);
+    length = MakeEcho(request, 1, 16);
+    Offer(fixture, request, length);
+    CHECK(fixture->SentCount == 1);
+    CheckArp(&fixture->Sent[0], g_broadcastLink, 1, g_ourAddress, (uint8_t[6]) { 0 }, g_peerAddress);
+    FinishTransmits(fixture);
+    NetArpGetStats(fixture->Modules.Arp, &stats);
+    CHECK(stats.Neighbors == 1);
+
+    SetLink(fixture, false);
+    NetArpGetStats(fixture->Modules.Arp, &stats);
+    NetIcmpGetStats(fixture->Modules.Icmp, &icmp);
+    CHECK(stats.Neighbors == 0 && fixture->SentCount == 1);
+    CHECK(icmp.RepliesAccepted == 1 && icmp.RepliesFailed == 1);
+    CHECK(NetOutputIsIdle(NetCoreGetOutput(fixture->Core)));
     Stop(fixture);
     free(fixture);
 }
@@ -1003,7 +1102,7 @@ TestInterfaceDown(void)
 // is small, since these tests learn one neighbor at most.
 static const NetArpConfig_t g_arpConfig = {
     .MaxNeighbors = 4, .MaxRequests = 3, .RetryNanoseconds = SECOND,
-    .ReachableNanoseconds = 60 * SECOND, .UnreachableNanoseconds = 3 * SECOND
+    .ReachableNanoseconds = 60 * SECOND, .StaleNanoseconds = 600 * SECOND, .UnreachableNanoseconds = 3 * SECOND
 };
 
 typedef struct CapturedModule {
@@ -1742,7 +1841,9 @@ main(void)
     TestArpIgnoresOthers();
     TestArpMalformed();
     TestArpForgetsNeighbor();
+    TestArpChecksNeighbor();
     TestArpDropsNeighborsWithAdapter();
+    TestArpDropsNeighborsWithLink();
     TestEchoToKnownNeighbor();
     TestEchoSizes();
     TestEchoResolvesNeighbor();

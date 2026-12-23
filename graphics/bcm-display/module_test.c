@@ -403,6 +403,173 @@ __TestUntakenListIsReported(void)
     ModuleHostDestroy(&device);
 }
 
+// The service starts the output with a full description of its one mode and
+// keeps the timing for as long as the output is on.
+static void
+__TestActiveModeIsKept(void)
+{
+    static const struct BcmDisplayTiming none = { 0 };
+    struct BcmDisplayDevice              device;
+    const struct BcmDisplayTiming*       fixed = BcmDisplayFixedMode1080p60();
+    const struct BcmDisplayTiming*       active = &device.Output.ActiveMode;
+    const struct BcmDisplayOutputMode*   mode = ModuleHostEnableMode();
+    const struct DisplayBackend*         backend;
+    struct DisplayMode                   described;
+
+    __ServiceSetUp(&device);
+    backend = ModuleHostDisplayBackend();
+    assert(memcmp(active, &none, sizeof(none)) == 0);
+
+    // A failed start leaves no active mode.
+    ModuleHostFailCall(HostHwEnableOutput, 1, OS_EDEVFAULT);
+    assert(__Show(&device, true, 1U) == OS_EDEVFAULT);
+    assert(memcmp(active, &none, sizeof(none)) == 0);
+    assert(device.Output.FrameWatch == BcmDisplayFramesOff);
+
+    assert(__Show(&device, true, 2U) == OS_EOK);
+    assert(mode->Signal == BcmDisplaySignalHdmi && !mode->VendorPacket);
+    assert(mode->Timing.HActive == fixed->HActive && mode->Timing.HBackPorch == fixed->HBackPorch);
+    assert(mode->Timing.PixelClockHz == 148500000ULL && mode->Timing.Vic == 16U);
+    assert(active->HActive == 1920U && active->HFrontPorch == 88U && active->HSyncWidth == 44U);
+    assert(active->HBackPorch == 148U && active->VActive == 1080U && active->VFrontPorch == 4U);
+    assert(active->VSyncWidth == 5U && active->VBackPorch == 36U && active->PixelClockHz == 148500000ULL);
+    assert(active->RefreshMillihertz == 60000U && active->Vic == 16U && active->HdmiVideoCode == 0U);
+    assert(active->Shape == BcmDisplayShape16To9 && active->HSyncPositive && active->VSyncPositive);
+
+    // The mode that clients see is the fixed one.
+    assert(backend->Ops->DescribeMode(backend->Device, 0U, 0U, &described) == OS_EOK);
+    assert(described.Width == 1920U && described.Height == 1080U && described.RefreshRate == 60000U);
+
+    // A failed stop leaves the output on, with its mode. A stop clears it.
+    ModuleHostSetActiveList(BCM_DISPLAY_DLIST_SLOT_0);
+    BcmDisplayServiceStep(&device, __MS(1000));
+    ModuleHostFailCall(HostHwDisableOutput, 1, OS_ETIMEOUT);
+    assert(backend->Ops->Apply(backend->Device, 0U, NULL, 3U) == OS_ETIMEOUT);
+    assert(active->HActive == 1920U);
+    assert(backend->Ops->Apply(backend->Device, 0U, NULL, 4U) == OS_EOK);
+    assert(memcmp(active, &none, sizeof(none)) == 0);
+    ModuleHostDestroy(&device);
+}
+
+// Checks what must hold while the output is off: no mode is active, and a
+// frame counts as one at 60 Hz.
+static void
+__CheckNoActiveMode(const struct BcmDisplayDevice* device)
+{
+    static const struct BcmDisplayTiming none = { 0 };
+
+    assert(memcmp(&device->Output.ActiveMode, &none, sizeof(none)) == 0);
+    assert(device->Output.FrameWatch == BcmDisplayFramesOff);
+    assert(BcmDisplayServiceFramesNs(device, BCM_DISPLAY_POLL_FRAMES) == __MS(16));
+    assert(BcmDisplayServiceFramesNs(device, BCM_DISPLAY_LIST_TAKE_FRAMES) == __MS(200));
+}
+
+// Starts the output, checks that its mode is active and has the scaler take
+// the list when taken is set. The service has only one mode, so the test then
+// sets the rate to 24 Hz. A mode that is left behind gives other frame times.
+static void
+__StartAt24Hz(struct BcmDisplayDevice* device, uint64_t sequence, bool taken)
+{
+    ModuleHostSetActiveList(0U);
+    assert(__Show(device, true, sequence) == OS_EOK);
+    assert(device->Output.ActiveMode.HActive == 1920U && device->Output.ActiveMode.VActive == 1080U);
+    assert(device->Output.ActiveMode.RefreshMillihertz == 60000U);
+    device->Output.ActiveMode.RefreshMillihertz = 24000U;
+    assert(BcmDisplayServiceFramesNs(device, BCM_DISPLAY_POLL_FRAMES) == __MS(41));
+    if (taken) {
+        ModuleHostSetActiveList(device->Output.PendingSlotWord);
+        BcmDisplayServiceStep(device, __MS(1000));
+        assert(device->Output.PendingAction == BcmDisplayPendingNone);
+    }
+}
+
+// No way to turn the output off leaves a mode behind. A client that turns it
+// off and a session that ends both reach the module as Apply without a picture.
+static void
+__TestNoModeIsLeftBehind(void)
+{
+    struct BcmDisplayDevice      device;
+    const struct DisplayBackend* backend;
+
+    __ServiceSetUp(&device);
+    backend = ModuleHostDisplayBackend();
+    __CheckNoActiveMode(&device);
+
+    // A client turns the output off.
+    __StartAt24Hz(&device, 1U, true);
+    assert(backend->Ops->Apply(backend->Device, 0U, NULL, 2U) == OS_EOK);
+    __CheckNoActiveMode(&device);
+    BcmDisplayServiceStep(&device, __MS(1100));
+
+    // A start that fails after an earlier one worked.
+    ModuleHostFailCall(HostHwEnableOutput, 2, OS_EDEVFAULT);
+    assert(__Show(&device, true, 3U) == OS_EDEVFAULT);
+    __CheckNoActiveMode(&device);
+
+    // A session ends while the scaler has not taken its list. The output stays
+    // on with its mode, and the next try turns it off.
+    __StartAt24Hz(&device, 4U, false);
+    assert(backend->Ops->Apply(backend->Device, 0U, NULL, 5U) == OS_EBUSY);
+    assert(device.Output.ActiveMode.RefreshMillihertz == 24000U);
+    ModuleHostSetActiveList(device.Output.PendingSlotWord);
+    BcmDisplayServiceStep(&device, __MS(1200));
+    assert(backend->Ops->Apply(backend->Device, 0U, NULL, 5U) == OS_EOK);
+    __CheckNoActiveMode(&device);
+    BcmDisplayServiceStep(&device, __MS(1300));
+
+    // The service stops with the output on, and the stop of the platform turns
+    // it off in the backend only. A new service starts without a mode.
+    __StartAt24Hz(&device, 6U, true);
+    assert(BcmDisplayServiceStop(&device) == OS_EOK);
+    assert(device.Hw->Ops->DisableOutput(device.Hw) == OS_EOK);
+    assert(BcmDisplayServiceStart(&device, 1U) == OS_EOK);
+    __CheckNoActiveMode(&device);
+    ModuleHostDestroy(&device);
+}
+
+// One refresh rate with the times of the worker's looks at an untaken list.
+struct __LookTimes {
+    uint32_t RefreshMillihertz;
+    uint64_t PollMs;
+    uint64_t ReportMs;
+};
+
+// The looks follow the refresh rate of the active mode. The service has only
+// one mode, so the test changes the rate of the active one.
+static void
+__TestLooksFollowTheMode(void)
+{
+    static const struct __LookTimes times[] = {
+        { 60000U, 16U, 200U }, { 59940U, 16U, 200U }, { 24000U, 41U, 500U },
+        { 30000U, 33U, 400U }, { 75000U, 13U, 160U }
+    };
+    struct BcmDisplayDevice device;
+    const uint64_t          start = __MS(1000);
+
+    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+        uint64_t report = start + __MS(times[i].ReportMs);
+        uint64_t second = report + __MS(times[i].PollMs);
+
+        __ServiceSetUp(&device);
+        ModuleHostSetActiveList(0U);
+        assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_POLL_FRAMES) == __MS(16));
+        assert(__Show(&device, true, 1U) == OS_EOK);
+        device.Output.ActiveMode.RefreshMillihertz = times[i].RefreshMillihertz;
+        assert(BcmDisplayServiceFramesNs(&device, BCM_DISPLAY_POLL_FRAMES) == __MS(times[i].PollMs));
+
+        BcmDisplayServiceStep(&device, start);
+        BcmDisplayServiceStep(&device, report - 1U);
+        assert(ModuleHostCount(HostHwDumpState, false, 0) == 0U);
+        BcmDisplayServiceStep(&device, report);
+        assert(ModuleHostCount(HostHwDumpState, false, 0) == 1U);
+        BcmDisplayServiceStep(&device, second - 1U);
+        assert(ModuleHostCount(HostHwDumpState, false, 0) == 1U);
+        BcmDisplayServiceStep(&device, second);
+        assert(ModuleHostCount(HostHwDumpState, false, 0) == 2U);
+        ModuleHostDestroy(&device);
+    }
+}
+
 // Runs one worker step with frames frame interrupts taken by the fast handler.
 static void
 __StepWithFrames(struct BcmDisplayDevice* device, uint32_t frames, uint64_t now)
@@ -509,6 +676,9 @@ main(void)
     __TestFailureAfterFirmwareStop();
     __TestStopRetryStopsEachNodeOnce();
     __TestUntakenListIsReported();
+    __TestActiveModeIsKept();
+    __TestNoModeIsLeftBehind();
+    __TestLooksFollowTheMode();
     __TestFrameInterruptsAreCounted();
     __TestShareCallsReachStorage();
     printf("module_test: PASSED\n");

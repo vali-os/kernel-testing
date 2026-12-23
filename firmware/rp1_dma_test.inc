@@ -101,8 +101,8 @@ __Rp1DmaAcceptance(
     CHECK(!FdtContainsRange(result.Ranges[0].PhysicalBase, result.Ranges[0].Length,
         0xfffffffffULL, 2));
 
-    // Both operations use the same topology checks, but a late invalid
-    // interrupt must prevent all enumeration callbacks without blocking DMA.
+    // Both operations use the same topology checks. An invalid interrupt
+    // leaves its child out of the enumeration without blocking DMA.
     g_rp1Children = 0;
     CHECK(__FixtureChildren(host, bus->Bars, __Rp1Count, NULL) == OS_EOK);
     CHECK(g_rp1Children == bus->ChildCount);
@@ -111,8 +111,9 @@ __Rp1DmaAcceptance(
     interrupt = FdtReadBe32(property);
     __Word(property, FDT_RP1_INTERRUPT_COUNT);
     g_rp1Children = 0;
-    CHECK(__FixtureChildren(host, bus->Bars, __Rp1Count, NULL) == OS_ENOTSUPPORTED);
-    CHECK(g_rp1Children == 0);
+    CHECK(__FixtureChildren(host, bus->Bars, __Rp1Count, NULL) == OS_EOK);
+    CHECK(g_rp1Children == bus->ChildCount - 1);
+    g_rp1Children = 0;
     CHECK(__FixtureRp1Dma(host, usb1->Firmware.NodeOffset, &other) == OS_EOK);
     __Word(property, interrupt);
 

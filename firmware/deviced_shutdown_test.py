@@ -44,6 +44,14 @@ LOST_STEP = (
     "        operations->DriverLost(device->Bus.Context);\n"
     "    }\n\n")
 
+# Step 5 of DmDeviceDriverLost.
+GONE_STEP = (
+    "    // Step 5. Clients may free the memory they shared with the driver once they\n"
+    "    // get the event, so it needs proof that DMA has ended.\n"
+    "    if (__DmaHasEnded(kind, dmaStatus)) {\n"
+    "        __SendDeviceGone(device, deviceId);\n"
+    "    }\n\n")
+
 # name, source, macro that selects the source, text, replacement
 MUTATIONS = (
     ("parent link dropped", SHUTDOWN, "SHUTDOWN_SOURCE",
@@ -182,6 +190,27 @@ MUTATIONS = (
     ("kept lease logged as an error", DEVICES, "DEVICES_SOURCE",
      "    if (dmaStatus == OS_ENOTSUPPORTED) {\n        WARNING(",
      "    if (0) {\n        WARNING("),
+    # The device_update event of an ended driver (step 5).
+    ("clients not told", DEVICES, "DEVICES_SOURCE", GONE_STEP, ""),
+    ("clients told twice", DEVICES, "DEVICES_SOURCE", GONE_STEP, GONE_STEP + GONE_STEP),
+    ("clients told before DriverLost", DEVICES, "DEVICES_SOURCE",
+     LOST_STEP + GONE_STEP, GONE_STEP + LOST_STEP),
+    ("clients told before the lease is released", DEVICES, "DEVICES_SOURCE",
+     DMA_STEP, "    __SendDeviceGone(device, deviceId);\n" + DMA_STEP),
+    ("clients told with the lease kept", DEVICES, "DEVICES_SOURCE",
+     "    return dmaStatus == OS_EOK;\n}", "    return dmaStatus == OS_EOK || dmaStatus == OS_ENOTSUPPORTED;\n}"),
+    ("clients told with the lease still held", DEVICES, "DEVICES_SOURCE",
+     "    return dmaStatus == OS_EOK;\n}", "    return dmaStatus == OS_EOK || dmaStatus == OS_EBUSY;\n}"),
+    ("clients told about a USB device", DEVICES, "DEVICES_SOURCE",
+     "    if (kind == DmDeviceDescriptionUsb) {", "    if (0) {"),
+    ("clients told about a device without a protocol", DEVICES, "DEVICES_SOURCE",
+     "    if (device->Protocols.head == NULL) {", "    if (0) {"),
+    ("clients told that the device is there", DEVICES, "DEVICES_SOURCE",
+     "sys_device_event_device_update_all(__crt_get_service_server(), deviceId, 0);",
+     "sys_device_event_device_update_all(__crt_get_service_server(), deviceId, 1);"),
+    ("failed event not logged", DEVICES, "DEVICES_SOURCE",
+     "    if (status != 0) {\n        WARNING(\"DmDeviceDriverLost: telling the clients",
+     "    if (0) {\n        WARNING(\"DmDeviceDriverLost: telling the clients"),
 )
 
 

@@ -37,6 +37,8 @@ gracht_server_t* __crt_get_service_server(void) { return NULL; }
 // driver's exit is linked. Its tests are in deviced_shutdown_test.c, and no
 // driver exit reaches this test.
 int usched_job_sleep(const struct timespec* until) { (void)until; CHECK(0); return -1; }
+int sys_device_event_device_update_all(gracht_server_t* server, const uuid_t deviceId, const uint8_t connected)
+{ (void)server; (void)deviceId; (void)connected; CHECK(0); return -1; }
 
 int
 sys_device_event_protocol_device_all(gracht_server_t* server, const uuid_t deviceId,

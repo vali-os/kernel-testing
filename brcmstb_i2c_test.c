@@ -181,6 +181,11 @@ static void           (*g_onSleep)(void);
 static void           (*g_onWait)(void);
 // Called while deviced handles the enable of the kind.
 static void           (*g_onEnable)(void);
+// Called when the host stops a device, while its record still exists.
+static void           (*g_onStop)(void);
+// How often a deadline was made. The library makes one for every call to a
+// controller it knows.
+static unsigned       g_deadlines;
 
 static const char* const g_names[DEVICE_COUNT] = { "i2c@7ef04500", "i2c@7ef09500", "i2c@7d508200" };
 static const uint64_t    g_bases[DEVICE_COUNT] = { 0xfef04500U, 0xfef09500U, 0x107d508200U };
@@ -369,7 +374,7 @@ __StartStep(
     }
 
     __Token(model, "%c%u", isRead ? 'r' : 'w', count);
-    if (!isRead && (model->RefuseData || model->Steps == model->RefuseAtStep)) {
+    if ((!isRead && model->RefuseData) || model->Steps == model->RefuseAtStep) {
         __Token(model, "N");
         model->PendingNack = 1;
         __Stop(model);
@@ -550,6 +555,7 @@ usched_deadline_after_us(
 {
     uint64_t deadlineUs = g_nowUs + microseconds;
 
+    g_deadlines++;
     if (g_deadlineFails) {
         errno = EINVAL;
         return -1;
@@ -662,6 +668,9 @@ DeviceSetStage(
 
     CHECK(stage == DevicePrepare || stage == DeviceStop);
     CHECK(model->Prepared == (stage == DeviceStop));
+    if (stage == DeviceStop && g_onStop != NULL) {
+        g_onStop();
+    }
     model->Prepared = stage == DevicePrepare;
     __Record(stage == DevicePrepare ? EvPrepare : EvStop);
     return OS_EOK;
@@ -1151,6 +1160,7 @@ __Reset(void)
     g_onSleep = NULL;
     g_onWait = NULL;
     g_onEnable = NULL;
+    g_onStop = NULL;
     memset(&g_security, 0, sizeof(g_security));
     memset(g_client, 0xEE, sizeof(g_client));
     CHECK(OnLoad() == OS_EOK);
@@ -1703,6 +1713,39 @@ TestContractStart(void)
     printf("contract served before the enable returns: passed\n");
 }
 
+static unsigned g_callsAtStop;
+
+static void
+__CallDuringStop(void)
+{
+    unsigned deadlines = g_deadlines;
+
+    // The host refuses the device by now as well, with the same result. No
+    // deadline was made, so the refusal came from the library.
+    CHECK(__Transfer(PI4_ID, 0x50, NULL, 0, 1).Result == OS_ENOENT);
+    CHECK(g_deadlines == deadlines);
+    g_callsAtStop++;
+}
+
+// The library gives the device up before the host frees its record. This case
+// runs before every other stop: a record that stays in the library after it was
+// freed would end the test in a sanitizer.
+static void
+TestContractStop(void)
+{
+    unsigned deadlines;
+
+    __Start(PI4_ID);
+    deadlines = g_deadlines;
+    CHECK(__Transfer(PI4_ID, 0x50, NULL, 0, 1).Result == OS_EOK);
+    CHECK(g_deadlines == deadlines + 1);
+    g_callsAtStop = 0;
+    g_onStop = __CallDuringStop;
+    __Finish();
+    CHECK(g_callsAtStop == 1);
+    printf("library gives a stopped device up: passed\n");
+}
+
 // The reads of an EDID through both calls.
 static void
 TestContractEdid(void)
@@ -1783,6 +1826,15 @@ TestContractStatus(void)
     answer = __TransferList(PI4_ID, longWrite, 2, data, 71, 0);
     CHECK(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_DATA_NACK);
     CHECK(answer.Completed == 1 && answer.Written == 65);
+
+    // A device has nothing to refuse in a later step of a read, so this is an
+    // error of the bus. The bytes of the first step count.
+    model->Bus[0] = '\0';
+    model->RefuseAtStep = model->Steps + 4;
+    answer = __TransferList(PI4_ID, g_edidRead, 3, g_edidWrites, 2, 128);
+    CHECK(answer.Result == OS_EOK && answer.Status == CTT_I2C_STATUS_BUS_ERROR);
+    CHECK(answer.Completed == 2 && answer.Written == 2 && answer.Read == 32);
+    CHECK(__BusIs(PI4_ID, "S A30w w1 Sr A50w w1 Sr A50r r32 r32 N P"));
     model->RefuseAtStep = 0;
 
     // A step that hangs. The bytes of a write that did not go through do not
@@ -1969,6 +2021,7 @@ int
 main(void)
 {
     TestSpeeds();
+    TestContractStop();
     TestStart();
     TestTwoControllers();
     TestStartRefusals();

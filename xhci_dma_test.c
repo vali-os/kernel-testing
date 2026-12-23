@@ -25,7 +25,12 @@ static int __TestHubSleep(const struct timespec*, struct timespec*);
 #define thrd_sleep __TestHubSleep
 #include "../modules/serial/usb/xhci/hub.c"
 #undef thrd_sleep
+// The port code sleeps while a reset runs. The model of the root ports
+// counts these sleeps as its time.
+static int __TestPortSleep(const struct timespec*, struct timespec*);
+#define thrd_sleep __TestPortSleep
 #include "../modules/serial/usb/xhci/port.c"
+#undef thrd_sleep
 #include "../modules/serial/usb/xhci/endpoint.c"
 #include "../modules/serial/usb/xhci/queue.c"
 static oserr_t __TestStartupOpen(uuid_t, uint64_t, struct DMAContext**);
@@ -100,6 +105,38 @@ static size_t g_portCount;
 // enabled and Port Reset Change is set.
 static unsigned int g_portResetWrites[4];
 static unsigned int g_portEvents[4];
+// Warm Port Reset (WPR) is write-one-to-set as well and always reads as 0.
+// A warm reset of the model takes time, which is counted in sleeps of the
+// port code (__TestPortSleep). A case sets up how it goes:
+//   StartSleeps  Port Reset reads 1 only after this many sleeps. 0 is a
+//                controller that shows the reset at once.
+//   EndSleeps    The reset is done after this many sleeps. 0 is at once.
+//   Hangs        The reset never ends: Port Reset stays 1.
+//   Leaves       The link state field after the reset. 0 is U0, with the
+//                port enabled. Any other value leaves the port disabled.
+//   ScanAtEnd    The port scan of the interrupt path runs when the reset
+//                ends, as it does on a controller, and clears the changes.
+static struct {
+    unsigned int StartSleeps;
+    unsigned int EndSleeps;
+    bool         Hangs;
+    reg32_t      Leaves;
+    bool         ScanAtEnd;
+} g_portWarmReset;
+// The bits of the port register the model plays a warm reset with. They are
+// written out here, from the xHCI specification (PORTSC, bits 31 and 19),
+// so the model does not follow a wrong value in the driver's header.
+#define MODEL_PORT_WARM_RESET        0x80000000U
+#define MODEL_PORT_WARM_RESET_CHANGE 0x00080000U
+static unsigned int      g_portWarmResetWrites[4];
+// The link state a reset over the link leaves on port 2, or 0 for U0.
+static reg32_t           g_portResetLeaves;
+static int               g_portWarmResetRunning = -1;
+static unsigned int      g_portWarmResetSleeps;
+static unsigned int      g_portSleeps;
+static long              g_portFirstSleepNanoseconds;
+static XhciController_t* g_portScanController;
+static void __TestPortWarmResetStep(void);
 static int g_mapCalls, g_unmapCalls, g_elementGrowths;
 // The calls that start and end the device access of a mapping, and the SHM
 // releases. A slot of a pipe starts inside its mapping, which only the pipe
@@ -526,17 +563,81 @@ void WriteVolatileMemory(volatile void* destination, void* source, size_t length
         if (destination == &g_ports[i].StatusControl) {
             old = g_ports[i].StatusControl;
             g_ports[i].StatusControl = (old & ~XHCI_PORT_STATUS_RW_MASK &
-                ~(value & XHCI_PORT_STATUS_CHANGE_BITS)) | (value & XHCI_PORT_STATUS_RW_MASK);
+                ~(value & (XHCI_PORT_STATUS_CHANGE_BITS | MODEL_PORT_WARM_RESET_CHANGE))) |
+                (value & XHCI_PORT_STATUS_RW_MASK);
             if (value & XHCI_PORT_STATUS_RESET) {
                 CHECK(i < 4);
                 g_portResetWrites[i]++;
                 g_ports[i].StatusControl = (g_ports[i].StatusControl & ~XHCI_PORT_STATUS_RESET) |
-                    XHCI_PORT_STATUS_ENABLED | XHCI_PORT_STATUS_RESET_CHANGE;
+                    XHCI_PORT_STATUS_RESET_CHANGE;
+                if (g_portResetLeaves != 0) {
+                    g_ports[i].StatusControl = (g_ports[i].StatusControl & ~(reg32_t)(0xF << 5)) |
+                        g_portResetLeaves | XHCI_PORT_STATUS_LINK_CHANGE;
+                } else {
+                    g_ports[i].StatusControl |= XHCI_PORT_STATUS_ENABLED;
+                }
+            }
+            if (value & MODEL_PORT_WARM_RESET) {
+                CHECK(i < 4);
+                // The driver never starts both kinds of reset in one write,
+                // and never a second warm reset while one runs.
+                CHECK((value & XHCI_PORT_STATUS_RESET) == 0 && g_portWarmResetRunning == -1);
+                g_portWarmResetWrites[i]++;
+                g_portWarmResetRunning = (int)i;
+                g_portWarmResetSleeps = 0;
+                __TestPortWarmResetStep();
             }
             return;
         }
     }
     *(volatile uint32_t*)destination = *(const uint32_t*)source;
+}
+
+// Moves the warm reset that runs on a port of the model on to where it is
+// after g_portWarmResetSleeps sleeps of the port code.
+static void
+__TestPortWarmResetStep(void)
+{
+    XhciPortRegisters_t* port;
+
+    if (g_portWarmResetRunning < 0) {
+        return;
+    }
+    port = &g_ports[g_portWarmResetRunning];
+    if (g_portWarmResetSleeps >= g_portWarmReset.StartSleeps) {
+        port->StatusControl |= XHCI_PORT_STATUS_RESET;
+    }
+    if (g_portWarmReset.Hangs || g_portWarmResetSleeps < g_portWarmReset.EndSleeps ||
+        g_portWarmResetSleeps < g_portWarmReset.StartSleeps) {
+        return;
+    }
+
+    // Done: Port Reset reads 0 again, the link is what the case asked for,
+    // and both reset changes are set with the link change.
+    port->StatusControl = (port->StatusControl & ~(XHCI_PORT_STATUS_RESET | XHCI_PORT_STATUS_ENABLED |
+            (reg32_t)(0xF << 5))) |
+        (g_portWarmReset.Leaves != 0 ? g_portWarmReset.Leaves : XHCI_PORT_STATUS_ENABLED) |
+        XHCI_PORT_STATUS_RESET_CHANGE | MODEL_PORT_WARM_RESET_CHANGE | XHCI_PORT_STATUS_LINK_CHANGE;
+    g_portWarmResetRunning = -1;
+    if (g_portWarmReset.ScanAtEnd) {
+        XhciPortScan(g_portScanController, false);
+    }
+}
+
+// The sleep of the port code. No time passes on the host. A warm reset of
+// the model moves on by one step.
+static int
+__TestPortSleep(
+    const struct timespec* duration,
+    struct timespec*       remaining)
+{
+    CHECK(duration != NULL && remaining == NULL && duration->tv_sec == 0 && duration->tv_nsec > 0);
+    if (g_portSleeps++ == 0) {
+        g_portFirstSleepNanoseconds = duration->tv_nsec;
+    }
+    g_portWarmResetSleeps++;
+    __TestPortWarmResetStep();
+    return 0;
 }
 
 void ReadVolatileMemory(const volatile void* source, volatile void* destination, size_t length)

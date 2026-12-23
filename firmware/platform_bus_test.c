@@ -31,7 +31,22 @@ int __TestTimespecGet(struct timespec* time, int base);
 #include "../../services/deviced/core/dma-device.c"
 // Kernel registration is exercised by dma_service_test. This fixture keeps
 // publication/registry failure injection independent of the manager transport.
-static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK; }
+// With g_registrationReadsRoutes set, registration asks the device for its
+// route and passes a failure on, as DmDmaRegisterDevice does.
+static int          g_registrationReadsRoutes;
+static unsigned int g_registrationCalls;
+static oserr_t __TestPublicationDma(uuid_t device)
+{
+    DmDmaDescription_t description;
+    oserr_t            status;
+
+    g_registrationCalls++;
+    if (!g_registrationReadsRoutes) {
+        return OS_EOK;
+    }
+    status = DmDeviceDescribeDma(device, &description);
+    return status == OS_ENOTSUPPORTED ? OS_EOK : status;
+}
 #define DmDmaRegisterDevice __TestPublicationDma
 #include "../../services/deviced/core/publication.c"
 #undef DmDmaRegisterDevice
@@ -440,9 +455,13 @@ __TestFree(void* allocation)
 
 // Log lines per level, and the last line, so tests can check log levels and
 // quiet decoding. Set g_logEcho to print every line while debugging a test.
-// g_waitsLines counts the lines that say what a device waits for.
+// g_waitsLines counts the lines that say what a device waits for,
+// g_malformedLines those that say a malformed device is left out, and
+// g_noDmaLines the errors that say a device gets no DMA.
 static unsigned int g_logCounts[8];
 static unsigned int g_waitsLines;
+static unsigned int g_malformedLines;
+static unsigned int g_noDmaLines;
 static char         g_logLast[256];
 static int          g_logEcho;
 
@@ -459,6 +478,12 @@ OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
     }
     if (strstr(format, "waits for") != NULL) {
         g_waitsLines++;
+    }
+    if (strstr(format, "skipping malformed description") != NULL) {
+        g_malformedLines++;
+    }
+    if (level == OSSYSLOGLEVEL_ERROR && strstr(format, "gets no DMA") != NULL) {
+        g_noDmaLines++;
     }
     if (g_logEcho) {
         printf("log %u: %s\n", (unsigned int)level, g_logLast);
@@ -499,7 +524,7 @@ usched_mtx_lock(struct usched_mtx* mutex)
     // registry lock is, for the driver lookup of a controller enable.
     CHECK(!__DependencyLockHeld() || mutex == &g_dmDevicesLock);
 
-    // The order of dependency/owners.h: a regulator list lock before the
+    // The order of dependency/owners.h: the lock of a regulator before the
     // operation lock of a controller, and neither while a bus lock is held.
     if (__IsOperationLock(mutex) || __IsRegulatorLock(mutex)) {
         CHECK(!__BusLockHeld());
@@ -629,16 +654,15 @@ __IsOperationLock(const struct usched_mtx* mutex)
     return 0;
 }
 
-// Tells whether a lock is the regulator list lock of a bus the test has seen.
-// Only addresses are compared, so a bus that is gone does no harm.
+// Tells whether a lock is the operation lock of a registered regulator.
 static int
 __IsRegulatorLock(const struct usched_mtx* mutex)
 {
-    for (unsigned int i = 0; i < g_busLocksSeenCount; i++) {
-        const char* bus = (const char*)g_busLocksSeen[i] - offsetof(struct PlatformBus, Lock);
-
-        if ((const char*)mutex == bus + offsetof(struct PlatformBus, Regulators.OperationLock)) {
-            return 1;
+    for (struct DmRegulatorList* list = g_regulatorLists; list != NULL; list = list->Next) {
+        for (struct DmRegulator* regulator = list->Head; regulator != NULL; regulator = regulator->Next) {
+            if (&regulator->OperationLock == mutex) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -734,7 +758,7 @@ __TestRequestEnd(
 
 // A call to an owner or a controller driver runs without the dependency lock
 // and without any bus lock. Only the DMA lock of a request that turns DMA on
-// and operation locks (of a controller or a regulator list) may be held.
+// and operation locks (of a controller or a regulator) may be held.
 // operationLock, when not NULL, is the operation lock that must be held: the
 // one of the controller whose driver is called. A call from a device request
 // runs with that device busy.
@@ -1179,6 +1203,26 @@ __InventoryCount(struct PlatformBus* bus)
     return count;
 }
 
+// The number of entries that bad-devices.dtb must give (platform_fixtures.py).
+// alias.dtb gives 46, and device@120 is missing here. The two nodes that only
+// bad-devices.dtb has are left out as well.
+#define BAD_DEVICES_ENTRIES 45U
+
+// Finds an entry by the name of its device tree node. The name is copied from
+// the node, not from the decoded description.
+static struct PlatformEntry*
+__FindNodeName(struct PlatformBus* bus, const char* name)
+{
+    struct PlatformEntry* entry;
+
+    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        if (!strcmp(entry->Consumer.Name, name)) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
 static void
 __CheckEmpty(void)
 {
@@ -1438,6 +1482,44 @@ __WaitingStates(struct FdtTree* tree)
     printf("DT platform waiting states: publication and removal passed\n");
 }
 
+// The DMA path of one device is malformed in the tree. The device is published
+// and may bind without DMA, and every other device of the bus binds as well.
+static void
+__BadDmaPath(struct FdtTree* tree)
+{
+    struct PlatformBus*   bus;
+    struct PlatformEntry* device;
+    struct PlatformEntry* entry;
+    struct FdtResources*  node;
+    unsigned int          calls;
+
+    CHECK(PlatformBusCreate(tree, &bus) == OS_EOK);
+    device = __FindCompatible(bus, "test,device");
+    node = (void*)FdtTreeNode(tree, device->Firmware.FirmwareNode);
+    node->ParentMalformed = 1;
+    g_expectedDevices = __InventoryCount(bus);
+    g_registrationReadsRoutes = 1;
+    g_noDmaLines = 0;
+    CHECK(PlatformBusPublish(bus) == OS_EOK);
+    CHECK(g_noDmaLines == 1);
+    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        CHECK(DmDeviceIsBindable(entry->DeviceId) ==
+            (!entry->IsBus && entry->Consumer.Binding == DmConsumerBindingAllowed));
+    }
+    CHECK(DmDeviceIsBindable(device->DeviceId));
+
+    // The device is not asked again when the bus is published again.
+    calls = g_registrationCalls;
+    CHECK(PlatformBusPublish(bus) == OS_EOK);
+    CHECK(g_registrationCalls == calls && g_noDmaLines == 1);
+
+    g_registrationReadsRoutes = 0;
+    node->ParentMalformed = 0;
+    CHECK(PlatformBusDestroy(bus) == OS_EOK);
+    __CheckEmpty();
+    printf("DT platform malformed DMA path: one device without DMA passed\n");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1478,7 +1560,23 @@ main(int argc, char** argv)
         status = PlatformBusCreate(tree, &bus);
     }
     CHECK(status == expected);
-    if (status == OS_EOK) {
+    if (status == OS_EOK && !strcmp(argv[3], "bad-devices")) {
+        // Two devices are malformed: one register range is empty, and one
+        // interrupt names a controller the tree does not have. Each is left out
+        // with one line that names it, and the device below the first is left
+        // out with it. Every other device of the bus is there.
+        // An entry made from a malformed description may hold any compatible,
+        // so the entries are counted and looked up by the name of their node.
+        CHECK(__FindNodeName(bus, "device@120") == NULL);
+        CHECK(__FindNodeName(bus, "below-bad") == NULL);
+        CHECK(__FindNodeName(bus, "lost-irq@400") == NULL);
+        CHECK(__InventoryCount(bus) == 1 + BAD_DEVICES_ENTRIES);
+        CHECK(g_malformedLines == 2);
+        CHECK(__FindCompatible(bus, "test,l2-device") != NULL);
+        CHECK(__FindCompatible(bus, "test,reset-sibling") != NULL);
+        CHECK(PlatformBusDestroy(bus) == OS_EOK);
+        bus = NULL;
+    } else if (status == OS_EOK) {
         if (synthetic) {
             // A device whose interrupt controller is disabled is left out.
             // The bus and the device next to it are still there.
@@ -1572,6 +1670,7 @@ main(int argc, char** argv)
         if (synthetic) {
             __AllocationFailures(tree);
             __WaitingStates(tree);
+            __BadDmaPath(tree);
             FdtTreeRelease(tree);
             tree = NULL;
             g_treeAllocations = 0;

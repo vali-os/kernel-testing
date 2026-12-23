@@ -532,6 +532,8 @@ target_link_options(graphics-v3d-vali-fixture INTERFACE
     -Wl,--wrap=ctt_graphics_create_mapping_response
     -Wl,--wrap=ctt_graphics_export_buffer_view_response
     -Wl,--wrap=ctt_graphics_import_buffer_response
+    -Wl,--wrap=ctt_graphics_wait_jobs_response
+    -Wl,--wrap=ctt_graphics_wait_completion_response
     -Wl,--wrap=ctt_graphics_v3d_describe_gpu_response
     -Wl,--wrap=ctt_graphics_v3d_submit_cl
     -Wl,--wrap=ctt_graphics_v3d_submit_cl_result)

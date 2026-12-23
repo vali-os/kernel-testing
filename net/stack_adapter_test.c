@@ -57,6 +57,14 @@ TestCoreDestroy(
 #include "runtime/backend.c"
 #include "runtime/worker.c"
 
+// The warnings of the interface query are counted.
+static atomic_uint g_queryWarnings;
+#pragma push_macro("WARNING")
+#undef WARNING
+#define WARNING(...) (atomic_fetch_add(&g_queryWarnings, 1), NetTestLog("WARN", __VA_ARGS__))
+#include "runtime/interfaces.c"
+#pragma pop_macro("WARNING")
+
 #define main adapter_model_main
 #include "net_adapter_test.c"
 #undef main
@@ -69,19 +77,86 @@ TestCoreDestroy(
  * Operating system boundary.
  */
 
-// The registry has a single lock. It is a pthread mutex, since ThreadSanitizer
-// does not see the C11 mutex functions of glibc.
+// The registry has a single lock, and so has the interface query. Both are
+// pthread mutexes, since ThreadSanitizer does not see the C11 mutex functions
+// of glibc.
 static pthread_mutex_t g_hostLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_hostQueryLock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t*
+HostLock(struct usched_mtx* mutex)
+{
+    return mutex == &g_queryLock ? &g_hostQueryLock : &g_hostLock;
+}
+
 void usched_mtx_init(struct usched_mtx* mutex, int type) { }
-void usched_mtx_lock(struct usched_mtx* mutex) { pthread_mutex_lock(&g_hostLock); }
-void usched_mtx_unlock(struct usched_mtx* mutex) { pthread_mutex_unlock(&g_hostLock); }
+
+// Counts the calls of usched_mtx_lock, so a test can tell that a thread is about
+// to wait. The order is relaxed. A stronger one would add an order between the
+// threads that ThreadSanitizer sees and the system does not have.
+static atomic_uint g_lockCalls;
+
+void
+usched_mtx_lock(struct usched_mtx* mutex)
+{
+    atomic_fetch_add_explicit(&g_lockCalls, 1, memory_order_relaxed);
+    pthread_mutex_lock(HostLock(mutex));
+}
+
+void usched_mtx_unlock(struct usched_mtx* mutex) { pthread_mutex_unlock(HostLock(mutex)); }
 int usched_mtx_trylock(struct usched_mtx* mutex)
 {
-    if (pthread_mutex_trylock(&g_hostLock) != 0) {
+    if (pthread_mutex_trylock(HostLock(mutex)) != 0) {
         errno = EBUSY;
         return -1;
     }
     return 0;
+}
+
+// The condition of the interface query, the only one of the runtime. main sets
+// it up on the monotonic clock, which is the clock of every usched deadline.
+static pthread_cond_t g_hostQueryDone;
+
+int usched_deadline_after_us(uint64_t microseconds, struct timespec* until)
+{
+    CHECK(clock_gettime(CLOCK_MONOTONIC, until) == 0);
+    until->tv_sec += (time_t)(microseconds / 1000000);
+    until->tv_nsec += (long)(microseconds % 1000000) * 1000;
+    if (until->tv_nsec >= 1000000000) {
+        until->tv_sec++;
+        until->tv_nsec -= 1000000000;
+    }
+    return 0;
+}
+
+// Set by a test to run in place of the next wait, which then reports that its
+// deadline has passed. It is called without the lock.
+static void (*g_replaceQueryWait)(void);
+
+int usched_cnd_timedwait(struct usched_cnd* condition, struct usched_mtx* mutex, const struct timespec* until)
+{
+    CHECK(condition == &g_queryDone && mutex == &g_queryLock);
+    if (g_replaceQueryWait != NULL) {
+        void (*replacement)(void) = g_replaceQueryWait;
+
+        g_replaceQueryWait = NULL;
+        pthread_mutex_unlock(&g_hostQueryLock);
+        replacement();
+        pthread_mutex_lock(&g_hostQueryLock);
+        errno = ETIME;
+        return -1;
+    }
+    if (pthread_cond_timedwait(&g_hostQueryDone, &g_hostQueryLock, until) != 0) {
+        errno = ETIME;
+        return -1;
+    }
+    return 0;
+}
+
+void usched_cnd_notify_all(struct usched_cnd* condition)
+{
+    CHECK(condition == &g_queryDone);
+    pthread_cond_broadcast(&g_hostQueryDone);
 }
 
 // The registry worker is not run here. A sweep of its ports is, with the poll
@@ -232,6 +307,22 @@ usched_job_join(uuid_t jobID, int* exitCode)
 }
 
 /**
+ * DHCP boundary. The link of the controller model is up, so the DHCP client of
+ * the stack would send its first DISCOVER at a random time within a second of
+ * every start. The controller model only takes the frames of SendFrame, and the
+ * tests count what was sent. The runner links the call of ifconfig.c to this
+ * function, so the client never hears of the link and stays silent.
+ */
+
+struct NetIfconfigDhcp;
+void __wrap_NetIfconfigDhcpOnLinkUp(struct NetIfconfigDhcp* dhcp, const NetInterfaceRef_t* interfaceRef, uint64_t now);
+
+void
+__wrap_NetIfconfigDhcpOnLinkUp(struct NetIfconfigDhcp* dhcp, const NetInterfaceRef_t* interfaceRef, uint64_t now)
+{
+}
+
+/**
  * Driver side. The controller model steps the adapter that the registry made.
  */
 
@@ -302,6 +393,7 @@ BringAdapterUp(void)
     g_entry->Adapter->Config.RxSlots = 8;
     g_entry->Adapter->Config.RetryMilliseconds = 20;
     g_entry->Adapter->Config.PollMilliseconds = 30;
+    g_entry->Adapter->Config.IdlePollMilliseconds = 30;
     memset(&g_model, 0, sizeof(g_model));
     g_model.Adapter = g_entry->Adapter;
 
@@ -440,13 +532,18 @@ TestLockWaitIsMeasured(void)
     NetworkAdapterRegistryLockStats_t before;
     NetworkAdapterRegistryLockStats_t after;
     pthread_t                         caller;
+    uint32_t                          calls;
 
     NetworkAdapterRegistryGetLockStats(&before);
     NetworkAdapterRegistryGetLockStats(&after);
     CHECK(after.Taken == before.Taken + 1 && after.Contended == before.Contended);
 
+    // The time only counts from the moment the caller finds the lock taken. A busy
+    // host can start the thread late, so the test waits for that moment.
     usched_mtx_lock(&g_lock);
+    calls = atomic_load_explicit(&g_lockCalls, memory_order_relaxed);
     CHECK(pthread_create(&caller, NULL, LockedCaller, NULL) == 0);
+    WAIT_UNTIL(atomic_load_explicit(&g_lockCalls, memory_order_relaxed) != calls);
     nanosleep(&(struct timespec) { .tv_nsec = 30000000 }, NULL);
     usched_mtx_unlock(&g_lock);
     CHECK(pthread_join(caller, NULL) == 0);
@@ -457,8 +554,9 @@ TestLockWaitIsMeasured(void)
     CHECK(after.WaitTotalNanoseconds >= before.WaitTotalNanoseconds + 20000000);
 }
 
-// The registry worker takes the lock once for each port, and a section is
-// never longer than the whole sweep. A caller therefore waits for one port.
+// The registry worker takes one section for each port that has work, and none
+// for a free slot. A section is never longer than the whole sweep. A caller
+// therefore waits for one port.
 static void
 TestWorkerLocksOnePortAtATime(void)
 {
@@ -470,12 +568,12 @@ TestWorkerLocksOnePortAtATime(void)
     NetworkAdapterRegistryGetLockStats(&before);
     g_polls = 0;
     start = NetworkAdapterRegistryMonotonicNanoseconds();
-    CHECK(!__ServicePorts(start / 1000000));
+    CHECK(!__ServicePorts(start));
     elapsed = NetworkAdapterRegistryMonotonicNanoseconds() - start;
     NetworkAdapterRegistryGetLockStats(&after);
 
     CHECK(g_polls == 1);
-    CHECK(after.WorkerSections == before.WorkerSections + NET_ADAPTER_LIMIT);
+    CHECK(after.WorkerSections == before.WorkerSections + 1);
     CHECK(after.WorkerHoldMaxNanoseconds <= elapsed);
     CHECK(after.WorkerHoldTotalNanoseconds - before.WorkerHoldTotalNanoseconds <= elapsed);
 }
@@ -721,9 +819,223 @@ TestRegistryRemovalReachesCore(void)
     OK(NetworkRuntimeStop());
 }
 
+/**
+ * The interface query (runtime/interfaces.c). The runtime runs, and one
+ * interface exists.
+ */
+
+static atomic_bool g_workerHeld;
+static atomic_bool g_workerRelease;
+
+// Keeps the stack worker inside a command until the test lets it go.
+static oserr_t
+HoldWorker(NetCore_t* core, void* context)
+{
+    atomic_store(&g_workerHeld, true);
+    while (!atomic_load(&g_workerRelease)) {
+        Nap();
+    }
+    return OS_EOK;
+}
+
+static void
+StartHoldingWorker(void)
+{
+    NetCommand_t command = { .Type = NET_COMMAND_CALL, .Function = HoldWorker };
+
+    atomic_store(&g_workerHeld, false);
+    atomic_store(&g_workerRelease, false);
+    OK(NetCoreSubmit(g_runtime.Core, &command));
+    WAIT_UNTIL(atomic_load(&g_workerHeld));
+}
+
+static oserr_t
+DoNothing(NetCore_t* core, void* context)
+{
+    return OS_EOK;
+}
+
+// Every command submitted before this call has run when it returns.
+static void
+FlushCommands(void)
+{
+    NetCommand_t command = { .Type = NET_COMMAND_CALL, .Function = DoNothing };
+
+    OK(RunCommand(&command));
+}
+
+static uint64_t
+HostMilliseconds(void)
+{
+    struct timespec now;
+
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void
+TestQueryNeedsRunningRuntime(void)
+{
+    NetworkInterfaceInfo_t info;
+
+    CHECK(NetworkRuntimeNextInterface(0, NULL) == OS_EINVALPARAMS);
+    CHECK(NetworkRuntimeNextInterface(0, &info) == OS_ENOTSUPPORTED);
+}
+
+// The walk finds the interface, with its values, and then ends. The answer is
+// what wakes the caller, so it takes far less than the time limit.
+static void
+TestQueryWalksInterfaces(void)
+{
+    NetworkInterfaceInfo_t info;
+    NetworkInterfaceInfo_t untouched;
+    uint64_t               start = HostMilliseconds();
+    uint32_t               zone;
+
+    memset(&info, 0, sizeof(info));
+    OK(NetworkRuntimeNextInterface(0, &info));
+    CHECK(HostMilliseconds() - start < QUERY_TIMEOUT_MILLISECONDS / 2);
+    CHECK(info.Interface.Config.Device == DEVICE && info.Interface.Config.Port == PORT);
+    CHECK(info.Interface.AdminUp && info.Interface.Binding.InstanceId == g_entry->InstanceId);
+    CHECK(info.Config.Mode == NET_IFCONFIG_MODE_DHCP && info.Time != 0);
+
+    zone = info.Interface.ZoneId;
+    memset(&info, 0xA5, sizeof(info));
+    memset(&untouched, 0xA5, sizeof(untouched));
+    CHECK(zone != 0 && NetworkRuntimeNextInterface(zone, &info) == OS_ENOENT);
+    CHECK(NetworkRuntimeNextInterface(UINT32_MAX, &info) == OS_ENOENT);
+    CHECK(memcmp(&info, &untouched, sizeof(info)) == 0);
+    CHECK(atomic_load(&g_queryWarnings) == 0);
+}
+
+#define QUERY_THREADS 4
+#define QUERY_ROUNDS  200
+
+static void*
+QueryRepeatedly(void* unused)
+{
+    NetworkInterfaceInfo_t info;
+    uint32_t               i;
+
+    for (i = 0; i < QUERY_ROUNDS; i++) {
+        OK(NetworkRuntimeNextInterface(0, &info));
+        CHECK(info.Interface.Config.Device == DEVICE);
+        CHECK(NetworkRuntimeNextInterface(info.Interface.ZoneId, &info) == OS_ENOENT);
+    }
+    return NULL;
+}
+
+// Several jobs ask at the same time and share the lock and the condition. Each
+// gets its own answer.
+static void
+TestQueriesRunAtTheSameTime(void)
+{
+    pthread_t threads[QUERY_THREADS];
+    uint32_t  i;
+
+    for (i = 0; i < QUERY_THREADS; i++) {
+        CHECK(pthread_create(&threads[i], NULL, QueryRepeatedly, NULL) == 0);
+    }
+    for (i = 0; i < QUERY_THREADS; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+    }
+    CHECK(atomic_load(&g_queryWarnings) == 0);
+}
+
+// A full command queue refuses the query at once. The leak check of
+// AddressSanitizer sees a request that is not freed.
+static void
+TestQueryWithFullQueue(void)
+{
+    NetCommand_t           command = { .Type = NET_COMMAND_CALL, .Function = DoNothing };
+    NetworkInterfaceInfo_t info;
+    oserr_t                status;
+
+    StartHoldingWorker();
+    do {
+        status = NetCoreSubmit(g_runtime.Core, &command);
+    } while (status == OS_EOK);
+    CHECK(status == OS_EBUSY);
+    CHECK(NetworkRuntimeNextInterface(0, &info) == OS_EBUSY);
+    atomic_store(&g_workerRelease, true);
+
+    // The queue has room again once the worker has run.
+    do {
+        Nap();
+        status = NetworkRuntimeNextInterface(0, &info);
+    } while (status == OS_EBUSY);
+    OK(status);
+    FlushCommands();
+    atomic_store(&g_queryWarnings, 0);
+}
+
+// A worker that does not answer in time makes the caller give up with one
+// warning. The worker finds the request later and frees it, which the
+// sanitizers check: a request freed twice or used after its free, and one that
+// nobody frees.
+static void
+TestQueryGivesUp(void)
+{
+    NetworkInterfaceInfo_t info;
+    uint64_t               start;
+
+    StartHoldingWorker();
+    start = HostMilliseconds();
+    CHECK(NetworkRuntimeNextInterface(0, &info) == OS_ETIMEOUT);
+    CHECK(HostMilliseconds() - start >= QUERY_TIMEOUT_MILLISECONDS - 50);
+    CHECK(atomic_exchange(&g_queryWarnings, 0) == 1);
+    atomic_store(&g_workerRelease, true);
+    FlushCommands();
+
+    OK(NetworkRuntimeNextInterface(0, &info));
+    CHECK(info.Interface.Config.Device == DEVICE);
+}
+
+static void
+AnswerDuringTimeout(void)
+{
+    atomic_store(&g_workerRelease, true);
+    FlushCommands();
+}
+
+// The answer arrives right when the wait runs out. It still counts.
+static void
+TestQueryAnsweredAtTheDeadline(void)
+{
+    NetworkInterfaceInfo_t info;
+
+    StartHoldingWorker();
+    g_replaceQueryWait = AnswerDuringTimeout;
+    OK(NetworkRuntimeNextInterface(0, &info));
+    CHECK(g_replaceQueryWait == NULL && info.Interface.Config.Device == DEVICE);
+    CHECK(atomic_load(&g_queryWarnings) == 0);
+}
+
+// Runs the query tests in a run of the stack of their own.
+static void
+TestInterfaceQueries(void)
+{
+    OK(NetworkRuntimeStart());
+    WaitForInterface();
+
+    TestQueryWalksInterfaces();
+    TestQueriesRunAtTheSameTime();
+    TestQueryWithFullQueue();
+    TestQueryGivesUp();
+    TestQueryAnsweredAtTheDeadline();
+    OK(NetworkRuntimeStop());
+}
+
 int
 main(void)
 {
+    pthread_condattr_t attributes;
+
+    CHECK(pthread_condattr_init(&attributes) == 0);
+    CHECK(pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC) == 0);
+    CHECK(pthread_cond_init(&g_hostQueryDone, &attributes) == 0);
+    CHECK(pthread_condattr_destroy(&attributes) == 0);
+
     usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
     g_initialized = true;
     BringAdapterUp();
@@ -731,13 +1043,16 @@ main(void)
     TestLockWaitIsMeasured();
     TestWorkerLocksOnePortAtATime();
     TestFailedStartLeavesNothingBehind();
+    TestQueryNeedsRunningRuntime();
     TestStartInstallsHooksAndReplaysState();
     TestReceiveIsReturnedToTheAdapter();
     TestTransmitReachesTheDriver();
     TestStopWaitsForHookInsideBridge();
+    TestQueryNeedsRunningRuntime();
     TestFramesAfterStopAreDroppedByTheAdapter();
     TestStopWaitsForTransmitInFlight();
     TestStopKeepsTheCoreItCannotFree();
+    TestInterfaceQueries();
     TestRegistryRemovalReachesCore();
 
     usched_mtx_lock(&g_lock);

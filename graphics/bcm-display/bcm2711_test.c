@@ -52,7 +52,7 @@ __TestAviChecksumAndFields(void)
     uint8_t frame[BCM_DISPLAY_AVI_FRAME_BYTES];
     uint8_t sum = 0;
 
-    BcmDisplayBuildAviInfoFrame(16U, frame);
+    BcmDisplayBuildAviInfoFrame(BcmDisplayFixedMode1080p60(), frame);
     assert(frame[0] == BCM_DISPLAY_AVI_INFOFRAME_TYPE);
     assert(frame[1] == 2U);
     assert(frame[2] == 13U);
@@ -109,7 +109,7 @@ __TestFullLifecycle(void)
     assert((__Rd(&model.Scaler, HVS5_DISPCTRL) & HVS5_DISPCTRL_ENABLE) != 0U);
     assert(__Rd(&model.Scaler, HVS5_DISPBASEX(0)) == ((44416U << 16) | 24608U));
 
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot0) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot0) == OS_EOK);
     assert(slot0 == BCM_DISPLAY_DLIST_SLOT_0);
     assert(hw->OutputState == BcmDisplayOutputOn);
     // Linux never pulses the HDMI0 reset line on BCM2711 (Bcm2711HdmiReset).
@@ -210,7 +210,7 @@ __TestIdleBootPipelineAndWaitsOnlyWarn(void)
     // packet slot and the FIFO recenter done bit are never set. Linux only
     // warns about each and goes on, so the output must come up, with the AVI
     // InfoFrame written and one warning line for each wait.
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOn);
     assert(model.Packet.WriteCount != 0U);
     assert((__Rd(&model.Hdmi, HDMI5_RAM_PACKET_CONFIG) & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0U);
@@ -223,7 +223,7 @@ __TestIdleBootPipelineAndWaitsOnlyWarn(void)
 
     // A failing reset line changes nothing, as the backend never uses it.
     model.FailReset = true;
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(model.ResetCount == 0U);
     assert(!TestRegModelLogContains(&model, "dvp reset line"));
     assert(hw->Ops->DisableOutput(hw) == OS_EOK);
@@ -231,7 +231,7 @@ __TestIdleBootPipelineAndWaitsOnlyWarn(void)
 
     // A clock failure ends the start, and the stop leaves the output off.
     model.FailClock = true;
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EDEVFAULT);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
     assert(hw->OutputState == BcmDisplayOutputOff);
     assert(TestRegModelLogContains(&model, "bcm2711: raising the HVS core clock"));
 
@@ -277,7 +277,7 @@ __TestVideoStartWritesPulseBitsOnce(void)
     assert(hw->Ops->InitScaler(hw) == OS_EOK);
     assert(model.HdVidCtlWriteCount == 0U);
 
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(model.HdVidCtlWriteCount == 2U);
     assert((model.HdVidCtlWrites[0] & HDMI5_HD_VID_CTL_ENABLE) != 0U);
     assert((model.HdVidCtlWrites[0] & pulseBits) == pulseBits);
@@ -315,7 +315,7 @@ __TestBusyPacketSlotGetsNoInfoFrame(void)
     TestRegModelInit(&model, BcmDisplaySoCBcm2711);
     model.Scaler.Words[HVS5_DISPCTRL / 4U] = HVS5_DISPCTRL_ENABLE;
     model.Scaler.Words[HVS5_DISPID / 4U] = 0x00000050U;
-    model.PacketSlotsStuck = true;
+    model.PacketSlotsStuck = 0xFFFFU;
 
     TestRegModelFillConfig(&model, &cfg);
     assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
@@ -323,7 +323,7 @@ __TestBusyPacketSlotGetsNoInfoFrame(void)
     assert(hw->Ops->DisableBootPipeline(hw) == OS_EOK);
     assert(hw->Ops->InitScaler(hw) == OS_EOK);
 
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
     assert(hw->OutputState == BcmDisplayOutputOn);
     assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 still sends the old AVI packet after 100 ms"));
     assert(model.Packet.WriteCount == 0U);
@@ -355,7 +355,7 @@ __TestGrantedClockRatesAreLogged(void)
     model.ClockExtraHz = 1234U;
     TestRegModelFillConfig(&model, &cfg);
     assert(BcmDisplayBcm2711Create(&cfg, &hw) == OS_EOK);
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EOK);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EOK);
 
     snprintf(expected, sizeof(expected),
              "bcm2711: HVS core clock asked for at least %llu Hz, firmware set %llu Hz",
@@ -461,6 +461,7 @@ static const struct __FailCase g_failCases[] = {
     { "CSC and FIFO", 0, 0, __BANK(Csc), HDMI5_CSC_12_11, 1, "HDMI0 CSC and FIFO setup failed" },
     { "PV2 video start", 0, 0, __BANK(Pv), PV2_VCONTROL, 2, "PV2 video start failed" },
     { "HDMI video start", 0, 0, __BANK(Hd), HDMI5_HD_VID_CTL, 1, "HDMI0 video start failed" },
+    { "packet switch off", 0, 0, __BANK(Hdmi), HDMI5_SCHEDULER_CONTROL, 5, "HDMI0 packet switch off failed" },
     { "AVI InfoFrame", 0, 0, __BANK(Packet), BCM_DISPLAY_HDMI_PACKET_STRIDE * BCM_DISPLAY_AVI_PACKET_ID, 1,
       "HDMI0 AVI InfoFrame write failed" },
     { "FIFO recenter", 0, 0, __BANK(Hdmi), HDMI5_FIFO_CTL, 2, "HDMI0 FIFO recenter failed" },
@@ -492,7 +493,7 @@ __TestFailedEnableStopsOutput(void)
                                  failCase->Offset, failCase->Occurrence);
         }
 
-        passed = hw->Ops->EnableOutput(hw, &plane, &slot) != OS_EOK &&
+        passed = hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) != OS_EOK &&
                  (failCase->BankOffset == __NO_FAULT || model.Fault.State == TestFaultDone) &&
                  TestRegModelLogContains(&model, failCase->StepLine) &&
                  TestRegModelLogContains(&model, "bcm2711: output stopped after the failed start") &&
@@ -534,7 +535,7 @@ __TestFailedStopKeepsStarting(void)
     hw = __CreateReadyBackend(&model, &cfg);
     model.PvVideoStuck = true;
     TestRegModelArmFault(&model, hw, &model.Hd, HDMI5_HD_VID_CTL, 1);
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EDEVFAULT);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
     assert(hw->OutputState == BcmDisplayOutputStarting);
     assert(TestRegModelLogContains(&model, "PV2 video stop (video enable bit did not clear) failed"));
     assert(TestRegModelLogContains(&model, "the scaler may still read the image"));
@@ -554,7 +555,7 @@ __TestFailedStopKeepsStarting(void)
     // stops and the output stays Starting.
     hw = __CreateReadyBackend(&model, &cfg);
     hw->Config.Hdmi.Phy.Length = 0;
-    assert(hw->Ops->EnableOutput(hw, &plane, &slot) == OS_EDEVFAULT);
+    assert(hw->Ops->EnableOutput(hw, TestFixedMode(), &plane, &slot) == OS_EDEVFAULT);
     assert(hw->OutputState == BcmDisplayOutputStarting);
     assert(TestRegModelLogContains(&model, "bcm2711: HDMI0 PHY power down failed"));
     assert((__Rd(&model.Scaler, HVS5_DISPCTRLX(0)) & HVS5_DISPCTRLX_ENABLE) == 0U);

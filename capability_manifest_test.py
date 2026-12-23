@@ -45,6 +45,9 @@ MASKS = {
     "input/hid-i2c/i2c-hid.yaml": 0x20,
     "serial/usb/hub/usbhub.yaml": 0,
     "input/hid-usb/hid.yaml": 0,
+    # The USB Ethernet driver has no hardware of its own. The USB host
+    # controller driver moves its frames.
+    "eth/usb-cdc/usb-cdc.yaml": 0,
     "storage/msd/msd.yaml": 0,
     "filesystems/mfs/mfs.yaml": 0,
     "filesystems/valifs/valifs.yaml": 0,

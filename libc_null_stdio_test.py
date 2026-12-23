@@ -1,4 +1,8 @@
-"""Test the standard streams of a process without inherited stdio on a POSIX host."""
+"""Test the standard streams of a process without inherited stdio on a POSIX host.
+
+The "fread" scenario tests what fread returns at the end of a file and after a
+failed read.
+"""
 import argparse
 import os
 from pathlib import Path
@@ -51,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
                'io/close.c', 'io/write.c', 'io/read.c', 'io/dup.c', 'io/chsize.c',
                'io/isatty.c', 'io/marktty.c', 'io/ioctl.c', 'stdio/fseek.c',
                'stdio/fclose.c', 'stdio/fflush.c', 'stdio/fputc.c', 'stdio/fputs.c',
-               'stdio/fwrite.c', 'stdio/fgetc.c', 'stdio/feof.c', 'stdio/ferror.c',
+               'stdio/fwrite.c', 'stdio/fread.c', 'stdio/fgetc.c', 'stdio/feof.c', 'stdio/ferror.c',
                'stdio/ungetwc.c', 'stdio/ungetc.c', 'stdio/clearerr.c',
                'stdlib/wide/wctomb.c',
                'stdio/stream/vfprintf.c', 'stdio/stream/streamout.c']
@@ -66,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
     # or more made the descriptor table shrink while the exit handler still
     # enumerated it.
     scenarios = {'streams and exit': [], 'exit only': ['exit'],
-                 'unknown descriptor': ['bad']}
+                 'unknown descriptor': ['bad'], 'fread': ['fread']}
     for count in (0, 12, 13, 30, 60):
         scenarios['exit with %d more' % count] = ['exit', str(count)]
         scenarios['close counts with %d more' % count] = ['count', str(count)]
@@ -143,8 +147,9 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
                 raise RuntimeError('Undetected mutation: ' + name)
             print('Rejected mutation: %s, %s (%s)' % (name, scenario, reason(result)))
 
-        # Mutations of the other sources: each puts back a missing descriptor
-        # check. They are built in place of the real file.
+        # Mutations of the other sources: those of fread, and one for each
+        # descriptor check that was missing. They are built in place of the real
+        # file.
         others = {}
         writeCheck = ('    if (!handle) {\n        errno = EBADFD;\n        return -1;\n    }\n\n'
                       '    if (!handle->Ops->write) {')
@@ -152,7 +157,30 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
         ungetwcCheck = ('    if (!handle) {\n        // The stream\'s descriptor is not open. '
                         'fgetwc reports the same.\n        funlockfile(file);\n'
                         '        _set_errno(EBADFD);\n        return WEOF;\n    }\n\n')
+        fill = ('\t\t\tbytesRead = read(stream->IOD, stream->Base, stream->BufferSize);\n'
+                '            if (bytesRead > 0) {\n                stream->BytesValid = bytesRead;\n')
+        fread = 'stdio/fread.c'
         for path, anchor, replacement, name in (
+                (fread, fill,
+                 '\t\t\tint ret = read(stream->IOD, stream->Base, stream->BufferSize);\n'
+                 '            if (ret > 0) {\n                stream->BytesValid = ret;\n',
+                 'the count of the step before is used again at the end of the file'),
+                (fread, fill, fill + '            } else if (bytesRead < 0) {\n                bytesRead = 0;\n'
+                 '            }\n            if (bytesRead > 0) {\n',
+                 'a failed fill of the buffer counts as the end of the file'),
+                (fread, fill, fill.replace('if (bytesRead > 0) {', 'if (bytesRead > 0) {\n                pread = 0;'),
+                 'the bytes of the steps before are not counted'),
+                (fread, '\t\t\tstream->Flags |= _IOEOF;\n', '',
+                 'fread does not set the end of file flag'),
+                (fread, '\t\t\tstream->Flags |= _IOERR;\n', '', 'fread does not set the error flag'),
+                (fread, '\t\t} else if (bytesRead == -1) {\n', '\t\t} else if (false) {\n',
+                 'a failed read is counted'),
+                (fread, 'return ((cread + pread) / size);', 'return ((cread + pread + size - 1) / size);',
+                 'fread counts an incomplete element'),
+                (fread, '            return cread / size;\n', '            return -1;\n',
+                 'fread returns -1 after a failed flush'),
+                (fread, '(int)MIN(rcnt, INT_MAX)', '(int)rcnt',
+                 'the size of a large request is cut to an int'),
                 ('io/write.c', writeCheck, '    if (!handle->Ops->write) {',
                  'write() without the descriptor check'),
                 ('io/isatty.c', isattyCheck, '        return EBADF;\n',

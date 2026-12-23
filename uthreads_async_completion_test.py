@@ -51,6 +51,7 @@ static int MarkHandle(uuid_t handle, int flags) {
     g_posts++;
     return 0;
 }
+static void ThreadExitIfRequested(void) { }
 static _Noreturn void ThreadExit(int status) { assert(status == 0); longjmp(g_exit, 1); }
 static void SignalProcessQueued(Thread_t* thread, Context_t* context) { abort(); }
 static void __Publish(oserr_t* result, oserr_t value, int order) {

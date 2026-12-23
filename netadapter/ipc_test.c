@@ -172,7 +172,11 @@ static int Run(void* unused)
         NetAdapterSnapshot_t snapshot;
         bool closed = false;
         for (unsigned i = 0; i < 3000; ++i) {
-            if (NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) != OS_EOK) break;
+            oserr_t status = NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot);
+            // The registry may already have destroyed the closed session, and the
+            // port is then reported as missing. A quarantined session stays.
+            if (status == OS_ENOENT) { closed = true; break; }
+            if (status != OS_EOK) { ERROR("NETADAPTER IPC FAIL snapshot after close: %u", status); break; }
             if (snapshot.State == NET_ADAPTER_CLOSED) { closed = true; break; }
             if (snapshot.State == NET_ADAPTER_QUARANTINED) break;
             Pause();

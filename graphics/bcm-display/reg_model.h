@@ -26,6 +26,8 @@
 #define TEST_MAX_VID_CTL_WRITES 8U
 #define TEST_MAX_LOG_LINES     64U
 #define TEST_LOG_LINE_BYTES    200U
+#define TEST_MAX_WRITES        512U
+#define TEST_CLOCK_COUNT       3U
 
 struct TestRegModel;
 
@@ -36,6 +38,13 @@ struct TestRegBank {
     uint32_t             ReadCount;
     uint32_t             WriteCount;
     bool                 OutOfBounds;
+};
+
+/** One write to the HDMI, packet or PHY block, in the order they came. */
+struct TestWrite {
+    const struct TestRegBank* Bank;
+    uint32_t                  Offset;
+    uint32_t                  Value;
 };
 
 struct TestClockCall {
@@ -89,17 +98,36 @@ struct TestRegModel {
     oserr_t              LastClockError;
     uint32_t             FailClockNumber;
     uint64_t             ClockExtraHz;
+
+    // The highest rate the firmware grants for each clock, indexed by enum
+    // BcmDisplayClockId, or 0 for no limit. A higher request is refused as the
+    // firmware driver refuses it (modules/platform/rpi-firmware/clock.c).
+    uint64_t             MaxClockHz[TEST_CLOCK_COUNT];
     bool                 PvVideoStuck;
 
     // The SoC whose register layout the model follows (TestRegModelInit).
     // The packet word and the packet status word of the HDMI block sit at
     // different offsets on the two SoCs. With AutoReady the status word
     // shows the slots the packet word switched on, so a wait for a packet
-    // slot ends at once. PacketSlotsStuck makes every slot read as still
-    // sending, whatever the packet word says, so the wait for an idle slot
-    // runs out.
+    // slot ends at once. PacketSlotsStuck has a bit for each slot that reads
+    // as still sending, whatever the packet word says, so the wait for an
+    // idle slot runs out. After PacketIdleReads reads of the status word a
+    // slot that was switched off stops sending. PacketSending and
+    // PacketReadsLeft keep track of that.
+    // PacketWrittenWhileSending is set when the memory of a slot is written
+    // while its packet is still sent, which the hardware does not allow.
+    //
+    // With AutoReady the HDMI active bit follows the HDMI mode bit.
     enum BcmDisplaySoC   Soc;
-    bool                 PacketSlotsStuck;
+    uint32_t             PacketSlotsStuck;
+    uint32_t             PacketIdleReads;
+    uint32_t             PacketSending;
+    uint32_t             PacketReadsLeft;
+    bool                 PacketWrittenWhileSending;
+
+    // The first TEST_MAX_WRITES writes to the HDMI, packet and PHY blocks.
+    struct TestWrite     Writes[TEST_MAX_WRITES];
+    uint32_t             WriteCount;
 
     // HD_VID_CTL (offset 0x44 of the HD block). HdVidCtlPulseBits holds the
     // bits that act once when written and read back as 0, as the colour
@@ -115,6 +143,9 @@ struct TestRegModel {
     char                   LogLines[TEST_MAX_LOG_LINES][TEST_LOG_LINE_BYTES];
     uint32_t               LogCount;
 };
+
+/** The 1920x1080 mode the module uses, as an HDMI monitor without a vendor packet. */
+const struct BcmDisplayOutputMode* TestFixedMode(void);
 
 void TestRegModelInit(struct TestRegModel* model, enum BcmDisplaySoC soc);
 void TestRegModelDestroy(struct TestRegModel* model);

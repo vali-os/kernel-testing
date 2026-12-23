@@ -1,0 +1,6 @@
+# Service manifest of the client reader test (testing/target/clientreader).
+# Only test images built by testing/client_reader_boot.py carry it.
+service:
+  # The API path the service registers. The test offers no API, but every
+  # service needs a path of its own.
+  path: /service/clientreader

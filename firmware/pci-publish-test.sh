@@ -2,8 +2,9 @@
 # Host test of the publication of a PCI host in deviced (bus/pci/publish.c),
 # with pci_host_test.c in its --publication-only mode. firmware/test.sh runs
 # the whole of pci_host_test.c. With --mutation-check, each mutation below is
-# applied to a private copy of publish.c, and the test must stop at a CHECK
-# for every one of them. The working tree is never changed.
+# applied to a private copy of publish.c, device.c or bar-assignment.c, and
+# the test must stop at a CHECK for every one of them. The working tree is never
+# changed.
 set -euo pipefail
 mutation_check=0
 if [[ ${1:-} == --mutation-check && $# == 1 ]]; then
@@ -34,7 +35,6 @@ import sys
 
 root = Path(sys.argv[1])
 output = Path(sys.argv[2])
-source = (root / "services/deviced/bus/pci/publish.c").read_text()
 # The message interrupt controllers of the functions, step 5 of the
 # publication (__PciPublishResolveController and
 # __PciResolveFunctionControllers).
@@ -91,14 +91,48 @@ mutations = (
      "    PciCriticalSectionLeave();\n",
      "    device->Handler->PrepareHardware(device->Attachment, result);\n"),
 )
-for name, before, after in mutations:
+# A BAR without an address (__PublicationUnplacedBars), in publish.c, device.c
+# and bar-assignment.c.
+publish, device, assignment = "PCI_PUBLISH_SOURCE", "PCI_DEVICE_SOURCE", "PCI_ASSIGNMENT_SOURCE"
+files = {publish: "publish.c", device: "device.c", assignment: "bar-assignment.c"}
+unplaced = (
+    ("handler-attached-without-address", publish,
+     "result.Outcome == DmStartupRetry && PciFunctionHasUnplacedBar(device->Resources.Bars, 0)", "0"),
+    ("memory-decoding-allowed", device,
+     "    if ((request->Flags & DEVICEMANAGER_IOCTL_MMIO_ENABLE) &&\n", "    if (0 &&\n"),
+    ("io-decoding-allowed", device,
+     "    if ((request->Flags & DEVICEMANAGER_IOCTL_IO_ENABLE) &&\n", "    if (0 &&\n"),
+    ("stop-refused-without-address", device,
+     "if (stage != DeviceStop || !PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {", "if (1) {"),
+    ("msix-offered-without-address", device,
+     "if (capabilities.MsixOffset != 0 && !PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {",
+     "if (capabilities.MsixOffset != 0) {"),
+    ("msix-reserved-without-address", device,
+     "        if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX &&\n            PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {",
+     "        if (0) {"),
+    ("unplaced-bar-tried-again", assignment,
+     "(bar->State == PciBarUnassigned || bar->State == PciBarOutsideWindow);\n}",
+     "(bar->State == PciBarUnassigned || bar->State == PciBarOutsideWindow);\n}\n\n"
+     "// Mutation: a pass starts over with every unplaced BAR.\n"
+     "static void\n__StartOver(PciDevice_t* device)\n{\n    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {\n"
+     "        if (device->Resources.Bars[i].State == PciBarUnplaced) {\n"
+     "            device->Resources.Bars[i].State = PciBarUnassigned;\n        }\n    }\n"
+     "    foreach (element, &device->Children) {\n        __StartOver(element->value);\n    }\n}"),
+)
+names = []
+for name, macro, before, after in tuple((n, publish, b, a) for n, b, a in mutations) + unplaced:
+    source = (root / "services/deviced/bus/pci" / files[macro]).read_text()
     if source.count(before) != 1:
         raise SystemExit(f"mutation anchor missing: {name}")
-    (output / f"{name}.c").write_text(source.replace(before, after))
-(output / "names").write_text("\n".join(name for name, _, _ in mutations) + "\n")
+    source = source.replace(before, after)
+    if name == "unplaced-bar-tried-again":
+        source = source.replace("    return __AssignDeviceBars(root);\n", "    __StartOver(root);\n    return __AssignDeviceBars(root);\n")
+    (output / f"{name}.c").write_text(source)
+    names.append(f"{name} {macro}")
+(output / "names").write_text("\n".join(names) + "\n")
 PYTHON
-    while read -r mutation; do
-        clang "${flags[@]}" "-DPCI_PUBLISH_SOURCE=\"$temporary/$mutation.c\"" \
+    while read -r mutation macro; do
+        clang "${flags[@]}" -I "$root/services/deviced/bus/pci" "-D$macro=\"$temporary/$mutation.c\"" \
             "$root/testing/firmware/pci_host_test.c" -o "$temporary/$mutation"
         if "$temporary/$mutation" --publication-only > "$temporary/$mutation.log" 2>&1; then
             echo "Mutation survived: $mutation" >&2

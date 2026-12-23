@@ -184,6 +184,8 @@ static void __NativeFirmwareFailures(struct PlatformBus* bus, struct PlatformEnt
         CHECK(FdtPlatformTranslatedDma(bus->Tree, node->NodeOffset, &phandle, &policy) == OS_ENOTSUPPORTED);
         node->Phandle = 77;
         CHECK(PlatformDescribeDma(entry, &description) == OS_EOK);
+        // Devices behind an IOMMU stay in one recovery group, that of the bus.
+        CHECK(description.HostId == bus->DeviceId);
         CHECK(description.RouteKind == DmDmaRouteKindTranslated &&
               description.RequesterKind == DmDmaRequesterDeviceTree &&
               description.Segment == 0 && description.RequesterId == 77 &&
@@ -317,6 +319,24 @@ __NativeInterruptPendingClose(
     }
 }
 
+// Two devices of one bus never share a DMA host. A device without an ID cannot
+// name itself yet. It answers OS_EBUSY, and deviced asks again later.
+static void __NativeOwnGroup(struct PlatformBus* bus, struct PlatformEntry* entry)
+{
+    struct PlatformEntry* other = __FindCompatible(bus, "test,l2-device");
+    DmDmaDescription_t    description;
+    uuid_t                saved = entry->DeviceId;
+
+    CHECK(other != NULL && other != entry);
+    CHECK(DmDeviceDescribeDma(other->DeviceId, &description) == OS_EOK);
+    CHECK(description.HostId == other->DeviceId);
+    CHECK(description.HostId != entry->DeviceId && description.HostId != bus->DeviceId);
+
+    entry->DeviceId = UUID_INVALID;
+    CHECK(PlatformDescribeDma(entry, &description) == OS_EBUSY);
+    entry->DeviceId = saved;
+}
+
 static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry)
 {
     struct DeviceInterruptSourceQuery support = { .Index = 1 };
@@ -334,7 +354,9 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
     CHECK(!DmConsumerIsPrepared(&entry->Consumer) && !DmDeviceDmaInUse(entry->DeviceId));
     CHECK(DmDeviceDescribeDma(entry->DeviceId, &staticDma) == OS_EOK);
     CHECK(!DmConsumerIsPrepared(&entry->Consumer) && !DmDeviceDmaInUse(entry->DeviceId));
-    CHECK(staticDma.DeviceId == entry->DeviceId && staticDma.HostId == bus->DeviceId);
+    // A device with a direct route is a recovery group of its own.
+    CHECK(staticDma.DeviceId == entry->DeviceId && staticDma.HostId == entry->DeviceId);
+    __NativeOwnGroup(bus, entry);
     CHECK(staticDma.AddressLimit == UINT64_MAX && staticDma.CachePolicy == DmDmaCacheNonCoherent);
     CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EBUSY && lease == NULL);
     CHECK(DmHandleIoctl(1, entry->DeviceId, OSIOCTLREQUEST_INTERRUPT_QUERY,
@@ -349,7 +371,7 @@ static void __NativeRuntime(struct PlatformBus* bus, struct PlatformEntry* entry
     CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 2, &lease) == OS_EPERMISSIONS && lease == NULL);
     CHECK(DmDevicePrepareDmaForPrincipal(entry->DeviceId, 1, &lease) == OS_EOK);
     dma = DmDmaLeaseGetDescription(lease);
-    CHECK(dma->HostId == bus->DeviceId && dma->CachePolicy == DmDmaCacheNonCoherent);
+    CHECK(dma->HostId == entry->DeviceId && dma->CachePolicy == DmDmaCacheNonCoherent);
     CHECK(dma->AddressLimit == staticDma.AddressLimit);
     CHECK(memcmp(&dma->Map, &staticDma.Map, sizeof(staticDma.Map)) == 0);
     CHECK(dma->Map.Count == 1 && dma->Map.Ranges[0].PhysicalBase == 0);

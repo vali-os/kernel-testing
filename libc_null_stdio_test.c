@@ -11,7 +11,7 @@
 // write through stderr and the close in the exit handler read through a NULL
 // pointer and ended the process with signal 8.
 //
-// Two more groups of scenarios use the same table:
+// More groups of scenarios use the same table:
 // - "bad": every call that takes a descriptor number gets one that is not
 //   open (77). Each must fail with the errno of its neighbours. write() used
 //   to read handle->Ops through the NULL that stdio_handle_get returns.
@@ -19,6 +19,9 @@
 //   are open when the process exits. __close_io_descriptors used to close
 //   them from inside hashtable_enumerate. Each close removes its entry, and
 //   once the table shrank, the enumeration wrote to freed storage.
+// - "fread": reads from a file whose content, size and failures the test
+//   controls. fread used to count the bytes of the step before again when it
+//   met the end of the file, so 256 bytes from a file of 227 returned 454.
 #ifndef STDIO_CORE_SOURCE
 #define STDIO_CORE_SOURCE "../librt/libc/stdio/core/core.c"
 #endif
@@ -86,12 +89,59 @@ static int    g_expectedFileCloses;
 static int    g_expectedPriorityCloses;
 static size_t g_fileBytes;
 static size_t g_expectedFileBytes;
+static int    g_failFileWrites;
+
+// The file of the fread scenario. Byte i holds __FileByte(i). One read returns
+// at most g_readLimit bytes, and every read fails once g_readsLeft reads have
+// worked. A negative g_readsLeft never fails.
+static size_t g_fileSize;
+static size_t g_filePosition;
+static size_t g_readLimit;
+static int    g_readsLeft;
+
+static char
+__FileByte(size_t position)
+{
+    return (char)((position * 7 + position / 256 + 3) & 0xFF);
+}
+
+static oserr_t
+__file_read(stdio_handle_t* handle, void* buffer, size_t length, size_t* bytesRead)
+{
+    size_t count = g_fileSize - g_filePosition;
+    size_t i;
+
+    (void)handle;
+    if (g_readsLeft == 0) {
+        *bytesRead = 0;
+        return OS_EDEVFAULT;
+    }
+    if (g_readsLeft > 0) {
+        g_readsLeft--;
+    }
+
+    if (count > length) {
+        count = length;
+    }
+    if (count > g_readLimit) {
+        count = g_readLimit;
+    }
+    for (i = 0; i < count; i++) {
+        ((char*)buffer)[i] = __FileByte(g_filePosition++);
+    }
+    *bytesRead = count;
+    return OS_EOK;
+}
 
 static oserr_t
 __file_write(stdio_handle_t* handle, const void* buffer, size_t length, size_t* bytesWritten)
 {
     (void)handle;
     (void)buffer;
+    if (g_failFileWrites) {
+        *bytesWritten = 0;
+        return OS_EDEVFAULT;
+    }
     g_fileBytes += length;
     *bytesWritten = length;
     return OS_EOK;
@@ -111,6 +161,7 @@ __file_close(stdio_handle_t* handle, int options)
 }
 
 stdio_ops_t g_fileOps = {
+    .read = __file_read,
     .write = __file_write,
     .close = __file_close
 };
@@ -433,11 +484,157 @@ __OpenDescriptors(int count)
     return priority;
 }
 
+// Opens the file of the fread scenario at its start.
+static FILE*
+__OpenFile(size_t size, uint16_t bufferMode)
+{
+    stdio_handle_t* handle;
+    FILE*           stream;
+
+    g_fileSize = size;
+    g_filePosition = 0;
+    g_readLimit = size;
+    g_readsLeft = -1;
+    CHECK(stdio_handle_create(-1, O_RDWR, 0, FILE_SIGNATURE, NULL, &handle) == 0);
+    CHECK(stdio_handle_set_buffered(handle, NULL, _IORW, bufferMode) == 0);
+    stream = stdio_handle_stream(handle);
+    CHECK(stream != NULL);
+    stdio_handle_release(handle);
+    g_expectedFileCloses++;
+    return stream;
+}
+
+// Asks for count elements and checks how many fread returns, the bytes and both
+// flags. start is the position in the file of the first byte that is expected,
+// and bytes is how many bytes arrive. The memory has one more byte, which must
+// keep its value. ASan reports a write behind that.
+static void
+__CheckRead(FILE* stream, size_t size, size_t count, size_t start, size_t bytes, int atEnd, int failed)
+{
+    char*  data = malloc(bytes + 1);
+    size_t i;
+
+    CHECK(data != NULL);
+    data[bytes] = 0x55;
+    CHECK(fread(data, size, count, stream) == bytes / size);
+    for (i = 0; i < bytes; i++) {
+        CHECK(data[i] == __FileByte(start + i));
+    }
+    CHECK(data[bytes] == 0x55);
+    CHECK((feof(stream) != 0) == atEnd);
+    CHECK((ferror(stream) != 0) == failed);
+    free(data);
+}
+
+// The end of the file and failed reads, with a stream buffer and without one.
+// Small reads of a buffered stream fill the buffer of the stream first. Reads of
+// an unbuffered stream go directly to the memory of the caller.
+static void
+__CheckFileReads(uint16_t bufferMode)
+{
+    FILE* stream;
+
+    // More than the file holds, and a second read after the end.
+    stream = __OpenFile(227, bufferMode);
+    __CheckRead(stream, 1, 256, 0, 227, 1, 0);
+    __CheckRead(stream, 1, 256, 0, 0, 1, 0);
+    CHECK(fclose(stream) == 0);
+
+    // The same after the first bytes were read. A buffered stream has the rest
+    // of the file in its buffer then.
+    stream = __OpenFile(227, bufferMode);
+    __CheckRead(stream, 1, 100, 0, 100, 0, 0);
+    __CheckRead(stream, 1, 256, 100, 127, 1, 0);
+    CHECK(fclose(stream) == 0);
+
+    // A read that takes the last byte does not see the end. The next one does.
+    stream = __OpenFile(227, bufferMode);
+    __CheckRead(stream, 1, 227, 0, 227, 0, 0);
+    __CheckRead(stream, 1, 1, 0, 0, 1, 0);
+    CHECK(fclose(stream) == 0);
+
+    // Only complete elements count. The last 7 bytes are stored but not counted.
+    stream = __OpenFile(227, bufferMode);
+    __CheckRead(stream, 10, 30, 0, 227, 1, 0);
+    CHECK(fclose(stream) == 0);
+
+    // A file that hands out few bytes at a time.
+    stream = __OpenFile(90, bufferMode);
+    g_readLimit = 30;
+    __CheckRead(stream, 1, 100, 0, 90, 1, 0);
+    CHECK(fclose(stream) == 0);
+
+    // The first read fails.
+    stream = __OpenFile(90, bufferMode);
+    g_readsLeft = 0;
+    __CheckRead(stream, 1, 50, 0, 0, 0, 1);
+    CHECK(fclose(stream) == 0);
+
+    // A later read fails. The bytes before it count, and after clearerr the
+    // stream goes on behind them.
+    stream = __OpenFile(90, bufferMode);
+    g_readLimit = 30;
+    g_readsLeft = 1;
+    __CheckRead(stream, 1, 50, 0, 30, 0, 1);
+    clearerr(stream);
+    g_readsLeft = -1;
+    __CheckRead(stream, 1, 100, 30, 60, 1, 0);
+    CHECK(fclose(stream) == 0);
+}
+
+static void
+__CheckFread(void)
+{
+    static const size_t requests[] = { (size_t)INT_MAX + 11, ((size_t)UINT_MAX + 1) + 5 };
+    FILE*               stream;
+    char                data[10];
+    size_t              i;
+
+    __CheckFileReads(_IOFBF);
+    __CheckFileReads(_IONBF);
+
+    // The buffer has the rest of the file, and the read of the file fails.
+    stream = __OpenFile(227, _IOFBF);
+    __CheckRead(stream, 1, 100, 0, 100, 0, 0);
+    g_readsLeft = 0;
+    __CheckRead(stream, 1, 200, 100, 127, 0, 1);
+    CHECK(fclose(stream) == 0);
+
+    // A request that does not fit in the buffer goes directly to the memory of
+    // the caller, also on a buffered stream.
+    stream = __OpenFile(100000, _IOFBF);
+    __CheckRead(stream, 1, 100, 0, 100, 0, 0);
+    __CheckRead(stream, 1, 200000, 100, 99900, 1, 0);
+    CHECK(fclose(stream) == 0);
+
+    // The size of a request can be above INT_MAX. The bytes in the buffer still
+    // come first. The memory only has room for the bytes that the file has left.
+    for (i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        stream = __OpenFile(40, _IOFBF);
+        __CheckRead(stream, 1, 10, 0, 10, 0, 0);
+        __CheckRead(stream, 1, requests[i], 10, 30, 1, 0);
+        CHECK(fclose(stream) == 0);
+    }
+
+    // The buffer was changed, so fread writes it out before it reads on. When
+    // that write fails, the 4 bytes from the buffer are one complete element.
+    stream = __OpenFile(10, _IOFBF);
+    __CheckRead(stream, 1, 4, 0, 4, 0, 0);
+    CHECK(fwrite("ab", 1, 2, stream) == 2);
+    g_failFileWrites = 1;
+    CHECK(fread(data, 3, 3, stream) == 1);
+    CHECK(data[0] == __FileByte(6) && data[3] == __FileByte(9));
+    CHECK(ferror(stream) != 0 && feof(stream) == 0);
+    g_failFileWrites = 0;
+    CHECK(fclose(stream) == 0);
+}
+
 // Scenarios:
 //   (none)        Every stream operation on the standard streams, then exit().
 //   exit          Only exit(), like a service that fails during setup before
 //                 it writes anything. That was the signal 8 seen from served.
 //   bad           Calls on a descriptor that is not open, then exit().
+//   fread         Reads from the file of the test, then exit().
 //   exit N        N more descriptors are open at exit().
 //   count N       The same, but the test calls __close_io_descriptors itself
 //                 the way __CleanupSTDIO does and checks the counts.
@@ -465,6 +662,11 @@ main(int argc, char** argv)
 
     if (argc > 1 && strcmp(argv[1], "bad") == 0) {
         __CheckUnknownDescriptor();
+        exit(0);
+    }
+
+    if (argc > 1 && strcmp(argv[1], "fread") == 0) {
+        __CheckFread();
         exit(0);
     }
 

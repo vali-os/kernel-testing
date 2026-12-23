@@ -129,7 +129,7 @@ __TestTimespecGet(struct timespec* time, int base)
     return TIME_MONOTONIC;
 }
 
-// When set, a sleep must be a delay of a regulator: the regulator list lock
+// When set, a sleep must be a delay of a regulator: the lock of that regulator
 // is held, and no operation lock of a controller.
 static struct usched_mtx* g_regulatorSleepLock;
 static unsigned int       g_regulatorSleeps;

@@ -53,16 +53,15 @@ static void
 TestClocks(void)
 {
     static const enum BcmDisplaySoC chips[] = { PI4, PI5 };
-    static const uint32_t           lanes[] = { 165000, 222000 };
 
     for (uint32_t i = 0; i < 2; i++) {
         assert(CheckClock(chips[i], 0, 0) == BcmDisplayLimitClockLow);
         assert(CheckClock(chips[i], 24999, 0) == BcmDisplayLimitClockLow);
         assert(CheckClock(chips[i], 25000, 0) == BcmDisplayLimitNone);
         assert(CheckClock(chips[i], 148500, 0) == BcmDisplayLimitNone);
-        assert(CheckClock(chips[i], lanes[i], 0) == BcmDisplayLimitNone);
-        assert(CheckClock(chips[i], lanes[i] + 1, 0) == BcmDisplayLimitLanes);
-        assert(CheckClock(chips[i], 297000, 0) == BcmDisplayLimitLanes);
+        assert(CheckClock(chips[i], 222001, 0) == BcmDisplayLimitNone);
+        assert(CheckClock(chips[i], 250001, 0) == BcmDisplayLimitNone);
+        assert(CheckClock(chips[i], 297000, 0) == BcmDisplayLimitNone);
         assert(CheckClock(chips[i], 297001, 0) == BcmDisplayLimitClockHigh);
 
         // The monitor's own highest clock. 0 means that it gave none.
@@ -112,9 +111,20 @@ TestShapes(void)
 static void
 TestImageSize(void)
 {
-    EdidTiming_t timing = FromCode(16);
+    EdidTiming_t timing = FromCode(95);
+
+    // The largest picture that is offered is 3840x2160. Video code 98 is
+    // 4096x2160, which needs 35389440 bytes. The scaler of the BCM2712 cannot
+    // hold its lines either.
+    assert(BCM_DISPLAY_MAX_IMAGE_BYTES == 33554432U);
+    assert(BcmDisplayCheckTiming(PI4, &timing, 0) == BcmDisplayLimitNone);
+    assert(BcmDisplayCheckTiming(PI5, &timing, 0) == BcmDisplayLimitNone);
+    timing = FromCode(98);
+    assert(BcmDisplayCheckTiming(PI4, &timing, 0) == BcmDisplayLimitImageSize);
+    assert(BcmDisplayCheckTiming(PI5, &timing, 0) == BcmDisplayLimitWidth);
 
     // 2048 pixels are 8192 bytes, so the limit is a whole number of lines.
+    timing = FromCode(16);
     timing.HActive = 2048;
     timing.VActive = (uint32_t)(BCM_DISPLAY_MAX_IMAGE_BYTES / 8192U);
     assert(BcmDisplayCheckTiming(PI5, &timing, 0) == BcmDisplayLimitNone);
@@ -228,6 +238,8 @@ TestConversion(void)
     assert(converted.VSyncWidth == fixed->VSyncWidth && converted.VBackPorch == fixed->VBackPorch);
     assert(converted.PixelClockHz == fixed->PixelClockHz);
     assert(converted.RefreshMillihertz == fixed->RefreshMillihertz && converted.Vic == fixed->Vic);
+    assert(converted.HdmiVideoCode == 0 && fixed->HdmiVideoCode == 0);
+    assert(converted.Shape == BcmDisplayShape16To9 && fixed->Shape == BcmDisplayShape16To9);
     assert(converted.HSyncPositive && converted.VSyncPositive);
 
     // A mode with an HDMI video code sends no video code in the AVI packet.
@@ -235,6 +247,15 @@ TestConversion(void)
     assert(BcmDisplayTimingFromEdid(&timing, &converted) == OS_EOK && converted.Vic == 95);
     timing.HdmiVideoCode = 1;
     assert(BcmDisplayTimingFromEdid(&timing, &converted) == OS_EOK && converted.Vic == 0);
+    assert(converted.HdmiVideoCode == 1);
+
+    // The AVI packet can name two shapes. Every other one becomes "none".
+    for (uint32_t i = 0; i <= EdidShape256To135; i++) {
+        timing.Shape = (enum EdidShape)i;
+        assert(BcmDisplayTimingFromEdid(&timing, &converted) == OS_EOK);
+        assert(converted.Shape == (i == EdidShape4To3 ? BcmDisplayShape4To3 :
+                                   i == EdidShape16To9 ? BcmDisplayShape16To9 : BcmDisplayShapeNone));
+    }
 
     timing = FromId(0x44); // 1920x1200 with short pauses: +H -V.
     assert(BcmDisplayTimingFromEdid(&timing, &converted) == OS_EOK);

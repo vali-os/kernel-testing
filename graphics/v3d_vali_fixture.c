@@ -408,6 +408,49 @@ __wrap_ctt_graphics_import_buffer_response(
     return __real_ctt_graphics_import_buffer_response(message, status, buffer, size);
 }
 
+/** The status of an answer to a wait, changed as WaitError says. */
+static oserr_t
+__WaitStatus(
+    _In_    oserr_t status)
+{
+    if (g_v3dTest.WaitError == OS_EOK) {
+        return status;
+    }
+    if (g_v3dTest.WaitErrorAfter > 0) {
+        g_v3dTest.WaitErrorAfter--;
+        return status;
+    }
+    return g_v3dTest.WaitError;
+}
+
+int
+__real_ctt_graphics_wait_jobs_response(
+    _In_    struct gracht_message* message,
+    _In_    oserr_t                status);
+
+int
+__wrap_ctt_graphics_wait_jobs_response(
+    _In_    struct gracht_message* message,
+    _In_    oserr_t                status)
+{
+    return __real_ctt_graphics_wait_jobs_response(message, __WaitStatus(status));
+}
+
+int
+__real_ctt_graphics_wait_completion_response(
+    _In_    struct gracht_message* message,
+    _In_    oserr_t                status,
+    _In_    oserr_t                result);
+
+int
+__wrap_ctt_graphics_wait_completion_response(
+    _In_    struct gracht_message* message,
+    _In_    oserr_t                status,
+    _In_    oserr_t                result)
+{
+    return __real_ctt_graphics_wait_completion_response(message, __WaitStatus(status), result);
+}
+
 int
 __real_ctt_graphics_get_device_response(
     _In_    struct gracht_message*         message,
@@ -666,6 +709,7 @@ __TransportPrepare(
     (void)data;
     (void)message;
     g_v3dTest.Calls++;
+    assert(g_v3dTest.MaxCalls == 0 || g_v3dTest.Calls <= g_v3dTest.MaxCalls);
     if (g_v3dTest.EndJobsAtCall > 0 && --g_v3dTest.EndJobsAtCall == 0) {
         __EndJobs();
     }

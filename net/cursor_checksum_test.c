@@ -1,12 +1,11 @@
 /**
- * Host tests for cursors and the Internet checksum. Packets are built from
- * several slices, so every field is read across every possible slice boundary,
- * and every checksum is compared with an independent byte-wise oracle.
+ * Host tests for the Internet checksum. Packets are built from two slices, so
+ * every sum runs across every possible slice boundary, and every checksum is
+ * compared with an independent byte-wise oracle.
  */
 
 #include "net_test.h"
 #include "base/packet/checksum.h"
-#include "base/packet/cursor.h"
 #include "base/packet/packet-private.h"
 #include <ddk/byteorder.h>
 
@@ -34,169 +33,14 @@ BuildSplit(
     uint32_t            length,
     uint32_t            cut)
 {
-    NetPacketRef_t first = NET_PACKET_REF_INVALID;
-    NetPacketRef_t second = NET_PACKET_REF_INVALID;
-    NetPacketRef_t joined = NET_PACKET_REF_INVALID;
+    NetPacketRef_t packet = NET_PACKET_REF_INVALID;
 
-    CHECK_OK(NetPacketCreate(context, 0, &first));
-    CHECK_OK(NetPacketAppendCopy(context, &first, data, cut));
-    CHECK_OK(NetPacketSeal(context, &first));
-    CHECK_OK(NetPacketCreate(context, 0, &second));
-    CHECK_OK(NetPacketAppendCopy(context, &second, data + cut, length - cut));
-    CHECK_OK(NetPacketSeal(context, &second));
-
-    CHECK_OK(NetPacketCreate(context, 0, &joined));
-    CHECK_OK(NetPacketAppendRange(context, &joined, &first, 0, cut));
-    CHECK_OK(NetPacketAppendRange(context, &joined, &second, 0, length - cut));
-    CHECK_OK(NetPacketSeal(context, &joined));
-    CHECK_OK(NetPacketRelease(context, &first));
-    CHECK_OK(NetPacketRelease(context, &second));
-    return joined;
-}
-
-static void
-TestReadsAcrossEverySplit(void)
-{
-    NetPacketContext_t* context = NewContext();
-    uint8_t             data[40];
-    uint32_t            cut;
-    uint32_t            offset;
-    uint32_t            i;
-
-    for (i = 0; i < sizeof(data); i++) {
-        data[i] = (uint8_t)(0x11 * (i + 1));
-    }
-
-    for (cut = 0; cut <= sizeof(data); cut++) {
-        NetPacketRef_t packet = BuildSplit(context, data, sizeof(data), cut);
-
-        for (offset = 0; offset + 4 <= sizeof(data); offset++) {
-            NetCursor_t cursor;
-            uint8_t     u8 = 0;
-            uint16_t    be16 = 0;
-            uint32_t    be32 = 0;
-
-            CHECK_OK(NetCursorInit(context, &packet, offset, sizeof(data) - offset, &cursor));
-            CHECK_OK(NetCursorReadU8(&cursor, &u8));
-            CHECK(u8 == data[offset]);
-            CHECK_OK(NetCursorReadBe16(&cursor, &be16));
-            CHECK(be16 == (uint16_t)((data[offset + 1] << 8) | data[offset + 2]));
-            CHECK(NetCursorGetPosition(&cursor) == offset + 3);
-
-            CHECK_OK(NetCursorInit(context, &packet, offset, 4, &cursor));
-            CHECK_OK(NetCursorReadBe32(&cursor, &be32));
-            CHECK(be32 == (((uint32_t)data[offset] << 24) | ((uint32_t)data[offset + 1] << 16) |
-                           ((uint32_t)data[offset + 2] << 8) | data[offset + 3]));
-            CHECK(NetCursorGetRemaining(&cursor) == 0);
-        }
-
-        // A bulk read over the whole packet crosses the boundary too.
-        {
-            NetCursor_t cursor;
-            uint8_t     out[40];
-            CHECK_OK(NetCursorInit(context, &packet, 0, sizeof(data), &cursor));
-            CHECK_OK(NetCursorRead(&cursor, out, sizeof(out)));
-            CHECK(memcmp(out, data, sizeof(out)) == 0);
-        }
-        CHECK_OK(NetPacketRelease(context, &packet));
-    }
-    CHECK_OK(NetPacketContextDestroy(context));
-}
-
-static void
-TestFailedReadsChangeNothing(void)
-{
-    NetPacketContext_t* context = NewContext();
-    uint8_t             data[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-    NetPacketRef_t      packet = BuildSplit(context, data, sizeof(data), 3);
-    NetCursor_t         cursor;
-    NetCursor_t         before;
-    uint8_t             out[8];
-    uint16_t            be16 = 0x5A5A;
-    uint32_t            be32 = 0x5A5A5A5A;
-    uint8_t             u8 = 0x5A;
-
-    CHECK_OK(NetCursorInit(context, &packet, 6, 4, &cursor));
-    CHECK_OK(NetCursorSkip(&cursor, 2));
-    before = cursor;
-
-    // Two bytes remain. Every larger request fails and keeps cursor and output.
-    memset(out, 0x5A, sizeof(out));
-    CHECK_STATUS(OS_EBUFFER, NetCursorReadBe32(&cursor, &be32));
-    CHECK(be32 == 0x5A5A5A5A && memcmp(&cursor, &before, sizeof(cursor)) == 0);
-    CHECK_STATUS(OS_EBUFFER, NetCursorRead(&cursor, out, 3));
-    CHECK(out[0] == 0x5A && memcmp(&cursor, &before, sizeof(cursor)) == 0);
-    CHECK_STATUS(OS_EBUFFER, NetCursorSkip(&cursor, 3));
-    CHECK_STATUS(OS_EBUFFER, NetCursorLimit(&cursor, 3));
-    CHECK(memcmp(&cursor, &before, sizeof(cursor)) == 0);
-
-    CHECK_OK(NetCursorReadBe16(&cursor, &be16));
-    CHECK(be16 == 0x090A);
-    CHECK_STATUS(OS_EBUFFER, NetCursorReadU8(&cursor, &u8));
-    CHECK(u8 == 0x5A);
-    CHECK_OK(NetCursorRead(&cursor, out, 0));
-
-    // Limit shrinks the readable range, as an IP parser does for padding.
-    CHECK_OK(NetCursorInit(context, &packet, 0, sizeof(data), &cursor));
-    CHECK_OK(NetCursorLimit(&cursor, 6));
-    CHECK_OK(NetCursorSkip(&cursor, 4));
-    CHECK_STATUS(OS_EBUFFER, NetCursorReadBe32(&cursor, &be32));
-    CHECK_STATUS(OS_EBUFFER, NetCursorLimit(&cursor, 3));
-    CHECK_OK(NetCursorLimit(&cursor, 0));
-    CHECK(NetCursorGetRemaining(&cursor) == 0);
-
-    CHECK_OK(NetPacketRelease(context, &packet));
-    CHECK_OK(NetPacketContextDestroy(context));
-}
-
-static void
-TestRangeChecks(void)
-{
-    NetPacketContext_t* context = NewContext();
-    uint8_t             data[10] = { 0 };
-    NetPacketRef_t      packet = BuildSplit(context, data, sizeof(data), 5);
-    NetPacketRef_t      builder = NET_PACKET_REF_INVALID;
-    NetPacketRef_t      stale;
-    NetCursor_t         cursor;
-    const uint8_t*      span;
-    uint32_t            length;
-
-    CHECK_OK(NetCursorInit(context, &packet, 10, 0, &cursor));
-    CHECK_OK(NetCursorInit(context, &packet, 0, 10, &cursor));
-    CHECK_STATUS(OS_EBUFFER, NetCursorInit(context, &packet, 0, 11, &cursor));
-    CHECK_STATUS(OS_EBUFFER, NetCursorInit(context, &packet, 11, 0, &cursor));
-    CHECK_STATUS(OS_EBUFFER, NetCursorInit(context, &packet, 5, UINT32_MAX, &cursor));
-    CHECK_STATUS(OS_EBUFFER, NetCursorInit(context, &packet, UINT32_MAX, 1, &cursor));
-    CHECK_STATUS(OS_EBUFFER, NetCursorInit(context, &packet, UINT32_MAX, UINT32_MAX, &cursor));
-
-    // Only sealed packets can be read through a cursor.
-    CHECK_OK(NetPacketCreate(context, 0, &builder));
-    CHECK_STATUS(OS_EINVALPARAMS, NetCursorInit(context, &builder, 0, 0, &cursor));
-    CHECK_OK(NetPacketRelease(context, &builder));
-
-    // Spans are contiguous, never cross a slice and stop at the limit.
-    CHECK_OK(NetCursorInit(context, &packet, 2, 7, &cursor));
-    CHECK_OK(NetCursorGetSpan(&cursor, &span, &length));
-    CHECK(length == 3);
-    CHECK_OK(NetCursorSkip(&cursor, length));
-    CHECK_OK(NetCursorGetSpan(&cursor, &span, &length));
-    CHECK(length == 4);
-    CHECK_OK(NetCursorSkip(&cursor, length));
-    CHECK_OK(NetCursorGetSpan(&cursor, &span, &length));
-    CHECK(span == NULL && length == 0);
-
-    CHECK_OK(NetCursorInit(context, &packet, 0, 4, &cursor));
-    CHECK_OK(NetCursorGetSpan(&cursor, &span, &length));
-    CHECK(length == 4);
-
-    // A cursor on a released packet fails safely.
-    stale = packet;
-    CHECK_OK(NetPacketRelease(context, &packet));
-    CHECK_STATUS(OS_ENOENT, NetCursorGetSpan(&cursor, &span, &length));
-    CHECK(span == NULL && length == 0);
-    CHECK_STATUS(OS_ENOENT, NetCursorReadU8(&cursor, &data[0]));
-    CHECK_STATUS(OS_ENOENT, NetCursorInit(context, &stale, 0, 1, &cursor));
-    CHECK_OK(NetPacketContextDestroy(context));
+    // Without headroom the prepended bytes always get a slice of their own.
+    CHECK_OK(NetPacketCreate(context, 0, &packet));
+    CHECK_OK(NetPacketAppendCopy(context, &packet, data + cut, length - cut));
+    CHECK_OK(NetPacketPrependCopy(context, &packet, data, cut));
+    CHECK_OK(NetPacketSeal(context, &packet));
+    return packet;
 }
 
 // Checksum oracle written independently of the production code: sum 16-bit
@@ -569,9 +413,6 @@ main(void)
 {
     TestByteOrderHelpers();
     TestChecksumFromReceive();
-    TestReadsAcrossEverySplit();
-    TestFailedReadsChangeNothing();
-    TestRangeChecks();
     TestKnownVector();
     TestBytesEverySplitAndAlignment();
     TestCarryHeavyAndLargeInput();

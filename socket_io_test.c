@@ -1038,6 +1038,83 @@ __TestDestinationDomain(void)
     __SocketDestroy(&target);
 }
 
+// Writes a packet with only zero bytes into a send pipe, as a client can.
+static void
+__WriteSendPacket(
+    _In_    streambuffer_t* stream,
+    _In_    size_t          length)
+{
+    static const uint8_t      zeros[1024];
+    streambuffer_packet_ctx_t packet;
+    size_t                    written;
+    size_t                    chunk;
+
+    CHECK(streambuffer_write_packet_start(stream, length,
+        &(streambuffer_rw_options_t){ .flags = STREAMBUFFER_NO_BLOCK }, &packet) == length);
+    for (written = 0; written < length; written += chunk) {
+        chunk = MIN(length - written, sizeof(zeros));
+        streambuffer_write_packet_data((void*)zeros, chunk, &packet);
+    }
+    streambuffer_write_packet_end(&packet);
+}
+
+// The clients can write the send pipe and its header. A bad packet length
+// leaves the pipe as it is and reports no work, so the socket monitor does not
+// run the socket again. A packet above the capacity that netd gave the pipe is
+// dropped with an error, and the largest packet still arrives.
+static void
+__TestBadPacketLengths(void)
+{
+    const size_t       lengths[] = { SIZE_MAX, SIZE_MAX - 3, SIZE_MAX - sizeof(struct sockaddr_lc) };
+    Socket_t*          socket = &g_sockets[0];
+    streambuffer_t*    stream = socket->Send.Stream;
+    struct sockaddr_lc destination = __Address(3);
+    size_t             capacity = socket->Send.Capacity;
+    size_t             largest = capacity - sizeof(size_t);
+    uint8_t*           payload = calloc(1, capacity);
+    struct iovec       iov = { .iov_base = payload };
+    struct msghdr      message = { .msg_name = &destination, .msg_namelen = sizeof(destination),
+        .msg_iov = &iov, .msg_iovlen = 1 };
+    OSHandle_t         handle;
+    OSHandle_t         target;
+    size_t             available;
+    size_t             count;
+    size_t             i;
+
+    CHECK(payload != NULL);
+    CHECK(OSSocketAcquire(1, &handle) == OS_EOK);
+    CHECK(OSSocketAcquire(3, &target) == OS_EOK);
+
+    for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        streambuffer_construct(stream, capacity, STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_WRITERS);
+        CHECK(streambuffer_stream_out(stream, (void*)&lengths[i], sizeof(lengths[i]),
+            &(streambuffer_rw_options_t){ .flags = STREAMBUFFER_NO_BLOCK }) == sizeof(lengths[i]));
+        __Flush(1);
+        streambuffer_get_bytes_available_in(stream, &available);
+        CHECK(available == sizeof(lengths[i]));
+    }
+
+    // The client raises the capacity in the shared header. The memory behind
+    // the ring is larger than the ring, so the packet itself is in the mapping.
+    streambuffer_construct(stream, capacity * 2, STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_WRITERS);
+    __WriteSendPacket(stream, largest + 1);
+    CHECK(DomainLocalSend(socket) == OS_EPROTOCOL);
+    streambuffer_get_bytes_available_out(stream, &available);
+    CHECK(available == capacity * 2);
+
+    streambuffer_construct(stream, capacity, STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_WRITERS);
+    iov.iov_len = largest - sizeof(struct packethdr) - sizeof(destination);
+    CHECK(OSSocketSend(&handle, &message, MSG_DONTWAIT, &count) == OS_EOK && count == iov.iov_len);
+    __Flush(1);
+    CHECK(OSSocketRecv(&target, &message, MSG_DONTWAIT, &count) == OS_EOK && count == iov.iov_len);
+
+    CHECK(__SocketRelease(&handle) == OS_EOK);
+    __SocketDestroy(&handle);
+    CHECK(__SocketRelease(&target) == OS_EOK);
+    __SocketDestroy(&target);
+    free(payload);
+}
+
 // A datagram made of several iovecs carries all of their bytes in order. An
 // empty iovec in the middle adds nothing and does not end the copy.
 static void
@@ -1212,17 +1289,17 @@ main(void)
     __TestTransferErrors();
     __TestGatheredSend();
     __TestDestinationDomain();
+    __TestBadPacketLengths();
     __TestStreamPair();
     __TestShortStreamSend();
     __TestShortStreamSendRace();
     for (i = 0; i < 3; i++) {
-        DomainLocalFreeAddress(&g_sockets[i]);
         __SocketPipeDestroy(&g_sockets[i].Send);
         __SocketPipeDestroy(&g_sockets[i].Receive);
     }
     for (i = 0; i < 6; i++) {
         CHECK(g_buffers[i].References == 0);
     }
-    puts("Socket I/O: inherited peers, reconnects, packet destinations, bounded addresses, pipe options, credit, transfer errors, gathered sends, short stream sends and local destinations passed");
+    puts("Socket I/O: inherited peers, reconnects, packet destinations, bounded addresses, pipe options, credit, transfer errors, gathered sends, short stream sends, local destinations and bad packet lengths passed");
     return 0;
 }

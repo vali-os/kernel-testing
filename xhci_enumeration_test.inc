@@ -9,6 +9,159 @@ UsbEventPort(
     return OS_EOK;
 }
 
+// A USB 3 root port in a link state, connected and powered.
+#define TEST_PORT_LINK(state) (XHCI_PORT_STATUS_POWER | XHCI_PORT_STATUS_CONNECTED | ((reg32_t)(state) << 5))
+// Every change bit of the port register the driver has to clear, written
+// out by its position: connect 17, enable 18, warm reset 19, reset 21, link
+// state 22 and config error 23. The link states are written out as well:
+// 6 is Inactive and 10 is Compliance Mode.
+#define TEST_PORT_CHANGES    0x00EE0000U
+#define TEST_LINK_INACTIVE   6
+#define TEST_LINK_COMPLIANCE 10
+
+// Starts a case of the warm reset tests: no reset was written, no sleep was
+// counted, and resets go well and end at once.
+static void
+__WarmResetCase(void)
+{
+    memset(g_portResetWrites, 0, sizeof(g_portResetWrites));
+    memset(g_portWarmResetWrites, 0, sizeof(g_portWarmResetWrites));
+    memset(&g_portWarmReset, 0, sizeof(g_portWarmReset));
+    g_portResetLeaves = 0;
+    g_portWarmResetRunning = -1;
+    g_portSleeps = 0;
+    g_portFirstSleepNanoseconds = 0;
+}
+
+// The warm reset of a root port whose link has failed.
+static void
+__TestWarmReset(
+    _In_ XhciController_t*    controller,
+    _In_ XhciPortRegisters_t* ports)
+{
+    static const unsigned int soundStates[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 15 };
+    unsigned int              i;
+
+    g_portScanController = controller;
+
+    // A link in the Inactive state, and one in Compliance Mode: a reset
+    // over the link would do nothing, so Warm Port Reset is written and
+    // Port Reset is not. The driver gives the reset 50 ms before its first
+    // look. The reset change, the warm reset change and the link change are
+    // cleared afterwards.
+    __WarmResetCase();
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE) | XHCI_PORT_STATUS_LINK_CHANGE;
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK);
+    CHECK(g_portWarmResetWrites[2] == 1 && g_portResetWrites[2] == 0);
+    CHECK(g_portSleeps == 1 && g_portFirstSleepNanoseconds == 50 * NSEC_PER_MSEC);
+    CHECK((ports[2].StatusControl & TEST_PORT_CHANGES) == 0);
+    CHECK((ports[2].StatusControl & XHCI_PORT_STATUS_ENABLED) && XHCI_PORT_STATUS_LINK_STATE(ports[2].StatusControl) == 0);
+    __WarmResetCase();
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_COMPLIANCE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK);
+    CHECK(g_portWarmResetWrites[2] == 1 && g_portResetWrites[2] == 0);
+    CHECK((ports[2].StatusControl & TEST_PORT_CHANGES) == 0);
+
+    // Every other link state gets the reset over the link, also on a port
+    // with a SuperSpeed device (speed 4), and no warm reset follows.
+    for (i = 0; i < sizeof(soundStates) / sizeof(soundStates[0]); i++) {
+        __WarmResetCase();
+        ports[2].StatusControl = TEST_PORT_LINK(soundStates[i]) | (4 << 10);
+        CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK);
+        CHECK(g_portResetWrites[2] == 1 && g_portWarmResetWrites[2] == 0 && g_portSleeps == 0);
+    }
+
+    // A warm reset that takes its time: Port Reset reads 1 for 30 sleeps.
+    __WarmResetCase();
+    g_portWarmReset.EndSleeps = 30;
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK && g_portSleeps == 30);
+    CHECK(g_portWarmResetWrites[2] == 1 && (ports[2].StatusControl & XHCI_PORT_STATUS_ENABLED));
+
+    // A controller that shows the reset late: Port Reset still reads 0
+    // right after the write. The first wait keeps the driver from taking
+    // that for a reset that is done.
+    __WarmResetCase();
+    g_portWarmReset.StartSleeps = 1;
+    g_portWarmReset.EndSleeps = 4;
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK && g_portSleeps == 4);
+    CHECK(g_portWarmResetWrites[2] == 1 && (ports[2].StatusControl & XHCI_PORT_STATUS_ENABLED));
+
+    // The port scan of the interrupt path runs when the reset ends and
+    // clears the warm reset change before the reset code reads the port.
+    // The reset still ends well, as it does not wait for that bit.
+    __WarmResetCase();
+    g_portWarmReset.EndSleeps = 3;
+    g_portWarmReset.ScanAtEnd = true;
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK && g_portSleeps == 3);
+    CHECK((ports[2].StatusControl & TEST_PORT_CHANGES) == 0);
+
+    // The warm reset did not help: the link is Inactive again. The reset
+    // fails, no second warm reset follows, and the changes are cleared.
+    __WarmResetCase();
+    g_portWarmReset.Leaves = (reg32_t)TEST_LINK_INACTIVE << 5;
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EUNKNOWN && g_portWarmResetWrites[2] == 1);
+    CHECK((ports[2].StatusControl & TEST_PORT_CHANGES) == 0);
+
+    // The warm reset ends with the link up and the port disabled (the link
+    // state is Polling, 7): the reset fails like every reset that leaves
+    // the port disabled.
+    __WarmResetCase();
+    g_portWarmReset.Leaves = (reg32_t)7 << 5;
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EUNKNOWN && g_portWarmResetWrites[2] == 1);
+
+    // The warm reset never ends: a timeout after the first wait and 250
+    // more looks, and nothing else is written to the port.
+    __WarmResetCase();
+    g_portWarmReset.Hangs = true;
+    ports[2].StatusControl = TEST_PORT_LINK(TEST_LINK_INACTIVE);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_ETIMEOUT);
+    CHECK(g_portWarmResetWrites[2] == 1 && g_portResetWrites[2] == 0 && g_portSleeps == 251);
+    CHECK(ports[2].StatusControl & XHCI_PORT_STATUS_RESET);
+
+    // A reset over the link that leaves the link failed is followed by one
+    // warm reset, which brings the port back.
+    __WarmResetCase();
+    g_portResetLeaves = (reg32_t)TEST_LINK_INACTIVE << 5;
+    ports[2].StatusControl = TEST_PORT_LINK(0) | (4 << 10);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EOK);
+    CHECK(g_portResetWrites[2] == 1 && g_portWarmResetWrites[2] == 1);
+    CHECK((ports[2].StatusControl & XHCI_PORT_STATUS_ENABLED) != 0 &&
+          (ports[2].StatusControl & TEST_PORT_CHANGES) == 0);
+
+    // The same, and the warm reset does not help either: one reset of each
+    // kind and no more.
+    __WarmResetCase();
+    g_portResetLeaves = (reg32_t)TEST_LINK_COMPLIANCE << 5;
+    g_portWarmReset.Leaves = (reg32_t)TEST_LINK_COMPLIANCE << 5;
+    ports[2].StatusControl = TEST_PORT_LINK(0) | (4 << 10);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_EUNKNOWN);
+    CHECK(g_portResetWrites[2] == 1 && g_portWarmResetWrites[2] == 1);
+
+    // An empty port is not reset, whatever its link says.
+    __WarmResetCase();
+    ports[2].StatusControl = XHCI_PORT_STATUS_POWER | ((reg32_t)TEST_LINK_INACTIVE << 5);
+    CHECK(HCIPortReset(&controller->Base, 2) == OS_ENOENT);
+    CHECK(g_portWarmResetWrites[2] == 0 && g_portResetWrites[2] == 0);
+
+    // A warm reset change that the controller raised on its own is cleared
+    // by the port scan like every other change, and is no port event. A
+    // change that stays set would keep the controller from reporting the
+    // next one.
+    memset(g_portEvents, 0, sizeof(g_portEvents));
+    ports[2].StatusControl = TEST_PORT_LINK(0) | XHCI_PORT_STATUS_ENABLED | MODEL_PORT_WARM_RESET_CHANGE;
+    XhciPortScan(controller, false);
+    CHECK((ports[2].StatusControl & MODEL_PORT_WARM_RESET_CHANGE) == 0 && g_portEvents[2] == 0);
+    __WarmResetCase();
+    g_portScanController = NULL;
+    puts("xHCI root ports: warm reset for a failed link, one after a reset that left the link failed, "
+         "its end taken from Port Reset, a reset that never ends times out passed");
+}
+
 static void
 __TestStartupPorts(void)
 {
@@ -52,6 +205,7 @@ __TestStartupPorts(void)
     CHECK(g_portResetWrites[2] == 1);
     CHECK((ports[2].StatusControl & XHCI_PORT_STATUS_CHANGE_BITS) == 0);
     CHECK(ports[2].StatusControl & XHCI_PORT_STATUS_ENABLED);
+    __TestWarmReset(&controller, ports);
     g_ports = NULL;
     g_portCount = 0;
 }
