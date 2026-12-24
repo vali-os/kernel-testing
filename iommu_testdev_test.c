@@ -16,6 +16,9 @@
  * - The DMA calls of libddk. Device addresses are given out from the lowest free
  *   one, as the kernel does. Without an IOMMU a device address is the address of
  *   the memory, and a write outside memory of the driver fails the test.
+ * - The reserved memory of case 6, in the build with TESTDEV_RESERVED_ADDRESS:
+ *   one page that the kernel has mapped at its own physical address. The device
+ *   compares it with the pattern once it has been given that address.
  *
  * With "log translated" or "log direct" as arguments the program prints the
  * lines of the driver for a run that passes. iommu_testdev_test.py checks them
@@ -44,6 +47,16 @@
 #define MAX_TRANSFERS      8U
 #define LOG_SIZE           8192U
 
+// The case numbers of the build. Case 6 only fails or passes in the build that
+// has it.
+#if defined(TESTDEV_RESERVED_ADDRESS)
+#define CASE_COUNT         6
+#define WITH_CASE_6(cases) cases "6"
+#else
+#define CASE_COUNT         5
+#define WITH_CASE_6(cases) cases
+#endif
+
 // What the kernel or the unit does wrong in a run.
 enum Defect {
     DefectNone,
@@ -52,7 +65,10 @@ enum Defect {
     DefectNothingRefused,     // Every address without a mapping is accepted.
     DefectMappedRefused,      // The unit refuses every write.
     DefectWrongPage,          // Writes land in another page than the mapped one.
-    DefectRefusedButWritten   // The unit reports a fault and lets the write through.
+    DefectRefusedButWritten,  // The unit reports a fault and lets the write through.
+    DefectReservedNotMapped,  // The kernel did not map the reserved memory.
+    DefectReservedElsewhere,  // It is mapped to another physical page.
+    DefectReservedTooLong     // The mapping also covers the page behind it.
 };
 
 enum FaultKind {
@@ -95,6 +111,9 @@ struct DMAContext {
 
 static alignas(PAGE_SIZE) uint8_t g_memory[PAGE_COUNT][PAGE_SIZE];
 static alignas(PAGE_SIZE) uint8_t g_otherMemory[PAGE_SIZE];
+#if defined(TESTDEV_RESERVED_ADDRESS)
+static uint8_t                    g_reservedMemory[PAGE_SIZE];
+#endif
 static struct Page                g_pages[PAGE_COUNT];
 static struct DMABuffer           g_buffer;
 static struct DMAMapping          g_mapping;
@@ -199,6 +218,53 @@ __AllocatePage(void)
     return 0;
 }
 
+// Writes one byte if the address is in the mapping that the kernel has for the
+// reserved memory. Returns false if it is not.
+static bool
+__WriteReservedByte(
+    uint64_t address,
+    uint8_t  value)
+{
+#if defined(TESTDEV_RESERVED_ADDRESS)
+    uint64_t length = g_defect == DefectReservedTooLong ? 2 * PAGE_SIZE : PAGE_SIZE;
+
+    if (!g_translated || g_defect == DefectReservedNotMapped || g_defect == DefectMappedRefused ||
+        address < TESTDEV_RESERVED_ADDRESS || address >= TESTDEV_RESERVED_ADDRESS + length) {
+        return false;
+    }
+    if (g_defect != DefectReservedElsewhere && g_defect != DefectWrongPage) {
+        g_reservedMemory[(address - TESTDEV_RESERVED_ADDRESS) % PAGE_SIZE] = value;
+    }
+    return true;
+#else
+    (void)address;
+    (void)value;
+    return false;
+#endif
+}
+
+// The second step of the device. Without a physical address of the driver it
+// reads address 0, and a case chooses what it finds there.
+static uint32_t
+__CompareMemory(
+    uint32_t length)
+{
+    uint64_t address = g_registers[TESTDEV_REGISTER_PHYSICAL_LOW / 4] |
+                       ((uint64_t)g_registers[TESTDEV_REGISTER_PHYSICAL_HIGH / 4] << 32);
+
+    if (address == 0) {
+        return g_secondStep;
+    }
+#if defined(TESTDEV_RESERVED_ADDRESS)
+    assert(address == TESTDEV_RESERVED_ADDRESS && length <= PAGE_SIZE);
+    return TestdevHoldsPattern(&g_reservedMemory[0], length) ? TESTDEV_RESULT_SUCCESS : TESTDEV_RESULT_MISMATCH;
+#else
+    (void)length;
+    assert(!"the driver set a physical address without reserved memory");
+    return 0;
+#endif
+}
+
 // The device writes one byte. Returns false if the unit refuses it.
 static bool
 __WriteByte(
@@ -211,6 +277,9 @@ __WriteByte(
     if (!g_translated) {
         assert(page != NULL && page->Allocated && "the device wrote outside memory of the driver");
         g_memory[page - g_pages][address % PAGE_SIZE] = value;
+        return true;
+    }
+    if (__WriteReservedByte(address, value)) {
         return true;
     }
 
@@ -261,7 +330,7 @@ __RunTransfer(void)
             return TESTDEV_RESULT_WRITE_REFUSED;
         }
     }
-    return g_secondStep;
+    return __CompareMemory(length);
 }
 
 size_t
@@ -602,6 +671,9 @@ __Reset(
 {
     memset(g_pages, 0, sizeof(g_pages));
     memset(g_registers, 0, sizeof(g_registers));
+#if defined(TESTDEV_RESERVED_ADDRESS)
+    memset(g_reservedMemory, 0, sizeof(g_reservedMemory));
+#endif
     g_registers[TESTDEV_REGISTER_RESULT / 4] = TESTDEV_RESULT_IDLE;
     g_translated = translated;
     g_defect = defect;
@@ -679,25 +751,47 @@ __AssertFault(
     assert(g_faults[index].Kind == kind);
 }
 
+// Checks case 6 after the other five: the transfer to the reserved page went
+// through and its bytes are there, and the page behind it gave the fifth fault.
+static void
+__AssertReservedCase(void)
+{
+#if defined(TESTDEV_RESERVED_ADDRESS)
+    __AssertTransfer(5, TESTDEV_RESERVED_ADDRESS, 4);
+    __AssertTransfer(6, TESTDEV_RESERVED_ADDRESS + PAGE_SIZE, 4);
+    __AssertFault(4, TESTDEV_RESERVED_ADDRESS + PAGE_SIZE, FaultNoMapping);
+    assert(TestdevHoldsPattern(&g_reservedMemory[0], 4) && g_reservedMemory[4] == 0);
+    assert(__CountLines("case 6 (the reserved memory of the device): 4 bytes at 0x800000 went through, "
+                        "result 0x0: PASS\n") == 1);
+    assert(__CountLines("case 6 (the page behind the reserved memory): 4 bytes at 0x801000 refused, "
+                        "result 0xdead0002: PASS\n") == 1);
+#endif
+}
+
 // A right kernel and unit. The second step of the device can end in three ways,
-// and none of them may matter.
+// and none of them may matter in the cases 1 to 5.
 static void
 __TestTranslatedRun(void)
 {
     static const uint32_t steps[] = {
         TESTDEV_RESULT_SUCCESS, TESTDEV_RESULT_READ_FAILED, TESTDEV_RESULT_MISMATCH
     };
+    // Case 6 has two transfers, and the second one is refused.
+    const uint32_t transfers = CASE_COUNT == 6 ? 7 : 5;
+    const uint32_t faults = CASE_COUNT == 6 ? 5 : 4;
+    char           text[64];
 
+    snprintf(&text[0], sizeof(text), "IOMMU test device: PASS, %u cases\n", (unsigned int)CASE_COUNT);
     for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
         __Reset(true, DefectNone);
         g_secondStep = steps[i];
         __RunDevice();
-        assert(__CountLines("IOMMU test device: PASS, 5 cases\n") == 1);
-        assert(__CountLines(": PASS\n") == 5 && __CountLines("FAILED") == 0);
+        assert(__CountLines(text) == 1);
+        assert(__CountLines(": PASS\n") == transfers && __CountLines("FAILED") == 0);
 
         // The SMMUv3 of QEMU reports a fault for every 4 bytes that are refused.
         // Each case must cause one fault, so no refused part may be longer.
-        assert(g_transferCount == 5);
+        assert(g_transferCount == transfers);
         __AssertTransfer(0, FIRST_ADDRESS, 4);
         __AssertTransfer(1, 0x8000, 4);
         __AssertTransfer(2, FIRST_ADDRESS + PAGE_SIZE, 4);
@@ -706,11 +800,12 @@ __TestTranslatedRun(void)
 
         // Case 4 faults on the page behind the buffer, which held the mapping
         // of case 3 before.
-        assert(g_faultCount == 4 && !g_faultPending);
+        assert(g_faultCount == faults && !g_faultPending);
         __AssertFault(0, 0x8000, FaultNoMapping);
         __AssertFault(1, FIRST_ADDRESS + PAGE_SIZE, FaultPermission);
         __AssertFault(2, FIRST_ADDRESS + PAGE_SIZE, FaultNoMapping);
         __AssertFault(3, FIRST_ADDRESS, FaultNoMapping);
+        __AssertReservedCase();
         __AssertAllReleased();
     }
 }
@@ -723,7 +818,8 @@ __TestDirectRun(void)
     __Reset(false, DefectNone);
     __RunDevice();
     assert(__CountLines("IOMMU test device: PASS, 2 cases\n") == 1);
-    assert(__CountLines("cases 2, 4 and 5 are skipped") == 1);
+    assert(__CountLines(CASE_COUNT == 6 ? "cases 2, 4, 5 and 6 are skipped: no unit translates, "
+                                        : "cases 2, 4 and 5 are skipped: no unit translates, ") == 1);
     assert(__CountLines("went through, no unit translates") == 2);
     assert(__CountLines("FAILED") == 0);
     assert(g_transferCount == 2 && g_faultCount == 0);
@@ -731,7 +827,7 @@ __TestDirectRun(void)
 }
 
 // Runs a kernel or unit with a defect. Exactly the named cases must fail, and
-// the final line must say so.
+// the final line must say so. A case fails when one of its lines says so.
 static void
 __ExpectFailedCases(
     enum Defect defect,
@@ -741,17 +837,21 @@ __ExpectFailedCases(
 
     __Reset(true, defect);
     __RunDevice();
-    for (char number = '1'; number <= '5'; number++) {
+    for (char number = '1'; number <= '0' + CASE_COUNT; number++) {
         const char* line;
-        bool        failed;
+        uint32_t    lines = 0;
+        bool        failed = false;
 
         snprintf(&text[0], sizeof(text), "IOMMU test device: case %c (", number);
-        line = strstr(g_log, text);
-        assert(line != NULL);
-        failed = memmem(line, (size_t)(strchr(line, '\n') - line), "FAILED", 6) != NULL;
+        for (line = strstr(g_log, text); line != NULL; line = strstr(line + 1, text)) {
+            failed |= memmem(line, (size_t)(strchr(line, '\n') - line), "FAILED", 6) != NULL;
+            lines++;
+        }
+        assert(lines == (number == '6' ? 2U : 1U));
         assert(failed == (strchr(failedCases, number) != NULL));
     }
-    snprintf(&text[0], sizeof(text), "FAILED, %zu of 5 cases had the wrong outcome", strlen(failedCases));
+    snprintf(&text[0], sizeof(text), "FAILED, %zu of %u cases had the wrong outcome", strlen(failedCases),
+             (unsigned int)CASE_COUNT);
     assert(__CountLines(text) == 1);
     assert(__CountLines("IOMMU test device: PASS") == 0);
 }
@@ -761,10 +861,18 @@ __TestDefects(void)
 {
     __ExpectFailedCases(DefectReadOnlyIsWritable, "3");
     __ExpectFailedCases(DefectStaleAfterFree, "5");
-    __ExpectFailedCases(DefectNothingRefused, "245");
-    __ExpectFailedCases(DefectMappedRefused, "1");
-    __ExpectFailedCases(DefectWrongPage, "1");
+    __ExpectFailedCases(DefectNothingRefused, WITH_CASE_6("245"));
+    __ExpectFailedCases(DefectMappedRefused, WITH_CASE_6("1"));
+    __ExpectFailedCases(DefectWrongPage, WITH_CASE_6("1"));
     __ExpectFailedCases(DefectRefusedButWritten, "3");
+#if defined(TESTDEV_RESERVED_ADDRESS)
+    __ExpectFailedCases(DefectReservedNotMapped, "6");
+    assert(__CountLines("(the reserved memory of the device): 4 bytes at 0x800000 refused") == 1);
+    __ExpectFailedCases(DefectReservedElsewhere, "6");
+    assert(__CountLines("did not find the pattern at the physical address") == 1);
+    __ExpectFailedCases(DefectReservedTooLong, "6");
+    assert(__CountLines("(the page behind the reserved memory): 4 bytes at 0x801000 went through") == 1);
+#endif
 }
 
 // A device that is not iommu-testdev is left alone with one line.
@@ -848,6 +956,9 @@ __TestHighAddress(void)
     assert(TestdevTransfer(&device.IoSpaces[0], 0x123456789000ULL, 32, &result) == OS_EOK);
     assert(result == TESTDEV_RESULT_WRITE_REFUSED && g_transferCount == 1);
     __AssertTransfer(0, 0x123456789000ULL, 32);
+
+    assert(TestdevSetPhysicalAddress(&device.IoSpaces[0], 0x9ABCDEF01000ULL) == OS_EOK);
+    assert(g_registers[0x1C / 4] == 0xDEF01000U && g_registers[0x20 / 4] == 0x9ABCU);
 }
 
 // Returns true for a call that gives something back. If it fails, the driver

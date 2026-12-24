@@ -21,6 +21,8 @@
  * functions every platform does differently:
  * - main_vali.c: a Vali service. Lines go to the system log.
  * - main_host.c: a Linux program for the host tests. Lines go to stdout.
+ * GlesWindowReadMode comes from display_mode.c on Vali. main_host.c has its own, as a
+ * Linux program has no display service.
  *
  * Every line the test writes starts with GLES_WINDOW_PREFIX and is at most
  * GLES_WINDOW_LINE_BYTES long, the most the Vali system log keeps of one
@@ -88,6 +90,33 @@ GlesWindowLog(
  */
 __EXTERN uint64_t
 GlesWindowNowMs(void);
+
+/**
+ * @brief The mode of the window.
+ * Index: Its index in the list of modes of output 0.
+ * RefreshMillihertz: The refresh rate, never 0. 60 Hz is 60000.
+ */
+struct GlesWindowMode {
+    uint32_t Index;
+    uint32_t RefreshMillihertz;
+};
+
+/**
+ * @brief Asks the display service for the mode of a window.
+ *
+ * @param width Width of the window in pixels.
+ * @param height Height of the window in pixels.
+ * @param modeOut Receives the mode.
+ * @param stepOut Receives the name of the step that failed. Only valid on a failure.
+ * @return OS_EOK, OS_ENOENT when no mode has the size, or the status of the step that
+ *         failed. The caller logs it.
+ */
+__EXTERN oserr_t
+GlesWindowReadMode(
+    _In_  uint32_t               width,
+    _In_  uint32_t               height,
+    _Out_ struct GlesWindowMode* modeOut,
+    _Out_ const char**           stepOut);
 
 /**
  * @brief Runs the whole test and writes its lines. The last line is

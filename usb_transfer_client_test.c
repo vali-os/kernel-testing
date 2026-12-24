@@ -130,6 +130,10 @@ int gracht_client_await_timeout(gracht_client_t* c, struct gracht_message_contex
 int gracht_client_get_status(gracht_client_t* c, struct gracht_message_context* m)
 { return GRACHT_MESSAGE_COMPLETED; }
 int gracht_client_abandon(gracht_client_t* c, struct gracht_message_context* m) { g_abandons++; return 0; }
+int ctt_usbhost_reset_periodic(gracht_client_t* c, struct gracht_message_context* m,
+    const uuid_t process, const uuid_t controller, const uuid_t id) { return 0; }
+int ctt_usbhost_reset_periodic_result(gracht_client_t* c, struct gracht_message_context* m, oserr_t* status)
+{ *status = OS_EOK; return 0; }
 int ctt_usbhost_dequeue(gracht_client_t* c, struct gracht_message_context* m,
                         uuid_t process, uuid_t device, uuid_t id)
 {
@@ -466,6 +470,43 @@ TestEndpointReset(
     memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
 }
 
+// The dequeue of a periodic transfer waits 2 seconds at most, and an answer that does
+// not come in time is forgotten. The controller may still write the buffer then, so the
+// error must reach the caller.
+static void
+TestDequeuePeriodic(
+    _In_ usb_device_context_t* device)
+{
+    memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
+    g_timedWaits = g_abandons = g_dequeues = 0;
+    assert(UsbTransferDequeuePeriodic(device, 77) == OS_EOK);
+    assert(g_dequeues == 1 && g_dequeuedId == 77 && g_timedWaits == 1 && g_abandons == 0);
+    assert(g_timedWaitLimits[0] == 2000);
+
+    g_timedWaitScript[0] = ETIMEDOUT;
+    g_timedWaits = g_abandons = g_dequeues = 0;
+    assert(UsbTransferDequeuePeriodic(device, 78) == OS_ETIMEOUT);
+    assert(g_dequeues == 1 && g_timedWaits == 1 && g_abandons == 1);
+    memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
+}
+
+// The restart of a periodic transfer after a stall waits 5 seconds at most.
+static void
+TestResetPeriodic(
+    _In_ usb_device_context_t* device)
+{
+    memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
+    g_timedWaits = g_abandons = 0;
+    assert(UsbTransferResetPeriodic(device, 77) == OS_EOK);
+    assert(g_timedWaits == 1 && g_abandons == 0 && g_timedWaitLimits[0] == 5000);
+
+    g_timedWaitScript[0] = ETIMEDOUT;
+    g_timedWaits = g_abandons = 0;
+    assert(UsbTransferResetPeriodic(device, 78) == OS_ETIMEOUT);
+    assert(g_timedWaits == 1 && g_abandons == 1);
+    memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
+}
+
 int main(void)
 {
     usb_device_context_t device = { .controller_device_id = 4, .controller_driver_id = 5, .device_mps = 64 };
@@ -515,6 +556,8 @@ int main(void)
     TestExecuteTimeout(&device);
     TestQueueTimeout(&device);
     TestEndpointReset(&device);
+    TestDequeuePeriodic(&device);
+    TestResetPeriodic(&device);
     TestShortConfiguration();
     TestStringDescriptor(&device);
     puts("USB clients: typed metadata, token-relative ranges, scopes, acknowledgement lifetime and RPC failures passed");

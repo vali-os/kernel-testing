@@ -27,12 +27,13 @@ QUERY_TIMEOUT_MILLISECONDS = 1000
 
 RUNTIME = ROOT / "services/netd/runtime"
 
-# Each mutation breaks one rule of the interface query or one limit of the
-# bridge: its name, the source in RUNTIME, the text to replace, which must
+# Each mutation breaks one rule of the interface query, of the worker loop, of the
+# driver messages or of the start, or one limit of the bridge: its name, the source in RUNTIME, the text to replace, which must
 # appear exactly once, and the new text.
 MUTATIONS = (
     ("a query without a running stack is accepted", "runtime.c",
-     "        return OS_ENOTSUPPORTED;", "        return OS_ENOENT;"),
+     "(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {\n        return OS_ENOTSUPPORTED;",
+     "(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {\n        return OS_ENOENT;"),
     ("the worker frees no abandoned query", "interfaces.c",
      "    if (state == __QUERY_ABANDONED) {\n        free(query);\n    }\n", ""),
     ("the worker frees every query", "interfaces.c",
@@ -63,6 +64,61 @@ MUTATIONS = (
      "    query->Info.Time = NetworkRuntimeReadClock(query->Runtime);\n", ""),
     ("an interface has too few data places for a sender that sends alone", "config.c",
      "#define __BRIDGE_TX_PER_INTERFACE   8", "#define __BRIDGE_TX_PER_INTERFACE   6"),
+    ("the deadline of the ports is ignored", "worker.c",
+     "    return ports < stack ? ports : stack;", "    (void)ports;\n    return stack;"),
+    ("the deadline of the stack is ignored", "worker.c",
+     "    return ports < stack ? ports : stack;", "    (void)stack;\n    return ports;"),
+    ("the loop waits for the stack alone", "worker.c",
+     "__Wait(runtime, now, __EarlierDeadline(runtime));",
+     "__Wait(runtime, now, NetCoreGetNextDeadline(runtime->Core));"),
+    ("the loop waits for the ports alone", "worker.c",
+     "__Wait(runtime, now, __EarlierDeadline(runtime));",
+     "__Wait(runtime, now, NetworkAdapterRegistryNextDeadline());"),
+    ("the deadline does not shorten the sleep", "worker.c", "        untilNanoseconds = deadline;\n", ""),
+    ("work that is due sleeps", "worker.c", "        untilNanoseconds = 1;\n", ""),
+    ("the sleep has no limit", "worker.c",
+     "    } else if (deadline < untilNanoseconds) {", "    } else if (deadline != NET_TIME_NONE) {"),
+    ("the recovery interval is too long", "worker.c",
+     "#define __RECOVERY_WAIT_NANOSECONDS 100000000ULL", "#define __RECOVERY_WAIT_NANOSECONDS 1000000000ULL"),
+    ("the worker spins without a clock", "worker.c", "        untilPointer = NULL;\n", ""),
+    ("a wait has no room for the event of every port", "worker.c",
+     "#define __WAIT_EVENTS (NET_ADAPTER_LIMIT + 1)", "#define __WAIT_EVENTS 2"),
+    ("the wake event is not reset", "worker.c",
+     "            (void)read(runtime->Wake, &value, sizeof(value));\n", "            value = 0;\n            (void)value;\n"),
+    ("the requests are not sent", "worker.c", "        NetworkAdapterRegistryEndPass(now);\n", ""),
+    ("the requests are not sent during a stop", "worker.c",
+     "        NetworkAdapterRegistryEndPass(now);\n",
+     "        if (atomic_load(&runtime->State) != NETWORK_RUNTIME_STOPPING) {\n"
+     "            NetworkAdapterRegistryEndPass(now);\n        }\n"),
+    ("the ports get the time from before the pass", "worker.c",
+     "        now = NetworkRuntimeReadClock(runtime);\n\n        // The requests",
+     "        now = runtime->LastClock - 1000000000ULL;\n\n        // The requests"),
+    ("a submitted frame is sent at once", "adapters.c",
+     "    return NetworkAdapterRegistryTxSubmit(device, port, instance, packet, length, cookie);",
+     "    oserr_t oserr = NetworkAdapterRegistryTxSubmit(device, port, instance, packet, length, cookie);\n"
+     "    NetworkAdapterRegistryEndPass(((NetworkRuntime_t*)context)->LastClock);\n    return oserr;"),
+    ("messages are read without room for their frames", "adapters.c",
+     "    if (!NetBridgeRxHasRoom(NetCoreGetBridge(runtime->Core), __MESSAGE_ROOM)) {", "    if (runtime == NULL) {"),
+    ("the gate asks for one place fewer", "adapters.c",
+     "#define __MESSAGE_ROOM (NET_ADAPTER_BATCH_MAX + 1)", "#define __MESSAGE_ROOM NET_ADAPTER_BATCH_MAX"),
+    ("the gate asks for one place more", "adapters.c",
+     "#define __MESSAGE_ROOM (NET_ADAPTER_BATCH_MAX + 1)", "#define __MESSAGE_ROOM (NET_ADAPTER_BATCH_MAX + 2)"),
+    ("the messages have no quota of their own", "adapters.c",
+     "        .Quota = NET_ADAPTER_MESSAGE_QUOTA\n", "        .Quota = 0\n"),
+    ("the driver messages are not read", "config.c",
+     "    NetworkRuntimeGetAdapterSource(runtime, &configOut->Adapters);\n", ""),
+    ("the adapters are connected without a stack", "runtime.c",
+     "    if (atomic_load(&runtime->State) != NETWORK_RUNTIME_RUNNING) {\n        ERROR(",
+     "    if (runtime->Core == NULL) {\n        return OS_EOK;\n    }\n    if (false) {\n        ERROR("),
+    ("a failed start closes the events of the registry", "runtime.c",
+     "    // The worker never ran, so nothing outside this function has seen the stack.\n    __DestroyUnstartedCore(runtime);\n",
+     "    __DestroyUnstartedCore(runtime);\n    __CloseEvents(runtime);\n"),
+    ("a stop closes the events of the registry", "runtime.c",
+     "    runtime->Inet = NULL;\n    atomic_store", "    runtime->Inet = NULL;\n    __CloseEvents(runtime);\n    atomic_store"),
+    ("a later start makes new events", "runtime.c",
+     "    if (runtime->EventSet >= 0) {\n        return OS_EOK;\n    }\n\n", ""),
+    ("the wake event is not in the event set", "runtime.c",
+     "{ .events = IOSETSYN, .data.iod = runtime->Wake }", "{ .events = IOSETSYN, .data.iod = runtime->EventSet }"),
 )
 
 # The production sources of the stack, by layer/directory.
@@ -109,7 +165,8 @@ def generate_headers(directory):
         "int read(int, void*, unsigned int);\nint close(int);\n")
     (directory / "event.h").write_text("#define EVT_RESET_EVENT 0\nint eventd(int, int);\n")
     (directory / "ioset.h").write_text(
-        "#pragma once\n#include <time.h>\n#define IOSET_ADD 0\n#define IOSETSYN 1\n"
+        "#pragma once\n#include <time.h>\n#define IOSET_ADD 0\n#define IOSET_DEL 1\n"
+        "#define IOSETSYN 1\n#define IOSETIN 2\n#define IOSETLVT 4\n"
         "struct ioset_event { unsigned events; union {int iod;} data; };\n"
         "int ioset(int);\nint ioset_ctrl(int, int, int, struct ioset_event*);\n"
         "int ioset_wait(int, struct ioset_event*, int, struct timespec*);\n")
@@ -139,7 +196,7 @@ def build(directory, sanitizers, mutated=None):
     command.append("-I" + str(directory))
     command += ["-I" + str(ROOT / include) for include in includes]
     command += [str(ROOT / source) for source in sources]
-    # The registry worker is not part of this test and needs the real scheduler.
+    # Production functions that the test never calls need parts the host does not have.
     command += ["-pthread", "-Wl,--gc-sections"]
     # The test keeps the DHCP client of the stack from sending through this call.
     command += ["-Wl,--wrap=NetIfconfigDhcpOnLinkUp", "-o", str(executable)]

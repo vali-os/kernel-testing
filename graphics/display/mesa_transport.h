@@ -70,6 +70,7 @@ enum DisplayMesaConnection {
  *              when BeforeServeAt is 0, before the server handles the
  *              request. Cleared after the call.
  * OnReceive: Called at every receive of the client.
+ * ReceiveDeadline: The deadline of the last receive, set before OnReceive.
  * FailPrepares: Fail the next FailPrepares prepares with ECONNRESET.
  * LostAwaits: Bit N set: the service carries out the call of await N of
  *             the transport, counted from 1 since the start, and the client
@@ -96,6 +97,7 @@ struct DisplayMesaTransport {
     uint32_t                   BeforeServeAt;
     DisplayMesaHook            OnReceive;
     void*                      OnReceiveContext;
+    uint64_t                   ReceiveDeadline;
     uint32_t                   FailPrepares;
     uint64_t                   LostAwaits;
     uint32_t                   LateCalls;

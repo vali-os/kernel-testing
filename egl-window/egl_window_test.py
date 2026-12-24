@@ -8,8 +8,9 @@ build uses AddressSanitizer and UndefinedBehaviorSanitizer, and any report
 stops the test. The function type check of UBSan is left out, because the
 Gracht runtime calls its link functions through a pointer of another type.
 
---mutation-check puts each fault below into a copy of src/egl or of the
-program's sources, builds the harness against the copies and runs the tests.
+--mutation-check puts each fault below into a copy of src/egl, of the program's
+sources or of the display session code it uses (testing/target/displayclient),
+builds the harness against the copies and runs the tests.
 Each fault must make every test named for it fail. The tree is only read.
 
 Run it in a memory limited scope, as the build runs several compilers:
@@ -32,7 +33,8 @@ HARNESS = Path(__file__).resolve().parent
 ROOT = HARNESS.parents[1]
 EGL = ROOT / 'librt/mesa/src/egl'
 PROGRAM = ROOT / 'testing/target/gleswindow'
-SOURCES = {'egl': EGL, 'program': PROGRAM}
+CLIENT = ROOT / 'testing/target/displayclient'
+SOURCES = {'egl': EGL, 'program': PROGRAM, 'client': CLIENT}
 
 SANITIZERS = ('-fsanitize=address,undefined -fno-sanitize=function '
               '-fno-sanitize-recover=all -fno-omit-frame-pointer')
@@ -52,6 +54,10 @@ def fault(old, new, file=PLATFORM, source='egl', fails=('egl-window-platform',))
 
 def program_fault(old, new, file='gleswindow.c'):
     return fault(old, new, file, 'program', ('egl-window-program',))
+
+
+def client_fault(old, new):
+    return fault(old, new, 'display_session.c', 'client', ('egl-window-program',))
 
 
 MUTATIONS = {
@@ -93,12 +99,9 @@ MUTATIONS = {
     # The first picture.
     'first-picture-not-black': fault('   memset(info.pixels, 0, (size_t)info.stride * info.height);\n', ''),
     'first-picture-half': fault('(size_t)info.stride * info.height);', '(size_t)info.stride * info.height / 2);'),
-    'first-buffer-drawn-into': fault('''      return false;
-   }
-   buffer->state = DRI2_VALI_BUFFER_PRESENTED;
-   return true;''', '''      return false;
-   }
-   return true;'''),
+    'first-buffer-drawn-into': fault('''   if (taken != VALI_DISPLAY_NOT_TAKEN)
+''', '''   if (taken == VALI_DISPLAY_MAYBE_TAKEN)
+'''),
 
     # Deadlines.
     'event-deadline-short': fault('#define VALI_EVENT_NS (3 * VALI_NSEC_PER_SEC)',
@@ -154,9 +157,25 @@ MUTATIONS = {
       dri2_dpy->vali_state = DRI2_VALI_DISPLAY_WORKS;
 ''', '''      back->state = DRI2_VALI_BUFFER_PRESENTED;
 '''),
-    'lost-first-picture-forgotten': fault('''      if (status == OS_ETIMEOUT)
-         buffer->state = DRI2_VALI_BUFFER_PRESENTED;
-''', ''),
+    'lost-first-picture-forgotten': fault('''   if (taken != VALI_DISPLAY_NOT_TAKEN)
+''', '''   if (taken == VALI_DISPLAY_TAKEN)
+'''),
+
+    # The time that turning the output on may take, and the mode of a window
+    # (rule 13).
+    'apply-deadline-short': fault('#define VALI_APPLY_NS (3 * VALI_NSEC_PER_SEC)',
+                                  '#define VALI_APPLY_NS (1 * VALI_NSEC_PER_SEC)'),
+    'apply-deadline-long': fault('#define VALI_APPLY_NS (3 * VALI_NSEC_PER_SEC)',
+                                 '#define VALI_APPLY_NS (30 * VALI_NSEC_PER_SEC)'),
+    'refused-first-picture-waited-for': fault('''   if (taken != VALI_DISPLAY_NOT_TAKEN)
+''', '''   if (true)
+'''),
+    'mode-not-read-again': fault('''   if (!dri2_vali_read_mode(dri2_dpy)) {
+''', '''   if (dri2_dpy->vali_mode.width == 0 && !dri2_vali_read_mode(dri2_dpy)) {
+'''),
+    'no-mode-ignored': fault('''   if (!dri2_vali_read_mode(dri2_dpy)) {
+''', '''   if (!dri2_vali_read_mode(dri2_dpy) && false) {
+'''),
 
     # A window that fails after its first picture (rule 7).
     'failed-window-does-not-wait': fault('''cleanup_buffers:
@@ -235,7 +254,8 @@ MUTATIONS = {
 
     # The checks of the board program.
     'program-ignores-pixels': program_fault('        if (color != points[i].Color) {', '        if (false) {'),
-    'program-ignores-pace': program_fault('    if (mean < __MEAN_MIN_US || mean > __MEAN_MAX_US) {', '    if (false) {'),
+    'program-ignores-pace': program_fault(
+        '    if (mean < window->Pace.MeanMinUs || mean > window->Pace.MeanMaxUs) {', '    if (false) {'),
     'program-draws-upside-down': program_fault(
         '(GLint)(scene->Height - square.Top - GLES_WINDOW_CORNER)', '(GLint)square.Top'),
     'program-triangle-points-down': program_fault('{ 0.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f }',
@@ -252,6 +272,39 @@ MUTATIONS = {
         '        return false;\n'
         '    }\n'),
     'program-accepts-an-early-swap': program_fault('after.Frames < window->Scene.Frame || ', ''),
+
+    # The times that follow from the refresh rate, and where the rate comes from.
+    'program-always-60-hz': program_fault('__PaceOf(mode.RefreshMillihertz)', '__PaceOf(__DEFAULT_REFRESH_MILLIHERTZ)'),
+    'program-late-at-60-hz': program_fault('.LateUs = refreshUs * 3U / 2U,', '.LateUs = 25000U,'),
+    'program-least-time-of-60-hz': program_fault(
+        '.MeanMinUs = (uint32_t)((uint64_t)refreshUs * 96U / 100U),', '.MeanMinUs = 16000U,'),
+    'program-most-time-of-60-hz': program_fault('.MeanMaxUs = refreshUs * 3U / 2U\n', '.MeanMaxUs = 25000U\n'),
+    'program-frames-of-60-hz': program_fault(
+        '((uint64_t)pace->RefreshMillihertz * seconds + 500U) / 1000U',
+        '((uint64_t)pace->RefreshMillihertz * 0U + 60U * seconds)'),
+    'program-unknown-rate-fails': program_fault(
+        '        window->Pace = __PaceOf(__DEFAULT_REFRESH_MILLIHERTZ);\n',
+        '        window->Pace = __PaceOf(__DEFAULT_REFRESH_MILLIHERTZ / 2U);\n'),
+    'program-takes-the-last-mode': program_fault(
+        '        if (preferred || found != OS_EOK) {', '        if (true) {', 'display_mode.c'),
+    'program-ignores-the-mark': program_fault(
+        '        preferred = (mode.Flags & DISPLAY_CLIENT_MODE_PREFERRED) != 0;\n', '        preferred = false;\n',
+        'display_mode.c'),
+    'program-ignores-the-size': program_fault(
+        'mode.Width != width || mode.Height != height || ',
+        '((mode.Width != width || mode.Height != height) && false) || ', 'display_mode.c'),
+    'program-ignores-the-width': program_fault(
+        'mode.Width != width || ', '(mode.Width != width && false) || ', 'display_mode.c'),
+    'program-ignores-the-height': program_fault(
+        'mode.Height != height || ', '(mode.Height != height && false) || ', 'display_mode.c'),
+    'program-asks-for-control': program_fault(
+        '__DISPLAY_VERSION, DISPLAY_CLIENT_READ_ONLY)', '__DISPLAY_VERSION, DISPLAY_CLIENT_CONTROL)', 'display_mode.c'),
+    'program-session-stays-open': program_fault(
+        '    closeStatus = DisplayClientClose(&session);\n', '    closeStatus = OS_EOK;\n', 'display_mode.c'),
+    'client-handle-kept': client_fault('    return OSHandleRelease(&session->Handle);\n', '    return OS_EOK;\n'),
+    'client-handle-not-imported': client_fault(
+        '    status = OSHandleImport(&token, &session->Handle);\n', '    (void)session;\n    status = OS_EOK;\n'),
+    'client-refusal-hidden': client_fault('    return answer;\n}\n', '    (void)answer;\n    return OS_EOK;\n}\n'),
     'program-tries-once': program_fault('#define __START_TRIES    8U', '#define __START_TRIES    1U'),
 }
 
@@ -266,10 +319,11 @@ def run(command, log):
     return result.returncode == 0
 
 
-def configure(build, egl, program, log):
+def configure(build, egl, program, client, log):
     command = ['cmake', '-S', HARNESS, '-B', build, '-DCMAKE_BUILD_TYPE=Debug',
                '-DCMAKE_C_COMPILER=' + os.environ.get('CC', 'clang'),
-               '-DCMAKE_C_FLAGS=' + SANITIZERS, '-DEGL_DIR=' + str(egl), '-DPROGRAM_DIR=' + str(program)]
+               '-DCMAKE_C_FLAGS=' + SANITIZERS, '-DEGL_DIR=' + str(egl), '-DPROGRAM_DIR=' + str(program),
+               '-DDISPLAY_CLIENT_DIR=' + str(client)]
     if not run(command, log):
         raise RuntimeError('configuring the harness failed, see ' + str(log))
 
@@ -289,7 +343,7 @@ def mutation_check(work, names):
     log = work / 'mutations.log'
     for key, directory in SOURCES.items():
         shutil.copytree(directory, copies[key])
-    configure(build, copies['egl'], copies['program'], log)
+    configure(build, copies['egl'], copies['program'], copies['client'], log)
     problems = []
     for name in names:
         mutation = MUTATIONS[name]
@@ -331,7 +385,7 @@ def main():
         work = Path(cleanup.name)
     try:
         log = work / 'tree.log'
-        configure(work / 'tree-build', EGL, PROGRAM, log)
+        configure(work / 'tree-build', EGL, PROGRAM, CLIENT, log)
         failed = build_and_test(work / 'tree-build', log)
         if failed is None or failed:
             raise RuntimeError('EGL window tests failed, see ' + str(log))

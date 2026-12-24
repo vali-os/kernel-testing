@@ -31,7 +31,7 @@ manifest modules/filesystems/valifs/valifs.yaml
   class 0x1010101, subclass 0x21, capabilities 0x0
 manifest modules/graphics/bcm-display/module/bcm-display.yaml
   accepted
-  class 0x0, subclass 0x0, capabilities 0x28
+  class 0x0, subclass 0x0, capabilities 0x2028
   compatible brcm,bcm2711-hvs
   compatible brcm,bcm2711-pixelvalve2
   compatible brcm,bcm2711-hdmi0

@@ -11,7 +11,8 @@ an image of their own.
 
 ## The picture
 
-The screen is 1920x1080. Each frame has a background in one colour, a square
+The window has the mode that the monitor prefers, for example 1920x1080 at 60 Hz. Each
+frame has a background in one colour, a square
 of 128 pixels in each corner, and a white triangle in the middle row. The
 triangle points up and moves 8 pixels to the right with each frame. At the
 right end it starts again at the left.
@@ -53,9 +54,11 @@ again. What a person sees:
 | --- | --- |
 | `gleswindow.c` | The steps of a round: EGL, the window, the scene, the frames with their checks, the release and the summary line. |
 | `window_scene.c`, `window_scene.h` | The places and colours of the picture, and the pixels that are checked. Nothing in them calls EGL or GLES. |
+| `display_mode.c` | Asks the display service for the mode of the window. Only the Vali program has it. |
 | `gleswindow.h` | What the steps share with the two entry files. |
 | `main_vali.c` | The Vali entry: a service, its lines go to the system log. |
 | `main_host.c` | The Linux entry for the host tests: lines go to stdout. |
+| `testing/target/displayclient` | The search for the display driver and the calls of a display session, shared with `displaytest`. |
 | `gleswindow.yaml` | The service manifest, with the path `/service/gleswindow` and the capability `display-control`, which `displaytest.yaml` has as well. |
 
 ## Output
@@ -69,13 +72,24 @@ gles-window: FAIL at round <n> <step>: <reason>
 ```
 
 The steps, in order: `display`, `initialize`, `sync-values`, `choose-config`,
-`create-context`, `create-window`, `make-current`, `renderer`, `build-scene`,
-`check-frames`, `timed-frames`, then `new-window` in round 1, or
+`create-context`, `create-window`, `make-current`, `refresh-rate`, `renderer`,
+`build-scene`, `check-frames`, `timed-frames`, then `new-window` in round 1, or
 `terminate-current` and `start-again` in round 2, and `release`. The summary
 names the first step that failed. The release runs after a failed step too.
 
 - `initialize` tries `eglInitialize` again for up to 10 seconds, because the
   drivers may still start during boot. Each failed try logs one warning.
+- `refresh-rate` reads the refresh rate of the window. EGL does not tell it, so the program
+  asks the display service itself. It opens a read-only session, which needs no capability,
+  reads the list of modes with `get_output` and `get_mode`, and closes the session. The EGL
+  platform gives a window the mode that is marked as preferred, and mode 0 when none is. So
+  the program takes the mode of the window's size with the mark, and otherwise the first of
+  that size. The line is `gles-window:
+  round <n>: refresh-rate: ok, mode <n> is <width>x<height> at <rate> mHz`. When the service
+  does not tell the rate, the program writes the warning `gles-window: round <n>:
+  refresh-rate: not known, <step> failed: <status>, going on with 60000 mHz` and goes on.
+  This step cannot fail the test. The rate is read once in each round, as a window keeps its
+  mode.
 - `check-frames` draws 8 frames. After each one it reads 16 pixels back with
   `glReadPixels`, before the swap: the four outermost pixels of the picture, the
   corner squares, the first and the last row, and pixels in and next to the
@@ -85,14 +99,15 @@ names the first step that failed. The release runs after a failed step too.
   picture in raster order, and the driver first copies the whole picture into a
   tiled image with the CPU, for every read. A wrong pixel is named, for example
   `frame 0: the top left square at (64,64) is 0x0000ff, expected 0xff0000`.
-- `timed-frames` draws 600 frames in the first round and 300 in the second.
+- `timed-frames` draws for 10 seconds in the first round and for 5 seconds in the second.
+  At 60 Hz these are 600 and 300 frames, at 30 Hz 300 and 150.
   Each line holds ten frames: their numbers, the sequence numbers of the
   display, and the time of each one in milliseconds, from the display's own
   clock.
 
 - `new-window` destroys the window and makes it again, with the same context. The
-  first 8 frames of the new window are checked as in `check-frames`, and 60
-  more follow. The line gives the time from the old window to the new one.
+  first 8 frames of the new window are checked as in `check-frames`, and one
+  second of frames follows. The line gives the time from the old window to the new one.
 - `terminate-current` calls `eglTerminate` while the window is current. The next
   `eglSwapBuffers` must fail with `EGL_NOT_INITIALIZED`. `eglReleaseThread` then
   ends the window and closes the display.
@@ -102,7 +117,7 @@ names the first step that failed. The release runs after a failed step too.
 The lines of a pass that belong to these steps:
 
 ```
-gles-window: round 1: new-window: ok, made again after <n> ms, 68 frames shown
+gles-window: round 1: new-window: ok, made again after <n> ms, <n> frames shown
 gles-window: round 2: terminate-current: ok, the display closed after <n> ms
 gles-window: round 2: start-again: ok, a new window after <n> ms
 ```
@@ -116,16 +131,17 @@ see no new frame, one, or two. The test fails when
 - the display took fewer frames than that, or more than were drawn,
 - the sequence did not grow by one for each new frame,
 - the time of the pictures did not go forward, or
-- the mean time of a frame is below 16 ms or above 25 ms.
+- the mean time of a frame is below 96 percent of a refresh or above one and a half
+  refreshes. At 60 Hz these are 16 ms and 25 ms, at 30 Hz 32 ms and 50 ms.
 
 When a swap saw two frames, their line gives each of them half of the time.
 
-A frame that took more than 25 ms is counted as late. Late frames alone do not
+A frame that took more than one and a half refreshes is counted as late. Late frames alone do not
 fail the test, because other programs also use the processor during boot.
 
 ## What to look for from other programs
 
-- `graphics-v3d-hardware: MMU fault`: must not come. The picture has 1080
+- `graphics-v3d-hardware: MMU fault`: must not come. A picture of 1920x1080 has 1080
   lines, which is no whole number of the GPU's 64 line tiles, and its memory
   ends with its last row. The GPU addresses behind it are not mapped: the V3D
   module gives each buffer whole units of 128 KiB, which leaves 92 KiB unused
@@ -166,6 +182,7 @@ eglInitialize failed after <n> ms and <n> tries, EGL error 0x3001
 
 - `testing/egl-window/egl_window_test.py` runs the program on the real EGL
   platform, the real display client and the real display-common, with a
-  stand-in for GLES 2, and checks a pass and runs with something wrong.
+  stand-in for GLES 2, and checks a pass and runs with something wrong. The program's
+  read-only session runs against display-common too, at 60, 50 and 30 Hz.
 - `testing/gleswindow_test.py` runs the program's GLES code on the host's own
   OpenGL ES library.

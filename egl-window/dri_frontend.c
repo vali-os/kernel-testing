@@ -582,7 +582,7 @@ dri_create_image(
     (void)use;
     (void)loaderPrivate;
     MachineTrace(MachineTraceSpare);
-    assert(format == PIPE_FORMAT_BGRX8888_UNORM && width == (int)MACHINE_WIDTH && height == (int)MACHINE_HEIGHT);
+    assert(format == PIPE_FORMAT_BGRX8888_UNORM && width > 0 && height > 0);
     if (g_machine.Graphics != OS_EOK) {
         return NULL;
     }

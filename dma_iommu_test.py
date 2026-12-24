@@ -106,6 +106,8 @@ def run_mutations(output, header, flags):
          "if (range->First <= other->Last && other->First <= range->Last) {", "if (other->First <= range->Last) {"),
         ("report the wrong number of reserved ranges", "kernel/memory/dma/iommu/unit.c",
          "*countOut = unit->Config.ReservedRangeCount;", "*countOut = DMA_IOMMU_MAX_RESERVED_RANGES;"),
+        ("report the address limit as the physical limit", "kernel/memory/dma/iommu/unit.c",
+         "*limitOut = unit->Config.PhysicalLimit;", "*limitOut = unit->Config.AddressLimit;"),
         ("release without backend removal", "kernel/memory/dma/translated.c",
          "mapping->State != DMAAddressMappingPrepared && mapping->State != DMAAddressMappingRemoved", "false"),
         ("forget removal completion", "kernel/memory/dma/translated.c",

@@ -1,0 +1,8 @@
+# Service manifest of the check of a pulled USB disk (testing/target/diskpull).
+# Only test images built by testing/usb_disk_boot.py carry it. processd starts
+# every service in the initial ramdisk during boot, which is how the program
+# gets started. It needs no capability.
+service:
+  # The API path the service registers. The program offers no API, but every
+  # service needs a path of its own.
+  path: /service/diskpull

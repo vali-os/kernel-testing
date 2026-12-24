@@ -2,14 +2,15 @@
 """Test the x86 IOMMU unit list (kernel/arch/x86/iommu/units.c) on the host.
 
 The unit list runs with the real DMAR decoder, the real VT-d backend on the
-register model of backend_test.py, the real shared boot unit list and the x86
-hooks in components/iommu.c and components/acpi-pci.c. The production sources
-and the tests are copied into a temporary tree, so a mutation never touches the
-working tree. The test is built with the address and undefined behaviour
-sanitizers and -Werror, once with VALI_X86_IOMMU and once without. Then units.c
-and both hook files are compiled for amd64-uml-vali with the kernel's flags, and
-units.h is checked on its own. The hook file iommu.c is also compiled for i386,
-where the option does not exist.
+register model of backend_test.py, the real shared boot unit list, the real x86
+memory classifier (components/memory-map.c) and the x86 hooks in
+components/iommu.c and components/acpi-pci.c. The production sources and the
+tests are copied into a temporary tree, so a mutation never touches the working
+tree. The test is built with the address and undefined behaviour sanitizers and
+-Werror, three times: with VALI_X86_IOMMU, with VALI_X86_IOMMU_RESERVED_MEMORY
+as well, and with neither. Then units.c and both hook files are compiled for
+amd64-uml-vali with the kernel's flags, and units.h is checked on its own. The
+hook file iommu.c is also compiled for i386, where the options do not exist.
 
 --mutation-check breaks the unit list and the hooks in copies, one change at a
 time. A copy counts as rejected only when the test stops at an assertion, with
@@ -30,10 +31,12 @@ UNITS = Path("kernel/arch/x86/iommu/units.c")
 HOOKS = Path("kernel/arch/x86/components/iommu.c")
 SEGMENT_HOOK = Path("kernel/arch/x86/components/acpi-pci.c")
 BOOT_UNITS = Path("kernel/memory/dma/iommu/boot-units.c")
+MEMORY_MAP = Path("kernel/arch/x86/components/memory-map.c")
 OPTION = "-DVALI_X86_IOMMU"
+RESERVED_OPTION = "-DVALI_X86_IOMMU_RESERVED_MEMORY"
 # What the test builds next to the files that backend_test.py copies.
 EXTRA_FILES = (UNITS, Path("kernel/arch/x86/iommu/units.h"), Path("kernel/arch/x86/iommu/dmar.c"),
-               Path("kernel/arch/x86/iommu/dmar.h"), HOOKS, SEGMENT_HOOK, BOOT_UNITS,
+               Path("kernel/arch/x86/iommu/dmar.h"), HOOKS, SEGMENT_HOOK, BOOT_UNITS, MEMORY_MAP,
                Path("kernel/memory/dma/iommu/faults.h"), Path("kernel/memory/dma/iommu/start.h"),
                Path("testing/iommu/boot_units_fakes.inc"), Path("testing/vtd/units_test.c"))
 # Calls that units_test.c sends to the register model or to a plain window.
@@ -65,7 +68,9 @@ MUTATIONS = (
     ("unit in use started", UNITS,
      "    if (record->FirmwareState != VTDFirmwareIdle) {\n        return __UnitInUse;\n    }\n", ""),
     ("reserved memory ignored", UNITS,
-     "if (reservedMemory != 0) {", "if (false) {"),
+     "if (reservedMemory != 0 && !__MAP_RESERVED_MEMORY) {", "if (false) {"),
+    ("reserved memory listed without the option", UNITS,
+     "if (!__MAP_RESERVED_MEMORY || requester->Kind", "if (requester->Kind"),
     ("namespace device ignored", UNITS,
      "    if (record->NamespaceDevices != 0) {", "    if (false) {"),
     ("refused create ignored", UNITS,
@@ -172,9 +177,11 @@ MUTATIONS = (
      "path[i].Device = requester->Path[i] >> __PATH_DEVICE_SHIFT;",
      "path[i].Device = requester->Path[requester->PathLength - 1] >> __PATH_DEVICE_SHIFT;"),
     ("lookup in segment 0 only", UNITS,
-     "(uint16_t)requester->Segment,\n", "0,\n"),
+     "X86DmarFindUnit(\n        &g_catalogue,\n        (uint16_t)requester->Segment,\n",
+     "X86DmarFindUnit(\n        &g_catalogue,\n        0,\n"),
     ("lookup on root bus 0 only", UNITS,
-     "requester->RootBus,\n", "0,\n"),
+     "        requester->RootBus,\n        &path[0],\n        requester->PathLength,\n        &unitIndex",
+     "        0,\n        &path[0],\n        requester->PathLength,\n        &unitIndex"),
     ("lookup with one step only", UNITS,
      "        requester->PathLength,\n        &unitIndex", "        1,\n        &unitIndex"),
     ("function no unit names called unsupported", UNITS,
@@ -236,11 +243,6 @@ MUTATIONS = (
      "if (X86IommuUnitsCheckNamespaceDevices() != OS_EOK) {", "if (false) {"),
     ("refused namespace device keeps its flags", HOOKS,
      "    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));\n", ""),
-    ("hook reports no number of firmware ranges", HOOKS,
-     "    *countOut = 0;\n", ""),
-    ("hook accepts a missing list for firmware ranges", HOOKS,
-     "if (requester == NULL || ranges == NULL || countOut == NULL) {",
-     "if (requester == NULL || countOut == NULL) {"),
     ("segment hook stays direct", SEGMENT_HOOK,
      "return X86IommuUnitsGetPciSegmentRoute(segment, routeOut);",
      "(void)segment;\n    *routeOut = (OSFirmwareDmaRoute_t) { .Status = OS_EOK, .Flags = ACPI_PCI_DMA_DIRECT,\n"
@@ -256,6 +258,107 @@ MUTATIONS_OFF = (
      "requester->Segment, requester->Id);\n    return OS_ENOENT;"),
     ("option off without direct DMA for a segment", SEGMENT_HOOK,
      "routeOut->Flags = ACPI_PCI_DMA_DIRECT;", "routeOut->Flags = ACPI_PCI_DMA_TRANSLATED;"),
+    ("hook reports no number of firmware ranges", HOOKS,
+     "    *countOut = 0;\n", ""),
+    ("hook accepts a missing list for firmware ranges", HOOKS,
+     "if (requester == NULL || ranges == NULL || countOut == NULL) {",
+     "if (requester == NULL || countOut == NULL) {"),
+)
+# Mutations that only the build with VALI_X86_IOMMU_RESERVED_MEMORY can reject.
+MUTATIONS_RESERVED = (
+    ("option for reserved memory has no effect", UNITS,
+     "#define __MAP_RESERVED_MEMORY 1", "#define __MAP_RESERVED_MEMORY 0"),
+    ("reserved memory not checked", UNITS,
+     "    result = __CheckReservedMemory(unitIndex);", "    result = __UnitCreated;"),
+    ("unit with refused reserved memory not freed", UNITS,
+     "    if (result != __UnitCreated) {\n        __DestroyUnit(unitIndex);\n    }\n", ""),
+    ("reserved memory of other units checked", UNITS,
+     "        if (status == OS_ENOENT) {\n            continue;\n        }\n        if (status != OS_EOK) {\n"
+     "            ERROR(\"__CheckReservedMemory:", "        if (status != OS_EOK && status != OS_ENOENT) {\n"
+     "            ERROR(\"__CheckReservedMemory:"),
+    ("only the first reserved memory entry checked", UNITS,
+     "        result = __CheckReservedRam(unitIndex, memory);\n        if (result != __UnitCreated) {\n"
+     "            return result;\n        }\n",
+     "        return __CheckReservedRam(unitIndex, memory);\n"),
+    ("limits of a unit not checked", UNITS,
+     "        result = __CheckReservedLimits(unitIndex, memory);", "        result = __UnitCreated;"),
+    ("address limit not checked", UNITS,
+     "if (memory->End > addressLimit || memory->End > physicalLimit) {", "if (memory->End > physicalLimit) {"),
+    ("physical limit not checked", UNITS,
+     "if (memory->End > addressLimit || memory->End > physicalLimit) {", "if (memory->End > addressLimit) {"),
+    ("only the base checked against the limits", UNITS,
+     "if (memory->End > addressLimit || memory->End > physicalLimit) {",
+     "if (memory->Base > addressLimit || memory->Base > physicalLimit) {"),
+    ("range that ends at the limit refused", UNITS,
+     "if (memory->End > addressLimit || memory->End > physicalLimit) {",
+     "if (memory->End >= addressLimit || memory->End >= physicalLimit) {"),
+    ("interrupt addresses not checked", UNITS,
+     "        result = __CheckReservedAddresses(unitIndex, memory);", "        result = __UnitCreated;"),
+    ("range that ends in the interrupt addresses accepted", UNITS,
+     "if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->End) {",
+     "if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->Base) {"),
+    ("range that starts in the interrupt addresses accepted", UNITS,
+     "if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->End) {",
+     "if (memory->End <= ranges[i].Last && ranges[i].First <= memory->End) {"),
+    ("range below the interrupt addresses refused", UNITS,
+     "if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->End) {",
+     "if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->End + 1) {"),
+    ("range above the interrupt addresses refused", UNITS,
+     "if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->End) {",
+     "if (memory->Base <= ranges[i].Last + 1 && ranges[i].First <= memory->End) {"),
+    ("kernel RAM accepted", UNITS,
+     "if (classification.Class == FirmwareMemoryClassKernelRam) {", "if (false) {"),
+    ("firmware RAM refused", UNITS,
+     "if (classification.Class == FirmwareMemoryClassKernelRam) {",
+     "if (classification.Class != FirmwareMemoryClassDevice) {"),
+    ("unlisted memory refused", UNITS,
+     "if (classification.Class == FirmwareMemoryClassKernelRam) {",
+     "if (classification.Class == FirmwareMemoryClassKernelRam ||\n"
+     "        classification.Listing == FirmwareMemoryVisibilityNone) {"),
+    ("only the first page classified", UNITS,
+     "(size_t)(memory->End - memory->Base + 1)", "(size_t)0x1000"),
+    ("last page not classified", UNITS,
+     "(size_t)(memory->End - memory->Base + 1)", "(size_t)(memory->End - memory->Base > 0xFFF ?\n"
+     "        memory->End - memory->Base + 1 - 0x1000 : 0x1000)"),
+    ("rule for the limits reported as kernel RAM", UNITS,
+     "        return __UnitReservedLimit;", "        return __UnitReservedRam;"),
+    ("rule for the interrupt addresses reported as the limits", UNITS,
+     "            return __UnitReservedAddress;", "            return __UnitReservedLimit;"),
+    ("rule for kernel RAM reported as the limits", UNITS,
+     "        return __UnitReservedRam;", "        return __UnitReservedLimit;"),
+    ("accepted reserved memory not logged", UNITS,
+     "        __LogReservedMemory(unitIndex);\n", ""),
+    ("reserved memory of other units logged", UNITS,
+     "        if (status == OS_ENOENT) {\n            continue;\n        }\n        if (status != OS_EOK) {\n"
+     "            ERROR(\"__LogReservedMemory:", "        if (status != OS_EOK && status != OS_ENOENT) {\n"
+     "            ERROR(\"__LogReservedMemory:"),
+    ("reserved memory looked up for a device that is not a PCI function", UNITS,
+     "requester->Kind != DMA_REQUESTER_PCI || ", ""),
+    ("reserved memory looked up without a path", UNITS,
+     " || requester->PathLength == 0 ||\n", " ||\n"),
+    ("reserved memory of a segment cut to 16 bits", UNITS,
+     "        g_catalogue.State != X86DmarCatalogueDecoded || requester->Segment > UINT16_MAX) {",
+     "        g_catalogue.State != X86DmarCatalogueDecoded) {"),
+    ("reserved memory looked up without a table", UNITS,
+     "        g_catalogue.State != X86DmarCatalogueDecoded || requester->Segment > UINT16_MAX) {",
+     "        requester->Segment > UINT16_MAX) {"),
+    ("reserved memory of segment 0 only", UNITS,
+     "X86DmarFindReservedMemory(\n        &g_catalogue,\n        (uint16_t)requester->Segment,\n",
+     "X86DmarFindReservedMemory(\n        &g_catalogue,\n        0,\n"),
+    ("reserved memory on root bus 0 only", UNITS,
+     "        requester->RootBus,\n        &path[0],\n        requester->PathLength,\n        ranges,",
+     "        0,\n        &path[0],\n        requester->PathLength,\n        ranges,"),
+    ("reserved memory of the first step only", UNITS,
+     "        requester->PathLength,\n        ranges,", "        1,\n        ranges,"),
+    ("long path read for reserved memory", UNITS,
+     "requester->PathLength, DMA_PCI_PATH_MAX);\n        return OS_EINVALPARAMS;",
+     "requester->PathLength, DMA_PCI_PATH_MAX);\n        return OS_ENOTSUPPORTED;"),
+    ("too many reserved ranges called success", UNITS,
+     "              capacity, requester->Segment, requester->Id, status);\n        return status;",
+     "              capacity, requester->Segment, requester->Id, status);\n        return OS_EOK;"),
+    ("hook lists no reserved memory", HOOKS,
+     "    return X86IommuUnitsGetReservedMemory(requester, ranges, capacity, countOut);",
+     "    (void)capacity;\n    *countOut = 0;\n    return OS_EOK;"),
 )
 
 
@@ -290,7 +393,7 @@ def build(output, options):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / backend_test.VTD / name for name in backend_test.BACKEND_SOURCES]
     sources += [output / backend_test.TESTS / name for name in ("model.c", "register_model.c", "units_test.c")]
-    sources += [output / "kernel/arch/x86/iommu/dmar.c"]
+    sources += [output / "kernel/arch/x86/iommu/dmar.c", output / MEMORY_MAP]
     sources += [output / backend_test.IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c",
                                                                 "page-table.c", "unit-base.c", "unit.c")]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
@@ -329,6 +432,7 @@ def compile_target(output):
         flags += ["-I" + str(ROOT / directory)]
     builds = ((amd64, UNITS, []), (amd64, HOOKS, []), (amd64, SEGMENT_HOOK, []),
               (amd64, UNITS, [OPTION]), (amd64, HOOKS, [OPTION]), (amd64, SEGMENT_HOOK, [OPTION]),
+              (amd64, UNITS, [OPTION, RESERVED_OPTION]),
               (i386, HOOKS, []), (i386, SEGMENT_HOOK, []))
     for target, source, options in builds:
         subprocess.run(flags + [target] + options + ["-c", str(ROOT / source), "-o", str(output / "units.obj")],
@@ -345,11 +449,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vali-x86-units-") as temporary:
         host_run(Path(temporary) / "option-on", [OPTION])
+        host_run(Path(temporary) / "option-reserved", [OPTION, RESERVED_OPTION])
         host_run(Path(temporary) / "option-off", [])
         compile_target(Path(temporary))
         if args.mutation_check:
             mutations = [([OPTION], mutation) for mutation in MUTATIONS]
             mutations += [([], mutation) for mutation in MUTATIONS_OFF]
+            mutations += [([OPTION, RESERVED_OPTION], mutation) for mutation in MUTATIONS_RESERVED]
             for index, (options, mutation) in enumerate(mutations):
                 output = Path(temporary) / f"mutation-{index}"
                 host_run(output, options, mutation)

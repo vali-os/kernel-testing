@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'librt/libc/threads/timed.c'
 
 MUTATIONS = (
-    ('    return __to_thrd_error(usched_cnd_timedwait(cond, mutex, &deadline));',
-     '    return __to_thrd_error(usched_cnd_timedwait(cond, mutex, time_point));',
+    ('        usched_cnd_timedwait(cond, mutex, &deadline)\n',
+     '        usched_cnd_timedwait(cond, mutex, time_point)\n',
      'the TIME_UTC deadline passed to usched as it is'),
     ('    if (utcDeadline->tv_sec < utcNow.tv_sec ||', '    if (0 &&',
      'a deadline in the past wraps around'),

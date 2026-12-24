@@ -11,9 +11,11 @@
  * address, without the IOMMU, and compares them with the pattern.
  *
  * A driver of Vali never gets a physical address, so the driver leaves that
- * address at 0 and does not use the comparison. The device writes first and
- * reads afterwards. The result "write refused" can therefore only come from the
- * IOMMU, and every result of the second step means that the write went through.
+ * address at 0 and does not use the comparison. The one exception is case 6 of
+ * cases.c, whose physical address is set when the driver is built. The device
+ * writes first and reads afterwards. The result "write refused" can therefore
+ * only come from the IOMMU, and every result of the second step means that the
+ * write went through.
  *
  * Specification: https://www.qemu.org/docs/master/specs/iommu-testdev.html
  */
@@ -32,10 +34,12 @@
 #define TESTDEV_REGISTER_LENGTH       0x0C // Length of the transfer in bytes.
 #define TESTDEV_REGISTER_RESULT       0x10 // One of the TESTDEV_RESULT_* values.
 #define TESTDEV_REGISTER_DOORBELL     0x14 // Bit 0 arms the next transfer.
+// The physical address of the comparison, 0 after a reset.
+#define TESTDEV_REGISTER_PHYSICAL_LOW  0x1C // Bits 31:0.
+#define TESTDEV_REGISTER_PHYSICAL_HIGH 0x20 // Bits 63:32.
 #define TESTDEV_REGISTER_SIZE         4
 
-// Not used: the attributes of the write (0x18, the reset value is right) and
-// the two halves of the physical address (0x1C and 0x20, 0 after a reset).
+// Not used: the attributes of the write (0x18, the reset value is right).
 
 #define TESTDEV_DOORBELL_ARM 0x1
 
@@ -78,6 +82,22 @@ enum TestdevOutcome {
 __EXTERN bool
 TestdevHasExpectedBars(
     _In_ const BusDevice_t* device);
+
+/**
+ * @brief Sets the physical address that the device compares with the pattern
+ * after each write. It stays set until the next call.
+ *
+ * With the right address, only TESTDEV_RESULT_SUCCESS means that the write
+ * reached that memory.
+ *
+ * @param registers       Acquired BAR0 of the device.
+ * @param physicalAddress Physical address of the first byte of the transfer.
+ * @return OS_EOK, or the error of the register write that failed.
+ */
+__EXTERN oserr_t
+TestdevSetPhysicalAddress(
+    _In_ DeviceIo_t* registers,
+    _In_ uint64_t    physicalAddress);
 
 /**
  * @brief Runs one transfer. The device writes the pattern before this call

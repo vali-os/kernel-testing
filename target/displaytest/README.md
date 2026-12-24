@@ -25,10 +25,29 @@ found the device:
 displaytest: session handle <id> imported, the session ends with this process
 ```
 
-A token that cannot be converted ends the run with `displaytest: FAIL
-converting the session token of export <id>: <status>`, a failed import with
-`displaytest: FAIL OSHandleImport of the session token of export <id>:
-<status>`. In both cases the program then closes the session again.
+A token that cannot be converted or imported ends the run with `displaytest: FAIL
+open returned status=<status>`. The line before it is `display-client: importing the
+session token of export <id> failed: <status>`, or the same with `converting`. In both
+cases the program then closes the session again.
+
+The search for the drivers and the calls of a display session (`open`, `get_output`,
+`get_mode` and `close`) are in `testing/target/displayclient`. `gleswindow` builds the same
+files. Each of these four calls has 10 seconds for its answer.
+
+Every mode tries `apply_state` again while it answers `OS_EBUSY` (`apply.c`). The display
+module gives that answer while the scaler has not taken an earlier list of the output, for
+example that of another client that just ended. The program sleeps for half a frame of the
+mode between two tries, and gives up with `OS_ETIMEOUT` after 3 seconds. Every other answer
+is the result at once. Two lines can come from it:
+
+```text
+displaytest: apply_state answered <status> after <n> ms and <n> tries, an earlier list was not taken yet
+displaytest: apply_state still answered OS_EBUSY after <n> ms and <n> tries
+```
+
+The first one is no failure when the status is 0. After the second one the mode ends as after
+any other refused `apply_state`. The host test `graphics-displaytest-apply`
+(`testing/graphics`) runs `apply.c` unchanged.
 
 The modes that use the GPU open a graphics session as well, whose reply of
 `open` carries a session handle too. The V3D board test code imports it and

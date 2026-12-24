@@ -12,16 +12,18 @@
 #include <ddk/io.h>
 #include <os/osdefs.h>
 
-/** @brief Number of transfers that ran and how many had the wrong outcome. */
+/** @brief Number of cases that ran and how many had the wrong outcome. */
 typedef struct TestdevCaseCounts {
     unsigned int Run;
     unsigned int Failed;
 } TestdevCaseCounts_t;
 
 /**
- * @brief Runs the cases in their fixed order and logs one line for each.
+ * @brief Runs the cases in their fixed order and logs one line for each transfer.
  *
- * Behind an IOMMU all five run. Without one the device writes to physical
+ * There are five cases of one transfer each. A build with
+ * TESTDEV_RESERVED_ADDRESS adds case 6, which has two transfers and counts once.
+ * Behind an IOMMU all of them run. Without one the device writes to physical
  * memory, so only the two that stay inside memory of the driver run, and one
  * line names the others. Every buffer and mapping made here is released
  * before the call returns, unless the release itself fails.

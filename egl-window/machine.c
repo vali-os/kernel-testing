@@ -224,6 +224,17 @@ __RunWorker(void)
     (void)DisplayServiceRenderProgress(g_machine.Fixture.Service, MachineNow());
 }
 
+/** The time of one refresh in the mode of the newest list of output 0, in nanoseconds. */
+static uint64_t
+__RefreshTime(void)
+{
+    const struct DisplayTestList* newest = DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0);
+    uint32_t                      mode = newest != NULL && newest->Storage != NULL ? newest->ModeIndex : 0;
+    uint64_t                      rate = g_machine.Fixture.Backend.Modes[0][mode].RefreshRate;
+
+    return (UINT64_C(1000) * __NSEC_PER_SEC + rate / 2U) / rate;
+}
+
 void
 MachineRefresh(
     _In_ uint32_t count)
@@ -234,7 +245,7 @@ MachineRefresh(
     for (i = 0; i < count; i++) {
         g_machine.Refreshes++;
         g_machine.ClockLooks = 0;
-        g_machine.Clock += MACHINE_REFRESH_NS;
+        g_machine.Clock += __RefreshTime();
         if (g_machine.Driver != MachineDisplayDriverRuns) {
             // The jobs of the GPU end without the display driver.
             __EndJobs();
@@ -242,6 +253,9 @@ MachineRefresh(
                 MachineSetDriver(MachineDisplayDriverRuns);
             }
             continue;
+        }
+        if (g_machine.ScalerStopRefreshes != 0 && --g_machine.ScalerStopRefreshes == 0) {
+            g_machine.Scaler = MachineScalerRuns;
         }
         newest = DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0);
         if (g_machine.Scaler == MachineScalerRuns && newest != NULL &&
@@ -296,7 +310,8 @@ oserr_t __real_vali_display_share_image(struct vali_display* display, uint32_t i
     const struct GrantToken** token);
 oserr_t __real_vali_display_attach_render_source(struct vali_display* display, uint32_t image,
     uint32_t graphicsDevice, uint64_t deadline);
-oserr_t __real_vali_display_apply_state(struct vali_display* display, uint32_t image, uint64_t deadline);
+oserr_t __real_vali_display_apply_state(struct vali_display* display, uint32_t image, uint64_t deadline,
+    enum vali_display_taken* taken);
 oserr_t __real_vali_display_present_rendered(struct vali_display* display, uint32_t image, uint64_t renderPoint,
     uint64_t deadline);
 oserr_t __real_vali_display_release_image(struct vali_display* display, uint32_t image, uint64_t deadline);
@@ -368,19 +383,20 @@ __wrap_vali_display_attach_render_source(
     return status;
 }
 
-/** Looks at the picture as the scaler would: every byte of the rows. */
+/** Looks at the picture of a list as the scaler would: every byte of the rows. */
 static uint32_t
 __IsBlack(
-    _In_ const struct DisplayTestStorage* storage)
+    _In_ const struct DisplayTestList* list)
 {
-    size_t   length = (size_t)MACHINE_WIDTH * 4U * MACHINE_HEIGHT;
-    uint32_t i;
-    size_t   j;
+    const struct DisplayMode* mode = &g_machine.Fixture.Backend.Modes[0][list->ModeIndex];
+    size_t                    length = (size_t)mode->Width * 4U * mode->Height;
+    uint32_t                  i;
+    size_t                    j;
 
     for (i = 0; i < DISPLAY_OS_HOST_ATTACHMENTS; i++) {
         const struct DisplayOsHostAttachment* attachment = &g_displayOsHost.Attachments[i];
 
-        if (attachment->State != DisplayOsHostAttachmentMapped || attachment->Storage != storage) {
+        if (attachment->State != DisplayOsHostAttachmentMapped || attachment->Storage != list->Storage) {
             continue;
         }
         for (j = 0; j < length && attachment->Bytes[j] == 0; j++) {
@@ -390,18 +406,43 @@ __IsBlack(
     return 0;
 }
 
+/**
+ * The display sets the mode before it answers. The client does not wait past its
+ * deadline, so it does not see an answer that comes later.
+ */
+static void
+__SetMode(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ void*                      context)
+{
+    const uint64_t* deadline = context;
+
+    (void)fixture;
+    MachineRefresh(g_machine.SwitchRefreshes);
+    if (MachineNow() >= *deadline) {
+        g_displayMesa.LateCalls = 1;
+    }
+}
+
 oserr_t
 __wrap_vali_display_apply_state(
-    _In_ struct vali_display* display,
-    _In_ uint32_t             image,
-    _In_ uint64_t             deadline)
+    _In_  struct vali_display*     display,
+    _In_  uint32_t                 image,
+    _In_  uint64_t                 deadline,
+    _Out_ enum vali_display_taken* taken)
 {
     oserr_t status;
 
     __TraceCall(MachineTraceApply);
-    status = __real_vali_display_apply_state(display, image, deadline);
+    if (g_machine.SwitchRefreshes != 0) {
+        g_displayMesa.BeforeServe = __SetMode;
+        g_displayMesa.BeforeServeContext = &deadline;
+    }
+    g_displayMesa.OnReceive = __OnReceive;
+    status = __real_vali_display_apply_state(display, image, deadline, taken);
+    g_displayMesa.OnReceive = NULL;
     if (status == OS_EOK) {
-        g_machine.FirstPictureBlack = __IsBlack(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0)->Storage);
+        g_machine.FirstPictureBlack = __IsBlack(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0));
     }
     return status;
 }
@@ -566,6 +607,19 @@ MachineStart(
     g_machine.Fixture.Backend.Modes[0][0].Width = MACHINE_WIDTH;
     g_machine.Fixture.Backend.Modes[0][0].Height = MACHINE_HEIGHT;
     DisplayOsHostStart(&g_machine.Fixture);
+}
+
+void
+MachineChangeMode(
+    _In_ uint32_t width,
+    _In_ uint32_t height,
+    _In_ uint32_t refreshRate)
+{
+    g_machine.Fixture.Backend.Modes[0][0] = (struct DisplayMode) {
+        .Width = width, .Height = height, .RefreshRate = refreshRate, .Flags = DISPLAY_MODE_PREFERRED
+    };
+    g_machine.Fixture.Backend.Outputs[0].ModeCount = 1;
+    g_machine.Fixture.Backend.Outputs[0].ListNumber++;
 }
 
 void

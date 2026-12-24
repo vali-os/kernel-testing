@@ -28,21 +28,24 @@
  * 3. sync-values, choose-config, create-context, create-window, make-current:
  *    the call that reads the sequence numbers, and a GLES 2 context on the
  *    window. Making the window turns the output on with a black picture.
- * 4. renderer: the GL renderer and version strings.
- * 5. build-scene: the shaders and the triangle.
- * 6. check-frames: the first frames. After the drawing of each one the check
+ * 4. refresh-rate: the mode of the window, from the display service (display_mode.c).
+ *    Every time that the test judges follows from its refresh rate. This step cannot
+ *    fail: without an answer the test goes on with 60 Hz.
+ * 5. renderer: the GL renderer and version strings.
+ * 6. build-scene: the shaders and the triangle.
+ * 7. check-frames: the first frames. After the drawing of each one the check
  *    reads pixels back with glReadPixels (window_scene.h), then swaps.
- * 7. timed-frames: frames without reading back. The lines give the sequence
+ * 8. timed-frames: frames without reading back. The lines give the sequence
  *    and the time of each frame.
- * 8. How a window can end, one way in each round:
+ * 9. How a window can end, one way in each round:
  *    - Round 1, new-window: the window is destroyed and made again, with the
  *      same context. The first frames of the new window are checked as in
- *      step 6, and about one second of frames follows.
+ *      step 7, and about one second of frames follows.
  *    - Round 2, terminate-current: eglTerminate while the window is current.
  *      Swaps fail from then on, and eglReleaseThread ends the window and the
  *      display. start-again then opens the display once more, makes a window,
  *      and destroys it.
- * 9. release: every object, the context, the window and the display, also
+ * 10. release: every object, the context, the window and the display, also
  *    after a failed step.
  *
  * The test has two rounds. The second one shows that everything can start again
@@ -74,20 +77,11 @@
 #define __ROUNDS       2U
 #define __CHECK_FRAMES 8U
 
-// The frames that the new window of round 1 shows after its checked ones,
-// about one second.
-#define __NEW_WINDOW_FRAMES 60U
+// How long the new window of round 1 shows frames after its checked ones.
+#define __NEW_WINDOW_SECONDS 1U
 
-// The refresh of the one mode the display has, 60 Hz, in microseconds. A frame
-// that took more than one and a half refreshes counts as late.
-#define __REFRESH_US 16667U
-#define __LATE_US    (__REFRESH_US * 3U / 2U)
-
-// The mean time of a frame must stay between these limits. Below the first one
-// the frames are not paced by the display. Above the second one most frames
-// miss a refresh.
-#define __MEAN_MIN_US 16000U
-#define __MEAN_MAX_US 25000U
+// The refresh rate that counts when the display service does not tell it: 60 Hz.
+#define __DEFAULT_REFRESH_MILLIHERTZ 60000U
 
 // Frames in one line of the timed-frames step.
 #define __LINE_FRAMES 10U
@@ -105,7 +99,23 @@ enum __DisplayState {
     __DisplayInitialized
 };
 
-/** How the window of a round ends, see step 8 in the head comment. */
+/**
+ * @brief The times of a frame that follow from the refresh rate of the window.
+ * RefreshMillihertz: The refresh rate. 60 Hz is 60000.
+ * LateUs: A frame that took longer than one and a half refreshes counts as late.
+ * MeanMinUs, MeanMaxUs: The mean time of a frame must stay between these limits.
+ *                       Below the first one, 96 percent of a refresh, the frames
+ *                       are not paced by the display. Above the second one, one
+ *                       and a half refreshes, most frames miss a refresh.
+ */
+struct __Pace {
+    uint32_t RefreshMillihertz;
+    uint32_t LateUs;
+    uint32_t MeanMinUs;
+    uint32_t MeanMaxUs;
+};
+
+/** How the window of a round ends, see step 9 in the head comment. */
 enum __WindowEnd {
     __WindowEndNewWindow,
     __WindowEndTerminateCurrent
@@ -114,12 +124,12 @@ enum __WindowEnd {
 /**
  * @brief What one round draws.
  * Background: The colour of the background, 0x00RRGGBB.
- * TimedFrames: The frames of the timed-frames step.
+ * TimedSeconds: How long the timed-frames step draws when no frame is late.
  * End: How the window ends.
  */
 struct __RoundPlan {
     uint32_t         Background;
-    uint32_t         TimedFrames;
+    uint32_t         TimedSeconds;
     enum __WindowEnd End;
 };
 
@@ -163,6 +173,7 @@ struct __Timing {
  * Config, Context, Surface: The configuration, the context and the window.
  * GetSyncValues: eglGetSyncValuesCHROMIUM.
  * Sync: Its newest answer.
+ * Pace: The times that a frame of the window may take.
  * Scene: The size of the window and the next frame.
  * Vertices, VertexShader, FragmentShader, Program: The triangle.
  * Placement, Color: The uniforms of the program.
@@ -176,6 +187,7 @@ struct __Window {
     EGLSurface                      Surface;
     PFNEGLGETSYNCVALUESCHROMIUMPROC GetSyncValues;
     struct __SyncValues             Sync;
+    struct __Pace                   Pace;
     struct GlesWindowScene          Scene;
     GLuint                          Vertices;
     GLuint                          VertexShader;
@@ -186,8 +198,8 @@ struct __Window {
 };
 
 static const struct __RoundPlan g_rounds[__ROUNDS] = {
-    { 0x00203050U, 600U, __WindowEndNewWindow },
-    { 0x00502030U, 300U, __WindowEndTerminateCurrent }
+    { 0x00203050U, 10U, __WindowEndNewWindow },
+    { 0x00502030U, 5U, __WindowEndTerminateCurrent }
 };
 
 // placement.xy is the middle of the triangle, and placement.zw half its size,
@@ -611,6 +623,57 @@ __DrawFrame(
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// The pace of a window.
+
+static struct __Pace
+__PaceOf(
+    _In_ uint32_t refreshMillihertz)
+{
+    uint32_t      refreshUs = (uint32_t)((UINT64_C(1000000000) + refreshMillihertz / 2U) / refreshMillihertz);
+    struct __Pace pace = {
+        .RefreshMillihertz = refreshMillihertz,
+        .LateUs = refreshUs * 3U / 2U,
+        .MeanMinUs = (uint32_t)((uint64_t)refreshUs * 96U / 100U),
+        .MeanMaxUs = refreshUs * 3U / 2U
+    };
+    return pace;
+}
+
+/**
+ * @brief Reads the refresh rate of the window from the display service. A window keeps
+ * its mode, so one read in each round is enough. The round goes on with 60 Hz when the
+ * service does not tell it, as the rate only judges the times.
+ */
+static void
+__PaceStep(
+    _InOut_ struct __Window* window)
+{
+    struct GlesWindowMode mode = { 0 };
+    const char*           step = NULL;
+    oserr_t               status;
+
+    status = GlesWindowReadMode(window->Scene.Width, window->Scene.Height, &mode, &step);
+    if (status != OS_EOK) {
+        window->Pace = __PaceOf(__DEFAULT_REFRESH_MILLIHERTZ);
+        GlesWindowLog(GlesWindowWarning, "%s: round %u: refresh-rate: not known, %s failed: %u, going on with %u mHz",
+                      GLES_WINDOW_PREFIX, window->Round, step, status, window->Pace.RefreshMillihertz);
+        return;
+    }
+    window->Pace = __PaceOf(mode.RefreshMillihertz);
+    GlesWindowLog(GlesWindowNotice, "%s: round %u: refresh-rate: ok, mode %u is %ux%u at %u mHz", GLES_WINDOW_PREFIX,
+                  window->Round, mode.Index, window->Scene.Width, window->Scene.Height, window->Pace.RefreshMillihertz);
+}
+
+/** The frames that a window shows in some seconds, to the nearest one. */
+static uint32_t
+__FramesIn(
+    _In_ const struct __Pace* pace,
+    _In_ uint32_t             seconds)
+{
+    return (uint32_t)(((uint64_t)pace->RefreshMillihertz * seconds + 500U) / 1000U);
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // The frames.
 
 /**
@@ -813,7 +876,7 @@ __AddTiming(
         timing->Times[timing->Count++] = each;
         timing->Total += each;
         timing->TotalFrames++;
-        timing->Late += each > __LATE_US ? 1U : 0U;
+        timing->Late += each > window->Pace.LateUs ? 1U : 0U;
         timing->Longest = each > timing->Longest ? each : timing->Longest;
         if (timing->Count == __LINE_FRAMES) {
             __LogTiming(window, timing);
@@ -825,12 +888,13 @@ static bool
 __TimedFramesStep(
     _InOut_ struct __Window*         window,
     _InOut_ struct GlesWindowResult* result,
-    _In_    uint32_t                 count)
+    _In_    uint32_t                 seconds)
 {
     struct __Timing timing = { .StepFrame = window->Scene.Frame };
     uint32_t        frames;
     uint32_t        time;
     uint32_t        mean;
+    uint32_t        count = __FramesIn(&window->Pace, seconds);
     uint32_t        i;
 
     for (i = 0; i < count; i++) {
@@ -845,9 +909,9 @@ __TimedFramesStep(
     __LogTiming(window, &timing);
 
     mean = (uint32_t)(timing.Total / timing.TotalFrames);
-    if (mean < __MEAN_MIN_US || mean > __MEAN_MAX_US) {
-        __Fail(result, window, "timed-frames", "a frame took %u us on average, expected %u to %u us", mean,
-               __MEAN_MIN_US, __MEAN_MAX_US);
+    if (mean < window->Pace.MeanMinUs || mean > window->Pace.MeanMaxUs) {
+        __Fail(result, window, "timed-frames", "a frame took %u us on average, expected %u to %u us at %u mHz", mean,
+               window->Pace.MeanMinUs, window->Pace.MeanMaxUs, window->Pace.RefreshMillihertz);
         return false;
     }
     GlesWindowLog(GlesWindowNotice,
@@ -876,6 +940,7 @@ __NewWindowStep(
     EGLSurface old = window->Surface;
     uint32_t   frames;
     uint32_t   time;
+    uint32_t   count = __FramesIn(&window->Pace, __NEW_WINDOW_SECONDS);
     uint32_t   i;
 
     if (!eglMakeCurrent(window->Display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
@@ -896,7 +961,7 @@ __NewWindowStep(
     if (!__CheckFrames(window, result, "new-window")) {
         return false;
     }
-    for (i = 0; i < __NEW_WINDOW_FRAMES; i++) {
+    for (i = 0; i < count; i++) {
         __DrawFrame(window);
         if (!__GlCheck(result, window, "new-window", "drawing") ||
             !__SwapFrame(window, result, "new-window", &frames, &time)) {
@@ -905,7 +970,7 @@ __NewWindowStep(
     }
     GlesWindowLog(GlesWindowNotice, "%s: round %u: new-window: ok, made again after %llu ms, %u frames shown",
                   GLES_WINDOW_PREFIX, window->Round, (unsigned long long)elapsed,
-                  __CHECK_FRAMES + __NEW_WINDOW_FRAMES);
+                  __CHECK_FRAMES + count);
     return true;
 }
 
@@ -1038,10 +1103,12 @@ __RunRound(
     window.Scene.Background = plan->Background;
 
     if (__DisplayStep(&window, result) && __InitializeStep(&window, result) && __SyncValuesStep(&window, result) &&
-        __ContextSteps(&window, result) && __CreateWindowStep(&window, result) && __RendererStep(&window, result) &&
-        __BuildSceneStep(&window, result) && __CheckFramesStep(&window, result) &&
-        __TimedFramesStep(&window, result, plan->TimedFrames)) {
-        (void)__EndSteps(&window, result, plan->End);
+        __ContextSteps(&window, result) && __CreateWindowStep(&window, result)) {
+        __PaceStep(&window);
+        if (__RendererStep(&window, result) && __BuildSceneStep(&window, result) &&
+            __CheckFramesStep(&window, result) && __TimedFramesStep(&window, result, plan->TimedSeconds)) {
+            (void)__EndSteps(&window, result, plan->End);
+        }
     }
     __ReleaseStep(&window, result);
 }

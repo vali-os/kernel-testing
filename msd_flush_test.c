@@ -62,6 +62,7 @@ static enum USBTransferDirection g_transferDirection;
 static size_t                    g_transferOffset;
 static size_t                    g_transferLength;
 
+static bool    g_commandLocked;
 static int     g_flushAnswers;
 static oserr_t g_flushResult;
 static int     g_warnings;
@@ -180,8 +181,7 @@ __CommandEnd(
 }
 
 // A command block goes out, then sense data comes in for REQUEST SENSE, and
-// a status block ends each command. A flush comes after the start, so its
-// transfers have no time limit.
+// a status block ends each command. Every transfer of a flush has its time limit.
 oserr_t
 UsbTransferQueue(
     _In_  usb_device_context_t* deviceContext,
@@ -196,7 +196,7 @@ UsbTransferQueue(
 
     (void)deviceContext;
     (void)transfer;
-    CHECK(timeoutMs == 0);
+    CHECK(timeoutMs == MSD_FLUSH_TRANSFER_TIMEOUT_MS && g_commandLocked);
     *transferResultOut = USBTRANSFERCODE_SUCCESS;
     *bytesTransferredOut = g_transferLength;
 
@@ -341,22 +341,65 @@ MSDOperations_t UfiOperations = {
     __UfiSendCommand,
     NULL,
     NULL,
-    __UfiGetStatus
+    __UfiGetStatus,
+    NULL
 };
 
-MSDDevice_t*
-MsdDeviceGet(
-    _In_ uuid_t deviceId)
+// main.c counts the requests that use a disk.
+// The command lock of the disk. No case runs two commands at once.
+void
+usched_mtx_lock(
+    _In_ struct usched_mtx* mutex)
 {
-    return deviceId == TEST_DEVICE_ID ? &g_device : NULL;
+    CHECK(mutex == &g_device.CommandLock && !g_commandLocked);
+    g_commandLocked = true;
 }
 
+void
+usched_mtx_unlock(
+    _In_ struct usched_mtx* mutex)
+{
+    CHECK(mutex == &g_device.CommandLock && g_commandLocked);
+    g_commandLocked = false;
+}
+
+oserr_t
+MsdDeviceBeginUse(
+    _In_  uuid_t        deviceId,
+    _Out_ MSDDevice_t** msdDeviceOut)
+{
+    if (deviceId != TEST_DEVICE_ID) {
+        return OS_ENOENT;
+    }
+    g_device.Users++;
+    *msdDeviceOut = &g_device;
+    return OS_EOK;
+}
+
+void
+MsdDeviceGiveUp(
+    _In_ MSDDevice_t* msdDevice)
+{
+    (void)msdDevice;
+    CHECK(!"every transfer of this test is answered");
+}
+
+void
+MsdDeviceEndUse(
+    _In_ MSDDevice_t* msdDevice)
+{
+    CHECK(msdDevice == &g_device && g_device.Users == 1 && !g_commandLocked);
+    g_device.Users--;
+}
+
+// The disk may be freed while the answer is sent, so its use has ended by then.
 int
 ctt_storage_flush_response(
     _In_ struct gracht_message* message,
     _In_ const oserr_t          result)
 {
     (void)message;
+    CHECK(g_device.Users == 0);
     g_flushAnswers++;
     g_flushResult = result;
     return 0;
@@ -371,6 +414,7 @@ __SetupDevice(
     memset(&g_device, 0, sizeof(g_device));
     g_device.Device = &g_usbDevice;
     g_device.Protocol = protocol;
+    g_device.State = MSD_DEVICE_READY;
     g_device.Operations = protocol == ProtocolBulk ? &BulkOperations : &UfiOperations;
     g_device.Descriptor.DeviceID = TEST_DEVICE_ID;
     g_device.Descriptor.SectorSize = 512;

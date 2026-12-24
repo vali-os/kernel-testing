@@ -1,8 +1,8 @@
 /**
  * Host test of the driver events in adapters/registry/client.c. The Gracht
  * client is only a pointer here, and the session core is the production code.
- * Creating and destroying a client is not covered. The linker drops those
- * functions, as the test never calls them.
+ * Creating and destroying a client runs against a model of the Gracht functions
+ * and of an event set.
  */
 #include "session-private.h"
 #include "client.c"
@@ -14,8 +14,94 @@
 #include "net_adapter_test.c"
 #undef main
 
-// A link change that the driver sends right after its OPEN reply is read before
-// that reply is applied. The entry does not know the session yet, so the event
+// The steps of creating a client, in their order. g_failStep names the one that
+// fails.
+enum CreateStep { STEP_NONE, STEP_LINK, STEP_CLIENT, STEP_CONNECT, STEP_REGISTER, STEP_ADD };
+
+#define EVENT_SET  70
+#define CLIENT_IOD 71
+static enum CreateStep g_failStep;
+static int             g_link, g_client;
+static bool            g_clientIsOpen;
+static bool            g_isInSet;
+static unsigned        g_setEvents;
+
+int gracht_link_vali_create(struct gracht_link_vali** linkOut)
+{
+    if (g_failStep == STEP_LINK) return -1;
+    *linkOut = (struct gracht_link_vali*)&g_link;
+    return 0;
+}
+void gracht_link_vali_set_send_mode(struct gracht_link_vali* link, enum gracht_link_vali_send_mode mode)
+{
+    assert(mode == GRACHT_LINK_VALI_SEND_NO_WAIT);
+}
+void gracht_client_configuration_init(gracht_client_configuration_t* config) { memset(config, 0, sizeof(*config)); }
+void gracht_client_configuration_set_link(gracht_client_configuration_t* config, struct gracht_link* link) { }
+void gracht_client_configuration_set_context(gracht_client_configuration_t* config, void* context) { }
+void gracht_client_configuration_set_max_msg_size(gracht_client_configuration_t* config, int size) { }
+int gracht_client_create(gracht_client_configuration_t* config, gracht_client_t** clientOut)
+{
+    if (g_failStep == STEP_CLIENT) return -1;
+    assert(!g_clientIsOpen);
+    g_clientIsOpen = true;
+    *clientOut = (gracht_client_t*)&g_client;
+    return 0;
+}
+int gracht_client_connect(gracht_client_t* client) { return g_failStep == STEP_CONNECT ? -1 : 0; }
+int ctt_netadapter_client_register(gracht_client_t* client, const struct ctt_netadapter_client_events* events)
+{
+    assert(events == &g_netadapterEvents);
+    return g_failStep == STEP_REGISTER ? -1 : 0;
+}
+// A client is taken out of the event set before its descriptor is closed.
+void gracht_client_shutdown(gracht_client_t* client)
+{
+    assert(client == (gracht_client_t*)&g_client && g_clientIsOpen && !g_isInSet);
+    g_clientIsOpen = false;
+}
+gracht_conn_t gracht_client_iod(gracht_client_t* client) { return CLIENT_IOD; }
+
+int ioset_ctrl(int set, int operation, int iod, struct ioset_event* event)
+{
+    assert(set == EVENT_SET);
+    if (iod != CLIENT_IOD) return -1;
+    if (operation == IOSET_DEL) {
+        assert(g_isInSet);
+        g_isInSet = false;
+        return 0;
+    }
+    assert(operation == IOSET_ADD && !g_isInSet && event->data.iod == iod);
+    if (g_failStep == STEP_ADD) return -1;
+    g_isInSet = true;
+    g_setEvents = event->events;
+    return 0;
+}
+
+// The client of a port is in the event set of the worker from its creation until
+// it is destroyed. A step that fails leaves neither a client nor an entry in the
+// set.
+static void TestClientAndEventSet(void)
+{
+    struct AdapterEntry entry = { .State = ADAPTER_ENTRY_WAITING_FOR_DRIVER, .Device = 1 };
+    gracht_client_t*    client = NULL;
+
+    for (g_failStep = STEP_LINK; g_failStep <= STEP_ADD; ++g_failStep) {
+        assert(NetAdapterClientCreate(EVENT_SET, &entry, &client) != 0);
+        assert(!g_clientIsOpen && !g_isInSet && client == NULL);
+    }
+    g_failStep = STEP_NONE;
+
+    assert(NetAdapterClientCreate(EVENT_SET, &entry, &client) == 0);
+    assert(g_clientIsOpen && g_isInSet && g_setEvents == (IOSETIN | IOSETLVT));
+    NetAdapterClientDestroy(EVENT_SET, NULL);
+    assert(g_clientIsOpen && g_isInSet);
+    NetAdapterClientDestroy(EVENT_SET, client);
+    assert(!g_clientIsOpen && !g_isInSet);
+}
+
+// A link change that the driver sends before its OPEN reply arrives while the entry
+// does not know the session yet, so the event
 // is dropped, which is normal and gives no warning. The session learns the link by
 // asking for it. An event of another session is a warning once the port has one.
 static void TestLinkChangeBeforeOpenIsApplied(void)
@@ -98,6 +184,7 @@ int main(void)
     entry.Adapter->State = NET_ADAPTER_CLOSED;
     assert(NetAdapterDestroy(&entry.Adapter) == OS_EOK);
     TestLinkChangeBeforeOpenIsApplied();
-    puts("adapter registry client: PASS (driver fault, link change before OPEN)");
+    TestClientAndEventSet();
+    puts("adapter registry client: PASS (driver fault, link change before OPEN, event set)");
     return 0;
 }

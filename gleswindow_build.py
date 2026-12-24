@@ -20,8 +20,16 @@ import glesreadback_build
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM_DIR = ROOT / 'testing/target/gleswindow'
-GLES_WINDOW = glesreadback_build.Program('gleswindow', PROGRAM_DIR,
-                                         (PROGRAM_DIR / 'gleswindow.c', PROGRAM_DIR / 'window_scene.c'))
+DISPLAY_CLIENT_DIR = ROOT / 'testing/target/displayclient'
+
+# The Vali program also asks the display service for the mode of its window,
+# with the client code of the display board test.
+GLES_WINDOW = glesreadback_build.Program(
+    'gleswindow', PROGRAM_DIR, (PROGRAM_DIR / 'gleswindow.c', PROGRAM_DIR / 'window_scene.c'),
+    include_dirs=(DISPLAY_CLIENT_DIR,),
+    vali_sources=(PROGRAM_DIR / 'display_mode.c', DISPLAY_CLIENT_DIR / 'device_search.c',
+                  DISPLAY_CLIENT_DIR / 'display_session.c'),
+    vali_clients=('ctt_display_service_client.c', 'sys_device_service_client.c'))
 
 
 def check_platform(mesa_build):

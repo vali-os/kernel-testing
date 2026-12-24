@@ -988,7 +988,7 @@ __TestLostPresentRefused(void)
 }
 
 /**
- * The answer to the first picture is lost. The display takes the picture 1.5
+ * The answer to the first picture is lost. The display takes the picture 4
  * seconds after the call, so there is no window. The next try works at once.
  */
 static void
@@ -1000,7 +1000,7 @@ __TestLostFirstPicture(void)
     __Initialize(&application);
     __CreateContext(&application);
     g_machine.HangAt = MachineTraceApply;
-    g_machine.HangRefreshes = 90;
+    g_machine.HangRefreshes = 240;
     assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
     assert(eglGetError() == EGL_BAD_ALLOC);
     assert(g_machine.Fixture.Backend.ApplyCalls == 1);
@@ -1040,6 +1040,184 @@ __TestWindowAgain(void)
     __CreateWindow(&application);
     assert(g_machine.Fixture.Backend.ApplyCalls == 2);
     __ExpectWorks(&application);
+    __End(&application);
+}
+
+/** Setting the mode takes the display 1.6 seconds, and then it answers. */
+static void
+__TestSlowModeSwitch(void)
+{
+    struct __Application application;
+
+    MachineStart("egl-slow-switch");
+    __Initialize(&application);
+    __CreateContext(&application);
+    g_machine.SwitchRefreshes = 96;
+    __CreateWindow(&application);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 1);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/**
+ * Another client shows a picture and ends. The scaler stops before it takes the
+ * list that turns the output off, so that list stays pending.
+ */
+static void
+__OtherClientEnds(void)
+{
+    struct DisplayTestFixture*         fixture = &g_machine.Fixture;
+    struct ctt_displayimagedescription description = DisplayTestDescription(MACHINE_WIDTH, MACHINE_HEIGHT);
+    struct DisplayTestPeer             peer;
+    struct ctt_displaysessionref       session;
+    struct ctt_displayobjectref        image;
+    struct ctt_displaystate            state;
+    struct sys_grant_token             token;
+    uint64_t                           size;
+
+    DisplayTestConnect(fixture, &peer);
+    assert(DisplayTestOpen(fixture, &peer, DISPLAY_COMMON_VERSION, DISPLAY_OPEN_CONTROL, &session) == OS_EOK);
+    assert(DisplayTestCreateImage(fixture, &peer, &session, 1, &description, &image, &token, &size) == OS_EOK);
+    state = DisplayTestShowState(0, &image);
+    assert(DisplayTestApplyState(fixture, &peer, &session, 0, &state) == OS_EOK);
+    MachineRefresh(1);
+    g_machine.Scaler = MachineScalerStopped;
+    assert(DisplayTestClose(fixture, &peer, &session) == OS_EOK);
+    DisplayTestDisconnect(fixture, &peer);
+    assert(DisplayTestDeliverReported(fixture, OS_ENOENT) == 1);
+}
+
+/** The list of another client is pending for half a second. The window waits for it. */
+static void
+__TestWindowWhileBusy(void)
+{
+    struct __Application application;
+    uint64_t             start;
+
+    MachineStart("egl-window-busy");
+    __OtherClientEnds();
+    g_machine.ScalerStopRefreshes = 30;
+    start = MachineNow();
+    __Initialize(&application);
+    __CreateContext(&application);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 2);
+    __CreateWindow(&application);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 3);
+    assert(MachineNow() - start >= 30U * MACHINE_REFRESH_NS && MachineNow() - start < 40U * MACHINE_REFRESH_NS);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/**
+ * The list of another client is never taken. The window fails after 3 seconds, and
+ * does not wait for a picture that the display never got. The display did answer,
+ * so nothing is lost, and the next try works once the scaler runs.
+ */
+static void
+__TestWindowBusyTooLong(void)
+{
+    struct __Application application;
+    uint64_t             start;
+    uint32_t             warnings;
+
+    MachineStart("egl-window-busy-long");
+    __OtherClientEnds();
+    __Initialize(&application);
+    __CreateContext(&application);
+    warnings = g_machine.EglWarnings;
+    start = MachineNow();
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_ALLOC);
+    assert(MachineNow() - start >= __DEADLINE_MIN_NS && MachineNow() - start <= __DEADLINE_MAX_NS);
+    // Only the line of EGL for the failed call.
+    assert(g_machine.EglWarnings <= warnings + 1U);
+    assert(g_machine.Fixture.Backend.ApplyCalls == 2);
+
+    g_machine.Scaler = MachineScalerRuns;
+    __CreateWindow(&application);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/** Checks the size that EGL reports for the window. */
+static void
+__ExpectSize(
+    _In_ const struct __Application* application,
+    _In_ EGLint                      width,
+    _In_ EGLint                      height)
+{
+    EGLint value = 0;
+
+    assert(eglQuerySurface(application->Display, application->Surface, EGL_WIDTH, &value) && value == width);
+    assert(eglQuerySurface(application->Display, application->Surface, EGL_HEIGHT, &value) && value == height);
+}
+
+/**
+ * Another monitor brings a new list while a window exists. The window keeps its
+ * mode, also for a buffer that is made later. The next window of the same EGL
+ * display has the mode of the new list, and shows it at the first try.
+ */
+static void
+__TestWindowAfterNewList(void)
+{
+    struct __Application application;
+
+    __Start(&application, "egl-new-list");
+    MachineChangeMode(1280, 720, 50000);
+    __ExpectWorks(&application);
+    __ExpectSize(&application, MACHINE_WIDTH, MACHINE_HEIGHT);
+    assert(g_machine.Creates > 2 && __NewestShown()->Size >= (uint64_t)MACHINE_WIDTH * 4U * MACHINE_HEIGHT);
+
+    __DestroyWindow(&application);
+    g_machine.FirstPictureBlack = 0;
+    __CreateWindow(&application);
+    __ExpectSize(&application, 1280, 720);
+    assert(g_machine.FirstPictureBlack == 1 && g_machine.Fixture.Backend.ApplyCalls == 2);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/**
+ * The monitor prefers the second mode of its list. The window has that mode, and the
+ * display shows it at the first try.
+ */
+static void
+__TestWindowInPreferredMode(void)
+{
+    struct __Application application;
+    struct DisplayMode*  modes = g_machine.Fixture.Backend.Modes[0];
+
+    MachineStart("egl-preferred");
+    MachineChangeMode(800, 600, 60000);
+    modes[0].Flags = 0;
+    modes[1] = (struct DisplayMode) {
+        .Width = 1280, .Height = 720, .RefreshRate = 50000, .Flags = DISPLAY_MODE_PREFERRED
+    };
+    g_machine.Fixture.Backend.Outputs[0].ModeCount = 2;
+    __Initialize(&application);
+    __CreateContext(&application);
+    __CreateWindow(&application);
+    __ExpectSize(&application, 1280, 720);
+    assert(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0)->ModeIndex == 1);
+    assert(g_machine.FirstPictureBlack == 1 && g_machine.Fixture.Backend.ApplyCalls == 1);
+    __ExpectWorks(&application);
+    __End(&application);
+}
+
+/** The display cannot give a mode for the window. Nothing is made. */
+static void
+__TestWindowWithoutMode(void)
+{
+    struct __Application application;
+
+    MachineStart("egl-no-mode");
+    __Initialize(&application);
+    __CreateContext(&application);
+    g_machine.Fixture.Backend.Outputs[0].ModeCount = 0;
+    assert(eglCreateWindowSurface(application.Display, application.Config, __WINDOW, NULL) == EGL_NO_SURFACE);
+    assert(eglGetError() == EGL_BAD_ALLOC && g_machine.Creates == 0);
+    g_machine.Fixture.Backend.Outputs[0].ModeCount = 1;
+    __CreateWindow(&application);
     __End(&application);
 }
 
@@ -1429,6 +1607,12 @@ main(void)
     __TestLostPresentRefused();
     __TestLostFirstPicture();
     __TestWindowAgain();
+    __TestSlowModeSwitch();
+    __TestWindowWhileBusy();
+    __TestWindowBusyTooLong();
+    __TestWindowAfterNewList();
+    __TestWindowInPreferredMode();
+    __TestWindowWithoutMode();
     __TestLostEvents();
     __TestUnexpectedEvent();
     __TestDisplayDriverEnds();

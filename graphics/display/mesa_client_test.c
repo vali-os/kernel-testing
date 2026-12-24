@@ -25,6 +25,8 @@
  *   present_rendered with the order of the events, a present while one is
  *   pending, events while a reply is awaited, the deadlines, a lost reply of
  *   each call, close while a list is pending, and the release of an image.
+ * - apply_state while an earlier list is pending and after the list of modes
+ *   changed, and the mode of the next window.
  * - The backend refuses a list while the one before is pending, as
  *   bcm-display does, and the server sends no event to a connection that
  *   did not subscribe, as on Vali.
@@ -226,6 +228,18 @@ __Create(
     return image;
 }
 
+/** Applies an image, which the service must accept. */
+static void
+__Apply(
+    _In_ struct vali_display* display,
+    _In_ uint32_t             image)
+{
+    enum vali_display_taken taken;
+
+    assert(vali_display_apply_state(display, image, __After(__ANSWER_NS), &taken) == OS_EOK);
+    assert(taken == VALI_DISPLAY_TAKEN);
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // Hooks: what the module and the scaler do while the client waits.
 
@@ -339,7 +353,7 @@ __ShowFirst(
     shown.Second = __Create(display, &info);
     __ShareAndAttach(display, shown.First);
     __ShareAndAttach(display, shown.Second);
-    assert(vali_display_apply_state(display, shown.First, __After(__ANSWER_NS)) == OS_EOK);
+    __Apply(display, shown.First);
     __TakeList(fixture, NULL);
     __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.First);
     __ExpectNoEvent(display);
@@ -994,7 +1008,7 @@ __TestOtherOutputDropped(void)
     __ExpectNoEvent(display);
 
     // The same image on output 0 is reported.
-    assert(vali_display_apply_state(display, number, __After(__ANSWER_NS)) == OS_EOK);
+    __Apply(display, number);
     __TakeList(&fixture, NULL);
     __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, number);
     __ExpectNoEvent(display);
@@ -1024,7 +1038,7 @@ __TestOldGenerationDropped(void)
     __Start(&fixture, "mesa-generation");
     display = __Open(&fixture);
     number = __Create(display, &info);
-    assert(vali_display_apply_state(display, number, __After(__ANSWER_NS)) == OS_EOK);
+    __Apply(display, number);
     __TakeList(&fixture, NULL);
     __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, number);
 
@@ -1094,6 +1108,7 @@ __TestCallLostReplies(void)
     struct vali_display_image_info info;
     struct __AttachReport          report = { .Status = OS_EOK };
     const struct GrantToken*       token = NULL;
+    enum vali_display_taken        taken;
     uint32_t                       first;
     uint32_t                       second;
 
@@ -1118,7 +1133,8 @@ __TestCallLostReplies(void)
 
     // apply_state is sent once: its outcome is not known to the client.
     g_displayMesa.LostAwaits = UINT64_C(1) << (g_displayMesa.Awaits + 1);
-    assert(vali_display_apply_state(display, first, __After(__ANSWER_NS)) == OS_ECONNABORTED);
+    assert(vali_display_apply_state(display, first, __After(__ANSWER_NS), &taken) == OS_ECONNABORTED);
+    assert(taken == VALI_DISPLAY_MAYBE_TAKEN);
     assert(fixture.Backend.ApplyCalls == 1);
     __TakeList(&fixture, NULL);
     __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, first);
@@ -1181,6 +1197,7 @@ __TestLateAnswer(void)
     struct vali_display*           display;
     struct vali_display_image_info info;
     const struct GrantToken*       token = NULL;
+    enum vali_display_taken        taken;
     uint32_t                       image;
     uint32_t                       awaits;
     uint32_t                       prepares;
@@ -1207,7 +1224,8 @@ __TestLateAnswer(void)
     // A late apply_state, which is never repeated, fails at the deadline as
     // well. The service carries it out later: the list is pending then.
     g_displayMesa.LateCalls = 1;
-    assert(vali_display_apply_state(display, image, __After(__SHORT_NS)) == OS_ETIMEOUT);
+    assert(vali_display_apply_state(display, image, __After(__SHORT_NS), &taken) == OS_ETIMEOUT);
+    assert(taken == VALI_DISPLAY_MAYBE_TAKEN);
     DisplayMesaPumpServer(0);
     assert(fixture.Backend.ApplyCalls == 1);
     __TakeList(&fixture, NULL);
@@ -1340,10 +1358,245 @@ __TestReleaseDropsEvents(void)
     __Stop(&fixture);
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// apply_state while an earlier list is pending, and after the list of modes
+// changed.
+
+/** The pause between two tries of apply_state: half a frame of a mode, in nanoseconds. */
+#define __HALF_FRAME_NS(refresh) (UINT64_C(500000000000) / (refresh))
+
 /**
- * apply_state sends the list number that open read with the mode. When the list
- * of the output changed since then, the service refuses the state, and the
- * client gives that answer to the caller and logs it.
+ * Watches the waits between two tries, and lets the scaler take the pending list.
+ * TakeAt: From this time on the scaler takes lists. UINT64_MAX for never.
+ * FailApply: The answer of the backend to the next list after that, or OS_EOK.
+ * LongestWait: The longest time a receive could take.
+ */
+struct __Retry {
+    uint64_t TakeAt;
+    oserr_t  FailApply;
+    uint64_t LongestWait;
+};
+
+static void
+__WatchRetry(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ void*                      context)
+{
+    struct __Retry* retry = context;
+    uint64_t        now = DisplayMesaNow();
+
+    if (g_displayMesa.ReceiveDeadline > now && g_displayMesa.ReceiveDeadline - now > retry->LongestWait) {
+        retry->LongestWait = g_displayMesa.ReceiveDeadline - now;
+    }
+    if (now >= retry->TakeAt) {
+        fixture->Backend.FailApply = retry->FailApply;
+        __TakeList(fixture, NULL);
+    }
+}
+
+/** What an apply_state did. Calls: The calls of the service that it made. */
+struct __Applied {
+    oserr_t                 Status;
+    enum vali_display_taken Taken;
+    uint32_t                Calls;
+    uint64_t                Elapsed;
+};
+
+static struct __Applied
+__ApplyWatched(
+    _In_    struct vali_display* display,
+    _In_    uint32_t             image,
+    _In_    uint64_t             limit,
+    _InOut_ struct __Retry*      retry)
+{
+    struct __Applied applied;
+    uint32_t         awaits = g_displayMesa.Awaits;
+    uint64_t         start = DisplayMesaNow();
+
+    g_displayMesa.OnReceive = __WatchRetry;
+    g_displayMesa.OnReceiveContext = retry;
+    applied.Status = vali_display_apply_state(display, image, start + limit, &applied.Taken);
+    applied.Elapsed = DisplayMesaNow() - start;
+    applied.Calls = g_displayMesa.Awaits - awaits;
+    g_displayMesa.OnReceive = NULL;
+    g_displayMesa.OnReceiveContext = NULL;
+    return applied;
+}
+
+/**
+ * A display in a mode with a refresh rate, with two images. The list of the first
+ * image is pending.
+ */
+static struct vali_display*
+__OpenWithPendingList(
+    _Out_ struct DisplayTestFixture* fixture,
+    _In_  const char*                suite,
+    _In_  uint32_t                   refreshRate,
+    _Out_ struct __Shown*            images)
+{
+    struct vali_display_image_info info;
+    struct vali_display*           display;
+
+    __Start(fixture, suite);
+    fixture->Backend.Modes[0][0].RefreshRate = refreshRate;
+    display = __Open(fixture);
+    images->First = __Create(display, &info);
+    images->Second = __Create(display, &info);
+    __Apply(display, images->First);
+    return display;
+}
+
+/**
+ * The scaler takes the earlier list while the client waits. The second try is
+ * accepted. The events that came during the wait are kept in their order.
+ */
+static void
+__TestApplyBusyOnce(void)
+{
+    static const uint32_t rates[] = { 60000U, 30000U, 5000U };
+    uint32_t              i;
+
+    for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        struct DisplayTestFixture fixture;
+        struct __Retry            retry = { .FailApply = OS_EOK };
+        struct __Shown            images;
+        struct __Applied          applied;
+        struct vali_display*      display;
+
+        display = __OpenWithPendingList(&fixture, "mesa-busy-once", rates[i], &images);
+        applied = __ApplyWatched(display, images.Second, __ANSWER_NS, &retry);
+        assert(applied.Status == OS_EOK && applied.Taken == VALI_DISPLAY_TAKEN);
+        assert(applied.Calls == 2 && fixture.Backend.ApplyCalls == 2);
+
+        // The wait has the length of the mode, also with an event in it.
+        assert(applied.Elapsed >= __HALF_FRAME_NS(rates[i]));
+        assert(retry.LongestWait <= __HALF_FRAME_NS(rates[i]));
+        assert(g_v3dValiLogErrors == 0);
+
+        __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, images.First);
+        __ExpectNoEvent(display);
+        __TakeList(&fixture, NULL);
+        __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, images.Second);
+        __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, images.First);
+        __Close(&fixture, display);
+        __Stop(&fixture);
+    }
+}
+
+/** The earlier list stays for 100 ms. The tries keep their distance. */
+static void
+__TestApplyBusyForAWhile(void)
+{
+    struct DisplayTestFixture fixture;
+    struct __Retry            retry = { .FailApply = OS_EOK };
+    struct __Shown            images;
+    struct __Applied          applied;
+    struct vali_display*      display;
+
+    display = __OpenWithPendingList(&fixture, "mesa-busy-while", 60000U, &images);
+    retry.TakeAt = __After(__SHORT_NS);
+    applied = __ApplyWatched(display, images.Second, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Taken == VALI_DISPLAY_TAKEN);
+    assert(applied.Calls >= 2 && applied.Calls <= applied.Elapsed / __HALF_FRAME_NS(60000U) + 1U);
+    assert(retry.LongestWait <= __HALF_FRAME_NS(60000U));
+    __TakeList(&fixture, NULL);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/**
+ * The earlier list stays until the deadline. The call ends there with
+ * OS_ETIMEOUT, sends nothing after it, and the display does not have the image.
+ */
+static void
+__TestApplyBusyUntilDeadline(void)
+{
+    // Half a frame of the second mode is longer than the time the caller gives.
+    static const uint32_t rates[] = { 60000U, 1000U };
+    uint32_t              i;
+
+    for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        struct DisplayTestFixture fixture;
+        struct __Retry            retry = { .TakeAt = UINT64_MAX };
+        struct __Shown            images;
+        struct __Applied          applied;
+        struct vali_display*      display;
+
+        display = __OpenWithPendingList(&fixture, "mesa-busy-limit", rates[i], &images);
+        applied = __ApplyWatched(display, images.Second, __SHORT_NS, &retry);
+        assert(applied.Status == OS_ETIMEOUT && applied.Taken == VALI_DISPLAY_NOT_TAKEN);
+        assert(applied.Elapsed >= __SHORT_NS && applied.Elapsed < __SHORT_NS + __SLACK_NS);
+        assert(retry.LongestWait <= __SHORT_NS);
+        assert(rates[i] != 1000U || applied.Calls == 1);
+        assert(fixture.Backend.ApplyCalls == 1 && g_v3dValiLogErrors == 1);
+
+        __TakeList(&fixture, NULL);
+        __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, images.First);
+        __Apply(display, images.Second);
+        __TakeList(&fixture, NULL);
+        __Close(&fixture, display);
+        __Stop(&fixture);
+    }
+}
+
+/** Every other answer is the result at once, also after OS_EBUSY. */
+static void
+__TestApplyOtherFailure(void)
+{
+    struct DisplayTestFixture fixture;
+    struct __Retry            retry = { .FailApply = OS_EDEVFAULT };
+    struct __Shown            images;
+    struct __Applied          applied;
+    struct vali_display*      display;
+
+    display = __OpenWithPendingList(&fixture, "mesa-apply-fails", 60000U, &images);
+    applied = __ApplyWatched(display, images.Second, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EDEVFAULT && applied.Taken == VALI_DISPLAY_NOT_TAKEN);
+    assert(applied.Calls == 2 && g_v3dValiLogErrors == 1);
+
+    fixture.Backend.FailApply = OS_EINVALPARAMS;
+    applied = __ApplyWatched(display, images.Second, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EINVALPARAMS && applied.Taken == VALI_DISPLAY_NOT_TAKEN);
+    assert(applied.Calls == 1 && g_v3dValiLogErrors == 2);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/** Gives output 0 a new list with two modes. */
+static void
+__ChangeList(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct DisplayMode         first,
+    _In_ struct DisplayMode         second)
+{
+    fixture->Backend.Modes[0][0] = first;
+    fixture->Backend.Modes[0][1] = second;
+    fixture->Backend.Outputs[0].ModeCount = 2;
+    fixture->Backend.Outputs[0].ListNumber++;
+}
+
+/** The list changes once more, right before the service handles a call. */
+static void
+__ChangeNumber(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ void*                      context)
+{
+    (void)context;
+    fixture->Backend.Outputs[0].ListNumber++;
+}
+
+static const struct DisplayMode g_windowMode = { .Width = 64, .Height = 32, .RefreshRate = 60000 };
+static const struct DisplayMode g_otherRate = { .Width = 64, .Height = 32, .RefreshRate = 50000 };
+static const struct DisplayMode g_preferredRate = {
+    .Width = 64, .Height = 32, .RefreshRate = 50000, .Flags = DISPLAY_MODE_PREFERRED
+};
+static const struct DisplayMode g_otherWidth = { .Width = 32, .Height = 32, .RefreshRate = 60000 };
+static const struct DisplayMode g_otherHeight = { .Width = 64, .Height = 16, .RefreshRate = 60000 };
+
+/**
+ * The list changed after the display read it, and the new one has the mode of the
+ * images, at its old place or at another. The client reads the output and the
+ * modes, and the second try has the new number and the new index.
  */
 static void
 __TestListChanged(void)
@@ -1351,22 +1604,239 @@ __TestListChanged(void)
     struct DisplayTestFixture      fixture;
     struct vali_display*           display;
     struct vali_display_image_info info;
+    struct __Retry                 retry = { 0 };
+    struct __Applied               applied;
     uint32_t                       image;
-    unsigned int                   errors;
 
     __Start(&fixture, "mesa-list");
     fixture.Backend.Outputs[0].ListNumber = __OTHER_LIST_NUMBER;
     display = __Open(&fixture);
     image = __Create(display, &info);
-    assert(vali_display_apply_state(display, image, __After(__ANSWER_NS)) == OS_EOK);
+
+    // apply_state, get_output, get_mode of mode 0, apply_state.
+    __ChangeList(&fixture, g_windowMode, g_otherRate);
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Taken == VALI_DISPLAY_TAKEN && applied.Calls == 4);
+    assert(DisplayTestBackendNewest(&fixture.Backend, 0)->ModeIndex == 0);
     __TakeList(&fixture, NULL);
     __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, image);
 
-    fixture.Backend.Outputs[0].ListNumber = __OTHER_LIST_NUMBER + 1;
-    errors = g_v3dValiLogErrors;
-    assert(vali_display_apply_state(display, image, __After(__ANSWER_NS)) == OS_ENOENT);
-    assert(g_v3dValiLogErrors == errors + 1);
-    assert(fixture.Backend.ApplyCalls == 1);
+    __ChangeList(&fixture, g_otherRate, g_windowMode);
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Taken == VALI_DISPLAY_TAKEN && applied.Calls == 5);
+    assert(DisplayTestBackendNewest(&fixture.Backend, 0)->ModeIndex == 1);
+    __TakeList(&fixture, NULL);
+
+    // The mode of the images counts here, also when the monitor prefers another one.
+    __ChangeList(&fixture, g_windowMode, g_preferredRate);
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Taken == VALI_DISPLAY_TAKEN && applied.Calls == 4);
+    assert(DisplayTestBackendNewest(&fixture.Backend, 0)->ModeIndex == 0);
+    __TakeList(&fixture, NULL);
+
+    // The number and the index are kept, so the next call is accepted at once.
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Calls == 1);
+    assert(g_v3dValiLogErrors == 0);
+    __TakeList(&fixture, NULL);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/** The new list has no mode of the same width, height and refresh rate. */
+static void
+__TestListWithoutMode(void)
+{
+    static const struct DisplayMode* const others[] = { &g_otherRate, &g_otherWidth, &g_otherHeight };
+    uint32_t                               i;
+
+    for (i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        struct DisplayTestFixture      fixture;
+        struct vali_display*           display;
+        struct vali_display_image_info info;
+        struct __Retry                 retry = { 0 };
+        struct __Applied               applied;
+        uint32_t                       image;
+
+        __Start(&fixture, "mesa-list-other");
+        display = __Open(&fixture);
+        image = __Create(display, &info);
+        __ChangeList(&fixture, *others[i], *others[i]);
+        applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+        assert(applied.Status == OS_ENOENT && applied.Taken == VALI_DISPLAY_NOT_TAKEN);
+        assert(applied.Calls == 4 && fixture.Backend.ApplyCalls == 0 && g_v3dValiLogErrors == 1);
+        __Close(&fixture, display);
+        __Stop(&fixture);
+    }
+}
+
+/** The list changes again before the second try. The answer is the result. */
+static void
+__TestListChangedTwice(void)
+{
+    struct DisplayTestFixture      fixture;
+    struct vali_display*           display;
+    struct vali_display_image_info info;
+    struct __Retry                 retry = { 0 };
+    struct __Applied               applied;
+    uint32_t                       image;
+
+    __Start(&fixture, "mesa-list-twice");
+    display = __Open(&fixture);
+    image = __Create(display, &info);
+    __ChangeList(&fixture, g_windowMode, g_otherRate);
+    g_displayMesa.BeforeServe = __ChangeNumber;
+    g_displayMesa.BeforeServeAt = g_displayMesa.Awaits + 4;
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_ENOENT && applied.Taken == VALI_DISPLAY_NOT_TAKEN);
+    assert(applied.Calls == 4 && fixture.Backend.ApplyCalls == 0 && g_v3dValiLogErrors == 1);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/** Both at once: the number is old, and the list before is still pending. */
+static void
+__TestListChangedWhileBusy(void)
+{
+    struct DisplayTestFixture fixture;
+    struct __Retry            retry = { .FailApply = OS_EOK };
+    struct __Shown            images;
+    struct __Applied          applied;
+    struct vali_display*      display;
+
+    display = __OpenWithPendingList(&fixture, "mesa-list-busy", 60000U, &images);
+    __ChangeList(&fixture, g_otherRate, g_windowMode);
+    applied = __ApplyWatched(display, images.Second, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Taken == VALI_DISPLAY_TAKEN);
+    assert(applied.Calls == 6 && fixture.Backend.ApplyCalls == 2);
+    __TakeList(&fixture, NULL);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/**
+ * vali_display_read_mode reads the list that the output has now. This one has no
+ * preferred mode, so the display takes mode 0. The next image has its size, and
+ * apply_state is accepted at the first try.
+ */
+static void
+__TestReadModeAgain(void)
+{
+    struct DisplayTestFixture      fixture;
+    struct vali_display*           display;
+    struct vali_display_image_info info;
+    struct vali_display_mode       mode;
+    struct __Retry                 retry = { 0 };
+    struct __Applied               applied;
+    uint32_t                       image;
+
+    __Start(&fixture, "mesa-read-mode");
+    display = __Open(&fixture);
+    __ChangeList(&fixture, g_otherRate, g_windowMode);
+    image = __Create(display, &info);
+    __Apply(display, image);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, image);
+
+    // The display has mode 1 now. The next window gets mode 0 again.
+    __ChangeList(&fixture, g_otherWidth, g_windowMode);
+    assert(vali_display_read_mode(display, __After(__ANSWER_NS)) == OS_EOK);
+    vali_display_get_mode(display, &mode);
+    assert(mode.width == 32 && mode.height == 32 && mode.refresh_mhz == 60000);
+    image = __Create(display, &info);
+    assert(info.width == 32 && info.height == 32);
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Calls == 1);
+    assert(DisplayTestBackendNewest(&fixture.Backend, 0)->ModeIndex == 0);
+    __TakeList(&fixture, NULL);
+
+    // An output without a mode, and a mode without a refresh rate. The display
+    // keeps the mode it had.
+    fixture.Backend.Outputs[0].ModeCount = 0;
+    assert(vali_display_read_mode(display, __After(__ANSWER_NS)) == OS_ENOENT);
+    __ChangeList(&fixture, g_windowMode, g_windowMode);
+    fixture.Backend.Modes[0][0].RefreshRate = 0;
+    assert(vali_display_read_mode(display, __After(__ANSWER_NS)) == OS_EPROTOCOL);
+    vali_display_get_mode(display, &mode);
+    assert(mode.width == 32 && mode.height == 32 && mode.refresh_mhz == 60000);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/** Reads the mode again. Returns the calls that it made. */
+static uint32_t
+__ReadModeCalls(
+    _In_ struct vali_display* display,
+    _In_ oserr_t              expected)
+{
+    uint32_t awaits = g_displayMesa.Awaits;
+
+    assert(vali_display_read_mode(display, __After(__ANSWER_NS)) == expected);
+    return g_displayMesa.Awaits - awaits;
+}
+
+/** The display has the size of the window mode and a refresh rate. */
+static void
+__ExpectRate(
+    _In_ const struct vali_display* display,
+    _In_ uint32_t                   refreshRate)
+{
+    struct vali_display_mode mode;
+
+    vali_display_get_mode(display, &mode);
+    assert(mode.width == 64 && mode.height == 32 && mode.refresh_mhz == refreshRate);
+}
+
+/**
+ * The monitor prefers a mode that is not the first of the list. The display takes it at
+ * the open and when it reads the list again, with its index and the number of the list.
+ */
+static void
+__TestPreferredMode(void)
+{
+    struct DisplayTestFixture      fixture;
+    struct vali_display*           display;
+    struct vali_display_image_info info;
+    struct __Retry                 retry = { 0 };
+    struct __Applied               applied;
+    uint32_t                       image;
+
+    __Start(&fixture, "mesa-preferred");
+    __ChangeList(&fixture, g_windowMode, g_preferredRate);
+    display = __Open(&fixture);
+    // get_device, open, get_output and get_mode of both modes.
+    assert(g_displayMesa.Awaits == 5);
+    __ExpectRate(display, 50000);
+    image = __Create(display, &info);
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Calls == 1);
+    assert(DisplayTestBackendNewest(&fixture.Backend, 0)->ModeIndex == 1);
+    __TakeList(&fixture, NULL);
+
+    // No mode is preferred: every mode is read once, and mode 0 is taken.
+    __ChangeList(&fixture, g_windowMode, g_otherRate);
+    assert(__ReadModeCalls(display, OS_EOK) == 3);
+    __ExpectRate(display, 60000);
+
+    __ChangeList(&fixture, g_windowMode, g_preferredRate);
+    assert(__ReadModeCalls(display, OS_EOK) == 3);
+    __ExpectRate(display, 50000);
+    applied = __ApplyWatched(display, image, __ANSWER_NS, &retry);
+    assert(applied.Status == OS_EOK && applied.Calls == 1);
+    assert(DisplayTestBackendNewest(&fixture.Backend, 0)->ModeIndex == 1);
+    __TakeList(&fixture, NULL);
+
+    // The search ends at the preferred mode.
+    __ChangeList(&fixture, g_preferredRate, g_windowMode);
+    assert(__ReadModeCalls(display, OS_EOK) == 2);
+    __ExpectRate(display, 50000);
+
+    // The preferred mode is no usable mode. The display keeps the mode it had.
+    __ChangeList(&fixture, g_windowMode, g_preferredRate);
+    fixture.Backend.Modes[0][1].RefreshRate = 0;
+    assert(__ReadModeCalls(display, OS_EPROTOCOL) == 3);
+    __ExpectRate(display, 50000);
+    assert(g_v3dValiLogErrors == 1);
 
     __Close(&fixture, display);
     __Stop(&fixture);
@@ -1402,7 +1872,16 @@ main(void)
     __TestCloseDeadline();
     __TestCloseFails();
     __TestReleaseDropsEvents();
+    __TestApplyBusyOnce();
+    __TestApplyBusyForAWhile();
+    __TestApplyBusyUntilDeadline();
+    __TestApplyOtherFailure();
     __TestListChanged();
+    __TestListWithoutMode();
+    __TestListChangedTwice();
+    __TestListChangedWhileBusy();
+    __TestReadModeAgain();
+    __TestPreferredMode();
     puts("display mesa client: open, images, attach, presents, events, lost replies, deadlines and close passed");
     return 0;
 }

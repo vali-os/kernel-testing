@@ -76,8 +76,9 @@ struct DisplayModesImage {
  * ReadMode: Reads one mode of output 0 (get_mode).
  * MakeImage: Creates an image of a size in a free slot and maps it. A failure leaves
  *            the slot free.
- * Apply: Shows the image of a slot in a mode (apply_state). The answer is the
- *        status of the display module.
+ * Apply: Shows the image of a slot in a mode (apply_state), which has the refresh rate
+ *        given. Tries again while an earlier list is not taken yet (apply.h). The answer
+ *        is the status of the display module, or OS_ETIMEOUT.
  * WaitShown: Waits for the presented event of the last image that was applied.
  *            OS_ETIMEOUT when it did not come.
  * DropImage: Releases the image of a slot and its mapping, and frees the slot. The
@@ -100,7 +101,8 @@ struct DisplayModesCalls {
     oserr_t (*Apply)(
         _In_ void*    context,
         _In_ uint32_t slot,
-        _In_ uint32_t mode);
+        _In_ uint32_t mode,
+        _In_ uint32_t refreshMillihertz);
     oserr_t (*WaitShown)(
         _In_ void*    context,
         _In_ uint32_t slot);

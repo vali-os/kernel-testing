@@ -184,6 +184,7 @@ struct Call {
     bool         IsText;     // A refused call writes the empty text of the service.
     size_t       ResultAt;   // Offset of the result in the answer.
     int          Logs;       // Log lines of a failed call.
+    oserr_t      CallError;  // The error of a failed call, when it is not OS_EUNKNOWN.
 };
 
 #define FILED(name, ...)    { #name, __Run##name, 0, ASYNC, OS_EPROTOCOL, OS_EOK, __VA_ARGS__ }
@@ -205,8 +206,11 @@ static const struct Call g_calls[] = {
     { "ProcessTerminate", __RunProcessTerminate, 0, 0, OS_EUNKNOWN, OS_EOK, 0 },
     OTHERS(ProcessTickBase, sizeof(clock_t)), OTHERS(ProcessName, 1, true),
     OTHERS(ProcessAssemblyDirectory, 1, true), OTHERS(ProcessWorkingDirectory, 1, true),
-    OTHERS(ProcessSetWorkingDirectory, 0), OTHERS(LibraryLookup, 0), OTHERS(UsbResetPeriodic, 0),
-    OTHERS(UsbDequeuePeriodic, 0), OTHERS(LibraryLoad, 0),
+    OTHERS(ProcessSetWorkingDirectory, 0), OTHERS(LibraryLookup, 0),
+    // The wait with a time limit in libusb does not look at the status of the call. The
+    // answer that cannot be read shows the failure.
+    OTHERS(UsbResetPeriodic, 0, false, 0, 0, OS_EPROTOCOL),
+    OTHERS(UsbDequeuePeriodic, 0, false, 0, 0, OS_EPROTOCOL), OTHERS(LibraryLoad, 0),
     { "LibraryUnload", __RunLibraryUnload, 1, ASYNC, OS_EUNKNOWN, OS_EOK, 0 },
     // An answer of zeros names no module.
     { "Unwind", __RunUnwind, 0, 0, OS_EUNKNOWN, OS_ENOENT, 0, false, 0, 1 },
@@ -278,6 +282,8 @@ __TestFailures(const struct Call* call)
         oserr = __Run(call, kinds[i].Kind, NULL, 0);
         if (kinds[i].Kind == ANSWER_SEND_FAILS) {
             expected = call->SendError;
+        } else if (kinds[i].Kind == ANSWER_CALL_FAILS && call->CallError != OS_EOK) {
+            expected = call->CallError;
         } else {
             expected = kinds[i].Kind == ANSWER_SHORT ? OS_EPROTOCOL : OS_EUNKNOWN;
         }

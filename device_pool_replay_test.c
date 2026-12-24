@@ -26,6 +26,8 @@
  * - The old picture is freed after a number of new images. This number is what
  *   decides whether the largest image always finds room, see main.
  * - The blocks of the other drivers are in place for the whole time.
+ * - The console image of the system log (services/syslogd) is made after them,
+ *   before the first window, and is kept while a window is on the screen.
  */
 
 #include <component/memory.h>
@@ -48,6 +50,8 @@
 #define TEST_RANDOM_ROUNDS 20000U
 #define TEST_RANDOM_SEED   0x20261223U
 #define TEST_SD_CHUNKS     4U
+// What the pool is sized to leave for the other drivers.
+#define TEST_DRIVER_BYTES  (16U * 1024U * 1024U)
 
 struct __ImageSize {
     const char* Name;
@@ -80,6 +84,7 @@ struct __Pool {
     void*                         Storage;
     size_t                        Length;
     struct SystemMemoryAllocation Drivers[TEST_DRIVER_BLOCK_COUNT];
+    struct SystemMemoryAllocation Console;
     struct SystemMemoryAllocation Chunks[TEST_SD_CHUNKS];
     struct SystemMemoryAllocation Images[TEST_WINDOW_IMAGES];
     struct SystemMemoryAllocation Old;
@@ -143,7 +148,8 @@ __Take(
     return SystemMemoryAllocateDevice(&pool->Memory, length, TEST_PAGE_SIZE, 0, allocation);
 }
 
-// Put the allocator in its state after a boot, with the driver blocks taken.
+// Put the allocator in its state after a boot, with the driver blocks and the
+// console image taken.
 static void
 __PoolBoot(
     struct __Pool* pool,
@@ -161,6 +167,7 @@ __PoolBoot(
     for (size_t i = 0; i < TEST_DRIVER_BLOCK_COUNT; i++) {
         assert(__Take(pool, g_driverBlocks[i], &pool->Drivers[i]) == OS_EOK);
     }
+    assert(__Take(pool, g_sizes[TEST_SIZE_1080P].Bytes, &pool->Console) == OS_EOK);
 }
 
 static void
@@ -185,6 +192,7 @@ __PoolEnd(
     for (size_t i = 0; i < TEST_DRIVER_BLOCK_COUNT; i++) {
         assert(SystemMemoryReleaseAllocation(&pool->Drivers[i]) == OS_EOK);
     }
+    assert(SystemMemoryReleaseAllocation(&pool->Console) == OS_EOK);
     assert(pool->Memory.DeviceMemory.Stack.index == 1);
     assert(MemoryStackFreeBlockCount(&pool->Memory.DeviceMemory.Stack) == pool->Length / TEST_PAGE_SIZE);
     free(pool->Storage);
@@ -326,6 +334,11 @@ __PrintLayout(
             (lowest == NULL || pool->Old.PhysicalBase < lowest->PhysicalBase)) {
             lowest = &pool->Old;
             name = "picture on the screen";
+        }
+        if (pool->Console.PhysicalBase >= next &&
+            (lowest == NULL || pool->Console.PhysicalBase < lowest->PhysicalBase)) {
+            lowest = &pool->Console;
+            name = "console image";
         }
         for (size_t i = 0; i < TEST_DRIVER_BLOCK_COUNT; i++) {
             const struct SystemMemoryAllocation* block = &pool->Drivers[i];
@@ -491,7 +504,10 @@ __RunRandomOrder(
 }
 
 // The pool a board gets that has no free region of the full size. A window of
-// 1920x1080 can be made again in it. Of 3840x2160 only one image fits.
+// 1920x1080 can be made again in it when the old picture is freed before the
+// fourth new image, which is the rule for clients (see main). With the console
+// image there is no room for the old picture next to four new ones. Of
+// 3840x2160 only one image fits.
 static void
 __TestSmallPool(void)
 {
@@ -500,9 +516,11 @@ __TestSmallPool(void)
     __PoolBoot(&pool, TEST_SMALL_POOL_SIZE);
     assert(__MakeWindow(&pool, TEST_SIZE_1080P, TEST_NO_IMAGE, TEST_WINDOW_IMAGES) == TEST_WINDOW_IMAGES);
     for (unsigned int round = 0; round < 64; round++) {
-        assert(__MakeWindow(&pool, TEST_SIZE_1080P, round % TEST_WINDOW_IMAGES, TEST_WINDOW_IMAGES) ==
+        assert(__MakeWindow(&pool, TEST_SIZE_1080P, round % TEST_WINDOW_IMAGES, TEST_WINDOW_IMAGES - 1) ==
                TEST_WINDOW_IMAGES);
     }
+    assert(__MakeWindow(&pool, TEST_SIZE_1080P, 0, TEST_WINDOW_IMAGES) == TEST_WINDOW_IMAGES - 1);
+    assert(SystemMemoryReleaseAllocation(&pool.Old) == OS_EOK);
     __FreeImages(&pool);
     assert(__MakeWindow(&pool, TEST_SIZE_4K, TEST_NO_IMAGE, TEST_WINDOW_IMAGES) == 1);
     __PoolEnd(&pool);
@@ -513,6 +531,11 @@ main(void)
 {
     const unsigned int    allSizes = (1U << TEST_SIZE_COUNT) - 1;
     struct __SearchResult result;
+
+    // Five of the largest images, the console image and the memory for the other
+    // drivers fit next to each other.
+    assert(TEST_POOL_SIZE >= (TEST_WINDOW_IMAGES + 1U) * g_sizes[TEST_SIZE_4K].Bytes +
+           g_sizes[TEST_SIZE_1080P].Bytes + TEST_DRIVER_BYTES);
 
     // Windows that never change their size always find room for all four new
     // images next to the old picture.
@@ -544,7 +567,7 @@ main(void)
     // window until it is made current again or destroyed. If that buffer is
     // the old picture, its memory stays taken although the display let go of
     // it. If it is another buffer, it is a sixth image, and six 3840x2160
-    // images do not fit in 176 MiB.
+    // images do not fit in 184 MiB.
     result = __SearchEveryOrder(allSizes, TEST_WINDOW_IMAGES);
     assert(result.Failures != 0 && result.ShortestWindows == 3);
     assert(__RunRandomOrder(TEST_WINDOW_IMAGES) != 0);

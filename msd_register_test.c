@@ -95,6 +95,14 @@ spinlock_release(
     (void)lock;
 }
 
+// Every case runs in one job, so nothing waits for the lock or for a change.
+void usched_mtx_init(struct usched_mtx* mutex, int type) { (void)mutex; (void)type; }
+void usched_mtx_lock(struct usched_mtx* mutex) { CHECK(mutex == &g_lock); }
+void usched_mtx_unlock(struct usched_mtx* mutex) { CHECK(mutex == &g_lock); }
+void usched_cnd_init(struct usched_cnd* condition) { (void)condition; }
+void usched_cnd_notify_all(struct usched_cnd* condition) { CHECK(condition == &g_changed); }
+void usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* mutex) { CHECK(!"a wait that nobody ends"); }
+
 void
 OSSysLogWrite(
     _In_ enum OSSysLogLevel level,
@@ -378,15 +386,15 @@ __AddDisk(void)
     sysDevice.content_type = SYS_DEVICE_CONTENT_USB;
     sysDevice.content.usb.id = TEST_DEVICE_ID;
     ctt_driver_register_device_invocation(NULL, &sysDevice);
-    msdDevice = MsdDeviceGet(TEST_DEVICE_ID);
+    msdDevice = __FindDevice(TEST_DEVICE_ID);
     CHECK(msdDevice != NULL);
 
     return msdDevice;
 }
 
 // A new disk must be listed before filed is asked to register it, so the stat
-// query that filed sends right after its answer finds the disk. A detached
-// device (MSDDeviceDestroy) is gone for filed.
+// query that filed sends right after its answer finds the disk. A removed
+// device is gone for filed. testing/msd_removal_test.c has the other removals.
 static void
 __TestStatDuringRegister(void)
 {
@@ -403,15 +411,11 @@ __TestStatDuringRegister(void)
     CHECK(g_statDescriptor.geometry.sector_size == 512);
     CHECK(g_logCount == 0);
 
-    // The driver cannot let go of a device on request yet (stage V5).
-    CHECK(OnDeviceRemove(TEST_DEVICE_ID, DeviceRemoveGone) == OS_ENOTSUPPORTED);
-    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == msdDevice && g_unregisterCount == 0);
-
-    list_remove(&g_devices, &msdDevice->Header);
-    CHECK(MSDDeviceDestroy(msdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE) == OS_EOK);
+    CHECK(__FindDevice(TEST_DEVICE_ID) == msdDevice && g_unregisterCount == 0);
+    CHECK(OnDeviceRemove(TEST_DEVICE_ID, DeviceRemoveGone) == OS_EOK);
     CHECK(g_unregisterCount == 1 && g_abandonCount == 1);
     CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
-    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
+    CHECK(__FindDevice(TEST_DEVICE_ID) == NULL);
 }
 
 // The driver unloads with the device still attached: filed may still flush
@@ -425,7 +429,7 @@ __TestUnload(void)
     OnUnload();
     CHECK(g_unregisterCount == unregisterCount + 1);
     CHECK(g_unregisterReason == SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
-    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL && g_usbCleanups == 1);
+    CHECK(__FindDevice(TEST_DEVICE_ID) == NULL && g_usbCleanups == 1);
 }
 
 // A device description that cannot be read is rejected and logged, and
@@ -445,7 +449,7 @@ __TestUnreadableDevice(void)
 
     CHECK(g_registerCount == registerCount);
     CHECK(g_logCount == logCount + 1);
-    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
+    CHECK(__FindDevice(TEST_DEVICE_ID) == NULL);
 }
 
 // A disk that does not start, or a drive without a medium, is freed without
@@ -469,7 +473,7 @@ __TestStartFailed(void)
         sysDevice.content.usb.id = TEST_DEVICE_ID;
         ctt_driver_register_device_invocation(NULL, &sysDevice);
 
-        CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL);
+        CHECK(__FindDevice(TEST_DEVICE_ID) == NULL);
         CHECK(g_registerCount == registerCount && g_unregisterCount == unregisterCount);
         CHECK(g_logCount == logCount);
     }
@@ -482,19 +486,19 @@ __TestStartFailed(void)
 static void
 __TestRegisterTimeout(void)
 {
-    MSDDevice_t* msdDevice;
-    int          logCount = g_logCount;
-    int          abandonCount = g_abandonCount;
+    int logCount = g_logCount;
+    int abandonCount = g_abandonCount;
 
     g_registerWaitError = ETIMEDOUT;
-    msdDevice = __AddDisk();
+    (void)__AddDisk();
     g_registerWaitError = 0;
     CHECK(g_registerWaitLimit == 10000);
     CHECK(g_logCount == logCount + 1 && g_abandonCount == abandonCount + 1);
     CHECK(strstr(g_lastLog, "filed did not answer the register request of device 7 within 10 seconds") != NULL);
 
-    list_remove(&g_devices, &msdDevice->Header);
-    CHECK(MSDDeviceDestroy(msdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE) == OS_EOK);
+    // filed may list the disk later, so it is unregistered as well.
+    CHECK(OnDeviceRemove(TEST_DEVICE_ID, DeviceRemoveGone) == OS_EOK);
+    CHECK(g_abandonCount == abandonCount + 2);
 }
 
 // A configuration descriptor that cannot be read ends the creation with one
@@ -513,7 +517,7 @@ __TestConfigurationFailed(void)
     ctt_driver_register_device_invocation(NULL, &sysDevice);
     g_configurationResult = USBTRANSFERCODE_SUCCESS;
 
-    CHECK(MsdDeviceGet(TEST_DEVICE_ID) == NULL && g_registerCount == registerCount);
+    CHECK(__FindDevice(TEST_DEVICE_ID) == NULL && g_registerCount == registerCount);
     CHECK(g_logCount == logCount + 1);
     CHECK(strstr(g_lastLog, "MSD device 7: failed to read the configuration descriptor") != NULL);
 }
@@ -528,6 +532,6 @@ main(void)
     __TestConfigurationFailed();
     __TestUnload();
     puts("MSD registration: disk is listed before filed's stat query, unreadable device rejected, a disk that "
-         "does not start freed quietly, unregister reasons for a detached device and an unload");
+         "does not start freed quietly, unregister reasons for a removed device and an unload");
     return 0;
 }

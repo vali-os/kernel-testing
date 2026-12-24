@@ -296,6 +296,7 @@ __Receive(
 {
     (void)data;
     g_displayMesa.Receives++;
+    g_displayMesa.ReceiveDeadline = deadline;
     if (g_displayMesa.OnReceive != NULL) {
         g_displayMesa.OnReceive(g_displayMesa.Fixture, g_displayMesa.OnReceiveContext);
     }

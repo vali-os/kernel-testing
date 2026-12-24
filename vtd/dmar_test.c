@@ -33,6 +33,7 @@
  */
 
 #include "../../kernel/arch/x86/iommu/dmar.h"
+#include <dma/iommu/backend.h>
 #include <firmware/acpi/tables.h>
 #include <log.h>
 #include <assert.h>
@@ -343,12 +344,15 @@ TestDecode(
 static void
 TestExpectEmpty(void)
 {
-    uint32_t index = UINT32_MAX;
-    uint32_t count = UINT32_MAX;
+    DMAIOMMUReservedRange_t range;
+    uint32_t                index = UINT32_MAX;
+    uint32_t                count = UINT32_MAX;
 
     assert(memcmp(&g_catalogue, &g_empty, sizeof(g_catalogue)) == 0);
     assert(g_catalogue.State == X86DmarCatalogueEmpty);
     assert(X86DmarFindUnit(&g_catalogue, 0, 0, STEPS({ 0, 0 }), &index) == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(&g_catalogue, 0, 0, STEPS({ 0, 0 }), &range, 1, &count) == OS_EINVALPARAMS);
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 0, 0) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(&g_catalogue, 0, &count) == OS_EINVALPARAMS);
     assert(X86DmarCountNamespaceDevices(&g_catalogue, 0, &count) == OS_EINVALPARAMS);
     assert(index == UINT32_MAX && count == UINT32_MAX);
@@ -503,6 +507,42 @@ TestExpectReservedCount(
 
     assert(X86DmarCountReservedMemory(&g_catalogue, unitIndex, &count) == OS_EOK);
     assert(count == expected);
+}
+
+// Expects the reserved memory entries of the given device, by their index in
+// the catalogue. The output has room for exactly that many ranges and is filled
+// first, so a write past them stops the test.
+static void
+TestExpectReservedOf(
+    uint16_t                 segment,
+    uint8_t                  bus,
+    const X86DmarPathStep_t* path,
+    uint32_t                 steps,
+    uint32_t                 expectedCount,
+    const uint32_t*          expected)
+{
+    DMAIOMMUReservedRange_t* ranges = malloc(expectedCount == 0 ? 1 : expectedCount * sizeof(*ranges));
+    uint32_t                 count = UINT32_MAX;
+
+    assert(ranges != NULL);
+    TestResetLogs();
+    assert(X86DmarFindReservedMemory(&g_catalogue, segment, bus, path, steps, ranges, expectedCount, &count)
+           == OS_EOK);
+    assert(count == expectedCount);
+    for (uint32_t i = 0; i < count; i++) {
+        assert(ranges[i].First == g_catalogue.ReservedMemory[expected[i]].Base);
+        assert(ranges[i].Last == g_catalogue.ReservedMemory[expected[i]].End);
+    }
+
+    // One range less does not fit. The count stays as it was.
+    if (expectedCount != 0) {
+        count = UINT32_MAX;
+        assert(X86DmarFindReservedMemory(&g_catalogue, segment, bus, path, steps, ranges, expectedCount - 1, &count)
+               == OS_ENOTSUPPORTED);
+        assert(count == UINT32_MAX);
+    }
+    assert(g_logs[OSSYSLOGLEVEL_ERROR] == 0 && g_logs[OSSYSLOGLEVEL_WARNING] == 0);
+    free(ranges);
 }
 
 static void
@@ -767,13 +807,88 @@ TestNamespaceCount(void)
     TestExpectNamespaceCount(2, 0);
 }
 
-// The calls refuse missing pointers, an empty path, a unit index past the
-// units and a catalogue that is not decoded.
+// The number and the list of catalogue indices of TestExpectReservedOf.
+#define ENTRIES(...) (uint32_t)(sizeof((const uint32_t[]){ __VA_ARGS__ }) / sizeof(uint32_t)), \
+    (const uint32_t[]){ __VA_ARGS__ }
+#define NO_ENTRIES 0, NULL
+
+// The reserved memory of one device. The table has:
+// Reserved memory 0, segment 0: the endpoint 14.0.
+// Reserved memory 1, segment 0: the endpoint 1a.0, then the bridge 1c.0.
+// Reserved memory 2, segment 1: the endpoint 14.0.
+// Reserved memory 3, segment 0: the endpoint 14.0 twice, with the range of 0.
+// Reserved memory 4, segment 0: an I/O APIC with the path 14.0, and the endpoint
+//   01.0 below the bridge 1c.0.
+// Reserved memory 5, segment 0: the endpoint 14.0 on bus 1.
+static void
+TestReservedOfDevice(void)
+{
+    TestBegin(47, 0);
+    TestAddUnit(X86_DMAR_UNIT_INCLUDE_PCI_ALL, 0, 0, 0xFED90000ULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x02, 0));
+    TestAddUnit(0, 0, 0, 0xFED91000ULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x1a, 0));
+    TestAddReserved(0, 0x7C000000ULL, 0x7C7FFFFFULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x14, 0));
+    TestAddReserved(0, 0x1000ULL, 0x1FFFULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x1a, 0));
+    TestAddDevice(TEST_BRIDGE, 0, 0, PATH(0x1c, 0));
+    TestAddReserved(1, 0x3000ULL, 0x3FFFULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x14, 0));
+    TestAddReserved(0, 0x7C000000ULL, 0x7C7FFFFFULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x14, 0));
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x14, 0));
+    TestAddReserved(0, 0x5000ULL, 0x5FFFULL);
+    TestAddDevice(TEST_IOAPIC, 0, 0, PATH(0x14, 0));
+    TestAddDevice(TEST_ENDPOINT, 0, 0, PATH(0x1c, 0, 0x01, 0));
+    TestAddReserved(0, 0x6000ULL, 0x6FFFULL);
+    TestAddDevice(TEST_ENDPOINT, 0, 1, PATH(0x14, 0));
+    TestDecodeTable();
+
+    // An endpoint entry names its own function only. Two entries with the same
+    // range are both listed, and an entry that names it twice is listed once.
+    TestExpectReservedOf(0, 0, STEPS({ 0x14, 0 }), ENTRIES(0, 3));
+    TestExpectReservedOf(0, 0, STEPS({ 0x1a, 0 }), ENTRIES(1));
+    TestExpectReservedOf(0, 1, STEPS({ 0x14, 0 }), ENTRIES(5));
+    TestExpectReservedOf(0, 0, STEPS({ 0x14, 1 }), NO_ENTRIES);
+    TestExpectReservedOf(0, 0, STEPS({ 0x15, 0 }), NO_ENTRIES);
+    TestExpectReservedOf(0, 0, STEPS({ 0x14, 0 }, { 0x00, 0 }), NO_ENTRIES);
+    TestExpectReservedOf(0, 0, STEPS({ 0x1a, 0 }, { 0x00, 0 }), NO_ENTRIES);
+    TestExpectReservedOf(0, 2, STEPS({ 0x14, 0 }), NO_ENTRIES);
+
+    // A bridge entry names the bridge and everything below it.
+    TestExpectReservedOf(0, 0, STEPS({ 0x1c, 0 }), ENTRIES(1));
+    TestExpectReservedOf(0, 0, STEPS({ 0x1c, 0 }, { 0x00, 0 }), ENTRIES(1));
+    TestExpectReservedOf(0, 0, STEPS({ 0x1c, 0 }, { 0x01, 0 }), ENTRIES(1, 4));
+    TestExpectReservedOf(0, 0, STEPS({ 0x1c, 0 }, { 0x01, 0 }, { 0x07, 3 }), ENTRIES(1));
+    TestExpectReservedOf(0, 0, STEPS({ 0x1c, 1 }, { 0x01, 0 }), NO_ENTRIES);
+
+    // Each segment has its own entries.
+    TestExpectReservedOf(1, 0, STEPS({ 0x14, 0 }), ENTRIES(2));
+    TestExpectReservedOf(1, 0, STEPS({ 0x1c, 0 }), NO_ENTRIES);
+    TestExpectReservedOf(2, 0, STEPS({ 0x14, 0 }), NO_ENTRIES);
+
+    // Which unit an entry belongs to. Entry 1 names a device of both units, and
+    // no unit serves segment 1.
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 0, 0) == OS_EOK);
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 0, 1) == OS_ENOENT);
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 1, 0) == OS_EOK);
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 1, 1) == OS_EOK);
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 2, 0) == OS_ENOENT);
+    assert(X86DmarMatchReservedMemory(&g_catalogue, 5, 0) == OS_EOK);
+    assert(g_logs[OSSYSLOGLEVEL_ERROR] == 0);
+    TestExpectReservedCount(0, 5);
+    TestExpectReservedCount(1, 1);
+}
+
+// The calls refuse missing pointers, an empty path, an index past the units or
+// the reserved memory entries, and a catalogue that is not decoded.
 static void
 TestArguments(void)
 {
-    X86DmarCatalogue_t* catalogue = &g_catalogue;
-    uint32_t            value = UINT32_MAX;
+    X86DmarCatalogue_t*     catalogue = &g_catalogue;
+    DMAIOMMUReservedRange_t range;
+    uint32_t                value = UINT32_MAX;
 
     TestResetLogs();
     assert(X86DmarDecode(g_q35Table, sizeof(g_q35Table), NULL) == OS_EINVALPARAMS);
@@ -787,6 +902,14 @@ TestArguments(void)
     assert(X86DmarFindUnit(catalogue, 0, 0, STEPS({ 0x1f, 2 }), NULL) == OS_EINVALPARAMS);
     assert(X86DmarFindUnit(catalogue, 0, 0, (const X86DmarPathStep_t[]){ { 0x1f, 2 } }, 0, &value)
            == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(NULL, 0, 0, STEPS({ 0x1f, 2 }), &range, 1, &value) == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(catalogue, 0, 0, NULL, 1, &range, 1, &value) == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(catalogue, 0, 0, (const X86DmarPathStep_t[]){ { 0x1f, 2 } }, 0, &range, 1,
+                                     &value) == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(catalogue, 0, 0, STEPS({ 0x1f, 2 }), NULL, 1, &value) == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(catalogue, 0, 0, STEPS({ 0x1f, 2 }), &range, 1, NULL) == OS_EINVALPARAMS);
+    assert(X86DmarMatchReservedMemory(NULL, 0, 0) == OS_EINVALPARAMS);
+    assert(X86DmarMatchReservedMemory(catalogue, 0, 0) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(NULL, 0, &value) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(catalogue, 0, NULL) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(catalogue, 1, &value) == OS_EINVALPARAMS);
@@ -798,9 +921,16 @@ TestArguments(void)
     // A catalogue that holds units but is not marked decoded is refused.
     catalogue->State = X86DmarCatalogueEmpty;
     assert(X86DmarFindUnit(catalogue, 0, 0, STEPS({ 0x1f, 2 }), &value) == OS_EINVALPARAMS);
+    assert(X86DmarFindReservedMemory(catalogue, 0, 0, STEPS({ 0x1f, 2 }), &range, 1, &value) == OS_EINVALPARAMS);
+    catalogue->ReservedMemoryCount = 1;
+    assert(X86DmarMatchReservedMemory(catalogue, 0, 0) == OS_EINVALPARAMS);
     assert(X86DmarCountReservedMemory(catalogue, 0, &value) == OS_EINVALPARAMS);
     assert(X86DmarCountNamespaceDevices(catalogue, 0, &value) == OS_EINVALPARAMS);
     assert(value == UINT32_MAX);
+
+    // An entry that is there, with a unit index past the units.
+    catalogue->State = X86DmarCatalogueDecoded;
+    assert(X86DmarMatchReservedMemory(catalogue, 0, 1) == OS_EINVALPARAMS);
     assert(g_logs[OSSYSLOGLEVEL_ERROR] == 0);
 }
 
@@ -1345,6 +1475,7 @@ main(void)
     TestRead();
     TestMixed();
     TestNamespaceCount();
+    TestReservedOfDevice();
     TestHeaderRefusals();
     TestEntryRefusals();
     TestDeviceRefusals();

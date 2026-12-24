@@ -1,6 +1,6 @@
 """Build an SD test program and a test image that starts it.
 
-Seven test programs can go into an image, chosen with --program:
+Nine test programs can go into an image, chosen with --program:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -60,6 +60,10 @@ Seven test programs can go into an image, chosen with --program:
   writes a file to a directory, flushes it, reads it back and compares it.
   testing/interrupt_qemu_test.py --disk-after-exit builds it with its own
   image, next to the EDU self-test driver.
+- netthroughput: the network throughput test in testing/target/netthroughput.
+  It sends and receives UDP datagrams with testing/net/throughput_peer.py,
+  which runs on a Linux machine in the same network and finds the guest by its
+  broadcast. It takes no arguments.
 
 The programs are never part of the normal build or install tree. This script
 builds the chosen one against a configured and built OS build directory, puts
@@ -193,6 +197,8 @@ PROGRAMS = {
     # "hotplug", which asks for the HDMI cable to be pulled and put back
     # (testing/target/displaytest/README.md).
     # The GPU part uses the calls and the render list of the V3D board test.
+    # The search for the drivers and the display session are shared with
+    # gleswindow (testing/target/displayclient).
     # The session-end mode gets the child_exited event of processd, so the
     # program builds the client of the process contract, and it gives its
     # child display-control, which needs grant-control, so its image holds
@@ -200,7 +206,8 @@ PROGRAMS = {
     # no capability, so that mode keeps displaytest.yaml.
     'displaytest': Program('displaytest', ('../v3dtest/test_run.c', '../v3dtest/test_calls.c',
                                            '../v3dtest/test_views.c', '../v3dtest/render_list.c',
-                                           'gpu_present.c', 'session_end.c', 'graphics_end.c', 'modes.c',
+                                           '../displayclient/device_search.c', '../displayclient/display_session.c',
+                                           'gpu_present.c', 'session_end.c', 'graphics_end.c', 'apply.c', 'modes.c',
                                            'hotplug.c', 'displaytest.c'),
                            'DISPLAYTEST_ARGUMENTS',
                            protocol_sources=('ctt_display_service_client.c', 'ctt_graphics_service_client.c',
@@ -210,6 +217,9 @@ PROGRAMS = {
     # testing/interrupt_qemu_test.py --disk-after-exit builds it. Its argument
     # line is "<seconds> <mib> <directory>".
     'disktouch': Program('disktouch', ('disktouch.c',), 'DISKTOUCH_ARGUMENTS'),
+    # The guest of the network throughput test. It takes no arguments: the peer
+    # (testing/net/throughput_peer.py) tells it over the network what to run.
+    'netthroughput': Program('netthroughput', ('message.c', 'netthroughput.c')),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
 

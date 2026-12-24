@@ -9,6 +9,8 @@ enable_testing()
 get_filename_component(VALI_ROOT ../.. ABSOLUTE)
 set(DISPLAY_HARNESS ${VALI_ROOT}/testing/graphics/display)
 set(PROGRAM_DIR ${VALI_ROOT}/testing/target/gleswindow CACHE PATH "Sources of gleswindow")
+set(DISPLAY_CLIENT_DIR ${VALI_ROOT}/testing/target/displayclient CACHE PATH
+    "Display session code of the board test programs")
 
 # The harness of display-common: the service with its test backend, the real
 # display client of Mesa and the generated contract. Its own tests are not
@@ -116,17 +118,24 @@ add_executable(egl-window-platform-test platform_test.c)
 target_link_libraries(egl-window-platform-test PRIVATE egl-window-machine)
 add_test(NAME egl-window-platform COMMAND egl-window-platform-test)
 
-# The board program on the same machine, with a stand-in for GLES 2.
-add_executable(egl-window-program-test program_test.c gl_standin.c
-    ${PROGRAM_DIR}/gleswindow.c ${PROGRAM_DIR}/window_scene.c)
-target_include_directories(egl-window-program-test PRIVATE ${PROGRAM_DIR})
+# The board program on the same machine, with a stand-in for GLES 2. Its display session
+# is the real code. display_host.c stands in for deviced and the IPC client.
+add_executable(egl-window-program-test program_test.c gl_standin.c display_host.c
+    ${PROGRAM_DIR}/gleswindow.c ${PROGRAM_DIR}/window_scene.c ${PROGRAM_DIR}/display_mode.c
+    ${DISPLAY_CLIENT_DIR}/display_session.c)
+target_include_directories(egl-window-program-test PRIVATE ${PROGRAM_DIR} ${DISPLAY_CLIENT_DIR})
 target_link_libraries(egl-window-program-test PRIVATE egl-window-machine m)
+# internal/_utils.h declares GetGrachtClient.
+target_compile_options(egl-window-program-test PRIVATE -idirafter ${VALI_ROOT}/librt/libc/include)
+target_link_options(egl-window-program-test PRIVATE
+    -Wl,--wrap=gracht_client_await_timeout -Wl,--wrap=GlesWindowReadMode)
 add_test(NAME egl-window-program COMMAND egl-window-program-test)
 
 # Drawing full pictures pixel by pixel takes most of the time of this test.
 set_source_files_properties(gl_standin.c PROPERTIES COMPILE_OPTIONS "-O2")
 
-set_tests_properties(egl-window-platform egl-window-program PROPERTIES TIMEOUT 300)
+# The program test draws many full pictures and takes over two minutes on a busy host.
+set_tests_properties(egl-window-platform egl-window-program PROPERTIES TIMEOUT 600)
 foreach(TARGET egl-window-machine egl-window-platform-test egl-window-program-test)
     set_target_properties(${TARGET} PROPERTIES C_EXTENSIONS ON)
     target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Werror -UNDEBUG)

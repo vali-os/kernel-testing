@@ -481,6 +481,29 @@ static oserr_t __CreateWithRanges(uint64_t granule, uint32_t count, DMAIOMMURese
     return OS_EOK;
 }
 
+// The two limits of a unit are kept apart.
+static void __TestUnitLimits(void)
+{
+    const DMAIOMMUUnitConfig_t config = {
+        .Granularity = __GRANULE, .AddressLimit = 0xffffffffffffULL, .PhysicalLimit = 0x7fffffffffULL,
+        .CompletionTimeoutNs = __TIMEOUT
+    };
+    DMAIOMMUSim_t*  sim = __Simulator(__GRANULE, 1);
+    DMAIOMMUUnit_t* unit = NULL;
+    uint64_t        limit = 77;
+
+    // Creating a simulator leaves a full set of callbacks in g_originalOps.
+    assert(DMAIOMMUSimDestroy(&sim) == OS_EOK);
+    assert(DMAIOMMUUnitCreate(&config, &g_originalOps, NULL, &unit) == OS_EOK);
+    assert(DMAIOMMUUnitGetPhysicalLimit(NULL, &limit) == OS_EINVALPARAMS);
+    assert(DMAIOMMUUnitGetPhysicalLimit(unit, NULL) == OS_EINVALPARAMS);
+    assert(limit == 77);
+    assert(DMAIOMMUUnitGetPhysicalLimit(unit, &limit) == OS_EOK && limit == config.PhysicalLimit);
+    assert(DMAIOMMUUnitGetAddressLimit(unit, &limit) == OS_EOK && limit == config.AddressLimit);
+    assert(DMAIOMMUUnitDestroy(&unit) == OS_EOK);
+    __Clean();
+}
+
 // Each refused list breaks one rule only, so a missing check shows.
 static void __TestReservedRanges(void)
 {
@@ -1233,6 +1256,7 @@ int main(void)
 {
     __TestLayout();
     __TestValidation();
+    __TestUnitLimits();
     __TestReservedRanges();
     __TestHeapFailures();
     __TestDomainsAndTables();

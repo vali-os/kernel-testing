@@ -16,13 +16,14 @@
  *
  * Host test of the x86 unit list (kernel/arch/x86/iommu/units.c) and of the
  * x86 hooks that call it (components/iommu.c and components/acpi-pci.c). The
- * runner (units_test.py) builds this file twice, with and without
- * VALI_X86_IOMMU.
+ * runner (units_test.py) builds this file three times: without VALI_X86_IOMMU,
+ * with it, and with VALI_X86_IOMMU_RESERVED_MEMORY as well.
  *
  * Everything below the hooks is production code: the DMAR decoder, the VT-d
- * backend with the generic DMA unit, and the shared boot unit list. The fakes
- * of testing/iommu/boot_units_fakes.inc stand in for the iommu thread, so a
- * case decides when the units start.
+ * backend with the generic DMA unit, the shared boot unit list and the x86
+ * memory classifier with its saved memory map. The fakes of
+ * testing/iommu/boot_units_fakes.inc stand in for the iommu thread, so a case
+ * decides when the units start.
  *
  * The register model of model.h is one unit, at VTD_MODEL_REGISTER_BASE. Only
  * that unit can start. Cases with more units add plain register windows
@@ -32,6 +33,7 @@
  */
 
 #include "model.h"
+#include <arch/x86/memory-map.h>
 #include <firmware/acpi/tables.h>
 #include <log.h>
 #include <stdarg.h>
@@ -66,6 +68,7 @@
 #define TEST_UNIT      0
 #define TEST_RESERVED  1
 #define TEST_ENDPOINT  1
+#define TEST_BRIDGE    2
 #define TEST_NAMESPACE 5
 #define TEST_ALL       0x01U // The unit serves every device no other unit names.
 
@@ -89,6 +92,20 @@ static const uint8_t g_q35Table[] = {
     0x02, 0x08, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00, 0x05, 0x01,
     0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x1f, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x1f, 0x02,
     0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x1f, 0x03
+};
+
+// The memory map of the machine. RAM that the kernel hands out ends at
+// 0x7BFFFFFF, apart from one page at 0x7CA00000 between ranges of firmware. No
+// entry lists 0x7C900000 to 0x7C9FFFFF or anything from 0x7D000000 up to 4 GiB.
+static struct VBootMemoryEntry g_memoryMap[] = {
+    { .Type = VBootMemoryType_Available, .PhysicalBase = 0x0,          .Length = 0x9F000 },
+    { .Type = VBootMemoryType_Reserved,  .PhysicalBase = 0x9F000,      .Length = 0x1000 },
+    { .Type = VBootMemoryType_Available, .PhysicalBase = 0x100000,     .Length = 0x7BF00000 },
+    { .Type = VBootMemoryType_Reserved,  .PhysicalBase = 0x7C000000,   .Length = 0x800000 },
+    { .Type = VBootMemoryType_NVS,       .PhysicalBase = 0x7C800000,   .Length = 0x100000 },
+    { .Type = VBootMemoryType_Available, .PhysicalBase = 0x7CA00000,   .Length = 0x1000 },
+    { .Type = VBootMemoryType_Reserved,  .PhysicalBase = 0x7CA01000,   .Length = 0x5FF000 },
+    { .Type = VBootMemoryType_Available, .PhysicalBase = 0x100000000,  .Length = 0x80000000 },
 };
 
 // What the fake table reader answers, and the table a case builds.
@@ -281,18 +298,28 @@ TestTableUnit(
     g_tableLength += 16;
 }
 
-// Adds a reserved memory entry of one page.
+// Adds a reserved memory entry. last is the last byte of its range.
 static void
-TestTableReserved(
-    uint16_t segment)
+TestTableReservedRange(
+    uint16_t segment,
+    uint64_t first,
+    uint64_t last)
 {
     g_tableEntry = g_tableLength;
     TestPut(g_tableEntry, TEST_RESERVED, 2);
     TestPut(g_tableEntry + 2, 24, 2);
     TestPut(g_tableEntry + 6, segment, 2);
-    TestPut(g_tableEntry + 8, 0x7C000000ULL, 8);
-    TestPut(g_tableEntry + 16, 0x7C000FFFULL, 8);
+    TestPut(g_tableEntry + 8, first, 8);
+    TestPut(g_tableEntry + 16, last, 8);
     g_tableLength += 24;
+}
+
+// Adds a reserved memory entry of one page of firmware memory.
+static void
+TestTableReserved(
+    uint16_t segment)
+{
+    TestTableReservedRange(segment, 0x7C000000ULL, 0x7C000FFFULL);
 }
 
 // Adds a device entry of one path step on bus 0 to the last entry.
@@ -345,6 +372,13 @@ TestTableOneUnit(void)
 static void
 TestBegin(void)
 {
+    const struct VBoot boot = {
+        .Memory = { sizeof(g_memoryMap) / sizeof(g_memoryMap[0]), sizeof(g_memoryMap[0]), (uintptr_t)&g_memoryMap[0] }
+    };
+
+    // The kernel saves the memory map long before discovery.
+    g_lineCount = 0;
+    assert(X86MemoryMapSave(&boot) == OS_EOK);
     VTDModelBegin(false);
     __ResetStartFakes();
     memset(g_windows, 0, sizeof(g_windows));
@@ -628,7 +662,12 @@ TestStartRules(void)
         { 0,                      TEST_PRS, false, false, false, false, 0, "queue, interrupt remapping or protected" },
         { UINT32_MAX,             0,        false, false, false, false, 1, "its registers can't be read" },
         { 0,                      0,        false, true,  false, false, 1, "its registers can't be read" },
+#if defined(VALI_X86_IOMMU_RESERVED_MEMORY)
+        { 0,                      0,        false, false, true,  true,  0, "serves an ACPI namespace device" },
+#else
         { 0,                      0,        false, false, true,  false, 0, "reserved memory entry names a device" },
+        { 0,                      0,        false, false, true,  true,  0, "reserved memory entry names a device" },
+#endif
         { 0,                      0,        false, false, false, true,  0, "serves an ACPI namespace device" },
         { 0,                      0,        true,  false, false, false, 1, "the VT-d backend refused it" },
     };
@@ -1029,16 +1068,295 @@ TestNamespaceDevices(void)
 static void
 TestArguments(void)
 {
-    OSDmaRequester_t requester = { .Kind = DMA_REQUESTER_PCI, .PathLength = 1 };
-    DMAIOMMURoute_t  route;
+    OSDmaRequester_t        requester = { .Kind = DMA_REQUESTER_PCI, .PathLength = 1 };
+    DMAIOMMUReservedRange_t range;
+    DMAIOMMURoute_t         route;
+    uint32_t                count = 77;
 
     TestBegin();
     assert(X86IommuUnitsGetPciSegmentRoute(0, NULL) == OS_EINVALPARAMS);
     assert(X86IommuUnitsResolvePci(NULL, &route) == OS_EINVALPARAMS);
     assert(X86IommuUnitsResolvePci(&requester, NULL) == OS_EINVALPARAMS);
     assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "missing", "") == 3);
+    assert(X86IommuUnitsGetReservedMemory(NULL, &range, 1, &count) == OS_EINVALPARAMS);
+    assert(X86IommuUnitsGetReservedMemory(&requester, NULL, 1, &count) == OS_EINVALPARAMS);
+    assert(X86IommuUnitsGetReservedMemory(&requester, &range, 1, NULL) == OS_EINVALPARAMS);
+    assert(count == 77 && TestCountLines(OSSYSLOGLEVEL_ERROR, "missing", "") == 6);
     TestEnd();
 }
+
+// Asks the hook for the reserved memory of a function on bus 0, or of device 0
+// function 0 behind it when behindBridge is set. The list has room for one more
+// entry than capacity, which must stay as it was.
+static oserr_t
+TestGetReserved(
+    uint32_t                 segment,
+    uint8_t                  deviceFunction,
+    bool                     behindBridge,
+    DMAIOMMUReservedRange_t* ranges,
+    uint32_t                 capacity,
+    uint32_t*                countOut)
+{
+    OSDmaRequester_t requester = {
+        .Kind = DMA_REQUESTER_PCI, .Segment = segment, .Id = behindBridge ? 0x100U : deviceFunction,
+        .PathLength = behindBridge ? 2 : 1, .Path = { deviceFunction, 0 }
+    };
+    oserr_t          status;
+
+    *countOut = 77;
+    ranges[capacity].First = 0xA5A5;
+    status = ArchIommuGetReservedMemory(&requester, ranges, capacity, countOut);
+    assert(ranges[capacity].First == 0xA5A5);
+    assert(status == OS_EOK || *countOut == 77);
+    return status;
+}
+
+#if defined(VALI_X86_IOMMU_RESERVED_MEMORY)
+// Number of lines that say that an accepted range will be mapped.
+static uint32_t
+TestCountAccepted(
+    const char* range)
+{
+    return TestCountLines(OSSYSLOGLEVEL_DEBUG, "__LogReservedMemory: VT-d unit at", range);
+}
+
+// Reserved memory that can be mapped does not keep a unit back. The hook lists
+// the ranges of each function, and only those.
+static void
+TestReservedAccepted(void)
+{
+    DMAIOMMUReservedRange_t ranges[DMA_IOMMU_MAX_FIRMWARE_RANGES + 1];
+    OSDmaRequester_t        requester = {
+        .Kind = DMA_REQUESTER_PCI, .Id = 0xA0, .PathLength = 1, .Path = { 0xA0 }
+    };
+    uint32_t                count;
+
+    // 14.0 has firmware memory, and a range of Reserved, NVS and unlisted
+    // memory. The bridge 1c.0 has the reserved page below 0xA0000 and page 0,
+    // which the kernel never uses. 02.0 has unlisted memory on both sides of
+    // the interrupt addresses, and the last page below the address limit. The
+    // entry of segment 1 names RAM of the kernel, but no unit serves it.
+    TestBegin();
+    TestTableBegin();
+    TestTableUnit(TEST_ALL, 0, 0);
+    TestTableReservedRange(0, 0x7C000000ULL, 0x7C7FFFFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableReservedRange(0, 0x7C700000ULL, 0x7C9FFFFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableReservedRange(0, 0x9F000ULL, 0x9FFFFULL);
+    TestTableDevice(TEST_BRIDGE, 0x1C, 0);
+    TestTableReservedRange(0, 0x0ULL, 0xFFFULL);
+    TestTableDevice(TEST_BRIDGE, 0x1C, 0);
+    TestTableReservedRange(0, 0xFEDFF000ULL, 0xFEDFFFFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x02, 0);
+    TestTableReservedRange(0, 0xFEF00000ULL, 0xFEF00FFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x02, 0);
+    TestTableReservedRange(0, 0xFFFFFFFFF000ULL, 0xFFFFFFFFFFFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x02, 0);
+    TestTableReservedRange(1, 0x1000000ULL, 0x1000FFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableEnd();
+
+    ArchIommuDiscover();
+    assert(g_bootUnitCount == 1 && g_vtdModel.Writes == 0);
+    assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 0);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+    TestExpectTranslated(0, TEST_LIMIT_48BIT);
+
+    // One line for each entry of the unit.
+    assert(TestCountAccepted("fed90000, segment 0, will map reserved memory 0x7c000000 to 0x7c7fffff one to one") == 1);
+    assert(TestCountAccepted("0x7c700000 to 0x7c9fffff") == 1 && TestCountAccepted("0x9f000 to 0x9ffff") == 1);
+    assert(TestCountAccepted("0x0 to 0xfff ") == 1 && TestCountAccepted("0xfedff000 to 0xfedfffff") == 1);
+    assert(TestCountAccepted("0xfef00000 to 0xfef00fff") == 1);
+    assert(TestCountAccepted("0xfffffffff000 to 0xffffffffffff") == 1);
+    assert(TestCountAccepted("") == 7);
+
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(TestResolveOnBus0(0, 0xA0) == OS_EOK);
+
+    // 14.0, the bridge 1c.0, a function behind it, and 02.0.
+    assert(TestGetReserved(0, 0xA0, false, ranges, 8, &count) == OS_EOK && count == 2);
+    assert(ranges[0].First == 0x7C000000ULL && ranges[0].Last == 0x7C7FFFFFULL);
+    assert(ranges[1].First == 0x7C700000ULL && ranges[1].Last == 0x7C9FFFFFULL);
+    assert(TestGetReserved(0, 0xE0, false, ranges, 8, &count) == OS_EOK && count == 2);
+    assert(TestGetReserved(0, 0xE0, true, ranges, 8, &count) == OS_EOK && count == 2);
+    assert(ranges[0].First == 0x9F000ULL && ranges[0].Last == 0x9FFFFULL);
+    assert(ranges[1].First == 0 && ranges[1].Last == 0xFFFULL);
+    assert(TestGetReserved(0, 0x10, false, ranges, 8, &count) == OS_EOK && count == 3);
+
+    // 14.1, 15.0, a function behind the endpoint 14.0, another root bus and
+    // another segment, also one whose low 16 bits are those of segment 0.
+    assert(TestGetReserved(0, 0xA1, false, ranges, 8, &count) == OS_EOK && count == 0);
+    assert(TestGetReserved(0, 0xA8, false, ranges, 8, &count) == OS_EOK && count == 0);
+    assert(TestGetReserved(0, 0xA0, true, ranges, 8, &count) == OS_EOK && count == 0);
+    assert(TestGetReserved(2, 0xA0, false, ranges, 8, &count) == OS_EOK && count == 0);
+    assert(TestGetReserved(0x10000, 0xA0, false, ranges, 8, &count) == OS_EOK && count == 0);
+    requester.RootBus = 1;
+    assert(ArchIommuGetReservedMemory(&requester, ranges, 8, &count) == OS_EOK && count == 0);
+    requester.RootBus = 0;
+
+    // A device that is not a PCI function, and a path that is not known.
+    requester.Kind = DMA_REQUESTER_DEVICE_TREE;
+    count = 77;
+    assert(ArchIommuGetReservedMemory(&requester, ranges, 8, &count) == OS_EOK && count == 0);
+    requester.Kind = DMA_REQUESTER_PCI;
+    requester.PathLength = 0;
+    count = 77;
+    assert(ArchIommuGetReservedMemory(&requester, ranges, 8, &count) == OS_EOK && count == 0);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+
+    // A path that is too long, and a list without room for every range.
+    requester.PathLength = DMA_PCI_PATH_MAX + 1;
+    count = 77;
+    assert(ArchIommuGetReservedMemory(&requester, ranges, 8, &count) == OS_EINVALPARAMS && count == 77);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "9 path steps", "") == 1);
+    assert(TestGetReserved(0, 0xA0, false, ranges, 2, &count) == OS_EOK && count == 2);
+    assert(TestGetReserved(0, 0xA0, false, ranges, 1, &count) == OS_ENOTSUPPORTED);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "at most 1 reserved memory ranges of 0:00a0 failed", "") == 1);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 2);
+    TestEnd();
+}
+
+// Each check of a reserved memory range that fails keeps the unit back, with a
+// line for the range and the rule in the lines of the unit and its segment. The
+// unit was created by then and is freed without a register write. The entry
+// before the bad one is good, and is not reported as mapped.
+static void
+TestReservedRefused(void)
+{
+    const char* const limit = "it can't reach the memory of a reserved memory entry";
+    const char* const interrupt = "holds addresses that it never translates";
+    const char* const ram = "holds RAM that the kernel uses";
+    const struct {
+        uint8_t     HostBits; // Host address width of the table.
+        bool        Narrow;   // The unit has 39-bit device addresses.
+        uint64_t    First;
+        uint64_t    Last;
+        const char* Detail;   // End of the line for the range.
+        const char* Rule;
+    } cases[] = {
+        // Above the device address limit, also with only the last page.
+        { 48, true,  0x8000000000ULL,     0x8000000FFFULL,
+          "device address limit is 0x7fffffffff and its physical limit 0xffffffffffff", limit },
+        { 48, true,  0x7FFFFFF000ULL,     0x8000000FFFULL,     "0x7ffffff000 to 0x8000000fff: its device", limit },
+        // Above the physical limit only.
+        { 36, false, 0xFFFFFF000ULL,      0x1000000FFFULL,
+          "device address limit is 0xffffffffffff and its physical limit 0xfffffffff", limit },
+        // The whole address space, whose length does not fit in 64 bits.
+        { 64, false, 0x0ULL,              UINT64_MAX,          "device address limit", limit },
+        // First, last and middle page of the interrupt addresses, and a range
+        // around all of them.
+        { 48, false, 0xFEDFF000ULL,       0xFEE00FFFULL,       "it never translates 0xfee00000 to 0xfeefffff", interrupt },
+        { 48, false, 0xFEEFF000ULL,       0xFEF00FFFULL,       "it never translates 0xfee00000 to 0xfeefffff", interrupt },
+        { 48, false, 0xFEE10000ULL,       0xFEE10FFFULL,       "it never translates 0xfee00000 to 0xfeefffff", interrupt },
+        { 48, false, 0xFE000000ULL,       0xFFFFFFFFULL,       "it never translates 0xfee00000 to 0xfeefffff", interrupt },
+        // Kernel RAM: all of the range, its first page, its last page, and one
+        // page in the middle of firmware and unlisted memory.
+        { 48, false, 0x1000000ULL,        0x10FFFFFULL,        "at 0x1000000, memory map type 4", ram },
+        { 48, false, 0x7BFFF000ULL,       0x7C000FFFULL,       "at 0x7bfff000, memory map type 4", ram },
+        { 48, false, 0xFFFFF000ULL,       0x100000FFFULL,      "at 0x100000000, memory map type 4", ram },
+        { 48, false, 0x7C000000ULL,       0x7CFFFFFFULL,       "at 0x7ca00000, memory map type 4", ram },
+        // Page 0 is firmware RAM, and the page behind it is not.
+        { 48, false, 0x0ULL,              0x1FFFULL,           "at 0x1000, memory map type 4", ram },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        TestBegin();
+        if (cases[i].Narrow) {
+            VTDModelSet64(TEST_CAP, TestNarrow(VTDModelGet64(TEST_CAP)));
+        }
+        TestTableBegin();
+        g_table[36] = (uint8_t)(cases[i].HostBits - 1U);
+        TestTableUnit(TEST_ALL, 0, 0);
+        TestTableReserved(0);
+        TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+        TestTableReservedRange(0, cases[i].First, cases[i].Last);
+        TestTableDevice(TEST_ENDPOINT, 0x02, 0);
+        TestTableEnd();
+
+        TestDiscoverNoneAdded();
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "VT-d unit at fed90000, segment 0, can't map reserved memory",
+                              cases[i].Detail) == 1);
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__LogUnit: VT-d unit at fed90000, segment 0,",
+                              cases[i].Rule) == 1);
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "PCI segment 0 gets direct DMA", cases[i].Rule) == 1);
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 3);
+        assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+        assert(TestCountAccepted("") == 0);
+        TestExpectDirect(0);
+        assert(TestResolveOnBus0(0, 0xA0) == OS_ENOTSUPPORTED);
+        TestEnd();
+    }
+}
+
+// An entry is checked against the unit of its devices only. The entry above 39
+// bits belongs to the unit with 48-bit addresses, so the narrow unit passes.
+// With kernel RAM in the entry of one unit, both units of the segment are kept
+// back, and the unit of the other segment is added.
+static void
+TestReservedSegments(void)
+{
+    for (uint32_t bad = 0; bad < 2; bad++) {
+        TestBegin();
+        TestAddWindow(true);
+        TestAddWindow(false);
+        TestTableBegin();
+        TestTableUnit(0, 0, 0);
+        TestTableDevice(TEST_ENDPOINT, 2, 0);
+        TestTableUnit(TEST_ALL, 0, 1);
+        TestTableUnit(TEST_ALL, 1, 2);
+        TestTableReservedRange(0, 0x8000000000ULL, 0x8000000FFFULL);
+        TestTableDevice(TEST_ENDPOINT, 2, 0);
+        TestTableReservedRange(0, bad ? 0x7CA00000ULL : 0x7C000000ULL, bad ? 0x7CA00FFFULL : 0x7C000FFFULL);
+        TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+        TestTableReservedRange(1, 0x7C001000ULL, 0x7C001FFFULL);
+        TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+        TestTableEnd();
+
+        ArchIommuDiscover();
+        assert(g_vtdModel.Writes == 0 && TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+        assert(TestCountAccepted("fed92000, segment 1, will map reserved memory 0x7c001000 to 0x7c001fff") == 1);
+        TestExpectTranslated(1, TEST_LIMIT_48BIT);
+        if (bad == 0) {
+            assert(g_bootUnitCount == 3 && TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 0);
+            assert(TestCountAccepted("fed90000, segment 0, will map reserved memory 0x8000000000") == 1);
+            assert(TestCountAccepted("fed91000, segment 0, will map reserved memory 0x7c000000") == 1);
+            assert(TestCountAccepted("") == 3);
+            TestExpectTranslated(0, TEST_LIMIT_39BIT);
+        } else {
+            assert(g_bootUnitCount == 1 && TestCountAccepted("") == 1);
+            assert(g_units[0].Unit == NULL && g_units[1].Unit == NULL);
+            assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__LogUnit: VT-d unit at fed90000",
+                                  "another unit of its segment") == 1);
+            assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "because of the unit at fed91000", "holds RAM") == 1);
+            TestExpectDirect(0);
+        }
+        TestEnd();
+    }
+}
+#else
+// Without the option, the hook lists nothing, also for a function that the
+// table names. Its unit is kept back.
+static void
+TestReservedOptionOff(void)
+{
+    DMAIOMMUReservedRange_t ranges[2];
+    uint32_t                count;
+
+    TestBegin();
+    TestTableBegin();
+    TestTableUnit(TEST_ALL, 0, 0);
+    TestTableReserved(0);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableEnd();
+    TestDiscoverNoneAdded();
+    assert(TestCountLines(OSSYSLOGLEVEL_DEBUG, "__LogReservedMemory", "") == 0);
+    assert(TestGetReserved(0, 0xA0, false, ranges, 1, &count) == OS_EOK && count == 0);
+    assert(TestGetReserved(0, 0xA0, false, ranges, 0, &count) == OS_EOK && count == 0);
+    TestEnd();
+}
+#endif
 #else
 // Without VALI_X86_IOMMU the hooks never look for a table, also when there is
 // one with a unit that firmware left translating.
@@ -1082,8 +1400,8 @@ TestHookArguments(void)
     TestEnd();
 }
 
-// No requester has memory that firmware keeps in use, with and without the
-// option, as discovery keeps such a unit back (F2 of docs/iommu-patch-5e.md).
+// The hook refuses missing arguments. Without a decoded table no requester has
+// memory that firmware keeps in use, in all three builds.
 static void
 TestReservedMemoryHook(void)
 {
@@ -1122,7 +1440,15 @@ main(void)
     TestStopUnit();
     TestFailedStart();
     TestNamespaceDevices();
+#if defined(VALI_X86_IOMMU_RESERVED_MEMORY)
+    TestReservedAccepted();
+    TestReservedRefused();
+    TestReservedSegments();
+    puts("x86 IOMMU units: all cases passed with VALI_X86_IOMMU_RESERVED_MEMORY");
+#else
+    TestReservedOptionOff();
     puts("x86 IOMMU units: all cases passed with VALI_X86_IOMMU");
+#endif
 #else
     TestOptionOff();
     puts("x86 IOMMU units: all cases passed without VALI_X86_IOMMU");

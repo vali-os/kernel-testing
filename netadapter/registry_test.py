@@ -121,15 +121,84 @@ MUTATIONS = (
      "        __RemovePort(entry, \", its driver has no such device\");\n", "        __RemovePort(entry, \"\");\n"),
     ("port that port 0 lists is given up", "registry.c",
      "    if (entry->Port == 0) {\n        return true;", "    if (true) {\n        return true;"),
-    ("free slots are serviced", "registry.c",
-     "    return __EntryHasSession(entry);\n}\n\n/**\n * @brief Finds the registry slots",
-     "    return true;\n}\n\n/**\n * @brief Finds the registry slots"),
-    ("waiting port is serviced before its time", "registry.c",
-     "        return now >= entry->AttachAfter;", "        return true;"),
-    ("port is never attached", "registry.c", "        return now >= entry->AttachAfter;", "        return false;"),
-    ("each section reads the clock at its start", "registry-lock.c",
+    ("every port is visited after every pass", "registry.c",
+     "(1U << i)) || milliseconds >= g_dueAt[i]) {", "(1U << i)) || true) {"),
+    ("a port that is due is not visited", "registry.c",
+     "(1U << i)) || milliseconds >= g_dueAt[i]) {", "(1U << i))) {"),
+    ("a port that changed is not visited", "registry.c",
+     "        if ((atomic_load(&g_changedPorts) & (1U << i)) || milliseconds >= g_dueAt[i]) {",
+     "        if (milliseconds >= g_dueAt[i]) {"),
+    ("a port that nobody marks is not visited", "registry.c",
+     "    if (deadline > now + NET_ADAPTER_VISIT_MILLISECONDS) {\n        deadline = now + NET_ADAPTER_VISIT_MILLISECONDS;\n    }\n",
+     ""),
+    ("the visits are too far apart", "registry-private.h",
+     "NET_ADAPTER_VISIT_MILLISECONDS 1000", "NET_ADAPTER_VISIT_MILLISECONDS 1001"),
+    ("the mark of a port stays after its visit", "registry.c",
+     "    atomic_fetch_and(&g_changedPorts, ~(1U << slot));\n", ""),
+    ("the rest of the requests waits", "registry.c",
+     "g_dueAt[slot] = hasMore ? 0 : __EntryDeadline(entry, now);", "(void)hasMore;\n    g_dueAt[slot] = __EntryDeadline(entry, now);"),
+    ("the worker sleeps although a port changed", "registry.c",
+     "    if (atomic_load(&g_changedPorts) != 0) {\n        return 0;\n    }\n\n", ""),
+    ("the first port keeps its turn", "registry.c",
+     "    g_nextMessagePort = g_messagePort + 1;\n", "    g_nextMessagePort = 0;\n"),
+    ("the turn goes past a port", "registry.c",
+     "    g_nextMessagePort = g_messagePort + 1;\n", "    g_nextMessagePort = g_messagePort + 2;\n"),
+    ("a message leaves its port without a mark", "registry.c",
+     "now / NSEC_PER_MSEC);\n    NetworkAdapterRegistryMarkPortLocked(entry);\n", "now / NSEC_PER_MSEC);\n"),
+    ("a message is read without the lock", "registry.c",
+     "    (void)NetworkAdapterRegistryLockScan();\n    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);\n"
+     "    NetworkAdapterRegistryMarkPortLocked(entry);\n    NetworkAdapterRegistryUnlock();\n",
+     "    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);\n"
+     "    NetworkAdapterRegistryMarkPortLocked(entry);\n"),
+    ("reading a message is timed", "registry.c",
+     "    (void)NetworkAdapterRegistryLockScan();\n", "    (void)NetworkAdapterRegistryLockWorker(0);\n"),
+    ("the session gets the time in nanoseconds", "registry.c",
+     "    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);", "    NetAdapterTransportReadMessage(entry, now);"),
+    ("a run without a message reads one", "registry.c",
+     "    if (g_messagePort == NET_ADAPTER_LIMIT) {\n        return;\n    }\n", "    g_messagePort %= NET_ADAPTER_LIMIT;\n"),
+    ("a port without a client is asked for messages", "registry.c",
+     "        if ((g_sessionPorts & (1U << slot)) && ", "        if ("),
+    ("a new port is not asked for messages", "registry.c",
+     "    g_sessionPorts |= 1U << (uint32_t)(entry - g_adapters);\n", ""),
+    ("a closed port is still asked for messages", "registry.c",
+     "    g_sessionPorts &= ~(1U << (uint32_t)(entry - g_adapters));\n", ""),
+    ("a new port is not marked", "registry.c",
+     "            };\n            NetworkAdapterRegistryMarkPortLocked(entry);\n", "            };\n"),
+    ("a new driver of a port is not marked", "registry.c",
+     "        entry->State = ADAPTER_ENTRY_WAITING_FOR_DRIVER;\n    }\n    NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "        entry->State = ADAPTER_ENTRY_WAITING_FOR_DRIVER;\n    }\n"),
+    ("a close is not marked", "registry.c",
+     "    NetAdapterClose(entry->Adapter);\n    NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "    NetAdapterClose(entry->Adapter);\n"),
+    ("a submitted frame is not marked", "registry-calls.c",
+     "packet, length, cookie);\n        NetworkAdapterRegistryMarkPortLocked(entry);\n", "packet, length, cookie);\n"),
+    ("a cancelled frame is not marked", "registry-calls.c",
+     "NetAdapterTxCancel(entry->Adapter, packet);\n        NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "NetAdapterTxCancel(entry->Adapter, packet);\n"),
+    ("a returned buffer is not marked", "registry-calls.c",
+     "            packet\n        );\n        NetworkAdapterRegistryMarkPortLocked(entry);\n", "            packet\n        );\n"),
+    ("a counter request is not marked", "registry-calls.c",
+     "            NetworkAdapterRegistryMarkPortLocked(entry);\n", ""),
+    ("a stop is not marked", "registry-calls.c",
+     "            status = OS_EOK;\n        }\n        NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "            status = OS_EOK;\n        }\n"),
+    ("each visit reads the clock at its start", "registry-lock.c",
      "    if (lastReading != 0 && usched_mtx_trylock(&g_lock) == 0) {", "    if (false) {"),
-    ("wait for the table counts as a port section", "registry.c", "        *lastReading = 0;\n", ""),
+    ("a visit sends more requests than its budget", "transport.c",
+     "i < NET_ADAPTER_REQUEST_BUDGET; ++i", "i < 2 * NET_ADAPTER_REQUEST_BUDGET; ++i"),
+    ("the used budget is not reported", "transport.c",
+     "        __HandleMessageRequest(entry, request);\n    }\n    return true;", "        __HandleMessageRequest(entry, request);\n    }\n    return false;"),
+    ("the reply waits for the next message", "transport.c",
+     "    entry->Now = now;\n\n    // Bad or late", "    entry->Now = now;\n    __GetMessageResult(entry);\n    bool wait = true;\n    if (wait) {\n        (void)gracht_client_wait_message(entry->Client, NULL, 0);\n        return;\n    }\n\n    // Bad or late"),
+    ("a broken connection keeps the session", "transport.c",
+     "                entry->Device, entry->Port);\n        NetAdapterClose(entry->Adapter);\n    }\n\n",
+     "                entry->Device, entry->Port);\n    }\n\n"),
+    ("any failed read closes the session", "transport.c",
+     "    if (status != 0 && errno == EPIPE) {", "    if (status != 0) {"),
+    ("an old error closes the session", "transport.c",
+     "    if (status != 0 && errno == EPIPE) {", "    if (status != 1 && errno == EPIPE) {"),
+    ("a client that cannot be asked has a message", "transport.c",
+     "entry->Device, entry->Port, errno);\n        return false;", "entry->Device, entry->Port, errno);\n        return true;"),
     ("deadline of a waiting port is missing", "registry.c",
      "        return entry->AttachAfter;\n", "        return NET_ADAPTER_DEADLINE_NONE;\n"),
     ("deadline of the session is missing", "registry.c",
@@ -140,14 +209,33 @@ MUTATIONS = (
      "    entry->AttachAfter = now + NET_ADAPTER_ATTACH_RETRY_MILLISECONDS;\n",
      "    if (g_nextInstanceId != UINT64_MAX) {\n"
      "        entry->AttachAfter = now + NET_ADAPTER_ATTACH_RETRY_MILLISECONDS;\n    }\n"),
-    ("deadline does not shorten the sleep", "registry.c",
-     "        untilNanoseconds = deadline * NSEC_PER_MSEC;\n", ""),
-    ("work that is due sleeps", "registry.c", "        untilNanoseconds = 1;\n", ""),
-    ("sleep has no limit", "registry.c",
-     "    } else if (deadline < untilNanoseconds / NSEC_PER_MSEC) {",
-     "    } else if (deadline != NET_ADAPTER_DEADLINE_NONE) {"),
-    ("safety net is too long", "registry-private.h",
-     "NET_ADAPTER_WORKER_IDLE_MILLISECONDS 1000", "NET_ADAPTER_WORKER_IDLE_MILLISECONDS 10000"),
+    ("runtime gets the deadline in milliseconds", "registry.c",
+     "NET_ADAPTER_DEADLINE_NONE : earliest * NSEC_PER_MSEC;", "NET_ADAPTER_DEADLINE_NONE : earliest;"),
+    ("missing deadline becomes a time", "registry.c",
+     "    return earliest == NET_ADAPTER_DEADLINE_NONE ? NET_ADAPTER_DEADLINE_NONE : earliest *",
+     "    return earliest *"),
+    ("a slot without a port is due at the start", "registry.c",
+     "        g_dueAt[i] = NET_ADAPTER_DEADLINE_NONE;\n", "        g_dueAt[i] = 0;\n"),
+    ("failed attach leaves its client in the event set", "registry.c",
+     "              entry->Device, entry->Port);\n        NetAdapterClientDestroy(g_eventSet, client);\n",
+     "              entry->Device, entry->Port);\n"),
+    ("closed port leaves its client in the event set", "registry.c",
+     "    NetAdapterClientDestroy(g_eventSet, entry->Client);\n", ""),
+    ("registry takes a second event set", "registry.c",
+     "        return OS_EEXISTS;\n", ""),
+    ("registry takes a descriptor that is not valid", "registry.c",
+     "    if (eventSet < 0 || wake < 0) {", "    if (eventSet < 0) {"),
+    ("client is not in the event set", "client.c",
+     "        IOSET_ADD,\n        iod,\n", "        IOSET_ADD,\n        -1,\n"),
+    ("driver message does not end the wait", "client.c",
+     "            .events = IOSETIN | IOSETLVT, \n", "            .events = IOSETSYN,\n"),
+    ("destroyed client stays in the event set", "client.c",
+     "        IOSET_DEL,\n        iod,\n", "        IOSET_DEL,\n        -1,\n"),
+    ("client that cannot be added stays open", "client.c",
+     "        gracht_client_shutdown(client);\n        return status;\n    }\n    *clientOut = client;",
+     "        return status;\n    }\n    *clientOut = client;"),
+    ("client whose events cannot be registered stays open", "client.c",
+     "failed: %i\", errno);\n        gracht_client_shutdown(client);\n", "failed: %i\", errno);\n"),
 )
 
 
@@ -157,7 +245,8 @@ def build(directory, name, mutated=None):
     includes = ["testing/netadapter", "testing/netadapter/log", "testing/include", "testing",
                 "services/netd/adapters/session", "services/netd/adapters/registry",
                 "librt/libos/include", "librt/libgracht/include", "librt/libddk/include"]
-    sources = [f"testing/netadapter/{name}.c", "testing/netadapter/log_capture.c", "testing/net_shm_mock.c"]
+    sources = [out / "ctt_netadapter_service_client.c"] if name == "transport_test" else []
+    sources += [f"testing/netadapter/{name}.c", "testing/netadapter/log_capture.c", "testing/net_shm_mock.c"]
     sources += [f"services/netd/adapters/session/{core}.c" for core in
                 ("session", "buffers", "leases", "batches", "rx", "tx", "request-scheduler", "events")]
     # The log lines print 64-bit values as long long, which uint64_t is not on
@@ -178,7 +267,7 @@ def build(directory, name, mutated=None):
 
 
 def check_mutations(directory):
-    """Fail if a mutation leaves both tests passing."""
+    """Fail if a mutation leaves its test passing."""
     mutated = Path(directory) / "mutated"
     mutated.mkdir()
     for name, source, before, after in MUTATIONS:
@@ -190,7 +279,7 @@ def check_mutations(directory):
         if text.count(before) != 1:
             sys.exit(f"mutation {name!r}: the text to replace appears {text.count(before)} times in {source}")
         (mutated / source).write_text(text.replace(before, after))
-        test = "client_test" if source == "client.c" else "registry_test"
+        test = {"client.c": "client_test", "transport.c": "transport_test"}.get(source, "registry_test")
         executable = build(directory, test, mutated)
         if subprocess.run([str(executable)], capture_output=True).returncode == 0:
             sys.exit(f"mutation {name!r} was not caught by {test}")
@@ -226,7 +315,8 @@ int ioset(int);
 int ioset_ctrl(int, int, int, struct ioset_event*);
 int ioset_wait(int, struct ioset_event*, int, struct timespec*);
 ''')
-    for test in ("registry_test", "client_test"):
+    (out / 'ioctl.h').write_text("#define FIONREAD 1\nint ioctl(int, int, ...);\n")
+    for test in ("registry_test", "client_test", "transport_test"):
         subprocess.run([str(build(directory, test))], check=True)
     if arguments.mutation_check:
         check_mutations(directory)

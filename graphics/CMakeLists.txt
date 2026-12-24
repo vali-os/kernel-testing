@@ -778,6 +778,21 @@ target_compile_options(graphics-displaytest-session-end-test PRIVATE -Wall -Wext
 add_test(NAME graphics-displaytest-session-end COMMAND graphics-displaytest-session-end-test)
 set_tests_properties(graphics-displaytest-session-end PROPERTIES TIMEOUT 20)
 
+# How the display board test applies a state (testing/target/displaytest/apply.c),
+# built unchanged against a model of the display module. The test supplies the log.
+add_library(graphics-displaytest-apply STATIC ${DISPLAY_TEST_DIR}/apply.c)
+target_include_directories(graphics-displaytest-apply PUBLIC ${DISPLAY_TEST_DIR}
+    ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(graphics-displaytest-apply PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(graphics-displaytest-apply PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include)
+target_compile_options(graphics-displaytest-apply PRIVATE -Wall -Wextra -Werror)
+
+add_executable(graphics-displaytest-apply-test displaytest_apply_test.c)
+target_link_libraries(graphics-displaytest-apply-test PRIVATE graphics-displaytest-apply)
+target_compile_options(graphics-displaytest-apply-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-apply COMMAND graphics-displaytest-apply-test)
+set_tests_properties(graphics-displaytest-apply PROPERTIES TIMEOUT 20)
+
 # The steps of the modes mode of the display board test
 # (testing/target/displaytest/modes.c), built unchanged against a model of the
 # display module. The test supplies the log.

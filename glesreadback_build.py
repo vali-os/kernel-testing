@@ -63,11 +63,16 @@ class Program:
     directory: Its sources. main_vali.c and main_host.c in it are the entry
                files of the two platforms.
     sources: The sources every platform builds.
-    include_dirs: More directories with headers of the program."""
+    include_dirs: More directories with headers of the program.
+    vali_sources: Sources that only the Vali program has.
+    vali_clients: Client code of contracts that the Vali program calls itself.
+                  The Mesa build generated it (src/vali in the Mesa build)."""
     name: str
     directory: Path
     sources: tuple
     include_dirs: tuple = ()
+    vali_sources: tuple = ()
+    vali_clients: tuple = ()
 
     def entry(self, system):
         return self.directory / ('main_vali.c' if system == 'vali' else 'main_host.c')
@@ -76,6 +81,12 @@ class Program:
 GLES_READBACK = Program('glesreadback', PROGRAM_DIR, COMMON_SOURCES, (V3D_TEST_DIR,))
 
 WARNINGS = ['-Wall', '-Wextra', '-Werror']
+
+# Generated client code has unused helper functions and parameters.
+GENERATED_WARNINGS = ['-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare']
+
+# Where a Vali build of Mesa puts the generated client code.
+VALI_CLIENT_DIR = 'src/vali'
 
 # Static libraries of a Mesa build that are not part of Mesa itself: the
 # test frameworks.
@@ -159,7 +170,21 @@ def compile_flags(mesa, program=GLES_READBACK):
     if mesa.system == 'linux':
         flags += ['-D_POSIX_C_SOURCE=200809L', '-idirafter', str(ROOT / 'librt/libos/include'),
                   '-idirafter', str(ROOT / 'librt/libc/include')]
+    elif program.vali_clients:
+        # The tree has internal/_utils.h (GetGrachtClient), which the SDK does
+        # not install.
+        flags += ['-isystem', str(mesa.path / VALI_CLIENT_DIR), '-idirafter', str(ROOT / 'librt/libc/include')]
     return flags
+
+
+def program_sources(mesa, program):
+    """The sources of a program with the flags that each one needs besides
+    those of compile_flags."""
+    sources = [(path, []) for path in program.sources + (program.entry(mesa.system),)]
+    if mesa.system == 'vali':
+        sources += [(path, []) for path in program.vali_sources]
+        sources += [(mesa.path / VALI_CLIENT_DIR / name, GENERATED_WARNINGS) for name in program.vali_clients]
+    return sources
 
 
 def build(mesa_build, output, source=GLES_READBACK):
@@ -170,9 +195,9 @@ def build(mesa_build, output, source=GLES_READBACK):
     output.mkdir(parents=True, exist_ok=True)
     objects = []
     with (output / 'build.log').open('w') as log:
-        for path in source.sources + (source.entry(mesa.system),):
+        for path, flags in program_sources(mesa, source):
             target = output / (path.stem + '.o')
-            run(mesa.c_compiler + compile_flags(mesa, source) + ['-c', path, '-o', target], log)
+            run(mesa.c_compiler + compile_flags(mesa, source) + flags + ['-c', path, '-o', target], log)
             objects.append(target)
 
         link_mode = 'dll'

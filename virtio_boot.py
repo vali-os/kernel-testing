@@ -17,7 +17,6 @@ import subprocess
 import threading
 import time
 
-
 def capture_acpi(qmp, serial, output):
     """Copy the actual ARM64 firmware tables from the loader's reported RSDP."""
     match = re.search(r"ARM64 ACPI ([0-9A-Fa-f]+),", serial)
@@ -455,6 +454,160 @@ def exercise_usb_hub_replug(qmp, serial):
         if bad:
             problems.append(f'{name}: ' + '; '.join(bad[:5]))
         tree = new
+    return {'problems': problems, 'steps': steps}
+
+
+# The two disks of --usb-disk-replug: name, serial number and size in MiB. Each has one MFS
+# partition, which filed mounts at /storage/<serial>/usb-test. Nothing writes there.
+USB_DISKS = (('a', 'vali-usb-a', 16), ('b', 'vali-usb-b', 32))
+USB_DISK_LABEL = 'usb-test'
+
+# What usbd logs for QEMU's usb-storage, what msd logs for a pulled disk, and what filed and
+# MFS log for it. The reason of a disk that is gone is DISK_GONE (1).
+USB_DISK_DEVICE_LINE = (r'\[usb\] \[(\d+:\d+)\] \S+ device 46f4:0001 class 08 at address (\d+), '
+                        r'registered as device (\d+)')
+USB_DISK_GONE_LINE = r'MSD device %s: the device is gone, the driver let it go'
+USB_DISK_UNREGISTER_LINE = r'sys_storage_unregister_invocation\(driver=\d+, device=%s, reason=1\)'
+USB_DISK_MOUNTED_LINE = r'sys_storage_register_invocation storage %s: 1 partitions, 1 mounted, 0 not mounted'
+USB_DISK_NOT_FLUSHED_LINE = r'FsDestroy the storage is gone, it is not flushed'
+
+# netd reports a slow pass whenever the host is busy. It has nothing to do with a disk.
+USB_DISK_ALLOWED = re.compile(r'worker latency')
+
+
+def build_usb_disks(out, mkcdk=None):
+    """Build the disks of --usb-disk-replug below out. Returns {name: image path}. The
+    builder keeps a copy of each image beside it."""
+    # Only this option needs the module, and a test runs this file from another directory.
+    import sdhci_card
+
+    images = {}
+    for name, _, size in USB_DISKS:
+        directory = out / f'usb-disk-{name}'
+        directory.mkdir()
+        manifest = sdhci_card.build_card(directory, size, USB_DISK_LABEL, sdhci_card.MFS_USER_TYPE, False,
+                                         sdhci_card.find_mkcdk(mkcdk))
+        (directory / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+        images[name] = directory / 'sdcard.raw'
+    return images
+
+
+def find_usb_disk(text, above=0):
+    """The (port, address, device ID) of the last USB disk in the log with a device ID above
+    the given one, or None."""
+    disks = [match.groups() for match in re.finditer(USB_DISK_DEVICE_LINE, text) if int(match[3]) > above]
+    return disks[-1] if disks else None
+
+
+def check_usb_disk_removal(serial, start, disk, step):
+    """The lines of a pulled USB disk from the given place of the log on, after usbd logged
+    its removal. msd lets the disk go, then deviced removes it, then usbd logs both answers.
+    filed is told that the disk is gone and unmounts it without a flush. Returns the
+    problems, and puts what it read into step."""
+    problems = []
+    where, address, device = disk
+    # filed unmounts the disk after it has answered msd, so that can come last.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        text = serial.read_text(errors='replace')[start:]
+        if re.search(USB_DISK_NOT_FLUSHED_LINE, text) and re.search(r'VFSFileSystemUnmount\(', text):
+            break
+        time.sleep(0.2)
+
+    gone = re.search(USB_DISK_GONE_LINE % device, text)
+    dropped = re.search(DEVICED_REMOVED_LINE % device, text)
+    removed = re.search(USB_REMOVED_LINE % (where, device, address), text)
+    told = re.search(USB_DISK_UNREGISTER_LINE % device, text)
+    if gone is None or dropped is None or removed is None:
+        problems.append(f'disk {device} was not let go by msd, deviced and usbd: '
+                        f'{gone is not None}, {dropped is not None}, {removed is not None}')
+    elif not gone.start() < dropped.start() < removed.start():
+        problems.append(f'disk {device} was not removed by msd, deviced and usbd in turn')
+    if dropped is not None:
+        step['driver_answer'], step['devices_left'] = int(dropped[1]), int(dropped[2])
+    if removed is not None:
+        step['detach_status'], step['deviced_status'] = int(removed[1]), int(removed[2])
+    for name in ('driver_answer', 'detach_status', 'deviced_status'):
+        if step.get(name) != 0:
+            problems.append(f'disk {device}: {name} is {step.get(name)}, not OS_EOK')
+    if told is None:
+        problems.append(f'filed was not told that disk {device} is gone')
+    if re.search(r'VFSFileSystemUnmount\(', text) is None:
+        problems.append(f'filed did not unmount disk {device}')
+    if re.search(USB_DISK_NOT_FLUSHED_LINE, text) is None:
+        problems.append(f'MFS did not free the mount of disk {device} without a flush')
+    return problems
+
+
+def exercise_usb_disk_replug(qmp, serial, port, images):
+    """Pull the mounted USB disk of --usb-disk-replug and plug the other disk into the same
+    port, then pull that one and plug the first one in at once.
+
+    Each pull must take the disk away from msd, deviced and usbd in turn, and filed must
+    unmount it as a disk that is gone. deviced must have the same number of devices left
+    after both pulls. Each new disk is a new device with the old USB address, and filed must
+    mount it. The first disk gets its old path back. No warning or error may be logged. The
+    images must not change, as nothing writes to them.
+    """
+    problems = []
+    steps = []
+    disk = find_usb_disk(serial.read_text(errors='replace'))
+    if disk is None or wait_for_line(serial, USB_DISK_MOUNTED_LINE % USB_DISKS[0][1], 30) is None:
+        return {'problems': ['there is no mounted USB disk to pull']}
+    qdev = 'usbstick'
+
+    for number, wait_for_removal in enumerate((True, False), 1):
+        name = 'pull and plug of the disk' if wait_for_removal else 'swap of the disk'
+        node, number_text, _ = USB_DISKS[number % 2]
+        start = len(serial.read_text(errors='replace'))
+        step = {'step': name, 'old': disk}
+        steps.append(step)
+        removed_line = USB_REMOVED_LINE % (disk[0], disk[2], disk[1])
+
+        pulled = time.monotonic()
+        qmp('device_del', {'id': qdev})
+        if wait_for_removal and wait_for_line(serial, removed_line, 60) is None:
+            problems.append(f'{name}: usbd logged no removal of disk {disk[2]}')
+            break
+        qdev = f'usbstick{number}'
+        qmp('device_add', {'driver': 'usb-storage', 'id': qdev, 'bus': 'usbxhci.0', 'port': port,
+                           'drive': f'usbdisk-{node}', 'serial': number_text})
+        if wait_for_line(serial, removed_line, 60) is None:
+            problems.append(f'{name}: usbd logged no removal of disk {disk[2]}')
+            break
+        step['removed_after_seconds'] = round(time.monotonic() - pulled, 1)
+        problems += [f'{name}: {problem}' for problem in check_usb_disk_removal(serial, start, disk, step)]
+        if step.get('devices_left') != steps[0].get('devices_left'):
+            problems.append(f"{name}: deviced has {step.get('devices_left')} devices left, "
+                            f"after the first pull it had {steps[0].get('devices_left')}")
+
+        new = None
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            text = serial.read_text(errors='replace')
+            new = find_usb_disk(text, int(disk[2]))
+            if new and re.search(USB_DISK_MOUNTED_LINE % re.escape(number_text), text[start:]):
+                break
+            time.sleep(0.5)
+        else:
+            problems.append(f'{name}: disk {number_text} was not registered and mounted (device {new})')
+            break
+        step['new'] = new
+        if new[:2] != disk[:2]:
+            problems.append(f'{name}: the new disk has port and address {new[:2]}, the old one had {disk[:2]}')
+        time.sleep(2)
+
+        text = serial.read_text(errors='replace')[start:]
+        step['seen_as_replaced'] = re.search(USB_REPLACED_LINE % re.escape(disk[0]), text) is not None
+        step['warnings'] = [line for line in text.splitlines() if re.search(r'\[(?:warn|error)-', line)]
+        bad = [line for line in step['warnings'] if not USB_DISK_ALLOWED.search(line)]
+        if bad:
+            problems.append(f'{name}: ' + '; '.join(bad[:5]))
+        disk = new
+
+    for name, image in images.items():
+        if image.read_bytes() != image.with_name('sdcard.orig').read_bytes():
+            problems.append(f'the image of disk {name} has changed')
     return {'problems': problems, 'steps': steps}
 
 
@@ -2165,6 +2318,12 @@ def main():
                              'the mouse on it and plug in new ones, once after usbd has removed the old hub and '
                              'once at the same moment. Expect all three devices to go, the hub last, and the new '
                              'keyboard to report keys')
+    parser.add_argument('--usb-disk-replug', action='store_true',
+                        help='With --xhci-devices: the USB storage device holds a disk with an MFS partition that '
+                             'filed mounts. Afterwards pull it and plug another disk into the same port, then swap '
+                             'back at once. Expect msd, deviced and usbd to let each disk go, filed to unmount it, '
+                             'and the new disk to be mounted. With --usb-hub the disk is on the hub. Needs mkcdk')
+    parser.add_argument('--mkcdk', type=Path, help='mkcdk executable for --usb-disk-replug (default: from PATH)')
     parser.add_argument('--expect-waiting', action='store_true',
                         help='AMD64, with --acpitable testing/acpi/input_waiting_ssdt.py: the HID over I2C device '
                              'of that table is published and waits for its controllers, with one line and no warning')
@@ -2203,6 +2362,10 @@ def main():
         parser.error('--usb-hub-replug requires --usb-input and --usb-hub')
     if args.usb_hub_replug and args.usb_replug:
         parser.error('--usb-hub-replug and --usb-replug are two runs')
+    if args.usb_disk_replug and not args.xhci_devices:
+        parser.error('--usb-disk-replug requires --xhci-devices')
+    if args.usb_disk_replug and args.usb_no_serial:
+        parser.error('--usb-disk-replug gives its disks serial numbers, without --usb-no-serial')
     if args.usb_high_speed and not args.xhci_devices:
         parser.error('--usb-high-speed requires --xhci-devices')
     if args.usb_hub and not args.xhci_devices:
@@ -2333,8 +2496,23 @@ def main():
     if args.xhci_devices:
         # The storage device supports SuperSpeed, so QEMU puts it on a USB 3
         # port, as the boot stick of the Asus laptop is.
-        with (out / 'usb.raw').open('wb') as blank:
-            blank.truncate(16 * 1024 * 1024)
+        # The disks of --usb-disk-replug are block nodes of their own. QEMU deletes
+        # the disk of a -drive option together with the device that used it.
+        usb_disk_port = '1.3' if args.usb_disk_replug and args.usb_hub else '2'
+        if args.usb_disk_replug:
+            usb_disks = build_usb_disks(out, args.mkcdk)
+            usb_disk = []
+            for name, image in usb_disks.items():
+                usb_disk += ['-blockdev', f'driver=raw,node-name=usbdisk-{name},file.driver=file,'
+                             f'file.filename={image.as_posix()}']
+            usb_disk += ['-device', f'usb-storage,id=usbstick,bus=usbxhci.0,port={usb_disk_port},'
+                         f'drive=usbdisk-{USB_DISKS[0][0]},serial={USB_DISKS[0][1]}']
+        else:
+            with (out / 'usb.raw').open('wb') as blank:
+                blank.truncate(16 * 1024 * 1024)
+            usb_disk = ['-drive', f'if=none,id=usbdisk,format=raw,snapshot=on,file={out.as_posix()}/usb.raw',
+                        '-device', 'usb-storage,bus=usbxhci.0,port=2,drive=usbdisk' +
+                        (',serial=' if args.usb_no_serial else '')]
         # Without USB 3 ports (p3=0) the storage device attaches at high speed.
         controller = 'qemu-xhci,id=usbxhci' + (',p3=0' if args.usb_high_speed else '')
         # With --usb-hub the keyboard and the mouse sit on ports 1 and 2 of a
@@ -2345,9 +2523,7 @@ def main():
                         '-device', 'usb-kbd,id=usbkbd,bus=usbxhci.0,port=1.1']
         else:
             command += ['-device', 'usb-kbd,id=usbkbd,bus=usbxhci.0,port=1']
-        command += ['-drive', f'if=none,id=usbdisk,format=raw,snapshot=on,file={out.as_posix()}/usb.raw',
-                    '-device', 'usb-storage,bus=usbxhci.0,port=2,drive=usbdisk' +
-                    (',serial=' if args.usb_no_serial else '')]
+        command += usb_disk
         if args.usb_input:
             command += ['-device', 'usb-mouse,bus=usbxhci.0,port=' + ('1.2' if args.usb_hub else '3')]
         if args.usb_net:
@@ -2475,6 +2651,8 @@ def main():
                 if args.usb_replug and ready_at else None
             usb_hub_replug = exercise_usb_hub_replug(qmp, out / 'serial.log') \
                 if args.usb_hub_replug and ready_at else None
+            usb_disk_replug = exercise_usb_disk_replug(qmp, out / 'serial.log', usb_disk_port, usb_disks) \
+                if args.usb_disk_replug and ready_at else None
             power_button = press_power_button(qmp, out / 'serial.log', process) \
                 if args.power_button and ready_at else None
             text = (out / 'serial.log').read_text(errors='replace')
@@ -2569,6 +2747,9 @@ def main():
             if args.usb_replug:
                 result['usb_replug'] = usb_replug
                 result['pass'] &= usb_replug is not None and not usb_replug['problems']
+            if args.usb_disk_replug:
+                result['usb_disk_replug'] = usb_disk_replug
+                result['pass'] &= usb_disk_replug is not None and not usb_disk_replug['problems']
             if args.usb_hub_replug:
                 result['usb_hub_replug'] = usb_hub_replug
                 result['pass'] &= usb_hub_replug is not None and not usb_hub_replug['problems']

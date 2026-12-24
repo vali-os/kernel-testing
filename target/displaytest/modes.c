@@ -151,7 +151,7 @@ __ShowMode(
     DisplayModesPaint(&image, index);
 
     sent = calls->Now(calls->Context);
-    status = calls->Apply(calls->Context, slot, index);
+    status = calls->Apply(calls->Context, slot, index, mode.RefreshMillihertz);
     answered = calls->Now(calls->Context);
     *statusOut = status;
     if (status != OS_EOK) {

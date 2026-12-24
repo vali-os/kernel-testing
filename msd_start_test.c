@@ -58,7 +58,9 @@ enum TestCommandEnd {
     // The status transfer completes without data.
     TestEndEmptyStatus,
     // Every status transfer stalls.
-    TestEndStatusStall
+    TestEndStatusStall,
+    // A valid CSW with status 0 that reports g_residue bytes as not moved.
+    TestEndPassedResidue
 };
 
 // One answer of the device to one command. Key, Code and Qualifier are the
@@ -79,6 +81,8 @@ struct TestScript {
 };
 
 static MSDDevice_t g_device;
+static bool        g_commandLocked;
+static int         g_giveUps;
 static UsbDevice_t g_usbDevice;
 static usb_endpoint_descriptor_t g_in;
 static usb_endpoint_descriptor_t g_out;
@@ -115,14 +119,33 @@ static size_t g_senseLength;
 // The number of bytes of INQUIRY data the device sends (36 asked for).
 static size_t g_inquiryLength;
 
-// Transfers queued with and without a time limit. g_hangAt selects the timed
-// transfer (counted from 1) that gets no answer: the queue call then returns
+// Transfers queued with the time limit of the start and with another one. g_hangAt
+// selects the transfer of the start (counted from 1) that gets no answer: the queue call then returns
 // g_hangResult (OS_ETIMEOUT or OS_EINPROGRESS) with USBTRANSFERCODE_TIMEOUT.
 // 0 means every transfer is answered.
 static int     g_timedTransfers;
-static int     g_untimedTransfers;
+static int     g_laterTransfers;
+static uint32_t g_laterLimit; // The time limit of the last transfer after the start.
 static int     g_hangAt;
 static oserr_t g_hangResult;
+
+// The transfer (counted from 1, timed or not) that ends with g_failCode and
+// g_failResult. The device sees nothing of it. 0 means that none does.
+static int                  g_transfers;
+static int                  g_failAt;
+static enum USBTransferCode g_failCode;
+static oserr_t              g_failResult;
+
+// The control requests and endpoint resets of a recovery. g_controlCode is the result
+// of each control request, and g_removeAt the request during which the disk starts to
+// leave (0 for none).
+static int                  g_controls;
+static enum USBTransferCode g_controlCode = USBTRANSFERCODE_SUCCESS;
+static oserr_t              g_resetResult;
+static int                  g_removeAt;
+
+// The data residue of a command that ends with TestEndPassedResidue.
+static uint32_t g_residue;
 
 // The number of status transfers the device was asked for.
 static int g_statusTransfers;
@@ -422,7 +445,7 @@ __ModelTransfer(
     *transferResultOut = USBTRANSFERCODE_SUCCESS;
     *bytesTransferredOut = g_transferLength;
 
-    if (g_transferDirection == USBTRANSFER_DIRECTION_OUT) {
+    if (g_transferDirection == USBTRANSFER_DIRECTION_OUT && !g_dataPending) {
         block = (MsdCommandBlock_t*)(uintptr_t)g_transferOffset;
         CHECK(g_transferLength == sizeof(MsdCommandBlock_t) && block->Signature == MSD_CBW_SIGNATURE);
         CHECK(g_commandCount < MAX_COMMANDS);
@@ -432,7 +455,7 @@ __ModelTransfer(
         g_current = __NextAnswer(command);
         g_dataPending = block->DataLength != 0;
         g_statusPending = true;
-        CHECK(!g_dataPending || block->Flags == MSD_CBW_IN);
+        CHECK(!g_dataPending || block->Flags == (command == SCSI_WRITE ? MSD_CBW_OUT : MSD_CBW_IN));
         if (g_current.End == TestEndFailed || g_current.End == TestEndFailedDataStall) {
             g_senseKey = g_current.Key;
             g_senseCode = g_current.Code;
@@ -493,6 +516,10 @@ __ModelTransfer(
             status->Tag = MSD_TAG_SIGNATURE | SCSI_TEST_UNIT_READY;
             status->Status = MSD_CSW_OK;
             break;
+        case TestEndPassedResidue:
+            status->DataResidue = g_residue;
+            status->Status = MSD_CSW_OK;
+            break;
         default:
             status->Status = MSD_CSW_OK;
             break;
@@ -501,7 +528,7 @@ __ModelTransfer(
 }
 
 // Every transfer of the start has the time limit of the start. Reads and
-// writes after the start have no time limit (0). The timed transfer selected by
+// writes after the start have a longer one. The transfer of the start selected by
 // g_hangAt gets no answer and is cancelled.
 oserr_t
 UsbTransferQueue(
@@ -513,8 +540,16 @@ UsbTransferQueue(
 {
     (void)deviceContext;
     (void)transfer;
-    if (timeoutMs == 0) {
-        g_untimedTransfers++;
+    if (++g_transfers == g_failAt) {
+        g_laterLimit = timeoutMs;
+        *transferResultOut = g_failCode;
+        *bytesTransferredOut = 0;
+        return g_failResult;
+    }
+    CHECK(timeoutMs != 0);
+    if (timeoutMs != MSD_START_TRANSFER_TIMEOUT_MS) {
+        g_laterTransfers++;
+        g_laterLimit = timeoutMs;
         return __ModelTransfer(transferResultOut, bytesTransferredOut);
     }
 
@@ -526,6 +561,16 @@ UsbTransferQueue(
         return g_hangResult;
     }
     return __ModelTransfer(transferResultOut, bytesTransferredOut);
+}
+
+static enum USBTransferCode
+__Control(void)
+{
+    if (++g_controls == g_removeAt) {
+        g_device.State = MSD_DEVICE_LEAVING;
+        g_device.RemoveReason = DeviceRemoveGone;
+    }
+    return g_controlCode;
 }
 
 enum USBTransferCode
@@ -547,7 +592,7 @@ UsbExecutePacket(
     (void)index;
     (void)length;
     (void)buffer;
-    return USBTRANSFERCODE_SUCCESS;
+    return __Control();
 }
 
 enum USBTransferCode
@@ -561,7 +606,7 @@ UsbClearFeature(
     (void)target;
     (void)index;
     (void)feature;
-    return USBTRANSFERCODE_SUCCESS;
+    return __Control();
 }
 
 oserr_t
@@ -571,7 +616,11 @@ UsbEndpointReset(
 {
     (void)deviceContext;
     (void)endpointAddress;
-    return OS_EOK;
+    if (++g_controls == g_removeAt) {
+        g_device.State = MSD_DEVICE_LEAVING;
+        g_device.RemoveReason = DeviceRemoveGone;
+    }
+    return g_resetResult;
 }
 
 // The UFI transport. Every command it is given is recorded and succeeds.
@@ -639,14 +688,52 @@ MSDOperations_t UfiOperations = {
     __UfiSendCommand,
     __UfiReadData,
     NULL,
-    __UfiGetStatus
+    __UfiGetStatus,
+    NULL
 };
 
-MSDDevice_t*
-MsdDeviceGet(
-    _In_ uuid_t deviceId)
+// Only the request handlers call these, and msd_removal_test.c runs them.
+oserr_t
+MsdDeviceBeginUse(
+    _In_  uuid_t        deviceId,
+    _Out_ MSDDevice_t** msdDeviceOut)
 {
-    return deviceId == TEST_DEVICE_ID ? &g_device : NULL;
+    CHECK(deviceId == TEST_DEVICE_ID);
+    *msdDeviceOut = &g_device;
+    return OS_EOK;
+}
+
+void
+MsdDeviceGiveUp(
+    _In_ MSDDevice_t* msdDevice)
+{
+    CHECK(msdDevice == &g_device && g_commandLocked);
+    g_giveUps++;
+    g_device.State = MSD_DEVICE_FAILED;
+}
+
+// The command lock of the disk. No case runs two commands at once.
+void
+usched_mtx_lock(
+    _In_ struct usched_mtx* mutex)
+{
+    CHECK(mutex == &g_device.CommandLock && !g_commandLocked);
+    g_commandLocked = true;
+}
+
+void
+usched_mtx_unlock(
+    _In_ struct usched_mtx* mutex)
+{
+    CHECK(mutex == &g_device.CommandLock && g_commandLocked);
+    g_commandLocked = false;
+}
+
+void
+MsdDeviceEndUse(
+    _In_ MSDDevice_t* msdDevice)
+{
+    CHECK(msdDevice == &g_device);
 }
 
 static void
@@ -674,9 +761,17 @@ __SetupDevice(
     g_inquiryLength = sizeof(ScsiInquiry_t);
     g_statusPending = false;
     g_timedTransfers = 0;
-    g_untimedTransfers = 0;
+    g_laterTransfers = 0;
+    g_giveUps = 0;
     g_hangAt = 0;
     g_hangResult = OS_ETIMEOUT;
+    g_transfers = 0;
+    g_failAt = 0;
+    g_failResult = OS_EOK;
+    g_controls = 0;
+    g_controlCode = USBTRANSFERCODE_SUCCESS;
+    g_resetResult = OS_EOK;
+    g_removeAt = 0;
     g_statusTransfers = 0;
     g_lastDebug[0] = '\0';
 
@@ -957,10 +1052,11 @@ __TestFailedRead(void)
     // The data stage stalls, so the model writes nothing to the buffer.
     CHECK(buffer != NULL);
     __SetupDevice(ProtocolBulk);
+    g_device.TransferTimeoutMs = MSD_TRANSFER_TIMEOUT_MS;
     g_device.Descriptor.SectorCount = TEST_SECTOR_COUNT;
     __AddAnswer(SCSI_READ, TestEndFailedDataStall, 0x3, 0x11, 0x00);
-    (void)__TransferSectors(
-        &g_device, STORAGE_OPERATION_READ, 0, TEST_POOL_HANDLE, (unsigned int)(uintptr_t)buffer, 1, &sectors);
+    CHECK(__TransferSectors(
+        &g_device, STORAGE_OPERATION_READ, 0, TEST_POOL_HANDLE, (uintptr_t)buffer, 1, &sectors) == OS_EDEVFAULT);
     __CheckCommands(expected, sizeof(expected));
     CHECK(sectors == 0 && g_problems == 1);
     CHECK(strstr(g_lastProblem, "sense key 0x3, code 0x11/0x0") != NULL);
@@ -968,9 +1064,370 @@ __TestFailedRead(void)
     puts("MSD start: failed read logged once with its sense data passed");
 }
 
+// Reads or writes 4 sectors of a ready disk. Sets up nothing else, so that a test can
+// choose how the transfers end first.
+static oserr_t
+__Move(
+    _In_  int     operation,
+    _Out_ size_t* sectors)
+{
+    static uint8_t buffer[4 * TEST_SECTOR_SIZE];
+
+    *sectors = 99;
+    return __TransferSectors(&g_device, operation, 0, TEST_POOL_HANDLE, (uintptr_t)&buffer[0], 4, sectors);
+}
+
+static void
+__SetupReady(void)
+{
+    __SetupDevice(ProtocolBulk);
+    g_device.State = MSD_DEVICE_READY;
+    g_device.TransferTimeoutMs = MSD_TRANSFER_TIMEOUT_MS;
+    g_device.Descriptor.SectorCount = TEST_SECTOR_COUNT;
+}
+
+// A read or a write that fails is an error with 0 sectors, whatever the way it fails. The
+// caller may only look at the status.
+static void
+__TestFailureIsError(void)
+{
+    static const enum TestCommandEnd ends[] = {
+        TestEndFailed, TestEndFailedDataStall, TestEndPassedDataStall, TestEndPhaseError,
+        TestEndFailedBadSignature, TestEndPassedOldTag, TestEndEmptyStatus, TestEndStatusStall
+    };
+    static const enum USBTransferCode codes[] = {
+        USBTRANSFERCODE_STALL, USBTRANSFERCODE_NORESPONSE, USBTRANSFERCODE_BABBLE, USBTRANSFERCODE_BUFFERERROR
+    };
+    static const int     operations[] = { STORAGE_OPERATION_READ, STORAGE_OPERATION_WRITE };
+    static const uint8_t commands[] = { SCSI_READ, SCSI_WRITE };
+    size_t               sectors;
+
+    for (int o = 0; o < 2; o++) {
+        __SetupReady();
+        CHECK(__Move(operations[o], &sectors) == OS_EOK && sectors == 4 && g_problems == 0);
+
+        for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+            __SetupReady();
+            __AddAnswer(commands[o], ends[i], 0x3, 0x11, 0x00);
+            CHECK(__Move(operations[o], &sectors) == OS_EDEVFAULT && sectors == 0 && g_problems == 1);
+        }
+
+        // A transfer error in each of the three stages.
+        for (int stage = 1; stage <= 3; stage++) {
+            for (size_t i = stage == 1 ? 0 : 1; i < sizeof(codes) / sizeof(codes[0]); i++) {
+                __SetupReady();
+                g_failAt = stage;
+                g_failCode = codes[i];
+                CHECK(__Move(operations[o], &sectors) == OS_EDEVFAULT && sectors == 0 && g_problems == 1);
+            }
+        }
+    }
+    puts("MSD start: every read and write that fails is an error with 0 sectors passed");
+}
+
+// The status block of a command that passed tells how many bytes were not moved. A
+// command that moved nothing, or less than a sector, is an error, and so is a residue
+// larger than the data. The number of sectors never wraps around.
+static void
+__TestResidue(void)
+{
+    static const struct { uint32_t Residue; size_t Sectors; } cases[] = {
+        { 0, 4 }, { 1, 3 }, { TEST_SECTOR_SIZE, 3 }, { 3 * TEST_SECTOR_SIZE, 1 }, { 3 * TEST_SECTOR_SIZE + 1, 0 },
+        { 4 * TEST_SECTOR_SIZE, 0 }, { 4 * TEST_SECTOR_SIZE + 1, 0 }, { 0xFFFFFFFF, 0 }
+    };
+    size_t sectors;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        __SetupReady();
+        g_residue = cases[i].Residue;
+        __AddAnswer(SCSI_READ, TestEndPassedResidue, 0, 0, 0);
+        CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == (cases[i].Sectors != 0 ? OS_EOK : OS_EDEVFAULT));
+        CHECK(sectors == cases[i].Sectors && g_problems == (cases[i].Sectors != 0 ? 0 : 1));
+    }
+
+    // The UFI transports have no status block. What is in its buffer means nothing.
+    __SetupReady();
+    g_device.Protocol = ProtocolCB;
+    g_device.Operations = &UfiOperations;
+    g_device.StatusBlock->DataResidue = 0xA5A5A5A5;
+    CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_EOK && sectors == 4);
+    puts("MSD start: data residue of a passed command checked passed");
+}
+
+// The device is gone when the controller has cancelled a transfer for a detach, or does
+// not know the device any more. No recovery is sent and nothing is logged, in any stage
+// of a read, a write and a flush.
+static void
+__TestGoneTransfer(void)
+{
+    static const struct { oserr_t Result; enum USBTransferCode Code; } ways[] = {
+        { OS_EOK, USBTRANSFERCODE_CANCELLED }, { OS_ENOENT, USBTRANSFERCODE_NAK }
+    };
+    size_t sectors;
+
+    for (int way = 0; way < 2; way++) {
+        for (int stage = 1; stage <= 3; stage++) {
+            for (int operation = 0; operation < 3; operation++) {
+                if (operation == 2 && stage == 3) {
+                    continue; // A flush has two stages.
+                }
+                __SetupReady();
+                g_failAt = stage;
+                g_failResult = ways[way].Result;
+                g_failCode = ways[way].Code;
+                if (operation == 2) {
+                    CHECK(__SynchronizeCache(&g_device) == OS_ENOENT);
+                } else {
+                    CHECK(__Move(operation == 0 ? STORAGE_OPERATION_READ : STORAGE_OPERATION_WRITE, &sectors)
+                        == OS_ENOENT && sectors == 0);
+                }
+                CHECK(g_problems == 0 && g_controls == 0 && g_transfers == stage);
+            }
+        }
+
+        // During the start, and while the sense data of a failed command is read.
+        for (int i = 1; i <= 13; i++) {
+            __SetupDevice(ProtocolBulk);
+            __AddAnswer(SCSI_TEST_UNIT_READY, TestEndFailed, __SENSE_KEY_UNIT_ATTENTION, 0x29, 0x00);
+            __AddAnswer(SCSI_TEST_UNIT_READY, TestEndPassed, 0, 0, 0);
+            g_failAt = i;
+            g_failResult = ways[way].Result;
+            g_failCode = ways[way].Code;
+            CHECK(MSDDeviceStart(&g_device) == OS_ECANCELLED);
+            CHECK(g_problems == 0 && g_debugLines == 0 && g_controls == 0 && g_transfers == i && g_bufferCount == 0);
+        }
+        for (int i = 4; i <= 6; i++) {
+            __SetupReady();
+            __AddAnswer(SCSI_READ, TestEndFailed, 0x3, 0x11, 0x00);
+            g_failAt = i;
+            g_failResult = ways[way].Result;
+            g_failCode = ways[way].Code;
+            CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && sectors == 0);
+            CHECK(g_problems == 0 && g_controls == 0 && g_bufferCount == 0);
+        }
+    }
+    puts("MSD start: a cancelled transfer or an unknown device ends every command quietly passed");
+}
+
+// The device goes during a recovery: the disk starts to leave in one of its requests, a
+// control request is cancelled, or the controller does not know the device.
+static void
+__TestGoneRecovery(void)
+{
+    static const enum TestCommandEnd ends[] = { TestEndFailedDataStall, TestEndStatusStall };
+    size_t sectors;
+
+    for (int e = 0; e < 2; e++) {
+        for (int i = 1; i <= 2; i++) {
+            __SetupReady();
+            __AddAnswer(SCSI_READ, ends[e], 0x3, 0x11, 0x00);
+            g_removeAt = i;
+            CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && sectors == 0);
+            CHECK(g_problems == 0 && g_controls == i);
+        }
+        __SetupReady();
+        __AddAnswer(SCSI_READ, ends[e], 0x3, 0x11, 0x00);
+        g_controlCode = USBTRANSFERCODE_CANCELLED;
+        CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && g_problems == 0 && g_controls == 1);
+
+        __SetupReady();
+        __AddAnswer(SCSI_READ, ends[e], 0x3, 0x11, 0x00);
+        g_resetResult = OS_ENOENT;
+        CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && g_problems == 0 && g_controls == 2);
+    }
+
+    // The full recovery after a stalled command block and after a transfer error.
+    for (int stage = 1; stage <= 2; stage++) {
+        for (int i = 1; i <= 5; i++) {
+            __SetupReady();
+            g_failAt = stage;
+            g_failCode = stage == 1 ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_NORESPONSE;
+            g_removeAt = i;
+            CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && sectors == 0);
+            CHECK(g_problems == 0 && g_controls == i);
+        }
+        __SetupReady();
+        g_failAt = stage;
+        g_failCode = stage == 1 ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_NORESPONSE;
+        g_controlCode = USBTRANSFERCODE_CANCELLED;
+        CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && g_problems == 0 && g_controls == 1);
+    }
+
+    // A recovery that fails for another reason is logged with the stage, once.
+    __SetupReady();
+    g_failAt = 2;
+    g_failCode = USBTRANSFERCODE_NORESPONSE;
+    g_controlCode = USBTRANSFERCODE_NORESPONSE;
+    CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_EDEVFAULT && g_problems == 1);
+    CHECK(strstr(g_lastProblem, "then the bulk-only reset request failed") != NULL);
+    puts("MSD start: a device that goes during a recovery gets no further request passed");
+}
+
+// A disk that is gone gets no transfer at all. When only the driver stops, a command that
+// runs is finished, and only a new command of the start is not sent.
+static void
+__TestLeaving(void)
+{
+    size_t sectors;
+
+    __SetupReady();
+    g_device.State = MSD_DEVICE_LEAVING;
+    g_device.RemoveReason = DeviceRemoveGone;
+    CHECK(__Move(STORAGE_OPERATION_READ, &sectors) == OS_ENOENT && g_transfers == 0);
+    g_device.RemoveReason = DeviceRemoveGoneBusNotStopped;
+    CHECK(__Move(STORAGE_OPERATION_WRITE, &sectors) == OS_ENOENT && g_transfers == 0);
+    g_device.RemoveReason = DeviceRemoveLeaving;
+    CHECK(__Move(STORAGE_OPERATION_WRITE, &sectors) == OS_EOK && sectors == 4 && g_transfers == 3);
+    CHECK(MSDDeviceStart(&g_device) == OS_ECANCELLED && g_transfers == 3);
+    CHECK(g_problems == 0 && g_debugLines == 0);
+    puts("MSD start: no transfer for a disk that is gone passed");
+}
+
+// Runs one read, write or flush (operation 2) as the request handlers do.
+static oserr_t
+__Command(
+    _In_ int operation)
+{
+    size_t  sectors;
+    oserr_t oserr;
+
+    oserr = __BeginCommand(&g_device);
+    if (oserr != OS_EOK) {
+        CHECK(!g_commandLocked);
+        return oserr;
+    }
+    oserr = operation == 2 ? __SynchronizeCache(&g_device) :
+        __Move(operation == 0 ? STORAGE_OPERATION_READ : STORAGE_OPERATION_WRITE, &sectors);
+    oserr = __EndCommand(&g_device, oserr);
+    CHECK(!g_commandLocked && g_device.Transport == MSD_TRANSPORT_WORKS);
+    return oserr;
+}
+
+// The time limit of a transfer after the start: 30 seconds, and one more for each 512 KiB of
+// its data.
+static void
+__TestLimits(void)
+{
+    static const struct { size_t Length; uint32_t Limit; } cases[] = {
+        { 31, 30000 }, { 512 * 1024 - 1, 30000 }, { 512 * 1024, 31000 }, { 1024 * 1024 + 1, 32000 },
+        { 65535 * 512, 93000 }, { 0xFFFFFFFF, 30000 + 8191 * 1000 }
+    };
+    enum USBTransferCode transferCode;
+    USBTransfer_t        transfer = { 0 };
+    size_t               transferred;
+
+    CHECK(MSD_TRANSFER_TIMEOUT_MS == 30000 && MSD_FLUSH_TRANSFER_TIMEOUT_MS == 60000);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        __SetupReady();
+        transfer.Length = cases[i].Length;
+        g_failAt = 1;
+        g_failResult = OS_ETIMEOUT;
+        CHECK(MSDTransferQueue(&g_device, &transfer, &transferCode, &transferred) == OS_ETIMEOUT);
+        CHECK(g_laterLimit == cases[i].Limit && g_device.Transport == MSD_TRANSPORT_TIMED_OUT);
+    }
+    puts("MSD start: time limit of a transfer by its length passed");
+}
+
+// A transfer after the start runs into its limit, in each stage of a read, a write, a flush
+// and of the REQUEST SENSE after a failed read. The bulk-only reset recovery follows: the
+// reset and both endpoints, five requests. Then the disk takes commands again. The request
+// fails, with one error line that names the stage.
+static void
+__TestTimeoutRecovered(void)
+{
+    char expected[128];
+
+    for (int operation = 0; operation < 3; operation++) {
+        for (int stage = 1; stage <= (operation == 2 ? 2 : 3); stage++) {
+            __SetupReady();
+            g_failAt = stage;
+            g_failResult = OS_ETIMEOUT;
+            g_failCode = USBTRANSFERCODE_TIMEOUT;
+            CHECK(__Command(operation) == OS_EDEVFAULT);
+            CHECK(g_controls == 5 && g_giveUps == 0 && g_device.State == MSD_DEVICE_READY);
+            CHECK(g_transfers == stage);
+            if (operation != 2) {
+                snprintf(expected, sizeof(expected), "%s stage: no answer from the controller within 30 seconds",
+                         stage == 1 ? "command" : stage == 2 ? "data" : "status");
+                CHECK(g_problems == 1 && strstr(g_lastProblem, expected) != NULL);
+            }
+
+            // The recovery ended the command on the disk. The model does the same.
+            g_dataPending = false;
+            g_statusPending = false;
+            CHECK(__Command(operation) == OS_EOK && g_controls == 5);
+        }
+    }
+
+    for (int stage = 4; stage <= 6; stage++) {
+        __SetupReady();
+        __AddAnswer(SCSI_READ, TestEndFailed, 0x3, 0x11, 0x00);
+        g_failAt = stage;
+        g_failResult = OS_ETIMEOUT;
+        g_failCode = USBTRANSFERCODE_TIMEOUT;
+        CHECK(__Command(0) == OS_EDEVFAULT && g_controls == 5 && g_giveUps == 0 && g_problems == 1);
+    }
+    puts("MSD start: a transfer that ran into its limit is followed by the reset recovery passed");
+}
+
+// The disk is given up when the recovery fails, when the controller did not confirm the
+// cancel, and when the transport has no recovery. One more error line says so. The next
+// command is refused without a transfer.
+static void
+__TestGivenUp(void)
+{
+    static const struct { oserr_t Result; bool Ufi; int Controls; const char* Reason; } cases[] = {
+        { OS_ETIMEOUT, false, 1, "given up (the bulk-only reset request)" },
+        { OS_EINPROGRESS, false, 0, "given up (the controller did not confirm the cancel)" },
+        { OS_ETIMEOUT, true, 0, "given up (its transport has no recovery)" }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int stage = 1; stage <= 3; stage++) {
+            __SetupReady();
+            g_controlCode = USBTRANSFERCODE_TIMEOUT;
+            if (cases[i].Ufi) {
+                g_device.Operations = &UfiOperations;
+            }
+            g_failAt = stage;
+            g_failResult = cases[i].Result;
+            g_failCode = USBTRANSFERCODE_TIMEOUT;
+            if (cases[i].Ufi) {
+                // The double of the transport queues nothing itself.
+                CHECK(__BeginCommand(&g_device) == OS_EOK);
+                g_device.Transport = MSD_TRANSPORT_TIMED_OUT;
+                CHECK(__EndCommand(&g_device, OS_ETIMEOUT) == OS_EDEVFAULT);
+            } else {
+                CHECK(__Command(0) == OS_EDEVFAULT && g_transfers == stage && g_problems == 2);
+            }
+            CHECK(g_giveUps == 1 && g_controls == cases[i].Controls);
+            CHECK(strstr(g_lastProblem, cases[i].Reason) != NULL);
+
+            g_transfers = 0;
+            CHECK(__Command(1) == OS_EDEVFAULT && g_transfers == 0 && g_giveUps == 1);
+        }
+    }
+
+    // The device goes during the recovery, or is gone when the limit is over. That is a pull.
+    for (int i = 0; i <= 5; i++) {
+        __SetupReady();
+        g_failAt = 2;
+        g_failResult = OS_ETIMEOUT;
+        g_failCode = USBTRANSFERCODE_TIMEOUT;
+        g_removeAt = i;
+        if (i == 0) {
+            g_controlCode = USBTRANSFERCODE_CANCELLED;
+        }
+        CHECK(__Command(0) == OS_ENOENT && g_giveUps == 0 && g_problems == 1);
+        // The mark of a removal stays, and a new command is refused.
+        CHECK(i == 0 || __Command(0) == OS_ENOENT);
+    }
+    puts("MSD start: a disk that cannot be recovered is given up passed");
+}
+
 // A started device prints one debug line with its vendor, product, sector
 // count and sector size. Every transfer of the start has the time limit of
-// the start, and a read after the start has none.
+// the start, and a read after the start has 30 seconds.
 static void
 __TestStartedLine(void)
 {
@@ -980,14 +1437,15 @@ __TestStartedLine(void)
     CHECK(MSDDeviceStart(&g_device) == OS_EOK);
     CHECK(g_debugLines == 1 && g_problems == 0);
     CHECK(strcmp(g_lastDebug, "MSD device 7: SanDisk Cruzer Blade, 4096 sectors of 512 bytes") == 0);
-    CHECK(g_timedTransfers == 8 && g_untimedTransfers == 0);
-    CHECK(g_device.TransferTimeoutMs == 0 && g_bufferCount == 0);
+    CHECK(g_timedTransfers == 8 && g_laterTransfers == 0);
+    CHECK(g_device.TransferTimeoutMs == MSD_TRANSFER_TIMEOUT_MS && g_bufferCount == 0);
 
     // A command after the start, as filed's reads and flushes send them.
     CHECK(__ExecuteCommand(&g_device, STORAGE_OPERATION_READ, SCSI_TEST_UNIT_READY, 0, 0, 0, 0, &transferCode)
         == OS_EOK);
-    CHECK(transferCode == USBTRANSFERCODE_SUCCESS && g_timedTransfers == 8 && g_untimedTransfers == 2);
-    puts("MSD start: one debug line for a started device, start transfers timed, later commands not passed");
+    CHECK(transferCode == USBTRANSFERCODE_SUCCESS && g_timedTransfers == 8 && g_laterTransfers == 2);
+    CHECK(g_laterLimit == MSD_TRANSFER_TIMEOUT_MS);
+    puts("MSD start: one debug line for a started device, start transfers with their own limit passed");
 }
 
 // One transfer of the start gets no answer from the controller. The start
@@ -1022,7 +1480,7 @@ __TestNoAnswer(void)
         }
         CHECK(strcmp(g_lastProblem, expected) == 0);
         CHECK(g_problems == 1 && g_debugLines == 0 && g_timedTransfers == i + 1);
-        CHECK(g_device.TransferTimeoutMs == 0 && g_bufferCount == 0);
+        CHECK(g_bufferCount == 0);
         CHECK(g_device.CommandBlock == g_commandBlock && g_device.StatusBlock == g_statusBlock);
     }
 
@@ -1133,6 +1591,14 @@ main(void)
     __TestOtherFailures();
     __TestUfi();
     __TestFailedRead();
+    __TestFailureIsError();
+    __TestResidue();
+    __TestGoneTransfer();
+    __TestGoneRecovery();
+    __TestLeaving();
+    __TestLimits();
+    __TestTimeoutRecovered();
+    __TestGivenUp();
     __TestStartedLine();
     __TestNoAnswer();
     __TestShortAnswers();

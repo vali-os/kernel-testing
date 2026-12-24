@@ -113,6 +113,21 @@ __wrap_gracht_client_await(gracht_client_t* client, struct gracht_message_contex
     return __real_gracht_client_await(client, context, flags);
 }
 
+int __real_gracht_client_await_timeout(gracht_client_t*, struct gracht_message_context*, unsigned int, uint32_t);
+
+// The same for a wait with a time limit.
+int
+__wrap_gracht_client_await_timeout(gracht_client_t* client, struct gracht_message_context* context,
+                                   unsigned int flags, uint32_t timeoutMs)
+{
+    g_flags = flags;
+    if (g_sends > 0 && g_answers[g_sends - 1].Kind == ANSWER_WAIT_FAILS) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return __real_gracht_client_await_timeout(client, context, flags, timeoutMs);
+}
+
 struct gracht_client*
 ResultHostStart(void)
 {

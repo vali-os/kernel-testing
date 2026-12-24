@@ -187,7 +187,7 @@ __HasPending(const struct TestDisplay* display)
 }
 
 static oserr_t
-__Apply(void* context, uint32_t slot, uint32_t mode)
+__Apply(void* context, uint32_t slot, uint32_t mode, uint32_t refreshMillihertz)
 {
     struct TestDisplay* display = context;
 
@@ -200,6 +200,9 @@ __Apply(void* context, uint32_t slot, uint32_t mode)
     if (display->Images[slot].Width != g_modes[mode].Width || display->Images[slot].Height != g_modes[mode].Height) {
         return OS_EINVALPARAMS;
     }
+
+    // The pauses between two tries follow from the rate of the mode that is applied.
+    assert(refreshMillihertz == g_modes[mode].RefreshMillihertz);
     if (__HasPending(display)) {
         return OS_EBUSY;
     }

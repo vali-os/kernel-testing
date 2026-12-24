@@ -13,11 +13,11 @@ sys.path.insert(0, str(ROOT / 'testing'))
 import arm64_modules
 
 # The pool sizes the kernel picks when the loader marks no pool:
-# - Raspberry Pi 4 (BCM2711): 176 MiB (contiguous scanbuffers), or 48 MiB when
-#   no free RAM region that every DMA route reaches holds 176 MiB.
+# - Raspberry Pi 4 (BCM2711): 184 MiB (contiguous scanbuffers), or 48 MiB when
+#   no free RAM region that every DMA route reaches holds 184 MiB.
 # - Raspberry Pi 5 / CM5 (BCM2712): 24 MiB (iommu4 scattered scanbuffers).
 # - Generic ACPI ARM64: 16 MiB.
-POOL = 0xb000000
+POOL = 0xb800000
 SMALL_POOL = 0x3000000
 PI5_POOL = 0x1800000
 GENERIC_POOL = 0x1000000
@@ -179,7 +179,7 @@ def run(args):
                 command.append(reasons[name])
             subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
             cases.append((name, command))
-        # Every board ends below 1 GiB: Pi 4 gets 176 MiB, Pi 5 and CM5 get 24 MiB.
+        # Every board ends below 1 GiB: Pi 4 gets 184 MiB, Pi 5 and CM5 get 24 MiB.
         for board, size, mode in (
                 ('bcm2711-rpi-4-b', POOL, '0'),
                 ('bcm2712-rpi-5-b', PI5_POOL, '10'),
@@ -251,7 +251,7 @@ def run(args):
         command = [str(board), hex(0x40000000 - POOL), str(ok), '0']
         subprocess.run([str(binary), *command], env=environment, check=True, timeout=10)
         cases.append(('pi4-v3d', command))
-        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4 (176 MiB), Pi 5 and CM5 (24 MiB) boards, '
+        print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4 (184 MiB), Pi 5 and CM5 (24 MiB) boards, '
               'the 1 GB, 4 GB and 8 GB Pi 4 trees, the step back to 48 MiB, the last case without a pool and '
               'the Pi 4 tree with the V3D enabled passed', flush=True)
         # The board setup prints the report of the pool size.
@@ -300,15 +300,19 @@ def run(args):
                  '!__DmaExtentValid(window->ChildBase, window->Length, UINT64_MAX)',
                  '!__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)', 'pi4-v3d'),
                 # The Raspberry Pi 4 answers the generic 16 MiB: the pool lands
-                # 160 MiB higher.
+                # 168 MiB higher.
                 ('rpi-pool-generic-size', RPI_SIZE_SOURCE,
-                 '#define __RPI4_DEVICE_POOL_SIZE       0xB000000U', '#define __RPI4_DEVICE_POOL_SIZE       0x1000000U',
+                 '#define __RPI4_DEVICE_POOL_SIZE       0xB800000U', '#define __RPI4_DEVICE_POOL_SIZE       0x1000000U',
                  'bcm2711-rpi-4-b'),
                 ('rpi5-pool-pi4-size', RPI_SIZE_SOURCE,
-                 '#define __RPI5_DEVICE_POOL_SIZE       0x1800000U', '#define __RPI5_DEVICE_POOL_SIZE       0xB000000U',
+                 '#define __RPI5_DEVICE_POOL_SIZE       0x1800000U', '#define __RPI5_DEVICE_POOL_SIZE       0xB800000U',
                  'bcm2712-rpi-5-b'),
                 ('rpi4-pool-old-size', RPI_SIZE_SOURCE,
-                 '#define __RPI4_DEVICE_POOL_SIZE       0xB000000U', '#define __RPI4_DEVICE_POOL_SIZE       0x3000000U',
+                 '#define __RPI4_DEVICE_POOL_SIZE       0xB800000U', '#define __RPI4_DEVICE_POOL_SIZE       0x3000000U',
+                 'pi4-4gb'),
+                # The size before the console image got its room.
+                ('rpi4-pool-without-console', RPI_SIZE_SOURCE,
+                 '#define __RPI4_DEVICE_POOL_SIZE       0xB800000U', '#define __RPI4_DEVICE_POOL_SIZE       0xB000000U',
                  'pi4-4gb'),
                 # A Raspberry Pi 4 without RAM above 1 GiB gets the small pool.
                 ('rpi4-1gb-small-pool', RPI_SIZE_SOURCE,
@@ -329,7 +333,7 @@ def run(args):
                  'g_rpi5PoolSizes[] = { __RPI5_DEVICE_POOL_SIZE }',
                  'g_rpi5PoolSizes[] = { __RPI5_DEVICE_POOL_SIZE, 0x1000000U }', 'pi5-short-window'),
                 ('rpi-tries-again-after-tree-error', RPI_SIZE_SOURCE,
-                 '        if (status != OS_ENOENT) {', '        if (false) {', 'missing'),
+                 '        } else if (status != OS_ENOENT) {', '        } else if (false) {', 'missing'),
                 ('rpi-missing-region-ignored', RPI_SIZE_SOURCE,
                  '    return status;\n}\n\nvoid', '    return OS_EOK;\n}\n\nvoid', 'pi4-no-region'),
                 ('rpi-placement-not-recorded', RPI_SIZE_SOURCE,

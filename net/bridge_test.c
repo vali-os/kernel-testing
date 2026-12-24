@@ -240,6 +240,10 @@ static uint32_t g_txControlReserve;
 static uint32_t g_controlPackets;
 static uint32_t g_controlBlocks;
 
+// The source for the driver messages of the next stack. Empty for a stack without
+// drivers.
+static NetSchedulerSource_t g_adapterSource;
+
 // The model the running test uses. Publish keeps its instance up to date.
 static Fake_t* g_current;
 
@@ -269,6 +273,7 @@ FillCoreConfig(
         .Context = fake, .RxRelease = FakeRxRelease, .TxAcquire = FakeTxAcquire,
         .TxSubmit = FakeTxSubmit, .TxCancel = FakeTxCancel
     };
+    config->Adapters = g_adapterSource;
     config->MaxInterfaces = 4;
     config->MaxRoutes = 4;
     config->MaxAddresses = 4;
@@ -675,6 +680,120 @@ TestReceiveAndRelease(void)
     }
     CHECK(fake.Released == 12);
     CheckIdle(core);
+}
+
+// The room in the list of waiting frames shrinks with each frame that waits and
+// grows when the worker takes one. A frame that a protocol keeps is not in the
+// list, and a question changes nothing.
+static void
+TestRoomForReceivedFrames(void)
+{
+    Fake_t        fake;
+    NetCore_t*    core = NewCore(&fake, 64, 4, 32);
+    NetBridge_t*  bridge = NetCoreGetBridge(core);
+    NetBridgeRx_t rx;
+    uint32_t      i;
+
+    BringUp(core, 1);
+    CHECK(NetBridgeRxHasRoom(bridge, 64) && !NetBridgeRxHasRoom(bridge, 65));
+
+    // 64 places have room for a message of 39 frames until 26 frames wait.
+    for (i = 0; i < 25; i++) {
+        CHECK(Offer(&fake, i, 64));
+        CHECK(NetBridgeRxHasRoom(bridge, 39));
+    }
+    CHECK(Offer(&fake, 25, 64));
+    CHECK(!NetBridgeRxHasRoom(bridge, 39) && !NetBridgeRxHasRoom(bridge, 39));
+    CHECK(NetBridgeRxHasRoom(bridge, 38) && NetBridgeRxHasWork(bridge));
+    CHECK_OK(NetBridgeRxNext(bridge, &rx));
+    CHECK(NetBridgeRxHasRoom(bridge, 39) && !NetBridgeRxHasRoom(bridge, 40));
+    NetBridgeRxDrop(bridge, &rx);
+
+    // A full list has no room, and room for nothing is always there.
+    for (i = 26; i < 64; i++) {
+        CHECK(Offer(&fake, i, 64));
+    }
+    CHECK(NetBridgeRxHasRoom(bridge, 1) && !NetBridgeRxHasRoom(bridge, 2) && NetBridgeRxHasRoom(bridge, 0));
+
+    fake.Keep = true;
+    Settle(core);
+    CHECK(fake.KeptCount == 4 && NetBridgeRxHasRoom(bridge, 64));
+    for (i = 0; i < 4; i++) {
+        CHECK_OK(NetPacketRelease(NetCoreGetPackets(core), &fake.Kept[i]));
+    }
+    Settle(core);
+    CHECK(fake.Released == 64);
+    CheckIdle(core);
+}
+
+// A driver side that always has a message. Each one brings a frame.
+static uint32_t g_messages;
+static bool     g_messagesEnd;
+static uint32_t g_commandsRun;
+
+static bool
+FakeHasMessage(void* context, uint64_t now)
+{
+    return !g_messagesEnd;
+}
+
+static void
+FakeRunMessage(void* context, uint64_t now)
+{
+    // The frame of this message is taken in the same round, so none waits here.
+    CHECK(!NetBridgeRxHasWork(g_current->HookBridge));
+    CHECK(now == g_current->Now);
+    // The first message comes before the command of the same round.
+    CHECK(g_messages != 0 || g_commandsRun == 0);
+    CHECK(Offer(g_current, g_messages % 64, 64));
+    g_messages++;
+}
+
+static oserr_t
+CountCommand(NetCore_t* core, void* context)
+{
+    g_commandsRun++;
+    return OS_EOK;
+}
+
+// The source for the driver messages comes first in a round, and what a message
+// brings is handled in the same round. It keeps the quota it came with, and without
+// one it gets the quota of the others. Endless messages hold back nothing else.
+static void
+TestAdapterSource(void)
+{
+    // Three messages with their own quota. Without it the 16 items of a pass are the
+    // limit: one command, and rounds of a message, its frame and, from the second
+    // one on, the return of the frame before.
+    const struct { uint32_t Quota, Messages, Received; } cases[] = { { 3, 3, 3 }, { 0, 6, 5 } };
+    NetCommand_t command = { .Type = NET_COMMAND_CALL, .Function = CountCommand };
+    uint32_t     i;
+
+    for (i = 0; i < 2; i++) {
+        Fake_t     fake;
+        NetCore_t* core;
+
+        g_adapterSource = (NetSchedulerSource_t) {
+            .HasWork = FakeHasMessage, .RunOne = FakeRunMessage, .Quota = cases[i].Quota
+        };
+        g_messagesEnd = true;
+        core = NewCore(&fake, 64, 4, 32);
+        g_adapterSource = (NetSchedulerSource_t) { 0 };
+        BringUp(core, 1);
+
+        g_messagesEnd = false;
+        g_messages = 0;
+        g_commandsRun = 0;
+        CHECK_OK(NetCoreSubmit(core, &command));
+        CHECK(NetCoreRunPass(core));
+        CHECK(g_messages == cases[i].Messages);
+        CHECK(g_commandsRun == 1 && NetCoreGetEthernet(core)->Received == cases[i].Received);
+
+        g_messagesEnd = true;
+        Settle(core);
+        CHECK(fake.Released == g_messages);
+        CheckIdle(core);
+    }
 }
 
 static void
@@ -3564,6 +3683,8 @@ main(void)
     TestBridgeFinishesPortReleases();
     TestPhysicalRemovalReclaimsInterfaces();
     TestRemovalBeforeRediscovery();
+    TestRoomForReceivedFrames();
+    TestAdapterSource();
     TestFrameIsWrittenIntoTheSlot();
     TestFrameLimit();
     TestFrameAbortAndFailedCommit();

@@ -128,6 +128,34 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
                 '    status = __AwaitAnswerOrForget(&msg.base, 0);\n'
                 '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
                 '    if (ctt_usbhost_reset_endpoint_result('),
+            'dequeue of a periodic transfer without a time limit': (
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CANCEL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_dequeue_result(',
+                '    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_dequeue_result('),
+            'restart of a periodic transfer without a time limit': (
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CONTROL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_reset_periodic_result(',
+                '    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_reset_periodic_result('),
+            'restart without an answer taken as done': (
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CONTROL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_reset_periodic_result(',
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CONTROL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return OS_EOK;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_reset_periodic_result('),
+            'dequeue without an answer taken as done': (
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CANCEL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return status;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_dequeue_result(',
+                '    status = __AwaitAnswerOrForget(&msg.base, USB_CANCEL_TIMEOUT_MS);\n'
+                '    if (status != OS_EOK) {\n        return OS_EOK;\n    }\n\n'
+                '    rpcStatus = ctt_usbhost_dequeue_result('),
             'loop on a zero descriptor length': (
                 'if (length < 2 || length > bytesLeft) {',
                 'if (length > bytesLeft) {'),

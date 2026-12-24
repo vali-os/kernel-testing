@@ -11,6 +11,7 @@
 #include "routing/output/output-private.h"
 #include "base/packet/checksum.h"
 #include <ddk/utils.h>
+#include <unistd.h>
 
 #define SECOND       1000000000ULL
 #define MODULE       3
@@ -49,9 +50,11 @@ typedef struct Rig {
     uint64_t             Now;
 
     // The bridge. DataRoom and ControlRoom are the places that are left, and
-    // the two statuses make a call fail. A slot has old bytes in it.
+    // the two statuses make a call fail. A slot has SlotSize bytes and old
+    // bytes in it.
     uint32_t             DataRoom;
     uint32_t             ControlRoom;
+    uint32_t             SlotSize;
     oserr_t              BeginStatus;
     oserr_t              CommitStatus;
     bool                 FrameOpen;
@@ -122,7 +125,7 @@ BeginFrame(void* context, const NetBindingRef_t* binding, enum NetPacketClass pa
     rig->Open.Class = packetClass;
     rig->Open.Sender = sender;
     rig->Open.Binding = *binding;
-    CHECK_OK(NetFrameInit(frameOut, rig->Open.Bytes, 1514, 1));
+    CHECK_OK(NetFrameInit(frameOut, rig->Open.Bytes, rig->SlotSize, 1));
     return OS_EOK;
 }
 
@@ -391,6 +394,7 @@ StartWithPackets(
     rig->Now = 1000 * SECOND;
     rig->DataRoom = MAX_SENT;
     rig->ControlRoom = MAX_SENT;
+    rig->SlotSize = 1514;
     rig->LinkHeaderSize = 14;
     CHECK_OK(NetPacketContextCreate(packets, &rig->Packets));
     CHECK_OK(NetInterfaceTableCreate(2, &rig->Interfaces));
@@ -858,6 +862,145 @@ TestFailures(void)
     Stop(&rig);
 }
 
+// The log lines of a part of a test. The log of the host tests goes to stderr
+// when NET_TEST_VERBOSE is set, so stderr goes to a file in that part.
+typedef struct LogCapture {
+    FILE* File;
+    int   SavedStderr;
+    bool  WasVerbose;
+} LogCapture_t;
+
+static void
+StartLogCapture(
+    LogCapture_t* capture)
+{
+    capture->WasVerbose = getenv("NET_TEST_VERBOSE") != NULL;
+    capture->File = tmpfile();
+    capture->SavedStderr = dup(STDERR_FILENO);
+    CHECK(capture->File != NULL && capture->SavedStderr >= 0);
+    CHECK(setenv("NET_TEST_VERBOSE", "1", 1) == 0);
+    CHECK(dup2(fileno(capture->File), STDERR_FILENO) >= 0);
+}
+
+// Ends the capture and returns how many warnings were logged in it.
+static uint32_t
+StopLogCapture(
+    LogCapture_t* capture)
+{
+    char     line[256];
+    uint32_t warnings = 0;
+
+    CHECK(dup2(capture->SavedStderr, STDERR_FILENO) >= 0);
+    CHECK(close(capture->SavedStderr) == 0);
+    if (!capture->WasVerbose) {
+        CHECK(unsetenv("NET_TEST_VERBOSE") == 0);
+    }
+
+    rewind(capture->File);
+    while (fgets(line, sizeof(line), capture->File) != NULL) {
+        if (strncmp(line, "[WARN]", 6) == 0) {
+            warnings++;
+        }
+    }
+    CHECK(fclose(capture->File) == 0);
+    return warnings;
+}
+
+// Sends a packet to host 2 and returns how many warnings the send logged.
+static uint32_t
+CountSendWarnings(
+    Rig_t*   rig,
+    uint64_t cookie,
+    oserr_t  expected)
+{
+    LogCapture_t capture;
+    uint32_t     warnings;
+    oserr_t      oserr;
+
+    StartLogCapture(&capture);
+    oserr = Send(rig, Host(10, 0, 0, 2), cookie, 100);
+    warnings = StopLogCapture(&capture);
+    CHECK_STATUS(expected, oserr);
+    return warnings;
+}
+
+// The port stops between the begin and the commit, which is normal and logs no
+// warning. Every other failure of the commit logs one. The send returns the
+// status, no completion runs, and no frame or block is left.
+static void
+TestRefusedCommit(void)
+{
+    static const oserr_t loggedStatuses[3] = { OS_ENOENT, OS_EINVALPARAMS, OS_EUNKNOWN };
+    Rig_t                rig;
+    uint32_t             i;
+
+    Start(&rig);
+    Learn(&rig, Host(10, 0, 0, 2), g_peerLink);
+    rig.CommitStatus = OS_ENOTCONNECTED;
+    CHECK(CountSendWarnings(&rig, 1, OS_ENOTCONNECTED) == 0);
+    for (i = 0; i < 3; i++) {
+        rig.CommitStatus = loggedStatuses[i];
+        CHECK(CountSendWarnings(&rig, 1, loggedStatuses[i]) == 1);
+    }
+
+    CHECK(rig.EndCount == 0 && rig.SentCount == 0 && rig.Aborts == 0 && PacketsInUse(&rig) == 0);
+    CHECK(Stats(&rig).PacketsRefused == 4 && Stats(&rig).PacketsSent == 0 && Stats(&rig).FramesAborted == 0);
+    CHECK(atomic_load(&NetTestErrorLines) == 0);
+
+    // The next packet leaves as usual.
+    rig.CommitStatus = OS_EOK;
+    CHECK(CountSendWarnings(&rig, 1, OS_EOK) == 0);
+    FinishSent(&rig, OS_EOK);
+    CheckEnd(&rig, 1, OS_EOK);
+    Stop(&rig);
+}
+
+// A waiting frame is dropped when its neighbor answers. A port that stopped or is
+// gone at the begin, or that stopped at the commit, logs no warning. Every other
+// drop logs one. The completion runs once with the status in every case.
+static void
+TestDroppedWaitingFrame(void)
+{
+    static const struct {
+        oserr_t  Begin;
+        oserr_t  Commit;
+        uint32_t SlotSize;
+        oserr_t  Status;
+        uint32_t Warnings;
+    } cases[] = {
+        { OS_ENOTCONNECTED, OS_EOK,           1514, OS_ENOTCONNECTED, 0 },
+        { OS_ENOENT,        OS_EOK,           1514, OS_ENOENT,        0 },
+        { OS_EOK,           OS_ENOTCONNECTED, 1514, OS_ENOTCONNECTED, 0 },
+        { OS_EBUSY,         OS_EOK,           1514, OS_EBUSY,         1 },
+        { OS_EUNKNOWN,      OS_EOK,           1514, OS_EUNKNOWN,      1 },
+        { OS_EOK,           OS_ENOENT,        1514, OS_ENOENT,        1 },
+        { OS_EOK,           OS_EUNKNOWN,      1514, OS_EUNKNOWN,      1 },
+        // The frame does not fit the slot, so the copy fails.
+        { OS_EOK,           OS_EOK,           64,   OS_EBUFFER,       1 }
+    };
+    Rig_t        rig;
+    LogCapture_t capture;
+    uint32_t     i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        Start(&rig);
+        CHECK_STATUS(OS_EINPROGRESS, Send(&rig, Host(10, 0, 0, 2), 1, 100));
+        rig.BeginStatus = cases[i].Begin;
+        rig.CommitStatus = cases[i].Commit;
+        rig.SlotSize = cases[i].SlotSize;
+        StartLogCapture(&capture);
+        Learn(&rig, Host(10, 0, 0, 2), g_peerLink);
+        CHECK(StopLogCapture(&capture) == cases[i].Warnings);
+
+        CheckEnd(&rig, 1, cases[i].Status);
+        CHECK(rig.EndCount == 1 && rig.SentCount == 0 && !rig.FrameOpen && PacketsInUse(&rig) == 0);
+        CHECK(Stats(&rig).PacketsQueued == 1 && Stats(&rig).WaitingSent == 0);
+        CHECK(Stats(&rig).WaitingNoRoom == (cases[i].Status == OS_EBUSY ? 1 : 0));
+        CHECK(atomic_load(&NetTestErrorLines) == 0);
+        Stop(&rig);
+    }
+}
+
 // Broadcasts ask nobody for a link address, and a multicast address has none.
 static void
 TestGroupAddresses(void)
@@ -975,6 +1118,8 @@ main(void)
     TestCheckedNeighborDoesNotQueue();
     TestBusy();
     TestFailures();
+    TestRefusedCommit();
+    TestDroppedWaitingFrame();
     TestGroupAddresses();
     TestChecks();
     TestCompletionMayNotSend();

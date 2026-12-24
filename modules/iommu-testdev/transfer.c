@@ -44,6 +44,20 @@ TestdevHasExpectedBars(
 }
 
 oserr_t
+TestdevSetPhysicalAddress(
+    _In_ DeviceIo_t* registers,
+    _In_ uint64_t    physicalAddress)
+{
+    oserr_t status;
+
+    status = __WriteRegister(registers, TESTDEV_REGISTER_PHYSICAL_LOW, (uint32_t)physicalAddress);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __WriteRegister(registers, TESTDEV_REGISTER_PHYSICAL_HIGH, (uint32_t)(physicalAddress >> 32));
+}
+
+oserr_t
 TestdevTransfer(
     _In_  DeviceIo_t* registers,
     _In_  uint64_t    deviceAddress,
@@ -90,8 +104,9 @@ TestdevGetOutcome(
         case TESTDEV_RESULT_WRITE_REFUSED:
             return TestdevOutcomeRefused;
 
-        // The device got to its second step, so its write went through. The
-        // second step uses physical address 0, so its result means nothing.
+        // The device got to its second step, so its write went through. What the
+        // second step found only matters after TestdevSetPhysicalAddress. Without
+        // that call it looks at physical address 0.
         case TESTDEV_RESULT_SUCCESS:
         case TESTDEV_RESULT_READ_FAILED:
         case TESTDEV_RESULT_MISMATCH:

@@ -142,7 +142,7 @@ __ApplyPicture(
         return status;
     }
     sentAt = modes->Now(modes->Context);
-    status = modes->Apply(modes->Context, slot, 0U);
+    status = modes->Apply(modes->Context, slot, 0U, run->Mode.RefreshMillihertz);
     if (status != OS_EOK) {
         ERROR("displaytest: hotplug: apply_state of picture %u answered %u", number, status);
         return status;

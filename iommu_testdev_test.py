@@ -7,6 +7,10 @@ and transfer.c of testing/modules/iommu-testdev. The log lines of a passing run
 must also match what testing/virtio_boot.py --iommu-testdev looks for. The
 same sources are compiled for every Vali target if the Vali compiler is there.
 
+Everything runs twice: for the driver with its five cases, and for a build with
+TESTDEV_RESERVED_ADDRESS, which adds case 6. The boot runner does not know that
+case, so only the lines of the first build are compared with it.
+
 Set CC to the host compiler and VALI_CLANG to the Vali compiler.
 --mutation-check changes the driver in ways the test must catch.
 """
@@ -28,6 +32,9 @@ import virtio_boot  # noqa: E402  The patterns of the boot runner.
 # the generated protocol headers, so only an image build compiles it.
 TEST_SOURCES = ('device.c', 'cases.c', 'transfer.c')
 HEADERS = ('device.h', 'cases.h', 'transfer.h')
+
+# The define of a build with VALI_IOMMU_TESTDEV_RESERVED_ADDRESS=0x800000.
+RESERVED = ['-DTESTDEV_RESERVED_ADDRESS=0x800000ULL']
 
 # Each mutation: what it breaks, the source, the text and its replacement. Each
 # must make an assertion in iommu_testdev_test.c fail.
@@ -59,6 +66,8 @@ MUTATIONS = (
      '!__IsUnchanged(test->Data, test->Length)', 'false'),
     ('a wrong outcome is not counted', 'cases.c',
      '        run->Counts->Failed++;\n', ''),
+    ('a wrong outcome passes', 'cases.c',
+     '    *passedOut = outcome == test->Expected && memoryProblem == NULL;', '    *passedOut = memoryProblem == NULL;'),
     ('the mapping is not taken back after a transfer', 'cases.c',
      '    endStatus = DMAEndTransfer(mapping, TESTDEV_BUFFER_SIZE);\n', '    endStatus = OS_EOK;\n'),
     ('the storage of case 3 is not released', 'cases.c',
@@ -93,6 +102,31 @@ MUTATIONS = (
      '    closeStatus = DMAClose(&dma);\n', '    closeStatus = OS_EOK;\n'),
     ('the registers are not released', 'device.c',
      '    status = DeviceIoRelease(&device->IoSpaces[0]);\n', '    status = OS_EOK;\n'),
+    ('the high half of the physical address is lost', 'transfer.c',
+     '(uint32_t)(physicalAddress >> 32)', '0'),
+)
+
+# Mutations of case 6, which need the build that has it.
+RESERVED_MUTATIONS = (
+    ('case 6 does not run', 'cases.c',
+     '    return __RunReservedMemory(run);', '    return OS_EOK;'),
+    ('the device compares physical address 0 in case 6', 'cases.c',
+     '    status = TestdevSetPhysicalAddress(run->Registers, TESTDEV_RESERVED_ADDRESS);\n', '    status = OS_EOK;\n'),
+    ('the comparison of the device is not used', 'cases.c',
+     'outcome == TestdevOutcomeWritten && result != TESTDEV_RESULT_SUCCESS', 'false'),
+    ('the page behind the reserved memory is not tried', 'cases.c',
+     '    status = __RunTransfer(run, &behind, &behindPassed);\n', '    status = OS_EOK;\n    behindPassed = true;\n'),
+    ('the second transfer of case 6 stays in the reserved page', 'cases.c',
+     'TESTDEV_RESERVED_ADDRESS + TESTDEV_RESERVED_SIZE,', 'TESTDEV_RESERVED_ADDRESS + 4,'),
+    ('a refused reserved page passes', 'cases.c',
+     '__CountCase(run, reservedPassed && behindPassed);', '__CountCase(run, behindPassed);'),
+    ('a mapping that is too long passes', 'cases.c',
+     '__CountCase(run, reservedPassed && behindPassed);', '__CountCase(run, reservedPassed);'),
+    ('case 6 counts as two cases', 'cases.c',
+     '    __CountCase(run, reservedPassed && behindPassed);\n',
+     '    __CountCase(run, reservedPassed);\n    __CountCase(run, behindPassed);\n'),
+    ('the skipped case 6 is not named without an IOMMU', 'cases.c',
+     '#define TESTDEV_SKIPPED_CASES "2, 4, 5 and 6"', '#define TESTDEV_SKIPPED_CASES "2, 4 and 5"'),
 )
 
 
@@ -147,14 +181,17 @@ def cross_compile(output):
         if arch == 'aarch64':
             flags += ['-march=armv8-a', '-mno-outline-atomics']
         for source in TEST_SOURCES:
-            subprocess.run(flags + includes + ['-c', str(DRIVER / source), '-o', str(output / 'target.o')],
-                           check=True)
+            for defines in ([], RESERVED):
+                subprocess.run(flags + includes + defines + ['-c', str(DRIVER / source), '-o',
+                                                             str(output / 'target.o')], check=True)
         print(f'iommu-testdev driver: compiled for {arch}', flush=True)
 
 
 def mutation_check(flags, output, environment):
     binary = output / 'mutant-test'
-    for reason, name, before, after in MUTATIONS:
+    mutations = [(*mutation, []) for mutation in MUTATIONS]
+    mutations += [(*mutation, RESERVED) for mutation in RESERVED_MUTATIONS]
+    for reason, name, before, after, defines in mutations:
         mutant = output / 'mutant'
         if mutant.exists():
             shutil.rmtree(mutant)
@@ -164,12 +201,12 @@ def mutation_check(flags, output, environment):
             raise RuntimeError(f'The text of the mutation is not in {name} once: {reason}')
         (mutant / name).write_text(text.replace(before, after))
         # A mutant may leave a function or a constant unused.
-        build(flags + ['-w'], mutant, binary)
+        build(flags + defines + ['-w'], mutant, binary)
         result = subprocess.run([str(binary)], env=environment, capture_output=True, timeout=30)
         if result.returncode != -signal.SIGABRT or b'Assertion' not in result.stderr:
             raise RuntimeError(f'Undetected regression: {reason}: {result.stderr.decode()}')
         print(f'Rejected mutation: {reason}', flush=True)
-    print(f'{len(MUTATIONS)} mutations rejected', flush=True)
+    print(f'{len(mutations)} mutations rejected', flush=True)
 
 
 def main():
@@ -182,6 +219,8 @@ def main():
         output = Path(directory)
         binary = output / 'iommu-testdev-test'
         check_headers(flags, output)
+        build(flags + RESERVED, DRIVER, binary)
+        subprocess.run([str(binary)], env=environment, check=True, timeout=30)
         build(flags, DRIVER, binary)
         subprocess.run([str(binary)], env=environment, check=True, timeout=30)
         check_log_lines(binary, environment)

@@ -1,0 +1,8 @@
+# Service manifest of the network throughput test (testing/target/netthroughput).
+# Only test images built by testing/sdtransfer_image.py --program netthroughput
+# carry it. processd starts every service in the initial ramdisk during boot,
+# which is how the program gets started. It needs no capability.
+service:
+  # The API path the service registers. The program offers no API, but every
+  # service needs a path of its own.
+  path: /service/netthroughput

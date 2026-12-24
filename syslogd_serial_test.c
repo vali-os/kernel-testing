@@ -31,6 +31,7 @@
 #include <os/osdefs.h>
 #include <os/types/syslog.h>
 #include <os/usched/cond.h>
+#include <os/usched/job.h>
 #include <os/usched/mutex.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -41,6 +42,7 @@
 
 #include <ctt_serial_service.h>
 
+#include "console/console.h"
 #include "reader.h"
 #include "serial.h"
 
@@ -561,10 +563,28 @@ ConsoleShowDropped(
     CHECK(false);
 }
 
+enum ConsoleText
+ConsoleUpdateTarget(void)
+{
+    CHECK(false);
+    return CONSOLE_TEXT_KEPT;
+}
+
 void
 ConsoleDraw(void)
 {
     CHECK(false);
+}
+
+uuid_t
+usched_job_queue(
+    _In_ usched_task_fn entry,
+    _In_ void*          argument)
+{
+    (void)entry;
+    (void)argument;
+    CHECK(false);
+    return UUID_INVALID;
 }
 
 // Helpers of the cases.

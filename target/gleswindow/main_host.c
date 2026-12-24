@@ -61,6 +61,21 @@ GlesWindowNowMs(void)
     return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
 }
 
+oserr_t
+GlesWindowReadMode(
+    _In_  uint32_t               width,
+    _In_  uint32_t               height,
+    _Out_ struct GlesWindowMode* modeOut,
+    _Out_ const char**           stepOut)
+{
+    // A Linux program has no display service. The test goes on with 60 Hz.
+    _CRT_UNUSED(width);
+    _CRT_UNUSED(height);
+    _CRT_UNUSED(modeOut);
+    *stepOut = "looking for a display service on Linux";
+    return OS_ENOTSUPPORTED;
+}
+
 int
 main(void)
 {

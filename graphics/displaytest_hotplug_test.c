@@ -210,7 +210,7 @@ __HasSize(const struct DisplayModesImage* image, const struct DisplayModesMode* 
 }
 
 static oserr_t
-__Apply(void* context, uint32_t slot, uint32_t mode)
+__Apply(void* context, uint32_t slot, uint32_t mode, uint32_t refreshMillihertz)
 {
     struct TestDisplay* display = context;
 
@@ -225,6 +225,9 @@ __Apply(void* context, uint32_t slot, uint32_t mode)
     if (!__HasSize(&display->Images[slot], &display->List->Mode)) {
         return OS_EINVALPARAMS;
     }
+
+    // The pauses between two tries follow from the rate of the mode that is applied.
+    assert(refreshMillihertz == display->List->Mode.RefreshMillihertz);
     if (__HasPending(display)) {
         return OS_EBUSY;
     }

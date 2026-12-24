@@ -37,12 +37,14 @@ CLIENTS = ('sys_file', 'sys_mount', 'sys_socket', 'sys_process', 'sys_library', 
 # The first value is OS_EOK for a result that was never set.
 START_VALUES = ('zero', 'pattern')
 
-WAIT = re.compile(r'( *)(\w+) = __GrachtAwaitCompleted\((GetGrachtClient\(\), &msg\.base, \w+)\);\n'
+# The wait without a time limit, and the one of libusb with a limit.
+WAIT = re.compile(r'( *)(\w+) = (__GrachtAwaitCompleted\(GetGrachtClient\(\), &msg\.base, \w+\)'
+                  r'|__AwaitAnswerOrForget\(&msg\.base, \w+\));\n'
                   r' *if \(\2 != OS_EOK\) \{\n *return \2;\n *\}\n')
 RESULT = re.compile(r'(    )(\w+ = )((?:sys|ctt)_\w+_result\((?:[^;]*)\);\n)'
                     r'((?:\n|    //[^\n]*\n)*)    if \((?:status|rpcStatus)[^\n]*\) \{\n        return [^\n]*;\n    \}\n')
 SENT = re.compile(r'    if \((?:status|rpcStatus)(?: != 0)?\) \{\n        return OS_E(?:UNKNOWN|PROTOCOL);\n    \}\n\n'
-                  r'(?=    \w+ = __GrachtAwaitCompleted\()')
+                  r'(?=(?:    //[^\n]*\n)*    \w+ = __(?:GrachtAwaitCompleted|AwaitAnswerOrForget)\()')
 
 # Name, source, anchor and replacement.
 MUTATIONS = (
@@ -91,7 +93,7 @@ def site_mutations(sources):
                 if kind == 'send':
                     new = ''
                 elif kind == 'wait':
-                    new = '%s(void)__GrachtAwaitCompleted(%s);\n' % (match.group(1), match.group(3))
+                    new = '%s(void)%s;\n' % (match.group(1), match.group(3))
                 else:
                     new = '%s(void)%s' % (match.group(1), match.group(3))
                 yield ('%s ignored in %s' % (kind, function), path, text[:match.start()] + new + text[match.end():])
@@ -153,7 +155,7 @@ class Builder:
         # The sources also hold functions that the test never calls, such as the system calls.
         subprocess.run([os.environ.get('CC', 'clang'), '-pthread', '-no-pie', '-fsanitize=address,undefined',
                         '-Wl,--gc-sections', '-Wl,--unresolved-symbols=ignore-all',
-                        '-Wl,--wrap=gracht_client_await'] + self.common + list(objects.values()) +
+                        '-Wl,--wrap=gracht_client_await', '-Wl,--wrap=gracht_client_await_timeout'] + self.common + list(objects.values()) +
                        ['-o', binary], check=True)
         environment = dict(os.environ)
         environment['ASAN_OPTIONS'] = environment.get('ASAN_OPTIONS', '') + ':detect_leaks=0'

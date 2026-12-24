@@ -22,8 +22,9 @@ systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 \
 | The display service, `modules/graphics/display-common` | Real, with the test backend of `testing/graphics/display`. It refuses a list while one is pending, as bcm-display does, and shows a held frame when its jobs ended. |
 | The DRI frontend, the V3D driver, the device layer (`gallium_dri.dll`) | A stand-in, `dri_frontend.c`. The frontend needs most of Mesa. The driver's import and the device layer have their own tests in `testing/graphics`. |
 | The graphics service | A model in `machine.c`: request IDs, and jobs that end after a number of refreshes. |
+| The display session of the board program, `testing/target/displayclient/display_session.c` | Real, with its own connection to the display service. So the service refuses what it refuses to a read-only session. `display_host.c` stands in for deviced and for the program's IPC client. |
 | GLES 2 | A stand-in, `gl_standin.c`, for the board program only. |
-| The clock | A model. One refresh passes when the client waits for an event. |
+| The clock | A model. One refresh passes when the client waits for an event. Its length follows from the mode of the output. |
 
 The stand-ins refuse what the real parts refuse:
 
@@ -71,12 +72,21 @@ a call to the display, end within its deadlines, and start again. Last, the end
 of a window and of the display: with a frame that waits, with a scaler that
 stands still, and with a window that is still current.
 
+A window that is made while the list of another client is pending, for half a second and
+for longer than its 3 seconds, a mode switch of 1.6 seconds, and a new list of modes: the
+window that exists keeps its mode, and the next one has the new mode. A window has the mode
+that the monitor prefers, also when it is not the first of the list.
+
 `egl-window-program` (`program_test.c`): the board program's own sources. A
 pass of both rounds, with the new window of round 1 and the `eglTerminate` of a
 current window in round 2. Then runs with a picture that is upside down, has red
 and blue exchanged, lacks its last rows or does not move, without a graphics or
 a display driver, with a GPU that is too slow, with a frame that the display drops,
-and with a program that is held up inside a swap.
+and with a program that is held up inside a swap. The refresh rate: passes at 60, 50 and 30
+Hz with their number of frames, a GPU that is too slow at each of them, two modes of one
+size with either or none preferred, a window's mode that is no longer mode 0, and the
+warning when no mode has the size, no display service is found, the output cannot be read
+or the service has no session left.
 
 ## What only a board shows
 

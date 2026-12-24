@@ -3323,6 +3323,26 @@ MUTATIONS = (
      "    if (config->TxPerInterface < NET_FRAME_SENDER_COUNT) {",
      "    if (false) {",
      ["bridge_test"]),
+    ("bridge counts one place too many for received frames", "services/netd/stack/wire/bridge/rx.c",
+     "NetRingGetCount(&bridge->RxReady) >= count;",
+     "NetRingGetCount(&bridge->RxReady) + 1 >= count;",
+     ["bridge_test"]),
+    ("bridge counts free records and not free places", "services/netd/stack/wire/bridge/rx.c",
+     "    return bridge->Config.RxRecords - NetRingGetCount(&bridge->RxReady) >= count;",
+     "    return NetRingGetCount(&bridge->RxFree) >= count;",
+     ["bridge_test"]),
+    ("the driver messages come last in a round", "services/netd/stack/core/pass.c",
+     "    WORK_ADAPTER = 0,\n    WORK_STORAGE_RETURN,\n    WORK_TX_RESULT,\n    WORK_LIFECYCLE,\n"
+     "    WORK_COMMAND,\n    WORK_MODULE,\n    WORK_INGRESS,\n    WORK_TIMER,\n",
+     "    WORK_STORAGE_RETURN = 0,\n    WORK_TX_RESULT,\n    WORK_LIFECYCLE,\n"
+     "    WORK_COMMAND,\n    WORK_MODULE,\n    WORK_INGRESS,\n    WORK_TIMER,\n    WORK_ADAPTER,\n",
+     ["bridge_test"]),
+    ("the driver messages have no source", "services/netd/stack/core/pass.c",
+     "    workOut->Sources[WORK_ADAPTER] = core->Config.Adapters;\n", "",
+     ["bridge_test"]),
+    ("the adapter source loses its quota", "services/netd/stack/core/pass.c",
+     "RunOne != NULL && workOut->Sources[i].Quota == 0) {", "RunOne != NULL) {",
+     ["bridge_test"]),
     ("core loses the sender of an output frame", "services/netd/stack/core/core.c",
      "packetClass, sender, frameOut);",
      "packetClass, NET_FRAME_SENDER_UDP, frameOut);",
@@ -3512,6 +3532,58 @@ MUTATIONS = (
      "        __AbortFrame(output, &frame);\n",
      "    oserr = __WriteFrame(output, packet, now, input, &frame);\n"
      "    if (oserr != OS_EOK) {\n",
+     ["output_send_test"]),
+    ("a port that stops before the commit is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame for interface slot %u: %u\",\n",
+     "        if (true) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame for interface slot %u: %u\",\n",
+     ["output_send_test"]),
+    ("no failed commit is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame for interface slot %u: %u\",\n",
+     "        if (false) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame for interface slot %u: %u\",\n",
+     ["output_send_test"]),
+    ("a frame that was lost before the commit is not a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame for interface slot %u: %u\",\n",
+     "        if (oserr != OS_ENOTCONNECTED && oserr != OS_ENOENT) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame for interface slot %u: %u\",\n",
+     ["output_send_test"]),
+    ("a stopped port at the begin of a waiting frame is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED && oserr != OS_ENOENT) {\n",
+     "        if (oserr != OS_ENOENT) {\n",
+     ["output_send_test"]),
+    ("a removed port at the begin of a waiting frame is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED && oserr != OS_ENOENT) {\n",
+     "        if (oserr != OS_ENOTCONNECTED) {\n",
+     ["output_send_test"]),
+    ("no failed begin of a waiting frame is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED && oserr != OS_ENOENT) {\n",
+     "        if (false) {\n",
+     ["output_send_test"]),
+    ("a stopped port at the commit of a waiting frame is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u\",\n",
+     "        if (true) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u\",\n",
+     ["output_send_test"]),
+    ("no failed commit of a waiting frame is a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u\",\n",
+     "        if (false) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u\",\n",
+     ["output_send_test"]),
+    ("a waiting frame that was lost before the commit is not a warning", "services/netd/stack/routing/output/output-send.c",
+     "        if (oserr != OS_ENOTCONNECTED) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u\",\n",
+     "        if (oserr != OS_ENOTCONNECTED && oserr != OS_ENOENT) {\n"
+     "            WARNING(\"NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u\",\n",
+     ["output_send_test"]),
+    ("a failed copy of a waiting frame is not a warning", "services/netd/stack/routing/output/output-send.c",
+     "        WARNING(\"NET-OUTPUT: copying a frame that waited",
+     "        TRACE(\"NET-OUTPUT: copying a frame that waited",
      ["output_send_test"]),
     ("a segment of another length is sent", "services/netd/stack/routing/output/output-send.c",
      "    if (written != packet->SegmentLength) {\n",

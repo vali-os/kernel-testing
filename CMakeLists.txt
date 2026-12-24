@@ -568,6 +568,8 @@ add_test(NAME msd_register_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_register_test.py --mutation-check)
 add_test(NAME msd_start_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_start_test.py --mutation-check)
+add_test(NAME usb_disk_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/usb_disk_boot_test.py)
 add_test(NAME pci_interrupt_program_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/pci_interrupt_program_test.sh)
 add_test(NAME pci_msi_test

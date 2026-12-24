@@ -175,7 +175,7 @@ __ServiceCases(void)
         0
     );
     // display-console is bit 0x1000 alone. It includes no display-control, as its
-    // holder must not control the screen. No manifest of the system holds it yet.
+    // holder must not control the screen. Only syslogd holds it.
     CHECK(CAPABILITY_DISPLAY_CONSOLE == 0x1000U);
     CHECK((CAPABILITY_ALL & CAPABILITY_DISPLAY_CONSOLE) == CAPABILITY_DISPLAY_CONSOLE);
     __CheckService(
@@ -183,8 +183,16 @@ __ServiceCases(void)
         CAPABILITY_DISPLAY_CONSOLE,
         0
     );
+    // console-inhibit is bit 0x2000 alone. Only the display module holds it.
+    CHECK(CAPABILITY_CONSOLE_INHIBIT == 0x2000U);
+    CHECK((CAPABILITY_ALL & CAPABILITY_CONSOLE_INHIBIT) == CAPABILITY_CONSOLE_INHIBIT);
+    __CheckService(
+        "service:\n  capabilities: [console-inhibit]\n  path: /service/test\n",
+        CAPABILITY_CONSOLE_INHIBIT,
+        0
+    );
     puts("Service capability lists: following path, end of mapping, dependencies, empty, absent, "
-         "power-control, interrupt-host, display-control and display-console passed");
+         "power-control, interrupt-host, display-control, display-console and console-inhibit passed");
 }
 
 // Reads a whole manifest file. The caller frees the text.

@@ -17,7 +17,8 @@
  * The machine behind the EGL platform tests
  * - One display service (the real display-common with the test backend of
  *   testing/graphics/display), which the real display client of Mesa reaches
- *   over a socket. Output 0 has the mode of the boards, 1920x1080.
+ *   over a socket. Output 0 has the mode of the boards, 1920x1080 at 60 Hz,
+ *   until a test gives it another one (MachineChangeMode).
  * - A model of the graphics service: jobs with request IDs, and the progress
  *   the display service reads. It refuses an attach of an image that no live
  *   graphics session imported, and one for another device, as the graphics
@@ -124,6 +125,10 @@ enum MachineReleases {
  * DropAt: The present with this number is refused by the hardware when the
  *         service gives it, counted from 1. 0 for none.
  * Client: The display that the client opened last.
+ * SwitchRefreshes: How long the display takes to set the mode of an apply_state, in
+ *                  refreshes. It answers after that.
+ * ScalerStopRefreshes: How long a stopped scaler stays so, in refreshes. 0 for no
+ *                      end.
  * JobRefreshes: How many refreshes a job takes. A job with 0 ends at once.
  * CloseAnswer: What the service answers when it learns that the session handle
  *              was closed and the session was not: OS_EBUSY while a frame
@@ -157,6 +162,8 @@ struct Machine {
     uint32_t                  DropAt;
     struct vali_display*      Client;
     enum MachineScaler        Scaler;
+    uint32_t                  SwitchRefreshes;
+    uint32_t                  ScalerStopRefreshes;
     enum MachineReleases      Releases;
     uint32_t                  JobRefreshes;
     oserr_t                   CloseAnswer;
@@ -187,6 +194,16 @@ MachineStart(
 /** @brief Stops the service and checks that nothing was left behind. */
 void
 MachineStop(void);
+
+/**
+ * @brief Gives output 0 a new list with one mode, as after another monitor was
+ * plugged in. The refreshes have the rate of that mode from then on.
+ */
+void
+MachineChangeMode(
+    _In_ uint32_t width,
+    _In_ uint32_t height,
+    _In_ uint32_t refreshRate);
 
 /** @brief Lets refreshes pass while the client does something else. */
 void

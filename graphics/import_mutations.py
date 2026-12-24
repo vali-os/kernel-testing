@@ -150,6 +150,18 @@ graphics-displaytest-session-end checks:
 - session-end-name-prefix: a case name on the command line that only begins
   with a known name is taken.
 
+The faults of how the display board test applies a state
+(testing/target/displaytest/apply.c), which graphics-displaytest-apply checks:
+- apply-busy-fails: a refused apply_state is the result at once.
+- apply-every-failure-repeats: an answer other than OS_EBUSY is tried again.
+- apply-no-limit: the state is tried for longer than the limit.
+- apply-busy-passes: a state that is still refused at the limit passes.
+- apply-fixed-pause: the pause is that of 60 Hz for every mode.
+- apply-long-pause: the pause lasts until the limit.
+- apply-pause-past-the-limit: the last pause goes past the limit.
+- apply-limit-only-before-the-pause: a try is sent after the limit.
+- apply-zero-rate: a mode without a refresh rate is taken.
+
 The faults of the modes mode of the display board test
 (testing/target/displaytest/modes.c), which graphics-displaytest-modes checks:
 - modes-failed-goes-on: the next mode is tried without mode 0 after a failure.
@@ -167,6 +179,7 @@ The faults of the modes mode of the display board test
 - modes-border-short: the border misses the right edge.
 - modes-one-block-more: the picture has one block too many.
 - modes-one-row-of-blocks: the blocks after the tenth cover the first ones.
+- modes-other-rate: apply_state gets the refresh rate of another mode.
 
 The faults of the hotplug mode of the display board test
 (testing/target/displaytest/hotplug.c), which graphics-displaytest-hotplug
@@ -188,6 +201,7 @@ checks:
 - hotplug-failed-step-goes-on: the next step runs after one that failed.
 - hotplug-apply-failure-passes: a refused apply_state passes.
 - hotplug-same-picture: all pictures have the same count of blocks.
+- hotplug-other-rate: apply_state gets the refresh rate of another mode.
 
 The faults of the session handles in the graphics core and its protocol
 (session.c, service.c, requests.c and protocol.c, stage 4 of
@@ -349,6 +363,7 @@ TESTS = {
     'graphics-v3d-hardware-storage': 'graphics-v3d-hardware-storage-test',
     'graphics-displaytest-gpu': 'graphics-displaytest-gpu-test',
     'graphics-displaytest-session-end': 'graphics-displaytest-session-end-test',
+    'graphics-displaytest-apply': 'graphics-displaytest-apply-test',
     'graphics-displaytest-modes': 'graphics-displaytest-modes-test',
     'graphics-displaytest-hotplug': 'graphics-displaytest-hotplug-test',
     'graphics-v3d-clear-list': 'graphics-v3d-clear-list-test',
@@ -1440,6 +1455,72 @@ MUTATIONS = {
         'file': 'hotplug.c',
         'old': '    DisplayModesPaint(&image, number);\n',
         'new': '    DisplayModesPaint(&image, 0U * number);\n',
+        'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'apply-busy-fails': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '        if (status != OS_EBUSY) {',
+        'new': '        if (true) {',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-every-failure-repeats': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '        if (status != OS_EBUSY) {',
+        'new': '        if (status == OS_EOK) {',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-no-limit': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '        if (elapsed >= DISPLAY_APPLY_WAIT_NS) {',
+        'new': '        if (elapsed >= 2U * DISPLAY_APPLY_WAIT_NS) {',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-busy-passes': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '            return OS_ETIMEOUT;',
+        'new': '            return OS_EOK;',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-fixed-pause': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '    pause = __HALF_FRAME_DIVIDEND / refreshMillihertz;',
+        'new': '    pause = __HALF_FRAME_DIVIDEND / 60000U;',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-long-pause': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': 'pause < left ? pause : left',
+        'new': 'pause > left ? pause : left',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-pause-past-the-limit': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': 'pause < left ? pause : left',
+        'new': 'pause != left ? pause : left',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-limit-only-before-the-pause': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '            elapsed = calls->Now(calls->Context) - start;\n        }\n',
+        'new': '        }\n',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'apply-zero-rate': dict(DISPLAY_TEST, **{
+        'file': 'apply.c',
+        'old': '    if (refreshMillihertz == 0) {',
+        'new': '    if (false) {',
+        'fails': ['graphics-displaytest-apply'],
+    }),
+    'modes-other-rate': dict(DISPLAY_TEST, **{
+        'file': 'modes.c',
+        'old': 'slot, index, mode.RefreshMillihertz);',
+        'new': 'slot, index, 60000U);',
+        'fails': ['graphics-displaytest-modes'],
+    }),
+    'hotplug-other-rate': dict(DISPLAY_TEST, **{
+        'file': 'hotplug.c',
+        'old': 'slot, 0U, run->Mode.RefreshMillihertz);',
+        'new': 'slot, 0U, 60000U);',
         'fails': ['graphics-displaytest-hotplug'],
     }),
     'graphics-end-busy-fails': dict(DISPLAY_TEST, **{

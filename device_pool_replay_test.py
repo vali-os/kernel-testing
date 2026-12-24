@@ -43,6 +43,9 @@ def main():
     # A pool with room for four images of 3840x2160 and not for a fifth.
     run(0x9000000, small, mutation="a pool of 144 MiB")
     print("Rejected mutation: a pool of 144 MiB", flush=True)
+    # The size before the console image got its room.
+    run(0xB000000, small, mutation="a pool of 176 MiB")
+    print("Rejected mutation: a pool of 176 MiB", flush=True)
     # A smaller pool that cannot make a window of 1920x1080 again.
     run(size, 0x2000000, mutation="a small pool of 32 MiB")
     print("Rejected mutation: a small pool of 32 MiB", flush=True)

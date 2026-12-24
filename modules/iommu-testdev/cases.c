@@ -9,6 +9,10 @@
  * 4. Over the end of the buffer of case 1. It must be refused.
  * 5. To the buffer of case 1 after DMAFree. It must be refused. A kernel that
  *    leaves the old translation in the cache of the IOMMU fails here.
+ * 6. Only in a build with TESTDEV_RESERVED_ADDRESS: to a page that the firmware
+ *    tables name as reserved memory of the device, without a mapping of the
+ *    driver, and then to the page behind it. The first must go through and reach
+ *    that physical page. The second must be refused.
  *
  * The order and the lengths are part of the test. The kernel logs the faults 1,
  * 2, 4 and 8 of a domain and only counts the ones in between. Cases 2 to 5 are
@@ -16,9 +20,10 @@
  * arrived. That only works if each of these cases causes exactly one fault. QEMU
  * asks the IOMMU for every 4 bytes of a transfer that is refused. VT-d joins them
  * into one fault, but the SMMUv3 reports each of them. So the refused part of a
- * transfer is never longer than 4 bytes.
+ * transfer is never longer than 4 bytes. Case 6 is fault 5, which the kernel
+ * only counts.
  *
- * Without an IOMMU a device address is a physical address. Cases 2, 4 and 5
+ * Without an IOMMU a device address is a physical address. Cases 2, 4, 5 and 6
  * would then overwrite memory that is not the driver's, so they are skipped.
  * Case 3 goes through, as nothing checks what the device may do.
  */
@@ -53,6 +58,18 @@
 // fault, so the mapping must still exist.
 #define TESTDEV_FAULT_WAIT_MS 300
 
+// The cases that need an IOMMU, for the line of a run without one.
+#if defined(TESTDEV_RESERVED_ADDRESS)
+#define TESTDEV_SKIPPED_CASES "2, 4, 5 and 6"
+// Case 6 takes the reserved memory to be this one page. The build passes its
+// physical address (VALI_IOMMU_TESTDEV_RESERVED_ADDRESS in CMakeLists.txt).
+#define TESTDEV_RESERVED_SIZE 4096
+_Static_assert(TESTDEV_RESERVED_ADDRESS != 0 && TESTDEV_RESERVED_ADDRESS % TESTDEV_RESERVED_SIZE == 0,
+               "the reserved memory must start on a page and not at address 0");
+#else
+#define TESTDEV_SKIPPED_CASES "2, 4 and 5"
+#endif
+
 /**
  * @brief State of one run.
  * Buffer is the buffer of case 1, and Data is its CPU view until it is freed.
@@ -74,7 +91,9 @@ typedef struct __CaseRun {
  * @brief One transfer and what is expected of it.
  * Data is the CPU view of the memory at Address, or NULL if the driver has
  * none. A transfer that goes through must leave the pattern there, and a
- * refused one must change nothing.
+ * refused one must change nothing. DeviceCompares is true when the device was
+ * given the physical address of the memory (TestdevSetPhysicalAddress). It must
+ * then find the pattern there itself.
  */
 typedef struct __Case {
     unsigned int        Number;
@@ -82,6 +101,7 @@ typedef struct __Case {
     uint64_t            Address;
     uint32_t            Length;
     const uint8_t*      Data;
+    bool                DeviceCompares;
     enum TestdevOutcome Expected;
 } __Case_t;
 
@@ -128,12 +148,13 @@ __OutcomeName(
 }
 
 // Runs one transfer, waits until the kernel has read a fault it may have
-// caused, then checks the outcome and the memory. A wrong outcome is counted
-// and logged. Only a failed call is returned.
+// caused, then checks the outcome and the memory and logs the result. A wrong
+// outcome gives false in passedOut. Only a failed call is returned.
 static oserr_t
-__RunCase(
-    _InOut_ __CaseRun_t*    run,
-    _In_    const __Case_t* test)
+__RunTransfer(
+    _In_  const __CaseRun_t* run,
+    _In_  const __Case_t*    test,
+    _Out_ bool*              passedOut)
 {
     enum TestdevOutcome outcome;
     uint32_t            result;
@@ -159,11 +180,12 @@ __RunCase(
     } else if (test->Data != NULL && outcome == TestdevOutcomeRefused &&
                !__IsUnchanged(test->Data, test->Length)) {
         memoryProblem = "the buffer was changed";
+    } else if (test->DeviceCompares && outcome == TestdevOutcomeWritten && result != TESTDEV_RESULT_SUCCESS) {
+        memoryProblem = "the device did not find the pattern at the physical address";
     }
 
-    run->Counts->Run++;
-    if (outcome != test->Expected || memoryProblem != NULL) {
-        run->Counts->Failed++;
+    *passedOut = outcome == test->Expected && memoryProblem == NULL;
+    if (!*passedOut) {
         ERROR("IOMMU test device: case %u (%s): %u bytes at 0x%llx %s, result 0x%x: FAILED, expected: %s%s%s",
               test->Number, test->Name, test->Length, (unsigned long long)test->Address,
               __OutcomeName(run, outcome), result, __OutcomeName(run, test->Expected),
@@ -174,6 +196,34 @@ __RunCase(
     WARNING("IOMMU test device: case %u (%s): %u bytes at 0x%llx %s, result 0x%x: PASS",
             test->Number, test->Name, test->Length, (unsigned long long)test->Address,
             __OutcomeName(run, outcome), result);
+    return OS_EOK;
+}
+
+static void
+__CountCase(
+    _InOut_ __CaseRun_t* run,
+    _In_    bool         passed)
+{
+    run->Counts->Run++;
+    if (!passed) {
+        run->Counts->Failed++;
+    }
+}
+
+// Runs a case of one transfer and counts it.
+static oserr_t
+__RunCase(
+    _InOut_ __CaseRun_t*    run,
+    _In_    const __Case_t* test)
+{
+    bool    passed;
+    oserr_t status;
+
+    status = __RunTransfer(run, test, &passed);
+    if (status != OS_EOK) {
+        return status;
+    }
+    __CountCase(run, passed);
     return OS_EOK;
 }
 
@@ -410,6 +460,54 @@ __RunFreedBuffer(
     return __RunCase(run, &test);
 }
 
+#if defined(TESTDEV_RESERVED_ADDRESS)
+// Case 6. The driver maps nothing, so only the kernel can have mapped the
+// reserved page. The driver has no CPU view of it. The device gets its physical
+// address and compares the bytes there. Both transfers count as one case, and
+// the second one also runs when the first had the wrong outcome.
+static oserr_t
+__RunReservedMemory(
+    _InOut_ __CaseRun_t* run)
+{
+    __Case_t reserved = {
+        .Number = 6,
+        .Name = "the reserved memory of the device",
+        .Address = TESTDEV_RESERVED_ADDRESS,
+        .Length = TESTDEV_LENGTH,
+        .DeviceCompares = true,
+        .Expected = TestdevOutcomeWritten
+    };
+    __Case_t behind = {
+        .Number = 6,
+        .Name = "the page behind the reserved memory",
+        .Address = TESTDEV_RESERVED_ADDRESS + TESTDEV_RESERVED_SIZE,
+        .Length = TESTDEV_LENGTH,
+        .Expected = TestdevOutcomeRefused
+    };
+    bool     reservedPassed;
+    bool     behindPassed;
+    oserr_t  status;
+
+    status = TestdevSetPhysicalAddress(run->Registers, TESTDEV_RESERVED_ADDRESS);
+    if (status != OS_EOK) {
+        ERROR("IOMMU test device: setting the physical address of case 6 failed: %u", status);
+        return status;
+    }
+
+    status = __RunTransfer(run, &reserved, &reservedPassed);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __RunTransfer(run, &behind, &behindPassed);
+    if (status != OS_EOK) {
+        return status;
+    }
+    __CountCase(run, reservedPassed && behindPassed);
+    return OS_EOK;
+}
+#endif
+
 static oserr_t
 __RunTranslated(
     _InOut_ __CaseRun_t* run)
@@ -435,7 +533,16 @@ __RunTranslated(
     if (status != OS_EOK) {
         return status;
     }
+
+#if defined(TESTDEV_RESERVED_ADDRESS)
+    status = __RunFreedBuffer(run);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __RunReservedMemory(run);
+#else
     return __RunFreedBuffer(run);
+#endif
 }
 
 static oserr_t
@@ -444,8 +551,8 @@ __RunDirect(
 {
     oserr_t status;
 
-    WARNING("IOMMU test device: cases 2, 4 and 5 are skipped: no unit translates, so the device would "
-            "write to physical memory that is not the driver's");
+    WARNING("IOMMU test device: cases " TESTDEV_SKIPPED_CASES " are skipped: no unit translates, so the device "
+            "would write to physical memory that is not the driver's");
 
     status = __RunMappedBuffer(run);
     if (status != OS_EOK) {

@@ -19,11 +19,12 @@
  * - Without SYSLOGD_TEST_READER it links text.c, fb.c, font.c, console.c and
  *   main.c, plus mstr_unicode.c from libds for UTF-8 decoding. It checks the
  *   text grid, the framebuffer drawing and the console on a framebuffer in
- *   memory, and the answer to inhibit. The usched mutex is replaced by a
- *   pthread mutex that can hold a draw, so a test can send an inhibit while
- *   a draw runs.
+ *   memory, a change of what the console draws on, the answer to inhibit and the
+ *   check of its caller. The usched mutex is replaced by a pthread mutex that can
+ *   hold a draw, so a test can send an inhibit while a draw runs.
  * - With SYSLOGD_TEST_READER it links reader.c, and replaces the console and
  *   OSKernelLogRead with stubs that record what the reader does.
+ * - The console with a display driver is checked by testing/syslogd.
  */
 
 #include <os/osdefs.h>
@@ -39,17 +40,21 @@
 #include "fb.h"
 #include "reader.h"
 #include "text.h"
+#include <os/usched/job.h>
 
 #ifndef SYSLOGD_TEST_READER
 #include <ddk/service.h>
+#include <os/types/capabilities.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <time.h>
+#include "screen.h"
 #include "serial.h"
 #include <internal/_utils.h>
+#include <ctt_display_service_client.h>
 #include <ctt_serial_service_client.h>
 #include <sys_device_service_client.h>
 #include <sys_log_service_server.h>
@@ -706,13 +711,28 @@ __InhibitThread(
     return NULL;
 }
 
+// Who calls inhibit and uninhibit. The display module is the default.
+static struct gracht_security_context        g_displayModule = {
+    .source = GRACHT_SECURITY_KERNEL, .principal = 9, .capabilities = CAPABILITY_CONSOLE_INHIBIT
+};
+static const struct gracht_security_context* g_caller = &g_displayModule;
+static oserr_t                               g_expectedAnswer = OS_EOK;
+
+const struct gracht_security_context*
+gracht_server_get_security_context(
+    _In_ const struct gracht_message* message)
+{
+    CHECK(message != NULL);
+    return g_caller;
+}
+
 int
 sys_log_inhibit_response(
     _In_ struct gracht_message* message,
     _In_ oserr_t                result)
 {
     (void)message;
-    CHECK(result == OS_EOK);
+    CHECK(result == g_expectedAnswer);
     g_lock.Answers++;
     __RecordOrder('A');
     return 0;
@@ -790,6 +810,180 @@ __TestInhibitDuringDraw(
     CHECK(__RowShows(pixels, &g_video, 3, "000000000 [debug-1-7] after the answer", 0x2ECC71));
 }
 
+/**
+ * @brief A caller that may not stop the console gets a refusal and changes
+ * nothing, in both directions. The console of __TestConsole is showing.
+ */
+static void
+__CheckRefusedCaller(
+    _In_ const struct gracht_security_context* caller,
+    _In_ void*                                 pixels)
+{
+    OSKernelLogRecord_t   record = { .Level = OSSYSLOGLEVEL_DEBUG };
+    struct gracht_message message = { 0 };
+    int                   answers = g_lock.Answers;
+
+    // The refused inhibit does not stop the next draw.
+    g_lock.OrderLength = 0;
+    g_caller           = caller;
+    g_expectedAnswer   = OS_EPERMISSIONS;
+    sys_log_inhibit_invocation(&message);
+    CHECK(g_lock.Answers == answers + 1);
+    CHECK(strstr(&g_lastLog[0], "is refused inhibit") != NULL);
+    ConsoleShowRecord(&record, "still drawn");
+    __FillPixels(pixels, &g_video, 0x55);
+    ConsoleDraw();
+    CHECK(__RowShows(pixels, &g_video, 3, "000000000 [debug-0-0] still drawn", 0x2ECC71));
+
+    // The refused uninhibit does not start it again.
+    g_caller         = &g_displayModule;
+    g_expectedAnswer = OS_EOK;
+    sys_log_inhibit_invocation(&message);
+    g_caller = caller;
+    sys_log_uninhibit_invocation(&message);
+    CHECK(strstr(&g_lastLog[0], "is refused uninhibit") != NULL);
+    __FillPixels(pixels, &g_video, 0x55);
+    ConsoleDraw();
+    CHECK(*__Pixel(pixels, &g_video, 0, 0) == 0x55555555U);
+
+    // The module that may do it can.
+    g_caller = &g_displayModule;
+    sys_log_uninhibit_invocation(&message);
+    ConsoleDraw();
+    CHECK(*__Pixel(pixels, &g_video, 0, 0) == BGRX_BLACK);
+}
+
+/**
+ * @brief inhibit and uninhibit need console-inhibit. Every other capability does
+ * not help, and neither does an identity that the kernel did not give.
+ */
+static void
+__TestInhibitCaller(
+    _In_ void* pixels)
+{
+    const struct gracht_security_context without = {
+        .source = GRACHT_SECURITY_KERNEL, .principal = 9,
+        .capabilities = CAPABILITY_ALL & ~(uint32_t)CAPABILITY_CONSOLE_INHIBIT
+    };
+    const struct gracht_security_context unknownSource = {
+        .source = GRACHT_SECURITY_NONE, .principal = 9, .capabilities = CAPABILITY_ALL
+    };
+
+    __CheckRefusedCaller(&without, pixels);
+    __CheckRefusedCaller(&unknownSource, pixels);
+    __CheckRefusedCaller(NULL, pixels);
+}
+
+static bool
+__IsFilledWith(
+    _In_ const void*                    pixels,
+    _In_ const OSBootVideoDescriptor_t* video,
+    _In_ uint8_t                        value)
+{
+    const uint8_t* bytes = pixels;
+
+    for (size_t i = 0; i < video->BytesPerScanline * video->Height; i++) {
+        if (bytes[i] != value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Moves the console from the boot framebuffer to other pixels and back off
+ * the screen. The boot framebuffer is the one of __TestConsole.
+ */
+static void
+__TestConsoleTargets(
+    _In_ void* bootPixels)
+{
+    OSKernelLogRecord_t     record = { .Level = OSSYSLOGLEVEL_DEBUG };
+    OSBootVideoDescriptor_t same = g_video;
+    OSBootVideoDescriptor_t larger = __MakeMode(600, 7 * g_fontHeight + 2 * FRAMEBUFFER_MARGIN, 64);
+    void*                   first = malloc(same.BytesPerScanline * same.Height);
+    void*                   second = malloc(larger.BytesPerScanline * larger.Height);
+
+    CHECK(first != NULL && second != NULL);
+    ConsoleShowRecord(&record, "before the change");
+    ConsoleDraw();
+
+    // A target of the same size keeps the text. An inhibit from before the target
+    // ends with it, as the display driver that sent it shows the target now. The
+    // boot framebuffer is not touched again.
+    ConsoleInhibit();
+    __FillPixels(bootPixels, &g_video, 0x11);
+    __FillPixels(first, &same, 0x55);
+    ConsoleSetTarget(&same, first);
+    ConsoleDraw();
+    CHECK(__IsFilledWith(first, &same, 0x55));
+    CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_KEPT);
+    CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_KEPT);
+    ConsoleDraw();
+    CHECK(*__Pixel(first, &same, 0, 0) == BGRX_BLACK);
+    CHECK(__RowShows(first, &same, 3, "000000000 [debug-0-0] before the change", 0x2ECC71));
+
+    // inhibit and uninhibit work on the new target as they did on the old one.
+    ConsoleInhibit();
+    __FillPixels(first, &same, 0x55);
+    ConsoleShowRecord(&record, "held back");
+    ConsoleDraw();
+    CHECK(__IsFilledWith(first, &same, 0x55));
+    ConsoleUninhibit();
+    ConsoleDraw();
+    CHECK(__RowShows(first, &same, 3, "000000000 [debug-0-0] held back", 0x2ECC71));
+
+    // A target of another size has an empty grid.
+    __FillPixels(first, &same, 0x55);
+    ConsoleSetTarget(&larger, second);
+    CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_EMPTY);
+    ConsoleShowRecord(&record, "on the larger one");
+    ConsoleDraw();
+    CHECK(__RowShows(second, &larger, 0, "000000000 [debug-0-0] on the larger one", 0x2ECC71));
+    CHECK(__RowShows(second, &larger, 1, "    ", 0));
+    CHECK(__IsFilledWith(first, &same, 0x55));
+
+    // Dropping pixels that are not the target changes nothing. Dropping the target
+    // ends every draw, and an uninhibit does not bring one back. The text is kept.
+    ConsoleDropTarget(first);
+    ConsoleShowRecord(&record, "goes on");
+    ConsoleDraw();
+    CHECK(__RowShows(second, &larger, 1, "000000000 [debug-0-0] goes on", 0x2ECC71));
+    ConsoleDropTarget(second);
+    __FillPixels(second, &larger, 0x55);
+    ConsoleShowRecord(&record, "without a target");
+    ConsoleInhibit();
+    ConsoleUninhibit();
+    ConsoleDraw();
+    CHECK(__IsFilledWith(second, &larger, 0x55));
+    ConsoleSetTarget(&larger, second);
+    CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_KEPT);
+    ConsoleDraw();
+    CHECK(__RowShows(second, &larger, 2, "000000000 [debug-0-0] without a target", 0x2ECC71));
+
+    // A target that is dropped before the reader took it into use is never used.
+    ConsoleSetTarget(&same, first);
+    ConsoleDropTarget(first);
+    CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_KEPT);
+    ConsoleDraw();
+    CHECK(__IsFilledWith(first, &same, 0x55));
+
+    // A target that cannot be set up costs the drawing and not the text.
+    larger.DepthBits = 24;
+    g_errorCount     = 0;
+    __FillPixels(second, &larger, 0x55);
+    ConsoleSetTarget(&larger, second);
+    CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_KEPT);
+    CHECK(g_errorCount == 2);
+    ConsoleShowRecord(&record, "still kept");
+    ConsoleDraw();
+    CHECK(__IsFilledWith(second, &larger, 0x55));
+    CHECK(__IsFilledWith(bootPixels, &g_video, 0x11));
+
+    free(second);
+    free(first);
+}
+
 static void
 __TestConsole(void)
 {
@@ -861,6 +1055,8 @@ __TestConsole(void)
     CHECK(memcmp(snapshot, pixels, size) == 0);
 
     __TestInhibitDuringDraw(pixels, snapshot, size);
+    __TestInhibitCaller(pixels);
+    __TestConsoleTargets(pixels);
 
     free(snapshot);
     free(pixels);
@@ -870,6 +1066,9 @@ __TestConsole(void)
 // started: only the order of the steps is checked. The protocol table is
 // never used by the fakes, so it stays empty.
 static int g_protocolsRegistered;
+static int g_screenInitialized;
+static int g_screenJobs;
+static int g_readerStarts;
 
 gracht_protocol_t sys_log_server_protocol;
 
@@ -881,8 +1080,10 @@ gracht_server_register_protocol(
     (void)server;
     (void)protocol;
 
-    // The console's lock must be ready before an inhibit can arrive.
+    // The console's lock must be ready before an inhibit can arrive. The same
+    // holds for the screen output and the events.
     CHECK(g_lock.Object != NULL);
+    CHECK(g_screenInitialized == 1);
     g_protocolsRegistered++;
     return 0;
 }
@@ -911,6 +1112,72 @@ ctt_serial_client_register(
     (void)client;
     (void)events;
     return 0;
+}
+
+int
+ctt_display_client_register(
+    _In_ gracht_client_t*                       client,
+    _In_ const struct ctt_display_client_events* events)
+{
+    (void)client;
+    CHECK(events->presented != NULL && events->released != NULL && events->output_changed != NULL);
+    return 0;
+}
+
+void
+ScreenOutputInitialize(void)
+{
+    g_screenInitialized++;
+}
+
+void
+ScreenOutputJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    (void)argument;
+    (void)cancellationToken;
+}
+
+void
+ScreenOutputDriverFound(
+    _In_ uuid_t   deviceId,
+    _In_ uuid_t   driverId,
+    _In_ uint16_t protocolId)
+{
+    (void)deviceId;
+    (void)driverId;
+    (void)protocolId;
+}
+
+void
+ScreenOutputDeviceRemoved(
+    _In_ uuid_t deviceId)
+{
+    (void)deviceId;
+}
+
+void
+ScreenOutputPresented(
+    _In_ uint32_t                           output,
+    _In_ const struct ctt_displayobjectref* image)
+{
+    (void)output;
+    (void)image;
+}
+
+void
+ScreenOutputReleased(
+    _In_ const struct ctt_displayobjectref* image)
+{
+    (void)image;
+}
+
+void
+ScreenOutputChanged(
+    _In_ uint32_t output)
+{
+    (void)output;
 }
 
 oserr_t
@@ -954,27 +1221,10 @@ SerialOutputTransmitReady(
 }
 
 oserr_t
-LogReaderCreate(
-    _In_ LogReader_t* reader)
+LogReaderStart(void)
 {
-    (void)reader;
+    g_readerStarts++;
     return OS_EOK;
-}
-
-void
-LogReaderDestroy(
-    _In_ LogReader_t* reader)
-{
-    (void)reader;
-}
-
-void
-LogReaderJob(
-    _In_ void* argument,
-    _In_ void* cancellationToken)
-{
-    (void)argument;
-    (void)cancellationToken;
 }
 
 uuid_t
@@ -982,15 +1232,16 @@ usched_job_queue(
     _In_ usched_task_fn entry,
     _In_ void*          argument)
 {
-    (void)entry;
     (void)argument;
+    g_screenJobs += entry == ScreenOutputJob;
     return 1;
 }
 
 /**
  * ServiceInitialize prepares the console's lock before it registers the
  * syslog protocol. The boot video query fails here, so no console is set up
- * and the console of the tests above stays as it is.
+ * and the console of the tests above stays as it is. The reader is not started
+ * then, but the screen output is, as a display driver can come later.
  */
 static void
 __TestServiceStartup(void)
@@ -1004,6 +1255,8 @@ __TestServiceStartup(void)
     g_videoStatus = OS_EOK;
     CHECK(g_protocolsRegistered == 1);
     CHECK(g_lock.Object != NULL);
+    CHECK(g_screenJobs == 1);
+    CHECK(g_readerStarts == 0);
 }
 
 int
@@ -1045,7 +1298,11 @@ static uint64_t           g_readSequences[MAX_READS];
 static char     g_shown[MAX_SHOWN][OSKERNELLOG_MESSAGE_MAX + 1];
 static int      g_shownCount;
 static uint64_t g_droppedShown;
+static int      g_shownAtDropped;
 static int      g_drawCount;
+
+static int g_targetAtRead;     // the console gets a target of another size before this read
+static int g_updateCount;
 
 static int g_cancelAfter;
 static int g_cancelChecks;
@@ -1092,14 +1349,40 @@ ConsoleShowDropped(
     _In_ uint64_t count)
 {
     // Dropped messages are reported before the messages after them.
-    CHECK(g_shownCount == 0);
-    g_droppedShown += count;
+    g_shownAtDropped = g_shownCount;
+    g_droppedShown  += count;
+}
+
+// The reader takes a new target into use before it reads, never between the read
+// and the draw.
+enum ConsoleText
+ConsoleUpdateTarget(void)
+{
+    CHECK(g_updateCount == g_readCount);
+    g_updateCount++;
+    return g_updateCount == g_targetAtRead ? CONSOLE_TEXT_EMPTY : CONSOLE_TEXT_KEPT;
 }
 
 void
 ConsoleDraw(void)
 {
     g_drawCount++;
+}
+
+static usched_task_fn g_queuedEntry;
+static void*          g_queuedArgument;
+static int            g_queueCount;
+static uuid_t         g_queueResult;
+
+uuid_t
+usched_job_queue(
+    _In_ usched_task_fn entry,
+    _In_ void*          argument)
+{
+    g_queuedEntry    = entry;
+    g_queuedArgument = argument;
+    g_queueCount++;
+    return g_queueResult;
 }
 
 bool
@@ -1133,6 +1416,8 @@ __ResetReader(void)
     g_shownCount   = 0;
     g_droppedShown = 0;
     g_drawCount    = 0;
+    g_targetAtRead = 0;
+    g_updateCount  = 0;
     g_cancelAfter  = 1000;
     g_cancelChecks = 0;
     g_yieldCount   = 0;
@@ -1191,7 +1476,7 @@ __TestShowNext(void)
 
     CHECK(LogReaderShowNext(&reader, &count) == OS_EOK);
     CHECK(count == 2);
-    CHECK(g_droppedShown == 3);
+    CHECK(g_droppedShown == 3 && g_shownAtDropped == 0);
     CHECK(strcmp(&g_shown[0][0], "a longer first message") == 0);
     CHECK(strcmp(&g_shown[1][0], "second") == 0);
     CHECK(reader.NextSequence == 5);
@@ -1328,9 +1613,87 @@ __TestJob(void)
     CHECK(g_errorCount == 1);
 }
 
+/**
+ * @brief The console gets a target of another size after two reads. The log is read
+ * again from its start, and goes on from there.
+ */
+static void
+__TestNewTarget(void)
+{
+    __ResetReader();
+    __AddRecord(&g_replies[0], 0, "one");
+    __AddRecord(&g_replies[1], 1, "two");
+    __AddRecord(&g_replies[2], 0, "one");
+    __AddRecord(&g_replies[2], 1, "two");
+    g_replies[3].Status = OS_EINVALPARAMS;
+    g_replyCount   = 4;
+    g_targetAtRead = 3;
+    LogReaderJob(__NewReader(), NULL);
+    CHECK(g_readSequences[1] == 1);
+    CHECK(g_readSequences[2] == 0);
+    CHECK(g_readSequences[3] == 2);
+    CHECK(g_shownCount == 4 && strcmp(&g_shown[2][0], "one") == 0);
+}
+
+/**
+ * @brief The kernel dropped messages before the log is read again. That gap is not
+ * reported, as some of them were shown. A gap after that is, and so is one in front of
+ * the first read of all.
+ */
+static void
+__TestNewTargetAfterDrops(void)
+{
+    __ResetReader();
+    __AddRecord(&g_replies[0], 5, "five");
+    g_replies[1].Dropped = 5;
+    __AddRecord(&g_replies[1], 5, "five");
+    g_replies[2].Dropped = 2;
+    __AddRecord(&g_replies[2], 8, "eight");
+    g_replies[3].Status = OS_EINVALPARAMS;
+    g_replyCount   = 4;
+    g_targetAtRead = 2;
+    LogReaderJob(__NewReader(), NULL);
+    CHECK(g_readSequences[1] == 0 && g_readSequences[2] == 6);
+    CHECK(g_droppedShown == 2 && g_shownAtDropped == 2);
+
+    // The first target of a console that starts late. Nothing was read before it.
+    __ResetReader();
+    g_replies[0].Dropped = 4;
+    __AddRecord(&g_replies[0], 4, "four");
+    g_replies[1].Status = OS_EINVALPARAMS;
+    g_replyCount   = 2;
+    g_targetAtRead = 1;
+    LogReaderJob(__NewReader(), NULL);
+    CHECK(g_droppedShown == 4 && g_shownAtDropped == 0);
+}
+
+/**
+ * @brief The job is queued once, also when it is started for each target. A start
+ * that failed can be tried again.
+ */
+static void
+__TestStart(void)
+{
+    g_queueResult = UUID_INVALID;
+    CHECK(LogReaderStart() == OS_EOOM);
+    CHECK(g_queueCount == 1);
+    g_queueResult = 5;
+    CHECK(LogReaderStart() == OS_EOK);
+    CHECK(LogReaderStart() == OS_EOK);
+    CHECK(g_queueCount == 2);
+    CHECK(g_queuedEntry == LogReaderJob);
+
+    __ResetReader();
+    g_cancelAfter = 0;
+    g_queuedEntry(g_queuedArgument, NULL);
+}
+
 int
 main(void)
 {
+    __TestStart();
+    __TestNewTarget();
+    __TestNewTargetAfterDrops();
     __TestShowNext();
     __TestReadFailure();
     __TestMalformed();

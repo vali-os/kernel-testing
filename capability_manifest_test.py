@@ -55,7 +55,11 @@ MASKS = {
 # Service manifests whose capabilities are audited. deviced holds grant-control,
 # firmware-access, ramdisk-access, deviceio-management (0x18) and interrupt-host
 # (0x420). interrupt-host lets it resolve interrupt sources and run the bus calls.
+# syslogd reads the kernel log (0x80), draws it on the firmware's framebuffer
+# (0x100) and opens the console session of a display module (0x1000). It must not
+# hold display-control.
 SERVICE_MASKS = {
+    "services/syslogd/syslogd.yaml": 0x1180,
     "services/deviced/deviced.yaml": 0x43F,
 }
 # Service manifests of test programs. powertest is the only program with
@@ -214,7 +218,7 @@ def main():
                 raise RuntimeError("Missing display-control name escaped detection")
             print("Missing display-control name mutation rejected")
 
-            # The same for display-console, which no manifest names yet either.
+            # The same for display-console. The service cases find it first.
             entry = '    { "display-console",         CAPABILITY_DISPLAY_CONSOLE },\n'
             assert source.count(entry) == 1
             mutant.write_text(source.replace(entry, ""))
@@ -224,6 +228,17 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("Missing display-console name escaped detection")
             print("Missing display-console name mutation rejected")
+
+            # And for console-inhibit, which the display module needs to start.
+            entry = '    { "console-inhibit",         CAPABILITY_CONSOLE_INHIBIT },\n'
+            assert source.count(entry) == 1
+            mutant.write_text(source.replace(entry, ""))
+            subprocess.run(command, check=True)
+            subprocess.run(link, check=True)
+            result = subprocess.run([str(binary)])
+            if result.returncode == 0:
+                raise RuntimeError("Missing console-inhibit name escaped detection")
+            print("Missing console-inhibit name mutation rejected")
 
 
 if __name__ == "__main__":
